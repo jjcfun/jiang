@@ -1,6 +1,6 @@
 #doc(module)
-    Lang 整数表达式工厂的宿主端。包身份只来自当前 Provider 的依赖图。
-    同一轮编译共享操作签名，每个表达式独占自己的转换规则和函数体。
+    根据当前 Provider 的包身份查询整数操作。签名查询只读包索引，构图时才从所属包的
+    常量表提取可达规则，交给通用转换目标检查槽位、类型与循环。
 #end
 
 alias ast = import "./ast.jiang";
@@ -9,49 +9,156 @@ alias diagnostics = import "./diagnostics.jiang";
 alias store_api = import "../store.jiang";
 alias resolve = import "../resolve/store.jiang";
 alias qid = import "../id.jiang";
+alias list = import "../support/list.jiang";
+alias string = import "../support/string.jiang";
+alias value = import "../sema/comptime/value.jiang";
 import ir;
 import arith;
-alias list = import "../support/list.jiang";
 import std;
 
-struct Entry: Copyable {
-    qid.PackageId? owner;
+struct Request: Copyable {
+    qid.SymbolId dependency;
+    qid.SymbolId dialect;
+    qid.SymbolId name;
+    Int version;
+
+    Void error(
+        self, store_api.CompilerStore&! store, ast.AstUnit& unit, std.jiang.syntax.Span span, UInt8[]& code
+    ) {
+        std.StringBuilder message! = std.StringBuilder();
+        if (string.equal(code, "ir_extension_missing_dependency")) {
+            message.append("missing direct package dependency for ");
+        } else if (string.equal(code, "ir_extension_private_operation")) {
+            message.append("operation is private to its package: ");
+        } else if (string.equal(code, "ir_extension_version_conflict")) {
+            message.append("incompatible dialect version for ");
+        } else {
+            message.append("unknown operation ");
+        }
+        if (store.symbols.text_length(self.dependency) != 0) {
+            message.append(store.symbols.text(self.dependency));
+            message.append(".");
+        }
+        message.append(store.symbols.text(self.dialect));
+        message.append(".");
+        message.append(store.symbols.text(self.name));
+        message.append(" v");
+        message.append(self.version);
+        diagnostics.add_parse_error_message(store, unit.source_id, span, code, message.slice());
+    }
+
+    resolve.IntegerExport? lookup(
+        self, store_api.CompilerStore&! store, ast.AstUnit& unit, std.jiang.syntax.Span span, qid.PackageId caller
+    ) {
+        qid.PackageId owner! = caller;
+        if (store.symbols.text_length(self.dependency) != 0) {
+            guard store.resolve.package_dependency(caller, self.dependency) is .some(dep) else {
+                self.error(store, unit, span, "ir_extension_missing_dependency");
+                return null;
+            }
+            guard store.resolve.package_for_dir(dep.path_symbol) is .some(pkg) else {
+                self.error(store, unit, span, "ir_extension_missing_dependency");
+                return null;
+            }
+            owner = pkg;
+        }
+        for op in store.resolve.package_ref(owner).integer_operations.slice() {
+            if (op.dialect != self.dialect || op.name != self.name) { continue; }
+            if (caller != owner && !op.exported) {
+                self.error(store, unit, span, "ir_extension_private_operation");
+                return null;
+            }
+            if (op.version != self.version) {
+                self.error(store, unit, span, "ir_extension_version_conflict");
+                return null;
+            }
+            return op;
+        }
+        self.error(store, unit, span, "ir_extension_unknown_operation");
+        return null;
+    }
+}
+
+resolve.IntegerExport? entry(
+    store_api.CompilerStore&! store, ast.AstUnit& unit, qid.PackageId provider,
+    std.jiang.syntax.Span span, Int[]& key
+) {
+    for Int i in 0..3 {
+        if (key[i] < 0 || key[i] >= store.symbols.len()) {
+            diagnostics.add_parse_error(store, unit.source_id, span, "ir_extension_invalid_request");
+            return null;
+        }
+    }
+    _ request = Request(dependency = qid.SymbolId(key[0]), dialect = qid.SymbolId(key[1]),
+        name = qid.SymbolId(key[2]), version = key[3]);
+    return request.lookup(store, unit, span, provider);
+}
+
+public Int signature(
+    store_api.CompilerStore&! store, ast.AstUnit& unit, qid.PackageId provider,
+    std.jiang.syntax.Span span, Int[]& key
+) {
+    if (key.length != 4) {
+        diagnostics.add_parse_error(store, unit.source_id, span, "ir_extension_invalid_request");
+        return 0;
+    }
+    guard entry(store, unit, provider, span, key) is .some(op) else { return 0; }
+    return op.arity + 1;
+}
+
+struct Pending: Copyable {
+    resolve.IntegerExport declaration;
     ir.OperationName name;
 }
 
-Bool visible(resolve.ResolveStore& graph, qid.PackageId owner, Entry callee) {
-    guard callee.owner is .some(dest) else { return true; }
-    if (owner == dest) { return true; }
-    for dep in graph.package_ref(owner).dependencies.slice() {
-        if (graph.package_for_dir(dep.path_symbol) == dest) { return true; }
-    }
-    return false;
-}
-
-Bool valid_symbol(store_api.CompilerStore& store, Int id) {
-    return id >= 0 && id < store.symbols.len() && store.symbols.text_length(qid.SymbolId(id)) > 0;
-}
-
-qid.PackageId? dependency(store_api.CompilerStore& store, qid.PackageId owner, Int symbol) {
-    if (!valid_symbol(store, symbol)) { return null; }
-    guard store.resolve.package_dependency(owner, qid.SymbolId(symbol)) is .some(dep) else { return null; }
-    return store.resolve.package_for_dir(dep.path_symbol);
-}
-
-ir.OperationName? declare(
-    store_api.CompilerStore&! store, qid.PackageId owner, Int dialect, Int name, Int arity, ir.Type t
+/// 一个具体签名只入队一次。循环仍保留为规则边，由 ConversionTarget 统一诊断。
+ir.OperationName enqueue(
+    store_api.CompilerStore&! store, list.ArrayList<Pending>&! work, resolve.IntegerExport op, ir.Type t
 ) {
-    if (!valid_symbol(store, dialect) || !valid_symbol(store, name)) { return null; }
-    _ d = store.extension_ir.dialect(owner.to_index() + 1, store.symbols.text(qid.SymbolId(dialect)));
-    _ spelling = store.symbols.text(qid.SymbolId(name));
+    _ d = store.extension_ir.dialect(op.owner.to_index() + 1, store.symbols.text(op.dialect));
+    _ spelling = store.symbols.text(op.name);
     ir.Type[1] result = [t];
-    list.ArrayList<ir.Type> inputs! = list.ArrayList<ir.Type>(arity);
-    for Int i in 0..arity { inputs.add(t); }
-    if store.extension_ir.lookup_operation(d, spelling) is .some(op) {
-        if (store.extension_ir.signature(op).inputs != arity) { return null; }
-        return store.extension_ir.specialize(op, inputs.slice(), result[..]);
+    list.ArrayList<ir.Type> inputs! = list.ArrayList<ir.Type>(op.arity);
+    for Int i in 0..op.arity { inputs.add(t); }
+    ir.OperationName name = if store.extension_ir.lookup_operation(d, spelling) is .some(proto) {
+        store.extension_ir.specialize(proto, inputs.slice(), result[..])
+    } else {
+        store.extension_ir.define(d, spelling, .pure, inputs.slice(), result[..])$.some()
+    };
+    for item in work.slice() {
+        if (item.name == name) { return name; }
     }
-    return store.extension_ir.define(d, spelling, .pure, inputs.slice(), result[..]);
+    work.add(Pending(declaration = op, name = name));
+    return name;
+}
+
+ir.OperationName? resolve_step(
+    store_api.CompilerStore&! store, ast.AstUnit& unit, std.jiang.syntax.Span span, qid.PackageId caller,
+    value.ComptimeValue step, list.ArrayList<Pending>&! work, ir.Type t, arith.IntegerOps ops
+) {
+    guard store.const_field(step, "version")$.some().data is .int_value(version) else {
+        diagnostics.add_parse_error(store, unit.source_id, span, "ir_extension_invalid_rule");
+        return null;
+    }
+    _ request = Request(dependency = store.const_string_field(step, "dependency")$.some(),
+        dialect = store.const_string_field(step, "dialect")$.some(),
+        name = store.const_string_field(step, "name")$.some(),
+        version = version);
+    if (store.symbols.text_length(request.dependency) == 0
+        && string.equal(store.symbols.text(request.dialect), "arith")) {
+        if (request.version != 1) {
+            request.error(store, unit, span, "ir_extension_version_conflict");
+            return null;
+        }
+        _ name = store.symbols.text(request.name);
+        if (string.equal(name, "addi")) { return ops.addi; }
+        if (string.equal(name, "subi")) { return ops.subi; }
+        if (string.equal(name, "muli")) { return ops.muli; }
+        request.error(store, unit, span, "ir_extension_unknown_operation");
+        return null;
+    }
+    guard request.lookup(store, unit, span, caller) is .some(op) else { return null; }
+    return enqueue(store, work, op, t);
 }
 
 ast.AstId? fail(
@@ -78,97 +185,69 @@ UInt8[]& type_name(Int kind) {
     return "Int64";
 }
 
+Bool emit_step(store_api.CompilerStore& store, ir.RewritePattern&! rule,
+    ir.OperationName callee, value.ComptimeValue step
+) {
+    guard store.const_field(step, "slots")$.some().data is .array_value(items) else { return false; }
+    Int n = store.comptime_store.item_count(items);
+    if (store.extension_ir.signature(callee).inputs != n) { return false; }
+    list.ArrayList<Int> slots! = list.ArrayList<Int>(n);
+    for Int i in 0..n {
+        guard store.comptime_store.item_at(items, i).data is .int_value(slot) else { return false; }
+        slots.add(slot);
+    }
+    rule.emit(callee, slots.slice());
+    return true;
+}
+
 public ast.AstId? lower(
     store_api.CompilerStore&! store, ast.AstUnit&! unit, qid.PackageId provider,
     Int source_length, std.jiang.syntax.Span span, Int[]& words
 ) {
-    // 头部是整数类型，尾部是入口、阶段目标和输入子节点区间。
-    if (words.length < 5 || words[0] < 0 || words[0] > 3) {
+    if (words.length != 8 || words[4] < 0 || words[4] > 3 || words[7] < -1) {
         return fail(store, unit, span, "ir_extension_invalid_request");
     }
-    Int end = words.length - 4;
-    Int entry = words[end];
-    Int keep = words[end + 1];
-    Int start = words[end + 2];
-    Int count = words[end + 3];
+    guard entry(store, unit, provider, span, words) is .some(op) else { return null; }
+    Int kind = words[4];
+    Int start = words[5];
+    Int count = words[6];
+    Int keep = words[7];
     if (start < 0 || count < 0 || start > unit.children.len() || count > unit.children.len() - start) {
         return fail(store, unit, span, "ir_extension_invalid_request");
     }
+    if (op.arity != count) { return fail(store, unit, span, "ir_extension_invalid_signature"); }
     ir.Dialect host = store.extension_ir.dialect(0, "host");
     ir.Dialect arithmetic = store.extension_ir.dialect(0, "arith");
     ir.Type t = arith.integer(store.extension_ir$.mut_ref(), arithmetic,
-        if words[0] < 2 { 32 } else { 64 }, words[0] == 1 || words[0] == 3);
+        if kind < 2 { 32 } else { 64 }, kind == 1 || kind == 3);
     _ ops = arith.IntegerOps.define(store.extension_ir$.mut_ref(), arithmetic, t);
-    list.ArrayList<qid.PackageId> packages! = list.ArrayList<qid.PackageId>();
-    packages.add(provider);
-    list.ArrayList<Entry> names! = list.ArrayList<Entry>();
-    names.add(Entry(owner = null, name = ops.addi));
-    names.add(Entry(owner = null, name = ops.subi));
-    names.add(Entry(owner = null, name = ops.muli));
     ir.ConversionTarget target! = ir.ConversionTarget();
     target.allow(host);
     target.allow(arithmetic);
-    Int cursor! = 1;
-    Int remaining! = 65536;
-    while (cursor < end) {
-        Int tag = words[cursor];
+    list.ArrayList<Pending> work! = list.ArrayList<Pending>();
+    _ entry_name = enqueue(store, work$.mut_ref(), op, t);
+    ir.OperationName? intermediate! = null;
+    Int cursor! = 0;
+    while (cursor < work.len()) {
+        _ item = work.get(cursor);
+        _ steps = item.declaration.steps;
+        Int n = store.comptime_store.item_count(steps);
         cursor += 1;
-        if (tag == 1 || tag == 2) {
-            if (end - cursor < 2 || words[cursor] < 0 || words[cursor] >= packages.len()) {
-                return fail(store, unit, span, "ir_extension_invalid_request");
-            }
-            _ owner = packages.get(words[cursor]);
-            Int symbol = words[cursor + 1];
-            cursor += 2;
-            if (tag == 1) {
-                guard dependency(store, owner, symbol) is .some(pkg) else {
-                    return fail(store, unit, span, "ir_extension_missing_dependency");
-                }
-                packages.add(pkg);
-                continue;
-            }
-            if (end - cursor < 2 || words[cursor + 1] < 0 || words[cursor + 1] > remaining) {
-                return fail(store, unit, span, "ir_extension_invalid_signature");
-            }
-            remaining -= words[cursor + 1];
-            guard declare(store, owner, symbol, words[cursor], words[cursor + 1], t) is .some(name) else {
-                return fail(store, unit, span, "ir_extension_invalid_signature");
-            }
-            names.add(Entry(owner = owner, name = name));
-            cursor += 2;
-            continue;
-        }
-        if (tag != 3 || cursor == end || words[cursor] < 3 || words[cursor] >= names.len()) {
-            return fail(store, unit, span, "ir_extension_invalid_rule");
-        }
-        Entry source = names.get(words[cursor]);
-        cursor += 1;
-        _ rule! = ir.RewritePattern(source.name);
-        while (cursor < end && words[cursor] == 4) {
-            if (end - cursor < 3 || words[cursor + 1] < 0 || words[cursor + 1] >= names.len()) {
+        if (n == 0) { continue; }
+        _ rule! = ir.RewritePattern(item.name);
+        for Int i in 0..n {
+            _ step = store.comptime_store.item_at(steps, i);
+            guard resolve_step(store, unit, span, item.declaration.owner, step, work$.mut_ref(), t, ops)
+                is .some(callee) else { return null; }
+            if (!emit_step(store, rule$.mut_ref(), callee, step)) {
                 return fail(store, unit, span, "ir_extension_invalid_rule");
             }
-            Entry callee = names.get(words[cursor + 1]);
-            if (!visible(store.resolve$.ref(), source.owner$.some(), callee)) {
-                return fail(store, unit, span, "ir_extension_missing_dependency");
-            }
-            Int n = words[cursor + 2];
-            cursor += 3;
-            if (n < 0 || n > end - cursor) { return fail(store, unit, span, "ir_extension_invalid_rule"); }
-            rule.emit(callee.name, words[cursor..cursor + n]);
-            cursor += n;
+            if (item.name == entry_name && i == keep) { intermediate = callee; }
         }
         target.add(rule$.move());
     }
-    if (entry < 0 || entry >= names.len() || keep < -1 || keep >= names.len()) {
-        return fail(store, unit, span, "ir_extension_invalid_request");
-    }
-    if (!visible(store.resolve$.ref(), provider, names.get(entry))) {
-        return fail(store, unit, span, "ir_extension_missing_dependency");
-    }
-    _ entry_name = names.get(entry).name;
-    if (store.extension_ir.signature(entry_name).inputs != count) {
-        return fail(store, unit, span, "ir_extension_invalid_signature");
+    if (keep >= 0 && intermediate == null) {
+        return fail(store, unit, span, "ir_extension_invalid_target");
     }
     _ loc = ir.Location(source = unit.source_id.to_index(), start = span.start, length = span.length);
     ir.Type[0] empty = [];
@@ -188,8 +267,7 @@ public ast.AstId? lower(
     _ call = body.append(store.extension_ir$.ref(), block, entry_name, args.slice(), loc);
     ir.Value[1] result = [body.result(call)];
     _ last = body.append(store.extension_ir$.ref(), block, ret, result[..], loc);
-    if (keep >= 0) {
-        _ kept = names.get(keep).name;
+    if intermediate is .some(kept) {
         if target.convert_until(store.extension_ir$.ref(), body$.mut_ref(), kept) is .some(issue) {
             return fail(store, unit, span, issue_code(issue.problem));
         }
@@ -197,6 +275,6 @@ public ast.AstId? lower(
     if target.convert(store.extension_ir$.ref(), body$.mut_ref()) is .some(issue) {
         return fail(store, unit, span, issue_code(issue.problem));
     }
-    return builder.integer_block(store, unit, source_length, span, type_name(words[0]), start,
+    return builder.integer_block(store, unit, source_length, span, type_name(kind), start,
         body$.ref(), block, last, ops);
 }

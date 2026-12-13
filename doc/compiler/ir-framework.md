@@ -288,8 +288,8 @@ IR 框架提供会话内的方言登记与函数体构造。
 [应用](../../test/compiler/ir/framework/run/geometry_language/package.jiang)只声明 `geom` 语法依赖。
 [语法包](../../test/compiler/ir/framework/geometry_lang/provider.jiang)只依赖标准库与几何模块。
 [几何模块](../../test/compiler/ir/framework/geometry/package.jiang)显式依赖
-[向量模块](../../test/compiler/ir/framework/vector/package.jiang)。两者都是 `.module`，只导出操作和
-转换函数。只有语法包是 `.lang`，需要 `@entry(lang)`。
+[向量模块](../../test/compiler/ir/framework/vector/package.jiang)。两者都是 `.module`，通过包配置声明自己的操作和转换规则。
+只有语法包是 `.lang`，需要 `@entry(lang)`。
 
 ```jiang
 UInt32 scalar = #geom { 3, 4 };
@@ -303,22 +303,39 @@ UInt32 vector = #geom { [3, 4] };
 
 #### 已实现的整数表达式接口
 
-1. Provider 从 `parser.integer_program(.u32)` 取得程序。根包取自本次语法调用。
-   `dependency(owner, "geometry")` 只在 owner 的直接依赖中解析别名。几何模块再从自己的
-   依赖表取得向量模块。宿主按实际包身份和方言名登记操作，检查入口及每条规则的调用边。
-2. 模块用 `define` 声明等宽、同符号、单结果的纯整数操作。支持 32 位和 64 位有符号及无符号数。
-   同包同方言的同名操作可以按整数类型特化，元数必须一致。不同包的同名操作相互独立。
-   `rewrite` 开始一条规则，`emit` 引用输入槽或此前步骤的结果。宿主内置加、减、乘。
-3. `parser.integer_expression` 接收程序、入口、已解析的输入和可选的中间目标。
-   [宿主](../../src/compiler/syntax/dialect.jiang)负责注册、构图和转换，动态库只传本次调用的
-   句柄和声明。转换规则仅对本次请求有效，操作签名保留到本轮编译结束。解析失败或回退到
-   Parser 保存点会撤销其后登记的操作。私有 Provider ABI 版本为 32，旧动态库需重建。
+[几何包](../../test/compiler/ir/framework/geometry/spec.jiang)用 `std.jiang.IntegerOperation` 声明
+签名，按执行顺序列出 `IntegerStep`。在 `#package` 中设置 `integer_operations = spec.operations[..]`。
+纯方言包可以只依赖标准库和它要调用的方言，无需编写 Provider 或导入编译器实现。
 
-[进程内测试](../../test/compiler/ir/framework/run/conversion.jiang)支持单独查询签名，保留点积时
-无需登记标量规则。当前 Provider 调用一次提交整个整数程序，宿主只为可达操作规划转换。
-接口还不能单独查询另一包的导出签名，也没有校验声明是否来自包作者或处理方言版本冲突。
-引用、控制流和其他具有副作用的自定义操作尚未开放。后续需在保留语法入口的同时支持独立的
-方言导出、查询及验证，允许转换结果直接交给下游方言。
+```jiang
+const Int[4] pair = [0, 1, 0, 1];
+const std.jiang.IntegerStep[1] steps = [
+    std.jiang.IntegerStep(dependency = "vector", dialect = "vec", name = "dot2", slots = pair[..])
+];
+public const std.jiang.IntegerOperation[1] operations = [
+    std.jiang.IntegerOperation(dialect = "geom", name = "length_sq", arity = 2, exported = true, steps = steps[..])
+];
+```
+
+1. 包配置求值时索引操作签名。操作归属由包身份确定，同一包内方言版本必须一致，默认为 1。
+   同一方言禁止重复声明操作。签名表示等宽、同符号、单结果的纯整数操作，支持 32 和 64 位。
+   操作默认私有，本包可调用，跨包需声明 `exported = true`。不同包可以使用相同的方言名和操作名。
+2. Provider 用 `parser.integer_signature(span, "geometry", "geom", "length_sq", 1)` 查询签名。
+   宿主按 Provider 的直接依赖别名查找，返回带有 `arity` 的签名句柄。此时不构图，也不遍历转换边。
+   接口版本须精确匹配。每一步的依赖别名都在声明该步的包中解析，空别名表示本包。
+   宿主保留空别名下的 `arith`，提供 `addi`、`subi` 和 `muli`。
+3. Provider 调用 `parser.integer_expression(span, .u32, signature, inputs[..], keep_step)`。
+   [宿主](../../src/compiler/syntax/dialect.jiang)重新核验签名并按需读取可达规则。输入槽从 0
+   开始，每步追加一个结果槽，末步给出最终结果。缺少规则、越界引用、循环和越权调用均报错。
+   `keep_step` 可省略，设为 0 表示先保留入口规则第一步的操作，再继续下降到标量。
+4. 操作按实际包身份、名称和整数类型特化，转换目标仅在本次调用内有效。解析失败或回退到
+   Parser 保存点会撤销其后登记的操作。包指纹包含导出配置的常量值，修改依赖包的规则也会
+   使结果失效。私有 Provider ABI 升至 33，旧动态库需重建，`Provider.parse` 仍返回 Jiang AST。
+
+[进程内测试](../../test/compiler/ir/framework/run/conversion.jiang)用相同声明验证公开 IR 模块接口，
+目标允许向量方言时无需登记标量规则。[宿主测试](../../test/compiler/ir/framework/run/provider.jiang)
+覆盖签名查询、私有辅助操作、版本冲突和失败回退。当前 Provider 表达式最终必须能标量化。
+引用、控制流和其他带副作用的扩展操作尚未开放。涉及宿主借用的输入由 Jiang 原有检查器验证。
 
 ## 按需语义分析与下降
 
