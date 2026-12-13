@@ -32,6 +32,19 @@ alias dispatch = import "./dispatch.jiang";
 alias builder = import "./builder.jiang";
 alias pattern = import "./pattern.jiang";
 alias condition = import "./condition.jiang";
+alias ir = import "../../ir";
+alias lang = import "../../dialect/jiang";
+
+/// 循环体的正常结束和 continue 都跳到 step。索引在该处递增，序列直接回到 next。
+struct ForIteration: Copyable {
+    jil.LocalId state;
+    jil.LocalId? limit;
+    jil.BlockId start;
+    jil.BlockId visit;
+    jil.BlockId step;
+    jil.BlockId exit;
+    jil.BlockId back;
+}
 
 public extend body_context.BodyLowerer {
     public Void lower_if(Self&! self, sem.NodeId node_id, sem.If if_expr, jil.Place destination) {
@@ -345,7 +358,7 @@ public extend body_context.BodyLowerer {
         if (self.builder.terminated) {
             return;
         }
-        self.lower_range_for_loop_cfg(loop_expr, pattern, index_local, end_local, destination, span);
+        self.lower_for_loop_cfg(loop_expr, pattern, null, index_local, end_local, destination, span);
     }
 
     public Void lower_sequence_for_loop(Self&! self,
@@ -393,40 +406,69 @@ public extend body_context.BodyLowerer {
         );
     }
 
-    public Void lower_sequence_for_loop_cfg(Self&! self,
-        sem.Loop loop_expr,
-        sem.NodeId pattern,
-        typeck_store.ForLoopSequencePlan plan,
-        jil.LocalId iterator_local,
-        jil.Place destination,
-        token.Span span
+    /// 宿主已完成一次性的边界、基址或迭代器初始化。循环中只保留逐轮操作。
+    ForIteration? bind_iteration(
+        Self&! self, sem.Loop loop, lang.control.IterationKind kind,
+        jil.LocalId state, jil.LocalId? limit, token.Span span
     ) {
-        jil.BlockId header_block = self.builder.reserve_block(span);
-        jil.BlockId body_block = self.builder.reserve_block(self.lowerer.model_span(loop_expr.body));
-        jil.BlockId increment_block = self.builder.reserve_block(span);
-        jil.BlockId exit_block = self.builder.reserve_block(span);
-        self.builder.finish_block(jil.goto_terminator_kind(jil.GotoTerminator (target = header_block)), span);
+        jil.BlockId header = self.builder.reserve_block(span);
+        jil.BlockId visit = self.builder.reserve_block(self.lowerer.model_span(loop.body));
+        jil.BlockId step = self.builder.reserve_block(span);
+        jil.BlockId exit = self.builder.reserve_block(span);
+        if (!self.lowerer.program.experimental_ir) {
+            return ForIteration(state = state, limit = limit,
+                start = header, visit = visit, step = step, exit = exit, back = header);
+        }
+        sem.NodeId iterable = loop.iterable$.some();
+        ir.Location loc = self.ir_location(iterable);
+        ir.Location action = self.ir_location(loop.body);
+        ir.Dialect d = self.source_ir.dialect(0, "jiang");
+        ir.Dialect cf = self.source_ir.dialect(0, "cf");
+        _ flow = lang.control.Iteration.create(self.source_ir$.mut_ref(), d, cf, kind, loc, action);
+        if (!flow.valid(self.source_ir$.ref())) {
+            self.mark_unsupported(iterable);
+            return null;
+        }
+        switch kind {
+            .interval => { self.lowerer.program.ir_range_loops += 1; },
+            .contiguous => { self.lowerer.program.ir_contiguous_loops += 1; },
+            .sequence => { self.lowerer.program.ir_sequence_loops += 1; },
+        }
+        jil.LocalId?[3] slots = [null, state, limit];
+        jil.LocalId? bound! = null;
+        if flow.limit_slot() is .some(slot) { bound = slots[slot]; }
+        // 与 Iteration.create 的块分配顺序一致。跳转目标从各自的终结操作读取。
+        jil.BlockId[5] blocks = [self.builder.current_block, header, visit, step, exit];
+        return ForIteration(state = slots[flow.state_slot()]$.some(), limit = bound,
+            start = blocks[flow.target(flow.entry, 0).index],
+            visit = blocks[flow.target(flow.header, 0).index], exit = blocks[flow.target(flow.header, 1).index],
+            step = blocks[flow.target(flow.visit, 0).index], back = blocks[flow.target(flow.step, 0).index]);
+    }
+
+    Void lower_sequence_for_loop_cfg(Self&! self,
+        sem.Loop loop_expr, sem.NodeId pattern, typeck_store.ForLoopSequencePlan plan,
+        jil.LocalId iterator_local, jil.Place destination, token.Span span
+    ) {
+        guard self.bind_iteration(loop_expr, .sequence, iterator_local, null, span) is .some(edges)
+            else { return; }
+        self.builder.finish_block(self.goto_terminator(edges.start), span);
         jil.LocalId next_local = self.lower_sequence_for_loop_header(
-            header_block,
-            body_block,
-            exit_block,
-            plan,
-            iterator_local,
-            span
+            edges.start, edges.visit, edges.exit, plan, edges.state, span
         );
-        self.lower_sequence_for_loop_body(
-            loop_expr,
-            pattern,
-            plan,
-            next_local,
-            body_block,
-            increment_block,
-            exit_block,
-            destination
+        token.Span body_span = self.lowerer.model_span(loop_expr.body);
+        jil.LocalId item_local = self.add_temp(plan.element_type, body_span);
+        self.builder.start_block(edges.visit);
+        self.builder.push_assign(
+            self.place_for_local(item_local),
+            jil.optional_rvalue(jil.OptionalRvalue (
+                op = jil.OptionalOp.unwrap_some,
+                value = jil.copy_operand_value(jil.CopyOperand (place = self.place_for_local(next_local)))
+            )),
+            body_span
         );
-        self.builder.start_block(increment_block);
-        self.builder.finish_block(jil.goto_terminator_kind(jil.GotoTerminator (target = header_block)), span);
-        self.lower_for_loop_exit(exit_block, destination, span);
+        _ item = self.stable_place_location(self.place_for_local(item_local));
+        self.lower_for_loop_body(loop_expr, pattern, item$.ref(), edges);
+        self.finish_iteration(edges, destination, span);
     }
 
     public jil.LocalId lower_sequence_for_loop_header(Self&! self,
@@ -486,44 +528,6 @@ public extend body_context.BodyLowerer {
         );
     }
 
-    public Void lower_sequence_for_loop_body(Self&! self,
-        sem.Loop loop_expr,
-        sem.NodeId pattern,
-        typeck_store.ForLoopSequencePlan plan,
-        jil.LocalId next_local,
-        jil.BlockId body_block,
-        jil.BlockId increment_block,
-        jil.BlockId exit_block,
-        jil.Place destination
-    ) {
-        qid.TypeId element_type = plan.element_type;
-        jil.LocalId item_local = self.add_temp(element_type, self.lowerer.model_span(loop_expr.body));
-        Int active_depth = self.active_locals.len();
-        Int defer_depth = self.active_defers.len();
-        self.loop_targets.add(support.LoopTargets (
-            continue_target = increment_block,
-            break_target = exit_block,
-            active_depth = active_depth,
-            defer_depth = defer_depth
-        ));
-        self.builder.start_block(body_block);
-        self.builder.push_assign(
-            self.place_for_local(item_local),
-            jil.optional_rvalue(jil.OptionalRvalue (
-                op = jil.OptionalOp.unwrap_some,
-                value = jil.copy_operand_value(jil.CopyOperand (place = self.place_for_local(next_local)))
-            )),
-            self.lowerer.model_span(loop_expr.body)
-        );
-        list.ArrayList<jil.LocalId> item_locals! = list.ArrayList<jil.LocalId>();
-        self.lower_payload_pattern(pattern, self.place_for_local(item_local), item_locals$.mut_ref());
-        self.lower_expr_statement(loop_expr.body);
-        self.finish_for_loop_body(increment_block, loop_expr, item_locals$.ref());
-        support.LoopTargets unused = self.loop_targets.pop();
-        self.restore_active_locals(active_depth);
-        self.restore_active_defers(defer_depth);
-    }
-
     public jil.LocalId add_loop_index_local(Self&! self, token.Span span) {
         qid.TypeId int_type = self.lowerer.store.types.int_type();
         return self.add_temp(int_type, span);
@@ -549,66 +553,23 @@ public extend body_context.BodyLowerer {
         );
     }
 
-    public Void lower_for_loop_cfg(Self&! self,
-        sem.Loop loop_expr,
-        sem.NodeId pattern,
-        support.StablePlaceLocation& iterable,
-        jil.LocalId index_local,
-        jil.LocalId len_local,
-        jil.Place destination,
-        token.Span span
+    Void lower_for_loop_cfg(Self&! self,
+        sem.Loop loop_expr, sem.NodeId pattern, support.StablePlaceLocation&? iterable,
+        jil.LocalId index_local, jil.LocalId len_local, jil.Place destination, token.Span span
     ) {
-        jil.BlockId header_block = self.builder.reserve_block(span);
-        jil.BlockId body_block = self.builder.reserve_block(self.lowerer.model_span(loop_expr.body));
-        jil.BlockId increment_block = self.builder.reserve_block(span);
-        jil.BlockId exit_block = self.builder.reserve_block(span);
-        self.builder.finish_block(jil.goto_terminator_kind(jil.GotoTerminator (target = header_block)), span);
-        self.lower_for_loop_header(header_block, body_block, exit_block, index_local, len_local, span);
-        support.StablePlaceLocation item = self.stable_place_location(
-            self.project_index(self.stable_place(iterable), index_local)
-        );
-        self.lower_for_loop_body(
-            loop_expr,
-            pattern,
-            item$.ref(),
-            index_local,
-            body_block,
-            increment_block,
-            exit_block,
-            destination
-        );
-        self.lower_for_loop_increment(increment_block, index_local, header_block, span);
-        self.lower_for_loop_exit(exit_block, destination, span);
-    }
-
-    public Void lower_range_for_loop_cfg(Self&! self,
-        sem.Loop loop_expr,
-        sem.NodeId pattern,
-        jil.LocalId index_local,
-        jil.LocalId end_local,
-        jil.Place destination,
-        token.Span span
-    ) {
-        jil.BlockId header_block = self.builder.reserve_block(span);
-        jil.BlockId body_block = self.builder.reserve_block(self.lowerer.model_span(loop_expr.body));
-        jil.BlockId increment_block = self.builder.reserve_block(span);
-        jil.BlockId exit_block = self.builder.reserve_block(span);
-        self.builder.finish_block(jil.goto_terminator_kind(jil.GotoTerminator (target = header_block)), span);
-        self.lower_for_loop_header(header_block, body_block, exit_block, index_local, end_local, span);
-        support.StablePlaceLocation item =
-            self.stable_place_location(self.place_for_local(index_local));
-        self.lower_for_loop_body(
-            loop_expr,
-            pattern,
-            item$.ref(),
-            index_local,
-            body_block,
-            increment_block,
-            exit_block,
-            destination
-        );
-        self.lower_for_loop_increment(increment_block, index_local, header_block, span);
-        self.lower_for_loop_exit(exit_block, destination, span);
+        lang.control.IterationKind kind = if iterable == null { .interval } else { .contiguous };
+        guard self.bind_iteration(loop_expr, kind, index_local, len_local, span) is .some(edges)
+            else { return; }
+        self.builder.finish_block(self.goto_terminator(edges.start), span);
+        self.lower_for_loop_header(edges.start, edges.visit, edges.exit, edges.state, edges.limit$.some(), span);
+        support.StablePlaceLocation item = if iterable is .some(base) {
+            self.stable_place_location(self.project_index(self.stable_place(base), edges.state))
+        } else {
+            self.stable_place_location(self.place_for_local(edges.state))
+        };
+        self.builder.start_block(edges.visit);
+        self.lower_for_loop_body(loop_expr, pattern, item$.ref(), edges);
+        self.finish_iteration(edges, destination, span);
     }
 
     public Void lower_for_loop_header(Self&! self,
@@ -637,70 +598,43 @@ public extend body_context.BodyLowerer {
         )), span);
     }
 
-    public Void lower_for_loop_body(Self&! self,
-        sem.Loop loop_expr,
-        sem.NodeId pattern,
-        support.StablePlaceLocation& item,
-        jil.LocalId index_local,
-        jil.BlockId body_block,
-        jil.BlockId increment_block,
-        jil.BlockId exit_block,
-        jil.Place destination
+    Void lower_for_loop_body(Self&! self,
+        sem.Loop loop_expr, sem.NodeId pattern, support.StablePlaceLocation& item, ForIteration edges
     ) {
         Int active_depth = self.active_locals.len();
         Int defer_depth = self.active_defers.len();
         self.loop_targets.add(support.LoopTargets (
-            continue_target = increment_block,
-            break_target = exit_block,
-            active_depth = active_depth,
-            defer_depth = defer_depth
+            continue_target = edges.step, break_target = edges.exit,
+            active_depth = active_depth, defer_depth = defer_depth
         ));
-        self.builder.start_block(body_block);
         list.ArrayList<jil.LocalId> item_locals! = list.ArrayList<jil.LocalId>();
-        self.lower_payload_pattern(
-            pattern,
-            self.stable_place(item),
-            item_locals$.mut_ref()
-        );
+        self.lower_payload_pattern(pattern, self.stable_place(item), item_locals$.mut_ref());
         self.lower_expr_statement(loop_expr.body);
-        self.finish_for_loop_body(increment_block, loop_expr, item_locals$.ref());
+        if (!self.builder.terminated) {
+            token.Span span = self.lowerer.model_span(loop_expr.body);
+            self.end_scope(item_locals$.ref(), span);
+            self.builder.finish_block(self.goto_terminator(edges.step), span);
+        }
         support.LoopTargets unused = self.loop_targets.pop();
         self.restore_active_locals(active_depth);
         self.restore_active_defers(defer_depth);
     }
 
-    public Void finish_for_loop_body(Self&! self,
-        jil.BlockId increment_block,
-        sem.Loop loop_expr,
-        list.ArrayList<jil.LocalId>& item_locals
-    ) {
-        if (self.builder.terminated) { return; }
-        token.Span span = self.lowerer.model_span(loop_expr.body);
-        self.end_scope(item_locals, span);
-        self.builder.finish_block(jil.goto_terminator_kind(jil.GotoTerminator (target = increment_block)), span);
-    }
-
-    public Void lower_for_loop_increment(Self&! self,
-        jil.BlockId increment_block,
-        jil.LocalId index_local,
-        jil.BlockId header_block,
-        token.Span span
-    ) {
-        self.builder.start_block(increment_block);
-        self.builder.push_assign(
-            self.place_for_local(index_local),
-            jil.binary_rvalue(jil.BinaryRvalue (
-                op = jil.BinaryOp.add,
-                lhs = jil.copy_operand_value(jil.CopyOperand (place = self.place_for_local(index_local))),
-                rhs = jil.const_operand_value(self.int_const(1, span))
-            )),
-            span
-        );
-        self.builder.finish_block(jil.goto_terminator_kind(jil.GotoTerminator (target = header_block)), span);
-    }
-
-    public Void lower_for_loop_exit(Self&! self, jil.BlockId exit_block, jil.Place destination, token.Span span) {
-        self.builder.start_block(exit_block);
+    Void finish_iteration(Self&! self, ForIteration edges, jil.Place destination, token.Span span) {
+        self.builder.start_block(edges.step);
+        if (edges.limit != null) {
+            self.builder.push_assign(
+                self.place_for_local(edges.state),
+                jil.binary_rvalue(jil.BinaryRvalue (
+                    op = jil.BinaryOp.add,
+                    lhs = jil.copy_operand_value(jil.CopyOperand (place = self.place_for_local(edges.state))),
+                    rhs = jil.const_operand_value(self.int_const(1, span))
+                )),
+                span
+            );
+        }
+        self.builder.finish_block(self.goto_terminator(edges.back), span);
+        self.builder.start_block(edges.exit);
         self.builder.push_assign(destination, self.unit_rvalue(span), span);
     }
 
