@@ -17,12 +17,25 @@ alias qid = import "../../id.jiang";
 alias store_api = import "../../store.jiang";
 alias list = import "../../support/list.jiang";
 alias jil = import "../model.jiang";
+alias assignment = import "./assignment.jiang";
 alias indices = import "./index_access.jiang";
 
 /// 从叶到根收集已解析的选择。图中按相反顺序应用，动态索引依次绑定入口参数。
 enum Projection: Copyable {
     field(fields.Field),
     index(indices.Index),
+}
+
+/// 位置请求不读取元素，赋值请求显式区分覆盖和先读后写。
+enum Use: Copyable {
+    position,
+    read(ownership.Kind),
+    write(Bool),
+}
+
+Bool moves(Use usage) {
+    if usage is .read(kind) { return kind == .move_value; }
+    return false;
 }
 
 qid.TypeId receiver(Projection step) {
@@ -35,7 +48,7 @@ qid.TypeId receiver(Projection step) {
 /// 类型相同的操作数仍可能指向错误的存储。逐步核对基址、字段声明和动态下标槽位。
 Bool valid_chain(
     store_api.CompilerStore& store, ir.Context&! ctx, ir.Dialect d, ir.Body& graph, ir.Block block,
-    Projection[]& path, ownership.Kind? kind
+    Projection[]& path, Use usage
 ) {
     ir.OperationName? field = ctx.lookup_operation(d, "field");
     ir.OperationName? deref = ctx.lookup_operation(d, "deref");
@@ -56,7 +69,7 @@ Bool valid_chain(
         }
         guard path[i] is .field(selected) else { return false; }
         if (selected.receiver != selected.record) {
-            if (kind == ownership.Kind.move_value || ctx.prototype(graph.name(op)) != deref) { return false; }
+            if (moves(usage) || ctx.prototype(graph.name(op)) != deref) { return false; }
             value = graph.result(op);
             cursor = graph.next(op);
         }
@@ -67,8 +80,12 @@ Bool valid_chain(
         value = graph.result(member);
         cursor = graph.next(member);
     }
+    if usage is .write(update) {
+        return slot + 1 == graph.argument_count(block)
+            && assignment.valid(ctx, graph, cursor, value, graph.argument(block, slot), update);
+    }
     if (slot != graph.argument_count(block)) { return false; }
-    guard kind is .some(expected) else { return cursor == null; }
+    guard usage is .read(expected) else { return cursor == null; }
     guard cursor is .some(use) else { return false; }
     if (graph.input(use, 0) != value || graph.next(use) != null) { return false; }
     ir.Dialect access = ctx.dialect(0, "ownership");
@@ -95,7 +112,7 @@ Void append_access(
 }
 
 Bool verify_path(
-    store_api.CompilerStore& store, ir.Context&! ctx, Projection[]& path, ir.Location loc, ownership.Kind? kind
+    store_api.CompilerStore& store, ir.Context&! ctx, Projection[]& path, ir.Location loc, Use usage
 ) {
     ir.Dialect lang = ctx.dialect(0, "jiang");
     ir.Dialect d = ctx.dialect(0, "place");
@@ -113,6 +130,10 @@ Bool verify_path(
         if (index.offset != null) { continue; }
         if (args.len() == 0) { args.add(base); }
         args.add(signature.logical_type(ctx, lang, index.key));
+    }
+    if usage is .write(_) {
+        if (args.len() == 0) { args.add(base); }
+        args.add(ctx.intern_type(lang, "assignment"));
     }
     ir.Region region = graph.region(graph.root(), 0);
     ir.Type[1] single = [base];
@@ -134,11 +155,15 @@ Bool verify_path(
         guard selected.project(store, ctx, d, graph$.mut_ref(), block, value) is .some(op) else { return false; }
         value = graph.result(op);
     }
-    if kind is .some(mode) {
+    if usage is .read(mode) {
         guard path[0] is .field(leaf) else { return false; }
         append_access(ctx, lang, d, graph$.mut_ref(), block, value, leaf, mode);
     }
-    return ir.verify(ctx, graph$.ref()) == null && valid_chain(store, ctx, d, graph$.ref(), block, path, kind);
+    if usage is .write(update) {
+        ir.Value action = graph.argument(block, slot);
+        assignment.append(ctx, graph$.mut_ref(), block, value, action, update, loc);
+    }
+    return ir.verify(ctx, graph$.ref()) == null && valid_chain(store, ctx, d, graph$.ref(), block, path, usage);
 }
 
 public extend body.BodyLowerer {
@@ -147,7 +172,7 @@ public extend body.BodyLowerer {
     public jil.Place? indexed_place(Self&! self, sem.NodeId node, sem.IndexAccess access, jil.Place base) {
         indices.Index index = self.index_info(node, access, self.jil_place_type(base));
         Projection[1] path = [.index(index)];
-        if (!verify_path(self.lowerer.store, self.source_ir$.mut_ref(), path[..], index.loc, null)) {
+        if (!verify_path(self.lowerer.store, self.source_ir$.mut_ref(), path[..], index.loc, .position)) {
             self.mark_unsupported(node);
             return null;
         }
@@ -162,7 +187,7 @@ public extend body.BodyLowerer {
 
     /// 用实参存储补足隐式接收者的解引用。非局部的下标基址留到整条链验证后求值。
     Bool bind_root(
-        Self&! self, sem.NodeId node, list.ArrayList<Projection>&! path, Bool indexed, ownership.Kind kind
+        Self&! self, sem.NodeId node, list.ArrayList<Projection>&! path, Bool indexed, Use usage
     ) {
         guard self.lowerer.model.node(node).data is .name_ref(reference) else { return indexed; }
         guard reference is .local(local) else { return indexed; }
@@ -171,24 +196,56 @@ public extend body.BodyLowerer {
         if (storage == receiver(path.last())) { return true; }
         guard path.last() is .field(selected) else { return false; }
         guard selected.for_storage(self.lowerer.store, storage) is .some(bound) else { return false; }
-        if (kind == .move_value && bound.record != storage) { return false; }
+        if (moves(usage) && bound.record != storage) { return false; }
         path.set(path.len() - 1, .field(bound));
         return true;
     }
 
+    /// 先检查特殊宿主语义，再为可寻址的字段或内建下标构造一次写入。
+    @life(return: self.d)
+    public jil.Place? assignment_place(Self&! self, sem.Assign stmt) {
+        sem.NodeId node = stmt.target;
+        if (!self.lowerer.program.experimental_ir) { return self.place_for_expr(node); }
+        Bool update = stmt.op != .assign;
+        jil.Place? target! = null;
+        if self.checked_field(node) is .some(leaf) {
+            target = self.field_place(node, leaf, .write(update));
+        } else if (self.lowerer.model.node(node).data is .index_access(access)
+            && self.lowerer.typeck.member_selection(node) == null) {
+            indices.Index index = self.index_info(node, access, self.type_for_node(access.base));
+            target = self.projection_place(node, access.base, .index(index), index.loc, .write(update));
+        }
+        if (target == null && !self.lowerer.program.has_errors()) { return self.place_for_expr(node); }
+        if (target != null) {
+            self.lowerer.program.ir_projection_stores += 1;
+            if (update) { self.lowerer.program.ir_projection_updates += 1; }
+        }
+        return target;
+    }
+
+    @life(return: self.d)
+    jil.Place? field_place(Self&! self, sem.NodeId node, fields.Field leaf, Use usage) {
+        sem.NodeId base = self.lowerer.model.node_member_access(node)$.some().base;
+        return self.projection_place(node, base, .field(leaf), leaf.location, usage);
+    }
+
     /// 在求值基址和索引之前验证整条访问链。已接管的路径只发射一次，包括跨调用存活的下标。
     @life(return: self.d)
-    jil.Place? field_place(Self&! self, sem.NodeId node, fields.Field leaf, ownership.Kind kind) {
+    jil.Place? projection_place(
+        Self&! self, sem.NodeId node, sem.NodeId base, Projection leaf, ir.Location loc, Use usage
+    ) {
         if (self.expression_only || self.model_local_offset != 0 || self.def_id != node.owner_def) { return null; }
         if (self.lowerer.model.def_ref(self.def_id).decl.is_lambda_function) { return null; }
         list.ArrayList<Projection> path! = list.ArrayList<Projection>();
-        path.add(.field(leaf));
-        sem.NodeId current! = self.lowerer.model.node_member_access(node)$.some().base;
-        Bool indexed! = false;
+        path.add(leaf);
+        sem.NodeId current! = base;
+        Bool indexed! = leaf is .index(_);
+        Bool has_field! = !indexed;
         while (self.lowerer.typeck.expr_lowering(current) == null) {
             _ data = self.lowerer.model.node(current).data;
             if data is .member_access(member) {
                 guard self.checked_field(current) is .some(selected) else { break; }
+                has_field = true;
                 path.add(.field(selected));
                 current = member.base;
                 continue;
@@ -201,8 +258,8 @@ public extend body.BodyLowerer {
             indexed = true;
             current = access.base;
         }
-        if (!self.bind_root(current, path$.mut_ref(), indexed, kind)) { return null; }
-        if (!verify_path(self.lowerer.store, self.source_ir$.mut_ref(), path.slice(), leaf.location, kind)) {
+        if (!self.bind_root(current, path$.mut_ref(), indexed, usage)) { return null; }
+        if (!verify_path(self.lowerer.store, self.source_ir$.mut_ref(), path.slice(), loc, usage)) {
             self.mark_unsupported(node);
             return null;
         }
@@ -210,7 +267,7 @@ public extend body.BodyLowerer {
         if (self.jil_place_type(root) != receiver(path.last())) { self.mark_unsupported(current); }
         list.ArrayList<jil.PlaceElem> projection! = list.ArrayList<jil.PlaceElem>(root.projection.length + path.len());
         for elem in root.projection { projection.add(elem); }
-        if (indexed) { self.lowerer.program.ir_indexed_fields += 1; }
+        if (indexed && has_field) { self.lowerer.program.ir_indexed_fields += 1; }
         Int i! = path.len();
         while (i > 0) {
             i -= 1;
@@ -241,7 +298,7 @@ public extend body.BodyLowerer {
     public jil.Operand? field_operand(Self&! self, sem.NodeId node, Bool explicit_move) {
         guard self.checked_field(node) is .some(leaf) else { return null; }
         guard leaf.access_kind(self.lowerer.store, explicit_move) is .some(kind) else { return null; }
-        guard self.field_place(node, leaf, kind) is .some(result) else { return null; }
+        guard self.field_place(node, leaf, .read(kind)) is .some(result) else { return null; }
         if (kind == .move_value) {
             self.lowerer.program.ir_field_moves += 1;
             return jil.move_operand_value(jil.MoveOperand(place = result));
@@ -259,7 +316,7 @@ public extend body.BodyLowerer {
         guard info.data is .handle_type(handle) else { return null; }
         if (handle.kind != .reference || handle.element != leaf.element) { return null; }
         ownership.Kind kind = if info.is_mutable { .exclusive_borrow } else { .shared_borrow };
-        guard self.field_place(node, leaf, kind) is .some(result) else { return null; }
+        guard self.field_place(node, leaf, .read(kind)) is .some(result) else { return null; }
         self.lowerer.program.ir_field_borrows += 1;
         return result;
     }

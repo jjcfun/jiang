@@ -371,6 +371,18 @@ public const std.jiang.IntegerOperation[1] operations = [
 验证通过后才按源码顺序求值并生成 JIL 投影，保留原始存储和字段声明，交给借用检查及析构流程。
 自定义下标、捕获环境和需要转换的句柄仍由宿主处理。
 
+### 赋值与覆盖
+
+[赋值下降](../../src/compiler/jil/lower/assignment.jiang)在同一张投影图上处理字段和内建下标写入。
+入口的最后一个参数代表延迟求值的右侧。普通赋值由 `jiang.assigned_value` 生成新值。
+复合赋值先用 `ownership.copy` 读取目标，再由 `jiang.update_value` 结合旧值和右侧计算新值。
+两者最终都用 `place.store` 写回原位置。验证时同时检查位置、旧值、右侧输入和写回值的身份，
+即使替换后的类型相同也不能绕过计算或写入另一个字段。运算、隐式转换和提前退出仍沿用宿主语义。
+
+对有析构义务的局部值或按值形参的静态字段，右侧成功后才替换旧值。
+借用检查之后由 [JIL 析构处理](jil.md#drop-elaboration) 根据字段是否已经移出决定是否析构。
+通过引用、动态下标或全局存储写入的目标不复用局部字段的初始化标记。
+
 ### 内建索引投影
 
 [索引下降](../../src/compiler/jil/lower/index_access.jiang)按容器的逻辑类型确定元素位置。
@@ -593,7 +605,7 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
   内层表达式也能退出，发射时同步维护活动的局部变量与延迟清理，兄弟分支共享外层状态。
 - `jiang.assign`、`jiang.destructure`、`jiang.guard` 和 `jiang.eval` 保留语句的求值顺序。
   [发射器](../../src/compiler/jil/lower/scope.jiang) 复用已有的表达式、条件和投影转换。
-  赋值目标、模式引入的多个绑定、闭包捕获、任务布局和错误传播仍依赖宿主语义及 JIL 控制流。
+  构造器自身的初始化、模式引入的多个绑定、闭包捕获、任务布局和错误传播仍依赖宿主语义及 JIL 控制流。
 
 完整块在写入 JIL 前验证。除通用的类型与支配检查外，还要核对输入顺序、相邻的初始化目标和
 每次延迟清理的前驱，包括出口消费的最后一条链。[反例](../../test/compiler/ir/framework/run/scope.jiang)
@@ -681,8 +693,9 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 内的条件分支，包含循环头的条件跳转。比较和跳转不计入算术操作数。
 
 `ir_field_copies`、`ir_field_moves`、`ir_field_borrows` 分别统计按字段复制、移动和直接借用的次数，
-`ir_field_derefs` 统计这些访问经过的引用解引用次数。`ir_indexed_fields` 统计其中接在
-内建下标之后的字段访问。`ir_constant_indices` 和 `ir_dynamic_indices`
+`ir_field_derefs` 统计投影链经过的引用解引用次数。`ir_indexed_fields` 统计同时含内建下标和字段的访问。
+`ir_projection_stores` 统计字段或内建下标写入次数，`ir_projection_updates` 统计其中的复合赋值。
+`ir_constant_indices` 和 `ir_dynamic_indices`
 统计经验证并下降的内建固定与动态索引投影次数。`ir_direct_calls` 统计通过调用片段
 验证的同步直接调用，`ir_generic_calls` 统计其中携带具体实例编号的调用次数，同一实例可出现多次。
 `ir_call_lifetime_flows` 统计这些调用向 JIL 传递的生命周期关系数，`ir_shared_arguments`

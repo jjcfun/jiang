@@ -93,6 +93,12 @@ borrow check 负责在 drop elaboration 前证明已有 move/drop/use 不变量�
 sema drop query 判断是否需要 runtime drop，再按 layout drop category 改写 CFG；backend 只消费
 elaborated JIL，不再自行推导析构顺序。
 
+局部值和按值形参中的静态资源字段在覆盖时需要区分旧值是否仍然存在。右侧先求值到临时位置，
+成功后才发出带 `replace_field` 的赋值。若右侧抛错，清理路径仍能看见原字段的初始化状态。
+覆盖和 `StorageDead` 共用按初始化标记分支的清理逻辑。标记为真时先清零再析构，为假时直接
+进入后续块。交给析构操作的投影标记只包含严格子路径，避免重复读取刚清零的目标标记，同时
+保留子字段部分移动的信息。两条路径在原始赋值处合流，恢复新值的初始化标记。
+
 ## Verifier
 
 `jil/verifier.jiang` 是所有 JIL pass 共用的结构 gate。当前固定检查：
