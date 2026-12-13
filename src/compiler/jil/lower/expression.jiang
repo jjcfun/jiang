@@ -27,6 +27,7 @@ alias body_context = import "./body.jiang";
 alias * = import "./body.jiang";
 alias package = import "./package.jiang";
 alias control_flow = import "./control_flow.jiang";
+alias scope = import "./scope.jiang";
 alias integer_function = import "./integer_function.jiang";
 alias task = import "./task.jiang";
 alias ownership = import "./ownership.jiang";
@@ -404,7 +405,7 @@ public extend body_context.BodyLowerer {
     public Void lower_root(Self&! self, sem.NodeId root) {
         sem.Node node = self.lowerer.model.node(root);
         if (node.data is .block(block)) {
-            self.lower_scoped_block(block, null, self.span);
+            self.lower_scoped_block(root, block, null, self.span);
             return;
         }
         self.assign_return_value(root);
@@ -415,37 +416,52 @@ public extend body_context.BodyLowerer {
     }
 
     /// 根块将尾表达式写入返回值，其余块写入调用方提供的目标。所有分支共享词法清理边界。
-    Void lower_scoped_block(Self&! self, sem.Block block, jil.Place? destination, token.Span block_span) {
+    Void lower_scoped_block(
+        Self&! self, sem.NodeId id, sem.Block block, jil.Place? destination, token.Span block_span
+    ) {
         types.EffectSet saved_effects = self.enter_block_effects(block.effects);
-        list.ArrayList<jil.LocalId> scope_locals! = list.ArrayList<jil.LocalId>();
         Int defer_depth = self.active_defers.len();
-        Int index! = 0;
-        while (index < block.statements.length && !self.builder.terminated) {
-            self.lower_statement_node(block.statements[index], scope_locals$.mut_ref());
-            index += 1;
-        }
-        // 没有尾表达式时，借用逃逸等清理诊断仍需指向结束局部存储的词法块。
-        token.Span span! = block_span;
-        if (!self.builder.terminated) {
-            if block.result is .some(result) {
-                span = self.lowerer.model_span(result);
-                if destination is .some(place) { self.lower_into_place(result, place); }
-                else { self.assign_return_value(result); }
-            } else if destination is .some(place) {
-                self.builder.push_assign(place, self.unit_rvalue(span), span);
+        if (self.lowerer.program.experimental_ir) {
+            self.lower_scope_ir(id, block, destination, block_span);
+        } else {
+            list.ArrayList<jil.LocalId> locals! = list.ArrayList<jil.LocalId>();
+            for statement in block.statements {
+                if (self.builder.terminated) { break; }
+                self.lower_statement_node(statement, locals$.mut_ref());
             }
-        }
-        if (!self.builder.terminated) {
-            self.emit_deferred_from(defer_depth);
-            self.end_scope(scope_locals$.ref(), span);
-            if (destination == null) {
-                self.push_active_storage_dead_from(0, span);
-                if (block.result == null) { self.finish_unit_return(span); }
-                else { self.finish_return(false, span); }
+            if (!self.builder.terminated) {
+                token.Span span = self.lower_scope_result(block.result, destination, block_span);
+                if (!self.builder.terminated) {
+                    self.emit_deferred_from(defer_depth);
+                    self.finish_scope(locals$.ref(), span, destination == null, block.result == null);
+                }
             }
         }
         self.restore_active_defers(defer_depth);
         self.current_effects = saved_effects;
+    }
+
+    /// 无尾表达式时，借用逃逸等清理诊断仍需指向结束局部存储的词法块。
+    public token.Span lower_scope_result(
+        Self&! self, sem.NodeId? result, jil.Place? destination, token.Span span
+    ) {
+        if result is .some(value) {
+            if destination is .some(place) { self.lower_into_place(value, place); }
+            else { self.assign_return_value(value); }
+            return self.lowerer.model_span(value);
+        }
+        if destination is .some(place) { self.builder.push_assign(place, self.unit_rvalue(span), span); }
+        return span;
+    }
+
+    public Void finish_scope(
+        Self&! self, list.ArrayList<jil.LocalId>& locals, token.Span span, Bool root, Bool unit
+    ) {
+        self.end_scope(locals, span);
+        if (!root) { return; }
+        self.push_active_storage_dead_from(0, span);
+        if (unit) { self.finish_unit_return(span); }
+        else { self.finish_return(false, span); }
     }
 
     public types.EffectSet enter_block_effects(Self&! self, sem.EffectSet effects) {
@@ -462,7 +478,9 @@ public extend body_context.BodyLowerer {
     ) {
         sem.Node node = self.lowerer.model.node(node_id);
         if (node.data is .let_stmt(let_stmt)) {
-            scope_locals.add(self.lower_let(node_id, let_stmt));
+            jil.LocalId local = self.open_local(node_id, let_stmt);
+            scope_locals.add(local);
+            if let_stmt.initializer is .some(value) { self.initialize_local(node_id, let_stmt, local, value); }
             return;
         }
         if (node.data is .destructure_stmt(destructure)) {
@@ -542,34 +560,37 @@ public extend body_context.BodyLowerer {
         self.active_defers.add(defer_stmt.body);
     }
 
-    public jil.LocalId lower_let(Self&! self, sem.NodeId node_id, sem.Let let_stmt) {
+    public jil.LocalId open_local(Self&! self, sem.NodeId node_id, sem.Let let_stmt) {
         jil.LocalId local_id = self.jil_local_for_model(let_stmt.local_id);
         self.active_locals.add(local_id);
         self.push_storage_live(local_id, self.lowerer.model_span(node_id));
-        if (let_stmt.initializer is .some(initializer)) {
-            sem.Local local = self.model_local(let_stmt.local_id);
-            if (let_stmt.is_const && !self.expression_only) {
-                if (self.deferred_const_operand(local.def_id) is .some(operand)) {
-                    self.builder.push_assign(self.place_for_local(local_id),
-                        jil.use_rvalue(jil.UseRvalue(value = operand)), self.lowerer.model_span(node_id));
-                    return local_id;
-                }
-                guard self.lowerer.store.comptime_store.const_value(local.def_id) is .some(value) else {
-                    self.unsupported_operand(node_id);
-                    return local_id;
-                }
-                self.lower_comptime_value_into_place(node_id, value, self.place_for_local(local_id));
-                return local_id;
-            }
-            self.lower_into_place(initializer, self.place_for_local(local_id));
-            sem.Node value = self.lowerer.model.node(initializer);
-            if (!local.mutable_binding && value.data is .lambda_expr(_)) {
-                self.known_lambda_initializers.set(
-                    let_stmt.local_id.to_index(), initializer
-                );
-            }
-        }
         return local_id;
+    }
+
+    public Void initialize_local(
+        Self&! self, sem.NodeId node_id, sem.Let let_stmt, jil.LocalId local_id, sem.NodeId initializer
+    ) {
+        sem.Local local = self.model_local(let_stmt.local_id);
+        if (let_stmt.is_const && !self.expression_only) {
+            if (self.deferred_const_operand(local.def_id) is .some(operand)) {
+                self.builder.push_assign(self.place_for_local(local_id),
+                    jil.use_rvalue(jil.UseRvalue(value = operand)), self.lowerer.model_span(node_id));
+                return;
+            }
+            guard self.lowerer.store.comptime_store.const_value(local.def_id) is .some(value) else {
+                self.unsupported_operand(node_id);
+                return;
+            }
+            self.lower_comptime_value_into_place(node_id, value, self.place_for_local(local_id));
+            return;
+        }
+        self.lower_into_place(initializer, self.place_for_local(local_id));
+        sem.Node value = self.lowerer.model.node(initializer);
+        if (!local.mutable_binding && value.data is .lambda_expr(_)) {
+            self.known_lambda_initializers.set(
+                let_stmt.local_id.to_index(), initializer
+            );
+        }
     }
 
     public Void lower_destructure(Self&! self,
@@ -1109,7 +1130,7 @@ public extend body_context.BodyLowerer {
                 self.lower_nested_comptime_block(node_id, block, destination);
                 return;
             }
-            self.lower_scoped_block(block, destination, self.lowerer.model_span(node_id));
+            self.lower_scoped_block(node_id, block, destination, self.lowerer.model_span(node_id));
             return;
         }
         if (node.data is .call(call)) {
@@ -1746,7 +1767,7 @@ public extend body_context.BodyLowerer {
         self.comptime_return_target = exit_block;
         self.comptime_active_depth = active_depth;
         self.comptime_defer_depth = defer_depth;
-        self.lower_scoped_block(block, self.place_for_local(result), span);
+        self.lower_scoped_block(node_id, block, self.place_for_local(result), span);
         if (!self.builder.terminated) {
             self.builder.finish_block(self.goto_terminator(exit_block), span);
         }

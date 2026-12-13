@@ -1,0 +1,132 @@
+#doc(module)
+    词法块以延迟输入保留求值顺序。局部存储先于初始化生效，defer 形成单向 SSA 链。
+    正常出口在取得块值后逆序展开该链，跨块出口还要清理外层作用域。
+#end
+
+import ir;
+alias list = import "../../support/list.jiang";
+
+public struct Ops: Copyable {
+    public ir.OperationName scope;
+    public ir.OperationName local;
+    public ir.OperationName reserve;
+    public ir.OperationName initialize;
+    public ir.OperationName postpone;
+    public ir.OperationName evaluate;
+    public ir.OperationName assign;
+    public ir.OperationName destructure;
+    public ir.OperationName guard_op;
+    public ir.OperationName finish;
+    public ir.OperationName yield_value;
+    public ir.OperationName ret;
+    public ir.OperationName raise;
+    public ir.OperationName stop;
+    public ir.OperationName resume;
+    ir.Type source;
+    ir.Type pending;
+
+    public Ops define(ir.Context&! ctx, ir.Dialect d) {
+        ir.Type[0] empty = [];
+        ir.Type[1] source = [ctx.intern_type(d, "statement")];
+        ir.Type[1] binding = [ctx.intern_type(d, "binding")];
+        ir.Type[1] pending = [ctx.intern_type(d, "pending_defer")];
+        ir.Type[2] exit = [pending[0], source[0]];
+        return Ops(
+            scope = ctx.define(d, "scope", .effectful, empty[..], empty[..], 1)$.some(),
+            local = ctx.define(d, "local", .effectful, source[..], binding[..])$.some(),
+            reserve = ctx.define(d, "reserve", .effectful, source[..], empty[..])$.some(),
+            initialize = ctx.define(d, "initialize", .effectful, binding[..], empty[..])$.some(),
+            postpone = ctx.define(d, "defer", .effectful, exit[..], pending[..])$.some(),
+            evaluate = ctx.define(d, "eval", .effectful, source[..], empty[..])$.some(),
+            assign = ctx.define(d, "assign", .effectful, source[..], empty[..])$.some(),
+            destructure = ctx.define(d, "destructure", .effectful, source[..], empty[..])$.some(),
+            guard_op = ctx.define(d, "guard", .effectful, source[..], empty[..])$.some(),
+            finish = ctx.define(d, "end_scope", .terminator, pending[..], empty[..])$.some(),
+            yield_value = ctx.define(d, "yield_value", .terminator, exit[..], empty[..])$.some(),
+            ret = ctx.define(d, "scope_return", .terminator, exit[..], empty[..])$.some(),
+            raise = ctx.define(d, "scope_throw", .terminator, exit[..], empty[..])$.some(),
+            stop = ctx.define(d, "scope_break", .terminator, exit[..], empty[..])$.some(),
+            resume = ctx.define(d, "scope_continue", .terminator, exit[..], empty[..])$.some(),
+            source = source[0], pending = pending[0]
+        );
+    }
+
+    public ir.Body create(self, ir.Context&! ctx, Int inputs, ir.Location origin) {
+        ir.Body body! = ir.Body.create(ctx, self.scope, origin);
+        list.ArrayList<ir.Type> args! = list.ArrayList<ir.Type>(inputs + 1);
+        args.add(self.pending);
+        for Int i in 0..inputs { args.add(self.source); }
+        ir.Region region = body.region(body.root(), 0);
+        body.add_block(region, args.slice());
+        return body;
+    }
+
+    public Bool exits(self, ir.OperationName name) {
+        return name == self.ret || name == self.raise || name == self.stop || name == self.resume;
+    }
+
+    /// 槽位从零开始。块参数零表示进入此块时还没有注册任何本层清理。
+    public ir.Value append(
+        self, ir.Context& ctx, ir.Body&! body, ir.Value pending, ir.OperationName name, Int slot, ir.Location loc
+    ) {
+        ir.Block entry = body.block(0);
+        if (name == self.finish) {
+            ir.Value[1] last = [pending];
+            body.append(ctx, entry, name, last[..], loc);
+            return pending;
+        }
+        ir.Value[2] args = [pending, body.argument(entry, slot + 1)];
+        Int start = if name == self.postpone || name == self.yield_value || self.exits(name) { 0 } else { 1 };
+        ir.Operation op = body.append(ctx, entry, name, args[start..], loc);
+        if (name == self.postpone) { return body.result(op); }
+        if (name == self.local) {
+            ir.Value[1] binding = [body.result(op)];
+            body.append(ctx, entry, self.initialize, binding[..], loc);
+        }
+        return pending;
+    }
+
+    /// 通用 SSA 验证允许引用更早的同型值。此处还要拒绝跳过清理、交换输入或改写初始化目标。
+    public Bool valid(self, ir.Context& ctx, ir.Body& body) {
+        if (body.name(body.root()) != self.scope || body.block_count() != 1 || ir.verify(ctx, body) != null) {
+            return false;
+        }
+        ir.Block entry = body.block(0);
+        Int count = body.argument_count(entry);
+        if (count == 0 || body.type_of(body.argument(entry, 0)) != self.pending) { return false; }
+        ir.Value pending! = body.argument(entry, 0);
+        Int index! = 1;
+        ir.Operation? cursor! = body.first(entry);
+        while cursor is .some(op) {
+            ir.OperationName name = body.name(op);
+            if (name == self.finish) { return index == count && body.input(op, 0) == pending; }
+            if (index >= count) { return false; }
+            ir.Value input = body.argument(entry, index);
+            index += 1;
+            cursor = body.next(op);
+            if (self.exits(name) || name == self.yield_value || name == self.postpone) {
+                if (body.input(op, 0) != pending || body.input(op, 1) != input) { return false; }
+                if (name != self.postpone) { return self.exits(name) || index == count; }
+                pending = body.result(op);
+                continue;
+            }
+            if (name != self.local && name != self.reserve && name != self.evaluate && name != self.assign
+                && name != self.destructure && name != self.guard_op) { return false; }
+            if (body.input(op, 0) != input) { return false; }
+            if (name != self.local) { continue; }
+            guard cursor is .some(init_op) else { return false; }
+            if (body.name(init_op) != self.initialize || body.input(init_op, 0) != body.result(op)) { return false; }
+            cursor = body.next(init_op);
+        }
+        return false;
+    }
+}
+
+/// 只在验证后使用。初始化通过绑定回溯声明，其他操作的末尾输入直接对应源码。
+public Int slot(ir.Body& body, ir.Operation op) {
+    ir.Value value = body.input(op, body.input_count(op) - 1);
+    if body.definition(value) is .argument(_, n) { return n - 1; }
+    guard body.definition(value) is .result(local, _) else { assert(false); return 0; }
+    guard body.definition(body.input(local, 0)) is .argument(_, n) else { assert(false); return 0; }
+    return n - 1;
+}
