@@ -561,8 +561,7 @@ a.length; // 编译错误：a 已经 move
 覆盖。每个 target 在一条 attribute 中必须唯一；同 Shape 的多个候选来源使用
 `left & right` 逐位取得共同最短 region，多-slot source 使用 `(left, right)` 构造
 product shape。
-`@life` 与 `@where` 分离：`@where` 只描述类型、trait 和 associated type 约束，
-`@life` 只描述 lifetime 来源覆盖。
+`@where` 描述类型、常量、trait 和关联项约束。`@life` 描述 lifetime 来源覆盖。
 
 常用 lifetime 名：
 
@@ -802,6 +801,13 @@ const generic 参数的 canonical 约束语法是 `@where(K: const Type)`，例�
 到同一条 Semantic Model predicate。这里 `const Type` 是一种约束 kind，不是 trait；const generic 名字
 绑定在 value namespace，可在表达式中使用，不能作为类型名使用。重复的同类型约束会去重，
 类型不一致时报 `conflicting_const_constraint`。
+
+函数的 `@where(N == quantity)` 和 `@where(N != quantity)` 按调用实例中的常量绑定检查。
+对于 `N: const T`，声明阶段保留具名常量自身的类型。调用确定 `T` 后，等式要求类型和值都匹配。
+例如 `quantity` 是值为 3 的 `Int` 时，`<Int, 3>` 满足等式，`<Int32, 3>` 不满足。
+当两侧都是常量形参时，分别读取当前调用绑定的值。约束失败在调用点报告
+`generic_constraint_not_satisfied`。
+
 trait associated item 也可以使用同一形式表达编译期值约束，例如
 `associated kind: const DomainKind`。
 
