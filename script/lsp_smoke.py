@@ -1078,6 +1078,43 @@ def check_dependency_roots(binary, directory):
     assert [item["version"] for item in dep_diagnostics] == [1, 2], diagnostics
 
 
+def check_dialect_diagnostics(binary):
+    """检查跨包方言的编辑恢复、编译期诊断和保存时的借用检查。"""
+    fixtures = Path(__file__).resolve().parents[1] / "test/compiler/ir/framework"
+    main = fixtures / "run/geometry_language/main.jiang"
+    uri = main.as_uri()
+    valid = main.read_text(encoding="utf-8")
+    malformed = valid.replace("ref(), 1, 4)", "ref(), 1, 4), 5", 1)
+    conflict = (fixtures / "fail/geometry_borrow/main.jiang").read_text(encoding="utf-8")
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}},
+        {"jsonrpc": "2.0", "method": "textDocument/didOpen",
+         "params": {"textDocument": {"uri": uri, "languageId": "jiang", "version": 1, "text": valid}}},
+    ]
+    for version, text in enumerate((malformed, valid, conflict, valid), 2):
+        messages.append({"jsonrpc": "2.0", "method": "textDocument/didChange",
+                         "params": {"textDocument": {"uri": uri, "version": version},
+                                    "contentChanges": [{"text": text}]}})
+        if version >= 4:
+            messages.append({"jsonrpc": "2.0", "method": "textDocument/didSave",
+                             "params": {"textDocument": {"uri": uri}}})
+    messages += [{"jsonrpc": "2.0", "id": 2, "method": "shutdown"},
+                 {"jsonrpc": "2.0", "method": "exit"}]
+    process = subprocess.run([binary, "lsp"], input=b"".join(map(frame, messages)),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, check=False)
+    assert process.returncode == 0, (process.returncode, process.stderr.decode())
+    diagnostics = [item["params"] for item in responses(process.stdout)
+                   if item.get("method") == "textDocument/publishDiagnostics" and item["params"]["uri"] == uri]
+    assert [item["version"] for item in diagnostics] == [1, 2, 3, 4, 4, 5], diagnostics
+    assert all(not diagnostics[i]["diagnostics"] for i in (0, 2, 3, 5)), diagnostics
+    syntax = diagnostics[1]["diagnostics"]
+    assert [item["code"] for item in syntax] == ["custom_syntax_error"], syntax
+    assert syntax[0]["range"]["start"] == {"line": 14, "character": 78}, syntax
+    assert any(item["code"] == "mutable_borrow_conflict" and
+               item["range"]["start"] == {"line": 18, "character": 27}
+               for item in diagnostics[4]["diagnostics"]), diagnostics
+
+
 def main():
     binary = sys.argv[1]
     with tempfile.TemporaryDirectory(prefix="jiang lsp ") as directory:
@@ -1153,6 +1190,7 @@ def main():
         check_imported_hover_documentation(binary, directory)
         check_request_lifecycle(binary, directory)
         check_frontend_and_save_diagnostics(binary, directory)
+        check_dialect_diagnostics(binary)
         check_dependency_roots(binary, directory)
     print("PASS jiang lsp smoke")
 
