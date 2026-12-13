@@ -362,8 +362,11 @@ public const std.jiang.IntegerOperation[1] operations = [
 [成员访问测试](../../test/compiler/ir/framework/run/member.jiang) 从源程序生成语义模型，
 显式构造源级操作和目标体。开启 `--experimental-ir` 后，
 [字段下降](../../src/compiler/jil/lower/field_access.jiang)直接复用已检查的字段选择，
-接管局部变量和形参上的静态字段链。验证后沿 SSA 输入恢复 JIL 的根存储、解引用和字段声明，
-交给原有检查与析构流程。含下标的字段链、临时接收者、捕获环境和句柄转换仍由宿主组合。
+接管局部变量、形参和内建下标结果上的字段链。对于 `data.rows[i].value`，先根据已经选定的
+字段验证 `.value` 及其所有权操作，再按源码顺序求值基址和下标。宿主将下标位置的投影和
+已验证的字段投影拼成同一条 JIL 路径，保留原始存储、动态下标局部变量和字段声明，
+交给原有检查与析构流程。此处仍由宿主连接两个方言片段。自定义下标、捕获环境、
+需要转换的句柄和直接以临时值为接收者的字段链沿用原路径。
 
 ### 内建索引投影
 
@@ -409,7 +412,12 @@ public const std.jiang.IntegerOperation[1] operations = [
 函数指针、闭包、动态分派和异步调用使用 `jiang.call_contract` 绑定逻辑签名，无需指定静态目标。
 同步闭包的环境占用块参数零，契约的第一个用户参数对应块参数一。异步调用保留独立的逻辑参数表，
 不把续体算作用户参数。JIL 验证器和借用检查先选择逻辑参数表，再按索引读取来源和目标。
-这条路径验证契约和参数位置，实参转换与物理 ABI 的生成仍由宿主负责。
+间接调用按逻辑形参复用直接调用的重借用规则。已有的可变引用或切片传给共享形参时，
+后续调用仍能复用原位置，显式移动继续消费来源。见[连续调用测试](../../test/lang/lifetime/run/indirect_shared_reborrow.jiang)。
+方言比较已求值实参与形参的外层权限。即使没有返回生命周期关系，独占引用或切片
+传给共享形参时也会构造并验证 `ownership.share`。如果宿主已经生成了共享视图，就不再
+重复收窄。合成的函数指针适配器同类型转发参数，其局部编号属于适配器自身。其他实参转换
+和物理 ABI 的生成仍由宿主负责。见[调用与借用样例](../../test/compiler/ir/framework/ownership_program.jiang)。
 
 查询和 JIL 下降共用[实参选择与签名替换](../../src/compiler/analysis/signature.jiang)。
 对于实参已经具体化、无需动态分派的泛型直接调用，`#jiang.callee` 同时携带声明符号和
@@ -625,12 +633,14 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 内的条件分支，包含循环头的条件跳转。比较和跳转不计入算术操作数。
 
 `ir_field_copies`、`ir_field_moves`、`ir_field_borrows` 分别统计按字段复制、移动和直接借用的次数，
-`ir_field_derefs` 统计这些访问经过的引用解引用次数。`ir_constant_indices` 和 `ir_dynamic_indices`
+`ir_field_derefs` 统计这些访问经过的引用解引用次数。`ir_indexed_fields` 统计其中接在
+内建下标之后的字段访问。`ir_constant_indices` 和 `ir_dynamic_indices`
 统计经验证并下降的内建固定与动态索引投影次数。`ir_direct_calls` 统计通过调用片段
 验证的同步直接调用，`ir_generic_calls` 统计其中携带具体实例编号的调用次数，同一实例可出现多次。
 `ir_call_lifetime_flows` 统计这些调用向 JIL 传递的生命周期关系数，`ir_shared_arguments`
 统计其中由独占收窄为共享的实参数。`ir_abi_lifetime_flows` 单独统计经 `jiang.call_contract`
-传递的关系数，`ir_async_lifetime_flows` 为其中使用异步签名的子集。`ir_reborrows` 合计
+传递的关系数，`ir_async_lifetime_flows` 为其中使用异步签名的子集。`ir_abi_shared_arguments`
+单独统计通过调用契约验证的权限收窄次数，包含没有返回生命周期关系的调用。`ir_reborrows` 合计
 两条路径显式记录的重借用关系数。一次调用可以有多条关系。
 `ir_instance_requests` 和 `ir_dependent_requests` 分别统计运行期可达性分析对已绑定调用和
 需要外层替换的调用发出的实例请求。包入口和协程派生后都可能扫描同一条边，计数含缓存命中。
