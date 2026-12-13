@@ -128,7 +128,7 @@ public struct IntegerLowering: Movable {
             self.ctx$.ref(), expr.block, self.lowered.cmpi, operands[..], condition, attrs[..]);
     }
 
-    public ir.Block? begin_if(
+    public ir.Operation? begin_if(
         Self&! self, IntegerExpression&! expr, sem.BinaryOp op, ir.Value left, ir.Value right,
         ir.Location condition, ir.Location loc
     ) {
@@ -137,21 +137,23 @@ public struct IntegerLowering: Movable {
         ir.Value[1] flag = [expr.body.result(cmp)];
         ir.Region region = expr.body.parent_region(expr.block);
         ir.Type[0] empty = [];
-        ir.Type[1] result = [self.element];
-        ir.Block yes = expr.body.add_block(region, empty[..]);
+        // 先分配继续执行的块。构造与消费都通过后继边选择路径。
         ir.Block no = expr.body.add_block(region, empty[..]);
-        ir.Block join = expr.body.add_block(region, result[..]);
+        ir.Block yes = expr.body.add_block(region, empty[..]);
         ir.Block[2] arms = [yes, no];
-        expr.body.append(self.ctx$.ref(), expr.block, self.branches.cond_br, flag[..], loc, arms[..]);
-        expr.block = yes;
-        return join;
+        return expr.body.append(self.ctx$.ref(), expr.block, self.branches.cond_br, flag[..], loc, arms[..]);
+    }
+
+    public ir.Block add_join(self, IntegerExpression&! expr) {
+        ir.Region region = expr.body.parent_region(expr.block);
+        ir.Type[1] result = [self.element];
+        return expr.body.add_block(region, result[..]);
     }
 
     public Void finish_arm(self, IntegerExpression&! expr, ir.Value value, ir.Block join, ir.Location loc) {
         ir.Block[1] target = [join];
         ir.Value[1] args = [value];
         expr.body.append(self.ctx$.ref(), expr.block, self.branches.br, args[..], loc, target[..]);
-        expr.block = expr.body.next_block(expr.block)$.some();
     }
 
     public Bool is_compare(self, ir.OperationName name) { return name == self.lowered.cmpi; }
@@ -167,65 +169,95 @@ public struct IntegerLowering: Movable {
         };
     }
 
-    /// 这条发射路径将两条边的实参写入同一目的地，因此只接受直接汇合且结果只消费一次的菱形。
-    Bool valid_diamond(self, ir.Body& body, ir.Operation branch) {
-        ir.Block entry = body.parent_block(branch)$.some();
-        if (entry.index + 3 >= body.block_count() || body.input_count(branch) != 1) { return false; }
-        guard body.definition(body.input(branch, 0)) is .result(cmp, _) else { return false; }
-        if (body.name(cmp) != self.lowered.cmpi) { return false; }
-        ir.Block join = body.block(entry.index + 3);
-        if (body.argument_count(join) != 1) { return false; }
-        for Int i in 0..2 {
-            ir.Block arm = body.successor(branch, i);
-            if (arm.index != entry.index + i + 1 || body.argument_count(arm) != 0) { return false; }
-            guard body.last(arm) is .some(jump) else { return false; }
-            if (body.name(jump) != self.branches.br || body.successor(jump, 0) != join) { return false; }
-        }
-        guard body.first(join) is .some(user) else { return false; }
-        if (body.name(user) != self.function_ops.bind && body.name(user) != self.function_ops.ret) { return false; }
-        return body.input(user, 0) == body.argument(join, 0);
-    }
-
     public Bool convert_function(self, IntegerExpression&! expr) {
-        guard expr.body.last(expr.block) is .some(last) else { return false; }
-        if (expr.body.name(last) != self.function_ops.ret) { return false; }
         if (self.target.convert(self.ctx$.ref(), expr.body$.mut_ref()) != null) { return false; }
-        // 递归发射必须逐次消费每棵计算树，只有局部绑定和参数允许共享。
-        Int next! = 1;
-        ir.Block block! = expr.body.block(0);
-        for Int i in 1..expr.body.operation_count() {
-            ir.Operation op = expr.body.operation(i);
-            if (expr.body.parent_block(op) != block) { return false; }
-            ir.OperationName name = expr.body.name(op);
-            Bool arm = block.index != 0 && expr.body.argument_count(block) == 0;
-            if (name == self.branches.cond_br || name == self.branches.br) {
-                if (arm != (name == self.branches.br)) { return false; }
-                if (!arm && !self.valid_diamond(expr.body$.ref(), op)) { return false; }
-                guard expr.body.next_block(block) is .some(successor) else { return false; }
-                block = successor;
-            } else if (name == self.function_ops.bind || name == self.function_ops.ret) {
-                if (arm) { return false; }
-                if (block.index != 0 && expr.body.first(block) == op) {
-                    if (next != i) { return false; }
-                    next = i + 1;
-                    continue;
-                }
-            } else { continue; }
-            if (self.visit_tree(expr.body$.ref(), expr.body.input(op, 0), next) != i) { return false; }
-            next = i + 1;
+        ir.Body& body = expr.body$.ref();
+        ir.Block entry = expr.entry();
+        if (body.block_count() == 1) {
+            return body.name(body.last(entry)$.some()) == self.function_ops.ret && self.valid_block(body, entry);
         }
-        return next == expr.body.operation_count() && block == expr.block && expr.body.next_block(block) == null;
+        // 这条发射路径只消费结构化的前向边，循环与共享后继需要独立的处理。
+        list.ArrayList<Bool> seen! = list.ArrayList<Bool>(body.block_count());
+        for Int i in 0..body.block_count() { seen.add(false); }
+        if (!self.valid_path(body, entry, seen$.mut_ref())) { return false; }
+        for visited in seen.slice() {
+            if (!visited) { return false; }
+        }
+        return true;
     }
 
-    Int? visit_tree(self, ir.Body& body, ir.Value value, Int start) {
+    /// 值分支的两条边直接汇合。提前返回的真分支独立结束，假分支继续执行。
+    Bool valid_path(self, ir.Body& body, ir.Block start, list.ArrayList<Bool>&! seen) {
+        ir.Block block! = start;
+        while (!seen.get(block.index)) {
+            seen.set(block.index, true);
+            if (!self.valid_block(body, block)) { return false; }
+            ir.Operation term = body.last(block)$.some();
+            if (body.name(term) == self.function_ops.ret) { return true; }
+            if (body.name(term) != self.branches.cond_br || body.input_count(term) != 1) { return false; }
+            ir.Block yes = body.successor(term, 0);
+            ir.Block no = body.successor(term, 1);
+            if (yes == no || seen.get(yes.index) || seen.get(no.index)) { return false; }
+            ir.Operation other = body.last(no)$.some();
+            if (body.name(other) != self.branches.br) {
+                if (!self.valid_path(body, yes, seen)) { return false; }
+                block = no;
+                continue;
+            }
+            ir.Operation jump = body.last(yes)$.some();
+            if (body.name(jump) != self.branches.br) { return false; }
+            block = body.successor(jump, 0);
+            if (body.successor(other, 0) != block || body.argument_count(block) != 1) { return false; }
+            if (!self.valid_arm(body, yes, jump) || !self.valid_arm(body, no, other)) { return false; }
+            seen.set(yes.index, true);
+            seen.set(no.index, true);
+        }
+        return false;
+    }
+
+    Bool valid_arm(self, ir.Body& body, ir.Block block, ir.Operation jump) {
+        return self.visit_tree(body, body.input(jump, 0), body.first(block)$.some()) == jump;
+    }
+
+    /// 每棵计算树必须在消费者前按原顺序恰好求值一次。汇合参数只能直接给绑定或返回。
+    Bool valid_block(self, ir.Body& body, ir.Block block) {
+        ir.Operation? start! = body.first(block);
+        if (body.entry(body.parent_region(block)) != block && body.argument_count(block) != 0) {
+            ir.Operation user = start$.some();
+            if (body.name(user) != self.function_ops.bind && body.name(user) != self.function_ops.ret) { return false; }
+            if (body.input(user, 0) != body.argument(block, 0)) { return false; }
+            start = body.next(user);
+        }
+        ir.Operation? cursor! = start;
+        while cursor is .some(op) {
+            cursor = body.next(op);
+            ir.OperationName name = body.name(op);
+            if (name != self.function_ops.bind && name != self.function_ops.ret && name != self.branches.cond_br) {
+                continue;
+            }
+            ir.Value input = body.input(op, 0);
+            if (name == self.branches.cond_br) {
+                guard body.definition(input) is .result(cmp, _) else { return false; }
+                if (body.name(cmp) != self.lowered.cmpi) { return false; }
+            }
+            if (self.visit_tree(body, input, start$.some()) != op) { return false; }
+            start = cursor;
+        }
+        return start == null;
+    }
+
+    ir.Operation? visit_tree(self, ir.Body& body, ir.Value value, ir.Operation start) {
         guard body.definition(value) is .result(op, _) else { return null; }
-        if (op.index < start) { return null; }
-        Int next! = start;
+        if (body.parent_block(op) != body.parent_block(start)) { return null; }
+        ir.Operation next! = start;
         if (body.name(op) == self.function_ops.read) {
-            if body.definition(body.input(op, 0)) is .result(binding, _) {
-                if (body.name(binding) != self.function_ops.bind) { return null; }
-            } else if body.definition(body.input(op, 0)) is .argument(block, _) {
-                if (block.index != 0) { return null; }
+            switch body.definition(body.input(op, 0)) {
+                .result(binding, _) => {
+                    if (body.name(binding) != self.function_ops.bind) { return null; }
+                },
+                .argument(block, _) => {
+                    if (body.entry(body.parent_region(block)) != block) { return null; }
+                },
             }
         } else {
             for Int i in 0..body.input_count(op) {
@@ -233,8 +265,8 @@ public struct IntegerLowering: Movable {
                 next = end;
             }
         }
-        if (op.index != next) { return null; }
-        return next + 1;
+        if (op != next) { return null; }
+        return body.next(op);
     }
 
     public ir.Value append_constant(
@@ -316,6 +348,8 @@ public struct IntegerExpression: Movable {
         return value;
     }
 
+    public ir.Block entry(self) { return self.body.entry(self.body.region(self.body.root(), 0))$.some(); }
+
     public Bool is_constant(self, ir.OperationName name) { return name == self.lowered.constant; }
 
     /// 同一次绑定的多次读取共享 SSA 定义，JIL 中对应同一个参数或局部存储。
@@ -324,10 +358,13 @@ public struct IntegerExpression: Movable {
         if (self.body.name(op) != self.read) { return null; }
         ir.Value input = self.body.input(op, 0);
         if self.body.definition(input) is .argument(_, i) { return sem.LocalId.from_index(i); }
-        for Int i in self.body.argument_count(self.body.block(0))..self.bindings.len() {
+        return self.bound_local(input);
+    }
+
+    public sem.LocalId? bound_local(self, ir.Value input) {
+        for Int i in self.body.argument_count(self.entry())..self.bindings.len() {
             if (self.bindings.get(i) == input) { return sem.LocalId.from_index(i); }
         }
-        assert(false);
         return null;
     }
 
