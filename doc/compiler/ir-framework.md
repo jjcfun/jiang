@@ -369,7 +369,7 @@ public const std.jiang.IntegerOperation[1] operations = [
 方法的 `self` 在签名和表达式里可以有不同的类型 ID。匹配根存储时按声明身份、泛型实参、
 可变性和嵌套生命周期契约核对类型。确认一致后使用实际形参的类型构造解引用。
 验证通过后才按源码顺序求值并生成 JIL 投影，保留原始存储和字段声明，交给借用检查及析构流程。
-自定义下标、捕获环境和需要转换的句柄仍由宿主处理。
+自定义下标按调用处理。捕获环境和需要转换的句柄仍由宿主处理。
 
 ### 赋值与覆盖
 
@@ -396,6 +396,17 @@ public const std.jiang.IntegerOperation[1] operations = [
 
 协程改写分别查询基址和动态下标的帧布局。如果下标跨挂起点存活，JIL 投影记录帧指针和字段编号，
 解释器与 LLVM 后端从对应的帧字段读取它。留在栈上的下标继续使用局部槽。
+
+### 自定义下标
+
+类型检查在下标节点上记录读取方法，写入时还在赋值节点上记录写入方法。两个节点分别保存自己的
+泛型实例信息。只读表达式不查询写入方法。简单赋值根据读取签名确定元素类型，只调用写入方法。
+复合赋值先保存基址与索引，读取旧值、计算右侧，再用同一个索引写回。
+
+同步访问器复用普通方法的 `jiang.call`、实例请求和生命周期契约。独占接收者携带原始位置，
+返回的借用沿调用契约追溯到接收者。访问器不会产生内建的 `place.index`。
+[下标用例](../../test/lang/control_flow/run/custom_subscript.jiang)检查两种接收者类型与求值顺序，
+[调用测试](../../test/compiler/ir/framework/run/call.jiang)检查重复访问复用同一实例。
 
 ### 从声明契约到调用点
 
@@ -697,7 +708,8 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 `ir_projection_stores` 统计字段或内建下标写入次数，`ir_projection_updates` 统计其中的复合赋值。
 `ir_constant_indices` 和 `ir_dynamic_indices`
 统计经验证并下降的内建固定与动态索引投影次数。`ir_direct_calls` 统计通过调用片段
-验证的同步直接调用，`ir_generic_calls` 统计其中携带具体实例编号的调用次数，同一实例可出现多次。
+验证的同步直接调用，`ir_subscript_calls` 统计其中的下标访问器，复合赋值包含读写两次调用。
+`ir_generic_calls` 统计其中携带具体实例编号的调用次数，同一实例可出现多次。
 `ir_call_lifetime_flows` 统计这些调用向 JIL 传递的生命周期关系数，`ir_shared_arguments`
 统计其中由独占收窄为共享的实参数。`ir_abi_lifetime_flows` 单独统计经 `jiang.call_contract`
 传递的关系数，`ir_async_lifetime_flows` 为其中使用异步签名的子集。`ir_abi_shared_arguments`

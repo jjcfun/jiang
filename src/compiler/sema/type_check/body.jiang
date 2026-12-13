@@ -60,6 +60,7 @@ public struct BodyCheck: Movable {
     type_ops_mod.TypeOps type_ops!;
     list.ArrayList<LocalInitBinding> local_init_states!;
     Int assignment_target_depth!;
+    sem.NodeId? write_only_target!;
     Int await_depth!;
     Int await_task_count!;
     sem.NodeId? catch_value_call!;
@@ -73,6 +74,7 @@ public struct BodyCheck: Movable {
         self.type_ops = type_ops;
         self.local_init_states = list.ArrayList<LocalInitBinding>();
         self.assignment_target_depth = 0;
+        self.write_only_target = null;
         self.await_depth = 0;
         self.await_task_count = 0;
         self.catch_value_call = null;
@@ -299,6 +301,7 @@ public struct BodyCheck: Movable {
     qid.TypeId check_decl_body(Self&! self, qid.DefId def_id, sem.NodeId root) {
         list.ArrayList<LocalInitBinding> saved_local_init_states! = self.clone_local_init_states();
         Int saved_assignment_target_depth = self.assignment_target_depth;
+        sem.NodeId? saved_write_only_target = self.write_only_target;
         types.EffectSet saved_effects = self.current_effects;
         qid.DefId? saved_body_def = self.current_body_def;
         self.bind_decl_param_types(def_id);
@@ -321,6 +324,7 @@ public struct BodyCheck: Movable {
 
         self.restore_local_init_states(saved_local_init_states$.ref());
         self.assignment_target_depth = saved_assignment_target_depth;
+        self.write_only_target = saved_write_only_target;
         self.current_effects = saved_effects;
         self.current_body_def = saved_body_def;
         return result;
@@ -432,6 +436,7 @@ public struct BodyCheck: Movable {
     Void begin_local_init_body(Self&! self, qid.DefId def_id) {
         self.local_init_states.clear();
         self.assignment_target_depth = 0;
+        self.write_only_target = null;
         if (!self.type_ops.state.ctx.store.model.has_body(def_id)) { return; }
         Int local_count = self.type_ops.state.ctx.store.model.body_local_count(def_id);
         Int index! = 0;
@@ -3027,15 +3032,19 @@ public struct BodyCheck: Movable {
     }
 
     qid.TypeId check_assign(Self&! self, sem.NodeId node_id, sem.Assign assign_stmt) {
+        sem.NodeId? saved_target = self.write_only_target;
+        self.write_only_target = if assign_stmt.op == .assign { assign_stmt.target } else { null };
         self.assignment_target_depth = self.assignment_target_depth + 1;
         qid.TypeId target_type = self.check_node(assign_stmt.target);
         self.assignment_target_depth = self.assignment_target_depth - 1;
+        self.write_only_target = saved_target;
         qid.TypeId value_type = self.check_node_expected(assign_stmt.value, target_type);
         Bool target_valid = self.is_assignment_target(assign_stmt.target);
         if (!target_valid) {
             self.type_ops.add_node_error(assign_stmt.target, "invalid assignment target", "invalid_assignment_target");
         } else {
             self.check_assignment_target_write_access(assign_stmt.target);
+            self.check_subscript_set(node_id, assign_stmt, target_type);
             self.check_executor_shared_state_write(assign_stmt.target);
             Bool initializes_local = self.assignment_initializes_local(assign_stmt);
             Bool reassigns_task = !initializes_local && self.type_ops.type_is_task(target_type);
@@ -3659,25 +3668,74 @@ public struct BodyCheck: Movable {
             is .some(function_type) else {
             return null;
         }
-        self.check_subscript_index_arg(index_access.index, index_type, member_def, member_type);
+        if (!self.valid_subscript_shape(member_def, function_type, 2)) {
+            self.type_ops.add_node_error(node_id, "subscript_get requires a receiver and one index",
+                "invalid_subscript_get");
+            return self.type_ops.state.ctx.store.types.invalid_type();
+        }
+        self.check_subscript_index_arg(index_access.index, index_type, member_type);
+        // 只写最外层下标时只需要读取方法的签名。基址和索引内部的访问仍然执行。
+        if (self.write_only_target != node_id) {
+            self.check_call_effects(node_id, function_type.effects);
+            _ mode = self.type_ops.state.ctx.store.model.function_signature_receiver_mode(member_def);
+            if (mode == .mutable_ref_receiver && !self.place_path_is_writable(index_access.base)) {
+                self.type_ops.add_node_error(index_access.base, "mutable receiver requires writable storage",
+                    "immutable_borrow_source");
+            }
+        }
         self.type_ops.state.ctx.store.typeck.select_member(node_id, member_def);
         self.record_member_receiver_instance(node_id, base_type, member_def);
         return function_type.result;
     }
 
-    Void check_subscript_index_arg(Self&! self,
-        sem.NodeId index_id,
-        qid.TypeId index_type,
-        qid.DefId member_def,
-        qid.TypeId function_type
-    ) {
-        Int param_offset = self.call_param_offset(member_def);
-        guard self.type_ops.state.ctx.store.types.function_type_head(function_type)
-            is .some(function_head) else { return; }
-        if (function_head.param_count <= param_offset) {
+    Bool valid_subscript_shape(self, qid.DefId member, types.FunctionTypeHead head, Int count) {
+        if (head.param_count != count || self.call_param_offset(member) != 1) { return false; }
+        return self.type_ops.state.ctx.store.model.function_signature_receiver_mode(member) != .move_receiver;
+    }
+
+    /// 下标节点保存读取方法，赋值节点独立保存写入方法及泛型实参。读取时不查找写入方法。
+    Void check_subscript_set(Self&! self, sem.NodeId node, sem.Assign stmt, qid.TypeId element) {
+        guard self.type_ops.state.ctx.store.model.node(stmt.target).data is .index_access(access) else { return; }
+        guard self.type_ops.state.ctx.store.typeck.member_selection(stmt.target) is .some(getter) else { return; }
+        qid.TypeId base = self.type_ops.state.ctx.store.typeck.node_type(access.base)$.some();
+        qid.SymbolId symbol = self.type_ops.state.ctx.store.symbols.intern("subscript_set");
+        guard self.type_ops.value_member_for_type(base, node.owner_def, symbol) is .some(setter) else {
+            self.type_ops.add_node_error(stmt.target, "indexed assignment requires subscript_set",
+                "missing_subscript_set");
             return;
         }
-        qid.TypeId expected = self.type_ops.state.ctx.store.types.function_type_param_at(function_type, param_offset);
+        if (!self.type_ops.def_accessible_from(setter, node.owner_def)) {
+            self.type_ops.add_node_error(stmt.target, "private definition is not accessible", "private_access");
+            return;
+        }
+        qid.TypeId method = self.member_type_for_base(base, setter);
+        guard self.type_ops.state.ctx.store.types.function_type_head(method) is .some(head) else {
+            self.type_ops.add_node_error(stmt.target, "subscript_set must be a method", "invalid_subscript_set");
+            return;
+        }
+        if (!self.valid_subscript_shape(setter, head, 3)
+            || !self.type_ops.is_unit_type(head.result)
+            || !self.type_ops.same_type_with_contracts(
+                self.type_ops.state.ctx.store.types.function_type_param_at(method, 2), element)) {
+            self.type_ops.add_node_error(stmt.target, "subscript_set must accept the indexed value and return Void",
+                "invalid_subscript_set");
+            return;
+        }
+        qid.TypeId read_method = self.member_type_for_base(base, getter);
+        if (!self.type_ops.same_type_with_contracts(
+            self.type_ops.state.ctx.store.types.function_type_param_at(read_method, 1),
+            self.type_ops.state.ctx.store.types.function_type_param_at(method, 1))) {
+            self.type_ops.add_node_error(access.index, "subscript index type does not match",
+                "subscript_index_type_mismatch");
+            return;
+        }
+        self.check_call_effects(stmt.target, head.effects);
+        self.type_ops.state.ctx.store.typeck.select_call_target(node, setter);
+        self.record_member_receiver_instance(node, base, setter);
+    }
+
+    Void check_subscript_index_arg(Self&! self, sem.NodeId index_id, qid.TypeId index_type, qid.TypeId method) {
+        qid.TypeId expected = self.type_ops.state.ctx.store.types.function_type_param_at(method, 1);
         if (!self.type_ops.value_assignable_to_expected(expected, index_id, index_type)) {
             self.type_ops.add_node_error(index_id, "subscript index type does not match", "subscript_index_type_mismatch");
         }

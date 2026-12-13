@@ -2034,11 +2034,21 @@ public extend body_context.BodyLowerer {
         list.ArrayList<jil.Place> places! = list.ArrayList<jil.Place>();
         self.add_receiver_call_operand(call, target_def, args$.mut_ref(), places$.mut_ref());
         self.add_call_arguments(node_id, call, target_def, function_type, args$.mut_ref(), places$.mut_ref());
+        self.emit_resolved_call(node_id, target_def, callee_args, function_type,
+            args$.ref(), places$.ref(), destination);
+    }
+
+    /// 普通调用与下标访问器共用实参绑定、实例需求、生命周期契约以及独占访问检查。
+    Void emit_resolved_call(
+        Self&! self, sem.NodeId node_id, qid.DefId target_def, FunctionRefArgs callee_args, qid.TypeId function_type,
+        list.ArrayList<jil.Operand>& args, list.ArrayList<jil.Place>& places, jil.Place destination,
+        Bool subscript = false
+    ) {
         if (self.function_type_is_async(function_type)) {
             self.lower_async_direct_call(
                 target_def,
                 callee_args.args,
-                self.lowerer.storage.operand_array(args$.ref()),
+                self.lowerer.storage.operand_array(args),
                 destination,
                 null,
                 self.lowerer.model_span(node_id)
@@ -2048,8 +2058,10 @@ public extend body_context.BodyLowerer {
         jil.BlockId next_block = self.builder.reserve_block(self.lowerer.model_span(node_id));
         jil.FunctionRef reference = callee_args.bind(target_def, function_type);
         jil.CallInstance instance! = .none();
-        jil.CallFlow[]&? flows = self.direct_call_flows(node_id, reference, args.slice(), instance$.mut_ref());
-        jil.Place[]& exclusive_places = self.lowerer.storage.place_array(places$.ref());
+        jil.CallFlow[]&? flows = self.direct_call_flows(
+            node_id, reference, args.slice(), instance$.mut_ref(), subscript
+        );
+        jil.Place[]& exclusive_places = self.lowerer.storage.place_array(places);
         self.builder.finish_block(jil.call_terminator_kind(jil.CallTerminator (
             callee = jil.direct_function_callee(reference),
             instance = instance,
@@ -2064,6 +2076,73 @@ public extend body_context.BodyLowerer {
             cleanup = null
         )), self.lowerer.model_span(node_id));
         self.builder.start_block(next_block);
+    }
+
+    public Bool lower_subscript_get(
+        Self&! self, sem.NodeId node, sem.IndexAccess access, jil.Place destination
+    ) {
+        guard self.lowerer.typeck.member_selection(node) is .some(getter) else { return false; }
+        jil.Place base = self.receiver_source_place(access.base, self.lowerer.model_span(access.base));
+        jil.LocalId index = self.index_local_for_expr(access.index);
+        self.emit_subscript_get(node, access, getter, base, index, destination);
+        return true;
+    }
+
+    Void emit_subscript_get(
+        Self&! self, sem.NodeId node, sem.IndexAccess access, qid.DefId getter,
+        jil.Place base, jil.LocalId index, jil.Place destination
+    ) {
+        FunctionRefArgs binding = self.function_call_args(node, node, getter);
+        qid.TypeId method = self.function_type_for_ref(getter, binding.args);
+        list.ArrayList<jil.Operand> args! = list.ArrayList<jil.Operand>(2);
+        list.ArrayList<jil.Place> places! = list.ArrayList<jil.Place>();
+        Bool mutating = self.function_self_receiver_mode(getter) == .mutable_ref_receiver;
+        if (mutating) { places.add(base); }
+        args.add(self.receiver_operand(access.base, mutating, base));
+        args.add(self.operand_for_place(self.place_for_local(index)));
+        self.emit_resolved_call(node, getter, binding, method, args$.ref(), places$.ref(), destination, true);
+    }
+
+    /// 复合赋值共享同一个基址与下标快照。读、右侧、写各求值一次，写入方法由赋值节点决定。
+    public Bool lower_subscript_assignment(Self&! self, sem.NodeId node, sem.Assign stmt) {
+        guard self.lowerer.typeck.call_target(node) is .some(setter) else { return false; }
+        guard self.lowerer.model.node(stmt.target).data is .index_access(access) else { return false; }
+        guard self.lowerer.typeck.member_selection(stmt.target) is .some(getter) else { return false; }
+        token.Span span = self.lowerer.model_span(stmt.target);
+        jil.Place base = self.receiver_source_place(access.base, self.lowerer.model_span(access.base));
+        jil.LocalId index = self.index_local_for_expr(access.index);
+        FunctionRefArgs binding = self.function_call_args(node, stmt.target, setter);
+        qid.TypeId method = self.function_type_for_ref(setter, binding.args);
+        list.ArrayList<jil.Operand> args! = list.ArrayList<jil.Operand>(3);
+        list.ArrayList<jil.Place> places! = list.ArrayList<jil.Place>();
+        Bool mutating = self.function_self_receiver_mode(setter) == .mutable_ref_receiver;
+        if (mutating) { places.add(base); }
+        jil.Operand value!;
+        if (stmt.op == .assign) {
+            value = if self.exclusive_param(setter, 1) {
+                self.exclusive_argument(stmt.value, method, 2, places$.mut_ref())
+            } else { self.lower_call_arg_operand(stmt.value, method, 2) };
+        } else {
+            guard support.binary_op_for_assign(stmt.op) is .some(op) else { self.mark_unsupported(node); return true; }
+            qid.TypeId element = self.type_for_node(stmt.target);
+            jil.LocalId old = self.add_temp(element, span);
+            self.emit_subscript_get(stmt.target, access, getter, base, index, self.place_for_local(old));
+            jil.Operand rhs = self.lower_to_operand(stmt.value);
+            if (self.builder.terminated) { return true; }
+            jil.LocalId next = self.add_temp(element, span);
+            jil.Operand lhs = self.operand_for_place(self.place_for_local(old));
+            self.builder.push_assign(self.place_for_local(next),
+                jil.binary_rvalue(jil.BinaryRvalue(op = op, lhs = lhs, rhs = rhs)), span);
+            value = self.operand_for_place(self.place_for_local(next));
+        }
+        if (self.builder.terminated) { return true; }
+        args.add(self.receiver_operand(access.base, mutating, base));
+        args.add(self.operand_for_place(self.place_for_local(index)));
+        args.add(value);
+        jil.LocalId unit = self.add_temp(self.lowerer.store.types.unit_type(), span);
+        self.emit_resolved_call(node, setter, binding, method,
+            args$.ref(), places$.ref(), self.place_for_local(unit), true);
+        return true;
     }
 
     public Void lower_atomic_builtin_call(

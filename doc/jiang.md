@@ -565,8 +565,8 @@ length 或 sentinel 保证时使用 `T[]&` / `T[:S]&`。
 零长度普通 slice 可以使用 null 数据指针，例如未分配的空 Vector；`pointer[0..0]` 和空 slice
 的零长度子切片均有效，但不能访问元素。带 sentinel 的空 slice 仍需保存末尾哨兵。
 
-除数组、slice、raw pointer 外，显式实现 `SubscriptGet` trait 的用户类型也支持 `value[index]`
-语法；如果该类型还显式实现 `SubscriptSet`，则支持 `value[index] = new_value`。
+用户类型可以用可见的 `subscript_get` 方法提供 `value[index]` 读取。写入还需要
+可写的接收者和匹配的 `subscript_set` 方法。两个方法的具体写法见下方的自定义下标示例。
 
 `^` owning pointer 可通过 `ptr$.dealloc()` 主动释放默认堆分配器上的对象；`&` 引用只是非 owning 引用，不参与释放。
 `ptr$.dealloc()` 是低层释放操作，不作为普通析构入口使用。目标语言的自动析构由作用域退出、`T^` 字段析构和类型的 `deinit()` 规则处理。
@@ -2647,26 +2647,29 @@ trait ByteSequence: Sequence {
 }
 ```
 
-内建的 `SubscriptGet` / `SubscriptSet` trait 可用于让用户类型支持 `value[index]` 与可选的 `value[index] = new_value`：
+自定义下标按方法名选择访问器。例如下面的类型可以用下标读取、写入和更新两个整数。
 
-```c
-public trait SubscriptGet {
-  associated Index: Equatable;
-  associated Value;
-
-  Value subscript_get(Index index);
+```jiang
+struct Pair {
+    Int[2] values!;
+    Int subscript_get(self, Int index) { self.values[index] }
+    Void subscript_set(Self&! self, Int index, Int value) { self.values[index] = value; }
 }
 
-public trait SubscriptSet: SubscriptGet {
-  Void subscript_set(Index index, Value value);
+Int main() {
+    Pair pair! = Pair(values = [1, 2]);
+    pair[0] = 4;
+    pair[0] += pair[1];
+    assert(pair[0] == 6);
+    return 0;
 }
 ```
 
-其中：
+读取只需 `subscript_get`。写入时，`subscript_set` 的索引类型须与读取方法一致，值类型须与读取
+结果一致，并返回 `Void`。简单写入不会调用读取方法。复合赋值先保存接收者和下标，读取旧值，
+计算右侧表达式，再把新值写回同一个位置。实际执行的方法都要满足可见性、借用和效果要求。
 
-- 读取 `value[index]` 会映射到 `subscript_get(...)`
-- 写入 `value[index] = new_value` 只有在类型显式实现 `SubscriptSet` 且实际提供 `subscript_set(...)` 时才成立
-- `Value` 是否带 `!` 不再自动推出“可写下标”；读写由 trait 显式区分
+下标方法的查找独立于普通 trait 约束。普通 trait 约束遵循以下规则。
 
 - `Int`、`Float`、`Double` 等数值类型可以被视为满足 `Numeric`
 - `Numeric` 本身不能直接写成 `Numeric x;`
