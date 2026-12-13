@@ -321,6 +321,80 @@ def check_completion(binary, directory):
     assert by_id[9]["result"] is None
 
 
+def check_lexical_completion(binary, directory):
+    uri = (Path(directory) / "lexical.jiang").as_uri()
+    text = """Int compute(Int local_param, Int? input) {
+    Int local_outer = local_param;
+    for Int local_index in 0..2 {
+        assert(local_index >= 0);
+    }
+    Fn<Int, Int> add = { local_arg => local_arg + local_outer };
+    if input is .some(local_match) {
+        Int local_inner = local_outer;
+        Bool local_outer = true;
+        assert(local_outer);
+        return local_inner + local_match;
+    } else {
+        assert(local_outer >= add(0));
+    }
+    guard input is .some(local_guard) else { return local_param; }
+    return local_outer + local_guard;
+}
+Int main() { compute(1, null) }
+"""
+
+    def complete(identifier, fragment):
+        before, after = fragment.split("|")
+        line, = (i for i, value in enumerate(text.splitlines()) if before + after in value)
+        character = text.splitlines()[line].index(before + after) + len(before)
+        return {"jsonrpc": "2.0", "id": identifier, "method": "textDocument/completion",
+                "params": {"textDocument": {"uri": uri}, "position": {"line": line, "character": character}}}
+
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}},
+        {"jsonrpc": "2.0", "method": "initialized", "params": {}},
+        {"jsonrpc": "2.0", "method": "textDocument/didOpen",
+         "params": {"textDocument": {"uri": uri, "languageId": "jiang", "version": 1, "text": text}}},
+        complete(2, "Int local_outer = local_|param"),
+        complete(3, "assert(local_|outer);"),
+        complete(4, "return local_inner + local_|match"),
+        complete(5, "else { return local_|param"),
+        complete(6, "return local_outer + local_|guard"),
+        complete(9, "assert(local_|index"),
+        complete(10, "=> local_|arg"),
+        complete(11, "assert(local_|outer >="),
+        {"jsonrpc": "2.0", "method": "textDocument/didSave", "params": {"textDocument": {"uri": uri}}},
+        complete(7, "return local_outer + local_|guard"),
+        {"jsonrpc": "2.0", "id": 8, "method": "shutdown"},
+        {"jsonrpc": "2.0", "method": "exit"},
+    ]
+    process = subprocess.run([binary, "lsp"], input=b"".join(map(frame, messages)),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, check=True)
+    items = responses(process.stdout)
+    assert not process.stderr, process.stderr.decode()
+    for item in items:
+        if item.get("method") == "textDocument/publishDiagnostics":
+            assert not item["params"]["diagnostics"], item
+    results = {item["id"]: item["result"] for item in items if "id" in item}
+
+    def labels(identifier):
+        return [item["label"] for item in results[identifier]]
+
+    outer = {"local_param", "local_outer"}
+    assert labels(2) == ["local_param"], results[2]
+    assert set(labels(9)) == outer | {"local_index"}, results[9]
+    assert set(labels(10)) == outer | {"local_arg"}, results[10]
+    assert set(labels(11)) == outer, results[11]
+    assert set(labels(3)) == outer | {"local_inner", "local_match"}, results[3]
+    assert labels(3).count("local_outer") == 1
+    assert next(item for item in results[3] if item["label"] == "local_outer")["detail"] == "Bool local_outer"
+    assert set(labels(4)) == set(labels(3)), results[4]
+    assert set(labels(5)) == outer, results[5]
+    for identifier in (6, 7):
+        assert set(labels(identifier)) == outer | {"local_guard"}, results[identifier]
+        assert next(item for item in results[identifier] if item["label"] == "local_outer")["detail"] == "Int local_outer"
+
+
 def check_dot_completion(binary, directory):
     root = Path(directory)
     (root / "dot helper.jiang").write_text(
@@ -342,7 +416,8 @@ def check_dot_completion(binary, directory):
                 '    User user = User(id = 1);\n'
                 f'    {expression}\n'
                 '    Int after = 1;\n'
-                '    return after;\n' + '}\n')
+                '    return after;\n}\n'
+                'User make() { User(id = 1) }\n')
 
     def completion(identifier, expression, character=None):
         return {"jsonrpc": "2.0", "id": identifier, "method": "textDocument/completion",
@@ -370,6 +445,17 @@ def check_dot_completion(binary, directory):
         change(6, 'Result second = .e'), completion(7, 'Result second = .e'),
         change(7, 'Result second = .;'),
         completion(8, 'Result second = .;', 4 + len('Result second = .')),
+        change(8, 'if (true) { User inner = User(id = 1); } inner.'),
+        completion(11, 'if (true) { User inner = User(id = 1); } inner.'),
+        change(9, '_ inferred = User(id = 1); inferred.'),
+        {"jsonrpc": "2.0", "id": 15, "method": "textDocument/definition",
+         "params": {"textDocument": {"uri": uri}, "position": {"line": 9, "character": 10}}},
+        completion(12, '_ inferred = User(id = 1); inferred.'),
+        completion(13, '_ inferred = User(id = 1); inferred.'),
+        {"jsonrpc": "2.0", "id": 14, "method": "textDocument/definition",
+         "params": {"textDocument": {"uri": uri}, "position": {"line": 9, "character": 10}}},
+        change(10, 'Int x = make().id;'),
+        completion(16, 'Int x = make().id;', len('    Int x = make().')),
         {"jsonrpc": "2.0", "id": 9, "method": "shutdown"},
         {"jsonrpc": "2.0", "method": "exit"},
     ]
@@ -399,6 +485,12 @@ def check_dot_completion(binary, directory):
     assert labels(7) == {"err"}, by_id[7]
     assert all(item["kind"] == 20 for item in by_id[6]["result"]), by_id[6]
     assert labels(8) == {"ok", "err"}, by_id[8]
+    assert labels(11) == set(), by_id[11]
+    assert {"id", "active", "score"} <= labels(12), by_id[12]
+    assert by_id[12]["result"] == by_id[13]["result"]
+    assert by_id[15]["result"] is not None, by_id[15]
+    assert by_id[14]["result"] == by_id[15]["result"], by_id[14]
+    assert {"id", "active", "score"} <= labels(16), by_id[16]
     assert by_id[9]["result"] is None
 
 
@@ -1000,7 +1092,7 @@ def main():
                                          "version": 1, "text": '// 😀\nInt main() { "😀" @ }'}}},
             {"jsonrpc": "2.0", "method": "textDocument/didOpen",
              "params": {"textDocument": {"uri": other_uri, "languageId": "jiang",
-                                         "version": 1, "text": "Int other() {"}}},
+                                         "version": 1, "text": "#doc old\nInt other() {"}}},
             {"jsonrpc": "2.0", "method": "textDocument/didChange",
              "params": {"textDocument": {"uri": uri, "version": 1},
                         "contentChanges": [{"text": "Int main() { 0 }"}]}},
@@ -1036,6 +1128,8 @@ def main():
         other = items[2]["params"]
         assert other["uri"] == other_uri and other["version"] == 1
         assert len(other["diagnostics"]) > 0, other
+        assert all(diagnostic["message"] for diagnostic in other["diagnostics"]), other
+        assert any(diagnostic["code"] == "doc_requires_block" for diagnostic in other["diagnostics"]), other
         second = items[3]["params"]
         assert second["version"] == 2 and second["diagnostics"] == [], second
         assert second["uri"] == uri
@@ -1051,6 +1145,7 @@ def main():
         check_compiler_source_definitions(binary)
         check_definition_reuse(binary, directory)
         check_completion(binary, directory)
+        check_lexical_completion(binary, directory)
         check_dot_completion(binary, directory)
         check_completion_cache_invalidation(binary, directory)
         check_extension_completion(binary, directory)

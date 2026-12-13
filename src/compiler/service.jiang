@@ -204,19 +204,18 @@ public struct CompilerQueries: Copyable {
         if (!self.store.sources.has_source(source_id)) { return result; }
         UInt8[]& text = self.store.sources.get(source_id).text$.ref();
         if (byte_offset < 0 || byte_offset > text.length) { return result; }
-        Int prefix_start! = byte_offset;
-        while (prefix_start > 0 && completion_ident_byte(text[prefix_start - 1])) {
-            prefix_start = prefix_start - 1;
-        }
+        Int prefix_start = identifier_start(text, byte_offset);
         UInt8[]& prefix = text[prefix_start..byte_offset];
         guard self.store.resolve.module_for_source(source_id) is .some(module_id) else { return result; }
         if (prefix_start > 0 && text[prefix_start - 1] == UInt8(46)) {
             self.append_dot_completions(source_id, prefix_start - 1, module_id, prefix, result$.mut_ref());
             return result;
         }
-        if (self.enclosing_completion_owner(source_id, byte_offset, module_id) is .some(owner_def)) {
-            self.append_body_completions(owner_def, source_id, byte_offset, prefix, result$.mut_ref());
-            self.append_resolved_completions(owner_def, source_id, byte_offset, prefix, result$.mut_ref());
+        list.ArrayList<qid.DefId> locals = self.store.source_map.visible_locals(source_id, prefix_start);
+        Int index! = 0;
+        while (index < locals.len()) {
+            self.append_completion(locals.get(index), prefix, result$.mut_ref());
+            index = index + 1;
         }
         qid.NamespaceId module_namespace = self.store.resolve.modules.ref_at(module_id).namespace_id;
         table.MultiTableCursor cursor! = self.store.resolve.first_namespace_binding(module_namespace);
@@ -231,6 +230,17 @@ public struct CompilerQueries: Copyable {
         return result;
     }
 
+    /// 调用的源码范围可能只覆盖实参。若右括号只命中跨越点号的成员访问，取其左侧表达式。
+    public sem.NodeId? completion_base(self, source.SourceId source_id, Int dot_offset) {
+        if (dot_offset <= 0) { return null; }
+        guard self.node_at(source_id, dot_offset - 1) is .some(node_id) else { return null; }
+        if (self.store.model.node(node_id).data is .member_access(member)
+            && self.span_for_node(node_id) is .some(location) && location.span.contains(dot_offset)) {
+            return member.base;
+        }
+        return node_id;
+    }
+
     Void append_dot_completions(
         self, source.SourceId source_id, Int dot_offset, qid.ModuleId module_id,
         UInt8[]& prefix, list.ArrayList<qid.DefId>&! result
@@ -239,7 +249,7 @@ public struct CompilerQueries: Copyable {
         if (self.append_expected_enum_completions(source_id, dot_offset, module_id, prefix, result)) {
             return;
         }
-        guard self.node_at(source_id, dot_offset - 1) is .some(base_id) else {
+        guard self.completion_base(source_id, dot_offset) is .some(base_id) else {
             self.append_named_receiver_completions(source_id, dot_offset, module_id, prefix, result);
             return;
         }
@@ -326,7 +336,7 @@ public struct CompilerQueries: Copyable {
         while (cursor.valid()) {
             namespace.BindingEntry binding = self.store.resolve.namespace_binding_at(cursor);
             if (self.store.defs.get(binding.def_id).kind == .enum_case_def
-                && self.completion_accessible(binding.def_id, use_owner)) {
+                && self.store.defs.accessible_from(binding.def_id, use_owner)) {
                 self.append_completion(binding.def_id, prefix, result);
             }
             cursor = self.store.resolve.next_namespace_binding(cursor);
@@ -338,13 +348,12 @@ public struct CompilerQueries: Copyable {
         UInt8[]& prefix, list.ArrayList<qid.DefId>&! result
     ) {
         UInt8[]& text = self.store.sources.get(source_id).text$.ref();
-        Int start! = dot_offset;
-        while (start > 0 && completion_ident_byte(text[start - 1])) { start = start - 1; }
+        Int start = identifier_start(text, dot_offset);
         if (start == dot_offset) { return; }
         UInt8[]& receiver = text[start..dot_offset];
         qid.DefId use_owner = self.enclosing_completion_owner(source_id, dot_offset, module_id)
             ?? self.store.resolve.modules.ref_at(module_id).def_id;
-        if (self.local_for_receiver(use_owner, source_id, dot_offset, receiver) is .some(local)) {
+        if (self.local_for_receiver(source_id, dot_offset, receiver) is .some(local)) {
             qid.DefId? type_owner! = null;
             if (local.type_ref is .some(type_ref)) {
                 sem.Node type_node = self.store.model.node(type_ref);
@@ -377,50 +386,30 @@ public struct CompilerQueries: Copyable {
         }
     }
 
-    /// 返回点号左侧已检查的类型；局部声明在半成品源码中可退回声明类型。
-    public qid.TypeId? completion_receiver_type(
-        self, source.SourceId source_id, Int dot_offset, qid.ModuleId module_id
-    ) {
-        if (dot_offset > 0 && self.node_at(source_id, dot_offset - 1) is .some(base_id)) {
-            if (self.type_for_node(base_id) is .some(type_id)) { return type_id; }
-        }
-        if (self.completion_receiver_local(source_id, dot_offset, module_id) is .some(local)) {
-            return self.type_for_def(local.def_id);
-        }
-        return null;
-    }
-
-    /// 返回点号左侧局部变量的显式类型引用，供未完成表达式的补全查询解析。
-    public sem.NodeId? completion_receiver_type_ref(
-        self, source.SourceId source_id, Int dot_offset, qid.ModuleId module_id
-    ) {
-        guard self.completion_receiver_local(source_id, dot_offset, module_id) is .some(local) else {
-            return null;
-        }
-        return local.type_ref;
-    }
-
-    sem.Local? completion_receiver_local(self, source.SourceId source_id, Int dot_offset, qid.ModuleId module_id) {
+    /// 半成品源码中按相同的作用域查找显式声明，供成员和扩展补全使用。
+    public sem.Local? completion_receiver_local(self, source.SourceId source_id, Int dot_offset) {
         UInt8[]& text = self.store.sources.get(source_id).text$.ref();
-        Int start! = dot_offset;
-        while (start > 0 && completion_ident_byte(text[start - 1])) { start = start - 1; }
+        Int start = identifier_start(text, dot_offset);
         if (start == dot_offset) { return null; }
         UInt8[]& receiver = text[start..dot_offset];
-        qid.DefId use_owner = self.enclosing_completion_owner(source_id, dot_offset, module_id)
-            ?? self.store.resolve.modules.ref_at(module_id).def_id;
-        return self.local_for_receiver(use_owner, source_id, dot_offset, receiver);
+        return self.local_for_receiver(source_id, dot_offset, receiver);
     }
 
     sem.Local? local_for_receiver(
-        self, qid.DefId use_owner, source.SourceId source_id, Int dot_offset, UInt8[]& receiver
+        self, source.SourceId source_id, Int dot_offset, UInt8[]& receiver
     ) {
-        guard self.store.model.body(use_owner) is .some(body) else { return null; }
+        list.ArrayList<qid.DefId> locals = self.store.source_map.visible_locals(source_id, dot_offset);
         Int index! = 0;
-        while (index < body.locals.len()) {
-            sem.Local local = body.locals.get(sem.LocalId(index));
-            if (string.equal(self.store.symbols.text(local.symbol), receiver)
-                && self.local_before_offset(local, source_id, dot_offset)) { return local; }
+        while (index < locals.len()) {
+            qid.DefId id = locals.get(index);
             index = index + 1;
+            def.DefRecord record = self.store.defs.get(id);
+            if (!string.equal(self.store.symbols.text(record.name.symbol), receiver)) { continue; }
+            guard record.owner_def is .some(owner) else { return null; }
+            if (!self.store.model.has_def(owner)) { return null; }
+            guard self.store.model.body(owner) is .some(body) else { return null; }
+            guard body.local_for_def(id) is .some(local_id) else { return null; }
+            return body.local(local_id);
         }
         return null;
     }
@@ -435,27 +424,13 @@ public struct CompilerQueries: Copyable {
             if ((binding.domain == .value_name || binding.domain == .type_name
                 || binding.domain == .namespace_name || binding.domain == .member_name
                 || binding.domain == .alias_name)
-                && self.completion_accessible(binding.def_id, use_owner)
+                && self.store.defs.accessible_from(binding.def_id, use_owner)
                 && self.store.model.extension_group_for_member(binding.def_id) == null
                 && self.store.defs.get(binding.def_id).kind != .deinit_def) {
                 self.append_completion(binding.def_id, prefix, result);
             }
             cursor = self.store.resolve.next_namespace_binding(cursor);
         }
-    }
-
-    Bool completion_accessible(self, qid.DefId candidate, qid.DefId use_owner) {
-        def.DefRecord target = self.store.defs.get(candidate);
-        if (target.visibility == .public_visibility) { return true; }
-        if (target.module_id != null && target.module_id == self.store.defs.get(use_owner).module_id) {
-            return true;
-        }
-        qid.DefId? current! = use_owner;
-        while (current is .some(owner)) {
-            if (target.owner_def == owner) { return true; }
-            current = self.store.defs.get(owner).owner_def;
-        }
-        return false;
     }
 
     /// 供协议层显示已解析定义的名称。
@@ -540,48 +515,7 @@ public struct CompilerQueries: Copyable {
         return best;
     }
 
-    Void append_resolved_completions(
-        self, qid.DefId owner_def, source.SourceId source_id, Int offset,
-        UInt8[]& prefix, list.ArrayList<qid.DefId>&! result
-    ) {
-        Int index! = 0;
-        while (index < self.store.defs.records.len()) {
-            qid.DefId candidate = qid.DefId(index);
-            def.DefRecord record = self.store.defs.records.get(candidate);
-            if ((record.kind == .parameter_def || record.kind == .local_def) && record.owner_def == owner_def) {
-                if (self.span_for_def(candidate) is .some(location)
-                    && location.source_id == source_id && location.span.start < offset) {
-                    self.append_completion(candidate, prefix, result);
-                }
-            }
-            index = index + 1;
-        }
-    }
-
-    Void append_body_completions(
-        self, qid.DefId owner_def, source.SourceId source_id, Int offset,
-        UInt8[]& prefix, list.ArrayList<qid.DefId>&! result
-    ) {
-        guard self.store.model.body(owner_def) is .some(body) else { return; }
-        Int index! = 0;
-        while (index < body.locals.len()) {
-            sem.Local local = body.locals.get(sem.LocalId(index));
-            if (local.kind == .parameter || local.kind == .local_variable) {
-                if (self.local_before_offset(local, source_id, offset)) {
-                    self.append_completion(local.def_id, prefix, result);
-                }
-            }
-            index = index + 1;
-        }
-    }
-
-    Bool local_before_offset(self, sem.Local local, source.SourceId source_id, Int offset) {
-        if (local.kind == .parameter) { return true; }
-        guard self.span_for_def(local.def_id) is .some(declaration) else { return false; }
-        return declaration.source_id == source_id && declaration.span.start < offset;
-    }
-
-    Void append_completion(self, qid.DefId def_id, UInt8[]& prefix, list.ArrayList<qid.DefId>&! result) {
+    public Void append_completion(self, qid.DefId def_id, UInt8[]& prefix, list.ArrayList<qid.DefId>&! result) {
         UInt8[]& name = self.store.symbols.text(self.store.defs.get(def_id).name.symbol);
         if (name.length < prefix.length) { return; }
         if (!string.equal(name[0..prefix.length], prefix)) { return; }
@@ -612,6 +546,12 @@ public struct CompilerQueries: Copyable {
         if (byte_offset < name_span.start || byte_offset >= name_span.end()) { return null; }
         return def_id;
     }
+}
+
+public Int identifier_start(UInt8[]& text, Int offset) {
+    Int start! = offset;
+    while (start > 0 && completion_ident_byte(text[start - 1])) { start = start - 1; }
+    return start;
 }
 
 public Bool completion_ident_byte(UInt8 byte) {
