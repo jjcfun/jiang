@@ -790,11 +790,26 @@ prepare_compiler_test_runner() {
 write_jobs() {
   local index=0
   local count="${#CASE_KINDS[@]}"
+  local next_run="$count"
+  local job_index
   local job_name
+  # 编译器集成用例可能在 build/ 下改写同一个包。两种模式交给同一 worker 顺序执行。
+  # run 序列是 release 序列的有序子集，TEST_RUN_FILTER 跳过的用例仍能单独跑 release。
+  if uses_compiler_test_runner && [ "$TEST_RELEASE_RUNS" = 1 ]; then
+    next_run=0
+    while [ "$next_run" -lt "$count" ] && [ "${CASE_KINDS[$next_run]}" != run ]; do
+      next_run=$((next_run + 1))
+    done
+  fi
   while [ "$index" -lt "$count" ]; do
-    printf -v job_name '%08d.job' "$index"
-    printf '%s\n%s\n%s\n' "$index" "${CASE_KINDS[$index]}" "${CASE_SOURCES[$index]}" \
-      >"$QUEUE_DIR/$job_name"
+    job_index="$index"
+    if [ "${CASE_KINDS[$index]}" = release ] && [ "$next_run" -lt "$index" ] \
+        && [ "${CASE_KINDS[$next_run]}" = run ] && [ "${CASE_SOURCES[$next_run]}" = "${CASE_SOURCES[$index]}" ]; then
+      job_index="$next_run"
+      next_run=$((next_run + 1))
+    fi
+    printf -v job_name '%08d.job' "$job_index"
+    printf '%s\n' "$index" >>"$QUEUE_DIR/$job_name"
     index=$((index + 1))
   done
 }
@@ -834,17 +849,13 @@ run_case_with_timeout() {
 }
 
 run_claimed_job() {
-  local claim="$1"
-  local index
-  local kind
-  local source
+  local index="$1"
+  local kind="${CASE_KINDS[$index]}"
+  local source="${CASE_SOURCES[$index]}"
   local work_dir
   local output
   local code
 
-  index="$(sed -n '1p' "$claim")"
-  kind="$(sed -n '2p' "$claim")"
-  source="$(sed -n '3p' "$claim")"
   work_dir="$(case_work_dir "$index" "$kind" "$source")"
   output="$RESULT_DIR/$index.out"
 
@@ -864,7 +875,7 @@ run_claimed_job() {
 
 worker_loop() {
   local worker_id="$1"
-  local claim
+  local index
   while true; do
     if [ "$TEST_KEEP_GOING" != "1" ] && [ -d "$FAIL_MARKER" ]; then
       return 0
@@ -872,8 +883,10 @@ worker_loop() {
     if ! claim_next_job "$worker_id"; then
       return 0
     fi
-    claim="$CLAIMED_JOB"
-    run_claimed_job "$claim"
+    while IFS= read -r index <&3; do
+      if [ "$TEST_KEEP_GOING" != "1" ] && [ -d "$FAIL_MARKER" ]; then return 0; fi
+      run_claimed_job "$index"
+    done 3<"$CLAIMED_JOB"
   done
 }
 
