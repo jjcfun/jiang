@@ -1,8 +1,17 @@
 #doc(module)
     将已确定为内建整数运算的表达式从 Jiang 方言下降到算术方言。
-    两个块参数代表按源码顺序求值的操作数。首版只接受保持输入顺序的单操作替换。
+    连续同类型运算共享 SSA 片段，外部表达式在 JIL 发射时按源码顺序求值。
 #end
 
+alias body_context = import "./body.jiang";
+alias builder = import "./builder.jiang";
+alias closure = import "./closure.jiang";
+alias type_support = import "./type_support.jiang";
+alias expression = import "./expression.jiang";
+alias place = import "./place.jiang";
+alias qid = import "../../id.jiang";
+alias syntax_package = import "../../syntax";
+alias token = syntax_package.token;
 alias ir = import "../../ir";
 alias lang = import "../../dialect/jiang";
 alias arith = import "../../dialect/arith";
@@ -50,39 +59,171 @@ public struct IntegerLowering: Movable {
         self.ctx = ctx;
     }
 
-    jil.BinaryOp? convert(Self&! self, sem.BinaryOp op, ir.Location loc) {
+    public IntegerExpression expression(Self&! self, Int inputs, ir.Location loc) {
+        ir.Body body! = ir.Body.create(self.ctx$.mut_ref(), self.root, loc);
+        ir.Region region = body.region(body.root(), 0);
+        list.ArrayList<ir.Type> types! = list.ArrayList<ir.Type>(inputs);
+        for Int i in 0..inputs { types.add(self.element); }
+        ir.Block block = body.add_block(region, types.slice());
+        return IntegerExpression(body = body, block = block, lowered = self.lowered,
+            leaves = list.ArrayList<sem.NodeId>(inputs));
+    }
+
+    public ir.Value? append(
+        self, IntegerExpression&! expr, sem.BinaryOp op, ir.Value lhs, ir.Value rhs, ir.Location loc
+    ) {
         ir.OperationName name = switch op {
             .add => self.source.add,
             .sub => self.source.sub,
             .mul => self.source.mul,
             else => { return null; },
         };
-        ir.Body body! = ir.Body.create(self.ctx$.mut_ref(), self.root, loc);
-        ir.Region region = body.region(body.root(), 0);
-        ir.Type[2] types = [self.element, self.element];
-        ir.Block block = body.add_block(region, types[..]);
-        ir.Value[2] args = [body.argument(block, 0), body.argument(block, 1)];
-        ir.Operation result = body.append(self.ctx$.ref(), block, name, args[..], loc);
-        if (self.target.convert(self.ctx$.ref(), body$.mut_ref()) != null) { return null; }
-        if (body.operation_count() != 2 || body.input(result, 0) != args[0] || body.input(result, 1) != args[1]) {
-            return null;
-        }
-        ir.OperationName converted = body.name(result);
-        if (converted == self.lowered.addi) { return jil.BinaryOp.add; }
-        if (converted == self.lowered.subi) { return jil.BinaryOp.sub; }
-        if (converted == self.lowered.muli) { return jil.BinaryOp.mul; }
-        return null;
+        ir.Value[2] inputs = [lhs, rhs];
+        ir.Operation operation = expr.body.append(self.ctx$.ref(), expr.block, name, inputs[..], loc);
+        return expr.body.result(operation);
+    }
+
+    public Bool convert(self, IntegerExpression&! expr) {
+        if (self.target.convert(self.ctx$.ref(), expr.body$.mut_ref()) != null) { return false; }
+        Int inputs = expr.body.argument_count(expr.block);
+        if (inputs < 2 || expr.body.operation_count() != inputs) { return false; }
+        guard expr.body.last(expr.block) is .some(root) else { return false; }
+        return expr.ordered(expr.body.result(root), expr.body.operation_count(), 0) == inputs;
     }
 }
 
-public jil.BinaryOp? lower(
-    list.ArrayList<IntegerLowering>&! rules, Int bits, Bool signed, sem.BinaryOp op, ir.Location loc
-) {
-    for Int i in 0..rules.len() {
-        if (rules.ref_at(i).bits == bits && rules.ref_at(i).signed == signed) {
-            return rules.mut_ref_at(i).convert(op, loc);
+/// 块参数与源表达式逐次绑定。JIL 消费期间可以嵌套下降其他类型，不能持有规则缓存的借用。
+public struct IntegerExpression: Movable {
+    public ir.Body body!;
+    public ir.Block block;
+    arith.IntegerOps lowered;
+    public list.ArrayList<sem.NodeId> leaves!;
+
+    public ir.Value argument(Self&! self, sem.NodeId node) {
+        ir.Value value = self.body.argument(self.block, self.leaves.len());
+        self.leaves.add(node);
+        return value;
+    }
+
+    public jil.BinaryOp? opcode(self, ir.Operation op) {
+        ir.OperationName name = self.body.name(op);
+        if (name == self.lowered.addi) { return jil.BinaryOp.add; }
+        if (name == self.lowered.subi) { return jil.BinaryOp.sub; }
+        if (name == self.lowered.muli) { return jil.BinaryOp.mul; }
+        return null;
+    }
+
+    /// 叶子可能有副作用。只接受按原顺序各使用一次的树，先验证整个片段再发射 JIL。
+    Int? ordered(self, ir.Value value, Int before, Int index) {
+        switch self.body.definition(value) {
+            .argument(_, position) => {
+                if (position != index) { return null; }
+                return index + 1;
+            },
+            .result(op, _) => {
+                if (op.index >= before || self.opcode(op) == null) { return null; }
+                guard self.ordered(self.body.input(op, 0), op.index, index) is .some(next) else { return null; }
+                return self.ordered(self.body.input(op, 1), op.index, next);
+            },
         }
     }
+}
+
+public Int rules_for(list.ArrayList<IntegerLowering>&! rules, Int bits, Bool signed) {
+    for Int i in 0..rules.len() {
+        if (rules.ref_at(i).bits == bits && rules.ref_at(i).signed == signed) { return i; }
+    }
     rules.add(IntegerLowering(bits, signed));
-    return rules.mut_ref_at(rules.len() - 1).convert(op, loc);
+    return rules.len() - 1;
+}
+
+Bool supported(sem.BinaryOp op) { return op == .add || op == .sub || op == .mul; }
+
+public extend body_context.BodyLowerer {
+    public Bool integer_candidate(self, sem.NodeId node, sem.Binary binary) {
+        if (!supported(binary.op)) { return false; }
+        qid.TypeId result = self.type_for_node(node);
+        if (!(self.lowerer.store.types.get(result).data is .int_type(_))) { return false; }
+        return self.type_for_node(binary.left) == result && self.type_for_node(binary.right) == result;
+    }
+
+    ir.Location integer_location(self, sem.NodeId node) {
+        guard self.lowerer.store.source_map.model_span(node) is .some(origin) else {
+            return ir.Location(source = null, start = 0, length = 0);
+        }
+        Int? file! = null;
+        if origin.source_id is .some(source) { file = source.to_index(); }
+        return ir.Location(source = file, start = origin.span.start, length = origin.span.length);
+    }
+
+    /// 完整二叉树的叶子数比运算数多一。调用、类型转换、除法等均在此截断。
+    Int integer_inputs(self, sem.NodeId node) {
+        guard self.lowerer.model.node(node).data is .binary(binary) else { return 1; }
+        if (!self.integer_candidate(node, binary)) { return 1; }
+        return self.integer_inputs(binary.left) + self.integer_inputs(binary.right);
+    }
+
+    ir.Value? build_integer(self, IntegerExpression&! expr, Int rules, sem.NodeId node) {
+        guard self.lowerer.model.node(node).data is .binary(binary) else { return expr.argument(node); }
+        if (!self.integer_candidate(node, binary)) { return expr.argument(node); }
+        ir.Location loc = self.integer_location(node);
+        guard self.build_integer(expr, rules, binary.left) is .some(lhs) else { return null; }
+        guard self.build_integer(expr, rules, binary.right) is .some(rhs) else { return null; }
+        return self.lowerer.integer_rules.ref_at(rules).append(expr, binary.op, lhs, rhs, loc);
+    }
+
+    public Bool lower_integer_expression(Self&! self, sem.NodeId node, jil.Place destination) {
+        qid.TypeId element = self.type_for_node(node);
+        guard self.lowerer.store.types.get(element).data is .int_type(t) else { return false; }
+        ir.Location loc = self.integer_location(node);
+        Int bits = if t.bits == 0 { self.layouts.target().pointer_size * 8 } else { t.bits };
+        Int rules = rules_for(self.lowerer.integer_rules$.mut_ref(), bits, t.signed);
+        Int inputs = self.integer_inputs(node);
+        IntegerExpression expr! = self.lowerer.integer_rules.mut_ref_at(rules).expression(inputs, loc);
+        guard self.build_integer(expr$.mut_ref(), rules, node) is .some(result) else { return false; }
+        if (!self.lowerer.integer_rules.ref_at(rules).convert(expr$.mut_ref())) { return false; }
+        self.lowerer.program.ir_integer_ops += expr.body.operation_count() - 1;
+        self.lowerer.program.ir_integer_fragments += 1;
+        self.emit_integer(expr$.ref(), result, element, destination);
+        return true;
+    }
+
+    token.Span integer_span(self, IntegerExpression& expr, ir.Value value) {
+        switch expr.body.definition(value) {
+            .argument(_, i) => { return self.lowerer.model_span(expr.leaves.get(i)); },
+            .result(op, _) => {
+                ir.Location loc = expr.body.location(op);
+                return token.Span(loc.start, loc.length);
+            },
+        }
+    }
+
+    @life(return: self.d)
+    jil.Operand integer_rhs(Self&! self, IntegerExpression& expr, ir.Value value, qid.TypeId element) {
+        if expr.body.definition(value) is .argument(_, i) {
+            return self.lower_to_operand(expr.leaves.get(i));
+        }
+        jil.LocalId temp = self.add_temp(element, self.integer_span(expr, value));
+        self.emit_integer(expr, value, element, self.place_for_local(temp));
+        return self.operand_for_place(self.place_for_local(temp));
+    }
+
+    Void emit_integer(
+        Self&! self, IntegerExpression& expr, ir.Value value, qid.TypeId element, jil.Place destination
+    ) {
+        switch expr.body.definition(value) {
+            .argument(_, i) => { self.lower_into_place(expr.leaves.get(i), destination); },
+            .result(op, _) => {
+                ir.Value left = expr.body.input(op, 0);
+                jil.LocalId temp = self.add_temp(element, self.integer_span(expr, left));
+                self.emit_integer(expr, left, element, self.place_for_local(temp));
+                jil.Operand rhs = self.integer_rhs(expr, expr.body.input(op, 1), element);
+                self.builder.push_assign(destination, jil.binary_rvalue(jil.BinaryRvalue(
+                    op = expr.opcode(op)$.some(),
+                    lhs = self.operand_for_place(self.place_for_local(temp)),
+                    rhs = rhs
+                )), self.integer_span(expr, value));
+            },
+        }
+    }
 }

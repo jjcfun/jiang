@@ -71,7 +71,8 @@ Operation  builtin.module
 - `Value` 由操作结果或块参数定义。源级类型尚未确定时，语言方言可使用显式的待推导类型。
   要求具体类型的目标必须拒绝残留的待推导类型。
 - `Type`、`Attribute` 和 `Location` 分别表达类型、附加信息和来源。强类型操作视图复用底层
-  Operation。框架的存储布局、句柄和生命周期由 Jiang 实现自行选择。
+  Operation。缓存恢复或合成的操作允许缺少源文件身份，保留可用的区间信息。
+  框架的存储布局、句柄和生命周期由 Jiang 实现自行选择。
 
 ### 通用结构与方言语义如何分工
 
@@ -330,11 +331,15 @@ IR 框架提供会话内的方言登记与函数体构造。
 仅接管左右操作数和结果类型相同的内建整数加、减、乘。`Int` 和 `UInt` 使用目标指针位宽。
 除法、浮点等其他运算继续沿用原实现。已接管的操作转换失败时报告源位置并停止该次编译。
 
-[转换规则](../../src/compiler/jil/lower/arithmetic.jiang) 为每个运算构造一个局部 SSA 片段，
-用两个块参数表示输入，将 `jiang.add/sub/mul` 转为
-[`arith.addi/subi/muli`](../../src/compiler/dialect/arith/arith.jiang)，再根据转换结果选择 JIL 指令。
-当前仅接受保持输入顺序的单操作替换，操作数仍由 JIL 按源码顺序各求值一次。
-相邻运算尚未共享同一函数体中的 SSA 值。
+[转换规则](../../src/compiler/jil/lower/arithmetic.jiang) 把相邻的同类型整数运算放入同一 SSA 片段，
+将 `jiang.add/sub/mul` 一起转为 [`arith.addi/subi/muli`](../../src/compiler/dialect/arith/arith.jiang)。
+例如 `(a - b) * (a + b)` 中乘法直接使用减法和加法的结果。若将乘法改为除法，
+左右两侧各自生成一个独立片段，除法仍由 JIL 直接处理。
+
+块参数依次代表片段外的表达式。每次出现都单独绑定，避免合并两次读取之间可能发生变化的值。
+转换后先验证从根结果沿操作数回溯时，每个块参数按源码顺序恰好出现一次。
+随后沿 SSA 依赖生成 JIL，先保存左操作数的计算结果，再求右侧。函数调用、借用、类型转换等
+在对应的求值位置沿用原有处理，不能提前到片段入口。当前只接受树形依赖。
 
 可以在仓库根目录用开发版编译器检查[回归程序](../../test/compiler/ir/framework/integer_program.jiang)。
 
@@ -343,8 +348,9 @@ IR 框架提供会话内的方言登记与函数体构造。
   -o build/integer.ll test/compiler/ir/framework/integer_program.jiang
 ```
 
-两条路径使用不同的构建缓存标识。执行 JIL 下降时，实验路径的 `ir_integer_ops` 统计本轮成功转换的
-运算数，包含标准库等依赖。直接复用产物时不会重新统计。
+两条路径使用不同的构建缓存标识。执行 JIL 下降时，实验路径的 `ir_integer_ops` 统计成功转换的
+运算数，`ir_integer_fragments` 统计承载这些运算的 SSA 片段数。两项都包含标准库等依赖。
+直接复用产物时不会重新统计。
 
 ## 迁移与首个验收场景
 
