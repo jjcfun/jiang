@@ -314,7 +314,7 @@ check_hidden_caller_coverage() {
   local output="$WORK_DIR/hidden-caller"
   mkdir -p "$fixture"
   printf '%s\n' \
-    '#doc(module) 声明缓存回归的包入口。' \
+    '#doc(module)' '    声明缓存回归的包入口。' '#end' \
     '#package { name = "hidden_caller_coverage"; root = "main.jiang"; }' >"$fixture/package.jiang"
   printf '%s\n' \
     'import api = "./api.jiang";' \
@@ -409,7 +409,7 @@ write_import_graph_fixture() {
   local fixture="$1"
   mkdir -p "$fixture"
   printf '%s\n' \
-    '#doc(module) 声明缓存回归的包入口。' \
+    '#doc(module)' '    声明缓存回归的包入口。' '#end' \
     '#package { name = "import_graph"; root = "main.jiang"; }' >"$fixture/package.jiang"
   printf '%s\n' \
     'import api = "./api.jiang";' \
@@ -606,7 +606,7 @@ check_shared_generic_callers() {
   local cache="$WORK_DIR/shared-generic-cache"
   mkdir -p "$fixture"
   printf '%s\n' \
-    '#doc(module) 声明缓存回归的包入口。' \
+    '#doc(module)' '    声明缓存回归的包入口。' '#end' \
     '#package { name = "shared_generic_callers"; root = "main.jiang"; }' >"$fixture/package.jiang"
   printf '%s\n' \
     'public T identity<T>(T value) {' \
@@ -901,7 +901,8 @@ check_reflection_documentation() {
 }
 
 write_reflection_location_input() {
-  printf '#doc(module) 位置输入。\npublic Int unused() {%sreturn 1; }\npublic struct Box {\npublic Int field;\n}\n' "$2" >"$1"
+  printf '#doc(module)\n    位置输入。\n#end\npublic Int unused() {%sreturn 1; }\n' "$2" >"$1"
+  printf 'public struct Box {\npublic Int field;\n}\n' >>"$1"
 }
 
 write_reflection_location_local() {
@@ -919,52 +920,61 @@ check_reflection_location() {
   local prefix="$WORK_DIR/reflection-location"
   cp -R "$ROOT_DIR/test/compiler/fixture/reflection_doc_cache" "$fixture"
   cat >"$fixture/reader/main.jiang" <<'EOF'
-#doc(module) 跨包读取字段位置。
+#doc(module)
+    跨包读取字段位置。
+#end
 public Int width<T>() { return reflect.type_of<T>().members().get(0).location().line; }
 EOF
   write_reflection_location_input "$fixture/library/main.jiang" '   '
   check_only "$cache" "$prefix-check-cold.log" "$fixture/app"
   compile_executable "$JIANGC" "$cache" "$prefix-cold.log" "$prefix-cold" "$fixture/app"
-  expect_exit "$prefix-cold" 4
+  expect_exit "$prefix-cold" 6
   compile_executable "$JIANGC" "$cache" "$prefix-hot.log" "$prefix-hot" "$fixture/app"
-  expect_exit "$prefix-hot" 4
+  expect_exit "$prefix-hot" 6
   require_stat_eq "$prefix-hot.log" artifact_emitted_units 0
 
   # 字节 offset 不变，仅将一个空格替换为换行。
   write_reflection_location_input "$fixture/library/main.jiang" $'\n  '
   check_only "$cache" "$prefix-check-changed.log" "$fixture/app"
   compile_executable "$JIANGC" "$cache" "$prefix-changed.log" "$prefix-changed" "$fixture/app"
-  expect_exit "$prefix-changed" 5
+  expect_exit "$prefix-changed" 7
   require_stat_ge "$prefix-changed.log" artifact_emitted_units 1
   compile_executable "$JIANGC" "$cache" "$prefix-changed-hot.log" "$prefix-changed" "$fixture/app"
-  expect_exit "$prefix-changed" 5
+  expect_exit "$prefix-changed" 7
   require_stat_eq "$prefix-changed-hot.log" artifact_no_op_hits 1
 
   # 只改变字段之后的空白；被读取的位置保持不变，不应额外发射 object。
   printf '\n\n' >>"$fixture/library/main.jiang"
   compile_executable "$JIANGC" "$cache" "$prefix-unread.log" "$prefix-unread" "$fixture/app"
-  expect_exit "$prefix-unread" 5
+  expect_exit "$prefix-unread" 7
   require_stat_eq "$prefix-unread.log" artifact_emitted_units 0
   write_reflection_location_input "$fixture/library/main.jiang" '   '
   compile_executable "$JIANGC" "$cache" "$prefix-reverted.log" "$prefix-reverted" "$fixture/app"
-  expect_exit "$prefix-reverted" 4
+  expect_exit "$prefix-reverted" 6
 
   write_reflection_location_local "$fixture/local/main.jiang" '   '
   compile_executable "$JIANGC" "$cache" "$prefix-local-cold.log" "$prefix-local" "$fixture/local"
-  expect_exit "$prefix-local" 4
+  expect_exit "$prefix-local" 6
   compile_executable "$JIANGC" "$cache" "$prefix-local-hot.log" "$prefix-local-hot" "$fixture/local"
-  expect_exit "$prefix-local-hot" 4
+  expect_exit "$prefix-local-hot" 6
   require_stat_eq "$prefix-local-hot.log" artifact_emitted_units 0
   write_reflection_location_local "$fixture/local/main.jiang" $'\n  '
   check_only "$cache" "$prefix-local-check.log" "$fixture/local"
   compile_executable "$JIANGC" "$cache" "$prefix-local-changed.log" "$prefix-local" "$fixture/local"
-  expect_exit "$prefix-local" 5
+  expect_exit "$prefix-local" 7
   require_stat_ge "$prefix-local-changed.log" artifact_emitted_units 1
 }
 
 write_reflection_scalar_input() {
-  printf '#doc(module) 标量反射缓存输入。\npublic struct Box { public Int work(self, Int %s%s) { return %s; } }\n' \
-    "$2" "$3" "$4" >"$1"
+  printf '#doc(module)\n    标量反射缓存输入。\n#end\n' >"$1"
+  printf 'public struct Box { public Int work(self, Int %s%s) { return %s; } }\n' "$2" "$3" "$4" >>"$1"
+}
+
+write_reflection_scalar_local() {
+  local output="$1/local/main.jiang"
+  write_reflection_scalar_input "$output" "$2" "$3" "$4"
+  sed '1,/^#end$/d' "$1/reader/main.jiang" >>"$output"
+  printf '\nconst Int result = width<Box>(); Int main() { return result; }\n' >>"$output"
 }
 
 check_reflection_scalar() {
@@ -973,7 +983,9 @@ check_reflection_scalar() {
   local prefix="$WORK_DIR/reflection-scalar"
   cp -R "$ROOT_DIR/test/compiler/fixture/reflection_doc_cache" "$fixture"
   cat >"$fixture/reader/main.jiang" <<'EOF'
-#doc(module) 跨包读取函数与参数标量。
+#doc(module)
+    跨包读取函数与参数标量。
+#end
 public Int width<T>() {
     _ decl = reflect.type_of<T>().members().get(0);
     guard decl is .function(fn) else { return 0; }
@@ -1009,17 +1021,13 @@ EOF
   compile_executable "$JIANGC" "$cache" "$prefix-restored.log" "$prefix-restored" "$fixture/app"
   expect_exit "$prefix-restored" 10
 
-  write_reflection_scalar_input "$fixture/local/main.jiang" value ' = 1' value
-  tail -n +2 "$fixture/reader/main.jiang" >>"$fixture/local/main.jiang"
-  printf '\nconst Int result = width<Box>(); Int main() { return result; }\n' >>"$fixture/local/main.jiang"
+  write_reflection_scalar_local "$fixture" value ' = 1' value
   compile_executable "$JIANGC" "$cache" "$prefix-local.log" "$prefix-local" "$fixture/local"
   expect_exit "$prefix-local" 10
   compile_executable "$JIANGC" "$cache" "$prefix-local-hot.log" "$prefix-local-hot" "$fixture/local"
   expect_exit "$prefix-local-hot" 10
   require_stat_eq "$prefix-local-hot.log" artifact_emitted_units 0
-  write_reflection_scalar_input "$fixture/local/main.jiang" id '' id
-  tail -n +2 "$fixture/reader/main.jiang" >>"$fixture/local/main.jiang"
-  printf '\nconst Int result = width<Box>(); Int main() { return result; }\n' >>"$fixture/local/main.jiang"
+  write_reflection_scalar_local "$fixture" id '' id
   check_only "$cache" "$prefix-local-check.log" "$fixture/local"
   compile_executable "$JIANGC" "$cache" "$prefix-local-changed.log" "$prefix-local-changed" "$fixture/local"
   expect_exit "$prefix-local-changed" 6
@@ -1126,7 +1134,7 @@ check_trait_interface() {
   local cache="$WORK_DIR/trait-interface-cache"
   mkdir -p "$fixture"
   printf '%s\n' \
-    '#doc(module) 声明缓存回归的包入口。' \
+    '#doc(module)' '    声明缓存回归的包入口。' '#end' \
     '#package { name = "trait_interface"; root = "main.jiang"; }' >"$fixture/package.jiang"
   printf '%s\n' \
     'import dep = "./dep.jiang";' \
@@ -1370,6 +1378,39 @@ check_source_change_before_link() {
   expect_exit "$output" 52
 }
 
+# 同一编译器、入口、输出和缓存目录，只切换方言路径。Provider 和宿主均须独立构建。
+check_dialect_cache_isolation() {
+  local input="$ROOT_DIR/test/compiler/ir/framework/run/geometry_language"
+  local cache="$WORK_DIR/dialect-cache"
+  local output="$WORK_DIR/dialect-app"
+  local phase log providers
+  local args=()
+  for phase in default warm legacy legacy_warm compatibility; do
+    log="$WORK_DIR/dialect-$phase.log"
+    args=(--artifact-cache-dir "$cache" --artifact-stats --jil-stats --verify-jil)
+    case "$phase" in
+      legacy|legacy_warm) args+=(--legacy-ir) ;;
+      compatibility) args+=(--experimental-ir) ;;
+    esac
+    "$JIANGC" "${args[@]}" -o "$output" "$input" >"$log" 2>&1
+    expect_exit "$output" 0
+    providers="$(find "$cache/lang" -type f \( -name '*.dylib' -o -name '*.so' -o -name '*.dll' \) | wc -l)"
+    case "$phase" in
+      default|warm) [ "$providers" -eq 1 ] || fail "expected one default provider" ;;
+      *) [ "$providers" -eq 2 ] || fail "expected separate default and legacy providers" ;;
+    esac
+    case "$phase" in
+      default|legacy) require_stat_ge "$log" artifact_emitted_units 1 ;;
+      warm|legacy_warm) require_stat_eq "$log" artifact_no_op_hits 1 ;;
+      compatibility) require_stat_eq "$log" artifact_emitted_units 0 ;;
+    esac
+  done
+  require_stat_ge "$WORK_DIR/dialect-default.log" ir_scope_ast 1
+  if grep -q 'ir_scope_ast=' "$WORK_DIR/dialect-legacy.log"; then
+    fail "legacy comparison unexpectedly used dialect lowering"
+  fi
+}
+
 check_lang_provider_dylib() {
   TEST_ROOT="$ROOT_DIR/test/lang" \
     TEST_JOBS=1 \
@@ -1431,6 +1472,7 @@ run_check concurrent "concurrent publication" check_concurrent_publish
 run_check clean "explicit cache clean" check_explicit_cache_clean
 run_check partial "failed link does not publish manifest" check_failed_link_discards_manifest
 run_check source_race "source change before link" check_source_change_before_link
+run_check dialect_cache "dialect and legacy provider isolation" check_dialect_cache_isolation
 run_check dylib "lang provider dylib" check_lang_provider_dylib
 
 SUCCESS=1
