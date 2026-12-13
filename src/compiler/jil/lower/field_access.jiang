@@ -1,0 +1,156 @@
+#doc(module)
+    从已检查的局部字段取值和借用构造位置与所有权操作。验证后按 SSA 使用关系恢复 JIL 投影，
+    保留原始根存储和字段声明，供借用检查及析构处理继续追踪。
+#end
+
+alias fields = import "../../analysis/field.jiang";
+alias body = import "./body.jiang";
+alias builder = import "./builder.jiang";
+alias dispatch = import "./dispatch.jiang";
+alias places = import "./place.jiang";
+alias ir = import "../../ir";
+alias place = import "../../dialect/place";
+alias ownership = import "../../dialect/ownership";
+alias sem = import "../../sema/model.jiang";
+alias qid = import "../../id.jiang";
+alias store_api = import "../../store.jiang";
+alias list = import "../../support/list.jiang";
+alias jil = import "../model.jiang";
+
+/// 路径按叶到根收集。逐步验证每次投影的声明身份和使用关系，禁止通过解引用移动。
+Bool decode_path(
+    store_api.CompilerStore& store, ir.Context&! ctx, ir.Dialect d, ir.Body& graph, ir.Block block,
+    fields.Field[]& path, ir.Operation access, ownership.Kind kind, list.ArrayList<jil.PlaceElem>&! projection
+) {
+    guard ctx.lookup_operation(d, "field") is .some(field) else { return false; }
+    ir.OperationName? deref = ctx.lookup_operation(d, "deref");
+    ir.Value cursor! = graph.argument(block, 0);
+    ir.Operation? next! = graph.first(block);
+    Int i! = path.length;
+    while (i > 0) {
+        i -= 1;
+        fields.Field selected = path[i];
+        guard next is .some(first) else { return false; }
+        if (ctx.prototype(graph.name(first)) == deref) {
+            if (kind == .move_value || selected.receiver == selected.record) { return false; }
+            if (graph.input(first, 0) != cursor) { return false; }
+            projection.add(jil.deref_projection_elem(jil.DerefProjection(raw_pointer = false)));
+            cursor = graph.result(first);
+            next = graph.next(first);
+        } else if (selected.receiver != selected.record) { return false; }
+        guard next is .some(op) else { return false; }
+        if (ctx.prototype(graph.name(op)) != field || graph.input(op, 0) != cursor) { return false; }
+        ir.Symbol symbol = selected.field_symbol(store, ctx);
+        if (place.field_symbol(ctx, graph.attrs(op)[0]) != symbol) { return false; }
+        projection.add(jil.field_projection_elem(jil.FieldProjection(
+            field_def = selected.definition, field_type = selected.element)));
+        cursor = graph.result(op);
+        next = graph.next(op);
+    }
+    return next == access && graph.input(access, 0) == cursor && graph.next(access) == null;
+}
+
+ownership.Kind? lower_path(
+    store_api.CompilerStore& store, ir.Context&! ctx, ir.Dialect lang, fields.Field[]& path,
+    ownership.Kind kind, list.ArrayList<jil.PlaceElem>&! projection
+) {
+    ir.Dialect d = ctx.dialect(0, "place");
+    ir.Dialect access = ctx.dialect(0, "ownership");
+    ir.Type[0] empty = [];
+    ir.OperationName root = if ctx.lookup_operation(lang, "field_access") is .some(name) { name }
+        else { ctx.define(lang, "field_access", .effectful, empty[..], empty[..], 1, 0, .graph)$.some() };
+    fields.Field leaf = path[0];
+    ir.Body graph! = ir.Body.create(ctx, root, leaf.location);
+    ir.Type[1] args = [path[path.length - 1].storage_type(ctx, d)];
+    ir.Region region = graph.region(graph.root(), 0);
+    ir.Block block = graph.add_block(region, args[..]);
+    ir.Value value! = graph.argument(block, 0);
+    Int i! = path.length;
+    while (i > 0) {
+        i -= 1;
+        guard path[i].project(store, ctx, d, graph$.mut_ref(), block, value) is .some(op) else { return null; }
+        value = graph.result(op);
+    }
+    ir.Type element = fields.logical_type(ctx, lang, leaf.element);
+    ir.OperationName name = if (kind == .shared_borrow || kind == .exclusive_borrow) {
+        ownership.define_borrow(ctx, access, d, element, kind == .exclusive_borrow)
+    } else {
+        ownership.Access ops = ownership.Access.define(ctx, access, d, element);
+        if kind == .move_value { ops.move_op } else { ops.copy_op }
+    };
+    ir.Value[1] inputs = [value];
+    ir.Operation use = graph.append(ctx, block, name, inputs[..], leaf.location);
+    if (ir.verify(ctx, graph$.ref()) != null) { return null; }
+    if (!decode_path(store, ctx, d, graph$.ref(), block, path, use, kind, projection)) { return null; }
+    ir.OperationName op = ctx.prototype(graph.name(use));
+    if (op == ctx.lookup_operation(access, "move")) { return ownership.Kind.move_value; }
+    if (op == ctx.lookup_operation(access, "copy")) { return ownership.Kind.copy_value; }
+    return ownership.borrow_kind(ctx, graph.name(use));
+}
+
+public extend body.BodyLowerer {
+    /// 只接管根为局部变量或形参的静态字段链。带索引、临时接收者或捕获环境的路径仍由宿主下降。
+    @life(return: self.d)
+    jil.Place? field_place(Self&! self, sem.NodeId node, fields.Field leaf, ownership.Kind kind) {
+        if (self.expression_only || self.model_local_offset != 0 || self.def_id != node.owner_def) { return null; }
+        if (self.lowerer.model.def_ref(self.def_id).decl.is_lambda_function) { return null; }
+        ir.Dialect lang = self.field_ctx.dialect(0, "jiang");
+        list.ArrayList<fields.Field> path! = list.ArrayList<fields.Field>();
+        path.add(leaf);
+        sem.NodeId current! = self.lowerer.model.node_member_access(node)$.some().base;
+        while self.lowerer.model.node(current).data is .member_access(member) {
+            if (self.lowerer.typeck.expr_lowering(current) != null) { return null; }
+            guard fields.Field.checked(self.lowerer.store, current, lang, self.ir_location(current))
+                is .some(selected) else { return null; }
+            path.add(selected);
+            current = member.base;
+        }
+        guard self.lowerer.model.node(current).data is .name_ref(reference) else { return null; }
+        guard reference is .local(local) else { return null; }
+        jil.Place root = self.place_for_local(self.jil_local_for_model(local));
+        if (self.jil_place_base_type(root) != path.last().receiver) { return null; }
+        list.ArrayList<jil.PlaceElem> projection! = list.ArrayList<jil.PlaceElem>(path.len());
+        if (lower_path(self.lowerer.store, self.field_ctx$.mut_ref(), lang, path.slice(), kind,
+            projection$.mut_ref()) != kind) {
+            self.mark_unsupported(node);
+            return null;
+        }
+        self.lowerer.program.ir_field_derefs += projection.len() - path.len();
+        return self.place_with_projection(root, projection$.ref());
+    }
+
+    fields.Field? checked_field(Self&! self, sem.NodeId node) {
+        if (self.lowerer.model.node_member_access(node) == null || self.lowerer.typeck.expr_lowering(node) != null) {
+            return null;
+        }
+        ir.Dialect lang = self.field_ctx.dialect(0, "jiang");
+        return fields.Field.checked(self.lowerer.store, node, lang, self.ir_location(node));
+    }
+
+    @life(return: self.d)
+    public jil.Operand? field_operand(Self&! self, sem.NodeId node, Bool explicit_move) {
+        guard self.checked_field(node) is .some(leaf) else { return null; }
+        guard leaf.access_kind(self.lowerer.store, explicit_move) is .some(kind) else { return null; }
+        guard self.field_place(node, leaf, kind) is .some(result) else { return null; }
+        if (kind == .move_value) {
+            self.lowerer.program.ir_field_moves += 1;
+            return jil.move_operand_value(jil.MoveOperand(place = result));
+        }
+        self.lowerer.program.ir_field_copies += 1;
+        return jil.copy_operand_value(jil.CopyOperand(place = result));
+    }
+
+    /// 仅接管直接借用字段本身的情况。句柄重借用、切片转换和所有者解引用由宿主处理。
+    @life(return: self.d)
+    public jil.Place? field_borrow(Self&! self, sem.NodeId node, qid.TypeId destination) {
+        guard self.checked_field(node) is .some(leaf) else { return null; }
+        if (self.lowerer.store.types.handle_type_head(leaf.element) != null) { return null; }
+        _ info = self.lowerer.store.types.get(destination);
+        guard info.data is .handle_type(handle) else { return null; }
+        if (handle.kind != .reference || handle.element != leaf.element) { return null; }
+        ownership.Kind kind = if info.is_mutable { .exclusive_borrow } else { .shared_borrow };
+        guard self.field_place(node, leaf, kind) is .some(result) else { return null; }
+        self.lowerer.program.ir_field_borrows += 1;
+        return result;
+    }
+}
