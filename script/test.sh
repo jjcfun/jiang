@@ -346,8 +346,10 @@ run_fail_case() {
     return 1
   fi
 
-  expected="$(sed -n 's/^.*expected:[[:space:]]*//p' "$source" | head -n 1)"
-  if [ -n "$expected" ] && ! grep -q "$expected" "$log"; then
+  # 只匹配完整诊断码。测试文件名和消息可能包含相同片段。
+  expected="$(sed -nE 's@^[[:space:]]*//[[:space:]]*expected(-error)?:[[:space:]]*([^[:space:]]+).*@\2@p' \
+    "$source" | head -n 1)"
+  if [ -n "$expected" ] && ! grep -Fqx -- "$expected" "$log"; then
     echo "FAIL fail $source missing expected diagnostic: $expected"
     print_log_prefix "$log"
     timing_line "fail $source compile=$((SECONDS - started))s"
