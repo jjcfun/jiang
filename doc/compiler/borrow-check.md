@@ -68,6 +68,10 @@ binding/place 的基本可写性由 type check 阶段检查：`T name!` 表示�
 `TypeId`。字段、tuple 元素、enum payload 和数组元素的写能力沿 place 传播；共享引用 `T&`
 不会授予写能力。borrow check 再处理需要 CFG 与 lifetime 信息的唯一借用冲突。
 
+构造器与普通函数共用显式 `T&!` 形参的判定。构造调用的第一个操作数是待初始化的目标，
+后续操作数按显式形参排序。独占访问直接取自已求值的操作数，检查具名实参时也只求值一次。
+初始化接收者的权限只用于写入该对象，其他参数仍受签名和活跃借用约束。
+
 ## 数据结构
 
 当前实现使用以下核心结构：
@@ -112,6 +116,11 @@ loan 仍是稀疏事实列表；StorageDead 清理先探测是否存在匹配事
 承载该 view 的目标 place。普通 shared view 不禁止 owner 更新 source；frozen shared reborrow 允许
 继续只读使用原 `T&!`，但在 reborrow 最后一次使用前禁止经原唯一 capability 写入。引用 loan 既用于
 lifetime/逃逸检查，也用于 shared/mutable 冲突检查；raw pointer view 不参与别名排他性判断。
+
+当聚合中的共享引用字段被复制到另一个同类型的引用槽时，副本沿用所指对象的生命周期。
+持有副本不会独占原引用槽。直接借用字段槽、借用普通值字段和从可变引用重借用仍要检查冲突。
+裸指针转成聚合引用后，追溯到同一指针可能丢失字段信息。仅当两个实参来自同一有类型的局部视图，
+且投影能证明互不重叠时，才允许它们同时作为独占实参。
 
 `LifetimeShape` 是按具体 `TypeId` 缓存并 intern 的派生属性，描述值可公开携带的 lifetime slot
 结构。当前节点包括 empty、slot、reference、product、repeated element、tagged alternative、
