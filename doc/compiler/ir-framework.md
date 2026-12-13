@@ -1,9 +1,9 @@
 # IR Framework 与跨语言方言复用
 
-**状态为设计草案，基线为 Jiang v0.6.1。** 当前 [Language Provider](dsl.md) 的
-`parse` 返回宿主管理的 Jiang AST。默认编译流程仍使用 Semantic Model 和 JIL。
-开发版编译器通过 `--experimental-ir` 在两者之间接入整数运算、条件分支、循环、字段与索引投影和
-直接、间接与异步调用的生命周期契约。0.7 的发布目标是默认启用方言路径，迁移期间保留原路径作差分验证。
+**0.7 开发分支默认启用方言下降。** 编译器从 Jiang AST 和已检查的语义事实构造高层操作，
+按目标下降到 JIL。词法块、整数运算、条件分支、循环、字段与索引投影以及调用契约已接入。
+借用检查、单态化、析构、编译期求值和后端继续消费 JIL。未接管的部分保留宿主语义。
+[Language Provider](dsl.md) 的 `parse` 仍可返回宿主管理的 Jiang AST。
 成员访问和生命周期签名已接入宿主语义查询。几何示例通过标准语法工厂向宿主提交跨包的
 纯整数操作和转换规则。下文区分已实现的整数表达式接口和仍在设计中的通用方言接口。
 
@@ -360,7 +360,7 @@ public const std.jiang.IntegerOperation[1] operations = [
    `ownership.copy` 或 `ownership.move`。直接取引用时生成 `ownership.borrow`，保留访问权限。
 
 [成员访问测试](../../test/compiler/ir/framework/run/member.jiang) 从源程序生成语义模型，
-显式构造源级操作和目标体。开启 `--experimental-ir` 后，
+显式构造源级操作和目标体。编译时，
 [字段下降](../../src/compiler/jil/lower/field_access.jiang)直接复用已检查的字段选择，
 接管局部变量、形参和内建下标结果上的字段链。对 `data.rows[i].value`，同一张 SSA 图
 从基址依次构造 `place.field`、`place.index` 和 `place.field`，最后连接所有权操作。
@@ -504,13 +504,13 @@ public const std.jiang.IntegerOperation[1] operations = [
 - **诊断**。跨方言替换保留来源链。用户首先看到自己源码中的位置，规则作者可进一步查看
   哪个包的哪次转换引入了不合法操作。
 
-## 编译器中的实验路径
+## 编译器中的方言下降
 
 从 [Semantic Model](semantic-model.md) 到 [JIL](jil.md) 的边界开始迁移。
 先沿用类型检查和目标布局信息，验证方言下降后生成的 JIL 能直接交给现有的借用检查、
 析构处理、编译期执行和 LLVM 后端。当前可以从同一份源码快照的 AST 构造首批整数函数。
 
-开启 `--experimental-ir` 后，编译器先尝试整数函数级下降，其余函数按词法块和表达式分别转换。
+编译器先尝试整数函数级下降，其余函数按词法块和表达式分别转换。
 两条路径都转换同类型内建整数加、减、乘和比较。函数级路径还支持简单条件分支和 `while`。
 `Int` 和 `UInt` 使用目标指针位宽。
 已接管的操作转换失败时报告错误，保留可用的源位置。
@@ -630,7 +630,7 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 
 ### 条件与循环片段
 
-实验路径中，整函数转换范围外的 `if`、`guard` 与 `while` 从语义节点建立
+整函数转换范围外的 `if`、`guard` 与 `while` 从语义节点建立
 [`jiang.branch` 或 `jiang.while`](../../src/compiler/dialect/jiang/control.jiang)。
 入口块参数代表待求值的条件和可选的循环体。每个 `jiang.test` 在到达时才求值，
 保留调用副作用。其布尔结果供 `cf.cond_br` 使用。`&&` 的成功边建立模式绑定后进入
@@ -688,15 +688,18 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 可以在仓库根目录用开发版编译器检查[回归程序](../../test/compiler/ir/framework/integer_program.jiang)。
 
 ```bash
-./build/bin/jiangc.next --experimental-ir --verify-jil --jil-stats --emit-llvm \
+./build/bin/jiangc.next --verify-jil --jil-stats --emit-llvm \
   -o build/integer.ll test/compiler/ir/framework/integer_program.jiang
-./build/bin/jiangc.next --experimental-ir --verify-jil --jil-stats --check \
+./build/bin/jiangc.next --verify-jil --jil-stats --check \
   test/compiler/ir/framework/field_program.jiang
-./build/bin/jiangc.next --experimental-ir --verify-jil --jil-stats --check \
+./build/bin/jiangc.next --verify-jil --jil-stats --check \
   test/compiler/ir/framework/lifetime_program.jiang
 ```
 
-两条路径使用不同的构建缓存标识。执行 JIL 下降时，实验路径的 `ir_integer_ops` 统计成功转换的
+普通编译、检查、项目构建和自举都无需额外选项。迁移期间可用 `--legacy-ir` 运行对照路径，
+也可继续使用旧的 `--experimental-ir` 显式选择方言路径。嵌套构建的 Provider 继承宿主选项。
+两条路径分别缓存目标文件和 Provider 动态库。对照路径共用语义检查、JIL 清理和最终后端，
+用于定位方言转换造成的差异。执行 JIL 下降时，方言路径的 `ir_integer_ops` 统计成功转换的
 算术操作数，`ir_integer_fragments` 统计 SSA 片段数，每个整函数计一个片段。
 `ir_integer_functions` 统计从 AST 或恢复的语义体完成整函数转换的次数，`ir_integer_constants` 和
 `ir_integer_calls` 分别统计这些函数中的整数常量和直接调用。
@@ -728,7 +731,7 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 2. **接入 Jiang**。用字段部分移动与同一泛型函数的两次不同实例化验证高层方言边界。
    以定宽整数表达式作为代码生成对照，复用现有
    [Semantic Model](semantic-model.md) 和 [JIL](jil.md) 路径验证语义、诊断和执行结果。
-   迁移期间保留现有默认编译链和 Provider 行为。
+   迁移期间保留对照路径和原有的 Provider 源码接口。
 3. **扩大覆盖面**。逐步迁移泛型、所有权、编译期执行和协程。保持按函数复用泛型函数体，
    在自举、回归和资源开销验证通过后再移除被替代的旧表示。
 
