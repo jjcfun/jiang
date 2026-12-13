@@ -165,7 +165,7 @@ public extend body.BodyLowerer {
         }
         // 模板解码不恢复源码区间或 AST。已有源码的函数必须通过当前快照的语法检查。
         guard self.lowerer.store.source_map.model_span(root) is .some(loc) else {
-            return self.build_integer_block(null, null, model, rules, expr, element);
+            return self.build_integer_block(null, null, root, model, rules, expr, element);
         }
         guard loc.source_id is .some(source) else { return false; }
         guard self.lowerer.store.source_map.function_syntax.get(root) is .some(syntax_id) else { return false; }
@@ -174,13 +174,13 @@ public extend body.BodyLowerer {
         guard self.lowerer.store.cached_syntax_ref(source, hash) is .some(unit) else { return false; }
         if (id.to_index() >= unit.nodes.len()) { return false; }
         guard unit.get(id).data is .block(block) else { return false; }
-        return self.build_integer_block(unit, block, model, rules, expr, element);
+        return self.build_integer_block(unit, block, root, model, rules, expr, element);
     }
 
     Bool build_integer_block(
-        self, ast.AstUnit&? unit, ast.BlockData? block, sem.Block model,
+        self, ast.AstUnit&? unit, ast.BlockData? block, sem.NodeId scope, sem.Block model,
         arithmetic.IntegerLowering&! rules, arithmetic.IntegerExpression&! expr, qid.TypeId element,
-        ir.Operation? loop = null, Bool loop_body = false
+        ir.Operation? loop = null, ir.Block? join = null
     ) {
         if (model.is_comptime || model.effects.has_async || model.effects.domain != null
             || model.effects.context != null) { return false; }
@@ -226,7 +226,7 @@ public extend body.BodyLowerer {
             }
             if self.lowerer.model.node(node).data is .if_expr(branch) {
                 if unit is .some(tree) { value = tree.child_at(block$.some().statements, i); }
-                if (!self.integer_early_exit(unit, value, node, branch, rules, expr, element, loop)) { return false; }
+                if (!self.integer_statement_if(unit, value, node, branch, rules, expr, element, loop)) { return false; }
                 continue;
             }
             if self.lowerer.model.node(node).data is .assign_stmt(assign) {
@@ -250,15 +250,23 @@ public extend body.BodyLowerer {
             ir.Operation op = rules.append_unary(expr, name, input, origin);
             expr.bindings.add(expr.body.result(op));
         }
-        if (loop_body) {
-            if (model.result != null) { return false; }
-            ir.Operation split = loop$.some();
-            ir.Block header = expr.body.parent_block(split)$.some();
-            rules.jump(expr, rules.branches.br, header, expr.body.location(split));
-            return true;
-        }
         ast.AstId? tail! = null;
         if block is .some(source) { tail = source.tail_expr; }
+        if (join != null || loop != null) {
+            // 块末无分号的 if 是尾表达式。无值作用域只需要保留它的副作用和控制流。
+            if model.result is .some(node) {
+                guard self.lowerer.model.node(node).data is .if_expr(branch) else { return false; }
+                if (!self.integer_statement_if(unit, tail, node, branch, rules, expr, element, loop)) { return false; }
+            }
+            if join is .some(target) {
+                rules.jump(expr, ops.end_if, target, self.ir_location(scope));
+            } else {
+                ir.Operation split = loop$.some();
+                ir.Block header = expr.body.parent_block(split)$.some();
+                rules.jump(expr, rules.branches.br, header, expr.body.location(split));
+            }
+            return true;
+        }
         guard model.result is .some(result) else { return false; }
         return self.build_integer_return(unit, tail, result, result, rules, expr, element);
     }
@@ -314,20 +322,40 @@ public extend body.BodyLowerer {
         self, ast.AstUnit&? unit, ast.AstId? source, sem.NodeId node, sem.NodeId condition_id,
         arithmetic.IntegerLowering&! rules, arithmetic.IntegerExpression&! expr, qid.TypeId element
     ) {
-        if (self.lowerer.typeck.expr_lowering(condition_id) != null
-            || self.type_for_node(condition_id) != self.lowerer.store.types.bool_type()) { return null; }
-        guard self.lowerer.model.node(condition_id).data is .binary(test) else { return null; }
+        ir.Block start = expr.block;
+        ir.Block no = rules.add_join(expr, false);
+        ir.Block yes = rules.add_join(expr, false);
+        ir.Location loc = self.ir_location(node);
+        if (!self.integer_tests(unit, source, condition_id, rules, expr, element, yes, no, loc)) { return null; }
+        return expr.body.last(start);
+    }
+
+    /// 合取的右侧只沿成功边求值。所有失败边直接退出，不经过布尔临时值汇合。
+    Bool integer_tests(
+        self, ast.AstUnit&? unit, ast.AstId? source, sem.NodeId node,
+        arithmetic.IntegerLowering&! rules, arithmetic.IntegerExpression&! expr, qid.TypeId element,
+        ir.Block yes, ir.Block no, ir.Location loc
+    ) {
+        if (self.lowerer.typeck.expr_lowering(node) != null
+            || self.type_for_node(node) != self.lowerer.store.types.bool_type()) { return false; }
+        guard self.lowerer.model.node(node).data is .binary(test) else { return false; }
         ast.AstId? left! = null;
         ast.AstId? right! = null;
         if unit is .some(tree) {
-            guard tree.get(source$.some()).data is .binary(binary) else { return null; }
+            guard tree.get(source$.some()).data is .binary(binary) else { return false; }
+            if ((binary.op == .logic_and) != (test.op == .logic_and)) { return false; }
             left = binary.left;
             right = binary.right;
         }
-        guard self.integer_expr(unit, left, test.left, rules, expr, element) is .some(lhs) else { return null; }
-        guard self.integer_expr(unit, right, test.right, rules, expr, element) is .some(rhs) else { return null; }
-        ir.Location condition = self.ir_location(condition_id);
-        return rules.begin_if(expr, test.op, lhs, rhs, condition, self.ir_location(node));
+        if (test.op == .logic_and) {
+            ir.Block next = rules.add_join(expr, false);
+            if (!self.integer_tests(unit, left, test.left, rules, expr, element, next, no, loc)) { return false; }
+            expr.block = next;
+            return self.integer_tests(unit, right, test.right, rules, expr, element, yes, no, loc);
+        }
+        guard self.integer_expr(unit, left, test.left, rules, expr, element) is .some(lhs) else { return false; }
+        guard self.integer_expr(unit, right, test.right, rules, expr, element) is .some(rhs) else { return false; }
+        return rules.append_test(expr, test.op, lhs, rhs, self.ir_location(node), loc, yes, no);
     }
 
     /// 整数循环不捕获隐式绑定。写入沿用原来的位置，回边重新计算整个条件。
@@ -350,41 +378,57 @@ public extend body.BodyLowerer {
         rules.begin_loop(expr, self.ir_location(node));
         guard self.integer_split(unit, condition, iteration.body, test, rules, expr, element) is .some(split)
             else { return false; }
-        expr.block = expr.body.successor(split, 0);
-        if (!self.build_integer_block(unit, block, model, rules, expr, element, split, true)) { return false; }
+        expr.block = expr.success(split);
+        if (!self.build_integer_block(unit, block, iteration.body, model, rules, expr, element, split)) {
+            return false;
+        }
         expr.block = expr.body.successor(split, 1);
         return true;
     }
 
-    /// 真分支提前返回或跳出当前路径，后续语句直接构造在假分支中。
-    Bool integer_early_exit(
+    /// 语句分支共享外层位置。只有正常结束的分支才产生汇合边，缺省的假分支直接汇合。
+    Bool integer_statement_if(
         self, ast.AstUnit&? unit, ast.AstId? id, sem.NodeId node, sem.If branch,
         arithmetic.IntegerLowering&! rules, arithmetic.IntegerExpression&! expr, qid.TypeId element,
         ir.Operation? loop
     ) {
-        if (branch.else_body != null || self.type_for_node(node) != self.lowerer.store.types.unit_type()) {
-            return false;
-        }
-        guard self.lowerer.model.node(branch.then_body).data is .block(model) else { return false; }
-        if (model.result != null || model.statements.length == 0) { return false; }
-        sem.NodeId last = model.statements[model.statements.length - 1];
-        _ term = self.lowerer.model.node(last).data;
-        if (!(term is .return_stmt(_)) && !(term is .break_stmt) && !(term is .continue_stmt)) { return false; }
+        if (self.type_for_node(node) != self.lowerer.store.types.unit_type()) { return false; }
         ast.AstId? source! = null;
-        ast.BlockData? block! = null;
+        ast.AstId? yes! = null;
+        ast.AstId? no! = null;
         if unit is .some(tree) {
             guard tree.get(id$.some()).data is .if_expr(stmt) else { return false; }
-            if (stmt.else_body != null) { return false; }
-            guard tree.get(stmt.then_body).data is .block(arm) else { return false; }
+            if ((stmt.else_body == null) != (branch.else_body == null)) { return false; }
             source = stmt.condition;
-            block = arm;
+            yes = stmt.then_body;
+            no = stmt.else_body;
         }
         guard self.integer_split(unit, source, node, branch.condition, rules, expr, element) is .some(split)
             else { return false; }
-        expr.block = expr.body.successor(split, 0);
-        if (!self.build_integer_block(unit, block, model, rules, expr, element, loop)) { return false; }
-        expr.block = expr.body.successor(split, 1);
-        return true;
+        ir.Block join = rules.add_join(expr, false);
+        Bool live! = false;
+        for Int i in 0..2 {
+            expr.block = if i == 0 { expr.success(split) } else { expr.body.successor(split, 1) };
+            if (i == 1 && branch.else_body == null) {
+                rules.jump(expr, rules.function_ops.end_if, join, self.ir_location(node));
+                live = true;
+                break;
+            }
+            sem.NodeId arm = if i == 0 { branch.then_body } else { branch.else_body$.some() };
+            guard self.lowerer.model.node(arm).data is .block(model) else { return false; }
+            ast.BlockData? block! = null;
+            if unit is .some(tree) {
+                ast.AstId child = if i == 0 { yes$.some() } else { no$.some() };
+                guard tree.get(child).data is .block(syntax_block) else { return false; }
+                block = syntax_block;
+            }
+            if (!self.build_integer_block(unit, block, arm, model, rules, expr, element, loop, join)) {
+                return false;
+            }
+            if (expr.body.name(expr.body.last(expr.block)$.some()) == rules.function_ops.end_if) { live = true; }
+        }
+        expr.block = join;
+        return live;
     }
 
     /// 值分支的两个尾表达式分别通过跳转实参传给汇合块。
@@ -410,7 +454,7 @@ public extend body.BodyLowerer {
         guard self.integer_split(unit, source, node, branch.condition, rules, expr, element) is .some(split)
             else { return null; }
         ir.Block join = rules.add_join(expr);
-        expr.block = expr.body.successor(split, 0);
+        expr.block = expr.success(split);
         if (!self.integer_arm(unit, yes, branch.then_body, rules, expr, element, join)) { return null; }
         expr.block = expr.body.successor(split, 1);
         if (!self.integer_arm(unit, no, other, rules, expr, element, join)) { return null; }
@@ -487,7 +531,34 @@ public extend body.BodyLowerer {
         return expr.body.result(read);
     }
 
+    /// 保留嵌套合取的建块顺序，按实际成功边的顺序发射测试及其调用。
     Void emit_integer_test(
+        Self&! self, arithmetic.IntegerExpression& expr, ir.Operation split, qid.TypeId element,
+        jil.BlockId then_block, jil.BlockId else_block
+    ) {
+        ir.Operation current! = split;
+        if (arithmetic.next_test(expr.body$.ref(), current) != null) {
+            Int first = expr.success(split).index + 1;
+            list.ArrayList<jil.BlockId> rhs! = list.ArrayList<jil.BlockId>();
+            while arithmetic.next_test(expr.body$.ref(), current) is .some(next) {
+                Int index = expr.body.successor(current, 0).index - first;
+                while (rhs.len() <= index) {
+                    ir.Block pending = expr.body.block(first + rhs.len());
+                    ir.Operation test = expr.body.last(pending)$.some();
+                    token.Span span = self.integer_span(expr, expr.body.input(test, 0));
+                    rhs.add(self.builder.reserve_block(span));
+                }
+                jil.BlockId target = rhs.get(index);
+                self.emit_integer_comparison(expr, current, element, target, else_block);
+                self.builder.start_block(target);
+                self.lowerer.program.ir_short_circuit_edges += 1;
+                current = next;
+            }
+        }
+        self.emit_integer_comparison(expr, current, element, then_block, else_block);
+    }
+
+    Void emit_integer_comparison(
         Self&! self, arithmetic.IntegerExpression& expr, ir.Operation split, qid.TypeId element,
         jil.BlockId then_block, jil.BlockId else_block
     ) {
@@ -528,7 +599,7 @@ public extend body.BodyLowerer {
         self.builder.start_block(work);
         jil.LocalId value = self.add_scoped_temp(unit, body_span);
         self.push_storage_live(value, body_span);
-        self.emit_integer_path(expr, expr.body.successor(split, 0), element, header);
+        self.emit_integer_path(expr, expr.success(split), element, header);
         if (!self.builder.terminated) {
             self.builder.push_assign(self.place_for_local(value), self.unit_rvalue(body_span), body_span);
             self.push_active_storage_dead_from(depth, body_span);
@@ -543,14 +614,14 @@ public extend body.BodyLowerer {
         self.lowerer.program.ir_integer_loops += 1;
     }
 
-    /// 值分支共享结果位置。提前返回语句沿用原有的单元值临时存储和作用域边界。
-    Void emit_integer_branch(
+    /// 两个分支共享目的地，各自清理局部绑定。提前退出沿用返回或循环跳转自己的清理路径。
+    ir.Block? emit_integer_branch(
         Self&! self, arithmetic.IntegerExpression& expr, ir.Operation split, qid.TypeId element,
         jil.Place? destination
     ) {
         ir.Location loc = expr.body.location(split);
         token.Span span = token.Span(loc.start, loc.length);
-        ir.Block yes = expr.body.successor(split, 0);
+        ir.Block yes = expr.success(split);
         ir.Block no = expr.body.successor(split, 1);
         jil.LocalId? unit! = null;
         if (destination == null) {
@@ -564,30 +635,30 @@ public extend body.BodyLowerer {
         jil.BlockId join_block = self.builder.reserve_block(span);
         self.emit_integer_test(expr, split, element, then_block, else_block);
         Int depth = self.active_locals.len();
-        self.builder.start_block(then_block);
-        if destination is .some(place) {
-            ir.Operation jump = expr.body.last(yes)$.some();
-            self.emit_integer(expr, expr.body.input(jump, 0), element, place);
-            self.builder.finish_block(self.goto_terminator(join_block), span);
-        } else {
-            self.emit_integer_path(expr, yes, element);
+        ir.Block? join! = null;
+        for Int i in 0..2 {
+            self.builder.start_block(if i == 0 { then_block } else { else_block });
+            ir.Block arm = if i == 0 { yes } else { no };
+            if destination is .some(place) {
+                ir.Operation jump = expr.body.last(arm)$.some();
+                self.emit_integer(expr, expr.body.input(jump, 0), element, place);
+            } else if self.emit_integer_path(expr, arm, element) is .some(end) {
+                ir.Location exit = expr.body.location(end);
+                token.Span scope = token.Span(exit.start, exit.length);
+                self.builder.push_assign(self.place_for_local(unit$.some()), self.unit_rvalue(scope), scope);
+                self.push_active_storage_dead_from(depth, scope);
+                join = expr.body.successor(end, 0);
+            }
+            if (!self.builder.terminated) { self.builder.finish_block(self.goto_terminator(join_block), span); }
+            self.restore_active_locals(depth);
         }
-        self.restore_active_locals(depth);
-        self.builder.start_block(else_block);
-        if destination is .some(place) {
-            ir.Operation jump = expr.body.last(no)$.some();
-            self.emit_integer(expr, expr.body.input(jump, 0), element, place);
-        } else {
-            self.builder.push_assign(self.place_for_local(unit$.some()), self.unit_rvalue(span), span);
-        }
-        self.builder.finish_block(self.goto_terminator(join_block), span);
-        self.restore_active_locals(depth);
         self.builder.start_block(join_block);
         if unit is .some(temp) { self.push_storage_dead(temp, span); }
+        return join;
     }
 
     /// 沿终结操作的后继边前进。遇到汇合参数时，等拿到绑定或返回的目的地再发射分支。
-    Void emit_integer_path(
+    ir.Operation? emit_integer_path(
         Self&! self, arithmetic.IntegerExpression& expr, ir.Block start, qid.TypeId element,
         ir.Block? back = null
     ) {
@@ -600,6 +671,7 @@ public extend body.BodyLowerer {
         while cursor is .some(op) {
             cursor = expr.body.next(op);
             ir.OperationName name = expr.body.name(op);
+            if (name == ops.end_if) { return op; }
             if (name == ops.break_loop || name == ops.continue_loop) {
                 _ target = self.loop_targets.last();
                 ir.Location loc = expr.body.location(op);
@@ -607,11 +679,11 @@ public extend body.BodyLowerer {
                 self.push_active_storage_dead_from(target.active_depth, span);
                 _ dest = if name == ops.break_loop { target.break_target } else { target.continue_target };
                 self.builder.finish_block(self.goto_terminator(dest), span);
-                return;
+                return null;
             }
             if (name == branches.br) {
                 ir.Block header = expr.body.successor(op, 0);
-                if (back == header) { return; }
+                if (back == header) { return null; }
                 self.emit_integer_loop(expr, op, element);
                 ir.Operation split = expr.body.last(header)$.some();
                 cursor = expr.body.first(expr.body.successor(split, 1));
@@ -624,8 +696,8 @@ public extend body.BodyLowerer {
                     branch = op;
                     cursor = expr.body.first(expr.body.successor(term, 0));
                 } else {
-                    self.emit_integer_branch(expr, op, element, null);
-                    cursor = expr.body.first(next);
+                    ir.Block join = self.emit_integer_branch(expr, op, element, null)$.some();
+                    cursor = expr.body.first(join);
                 }
                 continue;
             }
@@ -650,9 +722,10 @@ public extend body.BodyLowerer {
             if (name == ops.ret) {
                 self.push_active_storage_dead_from(0, span);
                 self.finish_return(false, span);
-                return;
+                return null;
             }
         }
+        return null;
     }
 
     Void emit_integer_function(Self&! self, arithmetic.IntegerExpression& expr, Int index, qid.TypeId element) {

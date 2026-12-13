@@ -82,6 +82,7 @@ public struct IntegerLowering: Movable {
         target.allow_operation(self.copy);
         target.allow_operation(self.function_ops.read);
         target.allow_operation(self.function_ops.ret);
+        target.allow_operation(self.function_ops.end_if);
         target.allow_operation(self.function_ops.break_loop);
         target.allow_operation(self.function_ops.continue_loop);
         target.add(binary_rule(self.source.add, self.lowered.addi));
@@ -148,25 +149,22 @@ public struct IntegerLowering: Movable {
             self.ctx$.ref(), expr.block, self.lowered.cmpi, operands[..], condition, attrs[..]);
     }
 
-    public ir.Operation? begin_if(
+    public Bool append_test(
         Self&! self, IntegerExpression&! expr, sem.BinaryOp op, ir.Value left, ir.Value right,
-        ir.Location condition, ir.Location loc
+        ir.Location condition, ir.Location loc, ir.Block yes, ir.Block no
     ) {
-        guard comparison_predicate(op) is .some(predicate) else { return null; }
+        guard comparison_predicate(op) is .some(predicate) else { return false; }
         ir.Operation cmp = self.append_compare(expr, predicate, left, right, condition);
         ir.Value[1] flag = [expr.body.result(cmp)];
-        ir.Region region = expr.body.parent_region(expr.block);
-        ir.Type[0] empty = [];
-        // 先分配继续执行的块。构造与消费都通过后继边选择路径。
-        ir.Block no = expr.body.add_block(region, empty[..]);
-        ir.Block yes = expr.body.add_block(region, empty[..]);
         ir.Block[2] arms = [yes, no];
-        return expr.body.append(self.ctx$.ref(), expr.block, self.branches.cond_br, flag[..], loc, arms[..]);
+        expr.body.append(self.ctx$.ref(), expr.block, self.branches.cond_br, flag[..], loc, arms[..]);
+        return true;
     }
 
-    public ir.Block add_join(self, IntegerExpression&! expr) {
+    public ir.Block add_join(self, IntegerExpression&! expr, Bool has_value = true) {
         ir.Region region = expr.body.parent_region(expr.block);
         ir.Type[1] result = [self.element];
+        if (!has_value) { return expr.body.add_block(region, result[..0]); }
         return expr.body.add_block(region, result[..]);
     }
 
@@ -216,7 +214,8 @@ public struct IntegerLowering: Movable {
         // 每个块只验证一次。只有当前循环的回边和显式跳转可以指向已访问的块。
         list.ArrayList<Bool> seen! = list.ArrayList<Bool>(body.block_count());
         for Int i in 0..body.block_count() { seen.add(false); }
-        if (!self.valid_path(body, entry, seen$.mut_ref())) { return false; }
+        guard self.valid_path(body, entry, seen$.mut_ref()) is .some(end) else { return false; }
+        if (body.name(end) != self.function_ops.ret) { return false; }
         for visited in seen.slice() {
             if (!visited) { return false; }
         }
@@ -242,66 +241,111 @@ public struct IntegerLowering: Movable {
         return body.name(first) != self.slots.parameter;
     }
 
-    /// 循环头只允许求值一次比较树，判断失败后从出口继续验证外层路径。
-    ir.Block? valid_loop(self, ir.Body& body, ir.Block header, list.ArrayList<Bool>&! seen) {
-        if (seen.get(header.index) || body.argument_count(header) != 0) { return null; }
-        ir.Operation split = body.last(header)$.some();
+    /// 循环头和短路右侧只能求值一棵比较树，不能改变外层局部绑定。
+    ir.Operation? valid_test(self, ir.Body& body, ir.Block block, list.ArrayList<Bool>&! seen) {
+        if (seen.get(block.index) || body.argument_count(block) != 0) { return null; }
+        ir.Operation split = body.last(block)$.some();
         if (body.name(split) != self.branches.cond_br || body.input_count(split) != 1) { return null; }
         ir.Value flag = body.input(split, 0);
         guard body.definition(flag) is .result(test, _) else { return null; }
         if (body.name(test) != self.lowered.cmpi
-            || self.visit_tree(body, flag, body.first(header)$.some()) != split) { return null; }
-        seen.set(header.index, true);
-        ir.Block work = body.successor(split, 0);
+            || self.visit_tree(body, flag, body.first(block)$.some()) != split) { return null; }
+        seen.set(block.index, true);
+        return split;
+    }
+
+    /// 沿成功边消费共享同一失败目标的测试。已访问标记排除环和重复使用。
+    ir.Operation? valid_tests(self, ir.Body& body, ir.Operation first, list.ArrayList<Bool>&! seen) {
+        ir.Operation current! = first;
+        Int count! = 0;
+        Int low! = body.block_count();
+        Int high! = 0;
+        while next_test(body, current) is .some(next) {
+            ir.Block rhs = body.successor(current, 0);
+            if (self.valid_test(body, rhs, seen) == null) { return null; }
+            if (rhs.index < low) { low = rhs.index; }
+            if (rhs.index > high) { high = rhs.index; }
+            count += 1;
+            current = next;
+        }
+        // JIL 按源码分解顺序预留块。右侧测试须占用真分支之后的连续区间。
+        if (count > 0 && (low != body.successor(current, 0).index + 1 || high - low + 1 != count)) { return null; }
+        return current;
+    }
+
+    ir.Block? valid_loop(self, ir.Body& body, ir.Block header, list.ArrayList<Bool>&! seen) {
+        guard self.valid_test(body, header, seen) is .some(split) else { return null; }
+        guard self.valid_tests(body, split, seen) is .some(last) else { return null; }
+        ir.Block work = body.successor(last, 0);
         ir.Block exit = body.successor(split, 1);
-        if (work == exit || seen.get(exit.index) || !self.valid_path(body, work, seen, split, true)) { return null; }
+        if (work == exit || seen.get(exit.index)) { return null; }
+        guard self.valid_path(body, work, seen, split, true) is .some(end) else { return null; }
+        if (body.name(end) == self.function_ops.end_if) { return null; }
         return exit;
     }
 
-    /// 单元语句的提前退出需要记录所属循环。值分支只允许以一个实参汇合。
-    Bool valid_path(
+    /// 返回当前路径的终结操作。分支仅在正常结束时交给上层汇合，循环回边只能出现在循环体末尾。
+    ir.Operation? valid_path(
         self, ir.Body& body, ir.Block start, list.ArrayList<Bool>&! seen,
         ir.Operation? loop = null, Bool allow_back = false
     ) {
         ir.Block block! = start;
         while (!seen.get(block.index)) {
             seen.set(block.index, true);
-            if (!self.valid_block(body, block)) { return false; }
+            if (!self.valid_block(body, block)) { return null; }
             ir.Operation term = body.last(block)$.some();
-            if (body.name(term) == self.function_ops.ret) { return true; }
-            if (body.name(term) == self.function_ops.break_loop || body.name(term) == self.function_ops.continue_loop) {
-                guard loop is .some(split) else { return false; }
-                ir.Block target = if body.name(term) == self.function_ops.break_loop {
+            ir.OperationName name = body.name(term);
+            if (name == self.function_ops.ret || name == self.function_ops.end_if) { return term; }
+            if (name == self.function_ops.break_loop || name == self.function_ops.continue_loop) {
+                guard loop is .some(split) else { return null; }
+                ir.Block target = if name == self.function_ops.break_loop {
                     body.successor(split, 1)
                 } else { body.parent_block(split)$.some() };
-                return body.successor(term, 0) == target;
+                if (body.successor(term, 0) != target) { return null; }
+                return term;
             }
-            if (body.name(term) == self.branches.br) {
+            if (name == self.branches.br) {
                 ir.Block target = body.successor(term, 0);
-                if (allow_back && body.parent_block(loop$.some()) == target) { return true; }
-                guard self.valid_loop(body, target, seen) is .some(exit) else { return false; }
+                if (allow_back && body.parent_block(loop$.some()) == target) { return term; }
+                guard self.valid_loop(body, target, seen) is .some(exit) else { return null; }
                 block = exit;
                 continue;
             }
-            if (body.name(term) != self.branches.cond_br || body.input_count(term) != 1) { return false; }
-            ir.Block yes = body.successor(term, 0);
-            ir.Block no = body.successor(term, 1);
-            if (yes == no || seen.get(yes.index) || seen.get(no.index)) { return false; }
-            ir.Operation other = body.last(no)$.some();
-            if (body.name(other) != self.branches.br || body.input_count(other) == 0) {
-                if (!self.valid_path(body, yes, seen, loop)) { return false; }
-                block = no;
-                continue;
-            }
+            if (name != self.branches.cond_br || body.input_count(term) != 1) { return null; }
+            guard self.valid_tests(body, term, seen) is .some(last) else { return null; }
+            guard self.valid_join(body, last, seen, loop) is .some(join) else { return null; }
+            block = join;
+        }
+        return null;
+    }
+
+    /// 值分支必须传给同一块参数。语句分支只检查仍能继续执行的路径，拒绝不一致的汇合点。
+    ir.Block? valid_join(
+        self, ir.Body& body, ir.Operation split, list.ArrayList<Bool>&! seen, ir.Operation? loop
+    ) {
+        ir.Block yes = body.successor(split, 0);
+        ir.Block no = body.successor(split, 1);
+        if (yes == no || seen.get(yes.index) || seen.get(no.index)) { return null; }
+        ir.Operation other = body.last(no)$.some();
+        if (body.name(other) == self.branches.br && body.input_count(other) == 1) {
             ir.Operation jump = body.last(yes)$.some();
-            if (body.name(jump) != self.branches.br || body.input_count(jump) != 1) { return false; }
-            block = body.successor(jump, 0);
-            if (body.successor(other, 0) != block || body.argument_count(block) != 1) { return false; }
-            if (!self.valid_arm(body, yes, jump) || !self.valid_arm(body, no, other)) { return false; }
+            if (body.name(jump) != self.branches.br || body.input_count(jump) != 1) { return null; }
+            ir.Block join = body.successor(jump, 0);
+            if (body.successor(other, 0) != join || body.argument_count(join) != 1) { return null; }
+            if (!self.valid_arm(body, yes, jump) || !self.valid_arm(body, no, other)) { return null; }
             seen.set(yes.index, true);
             seen.set(no.index, true);
+            return join;
         }
-        return false;
+        ir.Block? join! = null;
+        for Int i in 0..2 {
+            guard self.valid_path(body, body.successor(split, i), seen, loop) is .some(end) else { return null; }
+            if (body.name(end) != self.function_ops.end_if) { continue; }
+            ir.Block target = body.successor(end, 0);
+            if (body.argument_count(target) != 0 || (join != null && join != target)) { return null; }
+            join = target;
+        }
+        return join;
     }
 
     Bool valid_arm(self, ir.Body& body, ir.Block block, ir.Operation jump) {
@@ -337,8 +381,8 @@ public struct IntegerLowering: Movable {
         while cursor is .some(op) {
             cursor = body.next(op);
             ir.OperationName name = body.name(op);
-            if (name == self.branches.br || name == self.function_ops.break_loop
-                || name == self.function_ops.continue_loop) {
+            if (name == self.branches.br || name == self.function_ops.end_if
+                || name == self.function_ops.break_loop || name == self.function_ops.continue_loop) {
                 return start == op && body.input_count(op) == 0;
             }
             Int n! = 0;
@@ -446,6 +490,15 @@ public struct IntegerLowering: Movable {
     }
 }
 
+/// 短路合取与嵌套语句通过失败边区分。普通分支有自己的假分支块。
+public ir.Operation? next_test(ir.Body& body, ir.Operation split) {
+    guard body.last(body.successor(split, 0)) is .some(next) else { return null; }
+    if (body.name(next) != body.name(split) || body.successor(next, 1) != body.successor(split, 1)) {
+        return null;
+    }
+    return next;
+}
+
 /// 块参数与源表达式逐次绑定。JIL 消费期间可以嵌套下降其他类型，不能持有规则缓存的借用。
 public struct IntegerExpression: Movable {
     public Int? rules_index! = null;
@@ -466,6 +519,12 @@ public struct IntegerExpression: Movable {
     public ir.Block entry(self) { return self.body.entry(self.body.region(self.body.root(), 0))$.some(); }
 
     public Bool is_constant(self, ir.OperationName name) { return name == self.lowered.constant; }
+
+    public ir.Block success(self, ir.Operation split) {
+        ir.Operation current! = split;
+        while next_test(self.body$.ref(), current) is .some(next) { current = next; }
+        return self.body.successor(current, 0);
+    }
 
     /// 同一次绑定的多次读取共享 SSA 定义，JIL 中对应同一个参数或局部存储。
     sem.LocalId? read_local(self, ir.Value value) {
