@@ -1,9 +1,9 @@
 # IR Framework 与跨语言方言复用
 
 **状态为设计草案，基线为 Jiang v0.6.1。** 当前 [Language Provider](dsl.md) 的
-`parse` 返回宿主管理的 Jiang AST。开发中的 IR 核心和首批高层方言由独立测试驱动。
-默认编译流程仍使用 Semantic Model 和 JIL。成员访问已在独立测试中接入宿主语义查询，
-跨包方言导出尚未接入。
+`parse` 返回宿主管理的 Jiang AST。默认编译流程仍使用 Semantic Model 和 JIL。
+开发版编译器通过 `--experimental-ir` 在两者之间接入整数算术方言。
+成员访问已在独立测试中接入宿主语义查询，跨包方言导出尚未接入。
 示例用于说明语义，包声明语法和公开 API 待定。
 
 ## 核心决策
@@ -319,6 +319,32 @@ IR 框架提供会话内的方言登记与函数体构造。
   字段投影和析构义务，直至相应检查完成。低层目标合法性不能替代源语言检查。
 - **诊断**。跨方言替换保留来源链。用户首先看到自己源码中的位置，规则作者可进一步查看
   哪个包的哪次转换引入了不合法操作。
+
+## 编译器中的整数算术实验
+
+从 [Semantic Model](semantic-model.md) 到 [JIL](jil.md) 的边界开始迁移。
+先沿用类型检查和目标布局信息，验证方言下降后生成的 JIL 能直接交给现有的借用检查、
+析构处理、编译期执行和 LLVM 后端。后续按函数构造源级操作，逐步把入口前移到 AST。
+
+开启 `--experimental-ir` 后，[二元表达式下降](../../src/compiler/jil/lower/control_flow.jiang)
+仅接管左右操作数和结果类型相同的内建整数加、减、乘。`Int` 和 `UInt` 使用目标指针位宽。
+除法、浮点等其他运算继续沿用原实现。已接管的操作转换失败时报告源位置并停止该次编译。
+
+[转换规则](../../src/compiler/jil/lower/arithmetic.jiang) 为每个运算构造一个局部 SSA 片段，
+用两个块参数表示输入，将 `jiang.add/sub/mul` 转为
+[`arith.addi/subi/muli`](../../src/compiler/dialect/arith/arith.jiang)，再根据转换结果选择 JIL 指令。
+当前仅接受保持输入顺序的单操作替换，操作数仍由 JIL 按源码顺序各求值一次。
+相邻运算尚未共享同一函数体中的 SSA 值。
+
+可以在仓库根目录用开发版编译器检查[回归程序](../../test/compiler/ir/framework/integer_program.jiang)。
+
+```bash
+./build/bin/jiangc.next --experimental-ir --verify-jil --jil-stats --emit-llvm \
+  -o build/integer.ll test/compiler/ir/framework/integer_program.jiang
+```
+
+两条路径使用不同的构建缓存标识。执行 JIL 下降时，实验路径的 `ir_integer_ops` 统计本轮成功转换的
+运算数，包含标准库等依赖。直接复用产物时不会重新统计。
 
 ## 迁移与首个验收场景
 
