@@ -21,6 +21,22 @@ type check
 - `MonoItem` 统一引用 source `InstanceKey`、source resume mode 和编译器派生 `FunctionId`。
 - backend 通过 `InstanceReader` 解释类型、const、callee 和 generic args，不自行复制或修改 CFG。
 
+### 已检查的调用
+
+方言路径上的同步直接调用可以通过 `CallTerminator.instance` 向后传递三种状态。
+
+| 状态 | 消费方式 |
+| --- | --- |
+| `none` | 按原有引用规则处理，保留间接调用、特征分派和异步 ABI 的语义 |
+| `bound(id)` | 直接使用会话内的实例编号。验证器核对目标声明、完整泛型实参和调用变体 |
+| `dependent` | 在调用者实例的读取视图中代入类型和常量，实参具体化后请求对应编号 |
+
+编号只在所属 `Program` 中有效，不能作为跨编译的持久身份。编号分配、运行期可达和实际查询
+分别由实例表、工作队列和 `JilInstanceQuery` 管理。求值队列不会向运行期队列发布根。
+转发常量时，语义分析、嵌套名义类型与 JIL 读取视图共用
+[`GenericBindings.resolve_const_arg`](../../src/compiler/sema/generic/bindings.jiang)，
+将被调方形参、实参值和来源声明作为整体传递。
+
 ## 求值
 
 language entry、export、global initializer 和 runtime root 建立初始实例。扫描 generic body 时，
