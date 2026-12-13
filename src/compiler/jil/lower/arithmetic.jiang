@@ -9,6 +9,7 @@ alias closure = import "./closure.jiang";
 alias type_support = import "./type_support.jiang";
 alias expression = import "./expression.jiang";
 alias dispatch = import "./dispatch.jiang";
+alias diagnostics = import "../diagnostics.jiang";
 alias place = import "./place.jiang";
 alias qid = import "../../id.jiang";
 alias syntax_package = import "../../syntax";
@@ -16,6 +17,7 @@ alias token = syntax_package.token;
 alias ir = import "../../ir";
 alias lang = import "../../dialect/jiang";
 alias arith = import "../../dialect/arith";
+alias cf = import "../../dialect/cf";
 alias sem = import "../../sema/model.jiang";
 alias jil = import "../model.jiang";
 alias list = import "../../support/list.jiang";
@@ -38,6 +40,7 @@ public struct IntegerLowering: Movable {
     ir.Dialect jiang;
     list.ArrayList<qid.DefId> definitions!;
     public lang.FunctionOps function_ops;
+    public cf.BranchOps branches;
     lang.IntegerOps source;
     arith.IntegerOps lowered;
 
@@ -48,6 +51,7 @@ public struct IntegerLowering: Movable {
         ir.Dialect builtin = ctx.dialect(0, "builtin");
         ir.Dialect jiang = ctx.dialect(0, "jiang");
         ir.Dialect numbers = ctx.dialect(0, "arith");
+        ir.Dialect flow = ctx.dialect(0, "cf");
         ir.Type[0] empty = [];
         self.root = ctx.define(builtin, "expression", .effectful, empty[..], empty[..], 1, 0, .graph)$.some();
         self.element = arith.integer(ctx$.mut_ref(), numbers, bits, signed);
@@ -56,9 +60,12 @@ public struct IntegerLowering: Movable {
         self.function_ops = lang.FunctionOps.define(ctx$.mut_ref(), jiang, self.element);
         self.source = lang.IntegerOps.define(ctx$.mut_ref(), jiang, self.element);
         self.lowered = arith.IntegerOps.define(ctx$.mut_ref(), numbers, self.element);
+        ir.Type flag = arith.integer(ctx$.mut_ref(), numbers, 1, false);
+        self.branches = cf.BranchOps.define(ctx$.mut_ref(), flow, flag);
         ir.ConversionTarget target! = ir.ConversionTarget();
         target.allow(builtin);
         target.allow(numbers);
+        target.allow(flow);
         target.allow_operation(self.function_ops.func);
         target.allow_operation(self.function_ops.bind);
         target.allow_operation(self.function_ops.read);
@@ -110,20 +117,104 @@ public struct IntegerLowering: Movable {
         return expr.body.append(self.ctx$.ref(), expr.block, name, inputs[..], loc);
     }
 
+    ir.Operation append_compare(
+        Self&! self, IntegerExpression&! expr, arith.Predicate predicate,
+        ir.Value left, ir.Value right, ir.Location condition
+    ) {
+        ir.Dialect numbers = self.ctx.signature(self.lowered.cmpi).dialect;
+        ir.Attribute[1] attrs = [arith.predicate(self.ctx$.mut_ref(), numbers, predicate)];
+        ir.Value[2] operands = [left, right];
+        return expr.body.append(
+            self.ctx$.ref(), expr.block, self.lowered.cmpi, operands[..], condition, attrs[..]);
+    }
+
+    public ir.Block? begin_if(
+        Self&! self, IntegerExpression&! expr, sem.BinaryOp op, ir.Value left, ir.Value right,
+        ir.Location condition, ir.Location loc
+    ) {
+        guard comparison_predicate(op) is .some(predicate) else { return null; }
+        ir.Operation cmp = self.append_compare(expr, predicate, left, right, condition);
+        ir.Value[1] flag = [expr.body.result(cmp)];
+        ir.Region region = expr.body.parent_region(expr.block);
+        ir.Type[0] empty = [];
+        ir.Type[1] result = [self.element];
+        ir.Block yes = expr.body.add_block(region, empty[..]);
+        ir.Block no = expr.body.add_block(region, empty[..]);
+        ir.Block join = expr.body.add_block(region, result[..]);
+        ir.Block[2] arms = [yes, no];
+        expr.body.append(self.ctx$.ref(), expr.block, self.branches.cond_br, flag[..], loc, arms[..]);
+        expr.block = yes;
+        return join;
+    }
+
+    public Void finish_arm(self, IntegerExpression&! expr, ir.Value value, ir.Block join, ir.Location loc) {
+        ir.Block[1] target = [join];
+        ir.Value[1] args = [value];
+        expr.body.append(self.ctx$.ref(), expr.block, self.branches.br, args[..], loc, target[..]);
+        expr.block = expr.body.next_block(expr.block)$.some();
+    }
+
+    public Bool is_compare(self, ir.OperationName name) { return name == self.lowered.cmpi; }
+
+    jil.BinaryOp comparison(self, ir.Attribute attr) {
+        return switch arith.decode_predicate(self.ctx$.ref(), attr)$.some() {
+            .eq => jil.BinaryOp.eq,
+            .ne => jil.BinaryOp.ne,
+            .lt => jil.BinaryOp.lt,
+            .le => jil.BinaryOp.le,
+            .gt => jil.BinaryOp.gt,
+            .ge => jil.BinaryOp.ge,
+        };
+    }
+
+    /// 这条发射路径将两条边的实参写入同一目的地，因此只接受直接汇合且结果只消费一次的菱形。
+    Bool valid_diamond(self, ir.Body& body, ir.Operation branch) {
+        ir.Block entry = body.parent_block(branch)$.some();
+        if (entry.index + 3 >= body.block_count() || body.input_count(branch) != 1) { return false; }
+        guard body.definition(body.input(branch, 0)) is .result(cmp, _) else { return false; }
+        if (body.name(cmp) != self.lowered.cmpi) { return false; }
+        ir.Block join = body.block(entry.index + 3);
+        if (body.argument_count(join) != 1) { return false; }
+        for Int i in 0..2 {
+            ir.Block arm = body.successor(branch, i);
+            if (arm.index != entry.index + i + 1 || body.argument_count(arm) != 0) { return false; }
+            guard body.last(arm) is .some(jump) else { return false; }
+            if (body.name(jump) != self.branches.br || body.successor(jump, 0) != join) { return false; }
+        }
+        guard body.first(join) is .some(user) else { return false; }
+        if (body.name(user) != self.function_ops.bind && body.name(user) != self.function_ops.ret) { return false; }
+        return body.input(user, 0) == body.argument(join, 0);
+    }
+
     public Bool convert_function(self, IntegerExpression&! expr) {
         guard expr.body.last(expr.block) is .some(last) else { return false; }
         if (expr.body.name(last) != self.function_ops.ret) { return false; }
         if (self.target.convert(self.ctx$.ref(), expr.body$.mut_ref()) != null) { return false; }
         // 递归发射必须逐次消费每棵计算树，只有局部绑定和参数允许共享。
         Int next! = 1;
+        ir.Block block! = expr.body.block(0);
         for Int i in 1..expr.body.operation_count() {
             ir.Operation op = expr.body.operation(i);
+            if (expr.body.parent_block(op) != block) { return false; }
             ir.OperationName name = expr.body.name(op);
-            if (name != self.function_ops.bind && name != self.function_ops.ret) { continue; }
+            Bool arm = block.index != 0 && expr.body.argument_count(block) == 0;
+            if (name == self.branches.cond_br || name == self.branches.br) {
+                if (arm != (name == self.branches.br)) { return false; }
+                if (!arm && !self.valid_diamond(expr.body$.ref(), op)) { return false; }
+                guard expr.body.next_block(block) is .some(successor) else { return false; }
+                block = successor;
+            } else if (name == self.function_ops.bind || name == self.function_ops.ret) {
+                if (arm) { return false; }
+                if (block.index != 0 && expr.body.first(block) == op) {
+                    if (next != i) { return false; }
+                    next = i + 1;
+                    continue;
+                }
+            } else { continue; }
             if (self.visit_tree(expr.body$.ref(), expr.body.input(op, 0), next) != i) { return false; }
             next = i + 1;
         }
-        return next == expr.body.operation_count();
+        return next == expr.body.operation_count() && block == expr.block && expr.body.next_block(block) == null;
     }
 
     Int? visit_tree(self, ir.Body& body, ir.Value value, Int start) {
@@ -133,6 +224,8 @@ public struct IntegerLowering: Movable {
         if (body.name(op) == self.function_ops.read) {
             if body.definition(body.input(op, 0)) is .result(binding, _) {
                 if (body.name(binding) != self.function_ops.bind) { return null; }
+            } else if body.definition(body.input(op, 0)) is .argument(block, _) {
+                if (block.index != 0) { return null; }
             }
         } else {
             for Int i in 0..body.input_count(op) {
@@ -209,9 +302,9 @@ public struct IntegerLowering: Movable {
 
 /// 块参数与源表达式逐次绑定。JIL 消费期间可以嵌套下降其他类型，不能持有规则缓存的借用。
 public struct IntegerExpression: Movable {
-    public Int? function_rules! = null;
+    public Int? rules_index! = null;
     public ir.Body body!;
-    public ir.Block block;
+    public ir.Block block!;
     ir.OperationName read;
     public list.ArrayList<ir.Value> bindings!;
     arith.IntegerOps lowered;
@@ -231,7 +324,7 @@ public struct IntegerExpression: Movable {
         if (self.body.name(op) != self.read) { return null; }
         ir.Value input = self.body.input(op, 0);
         if self.body.definition(input) is .argument(_, i) { return sem.LocalId.from_index(i); }
-        for Int i in self.body.argument_count(self.block)..self.bindings.len() {
+        for Int i in self.body.argument_count(self.body.block(0))..self.bindings.len() {
             if (self.bindings.get(i) == input) { return sem.LocalId.from_index(i); }
         }
         assert(false);
@@ -254,7 +347,8 @@ public struct IntegerExpression: Movable {
                 return index + 1;
             },
             .result(op, _) => {
-                if (op.index >= before || self.opcode(op) == null) { return null; }
+                if (op.index >= before) { return null; }
+                if (self.opcode(op) == null && self.body.name(op) != self.lowered.cmpi) { return null; }
                 guard self.ordered(self.body.input(op, 0), op.index, index) is .some(next) else { return null; }
                 return self.ordered(self.body.input(op, 1), op.index, next);
             },
@@ -268,6 +362,18 @@ public Int rules_for(list.ArrayList<IntegerLowering>&! rules, Int bits, Bool sig
     }
     rules.add(IntegerLowering(bits, signed));
     return rules.len() - 1;
+}
+
+arith.Predicate? comparison_predicate(sem.BinaryOp op) {
+    return switch op {
+        .equal => arith.Predicate.eq,
+        .not_equal => arith.Predicate.ne,
+        .less => arith.Predicate.lt,
+        .less_equal => arith.Predicate.le,
+        .greater => arith.Predicate.gt,
+        .greater_equal => arith.Predicate.ge,
+        else => null,
+    };
 }
 
 Bool supported(sem.BinaryOp op) { return op == .add || op == .sub || op == .mul; }
@@ -305,23 +411,78 @@ public extend body_context.BodyLowerer {
         return self.lowerer.integer_rules.ref_at(rules).append(expr, binary.op, lhs, rhs, loc);
     }
 
-    public Bool lower_integer_expression(Self&! self, sem.NodeId node, jil.Place destination) {
-        qid.TypeId element = self.type_for_node(node);
+    /// 只有已确定为内建标量的比较才能进入此处。相等比较先由宿主排除 trait 与聚合类型。
+    public Bool try_integer_binary(Self&! self, sem.NodeId node, sem.Binary binary, jil.Place destination) {
+        if (!self.lowerer.program.experimental_ir) { return false; }
+        arith.Predicate? predicate = comparison_predicate(binary.op);
+        if (predicate == null && !supported(binary.op)) { return false; }
+        qid.TypeId element = self.type_for_node(binary.left);
+        if (self.type_for_node(binary.right) != element) { return false; }
         guard self.lowerer.store.types.get(element).data is .int_type(t) else { return false; }
-        ir.Location loc = self.integer_location(node);
+        qid.TypeId result = if predicate == null { element } else { self.lowerer.store.types.bool_type() };
+        if (self.type_for_node(node) != result) { return false; }
         Int bits = if t.bits == 0 { self.layouts.target().pointer_size * 8 } else { t.bits };
         Int rules = rules_for(self.lowerer.integer_rules$.mut_ref(), bits, t.signed);
-        Int inputs = self.integer_inputs(node);
-        IntegerExpression expr! = self.lowerer.integer_rules.mut_ref_at(rules).expression(inputs, loc);
-        guard self.build_integer(expr$.mut_ref(), rules, node) is .some(result) else { return false; }
-        if (!self.lowerer.integer_rules.ref_at(rules).convert(expr$.mut_ref())) { return false; }
-        self.lowerer.program.ir_integer_ops += expr.body.operation_count() - 1;
-        self.lowerer.program.ir_integer_fragments += 1;
-        self.emit_integer(expr$.ref(), result, element, destination);
+        if (!self.lower_integer_expression(node, binary, predicate, element, rules, destination)) {
+            self.lowerer.program.mark_error();
+            diagnostics.add_integer_conversion_error(self.lowerer.store, self.lowerer.diagnostics$.mut_ref(), node);
+        }
         return true;
     }
 
-    token.Span integer_span(self, IntegerExpression& expr, ir.Value value) {
+    Bool lower_integer_expression(
+        Self&! self, sem.NodeId node, sem.Binary binary, arith.Predicate? predicate, qid.TypeId element,
+        Int rules, jil.Place destination
+    ) {
+        ir.Location loc = self.integer_location(node);
+        Int inputs = self.integer_inputs(binary.left) + self.integer_inputs(binary.right);
+        IntegerExpression expr! = self.lowerer.integer_rules.mut_ref_at(rules).expression(inputs, loc);
+        expr.rules_index = rules;
+        guard self.build_integer(expr$.mut_ref(), rules, binary.left) is .some(lhs) else { return false; }
+        guard self.build_integer(expr$.mut_ref(), rules, binary.right) is .some(rhs) else { return false; }
+        if predicate is .some(test) {
+            self.lowerer.integer_rules.mut_ref_at(rules).append_compare(expr$.mut_ref(), test, lhs, rhs, loc);
+        } else if (self.lowerer.integer_rules.ref_at(rules).append(expr$.mut_ref(), binary.op, lhs, rhs, loc)
+            == null) { return false; }
+        if (!self.lowerer.integer_rules.ref_at(rules).convert(expr$.mut_ref())) { return false; }
+        ir.Operation root = expr.body.last(expr.block)$.some();
+        if (self.lowerer.integer_rules.ref_at(rules).is_compare(expr.body.name(root))) {
+            self.lowerer.program.ir_integer_ops += expr.body.operation_count() - 2;
+            self.lowerer.program.ir_integer_comparisons += 1;
+            self.emit_integer_condition(expr$.ref(), root, element, destination);
+        } else {
+            self.lowerer.program.ir_integer_ops += expr.body.operation_count() - 1;
+            self.emit_integer(expr$.ref(), expr.body.result(root), element, destination);
+        }
+        self.lowerer.program.ir_integer_fragments += 1;
+        return true;
+    }
+
+    public Void emit_integer_condition(
+        Self&! self, IntegerExpression& expr, ir.Operation cmp, qid.TypeId element, jil.Place destination
+    ) {
+        ir.Location loc = expr.body.location(cmp);
+        token.Span span = token.Span(loc.start, loc.length);
+        Int index = expr.rules_index$.some();
+        jil.BinaryOp op = self.lowerer.integer_rules.ref_at(index).comparison(expr.body.attrs(cmp)[0]);
+        ir.Value left = expr.body.input(cmp, 0);
+        ir.Value right = expr.body.input(cmp, 1);
+        // 标量相等比较沿用宿主的双临时变量求值约定。
+        Bool equality = op == .eq || op == .ne;
+        token.Span origin = if equality { span } else { self.integer_span(expr, left) };
+        jil.LocalId lhs = self.add_temp(element, origin);
+        self.emit_integer(expr, left, element, self.place_for_local(lhs));
+        jil.Operand rhs = if equality {
+            jil.LocalId temp = self.add_temp(element, span);
+            self.emit_integer(expr, right, element, self.place_for_local(temp));
+            self.operand_for_place(self.place_for_local(temp))
+        } else { self.integer_rhs(expr, right, element) };
+        self.builder.push_assign(destination, jil.binary_rvalue(jil.BinaryRvalue(
+            op = op, lhs = self.operand_for_place(self.place_for_local(lhs)), rhs = rhs
+        )), span);
+    }
+
+    public token.Span integer_span(self, IntegerExpression& expr, ir.Value value) {
         switch expr.body.definition(value) {
             .argument(_, i) => { return self.lowerer.model_span(expr.leaves.get(i)); },
             .result(op, _) => {
@@ -336,7 +497,7 @@ public extend body_context.BodyLowerer {
         guard expr.body.definition(value) is .result(op, _) else { return null; }
         if (!expr.is_constant(expr.body.name(op))) { return null; }
         ir.Attribute attr = expr.body.attrs(op)[0];
-        jil.IntConst number = self.lowerer.integer_rules.ref_at(expr.function_rules$.some()).constant(attr);
+        jil.IntConst number = self.lowerer.integer_rules.ref_at(expr.rules_index$.some()).constant(attr);
         return jil.const_operand_value(jil.Const(type_id = element, span = self.integer_span(expr, value),
             value = jil.int_const_kind(number)));
     }
@@ -345,7 +506,7 @@ public extend body_context.BodyLowerer {
         Self&! self, IntegerExpression& expr, ir.Operation op, qid.TypeId element, jil.Place destination
     ) {
         ir.Attribute attr = expr.body.attrs(op)[0];
-        qid.DefId target = self.lowerer.integer_rules.ref_at(expr.function_rules$.some()).callee(attr);
+        qid.DefId target = self.lowerer.integer_rules.ref_at(expr.rules_index$.some()).callee(attr);
         Int count = expr.body.input_count(op);
         list.ArrayList<jil.Operand> args! = list.ArrayList<jil.Operand>(count);
         for Int i in 0..count {

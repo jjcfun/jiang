@@ -1,6 +1,6 @@
 #doc(module)
     从函数 AST 或缓存恢复的语义体构造整数 SSA，名称绑定和类型来自同一轮语义查询。
-    只接管同类型、不可变的直线函数。完整验证后才向 JIL 写入语句。
+    处理同类型的不可变绑定及简单条件分支。完整验证后才向 JIL 写入语句。
 #end
 
 alias syntax = import "../../syntax";
@@ -40,7 +40,7 @@ public extend body.BodyLowerer {
         ir.Location loc = self.integer_location(root);
         arithmetic.IntegerExpression expr! = self.lowerer.integer_rules.mut_ref_at(index).function_body(
             self.def_id, symbol.bytes(), params, loc);
-        expr.function_rules = index;
+        expr.rules_index = index;
         // 构造阶段只读宿主语义，独占方言注册表。恢复注册表后才进入可重入的 JIL 发射。
         list.ArrayList<arithmetic.IntegerLowering> cache! = self.lowerer.integer_rules.take();
         Bool built = self.build_integer_body(root, cache.mut_ref_at(index), expr$.mut_ref(), element);
@@ -140,7 +140,7 @@ public extend body.BodyLowerer {
         arithmetic.IntegerLowering&! rules, arithmetic.IntegerExpression&! expr, qid.TypeId element
     ) {
         guard local.initializer is .some(initializer) else { return null; }
-        if (!local.is_const) { return self.integer_expr(unit, id, initializer, rules, expr, element); }
+        if (!local.is_const) { return self.integer_result(unit, id, initializer, rules, expr, element); }
         qid.DefId definition = self.model_local(local.local_id).def_id;
         guard self.lowerer.store.comptime_store.const_value(definition) is .some(folded) else { return null; }
         guard self.jil_const_from_comptime_value(node, folded, element) is .some(value) else { return null; }
@@ -218,8 +218,62 @@ public extend body.BodyLowerer {
         self, ast.AstUnit&? unit, ast.AstId? id, sem.NodeId node, arithmetic.IntegerLowering&! rules,
         arithmetic.IntegerExpression&! expr, qid.TypeId element
     ) {
-        guard self.integer_expr(unit, id, node, rules, expr, element) is .some(value) else { return false; }
+        guard self.integer_result(unit, id, node, rules, expr, element) is .some(value) else { return false; }
         rules.append_unary(expr, rules.function_ops.ret, value, self.integer_location(node));
+        return true;
+    }
+
+    /// 绑定和返回都有明确的结果位置。分支内只收取尾表达式，不提前执行任一侧。
+    ir.Value? integer_result(
+        self, ast.AstUnit&? unit, ast.AstId? id, sem.NodeId node, arithmetic.IntegerLowering&! rules,
+        arithmetic.IntegerExpression&! expr, qid.TypeId element
+    ) {
+        guard self.lowerer.model.node(node).data is .if_expr(branch) else {
+            return self.integer_expr(unit, id, node, rules, expr, element);
+        }
+        if (self.type_for_node(node) != element || self.lowerer.typeck.expr_lowering(branch.condition) != null
+            || self.type_for_node(branch.condition) != self.lowerer.store.types.bool_type()) { return null; }
+        guard self.lowerer.model.node(branch.condition).data is .binary(test) else { return null; }
+        guard branch.else_body is .some(other) else { return null; }
+        ast.AstId? left! = null;
+        ast.AstId? right! = null;
+        ast.AstId? yes! = null;
+        ast.AstId? no! = null;
+        if unit is .some(tree) {
+            guard tree.get(id$.some()).data is .if_expr(source) else { return null; }
+            guard tree.get(source.condition).data is .binary(binary) else { return null; }
+            if (source.else_body == null) { return null; }
+            left = binary.left;
+            right = binary.right;
+            yes = source.then_body;
+            no = source.else_body;
+        }
+        guard self.integer_expr(unit, left, test.left, rules, expr, element) is .some(lhs) else { return null; }
+        guard self.integer_expr(unit, right, test.right, rules, expr, element) is .some(rhs) else { return null; }
+        ir.Location condition = self.integer_location(branch.condition);
+        guard rules.begin_if(expr, test.op, lhs, rhs, condition, self.integer_location(node)) is .some(join)
+            else { return null; }
+        if (!self.integer_arm(unit, yes, branch.then_body, rules, expr, element, join)) { return null; }
+        if (!self.integer_arm(unit, no, other, rules, expr, element, join)) { return null; }
+        return expr.body.argument(join, 0);
+    }
+
+    Bool integer_arm(
+        self, ast.AstUnit&? unit, ast.AstId? id, sem.NodeId node, arithmetic.IntegerLowering&! rules,
+        arithmetic.IntegerExpression&! expr, qid.TypeId element, ir.Block join
+    ) {
+        guard self.lowerer.model.node(node).data is .block(block) else { return false; }
+        if (block.statements.length != 0 || block.is_comptime || block.effects.has_async
+            || block.effects.domain != null || block.effects.context != null) { return false; }
+        guard block.result is .some(result) else { return false; }
+        ast.AstId? tail! = null;
+        if unit is .some(tree) {
+            guard tree.get(id$.some()).data is .block(source) else { return false; }
+            if (source.is_comptime || source.statements.length != 0 || source.tail_expr == null) { return false; }
+            tail = source.tail_expr;
+        }
+        guard self.integer_expr(unit, tail, result, rules, expr, element) is .some(value) else { return false; }
+        rules.finish_arm(expr, value, join, self.integer_location(node));
         return true;
     }
 
@@ -271,15 +325,60 @@ public extend body.BodyLowerer {
         return expr.body.result(read);
     }
 
+    /// 从已验证的 CFG 读取条件、后继和边实参。两条互斥路径直接写入汇合块参数的唯一消费者。
+    Void emit_integer_result(
+        Self&! self, arithmetic.IntegerExpression& expr, ir.Value value, qid.TypeId element, jil.Place destination,
+        ir.Operation? branch
+    ) {
+        guard branch is .some(split) else {
+            self.emit_integer(expr, value, element, destination);
+            return;
+        }
+        ir.Location loc = expr.body.location(split);
+        token.Span span = token.Span(loc.start, loc.length);
+        ir.Operation yes = expr.body.last(expr.body.successor(split, 0))$.some();
+        ir.Operation no = expr.body.last(expr.body.successor(split, 1))$.some();
+        ir.Location then_loc = expr.body.location(yes);
+        jil.BlockId then_block = self.builder.reserve_block(token.Span(then_loc.start, then_loc.length));
+        jil.BlockId else_block = self.builder.reserve_block(span);
+        jil.BlockId join_block = self.builder.reserve_block(span);
+        ir.Value flag = expr.body.input(split, 0);
+        guard expr.body.definition(flag) is .result(cmp, _) else { assert(false); return; }
+        token.Span test_span = self.integer_span(expr, flag);
+        jil.LocalId condition = self.add_temp(self.lowerer.store.types.bool_type(), test_span);
+        self.emit_integer_condition(expr, cmp, element, self.place_for_local(condition));
+        self.builder.finish_block(jil.branch_terminator_kind(jil.BranchTerminator(
+            condition = jil.copy_operand_value(jil.CopyOperand(place = self.place_for_local(condition))),
+            then_target = then_block, else_target = else_block
+        )), test_span);
+        Int depth = self.active_locals.len();
+        for Int i in 0..2 {
+            self.builder.start_block(if i == 0 { then_block } else { else_block });
+            ir.Operation jump = if i == 0 { yes } else { no };
+            self.emit_integer(expr, expr.body.input(jump, 0), element, destination);
+            self.builder.finish_block(jil.goto_terminator_kind(jil.GotoTerminator(target = join_block)), span);
+            self.restore_active_locals(depth);
+        }
+        self.builder.start_block(join_block);
+    }
+
     Void emit_integer_function(Self&! self, arithmetic.IntegerExpression& expr, Int index, qid.TypeId element) {
         _ ops = self.lowerer.integer_rules.ref_at(index).function_ops;
-        Int local! = expr.body.argument_count(expr.block);
+        _ branches = self.lowerer.integer_rules.ref_at(index).branches;
+        Int local! = expr.body.argument_count(expr.body.block(0));
         list.ArrayList<jil.LocalId> scope! = list.ArrayList<jil.LocalId>();
-        ir.Operation? cursor! = expr.body.first(expr.block);
-        while cursor is .some(op) {
-            cursor = expr.body.next(op);
+        ir.Operation? branch! = null;
+        for Int i in 1..expr.body.operation_count() {
+            ir.Operation op = expr.body.operation(i);
             ir.OperationName name = expr.body.name(op);
-            if (name == ops.read) { continue; }
+            if (name == branches.cond_br) {
+                branch = op;
+                self.lowerer.program.ir_integer_branches += 1;
+                self.lowerer.program.ir_integer_comparisons += 1;
+                continue;
+            }
+            if (name == branches.br || name == ops.read
+                || self.lowerer.integer_rules.ref_at(index).is_compare(name)) { continue; }
             if (expr.is_constant(name)) {
                 self.lowerer.program.ir_integer_constants += 1;
                 continue;
@@ -301,11 +400,12 @@ public extend body.BodyLowerer {
                 scope.add(destination);
                 self.active_locals.add(destination);
                 self.push_storage_live(destination, span);
-                self.emit_integer(expr, value, element, self.place_for_local(destination));
+                self.emit_integer_result(expr, value, element, self.place_for_local(destination), branch);
+                branch = null;
                 continue;
             }
             assert(name == ops.ret);
-            self.emit_integer(expr, value, element, self.place_for_local(self.return_local()));
+            self.emit_integer_result(expr, value, element, self.place_for_local(self.return_local()), branch);
             self.end_scope(scope$.ref(), span);
             self.push_active_storage_dead_from(0, span);
             self.finish_return(false, span);
