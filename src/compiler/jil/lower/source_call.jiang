@@ -1,0 +1,100 @@
+#doc(module)
+    把已选择的同步直接调用和生命周期契约降到 JIL。实参由宿主按源语言顺序求值，
+    在调用片段入口按形参顺序绑定。验证后的路径沿用类型库中的规范投影。
+#end
+
+alias signature = import "../../analysis/signature.jiang";
+alias compiler_store = import "../../store.jiang";
+alias qid = import "../../id.jiang";
+alias ir = import "../../ir";
+alias lang = import "../../dialect/jiang";
+alias types = import "../../sema/type.jiang";
+alias sem = import "../../sema/model.jiang";
+alias list = import "../../support/list.jiang";
+alias jil = import "../model.jiang";
+alias body = import "./body.jiang";
+alias builder = import "./builder.jiang";
+alias aggregate = import "./aggregate.jiang";
+alias dispatch = import "./dispatch.jiang";
+
+/// 将形参路径映射到产生该输入的 SSA 块参数。字段路径来自已与声明逐项匹配的规范契约。
+types.LifetimePath? argument_path(
+    ir.Context& ctx, ir.Body& graph, ir.Operation op, ir.Attribute path, types.LifetimePath checked
+) {
+    guard lang.lifetime.argument_index(ctx, path) is .some(index) else {
+        if (checked.root_kind == .result) { return checked; }
+        return null;
+    }
+    guard graph.definition(graph.input(op, index)) is .argument(_, slot) else { return null; }
+    return types.LifetimePath(root_kind = checked.root_kind, root_index = slot,
+        position_index = checked.position_index, projection_path = checked.projection_path);
+}
+
+/// 调用输入不能重复求值或改变参数位置，否则生命周期路径将指向不同的实参。
+Bool bind_call(
+    compiler_store.CompilerStore& store, ir.Context&! ctx, ir.Location loc,
+    qid.DefId target, qid.TypeId type_id, types.FunctionTypeHead head, list.ArrayList<types.LifetimeFlow>&! flows
+) {
+    ir.Dialect d = ctx.dialect(0, "jiang");
+    ir.Type[0] empty = [];
+    ir.OperationName root = if ctx.lookup_operation(d, "call_site") is .some(name) { name }
+        else { ctx.define(d, "call_site", .effectful, empty[..], empty[..], 1, 0, .graph)$.some() };
+    ir.Body graph! = ir.Body.create(ctx, root, loc);
+    list.ArrayList<ir.Type> inputs! = list.ArrayList<ir.Type>(head.param_count);
+    for Int i in 0..head.param_count {
+        inputs.add(signature.logical_type(ctx, d, store.types.function_type_param_at(type_id, i)));
+    }
+    ir.Type[1] result = [signature.logical_type(ctx, d, head.result)];
+    ir.OperationName proto = lang.define_call(ctx, d, result[0]);
+    ir.OperationName name = ctx.specialize(proto, inputs.slice(), result[..]);
+    ir.Region region = graph.region(graph.root(), 0);
+    ir.Block block = graph.add_block(region, inputs.slice());
+    list.ArrayList<ir.Value> args! = list.ArrayList<ir.Value>(head.param_count);
+    for Int i in 0..head.param_count { args.add(graph.argument(block, i)); }
+    ir.Symbol symbol = signature.definition(ctx, d, target);
+    ir.Attribute contract = signature.contract(store, ctx, d, head);
+    ir.Attribute[2] attrs = [lang.callee(ctx, d, symbol), contract];
+    ir.Operation op = graph.append(ctx, block, name, args.slice(), loc, attrs[..]);
+    if (ir.verify(ctx, graph$.ref()) != null) { return false; }
+    ir.Attribute[]& bound = graph.attrs(op);
+    if (bound.length != 2 || lang.call_symbol(ctx, bound[0]) != symbol || bound[1] != contract) { return false; }
+    for Int i in 0..head.param_count {
+        if (graph.input(op, i) != graph.argument(block, i)) { return false; }
+    }
+    for Int i in 0..ctx.arguments(bound[1]).length {
+        _ checked = store.types.function_type_lifetime_flow_at(type_id, i)$.some();
+        guard lang.lifetime.endpoint(ctx, bound[1], i, false) is .some(from) else { return false; }
+        guard lang.lifetime.endpoint(ctx, bound[1], i, true) is .some(to) else { return false; }
+        guard argument_path(ctx, graph$.ref(), op, from, checked.source) is .some(source) else { return false; }
+        guard argument_path(ctx, graph$.ref(), op, to, checked.target) is .some(destination) else { return false; }
+        flows.add(types.LifetimeFlow(source = source, target = destination));
+    }
+    return true;
+}
+
+public extend body.BodyLowerer {
+    /// 只接管逻辑实参与形参逐一对应的调用。隐式转换和特殊 ABI 仍需宿主映射来源。
+    @life(return: self.d)
+    public types.LifetimeFlow[]&? direct_call_flows(
+        Self&! self, sem.NodeId node, qid.DefId target, qid.TypeId type_id, jil.Operand[]& args
+    ) {
+        if (!self.lowerer.program.experimental_ir) { return null; }
+        guard self.lowerer.store.types.function_type_head(type_id) is .some(head) else { return null; }
+        if (head.param_count != args.length) { return null; }
+        for Int i in 0..args.length {
+            qid.TypeId expected = self.lowerer.store.types.function_type_param_at(type_id, i);
+            qid.TypeId actual = self.jil_operand_type(args[i]);
+            if (!self.lowerer.store.types.same_type(expected, actual)) { return null; }
+        }
+        ir.Location loc = self.ir_location(node);
+        list.ArrayList<types.LifetimeFlow> flows! = list.ArrayList<types.LifetimeFlow>(head.lifetime_flow_count);
+        if (!bind_call(self.lowerer.store, self.source_ir$.mut_ref(), loc, target, type_id, head, flows$.mut_ref())) {
+            self.mark_unsupported(node);
+            return null;
+        }
+        self.lowerer.program.ir_direct_calls += 1;
+        if (flows.empty()) { return null; }
+        self.lowerer.program.ir_call_lifetime_flows += flows.len();
+        return self.lowerer.storage.lifetime_flow_array(flows$.ref());
+    }
+}
