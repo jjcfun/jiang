@@ -220,58 +220,34 @@ public extend body_context.BodyLowerer {
         return self.lowerer.storage.empty_generic_args();
     }
 
-    public list.ArrayList<jil.Operand> lower_call_operands(Self&! self,
-        sem.NodeId node_id,
-        sem.Call call,
-        qid.DefId target_def,
-        qid.TypeId function_type
+    /// 接收者只取址一次。借用检查需要自动借用前的字段路径，不能用合成的临时引用代替。
+    public Void add_receiver_call_operand(
+        Self&! self, sem.Call call, qid.DefId target, list.ArrayList<jil.Operand>&! args,
+        list.ArrayList<jil.Place>&! exclusive
     ) {
-        list.ArrayList<jil.Operand> args! = list.ArrayList<jil.Operand>();
-        self.add_receiver_call_operand(call, target_def, args$.mut_ref());
-        Int param_offset = args.len();
-        if (self.lowerer.typeck.ordered_call_args(node_id) is .some(_)) {
-            Int ordered_count = self.lowerer.typeck.ordered_call_arg_count(node_id);
-            Int ordered_index! = 0;
-            while (ordered_index < ordered_count) {
-                sem.NodeId value = self.lowerer.typeck.ordered_call_arg_at(node_id, ordered_index);
-                jil.Operand operand = self.lower_call_arg_operand(
-                    value, function_type, ordered_index + param_offset
-                );
-                args.add(operand);
-                ordered_index = ordered_index + 1;
-            }
-            return args;
-        }
-        Int index! = 0;
-        while (index < call.args.length) {
-            sem.NodeId value = call.args[index].value;
-            jil.Operand operand = self.lower_call_arg_operand(
-                value, function_type, index + param_offset
-            );
-            args.add(operand);
-            index = index + 1;
-        }
-        return args;
-    }
-
-    public Void add_receiver_call_operand(Self&! self,
-        sem.Call call,
-        qid.DefId target_def,
-        list.ArrayList<jil.Operand>&! args
-    ) {
-        if (!self.function_has_receiver_abi(target_def)) {
-            return;
-        }
+        if (!self.function_has_receiver_abi(target)) { return; }
         sem.Node callee = self.lowerer.model.node(call.callee);
-        guard callee.data is .member_access(member_access) else {
+        guard callee.data is .member_access(member) else { return; }
+        sem.SelfReceiverMode mode = self.function_self_receiver_mode(target);
+        if (mode != .mutable_ref_receiver && mode != .move_receiver) {
+            args.add(self.lower_receiver_operand(member.base, false));
             return;
         }
-        if (self.function_self_receiver_mode(target_def) == .move_receiver) {
-            args.add(self.lower_move_receiver_operand(member_access.base));
+        token.Span span = self.lowerer.model_span(member.base);
+        jil.Place? original = self.place_for_expr(member.base);
+        if original is .some(place) { exclusive.add(place); }
+        if (mode == .move_receiver) {
+            jil.Place source = if original is .some(place) { place } else { self.receiver_temp(member.base, span) };
+            if (source.projection.length != 0) { self.mark_unsupported(member.base); }
+            args.add(jil.move_operand_value(jil.MoveOperand(place = source)));
             return;
         }
-        Bool mutable_reference = self.function_self_receiver_mode(target_def) == .mutable_ref_receiver;
-        args.add(self.lower_receiver_operand(member_access.base, mutable_reference));
+        jil.Operand operand = self.receiver_operand(member.base, true, original);
+        if (original == null && self.type_is_reference(self.type_for_node(member.base))) {
+            if operand is .copy_operand(copy) { exclusive.add(copy.place); }
+            if operand is .move_operand(moved) { exclusive.add(moved.place); }
+        }
+        args.add(operand);
     }
 
     public sem.SelfReceiverMode function_self_receiver_mode(self, qid.DefId function_def) {
@@ -284,29 +260,30 @@ public extend body_context.BodyLowerer {
         return signature.receiver_mode;
     }
 
-    public jil.Operand lower_move_receiver_operand(Self&! self, sem.NodeId receiver) {
-        token.Span span = self.lowerer.model_span(receiver);
-        jil.Place source = self.receiver_source_place(receiver, span);
-        if (source.projection.length != 0) {
-            self.mark_unsupported(receiver);
-            return self.lower_to_operand(receiver);
-        }
-        return jil.move_operand_value(jil.MoveOperand (place = source));
+    public jil.Operand lower_receiver_operand(Self&! self, sem.NodeId receiver, Bool mutable_reference) {
+        jil.Place? original = self.place_for_expr(receiver);
+        return self.receiver_operand(receiver, mutable_reference, original);
     }
 
-    public jil.Operand lower_receiver_operand(Self&! self, sem.NodeId receiver, Bool mutable_reference) {
+    jil.Operand receiver_operand(Self&! self, sem.NodeId receiver, Bool mutable_reference, jil.Place? original) {
         token.Span span = self.lowerer.model_span(receiver);
-        if (self.reference_receiver_place(receiver) is .some(reference_place)) {
-            return jil.copy_operand_value(jil.CopyOperand (place = reference_place));
-        }
         qid.TypeId receiver_type = self.type_for_node(receiver);
         if (self.type_is_reference(receiver_type)) {
+            if original is .some(reference) {
+                return jil.copy_operand_value(jil.CopyOperand(place = reference));
+            }
             return self.lower_to_operand(receiver);
         }
-        if (self.receiver_pointee_place(receiver) is .some(pointee)) {
-            return self.borrow_receiver_place(pointee, self.jil_place_type(pointee), mutable_reference, span);
+        jil.Place source = if original is .some(place) { place } else { self.receiver_temp(receiver, span) };
+        if (self.type_is_reference(self.jil_place_type(source))) {
+            return jil.copy_operand_value(jil.CopyOperand(place = source));
         }
-        jil.Place source = self.receiver_source_place(receiver, span);
+        if self.lowerer.store.types.handle_type_head(receiver_type) is .some(handle) {
+            if (self.handle_receiver_needs_deref(handle.kind)) {
+                jil.Place item = self.project_deref(source, self.place_is_raw_pointer(source));
+                return self.borrow_receiver_place(item, self.jil_place_type(item), mutable_reference, span);
+            }
+        }
         return self.borrow_receiver_place(source, receiver_type, mutable_reference, span);
     }
 
@@ -332,29 +309,9 @@ public extend body_context.BodyLowerer {
         ));
     }
 
-    public jil.Place? receiver_pointee_place(Self&! self, sem.NodeId receiver) {
-        qid.TypeId receiver_type = self.type_for_node(receiver);
-        types.TypeInfo info = self.lowerer.store.types.get(receiver_type);
-        guard info.data is .handle_type(handle) else { return null; }
-        if (!self.handle_receiver_needs_deref(handle.kind)) {
-            return null;
-        }
-        return self.pointer_deref_place(receiver);
-    }
-
     public Bool handle_receiver_needs_deref(self, types.HandleTypeKind kind) {
         if (kind == .owner_pointer) { return true; }
         return kind == .raw_pointer;
-    }
-
-    public jil.Place? reference_receiver_place(Self&! self, sem.NodeId receiver) {
-        guard self.place_for_expr(receiver) is .some(place) else {
-            return null;
-        }
-        if (self.type_is_reference(self.jil_place_type(place))) {
-            return place;
-        }
-        return null;
     }
 
     public Bool type_is_reference(self, qid.TypeId type_id) {
@@ -367,6 +324,11 @@ public extend body_context.BodyLowerer {
         if (self.place_for_expr(receiver) is .some(place)) {
             return place;
         }
+        return self.receiver_temp(receiver, span);
+    }
+
+    @life(return: self.d)
+    jil.Place receiver_temp(Self&! self, sem.NodeId receiver, token.Span span) {
         jil.LocalId local = self.add_temp(self.type_for_node(receiver), span);
         self.lower_into_place(receiver, self.place_for_local(local));
         return self.place_for_local(local);
@@ -419,6 +381,8 @@ public extend body_context.BodyLowerer {
 
     public jil.Operand? mutable_reference_reborrow_operand(Self&! self, sem.NodeId value, qid.TypeId param_type) {
         if (!self.type_is_reference_or_slice(param_type)) { return null; }
+        if (!self.type_is_mutable_reference_or_slice(self.type_for_node(value))
+            && !self.place_lookup_has_no_lowering_side_effect(value)) { return null; }
         guard self.place_for_expr(value) is .some(place) else { return null; }
         if (!self.type_is_mutable_reference_or_slice(self.jil_place_type(place))) { return null; }
         return jil.copy_operand_value(jil.CopyOperand (place = place));
