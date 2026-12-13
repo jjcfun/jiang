@@ -1,0 +1,166 @@
+#doc(module)
+    先验证操作签名和控制流边，再检查 SSA 定义能否到达使用处。首版区域显式传参，禁止隐式捕获。
+#end
+
+alias s = import "./schema.jiang";
+alias ir = import "./body.jiang";
+alias list = import "../support/list.jiang";
+
+public enum Problem {
+    input_count,
+    input_type,
+    missing_terminator,
+    early_terminator,
+    successor_count,
+    foreign_successor,
+    branch_to_entry,
+    argument_count,
+    argument_type,
+    implicit_capture,
+    dominance,
+    graph_blocks,
+    graph_successor,
+    dialect_constraint,
+    missing_rule,
+    ambiguous_rule,
+    invalid_rule,
+    conversion_cycle,
+    expansion_limit,
+}
+
+public struct Issue: Copyable {
+    public Problem problem;
+    public ir.Operation op;
+    public s.Location location;
+    public Int dialect_code;
+}
+
+public Issue issue(ir.Body& body, ir.Operation op, Problem problem) {
+    return Issue(problem = problem, op = op, location = body.location(op), dialect_code = 0);
+}
+
+s.RegionKind kind(s.Context& ctx, ir.Body& body, ir.Block block) {
+    ir.Operation parent = body.parent_op(body.parent_region(block));
+    return ctx.signature(body.name(parent)).region_kind;
+}
+
+Problem? check_operation(s.Context& ctx, ir.Body& body, ir.Block block, ir.Operation op) {
+    s.Signature sig = ctx.signature(body.name(op));
+    if (sig.behavior == .terminator && body.next(op) != null) { return Problem.early_terminator; }
+    if (body.successor_count(op) != sig.successors) { return Problem.successor_count; }
+    Int count = body.input_count(op);
+    if (count < sig.inputs) { return Problem.input_count; }
+    for Int i in 0..sig.inputs {
+        if (body.type_of(body.input(op, i)) != ctx.input(sig, i)) { return Problem.input_type; }
+    }
+    Int offset! = sig.inputs;
+    ir.Region region = body.parent_region(block);
+    for Int i in 0..sig.successors {
+        ir.Block dest = body.successor(op, i);
+        if (body.parent_region(dest) != region) { return Problem.foreign_successor; }
+        if (body.entry(region) == dest) { return Problem.branch_to_entry; }
+        Int arity = body.argument_count(dest);
+        if (offset + arity > count) { return Problem.argument_count; }
+        for Int n in 0..arity {
+            ir.Value input = body.input(op, offset + n);
+            if (body.type_of(input) != body.type_of(body.argument(dest, n))) { return Problem.argument_type; }
+        }
+        offset += arity;
+    }
+    if (offset != count) {
+        if (sig.successors > 0) { return Problem.argument_count; }
+        return Problem.input_count;
+    }
+    return null;
+}
+
+/// 跨块使用时删除定义块，若从入口仍能到达使用块，就存在绕开定义的路径。
+Bool bypasses(ir.Body& body, ir.Block entry, ir.Block definition, ir.Block use_block) {
+    if (entry == definition) { return false; }
+    list.ArrayList<Bool> seen! = list.ArrayList<Bool>(body.block_count());
+    for Int n in 0..body.block_count() { seen.add(false); }
+    list.ArrayList<ir.Block> work! = list.ArrayList<ir.Block>();
+    work.add(entry);
+    seen.set(entry.index, true);
+    seen.set(definition.index, true);
+    while (!work.empty()) {
+        ir.Block current = work.pop();
+        if (current == use_block) { return true; }
+        guard body.last(current) is .some(term) else { continue; }
+        for Int n in 0..body.successor_count(term) {
+            ir.Block dest = body.successor(term, n);
+            if (seen.get(dest.index)) { continue; }
+            seen.set(dest.index, true);
+            work.add(dest);
+        }
+    }
+    return false;
+}
+
+Problem? check_use(
+    ir.Body& body, list.ArrayList<Int>& order, ir.Block block, ir.Operation op, ir.Value value, Bool graph
+) {
+    ir.Block owner! = block;
+    switch body.definition(value) {
+        .argument(parent, _) => { owner = parent; },
+        .result(producer, _) => {
+            guard body.parent_block(producer) is .some(parent) else { return Problem.implicit_capture; }
+            if (!graph && parent == block && order.get(producer.index) >= order.get(op.index)) {
+                return Problem.dominance;
+            }
+            owner = parent;
+        },
+    }
+    if (owner == block) { return null; }
+    ir.Region region = body.parent_region(block);
+    if (body.parent_region(owner) != region) { return Problem.implicit_capture; }
+    guard body.entry(region) is .some(entry) else { return Problem.dominance; }
+    if (bypasses(body, entry, owner, block)) { return Problem.dominance; }
+    return null;
+}
+
+public Issue? verify(s.Context& ctx, ir.Body& body) {
+    list.ArrayList<Int> order! = list.ArrayList<Int>(body.operation_count());
+    for Int i in 0..body.operation_count() { order.add(0); }
+    for Int i in 0..body.block_count() {
+        ir.Block block = body.block(i);
+        Bool graph = kind(ctx, body, block) == .graph;
+        if (graph && body.next_block(block) != null) {
+            return issue(body, body.parent_op(body.parent_region(block)), .graph_blocks);
+        }
+        ir.Operation? cursor! = body.first(block);
+        Int position! = 0;
+        while cursor is .some(op) {
+            if (graph && body.successor_count(op) != 0) { return issue(body, op, .graph_successor); }
+            if check_operation(ctx, body, block, op) is .some(error) { return issue(body, op, error); }
+            order.set(op.index, position);
+            position += 1;
+            cursor = body.next(op);
+        }
+        if (graph) { continue; }
+        guard body.last(block) is .some(last) else {
+            return issue(body, body.parent_op(body.parent_region(block)), .missing_terminator);
+        }
+        if (ctx.signature(body.name(last)).behavior != .terminator) {
+            return issue(body, last, .missing_terminator);
+        }
+    }
+    for Int i in 1..body.operation_count() {
+        ir.Operation op = body.operation(i);
+        guard body.parent_block(op) is .some(block) else { return issue(body, op, .implicit_capture); }
+        Bool graph = kind(ctx, body, block) == .graph;
+        for Int n in 0..body.input_count(op) {
+            if check_use(body, order$.ref(), block, op, body.input(op, n), graph) is .some(error) {
+                return issue(body, op, error);
+            }
+        }
+    }
+    for Int i in 0..body.operation_count() {
+        ir.Operation op = body.operation(i);
+        Int code = ctx.validate(body.name(op), body.attrs(op));
+        if (code != 0) {
+            return Issue(problem = .dialect_constraint, op = op, location = body.location(op), dialect_code = code);
+        }
+    }
+    return null;
+}

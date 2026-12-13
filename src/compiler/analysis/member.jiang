@@ -1,0 +1,112 @@
+#doc(module)
+    将源级成员操作绑定到当前会话的语义节点。按需查询宿主选择的字段，在独立目标体中生成位置投影。
+    绑定只适用于创建它的源码版本和接收者，编译器内部 ID 不进入通用 IR 接口。
+#end
+
+alias analysis = import "../analysis.jiang";
+alias context = import "../context.jiang";
+alias graph_api = import "../resolve/module_graph.jiang";
+alias sem = import "../sema/model.jiang";
+alias qid = import "../id.jiang";
+alias ir = import "../ir";
+alias lang = import "../dialect/jiang";
+alias place = import "../dialect/place";
+import std;
+
+public struct Member: Copyable {
+    public ir.Operation op;
+    sem.NodeId node;
+    ir.Value receiver;
+    ir.Dialect dialect;
+
+    /// 接收者由源级构造方提供。这里只读取名字和位置，不触发类型检查。
+    public Member? emit(
+        context.CompilerContext& host, sem.NodeId node, ir.Context&! ctx, ir.Dialect dialect,
+        ir.Body&! body, ir.Block block, ir.Value receiver
+    ) {
+        guard host.store.model.node_member_access(node) is .some(access) else { return null; }
+        guard host.store.source_map.model_span(node) is .some(origin) else { return null; }
+        guard origin.source_id is .some(source) else { return null; }
+        guard ctx.lookup_operation(dialect, "member") is .some(member) else { return null; }
+        ir.Signature sig = ctx.signature(member);
+        if (sig.inputs != 1 || sig.outputs != 1 || sig.behavior != .effectful) { return null; }
+        if (!body.owns(receiver) || body.type_of(receiver) != ctx.input(sig, 0)) { return null; }
+        ir.Location loc = ir.Location(
+            source = source.to_index(), start = origin.span.start, length = origin.span.length
+        );
+        ir.Value[1] inputs = [receiver];
+        ir.Attribute[1] attrs = [lang.member_name(ctx, sig.dialect, host.store.symbols.text(access.member_symbol))];
+        ir.Operation op = body.append(ctx, block, member, inputs[..], loc, attrs[..]);
+        return Member(op = op, node = node, receiver = receiver, dialect = dialect);
+    }
+
+    /// 局部变量的类型可能依赖前序语句。缺少事实时只推进所属声明，诊断由原检查器发布。
+    public qid.TypeId? type_of(self, context.CompilerContext&! host, graph_api.ModuleGraph& graph, ir.Body& body) {
+        if (!body.owns(self.receiver) || body.input(self.op, 0) != self.receiver) { return null; }
+        if (host.store.typeck.has_errors()) { return null; }
+        if (host.store.typeck.node_type(self.node) == null) {
+            if (!analysis.ensure_body_checked(host, graph, self.node.owner_def)) { return null; }
+        }
+        guard host.store.typeck.node_type(self.node) is .some(element) else { return null; }
+        if (element == host.store.types.invalid_type()) { return null; }
+        return element;
+    }
+
+    /// 切片长度等成员有类型但没有字段声明，不能生成存储投影。
+    public Field? resolve_field(self, context.CompilerContext&! host, graph_api.ModuleGraph& graph, ir.Body& body) {
+        guard self.type_of(host, graph, body) is .some(element) else { return null; }
+        guard host.store.typeck.member_selection(self.node) is .some(selected) else { return null; }
+        _ definition = host.store.defs.get(selected);
+        if (definition.kind != .field_def) { return null; }
+        _ access = host.store.model.node_member_access(self.node)$.some();
+        guard host.store.typeck.node_type(access.base) is .some(record) else { return null; }
+        guard host.store.types.named_type_def(record) is .some(owner) else { return null; }
+        if (definition.owner_def != owner) { return null; }
+        return Field(definition = selected, record = record, element = element,
+            dialect = self.dialect, location = body.location(self.op));
+    }
+}
+
+/// 会话内沿用 TypeStore 的规范类型身份，保留同名类型和泛型实参的区别。
+public ir.Type logical_type(ir.Context&! ctx, ir.Dialect d, qid.TypeId id) {
+    ir.Parameter[1] args = [.integer(id.to_index())];
+    return ctx.intern_type(d, "type", args[..]);
+}
+
+ir.Symbol symbol(ir.Context&! ctx, ir.Symbol? parent, UInt8[]& name) {
+    if ctx.lookup(parent, name) is .some(existing) { return existing; }
+    return ctx.declare(parent, name)$.some();
+}
+
+/// 一次已确认的字段选择。只在请求下降时驻留类型和符号，多个投影共享同一声明身份。
+public struct Field: Copyable {
+    public qid.DefId definition;
+    public qid.TypeId record;
+    public qid.TypeId element;
+    ir.Dialect dialect;
+    ir.Location location;
+
+    public ir.Operation? project(
+        self, context.CompilerContext& host, ir.Context&! ctx, ir.Dialect places,
+        ir.Body&! target, ir.Block block, ir.Value base
+    ) {
+        if (!target.owns(base)) { return null; }
+        ir.Type record_type = logical_type(ctx, self.dialect, self.record);
+        ir.Type reference = target.type_of(base);
+        if (place.element_type(ctx, places, reference) != record_type) { return null; }
+        ir.Type element_type = logical_type(ctx, self.dialect, self.element);
+        _ selected = host.store.defs.get(self.definition);
+        std.StringBuilder owner! = std.StringBuilder();
+        owner.append("jiang.");
+        owner.append(self.dialect.index);
+        owner.append(".");
+        owner.append(selected.owner_def$.some().to_index());
+        ir.Symbol scope = symbol(ctx, null, owner.slice());
+        ir.Symbol member = symbol(ctx, scope, host.store.symbols.text(selected.name.symbol));
+        ir.Attribute[1] attrs = [place.member(ctx, places, member, record_type, element_type)];
+        ir.Type output = place.reference(ctx, places, element_type);
+        ir.OperationName name = place.define_field(ctx, places, reference, output);
+        ir.Value[1] args = [base];
+        return target.append(ctx, block, name, args[..], self.location, attrs[..]);
+    }
+}
