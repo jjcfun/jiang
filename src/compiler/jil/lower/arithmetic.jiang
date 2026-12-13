@@ -8,6 +8,7 @@ alias builder = import "./builder.jiang";
 alias closure = import "./closure.jiang";
 alias type_support = import "./type_support.jiang";
 alias expression = import "./expression.jiang";
+alias dispatch = import "./dispatch.jiang";
 alias place = import "./place.jiang";
 alias qid = import "../../id.jiang";
 alias syntax_package = import "../../syntax";
@@ -31,10 +32,11 @@ public struct IntegerLowering: Movable {
     Int bits;
     Bool signed;
     ir.Context ctx!;
-    ir.ConversionTarget target;
+    ir.ConversionTarget target!;
     ir.Type element;
     ir.OperationName root;
     ir.Dialect jiang;
+    list.ArrayList<qid.DefId> definitions!;
     public lang.FunctionOps function_ops;
     lang.IntegerOps source;
     arith.IntegerOps lowered;
@@ -50,6 +52,7 @@ public struct IntegerLowering: Movable {
         self.root = ctx.define(builtin, "expression", .effectful, empty[..], empty[..], 1, 0, .graph)$.some();
         self.element = arith.integer(ctx$.mut_ref(), numbers, bits, signed);
         self.jiang = jiang;
+        self.definitions = list.ArrayList<qid.DefId>();
         self.function_ops = lang.FunctionOps.define(ctx$.mut_ref(), jiang, self.element);
         self.source = lang.IntegerOps.define(ctx$.mut_ref(), jiang, self.element);
         self.lowered = arith.IntegerOps.define(ctx$.mut_ref(), numbers, self.element);
@@ -72,9 +75,19 @@ public struct IntegerLowering: Movable {
         return self.with_inputs(body, inputs);
     }
 
-    public IntegerExpression function_body(Self&! self, UInt8[]& name, Int inputs, ir.Location loc) {
-        ir.Symbol symbol = if self.ctx.lookup(null, name) is .some(found) { found }
-            else { self.ctx.declare(null, name)$.some() };
+    /// 符号指向已选中的声明，重载间不会因源码拼写相同而共享调用目标。
+    ir.Symbol function_symbol(Self&! self, qid.DefId definition, UInt8[]& name) {
+        if self.ctx.lookup(null, name) is .some(found) { return found; }
+        ir.Symbol symbol = self.ctx.declare(null, name)$.some();
+        assert(symbol.index == self.definitions.len());
+        self.definitions.add(definition);
+        return symbol;
+    }
+
+    public IntegerExpression function_body(
+        Self&! self, qid.DefId definition, UInt8[]& name, Int inputs, ir.Location loc
+    ) {
+        ir.Symbol symbol = self.function_symbol(definition, name);
         ir.Symbol[0] params = [];
         ir.Attribute[1] attrs = [lang.declaration(self.ctx$.mut_ref(), self.jiang, symbol, params[..])];
         ir.Body body = ir.Body.create(self.ctx$.mut_ref(), self.function_ops.func, loc, attrs[..]);
@@ -100,7 +113,75 @@ public struct IntegerLowering: Movable {
     public Bool convert_function(self, IntegerExpression&! expr) {
         guard expr.body.last(expr.block) is .some(last) else { return false; }
         if (expr.body.name(last) != self.function_ops.ret) { return false; }
-        return self.target.convert(self.ctx$.ref(), expr.body$.mut_ref()) == null;
+        if (self.target.convert(self.ctx$.ref(), expr.body$.mut_ref()) != null) { return false; }
+        // 递归发射必须逐次消费每棵计算树，只有局部绑定和参数允许共享。
+        Int next! = 1;
+        for Int i in 1..expr.body.operation_count() {
+            ir.Operation op = expr.body.operation(i);
+            ir.OperationName name = expr.body.name(op);
+            if (name != self.function_ops.bind && name != self.function_ops.ret) { continue; }
+            if (self.visit_tree(expr.body$.ref(), expr.body.input(op, 0), next) != i) { return false; }
+            next = i + 1;
+        }
+        return next == expr.body.operation_count();
+    }
+
+    Int? visit_tree(self, ir.Body& body, ir.Value value, Int start) {
+        guard body.definition(value) is .result(op, _) else { return null; }
+        if (op.index < start) { return null; }
+        Int next! = start;
+        if (body.name(op) == self.function_ops.read) {
+            if body.definition(body.input(op, 0)) is .result(binding, _) {
+                if (body.name(binding) != self.function_ops.bind) { return null; }
+            }
+        } else {
+            for Int i in 0..body.input_count(op) {
+                guard self.visit_tree(body, body.input(op, i), next) is .some(end) else { return null; }
+                next = end;
+            }
+        }
+        if (op.index != next) { return null; }
+        return next + 1;
+    }
+
+    public ir.Value append_constant(
+        Self&! self, IntegerExpression&! expr, jil.IntConst literal, ir.Location loc
+    ) {
+        arith.IntegerConstant value = arith.IntegerConstant(bits = literal.bits, signed = literal.signed_value);
+        ir.Dialect dialect = self.ctx.signature(self.lowered.constant).dialect;
+        ir.Attribute[1] attrs = [value.attribute(self.ctx$.mut_ref(), dialect)];
+        ir.Value[0] empty = [];
+        ir.Operation op = expr.body.append(
+            self.ctx$.ref(), expr.block, self.lowered.constant, empty[..], loc, attrs[..]);
+        return expr.body.result(op);
+    }
+
+    public ir.Value append_call(
+        Self&! self, IntegerExpression&! expr, qid.DefId target, UInt8[]& name, ir.Value[]& args, ir.Location loc
+    ) {
+        ir.Symbol symbol = self.function_symbol(target, name);
+        ir.Attribute[1] attrs = [lang.callee(self.ctx$.mut_ref(), self.jiang, symbol)];
+        list.ArrayList<ir.Type> inputs! = list.ArrayList<ir.Type>(args.length);
+        for arg in args { inputs.add(self.element); }
+        ir.Type[1] result = [self.element];
+        ir.OperationName call = self.ctx.specialize(self.function_ops.call, inputs.slice(), result[..]);
+        self.target.allow_operation(call);
+        ir.Operation op = expr.body.append(self.ctx$.ref(), expr.block, call, args, loc, attrs[..]);
+        return expr.body.result(op);
+    }
+
+    public Bool is_call(self, ir.OperationName name) {
+        return self.ctx.prototype(name) == self.function_ops.call;
+    }
+
+    qid.DefId callee(self, ir.Attribute attr) {
+        ir.Symbol symbol = lang.call_symbol(self.ctx$.ref(), attr)$.some();
+        return self.definitions.get(symbol.index);
+    }
+
+    jil.IntConst constant(self, ir.Attribute attr) {
+        arith.IntegerConstant value = arith.IntegerConstant.decode(self.ctx$.ref(), attr)$.some();
+        return jil.IntConst(bits = value.bits, signed_value = value.signed);
     }
 
     public ir.Value? append(
@@ -128,6 +209,7 @@ public struct IntegerLowering: Movable {
 
 /// 块参数与源表达式逐次绑定。JIL 消费期间可以嵌套下降其他类型，不能持有规则缓存的借用。
 public struct IntegerExpression: Movable {
+    public Int? function_rules! = null;
     public ir.Body body!;
     public ir.Block block;
     ir.OperationName read;
@@ -140,6 +222,8 @@ public struct IntegerExpression: Movable {
         self.leaves.add(node);
         return value;
     }
+
+    public Bool is_constant(self, ir.OperationName name) { return name == self.lowered.constant; }
 
     /// 同一次绑定的多次读取共享 SSA 定义，JIL 中对应同一个参数或局部存储。
     sem.LocalId? read_local(self, ir.Value value) {
@@ -248,7 +332,35 @@ public extend body_context.BodyLowerer {
     }
 
     @life(return: self.d)
+    jil.Operand? integer_constant(self, IntegerExpression& expr, ir.Value value, qid.TypeId element) {
+        guard expr.body.definition(value) is .result(op, _) else { return null; }
+        if (!expr.is_constant(expr.body.name(op))) { return null; }
+        ir.Attribute attr = expr.body.attrs(op)[0];
+        jil.IntConst number = self.lowerer.integer_rules.ref_at(expr.function_rules$.some()).constant(attr);
+        return jil.const_operand_value(jil.Const(type_id = element, span = self.integer_span(expr, value),
+            value = jil.int_const_kind(number)));
+    }
+
+    Void emit_integer_call(
+        Self&! self, IntegerExpression& expr, ir.Operation op, qid.TypeId element, jil.Place destination
+    ) {
+        ir.Attribute attr = expr.body.attrs(op)[0];
+        qid.DefId target = self.lowerer.integer_rules.ref_at(expr.function_rules$.some()).callee(attr);
+        Int count = expr.body.input_count(op);
+        list.ArrayList<jil.Operand> args! = list.ArrayList<jil.Operand>(count);
+        for Int i in 0..count {
+            ir.Value input = expr.body.input(op, i);
+            jil.LocalId temp = self.add_temp(element, self.integer_span(expr, input));
+            self.emit_integer(expr, input, element, self.place_for_local(temp));
+            args.add(self.operand_for_place(self.place_for_local(temp)));
+        }
+        self.lower_direct_function_call_with_args(target, self.lowerer.storage.empty_generic_args(),
+            args$.ref(), destination, self.integer_span(expr, expr.body.result(op)));
+    }
+
+    @life(return: self.d)
     jil.Operand integer_rhs(Self&! self, IntegerExpression& expr, ir.Value value, qid.TypeId element) {
+        if self.integer_constant(expr, value, element) is .some(literal) { return literal; }
         if expr.read_local(value) is .some(local) {
             return self.operand_for_place(self.place_for_local(self.jil_local_for_model(local)));
         }
@@ -263,6 +375,11 @@ public extend body_context.BodyLowerer {
     public Void emit_integer(
         Self&! self, IntegerExpression& expr, ir.Value value, qid.TypeId element, jil.Place destination
     ) {
+        if self.integer_constant(expr, value, element) is .some(literal) {
+            self.builder.push_assign(destination, jil.use_rvalue(jil.UseRvalue(value = literal)),
+                self.integer_span(expr, value));
+            return;
+        }
         if expr.read_local(value) is .some(local) {
             jil.Place source = self.place_for_local(self.jil_local_for_model(local));
             self.builder.push_assign(destination, jil.use_rvalue(jil.UseRvalue(
@@ -273,6 +390,10 @@ public extend body_context.BodyLowerer {
         switch expr.body.definition(value) {
             .argument(_, i) => { self.lower_into_place(expr.leaves.get(i), destination); },
             .result(op, _) => {
+                if (expr.opcode(op) == null) {
+                    self.emit_integer_call(expr, op, element, destination);
+                    return;
+                }
                 ir.Value left = expr.body.input(op, 0);
                 jil.LocalId temp = self.add_temp(element, self.integer_span(expr, left));
                 self.emit_integer(expr, left, element, self.place_for_local(temp));

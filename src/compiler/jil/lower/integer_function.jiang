@@ -1,5 +1,5 @@
 #doc(module)
-    从当前源码的函数 AST 构造整数 SSA，名称绑定和类型来自同一轮语义查询。
+    从函数 AST 或缓存恢复的语义体构造整数 SSA，名称绑定和类型来自同一轮语义查询。
     只接管同类型、不可变的直线函数。完整验证后才向 JIL 写入语句。
 #end
 
@@ -14,6 +14,8 @@ alias diagnostics = import "../diagnostics.jiang";
 alias body = import "./body.jiang";
 alias arithmetic = import "./arithmetic.jiang";
 alias builder = import "./builder.jiang";
+alias expression = import "./expression.jiang";
+alias dispatch = import "./dispatch.jiang";
 alias constant = import "./constant.jiang";
 alias list = import "../../support/list.jiang";
 import std;
@@ -29,19 +31,21 @@ public extend body.BodyLowerer {
             else { return false; }
         if (signature.has_receiver || self.lowerer.model.def_generic_param_count(self.def_id) != 0) { return false; }
         Int params = signature.params.length;
-        if (params == 0 || !self.integer_locals(params, element)) { return false; }
-        guard self.lowerer.store.source_map.function_syntax.get(root) is .some(syntax_id) else { return false; }
-        ast.AstId id = syntax_id$.get();
+        if (!self.integer_locals(params, element)) { return false; }
+        if (self.lowerer.store.defs.get(self.def_id).kind != .function_def
+            || self.lowerer.model.def_ref(self.def_id).decl.is_lambda_function) { return false; }
         Int bits = if t.bits == 0 { self.layouts.target().pointer_size * 8 } else { t.bits };
         Int index = arithmetic.rules_for(self.lowerer.integer_rules$.mut_ref(), bits, t.signed);
-        std.StringBuilder symbol! = std.StringBuilder();
-        symbol.append(self.lowerer.store.symbols.text(self.lowerer.store.defs.get(self.def_id).name.symbol));
-        symbol.append("#");
-        symbol.append(self.def_id.to_index());
+        std.String symbol = self.integer_symbol(self.def_id);
         ir.Location loc = self.integer_location(root);
         arithmetic.IntegerExpression expr! = self.lowerer.integer_rules.mut_ref_at(index).function_body(
-            symbol.slice(), params, loc);
-        if (!self.build_function_ast(root, id, index, expr$.mut_ref(), element)) { return false; }
+            self.def_id, symbol.bytes(), params, loc);
+        expr.function_rules = index;
+        // 构造阶段只读宿主语义，独占方言注册表。恢复注册表后才进入可重入的 JIL 发射。
+        list.ArrayList<arithmetic.IntegerLowering> cache! = self.lowerer.integer_rules.take();
+        Bool built = self.build_integer_body(root, cache.mut_ref_at(index), expr$.mut_ref(), element);
+        self.lowerer.integer_rules = cache;
+        if (!built) { return false; }
         if (!self.lowerer.integer_rules.ref_at(index).convert_function(expr$.mut_ref())) {
             self.lowerer.program.mark_error();
             diagnostics.add_integer_conversion_error(self.lowerer.store, self.lowerer.diagnostics$.mut_ref(), root);
@@ -67,76 +71,199 @@ public extend body.BodyLowerer {
         return true;
     }
 
-    Bool build_function_ast(
-        self, sem.NodeId root, ast.AstId id, Int index, arithmetic.IntegerExpression&! expr, qid.TypeId element
+    std.String integer_symbol(self, qid.DefId definition) {
+        std.StringBuilder symbol! = std.StringBuilder();
+        symbol.append(self.lowerer.store.symbols.text(self.lowerer.store.defs.get(definition).name.symbol));
+        symbol.append("#");
+        symbol.append(definition.to_index());
+        return symbol.into_string();
+    }
+
+    /// 仅接管已经选定的普通同步调用。参数顺序和类型均须与已检查的具体签名一致。
+    qid.DefId? integer_target(self, sem.NodeId node, sem.Call call, qid.TypeId element) {
+        if (call.type_args.length != 0 || self.lowerer.typeck.expr_lowering(node) != null) { return null; }
+        guard call.target is .some(resolved) else { return null; }
+        qid.DefId target = self.direct_call_target(node, resolved.def_id);
+        if (self.lowerer.store.defs.get(target).kind != .function_def) { return null; }
+        guard self.lowerer.model.def(target) is .some(model) else { return null; }
+        if (model.decl.is_external || model.generic_params.len() != 0) { return null; }
+        guard model.decl.function_signature is .some(signature) else { return null; }
+        if (signature.has_receiver || signature.exclusive_symbols.length != 0) { return null; }
+        guard self.lowerer.typeck.def_type(target) is .some(function_type) else { return null; }
+        guard self.lowerer.store.types.function_type_head(function_type) is .some(head) else { return null; }
+        if (head.result != element || head.effects.has_async || head.effects.domain != null
+            || head.param_count != call.args.length) { return null; }
+        Bool ordered = self.lowerer.typeck.ordered_call_args(node) != null;
+        if (ordered && self.lowerer.typeck.ordered_call_arg_count(node) != head.param_count) { return null; }
+        for Int i in 0..head.param_count {
+            if (call.args[i].label != null || call.args[i].trailing) { return null; }
+            if (ordered && self.lowerer.typeck.ordered_call_arg_at(node, i) != call.args[i].value) { return null; }
+            if (self.lowerer.store.types.function_type_param_at(function_type, i) != element) { return null; }
+        }
+        return target;
+    }
+
+    ir.Value? integer_call(
+        self, ast.AstUnit&? unit, ast.AstId? id, sem.NodeId node, sem.Call call,
+        arithmetic.IntegerLowering&! rules, arithmetic.IntegerExpression&! expr, qid.TypeId element
     ) {
-        guard self.lowerer.store.source_map.model_span(root) is .some(loc) else { return false; }
+        guard self.lowerer.model.node(call.callee).data is .name_ref(reference) else { return null; }
+        if (!(reference is .def_ref(_))) { return null; }
+        guard self.integer_target(node, call, element) is .some(target) else { return null; }
+        ast.AstRange? arguments! = null;
+        if unit is .some(tree) {
+            guard tree.get(id$.some()).data is .call(source) else { return null; }
+            if (source.args.length != call.args.length || source.type_args.length != 0) { return null; }
+            ast.AstNode callee = tree.get(source.callee);
+            if (!(callee.data is .name_expr(_)) && !(callee.data is .name(_))) { return null; }
+            arguments = source.args;
+        }
+        list.ArrayList<ir.Value> args! = list.ArrayList<ir.Value>(call.args.length);
+        for Int i in 0..call.args.length {
+            ast.AstId? value! = null;
+            if unit is .some(tree) {
+                ast.AstId arg_id = tree.child_at(arguments$.some(), i);
+                guard tree.get(arg_id).data is .call_arg(arg) else { return null; }
+                value = arg.value;
+            }
+            guard self.integer_expr(unit, value, call.args[i].value, rules, expr, element) is .some(input)
+                else { return null; }
+            args.add(input);
+        }
+        std.String name = self.integer_symbol(target);
+        ir.Location loc = self.integer_location(node);
+        return rules.append_call(expr, target, name.bytes(), args.slice(), loc);
+    }
+
+    ir.Value? integer_binding(
+        self, ast.AstUnit&? unit, ast.AstId? id, sem.Let local, sem.NodeId node,
+        arithmetic.IntegerLowering&! rules, arithmetic.IntegerExpression&! expr, qid.TypeId element
+    ) {
+        guard local.initializer is .some(initializer) else { return null; }
+        if (!local.is_const) { return self.integer_expr(unit, id, initializer, rules, expr, element); }
+        qid.DefId definition = self.model_local(local.local_id).def_id;
+        guard self.lowerer.store.comptime_store.const_value(definition) is .some(folded) else { return null; }
+        guard self.jil_const_from_comptime_value(node, folded, element) is .some(value) else { return null; }
+        guard value.value is .int_value(literal) else { return null; }
+        ir.Location loc = self.integer_location(node);
+        return rules.append_constant(expr, literal, loc);
+    }
+
+    Bool build_integer_body(
+        self, sem.NodeId root, arithmetic.IntegerLowering&! rules,
+        arithmetic.IntegerExpression&! expr, qid.TypeId element
+    ) {
+        guard self.lowerer.model.node(root).data is .block(model) else { return false; }
+        if (model.is_comptime || model.effects.has_async || model.effects.domain != null
+            || model.effects.context != null) { return false; }
+        // 模板解码不恢复源码区间或 AST。已有源码的函数必须通过当前快照的语法检查。
+        guard self.lowerer.store.source_map.model_span(root) is .some(loc) else {
+            return self.build_integer_block(null, null, model, rules, expr, element);
+        }
         guard loc.source_id is .some(source) else { return false; }
+        guard self.lowerer.store.source_map.function_syntax.get(root) is .some(syntax_id) else { return false; }
+        ast.AstId id = syntax_id$.get();
         UInt64 hash = self.lowerer.store.sources.content_hash(source);
         guard self.lowerer.store.cached_syntax_ref(source, hash) is .some(unit) else { return false; }
         if (id.to_index() >= unit.nodes.len()) { return false; }
         guard unit.get(id).data is .block(block) else { return false; }
-        guard self.lowerer.model.node(root).data is .block(model) else { return false; }
-        if (block.is_comptime || model.effects.has_async || model.effects.domain != null
-            || model.effects.context != null || block.statements.length != model.statements.length) { return false; }
+        if (block.is_comptime || block.statements.length != model.statements.length
+            || (block.tail_expr == null) != (model.result == null)) { return false; }
+        return self.build_integer_block(unit, block, model, rules, expr, element);
+    }
+
+    Bool build_integer_block(
+        self, ast.AstUnit&? unit, ast.BlockData? block, sem.Block model,
+        arithmetic.IntegerLowering&! rules, arithmetic.IntegerExpression&! expr, qid.TypeId element
+    ) {
         for Int i in 0..expr.body.argument_count(expr.block) {
             expr.bindings.add(expr.body.argument(expr.block, i));
         }
-        arithmetic.IntegerLowering& rules = self.lowerer.integer_rules.ref_at(index);
-        for Int i in 0..block.statements.length {
-            ast.AstNode stmt = unit.get(unit.child_at(block.statements, i));
+        _ ops = rules.function_ops;
+        for Int i in 0..model.statements.length {
             sem.NodeId node = model.statements[i];
-            if stmt.data is .control_stmt(control) {
-                if (control.kind != .return_value || i + 1 != block.statements.length
-                    || block.tail_expr != null) { return false; }
-                guard control.value is .some(value) else { return false; }
-                guard self.lowerer.model.node(node).data is .return_stmt(ret) else { return false; }
+            ast.AstId? value! = null;
+            if self.lowerer.model.node(node).data is .return_stmt(ret) {
+                if (i + 1 != model.statements.length || model.result != null) { return false; }
                 guard ret.value is .some(result) else { return false; }
+                if unit is .some(tree) {
+                    ast.AstId stmt = tree.child_at(block$.some().statements, i);
+                    guard tree.get(stmt).data is .control_stmt(control) else { return false; }
+                    if (control.kind != .return_value || control.value == null) { return false; }
+                    value = control.value;
+                }
                 return self.build_integer_return(unit, value, result, rules, expr, element);
             }
-            guard stmt.data is .let_stmt(binding) else { return false; }
-            if (binding.is_const || binding.mutable_binding) { return false; }
-            guard binding.initializer is .some(init_ast) else { return false; }
             guard self.lowerer.model.node(node).data is .let_stmt(local) else { return false; }
             if (local.local_id.to_index() != expr.bindings.len()) { return false; }
-            guard local.initializer is .some(initializer) else { return false; }
-            guard self.integer_ast(unit, init_ast, initializer, rules, expr, element) is .some(input)
+            if unit is .some(tree) {
+                ast.AstId stmt = tree.child_at(block$.some().statements, i);
+                guard tree.get(stmt).data is .let_stmt(binding) else { return false; }
+                if (binding.mutable_binding || binding.initializer == null) { return false; }
+                value = binding.initializer;
+            }
+            guard self.integer_binding(unit, value, local, node, rules, expr, element) is .some(input)
                 else { return false; }
-            ir.Operation op = rules.append_unary(expr, rules.function_ops.bind, input, self.integer_location(node));
+            ir.Location origin = self.integer_location(node);
+            ir.Operation op = rules.append_unary(expr, ops.bind, input, origin);
             expr.bindings.add(expr.body.result(op));
         }
-        guard block.tail_expr is .some(tail) else { return false; }
+        ast.AstId? tail! = null;
+        if block is .some(source) { tail = source.tail_expr; }
         guard model.result is .some(result) else { return false; }
         return self.build_integer_return(unit, tail, result, rules, expr, element);
     }
 
     Bool build_integer_return(
-        self, ast.AstUnit& unit, ast.AstId id, sem.NodeId node, arithmetic.IntegerLowering& rules,
+        self, ast.AstUnit&? unit, ast.AstId? id, sem.NodeId node, arithmetic.IntegerLowering&! rules,
         arithmetic.IntegerExpression&! expr, qid.TypeId element
     ) {
-        guard self.integer_ast(unit, id, node, rules, expr, element) is .some(value) else { return false; }
+        guard self.integer_expr(unit, id, node, rules, expr, element) is .some(value) else { return false; }
         rules.append_unary(expr, rules.function_ops.ret, value, self.integer_location(node));
         return true;
     }
 
-    ir.Value? integer_ast(
-        self, ast.AstUnit& unit, ast.AstId id, sem.NodeId node, arithmetic.IntegerLowering& rules,
+    ir.Value? integer_expr(
+        self, ast.AstUnit&? unit, ast.AstId? id, sem.NodeId node, arithmetic.IntegerLowering&! rules,
         arithmetic.IntegerExpression&! expr, qid.TypeId element
     ) {
         if (self.type_for_node(node) != element) { return null; }
-        ast.AstNode term = unit.get(id);
+        sem.Node term = self.lowerer.model.node(node);
         ir.Location loc = self.integer_location(node);
-        if term.data is .binary(binary) {
-            guard self.lowerer.model.node(node).data is .binary(checked) else { return null; }
-            if (binary.op != .add && binary.op != .sub && binary.op != .mul) { return null; }
-            guard self.integer_ast(unit, binary.left, checked.left, rules, expr, element) is .some(lhs)
+        if term.data is .call(call) { return self.integer_call(unit, id, node, call, rules, expr, element); }
+        if term.data is .literal(raw) {
+            if unit is .some(tree) {
+                if (!(tree.get(id$.some()).data is .literal(_))) { return null; }
+            }
+            guard self.lower_const(node, raw).value is .int_value(literal) else { return null; }
+            return rules.append_constant(expr, literal, loc);
+        }
+        if term.data is .binary(checked) {
+            if (!self.integer_candidate(node, checked)) { return null; }
+            ast.AstId? left! = null;
+            ast.AstId? right! = null;
+            if unit is .some(tree) {
+                guard tree.get(id$.some()).data is .binary(binary) else { return null; }
+                if (binary.op != .add && binary.op != .sub && binary.op != .mul) { return null; }
+                left = binary.left;
+                right = binary.right;
+            }
+            guard self.integer_expr(unit, left, checked.left, rules, expr, element) is .some(lhs)
                 else { return null; }
-            guard self.integer_ast(unit, binary.right, checked.right, rules, expr, element) is .some(rhs)
+            guard self.integer_expr(unit, right, checked.right, rules, expr, element) is .some(rhs)
                 else { return null; }
             return rules.append(expr, checked.op, lhs, rhs, loc);
         }
-        if (!(term.data is .name_expr(_)) && !(term.data is .name(_))) { return null; }
-        guard self.lowerer.model.node(node).data is .name_ref(reference) else { return null; }
+        guard term.data is .name_ref(reference) else { return null; }
+        if unit is .some(tree) {
+            ast.AstNode name = tree.get(id$.some());
+            if (!(name.data is .name_expr(_)) && !(name.data is .name(_))) { return null; }
+        }
+        if self.comptime_value_for_expr(node) is .some(folded) {
+            guard self.jil_const_from_comptime_value(node, folded, element) is .some(value) else { return null; }
+            guard value.value is .int_value(literal) else { return null; }
+            return rules.append_constant(expr, literal, loc);
+        }
         guard reference is .local(local) else { return null; }
         if (local.to_index() >= expr.bindings.len()) { return null; }
         ir.Value input = expr.bindings.get(local.to_index());
@@ -153,6 +280,14 @@ public extend body.BodyLowerer {
             cursor = expr.body.next(op);
             ir.OperationName name = expr.body.name(op);
             if (name == ops.read) { continue; }
+            if (expr.is_constant(name)) {
+                self.lowerer.program.ir_integer_constants += 1;
+                continue;
+            }
+            if (self.lowerer.integer_rules.ref_at(index).is_call(name)) {
+                self.lowerer.program.ir_integer_calls += 1;
+                continue;
+            }
             if (expr.opcode(op) != null) {
                 self.lowerer.program.ir_integer_ops += 1;
                 continue;
