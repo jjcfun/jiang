@@ -1,6 +1,6 @@
 #doc(module)
     从函数 AST 或缓存恢复的语义体构造整数 SSA，名称绑定和类型来自同一轮语义查询。
-    处理同类型的不可变绑定及简单条件分支。完整验证后才向 JIL 写入语句。
+    处理同类型绑定、局部存储和条件分支。完整验证后才向 JIL 写入语句。
 #end
 
 alias syntax = import "../../syntax";
@@ -62,10 +62,10 @@ public extend body.BodyLowerer {
         if (params > count || count + 1 != self.locals.len()) { return false; }
         for Int i in 0..count {
             sem.Local local = self.lowerer.model.body_local_at(self.def_id, i);
-            if (local.mutable_binding || local.borrow_binding || self.locals.get(i + 1).type_id != element) {
+            if (local.borrow_binding || self.locals.get(i + 1).type_id != element) {
                 return false;
             }
-            if (i < params && local.kind != .parameter) { return false; }
+            if (i < params && (local.kind != .parameter || local.mutable_binding)) { return false; }
             if (i >= params && local.kind != .local_variable) { return false; }
         }
         return true;
@@ -201,24 +201,69 @@ public extend body.BodyLowerer {
                 if (!self.integer_early_return(unit, value, node, branch, rules, expr, element)) { return false; }
                 continue;
             }
+            if self.lowerer.model.node(node).data is .assign_stmt(assign) {
+                if unit is .some(tree) { value = tree.child_at(block$.some().statements, i); }
+                if (!self.integer_assignment(unit, value, node, assign, rules, expr, element)) { return false; }
+                continue;
+            }
             guard self.lowerer.model.node(node).data is .let_stmt(local) else { return false; }
             if (local.local_id.to_index() != expr.bindings.len()) { return false; }
+            Bool writable = self.model_local(local.local_id).mutable_binding;
             if unit is .some(tree) {
                 ast.AstId stmt = tree.child_at(block$.some().statements, i);
                 guard tree.get(stmt).data is .let_stmt(binding) else { return false; }
-                if (binding.mutable_binding || binding.initializer == null) { return false; }
+                if (binding.mutable_binding != writable || binding.initializer == null) { return false; }
                 value = binding.initializer;
             }
             guard self.integer_binding(unit, value, local, node, rules, expr, element) is .some(input)
                 else { return false; }
             ir.Location origin = self.ir_location(node);
-            ir.Operation op = rules.append_unary(expr, ops.bind, input, origin);
+            ir.OperationName name = if writable { rules.slots.local } else { ops.bind };
+            ir.Operation op = rules.append_unary(expr, name, input, origin);
             expr.bindings.add(expr.body.result(op));
         }
         ast.AstId? tail! = null;
         if block is .some(source) { tail = source.tail_expr; }
         guard model.result is .some(result) else { return false; }
         return self.build_integer_return(unit, tail, result, result, rules, expr, element);
+    }
+
+    /// 只有已初始化、未被取址的局部整数才进入这条路径。复合赋值先读取旧值再求右侧。
+    Bool integer_assignment(
+        self, ast.AstUnit&? unit, ast.AstId? id, sem.NodeId node, sem.Assign assign,
+        arithmetic.IntegerLowering&! rules, arithmetic.IntegerExpression&! expr, qid.TypeId element
+    ) {
+        guard self.lowerer.model.node(assign.target).data is .name_ref(reference) else { return false; }
+        guard reference is .local(local) else { return false; }
+        if (local.to_index() >= expr.bindings.len() || !self.model_local(local).mutable_binding) { return false; }
+        ir.Value slot = expr.bindings.get(local.to_index());
+        ast.AstId? rhs! = null;
+        if unit is .some(tree) {
+            guard tree.get(id$.some()).data is .assign_stmt(stmt) else { return false; }
+            if (!assignment_matches(stmt.op, assign.op)) { return false; }
+            _ target = tree.get(stmt.target).data;
+            if (!(target is .name_expr(_)) && !(target is .name(_))) { return false; }
+            rhs = stmt.value;
+        }
+        ir.Location loc = self.ir_location(node);
+        if (assign.op == .assign) {
+            guard self.integer_result(unit, rhs, assign.value, rules, expr, element) is .some(input)
+                else { return false; }
+            rules.append_store(expr, slot, input, loc);
+            return true;
+        }
+        sem.BinaryOp op = switch assign.op {
+            .add_assign => sem.BinaryOp.add,
+            .sub_assign => sem.BinaryOp.sub,
+            .mul_assign => sem.BinaryOp.mul,
+            else => { return false; },
+        };
+        ir.Operation read = rules.append_unary(expr, rules.copy, slot, self.ir_location(assign.target));
+        guard self.integer_expr(unit, rhs, assign.value, rules, expr, element) is .some(value)
+            else { return false; }
+        guard rules.append(expr, op, expr.body.result(read), value, loc) is .some(input) else { return false; }
+        rules.append_store(expr, slot, input, loc);
+        return true;
     }
 
     Bool build_integer_return(
@@ -373,7 +418,9 @@ public extend body.BodyLowerer {
         guard reference is .local(local) else { return null; }
         if (local.to_index() >= expr.bindings.len()) { return null; }
         ir.Value input = expr.bindings.get(local.to_index());
-        ir.Operation read = rules.append_unary(expr, rules.function_ops.read, input, loc);
+        ir.OperationName name = if self.model_local(local).mutable_binding { rules.copy }
+            else { rules.function_ops.read };
+        ir.Operation read = rules.append_unary(expr, name, input, loc);
         return expr.body.result(read);
     }
 
@@ -434,6 +481,7 @@ public extend body.BodyLowerer {
     ) {
         Int index = expr.rules_index$.some();
         _ ops = self.lowerer.integer_rules.ref_at(index).function_ops;
+        _ slots = self.lowerer.integer_rules.ref_at(index).slots;
         _ branches = self.lowerer.integer_rules.ref_at(index).branches;
         ir.Operation? branch! = null;
         ir.Operation? cursor! = expr.body.first(start);
@@ -452,11 +500,13 @@ public extend body.BodyLowerer {
                 }
                 continue;
             }
-            if (name != ops.bind && name != ops.ret) { continue; }
+            if (name != ops.bind && name != slots.local && name != slots.store && name != ops.ret) { continue; }
             ir.Location loc = expr.body.location(op);
             token.Span span = token.Span(loc.start, loc.length);
             jil.LocalId destination! = self.return_local();
-            if (name == ops.bind) {
+            if (name == slots.store) {
+                destination = self.jil_local_for_model(expr.bound_local(expr.body.input(op, 0))$.some());
+            } else if (name == ops.bind || name == slots.local) {
                 destination = self.jil_local_for_model(expr.bound_local(expr.body.result(op))$.some());
                 self.active_locals.add(destination);
                 self.push_storage_live(destination, span);
@@ -465,7 +515,8 @@ public extend body.BodyLowerer {
                 self.emit_integer_branch(expr, split, element, self.place_for_local(destination));
                 branch = null;
             } else {
-                self.emit_integer(expr, expr.body.input(op, 0), element, self.place_for_local(destination));
+                Int position = if name == slots.store { 1 } else { 0 };
+                self.emit_integer(expr, expr.body.input(op, position), element, self.place_for_local(destination));
             }
             if (name == ops.ret) {
                 self.push_active_storage_dead_from(0, span);
@@ -483,6 +534,10 @@ public extend body.BodyLowerer {
             if (name == self.lowerer.integer_rules.ref_at(index).branches.cond_br) {
                 self.lowerer.program.ir_integer_branches += 1;
                 self.lowerer.program.ir_integer_comparisons += 1;
+            } else if (name == self.lowerer.integer_rules.ref_at(index).slots.local) {
+                self.lowerer.program.ir_integer_locals += 1;
+            } else if (name == self.lowerer.integer_rules.ref_at(index).slots.store) {
+                self.lowerer.program.ir_integer_stores += 1;
             } else if (expr.is_constant(name)) {
                 self.lowerer.program.ir_integer_constants += 1;
             } else if (self.lowerer.integer_rules.ref_at(index).is_call(name)) {
@@ -495,4 +550,14 @@ public extend body.BodyLowerer {
         self.emit_integer_path(expr, expr.entry(), element);
         self.restore_active_locals(depth);
     }
+}
+
+Bool assignment_matches(ast.AssignOp syntax_op, sem.AssignOp op) {
+    return switch syntax_op {
+        .assign => op == .assign,
+        .add_assign => op == .add_assign,
+        .sub_assign => op == .sub_assign,
+        .mul_assign => op == .mul_assign,
+        else => false,
+    };
 }

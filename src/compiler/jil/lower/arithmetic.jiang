@@ -16,6 +16,8 @@ alias syntax_package = import "../../syntax";
 alias token = syntax_package.token;
 alias ir = import "../../ir";
 alias lang = import "../../dialect/jiang";
+alias places = import "../../dialect/place";
+alias ownership = import "../../dialect/ownership";
 alias arith = import "../../dialect/arith";
 alias cf = import "../../dialect/cf";
 alias sem = import "../../sema/model.jiang";
@@ -40,6 +42,8 @@ public struct IntegerLowering: Movable {
     ir.Dialect jiang;
     list.ArrayList<qid.DefId> definitions!;
     public lang.FunctionOps function_ops;
+    public places.LocalOps slots;
+    public ir.OperationName copy;
     public cf.BranchOps branches;
     lang.IntegerOps source;
     arith.IntegerOps lowered;
@@ -58,6 +62,10 @@ public struct IntegerLowering: Movable {
         self.jiang = jiang;
         self.definitions = list.ArrayList<qid.DefId>();
         self.function_ops = lang.FunctionOps.define(ctx$.mut_ref(), jiang, self.element);
+        ir.Dialect storage = ctx.dialect(0, "place");
+        ir.Dialect access = ctx.dialect(0, "ownership");
+        self.slots = places.LocalOps.define(ctx$.mut_ref(), storage, self.element);
+        self.copy = ownership.Access.define(ctx$.mut_ref(), access, storage, self.element).copy_op;
         self.source = lang.IntegerOps.define(ctx$.mut_ref(), jiang, self.element);
         self.lowered = arith.IntegerOps.define(ctx$.mut_ref(), numbers, self.element);
         ir.Type flag = arith.integer(ctx$.mut_ref(), numbers, 1, false);
@@ -68,6 +76,9 @@ public struct IntegerLowering: Movable {
         target.allow(flow);
         target.allow_operation(self.function_ops.func);
         target.allow_operation(self.function_ops.bind);
+        target.allow_operation(self.slots.local);
+        target.allow_operation(self.slots.store);
+        target.allow_operation(self.copy);
         target.allow_operation(self.function_ops.read);
         target.allow_operation(self.function_ops.ret);
         target.add(binary_rule(self.source.add, self.lowered.addi));
@@ -106,7 +117,8 @@ public struct IntegerLowering: Movable {
         list.ArrayList<ir.Type> types! = list.ArrayList<ir.Type>(inputs);
         for Int i in 0..inputs { types.add(self.element); }
         ir.Block block = body.add_block(region, types.slice());
-        return IntegerExpression(body = body, block = block, lowered = self.lowered, read = self.function_ops.read,
+        return IntegerExpression(body = body, block = block, lowered = self.lowered,
+            read = self.function_ops.read, copy = self.copy,
             bindings = list.ArrayList<ir.Value>(), leaves = list.ArrayList<sem.NodeId>());
     }
 
@@ -115,6 +127,11 @@ public struct IntegerLowering: Movable {
     ) {
         ir.Value[1] inputs = [value];
         return expr.body.append(self.ctx$.ref(), expr.block, name, inputs[..], loc);
+    }
+
+    public Void append_store(self, IntegerExpression&! expr, ir.Value slot, ir.Value input, ir.Location loc) {
+        ir.Value[2] operands = [slot, input];
+        expr.body.append(self.ctx$.ref(), expr.block, self.slots.store, operands[..], loc);
     }
 
     ir.Operation append_compare(
@@ -219,23 +236,35 @@ public struct IntegerLowering: Movable {
         return self.visit_tree(body, body.input(jump, 0), body.first(block)$.some()) == jump;
     }
 
-    /// 每棵计算树必须在消费者前按原顺序恰好求值一次。汇合参数只能直接给绑定或返回。
+    /// 写入的第一个输入是先前建立的位置，不参与右侧表达式的求值。
+    Int? consumer_input(self, ir.Body& body, ir.Operation op) {
+        ir.OperationName name = body.name(op);
+        if (name == self.function_ops.bind || name == self.function_ops.ret || name == self.slots.local) { return 0; }
+        if (name != self.slots.store) { return null; }
+        guard body.definition(body.input(op, 0)) is .result(slot, _) else { return null; }
+        if (body.name(slot) != self.slots.local) { return null; }
+        return 1;
+    }
+
+    /// 每棵计算树必须在消费者前按原顺序恰好求值一次。汇合参数直接用于绑定、写入或返回。
     Bool valid_block(self, ir.Body& body, ir.Block block) {
         ir.Operation? start! = body.first(block);
         if (body.entry(body.parent_region(block)) != block && body.argument_count(block) != 0) {
             ir.Operation user = start$.some();
-            if (body.name(user) != self.function_ops.bind && body.name(user) != self.function_ops.ret) { return false; }
-            if (body.input(user, 0) != body.argument(block, 0)) { return false; }
+            guard self.consumer_input(body, user) is .some(n) else { return false; }
+            if (body.input(user, n) != body.argument(block, 0)) { return false; }
             start = body.next(user);
         }
         ir.Operation? cursor! = start;
         while cursor is .some(op) {
             cursor = body.next(op);
             ir.OperationName name = body.name(op);
-            if (name != self.function_ops.bind && name != self.function_ops.ret && name != self.branches.cond_br) {
-                continue;
+            Int n! = 0;
+            if (name != self.branches.cond_br) {
+                guard self.consumer_input(body, op) is .some(position) else { continue; }
+                n = position;
             }
-            ir.Value input = body.input(op, 0);
+            ir.Value input = body.input(op, n);
             if (name == self.branches.cond_br) {
                 guard body.definition(input) is .result(cmp, _) else { return false; }
                 if (body.name(cmp) != self.lowered.cmpi) { return false; }
@@ -250,7 +279,10 @@ public struct IntegerLowering: Movable {
         guard body.definition(value) is .result(op, _) else { return null; }
         if (body.parent_block(op) != body.parent_block(start)) { return null; }
         ir.Operation next! = start;
-        if (body.name(op) == self.function_ops.read) {
+        if (body.name(op) == self.copy) {
+            guard body.definition(body.input(op, 0)) is .result(slot, _) else { return null; }
+            if (body.name(slot) != self.slots.local) { return null; }
+        } else if (body.name(op) == self.function_ops.read) {
             switch body.definition(body.input(op, 0)) {
                 .result(binding, _) => {
                     if (body.name(binding) != self.function_ops.bind) { return null; }
@@ -338,6 +370,7 @@ public struct IntegerExpression: Movable {
     public ir.Body body!;
     public ir.Block block!;
     ir.OperationName read;
+    ir.OperationName copy;
     public list.ArrayList<ir.Value> bindings!;
     arith.IntegerOps lowered;
     public list.ArrayList<sem.NodeId> leaves!;
@@ -355,7 +388,7 @@ public struct IntegerExpression: Movable {
     /// 同一次绑定的多次读取共享 SSA 定义，JIL 中对应同一个参数或局部存储。
     sem.LocalId? read_local(self, ir.Value value) {
         guard self.body.definition(value) is .result(op, _) else { return null; }
-        if (self.body.name(op) != self.read) { return null; }
+        if (self.body.name(op) != self.read && self.body.name(op) != self.copy) { return null; }
         ir.Value input = self.body.input(op, 0);
         if self.body.definition(input) is .argument(_, i) { return sem.LocalId.from_index(i); }
         return self.bound_local(input);
