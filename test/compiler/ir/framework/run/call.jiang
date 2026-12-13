@@ -1,0 +1,167 @@
+#doc(module)
+    真实源码的调用查询覆盖重载、具名实参和泛型推导。源操作保持不变，失效输入不能复用原选择。
+#end
+// compiler-integration
+alias analysis = import "../../../../../src/compiler/analysis.jiang";
+alias calls = import "../../../../../src/compiler/analysis/call.jiang";
+alias context = import "../../../../../src/compiler/context.jiang";
+alias ir = import "../../../../../src/compiler/ir";
+alias jil = import "../../../../../src/compiler/jil.jiang";
+alias lang = import "../../../../../src/compiler/dialect/jiang";
+alias options = import "../../../../../src/compiler/driver/options.jiang";
+alias pipeline = import "../../../../../src/compiler/pipeline.jiang";
+alias qid = import "../../../../../src/compiler/id.jiang";
+alias resolve = import "../../../../../src/compiler/resolve/module_resolver.jiang";
+alias list = import "../../../../../src/compiler/support/list.jiang";
+alias string = import "../../../../../src/compiler/support/string.jiang";
+alias syntax = import "../../../../../src/compiler/syntax";
+alias env = import "../../../../../src/compiler/system/env.jiang";
+alias fs = import "../../../../../src/compiler/system/fs.jiang";
+alias process = import "../../../../../src/compiler/system/process.jiang";
+import std;
+
+enum Case { overloaded, named, inferred, constant, rejected }
+
+Void query(UInt8[]& text, Case kind, UInt8[]& error_code = "", Int offset = 0) {
+    context.CompilerContext host! = context.CompilerContext();
+    resolve.ModuleResolver resolver! = resolve.ModuleResolver(analysis.evaluate_source_expression);
+    _ source = host.store.sources.intern_virtual("call", text);
+    _ parsed! = syntax.parse_source(host$.mut_ref(), text, source);
+    assert(!parsed.has_errors());
+    _ graph = resolver.build_module_graph(host$.mut_ref(), parsed.take_unit());
+    assert(graph.ok && resolver.lower_module_graph_to_model(host$.mut_ref(), graph$.ref()));
+    _ scope = host.store.resolve.module_ref(graph.root_module).namespace_id;
+    _ name = host.store.symbols.find("read")$.some();
+    _ caller = host.store.resolve.first_binding(scope, name, .value_name)$.some().def_id;
+    _ root = host.store.model.body_root(caller)$.some();
+    _ node = host.store.model.node_block_result(root)$.some();
+    Int count = 1 + host.store.model.call_type_arg_count(node) + host.store.model.call_arg_count(node);
+    ir.Context ctx! = ir.Context();
+    ir.Dialect d = ctx.dialect(1, "jiang");
+    ir.Type pending = ctx.intern_type(d, "pending");
+    ir.Type[0] none = [];
+    ir.OperationName op = ctx.define(d, "source", .effectful, none[..], none[..], 1, 0, .graph)$.some();
+    ir.Location loc = ir.Location(source = source.to_index(), start = 0, length = text.length);
+    ir.Body body! = ir.Body.create(ctx$.mut_ref(), op, loc);
+    list.ArrayList<ir.Type> arguments! = list.ArrayList<ir.Type>(count + 1);
+    for Int i in 0..count + 1 { arguments.add(pending); }
+    ir.Region region = body.region(body.root(), 0);
+    ir.Block block = body.add_block(region, arguments.slice());
+    list.ArrayList<ir.Value> inputs! = list.ArrayList<ir.Value>(count);
+    for Int i in 0..count { inputs.add(body.argument(block, i)); }
+    _ request = calls.Call.emit(host$.ref(), node, ctx$.mut_ref(), d,
+        body$.mut_ref(), block, inputs.slice())$.some();
+    assert(ir.verify(ctx$.ref(), body$.ref()) == null);
+    ir.Parameter[1] malformed = [.integer(count)];
+    ir.Attribute[1] bad = [ctx.attribute(d, "unresolved", malformed[..])];
+    assert(ctx.validate(body.name(request.op), bad[..]) != 0);
+    ir.Symbol symbol = ctx.declare(null, "selected")$.some();
+    ir.Attribute invalid = lang.callee(ctx$.mut_ref(), d, symbol, -1);
+    assert(lang.call_symbol(ctx$.ref(), invalid) == null);
+    assert(host.store.typeck.node_type(node) == null && host.store.typeck.call_target(node) == null);
+    std.String before = ir.format_body(ctx$.ref(), body$.ref());
+    assert(before.contains("jiang.call") && before.contains("!jiang.pending") && before.contains("#jiang.unresolved"));
+    _ selected = request.resolve(host$.mut_ref(), graph$.ref(), body$.ref());
+    Int emitted = host.store.diagnostics.len();
+    _ again = request.resolve(host$.mut_ref(), graph$.ref(), body$.ref());
+    assert(host.store.diagnostics.len() == emitted);
+    assert(ir.format_body(ctx$.ref(), body$.ref()) == before);
+    assert(host.jil.program.source_function_count() == 0 && host.jil.program.source_instance_count() == 0);
+    if (kind == .rejected) {
+        assert(selected == null && again == null);
+        assert(host.store.diagnostics.has_errors());
+        _ diagnostic = host.store.diagnostics.get(0);
+        assert(string.equal(diagnostic.code.text, error_code));
+        assert(diagnostic.range.source_id == source);
+        assert(diagnostic.range.span.start == body.location(request.op).start + offset);
+        return;
+    }
+    assert(!host.store.diagnostics.has_errors());
+    calls.Selection choice = selected$.some();
+    assert(again$.some().target == choice.target && again$.some().function_type == choice.function_type);
+    assert(host.store.typeck.call_target(node) == choice.target && host.store.typeck.node_type(node) == choice.result);
+    _ callee_root = host.store.model.body_root(choice.target)$.some();
+    assert(host.store.typeck.node_type(callee_root) == null);
+    assert(host.store.types.function_type_head(choice.function_type)$.some().result == choice.result);
+    if (kind == .overloaded) {
+        assert(host.store.types.function_type_param_at(choice.function_type, 0) == host.store.types.bool_type());
+    } else if (kind == .named) {
+        assert(before.contains("#jiang.right") && before.contains("#jiang.left"));
+        _ ordered = choice.arguments(host.store$.ref())$.some();
+        assert(ordered.values[0] == host.store.model.call_arg_at(node, 1).value);
+        assert(ordered.values[1] == host.store.model.call_arg_at(node, 0).value);
+    } else if (kind == .inferred) {
+        _ instance = choice.instance(host.store$.ref())$.some();
+        assert(instance.type_args.length == 1 && instance.type_args[0] == host.store.types.int_type());
+        assert(host.store.types.function_type_param_at(choice.function_type, 0) == host.store.types.int_type());
+    } else if (kind == .constant) {
+        _ instance = choice.instance(host.store$.ref())$.some();
+        assert(instance.const_args.length == 1);
+        guard instance.const_args[0].data is .int_value(value) else { assert(false); return; }
+        assert(value == 3);
+    }
+    ir.Value replacement = body.argument(block, count);
+    assert(body.set_input(request.op, count - 1, replacement));
+    assert(request.resolve(host$.mut_ref(), graph$.ref(), body$.ref()) == null);
+}
+
+/// 对照空程序扣除标准库调用。三个常量调用只应产生两个实例，嵌套类型的常量形参也参与区分。
+Void check_program(UInt8[]& directory) {
+    Path input = std.path.join(directory, "baseline.jiang");
+    Path output = std.path.join(directory, "calls");
+    Path cache = std.path.join(directory, "cache");
+    assert(fs.write_all(input.bytes(), "Int main() { 0 }"));
+    options.CompileOptions config! = options.CompileOptions(.llvm_ir,
+        input.bytes(), output.bytes(), cache.bytes());
+    config.experimental_ir = true;
+    config.verify_jil = true;
+    context.CompilerContext host! = context.CompilerContext();
+    pipeline.compile(host$.mut_ref(), config$.ref());
+    assert(!host.store.diagnostics.has_errors());
+    Int baseline = host.jil.program.ir_generic_calls;
+    options.CompileOptions executable! = options.CompileOptions(.executable,
+        "test/compiler/ir/framework/call_program.jiang", output.bytes(), cache.bytes());
+    executable.experimental_ir = true;
+    executable.verify_jil = true;
+    pipeline.compile(host$.mut_ref(), executable$.ref());
+    assert(!host.store.diagnostics.has_errors());
+    assert(host.jil.program.ir_generic_calls == baseline + 5);
+    Int threes! = 0;
+    Int fours! = 0;
+    Int nested! = 0;
+    qid.TypeId? first! = null;
+    for Int i in 0..host.jil.program.source_instance_count() {
+        Int id = host.jil.program.source_instance_identity_at(i);
+        jil.InstanceKey key = host.jil.program.function_instance_at(id);
+        _ name = host.store.symbols.text(host.store.defs.get(key.def_id).name.symbol);
+        if (string.equal(name, "const_choice")) {
+            assert(key.args.length == 1);
+            guard key.args[0] is .const_arg(arg) else { assert(false); return; }
+            guard arg.value.data is .int_value(value) else { assert(false); return; }
+            if (value == 3) { threes += 1; } else if (value == 4) { fours += 1; } else { assert(false); }
+        } else if (string.equal(name, "pass_through")) {
+            assert(key.args.length == 1);
+            guard key.args[0] is .type_arg(arg) else { assert(false); return; }
+            assert(first != arg.value);
+            first = arg.value;
+            nested += 1;
+        }
+    }
+    assert(threes == 1 && fours == 1 && nested == 2);
+    list.ArrayList<UInt8[]&> args = list.ArrayList<UInt8[]&>();
+    assert(process.run(output.bytes(), args$.ref()).ok());
+}
+
+Int main() {
+    query("Int f(Int a) { 1 } Int f(Bool b) { true } Int read() { f(true) }", .overloaded);
+    query("Int f(Int left, Int right) { left } Int read() { f(right = 1, left = 2) }", .named);
+    query("T id<T>(T x) { x } Int read(Int x) { id(x) }", .inferred);
+    query("Int f<N: const Int>() { N } Int read() { f<3>() }", .constant);
+    query("Int f(Int8 a) { 1 } Int f(Int16 b) { 2 } Int read() { f(1) }", .rejected, "ambiguous_call_overload");
+    query("Int f(Int8 a) { 1 } Int f(Int16 b) { 2 } Int read() { f(true) }", .rejected, "call_arg_type_mismatch", 2);
+    query("@where(T == Int) Int only<T>(T x) { 1 } Int read(Bool x) { only(x) }",
+        .rejected, "generic_constraint_not_satisfied");
+    guard env.get("JIANG_TEST_TEMP_DIR") is .some(directory) else { return 1; }
+    check_program(directory[..]);
+    return 0;
+}
