@@ -1,20 +1,43 @@
 #doc(module)
-    只消费已验证的 LLVM 方言。函数使用内部符号，平台入口把 Jiang Int 截为 C 的退出码。
+    只消费已验证的 LLVM 方言。函数使用内部符号，平台入口按返回类型转换为 C 的退出码。
 #end
 
 alias process = import "../system/process.jiang";
 alias fs = import "../system/fs.jiang";
 alias sdk = import "../build/sdk.jiang";
 alias target = import "../system/target.jiang";
+alias list = import "../support/list.jiang";
 alias ir = import "../ir";
 alias func = import "../dialect/core/func";
 alias arith = import "../dialect/core/arith";
 alias llvm = import "../dialect/llvm";
 import std;
 
-Void word(std.StringBuilder&! text) {
+Void integer(std.StringBuilder&! text, Int width) {
     text.append("i");
-    text.append(Int$.size() * 8);
+    text.append(width);
+}
+
+Void value_type(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, ir.Value v) {
+    integer(text, arith.IntegerType.decode(ctx, body.type_of(v))$.some().width);
+}
+
+Void compare(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, ir.Operation op) {
+    _ t = body.type_of(body.input(op, 0));
+    Bool signed = arith.IntegerType.decode(ctx, t)$.some().signed;
+    _ test = arith.decode_predicate(ctx, body.attrs(op)[0])$.some();
+    text.append(" = icmp ");
+    if (test != .eq && test != .ne) {
+        if (signed) { text.append("s"); } else { text.append("u"); }
+    }
+    switch test {
+        .eq => text.append("eq "),
+        .ne => text.append("ne "),
+        .lt => text.append("lt "),
+        .le => text.append("le "),
+        .gt => text.append("gt "),
+        .ge => text.append("ge "),
+    }
 }
 
 Void local(std.StringBuilder&! text, ir.Value value) {
@@ -24,7 +47,7 @@ Void local(std.StringBuilder&! text, ir.Value value) {
 
 Void operand(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops, ir.Value value) {
     if body.definition(value) is .result(op, _) {
-        if (body.name(op) == ops.constant) {
+        if (ctx.prototype(body.name(op)) == ops.constant) {
             _ constant = arith.IntegerConstant.decode(ctx, body.attrs(op)[0])$.some();
             text.append(constant.bits);
             return;
@@ -39,46 +62,136 @@ Void symbol(std.StringBuilder&! text, ir.Symbol name) {
 }
 
 public Bool function(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops) {
-    if (body.block_count() != 1) { return false; }
+    if (body.block_count() == 0) { return false; }
     guard func.symbol(ctx, body.attrs(body.root())[0]) is .some(name) else { return false; }
     ir.Block block = body.block(0);
     text.append("define internal ");
-    word(text);
+    guard ctx.arguments(body.attrs(body.root())[0])[1] is .type_ref(result_type) else { return false; }
+    guard arith.IntegerType.decode(ctx, result_type) is .some(result) else { return false; }
+    integer(text, result.width);
     text.append(" ");
     symbol(text, name);
     text.append("(");
     for Int i in 0..body.argument_count(block) {
         if (i > 0) { text.append(", "); }
-        word(text);
+        value_type(text, ctx, body, body.argument(block, i));
         text.append(" ");
         local(text, body.argument(block, i));
     }
     text.append(") {\n");
+    _ incoming = Incoming(ctx, body);
+    for Int i in 0..body.block_count() {
+        _ current = body.block(i);
+        text.append("bb");
+        text.append(current.index);
+        text.append(":\n");
+        if (i != 0 && !incoming.emit_arguments(text, ctx, body, ops, current)) { return false; }
+        if (!emit_block(text, ctx, body, ops, current)) { return false; }
+    }
+    text.append("}\n\n");
+    return true;
+}
+
+Void label(std.StringBuilder&! text, ir.Block block) {
+    text.append("%bb");
+    text.append(block.index);
+}
+
+struct Edge: Copyable {
+    ir.Operation jump;
+    Int offset;
+    Int? next;
+}
+
+/// 按目标块索引边参数的起始位置。每条边只登记一次，避免为每个 phi 扫描整个函数。
+struct Incoming: Movable {
+    list.ArrayList<Int?> heads!;
+    list.ArrayList<Edge> edges!;
+
+    init(self, ir.Context& ctx, ir.Body& body) {
+        self.heads = list.ArrayList<Int?>();
+        self.edges = list.ArrayList<Edge>();
+        if (body.block_count() == 1) { return; }
+        for Int i in 0..body.block_count() { self.heads.add(null); }
+        for Int i in 0..body.block_count() {
+            _ jump = body.last(body.block(i))$.some();
+            Int offset! = ctx.signature(body.name(jump)).inputs;
+            for Int j in 0..body.successor_count(jump) {
+                _ dest = body.successor(jump, j);
+                if (body.argument_count(dest) == 0) { continue; }
+                _ next = self.heads.get(dest.index);
+                self.heads.set(dest.index, self.edges.len());
+                self.edges.add(Edge(jump = jump, offset = offset, next = next));
+                offset += body.argument_count(dest);
+            }
+        }
+    }
+
+    Bool emit_arguments(self, std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops, ir.Block block) {
+        for Int i in 0..body.argument_count(block) {
+            text.append("  ");
+            local(text, body.argument(block, i));
+            text.append(" = phi ");
+            value_type(text, ctx, body, body.argument(block, i));
+            Int? cursor! = self.heads.get(block.index);
+            if (cursor == null) { return false; }
+            while cursor is .some(index) {
+                _ edge = self.edges.get(index);
+                text.append(" [ ");
+                operand(text, ctx, body, ops, body.input(edge.jump, edge.offset + i));
+                text.append(", ");
+                label(text, body.parent_block(edge.jump)$.some());
+                text.append(" ]");
+                cursor = edge.next;
+                if (cursor != null) { text.append(","); }
+            }
+            text.append("\n");
+        }
+        return true;
+    }
+}
+
+Bool emit_block(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops, ir.Block block) {
     ir.Operation? cursor! = body.first(block);
     while cursor is .some(op) {
         cursor = body.next(op);
-        _ kind = body.name(op);
+        _ kind = ctx.prototype(body.name(op));
         if (kind == ops.constant) { continue; }
         text.append("  ");
         if (kind == ops.functions.ret) {
             text.append("ret ");
-            word(text);
+            value_type(text, ctx, body, body.input(op, 0));
             text.append(" ");
             operand(text, ctx, body, ops, body.input(op, 0));
             text.append("\n");
             continue;
         }
+        if (kind == ops.branches.br || kind == ops.branches.cond_br) {
+            text.append("br ");
+            if (kind == ops.branches.cond_br) {
+                text.append("i1 ");
+                operand(text, ctx, body, ops, body.input(op, 0));
+                text.append(", ");
+            }
+            for Int i in 0..body.successor_count(op) {
+                if (i > 0) { text.append(", "); }
+                text.append("label ");
+                label(text, body.successor(op, i));
+            }
+            text.append("\n");
+            continue;
+        }
         local(text, body.result(op));
-        if (ctx.prototype(kind) == ops.functions.call) {
+        if (kind == ops.functions.call) {
             guard func.symbol(ctx, body.attrs(op)[0]) is .some(callee) else { return false; }
             text.append(" = call ");
-            word(text);
+            value_type(text, ctx, body, body.result(op));
             text.append(" ");
             symbol(text, callee);
             text.append("(");
             for Int i in 0..body.input_count(op) {
                 if (i > 0) { text.append(", "); }
-                word(text);
+                value_type(text, ctx, body, body.input(op, i));
                 text.append(" ");
                 operand(text, ctx, body, ops, body.input(op, i));
             }
@@ -88,29 +201,31 @@ public Bool function(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, l
         if (kind == ops.add) { text.append(" = add "); }
         else if (kind == ops.sub) { text.append(" = sub "); }
         else if (kind == ops.mul) { text.append(" = mul "); }
+        else if (kind == ops.icmp) { compare(text, ctx, body, op); }
         else { return false; }
-        word(text);
+        value_type(text, ctx, body, body.input(op, 0));
         text.append(" ");
         operand(text, ctx, body, ops, body.input(op, 0));
         text.append(", ");
         operand(text, ctx, body, ops, body.input(op, 1));
         text.append("\n");
     }
-    text.append("}\n\n");
     return true;
 }
 
-public Void entry(std.StringBuilder&! text, ir.Symbol main_symbol) {
+public Void entry(std.StringBuilder&! text, ir.Symbol main_symbol, arith.IntegerType result) {
     text.append("define i32 @main() {\n  %result = call ");
-    word(text);
+    integer(text, result.width);
     text.append(" ");
     symbol(text, main_symbol);
     text.append("()\n");
-    if (Int$.size() == 4) {
+    if (result.width == 32) {
         text.append("  ret i32 %result\n");
     } else {
-        text.append("  %exit = trunc ");
-        word(text);
+        if (result.width > 32) { text.append("  %exit = trunc "); }
+        else if (result.signed) { text.append("  %exit = sext "); }
+        else { text.append("  %exit = zext "); }
+        integer(text, result.width);
         text.append(" %result to i32\n  ret i32 %exit\n");
     }
     text.append("}\n");

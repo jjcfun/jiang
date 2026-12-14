@@ -16,12 +16,17 @@ c=build/rebuild-0.7/dev/bin/jiangc
 for stage in ast lang core llvm; do
   "$c" "--dump-$stage" test/rebuild/run/calls.jiang
 done
-"$c" --emit-llvm test/rebuild/run/calls.jiang
+"$c" --emit-llvm test/rebuild/run/scalars.jiang
 ```
 
-`--dump-llvm` 输出方言操作，`--emit-llvm` 输出 LLVM 文本。独立入口目前处理单文件中的
-`Int` 函数、不可变绑定、字面量、加减乘、位置实参直接调用和返回。入口的宿主 ABI 转换
-由发射器负责。仅做 `--check` 时可检查无入口的库文件。
+`--dump-llvm` 输出方言操作，`--emit-llvm` 输出 LLVM 文本。独立入口目前处理单文件函数、
+不可变绑定、字面量、加减乘、比较、位置实参直接调用和返回。仅做 `--check` 时可检查无入口的库文件。
+
+- `Bool`、`Int`、`UInt` 和 8、16、32、64 位整数共用函数与运算的转换规则。字长整数与同宽
+  定长整数有各自的类型。字面量按上下文确定类型，已定型的值不做隐式提升。
+- 带值的 `if/else`、`&&` 和 `||` 使用 `core.cf` 分支，操作数按源码顺序求值。
+  短路时只进入所选分支。嵌套分支从实际出口传值，LLVM 发射器按前驱将块参数写成 `phi`。
+- 宿主入口把整数结果转成 32 位退出码，较窄的结果按符号性扩展，较宽的结果截断。
 
 ## 对照编译器
 

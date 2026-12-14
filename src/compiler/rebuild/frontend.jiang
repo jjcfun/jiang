@@ -71,40 +71,43 @@ public struct Frontend: Movable {
         return self.reject(id, "unsupported_syntax", "this syntax is not yet supported by the new compiler");
     }
 
-    Bool word_type(self, ast.AstId id) {
-        guard self.unit.get(id).data is .named_type(t) else { return false; }
-        return t.args.length == 0 && string.equal(self.spelling(t.path), "Int");
+    ir.Type? scalar_type(self, convert.Pipeline&! p, ast.AstId id) {
+        guard self.unit.get(id).data is .named_type(t) else { return null; }
+        if (t.args.length != 0) { return null; }
+        return p.scalar(self.spelling(t.path));
     }
 
     Bool declare(Self&! self, convert.Pipeline&! p, ast.AstId id) {
+        if self.unit.get(id).data is .doc_attribute(doc) && doc.target == .module { return true; }
         guard self.unit.get(id).data is .top_level_decl(item) else { return self.unsupported(id); }
         guard self.unit.get(item.body).data is .function_decl(f) else { return self.unsupported(item.body); }
         if (item.attributes.length != 0 || item.modifiers.extern_kind != .none || item.modifiers.unsafe_flag
             || f.generics != null || !f.effects.is_empty()) { return self.unsupported(id); }
         guard f.body is .some(block) else { return self.unsupported(id); }
-        if (!self.word_type(f.result_type)) {
-            if (string.equal(self.spelling(f.name), "main") && string.equal(self.spelling(f.result_type), "Bool")) {
+        guard self.scalar_type(p, f.result_type) is .some(result) else { return self.unsupported(f.result_type); }
+        if (string.equal(self.spelling(f.name), "main")) {
+            if (result == p.flag) {
                 return self.reject(f.result_type, "main_return_type_mismatch", "main must return an integer or Void");
             }
-            return self.unsupported(f.result_type);
-        }
-        if (string.equal(self.spelling(f.name), "main") && f.params.length != 0) {
-            return self.reject(f.name, "invalid_main_signature", "expected Int main()");
+            if (f.params.length != 0) {
+                return self.reject(f.name, "main_parameter_not_supported", "main does not accept parameters");
+            }
         }
         list.ArrayList<ir.Type> inputs! = list.ArrayList<ir.Type>(f.params.length);
         for Int i in 0..f.params.length {
             _ param = self.unit.child_at(f.params, i);
             guard self.unit.get(param).data is .param(data) else { return self.unsupported(param); }
-            if (!self.word_type(data.type_ref) || data.default_value != null
+            if (data.default_value != null
                 || data.mutable_binding || data.receiver_mode != null) { return self.unsupported(param); }
-            inputs.add(p.word);
+            guard self.scalar_type(p, data.type_ref) is .some(t) else { return self.unsupported(data.type_ref); }
+            inputs.add(t);
         }
         guard p.ctx.declare(null, self.spelling(f.name)) is .some(symbol) else {
             return self.reject(f.name, "duplicate_declaration", "duplicate function or unsupported overload");
         }
         assert(symbol.index == self.functions.len());
-        _ signature = func.signature(p.ctx$.mut_ref(), symbol, p.word, inputs.slice());
-        _ call = p.call(inputs.slice(), p.word);
+        _ signature = func.signature(p.ctx$.mut_ref(), symbol, result, inputs.slice());
+        _ call = p.call(inputs.slice(), result);
         self.functions.add(Declaration(syntax = f, block = block, signature = signature, call = call));
         return true;
     }
@@ -119,27 +122,127 @@ public struct Frontend: Movable {
         return true;
     }
 
-    ir.Value? expression(
+    /// 只查询操作数的已知类型。即使右侧有调用，也不改变从左到右的构图和求值顺序。
+    ir.Type? known_type(
+        self, convert.Pipeline& p, ir.Body& body, list.ArrayList<Binding>& locals, ast.AstId id
+    ) {
+        _ data = self.unit.get(id).data;
+        if data is .name_expr(_) {
+            for binding in locals.slice() {
+                if (string.equal(self.spelling(binding.name), self.spelling(id))) {
+                    return body.type_of(binding.value);
+                }
+            }
+        }
+        if data is .call(call) && p.ctx.lookup(null, self.spelling(call.callee)) is .some(symbol) {
+            return p.ctx.output(p.ctx.signature(self.functions.get(symbol.index).call), 0);
+        }
+        if data is .literal(literal) && literal.kind == .bool_lit { return p.flag; }
+        if data is .block(source) && source.tail_expr is .some(tail) {
+            return self.known_type(p, body, locals, tail);
+        }
+        if data is .if_expr(branch) {
+            if self.known_type(p, body, locals, branch.then_body) is .some(t) { return t; }
+            if branch.else_body is .some(other) { return self.known_type(p, body, locals, other); }
+        }
+        if data is .binary(binary) {
+            if (binary.op == .logic_and || binary.op == .logic_or || predicate(binary.op) != null) {
+                return p.flag;
+            }
+            if self.known_type(p, body, locals, binary.left) is .some(t) { return t; }
+            return self.known_type(p, body, locals, binary.right);
+        }
+        return null;
+    }
+
+    ir.Value? literal(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block,
-        list.ArrayList<Binding>& locals, ast.AstId id
+        ast.AstId id, ast.LiteralData literal, ir.Type? hint, Bool negative
+    ) {
+        ir.Type t! = p.word;
+        UInt64 bits! = 0;
+        if (literal.kind == .bool_lit && !negative) {
+            t = p.flag;
+            if (literal.bool_value) { bits = 1; }
+        } else if (literal.kind == .int_lit) {
+            if hint is .some(expected) && expected != p.flag { t = expected; }
+            _ type = arith.IntegerType.decode(p.ctx$.ref(), t)$.some();
+            guard word_literal(self.spelling(id), type, negative) is .some(value) else {
+                self.reject(id, "invalid_integer_literal", "invalid or out-of-range integer literal");
+                return null;
+            }
+            bits = value;
+        } else {
+            self.unsupported(id);
+            return null;
+        }
+        _ type = arith.IntegerType.decode(p.ctx$.ref(), t)$.some();
+        _ value = arith.IntegerConstant(bits = bits, signed = type.signed);
+        ir.Attribute[1] attrs = [value.attribute(p.ctx$.mut_ref(), p.numbers)];
+        ir.Value[0] empty = [];
+        _ name = p.constant(t);
+        _ op = body.append(p.ctx$.ref(), block, name, empty[..], self.location(id), attrs[..]);
+        return body.result(op);
+    }
+
+    /// 空的分支沿用条件值，实现逻辑短路。嵌套表达式结束后，从各自实际的出口跳转到合流块。
+    ir.Value? branch_value(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, list.ArrayList<Binding>& locals,
+        ast.AstId id, ast.AstId condition, ast.AstId? yes, ast.AstId? no, ir.Type? hint
+    ) {
+        _ flag = p.flag;
+        guard self.expression(p, body, block, locals, condition, flag) is .some(test) else { return null; }
+        if (body.type_of(test) != flag) {
+            self.reject(condition, "condition_type_mismatch", "expected a Bool condition");
+            return null;
+        }
+        _ loc = self.location(id);
+        _ region = body.parent_region(block$.get());
+        ir.Type[0] empty = [];
+        ir.Block lhs! = body.add_block(region, empty[..]);
+        ir.Block rhs! = body.add_block(region, empty[..]);
+        ir.Value[1] inputs = [test];
+        ir.Block[2] successors = [lhs, rhs];
+        body.append(p.ctx$.ref(), block$.get(), p.branches.cond_br, inputs[..], loc, successors[..]);
+
+        ir.Type? expected! = hint;
+        if (expected == null) { expected = self.known_type(p, body, locals, id); }
+        ir.Value a! = test;
+        ir.Value b! = test;
+        if yes is .some(node) {
+            guard self.expression(p, body, lhs$.mut_ref(), locals, node, expected) is .some(v) else { return null; }
+            a = v;
+        }
+        if no is .some(node) {
+            _ t = body.type_of(a);
+            guard self.expression(p, body, rhs$.mut_ref(), locals, node, t) is .some(v) else { return null; }
+            b = v;
+        }
+        if (body.type_of(a) != body.type_of(b)) {
+            self.reject(id, "branch_type_mismatch", "branches have incompatible result types");
+            return null;
+        }
+        ir.Type[1] result = [body.type_of(a)];
+        _ join = body.add_block(region, result[..]);
+        ir.Block[1] target = [join];
+        ir.Value[1] left = [a];
+        ir.Value[1] right = [b];
+        body.append(p.ctx$.ref(), lhs, p.branches.br, left[..], loc, target[..]);
+        body.append(p.ctx$.ref(), rhs, p.branches.br, right[..], loc, target[..]);
+        block$.set(join);
+        return body.argument(join, 0);
+    }
+
+    ir.Value? expression(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block,
+        list.ArrayList<Binding>& locals, ast.AstId id, ir.Type? hint
     ) {
         _ data = self.unit.get(id).data;
         _ loc = self.location(id);
-        if data is .literal(literal) {
-            if (literal.kind == .bool_lit || literal.kind == .float_lit) {
-                self.reject(id, "type_mismatch", "expected an Int expression");
-                return null;
-            }
-            if (literal.kind != .int_lit) { self.unsupported(id); return null; }
-            guard word_literal(self.spelling(id)) is .some(bits) else {
-                self.reject(id, "invalid_integer_literal", "invalid or out-of-range Int literal");
-                return null;
-            }
-            _ value = arith.IntegerConstant(bits = bits, signed = true);
-            ir.Attribute[1] attrs = [value.attribute(p.ctx$.mut_ref(), p.numbers)];
-            ir.Value[0] empty = [];
-            _ op = body.append(p.ctx$.ref(), block, p.math.constant, empty[..], loc, attrs[..]);
-            return body.result(op);
+        if data is .literal(literal) { return self.literal(p, body, block$.get(), id, literal, hint, false); }
+        if data is .unary(unary) && unary.op == .negate {
+            guard self.unit.get(unary.value).data is .literal(literal) else { self.unsupported(id); return null; }
+            return self.literal(p, body, block$.get(), unary.value, literal, hint, true);
         }
         if data is .name_expr(_) {
             for binding in locals.slice() {
@@ -148,17 +251,59 @@ public struct Frontend: Movable {
             self.reject(id, "unknown_name", "unknown local name");
             return null;
         }
+        if data is .block(source) {
+            if (source.is_comptime || !source.effects.is_empty() || source.statements.length != 0) {
+                self.unsupported(id);
+                return null;
+            }
+            guard source.tail_expr is .some(tail) else { self.unsupported(id); return null; }
+            return self.expression(p, body, block, locals, tail, hint);
+        }
+        if data is .if_expr(branch) {
+            if (branch.else_body == null) { self.unsupported(id); return null; }
+            return self.branch_value(p, body, block, locals, id, branch.condition,
+                branch.then_body, branch.else_body, hint);
+        }
         if data is .binary(binary) {
-            ir.OperationName name = switch binary.op {
+            _ flag = p.flag;
+            if (binary.op == .logic_and) {
+                return self.branch_value(p, body, block, locals, id, binary.left, binary.right, null, flag);
+            }
+            if (binary.op == .logic_or) {
+                return self.branch_value(p, body, block, locals, id, binary.left, null, binary.right, flag);
+            }
+            _ comparison = predicate(binary.op);
+            ir.Type? expected! = hint;
+            if (comparison != null || expected == null) {
+                expected = self.known_type(p, body, locals, binary.left);
+                if (expected == null) { expected = self.known_type(p, body, locals, binary.right); }
+            }
+            guard self.expression(p, body, block, locals, binary.left, expected) is .some(left)
+                else { return null; }
+            _ t = body.type_of(left);
+            guard self.expression(p, body, block, locals, binary.right, t) is .some(right)
+                else { return null; }
+            if (t != body.type_of(right)) {
+                self.reject(id, "binary_operand_type_mismatch", "binary operands have incompatible types");
+                return null;
+            }
+            ir.Value[2] inputs = [left, right];
+            if comparison is .some(test) {
+                if (t == p.flag && test != .eq && test != .ne) { self.unsupported(id); return null; }
+                ir.Attribute[1] attrs = [arith.predicate(p.ctx$.mut_ref(), p.numbers, test)];
+                _ compare = p.compare(t);
+                _ op = body.append(p.ctx$.ref(), block$.get(), compare, inputs[..], loc, attrs[..]);
+                return body.result(op);
+            }
+            if (t == p.flag) { self.unsupported(id); return null; }
+            ir.OperationName proto = switch binary.op {
                 .add => p.binary.add,
                 .sub => p.binary.sub,
                 .mul => p.binary.mul,
                 else => { self.unsupported(id); return null; },
             };
-            guard self.expression(p, body, block, locals, binary.left) is .some(left) else { return null; }
-            guard self.expression(p, body, block, locals, binary.right) is .some(right) else { return null; }
-            ir.Value[2] inputs = [left, right];
-            _ op = body.append(p.ctx$.ref(), block, name, inputs[..], loc);
+            _ name = p.arithmetic(proto, t);
+            _ op = body.append(p.ctx$.ref(), block$.get(), name, inputs[..], loc);
             return body.result(op);
         }
         guard data is .call(call) else { self.unsupported(id); return null; }
@@ -186,11 +331,16 @@ public struct Frontend: Movable {
             _ arg = self.unit.child_at(call.args, i);
             guard self.unit.get(arg).data is .call_arg(actual) else { self.unsupported(arg); return null; }
             if (actual.label != null || actual.trailing) { self.unsupported(arg); return null; }
-            guard self.expression(p, body, block, locals, actual.value) is .some(value) else { return null; }
+            _ param = p.ctx.input(p.ctx.signature(f.call), i);
+            guard self.expression(p, body, block, locals, actual.value, param) is .some(value) else { return null; }
+            if (body.type_of(value) != param) {
+                self.reject(actual.value, "call_arg_type_mismatch", "call argument type does not match parameter type");
+                return null;
+            }
             args.add(value);
         }
         ir.Attribute[1] attrs = [f.signature];
-        _ op = body.append(p.ctx$.ref(), block, f.call, args.slice(), loc, attrs[..]);
+        _ op = body.append(p.ctx$.ref(), block$.get(), f.call, args.slice(), loc, attrs[..]);
         return body.result(op);
     }
 
@@ -199,9 +349,10 @@ public struct Frontend: Movable {
         if (source.is_comptime || !source.effects.is_empty()) { return self.unsupported(f.block); }
         _ params = f.syntax.params;
         list.ArrayList<ir.Type> inputs! = list.ArrayList<ir.Type>(params.length);
-        for Int i in 0..params.length { inputs.add(p.word); }
+        _ signature = p.ctx.signature(f.call);
+        for Int i in 0..params.length { inputs.add(p.ctx.input(signature, i)); }
         ir.Region region = body.region(body.root(), 0);
-        ir.Block block = body.add_block(region, inputs.slice());
+        ir.Block block! = body.add_block(region, inputs.slice());
         list.ArrayList<Binding> locals! = list.ArrayList<Binding>();
         for Int i in 0..params.length {
             _ id = self.unit.child_at(params, i);
@@ -215,10 +366,17 @@ public struct Frontend: Movable {
             _ stmt = self.unit.get(id).data;
             if stmt is .let_stmt(local) {
                 if (local.mutable_binding || local.is_const) { return self.unsupported(id); }
-                if local.type_ref is .some(t) && !self.word_type(t) { return self.unsupported(t); }
+                ir.Type? expected! = null;
+                if local.type_ref is .some(t) {
+                    expected = self.scalar_type(p, t);
+                    if (expected == null) { return self.unsupported(t); }
+                }
                 guard local.initializer is .some(rhs) else { return self.unsupported(id); }
-                guard self.expression(p, body, block, locals$.ref(), rhs) is .some(init_value)
+                guard self.expression(p, body, block$.mut_ref(), locals$.ref(), rhs, expected) is .some(init_value)
                     else { return false; }
+                if (expected != null && body.type_of(init_value) != expected) {
+                    return self.reject(rhs, "initializer_type_mismatch", "initializer does not match binding type");
+                }
                 if (!self.bind(locals$.mut_ref(), local.name, init_value)) { return false; }
                 continue;
             }
@@ -229,13 +387,16 @@ public struct Frontend: Movable {
             result = control.value;
             terminator = id;
         }
-        guard result is .some(expr) else { return self.reject(terminator, "missing_return", "expected Int result"); }
-        if self.unit.get(expr).data is .literal(literal) && literal.kind != .int_lit {
+        guard result is .some(expr) else { return self.reject(terminator, "missing_return", "expected result"); }
+        _ result_type = p.ctx.output(signature, 0);
+        guard self.expression(p, body, block$.mut_ref(), locals$.ref(), expr, result_type) is .some(value)
+            else { return false; }
+        if (body.type_of(value) != result_type) {
             return self.reject(expr, "return_type_mismatch", "return value type does not match function result type");
         }
-        guard self.expression(p, body, block, locals$.ref(), expr) is .some(value) else { return false; }
         ir.Value[1] values = [value];
-        body.append(p.ctx$.ref(), block, p.source.ret, values[..], self.location(terminator));
+        _ ret = p.ret(result_type);
+        body.append(p.ctx$.ref(), block, ret, values[..], self.location(terminator));
         return true;
     }
 
@@ -292,15 +453,20 @@ public struct Frontend: Movable {
             guard p.ctx.lookup(null, "main") is .some(main_symbol) else {
                 return self.reject(id, "missing_main", "expected Int main()");
             }
-            emit.entry(text, main_symbol);
+            _ entry = self.functions.get(main_symbol.index);
+            _ result = p.ctx.output(p.ctx.signature(entry.call), 0);
+            emit.entry(text, main_symbol, arith.IntegerType.decode(p.ctx$.ref(), result)$.some());
         }
         return true;
     }
 }
 
-/// 在乘加之前检查目标 Int 上限，避免构建编译器时的整数溢出行为影响诊断。
-UInt64? word_literal(UInt8[]& bytes) {
-    UInt64 limit = if Int$.size() == 4 { UInt64(2147483647) } else { UInt64(9223372036854775807) };
+/// 位宽来自已解析的类型，字面量解析期间不执行可能溢出的乘法。
+UInt64? word_literal(UInt8[]& bytes, arith.IntegerType type, Bool negative) {
+    UInt64 high = UInt64(1) << UInt64(type.width - 1);
+    UInt64 limit = if type.signed { high - 1 } else { high | (high - 1) };
+    if (negative && !type.signed) { return null; }
+    UInt64 bound = if negative { high } else { limit };
     UInt64 value! = 0;
     UInt64 base! = 10;
     Int start! = 0;
@@ -318,10 +484,23 @@ UInt64? word_literal(UInt8[]& bytes) {
         if (ch >= UInt8(97) && ch <= UInt8(102)) { digit = Int(ch) - 87; }
         else if (ch >= UInt8(65) && ch <= UInt8(70)) { digit = Int(ch) - 55; }
         else if (digit < 0 || digit > 9) { return null; }
-        if (UInt64(digit) >= base || value > (limit - UInt64(digit)) / base) { return null; }
+        if (UInt64(digit) >= base || UInt64(digit) > bound || value > (bound - UInt64(digit)) / base) { return null; }
         value = value * base + UInt64(digit);
         found = true;
     }
     if (!found) { return null; }
+    if (negative && value != 0) { return high + (high - value); }
     return value;
+}
+
+arith.Predicate? predicate(ast.BinaryOp op) {
+    return switch op {
+        .equal => arith.Predicate.eq,
+        .not_equal => arith.Predicate.ne,
+        .less => arith.Predicate.lt,
+        .less_equal => arith.Predicate.le,
+        .greater => arith.Predicate.gt,
+        .greater_equal => arith.Predicate.ge,
+        else => { return null; },
+    };
 }

@@ -11,8 +11,9 @@ if [ "$(uname -s)" = Darwin ]; then jiang_ensure_build_helper; fi
 export JIANGC="$BUILD_DIR/bin/jiangc"
 export TEST_WORK_ROOT="$BUILD_DIR/tests"
 TEST_ROOT=test/rebuild bash script/test.sh
-TEST_ROOT=test/lang TEST_FILTER='/(function/fail/callee_not_function|type/fail/main_return_type_mismatch)[.]jiang$' \
-  bash script/test.sh
+cases='function/fail/callee_not_function|type/fail/main_(return_type_mismatch|parameter_not_supported)'
+cases="$cases|runtime/run/main_(uint8_)?return_code|token/fail/missing_block_right_brace"
+TEST_ROOT=test/lang TEST_FILTER="/($cases)[.]jiang$" bash script/test.sh
 
 work="$(mktemp -d "$BUILD_DIR/stages.XXXXXXXX")"
 src=test/rebuild/run/calls.jiang
@@ -29,6 +30,18 @@ if grep -q 'jiang.lang[.]' "$work/core.txt" "$work/llvm.txt"; then
   echo "unexpected source operation after conversion" >&2
   exit 1
 fi
+
+src=test/rebuild/run/scalars.jiang
+"$JIANGC" --dump-core -o "$work/cfg.txt" "$src"
+"$JIANGC" --dump-llvm -o "$work/branches.txt" "$src"
+"$JIANGC" --emit-llvm -o "$work/scalars.ll" "$src"
+grep -q 'core.cf.cond_br(' "$work/cfg.txt"
+grep -q 'llvm.cond_br(' "$work/branches.txt"
+grep -q 'icmp ult i64' "$work/scalars.ll"
+grep -q 'icmp slt i8' "$work/scalars.ll"
+grep -q 'phi i1 ' "$work/scalars.ll"
+grep -q 'phi i8 ' "$work/scalars.ll"
+grep -q 'zext i8 ' "$work/scalars.ll"
 
 for n in 42 7; do
   printf 'Int main() { return %s; }\n' "$n" > "$work/input.jiang"
