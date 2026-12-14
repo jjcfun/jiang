@@ -15,7 +15,7 @@ alias body = import "./body.jiang";
 alias arithmetic = import "./arithmetic.jiang";
 alias builder = import "./builder.jiang";
 alias expression = import "./expression.jiang";
-alias dispatch = import "./dispatch.jiang";
+alias signatures = import "../../analysis/signature.jiang";
 alias constant = import "./constant.jiang";
 alias pattern = import "./pattern.jiang";
 alias support = import "./support.jiang";
@@ -27,13 +27,17 @@ public extend body.BodyLowerer {
     public Bool lower_integer_function(Self&! self, sem.NodeId root) {
         if (self.expression_only || self.model_local_offset != 0 || self.current_effects.has_async
             || self.current_effects.domain != null) { return false; }
-        qid.TypeId element = self.locals.get(self.return_local().to_index()).type_id;
+        qid.TypeId result = self.locals.get(self.return_local().to_index()).type_id;
+        Bool predicate = result == self.lowerer.store.types.bool_type();
+        // 比较结果是一位布尔值，操作数的位宽和符号性来自形参。
+        if (predicate && self.locals.len() < 2) { return false; }
+        qid.TypeId element = if predicate { self.locals.get(1).type_id } else { result };
         guard self.lowerer.store.types.get(element).data is .int_type(t) else { return false; }
         guard self.lowerer.model.def_ref(self.def_id).decl.function_signature is .some(signature)
             else { return false; }
         if (signature.has_receiver || self.lowerer.model.def_generic_param_count(self.def_id) != 0) { return false; }
         Int params = signature.params.length;
-        if (!self.integer_locals(params, element)) { return false; }
+        if ((predicate && params == 0) || !self.integer_locals(params, element)) { return false; }
         if (self.lowerer.store.defs.get(self.def_id).kind != .function_def
             || self.lowerer.model.def_ref(self.def_id).decl.is_lambda_function) { return false; }
         Int bits = if t.bits == 0 { self.layouts.target().pointer_size * 8 } else { t.bits };
@@ -41,7 +45,7 @@ public extend body.BodyLowerer {
         std.String symbol = self.integer_symbol(self.def_id);
         ir.Location loc = self.ir_location(root);
         arithmetic.IntegerExpression expr! = self.lowerer.integer_rules.mut_ref_at(index).function_body(
-            self.def_id, symbol.bytes(), params, loc);
+            self.def_id, symbol.bytes(), params, loc, predicate);
         expr.rules_index = index;
         // 构造阶段只读宿主语义，独占方言注册表。恢复注册表后才进入可重入的 JIL 发射。
         list.ArrayList<arithmetic.IntegerLowering> cache! = self.lowerer.integer_rules.take();
@@ -82,27 +86,21 @@ public extend body.BodyLowerer {
     }
 
     /// 仅接管已经选定的普通同步调用。参数顺序和类型均须与已检查的具体签名一致。
-    qid.DefId? integer_target(self, sem.NodeId node, sem.Call call, qid.TypeId element) {
+    signatures.Selection? integer_target(self, sem.NodeId node, sem.Call call, qid.TypeId element) {
         if (call.type_args.length != 0 || self.lowerer.typeck.expr_lowering(node) != null) { return null; }
-        guard call.target is .some(resolved) else { return null; }
-        qid.DefId target = self.direct_call_target(node, resolved.def_id);
-        if (self.lowerer.store.defs.get(target).kind != .function_def) { return null; }
-        guard self.lowerer.model.def(target) is .some(model) else { return null; }
+        guard signatures.Selection.checked(self.lowerer.store, node) is .some(choice) else { return null; }
+        if (choice.result != element) { return null; }
+        guard self.lowerer.model.def(choice.target) is .some(model) else { return null; }
         if (model.decl.is_external || model.generic_params.len() != 0) { return null; }
         guard model.decl.function_signature is .some(signature) else { return null; }
         if (signature.has_receiver || signature.exclusive_symbols.length != 0) { return null; }
-        guard self.lowerer.typeck.def_type(target) is .some(function_type) else { return null; }
-        guard self.lowerer.store.types.function_type_head(function_type) is .some(head) else { return null; }
+        _ head = self.lowerer.store.types.function_type_head(choice.function_type)$.some();
         if (head.result != element || head.effects.has_async || head.effects.domain != null
             || head.param_count != call.args.length) { return null; }
-        Bool ordered = self.lowerer.typeck.ordered_call_args(node) != null;
-        if (ordered && self.lowerer.typeck.ordered_call_arg_count(node) != head.param_count) { return null; }
         for Int i in 0..head.param_count {
-            if (call.args[i].label != null || call.args[i].trailing) { return null; }
-            if (ordered && self.lowerer.typeck.ordered_call_arg_at(node, i) != call.args[i].value) { return null; }
-            if (self.lowerer.store.types.function_type_param_at(function_type, i) != element) { return null; }
+            if (self.lowerer.store.types.function_type_param_at(choice.function_type, i) != element) { return null; }
         }
-        return target;
+        return choice;
     }
 
     ir.Value? integer_call(
@@ -111,7 +109,9 @@ public extend body.BodyLowerer {
     ) {
         guard self.lowerer.model.node(call.callee).data is .name_ref(reference) else { return null; }
         if (!(reference is .def_ref(_))) { return null; }
-        guard self.integer_target(node, call, element) is .some(target) else { return null; }
+        guard self.integer_target(node, call, element) is .some(choice) else { return null; }
+        _ ordered = choice.arguments(self.lowerer.store);
+        if (ordered is .some(binding) && binding.values.length != call.args.length) { return null; }
         ast.AstRange? arguments! = null;
         if unit is .some(tree) {
             guard tree.get(id$.some()).data is .call(source) else { return null; }
@@ -122,19 +122,28 @@ public extend body.BodyLowerer {
         }
         list.ArrayList<ir.Value> args! = list.ArrayList<ir.Value>(call.args.length);
         for Int i in 0..call.args.length {
+            // 与普通调用一样按形参顺序求值，但语法树中的标签和值仍按源码位置读取。
+            Int index! = i;
+            if ordered is .some(binding) {
+                guard binding.source_index(call, i) is .some(slot) else { return null; }
+                index = slot;
+            }
+            sem.CallArg actual = call.args[index];
+            if (actual.trailing || (ordered == null && actual.label != null)) { return null; }
             ast.AstId? value! = null;
             if unit is .some(tree) {
-                ast.AstId arg_id = tree.child_at(arguments$.some(), i);
+                ast.AstId arg_id = tree.child_at(arguments$.some(), index);
                 guard tree.get(arg_id).data is .call_arg(arg) else { return null; }
+                if (!argument_matches(tree, arg, actual)) { return null; }
                 value = arg.value;
             }
-            guard self.integer_expr(unit, value, call.args[i].value, rules, expr, element) is .some(input)
+            guard self.integer_expr(unit, value, actual.value, rules, expr, element) is .some(input)
                 else { return null; }
             args.add(input);
         }
-        std.String name = self.integer_symbol(target);
+        std.String name = self.integer_symbol(choice.target);
         ir.Location loc = self.ir_location(node);
-        return rules.append_call(expr, target, name.bytes(), args.slice(), loc);
+        return rules.append_call(expr, choice.target, name.bytes(), args.slice(), loc);
     }
 
     ir.Value? integer_binding(
@@ -313,8 +322,14 @@ public extend body.BodyLowerer {
         self, ast.AstUnit&? unit, ast.AstId? id, sem.NodeId node, sem.NodeId origin,
         arithmetic.IntegerLowering&! rules, arithmetic.IntegerExpression&! expr, qid.TypeId element
     ) {
-        guard self.integer_result(unit, id, node, rules, expr, element) is .some(value) else { return false; }
-        rules.append_unary(expr, rules.function_ops.ret, value, self.ir_location(origin));
+        ir.Value? result = if expr.ret == rules.function_ops.ret {
+            self.integer_result(unit, id, node, rules, expr, element)
+        } else {
+            self.integer_comparison(unit, id, node, rules, expr, element)
+        };
+        guard result is .some(value) else { return false; }
+        ir.OperationName ret = expr.ret;
+        rules.append_unary(expr, ret, value, self.ir_location(origin));
         return true;
     }
 
@@ -336,26 +351,46 @@ public extend body.BodyLowerer {
         arithmetic.IntegerLowering&! rules, arithmetic.IntegerExpression&! expr, qid.TypeId element,
         ir.Block yes, ir.Block no, ir.Location loc
     ) {
-        if (self.lowerer.typeck.expr_lowering(node) != null
-            || self.type_for_node(node) != self.lowerer.store.types.bool_type()) { return false; }
-        guard self.lowerer.model.node(node).data is .binary(test) else { return false; }
-        ast.AstId? left! = null;
-        ast.AstId? right! = null;
-        if unit is .some(tree) {
-            guard tree.get(source$.some()).data is .binary(binary) else { return false; }
-            if ((binary.op == .logic_and) != (test.op == .logic_and)) { return false; }
-            left = binary.left;
-            right = binary.right;
-        }
-        if (test.op == .logic_and) {
+        if (self.lowerer.model.node(node).data is .binary(test) && test.op == .logic_and) {
+            if (self.lowerer.typeck.expr_lowering(node) != null
+                || self.type_for_node(node) != self.lowerer.store.types.bool_type()) { return false; }
+            ast.AstId? left! = null;
+            ast.AstId? right! = null;
+            if unit is .some(tree) {
+                guard tree.get(source$.some()).data is .binary(binary) else { return false; }
+                if (binary.op != .logic_and) { return false; }
+                left = binary.left;
+                right = binary.right;
+            }
             ir.Block next = rules.add_join(expr, false);
             if (!self.integer_tests(unit, left, test.left, rules, expr, element, next, no, loc)) { return false; }
             expr.block = next;
             return self.integer_tests(unit, right, test.right, rules, expr, element, yes, no, loc);
         }
-        guard self.integer_expr(unit, left, test.left, rules, expr, element) is .some(lhs) else { return false; }
-        guard self.integer_expr(unit, right, test.right, rules, expr, element) is .some(rhs) else { return false; }
-        return rules.append_test(expr, test.op, lhs, rhs, self.ir_location(node), loc, yes, no);
+        guard self.integer_comparison(unit, source, node, rules, expr, element) is .some(flag) else { return false; }
+        rules.branch(expr, flag, loc, yes, no);
+        return true;
+    }
+
+    /// 分支与布尔返回共用比较树，只有已检查的内建整数比较能生成一位结果。
+    ir.Value? integer_comparison(
+        self, ast.AstUnit&? unit, ast.AstId? source, sem.NodeId node,
+        arithmetic.IntegerLowering&! rules, arithmetic.IntegerExpression&! expr, qid.TypeId element
+    ) {
+        if (self.lowerer.typeck.expr_lowering(node) != null
+            || self.type_for_node(node) != self.lowerer.store.types.bool_type()) { return null; }
+        guard self.lowerer.model.node(node).data is .binary(test) else { return null; }
+        ast.AstId? left! = null;
+        ast.AstId? right! = null;
+        if unit is .some(tree) {
+            guard tree.get(source$.some()).data is .binary(binary) else { return null; }
+            if (binary.op == .logic_and || binary.op == .logic_or) { return null; }
+            left = binary.left;
+            right = binary.right;
+        }
+        guard self.integer_expr(unit, left, test.left, rules, expr, element) is .some(lhs) else { return null; }
+        guard self.integer_expr(unit, right, test.right, rules, expr, element) is .some(rhs) else { return null; }
+        return rules.compare(expr, test.op, lhs, rhs, self.ir_location(node));
     }
 
     /// 整数循环不捕获隐式绑定。写入沿用原来的位置，回边重新计算整个条件。
@@ -701,7 +736,7 @@ public extend body.BodyLowerer {
                 }
                 continue;
             }
-            if (name != ops.bind && name != slots.local && name != slots.store && name != ops.ret) { continue; }
+            if (name != ops.bind && name != slots.local && name != slots.store && name != expr.ret) { continue; }
             ir.Location loc = expr.body.location(op);
             token.Span span = token.Span(loc.start, loc.length);
             jil.LocalId destination! = self.return_local();
@@ -719,7 +754,7 @@ public extend body.BodyLowerer {
                 Int position = if name == slots.store { 1 } else { 0 };
                 self.emit_integer(expr, expr.body.input(op, position), element, self.place_for_local(destination));
             }
-            if (name == ops.ret) {
+            if (name == expr.ret) {
                 self.push_active_storage_dead_from(0, span);
                 self.finish_return(false, span);
                 return null;
@@ -735,6 +770,7 @@ public extend body.BodyLowerer {
             ir.OperationName name = expr.body.name(op);
             if (name == self.lowerer.integer_rules.ref_at(index).branches.cond_br) {
                 self.lowerer.program.ir_integer_branches += 1;
+            } else if (self.lowerer.integer_rules.ref_at(index).is_compare(name)) {
                 self.lowerer.program.ir_integer_comparisons += 1;
             } else if (name == self.lowerer.integer_rules.ref_at(index).slots.local) {
                 self.lowerer.program.ir_integer_locals += 1;
@@ -754,6 +790,13 @@ public extend body.BodyLowerer {
         self.emit_integer_path(expr, expr.entry(), element);
         self.restore_active_locals(depth);
     }
+}
+
+Bool argument_matches(ast.AstUnit& tree, ast.CallArgData arg, sem.CallArg actual) {
+    if (arg.trailing != actual.trailing) { return false; }
+    guard arg.label is .some(id) else { return actual.label == null; }
+    guard tree.get(id).data is .name(name) else { return false; }
+    return actual.label != null && name.symbol_id == actual.label;
 }
 
 Bool assignment_matches(ast.AssignOp syntax_op, sem.AssignOp op) {
