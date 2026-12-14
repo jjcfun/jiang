@@ -602,7 +602,10 @@ IR 框架提供会话内的方言登记与函数体构造。
 实例化后静态绑定实现符号。约束内的同名方法与普通成员共用重载决议。
 [泛型需求](../../test/rebuild/run/require_dispatch.jiang)按形参位置比较签名、约束和返回借用来源。
 派发先选择接收者的实现，再将方法的类型和常量实参绑定到实现声明，复用普通方法实例。
-Trait 自身的泛型参数、关联项、扩展实现和动态派发仍待接入。
+[Hasher 和 Hashable](../../src/compiler/core/traits.jiang)作为公开 Trait 参与名称查找，局部同名声明优先。
+[基础类型的扩展](../../src/compiler/core/primitives.jiang)按 IR 类型提供成员，复用普通泛型方法的签名与派发。
+[整数哈希](../../test/rebuild/run/hash_dispatch.jiang)只请求实际调用的默认重载。
+当前只接入核心库中这组基础类型扩展。用户扩展、Trait 自身的泛型参数、关联项和动态派发仍待接入。
 
 [函数与方法重载](../../src/compiler/dialect/jiang/sema/overload.jiang)共享名称，每个候选保留独立的签名和可见性。
 调用先检查标签、默认参数和约束，再按实参类型匹配。返回类型和返回借用契约不参与选择。

@@ -14,4 +14,11 @@ fi
 mkdir -p "$BUILD_DIR/bin"
 "$BOOTSTRAP_BIN" --mode "${COMPILER_BUILD_MODE:-release}" --artifact-cache-dir "$BUILD_DIR/seed-cache" \
   --linker "$LLVM_CLANG" -o "$BUILD_DIR/bin/jiangc" src/compiler/rebuild.jiang
+# 编译器从安装目录读取核心声明，构建产物移到源码树外后仍可独立使用。
+mkdir -p "$BUILD_DIR/src/compiler/core"
+for resource in src/compiler/core.jiang src/compiler/core/{traits,primitives}.jiang; do
+  if [[ ! "$resource" -ef "$BUILD_DIR/$resource" ]]; then
+    cp "$resource" "$BUILD_DIR/$resource"
+  fi
+done
 printf 'OK %s\n' "$BUILD_DIR/bin/jiangc"

@@ -36,6 +36,7 @@ cases="$cases|generic/check/(negative_trait_bound|trait_static_without_keyword|w
 cases="$cases|generic/fail/(generic_param_inline_bound_unsatisfied|missing_trait_method_impl|trait_parent_cycle)"
 cases="$cases|generic/run/trait_(default_method|default_method_generic_bound|overloaded_default_method)"
 cases="$cases|generic/run/(generic_trait_method_static_dispatch|generic_hasher_method)"
+cases="$cases|generic/check/builtin_hashable_where_bound|generic/run/generic_trait_default_dispatch"
 cases="$cases|lifetime/check/(implicit_trait_lifetime_contract|trait_self_lifetime_contract)"
 cases="$cases|lifetime/fail/trait_method_lifetime_contract_mismatch"
 cases="$cases|generic/run/(conditional_owner_method_constraint|generic_aggregate_equality|optional_payload_equality)"
@@ -1203,6 +1204,20 @@ test "$(grep -c '^core.func.func(.*@Left::@span::@instance' "$work/require.core"
 test "$(grep -c 'core.func.call(.*@Left::@span::@instance' "$work/require.core")" -eq 2
 test "$(grep -c 'core.func.call(.*@Right::@span::@instance' "$work/require.core")" -eq 1
 if grep -Eq '@read::@K|[.]bound[.]|jiang.sema.param' "$work/require.core"; then exit 1; fi
+
+# 编译器在源码目录外也能按需加载核心源码。整数派发不应带入浮点转换和抽象需求。
+src=test/rebuild/run/hash_dispatch.jiang
+"$JIANGC" --function feed --dump-sema -o "$work/hash.sema" "$src"
+grep -q 'jiang.sema.call(.*@feed::@T::@hash[.]bound' "$work/hash.sema"
+cp "$src" "$work/hash.jiang"
+compiler="$(cd "$(dirname "$JIANGC")" && pwd)/jiangc"
+(cd "$work" && "$compiler" --dump-core -o hash.core hash.jiang)
+for scalar in Int UInt16 Bool; do
+    test "$(grep -c "^core.func.func(.*@$scalar::@hash::@instance" "$work/hash.core")" -eq 1
+done
+if grep -Eq '@to_bits|[.]bound[.]|jiang.sema.param' "$work/hash.core"; then exit 1; fi
+"$JIANGC" --dump-core -o "$work/shadow.core" test/rebuild/run/hash_shadow.jiang
+if grep -Eq '@to_bits|@hash::|@write' "$work/shadow.core"; then exit 1; fi
 
 # 落选模板不生成实例。隐式与显式绑定共享同一个二元重载实例。
 src=test/rebuild/run/overload_demand.jiang
