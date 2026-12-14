@@ -1581,6 +1581,17 @@ grep -Fq '@leaf::@N' "$work/leaf.sema"
 test "$(grep -c '^core.func.func(.*@leaf::@instance' "$work/leaf.core")" -eq 3
 test "$(grep -c '^core.func.func(' "$work/leaf.core")" -eq 10
 if grep -Eq 'jiang.sema.(const_read|const_param)' "$work/leaf.core"; then exit 1; fi
+
+# 相等的结构体按值复用实例。转发模板与叶函数各保留两个不同实参。
+src=test/rebuild/run/const_product_identity.jiang
+"$JIANGC" --function sum --dump-sema -o "$work/product.sema" "$src"
+grep -Fq 'jiang.sema.const_read()' "$work/product.sema"
+grep -Fq '@sum::@P' "$work/product.sema"
+"$JIANGC" --dump-core -o "$work/product.core" "$src"
+test "$(grep -c '^core.func.func(.*@relay::@instance' "$work/product.core")" -eq 2
+test "$(grep -c '^core.func.func(.*@sum::@instance' "$work/product.core")" -eq 2
+if grep -Eq 'jiang.sema.(const_read|const_param|product)' "$work/product.core"; then exit 1; fi
+
 src=test/lang/generic/run/const_generic_array_param_identity.jiang
 "$JIANGC" --function first --dump-sema -o "$work/array_param.sema" "$src"
 grep -Fq '!jiang.sema.array<' "$work/array_param.sema"
