@@ -61,6 +61,31 @@ cases="$cases|lifetime/check/(explicit_slice_return_call|return_slice_through_lo
 cases="$cases|lifetime/fail/(return_multiple_slice_sources_need_life|explicit_slice_life_restricts_return_sources)"
 cases="$cases|lifetime/fail/(local_slice_escape|shared_slice_parent_write|local_slice_from_local_array_escape)"
 cases="$cases|lifetime/fail/borrowed_slice_after_owner_scope"
+cases="$cases|constant/run/local_const_block|constant/fail/global_const_(mutable_reference|reference_local_escape)"
+cases="$cases|lifetime/check/(field_)?borrow_source_write_then_use|lifetime/check/borrow_source_write_without_use"
+cases="$cases|lifetime/check/(canonical_function_life_contract|explicit_multiple_sources_(body|through_local))"
+cases="$cases|lifetime/check/(implicit_reference_receiver_priority|return_parameter_reference)"
+cases="$cases|lifetime/check/return_(single_source_inferred|through_local_reference)"
+cases="$cases|lifetime/check/self_(and_param_sources_explicit|lifetime_return_field_reference)"
+cases="$cases|lifetime/fail/(canonical_function_life_source_mismatch|copied_shared_reference_parent_write)"
+cases="$cases|lifetime/fail/(direct_call_local_receiver_escape|explicit_empty_lifetime_contract_return)"
+cases="$cases|lifetime/fail/(explicit_life_restricts_return_sources|lifetime_meet_local_escape)"
+cases="$cases|lifetime/fail/(reborrow_(parameter|parent)_write|return_borrow_of_value_param_slot)"
+cases="$cases|lifetime/fail/return_((first|second)_param_requires_life|local_borrow_after_source_write)"
+cases="$cases|lifetime/fail/return_multiple_sources(_through_local)?_need_life|lifetime/fail/self_and_param_sources_need_life"
+cases="$cases|ownership/check/(borrow_reference_basic|move_after_last_ref_use|mutable_reference_parameter)"
+cases="$cases|ownership/check/mutable_receiver_(after_call_destination_reborrow|and_parameter_after_last_ref_use)"
+cases="$cases|ownership/check/mutable_reference_(after_last_use|call_reborrow|call_result_field_write)"
+cases="$cases|ownership/check/mutable_reference_(parameter_after_last_ref_use|requirement_declared)"
+cases="$cases|ownership/check/self_mutable_receiver_after_(last_ref|shared_last)_use"
+cases="$cases|ownership/fail/(borrow_return_local_escape|immutable_reference_call_result_field_write)"
+cases="$cases|ownership/fail/(default_nominal_requires_move|init_(exclusive_alias|live_field_borrow|shared_parameter))"
+cases="$cases|ownership/fail/(move_before_ref_last_use|self_mutable_receiver_live_ref)"
+cases="$cases|ownership/fail/mutable_receiver_(and_parameter_(arg|self)_live_ref|conflicts_with_live_shared)"
+cases="$cases|ownership/fail/mutable_receiver_(loop_)?live_borrow"
+cases="$cases|ownership/fail/mutable_reference_(argument_live_ref|binding_use_after_move|blocks_source_access)"
+cases="$cases|ownership/fail/mutable_reference_(conflicts_with_live_shared|duplicate_call_argument)"
+cases="$cases|ownership/fail/mutable_reference_(parameter_live_ref|requirement_not_declared)"
 cases="$cases|control_flow/check/for_in_mutable_binding|control_flow/fail/for_in_many_pointer_not_iterable"
 cases="$cases|aggregate/check/tuple_literal|aggregate/fail/single_element_tuple_expr"
 cases="$cases|constant/fail/(global|local)_const_destructure"
@@ -284,23 +309,35 @@ grep -Fq '[i8 11, i8 20, i8 255, i8 11]' "$work/extent-payload.ll"
 grep -Fq '[1 x i8] [i8 7]' "$work/extent-payload.ll"
 
 # 数组按元素类型与长度标识。按值数组通过临时位置进行动态投影，越界进入陷阱块。
+loan=test/rebuild/run/loan_move.jiang
+for stage in lang core llvm; do
+  "$JIANGC" --function transfer "--dump-$stage" -o "$work/loan.$stage" "$loan"
+done
+grep -Fq 'jiang.ownership.move_ref(' "$work/loan.lang"
+grep -Fq 'jiang.ownership.deref(' "$work/loan.lang"
+grep -Fq 'core.mem.alias(' "$work/loan.core"
+grep -Fq 'llvm.alias(' "$work/loan.llvm"
+"$JIANGC" --emit-llvm -o "$work/loan.ll" "$loan"
+grep -Fq 'store i64 42, ptr' "$work/loan.ll"
+grep -Fq 'load i64, ptr' "$work/loan.ll"
+
 view=test/rebuild/run/view_values.jiang
 for stage in lang core llvm; do
-  "$JIANGC" --function change "--dump-$stage" -o "$work/view.$stage" "$view"
+  "$JIANGC" --function change "--dump-$stage" -o "$work/slice.$stage" "$view"
 done
 for op in borrow_slice subslice slice_index slice_length; do
-  grep -Fq "jiang.ownership.$op(" "$work/view.lang"
-  grep -Fq "core.mem.$op(" "$work/view.core"
-  grep -Fq "llvm.$op(" "$work/view.llvm"
+  grep -Fq "jiang.ownership.$op(" "$work/slice.lang"
+  grep -Fq "core.mem.$op(" "$work/slice.core"
+  grep -Fq "llvm.$op(" "$work/slice.llvm"
 done
-"$JIANGC" --function main --dump-lang -o "$work/view.alias" test/lang/lifetime/run/shared_slice_last_use.jiang
-"$JIANGC" --function take --dump-lang -o "$work/view.move" test/rebuild/run/view_transfer.jiang
-grep -Fq 'jiang.ownership.move_slice(' "$work/view.move"
-grep -Fq 'jiang.ownership.reborrow_slice(' "$work/view.alias"
-"$JIANGC" --emit-llvm -o "$work/view.ll" "$view"
-grep -Fq 'extractvalue { ptr, i64 }' "$work/view.ll"
-grep -Fq 'getelementptr i64' "$work/view.ll"
-grep -Fq 'icmp ule i64' "$work/view.ll"
+"$JIANGC" --function main --dump-lang -o "$work/slice.alias" test/lang/lifetime/run/shared_slice_last_use.jiang
+"$JIANGC" --function take --dump-lang -o "$work/slice.move" test/rebuild/run/view_transfer.jiang
+grep -Fq 'jiang.ownership.move_slice(' "$work/slice.move"
+grep -Fq 'jiang.ownership.reborrow_slice(' "$work/slice.alias"
+"$JIANGC" --emit-llvm -o "$work/slice.ll" "$view"
+grep -Fq 'extractvalue { ptr, i64 }' "$work/slice.ll"
+grep -Fq 'getelementptr i64' "$work/slice.ll"
+grep -Fq 'icmp ule i64' "$work/slice.ll"
 
 array=test/rebuild/run/array_index.jiang
 for stage in lang core llvm; do

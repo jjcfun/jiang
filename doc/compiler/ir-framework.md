@@ -85,11 +85,18 @@ done
   `subslice` 生成普通切片，`slice_length` 取逻辑长度，`slice_index` 返回元素位置。各操作依次转为
   `core.mem` 和 `llvm` 的同名操作。宿主 LLVM 使用 `{ ptr, i64 }`，编译期求值保存存储单元、偏移和长度。
   对区间按无符号数检查 `起点 ≤ 终点 ≤ 长度`，下标必须小于长度。遍历使用同一长度，跳过末尾哨兵。
-- [切片借用分析](../../src/compiler/dialect/jiang/ownership/slices.jiang)在源操作验证后追踪位置、视图、
-  分支实参和调用结果。返回切片默认关联唯一的切片形参。多个来源用 `@life(return: left & right)` 指定，
-  调用方按签名查找允许的来源。越过函数边界的局部数组借用会被拒绝。共享视图仍有可达使用时不能写父视图，
-  同一可写视图不能作为多个实参同时借出。当前按根存储保守判断重叠，不区分互不相交的区间。
-  聚合内的切片、可重新赋值的切片变量、跨作用域的完整寿命分析及间接调用契约待接入。
+- [借用分析](../../src/compiler/dialect/jiang/ownership/loans.jiang)对普通引用和切片共用一张来源图。
+  直接调用按签名查找返回来源，普通函数可推断唯一的借用参数，方法优先关联引用接收者。
+  多个来源可用 `@life(return: left & right)` 指定。局部存储不能随借用返回给调用方。
+- [普通引用](../../test/rebuild/run/loan_call.jiang)使用 `jiang.ownership.shared` 和
+  `jiang.ownership.exclusive`，借用和解引用沿用方法接收者的操作。已有独占引用直接绑定到另一个局部名时，
+  `move_ref` 转移访问权限。传参可临时重借用。编译期返回的字段引用跟随底层根存储的寿命。
+  共享引用允许通过原位置直接更新值，但仍会阻止新的独占借用。经父引用写入需等待子引用的最后一次使用。
+- [共享引用位置](../../test/rebuild/run/loan_slot.jiang)按照控制流连接可到达读取点的写入。整值覆盖截断旧来源，
+  循环重新执行定义也结束上一轮的值。来源唯一时可区分不同静态字段，动态下标与切片区间按可能重叠处理。
+  聚合内的引用、可重新赋值的独占引用、跨词法作用域的完整寿命分析及间接调用契约待接入。
+- [整值移动](../../test/rebuild/run/loan_reinit.jiang)使用位置的初始化数据流，记录每条路径是否可能已移出。
+  移动时检查是否仍有活跃借用，重新初始化后恢复读取权限。枚举判别值转换只读标签。
 - [带标签的默认构造](../../test/rebuild/run/record_order.jiang)按源码顺序求值一次，再按声明顺序组装。
   这与对照编译器按字段顺序求值的行为有差异。写作 `Pair(y = visit(2), x = visit(1))` 时，
   新入口依次调用 `visit(2)`、`visit(1)`。省略的字段按声明顺序在声明模块的名字作用域中求值。
@@ -129,7 +136,7 @@ done
 - [接收者](../../test/rebuild/run/method_update.jiang)在显式实参之前求值一次。`self` 和 `Self& self` 使用共享借用，
   `Self&! self` 要求可写位置。共享借用允许临时值。调用点用 `jiang.ownership.borrow` 借用已初始化的位置，
   方法体用 `jiang.ownership.deref` 取得原位置，两者都降为 `core.mem.alias` 和 `llvm.alias`。
-  原生调用以指针传递接收者。尚未支持按值接收者、重载和跨实参的借用冲突分析。
+  原生调用以指针传递接收者。直接调用检查接收者与其余实参的借用冲突。按值接收者和重载待接入。
 - [嵌套字段写入](../../test/rebuild/run/field_update.jiang)要求绑定和路径中每个字段都可写。
   有存储的字段使用 `jiang.place.field → core.mem.field → llvm.field`，最终发射 `getelementptr`。
   纯值字段仍使用 `extract`。两条路径由公共聚合方言验证相同的布局、字段索引及结果类型。

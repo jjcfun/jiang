@@ -1,6 +1,6 @@
 #doc(module)
-    在已验证的函数控制流上检查延迟初始化的位置。按 SSA 使用链定位读写，按块内顺序应用。
-    每个位置分别记录能否以未写入、已写入两种状态到达。循环收敛后才根据最终状态报告诊断。
+    在已验证的函数控制流上检查延迟初始化和整值移动。按 SSA 使用链定位读写，按块内顺序应用。
+    记录每个位置是否可能未写入、已写入或已移出。循环收敛后才根据最终状态报告诊断。
 #end
 
 import ir;
@@ -9,6 +9,7 @@ import aggregate;
 alias list = import "../../../support/list.jiang";
 
 public enum Problem {
+    moved,
     uninitialized,
     maybe_uninitialized,
     reassignment,
@@ -23,14 +24,17 @@ public struct Issue: Copyable {
 
 struct State: Copyable {
     UInt64 empty! = 0;
+    UInt64 moved! = 0;
     UInt64 written! = 0;
 
     Void declare(Self&! self, UInt64 bit) {
+        self.moved &= ~bit;
         self.empty |= bit;
         self.written &= ~bit;
     }
 
     Void store(Self&! self, UInt64 bit) {
+        self.moved &= ~bit;
         self.empty &= ~bit;
         self.written |= bit;
     }
@@ -40,6 +44,8 @@ enum Action: Copyable {
     none,
     declare(UInt64 bit),
     read(UInt64 bit),
+    take(UInt64 bit),
+    update(UInt64 bit),
     write(UInt64 bit),
     finish(UInt64 mask),
 }
@@ -96,6 +102,9 @@ struct Batch: Movable {
             } else if (kind == ops.store || kind == ops.construct) {
                 if (direct) { self.actions.set(use.user.index, .write(bit)); }
                 else if (constructing) { self.actions.set(use.user.index, .read(bit)); }
+                else { self.actions.set(use.user.index, .update(bit)); }
+            } else if (kind == ops.take && direct && !constructing) {
+                self.actions.set(use.user.index, .take(bit));
             } else if (ops.reads(kind)) {
                 self.actions.set(use.user.index, .read(bit));
             } else { return Issue(location = body.location(use.user), problem = .unsupported_access); }
@@ -143,8 +152,9 @@ struct Batch: Movable {
         _ old = self.incoming.get(block.index);
         _ empty = old.empty | state.empty;
         _ written = old.written | state.written;
-        if (old.empty == empty && old.written == written) { return; }
-        self.incoming.set(block.index, State(empty = empty, written = written));
+        _ moved = old.moved | state.moved;
+        if (old.empty == empty && old.written == written && old.moved == moved) { return; }
+        self.incoming.set(block.index, State(empty = empty, written = written, moved = moved));
         self.pending.add(block);
     }
 
@@ -163,11 +173,21 @@ struct Batch: Movable {
                 state.store(bit);
             } else if action is .finish(mask) && diagnose && (state.empty & mask) != 0 {
                 return Issue(location = body.location(op), problem = .missing_field);
-            } else if action is .read(bit) && diagnose && (state.empty & bit) != 0 {
-                _ problem = if ((state.written & state.empty & bit) == 0) {
-                    Problem.uninitialized
-                } else { Problem.maybe_uninitialized };
-                return Issue(location = body.location(op), problem = problem);
+            } else {
+                UInt64 mask;
+                if action is .read(bit) { mask = bit; }
+                else if action is .take(bit) { mask = bit; }
+                else if action is .update(bit) { mask = bit; }
+                else { continue; }
+                if (diagnose && (state.moved & mask) != 0) {
+                    return Issue(location = body.location(op), problem = .moved);
+                }
+                if (diagnose && (state.empty & mask) != 0 && !(action is .update(_))) {
+                    _ problem = if (state.written & state.empty & mask) == 0 { Problem.uninitialized }
+                        else { Problem.maybe_uninitialized };
+                    return Issue(location = body.location(op), problem = problem);
+                }
+                if action is .take(_) { state.moved |= mask; }
             }
         }
         return null;
@@ -197,7 +217,14 @@ public Issue? check(ir.Context& ctx, ir.Body& body, place.LocalOps slots, Access
     for Int i in 1..body.operation_count() {
         _ op = body.operation(i);
         _ kind = ctx.prototype(body.name(op));
-        if (kind == uninit || kind == uninit_mut) { declarations.add(op); }
+        if (kind == uninit || kind == uninit_mut) { declarations.add(op); continue; }
+        if (kind != slots.local && kind != slots.parameter) { continue; }
+        Int? cursor! = body.first_use(body.result(op));
+        while cursor is .some(index) {
+            _ use = body.use_at(index);
+            if (ctx.prototype(body.name(use.user)) == ops.take) { declarations.add(op); break; }
+            cursor = use.next;
+        }
     }
     Int start! = 0;
     while start < declarations.len() {
@@ -206,8 +233,10 @@ public Issue? check(ir.Context& ctx, ir.Body& body, place.LocalOps slots, Access
             if (start == declarations.len()) { break; }
             _ op = declarations.get(start);
             _ bit = UInt64(1) << UInt64(i);
-            if (ctx.prototype(body.name(op)) == uninit) { batch.immutable |= bit; }
-            batch.actions.set(op.index, .declare(bit));
+            _ kind = ctx.prototype(body.name(op));
+            if (kind == uninit) { batch.immutable |= bit; }
+            if (kind == uninit || kind == uninit_mut) { batch.actions.set(op.index, .declare(bit)); }
+            else { batch.actions.set(op.index, .write(bit)); }
             _ issue = batch.track(ctx, body, ops, body.result(op), bit, true, false);
             if (issue != null) { return issue; }
             start += 1;
