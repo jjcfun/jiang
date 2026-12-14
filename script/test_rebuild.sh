@@ -51,6 +51,12 @@ cases="$cases|lifetime/check/trait_associated_lifetime_contract"
 cases="$cases|generic/fail/(generic_param_inline_bound_unsatisfied|missing_trait_method_impl|trait_parent_cycle)"
 cases="$cases|generic/run/trait_(default_method|default_method_generic_bound|overloaded_default_method)"
 cases="$cases|generic/run/(generic_trait_method_static_dispatch|generic_hasher_method)"
+cases="$cases|generic/check/trait_object_mutable_self_supported|generic/run/generic_trait_object_vtable"
+cases="$cases|generic/run/trait_object_(any_borrowed|any_method|any_reference_method|function_pointer|method_args)"
+cases="$cases|generic/fail/trait_companion_(bound_not_satisfied|receiver_not_trait|type_arg)"
+cases="$cases|generic/fail/trait_(object_move_receiver_not_supported|vtable_type_private)"
+cases="$cases|constant/run/global_const_trait_(function|generic|mutable|object)"
+cases="$cases|constant/fail/global_const_trait_(external|function_escape|wrong_receiver)"
 cases="$cases|generic/check/builtin_hashable_where_bound|generic/run/generic_trait_default_dispatch"
 cases="$cases|generic/check/(generic_extend_owner_params|extension_method_result_constraint|extension_where_visibility)"
 cases="$cases|generic/fail/extension_(where_visibility_mismatch|non_movable_bound_transfer)"
@@ -137,6 +143,7 @@ cases="$cases|constant/fail/global_const_string_(past_borrow|pointer_bounds|sent
 cases="$cases|constant/fail/global_const_((element_erasure|scalar_view)_readonly|slice_view_bounds)"
 cases="$cases|function/run/indirect_struct_call_arg|ownership/run/trivial_drop_result"
 cases="$cases|runtime/run/(mutable_|sentinel_)?slice_name_ptr_intrinsic"
+cases="$cases|runtime/run/(slice_name_ptr_from_range_intrinsic|slice_syntax_matrix)"
 cases="$cases|runtime/run/sentinel_(array_storage|slice_syntax|slice_cast(_to_plain)?|type_size)"
 cases="$cases|runtime/run/optional_slice_conversion|function/fail/empty_array_call_slice_storage"
 cases="$cases|type/check/(borrowed_slice_value_type|builtin_slice_name|named_const_arg_builtin_types)"
@@ -1332,6 +1339,26 @@ if grep -Eq '@unused|jiang.sema.param' "$work/specialized.core"; then exit 1; fi
 test "$(grep -c '^core.func.func(.*::@instance.*::@size' "$work/pattern.core")" -eq 2
 test "$(grep -c 'core.func.call(.*::@instance.*::@size' "$work/pattern.core")" -eq 3
 if grep -Eq '@unused|jiang.sema.(array|param|const_read|const_param)' "$work/pattern.core"; then exit 1; fi
+
+# 模板中记录接收者类型和需求。实际方法表按实现共享，调用方只读取所选槽。
+src_trait=test/lang/generic/run/generic_trait_object_vtable.jiang
+"$JIANGC" --function read --dump-sema -o "$work/template.sema" "$src_trait"
+grep -Fq 'jiang.sema.method_table() #jiang.sema.implementation<' "$work/template.sema"
+"$JIANGC" --dump-core -o "$work/template.core" "$src_trait"
+if grep -Fq 'jiang.sema.method_table(' "$work/template.core"; then exit 1; fi
+src_view=test/rebuild/run/dynamic_view_dispatch.jiang
+for stage in sema core llvm; do
+    "$JIANGC" --dump-"$stage" -o "$work/view.$stage" "$src_view"
+    test "$(grep -Fc '.call_indirect(' "$work/view.$stage")" -eq 2
+done
+grep -Fq 'jiang.ownership.retype(' "$work/view.sema"
+grep -Fq 'core.mem.retype(' "$work/view.core"
+grep -Fq 'llvm.retype(' "$work/view.llvm"
+"$JIANGC" --emit-llvm -o "$work/view.ll" "$src_view"
+test "$(grep -Fc 'internal constant { i64, ptr, ptr }' "$work/view.ll")" -eq 2
+grep -Eq 'call i64 %v[0-9]+[(]\{ ptr, i64 \}' "$work/view.ll"
+"$JIANGC" --emit-llvm -o "$work/reuse.ll" test/rebuild/run/dynamic_view_reuse.jiang
+test "$(grep -Fc 'internal constant { i64, ptr }' "$work/reuse.ll")" -eq 1
 
 # 编译期选择的回调只留下整数。运行时选择在三个方言中均保持 SSA 间接调用。
 src_fn=test/rebuild/run/raw_fn_eval.jiang

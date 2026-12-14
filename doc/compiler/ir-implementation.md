@@ -318,6 +318,13 @@ done
   不同宽，检查原始值后才转换。当前新入口对除零、有符号最小值除以或取余于 -1、负位移和
   超出位宽的移位生成显式陷阱。检查位于实际求值路径，短路跳过的操作数不会触发检查。
   这一运行时策略仍待语言层确认。
+- [借用型 Trait 对象](../../test/rebuild/run/dynamic_view_dispatch.jiang)保存接收者借用和只读方法表地址。
+  泛型模板以 `jiang.sema.method_table` 记录需求。实例化后，同一 Trait、具体类型和实现共用一张表。
+  表头保存本次编译内的类型标识，后续各槽保存普通适配函数地址。适配函数先核对
+  [独立接收者](../../test/lang/constant/fail/global_const_trait_wrong_receiver.jiang)的类型标识，再恢复具体借用。
+  `jiang.ownership.retype` 保留读写权限和[内部借用来源](../../test/rebuild/fail/dynamic_view_nested.jiang)，
+  经 `core.mem.retype` 下降。编译期和运行时都通过 `call_indirect` 调用目标。
+  当前支持显式借用接收者和固定签名，方法重载按名称与参数个数区分。借用返回、方法泛型和拥有型对象待接入。
 - [同步 `RawFn`](../../test/rebuild/run/raw_fn_eval.jiang) 用 `!core.func.pointer` 表示结果、有序形参和调用效果。
   `jiang.sema.address` 按目标签名选择函数，`call_indirect` 将函数值作为首个操作数。
   两者沿用 `core.func` 与 LLVM 的转换路径。编译期按签名找到同一份函数体，函数地址不能随常量离开求值区域。

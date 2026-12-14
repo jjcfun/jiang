@@ -696,6 +696,266 @@ public struct Frontend: Movable {
         return func.pointer(p.ctx$.mut_ref(), types.slice(), requires_unsafe);
     }
 
+    /// 伴生类型属于 Trait 的声明作用域，模块前缀由常规名称解析处理。
+    Int? companion(self, convert.Pipeline& p, ast.NamedTypeData named, UInt8[]& name) {
+        guard self.unit().get(named.path).data is .path(path) && path.segments.length >= 2 else { return null; }
+        _ last = self.unit().child_at(path.segments, path.segments.length - 1);
+        if (!string.equal(self.spelling(last), name)) { return null; }
+        ast.AstRange rest! = path.segments;
+        guard self.symbols.prefix(p.ctx$.ref(), self.graph, self.current, rest$.mut_ref()) is .trait_decl(i)
+            && rest.length == 1 else { return null; }
+        return i;
+    }
+
+    ir.Type? companion_type(
+        Self&! self, convert.Pipeline&! p, ast.NamedTypeData named, Int index, Bool write, Bool receiver
+    ) {
+        if (named.args.length != 0) {
+            self.reject(named.path, "trait_companion_type_arg_not_allowed", "trait companion takes no arguments");
+            return null;
+        }
+        _ decl = self.traits.get(index);
+        if (decl.consumes_self) {
+            self.reject(named.path, "trait_object_restricted_receiver_not_supported", "cannot erase a move receiver");
+            return null;
+        }
+        return decl.view(p, write, receiver);
+    }
+
+    Int? dynamic_trait(self, convert.Pipeline& p, ir.Type t) {
+        guard aggregate.identity(p.ctx$.ref(), t) is .some(symbol)
+            && self.symbols.target(symbol) is .trait_decl(i)
+            && aggregate.element(p.ctx$.ref(), t, 1) is .some(field) && p.pointer(field) != null else { return null; }
+        return i;
+    }
+
+    Int? method_slot(self, traits.Declaration decl, ast.AstId name, Int? arity = null) {
+        Int? slot! = null;
+        for Int j in 0..decl.count {
+            _ f = self.functions.get(self.requirements.get(decl.first + j).index);
+            if (!string.equal(self.graph.spelling(f.owner, f.name), self.spelling(name))) { continue; }
+            if arity is .some(n) && f.params.length != n + 1 { continue; }
+            if (slot != null) { return null; }
+            slot = j + 1;
+        }
+        return slot;
+    }
+
+    /// 签名包含未绑定的 Self、方法类型参数或借用返回时，不能用普通 RawFn 表示。
+    Void table_type(Self&! self, convert.Pipeline&! p, Int index) {
+        _ decl = self.traits.get(index);
+        list.ArrayList<ir.Type> slots! = list.ArrayList<ir.Type>(decl.count + 1);
+        slots.add(p.word);
+        for Int i in decl.first..decl.first + decl.count {
+            _ f = self.functions.get(self.requirements.get(i).index);
+            _ sig = p.ctx.signature(f.call);
+            if (!f.receiver || sig.inputs == 0) { continue; }
+            if (p.referent(p.ctx.input(sig, 0)) != decl.subject) {
+                self.traits.mut_ref_at(index).consumes_self = true;
+                continue;
+            }
+            _ result = p.ctx.output(sig, 0);
+            if (f.scope != null || self.dependent(p, result) || ownership.loans.width(p.ctx$.ref(), result) != 0) {
+                continue;
+            }
+            Bool fixed! = true;
+            for Int j in 1..sig.inputs {
+                if (self.dependent(p, p.ctx.input(sig, j))) { fixed = false; }
+            }
+            if (!fixed) { continue; }
+            _ unsafe_call = func.requires_unsafe(p.ctx$.ref(), f.signature);
+            slots.add(traits.method_pointer(p, decl, f.call, unsafe_call));
+        }
+        if (slots.len() == decl.count + 1) {
+            self.traits.mut_ref_at(index).table = aggregate.tuple(p.ctx$.mut_ref(), slots.slice());
+        }
+    }
+
+    ir.Attribute? method_adapter(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, ir.Type pointer, Declaration target
+    ) {
+        _ loc = self.location(id);
+        if (!self.prepare_call(p, target, loc)) { return null; }
+        for store in self.contracts.stores.slice() {
+            if (store.signature == target.signature) {
+                self.reject(id, "unsupported_syntax", "method pointer cannot describe borrowed field updates");
+                return null;
+            }
+        }
+        list.ArrayList<ir.Type> inputs! = list.ArrayList<ir.Type>();
+        for Int i in 0..func.arity(p.ctx$.ref(), pointer) {
+            inputs.add(func.component(p.ctx$.ref(), pointer, i + 1)$.some());
+        }
+        _ result = func.component(p.ctx$.ref(), pointer, 0)$.some();
+        _ index = self.functions.len();
+        std.StringBuilder name! = std.StringBuilder();
+        name.append("adapter.");
+        name.append(index);
+        _ symbol = self.symbols.declare(p.ctx$.mut_ref(), self.current, name.slice(), .function(index), false)$.some();
+        _ effect = func.requires_unsafe(p.ctx$.ref(), pointer);
+        _ signature = func.signature(p.ctx$.mut_ref(), symbol, result, inputs.slice(), effect);
+        ir.Body body! = traits.adapter(p, loc, signature, inputs.slice(), target.call, target.signature);
+        ownership.loans.Scope[0] empty = [];
+        if (!self.validate(p, body$.mut_ref(), .check, empty[..])) { return null; }
+        _ f = Declaration(owner = self.current, name = id, params = ast.AstRange(), block = null,
+            required = inputs.len(), record = null, constructor = false, source_body = self.anonymous.len(),
+            signature = signature, call = p.call(inputs.slice(), result));
+        self.functions.add(f);
+        self.anonymous.add(body);
+        self.worklist.add(index);
+        return signature;
+    }
+
+    /// 以 Trait、具体类型和实现作用域为键。相同实现的各次构造共用一份只读全局表。
+    ir.Attribute? method_table(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, traits.Declaration decl,
+        ir.Type t, ir.Type table, ir.Symbol provider
+    ) {
+        std.StringBuilder label! = std.StringBuilder();
+        label.append("vtable.");
+        label.append(decl.symbol.index);
+        label.append(".");
+        label.append(t.index);
+        label.append(".");
+        label.append(provider.index);
+        if self.symbols.local(p.ctx$.ref(), 0, null, label.slice()) is .some(found)
+            && self.symbols.target(found) is .global(i) { return self.constants.globals.get(i).storage; }
+        list.ArrayList<UInt64> entries! = list.ArrayList<UInt64>(decl.count + 1);
+        entries.add(UInt64(t.index));
+        Int? group! = null;
+        if self.symbols.target(provider) is .extension(i) { group = i; }
+        _ types = if group is .some(i) { self.extensions.groups.get(i).projections }
+            else { self.dispatch_types(p, t, decl.symbol) };
+        _ target = traits.Extension(symbol = provider, traits = decl.implied$.some().named$.some(), t = t,
+            name = id, group = group, projections = types);
+        for Int i in 0..decl.count {
+            _ source = self.functions.get(self.requirements.get(decl.first + i).index);
+            _ symbol = func.symbol(p.ctx$.ref(), source.signature)$.some();
+            guard self.bind_requirement(p, source, t, symbol, types) is .some(method)
+                && self.implementation_for(p, method, target) is .some(index) else {
+                self.reject(id, "missing_trait_method_impl", "cannot resolve dynamic method");
+                return null;
+            }
+            _ pointer = aggregate.element(p.ctx$.ref(), table, i + 1)$.some();
+            guard self.method_adapter(p, id, pointer, self.functions.get(index)) is .some(adapter) else { return null; }
+            entries.add(UInt64(adapter.index) + 1);
+        }
+        _ value = scalar.Constant(t = table, bits = UInt64(self.constants.fields.len()));
+        for entry in entries.slice() { self.constants.fields.add(entry); }
+        _ index = self.constants.globals.len();
+        _ symbol = self.symbols.declare(p.ctx$.mut_ref(), 0, label.slice(), .global(index), false)$.some();
+        _ storage = p.global_binding(symbol, table, false);
+        self.constants.globals.add(Global(owner = self.current, symbol = symbol, origin = id, is_const = true,
+            storage = storage, value = value));
+        return storage;
+    }
+
+    ir.Value? trait_view(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.ImplicitCallData call, Bool write
+    ) {
+        guard self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, call.base) is .trait_decl(i) else {
+            self.reject(call.base, "trait_companion_receiver_not_trait", "expected a trait");
+            return null;
+        }
+        _ decl = self.traits.get(i);
+        guard decl.table is .some(table) else {
+            self.reject(id, "trait_object_restricted_receiver_not_supported", "method cannot be erased");
+            return null;
+        }
+        guard self.implicit_arg(call, false) is .some(arg) else {
+            self.reject(id, "implicit_call_arity_mismatch", "expected one receiver");
+            return null;
+        }
+        guard self.take_address(p, body, block, locals, arg, write, true) is .some(value) else { return null; }
+        guard p.referent(body.type_of(value)) is .some(t) else {
+            self.reject(arg, "trait_companion_bound_not_satisfied", "expected a borrowed trait implementation");
+            return null;
+        }
+        _ loc = self.location(id);
+        constraints.Bounds required! = constraints.Bounds();
+        required.declare(p.ctx$.mut_ref(), decl.symbol, true);
+        list.ArrayList<ir.Parameter> providers! = list.ArrayList<ir.Parameter>();
+        if (!self.satisfies(p, t, required, providers$.mut_ref(), loc)) {
+            self.reject(arg, "trait_companion_bound_not_satisfied", "receiver does not implement trait");
+            return null;
+        }
+        _ view = decl.view(p, write);
+        _ erased = aggregate.element(p.ctx$.ref(), view, 0)$.some();
+        _ pointer = aggregate.element(p.ctx$.ref(), view, 1)$.some();
+        guard self.table_address(p, body, block$.get(), id, decl, table, pointer, t, providers.slice())
+            is .some(methods) else { return null; }
+        ir.Value source! = value;
+        if (!write && p.loan_access(body.type_of(value)) == true) {
+            _ address = p.dereference(body, block$.get(), value, loc);
+            _ shared = p.loan(t, false);
+            source = p.unary(body, block$.get(), p.borrow, address, shared, loc);
+        }
+        _ loan = p.unary(body, block$.get(), p.retype, source, erased, loc);
+        ir.Value[2] fields = [loan, methods];
+        return p.pack(body, block$.get(), view, fields[..], loc);
+    }
+
+    ir.Value? table_address(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block,
+        ast.AstId id, traits.Declaration decl, ir.Type table, ir.Type pointer, ir.Type t, ir.Parameter[]& providers
+    ) {
+        _ loc = self.location(id);
+        if (self.checking_template()) {
+            self.require_rebuild();
+            return sema.method_table(p.ctx$.mut_ref(), body, block, pointer, decl.symbol, t, loc);
+        }
+        ir.Symbol? owner! = self.method_owner(p, t);
+        if providers.length == 3 && providers[2] is .symbol_ref(symbol) { owner = symbol; }
+        guard owner is .some(provider) else { self.unsupported(id); return null; }
+        guard self.method_table(p, id, decl, t, table, provider) is .some(binding) else { return null; }
+        _ raw = p.pointer_type(table, false);
+        _ slot = p.address_of(body, block, binding, loc);
+        _ address = p.unary(body, block, p.memory.pointer, slot, raw, loc);
+        return p.unary(body, block, p.memory.view, address, pointer, loc);
+    }
+
+    ir.Value? dynamic_receiver(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, ir.Value view,
+        traits.Declaration decl, ast.AstId name, Bool write
+    ) {
+        _ loc = self.location(name);
+        ir.Value loan! = p.extract(body, block, view, 0, loc);
+        _ exclusive = p.loan_access(body.type_of(loan)) == true;
+        if (write && !exclusive) {
+            self.reject(name, "immutable_borrow_source", "method requires a mutable trait view");
+            return null;
+        }
+        _ t = decl.view(p, write, true);
+        if (exclusive && !write) {
+            _ address = p.dereference(body, block, loan, loc);
+            _ shared = aggregate.element(p.ctx$.ref(), t, 0)$.some();
+            loan = p.unary(body, block, p.borrow, address, shared, loc);
+        }
+        guard decl.table is .some(table) else { self.unsupported(name); return null; }
+        _ tag = traits.table_slot(p, body, block, view, table, 0, loc);
+        ir.Value[2] inputs = [loan, tag];
+        return p.pack(body, block, t, inputs[..], loc);
+    }
+
+    ir.Value? dynamic_call(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.CallData call, ast.AstId name, ir.Value base, traits.Declaration decl
+    ) {
+        guard decl.table is .some(table) && self.method_slot(decl, name, call.args.length) is .some(slot) else {
+            self.reject(name, "unresolved_member_for_type", "unknown dynamic method");
+            return null;
+        }
+        _ loc = self.location(name);
+        _ view = self.read(p, body, block$.get(), base, loc);
+        _ method = self.functions.get(self.requirements.get(decl.first + slot - 1).index);
+        _ write = p.loan_access(p.ctx.input(p.ctx.signature(method.call), 0)) == true;
+        guard self.dynamic_receiver(p, body, block$.get(), view, decl, name, write) is .some(receiver)
+            else { return null; }
+        _ fn = traits.table_slot(p, body, block$.get(), view, table, slot, loc);
+        return self.call_pointer(p, body, block, locals, id, call, fn, receiver);
+    }
+
     ir.Type? value_type(
         Self&! self, convert.Pipeline&! p, ast.AstId id, Int? record = null,
         ast.AstId? initializer = null, Binding[]&? scope = null, TypeUse use = .value
@@ -761,6 +1021,13 @@ public struct Frontend: Movable {
             return self.tuple_layout(p, fields.slice());
         }
         if self.unit().get(id).data is .named_type(named) {
+            if self.companion(p, named, "Receiver") is .some(i) {
+                return self.companion_type(p, named, i, false, true);
+            }
+            if (self.companion(p, named, "VTable") != null) {
+                self.reject(id, "trait_companion_type_private", "method tables are compiler private");
+                return null;
+            }
             if string.equal(self.spelling(named.path), "RawFn") {
                 return self.raw_function_type(p, named, record, scope, child);
             }
@@ -828,6 +1095,10 @@ public struct Frontend: Movable {
             return self.owner_type(p, id, t);
         }
         if self.unit().get(ref).data is .type_ref(borrow) && borrow.layer == .reference {
+            if self.unit().get(borrow.base).data is .named_type(named)
+                && self.companion(p, named, "Any") is .some(i) {
+                return self.companion_type(p, named, i, writable, false);
+            }
             guard self.value_type(p, borrow.base, record, scope = scope, use = child) is .some(t)
                 && t != p.functions.unit_type && p.pointer(t) == null && p.loan_access(t) == null else { return null; }
             return self.loan_layout(p, t, writable);
@@ -1925,6 +2196,7 @@ public struct Frontend: Movable {
             }
             _ count = self.requirements.len() - self.traits.get(i).first;
             self.traits.mut_ref_at(i).count = count;
+            self.table_type(p, i);
             self.method_subject = null;
         }
         return true;
@@ -4720,6 +4992,12 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body& body, FunctionScope& locals,
         ast.AstId id, ast.CallData call, ir.Type t, ast.AstId name
     ) {
+        if self.dynamic_trait(p, t) is .some(i) {
+            _ decl = self.traits.get(i);
+            guard decl.table is .some(table) && self.method_slot(decl, name, call.args.length) is .some(slot)
+                && aggregate.element(p.ctx$.ref(), table, slot) is .some(pointer) else { return null; }
+            return func.component(p.ctx$.ref(), pointer, 0);
+        }
         if (string.equal(self.spelling(name), "to_bits") && p.float_width(t) != null) { return p.bits_type(t); }
         guard self.receiver_method(p, body, locals, id, call, t, name) is .some(chosen) else { return null; }
         if chosen.target is .missing {
@@ -4905,6 +5183,9 @@ public struct Frontend: Movable {
     }
 
     Bool copyable(self, convert.Pipeline& p, ir.Type t) {
+        if (self.dynamic_trait(p, t) != null) {
+            return p.loan_access(aggregate.element(p.ctx$.ref(), t, 0)$.some()) == false;
+        }
         if self.active != null && self.parameter_bounds(t, self.assumed) is .some(bounds) {
             return bounds.copyable == true;
         }
@@ -5290,6 +5571,20 @@ public struct Frontend: Movable {
             writable$.set(p.loan_access(body.type_of(value)) == true);
             return self.project(p, body, block, slot, name, requires_copy, writable, through_slice);
         }
+        if self.dynamic_trait(p, t) is .some(i) {
+            _ decl = self.traits.get(i);
+            _ loc = self.location(name);
+            _ view = self.read(p, body, block, base, loc);
+            writable$.set(false);
+            if (string.equal(self.spelling(name), "receiver")) {
+                return self.dynamic_receiver(p, body, block, view, decl, name, false);
+            }
+            guard decl.table is .some(table) && self.method_slot(decl, name) is .some(slot) else {
+                self.reject(name, "unresolved_member_for_type", "unknown dynamic method");
+                return null;
+            }
+            return traits.table_slot(p, body, block, view, table, slot, loc);
+        }
         if mem.Slice.owned(p.ctx$.ref(), t) is .some(owner) && string.equal(self.spelling(name), "length") {
             writable$.set(false);
             guard self.owner_view(p, body, block, name, base, owner, false) is .some(view) else { return null; }
@@ -5643,6 +5938,10 @@ public struct Frontend: Movable {
         if data is .field_expr(field) { return self.member_type(p, body, locals, id, field); }
         if data is .type_implicit_call(call) {
             _ name = self.spelling(call.name);
+            if (string.equal(name, "ref") || string.equal(name, "mut_ref"))
+                && self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, call.base) is .trait_decl(i) {
+                return self.traits.get(i).view(p, string.equal(name, "mut_ref"));
+            }
             if string.equal(name, "alloc") && self.scalar_type(p, call.base) is .some(t) {
                 return p.pointer_type(t, true);
             }
@@ -7783,7 +8082,11 @@ public struct Frontend: Movable {
         }
         if data is .binary(binary) { return self.binary_value(p, body, block, locals, id, binary, hint); }
         if data is .type_implicit_call(call) {
-            if (string.equal(self.spelling(call.name), "alloc")) {
+            _ name = self.spelling(call.name);
+            if (string.equal(name, "ref") || string.equal(name, "mut_ref")) {
+                return self.trait_view(p, body, block, locals, id, call, string.equal(name, "mut_ref"));
+            }
+            if (string.equal(name, "alloc")) {
                 return self.allocate_buffer(p, body, block, locals, id, call);
             }
             return self.type_query(p, body, block$.get(), locals, id, call);
@@ -8586,6 +8889,9 @@ public struct Frontend: Movable {
         _ element = p.element(body.type_of(base));
         _ t = if element is .some(value) { value } else { body.type_of(base) };
         _ loc = self.location(call.callee);
+        if self.dynamic_trait(p, t) is .some(i) {
+            return self.dynamic_call(p, body, block, locals, id, call, name, base, self.traits.get(i));
+        }
         if string.equal(self.spelling(name), "to_bits") && p.bits_type(t) is .some(raw) {
             if (call.type_args.length != 0 || call.args.length != 0) { self.unsupported(id); return null; }
             _ value = self.read(p, body, block$.get(), base, loc);
@@ -9160,8 +9466,8 @@ public struct Frontend: Movable {
     }
 
     names.Target? method_value_target(self, convert.Pipeline& p, ir.Type base, ast.AstId name) {
-        if (self.field_type(p, base, name) != null) { return null; }
         _ t = if p.referent(base) is .some(inner) { inner } else { base };
+        if (self.dynamic_trait(p, t) != null || self.field_type(p, base, name) != null) { return null; }
         return names.Target.methods(t, name, null);
     }
 
@@ -9332,6 +9638,13 @@ public struct Frontend: Movable {
         ast.AstId id, ast.CallData call
     ) {
         guard self.expression(p, body, block, locals, call.callee, null) is .some(value) else { return null; }
+        return self.call_pointer(p, body, block, locals, id, call, value, null);
+    }
+
+    ir.Value? call_pointer(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.CallData call, ir.Value value, ir.Value? receiver
+    ) {
         _ t = body.type_of(value);
         if (!func.is_pointer(p.ctx$.ref(), t)) {
             self.reject(call.callee, "callee_not_function", "callee is not a function");
@@ -9342,19 +9655,21 @@ public struct Frontend: Movable {
             self.reject(id, "generic_arg_arity_mismatch", "function pointer has a concrete signature");
             return null;
         }
-        if (call.args.length != func.arity(p.ctx$.ref(), t)) {
+        _ offset = if receiver != null { 1 } else { 0 };
+        if (call.args.length + offset != func.arity(p.ctx$.ref(), t)) {
             self.reject(id, "call_arity_mismatch", "argument count does not match function pointer");
             return null;
         }
-        list.ArrayList<ir.Value> args! = list.ArrayList<ir.Value>(call.args.length + 1);
+        list.ArrayList<ir.Value> args! = list.ArrayList<ir.Value>(call.args.length + 1 + offset);
         args.add(value);
+        if receiver is .some(v) { args.add(v); }
         for Int i in 0..call.args.length {
             _ arg = self.unit().child_at(call.args, i);
             guard self.unit().get(arg).data is .call_arg(actual) && actual.label == null else {
                 self.reject(arg, "call_arity_mismatch", "function pointer requires positional arguments");
                 return null;
             }
-            _ expected = func.component(p.ctx$.ref(), t, i + 1)$.some();
+            _ expected = func.component(p.ctx$.ref(), t, i + 1 + offset)$.some();
             guard self.expression(p, body, block, locals, actual.value, expected) is .some(v) else { return null; }
             if (body.type_of(v) != expected) {
                 self.reject(actual.value, "call_arg_type_mismatch", "argument type does not match parameter");
