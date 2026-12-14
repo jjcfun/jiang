@@ -33,7 +33,9 @@ cases="$cases|constant/fail/global_static_initializer_(assert|call|runtime_read)
 cases="$cases|literal/fail/(bool|float)_literal_to_int"
 cases="$cases|runtime/run/global_variable_read_write|import/check/global_symbol_(a|b)"
 cases="$cases|import/check/(declarations|import_dep|private_dep|public_reexport(_leaf|_mid)?)"
-cases="$cases|import/check/(alias_import_leaf|local_value_shadows_module_dep)"
+cases="$cases|import/check/local_value_shadows_module_dep"
+cases="$cases|import/check/alias_import_(comptime|expression|forward|leaf|public|reexport|return)"
+cases="$cases|import/run/alias_import_selected|import/fail/alias_import_(local_escape|statement_scope)"
 cases="$cases|import/fail/(private_visibility|public_reexport_not_flattened|import_not_found|alias_star_missing)"
 cases="$cases|import/fail/(alias_local_scope|alias_star_local)"
 cases="$cases|package/check/(source_dependency_base/base|tail_cross_module_lib/tail_cross_module_lib)"
@@ -143,6 +145,31 @@ printf '%s\n' '#package { root = "main.jiang"; dependencies { unused = "."; } }'
 printf '%s\n' 'Int main() { 0 }' > "$pkg/main.jiang"
 if "$JIANGC" --check "$pkg" 2>"$work/pkg-cycle.err"; then exit 1; fi
 grep -qx package_dependency_cycle "$work/pkg-cycle.err"
+
+# 配置始终校验，只有选中的包入口会参与解析。签名查询也仅构造选路所需的函数体。
+mkdir -p "$pkg/broken"
+cat > "$pkg/package.jiang" <<'EOF'
+#package { root = "main.jiang"; dependencies { good = "library"; bad = "broken"; } }
+EOF
+printf '%s\n' '#package { root = "lib.jiang"; }' > "$pkg/library/package.jiang"
+cp "$pkg/library/package.jiang" "$pkg/broken/package.jiang"
+printf '%s\n' 'public Int wrong() {' > "$pkg/broken/lib.jiang"
+cat > "$pkg/main.jiang" <<'EOF'
+alias provider = if (enabled()) { import good } else { import bad };
+Int unused() { unknown }
+Int main() { provider.result() }
+EOF
+cp "$pkg/main.jiang" "$work/conditional"
+printf '%s\n' 'Bool enabled() { true }' >> "$pkg/main.jiang"
+"$JIANGC" --dump-signatures -o "$work/chosen" "$pkg"
+grep -Fq '::@result,' "$work/chosen"
+test "$(grep -c '^#core.func.signature' "$work/chosen")" -eq 4
+"$JIANGC" --function provider.result --dump-llvm -o "$work/chosen.llvm" "$pkg"
+if grep -Eq 'module_candidate|jiang.lang.namespace' "$work/chosen.llvm"; then exit 1; fi
+cp "$work/conditional" "$pkg/main.jiang"
+printf '%s\n' 'Bool enabled() { false }' >> "$pkg/main.jiang"
+if "$JIANGC" --dump-signatures "$pkg" 2>"$work/choice.err"; then exit 1; fi
+grep -Fq 'broken/lib.jiang:' "$work/choice.err"
 
 # 求值只在请求时展开函数体。已跳过的调用不应在编译期执行，也不能出现在物化后的主函数中。
 cat > "$work/const-demand.jiang" <<'EOF'

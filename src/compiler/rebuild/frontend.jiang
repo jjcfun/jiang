@@ -7,6 +7,7 @@ alias modules = import "./modules.jiang";
 alias source_id = import "../source.jiang";
 alias syntax = import "../syntax";
 alias ast = syntax.ast;
+alias storage = import "../store.jiang";
 alias diagnostic = import "../diagnostic.jiang";
 alias ir = import "../ir";
 alias arith = import "../dialect/core/arith";
@@ -61,6 +62,7 @@ struct FunctionScope: Movable {
     ir.Type? result!;
     Bool in_unsafe! = false;
     Bool evaluating! = false;
+    Bool selecting! = false;
     Bool explicit_block! = false;
     Bool global_initializer! = false;
     ir.Block? yield_block! = null;
@@ -77,20 +79,23 @@ struct FunctionScope: Movable {
 @region(a, b)
 public struct Frontend: Movable {
     @life(a)
-    modules.Graph& graph;
+    modules.Graph&! graph;
     Int current! = 0;
     names.Names symbols!;
+    list.ArrayList<names.Alias> selections!;
     @life(b)
-    diagnostic.DiagnosticStore&! diagnostics;
+    storage.CompilerStore&! store;
     list.ArrayList<Declaration> functions!;
     list.ArrayList<Global> globals!;
     list.ArrayList<ir.Body> compiled!;
     Int evaluation_depth! = 0;
+    Bool missing_name! = false;
 
-    public init(self, modules.Graph& graph, diagnostic.DiagnosticStore&! diagnostics) {
+    public init(self, modules.Graph&! graph, storage.CompilerStore&! store) {
         self.graph = graph;
         self.symbols = names.Names();
-        self.diagnostics = diagnostics;
+        self.store = store;
+        self.selections = list.ArrayList<names.Alias>();
         self.functions = list.ArrayList<Declaration>();
         self.globals = list.ArrayList<Global>();
         self.compiled = list.ArrayList<ir.Body>();
@@ -110,7 +115,8 @@ public struct Frontend: Movable {
     Bool reject_at(Self&! self, ir.Location loc, UInt8[]& code, UInt8[]& message) {
         _ span = syntax.token.Span(loc.start, loc.length);
         _ range = diagnostic.SourceRange(source_id.SourceId(loc.source$.some()), span);
-        self.diagnostics.add(diagnostic.Diagnostic(.error, .lowering, diagnostic.DiagnosticCode(code), range, message));
+        _ kind = diagnostic.DiagnosticCode(code);
+        self.store.diagnostics.add(diagnostic.Diagnostic(.error, .lowering, kind, range, message));
         return false;
     }
 
@@ -156,10 +162,12 @@ public struct Frontend: Movable {
             guard binding.target is .some(target) else { return self.unsupported(item.body); }
             _ value = self.unit().get(target).data;
             if value is .import_expr(_) { return true; }
+            _ entry = names.Alias(owner = self.current, name = binding.name,
+                path = target, exported = item.modifiers.public_flag, flatten = binding.flatten);
+            if value is .if_expr(_) || value is .block(_) { self.selections.add(entry); return true; }
             if (!(value is .named_type(_) || value is .name_expr(_))) { return self.unsupported(target); }
             if value is .named_type(t) && t.args.length != 0 { return self.unsupported(target); }
-            self.symbols.aliases.add(names.Alias(owner = self.current, name = binding.name,
-                path = target, exported = item.modifiers.public_flag, flatten = binding.flatten));
+            self.symbols.aliases.add(entry);
             return true;
         }
         if data is .global_decl(g) {
@@ -295,6 +303,7 @@ public struct Frontend: Movable {
         ir.Block block! = body.add_block(region, empty[..]);
         FunctionScope locals! = FunctionScope(expected);
         locals.evaluating = true;
+        locals.selecting = expected == p.namespace_type;
         locals.global_initializer = global_initializer;
         locals.in_unsafe = in_unsafe;
         // 保留同名遮蔽，但不能把外层函数的 SSA 值带入独立的求值区域。
@@ -303,7 +312,7 @@ public struct Frontend: Movable {
             else { locals.bindings.add(Binding(name = item.name, value = .runtime)); }
         }
         _ ok = self.return_value(p, body$.mut_ref(), block$.mut_ref(), locals$.mut_ref(), id, id);
-        if (!ok || !self.diagnostics.empty()) { return null; }
+        if (!ok || !self.store.diagnostics.empty()) { return null; }
         if (!self.validate(p, body$.mut_ref(), .core_ir)) { return null; }
         Int remaining! = 10000;
         UInt64[0] args = [];
@@ -340,12 +349,13 @@ public struct Frontend: Movable {
         self.functions.set(index, f);
         ir.Attribute[1] attrs = [f.signature];
         ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.source.func, self.location(f.syntax.name), attrs[..]);
-        if (!self.build(p, f, body$.mut_ref()) || !self.diagnostics.empty()) { return null; }
-        if (!self.validate(p, body$.mut_ref(), .core_ir)) { return null; }
+        _ built = self.build(p, f, body$.mut_ref()) && self.store.diagnostics.empty();
         self.current = previous;
-        f.compiled = self.compiled.len();
-        self.compiled.add(body);
         f.preparing = false;
+        if (built && self.validate(p, body$.mut_ref(), .core_ir)) {
+            f.compiled = self.compiled.len();
+            self.compiled.add(body);
+        }
         self.functions.set(index, f);
         return f.compiled;
     }
@@ -963,6 +973,9 @@ public struct Frontend: Movable {
         _ data = self.unit().get(id).data;
         _ loc = self.location(id);
         if data is .tuple_expr(items) && items.length == 0 { return p.unit(body, block$.get(), loc); }
+        if data is .import_expr(_) && locals.selecting {
+            return p.module_value(body, block$.get(), id.index, loc);
+        }
         if data is .literal(literal) { return self.literal(p, body, block$.get(), id, literal, hint, false); }
         if data is .unary(unary) { return self.unary_value(p, body, block, locals, id, unary, hint); }
         if data is .name_expr(_) || data is .name(_) {
@@ -973,6 +986,9 @@ public struct Frontend: Movable {
                 return null;
             }
             _ target = self.resolve(p, locals, id);
+            if target is .module_ref(_) && locals.selecting {
+                return p.module_value(body, block$.get(), id.index, loc);
+            }
             if target is .hidden { self.reject(id, "private_access", "declaration is private"); return null; }
             if target is .global(index) {
                 if self.globals.get(index).storage is .some(attr) {
@@ -982,6 +998,7 @@ public struct Frontend: Movable {
                 guard self.global_value(p, index, id) is .some(c) else { return null; }
                 return self.materialize(p, body, block$.get(), c, loc);
             }
+            if target is .missing { self.missing_name = true; }
             self.reject(id, "unresolved_value", "unknown value");
             return null;
         }
@@ -1023,6 +1040,7 @@ public struct Frontend: Movable {
         if target is .missing {
             if (string.equal(name, "assert")) { return self.assertion(p, body, block, locals, id, call); }
             if p.scalar(name) is .some(t) { return self.numeric_call(p, body, block, locals, id, call, t); }
+            self.missing_name = true;
             if self.unit().get(call.callee).data is .name_expr(expr)
                 && self.unit().get(expr.value).data is .path(path) && path.segments.length > 1 {
                 self.reject(call.callee, "unresolved_value", "unknown module member");
@@ -1130,7 +1148,7 @@ public struct Frontend: Movable {
         if expr is .some(node) {
             _ hint = locals.result;
             value = self.expression(p, body, block, locals, node, hint);
-            guard value is .some(v) else { return p.terminated(body, block$.get()) && self.diagnostics.empty(); }
+            guard value is .some(v) else { return p.terminated(body, block$.get()) && self.store.diagnostics.empty(); }
             if (locals.result != null && body.type_of(v) != locals.result) {
                 if (locals.global_initializer && !locals.explicit_block) {
                     return self.reject(node, "global_initializer_type_mismatch", "global initializer type mismatch");
@@ -1320,7 +1338,7 @@ public struct Frontend: Movable {
     ) {
         if (self.lower_statement(p, body, block, locals, id, start)) { return true; }
         // 子表达式的所有路径都提前退出时，没有可赋给目标的值，也没有后续写入。
-        if (!self.diagnostics.empty()) { return false; }
+        if (!self.store.diagnostics.empty()) { return false; }
         if (p.terminated(body, block$.get())) { return true; }
         return self.reject(id, "missing_statement_value", "expected a value on the continuing path");
     }
@@ -1507,7 +1525,7 @@ public struct Frontend: Movable {
         } else {
             ir.Attribute[1] attrs = [f.signature];
             body = ir.Body.create(p.ctx$.mut_ref(), p.source.func, loc, attrs[..]);
-            if (!self.build(p, f, body$.mut_ref()) || !self.diagnostics.empty()) { return false; }
+            if (!self.build(p, f, body$.mut_ref()) || !self.store.diagnostics.empty()) { return false; }
             if (!self.validate(p, body$.mut_ref(), output)) { return false; }
             if (output == .check) { return true; }
         }
@@ -1545,8 +1563,58 @@ public struct Frontend: Movable {
     }
 
     Bool collect(Self&! self, convert.Pipeline&! p) {
+        if (!self.register(p, 0, 0)) { return false; }
+        if (!self.forward_aliases(p)) { return false; }
+        while self.selections.len() != 0 {
+            if (!self.select_modules(p)) { return false; }
+        }
+        return true;
+    }
+
+    /// 条件可引用稍后才选出的模块。原地保留缺少名字的任务，一整轮无进展时保留最后一次诊断。
+    Bool select_modules(Self&! self, convert.Pipeline&! p) {
+        Binding[0] empty = [];
+        Int i! = 0;
+        Int pending! = 0;
+        while i < self.selections.len() {
+            _ binding = self.selections.get(i);
+            i += 1;
+            self.current = binding.owner;
+            self.missing_name = false;
+            _ start = self.store.diagnostics.len();
+            _ result = self.evaluate_value(p, binding.path, p.namespace_type, empty[..]);
+            guard result is .some(value) else {
+                if (!self.missing_name || pending + 1 == self.selections.len()) { return false; }
+                self.store.diagnostics.truncate(start);
+                self.selections.set(pending, binding);
+                pending += 1;
+                continue;
+            }
+            if (!self.bind_module(p, binding, ast.AstId(Int(value.bits)))) { return false; }
+            if (!self.forward_aliases(p)) { return false; }
+        }
+        self.selections.truncate(pending);
+        return self.forward_aliases(p);
+    }
+
+    /// 在初始化区域执行完毕后才扩展模块图，避免构造两侧分支时读取未选中的文件。
+    Bool bind_module(Self&! self, convert.Pipeline&! p, names.Alias binding, ast.AstId id) {
+        guard self.unit().get(id).data is .import_expr(dep) else {
+            self.symbols.aliases.add(names.Alias(owner = binding.owner, name = binding.name, path = id,
+                exported = binding.exported, flatten = binding.flatten));
+            return true;
+        }
+        _ first = self.graph.count();
+        _ edge = self.graph.imports.len();
+        if (!self.graph.connect(self.store, binding.owner, dep, binding.name, binding.exported, binding.flatten)) {
+            return false;
+        }
+        return self.graph.discover(self.store, first) && self.register(p, first, edge);
+    }
+
+    Bool register(Self&! self, convert.Pipeline&! p, Int first, Int start) {
         self.symbols.open(p.ctx$.mut_ref(), self.graph.count());
-        for Int owner in 0..self.graph.count() {
+        for Int owner in first..self.graph.count() {
             self.current = owner;
             _ id = self.unit().root$.some();
             guard self.unit().get(id).data is .root(root) else { return self.unsupported(id); }
@@ -1555,7 +1623,7 @@ public struct Frontend: Movable {
                 if (!self.declare(p, item)) { return false; }
             }
         }
-        for edge in self.graph.imports.slice() {
+        for edge in self.graph.imports.slice()[start..] {
             if (edge.flatten) { continue; }
             self.current = edge.owner;
             _ name = self.graph.import_name(edge);
@@ -1563,7 +1631,7 @@ public struct Frontend: Movable {
                 return self.reject(edge.path, "duplicate_declaration", "conflicting module name");
             }
         }
-        return self.forward_aliases(p);
+        return true;
     }
 
     /// 只传播已解析的公开声明，直到名称表和可见性稳定。文件环无需递归展开。
@@ -1586,6 +1654,7 @@ public struct Frontend: Movable {
                 if (!self.forward_alias(p, binding, target)) { return false; }
             }
             if (before != self.symbols.revision) { continue; }
+            if (self.selections.len() != 0) { return true; }
             guard pending is .some(binding) else { return true; }
             self.current = binding.owner;
             _ unresolved = self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, binding.path);

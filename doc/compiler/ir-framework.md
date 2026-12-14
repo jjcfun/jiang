@@ -26,17 +26,23 @@ done
 `--dump-llvm` 输出方言操作，`--emit-llvm` 输出 LLVM 文本。独立入口目前处理多文件函数、
 标量绑定、字面量、算术、比较、位置实参直接调用和返回。仅做 `--check` 时可检查无入口的库文件。
 
-- `--dump-signatures` 输出已登记的签名属性，不构造函数体。`--function 名称` 可限定签名打印、
+- `--dump-signatures` 输出已登记的签名属性，仅在计算条件导入时按需构造函数体。`--function 名称` 可限定签名打印、
   `--check` 或方言打印的范围。仍会解析整个文件、收集全部声明。检查调用时只取被调函数的签名。
   发射 LLVM 文本和生成可执行文件时必须检查所有函数。
 - [文件加载器](../../src/compiler/rebuild/modules.jiang)按导入方所在目录解析文件，按规范路径去重。
-  先收集导入图，再登记各模块的声明和签名，因此文件导入环可以调用彼此的函数。
+  每批先收集静态导入图，再登记新增模块的声明和签名，因此文件导入环可以调用彼此的函数。
   [模块名称空间](../../src/compiler/rebuild/names.jiang)使用 IR 符号作用域。限定路径逐段检查可见性，
   支持默认文件名、显式别名、声明别名、公开转导出和通配导入。转导出保留原声明身份，
   通配路径重复引用同一声明时去重，同名不同声明报错。见[模块调用](../../test/rebuild/run/module_calls.jiang)
   和[文件环](../../test/rebuild/run/module_cycle.jiang)。
+- [条件导入](../../test/rebuild/run/module_conditional.jiang)复用常量求值的控制流、局部存储和函数调用。
+  `jiang.lang.module_candidate` 产生 `!jiang.lang.namespace`，记录当前文件里的候选表达式。
+  两侧分支均须通过类型检查。编译期求值器返回选中的候选后，加载器才解析对应路径或展开已有模块。
+  该操作没有 LLVM 转换规则。新增模块可以继续选择依赖，具名和通配转导出沿用相同的可见性检查。
+  [前向依赖](../../test/rebuild/run/module_conditional_forward.jiang)在其他选择完成后重试，
+  整轮没有进展则报告缺失的名字。
 - `--function` 可以从入口按公开路径选择函数。`--dump-ast` 仅解析入口文件。
-  其他模式每次重新加载所有可达文件，签名变化会重新检查调用方。尚未接入持久化缓存和条件导入。
+  其他模式每次重新加载所有可达文件，签名变化会重新检查调用方。尚未接入持久化缓存。
   `main` 必须直接声明在入口文件内。
 - 传入目录时，[配置读取](../../src/compiler/rebuild/manifest.jiang)遍历内置 `#package` 或
   `#jiang.package` 生成的 AST，读取静态包名、版本、类型、入口及具名依赖。
