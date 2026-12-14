@@ -616,7 +616,13 @@ IR 框架提供会话内的方言登记与函数体构造。
 `extend Type: Trait` 检查需求签名和公开性，可复用固有方法或采用默认方法。
 泛型实例键记录[调用方选中的扩展](../../test/rebuild/run/conformance_modules.jiang)，
 转发与编译期求值沿用该实现。同名的普通扩展不能满足约束。
-Trait 自身的泛型参数、关联项和动态派发仍待接入。
+
+[关联类型](../../test/rebuild/run/assoc_qualified.jiang)由所属 Trait 的声明符号区分。
+`T: Source<Item = Int>` 与 `T.[Source].Item == Int` 提供相同的类型等式。
+没有等式时，两个形参各自的 `Item` 保持独立，实例化时根据选中的实现确定布局和借用位置。
+[嵌套名义类型](../../test/lang/generic/check/associated_type_nested_signature.jiang)按替换后的完整实参重新绑定。
+核心 `Iterator`、`Sequence`、`Collection` 和 `Contiguous` 复用这些规则。
+Trait 自身的泛型参数、关联常量和动态派发仍待接入。
 
 [函数与方法重载](../../src/compiler/dialect/jiang/sema/overload.jiang)共享名称，每个候选保留独立的签名和可见性。
 调用先检查标签、默认参数和约束，再按实参类型匹配。返回类型和返回借用契约不参与选择。

@@ -33,7 +33,14 @@ cases="$cases|generic/fail/array_count_local_value_not_const_generic"
 cases="$cases|generic/run/recursive_instance_worklist"
 cases="$cases|generic/check/(call_and_where|explicit_self_trait_method|generic_param_duplicate_inline_where_bound)"
 cases="$cases|generic/check/(negative_trait_bound|trait_static_without_keyword|where_bound_(forwarded_call|method))"
-cases="$cases|generic/fail/trait_method_signature_mismatch"
+cases="$cases|generic/fail/trait_method_(signature|parameter_lifetime)_mismatch"
+cases="$cases|generic/check/associated_type_(nested_signature|struct_direct_impl|where_projection)"
+cases="$cases|generic/check/(builtin_contiguous_trait|trait_list_assoc_binding|where_trait_assoc_binding_call)"
+cases="$cases|generic/fail/(associated_constraint_requires_trait|associated_type_(bound|where_projection)_not_satisfied)"
+cases="$cases|generic/fail/(missing_associated_type_impl|projected_associated_type_missing)"
+cases="$cases|generic/fail/(trait_bound_assoc_binding_missing|where_trait_assoc_binding_call_mismatch)"
+cases="$cases|generic/fail/trait_companion_associated_(any|receiver|vtable)"
+cases="$cases|lifetime/check/trait_associated_lifetime_contract"
 cases="$cases|generic/fail/(generic_param_inline_bound_unsatisfied|missing_trait_method_impl|trait_parent_cycle)"
 cases="$cases|generic/run/trait_(default_method|default_method_generic_bound|overloaded_default_method)"
 cases="$cases|generic/run/(generic_trait_method_static_dispatch|generic_hasher_method)"
@@ -1219,6 +1226,14 @@ test "$(grep -c '^core.func.func(.*@read::@instance' "$work/conformance.core")" 
 test "$(grep -c '^core.func.func(.*@relay::@instance' "$work/conformance.core")" -eq 4
 test "$(grep -c '^core.func.func(.*@borrow::@instance' "$work/conformance.core")" -eq 2
 if grep -Eq '[.]bound[.]|jiang.sema.param' "$work/conformance.core"; then exit 1; fi
+
+# 未显式绑定的关联类型由各接收者分别确定。具体布局必须在进入公共方言前就绪。
+src=test/rebuild/run/assoc_unbound.jiang
+"$JIANGC" --dump-core -o "$work/projections.core" "$src"
+test "$(grep -c '^core.func.func(.*@width::@instance' "$work/projections.core")" -eq 2
+grep -q '^core.func.func(.*@width::@instance.*!core.arith.ui<8>' "$work/projections.core"
+grep -q '^core.func.func(.*@width::@instance.*!core.arith.ui<64>' "$work/projections.core"
+if grep -Eq 'projection[.]|jiang.sema.param' "$work/projections.core"; then exit 1; fi
 
 # 泛型需求先绑定接收者，再把方法实参转交实现。直接调用和泛型转发共享具体实例。
 src=test/rebuild/run/require_dispatch.jiang

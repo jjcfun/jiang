@@ -71,8 +71,8 @@ struct PendingSignature: Copyable {
 enum BodyContract { absent, pending, ready }
 
 struct Declaration: Copyable {
-    /// 抽象方法所属的 Trait，供具体实例沿用调用方选定的实现。
-    ir.Symbol? requirement! = null;
+    /// 保留原始需求，实例化时用具体实现重新绑定 Self 和关联类型。
+    Int? requirement! = null;
     Int? extension = null;
     generics.Scope? scope! = null;
     Int? condition = null;
@@ -217,7 +217,8 @@ public struct Frontend: Movable {
     list.ArrayList<PendingSignature> pending!;
     list.ArrayList<records.Record> records!;
     list.ArrayList<traits.Declaration> traits! = list.ArrayList<traits.Declaration>();
-    list.ArrayList<Int> requirements! = list.ArrayList<Int>();
+    list.ArrayList<traits.Method> requirements! = list.ArrayList<traits.Method>();
+    list.ArrayList<traits.Associated> projections! = list.ArrayList<traits.Associated>();
     ir.Type? method_subject! = null;
     Int? body_group! = null;
     Int? extending! = null;
@@ -274,9 +275,10 @@ public struct Frontend: Movable {
     @life(return: self.a)
     UInt8[]& spelling(self, ast.AstId id) { return self.graph.spelling(self.current, id); }
 
-    ir.Location location(self, ast.AstId id) {
-        _ span = self.unit().get(id).span;
-        return ir.Location(source = self.unit().source_id.to_index(), start = span.start, length = span.length);
+    ir.Location location(self, ast.AstId id, Int? owner = null) {
+        _ unit = self.graph.unit(if owner is .some(i) { i } else { self.current });
+        _ span = unit.get(id).span;
+        return ir.Location(source = unit.source_id.to_index(), start = span.start, length = span.length);
     }
 
     Bool reject_at(Self&! self, ir.Location loc, UInt8[]& code, UInt8[]& message) {
@@ -653,6 +655,8 @@ public struct Frontend: Movable {
                 if record is .some(index) { return self.records.ref_at(index).t; }
                 if (self.method_subject != null) { return self.method_subject; }
             }
+            if named.args.length == 0 && (self.method_subject != null || record != null) && !self.projections.empty()
+                && self.signature_projection(p, named.path, record) is .some(t) { return t; }
             if self.declared_type(p, id) is .some(t) { return t; }
             _ target = self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, id);
             if target is .record_template(template, _) {
@@ -696,6 +700,9 @@ public struct Frontend: Movable {
         guard self.unit().get(ref).data is .type_ref(raw) && raw.layer == .raw_pointer
             && raw.sentinel_kind == .none
             && self.value_type(p, raw.base, record, scope = scope) is .some(element) else { return null; }
+        // 关联类型仍是签名中的占位符，具体实现必须用合法的裸指针元素重新声明。
+        if sema.parameter_symbol(p.ctx$.ref(), element) is .some(symbol)
+            && self.symbols.target(symbol) is .associated_type(_) { return p.pointer_type(element, writable); }
         if (!self.raw_element(p, element)) { return null; }
         return p.pointer_type(element, writable);
     }
@@ -791,9 +798,18 @@ public struct Frontend: Movable {
             self.templates.mut_ref_at(active.index).rebuild = true;
         }
         guard self.explicit_binding(p, source, args, record, scope) is .some(raw) else { return null; }
+        return self.bind_nominal(p, template, raw, self.location(id));
+    }
+
+    Int? bind_nominal(
+        Self&! self, convert.Pipeline&! p, Int template, sema.Instance raw, ir.Location loc
+    ) {
+        _ source = self.templates.get(template);
+        _ prototype = source.prototype$.some();
+        _ enumeration = self.symbols.target(source.symbol) is .enumeration(_);
         if (source.unchanged(p.ctx$.mut_ref(), raw)) { return prototype; }
         list.ArrayList<ir.Parameter> providers! = list.ArrayList<ir.Parameter>();
-        if (!self.check_binding(p, source, raw, self.location(id), providers$.mut_ref())) { return null; }
+        if (!self.check_binding(p, source, raw, loc, providers$.mut_ref())) { return null; }
         _ binding = raw.with_implementations(p.ctx$.mut_ref(), providers.slice());
         _ key = binding.key(p.ctx$.mut_ref()).index;
         if self.instances.get(key) is .some(found) {
@@ -805,13 +821,16 @@ public struct Frontend: Movable {
         if (depth > 64) {
             UInt8[]& message = if enumeration { "generic enum instance chain is too deep" }
                 else { "generic record instance chain is too deep" };
-            self.reject(id, "generic_instantiation_depth_exceeded", message);
+            self.reject_at(loc, "generic_instantiation_depth_exceeded", message);
             return null;
         }
         _ index = if enumeration { self.enums.len() } else { self.records.len() };
         _ target = if enumeration { names.Target.enumeration(index) } else { names.Target.record(index) };
         _ entry = source.instance_symbol(p.ctx$.mut_ref(), self.symbols$.mut_ref(), binding, target);
-        guard entry is .some(symbol) else { self.unsupported(id); return null; }
+        guard entry is .some(symbol) else {
+            self.reject_at(loc, "unsupported_syntax", "cannot bind nominal type");
+            return null;
+        }
         _ regions = self.schemas.get(source.symbol.index)$.some().regions;
         _ symbolic = self.symbolic_binding(p, source, binding);
         _ active = generics.Scope(index = template, binding = binding, depth = if symbolic { 0 } else { depth },
@@ -878,6 +897,10 @@ public struct Frontend: Movable {
         _ members = self.records.ref_at(index).syntax.members;
         for Int i in self.records.ref_at(index).next_member..members.length {
             _ child = self.unit().child_at(members, i);
+            if (self.associated_syntax(child) != null) {
+                self.records.mut_ref_at(index).next_member = i + 1;
+                continue;
+            }
             guard self.unit().get(child).data is .member_decl(m) else { return self.unsupported(child); }
             if (!(self.unit().get(m.body).data is .field_decl(_))) {
                 _ next = PendingSignature(owner = self.current, id = child, record = index);
@@ -902,8 +925,13 @@ public struct Frontend: Movable {
             self.records.mut_ref_at(index).resolving = false;
             return null;
         }
+        if (syntax.traits.length != 0 && !self.record_associated(p, index, syntax)) {
+            self.records.mut_ref_at(index).resolving = false;
+            return null;
+        }
         for Int i in 0..syntax.members.length {
             _ id = self.unit().child_at(syntax.members, i);
+            if (syntax.traits.length != 0 && self.associated_syntax(id) != null) { continue; }
             if (!self.declare_fields(p, index, id)) {
                 _ key = self.records.ref_at(index).symbol.index;
                 self.schemas.get_mut(key)$.some().reset_layout();
@@ -1251,7 +1279,151 @@ public struct Frontend: Movable {
             diagnostics = self.store.diagnostics$.mut_ref(), declarations = self.traits$.mut_ref());
     }
 
+    /// 先登记类型符号，约束和签名在所有模块的名称可见后再解析。
+    Bool declare_associated(Self&! self, convert.Pipeline&! p, ir.Symbol parent, ast.AstRange members) {
+        _ d = sema.dialect(p.ctx$.mut_ref());
+        for Int i in 0..members.length {
+            _ id = self.unit().child_at(members, i);
+            guard self.associated_syntax(id) is .some(a) else { continue; }
+            if (a.is_const || a.value != null || a.const_value != null) { return self.unsupported(id); }
+            _ label = self.spelling(a.name);
+            if (string.equal(label, "Any") || string.equal(label, "Receiver") || string.equal(label, "VTable")) {
+                return self.reject(a.name, "trait_companion_type_reserved", "reserved trait companion name");
+            }
+            _ kind = names.Target.associated_type(self.projections.len());
+            guard self.symbols.declare(p.ctx$.mut_ref(), self.current, label, kind, true, parent) is .some(symbol)
+                else { return self.reject(a.name, "duplicate_def", "duplicate associated type"); }
+            _ t = sema.type_parameter(p.ctx$.mut_ref(), d, symbol);
+            _ attrs = self.attributes(id);
+            self.projections.add(traits.Associated(formal = t, syntax = a, attributes = attrs));
+        }
+        return true;
+    }
+
+    ast.AssocTypeData? associated_syntax(self, ast.AstId id) {
+        _ data = self.unit().get(id).data;
+        if data is .assoc_type(a) { return a; }
+        if data is .member_decl(m) && self.unit().get(m.body).data is .assoc_type(a) { return a; }
+        return null;
+    }
+
+    ir.Type? associated_key(self, convert.Pipeline& p, ir.Symbol parent, UInt8[]& label) {
+        guard p.ctx.lookup(parent, label) is .some(symbol)
+            && self.symbols.target(symbol) is .associated_type(i) else { return null; }
+        return self.projections.get(i).formal;
+    }
+
+    ir.Type? associated_member(
+        Self&! self, convert.Pipeline& p, ir.Attribute? set, ast.AstId name, Bool required
+    ) {
+        ir.Type? found! = null;
+        if set is .some(bounds) {
+            for item in p.ctx.arguments(bounds) {
+                guard item is .symbol_ref(parent)
+                    && self.associated_key(p, parent, self.spelling(name)) is .some(t) else { continue; }
+                if (found != null && found != t) {
+                    self.reject(name, "ambiguous_associated_type", "qualify the associated type with its trait");
+                    return null;
+                }
+                found = t;
+            }
+        }
+        if (found == null && required) { self.reject(name, "unresolved_associated_item", "unknown associated type"); }
+        return found;
+    }
+
+    ir.Type? signature_projection(Self&! self, convert.Pipeline& p, ast.AstId path, Int? record) {
+        ast.AstId name! = path;
+        if self.unit().get(path).data is .path(parts) && parts.segments.length > 1 {
+            _ head = self.unit().child_at(parts.segments, 0);
+            if (parts.segments.length != 2 || !string.equal(self.spelling(head), "Self")) { return null; }
+            name = self.unit().child_at(parts.segments, 1);
+        }
+        if record is .some(i) {
+            _ set = self.records.ref_at(i).traits;
+            guard self.associated_member(p, set, name, false) is .some(key) else { return null; }
+            return self.records.ref_at(i).projections.get(p.ctx$.ref(), key);
+        }
+        if self.extending is .some(i) {
+            _ group = self.extensions.groups.get(i);
+            guard self.associated_member(p, group.traits, name, false) is .some(key) else { return null; }
+            return group.projections.get(p.ctx$.ref(), key);
+        }
+        guard self.method_subject is .some(t) && self.parameter_bounds(t, self.assumed) is .some(bounds)
+            && self.associated_member(p, bounds.named, name, false) is .some(key) else { return null; }
+        if bounds.projections.get(p.ctx$.ref(), key) is .some(actual) { return actual; }
+        return key;
+    }
+
+    ir.Type? associated_target(Self&! self, convert.Pipeline& p, ir.Attribute? set, ast.AstId path) {
+        guard self.unit().get(path).data is .path(parts) && parts.segments.length > 1
+            else { return self.associated_member(p, set, path, true); }
+        ast.AstRange rest! = parts.segments;
+        _ target = self.symbols.prefix(p.ctx$.ref(), self.graph, self.current, rest$.mut_ref());
+        if target is .trait_decl(index) && rest.length == 1 {
+            _ parent = self.traits.get(index).symbol;
+            _ name = self.unit().child_at(rest, 0);
+            if (constraints.contains(p.ctx$.ref(), set, .symbol_ref(parent))) {
+                return self.associated_member(p, self.traits.get(index).implied$.some().named, name, true);
+            }
+        }
+        self.reject(path, "unresolved_associated_item", "expected an implemented trait and associated type");
+        return null;
+    }
+
+    Bool bind_associated(
+        Self&! self, convert.Pipeline&! p, ir.Type key, ast.AstId value, constraints.Associated&! types,
+        Bool implementation
+    ) {
+        if (implementation && types.get(p.ctx$.ref(), key) != null) {
+            return self.reject(value, "duplicate_def", "duplicate associated type implementation");
+        }
+        guard self.value_type(p, value) is .some(t) else { return self.type_error(p, value); }
+        if (types.bind(p.ctx$.mut_ref(), key, t)) { return true; }
+        return self.reject(value, "generic_constraint_not_satisfied", "conflicting associated types");
+    }
+
+    Bool associated_members(
+        Self&! self, convert.Pipeline&! p, ir.Attribute? set, ast.AstRange members, constraints.Associated&! types
+    ) {
+        for Int i in 0..members.length {
+            _ id = self.unit().child_at(members, i);
+            guard self.associated_syntax(id) is .some(a) else { continue; }
+            guard a.value is .some(value) && !a.is_const else { return self.unsupported(id); }
+            guard self.associated_target(p, set, a.name) is .some(key)
+                && self.bind_associated(p, key, value, types, true) else { return false; }
+        }
+        return true;
+    }
+
+    Bool bound_arguments(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, constraints.Associated&! types, Bool implementation
+    ) {
+        _ data = self.unit().get(id).data;
+        if data is .type_bound_intersection(pair) {
+            return self.bound_arguments(p, pair.left, types, implementation)
+                && self.bound_arguments(p, pair.right, types, implementation);
+        }
+        guard data is .trait_bound(b) && b.args.length != 0 else { return true; }
+        guard self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, b.path) is .trait_decl(index)
+            && self.traits.get(index).implied is .some(bounds) else { return self.unsupported(id); }
+        for Int i in 0..b.args.length {
+            _ child = self.unit().child_at(b.args, i);
+            guard self.unit().get(child).data is .assoc_type_binding(a) else { return self.unsupported(child); }
+            guard self.associated_member(p, bounds.named, a.name, true) is .some(key)
+                && self.bind_associated(p, key, a.value, types, implementation) else { return false; }
+        }
+        return true;
+    }
+
     Bool type_bounds(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, constraints.Bounds&! required, ast.AstId? subject = null
+    ) {
+        if (!self.resolve_bounds(p, id, required, subject)) { return false; }
+        return subject != null || self.bound_arguments(p, id, required.projections$.mut_ref(), false);
+    }
+
+    Bool resolve_bounds(
         Self&! self, convert.Pipeline&! p, ast.AstId id, constraints.Bounds&! required, ast.AstId? subject = null
     ) {
         _ owner = self.current;
@@ -1288,6 +1460,18 @@ public struct Frontend: Movable {
         return true;
     }
 
+    Bool record_associated(Self&! self, convert.Pipeline&! p, Int index, ast.NominalData n) {
+        constraints.Associated types! = constraints.Associated();
+        for Int i in 0..n.traits.length {
+            _ id = self.unit().child_at(n.traits, i);
+            if (!self.bound_arguments(p, id, types$.mut_ref(), true)) { return false; }
+        }
+        _ set = self.records.ref_at(index).traits;
+        if (!self.associated_members(p, set, n.members, types$.mut_ref())) { return false; }
+        self.records.mut_ref_at(index).projections = types;
+        return true;
+    }
+
     Bool record_traits(Self&! self, convert.Pipeline&! p, Int index, ast.NominalData n) {
         constraints.Bounds bounds! = constraints.Bounds();
         if (!self.nominal_bounds(p, n.name, n.traits, bounds$.mut_ref())) { return false; }
@@ -1307,6 +1491,35 @@ public struct Frontend: Movable {
         return true;
     }
 
+    Bool associated_bounds(Self&! self, convert.Pipeline&! p, traits.Declaration decl) {
+        for Int i in decl.first_type..decl.first_type + decl.type_count {
+            _ a = self.projections.get(i);
+            _ clauses = a.syntax.constraints;
+            _ label = self.spelling(a.syntax.name);
+            for item in p.ctx.arguments(decl.implied$.some().named$.some()) {
+                if item is .symbol_ref(parent) && parent != decl.symbol
+                    && self.associated_key(p, parent, label) != null {
+                    return self.reject(a.syntax.name, "duplicate_def", "associated type already declared by parent");
+                }
+            }
+            constraints.Bounds required! = constraints.Bounds();
+            for Int j in 0..clauses.length {
+                _ id = self.unit().child_at(clauses, j);
+                if (!self.type_bounds(p, id, required$.mut_ref())) { return false; }
+            }
+            for Int j in 0..a.attributes.length {
+                _ id = self.unit().child_at(a.attributes, j);
+                guard self.unit().get(id).data is .where_projection_equal(c)
+                    && string.equal(self.spelling(c.param), self.spelling(a.syntax.name)) else {
+                    return self.unsupported(id);
+                }
+                if (!self.projection_bound(p, c, required$.mut_ref())) { return false; }
+            }
+            self.bounds.set(a.formal.index, required);
+        }
+        return true;
+    }
+
     /// Trait 方法与类型成员使用同一签名和借用契约。抽象声明只参与检查，不进入发射队列。
     Bool declare_requirements(Self&! self, convert.Pipeline&! p) {
         for Int i in 0..self.traits.len() {
@@ -1317,25 +1530,74 @@ public struct Frontend: Movable {
             self.current = decl.owner;
             self.bounds.set(decl.subject.index, decl.implied$.some());
             self.method_subject = decl.subject;
+            if (!self.associated_bounds(p, decl)) { return false; }
             _ members = decl.syntax.members;
             for Int j in 0..members.length {
                 _ id = self.unit().child_at(members, j);
+                if (self.associated_syntax(id) != null) { continue; }
                 guard self.unit().get(id).data is .member_decl(m)
                     && self.unit().get(m.body).data is .function_decl(f) else { return self.unsupported(id); }
                 if (!self.method_signature(p, null, id, f, false)) { return false; }
-                self.requirements.add(self.functions.len() - 1);
+                self.requirements.add(traits.Method(index = self.functions.len() - 1, id = id, parent = decl.symbol));
             }
+            _ count = self.requirements.len() - self.traits.get(i).first;
+            self.traits.mut_ref_at(i).count = count;
             self.method_subject = null;
         }
         return true;
     }
 
+    /// 名义实参即使不参与布局也决定符号。先绑定嵌套实参，再替换整个名义类型。
+    Bool rebind_nominals(
+        Self&! self, convert.Pipeline&! p, ir.Type t, ir.Location loc, list.ArrayList<ir.Replacement>&! items
+    ) {
+        if (!self.dependent(p, t, true)) { return true; }
+        guard self.nominal_scope(p, t) is .some(scope) && scope.binding is .some(binding) else {
+            for Int i in 0..p.ctx.arguments(t).length {
+                if p.ctx.arguments(t)[i] is .type_ref(child)
+                    && !self.rebind_nominals(p, child, loc, items) { return false; }
+            }
+            return true;
+        }
+        _ source = self.templates.get(scope.index);
+        for Int i in 0..source.parameters.length {
+            guard source.formal(p.ctx$.mut_ref(), i) is .some(formal) else { continue; }
+            _ arg = binding.resolve(p.ctx$.ref(), formal);
+            if (!self.rebind_nominals(p, arg, loc, items)) { return false; }
+        }
+        ir.Substitution mapping! = ir.Substitution(items.slice());
+        _ actual = binding.substitute(p.ctx$.mut_ref(), mapping$.mut_ref());
+        guard self.bind_nominal(p, scope.index, actual, loc) is .some(i) else { return false; }
+        _ target = if self.record_index(p, t) != null { self.records.ref_at(i).t } else { self.enums.get(i).t };
+        items.add(.type_ref(t, target$.some()));
+        return true;
+    }
+
+    ir.OperationName? requirement_call(
+        Self&! self, convert.Pipeline&! p, Declaration method, ir.Type subject, constraints.Associated types
+    ) {
+        ir.Replacement[1] receiver = [.type_ref(method.subject$.some(), subject)];
+        if (types.attribute() == null) { return p.substitute(method.call, receiver[..]); }
+        list.ArrayList<ir.Replacement> items! = list.ArrayList<ir.Replacement>();
+        items.add(receiver[0]);
+        types.replacements(p.ctx$.ref(), items$.mut_ref());
+        _ sig = p.ctx.signature(method.call);
+        _ loc = self.location(method.name, method.owner);
+        for Int i in 0..sig.inputs {
+            _ t = p.ctx.input(sig, i);
+            if (!self.rebind_nominals(p, t, loc, items$.mut_ref())) { return null; }
+        }
+        _ result = p.ctx.output(sig, 0);
+        if (!self.rebind_nominals(p, result, loc, items$.mut_ref())) { return null; }
+        return p.substitute(method.call, items.slice());
+    }
+
     /// Self 绑定后可能不再含借用，也可能展开为多个位置。必须在实际形状上重新解释声明契约。
     Declaration? bind_requirement(
-        Self&! self, convert.Pipeline&! p, Declaration method, ir.Type subject, ir.Symbol symbol
+        Self&! self, convert.Pipeline&! p, Declaration method, ir.Type subject, ir.Symbol symbol,
+        constraints.Associated types
     ) {
-        ir.Replacement[1] items = [.type_ref(method.subject$.some(), subject)];
-        _ call = p.substitute(method.call, items[..]);
+        guard self.requirement_call(p, method, subject, types) is .some(call) else { return null; }
         _ sig = p.ctx.signature(call);
         _ result = p.ctx.output(sig, 0);
         list.ArrayList<ir.Type> inputs! = list.ArrayList<ir.Type>(sig.inputs);
@@ -1383,10 +1645,9 @@ public struct Frontend: Movable {
 
     /// 默认实现留在声明实现的作用域内，方法体的模块和参数名仍来自 Trait。
     Bool use_default(
-        Self&! self, convert.Pipeline&! p, traits.Declaration decl, Int position, traits.Extension target
+        Self&! self, convert.Pipeline&! p, traits.Declaration decl, ast.AstId id, traits.Extension target
     ) {
         _ unit = self.graph.unit(decl.owner);
-        _ id = unit.child_at(decl.syntax.members, position);
         guard unit.get(id).data is .member_decl(m) && unit.get(m.body).data is .function_decl(f)
             else { return self.unsupported(target.name); }
         _ previous = self.current;
@@ -1425,13 +1686,14 @@ public struct Frontend: Movable {
     Bool check_requirements(Self&! self, convert.Pipeline&! p, traits.Declaration decl, traits.Extension target) {
         _ symbol = target.symbol;
         _ name = target.name;
-        for Int i in decl.first..decl.first + decl.syntax.members.length {
-            _ base = self.functions.get(self.requirements.get(i));
+        for Int i in decl.first..decl.first + decl.count {
+            _ base = self.functions.get(self.requirements.get(i).index);
             _ key = func.symbol(p.ctx$.ref(), base.signature)$.some();
-            guard self.bind_requirement(p, base, target.t, key) is .some(method) else { return false; }
+            guard self.bind_requirement(p, base, target.t, key, target.projections) is .some(method)
+                else { return false; }
             guard self.implementation_for(p, method, target) is .some(index) else {
                 if (base.block != null && (target.group != null || self.record_index(p, target.t) != null)) {
-                    if (!self.use_default(p, decl, i - decl.first, target)) { return false; }
+                    if (!self.use_default(p, decl, self.requirements.get(i).id, target)) { return false; }
                     continue;
                 }
                 _ label = self.graph.spelling(method.owner, method.name);
@@ -1452,8 +1714,31 @@ public struct Frontend: Movable {
     Bool validate_record_traits(Self&! self, convert.Pipeline&! p, Int record) {
         _ base = self.records.ref_at(record);
         guard base.traits is .some(bounds) else { return true; }
-        _ target = traits.Extension(symbol = base.symbol, traits = bounds, t = base.t$.some(), name = base.syntax.name);
+        _ target = traits.Extension(symbol = base.symbol, traits = bounds, t = base.t$.some(),
+            name = base.syntax.name, projections = base.projections);
         return self.validate_implementation(p, target);
+    }
+
+    Bool validate_associated(
+        Self&! self, convert.Pipeline&! p, traits.Declaration decl, traits.Extension target
+    ) {
+        for Int i in decl.first_type..decl.first_type + decl.type_count {
+            _ formal = self.projections.get(i).formal;
+            guard target.projections.get(p.ctx$.ref(), formal) is .some(t) else {
+                return self.reject(target.name, "missing_associated_type_impl", "missing associated type");
+            }
+            constraints.Bounds required! = self.bounds.get(formal.index)$.some()$.get();
+            if (required.projections.attribute() != null) {
+                list.ArrayList<ir.Replacement> items! = list.ArrayList<ir.Replacement>();
+                target.projections.replacements(p.ctx$.ref(), items$.mut_ref());
+                required.projections.substitute(p.ctx$.mut_ref(), items.slice());
+            }
+            list.ArrayList<ir.Parameter> providers! = list.ArrayList<ir.Parameter>();
+            if (!self.satisfies(p, t, required, providers$.mut_ref())) {
+                return self.reject(target.name, "associated_type_bound_not_satisfied", "invalid associated type");
+            }
+        }
+        return true;
     }
 
     Bool validate_implementation(Self&! self, convert.Pipeline&! p, traits.Extension target) {
@@ -1470,7 +1755,8 @@ public struct Frontend: Movable {
                     return self.reject(target.name, "generic_constraint_not_satisfied", "missing built-in bound");
                 }
             }
-            if (!self.check_requirements(p, decl, target)) { return false; }
+            if (!self.validate_associated(p, decl, target)
+                || !self.check_requirements(p, decl, target)) { return false; }
         }
         return true;
     }
@@ -1479,7 +1765,7 @@ public struct Frontend: Movable {
         _ group = self.extensions.groups.get(index);
         guard group.traits is .some(bounds) else { return true; }
         _ target = traits.Extension(symbol = group.symbol, traits = bounds, t = group.subject$.some(),
-            name = group.syntax.target_type, group = index);
+            name = group.syntax.target_type, group = index, projections = group.projections);
         return self.validate_implementation(p, target);
     }
 
@@ -1516,7 +1802,7 @@ public struct Frontend: Movable {
     /// 即使没有类型采用默认方法，也只能使用 Trait 已声明的能力。
     Bool check_defaults(Self&! self, convert.Pipeline&! p) {
         for Int i in 0..self.requirements.len() {
-            _ f = self.functions.get(self.requirements.get(i));
+            _ f = self.functions.get(self.requirements.get(i).index);
             if (f.block == null) { continue; }
             self.current = f.owner;
             ir.Body body! = self.function_body(p, f);
@@ -1628,6 +1914,25 @@ public struct Frontend: Movable {
         return true;
     }
 
+    /// 显式投影与 Trait 内的命名绑定共享同一条等式，投影本身也要求接收者实现该 Trait。
+    Bool projection_bound(
+        Self&! self, convert.Pipeline&! p, ast.WhereProjectionEqualData c, constraints.Bounds&! required
+    ) {
+        _ target = self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, c.trait_path);
+        guard target is .trait_decl(i) else {
+            if target is .hidden { return self.reject(c.trait_path, "private_access", "trait is private"); }
+            return self.reject(c.trait_path, "expected_trait_bound", "expected a trait in projection");
+        }
+        traits.Resolver resolver! = self.trait_resolver();
+        if (!resolver.resolve(p, i)) { return false; }
+        _ implied = self.traits.get(i).implied$.some();
+        if (!required.inherit(p.ctx$.mut_ref(), implied)) {
+            return self.reject(c.param, "generic_constraint_not_satisfied", "contradictory projection");
+        }
+        guard self.associated_member(p, implied.named, c.assoc_name, true) is .some(key) else { return false; }
+        return self.bind_associated(p, key, c.value, required.projections$.mut_ref(), false);
+    }
+
     /// 先完成声明的形参符号表，再按源码顺序合并前置约束。只允许引用该声明自己的形参。
     Bool template_bounds(
         Self&! self, convert.Pipeline&! p, generics.Template source, ast.AstRange attributes
@@ -1650,17 +1955,23 @@ public struct Frontend: Movable {
             _ data = self.unit().get(id).data;
             if data is .where_equal(clause) && !self.constant_predicate(p, source, clause, true) { return false; }
             if data is .where_not_equal(clause) && !self.constant_predicate(p, source, clause, false) { return false; }
-            guard data is .where_type_bound(clause) else { continue; }
-            guard p.ctx.lookup(source.symbol, self.spelling(clause.param)) is .some(param) else {
+            ast.AstId name;
+            if data is .where_type_bound(c) { name = c.param; }
+            else if data is .where_projection_equal(c) { name = c.param; }
+            else { continue; }
+            guard p.ctx.lookup(source.symbol, self.spelling(name)) is .some(param) else {
                 if (source.record != null) { continue; }
-                return self.reject(clause.param, "unresolved_type", "expected a type parameter of this declaration");
+                return self.reject(name, "unresolved_type", "expected a type parameter of this declaration");
             }
             if (source.constant(p.ctx$.ref(), param) != null) {
-                return self.reject(clause.param, "unresolved_type", "a constant is not a type parameter");
+                return self.reject(name, "unresolved_type", "a constant is not a type parameter");
             }
             _ t = sema.type_parameter(p.ctx$.mut_ref(), d, param);
             constraints.Bounds required! = self.bounds.get(t.index)$.some()$.get();
-            if (!self.type_bounds(p, clause.bound, required$.mut_ref())) { return false; }
+            if data is .where_type_bound(c) && !self.type_bounds(p, c.bound, required$.mut_ref()) { return false; }
+            if data is .where_projection_equal(c)
+                && !self.projection_bound(p, c, required$.mut_ref()) { return false; }
+
             self.bounds.set(t.index, required);
         }
         return true;
@@ -1677,7 +1988,11 @@ public struct Frontend: Movable {
         if (self.templates.get(index).signature == null && !self.resolve_parameters(p, index)) { return false; }
         _ source = self.templates.get(index);
         _ start = self.constant_tests.len();
-        if (!self.template_bounds(p, source, self.attributes(source.id))) { return false; }
+        _ outer = self.active;
+        self.active = generics.Scope(index = index);
+        _ ok = self.template_bounds(p, source, self.attributes(source.id));
+        self.active = outer;
+        if (!ok) { return false; }
         self.templates.mut_ref_at(index).test_start = start;
         self.templates.mut_ref_at(index).test_count = self.constant_tests.len() - start;
         return true;
@@ -1905,6 +2220,12 @@ public struct Frontend: Movable {
                 regions = r.items;
                 continue;
             }
+            if attr is .where_projection_equal(_) {
+                if data is .function_decl(f) && f.generics != null { continue; }
+                if data is .extend_decl(e) && e.generics != null { continue; }
+                if data is .nominal_decl(n) && n.generics != null { continue; }
+                return self.unsupported(annotation);
+            }
             if data is .extend_decl(e) && e.generics != null && (attr is .where_equal(_)
                 || attr is .where_not_equal(_) || attr is .where_type_bound(_) || attr is .where_const(_)) { continue; }
             if data is .nominal_decl(n) && n.generics != null && (attr is .where_type_bound(_)
@@ -1961,8 +2282,8 @@ public struct Frontend: Movable {
             return true;
         }
         if data is .trait_decl(t) {
-            if (self.graph.core_traits == self.current && !string.equal(self.spelling(t.name), "Hasher")
-                && !string.equal(self.spelling(t.name), "Hashable")) { return true; }
+            if (self.graph.core_traits == self.current && (constraints.builtin(self.spelling(t.name)) != null
+                || string.equal(self.spelling(t.name), "Sendable"))) { return true; }
             if (t.generics != null) { return self.unsupported(t.name); }
             _ kind = names.Target.trait_decl(self.traits.len());
             _ label = self.spelling(t.name);
@@ -1970,7 +2291,10 @@ public struct Frontend: Movable {
             guard entry is .some(symbol) else { return self.reject(t.name, "duplicate_def", "duplicate trait"); }
             _ d = sema.dialect(p.ctx$.mut_ref());
             _ subject = sema.type_parameter(p.ctx$.mut_ref(), d, symbol);
-            self.traits.add(traits.Declaration(owner = self.current, symbol = symbol, syntax = t, subject = subject));
+            _ start = self.projections.len();
+            if (!self.declare_associated(p, symbol, t.members)) { return false; }
+            self.traits.add(traits.Declaration(owner = self.current, symbol = symbol, syntax = t, subject = subject,
+                first_type = start, type_count = self.projections.len() - start));
             return true;
         }
         if data is .nominal_decl(n) {
@@ -1981,6 +2305,7 @@ public struct Frontend: Movable {
             // 方法与普通函数一起等待布局完成。重试布局不重复登记方法。
             for Int i in 0..n.members.length {
                 _ child = self.unit().child_at(n.members, i);
+                if (self.associated_syntax(child) != null) { continue; }
                 guard self.unit().get(child).data is .member_decl(m) else { return self.unsupported(child); }
                 _ data = self.unit().get(m.body).data;
                 if data is .init_decl(_) { self.records.mut_ref_at(index).has_init = true; }
@@ -2179,6 +2504,13 @@ public struct Frontend: Movable {
             self.extensions.bind(index, target);
             t = target;
         }
+        if group.syntax.trait_path is .some(path) {
+            constraints.Associated types! = constraints.Associated();
+            _ set = self.extensions.groups.get(index).traits;
+            if (!self.bound_arguments(p, path, types$.mut_ref(), true)
+                || !self.associated_members(p, set, group.syntax.members, types$.mut_ref())) { return false; }
+            self.extensions.groups.mut_ref_at(index).projections = types;
+        }
         _ previous = self.method_subject;
         _ outer = self.extending;
         self.method_subject = t;
@@ -2353,7 +2685,7 @@ public struct Frontend: Movable {
                 if (!self.owner_bound(p, r, c.param, c.bound, condition$.mut_ref())) { return false; }
                 continue;
             }
-            if attr is .where_type_bound(_) || attr is .where_const(_)
+            if attr is .where_type_bound(_) || attr is .where_const(_) || attr is .where_projection_equal(_)
                 || attr is .where_equal(_) || attr is .where_not_equal(_) {
                 if (f.generics == null) { return self.unsupported(node); }
                 continue;
@@ -2938,6 +3270,13 @@ public struct Frontend: Movable {
         return true;
     }
 
+    constraints.Associated dispatch_types(self, convert.Pipeline& p, ir.Type actual, ir.Symbol? requirement) {
+        if requirement is .some(r) && self.supplied(p, actual, r) is .some(provider)
+            && self.symbols.target(provider) is .extension(i) { return self.extensions.groups.get(i).projections; }
+        if self.record_index(p, actual) is .some(i) { return self.records.ref_at(i).projections; }
+        return constraints.Associated();
+    }
+
     Int? dispatched_method(
         self, convert.Pipeline&! p, Declaration method, ir.Type actual, ir.Symbol? requirement
     ) {
@@ -2955,8 +3294,16 @@ public struct Frontend: Movable {
         _ prototype = if method.scope is .some(s) {
             self.functions.get(self.templates.get(s.index).prototype$.some())
         } else { method };
-        guard self.bind_requirement(p, prototype, actual, symbol) is .some(bound)
-            && self.dispatched_method(p, bound, actual, prototype.requirement) is .some(i) else {
+        Declaration original! = prototype;
+        ir.Symbol? parent! = null;
+        if prototype.requirement is .some(id) {
+            _ requirement = self.requirements.get(id);
+            original = self.functions.get(requirement.index);
+            parent = requirement.parent;
+        }
+        _ types = self.dispatch_types(p, actual, parent);
+        guard self.bind_requirement(p, original, actual, symbol, types) is .some(bound)
+            && self.dispatched_method(p, bound, actual, parent) is .some(i) else {
             self.reject_at(loc, "missing_trait_method_impl", "cannot resolve trait call");
             return null;
         }
@@ -3333,6 +3680,41 @@ public struct Frontend: Movable {
         return result;
     }
 
+    /// T 和 U 即使满足相同约束，各自未绑定的 Item 也没有相等保证。
+    ir.Type projection_type(Self&! self, convert.Pipeline&! p, ir.Symbol param, ir.Type formal) {
+        std.StringBuilder name! = std.StringBuilder();
+        name.append("projection.");
+        name.append(formal.index);
+        ir.Symbol? entry! = p.ctx.lookup(param, name.slice());
+        if (entry == null) {
+            entry = self.symbols.declare(p.ctx$.mut_ref(), self.current, name.slice(), .missing, false, param);
+        }
+        _ d = p.ctx.dialect_of(formal);
+        return sema.type_parameter(p.ctx$.mut_ref(), d, entry$.some());
+    }
+
+    Bool project_receiver(
+        Self&! self, convert.Pipeline&! p, ir.Symbol param, ir.Attribute set, constraints.Associated&! types
+    ) {
+        if self.symbols.target(param) is .trait_decl(_) { return true; }
+        for Int i in 0..p.ctx.arguments(set).length {
+            guard p.ctx.arguments(set)[i] is .symbol_ref(symbol)
+                && self.symbols.target(symbol) is .trait_decl(index) else { return false; }
+            _ decl = self.traits.get(index);
+            for Int j in decl.first_type..decl.first_type + decl.type_count {
+                _ formal = self.projections.get(j).formal;
+                if (types.get(p.ctx$.ref(), formal) != null) { continue; }
+                // 只有实际实现能给出布局、析构和借用位置。实例化时以具体签名重建调用。
+                self.require_rebuild();
+                _ projected = self.projection_type(p, param, formal);
+                if (!types.bind(p.ctx$.mut_ref(), formal, projected)) { return false; }
+                _ required = self.bounds.get(formal.index)$.some()$.get();
+                self.bounds.set(projected.index, required);
+            }
+        }
+        return true;
+    }
+
     /// 同一个形参在不同条件方法中可见的需求不同。按约束集隔离重载组，保留原方法的标签与契约。
     names.Target requirement_method(
         Self&! self, convert.Pipeline&! p, ir.Type t, ir.Symbol param, ast.AstId name
@@ -3341,18 +3723,23 @@ public struct Frontend: Movable {
             else { return .missing; }
         std.StringBuilder label! = std.StringBuilder();
         if (!self.requirements_ready) { return .missing; }
+        constraints.Associated projections! = bounds.projections;
+        if (!self.project_receiver(p, param, set, projections$.mut_ref())) { return .missing; }
         label.append(self.spelling(name));
         label.append(".bound.");
         label.append(set.index);
+        if projections.attribute() is .some(types) { label.append("."); label.append(types.index); }
         if p.ctx.lookup(param, label.slice()) is .some(symbol) { return self.symbols.target(symbol); }
         for Int i in 0..p.ctx.arguments(set).length {
             guard p.ctx.arguments(set)[i] is .symbol_ref(symbol)
                 && self.symbols.target(symbol) is .trait_decl(index) else { return .missing; }
             _ decl = self.traits.get(index);
-            for Int j in decl.first..decl.first + decl.syntax.members.length {
-                _ method = self.functions.get(self.requirements.get(j));
+            for Int j in decl.first..decl.first + decl.count {
+                _ method = self.functions.get(self.requirements.get(j).index);
                 if (!string.equal(self.graph.spelling(method.owner, method.name), self.spelling(name))) { continue; }
-                if (!self.add_requirement(p, method, symbol, t, param, label.slice())) { return .missing; }
+                if (!self.add_requirement(p, method, j, t, param, label.slice(), projections)) {
+                    return .missing;
+                }
             }
         }
         guard p.ctx.lookup(param, label.slice()) is .some(head) else { return .missing; }
@@ -3360,13 +3747,12 @@ public struct Frontend: Movable {
     }
 
     Bool add_requirement(
-        Self&! self, convert.Pipeline&! p, Declaration source, ir.Symbol requirement,
-        ir.Type t, ir.Symbol parent, UInt8[]& label
+        Self&! self, convert.Pipeline&! p, Declaration source, Int requirement,
+        ir.Type t, ir.Symbol parent, UInt8[]& label, constraints.Associated types
     ) {
         _ first = p.ctx.lookup(parent, label);
         if first is .some(head) {
-            ir.Replacement[1] items = [.type_ref(source.subject$.some(), t)];
-            _ call = p.substitute(source.call, items[..]);
+            guard self.requirement_call(p, source, t, types) is .some(call) else { return false; }
             ir.Symbol? cursor! = head;
             while cursor is .some(symbol) {
                 cursor = self.symbols.next(symbol);
@@ -3397,7 +3783,7 @@ public struct Frontend: Movable {
         } else {
             entry = self.symbols.declare(p.ctx$.mut_ref(), source.owner, label, target, true, parent)$.some();
         }
-        guard self.bind_requirement(p, source, t, entry) is .some(method) else { return false; }
+        guard self.bind_requirement(p, source, t, entry, types) is .some(method) else { return false; }
         self.functions.add(method);
         _ index = self.functions.len() - 1;
         self.functions.mut_ref_at(index).requirement = requirement;
@@ -6826,6 +7212,19 @@ public struct Frontend: Movable {
         return null;
     }
 
+    Bool include_associated(
+        self, convert.Pipeline&! p, ir.Symbol symbol, constraints.Associated types, constraints.Bounds&! actual
+    ) {
+        guard types.attribute() != null && self.symbols.target(symbol) is .trait_decl(index) else { return true; }
+        _ decl = self.traits.get(index);
+        for Int i in decl.first_type..decl.first_type + decl.type_count {
+            _ key = self.projections.get(i).formal;
+            guard types.get(p.ctx$.ref(), key) is .some(t)
+                && actual.projections.bind(p.ctx$.mut_ref(), key, t) else { return false; }
+        }
+        return true;
+    }
+
     Bool provide_traits(
         Self&! self, convert.Pipeline&! p, ir.Type t, ir.Attribute set, constraints.Bounds&! actual,
         Bool positive, list.ArrayList<ir.Parameter>&! providers, ir.Location? loc
@@ -6845,6 +7244,10 @@ public struct Frontend: Movable {
             }
             if (!positive) { return false; }
             actual.declare(p.ctx$.mut_ref(), trait_symbol, true);
+            if self.symbols.target(symbol) is .extension(index) {
+                _ group = self.extensions.groups.get(index);
+                if (!self.include_associated(p, trait_symbol, group.projections, actual)) { return false; }
+            }
             providers.add(.type_ref(t));
             providers.add(.symbol_ref(trait_symbol));
             providers.add(.symbol_ref(symbol));
@@ -6859,7 +7262,10 @@ public struct Frontend: Movable {
         if (required.empty()) { return true; }
         if self.parameter_bounds(t, self.assumed) is .some(outer) { return required.accepts(p.ctx$.ref(), outer); }
         constraints.Bounds actual! = constraints.Bounds();
-        if self.record_index(p, t) is .some(i) { actual.named = self.records.ref_at(i).traits; }
+        if self.record_index(p, t) is .some(i) {
+            actual.named = self.records.ref_at(i).traits;
+            actual.projections = self.records.ref_at(i).projections;
+        }
         else if aggregate.tag_of(p.ctx$.ref(), t) is .some(tag)
             && self.symbols.target(tag.symbol) is .enumeration(i) { actual.named = self.enums.get(i).traits; }
         else if self.primitive(t) is .some(extension) { actual.named = extension.traits; }
@@ -6920,7 +7326,12 @@ public struct Frontend: Movable {
         for Int i in 0..source.parameters.length {
             guard source.formal(p.ctx$.mut_ref(), i) is .some(formal) else { continue; }
             _ t = binding.resolve(p.ctx$.ref(), formal);
-            _ bounds = self.bounds.get(formal.index)$.some()$.get();
+            constraints.Bounds bounds! = self.bounds.get(formal.index)$.some()$.get();
+            if (bounds.projections.attribute() != null) {
+                list.ArrayList<ir.Replacement> items! = list.ArrayList<ir.Replacement>();
+                binding.replacements(p.ctx$.mut_ref(), items$.mut_ref());
+                bounds.projections.substitute(p.ctx$.mut_ref(), items.slice());
+            }
             if (!self.satisfies(p, t, bounds, providers, loc)) {
                 if self.store.diagnostics.empty() && loc is .some(at) {
                     self.reject_at(at, "generic_constraint_not_satisfied", "type does not satisfy parameter bound");
@@ -8566,6 +8977,11 @@ public struct Frontend: Movable {
         _ first = if group is .some(index) { self.extensions.groups.get(index).completed } else { 0 };
         for Int i in first..members.length {
             _ id = self.unit().child_at(members, i);
+            if group is .some(index) && self.extensions.groups.get(index).traits != null
+                && self.associated_syntax(id) != null {
+                self.extensions.groups.mut_ref_at(index).completed = i + 1;
+                continue;
+            }
             guard self.unit().get(id).data is .member_decl(m) && self.unit().get(m.body).data is .function_decl(f)
                 else { return self.unsupported(id); }
             _ exported = m.modifiers.visibility is .public_modifier(_);
