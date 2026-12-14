@@ -7,10 +7,14 @@
 通过验证后由 LLVM 方言发射器生成 LLVM IR，再交给 Clang 链接。用户函数体不经过旧语义分析、
 旧借用检查或 JIL。不支持的输入直接诊断。下文涉及 JIL 的实现记录描述对照编译器。
 
-[驱动](../../src/compiler/rebuild/driver.jiang)仍为[共享解析入口](../../src/compiler/syntax/syntax.jiang)
-创建 [CompilerStore](../../src/compiler/store.jiang)。构造时会创建旧类型检查、编译期求值及借用检查的存储，
-并将[内建类型](../../src/compiler/builtin.jiang)登记到旧语义模型。新入口直接使用其中的源码、符号和诊断。
-要解除这项依赖，需要收窄词法器、解析器和语言扩展接口对会话状态的要求。
+[驱动](../../src/compiler/rebuild/driver.jiang)创建独立的 [syntax.session.Session](../../src/compiler/syntax/session.jiang)。
+它持有源码、符号、诊断和语言对象，保留语法回调需要的 IR 上下文。启动时只预登记关键字和内建语言名，
+不创建 `CompilerStore`，也不向旧语义模型登记类型。各文件在本次解析期间借用 `Inputs`，
+语言对象初始化时的驻留回调只访问符号表。见[会话隔离测试](../../test/compiler/syntax/run/session.jiang)。
+
+对照编译器把自己的资源借给同一解析器，另外提供[只读的包数据](../../src/compiler/lang/provider_data.jiang)
+供已加载的语言扩展查询。缓存仍由对照编译器的上下文管理。共享语法模块仍引用旧包索引和常量表的类型。
+新入口能解析内建文档、汇编和包配置，尚未接入动态语言包的构建与加载。
 
 在仓库根目录用 0.6.1 stable 构建并验证独立入口。
 
