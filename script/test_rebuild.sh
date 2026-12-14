@@ -37,6 +37,16 @@ cases="$cases|generic/fail/(generic_param_inline_bound_unsatisfied|missing_trait
 cases="$cases|generic/run/trait_(default_method|default_method_generic_bound|overloaded_default_method)"
 cases="$cases|generic/run/(generic_trait_method_static_dispatch|generic_hasher_method)"
 cases="$cases|generic/check/builtin_hashable_where_bound|generic/run/generic_trait_default_dispatch"
+cases="$cases|generic/check/(generic_extend_owner_params|extension_method_result_constraint|extension_where_visibility)"
+cases="$cases|generic/fail/extension_(where_visibility_mismatch|non_movable_bound_transfer)"
+cases="$cases|generic/fail/extension_copy_bound_no_(nominal|sibling)_leak"
+cases="$cases|import/check/(private_extension_dep|public_extension_reexport(_leaf|_mid)?)"
+cases="$cases|import/fail/private_extension_not_imported|constant/run/global_const_extension_getter"
+cases="$cases|type/check/(builtin_extend_user_module|extend_ref_generic_target|generic_extend_builtin_owner_params)"
+cases="$cases|type/check/(primitive_type_extension_namespaces|type_pattern_extension_targets)"
+cases="$cases|type/fail/(bodyless_extend_core_only|extend_unbound_generic_target|extend_unbound_pattern_parameter)"
+cases="$cases|type/fail/(extension_pattern_ambiguous_member|self_type_arg_not_allowed|(fn|tuple)_type_extend_not_supported)"
+cases="$cases|type/run/(concrete_generic_extension_self|extension_overload_applicability)"
 cases="$cases|lifetime/check/(implicit_trait_lifetime_contract|trait_self_lifetime_contract)"
 cases="$cases|lifetime/fail/trait_method_lifetime_contract_mismatch"
 cases="$cases|generic/run/(conditional_owner_method_constraint|generic_aggregate_equality|optional_payload_equality)"
@@ -1218,6 +1228,15 @@ done
 if grep -Eq '@to_bits|[.]bound[.]|jiang.sema.param' "$work/hash.core"; then exit 1; fi
 "$JIANGC" --dump-core -o "$work/shadow.core" test/rebuild/run/hash_shadow.jiang
 if grep -Eq '@to_bits|@hash::|@write' "$work/shadow.core"; then exit 1; fi
+
+# 扩展目标和方法各绑定一次。显式、隐式调用复用同一方法，未选中的泛型扩展不发射。
+"$JIANGC" --dump-core -o "$work/extension.core" test/rebuild/run/extension_generic.jiang
+test "$(grep -c '^core.func.func(.*@extend[.].*::@instance.*::@pick::@instance' "$work/extension.core")" -eq 1
+test "$(grep -c 'core.func.call(.*::@pick::@instance' "$work/extension.core")" -eq 2
+"$JIANGC" --dump-core -o "$work/specialized.core" test/rebuild/run/extension_specialized.jiang
+test "$(grep -c '^core.func.func(.*::@instance.*::@offset' "$work/specialized.core")" -eq 1
+test "$(grep -c 'core.func.call(.*::@instance.*::@offset' "$work/specialized.core")" -eq 1
+if grep -Eq '@unused|jiang.sema.param' "$work/specialized.core"; then exit 1; fi
 
 # 落选模板不生成实例。隐式与显式绑定共享同一个二元重载实例。
 src=test/rebuild/run/overload_demand.jiang

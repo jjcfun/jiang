@@ -605,7 +605,12 @@ IR 框架提供会话内的方言登记与函数体构造。
 [Hasher 和 Hashable](../../src/compiler/core/traits.jiang)作为公开 Trait 参与名称查找，局部同名声明优先。
 [基础类型的扩展](../../src/compiler/core/primitives.jiang)按 IR 类型提供成员，复用普通泛型方法的签名与派发。
 [整数哈希](../../test/rebuild/run/hash_dispatch.jiang)只请求实际调用的默认重载。
-当前只接入核心库中这组基础类型扩展。用户扩展、Trait 自身的泛型参数、关联项和动态派发仍待接入。
+
+[用户扩展](../../src/compiler/rebuild/extensions.jiang)各自拥有成员作用域。普通扩展仅在声明模块中可见，
+公开扩展可由[公开导入转发](../../test/rebuild/run/extension_transitive.jiang)，成员另行检查访问权限。
+泛型扩展从接收者推导类型实参，核对完整目标类型和约束后，再绑定[方法自己的形参](../../test/rebuild/run/extension_generic.jiang)。
+[适用的候选](../../test/rebuild/run/extension_priority.jiang)依次优先选固有成员、具体扩展、泛型扩展。
+扩展声明 Trait 实现、通配符和常量模式、Trait 自身的泛型参数、关联项和动态派发仍待接入。
 
 [函数与方法重载](../../src/compiler/dialect/jiang/sema/overload.jiang)共享名称，每个候选保留独立的签名和可见性。
 调用先检查标签、默认参数和约束，再按实参类型匹配。返回类型和返回借用契约不参与选择。
