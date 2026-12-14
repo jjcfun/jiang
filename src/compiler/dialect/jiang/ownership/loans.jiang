@@ -46,6 +46,34 @@ public struct Source: Copyable {
     public Int parameter;
 }
 
+/// 构图时一个词法块连续产生的操作范围，跨越其中创建的所有基本块。仅在首次改写前使用。
+public struct Scope: Movable {
+    Int begin;
+    public Int end!;
+    list.ArrayList<ir.Value> slots!;
+
+    public init(self, Int begin) {
+        self.begin = begin;
+        self.end = begin;
+        self.slots = list.ArrayList<ir.Value>();
+    }
+
+    public Void own(Self&! self, ir.Value slot) { self.slots.add(slot); }
+
+    Bool outside(self, ir.Operation op) { return op.index < self.begin || op.index >= self.end; }
+
+    ir.Operation? escaped(self, ir.Body& body, ir.Value value) {
+        if body.definition(value) is .result(op, _) && self.outside(op) { return op; }
+        Int? cursor! = body.first_use(value);
+        while cursor is .some(i) {
+            _ edge = body.use_at(i);
+            if (self.outside(edge.user)) { return edge.user; }
+            cursor = edge.next;
+        }
+        return null;
+    }
+}
+
 public struct Ops: Copyable {
     public mem.SliceOps views;
     public initialization.Accesses effects;
@@ -117,32 +145,40 @@ struct Saved: Copyable {
 
 /// 只沿定义之后的路径寻找下一次使用。循环回到定义时同一编号已代表新一轮的值。
 ir.Operation? next_use(
-    ir.Body& body, ir.Value v, ir.Operation access, ir.Operation? target = null, Bool storage = false
+    ir.Body& body, ir.Value v, ir.Operation access, ir.Operation? target = null, Bool storage = false,
+    Int begin = 0, Int end = 0
 ) {
     if (body.first_use(v) == null) { return null; }
-    list.ArrayList<ir.Block> pending! = list.ArrayList<ir.Block>();
-    list.ArrayList<Bool> seen! = list.ArrayList<Bool>(body.block_count());
-    for Int i in 0..body.block_count() { seen.add(false); }
+    // 查询跨作用域传播时，分别记录离开过和没有离开过该范围的路径。
+    _ count = body.block_count();
+    _ size = if end == 0 { count } else { count * 2 };
+    list.ArrayList<Int> pending! = list.ArrayList<Int>();
+    list.ArrayList<Bool> seen! = list.ArrayList<Bool>(size);
+    for Int i in 0..size { seen.add(false); }
+    Int offset! = 0;
     _ definition = body.definition(v);
     ir.Operation? cursor! = body.next(access);
     while cursor != null || pending.len() != 0 {
         if (cursor == null) {
-            _ block = pending.pop();
-            if (seen.get(block.index)) { continue; }
-            seen.set(block.index, true);
+            _ state = pending.pop();
+            if (seen.get(state)) { continue; }
+            seen.set(state, true);
+            offset = if state < count { 0 } else { count };
+            _ block = body.block(state - offset);
             if definition is .argument(b, _) && b == block { continue; }
             cursor = body.first(block);
         }
         guard cursor is .some(op) else { continue; }
         cursor = body.next(op);
         if definition is .result(d, _) && d == op { cursor = null; continue; }
-        if (op == target) { return op; }
+        if (end != 0 && (op.index < begin || op.index >= end)) { offset = count; }
+        if (op == target && (end == 0 || offset != 0)) { return op; }
         // 共享借用槽仅能整值写入或读出。写入的第二个操作数是借用值。
         if (storage && body.input_count(op) == 2 && body.input(op, 0) == v) { cursor = null; continue; }
         if (target == null) {
             for Int i in 0..body.input_count(op) { if (body.input(op, i) == v) { return op; } }
         }
-        for Int i in 0..body.successor_count(op) { pending.add(body.successor(op, i)); }
+        for Int i in 0..body.successor_count(op) { pending.add(offset + body.successor(op, i).index); }
     }
     return null;
 }
@@ -269,6 +305,42 @@ struct Graph: Movable {
         }
     }
 
+    /// 同一读取点可能在另一轮循环中再次执行。只要有一条未被覆盖的路径越过块尾，旧来源就会失效。
+    ir.Operation? expired_load(self, ir.Body& body, ir.Value source, Scope& scope) {
+        for item in self.saved.slice() {
+            if (item.source != source) { continue; }
+            for load in self.loads.slice() {
+                if (body.input(load, 0) != item.slot) { continue; }
+                _ expired = next_use(body, item.slot, item.writer, load, true, scope.begin, scope.end);
+                if (expired != null) { return load; }
+            }
+        }
+        return null;
+    }
+
+    Issue? check_scopes(self, ir.Body& body, Scope[]& scopes, list.ArrayList<ir.Value>&! path) {
+        if (scopes.length == 0) { return null; }
+        list.ArrayList<Int?> owners! = list.ArrayList<Int?>(body.value_count());
+        for Int i in 0..body.value_count() { owners.add(null); }
+        for Int i in 0..scopes.length {
+            for slot in scopes[i].slots.slice() { owners.set(slot.index, i); }
+        }
+        for view in self.views.slice() {
+            self.trace(view, path);
+            for value in path.slice() {
+                guard owners.get(value.index) is .some(i) else { continue; }
+                _ scope = scopes[i]$.ref();
+                if scope.escaped(body, view) is .some(op) {
+                    return Issue(location = body.location(op), problem = .escape);
+                }
+                if self.expired_load(body, view, scope) is .some(op) {
+                    return Issue(location = body.location(op), problem = .escape);
+                }
+            }
+        }
+        return null;
+    }
+
     Problem? returned(self, ir.Context& ctx, ir.Body& body, Ops ops, Source[]& sources, ir.Value[]& path) {
         for value in path {
             if body.definition(value) is .argument(b, i) {
@@ -382,7 +454,7 @@ Bool uses_loans(ir.Context& ctx, ir.Body& body, Ops ops) {
     return false;
 }
 
-public Issue? check(ir.Context& ctx, ir.Body& body, Ops ops, Source[]& sources) {
+public Issue? check(ir.Context& ctx, ir.Body& body, Ops ops, Source[]& sources, Scope[]& scopes) {
     if (!uses_loans(ctx, body, ops)) { return null; }
     Graph graph! = Graph();
     for Int i in 1..body.operation_count() {
@@ -392,6 +464,7 @@ public Issue? check(ir.Context& ctx, ir.Body& body, Ops ops, Source[]& sources) 
     if (graph.views.len() == 0) { return null; }
     graph.connect_loads(body);
     list.ArrayList<ir.Value> path! = list.ArrayList<ir.Value>();
+    if graph.check_scopes(body, scopes, path$.mut_ref()) is .some(issue) { return issue; }
     for op in graph.returns.slice() {
         graph.trace(body.input(op, 0), path$.mut_ref());
         if graph.returned(ctx, body, ops, sources, path.slice()) is .some(error) {

@@ -98,6 +98,11 @@ cases="$cases|control_flow/fail/optional_(pattern_requires_optional|some_keyword
 cases="$cases|control_flow/fail/optional_tuple_nested_payload_pattern"
 cases="$cases|type/fail/some_receiver_type_mismatch|syntax/check/some_identifier"
 cases="$cases|control_flow/fail/tuple_pattern_(arity_mismatch|in_is_expr)"
+cases="$cases|control_flow/(check|run)/tuple_pattern_unified"
+cases="$cases|ownership/check/((infer_)?borrow_binding_local|ref_binding_(typed|destructure))"
+cases="$cases|ownership/check/(destructure_borrow_binding|ref_bang_binding_mode)"
+cases="$cases|ownership/fail/(borrow_binding_ref_source|ref_inferred_mutable_element)"
+cases="$cases|ownership/fail/(mutable_borrow_binding_immutable_source|ref_immutable_binding_mutable_source)"
 cases="$cases|control_flow/fail/destructure_(binding_type_required|duplicate_binding)"
 cases="$cases|control_flow/fail/global_destructure_not_supported"
 cases="$cases|lifetime/fail/tuple_index_(must_be_constant|out_of_bounds)"
@@ -308,7 +313,19 @@ grep -Eq 'insertvalue .*i8 255, 2' "$work/extent.ll"
 grep -Fq '[i8 11, i8 20, i8 255, i8 11]' "$work/extent-payload.ll"
 grep -Fq '[1 x i8] [i8 7]' "$work/extent-payload.ll"
 
-# 数组按元素类型与长度标识。按值数组通过临时位置进行动态投影，越界进入陷阱块。
+# 借用绑定沿静态投影保留位置，转移独占权限时保留检查操作直到公共方言转换。
+capture=test/rebuild/run/capture_nested.jiang
+for stage in lang core llvm; do
+  "$JIANGC" --function update "--dump-$stage" -o "$work/capture.$stage" "$capture"
+done
+grep -Fq 'jiang.place.field(' "$work/capture.lang"
+test "$(grep -Fc 'jiang.ownership.borrow(' "$work/capture.lang")" -eq 2
+grep -Fq 'core.mem.field(' "$work/capture.core"
+grep -Fq 'llvm.field(' "$work/capture.llvm"
+"$JIANGC" --emit-llvm -o "$work/capture.ll" "$capture"
+grep -Fq 'getelementptr { { i64, i64 }, i64 }' "$work/capture.ll"
+grep -Fq 'store i64 16, ptr' "$work/capture.ll"
+
 loan=test/rebuild/run/loan_move.jiang
 for stage in lang core llvm; do
   "$JIANGC" --function transfer "--dump-$stage" -o "$work/loan.$stage" "$loan"
@@ -321,6 +338,7 @@ grep -Fq 'llvm.alias(' "$work/loan.llvm"
 grep -Fq 'store i64 42, ptr' "$work/loan.ll"
 grep -Fq 'load i64, ptr' "$work/loan.ll"
 
+# 数组按元素类型与长度标识。按值数组通过临时位置进行动态投影，越界进入陷阱块。
 view=test/rebuild/run/view_values.jiang
 for stage in lang core llvm; do
   "$JIANGC" --function change "--dump-$stage" -o "$work/slice.$stage" "$view"

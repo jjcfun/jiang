@@ -107,6 +107,7 @@ struct Capture: Copyable {
 struct Binding: Copyable {
     ast.AstId name;
     Bound value;
+    Int? scope = null;
 }
 
 /// 返回类型由函数签名决定。词法绑定与最近一层循环的出口只在当前函数内有效。
@@ -121,12 +122,32 @@ struct FunctionScope: Movable {
     Bool global_initializer! = false;
     ir.Block? yield_block! = null;
     list.ArrayList<Binding> bindings!;
+    list.ArrayList<ownership.loans.Scope> scopes!;
+    Int? scope! = null;
     flow.LoopTargets? loop!;
 
     init(self, ir.Type? result) {
         self.result = result;
         self.bindings = list.ArrayList<Binding>();
+        self.scopes = list.ArrayList<ownership.loans.Scope>();
         self.loop = null;
+    }
+
+    Int? enter(Self&! self, ir.Body& body) {
+        _ parent = self.scope;
+        self.scope = self.scopes.len();
+        self.scopes.add(ownership.loans.Scope(body.operation_count()));
+        return parent;
+    }
+
+    Void leave(Self&! self, ir.Body& body, Int? parent, Int depth) {
+        self.scopes.mut_ref_at(self.scope$.some()).end = body.operation_count();
+        self.scope = parent;
+        self.bindings.truncate(depth);
+    }
+
+    Void own(Self&! self, Int? scope, ir.Value slot) {
+        if scope is .some(i) { self.scopes.mut_ref_at(i).own(slot); }
     }
 }
 
@@ -1070,7 +1091,7 @@ public struct Frontend: Movable {
         }
         _ ok = self.return_value(p, body$.mut_ref(), block$.mut_ref(), locals$.mut_ref(), id, id);
         if (!ok || !self.store.diagnostics.empty()) { return null; }
-        if (!self.validate(p, body$.mut_ref(), .core_ir)) { return null; }
+        if (!self.validate(p, body$.mut_ref(), .core_ir, locals.scopes.slice())) { return null; }
         Int remaining! = 10000;
         UInt64[0] args = [];
         if (p.loan_access(locals.result$.some()) != null) {
@@ -1110,10 +1131,11 @@ public struct Frontend: Movable {
         self.functions.set(index, f);
         ir.Attribute[1] attrs = [f.signature];
         ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.source.func, self.location(f.name), attrs[..]);
-        _ built = self.build(p, f, body$.mut_ref()) && self.store.diagnostics.empty();
+        FunctionScope locals! = FunctionScope(p.ctx.output(p.ctx.signature(f.call), 0));
+        _ built = self.build(p, f, body$.mut_ref(), locals$.mut_ref()) && self.store.diagnostics.empty();
         self.current = previous;
         f.preparing = false;
-        if (built && self.validate(p, body$.mut_ref(), .core_ir, f)) {
+        if (built && self.validate(p, body$.mut_ref(), .core_ir, locals.scopes.slice(), f)) {
             f.compiled = self.compiled.len();
             self.compiled.add(body);
         }
@@ -1219,7 +1241,8 @@ public struct Frontend: Movable {
             bound = body.result(op);
         }
         Bound result = if owned && !mutable_binding { Bound.fixed(bound) } else { Bound.local(bound) };
-        locals.bindings.add(Binding(name = name, value = result));
+        if (p.element(body.type_of(bound)) != null) { locals.own(locals.scope, bound); }
+        locals.bindings.add(Binding(name = name, value = result, scope = locals.scope));
         return true;
     }
 
@@ -1369,6 +1392,37 @@ public struct Frontend: Movable {
         return Int(bits);
     }
 
+    ast.AstId storage_root(self, ast.AstId id) {
+        _ data = self.unit().get(id).data;
+        if data is .field_expr(field) { return self.storage_root(field.base); }
+        if data is .index_expr(access) { return self.storage_root(access.base); }
+        if data is .name_expr(name) && self.unit().get(name.value).data is .path(path) {
+            return self.unit().child_at(path.segments, 0);
+        }
+        return id;
+    }
+
+    /// 不可变 SSA 值取址时可能已位于内层块。物化位置的寿命跟随原始绑定。
+    ir.Value borrow_slot(
+        self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope&! locals, ast.AstId id, ir.Value v
+    ) {
+        if (p.element(body.type_of(v)) != null) { return v; }
+        _ slot = self.addressable(p, body, block, v, self.location(id));
+        if (locals.scope == null) { return slot; }
+        _ name = self.spelling(self.storage_root(id));
+        Int? owner! = locals.scope;
+        Int i! = locals.bindings.len();
+        while i > 0 {
+            i -= 1;
+            _ item = locals.bindings.get(i);
+            if (!string.equal(self.spelling(item.name), name)) { continue; }
+            owner = item.scope;
+            break;
+        }
+        locals.own(owner, slot);
+        return slot;
+    }
+
     ir.Value addressable(
         self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, ir.Value value, ir.Location loc
     ) {
@@ -1416,7 +1470,7 @@ public struct Frontend: Movable {
             UInt64? tail! = null;
             if !explicit && expected is .some(e) && e.sentinel != null { tail = array.sentinel; }
             _ view = mem.Slice(element = array.element, writable = write, sentinel = tail).type_of(p.ctx$.mut_ref());
-            _ address = self.addressable(p, body, block$.get(), v, loc);
+            _ address = self.borrow_slot(p, body, block$.get(), locals, id, v);
             parent = p.unary(body, block$.get(), p.slices.borrow, address, view, loc);
             if (start == null && end == null) { return parent; }
         } else if mem.Slice.decode(p.ctx$.ref(), t) is .some(view) && (!write || view.writable) {
@@ -1923,8 +1977,9 @@ public struct Frontend: Movable {
         locals.explicit_block = true;
         locals.yield_block = null;
         locals.result = hint;
+        _ parent = locals.enter(body);
         _ tail = self.block_value(p, body, block, locals, id, source, hint, depth);
-        locals.bindings.truncate(depth);
+        locals.leave(body, parent, depth);
         _ exit = locals.yield_block;
         locals.explicit_block = outer;
         locals.yield_block = previous;
@@ -2203,7 +2258,7 @@ public struct Frontend: Movable {
         if (slot == null) {
             guard self.expression(p, body, block, locals, base, null) is .some(value) else { return null; }
             if (p.pointer(body.type_of(value)) != null) { self.unsupported(base); return null; }
-            slot = self.addressable(p, body, block$.get(), value, loc);
+            slot = self.borrow_slot(p, body, block$.get(), locals, base, value);
         }
         _ address = slot$.some();
         guard p.element(body.type_of(address)) is .some(element) else { self.unsupported(base); return null; }
@@ -2496,10 +2551,72 @@ public struct Frontend: Movable {
         return self.reject(id, "tuple_pattern_arity_mismatch", "tuple pattern has the wrong number of elements");
     }
 
+    Bool borrows(self, ast.PatternData pattern) {
+        if (pattern.borrow_binding) { return true; }
+        for Int i in 0..pattern.payload.length {
+            _ item = self.unit().child_at(pattern.payload, i);
+            if self.unit().get(item).data is .pattern(child) && self.borrows(child) { return true; }
+        }
+        return false;
+    }
+
+    /// 按位置匹配时只计算一次下标或调用。保留字段的实际写权限，纯值只能临时借读。
+    ir.Value? pattern_source(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, Bool&! writable
+    ) {
+        if self.known_type(p, body, locals, id) is .some(t) && p.referent(t) != null {
+            self.reject(id, "borrow_binding_ref_source", "cannot borrow an existing reference in a pattern");
+            return null;
+        }
+        if self.storage_slot(p, body, block, locals, id, writable) is .some(slot) { return slot; }
+        if (!self.store.diagnostics.empty()) { return null; }
+        writable$.set(false);
+        return self.expression(p, body, block, locals, id, null, true);
+    }
+
+    ir.Type subject_type(self, convert.Pipeline& p, ir.Body& body, ir.Value value) {
+        _ t = body.type_of(value);
+        return if p.element(t) is .some(inner) { inner } else { t };
+    }
+
+    /// 类型标注约束被借用的元素。ref! 控制所指位置，名字后的 ! 独立控制绑定的重新赋值。
+    ir.Value? capture_value(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope& locals,
+        ast.AstId id, ast.PatternData pattern, ir.Value value, Bool? writable
+    ) {
+        _ t = self.subject_type(p, body, value);
+        _ loc = self.location(id);
+        if pattern.type_ref is .some(expected) && !self.matches_type(p, expected, t, locals) {
+            self.reject(expected, "pattern_binding_type_mismatch", "binding type does not match element");
+            return null;
+        }
+        if (!pattern.borrow_binding) {
+            if (p.element(body.type_of(value)) != null && !self.copyable(p, t)) {
+                self.reject(id, "projection_move_not_allowed", "cannot move a projected element while borrowing");
+                return null;
+            }
+            return self.read(p, body, block, value, loc);
+        }
+        if (p.loan_access(t) != null) {
+            self.reject(id, "borrow_binding_ref_source", "cannot borrow an existing reference in a pattern");
+            return null;
+        }
+        if (writable == null || t == p.functions.unit_type || p.pointer(t) != null
+            || (pattern.mutable_borrow && pattern.mutable_binding)) { self.unsupported(id); return null; }
+        if (pattern.mutable_borrow && writable != true) {
+            self.reject(id, "immutable_borrow_source", "mutable borrow requires writable storage");
+            return null;
+        }
+        _ loan = p.loan(t, pattern.mutable_borrow);
+        return p.unary(body, block, p.borrow, value, loan, loc);
+    }
+
     /// 枚举仅沿标签测试的成功边读取载荷。元组直接展开，单元素括号保留原值。
     Bool match_items(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, FunctionScope& locals, ir.Value subject,
-        Int? variant, ast.AstRange items, ir.Block&! path, ir.Block? miss, list.ArrayList<Capture>&! bindings
+        Int? variant, ast.AstRange items, ir.Block&! path, ir.Block? miss, list.ArrayList<Capture>&! bindings,
+        Bool? writable = null
     ) {
         ir.Value base! = subject;
         Bool single! = variant == null && items.length == 1;
@@ -2513,15 +2630,18 @@ public struct Frontend: Movable {
         for Int i in 0..items.length {
             _ id = self.unit().child_at(items, i);
             guard self.unit().get(id).data is .pattern(pattern) else { return self.unsupported(id); }
-            if (pattern.borrow_binding || pattern.optional_pattern) { return self.unsupported(id); }
+            if (pattern.optional_pattern) { return self.unsupported(id); }
             if (!pattern.tuple_pattern && pattern.name == null && pattern.value == null) { continue; }
-            _ value = if single { base }
-                else { p.extract(body, path$.get(), base, i, self.location(id)) };
+            ir.Value value! = base;
+            if (!single) {
+                guard self.project_element(p, body, path$.get(), base, i, id, false) is .some(v) else { return false; }
+                value = v;
+            }
             if (pattern.tuple_pattern) {
-                if (!self.tuple_shape(p, body.type_of(value), id, pattern.payload.length)) { return false; }
-                if (!self.match_items(p, body, locals, value, null, pattern.payload, path, miss, bindings)) {
-                    return false;
-                }
+                _ t = self.subject_type(p, body, value);
+                if (!self.tuple_shape(p, t, id, pattern.payload.length)) { return false; }
+                if (!self.match_items(p, body, locals, value, null, pattern.payload, path, miss,
+                    bindings, writable)) { return false; }
                 continue;
             }
             if (self.requires_test(pattern)) {
@@ -2530,10 +2650,9 @@ public struct Frontend: Movable {
                 continue;
             }
             guard pattern.name is .some(name) else { return self.unsupported(id); }
-            if pattern.type_ref is .some(t) && !self.matches_type(p, t, body.type_of(value), locals) {
-                return self.reject(t, "pattern_binding_type_mismatch", "binding type does not match element");
-            }
-            bindings.add(Capture(name = name, value = value, writable = pattern.mutable_binding));
+            guard self.capture_value(p, body, path$.get(), locals, id, pattern, value, writable) is .some(v)
+                else { return false; }
+            bindings.add(Capture(name = name, value = v, writable = pattern.mutable_binding));
         }
         return true;
     }
@@ -2594,11 +2713,18 @@ public struct Frontend: Movable {
     ) {
         guard self.unit().get(stmt.pattern).data is .pattern(pattern) && pattern.tuple_pattern
             else { return self.unsupported(stmt.pattern); }
-        guard self.expression(p, body, block, locals, stmt.initializer, null) is .some(value) else { return false; }
-        if (!self.tuple_shape(p, body.type_of(value), stmt.pattern, pattern.payload.length)) { return false; }
+        Bool writable! = false;
+        _ borrow = self.borrows(pattern);
+        _ source = if borrow { self.pattern_source(p, body, block, locals, stmt.initializer, writable$.mut_ref()) }
+            else { self.expression(p, body, block, locals, stmt.initializer, null) };
+        guard source is .some(value) else { return false; }
+        _ t = self.subject_type(p, body, value);
+        if (!self.tuple_shape(p, t, stmt.pattern, pattern.payload.length)) { return false; }
+        _ base = if borrow { self.borrow_slot(p, body, block$.get(), locals, stmt.initializer, value) }
+            else { value };
         list.ArrayList<Capture> captures! = list.ArrayList<Capture>();
-        if (!self.match_items(p, body, locals, value, null, pattern.payload, block, null,
-            captures$.mut_ref())) { return false; }
+        if (!self.match_items(p, body, locals, base, null, pattern.payload, block, null,
+            captures$.mut_ref(), writable)) { return false; }
         return self.bind_captures(p, body, block$.get(), locals, captures.slice(), start);
     }
 
@@ -3019,9 +3145,10 @@ public struct Frontend: Movable {
             _ depth = locals.bindings.len();
             _ outer = locals.in_unsafe;
             locals.in_unsafe = outer || source.effects.has_unsafe;
+            _ parent = locals.enter(body);
             _ value = self.block_value(p, body, block, locals, id, source, hint, depth);
             locals.in_unsafe = outer;
-            locals.bindings.truncate(depth);
+            locals.leave(body, parent, depth);
             return value;
         }
         if data is .if_expr(branch) {
@@ -3211,7 +3338,8 @@ public struct Frontend: Movable {
         ir.Value[1] args = [value];
         _ ret = p.ret(body.type_of(value));
         body.append(p.ctx$.ref(), block, ret, args[..], loc);
-        return self.validate(p, body$.mut_ref(), .check);
+        ownership.loans.Scope[0] scopes = [];
+        return self.validate(p, body$.mut_ref(), .check, scopes[..]);
     }
 
     /// 位置实参直接追加。出现命名实参时才为剩余参数分配槽，按源码求值，按声明顺序传递。
@@ -3537,16 +3665,21 @@ public struct Frontend: Movable {
             return targets;
         }
         // 在循环前求值一次。循环头已保证下标在范围内，空数组不进入投影所在的块。
-        guard self.expression(p, body, block, locals, expr, null, true) is .some(base) else { return null; }
-        _ t = if p.element(body.type_of(base)) is .some(inner) { inner } else { body.type_of(base) };
+        guard self.unit().get(pattern).data is .pattern(binding) else { self.unsupported(pattern); return null; }
+        Bool writable! = false;
+        _ source = if binding.borrow_binding { self.pattern_source(p, body, block, locals, expr, writable$.mut_ref()) }
+            else { self.expression(p, body, block, locals, expr, null, true) };
+        guard source is .some(base) else { return null; }
+        _ t = self.subject_type(p, body, base);
         ir.Value address;
         ir.Value last;
         ir.Type item_type;
         if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(array) {
             item_type = array.element;
-            address = self.addressable(p, body, block$.get(), base, loc);
+            address = self.borrow_slot(p, body, block$.get(), locals, expr, base);
             last = p.constant(body, block$.get(), p.word, UInt64(array.length), loc);
         } else if mem.Slice.decode(p.ctx$.ref(), t) is .some(view) {
+            writable = view.writable;
             item_type = view.element;
             address = self.read(p, body, block$.get(), base, loc);
             last = p.unary(body, block$.get(), p.slices.length, address, p.word, loc);
@@ -3554,30 +3687,28 @@ public struct Frontend: Movable {
             self.reject(expr, "for_iterable_type_mismatch", "expected a range, fixed array or slice");
             return null;
         }
-        if (!self.copyable(p, item_type)) {
+        if (!binding.borrow_binding && !self.copyable(p, item_type)) {
             self.reject(pattern, "projection_move_not_allowed", "cannot move an element out of this collection");
             return null;
         }
         _ first = p.constant(body, block$.get(), p.word, 0, loc);
         _ targets = flow.LoopTargets.range(p, body, block, first, last, loc);
         _ slot = p.index_address(body, block$.get(), address, body.argument(targets.resume, 0), loc);
-        _ item = self.read(p, body, block$.get(), slot, loc);
-        if (!self.bind_item(p, body, block, locals, pattern, item)) { return null; }
+        if (!self.bind_item(p, body, block, locals, pattern, slot, writable)) { return null; }
         return targets;
     }
 
     Bool bind_item(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
-        ast.AstId id, ir.Value item
+        ast.AstId id, ir.Value item, Bool? writable = null
     ) {
         guard self.unit().get(id).data is .pattern(pattern) else { return self.unsupported(id); }
         _ start = locals.bindings.len();
-        if (pattern.borrow_binding || self.requires_test(pattern)) { return self.unsupported(id); }
-        if pattern.type_ref is .some(t) && !self.matches_type(p, t, body.type_of(item), locals) {
-            return self.reject(t, "pattern_binding_type_mismatch", "loop binding does not match element type");
-        }
+        if (self.requires_test(pattern)) { return self.unsupported(id); }
+        guard self.capture_value(p, body, block$.get(), locals, id, pattern, item, writable) is .some(v)
+            else { return false; }
         guard pattern.name is .some(name) else { return true; }
-        return self.bind(p, body, block$.get(), locals, name, item, pattern.mutable_binding, false, start);
+        return self.bind(p, body, block$.get(), locals, name, v, pattern.mutable_binding, false, start);
     }
 
     Bool loop_statement(
@@ -3585,12 +3716,13 @@ public struct Frontend: Movable {
         ast.AstId id, ast.LoopData loop
     ) {
         _ start = locals.bindings.len();
+        _ parent = locals.enter(body);
         guard self.loop_entry(p, body, block, locals, id, loop) is .some(targets) else { return false; }
         _ outer = locals.loop;
         locals.loop = targets;
         _ ok = self.statement(p, body, block, locals, loop.body, start);
         locals.loop = outer;
-        locals.bindings.truncate(start);
+        locals.leave(body, parent, start);
         if (!ok) { return false; }
         if (!p.terminated(body, block$.get())) {
             p.jump(body, block$.get(), targets.resume, self.location(id), targets.next);
@@ -3658,9 +3790,10 @@ public struct Frontend: Movable {
             _ depth = locals.bindings.len();
             _ outer = locals.in_unsafe;
             locals.in_unsafe = outer || source.effects.has_unsafe;
+            _ parent = locals.enter(body);
             _ ok = self.statement_block(p, body, block, locals, id, source, depth);
             locals.in_unsafe = outer;
-            locals.bindings.truncate(depth);
+            locals.leave(body, parent, depth);
             return ok;
         }
         if stmt is .control_stmt(exit) { return self.control(p, body, block, locals, id, exit); }
@@ -3753,7 +3886,7 @@ public struct Frontend: Movable {
         return true;
     }
 
-    Bool build(Self&! self, convert.Pipeline&! p, Declaration f, ir.Body&! body) {
+    Bool build(Self&! self, convert.Pipeline&! p, Declaration f, ir.Body&! body, FunctionScope&! locals) {
         guard self.unit().get(f.block).data is .block(source) else { return self.unsupported(f.block); }
         if (source.is_comptime || !source.effects.is_empty()) { return self.unsupported(f.block); }
         _ params = f.params;
@@ -3762,7 +3895,6 @@ public struct Frontend: Movable {
         for Int i in 0..params.length { inputs.add(p.ctx.input(signature, i)); }
         ir.Region region = body.region(body.root(), 0);
         ir.Block block! = body.add_block(region, inputs.slice());
-        FunctionScope locals! = FunctionScope(p.ctx.output(signature, 0));
         locals.record = f.record;
         locals.in_unsafe = f.requires_unsafe;
         for Int i in 0..params.length {
@@ -3776,21 +3908,21 @@ public struct Frontend: Movable {
                 locals.bindings.add(Binding(name = param.name, value = .local(slot)));
                 continue;
             }
-            if (!self.bind(p, body, block, locals$.mut_ref(), param.name, arg, param.mutable_binding, true, 0)) {
+            if (!self.bind(p, body, block, locals, param.name, arg, param.mutable_binding, true, 0)) {
                 return false;
             }
         }
         if locals.destination is .some(slot) {
             if (!self.initialize_defaults(p, body, block$.mut_ref(), f.record$.some(), slot, f.name)) { return false; }
         }
-        if (!self.statements(p, body, block$.mut_ref(), locals$.mut_ref(), source, 0)) { return false; }
+        if (!self.statements(p, body, block$.mut_ref(), locals, source, 0)) { return false; }
         if (p.terminated(body, block)) { return true; }
         if source.tail_expr is .some(expr) && self.unit().get(expr).data is .if_expr(branch)
             && branch.else_body == null {
-            if (!self.conditional(p, body, block$.mut_ref(), locals$.mut_ref(), expr, branch)) { return false; }
-            return self.return_value(p, body, block$.mut_ref(), locals$.mut_ref(), f.block, null);
+            if (!self.conditional(p, body, block$.mut_ref(), locals, expr, branch)) { return false; }
+            return self.return_value(p, body, block$.mut_ref(), locals, f.block, null);
         }
-        return self.return_value(p, body, block$.mut_ref(), locals$.mut_ref(), f.block, source.tail_expr);
+        return self.return_value(p, body, block$.mut_ref(), locals, f.block, source.tail_expr);
     }
 
     Bool initialization_error(Self&! self, ownership.initialization.Issue issue) {
@@ -3814,7 +3946,10 @@ public struct Frontend: Movable {
         }
     }
 
-    Bool validate(Self&! self, convert.Pipeline&! p, ir.Body&! body, Output output, Declaration? function_decl = null) {
+    Bool validate(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, Output output,
+        ownership.loans.Scope[]& scopes, Declaration? function_decl = null
+    ) {
         _ loc = body.location(body.root());
         _ function = body.name(body.root()) == p.source.func;
         if (ir.verify(p.ctx$.ref(), body) != null || (function && !p.source.matches(p.ctx$.ref(), body))) {
@@ -3826,7 +3961,7 @@ public struct Frontend: Movable {
         }
         _ error = p.check_initialization(body);
         if error is .some(issue) { return self.initialization_error(issue); }
-        if p.check_loans(body, self.sources.slice()) is .some(issue) {
+        if p.check_loans(body, self.sources.slice(), scopes) is .some(issue) {
             _ at = issue.location;
             if (issue.problem == .escape) {
                 return self.reject_at(at, "borrowed_value_escape", "borrow would outlive its storage");
@@ -3878,7 +4013,8 @@ public struct Frontend: Movable {
         ir.Value[1] values = [initial];
         _ ret = p.ret(value.t);
         body.append(p.ctx$.ref(), block, ret, values[..], loc);
-        if (!self.validate(p, body$.mut_ref(), output)) { return false; }
+        ownership.loans.Scope[0] scopes = [];
+        if (!self.validate(p, body$.mut_ref(), output, scopes[..])) { return false; }
         if (output == .check) { return true; }
         return self.write_body(p, body$.mut_ref(), output, text);
     }
@@ -3901,8 +4037,10 @@ public struct Frontend: Movable {
         } else {
             ir.Attribute[1] attrs = [f.signature];
             body = ir.Body.create(p.ctx$.mut_ref(), p.source.func, loc, attrs[..]);
-            if (!self.build(p, f, body$.mut_ref()) || !self.store.diagnostics.empty()) { return false; }
-            if (!self.validate(p, body$.mut_ref(), output, f)) { return false; }
+            FunctionScope locals! = FunctionScope(p.ctx.output(p.ctx.signature(f.call), 0));
+            if (!self.build(p, f, body$.mut_ref(), locals$.mut_ref())) { return false; }
+            if (!self.store.diagnostics.empty()) { return false; }
+            if (!self.validate(p, body$.mut_ref(), output, locals.scopes.slice(), f)) { return false; }
             if (output == .check) { return true; }
         }
         return self.write_body(p, body$.mut_ref(), output, text);
