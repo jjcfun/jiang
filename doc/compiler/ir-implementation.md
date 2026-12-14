@@ -613,7 +613,10 @@ IR 框架提供会话内的方言登记与函数体构造。
 扩展可从[数组](../../test/rebuild/run/pattern_length.jiang)、切片和名义类型捕获带类型的常量。
 正等式可继续推导内层参数，负等式只过滤已绑定的候选。目标上的每个类型通配符独立参与实例身份。
 [值调用](../../test/rebuild/run/pattern_layers.jiang)先查接收者自身的扩展，再查引用或拥有者所指类型。
-扩展声明 Trait 实现、Trait 自身的泛型参数、关联项和动态派发仍待接入。
+`extend Type: Trait` 检查需求签名和公开性，可复用固有方法或采用默认方法。
+泛型实例键记录[调用方选中的扩展](../../test/rebuild/run/conformance_modules.jiang)，
+转发与编译期求值沿用该实现。同名的普通扩展不能满足约束。
+Trait 自身的泛型参数、关联项和动态派发仍待接入。
 
 [函数与方法重载](../../src/compiler/dialect/jiang/sema/overload.jiang)共享名称，每个候选保留独立的签名和可见性。
 调用先检查标签、默认参数和约束，再按实参类型匹配。返回类型和返回借用契约不参与选择。

@@ -33,6 +33,7 @@ cases="$cases|generic/fail/array_count_local_value_not_const_generic"
 cases="$cases|generic/run/recursive_instance_worklist"
 cases="$cases|generic/check/(call_and_where|explicit_self_trait_method|generic_param_duplicate_inline_where_bound)"
 cases="$cases|generic/check/(negative_trait_bound|trait_static_without_keyword|where_bound_(forwarded_call|method))"
+cases="$cases|generic/fail/trait_method_signature_mismatch"
 cases="$cases|generic/fail/(generic_param_inline_bound_unsatisfied|missing_trait_method_impl|trait_parent_cycle)"
 cases="$cases|generic/run/trait_(default_method|default_method_generic_bound|overloaded_default_method)"
 cases="$cases|generic/run/(generic_trait_method_static_dispatch|generic_hasher_method)"
@@ -1210,6 +1211,14 @@ test "$(grep -c '^core.func.func(.*@read::@instance' "$work/trait.core")" -eq 2
 test "$(grep -c 'core.func.call(.*@Left::@get' "$work/trait.core")" -eq 1
 test "$(grep -c 'core.func.call(.*@Right::@get' "$work/trait.core")" -eq 1
 if grep -Eq '@read::@T|[.]bound[.]|jiang.sema.param' "$work/trait.core"; then exit 1; fi
+
+# 两个模块在同一接收者上采用不同的私有实现，转发与嵌套的条件扩展分别保留对应实例。
+src=test/rebuild/run/conformance_modules.jiang
+"$JIANGC" --dump-core -o "$work/conformance.core" "$src"
+test "$(grep -c '^core.func.func(.*@read::@instance' "$work/conformance.core")" -eq 4
+test "$(grep -c '^core.func.func(.*@relay::@instance' "$work/conformance.core")" -eq 4
+test "$(grep -c '^core.func.func(.*@borrow::@instance' "$work/conformance.core")" -eq 2
+if grep -Eq '[.]bound[.]|jiang.sema.param' "$work/conformance.core"; then exit 1; fi
 
 # 泛型需求先绑定接收者，再把方法实参转交实现。直接调用和泛型转发共享具体实例。
 src=test/rebuild/run/require_dispatch.jiang
