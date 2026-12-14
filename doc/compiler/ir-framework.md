@@ -100,6 +100,13 @@ done
   继续读取上一轮的局部借用。聚合内的引用、可重新赋值的独占引用和间接调用契约待接入。
 - [整值移动](../../test/rebuild/run/loan_reinit.jiang)使用位置的初始化数据流，记录每条路径是否可能已移出。
   移动时检查是否仍有活跃借用，重新初始化后恢复读取权限。枚举判别值转换只读标签。
+- [部分移动](../../test/rebuild/run/path_nested.jiang)按局部根位置和静态字段路径跟踪。记录字段、元组元素和数组
+  字面量下标共享规则。只为移出的路径及其祖先建树，按 64 个节点一批在控制流上求解。
+  读取要求祖先和当前子树完整，移出只标记当前节点，写回只恢复被覆盖的子树。动态下标保守检查整组元素。
+  [循环回边](../../test/rebuild/fail/path_continue.jiang)与分支合流均保留可能已移出的路径。
+- 按值传递和 [Self self 方法](../../test/rebuild/run/path_method.jiang)按类型选择复制或移动。
+  `!Movable` 沿按值存储的字段与载荷传播。`$.move()` 可以消费可复制绑定。
+  `unsafe` 内的 `$.forget()` 也使源位置失效。当前只覆盖无需运行期析构的值。
 - [带标签的默认构造](../../test/rebuild/run/record_order.jiang)按源码顺序求值一次，再按声明顺序组装。
   这与对照编译器按字段顺序求值的行为有差异。写作 `Pair(y = visit(2), x = visit(1))` 时，
   新入口依次调用 `visit(2)`、`visit(1)`。省略的字段按声明顺序在声明模块的名字作用域中求值。
@@ -107,8 +114,7 @@ done
   `core.aggregate.pack/extract`，再由 `llvm.pack/extract` 发射 `insertvalue`、`extractvalue`。
 - [嵌套记录](../../test/rebuild/run/record_values.jiang)可按值传参、返回和合流。
   [局部与全局存储](../../test/rebuild/run/record_storage.jiang)支持整值读写。全局记录需要显式初值。
-  检查 `Copyable` 字段约束及常量、全局和临时值的字段移出限制。局部部分移动、
-  可失败构造器和完整借用检查尚未接入。
+  检查 `Copyable` 字段约束及常量、全局和临时值的字段移出限制。可失败构造器和完整借用检查尚未接入。
 - [无载荷枚举](../../test/rebuild/run/enum_storage.jiang)使用 `!core.aggregate.tag<声明符号, 整数类型>`。
   `jiang.lang.tag/discriminant` 经 `core.aggregate` 降到 `llvm`。各层验证底层整数的宽度与符号性，
   发射时只使用该整数。默认底层类型为 `Int32`，支持显式整数类型、成员简写、相等比较和 `is .case`。
@@ -190,7 +196,7 @@ done
   子模式失败时转到下一个备选模式。含字面量或嵌套成员筛选的模式不能单独覆盖整个外层成员。
   同一分支的备选模式必须绑定同名、同类型、可变性相同的值，按第一个模式的名字顺序传入块参数。
   [条件绑定](../../test/rebuild/run/payload_conditions.jiang)仅在成功路径可见，
-  包括 `&&` 的右侧、`if` 的真分支、循环体及 `guard` 后续语句。部分移动仍待接入。
+  包括 `&&` 的右侧、`if` 的真分支、循环体及 `guard` 后续语句。载荷模式中的部分移动仍待接入。
 - [载荷借用](../../test/rebuild/run/variant_nested.jiang)保留被匹配位置，`jiang.place.load_tag` 只读取判别值。
   成功边的 `jiang.place.payload_address` 按成员编号校验载荷类型。两项操作经 `core.mem` 降到 `llvm`。
   编译期沿路径检查活动成员并在写入时复制经过的聚合。原生代码按标签之后的共享存储取址。

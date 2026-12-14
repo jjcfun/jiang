@@ -1,5 +1,5 @@
 #doc(module)
-    在已验证的函数控制流上检查延迟初始化和整值移动。按 SSA 使用链定位读写，按块内顺序应用。
+    在已验证的函数控制流上检查延迟初始化、整值移动和静态字段移动。按 SSA 使用链定位读写，按块内顺序应用。
     记录每个位置是否可能未写入、已写入或已移出。循环收敛后才根据最终状态报告诊断。
 #end
 
@@ -44,8 +44,8 @@ enum Action: Copyable {
     none,
     declare(UInt64 bit),
     read(UInt64 bit),
-    take(UInt64 bit),
-    update(UInt64 bit),
+    take(UInt64 required, UInt64 consumed),
+    restore(UInt64 ancestors, UInt64 fields),
     write(UInt64 bit),
     finish(UInt64 mask),
 }
@@ -70,7 +70,80 @@ public struct Accesses: Copyable {
     }
 }
 
-/// 每批最多 64 个声明。每个位对应一个 SSA 位置，即使有同名遮蔽也互不影响。
+/// 只登记存在移动的投影及其父路径。相同位置的多次投影复用同一节点。
+struct Path: Copyable {
+    ir.Operation? root = null;
+    ir.Attribute? field = null;
+    Int? first! = null;
+    Int? next = null;
+    UInt64 bit! = 0;
+    UInt64 subtree! = 0;
+
+    Int? find(self, Path[]& paths, ir.Attribute key) {
+        Int? cursor! = self.first;
+        while cursor is .some(i) {
+            if (paths[i].field == key) { return i; }
+            cursor = paths[i].next;
+        }
+        return null;
+    }
+}
+
+struct Paths: Movable {
+    list.ArrayList<Path> nodes!;
+    list.ArrayList<Int?> roots!;
+
+    init(self) {
+        self.nodes = list.ArrayList<Path>();
+        self.roots = list.ArrayList<Int?>();
+    }
+
+    Int? include(Self&! self, ir.Context& ctx, ir.Body& body, place.LocalOps slots, Accesses ops, ir.Value value) {
+        guard body.definition(value) is .result(op, _) else { return null; }
+        _ kind = ctx.prototype(body.name(op));
+        if (kind == ops.field) {
+            guard self.include(ctx, body, slots, ops, body.input(op, 0)) is .some(parent) else { return null; }
+            _ key = body.attrs(op)[0];
+            _ node = self.nodes.get(parent);
+            if node.find(self.nodes.slice(), key) is .some(i) { return i; }
+            _ index = self.nodes.len();
+            self.nodes.add(Path(field = key, next = node.first));
+            self.nodes.mut_ref_at(parent).first = index;
+            return index;
+        }
+        if (kind != slots.uninit && kind != slots.uninit_mut && kind != slots.local && kind != slots.parameter) {
+            return null;
+        }
+        if (self.roots.empty()) {
+            for Int i in 0..body.value_count() { self.roots.add(null); }
+        }
+        if self.roots.get(value.index) is .some(i) { return i; }
+        _ index = self.nodes.len();
+        self.nodes.add(Path(root = op));
+        self.roots.set(value.index, index);
+        return index;
+    }
+
+    /// 父节点先于子节点创建。逆序归并整棵子树的掩码，跨越批次时仍会检查所有祖先和后代。
+    Void masks(Self&! self, Int start) {
+        Int i! = self.nodes.len();
+        while i > 0 {
+            i -= 1;
+            Path node! = self.nodes.get(i);
+            node.bit = if i >= start && i < start + 64 { UInt64(1) << UInt64(i - start) } else { UInt64(0) };
+            node.subtree = node.bit;
+            Int? child! = node.first;
+            while child is .some(n) {
+                _ item = self.nodes.get(n);
+                node.subtree |= item.subtree;
+                child = item.next;
+            }
+            self.nodes.set(i, node);
+        }
+    }
+}
+
+/// 每批最多 64 个路径节点。根位置按 SSA 身份区分，同名遮蔽不会共享状态。
 struct Batch: Movable {
     list.ArrayList<Action> actions!;
     UInt64 immutable! = 0;
@@ -90,26 +163,33 @@ struct Batch: Movable {
     }
 
     Issue? track(
-        Self&! self, ir.Context& ctx, ir.Body& body, Accesses ops, ir.Value slot, UInt64 bit,
-        Bool direct, Bool constructing
+        Self&! self, ir.Context& ctx, ir.Body& body, Accesses ops, ir.Value slot, Path[]& paths,
+        Path path, UInt64 ancestors, Bool constructing
     ) {
+        _ required = ancestors | path.subtree;
+        if (required == 0) { return null; }
         Int? cursor! = body.first_use(slot);
         while cursor is .some(index) {
             _ use = body.use_at(index);
             _ kind = ctx.prototype(body.name(use.user));
             if (use.position != 0) { return Issue(location = body.location(use.user), problem = .unsupported_access); }
             if (kind == ops.field || kind == ops.payload || kind == ops.index) {
+                Path next! = Path();
+                if kind == ops.field && path.find(paths, body.attrs(use.user)[0]) is .some(i) { next = paths[i]; }
+                // 动态下标可能命中任一已移动的静态元素，不能通过动态写入恢复具体路径。
+                _ parents = if kind == ops.field { ancestors | path.bit } else { required };
                 _ field = body.result(use.user);
-                _ error = self.track(ctx, body, ops, field, bit, false, constructing);
+                _ error = self.track(ctx, body, ops, field, paths, next, parents, constructing);
                 if (error != null) { return error; }
             } else if (kind == ops.store || kind == ops.construct) {
-                if (direct) { self.actions.set(use.user.index, .write(bit)); }
-                else if (constructing) { self.actions.set(use.user.index, .read(bit)); }
-                else { self.actions.set(use.user.index, .update(bit)); }
-            } else if (kind == ops.take && direct && !constructing) {
-                self.actions.set(use.user.index, .take(bit));
+                if (path.root != null || (constructing && ancestors == 0)) {
+                    self.actions.set(use.user.index, .write(path.subtree));
+                } else if (constructing) { self.actions.set(use.user.index, .read(required)); }
+                else { self.actions.set(use.user.index, .restore(ancestors, path.subtree)); }
+            } else if (kind == ops.take && !constructing) {
+                self.actions.set(use.user.index, .take(required, path.bit));
             } else if (ops.reads(kind)) {
-                self.actions.set(use.user.index, .read(bit));
+                self.actions.set(use.user.index, .read(required));
             } else { return Issue(location = body.location(use.user), problem = .unsupported_access); }
             cursor = use.next;
         }
@@ -145,7 +225,9 @@ struct Batch: Movable {
                 else { return Issue(location = body.location(op), problem = .unsupported_access); }
             if (n < start || n >= start + writable.length) { continue; }
             _ bit = UInt64(1) << UInt64(n - start);
-            _ error = self.track(ctx, body, ops, body.result(op), bit, true, true);
+            Path[0] empty = [];
+            _ field = Path(bit = bit, subtree = bit);
+            _ error = self.track(ctx, body, ops, body.result(op), empty[..], field, 0, true);
             if (error != null) { return error; }
         }
         return null;
@@ -174,23 +256,28 @@ struct Batch: Movable {
                     return Issue(location = body.location(op), problem = .reassignment);
                 }
                 state.store(bit);
+            } else if action is .restore(ancestors, fields) {
+                if (diagnose && (state.moved & ancestors) != 0) {
+                    return Issue(location = body.location(op), problem = .moved);
+                }
+                // 写回一个字段只恢复此子树，未初始化或已整体移出的父值仍然不可用。
+                state.moved &= ~fields;
             } else if action is .finish(mask) && diagnose && (state.empty & mask) != 0 {
                 return Issue(location = body.location(op), problem = .missing_field);
             } else {
                 UInt64 mask;
                 if action is .read(bit) { mask = bit; }
-                else if action is .take(bit) { mask = bit; }
-                else if action is .update(bit) { mask = bit; }
+                else if action is .take(required, _) { mask = required; }
                 else { continue; }
                 if (diagnose && (state.moved & mask) != 0) {
                     return Issue(location = body.location(op), problem = .moved);
                 }
-                if (diagnose && (state.empty & mask) != 0 && !(action is .update(_))) {
+                if (diagnose && (state.empty & mask) != 0) {
                     _ problem = if (state.written & state.empty & mask) == 0 { Problem.uninitialized }
                         else { Problem.maybe_uninitialized };
                     return Issue(location = body.location(op), problem = problem);
                 }
-                if action is .take(_) { state.moved |= mask; }
+                if action is .take(_, consumed) { state.moved |= consumed; }
             }
         }
         return null;
@@ -214,37 +301,33 @@ struct Batch: Movable {
 
 /// 字段写入不构成整值初始化。沿投影找到实际读取或取址操作，在该处检查根位置。
 public Issue? check(ir.Context& ctx, ir.Body& body, place.LocalOps slots, Accesses ops) {
-    _ uninit = ctx.prototype(slots.uninit);
-    _ uninit_mut = ctx.prototype(slots.uninit_mut);
-    list.ArrayList<ir.Operation> declarations! = list.ArrayList<ir.Operation>();
+    _ storage = slots.prototypes(ctx);
+    Paths paths! = Paths();
     for Int i in 1..body.operation_count() {
         _ op = body.operation(i);
         _ kind = ctx.prototype(body.name(op));
-        if (kind == uninit || kind == uninit_mut) { declarations.add(op); continue; }
-        if (kind != slots.local && kind != slots.parameter) { continue; }
-        Int? cursor! = body.first_use(body.result(op));
-        while cursor is .some(index) {
-            _ use = body.use_at(index);
-            if (ctx.prototype(body.name(use.user)) == ops.take) { declarations.add(op); break; }
-            cursor = use.next;
+        if (kind == storage.uninit || kind == storage.uninit_mut) {
+            paths.include(ctx, body, storage, ops, body.result(op));
+        } else if (kind == ops.take && paths.include(ctx, body, storage, ops, body.input(op, 0)) == null) {
+            return Issue(location = body.location(op), problem = .unsupported_access);
         }
     }
     Int start! = 0;
-    while start < declarations.len() {
+    while start < paths.nodes.len() {
+        paths.masks(start);
         Batch batch! = Batch(body);
-        for Int i in 0..64 {
-            if (start == declarations.len()) { break; }
-            _ op = declarations.get(start);
-            _ bit = UInt64(1) << UInt64(i);
+        for path in paths.nodes.slice() {
+            guard path.root is .some(op) && path.subtree != 0 else { continue; }
             _ kind = ctx.prototype(body.name(op));
-            if (kind == uninit) { batch.immutable |= bit; }
-            if (kind == uninit || kind == uninit_mut) { batch.actions.set(op.index, .declare(bit)); }
-            else { batch.actions.set(op.index, .write(bit)); }
-            _ issue = batch.track(ctx, body, ops, body.result(op), bit, true, false);
+            if (kind == storage.uninit) { batch.immutable |= path.bit; }
+            if (kind == storage.uninit || kind == storage.uninit_mut) {
+                batch.actions.set(op.index, .declare(path.subtree));
+            } else { batch.actions.set(op.index, .write(path.subtree)); }
+            _ issue = batch.track(ctx, body, ops, body.result(op), paths.nodes.slice(), path, 0, false);
             if (issue != null) { return issue; }
-            start += 1;
         }
         if batch.solve(body) is .some(error) { return error; }
+        start += 64;
     }
     return null;
 }

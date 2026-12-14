@@ -136,6 +136,15 @@ cases="$cases|function/run/(named_argument_equals|default_parameter_(call|expres
 cases="$cases|function/fail/named_argument_(colon_removed|duplicate|positional_after_named|type_mismatch|unknown)"
 cases="$cases|function/fail/default_parameter_(required_missing|positional_no_skip|type_mismatch)"
 cases="$cases|function/run/member_field_method_same_name|ownership/fail/explicit_self_parameter_not_first"
+cases="$cases|ownership/check/(movable_nominal_explicit_move|copyable_default_movable)"
+cases="$cases|ownership/check/forget_movable_without_runtime_drop"
+cases="$cases|ownership/check/(explicit_self_move_receiver|self_move_receiver)"
+cases="$cases|ownership/fail/(copyable_explicit_move_use_after|copyable_requires_movable)"
+cases="$cases|ownership/fail/movable_field_requires_movable"
+cases="$cases|ownership/fail/(explicit_self_move_receiver_use_after|self_move_receiver_use_after)"
+cases="$cases|ownership/fail/(movable_trait_does_not_imply_copyable|ownership_non_movable_field_transfer)"
+cases="$cases|ownership/fail/(non_movable_explicit_move|non_movable_value_transfer)"
+cases="$cases|type/fail/(forget_requires_movable|forget_requires_unsafe_context)"
 cases="$cases|ownership/check/(explicit_self_receiver|self_mutable_receiver|self_ref_receiver_keeps_owner)"
 cases="$cases|nominal/fail/recursive_struct_field|ownership/fail/copyable_field_requires_copyable"
 cases="$cases|package/check/(source_dependency_base/base|tail_cross_module_lib/tail_cross_module_lib)"
@@ -328,6 +337,21 @@ grep -Fq 'llvm.field(' "$work/capture.llvm"
 grep -Fq 'getelementptr { { i64, i64 }, i64 }' "$work/capture.ll"
 grep -Fq 'store i64 16, ptr' "$work/capture.ll"
 
+paths=test/rebuild/run/path_nested.jiang
+for stage in lang core llvm; do
+  "$JIANGC" --function exercise "--dump-$stage" -o "$work/path.$stage" "$paths"
+done
+# 嵌套字段的地址直接交给移动操作，不能提前读取完整的父记录。
+awk '
+  /jiang[.]place[.]field[(]/ { slot = $1; sub(/:$/, "", slot); next }
+  slot && index($0, "jiang.ownership.move(" slot ")") { moved = 1 }
+  { slot = "" }
+  END { exit !moved }
+' "$work/path.lang"
+grep -Fq 'core.mem.field(' "$work/path.core"
+grep -Fq 'core.mem.load(' "$work/path.core"
+grep -Fq 'llvm.field(' "$work/path.llvm"
+grep -Fq 'llvm.store(' "$work/path.llvm"
 loan=test/rebuild/run/loan_move.jiang
 for stage in lang core llvm; do
   "$JIANGC" --function transfer "--dump-$stage" -o "$work/loan.$stage" "$loan"

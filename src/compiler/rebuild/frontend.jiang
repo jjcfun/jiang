@@ -32,6 +32,9 @@ import std;
 
 public enum Output { check, signatures, lang_ir, core_ir, llvm_ir, assembly }
 
+/// 普通按值传递根据类型选择复制或移动，显式操作始终消费原位置。
+enum Transfer { implicit, move, forget }
+
 struct PendingSignature: Copyable {
     Int? record = null;
     Int owner;
@@ -62,6 +65,7 @@ struct Enumeration: Copyable {
     ir.Type? t!;
     Bool resolving! = false;
     Bool copyable;
+    Bool movable!;
     arith.IntegerType storage;
     Int start;
     Int count;
@@ -112,6 +116,7 @@ struct Binding: Copyable {
 
 /// 返回类型由函数签名决定。词法绑定与最近一层循环的出口只在当前函数内有效。
 struct FunctionScope: Movable {
+    ast.AstId? extent! = null;
     Int? record! = null;
     ir.Value? destination! = null;
     ir.Type? result!;
@@ -170,6 +175,7 @@ public struct Frontend: Movable {
     list.ArrayList<ir.Location> defaults!;
     list.ArrayList<Global> globals!;
     list.ArrayList<ir.Body> compiled!;
+    list.ArrayList<(Int, ast.AstId)> explicit_moves!;
     Int evaluation_depth! = 0;
     Bool missing_name! = false;
 
@@ -188,6 +194,7 @@ public struct Frontend: Movable {
         self.defaults = list.ArrayList<ir.Location>();
         self.globals = list.ArrayList<Global>();
         self.compiled = list.ArrayList<ir.Body>();
+        self.explicit_moves = list.ArrayList<(Int, ast.AstId)>();
     }
 
     @life(return: self.a)
@@ -408,9 +415,14 @@ public struct Frontend: Movable {
         }
         _ record = self.records.ref_at(index);
         list.ArrayList<ir.Type> fields! = list.ArrayList<ir.Type>(record.fields.len());
-        for field in record.fields.slice() { fields.add(field.t); }
+        Bool movable! = record.movable;
+        for field in record.fields.slice() {
+            fields.add(field.t);
+            movable = movable && self.movable(p, field.t);
+        }
         _ t = aggregate.record(p.ctx$.mut_ref(), record.symbol, fields.slice());
         self.records.mut_ref_at(index).t = t;
+        self.records.mut_ref_at(index).movable = movable;
         self.records.mut_ref_at(index).resolving = false;
         self.current = previous;
         return t;
@@ -476,6 +488,14 @@ public struct Frontend: Movable {
         self.enums.mut_ref_at(index).resolving = true;
         _ result = self.payload_layout(p, e);
         self.enums.mut_ref_at(index).resolving = false;
+        if result is .some(t) && e.movable {
+            for Int i in 0..e.count {
+                if (!self.movable(p, aggregate.element(p.ctx$.ref(), t, i)$.some())) {
+                    self.enums.mut_ref_at(index).movable = false;
+                    break;
+                }
+            }
+        }
         self.enums.mut_ref_at(index).t = result;
         self.current = previous;
         return result;
@@ -556,7 +576,9 @@ public struct Frontend: Movable {
         return self.unsupported(id);
     }
 
-    Bool declare_enum(Self&! self, convert.Pipeline&! p, ast.NominalData n, Bool exported, Bool copyable) {
+    Bool declare_enum(
+        Self&! self, convert.Pipeline&! p, ast.NominalData n, Bool exported, Bool copyable, Bool movable
+    ) {
         ir.Type storage! = p.scalar("Int32")$.some();
         if n.enum_underlying_type is .some(id) {
             guard self.scalar_type(p, id) is .some(t) && t != p.flag
@@ -574,7 +596,7 @@ public struct Frontend: Movable {
         _ number = arith.IntegerType.decode(p.ctx$.ref(), storage)$.some();
         ir.Type? resolved = if n.has_payload_variants { null } else { t };
         self.enums.add(Enumeration(owner = self.current, symbol = symbol, name = n.name, tag = t,
-            t = resolved, storage = number, copyable = copyable || !n.has_payload_variants,
+            t = resolved, storage = number, copyable = copyable || !n.has_payload_variants, movable = movable,
             start = self.variants.len(), count = n.members.length));
         for Int i in 0..n.members.length {
             _ child = self.unit().child_at(n.members, i);
@@ -590,6 +612,21 @@ public struct Frontend: Movable {
             }
             self.variants.add(Variant(parent = index, symbol = case_symbol, syntax = c));
         }
+        return true;
+    }
+
+    Bool nominal_traits(Self&! self, ast.AstId id, Bool&! copyable, Bool&! movable) {
+        _ data = self.unit().get(id).data;
+        if data is .type_bound_intersection(pair) {
+            return self.nominal_traits(pair.left, copyable, movable)
+                && self.nominal_traits(pair.right, copyable, movable);
+        }
+        guard data is .trait_bound(bound) && bound.args.length == 0 else { return self.unsupported(id); }
+        _ name = self.spelling(bound.path);
+        if (string.equal(name, "Movable")) {
+            if (bound.negative) { movable$.set(false); }
+        } else if (!bound.negative && string.equal(name, "Copyable")) { copyable$.set(true); }
+        else { return self.unsupported(id); }
         return true;
     }
 
@@ -609,15 +646,17 @@ public struct Frontend: Movable {
             if (n.generics != null
                 || n.layout_options.packed || n.layout_options.align != 0) { return self.unsupported(id); }
             Bool copyable! = false;
+            Bool movable! = true;
             for Int i in 0..n.traits.length {
                 _ trait_id = self.unit().child_at(n.traits, i);
-                guard self.unit().get(trait_id).data is .trait_bound(bound) && !bound.negative
-                    && bound.args.length == 0 else { return self.unsupported(trait_id); }
-                _ name = self.spelling(bound.path);
-                if (string.equal(name, "Copyable")) { copyable = true; }
-                else if (!string.equal(name, "Movable")) { return self.unsupported(trait_id); }
+                if (!self.nominal_traits(trait_id, copyable$.mut_ref(), movable$.mut_ref())) { return false; }
             }
-            if (n.nominal_kind == .enum_kind) { return self.declare_enum(p, n, item.modifiers.public_flag, copyable); }
+            if (!movable && (copyable || (n.nominal_kind == .enum_kind && !n.has_payload_variants))) {
+                return self.reject(n.name, "copyable_requires_movable", "Copyable requires Movable");
+            }
+            if (n.nominal_kind == .enum_kind) {
+                return self.declare_enum(p, n, item.modifiers.public_flag, copyable, movable);
+            }
             if (n.nominal_kind != .struct_kind) { return self.unsupported(id); }
             _ target = names.Target.record(self.records.len());
             _ label = self.spelling(n.name);
@@ -625,6 +664,7 @@ public struct Frontend: Movable {
             guard entry is .some(symbol) else { return self.reject(n.name, "duplicate_def", "duplicate type"); }
             _ index = self.records.len();
             self.records.add(records.Record(self.current, symbol, n, copyable));
+            self.records.mut_ref_at(index).movable = movable;
             // 方法与普通函数一起等待布局完成。重试布局不重复登记方法。
             for Int i in 0..n.members.length {
                 _ child = self.unit().child_at(n.members, i);
@@ -713,6 +753,9 @@ public struct Frontend: Movable {
     ir.Type? receiver_type(Self&! self, convert.Pipeline&! p, Int index, ast.ParamData param) {
         _ t = self.records.ref_at(index).t$.some();
         if (param.receiver_mode != null) { return p.loan(t, false); }
+        if self.unit().get(param.type_ref).data is .named_type(_) {
+            return if self.value_type(p, param.type_ref, index) == t { t } else { null };
+        }
         guard self.unit().get(param.type_ref).data is .type_ref(layer) else { return null; }
         _ writable = layer.layer == .mutable_type;
         _ node = if writable { layer.base } else { param.type_ref };
@@ -1080,6 +1123,7 @@ public struct Frontend: Movable {
         _ region = body.region(body.root(), 0);
         ir.Block block! = body.add_block(region, empty[..]);
         FunctionScope locals! = FunctionScope(expected);
+        locals.extent = id;
         locals.evaluating = true;
         locals.selecting = expected == p.namespace_type;
         locals.global_initializer = global_initializer;
@@ -1215,6 +1259,31 @@ public struct Frontend: Movable {
         return null;
     }
 
+    /// 显式移动也会消费可复制绑定。构图前标出可能被移动的名字，保证回边上的早期读取也使用同一位置。
+    Void index_moves(Self&! self) {
+        for node in self.unit().nodes.slice() {
+            guard node.data is .implicit_call(call) else { continue; }
+            _ name = self.spelling(call.name);
+            if (!string.equal(name, "move") && !string.equal(name, "forget")) { continue; }
+            _ root = self.storage_root(call.base);
+            self.explicit_moves.add((self.current, root));
+        }
+    }
+
+    Bool may_move(self, FunctionScope& locals, ast.AstId name) {
+        if (self.explicit_moves.empty()) { return false; }
+        for entry in self.explicit_moves.slice() {
+            if (entry[0] != self.current) { continue; }
+            if locals.extent is .some(id) {
+                _ scope = self.unit().get(id).span;
+                _ at = self.unit().get(entry[1]).span;
+                if (at.start < scope.start || at.end() > scope.end()) { continue; }
+            }
+            if (string.equal(self.spelling(name), self.spelling(entry[1]))) { return true; }
+        }
+        return false;
+    }
+
     Bool bind(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope&! locals,
         ast.AstId name, ir.Value value, Bool mutable_binding, Bool parameter, Int start
@@ -1233,7 +1302,8 @@ public struct Frontend: Movable {
             }
         }
         _ t = body.type_of(value);
-        _ owned = p.loan_access(t) == null && !self.copyable(p, t);
+        _ owned = p.element(t) == null && p.loan_access(t) != true
+            && (!self.copyable(p, t) || self.may_move(locals, name));
         if (mutable_binding || owned) {
             _ alloc = p.allocate(t, parameter);
             ir.Value[1] init_value = [bound];
@@ -1366,6 +1436,23 @@ public struct Frontend: Movable {
             return null;
         }
         return i;
+    }
+
+    /// 不可移动约束沿按值聚合传播。借用指向的类型不影响引用本身能否转移。
+    Bool movable(self, convert.Pipeline& p, ir.Type t) {
+        if self.record_index(p, t) is .some(i) { return self.records.ref_at(i).movable; }
+        if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(a) { return self.movable(p, a.element); }
+        if p.optional_element(t) is .some(inner) { return self.movable(p, inner); }
+        if aggregate.sum_tag(p.ctx$.ref(), t) is .some(tag)
+            && self.symbols.target(tag.symbol) is .enumeration(i) {
+            return self.enums.get(i).movable;
+        }
+        if aggregate.product_size(p.ctx$.ref(), t) is .some(count) {
+            for Int i in 0..count {
+                if (!self.movable(p, aggregate.element(p.ctx$.ref(), t, i)$.some())) { return false; }
+            }
+        }
+        return true;
     }
 
     Bool copyable(self, convert.Pipeline& p, ir.Type t) {
@@ -1582,7 +1669,7 @@ public struct Frontend: Movable {
     ) {
         _ element = p.element(body.type_of(base));
         _ t = if element is .some(value) { value } else { body.type_of(base) };
-        if (requires_copy && !self.copyable(p, aggregate.element(p.ctx$.ref(), t, index)$.some())) {
+        if (requires_copy && element == null && !self.copyable(p, aggregate.element(p.ctx$.ref(), t, index)$.some())) {
             self.reject(id, "projection_move_not_allowed", "cannot move an element out of this value");
             return null;
         }
@@ -1779,6 +1866,8 @@ public struct Frontend: Movable {
                 return self.scalar_type(p, t);
             }
             guard self.known_type(p, body, locals, call.base) is .some(t) else { return null; }
+            if (string.equal(name, "move")) { return t; }
+            if (string.equal(name, "forget")) { return p.functions.unit_type; }
             if (string.equal(name, "some")) { return p.optional_element(t); }
             if string.equal(name, "get") && p.pointer(t) is .some(ptr) { return ptr.element; }
             if (string.equal(name, "get")) { return p.referent(t); }
@@ -2299,12 +2388,58 @@ public struct Frontend: Movable {
         return p.constant(body, block, p.word, UInt64(value), self.location(id));
     }
 
+    /// 按值读取只在最终位置决定复制或移动，中间投影不提前消费父值。
+    ir.Value? consume(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, ast.AstId id, ir.Value value,
+        Transfer transfer = .implicit
+    ) {
+        _ loc = self.location(id);
+        guard p.element(body.type_of(value)) is .some(t) else {
+            if (transfer == .implicit) { return value; }
+            if (p.loan_access(body.type_of(value)) == true) {
+                _ op = if p.referent(body.type_of(value)) == null { p.transfer } else { p.move_ref };
+                return p.unary(body, block, op, value, body.type_of(value), loc);
+            }
+            self.reject(id, "move_requires_place", "move requires a place expression");
+            return null;
+        }
+        if (transfer == .implicit && self.copyable(p, t)) { return self.read(p, body, block, value, loc); }
+        if (!self.movable(p, t)) {
+            UInt8[]& code = if transfer == .forget { "unsupported_implicit_operation" }
+                else if transfer == .move { "move_of_non_movable" } else { "non_movable_value_transfer" };
+            self.reject(id, code, "cannot move a value with a stable address");
+            return null;
+        }
+        if (!p.owns_place(body, value)) {
+            self.reject(id, "projection_move_not_allowed", "cannot move out of this place");
+            return null;
+        }
+        return p.take(body, block, value, loc);
+    }
+
     ir.Value? implicit(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.ImplicitCallData call
     ) {
         if (call.optional_chain) { self.unsupported(id); return null; }
         _ name = self.spelling(call.name);
+        _ forget = string.equal(name, "forget");
+        if (forget || string.equal(name, "move")) {
+            if (forget && !locals.in_unsafe) {
+                self.reject(call.name, "unsafe_call_requires_unsafe_context", "forget requires unsafe context");
+                return null;
+            }
+            if (call.args.length != 0) {
+                self.reject(call.name, "implicit_call_arity_mismatch", "move and forget take no arguments");
+                return null;
+            }
+            guard self.expression(p, body, block, locals, call.base, null, true) is .some(v) else { return null; }
+            _ mode = if forget { Transfer.forget } else { Transfer.move };
+            guard self.consume(p, body, block$.get(), call.base, v, mode) is .some(moved)
+                else { return null; }
+            if (forget) { return p.unit(body, block$.get(), self.location(id)); }
+            return moved;
+        }
         if (string.equal(name, "ref") || string.equal(name, "mut_ref")) {
             if (call.args.length != 0) {
                 self.reject(call.name, "implicit_call_arity_mismatch", "borrow takes no arguments");
@@ -3113,7 +3248,7 @@ public struct Frontend: Movable {
             _ result = self.index_value(p, body, block, locals, base, access.index, !projecting);
             guard result is .some(value) else { return null; }
             if (projecting) { return value; }
-            return self.read(p, body, block$.get(), value, loc);
+            return self.consume(p, body, block$.get(), id, value);
         }
         if data is .import_expr(_) && locals.selecting {
             return p.module_value(body, block$.get(), id.index, loc);
@@ -3137,7 +3272,7 @@ public struct Frontend: Movable {
             _ field_value = self.project(p, body, block$.get(), base, field.name, !projecting, writable$.mut_ref());
             guard field_value is .some(value) else { return null; }
             if (projecting) { return value; }
-            return self.read(p, body, block$.get(), value, loc);
+            return self.consume(p, body, block$.get(), id, value);
         }
         if data is .name_expr(_) || data is .name(_) {
             ast.AstRange rest! = ast.AstRange();
@@ -3145,15 +3280,11 @@ public struct Frontend: Movable {
                 _ value = self.binding_base(p, body, block$.get(), locals, id, binding);
                 Bool writable! = false;
                 guard value is .some(v) else { return null; }
-                if !projecting && rest.length == 0 && p.element(body.type_of(v)) is .some(t)
-                    && !self.copyable(p, t) && p.borrowed(body, v) == null && v != locals.destination {
-                    return p.take(body, block$.get(), v, loc);
-                }
                 _ copy = !projecting && !(binding is .local(_) || binding is .fixed(_));
                 _ path = self.project_path(p, body, block$.get(), v, rest, copy, writable$.mut_ref());
                 guard path is .some(result) else { return null; }
                 if (projecting) { return result; }
-                return self.read(p, body, block$.get(), result, loc);
+                return self.consume(p, body, block$.get(), id, result);
             }
             _ target = self.resolve(p, locals, id);
             if target is .variant(index) {
@@ -3300,6 +3431,10 @@ public struct Frontend: Movable {
         }
         if (!self.has_receiver(p, f)) { return self.invoke(p, body, block, locals, id, call.args, f, null); }
         _ loan = p.ctx.input(p.ctx.signature(f.call), 0);
+        if (loan == t) {
+            guard self.consume(p, body, block$.get(), call.callee, base) is .some(arg) else { return null; }
+            return self.invoke(p, body, block, locals, id, call.args, f, arg);
+        }
         if (!writable && ownership.loan_kind(p.ctx$.ref(), loan) == ownership.Kind.exclusive_borrow) {
             self.reject(call.callee, "immutable_borrow_source", "mutable receiver requires writable storage");
             return null;
@@ -3936,6 +4071,7 @@ public struct Frontend: Movable {
         for Int i in 0..params.length { inputs.add(p.ctx.input(signature, i)); }
         ir.Region region = body.region(body.root(), 0);
         ir.Block block! = body.add_block(region, inputs.slice());
+        locals.extent = f.block;
         locals.record = f.record;
         locals.in_unsafe = f.requires_unsafe;
         for Int i in 0..params.length {
@@ -3944,7 +4080,7 @@ public struct Frontend: Movable {
             if (param.default_value != null && !self.check_default(p, f, i, id)) { return false; }
             _ arg = body.argument(block, i);
             if (i == 0 && f.constructor) { locals.destination = arg; }
-            if (i == 0 && self.has_receiver(p, f)) {
+            if (i == 0 && self.has_receiver(p, f) && p.referent(body.type_of(arg)) != null) {
                 _ slot = p.dereference(body, block, arg, self.location(param.name));
                 locals.bindings.add(Binding(name = param.name, value = .local(slot)));
                 continue;
@@ -4171,6 +4307,7 @@ public struct Frontend: Movable {
         self.symbols.open(p.ctx$.mut_ref(), self.graph.count());
         for Int owner in first..self.graph.count() {
             self.current = owner;
+            self.index_moves();
             _ id = self.unit().root$.some();
             guard self.unit().get(id).data is .root(root) else { return self.unsupported(id); }
             for Int i in 0..root.items.length {
