@@ -161,3 +161,26 @@
 - 0.6.1 接受从[可写接收者返回子切片后抢先写父字段](../../test/rebuild/fail/view_field_second.jiang)。
   0.7 沿用[父切片冲突原用例](../../test/lang/lifetime/fail/shared_slice_parent_write.jiang)的规则，
   让返回值或写回字段的实际使用决定借用何时结束。
+
+## 堆所有者中的借用
+
+[语言指南](../jiang.md#所有权implicit-copy-和析构)规定 `T^` 保留 `T` 内部引用的生命周期要求。
+0.6.1 的 [handle_lifetime_shape](../../src/compiler/sema/lifetime_shape_query.jiang)
+对拥有指针直接沿用元素形状。重建入口保留此规则，并通过原有的
+[返回局部地址](../../test/lang/ownership/fail/owner_default_init_borrow_escape.jiang)和
+[写入外部对象](../../test/lang/ownership/fail/owner_borrow_external_store.jiang)两项负例。
+
+对照中发现以下差异。
+
+- 0.6.1 拒绝从按值传入的拥有者按 `@life(return: input.a)` 返回其存放的外部引用，
+  也会拒绝先复制该引用再替换拥有者。0.7 沿用元素形状，允许[返回字段来源](../../test/rebuild/run/owner_loan_call.jiang)
+  和[独立位置的读取](../../test/rebuild/run/owner_loan_independent.jiang)，禁止返回堆内普通字段的地址。
+- 0.6.1 的静态检查允许部分经调用写入的短借用逃逸，也接受尚有元素引用时替换拥有者。
+  0.7 检查[调用写回](../../test/rebuild/fail/owner_loan_bad_param.jiang)、分配失效和析构顺序。
+  [替换计数测试](../../test/rebuild/run/owner_loan_drop.jiang)中旧入口在编译期断言失败，
+  新入口在替换时和退出时分别执行一次析构。
+- 0.6.1 允许通过共享外层记录写入堆内的独占引用。0.7 延续[独占字段](#独占字段)规则，
+  拒绝[共享路径](../../test/rebuild/fail/owner_loan_shared.jiang)上的写入。
+  对直接改写堆对象与堆数组下标，0.7 沿用重建入口已有的可写位置和数组投影规则。
+  旧入口在这些探针中先报 `immutable_pointer_pointee`、`pointer_set_type_mismatch` 或 `not_indexable`，
+  这些差异不用于推断旧版对内部借用的判断。

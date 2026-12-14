@@ -220,6 +220,7 @@ cases="$cases|type/fail/(forget_requires_movable|forget_requires_unsafe_context|
 cases="$cases|import/check/public_named_init_visibility"
 cases="$cases|ownership/check/(forget_owner|optional_owner_explicit_move|ownership_explicit_move)"
 cases="$cases|ownership/fail/(copy_struct_owner_field|forget_use_after_move|owner_pointer_null_compare)"
+cases="$cases|ownership/fail/owner_(borrow_external_store|default_init_borrow_escape)"
 cases="$cases|ownership/fail/optional_owner_(call_arg|field_requires_movable|implicit_copy)"
 cases="$cases|ownership/fail/(optional_payload|payload_enum)_value_binding_requires_borrow"
 cases="$cases|ownership/fail/ownership_field_(move_from_deinit|move_from_reference|use_after_move)"
@@ -921,6 +922,21 @@ grep -Fq 'jiang.ownership.reborrow_slice(' "$work/view-reset.lang"
 if "$JIANGC" --function exercise --check test/rebuild/fail/view_field_parent.jiang \
   2>"$work/view-reset.err"; then exit 1; fi
 grep -qx mutable_borrow_conflict "$work/view-reset.err"
+
+# 所有者替换和作用域结束各析构一次。检查所选函数时也须验证依赖的借用写回。
+for stage in lang core llvm; do
+  "$JIANGC" --function exercise "--dump-$stage" -o "$work/owner.$stage" test/rebuild/run/owner_loan_drop.jiang
+done
+grep -Fq 'jiang.ownership.pointee(' "$work/owner.lang"
+test "$(grep -Fc 'jiang.ownership.drop(' "$work/owner.lang")" -eq 2
+test "$(grep -Fc 'core.func.call(' "$work/owner.core")" -eq 2
+test "$(grep -Fc 'llvm.heap_free(' "$work/owner.llvm")" -eq 2
+if "$JIANGC" --function main --check test/lang/ownership/fail/owner_borrow_external_store.jiang \
+  2>"$work/owner-store.err"; then exit 1; fi
+grep -qx borrowed_value_escape "$work/owner-store.err"
+if "$JIANGC" --function escape --check test/lang/ownership/fail/owner_default_init_borrow_escape.jiang \
+  2>"$work/owner-return.err"; then exit 1; fi
+grep -qx borrowed_value_escape "$work/owner-return.err"
 
 static=test/rebuild/run/static_init.jiang
 for stage in lang core llvm; do
