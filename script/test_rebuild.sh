@@ -13,6 +13,7 @@ export TEST_WORK_ROOT="$BUILD_DIR/tests"
 TEST_ROOT=test/rebuild bash script/test.sh
 cases='function/fail/callee_not_function|type/fail/main_(return_type_mismatch|parameter_not_supported)'
 cases="$cases|runtime/run/main_(uint8_)?return_code|token/fail/missing_block_right_brace"
+cases="$cases|ownership/fail/local_infer_drops_rhs_mutability"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)[.]jiang$" bash script/test.sh
 
 work="$(mktemp -d "$BUILD_DIR/stages.XXXXXXXX")"
@@ -42,6 +43,23 @@ grep -q 'icmp slt i8' "$work/scalars.ll"
 grep -q 'phi i1 ' "$work/scalars.ll"
 grep -q 'phi i8 ' "$work/scalars.ll"
 grep -q 'zext i8 ' "$work/scalars.ll"
+
+src=test/rebuild/run/storage.jiang
+for stage in lang core llvm; do
+  "$JIANGC" "--dump-$stage" -o "$work/storage-$stage.txt" "$src"
+done
+grep -q 'jiang.place.parameter(' "$work/storage-lang.txt"
+grep -q 'jiang.place.local(' "$work/storage-lang.txt"
+grep -q 'jiang.ownership.copy(' "$work/storage-lang.txt"
+grep -q 'jiang.place.store(' "$work/storage-lang.txt"
+for op in alloc_init load store; do
+  grep -q "core.mem.$op(" "$work/storage-core.txt"
+  grep -q "llvm.$op(" "$work/storage-llvm.txt"
+done
+if grep -Eq '(jiang[.](place|ownership)|core[.]mem)[.][a-z_]+\(' "$work/storage-llvm.txt"; then
+  echo "unexpected storage operation after LLVM conversion" >&2
+  exit 1
+fi
 
 for n in 42 7; do
   printf 'Int main() { return %s; }\n' "$n" > "$work/input.jiang"

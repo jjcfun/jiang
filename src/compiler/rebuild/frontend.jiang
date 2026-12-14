@@ -97,8 +97,7 @@ public struct Frontend: Movable {
         for Int i in 0..f.params.length {
             _ param = self.unit.child_at(f.params, i);
             guard self.unit.get(param).data is .param(data) else { return self.unsupported(param); }
-            if (data.default_value != null
-                || data.mutable_binding || data.receiver_mode != null) { return self.unsupported(param); }
+            if (data.default_value != null || data.receiver_mode != null) { return self.unsupported(param); }
             guard self.scalar_type(p, data.type_ref) is .some(t) else { return self.unsupported(data.type_ref); }
             inputs.add(t);
         }
@@ -112,14 +111,44 @@ public struct Frontend: Movable {
         return true;
     }
 
-    Bool bind(Self&! self, list.ArrayList<Binding>&! locals, ast.AstId name, ir.Value value) {
-        for item in locals.slice() {
-            if (string.equal(self.spelling(item.name), self.spelling(name))) {
-                return self.reject(name, "duplicate_def", "duplicate binding");
-            }
+    ir.Value? lookup(self, list.ArrayList<Binding>& locals, ast.AstId id, Int start = 0) {
+        Int i! = locals.len();
+        while i > start {
+            i -= 1;
+            _ item = locals.get(i);
+            if (string.equal(self.spelling(item.name), self.spelling(id))) { return item.value; }
         }
-        locals.add(Binding(name = name, value = value));
+        return null;
+    }
+
+    Bool bind(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, list.ArrayList<Binding>&! locals,
+        ast.AstId name, ir.Value value, Bool mutable_binding, Bool parameter, Int start
+    ) {
+        if (self.lookup(locals, name, start) != null) {
+            return self.reject(name, "duplicate_def", "duplicate binding");
+        }
+        ir.Value bound! = value;
+        if (mutable_binding) {
+            _ alloc = p.allocate(body.type_of(value), parameter);
+            ir.Value[1] init_value = [value];
+            _ op = body.append(p.ctx$.ref(), block, alloc, init_value[..], self.location(name));
+            bound = body.result(op);
+        }
+        locals.add(Binding(name = name, value = bound));
         return true;
+    }
+
+    /// 当前可复制类型仅有内建标量。不可变绑定直接复用其 SSA 值。
+    ir.Value read(
+        self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, ir.Value value, ir.Location loc
+    ) {
+        _ address = body.type_of(value);
+        guard p.element(address) is .some(t) else { return value; }
+        _ copy = p.copy_value(address, t);
+        ir.Value[1] inputs = [value];
+        _ op = body.append(p.ctx$.ref(), block, copy, inputs[..], loc);
+        return body.result(op);
     }
 
     /// 只查询操作数的已知类型。即使右侧有调用，也不改变从左到右的构图和求值顺序。
@@ -127,18 +156,16 @@ public struct Frontend: Movable {
         self, convert.Pipeline& p, ir.Body& body, list.ArrayList<Binding>& locals, ast.AstId id
     ) {
         _ data = self.unit.get(id).data;
-        if data is .name_expr(_) {
-            for binding in locals.slice() {
-                if (string.equal(self.spelling(binding.name), self.spelling(id))) {
-                    return body.type_of(binding.value);
-                }
-            }
+        if data is .name_expr(_) && self.lookup(locals, id) is .some(value) {
+            _ t = body.type_of(value);
+            if p.element(t) is .some(element) { return element; }
+            return t;
         }
         if data is .call(call) && p.ctx.lookup(null, self.spelling(call.callee)) is .some(symbol) {
             return p.ctx.output(p.ctx.signature(self.functions.get(symbol.index).call), 0);
         }
         if data is .literal(literal) && literal.kind == .bool_lit { return p.flag; }
-        if data is .block(source) && source.tail_expr is .some(tail) {
+        if data is .block(source) && source.statements.length == 0 && source.tail_expr is .some(tail) {
             return self.known_type(p, body, locals, tail);
         }
         if data is .if_expr(branch) {
@@ -187,7 +214,7 @@ public struct Frontend: Movable {
 
     /// 空的分支沿用条件值，实现逻辑短路。嵌套表达式结束后，从各自实际的出口跳转到合流块。
     ir.Value? branch_value(
-        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, list.ArrayList<Binding>& locals,
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, list.ArrayList<Binding>&! locals,
         ast.AstId id, ast.AstId condition, ast.AstId? yes, ast.AstId? no, ir.Type? hint
     ) {
         _ flag = p.flag;
@@ -233,9 +260,22 @@ public struct Frontend: Movable {
         return body.argument(join, 0);
     }
 
+    ir.Value? block_value(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, list.ArrayList<Binding>&! locals,
+        ast.AstId id, ast.BlockData source, ir.Type? hint, Int start
+    ) {
+        if (source.is_comptime || !source.effects.is_empty()) { self.unsupported(id); return null; }
+        guard source.tail_expr is .some(tail) else { self.unsupported(id); return null; }
+        for Int i in 0..source.statements.length {
+            _ stmt = self.unit.child_at(source.statements, i);
+            if (!self.statement(p, body, block, locals, stmt, start)) { return null; }
+        }
+        return self.expression(p, body, block, locals, tail, hint);
+    }
+
     ir.Value? expression(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block,
-        list.ArrayList<Binding>& locals, ast.AstId id, ir.Type? hint
+        list.ArrayList<Binding>&! locals, ast.AstId id, ir.Type? hint
     ) {
         _ data = self.unit.get(id).data;
         _ loc = self.location(id);
@@ -245,19 +285,15 @@ public struct Frontend: Movable {
             return self.literal(p, body, block$.get(), unary.value, literal, hint, true);
         }
         if data is .name_expr(_) {
-            for binding in locals.slice() {
-                if (string.equal(self.spelling(binding.name), self.spelling(id))) { return binding.value; }
-            }
+            if self.lookup(locals, id) is .some(v) { return self.read(p, body, block$.get(), v, loc); }
             self.reject(id, "unknown_name", "unknown local name");
             return null;
         }
         if data is .block(source) {
-            if (source.is_comptime || !source.effects.is_empty() || source.statements.length != 0) {
-                self.unsupported(id);
-                return null;
-            }
-            guard source.tail_expr is .some(tail) else { self.unsupported(id); return null; }
-            return self.expression(p, body, block, locals, tail, hint);
+            _ depth = locals.len();
+            _ value = self.block_value(p, body, block, locals, id, source, hint, depth);
+            locals.truncate(depth);
+            return value;
         }
         if data is .if_expr(branch) {
             if (branch.else_body == null) { self.unsupported(id); return null; }
@@ -311,11 +347,9 @@ public struct Frontend: Movable {
             self.unsupported(id);
             return null;
         }
-        for binding in locals.slice() {
-            if (string.equal(self.spelling(binding.name), self.spelling(call.callee))) {
-                self.reject(call.callee, "callee_not_function", "callee is not a function");
-                return null;
-            }
+        if (self.lookup(locals, call.callee) != null) {
+            self.reject(call.callee, "callee_not_function", "callee is not a function");
+            return null;
         }
         guard p.ctx.lookup(null, self.spelling(call.callee)) is .some(target) else {
             self.reject(call.callee, "unknown_function", "unknown function");
@@ -344,6 +378,68 @@ public struct Frontend: Movable {
         return body.result(op);
     }
 
+    Bool assign(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, list.ArrayList<Binding>&! locals,
+        ast.AstId id, ast.AssignData stmt
+    ) {
+        if (!(self.unit.get(stmt.target).data is .name_expr(_))) { return self.unsupported(stmt.target); }
+        guard self.lookup(locals, stmt.target) is .some(slot) else {
+            return self.reject(stmt.target, "unknown_name", "unknown local name");
+        }
+        _ address = body.type_of(slot);
+        guard p.element(address) is .some(t) else {
+            return self.reject(stmt.target, "immutable_assignment_target", "cannot assign to an immutable binding");
+        }
+        _ loc = self.location(id);
+        ir.Value? before! = null;
+        if (stmt.op != .assign) {
+            if (t == p.flag) { return self.unsupported(id); }
+            before = self.read(p, body, block$.get(), slot, self.location(stmt.target));
+        }
+        guard self.expression(p, body, block, locals, stmt.value, t) is .some(rhs) else { return false; }
+        if (body.type_of(rhs) != t) {
+            return self.reject(stmt.value, "assignment_type_mismatch", "assignment does not match binding type");
+        }
+        ir.Value value! = rhs;
+        if before is .some(left) {
+            ir.OperationName proto = switch stmt.op {
+                .add_assign => p.binary.add,
+                .sub_assign => p.binary.sub,
+                .mul_assign => p.binary.mul,
+                else => { return self.unsupported(id); },
+            };
+            _ op = p.arithmetic(proto, t);
+            ir.Value[2] args = [left, rhs];
+            _ result = body.append(p.ctx$.ref(), block$.get(), op, args[..], loc);
+            value = body.result(result);
+        }
+        ir.Value[2] inputs = [slot, value];
+        _ store = p.store(address, t);
+        body.append(p.ctx$.ref(), block$.get(), store, inputs[..], loc);
+        return true;
+    }
+
+    Bool statement(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, list.ArrayList<Binding>&! locals,
+        ast.AstId id, Int start
+    ) {
+        _ stmt = self.unit.get(id).data;
+        if stmt is .assign_stmt(update) { return self.assign(p, body, block, locals, id, update); }
+        guard stmt is .let_stmt(local) else { return self.unsupported(id); }
+        if (local.is_const) { return self.unsupported(id); }
+        ir.Type? expected! = null;
+        if local.type_ref is .some(t) && !(self.unit.get(t).data is .infer_type) {
+            expected = self.scalar_type(p, t);
+            if (expected == null) { return self.unsupported(t); }
+        }
+        guard local.initializer is .some(rhs) else { return self.unsupported(id); }
+        guard self.expression(p, body, block, locals, rhs, expected) is .some(init_value) else { return false; }
+        if (expected != null && body.type_of(init_value) != expected) {
+            return self.reject(rhs, "initializer_type_mismatch", "initializer does not match binding type");
+        }
+        return self.bind(p, body, block$.get(), locals, local.name, init_value, local.mutable_binding, false, start);
+    }
+
     Bool build(Self&! self, convert.Pipeline&! p, Declaration f, ir.Body&! body) {
         guard self.unit.get(f.block).data is .block(source) else { return self.unsupported(f.block); }
         if (source.is_comptime || !source.effects.is_empty()) { return self.unsupported(f.block); }
@@ -357,39 +453,29 @@ public struct Frontend: Movable {
         for Int i in 0..params.length {
             _ id = self.unit.child_at(params, i);
             guard self.unit.get(id).data is .param(param) else { return self.unsupported(id); }
-            if (!self.bind(locals$.mut_ref(), param.name, body.argument(block, i))) { return false; }
+            _ arg = body.argument(block, i);
+            if (!self.bind(p, body, block, locals$.mut_ref(), param.name, arg, param.mutable_binding, true, 0)) {
+                return false;
+            }
         }
         ast.AstId? result! = source.tail_expr;
         ast.AstId terminator! = f.block;
         for Int i in 0..source.statements.length {
             _ id = self.unit.child_at(source.statements, i);
             _ stmt = self.unit.get(id).data;
-            if stmt is .let_stmt(local) {
-                if (local.mutable_binding || local.is_const) { return self.unsupported(id); }
-                ir.Type? expected! = null;
-                if local.type_ref is .some(t) {
-                    expected = self.scalar_type(p, t);
-                    if (expected == null) { return self.unsupported(t); }
+            if stmt is .control_stmt(control) {
+                if (control.kind != .return_value || i + 1 != source.statements.length || result != null) {
+                    return self.unsupported(id);
                 }
-                guard local.initializer is .some(rhs) else { return self.unsupported(id); }
-                guard self.expression(p, body, block$.mut_ref(), locals$.ref(), rhs, expected) is .some(init_value)
-                    else { return false; }
-                if (expected != null && body.type_of(init_value) != expected) {
-                    return self.reject(rhs, "initializer_type_mismatch", "initializer does not match binding type");
-                }
-                if (!self.bind(locals$.mut_ref(), local.name, init_value)) { return false; }
+                result = control.value;
+                terminator = id;
                 continue;
             }
-            guard stmt is .control_stmt(control) else { return self.unsupported(id); }
-            if (control.kind != .return_value || i + 1 != source.statements.length || result != null) {
-                return self.unsupported(id);
-            }
-            result = control.value;
-            terminator = id;
+            if (!self.statement(p, body, block$.mut_ref(), locals$.mut_ref(), id, 0)) { return false; }
         }
         guard result is .some(expr) else { return self.reject(terminator, "missing_return", "expected result"); }
         _ result_type = p.ctx.output(signature, 0);
-        guard self.expression(p, body, block$.mut_ref(), locals$.ref(), expr, result_type) is .some(value)
+        guard self.expression(p, body, block$.mut_ref(), locals$.mut_ref(), expr, result_type) is .some(value)
             else { return false; }
         if (body.type_of(value) != result_type) {
             return self.reject(expr, "return_type_mismatch", "return value type does not match function result type");
