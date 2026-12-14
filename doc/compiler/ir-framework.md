@@ -93,6 +93,8 @@ done
   直接绑定已有可写切片用 `move_slice` 转移能力。所有权检查通过后，它和重借用共享运行时表示。
   `subslice` 生成普通切片，`slice_length` 取逻辑长度，`slice_index` 返回元素位置。各操作依次转为
   `core.mem` 和 `llvm` 的同名操作。宿主 LLVM 使用 `{ ptr, i64 }`，编译期求值保存存储单元、偏移和长度。
+  [编译会话的常量池](../../src/compiler/rebuild/constants.jiang)在导出只读切片时把求值器地址换成静态路径。
+  再次构图复用取址、数组借用和截取操作。[元素借用](ownership.md#切片元素中的借用)的来源关系由所有权方言保存。
   对区间按无符号数检查 `起点 ≤ 终点 ≤ 长度`，下标必须小于长度。遍历使用同一长度，跳过末尾哨兵。
 - [按程序点检查借用](ownership.md)使用 SSA 使用链和控制流计算活跃集合，规则归属 `jiang.ownership`。
 - [借用分析](../../src/compiler/dialect/jiang/ownership/loans.jiang)对普通引用和切片共用一张来源图。

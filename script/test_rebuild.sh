@@ -125,6 +125,8 @@ cases="$cases|ownership/fail/mutable_struct_ref_field_live_ref"
 cases="$cases|lifetime/fail/(return_multiple_slice_sources_need_life|explicit_slice_life_restricts_return_sources)"
 cases="$cases|lifetime/fail/(local_slice_escape|shared_slice_parent_write|local_slice_from_local_array_escape)"
 cases="$cases|lifetime/fail/borrowed_slice_after_owner_scope"
+cases="$cases|lifetime/check/(slice_element_region_field_binding|flat_lifetime_position_shape)"
+cases="$cases|lifetime/fail/local_slice_projection_escape|lifetime/run/global_slice_projection"
 cases="$cases|constant/run/local_const_block|constant/fail/global_const_(mutable_reference|reference_local_escape)"
 cases="$cases|lifetime/check/(field_)?borrow_source_write_then_use|lifetime/check/borrow_source_write_without_use"
 cases="$cases|lifetime/check/(canonical_function_life_contract|explicit_multiple_sources_(body|through_local))"
@@ -894,6 +896,18 @@ if "$JIANGC" --emit-llvm -o "$work/no-ref.ll" test/rebuild/fail/static_ref_runti
   2>"$work/static-ref.err"; then exit 1; fi
 grep -qx comptime_global_not_supported "$work/static-ref.err"
 test ! -e "$work/no-ref.ll"
+
+# 切片元素的来源通过子区间和索引传播。全局视图按原数组的元素大小计算常量偏移。
+"$JIANGC" --function first --dump-lang -o "$work/sub.lang" test/rebuild/run/slice_leaf_sub.jiang
+grep -Fq 'jiang.ownership.subslice(' "$work/sub.lang"
+grep -Fq 'jiang.ownership.slice_index(' "$work/sub.lang"
+if "$JIANGC" --function first --check test/rebuild/fail/slice_leaf_wrong_sub.jiang \
+  2>"$work/sub.err"; then exit 1; fi
+grep -qx return_lifetime_source_not_allowed "$work/sub.err"
+"$JIANGC" --emit-llvm -o "$work/views.ll" test/rebuild/run/slice_leaf_nested.jiang
+grep -Eq '^@g.*internal constant .*getelementptr \(i64, ptr @g[0-9]+, i64 2\), i64 2' "$work/views.ll"
+grep -Eq '^@g.*getelementptr \(\{ \{ ptr, i64 \} \}, ptr @g[0-9]+, i64 1\), i64 1' "$work/views.ll"
+if grep -Eq 'global_ctors|^@g[0-9]+ = .*%v' "$work/views.ll"; then exit 1; fi
 
 static=test/rebuild/run/static_init.jiang
 for stage in lang core llvm; do

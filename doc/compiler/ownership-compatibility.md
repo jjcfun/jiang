@@ -124,3 +124,18 @@
 0.7 在[全局初始化规则](../jiang.md)的基础上扩展普通全局共享引用初值。允许记录静态符号及其投影，
 不读取运行期全局状态，也不保留求值器地址。这样[前向引用](../../test/rebuild/run/static_ref_late_write.jiang)
 能观察后续写入，依赖运行期值的[下标](../../test/rebuild/fail/static_ref_rt_index.jiang)仍会被拒绝。
+
+## 切片元素与数组存储
+
+0.6.1 的 `check_slice_field_binding` 明确要求一个匿名的存储位置以及元素的所有公开区域。
+[元素区域绑定](../../test/lang/lifetime/check/slice_element_region_field_binding.jiang)允许几个位置共用同一个名字。
+[扁平契约](../../test/lang/lifetime/check/flat_lifetime_position_shape.jiang)也把切片存储和元素来源分开计数。
+0.7 保留这两条规则和[全局投影](../../test/lang/lifetime/run/global_slice_projection.jiang)的执行结果。
+
+在 `@life(return: list.a)` 下，0.6.1 对 `list[0].x` 报 `return_lifetime_source_not_allowed`，
+却接受 [`list[1..][0].x`](../../test/rebuild/run/slice_leaf_sub.jiang)，即使调用方
+[在局部来源失效后继续读取](../../test/rebuild/fail/slice_leaf_range.jiang)也通过静态检查。
+这些结果无法说明两种写法需要不同的契约。0.7 按元素字段的公开区域选择来源，
+两种写法都允许返回长期有效的引用，都拒绝[错误区域](../../test/rebuild/fail/slice_leaf_wrong_sub.jiang)和局部逃逸。
+这是重建时采用的语义选择。对静态数组的借用仍保留原有的常量限制，
+普通全局共享引用可进一步指向[切片中的元素](../../test/rebuild/run/slice_leaf_index.jiang)。
