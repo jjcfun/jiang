@@ -1796,6 +1796,10 @@ catch binding 只在 catch body 内可见，类型来自被处理 errorable valu
 - binary/unary expr
 - call/field/index/slice/postfix expr
 
+`switch` 的被匹配表达式求值一次。显式模式按源码顺序尝试，首次匹配后只执行对应分支。
+`else` 至多出现一次，在所有显式模式都未命中时执行。枚举匹配必须覆盖全部成员或提供 `else`。
+分支结果类型只由能继续执行的路径决定。`return`、`break`、`continue` 沿各自的控制流退出。
+
 同一个 `switch` 分支可以用逗号列出替代模式。各模式必须绑定相同的名字，且对应绑定的类型、
 可变性与借用方式一致；payload 位置可以不同。匹配成功的模式初始化公共 body 的同一组绑定。
 

@@ -1626,35 +1626,28 @@ Int z = if (flag) {
 - 表达式语句必须以 `;` 结束
 - 分支结果是 block 中最后一条语句的值；空 block 的结果是 `Void`
 
-#### switch表达式
+#### switch 表达式
 
-`switch` 也可以作为表达式使用：
+`switch` 对被匹配的值求值一次，按源码顺序尝试显式模式。多个模式可以用逗号连接，共享同一个分支。
 
-```c
-Int x = switch (value) {
-    1 => 40;
-    2 => 42;
-    else => 0;
-};
-
-Int y = switch (value) {
-    1 => {
-        Int base = 40;
-        base + 1;
-    }
-    else => 0;
-};
+```jiang
+Int score(Int value) {
+    Int result = switch value {
+        1, 2 => 40,
+        3 => {
+            Int base = 40;
+            base + 2
+        },
+        else => 0,
+    };
+    return result;
+}
 ```
 
-当前规则：
-
-- 分支使用 `=>`
-- `=>` 左侧可以用 `,` 匹配多个 pattern，例如 `.a, .b => ...`
-- `switch` 只有表达式形式；作为语句使用时写成 `switch ...;`
-- 分支右侧可以写成单条语句，或 `{ ... }`
-- `{ ... }` 内只允许语句，不允许独立的 tail expression
-- 分支结果是右侧语句或 block 最后一条语句的值
-- 所有分支结果类型必须一致
+- `=>` 右侧可写表达式或块。块的值来自末尾不带分号的表达式，缺省为 `Void`。
+- 作为独立语句使用时，`switch` 的右花括号后不加分号。上例的分号结束变量声明。
+- 能继续执行的分支必须具有相同的结果类型。提前退出的分支不提供结果值。
+- `else` 至多出现一次，仅在没有显式模式命中时执行。
 - `enum` / `optional` 仍然做穷尽性检查
 - 分支根 pattern 支持 variant / optional / tuple / literal
 - binding/wildcard 只作为子 pattern 使用，不能单独作为分支根

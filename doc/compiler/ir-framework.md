@@ -75,7 +75,7 @@ done
 - 查询成员时从最近的显式值或已缓存值开始，按声明顺序填充连续隐式值。显式表达式复用编译期求值器，
   `jiang.lang` 按原值的符号和位宽检查[目标范围](../../test/rebuild/run/enum_limits.jiang)及递增溢出。
   全量检查按声明顺序检查重复值。签名查询和单函数检查不强制求值未依赖的成员。
-  枚举全局变量要求显式初值。载荷、枚举方法、由整数构造可选值和 `switch` 仍待接入。
+  枚举全局变量要求显式初值。载荷、枚举方法、由整数构造可选值仍待接入。
 - [显式构造器](../../test/rebuild/run/constructor_flow.jiang)复用函数签名和按需构图。调用者分配目标位置，
   `jiang.lang.init` 验证第一个参数是所属记录的位置且结果为单元，构造完成后由 `jiang.ownership.move`
   移出结果。公共方言和 LLVM 分别使用普通调用及指针参数。支持无名和具名构造器，暂不支持堆构造。
@@ -119,6 +119,11 @@ done
   保留具有副作用的调用。`Void main()` 执行后宿主入口返回 0。
 - 带值的 `if/else`、`&&` 和 `||` 使用 `core.cf` 分支，操作数按源码顺序求值。
   短路时只进入所选分支。嵌套分支从实际出口传值，LLVM 发射器按前驱将块参数写成 `phi`。
+- [模式匹配](../../src/compiler/dialect/jiang/lang/control.jiang)复用 `core.cf` 分支。被匹配值只求一次，
+  枚举判别值只提取一次。多个备选模式共享[分支入口](../../test/rebuild/run/switch_enum.jiang)。
+  `switch` 与 `is` 支持无载荷枚举、布尔、整数及浮点字面量。穷尽检查按枚举成员身份去重。
+  [提前退出](../../test/rebuild/run/switch_exit.jiang)的路径不向结果块传值。
+  标量未匹配且没有 `else` 时走显式陷阱。载荷绑定、可选值与元组模式还未接入。
 - `if`、`guard`、`while` 和 `for i in start..end` 共享分支操作。`return`、`break`、
   `continue` 终止当前块，只有仍能继续的路径参加合流。区间端点为 `Int`，进入循环前各求值一次。
   循环头用块参数接收初值和回边索引。`while` 回到完整条件的入口，`continue` 的目标随嵌套层次恢复。

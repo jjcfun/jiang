@@ -44,6 +44,8 @@ cases="$cases|import/check/import_star_(direct|leaf|mid|private_mid|public_reexp
 cases="$cases|import/run/alias_star(_conditional(_public)?|_forward_const)?"
 cases="$cases|import/run/alias_star_namespace(_conditional|_legacy|_path|_public)?"
 cases="$cases|import/fail/(alias_star_(namespace_path_private|private)|import_star_private_not_reexported)"
+cases="$cases|literal/run/integer_literals_and_switch"
+cases="$cases|nominal/fail/(unknown_dot_prefix_variant|enum_case_payload_pattern_requires_payload)"
 cases="$cases|nominal/run/enum_comptime_(discriminant|forward|integer_width)"
 cases="$cases|nominal/fail/enum_comptime_(cycle|implicit_cycle|mutual_cycle|duplicate|failure|range|type)"
 cases="$cases|nominal/fail/enum_comptime_(implicit_range|uint64_overflow|unsigned_to_signed)"
@@ -215,6 +217,25 @@ if "$JIANGC" -o "$work/bad-const" test/rebuild/fail/const_assert.jiang 2>"$work/
 grep -qx comptime_assertion_failed "$work/const.err"
 grep -Eq 'const_assert.jiang:5:[0-9]+' "$work/const.err"
 test ! -e "$work/bad-const"
+
+# 每个 switch 的匹配值和判别值只生成一次。同一分支的多个备选模式共用入口和调用。
+choice=test/rebuild/run/switch_enum.jiang
+for stage in lang core llvm; do
+  "$JIANGC" --function choose "--dump-$stage" -o "$work/switch.$stage" "$choice"
+done
+test "$(grep -c 'jiang.lang.discriminant(' "$work/switch.lang")" -eq 1
+test "$(grep -c 'core.aggregate.discriminant(' "$work/switch.core")" -eq 1
+test "$(grep -c 'core.func.signature<@read,' "$work/switch.core")" -eq 1
+test "$(grep -c 'core.func.signature<@visit,' "$work/switch.core")" -eq 3
+grep -Fq 'core.cf.cond_br(' "$work/switch.core"
+grep -Fq 'llvm.cond_br(' "$work/switch.llvm"
+"$JIANGC" --emit-llvm -o "$work/switch.ll" "$choice"
+grep -Fq ' = phi i64 ' "$work/switch.ll"
+grep -Fq ' = icmp eq i8 ' "$work/switch.ll"
+"$JIANGC" --dump-signatures -o "$work/switch.sig" test/rebuild/fail/switch_coverage.jiang
+if "$JIANGC" -o "$work/bad-switch" test/rebuild/fail/switch_coverage.jiang 2>"$work/switch.err"; then exit 1; fi
+grep -qx non_exhaustive_enum_switch "$work/switch.err"
+test ! -e "$work/bad-switch"
 
 # 枚举转换保留声明和底层整数类型。LLVM 文本使用原生整数布局，不生成额外包装。
 enums=test/rebuild/run/enum_storage.jiang

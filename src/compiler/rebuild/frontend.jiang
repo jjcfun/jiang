@@ -369,7 +369,10 @@ public struct Frontend: Movable {
             if value is .import_expr(_) { return true; }
             _ entry = names.Alias(owner = self.current, name = binding.name,
                 path = target, exported = item.modifiers.public_flag, flatten = binding.flatten);
-            if value is .if_expr(_) || value is .block(_) { self.selections.add(entry); return true; }
+            if value is .if_expr(_) || value is .switch_expr(_) || value is .block(_) {
+                self.selections.add(entry);
+                return true;
+            }
             if (!(value is .named_type(_) || value is .name_expr(_))) { return self.unsupported(target); }
             if value is .named_type(t) && t.args.length != 0 { return self.unsupported(target); }
             self.symbols.aliases.add(entry);
@@ -621,16 +624,21 @@ public struct Frontend: Movable {
         return bits;
     }
 
-    ir.Value? variant_value(
-        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, Int index, ir.Location loc
-    ) {
+    UInt64? variant_bits(Self&! self, convert.Pipeline&! p, Int index) {
         _ e = self.enums.get(self.variants.get(index).parent);
         _ previous = self.current;
         self.current = e.owner;
         _ result = self.case_bits(p, e, index);
         self.current = previous;
-        guard result is .some(bits) else { return null; }
-        return p.constant(body, block, e.t, bits, loc);
+        return result;
+    }
+
+    ir.Value? variant_value(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, Int index, ir.Location loc
+    ) {
+        guard self.variant_bits(p, index) is .some(bits) else { return null; }
+        _ t = self.enums.get(self.variants.get(index).parent).t;
+        return p.constant(body, block, t, bits, loc);
     }
 
     Bool validate_enums(Self&! self, convert.Pipeline&! p) {
@@ -1138,6 +1146,12 @@ public struct Frontend: Movable {
         if data is .block(source) && source.statements.length == 0 && source.tail_expr is .some(tail) {
             return self.known_type(p, body, locals, tail);
         }
+        if data is .switch_expr(choice) {
+            for Int i in 0..choice.cases.length {
+                _ arm = self.switch_arm(choice, i)$.some();
+                if self.known_type(p, body, locals, arm.body) is .some(t) { return t; }
+            }
+        }
         if data is .if_expr(branch) {
             if self.known_type(p, body, locals, branch.then_body) is .some(t) { return t; }
             if branch.else_body is .some(other) { return self.known_type(p, body, locals, other); }
@@ -1160,6 +1174,11 @@ public struct Frontend: Movable {
         if data is .unary(u) { return self.has_float_literal(u.value); }
         if data is .binary(b) { return self.has_float_literal(b.left) || self.has_float_literal(b.right); }
         if data is .block(b) && b.tail_expr is .some(tail) { return self.has_float_literal(tail); }
+        if data is .switch_expr(choice) {
+            for Int i in 0..choice.cases.length {
+                if (self.has_float_literal(self.switch_arm(choice, i)$.some().body)) { return true; }
+            }
+        }
         if data is .if_expr(b) && b.else_body is .some(other) {
             return self.has_float_literal(b.then_body) || self.has_float_literal(other);
         }
@@ -1585,36 +1604,131 @@ public struct Frontend: Movable {
         return null;
     }
 
-    ir.Value? case_test(
-        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block,
-        FunctionScope&! locals, ast.IsPatternData test
+    Int? pattern_case(
+        Self&! self, convert.Pipeline& p, FunctionScope& locals, ast.AstId id, ast.PatternData pattern, ir.Type t
     ) {
-        _ id = test.pattern;
-        guard self.unit().get(id).data is .pattern(pattern) && pattern.name is .some(name)
-            && pattern.type_ref == null && !pattern.optional_pattern else { self.unsupported(id); return null; }
-        guard self.expression(p, body, block, locals, test.value, null) is .some(value) else { return null; }
-        _ t = body.type_of(value);
-        guard aggregate.Tag.decode(p.ctx$.ref(), t) != null else { self.unsupported(id); return null; }
-        Int index;
-        if (pattern.dot_prefix) {
-            guard self.inferred_case(p, t, name) is .some(n) else { return null; }
-            index = n;
-        } else {
-            _ target = self.resolve(p, locals, name);
-            if target is .hidden { self.reject(name, "private_access", "declaration is private"); return null; }
-            guard target is .variant(n) && self.enums.get(self.variants.get(n).parent).t == t else {
-                self.reject(name, "pattern_binding_type_mismatch", "expected a case of this enum");
-                return null;
-            }
-            index = n;
+        guard pattern.name is .some(name) && pattern.type_ref == null && !pattern.optional_pattern
+            else { self.unsupported(id); return null; }
+        guard aggregate.Tag.decode(p.ctx$.ref(), t) is .some(tag) else {
+            self.reject(id, "variant_pattern_type_mismatch", "variant pattern requires an enum");
+            return null;
+        }
+        _ target = if pattern.dot_prefix {
+            self.symbols.member(p.ctx$.ref(), tag.symbol, self.current, self.spelling(name))
+        } else { self.resolve(p, locals, name) };
+        if target is .hidden { self.reject(name, "private_access", "declaration is private"); return null; }
+        guard target is .variant(index) else {
+            self.reject(id, "unresolved_variant_for_type", "unknown enum case in pattern");
+            return null;
+        }
+        if (self.enums.get(self.variants.get(index).parent).t != t) {
+            self.reject(id, "variant_owner_mismatch", "case does not belong to the matched enum");
+            return null;
         }
         if (pattern.payload.length != 0) {
             self.reject(id, "variant_payload_count_mismatch", "case has no payload");
             return null;
         }
+        return index;
+    }
+
+    /// is 和 switch 共享模式检查。字面量按被匹配值的类型解析，避免将窄整数先转换成 Int。
+    ir.Value? pattern_test(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, FunctionScope& locals,
+        lang.control.Match&! dispatch, ast.AstId id
+    ) {
+        guard self.unit().get(id).data is .pattern(pattern) else { self.unsupported(id); return null; }
+        _ t = body.type_of(dispatch.subject);
         _ loc = self.location(id);
-        guard self.variant_value(p, body, block$.get(), index, loc) is .some(rhs) else { return null; }
-        return p.compare_tags(body, block$.get(), .eq, value, rhs, loc);
+        if pattern.value is .some(node) && self.unit().get(node).data is .literal(lit) {
+            if (lit.kind != .int_lit && lit.kind != .float_lit && lit.kind != .bool_lit) {
+                self.unsupported(node);
+                return null;
+            }
+            guard self.literal(p, body, dispatch.next, node, lit, t, false) is .some(rhs) else { return null; }
+            if (body.type_of(rhs) != t) {
+                self.reject(id, "pattern_type_mismatch", "literal does not match the subject type");
+                return null;
+            }
+            return p.comparison(body, dispatch.next, .eq, dispatch.subject, rhs, loc);
+        }
+        guard self.pattern_case(p, locals, id, pattern, t) is .some(index) else { return null; }
+        dispatch.cover(index);
+        guard self.variant_bits(p, index) is .some(bits) else { return null; }
+        if (dispatch.discriminant == null) {
+            dispatch.discriminant = p.discriminant(body, dispatch.next, dispatch.subject, loc);
+        }
+        _ key = dispatch.discriminant$.some();
+        _ rhs = p.constant(body, dispatch.next, body.type_of(key), bits, loc);
+        return p.comparison(body, dispatch.next, .eq, key, rhs, loc);
+    }
+
+    ast.SwitchCaseData? switch_arm(self, ast.SwitchData choice, Int i) {
+        _ id = self.unit().child_at(choice.cases, i);
+        if self.unit().get(id).data is .switch_case(arm) { return arm; }
+        return null;
+    }
+
+    Bool arm_patterns(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, FunctionScope& locals,
+        lang.control.Match&! dispatch, ast.AstRange patterns, ir.Block entry
+    ) {
+        for Int i in 0..patterns.length {
+            _ id = self.unit().child_at(patterns, i);
+            if self.unit().get(id).data is .unit_type {
+                if (dispatch.fallback != null) {
+                    return self.reject(id, "duplicate_switch_else", "switch has more than one else arm");
+                }
+                dispatch.fallback = entry;
+                return true;
+            }
+            guard self.pattern_test(p, body, locals, dispatch, id) is .some(test) else { return false; }
+            dispatch.branch(p.ctx$.ref(), body, test, entry, self.location(id));
+        }
+        return true;
+    }
+
+    ir.Value? switch_value(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.SwitchData choice, ir.Type? hint
+    ) {
+        guard self.expression(p, body, block, locals, choice.value, null) is .some(value) else { return null; }
+        _ t = body.type_of(value);
+        Int? count! = null;
+        if aggregate.Tag.decode(p.ctx$.ref(), t) is .some(tag)
+            && self.symbols.target(tag.symbol) is .enumeration(index) { count = self.enums.get(index).count; }
+        lang.control.Match dispatch! = lang.control.Match(p.branches, block$.get(), value, count);
+        _ loc = self.location(id);
+        _ region = body.parent_region(block$.get());
+        ir.Type[0] empty = [];
+        ir.Type? expected! = hint;
+        if (expected == null) { expected = self.known_type(p, body, locals, id); }
+        if (expected == null && self.has_float_literal(id)) { expected = p.scalar("Double"); }
+        for Int i in 0..choice.cases.length {
+            _ arm = self.switch_arm(choice, i)$.some();
+            ir.Block path! = body.add_block(region, empty[..]);
+            if (!self.arm_patterns(p, body, locals, dispatch$.mut_ref(), arm.patterns, path)) { return null; }
+            _ result = self.expression(p, body, path$.mut_ref(), locals, arm.body, expected);
+            guard result is .some(v) else {
+                if (!p.terminated(body, path) || !self.store.diagnostics.empty()) { return null; }
+                continue;
+            }
+            if (!dispatch.merge(p.ctx$.ref(), body, path, v, self.location(arm.body))) {
+                self.reject(arm.body, "switch_case_type_mismatch", "switch arms have incompatible result types");
+                return null;
+            }
+            expected = body.type_of(v);
+        }
+        if (!dispatch.covers_variants()) {
+            self.reject(id, "non_exhaustive_enum_switch", "cover every enum case or include else");
+            return null;
+        }
+        if (choice.cases.length == 0) { return p.unit(body, block$.get(), loc); }
+        if dispatch.fallback is .some(other) { p.jump(body, dispatch.next, other, loc); }
+        else { flow.trap(p, body, dispatch.next, loc, .invalid_operation); }
+        guard dispatch.join is .some(join) else { block$.set(dispatch.next); return null; }
+        block$.set(join);
+        return body.argument(join, 0);
     }
 
     ir.Value? expression(
@@ -1628,7 +1742,12 @@ public struct Frontend: Movable {
             return p.module_value(body, block$.get(), id.index, loc);
         }
         if data is .literal(literal) { return self.literal(p, body, block$.get(), id, literal, hint, false); }
-        if data is .is_pattern(test) { return self.case_test(p, body, block, locals, test); }
+        if data is .is_pattern(test) {
+            guard self.expression(p, body, block, locals, test.value, null) is .some(value) else { return null; }
+            lang.control.Match dispatch! = lang.control.Match(p.branches, block$.get(), value);
+            return self.pattern_test(p, body, locals, dispatch$.mut_ref(), test.pattern);
+        }
+        if data is .switch_expr(choice) { return self.switch_value(p, body, block, locals, id, choice, hint); }
         if data is .unary(unary) { return self.unary_value(p, body, block, locals, id, unary, hint); }
         if data is .field_expr(field) && !field.optional_chain {
             if self.unit().get(field.base).data is .unit_type {
@@ -2264,6 +2383,7 @@ public struct Frontend: Movable {
         }
         if stmt is .control_stmt(exit) { return self.control(p, body, block, locals, id, exit); }
         if stmt is .if_expr(branch) { return self.conditional(p, body, block, locals, id, branch); }
+        if stmt is .switch_expr(choice) { return self.switch_value(p, body, block, locals, id, choice, null) != null; }
         if stmt is .loop_expr(loop) { return self.loop_statement(p, body, block, locals, id, loop); }
         if stmt is .guard_stmt(check) {
             guard self.split(p, body, block, locals, check.condition) is .some(paths) else { return false; }

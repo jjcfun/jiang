@@ -838,7 +838,7 @@ if_expr     <- "if" expr_without_block block "else" block
 switch_expr <- "switch" expr_without_block "{" switch_expr_case* "}"
 
 switch_expr_case
-            <- switch_pattern_list "=>" switch_expr_body ","?
+            <- switch_pattern_list "=>" switch_expr_body ("," / ";")?
 
 switch_expr_body
             <- block / expr_without_block / if_expr / switch_expr / try_catch_expr
@@ -894,6 +894,7 @@ pattern_list
 
 说明：
 
+- 每个 `switch` 至多有一个 `else` 分支。枚举必须覆盖所有成员或提供 `else`。
 - `match_pattern` 用于 `is` 和 `switch` 分支根，接受 optional、variant、tuple 和 literal。
 - 单段 `path` 只作为 binding 子 pattern 使用，不能作为 `is` 或 `switch` 的分支根。
 - `ref T name` 创建共享借用；`ref! T name` 创建唯一可变借用，结果类型为 `T&!`。
