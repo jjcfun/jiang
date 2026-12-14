@@ -30,6 +30,8 @@ cases="$cases|constant/run/local_const_aggregate"
 cases="$cases|constant/run/(const_array_names|comptime_block_aggregate)"
 cases="$cases|constant/fail/const_array_(bool|negative|runtime_shadow)"
 cases="$cases|generic/fail/array_count_local_value_not_const_generic"
+cases="$cases|generic/run/recursive_instance_worklist"
+cases="$cases|constant/run/global_const_(owned_slice|owned_drop|aggregate_argument)"
 cases="$cases|type/fail/sentinel_(literal_must_match_element|value_out_of_range)"
 cases="$cases|constant/run/comptime_block_(value|statement|nested|return|const_context)"
 cases="$cases|constant/fail/(local_const_(mutable|assignment|runtime)|float_cast_(infinity|nan|overflow))"
@@ -1114,6 +1116,24 @@ grep -Fq ' = phi ptr ' "$work/view.ll"
 "$JIANGC" --emit-llvm -o "$work/ptr.ll" test/rebuild/run/pointer_number.jiang
 grep -Fq ' = ptrtoint ptr ' "$work/ptr.ll"
 grep -Fq ' = inttoptr i' "$work/ptr.ll"
+
+# 泛型体只暴露到 Jiang 层。每组实参只发射一次，模板内部的未使用调用不请求具体函数体。
+src=test/rebuild/run/generic_function_recursive.jiang
+"$JIANGC" --function left --dump-signatures -o "$work/generic.sig" "$src"
+grep -Fq '!jiang.lang.param<@left::@T>' "$work/generic.sig"
+"$JIANGC" --function left --dump-lang -o "$work/generic.lang" "$src"
+grep -Fq 'jiang.lang.call(' "$work/generic.lang"
+"$JIANGC" --dump-core -o "$work/generic.core" "$src"
+test "$(grep -c '^core.func.func(' "$work/generic.core")" -eq 5
+if grep -Fq 'jiang.lang.param' "$work/generic.core"; then exit 1; fi
+"$JIANGC" --dump-core -o "$work/demand.core" test/rebuild/run/generic_function_demand.jiang
+test "$(grep -c '^core.func.func(' "$work/demand.core")" -eq 2
+if grep -Fq '@unused' "$work/demand.core"; then exit 1; fi
+
+"$JIANGC" --function width --dump-lang -o "$work/width.lang" test/rebuild/run/generic_function_layout.jiang
+grep -Fq 'jiang.lang.layout(' "$work/width.lang"
+"$JIANGC" --dump-core -o "$work/width.core" test/rebuild/run/generic_function_layout.jiang
+if grep -Fq 'jiang.lang.layout(' "$work/width.core"; then exit 1; fi
 
 src=test/rebuild/run/calls.jiang
 for stage in ast lang core llvm; do
