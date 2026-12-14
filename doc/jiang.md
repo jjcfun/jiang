@@ -130,14 +130,14 @@ _ x = 100; // 推断为 Int
 
 _ y = 3.14; // 推断为 Double
 
-_ name = "Jiang"; // 推断为 UInt8[_]
+_ name = "Jiang"; // 推断为 UInt8[:0]&
 ```
 
 其中：
 
 - `Int` / `UInt` 是 pointer-sized 整数，语义上分别对应 `isize` / `usize`；在 64-bit target 上通常是 64 位，在 32-bit target 上通常是 32 位。
 - 需要固定 ABI 宽度、文件格式或网络协议布局时，使用 `Int8/Int16/Int32/Int64` 与 `UInt8/UInt16/UInt32/UInt64`。
-- `Char` 表示单个 Unicode 标量，例如 `'a'`、`'中'`
+- `Char` 表示单个 Unicode 标量，例如 `'a'`、`'中'`。用字符字面量初始化 `UInt8` 时只接受 ASCII
 - 字符串字面量按 UTF-8 字节序列处理，默认类型为 `UInt8[:0]&`；backing storage 自动追加末尾 `0`，但 sentinel 不计入 length。当前可用于 `UInt8[_]` / `UInt8[]&` / `UInt8[:0]&`，也可按 expected type 转成 `UInt8*` 或 `UInt8[N:0]`
 - `Void` 表示 Void type，`()` 是它唯一的值；该值大小为零，同时承担无返回值语义
 
@@ -889,6 +889,11 @@ UInt8[5:0] str3 = "hello";
 UInt8[:0]& str4 = "hello";
 UInt8* c_str = "hello";
 ```
+
+`UInt8[_]` 从解码后的 UTF-8 字节数推断长度，得到一份普通数组副本。例如 `UInt8[_] bytes = "江";`
+得到 `UInt8[3]`。显式指定长度时写成 `UInt8[3:0]`，长度必须匹配。显式的 `UInt8[3]` 要求数组初值。
+借用字符串得到只读视图。带哨兵的数组和切片可读取下标 `length` 处的哨兵，写入、借用元素和遍历只覆盖
+`0..length`。普通切片即使来自带哨兵的存储，也不能读取 `length` 处的字节。
 
 字符串字面量的底层存储会自动追加末尾 `0`，但 `length` 不包含这个 sentinel。例如 `"hello"` 作为 `UInt8[:0]&` 时，`length == 5`。`UInt8[5:0]` 的逻辑长度是 5，但实际 storage 是 6 个 `UInt8`，因此 `UInt8[5:0]$.size() == 6`。需要 C 风格 NUL 结尾指针时使用 `UInt8*`；raw pointer 类型本身不记录 sentinel。
 

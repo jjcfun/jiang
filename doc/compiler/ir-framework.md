@@ -87,7 +87,14 @@ done
 - [整数和布尔哨兵](../../test/rebuild/run/extent_sentinel.jiang)作为第三个类型参数参与数组身份。
   `pack`、下标和遍历只处理逻辑元素，LLVM 发射时为 `[N + 1 x T]` 写入末尾常量。
   [静态枚举载荷](../../test/rebuild/run/extent_payload.jiang)与直接构造的数组使用相同布局。
-  字符和聚合类型的哨兵待接入。
+  [字符哨兵](../../test/rebuild/run/literal_sentinel.jiang)复用同一存储规则。聚合哨兵待接入。
+- [Char](../../test/rebuild/run/literal_scalar.jiang) 使用 `core.aggregate.tag` 保留名义类型和 UInt32 表示。
+  语法层检查转义及 Unicode 标量个数，Jiang 前端约束字节上下文、比较、模式与转换。
+  `core.aggregate` 和 `core.mem` 只按底层整数位宽验证标签哨兵。
+- [字符串字面量](../../test/rebuild/run/literal_pool.jiang)按解码后的驻留符号共享只读静态字节数组。
+  数组布局补一个末尾零，内容中原有的零仍计入长度。切片和裸指针复用该数组的地址。
+  [推断长度](../../test/rebuild/run/literal_infer.jiang)和[显式零哨兵](../../test/rebuild/run/literal_terminated.jiang)
+  两种按值初始化通过常量池构造独立的数组值。
 - [借用切片](../../test/rebuild/run/view_values.jiang)用 `!core.mem.slice<元素类型, 写权限[, 哨兵]>` 表示。
   `jiang.ownership` 在数组位置上生成 `borrow_slice`，用 `reborrow_slice` 表示同一视图的重借用。
   直接绑定已有可写切片用 `move_slice` 转移能力。所有权检查通过后，它和重借用共享运行时表示。
@@ -95,7 +102,12 @@ done
   `core.mem` 和 `llvm` 的同名操作。宿主 LLVM 使用 `{ ptr, i64 }`，编译期求值保存存储单元、偏移和长度。
   [编译会话的常量池](../../src/compiler/rebuild/constants.jiang)在导出只读切片时把求值器地址换成静态路径。
   再次构图复用取址、数组借用和截取操作。[元素借用](ownership.md#切片元素中的借用)的来源关系由所有权方言保存。
-  对区间按无符号数检查 `起点 ≤ 终点 ≤ 长度`，下标必须小于长度。遍历使用同一长度，跳过末尾哨兵。
+  对区间按无符号数检查 `起点 ≤ 终点 ≤ 长度`。数组与切片允许在下标等于长度时读取已声明的哨兵。
+  写入、安全借用和遍历只涉及逻辑元素。取裸地址可以到达尾后。
+- [裸指针下标](../../test/rebuild/run/literal_offset.jiang)在 `unsafe` 中通过 `core.mem.pointer_index`
+  得到元素位置，沿用指针的写权限。LLVM 按元素步长发射 `getelementptr`。编译期求值保留分配根、
+  偏移和只读位，从类型读取末尾哨兵，拒绝越界、失效地址和对静态字符串的写入。
+  运行时裸指针不携带边界。与旧版的差异见[字面量兼容性](literals.md)。
 - [按程序点检查借用](ownership.md)使用 SSA 使用链和控制流计算活跃集合，规则归属 `jiang.ownership`。
 - [借用分析](../../src/compiler/dialect/jiang/ownership/loans.jiang)对普通引用和切片共用一张来源图。
   直接调用按签名查找返回来源，普通函数可推断唯一的借用参数，方法优先关联引用接收者。

@@ -36,7 +36,28 @@ cases="$cases|constant/fail/(local_const_(mutable|assignment|runtime)|float_cast
 cases="$cases|constant/fail/(recursive_global_const(_function|_transitive)?|comptime_(branch_quota|recursion_limit))"
 cases="$cases|constant/fail/comptime_block_runtime"
 cases="$cases|constant/fail/global_static_initializer_(assert|call|runtime_read)"
-cases="$cases|literal/fail/(bool|float)_literal_to_int"
+cases="$cases|literal/check/(primitive_literals|string_and_char_escape_tokens|string_literal_targets)"
+cases="$cases|literal/fail/(bool|float|char|string)_literal_to_int|literal/fail/string_literal_to_array"
+cases="$cases|literal/fail/empty_(binary|hex|octal)_literal|literal/fail/unterminated_(char|string)_literal"
+cases="$cases|literal/fail/invalid_(char_contents|string_escape|unicode_escape)"
+cases="$cases|literal/run/(string_line_continuation|string_literal_escape_values|unicode_escape_literals)"
+cases="$cases|token/check/comments_and_whitespace|token/fail/(unexpected_character|unicode_punctuation)"
+cases="$cases|token/fail/missing_(call_right_paren|generic_gt|type_bracket)"
+cases="$cases|aggregate/check/nested_array_and_tuple_literal|constant/check/public_global_const_literal"
+cases="$cases|constant/run/global_const_(string_(operations|slice_result|value)|struct_slice)"
+cases="$cases|constant/fail/global_const_string_(past_borrow|pointer_bounds|sentinel_bounds|slice_bounds|write)"
+cases="$cases|constant/fail/global_const_((element_erasure|scalar_view)_readonly|slice_view_bounds)"
+cases="$cases|function/run/indirect_struct_call_arg|ownership/run/trivial_drop_result"
+cases="$cases|runtime/run/(mutable_|sentinel_)?slice_name_ptr_intrinsic"
+cases="$cases|runtime/run/sentinel_(array_storage|slice_syntax|slice_cast_to_plain|type_size)"
+cases="$cases|runtime/run/optional_slice_conversion|function/fail/empty_array_call_slice_storage"
+cases="$cases|type/check/(borrowed_slice_value_type|builtin_slice_name|named_const_arg_builtin_types)"
+cases="$cases|type/check/(optional_call_argument_lift|ref_slice_value_equivalence)"
+cases="$cases|type/fail/ptr_requires_unsafe_context"
+cases="$cases|type/fail/(mutable_raw_pointer_index_set|raw_pointer_index)_requires_unsafe"
+cases="$cases|type/fail/raw_pointer_(index_set_requires_mutable|mutable_binding_cannot_set)"
+cases="$cases|type/fail/void_pointer_index_(get|set)"
+cases="$cases|type/fail/sentinel_(pointer_type_removed|slice_to_plain_slice_implicit)"
 cases="$cases|runtime/run/global_variable_read_write|import/check/global_symbol_(a|b)"
 cases="$cases|import/check/(declarations|import_dep|private_dep|public_reexport(_leaf|_mid)?)"
 cases="$cases|import/check/local_value_shadows_module_dep"
@@ -937,6 +958,22 @@ grep -qx borrowed_value_escape "$work/owner-store.err"
 if "$JIANGC" --function escape --check test/lang/ownership/fail/owner_default_init_borrow_escape.jiang \
   2>"$work/owner-return.err"; then exit 1; fi
 grep -qx borrowed_value_escape "$work/owner-return.err"
+
+# 字符保留独立类型。字符串的三个使用位置共享同一个带哨兵的静态数组。
+"$JIANGC" --dump-signatures --function choose -o "$work/char.sig" test/rebuild/run/literal_choose.jiang
+grep -Fq '!core.aggregate.tag<@builtin.Char, !core.arith.ui<32>>' "$work/char.sig"
+for stage in lang core llvm; do
+  "$JIANGC" "--dump-$stage" -o "$work/string.$stage" test/rebuild/run/literal_pool.jiang
+done
+grep -Fq 'jiang.ownership.borrow_slice(' "$work/string.lang"
+grep -Fq 'core.mem.pointer_index(' "$work/string.core"
+grep -Fq 'llvm.pointer_index(' "$work/string.llvm"
+"$JIANGC" --emit-llvm -o "$work/string.ll" test/rebuild/run/literal_pool.jiang
+test "$(grep -Ec '^@g[0-9]+ = internal constant' "$work/string.ll")" -eq 1
+grep -Fq '[6 x i8] [ i8 42, i8 0, i8 230, i8 177, i8 159, i8 0 ]' "$work/string.ll"
+if grep -Eq '@malloc|@free|global_ctors' "$work/string.ll"; then exit 1; fi
+if "$JIANGC" --function main --check test/rebuild/fail/literal_ret.jiang 2>"$work/char.err"; then exit 1; fi
+grep -qx return_type_mismatch "$work/char.err"
 
 static=test/rebuild/run/static_init.jiang
 for stage in lang core llvm; do
