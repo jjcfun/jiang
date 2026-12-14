@@ -808,8 +808,10 @@ const generic 参数的 canonical 约束语法是 `@where(K: const Type)`，例�
 当两侧都是常量形参时，分别读取当前调用绑定的值。约束失败在调用点报告
 `generic_constraint_not_satisfied`。
 
-trait associated item 也可以使用同一形式表达编译期值约束，例如
-`associated kind: const DomainKind`。
+Trait 用 `associated kind: const DomainKind;` 声明关联常量。投影由所属 Trait 和声明名确定，
+比较时要求类型和值都相同。内联绑定和实现体中的赋值都为同一投影提供值，不能重复指定。
+子 Trait 可以为继承的常量提供默认值。实现显式指定的值优先，否则各继承路径提供的默认值必须一致。
+默认值可以被覆盖，因此仅凭子 Trait 约束无法推断常量等式。
 
 ### Import
 

@@ -622,7 +622,9 @@ IR 框架提供会话内的方言登记与函数体构造。
 没有等式时，两个形参各自的 `Item` 保持独立，实例化时根据选中的实现确定布局和借用位置。
 [嵌套名义类型](../../test/lang/generic/check/associated_type_nested_signature.jiang)按替换后的完整实参重新绑定。
 核心 `Iterator`、`Sequence`、`Collection` 和 `Contiguous` 复用这些规则。
-Trait 自身的泛型参数、关联常量和动态派发仍待接入。
+[关联常量](../../test/rebuild/run/associated_const_dispatch.jiang)与关联类型共用投影等式。
+常量沿用泛型实参的类型和值，实例化只替换[等式右侧](../../test/rebuild/run/associated_const_generic.jiang)。
+子 Trait 的默认值在声明模块解析，接收者显式绑定优先。Trait 自身的泛型参数和动态派发仍待接入。
 
 [函数与方法重载](../../src/compiler/dialect/jiang/sema/overload.jiang)共享名称，每个候选保留独立的签名和可见性。
 调用先检查标签、默认参数和约束，再按实参类型匹配。返回类型和返回借用契约不参与选择。

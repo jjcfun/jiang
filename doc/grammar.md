@@ -313,7 +313,7 @@ trait_bound_arg_list
             <- trait_bound_arg ("," trait_bound_arg)* ","?
 
 trait_bound_arg
-            <- name "=" type
+            <- name "=" associated_item_value
              / type
 ```
 
@@ -459,7 +459,7 @@ struct_option
             <- "packed"
              / "align" "=" int_lit
 
-trait_list  <- ":" path ("," path)*
+trait_list  <- ":" trait_bound ("," trait_bound)*
 
 struct_body <- "{" struct_member* "}"
 
@@ -543,7 +543,7 @@ trait_member
              / leading_attribute* member_modifier* trait_method_decl
 
 associated_type_decl
-            <- "associated" name (":" associated_item_bound)? ";"
+            <- "associated" name (":" associated_item_bound / "=" associated_item_value)? ";"
 
 associated_item_bound
             <- type_bound

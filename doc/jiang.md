@@ -2655,6 +2655,25 @@ trait ByteSequence: Sequence {
 }
 ```
 
+Trait 还可以用 `const` 指定关联常量的类型。在 0.7 重建版中，下面两个类型都满足
+`Source<kind = .local>`，其中 `File` 继承默认值，`Buffer` 显式绑定。
+
+```jiang
+enum Kind { local, remote }
+trait Source { associated kind: const Kind; }
+trait LocalSource: Source { associated kind = .local; }
+struct File: LocalSource {}
+struct Buffer: Source<kind = .local> {}
+
+@where(T.[Source].kind == .local)
+Int read<T>(T x) { 21 }
+
+Int main() { read(File()) + read(Buffer()) }
+```
+
+也可以在类型或扩展的实现体中写 `associated kind = .local;`。显式绑定覆盖默认值。
+如果不同父项为同一个常量提供不同的默认值，实现必须显式选择一个值。
+
 自定义下标按方法名选择访问器。例如下面的类型可以用下标读取、写入和更新两个整数。
 
 ```jiang

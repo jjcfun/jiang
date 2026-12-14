@@ -36,6 +36,8 @@ cases="$cases|generic/check/(negative_trait_bound|trait_static_without_keyword|w
 cases="$cases|generic/fail/trait_method_(signature|parameter_lifetime)_mismatch"
 cases="$cases|generic/check/associated_type_(nested_signature|struct_direct_impl|where_projection)"
 cases="$cases|generic/check/(builtin_contiguous_trait|trait_list_assoc_binding|where_trait_assoc_binding_call)"
+cases="$cases|generic/check/associated_const_(decl|trait_binding_call|trait_default)"
+cases="$cases|generic/fail/(associated_const_trait_binding_call_mismatch|missing_associated_const_impl)"
 cases="$cases|generic/fail/(associated_constraint_requires_trait|associated_type_(bound|where_projection)_not_satisfied)"
 cases="$cases|generic/fail/(missing_associated_type_impl|projected_associated_type_missing)"
 cases="$cases|generic/fail/(trait_bound_assoc_binding_missing|where_trait_assoc_binding_call_mismatch)"
@@ -1234,6 +1236,13 @@ test "$(grep -c '^core.func.func(.*@width::@instance' "$work/projections.core")"
 grep -q '^core.func.func(.*@width::@instance.*!core.arith.ui<8>' "$work/projections.core"
 grep -q '^core.func.func(.*@width::@instance.*!core.arith.ui<64>' "$work/projections.core"
 if grep -Eq 'projection[.]|jiang.sema.param' "$work/projections.core"; then exit 1; fi
+
+# 三次调用共用两个常量实例，关联等式在语义阶段完成校验。
+src=test/rebuild/run/associated_const_generic.jiang
+"$JIANGC" --dump-core -o "$work/associated.core" "$src"
+test "$(grep -c '^core.func.func(.*@read::@instance' "$work/associated.core")" -eq 2
+test "$(grep -c 'core.func.call(.*@read::@instance' "$work/associated.core")" -eq 3
+if grep -q 'jiang[.]sema[.]' "$work/associated.core"; then exit 1; fi
 
 # 泛型需求先绑定接收者，再把方法实参转交实现。直接调用和泛型转发共享具体实例。
 src=test/rebuild/run/require_dispatch.jiang
