@@ -1,0 +1,327 @@
+#doc(module)
+    从单文件 AST 收集函数签名，按函数构造高层操作。调用只读取已登记的签名，不递归下降被调函数。
+#end
+
+alias syntax = import "../syntax";
+alias ast = syntax.ast;
+alias diagnostic = import "../diagnostic.jiang";
+alias ir = import "../ir";
+alias arith = import "../dialect/core/arith";
+alias func = import "../dialect/core/func";
+alias list = import "../support/list.jiang";
+alias string = import "../support/string.jiang";
+alias convert = import "./convert.jiang";
+alias emit = import "./emit.jiang";
+import std;
+
+public enum Output { check, lang_ir, core_ir, llvm_ir, assembly }
+
+struct Declaration: Copyable {
+    ast.FunctionData syntax;
+    ast.AstId block;
+    ir.Attribute signature;
+    ir.OperationName call;
+}
+
+struct Binding: Copyable {
+    ast.AstId name;
+    ir.Value value;
+}
+
+@region(a, b, c)
+public struct Frontend: Movable {
+    @life(a)
+    ast.AstUnit& unit;
+    @life(b)
+    UInt8[]& text;
+    @life(c)
+    diagnostic.DiagnosticStore&! diagnostics;
+    list.ArrayList<Declaration> functions!;
+
+    public init(self, ast.AstUnit& unit, UInt8[]& text, diagnostic.DiagnosticStore&! diagnostics) {
+        self.unit = unit;
+        self.text = text;
+        self.diagnostics = diagnostics;
+        self.functions = list.ArrayList<Declaration>();
+    }
+
+    @life(return: self.b)
+    UInt8[]& spelling(self, ast.AstId id) {
+        _ span = self.unit.get(id).span;
+        return self.text[span.start..span.end()];
+    }
+
+    ir.Location location(self, ast.AstId id) {
+        _ span = self.unit.get(id).span;
+        return ir.Location(source = self.unit.source_id.to_index(), start = span.start, length = span.length);
+    }
+
+    Bool reject_at(Self&! self, ir.Location loc, UInt8[]& code, UInt8[]& message) {
+        _ span = syntax.token.Span(loc.start, loc.length);
+        _ range = diagnostic.SourceRange(self.unit.source_id, span);
+        self.diagnostics.add(diagnostic.Diagnostic(.error, .lowering, diagnostic.DiagnosticCode(code), range, message));
+        return false;
+    }
+
+    Bool reject(Self&! self, ast.AstId id, UInt8[]& code, UInt8[]& message) {
+        return self.reject_at(self.location(id), code, message);
+    }
+
+    Bool unsupported(Self&! self, ast.AstId id) {
+        return self.reject(id, "unsupported_syntax", "this syntax is not yet supported by the new compiler");
+    }
+
+    Bool word_type(self, ast.AstId id) {
+        guard self.unit.get(id).data is .named_type(t) else { return false; }
+        return t.args.length == 0 && string.equal(self.spelling(t.path), "Int");
+    }
+
+    Bool declare(Self&! self, convert.Pipeline&! p, ast.AstId id) {
+        guard self.unit.get(id).data is .top_level_decl(item) else { return self.unsupported(id); }
+        guard self.unit.get(item.body).data is .function_decl(f) else { return self.unsupported(item.body); }
+        if (item.attributes.length != 0 || item.modifiers.extern_kind != .none || item.modifiers.unsafe_flag
+            || f.generics != null || !f.effects.is_empty()) { return self.unsupported(id); }
+        guard f.body is .some(block) else { return self.unsupported(id); }
+        if (!self.word_type(f.result_type)) {
+            if (string.equal(self.spelling(f.name), "main") && string.equal(self.spelling(f.result_type), "Bool")) {
+                return self.reject(f.result_type, "main_return_type_mismatch", "main must return an integer or Void");
+            }
+            return self.unsupported(f.result_type);
+        }
+        if (string.equal(self.spelling(f.name), "main") && f.params.length != 0) {
+            return self.reject(f.name, "invalid_main_signature", "expected Int main()");
+        }
+        list.ArrayList<ir.Type> inputs! = list.ArrayList<ir.Type>(f.params.length);
+        for Int i in 0..f.params.length {
+            _ param = self.unit.child_at(f.params, i);
+            guard self.unit.get(param).data is .param(data) else { return self.unsupported(param); }
+            if (!self.word_type(data.type_ref) || data.default_value != null
+                || data.mutable_binding || data.receiver_mode != null) { return self.unsupported(param); }
+            inputs.add(p.word);
+        }
+        guard p.ctx.declare(null, self.spelling(f.name)) is .some(symbol) else {
+            return self.reject(f.name, "duplicate_declaration", "duplicate function or unsupported overload");
+        }
+        assert(symbol.index == self.functions.len());
+        _ signature = func.signature(p.ctx$.mut_ref(), symbol, p.word, inputs.slice());
+        _ call = p.call(inputs.slice(), p.word);
+        self.functions.add(Declaration(syntax = f, block = block, signature = signature, call = call));
+        return true;
+    }
+
+    Bool bind(Self&! self, list.ArrayList<Binding>&! locals, ast.AstId name, ir.Value value) {
+        for item in locals.slice() {
+            if (string.equal(self.spelling(item.name), self.spelling(name))) {
+                return self.reject(name, "duplicate_def", "duplicate binding");
+            }
+        }
+        locals.add(Binding(name = name, value = value));
+        return true;
+    }
+
+    ir.Value? expression(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block,
+        list.ArrayList<Binding>& locals, ast.AstId id
+    ) {
+        _ data = self.unit.get(id).data;
+        _ loc = self.location(id);
+        if data is .literal(literal) {
+            if (literal.kind == .bool_lit || literal.kind == .float_lit) {
+                self.reject(id, "type_mismatch", "expected an Int expression");
+                return null;
+            }
+            if (literal.kind != .int_lit) { self.unsupported(id); return null; }
+            guard word_literal(self.spelling(id)) is .some(bits) else {
+                self.reject(id, "invalid_integer_literal", "invalid or out-of-range Int literal");
+                return null;
+            }
+            _ value = arith.IntegerConstant(bits = bits, signed = true);
+            ir.Attribute[1] attrs = [value.attribute(p.ctx$.mut_ref(), p.numbers)];
+            ir.Value[0] empty = [];
+            _ op = body.append(p.ctx$.ref(), block, p.math.constant, empty[..], loc, attrs[..]);
+            return body.result(op);
+        }
+        if data is .name_expr(_) {
+            for binding in locals.slice() {
+                if (string.equal(self.spelling(binding.name), self.spelling(id))) { return binding.value; }
+            }
+            self.reject(id, "unknown_name", "unknown local name");
+            return null;
+        }
+        if data is .binary(binary) {
+            ir.OperationName name = switch binary.op {
+                .add => p.binary.add,
+                .sub => p.binary.sub,
+                .mul => p.binary.mul,
+                else => { self.unsupported(id); return null; },
+            };
+            guard self.expression(p, body, block, locals, binary.left) is .some(left) else { return null; }
+            guard self.expression(p, body, block, locals, binary.right) is .some(right) else { return null; }
+            ir.Value[2] inputs = [left, right];
+            _ op = body.append(p.ctx$.ref(), block, name, inputs[..], loc);
+            return body.result(op);
+        }
+        guard data is .call(call) else { self.unsupported(id); return null; }
+        if (call.type_args.length != 0 || !(self.unit.get(call.callee).data is .name_expr(_))) {
+            self.unsupported(id);
+            return null;
+        }
+        for binding in locals.slice() {
+            if (string.equal(self.spelling(binding.name), self.spelling(call.callee))) {
+                self.reject(call.callee, "callee_not_function", "callee is not a function");
+                return null;
+            }
+        }
+        guard p.ctx.lookup(null, self.spelling(call.callee)) is .some(target) else {
+            self.reject(call.callee, "unknown_function", "unknown function");
+            return null;
+        }
+        _ f = self.functions.get(target.index);
+        if (call.args.length != f.syntax.params.length) {
+            self.reject(id, "argument_count_mismatch", "argument count does not match function signature");
+            return null;
+        }
+        list.ArrayList<ir.Value> args! = list.ArrayList<ir.Value>(call.args.length);
+        for Int i in 0..call.args.length {
+            _ arg = self.unit.child_at(call.args, i);
+            guard self.unit.get(arg).data is .call_arg(actual) else { self.unsupported(arg); return null; }
+            if (actual.label != null || actual.trailing) { self.unsupported(arg); return null; }
+            guard self.expression(p, body, block, locals, actual.value) is .some(value) else { return null; }
+            args.add(value);
+        }
+        ir.Attribute[1] attrs = [f.signature];
+        _ op = body.append(p.ctx$.ref(), block, f.call, args.slice(), loc, attrs[..]);
+        return body.result(op);
+    }
+
+    Bool build(Self&! self, convert.Pipeline&! p, Declaration f, ir.Body&! body) {
+        guard self.unit.get(f.block).data is .block(source) else { return self.unsupported(f.block); }
+        if (source.is_comptime || !source.effects.is_empty()) { return self.unsupported(f.block); }
+        _ params = f.syntax.params;
+        list.ArrayList<ir.Type> inputs! = list.ArrayList<ir.Type>(params.length);
+        for Int i in 0..params.length { inputs.add(p.word); }
+        ir.Region region = body.region(body.root(), 0);
+        ir.Block block = body.add_block(region, inputs.slice());
+        list.ArrayList<Binding> locals! = list.ArrayList<Binding>();
+        for Int i in 0..params.length {
+            _ id = self.unit.child_at(params, i);
+            guard self.unit.get(id).data is .param(param) else { return self.unsupported(id); }
+            if (!self.bind(locals$.mut_ref(), param.name, body.argument(block, i))) { return false; }
+        }
+        ast.AstId? result! = source.tail_expr;
+        ast.AstId terminator! = f.block;
+        for Int i in 0..source.statements.length {
+            _ id = self.unit.child_at(source.statements, i);
+            _ stmt = self.unit.get(id).data;
+            if stmt is .let_stmt(local) {
+                if (local.mutable_binding || local.is_const) { return self.unsupported(id); }
+                if local.type_ref is .some(t) && !self.word_type(t) { return self.unsupported(t); }
+                guard local.initializer is .some(rhs) else { return self.unsupported(id); }
+                guard self.expression(p, body, block, locals$.ref(), rhs) is .some(init_value)
+                    else { return false; }
+                if (!self.bind(locals$.mut_ref(), local.name, init_value)) { return false; }
+                continue;
+            }
+            guard stmt is .control_stmt(control) else { return self.unsupported(id); }
+            if (control.kind != .return_value || i + 1 != source.statements.length || result != null) {
+                return self.unsupported(id);
+            }
+            result = control.value;
+            terminator = id;
+        }
+        guard result is .some(expr) else { return self.reject(terminator, "missing_return", "expected Int result"); }
+        if self.unit.get(expr).data is .literal(literal) && literal.kind != .int_lit {
+            return self.reject(expr, "return_type_mismatch", "return value type does not match function result type");
+        }
+        guard self.expression(p, body, block, locals$.ref(), expr) is .some(value) else { return false; }
+        ir.Value[1] values = [value];
+        body.append(p.ctx$.ref(), block, p.source.ret, values[..], self.location(terminator));
+        return true;
+    }
+
+    Bool lower(
+        Self&! self, convert.Pipeline&! p, Declaration f, Output output, std.StringBuilder&! text
+    ) {
+        ir.Attribute[1] attrs = [f.signature];
+        _ loc = self.location(f.syntax.name);
+        ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.source.func, loc, attrs[..]);
+        if (!self.build(p, f, body$.mut_ref())) { return false; }
+        if (ir.verify(p.ctx$.ref(), body$.ref()) != null || !p.source.matches(p.ctx$.ref(), body$.ref())) {
+            return self.reject_at(loc, "invalid_function", "invalid source function");
+        }
+        if (output == .check) { return true; }
+        if (output != .lang_ir) {
+            if p.to_core.convert(p.ctx$.ref(), body$.mut_ref()) is .some(issue) {
+                return self.reject_at(issue.location, "core_conversion_failed", "cannot lower to core operations");
+            }
+            if (!p.functions.matches(p.ctx$.ref(), body$.ref())) {
+                return self.reject_at(loc, "invalid_core_function", "invalid core function");
+            }
+        }
+        if (output == .llvm_ir || output == .assembly) {
+            if p.to_llvm.convert(p.ctx$.ref(), body$.mut_ref()) is .some(issue) {
+                return self.reject_at(issue.location, "llvm_conversion_failed", "cannot lower to LLVM operations");
+            }
+            if (!p.target.functions.matches(p.ctx$.ref(), body$.ref())) {
+                return self.reject_at(loc, "invalid_llvm_function", "invalid LLVM function");
+            }
+        }
+        if (output == .assembly) {
+            if (!emit.function(text, p.ctx$.ref(), body$.ref(), p.target)) {
+                return self.reject_at(loc, "llvm_emission_failed", "cannot emit LLVM IR");
+            }
+        } else {
+            _ dump = ir.format_body(p.ctx$.ref(), body$.ref());
+            text.append(dump.bytes());
+        }
+        return true;
+    }
+
+    public Bool compile(Self&! self, Output output, std.StringBuilder&! text) {
+        convert.Pipeline p! = convert.Pipeline();
+        _ id = self.unit.root$.some();
+        guard self.unit.get(id).data is .root(root) else { return self.unsupported(id); }
+        for Int i in 0..root.items.length {
+            if (!self.declare(p$.mut_ref(), self.unit.child_at(root.items, i))) { return false; }
+        }
+        for Int i in 0..self.functions.len() {
+            _ f = self.functions.get(i);
+            if (!self.lower(p$.mut_ref(), f, output, text)) { return false; }
+        }
+        if (output == .assembly) {
+            guard p.ctx.lookup(null, "main") is .some(main_symbol) else {
+                return self.reject(id, "missing_main", "expected Int main()");
+            }
+            emit.entry(text, main_symbol);
+        }
+        return true;
+    }
+}
+
+/// 在乘加之前检查目标 Int 上限，避免构建编译器时的整数溢出行为影响诊断。
+UInt64? word_literal(UInt8[]& bytes) {
+    UInt64 limit = if Int$.size() == 4 { UInt64(2147483647) } else { UInt64(9223372036854775807) };
+    UInt64 value! = 0;
+    UInt64 base! = 10;
+    Int start! = 0;
+    if (bytes.length > 2 && bytes[0] == UInt8(48)) {
+        _ prefix = bytes[1];
+        if (prefix == UInt8(120) || prefix == UInt8(88)) { base = 16; start = 2; }
+        if (prefix == UInt8(98) || prefix == UInt8(66)) { base = 2; start = 2; }
+        if (prefix == UInt8(111) || prefix == UInt8(79)) { base = 8; start = 2; }
+    }
+    Bool found! = false;
+    for Int i in start..bytes.length {
+        _ ch = bytes[i];
+        if (ch == UInt8(95)) { continue; }
+        Int digit! = Int(ch) - 48;
+        if (ch >= UInt8(97) && ch <= UInt8(102)) { digit = Int(ch) - 87; }
+        else if (ch >= UInt8(65) && ch <= UInt8(70)) { digit = Int(ch) - 55; }
+        else if (digit < 0 || digit > 9) { return null; }
+        if (UInt64(digit) >= base || value > (limit - UInt64(digit)) / base) { return null; }
+        value = value * base + UInt64(digit);
+        found = true;
+    }
+    if (!found) { return null; }
+    return value;
+}

@@ -1,6 +1,31 @@
 # IR Framework 与跨语言方言复用
 
-**0.7 开发分支默认启用方言下降。** 编译器从 Jiang AST 和已检查的语义事实构造高层操作，
+## 0.7 独立编译入口
+
+[重建入口](../../src/compiler/rebuild.jiang) 复用词法、语法、源码位置和诊断存储。前端从 AST
+收集声明，调用通过签名引用被调函数，函数体拥有各自的 SSA 值。操作按目标逐级转换，
+通过验证后由 LLVM 方言发射器生成 LLVM IR，再交给 Clang 链接。该入口不构造旧语义模型或 JIL，
+不支持的输入直接诊断。下文涉及 JIL 的实现记录描述对照编译器。
+
+在仓库根目录用 0.6.1 stable 构建并验证独立入口。
+
+```bash
+BOOTSTRAP_RELEASE_VERSION=0.6.1 BOOTSTRAP_BIN="$HOME/.jiang/versions/0.6.1/bin/jiangc" bash script/build_rebuild.sh
+bash script/test_rebuild.sh
+c=build/rebuild-0.7/dev/bin/jiangc
+for stage in ast lang core llvm; do
+  "$c" "--dump-$stage" test/rebuild/run/calls.jiang
+done
+"$c" --emit-llvm test/rebuild/run/calls.jiang
+```
+
+`--dump-llvm` 输出方言操作，`--emit-llvm` 输出 LLVM 文本。独立入口目前处理单文件中的
+`Int` 函数、不可变绑定、字面量、加减乘、位置实参直接调用和返回。入口的宿主 ABI 转换
+由发射器负责。仅做 `--check` 时可检查无入口的库文件。
+
+## 对照编译器
+
+**原有编译入口默认启用方言下降。** 编译器从 Jiang AST 和已检查的语义事实构造高层操作，
 按目标下降到 JIL。词法块、整数运算、条件分支、循环、字段与索引投影以及调用契约已接入。
 借用检查、单态化、析构、编译期求值和后端继续消费 JIL。未接管的部分保留宿主语义。
 [Language Provider](dsl.md) 的 `parse` 仍可返回宿主管理的 Jiang AST。
@@ -136,8 +161,9 @@ IR 框架提供会话内的方言登记与函数体构造。
   通用结构检查通过后，回调读取签名及属性并返回方言诊断编号。
   [流方言示例](../../test/compiler/ir/framework/stream.jiang) 通过类型参数标识时钟，
   自行验证延迟步数。框架只验证图的结构和边。
-- **转换**。当前规则支持无属性、单结果、无嵌套区域的纯操作。对带属性的源操作，
-  目标可直接接受它，或由转换器在修改前拒绝，防止丢失语义。规则选择失败时调用方
+- **转换**。`ConversionTarget.replace` 在操作签名、效果和区域结构一致时保留属性、SSA 身份、
+  嵌套区域和后继边，转换前逐步验证每个目标能接受现有属性。一对多展开支持无属性、单结果、
+  无嵌套区域的纯操作。规则选择失败时调用方
   可取得从源操作到失败点的操作名序列。副作用操作可以保留为输入值的定义。
 
 ## Jiang 预置的高层方言

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# 验证编译入口与各层输出。所有 Jiang 源码用例都交给独立构建的编译器。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+BUILD_DIR="${BUILD_DIR:-$PWD/build/rebuild-0.7/dev}"
+export BUILD_DIR
+source script/llvm_env.sh
+# macOS 测试 runner 还要单独构建 SDK 路径查询工具。工具本身使用种子构建。
+BOOTSTRAP_BIN="${BOOTSTRAP_BIN:-$HOME/.jiang/versions/0.6.1/bin/jiangc}"
+if [ "$(uname -s)" = Darwin ]; then jiang_ensure_build_helper; fi
+export JIANGC="$BUILD_DIR/bin/jiangc"
+export TEST_WORK_ROOT="$BUILD_DIR/tests"
+TEST_ROOT=test/rebuild bash script/test.sh
+TEST_ROOT=test/lang TEST_FILTER='/(function/fail/callee_not_function|type/fail/main_return_type_mismatch)[.]jiang$' \
+  bash script/test.sh
+
+work="$(mktemp -d "$BUILD_DIR/stages.XXXXXXXX")"
+src=test/rebuild/run/calls.jiang
+for stage in ast lang core llvm; do
+  "$JIANGC" "--dump-$stage" -o "$work/$stage.txt" "$src"
+done
+grep -q 'function_decl' "$work/ast.txt"
+grep -q 'jiang.lang.call(' "$work/lang.txt"
+grep -q 'core.arith.addi(' "$work/core.txt"
+grep -q 'core.func.call(' "$work/core.txt"
+grep -q 'llvm.call(' "$work/llvm.txt"
+grep -q 'llvm.return(' "$work/llvm.txt"
+if grep -q 'jiang.lang[.]' "$work/core.txt" "$work/llvm.txt"; then
+  echo "unexpected source operation after conversion" >&2
+  exit 1
+fi
+
+for n in 42 7; do
+  printf 'Int main() { return %s; }\n' "$n" > "$work/input.jiang"
+  "$JIANGC" --linker "$LLVM_CLANG" -o "$work/main" "$work/input.jiang"
+  code=0
+  "$work/main" || code=$?
+  test "$code" = "$n"
+done
+if "$JIANGC" -o "$work/invalid" test/rebuild/fail/unsupported.jiang 2>"$work/diagnostic"; then exit 1; fi
+test ! -e "$work/invalid"
+grep -q 'unsupported.jiang:3:21' "$work/diagnostic"
+grep -qx unsupported_syntax "$work/diagnostic"
+echo "PASS compiler stages, native link, edit and diagnostic ($work)"
