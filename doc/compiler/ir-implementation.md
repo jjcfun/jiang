@@ -221,7 +221,7 @@ done
   直接调用根据签名逐位置传播来源，记录的打包、投影和整值移动沿用同一组字段编号。
   [嵌套记录](../../test/rebuild/run/region_nested.jiang)可以按名称重排公开位置。
 - [引用与所指对象](ownership.md#引用与所指对象)分别记录地址和内部来源。独占字段传参时临时重借用，
-  经共享路径访问时限制为只读。经引用写回借用字段和间接调用契约待接入。
+  经共享路径访问时限制为只读。直接调用与间接调用共用[字段写回](ownership.md#经独占引用写回字段)规则。
 - [可选值和枚举](ownership.md#可选值与枚举载荷)按活动载荷传播借用。各变体独立编号，整值写入更新所有位置。
   [布局计算](../../src/compiler/dialect/llvm/layout.jiang)递归使用调用方提供的地址类型判定，LLVM 方言无需依赖 Jiang 方言。
 - [整值移动](../../test/rebuild/run/loan_reinit.jiang)使用位置的初始化数据流，记录每条路径是否可能已移出。
@@ -340,7 +340,11 @@ done
   [返回函数值](../../test/rebuild/run/named_callback_returned.jiang)使用 `return.r` 选择回调结果。
   声明名解析为参数与借用位置，普通函数指针保留首参数的[内部区域](../../test/rebuild/run/named_callback_field.jiang)。
   契约与方法指针共用同一表示。传递函数值时检查契约，声明重载时忽略契约。
-  裸 `RawFn` 要求空契约，推导的函数指针保留原契约。借用字段写回仍不支持间接调用。
+  裸 `RawFn` 的默认返回契约为空，推导的函数指针保留原契约。
+- [借用字段写回](../../test/rebuild/run/pointer_write_explicit.jiang)从函数体推导。
+  `#jiang.ownership.writeback` 记录被写入的形参位置、可能来源和原有声明契约。
+  [高阶调用](../../test/rebuild/run/pointer_write_forward.jiang)按原声明和实参签名复用函数实例，
+  在实际写回约束下检查函数体。LLVM 仍只传函数地址和原有实参。
 - [不安全回调](../../test/rebuild/run/fn_effect_eval.jiang)的签名和指针类型都带有 `#core.func.unsafe`。
   效果参与重载选择和取址验证，不占用 ABI 参数。直接和间接调用都检查当前上下文，
   [匿名函数](../../test/rebuild/fail/fn_effect_scope.jiang)的调用效果由预期类型决定。

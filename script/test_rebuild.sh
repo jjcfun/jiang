@@ -1406,6 +1406,17 @@ done
 "$JIANGC" --emit-llvm -o "$work/callback.ll" "$src_callback"
 grep -Eq 'call ptr %v[0-9]+[(]ptr %v[0-9]+, ptr %v[0-9]+[)]' "$work/callback.ll"
 
+# 回调写回经各方言转换保留在指针上。经过高阶转发，运行时仍只传目标地址和切片。
+src_write=test/rebuild/run/pointer_write_explicit.jiang
+write='#jiang.ownership.writeback<#jiang.ownership.write<0, 1, #jiang.sema.param<1, 0>>>'
+for stage in sema core llvm; do
+    "$JIANGC" --function exercise --dump-"$stage" -o "$work/write.$stage" "$src_write"
+    grep -Fq "$write" "$work/write.$stage"
+    grep -Fq '.call_indirect(' "$work/write.$stage"
+done
+"$JIANGC" --emit-llvm -o "$work/write.ll" test/rebuild/run/pointer_write_forward.jiang
+grep -Eq 'call void %v[0-9]+[(]ptr %v[0-9]+, \{ ptr, i64 \} %v[0-9]+[)]' "$work/write.ll"
+
 # 编译期选择的回调只留下整数。运行时选择在三个方言中均保持 SSA 间接调用。
 src_fn=test/rebuild/run/raw_fn_eval.jiang
 "$JIANGC" --dump-sema -o "$work/fn.sema" "$src_fn"
