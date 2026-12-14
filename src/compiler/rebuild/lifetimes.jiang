@@ -106,6 +106,7 @@ public struct Resolver: Movable {
     /// 数组对外共享元素的契约形状。函数体内仍然逐个下标保存借用来源。
     Int positions(self, ir.Context& ctx, ir.Type t) {
         if lang.optional_element(ctx, self.flag, t) is .some(inner) { return self.positions(ctx, inner); }
+        if ownership.loans.referent(ctx, t) is .some(inner) { return 1 + self.positions(ctx, inner); }
         if self.schema_index(ctx, t) is .some(index) { return self.schemas.get(index)$.some().positions(); }
         if aggregate.ArrayType.decode(ctx, t) is .some(a) {
             return if a.length == 0 { 0 } else { self.positions(ctx, a.element) };
@@ -120,6 +121,9 @@ public struct Resolver: Movable {
 
     Int position(self, ir.Context& ctx, ir.Type t, Int leaf) {
         if lang.optional_element(ctx, self.flag, t) is .some(inner) { return self.position(ctx, inner, leaf); }
+        if ownership.loans.referent(ctx, t) is .some(inner) {
+            return if leaf == 0 { 0 } else { 1 + self.position(ctx, inner, leaf - 1) };
+        }
         if self.schema_index(ctx, t) is .some(index) {
             return self.schemas.get(index)$.some().bindings.get(leaf);
         }
@@ -140,6 +144,13 @@ public struct Resolver: Movable {
         return base;
     }
 
+    /// 隐式接收者可以没有显式类型层。具名括号在类型驻留时折叠，契约仍须保留名称。
+    ast.AstId? borrowed_syntax(self, ast.AstId? syntax) {
+        guard syntax is .some(id) && self.unit().get(id).data is .type_ref(layer) else { return null; }
+        if (layer.layer == .mutable_type) { return self.borrowed_syntax(layer.base); }
+        return layer.base;
+    }
+
     Selection? select(self, ir.Context& ctx, Selection parent, ast.AstId name) {
         guard parent.t is .some(t) else { return null; }
         if lang.optional_element(ctx, self.flag, t) is .some(inner) {
@@ -147,7 +158,20 @@ public struct Resolver: Movable {
             _ item = Selection(start = parent.start, count = parent.count, t = inner, syntax = layer.base);
             return self.select(ctx, item, name);
         }
+        if ownership.loans.referent(ctx, t) is .some(inner) {
+            _ item = Selection(start = parent.start + 1, count = parent.count - 1, t = inner,
+                syntax = self.borrowed_syntax(parent.syntax));
+            return self.select(ctx, item, name);
+        }
         _ text = self.spelling(name);
+        if parent.syntax is .some(id) && self.unit().get(id).data is .tuple_type(single)
+            && single.items.length == 1 && single.contract_names.length == 1 {
+            _ key = self.unit().child_at(single.contract_names, 0);
+            if self.unit().get(key).data is .name(_) && string.equal(self.spelling(key), text) {
+                return Selection(start = parent.start, count = parent.count, t = t,
+                    syntax = self.unit().child_at(single.items, 0));
+            }
+        }
         if self.schema_index(ctx, t) is .some(index) {
             guard self.schemas.get(index)$.some().region(self.graph, text) is .some(n) else { return null; }
             return Selection(start = parent.start + n);
@@ -189,17 +213,18 @@ public struct Resolver: Movable {
         return false;
     }
 
-    /// 引用本身与所指字段尚共享一个物理借用位置。只折叠明确绑定到同一来源的完整写法。
-    ast.AstId? shared_source(self, ir.Context& ctx, ir.Type t, ast.AstRange items) {
-        guard ownership.loan_kind(ctx, t) != null && mem.element_type(ctx, t) is .some(inner)
-            && items.length == 1 + self.positions(ctx, inner) else { return null; }
-        _ first = self.unit().child_at(items, 0);
-        for Int i in 0..items.length {
-            _ item = self.unit().child_at(items, i);
-            if (!(self.unit().get(item).data is .lifetime_name(_))
-                || !string.equal(self.spelling(first), self.spelling(item))) { return null; }
+    Bool reference(self, ir.Context& ctx, ir.Type t) {
+        if lang.optional_element(ctx, self.flag, t) is .some(inner) { return self.reference(ctx, inner); }
+        return ownership.loan_kind(ctx, t) != null;
+    }
+
+    /// 引用有外层和所指对象两个逻辑位置。所指对象的公开位置必须作为一组绑定。
+    Selection? reference_part(self, Selection whole, Int index) {
+        if (index == 0) { return Selection(start = whole.start); }
+        if (index == 1 && whole.count > 1) {
+            return Selection(start = whole.start + 1, count = whole.count - 1);
         }
-        return first;
+        return null;
     }
 
     Bool bind_source(
@@ -207,15 +232,15 @@ public struct Resolver: Movable {
     ) {
         _ node = self.unit().get(id).data;
         if node is .lifetime_expression_product(product) {
-            if target.t is .some(t) && self.shared_source(ctx, t, product.items) is .some(common) {
-                return self.bind_source(ctx, index, common, Selection(start = target.start), binding);
-            }
-            if (product.items.length != target.count) {
+            _ reference = if target.t is .some(t) { self.reference(ctx, t) } else { false };
+            _ expected = if reference && target.count > 1 { 2 } else { target.count };
+            if (product.items.length != expected) {
                 return self.reject(id, "field_life_shape_mismatch", "region count does not match field");
             }
             for Int i in 0..product.items.length {
                 _ child = self.unit().child_at(product.items, i);
-                _ part = Selection(start = target.start + i);
+                _ part = if reference { self.reference_part(target, i)$.some() }
+                    else { Selection(start = target.start + i) };
                 if (!self.bind_source(ctx, index, child, part, binding)) { return false; }
             }
             return true;
@@ -272,6 +297,7 @@ public struct Resolver: Movable {
         for Int i in 0..count { binding.add(null); }
         Int cursor! = 0;
         Int start! = 0;
+        _ reference = self.reference(ctx, t);
         Bool? named! = null;
         for Int i in 0..attr.clauses.length {
             _ item = self.unit().child_at(attr.clauses, i);
@@ -300,6 +326,12 @@ public struct Resolver: Movable {
                 }
                 target = part;
                 start += part.count;
+            } else if (reference) {
+                _ whole = Selection(start = 0, count = count, t = t);
+                guard self.reference_part(whole, i) is .some(part) else {
+                    return self.reject(item, "field_life_shape_mismatch", "group the referent regions together");
+                }
+                target = if attr.clauses.length == 1 { whole } else { part };
             }
             if (!self.bind_source(ctx, index, c.source, target, binding$.mut_ref())) { return false; }
         }
@@ -315,6 +347,12 @@ public struct Resolver: Movable {
         return true;
     }
 
+    /// 函数契约中不带投影的引用表示一个整体。内部位置仅用于跟踪和显式投影。
+    Int public_count(self, ir.Context& ctx, Selection selection) {
+        if selection.t is .some(t) && self.reference(ctx, t) { return 1; }
+        return selection.count;
+    }
+
     Void connect_source(
         Self&! self, ir.Context& ctx, ir.Attribute signature, Int param, ir.Type input, ir.Type result,
         Selection selected, Selection target
@@ -326,7 +364,10 @@ public struct Resolver: Movable {
             if (out < target.start || out >= target.start + target.count) { continue; }
             _ expected = selected.start + out - target.start;
             for Int j in 0..inputs {
-                if (self.position(ctx, input, j) != expected) { continue; }
+                _ src = self.position(ctx, input, j);
+                if (src < selected.start || src >= selected.start + selected.count) { continue; }
+                // 同形转发保留内部位置。收窄为单个借用时必须保留整个来源。
+                if (target.count == selected.count && src != expected) { continue; }
                 _ edge = ownership.regions.Source(signature = signature, parameter = param, input = j, output = i);
                 self.contracts.connect(input, edge);
             }
@@ -360,12 +401,12 @@ public struct Resolver: Movable {
                 && self.life_source(ctx, pair.right, params, inputs, signature, result, target);
         }
         if node is .lifetime_expression_product(product) {
-            if (target.count != product.items.length) {
+            if (self.public_count(ctx, target) != product.items.length) {
                 return self.reject(id, "incompatible_lifetime_shapes", "return region count does not match");
             }
             for Int i in 0..product.items.length {
                 _ child = self.unit().child_at(product.items, i);
-                _ part = Selection(start = target.start + i);
+                _ part = if product.items.length == 1 { target } else { Selection(start = target.start + i) };
                 if (!self.life_source(ctx, child, params, inputs, signature, result, part)) { return false; }
             }
             return true;
@@ -380,7 +421,7 @@ public struct Resolver: Movable {
             } else if (!string.equal(self.spelling(data.name), self.spelling(id))) { continue; }
             _ input = inputs[i];
             guard self.project(ctx, input, data.type_ref, n.projections) is .some(selected) else { return false; }
-            if (target.count != selected.count) {
+            if (self.public_count(ctx, target) != self.public_count(ctx, selected)) {
                 return self.reject(id, "incompatible_lifetime_shapes", "parameter and return regions differ");
             }
             self.connect_source(ctx, signature, i, input, result, selected, target);
@@ -401,7 +442,7 @@ public struct Resolver: Movable {
             guard self.unit().get(clause).data is .life_clause(c) && c.target is .some(target)
                 && self.unit().get(target).data is .lifetime_name(n) && n.kind == .return_lifetime
                 && n.projections.length == 0 else { return self.unsupported(clause); }
-            _ all = Selection(start = 0, count = self.positions(ctx, result));
+            _ all = Selection(start = 0, count = self.positions(ctx, result), t = result);
             return self.life_source(ctx, c.source, params, inputs, signature, result, all);
         }
         Int? root! = null;
@@ -413,10 +454,14 @@ public struct Resolver: Movable {
                 && self.unit().get(self.unit().child_at(params, i)).data is .param(data)
                 && string.equal(self.spelling(data.name), "self") { break; }
         }
-        if root is .some(i) && self.positions(ctx, inputs[i]) == self.positions(ctx, result) {
-            _ all = Selection(start = 0, count = self.positions(ctx, result));
-            self.connect_source(ctx, signature, i, inputs[i], result, all, all);
-            return true;
+        if root is .some(i) {
+            _ input = inputs[i];
+            _ selected = Selection(start = 0, count = self.positions(ctx, input), t = input);
+            _ target = Selection(start = 0, count = self.positions(ctx, result), t = result);
+            if (self.public_count(ctx, selected) == self.public_count(ctx, target)) {
+                self.connect_source(ctx, signature, i, input, result, selected, target);
+                return true;
+            }
         }
         return self.reject(name, "implicit_lifetime_contract_requires_attribute", "specify return sources with @life");
     }

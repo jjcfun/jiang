@@ -115,7 +115,8 @@ done
 - [结构体借用契约](../../src/compiler/dialect/jiang/ownership/regions.jiang)将公开 region 解析为借用字段间的关系。
   直接调用根据签名逐位置传播来源，记录的打包、投影和整值移动沿用同一组字段编号。
   [嵌套记录](../../test/rebuild/run/region_nested.jiang)可以按名称重排公开位置。
-  间接调用、独占引用字段和引用所指对象的独立契约待接入。
+- [引用与所指对象](ownership.md#引用与所指对象)分别记录地址和内部来源。独占字段传参时临时重借用，
+  经共享路径访问时限制为只读。经引用写回借用字段和间接调用契约待接入。
 - [可选值和枚举](ownership.md#可选值与枚举载荷)按活动载荷传播借用。各变体独立编号，整值写入更新所有位置。
   [布局计算](../../src/compiler/dialect/llvm/layout.jiang)递归使用调用方提供的地址类型判定，LLVM 方言无需依赖 Jiang 方言。
 - [整值移动](../../test/rebuild/run/loan_reinit.jiang)使用位置的初始化数据流，记录每条路径是否可能已移出。

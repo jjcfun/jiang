@@ -66,7 +66,10 @@ cases="$cases|lifetime/check/(lifetime_region_expressions|nominal_field_lifetime
 cases="$cases|lifetime/check/(nominal_region_preserves_slice_shape|nominal_without_region_is_empty)"
 cases="$cases|lifetime/check/(nominal_without_region_structural_reference|projected_product_value_flow)"
 cases="$cases|lifetime/check/(public_region_function_contract|region_field_bindings|region_outlives_flow)"
-cases="$cases|lifetime/check/region_target_declared_once"
+cases="$cases|lifetime/check/region_target_declared_once|lifetime/check/reference_shape_scalar_broadcast"
+cases="$cases|ownership/check/(borrowed_field_pointee_owner_mutation|mutable_reference_field_call_reborrow)"
+cases="$cases|ownership/check/(nested_receiver_arena_value_borrow|nested_region_receiver_after_borrow)"
+cases="$cases|ownership/check/receiver_region_pointee_method_borrow|ownership/fail/nested_receiver_pointee_mutation"
 cases="$cases|lifetime/check/((enum_adt|payload_enum)_region_field_binding|field_region_vector_bindings)"
 cases="$cases|lifetime/check/(optional_named_lifetime_projection_copy|optional_receiver_product_return)"
 cases="$cases|lifetime/check/(optional_return_single_source_inferred|wrapped_field_region_binding)"
@@ -444,6 +447,19 @@ done
 grep -Fq 'alloca { i32, [3 x i64] }' "$work/sum.ll"
 "$JIANGC" --emit-llvm -o "$work/optional-ref.ll" test/rebuild/run/sum_optional.jiang
 grep -Fq 'alloca { i1, [1 x i64] }' "$work/optional-ref.ll"
+
+# 两次解引用只传入和返回一个地址。所指对象的独立来源只参与静态分析。
+referent=test/rebuild/run/referent_nestedref.jiang
+for stage in lang core llvm; do
+  "$JIANGC" --function select "--dump-$stage" -o "$work/referent.$stage" "$referent"
+done
+test "$(grep -Fc 'jiang.ownership.deref(' "$work/referent.lang")" -eq 2
+test "$(grep -Fc 'core.mem.field(' "$work/referent.core")" -eq 2
+test "$(grep -Fc 'llvm.load(' "$work/referent.llvm")" -eq 2
+"$JIANGC" --emit-llvm -o "$work/referent.ll" "$referent"
+grep -Eq '^define internal ptr @f[0-9]+\(ptr %v0\)' "$work/referent.ll"
+"$JIANGC" --function exercise --dump-lang -o "$work/reborrow.lang" test/rebuild/run/referent_target.jiang
+test "$(grep -Fc 'jiang.ownership.reborrow_slot(' "$work/reborrow.lang")" -eq 2
 
 # 两个借用字段只降低为原记录中的两个值，生命周期检查无需运行时元数据。
 region=test/rebuild/run/region_nested.jiang
