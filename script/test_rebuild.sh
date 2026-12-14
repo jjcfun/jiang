@@ -17,7 +17,16 @@ cases="$cases|ownership/fail/local_infer_drops_rhs_mutability"
 cases="$cases|control_flow/check/definite_assignment_if_else(_return)?"
 cases="$cases|control_flow/fail/(local_maybe_uninitialized|use_before_initialization)"
 cases="$cases|ownership/fail/(immutable_definite_assignment_reassign|local_infer_requires_initializer)"
-cases="$cases|constant/fail/local_const_mutable"
+cases="$cases|constant/check/global_const_(literal|control_flow)"
+cases="$cases|constant/run/global_const_(literal|control_flow|float|numeric_cast)"
+cases="$cases|constant/run/(local_const_value|comptime_finite_recursion)"
+cases="$cases|constant/run/comptime_block_(value|statement|nested|return|const_context)"
+cases="$cases|constant/fail/(local_const_(mutable|assignment|runtime)|float_cast_(infinity|nan|overflow))"
+cases="$cases|constant/fail/(recursive_global_const(_function|_transitive)?|comptime_(branch_quota|recursion_limit))"
+cases="$cases|constant/fail/comptime_block_runtime"
+cases="$cases|comptime/check/comptime_identifier_names"
+cases="$cases|comptime/run/(inactive_branch_assert|local_eval|top_level_local_statement|top_level_scope)"
+cases="$cases|comptime/fail/(inactive_branch_type_error|top_level_assert|top_level_const_hidden)"
 cases="$cases|control_flow/fail/guard_else_must_exit"
 cases="$cases|control_flow/fail/(for_in_range_bound_type_mismatch|compound_assignment_requires_numeric)"
 cases="$cases|control_flow/fail/(unary_negate_requires_numeric|bitwise_not_requires_integer)"
@@ -39,11 +48,30 @@ test "$(wc -l < "$work/signatures")" -eq 2
 test "$(grep -c 'llvm.func(' "$work/caller")" -eq 1
 grep -q 'llvm.call(.*@invalid,' "$work/caller"
 if "$JIANGC" --check "$work/demand.jiang" 2>"$work/bad-body"; then exit 1; fi
-grep -qx unknown_name "$work/bad-body"
+grep -qx unresolved_value "$work/bad-body"
 if "$JIANGC" --function missing --dump-signatures "$work/demand.jiang" 2>"$work/no-function"; then exit 1; fi
 grep -qx unknown_function "$work/no-function"
 if "$JIANGC" --function caller -o "$work/partial" "$work/demand.jiang" 2>"$work/partial.err"; then exit 1; fi
 test ! -e "$work/partial"
+
+# 求值只在请求时展开函数体。已跳过的调用不应在编译期执行，也不能出现在物化后的主函数中。
+cat > "$work/const-demand.jiang" <<'EOF'
+const Int answer = if true { 42 } else { broken() };
+const Int unused = 1 / 0;
+Int broken() { missing }
+Int main() { answer }
+EOF
+"$JIANGC" --dump-signatures -o "$work/const-signatures" "$work/const-demand.jiang"
+"$JIANGC" --function main --dump-core -o "$work/const-main" "$work/const-demand.jiang"
+grep -Fq 'bits(42)' "$work/const-main"
+if grep -Eq 'core.func.call|core.cf.|core.mem.' "$work/const-main"; then exit 1; fi
+"$JIANGC" --emit-llvm -o "$work/const.ll" test/rebuild/run/const_mutable.jiang
+grep -Eq 'ret i(32|64) 42$' "$work/const.ll"
+if grep -Eq ' = alloca | = phi |  br ' "$work/const.ll"; then exit 1; fi
+if "$JIANGC" -o "$work/bad-const" test/rebuild/fail/const_assert.jiang 2>"$work/const.err"; then exit 1; fi
+grep -qx comptime_assertion_failed "$work/const.err"
+grep -Eq 'const_assert.jiang:5:[0-9]+' "$work/const.err"
+test ! -e "$work/bad-const"
 
 deferred=test/rebuild/run/deferred.jiang
 "$JIANGC" --function choose --dump-lang -o "$work/deferred.lang" "$deferred"
