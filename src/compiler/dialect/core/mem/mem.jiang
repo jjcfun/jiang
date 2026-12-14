@@ -4,6 +4,7 @@
 
 import ir;
 import aggregate;
+import arith;
 alias string = import "../../../support/string.jiang";
 
 public ir.Dialect dialect(ir.Context&! ctx) { return ctx.dialect(0, "core.mem"); }
@@ -212,7 +213,96 @@ Int verify_pointer_access(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& 
     return 0;
 }
 
+/// 切片在运行时保存首元素地址和逻辑长度。终止值和写权限只参与静态检查。
+public struct Slice: Copyable {
+    public ir.Type element;
+    public Bool writable;
+    public UInt64? sentinel = null;
+
+    public ir.Type type_of(self, ir.Context&! ctx) {
+        ir.Parameter[3] args! = [.type_ref(self.element), .integer(if self.writable { 1 } else { 0 }), .bits(0)];
+        if self.sentinel is .some(bits) { args[2] = .bits(bits); }
+        _ count = if self.sentinel == null { 2 } else { 3 };
+        return ctx.intern_type(dialect(ctx), "slice", args[0..count]);
+    }
+
+    public Slice? decode(ir.Context& ctx, ir.Type t) {
+        if (!ctx.is_dialect(ctx.dialect_of(t), 0, "core.mem") || !string.equal(ctx.type_name(t), "slice")) {
+            return null;
+        }
+        _ args = ctx.arguments(t);
+        if (args.length != 2 && args.length != 3) { return null; }
+        guard args[0] is .type_ref(item) && args[1] is .integer(flag) && (flag == 0 || flag == 1) else { return null; }
+        if (args.length == 2) { return Slice(element = item, writable = flag == 1); }
+        guard args[2] is .bits(bits) && arith.IntegerType.decode(ctx, item) is .some(t)
+            && t.width >= 1 && t.width <= 64 && bits <= t.mask() else { return null; }
+        return Slice(element = item, writable = flag == 1, sentinel = bits);
+    }
+}
+
+Int verify_slice(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    _ sig = ctx.signature(op);
+    _ proto = ctx.signature(ctx.prototype(op));
+    if (attrs.length != 0) { return 1; }
+    _ base = ctx.input(sig, 0);
+    _ result = ctx.output(sig, 0);
+    for Int i in 1..sig.inputs { if (ctx.input(sig, i) != ctx.input(proto, i)) { return 2; } }
+    if (Slice.decode(ctx, ctx.input(proto, 0)) != null) {
+        guard Slice.decode(ctx, base) is .some(source) else { return 3; }
+        if (sig.inputs == 2) { return verify_address(ctx, ctx.output(proto, 0), result, source.element); }
+        if (sig.inputs == 1 && Slice.decode(ctx, ctx.output(proto, 0)) == null) {
+            return if ctx.output(proto, 0) == result { 0 } else { 3 };
+        }
+        UInt64? tail! = null;
+        if (sig.inputs == 1) { tail = source.sentinel; }
+        guard Slice.decode(ctx, result) is .some(view) && view.element == source.element
+            && (!view.writable || source.writable) && view.sentinel == tail else { return 3; }
+        return 0;
+    }
+    guard verify_address(ctx, ctx.input(proto, 0), base, null) == 0
+        && aggregate.ArrayType.decode(ctx, element_type(ctx, base)$.some()) is .some(array)
+        && Slice.decode(ctx, result) is .some(view) && view.element == array.element
+        && (view.sentinel == null || view.sentinel == array.sentinel) else { return 4; }
+    return 0;
+}
+
+public struct SliceOps: Copyable {
+    public ir.OperationName borrow;
+    public ir.OperationName reborrow;
+    public ir.OperationName range;
+    public ir.OperationName length;
+    public ir.OperationName index;
+
+    public SliceOps define(ir.Context&! ctx, ir.Dialect d, ir.Type address, ir.Type word) {
+        ir.Type[1] slot = [address];
+        ir.Type[1] size = [word];
+        _ t = Slice(element = word, writable = false).type_of(ctx);
+        ir.Type[1] view = [t];
+        // 转移和重借用共用下降目标，二者必须具有相同的原型签名和副作用类别。
+        ir.Type[1] unique = [Slice(element = word, writable = true).type_of(ctx)];
+        ir.Type[2] at = [t, word];
+        ir.Type[3] span = [t, word, word];
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> check = verify_slice;
+        return SliceOps(
+            borrow = ctx.define(d, "borrow_slice", .effectful, slot[..], view[..], verifier = check)$.some(),
+            reborrow = ctx.define(d, "reborrow_slice", .effectful, unique[..], unique[..],
+                verifier = check)$.some(),
+            range = ctx.define(d, "subslice", .pure, span[..], view[..], verifier = check)$.some(),
+            length = ctx.define(d, "slice_length", .pure, view[..], size[..], verifier = check)$.some(),
+            index = ctx.define(d, "slice_index", .pure, at[..], slot[..], verifier = check)$.some());
+    }
+
+    public Void lower(self, ir.ConversionTarget&! target, SliceOps other) {
+        target.replace(self.borrow, other.borrow);
+        target.replace(self.reborrow, other.reborrow);
+        target.replace(self.range, other.range);
+        target.replace(self.length, other.length);
+        target.replace(self.index, other.index);
+    }
+}
+
 public struct Ops: Copyable {
+    public SliceOps slices;
     public ir.OperationName field;
     public ir.OperationName index;
     public ir.OperationName alias_view;
@@ -233,7 +323,10 @@ public struct Ops: Copyable {
         ir.Value root! = address;
         while body.definition(root) is .result(op, _) {
             _ name = ctx.prototype(body.name(op));
-            if (name != self.field && name != self.index && name != self.alias_view) { break; }
+            if (name == self.slices.index) {
+                if (!Slice.decode(ctx, body.type_of(body.input(op, 0)))$.some().writable) { return false; }
+            } else if (name != self.field && name != self.index && name != self.alias_view
+                && name != self.slices.range && name != self.slices.borrow && name != self.slices.reborrow) { break; }
             root = body.input(op, 0);
         }
         return self.globals.permits_store(ctx, body, root);
@@ -257,6 +350,7 @@ public struct Ops: Copyable {
         ir.Type[1] raw = [ptr];
         ir.Type[2] write = [ptr, element];
         return Ops(
+            slices = SliceOps.define(ctx, d, address, element),
             alias_view = ctx.define(d, "alias", .effectful, slot[..], slot[..], verifier = same)$.some(),
             index = ctx.define(d, "index", .pure, pair[..], slot[..], verifier = at)$.some(),
             field = ctx.define(d, "field", .pure, slot[..], slot[..], verifier = project)$.some(),

@@ -53,6 +53,14 @@ cases="$cases|aggregate/fail/(empty_array_literal|array_literal_element_type_mis
 cases="$cases|aggregate/fail/array_length_inference_(element_type_mismatch|requires_array_initializer)"
 cases="$cases|function/fail/empty_array_call_(length|nested_element)"
 cases="$cases|runtime/run/global_array_variable_index"
+cases="$cases|runtime/run/fixed_array_open_slice|control_flow/check/for_in_slice"
+cases="$cases|type/check/(slice_expr|type_info_implicit_ops)|type/fail/plain_array_to_sentinel_slice"
+cases="$cases|ownership/fail/borrowed_slice_from_array_literal|lifetime/run/shared_slice_last_use"
+cases="$cases|lifetime/check/(explicit_multiple_slice_sources|return_parameter_slice)"
+cases="$cases|lifetime/check/(explicit_slice_return_call|return_slice_through_local)"
+cases="$cases|lifetime/fail/(return_multiple_slice_sources_need_life|explicit_slice_life_restricts_return_sources)"
+cases="$cases|lifetime/fail/(local_slice_escape|shared_slice_parent_write|local_slice_from_local_array_escape)"
+cases="$cases|lifetime/fail/borrowed_slice_after_owner_scope"
 cases="$cases|control_flow/check/for_in_mutable_binding|control_flow/fail/for_in_many_pointer_not_iterable"
 cases="$cases|aggregate/check/tuple_literal|aggregate/fail/single_element_tuple_expr"
 cases="$cases|constant/fail/(global|local)_const_destructure"
@@ -276,6 +284,24 @@ grep -Fq '[i8 11, i8 20, i8 255, i8 11]' "$work/extent-payload.ll"
 grep -Fq '[1 x i8] [i8 7]' "$work/extent-payload.ll"
 
 # 数组按元素类型与长度标识。按值数组通过临时位置进行动态投影，越界进入陷阱块。
+view=test/rebuild/run/view_values.jiang
+for stage in lang core llvm; do
+  "$JIANGC" --function change "--dump-$stage" -o "$work/view.$stage" "$view"
+done
+for op in borrow_slice subslice slice_index slice_length; do
+  grep -Fq "jiang.ownership.$op(" "$work/view.lang"
+  grep -Fq "core.mem.$op(" "$work/view.core"
+  grep -Fq "llvm.$op(" "$work/view.llvm"
+done
+"$JIANGC" --function main --dump-lang -o "$work/view.alias" test/lang/lifetime/run/shared_slice_last_use.jiang
+"$JIANGC" --function take --dump-lang -o "$work/view.move" test/rebuild/run/view_transfer.jiang
+grep -Fq 'jiang.ownership.move_slice(' "$work/view.move"
+grep -Fq 'jiang.ownership.reborrow_slice(' "$work/view.alias"
+"$JIANGC" --emit-llvm -o "$work/view.ll" "$view"
+grep -Fq 'extractvalue { ptr, i64 }' "$work/view.ll"
+grep -Fq 'getelementptr i64' "$work/view.ll"
+grep -Fq 'icmp ule i64' "$work/view.ll"
+
 array=test/rebuild/run/array_index.jiang
 for stage in lang core llvm; do
   "$JIANGC" --function pick "--dump-$stage" -o "$work/array.$stage" "$array"

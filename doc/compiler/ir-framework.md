@@ -78,7 +78,18 @@ done
 - [整数和布尔哨兵](../../test/rebuild/run/extent_sentinel.jiang)作为第三个类型参数参与数组身份。
   `pack`、下标和遍历只处理逻辑元素，LLVM 发射时为 `[N + 1 x T]` 写入末尾常量。
   [静态枚举载荷](../../test/rebuild/run/extent_payload.jiang)与直接构造的数组使用相同布局。
-  切片、借用元素以及字符和聚合类型的哨兵待接入。
+  字符和聚合类型的哨兵待接入。
+- [借用切片](../../test/rebuild/run/view_values.jiang)用 `!core.mem.slice<元素类型, 写权限[, 哨兵]>` 表示。
+  `jiang.ownership` 在数组位置上生成 `borrow_slice`，用 `reborrow_slice` 表示同一视图的重借用。
+  直接绑定已有可写切片用 `move_slice` 转移能力。所有权检查通过后，它和重借用共享运行时表示。
+  `subslice` 生成普通切片，`slice_length` 取逻辑长度，`slice_index` 返回元素位置。各操作依次转为
+  `core.mem` 和 `llvm` 的同名操作。宿主 LLVM 使用 `{ ptr, i64 }`，编译期求值保存存储单元、偏移和长度。
+  对区间按无符号数检查 `起点 ≤ 终点 ≤ 长度`，下标必须小于长度。遍历使用同一长度，跳过末尾哨兵。
+- [切片借用分析](../../src/compiler/dialect/jiang/ownership/slices.jiang)在源操作验证后追踪位置、视图、
+  分支实参和调用结果。返回切片默认关联唯一的切片形参。多个来源用 `@life(return: left & right)` 指定，
+  调用方按签名查找允许的来源。越过函数边界的局部数组借用会被拒绝。共享视图仍有可达使用时不能写父视图，
+  同一可写视图不能作为多个实参同时借出。当前按根存储保守判断重叠，不区分互不相交的区间。
+  聚合内的切片、可重新赋值的切片变量、跨作用域的完整寿命分析及间接调用契约待接入。
 - [带标签的默认构造](../../test/rebuild/run/record_order.jiang)按源码顺序求值一次，再按声明顺序组装。
   这与对照编译器按字段顺序求值的行为有差异。写作 `Pair(y = visit(2), x = visit(1))` 时，
   新入口依次调用 `visit(2)`、`visit(1)`。省略的字段按声明顺序在声明模块的名字作用域中求值。
