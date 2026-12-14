@@ -1592,6 +1592,19 @@ test "$(grep -c '^core.func.func(.*@relay::@instance' "$work/product.core")" -eq
 test "$(grep -c '^core.func.func(.*@sum::@instance' "$work/product.core")" -eq 2
 if grep -Eq 'jiang.sema.(const_read|const_param|product)' "$work/product.core"; then exit 1; fi
 
+# 形参类型中的数组只在模板中保留长度和元素符号，转发到具体实例时恢复逻辑长度。
+src=test/rebuild/run/const_shape_relay.jiang
+"$JIANGC" --function first --dump-sema -o "$work/shape.sema" "$src"
+grep -Fq '!jiang.sema.array<!jiang.sema.param<@first::@T>' "$work/shape.sema"
+grep -Fq '@first::@N' "$work/shape.sema"
+grep -Fq '@first::@P' "$work/shape.sema"
+grep -Fq 'jiang.place.index(' "$work/shape.sema"
+"$JIANGC" --dump-core -o "$work/shape.core" "$src"
+grep -Eq '!core.aggregate.array<!core.arith.sindex<[0-9]+>, 2> = core.aggregate.pack' "$work/shape.core"
+if grep -Eq 'jiang.sema.(array|const_read|const_param|param)' "$work/shape.core"; then exit 1; fi
+"$JIANGC" --dump-core -o "$work/shape_keys.core" test/rebuild/run/const_shape_identity.jiang
+test "$(grep -c '^core.func.func(.*@score::@instance' "$work/shape_keys.core")" -eq 3
+
 src=test/lang/generic/run/const_generic_array_param_identity.jiang
 "$JIANGC" --function first --dump-sema -o "$work/array_param.sema" "$src"
 grep -Fq '!jiang.sema.array<' "$work/array_param.sema"

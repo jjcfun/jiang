@@ -567,7 +567,7 @@ IR 框架提供会话内的方言登记与函数体构造。
 
 0.7 重建入口已支持[独立泛型函数](../../src/compiler/rebuild/generics.jiang)的显式类型与常量实参、
 从值实参和返回上下文推导、内建移动与复制约束。形参符号隶属于声明。
-`Instance.key` 驻留声明和有序实参，类型槽存类型，常量槽存类型和完整位模式。
+`Instance.key` 驻留声明和有序实参，类型槽存类型，常量槽存类型和完整的常量值。
 跨模块别名、编译期调用和运行期调用共享实例身份。
 [泛型方法](../../test/rebuild/run/generic_method_demand.jiang)的声明位于接收者符号下。
 方法实参只绑定方法自己的形参，接收者绑定提供外层类型与常量。`value.method(args...)` 自动传入 `self`，
@@ -611,6 +611,10 @@ IR 框架提供会话内的方言登记与函数体构造。
 常量等式和不等式在绑定后检查，
 [具名量](../../test/rebuild/fail/const_param_equal.jiang)保留原始类型，
 [整数字面量](../../test/rebuild/fail/const_param_truncate.jiang)须能由实际类型表示。
+
+[数组常量形参](../../test/rebuild/run/const_shape_relay.jiang)可以同时依赖类型、长度和哨兵。
+行内声明与 `@where` 共用形参作用域。实参收齐后，`jiang.sema` 逐层核对元素类型、逻辑长度和哨兵。
+[模板转发](../../test/rebuild/fail/const_shape_proof.jiang)要求绑定到同一符号，具体实例则检查实际值。
 
 长度或哨兵依赖未绑定常量时，`!jiang.sema.array` 保留元素类型及常量符号。
 [模板下标](../../test/rebuild/run/const_param_array.jiang)用 `jiang.place.index` 记录容器和元素的关系。
