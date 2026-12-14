@@ -106,7 +106,15 @@ done
   [循环回边](../../test/rebuild/fail/path_continue.jiang)与分支合流均保留可能已移出的路径。
 - 按值传递和 [Self self 方法](../../test/rebuild/run/path_method.jiang)按类型选择复制或移动。
   `!Movable` 沿按值存储的字段与载荷传播。`$.move()` 可以消费可复制绑定。
-  `unsafe` 内的 `$.forget()` 也使源位置失效。当前只覆盖无需运行期析构的值。
+  `unsafe` 内的 `$.forget()` 放弃清理义务，`$.drop()` 立即执行清理，两者都使源位置失效。
+- [析构](../../src/compiler/rebuild/cleanup.jiang)为含有自定义析构的每个位置保留存活标志。按值参数在入口即存活。
+  [移动和覆盖](../../test/rebuild/run/drop_overwrite.jiang)按静态路径更新标志，覆盖先完成右值求值再清理旧值。
+  退出作用域时逆序处理局部绑定，[循环退出](../../test/rebuild/run/drop_loop.jiang)只清理本轮值。
+  自定义 `deinit(self)` 在清理子字段前执行，要求完整的记录。记录和数组逆序清理，元组从左到右清理。
+  [枚举和可选值](../../test/rebuild/run/drop_variants.jiang)仅在存活的分支通过 `jiang.ownership.load_tag`
+  逐层判断活动成员。`jiang.ownership.drop` 验证原位置所属的记录与析构签名，经 `core.func.call` 降到 `llvm.call`。
+  编译期与原生代码共享这些分支。标量裸指针字段保持指针布局，不允许编译期局部地址随聚合进入静态存储。
+  需要析构的静态值、堆所有者、异常及异步退出仍待接入。
 - [带标签的默认构造](../../test/rebuild/run/record_order.jiang)按源码顺序求值一次，再按声明顺序组装。
   这与对照编译器按字段顺序求值的行为有差异。写作 `Pair(y = visit(2), x = visit(1))` 时，
   新入口依次调用 `visit(2)`、`visit(1)`。省略的字段按声明顺序在声明模块的名字作用域中求值。

@@ -144,7 +144,14 @@ cases="$cases|ownership/fail/movable_field_requires_movable"
 cases="$cases|ownership/fail/(explicit_self_move_receiver_use_after|self_move_receiver_use_after)"
 cases="$cases|ownership/fail/(movable_trait_does_not_imply_copyable|ownership_non_movable_field_transfer)"
 cases="$cases|ownership/fail/(non_movable_explicit_move|non_movable_value_transfer)"
-cases="$cases|type/fail/(forget_requires_movable|forget_requires_unsafe_context)"
+cases="$cases|type/fail/(forget_requires_movable|forget_requires_unsafe_context|drop_requires_unsafe_context)"
+cases="$cases|ownership/check/drop_(block_scope|deinit_move|deinit_param|return_scope)_cleanup"
+cases="$cases|ownership/check/explicit_drop_trivial"
+cases="$cases|ownership/fail/(copy_type_has_deinit|deinit_requires_movable|deinit_use_after_move|drop_use_after_move)"
+cases="$cases|ownership/fail/payload_enum_implicit_copy_requires_copyable"
+cases="$cases|ownership/run/(default_constructor_local_drop|drop_local_init_call|explicit_drop_empty_deinit)"
+cases="$cases|ownership/run/ownership_(field|nested_field)_move"
+cases="$cases|constant/run/global_const_(partial_drop|drop_order)"
 cases="$cases|ownership/check/(explicit_self_receiver|self_mutable_receiver|self_ref_receiver_keeps_owner)"
 cases="$cases|nominal/fail/recursive_struct_field|ownership/fail/copyable_field_requires_copyable"
 cases="$cases|package/check/(source_dependency_base/base|tail_cross_module_lib/tail_cross_module_lib)"
@@ -336,6 +343,19 @@ grep -Fq 'llvm.field(' "$work/capture.llvm"
 "$JIANGC" --emit-llvm -o "$work/capture.ll" "$capture"
 grep -Fq 'getelementptr { { i64, i64 }, i64 }' "$work/capture.ll"
 grep -Fq 'store i64 16, ptr' "$work/capture.ll"
+
+drops=test/rebuild/run/drop_variants.jiang
+for stage in lang core llvm; do
+  "$JIANGC" --function exercise "--dump-$stage" -o "$work/drop.$stage" "$drops"
+done
+grep -Fq 'jiang.ownership.load_tag(' "$work/drop.lang"
+grep -Fq 'jiang.ownership.drop(' "$work/drop.lang"
+grep -Fq 'core.mem.load_tag(' "$work/drop.core"
+grep -Eq 'core[.]func[.]call[(].*@Resource::@deinit' "$work/drop.core"
+grep -Fq 'llvm.load_tag(' "$work/drop.llvm"
+grep -Eq 'llvm[.]call[(].*@Resource::@deinit' "$work/drop.llvm"
+"$JIANGC" --emit-llvm -o "$work/drop.ll" "$drops"
+grep -Eq 'call void @f[0-9]+[(]ptr ' "$work/drop.ll"
 
 paths=test/rebuild/run/path_nested.jiang
 for stage in lang core llvm; do
