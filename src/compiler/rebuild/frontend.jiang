@@ -2,6 +2,7 @@
     从模块图收集函数签名，按函数构造高层操作。调用只读取已登记的签名，不递归下降被调函数。
 #end
 
+alias ownership = import "../dialect/jiang/ownership";
 alias records = import "./records.jiang";
 alias aggregate = import "../dialect/core/aggregate";
 alias names = import "./names.jiang";
@@ -29,11 +30,13 @@ import std;
 public enum Output { check, signatures, lang_ir, core_ir, llvm_ir, assembly }
 
 struct PendingSignature: Copyable {
+    Int? record = null;
     Int owner;
     ast.AstId id;
 }
 
 struct Declaration: Copyable {
+    Int? record;
     Int owner;
     ast.FunctionData syntax;
     ast.AstId block;
@@ -67,6 +70,7 @@ struct Binding: Copyable {
 
 /// 返回类型由函数签名决定。词法绑定与最近一层循环的出口只在当前函数内有效。
 struct FunctionScope: Movable {
+    Int? record! = null;
     ir.Type? result!;
     Bool in_unsafe! = false;
     Bool evaluating! = false;
@@ -149,8 +153,11 @@ public struct Frontend: Movable {
         return p.scalar(self.spelling(t.path));
     }
 
-    ir.Type? value_type(self, convert.Pipeline&! p, ast.AstId id) {
+    ir.Type? value_type(self, convert.Pipeline&! p, ast.AstId id, Int? record = null) {
         if self.unit().get(id).data is .named_type(named) && named.args.length == 0 {
+            if record is .some(index) && string.equal(self.spelling(named.path), "Self") {
+                return self.records.ref_at(index).t;
+            }
             if self.scalar_type(p, id) is .some(t) { return t; }
             _ target = self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, id);
             if target is .record(index) { return self.records.ref_at(index).t; }
@@ -202,8 +209,9 @@ public struct Frontend: Movable {
 
     Bool declare_fields(Self&! self, convert.Pipeline&! p, Int index, ast.AstId id) {
         guard self.unit().get(id).data is .member_decl(member) && !member.modifiers.static_flag
-            && member.attributes.length == 0 && self.unit().get(member.body).data is .field_decl(group)
-        else { return self.unsupported(id); }
+            && member.attributes.length == 0 else { return self.unsupported(id); }
+        if self.unit().get(member.body).data is .function_decl(_) { return true; }
+        guard self.unit().get(member.body).data is .field_decl(group) else { return self.unsupported(id); }
         _ exported = member.modifiers.visibility is .public_modifier(_);
         ir.Type? field_type! = self.scalar_type(p, group.type_ref);
         if (field_type == null) {
@@ -271,7 +279,16 @@ public struct Frontend: Movable {
             _ label = self.spelling(n.name);
             _ entry = self.symbols.declare(p.ctx$.mut_ref(), self.current, label, target, item.modifiers.public_flag);
             guard entry is .some(symbol) else { return self.reject(n.name, "duplicate_def", "duplicate type"); }
+            _ index = self.records.len();
             self.records.add(records.Record(self.current, symbol, n, copyable));
+            // 方法与普通函数一起等待布局完成。重试布局不重复登记方法。
+            for Int i in 0..n.members.length {
+                _ child = self.unit().child_at(n.members, i);
+                guard self.unit().get(child).data is .member_decl(m) else { return self.unsupported(child); }
+                if self.unit().get(m.body).data is .function_decl(_) {
+                    self.pending.add(PendingSignature(owner = self.current, id = child, record = index));
+                }
+            }
             return true;
         }
         if data is .alias_decl(binding) {
@@ -290,7 +307,18 @@ public struct Frontend: Movable {
         return true;
     }
 
-    Bool signature(Self&! self, convert.Pipeline&! p, ast.AstId id) {
+    Bool signature(Self&! self, convert.Pipeline&! p, PendingSignature pending) {
+        _ id = pending.id;
+        if pending.record is .some(index) {
+            guard self.unit().get(id).data is .member_decl(m)
+                && self.unit().get(m.body).data is .function_decl(f) else { return self.unsupported(id); }
+            if (self.records.ref_at(index).t == null) {
+                self.missing_name = true;
+                return false;
+            }
+            _ exported = m.modifiers.visibility is .public_modifier(_);
+            return self.function_signature(p, id, f, exported, false, index);
+        }
         guard self.unit().get(id).data is .top_level_decl(item) else { return self.unsupported(id); }
         _ data = self.unit().get(item.body).data;
         if data is .global_decl(g) {
@@ -320,10 +348,30 @@ public struct Frontend: Movable {
             return true;
         }
         guard self.unit().get(item.body).data is .function_decl(f) else { return self.unsupported(item.body); }
+        return self.function_signature(p, id, f, item.modifiers.public_flag, item.modifiers.unsafe_flag, null);
+    }
+
+    ir.Type? receiver_type(self, convert.Pipeline&! p, Int index, ast.ParamData param) {
+        _ t = self.records.ref_at(index).t$.some();
+        if (param.receiver_mode != null) { return p.loan(t, false); }
+        guard self.unit().get(param.type_ref).data is .type_ref(layer) else { return null; }
+        _ writable = layer.layer == .mutable_type;
+        _ node = if writable { layer.base } else { param.type_ref };
+        guard self.unit().get(node).data is .type_ref(layer_ref) && layer_ref.layer == .reference else { return null; }
+        if (self.value_type(p, layer_ref.base, index) != t) { return null; }
+        return p.loan(t, writable);
+    }
+
+    Bool function_signature(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, ast.FunctionData f,
+        Bool exported, Bool requires_unsafe, Int? record
+    ) {
         if (f.generics != null || !self.supported_effects(f.effects)) { return self.unsupported(id); }
         guard f.body is .some(block) else { return self.unsupported(id); }
-        guard self.value_type(p, f.result_type) is .some(result) else { return self.type_error(p, f.result_type); }
-        if (self.current == 0 && string.equal(self.spelling(f.name), "main")) {
+        guard self.value_type(p, f.result_type, record) is .some(result) else {
+            return self.type_error(p, f.result_type);
+        }
+        if (record == null && self.current == 0 && string.equal(self.spelling(f.name), "main")) {
             _ integer = arith.IntegerType.decode(p.ctx$.ref(), result);
             if (result == p.flag || (result != p.functions.unit_type && integer == null)) {
                 return self.reject(f.result_type, "main_return_type_mismatch", "main must return an integer or Void");
@@ -336,33 +384,62 @@ public struct Frontend: Movable {
         for Int i in 0..f.params.length {
             _ param = self.unit().child_at(f.params, i);
             guard self.unit().get(param).data is .param(data) else { return self.unsupported(param); }
-            if (data.default_value != null || data.receiver_mode != null) { return self.unsupported(param); }
-            guard self.value_type(p, data.type_ref) is .some(t) else { return self.type_error(p, data.type_ref); }
+            if (data.default_value != null) { return self.unsupported(param); }
+            _ receiver = string.equal(self.spelling(data.name), "self");
+            if (receiver && i != 0) { return self.reject(param, "self_parameter_not_first", "self must be first"); }
+            if record is .some(index) && receiver {
+                guard !data.mutable_binding && self.receiver_type(p, index, data) is .some(t)
+                    else { return self.unsupported(param); }
+                inputs.add(t);
+                continue;
+            }
+            if (receiver) { return self.unsupported(param); }
+            guard self.value_type(p, data.type_ref, record) is .some(t) else {
+                return self.type_error(p, data.type_ref);
+            }
             inputs.add(t);
         }
         _ index = self.functions.len();
         _ label = self.graph.spelling(self.current, f.name);
-        _ entry = self.symbols.declare(p.ctx$.mut_ref(), self.current, label, .function(index),
-            item.modifiers.public_flag);
+        ir.Symbol? parent! = null;
+        if record is .some(r) { parent = self.records.ref_at(r).symbol; }
+        _ entry = self.symbols.declare(p.ctx$.mut_ref(), self.current, label, .function(index), exported, parent);
         guard entry is .some(symbol) else {
             return self.reject(f.name, "duplicate_declaration", "duplicate function or unsupported overload");
         }
         _ signature = func.signature(p.ctx$.mut_ref(), symbol, result, inputs.slice());
         _ call = p.call(inputs.slice(), result);
-        _ requires = item.modifiers.unsafe_flag || f.effects.has_unsafe;
-        self.functions.add(Declaration(owner = self.current, syntax = f, block = block,
+        _ requires = requires_unsafe || f.effects.has_unsafe;
+        self.functions.add(Declaration(owner = self.current, syntax = f, block = block, record = record,
             signature = signature, call = call, requires_unsafe = requires));
         return true;
     }
 
     names.Target resolve(self, convert.Pipeline& p, FunctionScope& locals, ast.AstId id) {
         // 局部值遮蔽同名的模块，后续成员访问必须由值自身的类型解析。
-        if self.unit().get(id).data is .name_expr(expr) && self.unit().get(expr.value).data is .path(path)
-            && path.segments.length > 1 {
-            _ first = self.unit().child_at(path.segments, 0);
-            if (self.lookup(locals, first) != null) { return .missing; }
+        guard self.unit().get(id).data is .name_expr(expr) && self.unit().get(expr.value).data is .path(path)
+            else { return self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, id); }
+        _ first = self.unit().child_at(path.segments, 0);
+        if (self.lookup(locals, first) != null) { return .missing; }
+        ast.AstRange rest! = path.segments;
+        names.Target target;
+        if locals.record is .some(index) && string.equal(self.spelling(first), "Self") {
+            rest = ast.AstRange(rest.start + 1, rest.length - 1);
+            target = .record(index);
+        } else { target = self.symbols.prefix(p.ctx$.ref(), self.graph, self.current, rest$.mut_ref()); }
+        if (rest.length == 0 || target is .hidden) { return target; }
+        if target is .record(index) && rest.length == 1 {
+            _ parent = self.records.ref_at(index).symbol;
+            _ member = self.spelling(self.unit().child_at(rest, 0));
+            return self.symbols.member(p.ctx$.ref(), parent, self.current, member);
         }
-        return self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, id);
+        return .missing;
+    }
+
+    Bool has_receiver(self, convert.Pipeline& p, Declaration f) {
+        if (f.record == null || f.syntax.params.length == 0) { return false; }
+        _ t = p.ctx.input(p.ctx.signature(f.call), 0);
+        return ownership.loan_kind(p.ctx$.ref(), t) != null;
     }
 
     scalar.Constant? global_value(Self&! self, convert.Pipeline&! p, Int index, ast.AstId use) {
@@ -588,19 +665,16 @@ public struct Frontend: Movable {
         return body.result(op);
     }
 
-    /// 简单名字的成员由解析器保留为路径，其他接收者有独立的字段节点。
-    ast.AstId? bits_receiver(self, convert.Pipeline& p, FunctionScope& locals, ast.CallData call) {
-        _ callee = self.unit().get(call.callee).data;
-        if callee is .field_expr(field) && !field.optional_chain && string.equal(self.spelling(field.name), "to_bits") {
-            return field.base;
-        }
-        guard callee is .name_expr(name) else { return null; }
-        guard self.unit().get(name.value).data is .path(path) && path.segments.length == 2 else { return null; }
-        _ member = self.unit().child_at(path.segments, 1);
-        if (!string.equal(self.spelling(member), "to_bits")) { return null; }
-        _ base = self.unit().child_at(path.segments, 0);
-        if self.lookup(locals, base) == null && self.resolve(p, locals, base) is .module_ref(_) { return null; }
-        return base;
+    names.Target method(self, convert.Pipeline& p, ir.Type t, ast.AstId name) {
+        guard self.record_index(p, t) is .some(index) else { return .missing; }
+        _ parent = self.records.ref_at(index).symbol;
+        return self.symbols.member(p.ctx$.ref(), parent, self.current, self.spelling(name));
+    }
+
+    ir.Type? method_result(self, convert.Pipeline&! p, ir.Type t, ast.AstId name) {
+        if (string.equal(self.spelling(name), "to_bits") && p.float_width(t) != null) { return p.bits_type(t); }
+        guard self.method(p, t, name) is .function(index) else { return null; }
+        return p.ctx.output(p.ctx.signature(self.functions.get(index).call), 0);
     }
 
     ast.AstId? implicit_arg(self, ast.ImplicitCallData call, Bool type_arg) {
@@ -631,6 +705,20 @@ public struct Frontend: Movable {
         _ record = self.records.ref_at(index);
         guard record.find(self.graph, self.spelling(name)) is .some(i) else { return null; }
         return record.fields.get(i).t;
+    }
+
+    ir.Type? path_type(
+        self, convert.Pipeline& p, ir.Body& body, Bound binding, ast.AstRange rest, Bool method
+    ) {
+        guard self.binding_type(p, body, binding) is .some(t) else { return null; }
+        ir.Type result! = t;
+        _ fields = if method { rest.length - 1 } else { rest.length };
+        for Int i in 0..fields {
+            _ part = self.unit().child_at(rest, i);
+            guard self.field_type(p, result, part) is .some(field) else { return null; }
+            result = field;
+        }
+        return result;
     }
 
     ir.Type? binding_type(self, convert.Pipeline& p, ir.Body& body, Bound binding) {
@@ -700,6 +788,20 @@ public struct Frontend: Movable {
             return p.field_address(body, block, base, i, self.location(name));
         }
         return p.extract(body, block, base, i, self.location(name));
+    }
+
+    ir.Value? project_path(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, ir.Value base, ast.AstRange path,
+        Bool requires_copy, Bool&! writable
+    ) {
+        ir.Value current! = base;
+        for Int i in 0..path.length {
+            _ part = self.unit().child_at(path, i);
+            _ copy = requires_copy && i + 1 == path.length;
+            guard self.project(p, body, block, current, part, copy, writable) is .some(field) else { return null; }
+            current = field;
+        }
+        return current;
     }
 
     /// 默认表达式在声明文件内查找名字，不能捕获调用方局部绑定。生成的操作仍位于实际调用点。
@@ -789,14 +891,7 @@ public struct Frontend: Movable {
         if data is .name_expr(_) || data is .name(_) {
             ast.AstRange rest! = ast.AstRange();
             if self.receiver(p, locals, id, rest$.mut_ref()) is .some(binding) {
-                guard self.binding_type(p, body, binding) is .some(t) else { return null; }
-                ir.Type result! = t;
-                for Int i in 0..rest.length {
-                    _ part = self.unit().child_at(rest, i);
-                    guard self.field_type(p, result, part) is .some(field) else { return null; }
-                    result = field;
-                }
-                return result;
+                return self.path_type(p, body, binding, rest, false);
             }
             if self.resolve(p, locals, id) is .global(index) {
                 _ g = self.globals.get(index);
@@ -820,9 +915,14 @@ public struct Frontend: Movable {
             return null;
         }
         if data is .call(call) {
-            if self.bits_receiver(p, locals, call) is .some(receiver) {
-                guard self.known_type(p, body, locals, receiver) is .some(t) else { return null; }
-                return p.bits_type(t);
+            if self.unit().get(call.callee).data is .field_expr(field) && !field.optional_chain {
+                guard self.known_type(p, body, locals, field.base) is .some(t) else { return null; }
+                return self.method_result(p, t, field.name);
+            }
+            ast.AstRange rest! = ast.AstRange();
+            if self.receiver(p, locals, call.callee, rest$.mut_ref()) is .some(binding) && rest.length != 0 {
+                guard self.path_type(p, body, binding, rest, true) is .some(t) else { return null; }
+                return self.method_result(p, t, self.unit().child_at(rest, rest.length - 1));
             }
             _ name = self.spelling(call.callee);
             _ target = self.resolve(p, locals, call.callee);
@@ -1295,14 +1395,9 @@ public struct Frontend: Movable {
                 _ value = self.binding_base(p, body, block$.get(), locals, id, binding);
                 Bool writable! = false;
                 guard value is .some(v) else { return null; }
-                ir.Value result! = v;
-                for Int i in 0..rest.length {
-                    _ part = self.unit().child_at(rest, i);
-                    _ copy = !projecting && i + 1 == rest.length && !(binding is .local(_));
-                    _ projected = self.project(p, body, block$.get(), result, part, copy, writable$.mut_ref());
-                    guard projected is .some(field) else { return null; }
-                    result = field;
-                }
+                _ copy = !projecting && !(binding is .local(_));
+                _ path = self.project_path(p, body, block$.get(), v, rest, copy, writable$.mut_ref());
+                guard path is .some(result) else { return null; }
                 if (projecting) { return result; }
                 return self.read(p, body, block$.get(), result, loc);
             }
@@ -1339,17 +1434,34 @@ public struct Frontend: Movable {
         if data is .binary(binary) { return self.binary_value(p, body, block, locals, id, binary, hint); }
         if data is .implicit_call(call) { return self.implicit(p, body, block, locals, id, call); }
         guard data is .call(call) else { self.unsupported(id); return null; }
-        if self.bits_receiver(p, locals, call) is .some(receiver) {
-            if (call.args.length != 0 || call.type_args.length != 0) { self.unsupported(id); return null; }
-            guard self.expression(p, body, block, locals, receiver, null) is .some(value) else { return null; }
-            guard p.bits_type(body.type_of(value)) is .some(raw) else { self.unsupported(id); return null; }
-            return p.unary(body, block$.get(), p.floats.bitcast, value, raw, loc);
+        if (call.type_args.length != 0) { self.unsupported(id); return null; }
+        Bool writable! = false;
+        if self.unit().get(call.callee).data is .field_expr(field) && !field.optional_chain {
+            _ slot = self.storage_slot(p, body, block$.get(), locals, field.base, writable$.mut_ref());
+            if (!self.store.diagnostics.empty()) { return null; }
+            _ base = if slot != null { slot } else { self.expression(p, body, block, locals, field.base, null, true) };
+            guard base is .some(value) else { return null; }
+            return self.invoke_method(p, body, block, locals, id, call, field.name, value, writable);
+        }
+        ast.AstRange rest! = ast.AstRange();
+        if self.receiver(p, locals, call.callee, rest$.mut_ref()) is .some(binding) && rest.length != 0 {
+            _ slot = self.root_slot(p, body, block$.get(), locals, call.callee, binding, writable$.mut_ref());
+            if (!self.store.diagnostics.empty()) { return null; }
+            _ base = if slot != null { slot } else {
+                self.binding_base(p, body, block$.get(), locals, call.callee, binding)
+            };
+            guard base is .some(value) else { return null; }
+            _ fields = ast.AstRange(rest.start, rest.length - 1);
+            _ path = self.project_path(p, body, block$.get(), value, fields, false, writable$.mut_ref());
+            guard path is .some(current) else { return null; }
+            _ name = self.unit().child_at(rest, rest.length - 1);
+            return self.invoke_method(p, body, block, locals, id, call, name, current, writable);
         }
         if self.unit().get(call.callee).data is .infer_type && hint is .some(t)
-            && self.record_index(p, t) is .some(index) && call.type_args.length == 0 {
+            && self.record_index(p, t) is .some(index) {
             return self.construct(p, body, block, locals, id, index, call.args);
         }
-        if (call.type_args.length != 0 || !(self.unit().get(call.callee).data is .name_expr(_))) {
+        if (!(self.unit().get(call.callee).data is .name_expr(_))) {
             self.unsupported(id);
             return null;
         }
@@ -1376,20 +1488,71 @@ public struct Frontend: Movable {
             return null;
         }
         _ f = self.functions.get(index);
+        if (self.has_receiver(p, f)) {
+            self.reject(call.callee, "unresolved_member_for_type", "instance method requires a receiver");
+            return null;
+        }
+        return self.invoke(p, body, block, locals, id, call, f, null);
+    }
+
+    /// 接收者先于实参求值。纯值只为共享借用创建临时位置，可写接收者沿用原始位置。
+    ir.Value? invoke_method(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.CallData call, ast.AstId name, ir.Value base, Bool writable
+    ) {
+        _ element = p.element(body.type_of(base));
+        _ t = if element is .some(value) { value } else { body.type_of(base) };
+        _ loc = self.location(call.callee);
+        if string.equal(self.spelling(name), "to_bits") && p.bits_type(t) is .some(raw) {
+            if (call.args.length != 0) { self.unsupported(id); return null; }
+            _ value = self.read(p, body, block$.get(), base, loc);
+            return p.unary(body, block$.get(), p.floats.bitcast, value, raw, loc);
+        }
+        _ target = self.method(p, t, name);
+        if target is .hidden { self.reject(name, "private_access", "method is private"); return null; }
+        guard target is .function(index) else {
+            self.reject(name, "unresolved_member_for_type", "unknown method");
+            return null;
+        }
+        _ f = self.functions.get(index);
+        if (!self.has_receiver(p, f)) { return self.invoke(p, body, block, locals, id, call, f, null); }
+        _ loan = p.ctx.input(p.ctx.signature(f.call), 0);
+        if (!writable && ownership.loan_kind(p.ctx$.ref(), loan) == ownership.Kind.exclusive_borrow) {
+            self.reject(call.callee, "immutable_borrow_source", "mutable receiver requires writable storage");
+            return null;
+        }
+        ir.Value slot! = base;
+        if (element == null) {
+            _ alloc = p.allocate(t, false);
+            ir.Value[1] input = [base];
+            slot = body.result(body.append(p.ctx$.ref(), block$.get(), alloc, input[..], loc));
+        }
+        _ arg = p.unary(body, block$.get(), p.borrow, slot, loan, loc);
+        return self.invoke(p, body, block, locals, id, call, f, arg);
+    }
+
+    ir.Value? invoke(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.CallData call, Declaration f, ir.Value? receiver
+    ) {
+        _ loc = self.location(id);
         if (f.requires_unsafe && !locals.in_unsafe) {
             self.reject(id, "unsafe_call_requires_unsafe_context", "unsafe function call requires unsafe context");
             return null;
         }
-        if (call.args.length != f.syntax.params.length) {
-            self.reject(id, "argument_count_mismatch", "argument count does not match function signature");
+        _ offset = if receiver == null { 0 } else { 1 };
+        if (call.args.length + offset != f.syntax.params.length) {
+            if (f.record != null) { self.reject(id, "call_arity_mismatch", "incorrect method argument count"); }
+            else { self.reject(id, "argument_count_mismatch", "argument count does not match function signature"); }
             return null;
         }
-        list.ArrayList<ir.Value> args! = list.ArrayList<ir.Value>(call.args.length);
+        list.ArrayList<ir.Value> args! = list.ArrayList<ir.Value>(f.syntax.params.length);
+        if receiver is .some(v) { args.add(v); }
         for Int i in 0..call.args.length {
             _ arg = self.unit().child_at(call.args, i);
             guard self.unit().get(arg).data is .call_arg(actual) else { self.unsupported(arg); return null; }
             if (actual.label != null || actual.trailing) { self.unsupported(arg); return null; }
-            _ param = p.ctx.input(p.ctx.signature(f.call), i);
+            _ param = p.ctx.input(p.ctx.signature(f.call), i + offset);
             guard self.expression(p, body, block, locals, actual.value, param) is .some(value) else { return null; }
             if (body.type_of(value) != param) {
                 self.reject(actual.value, "call_arg_type_mismatch", "call argument type does not match parameter type");
@@ -1407,7 +1570,8 @@ public struct Frontend: Movable {
         ast.AstId target, Bound binding, Bool&! writable
     ) {
         if binding is .local(v) && p.element(body.type_of(v)) != null {
-            writable$.set(!p.single_assignment(body, v));
+            _ readonly = p.borrowed(body, v) == ownership.Kind.shared_borrow;
+            writable$.set(!readonly && !p.single_assignment(body, v));
             return v;
         }
         if binding is .global(index) {
@@ -1434,14 +1598,7 @@ public struct Frontend: Movable {
         ast.AstRange rest! = ast.AstRange();
         if self.receiver(p, locals, target, rest$.mut_ref()) is .some(binding) {
             guard self.root_slot(p, body, block, locals, target, binding, writable) is .some(v) else { return null; }
-            ir.Value slot! = v;
-            for Int i in 0..rest.length {
-                _ part = self.unit().child_at(rest, i);
-                _ field = self.project(p, body, block, slot, part, false, writable);
-                guard field is .some(next) else { return null; }
-                slot = next;
-            }
-            return slot;
+            return self.project_path(p, body, block, v, rest, false, writable);
         }
         _ found = self.resolve(p, locals, target);
         if found is .hidden { self.reject(target, "private_access", "declaration is private"); return null; }
@@ -1462,7 +1619,8 @@ public struct Frontend: Movable {
         _ position = self.storage_slot(p, body, block$.get(), locals, stmt.target, writable$.mut_ref());
         if (!self.store.diagnostics.empty()) { return false; }
         // 不可变的延迟初始化绑定只允许整值初始化一次，由控制流分析检查写入次数。
-        guard position is .some(slot) && (writable || p.single_assignment(body, slot)) else {
+        guard position is .some(slot) && p.borrowed(body, slot) == null
+            && (writable || p.single_assignment(body, slot)) else {
             return self.reject(stmt.target, "immutable_assignment_target", "cannot assign to an immutable place");
         }
         _ address = body.type_of(slot);
@@ -1748,7 +1906,7 @@ public struct Frontend: Movable {
         }
         ir.Type? expected! = null;
         if local.type_ref is .some(t) && !(self.unit().get(t).data is .infer_type) {
-            expected = self.value_type(p, t);
+            expected = self.value_type(p, t, locals.record);
             if (expected == null) { return self.type_error(p, t); }
         }
         guard local.initializer is .some(rhs) else {
@@ -1787,11 +1945,17 @@ public struct Frontend: Movable {
         ir.Region region = body.region(body.root(), 0);
         ir.Block block! = body.add_block(region, inputs.slice());
         FunctionScope locals! = FunctionScope(p.ctx.output(signature, 0));
+        locals.record = f.record;
         locals.in_unsafe = f.requires_unsafe;
         for Int i in 0..params.length {
             _ id = self.unit().child_at(params, i);
             guard self.unit().get(id).data is .param(param) else { return self.unsupported(id); }
             _ arg = body.argument(block, i);
+            if (i == 0 && self.has_receiver(p, f)) {
+                _ slot = p.dereference(body, block, arg, self.location(param.name));
+                locals.bindings.add(Binding(name = param.name, value = .local(slot)));
+                continue;
+            }
             if (!self.bind(p, body, block, locals$.mut_ref(), param.name, arg, param.mutable_binding, true, 0)) {
                 return false;
             }
@@ -2008,7 +2172,7 @@ public struct Frontend: Movable {
             self.current = next.owner;
             self.missing_name = false;
             _ start = self.store.diagnostics.len();
-            if (self.signature(p, next.id)) { continue; }
+            if (self.signature(p, next)) { continue; }
             if (!self.missing_name || self.selections.len() == 0) { return false; }
             self.store.diagnostics.truncate(start);
             self.pending.set(count, next);
@@ -2077,6 +2241,16 @@ public struct Frontend: Movable {
         return true;
     }
 
+    names.Target select(self, convert.Pipeline& p, UInt8[]& name) {
+        Int i! = name.length;
+        while i > 0 && name[i - 1] != '.' { i -= 1; }
+        if i > 0 && self.symbols.select(p.ctx$.ref(), name[..i - 1]) is .record(index) {
+            _ parent = self.records.ref_at(index).symbol;
+            return self.symbols.member(p.ctx$.ref(), parent, 0, name[i..]);
+        }
+        return self.symbols.select(p.ctx$.ref(), name);
+    }
+
     public Bool compile(Self&! self, Output output, std.StringBuilder&! text, UInt8[]&? selected = null) {
         convert.Pipeline p! = convert.Pipeline();
         if (!self.collect(p$.mut_ref())) { return false; }
@@ -2084,7 +2258,7 @@ public struct Frontend: Movable {
         _ id = self.unit().root$.some();
         if selected is .some(name) {
             if (output == .assembly) { return self.reject(id, "partial_program", "expected all function bodies"); }
-            _ target = self.symbols.select(p.ctx$.ref(), name);
+            _ target = self.select(p$.ref(), name);
             if target is .hidden { return self.reject(id, "private_access", "declaration is private"); }
             guard target is .function(index) else {
                 return self.reject(id, "unknown_function", "no function with this name");

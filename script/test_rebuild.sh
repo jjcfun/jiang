@@ -47,6 +47,8 @@ cases="$cases|import/fail/(alias_star_(namespace_path_private|private)|import_st
 cases="$cases|nominal/check/(struct_default_constructor(_field_defaults)?|type_identifier_field)"
 cases="$cases|nominal/fail/struct_default_constructor_(duplicate_field|field_type_mismatch|missing_field)"
 cases="$cases|nominal/fail/struct_default_constructor_(positional_arg|unknown_field)"
+cases="$cases|function/run/member_field_method_same_name|ownership/fail/explicit_self_parameter_not_first"
+cases="$cases|ownership/check/(explicit_self_receiver|self_mutable_receiver|self_ref_receiver_keeps_owner)"
 cases="$cases|nominal/fail/recursive_struct_field|ownership/fail/copyable_field_requires_copyable"
 cases="$cases|package/check/(source_dependency_base/base|tail_cross_module_lib/tail_cross_module_lib)"
 cases="$cases|package/check/public_api_exported_alias_(lib/(internal|lib)|app/main)"
@@ -234,6 +236,37 @@ grep -Fq 'getelementptr { i64, i64, i64 }, ptr @g' "$work/field.ll"
 "$JIANGC" --emit-llvm -o "$work/field-nested.ll" test/rebuild/run/field_alias.jiang
 grep -Fq 'getelementptr { { i64, i64 } }, ptr %v' "$work/field-nested.ll"
 grep -Fq 'getelementptr { i64, i64 }, ptr %v' "$work/field-nested.ll"
+
+# 方法是记录符号下的函数。只请求一个方法时，其他方法体不参与检查。
+cat > "$work/method-demand.jiang" <<'EOF'
+struct Record {
+    Int broken(self) { missing }
+    Int caller(self) { self.broken() }
+}
+EOF
+"$JIANGC" --dump-signatures -o "$work/method.sig" "$work/method-demand.jiang"
+grep -Fq '@Record::@broken,' "$work/method.sig"
+"$JIANGC" --function Record.caller --check "$work/method-demand.jiang"
+if "$JIANGC" --function Record.broken --check "$work/method-demand.jiang" 2>"$work/broken.err"; then exit 1; fi
+grep -qx unresolved_value "$work/broken.err"
+module=test/rebuild/run/method_module.jiang
+"$JIANGC" --function dep.Gauge.read --check "$module"
+"$JIANGC" --function Meter.read --check "$module"
+if "$JIANGC" --function dep.Gauge.hidden --check "$module" 2>"$work/hidden.err"; then exit 1; fi
+grep -qx private_access "$work/hidden.err"
+methods=test/rebuild/run/method_update.jiang
+for stage in lang core llvm; do
+  "$JIANGC" --function Box.update "--dump-$stage" -o "$work/method.$stage" "$methods"
+done
+grep -Fq 'jiang.ownership.deref(' "$work/method.lang"
+grep -Fq 'jiang.ownership.exclusive<' "$work/method.lang"
+grep -Fq 'jiang.ownership.shared<' "$work/method.lang"
+test "$(grep -Fc 'jiang.ownership.borrow(' "$work/method.lang")" -eq 2
+test "$(grep -Fc 'core.mem.alias(' "$work/method.core")" -eq 3
+test "$(grep -Fc 'llvm.alias(' "$work/method.llvm")" -eq 3
+"$JIANGC" --emit-llvm -o "$work/method.ll" "$methods"
+grep -Eq '^define internal i64 @f[0-9]+\(ptr %v0, i64 %v1\)' "$work/method.ll"
+grep -Eq 'call void @f[0-9]+\(ptr %v[0-9]+, i64 %v1\)' "$work/method.ll"
 
 static=test/rebuild/run/static_init.jiang
 for stage in lang core llvm; do

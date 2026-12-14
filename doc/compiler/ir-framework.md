@@ -20,6 +20,7 @@ for stage in ast lang core llvm; do
 done
 "$c" --emit-llvm test/rebuild/run/scalars.jiang
 "$c" --function api.left.value --dump-core test/rebuild/run/module_calls.jiang
+"$c" --function Box.update --dump-lang test/rebuild/run/method_update.jiang
 "$c" --function bridge.read --dump-core test/rebuild/run/package_versions
 ```
 
@@ -65,8 +66,15 @@ done
   `core.aggregate.pack/extract`，再由 `llvm.pack/extract` 发射 `insertvalue`、`extractvalue`。
 - [嵌套记录](../../test/rebuild/run/record_values.jiang)可按值传参、返回和合流。
   [局部与全局存储](../../test/rebuild/run/record_storage.jiang)支持整值读写。全局记录需要显式初值。
-  检查 `Copyable` 字段约束及常量、全局和临时值的字段移出限制。局部部分移动、方法、
+  检查 `Copyable` 字段约束及常量、全局和临时值的字段移出限制。局部部分移动、
   自定义构造器和完整借用检查尚未接入。
+- [实例方法和类型函数](../../test/rebuild/run/method_type.jiang)在记录符号下登记，和普通函数共用签名、调用、
+  按需构图和编译期求值。类型别名保留原方法作用域。通配导入只展开模块成员。
+  可通过 `--function dep.Gauge.read` 单独请求[跨模块方法](../../test/rebuild/run/method_module.jiang)。
+- [接收者](../../test/rebuild/run/method_update.jiang)在显式实参之前求值一次。`self` 和 `Self& self` 使用共享借用，
+  `Self&! self` 要求可写位置。共享借用允许临时值。调用点用 `jiang.ownership.borrow` 借用已初始化的位置，
+  方法体用 `jiang.ownership.deref` 取得原位置，两者都降为 `core.mem.alias` 和 `llvm.alias`。
+  原生调用以指针传递接收者。尚未支持按值接收者、重载和跨实参的借用冲突分析。
 - [嵌套字段写入](../../test/rebuild/run/field_update.jiang)要求绑定和路径中每个字段都可写。
   有存储的字段使用 `jiang.place.field → core.mem.field → llvm.field`，最终发射 `getelementptr`。
   纯值字段仍使用 `extract`。两条路径由公共聚合方言验证相同的布局、字段索引及结果类型。
