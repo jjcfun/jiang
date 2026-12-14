@@ -75,6 +75,7 @@ struct PendingSignature: Copyable {
 enum BodyContract { absent, pending, ready }
 
 struct Declaration: Copyable {
+    Int? local_types = null;
     /// 保留原始需求，实例化时用具体实现重新绑定 Self 和关联类型。
     Int? requirement! = null;
     Int? extension = null;
@@ -216,6 +217,8 @@ public struct Frontend: Movable {
     modules.Graph&! graph;
     Int current! = 0;
     names.Names symbols!;
+    list.ArrayList<names.TypeAlias> type_aliases! = list.ArrayList<names.TypeAlias>();
+    Int? local_types! = null;
     list.ArrayList<names.Alias> selections!;
     @life(b)
     syntax.session.Session&! store;
@@ -308,10 +311,27 @@ public struct Frontend: Movable {
         return null;
     }
 
+    ir.Type? local_type(self, ast.AstId name) {
+        guard self.local_types is .some(head) else { return null; }
+        _ entry = self.type_aliases.get(head);
+        if (self.current != entry.owner) { return null; }
+        _ span = self.unit().get(entry.declaration).span;
+        _ at = self.unit().get(name).span;
+        if (at.start < span.start || at.end() > span.end()) { return null; }
+        Int? cursor! = head;
+        while cursor is .some(i) {
+            _ item = self.type_aliases.get(i);
+            if (string.equal(self.spelling(item.name), self.spelling(name))) { return item.t; }
+            cursor = item.previous;
+        }
+        return null;
+    }
+
     ir.Type? scalar_type(self, convert.Pipeline&! p, ast.AstId id) {
         if self.unit().get(id).data is .unit_type { return p.functions.unit_type; }
         guard self.unit().get(id).data is .named_type(t) else { return null; }
         if (t.args.length != 0) { return null; }
+        if self.local_type(t.path) is .some(bound) { return bound; }
         generics.Scope? current! = self.active;
         while current is .some(scope) {
             _ source = self.templates.get(scope.index);
@@ -321,7 +341,9 @@ public struct Frontend: Movable {
             }
             current = self.enclosing(scope);
         }
-        return p.scalar(self.spelling(t.path));
+        if p.scalar(self.spelling(t.path)) is .some(builtin) { return builtin; }
+        if self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, id) is .type_alias(tpe) { return tpe; }
+        return null;
     }
 
     /// 只记录声明类型中的形参。默认值或方法体单独读取形参不能代替成员签名使用。
@@ -1068,7 +1090,7 @@ public struct Frontend: Movable {
                 self.reject(id, "generic_constraint_not_satisfied", "field requires a storable type");
                 return null;
             }
-            if copyable && self.active != null && !self.copyable(p, t) {
+            if copyable && !self.copyable(p, t) {
                 self.reject(id, "copyable_field_requires_copyable", "field type must be Copyable");
                 return null;
             }
@@ -1926,7 +1948,8 @@ public struct Frontend: Movable {
         guard f.scope is .some(b) else { return false; }
         _ source = self.templates.get(a.index);
         _ target = self.templates.get(b.index);
-        return source.matches(p, target, call, f.call, self.bounds$.ref(), self.constant_tests.slice());
+        return source.matches(p, target, call, f.call, self.bounds$.ref(), self.constant_tests.slice(),
+            self.conditions.slice());
     }
 
     /// 同一方法可能同时满足多个需求，只有完整签名与声明的借用契约相同才可复用。
@@ -2291,19 +2314,41 @@ public struct Frontend: Movable {
         return ir.Parameter.attribute(c.value);
     }
 
+    Bool bind_local_type(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, ast.AliasAttributeData binding, Int? record
+    ) {
+        Bool duplicate! = self.local_type(binding.name) != null;
+        if self.active is .some(scope) {
+            _ symbol = self.templates.get(scope.index).symbol;
+            duplicate = duplicate || p.ctx.lookup(symbol, self.spelling(binding.name)) != null;
+        }
+        if (duplicate) { return self.reject(binding.name, "duplicate_def", "duplicate type name"); }
+        guard self.value_type(p, binding.value, record) is .some(t) else {
+            return self.type_error(p, binding.value, record);
+        }
+        _ entry = names.TypeAlias(owner = self.current, declaration = id, name = binding.name, t = t,
+            previous = self.local_types);
+        self.local_types = self.type_aliases.len();
+        self.type_aliases.add(entry);
+        return true;
+    }
+
     Bool equality_predicate(
         Self&! self, convert.Pipeline&! p, generics.Template source, ast.WhereEqualData clause, Bool equal,
         patterns.Tests&! types, list.ArrayList<sema.ConstantTest>&! constants
     ) {
-        guard p.ctx.lookup(source.symbol, self.spelling(clause.param)) is .some(param)
-            else { return self.unsupported(clause.param); }
-        guard source.constant(p.ctx$.ref(), param) is .some(a) else {
+        _ symbol = p.ctx.lookup(source.symbol, self.spelling(clause.param));
+        guard symbol is .some(param) && source.constant(p.ctx$.ref(), param) is .some(a) else {
+            ir.Type formal;
+            if self.local_type(clause.param) is .some(t) { formal = t; }
+            else if symbol is .some(key) {
+                _ d = p.ctx.dialect_of(source.declaration());
+                formal = sema.type_parameter(p.ctx$.mut_ref(), d, key);
+            } else { return self.reject(clause.param, "unresolved_type", "unknown constraint subject"); }
             guard self.value_type(p, clause.value, use = .pattern) is .some(expected) else {
                 if (!self.store.diagnostics.empty()) { return false; }
                 return self.unsupported(clause.value);
             }
-            _ d = p.ctx.dialect_of(source.declaration());
-            _ formal = sema.type_parameter(p.ctx$.mut_ref(), d, param);
             types.add(p.ctx$.mut_ref(), formal, expected, equal);
             return true;
         }
@@ -2346,7 +2391,7 @@ public struct Frontend: Movable {
     /// 先完成声明的形参符号表，再按源码顺序合并前置约束。只允许引用该声明自己的形参。
     Bool template_bounds(
         Self&! self, convert.Pipeline&! p, generics.Template source, ast.AstRange attributes,
-        patterns.Tests&! types, list.ArrayList<sema.ConstantTest>&! constants
+        patterns.Tests&! types, list.ArrayList<sema.ConstantTest>&! constants, Int?&! obligations
     ) {
         for Int i in 0..source.parameters.length {
             _ node = self.unit().child_at(source.parameters, i);
@@ -2364,6 +2409,10 @@ public struct Frontend: Movable {
         for Int i in 0..attributes.length {
             _ id = self.unit().child_at(attributes, i);
             _ data = self.unit().get(id).data;
+            if data is .alias_attribute(binding) {
+                if (!self.bind_local_type(p, source.id, binding, source.record)) { return false; }
+                continue;
+            }
             if data is .where_equal(clause)
                 && !self.equality_predicate(p, source, clause, true, types, constants) { return false; }
             if data is .where_not_equal(clause)
@@ -2372,20 +2421,32 @@ public struct Frontend: Movable {
             if data is .where_type_bound(c) { name = c.param; }
             else if data is .where_projection_equal(c) { name = c.param; }
             else { continue; }
-            guard p.ctx.lookup(source.symbol, self.spelling(name)) is .some(param) else {
+            ir.Type t;
+            if self.local_type(name) is .some(bound) { t = bound; }
+            else if p.ctx.lookup(source.symbol, self.spelling(name)) is .some(param) {
+                if (source.constant(p.ctx$.ref(), param) != null) {
+                    return self.reject(name, "unresolved_type", "a constant is not a type parameter");
+                }
+                t = sema.type_parameter(p.ctx$.mut_ref(), d, param);
+            } else {
                 if (source.record != null) { continue; }
                 return self.reject(name, "unresolved_type", "expected a type parameter of this declaration");
             }
-            if (source.constant(p.ctx$.ref(), param) != null) {
-                return self.reject(name, "unresolved_type", "a constant is not a type parameter");
-            }
-            _ t = sema.type_parameter(p.ctx$.mut_ref(), d, param);
-            constraints.Bounds required! = self.bounds.get(t.index)$.some()$.get();
+            _ owned = if sema.parameter_symbol(p.ctx$.ref(), t) is .some(key) {
+                sema.has_type(p.ctx.arguments(source.declaration())[1..], key)
+            } else { false };
+            constraints.Bounds required! = if owned { self.bounds.get(t.index)$.some()$.get() }
+                else { constraints.Bounds() };
             if data is .where_type_bound(c) && !self.type_bounds(p, c.bound, required$.mut_ref()) { return false; }
             if data is .where_projection_equal(c)
                 && !self.projection_bound(p, c, required$.mut_ref()) { return false; }
 
-            self.bounds.set(t.index, required);
+            if (owned) { self.bounds.set(t.index, required); continue; }
+            // 复合别名的约束只作用于整个类型，在调用点用完整的实参检查。
+            _ next = self.conditions.len();
+            self.conditions.add(generics.Condition(formal = t, actual = t, required = required,
+                previous = obligations$.get()));
+            obligations$.set(next);
         }
         return true;
     }
@@ -2404,9 +2465,16 @@ public struct Frontend: Movable {
         list.ArrayList<sema.ConstantTest> constants! = list.ArrayList<sema.ConstantTest>();
         _ outer = self.active;
         self.active = generics.Scope(index = index);
-        _ ok = self.template_bounds(p, source, self.attributes(source.id), types$.mut_ref(), constants$.mut_ref());
+        _ outer_types = self.local_types;
+        self.local_types = null;
+        Int? obligations! = null;
+        _ ok = self.template_bounds(p, source, self.attributes(source.id), types$.mut_ref(), constants$.mut_ref(),
+            obligations$.mut_ref());
+        if (ok) { self.templates.mut_ref_at(index).local_types = self.local_types; }
+        self.local_types = outer_types;
         self.active = outer;
         if (!ok) { return false; }
+        self.templates.mut_ref_at(index).obligations = obligations;
         self.templates.mut_ref_at(index).patterns = types;
         self.templates.mut_ref_at(index).test_start = self.constant_tests.len();
         self.templates.mut_ref_at(index).test_count = constants.len();
@@ -2659,6 +2727,7 @@ public struct Frontend: Movable {
                 if (f.generics != null) { continue; }
                 return self.reject(clause.param, "unresolved_type", "expected a type parameter of this declaration");
             }
+            if attr is .alias_attribute(_) { continue; }
             if (has_life || !(attr is .life_attribute(_) || attr is .lifetime_contract_attribute(_))) {
                 return self.unsupported(annotation);
             }
@@ -2746,12 +2815,12 @@ public struct Frontend: Movable {
                 self.selections.add(entry);
                 return true;
             }
-            if (!(value is .named_type(_) || value is .name_expr(_))) { return self.unsupported(target); }
-            if value is .named_type(t) && t.args.length != 0 {
+            _ bare = if value is .named_type(t) { t.args.length == 0 } else { value is .name_expr(_) };
+            if (bare) {
+                self.symbols.aliases.add(entry);
+            } else {
                 self.pending.add(PendingSignature(owner = self.current, id = id));
-                return true;
             }
-            self.symbols.aliases.add(entry);
             return true;
         }
         if data is .function_decl(f) && f.generics is .some(params) {
@@ -3081,7 +3150,29 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ast.AstId id, ast.FunctionData f,
         Bool exported, Bool requires_unsafe, Int? record
     ) {
+        _ outer = self.local_types;
+        self.local_types = null;
+        _ ok = self.build_function_signature(p, id, f, exported, requires_unsafe, record);
+        self.local_types = outer;
+        return ok;
+    }
+
+    Bool build_function_signature(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, ast.FunctionData f,
+        Bool exported, Bool requires_unsafe, Int? record
+    ) {
         if (!self.supported_effects(f.effects)) { return self.unsupported(id); }
+        _ attributes = self.attributes(id);
+        // 模板复用约束检查时的绑定。实例按实际形参重建，保留名义类型及常量实参的身份。
+        if f.generics != null && self.active is .some(scope) && scope.binding == null {
+            self.local_types = self.templates.get(scope.index).local_types;
+        } else {
+            for Int i in 0..attributes.length {
+                _ node = self.unit().child_at(attributes, i);
+                if self.unit().get(node).data is .alias_attribute(a)
+                    && !self.bind_local_type(p, id, a, record) { return false; }
+            }
+        }
         guard self.value_type(p, f.result_type, record) is .some(result) else {
             return self.type_error(p, f.result_type, record);
         }
@@ -3101,9 +3192,11 @@ public struct Frontend: Movable {
         for Int i in 0..attrs.length {
             _ node = self.unit().child_at(attrs, i);
             _ attr = self.unit().get(node).data;
+            if attr is .alias_attribute(_) { continue; }
             if attr is .where_type_bound(c) && record is .some(r) {
                 if f.generics != null && self.active is .some(scope)
-                    && p.ctx.lookup(self.templates.get(scope.index).symbol, self.spelling(c.param)) != null {
+                    && (self.local_type(c.param) != null
+                    || p.ctx.lookup(self.templates.get(scope.index).symbol, self.spelling(c.param)) != null) {
                     continue;
                 }
                 if (!self.owner_bound(p, r, c.param, c.bound, condition$.mut_ref())) { return false; }
@@ -3264,6 +3357,7 @@ public struct Frontend: Movable {
         }
         self.functions.add(Declaration(scope = function_scope, condition = condition, owner = self.current, name = name,
             params = params, block = block, subject = subject, annotation = annotation,
+            local_types = self.local_types,
             extension = if record == null { self.extending } else { null },
             deferred = (core || specialized) && subject == null && function_scope == null,
             record = record, constructor = constructor, required = required, receiver = has_receiver,
@@ -3287,6 +3381,9 @@ public struct Frontend: Movable {
         if locals.record is .some(index) && string.equal(self.spelling(first), "Self") {
             rest = ast.AstRange(rest.start + 1, rest.length - 1);
             target = .record(index);
+        } else if self.local_type(first) is .some(t) {
+            rest = ast.AstRange(rest.start + 1, rest.length - 1);
+            target = self.type_target(p, t);
         } else { target = self.symbols.prefix(p.ctx$.ref(), self.graph, self.current, rest$.mut_ref()); }
         if (rest.length == 0 || target is .hidden) { return target; }
         if target is .enumeration(index) {
@@ -3640,10 +3737,13 @@ public struct Frontend: Movable {
         }
         self.templates.mut_ref_at(index).checking = true;
         _ outer = self.active;
+        _ outer_types = self.local_types;
+        self.local_types = f.local_types;
         self.active = self.body_scope(f);
         ir.Body body! = self.function_body(p, f);
         FunctionScope locals! = FunctionScope(p.ctx.output(p.ctx.signature(f.call), 0));
         _ ok = self.build_checked(p, f, body$.mut_ref(), .check, locals$.mut_ref());
+        self.local_types = outer_types;
         self.active = outer;
         self.templates.mut_ref_at(index).checking = false;
         if (!ok) { return false; }
@@ -3797,8 +3897,11 @@ public struct Frontend: Movable {
 
     Bool check_body(Self&! self, convert.Pipeline&! p, Declaration f, ir.Body&! body, Output output) {
         _ outer = self.active;
+        _ outer_types = self.local_types;
+        self.local_types = f.local_types;
         self.active = self.body_scope(f);
         _ ok = self.check_scoped_body(p, f, body, output);
+        self.local_types = outer_types;
         self.active = outer;
         return ok;
     }
@@ -5370,6 +5473,7 @@ public struct Frontend: Movable {
                 if (f.constructor) { return self.records.ref_at(f.record$.some()).t; }
                 return p.ctx.output(p.ctx.signature(f.call), 0);
             }
+            if target is .type_alias(t) && p.numeric(t) { return t; }
             return p.scalar(name);
         }
         if data is .unary(unary) {
@@ -7494,6 +7598,7 @@ public struct Frontend: Movable {
         if target is .enumeration(_) { self.unsupported(id); return null; }
         if target is .record(index) { return self.construct(p, body, block, locals, id, index, call.args); }
         if target is .hidden { self.reject(call.callee, "private_access", "declaration is private"); return null; }
+        if target is .type_alias(t) && p.numeric(t) { return self.numeric_call(p, body, block, locals, id, call, t); }
         if target is .missing {
             if (string.equal(name, "assert")) { return self.assertion(p, body, block, locals, id, call); }
             if p.scalar(name) is .some(t) { return self.numeric_call(p, body, block, locals, id, call, t); }
@@ -8079,25 +8184,39 @@ public struct Frontend: Movable {
         return self.instance(p, self.location(id), index, binding);
     }
 
+    Bool check_bound(
+        Self&! self, convert.Pipeline&! p, sema.Instance binding, ir.Type t, constraints.Bounds required,
+        list.ArrayList<ir.Parameter>&! providers, ir.Location? loc
+    ) {
+        constraints.Bounds bounds! = required;
+        if (bounds.projections.attribute() != null) {
+            list.ArrayList<ir.Replacement> items! = list.ArrayList<ir.Replacement>();
+            binding.replacements(p.ctx$.mut_ref(), items$.mut_ref());
+            bounds.projections.substitute(p.ctx$.mut_ref(), items.slice());
+        }
+        if (self.satisfies(p, t, bounds, providers, loc)) { return true; }
+        if self.store.diagnostics.empty() && loc is .some(at) {
+            self.reject_at(at, "generic_constraint_not_satisfied", "type does not satisfy parameter bound");
+        }
+        return false;
+    }
+
     Bool check_binding(
         Self&! self, convert.Pipeline&! p, generics.Template source, sema.Instance binding, ir.Location? loc,
         list.ArrayList<ir.Parameter>&! providers
     ) {
+        Int? pending! = source.obligations;
         for Int i in 0..source.parameters.length {
             guard source.formal(p.ctx$.mut_ref(), i) is .some(formal) else { continue; }
-            _ t = binding.resolve(p.ctx$.ref(), formal);
-            constraints.Bounds bounds! = self.bounds.get(formal.index)$.some()$.get();
-            if (bounds.projections.attribute() != null) {
-                list.ArrayList<ir.Replacement> items! = list.ArrayList<ir.Replacement>();
-                binding.replacements(p.ctx$.mut_ref(), items$.mut_ref());
-                bounds.projections.substitute(p.ctx$.mut_ref(), items.slice());
-            }
-            if (!self.satisfies(p, t, bounds, providers, loc)) {
-                if self.store.diagnostics.empty() && loc is .some(at) {
-                    self.reject_at(at, "generic_constraint_not_satisfied", "type does not satisfy parameter bound");
-                }
-                return false;
-            }
+            _ actual = binding.resolve(p.ctx$.ref(), formal);
+            _ required = self.bounds.get(formal.index)$.some()$.get();
+            if (!self.check_bound(p, binding, actual, required, providers, loc)) { return false; }
+        }
+        while pending is .some(index) {
+            _ item = self.conditions.get(index);
+            _ actual = self.candidate_type(p, item.formal, binding);
+            if (!self.check_bound(p, binding, actual, item.required, providers, loc)) { return false; }
+            pending = item.previous;
         }
         if source.patterns.count(p.ctx$.ref()) != 0 && !(self.symbols.target(source.symbol) is .extension(_))
             && !self.check_patterns(p, source, binding) {
@@ -8402,7 +8521,7 @@ public struct Frontend: Movable {
         }
         for Int i in 0..source.patterns.count(p.ctx$.ref()) {
             _ test = source.patterns.get(p.ctx$.ref(), i);
-            _ t = binding.resolve(p.ctx$.ref(), test.formal);
+            _ t = self.candidate_type(p, test.formal, binding);
             if (self.match_type(p, capture$.mut_ref(), test.expected, t, true) != test.positive) { return false; }
         }
         return true;
@@ -8661,6 +8780,8 @@ public struct Frontend: Movable {
         self.require_rebuild();
         self.defaults.add(loc);
         _ outer = self.active;
+        _ outer_types = self.local_types;
+        self.local_types = f.local_types;
         self.active = self.body_scope(f);
         _ previous = self.current;
         self.current = f.owner;
@@ -8677,6 +8798,7 @@ public struct Frontend: Movable {
             self.reject(expr, "parameter_default_type_mismatch", "invalid parameter default type");
         }
         self.current = previous;
+        self.local_types = outer_types;
         self.active = outer;
         self.defaults.pop();
         if (!self.store.diagnostics.empty()) { return null; }
@@ -9822,23 +9944,44 @@ public struct Frontend: Movable {
     }
 
     /// 带实参的别名等待签名和常量就绪，再转发具体实例。实例的字段和成员仍属于原模块。
+    names.Target type_target(self, convert.Pipeline& p, ir.Type t) {
+        if self.record_index(p, t) is .some(index) { return .record(index); }
+        if aggregate.tag_of(p.ctx$.ref(), t) is .some(tag)
+            && self.symbols.target(tag.symbol) is .enumeration(index) { return .enumeration(index); }
+        return .type_alias(t);
+    }
+
     Bool bind_alias(Self&! self, convert.Pipeline&! p, names.Alias binding) {
         _ id = binding.path;
-        _ target = self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, id);
-        if target is .missing {
-            self.missing_name = true;
-            return self.reject(id, "unresolved_type", "unknown alias target");
+        if self.unit().get(id).data is .named_type(_) {
+            _ target = self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, id);
+            if target is .missing {
+                self.missing_name = true;
+                return self.reject(id, "unresolved_type", "unknown alias target");
+            }
+            if target is .hidden { return self.reject(id, "private_access", "alias target is private"); }
         }
-        if target is .hidden { return self.reject(id, "private_access", "alias target is private"); }
         guard self.value_type(p, id) is .some(t) else { return self.type_error(p, id); }
-        if self.record_index(p, t) is .some(index) {
-            return self.forward_alias(p, binding, .record(index));
+        _ resolved = self.type_target(p, t);
+        return self.forward_alias(p, binding, resolved);
+    }
+
+    /// 只在名称传播已经停止时沿同模块的别名链检查。缺失的外部声明仍按原路径诊断。
+    Bool alias_cycle(self, names.Alias pending) {
+        names.Alias current! = pending;
+        for Int n in 0..self.symbols.aliases.len() {
+            _ path = self.spelling(current.path);
+            names.Alias? next! = null;
+            for entry in self.symbols.aliases.slice() {
+                if (entry.owner != pending.owner || !string.equal(self.spelling(entry.name), path)) { continue; }
+                next = entry;
+                break;
+            }
+            guard next is .some(binding) else { return false; }
+            if (binding.name == pending.name) { return true; }
+            current = binding;
         }
-        if aggregate.tag_of(p.ctx$.ref(), t) is .some(tag)
-            && self.symbols.target(tag.symbol) is .enumeration(index) {
-            return self.forward_alias(p, binding, .enumeration(index));
-        }
-        return self.unsupported(id);
+        return true;
     }
 
     /// 只传播已解析的公开声明，直到名称表和可见性稳定。文件环无需递归展开。
@@ -9857,6 +10000,11 @@ public struct Frontend: Movable {
                 _ binding = self.symbols.aliases.get(i);
                 self.current = binding.owner;
                 _ target = self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, binding.path);
+                if target is .missing && self.unit().get(binding.path).data is .named_type(named)
+                    && p.scalar(self.spelling(named.path)) is .some(t) {
+                    if (!self.forward_alias(p, binding, .type_alias(t))) { return false; }
+                    continue;
+                }
                 if (target is .missing || target is .hidden) { pending = binding; continue; }
                 if (!self.forward_alias(p, binding, target)) { return false; }
             }
@@ -9866,7 +10014,10 @@ public struct Frontend: Movable {
             self.current = binding.owner;
             _ unresolved = self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, binding.path);
             if unresolved is .hidden { return self.reject(binding.path, "private_access", "alias target is private"); }
-            return self.reject(binding.path, "unresolved_value", "unresolved or cyclic alias");
+            if (self.alias_cycle(binding)) {
+                return self.reject(binding.path, "cyclic_alias_definition", "cyclic alias definition");
+            }
+            return self.reject(binding.path, "unresolved_value", "unresolved alias");
         }
         return true;
     }

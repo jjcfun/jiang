@@ -543,6 +543,10 @@ IR 框架提供会话内的方言登记与函数体构造。
 [具名构造器](../../test/rebuild/run/init_infer_module.jiang)在目标实例内查找，别名沿用原声明的成员可见性。
 查询阶段只读取类型信息，[实参表达式](../../test/rebuild/run/init_infer_labels.jiang)在调用处按源码顺序求值一次。
 
+[模块别名](../../test/rebuild/run/type_alias_module.jiang)转发已有声明或类型，允许前向引用。
+函数的 [`@alias`](../../test/rebuild/run/type_alias_chain.jiang) 在泛型参数声明后按顺序绑定。
+后续约束、签名、默认实参和函数体共享这些名字。每个实例使用实际类型，别名本身不进入实例键或公共 IR。
+
 内联类型约束和 `@where` 共用 [`jiang.sema` 的约束表示](../../src/compiler/dialect/jiang/sema/constraints.jiang)。
 `Movable` 为默认能力，`Copyable` 蕴含 `Movable`。`Mutable` 查询实参类型的顶层写入权限，
 局部变量是否可以重新赋值不影响结果。已知相反的能力在声明时报告。

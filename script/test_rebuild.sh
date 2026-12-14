@@ -73,6 +73,9 @@ cases="$cases|lifetime/fail/trait_method_lifetime_contract_mismatch"
 cases="$cases|generic/run/(conditional_owner_method_constraint|generic_aggregate_equality|optional_payload_equality)"
 cases="$cases|generic/run/(equatable_reference_operator|generic_equatable_operator_dispatch)"
 cases="$cases|generic/fail/(conditional_owner_method_constraint_unsatisfied|generic_aggregate_equality_missing_bound)"
+cases="$cases|type/fail/alias_type_cycle|generic/check/(alias_attribute_leaf|const_generic_constraint_syntax)"
+cases="$cases|generic/run/alias_attribute_(import|eval)"
+cases="$cases|generic/fail/alias_attribute_(import_no_leak|no_leak|order_unresolved)"
 cases="$cases|generic/run/const_generic_enum_value|generic/check/const_where_expected_member"
 cases="$cases|generic/fail/const_where_value_mismatch"
 cases="$cases|generic/run/const_generic_(array_identity|canonical_where|deinit_instance|mixed_arg_order)"
@@ -1299,6 +1302,12 @@ if grep -Eq '@unused|jiang.sema.param' "$work/specialized.core"; then exit 1; fi
 test "$(grep -c '^core.func.func(.*::@instance.*::@size' "$work/pattern.core")" -eq 2
 test "$(grep -c 'core.func.call(.*::@instance.*::@size' "$work/pattern.core")" -eq 3
 if grep -Eq '@unused|jiang.sema.(array|param|const_read|const_param)' "$work/pattern.core"; then exit 1; fi
+
+# 函数局部类型别名在语义阶段解析，显式和推导调用复用相同的实例。
+"$JIANGC" --dump-core -o "$work/alias.core" test/rebuild/run/type_alias_chain.jiang
+test "$(grep -c '^core.func.func(.*@echo::@instance' "$work/alias.core")" -eq 2
+test "$(grep -c 'core.func.call(.*@echo::@instance' "$work/alias.core")" -eq 3
+if grep -Eq 'jiang.sema[.]|@Input|@Output' "$work/alias.core"; then exit 1; fi
 
 # 部分标注、实例别名和具名构造器共用同一实例。推导不改写实参，也不向公共方言传递空位。
 "$JIANGC" --dump-core -o "$work/init.core" test/rebuild/run/init_infer_module.jiang
