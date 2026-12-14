@@ -137,7 +137,7 @@ cases="$cases|constant/fail/global_const_string_(past_borrow|pointer_bounds|sent
 cases="$cases|constant/fail/global_const_((element_erasure|scalar_view)_readonly|slice_view_bounds)"
 cases="$cases|function/run/indirect_struct_call_arg|ownership/run/trivial_drop_result"
 cases="$cases|runtime/run/(mutable_|sentinel_)?slice_name_ptr_intrinsic"
-cases="$cases|runtime/run/sentinel_(array_storage|slice_syntax|slice_cast_to_plain|type_size)"
+cases="$cases|runtime/run/sentinel_(array_storage|slice_syntax|slice_cast(_to_plain)?|type_size)"
 cases="$cases|runtime/run/optional_slice_conversion|function/fail/empty_array_call_slice_storage"
 cases="$cases|type/check/(borrowed_slice_value_type|builtin_slice_name|named_const_arg_builtin_types)"
 cases="$cases|type/check/(optional_call_argument_lift|ref_slice_value_equivalence)"
@@ -1104,6 +1104,18 @@ if grep -Fq 'llvm.take(' "$work/take.llvm"; then exit 1; fi
 grep -Fq 'call ptr @.jiang.buffer_alloc(' "$work/buffer.ll"
 grep -Fq 'call { i64, i1 } @llvm.umul.with.overflow.i64(' "$work/buffer.ll"
 grep -Fq 'call void @free(' "$work/buffer.ll"
+
+# 显式切片转换保留原地址和长度。常量物化时，中间区间的末端可以落在数组内部。
+cast_slice=test/rebuild/run/slice_cast_middle.jiang
+for stage in sema core llvm; do
+  "$JIANGC" --function marked "--dump-$stage" -o "$work/cast.$stage" "$cast_slice"
+done
+grep -Fq 'jiang.ownership.cast_slice(' "$work/cast.sema"
+grep -Fq 'core.mem.cast_slice(' "$work/cast.core"
+grep -Fq 'llvm.cast_slice(' "$work/cast.llvm"
+"$JIANGC" --emit-llvm -o "$work/cast.ll" "$cast_slice"
+grep -Fq 'ret { ptr, i64 } %v0' "$work/cast.ll"
+grep -Eq 'getelementptr \(i64, ptr @.jiang.g[0-9]+, i64 1\), i64 2' "$work/cast.ll"
 
 # 拥有者的清理在源方言按存活标记执行。后缀保留哨兵，任意区间不能伪造该保证。
 for stage in sema core llvm; do
