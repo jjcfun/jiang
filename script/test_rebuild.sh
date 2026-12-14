@@ -49,6 +49,12 @@ cases="$cases|aggregate/check/tuple_literal|aggregate/fail/single_element_tuple_
 cases="$cases|constant/fail/(global|local)_const_destructure"
 cases="$cases|type/fail/(single_element_tuple_type|void_type_requires_void_keyword)"
 cases="$cases|control_flow/check/patterns_and_loops"
+cases="$cases|control_flow/check/optional_(and_coalesce|while_payload)"
+cases="$cases|control_flow/run/(optional_while_struct_payload|compound_condition_pattern_binding)"
+cases="$cases|control_flow/fail/coalesce_(left_not_optional|type_mismatch)"
+cases="$cases|control_flow/fail/optional_(pattern_requires_optional|some_keyword_pattern_removed)"
+cases="$cases|control_flow/fail/optional_tuple_nested_payload_pattern"
+cases="$cases|type/fail/some_receiver_type_mismatch|syntax/check/some_identifier"
 cases="$cases|control_flow/fail/tuple_pattern_(arity_mismatch|in_is_expr)"
 cases="$cases|control_flow/fail/destructure_(binding_type_required|duplicate_binding)"
 cases="$cases|control_flow/fail/global_destructure_not_supported"
@@ -235,6 +241,21 @@ if "$JIANGC" -o "$work/bad-const" test/rebuild/fail/const_assert.jiang 2>"$work/
 grep -qx comptime_assertion_failed "$work/const.err"
 grep -Eq 'const_assert.jiang:5:[0-9]+' "$work/const.err"
 test ! -e "$work/bad-const"
+
+# 可选值在成功边提取载荷，备用表达式只编入空值路径。空记录仍保留独立存在位。
+optional=test/rebuild/run/optional_coalesce.jiang
+for stage in lang core llvm; do
+  "$JIANGC" --function choose "--dump-$stage" -o "$work/optional.$stage" "$optional"
+done
+grep -Fq 'jiang.lang.discriminant(' "$work/optional.lang"
+grep -Fq '!core.aggregate.sum<!core.arith.ui<1>, !core.aggregate.tuple,' "$work/optional.core"
+test "$(grep -c 'core.func.signature<@read,' "$work/optional.core")" -eq 1
+test "$(grep -c 'core.func.signature<@fallback,' "$work/optional.core")" -eq 1
+test "$(grep -c 'core.aggregate.payload(' "$work/optional.core")" -eq 1
+grep -Fq 'llvm.cond_br(' "$work/optional.llvm"
+"$JIANGC" --emit-llvm -o "$work/optional.ll" test/rebuild/run/optional_storage.jiang
+grep -Fq 'internal global { i1, [0 x i8] } { i1 1,' "$work/optional.ll"
+grep -Fq 'internal global { i1, [1 x i64] } { i1 0,' "$work/optional.ll"
 
 # 匿名元组按顺序保存元素类型，与记录复用构造、地址投影和 LLVM 按值传递。
 tuple=test/rebuild/run/tuple_storage.jiang

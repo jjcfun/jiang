@@ -134,7 +134,15 @@ done
   枚举判别值只提取一次。多个备选模式共享[分支入口](../../test/rebuild/run/switch_enum.jiang)。
   `switch` 与 `is` 支持枚举、布尔、整数及浮点字面量。穷尽检查按枚举成员身份去重。
   [提前退出](../../test/rebuild/run/switch_exit.jiang)的路径不向结果块传值。
-  标量未匹配且没有 `else` 时走显式陷阱。可选值模式尚未接入。
+  标量未匹配且没有 `else` 时走显式陷阱。
+- [可选值](../../test/rebuild/run/optional_storage.jiang)用一位无符号判别值和两个匿名元组构成
+  `core.aggregate.sum`。空值携带空元组，有值时元组中只有一个元素。每层 `T?` 保留自己的判别位。
+  Jiang 方言识别该结构，普通枚举仍用声明符号确定身份。目标类型决定自动装入的层数。
+  [可选模式](../../test/rebuild/run/optional_patterns.jiang)在匹配成功后展开一层元组载荷。
+- [空值合并](../../test/rebuild/run/optional_coalesce.jiang)只在空值路径执行备用表达式。
+  [可选链](../../test/rebuild/run/optional_chain.jiang)只在有值路径读取字段、元组元素或调用只读方法。
+  强制解包失败时执行陷阱，编译期报告 `comptime_inactive_payload`。
+  可选值目前支持标量和无载荷枚举的逐层相等比较。聚合相等、借用绑定、指针及引用载荷仍待接入。
 - [元组匹配](../../test/rebuild/run/tuple_pattern.jiang)与枚举载荷递归组合。元组本身只检查类型与元素数量，
   其中的字面量和枚举模式按顺序测试。[局部按值解构](../../test/rebuild/run/tuple_destructure.jiang)
   只计算一次右值，所有子模式检查完成后引入绑定。语法树区分空元组模式和通配符。

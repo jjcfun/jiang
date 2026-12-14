@@ -159,35 +159,40 @@ Float c = two + f;      // 错误：Int 变量不会隐式提升为 Float
 
 ### 可选类型 (Optional)
 
-Optional 只使用 `T?` 表示；compiler-owned constructor 名称不对外开放。
+使用 `T?` 表示可选值。赋给它一个 `T` 会自动装入，`null` 表示没有值。
+`.some` 和 `.none` 用于模式匹配。强制解包 `value$.some()` 遇到空值会触发陷阱。
 
-```c
-Int? a1 = 123;
-// a2为Int?类型
-_ a2 = a1;
+```jiang
+struct Point: Copyable { Int x; }
 
-Bar? b1 = {x: 1, y: 2};
-// b2为Int?类型
-_ b2 = b1?.x;
-
-// 可选类型还支持链式调用
-_ foo = x?.y?.z
-
-// 条件解包
-if a1 is .some(x) {
-  // 这里x不为null，类型为Int
-} else {
-	// 这里x为null
+Int read(Point? input) {
+    input?.x ?? 0
 }
 
-if a1 is .some(Int x!) {
-  // 这里 x binding 可重新赋值
-}
-
-if a1 is .some(ref Int x) {
-  // 这里x为借用绑定，不会移动payload
+Int main() {
+    Int? missing = null;
+    Int?? nested = missing;
+    assert(nested is .some(.none));
+    assert(read(null) == 0);
+    return read(Point(x = 42));
 }
 ```
+
+可选链 `?.` 在接收者为空时跳过字段读取或方法调用，包括实参求值。
+当字段或方法返回的值已是可选值时，结果保留原有的可选层数。
+
+```jiang
+Int score(Int? value) {
+    switch value {
+        .some(1), .some(2) => 42,
+        .some(n) => n,
+        .none => 0,
+    }
+}
+```
+
+`.some(n)` 覆盖所有尚未命中的有值输入。写成 `.some(Int n!)` 可以对局部绑定重新赋值。
+使用 `.some(ref Int n)` 表示借用载荷。
 
 #### Optional Coalesce
 
