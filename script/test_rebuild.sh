@@ -53,6 +53,17 @@ cases="$cases|runtime/run/sentinel_(array_storage|slice_syntax|slice_cast_to_pla
 cases="$cases|runtime/run/optional_slice_conversion|function/fail/empty_array_call_slice_storage"
 cases="$cases|type/check/(borrowed_slice_value_type|builtin_slice_name|named_const_arg_builtin_types)"
 cases="$cases|type/check/(optional_call_argument_lift|ref_slice_value_equivalence)"
+cases="$cases|constant/fail/global_const_array_(negative_allocation|out_of_bounds|uninitialized)"
+cases="$cases|constant/fail/global_const_(double_free|free_stack|freed_storage|string_free)"
+cases="$cases|constant/fail/global_const_element_erasure_(dead|free|type)"
+cases="$cases|constant/fail/global_const_element_pointer_(free|past_allocation|past_borrow|past_end|reinitialized)"
+cases="$cases|constant/fail/global_const_slice_(empty_freed|free_interior|freed|invalid_bounds|reinitialized)"
+cases="$cases|constant/fail/global_const_slice_null_(negative|offset|read|subslice|upper)"
+cases="$cases|constant/run/global_const_element_(erasure|pointer)"
+cases="$cases|runtime/run/(alloc_intrinsic|alloc_count_intrinsic|many_pointer_slice|raw_pointer_null_compare)"
+cases="$cases|runtime/run/allocation_(failure|negative_count|size_overflow)_traps"
+cases="$cases|type/fail/alloc_(array_removed|count_type_mismatch|many_removed|requires_unsafe_context)"
+cases="$cases|type/fail/many_pointer_open(_tail)?_slice"
 cases="$cases|type/fail/ptr_requires_unsafe_context"
 cases="$cases|type/fail/(mutable_raw_pointer_index_set|raw_pointer_index)_requires_unsafe"
 cases="$cases|type/fail/raw_pointer_(index_set_requires_mutable|mutable_binding_cannot_set)"
@@ -845,8 +856,9 @@ grep -Fq 'jiang.place.uninit(' "$work/ctor.lang"
 grep -Fq 'jiang.lang.init(' "$work/ctor.lang"
 grep -Fq 'jiang.ownership.move(' "$work/ctor.lang"
 grep -Fq 'core.func.call(' "$work/ctor.core"
-grep -Fq 'core.mem.load(' "$work/ctor.core"
+grep -Fq 'core.mem.take(' "$work/ctor.core"
 grep -Fq 'llvm.call(' "$work/ctor.llvm"
+grep -Fq 'llvm.load(' "$work/ctor.llvm"
 "$JIANGC" --emit-llvm -o "$work/ctor.ll" "$ctor"
 grep -Eq '^define internal void @f[0-9]+[(]ptr %v0, i64 %v1, i1 %v2[)]' "$work/ctor.ll"
 "$JIANGC" --function Item.init --dump-lang -o "$work/ctor-body" "$ctor"
@@ -974,6 +986,23 @@ grep -Fq '[6 x i8] [ i8 42, i8 0, i8 230, i8 177, i8 159, i8 0 ]' "$work/string.
 if grep -Eq '@malloc|@free|global_ctors' "$work/string.ll"; then exit 1; fi
 if "$JIANGC" --function main --check test/rebuild/fail/literal_ret.jiang 2>"$work/char.err"; then exit 1; fi
 grep -qx return_type_mismatch "$work/char.err"
+
+# 动态元素分配与拥有者分开验证。移动到公共方言后仍有独立语义，发射时才按读取处理。
+for stage in core llvm; do
+  "$JIANGC" "--dump-$stage" -o "$work/buffer.$stage" test/rebuild/run/buffer_across.jiang
+  "$JIANGC" "--dump-$stage" -o "$work/take.$stage" test/rebuild/run/buffer_fresh.jiang
+done
+for op in buffer_alloc buffer_free pointer_null pointer_equal pointer_range; do
+  grep -Fq "core.mem.$op(" "$work/buffer.core"
+  grep -Fq "llvm.$op(" "$work/buffer.llvm"
+done
+grep -Fq 'core.mem.take(' "$work/take.core"
+grep -Fq 'llvm.load(' "$work/take.llvm"
+if grep -Fq 'llvm.take(' "$work/take.llvm"; then exit 1; fi
+"$JIANGC" --emit-llvm -o "$work/buffer.ll" test/rebuild/run/buffer_across.jiang
+grep -Fq 'call ptr @jiang_buffer_alloc(' "$work/buffer.ll"
+grep -Fq 'call { i64, i1 } @llvm.umul.with.overflow.i64(' "$work/buffer.ll"
+grep -Fq 'call void @free(' "$work/buffer.ll"
 
 static=test/rebuild/run/static_init.jiang
 for stage in lang core llvm; do
