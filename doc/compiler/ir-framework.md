@@ -4,8 +4,13 @@
 
 [重建入口](../../src/compiler/rebuild.jiang) 复用词法、语法、源码位置和诊断存储。前端从 AST
 按模块收集声明，调用通过签名引用被调函数，函数体拥有各自的 SSA 值。操作按目标逐级转换，
-通过验证后由 LLVM 方言发射器生成 LLVM IR，再交给 Clang 链接。该入口不构造旧语义模型或 JIL，
-不支持的输入直接诊断。下文涉及 JIL 的实现记录描述对照编译器。
+通过验证后由 LLVM 方言发射器生成 LLVM IR，再交给 Clang 链接。用户函数体不经过旧语义分析、
+旧借用检查或 JIL。不支持的输入直接诊断。下文涉及 JIL 的实现记录描述对照编译器。
+
+[驱动](../../src/compiler/rebuild/driver.jiang)仍为[共享解析入口](../../src/compiler/syntax/syntax.jiang)
+创建 [CompilerStore](../../src/compiler/store.jiang)。构造时会创建旧类型检查、编译期求值及借用检查的存储，
+并将[内建类型](../../src/compiler/builtin.jiang)登记到旧语义模型。新入口直接使用其中的源码、符号和诊断。
+要解除这项依赖，需要收窄词法器、解析器和语言扩展接口对会话状态的要求。
 
 在仓库根目录用 0.6.1 stable 构建并验证独立入口。
 
@@ -100,6 +105,9 @@ done
   和所属存储。不可变绑定需要取址时，物化位置跟随原绑定。借用分析沿使用链检查来源是否已离开作用域。
   引用槽的版本活跃性检查是否越过作用域边界，避免[下一轮循环](../../test/rebuild/fail/capture_iteration.jiang)
   继续读取上一轮的局部借用。
+- [契约解析](../../src/compiler/rebuild/lifetimes.jiang)在声明上查找[元组位置名](../../test/rebuild/run/product_named.jiang)，
+  输出按公开位置绑定的来源。定长数组对外使用元素的生命周期形状，函数体内为各个下标分别跟踪写入。
+  [多维下标](../../test/rebuild/run/product_grid.jiang)只合并动态维度对应的候选来源。
 - [结构体借用契约](../../src/compiler/dialect/jiang/ownership/regions.jiang)将公开 region 解析为借用字段间的关系。
   直接调用根据签名逐位置传播来源，记录的打包、投影和整值移动沿用同一组字段编号。
   [嵌套记录](../../test/rebuild/run/region_nested.jiang)可以按名称重排公开位置。

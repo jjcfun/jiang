@@ -1,0 +1,350 @@
+#doc(module)
+    解析声明中的 @region 与 @life。把源码中的公开位置映射到物理借用叶子，方言只接收类型和签名上的边。
+#end
+
+alias ir = import "../ir";
+alias ownership = import "../dialect/jiang/ownership";
+alias aggregate = import "../dialect/core/aggregate";
+alias syntax = import "../syntax";
+alias ast = syntax.ast;
+alias modules = import "./modules.jiang";
+alias names = import "./names.jiang";
+alias records = import "./records.jiang";
+alias diagnostic = import "../diagnostic.jiang";
+alias list = import "../support/list.jiang";
+alias string = import "../support/string.jiang";
+
+/// 公开位置的连续区间。记录的单个 region 没有可继续投影的类型。
+struct Selection: Copyable {
+    Int start;
+    Int count = 1;
+    ir.Type? t = null;
+    ast.AstId? syntax = null;
+}
+
+/// 名称只属于本次声明的类型语法，不能进入可复用的 IR 类型身份。
+public ast.AstId? duplicate_name(ast.AstUnit& unit, ast.TupleTypeData tuple) {
+    for Int i in 0..tuple.contract_names.length {
+        _ id = unit.child_at(tuple.contract_names, i);
+        guard unit.get(id).data is .name(a) else { continue; }
+        for Int j in 0..i {
+            _ previous = unit.child_at(tuple.contract_names, j);
+            if unit.get(previous).data is .name(b) && a.symbol_id == b.symbol_id { return id; }
+        }
+    }
+    return null;
+}
+
+/// 一次声明解析只借用模块、已登记的名称、待填的记录和契约。没有函数体或下降管线的访问权。
+@region(a, b, c)
+public struct Resolver: Movable {
+    @life(a)
+    public modules.Graph& graph;
+    public Int current;
+    @life(b)
+    public diagnostic.DiagnosticStore&! diagnostics;
+    @life(c)
+    public names.Names& symbols;
+    @life(c)
+    public list.ArrayList<records.Record>&! records;
+    @life(c)
+    public ownership.regions.Contracts&! contracts;
+
+    @life(return: self.a)
+    ast.AstUnit& unit(self) { return self.graph.unit(self.current); }
+
+    @life(return: self.a)
+    UInt8[]& spelling(self, ast.AstId id) { return self.graph.spelling(self.current, id); }
+
+    Bool reject(Self&! self, ast.AstId id, UInt8[]& code, UInt8[]& message) {
+        _ range = diagnostic.SourceRange(self.unit().source_id, self.unit().get(id).span);
+        return modules.report(self.diagnostics, range, code, message);
+    }
+
+    Bool unsupported(Self&! self, ast.AstId id) {
+        return self.reject(id, "unsupported_syntax", "unsupported lifetime contract");
+    }
+
+    public Bool declare_regions(Self&! self, Int index, ast.AstRange items) {
+        self.records.mut_ref_at(index).regions = items;
+        _ record = self.records.ref_at(index);
+        for Int i in 0..items.length {
+            _ name = record.region_name(self.graph, i);
+            if (record.region(self.graph, self.spelling(name)) != i) {
+                return self.reject(name, "duplicate_region_name", "duplicate region");
+            }
+            _ id = self.unit().child_at(items, i);
+            guard self.unit().get(id).data is .region_binding(pair) else { continue; }
+            if (record.region(self.graph, self.spelling(pair.source)) == null) {
+                return self.reject(pair.source, "undeclared_region_name", "unknown region");
+            }
+            if (pair.default_source != null) { return self.unsupported(id); }
+        }
+        return true;
+    }
+
+    /// 数组对外共享元素的契约形状。函数体内仍然逐个下标保存借用来源。
+    Int positions(self, ir.Context& ctx, ir.Type t) {
+        if self.symbols.record_index(ctx, t) is .some(index) { return self.records.ref_at(index).positions(); }
+        if aggregate.ArrayType.decode(ctx, t) is .some(a) {
+            return if a.length == 0 { 0 } else { self.positions(ctx, a.element) };
+        }
+        if aggregate.tuple_size(ctx, t) is .some(n) {
+            Int count! = 0;
+            for Int i in 0..n { count += self.positions(ctx, aggregate.element(ctx, t, i)$.some()); }
+            return count;
+        }
+        return if ownership.loans.writable(ctx, t) == null { 0 } else { 1 };
+    }
+
+    Int position(self, ir.Context& ctx, ir.Type t, Int leaf) {
+        if self.symbols.record_index(ctx, t) is .some(index) { return self.records.ref_at(index).bindings.get(leaf); }
+        if aggregate.ArrayType.decode(ctx, t) is .some(a) {
+            _ stride = ownership.loans.width(ctx, a.element);
+            return self.position(ctx, a.element, leaf % stride);
+        }
+        guard aggregate.tuple_size(ctx, t) is .some(n) else { return 0; }
+        Int start! = 0;
+        Int base! = 0;
+        for Int i in 0..n {
+            _ item = aggregate.element(ctx, t, i)$.some();
+            _ end = start + ownership.loans.width(ctx, item);
+            if (leaf < end) { return base + self.position(ctx, item, leaf - start); }
+            start = end;
+            base += self.positions(ctx, item);
+        }
+        return base;
+    }
+
+    Selection? select(self, ir.Context& ctx, Selection parent, ast.AstId name) {
+        guard parent.t is .some(t) else { return null; }
+        _ text = self.spelling(name);
+        if self.symbols.record_index(ctx, t) is .some(index) {
+            guard self.records.ref_at(index).region(self.graph, text) is .some(n) else { return null; }
+            return Selection(start = parent.start + n);
+        }
+        guard parent.syntax is .some(id) && self.unit().get(id).data is .tuple_type(tuple)
+            && aggregate.tuple_size(ctx, t) == tuple.items.length else { return null; }
+        Int start! = parent.start;
+        for Int i in 0..tuple.contract_names.length {
+            _ key = self.unit().child_at(tuple.contract_names, i);
+            _ item = aggregate.element(ctx, t, i)$.some();
+            _ count = self.positions(ctx, item);
+            if self.unit().get(key).data is .name(_) && string.equal(self.spelling(key), text) {
+                _ child = self.unit().child_at(tuple.items, i);
+                return Selection(start = start, count = count, t = item, syntax = child);
+            }
+            start += count;
+        }
+        return null;
+    }
+
+    Bool check_names(Self&! self, ir.Context& ctx, ir.Type t, ast.AstId id) {
+        guard self.unit().get(id).data is .tuple_type(tuple) else { return true; }
+        for Int i in 0..tuple.items.length {
+            if tuple.contract_names.length > 0
+                && self.unit().get(self.unit().child_at(tuple.contract_names, i)).data is .name(_) { continue; }
+            if (self.positions(ctx, aggregate.element(ctx, t, i)$.some()) == 0) { continue; }
+            _ item = self.unit().child_at(tuple.items, i);
+            return self.reject(item, "unnamed_tuple_lifetime_position", "borrowed tuple element needs a name");
+        }
+        return true;
+    }
+
+    Bool mentions_self(self, ast.AstId id) {
+        _ data = self.unit().get(id).data;
+        if data is .lifetime_name(n) { return n.kind == .self_lifetime; }
+        if data is .lifetime_expression_meet(pair) {
+            return self.mentions_self(pair.left) || self.mentions_self(pair.right);
+        }
+        return false;
+    }
+
+    Bool bind_source(
+        Self&! self, Int index, ast.AstId id, Selection target, list.ArrayList<Int?>&! binding
+    ) {
+        _ node = self.unit().get(id).data;
+        if node is .lifetime_expression_product(product) && product.items.length == target.count {
+            for Int i in 0..product.items.length {
+                _ child = self.unit().child_at(product.items, i);
+                if (!self.bind_source(index, child, Selection(start = target.start + i), binding)) { return false; }
+            }
+            return true;
+        }
+        guard target.count == 1 && target.start < binding.len() && node is .lifetime_name(_) else {
+            return self.reject(id, "field_life_shape_mismatch", "region count does not match field");
+        }
+        if (binding.get(target.start) != null) {
+            return self.reject(id, "duplicate_field_life_target", "duplicate region mapping");
+        }
+        guard self.records.ref_at(index).region(self.graph, self.spelling(id)) is .some(source) else {
+            return self.reject(id, "undeclared_field_life_source", "unknown source region");
+        }
+        binding.set(target.start, source);
+        return true;
+    }
+
+    /// 字段的具名目标在字段类型的声明模块中查找，来源在外层记录中查找。
+    public Bool bind_field(
+        Self&! self, ir.Context& ctx, Int index, ast.AstId name, ir.Type t, ast.AstId type_ref,
+        ast.AstId? attribute
+    ) {
+        _ count = self.positions(ctx, t);
+        _ leaves = ownership.loans.width(ctx, t);
+        _ explicit = self.records.ref_at(index).regions.length != 0;
+        guard attribute is .some(id) else {
+            if (count > 0 && explicit) {
+                return self.reject(name, "missing_field_life_binding", "borrowed field requires @life");
+            }
+            _ start = self.records.ref_at(index).bindings.len();
+            for Int i in 0..leaves { self.records.mut_ref_at(index).bind_leaf(start + i); }
+            return true;
+        }
+        if (!explicit) { return self.reject(id, "field_life_requires_region", "field requires @region"); }
+        if (count == 0) { return self.reject(id, "empty_field_life_binding", "field carries no borrow"); }
+        guard self.unit().get(id).data is .life_attribute(attr) else { return self.unsupported(id); }
+        list.ArrayList<Int?> binding! = list.ArrayList<Int?>(count);
+        for Int i in 0..count { binding.add(null); }
+        Bool? named! = null;
+        for Int i in 0..attr.clauses.length {
+            _ item = self.unit().child_at(attr.clauses, i);
+            guard self.unit().get(item).data is .life_clause(c) else { return self.unsupported(item); }
+            if (self.mentions_self(c.source)) {
+                return self.reject(c.source, "field_life_self_not_allowed", "field cannot borrow self");
+            }
+            if (named != null && named != (c.target != null)) {
+                return self.reject(item, "mixed_field_life_binding", "use positional or named bindings");
+            }
+            if (named == null && c.target != null && !self.check_names(ctx, t, type_ref)) { return false; }
+            named = c.target != null;
+            Selection target! = Selection(start = i);
+            if c.target is .some(key) {
+                _ field = Selection(start = 0, count = count, t = t, syntax = type_ref);
+                guard self.select(ctx, field, key) is .some(part) else {
+                    return self.reject(key, "unknown_field_life_target", "unknown field region");
+                }
+                if (part.count == 0) {
+                    return self.reject(key, "empty_field_life_target", "target carries no borrow");
+                }
+                target = part;
+            }
+            if (!self.bind_source(index, c.source, target, binding$.mut_ref())) { return false; }
+        }
+        for value in binding.slice() {
+            if (value != null) { continue; }
+            if (named == true) { return self.reject(id, "incomplete_field_life_binding", "missing region"); }
+            return self.reject(id, "field_life_shape_mismatch", "region count does not match field");
+        }
+        for Int i in 0..leaves {
+            _ source = binding.get(self.position(ctx, t, i))$.some();
+            self.records.mut_ref_at(index).bind_leaf(source);
+        }
+        return true;
+    }
+
+    Void connect_source(
+        Self&! self, ir.Context& ctx, ir.Attribute signature, Int param, ir.Type input, ir.Type result,
+        Selection selected, Selection target
+    ) {
+        _ inputs = ownership.loans.width(ctx, input);
+        _ outputs = ownership.loans.width(ctx, result);
+        for Int i in 0..outputs {
+            _ out = self.position(ctx, result, i);
+            if (out < target.start || out >= target.start + target.count) { continue; }
+            _ expected = selected.start + out - target.start;
+            for Int j in 0..inputs {
+                if (self.position(ctx, input, j) != expected) { continue; }
+                _ edge = ownership.regions.Source(signature = signature, parameter = param, input = j, output = i);
+                self.contracts.connect(input, edge);
+            }
+        }
+    }
+
+    /// 在声明的参数上逐层解析名称。方言类型相同的两个参数可以给同一位置起不同的名字。
+    Selection? project(
+        Self&! self, ir.Context& ctx, ir.Type input, ast.AstId type_ref, ast.AstRange path
+    ) {
+        Selection selected! = Selection(start = 0, count = self.positions(ctx, input), t = input, syntax = type_ref);
+        for Int i in 0..path.length {
+            _ key = self.unit().child_at(path, i);
+            guard self.unit().get(key).data is .lifetime_projection(projection) && projection.kind == .field
+                && self.select(ctx, selected, key) is .some(part) && part.count != 0 else {
+                self.reject(key, "invalid_lifetime_name", "unknown public region");
+                return null;
+            }
+            selected = part;
+        }
+        return selected;
+    }
+
+    Bool life_source(
+        Self&! self, ir.Context& ctx, ast.AstId id, ast.AstRange params, ir.Type[]& inputs,
+        ir.Attribute signature, ir.Type result, Selection target
+    ) {
+        _ node = self.unit().get(id).data;
+        if node is .lifetime_expression_meet(pair) {
+            return self.life_source(ctx, pair.left, params, inputs, signature, result, target)
+                && self.life_source(ctx, pair.right, params, inputs, signature, result, target);
+        }
+        if node is .lifetime_expression_product(product) {
+            if (target.count != product.items.length) {
+                return self.reject(id, "incompatible_lifetime_shapes", "return region count does not match");
+            }
+            for Int i in 0..product.items.length {
+                _ child = self.unit().child_at(product.items, i);
+                _ part = Selection(start = target.start + i);
+                if (!self.life_source(ctx, child, params, inputs, signature, result, part)) { return false; }
+            }
+            return true;
+        }
+        guard node is .lifetime_name(n) && n.kind != .return_lifetime
+            else { return self.reject(id, "invalid_lifetime_name", "expected a parameter or region"); }
+        for Int i in 0..params.length {
+            _ param = self.unit().child_at(params, i);
+            guard self.unit().get(param).data is .param(data) else { return self.unsupported(param); }
+            if n.symbol_id is .some(symbol) {
+                guard self.unit().get(data.name).data is .name(label) && label.symbol_id == symbol else { continue; }
+            } else if (!string.equal(self.spelling(data.name), self.spelling(id))) { continue; }
+            _ input = inputs[i];
+            guard self.project(ctx, input, data.type_ref, n.projections) is .some(selected) else { return false; }
+            if (target.count != selected.count) {
+                return self.reject(id, "incompatible_lifetime_shapes", "parameter and return regions differ");
+            }
+            self.connect_source(ctx, signature, i, input, result, selected, target);
+            return true;
+        }
+        return self.reject(id, "invalid_lifetime_name", "unknown borrowed parameter");
+    }
+
+    public Bool loan_contract(
+        Self&! self, ir.Context& ctx, ast.AstId name, ast.AstRange params, ir.Type[]& inputs,
+        ir.Attribute signature, ir.Type result, ast.AstId? annotation
+    ) {
+        if annotation is .some(id) {
+            _ node = self.unit().get(id).data;
+            if node is .lifetime_contract_attribute(_) { return true; }
+            guard node is .life_attribute(attr) && attr.clauses.length == 1 else { return self.unsupported(id); }
+            _ clause = self.unit().child_at(attr.clauses, 0);
+            guard self.unit().get(clause).data is .life_clause(c) && c.target is .some(target)
+                && self.unit().get(target).data is .lifetime_name(n) && n.kind == .return_lifetime
+                && n.projections.length == 0 else { return self.unsupported(clause); }
+            _ all = Selection(start = 0, count = self.positions(ctx, result));
+            return self.life_source(ctx, c.source, params, inputs, signature, result, all);
+        }
+        Int? root! = null;
+        for Int i in 0..inputs.length {
+            if (self.positions(ctx, inputs[i]) == 0) { continue; }
+            if (root != null) { root = null; break; }
+            root = i;
+            if i == 0 && ownership.loans.loan_kind(ctx, inputs[i]) != null
+                && self.unit().get(self.unit().child_at(params, i)).data is .param(data)
+                && string.equal(self.spelling(data.name), "self") { break; }
+        }
+        if root is .some(i) && self.positions(ctx, inputs[i]) == self.positions(ctx, result) {
+            _ all = Selection(start = 0, count = self.positions(ctx, result));
+            self.connect_source(ctx, signature, i, inputs[i], result, all, all);
+            return true;
+        }
+        return self.reject(name, "implicit_lifetime_contract_requires_attribute", "specify return sources with @life");
+    }
+}

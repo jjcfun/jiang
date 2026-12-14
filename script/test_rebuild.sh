@@ -67,6 +67,14 @@ cases="$cases|lifetime/check/(nominal_region_preserves_slice_shape|nominal_witho
 cases="$cases|lifetime/check/(nominal_without_region_structural_reference|projected_product_value_flow)"
 cases="$cases|lifetime/check/(public_region_function_contract|region_field_bindings|region_outlives_flow)"
 cases="$cases|lifetime/check/region_target_declared_once"
+cases="$cases|lifetime/check/(fixed_array_constant_index_lifetime|imported_tuple_field_region_binding)"
+cases="$cases|lifetime/check/tuple_(field_region_bindings|named_lifetime_contract)|lifetime/run/tuple_lifetime_positions"
+cases="$cases|lifetime/fail/(canonical_tuple_positional_lifetime_path|duplicate_tuple_(field_life_target|lifetime_name))"
+cases="$cases|lifetime/fail/(empty_tuple_field_life_target|field_life_meet_shape_mismatch)"
+cases="$cases|lifetime/fail/fixed_array_runtime_index_lifetime"
+cases="$cases|lifetime/fail/((incomplete|mixed)_tuple_field_life_binding|invalid_tuple_lifetime_path)"
+cases="$cases|lifetime/fail/tuple_field_region_(dead_component|shape_mismatch|unknown_target|unnamed_position)"
+cases="$cases|lifetime/fail/tuple_(product_lifetime_local_escape|unknown_lifetime_name|unnamed_lifetime_position)"
 cases="$cases|lifetime/fail/aggregate_field_write_second_param_requires_life"
 cases="$cases|lifetime/fail/(aggregate_helper_call_preserves_life|aggregate_second_param_requires_life)"
 cases="$cases|lifetime/fail/(aggregate_unrelated_field_write_preserves_life|copy_struct_with_dead_field_borrow)"
@@ -404,6 +412,17 @@ cat "$work/loans.part" > "$work/conflict.jiang"
 echo 'x = 1; return r128$.get(); }' >> "$work/conflict.jiang"
 if "$JIANGC" --check "$work/conflict.jiang" 2>"$work/conflict.err"; then exit 1; fi
 grep -qx mutable_borrow_conflict "$work/conflict.err"
+
+# 动态行和固定列在各级 IR 中保留不同的投影，借用检查不引入运行时标签。
+for stage in lang core llvm; do
+  "$JIANGC" --function exercise "--dump-$stage" -o "$work/grid.$stage" test/rebuild/run/product_grid.jiang
+done
+grep -Fq 'jiang.place.index(' "$work/grid.lang"
+grep -Fq 'jiang.place.field(' "$work/grid.lang"
+grep -Fq 'core.mem.index(' "$work/grid.core"
+grep -Fq 'core.mem.field(' "$work/grid.core"
+grep -Fq 'llvm.index(' "$work/grid.llvm"
+grep -Fq 'llvm.field(' "$work/grid.llvm"
 
 # 两个借用字段只降低为原记录中的两个值，生命周期检查无需运行时元数据。
 region=test/rebuild/run/region_nested.jiang
