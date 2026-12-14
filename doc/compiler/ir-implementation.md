@@ -324,12 +324,15 @@ done
   [独立接收者](../../test/lang/constant/fail/global_const_trait_wrong_receiver.jiang)的类型标识，再恢复具体借用。
   `jiang.ownership.retype` 保留读写权限和[内部借用来源](../../test/rebuild/fail/dynamic_view_nested.jiang)，
   经 `core.mem.retype` 下降。编译期和运行时都通过 `call_indirect` 调用目标。
-  当前支持显式借用接收者和固定签名，方法重载按名称与参数个数区分。借用返回、方法泛型和拥有型对象待接入。
+  当前支持显式借用接收者和固定签名，方法重载按名称与参数个数区分。方法泛型和拥有型对象待接入。
+- [方法指针](../../test/rebuild/run/dynamic_return_method.jiang)用 `#core.func.contract` 携带 `#jiang.sema.life`。
+  `jiang.ownership` 按形参和借用位置追踪返回来源、验证参数间的寿命约束。接收者内部来源合并到擦除借用，
+  其余形参保留[字段精度](../../test/rebuild/run/dynamic_return_field.jiang)。契约参与类型匹配，不占 ABI 参数。
 - [同步 `RawFn`](../../test/rebuild/run/raw_fn_eval.jiang) 用 `!core.func.pointer` 表示结果、有序形参和调用效果。
   `jiang.sema.address` 按目标签名选择函数，`call_indirect` 将函数值作为首个操作数。
   两者沿用 `core.func` 与 LLVM 的转换路径。编译期按签名找到同一份函数体，函数地址不能随常量离开求值区域。
   [独占实参](../../test/rebuild/fail/raw_fn_overlap.jiang)和直接调用共用冲突检查。
-  当前仅支持空借用契约，带返回来源、参数间寿命要求或借用字段写回的函数不能隐式转为这种指针。
+  显式书写的普通 `RawFn` 只表示空借用契约。带返回来源、参数间寿命要求或借用字段写回的函数不能隐式转为这种指针。
 - [不安全回调](../../test/rebuild/run/fn_effect_eval.jiang)的签名和指针类型都带有 `#core.func.unsafe`。
   效果参与重载选择和取址验证，不占用 ABI 参数。直接和间接调用都检查当前上下文，
   [匿名函数](../../test/rebuild/fail/fn_effect_scope.jiang)的调用效果由预期类型决定。

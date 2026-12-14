@@ -57,6 +57,8 @@ cases="$cases|generic/fail/trait_companion_(bound_not_satisfied|receiver_not_tra
 cases="$cases|generic/fail/trait_(object_move_receiver_not_supported|vtable_type_private)"
 cases="$cases|constant/run/global_const_trait_(function|generic|mutable|object)"
 cases="$cases|constant/fail/global_const_trait_(external|function_escape|wrong_receiver)"
+cases="$cases|lifetime/check/trait_object_field_path_contract"
+cases="$cases|lifetime/fail/trait_object_(method_return_local_escape|field_path_contract_dead_field)"
 cases="$cases|generic/check/builtin_hashable_where_bound|generic/run/generic_trait_default_dispatch"
 cases="$cases|generic/check/(generic_extend_owner_params|extension_method_result_constraint|extension_where_visibility)"
 cases="$cases|generic/fail/extension_(where_visibility_mismatch|non_movable_bound_transfer)"
@@ -1359,6 +1361,17 @@ test "$(grep -Fc 'internal constant { i64, ptr, ptr }' "$work/view.ll")" -eq 2
 grep -Eq 'call i64 %v[0-9]+[(]\{ ptr, i64 \}' "$work/view.ll"
 "$JIANGC" --emit-llvm -o "$work/reuse.ll" test/rebuild/run/dynamic_view_reuse.jiang
 test "$(grep -Fc 'internal constant { i64, ptr }' "$work/reuse.ll")" -eq 1
+
+# 返回来源从第二个显式实参取得。各层保留契约，发射时仍只传接收者与两个引用。
+src_return=test/rebuild/run/dynamic_return_method.jiang
+flow='#core.func.contract<#jiang.sema.life<#jiang.sema.flow<#jiang.sema.param<2, 0>, #jiang.sema.result<0>>>'
+for stage in sema core llvm; do
+    "$JIANGC" --function run --dump-"$stage" -o "$work/returns.$stage" "$src_return"
+    grep -Fq "$flow" "$work/returns.$stage"
+    grep -Fq '.call_indirect(' "$work/returns.$stage"
+done
+"$JIANGC" --emit-llvm -o "$work/returns.ll" "$src_return"
+grep -Eq 'call ptr %v[0-9]+[(]\{ ptr, i64 \} %v[0-9]+, ptr %v[0-9]+, ptr %v[0-9]+[)]' "$work/returns.ll"
 
 # 编译期选择的回调只留下整数。运行时选择在三个方言中均保持 SSA 间接调用。
 src_fn=test/rebuild/run/raw_fn_eval.jiang

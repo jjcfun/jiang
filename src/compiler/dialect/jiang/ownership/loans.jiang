@@ -3,6 +3,7 @@
 #end
 
 import ir;
+import func;
 import mem;
 import place;
 import sema;
@@ -190,6 +191,10 @@ public struct Scope: Movable {
     }
 }
 
+ir.Attribute function_key(ir.Context& ctx, ir.Attribute signature) {
+    return if func.contract(ctx, signature) is .some(key) { key } else { signature };
+}
+
 public struct Ops: Copyable {
     public mem.SliceOps views;
     public ir.Dialect places;
@@ -214,6 +219,16 @@ public struct Ops: Copyable {
     Bool invokes(self, ir.OperationName name) {
         return name == self.call || name == self.call_indirect || name == self.effects.construct;
     }
+
+    /// 间接调用的首个操作数是函数指针，来源和约束仍按逻辑形参编号。
+    ir.Attribute? call_key(self, ir.Context& ctx, ir.Body& body, ir.Operation op, ir.OperationName name) {
+        if (name == self.call_indirect) { return func.contract(ctx, body.type_of(body.input(op, 0))); }
+        if (name == self.call) { return function_key(ctx, body.attrs(op)[0]); }
+        if (name == self.effects.construct) { return body.attrs(op)[0]; }
+        return null;
+    }
+
+    Int argument_offset(self, ir.OperationName name) { return if name == self.call_indirect { 1 } else { 0 }; }
 
     Bool pointee(self, ir.OperationName name) {
         return name == self.effects.pointee || name == self.effects.cleanup_pointee;
@@ -785,8 +800,13 @@ struct Graph: Movable {
         // 类型擦除后只剩一个可见借用位置，接收者内部的全部来源也必须随它存活。
         if (name == ops.retype) {
             _ input = body.input(op, 0);
+            _ result = body.result(op);
             for Int i in 1..width(ctx, body.type_of(input)) {
-                self.connect(Part(value = body.result(op)), Part(value = input, leaf = i));
+                self.connect(Part(value = result), Part(value = input, leaf = i));
+            }
+            // 适配函数恢复具体接收者时，内部来源都依赖同一个擦除位置。
+            for Int i in 1..width(ctx, body.type_of(result)) {
+                self.connect(Part(value = result, leaf = i), Part(value = input));
             }
         }
         if (ops.projects_slice(name) || name == ops.transfer) {
@@ -813,11 +833,15 @@ struct Graph: Movable {
                 self.loads.add(liveness.Read(reader = op, slot = Part(value = slot, leaf = i), leaf = i));
             }
         }
-        if (name == effects.construct || name == ops.call && ctx.signature(body.name(op)).outputs == 1) {
-            if self.writebacks(ctx, body, ops, op, contracts) is .some(issue) { return issue; }
+        if ops.call_key(ctx, body, op, name) is .some(key)
+            && (name == effects.construct || ctx.signature(body.name(op)).outputs == 1) {
+            if name != ops.call_indirect && self.writebacks(ctx, body, ops, op, contracts) is .some(issue) {
+                return issue;
+            }
+            _ shift = ops.argument_offset(name);
             for edge in contracts.sources.slice() {
-                if (edge.target != null || edge.signature != body.attrs(op)[0]) { continue; }
-                _ source = Part(value = body.input(op, edge.parameter), leaf = edge.input);
+                if (edge.target != null || edge.signature != key) { continue; }
+                _ source = Part(value = body.input(op, edge.parameter + shift), leaf = edge.input);
                 if (name == effects.construct) {
                     _ slot = Part(value = body.input(op, 0), leaf = edge.output);
                     self.saved.add(liveness.Write(writer = op, slot = slot, source = source));
@@ -970,7 +994,8 @@ struct Graph: Movable {
             guard b is .argument(_, j) else { return false; }
             _ left = regions.Slot(parameter = i, leaf = target.leaf);
             _ right = regions.Slot(parameter = j, leaf = source.leaf);
-            return contracts.covers(body.attrs(body.root())[0], left, right);
+            _ key = function_key(ctx, body.attrs(body.root())[0]);
+            return contracts.covers(key, left, right);
         }
         if b is .argument(_, _) { return true; }
         guard owners[source.value.index] is .some(s) else { return true; }
@@ -983,8 +1008,9 @@ struct Graph: Movable {
         self, ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts& contracts,
         Scope[]& scopes, Int?[]& owners, ir.Operation op, regions.Bound bound
     ) {
-        _ target = Part(value = body.input(op, bound.target.parameter), leaf = bound.target.leaf);
-        _ source = Part(value = body.input(op, bound.source.parameter), leaf = bound.source.leaf);
+        _ shift = ops.argument_offset(ctx.prototype(body.name(op)));
+        _ target = Part(value = body.input(op, bound.target.parameter + shift), leaf = bound.target.leaf);
+        _ source = Part(value = body.input(op, bound.source.parameter + shift), leaf = bound.source.leaf);
         if (target == source) { return true; }
         list.ArrayList<Part> left! = list.ArrayList<Part>();
         list.ArrayList<Part> right! = list.ArrayList<Part>();
@@ -1004,9 +1030,11 @@ struct Graph: Movable {
         if (contracts.bounds.empty()) { return null; }
         for Int i in 1..body.operation_count() {
             _ op = body.operation(i);
-            if (ctx.prototype(body.name(op)) != ops.call) { continue; }
+            _ name = ctx.prototype(body.name(op));
+            guard (name == ops.call || name == ops.call_indirect)
+                && ops.call_key(ctx, body, op, name) is .some(key) else { continue; }
             for bound in contracts.bounds.slice() {
-                if (bound.signature != body.attrs(op)[0]) { continue; }
+                if (bound.signature != key) { continue; }
                 if (!self.satisfies(ctx, body, ops, contracts, scopes, owners, op, bound)) {
                     return Issue(location = body.location(op), problem = .constraint);
                 }
@@ -1024,7 +1052,8 @@ struct Graph: Movable {
                 if (b != body.block(0)) { continue; }
                 if (part.value == self.destination) { return Problem.escape; }
                 if (inferred) { continue; }
-                if (!contracts.allows(body.attrs(body.root())[0], i, part.leaf, output)) {
+                _ key = function_key(ctx, body.attrs(body.root())[0]);
+                if (!contracts.allows(key, i, part.leaf, output)) {
                     return Problem.forbidden;
                 }
                 continue;
@@ -1034,7 +1063,7 @@ struct Graph: Movable {
             if (kind == ops.slots.parameter) { return if inferred { Problem.escape } else { Problem.forbidden }; }
             // 裸指针切片的存储期由 unsafe 调用方保证，没有可追溯的受管借用来源。
             if (kind == ops.pointer_range) { continue; }
-            // 空契约的间接调用不能从实参返回借用，调用结果本身也没有局部存储。
+            // 间接调用本身没有局部存储，指针契约指定的来源已连接到返回路径。
             if (kind == ops.call_indirect) { continue; }
             if (ops.borrows(kind) || ops.moves(kind) || kind == ops.call || ops.effects.loads(kind)
                 || kind == ops.effects.take || kind == ops.pack || kind == ops.extract
