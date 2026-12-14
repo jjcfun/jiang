@@ -60,3 +60,18 @@
   析构计数对照中，先后创建 1 和 2，0.6.1 仅记录 2，重建入口记录 12。
   只观察到旧入口没有在覆盖点执行旧值析构，不能据此推出支持延迟释放。
   0.7 目前在覆盖点析构旧值，拒绝其元素借用仍活跃时的覆盖。
+
+## 构造器
+
+[原用例](../../test/lang/lifetime/check/init_lifetime_paths.jiang)要求同名构造器能分别建立直传和交换字段的契约。
+[反例](../../test/lang/lifetime/fail/init_lifetime_target_path_mismatch.jiang)要求按返回位置检查来源。
+旧版 `matching_init_def` 按声明次序匹配实参数量、标签与默认值，选中后才检查参数类型。
+旧版 `check_callable_pair_ambiguity` 还拒绝具有相同位置参数前缀且可省略其余参数的重载，
+即使标签不同。0.7 保留这些规则。见[默认参数歧义](../../test/rebuild/fail/initlife_defaults.jiang)
+和[选中后的类型检查](../../test/rebuild/fail/initlife_ambiguous.jiang)。
+
+0.6.1 的 `record_init_assignment_sources` 在赋值点记录可追溯到参数的来源。实测先写入参数 `b`，
+再用 `a` 无条件覆盖，旧入口仍要求返回契约覆盖 `b`。反过来，旧入口接受部分将局部地址
+留在构造目标中的程序。没有找到要求保留已失效写入或允许局部借用逃逸的设计依据。
+0.7 使用正常出口处仍然可达的写入。[局部逃逸](../../test/rebuild/fail/initlife_escape.jiang)和
+[条件覆盖](../../test/rebuild/fail/initlife_local.jiang)会被拒绝，已完全覆盖的旧值不会进入调用方契约。

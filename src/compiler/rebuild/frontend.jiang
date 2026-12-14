@@ -1,5 +1,5 @@
 #doc(module)
-    从模块图收集函数签名，按函数构造高层操作。调用只读取已登记的签名，不递归下降被调函数。
+    从模块图收集函数签名，按函数构造高层操作。普通调用读取签名，构造器按需推导借用来源。
 #end
 
 alias mem = import "../dialect/core/mem";
@@ -46,6 +46,9 @@ struct PendingSignature: Copyable {
     ast.AstId id;
 }
 
+/// 仅含借用字段的显式构造器需要从函数体推导来源。
+enum InitContract { absent, pending, ready }
+
 struct Declaration: Copyable {
     Int? record;
     Int owner;
@@ -61,6 +64,7 @@ struct Declaration: Copyable {
     Int? compiled! = null;
     Bool requires_unsafe;
     Bool preparing! = false;
+    InitContract contract! = .absent;
 }
 
 struct Enumeration: Copyable {
@@ -973,7 +977,24 @@ public struct Frontend: Movable {
             record, false, annotation);
     }
 
-    /// 将公开位置之间的契约展开为按字段顺序编号的来源边。调用点无需查看被调函数体。
+    /// 若最短的公共实参前缀已经有类型差异，更长的前缀也不可能产生歧义。
+    Bool ambiguous_init(self, ir.Context& ctx, ir.Symbol first, ir.Type[]& inputs, Int required) {
+        ir.Symbol? cursor! = first;
+        while cursor is .some(symbol) {
+            cursor = self.symbols.next(symbol);
+            guard self.symbols.target(symbol) is .function(i) else { continue; }
+            _ candidate = self.functions.get(i);
+            _ count = if candidate.required > required { candidate.required } else { required };
+            if (count > inputs.length || count > candidate.params.length) { continue; }
+            _ signature = ctx.signature(candidate.call);
+            Int n! = 1;
+            while n < count && ctx.input(signature, n) == inputs[n] { n += 1; }
+            if (n == count) { return true; }
+        }
+        return false;
+    }
+
+    /// 登记各个签名，普通函数的返回约束在此展开，构造器的字段来源从函数体推导。
     Bool callable(
         Self&! self, convert.Pipeline&! p, ast.AstId name, ast.AstRange params, ast.AstId block, ir.Type result,
         Bool exported, Bool requires_unsafe, Int? record, Bool constructor, ast.AstId? annotation = null
@@ -1013,7 +1034,15 @@ public struct Frontend: Movable {
         UInt8[]& label = if self.unit().get(name).data is .init_decl(_) { "init" } else { self.spelling(name) };
         ir.Symbol? parent! = null;
         if record is .some(r) { parent = self.records.ref_at(r).symbol; }
-        _ entry = self.symbols.declare(p.ctx$.mut_ref(), self.current, label, .function(index), exported, parent);
+        ir.Symbol? entry! = self.symbols.declare(p.ctx$.mut_ref(), self.current, label, .function(index),
+            exported, parent);
+        if constructor && entry == null && p.ctx.lookup(parent, label) is .some(first)
+            && self.symbols.target(first) is .function(n) && self.functions.get(n).constructor {
+            if (self.ambiguous_init(p.ctx$.ref(), first, inputs.slice(), required)) {
+                return self.reject(name, "ambiguous_default_parameter_overload", "overlapping init parameters");
+            }
+            entry = self.symbols.overload(p.ctx$.mut_ref(), first, self.current, .function(index), exported);
+        }
         guard entry is .some(symbol) else {
             if (record != null) { return self.reject(name, "duplicate_def", "duplicate member"); }
             return self.reject(name, "duplicate_declaration", "duplicate function or unsupported overload");
@@ -1026,9 +1055,11 @@ public struct Frontend: Movable {
             }
         }
         _ call = p.call(inputs.slice(), result, constructor);
+        _ needs_contract = constructor && ownership.loans.width(p.ctx$.ref(), p.element(inputs.get(0))$.some()) > 0;
         self.functions.add(Declaration(owner = self.current, name = name, params = params, block = block,
             record = record, constructor = constructor, required = required, signature = signature, call = call,
-            requires_unsafe = requires_unsafe));
+            requires_unsafe = requires_unsafe,
+            contract = if needs_contract { InitContract.pending } else { InitContract.absent }));
         return true;
     }
 
@@ -1299,34 +1330,42 @@ public struct Frontend: Movable {
         return scalar.Constant(t = locals.result$.some(), bits = bits);
     }
 
-    /// 只缓存已经检查并降到公共方言的函数体。递归调用使用同一份操作和独立的执行帧。
-    Int? prepare(Self&! self, convert.Pipeline&! p, ir.Symbol callee, ir.Location loc) {
-        guard self.symbols.target(callee) is .function(index) else {
-            self.reject_at(loc, "callee_not_function", "expected a function");
-            return null;
-        }
+    ir.Body function_body(self, convert.Pipeline&! p, Declaration f) {
+        ir.Attribute[1] attrs = [f.signature];
+        return ir.Body.create(p.ctx$.mut_ref(), p.source.func, self.location(f.name), attrs[..]);
+    }
+
+    Bool check_body(Self&! self, convert.Pipeline&! p, Declaration f, ir.Body&! body, Output output) {
+        FunctionScope locals! = FunctionScope(p.ctx.output(p.ctx.signature(f.call), 0));
+        if (!self.build(p, f, body, locals$.mut_ref()) || !self.store.diagnostics.empty()) { return false; }
+        return self.validate(p, body, output, locals.scopes.slice(), f);
+    }
+
+    /// 仅借用契约依赖时停在 Jiang 方言。编译期执行才需要缓存已下降的公共方言函数。
+    Bool prepare(Self&! self, convert.Pipeline&! p, Int index, ir.Location loc, Output output) {
         Declaration f! = self.functions.get(index);
-        if (f.compiled != null) { return f.compiled; }
+        if (f.compiled != null || output == .check && f.contract == .ready) { return true; }
         if (f.preparing) {
-            self.reject_at(loc, "recursive_const_initializer", "recursive const initializer through call");
-            return null;
+            if (output == .check) {
+                return self.reject_at(loc, "recursive_init_lifetime", "cannot infer recursive constructor lifetimes");
+            }
+            return self.reject_at(loc, "recursive_const_initializer", "recursive const initializer through call");
         }
         _ previous = self.current;
         self.current = f.owner;
         f.preparing = true;
         self.functions.set(index, f);
-        ir.Attribute[1] attrs = [f.signature];
-        ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.source.func, self.location(f.name), attrs[..]);
-        FunctionScope locals! = FunctionScope(p.ctx.output(p.ctx.signature(f.call), 0));
-        _ built = self.build(p, f, body$.mut_ref(), locals$.mut_ref()) && self.store.diagnostics.empty();
+        ir.Body body! = self.function_body(p, f);
+        _ valid = self.check_body(p, f, body$.mut_ref(), output);
         self.current = previous;
         f.preparing = false;
-        if (built && self.validate(p, body$.mut_ref(), .core_ir, locals.scopes.slice(), f)) {
+        if (valid && f.contract == .pending) { f.contract = .ready; }
+        if (valid && output == .core_ir) {
             f.compiled = self.compiled.len();
             self.compiled.add(body);
         }
         self.functions.set(index, f);
-        return f.compiled;
+        return valid;
     }
 
     UInt64? execute(
@@ -1354,7 +1393,12 @@ public struct Frontend: Movable {
                 self.reject_at(loc, "comptime_recursion_limit", "compile-time recursion limit exceeded");
                 return null;
             }
-            guard self.prepare(p, callee, loc) is .some(target) else { return null; }
+            guard self.symbols.target(callee) is .function(fn_index) else {
+                self.reject_at(loc, "callee_not_function", "expected a function");
+                return null;
+            }
+            if (!self.prepare(p, fn_index, loc, .core_ir)) { return null; }
+            _ target = self.functions.get(fn_index).compiled$.some();
             _ value = self.execute(p, root, target, frame.arguments.slice(), remaining, depth + 1, cells);
             guard value is .some(result) else { return null; }
             if index is .some(i) { frame.resume(self.compiled.ref_at(i), result); }
@@ -3923,6 +3967,58 @@ public struct Frontend: Movable {
         return null;
     }
 
+    /// 构造器按标签和必填参数匹配。这里只检查实参形状，选中后才求值并检查类型。
+    Bool matches_init(self, Declaration f, ast.AstRange args) {
+        if (args.length + 1 > f.params.length) { return false; }
+        if (args.length == 0) { return f.required <= 1; }
+        _ last = self.unit().child_at(args, args.length - 1);
+        if self.unit().get(last).data is .call_arg(arg) && arg.label == null {
+            return args.length + 1 >= f.required;
+        }
+        list.ArrayList<Bool> supplied! = list.ArrayList<Bool>(f.params.length);
+        for Int i in 0..f.params.length { supplied.add(false); }
+        for Int i in 0..args.length {
+            _ id = self.unit().child_at(args, i);
+            guard self.unit().get(id).data is .call_arg(arg) else { return false; }
+            Int n! = i + 1;
+            if arg.label is .some(label) {
+                guard self.parameter_index(f, 1, label) is .some(index) else { return false; }
+                n = index;
+            }
+            if (supplied.get(n)) { return false; }
+            supplied.set(n, true);
+        }
+        _ unit = self.graph.unit(f.owner);
+        for Int i in 1..f.required {
+            if (supplied.get(i)) { continue; }
+            _ id = unit.child_at(f.params, i);
+            if unit.get(id).data is .param(data) && data.default_value == null { return false; }
+        }
+        return true;
+    }
+
+    Declaration? select_init(
+        Self&! self, ir.Context& ctx, ast.AstId id, ast.AstRange args, Declaration first
+    ) {
+        _ head = func.symbol(ctx, first.signature)$.some();
+        if (self.symbols.next(head) == null) { return first; }
+        ir.Symbol? cursor! = head;
+        Declaration? selected! = null;
+        while cursor is .some(symbol) {
+            cursor = self.symbols.next(symbol);
+            guard self.symbols.target(symbol) is .function(i) else { continue; }
+            _ f = self.functions.get(i);
+            if selected is .some(previous) && previous.name.index < f.name.index { continue; }
+            if (self.matches_init(f, args)) { selected = f; }
+        }
+        guard selected is .some(f) else { self.arity_error(first, id); return null; }
+        if (!self.symbols.visible(func.symbol(ctx, f.signature)$.some(), self.current)) {
+            self.reject(id, "private_access", "constructor is private");
+            return null;
+        }
+        return f;
+    }
+
     /// 默认实参在被调声明的模块中展开，不能捕获调用者的局部变量。
     ir.Value? default_argument(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, Declaration f, Int n, ast.AstId id
@@ -4034,8 +4130,13 @@ public struct Frontend: Movable {
 
     ir.Value? invoke(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
-        ast.AstId id, ast.AstRange actuals, Declaration f, ir.Value? receiver
+        ast.AstId id, ast.AstRange actuals, Declaration target, ir.Value? receiver
     ) {
+        Declaration f! = target;
+        if (target.constructor) {
+            guard self.select_init(p.ctx$.ref(), id, actuals, target) is .some(chosen) else { return null; }
+            f = chosen;
+        }
         _ loc = self.location(id);
         if (f.requires_unsafe && !locals.in_unsafe) {
             self.reject(id, "unsafe_call_requires_unsafe_context", "unsafe function call requires unsafe context");
@@ -4050,6 +4151,11 @@ public struct Frontend: Movable {
             args.add(body.result(op));
         } else if receiver is .some(v) { args.add(v); }
         if (!self.arguments(p, body, block, locals, id, actuals, f, args$.mut_ref())) { return null; }
+        if (f.contract == .pending) {
+            _ symbol = func.symbol(p.ctx$.ref(), f.signature)$.some();
+            guard self.symbols.target(symbol) is .function(index) else { return null; }
+            if (!self.prepare(p, index, loc, .check)) { return null; }
+        }
         ir.Attribute[1] attrs = [f.signature];
         _ op = body.append(p.ctx$.ref(), block$.get(), f.call, args.slice(), loc, attrs[..]);
         if (f.constructor) { return p.take(body, block$.get(), args.get(0), loc); }
@@ -4630,7 +4736,15 @@ public struct Frontend: Movable {
         }
         _ error = p.check_initialization(body);
         if error is .some(issue) { return self.initialization_error(issue); }
-        if p.check_loans(body, self.contracts$.ref(), scopes) is .some(issue) {
+        ir.Value? destination! = null;
+        if function_decl is .some(f) && f.constructor {
+            _ fields = self.records.ref_at(f.record$.some()).fields.slice();
+            list.ArrayList<Bool> writable! = list.ArrayList<Bool>(fields.length);
+            for field in fields { writable.add(field.writable); }
+            if p.check_fields(body, writable.slice()) is .some(issue) { return self.initialization_error(issue); }
+            if (f.contract != .absent) { destination = body.argument(body.block(0), 0); }
+        }
+        if p.check_loans(body, self.contracts$.mut_ref(), scopes, destination) is .some(issue) {
             _ at = issue.location;
             if (issue.problem == .escape) {
                 return self.reject_at(at, "borrowed_value_escape", "borrow would outlive its storage");
@@ -4648,12 +4762,6 @@ public struct Frontend: Movable {
                 return self.reject_at(at, "mutable_borrow_conflict", "access conflicts with a live borrow");
             }
             return self.reject_at(at, "unsupported_syntax", "borrow storage is not supported here");
-        }
-        if function_decl is .some(f) && f.constructor {
-            _ fields = self.records.ref_at(f.record$.some()).fields.slice();
-            list.ArrayList<Bool> writable! = list.ArrayList<Bool>(fields.length);
-            for field in fields { writable.add(field.writable); }
-            if p.check_fields(body, writable.slice()) is .some(issue) { return self.initialization_error(issue); }
         }
         if (output != .check && output != .lang_ir) {
             if p.to_core.convert(p.ctx$.ref(), body) is .some(issue) {
@@ -4696,7 +4804,6 @@ public struct Frontend: Movable {
             text.append("\n");
             return true;
         }
-        _ loc = self.location(f.name);
         ir.Body body!;
         if f.compiled is .some(index) && output != .lang_ir {
             if (output == .check) { return true; }
@@ -4704,12 +4811,8 @@ public struct Frontend: Movable {
             ir.Replacement[0] empty = [];
             body = self.compiled.ref_at(index).clone_with(p.ctx$.mut_ref(), empty[..]);
         } else {
-            ir.Attribute[1] attrs = [f.signature];
-            body = ir.Body.create(p.ctx$.mut_ref(), p.source.func, loc, attrs[..]);
-            FunctionScope locals! = FunctionScope(p.ctx.output(p.ctx.signature(f.call), 0));
-            if (!self.build(p, f, body$.mut_ref(), locals$.mut_ref())) { return false; }
-            if (!self.store.diagnostics.empty()) { return false; }
-            if (!self.validate(p, body$.mut_ref(), output, locals.scopes.slice(), f)) { return false; }
+            body = self.function_body(p, f);
+            if (!self.check_body(p, f, body$.mut_ref(), output)) { return false; }
             if (output == .check) { return true; }
         }
         return self.write_body(p, body$.mut_ref(), output, text);
@@ -4947,6 +5050,9 @@ public struct Frontend: Movable {
                 return self.reject(id, "unknown_function", "no function with this name");
             }
             _ f = self.functions.get(index);
+            if (f.constructor && !self.symbols.visible(func.symbol(p.ctx$.ref(), f.signature)$.some(), 0)) {
+                return self.reject(id, "private_access", "constructor is private");
+            }
             self.current = f.owner;
             return self.lower(p$.mut_ref(), f, output, text);
         }
@@ -4965,7 +5071,12 @@ public struct Frontend: Movable {
         for Int i in 0..self.functions.len() {
             _ f = self.functions.get(i);
             self.current = f.owner;
+            if (f.contract != .absent && output == .check) {
+                if (!self.prepare(p$.mut_ref(), i, self.location(f.name), .check)) { return false; }
+                continue;
+            }
             if (!self.lower(p$.mut_ref(), f, output, text)) { return false; }
+            if (f.contract == .pending && output != .signatures) { self.functions.mut_ref_at(i).contract = .ready; }
         }
         if (output == .assembly) {
             self.current = 0;

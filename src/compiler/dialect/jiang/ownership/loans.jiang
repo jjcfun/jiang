@@ -221,6 +221,13 @@ struct Link: Copyable {
     Part parent;
 }
 
+/// 普通返回从结果取值，构造器返回从目标槽的可达写入取值。
+struct ReturnSource: Copyable {
+    ir.Operation op;
+    Part source;
+    Int output;
+}
+
 struct Access: Copyable {
     ir.Operation op;
     Part base;
@@ -267,9 +274,11 @@ struct Graph: Movable {
     list.ArrayList<Part> targets!;
     list.ArrayList<ir.Operation> globals!;
     list.ArrayList<Access> accesses!;
-    list.ArrayList<ir.Operation> returns!;
+    list.ArrayList<ReturnSource> returns!;
+    ir.Value? destination;
 
-    init(self) {
+    init(self, ir.Value? destination) {
+        self.destination = destination;
         self.links = list.ArrayList<Link>();
         self.saved = list.ArrayList<liveness.Write>();
         self.loads = list.ArrayList<liveness.Read>();
@@ -277,7 +286,7 @@ struct Graph: Movable {
         self.targets = list.ArrayList<Part>();
         self.globals = list.ArrayList<ir.Operation>();
         self.accesses = list.ArrayList<Access>();
-        self.returns = list.ArrayList<ir.Operation>();
+        self.returns = list.ArrayList<ReturnSource>();
     }
 
     Void connect(Self&! self, Part child, Part parent) {
@@ -331,7 +340,7 @@ struct Graph: Movable {
     }
 
     Bool indirect(self, ir.Context& ctx, ir.Body& body, Ops ops, Part root) {
-        guard body.definition(root.value) is .result(op, _) else { return true; }
+        guard body.definition(root.value) is .result(op, _) else { return root.value != self.destination; }
         _ kind = ctx.prototype(body.name(op));
         return kind == ops.deref || kind == ops.effects.pointee || kind == ops.views.index;
     }
@@ -411,8 +420,9 @@ struct Graph: Movable {
         for Int j in 0..count {
             _ part = Part(value = arg, leaf = j);
             if (!contains(self.views.slice(), part)) { self.views.add(part); }
+            if (name == ops.ret) { self.returns.add(ReturnSource(op = op, source = part, output = j)); }
         }
-        if (name == ops.ret) { self.returns.add(op); return null; }
+        if (name == ops.ret) { return null; }
         if (name == ops.local || name == ops.parameter || name == ops.effects.store && i == 1) {
             _ slot = if name == ops.effects.store { body.input(op, 0) } else { body.result(op) };
             return self.save(ctx, body, ops, op, slot, arg, count);
@@ -487,11 +497,22 @@ struct Graph: Movable {
                 }
             }
         }
-        if (name == ops.call && ctx.signature(body.name(op)).outputs == 1) {
-            for source in contracts.sources.slice() {
-                if (source.signature != body.attrs(op)[0]) { continue; }
-                _ result = Part(value = body.result(op), leaf = source.output);
-                self.connect(result, Part(value = body.input(op, source.parameter), leaf = source.input));
+        if name == ops.ret && self.destination is .some(slot) {
+            _ result = place.element_type(ctx, ops.places, body.type_of(slot))$.some();
+            for Int i in 0..width(ctx, result) {
+                self.loads.add(liveness.Read(reader = op, slot = Part(value = slot, leaf = i), leaf = i));
+            }
+        }
+        if (name == effects.construct || name == ops.call && ctx.signature(body.name(op)).outputs == 1) {
+            for edge in contracts.sources.slice() {
+                if (edge.signature != body.attrs(op)[0]) { continue; }
+                _ source = Part(value = body.input(op, edge.parameter), leaf = edge.input);
+                if (name == effects.construct) {
+                    _ slot = Part(value = body.input(op, 0), leaf = edge.output);
+                    self.saved.add(liveness.Write(writer = op, slot = slot, source = source));
+                } else {
+                    self.connect(Part(value = body.result(op), leaf = edge.output), source);
+                }
             }
         }
         for Int i in 0..body.input_count(op) {
@@ -522,7 +543,7 @@ struct Graph: Movable {
     }
 
     /// 读操作仅连接控制流上能够到达该点的写入。先收集再连边，避免遗漏循环回边。
-    Void connect_loads(Self&! self, ir.Body& body) {
+    Void connect_loads(Self&! self, ir.Context& ctx, ir.Body& body, ir.OperationName ret) {
         Int start! = 0;
         while start < self.saved.len() {
             _ end = if start + 64 < self.saved.len() { start + 64 } else { self.saved.len() };
@@ -531,13 +552,22 @@ struct Graph: Movable {
                 _ load = self.loads.get(j);
                 _ mask = versions.sources(load);
                 if (mask == 0) { continue; }
+                _ returning = ctx.prototype(body.name(load.reader)) == ret;
                 for Int i in start..end {
                     if ((mask & (UInt64(1) << UInt64(i - start))) == 0) { continue; }
                     _ source = self.saved.get(i).source;
-                    self.connect(Part(value = body.result(load.reader), leaf = load.leaf), source);
+                    self.connect_read(body, load, source, returning);
                 }
             }
             start = end;
+        }
+    }
+
+    Void connect_read(Self&! self, ir.Body& body, liveness.Read load, Part source, Bool returning) {
+        if (returning) {
+            self.returns.add(ReturnSource(op = load.reader, source = source, output = load.leaf));
+        } else {
+            self.connect(Part(value = body.result(load.reader), leaf = load.leaf), source);
         }
     }
 
@@ -577,6 +607,8 @@ struct Graph: Movable {
         for part in path {
             if body.definition(part.value) is .argument(b, i) {
                 if (b != body.block(0)) { continue; }
+                if (part.value == self.destination) { return Problem.escape; }
+                if (self.destination != null) { continue; }
                 if (!contracts.allows(body.attrs(body.root())[0], i, part.leaf, output)) {
                     return Problem.forbidden;
                 }
@@ -595,21 +627,33 @@ struct Graph: Movable {
         return null;
     }
 
-    /// 无论返回的是直接构造值还是从槽中取出的值，每个公开位置都必须覆盖其依赖的来源。
+    /// 只有活到正常出口的参数来源才进入构造器摘要。目标地址及局部存储不能随对象转交。
+    Void infer(self, ir.Body& body, regions.Contracts&! contracts, Part[]& path, Int output) {
+        _ signature = body.attrs(body.root())[0];
+        for part in path {
+            guard body.definition(part.value) is .argument(b, i) && b == body.block(0) else { continue; }
+            if (contracts.allows(signature, i, part.leaf, output)) { continue; }
+            _ edge = regions.Source(signature = signature, parameter = i, input = part.leaf, output = output);
+            contracts.connect(body.type_of(part.value), edge);
+        }
+    }
+
     Problem? check_return(
-        self, ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts& contracts,
-        ir.Value result, list.ArrayList<Part>&! path
+        self, ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts&! contracts,
+        ReturnSource result, list.ArrayList<Part>&! path
     ) {
-        _ t = body.type_of(result);
-        for Int i in 0..width(ctx, t) {
-            self.trace(Part(value = result, leaf = i), path);
-            _ issue = self.returned(ctx, body, ops, contracts, path.slice(), i);
-            if (issue != null) { return issue; }
-            for edge in contracts.relations.slice() {
-                if (edge.t != t || edge.source != i) { continue; }
-                _ dependency = self.returned(ctx, body, ops, contracts, path.slice(), edge.target);
-                if (dependency != null) { return dependency; }
-            }
+        self.trace(result.source, path);
+        _ issue = self.returned(ctx, body, ops, contracts, path.slice(), result.output);
+        if (issue != null) { return issue; }
+        if (self.destination != null) {
+            self.infer(body, contracts, path.slice(), result.output);
+            return null;
+        }
+        _ t = body.type_of(result.source.value);
+        for edge in contracts.relations.slice() {
+            if (edge.t != t || edge.source != result.output) { continue; }
+            _ dependency = self.returned(ctx, body, ops, contracts, path.slice(), edge.target);
+            if (dependency != null) { return dependency; }
         }
         return null;
     }
@@ -952,16 +996,17 @@ Bool uses_loans(ir.Context& ctx, ir.Body& body, Ops ops) {
 }
 
 public Issue? check(
-    ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts& contracts, Scope[]& scopes
+    ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts&! contracts, Scope[]& scopes,
+    ir.Value? destination = null
 ) {
-    if (!uses_loans(ctx, body, ops)) { return null; }
-    Graph graph! = Graph();
+    if (destination == null && !uses_loans(ctx, body, ops)) { return null; }
+    Graph graph! = Graph(destination);
     for Int i in 1..body.operation_count() {
         _ error = graph.collect(ctx, body, ops, body.operation(i), contracts);
         if (error != null) { return error; }
     }
     if (graph.views.len() == 0) { return null; }
-    graph.connect_loads(body);
+    graph.connect_loads(ctx, body, ops.ret);
     list.ArrayList<Part> path! = list.ArrayList<Part>();
     list.ArrayList<Int?> owners! = list.ArrayList<Int?>(body.value_count());
     for Int i in 0..body.value_count() { owners.add(null); }
@@ -969,10 +1014,9 @@ public Issue? check(
         for slot in scopes[i].slots.slice() { owners.set(slot.index, i); }
     }
     if graph.check_scopes(body, scopes, owners.slice(), path$.mut_ref()) is .some(issue) { return issue; }
-    for op in graph.returns.slice() {
-        _ result = body.input(op, 0);
+    for result in graph.returns.slice() {
         if graph.check_return(ctx, body, ops, contracts, result, path$.mut_ref()) is .some(error) {
-            return Issue(location = body.location(op), problem = error);
+            return Issue(location = body.location(result.op), problem = error);
         }
     }
     if graph.conflicts(ctx, body, ops, scopes, owners.slice()) is .some(issue) { return issue; }

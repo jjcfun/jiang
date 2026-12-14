@@ -182,6 +182,8 @@ cases="$cases|nominal/check/(struct_default_constructor(_field_defaults)?|type_i
 cases="$cases|nominal/fail/struct_default_constructor_(duplicate_field|field_type_mismatch|missing_field)"
 cases="$cases|nominal/fail/struct_default_constructor_(positional_arg|unknown_field)"
 cases="$cases|nominal/check/(custom_init_constructor|explicit_self_init)"
+cases="$cases|nominal/run/named_init_constructor"
+cases="$cases|lifetime/check/init_lifetime_paths|lifetime/fail/init_lifetime_target_path_mismatch"
 cases="$cases|nominal/fail/custom_init_constructor_arity_mismatch"
 cases="$cases|nominal/fail/named_init_(not_unnamed_constructor|function_name_conflict)"
 cases="$cases|function/check/default_parameter_(constructor_named_arg|explicit_arg)"
@@ -818,6 +820,18 @@ EOF
 "$JIANGC" --function make --check "$work/ctor-demand.jiang"
 if "$JIANGC" --function Partial.init --check "$work/ctor-demand.jiang" 2>"$work/ctor.err"; then exit 1; fi
 grep -qx missing_field_initializer "$work/ctor.err"
+
+# 只检查调用方时，按需推导带借用字段的构造器，并保留调用方自身的转换边界。
+borrowed=test/rebuild/run/initlife_forward.jiang
+"$JIANGC" --function forward --dump-lang -o "$work/initlife.lang" "$borrowed"
+test "$(grep -c '^jiang.lang.func(' "$work/initlife.lang")" -eq 1
+grep -Fq 'jiang.lang.init(' "$work/initlife.lang"
+if "$JIANGC" --function main --check test/rebuild/fail/initlife_escape.jiang 2>"$work/escape.err"; then exit 1; fi
+grep -qx borrowed_value_escape "$work/escape.err"
+"$JIANGC" --function swap_pair --check test/lang/lifetime/check/init_lifetime_paths.jiang
+if "$JIANGC" --function swap_pair --check test/lang/lifetime/fail/init_lifetime_target_path_mismatch.jiang \
+    2>"$work/swap.err"; then exit 1; fi
+grep -qx return_lifetime_source_not_allowed "$work/swap.err"
 
 static=test/rebuild/run/static_init.jiang
 for stage in lang core llvm; do
