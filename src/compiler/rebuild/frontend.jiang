@@ -11,6 +11,8 @@ alias func = import "../dialect/core/func";
 alias list = import "../support/list.jiang";
 alias string = import "../support/string.jiang";
 alias convert = import "./convert.jiang";
+alias operators = import "./operators.jiang";
+alias integer = import "./integer.jiang";
 alias flow = import "./control.jiang";
 alias emit = import "./emit.jiang";
 import std;
@@ -168,7 +170,7 @@ public struct Frontend: Movable {
 
     /// 只查询操作数的已知类型。即使右侧有调用，也不改变从左到右的构图和求值顺序。
     ir.Type? known_type(
-        self, convert.Pipeline& p, ir.Body& body, FunctionScope& locals, ast.AstId id
+        self, convert.Pipeline&! p, ir.Body& body, FunctionScope& locals, ast.AstId id
     ) {
         _ data = self.unit.get(id).data;
         if data is .name_expr(_) && self.lookup(locals, id) is .some(value) {
@@ -176,8 +178,16 @@ public struct Frontend: Movable {
             if p.element(t) is .some(element) { return element; }
             return t;
         }
-        if data is .call(call) && p.ctx.lookup(null, self.spelling(call.callee)) is .some(symbol) {
-            return p.ctx.output(p.ctx.signature(self.functions.get(symbol.index).call), 0);
+        if data is .call(call) {
+            _ name = self.spelling(call.callee);
+            if p.ctx.lookup(null, name) is .some(symbol) {
+                return p.ctx.output(p.ctx.signature(self.functions.get(symbol.index).call), 0);
+            }
+            return p.scalar(name);
+        }
+        if data is .unary(unary) {
+            if (unary.op == .not) { return p.flag; }
+            return self.known_type(p, body, locals, unary.value);
         }
         if data is .literal(literal) && literal.kind == .bool_lit { return p.flag; }
         if data is .block(source) && source.statements.length == 0 && source.tail_expr is .some(tail) {
@@ -188,10 +198,11 @@ public struct Frontend: Movable {
             if branch.else_body is .some(other) { return self.known_type(p, body, locals, other); }
         }
         if data is .binary(binary) {
-            if (binary.op == .logic_and || binary.op == .logic_or || predicate(binary.op) != null) {
+            if (binary.op == .logic_and || binary.op == .logic_or || operators.predicate(binary.op) != null) {
                 return p.flag;
             }
             if self.known_type(p, body, locals, binary.left) is .some(t) { return t; }
+            if (operators.shift(binary.op)) { return null; }
             return self.known_type(p, body, locals, binary.right);
         }
         return null;
@@ -209,7 +220,7 @@ public struct Frontend: Movable {
         } else if (literal.kind == .int_lit) {
             if hint is .some(expected) && expected != p.flag && expected != p.functions.unit_type { t = expected; }
             _ type = arith.IntegerType.decode(p.ctx$.ref(), t)$.some();
-            guard word_literal(self.spelling(id), type, negative) is .some(value) else {
+            guard operators.word_literal(self.spelling(id), type, negative) is .some(value) else {
                 self.reject(id, "invalid_integer_literal", "invalid or out-of-range integer literal");
                 return null;
             }
@@ -282,6 +293,112 @@ public struct Frontend: Movable {
         return self.expression(p, body, block, locals, tail, hint);
     }
 
+    ir.Value? unary_value(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.UnaryData unary, ir.Type? hint
+    ) {
+        _ loc = self.location(id);
+        if (unary.op != .negate && unary.op != .not && unary.op != .bit_not) {
+            self.unsupported(id);
+            return null;
+        }
+        if unary.op == .negate && self.unit.get(unary.value).data is .literal(literal) && literal.kind == .int_lit {
+            return self.literal(p, body, block$.get(), unary.value, literal, hint, true);
+        }
+        guard self.expression(p, body, block, locals, unary.value, hint) is .some(value) else { return null; }
+        _ t = body.type_of(value);
+        if (unary.op == .not) {
+            if (t != p.flag) { self.reject(id, "expected_bool", "logical not requires Bool"); return null; }
+            _ zero = p.integer(body, block$.get(), t, 0, loc);
+            return p.comparison(body, block$.get(), .eq, value, zero, loc);
+        }
+        if (t == p.flag || t == p.functions.unit_type) {
+            if (unary.op == .negate) { self.reject(id, "unary_numeric_operand_required", "expected number"); }
+            else { self.reject(id, "unary_integer_operand_required", "expected integer"); }
+            return null;
+        }
+        if (unary.op == .negate) {
+            _ zero = p.integer(body, block$.get(), t, 0, loc);
+            return p.compute(body, block$.get(), p.binary.sub, zero, value, loc);
+        }
+        _ type = arith.IntegerType.decode(p.ctx$.ref(), t)$.some();
+        _ ones = p.integer(body, block$.get(), t, type.mask(), loc);
+        return p.compute(body, block$.get(), p.math.xori, value, ones, loc);
+    }
+
+    ir.Value? numeric_call(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.CallData call, ir.Type target
+    ) {
+        if (target == p.flag || target == p.functions.unit_type) { self.unsupported(id); return null; }
+        if (call.args.length != 1) {
+            self.reject(id, "argument_count_mismatch", "integer conversion expects one argument");
+            return null;
+        }
+        _ arg = self.unit.child_at(call.args, 0);
+        guard self.unit.get(arg).data is .call_arg(actual) else { self.unsupported(arg); return null; }
+        if (actual.label != null || actual.trailing) { self.unsupported(arg); return null; }
+        // 显式转换先保留字面量的完整位模式，避免先按目的类型的位宽拒绝截断。
+        _ data = self.unit.get(actual.value).data;
+        ir.Type? hint! = null;
+        if data is .literal(lit) && lit.kind == .int_lit { hint = p.scalar("UInt64"); }
+        if data is .unary(u) && u.op == .negate && self.unit.get(u.value).data is .literal(_) {
+            hint = p.scalar("Int64");
+        }
+        guard self.expression(p, body, block, locals, actual.value, hint) is .some(value) else { return null; }
+        _ t = body.type_of(value);
+        if (t == p.flag || t == p.functions.unit_type) {
+            self.reject(actual.value, "numeric_operand_required", "integer conversion expects an integer");
+            return null;
+        }
+        return p.cast_integer(body, block$.get(), value, target, self.location(id));
+    }
+
+    ir.Value? binary_value(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.BinaryData binary, ir.Type? hint
+    ) {
+        _ flag = p.flag;
+        if (binary.op == .logic_and) {
+            return self.branch_value(p, body, block, locals, id, binary.left, binary.right, null, flag);
+        }
+        if (binary.op == .logic_or) {
+            return self.branch_value(p, body, block, locals, id, binary.left, null, binary.right, flag);
+        }
+        _ comparison = operators.predicate(binary.op);
+        _ shift = operators.shift(binary.op);
+        ir.Type? expected! = hint;
+        if (comparison != null || expected == null) {
+            expected = self.known_type(p, body, locals, binary.left);
+            if (!shift && expected == null) { expected = self.known_type(p, body, locals, binary.right); }
+        }
+        guard self.expression(p, body, block, locals, binary.left, expected) is .some(left) else { return null; }
+        _ t = body.type_of(left);
+        ir.Type? rhs_hint = if shift { null } else { t };
+        guard self.expression(p, body, block, locals, binary.right, rhs_hint) is .some(right) else { return null; }
+        _ other = body.type_of(right);
+        if (!shift && t != other) {
+            self.reject(id, "binary_operand_type_mismatch", "binary operands have incompatible types");
+            return null;
+        }
+        _ loc = self.location(id);
+        if comparison is .some(test) {
+            if (t == p.functions.unit_type || (t == flag && test != .eq && test != .ne)) {
+                self.reject(id, "numeric_operand_required", "expected numeric operands");
+                return null;
+            }
+            return p.comparison(body, block$.get(), test, left, right, loc);
+        }
+        guard operators.arithmetic(p, binary.op) is .some(proto) else { self.unsupported(id); return null; }
+        if (t == flag || t == p.functions.unit_type || other == flag || other == p.functions.unit_type) {
+            if (proto == p.binary.add || proto == p.binary.sub || proto == p.binary.mul || proto == p.math.divi) {
+                self.reject(id, "numeric_operand_required", "expected numeric operands");
+            } else { self.reject(id, "integer_operand_required", "expected integer operands"); }
+            return null;
+        }
+        return integer.binary(p, body, block, proto, left, right, loc);
+    }
+
     ir.Value? expression(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block,
         FunctionScope&! locals, ast.AstId id, ir.Type? hint
@@ -290,10 +407,7 @@ public struct Frontend: Movable {
         _ loc = self.location(id);
         if data is .tuple_expr(items) && items.length == 0 { return p.unit(body, block$.get(), loc); }
         if data is .literal(literal) { return self.literal(p, body, block$.get(), id, literal, hint, false); }
-        if data is .unary(unary) && unary.op == .negate {
-            guard self.unit.get(unary.value).data is .literal(literal) else { self.unsupported(id); return null; }
-            return self.literal(p, body, block$.get(), unary.value, literal, hint, true);
-        }
+        if data is .unary(unary) { return self.unary_value(p, body, block, locals, id, unary, hint); }
         if data is .name_expr(_) {
             if self.lookup(locals, id) is .some(v) { return self.read(p, body, block$.get(), v, loc); }
             self.reject(id, "unknown_name", "unknown local name");
@@ -310,46 +424,7 @@ public struct Frontend: Movable {
             return self.branch_value(p, body, block, locals, id, branch.condition,
                 branch.then_body, branch.else_body, hint);
         }
-        if data is .binary(binary) {
-            _ flag = p.flag;
-            if (binary.op == .logic_and) {
-                return self.branch_value(p, body, block, locals, id, binary.left, binary.right, null, flag);
-            }
-            if (binary.op == .logic_or) {
-                return self.branch_value(p, body, block, locals, id, binary.left, null, binary.right, flag);
-            }
-            _ comparison = predicate(binary.op);
-            ir.Type? expected! = hint;
-            if (comparison != null || expected == null) {
-                expected = self.known_type(p, body, locals, binary.left);
-                if (expected == null) { expected = self.known_type(p, body, locals, binary.right); }
-            }
-            guard self.expression(p, body, block, locals, binary.left, expected) is .some(left)
-                else { return null; }
-            _ t = body.type_of(left);
-            guard self.expression(p, body, block, locals, binary.right, t) is .some(right)
-                else { return null; }
-            if (t != body.type_of(right)) {
-                self.reject(id, "binary_operand_type_mismatch", "binary operands have incompatible types");
-                return null;
-            }
-            if (t == p.functions.unit_type) { self.unsupported(id); return null; }
-            if comparison is .some(test) {
-                if (t == p.flag && test != .eq && test != .ne) { self.unsupported(id); return null; }
-                return p.comparison(body, block$.get(), test, left, right, loc);
-            }
-            if (t == p.flag) { self.unsupported(id); return null; }
-            ir.OperationName proto = switch binary.op {
-                .add => p.binary.add,
-                .sub => p.binary.sub,
-                .mul => p.binary.mul,
-                else => { self.unsupported(id); return null; },
-            };
-            ir.Value[2] inputs = [left, right];
-            _ name = p.arithmetic(proto, t);
-            _ op = body.append(p.ctx$.ref(), block$.get(), name, inputs[..], loc);
-            return body.result(op);
-        }
+        if data is .binary(binary) { return self.binary_value(p, body, block, locals, id, binary, hint); }
         guard data is .call(call) else { self.unsupported(id); return null; }
         if (call.type_args.length != 0 || !(self.unit.get(call.callee).data is .name_expr(_))) {
             self.unsupported(id);
@@ -359,7 +434,9 @@ public struct Frontend: Movable {
             self.reject(call.callee, "callee_not_function", "callee is not a function");
             return null;
         }
-        guard p.ctx.lookup(null, self.spelling(call.callee)) is .some(target) else {
+        _ name = self.spelling(call.callee);
+        guard p.ctx.lookup(null, name) is .some(target) else {
+            if p.scalar(name) is .some(t) { return self.numeric_call(p, body, block, locals, id, call, t); }
             self.reject(call.callee, "unknown_function", "unknown function");
             return null;
         }
@@ -399,29 +476,28 @@ public struct Frontend: Movable {
             return self.reject(stmt.target, "immutable_assignment_target", "cannot assign to an immutable binding");
         }
         _ loc = self.location(id);
+        _ compound = operators.compound(stmt.op);
         ir.Value? before! = null;
-        if (stmt.op != .assign) {
+        Bool shift! = false;
+        if compound is .some(op) {
             if (t == p.flag || t == p.functions.unit_type) {
                 return self.reject(id, "numeric_operand_required", "compound assignment requires a number");
             }
+            shift = operators.shift(op);
             before = self.read(p, body, block$.get(), slot, self.location(stmt.target));
         }
-        guard self.expression(p, body, block, locals, stmt.value, t) is .some(rhs) else { return false; }
-        if (body.type_of(rhs) != t) {
+        ir.Type? hint = if shift { null } else { t };
+        guard self.expression(p, body, block, locals, stmt.value, hint) is .some(rhs) else { return false; }
+        if (shift && (body.type_of(rhs) == p.flag || body.type_of(rhs) == p.functions.unit_type)) {
+            return self.reject(stmt.value, "integer_operand_required", "shift amount must be an integer");
+        }
+        if (!shift && body.type_of(rhs) != t) {
             return self.reject(stmt.value, "assignment_type_mismatch", "assignment does not match binding type");
         }
         ir.Value value! = rhs;
         if before is .some(left) {
-            ir.OperationName proto = switch stmt.op {
-                .add_assign => p.binary.add,
-                .sub_assign => p.binary.sub,
-                .mul_assign => p.binary.mul,
-                else => { return self.unsupported(id); },
-            };
-            _ op = p.arithmetic(proto, t);
-            ir.Value[2] args = [left, rhs];
-            _ result = body.append(p.ctx$.ref(), block$.get(), op, args[..], loc);
-            value = body.result(result);
+            _ proto = operators.arithmetic(p, compound$.some())$.some();
+            value = integer.binary(p, body, block, proto, left, rhs, loc);
         }
         ir.Value[2] inputs = [slot, value];
         _ store = p.store(address, t);
@@ -755,48 +831,4 @@ public struct Frontend: Movable {
         }
         return true;
     }
-}
-
-/// 位宽来自已解析的类型，字面量解析期间不执行可能溢出的乘法。
-UInt64? word_literal(UInt8[]& bytes, arith.IntegerType type, Bool negative) {
-    UInt64 high = UInt64(1) << UInt64(type.width - 1);
-    UInt64 limit = if type.signed { high - 1 } else { high | (high - 1) };
-    if (negative && !type.signed) { return null; }
-    UInt64 bound = if negative { high } else { limit };
-    UInt64 value! = 0;
-    UInt64 base! = 10;
-    Int start! = 0;
-    if (bytes.length > 2 && bytes[0] == UInt8(48)) {
-        _ prefix = bytes[1];
-        if (prefix == UInt8(120) || prefix == UInt8(88)) { base = 16; start = 2; }
-        if (prefix == UInt8(98) || prefix == UInt8(66)) { base = 2; start = 2; }
-        if (prefix == UInt8(111) || prefix == UInt8(79)) { base = 8; start = 2; }
-    }
-    Bool found! = false;
-    for Int i in start..bytes.length {
-        _ ch = bytes[i];
-        if (ch == UInt8(95)) { continue; }
-        Int digit! = Int(ch) - 48;
-        if (ch >= UInt8(97) && ch <= UInt8(102)) { digit = Int(ch) - 87; }
-        else if (ch >= UInt8(65) && ch <= UInt8(70)) { digit = Int(ch) - 55; }
-        else if (digit < 0 || digit > 9) { return null; }
-        if (UInt64(digit) >= base || UInt64(digit) > bound || value > (bound - UInt64(digit)) / base) { return null; }
-        value = value * base + UInt64(digit);
-        found = true;
-    }
-    if (!found) { return null; }
-    if (negative && value != 0) { return high + (high - value); }
-    return value;
-}
-
-arith.Predicate? predicate(ast.BinaryOp op) {
-    return switch op {
-        .equal => arith.Predicate.eq,
-        .not_equal => arith.Predicate.ne,
-        .less => arith.Predicate.lt,
-        .less_equal => arith.Predicate.le,
-        .greater => arith.Predicate.gt,
-        .greater_equal => arith.Predicate.ge,
-        else => { return null; },
-    };
 }

@@ -16,6 +16,8 @@ cases="$cases|runtime/run/main_(uint8_|unit_)?return_code|token/fail/missing_blo
 cases="$cases|ownership/fail/local_infer_drops_rhs_mutability"
 cases="$cases|control_flow/fail/guard_else_must_exit"
 cases="$cases|control_flow/fail/(for_in_range_bound_type_mismatch|compound_assignment_requires_numeric)"
+cases="$cases|control_flow/fail/(unary_negate_requires_numeric|bitwise_not_requires_integer)"
+cases="$cases|runtime/run/unsigned_integer_widening"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)[.]jiang$" bash script/test.sh
 
 work="$(mktemp -d "$BUILD_DIR/stages.XXXXXXXX")"
@@ -49,6 +51,13 @@ grep -Eq 'phi i(32|64) .*%bb[0-9]+.*%bb[0-9]+.*%bb[0-9]+' "$work/range.ll"
 grep -q 'call void' "$work/unit.ll"
 grep -q 'ret void' "$work/unit.ll"
 if grep -Eq '= call void|phi void' "$work/unit.ll"; then exit 1; fi
+"$JIANGC" --dump-core -o "$work/integer.core" test/rebuild/run/integer_ops.jiang
+"$JIANGC" --emit-llvm -o "$work/integer.ll" test/rebuild/run/integer_ops.jiang
+grep -Fq 'core.func.trap(' "$work/integer.core"
+grep -Fq 'core.arith.intcast(' "$work/integer.core"
+for op in sdiv srem udiv urem ashr lshr shl and or xor trunc; do
+  grep -Fq " = $op " "$work/integer.ll"
+done
 
 src=test/rebuild/run/calls.jiang
 for stage in ast lang core llvm; do
