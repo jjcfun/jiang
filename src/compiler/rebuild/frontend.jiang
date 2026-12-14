@@ -708,7 +708,8 @@ public struct Frontend: Movable {
     }
 
     ir.Type? companion_type(
-        Self&! self, convert.Pipeline&! p, ast.NamedTypeData named, Int index, Bool write, Bool receiver
+        Self&! self, convert.Pipeline&! p, ast.NamedTypeData named, Int index,
+        Bool write, Bool receiver, Bool owned = false
     ) {
         if (named.args.length != 0) {
             self.reject(named.path, "trait_companion_type_arg_not_allowed", "trait companion takes no arguments");
@@ -719,6 +720,7 @@ public struct Frontend: Movable {
             self.reject(named.path, "trait_object_restricted_receiver_not_supported", "cannot erase a move receiver");
             return null;
         }
+        if (owned) { return decl.owned(p); }
         return decl.view(p, write, receiver);
     }
 
@@ -727,6 +729,11 @@ public struct Frontend: Movable {
             && self.symbols.target(symbol) is .trait_decl(i)
             && aggregate.element(p.ctx$.ref(), t, 1) is .some(field) && p.pointer(field) != null else { return null; }
         return i;
+    }
+
+    Int? dynamic_owner(self, convert.Pipeline& p, ir.Type t) {
+        if (!traits.is_owner(p.ctx$.ref(), t)) { return null; }
+        return self.dynamic_trait(p, t);
     }
 
     Int? method_slot(self, traits.Declaration decl, ast.AstId name, Int? arity = null) {
@@ -744,7 +751,7 @@ public struct Frontend: Movable {
     /// 仅为固定签名构表。按位置保留返回来源与参数间约束，接收者的内部来源折叠到擦除借用。
     Void table_type(Self&! self, convert.Pipeline&! p, Int index) {
         _ decl = self.traits.get(index);
-        list.ArrayList<ir.Type> slots! = list.ArrayList<ir.Type>(decl.count + 1);
+        list.ArrayList<ir.Type> slots! = list.ArrayList<ir.Type>(decl.count + 2);
         slots.add(p.word);
         for Int i in decl.first..decl.first + decl.count {
             _ f = self.functions.get(self.requirements.get(i).index);
@@ -766,6 +773,7 @@ public struct Frontend: Movable {
             slots.add(traits.method_pointer(p, decl, f.call, unsafe_call, contract));
         }
         if (slots.len() == decl.count + 1) {
+            slots.add(decl.drop_pointer(p));
             self.traits.mut_ref_at(index).table = aggregate.tuple(p.ctx$.mut_ref(), slots.slice());
         }
     }
@@ -785,25 +793,92 @@ public struct Frontend: Movable {
         for Int i in 0..func.arity(p.ctx$.ref(), pointer) {
             inputs.add(func.component(p.ctx$.ref(), pointer, i + 1)$.some());
         }
-        _ result = func.component(p.ctx$.ref(), pointer, 0)$.some();
+        _ index = self.declare_adapter(p, id, inputs.slice(), pointer);
+        _ signature = self.functions.get(index).signature;
+        _ body = traits.adapter(p, loc, signature, inputs.slice(), target.call, target.signature);
+        if (!self.finish_adapter(p, index, body)) { return null; }
+        return signature;
+    }
+
+    /// 先预留声明，生成清理代码期间可能还需要登记嵌套拥有者的析构函数。
+    Int declare_adapter(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, ir.Type[]& inputs, ir.Type pointer
+    ) {
         _ index = self.functions.len();
         std.StringBuilder name! = std.StringBuilder();
         name.append("adapter.");
         name.append(index);
         _ symbol = self.symbols.declare(p.ctx$.mut_ref(), self.current, name.slice(), .function(index), false)$.some();
+        _ result = func.component(p.ctx$.ref(), pointer, 0)$.some();
         _ effect = func.requires_unsafe(p.ctx$.ref(), pointer);
         _ contract = func.contract(p.ctx$.ref(), pointer);
-        _ signature = func.signature(p.ctx$.mut_ref(), symbol, result, inputs.slice(), effect, contract = contract);
-        ir.Body body! = traits.adapter(p, loc, signature, inputs.slice(), target.call, target.signature);
+        _ signature = func.signature(p.ctx$.mut_ref(), symbol, result, inputs, effect, contract = contract);
+        _ call = p.call(inputs, result);
+        self.functions.add(Declaration(owner = self.current, name = id, params = ast.AstRange(), block = null,
+            required = inputs.length, record = null, constructor = false,
+            signature = signature, call = call));
+        return index;
+    }
+
+    Bool finish_adapter(Self&! self, convert.Pipeline&! p, Int index, ir.Body body!) {
         ownership.loans.Scope[0] empty = [];
-        if (!self.validate(p, body$.mut_ref(), .check, empty[..])) { return null; }
-        _ f = Declaration(owner = self.current, name = id, params = ast.AstRange(), block = null,
-            required = inputs.len(), record = null, constructor = false, source_body = self.anonymous.len(),
-            signature = signature, call = p.call(inputs.slice(), result));
-        self.functions.add(f);
+        if (!self.validate(p, body$.mut_ref(), .check, empty[..])) { return false; }
+        self.functions.mut_ref_at(index).source_body = self.anonymous.len();
         self.anonymous.add(body);
         self.worklist.add(index);
-        return signature;
+        return true;
+    }
+
+    /// 表尾的清理函数消费擦除后的堆句柄。恢复具体类型后沿普通拥有者路径析构和释放。
+    ir.Attribute? drop_adapter(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, traits.Declaration decl, ir.Type t
+    ) {
+        _ loc = self.location(id);
+        _ pointer = decl.drop_pointer(p);
+        ir.Type[1] inputs = [func.component(p.ctx$.ref(), pointer, 1)$.some()];
+        _ index = self.declare_adapter(p, id, inputs[..], pointer);
+        _ f = self.functions.get(index);
+        ir.Body body! = self.function_body(p, f);
+        _ region = body.region(body.root(), 0);
+        ir.Block block! = body.add_block(region, inputs[..]);
+        _ erased = body.argument(block, 0);
+        _ concrete = mem.box_type(p.ctx$.mut_ref(), t);
+        _ handle = p.unary(body$.mut_ref(), block, p.retype, erased, concrete, loc);
+        if (!self.drop_now(p, body$.mut_ref(), block$.mut_ref(), handle, loc)) { return null; }
+        ir.Value[1] result = [p.unit(body$.mut_ref(), block, loc)];
+        _ ret = p.ret(p.functions.unit_type);
+        body.append(p.ctx$.ref(), block, ret, result[..], loc);
+        if (!self.finish_adapter(p, index, body)) { return null; }
+        return f.signature;
+    }
+
+    /// 每个 Trait 共用一个析构入口，清理计划照常用位置的存活标志控制调用。
+    Int? owner_destructor(Self&! self, convert.Pipeline&! p, Int i, ir.Type owner) {
+        _ decl = self.traits.get(i);
+        if decl.destructor is .some(index) { return index; }
+        _ loc = self.location(decl.syntax.name, decl.owner);
+        guard decl.table is .some(table) else {
+            self.reject_at(loc, "trait_object_restricted_receiver_not_supported", "method cannot be erased");
+            return null;
+        }
+        ir.Type[1] inputs = [p.destination(owner)];
+        guard self.declare_destructor(p, decl.owner, decl.symbol, decl.syntax.name, inputs[0])
+            is .some(index) else { return null; }
+        ir.Body body! = self.function_body(p, self.functions.get(index));
+        _ region = body.region(body.root(), 0);
+        _ block = body.add_block(region, inputs[..]);
+        _ slot = body.argument(block, 0);
+        // 调用方的 drop 已消费原位置。这里读取其内容，不再为传入的地址登记局部移动。
+        _ value = self.read(p, body$.mut_ref(), block, slot, loc);
+        _ drop = traits.table_slot(p, body$.mut_ref(), block, value, table, decl.count + 1, loc);
+        _ handle = p.extract(body$.mut_ref(), block, value, 0, loc);
+        ir.Value[2] args = [drop, handle];
+        ir.Value[1] result = [p.indirect(body$.mut_ref(), block, args[..], loc)];
+        _ ret = p.ret(p.functions.unit_type);
+        body.append(p.ctx$.ref(), block, ret, result[..], loc);
+        if (!self.finish_adapter(p, index, body)) { return null; }
+        self.traits.mut_ref_at(i).destructor = index;
+        return index;
     }
 
     /// 以 Trait、具体类型和实现作用域为键。相同实现的各次构造共用一份只读全局表。
@@ -820,7 +895,7 @@ public struct Frontend: Movable {
         label.append(provider.index);
         if self.symbols.local(p.ctx$.ref(), 0, null, label.slice()) is .some(found)
             && self.symbols.target(found) is .global(i) { return self.constants.globals.get(i).storage; }
-        list.ArrayList<UInt64> entries! = list.ArrayList<UInt64>(decl.count + 1);
+        list.ArrayList<UInt64> entries! = list.ArrayList<UInt64>(decl.count + 2);
         entries.add(UInt64(t.index));
         Int? group! = null;
         if self.symbols.target(provider) is .extension(i) { group = i; }
@@ -840,6 +915,8 @@ public struct Frontend: Movable {
             guard self.method_adapter(p, id, pointer, self.functions.get(index)) is .some(adapter) else { return null; }
             entries.add(UInt64(adapter.index) + 1);
         }
+        guard self.drop_adapter(p, id, decl, t) is .some(drop) else { return null; }
+        entries.add(UInt64(drop.index) + 1);
         _ value = scalar.Constant(t = table, bits = UInt64(self.constants.fields.len()));
         for entry in entries.slice() { self.constants.fields.add(entry); }
         _ index = self.constants.globals.len();
@@ -852,7 +929,7 @@ public struct Frontend: Movable {
 
     ir.Value? trait_view(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
-        ast.AstId id, ast.ImplicitCallData call, Bool write
+        ast.AstId id, ast.ImplicitCallData call, Bool write, Bool owned
     ) {
         guard self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, call.base) is .trait_decl(i) else {
             self.reject(call.base, "trait_companion_receiver_not_trait", "expected a trait");
@@ -867,8 +944,11 @@ public struct Frontend: Movable {
             self.reject(id, "implicit_call_arity_mismatch", "expected one receiver");
             return null;
         }
-        guard self.take_address(p, body, block, locals, arg, write, true) is .some(value) else { return null; }
-        guard p.referent(body.type_of(value)) is .some(t) else {
+        _ input = if owned { self.expression(p, body, block, locals, arg, null) }
+            else { self.take_address(p, body, block, locals, arg, write, true) };
+        guard input is .some(value) else { return null; }
+        ir.Type? concrete = if owned { body.type_of(value) } else { p.referent(body.type_of(value)) };
+        guard concrete is .some(t) else {
             self.reject(arg, "trait_companion_bound_not_satisfied", "expected a borrowed trait implementation");
             return null;
         }
@@ -880,19 +960,21 @@ public struct Frontend: Movable {
             self.reject(arg, "trait_companion_bound_not_satisfied", "receiver does not implement trait");
             return null;
         }
-        _ view = decl.view(p, write);
+        _ view = if owned { decl.owned(p) } else { decl.view(p, write) };
         _ erased = aggregate.element(p.ctx$.ref(), view, 0)$.some();
         _ pointer = aggregate.element(p.ctx$.ref(), view, 1)$.some();
         guard self.table_address(p, body, block$.get(), id, decl, table, pointer, t, providers.slice())
             is .some(methods) else { return null; }
         ir.Value source! = value;
-        if (!write && p.loan_access(body.type_of(value)) == true) {
+        if (owned) {
+            source = p.box(body, block$.get(), value, loc);
+        } else if (!write && p.loan_access(body.type_of(value)) == true) {
             _ address = p.dereference(body, block$.get(), value, loc);
             _ shared = p.loan(t, false);
             source = p.unary(body, block$.get(), p.borrow, address, shared, loc);
         }
-        _ loan = p.unary(body, block$.get(), p.retype, source, erased, loc);
-        ir.Value[2] fields = [loan, methods];
+        _ handle = p.unary(body, block$.get(), p.retype, source, erased, loc);
+        ir.Value[2] fields = [handle, methods];
         return p.pack(body, block$.get(), view, fields[..], loc);
     }
 
@@ -913,6 +995,22 @@ public struct Frontend: Movable {
         _ slot = p.address_of(body, block, binding, loc);
         _ address = p.unary(body, block, p.memory.pointer, slot, raw, loc);
         return p.unary(body, block, p.memory.view, address, pointer, loc);
+    }
+
+    /// 借用堆上的具体对象，只复制表地址。借用来源沿字段和堆投影回到原拥有者。
+    ir.Value borrow_owner(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block,
+        ir.Value slot, traits.Declaration decl, Bool write, ir.Location loc
+    ) {
+        _ view = decl.view(p, write);
+        _ loan = aggregate.element(p.ctx$.ref(), view, 0)$.some();
+        _ table = p.field_address(body, block, slot, 1, loc);
+        _ methods = self.read(p, body, block, table, loc);
+        _ handle = p.field_address(body, block, slot, 0, loc);
+        _ address = p.pointee(body, block, handle, loc);
+        _ value = p.unary(body, block, p.borrow, address, loan, loc);
+        ir.Value[2] fields = [value, methods];
+        return p.pack(body, block, view, fields[..], loc);
     }
 
     ir.Value? dynamic_receiver(
@@ -940,20 +1038,27 @@ public struct Frontend: Movable {
 
     ir.Value? dynamic_call(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
-        ast.AstId id, ast.CallData call, ast.AstId name, ir.Value base, traits.Declaration decl
+        ast.AstId id, ast.CallData call, ast.AstId name, ir.Value base, traits.Declaration decl, Bool writable
     ) {
         guard decl.table is .some(table) && self.method_slot(decl, name, call.args.length) is .some(slot) else {
             self.reject(name, "unresolved_member_for_type", "unknown dynamic method");
             return null;
         }
         _ loc = self.location(name);
-        _ view = self.read(p, body, block$.get(), base, loc);
         _ method = self.functions.get(self.requirements.get(decl.first + slot - 1).index);
         _ write = p.loan_access(p.ctx.input(p.ctx.signature(method.call), 0)) == true;
+        _ element = p.element(body.type_of(base));
+        _ t = if element is .some(value) { value } else { body.type_of(base) };
+        _ owned = traits.is_owner(p.ctx$.ref(), t);
+        _ holder = if owned { self.addressable(p, body, block$.get(), base, loc) } else { base };
+        _ view = if owned { self.borrow_owner(p, body, block$.get(), holder, decl, write && writable, loc) }
+            else { self.read(p, body, block$.get(), base, loc) };
         guard self.dynamic_receiver(p, body, block$.get(), view, decl, name, write) is .some(receiver)
             else { return null; }
         _ fn = traits.table_slot(p, body, block$.get(), view, table, slot, loc);
-        return self.call_pointer(p, body, block, locals, id, call, fn, receiver);
+        _ result = self.call_pointer(p, body, block, locals, id, call, fn, receiver);
+        if (owned && element == null) { return self.finish_receiver(p, body, block, id, holder, result); }
+        return result;
     }
 
     ir.Type? value_type(
@@ -1090,6 +1195,10 @@ public struct Frontend: Movable {
             return self.slice_type(p, id, view, record, scope, owned, writable, use);
         }
         if (owned) {
+            if self.unit().get(layer.base).data is .named_type(named)
+                && self.companion(p, named, "Any") is .some(i) {
+                return self.companion_type(p, named, i, false, false, owned = true);
+            }
             guard self.value_type(p, layer.base, record, scope = scope, use = child) is .some(t)
                 else { return null; }
             return self.owner_type(p, id, t);
@@ -1388,6 +1497,10 @@ public struct Frontend: Movable {
             }
             if self.unit().get(layer.base).data is .type_ref(view) && view.layer == .slice {
                 return self.value_type(p, id);
+            }
+            if self.unit().get(layer.base).data is .named_type(named)
+                && self.companion(p, named, "Any") is .some(i) {
+                return self.companion_type(p, named, i, false, false, owned = true);
             }
             guard self.component_type(p, layer.base, false) is .some(t) else { return null; }
             return self.owner_type(p, id, t);
@@ -3179,17 +3292,30 @@ public struct Frontend: Movable {
         return true;
     }
 
-    Bool destructor(Self&! self, convert.Pipeline&! p, Int record, ast.AstId name, ast.AstId block) {
+    Int? declare_destructor(
+        Self&! self, convert.Pipeline&! p, Int owner, ir.Symbol symbol, ast.AstId name, ir.Type address,
+        Int? record = null, ast.AstId? block = null
+    ) {
         _ index = self.functions.len();
-        _ owner = self.records.ref_at(record).symbol;
-        _ entry = self.symbols.declare(p.ctx$.mut_ref(), self.current, "deinit", .function(index), false, owner);
-        guard entry is .some(symbol) else { return self.reject(name, "duplicate_def", "duplicate deinit"); }
-        ir.Type[1] inputs = [p.destination(self.records.ref_at(record).t$.some())];
-        _ signature = func.signature(p.ctx$.mut_ref(), symbol, p.functions.unit_type, inputs[..]);
-        _ call = p.destructor(inputs[0]);
-        self.functions.add(Declaration(owner = self.current, name = name, params = ast.AstRange(), block = block,
+        _ entry = self.symbols.declare(p.ctx$.mut_ref(), owner, "deinit", .function(index), false, symbol);
+        guard entry is .some(target) else {
+            self.reject_at(self.location(name, owner), "duplicate_def", "duplicate deinit");
+            return null;
+        }
+        ir.Type[1] inputs = [address];
+        _ signature = func.signature(p.ctx$.mut_ref(), target, p.functions.unit_type, inputs[..]);
+        _ call = p.destructor(address);
+        self.functions.add(Declaration(owner = owner, name = name, params = ast.AstRange(), block = block,
             record = record, constructor = false, destructor = true, required = 0, signature = signature,
             call = call));
+        return index;
+    }
+
+    Bool destructor(Self&! self, convert.Pipeline&! p, Int record, ast.AstId name, ast.AstId block) {
+        _ owner = self.records.ref_at(record).symbol;
+        _ address = p.destination(self.records.ref_at(record).t$.some());
+        guard self.declare_destructor(p, self.current, owner, name, address, record, block)
+            is .some(index) else { return false; }
         self.worklist.add(index);
         self.records.mut_ref_at(record).destructor = index;
         return true;
@@ -3836,8 +3962,13 @@ public struct Frontend: Movable {
         if (subject != result && ownership.loans.width(p.ctx$.ref(), result) != 0
             || annotation != null || self.active != null) {
             lifetimes.Resolver resolver! = self.resolver(p);
+            ir.Attribute? prototype! = null;
+            if instance && function_scope is .some(scope)
+                && self.templates.get(scope.index).prototype is .some(original) {
+                prototype = self.functions.get(original).signature;
+            }
             if (!resolver.loan_contract(p.ctx$.ref(), name, params, inputs.slice(), signature, result,
-                annotation, instance || bound_owner)) {
+                annotation, instance || bound_owner, prototype)) {
                 return false;
             }
         }
@@ -4222,7 +4353,7 @@ public struct Frontend: Movable {
             return self.anonymous.ref_at(index).clone_with(p.ctx$.mut_ref(), empty[..]);
         }
         ir.Attribute[1] attrs = [f.signature];
-        return ir.Body.create(p.ctx$.mut_ref(), p.source.func, self.location(f.name), attrs[..]);
+        return ir.Body.create(p.ctx$.mut_ref(), p.source.func, self.location(f.name, f.owner), attrs[..]);
     }
 
     /// 默认值、局部常量和编译期块在绑定后有独立的求值边界，暂时保留具体构图路径。
@@ -4592,6 +4723,12 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, cleanup.Plan&! plan, Int depth,
         ir.Value slot, ir.Type t, Bool initialized, ir.Location loc, Int? path = null
     ) {
+        if self.dynamic_owner(p, t) is .some(i) {
+            guard self.owner_destructor(p, i, t) is .some(index) else { return false; }
+            _ f = self.functions.get(index);
+            plan.add(p, body, block, depth, slot, .destroy(f.call, f.signature), initialized, loc, path);
+            return true;
+        }
         if mem.Slice.owned(p.ctx$.ref(), t) is .some(owner) {
             plan.add(p, body, block, depth, slot, .release, initialized, loc, path);
             if (!self.needs_drop(p, owner.element)) { return true; }
@@ -5574,7 +5711,13 @@ public struct Frontend: Movable {
         if self.dynamic_trait(p, t) is .some(i) {
             _ decl = self.traits.get(i);
             _ loc = self.location(name);
-            _ view = self.read(p, body, block, base, loc);
+            _ owned = traits.is_owner(p.ctx$.ref(), t);
+            if (owned && element == null) {
+                self.reject(name, "borrowed_value_escape", "borrow requires a live trait owner");
+                return null;
+            }
+            _ view = if owned { self.borrow_owner(p, body, block, base, decl, false, loc) }
+                else { self.read(p, body, block, base, loc) };
             writable$.set(false);
             if (string.equal(self.spelling(name), "receiver")) {
                 return self.dynamic_receiver(p, body, block, view, decl, name, false);
@@ -5938,8 +6081,9 @@ public struct Frontend: Movable {
         if data is .field_expr(field) { return self.member_type(p, body, locals, id, field); }
         if data is .type_implicit_call(call) {
             _ name = self.spelling(call.name);
-            if (string.equal(name, "ref") || string.equal(name, "mut_ref"))
+            if (string.equal(name, "ref") || string.equal(name, "mut_ref") || string.equal(name, "new"))
                 && self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, call.base) is .trait_decl(i) {
+                if (string.equal(name, "new")) { return self.traits.get(i).owned(p); }
                 return self.traits.get(i).view(p, string.equal(name, "mut_ref"));
             }
             if string.equal(name, "alloc") && self.scalar_type(p, call.base) is .some(t) {
@@ -5966,7 +6110,13 @@ public struct Frontend: Movable {
                 return p.referent(t);
             }
             if (string.equal(name, "ref") || string.equal(name, "mut_ref")) {
+                if p.referent(t) is .some(owner) && self.dynamic_owner(p, owner) is .some(i) {
+                    return self.traits.get(i).view(p, string.equal(name, "mut_ref"));
+                }
                 if (p.loan_access(t) != null || p.pointer(t) != null) { return t; }
+                if self.dynamic_owner(p, t) is .some(i) {
+                    return self.traits.get(i).view(p, string.equal(name, "mut_ref"));
+                }
                 if mem.Slice.owned(p.ctx$.ref(), t) is .some(owner) {
                     _ view = mem.Slice(element = owner.element, writable = string.equal(name, "mut_ref"),
                         sentinel = owner.sentinel);
@@ -6818,6 +6968,10 @@ public struct Frontend: Movable {
                 self.reject(base, "immutable_borrow_source", "cannot reborrow through a shared path");
                 return null;
             }
+            if p.referent(t) is .some(owner) && self.dynamic_owner(p, owner) is .some(i) {
+                _ slot = p.dereference(body, block$.get(), v, loc);
+                return self.borrow_owner(p, body, block$.get(), slot, self.traits.get(i), writable, loc);
+            }
             // 显式重借用保留句柄类型，但需要独立的使用区间，避免绑定新名字时移动父引用。
             _ handle = body.type_of(v);
             if (p.loan_access(handle) == true && p.referent(handle) != null) {
@@ -6833,6 +6987,13 @@ public struct Frontend: Movable {
         if (writable && !mutable) {
             self.reject(base, "immutable_borrow_source", "mutable borrow requires writable storage");
             return null;
+        }
+        if reference && known is .some(t) && self.dynamic_owner(p, t) is .some(i) {
+            guard slot is .some(v) else {
+                self.reject(base, "borrowed_value_escape", "borrow requires a live trait owner");
+                return null;
+            }
+            return self.borrow_owner(p, body, block$.get(), v, self.traits.get(i), writable, loc);
         }
         if reference && known is .some(t) && mem.Slice.owned(p.ctx$.ref(), t) is .some(owner) {
             guard slot is .some(v) else {
@@ -8083,8 +8244,9 @@ public struct Frontend: Movable {
         if data is .binary(binary) { return self.binary_value(p, body, block, locals, id, binary, hint); }
         if data is .type_implicit_call(call) {
             _ name = self.spelling(call.name);
-            if (string.equal(name, "ref") || string.equal(name, "mut_ref")) {
-                return self.trait_view(p, body, block, locals, id, call, string.equal(name, "mut_ref"));
+            if (string.equal(name, "ref") || string.equal(name, "mut_ref") || string.equal(name, "new")) {
+                return self.trait_view(p, body, block, locals, id, call,
+                    string.equal(name, "mut_ref"), string.equal(name, "new"));
             }
             if (string.equal(name, "alloc")) {
                 return self.allocate_buffer(p, body, block, locals, id, call);
@@ -8890,7 +9052,7 @@ public struct Frontend: Movable {
         _ t = if element is .some(value) { value } else { body.type_of(base) };
         _ loc = self.location(call.callee);
         if self.dynamic_trait(p, t) is .some(i) {
-            return self.dynamic_call(p, body, block, locals, id, call, name, base, self.traits.get(i));
+            return self.dynamic_call(p, body, block, locals, id, call, name, base, self.traits.get(i), writable);
         }
         if string.equal(self.spelling(name), "to_bits") && p.bits_type(t) is .some(raw) {
             if (call.type_args.length != 0 || call.args.length != 0) { self.unsupported(id); return null; }

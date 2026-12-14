@@ -57,6 +57,10 @@ cases="$cases|generic/fail/trait_companion_(bound_not_satisfied|receiver_not_tra
 cases="$cases|generic/fail/trait_(object_move_receiver_not_supported|vtable_type_private)"
 cases="$cases|constant/run/global_const_trait_(function|generic|mutable|object)"
 cases="$cases|constant/fail/global_const_trait_(external|function_escape|wrong_receiver)"
+cases="$cases|constant/run/global_const_trait_(extension_patterns|owned|owned_generic)"
+cases="$cases|generic/run/trait_object_(new_drop|owner_optional_payload_ref|owner_zero_sized_receiver)"
+cases="$cases|generic/run/trait_object_owner_ref_(dispatch|function_pointer|keeps_owner|method_args)"
+cases="$cases|package/check/trait_object_api_lib/lib|package/run/trait_object_api_app/main"
 cases="$cases|lifetime/check/trait_object_field_path_contract"
 cases="$cases|lifetime/fail/trait_object_(method_return_local_escape|field_path_contract_dead_field)"
 cases="$cases|generic/check/builtin_hashable_where_bound|generic/run/generic_trait_default_dispatch"
@@ -1357,10 +1361,27 @@ grep -Fq 'jiang.ownership.retype(' "$work/view.sema"
 grep -Fq 'core.mem.retype(' "$work/view.core"
 grep -Fq 'llvm.retype(' "$work/view.llvm"
 "$JIANGC" --emit-llvm -o "$work/view.ll" "$src_view"
-test "$(grep -Fc 'internal constant { i64, ptr, ptr }' "$work/view.ll")" -eq 2
+test "$(grep -Fc 'internal constant { i64, ptr, ptr, ptr }' "$work/view.ll")" -eq 2
 grep -Eq 'call i64 %v[0-9]+[(]\{ ptr, i64 \}' "$work/view.ll"
 "$JIANGC" --emit-llvm -o "$work/reuse.ll" test/rebuild/run/dynamic_view_reuse.jiang
-test "$(grep -Fc 'internal constant { i64, ptr }' "$work/reuse.ll")" -eq 1
+test "$(grep -Fc 'internal constant { i64, ptr, ptr }' "$work/reuse.ll")" -eq 1
+
+# 同一种实现只生成一张表。表尾的析构函数消费拥有者，先执行具体清理再释放堆存储。
+"$JIANGC" --emit-llvm -o "$work/owner-reuse.ll" test/rebuild/run/dynamic_owner_reuse.jiang
+test "$(grep -Fc 'internal constant { i64, ptr, ptr }' "$work/owner-reuse.ll")" -eq 1
+src_owner=test/lang/constant/run/global_const_trait_owned.jiang
+for stage in sema core llvm; do
+    "$JIANGC" --dump-"$stage" -o "$work/owner.$stage" "$src_owner"
+    grep -Fq '!core.mem.box<!core.mem.opaque<@Value>> =' "$work/owner.$stage"
+    test "$(grep -Fc '.call_indirect(' "$work/owner.$stage")" -eq 3
+    test "$(grep -Fc '.heap_free(' "$work/owner.$stage")" -eq 1
+done
+grep -Fq 'jiang.ownership.drop(' "$work/owner.sema"
+grep -Fq 'core.func.call_indirect(' "$work/owner.core"
+grep -Fq 'llvm.call_indirect(' "$work/owner.llvm"
+"$JIANGC" --emit-llvm -o "$work/owner.ll" "$src_owner"
+grep -Eq 'call void %v[0-9]+[(]ptr %v[0-9]+[)]' "$work/owner.ll"
+test "$(grep -Fc 'call void @free(' "$work/owner.ll")" -eq 1
 
 # 返回来源从第二个显式实参取得。各层保留契约，发射时仍只传接收者与两个引用。
 src_return=test/rebuild/run/dynamic_return_method.jiang

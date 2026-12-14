@@ -11,6 +11,7 @@ alias ast = syntax.ast;
 alias modules = import "./modules.jiang";
 alias sema = import "../dialect/jiang/sema";
 alias regions = import "./regions.jiang";
+alias traits = import "./traits.jiang";
 alias flow = ownership.regions;
 alias diagnostic = import "../diagnostic.jiang";
 alias list = import "../support/list.jiang";
@@ -117,7 +118,9 @@ public struct Resolver: Movable {
         // 未绑定的形参代表一个潜在来源，具体的物理借用叶子在实例化后展开。
         if (sema.parameter_symbol(ctx, t) != null) { return 1; }
         if sema.DependentArray.decode(ctx, t) is .some(a) { return self.positions(ctx, a.element); }
-        if mem.boxed(ctx, t) is .some(inner) { return self.positions(ctx, inner); }
+        if mem.boxed(ctx, t) is .some(inner) {
+            return if mem.is_opaque(ctx, inner) { 1 } else { self.positions(ctx, inner) };
+        }
         if sema.optional_element(ctx, self.flag, t) is .some(inner) { return self.positions(ctx, inner); }
         if ownership.loans.borrowed_element(ctx, t) is .some(inner) { return 1 + self.positions(ctx, inner); }
         if self.schema_index(ctx, t) is .some(index) { return self.schemas.get(index)$.some().positions(); }
@@ -404,6 +407,13 @@ public struct Resolver: Movable {
         return selection.count;
     }
 
+    /// 擦除时，一个拥有者位置承接具体类型中的全部来源。普通返回仍要求形状相同。
+    Bool compatible(self, ir.Context& ctx, Selection source, Selection target) {
+        if (self.public_count(ctx, target) == self.public_count(ctx, source)) { return true; }
+        if target.t is .some(t) && traits.is_owner(ctx, t) { return true; }
+        return false;
+    }
+
     Void connect_source(
         Self&! self, ir.Context& ctx, ir.Attribute signature, Int param, ir.Type input, ir.Type result,
         Selection selected, Selection target, Int? owner = null
@@ -458,14 +468,23 @@ public struct Resolver: Movable {
         return null;
     }
 
+    /// 形参从模板的抽象借用位置特化为无借用类型时，仅移除原声明已确认的那条来源。
+    Bool eliminated(self, ir.Attribute? prototype, Int param) {
+        guard prototype is .some(signature) else { return false; }
+        for edge in self.contracts.sources.slice() {
+            if (edge.signature == signature && edge.parameter == param && edge.target == null) { return true; }
+        }
+        return false;
+    }
+
     Bool life_source(
         Self&! self, ir.Context& ctx, ast.AstId id, ast.AstRange params, ir.Type[]& inputs,
-        ir.Attribute signature, ir.Type result, Selection target, Int? owner
+        ir.Attribute signature, ir.Type result, Selection target, Int? owner, ir.Attribute? prototype
     ) {
         _ node = self.unit().get(id).data;
         if node is .lifetime_expression_meet(pair) {
-            return self.life_source(ctx, pair.left, params, inputs, signature, result, target, owner)
-                && self.life_source(ctx, pair.right, params, inputs, signature, result, target, owner);
+            return self.life_source(ctx, pair.left, params, inputs, signature, result, target, owner, prototype)
+                && self.life_source(ctx, pair.right, params, inputs, signature, result, target, owner, prototype);
         }
         if node is .lifetime_expression_product(product) {
             if (self.public_count(ctx, target) != product.items.length) {
@@ -474,7 +493,9 @@ public struct Resolver: Movable {
             for Int i in 0..product.items.length {
                 _ child = self.unit().child_at(product.items, i);
                 _ part = if product.items.length == 1 { target } else { Selection(start = target.start + i) };
-                if (!self.life_source(ctx, child, params, inputs, signature, result, part, owner)) { return false; }
+                if (!self.life_source(ctx, child, params, inputs, signature, result, part, owner, prototype)) {
+                    return false;
+                }
             }
             return true;
         }
@@ -488,9 +509,10 @@ public struct Resolver: Movable {
         _ input = inputs[i];
         guard self.project(ctx, input, data.type_ref, n.projections) is .some(selected) else { return false; }
         if (selected.count == 0) {
+            if (owner == null && n.projections.length == 0 && self.eliminated(prototype, i)) { return true; }
             return self.reject(id, "empty_lifetime_contract_position", "source carries no borrow");
         }
-        if (self.public_count(ctx, target) != self.public_count(ctx, selected)) {
+        if (!self.compatible(ctx, selected, target)) {
             return self.reject(id, "incompatible_lifetime_shapes", "source and target regions differ");
         }
         self.connect_source(ctx, signature, i, input, result, selected, target, owner);
@@ -499,7 +521,7 @@ public struct Resolver: Movable {
 
     Bool explicit_contract(
         Self&! self, ir.Context& ctx, ast.AstRange clauses, ast.AstRange params, ir.Type[]& inputs,
-        ir.Attribute signature, ir.Type result, Bool instance
+        ir.Attribute signature, ir.Type result, Bool instance, ir.Attribute? prototype
     ) {
         _ first = self.contracts.bounds.len();
         _ returns = self.contracts.sources.len();
@@ -537,7 +559,9 @@ public struct Resolver: Movable {
                 return self.reject(id, "duplicate_life_target", "lifetime target is already constrained");
             }
             targets.add((owner, target));
-            if (!self.life_source(ctx, c.source, params, inputs, signature, t, target, owner)) { return false; }
+            if (!self.life_source(ctx, c.source, params, inputs, signature, t, target, owner, prototype)) {
+                return false;
+            }
         }
         self.contracts.finish(signature, first, returns);
         return true;
@@ -545,18 +569,22 @@ public struct Resolver: Movable {
 
     public Bool loan_contract(
         Self&! self, ir.Context& ctx, ast.AstId name, ast.AstRange params, ir.Type[]& inputs,
-        ir.Attribute signature, ir.Type result, ast.AstId? annotation, Bool instance = false
+        ir.Attribute signature, ir.Type result, ast.AstId? annotation, Bool instance = false,
+        ir.Attribute? prototype = null
     ) {
         if (annotation == null && self.positions(ctx, result) == 0) { return true; }
         if annotation is .some(id) {
             _ node = self.unit().get(id).data;
             if node is .lifetime_contract_attribute(_) { return true; }
             guard node is .life_attribute(attr) else { return self.unsupported(id); }
-            return self.explicit_contract(ctx, attr.clauses, params, inputs, signature, result, instance);
+            return self.explicit_contract(ctx, attr.clauses, params, inputs, signature, result, instance, prototype);
         }
         Int? root! = null;
         for Int i in 0..inputs.length {
-            if (self.positions(ctx, inputs[i]) == 0) { continue; }
+            if (self.positions(ctx, inputs[i]) == 0) {
+                if (self.eliminated(prototype, i)) { return true; }
+                continue;
+            }
             if (root != null) { root = null; break; }
             root = i;
             if i == 0 && ownership.loans.loan_kind(ctx, inputs[i]) != null
@@ -569,7 +597,7 @@ public struct Resolver: Movable {
             _ target = Selection(start = 0, count = self.positions(ctx, result), t = result);
             // 形参的公开位置数只有绑定后才确定。此处仍要求来源唯一，在具体实例中再核对形状。
             if (sema.parameter_symbol(ctx, result) != null || sema.parameter_symbol(ctx, input) != null
-                || self.public_count(ctx, selected) == self.public_count(ctx, target)) {
+                || self.compatible(ctx, selected, target)) {
                 self.connect_source(ctx, signature, i, input, result, selected, target);
                 return true;
             }

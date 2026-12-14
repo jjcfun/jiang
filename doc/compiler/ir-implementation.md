@@ -320,11 +320,15 @@ done
   这一运行时策略仍待语言层确认。
 - [借用型 Trait 对象](../../test/rebuild/run/dynamic_view_dispatch.jiang)保存接收者借用和只读方法表地址。
   泛型模板以 `jiang.sema.method_table` 记录需求。实例化后，同一 Trait、具体类型和实现共用一张表。
-  表头保存本次编译内的类型标识，后续各槽保存普通适配函数地址。适配函数先核对
+  表头保存本次编译内的类型标识，随后是方法适配函数，表尾是析构入口。方法适配函数先核对
   [独立接收者](../../test/lang/constant/fail/global_const_trait_wrong_receiver.jiang)的类型标识，再恢复具体借用。
   `jiang.ownership.retype` 保留读写权限和[内部借用来源](../../test/rebuild/fail/dynamic_view_nested.jiang)，
   经 `core.mem.retype` 下降。编译期和运行时都通过 `call_indirect` 调用目标。
-  当前支持显式借用接收者和固定签名，方法重载按名称与参数个数区分。方法泛型和拥有型对象待接入。
+  当前支持显式借用接收者和固定签名，方法重载按名称与参数个数区分。方法泛型待接入。
+- [拥有型 Trait 对象](../../test/rebuild/run/dynamic_owner_reuse.jiang)保存擦除类型的堆句柄和同一张方法表的地址。
+  从拥有者借用时，来源沿堆投影回到原位置。内部借用合并为一个公开位置，检查冲突时仍区分[各来源的权限](../../test/rebuild/run/dynamic_owner_mixed.jiang)。
+  移动和覆盖沿用原有清理标记。析构入口通过表尾的函数恢复具体堆句柄，
+  复用[字段析构与释放](../../test/rebuild/run/dynamic_owner_nested.jiang)路径。
 - [方法指针](../../test/rebuild/run/dynamic_return_method.jiang)用 `#core.func.contract` 携带 `#jiang.sema.life`。
   `jiang.ownership` 按形参和借用位置追踪返回来源、验证参数间的寿命约束。接收者内部来源合并到擦除借用，
   其余形参保留[字段精度](../../test/rebuild/run/dynamic_return_field.jiang)。契约参与类型匹配，不占 ABI 参数。

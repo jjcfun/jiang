@@ -65,7 +65,10 @@ public Int width(ir.Context& ctx, ir.Type t) {
     // 未绑定的形参代表一个抽象借用位置。实例化后按实参重新计算，可能展开为零个或多个。
     if (sema.parameter_symbol(ctx, t) != null) { return 1; }
     // 所有者的堆地址由位置路径保护，只有对象内携带的借用参与契约。
-    if mem.boxed(ctx, t) is .some(inner) { return width(ctx, inner); }
+    if mem.boxed(ctx, t) is .some(inner) {
+        // 擦除后的堆对象将内部来源合并为一个抽象位置，借用视图仍只公开接收者。
+        return if mem.is_opaque(ctx, inner) { 1 } else { width(ctx, inner) };
+    }
     // 引用和切片的第零项表示地址。对象或元素内部的借用从第一项开始。
     if borrowed_element(ctx, t) is .some(inner) { return 1 + width(ctx, inner); }
     if aggregate.ArrayType.decode(ctx, t) is .some(a) { return a.length * width(ctx, a.element); }
@@ -247,10 +250,11 @@ public struct Ops: Copyable {
     }
 }
 
-/// 接收者只能在具体借用与不透明借用之间转换，借用能力必须相同。
+/// 擦除或恢复接收者时必须保持句柄种类和借用权限。
 Int verify_retype(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
     _ sig = ctx.signature(op);
-    if (loan_kind(ctx, ctx.input(sig, 0), sig.dialect) == null) { return 1; }
+    _ input = ctx.input(sig, 0);
+    if (loan_kind(ctx, input, sig.dialect) == null && mem.boxed(ctx, input) == null) { return 1; }
     return mem.verify_erasure(ctx, op, attrs);
 }
 
@@ -795,12 +799,26 @@ struct Graph: Movable {
         // 析构函数可以访问记录中的全部借用。单独释放分配不读取内部字段。
         if (name == effects.drop || name == effects.borrow || name == ops.views.borrow) {
             _ t = place.element_type(ctx, ops.places, body.type_of(body.input(op, 0)))$.some();
-            self.read_parts(ctx, body, ops, op, contracts, width(ctx, t), name != effects.drop);
+            if (name == effects.borrow && mem.is_opaque(ctx, t)) {
+                // 通过擦除拥有者借用时，内部来源与堆地址共同约束借用的第零个位置。
+                self.read_parts(ctx, body, ops, op, contracts, 1, false);
+            } else { self.read_parts(ctx, body, ops, op, contracts, width(ctx, t), name != effects.drop); }
         }
         // 类型擦除后只剩一个可见借用位置，接收者内部的全部来源也必须随它存活。
         if (name == ops.retype) {
             _ input = body.input(op, 0);
             _ result = body.result(op);
+            if (mem.boxed(ctx, body.type_of(input)) != null) {
+                // 盒的地址不属于借用位置。擦除时合并全部来源，恢复时展开到具体对象的所有位置。
+                _ inputs = width(ctx, body.type_of(input));
+                _ outputs = width(ctx, body.type_of(result));
+                for Int i in 0..inputs {
+                    for Int j in 0..outputs {
+                        self.connect(Part(value = result, leaf = j), Part(value = input, leaf = i));
+                    }
+                }
+                return self.inputs(ctx, body, ops, op, name, 0);
+            }
             for Int i in 1..width(ctx, body.type_of(input)) {
                 self.connect(Part(value = result), Part(value = input, leaf = i));
             }
@@ -1261,6 +1279,21 @@ struct Graph: Movable {
         return true;
     }
 
+    /// 已擦除的拥有者没有固定的字段权限。只在来源相交时检查具体借用，
+    /// 共享字段不会因同一对象内另一个字段独占了不同位置而失去共享权限。
+    Bool exclusive_overlap(
+        self, ir.Context& ctx, ir.Body& body, Ops ops, Part[]& erased, Part[]& other
+    ) {
+        list.ArrayList<Part> path! = list.ArrayList<Part>();
+        for part in erased {
+            _ t = access_type(ctx, body.type_of(part.value), part.leaf);
+            if (writable(ctx, t) != true) { continue; }
+            self.trace(part, path$.mut_ref());
+            if (self.overlap(ctx, body, ops, path.slice(), other)) { return true; }
+        }
+        return false;
+    }
+
     /// 同一调用的实参同时生效，即使该调用也是它们最后一次使用。
     Bool arguments_overlap(
         self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op, list.ArrayList<Part>&! path
@@ -1270,9 +1303,13 @@ struct Graph: Movable {
             _ a = body.input(op, i);
             _ t = body.type_of(a);
             for Int leaf in 0..width(ctx, t) {
-                if (writable(ctx, access_type(ctx, t, leaf)) != true) { continue; }
+                _ source = access_type(ctx, t, leaf);
+                _ erased = mem.is_opaque(ctx, source);
+                if (writable(ctx, source) != true && !erased) { continue; }
                 self.trace(Part(value = a, leaf = leaf), path);
-                if (self.overlaps_argument(ctx, body, ops, op, i, path.slice(), other$.mut_ref())) { return true; }
+                if (self.overlaps_argument(ctx, body, ops, op, i, path.slice(), other$.mut_ref(), erased)) {
+                    return true;
+                }
             }
         }
         return false;
@@ -1280,14 +1317,15 @@ struct Graph: Movable {
 
     Bool overlaps_argument(
         self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op, Int except,
-        Part[]& path, list.ArrayList<Part>&! other
+        Part[]& path, list.ArrayList<Part>&! other, Bool erased
     ) {
         for Int j in 0..body.input_count(op) {
             if (j == except) { continue; }
             _ b = body.input(op, j);
             for Int k in 0..width(ctx, body.type_of(b)) {
                 self.trace(Part(value = b, leaf = k), other);
-                if (self.overlap(ctx, body, ops, path, other.slice())) { return true; }
+                if (!self.overlap(ctx, body, ops, path, other.slice())) { continue; }
+                if (!erased || self.exclusive_overlap(ctx, body, ops, path, other.slice())) { return true; }
             }
         }
         return false;
@@ -1327,7 +1365,10 @@ struct Graph: Movable {
         Part[]& views, UInt64 live, Int? start
     ) {
         // 普通共享引用可观察原位置的新值。经父引用写入和重新独占借用仍需等待子引用结束。
-        Bool direct! = ctx.prototype(body.name(access.op)) == ops.effects.store;
+        _ kind = ctx.prototype(body.name(access.op));
+        Bool direct! = kind == ops.effects.store;
+        _ erased = !access.write && (ops.invokes(kind) || kind == ops.effects.drop)
+            && mem.is_opaque(ctx, access_type(ctx, body.type_of(access.base.value), access.base.leaf));
         for v in path { if (writable(ctx, body.type_of(v.value)) != null) { direct = false; break; } }
         list.ArrayList<Part> other! = list.ArrayList<Part>();
         for Int i in 0..views.length {
@@ -1337,14 +1378,20 @@ struct Graph: Movable {
             if (contains(path, view)) { continue; }
             if body.definition(view.value) is .result(op, _) && op == access.op { continue; }
             _ t = access_type(ctx, body.type_of(view.value), view.leaf);
-            if (!access.write && writable(ctx, t) != true) { continue; }
+            _ hidden = mem.is_opaque(ctx, t);
+            _ shared = !access.write && writable(ctx, t) != true;
+            if (shared && !hidden && !erased) { continue; }
             self.trace(view, other$.mut_ref());
             if (!self.overlap(ctx, body, ops, path, other.slice())) { continue; }
+            _ exclusive = hidden && self.exclusive_overlap(ctx, body, ops, other.slice(), path);
+            if (shared && !exclusive && !(erased && self.exclusive_overlap(ctx, body, ops, path, other.slice()))) {
+                continue;
+            }
             if start is .some(offset) && !self.linear(path) {
                 _ slot = self.saved.get(offset + i).slot.value;
                 if (self.slots_disjoint(ctx, body, ops, path, other.slice(), access.op, slot)) { continue; }
             }
-            if (direct && (writable(ctx, t) == null || loan_kind(ctx, t) == Kind.shared_borrow)
+            if (direct && !exclusive && (writable(ctx, t) == null || loan_kind(ctx, t) == Kind.shared_borrow)
                 && !self.invalidates_projection(ctx, body, ops, access.op, other.slice())) { continue; }
             return true;
         }
