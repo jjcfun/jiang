@@ -24,6 +24,9 @@ cases="$cases|constant/run/comptime_block_(value|statement|nested|return|const_c
 cases="$cases|constant/fail/(local_const_(mutable|assignment|runtime)|float_cast_(infinity|nan|overflow))"
 cases="$cases|constant/fail/(recursive_global_const(_function|_transitive)?|comptime_(branch_quota|recursion_limit))"
 cases="$cases|constant/fail/comptime_block_runtime"
+cases="$cases|constant/fail/global_static_initializer_(assert|call|runtime_read)"
+cases="$cases|literal/fail/(bool|float)_literal_to_int"
+cases="$cases|runtime/run/global_variable_read_write|import/check/global_symbol_(a|b)"
 cases="$cases|comptime/check/comptime_identifier_names"
 cases="$cases|comptime/run/(inactive_branch_assert|local_eval|top_level_local_statement|top_level_scope)"
 cases="$cases|comptime/fail/(inactive_branch_type_error|top_level_assert|top_level_const_hidden)"
@@ -72,6 +75,22 @@ if "$JIANGC" -o "$work/bad-const" test/rebuild/fail/const_assert.jiang 2>"$work/
 grep -qx comptime_assertion_failed "$work/const.err"
 grep -Eq 'const_assert.jiang:5:[0-9]+' "$work/const.err"
 test ! -e "$work/bad-const"
+
+static=test/rebuild/run/static_init.jiang
+for stage in lang core llvm; do
+  "$JIANGC" "--dump-$stage" -o "$work/static.$stage" "$static"
+done
+grep -Fq 'jiang.place.global() #core.mem.binding<@counter,' "$work/static.lang"
+grep -Fq 'core.mem.address_of() #core.mem.binding<@counter,' "$work/static.core"
+grep -Fq 'llvm.global() #core.mem.binding<@counter,' "$work/static.llvm"
+"$JIANGC" --emit-llvm -o "$work/static.ll" "$static"
+grep -Eq '^@g[0-9]+ = internal global i(32|64) 21$' "$work/static.ll"
+grep -Eq '^@g[0-9]+ = internal constant i(32|64) 20$' "$work/static.ll"
+grep -Eq '^@g[0-9]+ = internal global i(32|64) 0$' "$work/static.ll"
+if grep -Eq 'global_ctors|call .*@f0\(' "$work/static.ll"; then exit 1; fi
+if "$JIANGC" -o "$work/no-global" test/rebuild/fail/static_write.jiang 2>"$work/global.err"; then exit 1; fi
+grep -qx comptime_global_not_supported "$work/global.err"
+test ! -e "$work/no-global"
 
 deferred=test/rebuild/run/deferred.jiang
 "$JIANGC" --function choose --dump-lang -o "$work/deferred.lang" "$deferred"

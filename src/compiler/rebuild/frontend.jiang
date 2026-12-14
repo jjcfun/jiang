@@ -32,9 +32,9 @@ struct Declaration: Copyable {
 }
 
 struct Global: Copyable {
-    ast.AstId name;
-    ast.AstId initializer;
+    ast.GlobalData syntax;
     ir.Type? expected;
+    ir.Attribute? storage! = null;
     scalar.Constant? value! = null;
     Bool evaluating! = false;
 }
@@ -55,6 +55,7 @@ struct FunctionScope: Movable {
     ir.Type? result!;
     Bool evaluating! = false;
     Bool explicit_block! = false;
+    Bool global_initializer! = false;
     ir.Block? yield_block! = null;
     list.ArrayList<Binding> bindings!;
     flow.LoopTargets? loop!;
@@ -129,15 +130,17 @@ public struct Frontend: Movable {
             return self.unsupported(id);
         }
         if self.unit.get(item.body).data is .global_decl(g) {
-            if (!g.is_const || g.mutable_binding) { return self.unsupported(item.body); }
-            guard g.initializer is .some(rhs) else {
+            if (g.is_const && g.mutable_binding) {
+                return self.reject(g.name, "mutable_const_binding", "const binding cannot be mutable");
+            }
+            if (g.is_const && g.initializer == null) {
                 return self.reject(g.name, "const_requires_initializer", "const requires an initializer");
             }
             _ expected = self.scalar_type(p, g.type_ref);
-            if (expected == null && !(self.unit.get(g.type_ref).data is .infer_type)) {
+            if (expected == null && (!g.is_const || !(self.unit.get(g.type_ref).data is .infer_type))) {
                 return self.unsupported(g.type_ref);
             }
-            self.globals.add(Global(name = g.name, initializer = rhs, expected = expected));
+            self.globals.add(Global(syntax = g, expected = expected));
             return true;
         }
         guard self.unit.get(item.body).data is .function_decl(f) else { return self.unsupported(item.body); }
@@ -186,7 +189,12 @@ public struct Frontend: Movable {
         g.evaluating = true;
         self.globals.set(index, g);
         Binding[0] empty = [];
-        _ result = self.evaluate_value(p, g.initializer, g.expected, empty[..]);
+        scalar.Constant? result! = null;
+        if g.syntax.initializer is .some(rhs) {
+            result = self.evaluate_value(p, rhs, g.expected, empty[..], !g.syntax.is_const);
+        } else {
+            result = scalar.Constant(t = g.expected$.some(), bits = 0);
+        }
         g.evaluating = false;
         g.value = result;
         self.globals.set(index, g);
@@ -208,20 +216,22 @@ public struct Frontend: Movable {
     }
 
     scalar.Constant? evaluate_value(
-        Self&! self, convert.Pipeline&! p, ast.AstId id, ir.Type? expected, Binding[]& outer
+        Self&! self, convert.Pipeline&! p, ast.AstId id, ir.Type? expected, Binding[]& outer,
+        Bool global_initializer = false
     ) {
         if (self.evaluation_depth >= 128) {
             self.reject(id, "comptime_recursion_limit", "constant dependency depth exceeded");
             return null;
         }
         self.evaluation_depth += 1;
-        _ value = self.initializer(p, id, expected, outer);
+        _ value = self.initializer(p, id, expected, outer, global_initializer);
         self.evaluation_depth -= 1;
         return value;
     }
 
     scalar.Constant? initializer(
-        Self&! self, convert.Pipeline&! p, ast.AstId id, ir.Type? expected, Binding[]& outer
+        Self&! self, convert.Pipeline&! p, ast.AstId id, ir.Type? expected, Binding[]& outer,
+        Bool global_initializer = false
     ) {
         _ loc = self.location(id);
         ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.initializer, loc);
@@ -230,6 +240,7 @@ public struct Frontend: Movable {
         ir.Block block! = body.add_block(region, empty[..]);
         FunctionScope locals! = FunctionScope(expected);
         locals.evaluating = true;
+        locals.global_initializer = global_initializer;
         // 保留同名遮蔽，但不能把外层函数的 SSA 值带入独立的求值区域。
         for item in outer {
             if item.value is .constant(_) { locals.bindings.add(item); }
@@ -241,6 +252,9 @@ public struct Frontend: Movable {
         Int remaining! = 10000;
         UInt64[0] args = [];
         guard self.execute(p, body$.ref(), null, args[..], remaining$.mut_ref(), 0) is .some(bits) else {
+            if (global_initializer) {
+                self.reject(id, "global_initializer_not_constant", "global initializer must produce a static value");
+            }
             return null;
         }
         return scalar.Constant(t = locals.result$.some(), bits = bits);
@@ -297,7 +311,9 @@ public struct Frontend: Movable {
     }
 
     Void execution_error(Self&! self, ir.Location loc, evaluate.Event event) {
-        if event is .quota {
+        if event is .global_access {
+            self.reject_at(loc, "comptime_global_not_supported", "runtime global is unavailable during evaluation");
+        } else if event is .quota {
             self.reject_at(loc, "comptime_branch_quota_exceeded", "compile-time operation quota exceeded");
         } else if event is .trap(reason) && reason == .invalid_cast {
             self.reject_at(loc, "comptime_invalid_cast", "invalid compile-time conversion");
@@ -714,6 +730,10 @@ public struct Frontend: Movable {
                 return null;
             }
             if self.global_index(p, id) is .some(index) {
+                if self.globals.get(index).storage is .some(attr) {
+                    _ slot = p.address_of(body, block$.get(), attr, loc);
+                    return self.read(p, body, block$.get(), slot, loc);
+                }
                 guard self.global_value(p, index, id) is .some(c) else { return null; }
                 return self.materialize(p, body, block$.get(), c, loc);
             }
@@ -776,21 +796,31 @@ public struct Frontend: Movable {
         return body.result(op);
     }
 
+    ir.Value? assignment_slot(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope& locals, ast.AstId target
+    ) {
+        if self.lookup(locals, target) is .some(binding) {
+            if binding is .local(slot) { return slot; }
+            if binding is .runtime { self.runtime_capture(locals, target); return null; }
+        } else if self.global_index(p, target) is .some(index) {
+            _ g = self.globals.get(index);
+            if g.syntax.mutable_binding && g.storage is .some(attr) {
+                return p.address_of(body, block, attr, self.location(target));
+            }
+        } else {
+            self.reject(target, "unresolved_value", "unknown value");
+            return null;
+        }
+        self.reject(target, "immutable_assignment_target", "cannot assign to an immutable binding");
+        return null;
+    }
+
     Bool assign(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.AssignData stmt
     ) {
         if (!(self.unit.get(stmt.target).data is .name_expr(_))) { return self.unsupported(stmt.target); }
-        guard self.lookup(locals, stmt.target) is .some(binding) else {
-            if (self.global_index(p, stmt.target) != null) {
-                return self.reject(stmt.target, "immutable_assignment_target", "cannot assign to const");
-            }
-            return self.reject(stmt.target, "unresolved_value", "unknown value");
-        }
-        if binding is .runtime { return self.runtime_capture(locals, stmt.target); }
-        guard binding is .local(slot) else {
-            return self.reject(stmt.target, "immutable_assignment_target", "cannot assign to const");
-        }
+        guard self.assignment_slot(p, body, block$.get(), locals, stmt.target) is .some(slot) else { return false; }
         _ address = body.type_of(slot);
         guard p.element(address) is .some(t) else {
             return self.reject(stmt.target, "immutable_assignment_target", "cannot assign to an immutable binding");
@@ -835,6 +865,9 @@ public struct Frontend: Movable {
             value = self.expression(p, body, block, locals, node, hint);
             guard value is .some(v) else { return p.terminated(body, block$.get()) && self.diagnostics.empty(); }
             if (locals.result != null && body.type_of(v) != locals.result) {
+                if (locals.global_initializer && !locals.explicit_block) {
+                    return self.reject(node, "global_initializer_type_mismatch", "global initializer type mismatch");
+                }
                 if (locals.evaluating && !locals.explicit_block) {
                     return self.reject(node, "initializer_type_mismatch", "const initializer has incompatible type");
                 }
@@ -1128,6 +1161,10 @@ public struct Frontend: Movable {
         if (ir.verify(p.ctx$.ref(), body) != null || (function && !p.source.matches(p.ctx$.ref(), body))) {
             return self.reject_at(loc, "invalid_function", "invalid source function");
         }
+        _ global = body.name(body.root()) == p.globals.global;
+        if (global && p.globals.initial_value(p.ctx$.ref(), body, p.source.ret) == null) {
+            return self.reject_at(loc, "invalid_global", "global initializer type does not match storage");
+        }
         if p.check_initialization(body) is .some(issue) {
             switch issue.problem {
                 .uninitialized => {
@@ -1148,11 +1185,32 @@ public struct Frontend: Movable {
             if p.to_core.convert(p.ctx$.ref(), body) is .some(issue) {
                 return self.reject_at(issue.location, "core_conversion_failed", "cannot lower to core operations");
             }
+            if (global && p.memory.globals.initial_value(p.ctx$.ref(), body, p.functions.ret) == null) {
+                return self.reject_at(loc, "invalid_global", "invalid core global");
+            }
             if (function && !p.functions.matches(p.ctx$.ref(), body)) {
                 return self.reject_at(loc, "invalid_core_function", "invalid core function");
             }
         }
         return true;
+    }
+
+    Bool lower_global(
+        Self&! self, convert.Pipeline&! p, ir.Attribute binding, scalar.Constant value,
+        ir.Location loc, Output output, std.StringBuilder&! text
+    ) {
+        ir.Attribute[1] attrs = [binding];
+        ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.globals.global, loc, attrs[..]);
+        _ region = body.region(body.root(), 0);
+        ir.Type[0] empty = [];
+        _ block = body.add_block(region, empty[..]);
+        _ initial = self.materialize(p, body$.mut_ref(), block, value, loc);
+        ir.Value[1] values = [initial];
+        _ ret = p.ret(value.t);
+        body.append(p.ctx$.ref(), block, ret, values[..], loc);
+        if (!self.validate(p, body$.mut_ref(), output)) { return false; }
+        if (output == .check) { return true; }
+        return self.write_body(p, body$.mut_ref(), output, text);
     }
 
     Bool lower(
@@ -1177,20 +1235,34 @@ public struct Frontend: Movable {
             if (!self.validate(p, body$.mut_ref(), output)) { return false; }
             if (output == .check) { return true; }
         }
+        return self.write_body(p, body$.mut_ref(), output, text);
+    }
+
+    Bool write_body(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, Output output, std.StringBuilder&! text
+    ) {
+        _ loc = body.location(body.root());
         if (output == .llvm_ir || output == .assembly) {
-            if p.to_llvm.convert(p.ctx$.ref(), body$.mut_ref()) is .some(issue) {
+            if p.to_llvm.convert(p.ctx$.ref(), body) is .some(issue) {
                 return self.reject_at(issue.location, "llvm_conversion_failed", "cannot lower to LLVM operations");
             }
-            if (!p.target.functions.matches(p.ctx$.ref(), body$.ref())) {
+            if (body.name(body.root()) == p.target.memory.globals.global) {
+                if (p.target.memory.globals.initial_value(p.ctx$.ref(), body, p.target.functions.ret) == null) {
+                    return self.reject_at(loc, "invalid_global", "invalid LLVM global");
+                }
+            } else if (!p.target.functions.matches(p.ctx$.ref(), body)) {
                 return self.reject_at(loc, "invalid_llvm_function", "invalid LLVM function");
             }
         }
         if (output == .assembly) {
-            if (!emit.function(text, p.ctx$.ref(), body$.ref(), p.target)) {
+            _ ok = if body.name(body.root()) == p.target.memory.globals.global {
+                emit.global(text, p.ctx$.ref(), body, p.target)
+            } else { emit.function(text, p.ctx$.ref(), body, p.target) };
+            if (!ok) {
                 return self.reject_at(loc, "llvm_emission_failed", "cannot emit LLVM IR");
             }
         } else {
-            _ dump = ir.format_body(p.ctx$.ref(), body$.ref());
+            _ dump = ir.format_body(p.ctx$.ref(), body);
             text.append(dump.bytes());
         }
         return true;
@@ -1203,11 +1275,15 @@ public struct Frontend: Movable {
         for Int i in 0..root.items.length {
             if (!self.declare(p$.mut_ref(), self.unit.child_at(root.items, i))) { return false; }
         }
-        // 函数与常量共享顶层名称空间，先登记所有签名，再允许前向引用。
-        for g in self.globals.slice() {
-            if (p.ctx.declare(null, self.spelling(g.name)) == null) {
-                return self.reject(g.name, "duplicate_declaration", "duplicate global name");
+        // 函数、常量和静态存储共享顶层名称空间。使用点只依赖已声明的存储类型。
+        for Int i in 0..self.globals.len() {
+            Global g! = self.globals.get(i);
+            guard p.ctx.declare(null, self.spelling(g.syntax.name)) is .some(symbol) else {
+                return self.reject(g.syntax.name, "duplicate_declaration", "duplicate global name");
             }
+            if (g.syntax.is_const) { continue; }
+            g.storage = p.global_binding(symbol, g.expected$.some(), g.syntax.mutable_binding);
+            self.globals.set(i, g);
         }
         if selected is .some(name) {
             if (output == .assembly) { return self.reject(id, "partial_program", "expected all function bodies"); }
@@ -1229,8 +1305,11 @@ public struct Frontend: Movable {
                 if (self.evaluate_value(p$.mut_ref(), item, unit, empty[..]) == null) { return false; }
             }
             for Int i in 0..self.globals.len() {
-                _ name = self.globals.get(i).name;
-                if (self.global_value(p$.mut_ref(), i, name) == null) { return false; }
+                _ g = self.globals.get(i);
+                guard self.global_value(p$.mut_ref(), i, g.syntax.name) is .some(value) else { return false; }
+                guard g.storage is .some(attr) else { continue; }
+                _ loc = self.location(g.syntax.name);
+                if (!self.lower_global(p$.mut_ref(), attr, value, loc, output, text)) { return false; }
             }
         }
         for Int i in 0..self.functions.len() {
