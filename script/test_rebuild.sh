@@ -267,6 +267,7 @@ cases="$cases|function/check/default_parameter_(constructor_named_arg|explicit_a
 cases="$cases|function/run/(named_argument_equals|default_parameter_(call|expression|named_reorder|named_skip))"
 cases="$cases|function/fail/named_argument_(colon_removed|duplicate|positional_after_named|type_mismatch|unknown)"
 cases="$cases|function/fail/default_parameter_(required_missing|positional_no_skip|type_mismatch)"
+cases="$cases|function/run/reference_return_receiver_method"
 cases="$cases|function/run/member_field_method_same_name|ownership/fail/explicit_self_parameter_not_first"
 cases="$cases|ownership/check/(movable_nominal_explicit_move|copyable_default_movable)"
 cases="$cases|ownership/check/forget_movable_without_runtime_drop"
@@ -1157,6 +1158,16 @@ if grep -Fq '@unused' "$work/demand.core"; then exit 1; fi
 grep -Fq 'jiang.sema.layout(' "$work/width.sema"
 "$JIANGC" --dump-core -o "$work/width.core" test/rebuild/run/generic_function_layout.jiang
 if grep -Fq 'jiang.sema.layout(' "$work/width.core"; then exit 1; fi
+
+# 每个接收者和方法实参组合只生成一个实例。未调用的方法只在源级检查。
+src=test/rebuild/run/generic_method_demand.jiang
+"$JIANGC" --function Number.add --dump-sema -o "$work/generic_method.sema" "$src"
+grep -Fq '@Number::@add::@M' "$work/generic_method.sema"
+grep -Fq '@Number::@N' "$work/generic_method.sema"
+"$JIANGC" --dump-core -o "$work/generic_method.core" "$src"
+test "$(grep -c '^core.func.func(.*@Number::@instance.*::@add::@instance' "$work/generic_method.core")" -eq 4
+test "$(grep -c 'core.func.call(.*@Number::@instance.*::@add::@instance' "$work/generic_method.core")" -eq 5
+if grep -Eq '@unused|jiang.sema.(const_read|const_param)' "$work/generic_method.core"; then exit 1; fi
 
 # 约束决定模板中的移动语义，绑定可复制的整数不能改写为隐式复制。
 src=test/rebuild/run/where_recursive.jiang

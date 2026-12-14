@@ -428,6 +428,8 @@ IR 框架不依赖任何预置方言。
 `jiang.ownership` 都依赖 `ir`。`jiang.sema` 通过 `core.cf`、`core.func`、`core.aggregate` 和 `jiang.place`
 验证控制流和构造调用。`core.aggregate` 与 `jiang.sema` 均依赖 `core.arith` 提供的整数类型。
 `jiang.place`、`jiang.ownership` 和 `core.mem` 依赖 `core.aggregate`。
+`jiang.ownership` 通过 `jiang.sema` 识别类型形参和常量读取。模板检查为类型形参保留一个抽象借用位置，
+实例绑定后按实参展开或消去该位置。
 通过聚合入口可用 `dialect.core.arith` 或 `dialect.jiang.place` 引用相同模块。
 [`jiang.ownership` 的包配置](../../src/compiler/dialect/jiang/ownership/package.jiang) 同时声明
 `ir = "../../../ir"` 和 `place = "../place"`，源码通过 `import ir;` 和 `import place;` 使用它们。
@@ -519,6 +521,10 @@ IR 框架提供会话内的方言登记与函数体构造。
 从值实参和返回上下文推导、内建移动与复制约束。形参符号隶属于声明。
 `Instance.key` 驻留声明和有序实参，类型槽存类型，常量槽存类型和完整位模式。
 跨模块别名、编译期调用和运行期调用共享实例身份。
+[泛型方法](../../test/rebuild/run/generic_method_demand.jiang)的声明位于接收者符号下。
+方法实参只绑定方法自己的形参，接收者绑定提供外层类型与常量。`value.method(args...)` 自动传入 `self`，
+[`Type.method(receiver, args...)`](../../test/rebuild/run/generic_method_explicit.jiang) 从首个实参绑定 `self`。
+两种写法复用相同的签名和实例。
 检查[模板](../../test/rebuild/run/generic_function_demand.jiang)时只查询被调函数签名。
 具体调用第一次到达某个实例时才把函数体加入队列，[互递归](../../test/rebuild/run/generic_function_recursive.jiang)
 只引用已有签名。当前限制为连续 64 层新实例，用于终止实参类型不断增长的递归。
