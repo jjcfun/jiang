@@ -29,17 +29,22 @@ public struct Cell: Copyable {
     public ir.Type element;
     public UInt64 bits!;
     public Bool live! = true;
+    public Bool initialized! = true;
+    public Int? parent = null;
+    public Int position = 0;
 }
 
 public struct Frame: Movable {
     list.ArrayList<UInt64> values!;
     public list.ArrayList<UInt64> arguments!;
+    list.ArrayList<Int> path!;
     public ir.Operation cursor!;
 
     public init(self, ir.Body& body, UInt64[]& args) {
         self.values = list.ArrayList<UInt64>(body.value_count());
         for Int i in 0..body.value_count() { self.values.add(0); }
         self.arguments = list.ArrayList<UInt64>();
+        self.path = list.ArrayList<Int>();
         _ entry = body.entry(body.region(body.root(), 0))$.some();
         assert(args.length == body.argument_count(entry));
         for Int i in 0..args.length { self.values.set(body.argument(entry, i).index, args[i]); }
@@ -81,15 +86,62 @@ public struct Frame: Movable {
         self.cursor = body.next(self.cursor)$.some();
     }
 
+    /// 从根位置沿当前记录值访问，投影不会缓存创建时的字段值。写入只复制路径经过的记录，
+    /// 已经传出或作为常量保存的旧值继续使用原来的字段序列。
+    UInt64 access_path(
+        Self&! self, ir.Context& ctx, list.ArrayList<Cell>&! cells, list.ArrayList<UInt64>&! fields,
+        Int root, UInt64? replacement
+    ) {
+        UInt64 bits! = cells.get(root).bits;
+        if (self.path.empty()) {
+            if replacement is .some(value) {
+                cells.mut_ref_at(root).bits = value;
+                cells.mut_ref_at(root).initialized = true;
+            }
+            return bits;
+        }
+        // 确定赋值检查禁止从未初始化根读取。整值初始化必定覆盖先前字段写入，右值的副作用已经执行。
+        if (!cells.get(root).initialized) {
+            self.path.clear();
+            return bits;
+        }
+        ir.Type t! = cells.get(root).element;
+        Int? link! = null;
+        while !self.path.empty() {
+            _ child = cells.get(self.path.pop());
+            Int start! = Int(bits);
+            if (replacement != null) {
+                _ next = fields.len();
+                _ count = ctx.arguments(t).length - 1;
+                for Int i in 0..count { fields.add(fields.get(start + i)); }
+                if link is .some(index) { fields.set(index, UInt64(next)); }
+                else { cells.mut_ref_at(root).bits = UInt64(next); }
+                start = next;
+            }
+            link = start + child.position;
+            bits = fields.get(link$.some());
+            t = child.element;
+        }
+        if replacement is .some(value) { fields.set(link$.some(), value); }
+        return bits;
+    }
+
     Event? access(
-        Self&! self, convert.Pipeline& p, ir.Body& body, list.ArrayList<Cell>&! cells, Bool write
+        Self&! self, convert.Pipeline& p, ir.Body& body, list.ArrayList<Cell>&! cells,
+        list.ArrayList<UInt64>&! fields, Bool write
     ) {
         _ op = self.cursor;
         // 地址最低位保留原存储的只读限制，视图转换不会丢失这项限制。
         _ raw = self.input(body, 0);
         _ index = Int(raw >> 1);
-        Cell&! cell = cells.mut_ref_at(index);
-        if (!cell.live) { return Event.access_error(.expired); }
+        _ cell = cells.get(index);
+        Int root! = index;
+        while cells.get(root).parent is .some(parent) {
+            if (!cells.get(root).live) { return Event.access_error(.expired); }
+            self.path.add(root);
+            root = parent;
+        }
+        if (!cells.get(root).live) { return Event.access_error(.expired); }
         _ t = if write { body.type_of(body.input(op, 1)) } else { body.type_of(body.result(op)) };
         if (cell.element != t) {
             guard arith.scalar_width(p.ctx$.ref(), p.numbers, t) is .some(width) else {
@@ -101,9 +153,13 @@ public struct Frame: Movable {
         }
         if (write) {
             if ((raw & 1) != 0) { return Event.access_error(.readonly); }
-            cell.bits = self.input(body, 1);
+            _ value = self.input(body, 1);
+            self.access_path(p.ctx$.ref(), cells, fields, root, value);
             self.cursor = body.next(op)$.some();
-        } else { self.resume(body, cell.bits); }
+        } else {
+            _ bits = self.access_path(p.ctx$.ref(), cells, fields, root, null);
+            self.resume(body, bits);
+        }
         return null;
     }
 
@@ -152,13 +208,22 @@ public struct Frame: Movable {
                 _ t = p.element(body.type_of(body.result(op)))$.some();
                 _ bits = if kind == p.memory.alloc_init { self.input(body, 0) } else { UInt64(0) };
                 _ index = cells.len();
-                cells.add(Cell(element = t, bits = bits));
+                cells.add(Cell(element = t, bits = bits, initialized = kind == p.memory.alloc_init));
                 self.resume(body, UInt64(index) << 1);
+                continue;
+            }
+            if (kind == p.memory.field) {
+                _ base = self.input(body, 0);
+                _ position = aggregate.index_of(p.ctx$.ref(), body.attrs(op)[0])$.some();
+                _ element = p.element(body.type_of(body.result(op)))$.some();
+                _ next = cells.len();
+                cells.add(Cell(element = element, bits = 0, parent = Int(base >> 1), position = position));
+                self.resume(body, (UInt64(next) << 1) | (base & 1));
                 continue;
             }
             _ write = kind == p.memory.store || kind == p.memory.write;
             if (write || kind == p.memory.load || kind == p.memory.read) {
-                if self.access(p, body, cells, write) is .some(error) { return error; }
+                if self.access(p, body, cells, fields, write) is .some(error) { return error; }
                 continue;
             }
             if (kind == p.memory.pointer || kind == p.memory.view) {

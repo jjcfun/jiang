@@ -25,6 +25,7 @@ cases="$cases|type/check/raw_pointer_low_level_ops|type/fail/(addr|cast)_require
 cases="$cases|type/fail/(unsafe_call_requires_context|cast_type_arg_required|pointer_operation_base_required)"
 cases="$cases|type/fail/(pointer_set_(requires_mutable_pointee|type_mismatch)|void_pointer_(get|set))"
 cases="$cases|constant/run/(local_const_value|comptime_finite_recursion)"
+cases="$cases|constant/run/local_const_aggregate"
 cases="$cases|constant/run/comptime_block_(value|statement|nested|return|const_context)"
 cases="$cases|constant/fail/(local_const_(mutable|assignment|runtime)|float_cast_(infinity|nan|overflow))"
 cases="$cases|constant/fail/(recursive_global_const(_function|_transitive)?|comptime_(branch_quota|recursion_limit))"
@@ -48,6 +49,7 @@ cases="$cases|nominal/fail/struct_default_constructor_(duplicate_field|field_typ
 cases="$cases|nominal/fail/struct_default_constructor_(positional_arg|unknown_field)"
 cases="$cases|nominal/fail/recursive_struct_field|ownership/fail/copyable_field_requires_copyable"
 cases="$cases|package/check/(source_dependency_base/base|tail_cross_module_lib/tail_cross_module_lib)"
+cases="$cases|package/check/public_api_exported_alias_(lib/(internal|lib)|app/main)"
 cases="$cases|package/run/tail_cross_module_app/main"
 cases="$cases|package/fail/(cross_package_file_app|dependency_cycle_a|directory_module_bare)/main"
 cases="$cases|package/fail/directory_module_(entry_file|file|foreign_boundary|library_path)"
@@ -217,6 +219,21 @@ grep -Fq ' = extractvalue { i64, i64 }' "$work/record.ll"
 grep -Fq ' = phi { { i64, i64 }, i1 }' "$work/record.ll"
 "$JIANGC" --emit-llvm -o "$work/record-storage.ll" test/rebuild/run/record_storage.jiang
 grep -Fq 'internal global { { i64, double }, i1, {  } }' "$work/record-storage.ll"
+
+# 对有地址的记录只访问目标字段。复合赋值前后的读取与写入共享同一条位置链。
+project=test/rebuild/run/field_order.jiang
+for stage in lang core llvm; do
+  "$JIANGC" --function main "--dump-$stage" -o "$work/field.$stage" "$project"
+done
+grep -Fq 'jiang.place.field(' "$work/field.lang"
+grep -Fq 'core.mem.field(' "$work/field.core"
+grep -Fq 'llvm.field(' "$work/field.llvm"
+if grep -Fq 'core.aggregate.extract(' "$work/field.core"; then exit 1; fi
+"$JIANGC" --emit-llvm -o "$work/field.ll" "$project"
+grep -Fq 'getelementptr { i64, i64, i64 }, ptr @g' "$work/field.ll"
+"$JIANGC" --emit-llvm -o "$work/field-nested.ll" test/rebuild/run/field_alias.jiang
+grep -Fq 'getelementptr { { i64, i64 } }, ptr %v' "$work/field-nested.ll"
+grep -Fq 'getelementptr { i64, i64 }, ptr %v' "$work/field-nested.ll"
 
 static=test/rebuild/run/static_init.jiang
 for stage in lang core llvm; do

@@ -65,8 +65,15 @@ done
   `core.aggregate.pack/extract`，再由 `llvm.pack/extract` 发射 `insertvalue`、`extractvalue`。
 - [嵌套记录](../../test/rebuild/run/record_values.jiang)可按值传参、返回和合流。
   [局部与全局存储](../../test/rebuild/run/record_storage.jiang)支持整值读写。全局记录需要显式初值。
-  检查 `Copyable` 字段约束及常量、全局和临时值的字段移出限制。局部部分移动、字段赋值、方法、
+  检查 `Copyable` 字段约束及常量、全局和临时值的字段移出限制。局部部分移动、方法、
   自定义构造器和完整借用检查尚未接入。
+- [嵌套字段写入](../../test/rebuild/run/field_update.jiang)要求绑定和路径中每个字段都可写。
+  有存储的字段使用 `jiang.place.field → core.mem.field → llvm.field`，最终发射 `getelementptr`。
+  纯值字段仍使用 `extract`。两条路径由公共聚合方言验证相同的布局、字段索引及结果类型。
+  [复合赋值](../../test/rebuild/run/field_order.jiang)只解析一次左侧位置，在执行右侧前读取旧值，
+  之后只写目标字段。取标量字段的裸指针也沿用这条位置链。
+- [编译期字段地址](../../test/rebuild/run/field_alias.jiang)保留父位置和字段索引，始终从根位置访问最新的值。
+  写入时只复制路径上的记录，其他副本仍指向原来的不可变字段序列。调用帧退出时字段地址随根位置失效。
 - `Bool`、`Int`、`UInt` 和 8、16、32、64 位整数共用函数与运算的转换规则。字长整数与同宽
   定长整数有各自的类型。字面量按上下文确定类型，已定型的值不做隐式提升。
 - `Float16`、`Float32`（`Float`）、`Float64`（`Double`）使用 `core.arith.f`。
@@ -92,11 +99,13 @@ done
   循环头用块参数接收初值和回边索引。`while` 回到完整条件的入口，`continue` 的目标随嵌套层次恢复。
 - 有初值的不可变绑定直接引用 SSA 值。已初始化的可变形参和局部变量使用 `jiang.place.parameter`
   与 `jiang.place.local`，读写使用 `jiang.ownership.copy` 与 `jiang.place.store`。
-  当前只支持可复制标量。离开块后恢复外层绑定，对外层位置的写入仍然可见。
+  离开块后恢复外层绑定，对外层位置的写入仍然可见。
 - 无初值的显式类型声明使用 `jiang.place.uninit` 或 `jiang.place.uninit_mut`。
   [确定赋值分析](../../src/compiler/dialect/jiang/ownership/initialization.jiang)在函数体通过结构验证后、
   位置操作转换前运行。同一个位置在所有到达路径上都已写入时才能读取。对不可变位置，
   任何到达路径上已有写入时都禁止再次赋值。复合赋值必须先读后写。声明位于循环内时每次重新开始。
+  [单独写入字段](../../test/rebuild/run/field_deferred.jiang)不算作整值初始化。沿用位置的 SSA 使用链，
+  在字段读取、指针取址和复合赋值的隐含读取处检查根位置。对照编译器漏检了最后一种读取。
   分析沿实际后继合并状态，不推断条件恒真、循环次数或不同条件间的逻辑关系。
   见[分支合流](../../test/rebuild/run/deferred.jiang)和[循环回边](../../test/rebuild/fail/deferred_continue.jiang)。
 - 存储操作经 `core.mem` 降到 `llvm`，保持地址类型及其元素参数，发射时将地址表示为 `ptr`。
@@ -241,7 +250,7 @@ Operation  builtin.module
 IR 框架不依赖任何预置方言。
 
 每个方言均为独立的 `.module`。`core.arith`、`core.aggregate`、`core.cf`、`jiang.lang`、`jiang.place` 和
-`jiang.ownership` 都依赖 `ir`。`jiang.lang` 还依赖 `core.cf`。
+`jiang.ownership` 都依赖 `ir`。`jiang.lang` 还依赖 `core.cf`，`jiang.place` 和 `core.mem` 依赖 `core.aggregate`。
 通过聚合入口可用 `dialect.core.arith` 或 `dialect.jiang.place` 引用相同模块。
 [`jiang.ownership` 的包配置](../../src/compiler/dialect/jiang/ownership/package.jiang) 同时声明
 `ir = "../../../ir"` 和 `place = "../place"`，源码通过 `import ir;` 和 `import place;` 使用它们。

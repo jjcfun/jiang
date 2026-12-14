@@ -221,7 +221,8 @@ public struct Frontend: Movable {
         for Int i in 0..group.fields.length {
             _ field = self.unit().child_at(group.fields, i);
             guard self.unit().get(field).data is .field_declarator(f) else { return self.unsupported(field); }
-            _ entry = records.Field(name = f.name, t = t, exported = exported, default_value = f.default_value);
+            _ entry = records.Field(name = f.name, t = t, exported = exported,
+                writable = f.mutable_binding, default_value = f.default_value);
             if (!self.records.mut_ref_at(index).add(self.graph, entry)) {
                 return self.reject(f.name, "duplicate_def", "duplicate field");
             }
@@ -645,17 +646,17 @@ public struct Frontend: Movable {
         return t;
     }
 
-    ir.Value? binding_value(
+    /// 返回值或位置，直到最后一个字段才读取可变存储，避免为单个字段复制整个记录。
+    ir.Value? binding_base(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope& locals,
         ast.AstId id, Bound binding
     ) {
         _ loc = self.location(id);
-        if binding is .local(v) { return self.read(p, body, block, v, loc); }
+        if binding is .local(v) { return v; }
         if binding is .constant(c) { return self.materialize(p, body, block, c, loc); }
         if binding is .global(index) {
             if self.globals.get(index).storage is .some(attr) {
-                _ slot = p.address_of(body, block, attr, loc);
-                return self.read(p, body, block, slot, loc);
+                return p.address_of(body, block, attr, loc);
             }
             guard self.global_value(p, index, id) is .some(c) else { return null; }
             return self.materialize(p, body, block, c, loc);
@@ -664,14 +665,7 @@ public struct Frontend: Movable {
         return null;
     }
 
-    ir.Value? project(
-        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, ir.Value base, ast.AstId name,
-        Bool requires_copy
-    ) {
-        guard self.record_index(p, body.type_of(base)) is .some(index) else {
-            self.reject(name, "unresolved_member_for_type", "expected a record");
-            return null;
-        }
+    Int? select_field(Self&! self, Int index, ast.AstId name) {
         _ record = self.records.ref_at(index);
         guard record.find(self.graph, self.spelling(name)) is .some(i) else {
             self.reject(name, "unresolved_member_for_type", "unknown field");
@@ -681,10 +675,29 @@ public struct Frontend: Movable {
             self.reject(name, "private_access", "field is private");
             return null;
         }
+        return i;
+    }
+
+    ir.Value? project(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, ir.Value base, ast.AstId name,
+        Bool requires_copy, Bool&! writable
+    ) {
+        _ element = p.element(body.type_of(base));
+        _ t = if element is .some(value) { value } else { body.type_of(base) };
+        guard self.record_index(p, t) is .some(index) else {
+            self.reject(name, "unresolved_member_for_type", "expected a record");
+            return null;
+        }
+        guard self.select_field(index, name) is .some(i) else { return null; }
+        _ record = self.records.ref_at(index);
         if requires_copy && self.record_index(p, record.fields.get(i).t) is .some(child)
             && !self.records.ref_at(child).copyable {
             self.reject(name, "projection_move_not_allowed", "cannot move a field out of this value");
             return null;
+        }
+        if (element != null) {
+            if (!record.fields.get(i).writable) { writable$.set(false); }
+            return p.field_address(body, block, base, i, self.location(name));
         }
         return p.extract(body, block, base, i, self.location(name));
     }
@@ -1159,21 +1172,9 @@ public struct Frontend: Movable {
         ast.AstId base, Bool writable
     ) {
         _ loc = self.location(base);
-        ir.Value? slot! = null;
-        if self.unit().get(base).data is .name_expr(_) {
-            if self.lookup(locals, base) is .some(binding) {
-                if binding is .local(v) && p.element(body.type_of(v)) != null { slot = v; }
-            } else if self.resolve(p, locals, base) is .hidden {
-                self.reject(base, "private_access", "declaration is private");
-                return null;
-            } else if self.resolve(p, locals, base) is .global(index) {
-                _ g = self.globals.get(index);
-                if g.syntax.mutable_binding && g.storage is .some(attr) {
-                    slot = p.address_of(body, block$.get(), attr, loc);
-                }
-            }
-        }
-        _ mutable = if slot is .some(address) { p.writable_slot(body, address) } else { false };
+        Bool mutable! = false;
+        ir.Value? slot! = self.storage_slot(p, body, block$.get(), locals, base, mutable$.mut_ref());
+        if (!self.store.diagnostics.empty()) { return null; }
         if (writable && !mutable) {
             self.reject(base, "immutable_borrow_source", "mutable borrow requires writable storage");
             return null;
@@ -1282,22 +1283,28 @@ public struct Frontend: Movable {
         if data is .unary(unary) { return self.unary_value(p, body, block, locals, id, unary, hint); }
         if data is .field_expr(field) && !field.optional_chain {
             guard self.expression(p, body, block, locals, field.base, null, true) is .some(base) else { return null; }
-            return self.project(p, body, block$.get(), base, field.name, !projecting);
+            Bool writable! = false;
+            _ field_value = self.project(p, body, block$.get(), base, field.name, !projecting, writable$.mut_ref());
+            guard field_value is .some(value) else { return null; }
+            if (projecting) { return value; }
+            return self.read(p, body, block$.get(), value, loc);
         }
         if data is .name_expr(_) || data is .name(_) {
             ast.AstRange rest! = ast.AstRange();
             if self.receiver(p, locals, id, rest$.mut_ref()) is .some(binding) {
-                _ value = self.binding_value(p, body, block$.get(), locals, id, binding);
+                _ value = self.binding_base(p, body, block$.get(), locals, id, binding);
+                Bool writable! = false;
                 guard value is .some(v) else { return null; }
                 ir.Value result! = v;
                 for Int i in 0..rest.length {
                     _ part = self.unit().child_at(rest, i);
                     _ copy = !projecting && i + 1 == rest.length && !(binding is .local(_));
-                    _ projected = self.project(p, body, block$.get(), result, part, copy);
+                    _ projected = self.project(p, body, block$.get(), result, part, copy, writable$.mut_ref());
                     guard projected is .some(field) else { return null; }
                     result = field;
                 }
-                return result;
+                if (projecting) { return result; }
+                return self.read(p, body, block$.get(), result, loc);
             }
             _ target = self.resolve(p, locals, id);
             if target is .module_ref(_) && locals.selecting {
@@ -1305,7 +1312,10 @@ public struct Frontend: Movable {
             }
             if target is .hidden { self.reject(id, "private_access", "declaration is private"); return null; }
             if target is .global(index) {
-                return self.binding_value(p, body, block$.get(), locals, id, .global(index));
+                _ value = self.binding_base(p, body, block$.get(), locals, id, .global(index));
+                guard value is .some(v) else { return null; }
+                if (projecting) { return v; }
+                return self.read(p, body, block$.get(), v, loc);
             }
             if target is .missing { self.missing_name = true; }
             self.reject(id, "unresolved_value", "unknown value");
@@ -1392,25 +1402,53 @@ public struct Frontend: Movable {
         return body.result(op);
     }
 
-    ir.Value? assignment_slot(
-        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope& locals, ast.AstId target
+    ir.Value? root_slot(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope& locals,
+        ast.AstId target, Bound binding, Bool&! writable
     ) {
-        if self.lookup(locals, target) is .some(binding) {
-            if binding is .local(slot) { return slot; }
-            if binding is .runtime { self.runtime_capture(locals, target); return null; }
-        } else {
-            _ found = self.resolve(p, locals, target);
-            if found is .hidden { self.reject(target, "private_access", "declaration is private"); return null; }
-            guard found is .global(index) else {
-                self.reject(target, "unresolved_value", "unknown value");
-                return null;
-            }
-            _ g = self.globals.get(index);
-            if g.syntax.mutable_binding && g.storage is .some(attr) {
-                return p.address_of(body, block, attr, self.location(target));
-            }
+        if binding is .local(v) && p.element(body.type_of(v)) != null {
+            writable$.set(!p.single_assignment(body, v));
+            return v;
         }
-        self.reject(target, "immutable_assignment_target", "cannot assign to an immutable binding");
+        if binding is .global(index) {
+            _ g = self.globals.get(index);
+            guard g.storage is .some(attr) else { return null; }
+            writable$.set(g.syntax.mutable_binding);
+            return p.address_of(body, block, attr, self.location(target));
+        }
+        if binding is .runtime { self.runtime_capture(locals, target); }
+        return null;
+    }
+
+    /// 赋值和裸指针取址共用位置解析。纯值没有存储，只有只读取址时允许物化临时位置。
+    ir.Value? storage_slot(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope& locals,
+        ast.AstId target, Bool&! writable
+    ) {
+        _ data = self.unit().get(target).data;
+        if data is .field_expr(field) && !field.optional_chain {
+            guard self.storage_slot(p, body, block, locals, field.base, writable) is .some(v) else { return null; }
+            return self.project(p, body, block, v, field.name, false, writable);
+        }
+        if (!(data is .name_expr(_))) { return null; }
+        ast.AstRange rest! = ast.AstRange();
+        if self.receiver(p, locals, target, rest$.mut_ref()) is .some(binding) {
+            guard self.root_slot(p, body, block, locals, target, binding, writable) is .some(v) else { return null; }
+            ir.Value slot! = v;
+            for Int i in 0..rest.length {
+                _ part = self.unit().child_at(rest, i);
+                _ field = self.project(p, body, block, slot, part, false, writable);
+                guard field is .some(next) else { return null; }
+                slot = next;
+            }
+            return slot;
+        }
+        _ found = self.resolve(p, locals, target);
+        if found is .hidden { self.reject(target, "private_access", "declaration is private"); return null; }
+        if found is .global(index) {
+            return self.root_slot(p, body, block, locals, target, .global(index), writable);
+        }
+        self.reject(target, "unresolved_value", "unknown value");
         return null;
     }
 
@@ -1418,12 +1456,17 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.AssignData stmt
     ) {
-        if (!(self.unit().get(stmt.target).data is .name_expr(_))) { return self.unsupported(stmt.target); }
-        guard self.assignment_slot(p, body, block$.get(), locals, stmt.target) is .some(slot) else { return false; }
-        _ address = body.type_of(slot);
-        guard p.element(address) is .some(t) else {
-            return self.reject(stmt.target, "immutable_assignment_target", "cannot assign to an immutable binding");
+        _ target = self.unit().get(stmt.target).data;
+        if (!(target is .name_expr(_) || target is .field_expr(_))) { return self.unsupported(stmt.target); }
+        Bool writable! = false;
+        _ position = self.storage_slot(p, body, block$.get(), locals, stmt.target, writable$.mut_ref());
+        if (!self.store.diagnostics.empty()) { return false; }
+        // 不可变的延迟初始化绑定只允许整值初始化一次，由控制流分析检查写入次数。
+        guard position is .some(slot) && (writable || p.single_assignment(body, slot)) else {
+            return self.reject(stmt.target, "immutable_assignment_target", "cannot assign to an immutable place");
         }
+        _ address = body.type_of(slot);
+        _ t = p.element(address)$.some();
         _ loc = self.location(id);
         _ compound = operators.compound(stmt.op);
         ir.Value? before! = null;
