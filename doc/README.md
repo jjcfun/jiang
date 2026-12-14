@@ -19,7 +19,8 @@
 ## 编译器开发文档
 
 - [编译器架构](architecture.md)：阶段边界、store 规则和源码目录约定。
-- [IR Framework 与跨语言方言复用（草案）](compiler/ir-framework.md) 讨论 Jiang 与自定义语言如何共享语义查询和方言下降流程。
+- [IR Framework 与跨语言方言复用（草案）](compiler/ir-framework.md) 介绍 IR 结构、方言职责和按需下降。
+- [IR 实现与验证记录](compiler/ir-implementation.md) 收录构建命令、用例和对照编译器的迁移记录。
 - [编译器开发流程](develop.md)：常规版本自举、上一版 release 编译器依赖和破坏性升级时的
   双 worktree 流程。
 - [compiler/](compiler/)：各阶段的详细设计，包括 AST、resolve、Semantic Model、type check、JIL、
