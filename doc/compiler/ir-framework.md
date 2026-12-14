@@ -99,7 +99,11 @@ done
 - [词法作用域](../../test/rebuild/run/capture_scope.jiang)在首次转换前检查。前端记录每个块构图时产生的操作范围
   和所属存储。不可变绑定需要取址时，物化位置跟随原绑定。借用分析沿使用链检查来源是否已离开作用域。
   引用槽的版本活跃性检查是否越过作用域边界，避免[下一轮循环](../../test/rebuild/fail/capture_iteration.jiang)
-  继续读取上一轮的局部借用。聚合内的引用和间接调用契约待接入。
+  继续读取上一轮的局部借用。
+- [结构体借用契约](../../src/compiler/dialect/jiang/ownership/regions.jiang)将公开 region 解析为借用字段间的关系。
+  直接调用根据签名逐位置传播来源，记录的打包、投影和整值移动沿用同一组字段编号。
+  [嵌套记录](../../test/rebuild/run/region_nested.jiang)可以按名称重排公开位置。
+  间接调用、独占引用字段和引用所指对象的独立契约待接入。
 - [整值移动](../../test/rebuild/run/loan_reinit.jiang)使用位置的初始化数据流，记录每条路径是否可能已移出。
   移动时检查是否仍有活跃借用，重新初始化后恢复读取权限。枚举判别值转换只读标签。
 - [部分移动](../../test/rebuild/run/path_nested.jiang)按局部根位置和静态字段路径跟踪。记录字段、元组元素和数组

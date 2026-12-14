@@ -4,11 +4,15 @@
 
 import ir;
 import mem;
+import place;
 import aggregate;
 alias string = import "../../../support/string.jiang";
 alias list = import "../../../support/list.jiang";
 alias liveness = import "./liveness.jiang";
 alias initialization = import "./initialization.jiang";
+
+alias Part = liveness.Part;
+alias regions = import "./regions.jiang";
 
 public enum Kind {
     copy_value,
@@ -43,9 +47,30 @@ public Bool? writable(ir.Context& ctx, ir.Type t) {
     return null;
 }
 
-public struct Source: Copyable {
-    public ir.Attribute signature;
-    public Int parameter;
+/// 以字段声明次序展开物理借用位置。公开的 region 顺序由前端解析为这些位置间的关系。
+public Int width(ir.Context& ctx, ir.Type t) {
+    if (writable(ctx, t) != null) { return 1; }
+    if (aggregate.identity(ctx, t) == null) { return 0; }
+    return offset(ctx, t, aggregate.product_size(ctx, t)$.some());
+}
+
+Int offset(ir.Context& ctx, ir.Type t, Int field) {
+    Int count! = 0;
+    for Int i in 0..field { count += width(ctx, aggregate.element(ctx, t, i)$.some()); }
+    return count;
+}
+
+/// 恢复记录中实际保存的引用或切片类型，避免把切片当作普通共享引用。
+ir.Type leaf_type(ir.Context& ctx, ir.Type t, Int leaf) {
+    if (aggregate.identity(ctx, t) == null) { return t; }
+    Int start! = 0;
+    for Int i in 0..aggregate.product_size(ctx, t)$.some() {
+        _ item = aggregate.element(ctx, t, i)$.some();
+        _ end = start + width(ctx, item);
+        if (leaf < end) { return leaf_type(ctx, item, leaf - start); }
+        start = end;
+    }
+    return t;
 }
 
 /// 构图时一个词法块连续产生的操作范围，跨越其中创建的所有基本块。仅在首次改写前使用。
@@ -78,6 +103,9 @@ public struct Scope: Movable {
 
 public struct Ops: Copyable {
     public mem.SliceOps views;
+    public ir.Dialect places;
+    public ir.OperationName pack;
+    public ir.OperationName extract;
     public initialization.Accesses effects;
     public ir.OperationName call;
     public ir.OperationName ret;
@@ -123,17 +151,17 @@ public struct Issue: Copyable {
 }
 
 struct Link: Copyable {
-    ir.Value child;
-    ir.Value parent;
+    Part child;
+    Part parent;
 }
 
 struct Access: Copyable {
     ir.Operation op;
-    ir.Value base;
+    Part base;
     Bool write;
 }
 
-Bool contains(ir.Value[]& values, ir.Value v) {
+Bool contains(Part[]& values, Part v) {
     for value in values { if (v == value) { return true; } }
     return false;
 }
@@ -168,8 +196,8 @@ ir.Operation? next_use(ir.Body& body, ir.Value v, ir.Operation access) {
 struct Graph: Movable {
     list.ArrayList<Link> links!;
     list.ArrayList<liveness.Write> saved!;
-    list.ArrayList<ir.Operation> loads!;
-    list.ArrayList<ir.Value> views!;
+    list.ArrayList<liveness.Read> loads!;
+    list.ArrayList<Part> views!;
     list.ArrayList<ir.Operation> globals!;
     list.ArrayList<Access> accesses!;
     list.ArrayList<ir.Operation> returns!;
@@ -177,14 +205,14 @@ struct Graph: Movable {
     init(self) {
         self.links = list.ArrayList<Link>();
         self.saved = list.ArrayList<liveness.Write>();
-        self.loads = list.ArrayList<ir.Operation>();
-        self.views = list.ArrayList<ir.Value>();
+        self.loads = list.ArrayList<liveness.Read>();
+        self.views = list.ArrayList<Part>();
         self.globals = list.ArrayList<ir.Operation>();
         self.accesses = list.ArrayList<Access>();
         self.returns = list.ArrayList<ir.Operation>();
     }
 
-    Void connect(Self&! self, ir.Value child, ir.Value parent) {
+    Void connect(Self&! self, Part child, Part parent) {
         self.links.add(Link(child = child, parent = parent));
     }
 
@@ -195,16 +223,114 @@ struct Graph: Movable {
             _ block = body.successor(op, i);
             for Int j in 0..body.argument_count(block) {
                 _ value = body.argument(block, j);
-                if (writable(ctx, body.type_of(value)) != null) {
-                    self.connect(value, body.input(op, offset + j));
-                }
+                _ arg = body.input(op, offset + j);
+                self.forward(value, 0, arg, 0, width(ctx, body.type_of(value)));
             }
             offset += body.argument_count(block);
         }
     }
 
+    Void forward(Self&! self, ir.Value result, Int first, ir.Value source, Int start, Int count) {
+        for Int i in 0..count {
+            self.connect(Part(value = result, leaf = first + i), Part(value = source, leaf = start + i));
+        }
+    }
+
+    /// 多次投影同一个静态字段会生成不同的 SSA 地址，存储版本统一使用根位置与叶子编号。
+    Part storage(self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value address) {
+        ir.Value base! = address;
+        Int leaf! = 0;
+        while body.definition(base) is .result(op, _) && ctx.prototype(body.name(op)) == ops.effects.field {
+            base = body.input(op, 0);
+            _ t = place.element_type(ctx, ops.places, body.type_of(base))$.some();
+            leaf += offset(ctx, t, aggregate.index_of(ctx, body.attrs(op)[0])$.some());
+        }
+        return Part(value = base, leaf = leaf);
+    }
+
+    Bool indirect(self, ir.Context& ctx, ir.Body& body, Ops ops, Part root) {
+        guard body.definition(root.value) is .result(op, _) else { return true; }
+        _ kind = ctx.prototype(body.name(op));
+        return kind == ops.deref || kind == ops.effects.pointee || kind == ops.effects.index
+            || kind == ops.effects.payload || kind == ops.views.index;
+    }
+
+    Void read_parts(
+        Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op,
+        regions.Contracts& contracts, Int count, Bool borrowing
+    ) {
+        if (count == 0) { return; }
+        _ root = self.storage(ctx, body, ops, body.input(op, 0));
+        // 经借用读取的字段最多活到接收者的借用结束。
+        _ external = self.indirect(ctx, body, ops, root);
+        _ t = place.element_type(ctx, ops.places, body.type_of(root.value))$.some();
+        for Int i in 0..count {
+            _ result = if borrowing { 0 } else { i };
+            if (external) {
+                if (!borrowing) {
+                    self.connect(Part(value = body.result(op), leaf = result), Part(value = root.value));
+                }
+                continue;
+            }
+            _ slot = Part(value = root.value, leaf = root.leaf + i);
+            self.loads.add(liveness.Read(reader = op, slot = slot, leaf = result));
+            for edge in contracts.relations.slice() {
+                if (edge.t != t || edge.target != slot.leaf) { continue; }
+                _ required = Part(value = root.value, leaf = edge.source);
+                self.loads.add(liveness.Read(reader = op, slot = required, leaf = result));
+            }
+        }
+    }
+
+    Issue? inputs(
+        Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op, ir.OperationName name, Int i
+    ) {
+        _ arg = body.input(op, i);
+        _ t = body.type_of(arg);
+        _ count = width(ctx, t);
+        if (count == 0) { return null; }
+        for Int j in 0..count {
+            _ part = Part(value = arg, leaf = j);
+            if (!contains(self.views.slice(), part)) { self.views.add(part); }
+        }
+        if (name == ops.ret) { self.returns.add(op); return null; }
+        if (name == ops.local || name == ops.parameter || name == ops.effects.store && i == 1) {
+            _ slot = if name == ops.effects.store { body.input(op, 0) } else { body.result(op) };
+            _ root = self.storage(ctx, body, ops, slot);
+            if (self.indirect(ctx, body, ops, root)) {
+                return Issue(location = body.location(op), problem = .unsupported);
+            }
+            for Int j in 0..count {
+                _ dest = Part(value = root.value, leaf = root.leaf + j);
+                _ src = Part(value = arg, leaf = j);
+                self.saved.add(liveness.Write(writer = op, slot = dest, source = src));
+            }
+            return null;
+        }
+        if (name == ops.pack) {
+            _ result = body.result(op);
+            if (aggregate.identity(ctx, body.type_of(result)) == null) {
+                return Issue(location = body.location(op), problem = .unsupported);
+            }
+            self.forward(result, offset(ctx, body.type_of(result), i), arg, 0, count);
+            return null;
+        }
+        if (name == ops.call || name == ops.effects.construct) {
+            for Int j in 0..count {
+                _ base = Part(value = arg, leaf = j);
+                self.accesses.add(Access(op = op, base = base, write = writable(ctx, t) == true));
+            }
+            return null;
+        }
+        if (body.successor_count(op) == 0 && name != ops.views.index && name != ops.deref && name != ops.extract
+            && name != ops.views.length && !ops.borrows(name) && !ops.moves(name)) {
+            return Issue(location = body.location(op), problem = .unsupported);
+        }
+        return null;
+    }
+
     Issue? collect(
-        Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op, Source[]& sources
+        Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op, regions.Contracts& contracts
     ) {
         _ name = ctx.prototype(body.name(op));
         _ effects = ops.effects;
@@ -212,53 +338,56 @@ struct Graph: Movable {
             // 同一全局符号的多次取址共享一个来源，不依赖取址所在的基本块。
             for previous in self.globals.slice() {
                 if (body.attrs(previous)[0] != body.attrs(op)[0]) { continue; }
-                self.connect(body.result(op), body.result(previous));
+                self.connect(Part(value = body.result(op)), Part(value = body.result(previous)));
                 return null;
             }
             self.globals.add(op);
             return null;
         }
         if (body.successor_count(op) != 0) { self.successors(ctx, body, op); }
-        if ((effects.loads(name) || name == effects.take)
-            && writable(ctx, body.type_of(body.result(op))) != null) { self.loads.add(op); }
-        if (name == ops.call && ctx.signature(body.name(op)).outputs == 1
-            && writable(ctx, body.type_of(body.result(op))) != null) {
-            for source in sources {
+        if (effects.loads(name) || name == effects.take) {
+            self.read_parts(ctx, body, ops, op, contracts, width(ctx, body.type_of(body.result(op))), false);
+        }
+        if (name == effects.borrow) {
+            _ t = place.element_type(ctx, ops.places, body.type_of(body.input(op, 0)))$.some();
+            self.read_parts(ctx, body, ops, op, contracts, width(ctx, t), true);
+        }
+        if (name == ops.extract) {
+            _ base = body.input(op, 0);
+            _ count = width(ctx, body.type_of(body.result(op)));
+            if (count != 0) {
+                _ index = aggregate.index_of(ctx, body.attrs(op)[0])$.some();
+                _ first = offset(ctx, body.type_of(base), index);
+                self.forward(body.result(op), 0, base, first, count);
+                for edge in contracts.relations.slice() {
+                    if (edge.t != body.type_of(base)) { continue; }
+                    if (edge.target < first || edge.target >= first + count) { continue; }
+                    self.forward(body.result(op), edge.target - first, base, edge.source, 1);
+                }
+            }
+        }
+        if (name == ops.call && ctx.signature(body.name(op)).outputs == 1) {
+            for source in contracts.sources.slice() {
                 if (source.signature != body.attrs(op)[0]) { continue; }
-                self.connect(body.result(op), body.input(op, source.parameter));
+                _ result = Part(value = body.result(op), leaf = source.output);
+                self.connect(result, Part(value = body.input(op, source.parameter), leaf = source.input));
             }
         }
         for Int i in 0..body.input_count(op) {
-            _ arg = body.input(op, i);
-            guard writable(ctx, body.type_of(arg)) is .some(write) else { continue; }
-            if (!contains(self.views.slice(), arg)) { self.views.add(arg); }
-            if (name == ops.ret) { self.returns.add(op); continue; }
-            if (name == ops.local || name == ops.parameter || name == effects.store && i == 1) {
-                _ slot = if name == effects.store { body.input(op, 0) } else { body.result(op) };
-                self.saved.add(liveness.Write(writer = op, slot = slot, source = arg));
-                continue;
-            }
-            if (name == ops.call || name == effects.construct) {
-                self.accesses.add(Access(op = op, base = arg, write = write));
-                continue;
-            }
-            if (body.successor_count(op) == 0 && name != ops.views.index && name != ops.deref
-                && name != ops.views.length && !ops.borrows(name) && !ops.moves(name)) {
-                return Issue(location = body.location(op), problem = .unsupported);
-            }
+            if self.inputs(ctx, body, ops, op, name, i) is .some(issue) { return issue; }
         }
         if (body.input_count(op) == 0) { return null; }
-        _ base = body.input(op, 0);
+        _ base = Part(value = body.input(op, 0));
         _ borrow = ops.borrows(name) || ops.moves(name);
         if (borrow || name == ops.views.index || name == ops.deref
             || name == effects.field || name == effects.payload || name == effects.index || name == effects.pointee) {
-            self.connect(body.result(op), base);
+            self.connect(Part(value = body.result(op)), base);
         }
         // 左值先于右值求值。右值中若移动或替换拥有者，已经算出的堆地址也会失效。
         _ project = name == effects.field || name == effects.index || name == effects.payload;
         if (name == effects.pointee || name == ops.deref || name == ops.views.index
             || project && contains(self.views.slice(), base)) {
-            self.views.add(body.result(op));
+            self.views.add(Part(value = body.result(op)));
         }
         if (borrow) {
             _ write = writable(ctx, body.type_of(body.result(op)))$.some();
@@ -279,19 +408,19 @@ struct Graph: Movable {
             _ versions = liveness.Versions(body, self.saved.slice(), start, end);
             for Int j in 0..self.loads.len() {
                 _ load = self.loads.get(j);
-                _ mask = versions.sources(body, load);
+                _ mask = versions.sources(load);
                 if (mask == 0) { continue; }
                 for Int i in start..end {
                     if ((mask & (UInt64(1) << UInt64(i - start))) == 0) { continue; }
                     _ source = self.saved.get(i).source;
-                    self.connect(body.result(load), source);
+                    self.connect(Part(value = body.result(load.reader), leaf = load.leaf), source);
                 }
             }
             start = end;
         }
     }
 
-    Void trace(self, ir.Value v, list.ArrayList<ir.Value>&! path) {
+    Void trace(self, Part v, list.ArrayList<Part>&! path) {
         path.clear();
         path.add(v);
         Int cursor! = 0;
@@ -305,15 +434,15 @@ struct Graph: Movable {
     }
 
     Issue? check_scopes(
-        self, ir.Body& body, Scope[]& scopes, Int?[]& owners, list.ArrayList<ir.Value>&! path
+        self, ir.Body& body, Scope[]& scopes, Int?[]& owners, list.ArrayList<Part>&! path
     ) {
         if (scopes.length == 0) { return null; }
         for view in self.views.slice() {
             self.trace(view, path);
-            for value in path.slice() {
-                guard owners[value.index] is .some(i) else { continue; }
+            for part in path.slice() {
+                guard owners[part.value.index] is .some(i) else { continue; }
                 _ scope = scopes[i]$.ref();
-                if scope.escaped(body, view) is .some(op) {
+                if scope.escaped(body, view.value) is .some(op) {
                     return Issue(location = body.location(op), problem = .escape);
                 }
             }
@@ -321,22 +450,22 @@ struct Graph: Movable {
         return null;
     }
 
-    Problem? returned(self, ir.Context& ctx, ir.Body& body, Ops ops, Source[]& sources, ir.Value[]& path) {
-        for value in path {
-            if body.definition(value) is .argument(b, i) {
+    Problem? returned(
+        self, ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts& contracts, Part[]& path, Int output
+    ) {
+        for part in path {
+            if body.definition(part.value) is .argument(b, i) {
                 if (b != body.block(0)) { continue; }
-                Bool allowed! = false;
-                for source in sources {
-                    if (source.parameter == i && source.signature == body.attrs(body.root())[0]) { allowed = true; }
+                if (!contracts.allows(body.attrs(body.root())[0], i, part.leaf, output)) {
+                    return Problem.forbidden;
                 }
-                if (!allowed) { return Problem.forbidden; }
                 continue;
             }
-            guard body.definition(value) is .result(op, _) else { continue; }
+            guard body.definition(part.value) is .result(op, _) else { continue; }
             _ kind = ctx.prototype(body.name(op));
             if (kind == ops.parameter) { return Problem.forbidden; }
             if (ops.borrows(kind) || ops.moves(kind) || kind == ops.call || ops.effects.loads(kind)
-                || kind == ops.effects.take
+                || kind == ops.effects.take || kind == ops.pack || kind == ops.extract
                 || kind == ops.effects.field || kind == ops.effects.payload || kind == ops.effects.index
                 || kind == ops.views.index || kind == ops.deref || kind == ops.global) { continue; }
             return Problem.escape;
@@ -344,8 +473,27 @@ struct Graph: Movable {
         return null;
     }
 
+    /// 无论返回的是直接构造值还是从槽中取出的值，每个公开位置都必须覆盖其依赖的来源。
+    Problem? check_return(
+        self, ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts& contracts,
+        ir.Value result, list.ArrayList<Part>&! path
+    ) {
+        _ t = body.type_of(result);
+        for Int i in 0..width(ctx, t) {
+            self.trace(Part(value = result, leaf = i), path);
+            _ issue = self.returned(ctx, body, ops, contracts, path.slice(), i);
+            if (issue != null) { return issue; }
+            for edge in contracts.relations.slice() {
+                if (edge.t != t || edge.source != i) { continue; }
+                _ dependency = self.returned(ctx, body, ops, contracts, path.slice(), edge.target);
+                if (dependency != null) { return dependency; }
+            }
+        }
+        return null;
+    }
+
     /// 来源唯一时可以沿根位置逐层比较静态字段。合流或动态投影保守地视作可能重叠。
-    Bool linear(self, ir.Value[]& path) {
+    Bool linear(self, Part[]& path) {
         for Int i in 0..path.length {
             for edge in self.links.slice() {
                 if (edge.child != path[i]) { continue; }
@@ -356,9 +504,9 @@ struct Graph: Movable {
     }
 
     /// 只沿唯一来源寻找第一个合流参数，避免将两个不同调用或不同分支的来源配对。
-    ir.Value? incoming(self, ir.Body& body, ir.Value[]& path) {
+    Part? incoming(self, ir.Body& body, Part[]& path) {
         for Int i in 0..path.length {
-            if body.definition(path[i]) is .argument(block, _) && block != body.block(0) { return path[i]; }
+            if body.definition(path[i].value) is .argument(block, _) && block != body.block(0) { return path[i]; }
             for link in self.links.slice() {
                 if (link.child != path[i]) { continue; }
                 if (i + 1 >= path.length || link.parent != path[i + 1]) { return null; }
@@ -368,9 +516,9 @@ struct Graph: Movable {
     }
 
     /// 仅沿唯一来源寻找引用槽的读取，不能把多来源调用的某一条来源当作全部。
-    ir.Operation? slot_read(self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value[]& path) {
+    ir.Operation? slot_read(self, ir.Context& ctx, ir.Body& body, Ops ops, Part[]& path) {
         for Int i in 0..path.length {
-            if body.definition(path[i]) is .result(op, _) {
+            if body.definition(path[i].value) is .result(op, _) {
                 _ kind = ctx.prototype(body.name(op));
                 if (ops.effects.loads(kind) || kind == ops.effects.take) { return op; }
             }
@@ -400,20 +548,23 @@ struct Graph: Movable {
 
     /// 每条前驱都给两个槽赋值时，在同一条边上比较最后写入的来源。缺少任一写入则保守处理。
     Bool slots_disjoint(
-        self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value[]& a, ir.Value[]& b,
+        self, ir.Context& ctx, ir.Body& body, Ops ops, Part[]& a, Part[]& b,
         ir.Operation? access = null, ir.Value? stored = null
     ) {
         guard self.slot_read(ctx, body, ops, a) is .some(x)
             && body.parent_block(x) is .some(join) else { return false; }
         _ first = body.input(x, 0);
+        if (writable(ctx, body.type_of(body.result(x))) == null) { return false; }
         _ right = if stored != null { access } else { self.slot_read(ctx, body, ops, b) };
         guard right is .some(y) && body.parent_block(y) == join else { return false; }
         _ second = if stored is .some(slot) { slot } else { body.input(y, 0) };
+        _ element = place.element_type(ctx, ops.places, body.type_of(second))$.some();
+        if (writable(ctx, element) == null) { return false; }
         if (first == second
             || self.last_write(ctx, body, ops, join, first, x) != null
             || self.last_write(ctx, body, ops, join, second, y) != null) { return false; }
-        list.ArrayList<ir.Value> left_path! = list.ArrayList<ir.Value>();
-        list.ArrayList<ir.Value> right_path! = list.ArrayList<ir.Value>();
+        list.ArrayList<Part> left_path! = list.ArrayList<Part>();
+        list.ArrayList<Part> right_path! = list.ArrayList<Part>();
         Bool found! = false;
         for Int i in 0..body.block_count() {
             _ block = body.block(i);
@@ -422,8 +573,8 @@ struct Graph: Movable {
                 if (body.successor(jump, j) != join) { continue; }
                 guard self.last_write(ctx, body, ops, block, first) is .some(u)
                     && self.last_write(ctx, body, ops, block, second) is .some(v) else { return false; }
-                self.trace(u, left_path$.mut_ref());
-                self.trace(v, right_path$.mut_ref());
+                self.trace(Part(value = u), left_path$.mut_ref());
+                self.trace(Part(value = v), right_path$.mut_ref());
                 if (self.overlap(ctx, body, ops, left_path.slice(), right_path.slice(), false)) { return false; }
                 found = true;
             }
@@ -432,13 +583,13 @@ struct Graph: Movable {
     }
 
     /// 同一目标块的两个参数按完全相同的前驱边次序收集。逐边比较，避免混合不同分支的字段。
-    Bool paired_overlap(self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value[]& a, ir.Value[]& b) {
+    Bool paired_overlap(self, ir.Context& ctx, ir.Body& body, Ops ops, Part[]& a, Part[]& b) {
         guard self.incoming(body, a) is .some(x) && self.incoming(body, b) is .some(y) && x != y
-            && body.definition(x) is .argument(first, _) && body.definition(y) is .argument(second, _)
+            && body.definition(x.value) is .argument(first, _) && body.definition(y.value) is .argument(second, _)
             && first == second else { return true; }
-        list.ArrayList<ir.Value> left! = list.ArrayList<ir.Value>();
-        list.ArrayList<ir.Value> right! = list.ArrayList<ir.Value>();
-        ir.Value? previous! = null;
+        list.ArrayList<Part> left! = list.ArrayList<Part>();
+        list.ArrayList<Part> right! = list.ArrayList<Part>();
+        Part? previous! = null;
         for edge in self.links.slice() {
             if (edge.child != x && edge.child != y) { continue; }
             guard previous is .some(v) else { previous = edge.parent; continue; }
@@ -458,7 +609,7 @@ struct Graph: Movable {
     }
 
     Bool overlap(
-        self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value[]& a, ir.Value[]& b, Bool pair = true
+        self, ir.Context& ctx, ir.Body& body, Ops ops, Part[]& a, Part[]& b, Bool pair = true
     ) {
         Bool shared! = false;
         for v in a { if (contains(b, v)) { shared = true; break; } }
@@ -474,9 +625,9 @@ struct Graph: Movable {
             i -= 1;
             j -= 1;
             if (a[i] == b[j]) { continue; }
-            if (i + 1 < a.length && self.forwarded(ctx, body, ops, a[i])) { j += 1; continue; }
-            if (j + 1 < b.length && self.forwarded(ctx, body, ops, b[j])) { i += 1; continue; }
-            guard body.definition(a[i]) is .result(x, _) && body.definition(b[j]) is .result(y, _)
+            if (i + 1 < a.length && self.forwarded(ctx, body, ops, a[i].value)) { j += 1; continue; }
+            if (j + 1 < b.length && self.forwarded(ctx, body, ops, b[j].value)) { i += 1; continue; }
+            guard body.definition(a[i].value) is .result(x, _) && body.definition(b[j].value) is .result(y, _)
                 else { return true; }
             _ left = ctx.prototype(body.name(x));
             _ right = ctx.prototype(body.name(y));
@@ -495,18 +646,20 @@ struct Graph: Movable {
 
     /// 同一调用的实参同时生效，即使该调用也是它们最后一次使用。
     Bool arguments_overlap(
-        self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op, list.ArrayList<ir.Value>&! path
+        self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op, list.ArrayList<Part>&! path
     ) {
-        list.ArrayList<ir.Value> other! = list.ArrayList<ir.Value>();
+        list.ArrayList<Part> other! = list.ArrayList<Part>();
         for Int i in 0..body.input_count(op) {
             _ a = body.input(op, i);
             if (writable(ctx, body.type_of(a)) != true) { continue; }
-            self.trace(a, path);
+            self.trace(Part(value = a), path);
             for Int j in 0..body.input_count(op) {
                 _ b = body.input(op, j);
-                if (i == j || writable(ctx, body.type_of(b)) == null) { continue; }
-                self.trace(b, other$.mut_ref());
-                if (self.overlap(ctx, body, ops, path.slice(), other.slice())) { return true; }
+                if (i == j) { continue; }
+                for Int k in 0..width(ctx, body.type_of(b)) {
+                    self.trace(Part(value = b, leaf = k), other$.mut_ref());
+                    if (self.overlap(ctx, body, ops, path.slice(), other.slice())) { return true; }
+                }
             }
         }
         return false;
@@ -524,10 +677,13 @@ struct Graph: Movable {
 
     /// 替换句柄会释放借用指向的旧分配，替换标签可能使载荷失效。调用契约只指定根来源。
     Bool invalidates_projection(
-        self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation store, ir.Value[]& path
+        self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation store, Part[]& path
     ) {
-        for value in path {
-            guard body.definition(value) is .result(op, _) else { continue; }
+        // 整体借用仍然存活时，改写其中的引用会让原借用携带的来源失效。
+        if (width(ctx, body.type_of(body.input(store, 1))) != 0) { return true; }
+        for part in path {
+            if (mem.Slice.decode(ctx, body.type_of(part.value)) != null) { return true; }
+            guard body.definition(part.value) is .result(op, _) else { continue; }
             _ kind = ctx.prototype(body.name(op));
             if (kind == ops.effects.payload) { return true; }
             if ((kind == ops.call || kind == ops.effects.pointee)
@@ -538,25 +694,25 @@ struct Graph: Movable {
 
     /// 通过子借用访问时，父借用允许继续存活；通过父借用写入时，活跃的子借用会阻止写入。
     Bool conflict(
-        self, ir.Context& ctx, ir.Body& body, Ops ops, Access access, ir.Value[]& path,
-        ir.Value[]& views, UInt64 live, Int? start
+        self, ir.Context& ctx, ir.Body& body, Ops ops, Access access, Part[]& path,
+        Part[]& views, UInt64 live, Int? start
     ) {
         // 普通共享引用可观察原位置的新值。经父引用写入和重新独占借用仍需等待子引用结束。
         Bool direct! = ctx.prototype(body.name(access.op)) == ops.effects.store;
-        for v in path { if (writable(ctx, body.type_of(v)) != null) { direct = false; break; } }
-        list.ArrayList<ir.Value> other! = list.ArrayList<ir.Value>();
+        for v in path { if (writable(ctx, body.type_of(v.value)) != null) { direct = false; break; } }
+        list.ArrayList<Part> other! = list.ArrayList<Part>();
         for Int i in 0..views.length {
             _ bit = UInt64(1) << UInt64(i);
             if ((live & bit) == 0) { continue; }
             _ view = views[i];
             if (contains(path, view)) { continue; }
-            if body.definition(view) is .result(op, _) && op == access.op { continue; }
-            _ t = body.type_of(view);
+            if body.definition(view.value) is .result(op, _) && op == access.op { continue; }
+            _ t = leaf_type(ctx, body.type_of(view.value), view.leaf);
             if (!access.write && writable(ctx, t) != true) { continue; }
             self.trace(view, other$.mut_ref());
             if (!self.overlap(ctx, body, ops, path, other.slice())) { continue; }
             if start is .some(offset) && !self.linear(path) {
-                _ slot = self.saved.get(offset + i).slot;
+                _ slot = self.saved.get(offset + i).slot.value;
                 if (self.slots_disjoint(ctx, body, ops, path, other.slice(), access.op, slot)) { continue; }
             }
             if (direct && (writable(ctx, t) == null || loan_kind(ctx, t) == Kind.shared_borrow)
@@ -569,15 +725,15 @@ struct Graph: Movable {
     /// 同一读取点在下一轮执行时可能已离开来源的词法作用域。
     Issue? expired(
         self, ir.Body& body, Scope[]& scopes, Int?[]& owners, liveness.Batch& batch,
-        ir.Value[]& views, list.ArrayList<ir.Value>&! path
+        Part[]& views, list.ArrayList<Part>&! path
     ) {
         if (scopes.length == 0) { return null; }
         for Int i in 0..views.length {
             self.trace(views[i], path);
             Int begin! = 0;
             Int end! = body.operation_count();
-            for value in path.slice() {
-                guard owners[value.index] is .some(n) else { continue; }
+            for part in path.slice() {
+                guard owners[part.value.index] is .some(n) else { continue; }
                 if (scopes[n].begin > begin) { begin = scopes[n].begin; }
                 if (scopes[n].end < end) { end = scopes[n].end; }
             }
@@ -595,10 +751,10 @@ struct Graph: Movable {
     }
 
     Int first_conflict(
-        self, ir.Context& ctx, ir.Body& body, Ops ops, liveness.Batch& batch, ir.Value[]& views,
+        self, ir.Context& ctx, ir.Body& body, Ops ops, liveness.Batch& batch, Part[]& views,
         Int limit, Bool arguments, Int? start = null
     ) {
-        list.ArrayList<ir.Value> path! = list.ArrayList<ir.Value>();
+        list.ArrayList<Part> path! = list.ArrayList<Part>();
         ir.Operation? previous! = null;
         for Int i in 0..limit {
             _ access = self.accesses.get(i);
@@ -626,12 +782,12 @@ struct Graph: Movable {
             limit = self.first_conflict(ctx, body, ops, batch$.ref(), views, limit, start == 0);
             start = end;
         }
-        list.ArrayList<ir.Value> path! = list.ArrayList<ir.Value>();
+        list.ArrayList<Part> path! = list.ArrayList<Part>();
         start = 0;
         while start < self.saved.len() {
             _ end = if start + 64 < self.saved.len() { start + 64 } else { self.saved.len() };
             _ versions = liveness.Versions(body, self.saved.slice(), start, end);
-            list.ArrayList<ir.Value> views! = list.ArrayList<ir.Value>(end - start);
+            list.ArrayList<Part> views! = list.ArrayList<Part>(end - start);
             for Int i in start..end { views.add(self.saved.get(i).source); }
             liveness.Batch batch! = liveness.Batch(body);
             batch.storage(body, versions$.ref(), self.loads.slice());
@@ -650,28 +806,30 @@ struct Graph: Movable {
 
 Bool uses_loans(ir.Context& ctx, ir.Body& body, Ops ops) {
     for Int i in 0..body.argument_count(body.block(0)) {
-        if (writable(ctx, body.type_of(body.argument(body.block(0), i))) != null) { return true; }
+        if (width(ctx, body.type_of(body.argument(body.block(0), i))) != 0) { return true; }
     }
     for Int i in 1..body.operation_count() {
         _ op = body.operation(i);
         _ name = ctx.prototype(body.name(op));
         if (ops.borrows(name) || name == ops.effects.pointee) { return true; }
         if (name == ops.call && ctx.signature(body.name(op)).outputs == 1
-            && writable(ctx, body.type_of(body.result(op))) != null) { return true; }
+            && width(ctx, body.type_of(body.result(op))) != 0) { return true; }
     }
     return false;
 }
 
-public Issue? check(ir.Context& ctx, ir.Body& body, Ops ops, Source[]& sources, Scope[]& scopes) {
+public Issue? check(
+    ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts& contracts, Scope[]& scopes
+) {
     if (!uses_loans(ctx, body, ops)) { return null; }
     Graph graph! = Graph();
     for Int i in 1..body.operation_count() {
-        _ error = graph.collect(ctx, body, ops, body.operation(i), sources);
+        _ error = graph.collect(ctx, body, ops, body.operation(i), contracts);
         if (error != null) { return error; }
     }
     if (graph.views.len() == 0) { return null; }
     graph.connect_loads(body);
-    list.ArrayList<ir.Value> path! = list.ArrayList<ir.Value>();
+    list.ArrayList<Part> path! = list.ArrayList<Part>();
     list.ArrayList<Int?> owners! = list.ArrayList<Int?>(body.value_count());
     for Int i in 0..body.value_count() { owners.add(null); }
     for Int i in 0..scopes.length {
@@ -679,15 +837,15 @@ public Issue? check(ir.Context& ctx, ir.Body& body, Ops ops, Source[]& sources, 
     }
     if graph.check_scopes(body, scopes, owners.slice(), path$.mut_ref()) is .some(issue) { return issue; }
     for op in graph.returns.slice() {
-        graph.trace(body.input(op, 0), path$.mut_ref());
-        if graph.returned(ctx, body, ops, sources, path.slice()) is .some(error) {
+        _ result = body.input(op, 0);
+        if graph.check_return(ctx, body, ops, contracts, result, path$.mut_ref()) is .some(error) {
             return Issue(location = body.location(op), problem = error);
         }
     }
     if graph.conflicts(ctx, body, ops, scopes, owners.slice()) is .some(issue) { return issue; }
     for access in graph.accesses.slice() {
         if ops.moves(ctx.prototype(body.name(access.op)))
-            && next_use(body, access.base, access.op) is .some(user) {
+            && next_use(body, access.base.value, access.op) is .some(user) {
             return Issue(location = body.location(user), problem = .moved);
         }
     }

@@ -182,7 +182,7 @@ public struct Frontend: Movable {
     list.ArrayList<Variant> variants!;
     list.ArrayList<UInt64> constant_fields!;
     list.ArrayList<Declaration> functions!;
-    list.ArrayList<ownership.loans.Source> sources!;
+    ownership.regions.Contracts contracts!;
     list.ArrayList<ir.Location> defaults!;
     list.ArrayList<Global> globals!;
     list.ArrayList<ir.Body> compiled!;
@@ -201,7 +201,7 @@ public struct Frontend: Movable {
         self.variants = list.ArrayList<Variant>();
         self.constant_fields = list.ArrayList<UInt64>();
         self.functions = list.ArrayList<Declaration>();
-        self.sources = list.ArrayList<ownership.loans.Source>();
+        self.contracts = ownership.regions.Contracts();
         self.defaults = list.ArrayList<ir.Location>();
         self.globals = list.ArrayList<Global>();
         self.compiled = list.ArrayList<ir.Body>();
@@ -394,7 +394,7 @@ public struct Frontend: Movable {
     }
 
     ir.Type? owner_type(Self&! self, convert.Pipeline&! p, ast.AstId id, ir.Type t) {
-        if (mem.boxed(p.ctx$.ref(), t) != null || p.loan_access(t) != null || p.pointer(t) != null
+        if (mem.boxed(p.ctx$.ref(), t) != null || self.positions(p, t) != 0 || p.pointer(t) != null
             || t == p.functions.unit_type) {
             self.reject(id, "generic_constraint_not_satisfied", "invalid owning pointer element");
             return null;
@@ -438,6 +438,12 @@ public struct Frontend: Movable {
             }
         }
         _ record = self.records.ref_at(index);
+        for Int i in 0..record.regions.length {
+            if (record.used(i)) { continue; }
+            self.reject(record.region_name(self.graph, i), "dangling_region_name", "region has no borrowed field");
+            self.current = previous;
+            return null;
+        }
         list.ArrayList<ir.Type> fields! = list.ArrayList<ir.Type>(record.fields.len());
         Bool movable! = record.movable;
         Bool cleanup! = record.needs_drop;
@@ -447,6 +453,7 @@ public struct Frontend: Movable {
             cleanup = cleanup || self.needs_drop(p, field.t);
         }
         _ t = aggregate.record(p.ctx$.mut_ref(), record.symbol, fields.slice());
+        record.relations(self.graph, p.ctx$.ref(), t, self.contracts.relations$.mut_ref());
         self.records.mut_ref_at(index).t = t;
         self.records.mut_ref_at(index).movable = movable;
         self.records.mut_ref_at(index).needs_drop = cleanup;
@@ -558,20 +565,136 @@ public struct Frontend: Movable {
         return aggregate.sum(p.ctx$.mut_ref(), e.tag, cases.slice());
     }
 
+    Bool declare_regions(Self&! self, Int index, ast.AstRange items) {
+        self.records.mut_ref_at(index).regions = items;
+        _ record = self.records.ref_at(index);
+        for Int i in 0..items.length {
+            _ name = record.region_name(self.graph, i);
+            if (record.region(self.graph, self.spelling(name)) != i) {
+                return self.reject(name, "duplicate_region_name", "duplicate region");
+            }
+            _ id = self.unit().child_at(items, i);
+            guard self.unit().get(id).data is .region_binding(pair) else { continue; }
+            if (record.region(self.graph, self.spelling(pair.source)) == null) {
+                return self.reject(pair.source, "undeclared_region_name", "unknown region");
+            }
+            if (pair.default_source != null) { return self.unsupported(id); }
+        }
+        return true;
+    }
+
+    Int positions(self, convert.Pipeline& p, ir.Type t) {
+        if self.record_index(p, t) is .some(index) { return self.records.ref_at(index).positions(); }
+        return if p.loan_access(t) == null { 0 } else { 1 };
+    }
+
+    Int position(self, convert.Pipeline& p, ir.Type t, Int leaf) {
+        if self.record_index(p, t) is .some(index) { return self.records.ref_at(index).bindings.get(leaf); }
+        return 0;
+    }
+
+    Int? named_position(self, convert.Pipeline& p, ir.Type t, ast.AstId name) {
+        guard self.record_index(p, t) is .some(index) else { return null; }
+        return self.records.ref_at(index).region(self.graph, self.spelling(name));
+    }
+
+    Bool mentions_self(self, ast.AstId id) {
+        _ data = self.unit().get(id).data;
+        if data is .lifetime_name(n) { return n.kind == .self_lifetime; }
+        if data is .lifetime_expression_meet(pair) {
+            return self.mentions_self(pair.left) || self.mentions_self(pair.right);
+        }
+        return false;
+    }
+
+    /// 字段的具名目标在字段类型的声明模块中查找，来源在外层记录中查找。
+    Bool bind_field(
+        Self&! self, convert.Pipeline& p, Int index, ast.AstId name, ir.Type t, ast.AstId? attribute
+    ) {
+        _ count = self.positions(p, t);
+        _ leaves = ownership.loans.width(p.ctx$.ref(), t);
+        _ explicit = self.records.ref_at(index).regions.length != 0;
+        guard attribute is .some(id) else {
+            if (count > 0 && explicit) {
+                return self.reject(name, "missing_field_life_binding", "borrowed field requires @life");
+            }
+            _ start = self.records.ref_at(index).bindings.len();
+            for Int i in 0..leaves { self.records.mut_ref_at(index).bind_leaf(start + i); }
+            return true;
+        }
+        if (!explicit) { return self.reject(id, "field_life_requires_region", "field requires @region"); }
+        if (count == 0) { return self.reject(id, "empty_field_life_binding", "field carries no borrow"); }
+        guard self.unit().get(id).data is .life_attribute(attr) else { return self.unsupported(id); }
+        list.ArrayList<Int?> binding! = list.ArrayList<Int?>(count);
+        for Int i in 0..count { binding.add(null); }
+        Bool? named! = null;
+        for Int i in 0..attr.clauses.length {
+            _ item = self.unit().child_at(attr.clauses, i);
+            guard self.unit().get(item).data is .life_clause(c) else { return self.unsupported(item); }
+            if (self.mentions_self(c.source)) {
+                return self.reject(c.source, "field_life_self_not_allowed", "field cannot borrow self");
+            }
+            if (named != null && named != (c.target != null)) {
+                return self.reject(item, "mixed_field_life_binding", "use positional or named bindings");
+            }
+            named = c.target != null;
+            Int target! = i;
+            if c.target is .some(key) {
+                guard self.named_position(p, t, key) is .some(n) else {
+                    return self.reject(key, "unknown_field_life_target", "unknown field region");
+                }
+                target = n;
+            }
+            if (target >= count || !(self.unit().get(c.source).data is .lifetime_name(_))) {
+                return self.reject(item, "field_life_shape_mismatch", "expected a single region");
+            }
+            if (binding.get(target) != null) {
+                return self.reject(item, "duplicate_field_life_target", "duplicate region mapping");
+            }
+            _ text = self.spelling(c.source);
+            guard self.records.ref_at(index).region(self.graph, text) is .some(source) else {
+                return self.reject(c.source, "undeclared_field_life_source", "unknown source region");
+            }
+            binding.set(target, source);
+        }
+        if (attr.clauses.length != count) {
+            if (named == true) { return self.reject(id, "incomplete_field_life_binding", "missing region"); }
+            return self.reject(id, "field_life_shape_mismatch", "region count does not match field");
+        }
+        for Int i in 0..leaves {
+            _ source = binding.get(self.position(p, t, i))$.some();
+            self.records.mut_ref_at(index).bind_leaf(source);
+        }
+        return true;
+    }
+
     Bool declare_fields(Self&! self, convert.Pipeline&! p, Int index, ast.AstId id) {
         guard self.unit().get(id).data is .member_decl(member) && !member.modifiers.static_flag
             else { return self.unsupported(id); }
         _ data = self.unit().get(member.body).data;
         if data is .function_decl(_) && member.attributes.length <= 1 { return true; }
-        if (member.attributes.length != 0) { return self.unsupported(id); }
-        if data is .init_decl(_) || data is .deinit_decl(_) { return true; }
+        if data is .init_decl(_) || data is .deinit_decl(_) {
+            if (member.attributes.length != 0) { return self.unsupported(id); }
+            return true;
+        }
         guard self.unit().get(member.body).data is .field_decl(group) else { return self.unsupported(id); }
         _ exported = member.modifiers.visibility is .public_modifier(_);
         _ copyable = self.records.ref_at(index).copyable;
-        guard self.component_type(p, group.type_ref, copyable) is .some(t) else { return false; }
+        ir.Type? component! = null;
+        if self.unit().get(group.type_ref).data is .type_ref(layer) && layer.layer == .reference {
+            component = self.value_type(p, group.type_ref);
+        } else { component = self.component_type(p, group.type_ref, copyable); }
+        guard component is .some(t) else { return self.type_error(p, group.type_ref); }
+        if (member.attributes.length > 1) { return self.unsupported(id); }
+        ast.AstId? attribute! = null;
+        if (member.attributes.length == 1) { attribute = self.unit().child_at(member.attributes, 0); }
         for Int i in 0..group.fields.length {
             _ field = self.unit().child_at(group.fields, i);
             guard self.unit().get(field).data is .field_declarator(f) else { return self.unsupported(field); }
+            if (self.records.ref_at(index).region(self.graph, self.spelling(f.name)) != null) {
+                return self.reject(f.name, "duplicate_region_name", "field conflicts with a region");
+            }
+            if (!self.bind_field(p, index, f.name, t, attribute)) { return false; }
             _ entry = records.Field(name = f.name, t = t, exported = exported,
                 writable = f.mutable_binding, default_value = f.default_value);
             if (!self.records.mut_ref_at(index).add(self.graph, entry)) {
@@ -673,10 +796,22 @@ public struct Frontend: Movable {
         if self.unit().get(id).data is .block(source) && source.is_comptime { return true; }
         guard self.unit().get(id).data is .top_level_decl(item) else { return self.unsupported(id); }
         _ data = self.unit().get(item.body).data;
-        if (item.modifiers.extern_kind != .none || item.attributes.length > 1) { return self.unsupported(id); }
-        if (item.attributes.length == 1) {
-            _ attr = self.unit().get(self.unit().child_at(item.attributes, 0)).data;
-            if (!(data is .function_decl(_)) || !(attr is .life_attribute(_)
+        if (item.modifiers.extern_kind != .none) { return self.unsupported(id); }
+        ast.AstRange? regions! = null;
+        for Int i in 0..item.attributes.length {
+            _ annotation = self.unit().child_at(item.attributes, i);
+            _ attr = self.unit().get(annotation).data;
+            if attr is .region_attribute(r) {
+                if (!(data is .nominal_decl(_))) {
+                    return self.reject(annotation, "region_attribute_invalid_target", "expected a nominal type");
+                }
+                if (regions != null) {
+                    return self.reject(annotation, "duplicate_region_attribute", "duplicate region attribute");
+                }
+                regions = r.items;
+                continue;
+            }
+            if (item.attributes.length != 1 || !(data is .function_decl(_)) || !(attr is .life_attribute(_)
                 || attr is .lifetime_contract_attribute(_))) { return self.unsupported(id); }
         }
         if data is .import_decl(_) { return true; }
@@ -693,6 +828,7 @@ public struct Frontend: Movable {
                 return self.reject(n.name, "copyable_requires_movable", "Copyable requires Movable");
             }
             if (n.nominal_kind == .enum_kind) {
+                if (regions != null) { return self.unsupported(id); }
                 return self.declare_enum(p, n, item.modifiers.public_flag, copyable, movable);
             }
             if (n.nominal_kind != .struct_kind) { return self.unsupported(id); }
@@ -703,6 +839,7 @@ public struct Frontend: Movable {
             _ index = self.records.len();
             self.records.add(records.Record(self.current, symbol, n, copyable));
             self.records.mut_ref_at(index).movable = movable;
+            if regions is .some(items) && !self.declare_regions(index, items) { return false; }
             // 方法与普通函数一起等待布局完成。重试布局不重复登记方法。
             for Int i in 0..n.members.length {
                 _ child = self.unit().child_at(n.members, i);
@@ -786,7 +923,7 @@ public struct Frontend: Movable {
                 return self.reject(g.name, "const_requires_initializer", "const requires an initializer");
             }
             _ expected = self.value_type(p, g.type_ref, initializer = g.initializer);
-            if expected is .some(t) && (p.pointer(t) != null || p.loan_access(t) != null
+            if expected is .some(t) && (p.pointer(t) != null || self.positions(p, t) != 0
                 || (g.initializer == null && (aggregate.product_size(p.ctx$.ref(), t) != null
                     || aggregate.discriminant_type(p.ctx$.ref(), t) != null))) { return self.unsupported(g.type_ref); }
             _ inferred = self.unit().get(g.type_ref).data is .infer_type;
@@ -853,22 +990,66 @@ public struct Frontend: Movable {
             record, false, annotation);
     }
 
+    /// 将公开位置之间的契约展开为按字段顺序编号的来源边。调用点无需查看被调函数体。
+    Void connect_source(
+        Self&! self, convert.Pipeline& p, ir.Attribute signature, Int param, ir.Type input, ir.Type result,
+        Int? selected, Int? target
+    ) {
+        _ inputs = ownership.loans.width(p.ctx$.ref(), input);
+        _ outputs = ownership.loans.width(p.ctx$.ref(), result);
+        for Int i in 0..outputs {
+            _ out = self.position(p, result, i);
+            if (target != null && target != out) { continue; }
+            _ expected = if selected is .some(n) { n } else { out };
+            for Int j in 0..inputs {
+                if (self.position(p, input, j) != expected) { continue; }
+                _ edge = ownership.regions.Source(signature = signature, parameter = param, input = j, output = i);
+                self.contracts.connect(input, edge);
+            }
+        }
+    }
+
     Bool life_source(
-        Self&! self, convert.Pipeline& p, ast.AstId id, ast.AstRange params, ir.Type[]& inputs, ir.Attribute signature
+        Self&! self, convert.Pipeline& p, ast.AstId id, ast.AstRange params, ir.Type[]& inputs,
+        ir.Attribute signature, ir.Type result, Int? target = null
     ) {
         _ node = self.unit().get(id).data;
         if node is .lifetime_expression_meet(pair) {
-            return self.life_source(p, pair.left, params, inputs, signature)
-                && self.life_source(p, pair.right, params, inputs, signature);
+            return self.life_source(p, pair.left, params, inputs, signature, result, target)
+                && self.life_source(p, pair.right, params, inputs, signature, result, target);
         }
-        guard node is .lifetime_name(n) && n.kind != .return_lifetime && n.projections.length == 0
-            else { return self.unsupported(id); }
+        if node is .lifetime_expression_product(product) {
+            if (target != null || self.positions(p, result) != product.items.length) {
+                return self.reject(id, "incompatible_lifetime_shapes", "return region count does not match");
+            }
+            for Int i in 0..product.items.length {
+                _ child = self.unit().child_at(product.items, i);
+                if (!self.life_source(p, child, params, inputs, signature, result, i)) { return false; }
+            }
+            return true;
+        }
+        guard node is .lifetime_name(n) && n.kind != .return_lifetime && n.projections.length <= 1
+            else { return self.reject(id, "invalid_lifetime_name", "expected a parameter or region"); }
+        UInt8[]& root = if n.symbol_id is .some(symbol) { self.store.symbols.text(symbol) }
+            else { self.spelling(id) };
         for Int i in 0..params.length {
             _ param = self.unit().child_at(params, i);
             guard self.unit().get(param).data is .param(data) else { return self.unsupported(param); }
-            if (!string.equal(self.spelling(data.name), self.spelling(id))) { continue; }
-            if (p.loan_access(inputs[i]) == null) { return self.unsupported(id); }
-            self.sources.add(ownership.loans.Source(signature = signature, parameter = i));
+            if (!string.equal(self.spelling(data.name), root)) { continue; }
+            Int? selected! = null;
+            _ input = inputs[i];
+            if (n.projections.length == 1) {
+                _ key = self.unit().child_at(n.projections, 0);
+                selected = self.named_position(p, input, key);
+                if (selected == null) { return self.reject(key, "invalid_lifetime_name", "unknown public region"); }
+            }
+            _ count = if target == null { self.positions(p, result) } else { 1 };
+            _ provided = if selected == null { self.positions(p, input) } else { 1 };
+            if (count != provided) {
+                return self.reject(id, "incompatible_lifetime_shapes", "parameter and return regions differ");
+            }
+            if (target != null && selected == null) { selected = 0; }
+            self.connect_source(p, signature, i, input, result, selected, target);
             return true;
         }
         return self.reject(id, "invalid_lifetime_name", "unknown borrowed parameter");
@@ -876,7 +1057,7 @@ public struct Frontend: Movable {
 
     Bool loan_contract(
         Self&! self, convert.Pipeline& p, ast.AstId name, ast.AstRange params, ir.Type[]& inputs,
-        ir.Attribute signature, ast.AstId? annotation
+        ir.Attribute signature, ir.Type result, ast.AstId? annotation
     ) {
         if annotation is .some(id) {
             _ node = self.unit().get(id).data;
@@ -886,17 +1067,21 @@ public struct Frontend: Movable {
             guard self.unit().get(clause).data is .life_clause(c) && c.target is .some(target)
                 && self.unit().get(target).data is .lifetime_name(n) && n.kind == .return_lifetime
                 && n.projections.length == 0 else { return self.unsupported(clause); }
-            return self.life_source(p, c.source, params, inputs, signature);
+            return self.life_source(p, c.source, params, inputs, signature, result);
         }
-        Int count! = 0;
+        Int? root! = null;
         for Int i in 0..inputs.length {
-            if (p.loan_access(inputs[i]) == null) { continue; }
-            self.sources.add(ownership.loans.Source(signature = signature, parameter = i));
-            if i == 0 && self.unit().get(self.unit().child_at(params, i)).data is .param(data)
-                && string.equal(self.spelling(data.name), "self") { return true; }
-            count += 1;
+            if (self.positions(p, inputs[i]) == 0) { continue; }
+            if (root != null) { root = null; break; }
+            root = i;
+            if i == 0 && p.referent(inputs[i]) != null
+                && self.unit().get(self.unit().child_at(params, i)).data is .param(data)
+                && string.equal(self.spelling(data.name), "self") { break; }
         }
-        if (count == 1) { return true; }
+        if root is .some(i) && self.positions(p, inputs[i]) == self.positions(p, result) {
+            self.connect_source(p, signature, i, inputs[i], result, null, null);
+            return true;
+        }
         return self.reject(name, "implicit_lifetime_contract_requires_attribute", "specify return sources with @life");
     }
 
@@ -945,9 +1130,9 @@ public struct Frontend: Movable {
             return self.reject(name, "duplicate_declaration", "duplicate function or unsupported overload");
         }
         _ signature = func.signature(p.ctx$.mut_ref(), symbol, result, inputs.slice());
-        if (p.loan_access(result) != null) {
-            if (!self.loan_contract(p, name, params, inputs.slice(), signature, annotation)) { return false; }
-        } else if (annotation != null) { return self.unsupported(name); }
+        if (self.positions(p, result) != 0 || annotation != null) {
+            if (!self.loan_contract(p, name, params, inputs.slice(), signature, result, annotation)) { return false; }
+        }
         _ call = p.call(inputs.slice(), result, constructor);
         self.functions.add(Declaration(owner = self.current, name = name, params = params, block = block,
             record = record, constructor = constructor, required = required, signature = signature, call = call,
@@ -1199,7 +1384,7 @@ public struct Frontend: Movable {
         if (!self.validate(p, body$.mut_ref(), .core_ir, locals.scopes.slice())) { return null; }
         Int remaining! = 10000;
         UInt64[0] args = [];
-        if (p.loan_access(locals.result$.some()) != null) {
+        if (self.positions(p, locals.result$.some()) != 0) {
             self.reject(id, "borrowed_value_escape", "borrow cannot leave compile-time evaluation");
             return null;
         }
@@ -1438,13 +1623,15 @@ public struct Frontend: Movable {
         _ t = body.type_of(value);
         _ owned = p.element(t) == null && p.loan_access(t) != true
             && (!self.copyable(p, t) || self.may_move(locals, name));
-        if (mutable_binding || owned) {
+        // 保存带借用字段的记录，后续投影只读取对应的字段版本。
+        _ carried = p.loan_access(t) == null && self.positions(p, t) > 0;
+        if (mutable_binding || owned || carried) {
             _ alloc = p.allocate(t, parameter);
             ir.Value[1] init_value = [bound];
             _ op = body.append(p.ctx$.ref(), block, alloc, init_value[..], self.location(name));
             bound = body.result(op);
         }
-        Bound result = if owned && !mutable_binding { Bound.fixed(bound) } else { Bound.local(bound) };
+        Bound result = if (owned || carried) && !mutable_binding { Bound.fixed(bound) } else { Bound.local(bound) };
         if p.element(body.type_of(bound)) is .some(element) {
             locals.own(locals.scope, bound);
             if (p.owns_place(body, bound) && self.needs_drop(p, element)) {
@@ -4507,7 +4694,7 @@ public struct Frontend: Movable {
         }
         _ error = p.check_initialization(body);
         if error is .some(issue) { return self.initialization_error(issue); }
-        if p.check_loans(body, self.sources.slice(), scopes) is .some(issue) {
+        if p.check_loans(body, self.contracts$.ref(), scopes) is .some(issue) {
             _ at = issue.location;
             if (issue.problem == .escape) {
                 return self.reject_at(at, "borrowed_value_escape", "borrow would outlive its storage");

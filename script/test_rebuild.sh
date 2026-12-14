@@ -58,6 +58,38 @@ cases="$cases|type/check/(slice_expr|type_info_implicit_ops)|type/fail/plain_arr
 cases="$cases|ownership/fail/borrowed_slice_from_array_literal|lifetime/run/shared_slice_last_use"
 cases="$cases|lifetime/check/(explicit_multiple_slice_sources|return_parameter_slice)"
 cases="$cases|lifetime/check/(explicit_slice_return_call|return_slice_through_local)"
+cases="$cases|lifetime/check/(explicit_receiver_product_whole_return|field_lifetime_multiple_owners)"
+cases="$cases|lifetime/check/(field_lifetime_parameter_inferred|field_region_vector_flow)"
+cases="$cases|lifetime/check/(field_sensitive_return_flow|forward_structural_shape)"
+cases="$cases|lifetime/check/(implicit_move_receiver_unique_root|imported_field_path_contract)"
+cases="$cases|lifetime/check/(lifetime_region_expressions|nominal_field_lifetime_relation)"
+cases="$cases|lifetime/check/(nominal_region_preserves_slice_shape|nominal_without_region_is_empty)"
+cases="$cases|lifetime/check/(nominal_without_region_structural_reference|projected_product_value_flow)"
+cases="$cases|lifetime/check/(public_region_function_contract|region_field_bindings|region_outlives_flow)"
+cases="$cases|lifetime/check/region_target_declared_once"
+cases="$cases|lifetime/fail/aggregate_field_write_second_param_requires_life"
+cases="$cases|lifetime/fail/(aggregate_helper_call_preserves_life|aggregate_second_param_requires_life)"
+cases="$cases|lifetime/fail/(aggregate_unrelated_field_write_preserves_life|copy_struct_with_dead_field_borrow)"
+cases="$cases|lifetime/fail/(dangling_region_name|duplicate_region_attribute|duplicate_region_name)"
+cases="$cases|lifetime/fail/(empty_field_life_binding|field_life_expression_self_not_allowed)"
+cases="$cases|lifetime/fail/(field_life_product_shape_mismatch|field_life_requires_region)"
+cases="$cases|lifetime/fail/(field_lifetime_local_escape|field_region_self_binding_rejected)"
+cases="$cases|lifetime/fail/(field_region_vector_dead_component|field_region_vector_shape_mismatch)"
+cases="$cases|lifetime/fail/(field_sensitive_return_flow_dead_field|implicit_move_receiver_multiple_roots)"
+cases="$cases|lifetime/fail/imported_aggregate_second_param_requires_life"
+cases="$cases|lifetime/fail/(imported_field_path_contract_dead_field|imported_nominal_lifetime_relation)"
+cases="$cases|lifetime/fail/(invalid_aggregate_lifetime_path|known_shape_scalar_binding)"
+cases="$cases|lifetime/fail/(lifetime_product_local_escape|missing_field_life_binding)"
+cases="$cases|lifetime/fail/(nominal_field_lifetime_relation|receiver_whole_return_mixed_sources)"
+cases="$cases|lifetime/fail/(reference_public_region_projection_escape|reference_shape_default_value_escape)"
+cases="$cases|lifetime/fail/(reference_shape_missing_ref_slot|region_attribute_invalid_target)"
+cases="$cases|lifetime/fail/(region_outlives_short_source|repeated_region_target)"
+cases="$cases|lifetime/fail/(return_lifetime_source_path_mismatch|return_lifetime_target_path_mismatch)"
+cases="$cases|lifetime/fail/(return_struct_field_local_escape|slice_field_self_binding_rejected)"
+cases="$cases|lifetime/fail/(undeclared_field_life_source|undeclared_region_name)"
+cases="$cases|lifetime/fail/use_struct_with_dead_field_borrow"
+cases="$cases|ownership/check/borrow_store_with_field_lifetime"
+cases="$cases|ownership/fail/mutable_struct_ref_field_live_ref"
 cases="$cases|lifetime/fail/(return_multiple_slice_sources_need_life|explicit_slice_life_restricts_return_sources)"
 cases="$cases|lifetime/fail/(local_slice_escape|shared_slice_parent_write|local_slice_from_local_array_escape)"
 cases="$cases|lifetime/fail/borrowed_slice_after_owner_scope"
@@ -372,6 +404,51 @@ cat "$work/loans.part" > "$work/conflict.jiang"
 echo 'x = 1; return r128$.get(); }' >> "$work/conflict.jiang"
 if "$JIANGC" --check "$work/conflict.jiang" 2>"$work/conflict.err"; then exit 1; fi
 grep -qx mutable_borrow_conflict "$work/conflict.err"
+
+# 两个借用字段只降低为原记录中的两个值，生命周期检查无需运行时元数据。
+region=test/rebuild/run/region_nested.jiang
+for stage in lang core llvm; do
+  "$JIANGC" --function make "--dump-$stage" -o "$work/region.$stage" "$region"
+done
+grep -Fq 'jiang.lang.pack(%0, %1)' "$work/region.lang"
+grep -Fq 'core.aggregate.pack(%0, %1)' "$work/region.core"
+grep -Fq 'llvm.pack(%0, %1)' "$work/region.llvm"
+
+# 只请求调用者时按签名检查字段来源。仅交换返回契约的顺序就会使原调用者失效。
+cat > "$work/region_call.jiang" <<'EOF'
+@region(a, b)
+struct Pair {
+    @life(a)
+    Int& left;
+    @life(b)
+    Int& right;
+}
+@life(return: (x, y))
+Pair choose(Int& x, Int& y) { missing }
+@life(return: x)
+Int& caller(Int& x, Int& y) { choose(x, y).left }
+EOF
+"$JIANGC" --function caller --dump-lang -o "$work/region_call.lang" "$work/region_call.jiang"
+grep -Fq 'jiang.lang.extract(' "$work/region_call.lang"
+sed 's/return: (x, y)/return: (y, x)/' "$work/region_call.jiang" > "$work/region_swap.jiang"
+if "$JIANGC" --function caller --dump-lang "$work/region_swap.jiang" 2>"$work/region_swap.err"; then exit 1; fi
+grep -qx return_lifetime_source_not_allowed "$work/region_swap.err"
+
+# 一次记录赋值写入 65 个位置。覆盖末项不能清除相邻字段的短借用。
+{
+  echo 'struct Many {'
+  for ((i = 0; i < 65; i++)); do echo "Int& f$i!;"; done
+  echo '} Int main() { Int x = 42; Many value!; { Int local = 2; value = Many('
+  for ((i = 0; i < 65; i++)); do echo "f$i = local\$.ref(),"; done
+  echo '); value.f64 = x$.ref(); }'
+} > "$work/fields.part"
+cat "$work/fields.part" > "$work/fields.jiang"
+echo 'return value.f64$.get(); }' >> "$work/fields.jiang"
+"$JIANGC" --check "$work/fields.jiang"
+cat "$work/fields.part" > "$work/dead_field.jiang"
+echo 'return value.f63$.get(); }' >> "$work/dead_field.jiang"
+if "$JIANGC" --check "$work/dead_field.jiang" 2>"$work/dead_field.err"; then exit 1; fi
+grep -qx borrowed_value_escape "$work/dead_field.err"
 
 origin=test/rebuild/run/origin_exclusive.jiang
 for stage in lang core llvm; do
