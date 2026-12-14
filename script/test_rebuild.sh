@@ -31,6 +31,8 @@ cases="$cases|constant/run/(const_array_names|comptime_block_aggregate)"
 cases="$cases|constant/fail/const_array_(bool|negative|runtime_shadow)"
 cases="$cases|generic/fail/array_count_local_value_not_const_generic"
 cases="$cases|generic/run/recursive_instance_worklist"
+cases="$cases|generic/run/const_generic_enum_value|generic/check/const_where_expected_member"
+cases="$cases|generic/fail/const_where_value_mismatch"
 cases="$cases|generic/run/const_generic_(array_identity|canonical_where|deinit_instance|mixed_arg_order)"
 cases="$cases|generic/run/const_generic_struct_(field|param)_identity"
 cases="$cases|generic/check/const_generic_(array_syntax|param_decl|sentinel_array_syntax|value_type_arg)"
@@ -1178,6 +1180,15 @@ grep -Fq 'jiang.place.index(' "$work/array_param.lang"
 "$JIANGC" --dump-core -o "$work/array_param.core" "$src"
 grep -Fq '!core.aggregate.array<' "$work/array_param.core"
 if grep -Eq 'jiang.lang.(array|const_param)' "$work/array_param.core"; then exit 1; fi
+
+# 枚举形参先读取底层整数，再恢复名义标签。具名常量和限定成员共享同一绑定。
+src=test/rebuild/run/enum_arg_identity.jiang
+"$JIANGC" --function score --dump-lang -o "$work/enum_arg.lang" "$src"
+grep -F 'jiang.lang.const_read()' "$work/enum_arg.lang" | grep -Fq '!core.aggregate.tag<@Kind, !core.arith.si<8>>'
+"$JIANGC" --dump-core -o "$work/enum_arg.core" "$src"
+test "$(grep -c '^core.func.func(.*@score::@instance' "$work/enum_arg.core")" -eq 1
+grep -Fq 'core.aggregate.tag(' "$work/enum_arg.core"
+if grep -Eq 'jiang.lang.(const_read|const_param)' "$work/enum_arg.core"; then exit 1; fi
 
 # 常量不同的结构体保留不同的成员。编译期与运行期使用同一绑定时只产生一个定义。
 "$JIANGC" --dump-core -o "$work/records.core" test/rebuild/run/nominal_method.jiang
