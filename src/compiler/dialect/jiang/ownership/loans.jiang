@@ -4,6 +4,7 @@
 
 import ir;
 import mem;
+import aggregate;
 alias string = import "../../../support/string.jiang";
 alias list = import "../../../support/list.jiang";
 alias initialization = import "./initialization.jiang";
@@ -267,14 +268,17 @@ struct Graph: Movable {
         if (body.input_count(op) == 0) { return null; }
         _ base = body.input(op, 0);
         _ borrow = ops.borrows(name) || ops.moves(name);
-        if (borrow || name == ops.views.index || name == ops.deref || name == effects.field || name == effects.index) {
+        if (borrow || name == ops.views.index || name == ops.deref
+            || name == effects.field || name == effects.payload || name == effects.index) {
             self.connect(body.result(op), base);
         }
         if (borrow) {
             _ write = writable(ctx, body.type_of(body.result(op)))$.some();
             self.accesses.add(Access(op = op, base = base, write = write));
-        } else if (name == effects.store || name == effects.read || name == effects.take) {
-            self.accesses.add(Access(op = op, base = base, write = name != effects.read));
+        } else if (name == effects.store || name == effects.take) {
+            self.accesses.add(Access(op = op, base = base, write = true));
+        } else if (name == effects.read || name == effects.load_tag) {
+            self.accesses.add(Access(op = op, base = base, write = false));
         }
         return null;
     }
@@ -356,8 +360,8 @@ struct Graph: Movable {
             _ kind = ctx.prototype(body.name(op));
             if (kind == ops.parameter) { return Problem.forbidden; }
             if (ops.borrows(kind) || ops.moves(kind) || kind == ops.call || kind == ops.effects.read
-                || kind == ops.effects.field || kind == ops.effects.index || kind == ops.views.index
-                || kind == ops.deref || kind == ops.global) { continue; }
+                || kind == ops.effects.field || kind == ops.effects.payload || kind == ops.effects.index
+                || kind == ops.views.index || kind == ops.deref || kind == ops.global) { continue; }
             return Problem.escape;
         }
         return null;
@@ -374,11 +378,46 @@ struct Graph: Movable {
         return true;
     }
 
-    Bool overlap(self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value[]& a, ir.Value[]& b) {
+    /// 只沿唯一来源寻找第一个合流参数，避免将两个不同调用或不同分支的来源配对。
+    ir.Value? incoming(self, ir.Body& body, ir.Value[]& path) {
+        for Int i in 0..path.length {
+            if body.definition(path[i]) is .argument(block, _) && block != body.block(0) { return path[i]; }
+            for link in self.links.slice() {
+                if (link.child != path[i]) { continue; }
+                if (i + 1 >= path.length || link.parent != path[i + 1]) { return null; }
+            }
+        }
+        return null;
+    }
+
+    /// 同一目标块的两个参数按完全相同的前驱边次序收集。逐边比较，避免混合不同分支的字段。
+    Bool paired_overlap(self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value[]& a, ir.Value[]& b) {
+        guard self.incoming(body, a) is .some(x) && self.incoming(body, b) is .some(y) && x != y
+            && body.definition(x) is .argument(first, _) && body.definition(y) is .argument(second, _)
+            && first == second else { return true; }
+        list.ArrayList<ir.Value> left! = list.ArrayList<ir.Value>();
+        list.ArrayList<ir.Value> right! = list.ArrayList<ir.Value>();
+        ir.Value? previous! = null;
+        for edge in self.links.slice() {
+            if (edge.child != x && edge.child != y) { continue; }
+            guard previous is .some(v) else { previous = edge.parent; continue; }
+            self.trace(v, left$.mut_ref());
+            self.trace(edge.parent, right$.mut_ref());
+            if (self.overlap(ctx, body, ops, left.slice(), right.slice(), false)) { return true; }
+            previous = null;
+        }
+        return previous != null || left.empty();
+    }
+
+    Bool overlap(
+        self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value[]& a, ir.Value[]& b, Bool pair = true
+    ) {
         Bool shared! = false;
         for v in a { if (contains(b, v)) { shared = true; break; } }
         if (!shared) { return false; }
-        if (!self.linear(a) || !self.linear(b)) { return true; }
+        if (!self.linear(a) || !self.linear(b)) {
+            return !pair || self.paired_overlap(ctx, body, ops, a, b);
+        }
         Int i! = a.length;
         Int j! = b.length;
         while i > 0 && j > 0 {
@@ -390,6 +429,11 @@ struct Graph: Movable {
             _ left = ctx.prototype(body.name(x));
             _ right = ctx.prototype(body.name(y));
             if (left == ops.deref && right == ops.deref) { continue; }
+            // 不同变体复用同一存储。只有同一变体内的静态兄弟字段可以分开借用。
+            if (left == ops.effects.payload && right == ops.effects.payload) {
+                if (body.attrs(x)[0] != body.attrs(y)[0]) { return true; }
+                continue;
+            }
             if (left != ops.effects.field || right != ops.effects.field) { return true; }
             if (body.attrs(x)[0] != body.attrs(y)[0]) { return false; }
         }
@@ -415,6 +459,29 @@ struct Graph: Movable {
         return false;
     }
 
+    Bool contains_sum(self, ir.Context& ctx, ir.Type t) {
+        if (aggregate.sum_storage(ctx, t) != null) { return true; }
+        if aggregate.ArrayType.decode(ctx, t) is .some(a) { return self.contains_sum(ctx, a.element); }
+        guard aggregate.product_size(ctx, t) is .some(n) else { return false; }
+        for Int i in 0..n {
+            if (self.contains_sum(ctx, aggregate.element(ctx, t, i)$.some())) { return true; }
+        }
+        return false;
+    }
+
+    /// 调用契约只指定根来源。覆盖含标签的聚合时，跨调用返回的引用可能仍依赖其中的载荷。
+    Bool projected_payload(
+        self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation store, ir.Value[]& path
+    ) {
+        for value in path {
+            guard body.definition(value) is .result(op, _) else { continue; }
+            _ kind = ctx.prototype(body.name(op));
+            if (kind == ops.effects.payload) { return true; }
+            if (kind == ops.call && self.contains_sum(ctx, body.type_of(body.input(store, 1)))) { return true; }
+        }
+        return false;
+    }
+
     /// 通过子借用访问时，父借用允许继续存活；通过父借用写入时，活跃的子借用会阻止写入。
     Bool conflict(self, ir.Context& ctx, ir.Body& body, Ops ops, Access access, ir.Value[]& path) {
         // 普通共享引用可观察原位置的新值。经父引用写入和重新独占借用仍需等待子引用结束。
@@ -425,10 +492,11 @@ struct Graph: Movable {
             if (contains(path, view)) { continue; }
             if body.definition(view) is .result(op, _) && op == access.op { continue; }
             _ t = body.type_of(view);
-            if (direct && loan_kind(ctx, t) == Kind.shared_borrow) { continue; }
             if (!access.write && writable(ctx, t) != true) { continue; }
             self.trace(view, other$.mut_ref());
             if (!self.overlap(ctx, body, ops, path, other.slice())) { continue; }
+            if (direct && loan_kind(ctx, t) == Kind.shared_borrow
+                && !self.projected_payload(ctx, body, ops, access.op, other.slice())) { continue; }
             if (next_use(body, view, access.op) != null) { return true; }
             for saved in self.saved.slice() {
                 if (saved.source != view || saved.writer == access.op) { continue; }

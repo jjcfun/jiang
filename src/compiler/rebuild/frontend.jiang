@@ -2490,7 +2490,7 @@ public struct Frontend: Movable {
         lang.control.Match&! dispatch, ast.AstId id
     ) {
         guard self.unit().get(id).data is .pattern(pattern) else { self.unsupported(id); return null; }
-        _ t = body.type_of(dispatch.subject);
+        _ t = self.subject_type(p, body, dispatch.subject);
         _ loc = self.location(id);
         if (pattern.tuple_pattern) {
             if (!self.tuple_shape(p, t, id, pattern.payload.length)) { return null; }
@@ -2521,7 +2521,8 @@ public struct Frontend: Movable {
                 self.reject(id, "pattern_type_mismatch", "literal does not match the subject type");
                 return null;
             }
-            _ condition = p.comparison(body, dispatch.next, .eq, dispatch.subject, rhs, loc);
+            _ value = self.read(p, body, dispatch.next, dispatch.subject, loc);
+            _ condition = p.comparison(body, dispatch.next, .eq, value, rhs, loc);
             return PatternTest(condition = condition);
         }
         guard self.pattern_case(p, locals, id, pattern, t) is .some(index) else { return null; }
@@ -2558,6 +2559,34 @@ public struct Frontend: Movable {
             if self.unit().get(item).data is .pattern(child) && self.borrows(child) { return true; }
         }
         return false;
+    }
+
+    Bool switch_borrows(self, ast.SwitchData choice) {
+        for Int i in 0..choice.cases.length {
+            _ patterns = self.switch_arm(choice, i)$.some().patterns;
+            for Int n in 0..patterns.length {
+                _ id = self.unit().child_at(patterns, n);
+                if self.unit().get(id).data is .pattern(child) && self.borrows(child) { return true; }
+            }
+        }
+        return false;
+    }
+
+    /// 需要借用的模式保留被匹配位置。对引用执行 get 时直接沿解引用位置向下投影。
+    ir.Value? match_source(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, Bool borrow, Bool&! writable
+    ) {
+        if (!borrow) { return self.expression(p, body, block, locals, id, null); }
+        if self.unit().get(id).data is .implicit_call(call) && call.args.length == 0
+            && string.equal(self.spelling(call.name), "get")
+            && self.known_type(p, body, locals, call.base) is .some(t) && p.referent(t) != null {
+            guard self.expression(p, body, block, locals, call.base, null) is .some(v) else { return null; }
+            writable$.set(p.loan_access(t) == true);
+            return p.dereference(body, block$.get(), v, self.location(id));
+        }
+        guard self.pattern_source(p, body, block, locals, id, writable) is .some(value) else { return null; }
+        return self.borrow_slot(p, body, block$.get(), locals, id, value);
     }
 
     /// 按位置匹配时只计算一次下标或调用。保留字段的实际写权限，纯值只能临时借读。
@@ -2616,16 +2645,19 @@ public struct Frontend: Movable {
     Bool match_items(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, FunctionScope& locals, ir.Value subject,
         Int? variant, ast.AstRange items, ir.Block&! path, ir.Block? miss, list.ArrayList<Capture>&! bindings,
-        Bool? writable = null
+        Bool writable
     ) {
         ir.Value base! = subject;
         Bool single! = variant == null && items.length == 1;
         if variant is .some(index) {
             _ loc = self.location(self.unit().child_at(items, 0));
-            if (p.optional_element(body.type_of(subject)) != null) {
-                base = p.unwrap(body, path$.get(), subject, loc);
-                single = items.length == 1;
-            } else { base = p.extract(body, path$.get(), subject, index, loc); }
+            _ optional = p.optional_element(self.subject_type(p, body, subject)) != null;
+            if (p.element(body.type_of(subject)) != null) {
+                base = p.field_address(body, path$.get(), subject, index, loc);
+                if (optional) { base = p.field_address(body, path$.get(), base, 0, loc); }
+            } else if (optional) { base = p.unwrap(body, path$.get(), subject, loc); }
+            else { base = p.extract(body, path$.get(), subject, index, loc); }
+            single = optional && items.length == 1;
         }
         for Int i in 0..items.length {
             _ id = self.unit().child_at(items, i);
@@ -2646,10 +2678,15 @@ public struct Frontend: Movable {
             }
             if (self.requires_test(pattern)) {
                 guard miss is .some(next) else { return self.unsupported(id); }
-                if (!self.nested_test(p, body, locals, id, value, path, next, bindings)) { return false; }
+                if (!self.nested_test(p, body, locals, id, value, path, next, bindings, writable)) {
+                    return false;
+                }
                 continue;
             }
             guard pattern.name is .some(name) else { return self.unsupported(id); }
+            if (miss != null && !pattern.borrow_binding && !self.copyable(p, self.subject_type(p, body, value))) {
+                return self.reject(id, "explicit_move_required", "owning pattern payload requires borrow binding");
+            }
             guard self.capture_value(p, body, path$.get(), locals, id, pattern, value, writable) is .some(v)
                 else { return false; }
             bindings.add(Capture(name = name, value = v, writable = pattern.mutable_binding));
@@ -2681,7 +2718,8 @@ public struct Frontend: Movable {
 
     Bool nested_test(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, FunctionScope& locals,
-        ast.AstId id, ir.Value value, ir.Block&! path, ir.Block miss, list.ArrayList<Capture>&! bindings
+        ast.AstId id, ir.Value value, ir.Block&! path, ir.Block miss, list.ArrayList<Capture>&! bindings,
+        Bool writable
     ) {
         lang.control.Match nested! = lang.control.Match(p.branches, path$.get(), value);
         guard self.pattern_test(p, body, locals, nested$.mut_ref(), id) is .some(test) else { return false; }
@@ -2693,7 +2731,7 @@ public struct Frontend: Movable {
         path$.set(hit);
         guard test.variant is .some(index) && self.unit().get(id).data is .pattern(pattern)
             && pattern.payload.length > 0 else { return true; }
-        return self.match_items(p, body, locals, value, index, pattern.payload, path, miss, bindings);
+        return self.match_items(p, body, locals, value, index, pattern.payload, path, miss, bindings, writable);
     }
 
     /// 所有子模式成功后才发布绑定，解构右值始终在旧作用域内且只求值一次。
@@ -2714,14 +2752,11 @@ public struct Frontend: Movable {
         guard self.unit().get(stmt.pattern).data is .pattern(pattern) && pattern.tuple_pattern
             else { return self.unsupported(stmt.pattern); }
         Bool writable! = false;
-        _ borrow = self.borrows(pattern);
-        _ source = if borrow { self.pattern_source(p, body, block, locals, stmt.initializer, writable$.mut_ref()) }
-            else { self.expression(p, body, block, locals, stmt.initializer, null) };
-        guard source is .some(value) else { return false; }
-        _ t = self.subject_type(p, body, value);
+        _ source = self.match_source(p, body, block, locals, stmt.initializer, self.borrows(pattern),
+            writable$.mut_ref());
+        guard source is .some(base) else { return false; }
+        _ t = self.subject_type(p, body, base);
         if (!self.tuple_shape(p, t, stmt.pattern, pattern.payload.length)) { return false; }
-        _ base = if borrow { self.borrow_slot(p, body, block$.get(), locals, stmt.initializer, value) }
-            else { value };
         list.ArrayList<Capture> captures! = list.ArrayList<Capture>();
         if (!self.match_items(p, body, locals, base, null, pattern.payload, block, null,
             captures$.mut_ref(), writable)) { return false; }
@@ -2732,16 +2767,19 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.IsPatternData test, Int start
     ) {
-        guard self.expression(p, body, block, locals, test.value, null) is .some(value) else { return null; }
-        lang.control.Match dispatch! = lang.control.Match(p.branches, block$.get(), value);
         _ id = test.pattern;
+        guard self.unit().get(id).data is .pattern(pattern) else { self.unsupported(id); return null; }
+        Bool writable! = false;
+        guard self.match_source(p, body, block, locals, test.value, self.borrows(pattern), writable$.mut_ref())
+            is .some(value) else { return null; }
+        lang.control.Match dispatch! = lang.control.Match(p.branches, block$.get(), value);
         guard self.pattern_test(p, body, locals, dispatch$.mut_ref(), id) is .some(result) else { return null; }
         _ split = flow.Split.create(p, body, block$.get(), result.condition, self.location(id));
-        guard self.unit().get(id).data is .pattern(pattern) && pattern.payload.length > 0 else { return split; }
+        if (pattern.payload.length == 0) { return split; }
         ir.Block path! = split.yes;
         list.ArrayList<Capture> captures! = list.ArrayList<Capture>();
         if (!self.match_items(p, body, locals, value, result.variant, pattern.payload, path$.mut_ref(),
-            split.no, captures$.mut_ref())) { return null; }
+            split.no, captures$.mut_ref(), writable)) { return null; }
         if (!self.bind_captures(p, body, path, locals, captures.slice(), start)) { return null; }
         return flow.Split(yes = path, no = split.no);
     }
@@ -2797,7 +2835,7 @@ public struct Frontend: Movable {
 
     ir.Block? arm_patterns(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, FunctionScope&! locals,
-        lang.control.Match&! dispatch, ast.AstRange patterns
+        lang.control.Match&! dispatch, ast.AstRange patterns, Bool writable
     ) {
         ir.Type[0] empty = [];
         _ region = body.parent_region(dispatch.next);
@@ -2831,7 +2869,7 @@ public struct Frontend: Movable {
             ir.Block path! = hit;
             actual.clear();
             if (!self.match_items(p, body, locals, dispatch.subject, test.variant, pattern.payload,
-                path$.mut_ref(), dispatch.next, actual$.mut_ref())) { return null; }
+                path$.mut_ref(), dispatch.next, actual$.mut_ref(), writable)) { return null; }
             if path == hit && test.variant is .some(index) { dispatch.cover(index); }
             if (entry == null) {
                 list.ArrayList<ir.Type> types! = list.ArrayList<ir.Type>(actual.len());
@@ -2857,8 +2895,11 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.SwitchData choice, ir.Type? hint
     ) {
-        guard self.expression(p, body, block, locals, choice.value, null) is .some(value) else { return null; }
-        _ t = body.type_of(value);
+        Bool writable! = false;
+        _ borrow = self.switch_borrows(choice);
+        guard self.match_source(p, body, block, locals, choice.value, borrow, writable$.mut_ref())
+            is .some(value) else { return null; }
+        _ t = self.subject_type(p, body, value);
         Int? count! = null;
         if (p.optional_element(t) != null) { count = 2; }
         if aggregate.tag_of(p.ctx$.ref(), t) is .some(tag)
@@ -2871,7 +2912,7 @@ public struct Frontend: Movable {
         for Int i in 0..choice.cases.length {
             _ arm = self.switch_arm(choice, i)$.some();
             _ depth = locals.bindings.len();
-            guard self.arm_patterns(p, body, locals, dispatch$.mut_ref(), arm.patterns) is .some(entry)
+            guard self.arm_patterns(p, body, locals, dispatch$.mut_ref(), arm.patterns, writable) is .some(entry)
                 else { return null; }
             ir.Block path! = entry;
             _ result = self.expression(p, body, path$.mut_ref(), locals, arm.body, expected);

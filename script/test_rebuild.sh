@@ -120,7 +120,9 @@ cases="$cases|nominal/fail/payload_enum_((constructor|pattern)_type_mismatch|dup
 cases="$cases|nominal/fail/recursive_(enum_payload|payload_enum)"
 cases="$cases|control_flow/check/(variant_switch|payload_enum_exhaustive_switch)"
 cases="$cases|control_flow/fail/payload_enum_non_exhaustive_switch"
-cases="$cases|control_flow/fail/switch_alternative_(names|modes|types)"
+cases="$cases|control_flow/fail/switch_alternative_(names|modes|types|borrow)"
+cases="$cases|control_flow/run/switch_alternative_bindings"
+cases="$cases|ownership/check/(optional_payload_borrow_pattern|payload_enum_borrow_pattern|ref_binding_pattern)"
 cases="$cases|import/check/local_value_shadows_module|ownership/check/default_nominal_copy"
 cases="$cases|constant/run/global_const_enum_equality|ownership/check/enum_default_copyable"
 cases="$cases|nominal/check/(struct_default_constructor(_field_defaults)?|type_identifier_field)"
@@ -397,6 +399,25 @@ grep -Fq 'llvm.pack(' "$work/tuple.llvm"
 "$JIANGC" --emit-llvm -o "$work/tuple.ll" "$tuple"
 grep -Fq 'insertvalue { i8, { i64, i1 } }' "$work/tuple.ll"
 grep -Fq 'getelementptr' "$work/tuple.ll"
+
+# 嵌套借用先读取标签，只在成功边取地址。两个标签对应两层独立的物理存储。
+variant=test/rebuild/run/variant_nested.jiang
+for stage in lang core llvm; do
+  "$JIANGC" --function exercise "--dump-$stage" -o "$work/variant.$stage" "$variant"
+  case "$stage" in
+    lang) dialect=jiang.place ;;
+    core) dialect=core.mem ;;
+    llvm) dialect=llvm ;;
+  esac
+  test "$(grep -Fc "$dialect.load_tag(" "$work/variant.$stage")" -eq 2
+  test "$(grep -Fc "$dialect.payload_address(" "$work/variant.$stage")" -eq 2
+done
+"$JIANGC" --emit-llvm -o "$work/variant.ll" "$variant"
+grep -Eq ' = load i32, ptr %v[0-9]+$' "$work/variant.ll"
+grep -Eq ' = getelementptr \{ i32, .+ \}, ptr %v[0-9]+, i32 0, i32 1$' "$work/variant.ll"
+"$JIANGC" --function main --dump-lang -o "$work/noncopy.lang" test/rebuild/run/variant_noncopy.jiang
+test "$(grep -Fc 'jiang.place.load_tag(' "$work/noncopy.lang")" -eq 2
+if grep -Eq 'core.aggregate.sum.* = jiang.ownership.(copy|move)\(' "$work/noncopy.lang"; then exit 1; fi
 
 # 先比较标签，三个非空成员各投影一次。全局存储只占最大载荷所需的两个字。
 payload=test/rebuild/run/payload_storage.jiang
