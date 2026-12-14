@@ -73,6 +73,9 @@ cases="$cases|lifetime/fail/(explicit_life_restricts_return_sources|lifetime_mee
 cases="$cases|lifetime/fail/(reborrow_(parameter|parent)_write|return_borrow_of_value_param_slot)"
 cases="$cases|lifetime/fail/return_((first|second)_param_requires_life|local_borrow_after_source_write)"
 cases="$cases|lifetime/fail/return_multiple_sources(_through_local)?_need_life|lifetime/fail/self_and_param_sources_need_life"
+cases="$cases|ownership/check/(explicit_self_reference_receiver|local_infer_binding|mutable_binding_name_suffix)"
+cases="$cases|ownership/fail/(pattern_infer_borrow_binding_removed|ref_variable_declaration_removed)"
+cases="$cases|lifetime/fail/(legacy_function_life_syntax_rejected|omitted_field_life_target_legacy_syntax)"
 cases="$cases|ownership/check/(borrow_reference_basic|move_after_last_ref_use|mutable_reference_parameter)"
 cases="$cases|ownership/check/mutable_receiver_(after_call_destination_reborrow|and_parameter_after_last_ref_use)"
 cases="$cases|ownership/check/mutable_reference_(after_last_use|call_reborrow|call_result_field_write)"
@@ -369,6 +372,30 @@ cat "$work/loans.part" > "$work/conflict.jiang"
 echo 'x = 1; return r128$.get(); }' >> "$work/conflict.jiang"
 if "$JIANGC" --check "$work/conflict.jiang" 2>"$work/conflict.err"; then exit 1; fi
 grep -qx mutable_borrow_conflict "$work/conflict.err"
+
+origin=test/rebuild/run/origin_exclusive.jiang
+for stage in lang core llvm; do
+  "$JIANGC" --function exercise "--dump-$stage" -o "$work/origin.$stage" "$origin"
+done
+grep -Fq 'jiang.ownership.reborrow_slot(' "$work/origin.lang"
+grep -Eq 'exclusive<.* = core[.]mem[.]load[(]' "$work/origin.core"
+grep -Eq 'exclusive<.* = llvm[.]load[(]' "$work/origin.llvm"
+"$JIANGC" --function exercise --dump-lang -o "$work/origin.move" test/rebuild/run/origin_reinit.jiang
+grep -Fq 'jiang.ownership.move(' "$work/origin.move"
+
+# 第 129 次写入截断前两批的旧版本，同时保留最后写入的来源。
+{
+  echo 'Int main() { Int a! = 40; Int b! = 2; Int& slot! = a$.ref();'
+  for ((i = 1; i < 128; i++)); do echo 'slot = a$.ref();'; done
+  echo 'slot = b$.ref();'
+} > "$work/slot.part"
+cat "$work/slot.part" > "$work/slot.jiang"
+echo 'Int&! w = a$.mut_ref(); return w$.get() + slot$.get(); }' >> "$work/slot.jiang"
+"$JIANGC" --check "$work/slot.jiang"
+cat "$work/slot.part" > "$work/slot_alias.jiang"
+echo 'Int&! w = b$.mut_ref(); return w$.get() + slot$.get(); }' >> "$work/slot_alias.jiang"
+if "$JIANGC" --check "$work/slot_alias.jiang" 2>"$work/slot_alias.err"; then exit 1; fi
+grep -qx mutable_borrow_conflict "$work/slot_alias.err"
 
 heap=test/rebuild/run/heap_transfer.jiang
 for stage in lang core llvm; do

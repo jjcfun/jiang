@@ -138,26 +138,13 @@ Bool contains(ir.Value[]& values, ir.Value v) {
     return false;
 }
 
-/// 每个写入产生一份可传播的共享借用。覆盖同一位置后，旧来源不再流向后续读取。
-struct Saved: Copyable {
-    ir.Operation writer;
-    ir.Value slot;
-    ir.Value source;
-}
-
-/// 只沿定义之后的路径寻找下一次使用。循环回到定义时同一编号已代表新一轮的值。
-ir.Operation? next_use(
-    ir.Body& body, ir.Value v, ir.Operation access, ir.Operation? target = null, Bool storage = false,
-    Int begin = 0, Int end = 0
-) {
+/// 显式移动后若仍有使用，沿控制流找到可用于诊断的使用位置。
+ir.Operation? next_use(ir.Body& body, ir.Value v, ir.Operation access) {
     if (body.first_use(v) == null) { return null; }
-    // 查询跨作用域传播时，分别记录离开过和没有离开过该范围的路径。
-    _ count = body.block_count();
-    _ size = if end == 0 { count } else { count * 2 };
+    _ size = body.block_count();
     list.ArrayList<Int> pending! = list.ArrayList<Int>();
     list.ArrayList<Bool> seen! = list.ArrayList<Bool>(size);
     for Int i in 0..size { seen.add(false); }
-    Int offset! = 0;
     _ definition = body.definition(v);
     ir.Operation? cursor! = body.next(access);
     while cursor != null || pending.len() != 0 {
@@ -165,29 +152,22 @@ ir.Operation? next_use(
             _ state = pending.pop();
             if (seen.get(state)) { continue; }
             seen.set(state, true);
-            offset = if state < count { 0 } else { count };
-            _ block = body.block(state - offset);
+            _ block = body.block(state);
             if definition is .argument(b, _) && b == block { continue; }
             cursor = body.first(block);
         }
         guard cursor is .some(op) else { continue; }
         cursor = body.next(op);
         if definition is .result(d, _) && d == op { cursor = null; continue; }
-        if (end != 0 && (op.index < begin || op.index >= end)) { offset = count; }
-        if (op == target && (end == 0 || offset != 0)) { return op; }
-        // 共享借用槽仅能整值写入或读出。写入的第二个操作数是借用值。
-        if (storage && body.input_count(op) == 2 && body.input(op, 0) == v) { cursor = null; continue; }
-        if (target == null) {
-            for Int i in 0..body.input_count(op) { if (body.input(op, i) == v) { return op; } }
-        }
-        for Int i in 0..body.successor_count(op) { pending.add(offset + body.successor(op, i).index); }
+        for Int i in 0..body.input_count(op) { if (body.input(op, i) == v) { return op; } }
+        for Int i in 0..body.successor_count(op) { pending.add(body.successor(op, i).index); }
     }
     return null;
 }
 
 struct Graph: Movable {
     list.ArrayList<Link> links!;
-    list.ArrayList<Saved> saved!;
+    list.ArrayList<liveness.Write> saved!;
     list.ArrayList<ir.Operation> loads!;
     list.ArrayList<ir.Value> views!;
     list.ArrayList<ir.Operation> globals!;
@@ -196,7 +176,7 @@ struct Graph: Movable {
 
     init(self) {
         self.links = list.ArrayList<Link>();
-        self.saved = list.ArrayList<Saved>();
+        self.saved = list.ArrayList<liveness.Write>();
         self.loads = list.ArrayList<ir.Operation>();
         self.views = list.ArrayList<ir.Value>();
         self.globals = list.ArrayList<ir.Operation>();
@@ -239,8 +219,8 @@ struct Graph: Movable {
             return null;
         }
         if (body.successor_count(op) != 0) { self.successors(ctx, body, op); }
-        if ((name == effects.read || name == effects.take)
-            && writable(ctx, body.type_of(body.result(op))) == false) { self.loads.add(op); }
+        if ((effects.loads(name) || name == effects.take)
+            && writable(ctx, body.type_of(body.result(op))) != null) { self.loads.add(op); }
         if (name == ops.call && ctx.signature(body.name(op)).outputs == 1
             && writable(ctx, body.type_of(body.result(op))) != null) {
             for source in sources {
@@ -253,9 +233,9 @@ struct Graph: Movable {
             guard writable(ctx, body.type_of(arg)) is .some(write) else { continue; }
             if (!contains(self.views.slice(), arg)) { self.views.add(arg); }
             if (name == ops.ret) { self.returns.add(op); continue; }
-            if (!write && (name == ops.local || name == ops.parameter || name == effects.store && i == 1)) {
+            if (name == ops.local || name == ops.parameter || name == effects.store && i == 1) {
                 _ slot = if name == effects.store { body.input(op, 0) } else { body.result(op) };
-                self.saved.add(Saved(writer = op, slot = slot, source = arg));
+                self.saved.add(liveness.Write(writer = op, slot = slot, source = arg));
                 continue;
             }
             if (name == ops.call || name == effects.construct) {
@@ -276,7 +256,8 @@ struct Graph: Movable {
         }
         // 左值先于右值求值。右值中若移动或替换拥有者，已经算出的堆地址也会失效。
         _ project = name == effects.field || name == effects.index || name == effects.payload;
-        if (name == effects.pointee || project && contains(self.views.slice(), base)) {
+        if (name == effects.pointee || name == ops.deref || name == ops.views.index
+            || project && contains(self.views.slice(), base)) {
             self.views.add(body.result(op));
         }
         if (borrow) {
@@ -284,7 +265,7 @@ struct Graph: Movable {
             self.accesses.add(Access(op = op, base = base, write = write));
         } else if (name == effects.store || name == effects.take) {
             self.accesses.add(Access(op = op, base = base, write = true));
-        } else if (name == effects.read || name == effects.load_tag) {
+        } else if (effects.loads(name) || name == effects.load_tag) {
             self.accesses.add(Access(op = op, base = base, write = false));
         }
         return null;
@@ -292,14 +273,21 @@ struct Graph: Movable {
 
     /// 读操作仅连接控制流上能够到达该点的写入。先收集再连边，避免遗漏循环回边。
     Void connect_loads(Self&! self, ir.Body& body) {
-        for Int i in 0..self.loads.len() {
-            _ load = self.loads.get(i);
-            _ slot = body.input(load, 0);
-            for Int j in 0..self.saved.len() {
-                _ item = self.saved.get(j);
-                if (item.slot != slot || next_use(body, slot, item.writer, load, true) == null) { continue; }
-                self.connect(body.result(load), item.source);
+        Int start! = 0;
+        while start < self.saved.len() {
+            _ end = if start + 64 < self.saved.len() { start + 64 } else { self.saved.len() };
+            _ versions = liveness.Versions(body, self.saved.slice(), start, end);
+            for Int j in 0..self.loads.len() {
+                _ load = self.loads.get(j);
+                _ mask = versions.sources(body, load);
+                if (mask == 0) { continue; }
+                for Int i in start..end {
+                    if ((mask & (UInt64(1) << UInt64(i - start))) == 0) { continue; }
+                    _ source = self.saved.get(i).source;
+                    self.connect(body.result(load), source);
+                }
             }
+            start = end;
         }
     }
 
@@ -316,35 +304,16 @@ struct Graph: Movable {
         }
     }
 
-    /// 同一读取点可能在另一轮循环中再次执行。只要有一条未被覆盖的路径越过块尾，旧来源就会失效。
-    ir.Operation? expired_load(self, ir.Body& body, ir.Value source, Scope& scope) {
-        for item in self.saved.slice() {
-            if (item.source != source) { continue; }
-            for load in self.loads.slice() {
-                if (body.input(load, 0) != item.slot) { continue; }
-                _ expired = next_use(body, item.slot, item.writer, load, true, scope.begin, scope.end);
-                if (expired != null) { return load; }
-            }
-        }
-        return null;
-    }
-
-    Issue? check_scopes(self, ir.Body& body, Scope[]& scopes, list.ArrayList<ir.Value>&! path) {
+    Issue? check_scopes(
+        self, ir.Body& body, Scope[]& scopes, Int?[]& owners, list.ArrayList<ir.Value>&! path
+    ) {
         if (scopes.length == 0) { return null; }
-        list.ArrayList<Int?> owners! = list.ArrayList<Int?>(body.value_count());
-        for Int i in 0..body.value_count() { owners.add(null); }
-        for Int i in 0..scopes.length {
-            for slot in scopes[i].slots.slice() { owners.set(slot.index, i); }
-        }
         for view in self.views.slice() {
             self.trace(view, path);
             for value in path.slice() {
-                guard owners.get(value.index) is .some(i) else { continue; }
+                guard owners[value.index] is .some(i) else { continue; }
                 _ scope = scopes[i]$.ref();
                 if scope.escaped(body, view) is .some(op) {
-                    return Issue(location = body.location(op), problem = .escape);
-                }
-                if self.expired_load(body, view, scope) is .some(op) {
                     return Issue(location = body.location(op), problem = .escape);
                 }
             }
@@ -366,7 +335,7 @@ struct Graph: Movable {
             guard body.definition(value) is .result(op, _) else { continue; }
             _ kind = ctx.prototype(body.name(op));
             if (kind == ops.parameter) { return Problem.forbidden; }
-            if (ops.borrows(kind) || ops.moves(kind) || kind == ops.call || kind == ops.effects.read
+            if (ops.borrows(kind) || ops.moves(kind) || kind == ops.call || ops.effects.loads(kind)
                 || kind == ops.effects.take
                 || kind == ops.effects.field || kind == ops.effects.payload || kind == ops.effects.index
                 || kind == ops.views.index || kind == ops.deref || kind == ops.global) { continue; }
@@ -398,6 +367,70 @@ struct Graph: Movable {
         return null;
     }
 
+    /// 仅沿唯一来源寻找引用槽的读取，不能把多来源调用的某一条来源当作全部。
+    ir.Operation? slot_read(self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value[]& path) {
+        for Int i in 0..path.length {
+            if body.definition(path[i]) is .result(op, _) {
+                _ kind = ctx.prototype(body.name(op));
+                if (ops.effects.loads(kind) || kind == ops.effects.take) { return op; }
+            }
+            for edge in self.links.slice() {
+                if (edge.child != path[i]) { continue; }
+                if (i + 1 == path.length || edge.parent != path[i + 1]) { return null; }
+            }
+        }
+        return null;
+    }
+
+    ir.Value? last_write(
+        self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Block block, ir.Value slot, ir.Operation? stop = null
+    ) {
+        ir.Value? value! = null;
+        ir.Operation? cursor! = body.first(block);
+        while cursor is .some(op) && op != stop {
+            cursor = body.next(op);
+            _ name = ctx.prototype(body.name(op));
+            if (name == ops.effects.store && body.input(op, 0) == slot) { value = body.input(op, 1); }
+            if ((name == ops.local || name == ops.parameter) && body.result(op) == slot) {
+                value = body.input(op, 0);
+            }
+        }
+        return value;
+    }
+
+    /// 每条前驱都给两个槽赋值时，在同一条边上比较最后写入的来源。缺少任一写入则保守处理。
+    Bool slots_disjoint(
+        self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value[]& a, ir.Value[]& b,
+        ir.Operation? access = null, ir.Value? stored = null
+    ) {
+        guard self.slot_read(ctx, body, ops, a) is .some(x)
+            && body.parent_block(x) is .some(join) else { return false; }
+        _ first = body.input(x, 0);
+        _ right = if stored != null { access } else { self.slot_read(ctx, body, ops, b) };
+        guard right is .some(y) && body.parent_block(y) == join else { return false; }
+        _ second = if stored is .some(slot) { slot } else { body.input(y, 0) };
+        if (first == second
+            || self.last_write(ctx, body, ops, join, first, x) != null
+            || self.last_write(ctx, body, ops, join, second, y) != null) { return false; }
+        list.ArrayList<ir.Value> left_path! = list.ArrayList<ir.Value>();
+        list.ArrayList<ir.Value> right_path! = list.ArrayList<ir.Value>();
+        Bool found! = false;
+        for Int i in 0..body.block_count() {
+            _ block = body.block(i);
+            guard body.last(block) is .some(jump) else { continue; }
+            for Int j in 0..body.successor_count(jump) {
+                if (body.successor(jump, j) != join) { continue; }
+                guard self.last_write(ctx, body, ops, block, first) is .some(u)
+                    && self.last_write(ctx, body, ops, block, second) is .some(v) else { return false; }
+                self.trace(u, left_path$.mut_ref());
+                self.trace(v, right_path$.mut_ref());
+                if (self.overlap(ctx, body, ops, left_path.slice(), right_path.slice(), false)) { return false; }
+                found = true;
+            }
+        }
+        return found;
+    }
+
     /// 同一目标块的两个参数按完全相同的前驱边次序收集。逐边比较，避免混合不同分支的字段。
     Bool paired_overlap(self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value[]& a, ir.Value[]& b) {
         guard self.incoming(body, a) is .some(x) && self.incoming(body, b) is .some(y) && x != y
@@ -417,6 +450,13 @@ struct Graph: Movable {
         return previous != null || left.empty();
     }
 
+    /// 唯一来源的槽读取和权限转移保留原来的投影路径，不能遮住后续的字段比较。
+    Bool forwarded(self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value v) {
+        guard body.definition(v) is .result(op, _) else { return false; }
+        _ name = ctx.prototype(body.name(op));
+        return ops.effects.loads(name) || name == ops.effects.take || ops.moves(name);
+    }
+
     Bool overlap(
         self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value[]& a, ir.Value[]& b, Bool pair = true
     ) {
@@ -424,7 +464,9 @@ struct Graph: Movable {
         for v in a { if (contains(b, v)) { shared = true; break; } }
         if (!shared) { return false; }
         if (!self.linear(a) || !self.linear(b)) {
-            return !pair || self.paired_overlap(ctx, body, ops, a, b);
+            if (!pair) { return true; }
+            if (!self.saved.empty() && self.slots_disjoint(ctx, body, ops, a, b)) { return false; }
+            return self.paired_overlap(ctx, body, ops, a, b);
         }
         Int i! = a.length;
         Int j! = b.length;
@@ -432,6 +474,8 @@ struct Graph: Movable {
             i -= 1;
             j -= 1;
             if (a[i] == b[j]) { continue; }
+            if (i + 1 < a.length && self.forwarded(ctx, body, ops, a[i])) { j += 1; continue; }
+            if (j + 1 < b.length && self.forwarded(ctx, body, ops, b[j])) { i += 1; continue; }
             guard body.definition(a[i]) is .result(x, _) && body.definition(b[j]) is .result(y, _)
                 else { return true; }
             _ left = ctx.prototype(body.name(x));
@@ -495,7 +539,7 @@ struct Graph: Movable {
     /// 通过子借用访问时，父借用允许继续存活；通过父借用写入时，活跃的子借用会阻止写入。
     Bool conflict(
         self, ir.Context& ctx, ir.Body& body, Ops ops, Access access, ir.Value[]& path,
-        ir.Value[]& views, UInt64 live, UInt64 stored
+        ir.Value[]& views, UInt64 live, Int? start
     ) {
         // 普通共享引用可观察原位置的新值。经父引用写入和重新独占借用仍需等待子引用结束。
         Bool direct! = ctx.prototype(body.name(access.op)) == ops.effects.store;
@@ -503,7 +547,7 @@ struct Graph: Movable {
         list.ArrayList<ir.Value> other! = list.ArrayList<ir.Value>();
         for Int i in 0..views.length {
             _ bit = UInt64(1) << UInt64(i);
-            if (((live | stored) & bit) == 0) { continue; }
+            if ((live & bit) == 0) { continue; }
             _ view = views[i];
             if (contains(path, view)) { continue; }
             if body.definition(view) is .result(op, _) && op == access.op { continue; }
@@ -511,56 +555,89 @@ struct Graph: Movable {
             if (!access.write && writable(ctx, t) != true) { continue; }
             self.trace(view, other$.mut_ref());
             if (!self.overlap(ctx, body, ops, path, other.slice())) { continue; }
+            if start is .some(offset) && !self.linear(path) {
+                _ slot = self.saved.get(offset + i).slot;
+                if (self.slots_disjoint(ctx, body, ops, path, other.slice(), access.op, slot)) { continue; }
+            }
             if (direct && (writable(ctx, t) == null || loan_kind(ctx, t) == Kind.shared_borrow)
                 && !self.invalidates_projection(ctx, body, ops, access.op, other.slice())) { continue; }
-            if ((live & bit) != 0) { return true; }
-            for saved in self.saved.slice() {
-                if (saved.source != view || saved.writer == access.op) { continue; }
-                if (next_use(body, saved.slot, saved.writer, access.op, true) == null) { continue; }
-                if (next_use(body, saved.slot, access.op, null, true) != null) { return true; }
-            }
+            return true;
         }
         return false;
     }
 
-    /// 共享引用可能已写入局部槽。其 SSA 值最后一次使用之后仍需检查槽内的来源。
-    UInt64 stored_mask(self, ir.Value[]& views) {
-        UInt64 mask! = 0;
-        for item in self.saved.slice() {
-            for Int i in 0..views.length {
-                if (item.source == views[i]) { mask |= UInt64(1) << UInt64(i); }
+    /// 同一读取点在下一轮执行时可能已离开来源的词法作用域。
+    Issue? expired(
+        self, ir.Body& body, Scope[]& scopes, Int?[]& owners, liveness.Batch& batch,
+        ir.Value[]& views, list.ArrayList<ir.Value>&! path
+    ) {
+        if (scopes.length == 0) { return null; }
+        for Int i in 0..views.length {
+            self.trace(views[i], path);
+            Int begin! = 0;
+            Int end! = body.operation_count();
+            for value in path.slice() {
+                guard owners[value.index] is .some(n) else { continue; }
+                if (scopes[n].begin > begin) { begin = scopes[n].begin; }
+                if (scopes[n].end < end) { end = scopes[n].end; }
+            }
+            _ bit = UInt64(1) << UInt64(i);
+            Int j! = 1;
+            while j < body.operation_count() {
+                if (j >= begin && j < end) { j = end; continue; }
+                _ op = body.operation(j);
+                j += 1;
+                if ((batch.before(op) & bit) == 0) { continue; }
+                return Issue(location = body.location(op), problem = .escape);
             }
         }
-        return mask;
+        return null;
     }
 
-    /// 分批检查时保留源码中最早的冲突，同一调用的实参别名只检查一次。
-    Issue? conflicts(self, ir.Context& ctx, ir.Body& body, Ops ops) {
+    Int first_conflict(
+        self, ir.Context& ctx, ir.Body& body, Ops ops, liveness.Batch& batch, ir.Value[]& views,
+        Int limit, Bool arguments, Int? start = null
+    ) {
         list.ArrayList<ir.Value> path! = list.ArrayList<ir.Value>();
+        ir.Operation? previous! = null;
+        for Int i in 0..limit {
+            _ access = self.accesses.get(i);
+            _ kind = ctx.prototype(body.name(access.op));
+            if (arguments && previous != access.op && (kind == ops.call || kind == ops.effects.construct)
+                && self.arguments_overlap(ctx, body, ops, access.op, path$.mut_ref())) { return i; }
+            previous = access.op;
+            _ live = batch.across(access.op);
+            if (live == 0) { continue; }
+            self.trace(access.base, path$.mut_ref());
+            if (self.conflict(ctx, body, ops, access, path.slice(), views, live, start)) { return i; }
+        }
+        return limit;
+    }
+
+    /// 来源图完整后按批求活跃性。写入版本按需重算，避免常驻操作数乘以版本数的矩阵。
+    Issue? conflicts(self, ir.Context& ctx, ir.Body& body, Ops ops, Scope[]& scopes, Int?[]& owners) {
         Int limit! = self.accesses.len();
         Int start! = 0;
         while start < self.views.len() && limit > 0 {
             _ end = if start + 64 < self.views.len() { start + 64 } else { self.views.len() };
             _ views = self.views.slice()[start..end];
-            _ batch = liveness.Batch(body, views);
-            _ stored = self.stored_mask(views);
-            ir.Operation? previous! = null;
-            for Int i in 0..limit {
-                _ access = self.accesses.get(i);
-                _ kind = ctx.prototype(body.name(access.op));
-                if (start == 0 && previous != access.op && (kind == ops.call || kind == ops.effects.construct)
-                    && self.arguments_overlap(ctx, body, ops, access.op, path$.mut_ref())) {
-                    limit = i;
-                    break;
-                }
-                previous = access.op;
-                _ live = batch.across(access.op);
-                if ((live | stored) == 0) { continue; }
-                self.trace(access.base, path$.mut_ref());
-                if (!self.conflict(ctx, body, ops, access, path.slice(), views, live, stored)) { continue; }
-                limit = i;
-                break;
-            }
+            liveness.Batch batch! = liveness.Batch(body);
+            batch.values(body, views);
+            limit = self.first_conflict(ctx, body, ops, batch$.ref(), views, limit, start == 0);
+            start = end;
+        }
+        list.ArrayList<ir.Value> path! = list.ArrayList<ir.Value>();
+        start = 0;
+        while start < self.saved.len() {
+            _ end = if start + 64 < self.saved.len() { start + 64 } else { self.saved.len() };
+            _ versions = liveness.Versions(body, self.saved.slice(), start, end);
+            list.ArrayList<ir.Value> views! = list.ArrayList<ir.Value>(end - start);
+            for Int i in start..end { views.add(self.saved.get(i).source); }
+            liveness.Batch batch! = liveness.Batch(body);
+            batch.storage(body, versions$.ref(), self.loads.slice());
+            _ issue = self.expired(body, scopes, owners, batch$.ref(), views.slice(), path$.mut_ref());
+            if (issue != null) { return issue; }
+            limit = self.first_conflict(ctx, body, ops, batch$.ref(), views.slice(), limit, false, start);
             start = end;
         }
         if (limit == self.accesses.len()) { return null; }
@@ -595,14 +672,19 @@ public Issue? check(ir.Context& ctx, ir.Body& body, Ops ops, Source[]& sources, 
     if (graph.views.len() == 0) { return null; }
     graph.connect_loads(body);
     list.ArrayList<ir.Value> path! = list.ArrayList<ir.Value>();
-    if graph.check_scopes(body, scopes, path$.mut_ref()) is .some(issue) { return issue; }
+    list.ArrayList<Int?> owners! = list.ArrayList<Int?>(body.value_count());
+    for Int i in 0..body.value_count() { owners.add(null); }
+    for Int i in 0..scopes.length {
+        for slot in scopes[i].slots.slice() { owners.set(slot.index, i); }
+    }
+    if graph.check_scopes(body, scopes, owners.slice(), path$.mut_ref()) is .some(issue) { return issue; }
     for op in graph.returns.slice() {
         graph.trace(body.input(op, 0), path$.mut_ref());
         if graph.returned(ctx, body, ops, sources, path.slice()) is .some(error) {
             return Issue(location = body.location(op), problem = error);
         }
     }
-    if graph.conflicts(ctx, body, ops) is .some(issue) { return issue; }
+    if graph.conflicts(ctx, body, ops, scopes, owners.slice()) is .some(issue) { return issue; }
     for access in graph.accesses.slice() {
         if ops.moves(ctx.prototype(body.name(access.op)))
             && next_use(body, access.base, access.op) is .some(user) {
