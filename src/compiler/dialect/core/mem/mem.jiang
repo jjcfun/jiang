@@ -291,7 +291,23 @@ Int verify_pointer_access(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& 
 public struct Slice: Copyable {
     public ir.Type element;
     public Bool writable;
-    public UInt64? sentinel = null;
+    // 已知哨兵保存原始位模式，模板中的哨兵引用声明符号。没有哨兵时省略第三个参数。
+    public ir.Parameter? sentinel = null;
+
+    public ir.Parameter? literal(UInt64? bits) {
+        if bits is .some(value) { return ir.Parameter.bits(value); }
+        return null;
+    }
+
+    public Bool symbolic(self) {
+        if self.sentinel is .some(tail) { return tail is .symbol_ref(_); }
+        return false;
+    }
+
+    public UInt64? bits(self) {
+        if self.sentinel is .some(tail) && tail is .bits(value) { return value; }
+        return null;
+    }
 
     public ir.Type type_of(self, ir.Context&! ctx) {
         return self.encode(ctx, "slice");
@@ -304,7 +320,7 @@ public struct Slice: Copyable {
 
     ir.Type encode(self, ir.Context&! ctx, UInt8[]& name) {
         ir.Parameter[3] args! = [.type_ref(self.element), .integer(if self.writable { 1 } else { 0 }), .bits(0)];
-        if self.sentinel is .some(bits) { args[2] = .bits(bits); }
+        if self.sentinel is .some(tail) { args[2] = tail; }
         _ count = if self.sentinel == null { 2 } else { 3 };
         return ctx.intern_type(dialect(ctx), name, args[0..count]);
     }
@@ -325,12 +341,21 @@ public struct Slice: Copyable {
         if (args.length != 2 && args.length != 3) { return null; }
         guard args[0] is .type_ref(item) && args[1] is .integer(flag) && (flag == 0 || flag == 1) else { return null; }
         if (args.length == 2) { return Slice(element = item, writable = flag == 1); }
-        guard args[2] is .bits(bits) && aggregate.valid_sentinel(ctx, item, bits) else { return null; }
-        return Slice(element = item, writable = flag == 1, sentinel = bits);
+        if args[2] is .bits(bits) {
+            if (!aggregate.valid_sentinel(ctx, item, bits)) { return null; }
+        } else if (!(args[2] is .symbol_ref(_))) { return null; }
+        return Slice(element = item, writable = flag == 1, sentinel = args[2]);
     }
 }
 
 Int verify_slice(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    return check_slice(ctx, op, attrs, false);
+}
+
+/// 源方言可以提供依赖形参的数组视图。公共操作只接受已绑定的哨兵和具体数组。
+public Int check_slice(
+    ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs, Bool symbolic, Slice? dependent = null
+) {
     _ sig = ctx.signature(op);
     _ proto = ctx.signature(ctx.prototype(op));
     if (attrs.length != 0) { return 1; }
@@ -338,14 +363,14 @@ Int verify_slice(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
     _ result = ctx.output(sig, 0);
     for Int i in 1..sig.inputs { if (ctx.input(sig, i) != ctx.input(proto, i)) { return 2; } }
     if (Slice.decode(ctx, ctx.input(proto, 0)) != null) {
-        guard Slice.decode(ctx, base) is .some(source) else { return 3; }
+        guard Slice.decode(ctx, base) is .some(source) && (symbolic || !source.symbolic()) else { return 3; }
         if (sig.inputs == 2 && Slice.decode(ctx, ctx.output(proto, 0)) == null) {
             return verify_address(ctx, ctx.output(proto, 0), result, source.element);
         }
         if (sig.inputs == 1 && Slice.decode(ctx, ctx.output(proto, 0)) == null) {
             return if ctx.output(proto, 0) == result { 0 } else { 3 };
         }
-        UInt64? tail! = null;
+        ir.Parameter? tail! = null;
         // 后缀只接收起点，终点必定是原长度。任意区间不能继承末尾保证。
         if (sig.inputs != 3) { tail = source.sentinel; }
         guard Slice.decode(ctx, result) is .some(view) && view.element == source.element
@@ -353,19 +378,21 @@ Int verify_slice(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
         return 0;
     }
     guard verify_address(ctx, ctx.input(proto, 0), base, null) == 0
-        && Slice.decode(ctx, result) is .some(view) else { return 4; }
+        && Slice.decode(ctx, result) is .some(view) && (symbolic || !view.symbolic()) else { return 4; }
     _ t = element_type(ctx, base)$.some();
-    if Slice.owned(ctx, t) is .some(owner) {
+    _ origin = if dependent != null { dependent } else { Slice.owned(ctx, t) };
+    if origin is .some(owner) {
+        if (!symbolic && owner.symbolic()) { return 4; }
         if (view.element != owner.element || view.writable && !owner.writable) { return 4; }
         return if view.sentinel == null || view.sentinel == owner.sentinel { 0 } else { 4 };
     }
     guard aggregate.ArrayType.decode(ctx, t) is .some(array) && view.element == array.element
-        && (view.sentinel == null || view.sentinel == array.sentinel) else { return 4; }
+        && (view.sentinel == null || view.sentinel == Slice.literal(array.sentinel)) else { return 4; }
     return 0;
 }
 
 Int verify_cleanup_slice(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
-    if (verify_slice(ctx, op, attrs) != 0) { return 1; }
+    if (check_slice(ctx, op, attrs, true) != 0) { return 1; }
     _ t = element_type(ctx, ctx.input(ctx.signature(op), 0))$.some();
     return if Slice.owned(ctx, t) != null { 0 } else { 1 };
 }
@@ -378,7 +405,10 @@ public struct SliceOps: Copyable {
     public ir.OperationName length;
     public ir.OperationName index;
 
-    public SliceOps define(ir.Context&! ctx, ir.Dialect d, ir.Type address, ir.Type word) {
+    public SliceOps define(
+        ir.Context&! ctx, ir.Dialect d, ir.Type address, ir.Type word,
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&>? verifier = null
+    ) {
         ir.Type[1] slot = [address];
         ir.Type[1] size = [word];
         _ t = Slice(element = word, writable = false).type_of(ctx);
@@ -387,7 +417,9 @@ public struct SliceOps: Copyable {
         ir.Type[1] unique = [Slice(element = word, writable = true).type_of(ctx)];
         ir.Type[2] at = [t, word];
         ir.Type[3] span = [t, word, word];
-        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> check = verify_slice;
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> check = if verifier is .some(f) {
+            f
+        } else { verify_slice };
         return SliceOps(
             borrow = ctx.define(d, "borrow_slice", .effectful, slot[..], view[..], verifier = check)$.some(),
             reborrow = ctx.define(d, "reborrow_slice", .effectful, unique[..], unique[..],
@@ -429,23 +461,42 @@ public ir.Type? boxed(ir.Context& ctx, ir.Type t) {
 }
 
 Int verify_heap_alloc(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    return check_alloc(ctx, op, attrs, false);
+}
+
+Int verify_template_alloc(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    return check_alloc(ctx, op, attrs, true);
+}
+
+Int check_alloc(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs, Bool symbolic) {
     _ sig = ctx.signature(op);
     if (attrs.length != 0) { return 1; }
     _ t = ctx.output(sig, 0);
     if (boxed(ctx, t) == ctx.input(sig, 0)) { return 0; }
     guard Slice.owned(ctx, t) is .some(owner)
         && aggregate.ArrayType.decode(ctx, ctx.input(sig, 0)) is .some(a)
-        && owner.element == a.element && owner.sentinel == a.sentinel else { return 1; }
+        && owner.element == a.element && (symbolic || !owner.symbolic())
+        && owner.bits() == a.sentinel else { return 1; }
     return 0;
 }
 
 Int verify_heap_slot(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    return check_heap_slot(ctx, op, attrs, false);
+}
+
+Int verify_template_slot(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    return check_heap_slot(ctx, op, attrs, true);
+}
+
+Int check_heap_slot(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs, Bool symbolic) {
     _ sig = ctx.signature(op);
     _ base = ctx.input(ctx.signature(ctx.prototype(op)), 0);
     _ input = ctx.input(sig, 0);
     guard attrs.length == 0 && verify_address(ctx, base, input, null) == 0 else { return 1; }
     _ handle = element_type(ctx, input)$.some();
-    if (sig.outputs == 0 && Slice.owned(ctx, handle) != null) { return 0; }
+    if sig.outputs == 0 && Slice.owned(ctx, handle) is .some(owner) {
+        return if symbolic || !owner.symbolic() { 0 } else { 1 };
+    }
     guard boxed(ctx, handle) is .some(t) else { return 1; }
     if (sig.outputs == 0) { return 0; }
     return verify_address(ctx, base, ctx.output(sig, 0), t);
@@ -456,7 +507,9 @@ public struct HeapOps: Copyable {
     public ir.OperationName pointee;
     public ir.OperationName free;
 
-    public HeapOps define(ir.Context&! ctx, ir.Dialect d, ir.Type address, ir.Type element) {
+    public HeapOps define(
+        ir.Context&! ctx, ir.Dialect d, ir.Type address, ir.Type element, Bool symbolic = false
+    ) {
         _ handle = box_type(ctx, element);
         ir.Parameter[1] args = [.type_ref(handle)];
         _ family = ctx.dialect_of(address);
@@ -466,8 +519,12 @@ public struct HeapOps: Copyable {
         ir.Type[1] boxed = [handle];
         ir.Type[1] holder = [slot];
         ir.Type[1] target = [address];
-        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> create = verify_heap_alloc;
-        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> check = verify_heap_slot;
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> create = if symbolic {
+            verify_template_alloc
+        } else { verify_heap_alloc };
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> check = if symbolic {
+            verify_template_slot
+        } else { verify_heap_slot };
         _ alloc = ctx.define(d, "heap_alloc", .effectful, value[..], boxed[..], verifier = create)$.some();
         _ free = ctx.define(d, "heap_free", .effectful, holder[..], empty[..], verifier = check)$.some();
         _ pointee = ctx.define(d, "pointee", .effectful, holder[..], target[..], verifier = check)$.some();

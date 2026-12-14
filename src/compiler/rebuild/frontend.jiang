@@ -110,6 +110,7 @@ enum Bound: Copyable {
     fixed(ir.Value slot),
     global(Int index),
     constant(scalar.Constant value),
+    deferred(ir.Value value, sema.ConstArg parameter),
     runtime,
 }
 
@@ -315,20 +316,25 @@ public struct Frontend: Movable {
         self, convert.Pipeline& p, ast.AstId id, std.jiang.syntax.Span span, Binding[]&? scope
     ) {
         _ name = self.graph.text(self.current)[span.start..span.end()];
-        if scope is .some(locals) && self.lookup_name(locals, name, 0) != null { return null; }
+        if scope is .some(locals) && self.lookup_name(locals, name, 0) is .some(item) {
+            if item is .deferred(_, c) { return c; }
+            return null;
+        }
         guard self.constant_parameter(p, id, name) is .some(c) && c.bits(p.ctx$.ref()) == null else { return null; }
         return c;
     }
 
     /// 数组长度与哨兵都遵循词法查找。命中运行时绑定后不能跳过它继续查找全局常量。
     scalar.Constant? array_constant(
-        Self&! self, convert.Pipeline&! p, ast.AstId id, std.jiang.syntax.Span span, Binding[]&? scope
+        Self&! self, convert.Pipeline&! p, ast.AstId id, std.jiang.syntax.Span span, Binding[]&? scope,
+        Bool sentinel = false
     ) {
         _ name = self.graph.text(self.current)[span.start..span.end()];
         _ loc = ir.Location(source = self.unit().source_id.to_index(), start = span.start, length = span.length);
+        UInt8[]& code = if sentinel { "sentinel_value_not_const" } else { "const_generic_arg_not_const" };
         if scope is .some(locals) && self.lookup_name(locals, name, 0) is .some(binding) {
             if binding is .constant(c) { return c; }
-            self.reject_at(loc, "const_generic_arg_not_const", "expected a compile-time constant");
+            self.reject_at(loc, code, "expected a compile-time constant");
             return null;
         }
         if self.constant_parameter(p, id, name) is .some(c) {
@@ -342,7 +348,7 @@ public struct Frontend: Movable {
             return null;
         }
         guard target is .global(index) && self.constants.globals.get(index).is_const else {
-            self.reject_at(loc, "const_generic_arg_not_const", "expected a compile-time constant");
+            self.reject_at(loc, code, "expected a compile-time constant");
             return null;
         }
         return self.global_value(p, index, id);
@@ -383,7 +389,7 @@ public struct Frontend: Movable {
         std.jiang.syntax.SymbolId? symbol, ir.Type element, Binding[]&? scope
     ) {
         if (kind == .const_name) {
-            guard self.array_constant(p, id, span, scope) is .some(c) else { return null; }
+            guard self.array_constant(p, id, span, scope, sentinel = true) is .some(c) else { return null; }
             if (c.t == element && aggregate.valid_sentinel(p.ctx$.ref(), element, c.bits)) { return c.bits; }
         } else if (kind == .char_value && (element == p.character || element == p.byte)) {
             _ bits = self.character_bits(symbol$.some());
@@ -480,6 +486,27 @@ public struct Frontend: Movable {
         return t;
     }
 
+    /// 声明中的哨兵属于当前作用域。未绑定时保留符号身份，实例化后重新检查元素类型和位宽。
+    ir.Parameter? slice_sentinel(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, ast.TypeData view, ir.Type element, Binding[]&? scope
+    ) {
+        if view.sentinel_kind == .const_name && self.active is .some(active)
+            && self.dependent_constant(p, id, view.sentinel_span, scope) is .some(c) {
+            if (c.t != element) {
+                self.reject(id, "invalid_sentinel_type", "sentinel does not match the slice element type");
+                return null;
+            }
+            if (!self.copyable(p, element)) {
+                self.reject(id, "generic_constraint_not_satisfied", "sentinel element must be Copyable");
+                return null;
+            }
+            self.templates.mut_ref_at(active.index).rebuild = true;
+            return ir.Parameter.symbol_ref(c.symbol(p.ctx$.ref())$.some());
+        }
+        return mem.Slice.literal(self.array_sentinel(p, id, view.sentinel_kind, view.sentinel_span,
+            view.sentinel_symbol_id, element, scope));
+    }
+
     ir.Type slice_layout(Self&! self, convert.Pipeline&! p, mem.Slice view) {
         _ t = view.type_of(p.ctx$.mut_ref());
         ownership.loans.inherit_relations(p.ctx$.ref(), t, self.contracts.relations$.mut_ref());
@@ -574,10 +601,9 @@ public struct Frontend: Movable {
             guard self.value_type(p, view.base, record, scope = scope) is .some(t)
                 && t != p.functions.unit_type && p.pointer(t) == null
                 && p.loan_access(t) == null else { return null; }
-            UInt64? tail! = null;
+            ir.Parameter? tail! = null;
             if (view.sentinel_kind != .none) {
-                tail = self.array_sentinel(p, id, view.sentinel_kind, view.sentinel_span,
-                    view.sentinel_symbol_id, t, scope);
+                tail = self.slice_sentinel(p, id, view, t, scope);
                 if (tail == null) { return null; }
             }
             _ slice = mem.Slice(element = t, writable = owned || writable, sentinel = tail);
@@ -639,12 +665,14 @@ public struct Frontend: Movable {
     }
 
     /// 名义类型按完整实参驻留。部分形参不参与物理布局，仍须在实例化时重新绑定。
-    Bool dependent(self, convert.Pipeline& p, ir.Type t, Bool nominal_only = false) {
+    Bool dependent(self, convert.Pipeline& p, ir.Type t, Bool needs_instance = false) {
         if self.nominal_scope(p, t) is .some(scope) { return scope.depth == 0; }
-        if (!nominal_only && (sema.parameter_symbol(p.ctx$.ref(), t) != null
+        if mem.Slice.decode(p.ctx$.ref(), t) is .some(view) && view.symbolic() { return true; }
+        if mem.Slice.owned(p.ctx$.ref(), t) is .some(owner) && owner.symbolic() { return true; }
+        if (!needs_instance && (sema.parameter_symbol(p.ctx$.ref(), t) != null
             || sema.DependentArray.decode(p.ctx$.ref(), t) != null)) { return true; }
         for arg in p.ctx.arguments(t) {
-            if arg is .type_ref(inner) && self.dependent(p, inner, nominal_only) { return true; }
+            if arg is .type_ref(inner) && self.dependent(p, inner, needs_instance) { return true; }
         }
         return false;
     }
@@ -1053,6 +1081,9 @@ public struct Frontend: Movable {
             guard self.value_type(p, layer.base, record) is .some(element) else {
                 return self.type_error(p, layer.base, record);
             }
+            if (layer.sentinel_kind == .const_name && self.slice_sentinel(p, id, layer, element, null) == null) {
+                return false;
+            }
             if (layer.sentinel_kind == .none && element == p.byte) {
                 return self.reject(id, "direct_uint8_slice_type", "use UInt8[]& or UInt8[:0]& for a byte view");
             }
@@ -1307,11 +1338,13 @@ public struct Frontend: Movable {
                 self.missing_name = true;
                 return self.reject(id, "unresolved_type", "unknown constant parameter type");
             }
-            guard target is .enumeration(i) && self.enums.get(i).scope == null
-                && self.enums.get(i).t == self.enums.get(i).tag else {
-                return self.unsupported(id);
-            }
-            t = self.enums.get(i).tag;
+            if target is .enumeration(i) && self.enums.get(i).scope == null
+                && self.enums.get(i).t == self.enums.get(i).tag {
+                t = self.enums.get(i).tag;
+            } else if target is .record(index) {
+                guard self.layout(p, index) is .some(record_type) else { return false; }
+                t = record_type;
+            } else { return self.unsupported(id); }
         }
         for Int i in 0..params.len() {
             if sema.ConstArg.decode(p.ctx$.ref(), d, params.get(i)) is .some(old)
@@ -2616,6 +2649,7 @@ public struct Frontend: Movable {
 
     ir.Type? binding_type(self, convert.Pipeline& p, ir.Body& body, Bound binding) {
         if binding is .constant(c) { return c.t; }
+        if binding is .deferred(_, c) { return c.t; }
         if binding is .global(index) {
             _ g = self.constants.globals.get(index);
             if g.value is .some(c) { return c.t; }
@@ -2651,6 +2685,7 @@ public struct Frontend: Movable {
         _ loc = self.location(id);
         if binding is .fixed(slot) { return slot; }
         if binding is .local(v) { return v; }
+        if binding is .deferred(v, _) { return v; }
         if binding is .constant(c) { return self.constants.materialize(p, body, block, c, loc); }
         if binding is .global(index) {
             if (address || !self.constants.globals.get(index).is_const) {
@@ -2898,7 +2933,8 @@ public struct Frontend: Movable {
             return self.pointer_slice(p, body, block, locals, id, start, end, v, ptr, write);
         }
         ir.Value parent;
-        if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(array) {
+        _ terminated = if expected is .some(e) { e.sentinel != null } else { false };
+        if convert.array_view(p.ctx$.ref(), t, write, terminated && end == null) is .some(array) {
             if (write && !writable) {
                 self.reject(id, "immutable_assignment_target", "mutable slice requires writable storage");
                 return null;
@@ -2907,9 +2943,7 @@ public struct Frontend: Movable {
                 self.reject(id, "borrowed_value_escape", "cannot borrow temporary array storage");
                 return null;
             }
-            UInt64? tail! = null;
-            if !explicit && expected is .some(e) && e.sentinel != null { tail = array.sentinel; }
-            _ view = self.slice_layout(p, mem.Slice(element = array.element, writable = write, sentinel = tail));
+            _ view = self.slice_layout(p, array);
             _ address = self.borrow_slot(p, body, block$.get(), locals, id, v);
             parent = p.unary(body, block$.get(), p.slices.borrow, address, view, loc);
             if (start == null && end == null) { return parent; }
@@ -2932,9 +2966,8 @@ public struct Frontend: Movable {
             return null;
         }
         _ source = mem.Slice.decode(p.ctx$.ref(), body.type_of(parent))$.some();
-        _ terminated = if expected is .some(e) { e.sentinel != null } else { false };
         _ keep = end == null && (mem.Slice.owned(p.ctx$.ref(), t) != null || terminated);
-        UInt64? tail = if keep { source.sentinel } else { null };
+        ir.Parameter? tail = if keep { source.sentinel } else { null };
         _ result = self.slice_layout(p, mem.Slice(element = source.element, writable = write, sentinel = tail));
         _ length = p.unary(body, block$.get(), p.slices.length, parent, p.word, loc);
         ir.Value first;
@@ -2964,12 +2997,12 @@ public struct Frontend: Movable {
     /// 静态下标直接投影；动态下标和切片下标共用无符号边界检查。
     Void check_index(
         self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, ir.Value index, ir.Value length,
-        ir.Location loc, IndexUse use, UInt64? sentinel
+        ir.Location loc, IndexUse use, Bool terminated
     ) {
         _ word = p.scalar("UInt")$.some();
         _ offset = p.cast(body, block$.get(), index, word, loc);
         _ count = p.cast(body, block$.get(), length, word, loc);
-        _ allow_end = use == .pointer || use == .read && sentinel != null;
+        _ allow_end = use == .pointer || use == .read && terminated;
         _ test = if allow_end { arith.Predicate.le } else { arith.Predicate.lt };
         _ valid = p.comparison(body, block$.get(), test, offset, count, loc);
         flow.require_valid(p, body, block, valid, loc, .out_of_bounds);
@@ -2989,7 +3022,7 @@ public struct Frontend: Movable {
         guard self.bound(p, body, block, locals, id) is .some(index) else { return null; }
         _ loc = self.location(id);
         _ limit = p.constant(body, block$.get(), p.word, UInt64(array.length), loc);
-        self.check_index(p, body, block, index, limit, loc, use, array.sentinel);
+        self.check_index(p, body, block, index, limit, loc, use, array.sentinel != null);
         _ address = self.addressable(p, body, block$.get(), base, loc);
         _ slot = p.index_address(body, block$.get(), address, index, loc);
         if (p.element(body.type_of(base)) != null) { return slot; }
@@ -3052,7 +3085,7 @@ public struct Frontend: Movable {
                 value = v;
             }
             _ limit = p.unary(body, block$.get(), p.slices.length, value, p.word, loc);
-            self.check_index(p, body, block, index, limit, loc, use, view.sentinel);
+            self.check_index(p, body, block, index, limit, loc, use, view.sentinel != null);
             return p.index_address(body, block$.get(), value, index, loc);
         }
         guard aggregate.tuple_size(p.ctx$.ref(), t) is .some(count) else {
@@ -3359,8 +3392,8 @@ public struct Frontend: Movable {
                 _ f = self.functions.get(n);
                 _ result = p.ctx.output(p.ctx.signature(f.call), 0);
                 if (!self.dependent(p, result)) { return result; }
-                if (self.dependent(p, result, nominal_only = true)) {
-                    return self.nominal_result(p, body, locals, id, call, index, f);
+                if (self.dependent(p, result, needs_instance = true)) {
+                    return self.instance_result(p, body, locals, id, call, index, f);
                 }
                 if (call.type_args.length != 0) {
                     return self.explicit_result(p, source, call.type_args, result);
@@ -3386,7 +3419,7 @@ public struct Frontend: Movable {
         if data is .is_pattern(_) { return p.flag; }
         if data is .literal(literal) && literal.kind == .bool_lit { return p.flag; }
         if data is .literal(literal) && literal.kind == .string_lit {
-            _ view = mem.Slice(element = p.byte, writable = false, sentinel = 0);
+            _ view = mem.Slice(element = p.byte, writable = false, sentinel = ir.Parameter.bits(0));
             return view.type_of(p.ctx$.mut_ref());
         }
         if data is .block(source) && source.statements.length == 0 && source.tail_expr is .some(tail) {
@@ -3493,7 +3526,7 @@ public struct Frontend: Movable {
             _ first = p.index_address(body, block, slot, zero, loc);
             return p.unary(body, block, p.memory.pointer, first, t, loc);
         }
-        UInt64? tail! = UInt64(0);
+        ir.Parameter? tail! = ir.Parameter.bits(0);
         if hint is .some(t) && mem.Slice.decode(p.ctx$.ref(), t) is .some(view)
             && view.element == p.byte && view.sentinel == null { tail = null; }
         _ result = self.slice_layout(p, mem.Slice(element = p.byte, writable = false, sentinel = tail));
@@ -3677,13 +3710,13 @@ public struct Frontend: Movable {
         _ data = self.unit().get(id).data;
         ir.Value initial;
         if data is .array_expr(items) {
-            _ a = aggregate.ArrayType(element = owner.element, length = items.length, sentinel = owner.sentinel);
+            _ a = aggregate.ArrayType(element = owner.element, length = items.length, sentinel = owner.bits());
             _ array = self.array_layout(p, a);
             guard self.array_value(p, body, block, locals, id, items, array) is .some(value) else { return null; }
             initial = value;
         } else if data is .literal(lit) && lit.kind == .string_lit && owner.element == p.byte {
             _ bytes = self.store.symbols.text(lit.symbol_id$.some());
-            _ a = aggregate.ArrayType(element = p.byte, length = bytes.length, sentinel = owner.sentinel);
+            _ a = aggregate.ArrayType(element = p.byte, length = bytes.length, sentinel = owner.bits());
             _ array = a.type_of(p.ctx$.mut_ref());
             _ c = self.constants.byte_array(array, bytes);
             initial = self.constants.materialize(p, body, block$.get(), c, loc);
@@ -5031,7 +5064,8 @@ public struct Frontend: Movable {
                 return null;
             }
             if self.known_type(p, body, locals, id) is .some(base)
-                && aggregate.ArrayType.decode(p.ctx$.ref(), base) != null {
+                && (aggregate.ArrayType.decode(p.ctx$.ref(), base) != null
+                || sema.DependentArray.decode(p.ctx$.ref(), base) != null) {
                 return self.slice_value(p, body, block, locals, id, null, null, hint, false);
             }
         }
@@ -5386,8 +5420,8 @@ public struct Frontend: Movable {
         return self.known_type(p, body, locals, id);
     }
 
-    /// 改写字段不能更新名义身份。查询真实签名，仍由实际调用安排函数体。
-    ir.Type? nominal_result(
+    /// 名义实例和切片哨兵依赖签名中的完整绑定。只查询具体签名，仍由实际调用安排函数体。
+    ir.Type? instance_result(
         Self&! self, convert.Pipeline&! p, ir.Body& body, FunctionScope& locals,
         ast.AstId id, ast.CallData call, Int index, Declaration f
     ) {
@@ -5515,6 +5549,7 @@ public struct Frontend: Movable {
         guard data is .named_type(named) && named.args.length == 0 else { return null; }
         _ name = self.spelling(named.path);
         if scope is .some(locals) && self.lookup_name(locals, name, 0) is .some(bound) {
+            if bound is .deferred(_, parameter) && parameter.t == t { return parameter; }
             guard bound is .constant(c) && c.t == t else { return null; }
             return sema.ConstArg.literal(p.ctx$.mut_ref(), d, t, c.bits);
         }
@@ -6486,7 +6521,37 @@ public struct Frontend: Movable {
             locals.bindings.add(Binding(name = local.name, value = .constant(c)));
             return true;
         }
+        if local.is_const && self.checking_template() && self.active is .some(active)
+            && arith.IntegerType.decode(p.ctx$.ref(), sema.constant_storage(p.ctx$.ref(), body.type_of(init_value)))
+                != null {
+            if (self.lookup(locals, local.name, start) != null) {
+                return self.reject(local.name, "duplicate_def", "duplicate binding");
+            }
+            _ c = self.local_constant(p, body, active.index, local.name, init_value);
+            locals.bindings.add(Binding(name = local.name, value = .deferred(init_value, c)));
+            return true;
+        }
         return self.bind(p, body, block$.get(), locals, local.name, init_value, local.mutable_binding, false, start);
+    }
+
+    /// 模板检查仍以 SSA 值检查表达式。类型引用局部常量时按声明区分符号，实例化后重新求值。
+    sema.ConstArg local_constant(
+        Self&! self, convert.Pipeline&! p, ir.Body& body, Int template, ast.AstId name, ir.Value value
+    ) {
+        _ d = sema.dialect(p.ctx$.mut_ref());
+        if body.definition(value) is .result(op, _)
+            && p.ctx.prototype(body.name(op)) == p.ctx.lookup_operation(d, "const_read") {
+            _ source = p.ctx.arguments(body.attrs(op)[0])[0];
+            return sema.ConstArg.decode(p.ctx$.ref(), d, source)$.some();
+        }
+        _ owner = self.templates.get(template).symbol;
+        std.StringBuilder label! = std.StringBuilder();
+        label.append("const.");
+        label.append(name.index);
+        _ symbol = if p.ctx.lookup(owner, label.slice()) is .some(previous) { previous } else {
+            self.symbols.declare(p.ctx$.mut_ref(), self.current, label.slice(), .missing, false, owner)$.some()
+        };
+        return sema.ConstArg.parameter(p.ctx$.mut_ref(), d, symbol, body.type_of(value));
     }
 
     /// 默认字段在用户语句之前依次写入目的位置，与普通赋值共用字段状态。

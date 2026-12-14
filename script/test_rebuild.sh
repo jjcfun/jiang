@@ -36,6 +36,9 @@ cases="$cases|generic/fail/const_where_value_mismatch"
 cases="$cases|generic/run/const_generic_(array_identity|canonical_where|deinit_instance|mixed_arg_order)"
 cases="$cases|generic/run/const_generic_struct_(field|param)_identity"
 cases="$cases|generic/check/const_generic_(array_syntax|param_decl|sentinel_array_syntax|value_type_arg)"
+cases="$cases|generic/check/(const_generic_sentinel_slice_syntax|sentinel_const_generalized)"
+cases="$cases|generic/run/const_generic_sentinel_slice_identity|constant/run/const_array_generic_sentinel"
+cases="$cases|generic/fail/(sentinel_const_non_copyable_element|sentinel_value_local_value_not_const_generic)"
 cases="$cases|generic/check/(negative_mutable_bound|nested_type_args_and_shift|trailing_comma)"
 cases="$cases|generic/fail/(array_count_requires_const_generic|conflicting_const_constraint)"
 cases="$cases|generic/fail/const_generic_(legacy_param_syntax|missing_value_arg|param_type_position)"
@@ -1204,6 +1207,14 @@ grep -Fq 'jiang.place.index(' "$work/array_param.sema"
 "$JIANGC" --dump-core -o "$work/array_param.core" "$src"
 grep -Fq '!core.aggregate.array<' "$work/array_param.core"
 if grep -Eq 'jiang.sema.(array|const_param)' "$work/array_param.core"; then exit 1; fi
+
+src=test/rebuild/run/slice_param_forward.jiang
+"$JIANGC" --function run --dump-sema -o "$work/slice_param.sema" "$src"
+grep -Fq '!core.mem.slice<!core.arith.sindex<64>, 0, @run::@S>' "$work/slice_param.sema"
+grep -Fq 'jiang.ownership.borrow_slice(' "$work/slice_param.sema"
+"$JIANGC" --dump-core -o "$work/slice_param.core" "$src"
+grep -Fq '!core.mem.slice<!core.arith.sindex<64>, 0, bits(42)>' "$work/slice_param.core"
+if grep -Eq 'jiang.sema.(array|const_param)|@run::@S' "$work/slice_param.core"; then exit 1; fi
 
 # 枚举形参先读取底层整数，再恢复名义标签。具名常量和限定成员共享同一绑定。
 src=test/rebuild/run/enum_arg_identity.jiang
