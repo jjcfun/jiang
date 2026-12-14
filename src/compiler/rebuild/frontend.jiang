@@ -205,9 +205,12 @@ public struct Frontend: Movable {
     list.ArrayList<ir.Body> compiled!;
     list.ArrayList<(Int, ast.AstId, Bool)> place_uses!;
     Int evaluation_depth! = 0;
+    Bool dump_comptime;
+    public std.StringBuilder trace! = std.StringBuilder();
     Bool missing_name! = false;
 
-    public init(self, modules.Graph&! graph, syntax.session.Session&! store) {
+    public init(self, modules.Graph&! graph, syntax.session.Session&! store, Bool dump_comptime = false) {
+        self.dump_comptime = dump_comptime;
         self.graph = graph;
         self.symbols = names.Names();
         self.store = store;
@@ -1937,7 +1940,7 @@ public struct Frontend: Movable {
         Bool global_initializer, Bool in_unsafe
     ) {
         _ loc = self.location(id);
-        ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.initializer, loc);
+        ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.comptime_region, loc);
         ir.Type[0] empty = [];
         _ region = body.region(body.root(), 0);
         ir.Block block! = body.add_block(region, empty[..]);
@@ -1954,10 +1957,15 @@ public struct Frontend: Movable {
         }
         _ ok = self.return_value(p, body$.mut_ref(), block$.mut_ref(), locals$.mut_ref(), id, id);
         if (!ok || !self.store.diagnostics.empty()) { return null; }
-        if (!self.validate(p, body$.mut_ref(), .core_ir, locals.scopes.slice())) { return null; }
-        Int remaining! = 10000;
-        UInt64[0] args = [];
         _ t = locals.result$.some();
+        if (!self.validate(p, body$.mut_ref(), .core_ir, locals.scopes.slice(), requested = t)) { return null; }
+        return self.fold_comptime(p, body$.ref(), id, t, global_initializer);
+    }
+
+    /// 已验证的公共区域产生常量。结果中的地址还要通过静态存储与可物化检查。
+    scalar.Constant? fold_comptime(
+        Self&! self, convert.Pipeline&! p, ir.Body& body, ast.AstId id, ir.Type t, Bool global_initializer
+    ) {
         _ shared = ownership.loan_kind(p.ctx$.ref(), t) == ownership.Kind.shared_borrow;
         _ slices = constants.static_slices(p.ctx$.ref(), t);
         if (!shared && !slices && ownership.loans.width(p.ctx$.ref(), t) != 0) {
@@ -1976,9 +1984,9 @@ public struct Frontend: Movable {
             self.unsupported(id);
             return null;
         }
-        storage.Memory memory! = storage.Memory();
+        evaluate.Pass evaluation! = evaluate.Pass(body);
         _ relocate = shared && global_initializer;
-        _ result = self.execute(p, body$.ref(), null, args[..], remaining$.mut_ref(), 0, memory$.mut_ref(), relocate);
+        _ result = self.evaluate_region(p, body, evaluation$.mut_ref(), relocate);
         guard result is .some(bits) else {
             if (global_initializer) {
                 self.reject(id, "global_initializer_not_constant", "global initializer must produce a static value");
@@ -1986,7 +1994,8 @@ public struct Frontend: Movable {
             return null;
         }
         if (slices) {
-            guard self.constants.map_slices(p.ctx$.ref(), memory.cells$.mut_ref(), t, bits, true) is .some(value) else {
+            guard self.constants.map_slices(p.ctx$.ref(), evaluation.memory.cells$.mut_ref(), t, bits, true)
+                is .some(value) else {
                 self.reject(id, "comptime_value_not_materializable", "slice needs immutable static storage");
                 return null;
             }
@@ -1994,7 +2003,7 @@ public struct Frontend: Movable {
         }
         if (shared) {
             // 普通全局可通过静态重定位初始化，发布的 const 值仍不接受地址。
-            guard global_initializer && storage.export_reference(p.ctx$.ref(), memory.cells.slice(),
+            guard global_initializer && storage.export_reference(p.ctx$.ref(), evaluation.memory.cells.slice(),
                 self.constants.fields$.mut_ref(), bits) is .some(path) else {
                 self.reject(id, "comptime_value_not_materializable", "reference has no static initializer");
                 return null;
@@ -2174,50 +2183,28 @@ public struct Frontend: Movable {
         return self.constants.address(p.ctx$.ref(), cells, index, relocate);
     }
 
-    UInt64? execute(
-        Self&! self, convert.Pipeline&! p, ir.Body& root, Int? index, UInt64[]& args, Int&! remaining,
-        Int depth, storage.Memory&! memory, Bool relocate
+    /// 前端按需提供静态地址和函数体。宿主查询之间不保留对函数体数组的借用。
+    UInt64? evaluate_region(
+        Self&! self, convert.Pipeline&! p, ir.Body& root, evaluate.Pass&! evaluation, Bool relocate
     ) {
-        _ start = memory.cells.len();
-        evaluate.Frame frame! = if index is .some(i) {
-            evaluate.Frame(self.compiled.ref_at(i), args)
-        } else { evaluate.Frame(root, args) };
-        while (true) {
-            // 构造新的被调函数体可能扩容缓存，跨调用只保存索引。
-            _ event = if index is .some(i) {
-                frame.run(p, self.compiled.ref_at(i), remaining, memory, self.constants.fields$.mut_ref())
-            } else { frame.run(p, root, remaining, memory, self.constants.fields$.mut_ref()) };
-            if event is .returned(bits) {
-                storage.expire(memory.cells$.mut_ref(), start);
-                return bits;
-            }
-            _ loc = if index is .some(i) {
-                self.compiled.ref_at(i).location(frame.cursor)
-            } else { root.location(frame.cursor) };
+        while true {
+            _ event = evaluation.run(p, root, self.compiled.slice(), self.constants.fields$.mut_ref());
+            if event is .returned(bits) { return bits; }
+            _ loc = evaluation.location;
             if event is .address(binding) {
-                guard self.static_address(p, binding, memory.cells$.mut_ref(), relocate) is .some(address) else {
-                    self.execution_error(loc, .access_error(.runtime));
-                    return null;
-                }
-                if index is .some(i) { frame.resume(self.compiled.ref_at(i), address); }
-                else { frame.resume(root, address); }
+                _ address = self.static_address(p, binding, evaluation.memory.cells$.mut_ref(), relocate);
+                guard address is .some(raw) else { self.execution_error(loc, .access_error(.runtime)); return null; }
+                evaluation.resume(root, self.compiled.slice(), raw);
                 continue;
             }
             guard event is .call(callee) else { self.execution_error(loc, event); return null; }
-            if (depth >= 128) {
-                self.reject_at(loc, "comptime_recursion_limit", "compile-time recursion limit exceeded");
-                return null;
-            }
             guard self.symbols.target(callee) is .function(fn_index) else {
                 self.reject_at(loc, "callee_not_function", "expected a function");
                 return null;
             }
             if (!self.prepare(p, fn_index, loc, .core_ir)) { return null; }
             _ target = self.functions.get(fn_index).compiled$.some();
-            _ value = self.execute(p, root, target, frame.arguments.slice(), remaining, depth + 1, memory, relocate);
-            guard value is .some(result) else { return null; }
-            if index is .some(i) { frame.resume(self.compiled.ref_at(i), result); }
-            else { frame.resume(root, result); }
+            evaluation.enter(self.compiled.ref_at(target), target);
         }
         return null;
     }
@@ -2237,6 +2224,8 @@ public struct Frontend: Movable {
             self.reject_at(loc, "comptime_invalid_free", "expected the start of a live heap allocation");
         } else if event is .access_error(_) {
             self.reject_at(loc, "comptime_global_not_supported", "runtime global is unavailable during evaluation");
+        } else if event is .recursion_limit {
+            self.reject_at(loc, "comptime_recursion_limit", "compile-time recursion limit exceeded");
         } else if event is .quota {
             self.reject_at(loc, "comptime_branch_quota_exceeded", "compile-time operation quota exceeded");
         } else if event is .trap(reason) && reason == .invalid_cast {
@@ -6470,12 +6459,16 @@ public struct Frontend: Movable {
 
     Bool validate(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, Output output,
-        ownership.loans.Scope[]& scopes, Declaration? function_decl = null, Int? checked = null
+        ownership.loans.Scope[]& scopes, Declaration? function_decl = null, Int? checked = null,
+        ir.Type? requested = null
     ) {
         _ loc = body.location(body.root());
         _ function = body.name(body.root()) == p.source.func;
         if (ir.verify(p.ctx$.ref(), body) != null || (function && !p.source.matches(p.ctx$.ref(), body))) {
             return self.reject_at(loc, "invalid_function", "invalid source function");
+        }
+        if requested is .some(t) && !p.source.matches_initializer(p.ctx$.ref(), body, p.comptime_region, t) {
+            return self.reject_at(loc, "invalid_comptime_region", "invalid compile-time region");
         }
         _ global = body.name(body.root()) == p.globals.global;
         if (global && p.globals.initial_value(p.ctx$.ref(), body, p.source.ret) == null) {
@@ -6517,15 +6510,21 @@ public struct Frontend: Movable {
             return self.reject_at(at, "unsupported_syntax", "borrow storage is not supported here");
         }
         if (output != .check && output != .lang_ir) {
+            _ tracing = self.dump_comptime && self.evaluation_depth > 0;
+            if (tracing) { self.trace.append(ir.format_body(p.ctx$.ref(), body).bytes()); }
             if p.to_core.convert(p.ctx$.ref(), body) is .some(issue) {
                 return self.reject_at(issue.location, "core_conversion_failed", "cannot lower to core operations");
             }
             if (global && p.memory.globals.initial_value(p.ctx$.ref(), body, p.functions.ret) == null) {
                 return self.reject_at(loc, "invalid_global", "invalid core global");
             }
+            if requested is .some(t) && !p.functions.matches_initializer(p.ctx$.ref(), body, p.initializer, t) {
+                return self.reject_at(loc, "invalid_comptime_region", "invalid lowered initializer");
+            }
             if (function && !p.functions.matches(p.ctx$.ref(), body)) {
                 return self.reject_at(loc, "invalid_core_function", "invalid core function");
             }
+            if (tracing) { self.trace.append(ir.format_body(p.ctx$.ref(), body).bytes()); }
         }
         return true;
     }

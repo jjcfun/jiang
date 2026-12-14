@@ -1164,6 +1164,27 @@ if grep -Eq 'jiang.lang.(layout|param)' "$work/recursive.core"; then exit 1; fi
 test "$(grep -c '^core.func.func(.*@size::@instance' "$work/nested.core")" -eq 4
 if grep -Eq 'jiang.lang.(layout|param)' "$work/nested.core"; then exit 1; fi
 
+# 临时求值区域同时展示语言操作和公共操作。普通输出只保留已物化的结果。
+src=test/rebuild/run/comptime_pass_call.jiang
+"$JIANGC" --dump-comptime -o "$work/request.ir" "$src"
+grep -Fxq 'jiang.lang.comptime() {' "$work/request.ir"
+grep -Fxq 'core.func.initializer() {' "$work/request.ir"
+grep -F 'jiang.lang.call(' "$work/request.ir" | grep -Fq 'signature<@add,'
+grep -F 'core.func.call(' "$work/request.ir" | grep -Fq 'signature<@add,'
+grep -Fq 'jiang.lang.add(' "$work/request.ir"
+grep -Fq 'core.arith.addi(' "$work/request.ir"
+"$JIANGC" --function main --dump-core -o "$work/folded.core" "$src"
+grep -Fq 'bits(42)' "$work/folded.core"
+if grep -Eq 'jiang.lang.comptime|core.func.(call|initializer)' "$work/folded.core"; then exit 1; fi
+"$JIANGC" --dump-comptime -o "$work/demand.ir" test/rebuild/run/comptime_pass_demand.jiang
+grep -Fq 'core.func.func() #core.func.signature<@next,' "$work/demand.ir"
+if grep -Fq 'core.func.func() #core.func.signature<@unused,' "$work/demand.ir"; then exit 1; fi
+if "$JIANGC" --dump-comptime -o "$work/failed.ir" test/rebuild/fail/comptime_pass_limit.jiang 2>"$work/depth.err"; then
+  exit 1
+fi
+test ! -e "$work/failed.ir"
+grep -qx comptime_recursion_limit "$work/depth.err"
+
 # 常量槽在模板中保留声明符号。相同值的编译期调用与运行期调用只发射一份函数。
 src=test/lang/generic/run/const_generic_forwarding.jiang
 "$JIANGC" --function leaf --dump-lang -o "$work/leaf.lang" "$src"
