@@ -31,6 +31,16 @@ cases="$cases|constant/run/(const_array_names|comptime_block_aggregate)"
 cases="$cases|constant/fail/const_array_(bool|negative|runtime_shadow)"
 cases="$cases|generic/fail/array_count_local_value_not_const_generic"
 cases="$cases|generic/run/recursive_instance_worklist"
+cases="$cases|generic/run/const_generic_(array_identity|canonical_where|deinit_instance|mixed_arg_order)"
+cases="$cases|generic/run/const_generic_struct_(field|param)_identity"
+cases="$cases|generic/check/const_generic_(array_syntax|param_decl|sentinel_array_syntax|value_type_arg)"
+cases="$cases|generic/check/(negative_mutable_bound|nested_type_args_and_shift|trailing_comma)"
+cases="$cases|generic/fail/(array_count_requires_const_generic|conflicting_const_constraint)"
+cases="$cases|generic/fail/const_generic_(legacy_param_syntax|missing_value_arg|param_type_position)"
+cases="$cases|generic/fail/const_generic_value_arg_(global_not_const|string_literal)"
+cases="$cases|generic/fail/generic_(copy_requires_bound|param_bound_requires_trait|type_arg_arity_mismatch)"
+cases="$cases|generic/fail/(initializer_without_expected_type|negative_mutable_bound_struct)"
+cases="$cases|generic/fail/(optional_payload_equality_type_mismatch|trailing_comma_trait_list|unbound_generic_member)"
 cases="$cases|generic/run/const_generic_(array_param_identity|forwarding|value_identity)"
 cases="$cases|generic/run/where_dependent_named_value|generic/fail/where_const_call_pair"
 cases="$cases|generic/check/copyable_bound_copy"
@@ -1168,6 +1178,15 @@ grep -Fq 'jiang.place.index(' "$work/array_param.lang"
 "$JIANGC" --dump-core -o "$work/array_param.core" "$src"
 grep -Fq '!core.aggregate.array<' "$work/array_param.core"
 if grep -Eq 'jiang.lang.(array|const_param)' "$work/array_param.core"; then exit 1; fi
+
+# 常量不同的结构体保留不同的成员。编译期与运行期使用同一绑定时只产生一个定义。
+"$JIANGC" --dump-core -o "$work/records.core" test/rebuild/run/nominal_method.jiang
+test "$(grep -c '^core.func.func(.*@Wrap::@instance.*::@sum' "$work/records.core")" -eq 2
+"$JIANGC" --dump-core -o "$work/comptime_method.core" test/rebuild/run/nominal_comptime.jiang
+test "$(grep -c '^core.func.func(.*@Add::@instance.*::@result' "$work/comptime_method.core")" -eq 1
+if grep -Eq 'jiang.lang.(param|const_read|const_param)' "$work/records.core" "$work/comptime_method.core"; then
+  exit 1
+fi
 
 src=test/rebuild/run/calls.jiang
 for stage in ast lang core llvm; do
