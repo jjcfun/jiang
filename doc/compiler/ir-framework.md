@@ -20,6 +20,7 @@ for stage in ast lang core llvm; do
 done
 "$c" --emit-llvm test/rebuild/run/scalars.jiang
 "$c" --function api.left.value --dump-core test/rebuild/run/module_calls.jiang
+"$c" --function bridge.read --dump-core test/rebuild/run/package_versions
 ```
 
 `--dump-llvm` 输出方言操作，`--emit-llvm` 输出 LLVM 文本。独立入口目前处理多文件函数、
@@ -35,8 +36,18 @@ done
   通配路径重复引用同一声明时去重，同名不同声明报错。见[模块调用](../../test/rebuild/run/module_calls.jiang)
   和[文件环](../../test/rebuild/run/module_cycle.jiang)。
 - `--function` 可以从入口按公开路径选择函数。`--dump-ast` 仅解析入口文件。
-  其他模式每次重新加载所有可达文件，签名变化会重新检查调用方。尚未接入持久化缓存、
-  条件导入或包依赖解析。`main` 必须直接声明在入口文件内。
+  其他模式每次重新加载所有可达文件，签名变化会重新检查调用方。尚未接入持久化缓存和条件导入。
+  `main` 必须直接声明在入口文件内。
+- 传入目录时，[配置读取](../../src/compiler/rebuild/manifest.jiang)遍历内置 `#package` 或
+  `#jiang.package` 生成的 AST，读取静态包名、版本、类型、入口及具名依赖。
+  [包加载器](../../src/compiler/rebuild/packages.jiang)按规范目录登记包，在加载配置时检查依赖环，
+  源码使用依赖时才读取其入口。裸名字仅查所属包显式声明的依赖。不同目录里的同名包可以用别名区分，
+  多个别名指向同一目录时共享声明及存储。版本字段用于记录和校验，依赖由本地路径指定。
+  见[多版本共存测试](../../test/rebuild/run/package_versions/main.jiang)。
+- 字符串目录导入要求相对路径和 `.module` 配置。[目录模块](../../test/rebuild/run/package_directory.jiang)
+  可以引用宿主包的普通文件。外部文件只能通过入口访问目录模块，不能越过中间包直接导入内部源码。
+  同时检查规范化的书写路径与符号链接指向的实际路径。配置和入口不能互相替代。
+  尚未支持计算配置字段、读取 `package.info`、加载语言提供器及生成任务。
 - `Bool`、`Int`、`UInt` 和 8、16、32、64 位整数共用函数与运算的转换规则。字长整数与同宽
   定长整数有各自的类型。字面量按上下文确定类型，已定型的值不做隐式提升。
 - `Float16`、`Float32`（`Float`）、`Float64`（`Double`）使用 `core.arith.f`。

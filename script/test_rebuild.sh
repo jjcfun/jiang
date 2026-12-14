@@ -36,6 +36,11 @@ cases="$cases|import/check/(declarations|import_dep|private_dep|public_reexport(
 cases="$cases|import/check/(alias_import_leaf|local_value_shadows_module_dep)"
 cases="$cases|import/fail/(private_visibility|public_reexport_not_flattened|import_not_found|alias_star_missing)"
 cases="$cases|import/fail/(alias_local_scope|alias_star_local)"
+cases="$cases|package/check/(source_dependency_base/base|tail_cross_module_lib/tail_cross_module_lib)"
+cases="$cases|package/run/tail_cross_module_app/main"
+cases="$cases|package/fail/(cross_package_file_app|dependency_cycle_a|directory_module_bare)/main"
+cases="$cases|package/fail/directory_module_(entry_file|file|foreign_boundary|library_path)"
+cases="$cases|package/fail/package_info_(duplicate|multiple)"
 cases="$cases|comptime/check/comptime_identifier_names"
 cases="$cases|comptime/run/(inactive_branch_assert|local_eval|top_level_local_statement|top_level_scope)"
 cases="$cases|comptime/fail/(inactive_branch_type_error|top_level_assert|top_level_const_hidden)"
@@ -106,6 +111,38 @@ if "$JIANGC" --check "$caller" 2>"$work/parse.err"; then exit 1; fi
 grep -Fq 'dep.jiang:' "$work/parse.err"
 cp "$work/source.copy" "$dep"
 "$JIANGC" --check "$caller"
+
+# 目录模块和普通包均按实际目录区分。配置编辑后检查入口、可见性、符号链接与输出保护。
+pkg="$work/pkg"
+mkdir -p "$pkg/library" "$pkg/nested"
+printf '%s\n' '#package { type = .bin; root = "main.jiang"; dependencies { api = "library"; } }' > "$pkg/package.jiang"
+printf '%s\n' '#package { type = .lib; root = "lib.jiang"; }' > "$pkg/library/package.jiang"
+printf '%s\n' 'public Int result() { 42 }' > "$pkg/library/lib.jiang"
+printf '%s\n' 'import api;' 'Int main() { api.result() }' > "$pkg/main.jiang"
+"$JIANGC" --function api.result --dump-core -o "$work/api.core" "$pkg"
+grep -Fq 'bits(42)' "$work/api.core"
+cp "$pkg/library/package.jiang" "$work/dependency.copy"
+if "$JIANGC" --emit-llvm -o "$pkg/library/package.jiang" "$pkg" 2>"$work/pkg.overwrite"; then exit 1; fi
+grep -qx 'input and output paths must differ' "$work/pkg.overwrite"
+cmp "$pkg/library/package.jiang" "$work/dependency.copy"
+printf '%s\n' '#package { type = .lib; root = "replacement.jiang"; }' > "$pkg/library/package.jiang"
+printf '%s\n' 'Int result() { 7 }' > "$pkg/library/replacement.jiang"
+if "$JIANGC" --check "$pkg" 2>"$work/api.err"; then exit 1; fi
+grep -qx private_access "$work/api.err"
+ln -s "$pkg/library/lib.jiang" "$pkg/nested/link.jiang"
+printf '%s\n' 'import "nested/link.jiang";' 'Int main() { 0 }' > "$pkg/main.jiang"
+if "$JIANGC" --check "$pkg" 2>"$work/boundary.err"; then exit 1; fi
+grep -qx cross_package_file_import "$work/boundary.err"
+printf '%s\n' '#package { root = "nested/link.jiang"; }' > "$pkg/package.jiang"
+if "$JIANGC" --check "$pkg" 2>"$work/root.err"; then exit 1; fi
+grep -qx package_root_invalid "$work/root.err"
+printf '%s\n' '#package { root = "main.jiang"; dependencies { wrong = 55; } }' > "$pkg/package.jiang"
+if "$JIANGC" --check "$pkg" 2>"$work/config.err"; then exit 1; fi
+grep -qx field_initializer_type_mismatch "$work/config.err"
+printf '%s\n' '#package { root = "main.jiang"; dependencies { unused = "."; } }' > "$pkg/package.jiang"
+printf '%s\n' 'Int main() { 0 }' > "$pkg/main.jiang"
+if "$JIANGC" --check "$pkg" 2>"$work/pkg-cycle.err"; then exit 1; fi
+grep -qx package_dependency_cycle "$work/pkg-cycle.err"
 
 # 求值只在请求时展开函数体。已跳过的调用不应在编译期执行，也不能出现在物化后的主函数中。
 cat > "$work/const-demand.jiang" <<'EOF'
