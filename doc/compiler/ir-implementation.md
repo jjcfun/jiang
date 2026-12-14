@@ -322,6 +322,11 @@ done
 - [不安全回调](../../test/rebuild/run/fn_effect_eval.jiang)的签名和指针类型都带有 `#core.func.unsafe`。
   效果参与重载选择和取址验证，不占用 ABI 参数。直接和间接调用都检查当前上下文，
   [匿名函数](../../test/rebuild/fail/fn_effect_scope.jiang)的调用效果由预期类型决定。
+- [外部声明](../../test/rebuild/run/extern_shared.jiang)用空区域表示。签名分别记录源码符号和链接符号，
+  `jiang.sema.func` 经 `core.func.func` 下降到 `llvm.func`。取址只保留类型和调用效果，
+  [跨模块声明](../../test/rebuild/run/extern_modules.jiang)可共享同一链接符号，签名冲突会报错。
+  当前支持直接传参和返回，超过两个机器字的聚合仍需间接 ABI。编译期只在实际执行到
+  [外部调用](../../test/lang/constant/fail/global_const_indirect_external.jiang)时拒绝求值。
 - [非捕获 lambda](../../test/rebuild/run/lambda_eval.jiang) 从目标 `RawFn` 取得签名，生成独立的
   `jiang.sema.func`。函数体沿用普通函数的初始化、借用和析构检查。外层局部名只用于识别非法捕获。
   默认实参重复取址时复用函数体，[不同泛型实例](../../test/rebuild/run/lambda_template.jiang)分别生成。

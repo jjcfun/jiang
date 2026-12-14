@@ -241,6 +241,7 @@ public struct Frontend: Movable {
     list.ArrayList<Variant> variants!;
     constants.Pool constants!;
     list.ArrayList<Declaration> functions!;
+    ir.Symbol? link_scope! = null;
     list.ArrayList<Int> worklist! = list.ArrayList<Int>();
     list.ArrayList<generics.Checked> checked! = list.ArrayList<generics.Checked>();
     list.ArrayList<sema.ConstantTest> constant_tests! = list.ArrayList<sema.ConstantTest>();
@@ -839,7 +840,9 @@ public struct Frontend: Movable {
         // 关联类型仍是签名中的占位符，具体实现必须用合法的裸指针元素重新声明。
         if sema.parameter_symbol(p.ctx$.ref(), element) is .some(symbol)
             && self.symbols.target(symbol) is .associated_item(_) { return p.pointer_type(element, writable); }
-        if (!self.raw_element(p, element)) { return null; }
+        // 不透明记录可作为外部句柄传递。读写仍须满足裸指针元素的复制条件。
+        if (!self.raw_element(p, element)
+            && (self.record_index(p, element) == null || !self.unborrowed_element(p, element))) { return null; }
         return p.pointer_type(element, writable);
     }
 
@@ -853,7 +856,7 @@ public struct Frontend: Movable {
 
     /// 裸指针不能绕过借用契约或复制拥有者。Void 的地址可传递，不能读写或索引。
     Bool raw_element(Self&! self, convert.Pipeline& p, ir.Type t) {
-        return p.pointer(t) == null && self.copyable(p, t) && self.unborrowed_element(p, t);
+        return self.copyable(p, t) && self.unborrowed_element(p, t);
     }
 
     ir.Type? owner_type(Self&! self, convert.Pipeline&! p, ast.AstId id, ir.Type t) {
@@ -2513,6 +2516,7 @@ public struct Frontend: Movable {
     ast.AstRange attributes(self, ast.AstId id) {
         _ data = self.unit().get(id).data;
         if data is .top_level_decl(item) { return item.attributes; }
+        if data is .extern_item(item) { return item.attributes; }
         if data is .member_decl(member) { return member.attributes; }
         return ast.AstRange();
     }
@@ -2746,9 +2750,21 @@ public struct Frontend: Movable {
     Bool declare(Self&! self, convert.Pipeline&! p, ast.AstId id) {
         if self.unit().get(id).data is .doc_attribute(doc) && doc.target == .module { return true; }
         if self.unit().get(id).data is .block(source) && source.is_comptime { return true; }
+        if self.unit().get(id).data is .extern_block(group) {
+            if (group.extern_kind == .builtin) { return self.builtin_error(id); }
+            for Int i in 0..group.items.length {
+                _ child = self.unit().child_at(group.items, i);
+                self.pending.add(PendingSignature(owner = self.current, id = child));
+            }
+            return true;
+        }
         guard self.unit().get(id).data is .top_level_decl(item) else { return self.unsupported(id); }
         _ data = self.unit().get(item.body).data;
-        if (item.modifiers.extern_kind != .none) { return self.unsupported(id); }
+        if (item.modifiers.extern_kind == .builtin) { return self.builtin_error(id); }
+        if (item.modifiers.extern_kind != .none) {
+            self.pending.add(PendingSignature(owner = self.current, id = id));
+            return true;
+        }
         ast.AstRange? regions! = null;
         Bool has_life! = false;
         for Int i in 0..item.attributes.length {
@@ -2874,7 +2890,8 @@ public struct Frontend: Movable {
                 self.selections.add(entry);
                 return true;
             }
-            _ bare = if value is .named_type(t) { t.args.length == 0 } else { value is .name_expr(_) };
+            _ bare = if value is .named_type(t) { t.args.length == 0 }
+                else { value is .name_expr(_) || value is .name(_) };
             if (bare) {
                 self.symbols.aliases.add(entry);
             } else {
@@ -2906,6 +2923,94 @@ public struct Frontend: Movable {
         return true;
     }
 
+    Bool builtin_error(Self&! self, ast.AstId id) {
+        return self.reject(id, "extern_builtin_internal_only", "builtin declarations require compiler sources");
+    }
+
+    /// 块中和单条外部声明使用同一套类型解析。它们没有可供借用分析或求值的函数体。
+    Bool external_signature(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, ast.AstId body, Bool exported
+    ) {
+        guard self.unit().get(body).data is .function_decl(f) else { return self.unsupported(body); }
+        if f.body is .some(block) {
+            return self.reject(block, "extern_function_body_not_allowed", "external function cannot have a body");
+        }
+        if (f.generics != null || !self.supported_effects(f.effects)) { return self.unsupported(id); }
+        ast.AstId link! = f.name;
+        ast.AstId? annotation! = null;
+        _ attrs = self.attributes(id);
+        for Int i in 0..attrs.length {
+            _ node = self.unit().child_at(attrs, i);
+            _ attr = self.unit().get(node).data;
+            if attr is .link_symbol_attribute(_) {
+                if (link != f.name) { return self.reject(node, "duplicate_link_symbol", "duplicate link symbol"); }
+                link = node;
+            } else if attr is .life_attribute(_) || attr is .lifetime_contract_attribute(_) {
+                if (annotation != null) { return self.unsupported(node); }
+                annotation = node;
+            } else { return self.unsupported(node); }
+        }
+        guard self.value_type(p, f.result_type) is .some(result) else { return self.type_error(p, f.result_type); }
+        return self.callable(p, f.name, f.params, null, result, exported, true, null, false, annotation,
+            external = link);
+    }
+
+    std.jiang.syntax.SymbolId? link_name(self, ast.AstId id) {
+        _ data = self.unit().get(id).data;
+        if data is .link_symbol_attribute(attr) { return attr.symbol_id; }
+        if data is .name(name) { return name.symbol_id; }
+        return null;
+    }
+
+    /// 当前调用约定直接传递至多两个机器字。更大的聚合需要单独的间接参数和返回位置。
+    Bool direct_abi(self, convert.Pipeline& p, ir.Type t) {
+        if (t == p.functions.unit_type) { return true; }
+        if (self.needs_drop(p, t)) { return false; }
+        _ size = p.layout(t).size;
+        return size > 0 && size <= 2 * p.layout(p.word).size;
+    }
+
+    /// 分配和释放也由拥有者下降生成。用户声明同名函数时，两个调用点必须共享同一机器签名。
+    Bool runtime_abi(self, convert.Pipeline& p, UInt8[]& label, ir.OperationName call) {
+        _ allocate = string.equal(label, "malloc");
+        if (!allocate && !string.equal(label, "free")) { return true; }
+        _ sig = p.ctx.signature(call);
+        if (sig.inputs != 1) { return false; }
+        _ input = p.ctx.input(sig, 0);
+        _ result = p.ctx.output(sig, 0);
+        if (!allocate) { return p.pointer(input) != null && result == p.functions.unit_type; }
+        guard arith.IntegerType.decode(p.ctx$.ref(), input) is .some(n) else { return false; }
+        return n.width == 64 && p.pointer(result) != null;
+    }
+
+    /// 同一链接名在各模块中只有一个 ABI 声明。源码符号仍各自检查可见性和默认实参。
+    ir.Symbol? link_symbol(Self&! self, convert.Pipeline&! p, ast.AstId id, ir.OperationName call, Int index) {
+        if (self.link_scope == null) {
+            self.link_scope = self.symbols.declare(p.ctx$.mut_ref(), 0, ".abi", .missing, false);
+        }
+        guard self.link_name(id) is .some(key) else { self.unsupported(id); return null; }
+        _ label = self.store.symbols.text(key);
+        if (label.length == 0 || string.equal(label, "main")
+            || label.length >= 5 && string.equal(label[0..5], "llvm.")
+            || label.length >= 7 && string.equal(label[0..7], ".jiang.")) {
+            self.reject(id, "invalid_link_symbol", "missing or reserved link symbol");
+            return null;
+        }
+        for byte in label {
+            if (byte == 0) { self.reject(id, "invalid_link_symbol", "NUL in link symbol"); return null; }
+        }
+        if (!self.runtime_abi(p, label, call)) {
+            self.reject(id, "conflicting_link_symbol", "incompatible heap runtime declaration");
+            return null;
+        }
+        if p.ctx.lookup(self.link_scope, label) is .some(link) {
+            if self.symbols.target(link) is .function(i) && self.functions.get(i).call == call { return link; }
+            self.reject(id, "conflicting_link_symbol", "incompatible declarations for external symbol");
+            return null;
+        }
+        return self.symbols.declare(p.ctx$.mut_ref(), 0, label, .function(index), false, self.link_scope);
+    }
+
     Bool signature(Self&! self, convert.Pipeline&! p, PendingSignature pending) {
         _ id = pending.id;
         if pending.extension is .some(index) {
@@ -2935,7 +3040,14 @@ public struct Frontend: Movable {
             guard self.unit().get(m.body).data is .function_decl(f) else { return self.unsupported(id); }
             return self.method_signature(p, index, id, f, exported);
         }
+        if self.unit().get(id).data is .extern_item(member) {
+            _ exported = member.modifiers.visibility is .public_modifier(_);
+            return self.external_signature(p, id, member.body, exported);
+        }
         guard self.unit().get(id).data is .top_level_decl(item) else { return self.unsupported(id); }
+        if (item.modifiers.extern_kind != .none) {
+            return self.external_signature(p, id, item.body, item.modifiers.public_flag);
+        }
         _ data = self.unit().get(item.body).data;
         if data is .alias_decl(binding) && binding.target is .some(path) {
             _ entry = names.Alias(owner = self.current, name = binding.name, path = path,
@@ -3324,7 +3436,7 @@ public struct Frontend: Movable {
     Bool callable(
         Self&! self, convert.Pipeline&! p, ast.AstId name, ast.AstRange params, ast.AstId? block, ir.Type result,
         Bool exported, Bool requires_unsafe, Int? record, Bool constructor, ast.AstId? annotation = null,
-        generics.Scope? function_scope = null, Int? condition = null
+        generics.Scope? function_scope = null, Int? condition = null, ast.AstId? external = null
     ) {
         if (constructor && params.length == 0) {
             return self.reject(name, "init_requires_self", "init requires a self parameter");
@@ -3392,7 +3504,15 @@ public struct Frontend: Movable {
             if (record != null) { return self.reject(name, "duplicate_def", "duplicate member"); }
             return self.reject(name, "duplicate_declaration", "conflicting function declaration");
         }
-        _ signature = func.signature(p.ctx$.mut_ref(), symbol, result, inputs.slice(), requires_unsafe);
+        _ call = p.call(inputs.slice(), result, constructor);
+        ir.Symbol? link! = null;
+        if external is .some(id) {
+            if (!self.direct_abi(p, result)) { return self.unsupported(name); }
+            for t in inputs.slice() { if (!self.direct_abi(p, t)) { return self.unsupported(name); } }
+            link = self.link_symbol(p, id, call, index);
+            if (link == null) { return false; }
+        }
+        _ signature = func.signature(p.ctx$.mut_ref(), symbol, result, inputs.slice(), requires_unsafe, link);
         Bool bound_owner! = false;
         if record is .some(r) && self.records.ref_at(r).scope is .some(owner) { bound_owner = owner.binding != null; }
         if (subject != result && ownership.loans.width(p.ctx$.ref(), result) != 0
@@ -3403,8 +3523,8 @@ public struct Frontend: Movable {
                 return false;
             }
         }
-        _ call = p.call(inputs.slice(), result, constructor);
         _ needs_contract = self.needs_contract(p, inputs.slice(), constructor);
+        if (link != null && needs_contract) { return self.unsupported(name); }
         _ core = self.graph.primitives == self.current || self.graph.core_traits == self.current;
         Bool specialized! = false;
         if self.extending is .some(i) && self.extensions.groups.get(i).scope is .some(group) {
@@ -4059,6 +4179,10 @@ public struct Frontend: Movable {
             guard event is .call(callee) else { self.execution_error(loc, event); return null; }
             guard self.symbols.target(callee) is .function(fn_index) else {
                 self.reject_at(loc, "callee_not_function", "expected a function");
+                return null;
+            }
+            if (func.linkage(p.ctx$.ref(), self.functions.get(fn_index).signature) != null) {
+                self.reject_at(loc, "comptime_call_not_supported", "cannot evaluate an external call");
                 return null;
             }
             if (!self.prepare(p, fn_index, loc, .core_ir)) { return null; }
@@ -4859,6 +4983,7 @@ public struct Frontend: Movable {
         if (sema.type_only(p.ctx$.ref(), ptr.element)) {
             return self.reject(id, "generic_constraint_not_satisfied", "pointer access requires a storable element");
         }
+        if (!self.raw_element(p, ptr.element)) { return self.unsupported(id); }
         return true;
     }
 
@@ -5507,6 +5632,7 @@ public struct Frontend: Movable {
             }
             _ address = if mem.Slice.decode(p.ctx$.ref(), t) is .some(view) { view.element }
                 else if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(a) { a.element }
+                else if p.pointer(t) is .some(ptr) && !string.equal(name, "addr") { ptr.element }
                 else if p.referent(t) is .some(inner) { inner } else { element };
             if (string.equal(name, "ptr") || string.equal(name, "addr")) { return p.pointer_type(address, false); }
             if (string.equal(name, "mut_ptr")) { return p.pointer_type(address, true); }
@@ -6628,6 +6754,18 @@ public struct Frontend: Movable {
         if ((address || cast) && !locals.in_unsafe) {
             self.reject(call.name, "unsafe_call_requires_unsafe_context", "operation requires unsafe context");
             return null;
+        }
+        // 对已有裸指针，ptr 和 mut_ptr 投影所指地址。只有 addr 取得指针槽自身的地址。
+        if address && call.args.length == 0 && !string.equal(name, "addr")
+            && self.known_type(p, body, locals, call.base) is .some(t) && p.pointer(t) is .some(ptr) {
+            if (writable && !ptr.writable) {
+                self.reject(id, "immutable_pointer_pointee", "mutable pointer requires a writable pointee");
+                return null;
+            }
+            guard self.expression(p, body, block, locals, call.base, null) is .some(value) else { return null; }
+            if (ptr.writable == writable) { return value; }
+            _ view = p.pointer_type(ptr.element, false);
+            return p.unary(body, block$.get(), p.memory.view, value, view, self.location(call.name));
         }
         if (address && call.args.length == 0) {
             return self.take_address(p, body, block, locals, call.base, writable);
@@ -10049,13 +10187,26 @@ public struct Frontend: Movable {
             return true;
         }
         if (output == .check && f.source_body != null) { return true; }
-        if (output == .check && f.block == null) {
+        _ external = func.linkage(p.ctx$.ref(), f.signature);
+        if (f.block == null && (output == .check || external != null)) {
             for Int i in 0..f.params.length {
                 _ id = self.unit().child_at(f.params, i);
                 if self.unit().get(id).data is .param(data) && data.default_value != null
                     && !self.check_default(p, f, i, id) { return false; }
             }
-            return true;
+            if (external == null) { return true; }
+        }
+        if external is .some(link) {
+            if output == .assembly && self.symbols.target(link) is .function(i)
+                && self.functions.get(i).signature != f.signature { return true; }
+            ir.Body declaration! = self.function_body(p, f);
+            if (ir.verify(p.ctx$.ref(), declaration$.ref()) != null
+                || !p.source.matches(p.ctx$.ref(), declaration$.ref())) {
+                return self.reject(f.name, "invalid_function", "invalid external declaration");
+            }
+            if (output == .check) { return true; }
+            if (!self.lower_checked(p, declaration$.mut_ref(), output, null)) { return false; }
+            return self.write_body(p, declaration$.mut_ref(), output, text);
         }
         if f.scope is .some(scope) && scope.binding == null {
             if (!self.check_template(p, scope.index)) { return false; }
@@ -10523,11 +10674,15 @@ public struct Frontend: Movable {
                 return self.reject(id, "missing_main", "expected a main function");
             }
             _ entry = self.functions.get(index);
-            if (entry.owner != 0 || !string.equal(self.spelling(entry.name), "main")) {
+            if (entry.owner != 0 || entry.block == null || !string.equal(self.spelling(entry.name), "main")) {
                 return self.reject(id, "missing_main", "expected a main function in the entry file");
             }
             _ result = p.ctx.output(p.ctx.signature(entry.call), 0);
-            if (p.uses_heap) { emit.heap_runtime(text); }
+            if (p.uses_heap) {
+                _ malloc = self.link_scope != null && p.ctx.lookup(self.link_scope, "malloc") != null;
+                _ free = self.link_scope != null && p.ctx.lookup(self.link_scope, "free") != null;
+                emit.heap_runtime(text, malloc, free);
+            }
             if (result == p.functions.unit_type) { emit.entry(text, main_symbol, null); }
             else { emit.entry(text, main_symbol, arith.IntegerType.decode(p.ctx$.ref(), result)$.some()); }
         }

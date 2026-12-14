@@ -75,6 +75,12 @@ cases="$cases|generic/run/(equatable_reference_operator|generic_equatable_operat
 cases="$cases|generic/fail/(conditional_owner_method_constraint_unsatisfied|generic_aggregate_equality_missing_bound)"
 cases="$cases|function/check/mutable_binding_not_in_signature|generic/check/alias_attribute_order"
 cases="$cases|function/run/lambda_rawfn|constant/run/global_const_indirect_call"
+cases="$cases|type/check/extern_c(_block)?_unsafe_context|type/fail/extern_(block|c)_requires_unsafe_context"
+cases="$cases|type/check/nested_(mutable_pointer_extern|ffi_pointer_type)|type/check/sentinel_string_(types|handle_type)"
+cases="$cases|constant/fail/(extern_builtin_user_source|global_const_indirect_external)"
+cases="$cases|import/check/extern_block|import/fail/extern_function_body|syntax/check/keyword_options"
+cases="$cases|import/fail/(unterminated_escaped_identifier|escaped_identifier_alias_name)"
+cases="$cases|runtime/run/sentinel_string_(default_parameter|literal|literal_c_abi)"
 cases="$cases|function/fail/send_callable_non_function|type/fail/effect_requires_function_type"
 cases="$cases|type/fail/(effect_keyword_order|do_effect_block_removed)"
 cases="$cases|function/fail/lambda_arity|function/fail/lambda_expected_type_required"
@@ -604,7 +610,7 @@ test "$(grep -Fc 'jiang.ownership.deref(' "$work/referent.sema")" -eq 2
 test "$(grep -Fc 'core.mem.field(' "$work/referent.core")" -eq 2
 test "$(grep -Fc 'llvm.load(' "$work/referent.llvm")" -eq 2
 "$JIANGC" --emit-llvm -o "$work/referent.ll" "$referent"
-grep -Eq '^define internal ptr @f[0-9]+\(ptr %v0\)' "$work/referent.ll"
+grep -Eq '^define internal ptr @[.]jiang[.]f[0-9]+\(ptr %v0\)' "$work/referent.ll"
 "$JIANGC" --function exercise --dump-sema -o "$work/reborrow.sema" test/rebuild/run/referent_target.jiang
 test "$(grep -Fc 'jiang.ownership.reborrow_slot(' "$work/reborrow.sema")" -eq 2
 
@@ -704,7 +710,7 @@ grep -Eq 'core[.]func[.]call[(].*@Resource::@deinit' "$work/drop.core"
 grep -Fq 'llvm.load_tag(' "$work/drop.llvm"
 grep -Eq 'llvm[.]call[(].*@Resource::@deinit' "$work/drop.llvm"
 "$JIANGC" --emit-llvm -o "$work/drop.ll" "$drops"
-grep -Eq 'call void @f[0-9]+[(]ptr ' "$work/drop.ll"
+grep -Eq 'call void @[.]jiang[.]f[0-9]+[(]ptr ' "$work/drop.ll"
 
 paths=test/rebuild/run/path_nested.jiang
 for stage in sema core llvm; do
@@ -905,7 +911,7 @@ grep -Fq 'core.mem.field(' "$work/field.core"
 grep -Fq 'llvm.field(' "$work/field.llvm"
 if grep -Fq 'core.aggregate.extract(' "$work/field.core"; then exit 1; fi
 "$JIANGC" --emit-llvm -o "$work/field.ll" "$project"
-grep -Fq 'getelementptr { i64, i64, i64 }, ptr @g' "$work/field.ll"
+grep -Fq 'getelementptr { i64, i64, i64 }, ptr @.jiang.g' "$work/field.ll"
 "$JIANGC" --emit-llvm -o "$work/field-nested.ll" test/rebuild/run/field_alias.jiang
 grep -Fq 'getelementptr { { i64, i64 } }, ptr %v' "$work/field-nested.ll"
 grep -Fq 'getelementptr { i64, i64 }, ptr %v' "$work/field-nested.ll"
@@ -938,8 +944,8 @@ test "$(grep -Fc 'jiang.ownership.borrow(' "$work/method.sema")" -eq 2
 test "$(grep -Fc 'core.mem.alias(' "$work/method.core")" -eq 3
 test "$(grep -Fc 'llvm.alias(' "$work/method.llvm")" -eq 3
 "$JIANGC" --emit-llvm -o "$work/method.ll" "$methods"
-grep -Eq '^define internal i64 @f[0-9]+\(ptr %v0, i64 %v1\)' "$work/method.ll"
-grep -Eq 'call void @f[0-9]+\(ptr %v[0-9]+, i64 %v1\)' "$work/method.ll"
+grep -Eq '^define internal i64 @[.]jiang[.]f[0-9]+\(ptr %v0, i64 %v1\)' "$work/method.ll"
+grep -Eq 'call void @[.]jiang[.]f[0-9]+\(ptr %v[0-9]+, i64 %v1\)' "$work/method.ll"
 
 # 构造器的签名和调用共用目标位置，完成后再从该位置移出结果。
 ctor=test/rebuild/run/constructor_flow.jiang
@@ -954,7 +960,7 @@ grep -Fq 'core.mem.take(' "$work/ctor.core"
 grep -Fq 'llvm.call(' "$work/ctor.llvm"
 grep -Fq 'llvm.load(' "$work/ctor.llvm"
 "$JIANGC" --emit-llvm -o "$work/ctor.ll" "$ctor"
-grep -Eq '^define internal void @f[0-9]+[(]ptr %v0, i64 %v1, i1 %v2[)]' "$work/ctor.ll"
+grep -Eq '^define internal void @[.]jiang[.]f[0-9]+[(]ptr %v0, i64 %v1, i1 %v2[)]' "$work/ctor.ll"
 "$JIANGC" --function Item.init --dump-sema -o "$work/ctor-body" "$ctor"
 grep -Fq 'jiang.place.store(' "$work/ctor-body"
 "$JIANGC" --function dep.Ticket.issue --check test/rebuild/run/constructor_module.jiang
@@ -984,7 +990,7 @@ writeback=test/rebuild/run/writeback_forward.jiang
 test "$(grep -c '^jiang.sema.func(' "$work/writeback.sema")" -eq 1
 test "$(grep -c 'jiang.sema.call(' "$work/writeback.sema")" -eq 2
 "$JIANGC" --emit-llvm -o "$work/writeback.ll" "$writeback"
-grep -Eq '^define internal ptr @f[0-9]+[(]ptr %v0, ptr %v1[)]' "$work/writeback.ll"
+grep -Eq '^define internal ptr @[.]jiang[.]f[0-9]+[(]ptr %v0, ptr %v1[)]' "$work/writeback.ll"
 if "$JIANGC" --function main --check test/rebuild/fail/writeback_bad.jiang 2>"$work/writeback.err"; then exit 1; fi
 grep -qx borrowed_value_escape "$work/writeback.err"
 "$JIANGC" --function projected_return_targets --check test/lang/lifetime/check/projected_return_life_target.jiang
@@ -1012,12 +1018,12 @@ grep -Fq 'jiang.ownership.borrow(' "$work/static-ref.sema"
 grep -Fq 'core.mem.address_of() #core.mem.binding<@rows,' "$work/static-ref.core"
 grep -Fq 'llvm.global() #core.mem.binding<@target,' "$work/static-ref.llvm"
 "$JIANGC" --emit-llvm -o "$work/static-ref.ll" "$static_ref"
-grep -Eq '^@g[0-9]+ = internal constant ptr getelementptr .*ptr getelementptr .*ptr @g[0-9]+,' "$work/static-ref.ll"
-if grep -Eq 'global_ctors|^@g[0-9]+ = .*%v' "$work/static-ref.ll"; then exit 1; fi
+grep -Eq '^@[.]jiang[.]g[0-9]+ = internal constant ptr getelementptr .*ptr getelementptr .*ptr @[.]jiang[.]g[0-9]+,' "$work/static-ref.ll"
+if grep -Eq 'global_ctors|^@[.]jiang[.]g[0-9]+ = .*%v' "$work/static-ref.ll"; then exit 1; fi
 "$JIANGC" --emit-llvm -o "$work/const-value.ll" test/rebuild/run/static_ref_no_storage.jiang
-if grep -Eq '^@g[0-9]+' "$work/const-value.ll"; then exit 1; fi
+if grep -Eq '^@[.]jiang[.]g[0-9]+' "$work/const-value.ll"; then exit 1; fi
 "$JIANGC" --emit-llvm -o "$work/const-module.ll" test/rebuild/run/static_ref_module.jiang
-test "$(grep -Ec '^@g[0-9]+ = internal constant i(32|64) 32$' "$work/const-module.ll")" -eq 1
+test "$(grep -Ec '^@[.]jiang[.]g[0-9]+ = internal constant i(32|64) 32$' "$work/const-module.ll")" -eq 1
 "$JIANGC" --function view --dump-sema -o "$work/const-view.sema" test/rebuild/run/static_ref_late.jiang
 grep -Fq 'jiang.place.address_of() #core.mem.binding<@answer,' "$work/const-view.sema"
 test "$(grep -c '^jiang.sema.func(' "$work/const-view.sema")" -eq 1
@@ -1034,9 +1040,9 @@ if "$JIANGC" --function first --check test/rebuild/fail/slice_leaf_wrong_sub.jia
   2>"$work/sub.err"; then exit 1; fi
 grep -qx return_lifetime_source_not_allowed "$work/sub.err"
 "$JIANGC" --emit-llvm -o "$work/views.ll" test/rebuild/run/slice_leaf_nested.jiang
-grep -Eq '^@g.*internal constant .*getelementptr \(i64, ptr @g[0-9]+, i64 2\), i64 2' "$work/views.ll"
-grep -Eq '^@g.*getelementptr \(\{ \{ ptr, i64 \} \}, ptr @g[0-9]+, i64 1\), i64 1' "$work/views.ll"
-if grep -Eq 'global_ctors|^@g[0-9]+ = .*%v' "$work/views.ll"; then exit 1; fi
+grep -Eq '^@[.]jiang[.]g.*internal constant .*getelementptr \(i64, ptr @[.]jiang[.]g[0-9]+, i64 2\), i64 2' "$work/views.ll"
+grep -Eq '^@[.]jiang[.]g.*getelementptr \(\{ \{ ptr, i64 \} \}, ptr @[.]jiang[.]g[0-9]+, i64 1\), i64 1' "$work/views.ll"
+if grep -Eq 'global_ctors|^@[.]jiang[.]g[0-9]+ = .*%v' "$work/views.ll"; then exit 1; fi
 
 # 按值移动、字段传参和写回的子借用在所有权方言中保持可区分。
 "$JIANGC" --function change --dump-sema -o "$work/view-call.sema" test/rebuild/run/view_field_via.jiang
@@ -1075,7 +1081,7 @@ grep -Fq 'jiang.ownership.borrow_slice(' "$work/string.sema"
 grep -Fq 'core.mem.pointer_index(' "$work/string.core"
 grep -Fq 'llvm.pointer_index(' "$work/string.llvm"
 "$JIANGC" --emit-llvm -o "$work/string.ll" test/rebuild/run/literal_pool.jiang
-test "$(grep -Ec '^@g[0-9]+ = internal constant' "$work/string.ll")" -eq 1
+test "$(grep -Ec '^@[.]jiang[.]g[0-9]+ = internal constant' "$work/string.ll")" -eq 1
 grep -Fq '[6 x i8] [ i8 42, i8 0, i8 230, i8 177, i8 159, i8 0 ]' "$work/string.ll"
 if grep -Eq '@malloc|@free|global_ctors' "$work/string.ll"; then exit 1; fi
 if "$JIANGC" --function main --check test/rebuild/fail/literal_ret.jiang 2>"$work/char.err"; then exit 1; fi
@@ -1094,7 +1100,7 @@ grep -Fq 'core.mem.take(' "$work/take.core"
 grep -Fq 'llvm.load(' "$work/take.llvm"
 if grep -Fq 'llvm.take(' "$work/take.llvm"; then exit 1; fi
 "$JIANGC" --emit-llvm -o "$work/buffer.ll" test/rebuild/run/buffer_across.jiang
-grep -Fq 'call ptr @jiang_buffer_alloc(' "$work/buffer.ll"
+grep -Fq 'call ptr @.jiang.buffer_alloc(' "$work/buffer.ll"
 grep -Fq 'call { i64, i1 } @llvm.umul.with.overflow.i64(' "$work/buffer.ll"
 grep -Fq 'call void @free(' "$work/buffer.ll"
 
@@ -1113,7 +1119,7 @@ done
 grep -Fq 'core.mem.suffix(' "$work/tail.core"
 grep -Fq 'llvm.suffix(' "$work/tail.llvm"
 "$JIANGC" --emit-llvm -o "$work/owned.ll" test/rebuild/run/owned_slice_terminated.jiang
-grep -Fq 'call ptr @jiang_heap_alloc(i64 5)' "$work/owned.ll"
+grep -Fq 'call ptr @.jiang.heap_alloc(i64 5)' "$work/owned.ll"
 grep -Fq 'load { ptr, i64 }' "$work/owned.ll"
 grep -Fq 'call void @free(' "$work/owned.ll"
 
@@ -1125,10 +1131,10 @@ grep -Fq 'jiang.place.global() #core.mem.binding<@counter,' "$work/static.sema"
 grep -Fq 'core.mem.address_of() #core.mem.binding<@counter,' "$work/static.core"
 grep -Fq 'llvm.global() #core.mem.binding<@counter,' "$work/static.llvm"
 "$JIANGC" --emit-llvm -o "$work/static.ll" "$static"
-grep -Eq '^@g[0-9]+ = internal global i(32|64) 21$' "$work/static.ll"
-grep -Eq '^@g[0-9]+ = internal constant i(32|64) 20$' "$work/static.ll"
-grep -Eq '^@g[0-9]+ = internal global i(32|64) 0$' "$work/static.ll"
-if grep -Eq 'global_ctors|call .*@f0\(' "$work/static.ll"; then exit 1; fi
+grep -Eq '^@[.]jiang[.]g[0-9]+ = internal global i(32|64) 21$' "$work/static.ll"
+grep -Eq '^@[.]jiang[.]g[0-9]+ = internal constant i(32|64) 20$' "$work/static.ll"
+grep -Eq '^@[.]jiang[.]g[0-9]+ = internal global i(32|64) 0$' "$work/static.ll"
+if grep -Eq 'global_ctors|call .*@[.]jiang[.]f0\(' "$work/static.ll"; then exit 1; fi
 if "$JIANGC" -o "$work/no-global" test/rebuild/fail/static_write.jiang 2>"$work/global.err"; then exit 1; fi
 grep -qx comptime_global_not_supported "$work/global.err"
 test ! -e "$work/no-global"
@@ -1340,8 +1346,22 @@ for stage in sema core llvm comptime; do
     grep -Eq 'call_indirect[(]%[0-9]+, %[0-9]+[)]' "$work/effect.$stage"
 done
 "$JIANGC" --emit-llvm -o "$work/effect.ll" "$src_effect"
-grep -Eq 'call i64 @f[0-9]+[(]i64 %v[0-9]+[)]' "$work/effect.ll"
+grep -Eq 'call i64 @[.]jiang[.]f[0-9]+[(]i64 %v[0-9]+[)]' "$work/effect.ll"
 if grep -Fq 'core.func.unsafe' "$work/effect.ll"; then exit 1; fi
+
+# 两个源码声明共享一个外部链接名，直接调用和函数取址都保留调用效果。
+src_extern=test/rebuild/run/extern_shared.jiang
+for stage in sema core llvm; do
+    "$JIANGC" --dump-"$stage" -o "$work/extern.$stage" "$src_extern"
+    test "$(grep -Ec '^[a-z.]+[.]func[(][)] .*#core.func.unsafe, @.abi::@labs>' "$work/extern.$stage")" -eq 2
+    grep -Fq '.address() #core.func.signature<@second,' "$work/extern.$stage"
+    grep -Fq '.call_indirect(' "$work/extern.$stage"
+done
+"$JIANGC" --emit-llvm -o "$work/extern.ll" "$src_extern"
+test "$(grep -Fxc 'declare i64 @"labs"(i64)' "$work/extern.ll")" -eq 1
+test "$(grep -Fc 'call i64 @"labs"(' "$work/extern.ll")" -eq 2
+"$JIANGC" --emit-llvm -o "$work/ffi-heap.ll" test/rebuild/run/extern_heap.jiang
+test "$(grep -Ec '^declare .*@(malloc|free|"malloc"|"free")[(]' "$work/ffi-heap.ll")" -eq 2
 
 # 默认实参反复取址时，匿名函数在各阶段只生成一份。常量求值也从语义方言开始。
 src_lambda=test/rebuild/run/lambda_eval.jiang
