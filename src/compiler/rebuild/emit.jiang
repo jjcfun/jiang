@@ -30,7 +30,10 @@ Void payload_type(std.StringBuilder&! text, llvm.layout.Layout data) {
 }
 
 Void llvm_type(std.StringBuilder&! text, ir.Context& ctx, ir.Type t) {
-    if (mem.Slice.decode(ctx, t) != null) { text.append("{ ptr, i64 }"); return; }
+    if (mem.Slice.decode(ctx, t) != null || mem.Slice.owned(ctx, t) != null) {
+        text.append("{ ptr, i64 }");
+        return;
+    }
     if aggregate.Tag.decode(ctx, t) is .some(tag) {
         llvm_type(text, ctx, tag.storage);
         return;
@@ -298,18 +301,21 @@ Bool static_slice(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm
     ir.Operation source! = op;
     UInt64 first! = 0;
     UInt64? limit! = null;
-    if (ctx.prototype(body.name(op)) == ops.memory.slices.range) {
+    _ kind = ctx.prototype(body.name(op));
+    if (kind == ops.memory.slices.range || kind == ops.memory.slices.suffix) {
         guard body.definition(body.input(op, 0)) is .result(base, _)
-            && static_index(ctx, body, ops, body.input(op, 1)) is .some(start)
-            && static_index(ctx, body, ops, body.input(op, 2)) is .some(end) else { return false; }
+            && static_index(ctx, body, ops, body.input(op, 1)) is .some(start) else { return false; }
         source = base;
         first = start;
-        limit = end;
+        if (kind == ops.memory.slices.range) {
+            limit = static_index(ctx, body, ops, body.input(op, 2));
+            if (limit == null) { return false; }
+        }
     }
     if (ctx.prototype(body.name(source)) != ops.memory.slices.borrow) { return false; }
     _ address = body.input(source, 0);
     _ t = mem.element_type(ctx, body.type_of(address))$.some();
-    _ array = aggregate.ArrayType.decode(ctx, t)$.some();
+    guard aggregate.ArrayType.decode(ctx, t) is .some(array) else { return false; }
     _ end = if limit is .some(n) { n } else { UInt64(array.length) };
     if (first > end || end > UInt64(array.length)) { return false; }
     text.append("{ ptr ");
@@ -368,7 +374,8 @@ public Bool global(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llv
     for Int i in 1..(body.operation_count() - 1) {
         _ item = ctx.prototype(body.name(body.operation(i)));
         if (item == ops.memory.globals.address_of || item == ops.memory.field || item == ops.memory.index
-            || item == ops.memory.slices.borrow || item == ops.memory.slices.range) { continue; }
+            || item == ops.memory.slices.borrow || item == ops.memory.slices.range
+            || item == ops.memory.slices.suffix) { continue; }
         if (kind == ops.memory.alias_view && item == ops.memory.alias_view) { continue; }
         if (item != ops.constant && item != ops.floats.constant && item != ops.records.pack
             && item != ops.records.tag && item != ops.records.inject) { return false; }
@@ -654,6 +661,38 @@ Void emit_sum(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops
     if (inject) { text.append(".sum\n"); } else { text.append(".data\n"); }
 }
 
+/// 拥有型切片在堆上直接保存数组。长度不含哨兵，分配大小包括它。
+Void emit_heap(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops, ir.Operation op) {
+    _ result = body.result(op);
+    _ value = body.input(op, 0);
+    _ size = representation.layout().of(ctx, body.type_of(value)).size;
+    _ owned = mem.Slice.owned(ctx, body.type_of(result)) != null;
+    local(text, result);
+    if (owned) { text.append(".data"); }
+    text.append(" = call ptr @jiang_heap_alloc(i64 ");
+    text.append(if size == 0 { 1 } else { size });
+    text.append(")\n  ");
+    if (!owned) { store(text, ctx, body, ops, result, value); return; }
+    _ array = aggregate.ArrayType.decode(ctx, body.type_of(value))$.some();
+    text.append("store ");
+    value_type(text, ctx, body, value);
+    text.append(" ");
+    operand(text, ctx, body, ops, value);
+    text.append(", ptr ");
+    local(text, result);
+    text.append(".data\n  ");
+    local(text, result);
+    text.append(".start = insertvalue { ptr, i64 } poison, ptr ");
+    local(text, result);
+    text.append(".data, 0\n  ");
+    local(text, result);
+    text.append(" = insertvalue { ptr, i64 } ");
+    local(text, result);
+    text.append(".start, i64 ");
+    text.append(array.length);
+    text.append(", 1\n");
+}
+
 /// 数组和首元素共址。子切片只调整地址和长度，不复制元素。
 Void emit_slice(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops, ir.Operation op) {
     _ slices = ops.memory.slices;
@@ -662,7 +701,14 @@ Void emit_slice(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.O
     _ base = body.input(op, 0);
     local(text, result);
     if (kind == slices.borrow) {
-        _ array = aggregate.ArrayType.decode(ctx, mem.element_type(ctx, body.type_of(base))$.some())$.some();
+        _ t = mem.element_type(ctx, body.type_of(base))$.some();
+        if (mem.Slice.owned(ctx, t) != null) {
+            text.append(" = load { ptr, i64 }, ptr ");
+            operand(text, ctx, body, ops, base);
+            text.append("\n");
+            return;
+        }
+        _ array = aggregate.ArrayType.decode(ctx, t)$.some();
         text.append(".start = insertvalue { ptr, i64 } poison, ptr ");
         operand(text, ctx, body, ops, base);
         text.append(", 0\n  ");
@@ -691,7 +737,7 @@ Void emit_slice(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.O
         operand(text, ctx, body, ops, base);
         text.append(", 0\n  ");
         local(text, result);
-        if (kind == slices.range) { text.append(".offset"); }
+        if (kind != slices.index) { text.append(".offset"); }
         text.append(" = getelementptr ");
         llvm_type(text, ctx, mem.Slice.decode(ctx, body.type_of(base))$.some().element);
         text.append(", ptr ");
@@ -703,8 +749,18 @@ Void emit_slice(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.O
     if (kind == slices.index) { return; }
     text.append("  ");
     local(text, result);
-    text.append(".len = sub i64 ");
-    operand(text, ctx, body, ops, body.input(op, 2));
+    if (kind == slices.suffix) {
+        text.append(".end = extractvalue { ptr, i64 } ");
+        operand(text, ctx, body, ops, base);
+        text.append(", 1\n  ");
+        local(text, result);
+        text.append(".len = sub i64 ");
+        local(text, result);
+        text.append(".end");
+    } else {
+        text.append(".len = sub i64 ");
+        operand(text, ctx, body, ops, body.input(op, 2));
+    }
     text.append(", ");
     operand(text, ctx, body, ops, body.input(op, 1));
     text.append("\n  ");
@@ -795,13 +851,7 @@ Bool emit_block(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.O
             continue;
         }
         if (kind == ops.memory.heap.alloc) {
-            _ value = body.input(op, 0);
-            _ size = representation.layout().of(ctx, body.type_of(value)).size;
-            local(text, body.result(op));
-            text.append(" = call ptr @jiang_heap_alloc(i64 ");
-            text.append(if size == 0 { 1 } else { size });
-            text.append(")\n  ");
-            store(text, ctx, body, ops, body.result(op), value);
+            emit_heap(text, ctx, body, ops, op);
             continue;
         }
         if (kind == ops.memory.heap.free) {
@@ -830,7 +880,7 @@ Bool emit_block(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.O
         }
         _ slices = ops.memory.slices;
         if (kind == slices.borrow || kind == slices.range || kind == slices.index || kind == slices.length
-            || kind == ops.memory.pointer_range) {
+            || kind == slices.suffix || kind == ops.memory.pointer_range) {
             emit_slice(text, ctx, body, ops, op);
             continue;
         }

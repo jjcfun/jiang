@@ -60,6 +60,9 @@ cases="$cases|constant/fail/global_const_element_pointer_(free|past_allocation|p
 cases="$cases|constant/fail/global_const_slice_(empty_freed|free_interior|freed|invalid_bounds|reinitialized)"
 cases="$cases|constant/fail/global_const_slice_null_(negative|offset|read|subslice|upper)"
 cases="$cases|constant/run/global_const_element_(erasure|pointer)"
+cases="$cases|type/check/ref_intrinsic_handle_identity|constant/fail/global_const_slice_escape"
+cases="$cases|runtime/run/owned_sentinel_slice_(borrow|drop_free)"
+cases="$cases|runtime/run/owned_slice_(value_new|borrow|drop_elements)"
 cases="$cases|runtime/run/(alloc_intrinsic|alloc_count_intrinsic|many_pointer_slice|raw_pointer_null_compare)"
 cases="$cases|runtime/run/allocation_(failure|negative_count|size_overflow)_traps"
 cases="$cases|type/fail/alloc_(array_removed|count_type_mismatch|many_removed|requires_unsafe_context)"
@@ -1003,6 +1006,25 @@ if grep -Fq 'llvm.take(' "$work/take.llvm"; then exit 1; fi
 grep -Fq 'call ptr @jiang_buffer_alloc(' "$work/buffer.ll"
 grep -Fq 'call { i64, i1 } @llvm.umul.with.overflow.i64(' "$work/buffer.ll"
 grep -Fq 'call void @free(' "$work/buffer.ll"
+
+# 拥有者的清理在源方言按存活标记执行。后缀保留哨兵，任意区间不能伪造该保证。
+for stage in lang core llvm; do
+  "$JIANGC" --function exercise "--dump-$stage" -o "$work/owned.$stage" test/rebuild/run/owned_slice_nested.jiang
+  "$JIANGC" --function exercise "--dump-$stage" -o "$work/tail.$stage" test/rebuild/run/owned_slice_tail.jiang
+  grep -Fq '!core.mem.owned_slice<' "$work/owned.$stage"
+done
+grep -Fq 'jiang.ownership.cleanup_slice(' "$work/owned.lang"
+grep -Fq 'jiang.ownership.suffix(' "$work/tail.lang"
+for op in heap_alloc borrow_slice slice_index heap_free; do
+  grep -Fq "core.mem.$op(" "$work/owned.core"
+  grep -Fq "llvm.$op(" "$work/owned.llvm"
+done
+grep -Fq 'core.mem.suffix(' "$work/tail.core"
+grep -Fq 'llvm.suffix(' "$work/tail.llvm"
+"$JIANGC" --emit-llvm -o "$work/owned.ll" test/rebuild/run/owned_slice_terminated.jiang
+grep -Fq 'call ptr @jiang_heap_alloc(i64 5)' "$work/owned.ll"
+grep -Fq 'load { ptr, i64 }' "$work/owned.ll"
+grep -Fq 'call void @free(' "$work/owned.ll"
 
 static=test/rebuild/run/static_init.jiang
 for stage in lang core llvm; do

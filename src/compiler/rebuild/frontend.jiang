@@ -118,7 +118,8 @@ struct Capture: Copyable {
 }
 
 struct Binding: Copyable {
-    ast.AstId name;
+    // 临时迭代源参与作用域清理，不参加名字查找。
+    ast.AstId? name;
     Bound value;
     Bool destructor_self = false;
     Int? scope = null;
@@ -420,10 +421,6 @@ public struct Frontend: Movable {
             return null;
         }
         guard self.unit().get(id).data is .type_ref(layer) else { return self.scalar_type(p, id); }
-        if (layer.layer == .owner_pointer) {
-            guard self.value_type(p, layer.base, record, scope = scope) is .some(t) else { return null; }
-            return self.owner_type(p, id, t);
-        }
         if (layer.layer == .optional) {
             guard self.value_type(p, layer.base, record, scope = scope) is .some(element)
                 && element != p.functions.unit_type && p.pointer(element) == null
@@ -432,7 +429,8 @@ public struct Frontend: Movable {
         }
         _ writable = layer.layer == .mutable_type;
         _ ref = if writable { layer.base } else { id };
-        if self.unit().get(ref).data is .type_ref(borrow) && borrow.layer == .reference
+        _ owned = layer.layer == .owner_pointer;
+        if self.unit().get(ref).data is .type_ref(borrow) && (owned || borrow.layer == .reference)
             && self.unit().get(borrow.base).data is .type_ref(view) && view.layer == .slice {
             guard self.value_type(p, view.base, record, scope = scope) is .some(t)
                 && t != p.functions.unit_type && p.pointer(t) == null
@@ -443,7 +441,14 @@ public struct Frontend: Movable {
                     view.sentinel_symbol_id, t, scope);
                 if (tail == null) { return null; }
             }
-            return self.slice_layout(p, mem.Slice(element = t, writable = writable, sentinel = tail));
+            _ slice = mem.Slice(element = t, writable = owned || writable, sentinel = tail);
+            if (!owned) { return self.slice_layout(p, slice); }
+            if (!self.movable(p, t) || ownership.loans.width(p.ctx$.ref(), t) != 0) { return null; }
+            return slice.owner(p.ctx$.mut_ref());
+        }
+        if (owned) {
+            guard self.value_type(p, layer.base, record, scope = scope) is .some(t) else { return null; }
+            return self.owner_type(p, id, t);
         }
         if self.unit().get(ref).data is .type_ref(borrow) && borrow.layer == .reference {
             guard self.value_type(p, borrow.base, record, scope = scope) is .some(t)
@@ -545,6 +550,9 @@ public struct Frontend: Movable {
             if (copyable) {
                 self.reject(id, "copyable_field_requires_copyable", "owning pointers cannot be copied");
                 return null;
+            }
+            if self.unit().get(layer.base).data is .type_ref(view) && view.layer == .slice {
+                return self.value_type(p, id);
             }
             guard self.component_type(p, layer.base, false) is .some(t) else { return null; }
             return self.owner_type(p, id, t);
@@ -958,6 +966,9 @@ public struct Frontend: Movable {
                 if (p.pointer(t) != null || borrowed != 0 && !address && !slices) {
                     return self.unsupported(g.type_ref);
                 }
+                if (g.initializer == null && mem.Slice.owned(p.ctx$.ref(), t) != null) {
+                    return self.reject(g.name, "global_initializer_not_constant", "owned slice needs live storage");
+                }
                 if (g.initializer == null && (shared || slices || aggregate.product_size(p.ctx$.ref(), t) != null
                     || t != p.character && aggregate.discriminant_type(p.ctx$.ref(), t) != null)) {
                     return self.unsupported(g.type_ref);
@@ -1358,6 +1369,10 @@ public struct Frontend: Movable {
             self.reject(id, "comptime_invalid_pointer", "a local address cannot become a static value");
             return null;
         }
+        if (mem.Slice.owned(p.ctx$.ref(), t) != null) {
+            self.reject(id, "comptime_value_not_materializable", "owned storage cannot become a static value");
+            return null;
+        }
         if (self.needs_drop(p, t)) {
             self.unsupported(id);
             return null;
@@ -1532,7 +1547,7 @@ public struct Frontend: Movable {
             _ item = locals[i];
             if (item.destructor_self) {
                 if (string.equal(name, "self")) { return item.value; }
-            } else if (string.equal(self.spelling(item.name), name)) { return item.value; }
+            } else if item.name is .some(id) && string.equal(self.spelling(id), name) { return item.value; }
         }
         return null;
     }
@@ -1569,6 +1584,16 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, cleanup.Plan&! plan, Int depth,
         ir.Value slot, ir.Type t, Bool initialized, ir.Location loc, Int? path = null
     ) {
+        if mem.Slice.owned(p.ctx$.ref(), t) is .some(owner) {
+            plan.add(p, body, block, depth, slot, .release, initialized, loc, path);
+            if (!self.needs_drop(p, owner.element)) { return true; }
+            _ first = plan.element_count();
+            _ item = plan.project(null, .item);
+            if (!self.plan_drop(p, body, block, plan, depth, slot, owner.element, true, loc, item)) { return false; }
+            _ end = plan.element_count();
+            plan.add(p, body, block, depth, slot, .elements(first, end), initialized, loc, path);
+            return true;
+        }
         if mem.boxed(p.ctx$.ref(), t) is .some(inner) {
             // 逆序执行时先递归析构堆上的值，最后释放外层分配。
             plan.add(p, body, block, depth, slot, .release, initialized, loc, path);
@@ -1737,7 +1762,8 @@ public struct Frontend: Movable {
         if mem.boxed(p.ctx$.ref(), t) is .some(value) { return self.field_type(p, value, name); }
         if p.referent(t) is .some(value) { return self.field_type(p, value, name); }
         if (string.equal(self.spelling(name), "length")
-            && (aggregate.ArrayType.decode(p.ctx$.ref(), t) != null || mem.Slice.decode(p.ctx$.ref(), t) != null)) {
+            && (aggregate.ArrayType.decode(p.ctx$.ref(), t) != null || mem.Slice.decode(p.ctx$.ref(), t) != null
+                || mem.Slice.owned(p.ctx$.ref(), t) != null)) {
             return p.word;
         }
         guard self.record_index(p, t) is .some(index) else { return null; }
@@ -1829,7 +1855,7 @@ public struct Frontend: Movable {
     }
 
     Bool needs_drop(self, convert.Pipeline& p, ir.Type t) {
-        if (mem.boxed(p.ctx$.ref(), t) != null) { return true; }
+        if (mem.boxed(p.ctx$.ref(), t) != null || mem.Slice.owned(p.ctx$.ref(), t) != null) { return true; }
         if self.record_index(p, t) is .some(i) { return self.records.ref_at(i).needs_drop; }
         if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(a) { return self.needs_drop(p, a.element); }
         for Int i in 0..self.component_count(p, t) {
@@ -1865,7 +1891,7 @@ public struct Frontend: Movable {
     }
 
     Bool copyable(self, convert.Pipeline& p, ir.Type t) {
-        if (mem.boxed(p.ctx$.ref(), t) != null) { return false; }
+        if (mem.boxed(p.ctx$.ref(), t) != null || mem.Slice.owned(p.ctx$.ref(), t) != null) { return false; }
         if p.loan_access(t) is .some(write) { return !write; }
         if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(a) { return self.copyable(p, a.element); }
         if p.optional_element(t) is .some(inner) { return self.copyable(p, inner); }
@@ -1913,7 +1939,7 @@ public struct Frontend: Movable {
         while i > 0 {
             i -= 1;
             _ item = locals.bindings.get(i);
-            if (!string.equal(self.spelling(item.name), name)) { continue; }
+            guard item.name is .some(key) && string.equal(self.spelling(key), name) else { continue; }
             owner = item.scope;
             order = i;
             break;
@@ -1951,6 +1977,20 @@ public struct Frontend: Movable {
         guard self.expression(p, body, block, locals, id, null, .place) is .some(value) else { return null; }
         writable$.set(p.loan_access(body.type_of(value)) == true);
         return value;
+    }
+
+    /// 视图借用持有者所在的位置。移动所有者时已有的借用仍须经过冲突检查。
+    ir.Value? owner_view(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, ast.AstId id,
+        ir.Value base, mem.Slice owner, Bool writable
+    ) {
+        if (p.element(body.type_of(base)) == null) {
+            self.reject(id, "borrowed_value_escape", "borrow requires a live slice owner");
+            return null;
+        }
+        _ view = mem.Slice(element = owner.element, writable = writable, sentinel = owner.sentinel);
+        _ t = self.slice_layout(p, view);
+        return p.unary(body, block, p.slices.borrow, base, t, self.location(id));
     }
 
     /// 即使字段声明为可写切片，读出的视图也可能因共享接收者而收窄。
@@ -2040,6 +2080,14 @@ public struct Frontend: Movable {
             _ address = self.borrow_slot(p, body, block$.get(), locals, id, v);
             parent = p.unary(body, block$.get(), p.slices.borrow, address, view, loc);
             if (start == null && end == null) { return parent; }
+        } else if mem.Slice.owned(p.ctx$.ref(), t) is .some(owner) {
+            if (write && !writable) {
+                self.reject(id, "immutable_assignment_target", "mutable slice requires writable storage");
+                return null;
+            }
+            guard self.owner_view(p, body, block$.get(), id, v, owner, write) is .some(view) else { return null; }
+            if (start == null && end == null) { return view; }
+            parent = view;
         } else if mem.Slice.decode(p.ctx$.ref(), t) is .some(view) && (!write || view.writable) {
             parent = self.read_slice(p, body, block$.get(), v, loc, writable$.mut_ref());
             if (write && !writable) {
@@ -2051,7 +2099,10 @@ public struct Frontend: Movable {
             return null;
         }
         _ source = mem.Slice.decode(p.ctx$.ref(), body.type_of(parent))$.some();
-        _ result = self.slice_layout(p, mem.Slice(element = source.element, writable = write));
+        _ terminated = if expected is .some(e) { e.sentinel != null } else { false };
+        _ keep = end == null && (mem.Slice.owned(p.ctx$.ref(), t) != null || terminated);
+        UInt64? tail = if keep { source.sentinel } else { null };
+        _ result = self.slice_layout(p, mem.Slice(element = source.element, writable = write, sentinel = tail));
         _ length = p.unary(body, block$.get(), p.slices.length, parent, p.word, loc);
         ir.Value first;
         ir.Value last;
@@ -2066,11 +2117,14 @@ public struct Frontend: Movable {
         _ word = p.scalar("UInt")$.some();
         _ lo = p.cast(body, block$.get(), first, word, loc);
         _ hi = p.cast(body, block$.get(), last, word, loc);
-        _ count = p.cast(body, block$.get(), length, word, loc);
         _ ordered = p.comparison(body, block$.get(), .le, lo, hi, loc);
         flow.require_valid(p, body, block, ordered, loc, .invalid_slice);
-        _ valid = p.comparison(body, block$.get(), .le, hi, count, loc);
-        flow.require_valid(p, body, block, valid, loc, .invalid_slice);
+        if (end != null) {
+            _ count = p.cast(body, block$.get(), length, word, loc);
+            _ valid = p.comparison(body, block$.get(), .le, hi, count, loc);
+            flow.require_valid(p, body, block, valid, loc, .invalid_slice);
+        }
+        if (tail != null) { return p.suffix(body, block$.get(), parent, first, result, loc); }
         return p.subslice(body, block$.get(), parent, first, last, result, loc);
     }
 
@@ -2111,7 +2165,7 @@ public struct Frontend: Movable {
 
     ir.Value? index_value(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
-        ir.Value base, ast.AstId id, Bool requires_copy, IndexUse use = .read
+        ir.Value base, ast.AstId id, Bool requires_copy, IndexUse use = .read, Bool write = false
     ) {
         _ element = p.element(body.type_of(base));
         _ t = if element is .some(value) { value } else { body.type_of(base) };
@@ -2137,14 +2191,21 @@ public struct Frontend: Movable {
         if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(array) {
             return self.array_index(p, body, block, locals, base, id, array, requires_copy, use);
         }
-        if mem.Slice.decode(p.ctx$.ref(), t) is .some(view) {
+        _ owner = mem.Slice.owned(p.ctx$.ref(), t);
+        _ source = if owner != null { owner } else { mem.Slice.decode(p.ctx$.ref(), t) };
+        if source is .some(view) {
             if (requires_copy && !self.copyable(p, view.element)) {
                 self.reject(id, "projection_move_not_allowed", "cannot move an element out of this slice");
                 return null;
             }
             _ loc = self.location(id);
-            _ value = self.read(p, body, block$.get(), base, loc);
+            // 视图左值先读取句柄。拥有者先确定位置，计算下标后才借出元素，允许下标读取其长度。
+            ir.Value value! = if owner == null { self.read(p, body, block$.get(), base, loc) } else { base };
             guard self.bound(p, body, block, locals, id) is .some(index) else { return null; }
+            if (owner != null) {
+                guard self.owner_view(p, body, block$.get(), id, base, view, write) is .some(v) else { return null; }
+                value = v;
+            }
             _ limit = p.unary(body, block$.get(), p.slices.length, value, p.word, loc);
             self.check_index(p, body, block, index, limit, loc, use, view.sentinel);
             return p.index_address(body, block$.get(), value, index, loc);
@@ -2194,6 +2255,11 @@ public struct Frontend: Movable {
             _ slot = p.dereference(body, block, value, self.location(name));
             writable$.set(p.loan_access(body.type_of(value)) == true);
             return self.project(p, body, block, slot, name, requires_copy, writable, through_slice);
+        }
+        if mem.Slice.owned(p.ctx$.ref(), t) is .some(owner) && string.equal(self.spelling(name), "length") {
+            writable$.set(false);
+            guard self.owner_view(p, body, block, name, base, owner, false) is .some(view) else { return null; }
+            return p.unary(body, block, p.slices.length, view, p.word, self.location(name));
         }
         if (mem.Slice.decode(p.ctx$.ref(), t) != null && string.equal(self.spelling(name), "length")) {
             writable$.set(false);
@@ -2359,6 +2425,7 @@ public struct Frontend: Movable {
             _ base = if mem.boxed(p.ctx$.ref(), source) is .some(inner) { inner } else { source };
             if p.pointer(base) is .some(ptr) { return ptr.element; }
             if mem.Slice.decode(p.ctx$.ref(), base) is .some(view) { return view.element; }
+            if mem.Slice.owned(p.ctx$.ref(), base) is .some(owner) { return owner.element; }
             if aggregate.ArrayType.decode(p.ctx$.ref(), base) is .some(a) {
                 return if access.optional_chain { self.chain_type(p, a.element) } else { a.element };
             }
@@ -2394,6 +2461,11 @@ public struct Frontend: Movable {
             }
             if (string.equal(name, "ref") || string.equal(name, "mut_ref")) {
                 if (p.loan_access(t) != null || p.pointer(t) != null) { return t; }
+                if mem.Slice.owned(p.ctx$.ref(), t) is .some(owner) {
+                    _ view = mem.Slice(element = owner.element, writable = string.equal(name, "mut_ref"),
+                        sentinel = owner.sentinel);
+                    return view.type_of(p.ctx$.mut_ref());
+                }
                 return p.loan(element, string.equal(name, "mut_ref"));
             }
             _ address = if mem.Slice.decode(p.ctx$.ref(), t) is .some(view) { view.element }
@@ -2715,12 +2787,41 @@ public struct Frontend: Movable {
         return self.expression(p, body, block, locals, tail, hint, mode);
     }
 
+    /// 字面量先按元素类型构造完整数组，长度从所有者的类型中擦除，哨兵保留在物理存储中。
+    ir.Value? new_slice(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ir.Type t, mem.Slice owner
+    ) {
+        _ loc = self.location(id);
+        _ data = self.unit().get(id).data;
+        ir.Value initial;
+        if data is .array_expr(items) {
+            _ a = aggregate.ArrayType(element = owner.element, length = items.length, sentinel = owner.sentinel);
+            _ array = self.array_layout(p, a);
+            guard self.array_value(p, body, block, locals, id, items, array) is .some(value) else { return null; }
+            initial = value;
+        } else if data is .literal(lit) && lit.kind == .string_lit && owner.element == p.byte {
+            _ bytes = self.store.symbols.text(lit.symbol_id$.some());
+            _ a = aggregate.ArrayType(element = p.byte, length = bytes.length, sentinel = owner.sentinel);
+            _ array = a.type_of(p.ctx$.mut_ref());
+            _ c = self.constants.byte_array(array, bytes);
+            initial = self.constants.materialize(p, body, block$.get(), c, loc);
+        } else {
+            self.reject(id, "owned_slice_value_initializer_required", "expected an array or string literal");
+            return null;
+        }
+        return p.box(body, block$.get(), initial, loc, t);
+    }
+
     ir.Value? unary_value(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.UnaryData unary, ir.Type? hint
     ) {
         _ loc = self.location(id);
         if (unary.op == .new_value) {
+            if hint is .some(t) && mem.Slice.owned(p.ctx$.ref(), t) is .some(owner) {
+                return self.new_slice(p, body, block, locals, unary.value, t, owner);
+            }
             ir.Type? expected! = null;
             if hint is .some(t) { expected = mem.boxed(p.ctx$.ref(), t); }
             guard self.expression(p, body, block, locals, unary.value, expected) is .some(value) else { return null; }
@@ -3034,11 +3135,19 @@ public struct Frontend: Movable {
             return v;
         }
         Bool mutable! = false;
-        ir.Value? slot! = self.storage_slot(p, body, block, locals, base, mutable$.mut_ref(), allow_end = !reference);
+        ir.Value? slot! = self.storage_slot(p, body, block, locals, base, mutable$.mut_ref(),
+            allow_end = !reference, write = writable);
         if (!self.store.diagnostics.empty()) { return null; }
         if (writable && !mutable) {
             self.reject(base, "immutable_borrow_source", "mutable borrow requires writable storage");
             return null;
+        }
+        if reference && known is .some(t) && mem.Slice.owned(p.ctx$.ref(), t) is .some(owner) {
+            guard slot is .some(v) else {
+                self.reject(base, "borrowed_value_escape", "borrow requires a live slice owner");
+                return null;
+            }
+            return self.owner_view(p, body, block$.get(), base, v, owner, writable);
         }
         if (slot == null) {
             guard self.expression(p, body, block, locals, base, null) is .some(value) else { return null; }
@@ -3263,7 +3372,8 @@ public struct Frontend: Movable {
                     p.release(body, block$.get(), value, loc);
                     return p.unit(body, block$.get(), loc);
                 }
-                guard p.element(body.type_of(v)) != null && mem.boxed(p.ctx$.ref(), t) != null else {
+                guard p.element(body.type_of(v)) != null
+                    && (mem.boxed(p.ctx$.ref(), t) != null || mem.Slice.owned(p.ctx$.ref(), t) != null) else {
                     self.reject(call.base, "unsupported_implicit_operation", "expected an owning or raw pointer");
                     return null;
                 }
@@ -4123,7 +4233,8 @@ public struct Frontend: Movable {
     ) {
         _ projecting = mode == .place;
         guard self.expression(p, body, block, locals, receiver, null, .place) is .some(v) else { return null; }
-        _ temporary = mem.boxed(p.ctx$.ref(), body.type_of(v)) != null;
+        _ temporary = mem.boxed(p.ctx$.ref(), body.type_of(v)) != null
+            || mem.Slice.owned(p.ctx$.ref(), body.type_of(v)) != null;
         if (temporary && projecting) { self.unsupported(id); return null; }
         _ loc = self.location(id);
         _ base = if temporary { self.addressable(p, body, block$.get(), v, loc) } else { v };
@@ -4636,7 +4747,7 @@ public struct Frontend: Movable {
     /// 赋值和裸指针取址共用位置解析。纯值没有存储，只有只读取址时允许物化临时位置。
     ir.Value? storage_slot(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
-        ast.AstId target, Bool&! writable, Bool through_slice = false, Bool allow_end = false
+        ast.AstId target, Bool&! writable, Bool through_slice = false, Bool allow_end = false, Bool write = true
     ) {
         _ data = self.unit().get(target).data;
         if data is .index_expr(access) && !access.optional_chain {
@@ -4654,6 +4765,11 @@ public struct Frontend: Movable {
                 _ base = self.borrow_slot(p, body, block$.get(), locals, access.base, v);
                 return self.index_value(p, body, block, locals, base, access.index, false, use);
             }
+            if type is .some(t) && mem.Slice.owned(p.ctx$.ref(), t) != null {
+                guard self.collection_place(p, body, block, locals, access.base, writable) is .some(v)
+                    else { return null; }
+                return self.index_value(p, body, block, locals, v, access.index, false, use, write && writable$.get());
+            }
             if type is .some(t) && mem.Slice.decode(p.ctx$.ref(), t) != null {
                 guard self.collection_place(p, body, block, locals, access.base, writable) is .some(v)
                     else { return null; }
@@ -4664,7 +4780,8 @@ public struct Frontend: Movable {
             return self.index_value(p, body, block, locals, v, access.index, false, .element);
         }
         if data is .field_expr(field) && !field.optional_chain {
-            guard self.storage_slot(p, body, block, locals, field.base, writable) is .some(v) else { return null; }
+            guard self.storage_slot(p, body, block, locals, field.base, writable, write = write) is .some(v)
+                else { return null; }
             return self.project(p, body, block$.get(), v, field.name, false, writable, through_slice);
         }
         if (!(data is .name_expr(_))) {
@@ -4847,7 +4964,7 @@ public struct Frontend: Movable {
 
     flow.LoopTargets? loop_entry(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
-        ast.AstId id, ast.LoopData loop
+        ast.AstId id, ast.LoopData loop, Int&! iteration
     ) {
         _ loc = self.location(id);
         if loop.condition is .some(condition) {
@@ -4887,6 +5004,25 @@ public struct Frontend: Movable {
             item_type = array.element;
             address = self.borrow_slot(p, body, block$.get(), locals, expr, base);
             last = p.constant(body, block$.get(), p.word, UInt64(array.length), loc);
+        } else if mem.Slice.owned(p.ctx$.ref(), t) is .some(owner) {
+            item_type = owner.element;
+            ir.Value holder! = base;
+            if (p.element(body.type_of(base)) == null) {
+                // 整个循环共享一个临时拥有者，单次迭代的退出边只清理后续绑定。
+                holder = self.addressable(p, body, block$.get(), base, loc);
+                _ depth = locals.bindings.len();
+                locals.own(locals.scope, holder, depth);
+                if (!self.plan_drop(p, body, block$.get(), locals.drops$.mut_ref(), depth, holder, t, true, loc)) {
+                    return null;
+                }
+                locals.bindings.add(Binding(name = null, value = .fixed(holder), scope = locals.scope));
+                iteration$.set(depth + 1);
+            }
+            _ write = binding.mutable_borrow && writable;
+            guard self.owner_view(p, body, block$.get(), expr, holder, owner, write) is .some(view)
+                else { return null; }
+            address = view;
+            last = p.unary(body, block$.get(), p.slices.length, address, p.word, loc);
         } else if mem.Slice.decode(p.ctx$.ref(), t) is .some(view) {
             item_type = view.element;
             address = self.read_slice(p, body, block$.get(), base, loc, writable$.mut_ref());
@@ -4925,21 +5061,27 @@ public struct Frontend: Movable {
     ) {
         _ start = locals.bindings.len();
         _ parent = locals.enter(body);
-        guard self.loop_entry(p, body, block, locals, id, loop) is .some(targets) else { return false; }
+        Int iteration! = start;
+        guard self.loop_entry(p, body, block, locals, id, loop, iteration$.mut_ref()) is .some(targets)
+            else { return false; }
         _ outer = locals.loop;
         _ previous_depth = locals.loop_depth;
-        locals.loop_depth = start;
+        locals.loop_depth = iteration;
         locals.loop = targets;
-        _ ok = self.statement(p, body, block, locals, loop.body, start);
+        _ ok = self.statement(p, body, block, locals, loop.body, iteration);
         locals.loop = outer;
         locals.loop_depth = previous_depth;
-        if (ok) { locals.drops.emit(p, body, block, start, self.location(id)); }
-        locals.leave(body, parent, start);
-        if (!ok) { return false; }
+        if (!ok) { locals.leave(body, parent, start); return false; }
+        locals.drops.emit(p, body, block, iteration, self.location(id));
         if (!p.terminated(body, block$.get())) {
             p.jump(body, block$.get(), targets.resume, self.location(id), targets.next);
         }
         block$.set(targets.stop);
+        if (iteration != start) {
+            locals.drops.leave(iteration);
+            locals.drops.emit(p, body, block, start, self.location(id));
+        }
+        locals.leave(body, parent, start);
         return true;
     }
 

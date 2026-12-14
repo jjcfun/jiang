@@ -116,7 +116,9 @@ done
 - [借用切片](../../test/rebuild/run/view_values.jiang)用 `!core.mem.slice<元素类型, 写权限[, 哨兵]>` 表示。
   `jiang.ownership` 在数组位置上生成 `borrow_slice`，用 `reborrow_slice` 表示同一视图的重借用。
   直接绑定已有可写切片用 `move_slice` 转移能力。所有权检查通过后，它和重借用共享运行时表示。
-  `subslice` 生成普通切片，`slice_length` 取逻辑长度，`slice_index` 返回元素位置。各操作依次转为
+  `subslice` 生成普通切片。`suffix` 只接收起点，保留[原末尾的哨兵](../../test/rebuild/run/owned_slice_tail.jiang)。
+  [指定终点的截取](../../test/rebuild/fail/owned_slice_cut.jiang)不能凭原序列的哨兵为新末尾作保证。
+  `slice_length` 取逻辑长度，`slice_index` 返回元素位置。各操作依次转为
   `core.mem` 和 `llvm` 的同名操作。宿主 LLVM 使用 `{ ptr, i64 }`，编译期求值保存存储单元、偏移和长度。
   [编译会话的常量池](../../src/compiler/rebuild/constants.jiang)在导出只读切片时把求值器地址换成静态路径。
   再次构图复用取址、数组借用和截取操作。[元素借用](ownership.md#切片元素中的借用)的来源关系由所有权方言保存。
@@ -172,7 +174,17 @@ done
   `jiang.ownership` 的 `heap_alloc`、`pointee` 和 `heap_free` 逐级转到 `core.mem` 和 `llvm`。
   推导绑定保留所有权，明确需要可复制的元素时读取堆位置。移动转交清理义务，释放前递归析构。
   清理分支仅在位置存活时读取当前句柄，覆盖和重新初始化后不复用旧指针。
-  编译期分配独立于调用帧。原生分配遇到空指针时终止。动态长度堆数组和递归记录布局待接入。
+  编译期分配独立于调用帧。原生分配遇到空指针时终止。递归记录布局待接入。
+- [拥有型切片](../../test/rebuild/run/owned_slice_transfer.jiang)对应 `!core.mem.owned_slice<元素类型, 写权限[, 哨兵]>`。
+  从数组或字符串字面量构造时，`heap_alloc` 接收完整数组并返回地址与逻辑长度。堆上只保存一份元素和可选哨兵。
+  借用操作从持有位置读取视图，移动交接清理义务。源方言通过 `cleanup_slice` 在存活分支取回视图，
+  按[逆序循环](../../test/rebuild/run/owned_slice_nested.jiang)递归析构各元素，最后释放缓冲区。
+  [临时迭代源](../../test/rebuild/run/owned_slice_loop_drop.jiang)由整个循环持有，单次迭代退出不会释放它。
+  拥有者和视图不能互相冒充，只有全局静态地址才能导出为常量。暂限可移动且不携带借用来源的元素。
+  0.6.1 的 `x$.mut_ref()` 对拥有型切片尝试借用句柄，不能直接得到可写元素视图。
+  新入口与单对象拥有者保持一致，可写位置可借出 [`T[]&!`](../../test/rebuild/run/owned_slice_mutable.jiang)。
+  使用共享视图期间禁止[覆盖所有者](../../test/rebuild/fail/owned_slice_replace.jiang)或[原地写入](../../test/rebuild/fail/owned_slice_read.jiang)，
+  [移动拥有者](../../test/rebuild/fail/owned_slice_live.jiang)沿用当前单对象拥有者的保守检查。
 - [带标签的默认构造](../../test/rebuild/run/record_order.jiang)按源码顺序求值一次，再按声明顺序组装。
   这与对照编译器按字段顺序求值的行为有差异。写作 `Pair(y = visit(2), x = visit(1))` 时，
   新入口依次调用 `visit(2)`、`visit(1)`。省略的字段按声明顺序在声明模块的名字作用域中求值。

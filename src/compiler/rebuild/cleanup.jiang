@@ -4,6 +4,7 @@
 #end
 
 alias ir = import "../ir";
+alias mem = import "../dialect/core/mem";
 alias convert = import "./convert.jiang";
 alias flow = import "./control.jiang";
 alias list = import "../support/list.jiang";
@@ -13,16 +14,19 @@ public enum Projection: Copyable {
     field(Int index),
     variant(Int index, UInt64 bits),
     pointee,
+    item,
 }
 
 public enum Action: Copyable {
     destroy(ir.OperationName call, ir.Attribute signature),
     release,
+    elements(Int first, Int end),
 }
 
 struct Path: Copyable {
     Int? outer;
     Projection step;
+    Bool repeated;
 
     ir.Value resolve(
         self, convert.Pipeline&! p, ir.Body&! body, Path[]& paths, ir.Value root,
@@ -31,6 +35,7 @@ struct Path: Copyable {
         ir.Value slot! = root;
         if self.outer is .some(i) { slot = paths[i].resolve(p, body, paths, root, source, skip, loc); }
         switch self.step {
+            .item => { return slot; },
             .field(index) => { return p.field_address(body, source$.get(), slot, index, loc); },
             .pointee => { return p.pointee(body, source$.get(), slot, loc, true); },
             .variant(index, bits) => {
@@ -47,12 +52,72 @@ struct Path: Copyable {
     }
 }
 
+/// 切片每个元素都完整初始化，循环内的动作共享外层的存活判定，不为每个元素分配标记。
+struct Step: Copyable {
+    Int? path;
+    Action action;
+
+    Void emit(
+        self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, ir.Value root,
+        Path[]& paths, Step[]& elements, ir.Block skip, ir.Location loc
+    ) {
+        ir.Value slot! = root;
+        if self.path is .some(i) { slot = paths[i].resolve(p, body, paths, root, block, skip, loc); }
+        switch self.action {
+            .destroy(call, signature) => {
+                ir.Value[1] inputs = [slot];
+                ir.Attribute[1] attrs = [signature];
+                body.append(p.ctx$.ref(), block$.get(), call, inputs[..], loc, attrs[..]);
+            },
+            .release => { p.release(body, block$.get(), slot, loc); },
+            .elements(first, end) => { self.loop(p, body, block, slot, paths, elements, first, end, loc); },
+        }
+    }
+
+    /// 仅在拥有者仍存活的分支取得底层视图。逻辑长度不含哨兵，空切片不投影元素。
+    Void loop(
+        self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, ir.Value slot,
+        Path[]& paths, Step[]& elements, Int first, Int end, ir.Location loc
+    ) {
+        _ t = p.element(body.type_of(slot))$.some();
+        _ owner = mem.Slice.owned(p.ctx$.ref(), t)$.some();
+        _ view = owner.type_of(p.ctx$.mut_ref());
+        _ base = p.unary(body, block$.get(), p.cleanup_slice, slot, view, loc);
+        _ length = p.unary(body, block$.get(), p.slices.length, base, p.word, loc);
+        _ zero = p.constant(body, block$.get(), p.word, 0, loc);
+        _ region = body.parent_region(block$.get());
+        ir.Type[1] args = [p.word];
+        _ head = body.add_block(region, args[..]);
+        p.jump(body, block$.get(), head, loc, length);
+        _ remaining = body.argument(head, 0);
+        _ test = p.comparison(body, head, .ne, remaining, zero, loc);
+        _ split = flow.Split.create(p, body, head, test, loc);
+        _ one = p.constant(body, split.yes, p.word, 1, loc);
+        _ index = p.compute(body, split.yes, p.binary.sub, remaining, one, loc);
+        _ item = p.index_address(body, split.yes, base, index, loc);
+        ir.Block source! = split.yes;
+        Int i! = end;
+        while i > first {
+            i -= 1;
+            _ step = elements[i];
+            ir.Type[0] empty = [];
+            _ next = body.add_block(region, empty[..]);
+            step.emit(p, body, source$.mut_ref(), item, paths, elements, next, loc);
+            p.jump(body, source, next, loc);
+            source = next;
+            // 嵌套切片的动作已在内层循环生成。
+            if step.action is .elements(start, _) { i = start; }
+        }
+        p.jump(body, source, head, loc, index);
+        block$.set(split.no);
+    }
+}
+
 struct Entry: Copyable {
     Int depth;
-    Int? path;
     ir.Value owner;
     ir.Value flag;
-    Action action;
+    Step step;
 
     /// 不同投影操作可能指向同一存储，按字段序号和根位置比较。
     Bool same(self, convert.Pipeline& p, ir.Body& body, ir.Value left, ir.Value right) {
@@ -72,7 +137,8 @@ struct Entry: Copyable {
     }
 
     Void emit(
-        self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, Path[]& steps, ir.Location loc
+        self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block,
+        Path[]& projections, Step[]& elements, ir.Location loc
     ) {
         ir.Value[1] test = [self.flag];
         _ read = p.read_value(body.type_of(self.flag), p.flag);
@@ -80,18 +146,7 @@ struct Entry: Copyable {
         _ live = body.result(load);
         _ paths = flow.Split.create(p, body, block$.get(), live, loc);
         ir.Block source! = paths.yes;
-        ir.Value slot! = self.owner;
-        if self.path is .some(i) {
-            slot = steps[i].resolve(p, body, steps, slot, source$.mut_ref(), paths.no, loc);
-        }
-        switch self.action {
-            .destroy(call, signature) => {
-                ir.Value[1] inputs = [slot];
-                ir.Attribute[1] attrs = [signature];
-                body.append(p.ctx$.ref(), source, call, inputs[..], loc, attrs[..]);
-            },
-            .release => { p.release(body, source, slot, loc); },
-        }
+        self.step.emit(p, body, source$.mut_ref(), self.owner, projections, elements, paths.no, loc);
         p.jump(body, source, paths.no, loc);
         block$.set(paths.no);
     }
@@ -101,6 +156,9 @@ public struct Plan: Movable {
     list.ArrayList<Entry> entries!;
 
     list.ArrayList<Path> paths!;
+    list.ArrayList<Step> elements! = list.ArrayList<Step>();
+
+    public Int element_count(self) { return self.elements.len(); }
 
     public init(self) {
         self.entries = list.ArrayList<Entry>();
@@ -109,7 +167,8 @@ public struct Plan: Movable {
 
     public Int project(Self&! self, Int? outer, Projection step) {
         _ index = self.paths.len();
-        self.paths.add(Path(outer = outer, step = step));
+        _ repeated = if outer is .some(i) { self.paths.get(i).repeated } else { step is .item };
+        self.paths.add(Path(outer = outer, step = step, repeated = repeated));
         return index;
     }
 
@@ -117,11 +176,16 @@ public struct Plan: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, Int depth, ir.Value slot,
         Action action, Bool initialized, ir.Location loc, Int? path
     ) {
+        _ step = Step(path = path, action = action);
+        if path is .some(i) && self.paths.get(i).repeated {
+            self.elements.add(step);
+            return;
+        }
         _ bits = if initialized { UInt64(1) } else { UInt64(0) };
         ir.Value[1] initial = [p.constant(body, block, p.flag, bits, loc)];
         _ alloc = p.allocate(p.flag, false);
         _ op = body.append(p.ctx$.ref(), block, alloc, initial[..], loc);
-        self.entries.add(Entry(depth = depth, owner = slot, path = path, flag = body.result(op), action = action));
+        self.entries.add(Entry(depth = depth, owner = slot, flag = body.result(op), step = step));
     }
 
     /// 移出或写回整个父值会同时更新所有子路径。写回兄弟字段不会恢复已移出的值。
@@ -150,7 +214,7 @@ public struct Plan: Movable {
             _ item = self.entries.get(i);
             if (item.depth < depth) { break; }
             if target is .some(slot) && !item.covered(p, body, slot) { continue; }
-            item.emit(p, body, block, self.paths.slice(), loc);
+            item.emit(p, body, block, self.paths.slice(), self.elements.slice(), loc);
             emitted = true;
         }
         return emitted;
