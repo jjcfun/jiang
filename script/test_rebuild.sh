@@ -26,6 +26,10 @@ cases="$cases|type/fail/(unsafe_call_requires_context|cast_type_arg_required|poi
 cases="$cases|type/fail/(pointer_set_(requires_mutable_pointee|type_mismatch)|void_pointer_(get|set))"
 cases="$cases|constant/run/(local_const_value|comptime_finite_recursion)"
 cases="$cases|constant/run/local_const_aggregate"
+cases="$cases|constant/run/(const_array_names|comptime_block_aggregate)"
+cases="$cases|constant/fail/const_array_(bool|negative|runtime_shadow)"
+cases="$cases|generic/fail/array_count_local_value_not_const_generic"
+cases="$cases|type/fail/sentinel_(literal_must_match_element|value_out_of_range)"
 cases="$cases|constant/run/comptime_block_(value|statement|nested|return|const_context)"
 cases="$cases|constant/fail/(local_const_(mutable|assignment|runtime)|float_cast_(infinity|nan|overflow))"
 cases="$cases|constant/fail/(recursive_global_const(_function|_transitive)?|comptime_(branch_quota|recursion_limit))"
@@ -246,6 +250,30 @@ if "$JIANGC" -o "$work/bad-const" test/rebuild/fail/const_assert.jiang 2>"$work/
 grep -qx comptime_assertion_failed "$work/const.err"
 grep -Eq 'const_assert.jiang:5:[0-9]+' "$work/const.err"
 test ! -e "$work/bad-const"
+
+# 签名可以按需求出长度，不触发无关函数或不参与布局的常量。
+cat > "$work/extent.jiang" <<'EOF'
+Int[count] make() { [40, 2] }
+const Int count = width();
+Int width() { 2 }
+const Int unused = 1 / 0;
+Int broken() { missing }
+EOF
+"$JIANGC" --dump-signatures -o "$work/extent.sig" "$work/extent.jiang"
+grep -Fq '@make, !core.aggregate.array<!core.arith.sindex<64>, 2>' "$work/extent.sig"
+"$JIANGC" --function make --check "$work/extent.jiang"
+sentinel=test/rebuild/run/extent_sentinel.jiang
+"$JIANGC" --function make --dump-core -o "$work/extent.core" "$sentinel"
+grep -Fq '!core.aggregate.array<!core.arith.ui<8>, 2, bits(255)>' "$work/extent.core"
+grep -Fq 'core.aggregate.pack(%0, %1)' "$work/extent.core"
+"$JIANGC" --emit-llvm -o "$work/extent.ll" "$sentinel"
+grep -Fq 'internal global [3 x i8] [ i8 20, i8 22, i8 255 ]' "$work/extent.ll"
+grep -Fq 'internal constant [1 x i8] [ i8 42 ]' "$work/extent.ll"
+grep -Fq 'internal constant [3 x i1] [ i1 0, i1 1, i1 1 ]' "$work/extent.ll"
+grep -Eq 'insertvalue .*i8 255, 2' "$work/extent.ll"
+"$JIANGC" --emit-llvm -o "$work/extent-payload.ll" test/rebuild/run/extent_payload.jiang
+grep -Fq '[i8 11, i8 20, i8 255, i8 11]' "$work/extent-payload.ll"
+grep -Fq '[1 x i8] [i8 7]' "$work/extent-payload.ll"
 
 # 数组按元素类型与长度标识。按值数组通过临时位置进行动态投影，越界进入陷阱块。
 array=test/rebuild/run/array_index.jiang

@@ -71,7 +71,14 @@ done
   [动态位置](../../test/rebuild/run/array_index.jiang) `jiang.place.index → core.mem.index → llvm.index`
   得到元素地址，复合赋值和可变方法调用复用该位置。数组位置的可写性由根存储和沿途字段共同决定。
   [数组遍历](../../test/rebuild/run/array_loop.jiang)在循环前取得数组位置，复用半开区间的循环头和退出目标。
-  具名长度、哨兵存储、切片和借用元素待接入。
+- [具名长度](../../test/rebuild/run/extent_names.jiang)按词法作用域解析。局部运行期绑定也遮蔽同名全局常量。
+  布局需要的常量复用公共方言求值器，由 `jiang.lang` 检查整数范围。函数签名与布局可能相互依赖，
+  每轮发布可用的声明，再重试缺失名字的项。签名查询只执行布局依赖的函数体和常量。
+  `$.size()`、`$.align()` 和 `$.max_align()` 使用当前宿主目标布局。
+- [整数和布尔哨兵](../../test/rebuild/run/extent_sentinel.jiang)作为第三个类型参数参与数组身份。
+  `pack`、下标和遍历只处理逻辑元素，LLVM 发射时为 `[N + 1 x T]` 写入末尾常量。
+  [静态枚举载荷](../../test/rebuild/run/extent_payload.jiang)与直接构造的数组使用相同布局。
+  切片、借用元素以及字符和聚合类型的哨兵待接入。
 - [带标签的默认构造](../../test/rebuild/run/record_order.jiang)按源码顺序求值一次，再按声明顺序组装。
   这与对照编译器按字段顺序求值的行为有差异。写作 `Pair(y = visit(2), x = visit(1))` 时，
   新入口依次调用 `visit(2)`、`visit(1)`。省略的字段按声明顺序在声明模块的名字作用域中求值。

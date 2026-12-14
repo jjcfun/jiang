@@ -199,32 +199,109 @@ public struct Frontend: Movable {
         return p.scalar(self.spelling(t.path));
     }
 
-    Int? array_length(self, convert.Pipeline& p, ast.ArrayTypeData array, ast.AstId? initializer) {
-        if (array.sentinel_kind != .none) { return null; }
+    /// 数组长度与哨兵都遵循词法查找。命中运行时绑定后不能跳过它继续查找全局常量。
+    scalar.Constant? array_constant(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, std.jiang.syntax.Span span, Binding[]&? scope
+    ) {
+        _ name = self.graph.text(self.current)[span.start..span.end()];
+        _ loc = ir.Location(source = self.unit().source_id.to_index(), start = span.start, length = span.length);
+        if scope is .some(locals) && self.lookup_name(locals, name, 0) is .some(binding) {
+            if binding is .constant(c) { return c; }
+            self.reject_at(loc, "const_generic_arg_not_const", "expected a compile-time constant");
+            return null;
+        }
+        _ target = self.symbols.lookup(p.ctx$.ref(), self.current, name);
+        if target is .missing {
+            self.missing_name = true;
+            self.reject_at(loc, "unresolved_value", "unknown array constant");
+            return null;
+        }
+        guard target is .global(index) && self.globals.get(index).syntax.is_const else {
+            self.reject_at(loc, "const_generic_arg_not_const", "expected a compile-time constant");
+            return null;
+        }
+        return self.global_value(p, index, id);
+    }
+
+    Int? array_length(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, ast.ArrayTypeData array,
+        ast.AstId? initializer, Binding[]&? scope
+    ) {
         if array.count_kind == .inferred && initializer is .some(rhs)
             && self.unit().get(rhs).data is .array_expr(items) { return items.length; }
-        if (array.count_kind != .int_lit) { return null; }
         _ span = array.count_span;
-        _ bytes = self.graph.text(self.current)[span.start..span.end()];
+        if (array.count_kind == .const_name) {
+            guard self.array_constant(p, id, span, scope) is .some(c) else { return null; }
+            if lang.array_length(p.ctx$.ref(), p.word, c.t, c.bits) is .some(length) { return length; }
+            self.reject(id, "const_generic_arg_not_const", "array length must be a non-negative integer");
+            return null;
+        }
+        if (array.count_kind != .int_lit) { return null; }
         _ word = arith.IntegerType.decode(p.ctx$.ref(), p.word)$.some();
-        guard operators.word_literal(bytes, word, false) is .some(bits) else { return null; }
+        _ bytes = self.graph.text(self.current)[span.start..span.end()];
+        guard operators.word_literal(bytes, word, false) is .some(bits) else {
+            self.reject(id, "array_length_out_of_range", "array length is not representable");
+            return null;
+        }
         return Int(bits);
     }
 
+    UInt64? array_sentinel(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, ast.ArrayTypeData array, ir.Type element,
+        Binding[]&? scope
+    ) {
+        _ kind = array.sentinel_kind;
+        _ span = array.sentinel_span;
+        if (kind == .const_name) {
+            guard self.array_constant(p, id, span, scope) is .some(c) else { return null; }
+            if (c.t == element && arith.IntegerType.decode(p.ctx$.ref(), element) != null) { return c.bits; }
+        } else if (element == p.flag) {
+            if (kind == .bool_true) { return UInt64(1); }
+            if (kind == .bool_false) { return UInt64(0); }
+        } else if kind == .value && arith.IntegerType.decode(p.ctx$.ref(), element) is .some(n) {
+            _ bytes = self.graph.text(self.current)[span.start..span.end()];
+            if operators.word_literal(bytes, n, false) is .some(bits) { return bits; }
+            self.reject(id, "sentinel_value_out_of_range", "sentinel exceeds element range");
+            return null;
+        }
+        self.reject(id, "invalid_sentinel_type", "sentinel does not match the array element type");
+        return null;
+    }
+
+    ir.Type? array_type(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, ast.ArrayTypeData array, ir.Type element,
+        ast.AstId? initializer, Binding[]&? scope
+    ) {
+        guard self.array_length(p, id, array, initializer, scope) is .some(length) else { return null; }
+        UInt64? tail! = null;
+        if (array.sentinel_kind != .none) {
+            tail = self.array_sentinel(p, id, array, element, scope);
+            if (tail == null) { return null; }
+        }
+        _ stride = p.layout(element).size;
+        _ extra = if tail == null { 0 } else { 1 };
+        _ max = Int(arith.IntegerType.decode(p.ctx$.ref(), p.word)$.some().high_bit() - 1);
+        if (stride > 0 && length > max / stride - extra) {
+            self.reject(id, "array_length_out_of_range", "array storage exceeds the target address space");
+            return null;
+        }
+        return aggregate.ArrayType(element = element, length = length, sentinel = tail).type_of(p.ctx$.mut_ref());
+    }
+
     ir.Type? value_type(
-        self, convert.Pipeline&! p, ast.AstId id, Int? record = null, ast.AstId? initializer = null
+        Self&! self, convert.Pipeline&! p, ast.AstId id, Int? record = null,
+        ast.AstId? initializer = null, Binding[]&? scope = null
     ) {
         if self.unit().get(id).data is .array_type(array) {
-            guard self.array_length(p, array, initializer) is .some(length)
-                && self.value_type(p, array.element, record) is .some(element)
+            guard self.value_type(p, array.element, record, scope = scope) is .some(element)
                 && element != p.functions.unit_type && p.pointer(element) == null else { return null; }
-            return aggregate.ArrayType(element = element, length = length).type_of(p.ctx$.mut_ref());
+            return self.array_type(p, id, array, element, initializer, scope);
         }
         if self.unit().get(id).data is .tuple_type(tuple) {
             list.ArrayList<ir.Type> fields! = list.ArrayList<ir.Type>(tuple.items.length);
             for Int i in 0..tuple.items.length {
                 _ item = self.unit().child_at(tuple.items, i);
-                guard self.value_type(p, item, record) is .some(t)
+                guard self.value_type(p, item, record, scope = scope) is .some(t)
                     && t != p.functions.unit_type && p.pointer(t) == null else { return null; }
                 fields.add(t);
             }
@@ -236,16 +313,20 @@ public struct Frontend: Movable {
             }
             if self.scalar_type(p, id) is .some(t) { return t; }
             _ target = self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, id);
-            if target is .enumeration(index) { return self.enums.get(index).t; }
-            if target is .record(index) { return self.records.ref_at(index).t; }
+            if target is .enumeration(index) { return self.enum_layout(p, index); }
+            if target is .record(index) { return self.layout(p, index); }
             return null;
         }
         guard self.unit().get(id).data is .type_ref(layer) else { return self.scalar_type(p, id); }
         if (layer.layer == .optional) {
-            guard self.value_type(p, layer.base, record) is .some(element)
+            guard self.value_type(p, layer.base, record, scope = scope) is .some(element)
                 && element != p.functions.unit_type && p.pointer(element) == null else { return null; }
             return p.optional(element);
         }
+        return self.pointer_type(p, id, layer);
+    }
+
+    ir.Type? pointer_type(self, convert.Pipeline&! p, ast.AstId id, ast.TypeData layer) {
         _ writable = layer.layer == .mutable_type;
         _ node = if writable { layer.base } else { id };
         guard self.unit().get(node).data is .type_ref(raw) && raw.layer == .raw_pointer else { return null; }
@@ -268,6 +349,7 @@ public struct Frontend: Movable {
         self.current = self.records.ref_at(index).owner;
         if (self.records.ref_at(index).resolving) {
             self.reject(syntax.name, "recursive_value_type", "recursive field requires indirection");
+            self.current = previous;
             return null;
         }
         self.records.mut_ref_at(index).resolving = true;
@@ -292,9 +374,10 @@ public struct Frontend: Movable {
     /// 记录字段和枚举载荷共享布局依赖图。条件导入尚未完成时，不发布不完整的布局。
     ir.Type? component_type(Self&! self, convert.Pipeline&! p, ast.AstId id, Bool copyable) {
         if self.unit().get(id).data is .array_type(array) {
-            guard self.array_length(p, array, null) is .some(length) else { self.unsupported(id); return null; }
             guard self.component_type(p, array.element, copyable) is .some(element) else { return null; }
-            return aggregate.ArrayType(element = element, length = length).type_of(p.ctx$.mut_ref());
+            _ t = self.array_type(p, id, array, element, null, null);
+            if (t == null && self.store.diagnostics.empty()) { self.type_error(p, id); }
+            return t;
         }
         if self.unit().get(id).data is .type_ref(layer) && layer.layer == .optional {
             guard self.component_type(p, layer.base, copyable) is .some(element) else { return null; }
@@ -398,6 +481,7 @@ public struct Frontend: Movable {
     }
 
     Bool type_error(Self&! self, convert.Pipeline&! p, ast.AstId id, Int? record = null) {
+        if (!self.store.diagnostics.empty()) { return false; }
         if self.unit().get(id).data is .array_type(array) {
             if (self.value_type(p, array.element, record) == null) { return self.type_error(p, array.element, record); }
             if (array.count_kind == .inferred) {
@@ -576,7 +660,7 @@ public struct Frontend: Movable {
         return self.function_signature(p, id, f, item.modifiers.public_flag, item.modifiers.unsafe_flag, null);
     }
 
-    ir.Type? receiver_type(self, convert.Pipeline&! p, Int index, ast.ParamData param) {
+    ir.Type? receiver_type(Self&! self, convert.Pipeline&! p, Int index, ast.ParamData param) {
         _ t = self.records.ref_at(index).t$.some();
         if (param.receiver_mode != null) { return p.loan(t, false); }
         guard self.unit().get(param.type_ref).data is .type_ref(layer) else { return null; }
@@ -1004,11 +1088,15 @@ public struct Frontend: Movable {
     }
 
     Bound? lookup(self, FunctionScope& locals, ast.AstId id, Int start = 0) {
-        Int i! = locals.bindings.len();
+        return self.lookup_name(locals.bindings.slice(), self.spelling(id), start);
+    }
+
+    Bound? lookup_name(self, Binding[]& locals, UInt8[]& name, Int start) {
+        Int i! = locals.length;
         while i > start {
             i -= 1;
-            _ item = locals.bindings.get(i);
-            if (string.equal(self.spelling(item.name), self.spelling(id))) { return item.value; }
+            _ item = locals[i];
+            if (string.equal(self.spelling(item.name), name)) { return item.value; }
         }
         return null;
     }
@@ -1411,10 +1499,17 @@ public struct Frontend: Movable {
             return if access.optional_chain { self.chain_type(p, field) } else { field };
         }
         if data is .field_expr(field) { return self.member_type(p, body, locals, field, false); }
+        if data is .type_implicit_call(call) {
+            _ name = self.spelling(call.name);
+            if (string.equal(name, "size") || string.equal(name, "align") || string.equal(name, "max_align")) {
+                return p.word;
+            }
+        }
         if data is .implicit_call(call) {
             _ name = self.spelling(call.name);
             if string.equal(name, "as") && self.implicit_arg(call, true) is .some(t) {
-                return self.value_type(p, t);
+                if self.unit().get(t).data is .type_ref(layer) { return self.pointer_type(p, t, layer); }
+                return self.scalar_type(p, t);
             }
             guard self.known_type(p, body, locals, call.base) is .some(t) else { return null; }
             if (string.equal(name, "some")) { return p.optional_element(t); }
@@ -1892,6 +1987,27 @@ public struct Frontend: Movable {
         return p.unary(body, block$.get(), p.memory.view, raw, readonly, loc);
     }
 
+    ir.Value? type_query(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope& locals,
+        ast.AstId id, ast.ImplicitCallData call
+    ) {
+        _ name = self.spelling(call.name);
+        _ size = string.equal(name, "size");
+        _ alignment = string.equal(name, "align");
+        if (!size && !alignment && !string.equal(name, "max_align")) { self.unsupported(id); return null; }
+        if (call.args.length != 0) {
+            self.reject(call.name, "implicit_call_arity_mismatch", "layout query takes no arguments");
+            return null;
+        }
+        guard self.value_type(p, call.base, locals.record, scope = locals.bindings.slice()) is .some(t) else {
+            self.type_error(p, call.base, locals.record);
+            return null;
+        }
+        _ layout = p.layout(t);
+        _ value = if size { layout.size } else if alignment { layout.alignment } else { p.layout(p.word).alignment };
+        return p.constant(body, block, p.word, UInt64(value), self.location(id));
+    }
+
     ir.Value? implicit(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.ImplicitCallData call
@@ -1932,7 +2048,8 @@ public struct Frontend: Movable {
             return p.unwrap(body, block$.get(), base, loc);
         }
         if cast && self.implicit_arg(call, true) is .some(type_id) {
-            guard self.value_type(p, type_id) is .some(target) else { self.unsupported(type_id); return null; }
+            _ resolved = self.value_type(p, type_id, locals.record, scope = locals.bindings.slice());
+            guard resolved is .some(target) else { self.unsupported(type_id); return null; }
             if (p.pointer(t) != null && p.pointer(target) != null) {
                 return p.unary(body, block$.get(), p.memory.view, base, target, loc);
             }
@@ -2142,7 +2259,7 @@ public struct Frontend: Movable {
                 continue;
             }
             guard pattern.name is .some(name) else { return self.unsupported(id); }
-            if pattern.type_ref is .some(t) && !self.matches_type(p, t, body.type_of(value), locals.record) {
+            if pattern.type_ref is .some(t) && !self.matches_type(p, t, body.type_of(value), locals) {
                 return self.reject(t, "pattern_binding_type_mismatch", "binding type does not match element");
             }
             bindings.add(Capture(name = name, value = value, writable = pattern.mutable_binding));
@@ -2151,15 +2268,19 @@ public struct Frontend: Movable {
     }
 
     /// 模式可从已经确定的右值类型分别推断数组长度和元素类型。
-    Bool matches_type(self, convert.Pipeline&! p, ast.AstId id, ir.Type t, Int? record) {
+    Bool matches_type(Self&! self, convert.Pipeline&! p, ast.AstId id, ir.Type t, FunctionScope& locals) {
         _ data = self.unit().get(id).data;
         if data is .infer_type { return true; }
         if data is .array_type(array) && array.sentinel_kind == .none {
             guard aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(a) else { return false; }
-            if (array.count_kind != .inferred && self.array_length(p, array, null) != a.length) { return false; }
-            return self.matches_type(p, array.element, a.element, record);
+            if (a.sentinel != null) { return false; }
+            if (array.count_kind != .inferred
+                && self.array_length(p, id, array, null, locals.bindings.slice()) != a.length) {
+                return false;
+            }
+            return self.matches_type(p, array.element, a.element, locals);
         }
-        return self.value_type(p, id, record) == t;
+        return self.value_type(p, id, locals.record, scope = locals.bindings.slice()) == t;
     }
 
     Bool requires_test(self, ast.PatternData pattern) {
@@ -2414,6 +2535,9 @@ public struct Frontend: Movable {
             self.reject(id, "empty_array_literal", "empty array requires an element type");
             return null;
         }
+        if hint is .some(t) && aggregate.ArrayType.decode(p.ctx$.ref(), t) != null {
+            return p.pack(body, block$.get(), t, values.slice(), self.location(id));
+        }
         _ t = aggregate.ArrayType(element = item_type, length = items.length).type_of(p.ctx$.mut_ref());
         return p.pack(body, block$.get(), t, values.slice(), self.location(id));
     }
@@ -2609,6 +2733,7 @@ public struct Frontend: Movable {
                 branch.then_body, branch.else_body, hint);
         }
         if data is .binary(binary) { return self.binary_value(p, body, block, locals, id, binary, hint); }
+        if data is .type_implicit_call(call) { return self.type_query(p, body, block$.get(), locals, id, call); }
         if data is .implicit_call(call) { return self.implicit(p, body, block, locals, id, call); }
         guard data is .call(call) else { self.unsupported(id); return null; }
         if (call.type_args.length != 0) { self.unsupported(id); return null; }
@@ -3121,7 +3246,7 @@ public struct Frontend: Movable {
         guard self.unit().get(id).data is .pattern(pattern) else { return self.unsupported(id); }
         _ start = locals.bindings.len();
         if (pattern.borrow_binding || self.requires_test(pattern)) { return self.unsupported(id); }
-        if pattern.type_ref is .some(t) && !self.matches_type(p, t, body.type_of(item), locals.record) {
+        if pattern.type_ref is .some(t) && !self.matches_type(p, t, body.type_of(item), locals) {
             return self.reject(t, "pattern_binding_type_mismatch", "loop binding does not match element type");
         }
         guard pattern.name is .some(name) else { return true; }
@@ -3243,7 +3368,7 @@ public struct Frontend: Movable {
         }
         ir.Type? expected! = null;
         if local.type_ref is .some(t) && !(self.unit().get(t).data is .infer_type) {
-            expected = self.value_type(p, t, locals.record, local.initializer);
+            expected = self.value_type(p, t, locals.record, local.initializer, locals.bindings.slice());
             if (expected == null) { return self.type_error(p, t, locals.record); }
         }
         guard local.initializer is .some(rhs) else {
@@ -3268,6 +3393,17 @@ public struct Frontend: Movable {
         guard self.expression(p, body, block, locals, rhs, expected) is .some(init_value) else { return false; }
         if (expected != null && body.type_of(init_value) != expected) {
             return self.reject(rhs, "initializer_type_mismatch", "initializer does not match binding type");
+        }
+        // 显式求值块共享当前帧。已经生成的整数常量可直接用于后续类型，不重复执行初始化表达式。
+        if local.is_const && body.definition(init_value) is .result(op, _)
+            && p.ctx.prototype(body.name(op)) == p.math.constant {
+            if (self.lookup(locals, local.name, start) != null) {
+                return self.reject(local.name, "duplicate_def", "duplicate binding");
+            }
+            _ bits = arith.IntegerConstant.decode(p.ctx$.ref(), body.attrs(op)[0])$.some().bits;
+            _ c = scalar.Constant(t = body.type_of(init_value), bits = bits);
+            locals.bindings.add(Binding(name = local.name, value = .constant(c)));
+            return true;
         }
         return self.bind(p, body, block$.get(), locals, local.name, init_value, local.mutable_binding, false, start);
     }
@@ -3527,15 +3663,27 @@ public struct Frontend: Movable {
         return true;
     }
 
-    /// 条件导入可以提供字段和签名所需的类型。先发布已知签名供选路函数调用，再补齐依赖新类型的声明。
+    /// 布局可能依赖由函数求出的常量，函数签名也可能引用布局。只要本轮发布了新声明，就重试缺少依赖的项。
     Bool complete_signatures(Self&! self, convert.Pipeline&! p) {
-        if (!self.forward_aliases(p, true)) { return false; }
+        while true {
+            _ revision = self.symbols.revision;
+            if (!self.forward_aliases(p, true)) { return false; }
+            if (!self.resolve_signatures(p, true)) { return false; }
+            if (self.symbols.revision != revision) { continue; }
+            if (self.selections.len() != 0) { return true; }
+            // 不再有新名字可见，最后一轮保留未解析依赖的原始诊断。
+            return self.resolve_signatures(p, false) && self.forward_aliases(p);
+        }
+        return false;
+    }
+
+    Bool resolve_signatures(Self&! self, convert.Pipeline&! p, Bool retry) {
         for Int index in 0..self.enums.len() {
             if (self.enums.get(index).t != null) { continue; }
             self.missing_name = false;
             _ start = self.store.diagnostics.len();
             if (self.enum_layout(p, index) != null) { continue; }
-            if (!self.missing_name || self.selections.len() == 0) { return false; }
+            if (!self.missing_name || !retry) { return false; }
             self.store.diagnostics.truncate(start);
         }
         for Int index in 0..self.records.len() {
@@ -3543,7 +3691,7 @@ public struct Frontend: Movable {
             self.missing_name = false;
             _ start = self.store.diagnostics.len();
             if (self.layout(p, index) != null) { continue; }
-            if (!self.missing_name || self.selections.len() == 0) { return false; }
+            if (!self.missing_name || !retry) { return false; }
             self.store.diagnostics.truncate(start);
         }
         Int count! = 0;
@@ -3553,13 +3701,13 @@ public struct Frontend: Movable {
             self.missing_name = false;
             _ start = self.store.diagnostics.len();
             if (self.signature(p, next)) { continue; }
-            if (!self.missing_name || self.selections.len() == 0) { return false; }
+            if (!self.missing_name || !retry) { return false; }
             self.store.diagnostics.truncate(start);
             self.pending.set(count, next);
             count += 1;
         }
         self.pending.truncate(count);
-        return self.forward_aliases(p);
+        return true;
     }
 
     /// 只传播已解析的公开声明，直到名称表和可见性稳定。文件环无需递归展开。
