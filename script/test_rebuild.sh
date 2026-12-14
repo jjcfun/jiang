@@ -67,6 +67,7 @@ cases="$cases|lifetime/check/(nominal_region_preserves_slice_shape|nominal_witho
 cases="$cases|lifetime/check/(nominal_without_region_structural_reference|projected_product_value_flow)"
 cases="$cases|lifetime/check/(public_region_function_contract|region_field_bindings|region_outlives_flow)"
 cases="$cases|lifetime/check/region_target_declared_once|lifetime/check/reference_shape_scalar_broadcast"
+cases="$cases|lifetime/check/reference_public_region_projection|nominal/check/mutable_reference_field"
 cases="$cases|ownership/check/(borrowed_field_pointee_owner_mutation|mutable_reference_field_call_reborrow)"
 cases="$cases|ownership/check/(nested_receiver_arena_value_borrow|nested_region_receiver_after_borrow)"
 cases="$cases|ownership/check/receiver_region_pointee_method_borrow|ownership/fail/nested_receiver_pointee_mutation"

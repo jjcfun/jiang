@@ -274,7 +274,7 @@ Jiang 语言把安全转换和低层强制转换分开：
 - `a$.mut_ref()`：从可写 place 创建唯一可变引用 `T&!`
 - `a$.ptr()`：阻止 receiver 自动解引用，并返回其指向值的 `T*`，需要 `unsafe`
 - `a$.mut_ptr()`：从可写 place 创建可写 raw pointer `T*!`，需要 `unsafe`
-- `a$.get()`：显式解引用 `T^` / `T&`，返回指向的值
+- `a$.get()` 显式读取 `T^`、`T&`、`T&!`、`T*` 或 `T*!` 指向的单个值
 - `a$.move()`：显式转交当前变量的值，源变量随后失效且不再析构
 - `a$.addr()`：获取值 `a` 的裸指针，需要 `unsafe`
 - `a$.dealloc()`：对 `a` 做释放操作，需要 `unsafe`
@@ -480,6 +480,16 @@ Int& b;
 这种写法不成立；
 需要显式解引用或写入单对象指针/引用时使用 `ptr$.get()` / `ptr$.set(value)`。其中 `ptr$.set(value)`
 要求 `T&!` 或 `T*!` 写能力；`T&` 和 `T*` 只能读取。
+
+`$.get()` 本身不要求 `unsafe`。取得裸指针的操作需要 `unsafe`，例如下面的 `$.ptr()`。
+裸指针不参与借用跟踪，调用者仍须保证读取时地址有效、对齐正确且指向已初始化的值。
+`Void*` 和 `Void*!` 没有可读取的元素类型。
+
+```jiang
+Int x = 42;
+Int* p = unsafe { x$.ptr() };
+Int value = p$.get();
+```
 
 类型推导会保留 pointer/reference 层，并默认得到不可变绑定；写出 expected type 只会让 `T^`
 触发自动解引用，`T&` / `T*` 仍需要显式 `$.get()`：
