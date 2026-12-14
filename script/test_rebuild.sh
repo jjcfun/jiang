@@ -31,6 +31,9 @@ cases="$cases|constant/run/(const_array_names|comptime_block_aggregate)"
 cases="$cases|constant/fail/const_array_(bool|negative|runtime_shadow)"
 cases="$cases|generic/fail/array_count_local_value_not_const_generic"
 cases="$cases|generic/run/recursive_instance_worklist"
+cases="$cases|generic/run/(conditional_owner_method_constraint|generic_aggregate_equality|optional_payload_equality)"
+cases="$cases|generic/run/(equatable_reference_operator|generic_equatable_operator_dispatch)"
+cases="$cases|generic/fail/(conditional_owner_method_constraint_unsatisfied|generic_aggregate_equality_missing_bound)"
 cases="$cases|generic/run/const_generic_enum_value|generic/check/const_where_expected_member"
 cases="$cases|generic/fail/const_where_value_mismatch"
 cases="$cases|generic/run/const_generic_(array_identity|canonical_where|deinit_instance|mixed_arg_order)"
@@ -1158,6 +1161,15 @@ if grep -Fq '@unused' "$work/demand.core"; then exit 1; fi
 grep -Fq 'jiang.sema.layout(' "$work/width.sema"
 "$JIANGC" --dump-core -o "$work/width.core" test/rebuild/run/generic_function_layout.jiang
 if grep -Fq 'jiang.sema.layout(' "$work/width.core"; then exit 1; fi
+
+# 运算符和显式需求调用共用同一符号。整数比较下降为内建操作，记录比较选择声明的方法。
+src=test/rebuild/run/equality_dispatch.jiang
+"$JIANGC" --function same --dump-sema -o "$work/equality.sema" "$src"
+test "$(grep -c 'jiang.sema.call(.*@same::@T::@equal' "$work/equality.sema")" -eq 2
+"$JIANGC" --dump-core -o "$work/equality.core" "$src"
+test "$(grep -c '^core.func.func(.*@same::@instance' "$work/equality.core")" -eq 2
+test "$(grep -c 'core.func.call(.*@Key::@equal' "$work/equality.core")" -eq 2
+if grep -Fq '@same::@T' "$work/equality.core"; then exit 1; fi
 
 # 每个接收者和方法实参组合只生成一个实例。未调用的方法只在源级检查。
 src=test/rebuild/run/generic_method_demand.jiang

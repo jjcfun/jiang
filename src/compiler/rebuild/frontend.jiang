@@ -29,6 +29,7 @@ alias operators = import "./operators.jiang";
 alias integer = import "./integer.jiang";
 alias floating = import "./floating.jiang";
 alias cleanup = import "./cleanup.jiang";
+alias equality = import "./equality.jiang";
 alias flow = import "./control.jiang";
 alias scalar = import "./scalar.jiang";
 alias constants = import "./constants.jiang";
@@ -60,6 +61,7 @@ enum BodyContract { absent, pending, ready }
 
 struct Declaration: Copyable {
     generics.Scope? scope! = null;
+    Int? condition = null;
     Int? record;
     Int owner;
     ast.AstId name;
@@ -199,6 +201,9 @@ public struct Frontend: Movable {
     list.ArrayList<generics.Checked> checked! = list.ArrayList<generics.Checked>();
     list.ArrayList<sema.ConstantTest> constant_tests! = list.ArrayList<sema.ConstantTest>();
     list.ArrayList<generics.Template> templates! = list.ArrayList<generics.Template>();
+    list.ArrayList<generics.Condition> conditions! = list.ArrayList<generics.Condition>();
+    Int? assumed! = null;
+    equality.Methods comparisons! = equality.Methods();
     map.WyHashMap<Int, constraints.Bounds> bounds! = map.WyHashMap<Int, constraints.Bounds>();
     map.WyHashMap<Int, Int> instances! = map.WyHashMap<Int, Int>();
     map.WyHashMap<Int, Bool> used_parameters! = map.WyHashMap<Int, Bool>();
@@ -818,7 +823,7 @@ public struct Frontend: Movable {
             }
             self.records.mut_ref_at(index).next_member = i + 1;
         }
-        return true;
+        return self.check_equal(p, index);
     }
 
     ir.Type? record_layout(Self&! self, convert.Pipeline&! p, Int index) {
@@ -1170,17 +1175,18 @@ public struct Frontend: Movable {
         return true;
     }
 
-    Bool nominal_traits(Self&! self, ast.AstId id, Bool&! copyable, Bool&! movable) {
+    Bool nominal_traits(Self&! self, ast.AstId id, Bool&! copyable, Bool&! movable, Bool&! equatable) {
         _ data = self.unit().get(id).data;
         if data is .type_bound_intersection(pair) {
-            return self.nominal_traits(pair.left, copyable, movable)
-                && self.nominal_traits(pair.right, copyable, movable);
+            return self.nominal_traits(pair.left, copyable, movable, equatable)
+                && self.nominal_traits(pair.right, copyable, movable, equatable);
         }
         guard data is .trait_bound(bound) && bound.args.length == 0 else { return self.unsupported(id); }
         _ name = self.spelling(bound.path);
         if (string.equal(name, "Movable")) {
             if (bound.negative) { movable$.set(false); }
         } else if (!bound.negative && string.equal(name, "Copyable")) { copyable$.set(true); }
+        else if (!bound.negative && string.equal(name, "Equatable")) { equatable$.set(true); }
         else { return self.unsupported(id); }
         return true;
     }
@@ -1308,6 +1314,7 @@ public struct Frontend: Movable {
             if data is .where_not_equal(clause) && !self.constant_predicate(p, source, clause, false) { return false; }
             guard data is .where_type_bound(clause) else { continue; }
             guard p.ctx.lookup(source.symbol, self.spelling(clause.param)) is .some(param) else {
+                if (source.record != null) { continue; }
                 return self.reject(clause.param, "unresolved_type", "expected a type parameter of this declaration");
             }
             if (source.constant(p.ctx$.ref(), param) != null) {
@@ -1537,9 +1544,12 @@ public struct Frontend: Movable {
             if (n.layout_options.packed || n.layout_options.align != 0) { return self.unsupported(id); }
             Bool copyable! = false;
             Bool movable! = true;
+            Bool equatable! = false;
             for Int i in 0..n.traits.length {
                 _ trait_id = self.unit().child_at(n.traits, i);
-                if (!self.nominal_traits(trait_id, copyable$.mut_ref(), movable$.mut_ref())) { return false; }
+                if (!self.nominal_traits(trait_id, copyable$.mut_ref(), movable$.mut_ref(), equatable$.mut_ref())) {
+                    return false;
+                }
             }
             if (!movable && (copyable || (n.nominal_kind == .enum_kind && !n.has_payload_variants))) {
                 return self.reject(n.name, "copyable_requires_movable", "Copyable requires Movable");
@@ -1547,8 +1557,12 @@ public struct Frontend: Movable {
             if (!self.declare_nominal(p, id, n, item.modifiers.public_flag, copyable, movable, regions)) {
                 return false;
             }
-            if (n.nominal_kind == .enum_kind) { return true; }
+            if (n.nominal_kind == .enum_kind) {
+                if (equatable) { return self.unsupported(n.name); }
+                return true;
+            }
             _ index = self.records.len() - 1;
+            self.records.mut_ref_at(index).equatable = equatable;
             // 方法与普通函数一起等待布局完成。重试布局不重复登记方法。
             for Int i in 0..n.members.length {
                 _ child = self.unit().child_at(n.members, i);
@@ -1753,6 +1767,51 @@ public struct Frontend: Movable {
         return self.loan_layout(p, t, writable);
     }
 
+    /// 条件保存在方法声明上。不能改写接收者模板的约束，否则其他方法也会获得额外能力。
+    Bool owner_bound(
+        Self&! self, convert.Pipeline&! p, Int record, ast.AstId name, ast.AstId bound, Int?&! head
+    ) {
+        guard self.records.ref_at(record).scope is .some(scope) else {
+            return self.reject(name, "unresolved_type", "expected a receiver type parameter");
+        }
+        _ source = self.templates.get(scope.index);
+        guard p.ctx.lookup(source.symbol, self.spelling(name)) is .some(symbol)
+            && sema.has_type(p.ctx.arguments(source.declaration())[1..], symbol) else {
+            return self.reject(name, "unresolved_type", "expected a receiver type parameter");
+        }
+        _ d = p.ctx.dialect_of(source.declaration());
+        _ formal = sema.type_parameter(p.ctx$.mut_ref(), d, symbol);
+        _ actual = if scope.binding is .some(binding) { binding.resolve(p.ctx$.ref(), formal) } else { formal };
+        constraints.Bounds needed! = self.parameter_bounds(formal, head$.get())$.some();
+        if (!self.type_bounds(p, bound, needed$.mut_ref())) { return false; }
+        _ next = self.conditions.len();
+        self.conditions.add(generics.Condition(formal = formal, actual = actual,
+            required = needed, previous = head$.get()));
+        head$.set(next);
+        return true;
+    }
+
+    constraints.Bounds? parameter_bounds(self, ir.Type t, Int? assumptions) {
+        Int? cursor! = assumptions;
+        while cursor is .some(i) {
+            _ item = self.conditions.get(i);
+            if (item.formal == t) { return item.required; }
+            cursor = item.previous;
+        }
+        if self.bounds.get(t.index) is .some(bounds) { return bounds$.get(); }
+        return null;
+    }
+
+    Bool available(self, convert.Pipeline& p, Int? condition) {
+        Int? cursor! = condition;
+        while cursor is .some(i) {
+            _ item = self.conditions.get(i);
+            if (!self.satisfies(p, item.actual, item.required)) { return false; }
+            cursor = item.previous;
+        }
+        return true;
+    }
+
     Bool function_signature(
         Self&! self, convert.Pipeline&! p, ast.AstId id, ast.FunctionData f,
         Bool exported, Bool requires_unsafe, Int? record
@@ -1771,10 +1830,19 @@ public struct Frontend: Movable {
             }
         }
         ast.AstId? annotation! = null;
+        Int? condition! = null;
         _ attrs = self.attributes(id);
         for Int i in 0..attrs.length {
             _ node = self.unit().child_at(attrs, i);
             _ attr = self.unit().get(node).data;
+            if attr is .where_type_bound(c) && record is .some(r) {
+                if f.generics != null && self.active is .some(scope)
+                    && p.ctx.lookup(self.templates.get(scope.index).symbol, self.spelling(c.param)) != null {
+                    continue;
+                }
+                if (!self.owner_bound(p, r, c.param, c.bound, condition$.mut_ref())) { return false; }
+                continue;
+            }
             if attr is .where_type_bound(_) || attr is .where_const(_)
                 || attr is .where_equal(_) || attr is .where_not_equal(_) {
                 if (f.generics == null) { return self.unsupported(node); }
@@ -1784,7 +1852,7 @@ public struct Frontend: Movable {
             annotation = node;
         }
         return self.callable(p, f.name, f.params, f.body, result, exported, requires_unsafe || f.effects.has_unsafe,
-            record, false, annotation, if f.generics != null { self.active } else { null });
+            record, false, annotation, if f.generics != null { self.active } else { null }, condition);
     }
 
     /// 若最短的公共实参前缀已经有类型差异，更长的前缀也不可能产生歧义。
@@ -1820,7 +1888,7 @@ public struct Frontend: Movable {
     Bool callable(
         Self&! self, convert.Pipeline&! p, ast.AstId name, ast.AstRange params, ast.AstId? block, ir.Type result,
         Bool exported, Bool requires_unsafe, Int? record, Bool constructor, ast.AstId? annotation = null,
-        generics.Scope? function_scope = null
+        generics.Scope? function_scope = null, Int? condition = null
     ) {
         if (constructor && params.length == 0) {
             return self.reject(name, "init_requires_self", "init requires a self parameter");
@@ -1888,8 +1956,10 @@ public struct Frontend: Movable {
         }
         _ call = p.call(inputs.slice(), result, constructor);
         _ needs_contract = self.needs_contract(p, inputs.slice(), constructor);
-        if (!instance && !(bound_owner && function_scope != null)) { self.worklist.add(index); }
-        self.functions.add(Declaration(scope = function_scope, owner = self.current, name = name,
+        if (!instance && (!bound_owner || function_scope == null && self.available(p, condition))) {
+            self.worklist.add(index);
+        }
+        self.functions.add(Declaration(scope = function_scope, condition = condition, owner = self.current, name = name,
             params = params, block = block,
             record = record, constructor = constructor, required = required, signature = signature, call = call,
             requires_unsafe = requires_unsafe,
@@ -2363,7 +2433,11 @@ public struct Frontend: Movable {
         // 参数覆盖约束还要比较函数最外层局部变量的析构顺序。
         _ ordered = !self.contracts.bounds.empty();
         if (ordered) { locals.enter(body); }
-        if (!self.build(p, f, body, locals) || !self.store.diagnostics.empty()) { return false; }
+        _ outer = self.assumed;
+        self.assumed = f.condition;
+        _ ok = self.build(p, f, body, locals);
+        self.assumed = outer;
+        if (!ok || !self.store.diagnostics.empty()) { return false; }
         if (ordered) { locals.leave(body, null, 0); }
         return self.validate(p, body, output, locals.scopes.slice(), f);
     }
@@ -2670,12 +2744,37 @@ public struct Frontend: Movable {
     names.Target? call_target(
         Self&! self, convert.Pipeline&! p, FunctionScope& locals, ast.AstId callee
     ) {
+        if self.active != null && self.unit().get(callee).data is .name_expr(expr)
+            && self.unit().get(expr.value).data is .path(path) && path.segments.length == 2
+            && string.equal(self.spelling(self.unit().child_at(path.segments, 1)), "equal") {
+            _ name = self.unit().child_at(path.segments, 0);
+            if self.lookup(locals, name) == null && self.equal_requirement(p, callee, name) is .some(target) {
+                return target;
+            }
+        }
         guard self.unit().get(callee).data is .field_expr(field) else { return self.resolve(p, locals, callee); }
         guard self.value_type(p, field.base, locals.record, scope = locals.bindings.slice()) is .some(t) else {
             self.type_error(p, field.base, locals.record);
             return null;
         }
         return self.method(p, t, field.name);
+    }
+
+    /// T.equal 的可见性由形参声明决定。实参碰巧有同名方法不能补足调用方欠缺的约束。
+    names.Target? equal_requirement(Self&! self, convert.Pipeline&! p, ast.AstId id, ast.AstId name) {
+        generics.Scope? current! = self.active;
+        while current is .some(scope) {
+            _ source = self.templates.get(scope.index);
+            current = self.enclosing(scope);
+            guard source.lookup(p.ctx$.mut_ref(), self.graph, self.current, id, name) is .some(t) else { continue; }
+            if (!self.equatable(p, t)) {
+                names.Target invalid = .invalid_member;
+                return invalid;
+            }
+            _ actual = if scope.binding is .some(b) { b.resolve(p.ctx$.ref(), t) } else { t };
+            return names.Target.requirement(actual);
+        }
+        return null;
     }
 
     ir.Type? generic_result(
@@ -2852,7 +2951,9 @@ public struct Frontend: Movable {
 
     /// 不可移动约束沿按值聚合传播。借用指向的类型不影响引用本身能否转移。
     Bool movable(self, convert.Pipeline& p, ir.Type t) {
-        if self.active != null && self.bounds.get(t.index) is .some(bounds) { return bounds.movable != false; }
+        if self.active != null && self.parameter_bounds(t, self.assumed) is .some(bounds) {
+            return bounds.movable != false;
+        }
         if self.record_index(p, t) is .some(i) { return self.records.ref_at(i).movable; }
         if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(a) { return self.movable(p, a.element); }
         if sema.DependentArray.decode(p.ctx$.ref(), t) is .some(a) { return self.movable(p, a.element); }
@@ -2870,7 +2971,9 @@ public struct Frontend: Movable {
     }
 
     Bool copyable(self, convert.Pipeline& p, ir.Type t) {
-        if self.active != null && self.bounds.get(t.index) is .some(bounds) { return bounds.copyable == true; }
+        if self.active != null && self.parameter_bounds(t, self.assumed) is .some(bounds) {
+            return bounds.copyable == true;
+        }
         if (mem.boxed(p.ctx$.ref(), t) != null || mem.Slice.owned(p.ctx$.ref(), t) != null) { return false; }
         if p.loan_access(t) is .some(write) { return !write; }
         if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(a) { return self.copyable(p, a.element); }
@@ -3492,6 +3595,7 @@ public struct Frontend: Movable {
             }
             guard self.call_target(p, locals, call.callee) is .some(target) else { return null; }
             _ name = self.spelling(call.callee);
+            if target is .requirement(_) { return p.flag; }
             if target is .record(index) { return self.records.ref_at(index).t; }
             if target is .record_template(template, _) && call.type_args.length != 0 {
                 guard self.nominal_instance(p, id, template, call.type_args, locals.record, locals.bindings.slice())
@@ -3971,6 +4075,163 @@ public struct Frontend: Movable {
         return flow.join(p, body, block, paths.yes, value, other, fallback, loc);
     }
 
+    ir.Value? equal_call(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.CallData call, ir.Type t
+    ) {
+        if (call.args.length != 2) {
+            self.reject(id, "call_arity_mismatch", "equal requires two arguments");
+            return null;
+        }
+        if (!self.comparable(p, t, true)) {
+            self.reject(id, "generic_constraint_not_satisfied", "expected Equatable");
+            return null;
+        }
+        _ shared = p.loan(t, false);
+        _ first = self.unit().child_at(call.args, 0);
+        _ second = self.unit().child_at(call.args, 1);
+        guard self.equal_argument(p, body, block, locals, first, shared) is .some(a)
+            && self.equal_argument(p, body, block, locals, second, shared) is .some(b) else { return null; }
+        return self.comparisons.compare(p, body, block, a, b, self.location(id));
+    }
+
+    ir.Value? equal_argument(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ir.Type shared
+    ) {
+        guard self.unit().get(id).data is .call_arg(arg) && arg.label == null && !arg.trailing else {
+            self.unsupported(id);
+            return null;
+        }
+        guard self.expression(p, body, block, locals, arg.value, shared) is .some(v) else { return null; }
+        if (body.type_of(v) != shared) {
+            self.reject(arg.value, "call_arg_type_mismatch", "expected a shared reference");
+            return null;
+        }
+        return p.dereference(body, block$.get(), v, self.location(arg.value));
+    }
+
+    Bool compare_places(self, convert.Pipeline& p, ir.Type t) {
+        return p.referent(t) != null || p.optional_element(t) != null || sema.parameter_symbol(p.ctx$.ref(), t) != null
+            || aggregate.product_size(p.ctx$.ref(), t) != null;
+    }
+
+    /// 直接 T == T 可以等到实例化后选择比较方式。聚合内部的形参必须在声明处给出约束。
+    Bool comparable(Self&! self, convert.Pipeline&! p, ir.Type t, Bool direct = false) {
+        if sema.parameter_symbol(p.ctx$.ref(), t) is .some(parent) {
+            if (!direct && !self.equatable(p, t)) { return false; }
+            self.require_rebuild();
+            if (self.comparisons.symbols.has(t.index)) { return true; }
+            _ op = self.symbols.declare(p.ctx$.mut_ref(), self.current, "equal", .requirement(t), false, parent);
+            self.comparisons.symbols.set(t.index, op$.some());
+            return true;
+        }
+        if (direct && self.comparisons.symbols.has(t.index)) { return true; }
+        if p.optional_element(t) is .some(item) { return self.comparable(p, item); }
+        if p.referent(t) is .some(item) { return self.comparable(p, item); }
+        if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(a) { return self.comparable(p, a.element); }
+        if aggregate.product_size(p.ctx$.ref(), t) is .some(n) {
+            for Int i in 0..n {
+                _ field = aggregate.element(p.ctx$.ref(), t, i)$.some();
+                if (!self.comparable(p, field)) { return false; }
+            }
+            return true;
+        }
+        return t == p.flag || p.numeric(t) || aggregate.Tag.decode(p.ctx$.ref(), t) != null || p.pointer(t) != null;
+    }
+
+    /// 左操作数的共享借用须覆盖右操作数求值。纯值物化一次，比较结束后逆序清理临时位置。
+    ir.Value? comparison_operand(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ir.Type hint, ir.Value?&! temporary
+    ) {
+        ir.Type expected! = hint;
+        if p.referent(expected) is .some(t) { expected = t; }
+        while p.optional_element(expected) is .some(t) { expected = t; }
+        guard self.typed_expression(p, body, block, locals, id, expected, .place) is .some(raw) else { return null; }
+        _ t = self.subject_type(p, body, raw);
+        _ loc = self.location(id);
+        if (p.referent(t) != null) {
+            _ ref = self.read(p, body, block$.get(), raw, loc);
+            return p.dereference(body, block$.get(), ref, loc);
+        }
+        if (body.type_of(raw) == t) {
+            _ slot = self.addressable(p, body, block$.get(), raw, loc);
+            if (self.needs_drop(p, t)) { temporary$.set(slot); }
+            return slot;
+        }
+        _ shared = p.loan(t, false);
+        _ loan = p.unary(body, block$.get(), p.borrow, raw, shared, loc);
+        return p.dereference(body, block$.get(), loan, loc);
+    }
+
+    ir.Value? equal_places(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.BinaryData binary, ir.Type hint, Bool negate
+    ) {
+        ir.Value? first! = null;
+        ir.Value? second! = null;
+        _ left = self.comparison_operand(p, body, block, locals, binary.left, hint, first$.mut_ref());
+        guard left is .some(a) else { return null; }
+        _ right = self.comparison_operand(p, body, block, locals, binary.right, hint, second$.mut_ref());
+        guard right is .some(b) else { return null; }
+        _ x = self.subject_type(p, body, a);
+        _ y = self.subject_type(p, body, b);
+        if (x != y && p.optional_element(x) != y && p.optional_element(y) != x) {
+            self.reject(id, "binary_operand_type_mismatch", "binary operands have incompatible types");
+            return null;
+        }
+        _ t = if p.optional_element(y) == x { y } else { x };
+        _ payload = if x == y { t } else { p.optional_element(t)$.some() };
+        _ valid = self.comparable(p, payload, x == y || self.equatable(p, payload));
+        if (!valid) {
+            UInt8[]& error = if p.optional_element(t) != null { "optional_equality_requires_equatable" }
+                else if aggregate.product_size(p.ctx$.ref(), t) != null { "aggregate_equality_requires_equatable" }
+                else { "generic_constraint_not_satisfied" };
+            self.reject(id, error, "comparison requires Equatable");
+            return null;
+        }
+        _ loc = self.location(id);
+        guard self.comparisons.compare(p, body, block, a, b, loc) is .some(equal) else {
+            self.unsupported(id);
+            return null;
+        }
+        if second is .some(slot) && !self.drop_now(p, body, block, slot, loc) { return null; }
+        if first is .some(slot) && !self.drop_now(p, body, block, slot, loc) { return null; }
+        if (!negate) { return equal; }
+        _ zero = p.constant(body, block$.get(), p.flag, 0, loc);
+        return p.comparison(body, block$.get(), .eq, equal, zero, loc);
+    }
+
+    /// 判空只读取标签或地址。已有位置保留所有权，独立临时值仍要清理。
+    ir.Value? compare_null(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.AstId node, Bool negate
+    ) {
+        guard self.expression(p, body, block, locals, node, null, .place) is .some(raw) else { return null; }
+        _ loc = self.location(id);
+        ir.Value value! = raw;
+        if (p.referent(self.subject_type(p, body, raw)) != null) {
+            _ loan = self.read(p, body, block$.get(), raw, loc);
+            value = p.dereference(body, block$.get(), loan, loc);
+        }
+        _ t = self.subject_type(p, body, value);
+        if (p.pointer(t) != null) {
+            _ address = self.read(p, body, block$.get(), value, loc);
+            _ empty = p.null_pointer(body, block$.get(), t, loc);
+            return p.pointer_equal(body, block$.get(), address, empty, negate, loc);
+        }
+        if (p.optional_element(t) == null) {
+            self.reject(id, "binary_operand_type_mismatch", "null comparison requires an optional");
+            return null;
+        }
+        _ present = p.discriminant(body, block$.get(), value, loc);
+        if (body.type_of(value) == t && !self.drop_now(p, body, block, value, loc)) { return null; }
+        if (negate) { return present; }
+        _ zero = p.constant(body, block$.get(), p.flag, 0, loc);
+        return p.comparison(body, block$.get(), .eq, present, zero, loc);
+    }
+
     ir.Value? binary_value(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.BinaryData binary, ir.Type? hint
@@ -3984,41 +4245,26 @@ public struct Frontend: Movable {
         }
         if (binary.op == .coalesce) { return self.coalesce(p, body, block, locals, id, binary); }
         _ comparison = operators.predicate(binary.op);
-        if (comparison == arith.Predicate.eq || comparison == arith.Predicate.ne) {
-            if (self.is_null(binary.left) || self.is_null(binary.right)) {
-                _ node = if self.is_null(binary.left) { binary.right } else { binary.left };
-                guard self.expression(p, body, block, locals, node, null) is .some(value) else { return null; }
-                if (p.pointer(body.type_of(value)) != null) {
-                    _ loc = self.location(id);
-                    _ empty = p.null_pointer(body, block$.get(), body.type_of(value), loc);
-                    return p.pointer_equal(body, block$.get(), value, empty, comparison == arith.Predicate.ne, loc);
-                }
-                if (p.optional_element(body.type_of(value)) == null) {
-                    self.reject(id, "binary_operand_type_mismatch", "null comparison requires an optional");
-                    return null;
-                }
-                _ loc = self.location(id);
-                _ present = p.discriminant(body, block$.get(), value, loc);
-                if (comparison == arith.Predicate.ne) { return present; }
-                _ zero = p.constant(body, block$.get(), flag, 0, loc);
-                return p.comparison(body, block$.get(), .eq, present, zero, loc);
-            }
+        _ equality_test = comparison == arith.Predicate.eq || comparison == arith.Predicate.ne;
+        if (equality_test && (self.is_null(binary.left) || self.is_null(binary.right))) {
+            _ node = if self.is_null(binary.left) { binary.right } else { binary.left };
+            return self.compare_null(p, body, block, locals, id, node, comparison == arith.Predicate.ne);
         }
         _ shift = operators.shift(binary.op);
         ir.Type? expected! = hint;
         if (comparison != null || expected == null) {
             expected = self.known_type(p, body, locals, binary.left);
             if (!shift && expected == null) { expected = self.known_type(p, body, locals, binary.right); }
-            else if (comparison == arith.Predicate.eq || comparison == arith.Predicate.ne) {
-                if self.known_type(p, body, locals, binary.right) is .some(t)
-                    && p.optional_element(t) == expected { expected = t; }
+            else if equality_test && self.known_type(p, body, locals, binary.right) is .some(t)
+                && (p.optional_element(t) == expected || p.referent(t) == expected) { expected = t; }
+        }
+        if (equality_test) {
+            if (expected == null) { expected = self.argument_type(p, body, locals, binary.left); }
+            if expected is .some(t) && self.compare_places(p, t) {
+                return self.equal_places(p, body, block, locals, id, binary, t, comparison == arith.Predicate.ne);
             }
         }
         if expected is .some(t) && mem.boxed(p.ctx$.ref(), t) is .some(inner) {
-            if (self.is_null(binary.left) || self.is_null(binary.right)) {
-                self.reject(id, "binary_operand_type_mismatch", "owning pointer cannot be null");
-                return null;
-            }
             expected = inner;
         }
         // 字符字面量可按已确定的左操作数匹配字节，表达式的结果类型不改变字符运算规则。
@@ -4040,8 +4286,7 @@ public struct Frontend: Movable {
             self.reject(id, "numeric_operand_required", "expected a numeric operand");
             return null;
         }
-        if (comparison == arith.Predicate.eq || comparison == arith.Predicate.ne)
-            && p.pointer(t) is .some(a) && p.pointer(other) is .some(b) && a.element == b.element {
+        if equality_test && p.pointer(t) is .some(a) && p.pointer(other) is .some(b) && a.element == b.element {
             _ negate = comparison == arith.Predicate.ne;
             return p.pointer_equal(body, block$.get(), left, right, negate, self.location(id));
         }
@@ -4051,16 +4296,7 @@ public struct Frontend: Movable {
         }
         _ loc = self.location(id);
         if comparison is .some(test) {
-            if ((test == .eq || test == .ne) && p.optional_element(t) != null) {
-                guard flow.optional_equal(p, body, block, left, right, loc) is .some(equal) else {
-                    self.unsupported(id);
-                    return null;
-                }
-                if (test == .eq) { return equal; }
-                _ zero = p.constant(body, block$.get(), flag, 0, loc);
-                return p.comparison(body, block$.get(), .eq, equal, zero, loc);
-            }
-            if ((test == .eq || test == .ne) && aggregate.Tag.decode(p.ctx$.ref(), t) != null) {
+            if (equality_test && aggregate.Tag.decode(p.ctx$.ref(), t) != null) {
                 return p.compare_tags(body, block$.get(), test, left, right, loc);
             }
             if ((t != flag && !p.numeric(t)) || (t == flag && test != .eq && test != .ne)) {
@@ -5426,6 +5662,11 @@ public struct Frontend: Movable {
                 return null;
             }
         }
+        if target is .invalid_member {
+            self.reject(call.callee, "unresolved_member_for_type", "type does not provide this member");
+            return null;
+        }
+        if target is .requirement(t) { return self.equal_call(p, body, block, locals, id, call, t); }
         if target is .record_template(template, _) {
             if (call.type_args.length == 0) {
                 guard hint is .some(t) && self.record_index(p, t) is .some(index)
@@ -5699,10 +5940,41 @@ public struct Frontend: Movable {
         return sema.Instance.bind_args(p.ctx$.mut_ref(), source.declaration(), items.slice());
     }
 
+    /// 只有显式实现 Equatable 的类型才通过约束。同名普通方法不改变结构比较语义。
+    Bool check_equal(Self&! self, convert.Pipeline&! p, Int index) {
+        if (!self.records.ref_at(index).equatable) { return true; }
+        _ record = self.records.ref_at(index);
+        _ name = record.syntax.name;
+        _ t = record.t$.some();
+        guard p.ctx.lookup(record.symbol, "equal") is .some(symbol) else {
+            return self.reject(name, "missing_trait_method_impl", "Equatable requires equal(Self&, Self&)");
+        }
+        guard self.symbols.target(symbol) is .function(i) else {
+            return self.reject(name, "trait_method_signature_mismatch", "expected an equality function");
+        }
+        _ f = self.functions.get(i);
+        _ sig = p.ctx.signature(f.call);
+        _ shared = p.loan(t, false);
+        if (sig.inputs != 2 || p.ctx.input(sig, 0) != shared || p.ctx.input(sig, 1) != shared
+            || p.ctx.output(sig, 0) != p.flag || f.constructor || f.requires_unsafe || f.condition != null
+            || self.has_receiver(p, f)) {
+            return self.reject(f.name, "trait_method_signature_mismatch", "expected Bool equal(Self&, Self&)");
+        }
+        self.comparisons.symbols.set(t.index, symbol);
+        return true;
+    }
+
+    Bool equatable(self, convert.Pipeline& p, ir.Type t) {
+        if self.parameter_bounds(t, self.assumed) is .some(bounds) { return bounds.equatable == true; }
+        if self.record_index(p, t) is .some(i) { return self.records.ref_at(i).equatable; }
+        return p.numeric(t) || t == p.flag || t == p.character;
+    }
+
     Bool satisfies(self, convert.Pipeline& p, ir.Type t, constraints.Bounds required) {
-        if (required.copyable == null && required.movable == null && required.writable == null) { return true; }
-        if self.bounds.get(t.index) is .some(outer) { return required.accepts(outer$.get()); }
+        if (required.empty()) { return true; }
+        if self.parameter_bounds(t, self.assumed) is .some(outer) { return required.accepts(outer); }
         constraints.Bounds actual! = constraints.Bounds();
+        if (required.equatable != null) { actual.equatable = self.equatable(p, t); }
         if (required.copyable != null) { actual.copyable = self.copyable(p, t); }
         if (required.movable != null) { actual.movable = self.movable(p, t); }
         if (required.writable != null) {
@@ -5776,9 +6048,9 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ir.Location loc, Int index, sema.Instance binding
     ) {
         _ source = self.templates.get(index);
+        if (!self.check_binding(p, source, binding, loc)) { return null; }
         _ key = binding.key(p.ctx$.mut_ref()).index;
         if self.instances.get(key) is .some(found) { return found$.get(); }
-        if (!self.check_binding(p, source, binding, loc)) { return null; }
         if (!self.bind_signature(p, generics.Scope(index = index, binding = binding))) { return null; }
         _ position = self.functions.len() - 1;
         self.instances.set(key, position);
@@ -6100,6 +6372,10 @@ public struct Frontend: Movable {
         ast.AstId id, ast.AstRange actuals, Declaration target, ir.Value? receiver
     ) {
         Declaration f! = target;
+        if (!self.available(p, f.condition)) {
+            self.reject(id, "generic_constraint_not_satisfied", "receiver does not satisfy method constraints");
+            return null;
+        }
         if (target.constructor) {
             guard self.select_init(p.ctx$.ref(), id, actuals, target) is .some(chosen) else { return null; }
             f = chosen;
@@ -7123,6 +7399,11 @@ public struct Frontend: Movable {
     public Bool compile(Self&! self, Output output, std.StringBuilder&! text, UInt8[]&? selected = null) {
         convert.Pipeline p! = convert.Pipeline();
         if (!self.collect(p$.mut_ref()) || !self.check_nominal_parameters(p$.mut_ref())) { return false; }
+        for Int i in 0..self.records.len() {
+            if (self.records.ref_at(i).scope != null || !self.records.ref_at(i).equatable) { continue; }
+            self.current = self.records.ref_at(i).owner;
+            if (!self.check_equal(p$.mut_ref(), i)) { return false; }
+        }
         self.current = 0;
         _ id = self.unit().root$.some();
         if selected is .some(name) {
