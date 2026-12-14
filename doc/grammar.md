@@ -459,7 +459,7 @@ struct_option
             <- "packed"
              / "align" "=" int_lit
 
-trait_list  <- ":" trait_bound ("," trait_bound)*
+trait_list  <- ":" type_bound ("," type_bound)*
 
 struct_body <- "{" struct_member* "}"
 
@@ -533,7 +533,7 @@ variant 必须写在成员之前；存在 method 或嵌套 nominal 成员时，�
 `public trait Hashable: Equatable { ... }`。
 
 ```peg
-trait_decl  <- "trait" name generic_params? (":" path ("," path)*)?
+trait_decl  <- "trait" name generic_params? trait_list?
                (";" / trait_body)
 
 trait_body  <- "{" trait_member* "}"

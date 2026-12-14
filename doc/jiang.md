@@ -2655,6 +2655,11 @@ trait ByteSequence: Sequence {
 }
 ```
 
+在 0.7 重建版中，`trait Fixed: Source<Item = Int> {}` 与在 `trait Fixed: Source {}` 前写
+`@where(Item == Int)` 等价。实现可以省略已经确定的 `Item`，也可以再次指定 `Int`。
+凡是要求 `T: Fixed` 的函数，都可以把 `T` 传给要求 `Source<Item = Int>` 的函数。
+`@where(Item: Hashable)` 只增加对 `Item` 的要求，具体类型仍由实现提供。
+
 Trait 还可以用 `const` 指定关联常量的类型。在 0.7 重建版中，下面两个类型都满足
 `Source<kind = .local>`，其中 `File` 继承默认值，`Buffer` 显式绑定。
 

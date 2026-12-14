@@ -1244,6 +1244,15 @@ test "$(grep -c '^core.func.func(.*@read::@instance' "$work/associated.core")" -
 test "$(grep -c 'core.func.call(.*@read::@instance' "$work/associated.core")" -eq 3
 if grep -q 'jiang[.]sema[.]' "$work/associated.core"; then exit 1; fi
 
+# 子 Trait 对嵌套投影施加的等式可用于抽象调用，实例化后两个调用均指向具体方法。
+src=test/rebuild/run/refine_nested.jiang
+"$JIANGC" --function read --dump-sema -o "$work/refine.sema" "$src"
+grep -q 'jiang.sema.call(.*@read::@T::@projection[.].*::@value[.]bound' "$work/refine.sema"
+"$JIANGC" --dump-core -o "$work/refine.core" "$src"
+grep -q 'core.func.call(.*@B::@child,' "$work/refine.core"
+grep -q 'core.func.call(.*@A::@value,' "$work/refine.core"
+if grep -Eq 'projection[.]|[.]bound[.]|jiang[.]sema[.]' "$work/refine.core"; then exit 1; fi
+
 # 泛型需求先绑定接收者，再把方法实参转交实现。直接调用和泛型转发共享具体实例。
 src=test/rebuild/run/require_dispatch.jiang
 "$JIANGC" --function read --dump-sema -o "$work/require.sema" "$src"
