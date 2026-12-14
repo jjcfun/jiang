@@ -8,35 +8,51 @@ alias convert = import "./convert.jiang";
 alias flow = import "./control.jiang";
 alias list = import "../support/list.jiang";
 
-/// 内层标签只能在所有外层变体都匹配之后读取。
-struct Variant: Copyable {
-    Int? outer;
-    ir.Value slot;
-    UInt64 bits;
+/// 载荷和堆对象都可能在登记之后被替换。把间接路径留在存活分支内求值。
+public enum Projection: Copyable {
+    field(Int index),
+    variant(Int index, UInt64 bits),
+    pointee,
+}
 
-    ir.Block select(
-        self, convert.Pipeline&! p, ir.Body&! body, Variant[]& variants, ir.Block start, ir.Block skip, ir.Location loc
+public enum Action: Copyable {
+    destroy(ir.OperationName call, ir.Attribute signature),
+    release,
+}
+
+struct Path: Copyable {
+    Int? outer;
+    Projection step;
+
+    ir.Value resolve(
+        self, convert.Pipeline&! p, ir.Body&! body, Path[]& paths, ir.Value root,
+        ir.Block&! source, ir.Block skip, ir.Location loc
     ) {
-        ir.Block source! = start;
-        if self.outer is .some(i) { source = variants[i].select(p, body, variants, start, skip, loc); }
-        ir.Type[0] empty = [];
-        _ region = body.parent_region(source);
-        _ next = body.add_block(region, empty[..]);
-        ir.Value[1] test = [p.active(body, source, self.slot, self.bits, loc)];
-        ir.Block[2] targets = [next, skip];
-        body.append(p.ctx$.ref(), source, p.branches.cond_br, test[..], loc, targets[..]);
-        return next;
+        ir.Value slot! = root;
+        if self.outer is .some(i) { slot = paths[i].resolve(p, body, paths, root, source, skip, loc); }
+        switch self.step {
+            .field(index) => { return p.field_address(body, source$.get(), slot, index, loc); },
+            .pointee => { return p.pointee(body, source$.get(), slot, loc, true); },
+            .variant(index, bits) => {
+                ir.Type[0] empty = [];
+                _ region = body.parent_region(source$.get());
+                _ next = body.add_block(region, empty[..]);
+                ir.Value[1] test = [p.active(body, source$.get(), slot, bits, loc)];
+                ir.Block[2] targets = [next, skip];
+                body.append(p.ctx$.ref(), source$.get(), p.branches.cond_br, test[..], loc, targets[..]);
+                source$.set(next);
+                return p.field_address(body, next, slot, index, loc);
+            },
+        }
     }
 }
 
 struct Entry: Copyable {
     Int depth;
-    Int? variant;
+    Int? path;
     ir.Value owner;
-    ir.Value slot;
     ir.Value flag;
-    ir.OperationName drop;
-    ir.Attribute signature;
+    Action action;
 
     /// 不同投影操作可能指向同一存储，按字段序号和根位置比较。
     Bool same(self, convert.Pipeline& p, ir.Body& body, ir.Value left, ir.Value right) {
@@ -56,7 +72,7 @@ struct Entry: Copyable {
     }
 
     Void emit(
-        self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, Variant[]& variants, ir.Location loc
+        self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, Path[]& steps, ir.Location loc
     ) {
         ir.Value[1] test = [self.flag];
         _ read = p.copy_value(body.type_of(self.flag), p.flag);
@@ -64,10 +80,18 @@ struct Entry: Copyable {
         _ live = body.result(load);
         _ paths = flow.Split.create(p, body, block$.get(), live, loc);
         ir.Block source! = paths.yes;
-        if self.variant is .some(i) { source = variants[i].select(p, body, variants, source, paths.no, loc); }
-        ir.Value[1] inputs = [self.slot];
-        ir.Attribute[1] attrs = [self.signature];
-        body.append(p.ctx$.ref(), source, self.drop, inputs[..], loc, attrs[..]);
+        ir.Value slot! = self.owner;
+        if self.path is .some(i) {
+            slot = steps[i].resolve(p, body, steps, slot, source$.mut_ref(), paths.no, loc);
+        }
+        switch self.action {
+            .destroy(call, signature) => {
+                ir.Value[1] inputs = [slot];
+                ir.Attribute[1] attrs = [signature];
+                body.append(p.ctx$.ref(), source, call, inputs[..], loc, attrs[..]);
+            },
+            .release => { p.release(body, source, slot, loc); },
+        }
         p.jump(body, source, paths.no, loc);
         block$.set(paths.no);
     }
@@ -76,36 +100,28 @@ struct Entry: Copyable {
 public struct Plan: Movable {
     list.ArrayList<Entry> entries!;
 
-    list.ArrayList<Variant> variants!;
+    list.ArrayList<Path> paths!;
 
     public init(self) {
         self.entries = list.ArrayList<Entry>();
-        self.variants = list.ArrayList<Variant>();
+        self.paths = list.ArrayList<Path>();
     }
 
-    public Int variant(Self&! self, Int? outer, ir.Value slot, UInt64 bits) {
-        _ index = self.variants.len();
-        self.variants.add(Variant(outer = outer, slot = slot, bits = bits));
+    public Int project(Self&! self, Int? outer, Projection step) {
+        _ index = self.paths.len();
+        self.paths.add(Path(outer = outer, step = step));
         return index;
     }
 
     public Void add(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, Int depth, ir.Value slot,
-        ir.OperationName drop, ir.Attribute signature, Bool initialized, ir.Location loc, Int? variant
+        Action action, Bool initialized, ir.Location loc, Int? path
     ) {
         _ bits = if initialized { UInt64(1) } else { UInt64(0) };
         ir.Value[1] initial = [p.constant(body, block, p.flag, bits, loc)];
         _ alloc = p.allocate(p.flag, false);
         _ op = body.append(p.ctx$.ref(), block, alloc, initial[..], loc);
-        ir.Value owner! = slot;
-        Int? cursor! = variant;
-        while cursor is .some(i) {
-            _ parent = self.variants.get(i);
-            owner = parent.slot;
-            cursor = parent.outer;
-        }
-        self.entries.add(Entry(depth = depth, slot = slot, owner = owner, variant = variant,
-            flag = body.result(op), drop = drop, signature = signature));
+        self.entries.add(Entry(depth = depth, owner = slot, path = path, flag = body.result(op), action = action));
     }
 
     /// 移出或写回整个父值会同时更新所有子路径。写回兄弟字段不会恢复已移出的值。
@@ -134,7 +150,7 @@ public struct Plan: Movable {
             _ item = self.entries.get(i);
             if (item.depth < depth) { break; }
             if target is .some(slot) && !item.covered(p, body, slot) { continue; }
-            item.emit(p, body, block, self.variants.slice(), loc);
+            item.emit(p, body, block, self.paths.slice(), loc);
             emitted = true;
         }
         return emitted;

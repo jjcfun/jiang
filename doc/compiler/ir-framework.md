@@ -85,6 +85,7 @@ done
   `subslice` 生成普通切片，`slice_length` 取逻辑长度，`slice_index` 返回元素位置。各操作依次转为
   `core.mem` 和 `llvm` 的同名操作。宿主 LLVM 使用 `{ ptr, i64 }`，编译期求值保存存储单元、偏移和长度。
   对区间按无符号数检查 `起点 ≤ 终点 ≤ 长度`，下标必须小于长度。遍历使用同一长度，跳过末尾哨兵。
+- [按程序点检查借用](ownership.md)使用 SSA 使用链和控制流计算活跃集合，规则归属 `jiang.ownership`。
 - [借用分析](../../src/compiler/dialect/jiang/ownership/loans.jiang)对普通引用和切片共用一张来源图。
   直接调用按签名查找返回来源，普通函数可推断唯一的借用参数，方法优先关联引用接收者。
   多个来源可用 `@life(return: left & right)` 指定。局部存储不能随借用返回给调用方。
@@ -114,7 +115,12 @@ done
   [枚举和可选值](../../test/rebuild/run/drop_variants.jiang)仅在存活的分支通过 `jiang.ownership.load_tag`
   逐层判断活动成员。`jiang.ownership.drop` 验证原位置所属的记录与析构签名，经 `core.func.call` 降到 `llvm.call`。
   编译期与原生代码共享这些分支。标量裸指针字段保持指针布局，不允许编译期局部地址随聚合进入静态存储。
-  需要析构的静态值、堆所有者、异常及异步退出仍待接入。
+  需要析构的静态值、异常及异步退出仍待接入。
+- [堆所有者](../../test/rebuild/run/heap_transfer.jiang)使用 `!core.mem.box<T>` 表示 `T^`。
+  `jiang.ownership` 的 `heap_alloc`、`pointee` 和 `heap_free` 逐级转到 `core.mem` 和 `llvm`。
+  推导绑定保留所有权，明确需要可复制的元素时读取堆位置。移动转交清理义务，释放前递归析构。
+  清理分支仅在位置存活时读取当前句柄，覆盖和重新初始化后不复用旧指针。
+  编译期分配独立于调用帧。原生分配遇到空指针时终止。动态长度堆数组和递归记录布局待接入。
 - [带标签的默认构造](../../test/rebuild/run/record_order.jiang)按源码顺序求值一次，再按声明顺序组装。
   这与对照编译器按字段顺序求值的行为有差异。写作 `Pair(y = visit(2), x = visit(1))` 时，
   新入口依次调用 `visit(2)`、`visit(1)`。省略的字段按声明顺序在声明模块的名字作用域中求值。

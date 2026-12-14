@@ -145,6 +145,17 @@ cases="$cases|ownership/fail/(explicit_self_move_receiver_use_after|self_move_re
 cases="$cases|ownership/fail/(movable_trait_does_not_imply_copyable|ownership_non_movable_field_transfer)"
 cases="$cases|ownership/fail/(non_movable_explicit_move|non_movable_value_transfer)"
 cases="$cases|type/fail/(forget_requires_movable|forget_requires_unsafe_context|drop_requires_unsafe_context)"
+cases="$cases|import/check/public_named_init_visibility"
+cases="$cases|ownership/check/(forget_owner|optional_owner_explicit_move|ownership_explicit_move)"
+cases="$cases|ownership/fail/(copy_struct_owner_field|forget_use_after_move|owner_pointer_null_compare)"
+cases="$cases|ownership/fail/optional_owner_(call_arg|field_requires_movable|implicit_copy)"
+cases="$cases|ownership/fail/(optional_payload|payload_enum)_value_binding_requires_borrow"
+cases="$cases|ownership/fail/ownership_field_(move_from_deinit|move_from_reference|use_after_move)"
+cases="$cases|ownership/fail/ownership_implicit_(call_arg|local|return)_move"
+cases="$cases|ownership/fail/ownership_(nested_field_move_from_deinit|parent_use_after_field_move|use_after_move)"
+cases="$cases|ownership/run/(box_ref_borrows_pointee|ownership_field_move_reinit)"
+cases="$cases|type/fail/(box_nested_handle|dealloc_receiver_type_mismatch|dealloc_requires_unsafe_context)"
+cases="$cases|type/fail/intrinsic_not_dot_member"
 cases="$cases|ownership/check/drop_(block_scope|deinit_move|deinit_param|return_scope)_cleanup"
 cases="$cases|ownership/check/explicit_drop_trivial"
 cases="$cases|ownership/fail/(copy_type_has_deinit|deinit_requires_movable|deinit_use_after_move|drop_use_after_move)"
@@ -343,6 +354,37 @@ grep -Fq 'llvm.field(' "$work/capture.llvm"
 "$JIANGC" --emit-llvm -o "$work/capture.ll" "$capture"
 grep -Fq 'getelementptr { { i64, i64 }, i64 }' "$work/capture.ll"
 grep -Fq 'store i64 16, ptr' "$work/capture.ll"
+
+# 第三批借用仍要检查。最后一个引用先使用时可写回，调换顺序必须拒绝。
+{
+  echo 'Int main() { Int x! = 0;'
+  for ((i = 0; i < 129; i++)); do
+    echo "Int&! r$i = x\$.mut_ref(); r$i\$.set(42);"
+  done
+} > "$work/loans.part"
+cat "$work/loans.part" > "$work/live.jiang"
+echo 'Int n = r128$.get(); x = 1; return n; }' >> "$work/live.jiang"
+"$JIANGC" --check "$work/live.jiang"
+cat "$work/loans.part" > "$work/conflict.jiang"
+echo 'x = 1; return r128$.get(); }' >> "$work/conflict.jiang"
+if "$JIANGC" --check "$work/conflict.jiang" 2>"$work/conflict.err"; then exit 1; fi
+grep -qx mutable_borrow_conflict "$work/conflict.err"
+
+heap=test/rebuild/run/heap_transfer.jiang
+for stage in lang core llvm; do
+  "$JIANGC" "--dump-$stage" -o "$work/heap.$stage" "$heap"
+done
+for op in heap_alloc pointee heap_free; do
+  grep -Fq "jiang.ownership.$op(" "$work/heap.lang"
+  grep -Fq "core.mem.$op(" "$work/heap.core"
+  grep -Fq "llvm.$op(" "$work/heap.llvm"
+done
+grep -Fq 'jiang.ownership.cleanup_pointee(' "$work/heap.lang"
+grep -Fq 'jiang.ownership.drop(' "$work/heap.lang"
+"$JIANGC" --emit-llvm -o "$work/heap.ll" "$heap"
+grep -Fq 'call ptr @malloc(' "$work/heap.ll"
+grep -Fq 'call void @free(' "$work/heap.ll"
+grep -Fq 'call void @llvm.trap(' "$work/heap.ll"
 
 drops=test/rebuild/run/drop_variants.jiang
 for stage in lang core llvm; do
