@@ -45,6 +45,11 @@ cases="$cases|import/run/alias_star(_conditional(_public)?|_forward_const)?"
 cases="$cases|import/run/alias_star_namespace(_conditional|_legacy|_path|_public)?"
 cases="$cases|import/fail/(alias_star_(namespace_path_private|private)|import_star_private_not_reexported)"
 cases="$cases|literal/run/integer_literals_and_switch"
+cases="$cases|aggregate/fail/(empty_array_literal|array_literal_element_type_mismatch)"
+cases="$cases|aggregate/fail/array_length_inference_(element_type_mismatch|requires_array_initializer)"
+cases="$cases|function/fail/empty_array_call_(length|nested_element)"
+cases="$cases|runtime/run/global_array_variable_index"
+cases="$cases|control_flow/check/for_in_mutable_binding|control_flow/fail/for_in_many_pointer_not_iterable"
 cases="$cases|aggregate/check/tuple_literal|aggregate/fail/single_element_tuple_expr"
 cases="$cases|constant/fail/(global|local)_const_destructure"
 cases="$cases|type/fail/(single_element_tuple_type|void_type_requires_void_keyword)"
@@ -241,6 +246,20 @@ if "$JIANGC" -o "$work/bad-const" test/rebuild/fail/const_assert.jiang 2>"$work/
 grep -qx comptime_assertion_failed "$work/const.err"
 grep -Eq 'const_assert.jiang:5:[0-9]+' "$work/const.err"
 test ! -e "$work/bad-const"
+
+# 数组按元素类型与长度标识。按值数组通过临时位置进行动态投影，越界进入陷阱块。
+array=test/rebuild/run/array_index.jiang
+for stage in lang core llvm; do
+  "$JIANGC" --function pick "--dump-$stage" -o "$work/array.$stage" "$array"
+done
+grep -Fq 'jiang.place.index(' "$work/array.lang"
+grep -Fq 'core.aggregate.array<!core.arith.sindex<64>, 2>' "$work/array.core"
+grep -Fq 'core.mem.index(' "$work/array.core"
+grep -Fq 'llvm.index(' "$work/array.llvm"
+grep -Fq 'llvm.trap(' "$work/array.llvm"
+"$JIANGC" --emit-llvm -o "$work/array.ll" "$array"
+grep -Fq 'icmp ult i64' "$work/array.ll"
+grep -Fq 'getelementptr [2 x i64]' "$work/array.ll"
 
 # 可选值在成功边提取载荷，备用表达式只编入空值路径。空记录仍保留独立存在位。
 optional=test/rebuild/run/optional_coalesce.jiang
@@ -565,6 +584,6 @@ for n in 42 7; do
 done
 if "$JIANGC" -o "$work/invalid" test/rebuild/fail/unsupported.jiang 2>"$work/diagnostic"; then exit 1; fi
 test ! -e "$work/invalid"
-grep -q 'unsupported.jiang:3:21' "$work/diagnostic"
+grep -q 'unsupported.jiang:5:21' "$work/diagnostic"
 grep -qx unsupported_syntax "$work/diagnostic"
 echo "PASS compiler stages, native link, edit and diagnostic ($work)"

@@ -63,6 +63,15 @@ done
   `jiang.lang` 将空元组归入单元类型，单元素括号沿用内部类型。构造元组时按位置传递类型提示。
   整数字面量下标在构图时检查范围，读取时复用记录的提取操作，可写位置沿用
   [字段地址](../../test/rebuild/run/tuple_address.jiang)和确定赋值检查。元素中的引用、裸指针及单元值待接入。
+- [定长数组](../../test/rebuild/run/array_storage.jiang)用 `!core.aggregate.array<元素类型, 长度>` 表示。
+  长度与元素类型共同参与类型驻留。数组由 `pack` 构造，LLVM 使用 `[N x T]`，包括长度为零的情况。
+  `T[_]` 的长度取自初始化字面量，空数组需已知元素类型。解构模式可以从右值补齐长度或元素类型。
+  已知合法的字面量下标沿用静态提取或字段位置。其余下标按源码顺序求值一次，转换为无符号字长与长度比较。
+  越界时编译期报告 `comptime_invalid_projection`，运行时进入陷阱块。合法路径经
+  [动态位置](../../test/rebuild/run/array_index.jiang) `jiang.place.index → core.mem.index → llvm.index`
+  得到元素地址，复合赋值和可变方法调用复用该位置。数组位置的可写性由根存储和沿途字段共同决定。
+  [数组遍历](../../test/rebuild/run/array_loop.jiang)在循环前取得数组位置，复用半开区间的循环头和退出目标。
+  具名长度、哨兵存储、切片和借用元素待接入。
 - [带标签的默认构造](../../test/rebuild/run/record_order.jiang)按源码顺序求值一次，再按声明顺序组装。
   这与对照编译器按字段顺序求值的行为有差异。写作 `Pair(y = visit(2), x = visit(1))` 时，
   新入口依次调用 `visit(2)`、`visit(1)`。省略的字段按声明顺序在声明模块的名字作用域中求值。
@@ -140,7 +149,7 @@ done
   Jiang 方言识别该结构，普通枚举仍用声明符号确定身份。目标类型决定自动装入的层数。
   [可选模式](../../test/rebuild/run/optional_patterns.jiang)在匹配成功后展开一层元组载荷。
 - [空值合并](../../test/rebuild/run/optional_coalesce.jiang)只在空值路径执行备用表达式。
-  [可选链](../../test/rebuild/run/optional_chain.jiang)只在有值路径读取字段、元组元素或调用只读方法。
+  [可选链](../../test/rebuild/run/optional_chain.jiang)只在有值路径读取字段、计算数组下标、提取元组元素或调用只读方法。
   强制解包失败时执行陷阱，编译期报告 `comptime_inactive_payload`。
   可选值目前支持标量和无载荷枚举的逐层相等比较。聚合相等、借用绑定、指针及引用载荷仍待接入。
 - [元组匹配](../../test/rebuild/run/tuple_pattern.jiang)与枚举载荷递归组合。元组本身只检查类型与元素数量，
