@@ -38,6 +38,15 @@ cases="$cases|import/check/alias_import_(comptime|expression|forward|leaf|public
 cases="$cases|import/run/alias_import_selected|import/fail/alias_import_(local_escape|statement_scope)"
 cases="$cases|import/fail/(private_visibility|public_reexport_not_flattened|import_not_found|alias_star_missing)"
 cases="$cases|import/fail/(alias_local_scope|alias_star_local)"
+cases="$cases|import/check/alias_star_(conditional_mid|leaf|mid|namespace_(path|public)_mid)"
+cases="$cases|import/check/import_star_(direct|leaf|mid|private_mid|public_reexport)"
+cases="$cases|import/run/alias_star(_conditional(_public)?|_forward_const)?"
+cases="$cases|import/run/alias_star_namespace(_conditional|_legacy|_path|_public)?"
+cases="$cases|import/fail/(alias_star_(namespace_path_private|private)|import_star_private_not_reexported)"
+cases="$cases|nominal/check/(struct_default_constructor(_field_defaults)?|type_identifier_field)"
+cases="$cases|nominal/fail/struct_default_constructor_(duplicate_field|field_type_mismatch|missing_field)"
+cases="$cases|nominal/fail/struct_default_constructor_(positional_arg|unknown_field)"
+cases="$cases|nominal/fail/recursive_struct_field|ownership/fail/copyable_field_requires_copyable"
 cases="$cases|package/check/(source_dependency_base/base|tail_cross_module_lib/tail_cross_module_lib)"
 cases="$cases|package/run/tail_cross_module_app/main"
 cases="$cases|package/fail/(cross_package_file_app|dependency_cycle_a|directory_module_bare)/main"
@@ -189,6 +198,25 @@ if "$JIANGC" -o "$work/bad-const" test/rebuild/fail/const_assert.jiang 2>"$work/
 grep -qx comptime_assertion_failed "$work/const.err"
 grep -Eq 'const_assert.jiang:5:[0-9]+' "$work/const.err"
 test ! -e "$work/bad-const"
+
+# 记录类型保留声明身份，构造和字段读取经过每层验证，并在 LLVM 文本里按值传递。
+records=test/rebuild/run/record_values.jiang
+for stage in lang core llvm; do
+  "$JIANGC" "--dump-$stage" -o "$work/record.$stage" "$records"
+done
+grep -Fq 'jiang.lang.pack(' "$work/record.lang"
+grep -Fq 'jiang.lang.extract(' "$work/record.lang"
+grep -Fq 'core.aggregate.pack(' "$work/record.core"
+grep -Fq 'core.aggregate.extract(' "$work/record.core"
+grep -Fq '!core.aggregate.record<@Result, !core.aggregate.record<@Pair,' "$work/record.core"
+grep -Fq 'llvm.pack(' "$work/record.llvm"
+grep -Fq 'llvm.extract(' "$work/record.llvm"
+"$JIANGC" --emit-llvm -o "$work/record.ll" "$records"
+grep -Fq ' = insertvalue { i64, i64 }' "$work/record.ll"
+grep -Fq ' = extractvalue { i64, i64 }' "$work/record.ll"
+grep -Fq ' = phi { { i64, i64 }, i1 }' "$work/record.ll"
+"$JIANGC" --emit-llvm -o "$work/record-storage.ll" test/rebuild/run/record_storage.jiang
+grep -Fq 'internal global { { i64, double }, i1, {  } }' "$work/record-storage.ll"
 
 static=test/rebuild/run/static_init.jiang
 for stage in lang core llvm; do

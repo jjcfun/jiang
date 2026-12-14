@@ -24,7 +24,7 @@ done
 ```
 
 `--dump-llvm` 输出方言操作，`--emit-llvm` 输出 LLVM 文本。独立入口目前处理多文件函数、
-标量绑定、字面量、算术、比较、位置实参直接调用和返回。仅做 `--check` 时可检查无入口的库文件。
+标量和记录值、字面量、算术、比较、位置实参直接调用和返回。仅做 `--check` 时可检查无入口的库文件。
 
 - `--dump-signatures` 输出已登记的签名属性，仅在计算条件导入时按需构造函数体。`--function 名称` 可限定签名打印、
   `--check` 或方言打印的范围。仍会解析整个文件、收集全部声明。检查调用时只取被调函数的签名。
@@ -54,6 +54,19 @@ done
   可以引用宿主包的普通文件。外部文件只能通过入口访问目录模块，不能越过中间包直接导入内部源码。
   同时检查规范化的书写路径与符号链接指向的实际路径。配置和入口不能互相替代。
   尚未支持计算配置字段、读取 `package.info`、加载语言提供器及生成任务。
+- [结构体声明](../../src/compiler/rebuild/records.jiang)先登记符号再按值解析字段，拒绝递归布局。
+  条件导入可以提供签名和字段所需的类型。每轮先发布已知签名供条件求值，导入后再补齐其余声明。
+  [公共聚合方言](../../src/compiler/dialect/core/aggregate/aggregate.jiang)以声明符号和有序字段类型
+  标识记录，验证构造实参、字段索引和结果类型。字段名、默认值及可见性由 Jiang 解析。
+- [带标签的默认构造](../../test/rebuild/run/record_order.jiang)按源码顺序求值一次，再按声明顺序组装。
+  这与对照编译器按字段顺序求值的行为有差异。写作 `Pair(y = visit(2), x = visit(1))` 时，
+  新入口依次调用 `visit(2)`、`visit(1)`。省略的字段按声明顺序在声明模块的名字作用域中求值。
+  允许有预期类型时写 `.(...)`。构造和读取由 `jiang.lang.pack/extract` 转为
+  `core.aggregate.pack/extract`，再由 `llvm.pack/extract` 发射 `insertvalue`、`extractvalue`。
+- [嵌套记录](../../test/rebuild/run/record_values.jiang)可按值传参、返回和合流。
+  [局部与全局存储](../../test/rebuild/run/record_storage.jiang)支持整值读写。全局记录需要显式初值。
+  检查 `Copyable` 字段约束及常量、全局和临时值的字段移出限制。局部部分移动、字段赋值、方法、
+  自定义构造器和完整借用检查尚未接入。
 - `Bool`、`Int`、`UInt` 和 8、16、32、64 位整数共用函数与运算的转换规则。字长整数与同宽
   定长整数有各自的类型。字面量按上下文确定类型，已定型的值不做隐式提升。
 - `Float16`、`Float32`（`Float`）、`Float64`（`Double`）使用 `core.arith.f`。
@@ -96,14 +109,15 @@ done
   `core.mem.pointer` 取得位置的地址，`core.mem.view` 改变视图，发射到 LLVM 时两者复用原地址。
   运行期地址可以经机器字与整数互转。见[跨调用写入](../../test/rebuild/run/pointer_view.jiang)和
   [运行期整数地址](../../test/rebuild/run/pointer_number.jiang)。
-- 标量 `const` 和 `comptime` 通过匿名的 `core.func.initializer` 区域求值。
+- 标量和记录的 `const` 与 `comptime` 通过匿名的 `core.func.initializer` 区域求值。
+  记录以不可变字段序列保存在当前编译会话中，跨调用返回时不依赖被调函数的局部存储。
   [求值器](../../src/compiler/rebuild/evaluate.jiang)执行经过类型、控制流和确定赋值验证的公共方言，
   只在实际调用时请求被调函数体。递归调用共享已验证的函数体，各自维护 SSA 值和存储。
   运行时使用已求出的常量，后端只改写函数体副本。见[递归与前向引用](../../test/rebuild/run/const_calls.jiang)。
-- 全文件检查会验证全部常量和顶层 `comptime`。仅查看签名时不触发求值，指定函数时只请求相关依赖。
+- 全文件检查会验证全部常量和顶层 `comptime`。仅查看签名时只求值条件导入所需的依赖。
   运行期变量不能被单独的初始化器捕获。嵌套 `comptime` 共享外层求值中的变量，`return` 只退出当前块。
   每次独立求值当前限制为 10,000 个操作和 128 层函数调用，常量依赖深度上限为 128。
-  支持单个布尔参数的 `assert`。尚未接入聚合常量及编译期反射。
+  支持单个布尔参数的 `assert`。尚未接入编译期反射。
 - 同一求值中的各个调用帧共享存储编号。视图经过 `Void*` 仍保留实际元素类型和原始只读限制，
   只支持同类型或同位宽的数值访问。帧退出时作废本帧存储，后续读取报告 `comptime_invalid_pointer`。
   求值时拒绝将指针与整数互转，禁止将本地指针物化为静态结果。运行期裸指针的有效性由调用方保证。
@@ -226,7 +240,7 @@ Operation  builtin.module
 命名空间只组织名称和导入路径，身份仍由包和完整方言名共同确定，无需额外的命名空间对象。
 IR 框架不依赖任何预置方言。
 
-每个方言均为独立的 `.module`。`core.arith`、`core.cf`、`jiang.lang`、`jiang.place` 和
+每个方言均为独立的 `.module`。`core.arith`、`core.aggregate`、`core.cf`、`jiang.lang`、`jiang.place` 和
 `jiang.ownership` 都依赖 `ir`。`jiang.lang` 还依赖 `core.cf`。
 通过聚合入口可用 `dialect.core.arith` 或 `dialect.jiang.place` 引用相同模块。
 [`jiang.ownership` 的包配置](../../src/compiler/dialect/jiang/ownership/package.jiang) 同时声明
