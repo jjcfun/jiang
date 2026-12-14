@@ -32,6 +32,10 @@ cases="$cases|constant/fail/comptime_block_runtime"
 cases="$cases|constant/fail/global_static_initializer_(assert|call|runtime_read)"
 cases="$cases|literal/fail/(bool|float)_literal_to_int"
 cases="$cases|runtime/run/global_variable_read_write|import/check/global_symbol_(a|b)"
+cases="$cases|import/check/(declarations|import_dep|private_dep|public_reexport(_leaf|_mid)?)"
+cases="$cases|import/check/(alias_import_leaf|local_value_shadows_module_dep)"
+cases="$cases|import/fail/(private_visibility|public_reexport_not_flattened|import_not_found|alias_star_missing)"
+cases="$cases|import/fail/(alias_local_scope|alias_star_local)"
 cases="$cases|comptime/check/comptime_identifier_names"
 cases="$cases|comptime/run/(inactive_branch_assert|local_eval|top_level_local_statement|top_level_scope)"
 cases="$cases|comptime/fail/(inactive_branch_type_error|top_level_assert|top_level_const_hidden)"
@@ -61,6 +65,47 @@ if "$JIANGC" --function missing --dump-signatures "$work/demand.jiang" 2>"$work/
 grep -qx unknown_function "$work/no-function"
 if "$JIANGC" --function caller -o "$work/partial" "$work/demand.jiang" 2>"$work/partial.err"; then exit 1; fi
 test ! -e "$work/partial"
+
+# 从入口文件选择跨模块函数。符号归属、私有访问和编辑后重新校验均跨真实文件验证。
+modules=test/rebuild/run/module_calls.jiang
+"$JIANGC" --dump-signatures -o "$work/modules.sig" "$modules"
+test "$(grep -c '::@value,' "$work/modules.sig")" -eq 2
+"$JIANGC" --function api.left.value --dump-core -o "$work/left.body" "$modules"
+grep -Fq 'core.func.call(' "$work/left.body"
+test "$(grep -c 'core.func.func(' "$work/left.body")" -eq 1
+if "$JIANGC" --function api.left.hidden --check "$modules" 2>"$work/private"; then exit 1; fi
+grep -qx private_access "$work/private"
+mkdir -p "$work/module"
+dep="$work/module/dep.jiang"
+caller="$work/module/main.jiang"
+printf '%s\n' 'alias lib = import "dep.jiang";' 'Int main() { lib.inc(41) }' > "$caller"
+printf '%s\n' 'public Int inc(Int n) { n + 1 }' > "$dep"
+"$JIANGC" --check "$caller"
+cp "$dep" "$work/source.copy"
+ln -s "$dep" "$work/alias.jiang"
+if "$JIANGC" --emit-llvm -o "$work/alias.jiang" "$caller" 2>"$work/overwrite"; then exit 1; fi
+grep -qx 'input and output paths must differ' "$work/overwrite"
+cmp "$dep" "$work/source.copy"
+printf '%s\n' 'public Int inc(Int n, Int m) { n + m }' > "$dep"
+if "$JIANGC" -o "$work/stale" "$caller" 2>"$work/changed"; then exit 1; fi
+grep -qx argument_count_mismatch "$work/changed"
+grep -Fq 'main.jiang:2:' "$work/changed"
+test ! -e "$work/stale"
+printf '%s\n' 'public Int inc(Bool flag) { if flag { 42 } else { 0 } }' > "$dep"
+if "$JIANGC" --check --function main "$caller" 2>"$work/type-change"; then exit 1; fi
+grep -qx call_arg_type_mismatch "$work/type-change"
+grep -Fq 'main.jiang:2:' "$work/type-change"
+printf '%s\n' 'public Int inc(Int n) { missing }' > "$dep"
+"$JIANGC" --check --function main "$caller"
+if "$JIANGC" --check "$caller" 2>"$work/body.err"; then exit 1; fi
+grep -Fq 'dep.jiang:1:' "$work/body.err"
+grep -qx unresolved_value "$work/body.err"
+printf '%s\n' 'public Int inc(Int n) { n + 1' > "$dep"
+"$JIANGC" --dump-ast -o "$work/entry.ast" "$caller"
+if "$JIANGC" --check "$caller" 2>"$work/parse.err"; then exit 1; fi
+grep -Fq 'dep.jiang:' "$work/parse.err"
+cp "$work/source.copy" "$dep"
+"$JIANGC" --check "$caller"
 
 # 求值只在请求时展开函数体。已跳过的调用不应在编译期执行，也不能出现在物化后的主函数中。
 cat > "$work/const-demand.jiang" <<'EOF'
