@@ -910,9 +910,15 @@ public struct Frontend: Movable {
                 return self.reject(g.name, "const_requires_initializer", "const requires an initializer");
             }
             _ expected = self.value_type(p, g.type_ref, initializer = g.initializer);
-            if expected is .some(t) && (p.pointer(t) != null || ownership.loans.width(p.ctx$.ref(), t) != 0
-                || (g.initializer == null && (aggregate.product_size(p.ctx$.ref(), t) != null
-                    || aggregate.discriminant_type(p.ctx$.ref(), t) != null))) { return self.unsupported(g.type_ref); }
+            if expected is .some(t) {
+                _ borrowed = ownership.loans.width(p.ctx$.ref(), t);
+                _ shared = ownership.loan_kind(p.ctx$.ref(), t) == ownership.Kind.shared_borrow;
+                if (p.pointer(t) != null || borrowed != 0 && (!shared || borrowed != 1 || g.mutable_binding)) {
+                    return self.unsupported(g.type_ref);
+                }
+                if (g.initializer == null && (shared || aggregate.product_size(p.ctx$.ref(), t) != null
+                    || aggregate.discriminant_type(p.ctx$.ref(), t) != null)) { return self.unsupported(g.type_ref); }
+            }
             _ inferred = self.unit().get(g.type_ref).data is .infer_type;
             _ literal = if g.initializer is .some(rhs) { self.unit().get(rhs).data is .array_expr(_) }
                 else { false };
@@ -1254,10 +1260,30 @@ public struct Frontend: Movable {
         return self.reject(id, "const_initializer_not_constant", "const initializer requires a compile-time value");
     }
 
+    /// 将求值后保存的静态路径还原为方言操作。运行期地址由目标布局和链接器决定。
+    ir.Value static_reference(
+        self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, scalar.Constant c, ir.Location loc
+    ) {
+        _ end = Int(c.bits);
+        _ g = self.globals.get(Int(self.constant_fields.get(end)));
+        _ count = Int(self.constant_fields.get(end - 1));
+        ir.Value slot! = p.address_of(body, block, g.storage$.some(), loc);
+        for Int i in 0..count {
+            _ n = self.constant_fields.get(end - i - 2);
+            _ t = p.element(body.type_of(slot))$.some();
+            if (aggregate.ArrayType.decode(p.ctx$.ref(), t) != null) {
+                _ offset = p.constant(body, block, p.word, n, loc);
+                slot = p.index_address(body, block, slot, offset, loc);
+            } else { slot = p.field_address(body, block, slot, Int(n), loc); }
+        }
+        return p.unary(body, block, p.borrow, slot, c.t, loc);
+    }
+
     ir.Value materialize(
         self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, scalar.Constant c, ir.Location loc
     ) {
         if (c.t == p.functions.unit_type) { return p.unit(body, block, loc); }
+        if (p.referent(c.t) != null) { return self.static_reference(p, body, block, c, loc); }
         if (aggregate.sum_storage(p.ctx$.ref(), c.t) != null) {
             _ start = Int(c.bits);
             _ bits = self.constant_fields.get(start);
@@ -1318,27 +1344,39 @@ public struct Frontend: Movable {
         if (!self.validate(p, body$.mut_ref(), .core_ir, locals.scopes.slice())) { return null; }
         Int remaining! = 10000;
         UInt64[0] args = [];
-        if (ownership.loans.width(p.ctx$.ref(), locals.result$.some()) != 0) {
+        _ t = locals.result$.some();
+        _ shared = ownership.loan_kind(p.ctx$.ref(), t) == ownership.Kind.shared_borrow;
+        if (!shared && ownership.loans.width(p.ctx$.ref(), t) != 0) {
             self.reject(id, "borrowed_value_escape", "borrow cannot leave compile-time evaluation");
             return null;
         }
-        if (self.contains_pointer(p, locals.result$.some())) {
+        if (self.contains_pointer(p, t)) {
             self.reject(id, "comptime_invalid_pointer", "a local address cannot become a static value");
             return null;
         }
-        if (self.needs_drop(p, locals.result$.some())) {
+        if (self.needs_drop(p, t)) {
             self.unsupported(id);
             return null;
         }
         list.ArrayList<evaluate.Cell> cells! = list.ArrayList<evaluate.Cell>();
-        _ result = self.execute(p, body$.ref(), null, args[..], remaining$.mut_ref(), 0, cells$.mut_ref());
+        _ relocate = shared && global_initializer;
+        _ result = self.execute(p, body$.ref(), null, args[..], remaining$.mut_ref(), 0, cells$.mut_ref(), relocate);
         guard result is .some(bits) else {
             if (global_initializer) {
                 self.reject(id, "global_initializer_not_constant", "global initializer must produce a static value");
             }
             return null;
         }
-        return scalar.Constant(t = locals.result$.some(), bits = bits);
+        if (shared) {
+            // 普通全局可通过静态重定位初始化，发布的 const 值仍不接受地址。
+            guard global_initializer && evaluate.export_reference(p.ctx$.ref(), cells.slice(),
+                self.constant_fields$.mut_ref(), bits) is .some(path) else {
+                self.reject(id, "comptime_value_not_materializable", "reference has no static initializer");
+                return null;
+            }
+            return scalar.Constant(t = t, bits = path);
+        }
+        return scalar.Constant(t = t, bits = bits);
     }
 
     ir.Body function_body(self, convert.Pipeline&! p, Declaration f) {
@@ -1384,9 +1422,20 @@ public struct Frontend: Movable {
         return valid;
     }
 
+    /// 解释器只交回符号。常量在取址时已经完成求值，普通全局只允许形成地址。
+    UInt64? static_address(
+        self, convert.Pipeline& p, mem.Global binding, list.ArrayList<evaluate.Cell>&! cells, Bool relocate
+    ) {
+        guard self.symbols.target(binding.symbol) is .global(index) else { return null; }
+        _ g = self.globals.get(index);
+        if (!g.syntax.is_const && !relocate) { return null; }
+        scalar.Constant? initial = if g.syntax.is_const { g.value } else { null };
+        return evaluate.static_address(cells, index, p.element(binding.address)$.some(), initial);
+    }
+
     UInt64? execute(
         Self&! self, convert.Pipeline&! p, ir.Body& root, Int? index, UInt64[]& args, Int&! remaining,
-        Int depth, list.ArrayList<evaluate.Cell>&! cells
+        Int depth, list.ArrayList<evaluate.Cell>&! cells, Bool relocate
     ) {
         _ start = cells.len();
         evaluate.Frame frame! = if index is .some(i) {
@@ -1404,6 +1453,15 @@ public struct Frontend: Movable {
             _ loc = if index is .some(i) {
                 self.compiled.ref_at(i).location(frame.cursor)
             } else { root.location(frame.cursor) };
+            if event is .address(binding) {
+                guard self.static_address(p, binding, cells, relocate) is .some(address) else {
+                    self.execution_error(loc, .access_error(.runtime));
+                    return null;
+                }
+                if index is .some(i) { frame.resume(self.compiled.ref_at(i), address); }
+                else { frame.resume(root, address); }
+                continue;
+            }
             guard event is .call(callee) else { self.execution_error(loc, event); return null; }
             if (depth >= 128) {
                 self.reject_at(loc, "comptime_recursion_limit", "compile-time recursion limit exceeded");
@@ -1415,7 +1473,7 @@ public struct Frontend: Movable {
             }
             if (!self.prepare(p, fn_index, loc, .core_ir)) { return null; }
             _ target = self.functions.get(fn_index).compiled$.some();
-            _ value = self.execute(p, root, target, frame.arguments.slice(), remaining, depth + 1, cells);
+            _ value = self.execute(p, root, target, frame.arguments.slice(), remaining, depth + 1, cells, relocate);
             guard value is .some(result) else { return null; }
             if index is .some(i) { frame.resume(self.compiled.ref_at(i), result); }
             else { frame.resume(root, result); }
@@ -1426,9 +1484,9 @@ public struct Frontend: Movable {
     Void execution_error(Self&! self, ir.Location loc, evaluate.Event event) {
         if event is .access_error(reason) && reason == .expired {
             self.reject_at(loc, "comptime_invalid_pointer", "address outlived its storage");
-        } else if event is .access_error(_) {
+        } else if event is .access_error(reason) && reason == .readonly {
             self.reject_at(loc, "comptime_readonly_storage", "cannot modify read-only storage");
-        } else if event is .global_access {
+        } else if event is .access_error(_) {
             self.reject_at(loc, "comptime_global_not_supported", "runtime global is unavailable during evaluation");
         } else if event is .quota {
             self.reject_at(loc, "comptime_branch_quota_exceeded", "compile-time operation quota exceeded");
@@ -1691,21 +1749,33 @@ public struct Frontend: Movable {
         return t;
     }
 
+    /// 仅在需要位置时为常量建立只读静态存储。按值使用仍由常量本身构造副本。
+    ir.Value? global_address(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, Int index, ast.AstId id
+    ) {
+        _ g = self.globals.get(index);
+        if g.storage is .some(attr) { return p.address_of(body, block, attr, self.location(id)); }
+        guard self.global_value(p, index, id) is .some(value) else { return null; }
+        if self.globals.get(index).storage is .some(attr) { return p.address_of(body, block, attr, self.location(id)); }
+        _ attr = p.global_binding(g.symbol, value.t, false);
+        self.globals.mut_ref_at(index).storage = attr;
+        return p.address_of(body, block, attr, self.location(id));
+    }
+
     /// 返回值或位置，直到最后一个字段才读取可变存储，避免为单个字段复制整个记录。
     ir.Value? binding_base(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope& locals,
-        ast.AstId id, Bound binding
+        ast.AstId id, Bound binding, Bool address = false
     ) {
         _ loc = self.location(id);
         if binding is .fixed(slot) { return slot; }
         if binding is .local(v) { return v; }
         if binding is .constant(c) { return self.materialize(p, body, block, c, loc); }
         if binding is .global(index) {
-            if self.globals.get(index).storage is .some(attr) {
-                return p.address_of(body, block, attr, loc);
+            if (address || !self.globals.get(index).syntax.is_const) {
+                return self.global_address(p, body, block, index, id);
             }
             guard self.global_value(p, index, id) is .some(c) else { return null; }
-            if self.globals.get(index).storage is .some(attr) { return p.address_of(body, block, attr, loc); }
             return self.materialize(p, body, block, c, loc);
         }
         self.runtime_capture(locals, id);
@@ -3778,7 +3848,7 @@ public struct Frontend: Movable {
         if data is .name_expr(_) || data is .name(_) {
             ast.AstRange rest! = ast.AstRange();
             if self.receiver(p, locals, id, rest$.mut_ref()) is .some(binding) {
-                _ value = self.binding_base(p, body, block$.get(), locals, id, binding);
+                _ value = self.binding_base(p, body, block$.get(), locals, id, binding, projecting);
                 Bool writable! = false;
                 guard value is .some(v) else { return null; }
                 _ copy = !projecting && !(binding is .local(_) || binding is .fixed(_));
@@ -3799,7 +3869,7 @@ public struct Frontend: Movable {
             }
             if target is .hidden { self.reject(id, "private_access", "declaration is private"); return null; }
             if target is .global(index) {
-                _ value = self.binding_base(p, body, block$.get(), locals, id, .global(index));
+                _ value = self.binding_base(p, body, block$.get(), locals, id, .global(index), projecting);
                 guard value is .some(v) else { return null; }
                 if (projecting) { return v; }
                 return self.read(p, body, block$.get(), v, loc);
@@ -4217,10 +4287,8 @@ public struct Frontend: Movable {
         }
         if binding is .global(index) {
             _ g = self.globals.get(index);
-            if (!g.syntax.is_const && g.storage == null && self.global_value(p, index, target) == null) { return null; }
-            guard self.globals.get(index).storage is .some(attr) else { return null; }
             writable$.set(g.syntax.mutable_binding);
-            return p.address_of(body, block, attr, self.location(target));
+            return self.global_address(p, body, block, index, target);
         }
         if binding is .runtime { self.runtime_capture(locals, target); }
         return null;
@@ -5113,10 +5181,7 @@ public struct Frontend: Movable {
             for Int i in 0..self.globals.len() {
                 _ g = self.globals.get(i);
                 self.current = g.owner;
-                guard self.global_value(p$.mut_ref(), i, g.syntax.name) is .some(value) else { return false; }
-                guard self.globals.get(i).storage is .some(attr) else { continue; }
-                _ loc = self.location(g.syntax.name);
-                if (!self.lower_global(p$.mut_ref(), attr, value, loc, output, text)) { return false; }
+                if (self.global_value(p$.mut_ref(), i, g.syntax.name) == null) { return false; }
             }
         }
         for Int i in 0..self.functions.len() {
@@ -5129,6 +5194,16 @@ public struct Frontend: Movable {
             if (!self.lower(p$.mut_ref(), f, output, text)) { return false; }
             if (f.contract == .pending && f.block != null && output != .signatures) {
                 self.functions.mut_ref_at(i).contract = .ready;
+            }
+        }
+        // 函数体可能首次取得常量地址。所有使用点确定后，每个静态符号只发射一次。
+        if (output != .signatures) {
+            for Int i in 0..self.globals.len() {
+                _ g = self.globals.get(i);
+                guard g.storage is .some(attr) else { continue; }
+                self.current = g.owner;
+                _ loc = self.location(g.syntax.name);
+                if (!self.lower_global(p$.mut_ref(), attr, g.value$.some(), loc, output, text)) { return false; }
             }
         }
         if (output == .assembly) {

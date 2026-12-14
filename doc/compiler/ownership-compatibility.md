@@ -108,3 +108,19 @@
 `Int&! child = parent$.ref()` 在这两个版本中也保留[独占句柄类型](../../test/rebuild/run/rebound_handle.jiang)。
 0.6.1 还接受子引用最后使用前通过父引用写入。0.7 按[父引用写入反例](../../test/lang/lifetime/fail/reborrow_parent_write.jiang)
 冻结这段时间的父写权限。直接按值绑定则沿用[独占权限移动](../../test/lang/ownership/fail/mutable_reference_binding_use_after_move.jiang)规则。
+
+## 文件级常量和全局引用
+
+[语言设计](../language-design.md)明确允许常量的引用跨越函数调用，并区分局部副本。
+[原执行用例](../../test/lang/constant/run/global_const_reference.jiang)同时检查编译期与运行期行为。
+0.6.1 的 `jil/eval.jiang` 在首次访问已发布的常量时导入并冻结存储，拒绝普通全局访问。
+`export_result` 无法导出求值过程中的地址。0.7 继续拒绝把引用作为 `const` 的结果发布。
+
+[参数约束原用例](../../test/lang/lifetime/check/parameter_lifetime_constraint.jiang)没有入口函数。
+0.6.1 的 `--check` 接受它。追加一个读取 `selected` 的 `main` 后，同一编译器在第一个全局引用初值处报
+`comptime_global_not_supported`。将目标改为文件级常量后，直接用地址初始化普通全局引用仍可能报
+`comptime_value_not_materializable`。原用例只验证了声明和契约，不能据此断言旧版已实现全局引用的运行时语义。
+
+0.7 在[全局初始化规则](../jiang.md)的基础上扩展普通全局共享引用初值。允许记录静态符号及其投影，
+不读取运行期全局状态，也不保留求值器地址。这样[前向引用](../../test/rebuild/run/static_ref_late_write.jiang)
+能观察后续写入，依赖运行期值的[下标](../../test/rebuild/fail/static_ref_rt_index.jiang)仍会被拒绝。

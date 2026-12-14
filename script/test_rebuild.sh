@@ -17,7 +17,8 @@ cases="$cases|ownership/fail/local_infer_drops_rhs_mutability"
 cases="$cases|control_flow/check/definite_assignment_if_else(_return)?"
 cases="$cases|control_flow/fail/(local_maybe_uninitialized|use_before_initialization)"
 cases="$cases|ownership/fail/(immutable_definite_assignment_reassign|local_infer_requires_initializer)"
-cases="$cases|constant/check/global_const_(literal|control_flow)"
+cases="$cases|constant/check/global_const_(literal|control_flow|custom_init)"
+cases="$cases|constant/run/global_const_(reference|custom_init|block_state)"
 cases="$cases|constant/run/global_const_(literal|control_flow|float|numeric_cast)"
 cases="$cases|constant/run/(numeric_cast_signedness|global_const_pointer_erasure)"
 cases="$cases|constant/fail/global_const_(pointer_erasure_(dead|type)|scalar_view_(dead|width))"
@@ -70,6 +71,7 @@ cases="$cases|lifetime/check/region_target_declared_once|lifetime/check/referenc
 cases="$cases|lifetime/check/reference_public_region_projection|nominal/check/mutable_reference_field"
 cases="$cases|lifetime/check/(cyclic_lifetime_constraints|implicit_receiver_shape_compatible)"
 cases="$cases|lifetime/check/imported_(implicit_lifetime_contract|parameter_lifetime_constraint|region_field_binding)"
+cases="$cases|lifetime/check/parameter_lifetime_constraint"
 cases="$cases|lifetime/check/(multiple_lifetime_annotations|projected_return_life_target)"
 cases="$cases|lifetime/fail/duplicate_(callable_life_target|parameter_lifetime_target)"
 cases="$cases|lifetime/fail/(empty_function_life_position|implicit_receiver_shape_mismatch)"
@@ -868,6 +870,30 @@ for sample in back_bad mixed_read weak; do
   fi
   grep -qx borrowed_value_escape "$work/rebound.err"
 done
+
+# 静态地址经原有位置和借用操作逐层下降。引用初值不能引用 SSA 临时量或依赖启动代码。
+static_ref=test/rebuild/run/static_ref_nested.jiang
+for stage in lang core llvm; do
+  "$JIANGC" "--dump-$stage" -o "$work/static-ref.$stage" "$static_ref"
+done
+grep -Fq 'jiang.place.global() #core.mem.binding<@target,' "$work/static-ref.lang"
+grep -Fq 'jiang.ownership.borrow(' "$work/static-ref.lang"
+grep -Fq 'core.mem.address_of() #core.mem.binding<@rows,' "$work/static-ref.core"
+grep -Fq 'llvm.global() #core.mem.binding<@target,' "$work/static-ref.llvm"
+"$JIANGC" --emit-llvm -o "$work/static-ref.ll" "$static_ref"
+grep -Eq '^@g[0-9]+ = internal constant ptr getelementptr .*ptr getelementptr .*ptr @g[0-9]+,' "$work/static-ref.ll"
+if grep -Eq 'global_ctors|^@g[0-9]+ = .*%v' "$work/static-ref.ll"; then exit 1; fi
+"$JIANGC" --emit-llvm -o "$work/const-value.ll" test/rebuild/run/static_ref_no_storage.jiang
+if grep -Eq '^@g[0-9]+' "$work/const-value.ll"; then exit 1; fi
+"$JIANGC" --emit-llvm -o "$work/const-module.ll" test/rebuild/run/static_ref_module.jiang
+test "$(grep -Ec '^@g[0-9]+ = internal constant i(32|64) 32$' "$work/const-module.ll")" -eq 1
+"$JIANGC" --function view --dump-lang -o "$work/const-view.lang" test/rebuild/run/static_ref_late.jiang
+grep -Fq 'jiang.place.address_of() #core.mem.binding<@answer,' "$work/const-view.lang"
+test "$(grep -c '^jiang.lang.func(' "$work/const-view.lang")" -eq 1
+if "$JIANGC" --emit-llvm -o "$work/no-ref.ll" test/rebuild/fail/static_ref_runtime_read.jiang \
+  2>"$work/static-ref.err"; then exit 1; fi
+grep -qx comptime_global_not_supported "$work/static-ref.err"
+test ! -e "$work/no-ref.ll"
 
 static=test/rebuild/run/static_init.jiang
 for stage in lang core llvm; do
