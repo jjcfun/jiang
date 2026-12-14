@@ -326,12 +326,123 @@ public ir.Value layout_query(
     return body.result(query);
 }
 
+public ir.Type constant_storage(ir.Context& ctx, ir.Type t) {
+    if aggregate.Tag.decode(ctx, t) is .some(tag) { return tag.storage; }
+    return t;
+}
+
+/// 常量实参的类型参与实例身份。尚未特化的值保留声明内的符号，避免用占位数参与求值。
+public struct ConstArg: Copyable {
+    public ir.Attribute value;
+    public ir.Type t;
+
+    public ConstArg parameter(ir.Context&! ctx, ir.Dialect d, ir.Symbol symbol, ir.Type t) {
+        ir.Parameter[2] args = [.type_ref(t), .symbol_ref(symbol)];
+        return ConstArg(t = t, value = ctx.attribute(d, "const_param", args[..]));
+    }
+
+    public ConstArg? literal(ir.Context&! ctx, ir.Dialect d, ir.Type t, UInt64 bits) {
+        guard arith.IntegerType.decode(ctx, constant_storage(ctx, t)) is .some(n)
+            && n.width <= 64 && bits <= n.mask() else { return null; }
+        ir.Parameter[2] args = [.type_ref(t), .bits(bits)];
+        return ConstArg(t = t, value = ctx.attribute(d, "const_arg", args[..]));
+    }
+
+    public ConstArg? decode(ir.Context& ctx, ir.Dialect d, ir.Parameter item) {
+        guard item is .attribute(a) && ctx.dialect_of(a).index == d.index else { return null; }
+        _ args = ctx.arguments(a);
+        guard args.length == 2 && args[0] is .type_ref(t) else { return null; }
+        _ raw = arith.IntegerType.decode(ctx, constant_storage(ctx, t));
+        if args[1] is .bits(bits) {
+            guard raw is .some(n) && n.width <= 64 && bits <= n.mask()
+                && string.equal(ctx.attribute_name(a), "const_arg") else { return null; }
+        } else {
+            if (raw == null && parameter_symbol(ctx, t) == null) { return null; }
+            if (!(args[1] is .symbol_ref(_)) || !string.equal(ctx.attribute_name(a), "const_param")) { return null; }
+        }
+        return ConstArg(t = t, value = a);
+    }
+
+    public UInt64? bits(self, ir.Context& ctx) {
+        if ctx.arguments(self.value)[1] is .bits(b) { return b; }
+        return null;
+    }
+
+    public ir.Symbol? symbol(self, ir.Context& ctx) {
+        if ctx.arguments(self.value)[1] is .symbol_ref(s) { return s; }
+        return null;
+    }
+
+    public ir.Value read(self, ir.Context&! ctx, ir.Body&! body, ir.Block block, ir.Location loc) {
+        _ d = ctx.dialect_of(self.value);
+        ir.Type[0] inputs = [];
+        ir.Type[1] outputs = [constant_storage(ctx, self.t)];
+        ir.OperationName op;
+        if ctx.lookup_operation(d, "const_read") is .some(known) {
+            op = ctx.specialize(known, inputs[..], outputs[..]);
+        } else {
+            RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> check = verify_read;
+            op = ctx.define(d, "const_read", .pure, inputs[..], outputs[..], verifier = check)$.some();
+        }
+        ir.Parameter[1] query = [.attribute(self.value)];
+        ir.Attribute[1] attrs = [ctx.attribute(d, "read", query[..])];
+        ir.Value[0] args = [];
+        _ use = body.append(ctx, block, op, args[..], loc, attrs[..]);
+        return body.result(use);
+    }
+}
+
+Int verify_read(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    _ sig = ctx.signature(op);
+    if (attrs.length != 1 || ctx.dialect_of(attrs[0]).index != sig.dialect.index
+        || !string.equal(ctx.attribute_name(attrs[0]), "read")) { return 1; }
+    _ args = ctx.arguments(attrs[0]);
+    guard args.length == 1 && ConstArg.decode(ctx, sig.dialect, args[0]) is .some(c)
+        && c.symbol(ctx) != null && constant_storage(ctx, c.t) == ctx.output(sig, 0) else { return 2; }
+    return 0;
+}
+
+/// 数组长度未绑定时，布局与投影不能假定任何具体长度。绑定后由宿主检查溢出并创建公共数组类型。
+public struct DependentArray: Copyable {
+    public ir.Type element;
+    public ConstArg count;
+    public ConstArg? sentinel = null;
+
+    public ir.Type type_of(self, ir.Context&! ctx) {
+        ir.Parameter[3] args! = [.type_ref(self.element), .attribute(self.count.value), .bits(0)];
+        if self.sentinel is .some(tail) { args[2] = .attribute(tail.value); }
+        _ size = if self.sentinel == null { 2 } else { 3 };
+        return ctx.intern_type(ctx.dialect_of(self.count.value), "array", args[..size]);
+    }
+
+    public DependentArray? decode(ir.Context& ctx, ir.Type t) {
+        _ d = ctx.dialect_of(t);
+        if (!ctx.is_dialect(d, 0, "jiang.lang") || !string.equal(ctx.type_name(t), "array")) { return null; }
+        _ args = ctx.arguments(t);
+        guard (args.length == 2 || args.length == 3) && args[0] is .type_ref(element)
+            && ConstArg.decode(ctx, d, args[1]) is .some(length) else { return null; }
+        if (args.length == 2) { return DependentArray(element = element, count = length); }
+        guard ConstArg.decode(ctx, d, args[2]) is .some(tail) && tail.t == element else { return null; }
+        return DependentArray(element = element, count = length, sentinel = tail);
+    }
+}
+
 public ir.Attribute declaration(
     ir.Context&! ctx, ir.Dialect d, ir.Symbol function, ir.Symbol[]& type_params
 ) {
     list.ArrayList<ir.Parameter> args! = list.ArrayList<ir.Parameter>();
     args.add(.symbol_ref(function));
     for param in type_params { args.add(.symbol_ref(param)); }
+    return ctx.attribute(d, "declaration", args.slice());
+}
+
+/// 常量形参与类型形参按声明顺序排列，符号只在各自的声明内有效。
+public ir.Attribute mixed_declaration(
+    ir.Context&! ctx, ir.Dialect d, ir.Symbol function, ir.Parameter[]& parameters
+) {
+    list.ArrayList<ir.Parameter> args! = list.ArrayList<ir.Parameter>();
+    args.add(.symbol_ref(function));
+    for item in parameters { args.add(item); }
     return ctx.attribute(d, "declaration", args.slice());
 }
 
@@ -345,12 +456,68 @@ Int verify_func(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
     if (args.length != 2) { return 4; }
     guard args[0] is .attribute(decl) && args[1] is .attribute(actuals) else { return 4; }
     if (ctx.dialect_of(decl).index != d.index || ctx.dialect_of(actuals).index != d.index) { return 4; }
-    if (!string.equal(ctx.attribute_name(actuals), "type_args")) { return 4; }
-    if (ctx.arguments(decl).length != ctx.arguments(actuals).length + 1) { return 4; }
-    for item in ctx.arguments(actuals) {
-        if (!(item is .type_ref(_))) { return 4; }
-    }
+    if (!string.equal(ctx.attribute_name(actuals), "arguments")) { return 4; }
+    if (!matches_arguments(ctx, decl, ctx.arguments(actuals))) { return 4; }
     return check_declaration(ctx, decl);
+}
+
+/// 依赖类型的常量实参先读取同一实例中的类型槽。不能只比较位模式。
+public ir.Type? argument_type(ir.Context& ctx, ir.Attribute decl, ir.Parameter[]& actuals, ir.Type t) {
+    guard parameter_symbol(ctx, t) is .some(symbol) else { return t; }
+    _ formals = ctx.arguments(decl);
+    for Int i in 0..actuals.length {
+        if (i + 1 >= formals.length || formals[i + 1] != ir.Parameter.symbol_ref(symbol)) { continue; }
+        if actuals[i] is .type_ref(actual) { return actual; }
+    }
+    return null;
+}
+
+/// 尚未绑定的外层常量在调用点保留约束，直到具体调用给出两个值。
+public struct ConstantTest: Copyable {
+    public ConstArg left;
+    public ConstArg right;
+    public Bool equal;
+    public Bool integer_literal = false;
+
+    public Bool accepts(self, ir.Context& ctx, Instance binding) {
+        _ a = binding.resolve_constant(ctx, self.left);
+        _ b = binding.resolve_constant(ctx, self.right);
+        if (a.value == b.value) { return self.equal; }
+        guard a.bits(ctx) is .some(value) && b.bits(ctx) is .some(expected) else { return true; }
+        // 未定型整数字面量按实参位宽检查。具名量始终保留原始类型。
+        if self.integer_literal && arith.IntegerType.decode(ctx, a.t) is .some(n) && n.width > 1 {
+            _ fits = if n.signed { expected < n.high_bit() } else { expected <= n.mask() };
+            return (fits && value == expected) == self.equal;
+        }
+        return !self.equal;
+    }
+}
+
+Bool matches_arguments(ir.Context& ctx, ir.Attribute decl, ir.Parameter[]& actuals) {
+    _ formals = ctx.arguments(decl);
+    if (formals.length != actuals.length + 1) { return false; }
+    _ d = ctx.dialect_of(decl);
+    for Int i in 0..actuals.length {
+        if formals[i + 1] is .symbol_ref(_) {
+            if (!(actuals[i] is .type_ref(_))) { return false; }
+            continue;
+        }
+        guard ConstArg.decode(ctx, d, formals[i + 1]) is .some(formal)
+            && ConstArg.decode(ctx, d, actuals[i]) is .some(actual)
+            && argument_type(ctx, decl, actuals, formal.t) == actual.t else { return false; }
+    }
+    return true;
+}
+
+ir.Symbol? formal_symbol(ir.Context& ctx, ir.Dialect d, ir.Parameter item) {
+    if item is .symbol_ref(symbol) { return symbol; }
+    guard ConstArg.decode(ctx, d, item) is .some(c) else { return null; }
+    return c.symbol(ctx);
+}
+
+public Bool has_type(ir.Parameter[]& items, ir.Symbol symbol) {
+    for item in items { if (item == ir.Parameter.symbol_ref(symbol)) { return true; } }
+    return false;
 }
 
 Int check_declaration(ir.Context& ctx, ir.Attribute decl) {
@@ -359,10 +526,12 @@ Int check_declaration(ir.Context& ctx, ir.Attribute decl) {
     if (args.length == 0) { return 1; }
     guard args[0] is .symbol_ref(function) else { return 1; }
     for Int i in 1..args.length {
-        guard args[i] is .symbol_ref(param) else { return 2; }
+        guard formal_symbol(ctx, ctx.dialect_of(decl), args[i]) is .some(param) else { return 2; }
         if (ctx.scope(param) != function) { return 2; }
+        if ConstArg.decode(ctx, ctx.dialect_of(decl), args[i]) is .some(c)
+            && parameter_symbol(ctx, c.t) is .some(owner) && !has_type(args[1..], owner) { return 2; }
         for Int j in 1..i {
-            if (args[j] == args[i]) { return 3; }
+            if (formal_symbol(ctx, ctx.dialect_of(decl), args[j]) == param) { return 3; }
         }
     }
     return 0;
@@ -380,13 +549,25 @@ public struct Instance: Copyable {
     ir.Attribute arguments;
 
     public Instance? bind(ir.Context&! ctx, ir.Attribute decl, ir.Type[]& types) {
-        if (check_declaration(ctx, decl) != 0) { return null; }
-        if (ctx.arguments(decl).length != types.length + 1) { return null; }
-        ir.Dialect d = ctx.dialect_of(decl);
-        list.ArrayList<ir.Parameter> args! = list.ArrayList<ir.Parameter>();
+        list.ArrayList<ir.Parameter> args! = list.ArrayList<ir.Parameter>(types.length);
         for t in types { args.add(.type_ref(t)); }
-        ir.Attribute bound = ctx.attribute(d, "type_args", args.slice());
+        return Instance.bind_args(ctx, decl, args.slice());
+    }
+
+    public Instance? bind_args(ir.Context&! ctx, ir.Attribute decl, ir.Parameter[]& args) {
+        if (check_declaration(ctx, decl) != 0 || !matches_arguments(ctx, decl, args)) { return null; }
+        _ bound = ctx.attribute(ctx.dialect_of(decl), "arguments", args);
         return Instance(declaration = decl, arguments = bound);
+    }
+
+    public ConstArg resolve_constant(self, ir.Context& ctx, ConstArg source) {
+        _ formals = ctx.arguments(self.declaration);
+        for Int i in 1..formals.length {
+            if (formals[i] != ir.Parameter.attribute(source.value)) { continue; }
+            _ item = ctx.arguments(self.arguments)[i - 1];
+            return ConstArg.decode(ctx, ctx.dialect_of(self.declaration), item)$.some();
+        }
+        return source;
     }
 
     /// 声明和有序实参共同决定实例身份。查询和物化共享同一个驻留属性。
@@ -412,7 +593,12 @@ public struct Instance: Copyable {
     public Void replacements(self, ir.Context&! ctx, list.ArrayList<ir.Replacement>&! items) {
         _ d = ctx.dialect_of(self.declaration);
         for Int i in 0..ctx.arguments(self.arguments).length {
-            guard ctx.arguments(self.declaration)[i + 1] is .symbol_ref(param) else { continue; }
+            _ formal = ctx.arguments(self.declaration)[i + 1];
+            if formal is .attribute(a) && ctx.arguments(self.arguments)[i] is .attribute(b) {
+                items.add(.attribute(a, b));
+                continue;
+            }
+            guard formal is .symbol_ref(param) else { continue; }
             guard ctx.arguments(self.arguments)[i] is .type_ref(actual) else { continue; }
             items.add(.type_ref(type_parameter(ctx, d, param), actual));
         }

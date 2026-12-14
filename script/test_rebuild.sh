@@ -31,6 +31,8 @@ cases="$cases|constant/run/(const_array_names|comptime_block_aggregate)"
 cases="$cases|constant/fail/const_array_(bool|negative|runtime_shadow)"
 cases="$cases|generic/fail/array_count_local_value_not_const_generic"
 cases="$cases|generic/run/recursive_instance_worklist"
+cases="$cases|generic/run/const_generic_(array_param_identity|forwarding|value_identity)"
+cases="$cases|generic/run/where_dependent_named_value|generic/fail/where_const_call_pair"
 cases="$cases|generic/check/copyable_bound_copy"
 cases="$cases|generic/fail/(generic_non_movable_bound_transfer|negative_mutable_bound_rejects_mutable|non_trait_where_bound)"
 cases="$cases|ownership/check/(copy_marker_trait|ref_mutable_binding_does_not_change_type)"
@@ -1149,6 +1151,23 @@ if grep -Eq 'jiang.lang.(layout|param)' "$work/recursive.core"; then exit 1; fi
 "$JIANGC" --dump-core -o "$work/nested.core" test/rebuild/run/where_nested_layout.jiang
 test "$(grep -c '^core.func.func(.*@size::@instance' "$work/nested.core")" -eq 4
 if grep -Eq 'jiang.lang.(layout|param)' "$work/nested.core"; then exit 1; fi
+
+# 常量槽在模板中保留声明符号。相同值的编译期调用与运行期调用只发射一份函数。
+src=test/lang/generic/run/const_generic_forwarding.jiang
+"$JIANGC" --function leaf --dump-lang -o "$work/leaf.lang" "$src"
+grep -Fq 'jiang.lang.const_read()' "$work/leaf.lang"
+grep -Fq '@leaf::@N' "$work/leaf.lang"
+"$JIANGC" --dump-core -o "$work/leaf.core" "$src"
+test "$(grep -c '^core.func.func(.*@leaf::@instance' "$work/leaf.core")" -eq 3
+test "$(grep -c '^core.func.func(' "$work/leaf.core")" -eq 10
+if grep -Eq 'jiang.lang.(const_read|const_param)' "$work/leaf.core"; then exit 1; fi
+src=test/lang/generic/run/const_generic_array_param_identity.jiang
+"$JIANGC" --function first --dump-lang -o "$work/array_param.lang" "$src"
+grep -Fq '!jiang.lang.array<' "$work/array_param.lang"
+grep -Fq 'jiang.place.index(' "$work/array_param.lang"
+"$JIANGC" --dump-core -o "$work/array_param.core" "$src"
+grep -Fq '!core.aggregate.array<' "$work/array_param.core"
+if grep -Eq 'jiang.lang.(array|const_param)' "$work/array_param.core"; then exit 1; fi
 
 src=test/rebuild/run/calls.jiang
 for stage in ast lang core llvm; do
