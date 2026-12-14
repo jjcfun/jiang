@@ -2469,10 +2469,12 @@ Foo<Float> y = Foo<Float>(value = 3.14);
 _ z = Foo<Float>(value = 3.14);
 ```
 
-省略全部泛型实参时必须有明确的 expected type；`_` 是独立 inference hole，编译器联合
-attribute、initializer 实参与 generic constraints 求解。没有 expected type、nominal head 不同、
-显式实参冲突或 hole 无法唯一确定时都会报错，不会猜测默认类型。value initializer 与
-`new` owner initializer 使用相同规则。
+构造器省略全部泛型实参时需要明确的期望类型。例如 `Box<Int> b = Box.make(42)` 从左侧取得
+`Box<Int>` 实例，再查找它的具名构造器 `make`。每个 `_` 独立表示一个待推导的类型或常量实参。
+当构造器接收 `T[N]` 时，`Fixed<Int, _> a = Fixed([1, 2])` 保留元素类型 `Int` 并推导出长度 2。
+
+部分标注要求初始化表达式调用同一名义类型的构造器。编译器保留显式实参，核对参数类型和泛型约束。
+缺少上下文、声明不同、约束冲突或无法唯一确定实参时都会报错。按值构造和 `new` 使用相同规则。
 
 泛型参数的顶层 `!` 能力约束当前只有显式 `Mutable` 模式：
 

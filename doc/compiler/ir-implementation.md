@@ -537,6 +537,12 @@ IR 框架提供会话内的方言登记与函数体构造。
 即使值参数和结果完全相同，[不同类型的布局查询](../../test/rebuild/run/where_nested_layout.jiang)
 也能绑定到不同实例。模板中的移动语义由声明约束决定，整数实例保留相同的移动操作。
 
+泛型函数、构造器和扩展共享 `jiang.sema` 的实参推导。部分标注先固定已知槽位，再从签名匹配
+[嵌套类型和常量](../../test/rebuild/run/init_infer_constrained.jiang)。具名参数按标签对应，
+字面量优先使用已有类型。只有完整绑定才能建立实例并检查声明约束。
+[具名构造器](../../test/rebuild/run/init_infer_module.jiang)在目标实例内查找，别名沿用原声明的成员可见性。
+查询阶段只读取类型信息，[实参表达式](../../test/rebuild/run/init_infer_labels.jiang)在调用处按源码顺序求值一次。
+
 内联类型约束和 `@where` 共用 [`jiang.sema` 的约束表示](../../src/compiler/dialect/jiang/sema/constraints.jiang)。
 `Movable` 为默认能力，`Copyable` 蕴含 `Movable`。`Mutable` 查询实参类型的顶层写入权限，
 局部变量是否可以重新赋值不影响结果。已知相反的能力在声明时报告。
@@ -559,7 +565,7 @@ IR 框架提供会话内的方言登记与函数体构造。
 长度或哨兵依赖未绑定常量时，`!jiang.sema.array` 保留元素类型及常量符号。
 [模板下标](../../test/rebuild/run/const_param_array.jiang)用 `jiang.place.index` 记录容器和元素的关系。
 实例化后重新计算长度、哨兵及布局，检查目标地址空间上限，构造 `!core.aggregate.array`，
-再按实际长度生成边界检查、投影和清理。符号长度目前要求 `Int`，调用者显式给出常量实参。
+再按实际长度生成边界检查、投影和清理。符号长度目前要求 `Int`，部分标注可从构造器的数组实参推导长度。
 
 结构体、枚举和函数共享实例键。记录的字段、生命周期位置、方法签名与析构责任按绑定重新解析。
 [字段相同的两个实例](../../test/rebuild/run/nominal_method.jiang)保留不同符号。

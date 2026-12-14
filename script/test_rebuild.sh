@@ -87,6 +87,9 @@ cases="$cases|generic/fail/const_generic_(legacy_param_syntax|missing_value_arg|
 cases="$cases|generic/fail/const_generic_value_arg_(global_not_const|string_literal)"
 cases="$cases|generic/fail/generic_(copy_requires_bound|param_bound_requires_trait|type_arg_arity_mismatch)"
 cases="$cases|generic/fail/(initializer_without_expected_type|negative_mutable_bound_struct)"
+cases="$cases|generic/run/(initializer_expected_type_inference|named_init_expected_type)"
+cases="$cases|generic/fail/initializer_(partial_type_conflict|unresolved_type_hole)"
+cases="$cases|generic/fail/named_init_without_expected_type"
 cases="$cases|generic/fail/(optional_payload_equality_type_mismatch|trailing_comma_trait_list|unbound_generic_member)"
 cases="$cases|generic/run/const_generic_(array_param_identity|forwarding|value_identity)"
 cases="$cases|generic/run/where_dependent_named_value|generic/fail/where_const_call_pair"
@@ -1296,6 +1299,16 @@ if grep -Eq '@unused|jiang.sema.param' "$work/specialized.core"; then exit 1; fi
 test "$(grep -c '^core.func.func(.*::@instance.*::@size' "$work/pattern.core")" -eq 2
 test "$(grep -c 'core.func.call(.*::@instance.*::@size' "$work/pattern.core")" -eq 3
 if grep -Eq '@unused|jiang.sema.(array|param|const_read|const_param)' "$work/pattern.core"; then exit 1; fi
+
+# 部分标注、实例别名和具名构造器共用同一实例。推导不改写实参，也不向公共方言传递空位。
+"$JIANGC" --dump-core -o "$work/init.core" test/rebuild/run/init_infer_module.jiang
+test "$(grep -c '^core.func.func(.*@Slot::@instance.*::@make' "$work/init.core")" -eq 1
+test "$(grep -c 'core.func.call(.*@Slot::@instance.*::@make' "$work/init.core")" -eq 3
+"$JIANGC" --dump-core -o "$work/infer.core" test/rebuild/run/init_infer_eval.jiang
+test "$(grep -c 'core.func.call(.*@Box::@instance.*::@make' "$work/infer.core")" -eq 1
+if grep -Eq 'jiang.sema[.](nominal_pattern|any_type|any_const|param)' "$work/init.core" "$work/infer.core"; then
+    exit 1
+fi
 
 # 两个重载各自实例化。静态切片按内容共享一个实例，约束模式不进入公共 IR。
 "$JIANGC" --dump-core -o "$work/shape.core" test/rebuild/run/where_shape_overload.jiang
