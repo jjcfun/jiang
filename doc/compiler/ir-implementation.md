@@ -42,7 +42,7 @@
 项目自有的方言与 MLIR 上游的操作集可以不同。
 
 例如 `core.mem.buffer_alloc` 的解释语义创建逻辑存储，运行期实现使用目标布局计算字节数并调用分配器。
-`jiang.lang.comptime` 表示独立的强制求值请求，下降到匿名的 `core.func.initializer` 后执行。
+`jiang.sema.comptime` 表示独立的强制求值请求，下降到匿名的 `core.func.initializer` 后执行。
 普通函数不必再生成一套编译期专用指令。
 
 当前[驱动](../../src/compiler/rebuild/frontend.jiang)处理常量依赖、按需加载被调函数、静态地址与诊断。
@@ -59,7 +59,7 @@ SSA 值表和续接位置，一次求值共享逻辑地址空间、字段池和�
 经验证后由 JIL 解释器执行。依赖形参的表达式推迟到实例就绪。具名常量可以供后续类型检查查询，
 实例内的求值结果可以重新物化到调用点。
 
-重建入口在需要值的位置构造独立的 `jiang.lang.comptime` 区域，用普通表达式规则生成内部操作。
+重建入口在需要值的位置构造独立的 `jiang.sema.comptime` 区域，用普通表达式规则生成内部操作。
 通过类型、初始化和借用检查后，区域与内部操作一起下降。转换前后都检查入口无参数、正常出口
 的返回值类型一致，陷阱出口无需返回值。求值 Pass 按实际控制流请求被调函数体。
 显式块嵌入已经执行的求值区域时，
@@ -67,7 +67,7 @@ SSA 值表和续接位置，一次求值共享逻辑地址空间、字段池和�
 字面量实参直接按目标类型解码，具名常量读取已求出的值，未绑定的泛型常量保留符号。
 例如[局部常量与显式块](../../test/rebuild/run/const_param_evaluate.jiang)在实例确定后才执行。
 
-使用[调用示例](../../test/rebuild/run/comptime_pass_call.jiang)检查各阶段。普通的 `--dump-lang`
+使用[调用示例](../../test/rebuild/run/comptime_pass_call.jiang)检查各阶段。普通的 `--dump-sema`
 在使用点看到已经物化的常量。新增的 `--dump-comptime` 单独输出求值期间实际下降的区域和函数体，
 每份先输出源 IR，再输出公共 IR。已缓存的函数体不会因重复调用再次打印。
 求值失败时不写出部分产物。打印的是转换记录，循环不逐次展开。
@@ -81,16 +81,16 @@ src=test/rebuild/run/comptime_pass_call.jiang
 
 | 位置 | 源 IR | 公共 IR |
 | --- | --- | --- |
-| 求值请求 | `jiang.lang.comptime` | `core.func.initializer` |
+| 求值请求 | `jiang.sema.comptime` | `core.func.initializer` |
 | 已定型的 20 和 22 | `core.arith.constant` | 沿用相同常量 |
-| 对 add 的调用 | `jiang.lang.call` | `core.func.call` |
-| add 中的加法 | `jiang.lang.add` | `core.arith.addi` |
-| 正常返回 | `jiang.lang.return` | `core.func.return` |
+| 对 add 的调用 | `jiang.sema.call` | `core.func.call` |
+| add 中的加法 | `jiang.sema.add` | `core.arith.addi` |
+| 正常返回 | `jiang.sema.return` | `core.func.return` |
 
 求值后 main 只需返回常量 42。当前请求使用独立的 IR Body，通过返回值将计算结果写回调用方。
 后续继续迁移以下职责。
 
-- `jiang.lang` 在声明和显式块上记录必须求值的位置、预期类型和可捕获的绑定。模板保留待求值区域。
+- `jiang.sema` 在声明和显式块上记录必须求值的位置、预期类型和可捕获的绑定。模板保留待求值区域。
   普通表达式可以由优化器折叠。强制求值失败必须在源位置诊断。
 - 查询层按声明或表达式、泛型实例、编译期环境和目标布局区分请求，跟踪依赖和循环。
   缺少实例绑定时等待实际请求，已有诊断的失败不再重复执行。缓存只保存可跨求值复用的内容。
@@ -114,7 +114,7 @@ for stage in ast lang core llvm; do
 done
 "$c" --emit-llvm test/rebuild/run/scalars.jiang
 "$c" --function api.left.value --dump-core test/rebuild/run/module_calls.jiang
-"$c" --function Box.update --dump-lang test/rebuild/run/method_update.jiang
+"$c" --function Box.update --dump-sema test/rebuild/run/method_update.jiang
 "$c" --function bridge.read --dump-core test/rebuild/run/package_versions
 ```
 
@@ -131,7 +131,7 @@ done
   通配路径重复引用同一声明时去重，同名不同声明报错。见[模块调用](../../test/rebuild/run/module_calls.jiang)
   和[文件环](../../test/rebuild/run/module_cycle.jiang)。
 - [条件导入](../../test/rebuild/run/module_conditional.jiang)复用常量求值的控制流、局部存储和函数调用。
-  `jiang.lang.module_candidate` 产生 `!jiang.lang.namespace`，记录当前文件里的候选表达式。
+  `jiang.sema.module_candidate` 产生 `!jiang.sema.namespace`，记录当前文件里的候选表达式。
   两侧分支均须通过类型检查。编译期求值器返回选中的候选后，加载器才解析对应路径或展开已有模块。
   该操作没有 LLVM 转换规则。新增模块可以继续选择依赖，具名和通配转导出沿用相同的可见性检查。
   [前向依赖](../../test/rebuild/run/module_conditional_forward.jiang)在其他选择完成后重试，
@@ -154,7 +154,7 @@ done
   [公共聚合方言](../../src/compiler/dialect/core/aggregate/aggregate.jiang)以声明符号和有序字段类型
   标识记录，验证构造实参、字段索引和结果类型。字段名、默认值及可见性由 Jiang 解析。
 - [元组](../../test/rebuild/run/tuple_storage.jiang)按元素类型和顺序得到 `!core.aggregate.tuple<元素类型...>`。
-  `jiang.lang` 将空元组归入单元类型，单元素括号沿用内部类型。构造元组时按位置传递类型提示。
+  `jiang.sema` 将空元组归入单元类型，单元素括号沿用内部类型。构造元组时按位置传递类型提示。
   整数字面量下标在构图时检查范围，读取时复用记录的提取操作，可写位置沿用
   [字段地址](../../test/rebuild/run/tuple_address.jiang)和确定赋值检查。元素中的引用、裸指针及单元值待接入。
 - [定长数组](../../test/rebuild/run/array_storage.jiang)用 `!core.aggregate.array<元素类型, 长度>` 表示。
@@ -166,7 +166,7 @@ done
   得到元素地址，复合赋值和可变方法调用复用该位置。数组位置的可写性由根存储和沿途字段共同决定。
   [数组遍历](../../test/rebuild/run/array_loop.jiang)在循环前取得数组位置，复用半开区间的循环头和退出目标。
 - [具名长度](../../test/rebuild/run/extent_names.jiang)按词法作用域解析。局部运行期绑定也遮蔽同名全局常量。
-  布局需要的常量复用公共方言求值器，由 `jiang.lang` 检查整数范围。函数签名与布局可能相互依赖，
+  布局需要的常量复用公共方言求值器，由 `jiang.sema` 检查整数范围。函数签名与布局可能相互依赖，
   每轮发布可用的声明，再重试缺失名字的项。签名查询只执行布局依赖的函数体和常量。
   `$.size()`、`$.align()` 和 `$.max_align()` 使用当前宿主目标布局。
 - [整数和布尔哨兵](../../test/rebuild/run/extent_sentinel.jiang)作为第三个类型参数参与数组身份。
@@ -255,17 +255,17 @@ done
 - [带标签的默认构造](../../test/rebuild/run/record_order.jiang)按源码顺序求值一次，再按声明顺序组装。
   这与对照编译器按字段顺序求值的行为有差异。写作 `Pair(y = visit(2), x = visit(1))` 时，
   新入口依次调用 `visit(2)`、`visit(1)`。省略的字段按声明顺序在声明模块的名字作用域中求值。
-  允许有预期类型时写 `.(...)`。构造和读取由 `jiang.lang.pack/extract` 转为
+  允许有预期类型时写 `.(...)`。构造和读取由 `jiang.sema.pack/extract` 转为
   `core.aggregate.pack/extract`，再由 `llvm.pack/extract` 发射 `insertvalue`、`extractvalue`。
 - [嵌套记录](../../test/rebuild/run/record_values.jiang)可按值传参、返回和合流。
   [局部与全局存储](../../test/rebuild/run/record_storage.jiang)支持整值读写。全局记录需要显式初值。
   检查 `Copyable` 字段约束及常量、全局和临时值的字段移出限制。可失败构造器和完整借用检查尚未接入。
 - [无载荷枚举](../../test/rebuild/run/enum_storage.jiang)使用 `!core.aggregate.tag<声明符号, 整数类型>`。
-  `jiang.lang.tag/discriminant` 经 `core.aggregate` 降到 `llvm`。各层验证底层整数的宽度与符号性，
+  `jiang.sema.tag/discriminant` 经 `core.aggregate` 降到 `llvm`。各层验证底层整数的宽度与符号性，
   发射时只使用该整数。默认底层类型为 `Int32`，支持显式整数类型、成员简写、相等比较和 `is .case`。
   [模块别名](../../test/rebuild/run/enum_modules.jiang)保留原枚举的身份，判别值在声明模块中求值。
 - 查询成员时从最近的显式值或已缓存值开始，按声明顺序填充连续隐式值。显式表达式复用编译期求值器，
-  `jiang.lang` 按原值的符号和位宽检查[目标范围](../../test/rebuild/run/enum_limits.jiang)及递增溢出。
+  `jiang.sema` 按原值的符号和位宽检查[目标范围](../../test/rebuild/run/enum_limits.jiang)及递增溢出。
   全量检查按声明顺序检查重复值。签名查询和单函数检查不强制求值未依赖的成员。
   枚举全局变量要求显式初值。枚举方法和由整数构造可选值仍待接入。
 - [带载荷的枚举](../../test/rebuild/run/payload_storage.jiang)使用 `!core.aggregate.sum<标签类型, 成员记录...>`。
@@ -276,7 +276,7 @@ done
   [嵌套静态初值](../../test/rebuild/run/payload_nested.jiang)按当前小端宿主的字段偏移写入。
   该布局用于当前支持的标量、结构体和枚举，跨目标布局和外部 ABI 仍待验证。
 - [显式构造器](../../test/rebuild/run/constructor_flow.jiang)复用函数签名和按需构图。调用者分配目标位置，
-  `jiang.lang.init` 验证第一个参数是所属记录的位置且结果为单元，构造完成后由 `jiang.ownership.move`
+  `jiang.sema.init` 验证第一个参数是所属记录的位置且结果为单元，构造完成后由 `jiang.ownership.move`
   移出结果。公共方言和 LLVM 分别使用普通调用及指针参数。支持无名和具名构造器，暂不支持堆构造。
 - [构造器入口](../../test/rebuild/run/constructor_nested.jiang)先写入字段默认值。确定赋值分析按声明索引
   合并同一字段的不同投影。读取、取址和嵌套写入要先初始化对应字段。使用完整的 `self` 或正常返回时，
@@ -318,7 +318,7 @@ done
   保留具有副作用的调用。`Void main()` 执行后宿主入口返回 0。
 - 带值的 `if/else`、`&&` 和 `||` 使用 `core.cf` 分支，操作数按源码顺序求值。
   短路时只进入所选分支。嵌套分支从实际出口传值，LLVM 发射器按前驱将块参数写成 `phi`。
-- [模式匹配](../../src/compiler/dialect/jiang/lang/control.jiang)复用 `core.cf` 分支。被匹配值只求一次，
+- [模式匹配](../../src/compiler/dialect/jiang/sema/control.jiang)复用 `core.cf` 分支。被匹配值只求一次，
   枚举判别值只提取一次。多个备选模式共享[分支入口](../../test/rebuild/run/switch_enum.jiang)。
   `switch` 与 `is` 支持枚举、布尔、整数及浮点字面量。穷尽检查按枚举成员身份去重。
   [提前退出](../../test/rebuild/run/switch_exit.jiang)的路径不向结果块传值。
@@ -419,14 +419,14 @@ done
 ### 方言命名空间
 
 操作名的最后一段是操作，其余部分是方言的完整名称。例如 `core.arith.addi` 属于
-`core.arith`。类型和属性沿用同一限定名，例如 `!jiang.place.ref<T>` 和 `#jiang.lang.life`。
+`core.arith`。类型和属性沿用同一限定名，例如 `!jiang.place.ref<T>` 和 `#jiang.sema.life`。
 `builtin` 用于框架基础构造，`core.*` 用于语言无关的公共方言，`jiang.*` 用于 Jiang 语义。
 命名空间只组织名称和导入路径，身份仍由包和完整方言名共同确定，无需额外的命名空间对象。
 IR 框架不依赖任何预置方言。
 
-每个方言均为独立的 `.module`。`core.arith`、`core.aggregate`、`core.cf`、`jiang.lang`、`jiang.place` 和
-`jiang.ownership` 都依赖 `ir`。`jiang.lang` 通过 `core.cf`、`core.func`、`core.aggregate` 和 `jiang.place`
-验证控制流和构造调用。`core.aggregate` 与 `jiang.lang` 均依赖 `core.arith` 提供的整数类型。
+每个方言均为独立的 `.module`。`core.arith`、`core.aggregate`、`core.cf`、`jiang.sema`、`jiang.place` 和
+`jiang.ownership` 都依赖 `ir`。`jiang.sema` 通过 `core.cf`、`core.func`、`core.aggregate` 和 `jiang.place`
+验证控制流和构造调用。`core.aggregate` 与 `jiang.sema` 均依赖 `core.arith` 提供的整数类型。
 `jiang.place`、`jiang.ownership` 和 `core.mem` 依赖 `core.aggregate`。
 通过聚合入口可用 `dialect.core.arith` 或 `dialect.jiang.place` 引用相同模块。
 [`jiang.ownership` 的包配置](../../src/compiler/dialect/jiang/ownership/package.jiang) 同时声明
@@ -464,7 +464,7 @@ IR 框架提供会话内的方言登记与函数体构造。
 知道引用可能来自哪个参数，函数体检查还需要证明每条返回路径都满足该约定。
 
 - **接口契约**由语言方言解释。Jiang 的 `@region`、`@life` 和签名默认规则描述参数、字段与
-  返回值的来源关系。宿主按声明准备契约，`jiang.lang` 方言用结构化属性表示查询结果。
+  返回值的来源关系。宿主按声明准备契约，`jiang.sema` 方言用结构化属性表示查询结果。
   其他语言可用自己的语法提供等价事实。
 - **借用来源与权限**由 `jiang.place` 和 `jiang.ownership` 表达。`jiang.ownership.borrow` 接收一个位置，
   返回 `!jiang.ownership.shared<T>` 或 `!jiang.ownership.exclusive<T>`。输入可沿投影追溯到根存储。
@@ -523,21 +523,21 @@ IR 框架提供会话内的方言登记与函数体构造。
 具体调用第一次到达某个实例时才把函数体加入队列，[互递归](../../test/rebuild/run/generic_function_recursive.jiang)
 只引用已有签名。当前限制为连续 64 层新实例，用于终止实参类型不断增长的递归。
 
-`--function left --dump-lang` 可查看形参仍为 `!jiang.lang.param` 的声明体。
-依赖形参的[布局查询](../../test/rebuild/run/generic_function_layout.jiang)保留为 `jiang.lang.layout`。
+`--function left --dump-sema` 可查看形参仍为 `!jiang.sema.param` 的声明体。
+依赖形参的[布局查询](../../test/rebuild/run/generic_function_layout.jiang)保留为 `jiang.sema.layout`。
 声明体在 Jiang 层验证后缓存。读取实例时用绑定替换每个调用的有序实参，重新查询被调声明。
 即使值参数和结果完全相同，[不同类型的布局查询](../../test/rebuild/run/where_nested_layout.jiang)
 也能绑定到不同实例。模板中的移动语义由声明约束决定，整数实例保留相同的移动操作。
 
-内联类型约束和 `@where` 共用 [`jiang.lang` 的内建约束](../../src/compiler/dialect/jiang/lang/constraints.jiang)。
+内联类型约束和 `@where` 共用 [`jiang.sema` 的内建约束](../../src/compiler/dialect/jiang/sema/constraints.jiang)。
 `Movable` 为默认能力，`Copyable` 蕴含 `Movable`。`Mutable` 查询实参类型的顶层写入权限，
 局部变量是否可以重新赋值不影响结果。已知相反的能力在声明时报告。
 无约束形参转发给 `!Copyable` 时保留检查义务，绑定为[拥有者](../../test/rebuild/run/where_negative_owner.jiang)
 可通过，绑定为[整数](../../test/rebuild/fail/where_negative_int.jiang)拒绝。
 
-`N: const Int` 与 `@where(N: const Int)` 共用 `#jiang.lang.const_param`。常量只进入值名字空间。
+`N: const Int` 与 `@where(N: const Int)` 共用 `#jiang.sema.const_param`。常量只进入值名字空间。
 形参类型还可以来自[同一声明的类型槽](../../test/rebuild/run/const_param_order.jiang)。
-先绑定类型，再按相应类型检查字面量或解析具名常量。模板内的 `jiang.lang.const_read` 保留形参符号，
+先绑定类型，再按相应类型检查字面量或解析具名常量。模板内的 `jiang.sema.const_read` 保留形参符号，
 在[嵌套转发](../../test/lang/generic/run/const_generic_forwarding.jiang)的每个调用点同时代入全部实参。
 具体实例把读取操作改写为 `core.arith.constant`，字符和无载荷枚举保留标签类型。
 枚举常量在模块和别名解析后绑定，判别值使用声明的整数位宽。
@@ -548,7 +548,7 @@ IR 框架提供会话内的方言登记与函数体构造。
 [具名量](../../test/rebuild/fail/const_param_equal.jiang)保留原始类型，
 [整数字面量](../../test/rebuild/fail/const_param_truncate.jiang)须能由实际类型表示。
 
-长度或哨兵依赖未绑定常量时，`!jiang.lang.array` 保留元素类型及常量符号。
+长度或哨兵依赖未绑定常量时，`!jiang.sema.array` 保留元素类型及常量符号。
 [模板下标](../../test/rebuild/run/const_param_array.jiang)用 `jiang.place.index` 记录容器和元素的关系。
 实例化后重新计算长度、哨兵及布局，检查目标地址空间上限，构造 `!core.aggregate.array`，
 再按实际长度生成边界检查、投影和清理。符号长度目前要求 `Int`，调用者显式给出常量实参。
@@ -568,7 +568,7 @@ IR 框架提供会话内的方言登记与函数体构造。
 判别式可以读取[常量形参](../../test/rebuild/run/generic_sum_deferred.jiang)或查询
 [类型布局](../../test/rebuild/run/generic_sum_layout.jiang)。模板先检查表达式和已知值。
 依赖符号的判别式及随后的隐式递增成员保留到实例化时求值，构造、模式和
-[清理](../../test/rebuild/run/generic_sum_drop.jiang)通过 `jiang.lang.const_read` 读取成员符号。
+[清理](../../test/rebuild/run/generic_sum_drop.jiang)通过 `jiang.sema.const_read` 读取成员符号。
 绑定后重新检查范围与重复值，包含仅在函数体中出现的实例。具体操作复用公共方言的整数和聚合表示。
 引用载荷按实际借用位置绑定，类型形参实例化为[无借用的值](../../test/rebuild/run/generic_sum_region.jiang)
 时可以保留声明上的来源约束。
@@ -582,8 +582,8 @@ IR 框架提供会话内的方言登记与函数体构造。
 同一函数可混合以上方言。只要某项改写改变了访问位置、控制流或所有权效果，就要重新验证
 相关事实。不同实例可以共享已验证的只读泛型体，各自持有替换环境和局部改写结果。
 
-需要改写类型参数化的 `jiang.lang.func` 时，`Instance.materialize` 核对模板的声明和验证结果，
-在独立的 Body 上把根属性改为 `#jiang.lang.instance<声明, 类型实参>`，再次验证后交给转换目标。
+需要改写类型参数化的 `jiang.sema.func` 时，`Instance.materialize` 核对模板的声明和验证结果，
+在独立的 Body 上把根属性改为 `#jiang.sema.instance<声明, 类型实参>`，再次验证后交给转换目标。
 实例根不能再次当作模板。日常的 JIL 实例查询仍以只读视图执行，常量实参沿用宿主的实例键。
 
 框架层的 `Body.clone_with` 接收同时生效的类型和属性替换。直接命中的目标不做二次替换，
@@ -664,8 +664,8 @@ public const std.jiang.IntegerOperation[1] operations = [
 ### 从成员访问接入语义分析
 
 以 `user.name` 为例，[宿主侧的成员绑定](../../src/compiler/analysis/member.jiang)
-将一个 Semantic Model 成员节点与源级 `jiang.lang.member` 操作关联。操作保留接收者、拼写和源码位置，
-结果类型可以暂为 `!jiang.lang.pending`。不同作用域的同名访问可以共享拼写，选择结果以各自的语义节点为准。
+将一个 Semantic Model 成员节点与源级 `jiang.sema.member` 操作关联。操作保留接收者、拼写和源码位置，
+结果类型可以暂为 `!jiang.sema.pending`。不同作用域的同名访问可以共享拼写，选择结果以各自的语义节点为准。
 绑定仅在当前编译会话和源函数体内使用，替换接收者后需重建绑定。
 
 1. **查询类型**。优先读取 `TypeCheckStore`。缺少事实时，请求检查所属函数体，
@@ -693,8 +693,8 @@ public const std.jiang.IntegerOperation[1] operations = [
 ### 赋值与覆盖
 
 [赋值下降](../../src/compiler/jil/lower/assignment.jiang)在同一张投影图上处理字段和内建下标写入。
-入口的最后一个参数代表延迟求值的右侧。普通赋值由 `jiang.lang.assigned_value` 生成新值。
-复合赋值先用 `jiang.ownership.copy` 读取目标，再由 `jiang.lang.update_value` 结合旧值和右侧计算新值。
+入口的最后一个参数代表延迟求值的右侧。普通赋值由 `jiang.sema.assigned_value` 生成新值。
+复合赋值先用 `jiang.ownership.copy` 读取目标，再由 `jiang.sema.update_value` 结合旧值和右侧计算新值。
 两者最终都用 `jiang.place.store` 写回原位置。验证时同时检查位置、旧值、右侧输入和写回值的身份，
 即使替换后的类型相同也不能绕过计算或写入另一个字段。运算、隐式转换和提前退出仍沿用宿主语义。
 
@@ -722,15 +722,15 @@ public const std.jiang.IntegerOperation[1] operations = [
 泛型实例信息。只读表达式不查询写入方法。简单赋值根据读取签名确定元素类型，只调用写入方法。
 复合赋值先保存基址与索引，读取旧值、计算右侧，再用同一个索引写回。
 
-同步访问器复用普通方法的 `jiang.lang.call`、实例请求和生命周期契约。独占接收者携带原始位置，
+同步访问器复用普通方法的 `jiang.sema.call`、实例请求和生命周期契约。独占接收者携带原始位置，
 返回的借用沿调用契约追溯到接收者。访问器不会产生内建的 `jiang.place.index`。
 [下标用例](../../test/lang/control_flow/run/custom_subscript.jiang)检查两种接收者类型与求值顺序，
 [调用测试](../../test/compiler/ir/framework/run/call.jiang)检查重复访问复用同一实例。
 
 ### 从声明契约到调用点
 
-[签名查询](../../src/compiler/analysis.jiang)只推进所需声明。名义类型的 `#jiang.lang.regions`
-按声明顺序列出区域参数、字段绑定和区域之间的约束。函数的 `#jiang.lang.life` 包含从来源到目标的
+[签名查询](../../src/compiler/analysis.jiang)只推进所需声明。名义类型的 `#jiang.sema.regions`
+按声明顺序列出区域参数、字段绑定和区域之间的约束。函数的 `#jiang.sema.life` 包含从来源到目标的
 路径对，覆盖参数、返回值和高阶参数的内部签名。字段通过有作用域的符号与 `jiang.place.field`
 共享身份，元组索引和解引用按投影顺序保留。空契约与尚未查询的签名可以区分。
 
@@ -739,11 +739,11 @@ public const std.jiang.IntegerOperation[1] operations = [
 契约的逻辑表示如下。
 
 ```text
-#jiang.lang.life<#jiang.lang.flow<#jiang.lang.param<1>, #jiang.lang.result>>
+#jiang.sema.life<#jiang.sema.flow<#jiang.sema.param<1>, #jiang.sema.result>>
 ```
 
-[待解析调用](../../src/compiler/analysis/call.jiang)用 `jiang.lang.call` 保存被调用者、显式泛型实参和
-普通实参，结果类型为 `!jiang.lang.pending`。`#jiang.lang.unresolved` 记录显式泛型实参数量、参数标签
+[待解析调用](../../src/compiler/analysis/call.jiang)用 `jiang.sema.call` 保存被调用者、显式泛型实参和
+普通实参，结果类型为 `!jiang.sema.pending`。`#jiang.sema.unresolved` 记录显式泛型实参数量、参数标签
 和尾随闭包标记。查询首先检查 SSA 输入是否仍与绑定时一致，然后读取宿主的语义事实。缺少事实时
 检查调用所在函数体。查询保留源操作，返回重载目标、实例签名、表达式类型和形参顺序的实参，
 无需生成被调函数的 JIL。常规编译仍由宿主驱动类型检查。待解析调用和整函数转换共用
@@ -753,10 +753,10 @@ public const std.jiang.IntegerOperation[1] operations = [
 [同步直接调用](../../src/compiler/jil/lower/source_call.jiang)使用宿主选定的声明和代入泛型实参后的
 签名。实参求值完成后，按形参顺序绑定 SSA 输入。独占引用或切片可以通过 `jiang.ownership.share`
 收窄为共享视图，保留元素类型、内层契约与切片哨兵。其他隐式转换仍由宿主处理。
-`jiang.lang.call` 验证路径和参数索引，宿主再核对声明、完整契约与输入身份。验证通过后，
+`jiang.sema.call` 验证路径和参数索引，宿主再核对声明、完整契约与输入身份。验证通过后，
 借用检查沿 SSA 输入对应的 JIL 实参传播来源。追溯时穿过 `share`，保留原有存储身份。
 
-函数指针、闭包、动态分派和异步调用使用 `jiang.lang.call_contract` 绑定逻辑签名，无需指定静态目标。
+函数指针、闭包、动态分派和异步调用使用 `jiang.sema.call_contract` 绑定逻辑签名，无需指定静态目标。
 同步闭包的环境占用块参数零，契约的第一个用户参数对应块参数一。异步调用保留独立的逻辑参数表，
 不把续体算作用户参数。JIL 验证器和借用检查先选择逻辑参数表，再按索引读取来源和目标。
 间接调用按逻辑形参复用直接调用的重借用规则。已有的可变引用或切片传给共享形参时，
@@ -767,7 +767,7 @@ public const std.jiang.IntegerOperation[1] operations = [
 和物理 ABI 的生成仍由宿主负责。见[调用与借用样例](../../test/compiler/ir/framework/ownership_program.jiang)。
 
 查询和 JIL 下降共用[实参选择与签名替换](../../src/compiler/analysis/signature.jiang)。
-对于实参已经具体化、无需动态分派的泛型直接调用，`#jiang.lang.callee` 同时携带声明符号和
+对于实参已经具体化、无需动态分派的泛型直接调用，`#jiang.sema.callee` 同时携带声明符号和
 当前编译会话的实例编号。编号沿用 JIL 的实例表，键包含声明与完整实参，区分嵌套类型、
 常量值和具名常量绑定。登记编号不标记可达性。JIL 调用终结指令保存经过验证的编号，析构调度
 改写后继边时保留它。运行期工作队列沿这个编号请求 `JilInstanceQuery`，编译期求值用同一编号
@@ -793,7 +793,7 @@ public const std.jiang.IntegerOperation[1] operations = [
 ### 整数与布尔函数
 
 [函数级下降](../../src/compiler/jil/lower/integer_function.jiang) 从当前会话的函数体来源映射
-找到对应 AST，按语法树的语句与表达式顺序构造 `jiang.lang.func`。编译器仍先完成名称解析和类型检查。
+找到对应 AST，按语法树的语句与表达式顺序构造 `jiang.sema.func`。编译器仍先完成名称解析和类型检查。
 语义模型提供每次读取对应的局部变量身份，类型检查结果决定可以使用哪一组算术操作。
 块来源映射随语义节点一起清空，AST 句柄不写入跨轮缓存。接口缓存恢复的函数体没有源码
 区间和 AST，按已检查的语义节点顺序进入相同的 SSA 构造、方言转换和 JIL 发射过程。
@@ -805,8 +805,8 @@ public const std.jiang.IntegerOperation[1] operations = [
 发射 JIL 时也能还原各自的宿主类型。`Bool` 与比较结果共用 `ui1`。
 函数体支持局部绑定、读取、赋值、整数常量、加减乘、直接调用以及末尾的显式返回或尾表达式。
 例如 `Int f(Int a, Int b) { Int x = a + b; return x * x; }` 只计算一次加法。
-两个参数对应入口块参数，`jiang.lang.bind` 的同一个结果供两次 `jiang.lang.read` 使用。
-转换目标允许保留函数、绑定、读取、直接调用和 `jiang.lang.return` 终结操作，要求算术操作转换为 `core.arith`。
+两个参数对应入口块参数，`jiang.sema.bind` 的同一个结果供两次 `jiang.sema.read` 使用。
+转换目标允许保留函数、绑定、读取、直接调用和 `jiang.sema.return` 终结操作，要求算术操作转换为 `core.arith`。
 完成验证后，JIL 依次建立局部存储、执行调用、写入返回值和结束作用域。
 
 带初值的可变局部标量通过 `jiang.place.local` 建立独立位置。它的 SSA 结果始终指向同一个
@@ -823,7 +823,7 @@ public const std.jiang.IntegerOperation[1] operations = [
 已确定的整数、布尔字面量和能从宿主读取结果的命名常量生成 `core.arith.constant`。属性保留 64 位位模式和
 原始符号信息，结果类型记录目标位宽。局部常量初始化沿用宿主的编译期求值结果。
 
-`jiang.lang.call` 通过符号引用类型检查最终选中的声明。可变输入原型按实参列表生成固定签名，
+`jiang.sema.call` 通过符号引用类型检查最终选中的声明。可变输入原型按实参列表生成固定签名，
 构图时逐项核对实参的 SSA 类型和形参类型，验证器检查具体调用的输入数量和类型。
 当前接管参数和返回值均为内建整数或 `Bool` 的普通同步直接调用，
 允许位置实参和具名实参，要求显式提供全部参数。含缺省实参的调用、接收者、泛型、外部函数
@@ -838,7 +838,7 @@ JIL 按顺序将每个实参写入其自身类型的临时存储，沿用现有�
 
 同一个 `core.arith.cmpi` 结果既可控制分支，也可直接返回。例如
 `Bool above(UInt64 a, UInt64 b) { a > b }` 按无符号 64 位比较。
-`jiang.lang.return` 的输入签名按函数的返回类型特化。验证器检查所有出口，包括提前返回，
+`jiang.sema.return` 的输入签名按函数的返回类型特化。验证器检查所有出口，包括提前返回，
 都使用该函数选定的返回操作。比较结果可直接写入返回位置，无需构造两个返回布尔常量的分支。
 比较结果也可存入布尔局部变量，或直接传给 `Bool` 形参。
 
@@ -854,8 +854,8 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 
 无值条件语句的两个分支可以更新同一外层位置，也可以分别建立局部绑定、嵌套条件和循环。
 块末尾无分号的无值 `if` 同样保留分支内的写入和提前退出。
-正常结束时，`jiang.lang.end_if` 指向无参数的汇合块。省略 `else` 时，假分支只有这一条边。
-`jiang.lang.return`、`jiang.lang.break` 和 `jiang.lang.continue` 直接离开当前路径，不再参与汇合。
+正常结束时，`jiang.sema.end_if` 指向无参数的汇合块。省略 `else` 时，假分支只有这一条边。
+`jiang.sema.return`、`jiang.sema.break` 和 `jiang.sema.continue` 直接离开当前路径，不再参与汇合。
 验证器沿后继边检查存活路径是否汇合到同一块，并区分语句出口与循环回边。
 发射器分别清理两侧的局部存储，恢复外层的活跃局部变量。带有资源析构义务的局部变量
 由通用词法块定义清理边界，继续接受借用检查。
@@ -867,13 +867,13 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 
 ### 整函数内的整数循环
 
-条件为上述布尔表达式或其合取的 `while` 可以直接进入 `jiang.lang.func` 的控制流图。
+条件为上述布尔表达式或其合取的 `while` 可以直接进入 `jiang.sema.func` 的控制流图。
 入口的 `core.cf.br` 跳至循环头，在那里重新求值条件及其输入。`core.cf.cond_br` 的成功边进入循环体，
 失败边继续执行循环后的语句。正常结束沿 `core.cf.br` 返回循环头，形参和外层变量的位置跨迭代保持不变。
 循环体中的局部绑定在每轮进入时重新初始化。
 
 循环体支持嵌套循环、提前返回以及 `if condition { break; }` 等提前退出。
-`jiang.lang.break` 和 `jiang.lang.continue` 各有一条显式后继边，验证器核对它是否指向最内层循环的
+`jiang.sema.break` 和 `jiang.sema.continue` 各有一条显式后继边，验证器核对它是否指向最内层循环的
 出口或测试块。发射时先清理本轮局部存储，再转移控制。验证器还检查每个测试的求值顺序、
 完整的块覆盖和回边归属。`ir_integer_loops` 统计整函数内的循环，不重复计入 `ir_while_loops`。
 
@@ -882,7 +882,7 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 
 ### 通用词法块
 
-[作用域方言](../../src/compiler/dialect/jiang/lang/scope.jiang) 用 `jiang.lang.scope` 表示一个词法块。
+[作用域方言](../../src/compiler/dialect/jiang/sema/scope.jiang) 用 `jiang.sema.scope` 表示一个词法块。
 它可以出现在含有泛型、引用、资源、闭包或异步效果的函数中。解析阶段把每个块的语义节点
 关联到同一快照的 AST。下降时从 AST 读取语句顺序、操作种类和源码区间，向语义模型取得
 绑定和表达式输入。块结构、操作种类或 SSA 验证不通过时报告 `ir_scope_conversion_failed`。
@@ -896,15 +896,15 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 第一个块参数表示本层尚无
 待执行的清理，后续参数按顺序对应未求值的语句与可选的尾表达式。显式出口之后的源码无需求值。
 
-- `jiang.lang.local` 建立存储，`jiang.lang.initialize` 通过前者的 SSA 结果指定初始化目标。
-  `jiang.lang.reserve` 只建立存储。初始化期间也可能提前退出，已生效的存储须参与清理。
-- `jiang.lang.defer` 消费上一条清理链和延迟执行的输入，返回新链。`jiang.lang.yield_value` 先取得块值，
-  再沿链逆序执行本层清理。`jiang.lang.end_scope` 对应没有尾表达式的正常出口。宿主随后按声明顺序
+- `jiang.sema.local` 建立存储，`jiang.sema.initialize` 通过前者的 SSA 结果指定初始化目标。
+  `jiang.sema.reserve` 只建立存储。初始化期间也可能提前退出，已生效的存储须参与清理。
+- `jiang.sema.defer` 消费上一条清理链和延迟执行的输入，返回新链。`jiang.sema.yield_value` 先取得块值，
+  再沿链逆序执行本层清理。`jiang.sema.end_scope` 对应没有尾表达式的正常出口。宿主随后按声明顺序
   请求取消作用域内的任务，逆序等待并结束存储。析构处理根据初始化和移动状态插入实际析构。
-- `jiang.lang.scope_return`、`jiang.lang.scope_throw`、`jiang.lang.scope_break` 和 `jiang.lang.scope_continue`
+- `jiang.sema.scope_return`、`jiang.sema.scope_throw`、`jiang.sema.scope_break` 和 `jiang.sema.scope_continue`
   终结当前路径。跨块出口由宿主根据函数、编译期求值或循环目标选择清理深度。
   内层表达式也能退出，发射时同步维护活动的局部变量与延迟清理，兄弟分支共享外层状态。
-- `jiang.lang.assign`、`jiang.lang.destructure`、`jiang.lang.guard` 和 `jiang.lang.eval` 保留语句的求值顺序。
+- `jiang.sema.assign`、`jiang.sema.destructure`、`jiang.sema.guard` 和 `jiang.sema.eval` 保留语句的求值顺序。
   [发射器](../../src/compiler/jil/lower/scope.jiang) 复用已有的表达式、条件和投影转换。
   构造器自身的初始化、模式引入的多个绑定、闭包捕获、任务布局和错误传播仍依赖宿主语义及 JIL 控制流。
 
@@ -921,12 +921,12 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 ### 条件与循环片段
 
 整函数转换范围外的 `if`、`guard` 与 `while` 从语义节点建立
-[`jiang.lang.branch` 或 `jiang.lang.while`](../../src/compiler/dialect/jiang/lang/control.jiang)。
-入口块参数代表待求值的条件和可选的循环体。每个 `jiang.lang.test` 在到达时才求值，
+[`jiang.sema.branch` 或 `jiang.sema.while`](../../src/compiler/dialect/jiang/sema/control.jiang)。
+入口块参数代表待求值的条件和可选的循环体。每个 `jiang.sema.test` 在到达时才求值，
 保留调用副作用。其布尔结果供 `core.cf.cond_br` 使用。`&&` 的成功边建立模式绑定后进入
 下一测试，任意失败边直接进入失败块。`||` 仍由宿主作为单个条件内部的表达式处理。
 
-循环的成功块用 `jiang.lang.run_body` 消费循环体参数，随后由 `core.cf.br` 回到测试入口。
+循环的成功块用 `jiang.sema.run_body` 消费循环体参数，随后由 `core.cf.br` 回到测试入口。
 通用验证检查 SSA 和控制流。方言进一步检查每个槽位恰好使用一次、顺序与源程序一致、
 失败边和回边指向正确的块。[JIL 发射器](../../src/compiler/jil/lower/condition.jiang)
 沿验证后的边选择目标。模式解构由宿主处理，循环体按通用词法块转换，跳转目标由最内层循环提供。
@@ -938,16 +938,16 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 ### 迭代协议
 
 宿主根据语义分析选中的协议，求值一次区间边界、连续存储的基址和长度，或调用一次
-`make_iterator`。`jiang.lang.for` 接收循环体和初始化后的迭代状态。五个块分别负责入口、
+`make_iterator`。`jiang.sema.for` 接收循环体和初始化后的迭代状态。五个块分别负责入口、
 测试、访问当前项、推进和退出。三类协议共用 `core.cf.cond_br` 的成功边与退出边。
 
 | 输入 | 循环头 | 成功边 | 下一轮 |
 | --- | --- | --- | --- |
-| 区间 | `jiang.lang.in_bounds` 比较当前索引与上界 | `jiang.lang.range_item` 使用当前索引 | `jiang.lang.advance` 的结果沿回边传给循环头参数 |
-| 连续存储 | 同样比较索引与长度 | `jiang.lang.index_item` 按索引投影基址 | 同样沿回边传递索引 |
-| 序列 | `jiang.lang.next` 调用一次，`jiang.lang.has_item` 判空 | `jiang.lang.unwrap_item` 使用同一结果 | 直接跳回循环头 |
+| 区间 | `jiang.sema.in_bounds` 比较当前索引与上界 | `jiang.sema.range_item` 使用当前索引 | `jiang.sema.advance` 的结果沿回边传给循环头参数 |
+| 连续存储 | 同样比较索引与长度 | `jiang.sema.index_item` 按索引投影基址 | 同样沿回边传递索引 |
+| 序列 | `jiang.sema.next` 调用一次，`jiang.sema.has_item` 判空 | `jiang.sema.unwrap_item` 使用同一结果 | 直接跳回循环头 |
 
-`jiang.lang.visit` 消费当前项和待执行的循环体。方言验证器检查比较、取项和推进使用同一个归纳变量，
+`jiang.sema.visit` 消费当前项和待执行的循环体。方言验证器检查比较、取项和推进使用同一个归纳变量，
 回边传递新索引，序列的判空和解包共享一次调用。即使 SSA 类型正确，交换起点和上界或传回旧索引也会被拒绝。
 [宿主](../../src/compiler/jil/lower/control_flow.jiang) 读取验证后的入口实参和跳转目标，
 负责具体的元素类型、模式绑定和析构。`continue` 先清理当前项再进入推进块，`break` 直接退出，
@@ -960,7 +960,7 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 
 [二元表达式下降](../../src/compiler/jil/lower/control_flow.jiang) 使用
 [转换规则](../../src/compiler/jil/lower/arithmetic.jiang) 把相邻的同类型整数运算放入同一 SSA 片段，
-将 `jiang.lang.add/sub/mul` 一起转为 [`core.arith.addi/subi/muli`](../../src/compiler/dialect/core/arith/arith.jiang)。
+将 `jiang.sema.add/sub/mul` 一起转为 [`core.arith.addi/subi/muli`](../../src/compiler/dialect/core/arith/arith.jiang)。
 例如 `(a - b) * (a + b)` 中乘法直接使用减法和加法的结果。若将乘法改为除法，
 左右两侧各自生成一个独立片段，除法仍由 JIL 直接处理。
 
@@ -1004,7 +1004,7 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 验证的同步直接调用，`ir_subscript_calls` 统计其中的下标访问器，复合赋值包含读写两次调用。
 `ir_generic_calls` 统计其中携带具体实例编号的调用次数，同一实例可出现多次。
 `ir_call_lifetime_flows` 统计这些调用向 JIL 传递的生命周期关系数，`ir_shared_arguments`
-统计其中由独占收窄为共享的实参数。`ir_abi_lifetime_flows` 单独统计经 `jiang.lang.call_contract`
+统计其中由独占收窄为共享的实参数。`ir_abi_lifetime_flows` 单独统计经 `jiang.sema.call_contract`
 传递的关系数，`ir_async_lifetime_flows` 为其中使用异步签名的子集。`ir_abi_shared_arguments`
 单独统计通过调用契约验证的权限收窄次数，包含没有返回生命周期关系的调用。`ir_reborrows` 合计
 两条路径显式记录的重借用关系数。一次调用可以有多条关系。

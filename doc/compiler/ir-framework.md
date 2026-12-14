@@ -5,7 +5,7 @@
 
 ```mermaid
 flowchart LR
-    J["Jiang AST"] --> L["jiang.lang"]
+    J["Jiang AST"] --> L["jiang.sema"]
     L --> P["jiang.place · jiang.ownership"] --> C["core.*"]
     L --> C
     X["自定义 AST"] --> G["geom"] --> V["vec"] --> C
@@ -34,7 +34,7 @@ flowchart LR
 
 | 方言 | 语义 |
 | --- | --- |
-| `jiang.lang` | Jiang 的声明、类型、泛型约束、调用和强制求值请求 |
+| `jiang.sema` | Jiang 的声明、类型、泛型约束、调用和强制求值请求 |
 | `jiang.place` | 存储位置、字段、下标和解引用 |
 | `jiang.ownership` | 初始化、复制、移动、借用、生命周期与析构 |
 | `core.func`、`core.cf` | 函数、调用、返回与控制流 |
@@ -60,7 +60,7 @@ SSA 值可以标识可变位置。例如两次投影 `user.name` 会产生两个
 `const` 和 `comptime` 要求在编译期间得到值。求值 Pass 与运行期代码生成共享已验证的公共 IR。
 目标侧沿用方言、转换规则和 Pass，无需给框架增加独立的解释器或后端接口。
 
-以 `comptime { add(20, 22) }` 为例，`jiang.lang.comptime` 包含对 `add` 的调用。
+以 `comptime { add(20, 22) }` 为例，`jiang.sema.comptime` 包含对 `add` 的调用。
 解析签名和类型后，调用降为 `core.func.call`。若函数体是整数加法 `a + b`，该加法降为 `core.arith.addi`。
 求值 Pass 执行后，使用点得到常量 `42`。
 

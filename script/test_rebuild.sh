@@ -423,7 +423,7 @@ printf '%s\n' 'Bool enabled() { true }' >> "$pkg/main.jiang"
 grep -Fq '::@result,' "$work/chosen"
 test "$(grep -c '^#core.func.signature' "$work/chosen")" -eq 4
 "$JIANGC" --function provider.result --dump-llvm -o "$work/chosen.llvm" "$pkg"
-if grep -Eq 'module_candidate|jiang.lang.namespace' "$work/chosen.llvm"; then exit 1; fi
+if grep -Eq 'module_candidate|jiang.sema.namespace' "$work/chosen.llvm"; then exit 1; fi
 cp "$work/conditional" "$pkg/main.jiang"
 printf '%s\n' 'Bool enabled() { false }' >> "$pkg/main.jiang"
 if "$JIANGC" --dump-signatures "$pkg" 2>"$work/choice.err"; then exit 1; fi
@@ -474,11 +474,11 @@ grep -Fq '[1 x i8] [i8 7]' "$work/extent-payload.ll"
 
 # 借用绑定沿静态投影保留位置，转移独占权限时保留检查操作直到公共方言转换。
 capture=test/rebuild/run/capture_nested.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function update "--dump-$stage" -o "$work/capture.$stage" "$capture"
 done
-grep -Fq 'jiang.place.field(' "$work/capture.lang"
-test "$(grep -Fc 'jiang.ownership.borrow(' "$work/capture.lang")" -eq 2
+grep -Fq 'jiang.place.field(' "$work/capture.sema"
+test "$(grep -Fc 'jiang.ownership.borrow(' "$work/capture.sema")" -eq 2
 grep -Fq 'core.mem.field(' "$work/capture.core"
 grep -Fq 'llvm.field(' "$work/capture.llvm"
 "$JIANGC" --emit-llvm -o "$work/capture.ll" "$capture"
@@ -501,11 +501,11 @@ if "$JIANGC" --check "$work/conflict.jiang" 2>"$work/conflict.err"; then exit 1;
 grep -qx mutable_borrow_conflict "$work/conflict.err"
 
 # 动态行和固定列在各级 IR 中保留不同的投影，借用检查不引入运行时标签。
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function exercise "--dump-$stage" -o "$work/grid.$stage" test/rebuild/run/product_grid.jiang
 done
-grep -Fq 'jiang.place.index(' "$work/grid.lang"
-grep -Fq 'jiang.place.field(' "$work/grid.lang"
+grep -Fq 'jiang.place.index(' "$work/grid.sema"
+grep -Fq 'jiang.place.field(' "$work/grid.sema"
 grep -Fq 'core.mem.index(' "$work/grid.core"
 grep -Fq 'core.mem.field(' "$work/grid.core"
 grep -Fq 'llvm.index(' "$work/grid.llvm"
@@ -513,11 +513,11 @@ grep -Fq 'llvm.field(' "$work/grid.llvm"
 
 # 引用在任意嵌套层级都按指针布局。混合宽度的载荷需要填充到三个字长。
 sum_case=test/rebuild/run/sum_layout.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function exercise "--dump-$stage" -o "$work/sum.$stage" "$sum_case"
 done
 for op in inject discriminant payload; do
-  grep -Fq "jiang.lang.$op(" "$work/sum.lang"
+  grep -Fq "jiang.sema.$op(" "$work/sum.sema"
   grep -Fq "core.aggregate.$op(" "$work/sum.core"
   grep -Fq "llvm.$op(" "$work/sum.llvm"
 done
@@ -528,23 +528,23 @@ grep -Fq 'alloca { i1, [1 x i64] }' "$work/optional-ref.ll"
 
 # 两次解引用只传入和返回一个地址。所指对象的独立来源只参与静态分析。
 referent=test/rebuild/run/referent_nestedref.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function select "--dump-$stage" -o "$work/referent.$stage" "$referent"
 done
-test "$(grep -Fc 'jiang.ownership.deref(' "$work/referent.lang")" -eq 2
+test "$(grep -Fc 'jiang.ownership.deref(' "$work/referent.sema")" -eq 2
 test "$(grep -Fc 'core.mem.field(' "$work/referent.core")" -eq 2
 test "$(grep -Fc 'llvm.load(' "$work/referent.llvm")" -eq 2
 "$JIANGC" --emit-llvm -o "$work/referent.ll" "$referent"
 grep -Eq '^define internal ptr @f[0-9]+\(ptr %v0\)' "$work/referent.ll"
-"$JIANGC" --function exercise --dump-lang -o "$work/reborrow.lang" test/rebuild/run/referent_target.jiang
-test "$(grep -Fc 'jiang.ownership.reborrow_slot(' "$work/reborrow.lang")" -eq 2
+"$JIANGC" --function exercise --dump-sema -o "$work/reborrow.sema" test/rebuild/run/referent_target.jiang
+test "$(grep -Fc 'jiang.ownership.reborrow_slot(' "$work/reborrow.sema")" -eq 2
 
 # 两个借用字段只降低为原记录中的两个值，生命周期检查无需运行时元数据。
 region=test/rebuild/run/region_nested.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function make "--dump-$stage" -o "$work/region.$stage" "$region"
 done
-grep -Fq 'jiang.lang.pack(%0, %1)' "$work/region.lang"
+grep -Fq 'jiang.sema.pack(%0, %1)' "$work/region.sema"
 grep -Fq 'core.aggregate.pack(%0, %1)' "$work/region.core"
 grep -Fq 'llvm.pack(%0, %1)' "$work/region.llvm"
 
@@ -562,10 +562,10 @@ Pair choose(Int& x, Int& y) { missing }
 @life(return: x)
 Int& caller(Int& x, Int& y) { choose(x, y).left }
 EOF
-"$JIANGC" --function caller --dump-lang -o "$work/region_call.lang" "$work/region_call.jiang"
-grep -Fq 'jiang.lang.extract(' "$work/region_call.lang"
+"$JIANGC" --function caller --dump-sema -o "$work/region_call.sema" "$work/region_call.jiang"
+grep -Fq 'jiang.sema.extract(' "$work/region_call.sema"
 sed 's/return: (x, y)/return: (y, x)/' "$work/region_call.jiang" > "$work/region_swap.jiang"
-if "$JIANGC" --function caller --dump-lang "$work/region_swap.jiang" 2>"$work/region_swap.err"; then exit 1; fi
+if "$JIANGC" --function caller --dump-sema "$work/region_swap.jiang" 2>"$work/region_swap.err"; then exit 1; fi
 grep -qx return_lifetime_source_not_allowed "$work/region_swap.err"
 
 # 一次记录赋值写入 65 个位置。覆盖末项不能清除相邻字段的短借用。
@@ -585,13 +585,13 @@ if "$JIANGC" --check "$work/dead_field.jiang" 2>"$work/dead_field.err"; then exi
 grep -qx borrowed_value_escape "$work/dead_field.err"
 
 origin=test/rebuild/run/origin_exclusive.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function exercise "--dump-$stage" -o "$work/origin.$stage" "$origin"
 done
-grep -Fq 'jiang.ownership.reborrow_slot(' "$work/origin.lang"
+grep -Fq 'jiang.ownership.reborrow_slot(' "$work/origin.sema"
 grep -Eq 'exclusive<.* = core[.]mem[.]load[(]' "$work/origin.core"
 grep -Eq 'exclusive<.* = llvm[.]load[(]' "$work/origin.llvm"
-"$JIANGC" --function exercise --dump-lang -o "$work/origin.move" test/rebuild/run/origin_reinit.jiang
+"$JIANGC" --function exercise --dump-sema -o "$work/origin.move" test/rebuild/run/origin_reinit.jiang
 grep -Fq 'jiang.ownership.move(' "$work/origin.move"
 
 # 第 129 次写入截断前两批的旧版本，同时保留最后写入的来源。
@@ -609,27 +609,27 @@ if "$JIANGC" --check "$work/slot_alias.jiang" 2>"$work/slot_alias.err"; then exi
 grep -qx mutable_borrow_conflict "$work/slot_alias.err"
 
 heap=test/rebuild/run/heap_transfer.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" "--dump-$stage" -o "$work/heap.$stage" "$heap"
 done
 for op in heap_alloc pointee heap_free; do
-  grep -Fq "jiang.ownership.$op(" "$work/heap.lang"
+  grep -Fq "jiang.ownership.$op(" "$work/heap.sema"
   grep -Fq "core.mem.$op(" "$work/heap.core"
   grep -Fq "llvm.$op(" "$work/heap.llvm"
 done
-grep -Fq 'jiang.ownership.cleanup_pointee(' "$work/heap.lang"
-grep -Fq 'jiang.ownership.drop(' "$work/heap.lang"
+grep -Fq 'jiang.ownership.cleanup_pointee(' "$work/heap.sema"
+grep -Fq 'jiang.ownership.drop(' "$work/heap.sema"
 "$JIANGC" --emit-llvm -o "$work/heap.ll" "$heap"
 grep -Fq 'call ptr @malloc(' "$work/heap.ll"
 grep -Fq 'call void @free(' "$work/heap.ll"
 grep -Fq 'call void @llvm.trap(' "$work/heap.ll"
 
 drops=test/rebuild/run/drop_variants.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function exercise "--dump-$stage" -o "$work/drop.$stage" "$drops"
 done
-grep -Fq 'jiang.ownership.load_tag(' "$work/drop.lang"
-grep -Fq 'jiang.ownership.drop(' "$work/drop.lang"
+grep -Fq 'jiang.ownership.load_tag(' "$work/drop.sema"
+grep -Fq 'jiang.ownership.drop(' "$work/drop.sema"
 grep -Fq 'core.mem.load_tag(' "$work/drop.core"
 grep -Eq 'core[.]func[.]call[(].*@Resource::@deinit' "$work/drop.core"
 grep -Fq 'llvm.load_tag(' "$work/drop.llvm"
@@ -638,7 +638,7 @@ grep -Eq 'llvm[.]call[(].*@Resource::@deinit' "$work/drop.llvm"
 grep -Eq 'call void @f[0-9]+[(]ptr ' "$work/drop.ll"
 
 paths=test/rebuild/run/path_nested.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function exercise "--dump-$stage" -o "$work/path.$stage" "$paths"
 done
 # 嵌套字段的地址直接交给移动操作，不能提前读取完整的父记录。
@@ -647,17 +647,17 @@ awk '
   slot && index($0, "jiang.ownership.move(" slot ")") { moved = 1 }
   { slot = "" }
   END { exit !moved }
-' "$work/path.lang"
+' "$work/path.sema"
 grep -Fq 'core.mem.field(' "$work/path.core"
 grep -Fq 'core.mem.load(' "$work/path.core"
 grep -Fq 'llvm.field(' "$work/path.llvm"
 grep -Fq 'llvm.store(' "$work/path.llvm"
 loan=test/rebuild/run/loan_move.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function transfer "--dump-$stage" -o "$work/loan.$stage" "$loan"
 done
-grep -Fq 'jiang.ownership.move_ref(' "$work/loan.lang"
-grep -Fq 'jiang.ownership.deref(' "$work/loan.lang"
+grep -Fq 'jiang.ownership.move_ref(' "$work/loan.sema"
+grep -Fq 'jiang.ownership.deref(' "$work/loan.sema"
 grep -Fq 'core.mem.alias(' "$work/loan.core"
 grep -Fq 'llvm.alias(' "$work/loan.llvm"
 "$JIANGC" --emit-llvm -o "$work/loan.ll" "$loan"
@@ -666,16 +666,16 @@ grep -Fq 'load i64, ptr' "$work/loan.ll"
 
 # 数组按元素类型与长度标识。按值数组通过临时位置进行动态投影，越界进入陷阱块。
 view=test/rebuild/run/view_values.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function change "--dump-$stage" -o "$work/slice.$stage" "$view"
 done
 for op in borrow_slice subslice slice_index slice_length; do
-  grep -Fq "jiang.ownership.$op(" "$work/slice.lang"
+  grep -Fq "jiang.ownership.$op(" "$work/slice.sema"
   grep -Fq "core.mem.$op(" "$work/slice.core"
   grep -Fq "llvm.$op(" "$work/slice.llvm"
 done
-"$JIANGC" --function main --dump-lang -o "$work/slice.alias" test/lang/lifetime/run/shared_slice_last_use.jiang
-"$JIANGC" --function take --dump-lang -o "$work/slice.move" test/rebuild/run/view_transfer.jiang
+"$JIANGC" --function main --dump-sema -o "$work/slice.alias" test/lang/lifetime/run/shared_slice_last_use.jiang
+"$JIANGC" --function take --dump-sema -o "$work/slice.move" test/rebuild/run/view_transfer.jiang
 grep -Fq 'jiang.ownership.move_slice(' "$work/slice.move"
 grep -Fq 'jiang.ownership.reborrow_slice(' "$work/slice.alias"
 "$JIANGC" --emit-llvm -o "$work/slice.ll" "$view"
@@ -684,10 +684,10 @@ grep -Fq 'getelementptr i64' "$work/slice.ll"
 grep -Fq 'icmp ule i64' "$work/slice.ll"
 
 array=test/rebuild/run/array_index.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function pick "--dump-$stage" -o "$work/array.$stage" "$array"
 done
-grep -Fq 'jiang.place.index(' "$work/array.lang"
+grep -Fq 'jiang.place.index(' "$work/array.sema"
 grep -Fq 'core.aggregate.array<!core.arith.sindex<64>, 2>' "$work/array.core"
 grep -Fq 'core.mem.index(' "$work/array.core"
 grep -Fq 'llvm.index(' "$work/array.llvm"
@@ -698,10 +698,10 @@ grep -Fq 'getelementptr [2 x i64]' "$work/array.ll"
 
 # 可选值在成功边提取载荷，备用表达式只编入空值路径。空记录仍保留独立存在位。
 optional=test/rebuild/run/optional_coalesce.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function choose "--dump-$stage" -o "$work/optional.$stage" "$optional"
 done
-grep -Fq 'jiang.lang.discriminant(' "$work/optional.lang"
+grep -Fq 'jiang.sema.discriminant(' "$work/optional.sema"
 grep -Fq '!core.aggregate.sum<!core.arith.ui<1>, !core.aggregate.tuple,' "$work/optional.core"
 test "$(grep -c 'core.func.signature<@read,' "$work/optional.core")" -eq 1
 test "$(grep -c 'core.func.signature<@fallback,' "$work/optional.core")" -eq 1
@@ -713,10 +713,10 @@ grep -Fq 'internal global { i1, [1 x i64] } { i1 0,' "$work/optional.ll"
 
 # 匿名元组按顺序保存元素类型，与记录复用构造、地址投影和 LLVM 按值传递。
 tuple=test/rebuild/run/tuple_storage.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function make "--dump-$stage" -o "$work/tuple.$stage" "$tuple"
 done
-grep -Fq 'jiang.lang.pack(' "$work/tuple.lang"
+grep -Fq 'jiang.sema.pack(' "$work/tuple.sema"
 grep -Fq 'core.aggregate.pack(' "$work/tuple.core"
 grep -Fq '!core.aggregate.tuple<!core.arith.ui<8>, !core.aggregate.tuple<' "$work/tuple.core"
 grep -Fq 'llvm.pack(' "$work/tuple.llvm"
@@ -726,10 +726,10 @@ grep -Fq 'getelementptr' "$work/tuple.ll"
 
 # 嵌套借用先读取标签，只在成功边取地址。两个标签对应两层独立的物理存储。
 variant=test/rebuild/run/variant_nested.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function exercise "--dump-$stage" -o "$work/variant.$stage" "$variant"
   case "$stage" in
-    lang) dialect=jiang.place ;;
+    sema) dialect=jiang.place ;;
     core) dialect=core.mem ;;
     llvm) dialect=llvm ;;
   esac
@@ -739,21 +739,21 @@ done
 "$JIANGC" --emit-llvm -o "$work/variant.ll" "$variant"
 grep -Eq ' = load i32, ptr %v[0-9]+$' "$work/variant.ll"
 grep -Eq ' = getelementptr \{ i32, .+ \}, ptr %v[0-9]+, i32 0, i32 1$' "$work/variant.ll"
-"$JIANGC" --function main --dump-lang -o "$work/noncopy.lang" test/rebuild/run/variant_noncopy.jiang
-test "$(grep -Fc 'jiang.place.load_tag(' "$work/noncopy.lang")" -eq 2
-if grep -Eq 'core.aggregate.sum.* = jiang.ownership.(copy|move)\(' "$work/noncopy.lang"; then exit 1; fi
+"$JIANGC" --function main --dump-sema -o "$work/noncopy.sema" test/rebuild/run/variant_noncopy.jiang
+test "$(grep -Fc 'jiang.place.load_tag(' "$work/noncopy.sema")" -eq 2
+if grep -Eq 'core.aggregate.sum.* = jiang.ownership.(copy|move)\(' "$work/noncopy.sema"; then exit 1; fi
 
 # 先比较标签，三个非空成员各投影一次。全局存储只占最大载荷所需的两个字。
 payload=test/rebuild/run/payload_storage.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function score "--dump-$stage" -o "$work/payload.$stage" "$payload"
   "$JIANGC" --function main "--dump-$stage" -o "$work/inject.$stage" "$payload"
 done
-test "$(grep -c 'jiang.lang.payload(' "$work/payload.lang")" -eq 3
+test "$(grep -c 'jiang.sema.payload(' "$work/payload.sema")" -eq 3
 test "$(grep -c 'core.aggregate.payload(' "$work/payload.core")" -eq 3
 test "$(grep -c 'llvm.payload(' "$work/payload.llvm")" -eq 3
 test "$(grep -c 'core.aggregate.discriminant(' "$work/payload.core")" -eq 1
-grep -Fq 'jiang.lang.inject(' "$work/inject.lang"
+grep -Fq 'jiang.sema.inject(' "$work/inject.sema"
 grep -Fq 'core.aggregate.inject(' "$work/inject.core"
 grep -Fq 'llvm.inject(' "$work/inject.llvm"
 "$JIANGC" --emit-llvm -o "$work/payload.ll" "$payload"
@@ -762,10 +762,10 @@ grep -Fq 'getelementptr { i8, [2 x i64] }' "$work/payload.ll"
 
 # 每个 switch 的匹配值和判别值只生成一次。同一分支的多个备选模式共用入口和调用。
 choice=test/rebuild/run/switch_enum.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function choose "--dump-$stage" -o "$work/switch.$stage" "$choice"
 done
-test "$(grep -c 'jiang.lang.discriminant(' "$work/switch.lang")" -eq 1
+test "$(grep -c 'jiang.sema.discriminant(' "$work/switch.sema")" -eq 1
 test "$(grep -c 'core.aggregate.discriminant(' "$work/switch.core")" -eq 1
 test "$(grep -c 'core.func.signature<@read,' "$work/switch.core")" -eq 1
 test "$(grep -c 'core.func.signature<@visit,' "$work/switch.core")" -eq 3
@@ -781,11 +781,11 @@ test ! -e "$work/bad-switch"
 
 # 枚举转换保留声明和底层整数类型。LLVM 文本使用原生整数布局，不生成额外包装。
 enums=test/rebuild/run/enum_storage.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" "--dump-$stage" -o "$work/enum.$stage" "$enums"
 done
 for op in tag discriminant; do
-  grep -Fq "jiang.lang.$op(" "$work/enum.lang"
+  grep -Fq "jiang.sema.$op(" "$work/enum.sema"
   grep -Fq "core.aggregate.$op(" "$work/enum.core"
   grep -Fq "llvm.$op(" "$work/enum.llvm"
 done
@@ -809,11 +809,11 @@ grep -qx comptime_dependency_cycle "$work/enum.err"
 
 # 记录类型保留声明身份，构造和字段读取经过每层验证，并在 LLVM 文本里按值传递。
 records=test/rebuild/run/record_values.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" "--dump-$stage" -o "$work/record.$stage" "$records"
 done
-grep -Fq 'jiang.lang.pack(' "$work/record.lang"
-grep -Fq 'jiang.lang.extract(' "$work/record.lang"
+grep -Fq 'jiang.sema.pack(' "$work/record.sema"
+grep -Fq 'jiang.sema.extract(' "$work/record.sema"
 grep -Fq 'core.aggregate.pack(' "$work/record.core"
 grep -Fq 'core.aggregate.extract(' "$work/record.core"
 grep -Fq '!core.aggregate.record<@Result, !core.aggregate.record<@Pair,' "$work/record.core"
@@ -828,10 +828,10 @@ grep -Fq 'internal global { { i64, double }, i1, {  } }' "$work/record-storage.l
 
 # 对有地址的记录只访问目标字段。复合赋值前后的读取与写入共享同一条位置链。
 project=test/rebuild/run/field_order.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function main "--dump-$stage" -o "$work/field.$stage" "$project"
 done
-grep -Fq 'jiang.place.field(' "$work/field.lang"
+grep -Fq 'jiang.place.field(' "$work/field.sema"
 grep -Fq 'core.mem.field(' "$work/field.core"
 grep -Fq 'llvm.field(' "$work/field.llvm"
 if grep -Fq 'core.aggregate.extract(' "$work/field.core"; then exit 1; fi
@@ -859,13 +859,13 @@ module=test/rebuild/run/method_module.jiang
 if "$JIANGC" --function dep.Gauge.hidden --check "$module" 2>"$work/hidden.err"; then exit 1; fi
 grep -qx private_access "$work/hidden.err"
 methods=test/rebuild/run/method_update.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function Box.update "--dump-$stage" -o "$work/method.$stage" "$methods"
 done
-grep -Fq 'jiang.ownership.deref(' "$work/method.lang"
-grep -Fq 'jiang.ownership.exclusive<' "$work/method.lang"
-grep -Fq 'jiang.ownership.shared<' "$work/method.lang"
-test "$(grep -Fc 'jiang.ownership.borrow(' "$work/method.lang")" -eq 2
+grep -Fq 'jiang.ownership.deref(' "$work/method.sema"
+grep -Fq 'jiang.ownership.exclusive<' "$work/method.sema"
+grep -Fq 'jiang.ownership.shared<' "$work/method.sema"
+test "$(grep -Fc 'jiang.ownership.borrow(' "$work/method.sema")" -eq 2
 test "$(grep -Fc 'core.mem.alias(' "$work/method.core")" -eq 3
 test "$(grep -Fc 'llvm.alias(' "$work/method.llvm")" -eq 3
 "$JIANGC" --emit-llvm -o "$work/method.ll" "$methods"
@@ -874,19 +874,19 @@ grep -Eq 'call void @f[0-9]+\(ptr %v[0-9]+, i64 %v1\)' "$work/method.ll"
 
 # 构造器的签名和调用共用目标位置，完成后再从该位置移出结果。
 ctor=test/rebuild/run/constructor_flow.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function make "--dump-$stage" -o "$work/ctor.$stage" "$ctor"
 done
-grep -Fq 'jiang.place.uninit(' "$work/ctor.lang"
-grep -Fq 'jiang.lang.init(' "$work/ctor.lang"
-grep -Fq 'jiang.ownership.move(' "$work/ctor.lang"
+grep -Fq 'jiang.place.uninit(' "$work/ctor.sema"
+grep -Fq 'jiang.sema.init(' "$work/ctor.sema"
+grep -Fq 'jiang.ownership.move(' "$work/ctor.sema"
 grep -Fq 'core.func.call(' "$work/ctor.core"
 grep -Fq 'core.mem.take(' "$work/ctor.core"
 grep -Fq 'llvm.call(' "$work/ctor.llvm"
 grep -Fq 'llvm.load(' "$work/ctor.llvm"
 "$JIANGC" --emit-llvm -o "$work/ctor.ll" "$ctor"
 grep -Eq '^define internal void @f[0-9]+[(]ptr %v0, i64 %v1, i1 %v2[)]' "$work/ctor.ll"
-"$JIANGC" --function Item.init --dump-lang -o "$work/ctor-body" "$ctor"
+"$JIANGC" --function Item.init --dump-sema -o "$work/ctor-body" "$ctor"
 grep -Fq 'jiang.place.store(' "$work/ctor-body"
 "$JIANGC" --function dep.Ticket.issue --check test/rebuild/run/constructor_module.jiang
 cat > "$work/ctor-demand.jiang" <<'EOF'
@@ -899,9 +899,9 @@ grep -qx missing_field_initializer "$work/ctor.err"
 
 # 只检查调用方时，按需推导带借用字段的构造器，并保留调用方自身的转换边界。
 borrowed=test/rebuild/run/initlife_forward.jiang
-"$JIANGC" --function forward --dump-lang -o "$work/initlife.lang" "$borrowed"
-test "$(grep -c '^jiang.lang.func(' "$work/initlife.lang")" -eq 1
-grep -Fq 'jiang.lang.init(' "$work/initlife.lang"
+"$JIANGC" --function forward --dump-sema -o "$work/initlife.sema" "$borrowed"
+test "$(grep -c '^jiang.sema.func(' "$work/initlife.sema")" -eq 1
+grep -Fq 'jiang.sema.init(' "$work/initlife.sema"
 if "$JIANGC" --function main --check test/rebuild/fail/initlife_escape.jiang 2>"$work/escape.err"; then exit 1; fi
 grep -qx borrowed_value_escape "$work/escape.err"
 "$JIANGC" --function swap_pair --check test/lang/lifetime/check/init_lifetime_paths.jiang
@@ -911,9 +911,9 @@ grep -qx return_lifetime_source_not_allowed "$work/swap.err"
 
 # 检查调用方按需取得的写回来源。签名检查不要求声明提供函数体。
 writeback=test/rebuild/run/writeback_forward.jiang
-"$JIANGC" --function update --dump-lang -o "$work/writeback.lang" "$writeback"
-test "$(grep -c '^jiang.lang.func(' "$work/writeback.lang")" -eq 1
-test "$(grep -c 'jiang.lang.call(' "$work/writeback.lang")" -eq 2
+"$JIANGC" --function update --dump-sema -o "$work/writeback.sema" "$writeback"
+test "$(grep -c '^jiang.sema.func(' "$work/writeback.sema")" -eq 1
+test "$(grep -c 'jiang.sema.call(' "$work/writeback.sema")" -eq 2
 "$JIANGC" --emit-llvm -o "$work/writeback.ll" "$writeback"
 grep -Eq '^define internal ptr @f[0-9]+[(]ptr %v0, ptr %v1[)]' "$work/writeback.ll"
 if "$JIANGC" --function main --check test/rebuild/fail/writeback_bad.jiang 2>"$work/writeback.err"; then exit 1; fi
@@ -921,10 +921,10 @@ grep -qx borrowed_value_escape "$work/writeback.err"
 "$JIANGC" --function projected_return_targets --check test/lang/lifetime/check/projected_return_life_target.jiang
 
 rebound=test/rebuild/run/rebound_forward.jiang
-"$JIANGC" --function select --dump-lang -o "$work/rebound.lang" "$rebound"
-test "$(grep -c '^jiang.lang.func(' "$work/rebound.lang")" -eq 1
-grep -q 'jiang.ownership.reborrow_slot(' "$work/rebound.lang"
-grep -q 'jiang.place.store(' "$work/rebound.lang"
+"$JIANGC" --function select --dump-sema -o "$work/rebound.sema" "$rebound"
+test "$(grep -c '^jiang.sema.func(' "$work/rebound.sema")" -eq 1
+grep -q 'jiang.ownership.reborrow_slot(' "$work/rebound.sema"
+grep -q 'jiang.place.store(' "$work/rebound.sema"
 "$JIANGC" --emit-llvm -o "$work/rebound.ll" "$rebound"
 for sample in back_bad mixed_read weak; do
   if "$JIANGC" --function choose --check "test/rebuild/fail/rebound_$sample.jiang" 2>"$work/rebound.err"; then
@@ -935,11 +935,11 @@ done
 
 # 静态地址经原有位置和借用操作逐层下降。引用初值不能引用 SSA 临时量或依赖启动代码。
 static_ref=test/rebuild/run/static_ref_nested.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" "--dump-$stage" -o "$work/static-ref.$stage" "$static_ref"
 done
-grep -Fq 'jiang.place.global() #core.mem.binding<@target,' "$work/static-ref.lang"
-grep -Fq 'jiang.ownership.borrow(' "$work/static-ref.lang"
+grep -Fq 'jiang.place.global() #core.mem.binding<@target,' "$work/static-ref.sema"
+grep -Fq 'jiang.ownership.borrow(' "$work/static-ref.sema"
 grep -Fq 'core.mem.address_of() #core.mem.binding<@rows,' "$work/static-ref.core"
 grep -Fq 'llvm.global() #core.mem.binding<@target,' "$work/static-ref.llvm"
 "$JIANGC" --emit-llvm -o "$work/static-ref.ll" "$static_ref"
@@ -949,18 +949,18 @@ if grep -Eq 'global_ctors|^@g[0-9]+ = .*%v' "$work/static-ref.ll"; then exit 1; 
 if grep -Eq '^@g[0-9]+' "$work/const-value.ll"; then exit 1; fi
 "$JIANGC" --emit-llvm -o "$work/const-module.ll" test/rebuild/run/static_ref_module.jiang
 test "$(grep -Ec '^@g[0-9]+ = internal constant i(32|64) 32$' "$work/const-module.ll")" -eq 1
-"$JIANGC" --function view --dump-lang -o "$work/const-view.lang" test/rebuild/run/static_ref_late.jiang
-grep -Fq 'jiang.place.address_of() #core.mem.binding<@answer,' "$work/const-view.lang"
-test "$(grep -c '^jiang.lang.func(' "$work/const-view.lang")" -eq 1
+"$JIANGC" --function view --dump-sema -o "$work/const-view.sema" test/rebuild/run/static_ref_late.jiang
+grep -Fq 'jiang.place.address_of() #core.mem.binding<@answer,' "$work/const-view.sema"
+test "$(grep -c '^jiang.sema.func(' "$work/const-view.sema")" -eq 1
 if "$JIANGC" --emit-llvm -o "$work/no-ref.ll" test/rebuild/fail/static_ref_runtime_read.jiang \
   2>"$work/static-ref.err"; then exit 1; fi
 grep -qx comptime_global_not_supported "$work/static-ref.err"
 test ! -e "$work/no-ref.ll"
 
 # 切片元素的来源通过子区间和索引传播。全局视图按原数组的元素大小计算常量偏移。
-"$JIANGC" --function first --dump-lang -o "$work/sub.lang" test/rebuild/run/slice_leaf_sub.jiang
-grep -Fq 'jiang.ownership.subslice(' "$work/sub.lang"
-grep -Fq 'jiang.ownership.slice_index(' "$work/sub.lang"
+"$JIANGC" --function first --dump-sema -o "$work/sub.sema" test/rebuild/run/slice_leaf_sub.jiang
+grep -Fq 'jiang.ownership.subslice(' "$work/sub.sema"
+grep -Fq 'jiang.ownership.slice_index(' "$work/sub.sema"
 if "$JIANGC" --function first --check test/rebuild/fail/slice_leaf_wrong_sub.jiang \
   2>"$work/sub.err"; then exit 1; fi
 grep -qx return_lifetime_source_not_allowed "$work/sub.err"
@@ -970,23 +970,23 @@ grep -Eq '^@g.*getelementptr \(\{ \{ ptr, i64 \} \}, ptr @g[0-9]+, i64 1\), i64 
 if grep -Eq 'global_ctors|^@g[0-9]+ = .*%v' "$work/views.ll"; then exit 1; fi
 
 # 按值移动、字段传参和写回的子借用在所有权方言中保持可区分。
-"$JIANGC" --function change --dump-lang -o "$work/view-call.lang" test/rebuild/run/view_field_via.jiang
-test "$(grep -Fc 'jiang.ownership.reborrow_slot(' "$work/view-call.lang")" -eq 2
-if grep -Fq 'jiang.ownership.move' "$work/view-call.lang"; then exit 1; fi
-"$JIANGC" --function exercise --dump-lang -o "$work/view-move.lang" test/rebuild/run/view_field_source.jiang
-grep -Fq 'jiang.ownership.move_slice(' "$work/view-move.lang"
-"$JIANGC" --function exercise --dump-lang -o "$work/view-reset.lang" test/rebuild/run/view_field_release.jiang
-grep -Fq 'jiang.ownership.reborrow_slice(' "$work/view-reset.lang"
+"$JIANGC" --function change --dump-sema -o "$work/view-call.sema" test/rebuild/run/view_field_via.jiang
+test "$(grep -Fc 'jiang.ownership.reborrow_slot(' "$work/view-call.sema")" -eq 2
+if grep -Fq 'jiang.ownership.move' "$work/view-call.sema"; then exit 1; fi
+"$JIANGC" --function exercise --dump-sema -o "$work/view-move.sema" test/rebuild/run/view_field_source.jiang
+grep -Fq 'jiang.ownership.move_slice(' "$work/view-move.sema"
+"$JIANGC" --function exercise --dump-sema -o "$work/view-reset.sema" test/rebuild/run/view_field_release.jiang
+grep -Fq 'jiang.ownership.reborrow_slice(' "$work/view-reset.sema"
 if "$JIANGC" --function exercise --check test/rebuild/fail/view_field_parent.jiang \
   2>"$work/view-reset.err"; then exit 1; fi
 grep -qx mutable_borrow_conflict "$work/view-reset.err"
 
 # 所有者替换和作用域结束各析构一次。检查所选函数时也须验证依赖的借用写回。
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function exercise "--dump-$stage" -o "$work/owner.$stage" test/rebuild/run/owner_loan_drop.jiang
 done
-grep -Fq 'jiang.ownership.pointee(' "$work/owner.lang"
-test "$(grep -Fc 'jiang.ownership.drop(' "$work/owner.lang")" -eq 2
+grep -Fq 'jiang.ownership.pointee(' "$work/owner.sema"
+test "$(grep -Fc 'jiang.ownership.drop(' "$work/owner.sema")" -eq 2
 test "$(grep -Fc 'core.func.call(' "$work/owner.core")" -eq 2
 test "$(grep -Fc 'llvm.heap_free(' "$work/owner.llvm")" -eq 2
 if "$JIANGC" --function main --check test/lang/ownership/fail/owner_borrow_external_store.jiang \
@@ -999,10 +999,10 @@ grep -qx borrowed_value_escape "$work/owner-return.err"
 # 字符保留独立类型。字符串的三个使用位置共享同一个带哨兵的静态数组。
 "$JIANGC" --dump-signatures --function choose -o "$work/char.sig" test/rebuild/run/literal_choose.jiang
 grep -Fq '!core.aggregate.tag<@builtin.Char, !core.arith.ui<32>>' "$work/char.sig"
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" "--dump-$stage" -o "$work/string.$stage" test/rebuild/run/literal_pool.jiang
 done
-grep -Fq 'jiang.ownership.borrow_slice(' "$work/string.lang"
+grep -Fq 'jiang.ownership.borrow_slice(' "$work/string.sema"
 grep -Fq 'core.mem.pointer_index(' "$work/string.core"
 grep -Fq 'llvm.pointer_index(' "$work/string.llvm"
 "$JIANGC" --emit-llvm -o "$work/string.ll" test/rebuild/run/literal_pool.jiang
@@ -1030,13 +1030,13 @@ grep -Fq 'call { i64, i1 } @llvm.umul.with.overflow.i64(' "$work/buffer.ll"
 grep -Fq 'call void @free(' "$work/buffer.ll"
 
 # 拥有者的清理在源方言按存活标记执行。后缀保留哨兵，任意区间不能伪造该保证。
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" --function exercise "--dump-$stage" -o "$work/owned.$stage" test/rebuild/run/owned_slice_nested.jiang
   "$JIANGC" --function exercise "--dump-$stage" -o "$work/tail.$stage" test/rebuild/run/owned_slice_tail.jiang
   grep -Fq '!core.mem.owned_slice<' "$work/owned.$stage"
 done
-grep -Fq 'jiang.ownership.cleanup_slice(' "$work/owned.lang"
-grep -Fq 'jiang.ownership.suffix(' "$work/tail.lang"
+grep -Fq 'jiang.ownership.cleanup_slice(' "$work/owned.sema"
+grep -Fq 'jiang.ownership.suffix(' "$work/tail.sema"
 for op in heap_alloc borrow_slice slice_index heap_free; do
   grep -Fq "core.mem.$op(" "$work/owned.core"
   grep -Fq "llvm.$op(" "$work/owned.llvm"
@@ -1049,10 +1049,10 @@ grep -Fq 'load { ptr, i64 }' "$work/owned.ll"
 grep -Fq 'call void @free(' "$work/owned.ll"
 
 static=test/rebuild/run/static_init.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" "--dump-$stage" -o "$work/static.$stage" "$static"
 done
-grep -Fq 'jiang.place.global() #core.mem.binding<@counter,' "$work/static.lang"
+grep -Fq 'jiang.place.global() #core.mem.binding<@counter,' "$work/static.sema"
 grep -Fq 'core.mem.address_of() #core.mem.binding<@counter,' "$work/static.core"
 grep -Fq 'llvm.global() #core.mem.binding<@counter,' "$work/static.llvm"
 "$JIANGC" --emit-llvm -o "$work/static.ll" "$static"
@@ -1065,10 +1065,10 @@ grep -qx comptime_global_not_supported "$work/global.err"
 test ! -e "$work/no-global"
 
 deferred=test/rebuild/run/deferred.jiang
-"$JIANGC" --function choose --dump-lang -o "$work/deferred.lang" "$deferred"
+"$JIANGC" --function choose --dump-sema -o "$work/deferred.sema" "$deferred"
 "$JIANGC" --function choose --dump-core -o "$work/deferred.core" "$deferred"
 "$JIANGC" --emit-llvm -o "$work/deferred.ll" "$deferred"
-grep -Fq 'jiang.place.uninit()' "$work/deferred.lang"
+grep -Fq 'jiang.place.uninit()' "$work/deferred.sema"
 grep -Fq 'core.mem.alloc()' "$work/deferred.core"
 test "$(grep -c ' = alloca ' "$work/deferred.ll")" -eq 1
 test "$(grep -c '  store ' "$work/deferred.ll")" -eq 2
@@ -1140,45 +1140,45 @@ grep -Fq ' = inttoptr i' "$work/ptr.ll"
 # 泛型体只暴露到 Jiang 层。每组实参只发射一次，模板内部的未使用调用不请求具体函数体。
 src=test/rebuild/run/generic_function_recursive.jiang
 "$JIANGC" --function left --dump-signatures -o "$work/generic.sig" "$src"
-grep -Fq '!jiang.lang.param<@left::@T>' "$work/generic.sig"
-"$JIANGC" --function left --dump-lang -o "$work/generic.lang" "$src"
-grep -Fq 'jiang.lang.call(' "$work/generic.lang"
+grep -Fq '!jiang.sema.param<@left::@T>' "$work/generic.sig"
+"$JIANGC" --function left --dump-sema -o "$work/generic.sema" "$src"
+grep -Fq 'jiang.sema.call(' "$work/generic.sema"
 "$JIANGC" --dump-core -o "$work/generic.core" "$src"
 test "$(grep -c '^core.func.func(' "$work/generic.core")" -eq 5
-if grep -Fq 'jiang.lang.param' "$work/generic.core"; then exit 1; fi
+if grep -Fq 'jiang.sema.param' "$work/generic.core"; then exit 1; fi
 "$JIANGC" --dump-core -o "$work/demand.core" test/rebuild/run/generic_function_demand.jiang
 test "$(grep -c '^core.func.func(' "$work/demand.core")" -eq 2
 if grep -Fq '@unused' "$work/demand.core"; then exit 1; fi
 
-"$JIANGC" --function width --dump-lang -o "$work/width.lang" test/rebuild/run/generic_function_layout.jiang
-grep -Fq 'jiang.lang.layout(' "$work/width.lang"
+"$JIANGC" --function width --dump-sema -o "$work/width.sema" test/rebuild/run/generic_function_layout.jiang
+grep -Fq 'jiang.sema.layout(' "$work/width.sema"
 "$JIANGC" --dump-core -o "$work/width.core" test/rebuild/run/generic_function_layout.jiang
-if grep -Fq 'jiang.lang.layout(' "$work/width.core"; then exit 1; fi
+if grep -Fq 'jiang.sema.layout(' "$work/width.core"; then exit 1; fi
 
 # 约束决定模板中的移动语义，绑定可复制的整数不能改写为隐式复制。
 src=test/rebuild/run/where_recursive.jiang
-"$JIANGC" --dump-lang -o "$work/recursive.lang" "$src"
-test "$(grep -c 'jiang.lang.layout(' "$work/recursive.lang")" -eq 1
-test "$(grep -c '!core.arith.ui<8> = jiang.ownership.move(' "$work/recursive.lang")" -eq 2
+"$JIANGC" --dump-sema -o "$work/recursive.sema" "$src"
+test "$(grep -c 'jiang.sema.layout(' "$work/recursive.sema")" -eq 1
+test "$(grep -c '!core.arith.ui<8> = jiang.ownership.move(' "$work/recursive.sema")" -eq 2
 "$JIANGC" --dump-core -o "$work/recursive.core" "$src"
 test "$(grep -c '^core.func.func(' "$work/recursive.core")" -eq 5
-if grep -Eq 'jiang.lang.(layout|param)' "$work/recursive.core"; then exit 1; fi
+if grep -Eq 'jiang.sema.(layout|param)' "$work/recursive.core"; then exit 1; fi
 "$JIANGC" --dump-core -o "$work/nested.core" test/rebuild/run/where_nested_layout.jiang
 test "$(grep -c '^core.func.func(.*@size::@instance' "$work/nested.core")" -eq 4
-if grep -Eq 'jiang.lang.(layout|param)' "$work/nested.core"; then exit 1; fi
+if grep -Eq 'jiang.sema.(layout|param)' "$work/nested.core"; then exit 1; fi
 
 # 临时求值区域同时展示语言操作和公共操作。普通输出只保留已物化的结果。
 src=test/rebuild/run/comptime_pass_call.jiang
 "$JIANGC" --dump-comptime -o "$work/request.ir" "$src"
-grep -Fxq 'jiang.lang.comptime() {' "$work/request.ir"
+grep -Fxq 'jiang.sema.comptime() {' "$work/request.ir"
 grep -Fxq 'core.func.initializer() {' "$work/request.ir"
-grep -F 'jiang.lang.call(' "$work/request.ir" | grep -Fq 'signature<@add,'
+grep -F 'jiang.sema.call(' "$work/request.ir" | grep -Fq 'signature<@add,'
 grep -F 'core.func.call(' "$work/request.ir" | grep -Fq 'signature<@add,'
-grep -Fq 'jiang.lang.add(' "$work/request.ir"
+grep -Fq 'jiang.sema.add(' "$work/request.ir"
 grep -Fq 'core.arith.addi(' "$work/request.ir"
 "$JIANGC" --function main --dump-core -o "$work/folded.core" "$src"
 grep -Fq 'bits(42)' "$work/folded.core"
-if grep -Eq 'jiang.lang.comptime|core.func.(call|initializer)' "$work/folded.core"; then exit 1; fi
+if grep -Eq 'jiang.sema.comptime|core.func.(call|initializer)' "$work/folded.core"; then exit 1; fi
 "$JIANGC" --dump-comptime -o "$work/demand.ir" test/rebuild/run/comptime_pass_demand.jiang
 grep -Fq 'core.func.func() #core.func.signature<@next,' "$work/demand.ir"
 if grep -Fq 'core.func.func() #core.func.signature<@unused,' "$work/demand.ir"; then exit 1; fi
@@ -1190,62 +1190,62 @@ grep -qx comptime_recursion_limit "$work/depth.err"
 
 # 常量槽在模板中保留声明符号。相同值的编译期调用与运行期调用只发射一份函数。
 src=test/lang/generic/run/const_generic_forwarding.jiang
-"$JIANGC" --function leaf --dump-lang -o "$work/leaf.lang" "$src"
-grep -Fq 'jiang.lang.const_read()' "$work/leaf.lang"
-grep -Fq '@leaf::@N' "$work/leaf.lang"
+"$JIANGC" --function leaf --dump-sema -o "$work/leaf.sema" "$src"
+grep -Fq 'jiang.sema.const_read()' "$work/leaf.sema"
+grep -Fq '@leaf::@N' "$work/leaf.sema"
 "$JIANGC" --dump-core -o "$work/leaf.core" "$src"
 test "$(grep -c '^core.func.func(.*@leaf::@instance' "$work/leaf.core")" -eq 3
 test "$(grep -c '^core.func.func(' "$work/leaf.core")" -eq 10
-if grep -Eq 'jiang.lang.(const_read|const_param)' "$work/leaf.core"; then exit 1; fi
+if grep -Eq 'jiang.sema.(const_read|const_param)' "$work/leaf.core"; then exit 1; fi
 src=test/lang/generic/run/const_generic_array_param_identity.jiang
-"$JIANGC" --function first --dump-lang -o "$work/array_param.lang" "$src"
-grep -Fq '!jiang.lang.array<' "$work/array_param.lang"
-grep -Fq 'jiang.place.index(' "$work/array_param.lang"
+"$JIANGC" --function first --dump-sema -o "$work/array_param.sema" "$src"
+grep -Fq '!jiang.sema.array<' "$work/array_param.sema"
+grep -Fq 'jiang.place.index(' "$work/array_param.sema"
 "$JIANGC" --dump-core -o "$work/array_param.core" "$src"
 grep -Fq '!core.aggregate.array<' "$work/array_param.core"
-if grep -Eq 'jiang.lang.(array|const_param)' "$work/array_param.core"; then exit 1; fi
+if grep -Eq 'jiang.sema.(array|const_param)' "$work/array_param.core"; then exit 1; fi
 
 # 枚举形参先读取底层整数，再恢复名义标签。具名常量和限定成员共享同一绑定。
 src=test/rebuild/run/enum_arg_identity.jiang
-"$JIANGC" --function score --dump-lang -o "$work/enum_arg.lang" "$src"
-grep -F 'jiang.lang.const_read()' "$work/enum_arg.lang" | grep -Fq '!core.aggregate.tag<@Kind, !core.arith.si<8>>'
+"$JIANGC" --function score --dump-sema -o "$work/enum_arg.sema" "$src"
+grep -F 'jiang.sema.const_read()' "$work/enum_arg.sema" | grep -Fq '!core.aggregate.tag<@Kind, !core.arith.si<8>>'
 "$JIANGC" --dump-core -o "$work/enum_arg.core" "$src"
 test "$(grep -c '^core.func.func(.*@score::@instance' "$work/enum_arg.core")" -eq 1
 grep -Fq 'core.aggregate.tag(' "$work/enum_arg.core"
-if grep -Eq 'jiang.lang.(const_read|const_param)' "$work/enum_arg.core"; then exit 1; fi
+if grep -Eq 'jiang.sema.(const_read|const_param)' "$work/enum_arg.core"; then exit 1; fi
 
 # 模板保留成员的符号读取。具体绑定后，构造和匹配使用相同的判别值。
 src=test/rebuild/run/generic_sum_deferred.jiang
-"$JIANGC" --function read --dump-lang -o "$work/sum.lang" "$src"
-test "$(grep -c 'jiang.lang.const_read().*@Level::@instance.*::@next' "$work/sum.lang")" -eq 2
+"$JIANGC" --function read --dump-sema -o "$work/sum.sema" "$src"
+test "$(grep -c 'jiang.sema.const_read().*@Level::@instance.*::@next' "$work/sum.sema")" -eq 2
 "$JIANGC" --dump-core -o "$work/sum.core" "$src"
 test "$(grep -c '^core.func.func(.*@read::@instance' "$work/sum.core")" -eq 2
 test "$(grep -c 'core.aggregate.inject(' "$work/sum.core")" -eq 2
 for n in 11 21; do
     test "$(grep -Fc "bits($n)" "$work/sum.core")" -eq 2
 done
-if grep -Eq 'jiang.lang.(const_read|const_param|layout)' "$work/sum.core"; then exit 1; fi
+if grep -Eq 'jiang.sema.(const_read|const_param|layout)' "$work/sum.core"; then exit 1; fi
 
 # 常量不同的结构体保留不同的成员。编译期与运行期使用同一绑定时只产生一个定义。
 "$JIANGC" --dump-core -o "$work/records.core" test/rebuild/run/nominal_method.jiang
 test "$(grep -c '^core.func.func(.*@Wrap::@instance.*::@sum' "$work/records.core")" -eq 2
 "$JIANGC" --dump-core -o "$work/comptime_method.core" test/rebuild/run/nominal_comptime.jiang
 test "$(grep -c '^core.func.func(.*@Add::@instance.*::@result' "$work/comptime_method.core")" -eq 1
-if grep -Eq 'jiang.lang.(param|const_read|const_param)' "$work/records.core" "$work/comptime_method.core"; then
+if grep -Eq 'jiang.sema.(param|const_read|const_param)' "$work/records.core" "$work/comptime_method.core"; then
   exit 1
 fi
 
 src=test/rebuild/run/calls.jiang
-for stage in ast lang core llvm; do
+for stage in ast sema core llvm; do
   "$JIANGC" "--dump-$stage" -o "$work/$stage.txt" "$src"
 done
 grep -q 'function_decl' "$work/ast.txt"
-grep -q 'jiang.lang.call(' "$work/lang.txt"
+grep -q 'jiang.sema.call(' "$work/sema.txt"
 grep -q 'core.arith.addi(' "$work/core.txt"
 grep -q 'core.func.call(' "$work/core.txt"
 grep -q 'llvm.call(' "$work/llvm.txt"
 grep -q 'llvm.return(' "$work/llvm.txt"
-if grep -q 'jiang.lang[.]' "$work/core.txt" "$work/llvm.txt"; then
+if grep -q 'jiang.sema[.]' "$work/core.txt" "$work/llvm.txt"; then
   echo "unexpected source operation after conversion" >&2
   exit 1
 fi
@@ -1263,13 +1263,13 @@ grep -q 'phi i8 ' "$work/scalars.ll"
 grep -q 'zext i8 ' "$work/scalars.ll"
 
 src=test/rebuild/run/storage.jiang
-for stage in lang core llvm; do
+for stage in sema core llvm; do
   "$JIANGC" "--dump-$stage" -o "$work/storage-$stage.txt" "$src"
 done
-grep -q 'jiang.place.parameter(' "$work/storage-lang.txt"
-grep -q 'jiang.place.local(' "$work/storage-lang.txt"
-grep -q 'jiang.ownership.copy(' "$work/storage-lang.txt"
-grep -q 'jiang.place.store(' "$work/storage-lang.txt"
+grep -q 'jiang.place.parameter(' "$work/storage-sema.txt"
+grep -q 'jiang.place.local(' "$work/storage-sema.txt"
+grep -q 'jiang.ownership.copy(' "$work/storage-sema.txt"
+grep -q 'jiang.place.store(' "$work/storage-sema.txt"
 for op in alloc_init load store; do
   grep -q "core.mem.$op(" "$work/storage-core.txt"
   grep -q "llvm.$op(" "$work/storage-llvm.txt"
