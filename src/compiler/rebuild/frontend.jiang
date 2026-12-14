@@ -96,6 +96,8 @@ struct Declaration: Copyable {
     ast.AstId? block;
     ir.Attribute signature;
     ir.OperationName call;
+    // 匿名函数在表达式处完成语义检查，按需从同一份源 IR 转换。
+    Int? source_body! = null;
     Int? compiled! = null;
     Bool requires_unsafe;
     Bool preparing! = false;
@@ -141,6 +143,7 @@ enum Bound: Copyable {
     constant(scalar.Constant value),
     deferred(ir.Value value, sema.ConstArg parameter),
     runtime,
+    captured,
 }
 
 struct PatternTest: Copyable {
@@ -172,6 +175,7 @@ struct FunctionScope: Movable {
     ir.Type? result!;
     Bool in_unsafe! = false;
     Bool evaluating! = false;
+    Bool anonymous! = false;
     Bool selecting! = false;
     Bool explicit_block! = false;
     Bool global_initializer! = false;
@@ -252,6 +256,7 @@ public struct Frontend: Movable {
     schema.Table schemas!;
     ownership.regions.Contracts contracts!;
     list.ArrayList<ir.Location> defaults!;
+    list.ArrayList<ir.Body> anonymous! = list.ArrayList<ir.Body>();
     list.ArrayList<ir.Body> compiled!;
     list.ArrayList<(Int, ast.AstId, Bool)> place_uses!;
     Int evaluation_depth! = 0;
@@ -3688,7 +3693,7 @@ public struct Frontend: Movable {
         locals.in_unsafe = in_unsafe;
         // 保留同名遮蔽，但不能把外层函数的 SSA 值带入独立的求值区域。
         for item in outer {
-            if item.value is .constant(_) { locals.bindings.add(item); }
+            if item.value is .constant(_) || item.value is .captured { locals.bindings.add(item); }
             else { locals.bindings.add(Binding(name = item.name, value = .runtime)); }
         }
         _ ok = self.return_value(p, body$.mut_ref(), block$.mut_ref(), locals$.mut_ref(), id, id);
@@ -3759,6 +3764,10 @@ public struct Frontend: Movable {
     }
 
     ir.Body function_body(self, convert.Pipeline&! p, Declaration f) {
+        if f.source_body is .some(index) {
+            ir.Replacement[0] empty = [];
+            return self.anonymous.ref_at(index).clone_with(p.ctx$.mut_ref(), empty[..]);
+        }
         ir.Attribute[1] attrs = [f.signature];
         return ir.Body.create(p.ctx$.mut_ref(), p.source.func, self.location(f.name), attrs[..]);
     }
@@ -3938,6 +3947,7 @@ public struct Frontend: Movable {
     }
 
     Bool check_body(Self&! self, convert.Pipeline&! p, Declaration f, ir.Body&! body, Output output) {
+        if (f.source_body != null) { return self.lower_checked(p, body, output, null); }
         _ outer = self.active;
         _ outer_types = self.local_types;
         self.local_types = f.local_types;
@@ -4201,7 +4211,8 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope&! locals,
         ast.AstId name, ir.Value value, Bool mutable_binding, Bool parameter, Int start
     ) {
-        if (self.lookup(locals, name, start) != null) {
+        _ discard = parameter && self.unit().get(name).data is .lambda_param(_);
+        if (!discard && self.lookup(locals, name, start) != null) {
             return self.reject(name, "duplicate_def", "duplicate binding");
         }
         ir.Value bound! = value;
@@ -4236,7 +4247,7 @@ public struct Frontend: Movable {
                     p.element(t) == null, self.location(name))) { return false; }
             }
         }
-        locals.bindings.add(Binding(name = name, value = result, scope = locals.scope));
+        locals.bindings.add(Binding(name = if discard { null } else { name }, value = result, scope = locals.scope));
         return true;
     }
 
@@ -4642,6 +4653,7 @@ public struct Frontend: Movable {
             guard self.global_value(p, index, id) is .some(c) else { return null; }
             return self.constants.materialize(p, body, block, c, loc);
         }
+        if binding is .captured { self.capture_error(id); return null; }
         self.runtime_capture(locals, id);
         return null;
     }
@@ -7312,7 +7324,7 @@ public struct Frontend: Movable {
         if (self.is_null(id)) { return p.wrap(body, block$.get(), target, null, loc); }
         _ data = self.unit().get(id).data;
         // 分支和块把完整的目标类型传递给各个出口，其他表达式按最内层类型解析字面量和成员简写。
-        if data is .block(_) || data is .if_expr(_) || data is .switch_expr(_) {
+        if data is .block(_) || data is .if_expr(_) || data is .switch_expr(_) || data is .lambda_expr(_) {
             return self.build_expression(p, body, block, locals, id, hint, mode);
         }
         ir.Type expected! = inner;
@@ -7550,6 +7562,11 @@ public struct Frontend: Movable {
             locals.in_unsafe = outer;
             if (value != null) { locals.drops.emit(p, body, block, depth, self.location(id)); }
             locals.leave(body, parent, depth);
+            if hint is .some(t) && func.is_pointer(p.ctx$.ref(), t)
+                && value is .some(v) && !func.is_pointer(p.ctx$.ref(), body.type_of(v)) {
+                self.reject(id, "block_requires_lambda_arrow", "use => to introduce a lambda body");
+                return null;
+            }
             return value;
         }
         if data is .if_expr(branch) {
@@ -7565,6 +7582,9 @@ public struct Frontend: Movable {
             return self.type_query(p, body, block$.get(), locals, id, call);
         }
         if data is .implicit_call(call) { return self.implicit(p, body, block, locals, id, call); }
+        if data is .lambda_expr(lambda) {
+            return self.lambda_value(p, body, block$.get(), locals, id, lambda, hint);
+        }
         guard data is .call(call) else { self.unsupported(id); return null; }
         _ callee = self.unit().get(call.callee).data;
         if callee is .call(_) || callee is .index_expr(_) {
@@ -7590,6 +7610,7 @@ public struct Frontend: Movable {
         }
         ast.AstRange rest! = ast.AstRange();
         if self.receiver(p, locals, call.callee, rest$.mut_ref()) is .some(binding) {
+            if binding is .captured { self.capture_error(call.callee); return null; }
             if (self.callable_path(p, body, binding, rest) != null) {
                 return self.indirect_call(p, body, block, locals, id, call);
             }
@@ -7906,11 +7927,7 @@ public struct Frontend: Movable {
         for Int i in 0..call.args.length {
             _ id = self.unit().child_at(call.args, i);
             guard self.unit().get(id).data is .call_arg(arg) else { return null; }
-            Int n! = i + offset;
-            if arg.label is .some(label) {
-                guard self.parameter_index(f, offset, label) is .some(slot) else { return null; }
-                n = slot;
-            }
+            guard self.argument_slot(f, offset, i, arg) is .some(n) else { return null; }
             _ formal = p.ctx.input(sig, n);
             if (!self.dependent(p, formal)) { continue; }
             _ known = if evidence is .some(types) { types[i] } else { self.argument_type(p, body, locals, arg.value) };
@@ -7926,8 +7943,7 @@ public struct Frontend: Movable {
             _ id = self.unit().child_at(call.args, i);
             guard self.unit().get(id).data is .call_arg(arg)
                 && self.literal_type(p, arg.value) is .some(t) else { continue; }
-            _ n = if arg.label is .some(label) { self.parameter_index(f, offset, label)$.some() }
-                else { i + offset };
+            _ n = self.argument_slot(f, offset, i, arg)$.some();
             self.match_type(p, inference$.mut_ref(), p.ctx.input(sig, n), t);
         }
         return inference.bind(p.ctx$.mut_ref());
@@ -8459,6 +8475,12 @@ public struct Frontend: Movable {
         return null;
     }
 
+    /// 推导、重载筛选和实际调用共用形参位置。尾随 lambda 绑定最后一个形参，可跳过中间的默认值。
+    Int? argument_slot(self, Declaration f, Int offset, Int i, ast.CallArgData arg) {
+        if arg.label is .some(label) { return self.parameter_index(f, offset, label); }
+        return if arg.trailing { f.params.length - 1 } else { offset + i };
+    }
+
     /// 位置和标签先决定实参绑定。只有构造目标和隐式接收者占用调用方未书写的首个位置。
     Bool matches_arguments(self, Declaration f, ast.AstRange args, Int offset) {
         if (args.length + offset > f.params.length) { return false; }
@@ -8466,7 +8488,10 @@ public struct Frontend: Movable {
         Bool named! = false;
         for Int i in 0..args.length {
             _ id = self.unit().child_at(args, i);
-            if self.unit().get(id).data is .call_arg(arg) && arg.label != null { named = true; break; }
+            if self.unit().get(id).data is .call_arg(arg) && (arg.label != null || arg.trailing) {
+                named = true;
+                break;
+            }
         }
         if (!named) { return args.length + offset >= f.required; }
         list.ArrayList<Bool> supplied! = list.ArrayList<Bool>(f.params.length);
@@ -8474,11 +8499,7 @@ public struct Frontend: Movable {
         for Int i in 0..args.length {
             _ id = self.unit().child_at(args, i);
             guard self.unit().get(id).data is .call_arg(arg) else { return false; }
-            Int n! = i + offset;
-            if arg.label is .some(label) {
-                guard self.parameter_index(f, offset, label) is .some(index) else { return false; }
-                n = index;
-            }
+            guard self.argument_slot(f, offset, i, arg) is .some(n) else { return false; }
             if (supplied.get(n)) { return false; }
             supplied.set(n, true);
         }
@@ -8491,12 +8512,17 @@ public struct Frontend: Movable {
         return true;
     }
 
-    /// 空数组和省略枚举名的成员依赖候选上下文。探测时不能为不匹配的候选发出诊断。
+    /// 依赖上下文的表达式只匹配候选形状，选定目标后再检查 lambda 体。
     Int? contextual_match(self, convert.Pipeline& p, ast.AstId id, ir.Type expected) {
         _ data = self.unit().get(id).data;
         if data is .literal(lit) {
             _ length = if lit.kind == .string_lit { self.store.symbols.text(lit.symbol_id$.some()).length } else { 0 };
             return matching.literal(p, expected, lit.kind, length);
+        }
+        if data is .lambda_expr(lambda) {
+            guard func.is_pointer(p.ctx$.ref(), expected)
+                && p.ctx.arguments(expected).length == lambda.params.length + 1 else { return null; }
+            return overload.score(.exact);
         }
         ir.Type t! = expected;
         while p.optional_element(t) is .some(inner) { t = inner; }
@@ -8564,8 +8590,7 @@ public struct Frontend: Movable {
         for Int i in 0..args.length {
             _ id = self.unit().child_at(args, i);
             guard self.unit().get(id).data is .call_arg(arg) else { return null; }
-            _ slot = if arg.label is .some(label) { self.parameter_index(f, offset, label)$.some() }
-                else { i + offset };
+            _ slot = self.argument_slot(f, offset, i, arg)$.some();
             _ formal = p.ctx.input(sig, slot);
             _ expected = if binding is .some(b) { self.candidate_type(p, formal, b) } else { formal };
             _ context = self.unit().get(arg.value).data is .literal(_) || types[i] == null;
@@ -8927,6 +8952,88 @@ public struct Frontend: Movable {
         return names.Target.methods(t, name, null);
     }
 
+    Bool capture_error(Self&! self, ast.AstId id) {
+        return self.reject(id, "rawfn_lambda_captures", "RawFn lambda cannot capture local values");
+    }
+
+    /// 同一默认实参可被检查及调用多次。即使函数类型相同，不同模板实例也可能引用不同的常量。
+    Int lambda_declaration(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, ast.LambdaData lambda, ir.Type t
+    ) {
+        std.StringBuilder label! = std.StringBuilder();
+        label.append("lambda.");
+        label.append(id.index);
+        if self.active is .some(scope) && scope.binding is .some(binding) {
+            label.append(".");
+            label.append(binding.key(p.ctx$.mut_ref()).index);
+        }
+        if self.symbols.local(p.ctx$.ref(), self.current, null, label.slice()) is .some(existing)
+            && self.symbols.target(existing) is .function(index) { return index; }
+        _ index = self.functions.len();
+        _ symbol = self.symbols.declare(p.ctx$.mut_ref(), self.current, label.slice(), .function(index), false)$.some();
+        list.ArrayList<ir.Type> inputs! = list.ArrayList<ir.Type>(lambda.params.length);
+        for Int i in 0..lambda.params.length { inputs.add(func.component(p.ctx$.ref(), t, i + 1)$.some()); }
+        _ result = func.component(p.ctx$.ref(), t, 0)$.some();
+        _ signature = func.signature(p.ctx$.mut_ref(), symbol, result, inputs.slice());
+        _ call = p.call(inputs.slice(), result);
+        self.functions.add(Declaration(owner = self.current, name = id, params = lambda.params, block = lambda.body,
+            required = lambda.params.length, record = null, constructor = false, requires_unsafe = false,
+            subject = self.method_subject, condition = self.assumed, extension = self.body_group,
+            signature = signature, call = call));
+        return index;
+    }
+
+    /// 匿名函数继承词法类型环境。外层局部名字只用于识别捕获，不把 SSA 值引入独立的函数体。
+    Bool check_lambda(
+        Self&! self, convert.Pipeline&! p, FunctionScope& outer, Int index
+    ) {
+        _ f = self.functions.get(index);
+        if (f.source_body != null) { return true; }
+        FunctionScope locals! = FunctionScope(p.ctx.output(p.ctx.signature(f.call), 0));
+        locals.anonymous = true;
+        locals.record = outer.record;
+        for item in outer.bindings.slice() {
+            if (item.name == null) { continue; }
+            locals.bindings.add(Binding(name = item.name, value = .captured, destructor_self = item.destructor_self));
+        }
+        ir.Body body! = self.function_body(p, f);
+        if (!self.build_checked(p, f, body$.mut_ref(), .check, locals$.mut_ref())) { return false; }
+        // 指针类型目前只表示空契约，不能在取址时丢失对调用方借用字段的写回。
+        for store in self.contracts.stores.slice() {
+            if (store.signature == f.signature) {
+                return self.reject(f.name, "unsupported_syntax", "RawFn cannot describe borrowed field updates yet");
+            }
+        }
+        self.functions.mut_ref_at(index).source_body = self.anonymous.len();
+        self.anonymous.add(body);
+        if (!self.checking_template()) { self.worklist.add(index); }
+        return true;
+    }
+
+    ir.Value? lambda_value(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope& locals,
+        ast.AstId id, ast.LambdaData lambda, ir.Type? hint
+    ) {
+        guard hint is .some(t) else {
+            self.reject(id, "lambda_expected_type_required", "lambda requires an expected function type");
+            return null;
+        }
+        if (!func.is_pointer(p.ctx$.ref(), t)) {
+            self.reject(id, "lambda_expected_callable_type", "expected a callable type for lambda");
+            return null;
+        }
+        if (lambda.params.length + 1 != p.ctx.arguments(t).length) {
+            self.reject(id, "lambda_arity", "lambda parameter count does not match expected type");
+            return null;
+        }
+        if (lambda.captures.length != 0) { self.capture_error(id); return null; }
+        self.require_rebuild();
+        _ index = self.lambda_declaration(p, id, lambda, t);
+        if (!self.check_lambda(p, locals, index)) { return null; }
+        _ signature = self.functions.get(index).signature;
+        return p.function_address(body, block, t, signature, self.location(id));
+    }
+
     ir.Type function_type(self, convert.Pipeline&! p, Declaration f) {
         _ sig = p.ctx.signature(f.call);
         list.ArrayList<ir.Type> types! = list.ArrayList<ir.Type>(sig.inputs + 1);
@@ -9022,7 +9129,7 @@ public struct Frontend: Movable {
         args.add(value);
         for Int i in 0..call.args.length {
             _ arg = self.unit().child_at(call.args, i);
-            guard self.unit().get(arg).data is .call_arg(actual) && actual.label == null && !actual.trailing else {
+            guard self.unit().get(arg).data is .call_arg(actual) && actual.label == null else {
                 self.reject(arg, "call_arity_mismatch", "function pointer requires positional arguments");
                 return null;
             }
@@ -9045,9 +9152,9 @@ public struct Frontend: Movable {
         _ offset = args.len();
         _ count = actuals.length + offset;
         if (count > f.params.length) { return self.arity_error(f, id); }
-        if count < f.params.length && actuals.length != 0 {
+        if count < f.required && actuals.length != 0 {
             _ last = self.unit().child_at(actuals, actuals.length - 1);
-            if self.unit().get(last).data is .call_arg(arg) && arg.label == null && count < f.required {
+            if self.unit().get(last).data is .call_arg(arg) && arg.label == null && !arg.trailing {
                 return self.arity_error(f, id);
             }
         }
@@ -9055,24 +9162,21 @@ public struct Frontend: Movable {
         Bool labeled! = false;
         for Int i in 0..actuals.length {
             _ arg = self.unit().child_at(actuals, i);
-            guard self.unit().get(arg).data is .call_arg(actual) && !actual.trailing else {
-                return self.unsupported(arg);
+            guard self.unit().get(arg).data is .call_arg(actual) else { return self.unsupported(arg); }
+            guard self.argument_slot(f, offset, i, actual) is .some(n) else {
+                if (f.constructor) { return self.arity_error(f, id); }
+                return self.reject(actual.label$.some(), "unknown_named_argument", "unknown parameter");
             }
-            Int n! = args.len();
-            if actual.label is .some(label) {
+            if (actual.label != null || actual.trailing) {
                 if (!labeled) {
                     named.reserve(f.params.length - args.len());
                     while named.len() < f.params.length - args.len() { named.add(null); }
                     labeled = true;
                 }
-                guard self.parameter_index(f, offset, label) is .some(index) else {
-                    if (f.constructor) { return self.arity_error(f, id); }
-                    return self.reject(label, "unknown_named_argument", "unknown parameter");
+                if (n < args.len() || named.get(n - args.len()) != null) {
+                    _ at = if actual.label is .some(label) { label } else { arg };
+                    return self.reject(at, "duplicate_named_argument", "argument supplied more than once");
                 }
-                if (index < args.len() || named.get(index - args.len()) != null) {
-                    return self.reject(label, "duplicate_named_argument", "argument supplied more than once");
-                }
-                n = index;
             } else if (labeled) {
                 return self.reject(arg, "positional_after_named_arg", "positional argument after named argument");
             }
@@ -9163,6 +9267,7 @@ public struct Frontend: Movable {
             writable$.set(g.mutable_binding);
             return self.global_address(p, body, block, index, target);
         }
+        if binding is .captured { self.capture_error(target); }
         if binding is .runtime { self.runtime_capture(locals, target); }
         return null;
     }
@@ -9303,10 +9408,16 @@ public struct Frontend: Movable {
                 if (locals.evaluating && !locals.explicit_block) {
                     return self.reject(node, "initializer_type_mismatch", "const initializer has incompatible type");
                 }
+                if (locals.anonymous && locals.extent == id) {
+                    return self.reject(node, "lambda_return_type_mismatch", "lambda result type does not match");
+                }
                 return self.reject(node, "return_type_mismatch", "return value does not match function result type");
             }
         } else {
             if (locals.result != null && locals.result != p.functions.unit_type) {
+                if (locals.anonymous && locals.extent == id) {
+                    return self.reject(id, "lambda_return_type_mismatch", "lambda requires a result");
+                }
                 return self.reject(id, "missing_return", "expected result");
             }
             value = p.unit(body, block$.get(), self.location(id));
@@ -9731,8 +9842,9 @@ public struct Frontend: Movable {
         for Int i in 0..signature.inputs { inputs.add(p.ctx.input(signature, i)); }
         ir.Region region = body.region(body.root(), 0);
         ir.Block block! = body.add_block(region, inputs.slice());
+        _ start = locals.bindings.len();
         locals.extent = node;
-        locals.record = f.record;
+        if (!locals.anonymous) { locals.record = f.record; }
         locals.in_unsafe = f.requires_unsafe;
         if (f.destructor) {
             _ slot = body.argument(block, 0);
@@ -9740,6 +9852,12 @@ public struct Frontend: Movable {
         }
         for Int i in 0..params.length {
             _ id = self.unit().child_at(params, i);
+            if self.unit().get(id).data is .lambda_param(entry) {
+                _ name = if entry.name is .some(n) { n } else { id };
+                _ value = body.argument(block, i);
+                if (!self.bind(p, body, block, locals, name, value, false, true, start)) { return false; }
+                continue;
+            }
             guard self.unit().get(id).data is .param(param) else { return self.unsupported(id); }
             if (param.default_value != null && !self.check_default(p, f, i, id)) { return false; }
             _ arg = body.argument(block, i);
@@ -9766,7 +9884,7 @@ public struct Frontend: Movable {
                 return false;
             }
         }
-        if (!self.statements(p, body, block$.mut_ref(), locals, source, 0)) { return false; }
+        if (!self.statements(p, body, block$.mut_ref(), locals, source, start)) { return false; }
         if (p.terminated(body, block)) { return true; }
         if source.tail_expr is .some(expr) && self.unit().get(expr).data is .if_expr(branch)
             && branch.else_body == null {
@@ -9849,7 +9967,16 @@ public struct Frontend: Movable {
             }
             return self.reject_at(at, "unsupported_syntax", "borrow storage is not supported here");
         }
+        return self.lower_checked(p, body, output, requested);
+    }
+
+    Bool lower_checked(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, Output output, ir.Type? requested
+    ) {
         if (output != .check && output != .sema_ir) {
+            _ loc = body.location(body.root());
+            _ function = body.name(body.root()) == p.source.func;
+            _ global = body.name(body.root()) == p.globals.global;
             _ tracing = self.dump_comptime && self.evaluation_depth > 0;
             if (tracing) { self.trace.append(ir.format_body(p.ctx$.ref(), body).bytes()); }
             if p.to_core.convert(p.ctx$.ref(), body) is .some(issue) {
@@ -9896,6 +10023,7 @@ public struct Frontend: Movable {
             text.append("\n");
             return true;
         }
+        if (output == .check && f.source_body != null) { return true; }
         if (output == .check && f.block == null) {
             for Int i in 0..f.params.length {
                 _ id = self.unit().child_at(f.params, i);

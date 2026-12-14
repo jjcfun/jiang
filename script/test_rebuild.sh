@@ -74,6 +74,10 @@ cases="$cases|generic/run/(conditional_owner_method_constraint|generic_aggregate
 cases="$cases|generic/run/(equatable_reference_operator|generic_equatable_operator_dispatch)"
 cases="$cases|generic/fail/(conditional_owner_method_constraint_unsatisfied|generic_aggregate_equality_missing_bound)"
 cases="$cases|function/check/mutable_binding_not_in_signature|generic/check/alias_attribute_order"
+cases="$cases|function/run/lambda_rawfn|constant/run/global_const_indirect_call"
+cases="$cases|function/fail/lambda_arity|function/fail/lambda_expected_type_required"
+cases="$cases|function/fail/lambda_rawfn_captures|function/fail/lambda_rawfn_implicit_capture"
+cases="$cases|function/fail/lambda_return_type_mismatch|function/fail/trailing_closure_last_parameter_type"
 cases="$cases|function/run/(function_pointer_overload|self_method_function_pointer)"
 cases="$cases|function/fail/(fn_result_parameter_type|fn_slice_value_(parameter|return)_type)"
 cases="$cases|lifetime/check/imported_explicit_empty_lifetime_contract|nominal/fail/named_init_not_function_value"
@@ -1325,6 +1329,23 @@ for stage in sema core llvm; do
 done
 grep -Eq 'call i64 %v[0-9]+\(i64 ' "$work/fn.ll"
 
+# 默认实参反复取址时，匿名函数在各阶段只生成一份。常量求值也从语义方言开始。
+src_lambda=test/rebuild/run/lambda_eval.jiang
+for stage in sema core llvm comptime; do
+    "$JIANGC" --dump-"$stage" -o "$work/lambda.$stage" "$src_lambda"
+    case "$stage" in
+        sema) dialect=jiang.sema ;;
+        core|comptime) dialect=core.func ;;
+        llvm) dialect=llvm ;;
+    esac
+    test "$(grep -Fc "$dialect.func() #core.func.signature<@lambda." "$work/lambda.$stage")" -eq 1
+    test "$(grep -Fc "$dialect.call_indirect(" "$work/lambda.$stage")" -eq 1
+done
+grep -Fq 'jiang.sema.func() #core.func.signature<@lambda.' "$work/lambda.comptime"
+test "$(grep -Fc 'core.func.address() #core.func.signature<@lambda.' "$work/lambda.core")" -eq 2
+if "$JIANGC" --function main --check test/rebuild/fail/lambda_borrow.jiang 2>"$work/lambda.err"; then exit 1; fi
+grep -qx mutable_borrow_conflict "$work/lambda.err"
+
 # 函数局部类型别名在语义阶段解析，显式和推导调用复用相同的实例。
 "$JIANGC" --dump-core -o "$work/alias.core" test/rebuild/run/type_alias_chain.jiang
 test "$(grep -c '^core.func.func(.*@echo::@instance' "$work/alias.core")" -eq 2
@@ -1512,5 +1533,5 @@ done
 if "$JIANGC" -o "$work/invalid" test/rebuild/fail/unsupported.jiang 2>"$work/diagnostic"; then exit 1; fi
 test ! -e "$work/invalid"
 grep -q 'unsupported.jiang:5:21' "$work/diagnostic"
-grep -qx unsupported_syntax "$work/diagnostic"
+grep -qx lambda_expected_callable_type "$work/diagnostic"
 echo "PASS compiler stages, native link, edit and diagnostic ($work)"

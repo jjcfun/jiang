@@ -319,6 +319,9 @@ done
   两者沿用 `core.func` 与 LLVM 的转换路径。编译期按签名找到同一份函数体，函数地址不能随常量离开求值区域。
   [独占实参](../../test/rebuild/fail/raw_fn_overlap.jiang)和直接调用共用冲突检查。
   当前仅支持空借用契约，带返回来源、参数间寿命要求或借用字段写回的函数不能隐式转为这种指针。
+- [非捕获 lambda](../../test/rebuild/run/lambda_eval.jiang) 从目标 `RawFn` 取得签名，生成独立的
+  `jiang.sema.func`。函数体沿用普通函数的初始化、借用和析构检查。外层局部名只用于识别非法捕获。
+  默认实参重复取址时复用函数体，[不同泛型实例](../../test/rebuild/run/lambda_template.jiang)分别生成。
 - `Void` 和 `()` 在方言中使用 `core.func.unit` 类型。LLVM 发射时略去零大小实参及结果，
   保留具有副作用的调用。`Void main()` 执行后宿主入口返回 0。
 - 带值的 `if/else`、`&&` 和 `||` 使用 `core.cf` 分支，操作数按源码顺序求值。
