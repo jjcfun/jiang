@@ -606,6 +606,13 @@ IR 框架提供会话内的方言登记与函数体构造。
 [基础类型的扩展](../../src/compiler/core/primitives.jiang)按 IR 类型提供成员，复用普通泛型方法的签名与派发。
 [整数哈希](../../test/rebuild/run/hash_dispatch.jiang)只请求实际调用的默认重载。
 
+普通声明和扩展在 `jiang.sema` 共享[类型模式](../../src/compiler/dialect/jiang/sema/patterns.jiang)。
+名义模式保留声明符号和有序实参，匹配时读取已有实例，通配符不需要布局。
+[普通声明](../../test/rebuild/run/where_shape_mixed.jiang)先固定实参，再检查正负等式。
+依赖类型未知时，字面量按匹配到的类型检查范围和精度。只读字节串按内容、可选值按分支与载荷
+参与实例身份，[同内容的静态后缀](../../test/rebuild/run/where_shape_suffix.jiang)可复用字面量实例。
+裸数组和错误联合可供类型匹配。裸指针保留目标类型身份，传递地址可用，读写、下标和切片要求元素具有布局。
+
 [用户扩展](../../src/compiler/rebuild/extensions.jiang)各自拥有成员作用域。普通扩展仅在声明模块中可见，
 公开扩展可由[公开导入转发](../../test/rebuild/run/extension_transitive.jiang)，成员另行检查访问权限。
 泛型扩展从接收者推导类型实参，核对完整目标类型和约束后，再绑定[方法自己的形参](../../test/rebuild/run/extension_generic.jiang)。

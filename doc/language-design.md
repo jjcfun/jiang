@@ -1688,9 +1688,11 @@ T id<T>(T value);
 @where(T: Sequence, T.[Sequence].Element == Int, T: !Mutable, T != _^)
 ```
 
-类型相等/不等约束中的右侧类型可以作为形状 pattern 使用，`_` 匹配单个 type argument。
-例如 `@where(T == _^)` 匹配任意 owning pointer，`@where(T != _?)` 排除 optional。
-内建后缀类型在 pattern 中直接按 canonical type 处理。
+类型相等和不等约束按右侧模式逐层匹配。每个 `_` 独立匹配一个类型、常量或数组长度。
+名义类型要求声明相同，按声明顺序匹配各实参。形参引用沿用当前替换环境，具名常量保留自身类型。
+在 `Tag<_, 3>` 中，如果第二个实参的类型由第一个决定，匹配时才按实际类型校验字面量 `3`。
+`@where(T == _^)` 匹配拥有者，`@where(T != _?)` 排除可选类型。数组长度通配仍检查哨兵。
+普通函数先确定实参再检查约束。扩展可从接收者上的正向等式继续推导形参，负向等式只筛选候选。
 
 `@where(T: Copyable)` 表示泛型 body 可以隐式复制 `T`；只有 `T: Movable` 时，按值使用仍是 move。
 `@where(T: !Movable)` 是真正的 negative trait bound，表示 `T` 地址固定，不能把它当作旧版的

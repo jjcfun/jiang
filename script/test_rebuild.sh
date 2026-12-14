@@ -31,6 +31,11 @@ cases="$cases|constant/run/(const_array_names|comptime_block_aggregate)"
 cases="$cases|constant/fail/const_array_(bool|negative|runtime_shadow)"
 cases="$cases|generic/fail/array_count_local_value_not_const_generic"
 cases="$cases|generic/run/recursive_instance_worklist"
+cases="$cases|generic/check/nominal_type_parameter_raw_pointer_use"
+cases="$cases|generic/check/where_(array_wildcard|dependent_const_pattern|mixed_arguments|pattern_bindings)"
+cases="$cases|generic/fail/where_(array_wildcard_element|mixed_arguments_(binding|const|named|type))"
+cases="$cases|generic/fail/where_dependent_const_pattern_(bool_as_int|float|null|string|type|value)"
+cases="$cases|generic/fail/where_pattern_binding_(array|error|optional|owner|raw|reference|slice|sliceref|tuple)"
 cases="$cases|generic/check/(call_and_where|explicit_self_trait_method|generic_param_duplicate_inline_where_bound)"
 cases="$cases|generic/check/(negative_trait_bound|trait_static_without_keyword|where_bound_(forwarded_call|method))"
 cases="$cases|generic/fail/trait_method_(signature|parameter_lifetime)_mismatch"
@@ -1291,6 +1296,14 @@ if grep -Eq '@unused|jiang.sema.param' "$work/specialized.core"; then exit 1; fi
 test "$(grep -c '^core.func.func(.*::@instance.*::@size' "$work/pattern.core")" -eq 2
 test "$(grep -c 'core.func.call(.*::@instance.*::@size' "$work/pattern.core")" -eq 3
 if grep -Eq '@unused|jiang.sema.(array|param|const_read|const_param)' "$work/pattern.core"; then exit 1; fi
+
+# 两个重载各自实例化。静态切片按内容共享一个实例，约束模式不进入公共 IR。
+"$JIANGC" --dump-core -o "$work/shape.core" test/rebuild/run/where_shape_overload.jiang
+test "$(grep -c '^core.func.func(.*@read.*::@instance' "$work/shape.core")" -eq 2
+"$JIANGC" --dump-core -o "$work/suffix.core" test/rebuild/run/where_shape_suffix.jiang
+test "$(grep -c '^core.func.func(.*@result::@instance' "$work/suffix.core")" -eq 1
+test "$(grep -c 'core.func.call(.*@result::@instance' "$work/suffix.core")" -eq 2
+if grep -Fq 'jiang.sema.' "$work/shape.core" "$work/suffix.core"; then exit 1; fi
 
 # 落选模板不生成实例。隐式与显式绑定共享同一个二元重载实例。
 src=test/rebuild/run/overload_demand.jiang

@@ -2418,8 +2418,10 @@ value namespace。例如 `@where(N: const Int) struct Fixed<T, N>`。泛型列�
 @where(T: Hashable)
 Cmp compare<T>(Items left, Items right)
 ```
-`Name == Type` / `Name != Type` 也可用于类型形状匹配，pattern 中的 `_` 表示单个 type argument
-wildcard，例如 `@where(T == _^)`、`@where(T != _?)`。后缀语法在这里直接按 canonical type 匹配。
+`Name == Type` 和 `Name != Type` 可以匹配类型形状。例如 `@where(T == _^)` 匹配拥有者，
+`@where(T != _?)` 排除可选类型。每个 `_` 独立匹配一个类型实参、常量实参或数组长度。
+`@where(T == Pair<_, N>)` 要求类型来自同一个 `Pair` 声明，第二个实参等于 `N`。
+`UInt8[_:0]` 匹配任意长度、带零哨兵的字节数组。
 例如：
 
 ```c
