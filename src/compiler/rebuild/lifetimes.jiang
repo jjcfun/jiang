@@ -3,13 +3,14 @@
 #end
 
 alias ir = import "../ir";
+alias mem = import "../dialect/core/mem";
 alias ownership = import "../dialect/jiang/ownership";
 alias aggregate = import "../dialect/core/aggregate";
 alias syntax = import "../syntax";
 alias ast = syntax.ast;
 alias modules = import "./modules.jiang";
-alias names = import "./names.jiang";
-alias records = import "./records.jiang";
+alias lang = import "../dialect/jiang/lang";
+alias regions = import "./regions.jiang";
 alias diagnostic = import "../diagnostic.jiang";
 alias list = import "../support/list.jiang";
 alias string = import "../support/string.jiang";
@@ -43,10 +44,9 @@ public struct Resolver: Movable {
     public Int current;
     @life(b)
     public diagnostic.DiagnosticStore&! diagnostics;
+    public ir.Type flag;
     @life(c)
-    public names.Names& symbols;
-    @life(c)
-    public list.ArrayList<records.Record>&! records;
+    public regions.Table&! schemas;
     @life(c)
     public ownership.regions.Contracts&! contracts;
 
@@ -65,9 +65,11 @@ public struct Resolver: Movable {
         return self.reject(id, "unsupported_syntax", "unsupported lifetime contract");
     }
 
-    public Bool declare_regions(Self&! self, Int index, ast.AstRange items) {
-        self.records.mut_ref_at(index).regions = items;
-        _ record = self.records.ref_at(index);
+    public Bool declare_regions(Self&! self, ir.Symbol symbol, ast.AstRange? declared) {
+        _ index = symbol.index;
+        _ items = if declared is .some(r) { r } else { ast.AstRange() };
+        self.schemas.set(index, regions.Schema(self.current, items));
+        _ record = self.schemas.get(index)$.some();
         for Int i in 0..items.length {
             _ name = record.region_name(self.graph, i);
             if (record.region(self.graph, self.spelling(name)) != i) {
@@ -83,13 +85,32 @@ public struct Resolver: Movable {
         return true;
     }
 
+    public Bool finish(Self&! self, ir.Context& ctx, ir.Symbol symbol, ir.Type t) {
+        _ schema = self.schemas.get(symbol.index)$.some();
+        for Int i in 0..schema.regions.length {
+            if (schema.used(i)) { continue; }
+            _ name = schema.region_name(self.graph, i);
+            return self.reject(name, "dangling_region_name", "region has no borrowed field");
+        }
+        schema.relations(self.graph, ctx, t, self.contracts.relations$.mut_ref());
+        return true;
+    }
+
+    Int? schema_index(self, ir.Context& ctx, ir.Type t) {
+        if aggregate.sum_tag(ctx, t) is .some(tag) { return tag.symbol.index; }
+        // 枚举的各个载荷用独立的记录类型打包，公开名称只登记在枚举上。
+        if aggregate.identity(ctx, t) is .some(symbol) && self.schemas.has(symbol.index) { return symbol.index; }
+        return null;
+    }
+
     /// 数组对外共享元素的契约形状。函数体内仍然逐个下标保存借用来源。
     Int positions(self, ir.Context& ctx, ir.Type t) {
-        if self.symbols.record_index(ctx, t) is .some(index) { return self.records.ref_at(index).positions(); }
+        if lang.optional_element(ctx, self.flag, t) is .some(inner) { return self.positions(ctx, inner); }
+        if self.schema_index(ctx, t) is .some(index) { return self.schemas.get(index)$.some().positions(); }
         if aggregate.ArrayType.decode(ctx, t) is .some(a) {
             return if a.length == 0 { 0 } else { self.positions(ctx, a.element) };
         }
-        if aggregate.tuple_size(ctx, t) is .some(n) {
+        if aggregate.product_size(ctx, t) is .some(n) {
             Int count! = 0;
             for Int i in 0..n { count += self.positions(ctx, aggregate.element(ctx, t, i)$.some()); }
             return count;
@@ -98,12 +119,15 @@ public struct Resolver: Movable {
     }
 
     Int position(self, ir.Context& ctx, ir.Type t, Int leaf) {
-        if self.symbols.record_index(ctx, t) is .some(index) { return self.records.ref_at(index).bindings.get(leaf); }
+        if lang.optional_element(ctx, self.flag, t) is .some(inner) { return self.position(ctx, inner, leaf); }
+        if self.schema_index(ctx, t) is .some(index) {
+            return self.schemas.get(index)$.some().bindings.get(leaf);
+        }
         if aggregate.ArrayType.decode(ctx, t) is .some(a) {
             _ stride = ownership.loans.width(ctx, a.element);
             return self.position(ctx, a.element, leaf % stride);
         }
-        guard aggregate.tuple_size(ctx, t) is .some(n) else { return 0; }
+        guard aggregate.product_size(ctx, t) is .some(n) else { return 0; }
         Int start! = 0;
         Int base! = 0;
         for Int i in 0..n {
@@ -118,13 +142,18 @@ public struct Resolver: Movable {
 
     Selection? select(self, ir.Context& ctx, Selection parent, ast.AstId name) {
         guard parent.t is .some(t) else { return null; }
+        if lang.optional_element(ctx, self.flag, t) is .some(inner) {
+            guard parent.syntax is .some(id) && self.unit().get(id).data is .type_ref(layer) else { return null; }
+            _ item = Selection(start = parent.start, count = parent.count, t = inner, syntax = layer.base);
+            return self.select(ctx, item, name);
+        }
         _ text = self.spelling(name);
-        if self.symbols.record_index(ctx, t) is .some(index) {
-            guard self.records.ref_at(index).region(self.graph, text) is .some(n) else { return null; }
+        if self.schema_index(ctx, t) is .some(index) {
+            guard self.schemas.get(index)$.some().region(self.graph, text) is .some(n) else { return null; }
             return Selection(start = parent.start + n);
         }
         guard parent.syntax is .some(id) && self.unit().get(id).data is .tuple_type(tuple)
-            && aggregate.tuple_size(ctx, t) == tuple.items.length else { return null; }
+            && aggregate.product_size(ctx, t) == tuple.items.length else { return null; }
         Int start! = parent.start;
         for Int i in 0..tuple.contract_names.length {
             _ key = self.unit().child_at(tuple.contract_names, i);
@@ -160,44 +189,80 @@ public struct Resolver: Movable {
         return false;
     }
 
+    /// 引用本身与所指字段尚共享一个物理借用位置。只折叠明确绑定到同一来源的完整写法。
+    ast.AstId? shared_source(self, ir.Context& ctx, ir.Type t, ast.AstRange items) {
+        guard ownership.loan_kind(ctx, t) != null && mem.element_type(ctx, t) is .some(inner)
+            && items.length == 1 + self.positions(ctx, inner) else { return null; }
+        _ first = self.unit().child_at(items, 0);
+        for Int i in 0..items.length {
+            _ item = self.unit().child_at(items, i);
+            if (!(self.unit().get(item).data is .lifetime_name(_))
+                || !string.equal(self.spelling(first), self.spelling(item))) { return null; }
+        }
+        return first;
+    }
+
     Bool bind_source(
-        Self&! self, Int index, ast.AstId id, Selection target, list.ArrayList<Int?>&! binding
+        Self&! self, ir.Context& ctx, Int index, ast.AstId id, Selection target, list.ArrayList<Int?>&! binding
     ) {
         _ node = self.unit().get(id).data;
-        if node is .lifetime_expression_product(product) && product.items.length == target.count {
+        if node is .lifetime_expression_product(product) {
+            if target.t is .some(t) && self.shared_source(ctx, t, product.items) is .some(common) {
+                return self.bind_source(ctx, index, common, Selection(start = target.start), binding);
+            }
+            if (product.items.length != target.count) {
+                return self.reject(id, "field_life_shape_mismatch", "region count does not match field");
+            }
             for Int i in 0..product.items.length {
                 _ child = self.unit().child_at(product.items, i);
-                if (!self.bind_source(index, child, Selection(start = target.start + i), binding)) { return false; }
+                _ part = Selection(start = target.start + i);
+                if (!self.bind_source(ctx, index, child, part, binding)) { return false; }
             }
             return true;
         }
-        guard target.count == 1 && target.start < binding.len() && node is .lifetime_name(_) else {
+        guard target.start + target.count <= binding.len() && node is .lifetime_name(_) else {
             return self.reject(id, "field_life_shape_mismatch", "region count does not match field");
         }
-        if (binding.get(target.start) != null) {
-            return self.reject(id, "duplicate_field_life_target", "duplicate region mapping");
-        }
-        guard self.records.ref_at(index).region(self.graph, self.spelling(id)) is .some(source) else {
+        guard self.schemas.get(index)$.some().region(self.graph, self.spelling(id)) is .some(source) else {
             return self.reject(id, "undeclared_field_life_source", "unknown source region");
         }
-        binding.set(target.start, source);
+        // 单个名字绑定整个参数时，其内部各个位置共享这个来源。
+        for Int i in target.start..(target.start + target.count) {
+            if (binding.get(i) != null) {
+                return self.reject(id, "duplicate_field_life_target", "duplicate region mapping");
+            }
+            binding.set(i, source);
+        }
         return true;
+    }
+
+    /// 每个携带借用的载荷参数对应一条子句，参数内的位置在绑定时展开。
+    Selection? parameter(self, ir.Context& ctx, ir.Type t, Int&! cursor, Int start) {
+        _ n = aggregate.product_size(ctx, t)$.some();
+        for Int i in cursor$.get()..n {
+            _ item = aggregate.element(ctx, t, i)$.some();
+            _ count = self.positions(ctx, item);
+            if (count == 0) { continue; }
+            cursor$.set(i + 1);
+            return Selection(start = start, count = count, t = item);
+        }
+        return null;
     }
 
     /// 字段的具名目标在字段类型的声明模块中查找，来源在外层记录中查找。
     public Bool bind_field(
         Self&! self, ir.Context& ctx, Int index, ast.AstId name, ir.Type t, ast.AstId type_ref,
-        ast.AstId? attribute
+        ast.AstId? attribute, Bool variant = false
     ) {
         _ count = self.positions(ctx, t);
         _ leaves = ownership.loans.width(ctx, t);
-        _ explicit = self.records.ref_at(index).regions.length != 0;
+        _ explicit = self.schemas.get(index)$.some().regions.length != 0;
         guard attribute is .some(id) else {
             if (count > 0 && explicit) {
                 return self.reject(name, "missing_field_life_binding", "borrowed field requires @life");
             }
-            _ start = self.records.ref_at(index).bindings.len();
-            for Int i in 0..leaves { self.records.mut_ref_at(index).bind_leaf(start + i); }
+            _ start = self.schemas.get(index)$.some().bindings.len();
+            for Int i in 0..leaves { self.schemas.get_mut(index)$.some().bind_leaf(start + i); }
             return true;
         }
         if (!explicit) { return self.reject(id, "field_life_requires_region", "field requires @region"); }
@@ -205,6 +270,8 @@ public struct Resolver: Movable {
         guard self.unit().get(id).data is .life_attribute(attr) else { return self.unsupported(id); }
         list.ArrayList<Int?> binding! = list.ArrayList<Int?>(count);
         for Int i in 0..count { binding.add(null); }
+        Int cursor! = 0;
+        Int start! = 0;
         Bool? named! = null;
         for Int i in 0..attr.clauses.length {
             _ item = self.unit().child_at(attr.clauses, i);
@@ -227,8 +294,14 @@ public struct Resolver: Movable {
                     return self.reject(key, "empty_field_life_target", "target carries no borrow");
                 }
                 target = part;
+            } else if (variant) {
+                guard self.parameter(ctx, t, cursor$.mut_ref(), start) is .some(part) else {
+                    return self.reject(item, "field_life_shape_mismatch", "no corresponding payload");
+                }
+                target = part;
+                start += part.count;
             }
-            if (!self.bind_source(index, c.source, target, binding$.mut_ref())) { return false; }
+            if (!self.bind_source(ctx, index, c.source, target, binding$.mut_ref())) { return false; }
         }
         for value in binding.slice() {
             if (value != null) { continue; }
@@ -237,7 +310,7 @@ public struct Resolver: Movable {
         }
         for Int i in 0..leaves {
             _ source = binding.get(self.position(ctx, t, i))$.some();
-            self.records.mut_ref_at(index).bind_leaf(source);
+            self.schemas.get_mut(index)$.some().bind_leaf(source);
         }
         return true;
     }

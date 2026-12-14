@@ -67,6 +67,12 @@ cases="$cases|lifetime/check/(nominal_region_preserves_slice_shape|nominal_witho
 cases="$cases|lifetime/check/(nominal_without_region_structural_reference|projected_product_value_flow)"
 cases="$cases|lifetime/check/(public_region_function_contract|region_field_bindings|region_outlives_flow)"
 cases="$cases|lifetime/check/region_target_declared_once"
+cases="$cases|lifetime/check/((enum_adt|payload_enum)_region_field_binding|field_region_vector_bindings)"
+cases="$cases|lifetime/check/(optional_named_lifetime_projection_copy|optional_receiver_product_return)"
+cases="$cases|lifetime/check/(optional_return_single_source_inferred|wrapped_field_region_binding)"
+cases="$cases|lifetime/fail/enum_(adt_(tuple_)?payload_local|array_slice_payload)_escape"
+cases="$cases|lifetime/fail/(optional_receiver_product_mixed_sources|optional_return_local_escape)"
+cases="$cases|lifetime/fail/payload_enum_(tuple_)?local_escape|ownership/check/disjoint_field_method_borrow"
 cases="$cases|lifetime/check/(fixed_array_constant_index_lifetime|imported_tuple_field_region_binding)"
 cases="$cases|lifetime/check/tuple_(field_region_bindings|named_lifetime_contract)|lifetime/run/tuple_lifetime_positions"
 cases="$cases|lifetime/fail/(canonical_tuple_positional_lifetime_path|duplicate_tuple_(field_life_target|lifetime_name))"
@@ -423,6 +429,21 @@ grep -Fq 'core.mem.index(' "$work/grid.core"
 grep -Fq 'core.mem.field(' "$work/grid.core"
 grep -Fq 'llvm.index(' "$work/grid.llvm"
 grep -Fq 'llvm.field(' "$work/grid.llvm"
+
+# 引用在任意嵌套层级都按指针布局。混合宽度的载荷需要填充到三个字长。
+sum_case=test/rebuild/run/sum_layout.jiang
+for stage in lang core llvm; do
+  "$JIANGC" --function exercise "--dump-$stage" -o "$work/sum.$stage" "$sum_case"
+done
+for op in inject discriminant payload; do
+  grep -Fq "jiang.lang.$op(" "$work/sum.lang"
+  grep -Fq "core.aggregate.$op(" "$work/sum.core"
+  grep -Fq "llvm.$op(" "$work/sum.llvm"
+done
+"$JIANGC" --emit-llvm -o "$work/sum.ll" "$sum_case"
+grep -Fq 'alloca { i32, [3 x i64] }' "$work/sum.ll"
+"$JIANGC" --emit-llvm -o "$work/optional-ref.ll" test/rebuild/run/sum_optional.jiang
+grep -Fq 'alloca { i1, [1 x i64] }' "$work/optional-ref.ll"
 
 # 两个借用字段只降低为原记录中的两个值，生命周期检查无需运行时元数据。
 region=test/rebuild/run/region_nested.jiang
