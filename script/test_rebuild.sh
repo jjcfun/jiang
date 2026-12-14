@@ -31,6 +31,9 @@ cases="$cases|constant/run/(const_array_names|comptime_block_aggregate)"
 cases="$cases|constant/fail/const_array_(bool|negative|runtime_shadow)"
 cases="$cases|generic/fail/array_count_local_value_not_const_generic"
 cases="$cases|generic/run/recursive_instance_worklist"
+cases="$cases|generic/check/copyable_bound_copy"
+cases="$cases|generic/fail/(generic_non_movable_bound_transfer|negative_mutable_bound_rejects_mutable|non_trait_where_bound)"
+cases="$cases|ownership/check/(copy_marker_trait|ref_mutable_binding_does_not_change_type)"
 cases="$cases|constant/run/global_const_(owned_slice|owned_drop|aggregate_argument)"
 cases="$cases|type/fail/sentinel_(literal_must_match_element|value_out_of_range)"
 cases="$cases|constant/run/comptime_block_(value|statement|nested|return|const_context)"
@@ -1134,6 +1137,18 @@ if grep -Fq '@unused' "$work/demand.core"; then exit 1; fi
 grep -Fq 'jiang.lang.layout(' "$work/width.lang"
 "$JIANGC" --dump-core -o "$work/width.core" test/rebuild/run/generic_function_layout.jiang
 if grep -Fq 'jiang.lang.layout(' "$work/width.core"; then exit 1; fi
+
+# 约束决定模板中的移动语义，绑定可复制的整数不能改写为隐式复制。
+src=test/rebuild/run/where_recursive.jiang
+"$JIANGC" --dump-lang -o "$work/recursive.lang" "$src"
+test "$(grep -c 'jiang.lang.layout(' "$work/recursive.lang")" -eq 1
+test "$(grep -c '!core.arith.ui<8> = jiang.ownership.move(' "$work/recursive.lang")" -eq 2
+"$JIANGC" --dump-core -o "$work/recursive.core" "$src"
+test "$(grep -c '^core.func.func(' "$work/recursive.core")" -eq 5
+if grep -Eq 'jiang.lang.(layout|param)' "$work/recursive.core"; then exit 1; fi
+"$JIANGC" --dump-core -o "$work/nested.core" test/rebuild/run/where_nested_layout.jiang
+test "$(grep -c '^core.func.func(.*@size::@instance' "$work/nested.core")" -eq 4
+if grep -Eq 'jiang.lang.(layout|param)' "$work/nested.core"; then exit 1; fi
 
 src=test/rebuild/run/calls.jiang
 for stage in ast lang core llvm; do

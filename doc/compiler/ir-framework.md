@@ -16,6 +16,26 @@
 供已加载的语言扩展查询。缓存仍由对照编译器的上下文管理。共享语法模块仍引用旧包索引和常量表的类型。
 新入口能解析内建文档、汇编和包配置，尚未接入动态语言包的构建与加载。
 
+### 重建入口的预置方言
+
+[编译管线](../../src/compiler/rebuild/convert.jiang)登记九个方言。函数可以同时使用不同方言的操作，
+例如用 `core.cf` 表示分支，在分支内使用 `jiang.place` 投影字段、用 `jiang.ownership` 转移所有权。
+
+| 层级 | 注册名 | 当前职责 |
+| --- | --- | --- |
+| Jiang | [`jiang.lang`](../../src/compiler/dialect/jiang/lang/lang.jiang) | 声明、符号、调用、类型形参、实例、约束与寿命契约 |
+| Jiang | [`jiang.place`](../../src/compiler/dialect/jiang/place/place.jiang) | 存储位置、字段和下标投影、解引用 |
+| Jiang | [`jiang.ownership`](../../src/compiler/dialect/jiang/ownership/ownership.jiang) | 初始化、复制、移动、借用、来源传播、析构 |
+| 公共 | [`core.func`](../../src/compiler/dialect/core/func/func.jiang) | 签名、函数、调用、返回、初始化区域 |
+| 公共 | [`core.cf`](../../src/compiler/dialect/core/cf/cf.jiang) | 基本块间的跳转、条件分支和后继实参 |
+| 公共 | [`core.arith`](../../src/compiler/dialect/core/arith/arith.jiang) | 数值类型、常量、运算、比较与转换 |
+| 公共 | [`core.aggregate`](../../src/compiler/dialect/core/aggregate/aggregate.jiang) | 数组、元组、记录、枚举与可选值的结构和操作 |
+| 公共 | [`core.mem`](../../src/compiler/dialect/core/mem/mem.jiang) | 存储、指针、切片、读写、分配和释放 |
+| 目标 | [`llvm`](../../src/compiler/dialect/llvm/llvm.jiang) | 供 LLVM IR 发射器消费的目标操作 |
+
+`builtin` 是框架基础构造的保留名称。闭包与异步是否拆分为独立方言尚待确立。
+[外部语言方言示例](#一个语言包如何使用另一个包的方言)由各自的包提供，另行登记。
+
 ### 方言与编译期解释执行
 
 方言负责定义操作、类型与验证规则。解释器和 LLVM 发射器可以消费同一份公共 IR。
@@ -581,8 +601,20 @@ IR 框架提供会话内的方言登记与函数体构造。
 
 `--function left --dump-lang` 可查看形参仍为 `!jiang.lang.param` 的声明体。
 依赖形参的[布局查询](../../test/rebuild/run/generic_function_layout.jiang)保留为 `jiang.lang.layout`。
-具体实例重新展开借用位置，生成析构和布局，再进入公共方言。当前共享源码树并在绑定后重新构造操作，
-还需把这一步迁移到上述单份泛型 IR 的读取视图。常量形参、泛型名义类型及用户 Trait 约束仍待接入。
+声明体在 Jiang 层验证后缓存。读取实例时用绑定替换每个调用的有序类型实参，重新查询被调声明。
+即使值参数和结果完全相同，[不同类型的布局查询](../../test/rebuild/run/where_nested_layout.jiang)
+也能绑定到不同实例。模板中的移动语义由声明约束决定，整数实例保留相同的移动操作。
+
+内联类型约束和 `@where` 共用 [`jiang.lang` 的内建约束](../../src/compiler/dialect/jiang/lang/constraints.jiang)。
+`Movable` 为默认能力，`Copyable` 蕴含 `Movable`。`Mutable` 查询实参类型的顶层写入权限，
+局部变量是否可以重新赋值不影响结果。已知相反的能力在声明时报告。
+无约束形参转发给 `!Copyable` 时保留检查义务，绑定为[拥有者](../../test/rebuild/run/where_negative_owner.jiang)
+可通过，绑定为[整数](../../test/rebuild/fail/where_negative_int.jiang)拒绝。
+
+当前读取视图用于不改变借用位置、析构责任和地址稳定性的类型替换。无借用的 `--check` 查询只需核对
+依赖实例与布局。需要重新检查借用或改写操作时，物化副本并保留基本块、值编号和词法作用域顺序。
+涉及额外清理、借用实参、裸指针、固定地址、默认参数、局部常量、编译期块或依赖实参的局部数组时，
+当前仍从共享 AST 构造具体操作。常量形参、泛型名义类型及用户 Trait 约束仍待接入。
 
 同一函数可混合以上方言。只要某项改写改变了访问位置、控制流或所有权效果，就要重新验证
 相关事实。不同实例可以共享已验证的只读泛型体，各自持有替换环境和局部改写结果。

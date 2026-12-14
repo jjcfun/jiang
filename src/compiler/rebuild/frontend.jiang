@@ -5,6 +5,7 @@
 alias mem = import "../dialect/core/mem";
 alias ownership = import "../dialect/jiang/ownership";
 alias lang = import "../dialect/jiang/lang";
+alias constraints = lang.constraints;
 alias map = import "../support/map.jiang";
 alias schema = import "./regions.jiang";
 alias lifetimes = import "./lifetimes.jiang";
@@ -191,8 +192,9 @@ public struct Frontend: Movable {
     constants.Pool constants!;
     list.ArrayList<Declaration> functions!;
     list.ArrayList<Int> worklist! = list.ArrayList<Int>();
+    list.ArrayList<generics.Checked> checked! = list.ArrayList<generics.Checked>();
     list.ArrayList<generics.Template> templates! = list.ArrayList<generics.Template>();
-    map.WyHashMap<Int, generics.Bounds> bounds! = map.WyHashMap<Int, generics.Bounds>();
+    map.WyHashMap<Int, constraints.Bounds> bounds! = map.WyHashMap<Int, constraints.Bounds>();
     map.WyHashMap<Int, Int> instances! = map.WyHashMap<Int, Int>();
     generics.Scope? active! = null;
     schema.Table schemas!;
@@ -351,7 +353,11 @@ public struct Frontend: Movable {
             if (tail == null) { return null; }
         }
         _ array = aggregate.ArrayType(element = element, length = length, sentinel = tail);
-        if (self.active != null && generics.dependent(p.ctx$.ref(), element)) { return self.array_layout(p, array); }
+        if (self.active != null && generics.dependent(p.ctx$.ref(), element)) {
+            // 局部数组可能不出现在函数签名中。绑定后仍需检查元素大小与长度乘积。
+            self.require_rebuild();
+            return self.array_layout(p, array);
+        }
         _ stride = p.layout(element).size;
         _ extra = if tail == null { 0 } else { 1 };
         _ max = Int(arith.IntegerType.decode(p.ctx$.ref(), p.word)$.some().high_bit() - 1);
@@ -844,28 +850,51 @@ public struct Frontend: Movable {
         return false;
     }
 
-    Bool type_bounds(Self&! self, ast.AstId id, generics.Bounds&! bounds) {
+    Bool type_bounds(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, constraints.Bounds&! required
+    ) {
         _ data = self.unit().get(id).data;
         if data is .type_bound_intersection(pair) {
-            return self.type_bounds(pair.left, bounds) && self.type_bounds(pair.right, bounds);
+            return self.type_bounds(p, pair.left, required) && self.type_bounds(p, pair.right, required);
         }
         guard data is .trait_bound(bound) && bound.args.length == 0 else { return self.unsupported(id); }
         _ name = self.spelling(bound.path);
-        if (string.equal(name, "Movable")) {
-            if (bounds.movable == bound.negative) {
-                return self.reject(id, "generic_constraint_not_satisfied", "conflicting Movable bounds");
+        guard constraints.builtin(name) is .some(kind) else {
+            _ target = self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, bound.path);
+            if target is .missing && p.scalar(name) == null {
+                return self.reject(id, "unresolved_type", "unknown trait");
             }
-            bounds.movable = !bound.negative;
-            return true;
+            return self.reject(id, "expected_trait_bound", "expected a supported trait bound");
         }
-        if (string.equal(name, "Copyable")) {
-            if (bounds.copyable == bound.negative) {
-                return self.reject(id, "generic_constraint_not_satisfied", "conflicting Copyable bounds");
+        if (required.require(kind, !bound.negative)) { return true; }
+        return self.reject(id, "generic_constraint_not_satisfied", "incompatible type bounds");
+    }
+
+    /// 先完成声明的形参符号表，再按源码顺序合并前置约束。只允许引用该声明自己的形参。
+    Bool template_bounds(
+        Self&! self, convert.Pipeline&! p, generics.Template source, ast.AstRange attributes
+    ) {
+        for Int i in 0..source.parameters.length {
+            _ node = self.unit().child_at(source.parameters, i);
+            guard self.unit().get(node).data is .generic_param(g) else { return self.unsupported(node); }
+            constraints.Bounds required! = constraints.Bounds();
+            if g.type_bound is .some(t) && !self.type_bounds(p, t, required$.mut_ref()) { return false; }
+            _ formal = source.formal(p.ctx$.mut_ref(), i)$.some();
+            self.bounds.set(formal.index, required);
+        }
+        _ d = p.ctx.dialect_of(source.declaration);
+        for Int i in 0..attributes.length {
+            _ id = self.unit().child_at(attributes, i);
+            guard self.unit().get(id).data is .where_type_bound(clause) else { continue; }
+            guard p.ctx.lookup(source.symbol, self.spelling(clause.param)) is .some(param) else {
+                return self.reject(clause.param, "unresolved_type", "expected a type parameter of this declaration");
             }
-            bounds.copyable = !bound.negative;
-            return true;
+            _ t = lang.type_parameter(p.ctx$.mut_ref(), d, param);
+            constraints.Bounds required! = self.bounds.get(t.index)$.some()$.get();
+            if (!self.type_bounds(p, clause.bound, required$.mut_ref())) { return false; }
+            self.bounds.set(t.index, required);
         }
-        return self.reject(id, "expected_trait_bound", "expected a supported trait bound");
+        return true;
     }
 
     Bool declare_template(
@@ -887,9 +916,6 @@ public struct Frontend: Movable {
             _ label = self.spelling(g.name);
             _ target = self.symbols.declare(p.ctx$.mut_ref(), self.current, label, .missing, false, symbol);
             guard target is .some(param) else { return self.reject(g.name, "duplicate_def", "duplicate parameter"); }
-            generics.Bounds bounds! = generics.Bounds();
-            if g.type_bound is .some(t) && !self.type_bounds(t, bounds$.mut_ref()) { return false; }
-            self.bounds.set(lang.type_parameter(p.ctx$.mut_ref(), d, param).index, bounds);
             formals.add(param);
         }
         _ decl = lang.declaration(p.ctx$.mut_ref(), d, symbol, formals.slice());
@@ -906,6 +932,7 @@ public struct Frontend: Movable {
         _ data = self.unit().get(item.body).data;
         if (item.modifiers.extern_kind != .none) { return self.unsupported(id); }
         ast.AstRange? regions! = null;
+        Bool has_life! = false;
         for Int i in 0..item.attributes.length {
             _ annotation = self.unit().child_at(item.attributes, i);
             _ attr = self.unit().get(annotation).data;
@@ -919,8 +946,15 @@ public struct Frontend: Movable {
                 regions = r.items;
                 continue;
             }
-            if (item.attributes.length != 1 || !(data is .function_decl(_)) || !(attr is .life_attribute(_)
-                || attr is .lifetime_contract_attribute(_))) { return self.unsupported(id); }
+            guard data is .function_decl(f) else { return self.unsupported(id); }
+            if attr is .where_type_bound(clause) {
+                if (f.generics != null) { continue; }
+                return self.reject(clause.param, "unresolved_type", "expected a type parameter of this declaration");
+            }
+            if (has_life || !(attr is .life_attribute(_) || attr is .lifetime_contract_attribute(_))) {
+                return self.unsupported(annotation);
+            }
+            has_life = true;
         }
         if data is .import_decl(_) { return true; }
         if data is .nominal_decl(n) {
@@ -1078,6 +1112,8 @@ public struct Frontend: Movable {
         }
         guard self.unit().get(item.body).data is .function_decl(f) else { return self.unsupported(item.body); }
         if pending.template is .some(index) {
+            _ source = self.templates.get(index);
+            if (!self.template_bounds(p, source, item.attributes)) { return false; }
             return self.bind_signature(p, generics.Scope(index = index));
         }
         return self.function_signature(p, id, f, item.modifiers.public_flag, item.modifiers.unsafe_flag, null);
@@ -1131,8 +1167,11 @@ public struct Frontend: Movable {
             }
         }
         ast.AstId? annotation! = null;
-        if self.unit().get(id).data is .top_level_decl(item) && item.attributes.length == 1 {
-            annotation = self.unit().child_at(item.attributes, 0);
+        if self.unit().get(id).data is .top_level_decl(item) {
+            for Int i in 0..item.attributes.length {
+                _ node = self.unit().child_at(item.attributes, i);
+                if (!(self.unit().get(node).data is .where_type_bound(_))) { annotation = node; break; }
+            }
         } else if self.unit().get(id).data is .member_decl(member) && member.attributes.length == 1 {
             annotation = self.unit().child_at(member.attributes, 0);
         }
@@ -1518,6 +1557,91 @@ public struct Frontend: Movable {
         return ir.Body.create(p.ctx$.mut_ref(), p.source.func, self.location(f.name), attrs[..]);
     }
 
+    /// 默认值、局部常量和编译期块在绑定后有独立的求值边界，暂时保留具体构图路径。
+    Void require_rebuild(Self&! self) {
+        if self.active is .some(scope) && scope.binding == null && self.templates.get(scope.index).checking {
+            self.templates.mut_ref_at(scope.index).rebuild = true;
+        }
+    }
+
+    Bool check_template(Self&! self, convert.Pipeline&! p, Int index) {
+        _ source = self.templates.get(index);
+        if (source.checked != null) { return true; }
+        _ f = self.functions.get(source.prototype$.some());
+        if (source.checking) {
+            return self.reject(f.name, "recursive_const_initializer", "recursive template evaluation");
+        }
+        self.templates.mut_ref_at(index).checking = true;
+        _ outer = self.active;
+        self.active = f.scope;
+        ir.Body body! = self.function_body(p, f);
+        FunctionScope locals! = FunctionScope(p.ctx.output(p.ctx.signature(f.call), 0));
+        _ ok = self.build_checked(p, f, body$.mut_ref(), .check, locals$.mut_ref());
+        self.active = outer;
+        self.templates.mut_ref_at(index).checking = false;
+        if (!ok) { return false; }
+        self.templates.mut_ref_at(index).checked = self.checked.len();
+        self.checked.add(generics.Checked(p, body, locals.scopes$.move()));
+        return true;
+    }
+
+    /// 不改变借用位置、析构责任或固定地址限制的实参可以直接替换高层 IR。
+    Bool reusable(self, convert.Pipeline&! p, generics.Template source, lang.Instance binding) {
+        if (source.rebuild) { return false; }
+        for Int i in 0..source.parameters.length {
+            _ formal = source.formal(p.ctx$.mut_ref(), i)$.some();
+            _ t = binding.resolve(p.ctx$.ref(), formal);
+            if (t == p.functions.unit_type || p.pointer(t) != null || !self.movable(p, t)
+                || ownership.loans.width(p.ctx$.ref(), t) != 0 || self.needs_drop(p, t)) { return false; }
+        }
+        return true;
+    }
+
+    /// 包含隐式类型实参的调用也必须从其声明绑定出发，不能从值参数或结果反猜调用目标。
+    Bool resolve_site(
+        Self&! self, convert.Pipeline&! p, generics.Site site, ir.Substitution&! mapping,
+        list.ArrayList<ir.Replacement>&! items
+    ) {
+        if site is .layout(_, query) {
+            guard generics.layout_constant(p, mapping, query) is .some(value) else { return false; }
+            items.add(.attribute(query, value));
+            return true;
+        }
+        guard site is .call(signature, loc) && func.symbol(p.ctx$.ref(), signature) is .some(symbol)
+            && self.symbols.target(symbol) is .function(index) else { return false; }
+        guard self.functions.get(index).scope is .some(scope) && scope.binding is .some(callee) else { return true; }
+        _ actual = callee.substitute(p.ctx$.mut_ref(), mapping);
+        guard self.instance(p, loc, scope.index, actual) is .some(target) else { return false; }
+        if (!self.prepare_contract(p, target, loc)) { return false; }
+        items.add(.attribute(signature, target.signature));
+        return true;
+    }
+
+    Bool specialize_body(
+        Self&! self, convert.Pipeline&! p, Declaration f, ir.Body&! body, Output output,
+        generics.Template source, lang.Instance binding
+    ) {
+        _ checked = source.checked$.some();
+        _ prototype = self.functions.get(source.prototype$.some());
+        list.ArrayList<ir.Replacement> items! = list.ArrayList<ir.Replacement>();
+        binding.replacements(p.ctx$.mut_ref(), items$.mut_ref());
+        items.add(.attribute(prototype.signature, f.signature));
+        ir.Substitution mapping! = ir.Substitution(items.slice());
+        for Int i in 0..self.checked.ref_at(checked).sites.len() {
+            _ site = self.checked.ref_at(checked).sites.get(i);
+            if (!self.resolve_site(p, site, mapping$.mut_ref(), items$.mut_ref())) { return false; }
+        }
+        // 已检查的控制流和初始化状态在同构替换下保持不变。无借用时，验证被调实例即可完成查询。
+        if (output == .check && f.contract == .absent && !self.checked.ref_at(checked).uses_loans) {
+            return true;
+        }
+        if (!self.checked.ref_at(checked).materialize(p, items.slice(), body)) {
+            return self.reject(f.name, "invalid_function", "cannot specialize generic body");
+        }
+        ownership.loans.Scope[0] empty = [];
+        return self.validate(p, body, output, empty[..], f, checked);
+    }
+
     Bool check_body(Self&! self, convert.Pipeline&! p, Declaration f, ir.Body&! body, Output output) {
         _ outer = self.active;
         self.active = f.scope;
@@ -1527,11 +1651,24 @@ public struct Frontend: Movable {
     }
 
     Bool check_scoped_body(Self&! self, convert.Pipeline&! p, Declaration f, ir.Body&! body, Output output) {
+        if f.scope is .some(scope) && scope.depth != 0 && scope.binding is .some(binding) {
+            if (!self.check_template(p, scope.index)) { return false; }
+            _ source = self.templates.get(scope.index);
+            if (self.reusable(p, source, binding)) {
+                return self.specialize_body(p, f, body, output, source, binding);
+            }
+        }
         FunctionScope locals! = FunctionScope(p.ctx.output(p.ctx.signature(f.call), 0));
+        return self.build_checked(p, f, body, output, locals$.mut_ref());
+    }
+
+    Bool build_checked(
+        Self&! self, convert.Pipeline&! p, Declaration f, ir.Body&! body, Output output, FunctionScope&! locals
+    ) {
         // 参数覆盖约束还要比较函数最外层局部变量的析构顺序。
         _ ordered = !self.contracts.bounds.empty();
         if (ordered) { locals.enter(body); }
-        if (!self.build(p, f, body, locals$.mut_ref()) || !self.store.diagnostics.empty()) { return false; }
+        if (!self.build(p, f, body, locals) || !self.store.diagnostics.empty()) { return false; }
         if (ordered) { locals.leave(body, null, 0); }
         return self.validate(p, body, output, locals.scopes.slice(), f);
     }
@@ -2860,6 +2997,7 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.BlockData source, ir.Type? hint
     ) {
+        self.require_rebuild();
         if (!locals.evaluating && !self.checking_template()) {
             _ result = self.evaluate_value(p, id, hint, locals.bindings.slice(), in_unsafe = locals.in_unsafe);
             guard result is .some(c) else { return null; }
@@ -3369,8 +3507,7 @@ public struct Frontend: Movable {
             return lang.layout_query(p.ctx$.mut_ref(), body, block, p.word, t,
                 self.spelling(call.name), self.location(id));
         }
-        _ layout = p.layout(t);
-        _ value = if size { layout.size } else if alignment { layout.alignment } else { p.layout(p.word).alignment };
+        _ value = generics.layout_value(p, t, self.spelling(call.name));
         return p.constant(body, block, p.word, UInt64(value), self.location(id));
     }
 
@@ -4674,15 +4811,16 @@ public struct Frontend: Movable {
         return lang.Instance.bind(p.ctx$.mut_ref(), source.declaration, types.slice());
     }
 
-    Bool satisfies(self, convert.Pipeline& p, ir.Type t, generics.Bounds required) {
-        if (required.copyable == null && required.movable == null) { return true; }
-        if self.bounds.get(t.index) is .some(outer) {
-            // 未声明可复制不等于保证不可复制。负约束同样需要外层提供证据。
-            if (required.copyable != null && outer.copyable != required.copyable) { return false; }
-            if (required.movable == false && outer.movable != false) { return false; }
+    Bool satisfies(self, convert.Pipeline& p, ir.Type t, constraints.Bounds required) {
+        if (required.copyable == null && required.movable == null && required.writable == null) { return true; }
+        if self.bounds.get(t.index) is .some(outer) { return required.accepts(outer$.get()); }
+        constraints.Bounds actual! = constraints.Bounds();
+        if (required.copyable != null) { actual.copyable = self.copyable(p, t); }
+        if (required.movable != null) { actual.movable = self.movable(p, t); }
+        if (required.writable != null) {
+            actual.writable = if p.pointer(t) is .some(ptr) { ptr.writable } else { p.loan_access(t) == true };
         }
-        if (required.copyable != null && self.copyable(p, t) != required.copyable) { return false; }
-        return required.movable == null || self.movable(p, t) == required.movable;
+        return required.accepts(actual);
     }
 
     /// 先复用已登记的签名再考虑深度限制，递归和互递归不会重复构造函数体。
@@ -4714,35 +4852,43 @@ public struct Frontend: Movable {
             self.reject(id, "generic_arg_arity_mismatch", "expected one argument per type parameter");
             return null;
         }
+        return self.instance(p, self.location(id), index, binding);
+    }
+
+    /// 从源码调用和泛型 IR 读取视图进入同一实例表。具体实参必须重新满足被调方的约束。
+    Declaration? instance(
+        Self&! self, convert.Pipeline&! p, ir.Location loc, Int index, lang.Instance binding
+    ) {
+        _ source = self.templates.get(index);
         _ key = binding.key(p.ctx$.mut_ref()).index;
         if self.instances.get(key) is .some(found) {
             _ position = found$.get();
-            return self.request_instance(id, position);
+            return self.request_instance(loc, position);
         }
         for Int i in 0..source.parameters.length {
             _ formal = source.formal(p.ctx$.mut_ref(), i)$.some();
             _ t = binding.resolve(p.ctx$.ref(), formal);
             _ bounds = self.bounds.get(formal.index)$.some()$.get();
             if (!self.satisfies(p, t, bounds)) {
-                self.reject(id, "generic_constraint_not_satisfied", "type does not satisfy parameter bound");
+                self.reject_at(loc, "generic_constraint_not_satisfied", "type does not satisfy parameter bound");
                 return null;
             }
         }
         if (!self.bind_signature(p, generics.Scope(index = index, binding = binding))) { return null; }
         _ position = self.functions.len() - 1;
         self.instances.set(key, position);
-        return self.request_instance(id, position);
+        return self.request_instance(loc, position);
     }
 
     /// 模板内部的调用只检查签名。具体调用第一次到达此处才安排函数体，重复调用不占用深度。
-    Declaration? request_instance(Self&! self, ast.AstId id, Int index) {
+    Declaration? request_instance(Self&! self, ir.Location loc, Int index) {
         Declaration f! = self.functions.get(index);
         generics.Scope scope! = f.scope$.some();
         if (scope.depth > 0) { return f; }
         if self.active is .some(parent) {
             if (parent.depth == 0) { return f; }
             if (parent.depth >= 64) {
-                self.reject(id, "generic_instantiation_depth_exceeded", "generic instance chain is too deep");
+                self.reject_at(loc, "generic_instantiation_depth_exceeded", "generic instance chain is too deep");
                 return null;
             }
             scope.depth = parent.depth + 1;
@@ -4912,6 +5058,7 @@ public struct Frontend: Movable {
             }
         }
         _ t = p.ctx.input(p.ctx.signature(f.call), n);
+        self.require_rebuild();
         self.defaults.add(loc);
         _ outer = self.active;
         self.active = f.scope;
@@ -5026,6 +5173,13 @@ public struct Frontend: Movable {
         return true;
     }
 
+    Bool prepare_contract(Self&! self, convert.Pipeline&! p, Declaration f, ir.Location loc) {
+        if (f.contract != .pending) { return true; }
+        _ symbol = func.symbol(p.ctx$.ref(), f.signature)$.some();
+        guard self.symbols.target(symbol) is .function(index) else { return false; }
+        return self.prepare(p, index, loc, .check);
+    }
+
     ir.Value? invoke(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.AstRange actuals, Declaration target, ir.Value? receiver
@@ -5049,11 +5203,7 @@ public struct Frontend: Movable {
             args.add(body.result(op));
         } else if receiver is .some(v) { args.add(v); }
         if (!self.arguments(p, body, block, locals, id, actuals, f, args$.mut_ref())) { return null; }
-        if (f.contract == .pending) {
-            _ symbol = func.symbol(p.ctx$.ref(), f.signature)$.some();
-            guard self.symbols.target(symbol) is .function(index) else { return null; }
-            if (!self.prepare(p, index, loc, .check)) { return null; }
-        }
+        if (!self.prepare_contract(p, f, loc)) { return null; }
         ir.Attribute[1] attrs = [f.signature];
         _ op = body.append(p.ctx$.ref(), block$.get(), f.call, args.slice(), loc, attrs[..]);
         if (f.constructor) { return p.take(body, block$.get(), args.get(0), loc); }
@@ -5544,6 +5694,7 @@ public struct Frontend: Movable {
             return self.bind(p, body, block$.get(), locals, local.name, slot, false, false, start);
         }
         // 模板只检查初始化表达式。类型布局和泛型调用在实际绑定后才可执行。
+        if (local.is_const) { self.require_rebuild(); }
         if (local.is_const && !locals.evaluating && !self.checking_template()) {
             if (self.lookup(locals, local.name, start) != null) {
                 return self.reject(local.name, "duplicate_def", "duplicate binding");
@@ -5667,7 +5818,7 @@ public struct Frontend: Movable {
 
     Bool validate(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, Output output,
-        ownership.loans.Scope[]& scopes, Declaration? function_decl = null
+        ownership.loans.Scope[]& scopes, Declaration? function_decl = null, Int? checked = null
     ) {
         _ loc = body.location(body.root());
         _ function = body.name(body.root()) == p.source.func;
@@ -5688,7 +5839,10 @@ public struct Frontend: Movable {
             if p.check_fields(body, writable.slice()) is .some(issue) { return self.initialization_error(issue); }
             if (f.contract != .absent) { destination = body.argument(body.block(0), 0); }
         }
-        if p.check_loans(body, self.contracts$.mut_ref(), scopes, destination) is .some(issue) {
+        _ errors = if checked is .some(index) {
+            p.check_loans(body, self.contracts$.mut_ref(), self.checked.ref_at(index).scopes.slice(), destination)
+        } else { p.check_loans(body, self.contracts$.mut_ref(), scopes, destination) };
+        if errors is .some(issue) {
             _ at = issue.location;
             if (issue.problem == .escape) {
                 return self.reject_at(at, "borrowed_value_escape", "borrow would outlive its storage");
@@ -5756,6 +5910,15 @@ public struct Frontend: Movable {
                 _ id = self.unit().child_at(f.params, i);
                 if self.unit().get(id).data is .param(data) && data.default_value != null
                     && !self.check_default(p, f, i, id) { return false; }
+            }
+            return true;
+        }
+        if f.scope is .some(scope) && scope.binding == null {
+            if (!self.check_template(p, scope.index)) { return false; }
+            if (output == .lang_ir) {
+                _ i = self.templates.get(scope.index).checked$.some();
+                _ dump = ir.format_body(p.ctx$.ref(), self.checked.ref_at(i).source$.ref());
+                text.append(dump.bytes());
             }
             return true;
         }
