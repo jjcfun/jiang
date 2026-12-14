@@ -89,3 +89,22 @@
 0.7 在调用点应用被调函数的实际出口来源，允许[返回新来源](../../test/rebuild/run/writeback_forward.jiang)，
 拒绝[继续只声明旧来源](../../test/rebuild/fail/writeback_forwardwrong.jiang)。
 显式参数约束仍独立检查，不会被覆盖操作取消。
+
+## 独占引用的重新绑定
+
+0.6.1 允许引用槽重新赋值，也允许重绑定前后分别调用写回方法。
+旧版 `place_may_write_outside_current_body` 将经过普通引用解引用的赋值视为可能写到函数外。
+`field_lifetime_allows_borrow_store` 只接受同一局部根或满足特定形参条件的来源。
+所以两个记录和被引用的整数均在本地时，[直接赋值](../../test/rebuild/run/rebound_direct.jiang)
+会报 `borrowed_value_escape`，而同样的赋值放入方法后可以通过检查。
+
+0.7 在使用点解析实际目标。上例中整数先于两个记录声明，覆盖记录的存活范围，允许这两种写法。
+反过来，0.6.1 接受[在内部作用域调用方法，离开后再读目标](../../test/rebuild/fail/rebound_escape.jiang)。
+[旧聚合反例](../../test/lang/lifetime/fail/use_struct_with_dead_field_borrow.jiang)已经明确要求检查仍在使用的字段借用。
+0.7 对方法调用、直接赋值以及[经形参重绑定](../../test/rebuild/fail/rebound_param_bad.jiang)统一检查这一点。
+
+旧版 `borrow_ref_result_type` 保留已有普通引用的句柄类型，`lower_borrow_ref_from_place` 有专门的重借用分支。
+显式绑定 `Int&! child = parent$.mut_ref()` 后，两个版本都允许在子引用最后使用后[继续使用父引用](../../test/rebuild/run/rebound_explicit.jiang)。
+`Int&! child = parent$.ref()` 在这两个版本中也保留[独占句柄类型](../../test/rebuild/run/rebound_handle.jiang)。
+0.6.1 还接受子引用最后使用前通过父引用写入。0.7 按[父引用写入反例](../../test/lang/lifetime/fail/reborrow_parent_write.jiang)
+冻结这段时间的父写权限。直接按值绑定则沿用[独占权限移动](../../test/lang/ownership/fail/mutable_reference_binding_use_after_move.jiang)规则。

@@ -856,6 +856,19 @@ if "$JIANGC" --function main --check test/rebuild/fail/writeback_bad.jiang 2>"$w
 grep -qx borrowed_value_escape "$work/writeback.err"
 "$JIANGC" --function projected_return_targets --check test/lang/lifetime/check/projected_return_life_target.jiang
 
+rebound=test/rebuild/run/rebound_forward.jiang
+"$JIANGC" --function select --dump-lang -o "$work/rebound.lang" "$rebound"
+test "$(grep -c '^jiang.lang.func(' "$work/rebound.lang")" -eq 1
+grep -q 'jiang.ownership.reborrow_slot(' "$work/rebound.lang"
+grep -q 'jiang.place.store(' "$work/rebound.lang"
+"$JIANGC" --emit-llvm -o "$work/rebound.ll" "$rebound"
+for sample in back_bad mixed_read weak; do
+  if "$JIANGC" --function choose --check "test/rebuild/fail/rebound_$sample.jiang" 2>"$work/rebound.err"; then
+    exit 1
+  fi
+  grep -qx borrowed_value_escape "$work/rebound.err"
+done
+
 static=test/rebuild/run/static_init.jiang
 for stage in lang core llvm; do
   "$JIANGC" "--dump-$stage" -o "$work/static.$stage" "$static"
