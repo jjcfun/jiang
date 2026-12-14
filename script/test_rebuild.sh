@@ -14,6 +14,10 @@ TEST_ROOT=test/rebuild bash script/test.sh
 cases='function/fail/callee_not_function|type/fail/main_(return_type_mismatch|parameter_not_supported)'
 cases="$cases|runtime/run/main_(uint8_|unit_)?return_code|token/fail/missing_block_right_brace"
 cases="$cases|ownership/fail/local_infer_drops_rhs_mutability"
+cases="$cases|control_flow/check/definite_assignment_if_else(_return)?"
+cases="$cases|control_flow/fail/(local_maybe_uninitialized|use_before_initialization)"
+cases="$cases|ownership/fail/(immutable_definite_assignment_reassign|local_infer_requires_initializer)"
+cases="$cases|constant/fail/local_const_mutable"
 cases="$cases|control_flow/fail/guard_else_must_exit"
 cases="$cases|control_flow/fail/(for_in_range_bound_type_mismatch|compound_assignment_requires_numeric)"
 cases="$cases|control_flow/fail/(unary_negate_requires_numeric|bitwise_not_requires_integer)"
@@ -40,6 +44,31 @@ if "$JIANGC" --function missing --dump-signatures "$work/demand.jiang" 2>"$work/
 grep -qx unknown_function "$work/no-function"
 if "$JIANGC" --function caller -o "$work/partial" "$work/demand.jiang" 2>"$work/partial.err"; then exit 1; fi
 test ! -e "$work/partial"
+
+deferred=test/rebuild/run/deferred.jiang
+"$JIANGC" --function choose --dump-lang -o "$work/deferred.lang" "$deferred"
+"$JIANGC" --function choose --dump-core -o "$work/deferred.core" "$deferred"
+"$JIANGC" --emit-llvm -o "$work/deferred.ll" "$deferred"
+grep -Fq 'jiang.place.uninit()' "$work/deferred.lang"
+grep -Fq 'core.mem.alloc()' "$work/deferred.core"
+test "$(grep -c ' = alloca ' "$work/deferred.ll")" -eq 1
+test "$(grep -c '  store ' "$work/deferred.ll")" -eq 2
+if grep -Eq 'undef|poison|alloc_init' "$work/deferred.ll" "$work/deferred.core"; then exit 1; fi
+if "$JIANGC" -o "$work/unsafe" test/rebuild/fail/deferred_partial.jiang 2>"$work/unsafe.err"; then exit 1; fi
+grep -qx immutable_assignment_target "$work/unsafe.err"
+test ! -e "$work/unsafe"
+
+# 跨越位集合的边界，确保后续批次仍能识别未赋值的变量。
+awk 'BEGIN {
+  print "Int main() {"
+  for (i = 0; i < 130; ++i) print "Int x" i ";"
+  for (i = 0; i < 129; ++i) print "x" i " = 1;"
+  print "return x63 + x64 + x127 + x128 + x129; }"
+}' > "$work/batches.jiang"
+if "$JIANGC" --check "$work/batches.jiang" 2>"$work/batches.err"; then exit 1; fi
+grep -qx use_before_initialization "$work/batches.err"
+sed 's/return x63/x129 = 38; return x63/' "$work/batches.jiang" > "$work/initialized.jiang"
+"$JIANGC" --check "$work/initialized.jiang"
 
 "$JIANGC" --emit-llvm -o "$work/loop.ll" test/rebuild/run/loop_slots.jiang
 awk '/^bb[0-9]+:/ { entry = ($0 == "bb0:") }

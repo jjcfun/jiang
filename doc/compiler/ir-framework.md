@@ -47,11 +47,17 @@ done
 - `if`、`guard`、`while` 和 `for i in start..end` 共享分支操作。`return`、`break`、
   `continue` 终止当前块，只有仍能继续的路径参加合流。区间端点为 `Int`，进入循环前各求值一次。
   循环头用块参数接收初值和回边索引。`while` 回到完整条件的入口，`continue` 的目标随嵌套层次恢复。
-- 不可变绑定直接引用 SSA 值。已初始化的可变形参和局部变量使用 `jiang.place.parameter`
+- 有初值的不可变绑定直接引用 SSA 值。已初始化的可变形参和局部变量使用 `jiang.place.parameter`
   与 `jiang.place.local`，读写使用 `jiang.ownership.copy` 与 `jiang.place.store`。
   当前只支持可复制标量。离开块后恢复外层绑定，对外层位置的写入仍然可见。
+- 无初值的显式类型声明使用 `jiang.place.uninit` 或 `jiang.place.uninit_mut`。
+  [确定赋值分析](../../src/compiler/dialect/jiang/ownership/initialization.jiang)在函数体通过结构验证后、
+  位置操作转换前运行。同一个位置在所有到达路径上都已写入时才能读取。对不可变位置，
+  任何到达路径上已有写入时都禁止再次赋值。复合赋值必须先读后写。声明位于循环内时每次重新开始。
+  分析沿实际后继合并状态，不推断条件恒真、循环次数或不同条件间的逻辑关系。
+  见[分支合流](../../test/rebuild/run/deferred.jiang)和[循环回边](../../test/rebuild/fail/deferred_continue.jiang)。
 - 存储操作经 `core.mem` 降到 `llvm`，保持地址类型及其元素参数，发射时将地址表示为 `ptr`。
-  `alloc_init` 将初值存入新位置，`load` 和 `store` 按元素类型访问。三个操作均保留副作用顺序。
+  `alloc` 只分配空间，`alloc_init` 还会存入初值，`load` 和 `store` 按元素类型访问。操作保留副作用顺序。
   当前标量位置不会逃逸，栈空间按函数调用分配一次，循环中的初值仍按迭代重新计算并写入。
   见[存储测试](../../test/rebuild/run/storage.jiang)和[短路测试](../../test/rebuild/run/short_circuit.jiang)。
 - 宿主入口把整数结果转成 32 位退出码，较窄的结果按符号性扩展，较宽的结果截断。
