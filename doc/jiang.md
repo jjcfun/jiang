@@ -1648,7 +1648,8 @@ Int score(Int value) {
 - 作为独立语句使用时，`switch` 的右花括号后不加分号。上例的分号结束变量声明。
 - 能继续执行的分支必须具有相同的结果类型。提前退出的分支不提供结果值。
 - `else` 至多出现一次，仅在没有显式模式命中时执行。
-- `enum` / `optional` 仍然做穷尽性检查
+- 枚举和可选值需要穷尽匹配。带载荷的成员可以用字面量筛选，如 `.one(1)`。
+  用 `.one(_)` 接住这个成员的其余取值，或用 `else` 处理所有未命中的值。
 - 分支根 pattern 支持 variant / optional / tuple / literal
 - binding/wildcard 只作为子 pattern 使用，不能单独作为分支根
 - Tuple payload 在 variant/optional pattern 中展开一层，例如 `.pair(left, right)`；

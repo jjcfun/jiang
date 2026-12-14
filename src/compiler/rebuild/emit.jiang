@@ -21,9 +21,25 @@ Void integer(std.StringBuilder&! text, Int width) {
     text.append(width);
 }
 
+Void payload_type(std.StringBuilder&! text, llvm.layout.Layout data) {
+    text.append("[");
+    text.append(data.size / data.alignment);
+    text.append(" x ");
+    integer(text, data.alignment * 8);
+    text.append("]");
+}
+
 Void llvm_type(std.StringBuilder&! text, ir.Context& ctx, ir.Type t) {
     if aggregate.Tag.decode(ctx, t) is .some(tag) {
         llvm_type(text, ctx, tag.storage);
+        return;
+    }
+    if aggregate.sum_tag(ctx, t) is .some(tag) {
+        text.append("{ ");
+        llvm_type(text, ctx, tag.storage);
+        text.append(", ");
+        payload_type(text, llvm.layout.payload(ctx, t));
+        text.append(" }");
         return;
     }
     if (aggregate.identity(ctx, t) != null) {
@@ -80,9 +96,11 @@ Void local(std.StringBuilder&! text, ir.Value value) {
     text.append(value.index);
 }
 
-Bool same_representation(llvm.Ops ops, ir.OperationName kind) {
+Bool same_representation(ir.Context& ctx, ir.Body& body, llvm.Ops ops, ir.Operation op) {
+    _ kind = ctx.prototype(body.name(op));
     return kind == ops.memory.pointer || kind == ops.memory.view || kind == ops.memory.alias_view
-        || kind == ops.records.tag || kind == ops.records.discriminant;
+        || kind == ops.records.tag
+        || (kind == ops.records.discriminant && aggregate.Tag.decode(ctx, body.type_of(body.input(op, 0))) != null);
 }
 
 Void operand(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops, ir.Value value) {
@@ -92,7 +110,7 @@ Void operand(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops 
             text.append("zeroinitializer");
             return;
         }
-        if (same_representation(ops, kind)) {
+        if (same_representation(ctx, body, ops, op)) {
             operand(text, ctx, body, ops, body.input(op, 0));
             return;
         }
@@ -126,9 +144,68 @@ Void global_symbol(std.StringBuilder&! text, ir.Symbol name) {
     text.append(name.index);
 }
 
+/// 静态载荷以小端字组写入。嵌套记录和嵌套枚举的布局与 LLVM 按值传递时相同。
+Void write_payload(
+    ir.Context& ctx, ir.Body& body, llvm.Ops ops, ir.Value value, list.ArrayList<UInt64>&! words, Int width, Int offset
+) {
+    guard body.definition(value) is .result(op, _) else { assert(false); return; }
+    _ kind = ctx.prototype(body.name(op));
+    if (kind == ops.records.tag) {
+        write_payload(ctx, body, ops, body.input(op, 0), words, width, offset);
+        return;
+    }
+    if (kind == ops.records.inject) {
+        _ data = llvm.layout.payload(ctx, body.type_of(value));
+        _ raw = body.input(op, 0);
+        write_payload(ctx, body, ops, raw, words, width, offset);
+        _ start = data.start(offset + llvm.layout.of(ctx, body.type_of(raw)).size);
+        write_payload(ctx, body, ops, body.input(op, 1), words, width, start);
+        return;
+    }
+    if (kind == ops.records.pack) {
+        Int cursor! = offset;
+        for Int i in 0..body.input_count(op) {
+            _ field = body.input(op, i);
+            _ layout = llvm.layout.of(ctx, body.type_of(field));
+            cursor = layout.start(cursor);
+            write_payload(ctx, body, ops, field, words, width, cursor);
+            cursor += layout.size;
+        }
+        return;
+    }
+    _ bits = if kind == ops.constant { arith.IntegerConstant.decode(ctx, body.attrs(op)[0])$.some().bits }
+        else { arith.decode_float(ctx, body.attrs(op)[0])$.some() };
+    _ index = offset / width;
+    words.set(index, words.get(index) | (bits << UInt64((offset % width) * 8)));
+}
+
+Void static_sum(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops, ir.Operation op) {
+    _ data = llvm.layout.payload(ctx, body.type_of(body.result(op)));
+    _ count = data.size / data.alignment;
+    list.ArrayList<UInt64> words! = list.ArrayList<UInt64>(count);
+    for Int i in 0..count { words.add(0); }
+    write_payload(ctx, body, ops, body.input(op, 1), words$.mut_ref(), data.alignment, 0);
+    text.append("{ ");
+    static_value(text, ctx, body, ops, body.input(op, 0));
+    text.append(", ");
+    payload_type(text, data);
+    text.append(" [");
+    for Int i in 0..count {
+        if (i > 0) { text.append(", "); }
+        integer(text, data.alignment * 8);
+        text.append(" ");
+        text.append(words.get(i));
+    }
+    text.append("] }");
+}
+
 Void static_value(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops, ir.Value value) {
     value_type(text, ctx, body, value);
     text.append(" ");
+    if body.definition(value) is .result(op, _) && ctx.prototype(body.name(op)) == ops.records.inject {
+        static_sum(text, ctx, body, ops, op);
+        return;
+    }
     if body.definition(value) is .result(op, _) && ctx.prototype(body.name(op)) == ops.records.pack {
         text.append("{ ");
         for Int i in 0..body.input_count(op) {
@@ -141,7 +218,7 @@ Void static_value(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm
     operand(text, ctx, body, ops, value);
 }
 
-/// 全局定义只允许标量常量和由它们构造的记录，拒绝丢弃初值区域内的其他操作。
+/// 全局定义只允许标量常量和由它们构造的聚合值，拒绝丢弃初值区域内的其他操作。
 public Bool global(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops) {
     guard ops.memory.globals.initial_value(ctx, body, ops.functions.ret) is .some(value) else { return false; }
     guard mem.Global.decode(ctx, body.attrs(body.root())[0]) is .some(binding) else { return false; }
@@ -151,7 +228,7 @@ public Bool global(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llv
     for Int i in 1..(body.operation_count() - 1) {
         _ item = ctx.prototype(body.name(body.operation(i)));
         if (item != ops.constant && item != ops.floats.constant && item != ops.records.pack
-            && item != ops.records.tag) { return false; }
+            && item != ops.records.tag && item != ops.records.inject) { return false; }
     }
     global_symbol(text, binding.symbol);
     if (binding.writable) { text.append(" = internal global "); }
@@ -206,6 +283,15 @@ Void emit_slots(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.O
     for Int i in 1..body.operation_count() {
         _ op = body.operation(i);
         _ kind = ctx.prototype(body.name(op));
+        if (kind == ops.records.inject || kind == ops.records.payload) {
+            _ v = if kind == ops.records.inject { body.result(op) } else { body.input(op, 0) };
+            text.append("  ");
+            local(text, body.result(op));
+            text.append(".sum = alloca ");
+            value_type(text, ctx, body, v);
+            text.append("\n");
+            continue;
+        }
         if (kind != ops.memory.alloc_init && kind != ops.memory.alloc) { continue; }
         _ element = mem.element_type(ctx, body.type_of(body.result(op)))$.some();
         if (element == ops.functions.unit_type) { continue; }
@@ -374,14 +460,59 @@ Void pack(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops
     }
 }
 
+/// 只在入口分配暂存空间。以载荷记录类型访问共享区域，完整的和类型仍作为 SSA 值传递。
+Void emit_sum(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops, ir.Operation op) {
+    _ inject = ctx.prototype(body.name(op)) == ops.records.inject;
+    _ result = body.result(op);
+    _ input = body.input(op, 0);
+    _ sum = if inject { result } else { input };
+    text.append("  store ");
+    value_type(text, ctx, body, sum);
+    text.append(" ");
+    if (inject) { text.append("zeroinitializer"); }
+    else { operand(text, ctx, body, ops, input); }
+    text.append(", ptr ");
+    local(text, result);
+    text.append(".sum\n  ");
+    local(text, result);
+    text.append(".data = getelementptr ");
+    value_type(text, ctx, body, sum);
+    text.append(", ptr ");
+    local(text, result);
+    text.append(".sum, i32 0, i32 1\n");
+    if (inject) {
+        for Int i in 0..2 {
+            _ v = body.input(op, i);
+            text.append("  store ");
+            value_type(text, ctx, body, v);
+            text.append(" ");
+            operand(text, ctx, body, ops, v);
+            text.append(", ptr ");
+            local(text, result);
+            if (i == 0) { text.append(".sum\n"); } else { text.append(".data\n"); }
+        }
+    }
+    text.append("  ");
+    local(text, result);
+    text.append(" = load ");
+    value_type(text, ctx, body, result);
+    text.append(", ptr ");
+    local(text, result);
+    if (inject) { text.append(".sum\n"); } else { text.append(".data\n"); }
+}
+
 Bool emit_block(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops, ir.Block block) {
     ir.Operation? cursor! = body.first(block);
     while cursor is .some(op) {
         cursor = body.next(op);
         _ kind = ctx.prototype(body.name(op));
         if (kind == ops.constant || kind == ops.floats.constant || kind == ops.functions.unit) { continue; }
-        if (same_representation(ops, kind)) { continue; }
+        if (same_representation(ctx, body, ops, op)) { continue; }
         if (kind == ops.memory.alloc || kind == ops.memory.globals.address_of) { continue; }
+        if (kind == ops.records.inject || kind == ops.records.payload) {
+            emit_sum(text, ctx, body, ops, op);
+            continue;
+        }
         if (kind == ops.records.pack) { pack(text, ctx, body, ops, op); continue; }
         _ unit = ops.functions.unit_type;
         if (kind == ops.memory.alloc_init && body.type_of(body.input(op, 0)) == unit) { continue; }
@@ -442,14 +573,15 @@ Bool emit_block(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.O
             text.append("\n");
             continue;
         }
-        if (kind == ops.records.extract) {
+        if (kind == ops.records.extract || kind == ops.records.discriminant) {
             text.append(" = extractvalue ");
             _ base = body.input(op, 0);
             value_type(text, ctx, body, base);
             text.append(" ");
             operand(text, ctx, body, ops, base);
             text.append(", ");
-            text.append(aggregate.index_of(ctx, body.attrs(op)[0])$.some());
+            if (kind == ops.records.discriminant) { text.append("0"); }
+            else { text.append(aggregate.index_of(ctx, body.attrs(op)[0])$.some()); }
             text.append("\n");
             continue;
         }

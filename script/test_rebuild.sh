@@ -51,6 +51,16 @@ cases="$cases|nominal/fail/enum_comptime_(cycle|implicit_cycle|mutual_cycle|dupl
 cases="$cases|nominal/fail/enum_comptime_(implicit_range|uint64_overflow|unsigned_to_signed)"
 cases="$cases|nominal/fail/enum_(case_value_member|discriminant_out_of_range|duplicate_discriminant)"
 cases="$cases|nominal/fail/enum_(cases_require_comma_before_members|underlying_type_not_integer)"
+cases="$cases|nominal/check/(enum_variant_constructor|enum_variants|payload_enum_discriminants)"
+cases="$cases|nominal/run/payload_enum_discriminant_conversion"
+cases="$cases|nominal/fail/enum_variant_(constructor_payload_type_mismatch|or_pattern_binding_mismatch)"
+cases="$cases|nominal/fail/enum_variant_pattern_payload_type_mismatch"
+cases="$cases|nominal/fail/payload_enum_((constructor|pattern)_type_mismatch|duplicate_discriminant|underlying_type)"
+cases="$cases|nominal/fail/recursive_(enum_payload|payload_enum)"
+cases="$cases|control_flow/check/(variant_switch|payload_enum_exhaustive_switch)"
+cases="$cases|control_flow/fail/payload_enum_non_exhaustive_switch"
+cases="$cases|control_flow/fail/switch_alternative_(names|modes|types)"
+cases="$cases|import/check/local_value_shadows_module|ownership/check/default_nominal_copy"
 cases="$cases|constant/run/global_const_enum_equality|ownership/check/enum_default_copyable"
 cases="$cases|nominal/check/(struct_default_constructor(_field_defaults)?|type_identifier_field)"
 cases="$cases|nominal/fail/struct_default_constructor_(duplicate_field|field_type_mismatch|missing_field)"
@@ -217,6 +227,23 @@ if "$JIANGC" -o "$work/bad-const" test/rebuild/fail/const_assert.jiang 2>"$work/
 grep -qx comptime_assertion_failed "$work/const.err"
 grep -Eq 'const_assert.jiang:5:[0-9]+' "$work/const.err"
 test ! -e "$work/bad-const"
+
+# 先比较标签，三个非空成员各投影一次。全局存储只占最大载荷所需的两个字。
+payload=test/rebuild/run/payload_storage.jiang
+for stage in lang core llvm; do
+  "$JIANGC" --function score "--dump-$stage" -o "$work/payload.$stage" "$payload"
+  "$JIANGC" --function main "--dump-$stage" -o "$work/inject.$stage" "$payload"
+done
+test "$(grep -c 'jiang.lang.payload(' "$work/payload.lang")" -eq 3
+test "$(grep -c 'core.aggregate.payload(' "$work/payload.core")" -eq 3
+test "$(grep -c 'llvm.payload(' "$work/payload.llvm")" -eq 3
+test "$(grep -c 'core.aggregate.discriminant(' "$work/payload.core")" -eq 1
+grep -Fq 'jiang.lang.inject(' "$work/inject.lang"
+grep -Fq 'core.aggregate.inject(' "$work/inject.core"
+grep -Fq 'llvm.inject(' "$work/inject.llvm"
+"$JIANGC" --emit-llvm -o "$work/payload.ll" "$payload"
+grep -Fq 'internal global { i8, [2 x i64] } { i8 11, [2 x i64] [i64 40, i64 1] }' "$work/payload.ll"
+grep -Fq 'getelementptr { i8, [2 x i64] }' "$work/payload.ll"
 
 # 每个 switch 的匹配值和判别值只生成一次。同一分支的多个备选模式共用入口和调用。
 choice=test/rebuild/run/switch_enum.jiang
