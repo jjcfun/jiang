@@ -73,6 +73,11 @@ cases="$cases|lifetime/fail/trait_method_lifetime_contract_mismatch"
 cases="$cases|generic/run/(conditional_owner_method_constraint|generic_aggregate_equality|optional_payload_equality)"
 cases="$cases|generic/run/(equatable_reference_operator|generic_equatable_operator_dispatch)"
 cases="$cases|generic/fail/(conditional_owner_method_constraint_unsatisfied|generic_aggregate_equality_missing_bound)"
+cases="$cases|function/check/mutable_binding_not_in_signature|generic/check/alias_attribute_order"
+cases="$cases|function/run/(function_pointer_overload|self_method_function_pointer)"
+cases="$cases|function/fail/(fn_result_parameter_type|fn_slice_value_(parameter|return)_type)"
+cases="$cases|lifetime/check/imported_explicit_empty_lifetime_contract|nominal/fail/named_init_not_function_value"
+cases="$cases|constant/run/const_nested_type_argument|constant/fail/global_const_indirect_(borrow_escape|recursion)"
 cases="$cases|type/fail/alias_type_cycle|generic/check/(alias_attribute_leaf|const_generic_constraint_syntax)"
 cases="$cases|generic/run/alias_attribute_(import|eval)"
 cases="$cases|generic/fail/alias_attribute_(import_no_leak|no_leak|order_unresolved)"
@@ -1302,6 +1307,23 @@ if grep -Eq '@unused|jiang.sema.param' "$work/specialized.core"; then exit 1; fi
 test "$(grep -c '^core.func.func(.*::@instance.*::@size' "$work/pattern.core")" -eq 2
 test "$(grep -c 'core.func.call(.*::@instance.*::@size' "$work/pattern.core")" -eq 3
 if grep -Eq '@unused|jiang.sema.(array|param|const_read|const_param)' "$work/pattern.core"; then exit 1; fi
+
+# 编译期选择的回调只留下整数。运行时选择在三个方言中均保持 SSA 间接调用。
+src_fn=test/rebuild/run/raw_fn_eval.jiang
+"$JIANGC" --dump-sema -o "$work/fn.sema" "$src_fn"
+"$JIANGC" --dump-core -o "$work/fn.core" "$src_fn"
+"$JIANGC" --dump-llvm -o "$work/fn.llvm" "$src_fn"
+"$JIANGC" --emit-llvm -o "$work/fn.ll" "$src_fn"
+for stage in sema core llvm; do
+    case "$stage" in
+        sema) dialect=jiang.sema ;;
+        core) dialect=core.func ;;
+        llvm) dialect=llvm ;;
+    esac
+    test "$(grep -Fc "$dialect.address()" "$work/fn.$stage")" -eq 2
+    test "$(grep -Fc "$dialect.call_indirect(" "$work/fn.$stage")" -eq 1
+done
+grep -Eq 'call i64 %v[0-9]+\(i64 ' "$work/fn.ll"
 
 # 函数局部类型别名在语义阶段解析，显式和推导调用复用相同的实例。
 "$JIANGC" --dump-core -o "$work/alias.core" test/rebuild/run/type_alias_chain.jiang

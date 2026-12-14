@@ -650,6 +650,41 @@ public struct Frontend: Movable {
         return self.reject(key, "duplicate_tuple_lifetime_name", "duplicate tuple region name");
     }
 
+    /// 契约名只在声明处查重，函数指针身份由返回类型和有序参数决定。
+    ir.Type? raw_function_type(
+        Self&! self, convert.Pipeline&! p, ast.NamedTypeData named, Int? record, Binding[]&? scope, TypeUse use
+    ) {
+        if (named.args.length == 0) {
+            self.reject(named.path, "generic_arg_arity_mismatch", "RawFn needs a result type");
+            return null;
+        }
+        for Int i in 0..named.contract_names.length {
+            _ name = self.unit().child_at(named.contract_names, i);
+            if (!(self.unit().get(name).data is .name(_))) { continue; }
+            for Int j in 0..i {
+                _ other = self.unit().child_at(named.contract_names, j);
+                if self.unit().get(other).data is .name(_) && string.equal(self.spelling(name), self.spelling(other)) {
+                    self.reject(name, "duplicate_fn_contract_name", "duplicate function contract name");
+                    return null;
+                }
+            }
+        }
+        list.ArrayList<ir.Type> types! = list.ArrayList<ir.Type>(named.args.length);
+        for Int i in 0..named.args.length {
+            _ item = self.unit().child_at(named.args, i);
+            if i != 0 && self.unit().get(item).data is .errorable_type(_) {
+                self.reject(item, "result_type_not_return", "error union must be the return type");
+                return null;
+            }
+            guard self.value_type(p, item, record, scope = scope, use = use) is .some(t) else {
+                self.type_error(p, item, record);
+                return null;
+            }
+            types.add(t);
+        }
+        return func.pointer(p.ctx$.mut_ref(), types.slice());
+    }
+
     ir.Type? value_type(
         Self&! self, convert.Pipeline&! p, ast.AstId id, Int? record = null,
         ast.AstId? initializer = null, Binding[]&? scope = null, TypeUse use = .value
@@ -706,6 +741,9 @@ public struct Frontend: Movable {
             return self.tuple_layout(p, fields.slice());
         }
         if self.unit().get(id).data is .named_type(named) {
+            if string.equal(self.spelling(named.path), "RawFn") {
+                return self.raw_function_type(p, named, record, scope, child);
+            }
             if string.equal(self.spelling(named.path), "Self") {
                 if (named.args.length != 0) {
                     self.reject(id, "self_type_arg_not_allowed", "Self already denotes the complete receiver type");
@@ -3675,7 +3713,11 @@ public struct Frontend: Movable {
             self.reject(id, "borrowed_value_escape", "borrow cannot leave compile-time evaluation");
             return null;
         }
-        if (self.contains_pointer(p, t)) {
+        if self.static_pointer(p, t) is .some(address) {
+            if (func.is_pointer(p.ctx$.ref(), address)) {
+                self.reject(id, "comptime_value_not_materializable", "function address cannot escape evaluation");
+                return null;
+            }
             self.reject(id, "comptime_invalid_pointer", "a local address cannot become a static value");
             return null;
         }
@@ -4633,14 +4675,15 @@ public struct Frontend: Movable {
         return false;
     }
 
-    Bool contains_pointer(self, convert.Pipeline& p, ir.Type t) {
-        if (p.pointer(t) != null) { return true; }
-        if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(a) { return self.contains_pointer(p, a.element); }
-        if sema.DependentArray.decode(p.ctx$.ref(), t) is .some(a) { return self.contains_pointer(p, a.element); }
+    ir.Type? static_pointer(self, convert.Pipeline& p, ir.Type t) {
+        if (p.pointer(t) != null || func.is_pointer(p.ctx$.ref(), t)) { return t; }
+        if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(a) { return self.static_pointer(p, a.element); }
+        if sema.DependentArray.decode(p.ctx$.ref(), t) is .some(a) { return self.static_pointer(p, a.element); }
         for Int i in 0..self.component_count(p, t) {
-            if (self.contains_pointer(p, aggregate.element(p.ctx$.ref(), t, i)$.some())) { return true; }
+            _ field = aggregate.element(p.ctx$.ref(), t, i)$.some();
+            if self.static_pointer(p, field) is .some(address) { return address; }
         }
-        return false;
+        return null;
     }
 
     /// 不可移动约束沿按值聚合传播。借用指向的类型不影响引用本身能否转移。
@@ -5443,11 +5486,21 @@ public struct Frontend: Movable {
             return null;
         }
         if data is .call(call) {
+            _ callee = self.unit().get(call.callee).data;
+            if callee is .call(_) || callee is .index_expr(_) || self.value_member(call.callee) != null {
+                if self.known_type(p, body, locals, call.callee) is .some(t) && func.is_pointer(p.ctx$.ref(), t) {
+                    return func.component(p.ctx$.ref(), t, 0);
+                }
+            }
             if self.value_member(call.callee) is .some(field) {
                 return self.member_type(p, body, locals, id, field, call);
             }
             ast.AstRange rest! = ast.AstRange();
-            if self.receiver(p, locals, call.callee, rest$.mut_ref()) is .some(binding) && rest.length != 0 {
+            if self.receiver(p, locals, call.callee, rest$.mut_ref()) is .some(binding) {
+                if self.callable_path(p, body, binding, rest) is .some(t) {
+                    return func.component(p.ctx$.ref(), t, 0);
+                }
+                if (rest.length == 0) { return null; }
                 guard self.path_type(p, body, binding, rest, true) is .some(t) else { return null; }
                 return self.method_result(p, body, locals, id, call, t, self.unit().child_at(rest, rest.length - 1));
             }
@@ -7428,11 +7481,23 @@ public struct Frontend: Movable {
                 guard self.inferred_case(p, hint, field.name) is .some(index) else { return null; }
                 return self.variant_value(p, body, block, locals, id, index, ast.AstRange());
             }
+            if hint is .some(t) && func.is_pointer(p.ctx$.ref(), t)
+                && self.known_type(p, body, locals, field.base) is .some(base)
+                && self.method_value_target(p, base, field.name) is .some(method) {
+                return self.function_value(p, body, block$.get(), id, method, hint);
+            }
             return self.project_value(p, body, block, locals, id, field.base, field.name, false, mode, hint);
         }
         if data is .name_expr(_) || data is .name(_) {
             ast.AstRange rest! = ast.AstRange();
             if self.receiver(p, locals, id, rest$.mut_ref()) is .some(binding) {
+                if rest.length != 0 && hint is .some(t) && func.is_pointer(p.ctx$.ref(), t)
+                    && self.path_type(p, body, binding, rest, true) is .some(base) {
+                    _ member = self.unit().child_at(rest, rest.length - 1);
+                    if self.method_value_target(p, base, member) is .some(method) {
+                        return self.function_value(p, body, block$.get(), id, method, hint);
+                    }
+                }
                 _ value = self.binding_base(p, body, block$.get(), locals, id, binding, projecting);
                 Bool writable! = false;
                 guard value is .some(v) else { return null; }
@@ -7468,6 +7533,9 @@ public struct Frontend: Movable {
                 self.reject(id, "member_not_value", "constructor is not a function value");
                 return null;
             }
+            if target is .function(_) || target is .methods(_, _, _) || target is .generic(_) {
+                return self.function_value(p, body, block$.get(), id, target, hint);
+            }
             if target is .missing { self.missing_name = true; }
             self.reject(id, "unresolved_value", "unknown value");
             return null;
@@ -7498,12 +7566,19 @@ public struct Frontend: Movable {
         }
         if data is .implicit_call(call) { return self.implicit(p, body, block, locals, id, call); }
         guard data is .call(call) else { self.unsupported(id); return null; }
+        _ callee = self.unit().get(call.callee).data;
+        if callee is .call(_) || callee is .index_expr(_) {
+            return self.indirect_call(p, body, block, locals, id, call);
+        }
         Bool writable! = false;
         if self.value_member(call.callee) is .some(field) {
             if (field.optional_chain) { return self.chain(p, body, block, locals, id, field.base); }
             if self.unit().get(field.base).data is .unit_type {
                 guard self.inferred_case(p, hint, field.name) is .some(index) else { return null; }
                 return self.variant_value(p, body, block, locals, id, index, call.args);
+            }
+            if self.known_type(p, body, locals, call.callee) is .some(t) && func.is_pointer(p.ctx$.ref(), t) {
+                return self.indirect_call(p, body, block, locals, id, call);
             }
             _ slot = self.storage_slot(p, body, block, locals, field.base, writable$.mut_ref(), receiver = true);
             if (!self.store.diagnostics.empty()) { return null; }
@@ -7514,7 +7589,14 @@ public struct Frontend: Movable {
             return self.invoke_method(p, body, block, locals, id, call, field.name, value, writable, hint);
         }
         ast.AstRange rest! = ast.AstRange();
-        if self.receiver(p, locals, call.callee, rest$.mut_ref()) is .some(binding) && rest.length != 0 {
+        if self.receiver(p, locals, call.callee, rest$.mut_ref()) is .some(binding) {
+            if (self.callable_path(p, body, binding, rest) != null) {
+                return self.indirect_call(p, body, block, locals, id, call);
+            }
+            if (rest.length == 0) {
+                self.reject(call.callee, "callee_not_function", "callee is not a function");
+                return null;
+            }
             _ slot = self.root_slot(p, body, block$.get(), locals, call.callee, binding, writable$.mut_ref(),
                 receiver = rest.length == 1);
             if (!self.store.diagnostics.empty()) { return null; }
@@ -7532,13 +7614,8 @@ public struct Frontend: Movable {
             && self.record_index(p, t) is .some(index) {
             return self.construct(p, body, block, locals, id, index, call.args);
         }
-        _ callee = self.unit().get(call.callee).data;
         if (!(callee is .name_expr(_) || callee is .field_expr(_))) {
             self.unsupported(id);
-            return null;
-        }
-        if callee is .name_expr(_) && self.lookup(locals, call.callee) != null {
-            self.reject(call.callee, "callee_not_function", "callee is not a function");
             return null;
         }
         guard self.call_target(p, locals, call.callee) is .some(raw)
@@ -8844,6 +8921,122 @@ public struct Frontend: Movable {
         return p.unary(body, block, p.borrow, slot, t, loc);
     }
 
+    names.Target? method_value_target(self, convert.Pipeline& p, ir.Type base, ast.AstId name) {
+        if (self.field_type(p, base, name) != null) { return null; }
+        _ t = if p.referent(base) is .some(inner) { inner } else { base };
+        return names.Target.methods(t, name, null);
+    }
+
+    ir.Type function_type(self, convert.Pipeline&! p, Declaration f) {
+        _ sig = p.ctx.signature(f.call);
+        list.ArrayList<ir.Type> types! = list.ArrayList<ir.Type>(sig.inputs + 1);
+        types.add(p.ctx.output(sig, 0));
+        for Int i in 0..sig.inputs { types.add(p.ctx.input(sig, i)); }
+        return func.pointer(p.ctx$.mut_ref(), types.slice());
+    }
+
+    /// 未标注的函数指针没有返回来源、参数间约束或写回契约。
+    Bool can_reference(Self&! self, convert.Pipeline&! p, Declaration f) {
+        if (f.constructor || f.destructor || f.requires_unsafe || f.contract != .absent
+            || !self.available(p, f.condition)) { return false; }
+        for edge in self.contracts.bounds.slice() { if (edge.signature == f.signature) { return false; } }
+        for edge in self.contracts.sources.slice() { if (edge.signature == f.signature) { return false; } }
+        return true;
+    }
+
+    /// 取函数值时接收者保留为首参数，目标类型同时约束输入和结果。
+    ir.Value? function_value(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block,
+        ast.AstId id, names.Target target, ir.Type? hint
+    ) {
+        list.ArrayList<ir.Symbol> heads! = list.ArrayList<ir.Symbol>();
+        if target is .methods(t, name, qualifier) {
+            list.ArrayList<Int> selected! = list.ArrayList<Int>();
+            if (!self.specialize_extensions(p, t, selected$.mut_ref(), name)) { return null; }
+            _ hidden = self.method_groups(p, t, name, qualifier, selected.slice(), heads$.mut_ref());
+            if (hidden && heads.empty()) {
+                self.reject(id, "private_access", "method is private");
+                return null;
+            }
+        } else if self.overload_head(p, target) is .some(first) { heads.add(first); }
+        Int? found! = null;
+        Int? single! = null;
+        Int count! = 0;
+        for head in heads.slice() {
+            ir.Symbol? cursor! = head;
+            while cursor is .some(symbol) {
+                cursor = self.symbols.next(symbol);
+                guard self.symbols.visible(symbol, self.current) && self.symbols.target(symbol) is .function(i)
+                    else { continue; }
+                _ f = self.functions.get(i);
+                if (!self.can_reference(p, f)) { continue; }
+                single = i;
+                count += 1;
+                if hint is .some(t) && !func.matches_pointer(p.ctx$.ref(), t, f.signature) { continue; }
+                if (found != null) {
+                    self.reject(id, "ambiguous_function_value", "more than one matching function");
+                    return null;
+                }
+                found = i;
+            }
+        }
+        // 单一声明保留自身的类型，由初始化、传参或返回位置分别诊断不匹配。
+        if (count == 1) { found = single; }
+        guard found is .some(index) else {
+            self.reject(id, "initializer_type_mismatch", "no function matches the target signature");
+            return null;
+        }
+        self.request_body(index);
+        _ f = self.functions.get(index);
+        _ type = if hint is .some(t) && func.matches_pointer(p.ctx$.ref(), t, f.signature) { t }
+            else { self.function_type(p, f) };
+        return p.function_address(body, block, type, f.signature, self.location(id));
+    }
+
+    /// 局部变量或字段持有的函数值优先于同名模块声明。
+    ir.Type? callable_path(self, convert.Pipeline& p, ir.Body& body, Bound base, ast.AstRange rest) {
+        guard self.path_type(p, body, base, rest, false) is .some(t)
+            && func.is_pointer(p.ctx$.ref(), t) else { return null; }
+        return t;
+    }
+
+    ir.Value? indirect_call(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.CallData call
+    ) {
+        guard self.expression(p, body, block, locals, call.callee, null) is .some(value) else { return null; }
+        _ t = body.type_of(value);
+        if (!func.is_pointer(p.ctx$.ref(), t)) {
+            self.reject(call.callee, "callee_not_function", "callee is not a function");
+            return null;
+        }
+        if (call.type_args.length != 0) {
+            self.reject(id, "generic_arg_arity_mismatch", "function pointer has a concrete signature");
+            return null;
+        }
+        if (call.args.length + 1 != p.ctx.arguments(t).length) {
+            self.reject(id, "call_arity_mismatch", "argument count does not match function pointer");
+            return null;
+        }
+        list.ArrayList<ir.Value> args! = list.ArrayList<ir.Value>(call.args.length + 1);
+        args.add(value);
+        for Int i in 0..call.args.length {
+            _ arg = self.unit().child_at(call.args, i);
+            guard self.unit().get(arg).data is .call_arg(actual) && actual.label == null && !actual.trailing else {
+                self.reject(arg, "call_arity_mismatch", "function pointer requires positional arguments");
+                return null;
+            }
+            _ expected = func.component(p.ctx$.ref(), t, i + 1)$.some();
+            guard self.expression(p, body, block, locals, actual.value, expected) is .some(v) else { return null; }
+            if (body.type_of(v) != expected) {
+                self.reject(actual.value, "call_arg_type_mismatch", "argument type does not match parameter");
+                return null;
+            }
+            args.add(self.refresh(p, body, block$.get(), v, self.location(actual.value)));
+        }
+        return p.indirect(body, block$.get(), args.slice(), self.location(id));
+    }
+
     /// 位置实参直接追加。出现命名实参时才为剩余参数分配槽，按源码求值，按声明顺序传递。
     Bool arguments(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
@@ -9953,7 +10146,7 @@ public struct Frontend: Movable {
 
     Bool bind_alias(Self&! self, convert.Pipeline&! p, names.Alias binding) {
         _ id = binding.path;
-        if self.unit().get(id).data is .named_type(_) {
+        if self.unit().get(id).data is .named_type(named) && !string.equal(self.spelling(named.path), "RawFn") {
             _ target = self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, id);
             if target is .missing {
                 self.missing_name = true;
