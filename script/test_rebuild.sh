@@ -56,6 +56,7 @@ cases="$cases|function/fail/empty_array_call_(length|nested_element)"
 cases="$cases|runtime/run/global_array_variable_index"
 cases="$cases|runtime/run/fixed_array_open_slice|control_flow/check/for_in_slice"
 cases="$cases|type/check/(slice_expr|type_info_implicit_ops)|type/fail/plain_array_to_sentinel_slice"
+cases="$cases|type/fail/slice_value_(field|local|non_uint8|param|return)_value"
 cases="$cases|ownership/fail/borrowed_slice_from_array_literal|lifetime/run/shared_slice_last_use"
 cases="$cases|lifetime/check/(explicit_multiple_slice_sources|return_parameter_slice)"
 cases="$cases|lifetime/check/(explicit_slice_return_call|return_slice_through_local)"
@@ -908,6 +909,18 @@ grep -qx return_lifetime_source_not_allowed "$work/sub.err"
 grep -Eq '^@g.*internal constant .*getelementptr \(i64, ptr @g[0-9]+, i64 2\), i64 2' "$work/views.ll"
 grep -Eq '^@g.*getelementptr \(\{ \{ ptr, i64 \} \}, ptr @g[0-9]+, i64 1\), i64 1' "$work/views.ll"
 if grep -Eq 'global_ctors|^@g[0-9]+ = .*%v' "$work/views.ll"; then exit 1; fi
+
+# 按值移动、字段传参和写回的子借用在所有权方言中保持可区分。
+"$JIANGC" --function change --dump-lang -o "$work/view-call.lang" test/rebuild/run/view_field_via.jiang
+test "$(grep -Fc 'jiang.ownership.reborrow_slot(' "$work/view-call.lang")" -eq 2
+if grep -Fq 'jiang.ownership.move' "$work/view-call.lang"; then exit 1; fi
+"$JIANGC" --function exercise --dump-lang -o "$work/view-move.lang" test/rebuild/run/view_field_source.jiang
+grep -Fq 'jiang.ownership.move_slice(' "$work/view-move.lang"
+"$JIANGC" --function exercise --dump-lang -o "$work/view-reset.lang" test/rebuild/run/view_field_release.jiang
+grep -Fq 'jiang.ownership.reborrow_slice(' "$work/view-reset.lang"
+if "$JIANGC" --function exercise --check test/rebuild/fail/view_field_parent.jiang \
+  2>"$work/view-reset.err"; then exit 1; fi
+grep -qx mutable_borrow_conflict "$work/view-reset.err"
 
 static=test/rebuild/run/static_init.jiang
 for stage in lang core llvm; do

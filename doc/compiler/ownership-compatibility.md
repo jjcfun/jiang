@@ -139,3 +139,25 @@
 两种写法都允许返回长期有效的引用，都拒绝[错误区域](../../test/rebuild/fail/slice_leaf_wrong_sub.jiang)和局部逃逸。
 这是重建时采用的语义选择。对静态数组的借用仍保留原有的常量限制，
 普通全局共享引用可进一步指向[切片中的元素](../../test/rebuild/run/slice_leaf_index.jiang)。
+
+## 独占切片字段
+
+[语言设计](../language-design.md#可变性)区分句柄能力和字段绑定。0.6.1 的 `place_path_is_writable`
+遇到有写能力的句柄字段会继续检查外层路径。重建入口沿用这个判定。
+例如持有者为 `Buffer b!` 时可以通过 `Int[]&! data` 写入元素，换成
+[`Buffer b`](../../test/rebuild/fail/view_field_fixed.jiang)则不能直接写下标。
+已有句柄作为[调用实参](../../test/rebuild/run/view_field_sentinel.jiang)时沿用临时重借用。
+
+0.6.1 拒绝直接从借来的记录返回独占字段，即使返回类型是只读切片。
+普通绑定把该字段转换成只读切片后再次使用原字段也会报 `use_after_move`。
+重建入口保留这两个行为，需要保留父权限时显式截取子区间。
+
+以下差异按独占权限和共享访问限制处理。
+
+- 0.6.1 接受共享路径上的可写循环，也接受同一个字段同时作为[共享与独占实参](../../test/rebuild/fail/view_field_mixed.jiang)。
+  0.7 要求可写循环能够借到可写元素，并在调用点检查实参是否重叠。
+- 0.6.1 对可写切片的 `$.mut_ref()` 在部分绑定和返回位置报类型不匹配。0.7 允许在可写路径上
+  [显式重借用](../../test/rebuild/run/view_field_addr.jiang)，保留元素、哨兵与写权限，单独计算最后一次使用。
+- 0.6.1 接受从[可写接收者返回子切片后抢先写父字段](../../test/rebuild/fail/view_field_second.jiang)。
+  0.7 沿用[父切片冲突原用例](../../test/lang/lifetime/fail/shared_slice_parent_write.jiang)的规则，
+  让返回值或写回字段的实际使用决定借用何时结束。

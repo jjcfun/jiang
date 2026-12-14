@@ -151,6 +151,28 @@
 调用检查逐个比较可写位置及其余参数，允许[互不相交的字段](../../test/rebuild/run/referent_sibling.jiang)同时使用，
 拒绝[同一独占字段的重复实参](../../test/rebuild/fail/referent_duparg.jiang)。
 
+## 独占切片字段
+
+记录可以持有 `T[]&!`，该记录不能声明为 `Copyable`。以下几种操作产生不同的来源和使用区间。
+
+| 写法 | 效果 |
+| --- | --- |
+| [`Int[]&! v = b.data`](../../test/rebuild/run/view_field_reassign.jiang) | 移动字段。重新初始化之前不能再次使用该字段或完整记录 |
+| [`Int[]& v = b.data`](../../test/rebuild/fail/view_field_narrow.jiang) | 先按值移动，再收窄为只读切片 |
+| [`Int[]& v = b.data[..]`](../../test/rebuild/run/view_field_shared_range.jiang) | 借用子区间。最后一次使用后可以继续写入父字段 |
+| [`bump(b.data)`](../../test/rebuild/run/view_field_via.jiang) | 临时重借用。普通调用结束后即可再次传参 |
+| [`reset(b$.mut_ref(), v)`](../../test/rebuild/run/view_field_release.jiang) | 将实参写回字段的调用会让子借用延续到字段最后一次使用 |
+
+直接写入 `b.data[i]` 要求持有者路径可写，切片本身也必须有写权限。
+[替换字段](../../test/rebuild/fail/view_field_assign.jiang)另需字段名带 `!`。
+共享接收者和只读外层切片限制内部句柄的权限，不能通过下标、截取或
+[`for ref!`](../../test/rebuild/fail/view_field_loop_shared.jiang)获得可写元素。
+
+对可能写回字段的调用，传入已有独占句柄时单独生成子借用。写回版本引用子借用，
+因此父句柄在此期间不能写入同一位置。实参表达式自身已创建的新借用可直接使用。
+[普通引用](../../test/rebuild/fail/view_field_ref_writeback.jiang)和
+[可写切片](../../test/rebuild/fail/view_field_parent.jiang)遵循同一条规则。
+
 ## 元组与定长数组
 
 [契约解析器](../../src/compiler/rebuild/lifetimes.jiang)在参数的类型语法上解析 `input.pair.x`。
@@ -200,7 +222,7 @@
 
 ## 后续设计与验收
 
-- 继续处理函数返回引用的写回、独占切片字段、递归写回与间接调用的契约。
+- 继续处理函数返回引用的写回、递归写回与间接调用的契约。
   堆所有者和泛型参数携带的借用仍需接入。
 - 细化跨多个块的前驱配对和循环中不同迭代的存储身份。未知下标和无法证明互斥的分支保守处理。
 - 诊断保留创建借用、越过失效点和后续使用的证据。对小型控制流图用逐路径检查交叉验证，
