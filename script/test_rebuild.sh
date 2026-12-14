@@ -1605,6 +1605,14 @@ if grep -Eq 'jiang.sema.(array|const_read|const_param|param)' "$work/shape.core"
 "$JIANGC" --dump-core -o "$work/shape_keys.core" test/rebuild/run/const_shape_identity.jiang
 test "$(grep -c '^core.func.func(.*@score::@instance' "$work/shape_keys.core")" -eq 3
 
+src=test/rebuild/run/sentinel_product_global.jiang
+"$JIANGC" --dump-core -o "$work/product_tail.core" "$src"
+grep -Fq '#core.aggregate.product<!core.aggregate.record<@Point,' "$work/product_tail.core"
+grep -Fq 'bits(17), bits(25)' "$work/product_tail.core"
+if grep -Fq 'jiang.sema' "$work/product_tail.core"; then exit 1; fi
+"$JIANGC" --emit-llvm -o "$work/product_tail.ll" "$src"
+grep -F 'constant [2 x { i64, i64 }]' "$work/product_tail.ll" | grep -Fq '{ i64 17, i64 25 } ]'
+
 src=test/lang/generic/run/const_generic_array_param_identity.jiang
 "$JIANGC" --function first --dump-sema -o "$work/array_param.sema" "$src"
 grep -Fq '!jiang.sema.array<' "$work/array_param.sema"
