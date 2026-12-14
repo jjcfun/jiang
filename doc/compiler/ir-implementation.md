@@ -314,11 +314,14 @@ done
   不同宽，检查原始值后才转换。当前新入口对除零、有符号最小值除以或取余于 -1、负位移和
   超出位宽的移位生成显式陷阱。检查位于实际求值路径，短路跳过的操作数不会触发检查。
   这一运行时策略仍待语言层确认。
-- [同步 `RawFn`](../../test/rebuild/run/raw_fn_eval.jiang) 用 `!core.func.pointer` 表示结果和有序形参。
+- [同步 `RawFn`](../../test/rebuild/run/raw_fn_eval.jiang) 用 `!core.func.pointer` 表示结果、有序形参和调用效果。
   `jiang.sema.address` 按目标签名选择函数，`call_indirect` 将函数值作为首个操作数。
   两者沿用 `core.func` 与 LLVM 的转换路径。编译期按签名找到同一份函数体，函数地址不能随常量离开求值区域。
   [独占实参](../../test/rebuild/fail/raw_fn_overlap.jiang)和直接调用共用冲突检查。
   当前仅支持空借用契约，带返回来源、参数间寿命要求或借用字段写回的函数不能隐式转为这种指针。
+- [不安全回调](../../test/rebuild/run/fn_effect_eval.jiang)的签名和指针类型都带有 `#core.func.unsafe`。
+  效果参与重载选择和取址验证，不占用 ABI 参数。直接和间接调用都检查当前上下文，
+  [匿名函数](../../test/rebuild/fail/fn_effect_scope.jiang)的调用效果由预期类型决定。
 - [非捕获 lambda](../../test/rebuild/run/lambda_eval.jiang) 从目标 `RawFn` 取得签名，生成独立的
   `jiang.sema.func`。函数体沿用普通函数的初始化、借用和析构检查。外层局部名只用于识别非法捕获。
   默认实参重复取址时复用函数体，[不同泛型实例](../../test/rebuild/run/lambda_template.jiang)分别生成。

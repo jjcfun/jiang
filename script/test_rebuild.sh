@@ -75,6 +75,8 @@ cases="$cases|generic/run/(equatable_reference_operator|generic_equatable_operat
 cases="$cases|generic/fail/(conditional_owner_method_constraint_unsatisfied|generic_aggregate_equality_missing_bound)"
 cases="$cases|function/check/mutable_binding_not_in_signature|generic/check/alias_attribute_order"
 cases="$cases|function/run/lambda_rawfn|constant/run/global_const_indirect_call"
+cases="$cases|function/fail/send_callable_non_function|type/fail/effect_requires_function_type"
+cases="$cases|type/fail/(effect_keyword_order|do_effect_block_removed)"
 cases="$cases|function/fail/lambda_arity|function/fail/lambda_expected_type_required"
 cases="$cases|function/fail/lambda_rawfn_captures|function/fail/lambda_rawfn_implicit_capture"
 cases="$cases|function/fail/lambda_return_type_mismatch|function/fail/trailing_closure_last_parameter_type"
@@ -1328,6 +1330,18 @@ for stage in sema core llvm; do
     test "$(grep -Fc "$dialect.call_indirect(" "$work/fn.$stage")" -eq 1
 done
 grep -Eq 'call i64 %v[0-9]+\(i64 ' "$work/fn.ll"
+
+# 函数签名与推导的指针类型同时保留调用效果。导出的调用只传一个整数参数。
+src_effect=test/rebuild/run/fn_effect_eval.jiang
+for stage in sema core llvm comptime; do
+    "$JIANGC" --dump-"$stage" -o "$work/effect.$stage" "$src_effect"
+    grep -Eq '#core.func.signature<@inc, .*#core.func.unsafe>' "$work/effect.$stage"
+    grep -Eq '!core.func.pointer<.*#core.func.unsafe> = .*address[(][)]' "$work/effect.$stage"
+    grep -Eq 'call_indirect[(]%[0-9]+, %[0-9]+[)]' "$work/effect.$stage"
+done
+"$JIANGC" --emit-llvm -o "$work/effect.ll" "$src_effect"
+grep -Eq 'call i64 @f[0-9]+[(]i64 %v[0-9]+[)]' "$work/effect.ll"
+if grep -Fq 'core.func.unsafe' "$work/effect.ll"; then exit 1; fi
 
 # 默认实参反复取址时，匿名函数在各阶段只生成一份。常量求值也从语义方言开始。
 src_lambda=test/rebuild/run/lambda_eval.jiang
