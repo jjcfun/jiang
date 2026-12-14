@@ -11,6 +11,7 @@ alias ast = syntax.ast;
 alias modules = import "./modules.jiang";
 alias lang = import "../dialect/jiang/lang";
 alias regions = import "./regions.jiang";
+alias flow = ownership.regions;
 alias diagnostic = import "../diagnostic.jiang";
 alias list = import "../support/list.jiang";
 alias string = import "../support/string.jiang";
@@ -355,7 +356,7 @@ public struct Resolver: Movable {
 
     Void connect_source(
         Self&! self, ir.Context& ctx, ir.Attribute signature, Int param, ir.Type input, ir.Type result,
-        Selection selected, Selection target
+        Selection selected, Selection target, Int? owner = null
     ) {
         _ inputs = ownership.loans.width(ctx, input);
         _ outputs = ownership.loans.width(ctx, result);
@@ -368,15 +369,20 @@ public struct Resolver: Movable {
                 if (src < selected.start || src >= selected.start + selected.count) { continue; }
                 // 同形转发保留内部位置。收窄为单个借用时必须保留整个来源。
                 if (target.count == selected.count && src != expected) { continue; }
-                _ edge = ownership.regions.Source(signature = signature, parameter = param, input = j, output = i);
-                self.contracts.connect(input, edge);
+                if owner is .some(index) {
+                    _ dest = flow.Slot(parameter = index, leaf = i);
+                    self.contracts.require(signature, dest, flow.Slot(parameter = param, leaf = j));
+                } else {
+                    _ edge = flow.Source(signature = signature, parameter = param, input = j, output = i);
+                    self.contracts.connect(input, edge);
+                }
             }
         }
     }
 
     /// 在声明的参数上逐层解析名称。方言类型相同的两个参数可以给同一位置起不同的名字。
     Selection? project(
-        Self&! self, ir.Context& ctx, ir.Type input, ast.AstId type_ref, ast.AstRange path
+        Self&! self, ir.Context& ctx, ir.Type input, ast.AstId? type_ref, ast.AstRange path
     ) {
         Selection selected! = Selection(start = 0, count = self.positions(ctx, input), t = input, syntax = type_ref);
         for Int i in 0..path.length {
@@ -391,14 +397,25 @@ public struct Resolver: Movable {
         return selected;
     }
 
+    Int? parameter(self, ast.AstRange params, ast.LifetimeNameData n) {
+        for Int i in 0..params.length {
+            _ param = self.unit().child_at(params, i);
+            guard self.unit().get(param).data is .param(data) else { continue; }
+            if n.symbol_id is .some(symbol) {
+                if self.unit().get(data.name).data is .name(label) && label.symbol_id == symbol { return i; }
+            } else if n.kind == .self_lifetime && string.equal(self.spelling(data.name), "self") { return i; }
+        }
+        return null;
+    }
+
     Bool life_source(
         Self&! self, ir.Context& ctx, ast.AstId id, ast.AstRange params, ir.Type[]& inputs,
-        ir.Attribute signature, ir.Type result, Selection target
+        ir.Attribute signature, ir.Type result, Selection target, Int? owner
     ) {
         _ node = self.unit().get(id).data;
         if node is .lifetime_expression_meet(pair) {
-            return self.life_source(ctx, pair.left, params, inputs, signature, result, target)
-                && self.life_source(ctx, pair.right, params, inputs, signature, result, target);
+            return self.life_source(ctx, pair.left, params, inputs, signature, result, target, owner)
+                && self.life_source(ctx, pair.right, params, inputs, signature, result, target, owner);
         }
         if node is .lifetime_expression_product(product) {
             if (self.public_count(ctx, target) != product.items.length) {
@@ -407,27 +424,71 @@ public struct Resolver: Movable {
             for Int i in 0..product.items.length {
                 _ child = self.unit().child_at(product.items, i);
                 _ part = if product.items.length == 1 { target } else { Selection(start = target.start + i) };
-                if (!self.life_source(ctx, child, params, inputs, signature, result, part)) { return false; }
+                if (!self.life_source(ctx, child, params, inputs, signature, result, part, owner)) { return false; }
             }
             return true;
         }
         guard node is .lifetime_name(n) && n.kind != .return_lifetime
             else { return self.reject(id, "invalid_lifetime_name", "expected a parameter or region"); }
-        for Int i in 0..params.length {
-            _ param = self.unit().child_at(params, i);
-            guard self.unit().get(param).data is .param(data) else { return self.unsupported(param); }
-            if n.symbol_id is .some(symbol) {
-                guard self.unit().get(data.name).data is .name(label) && label.symbol_id == symbol else { continue; }
-            } else if (!string.equal(self.spelling(data.name), self.spelling(id))) { continue; }
-            _ input = inputs[i];
-            guard self.project(ctx, input, data.type_ref, n.projections) is .some(selected) else { return false; }
-            if (self.public_count(ctx, target) != self.public_count(ctx, selected)) {
-                return self.reject(id, "incompatible_lifetime_shapes", "parameter and return regions differ");
-            }
-            self.connect_source(ctx, signature, i, input, result, selected, target);
-            return true;
+        guard self.parameter(params, n) is .some(i) else {
+            return self.reject(id, "invalid_lifetime_name", "unknown borrowed parameter");
         }
-        return self.reject(id, "invalid_lifetime_name", "unknown borrowed parameter");
+        _ param = self.unit().child_at(params, i);
+        guard self.unit().get(param).data is .param(data) else { return self.unsupported(param); }
+        _ input = inputs[i];
+        guard self.project(ctx, input, data.type_ref, n.projections) is .some(selected) else { return false; }
+        if (selected.count == 0) {
+            return self.reject(id, "empty_lifetime_contract_position", "source carries no borrow");
+        }
+        if (self.public_count(ctx, target) != self.public_count(ctx, selected)) {
+            return self.reject(id, "incompatible_lifetime_shapes", "source and target regions differ");
+        }
+        self.connect_source(ctx, signature, i, input, result, selected, target, owner);
+        return true;
+    }
+
+    Bool explicit_contract(
+        Self&! self, ir.Context& ctx, ast.AstRange clauses, ast.AstRange params, ir.Type[]& inputs,
+        ir.Attribute signature, ir.Type result
+    ) {
+        _ first = self.contracts.bounds.len();
+        _ returns = self.contracts.sources.len();
+        list.ArrayList<(Int?, Selection)> targets! = list.ArrayList<(Int?, Selection)>();
+        for Int i in 0..clauses.length {
+            _ clause = self.unit().child_at(clauses, i);
+            guard self.unit().get(clause).data is .life_clause(c) && c.target is .some(id) else {
+                return self.reject(clause, "missing_callable_life_target", "expected lifetime target");
+            }
+            guard self.unit().get(id).data is .lifetime_name(n) else { return self.unsupported(id); }
+            Int? owner! = null;
+            ir.Type t! = result;
+            ast.AstId? syntax! = null;
+            if (n.kind != .return_lifetime) {
+                guard self.parameter(params, n) is .some(index) else {
+                    return self.reject(id, "invalid_lifetime_name", "unknown lifetime target");
+                }
+                _ param = self.unit().child_at(params, index);
+                guard self.unit().get(param).data is .param(data) else { return self.unsupported(param); }
+                owner = index;
+                t = inputs[index];
+                syntax = data.type_ref;
+            }
+            guard self.project(ctx, t, syntax, n.projections) is .some(target) else { return false; }
+            if (target.count == 0) {
+                return self.reject(id, "empty_lifetime_contract_position", "target carries no borrow");
+            }
+            for old in targets.slice() {
+                if (old[0] != owner) { continue; }
+                if (old[1].start >= target.start + target.count || target.start >= old[1].start + old[1].count) {
+                    continue;
+                }
+                return self.reject(id, "duplicate_life_target", "lifetime target is already constrained");
+            }
+            targets.add((owner, target));
+            if (!self.life_source(ctx, c.source, params, inputs, signature, t, target, owner)) { return false; }
+        }
+        self.contracts.finish(signature, first, returns);
+        return true;
     }
 
     public Bool loan_contract(
@@ -437,13 +498,8 @@ public struct Resolver: Movable {
         if annotation is .some(id) {
             _ node = self.unit().get(id).data;
             if node is .lifetime_contract_attribute(_) { return true; }
-            guard node is .life_attribute(attr) && attr.clauses.length == 1 else { return self.unsupported(id); }
-            _ clause = self.unit().child_at(attr.clauses, 0);
-            guard self.unit().get(clause).data is .life_clause(c) && c.target is .some(target)
-                && self.unit().get(target).data is .lifetime_name(n) && n.kind == .return_lifetime
-                && n.projections.length == 0 else { return self.unsupported(clause); }
-            _ all = Selection(start = 0, count = self.positions(ctx, result), t = result);
-            return self.life_source(ctx, c.source, params, inputs, signature, result, all);
+            guard node is .life_attribute(attr) else { return self.unsupported(id); }
+            return self.explicit_contract(ctx, attr.clauses, params, inputs, signature, result);
         }
         Int? root! = null;
         for Int i in 0..inputs.length {

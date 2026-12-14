@@ -140,15 +140,26 @@ ir.Type access_type(ir.Context& ctx, ir.Type t, Int leaf) {
 public struct Scope: Movable {
     Int begin;
     public Int end!;
-    list.ArrayList<ir.Value> slots!;
+    list.ArrayList<(ir.Value, Int)> slots!;
 
     public init(self, Int begin) {
         self.begin = begin;
         self.end = begin;
-        self.slots = list.ArrayList<ir.Value>();
+        self.slots = list.ArrayList<(ir.Value, Int)>();
     }
 
-    public Void own(Self&! self, ir.Value slot) { self.slots.add(slot); }
+    /// 同一作用域按声明的逆序结束存储。延迟物化的位置沿用原绑定顺序。
+    public Void own(Self&! self, ir.Value slot, Int order) { self.slots.add((slot, order)); }
+
+    Bool covers(self, ir.Value target, ir.Value source) {
+        Int left! = 0;
+        Int right! = 0;
+        for item in self.slots.slice() {
+            if (item[0] == target) { left = item[1]; }
+            if (item[0] == source) { right = item[1]; }
+        }
+        return right <= left;
+    }
 
     Bool outside(self, ir.Operation op) { return op.index < self.begin || op.index >= self.end; }
 
@@ -209,7 +220,7 @@ public ir.OperationName define_transfer(ir.Context&! ctx, ir.Dialect d, ir.Type 
     return ctx.define(d, name, .effectful, value[..], value[..], verifier = check)$.some();
 }
 
-public enum Problem { escape, forbidden, conflict, move_conflict, moved, unsupported }
+public enum Problem { escape, forbidden, constraint, conflict, move_conflict, moved, unsupported }
 
 public struct Issue: Copyable {
     public ir.Location location;
@@ -226,6 +237,7 @@ struct ReturnSource: Copyable {
     ir.Operation op;
     Part source;
     Int output;
+    Int? target = null;
 }
 
 struct Access: Copyable {
@@ -269,6 +281,8 @@ ir.Operation? next_use(ir.Body& body, ir.Value v, ir.Operation access) {
 struct Graph: Movable {
     list.ArrayList<Link> links!;
     list.ArrayList<liveness.Write> saved!;
+    list.ArrayList<liveness.Clear> clears!;
+    list.ArrayList<Part> modified!;
     list.ArrayList<liveness.Read> loads!;
     list.ArrayList<Part> views!;
     list.ArrayList<Part> targets!;
@@ -281,6 +295,8 @@ struct Graph: Movable {
         self.destination = destination;
         self.links = list.ArrayList<Link>();
         self.saved = list.ArrayList<liveness.Write>();
+        self.clears = list.ArrayList<liveness.Clear>();
+        self.modified = list.ArrayList<Part>();
         self.loads = list.ArrayList<liveness.Read>();
         self.views = list.ArrayList<Part>();
         self.targets = list.ArrayList<Part>();
@@ -313,6 +329,44 @@ struct Graph: Movable {
         }
     }
 
+    /// 可变绑定没有重新赋值时，槽的地址来源唯一。重绑定需要在使用点另外求解。
+    ir.Value? fixed_reference(self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value slot) {
+        guard body.definition(slot) is .result(op, _) else { return null; }
+        _ name = ctx.prototype(body.name(op));
+        if (name != ops.local && name != ops.parameter) { return null; }
+        Int? cursor! = body.first_use(slot);
+        while cursor is .some(i) {
+            _ use = body.use_at(i);
+            _ kind = ctx.prototype(body.name(use.user));
+            if (kind != ops.effects.reborrow_slot && kind != ops.effects.take && !ops.effects.loads(kind)) {
+                return null;
+            }
+            cursor = use.next;
+        }
+        return body.input(op, 0);
+    }
+
+    /// 沿独占引用的移动和重借用找到原始位置。形参的地址占第零项，内部字段从一开始。
+    Bool pointee(
+        Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value reference, Int leaf
+    ) {
+        ir.Value base! = reference;
+        while body.definition(base) is .result(op, _) {
+            _ name = ctx.prototype(body.name(op));
+            if (name == ops.effects.borrow) {
+                self.project(ctx, body, ops, body.input(op, 0), leaf);
+                return true;
+            }
+            if (name == ops.move_ref) { base = body.input(op, 0); continue; }
+            if (name != ops.effects.reborrow_slot && name != ops.effects.take) { return false; }
+            guard self.fixed_reference(ctx, body, ops, body.input(op, 0)) is .some(value) else { return false; }
+            base = value;
+        }
+        guard body.definition(base) is .argument(b, _) && b == body.block(0) else { return false; }
+        self.targets.add(Part(value = base, leaf = 1 + leaf));
+        return true;
+    }
+
     /// 逐层回到根位置。静态字段增加固定偏移，动态下标只展开当前维度的候选元素。
     Void project(
         Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value address, Int leaf
@@ -321,6 +375,12 @@ struct Graph: Movable {
         Int start! = leaf;
         while body.definition(base) is .result(op, _) {
             _ kind = ctx.prototype(body.name(op));
+            if (kind == ops.deref) {
+                _ reference = body.input(op, 0);
+                if (loan_kind(ctx, body.type_of(reference)) == Kind.exclusive_borrow
+                    && self.pointee(ctx, body, ops, reference, start)) { return; }
+                break;
+            }
             _ fixed = kind == ops.effects.field || kind == ops.effects.payload;
             if (!fixed && kind != ops.effects.index) { break; }
             base = body.input(op, 0);
@@ -340,7 +400,9 @@ struct Graph: Movable {
     }
 
     Bool indirect(self, ir.Context& ctx, ir.Body& body, Ops ops, Part root) {
-        guard body.definition(root.value) is .result(op, _) else { return root.value != self.destination; }
+        guard body.definition(root.value) is .result(op, _) else {
+            return root.value != self.destination && loan_kind(ctx, body.type_of(root.value)) != Kind.exclusive_borrow;
+        }
         _ kind = ctx.prototype(body.name(op));
         return kind == ops.deref || kind == ops.effects.pointee || kind == ops.views.index;
     }
@@ -363,9 +425,10 @@ struct Graph: Movable {
         regions.Contracts& contracts, Part root, Int count, Bool borrowing
     ) {
         _ external = self.indirect(ctx, body, ops, root);
-        _ t = place.element_type(ctx, ops.places, body.type_of(root.value))$.some();
+        _ base = body.type_of(root.value);
+        _ t = if place.element_type(ctx, ops.places, base) is .some(element) { element } else { base };
         _ slice = borrowing && ctx.prototype(body.name(op)) == ops.views.borrow;
-        // 解引用产生的位置没有独立写入版本。按投影的偏移回到输入引用的内部位置。
+        // 不能直接定位存储的只读引用按偏移转发内部来源。
         ir.Value? reference! = null;
         if body.definition(root.value) is .result(def, _) && ctx.prototype(body.name(def)) == ops.deref {
             reference = body.input(def, 0);
@@ -390,6 +453,12 @@ struct Graph: Movable {
         }
     }
 
+    Void modified_slot(Self&! self, ir.Body& body, Part slot) {
+        if (slot.value == self.destination) { return; }
+        if body.definition(slot.value) is .argument(b, _) && b == body.block(0)
+            && !contains(self.modified.slice(), slot) { self.modified.add(slot); }
+    }
+
     Issue? save(
         Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op,
         ir.Value slot, ir.Value arg, Int count
@@ -397,12 +466,14 @@ struct Graph: Movable {
         self.targets.clear();
         self.project(ctx, body, ops, slot, 0);
         _ definite = self.targets.len() == 1;
-        for root in self.targets.slice() {
+        for Int i in 0..self.targets.len() {
+            _ root = self.targets.get(i);
             if (self.indirect(ctx, body, ops, root)) {
                 return Issue(location = body.location(op), problem = .unsupported);
             }
             for Int j in 0..count {
                 _ dest = Part(value = root.value, leaf = root.leaf + j);
+                self.modified_slot(body, dest);
                 _ src = Part(value = arg, leaf = j);
                 self.saved.add(liveness.Write(writer = op, slot = dest, source = src, definite = definite));
             }
@@ -433,9 +504,6 @@ struct Graph: Movable {
             self.forward(result, offset(ctx, body.type_of(result), index), arg, 0, count);
             return null;
         }
-        if (name == ops.move_ref && count > 1) {
-            self.forward(body.result(op), 1, arg, 1, count - 1);
-        }
         if (name == ops.payload || name == ops.discriminant) { return null; }
         if (name == ops.pack) {
             _ result = body.result(op);
@@ -460,6 +528,94 @@ struct Graph: Movable {
         return null;
     }
 
+    /// 形参没有分配槽。初始来源用参数自己的内部位置表示，写入后按普通版本规则截断。
+    Void parameters(Self&! self, ir.Context& ctx, ir.Body& body) {
+        _ entry = body.block(0);
+        for Int i in 0..body.argument_count(entry) {
+            _ arg = body.argument(entry, i);
+            _ t = body.type_of(arg);
+            if (loan_kind(ctx, t) != Kind.exclusive_borrow) { continue; }
+            for Int j in 1..width(ctx, t) {
+                _ slot = Part(value = arg, leaf = j);
+                self.saved.add(liveness.Write(writer = body.root(), slot = slot, source = slot));
+            }
+        }
+    }
+
+    /// 调用的多个可能来源同时生效。只有唯一确定的目标才能覆盖旧版本。
+    Void update(
+        Self&! self, ir.Body& body, ir.Operation op, regions.Contracts& contracts, regions.Store item, Part slot
+    ) {
+        self.modified_slot(body, slot);
+        _ definite = self.targets.len() == 1;
+        Bool found! = false;
+        for edge in contracts.sources.slice() {
+            if (edge.signature != item.signature || edge.target != item.parameter || edge.output != item.leaf) {
+                continue;
+            }
+            found = true;
+            _ src = Part(value = body.input(op, edge.parameter), leaf = edge.input);
+            self.saved.add(liveness.Write(writer = op, slot = slot, source = src, definite = definite));
+        }
+        if (!found && definite) { self.clears.add(liveness.Clear(writer = op, slot = slot)); }
+    }
+
+    Issue? writebacks(
+        Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op, regions.Contracts& contracts
+    ) {
+        for item in contracts.stores.slice() {
+            if (item.signature != body.attrs(op)[0]) { continue; }
+            self.targets.clear();
+            _ arg = body.input(op, item.parameter);
+            if (!self.pointee(ctx, body, ops, arg, item.leaf - 1)) {
+                return Issue(location = body.location(op), problem = .unsupported);
+            }
+            for Int i in 0..self.targets.len() {
+                _ slot = self.targets.get(i);
+                if (self.indirect(ctx, body, ops, slot)) {
+                    return Issue(location = body.location(op), problem = .unsupported);
+                }
+                self.update(body, op, contracts, item, slot);
+            }
+        }
+        return null;
+    }
+
+    /// 出口可能先于另一个分支的赋值被构造，因此在收集完所有写入后统一登记。
+    Void exits(Self&! self, ir.Context& ctx, ir.Body& body, Ops ops) {
+        if (self.modified.empty()) { return; }
+        for Int i in 0..body.block_count() {
+            guard body.last(body.block(i)) is .some(op) && ctx.prototype(body.name(op)) == ops.ret else { continue; }
+            for slot in self.modified.slice() {
+                self.loads.add(liveness.Read(reader = op, slot = slot, leaf = slot.leaf));
+            }
+        }
+    }
+
+    /// 移动或读取独占引用时只转移地址。所指对象可能已被写回，内部来源必须按当前版本重读。
+    Void reference_parts(
+        Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op,
+        regions.Contracts& contracts, Bool moving
+    ) {
+        _ value = body.result(op);
+        _ t = body.type_of(value);
+        _ count = width(ctx, t);
+        if (count == 0) { return; }
+        self.targets.clear();
+        _ refresh = count > 1 && loan_kind(ctx, t) == Kind.exclusive_borrow
+            && self.pointee(ctx, body, ops, value, 0);
+        if (!refresh) {
+            if (!moving) { self.read_parts(ctx, body, ops, op, contracts, count, false); }
+            else if (count > 1) { self.forward(value, 1, body.input(op, 0), 1, count - 1); }
+            return;
+        }
+        for Int i in 0..self.targets.len() {
+            _ root = self.targets.get(i);
+            self.read_at(ctx, body, ops, op, contracts, root, count - 1, true);
+        }
+        if (!moving) { self.read_parts(ctx, body, ops, op, contracts, 1, false); }
+    }
+
     Issue? collect(
         Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op, regions.Contracts& contracts
     ) {
@@ -476,8 +632,8 @@ struct Graph: Movable {
             return null;
         }
         if (body.successor_count(op) != 0) { self.successors(ctx, body, op); }
-        if (effects.loads(name) || name == effects.take) {
-            self.read_parts(ctx, body, ops, op, contracts, width(ctx, body.type_of(body.result(op))), false);
+        if (effects.loads(name) || name == effects.take || name == ops.move_ref) {
+            self.reference_parts(ctx, body, ops, op, contracts, name == ops.move_ref);
         }
         if (name == effects.borrow || name == ops.views.borrow) {
             _ t = place.element_type(ctx, ops.places, body.type_of(body.input(op, 0)))$.some();
@@ -504,8 +660,9 @@ struct Graph: Movable {
             }
         }
         if (name == effects.construct || name == ops.call && ctx.signature(body.name(op)).outputs == 1) {
+            if self.writebacks(ctx, body, ops, op, contracts) is .some(issue) { return issue; }
             for edge in contracts.sources.slice() {
-                if (edge.signature != body.attrs(op)[0]) { continue; }
+                if (edge.target != null || edge.signature != body.attrs(op)[0]) { continue; }
                 _ source = Part(value = body.input(op, edge.parameter), leaf = edge.input);
                 if (name == effects.construct) {
                     _ slot = Part(value = body.input(op, 0), leaf = edge.output);
@@ -547,7 +704,7 @@ struct Graph: Movable {
         Int start! = 0;
         while start < self.saved.len() {
             _ end = if start + 64 < self.saved.len() { start + 64 } else { self.saved.len() };
-            _ versions = liveness.Versions(body, self.saved.slice(), start, end);
+            _ versions = liveness.Versions(body, self.saved.slice(), self.clears.slice(), start, end);
             for Int j in 0..self.loads.len() {
                 _ load = self.loads.get(j);
                 _ mask = versions.sources(load);
@@ -565,7 +722,11 @@ struct Graph: Movable {
 
     Void connect_read(Self&! self, ir.Body& body, liveness.Read load, Part source, Bool returning) {
         if (returning) {
-            self.returns.add(ReturnSource(op = load.reader, source = source, output = load.leaf));
+            Int? target! = null;
+            if load.slot.value != self.destination && body.definition(load.slot.value) is .argument(_, i) {
+                target = i;
+            }
+            self.returns.add(ReturnSource(op = load.reader, source = source, output = load.leaf, target = target));
         } else {
             self.connect(Part(value = body.result(load.reader), leaf = load.leaf), source);
         }
@@ -601,14 +762,97 @@ struct Graph: Movable {
         return null;
     }
 
+    /// 只比较来源链末端的存储。记录、临时重借用和按值传参均不重新定义借用的寿命。
+    Void origins(
+        self, ir.Context& ctx, ir.Body& body, Ops ops, Part value, list.ArrayList<Part>&! path
+    ) {
+        self.trace(value, path);
+        Int count! = 0;
+        for Int i in 0..path.len() {
+            _ part = path.get(i);
+            _ def = body.definition(part.value);
+            if def is .argument(b, _) && b != body.block(0) { continue; }
+            if def is .result(op, _) {
+                _ kind = ctx.prototype(body.name(op));
+                if (kind != ops.global && (place.element_type(ctx, ops.places, body.type_of(part.value)) == null
+                    || kind == ops.deref || kind == ops.views.index || kind == ops.effects.pointee
+                    || kind == ops.effects.index || kind == ops.effects.field || kind == ops.effects.payload)) {
+                    continue;
+                }
+            }
+            path.set(count, part);
+            count += 1;
+        }
+        path.truncate(count);
+    }
+
+    Bool covers(
+        self, ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts& contracts,
+        Scope[]& scopes, Int?[]& owners, Part target, Part source
+    ) {
+        if (target == source) { return true; }
+        _ a = body.definition(target.value);
+        _ b = body.definition(source.value);
+        if b is .result(op, _) && ctx.prototype(body.name(op)) == ops.global { return true; }
+        if a is .result(op, _) && ctx.prototype(body.name(op)) == ops.global { return false; }
+        if a is .argument(_, i) {
+            guard b is .argument(_, j) else { return false; }
+            _ left = regions.Slot(parameter = i, leaf = target.leaf);
+            _ right = regions.Slot(parameter = j, leaf = source.leaf);
+            return contracts.covers(body.attrs(body.root())[0], left, right);
+        }
+        if b is .argument(_, _) { return true; }
+        guard owners[source.value.index] is .some(s) else { return true; }
+        guard owners[target.value.index] is .some(t) else { return false; }
+        if (s == t) { return scopes[s].covers(target.value, source.value); }
+        return scopes[s].begin <= scopes[t].begin && scopes[s].end >= scopes[t].end;
+    }
+
+    Bool satisfies(
+        self, ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts& contracts,
+        Scope[]& scopes, Int?[]& owners, ir.Operation op, regions.Bound bound
+    ) {
+        _ target = Part(value = body.input(op, bound.target.parameter), leaf = bound.target.leaf);
+        _ source = Part(value = body.input(op, bound.source.parameter), leaf = bound.source.leaf);
+        if (target == source) { return true; }
+        list.ArrayList<Part> left! = list.ArrayList<Part>();
+        list.ArrayList<Part> right! = list.ArrayList<Part>();
+        self.origins(ctx, body, ops, target, left$.mut_ref());
+        self.origins(ctx, body, ops, source, right$.mut_ref());
+        for a in left.slice() {
+            for b in right.slice() {
+                if (!self.covers(ctx, body, ops, contracts, scopes, owners, a, b)) { return false; }
+            }
+        }
+        return true;
+    }
+
+    Issue? constraints(
+        self, ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts& contracts, Scope[]& scopes, Int?[]& owners
+    ) {
+        if (contracts.bounds.empty()) { return null; }
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            if (ctx.prototype(body.name(op)) != ops.call) { continue; }
+            for bound in contracts.bounds.slice() {
+                if (bound.signature != body.attrs(op)[0]) { continue; }
+                if (!self.satisfies(ctx, body, ops, contracts, scopes, owners, op, bound)) {
+                    return Issue(location = body.location(op), problem = .constraint);
+                }
+            }
+        }
+        return null;
+    }
+
     Problem? returned(
-        self, ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts& contracts, Part[]& path, Int output
+        self, ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts& contracts, Part[]& path,
+        Int output, Bool inferred = false
     ) {
         for part in path {
             if body.definition(part.value) is .argument(b, i) {
                 if (b != body.block(0)) { continue; }
                 if (part.value == self.destination) { return Problem.escape; }
-                if (self.destination != null) { continue; }
+                if (inferred) { continue; }
                 if (!contracts.allows(body.attrs(body.root())[0], i, part.leaf, output)) {
                     return Problem.forbidden;
                 }
@@ -616,7 +860,7 @@ struct Graph: Movable {
             }
             guard body.definition(part.value) is .result(op, _) else { continue; }
             _ kind = ctx.prototype(body.name(op));
-            if (kind == ops.parameter) { return Problem.forbidden; }
+            if (kind == ops.parameter) { return if inferred { Problem.escape } else { Problem.forbidden }; }
             if (ops.borrows(kind) || ops.moves(kind) || kind == ops.call || ops.effects.loads(kind)
                 || kind == ops.effects.take || kind == ops.pack || kind == ops.extract
                 || kind == ops.inject || kind == ops.payload
@@ -627,13 +871,14 @@ struct Graph: Movable {
         return null;
     }
 
-    /// 只有活到正常出口的参数来源才进入构造器摘要。目标地址及局部存储不能随对象转交。
-    Void infer(self, ir.Body& body, regions.Contracts&! contracts, Part[]& path, Int output) {
+    /// 构造目标和写回字段共用出口来源推导，按实参和物理字段编号传回调用方。
+    Void infer(self, ir.Body& body, regions.Contracts&! contracts, Part[]& path, ReturnSource result) {
         _ signature = body.attrs(body.root())[0];
         for part in path {
             guard body.definition(part.value) is .argument(b, i) && b == body.block(0) else { continue; }
-            if (contracts.allows(signature, i, part.leaf, output)) { continue; }
-            _ edge = regions.Source(signature = signature, parameter = i, input = part.leaf, output = output);
+            if (contracts.allows(signature, i, part.leaf, result.output, result.target)) { continue; }
+            _ edge = regions.Source(signature = signature, parameter = i, input = part.leaf,
+                output = result.output, target = result.target);
             contracts.connect(body.type_of(part.value), edge);
         }
     }
@@ -643,10 +888,11 @@ struct Graph: Movable {
         ReturnSource result, list.ArrayList<Part>&! path
     ) {
         self.trace(result.source, path);
-        _ issue = self.returned(ctx, body, ops, contracts, path.slice(), result.output);
+        _ inferred = self.destination != null || result.target != null;
+        _ issue = self.returned(ctx, body, ops, contracts, path.slice(), result.output, inferred);
         if (issue != null) { return issue; }
-        if (self.destination != null) {
-            self.infer(body, contracts, path.slice(), result.output);
+        if (inferred) {
+            self.infer(body, contracts, path.slice(), result);
             return null;
         }
         _ t = body.type_of(result.source.value);
@@ -963,7 +1209,7 @@ struct Graph: Movable {
         start = 0;
         while start < self.saved.len() {
             _ end = if start + 64 < self.saved.len() { start + 64 } else { self.saved.len() };
-            _ versions = liveness.Versions(body, self.saved.slice(), start, end);
+            _ versions = liveness.Versions(body, self.saved.slice(), self.clears.slice(), start, end);
             list.ArrayList<Part> views! = list.ArrayList<Part>(end - start);
             for Int i in start..end { views.add(self.saved.get(i).source); }
             liveness.Batch batch! = liveness.Batch(body);
@@ -1001,29 +1247,37 @@ public Issue? check(
 ) {
     if (destination == null && !uses_loans(ctx, body, ops)) { return null; }
     Graph graph! = Graph(destination);
+    graph.parameters(ctx, body);
     for Int i in 1..body.operation_count() {
         _ error = graph.collect(ctx, body, ops, body.operation(i), contracts);
         if (error != null) { return error; }
     }
     if (graph.views.len() == 0) { return null; }
+    graph.exits(ctx, body, ops);
     graph.connect_loads(ctx, body, ops.ret);
     list.ArrayList<Part> path! = list.ArrayList<Part>();
     list.ArrayList<Int?> owners! = list.ArrayList<Int?>(body.value_count());
     for Int i in 0..body.value_count() { owners.add(null); }
     for Int i in 0..scopes.length {
-        for slot in scopes[i].slots.slice() { owners.set(slot.index, i); }
+        for slot in scopes[i].slots.slice() { owners.set(slot[0].index, i); }
     }
-    if graph.check_scopes(body, scopes, owners.slice(), path$.mut_ref()) is .some(issue) { return issue; }
     for result in graph.returns.slice() {
         if graph.check_return(ctx, body, ops, contracts, result, path$.mut_ref()) is .some(error) {
             return Issue(location = body.location(result.op), problem = error);
         }
     }
+    if graph.constraints(ctx, body, ops, contracts, scopes, owners.slice()) is .some(issue) { return issue; }
+    if graph.check_scopes(body, scopes, owners.slice(), path$.mut_ref()) is .some(issue) { return issue; }
     if graph.conflicts(ctx, body, ops, scopes, owners.slice()) is .some(issue) { return issue; }
     for access in graph.accesses.slice() {
         if ops.moves(ctx.prototype(body.name(access.op)))
             && next_use(body, access.base.value, access.op) is .some(user) {
             return Issue(location = body.location(user), problem = .moved);
+        }
+    }
+    for slot in graph.modified.slice() {
+        if body.definition(slot.value) is .argument(_, i) {
+            contracts.store(body.attrs(body.root())[0], i, slot.leaf);
         }
     }
     return null;

@@ -1,5 +1,5 @@
 #doc(module)
-    从模块图收集函数签名，按函数构造高层操作。普通调用读取签名，构造器按需推导借用来源。
+    从模块图收集函数签名，按函数构造高层操作。普通调用读取签名，按需推导构造和参数写回的借用来源。
 #end
 
 alias mem = import "../dialect/core/mem";
@@ -46,8 +46,8 @@ struct PendingSignature: Copyable {
     ast.AstId id;
 }
 
-/// 仅含借用字段的显式构造器需要从函数体推导来源。
-enum InitContract { absent, pending, ready }
+/// 构造器和独占参数的写回来源从函数体推导，普通返回仍使用签名契约。
+enum BodyContract { absent, pending, ready }
 
 struct Declaration: Copyable {
     Int? record;
@@ -58,13 +58,13 @@ struct Declaration: Copyable {
     Int required;
     Bool constructor;
     Bool destructor = false;
-    ast.AstId block;
+    ast.AstId? block;
     ir.Attribute signature;
     ir.OperationName call;
     Int? compiled! = null;
     Bool requires_unsafe;
     Bool preparing! = false;
-    InitContract contract! = .absent;
+    BodyContract contract! = .absent;
 }
 
 struct Enumeration: Copyable {
@@ -168,8 +168,8 @@ struct FunctionScope: Movable {
         self.bindings.truncate(depth);
     }
 
-    Void own(Self&! self, Int? scope, ir.Value slot) {
-        if scope is .some(i) { self.scopes.mut_ref_at(i).own(slot); }
+    Void own(Self&! self, Int? scope, ir.Value slot, Int order) {
+        if scope is .some(i) { self.scopes.mut_ref_at(i).own(slot, order); }
     }
 }
 
@@ -954,7 +954,6 @@ public struct Frontend: Movable {
         Bool exported, Bool requires_unsafe, Int? record
     ) {
         if (f.generics != null || !self.supported_effects(f.effects)) { return self.unsupported(id); }
-        guard f.body is .some(block) else { return self.unsupported(id); }
         guard self.value_type(p, f.result_type, record) is .some(result) else {
             return self.type_error(p, f.result_type, record);
         }
@@ -973,7 +972,7 @@ public struct Frontend: Movable {
         } else if self.unit().get(id).data is .member_decl(member) && member.attributes.length == 1 {
             annotation = self.unit().child_at(member.attributes, 0);
         }
-        return self.callable(p, f.name, f.params, block, result, exported, requires_unsafe || f.effects.has_unsafe,
+        return self.callable(p, f.name, f.params, f.body, result, exported, requires_unsafe || f.effects.has_unsafe,
             record, false, annotation);
     }
 
@@ -994,9 +993,21 @@ public struct Frontend: Movable {
         return false;
     }
 
-    /// 登记各个签名，普通函数的返回约束在此展开，构造器的字段来源从函数体推导。
+    Bool carries_fields(self, convert.Pipeline& p, ir.Type t) {
+        guard ownership.loans.loan_kind(p.ctx$.ref(), t) == ownership.Kind.exclusive_borrow
+            && p.referent(t) is .some(inner) else { return false; }
+        return ownership.loans.width(p.ctx$.ref(), inner) != 0;
+    }
+
+    Bool needs_contract(self, convert.Pipeline& p, ir.Type[]& inputs, Bool constructor) {
+        if (constructor && ownership.loans.width(p.ctx$.ref(), p.element(inputs[0])$.some()) > 0) { return true; }
+        for t in inputs { if (self.carries_fields(p, t)) { return true; } }
+        return false;
+    }
+
+    /// 登记各个签名，普通函数的返回约束在此展开，写回的字段来源从函数体推导。
     Bool callable(
-        Self&! self, convert.Pipeline&! p, ast.AstId name, ast.AstRange params, ast.AstId block, ir.Type result,
+        Self&! self, convert.Pipeline&! p, ast.AstId name, ast.AstRange params, ast.AstId? block, ir.Type result,
         Bool exported, Bool requires_unsafe, Int? record, Bool constructor, ast.AstId? annotation = null
     ) {
         if (constructor && params.length == 0) {
@@ -1055,11 +1066,11 @@ public struct Frontend: Movable {
             }
         }
         _ call = p.call(inputs.slice(), result, constructor);
-        _ needs_contract = constructor && ownership.loans.width(p.ctx$.ref(), p.element(inputs.get(0))$.some()) > 0;
+        _ needs_contract = self.needs_contract(p, inputs.slice(), constructor);
         self.functions.add(Declaration(owner = self.current, name = name, params = params, block = block,
             record = record, constructor = constructor, required = required, signature = signature, call = call,
             requires_unsafe = requires_unsafe,
-            contract = if needs_contract { InitContract.pending } else { InitContract.absent }));
+            contract = if needs_contract { BodyContract.pending } else { BodyContract.absent }));
         return true;
     }
 
@@ -1337,7 +1348,11 @@ public struct Frontend: Movable {
 
     Bool check_body(Self&! self, convert.Pipeline&! p, Declaration f, ir.Body&! body, Output output) {
         FunctionScope locals! = FunctionScope(p.ctx.output(p.ctx.signature(f.call), 0));
+        // 参数覆盖约束还要比较函数最外层局部变量的析构顺序。
+        _ ordered = !self.contracts.bounds.empty();
+        if (ordered) { locals.enter(body); }
         if (!self.build(p, f, body, locals$.mut_ref()) || !self.store.diagnostics.empty()) { return false; }
+        if (ordered) { locals.leave(body, null, 0); }
         return self.validate(p, body, output, locals.scopes.slice(), f);
     }
 
@@ -1347,7 +1362,8 @@ public struct Frontend: Movable {
         if (f.compiled != null || output == .check && f.contract == .ready) { return true; }
         if (f.preparing) {
             if (output == .check) {
-                return self.reject_at(loc, "recursive_init_lifetime", "cannot infer recursive constructor lifetimes");
+                UInt8[]& code = if f.constructor { "recursive_init_lifetime" } else { "recursive_writeback_lifetime" };
+                return self.reject_at(loc, code, "cannot infer recursive borrow effects");
             }
             return self.reject_at(loc, "recursive_const_initializer", "recursive const initializer through call");
         }
@@ -1569,7 +1585,7 @@ public struct Frontend: Movable {
         }
         Bound result = if (owned || carried) && !mutable_binding { Bound.fixed(bound) } else { Bound.local(bound) };
         if p.element(body.type_of(bound)) is .some(element) {
-            locals.own(locals.scope, bound);
+            locals.own(locals.scope, bound, locals.bindings.len());
             if (p.owns_place(body, bound) && self.needs_drop(p, element)) {
                 if (!self.plan_drop(p, body, block, locals.drops$.mut_ref(), locals.bindings.len(), bound, element,
                     p.element(t) == null, self.location(name))) { return false; }
@@ -1795,15 +1811,17 @@ public struct Frontend: Movable {
         if (locals.scope == null) { return slot; }
         _ name = self.spelling(self.storage_root(id));
         Int? owner! = locals.scope;
-        Int i! = locals.bindings.len();
+        Int order! = locals.bindings.len();
+        Int i! = order;
         while i > 0 {
             i -= 1;
             _ item = locals.bindings.get(i);
             if (!string.equal(self.spelling(item.name), name)) { continue; }
             owner = item.scope;
+            order = i;
             break;
         }
-        locals.own(owner, slot);
+        locals.own(owner, slot, order);
         return slot;
     }
 
@@ -4073,6 +4091,20 @@ public struct Frontend: Movable {
         return self.validate(p, body$.mut_ref(), .check, scopes[..]);
     }
 
+    /// 同一独占引用可在两次调用之间改写内部字段。传参和返回时重新读取当前版本。
+    ir.Value refresh(
+        self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, ir.Value value, ir.Location loc
+    ) {
+        _ t = body.type_of(value);
+        if (!self.carries_fields(p, t)) { return value; }
+        if body.definition(value) is .result(op, _) && body.last(block) == op
+            && p.ctx.prototype(body.name(op)) == p.borrow {
+            return value;
+        }
+        _ slot = p.dereference(body, block, value, loc);
+        return p.unary(body, block, p.borrow, slot, t, loc);
+    }
+
     /// 位置实参直接追加。出现命名实参时才为剩余参数分配槽，按源码求值，按声明顺序传递。
     Bool arguments(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
@@ -4117,7 +4149,8 @@ public struct Frontend: Movable {
             if (body.type_of(value) != t) {
                 return self.reject(actual.value, "call_arg_type_mismatch", "argument type does not match parameter");
             }
-            if (labeled) { named.set(n - args.len(), value); } else { args.add(value); }
+            _ argument = self.refresh(p, body, block$.get(), value, self.location(actual.value));
+            if (labeled) { named.set(n - args.len(), argument); } else { args.add(argument); }
         }
         _ start = args.len();
         for Int n in start..f.params.length {
@@ -4306,7 +4339,7 @@ public struct Frontend: Movable {
             }
             value = p.unit(body, block$.get(), self.location(id));
         }
-        ir.Value[1] values = [value$.some()];
+        ir.Value[1] values = [self.refresh(p, body, block$.get(), value$.some(), self.location(id))];
         _ result = body.type_of(values[0]);
         locals.result = result;
         locals.drops.emit(p, body, block, locals.yield_depth, self.location(id));
@@ -4648,15 +4681,16 @@ public struct Frontend: Movable {
     }
 
     Bool build(Self&! self, convert.Pipeline&! p, Declaration f, ir.Body&! body, FunctionScope&! locals) {
-        guard self.unit().get(f.block).data is .block(source) else { return self.unsupported(f.block); }
-        if (source.is_comptime || !source.effects.is_empty()) { return self.unsupported(f.block); }
+        guard f.block is .some(node) else { return self.unsupported(f.name); }
+        guard self.unit().get(node).data is .block(source) else { return self.unsupported(node); }
+        if (source.is_comptime || !source.effects.is_empty()) { return self.unsupported(node); }
         _ params = f.params;
         list.ArrayList<ir.Type> inputs! = list.ArrayList<ir.Type>(params.length);
         _ signature = p.ctx.signature(f.call);
         for Int i in 0..signature.inputs { inputs.add(p.ctx.input(signature, i)); }
         ir.Region region = body.region(body.root(), 0);
         ir.Block block! = body.add_block(region, inputs.slice());
-        locals.extent = f.block;
+        locals.extent = node;
         locals.record = f.record;
         locals.in_unsafe = f.requires_unsafe;
         if (f.destructor) {
@@ -4695,9 +4729,9 @@ public struct Frontend: Movable {
         if source.tail_expr is .some(expr) && self.unit().get(expr).data is .if_expr(branch)
             && branch.else_body == null {
             if (!self.conditional(p, body, block$.mut_ref(), locals, expr, branch)) { return false; }
-            return self.return_value(p, body, block$.mut_ref(), locals, f.block, null);
+            return self.return_value(p, body, block$.mut_ref(), locals, node, null);
         }
-        return self.return_value(p, body, block$.mut_ref(), locals, f.block, source.tail_expr);
+        return self.return_value(p, body, block$.mut_ref(), locals, node, source.tail_expr);
     }
 
     Bool initialization_error(Self&! self, ownership.initialization.Issue issue) {
@@ -4748,6 +4782,9 @@ public struct Frontend: Movable {
             _ at = issue.location;
             if (issue.problem == .escape) {
                 return self.reject_at(at, "borrowed_value_escape", "borrow would outlive its storage");
+            }
+            if (issue.problem == .constraint) {
+                return self.reject_at(at, "lifetime_constraint_not_satisfied", "argument lifetime is too short");
             }
             if (issue.problem == .forbidden) {
                 return self.reject_at(at, "return_lifetime_source_not_allowed", "return source is outside @life");
@@ -4802,6 +4839,14 @@ public struct Frontend: Movable {
         if (output == .signatures) {
             ir.write_attribute(text, p.ctx$.ref(), f.signature);
             text.append("\n");
+            return true;
+        }
+        if (output == .check && f.block == null) {
+            for Int i in 0..f.params.length {
+                _ id = self.unit().child_at(f.params, i);
+                if self.unit().get(id).data is .param(data) && data.default_value != null
+                    && !self.check_default(p, f, i, id) { return false; }
+            }
             return true;
         }
         ir.Body body!;
@@ -5071,12 +5116,14 @@ public struct Frontend: Movable {
         for Int i in 0..self.functions.len() {
             _ f = self.functions.get(i);
             self.current = f.owner;
-            if (f.contract != .absent && output == .check) {
+            if (f.contract != .absent && f.block != null && output == .check) {
                 if (!self.prepare(p$.mut_ref(), i, self.location(f.name), .check)) { return false; }
                 continue;
             }
             if (!self.lower(p$.mut_ref(), f, output, text)) { return false; }
-            if (f.contract == .pending && output != .signatures) { self.functions.mut_ref_at(i).contract = .ready; }
+            if (f.contract == .pending && f.block != null && output != .signatures) {
+                self.functions.mut_ref_at(i).contract = .ready;
+            }
         }
         if (output == .assembly) {
             self.current = 0;

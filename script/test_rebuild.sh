@@ -68,6 +68,18 @@ cases="$cases|lifetime/check/(nominal_without_region_structural_reference|projec
 cases="$cases|lifetime/check/(public_region_function_contract|region_field_bindings|region_outlives_flow)"
 cases="$cases|lifetime/check/region_target_declared_once|lifetime/check/reference_shape_scalar_broadcast"
 cases="$cases|lifetime/check/reference_public_region_projection|nominal/check/mutable_reference_field"
+cases="$cases|lifetime/check/(cyclic_lifetime_constraints|implicit_receiver_shape_compatible)"
+cases="$cases|lifetime/check/imported_(implicit_lifetime_contract|parameter_lifetime_constraint|region_field_binding)"
+cases="$cases|lifetime/check/(multiple_lifetime_annotations|projected_return_life_target)"
+cases="$cases|lifetime/fail/duplicate_(callable_life_target|parameter_lifetime_target)"
+cases="$cases|lifetime/fail/(empty_function_life_position|implicit_receiver_shape_mismatch)"
+cases="$cases|lifetime/fail/implicit_lifetime_(shape_mismatch|zero_inputs)"
+cases="$cases|lifetime/fail/imported_(implicit_lifetime_local_escape|parameter_lifetime_constraint_violation)"
+cases="$cases|lifetime/fail/(incompatible_function_life_shapes|lifetime_meet_empty_shape)"
+cases="$cases|lifetime/fail/lifetime_(meet|product)_source_shape_mismatch"
+cases="$cases|lifetime/fail/(missing|overlapping)_callable_life_target"
+cases="$cases|lifetime/fail/parameter_lifetime_constraint_((reference_)?call_violation|local_escape|shape_mismatch)"
+cases="$cases|lifetime/fail/(private_field_lifetime_contract|self_lifetime_on_free_function|unknown_lifetime_name)"
 cases="$cases|ownership/check/(borrowed_field_pointee_owner_mutation|mutable_reference_field_call_reborrow)"
 cases="$cases|ownership/check/(nested_receiver_arena_value_borrow|nested_region_receiver_after_borrow)"
 cases="$cases|ownership/check/receiver_region_pointee_method_borrow|ownership/fail/nested_receiver_pointee_mutation"
@@ -832,6 +844,17 @@ grep -qx borrowed_value_escape "$work/escape.err"
 if "$JIANGC" --function swap_pair --check test/lang/lifetime/fail/init_lifetime_target_path_mismatch.jiang \
     2>"$work/swap.err"; then exit 1; fi
 grep -qx return_lifetime_source_not_allowed "$work/swap.err"
+
+# 检查调用方按需取得的写回来源。签名检查不要求声明提供函数体。
+writeback=test/rebuild/run/writeback_forward.jiang
+"$JIANGC" --function update --dump-lang -o "$work/writeback.lang" "$writeback"
+test "$(grep -c '^jiang.lang.func(' "$work/writeback.lang")" -eq 1
+test "$(grep -c 'jiang.lang.call(' "$work/writeback.lang")" -eq 2
+"$JIANGC" --emit-llvm -o "$work/writeback.ll" "$writeback"
+grep -Eq '^define internal ptr @f[0-9]+[(]ptr %v0, ptr %v1[)]' "$work/writeback.ll"
+if "$JIANGC" --function main --check test/rebuild/fail/writeback_bad.jiang 2>"$work/writeback.err"; then exit 1; fi
+grep -qx borrowed_value_escape "$work/writeback.err"
+"$JIANGC" --function projected_return_targets --check test/lang/lifetime/check/projected_return_life_target.jiang
 
 static=test/rebuild/run/static_init.jiang
 for stage in lang core llvm; do

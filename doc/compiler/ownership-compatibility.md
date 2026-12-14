@@ -75,3 +75,17 @@
 留在构造目标中的程序。没有找到要求保留已失效写入或允许局部借用逃逸的设计依据。
 0.7 使用正常出口处仍然可达的写入。[局部逃逸](../../test/rebuild/fail/initlife_escape.jiang)和
 [条件覆盖](../../test/rebuild/fail/initlife_local.jiang)会被拒绝，已完全覆盖的旧值不会进入调用方契约。
+
+## 独占引用写回与参数约束
+
+提交 `b19df0ff` 加入了参数间的寿命覆盖检查。[直接调用](../../test/lang/lifetime/fail/parameter_lifetime_constraint_reference_call_violation.jiang)
+与[字段写回](../../test/lang/lifetime/fail/parameter_lifetime_constraint_call_violation.jiang)要求
+`lifetime_constraint_not_satisfied`。对照 0.6.1 发现，同一代码块中的局部存储按声明的逆序结束，
+调换具名实参的求值顺序不会改变结果。0.7 保留该规则，也检查调用方转发的约束方向。
+
+旧入口拒绝方法体将自身局部地址写入接收者，但[调用方传入短借用](../../test/rebuild/fail/writeback_after.jiang)
+或[经第二个方法转发](../../test/rebuild/fail/writeback_escape.jiang)时仍可能通过检查。
+另一个差异是确定覆盖之后再读取该字段，旧入口可能仍将它归到初始参数。
+0.7 在调用点应用被调函数的实际出口来源，允许[返回新来源](../../test/rebuild/run/writeback_forward.jiang)，
+拒绝[继续只声明旧来源](../../test/rebuild/fail/writeback_forwardwrong.jiang)。
+显式参数约束仍独立检查，不会被覆盖操作取消。
