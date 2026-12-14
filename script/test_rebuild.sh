@@ -12,11 +12,44 @@ export JIANGC="$BUILD_DIR/bin/jiangc"
 export TEST_WORK_ROOT="$BUILD_DIR/tests"
 TEST_ROOT=test/rebuild bash script/test.sh
 cases='function/fail/callee_not_function|type/fail/main_(return_type_mismatch|parameter_not_supported)'
-cases="$cases|runtime/run/main_(uint8_)?return_code|token/fail/missing_block_right_brace"
+cases="$cases|runtime/run/main_(uint8_|unit_)?return_code|token/fail/missing_block_right_brace"
 cases="$cases|ownership/fail/local_infer_drops_rhs_mutability"
+cases="$cases|control_flow/fail/guard_else_must_exit"
+cases="$cases|control_flow/fail/(for_in_range_bound_type_mismatch|compound_assignment_requires_numeric)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)[.]jiang$" bash script/test.sh
 
 work="$(mktemp -d "$BUILD_DIR/stages.XXXXXXXX")"
+# 仅请求签名或 caller 的函数体时，被调函数体中的错误不能提前触发。
+cat > "$work/demand.jiang" <<'EOF'
+Int caller() { invalid(42) }
+Int invalid(Int x) { missing }
+EOF
+"$JIANGC" --dump-signatures -o "$work/signatures" "$work/demand.jiang"
+grep -q '#core.func.signature<@caller,' "$work/signatures"
+grep -q '#core.func.signature<@invalid,' "$work/signatures"
+test "$(wc -l < "$work/signatures")" -eq 2
+"$JIANGC" --function caller --check "$work/demand.jiang"
+"$JIANGC" --dump-llvm --function caller -o "$work/caller" "$work/demand.jiang"
+test "$(grep -c 'llvm.func(' "$work/caller")" -eq 1
+grep -q 'llvm.call(.*@invalid,' "$work/caller"
+if "$JIANGC" --check "$work/demand.jiang" 2>"$work/bad-body"; then exit 1; fi
+grep -qx unknown_name "$work/bad-body"
+if "$JIANGC" --function missing --dump-signatures "$work/demand.jiang" 2>"$work/no-function"; then exit 1; fi
+grep -qx unknown_function "$work/no-function"
+if "$JIANGC" --function caller -o "$work/partial" "$work/demand.jiang" 2>"$work/partial.err"; then exit 1; fi
+test ! -e "$work/partial"
+
+"$JIANGC" --emit-llvm -o "$work/loop.ll" test/rebuild/run/loop_slots.jiang
+awk '/^bb[0-9]+:/ { entry = ($0 == "bb0:") }
+     / = alloca / { if (!entry) exit 1; slots++ }
+     END { if (slots != 2) exit 1 }' "$work/loop.ll"
+"$JIANGC" --emit-llvm -o "$work/range.ll" test/rebuild/run/range.jiang
+grep -Eq 'phi i(32|64) .*%bb[0-9]+.*%bb[0-9]+.*%bb[0-9]+' "$work/range.ll"
+"$JIANGC" --emit-llvm -o "$work/unit.ll" test/rebuild/run/unit.jiang
+grep -q 'call void' "$work/unit.ll"
+grep -q 'ret void' "$work/unit.ll"
+if grep -Eq '= call void|phi void' "$work/unit.ll"; then exit 1; fi
+
 src=test/rebuild/run/calls.jiang
 for stage in ast lang core llvm; do
   "$JIANGC" "--dump-$stage" -o "$work/$stage.txt" "$src"

@@ -11,10 +11,11 @@ alias func = import "../dialect/core/func";
 alias list = import "../support/list.jiang";
 alias string = import "../support/string.jiang";
 alias convert = import "./convert.jiang";
+alias flow = import "./control.jiang";
 alias emit = import "./emit.jiang";
 import std;
 
-public enum Output { check, lang_ir, core_ir, llvm_ir, assembly }
+public enum Output { check, signatures, lang_ir, core_ir, llvm_ir, assembly }
 
 struct Declaration: Copyable {
     ast.FunctionData syntax;
@@ -26,6 +27,19 @@ struct Declaration: Copyable {
 struct Binding: Copyable {
     ast.AstId name;
     ir.Value value;
+}
+
+/// 返回类型由函数签名决定。词法绑定与最近一层循环的出口只在当前函数内有效。
+struct FunctionScope: Movable {
+    ir.Type result;
+    list.ArrayList<Binding> bindings!;
+    flow.LoopTargets? loop!;
+
+    init(self, ir.Type result) {
+        self.result = result;
+        self.bindings = list.ArrayList<Binding>();
+        self.loop = null;
+    }
 }
 
 @region(a, b, c)
@@ -72,6 +86,7 @@ public struct Frontend: Movable {
     }
 
     ir.Type? scalar_type(self, convert.Pipeline&! p, ast.AstId id) {
+        if self.unit.get(id).data is .unit_type { return p.functions.unit_type; }
         guard self.unit.get(id).data is .named_type(t) else { return null; }
         if (t.args.length != 0) { return null; }
         return p.scalar(self.spelling(t.path));
@@ -111,18 +126,18 @@ public struct Frontend: Movable {
         return true;
     }
 
-    ir.Value? lookup(self, list.ArrayList<Binding>& locals, ast.AstId id, Int start = 0) {
-        Int i! = locals.len();
+    ir.Value? lookup(self, FunctionScope& locals, ast.AstId id, Int start = 0) {
+        Int i! = locals.bindings.len();
         while i > start {
             i -= 1;
-            _ item = locals.get(i);
+            _ item = locals.bindings.get(i);
             if (string.equal(self.spelling(item.name), self.spelling(id))) { return item.value; }
         }
         return null;
     }
 
     Bool bind(
-        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, list.ArrayList<Binding>&! locals,
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope&! locals,
         ast.AstId name, ir.Value value, Bool mutable_binding, Bool parameter, Int start
     ) {
         if (self.lookup(locals, name, start) != null) {
@@ -135,7 +150,7 @@ public struct Frontend: Movable {
             _ op = body.append(p.ctx$.ref(), block, alloc, init_value[..], self.location(name));
             bound = body.result(op);
         }
-        locals.add(Binding(name = name, value = bound));
+        locals.bindings.add(Binding(name = name, value = bound));
         return true;
     }
 
@@ -153,7 +168,7 @@ public struct Frontend: Movable {
 
     /// 只查询操作数的已知类型。即使右侧有调用，也不改变从左到右的构图和求值顺序。
     ir.Type? known_type(
-        self, convert.Pipeline& p, ir.Body& body, list.ArrayList<Binding>& locals, ast.AstId id
+        self, convert.Pipeline& p, ir.Body& body, FunctionScope& locals, ast.AstId id
     ) {
         _ data = self.unit.get(id).data;
         if data is .name_expr(_) && self.lookup(locals, id) is .some(value) {
@@ -192,7 +207,7 @@ public struct Frontend: Movable {
             t = p.flag;
             if (literal.bool_value) { bits = 1; }
         } else if (literal.kind == .int_lit) {
-            if hint is .some(expected) && expected != p.flag { t = expected; }
+            if hint is .some(expected) && expected != p.flag && expected != p.functions.unit_type { t = expected; }
             _ type = arith.IntegerType.decode(p.ctx$.ref(), t)$.some();
             guard word_literal(self.spelling(id), type, negative) is .some(value) else {
                 self.reject(id, "invalid_integer_literal", "invalid or out-of-range integer literal");
@@ -203,19 +218,12 @@ public struct Frontend: Movable {
             self.unsupported(id);
             return null;
         }
-        _ type = arith.IntegerType.decode(p.ctx$.ref(), t)$.some();
-        _ value = arith.IntegerConstant(bits = bits, signed = type.signed);
-        ir.Attribute[1] attrs = [value.attribute(p.ctx$.mut_ref(), p.numbers)];
-        ir.Value[0] empty = [];
-        _ name = p.constant(t);
-        _ op = body.append(p.ctx$.ref(), block, name, empty[..], self.location(id), attrs[..]);
-        return body.result(op);
+        return p.integer(body, block, t, bits, self.location(id));
     }
 
-    /// 空的分支沿用条件值，实现逻辑短路。嵌套表达式结束后，从各自实际的出口跳转到合流块。
-    ir.Value? branch_value(
-        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, list.ArrayList<Binding>&! locals,
-        ast.AstId id, ast.AstId condition, ast.AstId? yes, ast.AstId? no, ir.Type? hint
+    flow.Split? split(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId condition
     ) {
         _ flag = p.flag;
         guard self.expression(p, body, block, locals, condition, flag) is .some(test) else { return null; }
@@ -223,62 +231,64 @@ public struct Frontend: Movable {
             self.reject(condition, "condition_type_mismatch", "expected a Bool condition");
             return null;
         }
+        return flow.Split.create(p, body, block$.get(), test, self.location(condition));
+    }
+
+    /// 空的分支沿用条件值，实现逻辑短路。只有能继续执行的分支才向合流块传值。
+    ir.Value? branch_value(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.AstId condition, ast.AstId? yes, ast.AstId? no, ir.Type? hint
+    ) {
+        guard self.split(p, body, block, locals, condition) is .some(paths) else { return null; }
         _ loc = self.location(id);
         _ region = body.parent_region(block$.get());
-        ir.Type[0] empty = [];
-        ir.Block lhs! = body.add_block(region, empty[..]);
-        ir.Block rhs! = body.add_block(region, empty[..]);
-        ir.Value[1] inputs = [test];
-        ir.Block[2] successors = [lhs, rhs];
-        body.append(p.ctx$.ref(), block$.get(), p.branches.cond_br, inputs[..], loc, successors[..]);
-
+        ir.Block lhs! = paths.yes;
+        ir.Block rhs! = paths.no;
         ir.Type? expected! = hint;
         if (expected == null) { expected = self.known_type(p, body, locals, id); }
-        ir.Value a! = test;
-        ir.Value b! = test;
+        ir.Value? first! = paths.test;
+        ir.Value? second! = paths.test;
         if yes is .some(node) {
-            guard self.expression(p, body, lhs$.mut_ref(), locals, node, expected) is .some(v) else { return null; }
-            a = v;
+            first = self.expression(p, body, lhs$.mut_ref(), locals, node, expected);
+            if (first == null && !p.terminated(body, lhs)) { return null; }
         }
         if no is .some(node) {
-            _ t = body.type_of(a);
-            guard self.expression(p, body, rhs$.mut_ref(), locals, node, t) is .some(v) else { return null; }
-            b = v;
+            if first is .some(v) { expected = body.type_of(v); }
+            second = self.expression(p, body, rhs$.mut_ref(), locals, node, expected);
+            if (second == null && !p.terminated(body, rhs)) { return null; }
         }
+        guard first is .some(a) else { block$.set(rhs); return second; }
+        guard second is .some(b) else { block$.set(lhs); return first; }
         if (body.type_of(a) != body.type_of(b)) {
             self.reject(id, "branch_type_mismatch", "branches have incompatible result types");
             return null;
         }
         ir.Type[1] result = [body.type_of(a)];
         _ join = body.add_block(region, result[..]);
-        ir.Block[1] target = [join];
-        ir.Value[1] left = [a];
-        ir.Value[1] right = [b];
-        body.append(p.ctx$.ref(), lhs, p.branches.br, left[..], loc, target[..]);
-        body.append(p.ctx$.ref(), rhs, p.branches.br, right[..], loc, target[..]);
+        p.jump(body, lhs, join, loc, a);
+        p.jump(body, rhs, join, loc, b);
         block$.set(join);
         return body.argument(join, 0);
     }
 
     ir.Value? block_value(
-        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, list.ArrayList<Binding>&! locals,
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.BlockData source, ir.Type? hint, Int start
     ) {
         if (source.is_comptime || !source.effects.is_empty()) { self.unsupported(id); return null; }
-        guard source.tail_expr is .some(tail) else { self.unsupported(id); return null; }
-        for Int i in 0..source.statements.length {
-            _ stmt = self.unit.child_at(source.statements, i);
-            if (!self.statement(p, body, block, locals, stmt, start)) { return null; }
-        }
+        if (!self.statements(p, body, block, locals, source, start)) { return null; }
+        if (p.terminated(body, block$.get())) { return null; }
+        guard source.tail_expr is .some(tail) else { return p.unit(body, block$.get(), self.location(id)); }
         return self.expression(p, body, block, locals, tail, hint);
     }
 
     ir.Value? expression(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block,
-        list.ArrayList<Binding>&! locals, ast.AstId id, ir.Type? hint
+        FunctionScope&! locals, ast.AstId id, ir.Type? hint
     ) {
         _ data = self.unit.get(id).data;
         _ loc = self.location(id);
+        if data is .tuple_expr(items) && items.length == 0 { return p.unit(body, block$.get(), loc); }
         if data is .literal(literal) { return self.literal(p, body, block$.get(), id, literal, hint, false); }
         if data is .unary(unary) && unary.op == .negate {
             guard self.unit.get(unary.value).data is .literal(literal) else { self.unsupported(id); return null; }
@@ -290,9 +300,9 @@ public struct Frontend: Movable {
             return null;
         }
         if data is .block(source) {
-            _ depth = locals.len();
+            _ depth = locals.bindings.len();
             _ value = self.block_value(p, body, block, locals, id, source, hint, depth);
-            locals.truncate(depth);
+            locals.bindings.truncate(depth);
             return value;
         }
         if data is .if_expr(branch) {
@@ -323,13 +333,10 @@ public struct Frontend: Movable {
                 self.reject(id, "binary_operand_type_mismatch", "binary operands have incompatible types");
                 return null;
             }
-            ir.Value[2] inputs = [left, right];
+            if (t == p.functions.unit_type) { self.unsupported(id); return null; }
             if comparison is .some(test) {
                 if (t == p.flag && test != .eq && test != .ne) { self.unsupported(id); return null; }
-                ir.Attribute[1] attrs = [arith.predicate(p.ctx$.mut_ref(), p.numbers, test)];
-                _ compare = p.compare(t);
-                _ op = body.append(p.ctx$.ref(), block$.get(), compare, inputs[..], loc, attrs[..]);
-                return body.result(op);
+                return p.comparison(body, block$.get(), test, left, right, loc);
             }
             if (t == p.flag) { self.unsupported(id); return null; }
             ir.OperationName proto = switch binary.op {
@@ -338,6 +345,7 @@ public struct Frontend: Movable {
                 .mul => p.binary.mul,
                 else => { self.unsupported(id); return null; },
             };
+            ir.Value[2] inputs = [left, right];
             _ name = p.arithmetic(proto, t);
             _ op = body.append(p.ctx$.ref(), block$.get(), name, inputs[..], loc);
             return body.result(op);
@@ -379,7 +387,7 @@ public struct Frontend: Movable {
     }
 
     Bool assign(
-        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, list.ArrayList<Binding>&! locals,
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.AssignData stmt
     ) {
         if (!(self.unit.get(stmt.target).data is .name_expr(_))) { return self.unsupported(stmt.target); }
@@ -393,7 +401,9 @@ public struct Frontend: Movable {
         _ loc = self.location(id);
         ir.Value? before! = null;
         if (stmt.op != .assign) {
-            if (t == p.flag) { return self.unsupported(id); }
+            if (t == p.flag || t == p.functions.unit_type) {
+                return self.reject(id, "numeric_operand_required", "compound assignment requires a number");
+            }
             before = self.read(p, body, block$.get(), slot, self.location(stmt.target));
         }
         guard self.expression(p, body, block, locals, stmt.value, t) is .some(rhs) else { return false; }
@@ -419,11 +429,215 @@ public struct Frontend: Movable {
         return true;
     }
 
+    Bool return_value(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.AstId? expr
+    ) {
+        _ result = locals.result;
+        ir.Value? value! = null;
+        if expr is .some(node) {
+            value = self.expression(p, body, block, locals, node, result);
+            guard value is .some(v) else { return p.terminated(body, block$.get()) && self.diagnostics.empty(); }
+            if (body.type_of(v) != result) {
+                return self.reject(node, "return_type_mismatch", "return value does not match function result type");
+            }
+        } else {
+            if (result != p.functions.unit_type) { return self.reject(id, "missing_return", "expected result"); }
+            value = p.unit(body, block$.get(), self.location(id));
+        }
+        ir.Value[1] values = [value$.some()];
+        _ ret = p.ret(result);
+        body.append(p.ctx$.ref(), block$.get(), ret, values[..], self.location(id));
+        return true;
+    }
+
+    Bool control(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.ControlStmtData stmt
+    ) {
+        if (stmt.kind == .return_value) {
+            return self.return_value(p, body, block, locals, id, stmt.value);
+        }
+        if (stmt.kind != .break_loop && stmt.kind != .continue_loop) { return self.unsupported(id); }
+        guard locals.loop is .some(targets) else {
+            return self.reject(id, "loop_control_outside_loop", "break and continue require an enclosing loop");
+        }
+        if (stmt.kind == .break_loop) {
+            p.jump(body, block$.get(), targets.stop, self.location(id));
+        } else {
+            p.jump(body, block$.get(), targets.resume, self.location(id), targets.next);
+        }
+        return true;
+    }
+
+    Bool conditional(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.IfData branch
+    ) {
+        guard self.split(p, body, block, locals, branch.condition) is .some(paths) else { return false; }
+        ir.Block yes! = paths.yes;
+        ir.Block no! = paths.no;
+        _ start = locals.bindings.len();
+        if (!self.statement(p, body, yes$.mut_ref(), locals, branch.then_body, start)) { return false; }
+        if branch.else_body is .some(other) {
+            if (!self.statement(p, body, no$.mut_ref(), locals, other, start)) { return false; }
+        }
+        if (p.terminated(body, yes)) { block$.set(no); return true; }
+        if (p.terminated(body, no)) { block$.set(yes); return true; }
+        // 无 else 时，假分支本身就是后续代码的入口。
+        _ loc = self.location(id);
+        ir.Block join! = no;
+        if (branch.else_body != null) {
+            ir.Type[0] empty = [];
+            _ region = body.parent_region(yes);
+            join = body.add_block(region, empty[..]);
+            p.jump(body, no, join, loc);
+        }
+        p.jump(body, yes, join, loc);
+        block$.set(join);
+        return true;
+    }
+
+    ir.Value? range_bound(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals, ast.AstId id
+    ) {
+        _ word = p.word;
+        guard self.expression(p, body, block, locals, id, word) is .some(value) else { return null; }
+        if (body.type_of(value) != word) {
+            self.reject(id, "range_bound_type_mismatch", "expected Int range bound");
+            return null;
+        }
+        return value;
+    }
+
+    flow.LoopTargets? loop_entry(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.LoopData loop
+    ) {
+        _ loc = self.location(id);
+        if loop.condition is .some(condition) {
+            _ region = body.parent_region(block$.get());
+            ir.Type[0] empty = [];
+            _ header = body.add_block(region, empty[..]);
+            p.jump(body, block$.get(), header, loc);
+            block$.set(header);
+            guard self.split(p, body, block, locals, condition) is .some(paths) else { return null; }
+            block$.set(paths.yes);
+            return flow.LoopTargets(resume = header, stop = paths.no, next = null);
+        }
+        guard loop.iterable is .some(expr) && self.unit.get(expr).data is .range(bounds) else {
+            self.unsupported(id);
+            return null;
+        }
+        guard self.range_bound(p, body, block, locals, bounds.start) is .some(first) else { return null; }
+        guard self.range_bound(p, body, block, locals, bounds.end) is .some(last) else { return null; }
+        return flow.LoopTargets.range(p, body, block, first, last, loc);
+    }
+
+    Bool bind_index(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope&! locals,
+        ast.AstId id, ir.Value index
+    ) {
+        guard self.unit.get(id).data is .pattern(pattern) else { return self.unsupported(id); }
+        if (pattern.borrow_binding || pattern.payload.length != 0) { return self.unsupported(id); }
+        if pattern.type_ref is .some(t) {
+            if (self.scalar_type(p, t) != p.word) {
+                return self.reject(t, "pattern_binding_type_mismatch", "expected Int range variable");
+            }
+        }
+        guard pattern.name is .some(name) else { return true; }
+        _ start = locals.bindings.len();
+        return self.bind(p, body, block, locals, name, index, pattern.mutable_binding, false, start);
+    }
+
+    Bool loop_statement(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.LoopData loop
+    ) {
+        guard self.loop_entry(p, body, block, locals, id, loop) is .some(targets) else { return false; }
+        _ start = locals.bindings.len();
+        if loop.pattern is .some(pattern) {
+            _ index = body.argument(targets.resume, 0);
+            if (!self.bind_index(p, body, block$.get(), locals, pattern, index)) { return false; }
+        }
+        _ outer = locals.loop;
+        locals.loop = targets;
+        _ ok = self.statement(p, body, block, locals, loop.body, start);
+        locals.loop = outer;
+        locals.bindings.truncate(start);
+        if (!ok) { return false; }
+        if (!p.terminated(body, block$.get())) {
+            p.jump(body, block$.get(), targets.resume, self.location(id), targets.next);
+        }
+        block$.set(targets.stop);
+        return true;
+    }
+
+    Bool statements(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.BlockData source, Int start
+    ) {
+        for Int i in 0..source.statements.length {
+            _ id = self.unit.child_at(source.statements, i);
+            if (!self.statement(p, body, block, locals, id, start)) { return false; }
+            if (!p.terminated(body, block$.get())) { continue; }
+            if (i + 1 < source.statements.length) {
+                _ next = self.unit.child_at(source.statements, i + 1);
+                return self.reject(next, "unreachable_statement", "statement follows unconditional exit");
+            }
+            if source.tail_expr is .some(tail) {
+                return self.reject(tail, "unreachable_statement", "expression follows unconditional exit");
+            }
+        }
+        return true;
+    }
+
+    Bool statement_block(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.BlockData source, Int start
+    ) {
+        if (source.is_comptime || !source.effects.is_empty()) { return self.unsupported(id); }
+        if (!self.statements(p, body, block, locals, source, start)) { return false; }
+        if source.tail_expr is .some(tail) { return self.statement(p, body, block, locals, tail, start); }
+        return true;
+    }
+
     Bool statement(
-        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, list.ArrayList<Binding>&! locals,
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, Int start
+    ) {
+        if (self.lower_statement(p, body, block, locals, id, start)) { return true; }
+        // 子表达式的所有路径都提前退出时，没有可赋给目标的值，也没有后续写入。
+        if (!self.diagnostics.empty()) { return false; }
+        if (p.terminated(body, block$.get())) { return true; }
+        return self.reject(id, "missing_statement_value", "expected a value on the continuing path");
+    }
+
+    Bool lower_statement(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, Int start
     ) {
         _ stmt = self.unit.get(id).data;
+        if stmt is .block(source) {
+            _ depth = locals.bindings.len();
+            _ ok = self.statement_block(p, body, block, locals, id, source, depth);
+            locals.bindings.truncate(depth);
+            return ok;
+        }
+        if stmt is .control_stmt(exit) { return self.control(p, body, block, locals, id, exit); }
+        if stmt is .if_expr(branch) { return self.conditional(p, body, block, locals, id, branch); }
+        if stmt is .loop_expr(loop) { return self.loop_statement(p, body, block, locals, id, loop); }
+        if stmt is .guard_stmt(check) {
+            guard self.split(p, body, block, locals, check.condition) is .some(paths) else { return false; }
+            ir.Block fail! = paths.no;
+            if (!self.statement(p, body, fail$.mut_ref(), locals, check.else_body, start)) { return false; }
+            if (!p.terminated(body, fail)) {
+                return self.reject(check.else_body, "expected_guard_exit", "guard failure must exit");
+            }
+            block$.set(paths.yes);
+            return true;
+        }
+        if stmt is .stmt(call) { return self.expression(p, body, block, locals, call.value, null) != null; }
         if stmt is .assign_stmt(update) { return self.assign(p, body, block, locals, id, update); }
         guard stmt is .let_stmt(local) else { return self.unsupported(id); }
         if (local.is_const) { return self.unsupported(id); }
@@ -449,7 +663,7 @@ public struct Frontend: Movable {
         for Int i in 0..params.length { inputs.add(p.ctx.input(signature, i)); }
         ir.Region region = body.region(body.root(), 0);
         ir.Block block! = body.add_block(region, inputs.slice());
-        list.ArrayList<Binding> locals! = list.ArrayList<Binding>();
+        FunctionScope locals! = FunctionScope(p.ctx.output(signature, 0));
         for Int i in 0..params.length {
             _ id = self.unit.child_at(params, i);
             guard self.unit.get(id).data is .param(param) else { return self.unsupported(id); }
@@ -458,41 +672,28 @@ public struct Frontend: Movable {
                 return false;
             }
         }
-        ast.AstId? result! = source.tail_expr;
-        ast.AstId terminator! = f.block;
-        for Int i in 0..source.statements.length {
-            _ id = self.unit.child_at(source.statements, i);
-            _ stmt = self.unit.get(id).data;
-            if stmt is .control_stmt(control) {
-                if (control.kind != .return_value || i + 1 != source.statements.length || result != null) {
-                    return self.unsupported(id);
-                }
-                result = control.value;
-                terminator = id;
-                continue;
-            }
-            if (!self.statement(p, body, block$.mut_ref(), locals$.mut_ref(), id, 0)) { return false; }
+        if (!self.statements(p, body, block$.mut_ref(), locals$.mut_ref(), source, 0)) { return false; }
+        if (p.terminated(body, block)) { return true; }
+        if source.tail_expr is .some(expr) && self.unit.get(expr).data is .if_expr(branch)
+            && branch.else_body == null {
+            if (!self.conditional(p, body, block$.mut_ref(), locals$.mut_ref(), expr, branch)) { return false; }
+            return self.return_value(p, body, block$.mut_ref(), locals$.mut_ref(), f.block, null);
         }
-        guard result is .some(expr) else { return self.reject(terminator, "missing_return", "expected result"); }
-        _ result_type = p.ctx.output(signature, 0);
-        guard self.expression(p, body, block$.mut_ref(), locals$.mut_ref(), expr, result_type) is .some(value)
-            else { return false; }
-        if (body.type_of(value) != result_type) {
-            return self.reject(expr, "return_type_mismatch", "return value type does not match function result type");
-        }
-        ir.Value[1] values = [value];
-        _ ret = p.ret(result_type);
-        body.append(p.ctx$.ref(), block, ret, values[..], self.location(terminator));
-        return true;
+        return self.return_value(p, body, block$.mut_ref(), locals$.mut_ref(), f.block, source.tail_expr);
     }
 
     Bool lower(
         Self&! self, convert.Pipeline&! p, Declaration f, Output output, std.StringBuilder&! text
     ) {
+        if (output == .signatures) {
+            ir.write_attribute(text, p.ctx$.ref(), f.signature);
+            text.append("\n");
+            return true;
+        }
         ir.Attribute[1] attrs = [f.signature];
         _ loc = self.location(f.syntax.name);
         ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.source.func, loc, attrs[..]);
-        if (!self.build(p, f, body$.mut_ref())) { return false; }
+        if (!self.build(p, f, body$.mut_ref()) || !self.diagnostics.empty()) { return false; }
         if (ir.verify(p.ctx$.ref(), body$.ref()) != null || !p.source.matches(p.ctx$.ref(), body$.ref())) {
             return self.reject_at(loc, "invalid_function", "invalid source function");
         }
@@ -524,12 +725,20 @@ public struct Frontend: Movable {
         return true;
     }
 
-    public Bool compile(Self&! self, Output output, std.StringBuilder&! text) {
+    public Bool compile(Self&! self, Output output, std.StringBuilder&! text, UInt8[]&? selected = null) {
         convert.Pipeline p! = convert.Pipeline();
         _ id = self.unit.root$.some();
         guard self.unit.get(id).data is .root(root) else { return self.unsupported(id); }
         for Int i in 0..root.items.length {
             if (!self.declare(p$.mut_ref(), self.unit.child_at(root.items, i))) { return false; }
+        }
+        if selected is .some(name) {
+            if (output == .assembly) { return self.reject(id, "partial_program", "expected all function bodies"); }
+            guard p.ctx.lookup(null, name) is .some(symbol) else {
+                return self.reject(id, "unknown_function", "no function with this name");
+            }
+            _ f = self.functions.get(symbol.index);
+            return self.lower(p$.mut_ref(), f, output, text);
         }
         for Int i in 0..self.functions.len() {
             _ f = self.functions.get(i);
@@ -537,11 +746,12 @@ public struct Frontend: Movable {
         }
         if (output == .assembly) {
             guard p.ctx.lookup(null, "main") is .some(main_symbol) else {
-                return self.reject(id, "missing_main", "expected Int main()");
+                return self.reject(id, "missing_main", "expected a main function");
             }
             _ entry = self.functions.get(main_symbol.index);
             _ result = p.ctx.output(p.ctx.signature(entry.call), 0);
-            emit.entry(text, main_symbol, arith.IntegerType.decode(p.ctx$.ref(), result)$.some());
+            if (result == p.functions.unit_type) { emit.entry(text, main_symbol, null); }
+            else { emit.entry(text, main_symbol, arith.IntegerType.decode(p.ctx$.ref(), result)$.some()); }
         }
         return true;
     }

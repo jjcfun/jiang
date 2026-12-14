@@ -13,6 +13,8 @@
 BOOTSTRAP_RELEASE_VERSION=0.6.1 BOOTSTRAP_BIN="$HOME/.jiang/versions/0.6.1/bin/jiangc" bash script/build_rebuild.sh
 bash script/test_rebuild.sh
 c=build/rebuild-0.7/dev/bin/jiangc
+"$c" --dump-signatures test/rebuild/run/range.jiang
+"$c" --function sum --dump-core test/rebuild/run/range.jiang
 for stage in ast lang core llvm; do
   "$c" "--dump-$stage" test/rebuild/run/calls.jiang
 done
@@ -22,15 +24,24 @@ done
 `--dump-llvm` 输出方言操作，`--emit-llvm` 输出 LLVM 文本。独立入口目前处理单文件函数、
 标量绑定、字面量、加减乘、比较、位置实参直接调用和返回。仅做 `--check` 时可检查无入口的库文件。
 
+- `--dump-signatures` 输出已登记的签名属性，不构造函数体。`--function 名称` 可限定签名打印、
+  `--check` 或方言打印的范围。仍会解析整个文件、收集全部声明。检查调用时只取被调函数的签名。
+  发射 LLVM 文本和生成可执行文件时必须检查所有函数。
 - `Bool`、`Int`、`UInt` 和 8、16、32、64 位整数共用函数与运算的转换规则。字长整数与同宽
   定长整数有各自的类型。字面量按上下文确定类型，已定型的值不做隐式提升。
+- `Void` 和 `()` 在方言中使用 `core.func.unit` 类型。LLVM 发射时略去零大小实参及结果，
+  保留具有副作用的调用。`Void main()` 执行后宿主入口返回 0。
 - 带值的 `if/else`、`&&` 和 `||` 使用 `core.cf` 分支，操作数按源码顺序求值。
   短路时只进入所选分支。嵌套分支从实际出口传值，LLVM 发射器按前驱将块参数写成 `phi`。
+- `if`、`guard`、`while` 和 `for i in start..end` 共享分支操作。`return`、`break`、
+  `continue` 终止当前块，只有仍能继续的路径参加合流。区间端点为 `Int`，进入循环前各求值一次。
+  循环头用块参数接收初值和回边索引。`while` 回到完整条件的入口，`continue` 的目标随嵌套层次恢复。
 - 不可变绑定直接引用 SSA 值。已初始化的可变形参和局部变量使用 `jiang.place.parameter`
   与 `jiang.place.local`，读写使用 `jiang.ownership.copy` 与 `jiang.place.store`。
   当前只支持可复制标量。离开块后恢复外层绑定，对外层位置的写入仍然可见。
 - 存储操作经 `core.mem` 降到 `llvm`，保持地址类型及其元素参数，发射时将地址表示为 `ptr`。
   `alloc_init` 将初值存入新位置，`load` 和 `store` 按元素类型访问。三个操作均保留副作用顺序。
+  当前标量位置不会逃逸，栈空间按函数调用分配一次，循环中的初值仍按迭代重新计算并写入。
   见[存储测试](../../test/rebuild/run/storage.jiang)和[短路测试](../../test/rebuild/run/short_circuit.jiang)。
 - 宿主入口把整数结果转成 32 位退出码，较窄的结果按符号性扩展，较宽的结果截断。
 
