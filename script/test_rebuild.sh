@@ -47,6 +47,12 @@ cases="$cases|type/check/(primitive_type_extension_namespaces|type_pattern_exten
 cases="$cases|type/fail/(bodyless_extend_core_only|extend_unbound_generic_target|extend_unbound_pattern_parameter)"
 cases="$cases|type/fail/(extension_pattern_ambiguous_member|self_type_arg_not_allowed|(fn|tuple)_type_extend_not_supported)"
 cases="$cases|type/run/(concrete_generic_extension_self|extension_overload_applicability)"
+cases="$cases|generic/check/const_generic_(array_extension|sentinel_slice_extension|array_where_pattern)"
+cases="$cases|generic/check/extension_const_signature_retry|runtime/run/builtin_type_extension_const_receiver_body"
+cases="$cases|type/check/builtin_(nominal|type)_extension_receivers"
+cases="$cases|type/check/(const_type_pattern_extension_targets|extend_ref_wildcard_target|extend_slice_name_target)"
+cases="$cases|type/check/(generic_extend_specialized_target|type_layer_extension_member)"
+cases="$cases|type/fail/(extend_generic_param_type_mismatch|type_layer_extension_where_mismatch)"
 cases="$cases|lifetime/check/(implicit_trait_lifetime_contract|trait_self_lifetime_contract)"
 cases="$cases|lifetime/fail/trait_method_lifetime_contract_mismatch"
 cases="$cases|generic/run/(conditional_owner_method_constraint|generic_aggregate_equality|optional_payload_equality)"
@@ -1237,6 +1243,12 @@ test "$(grep -c 'core.func.call(.*::@pick::@instance' "$work/extension.core")" -
 test "$(grep -c '^core.func.func(.*::@instance.*::@offset' "$work/specialized.core")" -eq 1
 test "$(grep -c 'core.func.call(.*::@instance.*::@offset' "$work/specialized.core")" -eq 1
 if grep -Eq '@unused|jiang.sema.param' "$work/specialized.core"; then exit 1; fi
+
+# 相同长度复用方法，两个不同长度生成两个实例。公共 IR 不保留未绑定长度或常量读取。
+"$JIANGC" --dump-core -o "$work/pattern.core" test/rebuild/run/pattern_length.jiang
+test "$(grep -c '^core.func.func(.*::@instance.*::@size' "$work/pattern.core")" -eq 2
+test "$(grep -c 'core.func.call(.*::@instance.*::@size' "$work/pattern.core")" -eq 3
+if grep -Eq '@unused|jiang.sema.(array|param|const_read|const_param)' "$work/pattern.core"; then exit 1; fi
 
 # 落选模板不生成实例。隐式与显式绑定共享同一个二元重载实例。
 src=test/rebuild/run/overload_demand.jiang

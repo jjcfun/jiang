@@ -466,6 +466,11 @@ public struct Frontend: Movable {
         sema.ConstArg length;
         if count is .some(c) {
             if (c.t != p.word) {
+                if self.active is .some(scope) && self.symbols.target(self.templates.get(scope.index).symbol)
+                    is .extension(_) {
+                    self.reject(id, "extend_generic_param_type_mismatch", "array length must have type Int");
+                    return null;
+                }
                 self.reject(id, "const_generic_arg_not_const", "expected an Int array length");
                 return null;
             }
@@ -537,7 +542,8 @@ public struct Frontend: Movable {
 
     /// 声明中的哨兵属于当前作用域。未绑定时保留符号身份，实例化后重新检查元素类型和位宽。
     ir.Parameter? slice_sentinel(
-        Self&! self, convert.Pipeline&! p, ast.AstId id, ast.TypeData view, ir.Type element, Binding[]&? scope
+        Self&! self, convert.Pipeline&! p, ast.AstId id, ast.TypeData view, ir.Type element, Binding[]&? scope,
+        Bool pattern = false
     ) {
         if view.sentinel_kind == .const_name && self.active is .some(active)
             && self.dependent_constant(p, id, view.sentinel_span, scope) is .some(c) {
@@ -545,7 +551,7 @@ public struct Frontend: Movable {
                 self.reject(id, "invalid_sentinel_type", "sentinel does not match the slice element type");
                 return null;
             }
-            if (!self.copyable(p, element)) {
+            if (!pattern && !self.copyable(p, element)) {
                 self.reject(id, "generic_constraint_not_satisfied", "sentinel element must be Copyable");
                 return null;
             }
@@ -554,6 +560,23 @@ public struct Frontend: Movable {
         }
         return mem.Slice.literal(self.array_sentinel(p, id, view.sentinel_kind, view.sentinel_span,
             view.sentinel_symbol_id, element, scope));
+    }
+
+    ir.Type? slice_type(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, ast.TypeData view, Int? record,
+        Binding[]&? scope, Bool owned, Bool writable, Bool pattern = false
+    ) {
+        guard self.value_type(p, view.base, record, scope = scope) is .some(t)
+            && t != p.functions.unit_type && p.pointer(t) == null && p.loan_access(t) == null else { return null; }
+        ir.Parameter? tail! = null;
+        if (view.sentinel_kind != .none) {
+            tail = self.slice_sentinel(p, id, view, t, scope, pattern);
+            if (tail == null) { return null; }
+        }
+        _ slice = mem.Slice(element = t, writable = owned || writable, sentinel = tail);
+        if (!owned) { return self.slice_layout(p, slice); }
+        if (!self.movable(p, t) || !self.unborrowed_element(p, t)) { return null; }
+        return slice.owner(p.ctx$.mut_ref());
     }
 
     ir.Type slice_layout(Self&! self, convert.Pipeline&! p, mem.Slice view) {
@@ -596,6 +619,10 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ast.AstId id, Int? record = null,
         ast.AstId? initializer = null, Binding[]&? scope = null
     ) {
+        if self.unit().get(id).data is .infer_type && self.wildcard(p, id) is .some(symbol) {
+            _ d = sema.dialect(p.ctx$.mut_ref());
+            return sema.type_parameter(p.ctx$.mut_ref(), d, symbol);
+        }
         if self.unit().get(id).data is .array_type(array) {
             guard self.value_type(p, array.element, record, scope = scope) is .some(element)
                 && element != p.functions.unit_type && p.pointer(element) == null
@@ -652,18 +679,7 @@ public struct Frontend: Movable {
         _ owned = layer.layer == .owner_pointer;
         if self.unit().get(ref).data is .type_ref(borrow) && (owned || borrow.layer == .reference)
             && self.unit().get(borrow.base).data is .type_ref(view) && view.layer == .slice {
-            guard self.value_type(p, view.base, record, scope = scope) is .some(t)
-                && t != p.functions.unit_type && p.pointer(t) == null
-                && p.loan_access(t) == null else { return null; }
-            ir.Parameter? tail! = null;
-            if (view.sentinel_kind != .none) {
-                tail = self.slice_sentinel(p, id, view, t, scope);
-                if (tail == null) { return null; }
-            }
-            _ slice = mem.Slice(element = t, writable = owned || writable, sentinel = tail);
-            if (!owned) { return self.slice_layout(p, slice); }
-            if (!self.movable(p, t) || !self.unborrowed_element(p, t)) { return null; }
-            return slice.owner(p.ctx$.mut_ref());
+            return self.slice_type(p, id, view, record, scope, owned, writable);
         }
         if (owned) {
             guard self.value_type(p, layer.base, record, scope = scope) is .some(t) else { return null; }
@@ -1518,6 +1534,21 @@ public struct Frontend: Movable {
         return sema.ConstArg.literal(p.ctx$.mut_ref(), d, c.t, c.bits);
     }
 
+    extensions.Pattern? extension_pattern(Self&! self, convert.Pipeline&! p, ast.AstId id) {
+        if self.unit().get(id).data is .array_type(array) && array.count_kind == .inferred {
+            guard self.value_type(p, array.element) is .some(t) else { return null; }
+            UInt64? tail! = null;
+            if (array.sentinel_kind != .none) {
+                tail = self.array_sentinel(p, id, array.sentinel_kind, array.sentinel_span,
+                    array.sentinel_symbol_id, t, null);
+                if (tail == null) { return null; }
+            }
+            return extensions.Pattern.any_length(t, tail);
+        }
+        guard self.extension_type(p, id) is .some(t) else { return null; }
+        return extensions.Pattern.type_ref(t);
+    }
+
     Bool constant_predicate(
         Self&! self, convert.Pipeline&! p, generics.Template source, ast.WhereEqualData clause, Bool equal
     ) {
@@ -1525,10 +1556,11 @@ public struct Frontend: Movable {
             else { return self.unsupported(clause.param); }
         guard source.constant(p.ctx$.ref(), param) is .some(a) else {
             guard self.symbols.target(source.symbol) is .extension(_)
-                && self.value_type(p, clause.value) is .some(expected) else { return self.unsupported(clause.value); }
-            _ d = p.ctx.dialect_of(source.declaration());
-            _ formal = sema.type_parameter(p.ctx$.mut_ref(), d, param);
-            self.extensions.tests.add(extensions.Equality(formal = formal, expected = expected, positive = equal));
+                && self.extension_pattern(p, clause.value) is .some(expected) else {
+                if (!self.store.diagnostics.empty()) { return false; }
+                return self.unsupported(clause.value);
+            }
+            self.extensions.tests.add(extensions.Equality(formal = param, expected = expected, positive = equal));
             return true;
         }
         ir.Type t! = a.t;
@@ -1691,6 +1723,42 @@ public struct Frontend: Movable {
         return true;
     }
 
+    /// 匿名形参只按声明内的语法位置读取，不加入源码可见的名称集合。
+    ir.Symbol? wildcard(self, convert.Pipeline& p, ast.AstId id) {
+        guard self.active is .some(scope) && scope.binding == null else { return null; }
+        _ source = self.templates.get(scope.index);
+        guard source.owner == self.current && self.symbols.target(source.symbol) is .extension(i) else { return null; }
+        _ group = self.extensions.groups.get(i);
+        for Int n in group.wildcard_start..group.wildcard_end {
+            if (self.extensions.wildcards.get(n) != id) { continue; }
+            _ position = source.parameters.length + n - group.wildcard_start;
+            guard p.ctx.arguments(source.declaration())[position + 1] is .symbol_ref(symbol) else { return null; }
+            return symbol;
+        }
+        return null;
+    }
+
+    Void wildcard_parameters(
+        Self&! self, convert.Pipeline&! p, extensions.Group group, list.ArrayList<ir.Parameter>&! formals
+    ) {
+        for Int n in group.wildcard_start..group.wildcard_end {
+            _ id = self.extensions.wildcards.get(n);
+            std.StringBuilder label! = std.StringBuilder();
+            label.append("wildcard.");
+            label.append(n - group.wildcard_start);
+            ir.Symbol symbol;
+            if p.ctx.lookup(group.symbol, label.slice()) is .some(existing) { symbol = existing; }
+            else {
+                symbol = self.symbols.declare(p.ctx$.mut_ref(), self.current, label.slice(), .missing,
+                    false, group.symbol)$.some();
+            }
+            _ d = sema.dialect(p.ctx$.mut_ref());
+            _ t = sema.type_parameter(p.ctx$.mut_ref(), d, symbol);
+            self.bounds.set(t.index, constraints.Bounds());
+            formals.add(.symbol_ref(symbol));
+        }
+    }
+
     /// 模块和别名进入符号表后才解析常量形参类型。依赖尚未就绪时不发布部分声明。
     Bool resolve_parameters(Self&! self, convert.Pipeline&! p, Int index) {
         _ source = self.templates.get(index);
@@ -1713,6 +1781,9 @@ public struct Frontend: Movable {
                 return self.reject(clause.param, "unresolved_type", "expected a parameter of this declaration");
             }
             if (!self.declare_constant(p, formals$.mut_ref(), param, clause.type_ref)) { return false; }
+        }
+        if self.symbols.target(source.symbol) is .extension(i) {
+            self.wildcard_parameters(p, self.extensions.groups.get(i), formals$.mut_ref());
         }
         ir.Attribute? receiver! = null;
         if self.enclosing(generics.Scope(index = index)) is .some(scope) {
@@ -1815,6 +1886,9 @@ public struct Frontend: Movable {
             std.StringBuilder label! = std.StringBuilder();
             label.append("extend.");
             label.append(index);
+            _ first = self.extensions.wildcards.len();
+            self.extensions.collect(self.graph.unit(self.current), e.target_type);
+            _ end = self.extensions.wildcards.len();
             ir.Symbol symbol;
             generics.Scope? scope! = null;
             if e.generics is .some(params) {
@@ -1826,9 +1900,14 @@ public struct Frontend: Movable {
             } else {
                 symbol = self.symbols.declare(p.ctx$.mut_ref(), self.current, label.slice(), .extension(index),
                     false)$.some();
+                if (end > first) {
+                    scope = generics.Scope(index = self.templates.len());
+                    self.templates.add(generics.Template(owner = self.current, id = id, symbol = symbol,
+                        parameters = ast.AstRange()));
+                }
             }
             self.extensions.groups.add(extensions.Group(owner = self.current, symbol = symbol, syntax = e,
-                scope = scope, exported = item.modifiers.public_flag));
+                scope = scope, exported = item.modifiers.public_flag, wildcard_start = first, wildcard_end = end));
             self.pending.add(PendingSignature(owner = self.current, id = id, extension = index));
             return true;
         }
@@ -1992,6 +2071,26 @@ public struct Frontend: Movable {
         return self.function_signature(p, id, f, item.modifiers.public_flag, item.modifiers.unsafe_flag, null);
     }
 
+    /// 只有扩展目标和类型限定查找允许裸切片名。值声明仍须明确借用或拥有方式。
+    ir.Type? extension_type(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, Int? record = null, Binding[]&? scope = null
+    ) {
+        if self.unit().get(id).data is .type_ref(layer) {
+            if (layer.layer == .slice) {
+                return self.slice_type(p, id, layer, record, scope, false, false, true);
+            }
+            if (layer.layer == .reference || layer.layer == .owner_pointer)
+                && self.unit().get(layer.base).data is .type_ref(view) && view.layer == .slice {
+                return self.slice_type(p, id, view, record, scope, layer.layer == .owner_pointer, false, true);
+            }
+            if layer.layer == .raw_pointer && layer.sentinel_kind == .none
+                && self.scalar_type(p, layer.base) is .some(t) && sema.parameter_symbol(p.ctx$.ref(), t) != null {
+                return p.pointer_type(t, false);
+            }
+        }
+        return self.value_type(p, id, record, scope = scope);
+    }
+
     /// 只在目标布局和成员签名都可用时发布方法。重试从尚未完成的成员继续。
     Bool extension_signature(Self&! self, convert.Pipeline&! p, Int index) {
         _ group = self.extensions.groups.get(index);
@@ -2003,21 +2102,23 @@ public struct Frontend: Movable {
         if self.unit().get(id).data is .named_type(n) && string.equal(self.spelling(n.path), "RawFn") {
             return self.reject(id, "unsupported_extend_target_arg", "cannot extend function types");
         }
+        if self.unit().get(id).data is .array_type(a) && a.count_kind == .inferred {
+            return self.reject(id, "array_length_inference_not_supported", "use a constant length parameter");
+        }
         ir.Type t;
         if group.subject is .some(bound) { t = bound; }
         else {
             _ start = self.extensions.tests.len();
             if group.scope is .some(scope) && !self.prepare_bounds(p, scope.index) { return false; }
-            guard self.value_type(p, id) is .some(target) else { return self.type_error(p, id); }
+            guard self.extension_type(p, id) is .some(target) else { return self.type_error(p, id); }
             if group.scope is .some(scope) {
-                _ source = self.templates.get(scope.index);
-                generics.Inference capture! = generics.Inference(source);
-                self.match_type(p, capture$.mut_ref(), target, target);
-                if (capture.bind(p.ctx$.mut_ref()) == null) {
-                    return self.reject(id, "unbound_extension_parameter", "cannot infer parameter from target");
-                }
                 self.extensions.groups.mut_ref_at(index).test_start = start;
                 self.extensions.groups.mut_ref_at(index).test_count = self.extensions.tests.len() - start;
+                _ source = self.templates.get(scope.index);
+                _ pattern = self.extensions.groups.get(index);
+                if (self.extension_binding(p, source, pattern, target, target, true) == null) {
+                    return self.reject(id, "unbound_extension_parameter", "cannot infer parameter from target");
+                }
                 self.extensions.patterns.add(index);
             }
             if (target == p.functions.unit_type) { return self.unsupported(id); }
@@ -3285,7 +3386,7 @@ public struct Frontend: Movable {
             }
         }
         guard self.unit().get(callee).data is .field_expr(field) else { return self.resolve(p, locals, callee); }
-        guard self.value_type(p, field.base, locals.record, scope = locals.bindings.slice()) is .some(t) else {
+        guard self.extension_type(p, field.base, locals.record, locals.bindings.slice()) is .some(t) else {
             self.type_error(p, field.base, locals.record);
             return null;
         }
@@ -3351,13 +3452,38 @@ public struct Frontend: Movable {
         return instance.result_type(p.ctx$.mut_ref(), result);
     }
 
+    /// 先查接收者这一层的扩展。没有同名候选时才允许自动解引用或丢弃裸指针写权限。
+    Resolution? receiver_method(
+        Self&! self, convert.Pipeline&! p, ir.Body& body, FunctionScope& locals,
+        ast.AstId id, ast.CallData call, ir.Type t, ast.AstId name
+    ) {
+        if (mem.boxed(p.ctx$.ref(), t) != null || p.referent(t) != null || p.pointer(t) != null) {
+            if (!self.extensions.possible(t)) { return Resolution(target = .missing); }
+            guard self.select_overload(p, body, locals, id, call, .methods(t, name, null), true)
+                is .some(chosen) else { return null; }
+            if chosen.target is .invalid_member { return Resolution(target = .missing); }
+            return chosen;
+        }
+        _ target = self.method(p, t, name);
+        return self.select_overload(p, body, locals, id, call, target, true);
+    }
+
     ir.Type? method_result(
         Self&! self, convert.Pipeline&! p, ir.Body& body, FunctionScope& locals,
         ast.AstId id, ast.CallData call, ir.Type t, ast.AstId name
     ) {
         if (string.equal(self.spelling(name), "to_bits") && p.float_width(t) != null) { return p.bits_type(t); }
-        _ raw = self.method(p, t, name);
-        guard self.select_overload(p, body, locals, id, call, raw, true) is .some(chosen) else { return null; }
+        guard self.receiver_method(p, body, locals, id, call, t, name) is .some(chosen) else { return null; }
+        if chosen.target is .missing {
+            if mem.boxed(p.ctx$.ref(), t) is .some(inner) {
+                return self.method_result(p, body, locals, id, call, inner, name);
+            }
+            if p.referent(t) is .some(inner) { return self.method_result(p, body, locals, id, call, inner, name); }
+            if p.pointer(t) is .some(ptr) && ptr.writable {
+                _ view = p.pointer_type(ptr.element, false);
+                return self.method_result(p, body, locals, id, call, view, name);
+            }
+        }
         if chosen.target is .generic(index) {
             return self.generic_result(p, body, locals, id, call, index, true, chosen.binding);
         }
@@ -6182,7 +6308,7 @@ public struct Frontend: Movable {
                 guard self.inferred_case(p, hint, field.name) is .some(index) else { return null; }
                 return self.variant_value(p, body, block, locals, id, index, call.args);
             }
-            _ slot = self.storage_slot(p, body, block, locals, field.base, writable$.mut_ref());
+            _ slot = self.storage_slot(p, body, block, locals, field.base, writable$.mut_ref(), receiver = true);
             if (!self.store.diagnostics.empty()) { return null; }
             _ base = if slot != null { slot } else {
                 self.expression(p, body, block, locals, field.base, null, .place)
@@ -6192,7 +6318,8 @@ public struct Frontend: Movable {
         }
         ast.AstRange rest! = ast.AstRange();
         if self.receiver(p, locals, call.callee, rest$.mut_ref()) is .some(binding) && rest.length != 0 {
-            _ slot = self.root_slot(p, body, block$.get(), locals, call.callee, binding, writable$.mut_ref());
+            _ slot = self.root_slot(p, body, block$.get(), locals, call.callee, binding, writable$.mut_ref(),
+                receiver = rest.length == 1);
             if (!self.store.diagnostics.empty()) { return null; }
             _ base = if slot != null { slot } else {
                 self.binding_base(p, body, block$.get(), locals, call.callee, binding)
@@ -6363,35 +6490,78 @@ public struct Frontend: Movable {
         return mapping.apply(p.ctx$.mut_ref(), result);
     }
 
-    /// 名义类型按同一声明的实参匹配。字段布局相同不能建立类型等价，常量槽仍须显式绑定。
-    Void match_type(
-        self, convert.Pipeline&! p, generics.Inference&! inference, ir.Type pattern, ir.Type actual
+    /// 名义类型按同一声明的实参匹配。即使字段布局相同，常量参数也可能不同。
+    Bool match_nominal(
+        self, convert.Pipeline&! p, generics.Inference&! inference, generics.Template source,
+        sema.Instance a, sema.Instance b, Bool exact
+    ) {
+        for Int n in 0..source.parameters.length {
+            if source.formal(p.ctx$.mut_ref(), n) is .some(t) {
+                _ x = a.resolve(p.ctx$.ref(), t);
+                _ y = b.resolve(p.ctx$.ref(), t);
+                if (!self.match_type(p, inference, x, y, exact) && exact) { return false; }
+            } else if exact && source.constant_at(p.ctx$.ref(), n) is .some(c) {
+                _ x = a.resolve_constant(p.ctx$.ref(), c);
+                _ y = b.resolve_constant(p.ctx$.ref(), c);
+                if (!inference.constant(p.ctx$.ref(), x, y)) { return false; }
+            }
+        }
+        return true;
+    }
+
+    /// 调用推导只收集类型线索。扩展匹配还要求每层构造器、常量和重复形参一致。
+    Bool match_type(
+        self, convert.Pipeline&! p, generics.Inference&! inference, ir.Type pattern, ir.Type actual,
+        Bool exact = false
     ) {
         if sema.parameter_symbol(p.ctx$.ref(), pattern) is .some(symbol) {
-            inference.match_parameter(p.ctx$.ref(), symbol, actual);
-            return;
+            return inference.capture(p.ctx$.ref(), .symbol_ref(symbol), .type_ref(actual));
         }
         if self.nominal_scope(p, pattern) is .some(left) {
             guard left.binding is .some(a) && self.nominal_scope(p, actual) is .some(right)
-                && left.index == right.index && right.binding is .some(b) else { return; }
-            _ source = self.templates.get(left.index);
-            for Int n in 0..source.parameters.length {
-                guard source.formal(p.ctx$.mut_ref(), n) is .some(t) else { continue; }
-                _ x = a.resolve(p.ctx$.ref(), t);
-                _ y = b.resolve(p.ctx$.ref(), t);
-                self.match_type(p, inference, x, y);
-            }
-            return;
+                && left.index == right.index && right.binding is .some(b) else { return pattern == actual; }
+            return self.match_nominal(p, inference, self.templates.get(left.index), a, b, exact);
+        }
+        if exact && sema.DependentArray.decode(p.ctx$.ref(), pattern) is .some(array) {
+            return self.match_array(p, inference, array, actual);
+        }
+        if exact && mem.boxed(p.ctx$.ref(), pattern) is .some(base)
+            && mem.Slice.owned(p.ctx$.ref(), actual) is .some(view) {
+            _ slice = mem.Slice(element = view.element, writable = false, sentinel = view.sentinel);
+            return self.match_type(p, inference, base, slice.type_of(p.ctx$.mut_ref()), true);
         }
         if (p.ctx.dialect_of(pattern).index != p.ctx.dialect_of(actual).index
-            || !string.equal(p.ctx.type_name(pattern), p.ctx.type_name(actual))) { return; }
-        _ count = p.ctx.arguments(pattern).length;
-        if (count != p.ctx.arguments(actual).length) { return; }
-        for Int i in 0..count {
-            if p.ctx.arguments(pattern)[i] is .type_ref(a) && p.ctx.arguments(actual)[i] is .type_ref(b) {
-                self.match_type(p, inference, a, b);
-            }
+            || !string.equal(p.ctx.type_name(pattern), p.ctx.type_name(actual))) { return false; }
+        if exact && extensions.slice(p.ctx$.ref(), pattern) is .some(a) && a.symbolic() {
+            guard extensions.slice(p.ctx$.ref(), actual) is .some(b) && a.writable == b.writable
+                && self.match_type(p, inference, a.element, b.element, true)
+                && extensions.sentinel(p, a) is .some(x) && extensions.sentinel(p, b) is .some(y) else { return false; }
+            return inference.constant(p.ctx$.ref(), x, y);
         }
+        _ count = p.ctx.arguments(pattern).length;
+        if (count != p.ctx.arguments(actual).length) { return false; }
+        for Int i in 0..count {
+            _ x = p.ctx.arguments(pattern)[i];
+            _ y = p.ctx.arguments(actual)[i];
+            if x is .type_ref(a) && y is .type_ref(b) {
+                if (!self.match_type(p, inference, a, b, exact) && exact) { return false; }
+            } else if (exact && x != y) { return false; }
+        }
+        return true;
+    }
+
+    /// 未绑定长度的数组和具体数组分属两个方言。匹配时只读取类型中的逻辑长度和哨兵。
+    Bool match_array(
+        self, convert.Pipeline&! p, generics.Inference&! inference, sema.DependentArray pattern, ir.Type actual
+    ) {
+        guard extensions.array(p, actual) is .some(array)
+            && (pattern.sentinel == null) == (array.sentinel == null)
+            && self.match_type(p, inference, pattern.element, array.element, true)
+            && inference.constant(p.ctx$.ref(), pattern.count, array.count) else { return false; }
+        if pattern.sentinel is .some(tail) {
+            return inference.constant(p.ctx$.ref(), tail, array.sentinel$.some());
+        }
+        return true;
     }
 
     /// 查询嵌套调用时只读取类型，不能发射操作、消耗参数或将候选实例加入队列。
@@ -6400,7 +6570,7 @@ public struct Frontend: Movable {
         generics.Template source, Declaration f, ir.Type? hint, Int offset, ir.Type?[]&? evidence = null
     ) {
         if (call.args.length + offset > f.params.length) { return null; }
-        generics.Inference inference! = generics.Inference(source);
+        generics.Inference inference! = generics.Inference(p.ctx$.ref(), source);
         _ sig = p.ctx.signature(f.call);
         for Int i in 0..call.args.length {
             _ id = self.unit().child_at(call.args, i);
@@ -6667,27 +6837,32 @@ public struct Frontend: Movable {
         _ element = p.element(body.type_of(base));
         _ t = if element is .some(value) { value } else { body.type_of(base) };
         _ loc = self.location(call.callee);
-        if (mem.boxed(p.ctx$.ref(), t) != null) {
+        if string.equal(self.spelling(name), "to_bits") && p.bits_type(t) is .some(raw) {
+            if (call.type_args.length != 0 || call.args.length != 0) { self.unsupported(id); return null; }
+            _ value = self.read(p, body, block$.get(), base, loc);
+            return p.unary(body, block$.get(), p.floats.bitcast, value, raw, loc);
+        }
+        guard self.receiver_method(p, body, locals, id, call, t, name) is .some(chosen) else { return null; }
+        _ target = chosen.target;
+        if target is .missing && mem.boxed(p.ctx$.ref(), t) != null {
             _ holder = self.addressable(p, body, block$.get(), base, loc);
             _ slot = p.pointee(body, block$.get(), holder, loc);
             _ result = self.invoke_method(p, body, block, locals, id, call, name, slot, writable, hint);
             if (element != null) { return result; }
             return self.finish_receiver(p, body, block, id, holder, result);
         }
-        if (p.referent(t) != null) {
+        if target is .missing && p.pointer(t) is .some(ptr) && ptr.writable {
+            _ value = self.read(p, body, block$.get(), base, loc);
+            _ view = p.pointer_type(ptr.element, false);
+            _ narrowed = p.unary(body, block$.get(), p.memory.view, value, view, loc);
+            return self.invoke_method(p, body, block, locals, id, call, name, narrowed, false, hint);
+        }
+        if target is .missing && p.referent(t) != null {
             _ value = self.read(p, body, block$.get(), base, loc);
             _ slot = p.dereference(body, block$.get(), value, loc);
             _ mutable = p.loan_access(body.type_of(value)) == true;
             return self.invoke_method(p, body, block, locals, id, call, name, slot, mutable, hint);
         }
-        if string.equal(self.spelling(name), "to_bits") && p.bits_type(t) is .some(raw) {
-            if (call.type_args.length != 0 || call.args.length != 0) { self.unsupported(id); return null; }
-            _ value = self.read(p, body, block$.get(), base, loc);
-            return p.unary(body, block$.get(), p.floats.bitcast, value, raw, loc);
-        }
-        _ raw = self.method(p, t, name);
-        guard self.select_overload(p, body, locals, id, call, raw, true) is .some(chosen) else { return null; }
-        _ target = chosen.target;
         if target is .hidden { self.reject(name, "private_access", "method is private"); return null; }
         Declaration f;
         if target is .generic(index) {
@@ -6889,16 +7064,52 @@ public struct Frontend: Movable {
         return bound;
     }
 
-    Bool extension_tests(self, convert.Pipeline&! p, extensions.Group group, sema.Instance binding) {
-        for Int i in group.test_start..group.test_start + group.test_count {
-            _ test = self.extensions.tests.get(i);
-            _ actual = binding.resolve(p.ctx$.ref(), test.formal);
-            if ((actual == self.candidate_type(p, test.expected, binding)) != test.positive) { return false; }
+    Bool match_pattern(
+        self, convert.Pipeline&! p, generics.Inference&! capture, extensions.Pattern pattern, ir.Type actual,
+        Bool declaration
+    ) {
+        if pattern is .type_ref(t) {
+            return self.match_type(p, capture, t, if declaration { t } else { actual }, true);
         }
-        return true;
+        guard pattern is .any_length(element, tail) else { return false; }
+        if (declaration) { return self.match_type(p, capture, element, element, true); }
+        guard extensions.array(p, actual) is .some(a) else { return false; }
+        if a.sentinel is .some(s) {
+            if (tail == null || tail != s.bits(p.ctx$.ref())) { return false; }
+        } else if (tail != null) { return false; }
+        return self.match_type(p, capture, element, a.element, true);
     }
 
-    /// 先从接收者结构推导扩展实参，再对完整类型做等价检查，排除重复形参不一致的候选。
+    /// 正等式可以从已知类型继续推导内层参数，直到不再产生绑定。负等式只能过滤完整的绑定。
+    /// 声明阶段匹配模式自身以检查可推导性，调用阶段用真实接收者检查相同的路径。
+    sema.Instance? extension_binding(
+        self, convert.Pipeline&! p, generics.Template source, extensions.Group group,
+        ir.Type pattern, ir.Type actual, Bool declaration = false
+    ) {
+        generics.Inference capture! = generics.Inference(p.ctx$.ref(), source);
+        if (!self.match_type(p, capture$.mut_ref(), pattern, actual, true)) { return null; }
+        _ end = group.test_start + group.test_count;
+        Int prior! = -1;
+        while prior != capture.filled && group.test_count > 0 {
+            prior = capture.filled;
+            for Int i in group.test_start..end {
+                _ test = self.extensions.tests.get(i);
+                guard test.positive && capture.captured(p.ctx$.ref(), test.formal) is .some(t) else { continue; }
+                if (!self.match_pattern(p, capture$.mut_ref(), test.expected, t, declaration)) { return null; }
+            }
+        }
+        guard capture.bind(p.ctx$.mut_ref()) is .some(binding) else { return null; }
+        if (declaration) { return binding; }
+        for Int i in group.test_start..end {
+            _ test = self.extensions.tests.get(i);
+            if (test.positive) { continue; }
+            guard capture.captured(p.ctx$.ref(), test.formal) is .some(t) else { return null; }
+            if (self.match_pattern(p, capture$.mut_ref(), test.expected, t, false)) { return null; }
+        }
+        return binding;
+    }
+
+    /// 不适用的模式不会登记实例或请求方法体。
     Bool specialize_extensions(Self&! self, convert.Pipeline&! p, ir.Type t, ast.AstId name) {
         for Int n in 0..self.extensions.patterns.len() {
             _ i = self.extensions.patterns.get(n);
@@ -6906,12 +7117,8 @@ public struct Frontend: Movable {
             if (group.subject == t || p.ctx.lookup(group.symbol, self.spelling(name)) == null
                 || !self.extensions.visible(self.graph, self.current, group)) { continue; }
             _ source = self.templates.get(group.scope$.some().index);
-            generics.Inference capture! = generics.Inference(source);
-            self.match_type(p, capture$.mut_ref(), group.subject$.some(), t);
-            guard capture.bind(p.ctx$.mut_ref()) is .some(binding)
-                && self.candidate_type(p, group.subject$.some(), binding) == t
-                && self.check_binding(p, source, binding, null)
-                && self.extension_tests(p, group, binding) else { continue; }
+            guard self.extension_binding(p, source, group, group.subject$.some(), t) is .some(binding)
+                && self.check_binding(p, source, binding, null) else { continue; }
             if (self.dependent(p, t)) { self.require_rebuild(); }
             _ key = binding.key(p.ctx$.mut_ref()).index;
             if (self.instances.has(key)) { continue; }
@@ -7261,10 +7468,11 @@ public struct Frontend: Movable {
 
     ir.Value? root_slot(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope& locals,
-        ast.AstId target, Bound binding, Bool&! writable
+        ast.AstId target, Bound binding, Bool&! writable, Bool receiver = false
     ) {
         if binding is .fixed(slot) { writable$.set(false); return slot; }
         if binding is .local(v) && p.referent(body.type_of(v)) != null {
+            if (receiver) { return null; }
             writable$.set(p.loan_access(body.type_of(v)) == true);
             return p.dereference(body, block, v, self.location(target));
         }
@@ -7285,7 +7493,8 @@ public struct Frontend: Movable {
     /// 赋值和裸指针取址共用位置解析。纯值没有存储，只有只读取址时允许物化临时位置。
     ir.Value? storage_slot(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
-        ast.AstId target, Bool&! writable, Bool through_slice = false, Bool allow_end = false, Bool write = true
+        ast.AstId target, Bool&! writable, Bool through_slice = false, Bool allow_end = false, Bool write = true,
+        Bool receiver = false
     ) {
         _ data = self.unit().get(target).data;
         if data is .index_expr(access) && !access.optional_chain {
@@ -7324,6 +7533,8 @@ public struct Frontend: Movable {
             return self.project(p, body, block$.get(), v, field.name, false, writable, through_slice);
         }
         if (!(data is .name_expr(_))) {
+            // 方法查找前保留引用层。只有接收者自身没有对应方法才解引用。
+            if (receiver) { return null; }
             guard self.known_type(p, body, locals, target) is .some(t) && p.referent(t) != null else { return null; }
             guard self.expression(p, body, block, locals, target, null) is .some(v) else { return null; }
             writable$.set(p.loan_access(t) == true);
@@ -7331,7 +7542,8 @@ public struct Frontend: Movable {
         }
         ast.AstRange rest! = ast.AstRange();
         if self.receiver(p, locals, target, rest$.mut_ref()) is .some(binding) {
-            _ root = self.root_slot(p, body, block$.get(), locals, target, binding, writable);
+            _ root = self.root_slot(p, body, block$.get(), locals, target, binding, writable,
+                receiver = receiver && rest.length == 0);
             guard root is .some(v) else { return null; }
             return self.project_path(p, body, block$.get(), v, rest, false, writable, through_slice);
         }
