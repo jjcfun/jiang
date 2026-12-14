@@ -290,7 +290,7 @@ done
 - [接收者](../../test/rebuild/run/method_update.jiang)在显式实参之前求值一次。`self` 和 `Self& self` 使用共享借用，
   `Self&! self` 要求可写位置。共享借用允许临时值。调用点用 `jiang.ownership.borrow` 借用已初始化的位置，
   方法体用 `jiang.ownership.deref` 取得原位置，两者都降为 `core.mem.alias` 和 `llvm.alias`。
-  原生调用以指针传递接收者。直接调用检查接收者与其余实参的借用冲突。按值接收者和重载待接入。
+  原生调用以指针传递接收者。直接调用检查接收者与其余实参的借用冲突。按值接收者待接入。
 - [嵌套字段写入](../../test/rebuild/run/field_update.jiang)要求绑定和路径中每个字段都可写。
   有存储的字段使用 `jiang.place.field → core.mem.field → llvm.field`，最终发射 `getelementptr`。
   纯值字段仍使用 `extract`。两条路径由公共聚合方言验证相同的布局、字段索引及结果类型。
@@ -591,7 +591,14 @@ IR 框架提供会话内的方言登记与函数体构造。
 [Equatable](../../test/rebuild/run/equality_dispatch.jiang) 的 `T.equal` 和直接比较在高层 IR 里共用需求符号。
 实例化后标量使用内建比较，显式实现的记录调用用户方法。
 聚合内部按存储结构比较，普通记录的结构比较能力不会自动满足 `Equatable` 约束。
-用户声明 Trait、关联类型和成员重载仍待接入。
+用户声明 Trait 与关联类型仍待接入。
+
+[函数与方法重载](../../src/compiler/dialect/jiang/sema/overload.jiang)共享名称，每个候选保留独立的签名和可见性。
+调用先检查标签、默认参数和约束，再按实参类型匹配。返回类型和返回借用契约不参与选择。
+[普通与泛型重载](../../test/rebuild/run/overload_mixed.jiang)并存时优先使用匹配的普通函数，
+显式泛型实参只匹配模板。同级最高分并列时报告歧义。构造器仍按参数形状与声明顺序选择。
+[实参](../../test/rebuild/run/overload_labels.jiang)只在选定目标后按源码顺序求值，
+[落选模板](../../test/rebuild/run/overload_demand.jiang)不生成具体函数体。
 
 同一函数可混合以上方言。只要某项改写改变了访问位置、控制流或所有权效果，就要重新验证
 相关事实。不同实例可以共享已验证的只读泛型体，各自持有替换环境和局部改写结果。

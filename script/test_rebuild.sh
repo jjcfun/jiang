@@ -266,6 +266,12 @@ cases="$cases|nominal/run/named_init_constructor"
 cases="$cases|lifetime/check/init_lifetime_paths|lifetime/fail/init_lifetime_target_path_mismatch"
 cases="$cases|nominal/fail/custom_init_constructor_arity_mismatch"
 cases="$cases|nominal/fail/named_init_(not_unnamed_constructor|function_name_conflict)"
+cases="$cases|function/check/(default_parameter_overload_by_type|overload_member_access_argument)"
+cases="$cases|function/fail/(ambiguous_call_overload|default_parameter_overload_ambiguous)"
+cases="$cases|function/fail/empty_array(_nested)?_overload_ambiguous"
+cases="$cases|function/run/optional_overload_preference|generic/run/generic_member_overload_receiver"
+cases="$cases|import/check/(public_alias_reexport|repeated_wildcard_overloads)(_leaf|_mid)?"
+cases="$cases|import/fail/(private_alias_not_reexported|public_alias_private_overload)"
 cases="$cases|function/check/default_parameter_(constructor_named_arg|explicit_arg)"
 cases="$cases|function/run/(named_argument_equals|default_parameter_(call|expression|named_reorder|named_skip))"
 cases="$cases|function/fail/named_argument_(colon_removed|duplicate|positional_after_named|type_mismatch|unknown)"
@@ -1170,6 +1176,17 @@ test "$(grep -c 'jiang.sema.call(.*@same::@T::@equal' "$work/equality.sema")" -e
 test "$(grep -c '^core.func.func(.*@same::@instance' "$work/equality.core")" -eq 2
 test "$(grep -c 'core.func.call(.*@Key::@equal' "$work/equality.core")" -eq 2
 if grep -Fq '@same::@T' "$work/equality.core"; then exit 1; fi
+
+# 落选模板不生成实例。隐式与显式绑定共享同一个二元重载实例。
+src=test/rebuild/run/overload_demand.jiang
+"$JIANGC" --dump-core -o "$work/overload.core" "$src"
+test "$(grep -c '^core.func.func(.*::@instance' "$work/overload.core")" -eq 1
+test "$(grep -c 'core.func.call(.*@add[.].*::@instance' "$work/overload.core")" -eq 2
+if grep -Fq '@score::@instance' "$work/overload.core"; then exit 1; fi
+if "$JIANGC" --function score --check "$src" 2>"$work/overload.err"; then exit 1; fi
+grep -Fxq 'ambiguous_call_overload' "$work/overload.err"
+"$JIANGC" --function dep.read --dump-sema -o "$work/overload.sema" test/rebuild/run/overload_module.jiang
+grep -Fq '@read.1' "$work/overload.sema"
 
 # 每个接收者和方法实参组合只生成一个实例。未调用的方法只在源级检查。
 src=test/rebuild/run/generic_method_demand.jiang
