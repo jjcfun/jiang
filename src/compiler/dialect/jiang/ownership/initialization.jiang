@@ -5,12 +5,14 @@
 
 import ir;
 import place;
+import aggregate;
 alias list = import "../../../support/list.jiang";
 
 public enum Problem {
     uninitialized,
     maybe_uninitialized,
     reassignment,
+    missing_field,
     unsupported_access,
 }
 
@@ -39,6 +41,22 @@ enum Action: Copyable {
     declare(UInt64 bit),
     read(UInt64 bit),
     write(UInt64 bit),
+    finish(UInt64 mask),
+}
+
+/// 由流水线提供实际登记的操作身份，分析只依赖它们对位置的读写效果。
+public struct Accesses: Copyable {
+    public ir.OperationName store;
+    public ir.OperationName read;
+    public ir.OperationName? pointer = null;
+    public ir.OperationName? field = null;
+    public ir.OperationName? borrow = null;
+    public ir.OperationName? construct = null;
+    public ir.OperationName? take = null;
+
+    Bool reads(self, ir.OperationName op) {
+        return op == self.read || op == self.pointer || op == self.borrow || op == self.take;
+    }
 }
 
 /// 每批最多 64 个声明。每个位对应一个 SSA 位置，即使有同名遮蔽也互不影响。
@@ -61,30 +79,60 @@ struct Batch: Movable {
     }
 
     Issue? track(
-        Self&! self, ir.Context& ctx, ir.Body& body, place.LocalOps slots,
-        ir.OperationName copy, ir.OperationName? pointer, ir.OperationName? field, ir.OperationName? borrow,
-        ir.Operation decl, UInt64 bit
+        Self&! self, ir.Context& ctx, ir.Body& body, Accesses ops, ir.Value slot, UInt64 bit,
+        Bool direct, Bool constructing
     ) {
-        _ origin = ctx.prototype(body.name(decl));
-        if (origin == ctx.prototype(slots.uninit)) { self.immutable |= bit; }
-        if (origin != field) { self.actions.set(decl.index, .declare(bit)); }
-        _ store = ctx.prototype(slots.store);
-        _ read = ctx.prototype(copy);
-        Int? cursor! = body.first_use(body.result(decl));
+        Int? cursor! = body.first_use(slot);
         while cursor is .some(index) {
             _ use = body.use_at(index);
             _ kind = ctx.prototype(body.name(use.user));
-            if (use.position != 0 || (kind != store && kind != read && kind != pointer
-                && kind != field && kind != borrow)) {
-                return Issue(location = body.location(use.user), problem = .unsupported_access);
-            }
-            if (kind == field) {
-                _ error = self.track(ctx, body, slots, copy, pointer, field, borrow, use.user, bit);
+            if (use.position != 0) { return Issue(location = body.location(use.user), problem = .unsupported_access); }
+            if (kind == ops.field) {
+                _ field = body.result(use.user);
+                _ error = self.track(ctx, body, ops, field, bit, false, constructing);
                 if (error != null) { return error; }
-            } else if (kind == store) {
-                if (origin != field) { self.actions.set(use.user.index, .write(bit)); }
-            } else { self.actions.set(use.user.index, .read(bit)); }
+            } else if (kind == ops.store || kind == ops.construct) {
+                if (direct) { self.actions.set(use.user.index, .write(bit)); }
+                else if (constructing) { self.actions.set(use.user.index, .read(bit)); }
+            } else if (ops.reads(kind)) {
+                self.actions.set(use.user.index, .read(bit));
+            } else { return Issue(location = body.location(use.user), problem = .unsupported_access); }
             cursor = use.next;
+        }
+        return null;
+    }
+
+    /// 多次投影同一个字段必须共享一个状态位。借用整个 self 和正常返回要求整批字段都已初始化。
+    Issue? destination(
+        Self&! self, ir.Context& ctx, ir.Body& body, Accesses ops, ir.OperationName ret,
+        Int start, Bool[]& writable
+    ) {
+        UInt64 mask! = 0;
+        for Int i in 0..writable.length {
+            _ bit = UInt64(1) << UInt64(i);
+            mask |= bit;
+            if (!writable[i]) { self.immutable |= bit; }
+        }
+        _ entry = body.entry(body.region(body.root(), 0))$.some();
+        self.incoming.mut_ref_at(entry.index).declare(mask);
+        for Int i in 0..body.block_count() {
+            guard body.last(body.block(i)) is .some(end) && ctx.prototype(body.name(end)) == ret else { continue; }
+            self.actions.set(end.index, .finish(mask));
+        }
+        Int? cursor! = body.first_use(body.argument(entry, 0));
+        while cursor is .some(index) {
+            _ use = body.use_at(index);
+            cursor = use.next;
+            _ op = use.user;
+            _ kind = ctx.prototype(body.name(op));
+            if (use.position != 0) { return Issue(location = body.location(op), problem = .unsupported_access); }
+            if (ops.reads(kind)) { self.actions.set(op.index, .read(mask)); continue; }
+            guard kind == ops.field && aggregate.index_of(ctx, body.attrs(op)[0]) is .some(n)
+                else { return Issue(location = body.location(op), problem = .unsupported_access); }
+            if (n < start || n >= start + writable.length) { continue; }
+            _ bit = UInt64(1) << UInt64(n - start);
+            _ error = self.track(ctx, body, ops, body.result(op), bit, true, true);
+            if (error != null) { return error; }
         }
         return null;
     }
@@ -111,8 +159,10 @@ struct Batch: Movable {
                     return Issue(location = body.location(op), problem = .reassignment);
                 }
                 state.store(bit);
+            } else if action is .finish(mask) && diagnose && (state.empty & mask) != 0 {
+                return Issue(location = body.location(op), problem = .missing_field);
             } else if action is .read(bit) && diagnose && (state.empty & bit) != 0 {
-                _ problem = if ((state.written & bit) == 0) {
+                _ problem = if ((state.written & state.empty & bit) == 0) {
                     Problem.uninitialized
                 } else { Problem.maybe_uninitialized };
                 return Issue(location = body.location(op), problem = problem);
@@ -138,10 +188,7 @@ struct Batch: Movable {
 }
 
 /// 字段写入不构成整值初始化。沿投影找到实际读取或取址操作，在该处检查根位置。
-public Issue? check(
-    ir.Context& ctx, ir.Body& body, place.LocalOps slots, ir.OperationName copy,
-    ir.OperationName? pointer = null, ir.OperationName? field = null, ir.OperationName? borrow = null
-) {
+public Issue? check(ir.Context& ctx, ir.Body& body, place.LocalOps slots, Accesses ops) {
     _ uninit = ctx.prototype(slots.uninit);
     _ uninit_mut = ctx.prototype(slots.uninit_mut);
     list.ArrayList<ir.Operation> declarations! = list.ArrayList<ir.Operation>();
@@ -157,11 +204,27 @@ public Issue? check(
             if (start == declarations.len()) { break; }
             _ op = declarations.get(start);
             _ bit = UInt64(1) << UInt64(i);
-            _ issue = batch.track(ctx, body, slots, copy, pointer, field, borrow, op, bit);
+            if (ctx.prototype(body.name(op)) == uninit) { batch.immutable |= bit; }
+            batch.actions.set(op.index, .declare(bit));
+            _ issue = batch.track(ctx, body, ops, body.result(op), bit, true, false);
             if (issue != null) { return issue; }
             start += 1;
         }
         if batch.solve(body) is .some(error) { return error; }
+    }
+    return null;
+}
+
+/// 只有构造目标允许按字段完成初始化。字段默认表达式在入口产生普通写入。
+public Issue? check_fields(ir.Context& ctx, ir.Body& body, Accesses ops, ir.OperationName ret, Bool[]& writable) {
+    Int start! = 0;
+    while start < writable.length {
+        _ end = if start + 64 < writable.length { start + 64 } else { writable.length };
+        Batch batch! = Batch(body);
+        _ issue = batch.destination(ctx, body, ops, ret, start, writable[start..end]);
+        if (issue != null) { return issue; }
+        if batch.solve(body) is .some(error) { return error; }
+        start = end;
     }
     return null;
 }

@@ -67,7 +67,16 @@ done
 - [嵌套记录](../../test/rebuild/run/record_values.jiang)可按值传参、返回和合流。
   [局部与全局存储](../../test/rebuild/run/record_storage.jiang)支持整值读写。全局记录需要显式初值。
   检查 `Copyable` 字段约束及常量、全局和临时值的字段移出限制。局部部分移动、
-  自定义构造器和完整借用检查尚未接入。
+  可失败构造器和完整借用检查尚未接入。
+- [显式构造器](../../test/rebuild/run/constructor_flow.jiang)复用函数签名和按需构图。调用者分配目标位置，
+  `jiang.lang.init` 验证第一个参数是所属记录的位置且结果为单元，构造完成后由 `jiang.ownership.move`
+  移出结果。公共方言和 LLVM 分别使用普通调用及指针参数。支持无名和具名构造器，暂不支持堆构造。
+- [构造器入口](../../test/rebuild/run/constructor_nested.jiang)先写入字段默认值。确定赋值分析按声明索引
+  合并同一字段的不同投影。读取、取址和嵌套写入要先初始化对应字段。使用完整的 `self` 或正常返回时，
+  所有必填字段都须已写入。不可变字段在任意路径上最多写入一次。
+- 普通函数、方法和构造器共用[实参绑定规则](../../test/rebuild/run/constructor_order.jiang)。
+  显式实参按源码顺序求值，之后按形参顺序补齐缺省值。默认表达式在声明模块中解析，显式传参时不执行。
+  [跨模块调用](../../test/rebuild/run/constructor_module.jiang)可经类型别名选择公开构造器。
 - [实例方法和类型函数](../../test/rebuild/run/method_type.jiang)在记录符号下登记，和普通函数共用签名、调用、
   按需构图和编译期求值。类型别名保留原方法作用域。通配导入只展开模块成员。
   可通过 `--function dep.Gauge.read` 单独请求[跨模块方法](../../test/rebuild/run/method_module.jiang)。
@@ -258,7 +267,8 @@ Operation  builtin.module
 IR 框架不依赖任何预置方言。
 
 每个方言均为独立的 `.module`。`core.arith`、`core.aggregate`、`core.cf`、`jiang.lang`、`jiang.place` 和
-`jiang.ownership` 都依赖 `ir`。`jiang.lang` 还依赖 `core.cf`，`jiang.place` 和 `core.mem` 依赖 `core.aggregate`。
+`jiang.ownership` 都依赖 `ir`。`jiang.lang` 通过 `core.cf`、`core.func`、`core.aggregate` 和 `jiang.place`
+验证控制流和构造调用。`jiang.place`、`jiang.ownership` 和 `core.mem` 依赖 `core.aggregate`。
 通过聚合入口可用 `dialect.core.arith` 或 `dialect.jiang.place` 引用相同模块。
 [`jiang.ownership` 的包配置](../../src/compiler/dialect/jiang/ownership/package.jiang) 同时声明
 `ir = "../../../ir"` 和 `place = "../place"`，源码通过 `import ir;` 和 `import place;` 使用它们。

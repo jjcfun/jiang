@@ -47,6 +47,13 @@ cases="$cases|import/fail/(alias_star_(namespace_path_private|private)|import_st
 cases="$cases|nominal/check/(struct_default_constructor(_field_defaults)?|type_identifier_field)"
 cases="$cases|nominal/fail/struct_default_constructor_(duplicate_field|field_type_mismatch|missing_field)"
 cases="$cases|nominal/fail/struct_default_constructor_(positional_arg|unknown_field)"
+cases="$cases|nominal/check/(custom_init_constructor|explicit_self_init)"
+cases="$cases|nominal/fail/custom_init_constructor_arity_mismatch"
+cases="$cases|nominal/fail/named_init_(not_unnamed_constructor|function_name_conflict)"
+cases="$cases|function/check/default_parameter_(constructor_named_arg|explicit_arg)"
+cases="$cases|function/run/(named_argument_equals|default_parameter_(call|expression|named_reorder|named_skip))"
+cases="$cases|function/fail/named_argument_(colon_removed|duplicate|positional_after_named|type_mismatch|unknown)"
+cases="$cases|function/fail/default_parameter_(required_missing|positional_no_skip|type_mismatch)"
 cases="$cases|function/run/member_field_method_same_name|ownership/fail/explicit_self_parameter_not_first"
 cases="$cases|ownership/check/(explicit_self_receiver|self_mutable_receiver|self_ref_receiver_keeps_owner)"
 cases="$cases|nominal/fail/recursive_struct_field|ownership/fail/copyable_field_requires_copyable"
@@ -108,7 +115,7 @@ grep -qx 'input and output paths must differ' "$work/overwrite"
 cmp "$dep" "$work/source.copy"
 printf '%s\n' 'public Int inc(Int n, Int m) { n + m }' > "$dep"
 if "$JIANGC" -o "$work/stale" "$caller" 2>"$work/changed"; then exit 1; fi
-grep -qx argument_count_mismatch "$work/changed"
+grep -qx call_arity_mismatch "$work/changed"
 grep -Fq 'main.jiang:2:' "$work/changed"
 test ! -e "$work/stale"
 printf '%s\n' 'public Int inc(Bool flag) { if flag { 42 } else { 0 } }' > "$dep"
@@ -267,6 +274,30 @@ test "$(grep -Fc 'llvm.alias(' "$work/method.llvm")" -eq 3
 "$JIANGC" --emit-llvm -o "$work/method.ll" "$methods"
 grep -Eq '^define internal i64 @f[0-9]+\(ptr %v0, i64 %v1\)' "$work/method.ll"
 grep -Eq 'call void @f[0-9]+\(ptr %v[0-9]+, i64 %v1\)' "$work/method.ll"
+
+# 构造器的签名和调用共用目标位置，完成后再从该位置移出结果。
+ctor=test/rebuild/run/constructor_flow.jiang
+for stage in lang core llvm; do
+  "$JIANGC" --function make "--dump-$stage" -o "$work/ctor.$stage" "$ctor"
+done
+grep -Fq 'jiang.place.uninit(' "$work/ctor.lang"
+grep -Fq 'jiang.lang.init(' "$work/ctor.lang"
+grep -Fq 'jiang.ownership.move(' "$work/ctor.lang"
+grep -Fq 'core.func.call(' "$work/ctor.core"
+grep -Fq 'core.mem.load(' "$work/ctor.core"
+grep -Fq 'llvm.call(' "$work/ctor.llvm"
+"$JIANGC" --emit-llvm -o "$work/ctor.ll" "$ctor"
+grep -Eq '^define internal void @f[0-9]+[(]ptr %v0, i64 %v1, i1 %v2[)]' "$work/ctor.ll"
+"$JIANGC" --function Item.init --dump-lang -o "$work/ctor-body" "$ctor"
+grep -Fq 'jiang.place.store(' "$work/ctor-body"
+"$JIANGC" --function dep.Ticket.issue --check test/rebuild/run/constructor_module.jiang
+cat > "$work/ctor-demand.jiang" <<'EOF'
+struct Partial { Int x; init(self) { return; } }
+Partial make() { Partial() }
+EOF
+"$JIANGC" --function make --check "$work/ctor-demand.jiang"
+if "$JIANGC" --function Partial.init --check "$work/ctor-demand.jiang" 2>"$work/ctor.err"; then exit 1; fi
+grep -qx missing_field_initializer "$work/ctor.err"
 
 static=test/rebuild/run/static_init.jiang
 for stage in lang core llvm; do
