@@ -237,6 +237,9 @@ cases="$cases|nominal/fail/enum_comptime_(implicit_range|uint64_overflow|unsigne
 cases="$cases|nominal/fail/enum_(case_value_member|discriminant_out_of_range|duplicate_discriminant)"
 cases="$cases|nominal/fail/enum_(cases_require_comma_before_members|underlying_type_not_integer)"
 cases="$cases|nominal/check/(enum_variant_constructor|enum_variants|payload_enum_discriminants)"
+cases="$cases|nominal/check/(enum_adt_variants|generic_enum_variant_constructor)"
+cases="$cases|ownership/run/payload_enum_drop|lifetime/fail/generic_outlives_product_binding"
+cases="$cases|constant/run/global_const_(enum_import|enum_payload_conversion|variant_drop)"
 cases="$cases|nominal/run/payload_enum_discriminant_conversion"
 cases="$cases|nominal/fail/enum_variant_(constructor_payload_type_mismatch|or_pattern_binding_mismatch)"
 cases="$cases|nominal/fail/enum_variant_pattern_payload_type_mismatch"
@@ -1210,6 +1213,18 @@ grep -F 'jiang.lang.const_read()' "$work/enum_arg.lang" | grep -Fq '!core.aggreg
 test "$(grep -c '^core.func.func(.*@score::@instance' "$work/enum_arg.core")" -eq 1
 grep -Fq 'core.aggregate.tag(' "$work/enum_arg.core"
 if grep -Eq 'jiang.lang.(const_read|const_param)' "$work/enum_arg.core"; then exit 1; fi
+
+# 模板保留成员的符号读取。具体绑定后，构造和匹配使用相同的判别值。
+src=test/rebuild/run/generic_sum_deferred.jiang
+"$JIANGC" --function read --dump-lang -o "$work/sum.lang" "$src"
+test "$(grep -c 'jiang.lang.const_read().*@Level::@instance.*::@next' "$work/sum.lang")" -eq 2
+"$JIANGC" --dump-core -o "$work/sum.core" "$src"
+test "$(grep -c '^core.func.func(.*@read::@instance' "$work/sum.core")" -eq 2
+test "$(grep -c 'core.aggregate.inject(' "$work/sum.core")" -eq 2
+for n in 11 21; do
+    test "$(grep -Fc "bits($n)" "$work/sum.core")" -eq 2
+done
+if grep -Eq 'jiang.lang.(const_read|const_param|layout)' "$work/sum.core"; then exit 1; fi
 
 # 常量不同的结构体保留不同的成员。编译期与运行期使用同一绑定时只产生一个定义。
 "$JIANGC" --dump-core -o "$work/records.core" test/rebuild/run/nominal_method.jiang
