@@ -3,6 +3,7 @@
 #end
 
 alias ir = import "../ir";
+alias func = import "../dialect/core/func";
 alias mem = import "../dialect/core/mem";
 alias ownership = import "../dialect/jiang/ownership";
 alias aggregate = import "../dialect/core/aggregate";
@@ -519,6 +520,106 @@ public struct Resolver: Movable {
         return true;
     }
 
+    Bool claim(
+        Self&! self, ast.AstId id, list.ArrayList<(Int?, Selection)>&! targets, Int? owner, Selection target
+    ) {
+        for old in targets.slice() {
+            if (old[0] != owner) { continue; }
+            if (old[1].start >= target.start + target.count || target.start >= old[1].start + old[1].count) {
+                continue;
+            }
+            return self.reject(id, "duplicate_life_target", "lifetime target is already constrained");
+        }
+        targets.add((owner, target));
+        return true;
+    }
+
+    Bool belongs(self, ast.AstRange params, ast.LifetimeNameData name, Int? owner) {
+        if (name.kind == .return_lifetime) { return owner == null; }
+        return owner != null && self.parameter(params, name) == owner;
+    }
+
+    Int? component(self, ast.NamedTypeData named, ast.AstRange path) {
+        if (path.length == 0) { return null; }
+        _ key = self.unit().child_at(path, 0);
+        guard self.unit().get(key).data is .lifetime_projection(p) && p.kind == .field else { return null; }
+        for Int i in 0..named.contract_names.length {
+            _ id = self.unit().child_at(named.contract_names, i);
+            if self.unit().get(id).data is .name(label) && p.symbol_id == label.symbol_id { return i; }
+        }
+        return null;
+    }
+
+    /// 第一段名称选择函数签名内的位置，余下路径按该位置的公开区域解析。
+    Bool callback_clause(
+        Self&! self, ir.Context& ctx, ast.NamedTypeData named, ir.Type pointer, ir.Attribute pending,
+        ast.AstId id, ast.AstRange lhs, ast.AstId source, ast.AstRange rhs,
+        list.ArrayList<(Int?, Selection)>&! targets, Bool instance
+    ) {
+        guard self.component(named, lhs) is .some(to) else {
+            return self.reject(id, "invalid_lifetime_name", "unknown callback target");
+        }
+        guard self.component(named, rhs) is .some(from) else {
+            return self.reject(source, "invalid_lifetime_name", "unknown callback source");
+        }
+        if (from == 0) {
+            return self.reject(source, "invalid_callable_lifetime_constraint", "expected a callback parameter");
+        }
+        _ input = func.component(ctx, pointer, from)$.some();
+        _ result = func.component(ctx, pointer, to)$.some();
+        _ dest = self.unit().child_at(named.args, to);
+        _ src = self.unit().child_at(named.args, from);
+        guard self.project(ctx, result, dest, ast.AstRange(lhs.start + 1, lhs.length - 1)) is .some(target)
+            && self.project(ctx, input, src, ast.AstRange(rhs.start + 1, rhs.length - 1)) is .some(selected)
+            else { return false; }
+        // 模板已验证两个位置，特化成纯值回调后没有可传播的借用。
+        if (instance && target.count == 0 && selected.count == 0) { return true; }
+        if (target.count == 0 || selected.count == 0) {
+            return self.reject(id, "empty_lifetime_contract_position", "callback position carries no borrow");
+        }
+        if (!self.compatible(ctx, selected, target)) {
+            return self.reject(source, "incompatible_lifetime_shapes", "callback positions differ");
+        }
+        Int? owner = if to == 0 { null } else { to - 1 };
+        if (!self.claim(id, targets, owner, target)) { return false; }
+        self.connect_source(ctx, pending, from - 1, input, result, selected, target, owner);
+        return true;
+    }
+
+    /// 每个 RawFn 独立解析其内部约束。空边集只在收集期间标记尚未确定的匿名签名。
+    public ir.Type? callback_type(
+        Self&! self, ir.Context&! ctx, ast.AstRange clauses, ast.AstRange params,
+        ir.Type pointer, ast.AstId syntax, Int? owner, Bool instance
+    ) {
+        _ first = self.contracts.bounds.len();
+        _ returns = self.contracts.sources.len();
+        ir.Parameter[0] empty = [];
+        _ d = sema.dialect(ctx);
+        _ pending = sema.lifetime.contract(ctx, d, empty[..]);
+        _ base = if self.unit().get(syntax).data is .effect_type(e) { e.base } else { syntax };
+        list.ArrayList<(Int?, Selection)> targets! = list.ArrayList<(Int?, Selection)>();
+        for Int i in 0..clauses.length {
+            _ node = self.unit().child_at(clauses, i);
+            guard self.unit().get(node).data is .life_clause(c) && c.target is .some(id)
+                && self.unit().get(id).data is .lifetime_name(n) && n.projections.length != 0
+                && self.belongs(params, n, owner) else { continue; }
+            guard self.unit().get(base).data is .named_type(named)
+                && named.args.length == func.arity(ctx, pointer) + 1 else {
+                self.reject(id, "invalid_lifetime_name", "expected named callback positions");
+                return null;
+            }
+            guard self.unit().get(c.source).data is .lifetime_name(src) && self.belongs(params, src, owner)
+                && src.projections.length != 0 else {
+                self.reject(c.source, "invalid_callable_lifetime_constraint", "expected a source in the same callback");
+                return null;
+            }
+            if (!self.callback_clause(ctx, named, pointer, pending, id, n.projections, c.source,
+                src.projections, targets$.mut_ref(), instance)) { return null; }
+        }
+        guard self.contracts.finish_pointer(ctx, pending, first, returns) is .some(key) else { return pointer; }
+        return func.with_contract(ctx, pointer, key);
+    }
+
     Bool explicit_contract(
         Self&! self, ir.Context& ctx, ast.AstRange clauses, ast.AstRange params, ir.Type[]& inputs,
         ir.Attribute signature, ir.Type result, Bool instance, ir.Attribute? prototype
@@ -545,20 +646,14 @@ public struct Resolver: Movable {
                 t = inputs[index];
                 syntax = data.type_ref;
             }
+            if (n.projections.length != 0 && func.is_pointer(ctx, t)) { continue; }
             // 声明上的抽象位置已经验证。只略过特化后消失的目标，保留其他参数上的契约。
             if (instance && self.positions(ctx, t) == 0) { continue; }
             guard self.project(ctx, t, syntax, n.projections) is .some(target) else { return false; }
             if (target.count == 0) {
                 return self.reject(id, "empty_lifetime_contract_position", "target carries no borrow");
             }
-            for old in targets.slice() {
-                if (old[0] != owner) { continue; }
-                if (old[1].start >= target.start + target.count || target.start >= old[1].start + old[1].count) {
-                    continue;
-                }
-                return self.reject(id, "duplicate_life_target", "lifetime target is already constrained");
-            }
-            targets.add((owner, target));
+            if (!self.claim(id, targets$.mut_ref(), owner, target)) { return false; }
             if (!self.life_source(ctx, c.source, params, inputs, signature, t, target, owner, prototype)) {
                 return false;
             }

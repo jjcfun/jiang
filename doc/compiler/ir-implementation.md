@@ -336,7 +336,11 @@ done
   `jiang.sema.address` 按目标签名选择函数，`call_indirect` 将函数值作为首个操作数。
   两者沿用 `core.func` 与 LLVM 的转换路径。编译期按签名找到同一份函数体，函数地址不能随常量离开求值区域。
   [独占实参](../../test/rebuild/fail/raw_fn_overlap.jiang)和直接调用共用冲突检查。
-  显式书写的普通 `RawFn` 只表示空借用契约。带返回来源、参数间寿命要求或借用字段写回的函数不能隐式转为这种指针。
+- [具名回调](../../test/rebuild/run/named_callback_apply.jiang)的 `@life(cb.r: cb.b, return: y)` 分别约束回调和外层函数。
+  [返回函数值](../../test/rebuild/run/named_callback_returned.jiang)使用 `return.r` 选择回调结果。
+  声明名解析为参数与借用位置，普通函数指针保留首参数的[内部区域](../../test/rebuild/run/named_callback_field.jiang)。
+  契约与方法指针共用同一表示。传递函数值时检查契约，声明重载时忽略契约。
+  裸 `RawFn` 要求空契约，推导的函数指针保留原契约。借用字段写回仍不支持间接调用。
 - [不安全回调](../../test/rebuild/run/fn_effect_eval.jiang)的签名和指针类型都带有 `#core.func.unsafe`。
   效果参与重载选择和取址验证，不占用 ABI 参数。直接和间接调用都检查当前上下文，
   [匿名函数](../../test/rebuild/fail/fn_effect_scope.jiang)的调用效果由预期类型决定。

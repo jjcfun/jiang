@@ -62,6 +62,7 @@ cases="$cases|generic/run/trait_object_(new_drop|owner_optional_payload_ref|owne
 cases="$cases|generic/run/trait_object_owner_ref_(dispatch|function_pointer|keeps_owner|method_args)"
 cases="$cases|package/check/trait_object_api_lib/lib|package/run/trait_object_api_app/main"
 cases="$cases|lifetime/check/trait_object_field_path_contract"
+cases="$cases|lifetime/fail/(callback_contract_only_overload|rawfn_named_lifetime_contract_mismatch)"
 cases="$cases|lifetime/fail/trait_object_(method_return_local_escape|field_path_contract_dead_field)"
 cases="$cases|generic/check/builtin_hashable_where_bound|generic/run/generic_trait_default_dispatch"
 cases="$cases|generic/check/(generic_extend_owner_params|extension_method_result_constraint|extension_where_visibility)"
@@ -1393,6 +1394,17 @@ for stage in sema core llvm; do
 done
 "$JIANGC" --emit-llvm -o "$work/returns.ll" "$src_return"
 grep -Eq 'call ptr %v[0-9]+[(]\{ ptr, i64 \} %v[0-9]+, ptr %v[0-9]+, ptr %v[0-9]+[)]' "$work/returns.ll"
+
+# 普通函数指针直接按形参编号传播借用，函数值和契约都不占用被调函数的实参位置。
+src_callback=test/rebuild/run/named_callback_apply.jiang
+callback_flow='#core.func.contract<#jiang.sema.life<#jiang.sema.flow<#jiang.sema.param<1, 0>, #jiang.sema.result<0>>>'
+for stage in sema core llvm; do
+    "$JIANGC" --function apply --dump-"$stage" -o "$work/callback.$stage" "$src_callback"
+    grep -Fq "$callback_flow" "$work/callback.$stage"
+    grep -Fq '.call_indirect(' "$work/callback.$stage"
+done
+"$JIANGC" --emit-llvm -o "$work/callback.ll" "$src_callback"
+grep -Eq 'call ptr %v[0-9]+[(]ptr %v[0-9]+, ptr %v[0-9]+[)]' "$work/callback.ll"
 
 # 编译期选择的回调只留下整数。运行时选择在三个方言中均保持 SSA 间接调用。
 src_fn=test/rebuild/run/raw_fn_eval.jiang
