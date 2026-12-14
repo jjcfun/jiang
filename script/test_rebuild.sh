@@ -45,6 +45,14 @@ cases="$cases|import/run/alias_star(_conditional(_public)?|_forward_const)?"
 cases="$cases|import/run/alias_star_namespace(_conditional|_legacy|_path|_public)?"
 cases="$cases|import/fail/(alias_star_(namespace_path_private|private)|import_star_private_not_reexported)"
 cases="$cases|literal/run/integer_literals_and_switch"
+cases="$cases|aggregate/check/tuple_literal|aggregate/fail/single_element_tuple_expr"
+cases="$cases|constant/fail/(global|local)_const_destructure"
+cases="$cases|type/fail/(single_element_tuple_type|void_type_requires_void_keyword)"
+cases="$cases|control_flow/check/patterns_and_loops"
+cases="$cases|control_flow/fail/tuple_pattern_(arity_mismatch|in_is_expr)"
+cases="$cases|control_flow/fail/destructure_(binding_type_required|duplicate_binding)"
+cases="$cases|control_flow/fail/global_destructure_not_supported"
+cases="$cases|lifetime/fail/tuple_index_(must_be_constant|out_of_bounds)"
 cases="$cases|nominal/fail/(unknown_dot_prefix_variant|enum_case_payload_pattern_requires_payload)"
 cases="$cases|nominal/run/enum_comptime_(discriminant|forward|integer_width)"
 cases="$cases|nominal/fail/enum_comptime_(cycle|implicit_cycle|mutual_cycle|duplicate|failure|range|type)"
@@ -227,6 +235,19 @@ if "$JIANGC" -o "$work/bad-const" test/rebuild/fail/const_assert.jiang 2>"$work/
 grep -qx comptime_assertion_failed "$work/const.err"
 grep -Eq 'const_assert.jiang:5:[0-9]+' "$work/const.err"
 test ! -e "$work/bad-const"
+
+# 匿名元组按顺序保存元素类型，与记录复用构造、地址投影和 LLVM 按值传递。
+tuple=test/rebuild/run/tuple_storage.jiang
+for stage in lang core llvm; do
+  "$JIANGC" --function make "--dump-$stage" -o "$work/tuple.$stage" "$tuple"
+done
+grep -Fq 'jiang.lang.pack(' "$work/tuple.lang"
+grep -Fq 'core.aggregate.pack(' "$work/tuple.core"
+grep -Fq '!core.aggregate.tuple<!core.arith.ui<8>, !core.aggregate.tuple<' "$work/tuple.core"
+grep -Fq 'llvm.pack(' "$work/tuple.llvm"
+"$JIANGC" --emit-llvm -o "$work/tuple.ll" "$tuple"
+grep -Fq 'insertvalue { i8, { i64, i1 } }' "$work/tuple.ll"
+grep -Fq 'getelementptr' "$work/tuple.ll"
 
 # 先比较标签，三个非空成员各投影一次。全局存储只占最大载荷所需的两个字。
 payload=test/rebuild/run/payload_storage.jiang

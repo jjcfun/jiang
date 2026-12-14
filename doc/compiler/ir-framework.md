@@ -59,6 +59,10 @@ done
   条件导入可以提供签名和字段所需的类型。每轮先发布已知签名供条件求值，导入后再补齐其余声明。
   [公共聚合方言](../../src/compiler/dialect/core/aggregate/aggregate.jiang)以声明符号和有序字段类型
   标识记录，验证构造实参、字段索引和结果类型。字段名、默认值及可见性由 Jiang 解析。
+- [元组](../../test/rebuild/run/tuple_storage.jiang)按元素类型和顺序得到 `!core.aggregate.tuple<元素类型...>`。
+  `jiang.lang` 将空元组归入单元类型，单元素括号沿用内部类型。构造元组时按位置传递类型提示。
+  整数字面量下标在构图时检查范围，读取时复用记录的提取操作，可写位置沿用
+  [字段地址](../../test/rebuild/run/tuple_address.jiang)和确定赋值检查。元素中的引用、裸指针及单元值待接入。
 - [带标签的默认构造](../../test/rebuild/run/record_order.jiang)按源码顺序求值一次，再按声明顺序组装。
   这与对照编译器按字段顺序求值的行为有差异。写作 `Pair(y = visit(2), x = visit(1))` 时，
   新入口依次调用 `visit(2)`、`visit(1)`。省略的字段按声明顺序在声明模块的名字作用域中求值。
@@ -130,7 +134,10 @@ done
   枚举判别值只提取一次。多个备选模式共享[分支入口](../../test/rebuild/run/switch_enum.jiang)。
   `switch` 与 `is` 支持枚举、布尔、整数及浮点字面量。穷尽检查按枚举成员身份去重。
   [提前退出](../../test/rebuild/run/switch_exit.jiang)的路径不向结果块传值。
-  标量未匹配且没有 `else` 时走显式陷阱。可选值与元组模式还未接入。
+  标量未匹配且没有 `else` 时走显式陷阱。可选值模式尚未接入。
+- [元组匹配](../../test/rebuild/run/tuple_pattern.jiang)与枚举载荷递归组合。元组本身只检查类型与元素数量，
+  其中的字面量和枚举模式按顺序测试。[局部按值解构](../../test/rebuild/run/tuple_destructure.jiang)
+  只计算一次右值，所有子模式检查完成后引入绑定。语法树区分空元组模式和通配符。
 - [载荷模式](../../test/rebuild/run/payload_alternatives.jiang)沿标签匹配的成功边读取字段，
   子模式失败时转到下一个备选模式。含字面量或嵌套成员筛选的模式不能单独覆盖整个外层成员。
   同一分支的备选模式必须绑定同名、同类型、可变性相同的值，按第一个模式的名字顺序传入块参数。

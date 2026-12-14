@@ -811,30 +811,24 @@ print("y.length = %d", y.length); // 输出：y.length = 3
 #### 多元组
 
 ```c
-// 函数可以通过元组来返回多个值
 (Int, Int) foo(Int a, Int b) {
-  return (a * a, b * 2);
+    return (a * a, b * 2);
 }
 
-// 接收元组返回值
-_ result = foo(10, 200);
-// 与以下方式等价：
-// (Int, Int) result = foo(10, 200);
+Int main() {
+    _ result = foo(10, 200);
+    assert(result[0] == 100 && result[1] == 400);
+    (_ x, _ y!) = result;
+    y += 100;
+    assert(x == 100 && y == 500);
+    return 0;
+}
+```
 
-print("result0 = %d", result[0]); // 输出：result0 = 10;
-print("result1 = %d", result[1]); // 输出：result1 = 200;
+下标从 0 开始，必须是范围内的整数字面量。解构时，`_` 放在名字前表示推导类型，
+单独使用表示忽略该元素。上例中只有 `y` 可以重新赋值。
 
-// 解构元组，用于接收多个返回值
-(_ a, _ b) = foo(10, 200);
-// 与以下方式等价：
-// (Int a, Int b) = foo(10, 200);
-print("x = %d, y = %d", x, y); // 输出：a = 100, b = 200
-
-/// 解构元组的时候，可直接定义变量
-(_ x, _ y!) = foo(10, 200);
-y += 100;
-print("x = %d, y = %d", x, y); // 输出：x = 100, y = 300
-
+```c
 // by-value 解构必须保留类型位置；借用 binding 可省略类型位
 (ref first, Int second) = pair;
 
