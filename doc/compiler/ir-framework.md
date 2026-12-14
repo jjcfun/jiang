@@ -21,10 +21,10 @@ Jiang 和自定义语言各自负责从源码生成 AST，随后通过同一套 
 
 ```mermaid
 flowchart LR
-    J["Jiang AST"] --> Jiang["jiang.*"]
+    J["Jiang AST"] --> Jiang["jiang.lang.*"]
     X["扩展语言 AST"] --> XOps["扩展方言"]
     XOps --> Jiang
-    XOps --> Places["place.* 和 ownership.*"]
+    XOps --> Places["jiang.place.* 和 jiang.ownership.*"]
     Jiang --> Places
     Places --> Check["借用检查与析构处理"] --> Common["公共计算方言"]
     Jiang --> Common
@@ -42,7 +42,7 @@ flowchart LR
 | 层次 | 负责的内容 |
 | --- | --- |
 | IR Framework | IR 存储、SSA 使用关系、方言注册、通用验证、查询依赖、重写、转换与诊断定位 |
-| 基础与公共方言 | `builtin.module` 等基础结构，以及 `func`、`arith`、`scf`、`cf` 等可复用操作 |
+| 基础与公共方言 | `builtin.module` 等基础结构，以及 `core.arith`、`core.cf` 中的可复用操作 |
 | 编译器预置的高层方言 | 声明与调用、泛型引用、存储位置、所有权，以及后续的闭包与异步语义 |
 | Jiang 前端 | 将 Jiang AST 映射为预置方言，提供作用域、名称解析、重载选择与类型约束规则 |
 | 自定义语言 | 自身的语法、方言、分析规则、公开接口和转换，也可以只复用已有方言 |
@@ -101,9 +101,19 @@ Operation  builtin.module
 宿主内的普通源码可以按目录导入。外部代码不能直接导入入口文件或实现文件。
 模块内部可以共享辅助函数，新增辅助函数不会自动扩大公开接口。
 
-预置方言各自声明为 `.module`。`jiang`、`place`、`arith` 和 `cf` 分别声明对 `ir` 的依赖。
-[`ownership` 的包配置](../../src/compiler/dialect/ownership/package.jiang) 同时声明
-`ir = "../../ir"` 和 `place = "../place"`，源码通过 `import ir;` 和 `import place;` 使用它们。
+### 方言命名空间
+
+操作名的最后一段是操作，其余部分是方言的完整名称。例如 `core.arith.addi` 属于
+`core.arith`。类型和属性沿用同一限定名，例如 `!jiang.place.ref<T>` 和 `#jiang.lang.life`。
+`builtin` 用于框架基础构造，`core.*` 用于语言无关的公共方言，`jiang.*` 用于 Jiang 语义。
+命名空间只组织名称和导入路径，身份仍由包和完整方言名共同确定，无需额外的命名空间对象。
+IR 框架不依赖任何预置方言。
+
+每个方言均为独立的 `.module`。`core.arith`、`core.cf`、`jiang.lang`、`jiang.place` 和
+`jiang.ownership` 都依赖 `ir`。`jiang.lang` 还依赖 `core.cf`。
+通过聚合入口可用 `dialect.core.arith` 或 `dialect.jiang.place` 引用相同模块。
+[`jiang.ownership` 的包配置](../../src/compiler/dialect/jiang/ownership/package.jiang) 同时声明
+`ir = "../../../ir"` 和 `place = "../place"`，源码通过 `import ir;` 和 `import place;` 使用它们。
 模块不会继承宿主的依赖别名，也不能用相对路径直接进入同级模块。
 宿主可以独立导入所需方言，也可以从[聚合入口](../../src/compiler/dialect.jiang) 使用同一份定义。
 
@@ -138,9 +148,9 @@ IR 框架提供会话内的方言登记与函数体构造。
 
 | 首批方言 | 在 IR 中保留的语义 | 由谁消费 |
 | --- | --- | --- |
-| `jiang` | 函数、名义类型、Trait 与实现声明，类型和常量参数、生命周期契约、约束、符号引用与调用 | 名称和类型查询、重载选择、可达实例分析 |
-| `place` | 局部或全局存储身份，字段、索引和解引用投影 | 初始化检查、重叠判断、借用检查、布局与内存下降 |
-| `ownership` | 初始化、复制、移动、共享或独占借用、来源传播、重借用、显式析构及放弃所有权 | 借用检查、隐式析构插入、编译期执行与运行期下降 |
+| `jiang.lang` | 函数、名义类型、Trait 与实现声明，类型和常量参数、生命周期契约、约束、符号引用与调用 | 名称和类型查询、重载选择、可达实例分析 |
+| `jiang.place` | 局部或全局存储身份，字段、索引和解引用投影 | 初始化检查、重叠判断、借用检查、布局与内存下降 |
+| `jiang.ownership` | 初始化、复制、移动、共享或独占借用、来源传播、重借用、显式析构及放弃所有权 | 借用检查、隐式析构插入、编译期执行与运行期下降 |
 
 当前预置方言已定义泛型函数声明、直接类型形参、待解析的成员访问、
 带元素类型的存储引用、解引用、字段投影、移动、复制和借用。实例按声明符号识别直接类型形参，
@@ -148,7 +158,7 @@ IR 框架提供会话内的方言登记与函数体构造。
 字段可见性、复制资格、移动后的可用性和析构义务还需由宿主语义分析和借用检查确认。
 
 闭包捕获、挂起与恢复先保留源级语义。等有独立的分析或复用需求时，再拆出
-`closure` 和 `async` 方言。泛型参数首先由 `jiang` 的类型和声明表达。
+`closure` 和 `async` 方言。泛型参数首先由 `jiang.lang` 的类型和声明表达。
 借用检查是分析，单态化是按实例解释和下降的策略，两者都可以跨多个方言工作。
 
 ### 生命周期契约与借用范围
@@ -157,18 +167,18 @@ IR 框架提供会话内的方言登记与函数体构造。
 知道引用可能来自哪个参数，函数体检查还需要证明每条返回路径都满足该约定。
 
 - **接口契约**由语言方言解释。Jiang 的 `@region`、`@life` 和签名默认规则描述参数、字段与
-  返回值的来源关系。宿主按声明准备契约，`jiang` 方言用结构化属性表示查询结果。
+  返回值的来源关系。宿主按声明准备契约，`jiang.lang` 方言用结构化属性表示查询结果。
   其他语言可用自己的语法提供等价事实。
-- **借用来源与权限**由 `place` 和 `ownership` 表达。`ownership.borrow` 接收一个位置，
-  返回 `!ownership.shared<T>` 或 `!ownership.exclusive<T>`。输入可沿投影追溯到根存储。
+- **借用来源与权限**由 `jiang.place` 和 `jiang.ownership` 表达。`jiang.ownership.borrow` 接收一个位置，
+  返回 `!jiang.ownership.shared<T>` 或 `!jiang.ownership.exclusive<T>`。输入可沿投影追溯到根存储。
   重借用还需保留父借用关系，跨调用时依据签名传播。扩展提供的借用结束点也必须经过验证。
 - **有效范围**由[借用检查](borrow-check.md)结合控制流、后续使用和逃逸关系计算。最后一次使用
   之后可恢复对来源位置的访问。分支合流和循环需考虑所有可达路径，不能按文本顺序截断借用。
   IR 的 `Region` 表示操作拥有的结构区域，与引用能在哪些程序点使用是两件事。
 
-调用处的每条来源关系有两个 SSA 输入，依次为来源和目标。`ownership.propagate` 传递一般关系。
-当整个可变引用或切片参数通过返回值产生可变借用时，`ownership.reborrow` 明确指定父子关系。
-每个端点携带输入类型和由源语言解释的路径属性。`ownership` 核对类型与权限标记，语言方言
+调用处的每条来源关系有两个 SSA 输入，依次为来源和目标。`jiang.ownership.propagate` 传递一般关系。
+当整个可变引用或切片参数通过返回值产生可变借用时，`jiang.ownership.reborrow` 明确指定父子关系。
+每个端点携带输入类型和由源语言解释的路径属性。`jiang.ownership` 核对类型与权限标记，语言方言
 核对路径与签名。即使两个参数类型相同，也要检查 SSA 输入身份，避免将借用归给另一个参数。
 
 例如[重借用样例](../../test/compiler/ir/framework/ownership_program.jiang)中的
@@ -179,9 +189,9 @@ IR 框架提供会话内的方言登记与函数体构造。
 
 ### 自定义语言从哪一层接入
 
-- 需要 Jiang 的重载和泛型规则时，生成 `jiang` 的调用操作，提交可见符号、实参及约束。
+- 需要 Jiang 的重载和泛型规则时，生成 `jiang.lang` 的调用操作，提交可见符号、实参及约束。
   宿主查询负责确定候选和实例参数。扩展不能自行标记某次调用已通过检查。
-- 自己已完成类型推导、需要访问 Jiang 存储时，生成 `place` 和 `ownership` 操作，
+- 自己已完成类型推导、需要访问 Jiang 存储时，生成 `jiang.place` 和 `jiang.ownership` 操作，
   进入相同的借用与析构流程。跨边界传入的存储身份和借用来源必须可追踪。
 - 只消费无所有权义务的标量值时，可以直接生成算术方言。是否可以跳过某项分析，
   取决于可验证的输入和效果，不能仅凭操作所属的方言名判断。
@@ -192,11 +202,11 @@ IR 框架提供会话内的方言登记与函数体构造。
 扩展自己的 `record.take_name` 可以展开成下列操作。示例中的最后一行是需要拒绝的使用。
 
 ```mlir
-%name = place.field %user, @User::name
-%age  = place.field %user, @User::age
-%s    = ownership.move %name
-%n    = ownership.copy %age
-%bad  = ownership.move %name
+%name = jiang.place.field %user, @User::name
+%age  = jiang.place.field %user, @User::age
+%s    = jiang.ownership.move %name
+%n    = jiang.ownership.copy %age
+%bad  = jiang.ownership.move %name
 ```
 
 `%name` 本身是 SSA 值。第一次移动后，这个值仍能标识同一位置，但该位置已失去初始化状态。
@@ -220,8 +230,8 @@ IR 框架提供会话内的方言登记与函数体构造。
 同一函数可混合以上方言。只要某项改写改变了访问位置、控制流或所有权效果，就要重新验证
 相关事实。不同实例可以共享已验证的只读泛型体，各自持有替换环境和局部改写结果。
 
-需要改写类型参数化的 `jiang.func` 时，`Instance.materialize` 核对模板的声明和验证结果，
-在独立的 Body 上把根属性改为 `#jiang.instance<声明, 类型实参>`，再次验证后交给转换目标。
+需要改写类型参数化的 `jiang.lang.func` 时，`Instance.materialize` 核对模板的声明和验证结果，
+在独立的 Body 上把根属性改为 `#jiang.lang.instance<声明, 类型实参>`，再次验证后交给转换目标。
 实例根不能再次当作模板。日常的 JIL 实例查询仍以只读视图执行，常量实参沿用宿主的实例键。
 
 框架层的 `Body.clone_with` 接收同时生效的类型和属性替换。直接命中的目标不做二次替换，
@@ -238,7 +248,7 @@ IR 框架提供会话内的方言登记与函数体构造。
 
 | 包 | 对外提供 | 直接使用 |
 | --- | --- | --- |
-| `vector_lang` | `vec.dot2` 的定义、验证规则和到 `arith` 的转换 | 公共 `arith` 方言 |
+| `vector_lang` | `vec.dot2` 的定义、验证规则和到 `core.arith` 的转换 | 公共 `core.arith` 方言 |
 | `geometry_lang` | 几何语法、`geom.length_sq` 及其转换 | `vector_lang` 公开的 `vec` 方言 |
 | `app` | 应用入口 | `geometry_lang` 的语法入口 |
 
@@ -274,9 +284,9 @@ IR 框架提供会话内的方言登记与函数体构造。
 %r = "vec.dot2"(%x, %y, %x, %y) : (i32, i32, i32, i32) -> i32
 
 // 向量包提供的标量实现
-%xx = arith.muli %x, %x : i32
-%yy = arith.muli %y, %y : i32
-%r = arith.addi %xx, %yy : i32
+%xx = core.arith.muli %x, %x : i32
+%yy = core.arith.muli %y, %y : i32
+%r = core.arith.addi %xx, %yy : i32
 ```
 
 几何包复用已经计算好的 `%x` 和 `%y`，不会重复求值源表达式。它只拥有第一条转换规则。
@@ -323,7 +333,9 @@ public const std.jiang.IntegerOperation[1] operations = [
 2. Provider 用 `parser.integer_signature(span, "geometry", "geom", "length_sq", 1)` 查询签名。
    宿主按 Provider 的直接依赖别名查找，返回带有 `arity` 的签名句柄。此时不构图，也不遍历转换边。
    接口版本须精确匹配。每一步的依赖别名都在声明该步的包中解析，空别名表示本包。
-   宿主保留空别名下的 `arith`，提供 `addi`、`subi` 和 `muli`。
+   空依赖下的 `core.arith` 提供 `addi`、`subi` 和 `muli`。`arith` 不会自动解析为内建方言。
+   扩展方言可使用单个标识符或多个以点分隔的标识符，如 `vec` 或 `custom.vector`。
+   操作名仍是单个标识符。包配置不能声明 `core.*`、`jiang.*` 或 `builtin.*` 下的方言。
 3. Provider 调用 `parser.integer_expression(span, .u32, signature, inputs[..], keep_step)`。
    [宿主](../../src/compiler/syntax/dialect.jiang)重新核验签名并按需读取可达规则。输入槽从 0
    开始，每步追加一个结果槽，末步给出最终结果。缺少规则、越界引用、循环和越权调用均报错。
@@ -345,8 +357,8 @@ public const std.jiang.IntegerOperation[1] operations = [
 ### 从成员访问接入语义分析
 
 以 `user.name` 为例，[宿主侧的成员绑定](../../src/compiler/analysis/member.jiang)
-将一个 Semantic Model 成员节点与源级 `jiang.member` 操作关联。操作保留接收者、拼写和源码位置，
-结果类型可以暂为 `!jiang.pending`。不同作用域的同名访问可以共享拼写，选择结果以各自的语义节点为准。
+将一个 Semantic Model 成员节点与源级 `jiang.lang.member` 操作关联。操作保留接收者、拼写和源码位置，
+结果类型可以暂为 `!jiang.lang.pending`。不同作用域的同名访问可以共享拼写，选择结果以各自的语义节点为准。
 绑定仅在当前编译会话和源函数体内使用，替换接收者后需重建绑定。
 
 1. **查询类型**。优先读取 `TypeCheckStore`。缺少事实时，请求检查所属函数体，
@@ -355,15 +367,15 @@ public const std.jiang.IntegerOperation[1] operations = [
 2. **确认存储字段**。只有选中的声明是接收者所属具名类型的字段，才提供投影。
    例如切片的 `length` 类型为 `Int`，却没有对应的存储字段。
 3. **请求投影**。调用方提供目标体内已映射的接收者。核对引用的元素类型后，按已选声明
-   和逻辑类型构造 `place.field`，引用接收者先生成 `place.deref`。投影本身不消费字段。
+   和逻辑类型构造 `jiang.place.field`，引用接收者先生成 `jiang.place.deref`。投影本身不消费字段。
 4. **按用法访问**。按值使用时复用宿主复制资格和该访问点的部分移动许可，生成
-   `ownership.copy` 或 `ownership.move`。直接取引用时生成 `ownership.borrow`，保留访问权限。
+   `jiang.ownership.copy` 或 `jiang.ownership.move`。直接取引用时生成 `jiang.ownership.borrow`，保留访问权限。
 
 [成员访问测试](../../test/compiler/ir/framework/run/member.jiang) 从源程序生成语义模型，
 显式构造源级操作和目标体。编译时，
 [字段下降](../../src/compiler/jil/lower/field_access.jiang)直接复用已检查的字段选择，
 接管局部变量、形参和内建下标结果上的字段链。对 `data.rows[i].value`，同一张 SSA 图
-从基址依次构造 `place.field`、`place.index` 和 `place.field`，最后连接所有权操作。
+从基址依次构造 `jiang.place.field`、`jiang.place.index` 和 `jiang.place.field`，最后连接所有权操作。
 多层字段、解引用和内建下标可以交替出现。入口参数依次表示基址和各个待求值的动态下标。
 验证器沿使用链核对每一步的输入、所选字段和索引槽位，防止交换两个同类型的下标。
 方法的 `self` 在签名和表达式里可以有不同的类型 ID。匹配根存储时按声明身份、泛型实参、
@@ -374,9 +386,9 @@ public const std.jiang.IntegerOperation[1] operations = [
 ### 赋值与覆盖
 
 [赋值下降](../../src/compiler/jil/lower/assignment.jiang)在同一张投影图上处理字段和内建下标写入。
-入口的最后一个参数代表延迟求值的右侧。普通赋值由 `jiang.assigned_value` 生成新值。
-复合赋值先用 `ownership.copy` 读取目标，再由 `jiang.update_value` 结合旧值和右侧计算新值。
-两者最终都用 `place.store` 写回原位置。验证时同时检查位置、旧值、右侧输入和写回值的身份，
+入口的最后一个参数代表延迟求值的右侧。普通赋值由 `jiang.lang.assigned_value` 生成新值。
+复合赋值先用 `jiang.ownership.copy` 读取目标，再由 `jiang.lang.update_value` 结合旧值和右侧计算新值。
+两者最终都用 `jiang.place.store` 写回原位置。验证时同时检查位置、旧值、右侧输入和写回值的身份，
 即使替换后的类型相同也不能绕过计算或写入另一个字段。运算、隐式转换和提前退出仍沿用宿主语义。
 
 对有析构义务的局部值或按值形参的静态字段，右侧成功后才替换旧值。
@@ -386,7 +398,7 @@ public const std.jiang.IntegerOperation[1] operations = [
 ### 内建索引投影
 
 [索引下降](../../src/compiler/jil/lower/index_access.jiang)按容器的逻辑类型确定元素位置。
-数组与元组的固定偏移由 `place.constant_index` 的属性保存。`place.index` 使用第二个 SSA
+数组与元组的固定偏移由 `jiang.place.constant_index` 的属性保存。`jiang.place.index` 使用第二个 SSA
 输入表示动态下标。两种操作均产生元素位置，验证器核对容器和元素类型、动态索引类型或非负偏移。
 容器与元素的对应关系由宿主提供，边界检查沿用语言原有规则。自定义下标继续调用选中的访问器。
 
@@ -403,16 +415,16 @@ public const std.jiang.IntegerOperation[1] operations = [
 泛型实例信息。只读表达式不查询写入方法。简单赋值根据读取签名确定元素类型，只调用写入方法。
 复合赋值先保存基址与索引，读取旧值、计算右侧，再用同一个索引写回。
 
-同步访问器复用普通方法的 `jiang.call`、实例请求和生命周期契约。独占接收者携带原始位置，
-返回的借用沿调用契约追溯到接收者。访问器不会产生内建的 `place.index`。
+同步访问器复用普通方法的 `jiang.lang.call`、实例请求和生命周期契约。独占接收者携带原始位置，
+返回的借用沿调用契约追溯到接收者。访问器不会产生内建的 `jiang.place.index`。
 [下标用例](../../test/lang/control_flow/run/custom_subscript.jiang)检查两种接收者类型与求值顺序，
 [调用测试](../../test/compiler/ir/framework/run/call.jiang)检查重复访问复用同一实例。
 
 ### 从声明契约到调用点
 
-[签名查询](../../src/compiler/analysis.jiang)只推进所需声明。名义类型的 `#jiang.regions`
-按声明顺序列出区域参数、字段绑定和区域之间的约束。函数的 `#jiang.life` 包含从来源到目标的
-路径对，覆盖参数、返回值和高阶参数的内部签名。字段通过有作用域的符号与 `place.field`
+[签名查询](../../src/compiler/analysis.jiang)只推进所需声明。名义类型的 `#jiang.lang.regions`
+按声明顺序列出区域参数、字段绑定和区域之间的约束。函数的 `#jiang.lang.life` 包含从来源到目标的
+路径对，覆盖参数、返回值和高阶参数的内部签名。字段通过有作用域的符号与 `jiang.place.field`
 共享身份，元组索引和解引用按投影顺序保留。空契约与尚未查询的签名可以区分。
 
 例如，`@life(return: right)` 规定结果来自第二个形参。即便调用写作
@@ -420,33 +432,33 @@ public const std.jiang.IntegerOperation[1] operations = [
 契约的逻辑表示如下。
 
 ```text
-#jiang.life<#jiang.flow<#jiang.param<1>, #jiang.result>>
+#jiang.lang.life<#jiang.lang.flow<#jiang.lang.param<1>, #jiang.lang.result>>
 ```
 
-[待解析调用](../../src/compiler/analysis/call.jiang)用 `jiang.call` 保存被调用者、显式泛型实参和
-普通实参，结果类型为 `!jiang.pending`。`#jiang.unresolved` 记录显式泛型实参数量、参数标签
+[待解析调用](../../src/compiler/analysis/call.jiang)用 `jiang.lang.call` 保存被调用者、显式泛型实参和
+普通实参，结果类型为 `!jiang.lang.pending`。`#jiang.lang.unresolved` 记录显式泛型实参数量、参数标签
 和尾随闭包标记。查询首先检查 SSA 输入是否仍与绑定时一致，然后读取宿主的语义事实。缺少事实时
 检查调用所在函数体。查询保留源操作，返回重载目标、实例签名、表达式类型和形参顺序的实参，
 无需生成被调函数的 JIL。这个入口目前由框架测试显式请求，常规编译仍由宿主驱动类型检查。
 
 [同步直接调用](../../src/compiler/jil/lower/source_call.jiang)使用宿主选定的声明和代入泛型实参后的
-签名。实参求值完成后，按形参顺序绑定 SSA 输入。独占引用或切片可以通过 `ownership.share`
+签名。实参求值完成后，按形参顺序绑定 SSA 输入。独占引用或切片可以通过 `jiang.ownership.share`
 收窄为共享视图，保留元素类型、内层契约与切片哨兵。其他隐式转换仍由宿主处理。
-`jiang.call` 验证路径和参数索引，宿主再核对声明、完整契约与输入身份。验证通过后，
+`jiang.lang.call` 验证路径和参数索引，宿主再核对声明、完整契约与输入身份。验证通过后，
 借用检查沿 SSA 输入对应的 JIL 实参传播来源。追溯时穿过 `share`，保留原有存储身份。
 
-函数指针、闭包、动态分派和异步调用使用 `jiang.call_contract` 绑定逻辑签名，无需指定静态目标。
+函数指针、闭包、动态分派和异步调用使用 `jiang.lang.call_contract` 绑定逻辑签名，无需指定静态目标。
 同步闭包的环境占用块参数零，契约的第一个用户参数对应块参数一。异步调用保留独立的逻辑参数表，
 不把续体算作用户参数。JIL 验证器和借用检查先选择逻辑参数表，再按索引读取来源和目标。
 间接调用按逻辑形参复用直接调用的重借用规则。已有的可变引用或切片传给共享形参时，
 后续调用仍能复用原位置，显式移动继续消费来源。见[连续调用测试](../../test/lang/lifetime/run/indirect_shared_reborrow.jiang)。
 方言比较已求值实参与形参的外层权限。即使没有返回生命周期关系，独占引用或切片
-传给共享形参时也会构造并验证 `ownership.share`。如果宿主已经生成了共享视图，就不再
+传给共享形参时也会构造并验证 `jiang.ownership.share`。如果宿主已经生成了共享视图，就不再
 重复收窄。合成的函数指针适配器同类型转发参数，其局部编号属于适配器自身。其他实参转换
 和物理 ABI 的生成仍由宿主负责。见[调用与借用样例](../../test/compiler/ir/framework/ownership_program.jiang)。
 
 查询和 JIL 下降共用[实参选择与签名替换](../../src/compiler/analysis/signature.jiang)。
-对于实参已经具体化、无需动态分派的泛型直接调用，`#jiang.callee` 同时携带声明符号和
+对于实参已经具体化、无需动态分派的泛型直接调用，`#jiang.lang.callee` 同时携带声明符号和
 当前编译会话的实例编号。编号沿用 JIL 的实例表，键包含声明与完整实参，区分嵌套类型、
 常量值和具名常量绑定。登记编号不标记可达性。JIL 调用终结指令保存经过验证的编号，析构调度
 改写后继边时保留它。运行期工作队列沿这个编号请求 `JilInstanceQuery`，编译期求值用同一编号
@@ -499,7 +511,7 @@ public const std.jiang.IntegerOperation[1] operations = [
 - **类型与副作用**。同名类型不自动互通。跨方言的表示变化应显式定义转换及其失败条件。
   缺失副作用信息时保守处理，优化不得擅自删除、复制或重排该操作。
 - **所有权**。涉及 Jiang 引用、移动或析构的自定义操作必须提供可验证的访问语义，
-  或在借用检查前下降到可分析的操作。未能证明有效的访问拒绝通过检查。保留 place 身份、
+  或在借用检查前下降到可分析的操作。未能证明有效的访问拒绝通过检查。保留存储位置身份、
   字段投影和析构义务，直至相应检查完成。低层目标合法性不能替代源语言检查。
 - **诊断**。跨方言替换保留来源链。用户首先看到自己源码中的位置，规则作者可进一步查看
   哪个包的哪次转换引入了不合法操作。
@@ -518,7 +530,7 @@ public const std.jiang.IntegerOperation[1] operations = [
 ### 整数函数
 
 [函数级下降](../../src/compiler/jil/lower/integer_function.jiang) 从当前会话的函数体来源映射
-找到对应 AST，按语法树的语句与表达式顺序构造 `jiang.func`。编译器仍先完成名称解析和类型检查。
+找到对应 AST，按语法树的语句与表达式顺序构造 `jiang.lang.func`。编译器仍先完成名称解析和类型检查。
 语义模型提供每次读取对应的局部变量身份，类型检查结果决定可以使用哪一组算术操作。
 块来源映射随语义节点一起清空，AST 句柄不写入跨轮缓存。接口缓存恢复的函数体没有源码
 区间和 AST，按已检查的语义节点顺序进入相同的 SSA 构造、方言转换和 JIL 发射过程。
@@ -527,25 +539,25 @@ public const std.jiang.IntegerOperation[1] operations = [
 首批接管返回整数的普通同步函数，允许零个参数。所有参数和局部绑定与返回值类型相同。
 函数体支持局部绑定、读取、赋值、整数常量、加减乘、直接调用以及末尾的显式返回或尾表达式。
 例如 `Int f(Int a, Int b) { Int x = a + b; return x * x; }` 只计算一次加法。
-两个参数对应入口块参数，`jiang.bind` 的同一个结果供两次 `jiang.read` 使用。
-转换目标允许保留函数、绑定、读取、直接调用和 `jiang.return` 终结操作，要求算术操作转换为 `arith`。
+两个参数对应入口块参数，`jiang.lang.bind` 的同一个结果供两次 `jiang.lang.read` 使用。
+转换目标允许保留函数、绑定、读取、直接调用和 `jiang.lang.return` 终结操作，要求算术操作转换为 `core.arith`。
 完成验证后，JIL 依次建立局部存储、执行调用、写入返回值和结束作用域。
 
-带初值的可变局部整数通过 `place.local` 建立独立位置。它的 SSA 结果始终指向同一个
-`!place.ref<T>`。每次读取用 `ownership.copy` 产生当前值，每次赋值用 `place.store` 更新该位置。
+带初值的可变局部整数通过 `jiang.place.local` 建立独立位置。它的 SSA 结果始终指向同一个
+`!jiang.place.ref<T>`。每次读取用 `jiang.ownership.copy` 产生当前值，每次赋值用 `jiang.place.store` 更新该位置。
 复合赋值 `+=`、`-=` 和 `*=` 先读取旧值，再求右侧表达式。位置只在声明时开始存活，后续写入
 不重复建立存储。语义绑定区分不同作用域的同名局部变量。`ir_integer_locals` 统计整函数中
 实际建立的可变位置，`ir_integer_stores` 统计后续写入操作，不包含声明时的初始化。
 
-可变形参仍按值传递。`place.parameter` 在函数入口把传入的整数绑定到已有的形参存储，
-后续读写分别使用 `ownership.copy` 和 `place.store`。它不改变调用签名，也不重复发射
+可变形参仍按值传递。`jiang.place.parameter` 在函数入口把传入的整数绑定到已有的形参存储，
+后续读写分别使用 `jiang.ownership.copy` 和 `jiang.place.store`。它不改变调用签名，也不重复发射
 存储初始化。验证器按形参顺序检查位置与入口参数一一对应，拒绝绕过位置直接读取原值。
 `ir_integer_mutable_params` 单独统计这些形参。
 
-已确定的整数字面量和能从宿主读取结果的命名常量生成 `arith.constant`。属性保留 64 位位模式和
+已确定的整数字面量和能从宿主读取结果的命名常量生成 `core.arith.constant`。属性保留 64 位位模式和
 原始符号信息，结果类型记录目标位宽。局部常量初始化沿用宿主的编译期求值结果。
 
-`jiang.call` 通过符号引用类型检查最终选中的声明。可变输入原型按实参列表生成固定签名，
+`jiang.lang.call` 通过符号引用类型检查最终选中的声明。可变输入原型按实参列表生成固定签名，
 验证器检查具体调用的输入数量和类型。当前仅接管参数和结果均为同一整数类型的普通同步直接调用，
 要求按位置提供全部参数，排除接收者、泛型、外部函数和特殊调用。调用具有副作用。
 转换后按语句顺序检查 SSA 依赖，确保调用的结果不会因递归发射而重复求值、丢失或乱序。
@@ -554,36 +566,36 @@ JIL 按顺序将每个实参写入临时存储，沿用现有调用终结指令�
 ### 整数比较与分支
 
 当 `if` 是绑定的初始值、普通赋值的右侧或函数返回值时，允许以同类型的两个整数作六种关系比较。
-`arith.cmpi` 的谓词属性标明比较关系，操作数类型决定符号性，结果是一位无符号整数。
+`core.arith.cmpi` 的谓词属性标明比较关系，操作数类型决定符号性，结果是一位无符号整数。
 两个分支各有一个尾表达式，例如 `Int d(Int a, Int b) { if a < b { b - a } else { a - b } }`。
 
-[`cf.cond_br`](../../src/compiler/dialect/cf/cf.jiang) 消费比较结果，两个后继块分别计算各自的值，
-再通过 `cf.br` 将值传给同一汇合块的参数。通用验证器检查跳转实参和支配关系。
+[`core.cf.cond_br`](../../src/compiler/dialect/core/cf/cf.jiang) 消费比较结果，两个后继块分别计算各自的值，
+再通过 `core.cf.br` 将值传给同一汇合块的参数。通用验证器检查跳转实参和支配关系。
 JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用，两条互斥路径才能直接写入同一目的地。
 条件只计算一次，未选择的分支不会执行调用。汇合后可以继续读取绑定和进行下一次分支。
 
 无值条件语句的两个分支可以更新同一外层位置，也可以分别建立局部绑定、嵌套条件和循环。
 块末尾无分号的无值 `if` 同样保留分支内的写入和提前退出。
-正常结束时，`jiang.end_if` 指向无参数的汇合块。省略 `else` 时，假分支只有这一条边。
-`jiang.return`、`jiang.break` 和 `jiang.continue` 直接离开当前路径，不再参与汇合。
+正常结束时，`jiang.lang.end_if` 指向无参数的汇合块。省略 `else` 时，假分支只有这一条边。
+`jiang.lang.return`、`jiang.lang.break` 和 `jiang.lang.continue` 直接离开当前路径，不再参与汇合。
 验证器沿后继边检查存活路径是否汇合到同一块，并区分语句出口与循环回边。
 发射器分别清理两侧的局部存储，恢复外层的活跃局部变量。带有资源析构义务的局部变量
 由通用词法块定义清理边界，继续接受借用检查。
 
 整函数中的条件语句、值分支和 `while` 允许用 `&&` 连接整数比较。
-每个比较的 `cf.cond_br` 共享失败目标，成功边指向下一个比较或真分支。
+每个比较的 `core.cf.cond_br` 共享失败目标，成功边指向下一个比较或真分支。
 验证器检查右侧各块只求值一棵比较树，拒绝重复经过同一测试块的路径。
 发射器按条件的语法嵌套顺序预留 JIL 块，沿成功边求值，只有前面的比较全部成功才执行右侧调用。
 
 ### 整函数内的整数循环
 
-条件为同类型整数比较或其合取的 `while` 可以直接进入 `jiang.func` 的控制流图。
-入口的 `cf.br` 跳至循环头，在那里重新求值比较及其输入。`cf.cond_br` 的成功边进入循环体，
-失败边继续执行循环后的语句。正常结束沿 `cf.br` 返回循环头，形参和外层变量的位置跨迭代保持不变。
+条件为同类型整数比较或其合取的 `while` 可以直接进入 `jiang.lang.func` 的控制流图。
+入口的 `core.cf.br` 跳至循环头，在那里重新求值比较及其输入。`core.cf.cond_br` 的成功边进入循环体，
+失败边继续执行循环后的语句。正常结束沿 `core.cf.br` 返回循环头，形参和外层变量的位置跨迭代保持不变。
 循环体中的局部绑定在每轮进入时重新初始化。
 
 循环体支持嵌套循环、提前返回以及 `if condition { break; }` 等提前退出。
-`jiang.break` 和 `jiang.continue` 各有一条显式后继边，验证器核对它是否指向最内层循环的
+`jiang.lang.break` 和 `jiang.lang.continue` 各有一条显式后继边，验证器核对它是否指向最内层循环的
 出口或测试块。发射时先清理本轮局部存储，再转移控制。验证器还检查每个测试的求值顺序、
 完整的块覆盖和回边归属。`ir_integer_loops` 统计整函数内的循环，不重复计入 `ir_while_loops`。
 
@@ -592,7 +604,7 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 
 ### 通用词法块
 
-[作用域方言](../../src/compiler/dialect/jiang/scope.jiang) 用 `jiang.scope` 表示一个词法块。
+[作用域方言](../../src/compiler/dialect/jiang/lang/scope.jiang) 用 `jiang.lang.scope` 表示一个词法块。
 它可以出现在含有泛型、引用、资源、闭包或异步效果的函数中。解析阶段把每个块的语义节点
 关联到同一快照的 AST。下降时从 AST 读取语句顺序、操作种类和源码区间，向语义模型取得
 绑定和表达式输入。块结构、操作种类或 SSA 验证不通过时报告 `ir_scope_conversion_failed`。
@@ -606,15 +618,15 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 第一个块参数表示本层尚无
 待执行的清理，后续参数按顺序对应未求值的语句与可选的尾表达式。显式出口之后的源码无需求值。
 
-- `jiang.local` 建立存储，`jiang.initialize` 通过前者的 SSA 结果指定初始化目标。
-  `jiang.reserve` 只建立存储。初始化期间也可能提前退出，已生效的存储须参与清理。
-- `jiang.defer` 消费上一条清理链和延迟执行的输入，返回新链。`jiang.yield_value` 先取得块值，
-  再沿链逆序执行本层清理。`jiang.end_scope` 对应没有尾表达式的正常出口。宿主随后按声明顺序
+- `jiang.lang.local` 建立存储，`jiang.lang.initialize` 通过前者的 SSA 结果指定初始化目标。
+  `jiang.lang.reserve` 只建立存储。初始化期间也可能提前退出，已生效的存储须参与清理。
+- `jiang.lang.defer` 消费上一条清理链和延迟执行的输入，返回新链。`jiang.lang.yield_value` 先取得块值，
+  再沿链逆序执行本层清理。`jiang.lang.end_scope` 对应没有尾表达式的正常出口。宿主随后按声明顺序
   请求取消作用域内的任务，逆序等待并结束存储。析构处理根据初始化和移动状态插入实际析构。
-- `jiang.scope_return`、`jiang.scope_throw`、`jiang.scope_break` 和 `jiang.scope_continue`
+- `jiang.lang.scope_return`、`jiang.lang.scope_throw`、`jiang.lang.scope_break` 和 `jiang.lang.scope_continue`
   终结当前路径。跨块出口由宿主根据函数、编译期求值或循环目标选择清理深度。
   内层表达式也能退出，发射时同步维护活动的局部变量与延迟清理，兄弟分支共享外层状态。
-- `jiang.assign`、`jiang.destructure`、`jiang.guard` 和 `jiang.eval` 保留语句的求值顺序。
+- `jiang.lang.assign`、`jiang.lang.destructure`、`jiang.lang.guard` 和 `jiang.lang.eval` 保留语句的求值顺序。
   [发射器](../../src/compiler/jil/lower/scope.jiang) 复用已有的表达式、条件和投影转换。
   构造器自身的初始化、模式引入的多个绑定、闭包捕获、任务布局和错误传播仍依赖宿主语义及 JIL 控制流。
 
@@ -631,12 +643,12 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 ### 条件与循环片段
 
 整函数转换范围外的 `if`、`guard` 与 `while` 从语义节点建立
-[`jiang.branch` 或 `jiang.while`](../../src/compiler/dialect/jiang/control.jiang)。
-入口块参数代表待求值的条件和可选的循环体。每个 `jiang.test` 在到达时才求值，
-保留调用副作用。其布尔结果供 `cf.cond_br` 使用。`&&` 的成功边建立模式绑定后进入
+[`jiang.lang.branch` 或 `jiang.lang.while`](../../src/compiler/dialect/jiang/lang/control.jiang)。
+入口块参数代表待求值的条件和可选的循环体。每个 `jiang.lang.test` 在到达时才求值，
+保留调用副作用。其布尔结果供 `core.cf.cond_br` 使用。`&&` 的成功边建立模式绑定后进入
 下一测试，任意失败边直接进入失败块。`||` 仍由宿主作为单个条件内部的表达式处理。
 
-循环的成功块用 `jiang.run_body` 消费循环体参数，随后由 `cf.br` 回到测试入口。
+循环的成功块用 `jiang.lang.run_body` 消费循环体参数，随后由 `core.cf.br` 回到测试入口。
 通用验证检查 SSA 和控制流。方言进一步检查每个槽位恰好使用一次、顺序与源程序一致、
 失败边和回边指向正确的块。[JIL 发射器](../../src/compiler/jil/lower/condition.jiang)
 沿验证后的边选择目标。模式解构由宿主处理，循环体按通用词法块转换，跳转目标由最内层循环提供。
@@ -648,16 +660,16 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 ### 迭代协议
 
 宿主根据语义分析选中的协议，求值一次区间边界、连续存储的基址和长度，或调用一次
-`make_iterator`。`jiang.for` 接收循环体和初始化后的迭代状态。五个块分别负责入口、
-测试、访问当前项、推进和退出。三类协议共用 `cf.cond_br` 的成功边与退出边。
+`make_iterator`。`jiang.lang.for` 接收循环体和初始化后的迭代状态。五个块分别负责入口、
+测试、访问当前项、推进和退出。三类协议共用 `core.cf.cond_br` 的成功边与退出边。
 
 | 输入 | 循环头 | 成功边 | 下一轮 |
 | --- | --- | --- | --- |
-| 区间 | `jiang.in_bounds` 比较当前索引与上界 | `jiang.range_item` 使用当前索引 | `jiang.advance` 的结果沿回边传给循环头参数 |
-| 连续存储 | 同样比较索引与长度 | `jiang.index_item` 按索引投影基址 | 同样沿回边传递索引 |
-| 序列 | `jiang.next` 调用一次，`jiang.has_item` 判空 | `jiang.unwrap_item` 使用同一结果 | 直接跳回循环头 |
+| 区间 | `jiang.lang.in_bounds` 比较当前索引与上界 | `jiang.lang.range_item` 使用当前索引 | `jiang.lang.advance` 的结果沿回边传给循环头参数 |
+| 连续存储 | 同样比较索引与长度 | `jiang.lang.index_item` 按索引投影基址 | 同样沿回边传递索引 |
+| 序列 | `jiang.lang.next` 调用一次，`jiang.lang.has_item` 判空 | `jiang.lang.unwrap_item` 使用同一结果 | 直接跳回循环头 |
 
-`jiang.visit` 消费当前项和待执行的循环体。方言验证器检查比较、取项和推进使用同一个归纳变量，
+`jiang.lang.visit` 消费当前项和待执行的循环体。方言验证器检查比较、取项和推进使用同一个归纳变量，
 回边传递新索引，序列的判空和解包共享一次调用。即使 SSA 类型正确，交换起点和上界或传回旧索引也会被拒绝。
 [宿主](../../src/compiler/jil/lower/control_flow.jiang) 读取验证后的入口实参和跳转目标，
 负责具体的元素类型、模式绑定和析构。`continue` 先清理当前项再进入推进块，`break` 直接退出，
@@ -670,12 +682,12 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 
 [二元表达式下降](../../src/compiler/jil/lower/control_flow.jiang) 使用
 [转换规则](../../src/compiler/jil/lower/arithmetic.jiang) 把相邻的同类型整数运算放入同一 SSA 片段，
-将 `jiang.add/sub/mul` 一起转为 [`arith.addi/subi/muli`](../../src/compiler/dialect/arith/arith.jiang)。
+将 `jiang.lang.add/sub/mul` 一起转为 [`core.arith.addi/subi/muli`](../../src/compiler/dialect/core/arith/arith.jiang)。
 例如 `(a - b) * (a + b)` 中乘法直接使用减法和加法的结果。若将乘法改为除法，
 左右两侧各自生成一个独立片段，除法仍由 JIL 直接处理。
 
 比较可以作为片段的根。例如 `a + 1 >= b * 2` 的加法和乘法先生成 SSA 值，再由
-`arith.cmpi` 产生布尔结果。相等比较沿用宿主的类型分派，只有内建整数的标量比较进入此处。
+`core.arith.cmpi` 产生布尔结果。相等比较沿用宿主的类型分派，只有内建整数的标量比较进入此处。
 复杂函数的条件也可以使用这一转换，外围的条件和循环片段按上节所述连接。
 
 块参数依次代表片段外的表达式。每次出现都单独绑定，避免合并两次读取之间可能发生变化的值。
@@ -714,7 +726,7 @@ JIL 发射前还要求汇合参数只供紧随的绑定、写入或返回使用�
 验证的同步直接调用，`ir_subscript_calls` 统计其中的下标访问器，复合赋值包含读写两次调用。
 `ir_generic_calls` 统计其中携带具体实例编号的调用次数，同一实例可出现多次。
 `ir_call_lifetime_flows` 统计这些调用向 JIL 传递的生命周期关系数，`ir_shared_arguments`
-统计其中由独占收窄为共享的实参数。`ir_abi_lifetime_flows` 单独统计经 `jiang.call_contract`
+统计其中由独占收窄为共享的实参数。`ir_abi_lifetime_flows` 单独统计经 `jiang.lang.call_contract`
 传递的关系数，`ir_async_lifetime_flows` 为其中使用异步签名的子集。`ir_abi_shared_arguments`
 单独统计通过调用契约验证的权限收窄次数，包含没有返回生命周期关系的调用。`ir_reborrows` 合计
 两条路径显式记录的重借用关系数。一次调用可以有多条关系。
