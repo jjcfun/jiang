@@ -44,6 +44,12 @@ cases="$cases|import/check/import_star_(direct|leaf|mid|private_mid|public_reexp
 cases="$cases|import/run/alias_star(_conditional(_public)?|_forward_const)?"
 cases="$cases|import/run/alias_star_namespace(_conditional|_legacy|_path|_public)?"
 cases="$cases|import/fail/(alias_star_(namespace_path_private|private)|import_star_private_not_reexported)"
+cases="$cases|nominal/run/enum_comptime_(discriminant|forward|integer_width)"
+cases="$cases|nominal/fail/enum_comptime_(cycle|implicit_cycle|mutual_cycle|duplicate|failure|range|type)"
+cases="$cases|nominal/fail/enum_comptime_(implicit_range|uint64_overflow|unsigned_to_signed)"
+cases="$cases|nominal/fail/enum_(case_value_member|discriminant_out_of_range|duplicate_discriminant)"
+cases="$cases|nominal/fail/enum_(cases_require_comma_before_members|underlying_type_not_integer)"
+cases="$cases|constant/run/global_const_enum_equality|ownership/check/enum_default_copyable"
 cases="$cases|nominal/check/(struct_default_constructor(_field_defaults)?|type_identifier_field)"
 cases="$cases|nominal/fail/struct_default_constructor_(duplicate_field|field_type_mismatch|missing_field)"
 cases="$cases|nominal/fail/struct_default_constructor_(positional_arg|unknown_field)"
@@ -209,6 +215,34 @@ if "$JIANGC" -o "$work/bad-const" test/rebuild/fail/const_assert.jiang 2>"$work/
 grep -qx comptime_assertion_failed "$work/const.err"
 grep -Eq 'const_assert.jiang:5:[0-9]+' "$work/const.err"
 test ! -e "$work/bad-const"
+
+# 枚举转换保留声明和底层整数类型。LLVM 文本使用原生整数布局，不生成额外包装。
+enums=test/rebuild/run/enum_storage.jiang
+for stage in lang core llvm; do
+  "$JIANGC" "--dump-$stage" -o "$work/enum.$stage" "$enums"
+done
+for op in tag discriminant; do
+  grep -Fq "jiang.lang.$op(" "$work/enum.lang"
+  grep -Fq "core.aggregate.$op(" "$work/enum.core"
+  grep -Fq "llvm.$op(" "$work/enum.llvm"
+done
+grep -Fq '!core.aggregate.tag<@Mode, !core.arith.si<32>>' "$work/enum.core"
+grep -Fq '!core.aggregate.tag<@Offset, !core.arith.si<8>>' "$work/enum.core"
+"$JIANGC" --emit-llvm -o "$work/enum.ll" "$enums"
+grep -Fq 'internal global { i32, i8 } { i32 0, i8 255 }' "$work/enum.ll"
+grep -Fq ' = phi i32 ' "$work/enum.ll"
+grep -Fq ' = sext i8 ' "$work/enum.ll"
+
+# 只查询签名或一个函数时，未使用的枚举成员可以有未求值的错误。
+cat > "$work/enum-demand.jiang" <<'EOF'
+enum Code { valid = Int(Code.last) + 1, invalid = Int(Code.invalid), next = 40, last, }
+Int main() { Int(Code.valid) }
+EOF
+"$JIANGC" --dump-signatures -o "$work/enum.sig" "$work/enum-demand.jiang"
+"$JIANGC" --function main --dump-core -o "$work/enum.main" "$work/enum-demand.jiang"
+grep -Fq 'bits(42)' "$work/enum.main"
+if "$JIANGC" --check "$work/enum-demand.jiang" 2>"$work/enum.err"; then exit 1; fi
+grep -qx comptime_dependency_cycle "$work/enum.err"
 
 # 记录类型保留声明身份，构造和字段读取经过每层验证，并在 LLVM 文本里按值传递。
 records=test/rebuild/run/record_values.jiang

@@ -68,6 +68,14 @@ done
   [局部与全局存储](../../test/rebuild/run/record_storage.jiang)支持整值读写。全局记录需要显式初值。
   检查 `Copyable` 字段约束及常量、全局和临时值的字段移出限制。局部部分移动、
   可失败构造器和完整借用检查尚未接入。
+- [无载荷枚举](../../test/rebuild/run/enum_storage.jiang)使用 `!core.aggregate.tag<声明符号, 整数类型>`。
+  `jiang.lang.tag/discriminant` 经 `core.aggregate` 降到 `llvm`。各层验证底层整数的宽度与符号性，
+  发射时只使用该整数。默认底层类型为 `Int32`，支持显式整数类型、成员简写、相等比较和 `is .case`。
+  [模块别名](../../test/rebuild/run/enum_modules.jiang)保留原枚举的身份，判别值在声明模块中求值。
+- 查询成员时从最近的显式值或已缓存值开始，按声明顺序填充连续隐式值。显式表达式复用编译期求值器，
+  `jiang.lang` 按原值的符号和位宽检查[目标范围](../../test/rebuild/run/enum_limits.jiang)及递增溢出。
+  全量检查按声明顺序检查重复值。签名查询和单函数检查不强制求值未依赖的成员。
+  枚举全局变量要求显式初值。载荷、枚举方法、由整数构造可选值和 `switch` 仍待接入。
 - [显式构造器](../../test/rebuild/run/constructor_flow.jiang)复用函数签名和按需构图。调用者分配目标位置，
   `jiang.lang.init` 验证第一个参数是所属记录的位置且结果为单元，构造完成后由 `jiang.ownership.move`
   移出结果。公共方言和 LLVM 分别使用普通调用及指针参数。支持无名和具名构造器，暂不支持堆构造。
@@ -268,7 +276,8 @@ IR 框架不依赖任何预置方言。
 
 每个方言均为独立的 `.module`。`core.arith`、`core.aggregate`、`core.cf`、`jiang.lang`、`jiang.place` 和
 `jiang.ownership` 都依赖 `ir`。`jiang.lang` 通过 `core.cf`、`core.func`、`core.aggregate` 和 `jiang.place`
-验证控制流和构造调用。`jiang.place`、`jiang.ownership` 和 `core.mem` 依赖 `core.aggregate`。
+验证控制流和构造调用。`core.aggregate` 与 `jiang.lang` 均依赖 `core.arith` 提供的整数类型。
+`jiang.place`、`jiang.ownership` 和 `core.mem` 依赖 `core.aggregate`。
 通过聚合入口可用 `dialect.core.arith` 或 `dialect.jiang.place` 引用相同模块。
 [`jiang.ownership` 的包配置](../../src/compiler/dialect/jiang/ownership/package.jiang) 同时声明
 `ir = "../../../ir"` 和 `place = "../place"`，源码通过 `import ir;` 和 `import place;` 使用它们。

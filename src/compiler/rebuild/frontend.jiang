@@ -3,6 +3,8 @@
 #end
 
 alias ownership = import "../dialect/jiang/ownership";
+alias lang = import "../dialect/jiang/lang";
+alias map = import "../support/map.jiang";
 alias records = import "./records.jiang";
 alias aggregate = import "../dialect/core/aggregate";
 alias names = import "./names.jiang";
@@ -49,6 +51,22 @@ struct Declaration: Copyable {
     Int? compiled! = null;
     Bool requires_unsafe;
     Bool preparing! = false;
+}
+
+struct Enumeration: Copyable {
+    Int owner;
+    ir.Symbol symbol;
+    ir.Type t;
+    arith.IntegerType storage;
+    Int start;
+    Int count;
+}
+
+struct Variant: Copyable {
+    Int parent;
+    ast.EnumCaseData syntax;
+    UInt64? bits! = null;
+    Bool evaluating! = false;
 }
 
 struct Global: Copyable {
@@ -104,6 +122,8 @@ public struct Frontend: Movable {
     storage.CompilerStore&! store;
     list.ArrayList<PendingSignature> pending!;
     list.ArrayList<records.Record> records!;
+    list.ArrayList<Enumeration> enums!;
+    list.ArrayList<Variant> variants!;
     list.ArrayList<UInt64> constant_fields!;
     list.ArrayList<Declaration> functions!;
     list.ArrayList<ir.Location> defaults!;
@@ -119,6 +139,8 @@ public struct Frontend: Movable {
         self.selections = list.ArrayList<names.Alias>();
         self.pending = list.ArrayList<PendingSignature>();
         self.records = list.ArrayList<records.Record>();
+        self.enums = list.ArrayList<Enumeration>();
+        self.variants = list.ArrayList<Variant>();
         self.constant_fields = list.ArrayList<UInt64>();
         self.functions = list.ArrayList<Declaration>();
         self.defaults = list.ArrayList<ir.Location>();
@@ -167,6 +189,7 @@ public struct Frontend: Movable {
             }
             if self.scalar_type(p, id) is .some(t) { return t; }
             _ target = self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, id);
+            if target is .enumeration(index) { return self.enums.get(index).t; }
             if target is .record(index) { return self.records.ref_at(index).t; }
             return null;
         }
@@ -225,12 +248,14 @@ public struct Frontend: Movable {
         if (field_type == null) {
             _ target = self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, group.type_ref);
             if target is .hidden { return self.reject(group.type_ref, "private_access", "private field type"); }
-            guard target is .record(child) else { return self.type_error(p, group.type_ref); }
-            field_type = self.layout(p, child);
-            if (field_type == null) { return false; }
-            if (self.records.ref_at(index).copyable && !self.records.ref_at(child).copyable) {
-                return self.reject(group.type_ref, "copyable_field_requires_copyable", "field must be Copyable");
-            }
+            if target is .enumeration(child) { field_type = self.enums.get(child).t; }
+            else if target is .record(child) {
+                field_type = self.layout(p, child);
+                if (field_type == null) { return false; }
+                if (self.records.ref_at(index).copyable && !self.records.ref_at(child).copyable) {
+                    return self.reject(group.type_ref, "copyable_field_requires_copyable", "field must be Copyable");
+                }
+            } else { return self.type_error(p, group.type_ref); }
         }
         guard field_type is .some(t) else { return false; }
         if (t == p.functions.unit_type) { return self.unsupported(group.type_ref); }
@@ -262,6 +287,41 @@ public struct Frontend: Movable {
         return self.unsupported(id);
     }
 
+    Bool declare_enum(Self&! self, convert.Pipeline&! p, ast.NominalData n, Bool exported) {
+        if (n.has_payload_variants) { return self.unsupported(n.name); }
+        ir.Type storage! = p.scalar("Int32")$.some();
+        if n.enum_underlying_type is .some(id) {
+            guard self.scalar_type(p, id) is .some(t) && t != p.flag
+                && arith.IntegerType.decode(p.ctx$.ref(), t) != null else {
+                return self.reject(id, "enum_underlying_type_not_integer", "expected an integer type");
+            }
+            storage = t;
+        }
+        _ index = self.enums.len();
+        _ label = self.spelling(n.name);
+        _ entry = self.symbols.declare(p.ctx$.mut_ref(), self.current, label, .enumeration(index), exported);
+        guard entry is .some(symbol) else { return self.reject(n.name, "duplicate_def", "duplicate type"); }
+        _ tag = aggregate.Tag(symbol = symbol, storage = storage);
+        _ t = tag.type_of(p.ctx$.mut_ref());
+        _ number = arith.IntegerType.decode(p.ctx$.ref(), storage)$.some();
+        self.enums.add(Enumeration(owner = self.current, symbol = symbol, t = t, storage = number,
+            start = self.variants.len(), count = n.members.length));
+        for Int i in 0..n.members.length {
+            _ child = self.unit().child_at(n.members, i);
+            guard self.unit().get(child).data is .member_decl(m) && m.attributes.length == 0
+                && !m.modifiers.static_flag && self.unit().get(m.body).data is .enum_case(c) else {
+                return self.unsupported(child);
+            }
+            _ name = self.spelling(c.name);
+            _ target = names.Target.variant(self.variants.len());
+            if (self.symbols.declare(p.ctx$.mut_ref(), self.current, name, target, true, symbol) == null) {
+                return self.reject(c.name, "duplicate_def", "duplicate enum case");
+            }
+            self.variants.add(Variant(parent = index, syntax = c));
+        }
+        return true;
+    }
+
     Bool declare(Self&! self, convert.Pipeline&! p, ast.AstId id) {
         if self.unit().get(id).data is .doc_attribute(doc) && doc.target == .module { return true; }
         if self.unit().get(id).data is .block(source) && source.is_comptime { return true; }
@@ -272,7 +332,7 @@ public struct Frontend: Movable {
         _ data = self.unit().get(item.body).data;
         if data is .import_decl(_) { return true; }
         if data is .nominal_decl(n) {
-            if (n.nominal_kind != .struct_kind || n.generics != null
+            if (n.generics != null
                 || n.layout_options.packed || n.layout_options.align != 0) { return self.unsupported(id); }
             Bool copyable! = false;
             for Int i in 0..n.traits.length {
@@ -283,6 +343,8 @@ public struct Frontend: Movable {
                 if (string.equal(name, "Copyable")) { copyable = true; }
                 else if (!string.equal(name, "Movable")) { return self.unsupported(trait_id); }
             }
+            if (n.nominal_kind == .enum_kind) { return self.declare_enum(p, n, item.modifiers.public_flag); }
+            if (n.nominal_kind != .struct_kind) { return self.unsupported(id); }
             _ target = names.Target.record(self.records.len());
             _ label = self.spelling(n.name);
             _ entry = self.symbols.declare(p.ctx$.mut_ref(), self.current, label, target, item.modifiers.public_flag);
@@ -347,7 +409,8 @@ public struct Frontend: Movable {
             }
             _ expected = self.value_type(p, g.type_ref);
             if expected is .some(t) && (p.pointer(t) != null
-                || (g.initializer == null && self.record_index(p, t) != null)) { return self.unsupported(g.type_ref); }
+                || (g.initializer == null && (self.record_index(p, t) != null
+                    || aggregate.Tag.decode(p.ctx$.ref(), t) != null))) { return self.unsupported(g.type_ref); }
             if (expected == null && (!g.is_const || !(self.unit().get(g.type_ref).data is .infer_type))) {
                 return self.type_error(p, g.type_ref);
             }
@@ -454,8 +517,11 @@ public struct Frontend: Movable {
 
     names.Target resolve(self, convert.Pipeline& p, FunctionScope& locals, ast.AstId id) {
         // 局部值遮蔽同名的模块，后续成员访问必须由值自身的类型解析。
-        guard self.unit().get(id).data is .name_expr(expr) && self.unit().get(expr.value).data is .path(path)
-            else { return self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, id); }
+        ast.AstId node! = id;
+        if self.unit().get(id).data is .name_expr(expr) { node = expr.value; }
+        guard self.unit().get(node).data is .path(path) else {
+            return self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, id);
+        }
         _ first = self.unit().child_at(path.segments, 0);
         if (self.lookup(locals, first) != null) { return .missing; }
         ast.AstRange rest! = path.segments;
@@ -465,6 +531,13 @@ public struct Frontend: Movable {
             target = .record(index);
         } else { target = self.symbols.prefix(p.ctx$.ref(), self.graph, self.current, rest$.mut_ref()); }
         if (rest.length == 0 || target is .hidden) { return target; }
+        if target is .enumeration(index) {
+            _ parent = self.enums.get(index).symbol;
+            _ member = self.spelling(self.unit().child_at(rest, 0));
+            _ result = self.symbols.member(p.ctx$.ref(), parent, self.current, member);
+            if rest.length > 1 && result is .variant(_) { return .invalid_member; }
+            return result;
+        }
         if target is .record(index) && rest.length == 1 {
             _ parent = self.records.ref_at(index).symbol;
             _ member = self.spelling(self.unit().child_at(rest, 0));
@@ -502,6 +575,79 @@ public struct Frontend: Movable {
         g.value = result;
         self.globals.set(index, g);
         return result;
+    }
+
+    UInt64? explicit_case(Self&! self, convert.Pipeline&! p, ast.AstId id, arith.IntegerType target) {
+        Binding[0] empty = [];
+        ir.Type? hint! = null;
+        if self.unit().get(id).data is .literal(lit) && lit.kind == .int_lit { hint = p.scalar("UInt64"); }
+        guard self.evaluate_value(p, id, hint, empty[..]) is .some(c) else { return null; }
+        guard arith.IntegerType.decode(p.ctx$.ref(), c.t) is .some(source) && source.width > 1 else {
+            self.reject(id, "enum_case_value_not_integer", "expected an integer discriminant");
+            return null;
+        }
+        return lang.discriminant(target, source, c.bits);
+    }
+
+    /// 先定位最近的显式或已求值成员，再向前填充隐式序列。只有跨表达式依赖需要递归。
+    UInt64? case_bits(Self&! self, convert.Pipeline&! p, Enumeration e, Int index) {
+        if self.variants.get(index).bits is .some(value) { return value; }
+        Int start! = index;
+        while (start > e.start && self.variants.get(start).bits == null
+            && self.variants.get(start).syntax.value == null) { start -= 1; }
+        UInt64? bits! = null;
+        for Int i in start..(index + 1) {
+            _ v = self.variants.get(i);
+            if (v.bits != null) { bits = v.bits; continue; }
+            if (v.evaluating) {
+                self.reject(v.syntax.name, "comptime_dependency_cycle", "cyclic enum discriminant");
+                return null;
+            }
+            if v.syntax.value is .some(expr) {
+                self.variants.mut_ref_at(i).evaluating = true;
+                bits = self.explicit_case(p, expr, e.storage);
+                self.variants.mut_ref_at(i).evaluating = false;
+            } else if (i == e.start) { bits = UInt64(0); }
+            else { bits = lang.next_discriminant(e.storage, bits$.some()); }
+            if (bits == null) {
+                if (self.store.diagnostics.empty()) {
+                    _ at = if v.syntax.value is .some(expr) { expr } else { v.syntax.name };
+                    self.reject(at, "enum_case_value_out_of_range", "enum discriminant is out of range");
+                }
+                return null;
+            }
+            self.variants.mut_ref_at(i).bits = bits;
+        }
+        return bits;
+    }
+
+    ir.Value? variant_value(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, Int index, ir.Location loc
+    ) {
+        _ e = self.enums.get(self.variants.get(index).parent);
+        _ previous = self.current;
+        self.current = e.owner;
+        _ result = self.case_bits(p, e, index);
+        self.current = previous;
+        guard result is .some(bits) else { return null; }
+        return p.constant(body, block, e.t, bits, loc);
+    }
+
+    Bool validate_enums(Self&! self, convert.Pipeline&! p) {
+        for Int i in 0..self.enums.len() {
+            _ e = self.enums.get(i);
+            self.current = e.owner;
+            map.WyHashMap<UInt64, Bool> used! = map.WyHashMap<UInt64, Bool>();
+            for Int n in e.start..(e.start + e.count) {
+                guard self.case_bits(p, e, n) is .some(bits) else { return false; }
+                if (used.has(bits)) {
+                    _ name = self.variants.get(n).syntax.name;
+                    return self.reject(name, "duplicate_enum_case_value", "duplicate enum discriminant");
+                }
+                used.set(bits, true);
+            }
+        }
+        return true;
     }
 
     Bool runtime_capture(Self&! self, FunctionScope& locals, ast.AstId id) {
@@ -940,7 +1086,9 @@ public struct Frontend: Movable {
             if self.receiver(p, locals, id, rest$.mut_ref()) is .some(binding) {
                 return self.path_type(p, body, binding, rest, false);
             }
-            if self.resolve(p, locals, id) is .global(index) {
+            _ target = self.resolve(p, locals, id);
+            if target is .variant(index) { return self.enums.get(self.variants.get(index).parent).t; }
+            if target is .global(index) {
                 _ g = self.globals.get(index);
                 if g.value is .some(c) { return c.t; }
                 return g.expected;
@@ -985,6 +1133,7 @@ public struct Frontend: Movable {
             if (unary.op == .not) { return p.flag; }
             return self.known_type(p, body, locals, unary.value);
         }
+        if data is .is_pattern(_) { return p.flag; }
         if data is .literal(literal) && literal.kind == .bool_lit { return p.flag; }
         if data is .block(source) && source.statements.length == 0 && source.tail_expr is .some(tail) {
             return self.known_type(p, body, locals, tail);
@@ -1239,6 +1388,12 @@ public struct Frontend: Movable {
         ast.AstId id, ir.Value value, ir.Type target
     ) {
         _ t = body.type_of(value);
+        if aggregate.Tag.decode(p.ctx$.ref(), t) != null
+            && arith.IntegerType.decode(p.ctx$.ref(), target) is .some(number) && number.width > 1 {
+            _ loc = self.location(id);
+            _ raw = p.discriminant(body, block$.get(), value, loc);
+            return p.cast(body, block$.get(), raw, target, loc);
+        }
         if (!p.numeric(t) || !p.numeric(target)) {
             self.reject(id, "numeric_operand_required", "numeric conversion expects a number");
             return null;
@@ -1280,6 +1435,9 @@ public struct Frontend: Movable {
         }
         _ loc = self.location(id);
         if comparison is .some(test) {
+            if ((test == .eq || test == .ne) && aggregate.Tag.decode(p.ctx$.ref(), t) != null) {
+                return p.compare_tags(body, block$.get(), test, left, right, loc);
+            }
             if ((t != flag && !p.numeric(t)) || (t == flag && test != .eq && test != .ne)) {
                 self.reject(id, "numeric_operand_required", "expected numeric operands");
                 return null;
@@ -1418,6 +1576,47 @@ public struct Frontend: Movable {
         return p.unit(body, block$.get(), loc);
     }
 
+    Int? inferred_case(Self&! self, convert.Pipeline& p, ir.Type? hint, ast.AstId name) {
+        if hint is .some(t) && aggregate.Tag.decode(p.ctx$.ref(), t) is .some(tag)
+            && self.symbols.member(p.ctx$.ref(), tag.symbol, self.current, self.spelling(name)) is .variant(index) {
+            return index;
+        }
+        self.reject(name, "unresolved_member_for_type", "unknown enum case");
+        return null;
+    }
+
+    ir.Value? case_test(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block,
+        FunctionScope&! locals, ast.IsPatternData test
+    ) {
+        _ id = test.pattern;
+        guard self.unit().get(id).data is .pattern(pattern) && pattern.name is .some(name)
+            && pattern.type_ref == null && !pattern.optional_pattern else { self.unsupported(id); return null; }
+        guard self.expression(p, body, block, locals, test.value, null) is .some(value) else { return null; }
+        _ t = body.type_of(value);
+        guard aggregate.Tag.decode(p.ctx$.ref(), t) != null else { self.unsupported(id); return null; }
+        Int index;
+        if (pattern.dot_prefix) {
+            guard self.inferred_case(p, t, name) is .some(n) else { return null; }
+            index = n;
+        } else {
+            _ target = self.resolve(p, locals, name);
+            if target is .hidden { self.reject(name, "private_access", "declaration is private"); return null; }
+            guard target is .variant(n) && self.enums.get(self.variants.get(n).parent).t == t else {
+                self.reject(name, "pattern_binding_type_mismatch", "expected a case of this enum");
+                return null;
+            }
+            index = n;
+        }
+        if (pattern.payload.length != 0) {
+            self.reject(id, "variant_payload_count_mismatch", "case has no payload");
+            return null;
+        }
+        _ loc = self.location(id);
+        guard self.variant_value(p, body, block$.get(), index, loc) is .some(rhs) else { return null; }
+        return p.compare_tags(body, block$.get(), .eq, value, rhs, loc);
+    }
+
     ir.Value? expression(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block,
         FunctionScope&! locals, ast.AstId id, ir.Type? hint, Bool projecting = false
@@ -1429,8 +1628,13 @@ public struct Frontend: Movable {
             return p.module_value(body, block$.get(), id.index, loc);
         }
         if data is .literal(literal) { return self.literal(p, body, block$.get(), id, literal, hint, false); }
+        if data is .is_pattern(test) { return self.case_test(p, body, block, locals, test); }
         if data is .unary(unary) { return self.unary_value(p, body, block, locals, id, unary, hint); }
         if data is .field_expr(field) && !field.optional_chain {
+            if self.unit().get(field.base).data is .unit_type {
+                guard self.inferred_case(p, hint, field.name) is .some(index) else { return null; }
+                return self.variant_value(p, body, block$.get(), index, loc);
+            }
             guard self.expression(p, body, block, locals, field.base, null, true) is .some(base) else { return null; }
             Bool writable! = false;
             _ field_value = self.project(p, body, block$.get(), base, field.name, !projecting, writable$.mut_ref());
@@ -1451,6 +1655,11 @@ public struct Frontend: Movable {
                 return self.read(p, body, block$.get(), result, loc);
             }
             _ target = self.resolve(p, locals, id);
+            if target is .variant(index) { return self.variant_value(p, body, block$.get(), index, loc); }
+            if target is .invalid_member {
+                self.reject(id, "unresolved_member_for_type", "enum case has no such member");
+                return null;
+            }
             if target is .module_ref(_) && locals.selecting {
                 return p.module_value(body, block$.get(), id.index, loc);
             }
@@ -1524,6 +1733,7 @@ public struct Frontend: Movable {
         }
         _ name = self.spelling(call.callee);
         _ target = self.resolve(p, locals, call.callee);
+        if target is .enumeration(_) { self.unsupported(id); return null; }
         if target is .record(index) { return self.construct(p, body, block, locals, id, index, call.args); }
         if target is .hidden { self.reject(call.callee, "private_access", "declaration is private"); return null; }
         if target is .missing {
@@ -2473,6 +2683,7 @@ public struct Frontend: Movable {
             return self.lower(p$.mut_ref(), f, output, text);
         }
         if (output != .signatures) {
+            if (!self.validate_enums(p$.mut_ref())) { return false; }
             if (!self.initializers(p$.mut_ref())) { return false; }
             for Int i in 0..self.globals.len() {
                 _ g = self.globals.get(i);
