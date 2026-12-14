@@ -17,7 +17,7 @@ cases="$cases|ownership/fail/local_infer_drops_rhs_mutability"
 cases="$cases|control_flow/fail/guard_else_must_exit"
 cases="$cases|control_flow/fail/(for_in_range_bound_type_mismatch|compound_assignment_requires_numeric)"
 cases="$cases|control_flow/fail/(unary_negate_requires_numeric|bitwise_not_requires_integer)"
-cases="$cases|runtime/run/unsigned_integer_widening"
+cases="$cases|runtime/run/(unsigned_integer_widening|float16_builtin)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)[.]jiang$" bash script/test.sh
 
 work="$(mktemp -d "$BUILD_DIR/stages.XXXXXXXX")"
@@ -58,6 +58,19 @@ grep -Fq 'core.arith.intcast(' "$work/integer.core"
 for op in sdiv srem udiv urem ashr lshr shl and or xor trunc; do
   grep -Fq " = $op " "$work/integer.ll"
 done
+
+"$JIANGC" --dump-core -o "$work/float.core" test/rebuild/run/float_casts.jiang
+"$JIANGC" --emit-llvm -o "$work/float.ll" test/rebuild/run/float_casts.jiang
+grep -Fq 'core.arith.fconstant(' "$work/float.core"
+grep -Fq 'core.arith.fpcast(' "$work/float.core"
+grep -Fq 'core.arith.fcmp(' "$work/float.core"
+for op in fpext fptrunc fptosi fptoui sitofp uitofp fneg fcmp; do
+  grep -Fq " = $op " "$work/float.ll"
+done
+"$JIANGC" --emit-llvm -o "$work/floating.ll" test/rebuild/run/floating.jiang
+grep -Fq ' = phi float ' "$work/floating.ll"
+grep -Fq ' = fadd half ' "$work/floating.ll"
+grep -Fq ' = fdiv double ' "$work/floating.ll"
 
 src=test/rebuild/run/calls.jiang
 for stage in ast lang core llvm; do
