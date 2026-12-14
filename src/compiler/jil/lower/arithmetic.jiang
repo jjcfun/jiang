@@ -20,6 +20,7 @@ alias places = import "../../dialect/jiang/place";
 alias ownership = import "../../dialect/jiang/ownership";
 alias arith = import "../../dialect/core/arith";
 alias cf = import "../../dialect/core/cf";
+alias types = import "../../sema/type.jiang";
 alias sem = import "../../sema/model.jiang";
 alias jil = import "../model.jiang";
 alias list = import "../../support/list.jiang";
@@ -31,13 +32,26 @@ ir.RewritePattern binary_rule(ir.OperationName source, ir.OperationName target) 
     return rule;
 }
 
+/// 同一函数内可混用不同的标量类型。每个宿主类型在当前 IR 上下文只登记一组具体签名。
+public struct Scalar: Copyable {
+    public qid.TypeId host;
+    public ir.Type value;
+    public ir.OperationName bind;
+    public ir.OperationName read;
+    public ir.OperationName copy;
+    public places.LocalOps slots;
+    lang.IntegerOps source;
+    arith.IntegerOps lowered;
+}
+
 /// 同一轮 lowering 中相同整数类型共享操作签名和规则，表达式各自持有局部 SSA 值。
 public struct IntegerLowering: Movable {
     Int bits;
     Bool signed;
     ir.Context ctx!;
     ir.ConversionTarget target!;
-    ir.Type element;
+    public ir.Type element;
+    list.ArrayList<Scalar> scalars!;
     ir.OperationName root;
     ir.Dialect jiang;
     list.ArrayList<qid.DefId> definitions!;
@@ -60,6 +74,7 @@ public struct IntegerLowering: Movable {
         self.root = ctx.define(builtin, "expression", .effectful, empty[..], empty[..], 1, 0, .graph)$.some();
         self.element = arith.integer(ctx$.mut_ref(), numbers, bits, signed);
         self.jiang = jiang;
+        self.scalars = list.ArrayList<Scalar>();
         self.definitions = list.ArrayList<qid.DefId>();
         self.function_ops = lang.FunctionOps.define(ctx$.mut_ref(), jiang, self.element);
         ir.Dialect storage = places.dialect(ctx$.mut_ref());
@@ -92,9 +107,68 @@ public struct IntegerLowering: Movable {
         self.ctx = ctx;
     }
 
+    public ir.Type flag_type(self) { return self.ctx.output(self.ctx.signature(self.lowered.cmpi), 0); }
+
+    /// Bool 复用比较结果的 ui1 类型。宿主类型映射仅用于整函数，片段仍由调用方提供类型。
+    public Scalar scalar(Self&! self, types.TypeStore& store, qid.TypeId id, Int word_bits) {
+        for item in self.scalars.slice() {
+            if (item.host == id) { return item; }
+        }
+        ir.Dialect numbers = self.ctx.signature(self.lowered.constant).dialect;
+        ir.Type t! = self.flag_type();
+        if store.get(id).data is .int_type(n) {
+            Int width = if n.bits == 0 { word_bits } else { n.bits };
+            t = arith.integer(self.ctx$.mut_ref(), numbers, width, n.signed, n.bits == 0);
+        } else { assert(id == store.bool_type()); }
+        ir.Type[1] value = [t];
+        ir.Dialect storage = self.ctx.signature(self.slots.local).dialect;
+        ir.Dialect access = self.ctx.signature(self.copy).dialect;
+        _ slots = places.LocalOps.define(self.ctx$.mut_ref(), storage, t);
+        _ copy = ownership.Access.define(self.ctx$.mut_ref(), access, storage, t).copy_op;
+        _ bind = self.ctx.specialize(self.function_ops.bind, value[..], value[..]);
+        _ read = self.ctx.specialize(self.function_ops.read, value[..], value[..]);
+        self.target.allow_operation(bind);
+        self.target.allow_operation(read);
+        self.target.allow_operation(copy);
+        self.target.allow_operation(slots.local);
+        self.target.allow_operation(slots.parameter);
+        self.target.allow_operation(slots.store);
+        _ lowered = arith.IntegerOps.define(self.ctx$.mut_ref(), numbers, t);
+        ir.Type[2] inputs = [t, t];
+        _ source = lang.IntegerOps(
+            add = self.ctx.specialize(self.source.add, inputs[..], value[..]),
+            sub = self.ctx.specialize(self.source.sub, inputs[..], value[..]),
+            mul = self.ctx.specialize(self.source.mul, inputs[..], value[..]));
+        if (t != self.element && id != store.bool_type()) {
+            self.target.add(binary_rule(source.add, lowered.addi));
+            self.target.add(binary_rule(source.sub, lowered.subi));
+            self.target.add(binary_rule(source.mul, lowered.muli));
+        }
+        _ item = Scalar(host = id, value = t, bind = bind, read = read, copy = copy,
+            slots = slots, source = source, lowered = lowered);
+        self.scalars.add(item);
+        return item;
+    }
+
+    Scalar scalar_for(self, ir.Type t) {
+        for item in self.scalars.slice() {
+            if (item.value == t) { return item; }
+        }
+        assert(false);
+        return self.scalars.get(0);
+    }
+
+    public qid.TypeId host_type(self, ir.Body& body, ir.Value value) {
+        return self.scalar_for(body.type_of(value)).host;
+    }
+
+    public ir.OperationName prototype(self, ir.OperationName name) { return self.ctx.prototype(name); }
+
     public IntegerExpression expression(Self&! self, Int inputs, ir.Location loc) {
         ir.Body body = ir.Body.create(self.ctx$.mut_ref(), self.root, loc);
-        return self.with_inputs(body, inputs, self.function_ops.ret);
+        list.ArrayList<ir.Type> params! = list.ArrayList<ir.Type>(inputs);
+        for Int i in 0..inputs { params.add(self.element); }
+        return self.with_inputs(body, params.slice(), self.function_ops.ret);
     }
 
     /// 符号指向已选中的声明，重载间不会因源码拼写相同而共享调用目标。
@@ -107,27 +181,22 @@ public struct IntegerLowering: Movable {
     }
 
     public IntegerExpression function_body(
-        Self&! self, qid.DefId definition, UInt8[]& name, Int inputs, ir.Location loc, Bool predicate = false
+        Self&! self, qid.DefId definition, UInt8[]& name, ir.Type[]& inputs, ir.Type result, ir.Location loc
     ) {
         ir.Symbol symbol = self.function_symbol(definition, name);
         ir.Symbol[0] params = [];
         ir.Attribute[1] attrs = [lang.declaration(self.ctx$.mut_ref(), self.jiang, symbol, params[..])];
         ir.Body body = ir.Body.create(self.ctx$.mut_ref(), self.function_ops.func, loc, attrs[..]);
-        ir.OperationName ret! = self.function_ops.ret;
-        if (predicate) {
-            ir.Type[1] flag = [self.ctx.output(self.ctx.signature(self.lowered.cmpi), 0)];
-            ir.Type[0] empty = [];
-            ret = self.ctx.specialize(ret, flag[..], empty[..]);
-            self.target.allow_operation(ret);
-        }
+        ir.Type[1] output = [result];
+        ir.Type[0] empty = [];
+        ir.OperationName ret = self.ctx.specialize(self.function_ops.ret, output[..], empty[..]);
+        self.target.allow_operation(ret);
         return self.with_inputs(body, inputs, ret);
     }
 
-    IntegerExpression with_inputs(self, ir.Body body!, Int inputs, ir.OperationName ret) {
+    IntegerExpression with_inputs(self, ir.Body body!, ir.Type[]& inputs, ir.OperationName ret) {
         ir.Region region = body.region(body.root(), 0);
-        list.ArrayList<ir.Type> types! = list.ArrayList<ir.Type>(inputs);
-        for Int i in 0..inputs { types.add(self.element); }
-        ir.Block block = body.add_block(region, types.slice());
+        ir.Block block = body.add_block(region, inputs);
         return IntegerExpression(body = body, block = block, lowered = self.lowered, ret = ret,
             read = self.function_ops.read, copy = self.copy,
             bindings = list.ArrayList<ir.Value>(), leaves = list.ArrayList<sem.NodeId>());
@@ -142,7 +211,8 @@ public struct IntegerLowering: Movable {
 
     public Void append_store(self, IntegerExpression&! expr, ir.Value slot, ir.Value input, ir.Location loc) {
         ir.Value[2] operands = [slot, input];
-        expr.body.append(self.ctx$.ref(), expr.block, self.slots.store, operands[..], loc);
+        _ store = self.scalar_for(expr.body.type_of(input)).slots.store;
+        expr.body.append(self.ctx$.ref(), expr.block, store, operands[..], loc);
     }
 
     ir.Operation append_compare(
@@ -152,8 +222,9 @@ public struct IntegerLowering: Movable {
         ir.Dialect numbers = self.ctx.signature(self.lowered.cmpi).dialect;
         ir.Attribute[1] attrs = [arith.predicate(self.ctx$.mut_ref(), numbers, predicate)];
         ir.Value[2] operands = [left, right];
-        return expr.body.append(
-            self.ctx$.ref(), expr.block, self.lowered.cmpi, operands[..], condition, attrs[..]);
+        ir.Type t = expr.body.type_of(left);
+        _ cmp = if t == self.element { self.lowered.cmpi } else { self.scalar_for(t).lowered.cmpi };
+        return expr.body.append(self.ctx$.ref(), expr.block, cmp, operands[..], condition, attrs[..]);
     }
 
     public ir.Value? compare(
@@ -172,11 +243,14 @@ public struct IntegerLowering: Movable {
         expr.body.append(self.ctx$.ref(), expr.block, self.branches.cond_br, flag[..], loc, arms[..]);
     }
 
-    public ir.Block add_join(self, IntegerExpression&! expr, Bool has_value = true) {
+    public ir.Block add_join(self, IntegerExpression&! expr, ir.Type? value = null) {
         ir.Region region = expr.body.parent_region(expr.block);
-        ir.Type[1] result = [self.element];
-        if (!has_value) { return expr.body.add_block(region, result[..0]); }
-        return expr.body.add_block(region, result[..]);
+        if value is .some(t) {
+            ir.Type[1] result = [t];
+            return expr.body.add_block(region, result[..]);
+        }
+        ir.Type[0] empty = [];
+        return expr.body.add_block(region, empty[..]);
     }
 
     public Void jump(
@@ -201,7 +275,7 @@ public struct IntegerLowering: Movable {
         expr.body.append(self.ctx$.ref(), expr.block, self.branches.br, args[..], loc, target[..]);
     }
 
-    public Bool is_compare(self, ir.OperationName name) { return name == self.lowered.cmpi; }
+    public Bool is_compare(self, ir.OperationName name) { return self.ctx.prototype(name) == self.lowered.cmpi; }
 
     jil.BinaryOp comparison(self, ir.Attribute attr) {
         return switch arith.decode_predicate(self.ctx$.ref(), attr)$.some() {
@@ -242,25 +316,23 @@ public struct IntegerLowering: Movable {
             ir.Value arg = body.argument(entry, i);
             if (expr.bindings.get(i) == arg) { continue; }
             guard cursor is .some(op) else { return false; }
-            if (body.name(op) != self.slots.parameter || body.input(op, 0) != arg
+            if (self.ctx.prototype(body.name(op)) != self.slots.parameter || body.input(op, 0) != arg
                 || body.result(op) != expr.bindings.get(i)) { return false; }
             guard body.first_use(arg) is .some(use) else { return false; }
             if (body.use_at(use).next != null) { return false; }
             cursor = body.next(op);
         }
         guard cursor is .some(first) else { return false; }
-        return body.name(first) != self.slots.parameter;
+        return self.ctx.prototype(body.name(first)) != self.slots.parameter;
     }
 
-    /// 循环头和短路右侧只能求值一棵比较树，不能改变外层局部绑定。
+    /// 循环头和短路右侧只能求值一棵布尔表达式树，不能改变外层局部绑定。
     ir.Operation? valid_test(self, ir.Body& body, ir.Block block, list.ArrayList<Bool>&! seen) {
         if (seen.get(block.index) || body.argument_count(block) != 0) { return null; }
         ir.Operation split = body.last(block)$.some();
         if (body.name(split) != self.branches.cond_br || body.input_count(split) != 1) { return null; }
         ir.Value flag = body.input(split, 0);
-        guard body.definition(flag) is .result(test, _) else { return null; }
-        if (body.name(test) != self.lowered.cmpi
-            || self.visit_tree(body, flag, body.first(block)$.some()) != split) { return null; }
+        if (self.visit_tree(body, flag, body.first(block)$.some()) != split) { return null; }
         seen.set(block.index, true);
         return split;
     }
@@ -366,14 +438,19 @@ public struct IntegerLowering: Movable {
         return self.visit_tree(body, body.input(jump, 0), body.first(block)$.some()) == jump;
     }
 
+    Bool is_slot(self, ir.OperationName name) {
+        _ proto = self.ctx.prototype(name);
+        return proto == self.slots.local || proto == self.slots.parameter;
+    }
+
     /// 写入的第一个输入是先前建立的位置，不参与右侧表达式的求值。
     Int? consumer_input(self, ir.Body& body, ir.Operation op) {
-        ir.OperationName name = body.name(op);
-        if (name == self.function_ops.bind || self.ctx.prototype(name) == self.function_ops.ret
+        ir.OperationName name = self.ctx.prototype(body.name(op));
+        if (name == self.function_ops.bind || name == self.function_ops.ret
             || name == self.slots.local) { return 0; }
         if (name != self.slots.store) { return null; }
         guard body.definition(body.input(op, 0)) is .result(slot, _) else { return null; }
-        if (body.name(slot) != self.slots.local && body.name(slot) != self.slots.parameter) { return null; }
+        if (!self.is_slot(body.name(slot))) { return null; }
         return 1;
     }
 
@@ -382,7 +459,7 @@ public struct IntegerLowering: Movable {
         ir.Operation? start! = body.first(block);
         if (body.entry(body.parent_region(block)) == block) {
             while start is .some(op) {
-                if (body.name(op) != self.slots.parameter) { break; }
+                if (self.ctx.prototype(body.name(op)) != self.slots.parameter) { break; }
                 start = body.next(op);
             }
         }
@@ -406,10 +483,6 @@ public struct IntegerLowering: Movable {
                 n = position;
             }
             ir.Value input = body.input(op, n);
-            if (name == self.branches.cond_br) {
-                guard body.definition(input) is .result(cmp, _) else { return false; }
-                if (body.name(cmp) != self.lowered.cmpi) { return false; }
-            }
             if (self.visit_tree(body, input, start$.some()) != op) { return false; }
             start = cursor;
         }
@@ -420,13 +493,13 @@ public struct IntegerLowering: Movable {
         guard body.definition(value) is .result(op, _) else { return null; }
         if (body.parent_block(op) != body.parent_block(start)) { return null; }
         ir.Operation next! = start;
-        if (body.name(op) == self.copy) {
+        if (self.ctx.prototype(body.name(op)) == self.copy) {
             guard body.definition(body.input(op, 0)) is .result(slot, _) else { return null; }
-            if (body.name(slot) != self.slots.local && body.name(slot) != self.slots.parameter) { return null; }
-        } else if (body.name(op) == self.function_ops.read) {
+            if (!self.is_slot(body.name(slot))) { return null; }
+        } else if (self.ctx.prototype(body.name(op)) == self.function_ops.read) {
             switch body.definition(body.input(op, 0)) {
                 .result(binding, _) => {
-                    if (body.name(binding) != self.function_ops.bind) { return null; }
+                    if (self.ctx.prototype(body.name(binding)) != self.function_ops.bind) { return null; }
                 },
                 .argument(block, _) => {
                     if (body.entry(body.parent_region(block)) != block) { return null; }
@@ -443,25 +516,26 @@ public struct IntegerLowering: Movable {
     }
 
     public ir.Value append_constant(
-        Self&! self, IntegerExpression&! expr, jil.IntConst literal, ir.Location loc
+        Self&! self, IntegerExpression&! expr, Scalar scalar, jil.IntConst literal, ir.Location loc
     ) {
         arith.IntegerConstant value = arith.IntegerConstant(bits = literal.bits, signed = literal.signed_value);
         ir.Dialect dialect = self.ctx.signature(self.lowered.constant).dialect;
         ir.Attribute[1] attrs = [value.attribute(self.ctx$.mut_ref(), dialect)];
         ir.Value[0] empty = [];
         ir.Operation op = expr.body.append(
-            self.ctx$.ref(), expr.block, self.lowered.constant, empty[..], loc, attrs[..]);
+            self.ctx$.ref(), expr.block, scalar.lowered.constant, empty[..], loc, attrs[..]);
         return expr.body.result(op);
     }
 
     public ir.Value append_call(
-        Self&! self, IntegerExpression&! expr, qid.DefId target, UInt8[]& name, ir.Value[]& args, ir.Location loc
+        Self&! self, IntegerExpression&! expr, qid.DefId target, UInt8[]& name,
+        ir.Value[]& args, ir.Type output, ir.Location loc
     ) {
         ir.Symbol symbol = self.function_symbol(target, name);
         ir.Attribute[1] attrs = [lang.callee(self.ctx$.mut_ref(), self.jiang, symbol)];
         list.ArrayList<ir.Type> inputs! = list.ArrayList<ir.Type>(args.length);
-        for arg in args { inputs.add(self.element); }
-        ir.Type[1] result = [self.element];
+        for arg in args { inputs.add(expr.body.type_of(arg)); }
+        ir.Type[1] result = [output];
         ir.OperationName call = self.ctx.specialize(self.function_ops.call, inputs.slice(), result[..]);
         self.target.allow_operation(call);
         ir.Operation op = expr.body.append(self.ctx$.ref(), expr.block, call, args, loc, attrs[..]);
@@ -485,10 +559,13 @@ public struct IntegerLowering: Movable {
     public ir.Value? append(
         self, IntegerExpression&! expr, sem.BinaryOp op, ir.Value lhs, ir.Value rhs, ir.Location loc
     ) {
+        ir.Type t = expr.body.type_of(lhs);
+        if (t != expr.body.type_of(rhs)) { return null; }
+        _ ops = if t == self.element { self.source } else { self.scalar_for(t).source };
         ir.OperationName name = switch op {
-            .add => self.source.add,
-            .sub => self.source.sub,
-            .mul => self.source.mul,
+            .add => ops.add,
+            .sub => ops.sub,
+            .mul => ops.mul,
             else => { return null; },
         };
         ir.Value[2] inputs = [lhs, rhs];
@@ -543,9 +620,10 @@ public struct IntegerExpression: Movable {
     }
 
     /// 同一次绑定的多次读取共享 SSA 定义，JIL 中对应同一个参数或局部存储。
-    sem.LocalId? read_local(self, ir.Value value) {
+    sem.LocalId? read_local(self, IntegerLowering& rules, ir.Value value) {
         guard self.body.definition(value) is .result(op, _) else { return null; }
-        if (self.body.name(op) != self.read && self.body.name(op) != self.copy) { return null; }
+        ir.OperationName proto = rules.prototype(self.body.name(op));
+        if (proto != self.read && proto != self.copy) { return null; }
         ir.Value input = self.body.input(op, 0);
         if self.body.definition(input) is .argument(_, i) { return sem.LocalId.from_index(i); }
         return self.bound_local(input);
@@ -558,8 +636,7 @@ public struct IntegerExpression: Movable {
         return null;
     }
 
-    public jil.BinaryOp? opcode(self, ir.Operation op) {
-        ir.OperationName name = self.body.name(op);
+    public jil.BinaryOp? opcode(self, ir.OperationName name) {
         if (name == self.lowered.addi) { return jil.BinaryOp.add; }
         if (name == self.lowered.subi) { return jil.BinaryOp.sub; }
         if (name == self.lowered.muli) { return jil.BinaryOp.mul; }
@@ -575,7 +652,7 @@ public struct IntegerExpression: Movable {
             },
             .result(op, _) => {
                 if (op.index >= before) { return null; }
-                if (self.opcode(op) == null && self.body.name(op) != self.lowered.cmpi) { return null; }
+                if (self.opcode(self.body.name(op)) == null && self.body.name(op) != self.lowered.cmpi) { return null; }
                 guard self.ordered(self.body.input(op, 0), op.index, index) is .some(next) else { return null; }
                 return self.ordered(self.body.input(op, 1), op.index, next);
             },
@@ -713,15 +790,20 @@ public extend body_context.BodyLowerer {
     @life(return: self.d)
     jil.Operand? integer_constant(self, IntegerExpression& expr, ir.Value value, qid.TypeId element) {
         guard expr.body.definition(value) is .result(op, _) else { return null; }
-        if (!expr.is_constant(expr.body.name(op))) { return null; }
+        _ proto = self.lowerer.integer_rules.ref_at(expr.rules_index$.some()).prototype(expr.body.name(op));
+        if (!expr.is_constant(proto)) { return null; }
         ir.Attribute attr = expr.body.attrs(op)[0];
         jil.IntConst number = self.lowerer.integer_rules.ref_at(expr.rules_index$.some()).constant(attr);
+        if (element == self.lowerer.store.types.bool_type()) {
+            return jil.const_operand_value(jil.Const(type_id = element, span = self.integer_span(expr, value),
+                value = jil.bool_const_kind(jil.BoolConst(value = number.bits != UInt64(0)))));
+        }
         return jil.const_operand_value(jil.Const(type_id = element, span = self.integer_span(expr, value),
             value = jil.int_const_kind(number)));
     }
 
     Void emit_integer_call(
-        Self&! self, IntegerExpression& expr, ir.Operation op, qid.TypeId element, jil.Place destination
+        Self&! self, IntegerExpression& expr, ir.Operation op, jil.Place destination
     ) {
         ir.Attribute attr = expr.body.attrs(op)[0];
         qid.DefId target = self.lowerer.integer_rules.ref_at(expr.rules_index$.some()).callee(attr);
@@ -729,6 +811,8 @@ public extend body_context.BodyLowerer {
         list.ArrayList<jil.Operand> args! = list.ArrayList<jil.Operand>(count);
         for Int i in 0..count {
             ir.Value input = expr.body.input(op, i);
+            qid.TypeId element = self.lowerer.integer_rules.ref_at(expr.rules_index$.some()).host_type(
+                expr.body$.ref(), input);
             jil.LocalId temp = self.add_temp(element, self.integer_span(expr, input));
             self.emit_integer(expr, input, element, self.place_for_local(temp));
             args.add(self.operand_for_place(self.place_for_local(temp)));
@@ -740,7 +824,7 @@ public extend body_context.BodyLowerer {
     @life(return: self.d)
     jil.Operand integer_rhs(Self&! self, IntegerExpression& expr, ir.Value value, qid.TypeId element) {
         if self.integer_constant(expr, value, element) is .some(literal) { return literal; }
-        if expr.read_local(value) is .some(local) {
+        if expr.read_local(self.lowerer.integer_rules.ref_at(expr.rules_index$.some()), value) is .some(local) {
             return self.operand_for_place(self.place_for_local(self.jil_local_for_model(local)));
         }
         if expr.body.definition(value) is .argument(_, i) {
@@ -759,7 +843,7 @@ public extend body_context.BodyLowerer {
                 self.integer_span(expr, value));
             return;
         }
-        if expr.read_local(value) is .some(local) {
+        if expr.read_local(self.lowerer.integer_rules.ref_at(expr.rules_index$.some()), value) is .some(local) {
             jil.Place source = self.place_for_local(self.jil_local_for_model(local));
             self.builder.push_assign(destination, jil.use_rvalue(jil.UseRvalue(
                 value = self.operand_for_place(source)
@@ -769,12 +853,16 @@ public extend body_context.BodyLowerer {
         switch expr.body.definition(value) {
             .argument(_, i) => { self.lower_into_place(expr.leaves.get(i), destination); },
             .result(op, _) => {
-                if (expr.body.name(op) == expr.lowered.cmpi) {
-                    self.emit_integer_condition(expr, op, element, destination);
+                Int index = expr.rules_index$.some();
+                _ proto = self.lowerer.integer_rules.ref_at(index).prototype(expr.body.name(op));
+                if (proto == expr.lowered.cmpi) {
+                    qid.TypeId operand = self.lowerer.integer_rules.ref_at(index).host_type(
+                        expr.body$.ref(), expr.body.input(op, 0));
+                    self.emit_integer_condition(expr, op, operand, destination);
                     return;
                 }
-                if (expr.opcode(op) == null) {
-                    self.emit_integer_call(expr, op, element, destination);
+                guard expr.opcode(proto) is .some(code) else {
+                    self.emit_integer_call(expr, op, destination);
                     return;
                 }
                 ir.Value left = expr.body.input(op, 0);
@@ -782,7 +870,7 @@ public extend body_context.BodyLowerer {
                 self.emit_integer(expr, left, element, self.place_for_local(temp));
                 jil.Operand rhs = self.integer_rhs(expr, expr.body.input(op, 1), element);
                 self.builder.push_assign(destination, jil.binary_rvalue(jil.BinaryRvalue(
-                    op = expr.opcode(op)$.some(),
+                    op = code,
                     lhs = self.operand_for_place(self.place_for_local(temp)),
                     rhs = rhs
                 )), self.integer_span(expr, value));
