@@ -78,7 +78,8 @@ cases="$cases|function/run/lambda_rawfn|constant/run/global_const_indirect_call"
 cases="$cases|type/check/extern_c(_block)?_unsafe_context|type/fail/extern_(block|c)_requires_unsafe_context"
 cases="$cases|type/check/nested_(mutable_pointer_extern|ffi_pointer_type)|type/check/sentinel_string_(types|handle_type)"
 cases="$cases|constant/fail/(extern_builtin_user_source|global_const_indirect_external)"
-cases="$cases|import/check/extern_block|import/fail/extern_function_body|syntax/check/keyword_options"
+cases="$cases|import/check/extern_(block|escaped_identifier)|import/fail/extern_function_body"
+cases="$cases|syntax/check/keyword_options"
 cases="$cases|import/fail/(unterminated_escaped_identifier|escaped_identifier_alias_name)"
 cases="$cases|runtime/run/sentinel_string_(default_parameter|literal|literal_c_abi)"
 cases="$cases|function/fail/send_callable_non_function|type/fail/effect_requires_function_type"
@@ -1362,6 +1363,23 @@ test "$(grep -Fxc 'declare i64 @"labs"(i64)' "$work/extern.ll")" -eq 1
 test "$(grep -Fc 'call i64 @"labs"(' "$work/extern.ll")" -eq 2
 "$JIANGC" --emit-llvm -o "$work/ffi-heap.ll" test/rebuild/run/extern_heap.jiang
 test "$(grep -Ec '^declare .*@(malloc|free|"malloc"|"free")[(]' "$work/ffi-heap.ll")" -eq 2
+
+# 同一外部地址的别名跨方言保持唯一。可写权限由 Jiang 约束，宿主仍可修改只读绑定指向的变量。
+src_data=test/rebuild/run/foreign_global_paths.jiang
+for stage in sema core llvm; do
+    "$JIANGC" --dump-"$stage" -o "$work/data.$stage" "$src_data"
+    test "$(grep -Ec '^[a-z.]+[.]global[(][)] .*@.abi::@ffi_count>' "$work/data.$stage")" -eq 1
+    grep -Eq '[.]address_of[(][)] .*@.abi::@ffi_count>' "$work/data.$stage"
+done
+"$JIANGC" --emit-llvm -o "$work/data.ll" "$src_data"
+test "$(grep -Fxc '@"ffi_count" = external global i64' "$work/data.ll")" -eq 1
+"$JIANGC" --emit-llvm -o "$work/status.ll" test/rebuild/run/foreign_global_storage.jiang
+grep -Fxq '@"status" = external global i64' "$work/status.ll"
+"$LLVM_CLANG" -ffreestanding -c test/rebuild/run/foreign_global_paths.c -o "$work/host data.o"
+"$JIANGC" --linker "$LLVM_CLANG" --link-arg "$work/host data.o" -o "$work/data" "$src_data"
+code=0
+"$work/data" || code=$?
+test "$code" = 42
 
 # 默认实参反复取址时，匿名函数在各阶段只生成一份。常量求值也从语义方言开始。
 src_lambda=test/rebuild/run/lambda_eval.jiang

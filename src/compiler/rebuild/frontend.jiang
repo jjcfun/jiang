@@ -2927,32 +2927,73 @@ public struct Frontend: Movable {
         return self.reject(id, "extern_builtin_internal_only", "builtin declarations require compiler sources");
     }
 
-    /// 块中和单条外部声明使用同一套类型解析。它们没有可供借用分析或求值的函数体。
+    /// 单条声明和声明块共用链接名解析，生命周期标注只适用于函数。
     Bool external_signature(
         Self&! self, convert.Pipeline&! p, ast.AstId id, ast.AstId body, Bool exported
     ) {
-        guard self.unit().get(body).data is .function_decl(f) else { return self.unsupported(body); }
-        if f.body is .some(block) {
-            return self.reject(block, "extern_function_body_not_allowed", "external function cannot have a body");
-        }
-        if (f.generics != null || !self.supported_effects(f.effects)) { return self.unsupported(id); }
-        ast.AstId link! = f.name;
+        ast.AstId? link! = null;
         ast.AstId? annotation! = null;
         _ attrs = self.attributes(id);
         for Int i in 0..attrs.length {
             _ node = self.unit().child_at(attrs, i);
             _ attr = self.unit().get(node).data;
             if attr is .link_symbol_attribute(_) {
-                if (link != f.name) { return self.reject(node, "duplicate_link_symbol", "duplicate link symbol"); }
+                if (link != null) { return self.reject(node, "duplicate_link_symbol", "duplicate link symbol"); }
                 link = node;
             } else if attr is .life_attribute(_) || attr is .lifetime_contract_attribute(_) {
                 if (annotation != null) { return self.unsupported(node); }
                 annotation = node;
             } else { return self.unsupported(node); }
         }
+        _ data = self.unit().get(body).data;
+        if data is .global_decl(g) {
+            if annotation is .some(node) { return self.unsupported(node); }
+            return self.external_global(p, g, exported, if link is .some(node) { node } else { g.name });
+        }
+        guard data is .function_decl(f) else { return self.unsupported(body); }
+        if f.body is .some(block) {
+            return self.reject(block, "extern_function_body_not_allowed", "external function cannot have a body");
+        }
+        if (f.generics != null || !self.supported_effects(f.effects)) { return self.unsupported(id); }
         guard self.value_type(p, f.result_type) is .some(result) else { return self.type_error(p, f.result_type); }
+        if (link == null) { link = f.name; }
         return self.callable(p, f.name, f.params, null, result, exported, true, null, false, annotation,
             external = link);
+    }
+
+    /// 多个源码名共享同一存储身份。取址、借用冲突和静态重定位均使用首次声明的绑定。
+    Bool external_global(
+        Self&! self, convert.Pipeline&! p, ast.GlobalData g, Bool exported, ast.AstId id
+    ) {
+        if g.initializer is .some(rhs) {
+            return self.reject(rhs, "extern_global_initializer_not_allowed", "external storage has no initializer");
+        }
+        if (g.is_const) {
+            return self.reject(g.name, "const_global_requires_initializer", "const requires an initializer");
+        }
+        guard self.value_type(p, g.type_ref) is .some(t) else { return self.type_error(p, g.type_ref); }
+        if (t == p.functions.unit_type || ownership.loans.width(p.ctx$.ref(), t) != 0
+            || self.needs_drop(p, t) || p.layout(t).size == 0) { return self.unsupported(g.type_ref); }
+        _ next = self.constants.globals.len();
+        guard self.link_symbol(p, id, next) is .some(link) else { return false; }
+        guard self.symbols.target(link) is .global(index) else {
+            return self.reject(id, "conflicting_link_symbol", "symbol already declared as a function");
+        }
+        if (index != next) {
+            _ previous = self.constants.globals.get(index);
+            if (previous.expected != t || previous.mutable_binding != g.mutable_binding) {
+                return self.reject(id, "conflicting_link_symbol", "incompatible external storage declarations");
+            }
+        }
+        _ label = self.spelling(g.name);
+        guard self.symbols.declare(p.ctx$.mut_ref(), self.current, label, .global(index), exported) is .some(symbol)
+            else { return self.reject(g.name, "duplicate_declaration", "duplicate global name"); }
+        if (index == next) {
+            _ storage = p.global_binding(symbol, t, g.mutable_binding, link);
+            self.constants.globals.add(Global(owner = self.current, origin = g.name, symbol = symbol,
+                is_const = false, mutable_binding = g.mutable_binding, expected = t, storage = storage));
+        }
+        return true;
     }
 
     std.jiang.syntax.SymbolId? link_name(self, ast.AstId id) {
@@ -2971,10 +3012,11 @@ public struct Frontend: Movable {
     }
 
     /// 分配和释放也由拥有者下降生成。用户声明同名函数时，两个调用点必须共享同一机器签名。
-    Bool runtime_abi(self, convert.Pipeline& p, UInt8[]& label, ir.OperationName call) {
+    Bool runtime_abi(self, convert.Pipeline& p, UInt8[]& label, ir.OperationName? call) {
         _ allocate = string.equal(label, "malloc");
         if (!allocate && !string.equal(label, "free")) { return true; }
-        _ sig = p.ctx.signature(call);
+        guard call is .some(op) else { return false; }
+        _ sig = p.ctx.signature(op);
         if (sig.inputs != 1) { return false; }
         _ input = p.ctx.input(sig, 0);
         _ result = p.ctx.output(sig, 0);
@@ -2984,7 +3026,9 @@ public struct Frontend: Movable {
     }
 
     /// 同一链接名在各模块中只有一个 ABI 声明。源码符号仍各自检查可见性和默认实参。
-    ir.Symbol? link_symbol(Self&! self, convert.Pipeline&! p, ast.AstId id, ir.OperationName call, Int index) {
+    ir.Symbol? link_symbol(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, Int index, ir.OperationName? call = null
+    ) {
         if (self.link_scope == null) {
             self.link_scope = self.symbols.declare(p.ctx$.mut_ref(), 0, ".abi", .missing, false);
         }
@@ -3004,11 +3048,13 @@ public struct Frontend: Movable {
             return null;
         }
         if p.ctx.lookup(self.link_scope, label) is .some(link) {
+            if (call == null) { return link; }
             if self.symbols.target(link) is .function(i) && self.functions.get(i).call == call { return link; }
             self.reject(id, "conflicting_link_symbol", "incompatible declarations for external symbol");
             return null;
         }
-        return self.symbols.declare(p.ctx$.mut_ref(), 0, label, .function(index), false, self.link_scope);
+        names.Target target = if call == null { .global(index) } else { .function(index) };
+        return self.symbols.declare(p.ctx$.mut_ref(), 0, label, target, false, self.link_scope);
     }
 
     Bool signature(Self&! self, convert.Pipeline&! p, PendingSignature pending) {
@@ -3509,7 +3555,7 @@ public struct Frontend: Movable {
         if external is .some(id) {
             if (!self.direct_abi(p, result)) { return self.unsupported(name); }
             for t in inputs.slice() { if (!self.direct_abi(p, t)) { return self.unsupported(name); } }
-            link = self.link_symbol(p, id, call, index);
+            link = self.link_symbol(p, id, index, call);
             if (link == null) { return false; }
         }
         _ signature = func.signature(p.ctx$.mut_ref(), symbol, result, inputs.slice(), requires_unsafe, link);
@@ -5661,6 +5707,10 @@ public struct Frontend: Movable {
                 && self.select_overload(p, body, locals, id, call, raw) is .some(chosen) else { return null; }
             _ target = chosen.target;
             _ name = self.spelling(call.callee);
+            if target is .global(index) {
+                guard self.callable_path(p, body, .global(index), ast.AstRange()) is .some(t) else { return null; }
+                return func.component(p.ctx$.ref(), t, 0);
+            }
             if target is .requirement(_) { return p.flag; }
             if target is .record(index) { return self.records.ref_at(index).t; }
             if target is .record_template(template, _) && call.type_args.length != 0 {
@@ -7860,6 +7910,7 @@ public struct Frontend: Movable {
             } else { self.reject(call.callee, "unknown_function", "unknown function"); }
             return null;
         }
+        if target is .global(_) { return self.indirect_call(p, body, block, locals, id, call); }
         guard target is .function(index) else {
             self.reject(call.callee, "callee_not_function", "callee is not a function");
             return null;
@@ -9260,7 +9311,7 @@ public struct Frontend: Movable {
         return p.function_address(body, block, type, f.signature, self.location(id));
     }
 
-    /// 局部变量或字段持有的函数值优先于同名模块声明。
+    /// 通过存储路径调用函数值时，由该位置的指针类型决定签名。
     ir.Type? callable_path(self, convert.Pipeline& p, ir.Body& body, Bound base, ast.AstRange rest) {
         guard self.path_type(p, body, base, rest, false) is .some(t)
             && func.is_pointer(p.ctx$.ref(), t) else { return null; }
@@ -10092,8 +10143,11 @@ public struct Frontend: Movable {
             return self.reject_at(loc, "invalid_comptime_region", "invalid compile-time region");
         }
         _ global = body.name(body.root()) == p.globals.global;
-        if (global && p.globals.initial_value(p.ctx$.ref(), body, p.source.ret) == null) {
-            return self.reject_at(loc, "invalid_global", "global initializer type does not match storage");
+        if (global) {
+            if (!p.globals.matches(p.ctx$.ref(), body, p.source.ret)) {
+                return self.reject_at(loc, "invalid_global", "global initializer does not match storage");
+            }
+            if (body.block_count() == 0) { return self.lower_checked(p, body, output, requested); }
         }
         _ error = p.check_initialization(body);
         if error is .some(issue) { return self.initialization_error(issue); }
@@ -10145,7 +10199,7 @@ public struct Frontend: Movable {
             if p.to_core.convert(p.ctx$.ref(), body) is .some(issue) {
                 return self.reject_at(issue.location, "core_conversion_failed", "cannot lower to core operations");
             }
-            if (global && p.memory.globals.initial_value(p.ctx$.ref(), body, p.functions.ret) == null) {
+            if (global && !p.memory.globals.matches(p.ctx$.ref(), body, p.functions.ret)) {
                 return self.reject_at(loc, "invalid_global", "invalid core global");
             }
             if requested is .some(t) && !p.functions.matches_initializer(p.ctx$.ref(), body, p.initializer, t) {
@@ -10160,18 +10214,20 @@ public struct Frontend: Movable {
     }
 
     Bool lower_global(
-        Self&! self, convert.Pipeline&! p, ir.Attribute binding, scalar.Constant value,
+        Self&! self, convert.Pipeline&! p, ir.Attribute binding, scalar.Constant? initializer,
         ir.Location loc, Output output, std.StringBuilder&! text
     ) {
         ir.Attribute[1] attrs = [binding];
         ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.globals.global, loc, attrs[..]);
-        _ region = body.region(body.root(), 0);
-        ir.Type[0] empty = [];
-        _ block = body.add_block(region, empty[..]);
-        _ initial = self.constants.materialize(p, body$.mut_ref(), block, value, loc);
-        ir.Value[1] values = [initial];
-        _ ret = p.ret(value.t);
-        body.append(p.ctx$.ref(), block, ret, values[..], loc);
+        if initializer is .some(value) {
+            _ region = body.region(body.root(), 0);
+            ir.Type[0] empty = [];
+            _ block = body.add_block(region, empty[..]);
+            _ initial = self.constants.materialize(p, body$.mut_ref(), block, value, loc);
+            ir.Value[1] values = [initial];
+            _ ret = p.ret(value.t);
+            body.append(p.ctx$.ref(), block, ret, values[..], loc);
+        }
         ownership.loans.Scope[0] scopes = [];
         if (!self.validate(p, body$.mut_ref(), output, scopes[..])) { return false; }
         if (output == .check) { return true; }
@@ -10240,7 +10296,7 @@ public struct Frontend: Movable {
                 return self.reject_at(issue.location, "llvm_conversion_failed", "cannot lower to LLVM operations");
             }
             if (body.name(body.root()) == p.target.memory.globals.global) {
-                if (p.target.memory.globals.initial_value(p.ctx$.ref(), body, p.target.functions.ret) == null) {
+                if (!p.target.memory.globals.matches(p.ctx$.ref(), body, p.target.functions.ret)) {
                     return self.reject_at(loc, "invalid_global", "invalid LLVM global");
                 }
             } else if (!p.target.functions.matches(p.ctx$.ref(), body)) {
@@ -10625,6 +10681,7 @@ public struct Frontend: Movable {
             for Int i in 0..self.constants.globals.len() {
                 _ g = self.constants.globals.get(i);
                 self.current = g.owner;
+                if (g.external(p.ctx$.ref())) { continue; }
                 if (self.global_value(p$.mut_ref(), i, g.origin) == null) { return false; }
             }
         }
@@ -10664,7 +10721,7 @@ public struct Frontend: Movable {
                 guard g.storage is .some(attr) else { continue; }
                 self.current = g.owner;
                 _ loc = self.location(g.origin);
-                if (!self.lower_global(p$.mut_ref(), attr, g.value$.some(), loc, output, text)) { return false; }
+                if (!self.lower_global(p$.mut_ref(), attr, g.value, loc, output, text)) { return false; }
             }
         }
         if (output == .assembly) {

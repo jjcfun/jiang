@@ -416,13 +416,17 @@ done
 - `jiang.ownership.move` 转为 `core.mem.take`。求值器取走整个局部值后更新绑定的存储身份，
   [旧地址](../../test/rebuild/fail/buffer_stale_move.jiang)不会因重新赋值而恢复。LLVM 在验证后降为普通读取。
   编译期不模拟宿主分配器的资源耗尽。运行时裸指针的释放、有效区间和初始化责任由调用方承担。
-- 非 `const` 的文件级标量在编译期计算初值，省略初值时使用零值。全局定义和取址操作共享
+- [外部全局变量](../../test/rebuild/run/foreign_global_paths.jiang)用带链接符号的 `core.mem.binding` 和空区域表示。
+  同一链接名的声明共享存储和[借用来源](../../test/rebuild/fail/foreign_global_write_alias.jiang)，类型和写权限必须一致。
+  Jiang 侧只读的变量仍可由宿主更新。静态引用可以保存[外部字段地址](../../test/rebuild/run/foreign_global_record.jiang)，
+  编译期不能读写宿主内容。用 `--link-arg` 将提供定义的目标文件传给链接驱动。
+- 非 `const` 的内部文件级标量在编译期计算初值，省略初值时使用零值。全局定义和取址操作共享
   `core.mem.binding`，记录符号、地址类型和写权限。初始化区域只返回物化后的值。
   文件级常量按需建立只读存储。普通全局共享引用的初值可以保存全局符号与字段、数组下标路径，
   由 LLVM 常量表达式计算地址。编译期不能读取或修改普通全局的内容，未选中的分支不触发访问。
   静态存储的生命周期和编译期地址边界见[静态引用](ownership.md#静态引用)。
   见[静态初值和写入](../../test/rebuild/run/static_init.jiang)及[前向引用](../../test/rebuild/run/static_forward.jiang)。
-  多个源文件合并发射为同一 LLVM 模块，函数和全局变量使用唯一的内部符号。尚未支持分包链接。
+  多个源文件合并发射为同一 LLVM 模块，内部定义使用唯一符号。尚未支持分包链接。
 - 宿主入口把整数结果转成 32 位退出码，较窄的结果按符号性扩展，较宽的结果截断。
 
 ## 模块与分析
