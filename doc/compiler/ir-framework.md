@@ -33,7 +33,10 @@ done
   无上下文的浮点字面量默认双精度，十进制文本先解析为双精度，再按目标精度舍入。
   方言属性保留位模式。负号生成 `fneg`，六种比较沿用有序语义，含 NaN 的 `!=` 也返回假。
   整数直接转换为目标浮点精度。[浮点转整数](../../src/compiler/rebuild/floating.jiang)向零截断，
-  运行时对 NaN、无穷及截断后越界的输入生成陷阱。常量求值及其编译期诊断尚未接入。
+  运行时对 NaN、无穷及截断后越界的输入生成陷阱。常量求值时报告 `comptime_invalid_cast`。
+- 数值间的 `$.as(T)` 沿用对应的数值转换，要求 `unsafe`。内建浮点的 `to_bits()` 生成
+  `core.arith.bitcast`，只允许相同位宽的算术标量。求值器直接保留位模式，LLVM 生成
+  `bitcast`。见[负零与 NaN 载荷测试](../../test/rebuild/run/float_bits.jiang)。
 - 整数转换保留同宽位模式，扩展时按源类型选择符号扩展或零扩展，缩窄时保留低位。
   `UInt8(256)` 显式缩窄得到 0，`UInt8 n = 256` 则在构造字面量时报告越界。
 - 普通运算和复合赋值共用[整数运算检查](../../src/compiler/rebuild/integer.jiang)。移位量可与左值
@@ -58,8 +61,14 @@ done
   见[分支合流](../../test/rebuild/run/deferred.jiang)和[循环回边](../../test/rebuild/fail/deferred_continue.jiang)。
 - 存储操作经 `core.mem` 降到 `llvm`，保持地址类型及其元素参数，发射时将地址表示为 `ptr`。
   `alloc` 只分配空间，`alloc_init` 还会存入初值，`load` 和 `store` 按元素类型访问。操作保留副作用顺序。
-  当前标量位置不会逃逸，栈空间按函数调用分配一次，循环中的初值仍按迭代重新计算并写入。
+  栈空间按函数调用分配一次，循环中的初值仍按迭代重新计算并写入。
   见[存储测试](../../test/rebuild/run/storage.jiang)和[短路测试](../../test/rebuild/run/short_circuit.jiang)。
+- 单层裸指针使用 `core.mem.ptr<元素类型, 写权限>`。`$.addr()`、`$.ptr()`、`$.mut_ptr()`、
+  `$.as(T)` 和调用 `unsafe` 函数需要不安全上下文。取址要求已初始化，`$.mut_ptr()` 还要求可写。
+  `$.get()` 和 `$.set(value)` 分别生成 `core.mem.read` 和 `core.mem.write`，写入要求可写视图。
+  `core.mem.pointer` 取得位置的地址，`core.mem.view` 改变视图，发射到 LLVM 时两者复用原地址。
+  运行期地址可以经机器字与整数互转。见[跨调用写入](../../test/rebuild/run/pointer_view.jiang)和
+  [运行期整数地址](../../test/rebuild/run/pointer_number.jiang)。
 - 标量 `const` 和 `comptime` 通过匿名的 `core.func.initializer` 区域求值。
   [求值器](../../src/compiler/rebuild/evaluate.jiang)执行经过类型、控制流和确定赋值验证的公共方言，
   只在实际调用时请求被调函数体。递归调用共享已验证的函数体，各自维护 SSA 值和存储。
@@ -67,7 +76,11 @@ done
 - 全文件检查会验证全部常量和顶层 `comptime`。仅查看签名时不触发求值，指定函数时只请求相关依赖。
   运行期变量不能被单独的初始化器捕获。嵌套 `comptime` 共享外层求值中的变量，`return` 只退出当前块。
   每次独立求值当前限制为 10,000 个操作和 128 层函数调用，常量依赖深度上限为 128。
-  支持单个布尔参数的 `assert`。尚未接入聚合常量、指针、跨模块引用及编译期反射。
+  支持单个布尔参数的 `assert`。尚未接入聚合常量、跨模块引用及编译期反射。
+- 同一求值中的各个调用帧共享存储编号。视图经过 `Void*` 仍保留实际元素类型和原始只读限制，
+  只支持同类型或同位宽的数值访问。帧退出时作废本帧存储，后续读取报告 `comptime_invalid_pointer`。
+  求值时拒绝将指针与整数互转，禁止将本地指针物化为静态结果。运行期裸指针的有效性由调用方保证。
+  尚未支持指针下标、堆分配、引用及完整的词法生命周期检查。
 - 非 `const` 的文件级标量在编译期计算初值，省略初值时使用零值。全局定义和取址操作共享
   `core.mem.binding`，记录符号、地址类型和写权限。初始化区域只返回物化后的值。
   运行时通过同一符号读写，求值器实际执行到全局取址时报错，未选中的分支不触发访问。

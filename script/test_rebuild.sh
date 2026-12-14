@@ -19,6 +19,11 @@ cases="$cases|control_flow/fail/(local_maybe_uninitialized|use_before_initializa
 cases="$cases|ownership/fail/(immutable_definite_assignment_reassign|local_infer_requires_initializer)"
 cases="$cases|constant/check/global_const_(literal|control_flow)"
 cases="$cases|constant/run/global_const_(literal|control_flow|float|numeric_cast)"
+cases="$cases|constant/run/(numeric_cast_signedness|global_const_pointer_erasure)"
+cases="$cases|constant/fail/global_const_(pointer_erasure_(dead|type)|scalar_view_(dead|width))"
+cases="$cases|type/check/raw_pointer_low_level_ops|type/fail/(addr|cast)_requires_unsafe_context"
+cases="$cases|type/fail/(unsafe_call_requires_context|cast_type_arg_required|pointer_operation_base_required)"
+cases="$cases|type/fail/(pointer_set_(requires_mutable_pointee|type_mismatch)|void_pointer_(get|set))"
 cases="$cases|constant/run/(local_const_value|comptime_finite_recursion)"
 cases="$cases|constant/run/comptime_block_(value|statement|nested|return|const_context)"
 cases="$cases|constant/fail/(local_const_(mutable|assignment|runtime)|float_cast_(infinity|nan|overflow))"
@@ -147,6 +152,23 @@ done
 grep -Fq ' = phi float ' "$work/floating.ll"
 grep -Fq ' = fadd half ' "$work/floating.ll"
 grep -Fq ' = fdiv double ' "$work/floating.ll"
+
+# 同一输入的数值转换和按位解释需要经过不同操作。原始指针视图在 LLVM 发射时共用地址。
+"$JIANGC" --dump-core -o "$work/bits.core" test/rebuild/run/float_bits.jiang
+"$JIANGC" --dump-llvm -o "$work/bits.llvm" test/rebuild/run/float_bits.jiang
+"$JIANGC" --emit-llvm -o "$work/bits.ll" test/rebuild/run/float_bits.jiang
+grep -Fq 'core.arith.bitcast(' "$work/bits.core"
+grep -Fq 'core.arith.fpcast(' "$work/bits.core"
+grep -Fq 'llvm.bitcast(' "$work/bits.llvm"
+grep -Fq ' = fptoui float ' "$work/bits.ll"
+for t in half float double; do grep -Fq " = bitcast $t " "$work/bits.ll"; done
+"$JIANGC" --dump-core -o "$work/view.core" test/rebuild/run/pointer_view.jiang
+for op in pointer view read write; do grep -Fq "core.mem.$op(" "$work/view.core"; done
+"$JIANGC" --emit-llvm -o "$work/view.ll" test/rebuild/run/pointer_view.jiang
+grep -Fq ' = phi ptr ' "$work/view.ll"
+"$JIANGC" --emit-llvm -o "$work/ptr.ll" test/rebuild/run/pointer_number.jiang
+grep -Fq ' = ptrtoint ptr ' "$work/ptr.ll"
+grep -Fq ' = inttoptr i' "$work/ptr.ll"
 
 src=test/rebuild/run/calls.jiang
 for stage in ast lang core llvm; do

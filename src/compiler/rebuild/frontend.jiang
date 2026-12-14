@@ -28,6 +28,7 @@ struct Declaration: Copyable {
     ir.Attribute signature;
     ir.OperationName call;
     Int? compiled! = null;
+    Bool requires_unsafe;
     Bool preparing! = false;
 }
 
@@ -53,6 +54,7 @@ struct Binding: Copyable {
 /// 返回类型由函数签名决定。词法绑定与最近一层循环的出口只在当前函数内有效。
 struct FunctionScope: Movable {
     ir.Type? result!;
+    Bool in_unsafe! = false;
     Bool evaluating! = false;
     Bool explicit_block! = false;
     Bool global_initializer! = false;
@@ -122,14 +124,29 @@ public struct Frontend: Movable {
         return p.scalar(self.spelling(t.path));
     }
 
+    ir.Type? value_type(self, convert.Pipeline&! p, ast.AstId id) {
+        guard self.unit.get(id).data is .type_ref(layer) else { return self.scalar_type(p, id); }
+        _ writable = layer.layer == .mutable_type;
+        _ node = if writable { layer.base } else { id };
+        guard self.unit.get(node).data is .type_ref(raw) && raw.layer == .raw_pointer else { return null; }
+        if (raw.sentinel_kind != .none) { return null; }
+        guard self.scalar_type(p, raw.base) is .some(element) else { return null; }
+        return p.pointer_type(element, writable);
+    }
+
+    Bool supported_effects(self, ast.EffectSet effects) {
+        return !effects.has_send && !effects.has_async && effects.domain == null && effects.context == null;
+    }
+
     Bool declare(Self&! self, convert.Pipeline&! p, ast.AstId id) {
         if self.unit.get(id).data is .doc_attribute(doc) && doc.target == .module { return true; }
         if self.unit.get(id).data is .block(source) && source.is_comptime { return true; }
         guard self.unit.get(id).data is .top_level_decl(item) else { return self.unsupported(id); }
-        if (item.attributes.length != 0 || item.modifiers.extern_kind != .none || item.modifiers.unsafe_flag) {
+        if (item.attributes.length != 0 || item.modifiers.extern_kind != .none) {
             return self.unsupported(id);
         }
         if self.unit.get(item.body).data is .global_decl(g) {
+            if (item.modifiers.unsafe_flag) { return self.unsupported(id); }
             if (g.is_const && g.mutable_binding) {
                 return self.reject(g.name, "mutable_const_binding", "const binding cannot be mutable");
             }
@@ -144,11 +161,11 @@ public struct Frontend: Movable {
             return true;
         }
         guard self.unit.get(item.body).data is .function_decl(f) else { return self.unsupported(item.body); }
-        if (f.generics != null || !f.effects.is_empty()) { return self.unsupported(id); }
+        if (f.generics != null || !self.supported_effects(f.effects)) { return self.unsupported(id); }
         guard f.body is .some(block) else { return self.unsupported(id); }
-        guard self.scalar_type(p, f.result_type) is .some(result) else { return self.unsupported(f.result_type); }
+        guard self.value_type(p, f.result_type) is .some(result) else { return self.unsupported(f.result_type); }
         if (string.equal(self.spelling(f.name), "main")) {
-            if (result == p.flag || p.float_width(result) != null) {
+            if (result == p.flag || p.float_width(result) != null || p.pointer(result) != null) {
                 return self.reject(f.result_type, "main_return_type_mismatch", "main must return an integer or Void");
             }
             if (f.params.length != 0) {
@@ -160,7 +177,7 @@ public struct Frontend: Movable {
             _ param = self.unit.child_at(f.params, i);
             guard self.unit.get(param).data is .param(data) else { return self.unsupported(param); }
             if (data.default_value != null || data.receiver_mode != null) { return self.unsupported(param); }
-            guard self.scalar_type(p, data.type_ref) is .some(t) else { return self.unsupported(data.type_ref); }
+            guard self.value_type(p, data.type_ref) is .some(t) else { return self.unsupported(data.type_ref); }
             inputs.add(t);
         }
         guard p.ctx.declare(null, self.spelling(f.name)) is .some(symbol) else {
@@ -169,7 +186,9 @@ public struct Frontend: Movable {
         assert(symbol.index == self.functions.len());
         _ signature = func.signature(p.ctx$.mut_ref(), symbol, result, inputs.slice());
         _ call = p.call(inputs.slice(), result);
-        self.functions.add(Declaration(syntax = f, block = block, signature = signature, call = call));
+        _ requires = item.modifiers.unsafe_flag || f.effects.has_unsafe;
+        self.functions.add(Declaration(syntax = f, block = block, signature = signature, call = call,
+            requires_unsafe = requires));
         return true;
     }
 
@@ -217,21 +236,21 @@ public struct Frontend: Movable {
 
     scalar.Constant? evaluate_value(
         Self&! self, convert.Pipeline&! p, ast.AstId id, ir.Type? expected, Binding[]& outer,
-        Bool global_initializer = false
+        Bool global_initializer = false, Bool in_unsafe = false
     ) {
         if (self.evaluation_depth >= 128) {
             self.reject(id, "comptime_recursion_limit", "constant dependency depth exceeded");
             return null;
         }
         self.evaluation_depth += 1;
-        _ value = self.initializer(p, id, expected, outer, global_initializer);
+        _ value = self.initializer(p, id, expected, outer, global_initializer, in_unsafe);
         self.evaluation_depth -= 1;
         return value;
     }
 
     scalar.Constant? initializer(
         Self&! self, convert.Pipeline&! p, ast.AstId id, ir.Type? expected, Binding[]& outer,
-        Bool global_initializer = false
+        Bool global_initializer, Bool in_unsafe
     ) {
         _ loc = self.location(id);
         ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.initializer, loc);
@@ -241,6 +260,7 @@ public struct Frontend: Movable {
         FunctionScope locals! = FunctionScope(expected);
         locals.evaluating = true;
         locals.global_initializer = global_initializer;
+        locals.in_unsafe = in_unsafe;
         // 保留同名遮蔽，但不能把外层函数的 SSA 值带入独立的求值区域。
         for item in outer {
             if item.value is .constant(_) { locals.bindings.add(item); }
@@ -251,7 +271,13 @@ public struct Frontend: Movable {
         if (!self.validate(p, body$.mut_ref(), .core_ir)) { return null; }
         Int remaining! = 10000;
         UInt64[0] args = [];
-        guard self.execute(p, body$.ref(), null, args[..], remaining$.mut_ref(), 0) is .some(bits) else {
+        if (p.pointer(locals.result$.some()) != null) {
+            self.reject(id, "comptime_invalid_pointer", "a local address cannot become a static value");
+            return null;
+        }
+        list.ArrayList<evaluate.Cell> cells! = list.ArrayList<evaluate.Cell>();
+        _ result = self.execute(p, body$.ref(), null, args[..], remaining$.mut_ref(), 0, cells$.mut_ref());
+        guard result is .some(bits) else {
             if (global_initializer) {
                 self.reject(id, "global_initializer_not_constant", "global initializer must produce a static value");
             }
@@ -282,17 +308,22 @@ public struct Frontend: Movable {
     }
 
     UInt64? execute(
-        Self&! self, convert.Pipeline&! p, ir.Body& root, Int? index, UInt64[]& args, Int&! remaining, Int depth
+        Self&! self, convert.Pipeline&! p, ir.Body& root, Int? index, UInt64[]& args, Int&! remaining,
+        Int depth, list.ArrayList<evaluate.Cell>&! cells
     ) {
+        _ start = cells.len();
         evaluate.Frame frame! = if index is .some(i) {
             evaluate.Frame(self.compiled.ref_at(i), args)
         } else { evaluate.Frame(root, args) };
         while (true) {
             // 构造新的被调函数体可能扩容缓存，跨调用只保存索引。
             _ event = if index is .some(i) {
-                frame.run(p, self.compiled.ref_at(i), remaining)
-            } else { frame.run(p, root, remaining) };
-            if event is .returned(bits) { return bits; }
+                frame.run(p, self.compiled.ref_at(i), remaining, cells)
+            } else { frame.run(p, root, remaining, cells) };
+            if event is .returned(bits) {
+                for Int i in start..cells.len() { cells.mut_ref_at(i).live = false; }
+                return bits;
+            }
             _ loc = if index is .some(i) {
                 self.compiled.ref_at(i).location(frame.cursor)
             } else { root.location(frame.cursor) };
@@ -302,7 +333,7 @@ public struct Frontend: Movable {
                 return null;
             }
             guard self.prepare(p, callee, loc) is .some(target) else { return null; }
-            _ value = self.execute(p, root, target, frame.arguments.slice(), remaining, depth + 1);
+            _ value = self.execute(p, root, target, frame.arguments.slice(), remaining, depth + 1, cells);
             guard value is .some(result) else { return null; }
             if index is .some(i) { frame.resume(self.compiled.ref_at(i), result); }
             else { frame.resume(root, result); }
@@ -311,7 +342,11 @@ public struct Frontend: Movable {
     }
 
     Void execution_error(Self&! self, ir.Location loc, evaluate.Event event) {
-        if event is .global_access {
+        if event is .access_error(reason) && reason == .expired {
+            self.reject_at(loc, "comptime_invalid_pointer", "address outlived its storage");
+        } else if event is .access_error(_) {
+            self.reject_at(loc, "comptime_readonly_storage", "cannot modify read-only storage");
+        } else if event is .global_access {
             self.reject_at(loc, "comptime_global_not_supported", "runtime global is unavailable during evaluation");
         } else if event is .quota {
             self.reject_at(loc, "comptime_branch_quota_exceeded", "compile-time operation quota exceeded");
@@ -364,12 +399,34 @@ public struct Frontend: Movable {
         return body.result(op);
     }
 
+    /// 简单名字的成员由解析器保留为路径，其他接收者有独立的字段节点。
+    ast.AstId? bits_receiver(self, ast.CallData call) {
+        _ callee = self.unit.get(call.callee).data;
+        if callee is .field_expr(field) && !field.optional_chain && string.equal(self.spelling(field.name), "to_bits") {
+            return field.base;
+        }
+        guard callee is .name_expr(name) else { return null; }
+        guard self.unit.get(name.value).data is .path(path) && path.segments.length == 2 else { return null; }
+        _ member = self.unit.child_at(path.segments, 1);
+        if (!string.equal(self.spelling(member), "to_bits")) { return null; }
+        return self.unit.child_at(path.segments, 0);
+    }
+
+    ast.AstId? implicit_arg(self, ast.ImplicitCallData call, Bool type_arg) {
+        if (call.args.length != 1) { return null; }
+        _ id = self.unit.child_at(call.args, 0);
+        guard self.unit.get(id).data is .implicit_arg(arg) else { return null; }
+        if type_arg && arg is .type_arg(t) { return t; }
+        if !type_arg && arg is .value_arg(v) { return v; }
+        return null;
+    }
+
     /// 只查询操作数的已知类型。即使右侧有调用，也不改变从左到右的构图和求值顺序。
     ir.Type? known_type(
         self, convert.Pipeline&! p, ir.Body& body, FunctionScope& locals, ast.AstId id
     ) {
         _ data = self.unit.get(id).data;
-        if data is .name_expr(_) {
+        if data is .name_expr(_) || data is .name(_) {
             if self.lookup(locals, id) is .some(binding) {
                 if binding is .constant(c) { return c.t; }
                 guard binding is .local(value) else { return null; }
@@ -383,7 +440,22 @@ public struct Frontend: Movable {
                 return g.expected;
             }
         }
+        if data is .implicit_call(call) {
+            _ name = self.spelling(call.name);
+            if string.equal(name, "as") && self.implicit_arg(call, true) is .some(t) {
+                return self.value_type(p, t);
+            }
+            guard self.known_type(p, body, locals, call.base) is .some(t) else { return null; }
+            if string.equal(name, "get") && p.pointer(t) is .some(ptr) { return ptr.element; }
+            if (string.equal(name, "ptr") || string.equal(name, "addr")) { return p.pointer_type(t, false); }
+            if (string.equal(name, "mut_ptr")) { return p.pointer_type(t, true); }
+            return null;
+        }
         if data is .call(call) {
+            if self.bits_receiver(call) is .some(receiver) {
+                guard self.known_type(p, body, locals, receiver) is .some(t) else { return null; }
+                return p.bits_type(t);
+            }
             _ name = self.spelling(call.callee);
             if p.ctx.lookup(null, name) is .some(symbol) {
                 if (symbol.index >= self.functions.len()) { return null; }
@@ -441,7 +513,7 @@ public struct Frontend: Movable {
             else { t = p.scalar("Double")$.some(); }
             bits = floating.literal(self.spelling(id), p.float_width(t)$.some());
         } else if (literal.kind == .int_lit) {
-            if hint is .some(expected) && expected != p.flag && expected != p.functions.unit_type { t = expected; }
+            if hint is .some(expected) && p.numeric(expected) { t = expected; }
             _ target = t;
             if (p.float_width(t) != null) {
                 t = if negative { p.scalar("Int64")$.some() } else { p.scalar("UInt64")$.some() };
@@ -521,7 +593,8 @@ public struct Frontend: Movable {
         ast.AstId id, ast.BlockData source, ir.Type? hint
     ) {
         if (!locals.evaluating) {
-            guard self.evaluate_value(p, id, hint, locals.bindings.slice()) is .some(c) else { return null; }
+            _ result = self.evaluate_value(p, id, hint, locals.bindings.slice(), in_unsafe = locals.in_unsafe);
+            guard result is .some(c) else { return null; }
             return self.materialize(p, body, block$.get(), c, self.location(id));
         }
         _ outer = locals.explicit_block;
@@ -557,7 +630,7 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.BlockData source, ir.Type? hint, Int start
     ) {
-        if (!source.effects.is_empty()) { self.unsupported(id); return null; }
+        if (!self.supported_effects(source.effects)) { self.unsupported(id); return null; }
         if (!self.statements(p, body, block, locals, source, start)) { return null; }
         if (p.terminated(body, block$.get())) { return null; }
         guard source.tail_expr is .some(tail) else { return p.unit(body, block$.get(), self.location(id)); }
@@ -590,7 +663,7 @@ public struct Frontend: Movable {
         if (p.float_width(t) != null && unary.op == .negate) {
             return p.unary(body, block$.get(), p.floats.neg, value, t, loc);
         }
-        if (t == p.flag || t == p.functions.unit_type || p.float_width(t) != null) {
+        if (!p.numeric(t) || p.float_width(t) != null) {
             if (unary.op == .negate) { self.reject(id, "unary_numeric_operand_required", "expected number"); }
             else { self.reject(id, "unary_integer_operand_required", "expected integer"); }
             return null;
@@ -640,9 +713,16 @@ public struct Frontend: Movable {
             hint = p.scalar("Int64");
         }
         guard self.expression(p, body, block, locals, actual.value, hint) is .some(value) else { return null; }
+        return self.numeric_cast(p, body, block, id, value, target);
+    }
+
+    ir.Value? numeric_cast(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block,
+        ast.AstId id, ir.Value value, ir.Type target
+    ) {
         _ t = body.type_of(value);
-        if (t == p.flag || t == p.functions.unit_type) {
-            self.reject(actual.value, "numeric_operand_required", "numeric conversion expects a number");
+        if (!p.numeric(t) || !p.numeric(target)) {
+            self.reject(id, "numeric_operand_required", "numeric conversion expects a number");
             return null;
         }
         _ loc = self.location(id);
@@ -682,7 +762,7 @@ public struct Frontend: Movable {
         }
         _ loc = self.location(id);
         if comparison is .some(test) {
-            if (t == p.functions.unit_type || (t == flag && test != .eq && test != .ne)) {
+            if ((t != flag && !p.numeric(t)) || (t == flag && test != .eq && test != .ne)) {
                 self.reject(id, "numeric_operand_required", "expected numeric operands");
                 return null;
             }
@@ -702,15 +782,131 @@ public struct Frontend: Movable {
             self.reject(id, "integer_operand_required", "expected integer operands");
             return null;
         }
-        if (t == p.flag || t == p.functions.unit_type || other == p.flag || other == p.functions.unit_type) {
+        if (!p.numeric(t) || !p.numeric(other)) {
             if (op == .add || op == .sub || op == .mul || op == .div) {
                 self.reject(id, "numeric_operand_required", "expected numeric operands");
             } else { self.reject(id, "integer_operand_required", "expected integer operands"); }
             return null;
         }
         _ loc = self.location(id);
+        if (fp && operators.shift(op)) {
+            self.reject(id, "integer_operand_required", "shift requires integer operands");
+            return null;
+        }
         if (fp) { return p.compute(body, block$.get(), proto, left, right, loc); }
         return integer.binary(p, body, block, proto, left, right, loc);
+    }
+
+    /// 有位置的绑定沿用原地址。不可变 SSA 值在取址处物化为只读单元。
+    ir.Value? take_address(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId base, Bool writable
+    ) {
+        _ loc = self.location(base);
+        ir.Value? slot! = null;
+        if self.unit.get(base).data is .name_expr(_) {
+            if self.lookup(locals, base) is .some(binding) {
+                if binding is .local(v) && p.element(body.type_of(v)) != null { slot = v; }
+            } else if self.global_index(p, base) is .some(index) {
+                _ g = self.globals.get(index);
+                if g.syntax.mutable_binding && g.storage is .some(attr) {
+                    slot = p.address_of(body, block$.get(), attr, loc);
+                }
+            }
+        }
+        _ mutable = if slot is .some(address) { p.writable_slot(body, address) } else { false };
+        if (writable && !mutable) {
+            self.reject(base, "immutable_borrow_source", "mutable borrow requires writable storage");
+            return null;
+        }
+        if (slot == null) {
+            guard self.expression(p, body, block, locals, base, null) is .some(value) else { return null; }
+            if (p.pointer(body.type_of(value)) != null) { self.unsupported(base); return null; }
+            _ alloc = p.allocate(body.type_of(value), false);
+            ir.Value[1] input = [value];
+            _ op = body.append(p.ctx$.ref(), block$.get(), alloc, input[..], loc);
+            slot = body.result(op);
+        }
+        _ address = slot$.some();
+        _ element = p.element(body.type_of(address))$.some();
+        if (element == p.functions.unit_type || p.pointer(element) != null) { self.unsupported(base); return null; }
+        _ ptr = p.pointer_type(element, mutable);
+        _ raw = p.unary(body, block$.get(), p.memory.pointer, address, ptr, loc);
+        if (writable == mutable) { return raw; }
+        _ readonly = p.pointer_type(element, false);
+        return p.unary(body, block$.get(), p.memory.view, raw, readonly, loc);
+    }
+
+    ir.Value? implicit(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.ImplicitCallData call
+    ) {
+        if (call.optional_chain) { self.unsupported(id); return null; }
+        _ name = self.spelling(call.name);
+        _ writable = string.equal(name, "mut_ptr");
+        _ address = writable || string.equal(name, "ptr") || string.equal(name, "addr");
+        _ cast = string.equal(name, "as");
+        _ get = string.equal(name, "get");
+        _ set = string.equal(name, "set");
+        if (cast && call.args.length != 1) {
+            self.reject(call.name, "cast_type_arg_required", "cast requires a target type");
+            return null;
+        }
+        if ((address || cast) && !locals.in_unsafe) {
+            self.reject(call.name, "unsafe_call_requires_unsafe_context", "operation requires unsafe context");
+            return null;
+        }
+        if (address && call.args.length == 0) {
+            return self.take_address(p, body, block, locals, call.base, writable);
+        }
+        guard self.expression(p, body, block, locals, call.base, null) is .some(base) else { return null; }
+        _ loc = self.location(call.name);
+        _ t = body.type_of(base);
+        if cast && self.implicit_arg(call, true) is .some(type_id) {
+            guard self.value_type(p, type_id) is .some(target) else { self.unsupported(type_id); return null; }
+            if (p.pointer(t) != null && p.pointer(target) != null) {
+                return p.unary(body, block$.get(), p.memory.view, base, target, loc);
+            }
+            _ word = p.word;
+            if p.pointer(t) != null && arith.IntegerType.decode(p.ctx$.ref(), target) is .some(n) && n.width > 1 {
+                _ raw = p.unary(body, block$.get(), p.memory.to_int, base, word, loc);
+                return p.cast(body, block$.get(), raw, target, loc);
+            }
+            if p.pointer(target) != null && arith.IntegerType.decode(p.ctx$.ref(), t) is .some(n) && n.width > 1 {
+                _ raw = p.cast(body, block$.get(), base, word, loc);
+                return p.unary(body, block$.get(), p.memory.from_int, raw, target, loc);
+            }
+            return self.numeric_cast(p, body, block, id, base, target);
+        }
+        guard p.pointer(t) is .some(ptr) else {
+            if (get || set) { self.reject(id, "pointer_operation_base_required", "expected pointer receiver"); }
+            else { self.unsupported(id); }
+            return null;
+        }
+        if (ptr.element == p.functions.unit_type) {
+            self.reject(id, "void_pointer_operation_not_supported", "cannot access a Void pointer");
+            return null;
+        }
+        if (get && call.args.length == 0) {
+            return p.unary(body, block$.get(), p.memory.read, base, ptr.element, loc);
+        }
+        guard set && self.implicit_arg(call, false) is .some(rhs) else {
+            self.unsupported(id);
+            return null;
+        }
+        if (!ptr.writable) {
+            self.reject(id, "immutable_pointer_pointee", "pointer set requires mutable pointee type");
+            return null;
+        }
+        guard self.expression(p, body, block, locals, rhs, ptr.element) is .some(value) else { return null; }
+        if (body.type_of(value) != ptr.element) {
+            self.reject(rhs, "pointer_set_type_mismatch", "value does not match pointer element type");
+            return null;
+        }
+        ir.Value[2] inputs = [base, value];
+        _ store = p.store(t, ptr.element);
+        body.append(p.ctx$.ref(), block$.get(), store, inputs[..], loc);
+        return p.unit(body, block$.get(), loc);
     }
 
     ir.Value? expression(
@@ -722,7 +918,7 @@ public struct Frontend: Movable {
         if data is .tuple_expr(items) && items.length == 0 { return p.unit(body, block$.get(), loc); }
         if data is .literal(literal) { return self.literal(p, body, block$.get(), id, literal, hint, false); }
         if data is .unary(unary) { return self.unary_value(p, body, block, locals, id, unary, hint); }
-        if data is .name_expr(_) {
+        if data is .name_expr(_) || data is .name(_) {
             if self.lookup(locals, id) is .some(binding) {
                 if binding is .local(v) { return self.read(p, body, block$.get(), v, loc); }
                 if binding is .constant(c) { return self.materialize(p, body, block$.get(), c, loc); }
@@ -743,7 +939,10 @@ public struct Frontend: Movable {
         if data is .block(source) {
             if (source.is_comptime) { return self.comptime_block(p, body, block, locals, id, source, hint); }
             _ depth = locals.bindings.len();
+            _ outer = locals.in_unsafe;
+            locals.in_unsafe = outer || source.effects.has_unsafe;
             _ value = self.block_value(p, body, block, locals, id, source, hint, depth);
+            locals.in_unsafe = outer;
             locals.bindings.truncate(depth);
             return value;
         }
@@ -753,7 +952,14 @@ public struct Frontend: Movable {
                 branch.then_body, branch.else_body, hint);
         }
         if data is .binary(binary) { return self.binary_value(p, body, block, locals, id, binary, hint); }
+        if data is .implicit_call(call) { return self.implicit(p, body, block, locals, id, call); }
         guard data is .call(call) else { self.unsupported(id); return null; }
+        if self.bits_receiver(call) is .some(receiver) {
+            if (call.args.length != 0 || call.type_args.length != 0) { self.unsupported(id); return null; }
+            guard self.expression(p, body, block, locals, receiver, null) is .some(value) else { return null; }
+            guard p.bits_type(body.type_of(value)) is .some(raw) else { self.unsupported(id); return null; }
+            return p.unary(body, block$.get(), p.floats.bitcast, value, raw, loc);
+        }
         if (call.type_args.length != 0 || !(self.unit.get(call.callee).data is .name_expr(_))) {
             self.unsupported(id);
             return null;
@@ -774,6 +980,10 @@ public struct Frontend: Movable {
             return null;
         }
         _ f = self.functions.get(target.index);
+        if (f.requires_unsafe && !locals.in_unsafe) {
+            self.reject(id, "unsafe_call_requires_unsafe_context", "unsafe function call requires unsafe context");
+            return null;
+        }
         if (call.args.length != f.syntax.params.length) {
             self.reject(id, "argument_count_mismatch", "argument count does not match function signature");
             return null;
@@ -830,7 +1040,7 @@ public struct Frontend: Movable {
         ir.Value? before! = null;
         Bool shift! = false;
         if compound is .some(op) {
-            if (t == p.flag || t == p.functions.unit_type) {
+            if (!p.numeric(t)) {
                 return self.reject(id, "numeric_operand_required", "compound assignment requires a number");
             }
             shift = operators.shift(op);
@@ -838,7 +1048,7 @@ public struct Frontend: Movable {
         }
         ir.Type? hint = if shift { null } else { t };
         guard self.expression(p, body, block, locals, stmt.value, hint) is .some(rhs) else { return false; }
-        if (shift && (body.type_of(rhs) == p.flag || body.type_of(rhs) == p.functions.unit_type)) {
+        if (shift && !p.numeric(body.type_of(rhs))) {
             return self.reject(stmt.value, "integer_operand_required", "shift amount must be an integer");
         }
         if (!shift && body.type_of(rhs) != t) {
@@ -1041,7 +1251,7 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.BlockData source, Int start
     ) {
-        if (source.is_comptime || !source.effects.is_empty()) { return self.unsupported(id); }
+        if (source.is_comptime || !self.supported_effects(source.effects)) { return self.unsupported(id); }
         if (!self.statements(p, body, block, locals, source, start)) { return false; }
         if source.tail_expr is .some(tail) { return self.statement(p, body, block, locals, tail, start); }
         return true;
@@ -1069,7 +1279,10 @@ public struct Frontend: Movable {
                 return self.expression(p, body, block, locals, id, unit) != null;
             }
             _ depth = locals.bindings.len();
+            _ outer = locals.in_unsafe;
+            locals.in_unsafe = outer || source.effects.has_unsafe;
             _ ok = self.statement_block(p, body, block, locals, id, source, depth);
+            locals.in_unsafe = outer;
             locals.bindings.truncate(depth);
             return ok;
         }
@@ -1097,7 +1310,7 @@ public struct Frontend: Movable {
         }
         ir.Type? expected! = null;
         if local.type_ref is .some(t) && !(self.unit.get(t).data is .infer_type) {
-            expected = self.scalar_type(p, t);
+            expected = self.value_type(p, t);
             if (expected == null) { return self.unsupported(t); }
         }
         guard local.initializer is .some(rhs) else {
@@ -1114,9 +1327,8 @@ public struct Frontend: Movable {
             if (self.lookup(locals, local.name, start) != null) {
                 return self.reject(local.name, "duplicate_def", "duplicate binding");
             }
-            guard self.evaluate_value(p, rhs, expected, locals.bindings.slice()) is .some(c) else {
-                return false;
-            }
+            _ result = self.evaluate_value(p, rhs, expected, locals.bindings.slice(), in_unsafe = locals.in_unsafe);
+            guard result is .some(c) else { return false; }
             locals.bindings.add(Binding(name = local.name, value = .constant(c)));
             return true;
         }
@@ -1137,6 +1349,7 @@ public struct Frontend: Movable {
         ir.Region region = body.region(body.root(), 0);
         ir.Block block! = body.add_block(region, inputs.slice());
         FunctionScope locals! = FunctionScope(p.ctx.output(signature, 0));
+        locals.in_unsafe = f.requires_unsafe;
         for Int i in 0..params.length {
             _ id = self.unit.child_at(params, i);
             guard self.unit.get(id).data is .param(param) else { return self.unsupported(id); }

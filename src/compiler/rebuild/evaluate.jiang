@@ -4,10 +4,13 @@
 #end
 
 alias ir = import "../ir";
+alias arith = import "../dialect/core/arith";
 alias func = import "../dialect/core/func";
 alias list = import "../support/list.jiang";
 alias convert = import "./convert.jiang";
 alias scalar = import "./scalar.jiang";
+
+public enum AccessError: Copyable { expired, readonly }
 
 public enum Event: Copyable {
     call(ir.Symbol callee),
@@ -15,7 +18,15 @@ public enum Event: Copyable {
     trap(func.Failure reason),
     quota,
     global_access,
+    access_error(AccessError reason),
     unsupported,
+}
+
+/// 一次常量求值内的地址由所有调用帧共享。帧退出时作废本帧的单元，编号不复用。
+public struct Cell: Copyable {
+    public ir.Type element;
+    public UInt64 bits!;
+    public Bool live! = true;
 }
 
 public struct Frame: Movable {
@@ -68,7 +79,35 @@ public struct Frame: Movable {
         self.cursor = body.next(self.cursor)$.some();
     }
 
-    public Event run(Self&! self, convert.Pipeline& p, ir.Body& body, Int&! remaining) {
+    Event? access(
+        Self&! self, convert.Pipeline& p, ir.Body& body, list.ArrayList<Cell>&! cells, Bool write
+    ) {
+        _ op = self.cursor;
+        // 地址最低位保留原存储的只读限制，视图转换不会丢失这项限制。
+        _ raw = self.input(body, 0);
+        _ index = Int(raw >> 1);
+        Cell&! cell = cells.mut_ref_at(index);
+        if (!cell.live) { return Event.access_error(.expired); }
+        _ t = if write { body.type_of(body.input(op, 1)) } else { body.type_of(body.result(op)) };
+        if (cell.element != t) {
+            guard arith.scalar_width(p.ctx$.ref(), p.numbers, t) is .some(width) else {
+                return Event.trap(.invalid_cast);
+            }
+            if (arith.scalar_width(p.ctx$.ref(), p.numbers, cell.element) != width) {
+                return Event.trap(.invalid_cast);
+            }
+        }
+        if (write) {
+            if ((raw & 1) != 0) { return Event.access_error(.readonly); }
+            cell.bits = self.input(body, 1);
+            self.cursor = body.next(op)$.some();
+        } else { self.resume(body, cell.bits); }
+        return null;
+    }
+
+    public Event run(
+        Self&! self, convert.Pipeline& p, ir.Body& body, Int&! remaining, list.ArrayList<Cell>&! cells
+    ) {
         while (remaining$.get() > 0) {
             remaining$.set(remaining$.get() - 1);
             _ op = self.cursor;
@@ -83,26 +122,37 @@ public struct Frame: Movable {
                 self.collect(body, 0, body.input_count(op));
                 return .call(func.symbol(p.ctx$.ref(), body.attrs(op)[0])$.some());
             }
+            if (kind == p.memory.to_int || kind == p.memory.from_int) { return .trap(.invalid_cast); }
             if (kind == p.memory.globals.address_of) { return .global_access; }
-            if (kind == p.memory.alloc || kind == p.functions.unit) {
+            if (kind == p.functions.unit) {
                 self.cursor = body.next(op)$.some();
                 continue;
             }
-            // 已完成确定赋值检查。当前标量地址不逃逸，可直接按定义值编号读写位置。
-            if (kind == p.memory.store) {
-                _ bits = self.input(body, 1);
-                self.values.set(body.input(op, 0).index, bits);
-                self.cursor = body.next(op)$.some();
+            if (kind == p.memory.alloc || kind == p.memory.alloc_init) {
+                _ t = p.element(body.type_of(body.result(op)))$.some();
+                _ bits = if kind == p.memory.alloc_init { self.input(body, 0) } else { UInt64(0) };
+                _ index = cells.len();
+                cells.add(Cell(element = t, bits = bits));
+                self.resume(body, UInt64(index) << 1);
+                continue;
+            }
+            _ write = kind == p.memory.store || kind == p.memory.write;
+            if (write || kind == p.memory.load || kind == p.memory.read) {
+                if self.access(p, body, cells, write) is .some(error) { return error; }
+                continue;
+            }
+            if (kind == p.memory.pointer || kind == p.memory.view) {
+                UInt64 address! = self.input(body, 0);
+                if (kind == p.memory.pointer && !p.pointer(body.type_of(body.result(op)))$.some().writable) {
+                    address |= 1;
+                }
+                self.resume(body, address);
                 continue;
             }
             UInt64 a! = 0;
             UInt64 b! = 0;
             if (body.input_count(op) > 0) { a = self.input(body, 0); }
             if (body.input_count(op) > 1) { b = self.input(body, 1); }
-            if (kind == p.memory.alloc_init || kind == p.memory.load) {
-                self.resume(body, a);
-                continue;
-            }
             guard scalar.compute(p.ctx$.ref(), body, op, p.math, p.floats, a, b) is .some(bits) else {
                 return .unsupported;
             }
