@@ -537,7 +537,7 @@ IR 框架提供会话内的方言登记与函数体构造。
 即使值参数和结果完全相同，[不同类型的布局查询](../../test/rebuild/run/where_nested_layout.jiang)
 也能绑定到不同实例。模板中的移动语义由声明约束决定，整数实例保留相同的移动操作。
 
-内联类型约束和 `@where` 共用 [`jiang.sema` 的内建约束](../../src/compiler/dialect/jiang/sema/constraints.jiang)。
+内联类型约束和 `@where` 共用 [`jiang.sema` 的约束表示](../../src/compiler/dialect/jiang/sema/constraints.jiang)。
 `Movable` 为默认能力，`Copyable` 蕴含 `Movable`。`Mutable` 查询实参类型的顶层写入权限，
 局部变量是否可以重新赋值不影响结果。已知相反的能力在声明时报告。
 无约束形参转发给 `!Copyable` 时保留检查义务，绑定为[拥有者](../../test/rebuild/run/where_negative_owner.jiang)
@@ -591,7 +591,16 @@ IR 框架提供会话内的方言登记与函数体构造。
 [Equatable](../../test/rebuild/run/equality_dispatch.jiang) 的 `T.equal` 和直接比较在高层 IR 里共用需求符号。
 实例化后标量使用内建比较，显式实现的记录调用用户方法。
 聚合内部按存储结构比较，普通记录的结构比较能力不会自动满足 `Equatable` 约束。
-用户声明 Trait 与关联类型仍待接入。
+
+[用户声明的 Trait](../../src/compiler/rebuild/traits.jiang) 以声明符号标识。类型和形参的正向约束
+包含所有父项，[菱形继承](../../test/rebuild/run/trait_diamond.jiang)只保留一份共同需求。
+负约束排除指定的 Trait，允许单独实现它的父项。模块别名不创建新身份。
+类型必须显式声明实现，方法签名、接收者权限和返回借用契约在替换 `Self` 后比较。
+[默认方法](../../test/rebuild/run/trait_defaults.jiang)可调用其他需求，类型自己的同签名实现优先。
+
+[泛型调用](../../test/rebuild/run/trait_dispatch.jiang)在高层 IR 引用形参约束提供的需求，
+实例化后静态绑定实现符号。约束内的同名方法与普通成员共用重载决议。
+当前支持无泛型参数的 Trait 和需求方法。泛型需求方法、关联项、扩展实现和动态派发仍待接入。
 
 [函数与方法重载](../../src/compiler/dialect/jiang/sema/overload.jiang)共享名称，每个候选保留独立的签名和可见性。
 调用先检查标签、默认参数和约束，再按实参类型匹配。返回类型和返回借用契约不参与选择。

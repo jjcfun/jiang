@@ -31,6 +31,12 @@ cases="$cases|constant/run/(const_array_names|comptime_block_aggregate)"
 cases="$cases|constant/fail/const_array_(bool|negative|runtime_shadow)"
 cases="$cases|generic/fail/array_count_local_value_not_const_generic"
 cases="$cases|generic/run/recursive_instance_worklist"
+cases="$cases|generic/check/(call_and_where|explicit_self_trait_method|generic_param_duplicate_inline_where_bound)"
+cases="$cases|generic/check/(negative_trait_bound|trait_static_without_keyword|where_bound_(forwarded_call|method))"
+cases="$cases|generic/fail/(generic_param_inline_bound_unsatisfied|missing_trait_method_impl|trait_parent_cycle)"
+cases="$cases|generic/run/trait_(default_method_generic_bound|overloaded_default_method)"
+cases="$cases|lifetime/check/(implicit_trait_lifetime_contract|trait_self_lifetime_contract)"
+cases="$cases|lifetime/fail/trait_method_lifetime_contract_mismatch"
 cases="$cases|generic/run/(conditional_owner_method_constraint|generic_aggregate_equality|optional_payload_equality)"
 cases="$cases|generic/run/(equatable_reference_operator|generic_equatable_operator_dispatch)"
 cases="$cases|generic/fail/(conditional_owner_method_constraint_unsatisfied|generic_aggregate_equality_missing_bound)"
@@ -1176,6 +1182,16 @@ test "$(grep -c 'jiang.sema.call(.*@same::@T::@equal' "$work/equality.sema")" -e
 test "$(grep -c '^core.func.func(.*@same::@instance' "$work/equality.core")" -eq 2
 test "$(grep -c 'core.func.call(.*@Key::@equal' "$work/equality.core")" -eq 2
 if grep -Fq '@same::@T' "$work/equality.core"; then exit 1; fi
+
+# 抽象方法只在模板中保留需求符号。实例化后各调用必须指向实际接收者的方法。
+src=test/rebuild/run/trait_dispatch.jiang
+"$JIANGC" --function read --dump-sema -o "$work/trait.sema" "$src"
+grep -q 'jiang.sema.call(.*@read::@T::@get' "$work/trait.sema"
+"$JIANGC" --dump-core -o "$work/trait.core" "$src"
+test "$(grep -c '^core.func.func(.*@read::@instance' "$work/trait.core")" -eq 2
+test "$(grep -c 'core.func.call(.*@Left::@get' "$work/trait.core")" -eq 1
+test "$(grep -c 'core.func.call(.*@Right::@get' "$work/trait.core")" -eq 1
+if grep -Eq '@read::@T|[.]bound[.]|jiang.sema.param' "$work/trait.core"; then exit 1; fi
 
 # 落选模板不生成实例。隐式与显式绑定共享同一个二元重载实例。
 src=test/rebuild/run/overload_demand.jiang
