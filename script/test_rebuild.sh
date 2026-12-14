@@ -34,7 +34,8 @@ cases="$cases|generic/run/recursive_instance_worklist"
 cases="$cases|generic/check/(call_and_where|explicit_self_trait_method|generic_param_duplicate_inline_where_bound)"
 cases="$cases|generic/check/(negative_trait_bound|trait_static_without_keyword|where_bound_(forwarded_call|method))"
 cases="$cases|generic/fail/(generic_param_inline_bound_unsatisfied|missing_trait_method_impl|trait_parent_cycle)"
-cases="$cases|generic/run/trait_(default_method_generic_bound|overloaded_default_method)"
+cases="$cases|generic/run/trait_(default_method|default_method_generic_bound|overloaded_default_method)"
+cases="$cases|generic/run/(generic_trait_method_static_dispatch|generic_hasher_method)"
 cases="$cases|lifetime/check/(implicit_trait_lifetime_contract|trait_self_lifetime_contract)"
 cases="$cases|lifetime/fail/trait_method_lifetime_contract_mismatch"
 cases="$cases|generic/run/(conditional_owner_method_constraint|generic_aggregate_equality|optional_payload_equality)"
@@ -1192,6 +1193,16 @@ test "$(grep -c '^core.func.func(.*@read::@instance' "$work/trait.core")" -eq 2
 test "$(grep -c 'core.func.call(.*@Left::@get' "$work/trait.core")" -eq 1
 test "$(grep -c 'core.func.call(.*@Right::@get' "$work/trait.core")" -eq 1
 if grep -Eq '@read::@T|[.]bound[.]|jiang.sema.param' "$work/trait.core"; then exit 1; fi
+
+# 泛型需求先绑定接收者，再把方法实参转交实现。直接调用和泛型转发共享具体实例。
+src=test/rebuild/run/require_dispatch.jiang
+"$JIANGC" --function read --dump-sema -o "$work/require.sema" "$src"
+grep -q 'jiang.sema.call(.*@read::@K::@span[.]bound.*::@instance' "$work/require.sema"
+"$JIANGC" --dump-core -o "$work/require.core" "$src"
+test "$(grep -c '^core.func.func(.*@Left::@span::@instance' "$work/require.core")" -eq 1
+test "$(grep -c 'core.func.call(.*@Left::@span::@instance' "$work/require.core")" -eq 2
+test "$(grep -c 'core.func.call(.*@Right::@span::@instance' "$work/require.core")" -eq 1
+if grep -Eq '@read::@K|[.]bound[.]|jiang.sema.param' "$work/require.core"; then exit 1; fi
 
 # 落选模板不生成实例。隐式与显式绑定共享同一个二元重载实例。
 src=test/rebuild/run/overload_demand.jiang
