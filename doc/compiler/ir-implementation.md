@@ -177,6 +177,9 @@ done
   数组和切片按完整类型及逻辑字段值比较哨兵。叶子必须能用标量位模式表示。
   [求值时](../../test/rebuild/run/sentinel_product_field.jiang)可继续投影末项字段。
   [嵌套数组](../../test/rebuild/run/sentinel_product_nested.jiang)在生成 LLVM 时逐层补上物理末项。
+- [带载荷枚举](../../test/rebuild/run/sentinel_variant_global.jiang)和[可选值](../../test/rebuild/run/sentinel_variant_direct.jiang)
+  共用 `#core.aggregate.variant`。成员序号选择载荷类型，判别值按声明的整数位宽存储。
+  常量只保留活动成员的字段，[静态初值](../../test/rebuild/run/sentinel_variant_aligned.jiang)按目标布局补齐对齐和填充。
 - [Char](../../test/rebuild/run/literal_scalar.jiang) 使用 `core.aggregate.tag` 保留名义类型和 UInt32 表示。
   语法层检查转义及 Unicode 标量个数，Jiang 前端约束字节上下文、比较、模式与转换。
   `core.aggregate` 和 `core.mem` 只按底层整数位宽验证标签哨兵。
@@ -650,7 +653,7 @@ IR 框架提供会话内的方言登记与函数体构造。
 涉及额外清理、借用实参、裸指针、固定地址、默认参数、局部常量、编译期块或依赖实参的数组布局时，
 当前仍从共享 AST 构造具体操作。
 
-常量实参支持整数、浮点数、布尔、字符、无载荷枚举、只读字节串和可选值。
+常量实参支持整数、浮点数、布尔、字符、枚举、只读字节串和可选值。
 [记录、元组和定长数组](../../test/rebuild/run/const_product_nested.jiang)保留完整类型，按声明顺序保存字段值。
 [实例复用](../../test/rebuild/run/const_product_identity.jiang)与常量等式使用同一表示，忽略常量名、
 初始化顺序和常量池位置。模板中的读取保留形参符号，绑定后再构造具体值。

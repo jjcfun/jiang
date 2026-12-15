@@ -1613,6 +1613,18 @@ if grep -Fq 'jiang.sema' "$work/product_tail.core"; then exit 1; fi
 "$JIANGC" --emit-llvm -o "$work/product_tail.ll" "$src"
 grep -F 'constant [2 x { i64, i64 }]' "$work/product_tail.ll" | grep -Fq '{ i64 17, i64 25 } ]'
 
+src=test/rebuild/run/sentinel_variant_global.jiang
+"$JIANGC" --dump-core -o "$work/variant_tail.core" "$src"
+grep -Fq '#core.aggregate.variant<!core.aggregate.sum<' "$work/variant_tail.core"
+grep -Fq 'bits(117), 2, #core.aggregate.product<!core.aggregate.record<@E::@c,' "$work/variant_tail.core"
+if grep -Fq 'jiang.sema' "$work/variant_tail.core"; then exit 1; fi
+"$JIANGC" --emit-llvm -o "$work/variant_tail.ll" "$src"
+grep -Fq '{ i8 117, [2 x i64] [i64 17, i64 25] }' "$work/variant_tail.ll"
+"$JIANGC" --dump-core -o "$work/variant_keys.core" test/rebuild/run/sentinel_variant_identity.jiang
+test "$(grep -c '^core.func.func(.*@read::@instance' "$work/variant_keys.core")" -eq 3
+"$JIANGC" --dump-core -o "$work/null_keys.core" test/rebuild/run/sentinel_variant_null.jiang
+test "$(grep -c '^core.func.func(.*@read::@instance' "$work/null_keys.core")" -eq 2
+
 src=test/lang/generic/run/const_generic_array_param_identity.jiang
 "$JIANGC" --function first --dump-sema -o "$work/array_param.sema" "$src"
 grep -Fq '!jiang.sema.array<' "$work/array_param.sema"
