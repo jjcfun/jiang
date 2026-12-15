@@ -1732,6 +1732,16 @@ test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/array-loans.ir")"
 grep -Eq 'jiang[.]place[.]field[(].*#core[.]aggregate[.]index<1>' "$work/array-loans.sema"
 grep -Eq 'jiang[.]place[.]index[(].*[)]$' "$work/array-loans.sema"
 
+# 长度参数只控制循环次数，模板中保留一份元素析构，不释放数组自身。
+src=test/rebuild/run/specialization_array_drop.jiang
+"$JIANGC" --dump-resolution -o "$work/array-drop.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/array-drop.ir")" -eq 1
+"$JIANGC" --function drop --dump-sema -o "$work/array-drop.sema" "$src"
+test "$(grep -Fc 'jiang.ownership.drop(' "$work/array-drop.sema")" -eq 1
+grep -Fq 'jiang.place.index(' "$work/array-drop.sema"
+grep -Fq '@drop::@N' "$work/array-drop.sema"
+if grep -Fq 'jiang.ownership.heap_free(' "$work/array-drop.sema"; then exit 1; fi
+
 # 常量读写和哨兵读取消去检查，两个动态下标各保留一条越界路径。
 "$JIANGC" --dump-sema -o "$work/bounds.sema" test/rebuild/run/specialization_bounds.jiang
 "$JIANGC" --dump-core -o "$work/bounds.core" test/rebuild/run/specialization_bounds.jiang

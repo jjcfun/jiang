@@ -36,6 +36,9 @@
 同一块内的多次操作按程序顺序处理。[按值记录参数](../../test/rebuild/run/specialization_fields.jiang)
 按根位置和静态字段路径区分清理责任。重复投影共用状态，写回不能恢复[其他路径](../../test/rebuild/fail/specialization_fields.jiang)。
 [父级移动或覆盖](../../test/rebuild/run/specialization_cleanup_order.jiang)同时更新其下所有字段。
+整值移出再写回后，清理沿当前根位置重新取字段地址，写回前的旧指针仍然失效。
+[仅长度待绑定的数组](../../test/rebuild/run/specialization_array_drop.jiang)共用一个存活标志，
+按逻辑长度逆序析构元素。数组自身没有单独的堆分配，无需释放。
 外层自定义析构先于字段清理，禁止[单独移出字段](../../test/rebuild/fail/specialization_cleanup_order.jiang)。
 见[泛型与按需下降](ir-framework.md#泛型与按需下降)。
 
