@@ -29,6 +29,11 @@
 
 普通值隐式借用原位置，允许观察 Jiang 规则下对原位置的合法赋值。裸指针隐式复制并保留指向权限。
 显式 `[x]` 复制或移动，`[ref x]` 共享借用，`[ref! x]` 独占重借用。重借用不增加引用层数。
+[泛型显式借用](../../test/rebuild/run/specialization_closure_explicit.jiang)在环境中用
+`!jiang.ownership.capture<T>` 和 `!jiang.ownership.capture_mut<T>` 区分权限。闭包体按普通引用推导。
+例如实参是 `UInt8&` 时，0.6.1 的泛型 `[ref x]` 借用句柄所在位置，重建版借用 `UInt8` 目标。
+`[ref! x]` [不能提升共享引用的权限](../../test/rebuild/fail/specialization_closure_explicit.jiang)。
+
 0.6.1 对已有 `T&!` 的 `[ref x]` 允许写入，重建版按共享权限收窄，兼容性待确认。
 
 ## 调用边界与清理目标

@@ -4896,7 +4896,7 @@ public struct Frontend: Movable {
             guard checked.template.evaluation_at(p.ctx$.ref(), i) is .some(site) else { continue; }
             _ region = self.checked.ref_at(site.region).template$.ref();
             checked.template.storage.merge(region.storage$.ref());
-            for t in region.implicit_captures.slice() { checked.template.implicit_captures.add(t); }
+            for t in region.capture_types.slice() { checked.template.capture_types.add(t); }
             for t in region.closures.slice() { checked.template.closures.add(t); }
         }
         if (!checked.template.storage.empty()) {
@@ -5047,7 +5047,7 @@ public struct Frontend: Movable {
         self, convert.Pipeline&! p, Int checked, ir.Substitution&! mapping
     ) {
         _ template = self.checked.ref_at(checked).template$.ref();
-        for field in template.implicit_captures.slice() {
+        for field in template.capture_types.slice() {
             _ formal = mem.element_type(p.ctx$.ref(), field)$.some();
             _ t = mapping.apply(p.ctx$.mut_ref(), formal);
             if (mem.boxed(p.ctx$.ref(), t) != null || p.loan_access(t) == true) { return true; }
@@ -5156,7 +5156,12 @@ public struct Frontend: Movable {
     ) {
         for use in self.checked.ref_at(index).template.capture_uses.slice() {
             _ t = mapping.apply(p.ctx$.mut_ref(), use.source);
-            if (p.dependent(t) || self.capture_storage(p, use.mode, t) != use.storage) { return .rebuild; }
+            if (p.dependent(t)) { return .rebuild; }
+            // 待绑定的借用字段由 ownership 投影。显式裸指针捕获仍需核对源表达式的取址规则。
+            if (self.capture_storage(p, use.mode, t) != use.storage) {
+                if (use.storage != .address || p.pointer(t) != null
+                    || parametric.parameter_symbol(p.ctx$.ref(), use.source) == null) { return .rebuild; }
+            }
             if (use.storage == .snapshot && sema.contains_stack_callable(p.ctx$.ref(), t)) {
                 self.reject_at(use.location, "stack_fn_escape", "stack callable cannot be moved into an environment");
                 return .failed;
@@ -5396,7 +5401,7 @@ public struct Frontend: Movable {
     Bool bind_closures(
         Self&! self, convert.Pipeline&! p, Int checked, ast.AstId name, list.ArrayList<ir.Replacement>&! items
     ) {
-        _ pending = self.checked.ref_at(checked).template.implicit_captures.slice();
+        _ pending = self.checked.ref_at(checked).template.capture_types.slice();
         if (pending.length != 0) {
             ir.Substitution bound! = ir.Substitution(items.slice());
             for formal in pending {
@@ -10994,7 +10999,7 @@ public struct Frontend: Movable {
     /// 捕获计划已固定源声明。这里直接使用它的位置，不再按使用点拼写重新查找。
     ir.Value? capture_value(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope&! locals,
-        captures.Field field, ir.Type t, Bool snapshot, Bool implicit_parameter
+        captures.Field field, ir.Type t, Bool snapshot, Bool deferred_capture
     ) {
         _ item = locals.bindings.get(field.binding);
         _ id = ast.AstId(field.source);
@@ -11026,9 +11031,9 @@ public struct Frontend: Movable {
             address = self.addressable(p, body, block, v, loc);
             locals.own(item.scope, address, field.binding);
         }
-        if (implicit_parameter) {
+        if (deferred_capture) {
             _ d = p.ctx.signature(p.borrow).dialect;
-            _ loan = ownership.loans.capture_type(p.ctx$.mut_ref(), d, t);
+            _ loan = ownership.loans.capture_type(p.ctx$.mut_ref(), d, t, write);
             return p.unary(body, block, p.borrow, address, loan, loc);
         }
         return self.address_view(p, body, block, id, address, t, mutable, write, true);
@@ -11045,9 +11050,9 @@ public struct Frontend: Movable {
             _ binding = locals.bindings.get(field.binding).value;
             guard self.binding_type(p, body, binding) is .some(t) else { self.unsupported(name); return null; }
             _ storage = self.capture_storage(p, field.mode, t);
-            _ implicit_parameter = self.checking_template() && field.mode == .implicit
+            _ deferred_capture = self.checking_template() && field.mode != .snapshot
                 && parametric.parameter_symbol(p.ctx$.ref(), t) != null;
-            if (!implicit_parameter && self.checking_template() && p.dependent(t)) {
+            if ((!deferred_capture || field.mode != .implicit) && self.checking_template() && p.dependent(t)) {
                 locals.pending_captures.add(captures.Requirement(mode = field.mode, source = t,
                     storage = storage, location = self.location(name)));
             }
@@ -11056,7 +11061,7 @@ public struct Frontend: Movable {
                 self.reject(name, "stack_fn_escape", "stack callable cannot be moved into an environment");
                 return null;
             }
-            guard self.capture_value(p, body, block$.get(), locals, field, t, snapshot, implicit_parameter)
+            guard self.capture_value(p, body, block$.get(), locals, field, t, snapshot, deferred_capture)
                 is .some(handle) else { return null; }
             _ v = if !snapshot && field.mode != .exclusive {
                 self.shared_handle(p, body, block$.get(), handle, self.location(name))
@@ -11094,7 +11099,7 @@ public struct Frontend: Movable {
             self.functions.mut_ref_at(index).lambda_template = checked;
             _ enclosing = self.active$.some().index;
             self.record_definition(p, enclosing, f, body, locals, moves$.ref(), start);
-            if (!self.checked.ref_at(checked).template.implicit_captures.empty()) {
+            if (!self.checked.ref_at(checked).template.capture_types.empty()) {
                 list.ArrayList<(ast.AstId, Bool)> environment! = list.ArrayList<(ast.AstId, Bool)>(fields.length);
                 for item in fields {
                     guard item.value is .environment(_, indirect) else { return false; }
@@ -12428,6 +12433,18 @@ public struct Frontend: Movable {
         return true;
     }
 
+    /// 显式捕获在环境中保留待绑定的字段类型，闭包体按普通借用进行推导。
+    ir.Value capture_view(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, ir.Value field, ast.AstId name
+    ) {
+        _ t = body.type_of(field);
+        if (!ownership.loans.is_capture(p.ctx$.ref(), t)) { return field; }
+        _ loc = self.location(name);
+        _ loan = p.loan(p.referent(t)$.some(), p.loan_access(t) == true);
+        _ address = p.dereference(body, block, field, loc);
+        return p.unary(body, block, p.borrow, address, loan, loc);
+    }
+
     Bool build(Self&! self, convert.Pipeline&! p, Declaration f, ir.Body&! body, FunctionScope&! locals) {
         guard f.block is .some(node) else { return self.unsupported(f.name); }
         guard self.unit().get(node).data is .block(source) else { return self.unsupported(node); }
@@ -12455,7 +12472,10 @@ public struct Frontend: Movable {
                     if (indirect) {
                         _ slot = p.dereference(body, block, field, self.location(name));
                         locals.bindings.set(i, Binding(name = name, value = .fixed(slot)));
-                    } else if (!self.bind(p, body, block, locals, name, field, false, true, start)) { return false; }
+                    } else {
+                        _ view = self.capture_view(p, body, block, field, name);
+                        if (!self.bind(p, body, block, locals, name, view, false, true, start)) { return false; }
+                    }
                     continue;
                 }
                 _ slot = p.field_address(body, block, base, n, self.location(name));
@@ -12471,7 +12491,7 @@ public struct Frontend: Movable {
                 _ op = body.append(p.ctx$.ref(), block, read, args[..], self.location(name));
                 _ value = body.result(op);
                 Bound local = if indirect { .fixed(p.dereference(body, block, value, self.location(name))) }
-                    else { .local(value) };
+                    else { .local(self.capture_view(p, body, block, value, name)) };
                 locals.bindings.set(i, Binding(name = name, value = local));
             }
         }
