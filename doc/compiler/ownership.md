@@ -60,6 +60,8 @@
 当前实现把未绑定形参视为一个抽象借用位置。共享引用及携带借用的可移动聚合值在无需析构、
 操作不变时复用模板，按实例展开借用来源并复核函数体。[整值转移](../../test/rebuild/run/specialization_cleanup.jiang)要求每个正常出口都移出该值，
 且临时结果唯一交给返回值、按值调用或另一个已验证位置。可证明时清理责任随值转移。
+[间接调用](../../test/rebuild/run/specialization_closure_indirect.jiang)的函数指针只描述签名。
+检查实际传入的值时跳过被调对象，返回的临时值沿用直接调用的转移证明。闭包环境中真正捕获的字段仍按各自类型检查。
 [固定地址实参](../../test/rebuild/run/specialization_address.jiang)只通过普通裸指针或借用访问时，
 可复用模板。证明覆盖所有基本块的参数和操作结果。整值即使在所有出口前都已交付，
 仍发生了按值转移。[求值区域](../../test/rebuild/run/specialization_address_region.jiang)独立检查自己的位置和清理责任。
