@@ -1290,6 +1290,13 @@ grep -Eq 'selected_call.*candidate<@read, 2, 0, 2>.*candidate<@read.1, 2, 0, 2>.
 "$JIANGC" --dump-resolution -o "$calls" test/rebuild/run/overload_context.jiang
 grep -Fq 'selected_call() #jiang.sema.overloads<#jiang.sema.candidate<@add, 2, 0, 2, 2>>' "$calls"
 if grep -Fq 'jiang.sema.overload(' "$calls"; then exit 1; fi
+"$JIANGC" --dump-resolution -o "$calls" test/rebuild/run/fn_effect_overload.jiang
+grep -Eq 'function_ref.*probe<.*unsafe.*signatures<.*@plain,' "$calls"
+grep -Eq 'selected_ref.*take_address<.*unsafe.*signatures<.*@value,.*unsafe' "$calls"
+"$JIANGC" --dump-resolution -o "$calls" test/rebuild/run/named_callback_apply.jiang
+grep -Eq 'selected_ref.*take_address<.*contract<.*life<.*signatures<.*@pick,.*contract<.*life<' "$calls"
+"$JIANGC" --dump-resolution -o "$calls" test/lang/function/run/function_pointer_overload.jiang
+test "$(grep -c 'selected_ref.*take_address<.*signatures<.*@Meter::@value,' "$calls")" -eq 4
 nominal="$work/nominal.ir"
 "$JIANGC" --dump-resolution -o "$nominal" test/rebuild/run/where_shape_extension.jiang
 grep -Eq 'nominal_instance.*nominal<@Pair::@instance.*arguments<.*const_arg<.*bits\(42\)' "$nominal"

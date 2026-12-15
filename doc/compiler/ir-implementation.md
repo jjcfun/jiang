@@ -357,7 +357,10 @@ done
   `jiang.ownership` 按形参和借用位置追踪返回来源、验证参数间的寿命约束。接收者内部来源合并到擦除借用，
   其余形参保留[字段精度](../../test/rebuild/run/dynamic_return_field.jiang)。契约参与类型匹配，不占 ABI 参数。
 - [同步 `RawFn`](../../test/rebuild/run/raw_fn_eval.jiang) 用 `!core.func.pointer` 表示结果、有序形参和调用效果。
-  `jiang.sema.address` 按目标签名选择函数，`call_indirect` 将函数值作为首个操作数。
+  [函数值选择](../../src/compiler/dialect/jiang/sema/overload.jiang)将查询图中的 `jiang.sema.function_ref`
+  按有序形参、结果、调用效果和声明契约解析为 `jiang.sema.selected_ref`。试探不登记借用来源，未命中时保留请求。
+  实际取值只有一个声明时沿用其类型，在使用点检查不匹配。选中后登记契约和写回摘要。
+  函数体中的 `jiang.sema.address` 取得函数地址，`call_indirect` 将函数值作为首个操作数。
   两者沿用 `core.func` 与 LLVM 的转换路径。编译期按签名找到同一份函数体，函数地址不能随常量离开求值区域。
   [独占实参](../../test/rebuild/fail/raw_fn_overlap.jiang)和直接调用共用冲突检查。
 - [同步非捕获闭包](../../test/rebuild/run/callable_owner.jiang)用独立的名义记录保存入口指针。
