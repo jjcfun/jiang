@@ -657,7 +657,9 @@ IR 框架提供会话内的方言登记与函数体构造。
    编译期执行和运行期发射都要满足相同的所有权义务。
 
 [语义方言的模板转换](../../src/compiler/dialect/jiang/sema/specialization.jiang)记录调用和查询的操作编号。
-实例化时，方言读取已绑定的常量，并向宿主请求调用目标和具体类型的目标布局。
+函数体和编译期区域使用同一实例化流程。方言按操作顺序直接解析已绑定常量，
+遇到调用、布局和编译期求值时等待宿主答复。依赖未就绪时保留当前请求，不发布部分改写的函数体。
+每个区域独立收集改写结果，嵌套区域只继承外层形参和函数身份。
 在模板副本上按结果类型将查询改写为 `core.arith.constant` 或 `core.arith.fconstant`，保留操作位置和 SSA 使用链。
 [浮点实参](../../test/rebuild/run/specialization_float.jiang)与普通常量共用位模式编码，转发时不再舍入。
 [缺少查询结果](../../test/compiler/ir/framework/run/specialization.jiang)时不发布副本。
