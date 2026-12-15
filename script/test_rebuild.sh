@@ -1495,6 +1495,8 @@ if grep -Fq '@unused' "$work/demand.core"; then exit 1; fi
 
 "$JIANGC" --function width --dump-sema -o "$work/width.sema" test/rebuild/run/generic_function_layout.jiang
 grep -Fq 'jiang.sema.layout(' "$work/width.sema"
+test "$(grep -c 'jiang.sema.comptime_read(' "$work/width.sema")" -eq 2
+test "$(grep -c '^jiang.sema.comptime(' "$work/width.sema")" -eq 2
 "$JIANGC" --dump-core -o "$work/width.core" test/rebuild/run/generic_function_layout.jiang
 if grep -Fq 'jiang.sema.layout(' "$work/width.core"; then exit 1; fi
 
@@ -1825,6 +1827,24 @@ if grep -Eq 'jiang.sema.comptime|core.func.(call|initializer)' "$work/folded.cor
 "$JIANGC" --dump-comptime -o "$work/demand.ir" test/rebuild/run/comptime_pass_demand.jiang
 grep -Fq 'core.func.func() #core.func.signature<@next,' "$work/demand.ir"
 if grep -Fq 'core.func.func() #core.func.signature<@unused,' "$work/demand.ir"; then exit 1; fi
+# 模板保留求值区域。只查询声明不执行断言，实例绑定后必须执行未使用的局部常量。
+src=test/rebuild/run/comptime_template_chain.jiang
+"$JIANGC" --function calculate --dump-sema -o "$work/deferred.sema" "$src"
+test "$(grep -c 'jiang.sema.comptime_read(' "$work/deferred.sema")" -eq 3
+test "$(grep -c '^jiang.sema.comptime(' "$work/deferred.sema")" -eq 3
+grep -Fq 'jiang.sema.const_read(' "$work/deferred.sema"
+"$JIANGC" --dump-comptime -o "$work/deferred.ir" "$src"
+test "$(grep -c '^core.func.initializer(' "$work/deferred.ir")" -eq 6
+"$JIANGC" --dump-core -o "$work/deferred.core" "$src"
+grep -Fq 'bits(42)' "$work/deferred.core"
+if grep -Eq 'jiang.sema.|core.func.call.*@inc,' "$work/deferred.core"; then exit 1; fi
+src=test/rebuild/fail/comptime_template_assert.jiang
+"$JIANGC" --function positive --check "$src"
+if "$JIANGC" --dump-comptime -o "$work/partial.ir" "$src" 2>"$work/deferred.err"; then exit 1; fi
+test ! -e "$work/partial.ir"
+grep -Fxq comptime_assertion_failed "$work/deferred.err"
+grep -Fq 'comptime_template_assert.jiang:6:36' "$work/deferred.err"
+
 # 两个实例分别求值一次。默认参数中的局部常量与显式块是两个独立的请求。
 for kind in env field frame; do
   "$JIANGC" --dump-comptime -o "$work/$kind.ir" "test/rebuild/run/comptime_cache_$kind.jiang"

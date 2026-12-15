@@ -4566,28 +4566,67 @@ public struct Frontend: Movable {
         return value;
     }
 
+    Bool build_initializer(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, FunctionScope&! locals, ast.AstId id, Binding[]& outer
+    ) {
+        ir.Type[0] empty = [];
+        _ region = body.region(body.root(), 0);
+        ir.Block block! = body.add_block(region, empty[..]);
+        locals.extent = id;
+        locals.evaluating = true;
+        locals.selecting = locals.result == p.namespace_type;
+        // 保留同名遮蔽，但不能把外层函数的 SSA 值带入独立的求值区域。
+        for item in outer {
+            if item.value is .constant(_) || item.value is .captured(_) { locals.bindings.add(item); }
+            else if item.value is .deferred(_, c) && self.checking_template() {
+                locals.bindings.add(Binding(name = item.name, value = .argument(c)));
+            } else { locals.bindings.add(Binding(name = item.name, value = .runtime)); }
+        }
+        _ ok = self.return_value(p, body, block$.mut_ref(), locals, id, id);
+        return ok && self.store.diagnostics.empty();
+    }
+
+    Bool can_defer(self, convert.Pipeline& p, FunctionScope& locals, ir.Type t) {
+        guard !locals.evaluating && !locals.anonymous && self.active is .some(scope)
+            && scope.binding == null && self.templates.get(scope.index).checking else { return false; }
+        return !self.templates.get(scope.index).rebuild && (t == p.flag || p.numeric(t));
+    }
+
+    /// 模板只构造和检查区域。每个实例在读取点执行已绑定的区域，再将结果替换为公共常量。
+    ir.Value? defer_evaluation(
+        Self&! self, convert.Pipeline&! p, ir.Body&! parent, ir.Block block, FunctionScope&! outer,
+        ast.AstId id, ir.Type t, ast.AstId? name = null
+    ) {
+        _ loc = self.location(id);
+        ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.comptime_region, loc);
+        FunctionScope locals! = FunctionScope(t);
+        locals.in_unsafe = outer.in_unsafe;
+        if (!self.build_initializer(p, body$.mut_ref(), locals$.mut_ref(), id, outer.bindings.slice())
+            || !self.validate(p, body$.mut_ref(), .check, locals.scopes.slice(), requested = t)) { return null; }
+        _ index = self.checked.len();
+        _ d = sema.dialect(p.ctx$.mut_ref());
+        _ value = sema.specialization.read_evaluation(p.ctx$.mut_ref(), d, parent, block, index, t, loc);
+        sema.ConstArg? parameter! = null;
+        if name is .some(binding) {
+            _ c = self.local_constant(p, parent, self.active$.some().index, binding, value);
+            outer.bindings.add(Binding(name = binding, value = .deferred(value, c)));
+            parameter = c;
+        }
+        _ request = generics.Evaluation(expression = id, local = parameter, in_unsafe = outer.in_unsafe);
+        self.checked.add(generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(), request));
+        return value;
+    }
+
     scalar.Constant? initializer(
         Self&! self, convert.Pipeline&! p, ast.AstId id, ir.Type? expected, Binding[]& outer,
         Bool global_initializer, Bool in_unsafe, ir.Type?&!? pending
     ) {
         _ loc = self.location(id);
         ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.comptime_region, loc);
-        ir.Type[0] empty = [];
-        _ region = body.region(body.root(), 0);
-        ir.Block block! = body.add_block(region, empty[..]);
         FunctionScope locals! = FunctionScope(expected);
-        locals.extent = id;
-        locals.evaluating = true;
-        locals.selecting = expected == p.namespace_type;
         locals.global_initializer = global_initializer;
         locals.in_unsafe = in_unsafe;
-        // 保留同名遮蔽，但不能把外层函数的 SSA 值带入独立的求值区域。
-        for item in outer {
-            if item.value is .constant(_) || item.value is .captured(_) { locals.bindings.add(item); }
-            else { locals.bindings.add(Binding(name = item.name, value = .runtime)); }
-        }
-        _ ok = self.return_value(p, body$.mut_ref(), block$.mut_ref(), locals$.mut_ref(), id, id);
-        if (!ok || !self.store.diagnostics.empty()) { return null; }
+        if (!self.build_initializer(p, body$.mut_ref(), locals$.mut_ref(), id, outer)) { return null; }
         _ t = locals.result$.some();
         if pending$.move() is .some(slot) && self.checking_template()
             && sema.specialization.symbolic(p.ctx$.ref(), p.ctx.signature(p.source.func).dialect, body$.ref()) {
@@ -4667,7 +4706,7 @@ public struct Frontend: Movable {
         return ir.Body.create(p.ctx$.mut_ref(), p.source.func, self.location(f.name, f.owner), attrs[..]);
     }
 
-    /// 默认值、局部常量和编译期块在绑定后有独立的求值边界，暂时保留具体构图路径。
+    /// 需要重新检查存储、借用或依赖类型时，在绑定后构造具体操作。
     Void require_rebuild(Self&! self) {
         if self.active is .some(scope) && scope.binding == null && self.templates.get(scope.index).checking {
             self.templates.mut_ref_at(scope.index).rebuild = true;
@@ -4801,6 +4840,64 @@ public struct Frontend: Movable {
         return self.instance(p, loc, scope.index, binding);
     }
 
+    scalar.Constant? evaluate_bound(
+        Self&! self, convert.Pipeline&! p, Int index, ir.Type t, ast.AstId id, ir.Replacement[]& bindings,
+        ir.Substitution&! mapping, map.WyHashMap<Int, ir.Attribute>& values
+    ) {
+        list.ArrayList<ir.Replacement> items! = list.ArrayList<ir.Replacement>();
+        for item in bindings { items.add(item); }
+        for Int i in 0..self.checked.ref_at(index).template.count() {
+            _ site = self.checked.ref_at(index).template.request(p.ctx$.mut_ref(), mapping, i, values);
+            if (!self.resolve_site(p, site, mapping, items$.mut_ref())) { return null; }
+        }
+        ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.comptime_region, self.location(id));
+        if (!p.instantiate(self.checked.ref_at(index).template$.ref(), items.slice(), body$.mut_ref())) {
+            self.reject(id, "invalid_comptime_region", "cannot specialize compile-time region");
+            return null;
+        }
+        ownership.loans.Scope[0] empty = [];
+        if (!self.validate(p, body$.mut_ref(), .core_ir, empty[..], checked = index, requested = t)) { return null; }
+        return self.fold_comptime(p, body$.ref(), id, t, false);
+    }
+
+    Bool resolve_evaluation(
+        Self&! self, convert.Pipeline&! p, ir.Symbol instance, sema.specialization.Evaluation site,
+        ir.Substitution&! mapping, map.WyHashMap<Int, ir.Attribute>&! values, list.ArrayList<ir.Replacement>&! items,
+        Int base
+    ) {
+        _ index = site.region;
+        _ t = site.result;
+        _ loc = site.location;
+        guard index < self.checked.len() && self.checked.ref_at(index).evaluation is .some(request) else {
+            return self.reject_at(loc, "invalid_comptime_region", "missing template evaluation");
+        }
+        _ id = request.expression;
+        _ key = EvaluationKey(instance = instance, expression = id.index, expected = t, in_unsafe = request.in_unsafe);
+        scalar.Constant value;
+        if self.evaluated.get(key) is .some(cached) { value = cached$.get(); }
+        else {
+            if (self.evaluation_depth >= 128) {
+                return self.reject_at(loc, "comptime_recursion_limit", "constant dependency depth exceeded");
+            }
+            self.evaluation_depth += 1;
+            _ result = self.evaluate_bound(p, index, t, id, items.slice()[..base], mapping, values);
+            self.evaluation_depth -= 1;
+            guard result is .some(c) else { return false; }
+            self.evaluated.set(key, c);
+            value = c;
+        }
+        guard arith.scalar_literal(p.ctx$.mut_ref(), t, value.bits) is .some(literal) else {
+            return self.reject_at(loc, "invalid_comptime_region", "expected a scalar result");
+        }
+        items.add(.attribute(site.query, literal));
+        if request.local is .some(param) {
+            _ d = sema.dialect(p.ctx$.mut_ref());
+            _ c = sema.ConstArg.literal(p.ctx$.mut_ref(), d, t, value.bits)$.some();
+            values.set(param.value.index, c.value);
+        }
+        return true;
+    }
+
     Bool specialize_body(
         Self&! self, convert.Pipeline&! p, Declaration f, ir.Body&! body, Output output,
         generics.Template source, sema.Instance binding
@@ -4816,9 +4913,15 @@ public struct Frontend: Movable {
             FunctionScope locals! = FunctionScope(p.ctx.output(p.ctx.signature(f.call), 0));
             return self.build_checked(p, f, body, output, locals$.mut_ref());
         }
+        _ base = items.len();
+        map.WyHashMap<Int, ir.Attribute> values! = map.WyHashMap<Int, ir.Attribute>();
         for Int i in 0..self.checked.ref_at(checked).template.count() {
             _ site = self.checked.ref_at(checked).template.request(p.ctx$.mut_ref(), mapping$.mut_ref(), i);
-            if (!self.resolve_site(p, site, mapping$.mut_ref(), items$.mut_ref())) { return false; }
+            if site is .evaluate(request) {
+                _ instance = func.symbol(p.ctx$.ref(), f.signature)$.some();
+                if (!self.resolve_evaluation(p, instance, request, mapping$.mut_ref(),
+                    values$.mut_ref(), items$.mut_ref(), base)) { return false; }
+            } else if (!self.resolve_site(p, site, mapping$.mut_ref(), items$.mut_ref())) { return false; }
         }
         // 已检查的控制流和初始化状态在同构替换下保持不变。无借用时，验证被调实例即可完成查询。
         if (output == .check && f.contract == .absent && !self.checked.ref_at(checked).uses_loans) {
@@ -6881,7 +6984,10 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.BlockData source, ir.Type? hint
     ) {
-        self.require_rebuild();
+        if hint is .some(t) && self.can_defer(p, locals, t) {
+            return self.defer_evaluation(p, body, block$.get(), locals, id, t);
+        }
+        if (!locals.evaluating) { self.require_rebuild(); }
         if (!locals.evaluating && !self.checking_template()) {
             _ result = self.evaluate_local(p, locals, id, hint);
             guard result is .some(c) else { return null; }
@@ -9121,7 +9227,7 @@ public struct Frontend: Movable {
         guard data is .named_type(named) && named.args.length == 0 else { return null; }
         _ name = self.spelling(named.path);
         if scope is .some(locals) && self.lookup_name(locals, name, 0) is .some(bound) {
-            if bound is .deferred(_, parameter) { return parameter; }
+            if bound is .deferred(_, parameter) { self.require_rebuild(); return parameter; }
             if bound is .argument(parameter) { return parameter; }
             guard bound is .constant(c) else { return null; }
             return self.stored_argument(p, c);
@@ -11491,7 +11597,13 @@ public struct Frontend: Movable {
             return self.bind(p, body, block$.get(), locals, local.name, slot, false, false, start);
         }
         // 模板只检查初始化表达式。类型布局和泛型调用在实际绑定后才可执行。
-        if (local.is_const) { self.require_rebuild(); }
+        if local.is_const && expected is .some(t) && self.can_defer(p, locals, t) {
+            if (self.lookup(locals, local.name, start) != null) {
+                return self.reject(local.name, "duplicate_def", "duplicate binding");
+            }
+            return self.defer_evaluation(p, body, block$.get(), locals, rhs, t, local.name) != null;
+        }
+        if (local.is_const && !locals.evaluating) { self.require_rebuild(); }
         if (local.is_const && !locals.evaluating && !self.checking_template()) {
             if (self.lookup(locals, local.name, start) != null) {
                 return self.reject(local.name, "duplicate_def", "duplicate binding");
@@ -11780,6 +11892,18 @@ public struct Frontend: Movable {
         return true;
     }
 
+    Void dump_template(self, ir.Context& ctx, Int index, std.StringBuilder&! text) {
+        _ template = self.checked.ref_at(index).template$.ref();
+        text.append(ir.format_body(ctx, template.source$.ref()).bytes());
+        for Int i in 0..template.count() {
+            guard template.evaluation_at(ctx, i) is .some(site) else { continue; }
+            text.append("// ");
+            ir.write_attribute(text, ctx, site.query);
+            text.append("\n");
+            text.append(ir.format_body(ctx, self.checked.ref_at(site.region).template.source$.ref()).bytes());
+        }
+    }
+
     Bool lower_global(
         Self&! self, convert.Pipeline&! p, ir.Attribute binding, scalar.Constant? initializer,
         ir.Location loc, Output output, std.StringBuilder&! text, reachability.Program&! program
@@ -11843,8 +11967,7 @@ public struct Frontend: Movable {
             if (!self.check_template(p, scope.index)) { return false; }
             if (output == .sema_ir) {
                 _ i = self.templates.get(scope.index).checked$.some();
-                _ dump = ir.format_body(p.ctx$.ref(), self.checked.ref_at(i).template.source$.ref());
-                text.append(dump.bytes());
+                self.dump_template(p.ctx$.ref(), i, text);
             }
             return true;
         }

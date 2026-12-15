@@ -5,7 +5,9 @@
 
 import ir;
 import arith;
+alias string = import "../../../support/string.jiang";
 alias params = import "./parameters.jiang";
+alias map = import "../../../support/map.jiang";
 alias list = import "../../../support/list.jiang";
 
 /// 独立求值区域的词法身份。实例符号已区分接收者、类型、常量实参和所选实现。
@@ -29,21 +31,63 @@ public struct EvaluationKey: Copyable, Hashable, Equatable {
     }
 }
 
+/// 模板内的结果读取引用同一会话中的独立 comptime 区域。实例化前不能作为普通常量下降。
+Int check_evaluation(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    _ sig = ctx.signature(op);
+    if (attrs.length != 1 || ctx.dialect_of(attrs[0]).index != sig.dialect.index
+        || !string.equal(ctx.attribute_name(attrs[0]), "request")) { return 1; }
+    _ args = ctx.arguments(attrs[0]);
+    guard args.length == 2 && args[0] is .integer(i) && i >= 0
+        && args[1] == ir.Parameter.type_ref(ctx.output(sig, 0)) else { return 2; }
+    _ t = ctx.output(sig, 0);
+    if (arith.IntegerType.decode(ctx, t) == null && arith.float_width(ctx, t) == null) { return 3; }
+    return 0;
+}
+
+public ir.Value read_evaluation(
+    ir.Context&! ctx, ir.Dialect d, ir.Body&! body, ir.Block block, Int index, ir.Type t, ir.Location loc
+) {
+    ir.Type[0] inputs = [];
+    ir.Type[1] outputs = [t];
+    ir.OperationName op;
+    if ctx.lookup_operation(d, "comptime_read") is .some(known) {
+        op = ctx.specialize(known, inputs[..], outputs[..]);
+    } else {
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> check = check_evaluation;
+        op = ctx.define(d, "comptime_read", .pure, inputs[..], outputs[..], verifier = check)$.some();
+    }
+    ir.Parameter[2] request = [.integer(index), .type_ref(t)];
+    ir.Attribute[1] attrs = [ctx.attribute(d, "request", request[..])];
+    ir.Value[0] empty = [];
+    _ use = body.append(ctx, block, op, empty[..], loc, attrs[..]);
+    return body.result(use);
+}
+
 /// 尚未绑定的查询阻止编译期执行。普通调用可以在模板内直接求值。
 public Bool symbolic(ir.Context& ctx, ir.Dialect d, ir.Body& body) {
     _ layout = ctx.lookup_operation(d, "layout");
     _ constant = ctx.lookup_operation(d, "const_read");
+    _ evaluation = ctx.lookup_operation(d, "comptime_read");
     for Int i in 1..body.operation_count() {
         _ name = ctx.prototype(body.name(body.operation(i)));
-        if (name == layout || name == constant) { return true; }
+        if (name == layout || name == constant || name == evaluation) { return true; }
     }
     return false;
+}
+
+/// 读取点与独立区域共享结果类型，诊断保留读取点的位置。
+public struct Evaluation: Copyable {
+    public ir.Attribute query;
+    public Int region;
+    public ir.Type result;
+    public ir.Location location;
 }
 
 public enum Request: Copyable {
     call(ir.Attribute signature, ir.Location location),
     layout(ir.Attribute query, ir.Type actual, ir.Location location),
     constant(ir.Replacement replacement),
+    evaluate(Evaluation request),
     unbound(ir.Location location),
 }
 
@@ -53,25 +97,41 @@ public struct Template: Movable {
     list.ArrayList<Int> sites;
     ir.OperationName call;
     ir.OperationName? layout;
+    ir.OperationName? evaluation;
 
     public init(self, ir.Context& ctx, ir.OperationName call, ir.Body body) {
         _ d = ctx.signature(call).dialect;
         _ layout = ctx.lookup_operation(d, "layout");
         _ constant = ctx.lookup_operation(d, "const_read");
+        _ evaluation = ctx.lookup_operation(d, "comptime_read");
         list.ArrayList<Int> sites! = list.ArrayList<Int>();
         for Int i in 1..body.operation_count() {
             _ name = ctx.prototype(body.name(body.operation(i)));
-            if (name == call || name == constant || name == layout) { sites.add(i); }
+            if (name == call || name == constant || name == layout || name == evaluation) { sites.add(i); }
         }
         self.call = call;
         self.layout = layout;
+        self.evaluation = evaluation;
         self.sites = sites;
         self.source = body;
     }
 
     public Int count(self) { return self.sites.len(); }
 
-    public Request request(self, ir.Context&! ctx, ir.Substitution&! mapping, Int index) {
+    public Evaluation? evaluation_at(self, ir.Context& ctx, Int index) {
+        _ op = self.source.operation(self.sites.get(index));
+        if (ctx.prototype(self.source.name(op)) != self.evaluation) { return null; }
+        _ attrs = self.source.attrs(op);
+        if (check_evaluation(ctx, self.source.name(op), attrs) != 0) { return null; }
+        guard ctx.arguments(attrs[0])[0] is .integer(i) else { return null; }
+        return Evaluation(query = attrs[0], region = i, result = self.source.type_of(self.source.result(op)),
+            location = self.source.location(op));
+    }
+
+    public Request request(
+        self, ir.Context&! ctx, ir.Substitution&! mapping, Int index,
+        map.WyHashMap<Int, ir.Attribute>&? locals = null
+    ) {
         _ op = self.source.operation(self.sites.get(index));
         _ name = ctx.prototype(self.source.name(op));
         _ loc = self.source.location(op);
@@ -79,6 +139,10 @@ public struct Template: Movable {
         if (attrs.length == 0) { return .unbound(loc); }
         _ query = attrs[0];
         if (name == self.call) { return .call(query, loc); }
+        if (name == self.evaluation) {
+            guard self.evaluation_at(ctx, index) is .some(item) else { return .unbound(loc); }
+            return .evaluate(item);
+        }
         _ args = ctx.arguments(query);
         if (args.length != 1) { return .unbound(loc); }
         if (name == self.layout) {
@@ -86,7 +150,10 @@ public struct Template: Movable {
             return .layout(query, mapping.apply(ctx, t), loc);
         }
         guard args[0] is .attribute(param) else { return .unbound(loc); }
-        _ value = mapping.apply(ctx, param);
+        // 局部常量只能引用已执行的前序区域。按读取点查表，避免为每个区域复制整条绑定链。
+        ir.Attribute value;
+        if locals is .some(values) && values.get(param.index) is .some(bound) { value = bound$.get(); }
+        else { value = mapping.apply(ctx, param); }
         guard params.ConstArg.decode(ctx, ctx.dialect_of(query), .attribute(value)) is .some(c)
             && c.bits(ctx) is .some(bits) else { return .unbound(loc); }
         _ storage = params.constant_storage(ctx, c.t);
