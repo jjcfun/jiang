@@ -745,10 +745,10 @@ public struct Pipeline: Movable {
 
     public ownership.loans.Issue? check_loans(
         self, ir.Body& body, ownership.regions.Contracts&! contracts, ownership.loans.Scope[]& scopes,
-        ir.Value? destination, Bool receiver, Bool template
+        ownership.loans.Replacement[]& replacements, ir.Value? destination, Bool receiver, Bool template
     ) {
         return ownership.loans.check(self.ctx$.ref(), body, self.loan_ops(), contracts, scopes,
-            destination, receiver, template);
+            replacements, destination, receiver, template);
     }
 
     public ownership.initialization.Issue? check_initialization(
@@ -817,30 +817,79 @@ public struct Pipeline: Movable {
         return self.unary(body, block, self.heap.alloc, value, t, loc);
     }
 
+    /// 只有构造器及其唯一移出操作可以访问待合并的临时槽。
+    public ir.Operation? constructor_of(self, ir.Body& body, ir.Value value) {
+        guard body.definition(value) is .result(take, _) && self.ctx.prototype(body.name(take)) == self.access.move_op
+            && body.first_use(value) is .some(use) && body.use_at(use).next == null else { return null; }
+        _ slot = body.input(take, 0);
+        if (!self.single_assignment(body, slot)) { return null; }
+        ir.Operation? ctor! = null;
+        Int? cursor! = body.first_use(slot);
+        while cursor is .some(index) {
+            _ edge = body.use_at(index);
+            if (edge.user != take) {
+                if (edge.position != 0 || self.ctx.prototype(body.name(edge.user)) != self.construct
+                    || body.next(edge.user) != take) { return null; }
+                ctor = edge.user;
+            }
+            cursor = edge.next;
+        }
+        return ctor;
+    }
+
+    public ir.Value? constructed(self, ir.Body& body, ir.Operation ctor) {
+        guard body.next(ctor) is .some(take) && self.ctx.prototype(body.name(take)) == self.access.move_op
+            && self.constructor_of(body, body.result(take)) == ctor else { return null; }
+        return body.result(take);
+    }
+
+    public ir.Value? replacement_target(self, ir.Body& body, ir.Operation ctor) {
+        guard self.constructed(body, ctor) is .some(v) else { return null; }
+        _ edge = body.use_at(body.first_use(v)$.some());
+        if (edge.position != 1 || self.ctx.prototype(body.name(edge.user)) != self.slots.store) { return null; }
+        _ target = body.input(edge.user, 0);
+        guard body.definition(target) is .result(decl, _) else { return null; }
+        _ kind = self.ctx.prototype(body.name(decl));
+        return if kind == self.slots.local || kind == self.slots.uninit_mut { target } else { null };
+    }
+
+    public Bool local_init(self, ir.Body& body, ir.Operation op) {
+        return self.ctx.prototype(body.name(op)) == self.slots.local;
+    }
+
+    public Bool packed(self, ir.Body& body, ir.Operation op) {
+        return self.ctx.prototype(body.name(op)) == self.constructors.pack;
+    }
+
     /// 所有权检查完成后消除构造结果到最终位置的移动。只合并独占的临时槽和直接初始化。
     public Bool place_constructor(
         Self&! self, ir.Body&! body, ir.Operation ctor, list.ArrayList<ir.Operation>&! removed
     ) {
         _ slot = body.input(ctor, 0);
-        guard body.definition(slot) is .result(temp, _) && self.ctx.prototype(body.name(temp)) == self.slots.uninit
-            && body.next(ctor) is .some(take) && self.ctx.prototype(body.name(take)) == self.access.move_op
-            && body.input(take, 0) == slot
-            && body.first_use(body.result(take)) is .some(use) else { return true; }
-        _ edge = body.use_at(use);
-        if (edge.next != null) { return true; }
+        guard self.constructed(body, ctor) is .some(value) && body.definition(value) is .result(take, _)
+            && body.definition(slot) is .result(temp, _) else { return false; }
+        _ edge = body.use_at(body.first_use(body.result(take))$.some());
         _ dest = edge.user;
-        Int? cursor! = body.first_use(slot);
-        while cursor is .some(index) {
-            _ access = body.use_at(index);
-            if (access.user != take && (access.user != ctor || access.position != 0)) { return true; }
-            cursor = access.next;
-        }
         _ kind = self.ctx.prototype(body.name(dest));
         if (kind == self.slots.store && edge.position == 1) {
             // 延迟初始化可能隔着析构标志分支。只读槽已经证明只写一次，无需覆盖已有对象。
             _ target = body.input(dest, 0);
-            if (!self.single_assignment(body, target)) { return true; }
-            if (!body.set_input(ctor, 0, target)) { return false; }
+            guard body.definition(target) is .result(decl, _) else { return true; }
+            _ storage = self.ctx.prototype(body.name(decl));
+            if (storage == self.slots.uninit || (body.next(take) == dest && self.slots.declares(storage))) {
+                if (!body.set_input(ctor, 0, target)) { return false; }
+            } else if (storage == self.slots.uninit_mut || storage == self.slots.local) {
+                // 参数仍在原地求值，构造调用移到旧值清理完成后的写入点。
+                _ block = body.parent_block(dest)$.some();
+                list.ArrayList<ir.Value> args! = list.ArrayList<ir.Value>(body.input_count(ctor));
+                args.add(target);
+                for Int i in 1..body.input_count(ctor) { args.add(body.input(ctor, i)); }
+                ir.Attribute[1] attrs = [body.attrs(ctor)[0]];
+                _ tail = body.detach_before(dest);
+                body.append(self.ctx$.ref(), block, body.name(ctor), args.slice(), body.location(ctor), attrs[..]);
+                body.append_suffix(block, tail);
+                removed.add(ctor);
+            } else { return true; }
             removed.add(temp);
         } else if (body.next(take) != dest) { return true; }
         else if (kind == self.slots.local) {
@@ -848,32 +897,63 @@ public struct Pipeline: Movable {
         } else if (kind == self.heap.alloc) {
             _ result = body.result(dest);
             if (mem.boxed(self.ctx$.ref(), body.type_of(result)) == null) { return true; }
-            // 实参求值可能提前退出，必须在调用前才分配。临时句柄只用来取地址，不拥有清理义务。
-            _ block = body.parent_block(ctor)$.some();
-            _ loc = body.location(dest);
-            _ tail = body.detach_before(ctor);
-            ir.Type[0] inputs = [];
-            ir.Type[1] outputs = [body.type_of(result)];
-            _ reserve = self.specialize(self.heap.reserve, inputs[..], outputs[..]);
-            ir.Value[0] empty = [];
-            _ owner = body.result(body.append(self.ctx$.ref(), block, reserve, empty[..], loc));
-            ir.Value[1] args = [owner];
-            _ alloc = self.allocate(outputs[0], false);
-            _ holder = body.result(body.append(self.ctx$.ref(), block, alloc, args[..], loc));
-            _ address = self.pointee(body, block, holder, loc);
-            body.append_suffix(block, tail);
-            if (!body.set_input(ctor, 0, address)) { return false; }
-            if body.first_use(result) is .some(index) && body.use_at(index).next == null
-                && body.next(dest) is .some(local) && body.use_at(index).user == local
-                && self.ctx.prototype(body.name(local)) == self.slots.local {
-                if (!body.replace_uses(body.result(local), holder)) { return false; }
-                removed.add(local);
-            } else if (!body.replace_uses(result, owner)) { return false; }
+            guard self.reserve_box(body, dest, ctor, removed) is .some(address)
+                && body.set_input(ctor, 0, address) else { return false; }
             removed.add(temp);
         } else { return true; }
         removed.add(take);
         removed.add(dest);
         return true;
+    }
+
+    public Bool boxed_init(self, ir.Body& body, ir.Operation op) {
+        return self.ctx.prototype(body.name(op)) == self.heap.alloc
+            && mem.boxed(self.ctx$.ref(), body.type_of(body.result(op))) != null;
+    }
+
+    /// 只将确定未持有旧值的局部槽作为聚合或分支初始化目标。
+    public ir.Value? delayed_target(self, ir.Body& body, ir.Operation op) {
+        if (self.ctx.prototype(body.name(op)) != self.slots.store) { return null; }
+        _ target = body.input(op, 0);
+        if (self.single_assignment(body, target)) { return target; }
+        guard body.definition(target) is .result(decl, _)
+            && self.ctx.prototype(body.name(decl)) == self.slots.uninit_mut else { return null; }
+        Int? cursor! = body.first_use(target);
+        while cursor is .some(index) {
+            _ edge = body.use_at(index);
+            cursor = edge.next;
+            if (edge.user == op) { continue; }
+            _ name = self.ctx.prototype(body.name(edge.user));
+            if (name == self.slots.store || name == self.effects.drop || name == self.construct) { return null; }
+        }
+        return target;
+    }
+
+    public ir.Value? reserve_box(
+        Self&! self, ir.Body&! body, ir.Operation dest, ir.Operation anchor, list.ArrayList<ir.Operation>&! removed
+    ) {
+        _ result = body.result(dest);
+        // 实参求值可能提前退出，必须在调用前才分配。临时句柄只用来取地址，不拥有清理义务。
+        _ block = body.parent_block(anchor)$.some();
+        _ loc = body.location(dest);
+        _ tail = body.detach_before(anchor);
+        ir.Type[0] inputs = [];
+        ir.Type[1] outputs = [body.type_of(result)];
+        _ reserve = self.specialize(self.heap.reserve, inputs[..], outputs[..]);
+        ir.Value[0] empty = [];
+        _ owner = body.result(body.append(self.ctx$.ref(), block, reserve, empty[..], loc));
+        ir.Value[1] args = [owner];
+        _ alloc = self.allocate(outputs[0], false);
+        _ holder = body.result(body.append(self.ctx$.ref(), block, alloc, args[..], loc));
+        _ address = self.pointee(body, block, holder, loc);
+        body.append_suffix(block, tail);
+        if body.first_use(result) is .some(index) && body.use_at(index).next == null
+            && body.next(dest) is .some(local) && body.use_at(index).user == local
+            && self.ctx.prototype(body.name(local)) == self.slots.local {
+            if (!body.replace_uses(body.result(local), holder)) { return null; }
+            removed.add(local);
+        } else if (!body.replace_uses(result, owner)) { return null; }
+        return address;
     }
 
     public ir.Value pointee(

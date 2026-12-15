@@ -142,7 +142,18 @@
 `new` 在实参求值完成后以 `core.mem.heap_reserve` 预留对象空间，再将堆地址交给构造器。
 这个操作只产生单对象句柄，编译期求值和原生执行都不读取未初始化的对象。
 见[地址验证](../../test/rebuild/run/specialization_pinned.jiang)和[析构验证](../../test/rebuild/run/specialization_pinned_drop.jiang)。
-聚合内部、条件表达式合流和可变槽覆盖的目标传递仍需补齐。
+
+局部初始化沿单一使用链合并记录、元组和无哨兵数组的字段，以及表达式分支的合流参数。
+每条入边分别写入目标，未选分支不执行。可变槽直接覆盖时先求实参，再清理旧对象，最后在原地址执行构造器。
+见[分支与投影](../../test/rebuild/run/specialization_destination.jiang)、
+[常量求值](../../test/rebuild/run/specialization_destination_const.jiang)和
+[覆盖顺序](../../test/rebuild/run/specialization_destination_replace.jiang)。
+原地覆盖要求构造器实参的借用来源与旧对象分离，避免析构后再读取旧字段。
+[借用旧字段](../../test/rebuild/fail/specialization_destination_alias.jiang)会报 `mutable_borrow_conflict`，
+[借用独立对象](../../test/rebuild/run/specialization_destination_independent.jiang)仍然合法。
+
+同一基本块内的堆上聚合在第一个字段构造器调用前分配一次。
+跨块的堆上构造、枚举载荷、字段替换及跨分支覆盖已初始化变量仍需补齐。
 
 - 对每个出口可达的写入，沿来源图追踪到形参和物理位置。局部存储、按值参数自身的地址及构造目标自身的地址不能逃逸。
 - 多个出口、分支合流和循环的候选来源按字段合并。后续确定写入截断同一位置的旧来源，

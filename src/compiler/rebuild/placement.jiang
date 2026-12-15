@@ -1,0 +1,169 @@
+#doc(module)
+    从已检查的局部初始化反向传递固定地址。分支各自完成写入，聚合的各个构造器直接接收字段位置。
+    只消去单一使用的值，保留原有控制流和实参求值顺序。
+#end
+
+alias ir = import "../ir";
+alias aggregate = import "../dialect/core/aggregate";
+alias convert = import "./convert.jiang";
+alias list = import "../support/list.jiang";
+
+/// 表达式合流由单目标跳转传入一个结果。循环传递或有其他用途的形参保持原样。
+Bool joins(convert.Pipeline& p, ir.Body& body, ir.Block block) {
+    if (body.argument_count(block) != 1 || body.entry(body.parent_region(block)) == block) { return false; }
+    Bool found! = false;
+    for Int i in 0..body.block_count() {
+        guard body.last(body.block(i)) is .some(op) else { continue; }
+        for Int j in 0..body.successor_count(op) {
+            if (body.successor(op, j) != block) { continue; }
+            if (body.name(op) != p.branches.br || body.input_count(op) != 1) { return false; }
+            found = true;
+        }
+    }
+    return found;
+}
+
+public struct Placement: Movable {
+    list.ArrayList<ir.Operation> removed!;
+    list.ArrayList<ir.Operation> destinations!;
+    list.ArrayList<Bool> marked!;
+    list.ArrayList<ir.Value> arguments!;
+
+    public init(self) {
+        self.removed = list.ArrayList<ir.Operation>();
+        self.destinations = list.ArrayList<ir.Operation>();
+        self.marked = list.ArrayList<Bool>();
+        self.arguments = list.ArrayList<ir.Value>();
+    }
+
+    /// 只从确实需要固定地址的构造器开始，沿唯一使用链标记聚合和合流参数。
+    /// 从不同字段或分支到达同一结果时共享后缀，每个局部槽只展开一次。
+    public Bool collect(Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Operation ctor) {
+        guard p.constructed(body, ctor) is .some(result) else { return true; }
+        ir.Value value! = result;
+        while body.first_use(value) is .some(index) {
+            _ edge = body.use_at(index);
+            if (edge.next != null) { return true; }
+            _ op = edge.user;
+            if (value == result && !p.packed(body, op) && body.name(op) != p.branches.br) {
+                return p.place_constructor(body, ctor, self.removed$.mut_ref());
+            }
+            if (self.marked.empty()) {
+                for Int i in 0..body.value_count() { self.marked.add(false); }
+            }
+            if (self.marked.get(value.index)) { return true; }
+            self.marked.set(value.index, true);
+            if (p.local_init(body, op) || p.boxed_init(body, op) || p.delayed_target(body, op) != null) {
+                self.destinations.add(op);
+                break;
+            }
+            if (p.packed(body, op)) {
+                value = body.result(op);
+                if aggregate.ArrayType.decode(p.ctx$.ref(), body.type_of(value)) is .some(a)
+                    && a.sentinel != null { break; }
+            } else if (body.name(op) == p.branches.br && joins(p, body, body.successor(op, 0))) {
+                value = body.argument(body.successor(op, 0), 0);
+            } else { break; }
+        }
+        return true;
+    }
+
+    public Bool finish(Self&! self, convert.Pipeline&! p, ir.Body&! body) {
+        for Int i in 0..self.destinations.len() {
+            if (!self.place(p, body, self.destinations.get(i))) { return false; }
+        }
+        return body.erase(p.ctx$.mut_ref(), self.removed.slice(), self.arguments.slice());
+    }
+
+    /// 堆分配必须支配所有字段构造，且不能在实参提前退出的路径上泄漏。
+    /// 先确认所有构造都在同一块，再按块内顺序找到第一个构造调用。
+    Bool gather(
+        self, convert.Pipeline& p, ir.Body& body, ir.Value value, ir.Block block, list.ArrayList<ir.Operation>&! ctors
+    ) {
+        if (!self.marked.get(value.index)) { return true; }
+        guard body.definition(value) is .result(source, _) && body.parent_block(source) == block else { return false; }
+        if p.constructor_of(body, value) is .some(ctor) { ctors.add(ctor); return true; }
+        if (!p.packed(body, source)) { return false; }
+        for Int i in 0..body.input_count(source) {
+            if (!self.gather(p, body, body.input(source, i), block, ctors)) { return false; }
+        }
+        return true;
+    }
+
+    Bool place(Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Operation dest) {
+        if p.delayed_target(body, dest) is .some(slot) && body.definition(slot) is .result(decl, _) {
+            self.removed.add(dest);
+            return self.write(p, body, body.next(decl)$.some(), dest, slot, body.input(dest, 1));
+        }
+        _ value = body.input(dest, 0);
+        _ block = body.parent_block(dest)$.some();
+        if (p.boxed_init(body, dest)) {
+            list.ArrayList<ir.Operation> ctors! = list.ArrayList<ir.Operation>();
+            if (!self.gather(p, body, value, block, ctors$.mut_ref())) { return true; }
+            ir.Operation? cursor! = body.first(block);
+            while cursor is .some(op) {
+                cursor = body.next(op);
+                if (p.ctx.prototype(body.name(op)) != p.construct) { continue; }
+                for ctor in ctors.slice() {
+                    if (op != ctor) { continue; }
+                    guard p.reserve_box(body, dest, op, self.removed$.mut_ref()) is .some(address)
+                        else { return false; }
+                    self.removed.add(dest);
+                    return self.write(p, body, op, dest, address, value);
+                }
+            }
+            return false;
+        }
+        if (!p.local_init(body, dest)) { return false; }
+        _ entry = body.entry(body.parent_region(block))$.some();
+        _ anchor = body.first(entry)$.some();
+        _ tail = body.detach_before(anchor);
+        _ name = p.uninitialized(body.type_of(value), false);
+        ir.Value[0] empty = [];
+        _ target = body.result(body.append(p.ctx$.ref(), entry, name, empty[..], body.location(dest)));
+        body.append_suffix(entry, tail);
+        if (!body.replace_uses(body.result(dest), target)) { return false; }
+        self.removed.add(dest);
+        return self.write(p, body, anchor, dest, target, value);
+    }
+
+    Bool write(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Operation anchor, ir.Operation at,
+        ir.Value target, ir.Value value
+    ) {
+        if (!self.marked.get(value.index)) {
+            _ block = body.parent_block(at)$.some();
+            _ tail = body.detach_before(at);
+            ir.Value[2] args = [target, value];
+            _ op = p.store(body.type_of(target), body.type_of(value));
+            body.append(p.ctx$.ref(), block, op, args[..], body.location(at));
+            body.append_suffix(block, tail);
+            return true;
+        }
+        if body.definition(value) is .argument(join, _) {
+            self.arguments.add(value);
+            for Int i in 0..body.block_count() {
+                guard body.last(body.block(i)) is .some(op) && body.name(op) == p.branches.br
+                    && body.successor(op, 0) == join else { continue; }
+                if (!self.write(p, body, anchor, op, target, body.input(op, 0))) { return false; }
+            }
+            return true;
+        }
+        guard body.definition(value) is .result(source, _) else { return false; }
+        self.removed.add(source);
+        if p.constructor_of(body, value) is .some(ctor) {
+            guard body.definition(body.input(ctor, 0)) is .result(temp, _) else { return false; }
+            self.removed.add(temp);
+            return body.set_input(ctor, 0, target);
+        }
+        if (!p.packed(body, source)) { return false; }
+        for Int i in 0..body.input_count(source) {
+            _ entry = body.parent_block(anchor)$.some();
+            _ tail = body.detach_before(anchor);
+            _ field = p.field_address(body, entry, target, i, body.location(source));
+            body.append_suffix(entry, tail);
+            if (!self.write(p, body, anchor, source, field, body.input(source, i))) { return false; }
+        }
+        return true;
+    }
+}
