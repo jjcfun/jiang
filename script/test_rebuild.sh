@@ -1616,8 +1616,17 @@ awk '
         if (forward) redundant++
         if (choose) cleanup++
     }
-    END { exit !(count == 2 && !redundant && cleanup) }
+    choose && /core[.]cf[.]cond_br/ { branches++ }
+    END { exit !(count == 2 && !redundant && cleanup == 2 && branches == 1) }
 ' "$work/cleanup.sema"
+
+# route 只有第一个参数在同一出口既可能移出又可能保留。其析构和释放共用一个标志。
+"$JIANGC" --dump-sema -o "$work/exits.sema" test/rebuild/run/specialization_exits.jiang
+awk '
+    /^jiang[.]sema[.]func/ { route = /@route::@instance/ }
+    route && /!core[.]arith[.]ui<1>.* = jiang[.]place[.]local/ { flags++ }
+    END { exit !(flags == 1) }
+' "$work/exits.sema"
 
 "$JIANGC" --function width --dump-sema -o "$work/width.sema" test/rebuild/run/generic_function_layout.jiang
 grep -Fq 'core.param.layout(' "$work/width.sema"

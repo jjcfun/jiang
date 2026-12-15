@@ -3,12 +3,63 @@
     清理路径只产生普通控制流和所有权方言操作，编译期与运行期执行相同的调用序列。
 #end
 
+alias ownership = import "../dialect/jiang/ownership";
 alias ir = import "../ir";
 alias sema = import "../dialect/jiang/sema";
 alias mem = import "../dialect/core/mem";
 alias convert = import "./convert.jiang";
 alias flow = import "./control.jiang";
 alias list = import "../support/list.jiang";
+
+/// 同一个参数的所有清理动作共享一个标志。只在混合出口需要它，移出前清零。
+ir.Value track_parameter(convert.Pipeline&! p, ir.Body&! body, ir.Operation parameter) {
+    _ slot = body.result(parameter);
+    _ loc = body.location(parameter);
+    _ from = body.parent_block(parameter)$.some();
+    _ tail = body.split_before(body.next(parameter)$.some());
+    ir.Value[1] initial = [p.constant(body, from, p.flag, 1, loc)];
+    _ alloc = p.allocate(p.flag, false);
+    _ flag = body.result(body.append(p.ctx$.ref(), from, alloc, initial[..], loc));
+    p.jump(body, from, tail, loc);
+    Int? cursor! = body.first_use(slot);
+    while cursor is .some(index) {
+        _ edge = body.use_at(index);
+        _ block = body.parent_block(edge.user)$.some();
+        _ after = body.split_before(edge.user);
+        _ at = body.location(edge.user);
+        ir.Value[2] args = [flag, p.constant(body, block, p.flag, 0, at)];
+        _ store = p.store(body.type_of(flag), p.flag);
+        body.append(p.ctx$.ref(), block, store, args[..], at);
+        p.jump(body, block, after, at);
+        cursor = edge.next;
+    }
+    return flag;
+}
+
+/// 在插入清理动作之前处理原有的移动使用链。
+public ir.Value? parameter_flag(
+    convert.Pipeline&! p, ir.Body&! body, ir.Operation parameter, ownership.Exit[]& exits
+) {
+    for item in exits {
+        if (item.parameter == parameter.index && item.guarded) { return track_parameter(p, body, parameter); }
+    }
+    return null;
+}
+
+public ir.Block begin_exit(
+    convert.Pipeline&! p, ir.Body&! body, ir.Operation end, ir.Block tail, ir.Value flag, ir.Block block
+) {
+    _ at = body.location(end);
+    ir.Value[1] test = [flag];
+    _ read = p.read_value(body.type_of(flag), p.flag);
+    _ load = body.append(p.ctx$.ref(), block, read, test[..], at);
+    ir.Type[0] empty = [];
+    _ live = body.add_block(body.parent_region(block), empty[..]);
+    ir.Value[1] inputs = [body.result(load)];
+    ir.Block[2] targets = [live, tail];
+    body.append(p.ctx$.ref(), block, p.branches.cond_br, inputs[..], at, targets[..]);
+    return live;
+}
 
 /// 载荷和堆对象都可能在登记之后被替换。把间接路径留在存活分支内求值。
 public enum Projection: Copyable {
@@ -28,10 +79,11 @@ struct Path: Copyable {
     Int? outer;
     Projection step;
     Bool repeated;
+    Bool conditional;
 
     ir.Value resolve(
         self, convert.Pipeline&! p, ir.Body&! body, Path[]& paths, ir.Value root,
-        ir.Block&! source, ir.Block skip, ir.Location loc
+        ir.Block&! source, ir.Block? skip, ir.Location loc
     ) {
         ir.Value slot! = root;
         if self.outer is .some(i) { slot = paths[i].resolve(p, body, paths, root, source, skip, loc); }
@@ -44,7 +96,7 @@ struct Path: Copyable {
                 _ region = body.parent_region(source$.get());
                 _ next = body.add_block(region, empty[..]);
                 ir.Value[1] test = [p.active(body, source$.get(), slot, label, loc)];
-                ir.Block[2] targets = [next, skip];
+                ir.Block[2] targets = [next, skip$.some()];
                 body.append(p.ctx$.ref(), source$.get(), p.branches.cond_br, test[..], loc, targets[..]);
                 source$.set(next);
                 return p.field_address(body, next, slot, index, loc);
@@ -60,7 +112,7 @@ struct Step: Copyable {
 
     Void emit(
         self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, ir.Value root,
-        Path[]& paths, Step[]& elements, ir.Block skip, ir.Location loc
+        Path[]& paths, Step[]& elements, ir.Block? skip, ir.Location loc
     ) {
         ir.Value slot! = root;
         if self.path is .some(i) { slot = paths[i].resolve(p, body, paths, root, block, skip, loc); }
@@ -117,7 +169,7 @@ struct Step: Copyable {
 struct Entry: Copyable {
     Int depth;
     ir.Value owner;
-    ir.Value flag;
+    ir.Value? flag;
     Step step;
 
     /// 不同投影操作可能指向同一存储，按字段序号和根位置比较。
@@ -141,19 +193,30 @@ struct Entry: Copyable {
         self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block,
         Path[]& projections, Step[]& elements, ir.Location loc
     ) {
-        ir.Value[1] test = [self.flag];
-        _ read = p.read_value(body.type_of(self.flag), p.flag);
-        _ load = body.append(p.ctx$.ref(), block$.get(), read, test[..], loc);
-        _ live = body.result(load);
-        _ paths = flow.Split.create(p, body, block$.get(), live, loc);
-        ir.Block source! = paths.yes;
-        self.step.emit(p, body, source$.mut_ref(), self.owner, projections, elements, paths.no, loc);
-        p.jump(body, source, paths.no, loc);
-        block$.set(paths.no);
+        ir.Block source! = block$.get();
+        ir.Block next;
+        if self.flag is .some(flag) {
+            ir.Value[1] test = [flag];
+            _ read = p.read_value(body.type_of(flag), p.flag);
+            _ load = body.append(p.ctx$.ref(), source, read, test[..], loc);
+            _ paths = flow.Split.create(p, body, source, body.result(load), loc);
+            source = paths.yes;
+            next = paths.no;
+        } else if self.step.path is .some(i) && projections[i].conditional {
+            ir.Type[0] empty = [];
+            next = body.add_block(body.parent_region(source), empty[..]);
+        } else {
+            self.step.emit(p, body, block, self.owner, projections, elements, null, loc);
+            return;
+        }
+        self.step.emit(p, body, source$.mut_ref(), self.owner, projections, elements, next, loc);
+        p.jump(body, source, next, loc);
+        block$.set(next);
     }
 }
 
 public struct Plan: Movable {
+    Bool definite;
     list.ArrayList<Entry> entries!;
 
     list.ArrayList<Path> paths!;
@@ -161,7 +224,8 @@ public struct Plan: Movable {
 
     public Int element_count(self) { return self.elements.len(); }
 
-    public init(self) {
+    public init(self, Bool definite = false) {
+        self.definite = definite;
         self.entries = list.ArrayList<Entry>();
         self.paths = list.ArrayList<Path>();
     }
@@ -169,7 +233,9 @@ public struct Plan: Movable {
     public Int project(Self&! self, Int? outer, Projection step) {
         _ index = self.paths.len();
         _ repeated = if outer is .some(i) { self.paths.get(i).repeated } else { step is .item };
-        self.paths.add(Path(outer = outer, step = step, repeated = repeated));
+        _ guarded = if outer is .some(i) { self.paths.get(i).conditional } else { false };
+        _ conditional = guarded || step is .variant(_, _);
+        self.paths.add(Path(outer = outer, step = step, repeated = repeated, conditional = conditional));
         return index;
     }
 
@@ -180,6 +246,10 @@ public struct Plan: Movable {
         _ step = Step(path = path, action = action);
         if path is .some(i) && self.paths.get(i).repeated {
             self.elements.add(step);
+            return;
+        }
+        if (self.definite) {
+            self.entries.add(Entry(depth = depth, owner = slot, flag = null, step = step));
             return;
         }
         _ bits = if initialized { UInt64(1) } else { UInt64(0) };
@@ -196,8 +266,9 @@ public struct Plan: Movable {
         for item in self.entries.slice() {
             if (!item.covered(p, body, target)) { continue; }
             _ bits = if live { UInt64(1) } else { UInt64(0) };
-            ir.Value[2] args = [item.flag, p.constant(body, block, p.flag, bits, loc)];
-            _ store = p.store(body.type_of(item.flag), p.flag);
+            _ flag = item.flag$.some();
+            ir.Value[2] args = [flag, p.constant(body, block, p.flag, bits, loc)];
+            _ store = p.store(body.type_of(flag), p.flag);
             body.append(p.ctx$.ref(), block, store, args[..], loc);
         }
     }
