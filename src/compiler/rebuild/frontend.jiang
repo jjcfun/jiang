@@ -630,6 +630,12 @@ public struct Frontend: Movable {
             tail = self.slice_sentinel(p, id, view, t, scope, use == .receiver || use == .pattern);
             if (tail == null) { return null; }
         }
+        return self.slice_handle(p, t, tail, owned, writable);
+    }
+
+    ir.Type? slice_handle(
+        Self&! self, convert.Pipeline&! p, ir.Type t, ir.Parameter? tail, Bool owned, Bool writable
+    ) {
         _ slice = mem.Slice(element = t, writable = owned || writable, sentinel = tail);
         if (!owned) { return self.slice_layout(p, slice); }
         if (!self.movable(p, t) || !self.unborrowed_element(p, t)) { return null; }
@@ -1160,6 +1166,10 @@ public struct Frontend: Movable {
                     return null;
                 }
                 if record is .some(index) { return self.records.ref_at(index).t; }
+                if value_context && self.method_subject is .some(t) && sema.unsized_view(p.ctx$.ref(), t) != null {
+                    self.reject(id, "slice_value_value_type", "borrow an unsized slice as Self&");
+                    return null;
+                }
                 if (self.method_subject != null) { return self.method_subject; }
             }
             if named.args.length == 0 && (self.method_subject != null || record != null) && !self.projections.empty()
@@ -1219,26 +1229,28 @@ public struct Frontend: Movable {
         _ writable = layer.layer == .mutable_type;
         _ ref = if writable { layer.base } else { id };
         _ owned = layer.layer == .owner_pointer;
-        if self.unit().get(ref).data is .type_ref(borrow) && (owned || borrow.layer == .reference)
-            && self.unit().get(borrow.base).data is .type_ref(view) && view.layer == .slice {
-            return self.slice_type(p, id, view, record, scope, owned, writable, use);
-        }
-        if (owned) {
-            if self.unit().get(layer.base).data is .named_type(named)
-                && self.companion(p, named, "Any") is .some(i) {
-                return self.companion_type(p, named, i, false, false, owned = true);
+        if self.unit().get(ref).data is .type_ref(borrow) && (owned || borrow.layer == .reference) {
+            _ base = self.unit().get(borrow.base).data;
+            if base is .type_ref(view) && view.layer == .slice {
+                return self.slice_type(p, id, view, record, scope, owned, writable, use);
             }
-            guard self.value_type(p, layer.base, record, scope = scope, use = child) is .some(t)
-                else { return null; }
-            return self.owner_type(p, id, t);
-        }
-        if self.unit().get(ref).data is .type_ref(borrow) && borrow.layer == .reference {
-            if self.unit().get(borrow.base).data is .named_type(named)
-                && self.companion(p, named, "Any") is .some(i) {
-                return self.companion_type(p, named, i, writable, false);
+            if base is .named_type(named) && self.companion(p, named, "Any") is .some(i) {
+                return self.companion_type(p, named, i, writable, false, owned = owned);
             }
-            guard self.value_type(p, borrow.base, record, scope = scope, use = child) is .some(t)
-                && t != p.functions.unit_type && p.pointer(t) == null && p.loan_access(t) == null else { return null; }
+            // 名字可能指向裸切片。先解析类型身份，应用外层修饰符后才检查能否存储。
+            TypeUse inner = if child == .value && base is .named_type(_) { .argument } else { child };
+            guard self.value_type(p, borrow.base, record, scope = scope, use = inner) is .some(t) else { return null; }
+            if sema.unsized_view(p.ctx$.ref(), t) is .some(view) {
+                _ slice = mem.Slice.decode(p.ctx$.ref(), view)$.some();
+                return self.slice_handle(p, slice.element, slice.sentinel, owned, writable);
+            }
+            if (sema.type_only(p.ctx$.ref(), t)) { return null; }
+            if (owned) { return self.owner_type(p, id, t); }
+            if (p.loan_access(t) != null) {
+                self.reject(id, "generic_constraint_not_satisfied", "cannot borrow a borrowed type");
+                return null;
+            }
+            if (t == p.functions.unit_type || p.pointer(t) != null) { return null; }
             return self.loan_layout(p, t, writable);
         }
         guard self.unit().get(ref).data is .type_ref(raw) && raw.layer == .raw_pointer
@@ -3616,9 +3628,7 @@ public struct Frontend: Movable {
         if self.unit().get(id).data is .array_type(a) && a.count_kind == .inferred {
             return self.reject(id, "array_length_inference_not_supported", "use a constant length parameter");
         }
-        ir.Type t;
-        if group.subject is .some(bound) { t = bound; }
-        else {
+        if (group.subject == null) {
             if group.syntax.trait_path is .some(path) {
                 constraints.Bounds required! = constraints.Bounds();
                 if (!self.type_bounds(p, path, required$.mut_ref(), id)) { return false; }
@@ -3636,7 +3646,6 @@ public struct Frontend: Movable {
             }
             if (target == p.functions.unit_type) { return self.unsupported(id); }
             self.extensions.bind(index, target);
-            t = target;
         }
         if group.syntax.trait_path is .some(path) {
             constraints.Associated types! = constraints.Associated();
@@ -3648,7 +3657,7 @@ public struct Frontend: Movable {
         }
         _ previous = self.method_subject;
         _ outer = self.extending;
-        self.method_subject = t;
+        self.method_subject = self.extensions.groups.get(index).self_type(p.ctx$.mut_ref(), self.graph);
         self.extending = index;
         _ ok = self.extension_methods(p, group.syntax.members, index);
         self.extending = outer;
@@ -3730,6 +3739,14 @@ public struct Frontend: Movable {
     }
 
     ir.Type? receiver_type(Self&! self, convert.Pipeline&! p, Int? index, ir.Type t, ast.ParamData param) {
+        if sema.unsized_view(p.ctx$.ref(), t) is .some(view) {
+            if (param.receiver_mode != null) { return view; }
+            guard self.value_type(p, param.type_ref, index) is .some(actual)
+                && mem.Slice.decode(p.ctx$.ref(), actual) is .some(a) else { return null; }
+            _ slice = mem.Slice.decode(p.ctx$.ref(), view)$.some();
+            if (a.element != slice.element || a.sentinel != slice.sentinel) { return null; }
+            return actual;
+        }
         if (param.receiver_mode != null) { return self.loan_layout(p, t, false); }
         if self.unit().get(param.type_ref).data is .named_type(_) {
             return if self.value_type(p, param.type_ref, index) == t { t } else { null };
@@ -4585,8 +4602,8 @@ public struct Frontend: Movable {
         return null;
     }
 
-    ir.Type? body_subject(self, Declaration f) {
-        if f.extension is .some(i) { return self.extensions.groups.get(i).subject; }
+    ir.Type? body_subject(self, convert.Pipeline&! p, Declaration f) {
+        if f.extension is .some(i) { return self.extensions.groups.get(i).self_type(p.ctx$.mut_ref(), self.graph); }
         return f.subject;
     }
 
@@ -4625,7 +4642,7 @@ public struct Frontend: Movable {
         _ prior = self.method_subject;
         _ group = self.body_group;
         self.body_group = f.extension;
-        self.method_subject = self.body_subject(f);
+        self.method_subject = self.body_subject(p, f);
         _ ok = self.build(p, f, body, locals);
         self.body_group = group;
         self.method_subject = prior;
@@ -5120,7 +5137,8 @@ public struct Frontend: Movable {
             _ member = self.unit().child_at(path.segments, 1);
             if self.lookup(locals, name) == null {
                 if self.type_requirement(p, callee, name, member) is .some(target) { return target; }
-                if self.method_subject is .some(t) && string.equal(self.spelling(name), "Self") {
+                if self.method_subject is .some(subject) && string.equal(self.spelling(name), "Self") {
+                    _ t = sema.unsized_view(p.ctx$.ref(), subject) ?? subject;
                     if (self.extensions.possible(t) && sema.parameter_symbol(p.ctx$.ref(), t) == null) {
                         return names.Target.methods(t, member, null);
                     }
@@ -5213,7 +5231,13 @@ public struct Frontend: Movable {
             return chosen;
         }
         _ target = self.method(p, t, name);
-        return self.select_overload(p, body, locals, id, call, target, true);
+        guard self.select_overload(p, body, locals, id, call, target, true) is .some(chosen) else { return null; }
+        // 先查可写视图本身的扩展，再用裸切片的查找入口。权限由选中的接收者签名决定。
+        if !(chosen.target is .invalid_member || chosen.target is .missing) { return chosen; }
+        guard mem.Slice.decode(p.ctx$.ref(), t) is .some(view) && view.writable else { return chosen; }
+        _ shared = mem.Slice(element = view.element, writable = false, sentinel = view.sentinel);
+        _ lookup = shared.type_of(p.ctx$.mut_ref());
+        return self.select_overload(p, body, locals, id, call, .methods(lookup, name, null), true);
     }
 
     ir.Type? method_result(
@@ -8280,6 +8304,10 @@ public struct Frontend: Movable {
                 guard self.inferred_case(p, hint, field.name) is .some(index) else { return null; }
                 return self.variant_value(p, body, block, locals, id, index, ast.AstRange());
             }
+            if hint is .some(t) && func.is_pointer(p.ctx$.ref(), t) && self.value_member(p, locals, id) == null {
+                guard self.call_target(p, locals, id) is .some(method) else { return null; }
+                return self.function_value(p, body, block$.get(), id, method, hint);
+            }
             if hint is .some(t) && func.is_pointer(p.ctx$.ref(), t)
                 && self.known_type(p, body, locals, field.base) is .some(base)
                 && self.method_value_target(p, base, field.name) is .some(method) {
@@ -9256,6 +9284,26 @@ public struct Frontend: Movable {
         }
         if (!f.receiver) { return self.invoke(p, body, block, locals, id, call.args, f, null); }
         _ loan = p.ctx.input(p.ctx.signature(f.call), 0);
+        if mem.Slice.decode(p.ctx$.ref(), loan) is .some(view) {
+            // 可写句柄本身扩展的 Self self 消耗句柄，裸切片的 Self&! self 只重借用元素。
+            if view.writable && f.extension is .some(i) && !self.extensions.groups.get(i).bare_slice(self.graph) {
+                guard self.consume(p, body, block$.get(), call.callee, base, locals, .move) is .some(arg)
+                    else { return null; }
+                return self.invoke(p, body, block, locals, id, call.args, f, arg);
+            }
+            // 已借出的切片和显式首参遵循相同的重借用规则。后续实参仍可读取元素，调用时检查重叠。
+            Int? begin = if f.contract == .absent { null } else { body.operation_count() };
+            _ value = self.read(p, body, block$.get(), base, loc);
+            _ source = mem.Slice.decode(p.ctx$.ref(), body.type_of(value))$.some();
+            if (view.writable && !source.writable) {
+                self.reject(call.callee, "immutable_borrow_source", "mutable receiver requires a writable slice");
+                return null;
+            }
+            _ arg = if source.writable && !view.writable {
+                p.unary(body, block$.get(), p.slices.reborrow, value, loan, loc)
+            } else { self.refresh(p, body, block$.get(), value, loc, begin) };
+            return self.invoke(p, body, block, locals, id, call.args, f, arg);
+        }
         if (loan == t) {
             guard self.consume(p, body, block$.get(), call.callee, base, locals) is .some(arg) else { return null; }
             return self.invoke(p, body, block, locals, id, call.args, f, arg);
@@ -9265,7 +9313,12 @@ public struct Frontend: Movable {
             return null;
         }
         ir.Value slot! = base;
-        if (element == null) {
+        if p.referent(loan) is .some(inner) && inner != t && mem.Slice.decode(p.ctx$.ref(), inner) != null {
+            // 显式扩展 T[]& 的隐式接收者借用的是视图句柄，不能把可写句柄当作只读句柄的位置。
+            _ value = self.read(p, body, block$.get(), base, loc);
+            _ view = p.unary(body, block$.get(), p.slices.reborrow, value, inner, loc);
+            slot = self.addressable(p, body, block$.get(), view, loc);
+        } else if (element == null) {
             _ alloc = p.allocate(t, false);
             ir.Value[1] input = [base];
             slot = body.result(body.append(p.ctx$.ref(), block$.get(), alloc, input[..], loc));
@@ -9735,7 +9788,7 @@ public struct Frontend: Movable {
         _ prior = self.method_subject;
         _ group = self.body_group;
         self.body_group = f.extension;
-        self.method_subject = self.body_subject(f);
+        self.method_subject = self.body_subject(p, f);
         _ result = self.expression(p, body, block, scope$.mut_ref(), expr, t);
         self.body_group = group;
         self.method_subject = prior;

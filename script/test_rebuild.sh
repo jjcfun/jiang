@@ -76,6 +76,7 @@ cases="$cases|type/fail/(bodyless_extend_core_only|extend_unbound_generic_target
 cases="$cases|type/fail/(extension_pattern_ambiguous_member|self_type_arg_not_allowed|(fn|tuple)_type_extend_not_supported)"
 cases="$cases|type/run/(concrete_generic_extension_self|extension_overload_applicability)"
 cases="$cases|generic/check/const_generic_(array_extension|sentinel_slice_extension|array_where_pattern)"
+cases="$cases|generic/check/const_generic_sentinel_slice_self_receiver_args"
 cases="$cases|generic/check/extension_const_signature_retry|runtime/run/builtin_type_extension_const_receiver_body"
 cases="$cases|type/check/builtin_(nominal|type)_extension_receivers"
 cases="$cases|type/check/(const_type_pattern_extension_targets|extend_ref_wildcard_target|extend_slice_name_target)"
@@ -1632,6 +1633,22 @@ grep -Fq 'jiang.place.index(' "$work/array_param.sema"
 "$JIANGC" --dump-core -o "$work/array_param.core" "$src"
 grep -Fq '!core.aggregate.array<' "$work/array_param.core"
 if grep -Eq 'jiang.sema.(array|const_param)' "$work/array_param.core"; then exit 1; fi
+
+src=test/rebuild/run/slice_self_generic_mut.jiang
+"$JIANGC" --dump-sema -o "$work/slice_self.sema" "$src"
+grep -Fq '!core.mem.slice<!jiang.sema.param<@extend.0::@T>, 1, @extend.0::@S>' "$work/slice_self.sema"
+grep -Fq '!core.mem.slice<!jiang.sema.param<@extend.0::@T>, 0, @extend.0::@S>' "$work/slice_self.sema"
+"$JIANGC" --dump-core -o "$work/slice_self.core" "$src"
+test "$(grep -Fc 'sindex<64>, 1, bits(7)> = core.mem.borrow_slice(' "$work/slice_self.core")" -eq 1
+test "$(grep -Ec 'core[.]func[.]call.*::@put, .*sindex<64>, 1, bits[(]7[)]>' "$work/slice_self.core")" -eq 2
+test "$(grep -Fc 'sindex<64>, 0, bits(7)> = core.mem.reborrow_slice(' "$work/slice_self.core")" -eq 1
+if grep -Fq 'jiang.sema' "$work/slice_self.core"; then exit 1; fi
+"$JIANGC" --dump-core -o "$work/slice_owner.core" test/rebuild/run/slice_self_owner.jiang
+grep -Fq '!core.mem.owned_slice<!core.arith.sindex<64>, 1, bits(42)>' "$work/slice_owner.core"
+
+"$JIANGC" --emit-llvm -o "$work/slice_fn.ll" test/rebuild/run/slice_self_erased.jiang
+grep -Fq 'insertvalue { ptr, i64 }' "$work/slice_fn.ll"
+grep -Eq 'call i64 .*[(][{] ptr, i64 [}] ' "$work/slice_fn.ll"
 
 src=test/rebuild/run/slice_param_forward.jiang
 "$JIANGC" --function run --dump-sema -o "$work/slice_param.sema" "$src"

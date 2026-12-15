@@ -691,6 +691,13 @@ IR 框架提供会话内的方言登记与函数体构造。
 [适用的候选](../../test/rebuild/run/extension_priority.jiang)依次优先选固有成员、具体扩展、泛型扩展。
 扩展可从[数组](../../test/rebuild/run/pattern_length.jiang)、切片和名义类型捕获带类型的常量。
 正等式可继续推导内层参数，负等式只过滤已绑定的候选。目标上的每个类型通配符独立参与实例身份。
+
+[裸切片扩展](../../test/rebuild/run/slice_self_generic_mut.jiang)以只读视图查找方法，`Self` 保留裸切片的元素类型和哨兵。
+`Self&`、`Self&!` 和 [`Self^`](../../test/rebuild/run/slice_self_owner.jiang) 分别构造共享视图、可写视图和拥有者。
+可写视图优先查找自身扩展，调用只读方法时收窄权限。[已借出的可写视图](../../test/rebuild/run/slice_self_order.jiang)
+作为接收者时遵循显式首参的求值与借用规则。显式扩展 `T[]&!` 的 `Self self` 消耗句柄。
+元素仍是类型形参时，所有权分析保留写操作，等实例化后再检查元素内部的借用写回。
+
 [值调用](../../test/rebuild/run/pattern_layers.jiang)先查接收者自身的扩展，再查引用或拥有者所指类型。
 `extend Type: Trait` 检查需求签名和公开性，可复用固有方法或采用默认方法。
 泛型实例键记录[调用方选中的扩展](../../test/rebuild/run/conformance_modules.jiang)，
