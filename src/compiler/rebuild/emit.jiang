@@ -21,12 +21,64 @@ Void integer(std.StringBuilder&! text, Int width) {
     text.append(width);
 }
 
-Void payload_type(std.StringBuilder&! text, llvm.layout.Layout data) {
+/// 零长度向量数组只提高外层对齐，不增加字段占用。常量必须同时写出这个空字段。
+Void end_aligned(std.StringBuilder&! text, Int alignment, Bool literal) {
+    text.append(", [0 x <");
+    text.append(alignment);
+    text.append(" x i8>]");
+    if (literal) { text.append(" zeroinitializer"); }
+    text.append(" }");
+}
+
+Void payload_words(std.StringBuilder&! text, llvm.layout.Layout data) {
     text.append("[");
-    text.append(data.size / data.alignment);
+    text.append(data.size / data.word_width());
     text.append(" x ");
-    integer(text, data.alignment * 8);
+    integer(text, data.word_width() * 8);
     text.append("]");
+}
+
+Void payload_type(std.StringBuilder&! text, llvm.layout.Layout data) {
+    if (data.alignment > 8) { text.append("{ "); }
+    payload_words(text, data);
+    if (data.alignment > 8) { end_aligned(text, data.alignment, false); }
+}
+
+Void record_fields(std.StringBuilder&! text, ir.Context& ctx, ir.Type t, Int count, Bool packed) {
+    if (packed) { text.append("<"); }
+    text.append("{ ");
+    for Int i in 0..count {
+        if (i != 0) { text.append(", "); }
+        llvm_type(text, ctx, aggregate.element(ctx, t, i)$.some());
+    }
+    text.append(" }");
+    if (packed) { text.append(">"); }
+}
+
+/// 记录显式提高对齐时，源码字段位于外层结构的第零项。
+Void field_path(std.StringBuilder&! text, ir.Context& ctx, ir.Type t, Bool address) {
+    if (aggregate.record_layout(ctx, t).alignment <= 1) { return; }
+    if (address) { text.append("0, i32 "); } else { text.append("0, "); }
+}
+
+Void start_product(std.StringBuilder&! text, ir.Context& ctx, ir.Type t) {
+    if (aggregate.ArrayType.decode(ctx, t) != null) { text.append("[ "); return; }
+    _ layout = aggregate.record_layout(ctx, t);
+    if (layout.alignment > 1) {
+        text.append("{ ");
+        record_fields(text, ctx, t, aggregate.product_size(ctx, t)$.some(), layout.packed);
+        text.append(" ");
+    }
+    if (layout.packed) { text.append("<"); }
+    text.append("{ ");
+}
+
+Void end_product(std.StringBuilder&! text, ir.Context& ctx, ir.Type t) {
+    if (aggregate.ArrayType.decode(ctx, t) != null) { text.append(" ]"); return; }
+    _ layout = aggregate.record_layout(ctx, t);
+    text.append(" }");
+    if (layout.packed) { text.append(">"); }
+    if (layout.alignment > 1) { end_aligned(text, layout.alignment, true); }
 }
 
 Void llvm_type(std.StringBuilder&! text, ir.Context& ctx, ir.Type t) {
@@ -55,12 +107,10 @@ Void llvm_type(std.StringBuilder&! text, ir.Context& ctx, ir.Type t) {
         return;
     }
     if aggregate.product_size(ctx, t) is .some(count) {
-        text.append("{ ");
-        for Int i in 0..count {
-            if (i != 0) { text.append(", "); }
-            llvm_type(text, ctx, aggregate.element(ctx, t, i)$.some());
-        }
-        text.append(" }");
+        _ layout = aggregate.record_layout(ctx, t);
+        if (layout.alignment > 1) { text.append("{ "); }
+        record_fields(text, ctx, t, count, layout.packed);
+        if (layout.alignment > 1) { end_aligned(text, layout.alignment, false); }
         return;
     }
     if (representation.layout().is_address(ctx, t)) {
@@ -185,23 +235,22 @@ Void write_sentinel(std.StringBuilder&! text, ir.Context& ctx, ir.Type t, ir.Par
     guard data is .attribute(value) else { assert(false); return; }
     if aggregate.Variant.decode(ctx, t, value) is .some(v) {
         _ layout = representation.layout().payload(ctx, t);
-        _ words_count = layout.size / layout.alignment;
+        _ words_count = layout.size / layout.word_width();
         list.ArrayList<UInt64> words! = list.ArrayList<UInt64>(words_count);
         for Int i in 0..words_count { words.add(0); }
         _ item = aggregate.element(ctx, t, v.index)$.some();
-        sentinel_payload(ctx, item, ir.Parameter.attribute(v.payload), words$.mut_ref(), layout.alignment, 0);
+        sentinel_payload(ctx, item, ir.Parameter.attribute(v.payload), words$.mut_ref(), layout.word_width(), 0);
         text.append("{ ");
         llvm_type(text, ctx, aggregate.sum_storage(ctx, t)$.some());
         text.append(" ");
         text.append(v.tag);
         start_sum_payload(text, layout);
-        write_words(text, layout.alignment, words.slice(), 0, words.len());
-        text.append("] }");
+        write_words(text, layout.word_width(), words.slice(), 0, words.len());
+        end_sum_payload(text, layout);
         return;
     }
     _ args = ctx.arguments(value);
-    _ array = aggregate.ArrayType.decode(ctx, t) != null;
-    if (array) { text.append("[ "); } else { text.append("{ "); }
+    start_product(text, ctx, t);
     for Int i in 1..args.length {
         if (i > 1) { text.append(", "); }
         write_sentinel(text, ctx, aggregate.element(ctx, t, i - 1)$.some(), args[i]);
@@ -210,12 +259,19 @@ Void write_sentinel(std.StringBuilder&! text, ir.Context& ctx, ir.Type t, ir.Par
         if (a.length > 0) { text.append(", "); }
         write_sentinel(text, ctx, a.element, a.sentinel$.some());
     }
-    if (array) { text.append(" ]"); } else { text.append(" }"); }
+    end_product(text, ctx, t);
 }
 
 Void write_bits(list.ArrayList<UInt64>&! words, Int width, Int offset, UInt64 bits) {
-    _ index = offset / width;
-    words.set(index, words.get(index) | (bits << UInt64((offset % width) * 8)));
+    Int position! = offset;
+    UInt64 rest! = bits;
+    while (rest != 0) {
+        _ index = position / width;
+        _ shift = UInt64((position % width) * 8);
+        words.set(index, words.get(index) | ((rest & 255) << shift));
+        rest = rest >> 8;
+        position += 1;
+    }
 }
 
 Void sentinel_payload(
@@ -226,7 +282,7 @@ Void sentinel_payload(
     if aggregate.Variant.decode(ctx, t, value) is .some(v) {
         _ layout = representation.layout();
         _ storage = aggregate.sum_storage(ctx, t)$.some();
-        _ start = layout.payload(ctx, t).start(offset + layout.of(ctx, storage).size);
+        _ start = offset + layout.payload(ctx, t).start(layout.of(ctx, storage).size);
         _ item = aggregate.element(ctx, t, v.index)$.some();
         write_bits(words, width, offset, v.tag);
         sentinel_payload(ctx, item, ir.Parameter.attribute(v.payload), words, width, start);
@@ -237,7 +293,7 @@ Void sentinel_payload(
     for Int i in 1..args.length {
         _ field = aggregate.element(ctx, t, i - 1)$.some();
         _ layout = representation.layout().of(ctx, field);
-        cursor = layout.start(cursor);
+        if (!aggregate.record_layout(ctx, t).packed) { cursor = offset + layout.start(cursor - offset); }
         sentinel_payload(ctx, field, args[i], words, width, cursor);
         cursor += layout.size;
     }
@@ -255,8 +311,7 @@ Void write_payload(
     _ kind = ctx.prototype(body.name(op));
     if (mem.Slice.decode(ctx, body.type_of(value)) != null) {
         // 地址在链接时确定，保留生成切片的操作，按内存顺序与普通字组合输出。
-        assert(width == 8 && offset % width == 0);
-        slices.add((offset / width, op));
+        slices.add((offset, op));
         return;
     }
     if (kind == ops.records.tag) {
@@ -267,7 +322,7 @@ Void write_payload(
         _ data = representation.layout().payload(ctx, body.type_of(value));
         _ raw = body.input(op, 0);
         write_payload(ctx, body, ops, raw, words, slices, width, offset);
-        _ start = data.start(offset + representation.layout().of(ctx, body.type_of(raw)).size);
+        _ start = offset + data.start(representation.layout().of(ctx, body.type_of(raw)).size);
         write_payload(ctx, body, ops, body.input(op, 1), words, slices, width, start);
         return;
     }
@@ -276,7 +331,9 @@ Void write_payload(
         for Int i in 0..body.input_count(op) {
             _ field = body.input(op, i);
             _ layout = representation.layout().of(ctx, body.type_of(field));
-            cursor = layout.start(cursor);
+            if (!aggregate.record_layout(ctx, body.type_of(value)).packed) {
+                cursor = offset + layout.start(cursor - offset);
+            }
             write_payload(ctx, body, ops, field, words, slices, width, cursor);
             cursor += layout.size;
         }
@@ -292,11 +349,11 @@ Void write_payload(
 
 Bool static_sum(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops, ir.Operation op) {
     _ data = representation.layout().payload(ctx, body.type_of(body.result(op)));
-    _ count = data.size / data.alignment;
+    _ count = data.size / data.word_width();
     list.ArrayList<UInt64> words! = list.ArrayList<UInt64>(count);
     for Int i in 0..count { words.add(0); }
     list.ArrayList<(Int, ir.Operation)> slices! = list.ArrayList<(Int, ir.Operation)>();
-    write_payload(ctx, body, ops, body.input(op, 1), words$.mut_ref(), slices$.mut_ref(), data.alignment, 0);
+    write_payload(ctx, body, ops, body.input(op, 1), words$.mut_ref(), slices$.mut_ref(), data.word_width(), 0);
     text.append("{ ");
     _ tag = body.input(op, 0);
     value_type(text, ctx, body, tag);
@@ -305,20 +362,31 @@ Bool static_sum(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.O
     start_sum_payload(text, data);
     Int cursor! = 0;
     for item in slices.slice() {
-        write_words(text, data.alignment, words.slice(), cursor, item[0]);
-        if (item[0] != 0) { text.append(", "); }
+        _ index = item[0] / data.word_width();
+        write_words(text, data.word_width(), words.slice(), cursor, index);
+        if (index != 0) { text.append(", "); }
         if (!static_slice(text, ctx, body, ops, item[1], true)) { return false; }
-        cursor = item[0] + 2;
+        cursor = index + 2;
     }
-    write_words(text, data.alignment, words.slice(), cursor, count);
-    text.append("] }");
+    write_words(text, data.word_width(), words.slice(), cursor, count);
+    end_sum_payload(text, data);
     return true;
 }
 
 Void start_sum_payload(std.StringBuilder&! text, llvm.layout.Layout data) {
     text.append(", ");
     payload_type(text, data);
+    if (data.alignment > 8) {
+        text.append(" { ");
+        payload_words(text, data);
+    }
     text.append(" [");
+}
+
+Void end_sum_payload(std.StringBuilder&! text, llvm.layout.Layout data) {
+    text.append("]");
+    if (data.alignment > 8) { end_aligned(text, data.alignment, true); }
+    text.append(" }");
 }
 
 Void write_words(std.StringBuilder&! text, Int width, UInt64[]& words, Int start, Int end) {
@@ -369,6 +437,7 @@ Bool projection(
         text.append("i32 1");
     } else {
         text.append("i32 ");
+        field_path(text, ctx, mem.element_type(ctx, body.type_of(base))$.some(), true);
         text.append(aggregate.index_of(ctx, body.attrs(op)[0])$.some());
     }
     if (constant) { text.append(")"); }
@@ -451,8 +520,7 @@ Bool static_value(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm
         return static_sum(text, ctx, body, ops, op);
     }
     if body.definition(value) is .result(op, _) && ctx.prototype(body.name(op)) == ops.records.pack {
-        _ array = aggregate.ArrayType.decode(ctx, body.type_of(value)) != null;
-        if (array) { text.append("[ "); } else { text.append("{ "); }
+        start_product(text, ctx, body.type_of(value));
         for Int i in 0..body.input_count(op) {
             if (i > 0) { text.append(", "); }
             if (!static_value(text, ctx, body, ops, body.input(op, i))) { return false; }
@@ -461,15 +529,58 @@ Bool static_value(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm
             if (a.length > 0) { text.append(", "); }
             write_sentinel(text, ctx, a.element, a.sentinel$.some());
         }
-        if (array) { text.append(" ]"); } else { text.append(" }"); }
+        end_product(text, ctx, body.type_of(value));
         return true;
     }
     operand(text, ctx, body, ops, value);
     return true;
 }
 
+/// 紧凑字段内的切片可能跨越整数存储单元。全局定义按实际字节区间和指针重定位分段，
+/// 使用点通过不透明指针以原类型访问，数组步长、尾填充和全局对齐保持不变。
+Bool packed_global(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops, ir.Value value) {
+    _ layout = representation.layout().of(ctx, body.type_of(value));
+    list.ArrayList<UInt64> bytes! = list.ArrayList<UInt64>(layout.size);
+    for Int i in 0..layout.size { bytes.add(0); }
+    list.ArrayList<(Int, ir.Operation)> slices! = list.ArrayList<(Int, ir.Operation)>();
+    write_payload(ctx, body, ops, value, bytes$.mut_ref(), slices$.mut_ref(), 1, 0);
+    text.append("<{ ");
+    Int cursor! = 0;
+    for item in slices.slice() {
+        byte_run(text, bytes.slice()[cursor..item[0]], false);
+        text.append(", { ptr, i64 }, ");
+        cursor = item[0] + 16;
+    }
+    byte_run(text, bytes.slice()[cursor..], false);
+    text.append(" }> <{ ");
+    cursor = 0;
+    for item in slices.slice() {
+        byte_run(text, bytes.slice()[cursor..item[0]], true);
+        text.append(", { ptr, i64 } ");
+        if (!static_slice(text, ctx, body, ops, item[1])) { return false; }
+        text.append(", ");
+        cursor = item[0] + 16;
+    }
+    byte_run(text, bytes.slice()[cursor..], true);
+    text.append(" }>, align ");
+    text.append(layout.alignment);
+    return true;
+}
+
+Void byte_run(std.StringBuilder&! text, UInt64[]& bytes, Bool literal) {
+    text.append("[");
+    text.append(bytes.length);
+    text.append(" x i8]");
+    if (!literal) { return; }
+    text.append(" [");
+    write_words(text, 1, bytes, 0, bytes.length);
+    text.append("]");
+}
+
 /// 全局初值支持标量、聚合常量和全局地址的静态投影，拒绝运行时读写及调用。
-public Bool global(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops) {
+public Bool global(
+    std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops, Bool&! unaligned_relocations
+) {
     if (body.attrs(body.root()).length != 1) { return false; }
     guard mem.Global.decode(ctx, body.attrs(body.root())[0]) is .some(binding) else { return false; }
     if (binding.link != null) {
@@ -485,8 +596,17 @@ public Bool global(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llv
     guard body.definition(value) is .result(op, _) else { return false; }
     _ kind = ctx.prototype(body.name(op));
     if (kind == ops.functions.unit) { return body.operation_count() == 3; }
+    Bool packed! = false;
+    Bool injected! = false;
+    Bool slices! = false;
     for Int i in 1..(body.operation_count() - 1) {
-        _ item = ctx.prototype(body.name(body.operation(i)));
+        _ producer = body.operation(i);
+        _ item = ctx.prototype(body.name(producer));
+        if (item == ops.records.inject) { injected = true; }
+        if (item == ops.memory.slices.borrow) { slices = true; }
+        if (item == ops.records.pack && aggregate.record_layout(ctx, body.type_of(body.result(producer))).packed) {
+            packed = true;
+        }
         if (item == ops.functions.address_of) { continue; }
         if (item == ops.memory.globals.address_of || item == ops.memory.field || item == ops.memory.index
             || item == ops.memory.slices.borrow || item == ops.memory.slices.range
@@ -496,12 +616,15 @@ public Bool global(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llv
             && item != ops.records.tag && item != ops.records.inject) { return false; }
     }
     global_symbol(text, ctx, binding);
+    if (packed && slices) { unaligned_relocations$.set(true); }
     if (binding.writable) { text.append(" = internal global "); }
     else { text.append(" = internal constant "); }
     if (kind == ops.memory.alias_view) {
         value_type(text, ctx, body, value);
         text.append(" ");
         if (!static_address(text, ctx, body, ops, body.input(op, 0))) { return false; }
+    } else if (packed && injected && slices) {
+        if (!packed_global(text, ctx, body, ops, value)) { return false; }
     } else if (!static_value(text, ctx, body, ops, value)) { return false; }
     text.append("\n");
     return true;
@@ -708,7 +831,19 @@ Void store(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops op
     operand(text, ctx, body, ops, value);
     text.append(", ptr ");
     operand(text, ctx, body, ops, address);
-    text.append("\n");
+    finish_access(text, ctx, body, ops, address);
+}
+
+/// 指向紧凑字段的地址可跨调用和分支传递。只有直接分配的槽和全局根保证自然对齐。
+Void finish_access(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops, ir.Value address) {
+    if body.definition(address) is .result(op, _) {
+        _ kind = ctx.prototype(body.name(op));
+        if (kind == ops.memory.alloc || kind == ops.memory.alloc_init || kind == ops.memory.globals.address_of) {
+            text.append("\n");
+            return;
+        }
+    }
+    text.append(", align 1\n");
 }
 
 /// unit 在方言层保留类型与值身份。调用仍按顺序执行，零大小的参数和结果不占用宿主 ABI。
@@ -802,6 +937,7 @@ Void pack(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops
             operand(text, ctx, body, ops, field);
         }
         text.append(", ");
+        field_path(text, ctx, body.type_of(result), false);
         text.append(i);
         text.append("\n");
     }
@@ -852,12 +988,16 @@ Void emit_sum(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops
 Void emit_heap(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops, ir.Operation op) {
     _ result = body.result(op);
     _ value = body.input(op, 0);
-    _ size = representation.layout().of(ctx, body.type_of(value)).size;
+    _ layout = representation.layout().of(ctx, body.type_of(value));
     _ owned = mem.Slice.owned(ctx, body.type_of(result)) != null;
     local(text, result);
     if (owned) { text.append(".data"); }
-    text.append(" = call ptr @.jiang.heap_alloc(i64 ");
-    text.append(if size == 0 { 1 } else { size });
+    if (layout.alignment > 16) {
+        text.append(" = call ptr @.jiang.aligned_alloc(i64 ");
+        text.append(layout.alignment);
+        text.append(", i64 ");
+    } else { text.append(" = call ptr @.jiang.heap_alloc(i64 "); }
+    text.append(if layout.size == 0 { layout.alignment } else { layout.size });
     text.append(")\n  ");
     if (!owned) { store(text, ctx, body, ops, result, value); return; }
     _ array = aggregate.ArrayType.decode(ctx, body.type_of(value))$.some();
@@ -892,7 +1032,7 @@ Void emit_slice(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.O
         if (mem.Slice.owned(ctx, t) != null) {
             text.append(" = load { ptr, i64 }, ptr ");
             operand(text, ctx, body, ops, base);
-            text.append("\n");
+            finish_access(text, ctx, body, ops, base);
             return;
         }
         _ array = aggregate.ArrayType.decode(ctx, t)$.some();
@@ -1038,8 +1178,11 @@ Bool emit_block(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.O
             text.append(" = call ptr @.jiang.buffer_alloc(i64 ");
             operand(text, ctx, body, ops, body.input(op, 0));
             text.append(", i64 ");
-            _ size = if ptr.element == unit { 0 } else { representation.layout().of(ctx, ptr.element).size };
-            text.append(size);
+            _ layout = if ptr.element == unit { llvm.layout.Layout(size = 0, alignment = 1) }
+                else { representation.layout().of(ctx, ptr.element) };
+            text.append(layout.size);
+            text.append(", i64 ");
+            text.append(layout.alignment);
             text.append(")\n");
             continue;
         }
@@ -1067,7 +1210,8 @@ Bool emit_block(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.O
             text.append(op.index);
             text.append(" = load ptr, ptr ");
             operand(text, ctx, body, ops, body.input(op, 0));
-            text.append("\n  call void @free(ptr %heap");
+            finish_access(text, ctx, body, ops, body.input(op, 0));
+            text.append("  call void @free(ptr %heap");
             text.append(op.index);
             text.append(")\n");
             continue;
@@ -1108,7 +1252,10 @@ Bool emit_block(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.O
             operand(text, ctx, body, ops, base);
             text.append(", ");
             if (kind == ops.records.discriminant) { text.append("0"); }
-            else { text.append(aggregate.index_of(ctx, body.attrs(op)[0])$.some()); }
+            else {
+                field_path(text, ctx, body.type_of(base), false);
+                text.append(aggregate.index_of(ctx, body.attrs(op)[0])$.some());
+            }
             text.append("\n");
             continue;
         }
@@ -1118,7 +1265,7 @@ Bool emit_block(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.O
             value_type(text, ctx, body, body.result(op));
             text.append(", ptr ");
             operand(text, ctx, body, ops, body.input(op, 0));
-            text.append("\n");
+            finish_access(text, ctx, body, ops, body.input(op, 0));
             continue;
         }
 
@@ -1171,7 +1318,12 @@ Bool emit_block(std.StringBuilder&! text, ir.Context& ctx, ir.Body& body, llvm.O
 }
 
 /// 空类型也分配一个字节。分配失败时在首次写入前终止，保持拥有指针非空。
-public Void heap_runtime(std.StringBuilder&! text, Bool has_malloc, Bool has_free) {
+public Void heap_runtime(std.StringBuilder&! text, Bool has_malloc, Bool has_free, Bool has_aligned) {
+    if (!has_aligned) { text.append("declare ptr @aligned_alloc(i64, i64)\n"); }
+    text.append("define internal ptr @.jiang.aligned_alloc(i64 %align, i64 %size) {\n");
+    text.append("  %p = call ptr @aligned_alloc(i64 %align, i64 %size)\n  %ok = icmp ne ptr %p, null\n");
+    text.append("  br i1 %ok, label %ready, label %failed\nfailed:\n  call void @llvm.trap()\n");
+    text.append("  unreachable\nready:\n  ret ptr %p\n}\n\n");
     if (!has_malloc) { text.append("declare ptr @malloc(i64)\n"); }
     if (!has_free) { text.append("declare void @free(ptr)\n"); }
     text.append("define internal ptr @.jiang.heap_alloc(i64 %size) {\n");
@@ -1180,13 +1332,15 @@ public Void heap_runtime(std.StringBuilder&! text, Bool has_malloc, Bool has_fre
     text.append("  unreachable\nready:\n  ret ptr %p\n}\n\n");
     // 数量是有符号的 Int，字节大小按目标地址空间做无符号乘法。空分配也保留可释放的身份。
     text.append("declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\n");
-    text.append("define internal ptr @.jiang.buffer_alloc(i64 %count, i64 %stride) {\n");
+    text.append("define internal ptr @.jiang.buffer_alloc(i64 %count, i64 %stride, i64 %align) {\n");
     text.append("  %negative = icmp slt i64 %count, 0\n");
     text.append("  %pair = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %count, i64 %stride)\n");
     text.append("  %overflow = extractvalue { i64, i1 } %pair, 1\n  %bad = or i1 %negative, %overflow\n");
     text.append("  br i1 %bad, label %failed, label %ready\nfailed:\n  call void @llvm.trap()\n");
     text.append("  unreachable\nready:\n  %bytes = extractvalue { i64, i1 } %pair, 0\n");
-    text.append("  %empty = icmp eq i64 %bytes, 0\n  %size = select i1 %empty, i64 1, i64 %bytes\n");
+    text.append("  %empty = icmp eq i64 %bytes, 0\n  %size = select i1 %empty, i64 %align, i64 %bytes\n");
+    text.append("  %wide = icmp ugt i64 %align, 16\n  br i1 %wide, label %aligned, label %normal\naligned:\n");
+    text.append("  %q = call ptr @.jiang.aligned_alloc(i64 %align, i64 %size)\n  ret ptr %q\nnormal:\n");
     text.append("  %p = call ptr @.jiang.heap_alloc(i64 %size)\n  ret ptr %p\n}\n\n");
 }
 
@@ -1217,7 +1371,8 @@ public Void entry(std.StringBuilder&! text, ir.Symbol main_symbol, arith.Integer
 
 /// 用独占创建的临时文件交给宿主 clang。命令参数逐个传递，不通过 shell 展开路径。
 public Bool link(
-    UInt8[]& output, UInt8[]& llvm, UInt8[]& compiler, list.ArrayList<UInt8[]&>&? extra = null
+    UInt8[]& output, UInt8[]& llvm, UInt8[]& compiler, list.ArrayList<UInt8[]&>&? extra = null,
+    Bool unaligned_relocations = false
 ) {
     process.RunOptions options! = process.RunOptions();
     options.stdout = .pipe;
@@ -1237,6 +1392,8 @@ public Bool link(
         args.append("-isysroot");
         args.append(root);
     }
+    // Mach-O 链式修复要求指针对齐。紧凑静态数据需要传统的重定位编码。
+    if (host.os == .macos && unaligned_relocations) { args.append("-Wl,-no_fixup_chains"); }
     args.append("-x");
     args.append("ir");
     args.append("-Wno-override-module");

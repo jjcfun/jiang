@@ -529,6 +529,8 @@ cases="$cases|type/fail/(postfix_spacing|ref_nested_handle)"
 cases="$cases|type/fail/(self_attribute_invalid_mode|where_not_option_pattern_mismatch)"
 cases="$cases|lifetime/fail/raw_pointer_(regionable_)?storage_policy_required"
 cases="$cases|type/fail/wildcard_slice_sugar_pattern"
+cases="$cases|nominal/check/struct_layout_options|nominal/fail/struct_align_not_power_of_two"
+cases="$cases|runtime/run/struct_layout_options|constant/run/global_const_enum_result"
 work="$(mktemp -d "$BUILD_DIR/stages.XXXXXXXX")"
 # 一次编译整个表达式，避免 Bash 为每个原语言用例重复编译。保留调用者指定的清单限制。
 if [ -n "${TEST_LIST:-}" ]; then
@@ -970,6 +972,19 @@ grep -Fq 'insertvalue { i8, { i64, i1 } }' "$work/tuple.ll"
 grep -Fq 'getelementptr' "$work/tuple.ll"
 
 # 嵌套借用先读取标签，只在成功边取地址。两个标签对应两层独立的物理存储。
+# 布局属性贯穿方言转换，静态投影和普通引用均保留非对齐字段的实际地址。
+layout=test/rebuild/run/packed_access.jiang
+"$JIANGC" --dump-core -o "$work/layout.core" "$layout"
+grep -Fq '#core.aggregate.layout<1, 16>' "$work/layout.core"
+"$JIANGC" --emit-llvm -o "$work/layout.ll" "$layout"
+grep -Fq '<{ i8, i64 }>, [0 x <16 x i8>]' "$work/layout.ll"
+grep -Eq 'load i64, ptr %v[0-9]+, align 1' "$work/layout.ll"
+# 紧凑载荷的非对齐重定位需要经过实际宿主链接驱动。
+"$JIANGC" --linker "$LLVM_CLANG" -o "$work/packed-view" test/rebuild/check/packed_view.jiang
+status=0
+"$work/packed-view" || status=$?
+test "$status" -eq 42
+
 variant=test/rebuild/run/variant_nested.jiang
 for stage in sema core llvm; do
   "$JIANGC" --function exercise "--dump-$stage" -o "$work/variant.$stage" "$variant"

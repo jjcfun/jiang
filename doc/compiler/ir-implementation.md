@@ -221,6 +221,11 @@ done
 - [Char](../../test/rebuild/run/literal_scalar.jiang) 使用 `core.aggregate.tag` 保留名义类型和 UInt32 表示。
   语法层检查转义及 Unicode 标量个数，Jiang 前端约束字节上下文、比较、模式与转换。
   `core.aggregate` 和 `core.mem` 只按底层整数位宽验证标签哨兵。
+- `core.aggregate.record` 的可选布局属性只指定字段是否紧凑排列、记录的最低对齐。
+  [紧凑记录](../../test/rebuild/run/packed_access.jiang)的逻辑字段序号和借用位置保持不变。
+  LLVM 布局计算与发射共用字段顺序，按整体对齐补齐数组步长。高对齐联合载荷的对齐独立于存储字宽。
+  [紧凑字段中的静态切片](../../test/rebuild/check/packed_view.jiang)保留完整的指针重定位。
+  在 macOS 上直接链接这类 LLVM 文件时需传 `-Wl,-no_fixup_chains`，编译驱动会自动传入。
 - [字符串字面量](../../test/rebuild/run/literal_pool.jiang)按解码后的驻留符号共享只读静态字节数组。
   数组布局补一个末尾零，内容中原有的零仍计入长度。切片和裸指针复用该数组的地址。
   [推断长度](../../test/rebuild/run/literal_infer.jiang)和[显式零哨兵](../../test/rebuild/run/literal_terminated.jiang)
