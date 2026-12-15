@@ -35,7 +35,8 @@
 直接推导实参可保留原独占权限。克隆时同步结果和使用者签名，按声明绑定及操作签名复用推导答案。
 已有共享借用仍存活时，[独占调用](../../test/rebuild/fail/specialization_permissions_conflict.jiang)报冲突。
 若入口参数槽的每次使用都是已登记的取址，绑定普通独占引用时可[共用一次解引用](../../test/rebuild/run/specialization_permissions_pair.jiang)。
-每次借用仍保留自己的权限和最后使用点。遇到[分支写回](../../test/rebuild/run/specialization_parameter_rebind.jiang)、
+[捕获和普通取址](../../test/rebuild/run/specialization_closure_slot.jiang)共享该投影，每次借用仍保留自己的权限和最后使用点。
+闭包仍将使用共享借用时，[独占访问](../../test/rebuild/fail/specialization_closure_slot.jiang)仍报冲突。遇到[分支写回](../../test/rebuild/run/specialization_parameter_rebind.jiang)、
 移动或其他访问时保留原槽。
 [隐式捕获](../../test/rebuild/run/specialization_closure_view.jiang)只用于共享取址并参与调用推导时，
 闭包模板按环境中的共享视图绑定位置。独占引用和堆对象借用其目标，可写切片收窄为只读切片。
@@ -65,7 +66,8 @@
 [固定地址实参](../../test/rebuild/run/specialization_address.jiang)只通过普通裸指针或借用访问时，
 可复用模板。证明覆盖所有基本块的参数和操作结果。整值即使在所有出口前都已交付，
 仍发生了按值转移。[求值区域](../../test/rebuild/run/specialization_address_region.jiang)独立检查自己的位置和清理责任。
-独占引用和切片可以在部分路径上未使用。绑定时根据使用点区分临时访问和唯一权限转移。
+独占引用和切片可以在部分路径上未使用。定义检查时登记隐式移动的位置，绑定时只复核这些操作，
+按使用点区分临时访问和唯一权限转移。只读的临时重借用槽由 Core 的局部存储提升消除。
 参数和局部绑定在离开作用域时按声明逆序清理。模板把形参类型的清理点与具体析构操作交错记录，
 所有权方言沿控制流传播到对应清理点。移出后跳过清理，同一出口可达两种状态时才使用存活标志。
 [循环重入](../../test/rebuild/run/specialization_exits.jiang)重新初始化本轮标志。[整值覆盖](../../test/rebuild/run/specialization_write.jiang)

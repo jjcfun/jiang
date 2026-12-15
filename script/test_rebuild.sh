@@ -1847,6 +1847,15 @@ test "$(grep -c 'jiang[.]sema[.]inferred_call().*@pair,' "$work/permissions-pair
 "$JIANGC" --dump-sema -o "$work/permissions-pair.sema" "$src"
 test "$(grep -Fc 'jiang.ownership.deref(' "$work/permissions-pair.sema")" -eq 2
 if grep -Fq 'jiang.ownership.reborrow_slot(' "$work/permissions-pair.sema"; then exit 1; fi
+# 捕获与普通取址共享参数投影，借用本身仍在各自的使用点创建。
+src=test/rebuild/run/specialization_closure_slot.jiang
+"$JIANGC" --dump-sema -o "$work/capture-slot.sema" "$src"
+awk '
+    /^jiang[.]sema[.]func/ { bound = /@f::@instance/ }
+    bound && /jiang[.]ownership[.]deref[(]%0[)]/ { projections++ }
+    bound && /jiang[.]ownership[.]reborrow_slot|jiang[.]place[.]parameter/ { exit 1 }
+    END { if (projections != 1) exit 1 }
+' "$work/capture-slot.sema"
 src=test/rebuild/run/specialization_parameter_rebind.jiang
 "$JIANGC" --dump-sema -o "$work/rebind.sema" "$src"
 grep -Fq 'jiang.ownership.reborrow_slot(' "$work/rebind.sema"
@@ -2060,6 +2069,14 @@ for kind in capture transfer adapter cleanup implicit reborrow explicit pointer 
         grep -Eq 'jiang[.]sema[.]call.*@pair::@instance.*!jiang[.]ownership[.]shared<.*!jiang[.]ownership[.]exclusive<' "$work/closure-view.sema"
     fi
     "$JIANGC" --dump-core -o "$work/closure-$kind.core" "$src"
+    if [ "$kind" = view ]; then
+        # 只读的临时重借用槽在 Core 已提升为入口参数。
+        awk '
+            /^core[.]func[.]func/ { bound = /@mixed::@instance/ }
+            bound && /core[.]func[.]call_indirect[(].*, %1[)]/ { forwarded++ }
+            END { if (forwarded != 1) exit 1 }
+        ' "$work/closure-view.core"
+    fi
     if grep -Eq 'jiang[.]sema[.]method_table[(]|!core[.]param[.]type<|!jiang[.]ownership[.]capture(_mut)?<' "$work/closure-$kind.core"; then exit 1; fi
 done
 test "$(grep -Fc 'global() #core.mem.binding<@closure.table.raw.' "$work/closure-adapter.core")" -eq 2

@@ -242,56 +242,54 @@ public struct BorrowSite: Copyable {
     public ir.Type? source;
 }
 
-/// 只被已登记的取址使用的参数位置。绑定独占引用时可直接投影入口参数。
-public struct BorrowParameter: Copyable {
+/// 整条使用链只有已登记的取址。source 是入口参数类型或闭包字段类型。
+public struct BorrowSlot: Copyable {
     public ir.Value slot;
     public ir.Type source;
     public Int uses;
 }
 
-/// 环境字段解引用后只用于共享取址。字段投影随捕获绑定，不能沿用外围参数的写权限。
-public struct CaptureProjection: Copyable {
-    public ir.Value slot;
-    public ir.Type field;
-    public Int uses;
-}
-
 public struct BorrowGroups: Movable {
-    public list.ArrayList<CaptureProjection> captures! = list.ArrayList<CaptureProjection>();
-    public list.ArrayList<BorrowParameter> parameters! = list.ArrayList<BorrowParameter>();
+    public list.ArrayList<BorrowSlot> captures! = list.ArrayList<BorrowSlot>();
+    public list.ArrayList<BorrowSlot> parameters! = list.ArrayList<BorrowSlot>();
     public list.ArrayList<BorrowSite> sites! = list.ArrayList<BorrowSite>();
     map.WyHashMap<Int, BorrowCall> inferred! = map.WyHashMap<Int, BorrowCall>();
     list.ArrayList<BorrowUser> users! = list.ArrayList<BorrowUser>();
     public list.ArrayList<BorrowGroup> groups! = list.ArrayList<BorrowGroup>();
 
-
     public Bool projects(self, ir.Type field) {
-        for item in self.captures.slice() { if (item.field == field) { return true; } }
+        for item in self.captures.slice() { if (item.source == field) { return true; } }
         return false;
     }
 
-    Bool collect_capture(
-        Self&! self, ir.Context& ctx, ir.Body& body, ir.Operation op, ir.OperationName borrow,
+    /// 参数取址可以创建环境字段。环境内只允许向使用者传递共享视图。
+    BorrowSlot? borrow_slot(
+        ir.Context& ctx, ir.Body& body, ir.Operation op, ir.OperationName borrow,
         BorrowUses& uses, map.WyHashMap<Int, Bool>&! projected
     ) {
         _ slot = body.result(op);
-        _ field = body.type_of(body.input(op, 0));
-        if (!string.equal(ctx.type_name(field), "capture")) { return false; }
+        _ source = body.type_of(body.input(op, 0));
+        _ environment = capture_field(ctx, source);
+        if (environment && !string.equal(ctx.type_name(source), "capture")) { return null; }
         Int? cursor! = body.first_use(slot);
         Int count! = 0;
         while cursor is .some(edge) {
             _ use = body.use_at(edge);
-            if (ctx.prototype(body.name(use.user)) != borrow) { return false; }
+            if (ctx.prototype(body.name(use.user)) != borrow) { return null; }
             _ v = body.result(use.user);
-            guard string.equal(ctx.type_name(body.type_of(v)), "shared")
-                && uses.bindings.get(v.index) is .some(binding) && binding.value == v else { return false; }
-            projected.set(v.index, true);
+            _ loan = body.type_of(v);
+            if (environment || !capture_field(ctx, loan)) {
+                guard uses.bindings.get(v.index) is .some(binding) && binding.value == v else { return null; }
+            }
+            if (environment) {
+                if (!string.equal(ctx.type_name(loan), "shared")) { return null; }
+                projected.set(v.index, true);
+            }
             count += 1;
             cursor = use.next;
         }
-        if (count == 0) { return false; }
-        self.captures.add(CaptureProjection(slot = slot, field = field, uses = count));
-        return true;
+        if (count == 0) { return null; }
+        return BorrowSlot(slot = slot, source = source, uses = count);
     }
 
     /// 只在定义检查时遍历 SSA 使用链。绑定各个实例时只访问目标发生变化的组。
@@ -307,22 +305,11 @@ public struct BorrowGroups: Movable {
             _ op = body.operation(i);
             _ kind = ctx.prototype(body.name(op));
             if (kind == parameter) {
-                _ slot = body.result(op);
                 _ arg = body.input(op, 0);
-                guard body.definition(arg) is .argument(entry, _) && entry == body.block(0)
-                    && parametric.parameter_symbol(ctx, body.type_of(arg)) != null else { continue; }
-                Int? cursor! = body.first_use(slot);
-                Int count! = 0;
-                while cursor is .some(edge) {
-                    _ use = body.use_at(edge);
-                    if (ctx.prototype(body.name(use.user)) != borrow) { break; }
-                    _ result = body.result(use.user);
-                    guard uses.bindings.get(result.index) is .some(item) && item.value == result else { break; }
-                    cursor = use.next;
-                    count += 1;
-                }
-                if (cursor == null && count > 0) {
-                    self.parameters.add(BorrowParameter(slot = slot, source = body.type_of(arg), uses = count));
+                if body.definition(arg) is .argument(entry, _) && entry == body.block(0)
+                    && parametric.parameter_symbol(ctx, body.type_of(arg)) != null
+                    && Self.borrow_slot(ctx, body, op, borrow, uses, projected$.mut_ref()) is .some(item) {
+                    self.parameters.add(item);
                 }
                 continue;
             }
@@ -332,7 +319,9 @@ public struct BorrowGroups: Movable {
             _ loan = body.type_of(v);
             _ capture = capture_field(ctx, loan);
             if (capture && !create && complete) {
-                complete = self.collect_capture(ctx, body, op, borrow, uses, projected$.mut_ref());
+                if Self.borrow_slot(ctx, body, op, borrow, uses, projected$.mut_ref()) is .some(item) {
+                    self.captures.add(item);
+                } else { complete = false; }
             }
             if (!capture) {
                 guard create && uses.bindings.get(v.index) is .some(binding) && binding.value == v else { continue; }
@@ -773,6 +762,8 @@ public struct Template: Movable {
     public ir.Body source;
     list.ArrayList<Int> sites;
     list.ArrayList<Int> projections;
+    // 显式移出不随实参权限改变。只登记带隐式标记的移动。
+    public list.ArrayList<Int> implicit_moves;
     // 普通裸指针不携带元素借用来源。保留每个待绑定元素的首次读写位置。
     list.ArrayList<(ir.Type, ir.Location)> accesses! = list.ArrayList<(ir.Type, ir.Location)>();
     list.ArrayList<(Int, Expansion)> expansions;
@@ -826,6 +817,7 @@ public struct Template: Movable {
         _ destroy = ctx.lookup_operation(d, "destroy");
         list.ArrayList<(Int, Expansion)> expansions! = list.ArrayList<(Int, Expansion)>();
         list.ArrayList<Int> projections! = list.ArrayList<Int>();
+        list.ArrayList<Int> implicit_moves! = list.ArrayList<Int>();
         _ attrs = self.source.attrs(self.source.root());
         ir.Attribute? identity = if attrs.length == 0 { null } else { attrs[0] };
         parametric.Dependencies deps! = parametric.Dependencies(ctx, self.source$.ref(), identity);
@@ -853,14 +845,21 @@ public struct Template: Movable {
             if (name == call || name == constructor || name == constant || layout
                 || name == evaluation || name == table || name == address) {
                 sites.add(i);
+            } else if (self.source.attrs(op).length == 1) {
+                _ dialect = ctx.signature(name).dialect;
+                if (ctx.is_dialect(dialect, 0, "jiang.place") && string.equal(ctx.operation_name(name), "index")) {
+                    projections.add(i);
+                } else if (ctx.is_dialect(dialect, 0, "jiang.ownership")
+                    && string.equal(ctx.operation_name(name), "move")) {
+                    implicit_moves.add(i);
+                }
             }
-            else if (self.source.attrs(op).length == 1 && ctx.is_dialect(ctx.signature(name).dialect, 0, "jiang.place")
-                && string.equal(ctx.operation_name(name), "index")) { projections.add(i); }
         }
         self.storage = storage;
         self.dependencies = deps;
         self.expansions = expansions;
         self.projections = projections;
+        self.implicit_moves = implicit_moves;
         self.sites = sites;
     }
 
