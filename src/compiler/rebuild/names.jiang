@@ -2,6 +2,7 @@
     Jiang 的模块名称空间建立在 IR 符号作用域之上。别名复用原声明或类型，路径逐段检查可见性。
 #end
 
+alias sema = import "../dialect/jiang/sema";
 alias aggregate = import "../dialect/core/aggregate";
 alias ir = import "../ir";
 alias map = import "../support/map.jiang";
@@ -46,14 +47,6 @@ public enum Target: Copyable {
     }
 }
 
-struct Binding: Copyable {
-    Int owner;
-    Target target;
-    Bool exported!;
-    ir.Symbol? overload! = null;
-    Bool secondary! = false;
-}
-
 /// 函数属性逐项扩展可见范围。签名、默认参数和函数体共享最后一项指向的别名链。
 public struct TypeAlias: Copyable {
     public Int owner;
@@ -73,15 +66,15 @@ public struct Alias: Copyable {
 
 public struct Names: Movable {
     list.ArrayList<ir.Symbol?> scopes!;
-    list.ArrayList<Binding> bindings!;
+    public sema.symbols.Symbols table! = sema.symbols.Symbols();
+    list.ArrayList<Target> targets!;
     map.WyHashMap<Int, ir.Symbol> parameter_values! = map.WyHashMap<Int, ir.Symbol>();
     public list.ArrayList<Alias> aliases!;
     public Int? prelude! = null;
-    public Int revision! = 0;
 
     public init(self) {
         self.scopes = list.ArrayList<ir.Symbol?>();
-        self.bindings = list.ArrayList<Binding>();
+        self.targets = list.ArrayList<Target>();
         self.aliases = list.ArrayList<Alias>();
     }
 
@@ -102,9 +95,8 @@ public struct Names: Movable {
     ) {
         _ scope = if parent != null { parent } else { self.scopes.get(owner) };
         guard ctx.declare(scope, name) is .some(symbol) else { return null; }
-        assert(symbol.index == self.bindings.len());
-        self.revision += 1;
-        self.bindings.add(Binding(owner = owner, target = target, exported = exported));
+        self.table.bind(symbol, owner, exported);
+        self.targets.add(target);
         return symbol;
     }
 
@@ -145,35 +137,14 @@ public struct Names: Movable {
     ) {
         ir.Symbol tail! = first;
         Int count! = 1;
-        while self.next(tail) is .some(symbol) { tail = symbol; count += 1; }
+        while self.table.next(tail) is .some(symbol) { tail = symbol; count += 1; }
         std.StringBuilder name! = std.StringBuilder();
         name.append(ctx.symbol_name(first));
         name.append(".");
         name.append(count);
         _ symbol = self.declare(ctx, owner, name.slice(), target, exported, ctx.scope(first))$.some();
-        self.bindings.mut_ref_at(tail.index).overload = symbol;
-        self.bindings.mut_ref_at(symbol.index).secondary = true;
+        self.table.append_overload(tail, symbol);
         return symbol;
-    }
-
-    public ir.Symbol? next(self, ir.Symbol symbol) { return self.bindings.get(symbol.index).overload; }
-
-    public Bool is_public(self, ir.Symbol symbol) { return self.bindings.get(symbol.index).exported; }
-
-    public Bool visible(self, ir.Symbol symbol, Int owner) {
-        _ binding = self.bindings.get(symbol.index);
-        return binding.owner == owner || binding.exported;
-    }
-
-    /// 重载组通过原始名称导出。每次调用仍须逐一检查候选可见性。
-    Bool exported(self, ir.Symbol first) {
-        ir.Symbol? cursor! = first;
-        while cursor is .some(symbol) {
-            _ entry = self.bindings.get(symbol.index);
-            if (entry.exported) { return true; }
-            cursor = entry.overload;
-        }
-        return false;
     }
 
     public Int? record_index(self, ir.Context& ctx, ir.Type t) {
@@ -183,29 +154,26 @@ public struct Names: Movable {
         return index;
     }
 
-    public Target target(self, ir.Symbol symbol) { return self.bindings.get(symbol.index).target; }
+    public Target target(self, ir.Symbol symbol) { return self.targets.get(symbol.index); }
 
     public Target lookup(self, ir.Context& ctx, Int owner, UInt8[]& name, Bool external = false) {
-        guard ctx.lookup(self.scopes.get(owner), name) is .some(symbol) else {
-            // 隐式导入仅用于非限定查找，不会通过模块前缀或通配符再次导出。
-            if !external && self.prelude is .some(core) && owner != core {
-                return self.lookup(ctx, core, name, true);
-            }
-            return .missing;
+        Int? requester = if external { null } else { owner };
+        _ found = self.table.lookup(ctx, self.scopes.get(owner), name, requester);
+        // 隐式导入仅用于非限定查找。不可见的声明同样遮蔽外层名字。
+        if found is .missing && !external && self.prelude is .some(core) && owner != core {
+            return self.lookup(ctx, core, name, true);
         }
-        _ binding = self.bindings.get(symbol.index);
-        if (external && !self.exported(symbol)) { return .hidden; }
-        return binding.target;
+        return self.resolved(found);
+    }
+
+    Target resolved(self, sema.symbols.Lookup result) {
+        if result is .found(symbol) { return self.target(symbol); }
+        if result is .hidden { return .hidden; }
+        return .missing;
     }
 
     public Target member(self, ir.Context& ctx, ir.Symbol parent, Int owner, UInt8[]& name) {
-        guard ctx.lookup(parent, name) is .some(symbol) else { return .missing; }
-        ir.Symbol? cursor! = symbol;
-        while cursor is .some(candidate) {
-            if (self.visible(candidate, owner)) { return self.target(symbol); }
-            cursor = self.next(candidate);
-        }
-        return .hidden;
+        return self.resolved(self.table.lookup(ctx, parent, name, owner));
     }
 
     /// 命令行选择函数和源码路径共用逐段的可见性检查。
@@ -259,29 +227,25 @@ public struct Names: Movable {
     }
 
     Bool merge(Self&! self, ir.Symbol symbol, Target target, Bool exported) {
-        Binding&! existing = self.bindings.mut_ref_at(symbol.index);
-        if (!existing.target.same(target)) { return false; }
-        if (exported && !existing.exported) {
-            existing.exported = true;
-            self.revision += 1;
-        }
+        if (!self.target(symbol).same(target)) { return false; }
+        if (exported) { self.table.publish(symbol); }
         return true;
     }
 
     public Bool expand(Self&! self, ir.Context&! ctx, Int owner, Int imported, Bool exported) {
-        for Int i in 0..self.bindings.len() {
-            _ item = self.bindings.get(i);
-            if (item.owner != imported || item.secondary) { continue; }
+        for Int i in 0..self.targets.len() {
             _ symbol = ir.Symbol(index = i);
-            if (ctx.scope(symbol) != self.scopes.get(imported) || !self.exported(symbol)) { continue; }
+            if (!self.table.primary(symbol, imported) || ctx.scope(symbol) != self.scopes.get(imported)
+                || !self.table.exported(symbol)) { continue; }
+            _ target = self.target(symbol);
             if ctx.lookup(self.scopes.get(owner), ctx.symbol_name(symbol)) is .some(existing) {
-                if (!self.merge(existing, item.target, exported)) { return false; }
+                if (!self.merge(existing, target, exported)) { return false; }
                 continue;
             }
             // 登记目标符号可能扩容 IR 名字表，仅在首次转发该名称时复制拼写。
             std.StringBuilder name! = std.StringBuilder();
             name.append(ctx.symbol_name(symbol));
-            if (self.declare(ctx, owner, name.slice(), item.target, exported) == null) { return false; }
+            if (self.declare(ctx, owner, name.slice(), target, exported) == null) { return false; }
         }
         return true;
     }

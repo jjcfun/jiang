@@ -1258,6 +1258,13 @@ test ! -e "$work/no-global"
 
 deferred=test/rebuild/run/deferred.jiang
 "$JIANGC" --function choose --dump-sema -o "$work/deferred.sema" "$deferred"
+members=test/rebuild/run/extension_priority.jiang
+"$JIANGC" --function main --dump-resolution -o "$work/members.ir" "$members"
+grep -Eq 'jiang.sema.member_set.*#jiang.sema.candidates<@Box.*@extend\.0.*@extend\.1' "$work/members.ir"
+"$JIANGC" --function main --dump-resolution -o "$work/init.ir" test/rebuild/run/init_infer_explicit.jiang
+grep -Eq 'jiang.sema.member_set.*#jiang.sema.candidates<@Box.*::@make>' "$work/init.ir"
+"$JIANGC" --function main --dump-core -o "$work/members.core" "$members"
+if grep -Eq 'jiang.sema.(resolution|pending|member)' "$work/members.core"; then exit 1; fi
 "$JIANGC" --function choose --dump-core -o "$work/deferred.core" "$deferred"
 "$JIANGC" --emit-llvm -o "$work/deferred.ll" "$deferred"
 grep -Fq 'jiang.place.uninit()' "$work/deferred.sema"
