@@ -623,6 +623,13 @@ IR 框架提供会话内的方言登记与函数体构造。
    补齐依赖实例的检查、析构与布局。只有需要实例专属改写时才物化独立结果。
    编译期执行和运行期发射都要满足相同的所有权义务。
 
+[语义方言的模板转换](../../src/compiler/dialect/jiang/sema/specialization.jiang)记录调用和查询的操作编号。
+实例化时，方言读取已绑定的常量，并向宿主请求调用目标和具体类型的目标布局。
+在模板副本上把布局与常量读取改写为 `core.arith.constant`，保留操作位置和 SSA 使用链。
+[缺少查询结果](../../test/compiler/ir/framework/run/specialization.jiang)时不发布副本。
+[混合实例用例](../../test/rebuild/run/specialization_mixed.jiang)覆盖嵌套调用、类型与常量参数和重复使用。
+是否复用模板、调用目标调度及借用位置变化时的函数体重建仍由前端负责。
+
 0.7 重建入口已支持[独立泛型函数](../../src/compiler/rebuild/generics.jiang)的显式类型与常量实参、
 从值实参和返回上下文推导、内建移动与复制约束。形参符号隶属于声明。
 `Instance.key` 驻留声明和有序实参，类型槽存类型，常量槽存类型和完整的常量值。
