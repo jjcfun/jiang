@@ -682,6 +682,12 @@ grep -Eq 'call i64 %v[0-9]+\(i64 1\)' "$work/reachable.ll"
 if grep -Eq '@(malloc|free|dprintf)' "$work/reachable.ll"; then exit 1; fi
 printf '%s\n' 'Int missing();' 'Int main() { missing() }' > "$work/missing.jiang"
 "$JIANGC" --check "$work/missing.jiang"
+for stage in sema core llvm; do
+  "$JIANGC" "--dump-$stage" -o "$work/reachable.$stage" test/rebuild/run/comptime_reachable.jiang
+  grep -F 'signature<@declaration,' "$work/reachable.$stage" | grep -Fq '#core.func.declaration'
+  "$JIANGC" --function missing "--dump-$stage" -o "$work/missing.$stage" "$work/missing.jiang"
+  grep -F 'signature<@missing,' "$work/missing.$stage" | grep -Fq '#core.func.declaration'
+done
 if "$JIANGC" --emit-llvm -o "$work/missing.ll" "$work/missing.jiang" 2>"$work/missing.err"; then exit 1; fi
 grep -qx unsupported_syntax "$work/missing.err"
 test ! -e "$work/missing.ll"
