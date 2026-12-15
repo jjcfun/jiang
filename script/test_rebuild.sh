@@ -1757,8 +1757,16 @@ if grep -Fq 'jiang.ownership.drop(' "$work/array-element.sema"; then exit 1; fi
 src=test/rebuild/run/specialization_borrowed_array.jiang
 "$JIANGC" --dump-resolution -o "$work/borrowed-array.ir" "$src"
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/borrowed-array.ir")" -eq 3
-# 部分移动仍需具体路径，重新检查方法调用时保留模板选中的协议。
-grep -Fq '#jiang.sema.supplied<@extend.0>' "$work/borrowed-array.ir"
+# 静态移动路径复用模板中的方法选择，实例直接调用约束提供的实现。
+if grep -Fq '#jiang.sema.supplied<@extend.0>' "$work/borrowed-array.ir"; then exit 1; fi
+"$JIANGC" --dump-core -o "$work/borrowed-array.core" "$src"
+grep -Fq 'core.func.signature<@extend.0::@tag,' "$work/borrowed-array.core"
+
+# 三种部分移动只推导一次。比较方式依赖实参而重查调用时，仍须遵守模板选中的协议。
+src=test/rebuild/run/specialization_partial_array.jiang
+"$JIANGC" --dump-resolution -o "$work/partial-array.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/partial-array.ir")" -eq 3
+grep -Fq '#jiang.sema.supplied<@extend.0>' "$work/partial-array.ir"
 
 # 常量读写和哨兵读取消去检查，两个动态下标各保留一条越界路径。
 "$JIANGC" --dump-sema -o "$work/bounds.sema" test/rebuild/run/specialization_bounds.jiang

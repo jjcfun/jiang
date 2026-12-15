@@ -1,11 +1,14 @@
 #doc(module)
-    已检查模板的记录参数按声明展开静态字段路径。多个投影操作可以指向同一个字段，
-    没有被访问的字段仍占有路径，实例化后可能需要析构。
+    已检查模板按声明顺序记录静态移动路径。相同投影共用路径，定长数组只分开跟踪实际移出的元素。
 #end
 
 import ir;
 import aggregate;
 import sema;
+import place;
+import mem;
+alias loans = import "./loans.jiang";
+alias initialization = import "./initialization.jiang";
 alias list = import "../../../support/list.jiang";
 alias map = import "../../../support/map.jiang";
 
@@ -14,6 +17,7 @@ public struct Field: Copyable {
     public Int? parent;
     public Int index;
     public ir.Type t;
+    public Int? limit = null;
     Int? first! = null;
 }
 
@@ -75,7 +79,7 @@ public struct Fields: Movable {
     /// 先收集同一父位置的直接投影，移动和覆盖由叶子路径共享。
     Bool project(
         Self&! self, ir.Context& ctx, ir.Body& body, ir.OperationName field,
-        ir.Operation op, Int first
+        ir.Operation op, Int first, Int[]& indices
     ) {
         Int? cursor! = body.first_use(body.result(op));
         while cursor is .some(i) {
@@ -85,7 +89,13 @@ public struct Fields: Movable {
             if (ctx.prototype(body.name(user)) != field) { continue; }
             guard edge.position == 0 && aggregate.index_of(ctx, body.attrs(user)[0]) is .some(n)
                 else { return false; }
-            _ path = first + n;
+            Int path! = first + n;
+            if (indices.length != 0) {
+                Int j! = 0;
+                while j < indices.length && indices[j] < n { j += 1; }
+                if (j == indices.length || indices[j] != n) { continue; }
+                path = first + j;
+            }
             _ row = self.paths.get(path);
             self.positions.set(user.index, .field(path));
             self.paths.mut_ref_at(path).first = self.aliases.len();
@@ -94,12 +104,46 @@ public struct Fields: Movable {
         return true;
     }
 
-    public Bool include(
-        Self&! self, ir.Context& ctx, ir.Body& body, ir.OperationName field, Int root, ir.Type t
+    /// 记录字段使用声明路径，定长数组仅在移动树中有子路径时细分。
+    public Bool collect(
+        Self&! self, ir.Context& ctx, ir.Body& body, loans.Ops ops, sema.inference.TypeMatcher& matcher,
+        initialization.Paths& moves, Bool records
+    ) {
+        if (!records && !moves.partial()) { return true; }
+        _ entry = body.block(0);
+        if (records) {
+            for Int i in 0..body.argument_count(entry) {
+                _ arg = body.argument(entry, i);
+                _ t = body.type_of(arg);
+                if (!matcher.dependent(ctx, t, true) || mem.Slice.decode(ctx, t) != null) { continue; }
+                guard body.first_use(arg) is .some(use) && body.use_at(use).next == null else { return false; }
+                _ slot = body.use_at(use).user;
+                if (ctx.prototype(body.name(slot)) != ops.slots.parameter) { return false; }
+            }
+        }
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            if (!ops.slots.declares(ctx.prototype(body.name(op)))) { continue; }
+            _ value = body.result(op);
+            _ t = place.element_type(ctx, ops.places, body.type_of(value))$.some();
+            _ array = moves.root(value) != null && aggregate.ArrayType.decode(ctx, t) != null
+                && sema.element_parameter(ctx, t) != null;
+            if (!array && (!records || !matcher.dependent(ctx, t, true)
+                || mem.Slice.decode(ctx, t) != null)) { continue; }
+            if (!self.include(ctx, body, ops.effects.field$.some(), moves, i, t)) { return false; }
+        }
+        return true;
+    }
+
+    Bool include(
+        Self&! self, ir.Context& ctx, ir.Body& body, ir.OperationName field,
+        initialization.Paths& moves, Int root, ir.Type t
     ) {
         _ start = self.leaves.len();
         _ begin = self.paths.len();
-        if (!self.expand(ctx, body, field, root, t, null)) { return false; }
+        _ path = moves.root(body.result(body.operation(root)));
+        if (!self.expand(ctx, body, field, moves, path, root, t, null)) { return false; }
+        if (self.paths.len() == begin && aggregate.ArrayType.decode(ctx, t) != null) { return true; }
         self.positions.set(root, .root(Range(first = start, end = self.leaves.len())));
         // 所有父节点都先于子节点创建。子路径共享父路径的使用链尾部，无需复制整棵子树。
         _ base = self.aliases.len();
@@ -118,32 +162,60 @@ public struct Fields: Movable {
         return true;
     }
 
+    /// 连续区间共享父位置的移动与写入，清理时使用逆序循环。
+    Void interval(Self&! self, Int root, Int? parent, ir.Type t, Int start, Int end) {
+        if (start >= end) { return; }
+        self.leaves.add(self.paths.len());
+        Int? limit = if end == start + 1 { null } else { end };
+        self.paths.add(Field(root = root, parent = parent, index = start, t = t, limit = limit));
+    }
+
     Bool expand(
         Self&! self, ir.Context& ctx, ir.Body& body, ir.OperationName field,
-        Int root, ir.Type t, Int? parent
+        initialization.Paths& moves, Int? path, Int root, ir.Type t, Int? parent
     ) {
-        guard aggregate.identity(ctx, t) != null && aggregate.product_size(ctx, t) is .some(count)
-            else { return false; }
+        _ array = aggregate.ArrayType.decode(ctx, t);
+        list.ArrayList<Int> indices! = list.ArrayList<Int>();
+        Int count;
+        if (array != null) {
+            moves.offsets(ctx, path, indices$.mut_ref());
+            if (indices.empty()) { return true; }
+            count = indices.len();
+        } else {
+            guard aggregate.identity(ctx, t) != null && aggregate.product_size(ctx, t) is .some(n)
+                else { return false; }
+            count = n;
+        }
         _ first = self.paths.len();
         for Int i in 0..count {
-            _ child = aggregate.element(ctx, t, i)$.some();
-            self.paths.add(Field(root = root, parent = parent, index = i, t = child));
+            _ index = if array != null { indices.get(i) } else { i };
+            _ child = aggregate.element(ctx, t, index)$.some();
+            self.paths.add(Field(root = root, parent = parent, index = index, t = child));
         }
         if parent is .some(p) {
             Int? cursor! = self.first(p);
             while cursor is .some(i) {
-                if (!self.project(ctx, body, field, body.operation(self.operation(i)), first)) { return false; }
+                _ op = body.operation(self.operation(i));
+                if (!self.project(ctx, body, field, op, first, indices.slice())) { return false; }
                 cursor = self.next(i);
             }
-        } else {
-            if (!self.project(ctx, body, field, body.operation(root), first)) { return false; }
-        }
+        } else if (!self.project(ctx, body, field, body.operation(root), first, indices.slice())) { return false; }
+        Int start! = 0;
         for Int i in 0..count {
-            _ child = self.paths.get(first + i).t;
-            if (sema.element_parameter(ctx, child) != null) { self.leaves.add(first + i); }
-            if aggregate.identity(ctx, child) != null
-                && !self.expand(ctx, body, field, root, child, first + i) { return false; }
+            _ row = self.paths.get(first + i);
+            if (array != null) {
+                self.interval(root, parent, t, start, row.index);
+                start = row.index + 1;
+            }
+            _ before = self.leaves.len();
+            _ param = sema.element_parameter(ctx, row.t) != null;
+            if (aggregate.identity(ctx, row.t) != null || param && aggregate.ArrayType.decode(ctx, row.t) != null) {
+                _ child = moves.child(ctx, path, row.index);
+                if (!self.expand(ctx, body, field, moves, child, root, row.t, first + i)) { return false; }
+            }
+            if (param && self.leaves.len() == before) { self.leaves.add(first + i); }
         }
+        if array is .some(a) { self.interval(root, parent, t, start, a.length); }
         return true;
     }
 }

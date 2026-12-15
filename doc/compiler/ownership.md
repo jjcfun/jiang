@@ -46,7 +46,9 @@
 长度尚未绑定时，通过引用写入数组元素的目标留待实例展开。合流时还有待展开的路径，
 就不能按唯一位置清除旧来源。[动态下标写入的短借用](../../test/rebuild/fail/specialization_borrowed_array_escape.jiang)
 在绑定后按所有可能的元素检查。
-若某个元素单独移出，整值存活状态不足以决定清理，仍按具体路径检查部分初始化。
+[定长数组部分移动](../../test/rebuild/run/specialization_partial_array.jiang)复用初始化检查记录的静态路径。
+移出的元素独立跟踪，其他连续区间按父位置的状态逆序清理。写回某个下标不能恢复相邻元素。
+元素类型待绑定时，局部数组与嵌套数组也要在绑定后核对目标平台上的存储大小。
 外层自定义析构先于字段清理，禁止[单独移出字段](../../test/rebuild/fail/specialization_cleanup_order.jiang)。
 见[泛型与按需下降](ir-framework.md#泛型与按需下降)。
 
