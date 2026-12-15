@@ -3,6 +3,7 @@
 #end
 
 import ir;
+import parametric;
 import place;
 import func;
 import aggregate;
@@ -15,38 +16,48 @@ alias string = import "../../../support/string.jiang";
 public ir.Dialect dialect(ir.Context&! ctx) { return ctx.dialect(0, "jiang.ownership"); }
 
 /// 参数绑定可能保持原证明、需要复核借用来源，或改变模板中的操作。
-public enum Specialization { preserve, recheck, check_cleanup, rebuild }
+public enum Specialization { preserve, recheck, check_transfer, check_cleanup, rebuild }
+
+/// 条件转移允许未使用的独占借用结束，拥有者留下的值仍需清理。
+public enum Transfer { unsupported, conditional, complete }
 
 public Specialization specialize(ir.Context& ctx, ir.Type t, Bool movable, Bool needs_drop) {
-    // 独占引用的传递可能引入重借用。只有仍有清理责任时才需要增加析构路径。
-    if (!movable || loans.writable(ctx, t) == true) { return .rebuild; }
+    // 需要清理或持有唯一权限时，先证明每条路径上的转移目标。
+    if (!movable) { return .rebuild; }
     if (needs_drop) { return .check_cleanup; }
+    if (loans.writable(ctx, t) == true) { return .check_transfer; }
     return if loans.width(ctx, t) == 0 { .preserve } else { .recheck };
 }
 
-/// 从入口沿尚未移出的位置搜索。初始化检查已排除重复移动，这里还要排除未移动的出口。
-Bool fully_moved(ir.Context& ctx, ir.Body& body, ir.Value slot, loans.Ops ops) {
+/// 从声明块沿尚未移出的位置搜索。初始化检查已排除重复移动，这里还要排除未移动的出口。
+Transfer slot_transfer(ir.Context& ctx, ir.Body& body, ir.Value slot, ir.Block start, loans.Ops ops) {
+    if (body.first_use(slot) == null) { return .conditional; }
     list.ArrayList<Bool> stops! = list.ArrayList<Bool>(body.block_count());
     for Int i in 0..body.block_count() { stops.add(false); }
     Int? cursor! = body.first_use(slot);
     while cursor is .some(index) {
         _ edge = body.use_at(index);
         // 写回、投影和地址逃逸需要单独跟踪清理责任。
-        if (ctx.prototype(body.name(edge.user)) != ops.effects.take) { return false; }
+        if (ctx.prototype(body.name(edge.user)) != ops.effects.take) { return .unsupported; }
         stops.set(body.parent_block(edge.user)$.some().index, true);
         cursor = edge.next;
     }
     list.ArrayList<ir.Block> pending! = list.ArrayList<ir.Block>();
-    pending.add(body.block(0));
+    pending.add(start);
     while (!pending.empty()) {
         _ block = pending.pop();
         if (stops.get(block.index)) { continue; }
         stops.set(block.index, true);
         _ end = body.last(block)$.some();
-        if (body.successor_count(end) == 0) { return false; }
-        for Int i in 0..body.successor_count(end) { pending.add(body.successor(end, i)); }
+        if (body.successor_count(end) == 0) { return .conditional; }
+        for Int i in 0..body.successor_count(end) {
+            _ next = body.successor(end, i);
+            // 再次执行声明会覆盖上一轮的值，必须在回边之前完成转移。
+            if (next == start) { return .conditional; }
+            pending.add(next);
+        }
     }
-    return true;
+    return .complete;
 }
 
 Bool contains_formal(ir.Context& ctx, ir.Parameter[]& args, ir.Type formal) {
@@ -57,14 +68,16 @@ Bool contains_formal(ir.Context& ctx, ir.Parameter[]& args, ir.Type formal) {
     return false;
 }
 
-/// 按值的临时结果必须在同一块内唯一交付。入口位置可以跨分支，在每个出口分别证明移出。
-Bool transferred(ir.Context& ctx, ir.Body& body, ir.Value v, ir.Type formal, loans.Ops ops) {
+/// 按值的临时结果必须在同一块内唯一交付。存储位置可以跨分支，在每个出口分别证明移出。
+Bool transferred(ir.Context& ctx, ir.Body& body, ir.Value v, ir.Type formal, loans.Ops ops, Transfer&! proof) {
     _ t = body.type_of(v);
     if (place.element_type(ctx, ops.places, t) == formal) {
-        guard body.definition(v) is .result(op, _) && body.parent_block(op) == body.block(0) else { return false; }
+        guard body.definition(v) is .result(op, _) && body.parent_block(op) is .some(start) else { return false; }
         _ kind = ctx.prototype(body.name(op));
         if (kind != ops.slots.parameter && kind != ops.slots.local) { return false; }
-        return fully_moved(ctx, body, v, ops);
+        _ status = slot_transfer(ctx, body, v, start, ops);
+        if (status == .conditional) { proof$.set(status); }
+        return status != .unsupported;
     }
     if (t != formal) { return !contains_formal(ctx, ctx.arguments(t), formal); }
     guard body.first_use(v) is .some(i) && body.use_at(i).next == null else { return false; }
@@ -81,20 +94,25 @@ Bool transferred(ir.Context& ctx, ir.Body& body, ir.Value v, ir.Type formal, loa
 }
 
 /// 仅对已验证的模板证明整值转移。聚合内部、块参数合流和局部覆盖仍需要生成清理路径。
-public Bool transfers_all(ir.Context& ctx, ir.Body& body, ir.Type formal, loans.Ops ops) {
+public Transfer transfer(ir.Context& ctx, ir.Body& body, ir.Type formal, loans.Ops ops) {
+    Transfer proof! = .complete;
     for Int i in 0..body.block_count() {
         _ block = body.block(i);
         for Int j in 0..body.argument_count(block) {
-            if (!transferred(ctx, body, body.argument(block, j), formal, ops)) { return false; }
+            if (!transferred(ctx, body, body.argument(block, j), formal, ops, proof$.mut_ref())) {
+                return .unsupported;
+            }
         }
     }
     for Int i in 1..body.operation_count() {
         _ op = body.operation(i);
         for Int j in 0..ctx.signature(body.name(op)).outputs {
-            if (!transferred(ctx, body, body.result(op, j), formal, ops)) { return false; }
+            if (!transferred(ctx, body, body.result(op, j), formal, ops, proof$.mut_ref())) {
+                return .unsupported;
+            }
         }
     }
-    return true;
+    return proof;
 }
 
 /// 清理调用只接受对应记录的原位置，签名必须指向该记录自己的 deinit。
@@ -120,13 +138,18 @@ public ir.OperationName define_drop(ir.Context&! ctx, ir.Dialect d, ir.Type unit
 }
 
 Int verify_access(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
-    if (attrs.length != 0) { return 1; }
     ir.Signature sig = ctx.signature(op);
     ir.Type reference = ctx.input(sig, 0);
     ir.Type original = ctx.input(ctx.signature(ctx.prototype(op)), 0);
     _ element = ctx.output(sig, 0);
     if (place.element_type(ctx, ctx.dialect_of(original), reference) != element) { return 2; }
-    if (string.equal(ctx.operation_name(op), "move")) { return 0; }
+    _ move = string.equal(ctx.operation_name(op), "move");
+    if (attrs.length != 0) {
+        if (!move || attrs.length != 1 || ctx.dialect_of(attrs[0]).index != sig.dialect.index
+            || !string.equal(ctx.attribute_name(attrs[0]), "implicit") || ctx.arguments(attrs[0]).length != 0
+            || parametric.parameter_symbol(ctx, element) == null) { return 1; }
+    }
+    if (move) { return 0; }
     if (string.equal(ctx.operation_name(op), "reborrow_slot") != (loans.writable(ctx, element) == true)) {
         return 3;
     }
@@ -255,6 +278,39 @@ public struct Access: Copyable {
     public ir.OperationName move_op;
     public ir.OperationName copy_op;
     public ir.OperationName reborrow_slot;
+    public ir.Attribute? implicit! = null;
+
+    public ir.Attribute implicit_move(Self&! self, ir.Context&! ctx) {
+        if self.implicit is .some(a) { return a; }
+        ir.Parameter[0] empty = [];
+        _ marker = ctx.attribute(ctx.signature(self.move_op).dialect, "implicit", empty[..]);
+        self.implicit = marker;
+        return marker;
+    }
+
+    /// 模板按移动检查隐式传递。实例保留位置，独占实参的临时读取只借出权限。
+    public Bool bind_moves(self, ir.Context&! ctx, ir.Body&! body, ir.OperationName local) {
+        ir.Attribute[0] empty = [];
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            if (ctx.prototype(body.name(op)) != self.move_op || body.attrs(op).length == 0) { continue; }
+            if (body.attrs(op).length != 1 || body.attrs(op)[0] != self.implicit) { return false; }
+            _ value = body.result(op);
+            _ t = body.type_of(value);
+            if (parametric.parameter_symbol(ctx, t) != null) { continue; }
+            ir.OperationName target! = body.name(op);
+            if (loans.writable(ctx, t) == true) {
+                guard body.first_use(value) is .some(j) && body.use_at(j).next == null else { return false; }
+                if (ctx.prototype(body.name(body.use_at(j).user)) != local) {
+                    ir.Type[1] input = [body.type_of(body.input(op, 0))];
+                    ir.Type[1] output = [t];
+                    target = ctx.specialize(self.reborrow_slot, input[..], output[..]);
+                }
+            }
+            if (!body.refine(ctx, op, target, empty[..])) { return false; }
+        }
+        return true;
+    }
 
     public Access define(ir.Context&! ctx, ir.Dialect d, ir.Dialect places, ir.Type element) {
         ir.Type[1] input = [place.reference(ctx, places, element)];

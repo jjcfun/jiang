@@ -1584,6 +1584,26 @@ test "$(grep -Fc 'jiang.sema.inferred_call() #core.param.declaration<@pass,' "$w
 "$JIANGC" --dump-sema -o "$work/select.sema" test/rebuild/run/generic_function_life.jiang
 grep -Eq '!jiang[.]ownership[.]shared<.* = jiang[.]ownership[.]move[(]' "$work/select.sema"
 
+# 隐式传递在模板上仍检查移动。实例化后，临时访问重借用，局部绑定和显式转移消费原位置。
+src=test/rebuild/run/specialization_exclusive.jiang
+"$JIANGC" --dump-sema -o "$work/exclusive.sema" "$src"
+grep -Eq '!core[.]param[.]type<@send::@T> = jiang[.]ownership[.]move[(].* #jiang[.]ownership[.]implicit' "$work/exclusive.sema"
+awk '
+    /^jiang[.]sema[.]func/ {
+        take = /@take::@instance/
+        send = /@send::@instance/
+        relay = /@relay::@instance/
+    }
+    (take || send || relay) && /#jiang[.]ownership[.]implicit/ { exit 1 }
+    take && /jiang[.]ownership[.]move[(]/ { explicit++ }
+    send && /jiang[.]ownership[.]reborrow_slot/ { borrow++ }
+    relay && /jiang[.]ownership[.]move[(]/ { moved++ }
+    relay && /jiang[.]ownership[.]reborrow_slot/ { forwarded++ }
+    END { if (explicit != 2 || borrow != 2 || moved != 4 || forwarded != 2) exit 1 }
+' "$work/exclusive.sema"
+"$JIANGC" --dump-core -o "$work/exclusive.core" "$src"
+if grep -Fq '#jiang.ownership.implicit' "$work/exclusive.core"; then exit 1; fi
+
 # 整值转交给调用方或被调函数时无需清理。条件移出保留未选中参数的析构。
 "$JIANGC" --dump-sema -o "$work/cleanup.sema" test/rebuild/run/specialization_cleanup.jiang
 awk '
