@@ -159,7 +159,12 @@
 [枚举和可选值](../../test/rebuild/run/specialization_variant_place.jiang)通过 `core.mem.init_variant`
 写入声明位宽的判别值并取得活动载荷地址。[编译期求值](../../test/rebuild/run/specialization_variant_place_const.jiang)
 和原生代码沿同一字段路径构造和清理。直线聚合覆盖先求实参，再清理旧值并在原位置构造。
-合流后仍需清理旧值的跨分支覆盖尚待处理。
+
+[条件覆盖](../../test/rebuild/run/specialization_dropwrite_direct.jiang)的各条入边直接交付构造结果时，
+改为传递构造实参，在原写入点完成构造。仅转发结果的嵌套合流块同步更新参数。相同构造器使用普通块参数，
+[不同构造器](../../test/rebuild/run/specialization_dropwrite_different.jiang)以和类型保留所选分支及实参元组。
+清理完整初始化的[堆字段](../../test/rebuild/run/specialization_dropwrite_mixed.jiang)沿用已经求出的左值地址。
+各分支仍须分别检查构造实参与旧值是否存在借用冲突。
 
 函数边界按操作签名检查实际传入和返回的类型。即使没有从旧位置读取，直接构造的固定地址值也不能按值交付。
 间接调用跳过函数指针，构造调用跳过接收地址。常量初始化区域的结果仍按初始化处理。
