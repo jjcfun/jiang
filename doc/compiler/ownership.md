@@ -39,6 +39,9 @@
 整值移出再写回后，清理沿当前根位置重新取字段地址，写回前的旧指针仍然失效。
 [仅长度待绑定的数组](../../test/rebuild/run/specialization_array_drop.jiang)共用一个存活标志，
 按逻辑长度逆序析构元素。数组自身没有单独的堆分配，无需释放。
+[元素类型待绑定的数组](../../test/rebuild/run/specialization_array_element.jiang)保留整值转移与清理点。
+数组作为记录字段时，转移证明仍按字段路径区分。绑定后仅对需要析构且仍存活的数组生成逆序循环。
+涉及单个元素的投影时，整值证明不适用，需复核具体位置。
 外层自定义析构先于字段清理，禁止[单独移出字段](../../test/rebuild/fail/specialization_cleanup_order.jiang)。
 见[泛型与按需下降](ir-framework.md#泛型与按需下降)。
 

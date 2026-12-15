@@ -1742,6 +1742,14 @@ grep -Fq 'jiang.place.index(' "$work/array-drop.sema"
 grep -Fq '@drop::@N' "$work/array-drop.sema"
 if grep -Fq 'jiang.ownership.heap_free(' "$work/array-drop.sema"; then exit 1; fi
 
+# 元素形参的清理在绑定后决定。三个模板各推导一次，字段的条件移动保留至具体实例。
+src=test/rebuild/run/specialization_array_element.jiang
+"$JIANGC" --dump-resolution -o "$work/array-element.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/array-element.ir")" -eq 3
+"$JIANGC" --function drop --dump-sema -o "$work/array-element.sema" "$src"
+grep -Fq '@drop::@T' "$work/array-element.sema"
+if grep -Fq 'jiang.ownership.drop(' "$work/array-element.sema"; then exit 1; fi
+
 # 常量读写和哨兵读取消去检查，两个动态下标各保留一条越界路径。
 "$JIANGC" --dump-sema -o "$work/bounds.sema" test/rebuild/run/specialization_bounds.jiang
 "$JIANGC" --dump-core -o "$work/bounds.core" test/rebuild/run/specialization_bounds.jiang
