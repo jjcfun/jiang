@@ -763,7 +763,10 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 [泛型默认实参](../../test/rebuild/run/specialization_defaults.jiang)在被调声明的词法作用域解析，
 布局查询和编译期区域由调用方模板绑定。编译期结果按调用方实例、被调声明的符号绑定和表达式位置区分。
 每次省略参数都保留运行期求值，显式传参仍要[检查声明的默认表达式](../../test/rebuild/fail/specialization_defaults_unused.jiang)。
-涉及独立作用域内的借用、捕获或协议来源时，暂时回到具体函数体复核。
+[嵌套默认表达式](../../test/rebuild/run/specialization_default_borrow.jiang)在同一 IR 函数体内展开。
+借用和消费它的调用按新增 SSA 编号登记，局部存储沿用原作用域边界。
+独立检查声明时也要拒绝[越过块边界的引用](../../test/rebuild/fail/specialization_default_escape.jiang)。
+涉及独立作用域内的捕获或协议来源时，暂时回到具体函数体复核。
 
 调用推导以每个候选的 `jiang.sema.infer_call` 为输入。
 已定型实参、结果上下文和字面量默认类型依次填充未绑定的槽。具名参数按形参位置匹配，保留源码顺序。

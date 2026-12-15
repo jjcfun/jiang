@@ -1803,6 +1803,11 @@ test "$(grep -c 'jiang[.]sema[.]comptime_read()' "$work/defaults.sema")" -eq 4
 "$JIANGC" --dump-core -o "$work/defaults.core" "$src"
 test "$(grep -c 'core[.]func[.]call(.*@next' "$work/defaults.core")" -eq 4
 
+# 默认实参中的局部取址不能触发整个调用方的重新推导。
+src=test/rebuild/run/specialization_default_borrow.jiang
+"$JIANGC" --dump-resolution -o "$work/default-borrow.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/default-borrow.ir")" -eq 1
+
 # 取址目标变化只重新推导消费该借用的调用，三个外围模板各推导一次。
 src=test/rebuild/run/specialization_reborrow.jiang
 "$JIANGC" --dump-resolution -o "$work/reborrow.ir" "$src"
