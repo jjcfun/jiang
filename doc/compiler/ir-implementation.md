@@ -607,6 +607,11 @@ IR 框架提供会话内的方言登记与函数体构造。
 可通过，绑定为[整数](../../test/rebuild/fail/where_negative_int.jiang)拒绝。
 
 `N: const Int` 与 `@where(N: const Int)` 共用 `#jiang.sema.const_param`。常量只进入值名字空间。
+[同名形参](../../test/rebuild/run/generic_domain_order.jiang)共享源码拼写，按类型和值分开查找。
+类型形参保留原名，重名的常量形参使用独立的 IR 符号。声明、调用和实例键保持源码顺序。
+[Trait 方法签名](../../test/rebuild/run/generic_domain_require_array.jiang)先按位置配对全部符号，
+再比较常量类型、签名和约束，因此数组的元素和长度可以引用后面的形参。
+
 形参类型还可以来自[同一声明的类型槽](../../test/rebuild/run/const_param_order.jiang)。
 先绑定类型，再按相应类型检查字面量或解析具名常量。模板内的 `jiang.sema.const_read` 保留形参符号，
 在[嵌套转发](../../test/lang/generic/run/const_generic_forwarding.jiang)的每个调用点同时代入全部实参。

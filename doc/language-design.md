@@ -802,6 +802,12 @@ const generic 参数的 canonical 约束语法是 `@where(K: const Type)`，例�
 绑定在 value namespace，可在表达式中使用，不能作为类型名使用。重复的同类型约束会去重，
 类型不一致时报 `conflicting_const_constraint`。
 
+类型形参与常量形参可以同名，实参按声明顺序绑定。例如 `<T, T: const Int>` 中的 `T[T]`
+使用第一个形参作为元素类型，第二个形参作为长度。交换形参的声明顺序时，实参顺序随之改变。
+同一名字空间内重复声明仍报 `duplicate_def`。前置 `@where(T: const Int)` 按名字约束所有同名形参，
+无法区分两个裸 `T`。要分别声明类型和值，应在值形参上写出 `T: const Int`。
+同名时，Trait 约束查类型，`==` 和 `!=` 优先查常量形参。
+
 函数的 `@where(N == quantity)` 和 `@where(N != quantity)` 按调用实例中的常量绑定检查。
 对于 `N: const T`，声明阶段保留具名常量自身的类型。调用确定 `T` 后，等式要求类型和值都匹配。
 例如 `quantity` 是值为 3 的 `Int` 时，`<Int, 3>` 满足等式，`<Int32, 3>` 不满足。

@@ -2401,6 +2401,9 @@ Jiang 语言通常以 `<T>` 形式声明泛型参数。
 value namespace。例如 `@where(N: const Int) struct Fixed<T, N>`。泛型列表中的
 `N: const Int` 是等价简写，编译器会 lower 到同一条 Semantic Model predicate。
 
+类型形参与常量形参可以同名。例如 `<T, T: const Int>` 中，`T[T]` 的第一个 `T` 是元素类型，
+第二个 `T` 是数组长度。传入 `<Bool, 2>` 就得到 `Bool[2]`。通常写成 `<T, N: const Int>` 更容易阅读。
+
 在泛型声明上，`@where(...)` 中引用的名字必须出现在后续声明的 `<...>` 泛型参数列表中。  
 在 trait 内部，`@where(...)` 也可以引用当前 trait 可见的关联类型名。
 关联类型绑定优先写在 trait bound 内部，例如 `@where(T: Sequence<Element = Int>)`；需要单独写 projection equality 时，使用显式 trait 投影，例如 `@where(T.[Sequence].Element == Int)`。

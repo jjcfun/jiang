@@ -76,7 +76,7 @@ cases="$cases|type/fail/(bodyless_extend_core_only|extend_unbound_generic_target
 cases="$cases|type/fail/(extension_pattern_ambiguous_member|self_type_arg_not_allowed|(fn|tuple)_type_extend_not_supported)"
 cases="$cases|type/run/(concrete_generic_extension_self|extension_overload_applicability)"
 cases="$cases|generic/check/const_generic_(array_extension|sentinel_slice_extension|array_where_pattern)"
-cases="$cases|generic/check/const_generic_sentinel_slice_self_receiver_args"
+cases="$cases|generic/check/const_generic_(sentinel_slice_self_receiver_args|decl_scope)"
 cases="$cases|generic/check/extension_const_signature_retry|runtime/run/builtin_type_extension_const_receiver_body"
 cases="$cases|type/check/builtin_(nominal|type)_extension_receivers"
 cases="$cases|type/check/(const_type_pattern_extension_targets|extend_ref_wildcard_target|extend_slice_name_target)"
@@ -1582,6 +1582,17 @@ grep -Fq '@leaf::@N' "$work/leaf.sema"
 test "$(grep -c '^core.func.func(.*@leaf::@instance' "$work/leaf.core")" -eq 3
 test "$(grep -c '^core.func.func(' "$work/leaf.core")" -eq 10
 if grep -Eq 'jiang.sema.(const_read|const_param)' "$work/leaf.core"; then exit 1; fi
+
+# 同名形参在语义 IR 中保留不同的符号。按相同类型和值复用实例，公共 IR 仅包含具体类型。
+src=test/rebuild/run/generic_domain_order.jiang
+"$JIANGC" --dump-sema -o "$work/domain.sema" "$src"
+for method in first last; do
+  grep -Fq "#jiang.sema.const_param<!jiang.sema.param<@$method::@T>, @$method::@T.const>" "$work/domain.sema"
+done
+"$JIANGC" --dump-core -o "$work/domain.core" "$src"
+test "$(grep -c '^core.func.func(.*@first::@instance' "$work/domain.core")" -eq 2
+test "$(grep -c '^core.func.func(.*@last::@instance' "$work/domain.core")" -eq 2
+if grep -Eq 'jiang.sema|::@T' "$work/domain.core"; then exit 1; fi
 
 # 相等的结构体按值复用实例。转发模板与叶函数各保留两个不同实参。
 src=test/rebuild/run/const_product_identity.jiang

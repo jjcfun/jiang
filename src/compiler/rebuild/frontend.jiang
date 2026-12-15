@@ -142,6 +142,7 @@ enum Bound: Copyable {
     constant(scalar.Constant value),
     argument(sema.ConstArg value),
     type_parameter(ir.Symbol symbol),
+    pending_constant,
     deferred(ir.Value value, sema.ConstArg parameter),
     runtime,
     captured,
@@ -393,8 +394,7 @@ public struct Frontend: Movable {
             _ at = self.unit().get(id).span;
             if (at.start < span.start || at.end() > span.end()) { return null; }
             current = self.enclosing(scope);
-            guard p.ctx.lookup(source.symbol, name) is .some(symbol) else { continue; }
-            guard source.constant(p.ctx$.ref(), symbol) is .some(c) else { return null; }
+            guard source.constant(p.ctx$.ref(), self.symbols$.ref(), name) is .some(c) else { continue; }
             if scope.binding is .some(binding) { return binding.resolve_constant(p.ctx$.ref(), c); }
             return c;
         }
@@ -1175,11 +1175,8 @@ public struct Frontend: Movable {
             if named.args.length == 0 && (self.method_subject != null || record != null) && !self.projections.empty()
                 && self.signature_projection(p, named.path, record) is .some(t) { return t; }
             if use == .constant && named.args.length == 0 && scope is .some(bindings)
-                && self.lookup_name(bindings, self.spelling(named.path), 0) is .some(slot) {
-                guard slot is .type_parameter(symbol) else {
-                    self.reject(id, "unresolved_type", "a constant is not a type parameter");
-                    return null;
-                }
+                && self.lookup_name(bindings, self.spelling(named.path), 0, type_only = true) is .some(slot)
+                && slot is .type_parameter(symbol) {
                 _ d = sema.dialect(p.ctx$.mut_ref());
                 _ t = sema.type_parameter(p.ctx$.mut_ref(), d, symbol);
                 self.used_parameters.set(t.index, true);
@@ -1212,6 +1209,10 @@ public struct Frontend: Movable {
             }
             if target is .enumeration(index) { return self.enum_layout(p, index); }
             if target is .record(index) { return self.layout(p, index); }
+            if use == .constant && scope is .some(bindings)
+                && self.lookup_name(bindings, self.spelling(named.path), 0) != null {
+                self.reject(id, "unresolved_type", "a constant is not a type parameter");
+            }
             return null;
         }
         guard self.unit().get(id).data is .type_ref(layer) else { return self.scalar_type(p, id); }
@@ -2736,9 +2737,7 @@ public struct Frontend: Movable {
         if data is .literal(_) { return self.literal_argument(p, id, t); }
         if data is .field_expr(_) { return self.case_argument(p, id, t, null); }
         guard data is .named_type(named) && named.args.length == 0 else { return null; }
-        if p.ctx.lookup(source.symbol, self.spelling(named.path)) is .some(symbol) {
-            return source.constant(p.ctx$.ref(), symbol);
-        }
+        if source.constant(p.ctx$.ref(), self.symbols$.ref(), self.spelling(named.path)) is .some(c) { return c; }
         _ target = self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, named.path);
         guard target is .global(index) && self.constants.globals.get(index).is_const
             && self.global_value(p, index, id) is .some(c) else { return null; }
@@ -2807,8 +2806,8 @@ public struct Frontend: Movable {
     ) {
         Bool duplicate! = self.local_type(binding.name) != null;
         if self.active is .some(scope) {
-            _ symbol = self.templates.get(scope.index).symbol;
-            duplicate = duplicate || p.ctx.lookup(symbol, self.spelling(binding.name)) != null;
+            _ source = self.templates.get(scope.index);
+            duplicate = duplicate || source.type_symbol(p.ctx$.ref(), self.spelling(binding.name)) != null;
         }
         if (duplicate) { return self.reject(binding.name, "duplicate_def", "duplicate type name"); }
         guard self.value_type(p, binding.value, record) is .some(t) else {
@@ -2825,11 +2824,11 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, generics.Template source, ast.WhereEqualData clause, Bool equal,
         patterns.Tests&! types, list.ArrayList<sema.ConstantTest>&! constants
     ) {
-        _ symbol = p.ctx.lookup(source.symbol, self.spelling(clause.param));
-        guard symbol is .some(param) && source.constant(p.ctx$.ref(), param) is .some(a) else {
+        _ name = self.spelling(clause.param);
+        guard source.constant(p.ctx$.ref(), self.symbols$.ref(), name) is .some(a) else {
             ir.Type formal;
             if self.local_type(clause.param) is .some(t) { formal = t; }
-            else if symbol is .some(key) {
+            else if source.type_symbol(p.ctx$.ref(), name) is .some(key) {
                 _ d = p.ctx.dialect_of(source.declaration());
                 formal = sema.type_parameter(p.ctx$.mut_ref(), d, key);
             } else { return self.reject(clause.param, "unresolved_type", "unknown constraint subject"); }
@@ -2911,13 +2910,13 @@ public struct Frontend: Movable {
             else { continue; }
             ir.Type t;
             if self.local_type(name) is .some(bound) { t = bound; }
-            else if p.ctx.lookup(source.symbol, self.spelling(name)) is .some(param) {
-                if (source.constant(p.ctx$.ref(), param) != null) {
-                    return self.reject(name, "unresolved_type", "a constant is not a type parameter");
-                }
+            else if source.type_symbol(p.ctx$.ref(), self.spelling(name)) is .some(param) {
                 t = sema.type_parameter(p.ctx$.mut_ref(), d, param);
             } else {
                 if (source.record != null) { continue; }
+                if source.constant(p.ctx$.ref(), self.symbols$.ref(), self.spelling(name)) != null {
+                    return self.reject(name, "unresolved_type", "a constant is not a type parameter");
+                }
                 return self.reject(name, "unresolved_type", "expected a type parameter of this declaration");
             }
             _ owned = if sema.parameter_symbol(p.ctx$.ref(), t) is .some(key) {
@@ -2994,6 +2993,17 @@ public struct Frontend: Movable {
         return self.reject(id, "duplicate_def", "duplicate constant parameter bound");
     }
 
+    /// 前置 const 约束按名字作用于声明列表，与行内 const 使用同一名字空间。
+    Bool constant_formal(self, ast.GenericParamData g, ast.AstRange attrs) {
+        if (g.is_const) { return true; }
+        for Int i in 0..attrs.length {
+            _ id = self.unit().child_at(attrs, i);
+            if self.unit().get(id).data is .where_const(c)
+                && string.equal(self.spelling(c.param), self.spelling(g.name)) { return true; }
+        }
+        return false;
+    }
+
     Bool declare_template(
         Self&! self, convert.Pipeline&! p, ast.AstId id, ast.AstId name, ast.AstId params, Bool exported,
         names.Target kind, ast.AstRange? regions = null, Int? record = null, UInt8[]& label = ""
@@ -3017,12 +3027,19 @@ public struct Frontend: Movable {
         guard entry is .some(symbol) else {
             return self.reject(name, "duplicate_declaration", "duplicate declaration");
         }
-        for Int i in 0..data.type_params.length {
-            _ node = self.unit().child_at(data.type_params, i);
-            guard self.unit().get(node).data is .generic_param(g) else { return self.unsupported(node); }
-            _ label = self.spelling(g.name);
-            _ target = self.symbols.declare(p.ctx$.mut_ref(), self.current, label, .missing, false, symbol);
-            if (target == null) { return self.reject(g.name, "duplicate_def", "duplicate parameter"); }
+        // 查找入口与形参顺序分离，后续按源码位置生成声明和绑定实参。
+        _ attrs = self.attributes(id);
+        for Int pass in 0..2 {
+            for Int i in 0..data.type_params.length {
+                _ node = self.unit().child_at(data.type_params, i);
+                guard self.unit().get(node).data is .generic_param(g) else { return self.unsupported(node); }
+                _ constant = self.constant_formal(g, attrs);
+                if (constant != (pass == 1)) { continue; }
+                _ label = self.spelling(g.name);
+                if (!self.symbols.declare_parameter(p.ctx$.mut_ref(), self.current, symbol, label, constant)) {
+                    return self.reject(g.name, "duplicate_def", "duplicate parameter");
+                }
+            }
         }
         self.templates.add(generics.Template(owner = self.current, id = id, symbol = symbol,
             parameters = data.type_params, regions = regions, prototype = nominal, record = record,
@@ -3080,16 +3097,19 @@ public struct Frontend: Movable {
             _ node = self.unit().child_at(source.parameters, i);
             guard self.unit().get(node).data is .generic_param(g) && formals.get(i) is .symbol_ref(symbol)
                 else { return self.unsupported(node); }
-            scope.add(Binding(name = g.name, value = .type_parameter(symbol)));
+            Bound slot = if g.is_const || self.symbols.value_parameter(symbol) == symbol { .pending_constant }
+                else { .type_parameter(symbol) };
+            scope.add(Binding(name = g.name, value = slot));
         }
         for Int phase in 0..2 {
             for clause in clauses {
                 _ named = self.unit().get(clause.type_ref).data is .named_type(_);
                 if (named != (phase == 0)) { continue; }
-                guard p.ctx.lookup(source.symbol, self.spelling(clause.param)) is .some(param) else {
+                guard p.ctx.lookup(source.symbol, self.spelling(clause.param)) is .some(param)
+                    && self.symbols.value_parameter(param) is .some(value) else {
                     return self.reject(clause.param, "unresolved_type", "expected a parameter of this declaration");
                 }
-                if (!self.declare_constant(p, formals, param, clause.type_ref, scope$.mut_ref())) { return false; }
+                if (!self.declare_constant(p, formals, value, clause.type_ref, scope$.mut_ref())) { return false; }
             }
         }
         return true;
@@ -3107,7 +3127,8 @@ public struct Frontend: Movable {
             _ node = self.unit().child_at(source.parameters, i);
             guard self.unit().get(node).data is .generic_param(g) else { return self.unsupported(node); }
             _ param = p.ctx.lookup(symbol, self.spelling(g.name))$.some();
-            formals.add(.symbol_ref(param));
+            _ slot = if g.is_const { self.symbols.value_parameter(param)$.some() } else { param };
+            formals.add(.symbol_ref(slot));
             if g.type_ref is .some(t) { clauses.add(ast.WhereConstData(param = g.name, type_ref = t)); }
         }
         _ attrs = self.attributes(id);
@@ -3767,8 +3788,7 @@ public struct Frontend: Movable {
             return self.reject(name, "unresolved_type", "expected a receiver type parameter");
         }
         _ source = self.templates.get(scope.index);
-        guard p.ctx.lookup(source.symbol, self.spelling(name)) is .some(symbol)
-            && sema.has_type(p.ctx.arguments(source.declaration())[1..], symbol) else {
+        guard source.type_symbol(p.ctx$.ref(), self.spelling(name)) is .some(symbol) else {
             return self.reject(name, "unresolved_type", "expected a receiver type parameter");
         }
         _ d = p.ctx.dialect_of(source.declaration());
@@ -3855,7 +3875,7 @@ public struct Frontend: Movable {
             if attr is .where_type_bound(c) && record is .some(r) {
                 if f.generics != null && self.active is .some(scope)
                     && (self.local_type(c.param) != null
-                    || p.ctx.lookup(self.templates.get(scope.index).symbol, self.spelling(c.param)) != null) {
+                    || self.templates.get(scope.index).type_symbol(p.ctx$.ref(), self.spelling(c.param)) != null) {
                     continue;
                 }
                 if (!self.owner_bound(p, r, c.param, c.bound, condition$.mut_ref())) { return false; }
@@ -4756,14 +4776,17 @@ public struct Frontend: Movable {
         return self.lookup_name(locals.bindings.slice(), self.spelling(id), start);
     }
 
-    Bound? lookup_name(self, Binding[]& locals, UInt8[]& name, Int start) {
+    Bound? lookup_name(self, Binding[]& locals, UInt8[]& name, Int start, Bool type_only = false) {
         Int i! = locals.length;
         while i > start {
             i -= 1;
             _ item = locals[i];
             if (item.destructor_self) {
-                if (string.equal(name, "self")) { return item.value; }
-            } else if item.name is .some(id) && string.equal(self.spelling(id), name) { return item.value; }
+                if (!type_only && string.equal(name, "self")) { return item.value; }
+                continue;
+            }
+            guard item.name is .some(id) && string.equal(self.spelling(id), name) else { continue; }
+            if ((item.value is .type_parameter(_)) == type_only) { return item.value; }
         }
         return null;
     }
@@ -5106,13 +5129,19 @@ public struct Frontend: Movable {
         return ast.FieldExprData(base = indexed, name = field.name, optional_chain = field.optional_chain);
     }
 
-    /// 类型查询和构图共用名称解析。P$.some() 中的 P 也可能是可选常量形参。
+    Bool layout_operation(self, UInt8[]& name) {
+        return string.equal(name, "size") || string.equal(name, "align") || string.equal(name, "max_align");
+    }
+
+    /// 类型查询和构图共用名称解析。布局和分配只接受类型，P$.some() 可以使用同名的可选常量。
     ast.AstData expression_data(self, convert.Pipeline& p, FunctionScope& locals, ast.AstId id) {
         _ data = self.unit().get(id).data;
         if data is .field_expr(field) { return .field_expr(self.resolve_field(p, locals, field)); }
         guard data is .type_implicit_call(call) && self.unit().get(call.base).data is .named_type(t)
             && t.args.length == 0 && self.unit().get(t.path).data is .path(path)
             && path.segments.length == 1 else { return data; }
+        _ operation = self.spelling(call.name);
+        if (self.layout_operation(operation) || string.equal(operation, "alloc")) { return data; }
         _ name = self.unit().child_at(path.segments, 0);
         if (!self.value_name(p, locals, name)) { return data; }
         return .implicit_call(ast.ImplicitCallData(base = name, name = call.name,
@@ -6210,9 +6239,7 @@ public struct Frontend: Movable {
             if string.equal(name, "alloc") && self.scalar_type(p, call.base) is .some(t) {
                 return p.pointer_type(t, true);
             }
-            if (string.equal(name, "size") || string.equal(name, "align") || string.equal(name, "max_align")) {
-                return p.word;
-            }
+            if (self.layout_operation(name)) { return p.word; }
         }
         if data is .implicit_call(call) {
             if string.equal(self.spelling(call.name), "as") && self.implicit_arg(call, true) is .some(t) {
@@ -7217,9 +7244,7 @@ public struct Frontend: Movable {
         ast.AstId id, ast.ImplicitCallData call
     ) {
         _ name = self.spelling(call.name);
-        _ size = string.equal(name, "size");
-        _ alignment = string.equal(name, "align");
-        if (!size && !alignment && !string.equal(name, "max_align")) {
+        if (!self.layout_operation(name)) {
             self.reject(call.name, "unsupported_implicit_operation", "unsupported type operation");
             return null;
         }
