@@ -685,7 +685,10 @@ Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.se
 [共享引用和含借用的聚合值](../../test/rebuild/run/specialization_loans.jiang)可以沿用模板的位置和移动操作。
 绑定后按具体签名和原作用域复核每个来源，区分[字段逃逸](../../test/rebuild/fail/specialization_escape.jiang)
 和[缺省契约](../../test/rebuild/fail/specialization_missing.jiang)。同一调用点只推导一次。
-直接传入独占引用、不可移动值或需析构的值时，仍可能从 AST 重建操作和清理路径。
+对需要析构的实参，按形参缓存[整值转移证明](../../test/rebuild/run/specialization_cleanup.jiang)。
+从入口沿未移出该值的路径检查能否到达出口，另查临时值的唯一使用者。全部转移时复用模板，
+[被调函数](../../test/rebuild/run/where_negative_owner.jiang)可以接手清理。
+直接传入独占引用、不可移动值或仍须生成清理路径时，可能从 AST 重建操作。
 仅用于布局的类型实参不引入上述值传递义务。
 
 0.7 重建入口已支持[独立泛型函数](../../src/compiler/rebuild/generics.jiang)的显式类型与常量实参、

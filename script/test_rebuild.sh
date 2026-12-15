@@ -1584,6 +1584,21 @@ test "$(grep -Fc 'jiang.sema.inferred_call() #core.param.declaration<@pass,' "$w
 "$JIANGC" --dump-sema -o "$work/select.sema" test/rebuild/run/generic_function_life.jiang
 grep -Eq '!jiang[.]ownership[.]shared<.* = jiang[.]ownership[.]move[(]' "$work/select.sema"
 
+# 整值转交给调用方或被调函数时无需清理。条件移出保留未选中参数的析构。
+"$JIANGC" --dump-sema -o "$work/cleanup.sema" test/rebuild/run/specialization_cleanup.jiang
+awk '
+    /^jiang[.]sema[.]func/ {
+        forward = /@(route|pass)::@instance/
+        choose = /@pick::@instance/
+        if (forward) count++
+    }
+    /jiang[.]ownership[.]heap_free/ {
+        if (forward) redundant++
+        if (choose) cleanup++
+    }
+    END { exit !(count == 2 && !redundant && cleanup) }
+' "$work/cleanup.sema"
+
 "$JIANGC" --function width --dump-sema -o "$work/width.sema" test/rebuild/run/generic_function_layout.jiang
 grep -Fq 'core.param.layout(' "$work/width.sema"
 test "$(grep -c 'jiang.sema.comptime_read(' "$work/width.sema")" -eq 2

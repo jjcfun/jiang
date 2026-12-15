@@ -9,17 +9,92 @@ import aggregate;
 public alias loans = import "./loans.jiang";
 public alias regions = import "./regions.jiang";
 public alias initialization = import "./initialization.jiang";
+alias list = import "../../../support/list.jiang";
 alias string = import "../../../support/string.jiang";
 
 public ir.Dialect dialect(ir.Context&! ctx) { return ctx.dialect(0, "jiang.ownership"); }
 
 /// 参数绑定可能保持原证明、需要复核借用来源，或改变模板中的操作。
-public enum Specialization { preserve, recheck, rebuild }
+public enum Specialization { preserve, recheck, check_cleanup, rebuild }
 
 public Specialization specialize(ir.Context& ctx, ir.Type t, Bool movable, Bool needs_drop) {
-    // 独占引用的传递可能引入重借用。析构还会改变退出路径。
-    if (!movable || needs_drop || loans.writable(ctx, t) == true) { return .rebuild; }
+    // 独占引用的传递可能引入重借用。只有仍有清理责任时才需要增加析构路径。
+    if (!movable || loans.writable(ctx, t) == true) { return .rebuild; }
+    if (needs_drop) { return .check_cleanup; }
     return if loans.width(ctx, t) == 0 { .preserve } else { .recheck };
+}
+
+/// 从入口沿尚未移出的位置搜索。初始化检查已排除重复移动，这里还要排除未移动的出口。
+Bool fully_moved(ir.Context& ctx, ir.Body& body, ir.Value slot, loans.Ops ops) {
+    list.ArrayList<Bool> stops! = list.ArrayList<Bool>(body.block_count());
+    for Int i in 0..body.block_count() { stops.add(false); }
+    Int? cursor! = body.first_use(slot);
+    while cursor is .some(index) {
+        _ edge = body.use_at(index);
+        // 写回、投影和地址逃逸需要单独跟踪清理责任。
+        if (ctx.prototype(body.name(edge.user)) != ops.effects.take) { return false; }
+        stops.set(body.parent_block(edge.user)$.some().index, true);
+        cursor = edge.next;
+    }
+    list.ArrayList<ir.Block> pending! = list.ArrayList<ir.Block>();
+    pending.add(body.block(0));
+    while (!pending.empty()) {
+        _ block = pending.pop();
+        if (stops.get(block.index)) { continue; }
+        stops.set(block.index, true);
+        _ end = body.last(block)$.some();
+        if (body.successor_count(end) == 0) { return false; }
+        for Int i in 0..body.successor_count(end) { pending.add(body.successor(end, i)); }
+    }
+    return true;
+}
+
+Bool contains_formal(ir.Context& ctx, ir.Parameter[]& args, ir.Type formal) {
+    for arg in args {
+        if arg is .type_ref(t) && (t == formal || contains_formal(ctx, ctx.arguments(t), formal)) { return true; }
+        if arg is .attribute(a) && contains_formal(ctx, ctx.arguments(a), formal) { return true; }
+    }
+    return false;
+}
+
+/// 按值的临时结果必须在同一块内唯一交付。入口位置可以跨分支，在每个出口分别证明移出。
+Bool transferred(ir.Context& ctx, ir.Body& body, ir.Value v, ir.Type formal, loans.Ops ops) {
+    _ t = body.type_of(v);
+    if (place.element_type(ctx, ops.places, t) == formal) {
+        guard body.definition(v) is .result(op, _) && body.parent_block(op) == body.block(0) else { return false; }
+        _ kind = ctx.prototype(body.name(op));
+        if (kind != ops.slots.parameter && kind != ops.slots.local) { return false; }
+        return fully_moved(ctx, body, v, ops);
+    }
+    if (t != formal) { return !contains_formal(ctx, ctx.arguments(t), formal); }
+    guard body.first_use(v) is .some(i) && body.use_at(i).next == null else { return false; }
+    _ user = body.use_at(i).user;
+    _ target = ctx.prototype(body.name(user));
+    if body.definition(v) is .argument(block, _) {
+        return block == body.block(0) && target == ops.slots.parameter && body.parent_block(user) == block;
+    }
+    guard body.definition(v) is .result(op, _) && body.parent_block(op) == body.parent_block(user)
+        else { return false; }
+    _ kind = ctx.prototype(body.name(op));
+    if (kind != ops.effects.take && kind != ops.call) { return false; }
+    return target == ops.ret || target == ops.call || target == ops.slots.local;
+}
+
+/// 仅对已验证的模板证明整值转移。聚合内部、块参数合流和局部覆盖仍需要生成清理路径。
+public Bool transfers_all(ir.Context& ctx, ir.Body& body, ir.Type formal, loans.Ops ops) {
+    for Int i in 0..body.block_count() {
+        _ block = body.block(i);
+        for Int j in 0..body.argument_count(block) {
+            if (!transferred(ctx, body, body.argument(block, j), formal, ops)) { return false; }
+        }
+    }
+    for Int i in 1..body.operation_count() {
+        _ op = body.operation(i);
+        for Int j in 0..ctx.signature(body.name(op)).outputs {
+            if (!transferred(ctx, body, body.result(op, j), formal, ops)) { return false; }
+        }
+    }
+    return true;
 }
 
 /// 清理调用只接受对应记录的原位置，签名必须指向该记录自己的 deinit。
