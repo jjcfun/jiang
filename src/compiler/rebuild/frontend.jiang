@@ -207,6 +207,7 @@ struct FunctionScope: Movable {
     ir.Block? yield_block! = null;
     list.ArrayList<Binding> bindings!;
     list.ArrayList<ownership.loans.Scope> scopes!;
+    specialization.BorrowUses borrows! = specialization.BorrowUses();
     list.ArrayList<captures.Requirement> pending_captures! = list.ArrayList<captures.Requirement>();
     map.WyHashMap<Int, ast.AstId> table_origins! = map.WyHashMap<Int, ast.AstId>();
     map.WyHashMap<Int, ir.Symbol> protocols! = map.WyHashMap<Int, ir.Symbol>();
@@ -4717,6 +4718,7 @@ public struct Frontend: Movable {
         generics.Checked region! = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
             locals.drops.boundaries$.move(), locals.table_origins$.move(), request);
         region.template.capture_uses = locals.pending_captures$.move();
+        region.template.borrows = locals.borrows$.move();
         if (!self.collect_calls(p, region.template$.mut_ref())) { self.require_rebuild(); }
         self.checked.add(region);
         return value;
@@ -4855,6 +4857,7 @@ public struct Frontend: Movable {
         generics.Checked checked! = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
             locals.drops.boundaries$.move(), locals.table_origins$.move());
         checked.template.capture_uses = locals.pending_captures$.move();
+        checked.template.borrows = locals.borrows$.move();
         if !self.templates.get(index).rebuild
             && (!self.collect_calls(p, checked.template$.mut_ref())
                 || !self.template_dependencies(p, f, start, checked$.mut_ref())
@@ -5188,6 +5191,13 @@ public struct Frontend: Movable {
                 continue;
             }
             guard site is .evaluate(request) else {
+                if site is .call(signature, loc) && plan.borrows.inferred(signature) is .some(call) {
+                    guard self.reinfer(p, signature, loc, call, mapping) is .some(target) else {
+                        return if self.store.diagnostics.empty() { .rebuild } else { .failed };
+                    }
+                    if (!self.prepare_call(p, target, loc) || !plan.resolve(signature, target.signature)) { return .failed; }
+                    continue;
+                }
                 if (!self.resolve_site(p, site, mapping, plan)) { return .failed; }
                 continue;
             }
@@ -5208,6 +5218,33 @@ public struct Frontend: Movable {
             if (!self.check_element(p, item[1], item[0], "cannot access a Void pointer")) { return .failed; }
         }
         return .ready;
+    }
+
+    /// 已绑定的借用目标可能改变泛型实参，按原声明和新的操作数重新发起推导。
+    Declaration? reinfer(
+        Self&! self, convert.Pipeline&! p, ir.Attribute signature, ir.Location loc, ir.OperationName call,
+        ir.Substitution&! mapping
+    ) {
+        guard func.symbol(p.ctx$.ref(), signature) is .some(symbol)
+            && self.symbols.target(symbol) is .function(index)
+            && self.functions.get(index).scope is .some(scope) else { return null; }
+        _ source = self.templates.get(scope.index);
+        guard source.prototype is .some(prototype) else { return null; }
+        _ f = self.functions.get(prototype);
+        _ bound = p.substitute(call, mapping);
+        _ sig = p.ctx.signature(bound);
+        sema.calls.Evidence facts! = sema.calls.Evidence();
+        for Int i in 0..sig.inputs {
+            facts.add(i, p.ctx.input(sig, i), null);
+        }
+        _ rules = p.matching();
+        _ query = p.resolution.calls.request(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(), p.resolution.block,
+            source.declaration(), f.signature, facts$.ref(), null, loc);
+        guard p.resolution.calls.resolve(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(),
+            p.resolution.matcher$.ref(), rules$.ref(), query) is .some(binding)
+            && self.instance(p, loc, scope.index, binding) is .some(target) && target.call == bound
+            else { return null; }
+        return target;
     }
 
     /// 包含隐式类型实参的调用也必须从其声明绑定出发，不能从值参数或结果反猜调用目标。
@@ -5474,9 +5511,21 @@ public struct Frontend: Movable {
         _ start = items.len();
         if (!self.checked.ref_at(checked).template.storage.bind(p.ctx$.mut_ref(), items$.mut_ref())
             || !self.accept_storage(p, items.slice()[start..])) { return null; }
+        specialization.BorrowPlan borrows! = specialization.BorrowPlan();
+        _ template = self.checked.ref_at(checked).template$.ref();
+        for Int i in 0..template.count() {
+            guard template.evaluation_at(p.ctx$.ref(), i) is .some(site) else { continue; }
+            _ region = self.checked.ref_at(site.region).template$.ref();
+            if (!ownership.loans.bind_views(p.ctx$.mut_ref(), region, items$.mut_ref(), borrows$.mut_ref(),
+                independent = true)) { return null; }
+        }
+        if (!ownership.loans.bind_views(p.ctx$.mut_ref(), template, items$.mut_ref(), borrows$.mut_ref())) {
+            return null;
+        }
         if (!self.bind_closures(p, checked, f.name, items$.mut_ref())) { return null; }
         specialization.Plan plan! = specialization.Plan.bound(
             self.checked.ref_at(checked).template$.ref(), items, f.signature);
+        plan.borrows = borrows$.move();
         ir.Substitution mapping! = ir.Substitution(plan.arguments.inherited());
         _ initial = self.checked.ref_at(checked).template.storage$.ref();
         _ issue = initial.mismatch(p.ctx$.mut_ref(), mapping$.mut_ref());
@@ -8216,7 +8265,13 @@ public struct Frontend: Movable {
             }
             slot = self.borrow_slot(p, body, block$.get(), locals, base, value);
         }
-        return self.address_view(p, body, block$.get(), base, slot$.some(), known, mutable, writable, reference);
+        guard self.address_view(p, body, block$.get(), base, slot$.some(), known, mutable, writable, reference)
+            is .some(view) else { return null; }
+        if reference && self.checking_template() && p.referent(body.type_of(view)) is .some(element)
+            && parametric.parameter_symbol(p.ctx$.ref(), element) != null {
+            locals.borrows.values.add(view);
+        }
+        return view;
     }
 
     ir.Value? reborrow_handle(
@@ -11654,6 +11709,11 @@ public struct Frontend: Movable {
         ir.Attribute[1] attrs = [f.signature];
         _ op = body.append(p.ctx$.ref(), block$.get(), f.call, args.slice(), loc, attrs[..]);
         if (f.constructor) { return p.take(body, block$.get(), args.get(0), loc); }
+        if !locals.borrows.values.empty() && f.scope is .some(scope) && scope.binding != null
+            && !f.receiver && f.record == null && f.subject == null
+            && self.unit().get(id).data is .call(call) && call.type_args.length == 0 {
+            locals.borrows.inferred.add(op);
+        }
         return body.result(op);
     }
 
@@ -12371,6 +12431,9 @@ public struct Frontend: Movable {
         guard initial is .some(init_value) else { return false; }
         if expected is .some(t) && body.type_of(init_value) != t {
             return self.reject(rhs, "initializer_type_mismatch", "initializer does not match binding type");
+        }
+        if expected is .some(t) && locals.borrows.contains(init_value) {
+            locals.borrows.annotations.add(t);
         }
         if local.is_const && p.integer_bits(body, init_value) is .some(bits) {
             if (self.lookup(locals, local.name, start) != null) {

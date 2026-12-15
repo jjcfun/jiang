@@ -1763,6 +1763,11 @@ test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/array-element.ir"
 grep -Fq '@drop::@T' "$work/array-element.sema"
 if grep -Fq 'jiang.ownership.drop(' "$work/array-element.sema"; then exit 1; fi
 
+# 取址目标变化只重新推导消费该借用的调用，三个外围模板各推导一次。
+src=test/rebuild/run/specialization_reborrow.jiang
+"$JIANGC" --dump-resolution -o "$work/reborrow.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/reborrow.ir")" -eq 3
+
 # 引用写入、切片写入及数组投影只在模板中各推导一次，析构顺序由同一用例在编译期和运行期验证。
 src=test/rebuild/run/specialization_borrowed_array.jiang
 "$JIANGC" --dump-resolution -o "$work/borrowed-array.ir" "$src"
