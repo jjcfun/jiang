@@ -94,7 +94,7 @@ struct OpData: Copyable {
 }
 
 public struct Body: Movable {
-    Int identity;
+    Int identity!;
     list.ArrayList<RegionData> regions!;
     list.ArrayList<BlockData> blocks!;
     list.ArrayList<OpData> ops!;
@@ -202,28 +202,15 @@ public struct Body: Movable {
         }
     }
 
-    /// 接管新函数体，旧句柄随之失效。先取出旧表，让它们在作用域结束时析构。
-    /// 对可变引用直接调用 $.set 不会析构原值。
-    public Void replace(Self&! self, Body next) {
-        _ regions = self.regions.take();
-        _ blocks = self.blocks.take();
-        _ ops = self.ops.take();
-        _ values = self.values.take();
-        _ edges = self.edges.take();
-        _ targets = self.targets.take();
-        _ attributes = self.attributes.take();
-        self$.set(next);
-    }
-
-    /// 生成删除一组叶操作后的独立函数体。调用者负责证明副作用可删除。
-    /// 先映射定义，后重建使用链。允许前向边和整组移除的环，不允许遗留悬空使用。
-    public Body? without(self, s.Context&! ctx, Operation[]& removed) {
+    /// 原地删除一组叶操作。调用者证明副作用可删除。成功删除后旧句柄失效。
+    public Bool erase(Self&! self, s.Context&! ctx, Operation[]& removed) {
+        if (removed.length == 0) { return true; }
         list.ArrayList<Int> ops! = list.ArrayList<Int>(self.operation_count());
         for Int i in 0..self.operation_count() { ops.add(0); }
         for op in removed {
-            if (op.owner != self.identity || op.index <= 0 || op.index >= ops.len()) { return null; }
+            if (op.owner != self.identity || op.index <= 0 || op.index >= ops.len()) { return false; }
             _ sig = ctx.signature(self.name(op));
-            if (sig.regions != 0 || sig.successors != 0 || sig.behavior == .terminator) { return null; }
+            if (sig.regions != 0 || sig.successors != 0 || sig.behavior == .terminator) { return false; }
             ops.set(op.index, -1);
         }
         Int count! = 0;
@@ -232,68 +219,104 @@ public struct Body: Movable {
             ops.set(i, count);
             count += 1;
         }
-        _ owner = ctx.allocate_body();
-        Body out! = Body(owner, self);
-        // 起始位置也用于零参数块和零结果操作，因此保留末尾边界。
+        // 先拒绝跨边界的使用，允许整组移除的环。
+        // 前缀计数也能映射零参数块和零结果操作的起始位置。
         list.ArrayList<Int> offsets! = list.ArrayList<Int>(self.value_count() + 1);
+        Int kept! = 0;
         for v in self.values.slice() {
-            offsets.add(out.value_count());
-            if v.definition is .result(op, n) {
-                _ index = ops.get(op.index);
-                if (index < 0) { continue; }
-                _ source = out.operation(index);
-                out.add_value(v.value_type, .result(source, n));
-            } else {
-                _ origin = out.local_definition(v.definition);
-                out.add_value(v.value_type, origin);
+            offsets.add(kept);
+            if v.definition is .result(op, _) && ops.get(op.index) < 0 {
+                Int? cursor! = v.first_use;
+                while cursor is .some(index) {
+                    _ edge = self.use_at(index);
+                    if (ops.get(edge.user.index) >= 0) { return false; }
+                    cursor = edge.next;
+                }
+                continue;
             }
+            kept += 1;
         }
-        offsets.add(out.value_count());
-        for r in self.regions.slice() {
-            _ region = RegionData(parent = out.operation(ops.get(r.parent.index)),
-                entry = out.local_block(r.entry), last = out.local_block(r.last));
-            out.regions.add(region);
+        offsets.add(kept);
+        self.identity = ctx.allocate_body();
+        self.remap_blocks(ops.slice(), offsets.slice());
+        for Int i in 0..self.value_count() {
+            if (offsets.get(i) == offsets.get(i + 1)) { continue; }
+            _ v = self.values.get(i);
+            Definition def = switch v.definition {
+                .result(op, n) => { Definition.result(self.operation(ops.get(op.index)), n) },
+                .argument(b, n) => { Definition.argument(self.block(b.index), n) },
+            };
+            self.values.set(offsets.get(i), ValueData(value_type = v.value_type, definition = def, first_use = null));
         }
-        for b in self.blocks.slice() {
-            _ block = BlockData(parent = Region(owner = owner, index = b.parent.index),
-                next = out.local_block(b.next), arg_start = offsets.get(b.arg_start), arg_count = b.arg_count,
-                first = null, last = null);
-            out.blocks.add(block);
-        }
-        for target in self.targets.slice() { out.targets.add(Block(owner = owner, index = target.index)); }
+        self.values.truncate(kept);
+        // 改写可将输入和属性追加到表尾，原区间不一定按操作编号排列。
+        // 只暂存仍有效的输入值编号，复用原边表建立双向使用链。
+        list.ArrayList<Int> inputs! = list.ArrayList<Int>(self.edges.len());
         for Int i in 0..ops.len() {
             if (ops.get(i) < 0) { continue; }
-            _ op = self.operation(i);
-            _ row = self.data(op);
-            _ user = out.operation(ops.get(i));
-            _ data = OpData(name = row.name, loc = row.loc, parent = out.local_block(row.parent),
-                before = null, after = null, region_start = row.region_start, result_start = offsets.get(row.result_start),
-                input_start = out.edges.len(), inputs = row.inputs, successor_start = row.successor_start,
-                successors = row.successors, attr_start = out.attributes.len(), attr_count = row.attr_count);
-            out.ops.add(data);
-            for attr in self.attrs(op) { out.attributes.add(attr); }
+            _ row = self.ops.get(i);
             for Int j in 0..row.inputs {
-                _ v = self.input(op, j);
-                if (offsets.get(v.index) == offsets.get(v.index + 1)) { return null; }
-                out.bind_input(user, j, Value(owner = owner, index = offsets.get(v.index)));
+                _ v = self.edges.get(row.input_start + j).value;
+                inputs.add(offsets.get(v.index));
             }
         }
-        // 插入和分块会改变程序顺序，不能用操作表顺序恢复链表。
+        self.edges.clear();
+        _ attrs = self.attributes.take();
+        self.attributes.reserve(attrs.len());
+        for Int i in 0..ops.len() {
+            if (ops.get(i) < 0) { continue; }
+            _ row = self.ops.get(i);
+            _ user = self.operation(ops.get(i));
+            _ data = OpData(name = row.name, loc = row.loc, parent = self.local_block(row.parent),
+                before = row.before, after = row.after, region_start = row.region_start,
+                result_start = offsets.get(row.result_start), input_start = self.edges.len(), inputs = row.inputs,
+                successor_start = row.successor_start, successors = row.successors,
+                attr_start = self.attributes.len(), attr_count = row.attr_count);
+            self.ops.set(user.index, data);
+            for Int j in 0..row.attr_count { self.attributes.add(attrs.get(row.attr_start + j)); }
+            for Int j in 0..row.inputs {
+                _ v = Value(owner = self.identity, index = inputs.get(data.input_start + j));
+                self.bind_input(user, j, v);
+            }
+        }
+        self.ops.truncate(count);
+        return true;
+    }
+
+    /// 插入和分块会改变程序顺序。移动操作表行前，沿原链重接保留的操作。
+    Void remap_blocks(Self&! self, Int[]& ops, Int[]& offsets) {
+        for Int i in 0..self.regions.len() {
+            _ r = self.regions.get(i);
+            _ region = RegionData(parent = self.operation(ops[r.parent.index]),
+                entry = self.local_block(r.entry), last = self.local_block(r.last));
+            self.regions.set(i, region);
+        }
+        for Int i in 0..self.targets.len() {
+            _ target = self.block(self.targets.get(i).index);
+            self.targets.set(i, target);
+        }
         for Int i in 0..self.block_count() {
-            Operation? cursor! = self.first(self.block(i));
+            _ b = self.blocks.get(i);
+            Operation? cursor! = b.first;
+            Operation? first! = null;
             Operation? last! = null;
+            Int previous! = -1;
             while cursor is .some(old) {
-                cursor = self.next(old);
-                if (ops.get(old.index) < 0) { continue; }
-                _ op = out.operation(ops.get(old.index));
-                if last is .some(prev) { out.ops.mut_ref_at(prev.index).after = op; }
-                else { out.blocks.mut_ref_at(i).first = op; }
-                out.ops.mut_ref_at(op.index).before = last;
+                cursor = self.ops.get(old.index).after;
+                if (ops[old.index] < 0) { continue; }
+                _ op = self.operation(ops[old.index]);
+                if (previous >= 0) { self.ops.mut_ref_at(previous).after = op; }
+                else { first = op; }
+                self.ops.mut_ref_at(old.index).before = last;
+                self.ops.mut_ref_at(old.index).after = null;
+                previous = old.index;
                 last = op;
             }
-            out.blocks.mut_ref_at(i).last = last;
+            _ block = BlockData(parent = Region(owner = self.identity, index = b.parent.index),
+                next = self.local_block(b.next), arg_start = offsets[b.arg_start], arg_count = b.arg_count,
+                first = first, last = last);
+            self.blocks.set(i, block);
         }
-        return out;
     }
 
     public Int operation_count(self) { return self.ops.len(); }
