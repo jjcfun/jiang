@@ -21,11 +21,25 @@ public enum Specialization { preserve, recheck, check_transfer, check_cleanup, r
 /// 条件转移允许未使用的独占借用结束，拥有者留下的值仍需清理。
 public enum Transfer { unsupported, scoped, conditional, complete }
 
-/// 按模板的操作编号记录参数清理。只有同一出口既可持有又可移出时才需要运行期判定。
+/// 生成模板时，清理点之后的操作尚未创建。保留块和前一操作，待函数完整后确定插入点。
+public struct Boundary: Copyable {
+    public Int slot;
+    public ir.Block block;
+    public ir.Operation? previous;
+    public ir.Location location;
+
+    ir.Operation next(self, ir.Body& body) {
+        if self.previous is .some(op) { return body.next(op)$.some(); }
+        return body.first(self.block)$.some();
+    }
+}
+
+/// 只记录仍可能持有值的作用域出口。实例通过操作编号找到对应位置。
 public struct Exit: Copyable {
     public ir.Type formal;
-    public Int parameter;
-    public Int terminator;
+    public Int slot;
+    public Int before;
+    public ir.Location location;
     public Bool guarded;
 }
 
@@ -40,6 +54,7 @@ public Specialization specialize(ir.Context& ctx, ir.Type t, Bool movable, Bool 
 /// 同一块可以从持有和已移出的前驱到达。块内移动覆盖入口状态。
 struct Availability: Copyable {
     Bool take! = false;
+    Int? boundary! = null;
     Bool live! = false;
     Bool moved! = false;
 
@@ -58,10 +73,16 @@ struct Availability: Copyable {
 /// 初始化分析已排除同一路径上的重复移动。每个块最多传播两次，只记录仍需清理的出口。
 Transfer slot_transfer(
     ir.Context& ctx, ir.Body& body, ir.Operation op, ir.Block start, loans.Ops ops, ir.Type formal,
-    list.ArrayList<Exit>&! exits
+    Boundary[]& boundaries, list.ArrayList<Exit>&! exits
 ) {
     list.ArrayList<Availability> states! = list.ArrayList<Availability>(body.block_count());
     for Int i in 0..body.block_count() { states.add(Availability()); }
+    for Int i in 0..boundaries.length {
+        _ point = boundaries[i];
+        if (point.slot != op.index) { continue; }
+        if (states.get(point.block.index).boundary != null) { return .unsupported; }
+        states.mut_ref_at(point.block.index).boundary = i;
+    }
     Int? cursor! = body.first_use(body.result(op));
     while cursor is .some(index) {
         _ edge = body.use_at(index);
@@ -70,7 +91,6 @@ Transfer slot_transfer(
         states.mut_ref_at(block.index).take = true;
         cursor = edge.next;
     }
-    _ parameter = ctx.prototype(body.name(op)) == ops.slots.parameter;
     list.ArrayList<(ir.Block, Bool)> pending! = list.ArrayList<(ir.Block, Bool)>();
     pending.add((start, false));
     while (!pending.empty()) {
@@ -78,6 +98,8 @@ Transfer slot_transfer(
         _ block = item[0];
         if (!states.mut_ref_at(block.index).merge(item[1])) { continue; }
         _ moved = item[1] || states.get(block.index).take;
+        // 越过词法边界后，后继块不再携带这次绑定。循环重入会重新初始化。
+        if (states.get(block.index).boundary != null) { continue; }
         _ end = body.last(block)$.some();
         for Int i in 0..body.successor_count(end) {
             _ next = body.successor(end, i);
@@ -89,10 +111,14 @@ Transfer slot_transfer(
     Transfer proof! = .complete;
     for Int i in 0..body.block_count() {
         if (!states.get(i).live) { continue; }
-        _ end = body.last(body.block(i))$.some();
-        if (ctx.prototype(body.name(end)) != ops.ret) { continue; }
-        if (!parameter) { return .scoped; }
-        exits.add(Exit(formal = formal, parameter = op.index, terminator = end.index, guarded = states.get(i).moved));
+        guard states.get(i).boundary is .some(index) else {
+            _ end = body.last(body.block(i))$.some();
+            if (ctx.prototype(body.name(end)) == ops.ret) { return .scoped; }
+            continue;
+        }
+        _ point = boundaries[index];
+        exits.add(Exit(formal = formal, slot = op.index, before = point.next(body).index,
+            location = point.location, guarded = states.get(i).moved));
         proof = .conditional;
     }
     return proof;
@@ -109,14 +135,14 @@ Bool contains_formal(ir.Context& ctx, ir.Parameter[]& args, ir.Type formal) {
 /// 按值的临时结果必须在同一块内唯一交付。存储位置可以跨分支，在每个出口分别证明移出。
 Bool transferred(
     ir.Context& ctx, ir.Body& body, ir.Value v, ir.Type formal, loans.Ops ops, Transfer&! proof,
-    list.ArrayList<Exit>&! exits
+    Boundary[]& boundaries, list.ArrayList<Exit>&! exits
 ) {
     _ t = body.type_of(v);
     if (place.element_type(ctx, ops.places, t) == formal) {
         guard body.definition(v) is .result(op, _) && body.parent_block(op) is .some(start) else { return false; }
         _ kind = ctx.prototype(body.name(op));
         if (kind != ops.slots.parameter && kind != ops.slots.local) { return false; }
-        _ status = slot_transfer(ctx, body, op, start, ops, formal, exits);
+        _ status = slot_transfer(ctx, body, op, start, ops, formal, boundaries, exits);
         if (status == .scoped || (status == .conditional && proof$.get() == .complete)) { proof$.set(status); }
         return status != .unsupported;
     }
@@ -136,13 +162,14 @@ Bool transferred(
 
 /// 仅对已验证的模板证明整值转移。聚合内部、块参数合流和局部覆盖仍需要生成清理路径。
 public Transfer transfer(
-    ir.Context& ctx, ir.Body& body, ir.Type formal, loans.Ops ops, list.ArrayList<Exit>&! exits
+    ir.Context& ctx, ir.Body& body, ir.Type formal, loans.Ops ops,
+    Boundary[]& boundaries, list.ArrayList<Exit>&! exits
 ) {
     Transfer proof! = .complete;
     for Int i in 0..body.block_count() {
         _ block = body.block(i);
         for Int j in 0..body.argument_count(block) {
-            if (!transferred(ctx, body, body.argument(block, j), formal, ops, proof$.mut_ref(), exits)) {
+            if (!transferred(ctx, body, body.argument(block, j), formal, ops, proof$.mut_ref(), boundaries, exits)) {
                 return .unsupported;
             }
         }
@@ -150,7 +177,7 @@ public Transfer transfer(
     for Int i in 1..body.operation_count() {
         _ op = body.operation(i);
         for Int j in 0..ctx.signature(body.name(op)).outputs {
-            if (!transferred(ctx, body, body.result(op, j), formal, ops, proof$.mut_ref(), exits)) {
+            if (!transferred(ctx, body, body.result(op, j), formal, ops, proof$.mut_ref(), boundaries, exits)) {
                 return .unsupported;
             }
         }
