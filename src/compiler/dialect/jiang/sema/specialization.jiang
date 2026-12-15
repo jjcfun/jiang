@@ -203,6 +203,7 @@ public struct BorrowGroup: Copyable {
 
 struct BorrowUser: Copyable {
     ir.Operation call;
+    Int? direct_input;
     Int? next;
 }
 
@@ -242,7 +243,7 @@ public struct BorrowSite: Copyable {
 
 public struct BorrowGroups: Movable {
     public list.ArrayList<BorrowSite> sites! = list.ArrayList<BorrowSite>();
-    map.WyHashMap<Int, Int> inferred! = map.WyHashMap<Int, Int>();
+    map.WyHashMap<Int, BorrowCall> inferred! = map.WyHashMap<Int, BorrowCall>();
     list.ArrayList<BorrowUser> users! = list.ArrayList<BorrowUser>();
     public list.ArrayList<BorrowGroup> groups! = list.ArrayList<BorrowGroup>();
 
@@ -308,11 +309,13 @@ public struct BorrowGroups: Movable {
                     cursor = use.next;
                     continue;
                 }
-                if (!binding.declared && !binding.inferred_local) { group.direct = true; }
-                self.inferred.set(op.index, body.attrs(op)[0].index);
+                self.inferred.set(op.index, BorrowCall(signature = body.attrs(op)[0], name = body.name(op)));
+                _ direct = !binding.declared && !binding.inferred_local;
+                if (direct) { group.direct = true; }
                 _ first = group.first;
                 _ position = self.users.len();
-                self.users.add(BorrowUser(call = op, next = first));
+                Int? input = if direct { use.position } else { null };
+                self.users.add(BorrowUser(call = op, direct_input = input, next = first));
                 group.first = position;
                 cursor = use.next;
             }
@@ -320,17 +323,36 @@ public struct BorrowGroups: Movable {
     }
 }
 
-struct BorrowCall: Copyable {
+/// 相同的声明绑定在不同调用点可以具有不同的实参权限。
+struct BorrowCall: Copyable, Hashable, Equatable {
+    ir.Attribute signature;
     ir.OperationName name;
-    ir.Attribute? target! = null;
+
+    public Bool equal(Self& a, Self& b) { return a.signature == b.signature && a.name == b.name; }
+    public Void hash<H: Hasher>(self, H&! hasher) {
+        hasher.write(self.signature.index);
+        hasher.write(self.name.index);
+    }
 }
 
-/// 同签名的推导调用共享答案。显式调用可能与其共用模板签名，按操作编号区分。
 public struct BorrowPlan: Movable {
     public Int projections! = 0;
-    map.WyHashMap<Int, BorrowCall> calls! = map.WyHashMap<Int, BorrowCall>();
+    list.ArrayList<(ir.Value, ir.Type)> results! = list.ArrayList<(ir.Value, ir.Type)>();
+    // 只有同组权限分歧时才为调用点单独保留签名。
+    map.WyHashMap<Int, ir.OperationName> overrides! = map.WyHashMap<Int, ir.OperationName>();
+    map.WyHashMap<BorrowCall, ir.Attribute?> targets! = map.WyHashMap<BorrowCall, ir.Attribute?>();
 
-    public Bool include(Self&! self, Template& template, BorrowGroup group) {
+    BorrowCall? lookup(self, BorrowGroups& groups, Int index) {
+        guard groups.inferred.get(index) is .some(original) else { return null; }
+        if self.overrides.get(index) is .some(name) {
+            return BorrowCall(signature = original.signature, name = name$.get());
+        }
+        return original$.get();
+    }
+
+    public Bool include(
+        Self&! self, ir.Context&! ctx, Template& template, BorrowGroup group, ir.Type? direct
+    ) {
         if (!group.replaceable) { return false; }
         _ body = template.source$.ref();
         Int? cursor! = group.first;
@@ -338,22 +360,27 @@ public struct BorrowPlan: Movable {
             _ user = template.borrows.users.get(position);
             cursor = user.next;
             _ op = user.call;
-            _ key = body.attrs(op)[0].index;
-            _ name = body.name(op);
-            if self.calls.get(key) is .some(previous) {
-                if (previous.name != name) { return false; }
-            } else { self.calls.set(key, BorrowCall(name = name)); }
+            _ key = self.lookup(template.borrows$.ref(), op.index)$.some();
+            if direct is .some(t) && user.direct_input is .some(i) {
+                _ v = body.input(op, i);
+                if (body.use_at(body.first_use(v)$.some()).next != null) { return false; }
+                self.results.add((v, t));
+                // 推导请求保留符号形参。具体调用签名由转换管线统一绑定并登记下降规则。
+                _ formal = mem.element_type(ctx, group.loan)$.some();
+                _ name = ctx.specialize_type(key.name, i, formal);
+                self.overrides.set(op.index, name);
+                self.targets.set(BorrowCall(signature = key.signature, name = name), null);
+            } else { self.targets.set(key, null); }
         }
         return true;
     }
 
     Bool bind(self, ir.Context& ctx, ir.Body&! body, ir.Operation op, BorrowGroups& groups) {
-        guard !self.calls.empty() && groups.inferred.get(op.index) is .some(key)
-            && self.calls.get(key$.get()) is .some(call) else { return true; }
-        guard call.target is .some(target) else { return false; }
+        guard !self.targets.empty() && self.lookup(groups, op.index) is .some(key)
+            && self.targets.get(key) is .some(answer) else { return true; }
+        guard answer$.get() is .some(target) else { return false; }
         ir.Attribute[1] attrs = [target];
-        _ name = body.name(op);
-        return body.refine(ctx, op, name, attrs[..]);
+        return body.refine(ctx, op, body.name(op), attrs[..]);
     }
 }
 
@@ -415,9 +442,10 @@ public struct Plan: Movable {
         if (self.pending != null) { return self.pending; }
         while (self.cursor < template.count()) {
             _ site = template.request(ctx, mapping, self.cursor);
-            if site is .call(signature, loc) && self.borrows.calls.get(signature.index) is .some(call)
-                && template.borrows.inferred.has(template.sites.get(self.cursor)) {
-                if (call.target != null) {
+            if site is .call(signature, loc) && !self.borrows.targets.empty()
+                && self.borrows.lookup(template.borrows$.ref(), template.sites.get(self.cursor)) is .some(call)
+                && self.borrows.targets.get(call) is .some(answer) {
+                if (answer$.get() != null) {
                     self.cursor += 1;
                     continue;
                 }
@@ -439,10 +467,9 @@ public struct Plan: Movable {
         guard self.pending is .some(site) else { return false; }
         if site is .call(signature, _) {
             if (signature != query) { return false; }
-        } else if site is .reinfer(signature, _, _) {
-            guard signature == query && self.borrows.calls.get_mut(signature.index) is .some(call)
-                else { return false; }
-            call.target = value;
+        } else if site is .reinfer(signature, _, name) {
+            if (signature != query) { return false; }
+            self.borrows.targets.set(BorrowCall(signature = signature, name = name), value);
         } else if site is .address(signature, _) {
             if (signature != query) { return false; }
         } else if site is .table(key, _, _, _, _) {
@@ -971,7 +998,8 @@ public struct Template: Movable {
         ir.OperationName integer, ir.OperationName floating, BorrowPlan&? borrows = null
     ) {
         _ extra = if borrows is .some(request) { request.projections } else { 0 };
-        ir.Body body! = self.source.clone_with(ctx, replacements, extra);
+        (ir.Value, ir.Type)[]&? results = if borrows is .some(plan) { plan.results.slice() } else { null };
+        ir.Body body! = self.source.clone_with(ctx, replacements, extra, results);
         ir.Type[0] inputs = [];
         for index in self.sites.slice() {
             _ op = body.operation(index);

@@ -1822,6 +1822,20 @@ test "$(grep -c 'jiang[.]sema[.]inferred_call().*@size,' "$work/reborrow-mixed.i
 "$JIANGC" --dump-core -o "$work/reborrow-mixed.core" "$src"
 test "$(grep -c 'core[.]func[.]call(.*@size' "$work/reborrow-mixed.core")" -eq 6
 
+# 每个实例的四次调用只需分别推导共享和独占两种签名，外围模板只检查一次。
+src=test/rebuild/run/specialization_permissions.jiang
+"$JIANGC" --dump-resolution -o "$work/permissions.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/permissions.ir")" -eq 1
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@use,' "$work/permissions.ir")" -eq 8
+"$JIANGC" --dump-core -o "$work/permissions.core" "$src"
+test "$(grep -c 'core[.]func[.]call(.*@use' "$work/permissions.core")" -eq 8
+
+# 同一调用的两个输入都发生变化，保留前一个输入已绑定的权限。
+src=test/rebuild/run/specialization_permissions_pair.jiang
+"$JIANGC" --dump-resolution -o "$work/permissions-pair.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/permissions-pair.ir")" -eq 1
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@pair,' "$work/permissions-pair.ir")" -eq 4
+
 # 三个模板调用点，两个需要重借用的实例各有两种签名。每个实例仍保留三个调用。
 src=test/rebuild/run/specialization_reborrow_calls.jiang
 "$JIANGC" --dump-resolution -o "$work/reborrow-calls.ir" "$src"
