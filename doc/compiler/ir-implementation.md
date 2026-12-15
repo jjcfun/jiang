@@ -369,7 +369,9 @@ done
   在 Jiang IR 中检查栈闭包的返回和跨帧写入，按值递归检查聚合字段。
 - [局部同步 Fn](../../test/rebuild/run/closure_environment.jiang) 由 `jiang.sema` 按显式列表和首次使用顺序分配捕获槽。
   入口以环境元组为首个隐藏参数，调用时从闭包记录提取入口和环境。普通值隐式借用原位置，裸指针按值保存。
-  目前按环境类型特化，跨函数传参、拥有型捕获、捕获型 `FnOnce`、异步和 send 保证尚未接入。
+  [直接调用中的闭包转发](../../test/rebuild/run/closure_forward.jiang)按被调声明与具体实参类型共享实例，
+  同布局的不同入口复用函数体。递归包裹产生无限多种环境时按实例深度诊断。间接传参、拥有型捕获、
+  捕获型 `FnOnce`、异步和 send 保证尚未接入。
 - [具名回调](../../test/rebuild/run/named_callback_apply.jiang)的 `@life(cb.r: cb.b, return: y)` 分别约束回调和外层函数。
   [返回函数值](../../test/rebuild/run/named_callback_returned.jiang)使用 `return.r` 选择回调结果。
   声明名解析为参数与借用位置，普通函数指针保留首参数的[内部区域](../../test/rebuild/run/named_callback_field.jiang)。

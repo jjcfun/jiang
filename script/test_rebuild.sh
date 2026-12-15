@@ -467,7 +467,9 @@ cases="$cases|function/run/lambda_fn_(capture|enum_capture|explicit_and_implicit
 cases="$cases|function/run/lambda_fn_(explicit_mutable_borrow_slot_capture|implicit_owner_reference_capture)"
 cases="$cases|function/run/lambda_fn_(inferred_mutable_capture|mutable_capture|mutable_reference_explicit_capture)"
 cases="$cases|function/run/lambda_fn_(mutable_reference_reborrow_capture|raw_pointer_capture_value)"
-cases="$cases|function/run/lambda_fn_(scalar_reference_capture|struct_capture)"
+cases="$cases|function/run/lambda_fn_(scalar_reference_capture|struct_capture|param_call_lifetime)"
+cases="$cases|constant/run/(global_const_closure|local_const_generic_closure)"
+cases="$cases|constant/fail/global_const_closure_(escape|external)"
 cases="$cases|function/fail/lambda_capture_(initializer_removed|requires_name|type_removed)"
 cases="$cases|function/fail/member_function_value_requires_expected_fn"
 cases="$cases|function/run/(empty_array_call_context|large_enum_(array_copy|by_value)|side_effect_base_evaluated_once)"
@@ -1652,6 +1654,10 @@ for stage in sema core; do
     test "$(grep -Fc 'func() #core.func.signature<@lambda.' "$work/environment.$stage")" -eq 2
     test "$(grep -Fc '.call_indirect(' "$work/environment.$stage")" -eq 2
     grep -Fq '!core.aggregate.tuple<!jiang.ownership.shared<' "$work/environment.$stage"
+done
+"$JIANGC" --dump-sema -o "$work/forward.sema" test/rebuild/run/closure_forward.jiang
+for caller in forward apply; do
+    test "$(grep -Fc "func() #core.func.signature<@$caller::@callback." "$work/forward.sema")" -eq 2
 done
 src_lambda=test/rebuild/run/lambda_eval.jiang
 for stage in sema core llvm comptime; do
