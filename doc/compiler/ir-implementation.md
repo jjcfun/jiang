@@ -682,7 +682,9 @@ Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.se
 [语义方言的模板转换](../../src/compiler/dialect/jiang/sema/specialization.jiang)记录调用和查询的操作编号。
 函数体和编译期区域使用同一实例化流程。方言按操作顺序直接解析已绑定常量，
 遇到调用、布局和编译期求值时等待宿主答复。依赖未就绪时保留当前请求，不发布部分改写的函数体。
-每个区域独立收集改写结果，嵌套区域只继承外层形参和函数身份。
+各区域共享当前实例的类型和常量绑定，分别收集调用、布局与求值答案。
+[嵌套区域](../../test/rebuild/run/specialization_region_inputs.jiang)只复制克隆所需的绑定，包括前序求值确定的数组布局。
+运行期计划[裁剪](../../test/compiler/ir/framework/run/param.jiang)仅用于查询或求值的类型，保留函数身份和本区域的查询答案。
 在模板副本上按结果类型将查询改写为 `core.arith.constant` 或 `core.arith.fconstant`，保留操作位置和 SSA 使用链。
 [浮点实参](../../test/rebuild/run/specialization_float.jiang)与普通常量共用位模式编码，转发时不再舍入。
 [缺少查询结果](../../test/compiler/ir/framework/run/specialization.jiang)时不发布副本。

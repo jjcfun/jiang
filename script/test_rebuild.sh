@@ -1737,6 +1737,13 @@ for value in 16 24; do
     test "$(grep -c "bits($value)> = core[.]mem[.]heap_alloc(" "$work/local.core")" -eq 1
 done
 
+# 数组布局只存在于求值区域。两个实例共享定义检查，各自读取已绑定的哨兵。
+src=test/rebuild/run/specialization_region_inputs.jiang
+"$JIANGC" --dump-resolution -o "$work/region-inputs.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read,' "$work/region-inputs.ir")" -eq 1
+"$JIANGC" --dump-core -o "$work/region-inputs.core" "$src"
+if grep -Fq '!core.aggregate.array<' "$work/region-inputs.core"; then exit 1; fi
+
 # 带借用的数组按具体下标分别检查，动态投影继续保留 SSA 输入。
 src=test/rebuild/run/specialization_array_loans.jiang
 "$JIANGC" --dump-resolution -o "$work/array-loans.ir" "$src"
