@@ -144,6 +144,9 @@ done
   支持默认文件名、显式别名、声明别名、公开转导出和通配导入。转导出保留原声明身份，
   通配路径重复引用同一声明时去重，同名不同声明报错。见[模块调用](../../test/rebuild/run/module_calls.jiang)
   和[文件环](../../test/rebuild/run/module_cycle.jiang)。
+- [公开接口](../../src/compiler/dialect/jiang/sema/symbols.jiang)从每个包入口沿公开模块边计算可达名字。
+  别名按声明身份合并。检查公开字段、枚举载荷和函数签名时，遇到名义类型只检查公开路径与类型实参。
+  [依赖包重导出](../../test/rebuild/fail/package_export_alias/main.jiang)也遵循这项规则。
 - [条件导入](../../test/rebuild/run/module_conditional.jiang)复用常量求值的控制流、局部存储和函数调用。
   `jiang.sema.module_candidate` 产生 `!jiang.sema.namespace`，记录当前文件里的候选表达式。
   两侧分支均须通过类型检查。编译期求值器返回选中的候选后，加载器才解析对应路径或展开已有模块。

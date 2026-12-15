@@ -1403,7 +1403,7 @@ public struct Frontend: Movable {
         _ node = if writable { layer.base } else { id };
         guard self.unit().get(node).data is .type_ref(raw) && raw.layer == .raw_pointer else { return null; }
         if (raw.sentinel_kind != .none) { return null; }
-        _ base = if component { self.declared_type(p, raw.base) } else { self.scalar_type(p, raw.base) };
+        _ base = if component { self.value_type(p, raw.base, use = .argument) } else { self.scalar_type(p, raw.base) };
         guard base is .some(element) else { return null; }
         return p.pointer_type(element, writable);
     }
@@ -2911,6 +2911,13 @@ public struct Frontend: Movable {
             guard self.value_type(p, clause.value, use = .pattern) is .some(expected) else {
                 if (!self.store.diagnostics.empty()) { return false; }
                 return self.unsupported(clause.value);
+            }
+            _ syntax = self.unit().get(clause.value).data;
+            if (syntax is .type_ref(_) || syntax is .array_type(_))
+                && !(self.symbols.target(source.symbol) is .extension(_))
+                && patterns.wildcard_element(p.ctx$.ref(), expected) {
+                return self.reject(clause.value, "wildcard_type_pattern_not_named_arg",
+                    "wildcard type pattern must be used as a named type argument");
             }
             types.add(p.ctx$.mut_ref(), formal, expected, equal);
             return true;
@@ -12256,11 +12263,127 @@ public struct Frontend: Movable {
         return true;
     }
 
+    /// 名义类型只检查声明的公开路径与类型实参，私有字段不属于签名。
+    Bool public_type(
+        self, convert.Pipeline& p, Int root, Bool[]& exports, ir.Type t
+    ) {
+        _ target = self.type_target(p, t);
+        ir.Symbol symbol;
+        generics.Scope? scope;
+        if target is .record(index) {
+            _ r = self.records.ref_at(index);
+            symbol = r.symbol;
+            scope = r.scope;
+        } else if target is .enumeration(index) {
+            _ e = self.enums.get(index);
+            symbol = e.symbol;
+            scope = e.scope;
+        } else {
+            for arg in p.ctx.arguments(t) {
+                if arg is .type_ref(child) && !self.public_type(p, root, exports, child) { return false; }
+            }
+            return true;
+        }
+        if scope is .some(active) && active.binding is .some(binding) {
+            _ source = self.templates.get(active.index);
+            for Int i in 0..source.parameters.length {
+                if binding.argument(p.ctx$.ref(), i) is .type_ref(child)
+                    && !self.public_type(p, root, exports, child) { return false; }
+            }
+            if (exports[symbol.index]) { return true; }
+            return self.graph.package_root(source.owner) != root || exports[source.symbol.index];
+        }
+        return self.graph.package_root(self.symbols.table.owner(symbol)) != root
+            || exports[symbol.index];
+    }
+
+    Bool hidden_type(Self&! self, Int owner, ast.AstId name) {
+        self.current = owner;
+        return self.reject(name, "public_api_unexported_type", "public API refers to a type without an exported path");
+    }
+
+    /// 同包公开别名赋予原声明一条导出路径。依赖包的转发不改变声明包内的可见性。
+    ir.Symbol export_target(self, convert.Pipeline& p, ir.Symbol entry) {
+        _ target = self.symbols.target(entry);
+        if target is .record(i) { return self.records.ref_at(i).symbol; }
+        if target is .enumeration(i) { return self.enums.get(i).symbol; }
+        if target is .record_template(i, _) { return self.templates.get(i).symbol; }
+        if target is .generic(i) { return self.templates.get(i).symbol; }
+        if target is .function(i) { return func.symbol(p.ctx$.ref(), self.functions.get(i).signature)$.some(); }
+        if target is .global(i) { return self.constants.globals.get(i).symbol; }
+        return entry;
+    }
+
+    Bool check_exports(Self&! self, convert.Pipeline& p) {
+        list.ArrayList<Int?> roots! = list.ArrayList<Int?>(self.graph.count());
+        Bool packaged! = false;
+        for Int i in 0..self.graph.count() {
+            _ root = self.graph.package_root(i);
+            roots.add(root);
+            if (root != null) { packaged = true; }
+        }
+        if (!packaged) { return true; }
+        list.ArrayList<ir.Symbol> entries! = list.ArrayList<ir.Symbol>();
+        self.symbols.table.exports(p.ctx$.ref(), roots.slice(), entries$.mut_ref());
+        if (entries.empty()) { return true; }
+        list.ArrayList<Bool> published! = list.ArrayList<Bool>(self.symbols.table.count());
+        for Int i in 0..self.symbols.table.count() { published.add(false); }
+        for entry in entries.slice() {
+            _ original = self.export_target(p, entry);
+            if (roots.get(self.symbols.table.owner(entry)) == roots.get(self.symbols.table.owner(original))) {
+                published.set(original.index, true);
+            }
+        }
+        _ exports = published.slice();
+        for Int i in 0..self.records.len() {
+            _ record = self.records.ref_at(i);
+            guard roots.get(record.owner) is .some(root) && exports[record.symbol.index]
+                else { continue; }
+            for field in record.fields.slice() {
+                if (field.exported && !self.public_type(p, root, exports, field.t)) {
+                    return self.hidden_type(record.owner, field.name);
+                }
+            }
+        }
+        for e in self.enums.slice() {
+            guard e.has_payload && exports[e.symbol.index] && roots.get(e.owner) is .some(root)
+                && e.t is .some(t) else { continue; }
+            for Int i in 0..e.count {
+                _ payload = aggregate.element(p.ctx$.ref(), t, i)$.some();
+                if (!self.public_type(p, root, exports, payload)) {
+                    return self.hidden_type(e.owner, self.variants.get(e.start + i).syntax.name);
+                }
+            }
+        }
+        for f in self.functions.slice() {
+            guard roots.get(f.owner) is .some(root) && func.symbol(p.ctx$.ref(), f.signature) is .some(symbol)
+                else { continue; }
+            if f.record is .some(i) {
+                if (!self.symbols.table.is_public(symbol)
+                    || !exports[self.records.ref_at(i).symbol.index]) { continue; }
+            } else if (!exports[symbol.index]) { continue; }
+            _ sig = p.ctx.signature(f.call);
+            for Int i in 0..sig.inputs {
+                if (!self.public_type(p, root, exports, p.ctx.input(sig, i))) {
+                    return self.hidden_type(f.owner, f.name);
+                }
+            }
+            if (!self.public_type(p, root, exports, p.ctx.output(sig, 0))) { return self.hidden_type(f.owner, f.name); }
+        }
+        for g in self.constants.globals.slice() {
+            if roots.get(g.owner) is .some(root) && g.expected is .some(t)
+                && exports[g.symbol.index] && !self.public_type(p, root, exports, t) {
+                return self.hidden_type(g.owner, g.origin);
+            }
+        }
+        return true;
+    }
+
     Bool compile_module(
         Self&! self, convert.Pipeline&! p, Output output, std.StringBuilder&! text, UInt8[]&? selected
     ) {
         if (!self.collect(p) || !self.check_nominal_parameters(p)
-            || !self.validate_traits(p)) { return false; }
+            || !self.validate_traits(p) || !self.check_exports(p)) { return false; }
         for Int i in 0..self.records.len() {
             if (self.records.ref_at(i).scope != null || !self.records.ref_at(i).equatable) { continue; }
             self.current = self.records.ref_at(i).owner;
