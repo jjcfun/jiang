@@ -172,6 +172,12 @@ Transfer slot_transfer(
     ir.Context& ctx, ir.Body& body, ir.Operation op, ir.Block start, loans.Ops ops, ir.Type formal,
     projections.Fields& fields, Int? field, Boundary[]& boundaries, list.ArrayList<Exit>&! exits
 ) {
+    if field != null && ctx.prototype(body.name(op)) == ops.slots.local
+        && body.first_use(body.result(op)) is .some(i) && body.use_at(i).next == null {
+        _ borrow = body.use_at(i).user;
+        if ctx.prototype(body.name(borrow)) == ops.effects.borrow && body.parent_block(borrow) == start
+            && erased_owner(ctx, body, body.result(borrow), ops, false) { return .complete; }
+    }
     list.ArrayList<Availability> states! = list.ArrayList<Availability>(body.block_count());
     for Int i in 0..body.block_count() { states.add(Availability()); }
     for Int i in 0..boundaries.length {
@@ -278,21 +284,41 @@ Transfer projected(
     return if exits.len() == initial { .address_only } else { .conditional };
 }
 
-/// 堆句柄在同一块内唯一地交给擦除对象。清理由方法表末尾的具体析构入口接管。
-Bool erased_allocation(ir.Context& ctx, ir.Body& body, ir.Value handle, loans.Ops ops) {
-    guard body.definition(handle) is .result(alloc, _) && ctx.prototype(body.name(alloc)) == ops.allocate
+/// 堆对象和栈上的 FnOnce 唯一交给擦除对象后，调用或丢弃都由其方法表接管。
+Bool erased_owner(ir.Context& ctx, ir.Body& body, ir.Value handle, loans.Ops ops, Bool heap) {
+    guard body.definition(handle) is .result(alloc, _) && (!heap || ctx.prototype(body.name(alloc)) == ops.allocate)
         && body.first_use(handle) is .some(i) && body.use_at(i).next == null else { return false; }
     _ erase = body.use_at(i).user;
     _ block = body.parent_block(alloc);
     if (ctx.prototype(body.name(erase)) != ops.retype || body.parent_block(erase) != block) { return false; }
     _ value = body.result(erase);
-    guard mem.boxed(ctx, body.type_of(value)) is .some(inner) && mem.is_opaque(ctx, inner)
-        && body.first_use(value) is .some(j) && body.use_at(j).next == null else { return false; }
+    guard body.first_use(value) is .some(j) && body.use_at(j).next == null else { return false; }
     _ pack = body.use_at(j).user;
     guard ctx.prototype(body.name(pack)) == ops.pack && body.parent_block(pack) == block
-        && body.use_at(j).position == 0 && body.input_count(pack) == 2
+        && body.use_at(j).position == 0 && body.input_count(pack) == 2 else { return false; }
+    _ t = body.type_of(body.result(pack));
+    if (!heap) { return sema.consumes_environment(ctx, t); }
+    guard mem.boxed(ctx, body.type_of(value)) is .some(inner) && mem.is_opaque(ctx, inner)
         && ctx.arguments(inner)[0] is .symbol_ref(trait_symbol) else { return false; }
-    return aggregate.identity(ctx, body.type_of(body.result(pack))) == trait_symbol;
+    return aggregate.identity(ctx, t) == trait_symbol || sema.captures.owner(ctx, t) != null;
+}
+
+/// 按值环境在入口逐字段拆开。每个字段必须恰好提取一次，结果另行验证转移。
+Bool unpacked(ir.Context& ctx, ir.Body& body, ir.Value v, Int count, loans.Ops ops) {
+    list.ArrayList<Bool> seen! = list.ArrayList<Bool>(count);
+    for Int i in 0..count { seen.add(false); }
+    Int used! = 0;
+    Int? cursor! = body.first_use(v);
+    while cursor is .some(i) {
+        _ edge = body.use_at(i);
+        _ op = edge.user;
+        guard ctx.prototype(body.name(op)) == ops.extract && body.parent_block(op) == body.block(0)
+            && aggregate.index_of(ctx, body.attrs(op)[0]) is .some(n) && !seen.get(n) else { return false; }
+        seen.set(n, true);
+        used += 1;
+        cursor = edge.next;
+    }
+    return used == count;
 }
 
 /// 存储位置可以跨分支，在每个出口分别证明移出。
@@ -307,16 +333,32 @@ Transfer value_transfer(
     _ address = if element is .some(inner) { inner } else { t };
     if (loans.writable(ctx, address) != null) { return .address_only; }
     if mem.Pointer.decode(ctx, address) is .some(ptr) && ptr.annotation == null { return .address_only; }
-    if mem.boxed(ctx, t) is .some(inner) && sema.element_parameter(ctx, inner) == formal
-        && erased_allocation(ctx, body, v, ops) { return .complete; }
+    if mem.boxed(ctx, t) is .some(inner)
+        && (sema.element_parameter(ctx, inner) == formal || aggregate.tuple_size(ctx, inner) != null)
+        && erased_owner(ctx, body, v, ops, true) { return .complete; }
     // 拥有切片的存活标志和释放已由模板登记，绑定只补充元素析构。
     if mem.Slice.owned(ctx, address) is .some(owner)
         && sema.element_parameter(ctx, owner.element) == formal { return .complete; }
+    if body.definition(v) is .argument(entry, _) && entry == body.block(0)
+        && aggregate.tuple_size(ctx, t) is .some(count) && unpacked(ctx, body, v, count, ops) { return .complete; }
     // 记录参数及其静态投影按逻辑路径统一检查，未投影的字段也有清理责任。
     if (fields.count() != 0) {
         if body.definition(v) is .result(op, _) && fields.contains(op.index) { return .complete; }
         if body.definition(v) is .argument(_, _) && body.first_use(v) is .some(i)
             && body.use_at(i).next == null && fields.root(body.use_at(i).user.index) != null { return .complete; }
+    }
+    // 借入的环境不拥有字段。各投影的读写在对应地址上独立检查。
+    if element is .some(product) && aggregate.tuple_size(ctx, product) != null
+        && body.definition(v) is .result(base, _) && ctx.prototype(body.name(base)) == ops.deref {
+        Int? cursor! = body.first_use(v);
+        while cursor is .some(i) {
+            _ edge = body.use_at(i);
+            if (edge.position != 0 || !preserves(ctx.prototype(body.name(edge.user)), ops.effects)) {
+                return .unsupported;
+            }
+            cursor = edge.next;
+        }
+        return .address_only;
     }
     if element is .some(item) && sema.element_parameter(ctx, item) == formal {
         guard body.definition(v) is .result(op, _) && body.parent_block(op) is .some(start)
@@ -338,7 +380,7 @@ Bool handed_off(
     _ t = body.type_of(v);
     // 记录临时值可在同一块内直接交付。只有写入存储时才需要可追踪的字段路径。
     _ whole = sema.element_parameter(ctx, t) == formal;
-    if (!whole && aggregate.identity(ctx, t) == null) { return false; }
+    if (!whole && aggregate.identity(ctx, t) == null && aggregate.tuple_size(ctx, t) == null) { return false; }
     guard body.first_use(v) is .some(i) && body.use_at(i).next == null else { return false; }
     _ user = body.use_at(i).user;
     _ target = ctx.prototype(body.name(user));
@@ -348,6 +390,10 @@ Bool handed_off(
     guard body.definition(v) is .result(op, _) && delivered(body, op, user, boundaries)
         else { return false; }
     _ kind = ctx.prototype(body.name(op));
+    if kind == ops.extract && body.definition(body.input(op, 0)) is .argument(entry, _)
+        && entry == body.block(0) && aggregate.tuple_size(ctx, body.type_of(body.input(op, 0))) != null {
+        return target == ops.slots.parameter;
+    }
     if (kind != ops.effects.take && kind != ops.call && kind != ops.pack) { return false; }
     if (target == ops.effects.store) {
         if (body.use_at(i).position != 1) { return false; }
@@ -355,7 +401,7 @@ Bool handed_off(
         guard body.definition(body.input(user, 0)) is .result(dest, _) else { return false; }
         return fields.contains(dest.index);
     }
-    if (whole && target == ops.allocate) {
+    if (target == ops.allocate && (whole || aggregate.tuple_size(ctx, t) != null)) {
         _ handle = body.type_of(body.result(user));
         if mem.Slice.owned(ctx, handle) is .some(owner) {
             return sema.element_parameter(ctx, owner.element) == formal;
@@ -366,7 +412,8 @@ Bool handed_off(
     if (target == ops.slots.local) { return whole || fields.root(user.index) != null; }
     if (target == ops.pack) {
         _ result = body.type_of(body.result(user));
-        return aggregate.identity(ctx, result) != null || sema.element_parameter(ctx, result) == formal;
+        return aggregate.identity(ctx, result) != null || aggregate.tuple_size(ctx, result) != null
+            || sema.element_parameter(ctx, result) == formal;
     }
     return target == ops.ret || target == ops.call;
 }

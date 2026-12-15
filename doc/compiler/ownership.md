@@ -124,6 +124,9 @@
 
 [泛型闭包](../../test/rebuild/run/specialization_closure_capture.jiang)和外围函数共享泛型实参，各自记录控制流、调用和清理责任。
 绑定时按具体签名重建环境接口及调用、析构入口。按值捕获必须重新检查栈闭包逃逸。
+[捕获环境](../../test/rebuild/run/specialization_closure_cleanup.jiang)与局部元组共享字段路径，按捕获顺序析构。
+普通栈闭包借用环境，创建者负责清理。堆闭包和栈上一次性闭包通过方法表接管环境。
+调用一次性闭包时，入口逐字段接收环境，按参数绑定的逆序清理。未调用时仍按环境顺序析构。
 实参改变捕获方式时，当前仍需重建相应函数体，避免把重借用误作对局部槽的借用。
 [一次性闭包](../../test/rebuild/run/specialization_closure_transfer.jiang)调用后由入口消费环境，未调用时由持有者析构。
 堆上的环境由拥有者释放分配。
