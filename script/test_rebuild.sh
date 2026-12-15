@@ -481,6 +481,7 @@ cases="$cases|function/run/lambda_fn_(mutable_reference_reborrow_capture|raw_poi
 cases="$cases|function/run/lambda_fn_(scalar_reference_capture|struct_capture|param_call_lifetime)"
 cases="$cases|constant/run/(global_const_closure|global_const_closure_drop|local_const_generic_closure)"
 cases="$cases|function/run/fnonce_capture_move"
+cases="$cases|constant/run/global_const_closure_generic|function/run/closure_generic_instances"
 cases="$cases|constant/fail/global_const_closure_(escape|external)"
 cases="$cases|function/run/lambda_fn_owned_(aggregate_escape|capture|owner_capture|owner_capture_move_drop)"
 cases="$cases|function/run/lambda_fn_owned_(owner_ref_callable_borrow|ref)"
