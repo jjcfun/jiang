@@ -470,6 +470,17 @@ cases="$cases|function/run/lambda_fn_(mutable_reference_reborrow_capture|raw_poi
 cases="$cases|function/run/lambda_fn_(scalar_reference_capture|struct_capture|param_call_lifetime)"
 cases="$cases|constant/run/(global_const_closure|local_const_generic_closure)"
 cases="$cases|constant/fail/global_const_closure_(escape|external)"
+cases="$cases|function/run/(brace_closure|lambda_fn_owned_borrow_local|trailing_closure)"
+cases="$cases|function/fail/lambda_fn_(owned_)?inner_scope_capture_escape"
+cases="$cases|function/fail/lambda_(fn_owned_implicit_ref_capture_escape|implicit_copyable_capture_escape)"
+cases="$cases|function/fail/lambda_fn_return_(array|field_capture|holder_capture|optional|tuple)_escape"
+cases="$cases|generic/run/function_result_expected_inference|lifetime/check/callable_field_region_bindings"
+cases="$cases|lifetime/check/(type_context_matrix|returned_fn_named_lifetime_contract)"
+cases="$cases|lifetime/fail/returned_fn_named_lifetime_contract_mismatch"
+cases="$cases|lifetime/fail/callable_field_(capture_is_separate|duplicate_life_target|empty_life_target)"
+cases="$cases|lifetime/fail/callable_field_(incomplete_life_binding|life_shape_mismatch|lifetime_names_required)"
+cases="$cases|lifetime/fail/callable_field_(mixed_life_binding|positional_incomplete_life_binding)"
+cases="$cases|lifetime/fail/callable_field_(unknown_life_target|unnamed_lifetime_position)"
 cases="$cases|function/fail/lambda_capture_(initializer_removed|requires_name|type_removed)"
 cases="$cases|function/fail/member_function_value_requires_expected_fn"
 cases="$cases|function/run/(empty_array_call_context|large_enum_(array_copy|by_value)|side_effect_base_evaluated_once)"
@@ -1657,7 +1668,15 @@ for stage in sema core; do
 done
 "$JIANGC" --dump-sema -o "$work/forward.sema" test/rebuild/run/closure_forward.jiang
 for caller in forward apply; do
-    test "$(grep -Fc "func() #core.func.signature<@$caller::@callback." "$work/forward.sema")" -eq 2
+    test "$(grep -Fc "func() #core.func.signature<@$caller," "$work/forward.sema")" -eq 1
+done
+if grep -Fq '::@callback.' "$work/forward.sema"; then exit 1; fi
+for stage in sema core; do
+    "$JIANGC" --dump-"$stage" -o "$work/abi.$stage" test/rebuild/run/closure_abi.jiang
+    test "$(grep -Fc 'func() #core.func.signature<@recurse,' "$work/abi.$stage")" -eq 1
+    test "$(grep -Fc 'global() #core.mem.binding<@closure.table.' "$work/abi.$stage")" -eq 3
+    grep -Fq '!core.mem.opaque<@builtin.Fn,' "$work/abi.$stage"
+    grep -Fq '.call_indirect(' "$work/abi.$stage"
 done
 src_lambda=test/rebuild/run/lambda_eval.jiang
 for stage in sema core llvm comptime; do

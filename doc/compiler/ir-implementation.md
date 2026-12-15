@@ -363,15 +363,12 @@ done
   函数体中的 `jiang.sema.address` 取得函数地址，`call_indirect` 将函数值作为首个操作数。
   两者沿用 `core.func` 与 LLVM 的转换路径。编译期按签名找到同一份函数体，函数地址不能随常量离开求值区域。
   [独占实参](../../test/rebuild/fail/raw_fn_overlap.jiang)和直接调用共用冲突检查。
-- [同步非捕获闭包](../../test/rebuild/run/callable_owner.jiang)用独立的名义记录保存入口指针。
-  `Fn(raw)` 显式包装裸函数，保留调用效果和[借用契约](../../test/rebuild/run/callable_contract.jiang)。
-  `Fn` 调用读取入口，`FnOnce` 调用移动原值。堆上的一次性拥有者在调用后释放。
-  在 Jiang IR 中检查栈闭包的返回和跨帧写入，按值递归检查聚合字段。
-- [局部同步 Fn](../../test/rebuild/run/closure_environment.jiang) 由 `jiang.sema` 按显式列表和首次使用顺序分配捕获槽。
-  入口以环境元组为首个隐藏参数，调用时从闭包记录提取入口和环境。普通值隐式借用原位置，裸指针按值保存。
-  [直接调用中的闭包转发](../../test/rebuild/run/closure_forward.jiang)按被调声明与具体实参类型共享实例，
-  同布局的不同入口复用函数体。递归包裹产生无限多种环境时按实例深度诊断。间接传参、拥有型捕获、
-  捕获型 `FnOnce`、异步和 send 保证尚未接入。
+- [同步闭包](closures.md)由 `jiang.sema` 按显式列表和首次使用顺序分配捕获槽。普通值隐式借用原位置，
+  裸指针按值保存。[同步 Fn](../../test/rebuild/run/closure_abi.jiang) 用擦除借用与只读函数表统一调用。
+  `Fn(raw)` 将动态函数指针放入环境。适配入口恢复具体环境，原 lambda 保留有类型的隐藏形参。
+  [回调契约](../../test/rebuild/run/callable_contract.jiang)和非捕获 `FnOnce` 暂时保留单入口布局。
+  [一次性拥有者](../../test/rebuild/run/callable_owner.jiang)在调用后释放。堆环境析构、捕获型 `FnOnce`、
+  异步和 send 保证尚未接入。
 - [具名回调](../../test/rebuild/run/named_callback_apply.jiang)的 `@life(cb.r: cb.b, return: y)` 分别约束回调和外层函数。
   [返回函数值](../../test/rebuild/run/named_callback_returned.jiang)使用 `return.r` 选择回调结果。
   声明名解析为参数与借用位置，普通函数指针保留首参数的[内部区域](../../test/rebuild/run/named_callback_field.jiang)。
