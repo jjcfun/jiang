@@ -33,7 +33,9 @@
 所有权方言沿控制流传播到对应清理点。移出后跳过清理，同一出口可达两种状态时才使用存活标志。
 [循环重入](../../test/rebuild/run/specialization_exits.jiang)重新初始化本轮标志。[整值覆盖](../../test/rebuild/run/specialization_write.jiang)
 在右值求值后、写入前清理存活的旧值。未初始化或已移出的位置跳过析构，写入后重新持有。
-同一块内的多次操作按程序顺序处理。字段覆盖和部分移动仍可能要求从 AST 重建。
+同一块内的多次操作按程序顺序处理。[按值记录参数](../../test/rebuild/run/specialization_fields.jiang)
+按根位置和静态字段路径区分清理责任。重复投影共用状态，写回不能恢复[其他路径](../../test/rebuild/fail/specialization_fields.jiang)。
+记录整体转移、父级覆盖和带自定义析构的外层记录仍可能要求从 AST 重建。
 见[泛型与按需下降](ir-framework.md#泛型与按需下降)。
 
 ## 已接入的分析

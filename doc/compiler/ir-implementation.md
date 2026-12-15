@@ -698,7 +698,10 @@ Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.se
 实例沿用具体析构计划并重新验证控制流、初始化与借用。
 [整值覆盖](../../test/rebuild/run/specialization_write.jiang)按块入口的持有状态决定是否清理第一次写入前的旧值。
 一旦发生移动或写入，后续清理只取决于最近的操作。移出前清零标志，写回后恢复。
-不可移动值、未支持的投影和部分移动仍可能从 AST 重建。
+[记录参数](../../test/rebuild/run/specialization_fields.jiang)按实例键绑定签名和内层字段用到的记录符号。
+[字段路径](../../src/compiler/dialect/jiang/ownership/fields.jiang)归并同一根位置下的重复投影。
+清理分支重新取得字段地址，未被读取的字段也按声明逆序清理。
+不可移动值、整条父路径的覆盖、模板已有具体析构动作的记录仍可能从 AST 重建。
 仅用于布局的类型实参不引入上述值传递义务。
 
 0.7 重建入口已支持[独立泛型函数](../../src/compiler/rebuild/generics.jiang)的显式类型与常量实参、

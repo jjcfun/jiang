@@ -7,6 +7,7 @@ import parametric;
 import place;
 import func;
 import aggregate;
+public alias projections = import "./fields.jiang";
 public alias loans = import "./loans.jiang";
 public alias regions = import "./regions.jiang";
 public alias initialization = import "./initialization.jiang";
@@ -38,6 +39,7 @@ public struct Boundary: Copyable {
 public struct Exit: Copyable {
     public ir.Type formal;
     public Int slot;
+    public Int? field = null;
     public Int before;
     public ir.Location location;
     public Bool guarded;
@@ -81,18 +83,24 @@ struct Availability: Copyable {
     /// 使用链不保证程序顺序。同一位置多次访问时，按操作顺序区分首次覆盖、连续覆盖和移出后重填。
     Void summarize(
         Self&! self, ir.Context& ctx, ir.Body& body, ir.Block block, ir.Operation slot,
-        ir.OperationName store, ir.Type formal, list.ArrayList<Exit>&! exits
+        ir.OperationName store, ir.Type formal, projections.Fields& fields, Int? field,
+        list.ArrayList<Exit>&! exits
     ) {
         self.overwrite = null;
         Bool? current! = null;
         ir.Operation? cursor! = body.first(block);
         while cursor is .some(op) {
             cursor = body.next(op);
-            if (body.input_count(op) == 0 || body.input(op, 0) != body.result(slot)) { continue; }
+            if (body.input_count(op) == 0) { continue; }
+            _ input = body.input(op, 0);
+            if field is .some(n) {
+                guard body.definition(input) is .result(address, _) && fields.position(address.index) == n
+                    else { continue; }
+            } else if (input != body.result(slot)) { continue; }
             _ write = ctx.prototype(body.name(op)) == store;
             if (write && current == null) { self.overwrite = op; }
             if (write && current == true) {
-                exits.add(Exit(formal = formal, slot = slot.index, before = op.index,
+                exits.add(Exit(formal = formal, slot = slot.index, field = field, before = op.index,
                     location = body.location(op), guarded = false));
             }
             current = write;
@@ -101,10 +109,26 @@ struct Availability: Copyable {
     }
 }
 
+Bool accesses(
+    ir.Context& ctx, ir.Body& body, ir.Operation address, loans.Ops ops, list.ArrayList<Availability>&! states
+) {
+    Int? cursor! = body.first_use(body.result(address));
+    while cursor is .some(index) {
+        _ edge = body.use_at(index);
+        _ kind = ctx.prototype(body.name(edge.user));
+        _ block = body.parent_block(edge.user)$.some();
+        _ write = kind == ops.effects.store;
+        if (edge.position != 0 || (!write && kind != ops.effects.take)) { return false; }
+        states.mut_ref_at(block.index).access(edge.user, write);
+        cursor = edge.next;
+    }
+    return true;
+}
+
 /// 初始化分析已排除未初始化读取。每个块最多传播两次，只记录仍需清理的位置。
 Transfer slot_transfer(
     ir.Context& ctx, ir.Body& body, ir.Operation op, ir.Block start, loans.Ops ops, ir.Type formal,
-    Boundary[]& boundaries, list.ArrayList<Exit>&! exits
+    projections.Fields& fields, Int? field, Boundary[]& boundaries, list.ArrayList<Exit>&! exits
 ) {
     list.ArrayList<Availability> states! = list.ArrayList<Availability>(body.block_count());
     for Int i in 0..body.block_count() { states.add(Availability()); }
@@ -115,16 +139,14 @@ Transfer slot_transfer(
         states.mut_ref_at(point.block.index).boundary = i;
     }
     _ initial = exits.len();
-    Int? cursor! = body.first_use(body.result(op));
-    while cursor is .some(index) {
-        _ edge = body.use_at(index);
-        _ kind = ctx.prototype(body.name(edge.user));
-        _ block = body.parent_block(edge.user)$.some();
-        _ write = kind == ops.effects.store;
-        if (edge.position != 0 || (!write && kind != ops.effects.take)) { return .unsupported; }
-        states.mut_ref_at(block.index).access(edge.user, write);
-        cursor = edge.next;
-    }
+    if field is .some(n) {
+        Int? cursor! = fields.first(n);
+        while cursor is .some(i) {
+            _ address = body.operation(fields.operation(i));
+            if (!accesses(ctx, body, address, ops, states$.mut_ref())) { return .unsupported; }
+            cursor = fields.next(i);
+        }
+    } else if (!accesses(ctx, body, op, ops, states$.mut_ref())) { return .unsupported; }
     list.ArrayList<(ir.Block, Bool)> pending! = list.ArrayList<(ir.Block, Bool)>();
     pending.add((start, body.input_count(op) != 0));
     while (!pending.empty()) {
@@ -132,7 +154,7 @@ Transfer slot_transfer(
         _ block = item[0];
         Availability&! state = states.mut_ref_at(block.index);
         if (state.multiple && !state.live && !state.vacant) {
-            state.summarize(ctx, body, block, op, ops.effects.store, formal, exits);
+            state.summarize(ctx, body, block, op, ops.effects.store, formal, fields, field, exits);
         }
         if (!state.merge(item[1])) { continue; }
         _ live = if state.result is .some(value) { value } else { item[1] };
@@ -150,7 +172,7 @@ Transfer slot_transfer(
         _ state = states.get(i);
         if (!state.live && !state.vacant) { continue; }
         if state.live && state.overwrite is .some(write) {
-            exits.add(Exit(formal = formal, slot = op.index, before = write.index,
+            exits.add(Exit(formal = formal, slot = op.index, field = field, before = write.index,
                 location = body.location(write), guarded = state.vacant));
         }
         if (state.result == false || (state.result == null && !state.live)) { continue; }
@@ -160,7 +182,7 @@ Transfer slot_transfer(
             continue;
         }
         _ point = boundaries[index];
-        exits.add(Exit(formal = formal, slot = op.index, before = point.next(body).index,
+        exits.add(Exit(formal = formal, slot = op.index, field = field, before = point.next(body).index,
             location = point.location, guarded = state.result == null && state.vacant));
     }
     return if exits.len() == initial { .complete } else { .conditional };
@@ -177,14 +199,20 @@ Bool contains_formal(ir.Context& ctx, ir.Parameter[]& args, ir.Type formal) {
 /// 按值的临时结果必须在同一块内唯一交付。存储位置可以跨分支，在每个出口分别证明移出。
 Bool transferred(
     ir.Context& ctx, ir.Body& body, ir.Value v, ir.Type formal, loans.Ops ops, Transfer&! proof,
-    Boundary[]& boundaries, list.ArrayList<Exit>&! exits
+    projections.Fields& fields, Boundary[]& boundaries, list.ArrayList<Exit>&! exits
 ) {
     _ t = body.type_of(v);
+    // 记录参数及其静态投影按逻辑路径统一检查，未投影的字段也有清理责任。
+    if (fields.count() != 0) {
+        if body.definition(v) is .result(op, _) && fields.contains(op.index) { return true; }
+        if body.definition(v) is .argument(_, _) && body.first_use(v) is .some(i)
+            && body.use_at(i).next == null && fields.root(body.use_at(i).user.index) != null { return true; }
+    }
     if (place.element_type(ctx, ops.places, t) == formal) {
         guard body.definition(v) is .result(op, _) && body.parent_block(op) is .some(start) else { return false; }
         _ kind = ctx.prototype(body.name(op));
         if (!ops.slots.declares(kind)) { return false; }
-        _ status = slot_transfer(ctx, body, op, start, ops, formal, boundaries, exits);
+        _ status = slot_transfer(ctx, body, op, start, ops, formal, fields, null, boundaries, exits);
         if (status == .scoped || (status == .conditional && proof$.get() == .complete)) { proof$.set(status); }
         return status != .unsupported;
     }
@@ -203,16 +231,27 @@ Bool transferred(
     return target == ops.ret || target == ops.call || target == ops.slots.local;
 }
 
-/// 仅对已验证的模板证明整值转移。聚合内部和块参数合流仍需要生成清理路径。
+/// 仅对已验证的模板证明转移。未拆分的聚合与块参数合流仍需要具体检查。
 public Transfer transfer(
     ir.Context& ctx, ir.Body& body, ir.Type formal, loans.Ops ops,
-    Boundary[]& boundaries, list.ArrayList<Exit>&! exits
+    projections.Fields& fields, Boundary[]& boundaries, list.ArrayList<Exit>&! exits
 ) {
     Transfer proof! = .complete;
+    for Int i in 0..fields.count() {
+        _ index = fields.leaf(i);
+        _ field = fields.get(index);
+        if (field.t != formal) { continue; }
+        _ root = body.operation(field.root);
+        _ start = body.parent_block(root)$.some();
+        _ status = slot_transfer(ctx, body, root, start, ops, formal, fields, index, boundaries, exits);
+        if (status == .unsupported) { return .unsupported; }
+        if (status == .scoped || (status == .conditional && proof == .complete)) { proof = status; }
+    }
     for Int i in 0..body.block_count() {
         _ block = body.block(i);
         for Int j in 0..body.argument_count(block) {
-            if (!transferred(ctx, body, body.argument(block, j), formal, ops, proof$.mut_ref(), boundaries, exits)) {
+            if (!transferred(ctx, body, body.argument(block, j), formal, ops, proof$.mut_ref(),
+                fields, boundaries, exits)) {
                 return .unsupported;
             }
         }
@@ -220,7 +259,8 @@ public Transfer transfer(
     for Int i in 1..body.operation_count() {
         _ op = body.operation(i);
         for Int j in 0..ctx.signature(body.name(op)).outputs {
-            if (!transferred(ctx, body, body.result(op, j), formal, ops, proof$.mut_ref(), boundaries, exits)) {
+            if (!transferred(ctx, body, body.result(op, j), formal, ops, proof$.mut_ref(),
+                fields, boundaries, exits)) {
                 return .unsupported;
             }
         }

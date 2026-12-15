@@ -1461,8 +1461,10 @@ public struct Frontend: Movable {
             && !self.contract_names(p, named, template) { return null; }
         _ source = self.templates.get(template);
         if self.active is .some(active) && active.binding == null {
-            // 特化后必须重新驻留名义符号，单独替换字段类型会错误地保留模板实例身份。
-            self.templates.mut_ref_at(active.index).rebuild = true;
+            // 签名中的记录按实例键重新绑定。函数体内另行构造的类型仍需检查其布局。
+            if (enumeration || self.templates.get(active.index).checking) {
+                self.templates.mut_ref_at(active.index).rebuild = true;
+            } else { self.templates.mut_ref_at(active.index).nominal = true; }
         }
         guard self.explicit_binding(p, source, args, record, scope) is .some(raw) else { return null; }
         return self.bind_nominal(p, template, raw, self.location(id));
@@ -4795,9 +4797,33 @@ public struct Frontend: Movable {
         self.templates.mut_ref_at(index).checking = false;
         if (!ok) { return false; }
         self.templates.mut_ref_at(index).checked = self.checked.len();
-        self.checked.add(generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
-            locals.drops.boundaries$.move()));
+        generics.Checked checked! = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
+            locals.drops.boundaries$.move());
+        if self.templates.get(index).nominal && !self.templates.get(index).rebuild
+            && !self.record_parameters(p, f, checked$.mut_ref()) {
+            self.templates.mut_ref_at(index).rebuild = true;
+        }
+        self.checked.add(checked);
         return true;
+    }
+
+    /// 当前仅拆分按值传入、模板阶段尚无具体析构动作的普通记录。
+    Bool record_parameters(self, convert.Pipeline& p, Declaration f, generics.Checked&! checked) {
+        if (!p.resolution.matcher.record_signature(p.ctx$.ref(), f.call, checked.records$.mut_ref())) {
+            return false;
+        }
+        for step in checked.records.slice() {
+            if (self.needs_drop(p, step.formal)) { return false; }
+        }
+        _ body = checked.template.source$.ref();
+        _ entry = body.block(0);
+        for Int i in 0..body.argument_count(entry) {
+            _ arg = body.argument(entry, i);
+            _ t = body.type_of(arg);
+            if (!p.dependent(t, true)) { continue; }
+            if (!p.collect_fields(body, arg, checked.fields$.mut_ref())) { return false; }
+        }
+        return checked.fields.count() != 0;
     }
 
     /// 独立求值区域也可能持有形参类型的值。布局查询只要求类型合法，不产生该类型的存储。
@@ -4853,31 +4879,50 @@ public struct Frontend: Movable {
         return true;
     }
 
-    /// 在模板记录的作用域出口按声明逆序清理。新增控制流在实例上重新验证。
+    /// 在模板记录的作用域出口按声明逆序清理，记录内部按字段逆序清理。
     Bool clean_slots(
-        Self&! self, convert.Pipeline&! p, ir.Body&! body, ownership.Exit[]& exits
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, Int checked, ownership.Exit[]& exits
     ) {
         Int i! = body.operation_count();
         while i > 1 {
             i -= 1;
             _ op = body.operation(i);
             if (!p.owned_slot(body, op)) { continue; }
-            _ flag = cleanup.slot_flag(p, body, op, exits);
-            for item in exits {
-                if (item.slot != i) { continue; }
-                _ end = body.operation(item.before);
-                _ loc = item.location;
-                ir.Block block! = body.parent_block(end)$.some();
-                _ tail = body.split_before(end);
-                if (item.guarded) { block = cleanup.begin_exit(p, body, end, tail, flag$.some(), block); }
-                cleanup.Plan plan! = cleanup.Plan(definite = true);
-                _ t = p.element(body.type_of(body.result(op)))$.some();
-                if (!self.plan_drop(p, body, block, plan$.mut_ref(), 0, body.result(op), t, true, loc)) {
-                    return false;
-                }
-                plan.emit(p, body, block$.mut_ref(), 0, loc);
-                p.jump(body, block, tail, loc);
+            guard self.checked.ref_at(checked).fields.root(i) is .some(span) else {
+                if (!self.clean_slot(p, body, checked, exits, op, null)) { return false; }
+                continue;
             }
+            Int j! = span.end;
+            while j > span.first {
+                j -= 1;
+                _ field = self.checked.ref_at(checked).fields.leaf(j);
+                if (!self.clean_slot(p, body, checked, exits, op, field)) { return false; }
+            }
+        }
+        return true;
+    }
+
+    Bool clean_slot(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, Int checked, ownership.Exit[]& exits,
+        ir.Operation op, Int? field
+    ) {
+        _ flag = cleanup.slot_flag(p, body, op, exits, self.checked.ref_at(checked).fields$.ref(), field);
+        for item in exits {
+            if (item.slot != op.index || item.field != field) { continue; }
+            _ end = body.operation(item.before);
+            _ loc = item.location;
+            ir.Block block! = body.parent_block(end)$.some();
+            _ tail = body.split_before(end);
+            if (item.guarded) { block = cleanup.begin_exit(p, body, end, tail, flag$.some(), block); }
+            cleanup.Plan plan! = cleanup.Plan(definite = true);
+            _ slot = cleanup.address(p, body, block, body.result(op),
+                self.checked.ref_at(checked).fields$.ref(), field, loc);
+            _ t = p.element(body.type_of(slot))$.some();
+            if (!self.plan_drop(p, body, block, plan$.mut_ref(), 0, slot, t, true, loc)) {
+                return false;
+            }
+            plan.emit(p, body, block$.mut_ref(), 0, loc);
+            p.jump(body, block, tail, loc);
         }
         return true;
     }
@@ -5048,8 +5093,17 @@ public struct Frontend: Movable {
         _ action = self.specialize_ownership(p, source, binding, exits$.mut_ref());
         if (action == .rebuild) { return self.check_concrete(p, f, output); }
         _ prototype = self.functions.get(source.prototype$.some());
-        specialization.Plan plan! = specialization.Plan.function(
-            p.ctx$.mut_ref(), self.checked.ref_at(checked).template$.ref(), binding, f.signature);
+        list.ArrayList<ir.Replacement> items! = list.ArrayList<ir.Replacement>();
+        binding.replacements(p.ctx$.mut_ref(), items$.mut_ref());
+        for step in self.checked.ref_at(checked).records.slice() {
+            guard p.resolution.matcher.bound_layout(p.ctx$.mut_ref(), p.resolution.graph$.ref(), step,
+                items.slice()) is .some(t) && self.record_index(p, t) is .some(index)
+                && self.records.ref_at(index).destructor == null && self.movable(p, t)
+                else { return self.check_concrete(p, f, output); }
+            items.add(.type_ref(step.formal, t));
+        }
+        specialization.Plan plan! = specialization.Plan.bound(
+            self.checked.ref_at(checked).template$.ref(), items, f.signature);
         ir.Substitution mapping! = ir.Substitution(plan.arguments.inherited());
         // 具体类型会改变回调携带的借用位置，替换类型无法重写契约中的位置编号。
         if (p.substitute(prototype.call, mapping$.mut_ref()) != f.call) {
@@ -5067,7 +5121,7 @@ public struct Frontend: Movable {
             self.reject(f.name, "invalid_function", "cannot specialize generic body");
             return .failed;
         }
-        if (!exits.empty() && !self.clean_slots(p, body$.mut_ref(), exits.slice())) { return .failed; }
+        if (!exits.empty() && !self.clean_slots(p, body$.mut_ref(), checked, exits.slice())) { return .failed; }
         ownership.loans.Scope[0] empty = [];
         if (!self.validate(p, body$.mut_ref(), output, empty[..], f, checked)) { return .failed; }
         return .ready(body);
@@ -5421,8 +5475,10 @@ public struct Frontend: Movable {
         Bound result = if (owned || carried) && !mutable_binding { Bound.fixed(bound) } else { Bound.local(bound) };
         if p.element(body.type_of(bound)) is .some(element) {
             locals.own(locals.scope, bound, locals.bindings.len());
-            if self.checking_template() && parametric.parameter_symbol(p.ctx$.ref(), element) != null
-                && body.definition(bound) is .result(slot, _) && p.owned_slot(body, slot) {
+            if self.checking_template() && body.definition(bound) is .result(slot, _) && p.owned_slot(body, slot)
+                && (parametric.parameter_symbol(p.ctx$.ref(), element) != null
+                    || parameter && aggregate.identity(p.ctx$.ref(), element) != null
+                    && p.dependent(element) && !self.needs_drop(p, element)) {
                 locals.drops.register_slot(locals.bindings.len(), slot);
             } else if (p.owns_place(body, bound) && self.needs_drop(p, element)) {
                 if (!self.plan_drop(p, body, block, locals.drops$.mut_ref(), locals.bindings.len(), bound, element,

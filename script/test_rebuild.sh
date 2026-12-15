@@ -1655,6 +1655,23 @@ awk '
     END { exit !(!redundant && releases == 1 && replaced == 1 && late == 2 && carried == 1) }
 ' "$work/write.sema"
 
+# 同一路径的重复投影共享一个存活标志。直接参数和嵌套字段的实例都应消除形参。
+"$JIANGC" --dump-sema -o "$work/fields.sema" test/rebuild/run/specialization_fields.jiang
+awk '
+    /^jiang[.]sema[.]func/ {
+        update = /@update::@instance/
+        nested = /@nested::@instance/
+        if (update) instances++
+        if (nested) outer++
+    }
+    (update || nested) && /!core[.]param[.]type/ { unresolved++ }
+    /!core[.]arith[.]ui<1>.* = jiang[.]place[.]local/ {
+        if (update) flags[instances]++
+        if (nested) inner++
+    }
+    END { exit !(!unresolved && instances == 2 && flags[1] == 1 && flags[2] == 1 && outer == 1 && inner == 2) }
+' "$work/fields.sema"
+
 "$JIANGC" --function width --dump-sema -o "$work/width.sema" test/rebuild/run/generic_function_layout.jiang
 grep -Fq 'core.param.layout(' "$work/width.sema"
 test "$(grep -c 'jiang.sema.comptime_read(' "$work/width.sema")" -eq 2
