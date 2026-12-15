@@ -714,6 +714,33 @@ public struct Frontend: Movable {
         return abi.view(p.ctx$.mut_ref(), symbol);
     }
 
+    Bool contract_names(Self&! self, convert.Pipeline& p, ast.NamedTypeData named, Int? template = null) {
+        for Int i in 0..named.contract_names.length {
+            _ name = self.unit().child_at(named.contract_names, i);
+            if (!(self.unit().get(name).data is .name(_))) { continue; }
+            if template is .some(index) {
+                _ source = self.templates.get(index);
+                if (source.regions != null) {
+                    return self.reject(name, "generic_lifetime_name_region_conflict", "type already declares @region");
+                }
+                if (source.constant_at(p.ctx$.ref(), i) != null) {
+                    return self.reject(name, "generic_lifetime_name_requires_type_argument",
+                        "expected a type argument");
+                }
+            }
+            for Int j in 0..i {
+                _ other = self.unit().child_at(named.contract_names, j);
+                if self.unit().get(other).data is .name(_) && string.equal(self.spelling(name), self.spelling(other)) {
+                    if (template != null) {
+                        return self.reject(name, "duplicate_generic_lifetime_name", "duplicate generic lifetime name");
+                    }
+                    return self.reject(name, "duplicate_fn_contract_name", "duplicate function contract name");
+                }
+            }
+        }
+        return true;
+    }
+
     /// 返回类型前的效果属于回调本身。契约名只参与查重。
     ir.Type? function_type(
         Self&! self, convert.Pipeline&! p, ast.NamedTypeData named, Int? record, Binding[]&? scope, TypeUse use
@@ -722,17 +749,7 @@ public struct Frontend: Movable {
             self.reject(named.path, "generic_arg_arity_mismatch", "callable needs a result type");
             return null;
         }
-        for Int i in 0..named.contract_names.length {
-            _ name = self.unit().child_at(named.contract_names, i);
-            if (!(self.unit().get(name).data is .name(_))) { continue; }
-            for Int j in 0..i {
-                _ other = self.unit().child_at(named.contract_names, j);
-                if self.unit().get(other).data is .name(_) && string.equal(self.spelling(name), self.spelling(other)) {
-                    self.reject(name, "duplicate_fn_contract_name", "duplicate function contract name");
-                    return null;
-                }
-            }
-        }
+        if (!self.contract_names(p, named)) { return null; }
         list.ArrayList<ir.Type> types! = list.ArrayList<ir.Type>(named.args.length);
         Bool requires_unsafe! = false;
         for Int i in 0..named.args.length {
@@ -1349,8 +1366,7 @@ public struct Frontend: Movable {
         if sema.parameter_symbol(p.ctx$.ref(), element) is .some(symbol)
             && self.symbols.target(symbol) is .associated_item(_) { return p.pointer_type(element, writable); }
         // 不透明记录可作为外部句柄传递。读写仍须满足裸指针元素的复制条件。
-        if (!self.raw_element(p, element)
-            && (self.record_index(p, element) == null || !self.unborrowed_element(p, element))) { return null; }
+        if (self.record_index(p, element) == null && !self.raw_element(p, element)) { return null; }
         return p.pointer_type(element, writable);
     }
 
@@ -1424,6 +1440,8 @@ public struct Frontend: Movable {
         }
         _ enumeration = self.symbols.target(header.symbol) is .enumeration(_);
         if (!self.ensure_nominal(p, prototype, enumeration)) { return null; }
+        if self.unit().get(id).data is .named_type(named)
+            && !self.contract_names(p, named, template) { return null; }
         _ source = self.templates.get(template);
         if self.active is .some(active) && active.binding == null {
             // 特化后必须重新驻留名义符号，单独替换字段类型会错误地保留模板实例身份。
@@ -1469,7 +1487,8 @@ public struct Frontend: Movable {
         _ active = generics.Scope(index = template, binding = binding, depth = if symbolic { 0 } else { depth },
             expansions = if symbolic { depth } else { 0 });
         lifetimes.Resolver resolver! = self.resolver(p);
-        resolver.instantiate_regions(p.ctx$.ref(), source.symbol, symbol, binding);
+        _ layout = if enumeration { self.enums.get(prototype).t } else { self.records.ref_at(prototype).t };
+        resolver.instantiate_regions(p.ctx$.ref(), source.symbol, symbol, binding, layout);
         self.instances.set(key, index);
         if (enumeration) { self.instantiate_enum(p, prototype, symbol, active); }
         else {
@@ -1805,12 +1824,17 @@ public struct Frontend: Movable {
         guard self.unit().get(member.body).data is .field_decl(group) else { return self.unsupported(id); }
         _ exported = member.modifiers.visibility is .public_modifier(_);
         _ copyable = self.records.ref_at(index).copyable;
-        guard self.field_type(p, group.type_ref, copyable) is .some(t) else {
+        guard self.field_type(p, group.type_ref, copyable) is .some(declared) else {
             return self.type_error(p, group.type_ref);
         }
         if (member.attributes.length > 1) { return self.unsupported(id); }
         ast.AstId? attribute! = null;
         if (member.attributes.length == 1) { attribute = self.unit().child_at(member.attributes, 0); }
+        ir.Type t! = declared;
+        if attribute is .some(attr) && self.unit().get(attr).data is .life_attribute(_)
+            && p.pointer(declared) is .some(ptr) {
+            t = ownership.loans.storage_pointer(p.ctx$.mut_ref(), ptr);
+        }
         for Int i in 0..group.fields.length {
             _ field = self.unit().child_at(group.fields, i);
             guard self.unit().get(field).data is .field_declarator(f) else { return self.unsupported(field); }
@@ -5813,6 +5837,7 @@ public struct Frontend: Movable {
         if (sema.type_only(p.ctx$.ref(), ptr.element)) {
             return self.reject(id, "generic_constraint_not_satisfied", "pointer access requires a storable element");
         }
+        if (ownership.loans.logical_storage(p.ctx$.ref(), ptr) && self.copyable(p, ptr.element)) { return true; }
         if (!self.raw_element(p, ptr.element)) { return self.unsupported(id); }
         return true;
     }
@@ -7446,7 +7471,11 @@ public struct Frontend: Movable {
             _ t = p.loan(element, writable);
             return p.unary(body, block, p.borrow, address, t, loc);
         }
-        if (!self.raw_element(p, element)) { self.unsupported(base); return null; }
+        // 记录允许取裸地址，解引用仍独立检查元素是否可复制。
+        if (self.record_index(p, element) == null && !self.raw_element(p, element)) {
+            self.unsupported(base);
+            return null;
+        }
         if known is .some(t) && aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(array) {
             _ ptr = p.pointer_type(array.element, writable);
             return self.first_pointer(p, body, block, address, ptr, loc);
@@ -8462,8 +8491,9 @@ public struct Frontend: Movable {
             return null;
         }
         // 裸指针可以丢弃写权限。反向或跨元素类型的转换仍须在 unsafe 中显式请求。
-        if mode != .place && hint is .some(t) && p.pointer(t) is .some(target) && !target.writable
-            && p.pointer(body.type_of(v)) is .some(source) && source.writable && source.element == target.element {
+        if mode != .place && hint is .some(t) && t != body.type_of(v) && p.pointer(t) is .some(target)
+            && p.pointer(body.type_of(v)) is .some(source) && (!target.writable || source.writable)
+            && source.element == target.element {
             return p.unary(body, block$.get(), p.memory.view, v, t, self.location(id));
         }
         // 已有切片先按使用方式移动或临时重借用，最后才允许从可写切片收窄到同布局的只读视图。
