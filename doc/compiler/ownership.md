@@ -152,11 +152,14 @@
 [借用旧字段](../../test/rebuild/fail/specialization_destination_alias.jiang)会报 `mutable_borrow_conflict`，
 [借用独立对象](../../test/rebuild/run/specialization_destination_independent.jiang)仍然合法。
 
-同一基本块内的堆上聚合在第一个字段构造器调用前分配一次。
-若目标或其唯一需要固定地址的字段来自分支，能到达合流点的分支分别在构造前分配，合流后只交付拥有型指针。
-[提前返回](../../test/rebuild/run/specialization_pincall_region.jiang)不经过分配。
-[已有位置的替换](../../test/rebuild/run/specialization_pincall.jiang)支持局部静态字段，以及各分支紧接构造后交付、
-合流点不跨旧值清理的直接写入。多个字段独立合流、有析构的跨分支覆盖和枚举载荷仍需补齐。
+堆上聚合在第一个字段构造器前分配一次。多个字段分别来自分支时，只在所有路径都到达初始化点的
+无环区域内提前分配。若单个字段的求值可能[提前返回](../../test/rebuild/run/specialization_variant_place_exit.jiang)，
+各条到达合流点的路径分别初始化，退出路径跳过分配。
+
+[枚举和可选值](../../test/rebuild/run/specialization_variant_place.jiang)通过 `core.mem.init_variant`
+写入声明位宽的判别值并取得活动载荷地址。[编译期求值](../../test/rebuild/run/specialization_variant_place_const.jiang)
+和原生代码沿同一字段路径构造和清理。直线聚合覆盖先求实参，再清理旧值并在原位置构造。
+合流后仍需清理旧值的跨分支覆盖尚待处理。
 
 函数边界按操作签名检查实际传入和返回的类型。即使没有从旧位置读取，直接构造的固定地址值也不能按值交付。
 间接调用跳过函数指针，构造调用跳过接收地址。常量初始化区域的结果仍按初始化处理。

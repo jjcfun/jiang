@@ -217,6 +217,7 @@ public struct Pipeline: Movable {
         backend.replace(memory.index, target.memory.index);
         backend.replace(memory.field, target.memory.field);
         backend.replace(memory.payload_address, target.memory.payload_address);
+        backend.replace(memory.init_variant, target.memory.init_variant);
         backend.replace(memory.load_tag, target.memory.load_tag);
         backend.replace(memory.load, target.memory.load);
         // 运行期借用已由源方言验证。求值器仍须区分取走和普通读取，以便让旧地址失效。
@@ -777,11 +778,11 @@ public struct Pipeline: Movable {
     }
 
     /// 只有属于当前函数的存储和静态子位置能被移出。借用、全局和动态投影都不能越过根边界。
-    public Bool owns_place(self, ir.Body& body, ir.Value value, Bool allow_index = false) {
+    public Bool owns_place(self, ir.Body& body, ir.Value value, Bool allow_index = false, Bool allow_heap = false) {
         ir.Value slot! = value;
         while body.definition(slot) is .result(op, _) {
             _ kind = self.ctx.prototype(body.name(op));
-            if (kind == self.field || allow_index && kind == self.index) {
+            if (kind == self.field || allow_index && kind == self.index || allow_heap && kind == self.heap.pointee) {
                 slot = body.input(op, 0);
                 continue;
             }
@@ -845,7 +846,12 @@ public struct Pipeline: Movable {
 
     public ir.Value? replacement_target(self, ir.Body& body, ir.Operation ctor) {
         guard self.constructed(body, ctor) is .some(v) else { return null; }
-        _ edge = body.use_at(body.first_use(v)$.some());
+        _ edge! = body.use_at(body.first_use(v)$.some());
+        while self.packed(body, edge.user) || (self.injected(body, edge.user) && edge.position == 1) {
+            guard body.first_use(body.result(edge.user)) is .some(index) && body.use_at(index).next == null
+                else { return null; }
+            edge = body.use_at(index);
+        }
         if (body.name(edge.user) == self.branches.br && body.input_count(edge.user) == 1) {
             _ join = body.successor(edge.user, 0);
             guard body.first(join) is .some(store) && self.ctx.prototype(body.name(store)) == self.slots.store
@@ -854,12 +860,53 @@ public struct Pipeline: Movable {
         }
         if (edge.position != 1 || self.ctx.prototype(body.name(edge.user)) != self.slots.store) { return null; }
         _ target = body.input(edge.user, 0);
-        if (self.single_assignment(body, target) || !self.owns_place(body, target, true)) { return null; }
+        if (self.single_assignment(body, target) || !self.owns_place(body, target, true, true)) { return null; }
         return target;
+    }
+
+    /// 聚合与直接赋值共用同一覆盖顺序。保留实参求值点，只将构造调用移到旧值清理之后。
+    public Void reconstruct(
+        Self&! self, ir.Body&! body, ir.Operation ctor, ir.Operation dest, ir.Value target,
+        list.ArrayList<ir.Operation>&! removed
+    ) {
+        _ block = body.parent_block(dest)$.some();
+        list.ArrayList<ir.Value> args! = list.ArrayList<ir.Value>(body.input_count(ctor));
+        args.add(target);
+        for Int i in 1..body.input_count(ctor) { args.add(body.input(ctor, i)); }
+        ir.Attribute[1] attrs = [body.attrs(ctor)[0]];
+        _ tail = body.detach_before(dest);
+        body.append(self.ctx$.ref(), block, body.name(ctor), args.slice(), body.location(ctor), attrs[..]);
+        body.append_suffix(block, tail);
+        removed.add(ctor);
+    }
+
+    public Bool aggregate_store(self, ir.Body& body, ir.Operation op) {
+        guard self.ctx.prototype(body.name(op)) == self.slots.store
+            && body.definition(body.input(op, 1)) is .result(source, _) else { return false; }
+        return (self.packed(body, source) || self.injected(body, source))
+            && self.owns_place(body, body.input(op, 0), true, true);
     }
 
     public Bool local_init(self, ir.Body& body, ir.Operation op) {
         return self.ctx.prototype(body.name(op)) == self.slots.local;
+    }
+
+    public Bool injected(self, ir.Body& body, ir.Operation op) {
+        return self.ctx.prototype(body.name(op)) == self.constructors.inject;
+    }
+
+    /// 将已绑定的判别常量放到构造点，保留原始位宽和符号。构造器直接初始化返回的载荷位置。
+    public ir.Value init_variant(
+        Self&! self, ir.Body&! body, ir.Block block, ir.Operation source, ir.Value target, UInt64 bits
+    ) {
+        _ loc = body.location(source);
+        _ tag = body.type_of(body.input(source, 0));
+        ir.Type[2] inputs = [body.type_of(target), tag];
+        ir.Type[1] outputs = [self.destination(body.type_of(body.input(source, 1)))];
+        _ name = self.specialize(self.memory.init_variant, inputs[..], outputs[..]);
+        ir.Attribute[1] attrs = [body.attrs(source)[0]];
+        ir.Value[2] args = [target, self.constant(body, block, tag, bits, loc)];
+        return body.result(body.append(self.ctx$.ref(), block, name, args[..], loc, attrs[..]));
     }
 
     public Bool packed(self, ir.Body& body, ir.Operation op) {
@@ -881,19 +928,11 @@ public struct Pipeline: Movable {
             _ target = body.input(dest, 0);
             guard body.definition(target) is .result(decl, _) else { return true; }
             _ storage = self.ctx.prototype(body.name(decl));
-            if (storage == self.slots.uninit || (body.next(take) == dest && self.owns_place(body, target, true))) {
+            if (storage == self.slots.uninit || (body.next(take) == dest && self.owns_place(body, target, true, true))) {
                 if (!body.set_input(ctor, 0, target)) { return false; }
-            } else if (self.owns_place(body, target, true)) {
+            } else if (self.owns_place(body, target, true, true)) {
                 // 参数仍在原地求值，构造调用移到旧值清理完成后的写入点。
-                _ block = body.parent_block(dest)$.some();
-                list.ArrayList<ir.Value> args! = list.ArrayList<ir.Value>(body.input_count(ctor));
-                args.add(target);
-                for Int i in 1..body.input_count(ctor) { args.add(body.input(ctor, i)); }
-                ir.Attribute[1] attrs = [body.attrs(ctor)[0]];
-                _ tail = body.detach_before(dest);
-                body.append(self.ctx$.ref(), block, body.name(ctor), args.slice(), body.location(ctor), attrs[..]);
-                body.append_suffix(block, tail);
-                removed.add(ctor);
+                self.reconstruct(body, ctor, dest, target, removed);
             } else { return true; }
             removed.add(temp);
         } else if (body.next(take) != dest) { return true; }
@@ -919,7 +958,7 @@ public struct Pipeline: Movable {
     /// 既有对象只能在最后一次求值之后覆盖。每条入边须紧接构造，合流后不能跨过旧值清理。
     ir.Value? joined_target(self, ir.Body& body, ir.Operation store) {
         _ target = body.input(store, 0);
-        guard self.owns_place(body, target, true) && body.definition(body.input(store, 1)) is .argument(join, _)
+        guard self.owns_place(body, target, true, true) && body.definition(body.input(store, 1)) is .argument(join, _)
             && body.argument_count(join) == 1 && body.first(join) == store else { return null; }
         for Int i in 0..body.block_count() {
             guard body.last(body.block(i)) is .some(edge) else { continue; }

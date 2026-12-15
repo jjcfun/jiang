@@ -45,7 +45,7 @@ public struct Placement: Movable {
             _ edge = body.use_at(index);
             if (edge.next != null) { return true; }
             _ op = edge.user;
-            if (value == result && !p.packed(body, op) && body.name(op) != p.branches.br) {
+            if (value == result && !p.packed(body, op) && !p.injected(body, op) && body.name(op) != p.branches.br) {
                 return p.place_constructor(body, ctor, self.removed$.mut_ref());
             }
             if (self.marked.empty()) {
@@ -53,7 +53,8 @@ public struct Placement: Movable {
             }
             if (self.marked.get(value.index)) { return true; }
             self.marked.set(value.index, true);
-            if (p.local_init(body, op) || p.boxed_init(body, op) || p.delayed_target(body, op) != null) {
+            if (p.local_init(body, op) || p.boxed_init(body, op) || p.delayed_target(body, op) != null
+                || p.aggregate_store(body, op)) {
                 self.destinations.add(op);
                 break;
             }
@@ -61,6 +62,8 @@ public struct Placement: Movable {
                 value = body.result(op);
                 if aggregate.ArrayType.decode(p.ctx$.ref(), body.type_of(value)) is .some(a)
                     && a.sentinel != null { break; }
+            } else if (p.injected(body, op) && edge.position == 1 && p.integer_bits(body, body.input(op, 0)) != null) {
+                value = body.result(op);
             } else if (body.name(op) == p.branches.br && joins(p, body, body.successor(op, 0))) {
                 value = body.argument(body.successor(op, 0), 0);
             } else { break; }
@@ -75,76 +78,107 @@ public struct Placement: Movable {
         return body.erase(p.ctx$.mut_ref(), self.removed.slice(), self.arguments.slice());
     }
 
-    /// 堆分配必须支配所有字段构造，且不能在实参提前退出的路径上泄漏。
-    /// 先确认所有构造都在同一块，再按块内顺序找到第一个构造调用。
+    /// 收集需要目标地址的调用和写入点。没有构造器的分支在跳转前才交付已有值。
     Bool gather(
-        self, convert.Pipeline& p, ir.Body& body, ir.Value value, ir.Block block, list.ArrayList<ir.Operation>&! ctors
+        self, convert.Pipeline& p, ir.Body& body, ir.Value value, ir.Operation at, list.ArrayList<ir.Operation>&! sites
     ) {
-        if (!self.marked.get(value.index)) { return true; }
-        guard body.definition(value) is .result(source, _) && body.parent_block(source) == block else { return false; }
-        if p.constructor_of(body, value) is .some(ctor) { ctors.add(ctor); return true; }
+        if (!self.marked.get(value.index)) { sites.add(at); return true; }
+        if body.definition(value) is .argument(join, _) {
+            for Int i in 0..body.block_count() {
+                guard body.last(body.block(i)) is .some(edge) && body.name(edge) == p.branches.br
+                    && body.successor(edge, 0) == join else { continue; }
+                if (!self.gather(p, body, body.input(edge, 0), edge, sites)) { return false; }
+            }
+            return true;
+        }
+        guard body.definition(value) is .result(source, _) else { return false; }
+        if p.constructor_of(body, value) is .some(ctor) { sites.add(ctor); return true; }
+        if (p.injected(body, source)) { return self.gather(p, body, body.input(source, 1), source, sites); }
         if (!p.packed(body, source)) { return false; }
         for Int i in 0..body.input_count(source) {
-            if (!self.gather(p, body, body.input(source, i), block, ctors)) { return false; }
+            _ child = body.input(source, i);
+            if (self.marked.get(child.index) && !self.gather(p, body, child, source, sites)) { return false; }
         }
         return true;
     }
 
-    /// 同块内按执行顺序选择分配点。无构造的分支在交付已有值时才申请空间。
+    /// 同块直接定位最早的调用，跨块时只将初始化提前到必经的分支点。
     ir.Operation? allocation(
         self, convert.Pipeline& p, ir.Body& body, ir.Value value, ir.Operation end
     ) {
-        _ block = body.parent_block(end)$.some();
-        list.ArrayList<ir.Operation> ctors! = list.ArrayList<ir.Operation>();
-        if (!self.gather(p, body, value, block, ctors$.mut_ref())) { return null; }
-        if (ctors.empty()) { return end; }
+        _ finish = body.parent_block(end)$.some();
+        list.ArrayList<ir.Operation> sites! = list.ArrayList<ir.Operation>();
+        if (!self.gather(p, body, value, end, sites$.mut_ref())) { return null; }
+        ir.Block block! = finish;
+        for site in sites.slice() {
+            if (body.parent_block(site) == finish) { continue; }
+            guard body.single_exit_entry(finish, sites.slice()) is .some(entry) else { return null; }
+            block = entry;
+            break;
+        }
+        if (sites.len() == 1 && body.parent_block(sites.get(0)) == block) { return sites.get(0); }
         ir.Operation? cursor! = body.first(block);
         while cursor is .some(op) {
             cursor = body.next(op);
+            if (body.successor_count(op) > 0) { return op; }
             if (p.ctx.prototype(body.name(op)) != p.construct) { continue; }
-            for ctor in ctors.slice() { if (op == ctor) { return op; } }
+            for site in sites.slice() { if (op == site) { return op; } }
         }
         return null;
     }
 
     /// 沿唯一需要固定地址的字段找到合流参数。每条实际到达的分支各自分配，提前退出无需清理。
-    Bool branch_box(Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Operation dest) {
+    Bool branch_target(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Operation dest, ir.Value? slot = null
+    ) {
         _ block = body.parent_block(dest)$.some();
         _ loc = body.location(dest);
         _ t = body.type_of(body.result(dest));
-        list.ArrayList<Int> path! = list.ArrayList<Int>();
-        ir.Value value! = body.input(dest, 0);
+        list.ArrayList<(ir.Operation, Int)> path! = list.ArrayList<(ir.Operation, Int)>();
+        _ whole = if slot == null { body.input(dest, 0) } else { body.result(dest) };
+        ir.Value value! = whole;
         while body.definition(value) is .result(pack, _) {
-            if (!p.packed(body, pack) || body.parent_block(pack) != block) { return true; }
+            if ((!p.packed(body, pack) && !p.injected(body, pack)) || body.parent_block(pack) != block) { return slot == null; }
             Int? next! = null;
             for Int i in 0..body.input_count(pack) {
                 if (!self.marked.get(body.input(pack, i).index)) { continue; }
-                if (next != null) { return true; }
+                if (next != null) { return slot == null; }
                 next = i;
             }
-            guard next is .some(index) else { return true; }
-            path.add(index);
+            guard next is .some(index) else { return slot == null; }
+            path.add((pack, index));
             value = body.input(pack, index);
         }
-        guard body.definition(value) is .argument(join, _) && join == block else { return true; }
-        list.ArrayList<ir.Operation> anchors! = list.ArrayList<ir.Operation>();
+        guard body.definition(value) is .argument(join, _) && join == block else { return slot == null; }
+        list.ArrayList<(ir.Operation, ir.Operation)> anchors! = list.ArrayList<(ir.Operation, ir.Operation)>();
         for Int i in 0..body.block_count() {
             guard body.last(body.block(i)) is .some(edge) && body.name(edge) == p.branches.br
                 && body.successor(edge, 0) == join else { continue; }
-            guard self.allocation(p, body, body.input(edge, 0), edge) is .some(at) else { return true; }
-            anchors.add(at);
+            guard self.allocation(p, body, body.input(edge, 0), edge) is .some(at) else { return slot == null; }
+            anchors.add((at, edge));
         }
         // 只在入口声明句柄槽，堆分配和字段地址始终位于选择之后。
-        _ holder = self.local_slot(p, body, dest, t);
-        for at in anchors.slice() {
+        ir.Value? holder! = null;
+        if (slot == null) { holder = self.local_slot(p, body, dest, t); }
+        for pair in anchors.slice() {
+            _ at = pair[0];
+            _ edge = pair[1];
             _ arm = body.parent_block(at)$.some();
-            _ edge = body.last(arm)$.some();
             _ tail = body.detach_before(at);
-            ir.Value[2] args = [holder, p.reserve_owner(body, arm, t, loc)];
-            _ store = p.store(body.type_of(holder), t);
-            body.append(p.ctx$.ref(), arm, store, args[..], loc);
-            ir.Value address! = p.pointee(body, arm, holder, loc);
-            for index in path.slice() { address = p.field_address(body, arm, address, index, loc); }
+            ir.Value address!;
+            if holder is .some(owner_slot) {
+                ir.Value[2] args = [owner_slot, p.reserve_owner(body, arm, t, loc)];
+                _ store = p.store(body.type_of(owner_slot), t);
+                body.append(p.ctx$.ref(), arm, store, args[..], loc);
+                address = p.pointee(body, arm, owner_slot, loc);
+            } else { address = slot$.some(); }
+            for step in path.slice() {
+                _ pack = step[0];
+                if (p.injected(body, pack)) {
+                    _ bits = p.integer_bits(body, body.input(pack, 0))$.some();
+                    address = p.init_variant(body, arm, pack, address, bits);
+                } else { address = p.field_address(body, arm, address, step[1], loc); }
+            }
             body.append_suffix(arm, tail);
             if (!self.write(p, body, at, edge, address, body.input(edge, 0))) { return false; }
         }
@@ -152,12 +186,13 @@ public struct Placement: Movable {
         if (!path.empty()) {
             _ first = body.first(block)$.some();
             _ rest = body.detach_before(first);
-            _ target = p.pointee(body, block, holder, loc);
+            _ target = if holder is .some(h) { p.pointee(body, block, h, loc) } else { slot$.some() };
             body.append_suffix(block, rest);
-            if (!self.write(p, body, first, dest, target, body.input(dest, 0), value)) { return false; }
+            if (!self.write(p, body, first, dest, target, whole, value)) { return false; }
         }
+        guard holder is .some(h) else { return true; }
         _ suffix = body.detach_before(dest);
-        _ owner = p.take(body, block, holder, loc);
+        _ owner = p.take(body, block, h, loc);
         body.append_suffix(block, suffix);
         self.removed.add(dest);
         return body.replace_uses(body.result(dest), owner);
@@ -174,14 +209,32 @@ public struct Placement: Movable {
         return target;
     }
 
+    /// 覆盖时字段构造器要延迟到同一写入点，不能把分支局部的实参带出其支配范围。
+    Bool straight(self, convert.Pipeline& p, ir.Body& body, ir.Value value) {
+        if (!self.marked.get(value.index)) { return true; }
+        guard body.definition(value) is .result(op, _) else { return false; }
+        if (p.constructor_of(body, value) != null) { return true; }
+        if (!p.packed(body, op) && !p.injected(body, op)) { return false; }
+        for Int i in 0..body.input_count(op) {
+            if (!self.straight(p, body, body.input(op, i))) { return false; }
+        }
+        return true;
+    }
+
     Bool place(Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Operation dest) {
         if p.delayed_target(body, dest) is .some(slot) && body.definition(slot) is .result(decl, _) {
             self.removed.add(dest);
             return self.write(p, body, body.next(decl)$.some(), dest, slot, body.input(dest, 1));
         }
+        if (p.aggregate_store(body, dest)) {
+            _ rhs = body.input(dest, 1);
+            if (!self.straight(p, body, rhs)) { return true; }
+            self.removed.add(dest);
+            return self.write(p, body, dest, dest, body.input(dest, 0), rhs, replacing = true);
+        }
         _ value = body.input(dest, 0);
         if (p.boxed_init(body, dest)) {
-            guard self.allocation(p, body, value, dest) is .some(at) else { return self.branch_box(p, body, dest); }
+            guard self.allocation(p, body, value, dest) is .some(at) else { return self.branch_target(p, body, dest); }
             guard p.reserve_box(body, dest, at, self.removed$.mut_ref()) is .some(address) else { return false; }
             self.removed.add(dest);
             return self.write(p, body, at, dest, address, value);
@@ -197,7 +250,7 @@ public struct Placement: Movable {
 
     Bool write(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Operation anchor, ir.Operation at,
-        ir.Value target, ir.Value value, ir.Value? initialized = null
+        ir.Value target, ir.Value value, ir.Value? initialized = null, Bool replacing = false
     ) {
         if (!self.marked.get(value.index)) {
             _ block = body.parent_block(at)$.some();
@@ -218,20 +271,52 @@ public struct Placement: Movable {
             return true;
         }
         guard body.definition(value) is .result(source, _) else { return false; }
-        self.removed.add(source);
         if p.constructor_of(body, value) is .some(ctor) {
+            self.removed.add(source);
             guard body.definition(body.input(ctor, 0)) is .result(temp, _) else { return false; }
             self.removed.add(temp);
-            return body.set_input(ctor, 0, target);
+            if (!replacing) { return body.set_input(ctor, 0, target); }
+            p.reconstruct(body, ctor, anchor, target, self.removed$.mut_ref());
+            return true;
+        }
+        if (p.injected(body, source)) {
+            _ payload = body.input(source, 1);
+            _ tag = body.input(source, 0);
+            ir.Operation start! = anchor;
+            if (initialized == null && !replacing) {
+                guard self.allocation(p, body, payload, source) is .some(site)
+                    else { return self.branch_target(p, body, source, target); }
+                start = site;
+            }
+            self.removed.add(source);
+            if body.definition(tag) is .result(constant, _) && body.first_use(tag) is .some(index)
+                && body.use_at(index).next == null { self.removed.add(constant); }
+            if (payload == initialized) { return true; }
+            _ block = body.parent_block(start)$.some();
+            _ tail = body.detach_before(start);
+            ir.Value address!;
+            if (initialized == null) {
+                _ bits = p.integer_bits(body, tag)$.some();
+                address = p.init_variant(body, block, source, target, bits);
+            } else {
+                _ member = aggregate.index_of(p.ctx$.ref(), body.attrs(source)[0])$.some();
+                address = p.field_address(body, block, target, member, body.location(source));
+            }
+            body.append_suffix(block, tail);
+            return self.write(p, body, start, if replacing { anchor } else { source }, address, payload, initialized, replacing);
         }
         if (!p.packed(body, source)) { return false; }
+        self.removed.add(source);
         for Int i in 0..body.input_count(source) {
             if (body.input(source, i) == initialized) { continue; }
             _ entry = body.parent_block(anchor)$.some();
             _ tail = body.detach_before(anchor);
             _ field = p.field_address(body, entry, target, i, body.location(source));
             body.append_suffix(entry, tail);
-            if (!self.write(p, body, anchor, source, field, body.input(source, i), initialized)) { return false; }
+            _ delivery = if replacing { anchor } else { source };
+            if (!self.write(p, body, anchor, delivery, field, body.input(source, i), initialized, replacing)) {
+                return false;
+            }
         }
         return true;
     }
