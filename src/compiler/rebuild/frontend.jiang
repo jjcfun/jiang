@@ -1460,14 +1460,27 @@ public struct Frontend: Movable {
         if self.unit().get(id).data is .named_type(named)
             && !self.contract_names(p, named, template) { return null; }
         _ source = self.templates.get(template);
+        guard self.explicit_binding(p, source, args, record, scope) is .some(raw)
+            && self.bind_nominal(p, template, raw, self.location(id)) is .some(index) else { return null; }
         if self.active is .some(active) && active.binding == null {
-            // 签名中的记录按实例键重新绑定。函数体内另行构造的类型仍需检查其布局。
-            if (enumeration || self.templates.get(active.index).checking) {
+            _ header = self.templates.get(active.index);
+            if enumeration || header.checking && !self.signature_record(p, header, index) {
                 self.templates.mut_ref_at(active.index).rebuild = true;
             } else { self.templates.mut_ref_at(active.index).nominal = true; }
         }
-        guard self.explicit_binding(p, source, args, record, scope) is .some(raw) else { return null; }
-        return self.bind_nominal(p, template, raw, self.location(id));
+        return index;
+    }
+
+    /// 只复用已由签名保证重新绑定的记录。仅在函数体内出现的名义类型仍要验证其实参约束。
+    Bool signature_record(self, convert.Pipeline& p, generics.Template source, Int index) {
+        guard source.nominal && source.prototype is .some(i) else { return false; }
+        _ call = self.functions.get(i).call;
+        list.ArrayList<sema.inference.Rebinding> order! = list.ArrayList<sema.inference.Rebinding>();
+        if (!p.resolution.matcher.record_signature(p.ctx$.ref(), call, order$.mut_ref())) { return false; }
+        for step in order.slice() {
+            if (self.records.ref_at(index).t == step.formal) { return true; }
+        }
+        return false;
     }
 
     Int? bind_nominal(
@@ -4807,13 +4820,10 @@ public struct Frontend: Movable {
         return true;
     }
 
-    /// 当前仅拆分按值传入、模板阶段尚无具体析构动作的普通记录。
+    /// 参数和局部绑定共享名义类型替换表，带自定义析构的父记录仍需完整性检查。
     Bool record_parameters(self, convert.Pipeline& p, Declaration f, generics.Checked&! checked) {
         if (!p.resolution.matcher.record_signature(p.ctx$.ref(), f.call, checked.records$.mut_ref())) {
             return false;
-        }
-        for step in checked.records.slice() {
-            if (self.needs_drop(p, step.formal)) { return false; }
         }
         _ body = checked.template.source$.ref();
         _ entry = body.block(0);
@@ -4822,6 +4832,13 @@ public struct Frontend: Movable {
             _ t = body.type_of(arg);
             if (!p.dependent(t, true)) { continue; }
             if (!p.collect_fields(body, arg, checked.fields$.mut_ref())) { return false; }
+        }
+        for Int i in 1..body.operation_count() {
+            _ slot = body.operation(i);
+            if (!p.owned_slot(body, slot) || checked.fields.contains(i)) { continue; }
+            _ t = p.element(body.type_of(body.result(slot)))$.some();
+            if (!p.dependent(t, true)) { continue; }
+            if (!p.collect_local_fields(body, slot, t, checked.fields$.mut_ref())) { return false; }
         }
         return checked.fields.count() != 0;
     }
@@ -4964,6 +4981,11 @@ public struct Frontend: Movable {
             _ actual = mapping.apply(p.ctx$.mut_ref(), t);
             guard self.dispatch(p, method, actual, symbol, loc, mapping) is .some(impl) else { return false; }
             target = impl;
+        } else if method.record is .some(record) && self.records.ref_at(record).t is .some(owner)
+            && p.dependent(owner, true) {
+            _ actual = mapping.apply(p.ctx$.mut_ref(), owner);
+            guard self.bound_member(p, method, actual, loc, mapping) is .some(bound) else { return false; }
+            target = bound;
         } else {
             guard method.scope is .some(scope) && scope.binding is .some(callee) else {
                 if (method.deferred) { self.request_body(index); }
@@ -4975,6 +4997,31 @@ public struct Frontend: Movable {
         }
         if (!self.prepare_call(p, target, loc)) { return false; }
         return plan.resolve(signature, target.signature);
+    }
+
+    /// 名义记录的每个实例有独立的方法声明。按原声明定位重载，再绑定方法自身的实参。
+    Declaration? bound_member(
+        Self&! self, convert.Pipeline&! p, Declaration method, ir.Type actual,
+        ir.Location loc, ir.Substitution&! mapping
+    ) {
+        guard self.method_owner(p, actual) is .some(owner) else { return null; }
+        ir.Symbol? cursor! = p.ctx.lookup(owner, self.graph.spelling(method.owner, method.name));
+        while cursor is .some(symbol) {
+            cursor = self.symbols.table.next(symbol);
+            guard self.prototype(self.symbols.target(symbol)) is .some(i) else { continue; }
+            _ f = self.functions.get(i);
+            if (f.owner != method.owner || f.name != method.name) { continue; }
+            guard f.scope is .some(scope) else {
+                if (f.deferred) { self.request_body(i); }
+                return f;
+            }
+            guard method.scope is .some(original) && original.binding is .some(args) else { return null; }
+            _ call = args.substitute(p.ctx$.mut_ref(), mapping);
+            _ source = self.templates.get(scope.index);
+            guard call.rebind(p.ctx$.ref(), source.declaration()) is .some(binding) else { return null; }
+            return self.instance(p, loc, scope.index, binding);
+        }
+        return null;
     }
 
     constraints.Associated dispatch_types(self, convert.Pipeline& p, ir.Type actual, ir.Symbol? requirement) {
@@ -5098,8 +5145,15 @@ public struct Frontend: Movable {
         for step in self.checked.ref_at(checked).records.slice() {
             guard p.resolution.matcher.bound_layout(p.ctx$.mut_ref(), p.resolution.graph$.ref(), step,
                 items.slice()) is .some(t) && self.record_index(p, t) is .some(index)
-                && self.records.ref_at(index).destructor == null && self.movable(p, t)
+                && self.record_index(p, step.formal) is .some(original) && self.movable(p, t)
                 else { return self.check_concrete(p, f, output); }
+            // 保留模板中析构与字段清理的先后关系，只重绑定析构调用的目标。
+            _ before = self.records.ref_at(original).destructor;
+            _ after = self.records.ref_at(index).destructor;
+            if ((before == null) != (after == null)) { return self.check_concrete(p, f, output); }
+            if before is .some(a) && after is .some(b) {
+                items.add(.attribute(self.functions.get(a).signature, self.functions.get(b).signature));
+            }
             items.add(.type_ref(step.formal, t));
         }
         specialization.Plan plan! = specialization.Plan.bound(
@@ -5391,7 +5445,14 @@ public struct Frontend: Movable {
         for Int n in 0..count {
             _ i = if tuple { count - n - 1 } else { n };
             _ field = aggregate.element(p.ctx$.ref(), t, i)$.some();
-            if (!self.needs_drop(p, field)) { continue; }
+            if (!self.needs_drop(p, field)) {
+                if path == null && self.checking_template() && aggregate.identity(p.ctx$.ref(), t) != null
+                    && p.dependent(field) && (parametric.parameter_symbol(p.ctx$.ref(), field) != null
+                    || aggregate.identity(p.ctx$.ref(), field) != null) {
+                    plan.register_slot(depth, p.field_address(body, block, slot, i, loc));
+                }
+                continue;
+            }
             ir.Value child! = slot;
             Int? next! = null;
             if (sum) {
@@ -5477,9 +5538,9 @@ public struct Frontend: Movable {
             locals.own(locals.scope, bound, locals.bindings.len());
             if self.checking_template() && body.definition(bound) is .result(slot, _) && p.owned_slot(body, slot)
                 && (parametric.parameter_symbol(p.ctx$.ref(), element) != null
-                    || parameter && aggregate.identity(p.ctx$.ref(), element) != null
+                    || aggregate.identity(p.ctx$.ref(), element) != null
                     && p.dependent(element) && !self.needs_drop(p, element)) {
-                locals.drops.register_slot(locals.bindings.len(), slot);
+                locals.drops.register_slot(locals.bindings.len(), bound);
             } else if (p.owns_place(body, bound) && self.needs_drop(p, element)) {
                 if (!self.plan_drop(p, body, block, locals.drops$.mut_ref(), locals.bindings.len(), bound, element,
                     p.element(t) == null, self.location(name))) { return false; }
@@ -11291,14 +11352,19 @@ public struct Frontend: Movable {
             value = v;
         }
         Bool cleanup! = false;
+        _ source = block$.get();
+        _ first = locals.drops.boundaries.len();
         if (self.needs_drop(p, t)) {
             cleanup = locals.drops.emit(p, body, block, -1, loc, slot);
             if (!cleanup && !self.drop_now(p, body, block, slot, loc)) { return false; }
         }
         ir.Value[2] inputs = [slot, value];
         _ store = p.store(address, t);
-        body.append(p.ctx$.ref(), block$.get(), store, inputs[..], loc);
-        if (cleanup) { locals.drops.mark(p, body, block$.get(), slot, true, loc); }
+        _ write = body.append(p.ctx$.ref(), block$.get(), store, inputs[..], loc);
+        if (cleanup) {
+            locals.drops.bind_write(first, source, write);
+            locals.drops.mark(p, body, block$.get(), slot, true, loc);
+        }
         return true;
     }
 

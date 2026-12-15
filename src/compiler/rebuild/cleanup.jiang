@@ -28,9 +28,10 @@ Void update_flag(convert.Pipeline&! p, ir.Body&! body, ir.Value slot, ir.Value f
     Int? cursor! = body.first_use(slot);
     while cursor is .some(index) {
         _ edge = body.use_at(index);
+        cursor = edge.next;
+        guard p.slot_update(body, edge.user) is .some(write) else { continue; }
         _ block = body.parent_block(edge.user)$.some();
         // 覆盖时需先按旧标志判断是否析构。写入完成后，后继路径才能观察到新值。
-        _ write = p.slot_store(body, edge.user);
         _ anchor = if write { body.next(edge.user)$.some() } else { edge.user };
         _ after = body.split_before(anchor);
         _ at = body.location(edge.user);
@@ -39,7 +40,6 @@ Void update_flag(convert.Pipeline&! p, ir.Body&! body, ir.Value slot, ir.Value f
         _ store = p.store(body.type_of(flag), p.flag);
         body.append(p.ctx$.ref(), block, store, args[..], at);
         p.jump(body, block, after, at);
-        cursor = edge.next;
     }
 }
 
@@ -199,7 +199,8 @@ struct Entry: Copyable {
     Int depth;
     ir.Value owner;
     ir.Value? flag;
-    Step step;
+    // 待绑定的位置和具体动作共用声明顺序，实例化时在相同位置补入清理。
+    Step? step;
 
     /// 不同投影操作可能指向同一存储，按字段序号和根位置比较。
     Bool same(self, convert.Pipeline& p, ir.Body& body, ir.Value left, ir.Value right) {
@@ -222,6 +223,7 @@ struct Entry: Copyable {
         self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block,
         Path[]& projections, Step[]& elements, ir.Location loc
     ) {
+        _ step = self.step$.some();
         ir.Block source! = block$.get();
         ir.Block next;
         if self.flag is .some(flag) {
@@ -231,22 +233,20 @@ struct Entry: Copyable {
             _ paths = flow.Split.create(p, body, source, body.result(load), loc);
             source = paths.yes;
             next = paths.no;
-        } else if self.step.path is .some(i) && projections[i].conditional {
+        } else if step.path is .some(i) && projections[i].conditional {
             ir.Type[0] empty = [];
             next = body.add_block(body.parent_region(source), empty[..]);
         } else {
-            self.step.emit(p, body, block, self.owner, projections, elements, null, loc);
+            step.emit(p, body, block, self.owner, projections, elements, null, loc);
             return;
         }
-        self.step.emit(p, body, source$.mut_ref(), self.owner, projections, elements, next, loc);
+        step.emit(p, body, source$.mut_ref(), self.owner, projections, elements, next, loc);
         p.jump(body, source, next, loc);
         block$.set(next);
     }
 }
 
 public struct Plan: Movable {
-    // 形参类型的绑定还没有具体析构器，按绑定深度与已有清理项合并。
-    list.ArrayList<(Int, Int)> pending! = list.ArrayList<(Int, Int)>();
     public list.ArrayList<ownership.Boundary> boundaries! = list.ArrayList<ownership.Boundary>();
     Bool definite;
     list.ArrayList<Entry> entries!;
@@ -254,8 +254,8 @@ public struct Plan: Movable {
     list.ArrayList<Path> paths!;
     list.ArrayList<Step> elements! = list.ArrayList<Step>();
 
-    public Void register_slot(Self&! self, Int depth, ir.Operation slot) {
-        self.pending.add((depth, slot.index));
+    public Void register_slot(Self&! self, Int depth, ir.Value slot) {
+        self.entries.add(Entry(depth = depth, owner = slot, flag = null, step = null));
     }
 
     public Int element_count(self) { return self.elements.len(); }
@@ -300,7 +300,7 @@ public struct Plan: Movable {
         self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, ir.Value target, Bool live, ir.Location loc
     ) {
         for item in self.entries.slice() {
-            if (!item.covered(p, body, target)) { continue; }
+            if (item.step == null || !item.covered(p, body, target)) { continue; }
             _ bits = if live { UInt64(1) } else { UInt64(0) };
             _ flag = item.flag$.some();
             ir.Value[2] args = [flag, p.constant(body, block, p.flag, bits, loc)];
@@ -314,36 +314,37 @@ public struct Plan: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, Int depth, ir.Location loc,
         ir.Value? target = null
     ) {
-        if ((self.entries.empty() && self.pending.empty()) || p.terminated(body, block$.get())) { return false; }
+        if (self.entries.empty() || p.terminated(body, block$.get())) { return false; }
         Bool emitted! = false;
         Int i! = self.entries.len();
-        Int j! = if target == null { self.pending.len() } else { 0 };
-        while i > 0 || j > 0 {
-            if j > 0 && (i == 0 || self.pending.get(j - 1)[0] > self.entries.get(i - 1).depth) {
-                j -= 1;
-                _ slot = self.pending.get(j);
-                if (slot[0] < depth) { break; }
-                _ at = block$.get();
-                self.boundaries.add(ownership.Boundary(slot = slot[1], block = at,
-                    previous = body.last(at), location = loc));
-                continue;
-            }
+        while i > 0 {
             i -= 1;
             _ item = self.entries.get(i);
             if (item.depth < depth) { break; }
             if target is .some(slot) && !item.covered(p, body, slot) { continue; }
+            if (item.step == null) {
+                if (target != null && depth != -1) { continue; }
+                guard body.definition(item.owner) is .result(address, _) else { assert(false); return false; }
+                _ at = block$.get();
+                self.boundaries.add(ownership.Boundary(slot = address.index, block = at,
+                    previous = body.last(at), location = loc));
+                continue;
+            }
             item.emit(p, body, block, self.paths.slice(), self.elements.slice(), loc);
             emitted = true;
         }
         return emitted;
     }
 
+    /// 写回时已有的具体析构可能分裂多个块，保留各字段在该次写入之前的插入位置。
+    public Void bind_write(Self&! self, Int first, ir.Block source, ir.Operation store) {
+        _ write = ownership.Write(source = source, store = store);
+        for Int i in first..self.boundaries.len() { self.boundaries.mut_ref_at(i).write = write; }
+    }
+
     public Void leave(Self&! self, Int depth) {
         Int i! = self.entries.len();
         while i > 0 && self.entries.get(i - 1).depth >= depth { i -= 1; }
         self.entries.truncate(i);
-        Int j! = self.pending.len();
-        while j > 0 && self.pending.get(j - 1)[0] >= depth { j -= 1; }
-        self.pending.truncate(j);
     }
 }

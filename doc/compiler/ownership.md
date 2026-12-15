@@ -35,7 +35,8 @@
 在右值求值后、写入前清理存活的旧值。未初始化或已移出的位置跳过析构，写入后重新持有。
 同一块内的多次操作按程序顺序处理。[按值记录参数](../../test/rebuild/run/specialization_fields.jiang)
 按根位置和静态字段路径区分清理责任。重复投影共用状态，写回不能恢复[其他路径](../../test/rebuild/fail/specialization_fields.jiang)。
-记录整体转移、父级覆盖和带自定义析构的外层记录仍可能要求从 AST 重建。
+[父级移动或覆盖](../../test/rebuild/run/specialization_cleanup_order.jiang)同时更新其下所有字段。
+外层自定义析构先于字段清理，禁止[单独移出字段](../../test/rebuild/fail/specialization_cleanup_order.jiang)。
 见[泛型与按需下降](ir-framework.md#泛型与按需下降)。
 
 ## 已接入的分析

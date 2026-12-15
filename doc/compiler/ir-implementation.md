@@ -675,7 +675,7 @@ Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.se
 在模板副本上按结果类型将查询改写为 `core.arith.constant` 或 `core.arith.fconstant`，保留操作位置和 SSA 使用链。
 [浮点实参](../../test/rebuild/run/specialization_float.jiang)与普通常量共用位模式编码，转发时不再舍入。
 [缺少查询结果](../../test/compiler/ir/framework/run/specialization.jiang)时不发布副本。
-[混合实例用例](../../test/rebuild/run/specialization_mixed.jiang)覆盖嵌套调用、类型与常量参数和重复使用。
+[混合实例用例](../../test/rebuild/run/specialization_cleanup_order.jiang)覆盖嵌套调用、类型与常量参数和重复使用。
 方言按实例实参判断值表示能否直接替换。标量和仅含数值的记录、元组、数组、可选值与枚举可复用模板。
 数组常量绑定后，嵌套的依赖数组类型替换为已经匹配的具体布局。下标检查留在模板中，
 [逻辑长度和哨兵](../../test/rebuild/run/const_shape_bounds.jiang)由实例决定。
@@ -693,7 +693,7 @@ Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.se
 绑定独占类型后，按值调用与返回通过 `reborrow_slot` 读取。显式移动和转交新局部变量仍消费原位置。
 具体操作消去标记，再按签名复核[借用冲突](../../test/rebuild/fail/specialization_exclusive.jiang)。
 [条件移动](../../test/rebuild/run/specialization_exits.jiang)按模板中的存储位置与词法作用域出口记录清理责任。
-退出时按绑定深度合并具体析构和待绑定的清理点。实例在对应操作前分裂块，保留 SSA 使用链。
+具体析构和待绑定的清理点按同一顺序登记，退出时逆序执行。实例在对应操作前分裂块，保留 SSA 使用链。
 确定存活时直接清理，分支合流后状态不唯一时才插入标志和条件分支。
 实例沿用具体析构计划并重新验证控制流、初始化与借用。
 [整值覆盖](../../test/rebuild/run/specialization_write.jiang)按块入口的持有状态决定是否清理第一次写入前的旧值。
@@ -701,7 +701,9 @@ Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.se
 [记录参数](../../test/rebuild/run/specialization_fields.jiang)按实例键绑定签名和内层字段用到的记录符号。
 [字段路径](../../src/compiler/dialect/jiang/ownership/fields.jiang)归并同一根位置下的重复投影。
 清理分支重新取得字段地址，未被读取的字段也按声明逆序清理。
-不可移动值、整条父路径的覆盖、模板已有具体析构动作的记录仍可能从 AST 重建。
+[混合字段](../../test/rebuild/run/specialization_cleanup_order.jiang)按父路径传播整值移动与覆盖。
+覆盖点关联右值求值结束的块和实际写入操作，保留中间的条件析构。实例替换外层析构签名。
+不可移动值或模板无法确定清理顺序时仍可能从 AST 重建。
 仅用于布局的类型实参不引入上述值传递义务。
 
 0.7 重建入口已支持[独立泛型函数](../../src/compiler/rebuild/generics.jiang)的显式类型与常量实参、

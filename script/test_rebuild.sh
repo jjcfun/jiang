@@ -1672,6 +1672,24 @@ awk '
     END { exit !(!unresolved && instances == 2 && flags[1] == 1 && flags[2] == 1 && outer == 1 && inner == 2) }
 ' "$work/fields.sema"
 
+"$JIANGC" --dump-sema -o "$work/mixed.sema" test/rebuild/run/specialization_cleanup_order.jiang
+awk '
+    /^jiang[.]sema[.]func/ {
+        replace = /@replace::@instance/
+        nested = /@nested::@instance/
+        transfer = /@transfer::@instance/
+        reset = /@reset::@instance/
+    }
+    reset && /jiang[.]ownership[.]drop.*@Final::@instance[.][0-9]+::@deinit/ { destructor++ }
+    /!core[.]arith[.]ui<1>.* = jiang[.]place[.]local/ {
+        if (replace) whole++
+        if (nested) inner++
+        if (transfer) local++
+        if (reset) outer++
+    }
+    END { exit !(whole == 3 && inner == 3 && local == 2 && outer == 1 && destructor == 1) }
+' "$work/mixed.sema"
+
 "$JIANGC" --function width --dump-sema -o "$work/width.sema" test/rebuild/run/generic_function_layout.jiang
 grep -Fq 'core.param.layout(' "$work/width.sema"
 test "$(grep -c 'jiang.sema.comptime_read(' "$work/width.sema")" -eq 2
