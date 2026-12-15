@@ -684,7 +684,12 @@ Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.se
 
 0.7 重建入口已支持[独立泛型函数](../../src/compiler/rebuild/generics.jiang)的显式类型与常量实参、
 从值实参和返回上下文推导、内建移动与复制约束。形参符号隶属于声明。
-`Instance.key` 驻留声明和有序实参，类型槽存类型，常量槽存类型和完整的常量值。
+[参数绑定](../../src/compiler/dialect/core/param/application.jiang)使用 `#core.param.declaration` 记录定义身份和形参。
+类型形参引用声明下的符号，值形参携带类型和符号。`#core.param.arguments` 按声明顺序记录类型和带类型的值。
+`#core.param.instance` 将两者与可选的语言属性组合成实例键。替换外层实参和改绑声明都会清除原来的实现选择。
+[自定义方言](../../test/compiler/ir/framework/run/param.jiang)直接复用槽位检查、实例键和替换。
+[Jiang](../../src/compiler/dialect/jiang/sema/generics.jiang) 检查方法接收者捕获、常量类型和 Trait 实现，
+并在依赖数组具体化时补充布局替换。
 跨模块别名、编译期调用和运行期调用共享实例身份。
 查询图中的 `jiang.sema.nominal_instance` 将结构体或枚举的实例符号关联到完整实例键。
 布局就绪后，原操作补充 `layout` 属性。筛选重载时从内向外替换实参，只查询已发布的布局。
@@ -860,8 +865,8 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 相关事实。不同实例可以共享已验证的只读泛型体，各自持有替换环境和局部改写结果。
 
 需要改写类型参数化的 `jiang.sema.func` 时，`Instance.materialize` 核对模板的声明和验证结果，
-在独立的 Body 上把根属性改为 `#jiang.sema.instance<声明, 类型实参>`，再次验证后交给转换目标。
-实例根不能再次当作模板。日常的 JIL 实例查询仍以只读视图执行，常量实参沿用宿主的实例键。
+在独立的 Body 上把根属性改为 `#core.param.instance`，再次验证后交给转换目标。
+实例根不能再次当作模板。查询签名只需绑定有序实参，无需克隆函数体。
 
 框架层的 `Body.clone_with` 接收同时生效的类型和属性替换。直接命中的目标不做二次替换，
 其他结构化参数递归重建。操作保留原型、验证规则和源码位置，签名与值使用同一组替换。

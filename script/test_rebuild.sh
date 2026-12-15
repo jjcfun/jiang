@@ -1441,6 +1441,9 @@ if grep -Fq 'jiang.sema.declaration(' "$work/aliases.ir"; then exit 1; fi
 if grep -Fq 'jiang.sema.alias_path(' "$work/aliases.ir"; then exit 1; fi
 calls="$work/calls.ir"
 "$JIANGC" --dump-resolution -o "$calls" test/rebuild/run/generic_function_context.jiang
+grep -Fq 'jiang.sema.inferred_call() #core.param.declaration<@id, @id::@T>' "$calls"
+grep -Fq '#core.param.instance<#core.param.declaration<@id, @id::@T>, #core.param.arguments<!core.arith.ui<8>>>' \
+    "$calls"
 grep -Eq 'inferred_call.*@id,.*expected<.*ui<8>>.*defaults<1, .*sindex.*arguments<.*ui<8>>' "$calls"
 grep -Eq 'inferred_call.*@count,.*typed<2, .*ui<8>>.*defaults<1, .*sindex.*arguments<.*ui<8>>' "$calls"
 "$JIANGC" --dump-resolution -o "$calls" test/rebuild/run/generic_function_named.jiang
@@ -1462,6 +1465,7 @@ grep -Eq 'selected_ref.*take_address<.*contract<.*life<.*signatures<.*@pick,.*co
 test "$(grep -c 'selected_ref.*take_address<.*signatures<.*@Meter::@value,' "$calls")" -eq 4
 nominal="$work/nominal.ir"
 "$JIANGC" --dump-resolution -o "$nominal" test/rebuild/run/where_shape_extension.jiang
+grep -Fq '#core.param.instance<#core.param.declaration<@Wrap, @Wrap::@S>, #core.param.arguments<' "$nominal"
 grep -Eq 'nominal_instance.*nominal<@Pair::@instance.*arguments<.*const_arg<.*bits\(42\)' "$nominal"
 grep -Eq 'nominal_instance.*nominal<@Wrap::@instance.*arguments<.*record<@Pair::@instance' "$nominal"
 "$JIANGC" --dump-resolution -o "$nominal" test/rebuild/run/generic_sum_nested.jiang
