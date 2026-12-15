@@ -674,7 +674,9 @@ public struct Frontend: Movable {
     ) {
         _ slice = mem.Slice(element = t, writable = owned || writable, sentinel = tail);
         if (!owned) { return self.slice_layout(p, slice); }
-        if (!self.movable(p, t) || !self.unborrowed_element(p, t)) { return null; }
+        // 元素形参的存储要求随拥有切片进入模板，绑定后与数组布局一起检查。
+        _ deferred = self.checking_template() && sema.element_parameter(p.ctx$.ref(), t) != null;
+        if (!self.movable(p, t) || !deferred && !self.unborrowed_element(p, t)) { return null; }
         return slice.owner(p.ctx$.mut_ref());
     }
 
@@ -4999,6 +5001,11 @@ public struct Frontend: Movable {
         for item in answers {
             guard item is .type_ref(_, t) else { continue; }
             if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(a) && !self.valid_storage(p, a) { return false; }
+            if mem.Slice.owned(p.ctx$.ref(), t) is .some(owner) {
+                _ element = owner.element;
+                if (element == p.functions.unit_type || p.pointer(element) != null || p.loan_access(element) != null
+                    || !self.movable(p, element) || ownership.loans.width(p.ctx$.ref(), element) != 0) { return false; }
+            }
             ownership.loans.inherit_relations(p.ctx$.ref(), t, self.contracts.relations$.mut_ref());
         }
         return true;
@@ -5505,6 +5512,19 @@ public struct Frontend: Movable {
     }
 
     /// 先登记字段再登记自身，退出时逆序执行。元组保持从左到右的析构顺序。
+    Bool plan_elements(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, cleanup.Plan&! plan, Int depth,
+        ir.Value slot, ir.Type element, Bool initialized, ir.Location loc, Int? path, ownership.projections.Range? range
+    ) {
+        if (!self.needs_drop(p, element)) { return true; }
+        _ first = plan.element_count();
+        _ item = plan.project(null, .item);
+        if (!self.plan_drop(p, body, block, plan, depth, slot, element, true, loc, item)) { return false; }
+        _ end = plan.element_count();
+        plan.add(p, body, block, depth, slot, .elements(first, end, range), initialized, loc, path);
+        return true;
+    }
+
     Bool plan_drop(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, cleanup.Plan&! plan, Int depth,
         ir.Value slot, ir.Type t, Bool initialized, ir.Location loc, Int? path = null,
@@ -5530,13 +5550,7 @@ public struct Frontend: Movable {
             if (owner != null) { plan.add(p, body, block, depth, slot, .release, initialized, loc, path); }
             _ element = if owner is .some(view) { view.element }
                 else if array is .some(shape) { shape.element } else { fixed$.some().element };
-            if (!self.needs_drop(p, element)) { return true; }
-            _ first = plan.element_count();
-            _ item = plan.project(null, .item);
-            if (!self.plan_drop(p, body, block, plan, depth, slot, element, true, loc, item)) { return false; }
-            _ end = plan.element_count();
-            plan.add(p, body, block, depth, slot, .elements(first, end, range), initialized, loc, path);
-            return true;
+            return self.plan_elements(p, body, block, plan, depth, slot, element, initialized, loc, path, range);
         }
         if mem.boxed(p.ctx$.ref(), t) is .some(inner) {
             // 逆序执行时先递归析构堆上的值，最后释放外层分配。
@@ -6371,6 +6385,8 @@ public struct Frontend: Movable {
     }
 
     Bool pointer_access(Self&! self, convert.Pipeline& p, ast.AstId id, mem.Pointer ptr, UInt8[]& message) {
+        if (self.checking_template() && specialization.deferred_element(p.ctx$.ref(), ptr)
+            && self.copyable(p, ptr.element)) { return true; }
         return self.check_element(p, self.location(id), ptr.element, message,
             ownership.loans.logical_storage(p.ctx$.ref(), ptr));
     }
@@ -8023,8 +8039,12 @@ public struct Frontend: Movable {
             _ t = p.loan(element, writable);
             return p.unary(body, block, p.borrow, address, t, loc);
         }
-        // 记录允许取裸地址，解引用仍独立检查元素是否可复制。
-        if (self.record_index(p, element) == null && !self.raw_element(p, element)) {
+        // 下标已经记录元素约束。对同一位置再次取址不需要重建整个函数。
+        _ indexed = if self.checking_template() && body.definition(address) is .result(op, _)
+            && p.ctx.prototype(body.name(op)) == p.memory.pointer_index {
+            specialization.access_element(p.ctx$.ref(), body, op, p.memory.pointer_index) == element
+        } else { false };
+        if (!indexed && self.record_index(p, element) == null && !self.raw_element(p, element)) {
             self.unsupported(base);
             return null;
         }
@@ -8378,11 +8398,9 @@ public struct Frontend: Movable {
             else { self.unsupported(id); }
             return null;
         }
-        _ deferred = self.checking_template() && specialization.deferred_element(p.ctx$.ref(), ptr)
-            && self.copyable(p, ptr.element);
-        if (!deferred && !self.pointer_access(p, id, ptr, "cannot access a Void pointer")) { return null; }
+        if (!self.pointer_access(p, id, ptr, "cannot access a Void pointer")) { return null; }
         if (get && call.args.length == 0) {
-            _ at = if deferred { self.location(id) } else { loc };
+            _ at = if self.checking_template() { self.location(id) } else { loc };
             return p.unary(body, block$.get(), p.memory.read, base, ptr.element, at);
         }
         guard set && self.implicit_arg(call, false) is .some(rhs) else {
@@ -12381,8 +12399,17 @@ public struct Frontend: Movable {
                 }
             } else {
                 _ base = body.input(op, 0);
-                _ ptr = p.pointer(body.type_of(base))$.some();
-                if (!self.destroy_at(p, body, block$.mut_ref(), base, ptr.element, loc)) { return false; }
+                if p.pointer(body.type_of(base)) is .some(ptr) {
+                    if (!self.destroy_at(p, body, block$.mut_ref(), base, ptr.element, loc)) { return false; }
+                } else {
+                    _ t = p.element(body.type_of(base))$.some();
+                    _ owner = mem.Slice.owned(p.ctx$.ref(), t)$.some();
+                    cleanup.Plan plan! = cleanup.Plan(definite = true);
+                    if (!self.plan_elements(p, body, block, plan$.mut_ref(), 0, base, owner.element, true, loc, null, null)) {
+                        return false;
+                    }
+                    plan.emit(p, body, block$.mut_ref(), 0, loc);
+                }
             }
             body.append_suffix(block, tail);
             removed.add(op);

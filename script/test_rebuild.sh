@@ -1833,6 +1833,15 @@ for op in read write; do
     test "$(grep -Fc "core.mem.$op(" "$work/raw-combined.core")" -eq 3
 done
 
+# 下标、区间及拥有切片的约束在绑定后核对。移动和显式释放不能引入额外析构。
+for item in index range owner drop; do
+    src="test/rebuild/run/specialization_projection_$item.jiang"
+    "$JIANGC" --dump-resolution -o "$work/projection-$item.calls" "$src"
+    test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/projection-$item.calls")" -eq 1
+done
+"$JIANGC" --dump-core -o "$work/projection-drop.core" test/rebuild/run/specialization_projection_drop.jiang
+if grep -Fq 'jiang.sema.destroy(' "$work/projection-drop.core"; then exit 1; fi
+
 # 直接比较保留原来的两个位置。标量实例没有额外的共享借用和跳转。
 "$JIANGC" --dump-sema -o "$work/simple-equal.ir" test/rebuild/run/equality_unbound.jiang
 sed -n '/^jiang[.]sema[.]func(.*@same::@instance/,/^}/p' "$work/simple-equal.ir" > "$work/simple-instance.ir"

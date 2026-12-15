@@ -126,7 +126,12 @@
 `core.mem.write` 保留在模板里。`jiang.sema` 按元素类型记录第一次读写，绑定后核对可复制性和借用位置。
 抽象位置在检查模板时不视为一次具体的借用写出。[未发射实例](../../test/rebuild/fail/specialization_raw_unused.jiang)
 和[独立求值区域](../../test/rebuild/fail/specialization_raw_region_bad.jiang)同样接受验证。
-普通裸指针无法证明元素内部的借用来源，目前仍拒绝读写含借用的元素。
+[下标](../../test/rebuild/run/specialization_projection_index.jiang)和[区间](../../test/rebuild/run/specialization_projection_range.jiang)
+共享元素约束，保留地址投影和视图。普通裸指针无法证明元素内部的借用来源，目前仍拒绝读写含借用的元素。
+
+[泛型拥有切片](../../test/rebuild/run/specialization_projection_drop.jiang)在绑定后检查元素的可移动性和借用位置。
+模板在存活分支内的释放操作前记录 `jiang.sema.destroy`，按具体元素类型展开为逆序析构或消去。
+移动后由新位置负责清理。显式 `$.dealloc()` 只释放存储。
 
 [逻辑存储](../../test/rebuild/run/raw_storage_project.jiang)用 `#jiang.ownership.storage` 标记指针字段。
 检查器按元素类型展开内部来源，地址本身不增加借用位置。取址读取当前槽版本，连续指针视图转换
