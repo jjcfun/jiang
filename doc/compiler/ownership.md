@@ -122,6 +122,10 @@
 实例的具体类型决定各个位置的宽度，嵌套投影逐层进入对应实参。没有借用的实参不占物理位置。
 同一形参的多次出现目前需要形成连续区间。
 
+[延迟物化](../../test/rebuild/run/specialization_delayed.jiang)时，借用检查区分显式借用与类型携带的借用位置。
+参数、取址和调用结果中的抽象位置按绑定后的类型复核。位置消失、延迟析构为空且无需其他复查时，
+运行期只为可达实例生成函数体。[未发射实例](../../test/rebuild/fail/specialization_delayed_unused.jiang)仍须通过布局和约束检查。
+
 普通裸指针的[泛型读写](../../test/rebuild/run/specialization_raw_combined.jiang)以 `core.mem.read` 和
 `core.mem.write` 保留在模板里。`jiang.sema` 按元素类型记录第一次读写，绑定后核对可复制性和借用位置。
 抽象位置在检查模板时不视为一次具体的借用写出。[未发射实例](../../test/rebuild/fail/specialization_raw_unused.jiang)

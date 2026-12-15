@@ -711,6 +711,16 @@ status=0
 "$work/shared" || status=$?
 test "$status" -eq 42
 
+# 抽象借用位置和析构义务在绑定后同时消失，两个语义实例可以共享一个运行期定义。
+delayed=test/rebuild/run/specialization_delayed.jiang
+"$JIANGC" --dump-core -o "$work/delayed.core" "$delayed"
+for name in keep dispose; do
+    test "$(grep -c "^core.func.func().*@$name::@instance" "$work/delayed.core")" -eq 2
+done
+"$JIANGC" --emit-llvm -o "$work/delayed.ll" "$delayed"
+test "$(grep -Ec '^define internal .* @\.jiang\.f[0-9]+[(]' "$work/delayed.ll")" -eq 3
+test "$(grep -Ec 'call .* @\.jiang\.f[0-9]+[(]' "$work/delayed.ll")" -eq 5
+
 # 类型实参只参与布局或完全未使用时，无需复制该类型的借用和清理逻辑。
 cat > "$work/usage.jiang" <<'EOF'
 Int unused<T>() { 1 }
