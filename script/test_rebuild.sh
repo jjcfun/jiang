@@ -1810,6 +1810,18 @@ test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/equal.ir")" -eq 1
 test "$(grep -c '^core.func.func(.*@same::@instance' "$work/equal.core")" -eq 4
 if grep -Fq 'jiang.sema.equal(' "$work/equal.core"; then exit 1; fi
 
+# 仅通过地址使用固定对象的函数和求值区域都只推导一次。每个区域仍按具体类型求值。
+src=test/rebuild/run/specialization_address.jiang
+"$JIANGC" --dump-resolution -o "$work/address.calls" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/address.calls")" -eq 3
+src=test/rebuild/run/specialization_address_region.jiang
+"$JIANGC" --dump-resolution -o "$work/address-region.calls" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/address-region.calls")" -eq 1
+"$JIANGC" --dump-comptime -o "$work/address-region.ir" "$src"
+for item in Pin Token; do
+  grep -q "core[.]mem[.]ptr<.*@${item},.*core[.]mem[.]pointer_null()" "$work/address-region.ir"
+done
+
 # 直接比较保留原来的两个位置。标量实例没有额外的共享借用和跳转。
 "$JIANGC" --dump-sema -o "$work/simple-equal.ir" test/rebuild/run/equality_unbound.jiang
 sed -n '/^jiang[.]sema[.]func(.*@same::@instance/,/^}/p' "$work/simple-equal.ir" > "$work/simple-instance.ir"

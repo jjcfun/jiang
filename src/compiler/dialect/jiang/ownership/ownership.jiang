@@ -19,10 +19,19 @@ alias string = import "../../../support/string.jiang";
 public ir.Dialect dialect(ir.Context&! ctx) { return ctx.dialect(0, "jiang.ownership"); }
 
 /// 参数绑定可能保持原证明、需要复核借用来源，或改变模板中的操作。
-public enum Specialization { preserve, recheck, check_transfer, check_cleanup, rebuild }
+public enum Specialization { preserve, recheck, check_address, check_transfer, check_cleanup, rebuild }
 
-/// 条件转移允许未使用的独占借用结束，拥有者留下的值仍需清理。
-public enum Transfer { unsupported, scoped, conditional, complete }
+/// 仅持有地址时可以绑定不可移动类型。即使整值在所有路径上都已交付，仍然发生了转移。
+public enum Transfer { address_only, complete, conditional, scoped, unsupported }
+
+/// 仅持有地址是合并的单位元。任何一条路径需要按值操作，整个模板都必须满足该要求。
+Transfer merge(Transfer a, Transfer b) {
+    if (a == .unsupported || b == .unsupported) { return .unsupported; }
+    if (a == .scoped || b == .scoped) { return .scoped; }
+    if (a == .conditional || b == .conditional) { return .conditional; }
+    if (a == .complete || b == .complete) { return .complete; }
+    return .address_only;
+}
 
 /// 赋值的右值在进入旧值清理路径前已完成求值。生成的清理分支在同一写入点汇合。
 public struct Write: Copyable {
@@ -56,10 +65,18 @@ public struct Exit: Copyable {
 
 public Specialization specialize(ir.Context& ctx, ir.Type t, Bool movable, Bool needs_drop) {
     // 需要清理或持有唯一权限时，先证明每条路径上的转移目标。
-    if (!movable) { return .rebuild; }
+    if (!movable) { return .check_address; }
     if (needs_drop) { return .check_cleanup; }
     if (loans.writable(ctx, t) == true) { return .check_transfer; }
     return if loans.width(ctx, t) == 0 { .preserve } else { .recheck };
+}
+
+/// 位置证明只依赖模板。同一模板可分别绑定固定地址对象、独占借用和需要清理的值。
+public Bool accepts(Specialization action, Transfer proof) {
+    if (proof == .unsupported) { return false; }
+    if (action == .check_address) { return proof == .address_only; }
+    if (action == .check_cleanup) { return proof != .scoped; }
+    return action == .check_transfer;
 }
 
 /// 块内第一次移动或写入之后，存活状态仅由最后一次操作决定。
@@ -233,53 +250,61 @@ Bool delivered(ir.Body& body, ir.Operation producer, ir.Operation user, Boundary
 }
 
 /// 已初始化的数组元素和借用目标在覆盖前都持有旧值。若有元素移出，改用具体路径检查部分初始化。
-Bool projected(
+Transfer projected(
     ir.Context& ctx, ir.Body& body, ir.Operation address, ir.Type formal, initialization.Accesses effects,
     list.ArrayList<Exit>&! exits
 ) {
+    _ initial = exits.len();
     Int? cursor! = body.first_use(body.result(address));
     while cursor is .some(i) {
         _ edge = body.use_at(i);
         cursor = edge.next;
-        if (edge.position != 0) { return false; }
+        if (edge.position != 0) { return .unsupported; }
         _ kind = ctx.prototype(body.name(edge.user));
         if (preserves(kind, effects)) { continue; }
-        if (kind != effects.store) { return false; }
+        if (kind != effects.store) { return .unsupported; }
         exits.add(Exit(formal = formal, slot = address.index, before = edge.user.index,
             location = body.location(edge.user), guarded = false));
     }
-    return true;
+    return if exits.len() == initial { .address_only } else { .conditional };
 }
 
 /// 存储位置可以跨分支，在每个出口分别证明移出。
-Bool transferred(
-    ir.Context& ctx, ir.Body& body, ir.Value v, ir.Type formal, loans.Ops ops, Transfer&! proof,
+Transfer value_transfer(
+    ir.Context& ctx, ir.Body& body, ir.Value v, ir.Type formal, loans.Ops ops,
     projections.Fields& fields, Boundary[]& boundaries, list.ArrayList<Exit>&! exits
 ) {
     _ t = body.type_of(v);
+    if (t != formal && !contains_formal(ctx, ctx.arguments(t), formal)) { return .address_only; }
+    // 保存借用或裸指针不转移所指对象。带有逻辑存储约束的指针不能按普通地址处理。
+    _ element = place.element_type(ctx, ops.places, t);
+    _ address = if element is .some(inner) { inner } else { t };
+    if (loans.writable(ctx, address) != null) { return .address_only; }
+    if mem.Pointer.decode(ctx, address) is .some(ptr) && ptr.annotation == null { return .address_only; }
     // 记录参数及其静态投影按逻辑路径统一检查，未投影的字段也有清理责任。
     if (fields.count() != 0) {
-        if body.definition(v) is .result(op, _) && fields.contains(op.index) { return true; }
+        if body.definition(v) is .result(op, _) && fields.contains(op.index) { return .complete; }
         if body.definition(v) is .argument(_, _) && body.first_use(v) is .some(i)
-            && body.use_at(i).next == null && fields.root(body.use_at(i).user.index) != null { return true; }
+            && body.use_at(i).next == null && fields.root(body.use_at(i).user.index) != null { return .complete; }
     }
-    // 只有根位置维护整值存活状态，下标及未登记的字段按实际使用决定能否复用。
-    if place.element_type(ctx, ops.places, t) is .some(element) && sema.element_parameter(ctx, element) == formal {
-        guard body.definition(v) is .result(op, _) && body.parent_block(op) is .some(start) else { return false; }
+    if element is .some(item) && sema.element_parameter(ctx, item) == formal {
+        guard body.definition(v) is .result(op, _) && body.parent_block(op) is .some(start)
+            else { return .unsupported; }
         _ kind = ctx.prototype(body.name(op));
         if (kind == ops.effects.index || kind == ops.effects.field || kind == ops.views.index || kind == ops.deref) {
             return projected(ctx, body, op, formal, ops.effects, exits);
         }
-        if (!ops.slots.declares(kind)) { return false; }
-        _ status = slot_transfer(ctx, body, op, start, ops, formal, fields, null, boundaries, exits);
-        if (status == .scoped || (status == .conditional && proof$.get() == .complete)) { proof$.set(status); }
-        return status != .unsupported;
+        if (!ops.slots.declares(kind)) { return .unsupported; }
+        return slot_transfer(ctx, body, op, start, ops, formal, fields, null, boundaries, exits);
     }
-    if (t != formal && !contains_formal(ctx, ctx.arguments(t), formal)) { return true; }
-    // 保存借用或裸指针不转移所指对象。解引用后的结果位置和显式析构各自接受检查。
-    _ address = if place.element_type(ctx, ops.places, t) is .some(inner) { inner } else { t };
-    if (loans.writable(ctx, address) != null) { return true; }
-    if mem.Pointer.decode(ctx, address) is .some(ptr) && ptr.annotation == null { return true; }
+    return if handed_off(ctx, body, v, formal, ops, fields, boundaries) { .complete } else { .unsupported };
+}
+
+Bool handed_off(
+    ir.Context& ctx, ir.Body& body, ir.Value v, ir.Type formal, loans.Ops ops,
+    projections.Fields& fields, Boundary[]& boundaries
+) {
+    _ t = body.type_of(v);
     // 记录临时值可在同一块内直接交付。只有写入存储时才需要可追踪的字段路径。
     _ whole = sema.element_parameter(ctx, t) == formal;
     if (!whole && aggregate.identity(ctx, t) == null) { return false; }
@@ -312,7 +337,7 @@ public Transfer transfer(
     ir.Context& ctx, ir.Body& body, ir.Type formal, loans.Ops ops,
     projections.Fields& fields, Boundary[]& boundaries, list.ArrayList<Exit>&! exits
 ) {
-    Transfer proof! = .complete;
+    Transfer proof! = .address_only;
     for Int i in 0..fields.count() {
         _ index = fields.leaf(i);
         _ field = fields.get(index);
@@ -320,25 +345,23 @@ public Transfer transfer(
         _ root = body.operation(field.root);
         _ start = body.parent_block(root)$.some();
         _ status = slot_transfer(ctx, body, root, start, ops, formal, fields, index, boundaries, exits);
-        if (status == .unsupported) { return .unsupported; }
-        if (status == .scoped || (status == .conditional && proof == .complete)) { proof = status; }
+        proof = merge(proof, status);
+        if (proof == .unsupported) { return proof; }
     }
     for Int i in 0..body.block_count() {
         _ block = body.block(i);
         for Int j in 0..body.argument_count(block) {
-            if (!transferred(ctx, body, body.argument(block, j), formal, ops, proof$.mut_ref(),
-                fields, boundaries, exits)) {
-                return .unsupported;
-            }
+            proof = merge(proof, value_transfer(ctx, body, body.argument(block, j), formal, ops,
+                fields, boundaries, exits));
+            if (proof == .unsupported) { return proof; }
         }
     }
     for Int i in 1..body.operation_count() {
         _ op = body.operation(i);
         for Int j in 0..ctx.signature(body.name(op)).outputs {
-            if (!transferred(ctx, body, body.result(op, j), formal, ops, proof$.mut_ref(),
-                fields, boundaries, exits)) {
-                return .unsupported;
-            }
+            proof = merge(proof, value_transfer(ctx, body, body.result(op, j), formal, ops,
+                fields, boundaries, exits));
+            if (proof == .unsupported) { return proof; }
         }
     }
     return proof;
