@@ -1276,6 +1276,15 @@ grep -Eq 'alias_bound.*#jiang.sema.next, #jiang.sema.selected, #jiang.sema.value
 test "$(grep -c 'module_selection.*selected_module' "$work/aliases.ir")" -eq 3
 if grep -Fq 'jiang.sema.declaration(' "$work/aliases.ir"; then exit 1; fi
 if grep -Fq 'jiang.sema.alias_path(' "$work/aliases.ir"; then exit 1; fi
+calls="$work/calls.ir"
+"$JIANGC" --dump-resolution -o "$calls" test/rebuild/run/generic_function_context.jiang
+grep -Eq 'inferred_call.*@id,.*expected<.*ui<8>>.*defaults<1, .*sindex.*arguments<.*ui<8>>' "$calls"
+grep -Eq 'inferred_call.*@count,.*typed<2, .*ui<8>>.*defaults<1, .*sindex.*arguments<.*ui<8>>' "$calls"
+"$JIANGC" --dump-resolution -o "$calls" test/rebuild/run/generic_function_named.jiang
+grep -Eq 'inferred_call.*@measure,.*typed<2, .*ui<8>, 1, .*sindex.*arguments<.*sindex.*ui<8>>' "$calls"
+"$JIANGC" --dump-resolution -o "$calls" test/rebuild/run/generic_method_context.jiang
+grep -Eq 'inferred_call.*@Ops::@empty,.*expected<.*sindex.*arguments<.*sindex' "$calls"
+grep -Eq 'inferred_call.*@Ops::@pick,.*defaults<3, .*sindex.*arguments<.*ui<8>>' "$calls"
 nominal="$work/nominal.ir"
 "$JIANGC" --dump-resolution -o "$nominal" test/rebuild/run/where_shape_extension.jiang
 grep -Eq 'nominal_instance.*nominal<@Pair::@instance.*arguments<.*const_arg<.*bits\(42\)' "$nominal"

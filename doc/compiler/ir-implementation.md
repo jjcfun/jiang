@@ -621,7 +621,11 @@ IR 框架提供会话内的方言登记与函数体构造。
 Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数和返回值中的 `Self` 与关联项一起替换，
 共享的嵌套实例只处理一次。
 [类型匹配](../../src/compiler/dialect/jiang/sema/inference.jiang)按声明与有序实参递归推导。
-调用推导收集类型线索，扩展和构造器的精确匹配还检查重复捕获、数组长度与哨兵。
+扩展和构造器的精确匹配还检查重复捕获、数组长度与哨兵。
+[调用推导](../../src/compiler/dialect/jiang/sema/calls.jiang)以每个候选的 `jiang.sema.infer_call` 为输入。
+已定型实参、结果上下文和字面量默认类型依次填充未绑定的槽。具名参数按形参位置匹配，保留源码顺序。
+绑定完整后原地转为 `jiang.sema.inferred_call` 并附上实例键。信息不足时保留请求。
+推导本身不执行实参，也不决定重载胜者。
 [泛型方法](../../test/rebuild/run/generic_method_demand.jiang)的声明位于接收者符号下。
 方法实参只绑定方法自己的形参，接收者绑定提供外层类型与常量。`value.method(args...)` 自动传入 `self`，
 [`Type.method(receiver, args...)`](../../test/rebuild/run/generic_method_explicit.jiang) 从首个实参绑定 `self`。
