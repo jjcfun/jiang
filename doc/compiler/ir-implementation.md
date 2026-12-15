@@ -106,8 +106,9 @@ src=test/rebuild/run/comptime_pass_call.jiang
 求值后 main 只需返回常量 42。当前请求使用独立的 IR Body，通过返回值将计算结果写回调用方。
 实际执行到无实现的声明时，在调用点报告 `comptime_call_not_supported`。跳过的分支只检查签名。
 无实现的内部声明在各级转储中保留签名和 `#core.func.declaration` 标记，函数区域为空。
-生成可执行程序时，[运行期可达性分析](../../src/compiler/rebuild/reachability.jiang)在公共方言上从
-`main` 和已物化的静态存储出发，追踪直接调用和函数取址。外部声明保留，内部函数按原顺序发射。
+生成可执行程序时，[运行期可达性分析](../../src/compiler/rebuild/reachability.jiang)先索引已检查的定义头，
+从 `main`、外部符号和已物化的静态存储出发。每个可达定义按需降到公共方言，再追踪直接调用和函数取址。
+编译期已经生成的公共方言函数可以复用。最终仍按原顺序发射，未被调用的源函数仍须通过语义检查。
 [共享函数示例](../../test/rebuild/run/comptime_reachable.jiang)的 `twice` 在两个阶段共用，
 仅参与求值的 `compute` 及其堆分配和断言不会引入运行期依赖。此筛选不影响全模块检查与方言转储。
 
