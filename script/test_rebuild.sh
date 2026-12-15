@@ -1802,6 +1802,11 @@ src=test/rebuild/run/specialization_reborrow.jiang
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/reborrow.ir")" -eq 3
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@width,' "$work/reborrow.ir")" -eq 4
 
+# 泛型读取的是原始参数值。两种绑定各推导一次，代入句柄也不重查函数体。
+src=test/rebuild/run/specialization_slot_read.jiang
+"$JIANGC" --dump-resolution -o "$work/slot-read.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/slot-read.ir")" -eq 2
+
 # 引用和切片收窄权限后复用同一模板，保留每次显式重借用。
 src=test/rebuild/run/specialization_narrow.jiang
 "$JIANGC" --dump-resolution -o "$work/narrow.ir" "$src"

@@ -35,6 +35,11 @@
 [语言设计](../language-design.md)区分源码拼写和泛型归一化。源码禁止直接写出 `&&`、`^^`、`^&` 或 `&^`。
 泛型替换产生的重复同类句柄可以合并，混合的 `^` 和 `&` 必须报错。
 例如 `T = Int&` 时，`T&` 可以归一化为 `Int&`，与 `x$.ref()` 的[重借用](../closure-design.md)结果一致。
+合并须保留已检查操作的结果类型。[泛型读取](../../test/rebuild/run/specialization_slot_read.jiang)中，
+`T& v = x$.ref()` 或 `_ v = x$.ref()` 后的 `v$.get()` 读出一个完整的 `T`。
+代入共享引用、只读切片或裸指针时，取址折叠为读取句柄，解引用改为将该句柄存入临时位置。
+调用和读取可以共享同一个值。结果仍是原句柄，实例继续检查[返回值的实际来源](../../test/rebuild/fail/specialization_slot_escape.jiang)。
+若折叠会改变读取的类型或复制独占权限，交由前端复核。
 [显式标注和实参](../../test/rebuild/run/specialization_fold_handle.jiang)保留已绑定的类型实参，只归一化代入后的类型。
 显式标注为共享引用时允许收窄独占权限。
 [反向转换](../../test/rebuild/fail/specialization_fold_handle_write.jiang)会报错。
