@@ -1258,6 +1258,12 @@ test ! -e "$work/no-global"
 
 deferred=test/rebuild/run/deferred.jiang
 "$JIANGC" --function choose --dump-sema -o "$work/deferred.sema" "$deferred"
+providers="$work/implementations.ir"
+"$JIANGC" --dump-resolution -o "$providers" test/rebuild/run/conformance_priority.jiang
+for form in concrete pattern instance; do
+    grep -F "jiang.sema.implements() #jiang.sema.$form<" "$providers" | grep -Fq '#jiang.sema.traits<@Value>'
+done
+if grep -Fq 'jiang.sema.declaration(' "$providers"; then exit 1; fi
 decls="$work/declarations.ir"
 "$JIANGC" --dump-resolution -o "$decls" test/rebuild/run/extent_dependency.jiang
 grep -Eq 'declared.*record_layout<0, @Wrapper>.*layout<.*array<.* 2>' "$decls"

@@ -272,7 +272,6 @@ public struct Frontend: Movable {
     Bool uses_assertion! = false;
     Bool dump_comptime;
     public std.StringBuilder trace! = std.StringBuilder();
-    Bool missing_name! = false;
 
     public init(self, modules.Graph&! graph, syntax.session.Session&! store, Bool dump_comptime = false) {
         self.dump_comptime = dump_comptime;
@@ -2210,7 +2209,10 @@ public struct Frontend: Movable {
         _ owner = self.current;
         traits.Resolver resolver! = self.trait_resolver();
         if (resolver.bind(p, owner, id, required, subject)) { return true; }
-        if (resolver.missing) { self.missing_name = true; }
+        if resolver.missing is .some(path) {
+            _ origin = resolver.missing_owner;
+            self.wait_path(p, path, origin);
+        }
         return false;
     }
 
@@ -2901,10 +2903,17 @@ public struct Frontend: Movable {
         _ target = self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, c.trait_path);
         guard target is .trait_decl(i) else {
             if target is .hidden { return self.reject(c.trait_path, "private_access", "trait is private"); }
+            if target is .missing { self.wait_path(p, c.trait_path); }
             return self.reject(c.trait_path, "expected_trait_bound", "expected a trait in projection");
         }
         traits.Resolver resolver! = self.trait_resolver();
-        if (!resolver.resolve(p, i)) { return false; }
+        if (!resolver.resolve(p, i)) {
+            if resolver.missing is .some(path) {
+                _ origin = resolver.missing_owner;
+                self.wait_path(p, path, origin);
+            }
+            return false;
+        }
         _ implied = self.traits.get(i).implied$.some();
         if (!required.inherit(p.ctx$.mut_ref(), implied)) {
             return self.reject(c.param, "generic_constraint_not_satisfied", "contradictory projection");
@@ -3731,7 +3740,27 @@ public struct Frontend: Movable {
         _ ok = self.extension_methods(p, group.syntax.members, index);
         self.extending = outer;
         self.method_subject = previous;
+        if (ok) { self.publish_implementation(p, index); }
         return ok;
+    }
+
+    /// 方法和关联项齐备后再发布。条件导入可让已有的公开实现对新调用方可见。
+    Void publish_implementation(Self&! self, convert.Pipeline&! p, Int index) {
+        _ group = self.extensions.groups.get(index);
+        guard group.traits is .some(set) && group.subject is .some(t) else { return; }
+        ir.Operation op;
+        if group.implementation is .some(known) { op = known; }
+        else {
+            constraints.Form form! = .concrete;
+            if group.scope is .some(scope) { form = if scope.binding == null { .pattern } else { .instance }; }
+            _ provider = constraints.Implementation(symbol = group.symbol, receiver = t, traits = set, form = form);
+            _ loc = self.location(group.syntax.target_type, group.owner);
+            op = provider.append(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(), p.resolution.block,
+                p.resolution.implements, loc);
+            self.extensions.groups.mut_ref_at(index).implementation = op;
+        }
+        _ provider = constraints.Implementation.read(p.ctx$.ref(), p.resolution.graph$.ref(), op);
+        self.symbols.declarations.implemented(p.ctx$.ref(), provider);
     }
 
     ir.Symbol? method_parent(self, convert.Pipeline& p, Int? record) {
@@ -6848,7 +6877,7 @@ public struct Frontend: Movable {
             && self.symbols.local(p.ctx$.ref(), owner, null, "assert") is .some(symbol)
             && self.symbols.target(symbol) is .function(index) else {
             // 类型布局需要的常量可能先于核心函数签名被请求，沿用声明依赖的重试机制。
-            self.missing_name = true;
+            if self.graph.core_value is .some(core) { self.wait_name(p, core, "assert"); }
             self.reject(id, "unresolved_value", "missing core assert declaration");
             return null;
         }
@@ -9167,22 +9196,17 @@ public struct Frontend: Movable {
         _ ok = self.specialize_extensions(p, t, selected$.mut_ref(), null, requirement);
         self.extensions.resolving.pop();
         if (!ok) { return null; }
-        ir.Symbol? best! = null;
-        Bool generic! = false;
-        Bool ambiguous! = false;
+        overload.Selection choice! = overload.Selection();
         Int? cursor! = self.extensions.first(t);
         while cursor is .some(i) {
             _ group = self.extensions.groups.get(i);
             cursor = group.next;
-            if (!group.eligible(i, selected.slice())
-                || !constraints.contains(p.ctx$.ref(), group.traits, .symbol_ref(requirement))
-                || !self.extensions.visible(self.graph, self.current, group)) { continue; }
-            if (best != null && !generic && group.scope != null) { continue; }
-            ambiguous = best != null && generic == (group.scope != null);
-            best = group.symbol;
-            generic = group.scope != null;
+            guard group.implementation is .some(op) && group.eligible(i, selected.slice())
+                && self.extensions.visible(self.graph, self.current, group) else { continue; }
+            _ provider = constraints.Implementation.read(p.ctx$.ref(), p.resolution.graph$.ref(), op);
+            provider.consider(p.ctx$.ref(), t, requirement, choice$.mut_ref());
         }
-        if (!ambiguous) { return best; }
+        if (!choice.ambiguous) { return choice.best; }
         if loc is .some(at) { self.reject_at(at, "ambiguous_call_overload", "multiple trait implementations"); }
         return null;
     }
@@ -9218,7 +9242,10 @@ public struct Frontend: Movable {
                 if (item.t == t && item.requirement == trait_symbol) { return false; }
             }
             guard self.extension_provider(p, t, trait_symbol, loc) is .some(symbol) else {
-                if (positive && !self.requirements_ready) { self.missing_name = true; }
+                if (positive && !self.requirements_ready) {
+                    _ d = p.ctx.signature(p.resolution.tasks.request).dialect;
+                    self.symbols.declarations.need_implementation(p.ctx$.mut_ref(), d, t, trait_symbol);
+                }
                 if (positive || !self.store.diagnostics.empty()) { return false; }
                 continue;
             }
@@ -9741,10 +9768,10 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, FunctionScope& locals, generics.Template source, ast.AstRange args
     ) {
         _ start = self.store.diagnostics.len();
-        _ missing = self.missing_name;
+        _ checkpoint = self.symbols.declarations.checkpoint();
         _ bound = self.explicit_binding(p, source, args, locals.record, locals.bindings.slice());
         self.store.diagnostics.truncate(start);
-        self.missing_name = missing;
+        self.symbols.declarations.restore(checkpoint);
         return bound;
     }
 
@@ -9802,8 +9829,10 @@ public struct Frontend: Movable {
             _ group = self.extensions.groups.get(i);
             if (group.subject == t) { continue; }
             if name is .some(id) && p.ctx.lookup(group.symbol, self.spelling(id)) == null { continue; }
-            if requirement is .some(r) && !constraints.contains(p.ctx$.ref(), group.traits, .symbol_ref(r)) {
-                continue;
+            if requirement is .some(r) {
+                guard group.implementation is .some(op) else { continue; }
+                _ provider = constraints.Implementation.read(p.ctx$.ref(), p.resolution.graph$.ref(), op);
+                if (!constraints.contains(p.ctx$.ref(), provider.traits, .symbol_ref(r))) { continue; }
             }
             if (!self.extensions.visible(self.graph, self.current, group)) { continue; }
             _ source = self.templates.get(group.scope$.some().index);
@@ -11672,11 +11701,11 @@ public struct Frontend: Movable {
             _ binding = self.selections.get(i);
             i += 1;
             self.current = binding.owner;
-            self.missing_name = false;
+            self.symbols.declarations.restore(0);
             _ start = self.store.diagnostics.len();
             _ result = self.evaluate_value(p, binding.path, p.namespace_type, empty[..]);
             guard result is .some(value) else {
-                if (!self.missing_name || pending + 1 == self.selections.len()) { return false; }
+                if (!self.symbols.declarations.waiting() || pending + 1 == self.selections.len()) { return false; }
                 self.store.diagnostics.truncate(start);
                 self.selections.set(pending, binding);
                 pending += 1;
@@ -11705,6 +11734,13 @@ public struct Frontend: Movable {
     }
 
     Bool register(Self&! self, convert.Pipeline&! p, Int first, Int start) {
+        if (start < self.graph.imports.len()) {
+            self.extensions.imports_changed();
+            for Int i in 0..self.extensions.groups.len() {
+                _ group = self.extensions.groups.get(i);
+                if (group.exported && group.implementation != null) { self.publish_implementation(p, i); }
+            }
+        }
         self.symbols.open(p.ctx$.mut_ref(), self.graph.count());
         self.symbols.table.prelude = self.graph.core_traits;
         if (first == 0) {
@@ -11793,31 +11829,39 @@ public struct Frontend: Movable {
     }
 
     Void wait_symbol(Self&! self, convert.Pipeline&! p, ir.Symbol symbol) {
-        self.missing_name = true;
         _ d = p.ctx.signature(p.resolution.tasks.request).dialect;
         self.symbols.declarations.need_symbol(p.ctx$.mut_ref(), d, symbol);
     }
 
     Void wait_name(Self&! self, convert.Pipeline&! p, Int owner, UInt8[]& name) {
-        self.missing_name = true;
         _ d = p.ctx.signature(p.resolution.tasks.request).dialect;
         self.symbols.declarations.need_name(p.ctx$.mut_ref(), d, owner, name);
     }
 
-    /// 限定路径只订阅首个缺少的模块名称。遇到值成员或尚未确定的扩展时保留保守重试。
-    Void wait_path(Self&! self, convert.Pipeline&! p, ast.AstId id) {
-        self.missing_name = true;
-        _ data = self.unit().get(id).data;
+    /// 父 Trait 可以来自不同模块，路径必须使用引用处所属的语法树与可见范围。
+    Void wait_path(Self&! self, convert.Pipeline&! p, ast.AstId id, Int? origin = null) {
+        _ root = if origin is .some(i) { i } else { self.current };
+        _ data = self.graph.unit(root).get(id).data;
         ast.AstId path! = id;
         if data is .name_expr(expr) { path = expr.value; }
         if data is .named_type(t) { path = t.path; }
-        guard self.unit().get(path).data is .path(parts) else { return; }
-        Int owner! = self.current;
+        guard self.graph.unit(root).get(path).data is .path(parts) else {
+            self.wait_name(p, root, self.graph.spelling(root, path));
+            return;
+        }
+        Int owner! = root;
         for Int i in 0..parts.segments.length {
-            _ part = self.unit().child_at(parts.segments, i);
-            _ name = self.spelling(part);
+            _ part = self.graph.unit(root).child_at(parts.segments, i);
+            _ name = self.graph.spelling(root, part);
             _ target = self.symbols.lookup(p.ctx$.ref(), owner, name, i != 0);
-            if target is .missing { self.wait_name(p, owner, name); return; }
+            if target is .missing {
+                _ d = p.ctx.signature(p.resolution.tasks.request).dialect;
+                self.symbols.declarations.need_name(p.ctx$.mut_ref(), d, owner, name);
+                if i == 0 && self.symbols.table.prelude is .some(core) && core != owner {
+                    self.symbols.declarations.need_name(p.ctx$.mut_ref(), d, core, name);
+                }
+                return;
+            }
             guard target is .module_ref(module_id) else { return; }
             owner = module_id;
         }
@@ -11864,7 +11908,6 @@ public struct Frontend: Movable {
     Bool resolve_declaration(Self&! self, convert.Pipeline&! p, Int index, Bool retry) {
         _ op = self.symbols.declarations.operation(index);
         _ task = self.symbols.declarations.begin(p.ctx$.ref(), p.resolution.graph$.ref(), op);
-        self.missing_name = false;
         _ start = self.store.diagnostics.len();
         ir.Type? t! = null;
         ir.Attribute? signature! = null;
@@ -11885,17 +11928,15 @@ public struct Frontend: Movable {
                 p.resolution.tasks, op, t, signature);
             return true;
         }
-        if (!self.missing_name || !retry) { return false; }
+        if (!self.symbols.declarations.waiting() || !retry) { return false; }
         self.store.diagnostics.truncate(start);
-        self.symbols.declarations.suspend(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(), index);
+        self.symbols.declarations.suspend(p.ctx$.ref(), p.resolution.graph$.mut_ref(), index);
         return true;
     }
 
     /// 每批只消费已就绪的操作。新发布的名称先传播别名，再处理被唤醒的布局和签名。
     Bool complete_signatures(Self&! self, convert.Pipeline&! p) {
-        self.symbols.declarations.retry_unknown();
         while true {
-            _ revision = self.symbols.table.revision;
             if (!self.forward_aliases(p, true)) { return false; }
             self.enqueue_declarations(p);
             _ count = self.symbols.declarations.remaining();
@@ -11903,11 +11944,10 @@ public struct Frontend: Movable {
                 _ index = self.symbols.declarations.next();
                 if (!self.resolve_declaration(p, index, true)) { return false; }
             }
-            if (self.symbols.table.revision != revision) {
-                self.symbols.declarations.retry_unknown();
-                continue;
-            }
-            if (self.symbols.declarations.remaining() == 0) { break; }
+            if (self.symbols.declarations.remaining() == 0 && !self.symbols.work.ready()
+                && self.symbols.declarations.records == self.records.len()
+                && self.symbols.declarations.enums == self.enums.len()
+                && self.symbols.declarations.signatures == self.pending.len()) { break; }
         }
         if (self.selections.len() != 0) { return true; }
         if (self.symbols.declarations.complete()) { return self.forward_aliases(p); }
