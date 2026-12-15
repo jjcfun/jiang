@@ -531,6 +531,10 @@ cases="$cases|lifetime/fail/raw_pointer_(regionable_)?storage_policy_required"
 cases="$cases|type/fail/wildcard_slice_sugar_pattern"
 cases="$cases|nominal/check/struct_layout_options|nominal/fail/struct_align_not_power_of_two"
 cases="$cases|runtime/run/struct_layout_options|constant/run/global_const_enum_result"
+cases="$cases|generic/check/conditional_sendable_extension|generic/fail/conditional_sendable_extension_unsatisfied"
+cases="$cases|coroutine/check/sendable_(non_movable_owner|unsafe_conformance)"
+cases="$cases|coroutine/fail/sendable_(aggregate_field_unsatisfied|non_movable_direct_transfer|raw_pointer_unsatisfied)"
+cases="$cases|coroutine/fail/sendable_(structural_type_unsatisfied|sync_owned_fn)|coroutine/fail/unsafe_extension_non_sendable"
 work="$(mktemp -d "$BUILD_DIR/stages.XXXXXXXX")"
 # 一次编译整个表达式，避免 Bash 为每个原语言用例重复编译。保留调用者指定的清单限制。
 if [ -n "${TEST_LIST:-}" ]; then

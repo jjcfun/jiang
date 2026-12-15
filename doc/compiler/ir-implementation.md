@@ -155,6 +155,10 @@ done
   `jiang.sema.declaration` 完成后变为 `jiang.sema.declared`，保存已解析的布局或函数签名。
   `jiang.sema.implements` 记录具体实现、泛型模式和特化实例。声明可同时等待多个依赖，
   具体实现按接收者和 Trait 唤醒，泛型模式按 Trait 唤醒，再核对约束和模块可见性。
+  `Sendable` 按核心 Trait 的符号识别。[结构类型](../../test/rebuild/run/sendable_parts.jiang)分解到组成项，
+  名义类型要求声明实现或可见扩展。普通实现验证全部字段和枚举载荷，
+  [条件扩展](../../test/rebuild/run/sendable_nested.jiang)使用声明上的泛型约束。
+  `unsafe extend` 只免除对应名义类型的字段验证，原有移动、复制和寿命规则仍适用。
   条件导入以 `module_selection` 加入同一队列。优先处理就绪的布局和签名，每次选定一个模块后，
   用 `selected_module` 记录目标，登记新增声明并更新扩展可见范围。队列停滞时直接报告挂起的诊断。
   常量求值和字段布局的递归检查继续由前端驱动。
