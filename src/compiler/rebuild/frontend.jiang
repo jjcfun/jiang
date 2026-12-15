@@ -4586,29 +4586,42 @@ public struct Frontend: Movable {
         return ok && self.store.diagnostics.empty();
     }
 
-    Bool can_defer(self, convert.Pipeline& p, FunctionScope& locals, ir.Type t) {
+    Bool can_defer(self, convert.Pipeline& p, FunctionScope& locals, ir.Type? expected) {
         guard !locals.evaluating && !locals.anonymous && self.active is .some(scope)
             && scope.binding == null && self.templates.get(scope.index).checking else { return false; }
-        return !self.templates.get(scope.index).rebuild && (t == p.flag || p.numeric(t));
+        if (self.templates.get(scope.index).rebuild) { return false; }
+        guard expected is .some(t) else { return true; }
+        return sema.specialization.materializable(p.ctx$.ref(), t) && self.copyable(p, t) && !self.needs_drop(p, t);
     }
 
     /// 模板只构造和检查区域。每个实例在读取点执行已绑定的区域，再将结果替换为公共常量。
     ir.Value? defer_evaluation(
         Self&! self, convert.Pipeline&! p, ir.Body&! parent, ir.Block block, FunctionScope&! outer,
-        ast.AstId id, ir.Type t, ast.AstId? name = null
+        ast.AstId id, ir.Type? expected, ast.AstId? name = null
     ) {
         _ loc = self.location(id);
         ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.comptime_region, loc);
-        FunctionScope locals! = FunctionScope(t);
+        FunctionScope locals! = FunctionScope(expected);
         locals.in_unsafe = outer.in_unsafe;
-        if (!self.build_initializer(p, body$.mut_ref(), locals$.mut_ref(), id, outer.bindings.slice())
-            || !self.validate(p, body$.mut_ref(), .check, locals.scopes.slice(), requested = t)) { return null; }
+        if (!self.build_initializer(p, body$.mut_ref(), locals$.mut_ref(), id, outer.bindings.slice())) { return null; }
+        guard locals.result is .some(t) else {
+            self.reject(id, "missing_statement_value", "cannot infer the compile-time result type");
+            return null;
+        }
+        if (!self.validate(p, body$.mut_ref(), .check, locals.scopes.slice(), requested = t)) { return null; }
+        // 推断出的值可能需要借用分析或清理。保留区域供检查，具体实例仍重新构造存储操作。
+        if (expected == null && !self.can_defer(p, outer, t)) { self.require_rebuild(); }
         _ index = self.checked.len();
         _ d = sema.dialect(p.ctx$.mut_ref());
         _ value = sema.specialization.read_evaluation(p.ctx$.mut_ref(), d, parent, block, index, t, loc);
         sema.ConstArg? parameter! = null;
         if name is .some(binding) {
-            _ c = self.local_constant(p, parent, self.active$.some().index, binding, value);
+            // 直接转发形参时沿用原符号，依赖该值的数组哨兵和调用签名才能在模板内匹配。
+            _ owner = self.active$.some().index;
+            _ c = if body.block_count() == 1 && body.last(body.block(0)) is .some(ret)
+                && p.ctx.prototype(body.name(ret)) == p.source.ret {
+                self.local_constant(p, body$.ref(), owner, binding, body.input(ret, 0))
+            } else { self.local_constant(p, parent, owner, binding, value) };
             outer.bindings.add(Binding(name = binding, value = .deferred(value, c)));
             parameter = c;
         }
@@ -4842,12 +4855,12 @@ public struct Frontend: Movable {
 
     scalar.Constant? evaluate_bound(
         Self&! self, convert.Pipeline&! p, Int index, ir.Type t, ast.AstId id, ir.Replacement[]& bindings,
-        ir.Substitution&! mapping, map.WyHashMap<Int, ir.Attribute>& values
+        ir.Substitution&! mapping
     ) {
         list.ArrayList<ir.Replacement> items! = list.ArrayList<ir.Replacement>();
         for item in bindings { items.add(item); }
         for Int i in 0..self.checked.ref_at(index).template.count() {
-            _ site = self.checked.ref_at(index).template.request(p.ctx$.mut_ref(), mapping, i, values);
+            _ site = self.checked.ref_at(index).template.request(p.ctx$.mut_ref(), mapping, i);
             if (!self.resolve_site(p, site, mapping, items$.mut_ref())) { return null; }
         }
         ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.comptime_region, self.location(id));
@@ -4862,8 +4875,7 @@ public struct Frontend: Movable {
 
     Bool resolve_evaluation(
         Self&! self, convert.Pipeline&! p, ir.Symbol instance, sema.specialization.Evaluation site,
-        ir.Substitution&! mapping, map.WyHashMap<Int, ir.Attribute>&! values, list.ArrayList<ir.Replacement>&! items,
-        Int base
+        ir.Substitution&! mapping, list.ArrayList<ir.Replacement>&! items, Int base
     ) {
         _ index = site.region;
         _ t = site.result;
@@ -4880,20 +4892,24 @@ public struct Frontend: Movable {
                 return self.reject_at(loc, "comptime_recursion_limit", "constant dependency depth exceeded");
             }
             self.evaluation_depth += 1;
-            _ result = self.evaluate_bound(p, index, t, id, items.slice()[..base], mapping, values);
+            _ result = self.evaluate_bound(p, index, t, id, items.slice()[..base], mapping);
             self.evaluation_depth -= 1;
             guard result is .some(c) else { return false; }
             self.evaluated.set(key, c);
             value = c;
         }
-        guard arith.scalar_literal(p.ctx$.mut_ref(), t, value.bits) is .some(literal) else {
-            return self.reject_at(loc, "invalid_comptime_region", "expected a scalar result");
+        guard self.stored_argument(p, value) is .some(c) else {
+            return self.reject_at(loc, "invalid_comptime_region", "cannot export compile-time result");
         }
-        items.add(.attribute(site.query, literal));
-        if request.local is .some(param) {
-            _ d = sema.dialect(p.ctx$.mut_ref());
-            _ c = sema.ConstArg.literal(p.ctx$.mut_ref(), d, t, value.bits)$.some();
-            values.set(param.value.index, c.value);
+        if c.payload(p.ctx$.ref()) is .some(product) {
+            items.add(.attribute(site.query, product));
+        } else if arith.scalar_literal(p.ctx$.mut_ref(), t, value.bits) is .some(literal) {
+            items.add(.attribute(site.query, literal));
+        } else {
+            return self.reject_at(loc, "invalid_comptime_region", "invalid scalar result");
+        }
+        if request.local is .some(param) && !mapping.bind(param.value, c.value) {
+            return self.reject_at(loc, "invalid_comptime_region", "inconsistent local constant binding");
         }
         return true;
     }
@@ -4914,13 +4930,12 @@ public struct Frontend: Movable {
             return self.build_checked(p, f, body, output, locals$.mut_ref());
         }
         _ base = items.len();
-        map.WyHashMap<Int, ir.Attribute> values! = map.WyHashMap<Int, ir.Attribute>();
         for Int i in 0..self.checked.ref_at(checked).template.count() {
             _ site = self.checked.ref_at(checked).template.request(p.ctx$.mut_ref(), mapping$.mut_ref(), i);
             if site is .evaluate(request) {
                 _ instance = func.symbol(p.ctx$.ref(), f.signature)$.some();
                 if (!self.resolve_evaluation(p, instance, request, mapping$.mut_ref(),
-                    values$.mut_ref(), items$.mut_ref(), base)) { return false; }
+                    items$.mut_ref(), base)) { return false; }
             } else if (!self.resolve_site(p, site, mapping$.mut_ref(), items$.mut_ref())) { return false; }
         }
         // 已检查的控制流和初始化状态在同构替换下保持不变。无借用时，验证被调实例即可完成查询。
@@ -6984,8 +6999,8 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.BlockData source, ir.Type? hint
     ) {
-        if hint is .some(t) && self.can_defer(p, locals, t) {
-            return self.defer_evaluation(p, body, block$.get(), locals, id, t);
+        if (self.can_defer(p, locals, hint)) {
+            return self.defer_evaluation(p, body, block$.get(), locals, id, hint);
         }
         if (!locals.evaluating) { self.require_rebuild(); }
         if (!locals.evaluating && !self.checking_template()) {
@@ -9227,7 +9242,7 @@ public struct Frontend: Movable {
         guard data is .named_type(named) && named.args.length == 0 else { return null; }
         _ name = self.spelling(named.path);
         if scope is .some(locals) && self.lookup_name(locals, name, 0) is .some(bound) {
-            if bound is .deferred(_, parameter) { self.require_rebuild(); return parameter; }
+            if bound is .deferred(_, parameter) { return parameter; }
             if bound is .argument(parameter) { return parameter; }
             guard bound is .constant(c) else { return null; }
             return self.stored_argument(p, c);
@@ -11597,11 +11612,11 @@ public struct Frontend: Movable {
             return self.bind(p, body, block$.get(), locals, local.name, slot, false, false, start);
         }
         // 模板只检查初始化表达式。类型布局和泛型调用在实际绑定后才可执行。
-        if local.is_const && expected is .some(t) && self.can_defer(p, locals, t) {
+        if (local.is_const && self.can_defer(p, locals, expected)) {
             if (self.lookup(locals, local.name, start) != null) {
                 return self.reject(local.name, "duplicate_def", "duplicate binding");
             }
-            return self.defer_evaluation(p, body, block$.get(), locals, rhs, t, local.name) != null;
+            return self.defer_evaluation(p, body, block$.get(), locals, rhs, expected, local.name) != null;
         }
         if (local.is_const && !locals.evaluating) { self.require_rebuild(); }
         if (local.is_const && !locals.evaluating && !self.checking_template()) {

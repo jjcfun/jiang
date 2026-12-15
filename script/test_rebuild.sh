@@ -1845,6 +1845,18 @@ test ! -e "$work/partial.ir"
 grep -Fxq comptime_assertion_failed "$work/deferred.err"
 grep -Fq 'comptime_template_assert.jiang:6:36' "$work/deferred.err"
 
+# 聚合值的字段在原读取点展开，泛型调用与后续求值区域共享局部常量的实参。
+src=test/rebuild/run/comptime_template_product.jiang
+"$JIANGC" --function calculate --dump-sema -o "$work/product-template.sema" "$src"
+test "$(grep -c 'jiang.sema.comptime_read(' "$work/product-template.sema")" -eq 3
+"$JIANGC" --dump-core -o "$work/product-template.core" "$src"
+test "$(grep -c '^core.func.func(.*@calculate::@instance' "$work/product-template.core")" -eq 2
+test "$(grep -c '^core.func.func(.*@sum::@instance' "$work/product-template.core")" -eq 2
+grep -F 'record<@Box,' "$work/product-template.core" | grep -Fq 'core.aggregate.pack('
+if grep -Eq 'jiang.sema.(comptime|const_read)|#core.aggregate.product' "$work/product-template.core"; then exit 1; fi
+"$JIANGC" --function calculate --dump-sema -o "$work/inferred.sema" test/lang/constant/run/local_const_generic.jiang
+test "$(grep -c 'jiang.sema.comptime_read(' "$work/inferred.sema")" -eq 2
+
 # 两个实例分别求值一次。默认参数中的局部常量与显式块是两个独立的请求。
 for kind in env field frame; do
   "$JIANGC" --dump-comptime -o "$work/$kind.ir" "test/rebuild/run/comptime_cache_$kind.jiang"

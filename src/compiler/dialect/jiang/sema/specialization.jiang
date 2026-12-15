@@ -5,9 +5,9 @@
 
 import ir;
 import arith;
+import aggregate;
 alias string = import "../../../support/string.jiang";
 alias params = import "./parameters.jiang";
-alias map = import "../../../support/map.jiang";
 alias list = import "../../../support/list.jiang";
 
 /// 独立求值区域的词法身份。实例符号已区分接收者、类型、常量实参和所选实现。
@@ -39,9 +39,18 @@ Int check_evaluation(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs
     _ args = ctx.arguments(attrs[0]);
     guard args.length == 2 && args[0] is .integer(i) && i >= 0
         && args[1] == ir.Parameter.type_ref(ctx.output(sig, 0)) else { return 2; }
-    _ t = ctx.output(sig, 0);
-    if (arith.IntegerType.decode(ctx, t) == null && arith.float_width(ctx, t) == null) { return 3; }
     return 0;
+}
+
+/// 只展开具有确定字段布局和算术叶节点的值。数组只需检查一次元素类型。
+public Bool materializable(ir.Context& ctx, ir.Type t) {
+    if (arith.IntegerType.decode(ctx, t) != null || arith.float_width(ctx, t) != null) { return true; }
+    if aggregate.ArrayType.decode(ctx, t) is .some(a) { return materializable(ctx, a.element); }
+    guard aggregate.product_size(ctx, t) is .some(n) else { return false; }
+    for Int i in 0..n {
+        guard aggregate.element(ctx, t, i) is .some(field) && materializable(ctx, field) else { return false; }
+    }
+    return true;
 }
 
 public ir.Value read_evaluation(
@@ -128,10 +137,7 @@ public struct Template: Movable {
             location = self.source.location(op));
     }
 
-    public Request request(
-        self, ir.Context&! ctx, ir.Substitution&! mapping, Int index,
-        map.WyHashMap<Int, ir.Attribute>&? locals = null
-    ) {
+    public Request request(self, ir.Context&! ctx, ir.Substitution&! mapping, Int index) {
         _ op = self.source.operation(self.sites.get(index));
         _ name = ctx.prototype(self.source.name(op));
         _ loc = self.source.location(op);
@@ -150,20 +156,52 @@ public struct Template: Movable {
             return .layout(query, mapping.apply(ctx, t), loc);
         }
         guard args[0] is .attribute(param) else { return .unbound(loc); }
-        // 局部常量只能引用已执行的前序区域。按读取点查表，避免为每个区域复制整条绑定链。
-        ir.Attribute value;
-        if locals is .some(values) && values.get(param.index) is .some(bound) { value = bound$.get(); }
-        else { value = mapping.apply(ctx, param); }
+        _ value = mapping.apply(ctx, param);
         guard params.ConstArg.decode(ctx, ctx.dialect_of(query), .attribute(value)) is .some(c)
-            && c.bits(ctx) is .some(bits) else { return .unbound(loc); }
+            else { return .unbound(loc); }
         _ storage = params.constant_storage(ctx, c.t);
         _ result = self.source.type_of(self.source.result(op));
-        guard mapping.apply(ctx, result) == storage
-            && arith.scalar_literal(ctx, storage, bits) is .some(attr) else { return .unbound(loc); }
+        if (mapping.apply(ctx, result) != storage) { return .unbound(loc); }
+        if c.payload(ctx) is .some(product) && aggregate.product_matches(ctx, storage, product) {
+            return .constant(.attribute(query, product));
+        }
+        guard c.bits(ctx) is .some(bits) && arith.scalar_literal(ctx, storage, bits) is .some(attr)
+            else { return .unbound(loc); }
         return .constant(.attribute(query, attr));
     }
 
-    /// 只发布全部查询都已替换为合法标量常量的实例。原模板可继续服务其他调用点。
+    /// 先生成子字段，再把最外层 pack 写回原读取点，保持结果和所有使用者的身份。
+    Bool expand(
+        self, ir.Context&! ctx, ir.RewritePattern&! rule, ir.OperationName integer, ir.OperationName floating,
+        ir.OperationName pack, ir.Type t, ir.Parameter data
+    ) {
+        ir.Type[1] outputs = [t];
+        if data is .bits(bits) {
+            guard aggregate.valid_bits(ctx, t, bits) && arith.scalar_literal(ctx, t, bits) is .some(attr)
+                else { return false; }
+            _ constant = if arith.float_width(ctx, t) != null { floating } else { integer };
+            ir.Type[0] empty = [];
+            Int[0] args = [];
+            ir.Attribute[1] attrs = [attr];
+            rule.emit(ctx.specialize(constant, empty[..], outputs[..]), args[..], attrs[..]);
+            return true;
+        }
+        guard data is .attribute(value) && aggregate.product_matches(ctx, t, value)
+            && aggregate.product_size(ctx, t) is .some(n) else { return false; }
+        list.ArrayList<Int> slots! = list.ArrayList<Int>(n);
+        list.ArrayList<ir.Type> types! = list.ArrayList<ir.Type>(n);
+        for Int i in 0..n {
+            _ item = ctx.arguments(value)[i + 1];
+            guard aggregate.element(ctx, t, i) is .some(field)
+                && self.expand(ctx, rule, integer, floating, pack, field, item) else { return false; }
+            slots.add(rule.len() - 1);
+            types.add(field);
+        }
+        rule.emit(ctx.specialize(pack, types.slice(), outputs[..]), slots.slice());
+        return true;
+    }
+
+    /// 所有读取改写成功后才发布实例。原模板可继续服务其他调用点。
     public Bool materialize(
         self, ir.Context&! ctx, ir.Replacement[]& replacements,
         ir.OperationName integer, ir.OperationName floating, ir.Body&! output
@@ -174,6 +212,15 @@ public struct Template: Movable {
             _ op = body.operation(index);
             if (ctx.prototype(body.name(op)) == self.call) { continue; }
             ir.Type[1] outputs = [body.type_of(body.result(op))];
+            if (aggregate.product_size(ctx, outputs[0]) != null) {
+                _ d = ctx.signature(self.call).dialect;
+                guard ctx.lookup_operation(d, "pack") is .some(pack) else { return false; }
+                ir.RewritePattern rule! = ir.RewritePattern(body.name(op));
+                _ data = ir.Parameter.attribute(body.attrs(op)[0]);
+                if (!self.expand(ctx, rule$.mut_ref(), integer, floating, pack, outputs[0], data)
+                    || !body.rewrite(ctx, op, rule$.ref(), consume_attributes = true)) { return false; }
+                continue;
+            }
             _ constant = if arith.float_width(ctx, outputs[0]) != null { floating } else { integer };
             _ target = ctx.specialize(constant, inputs[..], outputs[..]);
             _ rule = ir.RewritePattern(body.name(op), target);
