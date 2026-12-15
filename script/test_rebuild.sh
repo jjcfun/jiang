@@ -1763,6 +1763,15 @@ test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/array-element.ir"
 grep -Fq '@drop::@T' "$work/array-element.sema"
 if grep -Fq 'jiang.ownership.drop(' "$work/array-element.sema"; then exit 1; fi
 
+# 堆上记录和局部句柄分别检查。每个模板只推导一次，析构义务在下降到 Core 前完成。
+src=test/rebuild/run/specialization_box_cleanup.jiang
+"$JIANGC" --dump-resolution -o "$work/box-cleanup.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/box-cleanup.ir")" -eq 2
+"$JIANGC" --dump-sema -o "$work/box-cleanup.sema" "$src"
+grep -Fq 'jiang.sema.destroy(' "$work/box-cleanup.sema"
+"$JIANGC" --dump-core -o "$work/box-cleanup.core" "$src"
+if grep -Fq 'jiang.sema.destroy(' "$work/box-cleanup.core"; then exit 1; fi
+
 # 局部构造器的部分标注在模板内推导，两个外层函数各推导一次。
 src=test/rebuild/run/specialization_inferred_record.jiang
 "$JIANGC" --dump-resolution -o "$work/inferred-record.ir" "$src"
