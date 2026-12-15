@@ -1857,6 +1857,22 @@ if grep -Eq 'jiang.sema.(comptime|const_read)|#core.aggregate.product' "$work/pr
 "$JIANGC" --function calculate --dump-sema -o "$work/inferred.sema" test/lang/constant/run/local_const_generic.jiang
 test "$(grep -c 'jiang.sema.comptime_read(' "$work/inferred.sema")" -eq 2
 
+# 空载荷、嵌套可选值与带显式判别值的枚举在模板内保留请求，在实例内仅构造活动成员。
+for kind in variant optional tag; do
+    src=test/rebuild/run/comptime_template_$kind.jiang
+    case "$kind" in
+        variant) target=calculate; count=5 ;;
+        optional) target=choose; count=4 ;;
+        tag) target=choose; count=5 ;;
+    esac
+    "$JIANGC" --function "$target" --dump-sema -o "$work/$kind-template.sema" "$src"
+    test "$(grep -c 'jiang.sema.comptime_read(' "$work/$kind-template.sema")" -eq "$count"
+    "$JIANGC" --dump-core -o "$work/$kind-template.core" "$src"
+    grep -Fq 'core.aggregate.inject(' "$work/$kind-template.core"
+    if [ "$kind" = tag ]; then grep -Fq 'core.aggregate.tag(' "$work/$kind-template.core"; fi
+    if grep -Eq 'jiang.sema.(comptime|const_read)|#core.aggregate.variant' "$work/$kind-template.core"; then exit 1; fi
+done
+
 # 两个实例分别求值一次。默认参数中的局部常量与显式块是两个独立的请求。
 for kind in env field frame; do
   "$JIANGC" --dump-comptime -o "$work/$kind.ir" "test/rebuild/run/comptime_cache_$kind.jiang"

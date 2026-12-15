@@ -75,7 +75,10 @@ SSA 值表和续接位置，一次求值共享逻辑地址空间、字段池和�
 在可直接特化的模板中，局部常量和显式块使用 `jiang.sema.comptime_read` 引用独立区域。
 区域出口确定推断类型，`--dump-sema` 按请求编号列出这些区域。标量直接改写为算术常量。
 可复制且无析构的[记录、元组和数组](../../test/rebuild/run/comptime_template_product.jiang)按字段展开，
-每步分别验证属性，最终的 `pack` 保留原读取结果的 SSA 身份。局部常量一经绑定即可作为后续泛型调用的实参。
+[可选值和带载荷枚举](../../test/rebuild/run/comptime_template_variant.jiang)只展开活动成员，
+由成员序号选择载荷布局，独立传递判别值。[无载荷枚举](../../test/rebuild/run/comptime_template_tag.jiang)
+将判别值按声明位宽还原为名义类型。每步分别验证属性，最外层的构造操作保留原读取结果的 SSA 身份。
+局部常量一经绑定即可作为后续泛型调用的实参。
 [链式常量](../../test/rebuild/run/comptime_template_chain.jiang)在实例绑定后依次替换形参、调用和布局查询，
 后续区域只读取前序区域已经导出的值。即使结果无使用者，特化时仍执行强制求值。
 `--check` 也检查实例中的断言，未实例化的声明只检查区域是否合法。
