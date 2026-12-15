@@ -42,7 +42,11 @@
 闭包模板按环境中的共享视图绑定位置。独占引用和堆对象借用其目标，可写切片收窄为只读切片。
 同一类型的普通形参仍按自身权限传递。[显式捕获](../../test/rebuild/run/specialization_closure_explicit.jiang)
 沿同权限的解引用和取址追踪到调用，每次调用独立重借用。可写切片保留长度与哨兵，父句柄留在环境中。
-读取整个槽或将借用嵌入[回调签名](../../test/rebuild/run/specialization_closure_callback.jiang)时仍复核闭包体。
+[回调签名](../../test/rebuild/run/specialization_closure_callback.jiang)中的借用与实参一起归一化，
+[共享形参](../../test/rebuild/run/specialization_closure_shared.jiang)只取得只读权限。
+裸数组形参只通过这些借用和已验证的重借用位置传递时可复用模板。
+[查询裸数组布局](../../test/rebuild/fail/specialization_callback_layout.jiang)时仍需报错。
+显式生命周期契约和无法证明的槽访问保留具体实例复核。
 [重复调用](../../test/rebuild/run/specialization_reborrow_calls.jiang)共享类型推导结果，各调用仍按原顺序执行。
 [语言设计](../language-design.md)区分源码拼写和泛型归一化。源码禁止直接写出 `&&`、`^^`、`^&` 或 `&^`。
 泛型替换产生的重复同类句柄可以合并，混合的 `^` 和 `&` 必须报错。
