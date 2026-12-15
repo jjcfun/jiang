@@ -27,7 +27,10 @@
 已有引用执行 `x$.ref()` 不再增加引用层。定义检查按符号借用类型归组，沿 SSA 使用链检查同型值的用途。
 `jiang.ownership` 绑定目标，`jiang.sema` 按调用位置区分推导和显式实参。
 [混用同一模板签名](../../test/rebuild/run/specialization_reborrow_mixed.jiang)时，仅推导调用重新选择目标。
-显式标注和显式调用要求句柄能按声明权限折叠，权限变化或堆对象投影仍需复核。
+[显式共享引用](../../test/rebuild/run/specialization_narrow.jiang)从独占引用或可写切片取得时，先按原权限重借用，再收窄权限。
+重新推导时同时使用绑定后的操作数与 SSA 结果类型，保留仅由返回位置决定的形参。
+两个借用步骤都参与[冲突检查](../../test/rebuild/fail/specialization_narrow_conflict.jiang)。
+同一符号类型同时要求保留独占权限和收窄权限时，仍需分别复核各处使用。
 [重复调用](../../test/rebuild/run/specialization_reborrow_calls.jiang)共享类型推导结果，各调用仍按原顺序执行。
 [语言设计](../language-design.md)区分源码拼写和泛型归一化。源码禁止直接写出 `&&`、`^^`、`^&` 或 `&^`。
 泛型替换产生的重复同类句柄可以合并，混合的 `^` 和 `&` 必须报错。

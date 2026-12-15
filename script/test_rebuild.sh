@@ -1802,6 +1802,13 @@ src=test/rebuild/run/specialization_reborrow.jiang
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/reborrow.ir")" -eq 3
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@width,' "$work/reborrow.ir")" -eq 4
 
+# 引用和切片收窄权限后复用同一模板，保留每次显式重借用。
+src=test/rebuild/run/specialization_narrow.jiang
+"$JIANGC" --dump-resolution -o "$work/narrow.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/narrow.ir")" -eq 1
+"$JIANGC" --dump-sema -o "$work/narrow.sema" "$src"
+test "$(grep -c 'jiang[.]ownership[.]reborrow_slice(' "$work/narrow.sema")" -eq 4
+
 # 同一签名的显式调用保留绑定，两次推导调用共享重借用后的答案。
 src=test/rebuild/run/specialization_reborrow_mixed.jiang
 "$JIANGC" --dump-resolution -o "$work/reborrow-mixed.ir" "$src"
