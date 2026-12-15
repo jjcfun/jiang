@@ -711,9 +711,11 @@ Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.se
 仅在函数体内引用的实例保留首次使用位置，缺少布局时通过声明宿主检查[实例约束](../../test/rebuild/fail/specialization_local_record.jiang)。
 普通函数和编译期区域从模板的调用点收集[返回记录](../../test/rebuild/run/specialization_record_result.jiang)。
 直接转交的临时值由所有权方言验证唯一使用者和交付路径。写入存储时还需跟踪字段，返回引用仍须验证[来源契约](../../test/rebuild/fail/specialization_record_result.jiang)。
-[借用切片的符号哨兵](../../test/rebuild/run/specialization_sentinel.jiang)按常量声明和元素类型绑定。
-`core.param` 只记录直接引用符号的类型。`jiang.sema` 合并模板与求值区域的依赖，验证哨兵并替换切片类型，
-保留[可写权限和借用来源](../../test/rebuild/fail/specialization_sentinel.jiang)。拥有者的末尾存储仍按具体实例构造。
+[借用切片](../../test/rebuild/run/specialization_sentinel.jiang)与[拥有型切片](../../test/rebuild/run/specialization_storage.jiang)按常量声明和元素类型绑定哨兵。
+`core.param` 记录引用符号或属性的类型，先登记内部类型。仅用于解析调用的实参参与查询，运行期可裁剪。
+`jiang.sema` 合并模板与求值区域的存储依赖，验证拥有者和初值数组使用同一哨兵，保留[借用来源](../../test/rebuild/fail/specialization_sentinel.jiang)。
+[依赖数组](../../test/rebuild/run/specialization_extent.jiang)绑定后检查实际存储大小，按[构造点](../../test/rebuild/fail/specialization_extent.jiang)核对逻辑元素数。
+末项由具体数组布局提供。元素需要按长度展开借用位置或清理时仍按实例重建。
 [字段路径](../../src/compiler/dialect/jiang/ownership/fields.jiang)归并同一根位置下的重复投影。
 清理分支重新取得字段地址，未被读取的字段也按声明逆序清理。
 [混合字段](../../test/rebuild/run/specialization_cleanup_order.jiang)按父路径传播整值移动与覆盖。

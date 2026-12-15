@@ -1705,6 +1705,17 @@ if grep -Eq 'core[.]mem[.](alloc_init|take|load)[(]' "$work/promote.core"; then 
 "$JIANGC" --dump-core -o "$work/borrowed.core" test/rebuild/run/nominal_borrow.jiang
 test "$(grep -c 'core[.]mem[.]alloc_init(' "$work/borrowed.core")" -eq 2
 
+# 数组与拥有型切片共享模板推导，初值和拥有者必须绑定到同一具体哨兵。
+"$JIANGC" --dump-resolution -o "$work/storage.ir" test/rebuild/run/specialization_storage.jiang
+"$JIANGC" --dump-resolution -o "$work/extent.ir" test/rebuild/run/specialization_extent.jiang
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/storage.ir")" -eq 1
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/extent.ir")" -eq 2
+"$JIANGC" --dump-core -o "$work/storage.core" test/rebuild/run/specialization_storage.jiang
+for value in 0 17 23 42; do
+    test "$(grep -c "bits($value)> = core[.]aggregate[.]pack(" "$work/storage.core")" -eq 1
+    test "$(grep -c "bits($value)> = core[.]mem[.]heap_alloc(" "$work/storage.core")" -eq 1
+done
+
 # 同一模板保留一次调用推导，具体调用的返回视图按哨兵实参隔离。
 "$JIANGC" --dump-resolution -o "$work/sentinel.ir" test/rebuild/run/specialization_sentinel.jiang
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/sentinel.ir")" -eq 1

@@ -571,8 +571,11 @@ public struct Frontend: Movable {
             tail = sema.ConstArg.from_data(p.ctx$.mut_ref(), d, element, value);
             if (tail == null) { return null; }
         }
-        // 签名和局部类型都可能依赖长度，实例化时重新计算实际布局、借用位置和清理。
-        if self.active is .some(active) { self.templates.mut_ref_at(active.index).rebuild = true; }
+        // 元素带借用或清理义务时，长度决定位置个数，仍需按具体类型重建。
+        if self.active is .some(active) && (p.dependent(element) || !self.copyable(p, element)
+            || self.needs_drop(p, element) || ownership.loans.width(p.ctx$.ref(), element) != 0) {
+            self.templates.mut_ref_at(active.index).rebuild = true;
+        }
         _ shape = sema.DependentArray(element = element, count = length, sentinel = tail);
         return shape.type_of(p.ctx$.mut_ref());
     }
@@ -607,14 +610,18 @@ public struct Frontend: Movable {
             self.require_rebuild();
             return self.array_layout(p, array);
         }
-        _ stride = p.layout(element).size;
-        _ extra = if tail == null { 0 } else { 1 };
-        _ max = Int(arith.IntegerType.decode(p.ctx$.ref(), p.word)$.some().high_bit() - 1);
-        if (stride > 0 && length > max / stride - extra) {
+        if (!self.valid_storage(p, array)) {
             self.reject(id, "array_length_out_of_range", "array storage exceeds the target address space");
             return null;
         }
         return self.array_layout(p, array);
+    }
+
+    Bool valid_storage(self, convert.Pipeline& p, aggregate.ArrayType array) {
+        _ stride = p.layout(array.element).size;
+        _ extra = if array.sentinel == null { 0 } else { 1 };
+        _ max = Int(arith.IntegerType.decode(p.ctx$.ref(), p.word)$.some().high_bit() - 1);
+        return array.length <= max - extra && (stride == 0 || array.length <= max / stride - extra);
     }
 
     ir.Type array_layout(Self&! self, convert.Pipeline&! p, aggregate.ArrayType array) {
@@ -656,8 +663,6 @@ public struct Frontend: Movable {
             tail = self.slice_sentinel(p, id, view, t, scope, use == .receiver || use == .pattern);
             if (tail == null) { return null; }
         }
-        // 拥有者的初始化还要为具体哨兵分配并写入末尾元素。
-        if owned && tail is .some(value) && value is .symbol_ref(_) { self.require_rebuild(); }
         return self.slice_handle(p, t, tail, owned, writable);
     }
 
@@ -4686,11 +4691,9 @@ public struct Frontend: Movable {
             parameter = c;
         }
         _ request = generics.Evaluation(expression = id, local = parameter, in_unsafe = outer.in_unsafe);
-        _ region = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
+        generics.Checked region! = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
             locals.drops.boundaries$.move(), request);
-        if (!region.template.collect_results(p.ctx$.ref(), p.resolution.matcher$.ref(), self.record_uses$.mut_ref())) {
-            self.require_rebuild();
-        }
+        if (!self.collect_calls(p, region.template$.mut_ref())) { self.require_rebuild(); }
         self.checked.add(region);
         return value;
     }
@@ -4818,12 +4821,30 @@ public struct Frontend: Movable {
         generics.Checked checked! = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
             locals.drops.boundaries$.move());
         if !self.templates.get(index).rebuild
-            && (!checked.template.collect_results(p.ctx$.ref(), p.resolution.matcher$.ref(), self.record_uses$.mut_ref())
+            && (!self.collect_calls(p, checked.template$.mut_ref())
                 || !self.template_dependencies(p, f, start, checked$.mut_ref())) {
             self.templates.mut_ref_at(index).rebuild = true;
         }
         self.record_uses.truncate(start);
         self.checked.add(checked);
+        return true;
+    }
+
+    /// 仅作为调用实参的类型可能既不出现在参数中，也不出现在返回值中。
+    Bool collect_calls(Self&! self, convert.Pipeline& p, sema.specialization.Template&! template) {
+        _ ctx = p.ctx$.ref();
+        for Int i in 0..template.count() {
+            guard template.call_at(ctx, i) is .some(signature) else { continue; }
+            if (!template.collect_results(ctx, i, p.resolution.matcher$.ref(), self.record_uses$.mut_ref())) {
+                return false;
+            }
+            guard func.symbol(ctx, signature) is .some(symbol)
+                && self.symbols.target(symbol) is .function(index)
+                && self.functions.get(index).scope is .some(scope) && scope.binding is .some(binding)
+                else { continue; }
+            template.dependencies.query(ctx, binding.application.arguments);
+        }
+        template.collect_storage(ctx);
         return true;
     }
 
@@ -4835,12 +4856,10 @@ public struct Frontend: Movable {
             self.record_uses.slice()[start..], checked.records$.mut_ref())) {
             return false;
         }
-        _ template = checked.template$.ref();
-        if (!checked.sentinels.collect(p.ctx$.ref(), template.dependencies$.ref())) { return false; }
-        for Int i in 0..template.count() {
-            guard template.evaluation_at(p.ctx$.ref(), i) is .some(site) else { continue; }
+        for Int i in 0..checked.template.count() {
+            guard checked.template.evaluation_at(p.ctx$.ref(), i) is .some(site) else { continue; }
             _ region = self.checked.ref_at(site.region).template$.ref();
-            if (!checked.sentinels.collect(p.ctx$.ref(), region.dependencies$.ref())) { return false; }
+            checked.template.storage.merge(region.storage$.ref());
         }
         if (checked.records.empty()) { return true; }
         _ body = checked.template.source$.ref();
@@ -5184,17 +5203,24 @@ public struct Frontend: Movable {
             items.add(.type_ref(step.formal, t));
         }
         _ start = items.len();
-        if (!self.checked.ref_at(checked).sentinels.bind(p.ctx$.mut_ref(), items$.mut_ref())) {
+        if (!self.checked.ref_at(checked).template.storage.bind(p.ctx$.mut_ref(), items$.mut_ref())) {
             return self.check_concrete(p, f, output);
         }
         for Int i in start..items.len() {
             if items.get(i) is .type_ref(_, t) {
+                if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(a) && !self.valid_storage(p, a) {
+                    return self.check_concrete(p, f, output);
+                }
                 ownership.loans.inherit_relations(p.ctx$.ref(), t, self.contracts.relations$.mut_ref());
             }
         }
         specialization.Plan plan! = specialization.Plan.bound(
             self.checked.ref_at(checked).template$.ref(), items, f.signature);
         ir.Substitution mapping! = ir.Substitution(plan.arguments.inherited());
+        if self.checked.ref_at(checked).template.storage.mismatch(p.ctx$.mut_ref(), mapping$.mut_ref()) is .some(loc) {
+            self.reject_at(loc, "array_literal_length_mismatch", "array literal length does not match the array type");
+            return .failed;
+        }
         // 具体类型会改变回调携带的借用位置，替换类型无法重写契约中的位置编号。
         if (p.substitute(prototype.call, mapping$.mut_ref()) != f.call) {
             return self.check_concrete(p, f, output);
@@ -7355,6 +7381,24 @@ public struct Frontend: Movable {
     }
 
     /// 字面量先按元素类型构造完整数组，长度从所有者的类型中擦除，哨兵保留在物理存储中。
+    /// 字面量决定逻辑长度，哨兵可以依赖模板形参。绑定前不为末项假设具体值。
+    ir.Type? slice_storage(
+        Self&! self, convert.Pipeline&! p, ast.AstId id, mem.Slice owner, Int size
+    ) {
+        if (owner.symbolic()) {
+            _ d = sema.dialect(p.ctx$.mut_ref());
+            _ n = sema.ConstArg.literal(p.ctx$.mut_ref(), d, p.word, UInt64(size))$.some();
+            _ tail = sema.ConstArg.from_data(p.ctx$.mut_ref(), d, owner.element, owner.sentinel$.some())$.some();
+            return sema.DependentArray(element = owner.element, count = n, sentinel = tail).type_of(p.ctx$.mut_ref());
+        }
+        _ array = aggregate.ArrayType(element = owner.element, length = size, sentinel = owner.sentinel);
+        if (!p.dependent(owner.element) && !self.valid_storage(p, array)) {
+            self.reject(id, "array_length_out_of_range", "array storage exceeds the target address space");
+            return null;
+        }
+        return self.array_layout(p, array);
+    }
+
     ir.Value? new_slice(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ir.Type t, mem.Slice owner
@@ -7363,17 +7407,15 @@ public struct Frontend: Movable {
         _ data = self.unit().get(id).data;
         ir.Value initial;
         if data is .array_expr(items) {
-            _ a = aggregate.ArrayType(element = owner.element, length = items.length,
-                sentinel = owner.concrete_sentinel());
-            _ array = self.array_layout(p, a);
+            guard self.slice_storage(p, id, owner, items.length) is .some(array) else { return null; }
             guard self.array_value(p, body, block, locals, id, items, array) is .some(value) else { return null; }
             initial = value;
         } else if data is .literal(lit) && lit.kind == .string_lit && owner.element == p.byte {
             _ bytes = self.store.symbols.text(lit.symbol_id$.some());
-            _ a = aggregate.ArrayType(element = p.byte, length = bytes.length, sentinel = owner.concrete_sentinel());
-            _ array = a.type_of(p.ctx$.mut_ref());
-            _ c = self.constants.byte_array(array, bytes);
-            initial = self.constants.materialize(p, body, block$.get(), c, loc);
+            list.ArrayList<ir.Value> fields! = list.ArrayList<ir.Value>(bytes.length);
+            for b in bytes { fields.add(p.constant(body, block$.get(), p.byte, UInt64(b), loc)); }
+            guard self.slice_storage(p, id, owner, fields.len()) is .some(array) else { return null; }
+            initial = p.pack(body, block$.get(), array, fields.slice(), loc);
         } else {
             self.reject(id, "owned_slice_value_initializer_required", "expected an array or string literal");
             return null;

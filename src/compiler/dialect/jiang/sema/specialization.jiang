@@ -183,42 +183,91 @@ public struct Plan: Movable {
     }
 }
 
-/// 同一参数化定义及其求值区域共用一份按类型去重的哨兵依赖。
-public struct Sentinels: Movable {
-    list.ArrayList<ir.Type> views! = list.ArrayList<ir.Type>();
+/// 模板和求值区域共享存储依赖。类型去重，每个依赖长度的构造点单独校验。
+public struct Storage: Movable {
+    list.ArrayList<ir.Type> types! = list.ArrayList<ir.Type>();
+    list.ArrayList<(ir.Type, Int, ir.Location)> literals! = list.ArrayList<(ir.Type, Int, ir.Location)>();
 
-    public Bool collect(Self&! self, ir.Context& ctx, parametric.Dependencies& deps) {
-        for t in deps.symbol_types() {
-            // 拥有者的完整存储仍需在知道实际哨兵后构造。
-            if mem.Slice.owned(ctx, t) is .some(owner) && owner.symbolic() { return false; }
-            guard mem.Slice.decode(ctx, t) is .some(view) && view.symbolic() else { continue; }
-            self.include(t);
+    Void collect(Self&! self, ir.Context& ctx, parametric.Dependencies& deps) {
+        for t in deps.referencing_types() {
+            if (params.DependentArray.decode(ctx, t) != null) { self.include(t); }
+            if mem.Slice.owned(ctx, t) is .some(owner) && owner.symbolic() { self.include(t); }
+            if mem.Slice.decode(ctx, t) is .some(view) && view.symbolic() { self.include(t); }
         }
-        return true;
     }
 
     Void include(Self&! self, ir.Type t) {
-        for old in self.views.slice() { if (t == old) { return; } }
-        self.views.add(t);
+        for old in self.types.slice() { if (t == old) { return; } }
+        self.types.add(t);
     }
 
-    /// 只替换整个切片类型，常量身份由所属声明和元素类型共同确定。
+    public Void merge(Self&! self, Storage& other) {
+        for t in other.types.slice() { self.include(t); }
+        for item in other.literals.slice() { self.literals.add(item); }
+    }
+
+    Void record_pack(Self&! self, ir.Context& ctx, ir.Type t, Int count, ir.Location loc) {
+        if params.DependentArray.decode(ctx, t) is .some(a) && a.count.bits(ctx) == null {
+            self.literals.add((t, count, loc));
+        }
+    }
+
+    /// 构造操作的输入数不包含哨兵。即使实例无需生成代码，也要检查每个字面量。
+    public ir.Location? mismatch(self, ir.Context&! ctx, ir.Substitution&! mapping) {
+        for item in self.literals.slice() {
+            _ t = mapping.apply(ctx, item[0]);
+            guard aggregate.ArrayType.decode(ctx, t) is .some(a) && a.length == item[1] else { return item[2]; }
+        }
+        return null;
+    }
+
+    aggregate.ArrayType? array(
+        self, ir.Context&! ctx, ir.Substitution&! mapping, params.DependentArray shape
+    ) {
+        _ length = mapping.apply(ctx, shape.count.value);
+        guard params.ConstArg.decode(ctx, .attribute(length)) is .some(count)
+            && count.t == shape.count.t && count.bits(ctx) is .some(n)
+            && arith.IntegerType.decode(ctx, count.t) is .some(word) && n < word.high_bit() else { return null; }
+        _ element = mapping.apply(ctx, shape.element);
+        ir.Parameter? end! = null;
+        if shape.sentinel is .some(tail) {
+            guard self.resolve(ctx, mapping, tail) is .some(actual) && n + 1 < word.high_bit() else { return null; }
+            end = actual.data(ctx);
+        }
+        return aggregate.ArrayType(element = element, length = Int(n), sentinel = end);
+    }
+
+    /// 哨兵身份由声明和元素类型共同确定。
     public Bool bind(self, ir.Context&! ctx, list.ArrayList<ir.Replacement>&! items) {
-        if (self.views.empty()) { return true; }
+        if (self.types.empty()) { return true; }
         ir.Substitution mapping! = ir.Substitution(items.slice());
         _ d = ctx.dialect(0, "jiang.sema");
-        for t in self.views.slice() {
-            _ view = mem.Slice.decode(ctx, t)$.some();
+        for t in self.types.slice() {
+            if params.DependentArray.decode(ctx, t) is .some(a) {
+                guard self.array(ctx, mapping$.mut_ref(), a) is .some(array) else { return false; }
+                _ actual = array.type_of(ctx);
+                if (!mapping.bind(t, actual)) { return false; }
+                items.add(.type_ref(t, actual));
+                continue;
+            }
+            _ owner = mem.Slice.owned(ctx, t);
+            _ view = if owner is .some(slice) { slice } else { mem.Slice.decode(ctx, t)$.some() };
             guard params.ConstArg.from_data(ctx, d, view.element, view.sentinel$.some()) is .some(formal)
-                else { return false; }
-            _ value = mapping.apply(ctx, formal.value);
-            guard params.ConstArg.decode(ctx, .attribute(value)) is .some(actual)
-                && actual.symbol(ctx) == null && actual.t == mapping.apply(ctx, view.element)
-                && aggregate.valid_sentinel(ctx, actual.t, actual.data(ctx)) else { return false; }
+                && self.resolve(ctx, mapping$.mut_ref(), formal) is .some(actual) else { return false; }
             _ bound = mem.Slice(element = actual.t, writable = view.writable, sentinel = actual.data(ctx));
-            items.add(.type_ref(t, bound.type_of(ctx)));
+            _ result = if owner == null { bound.type_of(ctx) } else { bound.owner(ctx) };
+            if (!mapping.bind(t, result)) { return false; }
+            items.add(.type_ref(t, result));
         }
         return true;
+    }
+
+    params.ConstArg? resolve(self, ir.Context&! ctx, ir.Substitution&! mapping, params.ConstArg formal) {
+        _ value = mapping.apply(ctx, formal.value);
+        guard params.ConstArg.decode(ctx, .attribute(value)) is .some(actual)
+            && actual.symbol(ctx) == null && actual.t == mapping.apply(ctx, formal.t)
+            && aggregate.valid_sentinel(ctx, actual.t, actual.data(ctx)) else { return null; }
+        return actual;
     }
 }
 
@@ -229,10 +278,13 @@ public struct Template: Movable {
     list.ArrayList<Int> projections;
     ir.OperationName call;
     ir.OperationName? evaluation;
-    public parametric.Dependencies dependencies;
+    public parametric.Dependencies dependencies!;
+    public Storage storage!;
 
     public init(self, ir.Context& ctx, ir.OperationName call, ir.Body body) {
         _ d = ctx.signature(call).dialect;
+        _ pack = ctx.lookup_operation(d, "pack");
+        Storage storage! = Storage();
         _ constant = ctx.lookup_operation(d, "const_read");
         _ evaluation = ctx.lookup_operation(d, "comptime_read");
         self.call = call;
@@ -247,10 +299,15 @@ public struct Template: Movable {
             _ op = self.source.operation(i);
             _ layout = deps.record(ctx, self.source$.ref(), i);
             _ name = ctx.prototype(self.source.name(op));
+            if (name == pack) {
+                _ t = self.source.type_of(self.source.result(op));
+                storage.record_pack(ctx, t, self.source.input_count(op), self.source.location(op));
+            }
             if (name == call || name == constant || layout || name == evaluation) { sites.add(i); }
             else if (self.source.attrs(op).length == 1 && ctx.is_dialect(ctx.signature(name).dialect, 0, "jiang.place")
                 && string.equal(ctx.operation_name(name), "index")) { projections.add(i); }
         }
+        self.storage = storage;
         self.dependencies = deps;
         self.projections = projections;
         self.sites = sites;
@@ -258,26 +315,39 @@ public struct Template: Movable {
 
     public Int count(self) { return self.sites.len(); }
 
-    /// 调用结果可能是函数体中唯一提及某个记录的位置。借用切片的哨兵由类型依赖单独绑定。
+    /// 调用结果可能是函数体中唯一提及某个记录的位置。参数化存储由类型依赖单独绑定。
     public Bool collect_results(
-        self, ir.Context& ctx, inference.TypeMatcher& matcher, list.ArrayList<(ir.Type, ir.Location)>&! uses
+        self, ir.Context& ctx, Int site, inference.TypeMatcher& matcher, list.ArrayList<(ir.Type, ir.Location)>&! uses
     ) {
-        for index in self.sites.slice() {
-            _ op = self.source.operation(index);
-            if (ctx.prototype(self.source.name(op)) != self.call) { continue; }
-            _ signature = ctx.signature(self.source.name(op));
-            for Int i in 0..signature.outputs {
-                _ t = ctx.output(signature, i);
-                if (!matcher.dependent(ctx, t, true)) { continue; }
-                if mem.Slice.decode(ctx, t) is .some(view) && view.symbolic() {
-                    if (matcher.dependent(ctx, view.element, true)) { return false; }
-                    continue;
-                }
-                if (aggregate.identity(ctx, t) == null) { return false; }
-                uses.add((t, self.source.location(op)));
+        _ op = self.source.operation(self.sites.get(site));
+        _ signature = ctx.signature(self.source.name(op));
+        for Int i in 0..signature.outputs {
+            _ t = ctx.output(signature, i);
+            if (!matcher.dependent(ctx, t, true)) { continue; }
+            if params.DependentArray.decode(ctx, t) is .some(a) {
+                if (matcher.dependent(ctx, a.element, true)) { return false; }
+                continue;
             }
+            _ owner = mem.Slice.owned(ctx, t);
+            _ slice = if owner == null { mem.Slice.decode(ctx, t) } else { owner };
+            if slice is .some(view) && view.symbolic() {
+                if (matcher.dependent(ctx, view.element, true)) { return false; }
+                continue;
+            }
+            if (aggregate.identity(ctx, t) == null) { return false; }
+            uses.add((t, self.source.location(op)));
         }
         return true;
+    }
+
+    public ir.Attribute? call_at(self, ir.Context& ctx, Int index) {
+        _ op = self.source.operation(self.sites.get(index));
+        if (ctx.prototype(self.source.name(op)) != self.call) { return null; }
+        return self.source.attrs(op)[0];
+    }
+
+    public Void collect_storage(Self&! self, ir.Context& ctx) {
+        self.storage.collect(ctx, self.dependencies$.ref());
     }
 
     public Evaluation? evaluation_at(self, ir.Context& ctx, Int index) {
