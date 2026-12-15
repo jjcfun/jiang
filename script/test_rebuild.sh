@@ -1694,6 +1694,10 @@ awk '
 "$JIANGC" --dump-resolution -o "$work/local-record.ir" test/rebuild/run/specialization_local_record.jiang
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@sink' "$work/local-record.ir")" -eq 1
 
+# 局部写回和直接转交各有一处推导，实例化不应重新选择 sink。
+"$JIANGC" --dump-resolution -o "$work/record-result.ir" test/rebuild/run/specialization_record_result.jiang
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@sink' "$work/record-result.ir")" -eq 2
+
 "$JIANGC" --function width --dump-sema -o "$work/width.sema" test/rebuild/run/generic_function_layout.jiang
 grep -Fq 'core.param.layout(' "$work/width.sema"
 test "$(grep -c 'jiang.sema.comptime_read(' "$work/width.sema")" -eq 2
