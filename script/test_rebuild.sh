@@ -711,6 +711,29 @@ status=0
 "$work/shared" || status=$?
 test "$status" -eq 42
 
+# 类型实参只参与布局或完全未使用时，无需复制该类型的借用和清理逻辑。
+cat > "$work/usage.jiang" <<'EOF'
+Int unused<T>() { 1 }
+Int layout<T>() { T$.size() }
+Int deferred<T>() { comptime { T$.size() } }
+Int main() {
+    Int a = unused<Int[]>() + unused<Int[]&>() + unused<Int^>() + unused<Int&>();
+    Int b = layout<Int&>() + layout<Int^>() + layout<Int[]&>();
+    Int c = deferred<Int&>() + deferred<Int^>() + deferred<Int[]&>();
+    assert(a == 4 && b == 4 * Int$.size() && b == c);
+    42
+}
+EOF
+"$JIANGC" --emit-llvm -o "$work/usage.ll" "$work/usage.jiang"
+test "$(grep -c '^define internal i64 ' "$work/usage.ll")" -eq 6
+"$JIANGC" -o "$work/usage" "$work/usage.jiang"
+status=0
+"$work/usage" || status=$?
+test "$status" -eq 42
+echo 'Int size<T>() { T$.size() } Int main() { size<Int[]>() }' > "$work/unsized.jiang"
+if "$JIANGC" --check "$work/unsized.jiang" 2>"$work/unsized.err"; then exit 1; fi
+grep -qx generic_constraint_not_satisfied "$work/unsized.err"
+
 # 仅发射 main、invoke 和被取址的 twice。求值包装函数的未执行分支没有运行期依赖。
 "$JIANGC" --emit-llvm -o "$work/reachable.ll" test/rebuild/run/comptime_reachable.jiang
 test "$(grep -c '^define internal ' "$work/reachable.ll")" -eq 3
