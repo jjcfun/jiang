@@ -9850,8 +9850,9 @@ public struct Frontend: Movable {
         self, convert.Pipeline&! p, ir.Type t, ast.AstId name, ir.Symbol[]& scopes,
         list.ArrayList<ir.Symbol>&! heads
     ) {
-        _ op = p.members.request(p.ctx$.mut_ref(), t, self.current, scopes, self.spelling(name), self.location(name));
-        return p.members.resolve(p.ctx$.mut_ref(), self.symbols.table$.ref(), op, heads);
+        _ op = p.resolution.request(p.ctx$.mut_ref(), t, self.current, scopes,
+            self.spelling(name), self.location(name));
+        return p.resolution.resolve(p.ctx$.mut_ref(), self.symbols.table$.ref(), op, heads);
     }
 
     /// 前端只展开适用的扩展作用域。候选名称、可见性与重载链查询由语义方言执行。
@@ -11700,12 +11701,17 @@ public struct Frontend: Movable {
 
     Bool register(Self&! self, convert.Pipeline&! p, Int first, Int start) {
         self.symbols.open(p.ctx$.mut_ref(), self.graph.count());
-        self.symbols.prelude = self.graph.core_traits;
+        self.symbols.table.prelude = self.graph.core_traits;
         if (first == 0) {
             // Char 保留独立的类型身份，复用名义标签的 UInt32 表示和比较。
             _ symbol = self.symbols.declare(p.ctx$.mut_ref(), 0, "builtin.Char", .missing, false)$.some();
             _ tag = aggregate.Tag(symbol = symbol, storage = p.scalar("UInt32")$.some());
             p.character = tag.type_of(p.ctx$.mut_ref());
+        }
+        for edge in self.graph.imports.slice()[start..] {
+            if (!edge.flatten) { continue; }
+            self.symbols.aliases.add(names.Alias(owner = edge.owner, name = edge.path, path = edge.path,
+                exported = edge.exported, flatten = true, imported = edge.target));
         }
         for Int owner in first..self.graph.count() {
             self.current = owner;
@@ -11850,55 +11856,60 @@ public struct Frontend: Movable {
         return self.forward_alias(p, binding, resolved);
     }
 
-    /// 只在名称传播已经停止时沿同模块的别名链检查。缺失的外部声明仍按原路径诊断。
-    Bool alias_cycle(self, names.Alias pending) {
-        names.Alias current! = pending;
-        for Int n in 0..self.symbols.aliases.len() {
-            _ path = self.spelling(current.path);
-            names.Alias? next! = null;
-            for entry in self.symbols.aliases.slice() {
-                if (entry.owner != pending.owner || !string.equal(self.spelling(entry.name), path)) { continue; }
-                next = entry;
-                break;
+    Bool resolve_alias(Self&! self, convert.Pipeline&! p, Int index) {
+        _ binding = self.symbols.aliases.get(index);
+        self.current = binding.owner;
+        _ op = self.symbols.work.operation(index);
+        if self.symbols.work.imported(p.ctx$.ref(), p.resolution.graph$.ref(), index) is .some(owner) {
+            self.symbols.work.exports(index, owner);
+            if (!self.symbols.expand(p.ctx$.mut_ref(), binding.owner, owner, binding.exported)) {
+                return self.reject(binding.path, "duplicate_declaration", "conflicting wildcard import");
             }
-            guard next is .some(binding) else { return false; }
-            if (binding.name == pending.name) { return true; }
-            current = binding;
+            p.resolution.paths.bind(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(), op, .integer(owner));
+            return true;
         }
+        _ result = self.symbols.work.resolve(p.ctx$.ref(), p.resolution.graph$.ref(),
+            self.symbols.table$.ref(), index);
+        if result is .found(symbol) {
+            _ target = self.symbols.target(symbol);
+            if target is .missing {
+                p.resolution.paths.reopen(p.ctx$.ref(), p.resolution.graph$.mut_ref(), op);
+                return true;
+            }
+            if binding.flatten && target is .module_ref(owner) { self.symbols.work.exports(index, owner); }
+            if (!self.forward_alias(p, binding, target)) { return false; }
+            p.resolution.paths.bind(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(), op, .symbol_ref(symbol));
+        } else if result is .missing && self.unit().get(binding.path).data is .named_type(named)
+            && p.scalar(self.spelling(named.path)) is .some(t) {
+            if (!self.forward_alias(p, binding, .type_alias(t))) { return false; }
+            p.resolution.paths.bind(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(), op, .type_ref(t));
+        } else { p.resolution.paths.reopen(p.ctx$.ref(), p.resolution.graph$.mut_ref(), op); }
         return true;
     }
 
-    /// 只传播已解析的公开声明，直到名称表和可见性稳定。文件环无需递归展开。
+    /// 同一操作只在依赖变化时重新入队。通配导入订阅目标模块公开名称的变化。
     Bool forward_aliases(Self&! self, convert.Pipeline&! p, Bool partial = false) {
-        while true {
-            _ before = self.symbols.table.revision;
-            names.Alias? pending! = null;
-            for edge in self.graph.imports.slice() {
-                if (!edge.flatten) { continue; }
-                self.current = edge.owner;
-                if (!self.symbols.expand(p.ctx$.mut_ref(), edge.owner, edge.target, edge.exported)) {
-                    return self.reject(edge.path, "duplicate_declaration", "conflicting wildcard import");
-                }
-            }
-            for Int i in 0..self.symbols.aliases.len() {
-                _ binding = self.symbols.aliases.get(i);
-                self.current = binding.owner;
-                _ target = self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, binding.path);
-                if target is .missing && self.unit().get(binding.path).data is .named_type(named)
-                    && p.scalar(self.spelling(named.path)) is .some(t) {
-                    if (!self.forward_alias(p, binding, .type_alias(t))) { return false; }
-                    continue;
-                }
-                if (target is .missing || target is .hidden) { pending = binding; continue; }
-                if (!self.forward_alias(p, binding, target)) { return false; }
-            }
-            if (before != self.symbols.table.revision) { continue; }
-            if (partial || self.selections.len() != 0) { return true; }
-            guard pending is .some(binding) else { return true; }
+        while self.symbols.work.len() < self.symbols.aliases.len() {
+            _ binding = self.symbols.aliases.get(self.symbols.work.len());
             self.current = binding.owner;
-            _ unresolved = self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, binding.path);
-            if unresolved is .hidden { return self.reject(binding.path, "private_access", "alias target is private"); }
-            if (self.alias_cycle(binding)) {
+            _ loc = self.location(binding.path);
+            self.symbols.enqueue(p.ctx$.mut_ref(), self.graph, p.resolution.graph$.mut_ref(), p.resolution.block,
+                p.resolution.paths, loc);
+        }
+        while self.symbols.work.next() is .some(index) {
+            if (!self.resolve_alias(p, index)) { return false; }
+        }
+        if (partial || self.selections.len() != 0) { return true; }
+        Int cursor! = self.symbols.work.len();
+        while cursor > 0 {
+            cursor -= 1;
+            if (p.resolution.graph.name(self.symbols.work.operation(cursor)) == p.resolution.paths.bound) { continue; }
+            _ binding = self.symbols.aliases.get(cursor);
+            self.current = binding.owner;
+            if (self.symbols.work.hidden(cursor)) {
+                return self.reject(binding.path, "private_access", "alias target is private");
+            }
+            if (self.symbols.work.cyclic(p.ctx$.ref(), p.resolution.graph$.ref(), cursor)) {
                 return self.reject(binding.path, "cyclic_alias_definition", "cyclic alias definition");
             }
             return self.reject(binding.path, "unresolved_value", "unresolved alias");
@@ -11975,8 +11986,8 @@ public struct Frontend: Movable {
         _ mode = if output == .resolution { Output.check } else { output };
         if (!self.compile_module(p$.mut_ref(), mode, text, selected)) { return false; }
         if (output == .resolution) {
-            assert(ir.verify(p.ctx$.ref(), p.members.graph$.ref()) == null);
-            text.append(ir.format_body(p.ctx$.ref(), p.members.graph$.ref()).bytes());
+            assert(ir.verify(p.ctx$.ref(), p.resolution.graph$.ref()) == null);
+            text.append(ir.format_body(p.ctx$.ref(), p.resolution.graph$.ref()).bytes());
         }
         return true;
     }

@@ -1,0 +1,211 @@
+#doc(module)
+    模块别名按路径查询符号。未解析的路径订阅缺少的名称，新增声明或公开可见性变化后重试原操作。
+    模块展开另行订阅导出集，普通别名无需等待整个模块完成。
+#end
+
+import ir;
+alias symbols = import "./symbols.jiang";
+alias list = import "../../../support/list.jiang";
+alias map = import "../../../support/map.jiang";
+alias hash = import "../../../support/hash.jiang";
+alias string = import "../../../support/string.jiang";
+
+Int verify_path(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    if (attrs.length != 1) { return 1; }
+    _ d = ctx.signature(op).dialect;
+    if (ctx.dialect_of(attrs[0]).index != d.index || !string.equal(ctx.attribute_name(attrs[0]), "path")) {
+        return 1;
+    }
+    _ args = ctx.arguments(attrs[0]);
+    guard args.length >= 3 && args[0] is .integer(owner) && owner >= 0 else { return 2; }
+    for Int i in 1..args.length {
+        if i == 2 && args.length == 3 && args[i] is .integer(module_id) && module_id >= 0 { continue; }
+        guard args[i] is .attribute(name) && ctx.dialect_of(name).index == d.index
+            && ctx.arguments(name).length == 0 && ctx.attribute_name(name).length != 0 else { return 3; }
+    }
+    return 0;
+}
+
+Int verify_binding(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    if (attrs.length != 2 || verify_path(ctx, op, attrs[..1]) != 0) { return 1; }
+    if (ctx.dialect_of(attrs[1]).index != ctx.signature(op).dialect.index
+        || !string.equal(ctx.attribute_name(attrs[1]), "target")) { return 2; }
+    _ args = ctx.arguments(attrs[1]);
+    if (args.length != 1) { return 3; }
+    _ path = ctx.arguments(attrs[0]);
+    if path[2] is .integer(module_id) {
+        if args[0] is .integer(target) && target == module_id { return 0; }
+        return 3;
+    }
+    if (!(args[0] is .symbol_ref(_) || args[0] is .type_ref(_))) { return 3; }
+    return 0;
+}
+
+public struct Ops: Copyable {
+    public ir.OperationName request;
+    public ir.OperationName bound;
+
+    public Ops define(ir.Context&! ctx, ir.Dialect d) {
+        ir.Type[0] empty = [];
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> path = verify_path;
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> binding = verify_binding;
+        _ request = if ctx.lookup_operation(d, "alias_path") is .some(op) { op } else {
+            ctx.define(d, "alias_path", .effectful, empty[..], empty[..], verifier = path)$.some()
+        };
+        _ bound = if ctx.lookup_operation(d, "alias_bound") is .some(op) { op } else {
+            ctx.define(d, "alias_bound", .effectful, empty[..], empty[..], verifier = binding)$.some()
+        };
+        return Ops(request = request, bound = bound);
+    }
+
+    public ir.Parameter spelling(self, ir.Context&! ctx, UInt8[]& name) {
+        ir.Parameter[0] empty = [];
+        return .attribute(ctx.attribute(ctx.signature(self.request).dialect, name, empty[..]));
+    }
+
+    public ir.Operation append(
+        self, ir.Context&! ctx, ir.Body&! graph, ir.Block block, ir.Parameter[]& path, ir.Location loc
+    ) {
+        _ d = ctx.signature(self.request).dialect;
+        ir.Attribute[1] attrs = [ctx.attribute(d, "path", path)];
+        ir.Value[0] empty = [];
+        return graph.append(ctx, block, self.request, empty[..], loc, attrs[..]);
+    }
+
+    public Void reopen(self, ir.Context& ctx, ir.Body&! graph, ir.Operation op) {
+        if (graph.name(op) == self.request) { return; }
+        ir.Attribute[1] attrs = [graph.attrs(op)[0]];
+        assert(graph.refine(ctx, op, self.request, attrs[..]));
+    }
+
+    public Void bind(self, ir.Context&! ctx, ir.Body&! graph, ir.Operation op, ir.Parameter target) {
+        _ d = ctx.signature(self.request).dialect;
+        ir.Parameter[1] args = [target];
+        ir.Attribute[2] attrs = [graph.attrs(op)[0], ctx.attribute(d, "target", args[..])];
+        assert(graph.refine(ctx, op, self.bound, attrs[..]));
+    }
+}
+
+struct Query: Copyable {
+    ir.Operation op;
+    Bool queued! = true;
+    Bool hidden! = false;
+}
+
+/// 哈希只用于唤醒。即使键冲突也会重新核对完整作用域和名称，不能据此选择符号。
+UInt64 key(Int owner, UInt8[]& name) {
+    hash.WyHasher h! = hash.WyHasher();
+    h.write(UInt64(owner));
+    h.write(name);
+    return h.finish();
+}
+
+public struct Worklist: Movable {
+    list.ArrayList<Query> queries! = list.ArrayList<Query>();
+    map.WyHashMap<UInt64, list.ArrayList<Int>> waiting! = map.WyHashMap<UInt64, list.ArrayList<Int>>();
+    list.ArrayList<Int> ready! = list.ArrayList<Int>();
+    Int cursor! = 0;
+
+    public Int len(self) { return self.queries.len(); }
+    public ir.Operation operation(self, Int index) { return self.queries.get(index).op; }
+    public Bool hidden(self, Int index) { return self.queries.get(index).hidden; }
+
+    public Void add(Self&! self, ir.Operation op) {
+        self.ready.add(self.queries.len());
+        self.queries.add(Query(op = op));
+    }
+
+    public Int? next(Self&! self) {
+        if (self.cursor == self.ready.len()) {
+            self.ready.clear();
+            self.cursor = 0;
+            return null;
+        }
+        _ index = self.ready.get(self.cursor);
+        self.cursor += 1;
+        self.queries.mut_ref_at(index).queued = false;
+        return index;
+    }
+
+    Void depend(Self&! self, Int index, Int owner, UInt8[]& name) {
+        list.ArrayList<Int>&! entries = self.waiting.get_or_insert(key(owner, name), list.ArrayList<Int>());
+        // 唤醒时按 queued 去重，登记同一名称的多个使用点无需逐项扫描。
+        if (!entries.empty() && entries.last() == index) { return; }
+        entries.add(index);
+    }
+
+    /// 空名称代表整个模块的导出集。只有通配别名订阅它。
+    public Void exports(Self&! self, Int index, Int owner) { self.depend(index, owner, ""); }
+
+    Void wake(Self&! self, UInt64 id) {
+        guard self.waiting.take(id) is .some(entries) else { return; }
+        for index in entries.slice() {
+            if (self.queries.get(index).queued) { continue; }
+            self.queries.mut_ref_at(index).queued = true;
+            self.ready.add(index);
+        }
+    }
+
+    public Void changed(Self&! self, Int owner, UInt8[]& name, Bool exported) {
+        if (self.waiting.empty()) { return; }
+        self.wake(key(owner, name));
+        if (exported) { self.wake(key(owner, "")); }
+    }
+
+    /// 直接导入已由模块加载器选定文件，不经过名称查找。
+    public Int? imported(self, ir.Context& ctx, ir.Body& graph, Int index) {
+        _ path = ctx.arguments(graph.attrs(self.operation(index))[0]);
+        if path[2] is .integer(module_id) { return module_id; }
+        return null;
+    }
+
+    /// 停滞后只为出错模块建立一次局部索引，沿单段名称路径区分缺少声明与依赖环。
+    public Bool cyclic(self, ir.Context& ctx, ir.Body& graph, Int index) {
+        _ owner = ctx.arguments(graph.attrs(self.operation(index))[0])[0];
+        map.WyHashMap<Int, Int> names! = map.WyHashMap<Int, Int>();
+        for Int i in 0..self.len() {
+            _ path = ctx.arguments(graph.attrs(self.operation(i))[0]);
+            if path[0] == owner && path[1] is .attribute(name) && !names.has(name.index) {
+                names.set(name.index, i);
+            }
+        }
+        Int current! = index;
+        for Int i in 0..names.len() {
+            _ path = ctx.arguments(graph.attrs(self.operation(current))[0]);
+            guard path.length == 3 && path[2] is .attribute(name)
+                && names.get(name.index) is .some(next) else { return false; }
+            current = next$.get();
+            if (current == index) { return true; }
+        }
+        return true;
+    }
+
+    /// 首段允许隐式导入，后续段只查公开声明。保留首段的本地依赖以发现迟到的遮蔽。
+    public symbols.Lookup resolve(
+        Self&! self, ir.Context& ctx, ir.Body& graph, symbols.Symbols& table, Int index
+    ) {
+        _ path = ctx.arguments(graph.attrs(self.operation(index))[0]);
+        guard path[0] is .integer(root) else { return .missing; }
+        Int owner! = root;
+        self.queries.mut_ref_at(index).hidden = false;
+        for Int i in 2..path.length {
+            guard path[i] is .attribute(part) else { return .missing; }
+            _ name = ctx.attribute_name(part);
+            symbols.Lookup found! = table.in_module(ctx, owner, name, i != 2);
+            if found is .missing && i == 2 && table.prelude is .some(core) && core != owner {
+                self.depend(index, owner, name);
+                owner = core;
+                found = table.in_module(ctx, owner, name, true);
+            }
+            guard found is .found(symbol) else {
+                self.depend(index, owner, name);
+                self.queries.mut_ref_at(index).hidden = found is .hidden;
+                return found;
+            }
+            if (i + 1 == path.length) { return found; }
+            guard table.module_of(symbol) is .some(next) else { return .missing; }
+            owner = next;
+        }
+        return .missing;
+    }
+}

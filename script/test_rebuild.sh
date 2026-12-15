@@ -1258,6 +1258,10 @@ test ! -e "$work/no-global"
 
 deferred=test/rebuild/run/deferred.jiang
 "$JIANGC" --function choose --dump-sema -o "$work/deferred.sema" "$deferred"
+aliases=test/rebuild/run/module_conditional.jiang
+"$JIANGC" --dump-resolution -o "$work/aliases.ir" "$aliases"
+grep -Eq 'alias_bound.*#jiang.sema.next, #jiang.sema.selected, #jiang.sema.value>.*::@value>' "$work/aliases.ir"
+if grep -Fq 'jiang.sema.alias_path(' "$work/aliases.ir"; then exit 1; fi
 members=test/rebuild/run/extension_priority.jiang
 "$JIANGC" --function main --dump-resolution -o "$work/members.ir" "$members"
 grep -Eq 'jiang.sema.member_set.*#jiang.sema.candidates<@Box.*@extend\.0.*@extend\.1' "$work/members.ir"
