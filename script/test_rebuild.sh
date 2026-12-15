@@ -1125,8 +1125,20 @@ test "$(grep -c '^jiang.sema.func(' "$work/writeback.sema")" -eq 1
 test "$(grep -c 'jiang.sema.call(' "$work/writeback.sema")" -eq 2
 "$JIANGC" --emit-llvm -o "$work/writeback.ll" "$writeback"
 grep -Eq '^define internal ptr @[.]jiang[.]f[0-9]+[(]ptr %v0, ptr %v1[)]' "$work/writeback.ll"
-if "$JIANGC" --function main --check test/rebuild/fail/writeback_bad.jiang 2>"$work/writeback.err"; then exit 1; fi
+# 只查询调用方不检查被调方的局部逃逸。完整检查仍须拒绝该实现。
+"$JIANGC" --function main --check test/rebuild/fail/writeback_bad.jiang
+if "$JIANGC" --check test/rebuild/fail/writeback_bad.jiang 2>"$work/writeback.err"; then exit 1; fi
 grep -qx borrowed_value_escape "$work/writeback.err"
+if "$JIANGC" --function reset --check test/rebuild/fail/bound_field_missing_slice.jiang 2>"$work/missing.err"; then
+  exit 1
+fi
+grep -qx implicit_lifetime_contract_requires_attribute "$work/missing.err"
+for sample in direct extern_y; do
+  if "$JIANGC" --function exercise --check "test/rebuild/fail/bound_field_$sample.jiang" 2>"$work/field.err"; then
+    exit 1
+  fi
+  grep -qx mutable_borrow_conflict "$work/field.err"
+done
 "$JIANGC" --function projected_return_targets --check test/lang/lifetime/check/projected_return_life_target.jiang
 
 rebound=test/rebuild/run/rebound_forward.jiang
@@ -1198,7 +1210,7 @@ grep -Fq 'jiang.ownership.pointee(' "$work/owner.sema"
 test "$(grep -Fc 'jiang.ownership.drop(' "$work/owner.sema")" -eq 2
 test "$(grep -Fc 'core.func.call(' "$work/owner.core")" -eq 2
 test "$(grep -Fc 'llvm.heap_free(' "$work/owner.llvm")" -eq 2
-if "$JIANGC" --function main --check test/lang/ownership/fail/owner_borrow_external_store.jiang \
+if "$JIANGC" --function overwrite --check test/lang/ownership/fail/owner_borrow_external_store.jiang \
   2>"$work/owner-store.err"; then exit 1; fi
 grep -qx borrowed_value_escape "$work/owner-store.err"
 if "$JIANGC" --function escape --check test/lang/ownership/fail/owner_default_init_borrow_escape.jiang \
@@ -1596,7 +1608,7 @@ grep -Eq 'call ptr %v[0-9]+[(]ptr %v[0-9]+, ptr %v[0-9]+[)]' "$work/callback.ll"
 
 # 回调写回经各方言转换保留在指针上。经过高阶转发，运行时仍只传目标地址和切片。
 src_write=test/rebuild/run/pointer_write_explicit.jiang
-write='#jiang.ownership.writeback<#jiang.ownership.write<0, 1, #jiang.sema.param<1, 0>>>'
+write='#jiang.sema.life<#jiang.sema.flow<#jiang.sema.param<1, 0>, #jiang.sema.param<0, 1>>>'
 for stage in sema core llvm; do
     "$JIANGC" --function exercise --dump-"$stage" -o "$work/write.$stage" "$src_write"
     grep -Fq "$write" "$work/write.$stage"
@@ -1951,7 +1963,7 @@ if grep -Eq '@(malloc|free)\(' "$work/stack.ll"; then exit 1; fi
 "$JIANGC" --dump-sema -o "$work/contract.sema" test/rebuild/run/closure_contract.jiang
 test "$(grep -Ec 'func\(\) #core.func.signature<@lambda.*#jiang.sema.param<2, 0>' "$work/contract.sema")" -eq 3
 "$JIANGC" --dump-sema -o "$work/write.sema" test/rebuild/run/closure_contract_write.jiang
-grep -Fq '#jiang.ownership.write<1, 1, #jiang.sema.param<2, 0>>' "$work/write.sema"
+grep -Fq '#jiang.sema.flow<#jiang.sema.param<2, 0>, #jiang.sema.param<1, 1>>' "$work/write.sema"
 
 src=test/rebuild/run/callable_owner.jiang
 "$JIANGC" --dump-sema -o "$work/callable.ir" "$src"

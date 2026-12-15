@@ -362,7 +362,7 @@ done
 - [同步 `RawFn`](../../test/rebuild/run/raw_fn_eval.jiang) 用 `!core.func.pointer` 表示结果、有序形参和调用效果。
   [函数值选择](../../src/compiler/dialect/jiang/sema/overload.jiang)将查询图中的 `jiang.sema.function_ref`
   按有序形参、结果、调用效果和声明契约解析为 `jiang.sema.selected_ref`。试探不登记借用来源，未命中时保留请求。
-  实际取值只有一个声明时沿用其类型，在使用点检查不匹配。选中后登记契约和写回摘要。
+  实际取值只有一个声明时沿用其类型，在使用点检查不匹配。选中后登记声明契约。
   函数体中的 `jiang.sema.address` 取得函数地址，`call_indirect` 将函数值作为首个操作数。
   两者沿用 `core.func` 与 LLVM 的转换路径。编译期按签名找到同一份函数体，函数地址不能随常量离开求值区域。
   [独占实参](../../test/rebuild/fail/raw_fn_overlap.jiang)和直接调用共用冲突检查。
@@ -370,8 +370,7 @@ done
   裸指针按值保存。[同步 Fn](../../test/rebuild/run/closure_abi.jiang) 用擦除借用与只读函数表统一调用。
   `Fn(raw)` 将动态函数指针放入环境。适配入口恢复具体环境，原 lambda 保留有类型的隐藏形参。
   [回调契约](../../test/rebuild/run/closure_contract.jiang)在构造入口时统一调整参数位置，具体入口与表中入口共用映射。
-  [裸函数适配](../../test/rebuild/run/closure_contract_write.jiang)按实际写回更新字段来源，解除旧版本的限制。
-  0.6.1 在这一用例中继续限制旧来源，并允许修改[仍被借用的新来源](../../test/rebuild/fail/closure_contract_write.jiang)。
+  [裸函数适配](../../test/rebuild/fail/bound_field_closure.jiang)按同一签名保护可能写入的来源。
   [堆上的 Fn](../../test/rebuild/run/closure_heap.jiang) 直接拥有环境，借用调用，按函数表清理捕获值并释放存储。
   [FnOnce](../../test/rebuild/run/closure_once.jiang) 调用时消费环境，捕获字段复用局部清理。未调用时沿函数表清理。
   异步和 send 保证尚未接入。
@@ -380,10 +379,9 @@ done
   声明名解析为参数与借用位置，普通函数指针保留首参数的[内部区域](../../test/rebuild/run/named_callback_field.jiang)。
   契约与方法指针共用同一表示。传递函数值时检查契约，声明重载时忽略契约。
   裸 `RawFn` 的默认返回契约为空，推导的函数指针保留原契约。
-- [借用字段写回](../../test/rebuild/run/pointer_write_explicit.jiang)从函数体推导。
-  `#jiang.ownership.writeback` 记录被写入的形参位置、可能来源和原有声明契约。
-  [高阶调用](../../test/rebuild/run/pointer_write_forward.jiang)按原声明和实参签名复用函数实例，
-  在实际写回约束下检查函数体。LLVM 仍只传函数地址和原有实参。
+- 声明了[独占参数内部区域约束](ownership.md#形参之间的寿命约束)时，调用方按签名保留新旧借用。
+  函数体逐个检查正常出口，拒绝未声明的参数来源。
+  LLVM 仍只传函数地址和原有实参。
 - [内联函数](../../test/rebuild/run/inline_callback.jiang)的 `@inline` 与 `@inline(always)` 在定义上保留
   `#core.func.alwaysinline`，发射 LLVM 时写为 `alwaysinline`。取址、调用和函数指针类型只携带原签名。
 - [不安全回调](../../test/rebuild/run/fn_effect_eval.jiang)的签名和指针类型都带有 `#core.func.unsafe`。

@@ -93,18 +93,14 @@
 来源为形参对应的内部位置。通过解引用、字段投影、移动和临时重借用回到同一存储。
 独占引用的地址与内部来源分开传递，移动、传参和返回时读取当前字段版本。
 
-只有实际修改的字段才需要写回摘要。所有正常出口共用构造器的来源追踪规则。
-在[条件写回](../../test/rebuild/run/writeback_drop_old.jiang)中，没有执行赋值的路径保留入口版本。
-确定覆盖结束旧版本。清空可选引用时，即使没有新来源也要记录覆盖。
-[交换两个参数的字段](../../test/rebuild/run/writeback_exchange.jiang)时，各写回都使用调用前的实参，
-随后在同一调用点生效。普通返回值使用独立的声明契约。
+函数定义端对每个正常出口检查传出字段的可能来源。保留原字段允许，写入其他参数的借用则必须有
+覆盖对应区域的约束。未声明契约时在函数名报告 `implicit_lifetime_contract_requires_attribute`，
+[显式空契约](../../test/rebuild/fail/bound_field_missing_empty.jiang)或不匹配的契约报
+`writeback_lifetime_source_not_allowed`。仅在函数体内暂存且返回前已覆盖的来源不传播到调用方。
 
-[函数指针](../../test/rebuild/run/pointer_write_result.jiang)与非捕获 lambda 在取址时保留写回摘要。
-间接调用的首个操作数是函数值。读写位置都按逻辑形参编号，映射到操作数时统一跳过函数值。
-[高阶函数](../../test/rebuild/fail/pointer_write_inside.jiang)接收有写回的回调时，要重新检查函数体内的访问，
-并推导调用者可见的字段来源。同一函数接受相同写回行为的回调时共用一次检查。
-局部指针可以换成[同一契约的函数](../../test/rebuild/run/pointer_write_reassign.jiang)。
-将写回信息丢弃的[函数指针返回](../../test/rebuild/fail/pointer_write_erasure.jiang)会被拒绝。
+调用方只读取签名。函数指针和闭包沿用声明的参数约束，隐藏环境参数只改变入口的参数编号。
+[跨包调用](../../test/rebuild/fail/bound_field_package/main.jiang)不要求访问实现。调用可能保留原字段，
+即使函数体清空或替换字段，调用方也不能借此提前解除原借用。
 
 ### 重新绑定后的目标
 
@@ -126,19 +122,25 @@
 `@life(left: right, return: left)` 允许函数返回 `right`，调用方必须同时保留两个来源。
 循环依赖按已登记的位置对去重。重复或重叠的目标报 `duplicate_life_target`。
 
-例如 `reset(Buffer&! b, Int[]&! v)` 将 `v` 写入 `b.data`。可见函数体的写回摘要会追踪新来源。
-即使省略参数约束，仍[禁止在来源失效后读取](../../test/rebuild/fail/reference_bound_escape.jiang)。
-额外声明 [`@life(b: v)`](../../test/rebuild/run/reference_bound_root.jiang) 要求 `v` 的来源覆盖 `b` 的外层地址。
-[`@life(b.a: v)`](../../test/rebuild/fail/reference_bound_field.jiang) 则要求覆盖调用前所指记录的公开区域 `a`。
-这两条约束都不说明函数是否执行了赋值。
+对独占参数的内部区域，[声明 `@life(b.a: v)`](../../test/rebuild/fail/reference_bound_field.jiang)
+要求 `v` 覆盖调用前 `b.a` 的来源，并允许该区域在调用后持有 `v`。调用方保留原来源，加入可能的新来源。
+[跨模块外部声明](../../test/rebuild/fixtures/modules/bound_field.jiang)即使没有函数体，也能保护
+[原数组](../../test/rebuild/fail/bound_field_extern_x.jiang)和[新数组](../../test/rebuild/fail/bound_field_extern_y.jiang)。
+所有可写借用位置都已声明时，[递归调用](../../test/rebuild/run/bound_field_recursive.jiang)无需等待函数体。
+实现的正常出口逐一检查来源，[未声明的来源](../../test/rebuild/fail/bound_field_source.jiang)报
+`writeback_lifetime_source_not_allowed`。
+
+`@life(b: v)`只要求覆盖 `b` 的外层地址。
+如果唯一声明的约束只覆盖外层地址，[将 v 写进区域 a](../../test/rebuild/fail/bound_field_missing_wrong.jiang)
+仍不合法。只读、未跨参数传播借用或写入静态来源的函数可以省略写回约束。
 
 - 比较局部存储时，外层作用域覆盖内层，同一作用域中先声明的绑定覆盖后声明的绑定。
   不可变值取址时才分配槽，仍使用原绑定的声明顺序。[具名实参](../../test/rebuild/run/writeback_scope.jiang)
   的求值顺序不影响这个判断。
 - 形参来源可以覆盖局部存储。不同形参之间需要调用方自身的契约提供依据。
   全局存储的地址覆盖局部和形参来源。
-- 只有声明的函数可检查签名和默认参数。需要实际写回信息、编译期执行或生成代码时仍需要函数体。
-  经函数返回的独占引用、可间接改写的引用槽和递归写回尚不能完整推导，无法确定写回目标时报错。
+- 调用时通过声明验证参数和可能的写回，编译期执行和生成函数定义才需要函数体。
+  经函数返回的独占引用和可间接改写的引用槽仍可能无法确定写回目标，此时报错。
 
 ## 显式读取与按值转交
 
@@ -255,7 +257,7 @@
 
 ## 后续设计与验收
 
-- 继续处理函数返回引用的写回、递归写回和动态方法的字段写回。
+- 继续处理函数返回引用的写回和动态方法的字段写回。
 - 细化跨多个块的前驱配对和循环中不同迭代的存储身份。未知下标和无法证明互斥的分支保守处理。
 - 诊断保留创建借用、越过失效点和后续使用的证据。对小型控制流图用逐路径检查交叉验证，
   覆盖提前返回、前驱交换、循环覆盖、部分移动和多层重借用。不能用少报错换取速度。

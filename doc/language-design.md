@@ -634,6 +634,18 @@ Shape，owner handle 不增加新的 slot。capture slot 约束 Task closure 中
 带 `@region` 的 nominal 参数使用公开 region 名选择单个位置，例如 `input.left`。该名称解析为
 类型声明的字段 binding，不是对同名字段的访问；private 字段名不能出现在公开 callable contract 中。
 
+当函数通过独占引用参数把另一个参数的借用保存在字段中，正常返回时仍保留的来源必须由签名覆盖。
+即使返回类型是 `Void`，也不能省略这条约束。例如 `Buffer` 的切片字段绑定到公开区域 `a` 时：
+
+```jiang
+@life(b.a: v)
+Void reset(Buffer&! b, Int[]&! v) { b.data = v; }
+```
+
+`v` 的来源必须覆盖 `b.a`。`@life(b: v)` 只约束外层地址，不能授权字段写回。
+调用方按签名保留原来源和允许写入的新来源，直到对应借用结束。相同规则适用于递归、跨包和间接调用。
+函数内部直接赋值仍能结束被覆盖的字段版本。
+
 `Fn` / `RawFn` 的 result 和参数可以提供按需契约名，供外层函数约束 callback：
 
 ```jiang

@@ -309,7 +309,7 @@ public ir.OperationName define_transfer(ir.Context&! ctx, ir.Dialect d, ir.Type 
     return ctx.define(d, name, .effectful, value[..], value[..], verifier = check)$.some();
 }
 
-public enum Problem { escape, forbidden, constraint, conflict, move_conflict, moved, unsupported }
+public enum Problem { escape, forbidden, write_source, constraint, conflict, move_conflict, moved, unsupported }
 
 public struct Issue: Copyable {
     public ir.Location location;
@@ -737,42 +737,32 @@ struct Graph: Movable {
         }
     }
 
-    /// 调用的多个可能来源同时生效。只有唯一确定的目标才能覆盖旧版本。
-    Void update(
-        Self&! self, ir.Body& body, ir.Operation op, regions.Contracts& contracts, regions.Store item, Part slot,
-        Int shift
-    ) {
-        self.modified_slot(body, slot);
-        _ definite = self.targets.len() == 1;
-        Bool found! = false;
-        for edge in contracts.sources.slice() {
-            if (edge.signature != item.signature || edge.target != item.parameter || edge.output != item.leaf) {
-                continue;
-            }
-            found = true;
-            _ src = Part(value = body.input(op, edge.parameter + shift), leaf = edge.input);
-            self.saved.add(liveness.Write(writer = op, slot = slot, source = src, definite = definite));
+    Bool write_targets(Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value arg, Int leaf) {
+        self.targets.clear();
+        if (!self.pointee(ctx, body, ops, arg, leaf - 1)) { return false; }
+        for slot in self.targets.slice() {
+            if (self.indirect(ctx, body, ops, slot)) { return false; }
         }
-        if (!found && definite) { self.clears.add(liveness.Clear(writer = op, slot = slot)); }
+        return true;
     }
 
     Issue? writebacks(
         Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op, regions.Contracts& contracts,
         ir.Attribute key, Int shift
     ) {
-        for item in contracts.stores.slice() {
-            if (item.signature != key) { continue; }
-            self.targets.clear();
-            _ arg = body.input(op, item.parameter + shift);
-            if (!self.pointee(ctx, body, ops, arg, item.leaf - 1)) {
+        // 公开约束只允许写入，并未保证每条路径都执行覆盖。保留调用前可达的字段版本。
+        for bound in contracts.bounds.slice() {
+            if (bound.signature != key || bound.target.leaf == 0) { continue; }
+            _ arg = body.input(op, bound.target.parameter + shift);
+            if (loan_kind(ctx, body.type_of(arg)) != Kind.exclusive_borrow) { continue; }
+            if (!self.write_targets(ctx, body, ops, arg, bound.target.leaf)) {
                 return Issue(location = body.location(op), problem = .unsupported);
             }
+            _ source = Part(value = body.input(op, bound.source.parameter + shift), leaf = bound.source.leaf);
             for Int i in 0..self.targets.len() {
                 _ slot = self.targets.get(i);
-                if (self.indirect(ctx, body, ops, slot)) {
-                    return Issue(location = body.location(op), problem = .unsupported);
-                }
-                self.update(body, op, contracts, item, slot, shift);
+                self.modified_slot(body, slot);
+                self.saved.add(liveness.Write(writer = op, slot = slot, source = source, definite = false));
             }
         }
         return null;
@@ -888,7 +878,7 @@ struct Graph: Movable {
             _ shift = ops.argument_offset(name);
             if self.writebacks(ctx, body, ops, op, contracts, key, shift) is .some(issue) { return issue; }
             for edge in contracts.sources.slice() {
-                if (edge.target != null || edge.signature != key || name == ops.call && !edge.direct) { continue; }
+                if (edge.signature != key || name == ops.call && !edge.direct) { continue; }
                 _ source = Part(value = body.input(op, edge.parameter + shift), leaf = edge.input);
                 if (name == effects.construct) {
                     _ slot = Part(value = body.input(op, 0), leaf = edge.output);
@@ -1124,16 +1114,32 @@ struct Graph: Movable {
         return null;
     }
 
-    /// 构造目标和写回字段共用出口来源推导，按实参和物理字段编号传回调用方。
+    /// 构造器没有传入旧值，按实际初始化来源建立结果。
     Void infer(self, ir.Body& body, regions.Contracts&! contracts, Part[]& path, ReturnSource result) {
         _ signature = body.attrs(body.root())[0];
         for part in path {
             guard body.definition(part.value) is .argument(b, i) && b == body.block(0) else { continue; }
-            if (contracts.allows(signature, i, part.leaf, result.output, result.target)) { continue; }
+            if (contracts.allows(signature, i, part.leaf, result.output)) { continue; }
             _ edge = regions.Source(signature = signature, parameter = i, input = part.leaf,
-                output = result.output, target = result.target);
+                output = result.output);
             contracts.connect(body.type_of(part.value), edge);
         }
+    }
+
+    /// 对已声明区域只检查出口来源，不把实现中恰好发生的覆盖暴露给调用者。
+    Problem? check_write(
+        self, ir.Context& ctx, ir.Body& body, regions.Contracts& contracts, ir.Attribute key,
+        regions.Slot field, Part[]& path
+    ) {
+        // 模板的抽象位置可能在实例化后消失。具体实例会按实际字段布局重新检查写回。
+        _ target = body.argument(body.block(0), field.parameter);
+        if (sema.parameter_symbol(ctx, access_type(ctx, body.type_of(target), field.leaf)) != null) { return null; }
+        for part in path {
+            guard body.definition(part.value) is .argument(b, i) && b == body.block(0) else { continue; }
+            _ source = regions.Slot(parameter = i, leaf = part.leaf);
+            if (!contracts.covers(key, field, source)) { return Problem.write_source; }
+        }
+        return null;
     }
 
     Problem? check_return(
@@ -1144,6 +1150,11 @@ struct Graph: Movable {
         _ inferred = self.destination != null || result.target != null;
         _ issue = self.returned(ctx, body, ops, contracts, path.slice(), result.output, inferred);
         if (issue != null) { return issue; }
+        if result.target is .some(index) {
+            _ key = function_key(ctx, body.attrs(body.root())[0]);
+            _ field = regions.Slot(parameter = index, leaf = result.output);
+            return self.check_write(ctx, body, contracts, key, field, path.slice());
+        }
         if (inferred) {
             self.infer(body, contracts, path.slice(), result);
             return null;
@@ -1599,10 +1610,5 @@ public Issue? check(
         }
     }
     if (fields && returned) { contracts.forward_fields(body.attrs(body.root())[0]); }
-    for slot in graph.modified.slice() {
-        if body.definition(slot.value) is .argument(_, i) {
-            contracts.store(body.attrs(body.root())[0], i, slot.leaf);
-        }
-    }
     return null;
 }
