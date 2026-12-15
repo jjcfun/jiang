@@ -42,6 +42,8 @@ cases="$cases|generic/check/(call_and_where|explicit_self_trait_method|generic_p
 cases="$cases|generic/check/(negative_trait_bound|trait_static_without_keyword|where_bound_(forwarded_call|method))"
 cases="$cases|generic/fail/trait_method_(signature|parameter_lifetime)_mismatch"
 cases="$cases|generic/check/associated_type_(nested_signature|struct_direct_impl|where_projection)"
+cases="$cases|runtime/run/core_contiguous_array_methods"
+cases="$cases|generic/check/builtin_contiguous_builtin_types"
 cases="$cases|generic/check/(builtin_contiguous_trait|trait_list_assoc_binding|where_trait_assoc_binding_call)"
 cases="$cases|generic/check/associated_const_(decl|trait_binding_call|trait_default)"
 cases="$cases|generic/fail/(associated_const_trait_binding_call_mismatch|missing_associated_const_impl)"
@@ -411,9 +413,15 @@ cases="$cases|control_flow/fail/guard_else_must_exit"
 cases="$cases|control_flow/fail/(for_in_range_bound_type_mismatch|compound_assignment_requires_numeric)"
 cases="$cases|control_flow/fail/(unary_negate_requires_numeric|bitwise_not_requires_integer)"
 cases="$cases|runtime/run/(unsigned_integer_widening|float16_builtin)"
-TEST_ROOT=test/lang TEST_FILTER="/($cases)[.]jiang$" bash script/test.sh
-
 work="$(mktemp -d "$BUILD_DIR/stages.XXXXXXXX")"
+# 一次编译整个表达式，避免 Bash 为每个原语言用例重复编译。保留调用者指定的清单限制。
+if [ -n "${TEST_LIST:-}" ]; then
+  TEST_ROOT=test/lang TEST_FILTER="/($cases)[.]jiang$" bash script/test.sh
+else
+  find test/lang -type f -name '*.jiang' | LC_ALL=C grep -E "/($cases)[.]jiang$" > "$work/original.txt"
+  TEST_ROOT=test/lang TEST_LIST="$work/original.txt" TEST_FILTER= bash script/test.sh
+fi
+
 # 仅请求签名或 caller 的函数体时，被调函数体中的错误不能提前触发。
 cat > "$work/demand.jiang" <<'EOF'
 Int caller() { invalid(42) }

@@ -408,6 +408,9 @@ done
   循环头用块参数接收初值和回边索引。`while` 回到完整条件的入口，`continue` 的目标随嵌套层次恢复。
 - [延迟清理](../../test/rebuild/run/defer_order.jiang)按登记时的可见名字和 unsafe 权限解析，在退出时读取值。
   先求出返回值，再逆序执行本次退出涉及的 defer，最后运行自动析构。循环跳转与嵌套 comptime 各自限定清理范围。
+- [内建连续存储](../../test/rebuild/run/contiguous_array.jiang)按类型结构提供核心 `Contiguous.Element`。
+  裸切片允许作为函数类型实参，按值存储仍须有确定布局。取址沿用原存储，长度不含哨兵。
+  [模板选中的协议](../../test/rebuild/run/contiguous_dispatch.jiang)在实例化时优先于同名普通扩展。
 - [协议遍历](../../test/rebuild/run/iteration_generic.jiang)从核心 Trait 选择实现，沿用普通方法调用和关联类型绑定。
   `Sequence` 的入口调用一次 `make_iterator`，循环头每轮调用一次 `next`，沿成功边解包同一个可选结果。
   [游标和临时源](../../test/rebuild/run/iteration_temporary.jiang)由整个循环持有，每次跳转先清理本轮的元素。
