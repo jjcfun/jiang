@@ -122,6 +122,12 @@
 实例的具体类型决定各个位置的宽度，嵌套投影逐层进入对应实参。没有借用的实参不占物理位置。
 同一形参的多次出现目前需要形成连续区间。
 
+[泛型闭包](../../test/rebuild/run/specialization_closure_capture.jiang)和外围函数共享泛型实参，各自记录控制流、调用和清理责任。
+绑定时按具体签名重建环境接口及调用、析构入口。按值捕获必须重新检查栈闭包逃逸。
+实参改变捕获方式时，当前仍需重建相应函数体，避免把重借用误作对局部槽的借用。
+[一次性闭包](../../test/rebuild/run/specialization_closure_transfer.jiang)调用后由入口消费环境，未调用时由持有者析构。
+堆上的环境由拥有者释放分配。
+
 [泛型 Trait 视图](../../test/rebuild/run/specialization_vtable_view.jiang)以 `jiang.sema.method_table` 请求实现。
 绑定后按 Trait、接收者类型和实现作用域选择只读方法表，返回借用仍受原契约约束。
 [拥有对象](../../test/rebuild/run/specialization_vtable_owner.jiang)在同一块内将堆句柄唯一地交给对应的擦除对象后，

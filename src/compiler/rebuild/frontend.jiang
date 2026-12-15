@@ -115,6 +115,7 @@ struct Declaration: Copyable {
     ir.OperationName call;
     // 匿名函数在表达式处完成语义检查，按需从同一份源 IR 转换。
     Int? source_body! = null;
+    Int? lambda_template! = null;
     Int? compiled! = null;
     Bool preparing! = false;
     Bool deferred! = false;
@@ -206,6 +207,7 @@ struct FunctionScope: Movable {
     ir.Block? yield_block! = null;
     list.ArrayList<Binding> bindings!;
     list.ArrayList<ownership.loans.Scope> scopes!;
+    list.ArrayList<captures.Requirement> pending_captures! = list.ArrayList<captures.Requirement>();
     map.WyHashMap<Int, ast.AstId> table_origins! = map.WyHashMap<Int, ast.AstId>();
     map.WyHashMap<Int, ir.Symbol> protocols! = map.WyHashMap<Int, ir.Symbol>();
     Int? scope! = null;
@@ -962,9 +964,8 @@ public struct Frontend: Movable {
     Int? closure_destructor(
         Self&! self, convert.Pipeline&! p, ir.Type owner, ir.Location loc
     ) {
-        // 模板清理只引用析构签名。环境布局依赖形参时，由具体绑定重新规划清理。
+        // 模板清理只引用析构签名，绑定时同时替换闭包类型和具体析构入口。
         _ symbolic = self.checking_template() && p.dependent(owner);
-        if (symbolic) { self.require_rebuild(); }
         _ symbol = aggregate.identity(p.ctx$.ref(), owner)$.some();
         if p.ctx.lookup(symbol, "deinit") is .some(found)
             && self.symbols.target(found) is .function(i) { return i; }
@@ -4715,6 +4716,7 @@ public struct Frontend: Movable {
         _ request = generics.Evaluation(expression = id, local = parameter, in_unsafe = outer.in_unsafe);
         generics.Checked region! = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
             locals.drops.boundaries$.move(), locals.table_origins$.move(), request);
+        region.template.capture_uses = locals.pending_captures$.move();
         if (!self.collect_calls(p, region.template$.mut_ref())) { self.require_rebuild(); }
         self.checked.add(region);
         return value;
@@ -4841,18 +4843,27 @@ public struct Frontend: Movable {
             return false;
         }
         self.templates.mut_ref_at(index).checked = self.checked.len();
+        self.record_definition(p, index, f, body, locals, moves$.ref(), start);
+        return true;
+    }
+
+    /// 匿名函数和外围函数分别保留自己的作用域、移动路径、调用请求和布局依赖。
+    Void record_definition(
+        Self&! self, convert.Pipeline& p, Int index, Declaration f, ir.Body body,
+        FunctionScope locals!, ownership.initialization.Paths& moves, Int start
+    ) {
         generics.Checked checked! = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
             locals.drops.boundaries$.move(), locals.table_origins$.move());
+        checked.template.capture_uses = locals.pending_captures$.move();
         if !self.templates.get(index).rebuild
             && (!self.collect_calls(p, checked.template$.mut_ref())
                 || !self.template_dependencies(p, f, start, checked$.mut_ref())
-                || !p.collect_fields(checked.template.source$.ref(), moves$.ref(), checked.fields$.mut_ref(),
+                || !p.collect_fields(checked.template.source$.ref(), moves, checked.fields$.mut_ref(),
                     !checked.records.empty())) {
             self.templates.mut_ref_at(index).rebuild = true;
         }
         self.record_uses.truncate(start);
         self.checked.add(checked);
-        return true;
     }
 
     /// 仅作为调用实参的类型可能既不出现在参数中，也不出现在返回值中。
@@ -4869,7 +4880,7 @@ public struct Frontend: Movable {
                 else { continue; }
             template.dependencies.query(ctx, binding.application.arguments);
         }
-        template.collect_storage(ctx);
+        template.collect_storage(ctx, p.resolution.matcher$.ref());
         return true;
     }
 
@@ -4885,6 +4896,7 @@ public struct Frontend: Movable {
             guard checked.template.evaluation_at(p.ctx$.ref(), i) is .some(site) else { continue; }
             _ region = self.checked.ref_at(site.region).template$.ref();
             checked.template.storage.merge(region.storage$.ref());
+            for t in region.closures.slice() { checked.template.closures.add(t); }
         }
         if (!checked.template.storage.empty()) {
             specialization.StorageSchedule order! = specialization.StorageSchedule();
@@ -4901,10 +4913,9 @@ public struct Frontend: Movable {
 
     ownership.Specialization specialize_ownership(
         Self&! self, convert.Pipeline&! p, generics.Template source, sema.Instance binding,
-        list.ArrayList<ownership.Exit>&! exits
+        Int checked, list.ArrayList<ownership.Exit>&! exits
     ) {
         if (source.rebuild) { return .rebuild; }
-        _ checked = source.checked$.some();
         ownership.Specialization result! = .preserve;
         for Int i in 0..binding.application.actuals(p.ctx$.ref()).length {
             _ arg = binding.application.argument(p.ctx$.ref(), i);
@@ -5029,10 +5040,62 @@ public struct Frontend: Movable {
             "array literal length does not match the array type");
     }
 
+    /// 匿名函数沿用外围定义的形参和实参，入口与函数体按各自的签名绑定。
+    PlanResult bind_lambda(
+        Self&! self, convert.Pipeline&! p, Declaration prototype, ir.Type t, ir.Substitution&! mapping,
+        specialization.Plan&! plan, ir.Attribute query
+    ) {
+        guard self.active is .some(scope) && scope.binding is .some(binding)
+            && prototype.lambda_template is .some(checked) else { return .rebuild; }
+        _ owned = captures.owner(p.ctx$.ref(), t) != null;
+        Bool once! = false;
+        ir.Type entry! = t;
+        ir.Type? payload! = null;
+        _ layout = captures.Interface.decode(p.ctx$.ref(), t);
+        if layout is .some(abi) {
+            _ symbol = aggregate.identity(p.ctx$.ref(), t)$.some();
+            _ view = if owned { abi.borrowed(p.ctx$.mut_ref(), symbol) } else { t };
+            once = sema.consumes_environment(p.ctx$.ref(), view);
+            entry = abi.pointer;
+            _ signature = p.ctx.signature(prototype.call);
+            if (signature.inputs != prototype.params.length) {
+                _ formal = p.ctx.input(signature, 0);
+                _ hidden = mapping.apply(p.ctx$.mut_ref(), formal);
+                if (p.dependent(hidden)) { return .rebuild; }
+                payload = if once { hidden } else { p.referent(hidden) };
+                if (payload == null) { return .rebuild; }
+                _ key = ownership.loans.closure_entry(p.ctx$.mut_ref(), self.contracts$.mut_ref(), abi.pointer, once, hidden);
+                entry = abi.concrete(p.ctx$.mut_ref(), hidden, key);
+            }
+        } else if (!func.is_pointer(p.ctx$.ref(), t)) { return .rebuild; }
+        _ target = self.lambda_declaration(p, prototype.name, prototype.params, prototype.block$.some(), entry);
+        _ f = self.functions.get(target);
+        if (f.source_body == null) {
+            _ source = self.templates.get(scope.index);
+            guard self.specialize_body(p, f, .sema_ir, source, binding, checked, prototype) is .some(result)
+                else { return .rebuild; }
+            guard result$.move() is .ready(body) else { return .failed; }
+            self.functions.mut_ref_at(target).source_body = self.anonymous.len();
+            self.anonymous.add(body);
+            self.worklist.add(target);
+        }
+        ir.Attribute answer! = f.signature;
+        if layout is .some(abi) {
+            guard self.closure_table(p, prototype.name, abi, target, payload, owned, once) is .some(table)
+                else { return .failed; }
+            answer = table;
+        }
+        return if plan.resolve(query, answer) { PlanResult.ready } else { PlanResult.failed };
+    }
+
     /// 按实例的约束环境选择实现，与直接构造共用适配器和全局表。
     ir.Attribute? bound_table(
         Self&! self, convert.Pipeline&! p, ast.AstId id, ir.Symbol requirement, ir.Type t, ir.Location loc
     ) {
+        if aggregate.identity(p.ctx$.ref(), t) == requirement && sema.callable_once(p.ctx$.ref(), t) == false
+            && captures.Interface.decode(p.ctx$.ref(), t) is .some(abi) {
+            return self.closure_table(p, id, abi, null, abi.pointer, false, false);
+        }
         guard self.symbols.target(requirement) is .trait_decl(index) else { return null; }
         _ decl = self.traits.get(index);
         list.ArrayList<ir.Parameter> providers! = list.ArrayList<ir.Parameter>();
@@ -5048,8 +5111,29 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, Int index, specialization.Plan&! plan,
         ir.Substitution&! mapping, ir.Symbol? instance = null
     ) {
+        for use in self.checked.ref_at(index).template.capture_uses.slice() {
+            _ t = mapping.apply(p.ctx$.mut_ref(), use.source);
+            if (p.dependent(t) || self.capture_storage(p, use.mode, t) != use.storage) { return .rebuild; }
+            if (use.storage == .snapshot && sema.contains_stack_callable(p.ctx$.ref(), t)) {
+                self.reject_at(use.location, "stack_fn_escape", "stack callable cannot be moved into an environment");
+                return .failed;
+            }
+        }
         while plan.next(p.ctx$.mut_ref(), self.checked.ref_at(index).template$.ref(), mapping) is .some(site) {
+            if site is .address(query, pointer) {
+                if func.symbol(p.ctx$.ref(), query) is .some(symbol) && self.symbols.target(symbol) is .function(i)
+                    && self.functions.get(i).lambda_template != null {
+                    _ status = self.bind_lambda(p, self.functions.get(i), pointer, mapping, plan, query);
+                    if (status != .ready) { return status; }
+                } else if (!plan.resolve(query, query)) { return .failed; }
+                continue;
+            }
             if site is .table(query, requirement, actual, op, loc) {
+                if self.symbols.target(requirement) is .function(lambda) {
+                    _ status = self.bind_lambda(p, self.functions.get(lambda), actual, mapping, plan, query);
+                    if (status != .ready) { return status; }
+                    continue;
+                }
                 guard self.checked.ref_at(index).table_origins.get(op) is .some(origin)
                     && self.bound_table(p, origin$.get(), requirement, actual, loc) is .some(binding)
                     && plan.resolve(query, binding) else { return .failed; }
@@ -5265,15 +5349,47 @@ public struct Frontend: Movable {
         return true;
     }
 
-    BodyResult specialize_body(
-        Self&! self, convert.Pipeline&! p, Declaration f, Output output,
-        generics.Template source, sema.Instance binding
+    /// 类型依赖按内层到外层登记。FnOnce 和堆拥有者的声明身份由具体签名确定。
+    Bool bind_closures(
+        Self&! self, convert.Pipeline&! p, Int checked, ast.AstId name, list.ArrayList<ir.Replacement>&! items
     ) {
-        _ checked = source.checked$.some();
+        _ count = self.checked.ref_at(checked).template.closures.len();
+        for Int i in 0..count {
+            _ formal = self.checked.ref_at(checked).template.closures.get(i);
+            _ abi = captures.Interface.decode(p.ctx$.ref(), formal)$.some();
+            ir.Substitution mapping! = ir.Substitution(items.slice());
+            _ pointer = mapping.apply(p.ctx$.mut_ref(), abi.pointer);
+            if (p.dependent(pointer)) { return false; }
+            _ symbol = aggregate.identity(p.ctx$.ref(), formal)$.some();
+            _ owned = captures.owner(p.ctx$.ref(), formal) != null;
+            _ borrowed = if owned { abi.borrowed(p.ctx$.mut_ref(), symbol) } else { formal };
+            _ once = sema.consumes_environment(p.ctx$.ref(), borrowed);
+            _ view = self.callable_view(p, pointer, once);
+            ir.Type actual! = view;
+            if (owned) {
+                guard self.owner_type(p, name, view) is .some(owner) else { return false; }
+                actual = owner;
+            }
+            items.add(.type_ref(formal, actual));
+            abi.rebind(p.ctx$.ref(), captures.Interface.decode(p.ctx$.ref(), actual)$.some(), items);
+            if p.ctx.lookup(symbol, "deinit") is .some(drop) && self.symbols.target(drop) is .function(index) {
+                _ signature = self.functions.get(index).signature;
+                if (!self.checked.ref_at(checked).template.dependencies.uses_attribute(signature)) { continue; }
+                guard self.closure_destructor(p, actual, self.location(name)) is .some(bound) else { return false; }
+                items.add(.attribute(signature, self.functions.get(bound).signature));
+            }
+        }
+        return true;
+    }
+
+    BodyResult? specialize_body(
+        Self&! self, convert.Pipeline&! p, Declaration f, Output output,
+        generics.Template source, sema.Instance binding, Int checked, Declaration prototype
+    ) {
+        BodyResult failed = .failed;
         list.ArrayList<ownership.Exit> exits! = list.ArrayList<ownership.Exit>();
-        _ action = self.specialize_ownership(p, source, binding, exits$.mut_ref());
-        if (action == .rebuild) { return self.check_concrete(p, f, output); }
-        _ prototype = self.functions.get(source.prototype$.some());
+        _ action = self.specialize_ownership(p, source, binding, checked, exits$.mut_ref());
+        if (action == .rebuild) { return null; }
         list.ArrayList<ir.Replacement> items! = list.ArrayList<ir.Replacement>();
         binding.replacements(p.ctx$.mut_ref(), items$.mut_ref());
         for Int n in 0..self.checked.ref_at(checked).records.len() {
@@ -5283,16 +5399,16 @@ public struct Frontend: Movable {
                 items.slice()) is .some(known) { t = known; }
             else if step.use_site is .some(loc) {
                 _ args = step.apply(p.ctx$.mut_ref(), p.resolution.graph$.ref(), items.slice());
-                guard self.materialize_nominal(p, step.source, args, loc) is .some(actual) else { return .failed; }
+                guard self.materialize_nominal(p, step.source, args, loc) is .some(actual) else { return failed; }
                 t = actual;
-            } else { return self.check_concrete(p, f, output); }
+            } else { return null; }
             guard self.record_index(p, t) is .some(index)
                 && self.record_index(p, step.formal) is .some(original) && self.movable(p, t)
-                else { return self.check_concrete(p, f, output); }
+                else { return null; }
             // 保留模板中析构与字段清理的先后关系，只重绑定析构调用的目标。
             _ before = self.records.ref_at(original).destructor;
             _ after = self.records.ref_at(index).destructor;
-            if ((before == null) != (after == null)) { return self.check_concrete(p, f, output); }
+            if ((before == null) != (after == null)) { return null; }
             if before is .some(a) && after is .some(b) {
                 items.add(.attribute(self.functions.get(a).signature, self.functions.get(b).signature));
             }
@@ -5300,36 +5416,37 @@ public struct Frontend: Movable {
         }
         _ start = items.len();
         if (!self.checked.ref_at(checked).template.storage.bind(p.ctx$.mut_ref(), items$.mut_ref())
-            || !self.accept_storage(p, items.slice()[start..])) { return self.check_concrete(p, f, output); }
+            || !self.accept_storage(p, items.slice()[start..])) { return null; }
+        if (!self.bind_closures(p, checked, f.name, items$.mut_ref())) { return null; }
         specialization.Plan plan! = specialization.Plan.bound(
             self.checked.ref_at(checked).template$.ref(), items, f.signature);
         ir.Substitution mapping! = ir.Substitution(plan.arguments.inherited());
         _ initial = self.checked.ref_at(checked).template.storage$.ref();
         _ issue = initial.mismatch(p.ctx$.mut_ref(), mapping$.mut_ref());
-        if (!self.check_literals(issue)) { return .failed; }
+        if (!self.check_literals(issue)) { return failed; }
         // 具体类型会改变回调携带的借用位置，替换类型无法重写契约中的位置编号。
         if (p.substitute(prototype.call, mapping$.mut_ref()) != f.call) {
-            return self.check_concrete(p, f, output);
+            return null;
         }
         _ instance = func.symbol(p.ctx$.ref(), f.signature)$.some();
         _ status = self.resolve_plan(p, checked, plan$.mut_ref(), mapping$.mut_ref(), instance);
-        if (status == .failed) { return .failed; }
-        if (status == .rebuild) { return self.check_concrete(p, f, output); }
+        if (status == .failed) { return failed; }
+        if (status == .rebuild) { return null; }
         // 已检查的控制流和初始化状态在同构替换下保持不变。无借用时，验证被调实例即可完成查询。
         if ((output == .check || output == .assembly) && f.contract == .absent && action == .preserve
             && self.preserves_checks(p, checked, mapping$.mut_ref())) {
-            if (output == .check) { return .checked; }
-            if (output == .assembly) { return .planned(checked, plan); }
+            if (output == .check) { BodyResult result = .checked; return result; }
+            if (output == .assembly) { return BodyResult.planned(checked, plan); }
         }
         guard p.instantiate(self.checked.ref_at(checked).template$.ref(), plan$.ref()) is .some(specialized) else {
             self.reject(f.name, "invalid_function", "cannot specialize generic body");
-            return .failed;
+            return failed;
         }
         ir.Body body! = specialized;
-        if (!exits.empty() && !self.clean_slots(p, body$.mut_ref(), checked, exits.slice())) { return .failed; }
+        if (!exits.empty() && !self.clean_slots(p, body$.mut_ref(), checked, exits.slice())) { return failed; }
         ownership.loans.Scope[0] empty = [];
-        if (!self.validate(p, body$.mut_ref(), output, empty[..], f, checked)) { return .failed; }
-        return .ready(body);
+        if (!self.validate(p, body$.mut_ref(), output, empty[..], f, checked)) { return failed; }
+        return BodyResult.ready(body);
     }
 
     generics.Scope? body_scope(self, Declaration f) {
@@ -5364,7 +5481,10 @@ public struct Frontend: Movable {
         if f.scope is .some(scope) && scope.depth != 0 && scope.binding is .some(binding) {
             if (!self.check_template(p, scope.index)) { return .failed; }
             _ source = self.templates.get(scope.index);
-            return self.specialize_body(p, f, output, source, binding);
+            _ prototype = self.functions.get(source.prototype$.some());
+            if self.specialize_body(p, f, output, source, binding, source.checked$.some(), prototype) is .some(result) {
+                return result;
+            }
         }
         return self.check_concrete(p, f, output);
     }
@@ -10731,12 +10851,12 @@ public struct Frontend: Movable {
 
     /// 同一默认实参可被检查及调用多次。即使函数类型相同，不同模板实例也可能引用不同的常量。
     Int lambda_declaration(
-        Self&! self, convert.Pipeline&! p, ast.AstId id, ast.LambdaData lambda, ir.Type t
+        Self&! self, convert.Pipeline&! p, ast.AstId id, ast.AstRange params, ast.AstId block, ir.Type t
     ) {
         std.StringBuilder label! = std.StringBuilder();
         label.append("lambda.");
         label.append(id.index);
-        if (func.arity(p.ctx$.ref(), t) != lambda.params.length) {
+        if (func.arity(p.ctx$.ref(), t) != params.length) {
             label.append(".env.");
             label.append(t.index);
         }
@@ -10757,8 +10877,8 @@ public struct Frontend: Movable {
         _ signature = func.signature(
             p.ctx$.mut_ref(), symbol, result, inputs.slice(), unsafe_call, contract = contract);
         _ call = p.call(inputs.slice(), result);
-        self.functions.add(Declaration(owner = self.current, name = id, params = lambda.params, block = lambda.body,
-            parameters = sema.calls.Parameters(required = lambda.params.length), record = null, constructor = false,
+        self.functions.add(Declaration(owner = self.current, name = id, params = params, block = block,
+            parameters = sema.calls.Parameters(required = params.length), record = null, constructor = false,
             subject = self.method_subject, condition = self.assumed, extension = self.body_group,
             signature = signature, call = call));
         return index;
@@ -10794,6 +10914,16 @@ public struct Frontend: Movable {
         _ walker = capture_uses.Walker(graph = self.graph$.ref(), current = self.current);
         walker.capture_uses(p.ctx$.mut_ref(), plan, lambda.body);
         return true;
+    }
+
+    captures.Storage capture_storage(self, convert.Pipeline& p, captures.Mode mode, ir.Type t) {
+        if (mode == .snapshot) { return .snapshot; }
+        if (p.pointer(t) != null) {
+            return if mode == .implicit { captures.Storage.snapshot } else { captures.Storage.pointer };
+        }
+        if (p.loan_access(t) != null) { return .handle; }
+        if (mem.boxed(p.ctx$.ref(), t) != null) { return .box; }
+        return .address;
     }
 
     /// 捕获计划已固定源声明。这里直接使用它的位置，不再按使用点拼写重新查找。
@@ -10841,8 +10971,12 @@ public struct Frontend: Movable {
             _ name = ast.AstId(field.source);
             _ binding = locals.bindings.get(field.binding).value;
             guard self.binding_type(p, body, binding) is .some(t) else { self.unsupported(name); return null; }
-            _ implicit = field.mode == .implicit;
-            _ snapshot = field.mode == .snapshot || implicit && p.pointer(t) != null;
+            _ storage = self.capture_storage(p, field.mode, t);
+            if (self.checking_template() && p.dependent(t)) {
+                locals.pending_captures.add(captures.Requirement(mode = field.mode, source = t,
+                    storage = storage, location = self.location(name)));
+            }
+            _ snapshot = storage == .snapshot;
             if (snapshot && sema.contains_stack_callable(p.ctx$.ref(), t)) {
                 self.reject(name, "stack_fn_escape", "stack callable cannot be moved into an environment");
                 return null;
@@ -10852,7 +10986,7 @@ public struct Frontend: Movable {
             _ v = if !snapshot && field.mode != .exclusive {
                 self.shared_handle(p, body, block$.get(), handle, self.location(name))
             } else { handle };
-            _ indirect = implicit && !snapshot && p.loan_access(t) == null && mem.boxed(p.ctx$.ref(), t) == null;
+            _ indirect = field.mode == .implicit && storage == .address;
             fields.add(Binding(name = name, value = .environment(values.len(), indirect)));
             types.add(body.type_of(v));
             values.add(v);
@@ -10866,7 +11000,7 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, FunctionScope& outer, Int index, Bool raw, Binding[]& fields
     ) {
         _ f = self.functions.get(index);
-        if (f.source_body != null) { return true; }
+        if (f.source_body != null || f.lambda_template != null) { return true; }
         FunctionScope locals! = FunctionScope(p.ctx.output(p.ctx.signature(f.call), 0));
         locals.anonymous = true;
         locals.record = outer.record;
@@ -10877,10 +11011,19 @@ public struct Frontend: Movable {
         }
         for field in fields { locals.bindings.add(field); }
         ir.Body body! = self.function_body(p, f);
+        if (self.checking_template()) {
+            _ start = self.record_uses.len();
+            ownership.initialization.Paths moves! = ownership.initialization.Paths();
+            if (!self.build_checked(p, f, body$.mut_ref(), .check, locals$.mut_ref(), moves$.mut_ref())) { return false; }
+            self.functions.mut_ref_at(index).lambda_template = self.checked.len();
+            _ enclosing = self.active$.some().index;
+            self.record_definition(p, enclosing, f, body, locals, moves$.ref(), start);
+            return true;
+        }
         if (!self.build_checked(p, f, body$.mut_ref(), .check, locals$.mut_ref())) { return false; }
         self.functions.mut_ref_at(index).source_body = self.anonymous.len();
         self.anonymous.add(body);
-        if (!self.checking_template()) { self.worklist.add(index); }
+        self.worklist.add(index);
         return true;
     }
 
@@ -10902,7 +11045,6 @@ public struct Frontend: Movable {
         }
         _ raw = pointer == t;
         if (raw && lambda.captures.length != 0) { self.capture_error(id, true); return null; }
-        self.require_rebuild();
         captures.Plan plan! = captures.Plan();
         if (!raw && !self.capture_plan(p, locals, lambda, plan$.mut_ref())) { return null; }
         ir.Type entry! = pointer;
@@ -10919,7 +11061,7 @@ public struct Frontend: Movable {
             entry = abi.concrete(p.ctx$.mut_ref(), hidden, key);
             environment = env;
         }
-        _ index = self.lambda_declaration(p, id, lambda, entry);
+        _ index = self.lambda_declaration(p, id, lambda.params, lambda.body, entry);
         if (!self.check_lambda(p, locals, index, raw, fields.slice())) { return null; }
         _ signature = self.functions.get(index).signature;
         if captures.Interface.decode(p.ctx$.ref(), t) is .some(abi) {
@@ -11068,21 +11210,24 @@ public struct Frontend: Movable {
         _ pointer = aggregate.element(p.ctx$.ref(), t, 1)$.some();
         ir.Type? concrete = if payload is .some(v) { body.type_of(v) } else { null };
         _ once = sema.consumes_environment(p.ctx$.ref(), t);
-        ir.Value methods!;
         ir.Value slot!;
         if (self.checking_template()) {
-            self.require_rebuild();
-            _ symbol = aggregate.identity(p.ctx$.ref(), t)$.some();
-            _ raw = p.pointer_type(p.functions.unit_type, false);
-            _ address = sema.method_table(p.ctx$.mut_ref(), body, block, raw, symbol, t, loc);
-            methods = p.unary(body, block, p.memory.view, address, pointer, loc);
-            slot = self.addressable(p, body, block, methods, loc);
+            _ symbol = if target is .some(i) {
+                func.symbol(p.ctx$.ref(), self.functions.get(i).signature)$.some()
+            } else { aggregate.identity(p.ctx$.ref(), t)$.some() };
+            _ type = if owner is .some(owned) { owned } else { t };
+            _ address = p.destination(abi.table);
+            slot = sema.method_table(p.ctx$.mut_ref(), body, block, address, symbol, type, loc);
+            if (target == null) {
+                guard body.definition(slot) is .result(op, _) else { return null; }
+                locals.table_origins.set(op.index, id);
+            }
         } else {
             guard self.closure_table(p, id, abi, target, concrete, owner != null, once) is .some(binding)
                 else { return null; }
             slot = p.address_of(body, block, binding, loc);
-            methods = p.unary(body, block, p.memory.pointer, slot, pointer, loc);
         }
+        _ methods = p.unary(body, block, p.memory.pointer, slot, pointer, loc);
         if owner is .some(owned) {
             _ value = if payload is .some(v) { v } else { p.constant(body, block, p.byte, 0, loc) };
             _ box = p.box(body, block, value, loc);

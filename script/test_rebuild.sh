@@ -1944,6 +1944,21 @@ test "$(grep -c '^core.func.func(.*::@instance.*::@offset' "$work/specialized.co
 test "$(grep -c 'core.func.call(.*::@instance.*::@offset' "$work/specialized.core")" -eq 1
 if grep -Eq '@unused|jiang.sema.param|core[.]param[.]' "$work/specialized.core"; then exit 1; fi
 
+# 外围函数、闭包体、裸函数和适配表独立绑定。每个辅助调用只在检查模板时推导一次。
+for kind in capture transfer adapter; do
+    src="test/rebuild/run/specialization_closure_$kind.jiang"
+    "$JIANGC" --dump-resolution -o "$work/closure-$kind.calls" "$src"
+    names=marker
+    if [ "$kind" = capture ]; then names="outer inner direct"; fi
+    for name in $names; do
+        test "$(grep -c "jiang[.]sema[.]inferred_call().*@$name" "$work/closure-$kind.calls")" -eq 1
+    done
+    "$JIANGC" --dump-core -o "$work/closure-$kind.core" "$src"
+    if grep -Eq 'jiang[.]sema[.]method_table[(]|!core[.]param[.]type<' "$work/closure-$kind.core"; then exit 1; fi
+done
+test "$(grep -Fc 'global() #core.mem.binding<@closure.table.raw.' "$work/closure-adapter.core")" -eq 2
+test "$(grep -Ec '^core[.]func[.]func[(][)].*@builtin[.]FnOnce::.*::@deinit' "$work/closure-transfer.core")" -eq 4
+
 # 泛型闭包只为具体签名生成析构函数。栈上和堆上的一次性闭包各有一个入口。
 for stage in core llvm; do
     dump="$work/closure_generic.$stage"
