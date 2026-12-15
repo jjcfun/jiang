@@ -1945,18 +1945,19 @@ test "$(grep -c 'core.func.call(.*::@instance.*::@offset' "$work/specialized.cor
 if grep -Eq '@unused|jiang.sema.param|core[.]param[.]' "$work/specialized.core"; then exit 1; fi
 
 # 外围函数、闭包体、裸函数和适配表独立绑定。每个辅助调用只在检查模板时推导一次。
-for kind in capture transfer adapter cleanup; do
+for kind in capture transfer adapter cleanup implicit; do
     src="test/rebuild/run/specialization_closure_$kind.jiang"
     "$JIANGC" --dump-resolution -o "$work/closure-$kind.calls" "$src"
     names=marker
     expected_calls=1
+    if [ "$kind" = implicit ]; then expected_calls=2; fi
     if [ "$kind" = cleanup ]; then expected_calls=4; fi
     if [ "$kind" = capture ]; then names="outer inner direct"; fi
     for name in $names; do
         test "$(grep -c "jiang[.]sema[.]inferred_call().*@$name" "$work/closure-$kind.calls")" -eq "$expected_calls"
     done
     "$JIANGC" --dump-core -o "$work/closure-$kind.core" "$src"
-    if grep -Eq 'jiang[.]sema[.]method_table[(]|!core[.]param[.]type<' "$work/closure-$kind.core"; then exit 1; fi
+    if grep -Eq 'jiang[.]sema[.]method_table[(]|!core[.]param[.]type<|!jiang[.]ownership[.]capture<' "$work/closure-$kind.core"; then exit 1; fi
 done
 test "$(grep -Fc 'global() #core.mem.binding<@closure.table.raw.' "$work/closure-adapter.core")" -eq 2
 test "$(grep -Ec '^core[.]func[.]func[(][)].*@builtin[.]FnOnce::.*::@deinit' "$work/closure-transfer.core")" -eq 4
