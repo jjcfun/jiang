@@ -8,9 +8,9 @@ alias ir = import "./body.jiang";
 alias pattern = import "./pattern.jiang";
 alias check = import "./verify.jiang";
 alias list = import "../support/list.jiang";
+alias map = import "../support/map.jiang";
 
 enum Choice: Copyable {
-    unknown,
     visiting,
     legal,
     apply(Int rule, Int cost),
@@ -20,6 +20,8 @@ public struct ConversionTarget: Movable {
     list.ArrayList<s.Dialect> dialects!;
     list.ArrayList<s.OperationName> operations!;
     list.ArrayList<pattern.RewritePattern> rules!;
+    // 按具体操作签名索引。重复注册记为 -1，只有使用该规则时才报告歧义。
+    list.ArrayList<Int> sources! = list.ArrayList<Int>();
 
     public init(self) {
         self.dialects = list.ArrayList<s.Dialect>();
@@ -35,7 +37,17 @@ public struct ConversionTarget: Movable {
         }
         self.operations.add(op);
     }
-    public Void add(Self&! self, pattern.RewritePattern rule) { self.rules.add(rule); }
+    public Void add(Self&! self, pattern.RewritePattern rule) {
+        _ key = rule.source.index;
+        while (self.sources.len() <= key) { self.sources.add(0); }
+        _ index = if self.sources.get(key) == 0 { self.rules.len() + 1 } else { -1 };
+        self.sources.set(key, index);
+        self.rules.add(rule);
+    }
+
+    Int source(self, s.OperationName op) {
+        return if op.index < self.sources.len() { self.sources.get(op.index) } else { 0 };
+    }
 
     /// 保留属性、区域、后继、输入和结果身份。只接受签名和效果相同的目标操作。
     public Void replace(Self&! self, s.OperationName source, s.OperationName target) {
@@ -44,22 +56,19 @@ public struct ConversionTarget: Movable {
 
     /// 仅在存在唯一的保结构规则时返回目标。调用方可按已解析的签名特化同一对操作。
     public s.OperationName? replacement(self, s.OperationName source) {
-        s.OperationName? target! = null;
-        for Int i in 0..self.rules.len() {
-            _ rule = self.rules.ref_at(i);
-            if (rule.source != source) { continue; }
-            if (target != null || !rule.preserves_structure || rule.len() != 1) { return null; }
-            target = rule.step_name(0);
-        }
-        return target;
+        _ index = self.source(source);
+        if (index <= 0) { return null; }
+        _ rule = self.rules.ref_at(index - 1);
+        if (!rule.preserves_structure || rule.len() != 1) { return null; }
+        return rule.step_name(0);
     }
 
     /// 属性随一对一替换传递到首个展开点。展开后各步骤分别验证自己的属性。
     Bool accepts(
-        self, s.Context& ctx, s.OperationName start, s.Attribute[]& attrs, list.ArrayList<Choice>& choices
+        self, s.Context& ctx, s.OperationName start, s.Attribute[]& attrs, map.WyHashMap<Int, Choice>& choices
     ) {
         s.OperationName current! = start;
-        while choices.get(current.index) is .apply(index, _) {
+        while choices.get(current.index) is .some(step) && step$.get() is .apply(index, _) {
             pattern.RewritePattern& rule = self.rules.ref_at(index);
             if (!rule.preserves_structure) { return attrs.length == 0; }
             current = rule.step_name(0);
@@ -76,15 +85,14 @@ public struct ConversionTarget: Movable {
     }
 
     check.Problem? plan(
-        self, s.Context& ctx, s.OperationName name, list.ArrayList<Choice>&! choices,
+        self, s.Context& ctx, s.OperationName name, map.WyHashMap<Int, Choice>&! choices,
         list.ArrayList<s.OperationName>&! path, Int limit
     ) {
-        Choice choice = choices.get(name.index);
-        if (choice is .visiting) {
+        if choices.get(name.index) is .some(known) {
+            if (!(known$.get() is .visiting)) { return null; }
             path.add(name);
             return check.Problem.conversion_cycle;
         }
-        if (!(choice is .unknown)) { return null; }
         if (self.legal(ctx.signature(name).dialect)) {
             choices.set(name.index, .legal);
             return null;
@@ -97,13 +105,10 @@ public struct ConversionTarget: Movable {
         }
         path.add(name);
         if (path.len() > limit) { return check.Problem.expansion_limit; }
-        Int? selected! = null;
-        for Int i in 0..self.rules.len() {
-            if (self.rules.ref_at(i).source != name) { continue; }
-            if (selected != null) { return check.Problem.ambiguous_rule; }
-            selected = i;
-        }
-        guard selected is .some(index) else { return check.Problem.missing_rule; }
+        _ selected = self.source(name);
+        if (selected == 0) { return check.Problem.missing_rule; }
+        if (selected < 0) { return check.Problem.ambiguous_rule; }
+        _ index = selected - 1;
         pattern.RewritePattern& rule = self.rules.ref_at(index);
         if (!rule.valid(ctx)) { return check.Problem.invalid_rule; }
         choices.set(name.index, .visiting);
@@ -116,7 +121,7 @@ public struct ConversionTarget: Movable {
             if (!rule.preserves_structure) {
                 if (!self.accepts(ctx, child, rule.attrs(n), choices)) { return check.Problem.invalid_rule; }
             }
-            if choices.get(child.index) is .apply(_, child_cost) {
+            if choices.get(child.index) is .some(step) && step$.get() is .apply(_, child_cost) {
                 if (child_cost > limit - cost) {
                     path.add(child);
                     return check.Problem.expansion_limit;
@@ -160,22 +165,18 @@ public struct ConversionTarget: Movable {
     ) {
         path.clear();
         if check.verify(ctx, body) is .some(error) { return error; }
-        list.ArrayList<Choice> choices! = list.ArrayList<Choice>(ctx.operation_count());
-        for Int i in 0..ctx.operation_count() { choices.add(.unknown); }
-        list.ArrayList<Bool> sources! = list.ArrayList<Bool>();
-        if (partial) {
-            for Int i in 0..ctx.operation_count() { sources.add(false); }
-            for Int i in 0..self.rules.len() { sources.set(self.rules.ref_at(i).source.index, true); }
-        }
+        // 每次转换只缓存当前函数可达的规则。目标追加规则或临时放行操作后重新规划。
+        map.WyHashMap<Int, Choice> choices! = map.WyHashMap<Int, Choice>();
+        choices.reserve(if body.operation_count() < 16 { body.operation_count() } else { 16 });
         Int remaining! = limit;
         for Int i in 0..body.operation_count() {
             ir.Operation op = body.operation(i);
             s.OperationName name = body.name(op);
-            if (partial && !sources.get(name.index)) { continue; }
+            if (partial && self.source(name) == 0) { continue; }
             if self.plan(ctx, name, choices$.mut_ref(), path, remaining) is .some(error) {
                 return check.issue(body, op, error);
             }
-            if choices.get(name.index) is .apply(_, cost) {
+            if choices.get(name.index) is .some(step) && step$.get() is .apply(_, cost) {
                 if (!self.accepts(ctx, name, body.attrs(op), choices$.ref())) {
                     path.add(name);
                     return check.issue(body, op, .invalid_rule);
@@ -191,7 +192,7 @@ public struct ConversionTarget: Movable {
         Int cursor! = 0;
         while (cursor < body.operation_count()) {
             ir.Operation op = body.operation(cursor);
-            if choices.get(body.name(op).index) is .apply(index, _) {
+            if choices.get(body.name(op).index) is .some(step) && step$.get() is .apply(index, _) {
                 if (!body.rewrite(ctx, op, self.rules.ref_at(index))) {
                     return check.issue(body, op, .invalid_rule);
                 }
