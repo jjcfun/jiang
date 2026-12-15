@@ -681,6 +681,36 @@ grep -qx comptime_assertion_failed "$work/const.err"
 grep -Eq 'const_assert.jiang:5:[0-9]+' "$work/const.err"
 test ! -e "$work/bad-const"
 
+# 同一模板的未用实参可共享实现。参与运算、改变调用目标或布局的实参仍须区分。
+sharing="$work/sharing"
+mkdir -p "$sharing/library"
+printf '%s\n' '#package { type = .bin; root = "main.jiang"; dependencies { api = "library"; } }' > "$sharing/package.jiang"
+printf '%s\n' '#package { type = .lib; root = "lib.jiang"; }' > "$sharing/library/package.jiang"
+cat > "$sharing/library/lib.jiang" <<'EOF'
+public Int sum<N: const Int, M: const Int>(Int x) { x + N }
+public Int dependent<N: const Int>() { sum<N, 5>(0) }
+public Int width<T>() { T$.size() }
+public Int unused<T>(Int x) { x + 1 }
+EOF
+cat > "$sharing/main.jiang" <<'EOF'
+import api;
+Int main() {
+    Int a = api.sum<1, 0>(api.sum<1, 1>(api.sum<2, 1>(0)));
+    Int b = api.dependent<3>() + api.dependent<4>();
+    Int c = api.width<UInt8>() + api.width<UInt32>();
+    Int d = api.unused<UInt8>(api.unused<UInt32>(24));
+    a + b + c + d
+}
+EOF
+"$JIANGC" --dump-core -o "$work/sharing.core" "$sharing"
+test "$(grep -c '^core.func.func(' "$work/sharing.core")" -eq 12
+"$JIANGC" --emit-llvm -o "$work/sharing.ll" "$sharing"
+test "$(grep -c '^define internal ' "$work/sharing.ll")" -eq 10
+"$JIANGC" -o "$work/shared" "$sharing"
+status=0
+"$work/shared" || status=$?
+test "$status" -eq 42
+
 # 仅发射 main、invoke 和被取址的 twice。求值包装函数的未执行分支没有运行期依赖。
 "$JIANGC" --emit-llvm -o "$work/reachable.ll" test/rebuild/run/comptime_reachable.jiang
 test "$(grep -c '^define internal ' "$work/reachable.ll")" -eq 3
