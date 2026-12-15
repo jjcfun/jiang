@@ -21,6 +21,7 @@ cases="$cases|control_flow/fail/(local_maybe_uninitialized|use_before_initializa
 cases="$cases|ownership/fail/(immutable_definite_assignment_reassign|local_infer_requires_initializer)"
 cases="$cases|constant/check/global_const_(literal|control_flow|custom_init)"
 cases="$cases|constant/run/global_const_(reference|custom_init|block_state)"
+cases="$cases|constant/run/global_const_optional_(result|import)"
 cases="$cases|constant/run/global_const_(literal|control_flow|float|numeric_cast)"
 cases="$cases|constant/run/(numeric_cast_signedness|global_const_pointer_erasure)"
 cases="$cases|constant/fail/global_const_(pointer_erasure_(dead|type)|scalar_view_(dead|width))"
@@ -1220,6 +1221,14 @@ grep -Fq 'jiang.ownership.slice_index(' "$work/sub.sema"
 if "$JIANGC" --function first --check test/rebuild/fail/slice_leaf_wrong_sub.jiang \
   2>"$work/sub.err"; then exit 1; fi
 grep -qx return_lifetime_source_not_allowed "$work/sub.err"
+# 枚举的两个地址分别在静态初值中重定位，保留中间的长度和末尾字段。
+"$JIANGC" --emit-llvm -o "$work/sum-slices.ll" test/rebuild/run/slice_sum.jiang
+grep -E '^@[.]jiang[.]g.*internal constant .*i8 253,' "$work/sum-slices.ll" > "$work/sum-slices.init"
+test "$(grep -o 'ptrtoint (ptr getelementptr' "$work/sum-slices.init" | wc -l)" -eq 2
+grep -Fq 'to i64), i64 1, i64 ptrtoint' "$work/sum-slices.init"
+grep -Fq 'to i64), i64 2, i64 9' "$work/sum-slices.init"
+if grep -Eq 'global_ctors|^@[.]jiang[.]g[0-9]+ = .*%v' "$work/sum-slices.ll"; then exit 1; fi
+
 "$JIANGC" --emit-llvm -o "$work/views.ll" test/rebuild/run/slice_leaf_nested.jiang
 grep -Eq '^@[.]jiang[.]g.*internal constant .*getelementptr \(i64, ptr @[.]jiang[.]g[0-9]+, i64 2\), i64 2' "$work/views.ll"
 grep -Eq '^@[.]jiang[.]g.*getelementptr \(\{ \{ ptr, i64 \} \}, ptr @[.]jiang[.]g[0-9]+, i64 1\), i64 1' "$work/views.ll"

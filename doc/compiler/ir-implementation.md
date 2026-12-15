@@ -225,6 +225,9 @@ done
   数组布局补一个末尾零，内容中原有的零仍计入长度。切片和裸指针复用该数组的地址。
   [推断长度](../../test/rebuild/run/literal_infer.jiang)和[显式零哨兵](../../test/rebuild/run/literal_terminated.jiang)
   两种按值初始化通过常量池构造独立的数组值。
+- [可选值](../../test/rebuild/run/slice_optional.jiang)和[枚举载荷](../../test/rebuild/run/slice_sum.jiang)
+  中的只读切片沿用静态数组的投影路径、偏移和长度。求值器只为活动成员转换地址。
+  LLVM 全局初值在载荷的指针位置保留符号重定位，动态分配的地址不能随常量导出。
 - [借用切片](../../test/rebuild/run/view_values.jiang)用 `!core.mem.slice<元素类型, 写权限[, 哨兵]>` 表示。
   `jiang.ownership` 在数组位置上生成 `borrow_slice`，用 `reborrow_slice` 表示同一视图的重借用。
   直接绑定已有可写切片用 `move_slice` 转移能力。所有权检查通过后，它和重借用共享运行时表示。
