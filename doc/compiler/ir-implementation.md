@@ -654,7 +654,7 @@ IR 框架提供会话内的方言登记与函数体构造。
 
 0.7 以[已检查的中层 IR](ir-framework.md#已检查的中层-ir) 表达泛型函数体。
 [前端查询](../../src/compiler/dialect/jiang/sema/members.jiang)属于 `jiang.sema`。
-JIL 的[参数化方言](../../src/compiler/dialect/core/param/param.jiang)按声明符号区分类型形参，
+[`core.param`](../../src/compiler/dialect/core/param/param.jiang)按声明符号区分类型形参，
 记录模板对类型和属性的依赖，区分仅用于布局查询的形参与实际参与计算的形参。
 Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.sema`，尚未完成分离。
 发布函数体前，检查成员查询、重载候选、声明任务等操作是否留在查询图内。声明和调用目标用符号引用，
@@ -679,8 +679,14 @@ Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.se
 方言按实例实参判断值表示能否直接替换。标量和仅含数值的记录、元组、数组、可选值与枚举可复用模板。
 数组常量绑定后，嵌套的依赖数组类型替换为已经匹配的具体布局。下标检查留在模板中，
 [逻辑长度和哨兵](../../test/rebuild/run/const_shape_bounds.jiang)由实例决定。
-含静态切片的常量保留地址构造路径。前端按类型实参和常量实参的实际类型检查移动、借用和析构责任，
-调度调用目标并在必要时重建函数体。
+含静态切片的常量保留地址构造路径。
+
+[所有权方言](../../src/compiler/dialect/jiang/ownership/ownership.jiang)判断原操作和检查结果能否复用。
+[共享引用和含借用的聚合值](../../test/rebuild/run/specialization_loans.jiang)可以沿用模板的位置和移动操作。
+绑定后按具体签名和原作用域复核每个来源，区分[字段逃逸](../../test/rebuild/fail/specialization_escape.jiang)
+和[缺省契约](../../test/rebuild/fail/specialization_missing.jiang)。同一调用点只推导一次。
+直接传入独占引用、不可移动值或需析构的值时，仍可能从 AST 重建操作和清理路径。
+仅用于布局的类型实参不引入上述值传递义务。
 
 0.7 重建入口已支持[独立泛型函数](../../src/compiler/rebuild/generics.jiang)的显式类型与常量实参、
 从值实参和返回上下文推导、内建移动与复制约束。形参符号隶属于声明。

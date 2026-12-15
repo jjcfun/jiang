@@ -1578,6 +1578,12 @@ if grep -Eq 'jiang.sema.param|core[.]param[.]' "$work/generic.core"; then exit 1
 test "$(grep -c '^core.func.func(' "$work/demand.core")" -eq 2
 if grep -Fq '@unused' "$work/demand.core"; then exit 1; fi
 
+# 标量、单借用和双借用实例复用同一调用点。回到 AST 会为每个借用实例重做一次实参推导。
+"$JIANGC" --dump-resolution -o "$work/relay.queries" test/rebuild/run/specialization_loans.jiang
+test "$(grep -Fc 'jiang.sema.inferred_call() #core.param.declaration<@pass,' "$work/relay.queries")" -eq 1
+"$JIANGC" --dump-sema -o "$work/select.sema" test/rebuild/run/generic_function_life.jiang
+grep -Eq '!jiang[.]ownership[.]shared<.* = jiang[.]ownership[.]move[(]' "$work/select.sema"
+
 "$JIANGC" --function width --dump-sema -o "$work/width.sema" test/rebuild/run/generic_function_layout.jiang
 grep -Fq 'core.param.layout(' "$work/width.sema"
 test "$(grep -c 'jiang.sema.comptime_read(' "$work/width.sema")" -eq 2
