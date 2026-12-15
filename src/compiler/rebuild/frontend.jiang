@@ -11685,52 +11685,35 @@ public struct Frontend: Movable {
 
     Bool collect(Self&! self, convert.Pipeline&! p) {
         if (!self.register(p, 0, 0)) { return false; }
-        if (!self.complete_signatures(p)) { return false; }
-        while self.selections.len() != 0 {
-            if (!self.select_modules(p)) { return false; }
-        }
-        return true;
+        return self.complete_declarations(p);
     }
 
-    /// 条件可引用稍后才选出的模块。原地保留缺少名字的任务，一整轮无进展时保留最后一次诊断。
-    Bool select_modules(Self&! self, convert.Pipeline&! p) {
+    /// 两侧候选先经过语义检查，求值只返回选中的语法节点。只有此时才可增加文件和导入边。
+    Int? select_module(Self&! self, convert.Pipeline&! p, names.Alias binding) {
+        self.current = binding.owner;
         Binding[0] empty = [];
-        Int i! = 0;
-        Int pending! = 0;
-        while i < self.selections.len() {
-            _ binding = self.selections.get(i);
-            i += 1;
-            self.current = binding.owner;
-            self.symbols.declarations.restore(0);
-            _ start = self.store.diagnostics.len();
-            _ result = self.evaluate_value(p, binding.path, p.namespace_type, empty[..]);
-            guard result is .some(value) else {
-                if (!self.symbols.declarations.waiting() || pending + 1 == self.selections.len()) { return false; }
-                self.store.diagnostics.truncate(start);
-                self.selections.set(pending, binding);
-                pending += 1;
-                continue;
-            }
-            if (!self.bind_module(p, binding, ast.AstId(Int(value.bits)))) { return false; }
-            if (!self.complete_signatures(p)) { return false; }
-        }
-        self.selections.truncate(pending);
-        return self.complete_signatures(p);
-    }
-
-    /// 在初始化区域执行完毕后才扩展模块图，避免构造两侧分支时读取未选中的文件。
-    Bool bind_module(Self&! self, convert.Pipeline&! p, names.Alias binding, ast.AstId id) {
+        guard self.evaluate_value(p, binding.path, p.namespace_type, empty[..]) is .some(value)
+            else { return null; }
+        _ id = ast.AstId(Int(value.bits));
+        self.symbols.declarations.restore(0);
         guard self.unit().get(id).data is .import_expr(dep) else {
+            guard self.symbols.resolve(p.ctx$.ref(), self.graph, binding.owner, id) is .module_ref(target) else {
+                self.reject(id, "unresolved_value", "expected a module");
+                return null;
+            }
             self.symbols.aliases.add(names.Alias(owner = binding.owner, name = binding.name, path = id,
                 exported = binding.exported, flatten = binding.flatten));
-            return true;
+            return target;
         }
         _ first = self.graph.count();
         _ edge = self.graph.imports.len();
-        if (!self.graph.connect(self.store, binding.owner, dep, binding.name, binding.exported, binding.flatten)) {
-            return false;
+        if (!self.graph.connect(self.store, binding.owner, dep, binding.name, binding.exported, binding.flatten)
+            || !self.graph.discover(self.store, first) || !self.register(p, first, edge)) {
+            // 登记可能已改变导入图，失败后不可重试。
+            self.symbols.declarations.restore(0);
+            return null;
         }
-        return self.graph.discover(self.store, first) && self.register(p, first, edge);
+        return self.graph.imports.get(edge).target;
     }
 
     Bool register(Self&! self, convert.Pipeline&! p, Int first, Int start) {
@@ -11889,6 +11872,13 @@ public struct Frontend: Movable {
             self.symbols.declarations.add(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(), block, ops,
                 .signature(i), .integer(item.owner), loc);
         }
+        for Int i in self.symbols.declarations.selections..self.selections.len() {
+            _ item = self.selections.get(i);
+            _ loc = self.location(item.path, item.owner);
+            UInt8[]& label = if item.flatten { "*" } else { self.graph.spelling(item.owner, item.name) };
+            self.symbols.declarations.add(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(), block, ops,
+                .module_selection(i), .integer(item.owner), loc, label);
+        }
     }
 
     /// 布局求值可能间接登记其他函数，只关联当前声明本身的签名。
@@ -11905,19 +11895,28 @@ public struct Frontend: Movable {
         return null;
     }
 
-    Bool resolve_declaration(Self&! self, convert.Pipeline&! p, Int index, Bool retry) {
+    Bool resolve_declaration(
+        Self&! self, convert.Pipeline&! p, Int index, map.WyHashMap<Int, diagnostic.DiagnosticStore>&! suspended
+    ) {
+        if (!suspended.empty()) { suspended.remove(index); }
         _ op = self.symbols.declarations.operation(index);
         _ task = self.symbols.declarations.begin(p.ctx$.ref(), p.resolution.graph$.ref(), op);
         _ start = self.store.diagnostics.len();
         ir.Type? t! = null;
-        ir.Attribute? signature! = null;
+        ir.Attribute? result! = null;
         Bool ok! = false;
-        if task is .signature(i) {
+        if task is .module_selection(i) {
+            _ binding = self.selections.get(i);
+            if self.select_module(p, binding) is .some(target) {
+                result = self.symbols.declarations.selected(p.ctx$.mut_ref(), p.resolution.tasks, target);
+                ok = true;
+            }
+        } else if task is .signature(i) {
             _ item = self.pending.get(i);
             self.current = item.owner;
             _ before = self.functions.len();
             ok = self.signature(p, item);
-            if (ok) { signature = self.resolved_signature(item, before); }
+            if (ok) { result = self.resolved_signature(item, before); }
         } else {
             if task is .enum_layout(i) { t = self.enum_layout(p, i); }
             if task is .record_layout(i) { t = self.layout(p, i); }
@@ -11925,39 +11924,37 @@ public struct Frontend: Movable {
         }
         if (ok) {
             self.symbols.declarations.finish(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(),
-                p.resolution.tasks, op, t, signature);
+                p.resolution.tasks, op, t, result);
             return true;
         }
-        if (!self.symbols.declarations.waiting() || !retry) { return false; }
-        self.store.diagnostics.truncate(start);
+        if (!self.symbols.declarations.waiting()) { return false; }
+        suspended.set(index, self.store.diagnostics.detach(start));
         self.symbols.declarations.suspend(p.ctx$.ref(), p.resolution.graph$.mut_ref(), index);
         return true;
     }
 
     /// 每批只消费已就绪的操作。新发布的名称先传播别名，再处理被唤醒的布局和签名。
-    Bool complete_signatures(Self&! self, convert.Pipeline&! p) {
+    Bool complete_declarations(Self&! self, convert.Pipeline&! p) {
+        map.WyHashMap<Int, diagnostic.DiagnosticStore> suspended! = map.WyHashMap<Int, diagnostic.DiagnosticStore>();
         while true {
             if (!self.forward_aliases(p, true)) { return false; }
             self.enqueue_declarations(p);
-            _ count = self.symbols.declarations.remaining();
+            _ count = self.symbols.declarations.batch();
             for Int i in 0..count {
                 _ index = self.symbols.declarations.next();
-                if (!self.resolve_declaration(p, index, true)) { return false; }
+                if (!self.resolve_declaration(p, index, suspended$.mut_ref())) { return false; }
             }
             if (self.symbols.declarations.remaining() == 0 && !self.symbols.work.ready()
+                && self.symbols.work.len() == self.symbols.aliases.len()
+                && self.symbols.declarations.selections == self.selections.len()
                 && self.symbols.declarations.records == self.records.len()
                 && self.symbols.declarations.enums == self.enums.len()
                 && self.symbols.declarations.signatures == self.pending.len()) { break; }
         }
-        if (self.selections.len() != 0) { return true; }
         if (self.symbols.declarations.complete()) { return self.forward_aliases(p); }
-        // 停滞时按源声明登记顺序重现诊断，避免把待定请求当成成功。
-        for Int i in 0..self.symbols.declarations.len() {
-            _ op = self.symbols.declarations.operation(i);
-            if (p.resolution.graph.name(op) == p.resolution.tasks.declared) { continue; }
-            if (!self.resolve_declaration(p, i, false)) { return false; }
-        }
-        return self.forward_aliases(p);
+        _ index = self.symbols.declarations.blocked(p.ctx$.ref(), p.resolution.graph$.ref(), p.resolution.tasks);
+        self.store.diagnostics.append(suspended.take(index)$.some());
+        return false;
     }
 
     /// 带实参的别名等待签名和常量就绪，再转发具体实例。实例的字段和成员仍属于原模块。
@@ -12026,7 +12023,7 @@ public struct Frontend: Movable {
         while self.symbols.work.next() is .some(index) {
             if (!self.resolve_alias(p, index)) { return false; }
         }
-        if (partial || self.selections.len() != 0) { return true; }
+        if (partial) { return true; }
         Int cursor! = self.symbols.work.len();
         while cursor > 0 {
             cursor -= 1;

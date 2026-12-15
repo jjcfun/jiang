@@ -1273,6 +1273,8 @@ if grep -Fq 'jiang.sema.declaration(' "$decls"; then exit 1; fi
 aliases=test/rebuild/run/module_conditional.jiang
 "$JIANGC" --dump-resolution -o "$work/aliases.ir" "$aliases"
 grep -Eq 'alias_bound.*#jiang.sema.next, #jiang.sema.selected, #jiang.sema.value>.*::@value>' "$work/aliases.ir"
+test "$(grep -c 'module_selection.*selected_module' "$work/aliases.ir")" -eq 3
+if grep -Fq 'jiang.sema.declaration(' "$work/aliases.ir"; then exit 1; fi
 if grep -Fq 'jiang.sema.alias_path(' "$work/aliases.ir"; then exit 1; fi
 members=test/rebuild/run/extension_priority.jiang
 "$JIANGC" --function main --dump-resolution -o "$work/members.ir" "$members"
