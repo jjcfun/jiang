@@ -1278,6 +1278,13 @@ if grep -Fq 'jiang.sema.declaration(' "$work/aliases.ir"; then exit 1; fi
 if grep -Fq 'jiang.sema.alias_path(' "$work/aliases.ir"; then exit 1; fi
 members=test/rebuild/run/extension_priority.jiang
 "$JIANGC" --function main --dump-resolution -o "$work/members.ir" "$members"
+grep -Eq 'receiver.*#jiang.sema.methods<0, #jiang.sema.selected<@extend.0::@instance' "$work/members.ir"
+"$JIANGC" --dump-resolution -o "$work/qualified.ir" test/rebuild/run/extension_namespace.jiang
+for name in Float Float32 Float64 Double; do
+    grep -Fq "#jiang.sema.methods<#jiang.sema.$name," "$work/qualified.ir"
+done
+"$JIANGC" --dump-resolution -o "$work/supplied.ir" test/rebuild/run/conformance_shadow.jiang
+grep -Fq '#jiang.sema.supplied<@extend.1>' "$work/supplied.ir"
 grep -Eq 'jiang.sema.member_set.*#jiang.sema.candidates<@Box.*@extend\.0.*@extend\.1' "$work/members.ir"
 "$JIANGC" --function main --dump-resolution -o "$work/init.ir" test/rebuild/run/init_infer_explicit.jiang
 grep -Eq 'jiang.sema.member_set.*#jiang.sema.candidates<@Box.*::@make>' "$work/init.ir"
