@@ -26,6 +26,19 @@
 取得裸指针需要 `unsafe`，裸指针的有效性由调用方保证。`Void*`、`Void*!` 没有可读取的元素类型。
 裸指针下标是单独的语言功能，0.6.1 要求 `unsafe`，本次重建入口尚未支持该下标语法。
 
+## 指针值和指针变量
+
+[语言设计](../language-design.md#可变性)将目标写权限和绑定重赋值分开。`Int*! p` 允许写入目标，
+`Int* p!` 允许更换指针。0.6.1 对 `p$.mut_ref()` 和 `[ref! p]` 同时接受这两种权限，
+还会拒绝通过第二种绑定的独占引用写入同型只读指针。0.7 按变量槽的实际类型检查写入，
+要求[可重赋值绑定](../../test/rebuild/fail/capture_slot_immutable.jiang)，并保留[元素类型](../../test/rebuild/fail/capture_slot_store.jiang)。
+
+[`[ref p]` 保存创建时的指针值，`[ref! p]` 借用指针槽](../../test/rebuild/run/specialization_closure_pointer.jiang)。
+泛型 `T&!` 可以代入指针类型，源码仍禁止[直接叠写](../../test/lang/type/fail/raw_pointer_ref_handle.jiang)。
+[栈闭包](../../test/rebuild/fail/capture_slot_conflict.jiang)隐藏了环境布局，冲突检查仍追溯相交位置上的独占来源。
+同一环境内[不相交的共享字段](../../test/rebuild/run/capture_slot_disjoint.jiang)保持共享权限。
+[含借用的泛型写回](../../test/rebuild/fail/capture_slot_generic.jiang)在无法确定目标来源时仍报 `unsupported_syntax`。
+
 ## 独占字段
 
 提交 `279c5f6e` 明确按值转交和实参重借用。提交 `479645ab` 加入了

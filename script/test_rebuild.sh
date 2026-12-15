@@ -204,7 +204,7 @@ cases="$cases|runtime/run/owned_slice_(value_new|borrow|drop_elements)"
 cases="$cases|runtime/run/(alloc_intrinsic|alloc_count_intrinsic|many_pointer_slice|raw_pointer_null_compare)"
 cases="$cases|runtime/run/allocation_(failure|negative_count|size_overflow)_traps"
 cases="$cases|type/fail/alloc_(array_removed|count_type_mismatch|many_removed|requires_unsafe_context)"
-cases="$cases|type/fail/many_pointer_open(_tail)?_slice"
+cases="$cases|type/fail/many_pointer_open(_tail)?_slice|type/fail/(raw|many)_pointer_ref_handle"
 cases="$cases|type/fail/ptr_requires_unsafe_context"
 cases="$cases|type/fail/(mutable_raw_pointer_index_set|raw_pointer_index)_requires_unsafe"
 cases="$cases|type/fail/raw_pointer_(index_set_requires_mutable|mutable_binding_cannot_set)"
@@ -2007,12 +2007,12 @@ test "$(grep -c 'core.func.call(.*::@instance.*::@offset' "$work/specialized.cor
 if grep -Eq '@unused|jiang.sema.param|core[.]param[.]' "$work/specialized.core"; then exit 1; fi
 
 # 外围函数、闭包体、裸函数和适配表独立绑定。每个辅助调用只在检查模板时推导一次。
-for kind in capture transfer adapter cleanup implicit reborrow explicit; do
+for kind in capture transfer adapter cleanup implicit reborrow explicit pointer; do
     src="test/rebuild/run/specialization_closure_$kind.jiang"
     "$JIANGC" --dump-resolution -o "$work/closure-$kind.calls" "$src"
     names=marker
     expected_calls=1
-    if [ "$kind" = implicit ] || [ "$kind" = reborrow ]; then expected_calls=2; fi
+    if [ "$kind" = implicit ] || [ "$kind" = reborrow ] || [ "$kind" = pointer ]; then expected_calls=2; fi
     if [ "$kind" = explicit ]; then expected_calls=3; fi
     if [ "$kind" = cleanup ]; then expected_calls=4; fi
     if [ "$kind" = capture ]; then names="outer inner direct"; fi
