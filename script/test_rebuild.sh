@@ -1802,6 +1802,14 @@ src=test/rebuild/run/specialization_reborrow.jiang
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/reborrow.ir")" -eq 3
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@width,' "$work/reborrow.ir")" -eq 4
 
+# 同一签名的显式调用保留绑定，两次推导调用共享重借用后的答案。
+src=test/rebuild/run/specialization_reborrow_mixed.jiang
+"$JIANGC" --dump-resolution -o "$work/reborrow-mixed.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/reborrow-mixed.ir")" -eq 1
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@size,' "$work/reborrow-mixed.ir")" -eq 3
+"$JIANGC" --dump-core -o "$work/reborrow-mixed.core" "$src"
+test "$(grep -c 'core[.]func[.]call(.*@size' "$work/reborrow-mixed.core")" -eq 6
+
 # 三个模板调用点，两个需要重借用的实例各有两种签名。每个实例仍保留三个调用。
 src=test/rebuild/run/specialization_reborrow_calls.jiang
 "$JIANGC" --dump-resolution -o "$work/reborrow-calls.ir" "$src"

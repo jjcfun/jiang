@@ -25,7 +25,9 @@
 
 [取址表达式](../../test/rebuild/run/specialization_reborrow.jiang)在实参绑定后可能变成重借用或堆对象投影。
 已有引用执行 `x$.ref()` 不再增加引用层。定义检查按符号借用类型归组，沿 SSA 使用链检查同型值的用途。
-若它们都只用于推导调用，`jiang.ownership` 绑定目标，`jiang.sema` 按实例和调用签名重新推导。
+`jiang.ownership` 绑定目标，`jiang.sema` 按调用位置区分推导和显式实参。
+[混用同一模板签名](../../test/rebuild/run/specialization_reborrow_mixed.jiang)时，仅推导调用重新选择目标。
+显式标注和显式调用要求句柄能按声明权限折叠，权限变化或堆对象投影仍需复核。
 [重复调用](../../test/rebuild/run/specialization_reborrow_calls.jiang)共享类型推导结果，各调用仍按原顺序执行。
 [语言设计](../language-design.md)区分源码拼写和泛型归一化。源码禁止直接写出 `&&`、`^^`、`^&` 或 `&^`。
 泛型替换产生的重复同类句柄可以合并，混合的 `^` 和 `&` 必须报错。
