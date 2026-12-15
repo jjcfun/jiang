@@ -34,7 +34,7 @@ public struct Boundary: Copyable {
     }
 }
 
-/// 只记录仍可能持有值的作用域出口。实例通过操作编号找到对应位置。
+/// 只记录仍可能持有值的覆盖点和作用域出口。实例通过操作编号找到对应位置。
 public struct Exit: Copyable {
     public ir.Type formal;
     public Int slot;
@@ -51,26 +51,57 @@ public Specialization specialize(ir.Context& ctx, ir.Type t, Bool movable, Bool 
     return if loans.width(ctx, t) == 0 { .preserve } else { .recheck };
 }
 
-/// 同一块可以从持有和已移出的前驱到达。块内移动覆盖入口状态。
+/// 块内第一次移动或写入之后，存活状态仅由最后一次操作决定。
 struct Availability: Copyable {
-    Bool take! = false;
     Int? boundary! = null;
     Bool live! = false;
-    Bool moved! = false;
+    Bool vacant! = false;
+    Bool multiple! = false;
+    Bool? result! = null;
+    ir.Operation? overwrite! = null;
 
-    Bool merge(Self&! self, Bool consumed) {
-        if (consumed || self.take) {
-            if (self.moved) { return false; }
-            self.moved = true;
-        } else {
+    Bool merge(Self&! self, Bool initialized) {
+        if (initialized) {
             if (self.live) { return false; }
             self.live = true;
+        } else {
+            if (self.vacant) { return false; }
+            self.vacant = true;
         }
         return true;
     }
+
+    /// 只有一次访问时，使用链已给出完整的块内效果。
+    Void access(Self&! self, ir.Operation op, Bool write) {
+        if (self.result != null) { self.multiple = true; return; }
+        if (write) { self.overwrite = op; }
+        self.result = write;
+    }
+
+    /// 使用链不保证程序顺序。同一位置多次访问时，按操作顺序区分首次覆盖、连续覆盖和移出后重填。
+    Void summarize(
+        Self&! self, ir.Context& ctx, ir.Body& body, ir.Block block, ir.Operation slot,
+        ir.OperationName store, ir.Type formal, list.ArrayList<Exit>&! exits
+    ) {
+        self.overwrite = null;
+        Bool? current! = null;
+        ir.Operation? cursor! = body.first(block);
+        while cursor is .some(op) {
+            cursor = body.next(op);
+            if (body.input_count(op) == 0 || body.input(op, 0) != body.result(slot)) { continue; }
+            _ write = ctx.prototype(body.name(op)) == store;
+            if (write && current == null) { self.overwrite = op; }
+            if (write && current == true) {
+                exits.add(Exit(formal = formal, slot = slot.index, before = op.index,
+                    location = body.location(op), guarded = false));
+            }
+            current = write;
+        }
+        self.result = current;
+    }
 }
 
-/// 初始化分析已排除同一路径上的重复移动。每个块最多传播两次，只记录仍需清理的出口。
+/// 初始化分析已排除未初始化读取。每个块最多传播两次，只记录仍需清理的位置。
 Transfer slot_transfer(
     ir.Context& ctx, ir.Body& body, ir.Operation op, ir.Block start, loans.Ops ops, ir.Type formal,
     Boundary[]& boundaries, list.ArrayList<Exit>&! exits
@@ -83,45 +114,56 @@ Transfer slot_transfer(
         if (states.get(point.block.index).boundary != null) { return .unsupported; }
         states.mut_ref_at(point.block.index).boundary = i;
     }
+    _ initial = exits.len();
     Int? cursor! = body.first_use(body.result(op));
     while cursor is .some(index) {
         _ edge = body.use_at(index);
-        if (ctx.prototype(body.name(edge.user)) != ops.effects.take) { return .unsupported; }
+        _ kind = ctx.prototype(body.name(edge.user));
         _ block = body.parent_block(edge.user)$.some();
-        states.mut_ref_at(block.index).take = true;
+        _ write = kind == ops.effects.store;
+        if (edge.position != 0 || (!write && kind != ops.effects.take)) { return .unsupported; }
+        states.mut_ref_at(block.index).access(edge.user, write);
         cursor = edge.next;
     }
     list.ArrayList<(ir.Block, Bool)> pending! = list.ArrayList<(ir.Block, Bool)>();
-    pending.add((start, false));
+    pending.add((start, body.input_count(op) != 0));
     while (!pending.empty()) {
         _ item = pending.pop();
         _ block = item[0];
-        if (!states.mut_ref_at(block.index).merge(item[1])) { continue; }
-        _ moved = item[1] || states.get(block.index).take;
+        Availability&! state = states.mut_ref_at(block.index);
+        if (state.multiple && !state.live && !state.vacant) {
+            state.summarize(ctx, body, block, op, ops.effects.store, formal, exits);
+        }
+        if (!state.merge(item[1])) { continue; }
+        _ live = if state.result is .some(value) { value } else { item[1] };
         // 越过词法边界后，后继块不再携带这次绑定。循环重入会重新初始化。
-        if (states.get(block.index).boundary != null) { continue; }
+        if (state.boundary != null) { continue; }
         _ end = body.last(block)$.some();
         for Int i in 0..body.successor_count(end) {
             _ next = body.successor(end, i);
             // 局部声明每次进入都创建新位置。词法块的清理不能推迟到函数返回。
-            if (next == start && !moved) { return .scoped; }
-            if (next != start) { pending.add((next, moved)); }
+            if (next == start && live) { return .scoped; }
+            if (next != start) { pending.add((next, live)); }
         }
     }
-    Transfer proof! = .complete;
     for Int i in 0..body.block_count() {
-        if (!states.get(i).live) { continue; }
-        guard states.get(i).boundary is .some(index) else {
+        _ state = states.get(i);
+        if (!state.live && !state.vacant) { continue; }
+        if state.live && state.overwrite is .some(write) {
+            exits.add(Exit(formal = formal, slot = op.index, before = write.index,
+                location = body.location(write), guarded = state.vacant));
+        }
+        if (state.result == false || (state.result == null && !state.live)) { continue; }
+        guard state.boundary is .some(index) else {
             _ end = body.last(body.block(i))$.some();
             if (ctx.prototype(body.name(end)) == ops.ret) { return .scoped; }
             continue;
         }
         _ point = boundaries[index];
         exits.add(Exit(formal = formal, slot = op.index, before = point.next(body).index,
-            location = point.location, guarded = states.get(i).moved));
-        proof = .conditional;
+            location = point.location, guarded = state.result == null && state.vacant));
     }
-    return proof;
+    return if exits.len() == initial { .complete } else { .conditional };
 }
 
 Bool contains_formal(ir.Context& ctx, ir.Parameter[]& args, ir.Type formal) {
@@ -141,7 +183,7 @@ Bool transferred(
     if (place.element_type(ctx, ops.places, t) == formal) {
         guard body.definition(v) is .result(op, _) && body.parent_block(op) is .some(start) else { return false; }
         _ kind = ctx.prototype(body.name(op));
-        if (kind != ops.slots.parameter && kind != ops.slots.local) { return false; }
+        if (!ops.slots.declares(kind)) { return false; }
         _ status = slot_transfer(ctx, body, op, start, ops, formal, boundaries, exits);
         if (status == .scoped || (status == .conditional && proof$.get() == .complete)) { proof$.set(status); }
         return status != .unsupported;
@@ -157,10 +199,11 @@ Bool transferred(
         else { return false; }
     _ kind = ctx.prototype(body.name(op));
     if (kind != ops.effects.take && kind != ops.call) { return false; }
+    if (target == ops.effects.store) { return body.use_at(i).position == 1; }
     return target == ops.ret || target == ops.call || target == ops.slots.local;
 }
 
-/// 仅对已验证的模板证明整值转移。聚合内部、块参数合流和局部覆盖仍需要生成清理路径。
+/// 仅对已验证的模板证明整值转移。聚合内部和块参数合流仍需要生成清理路径。
 public Transfer transfer(
     ir.Context& ctx, ir.Body& body, ir.Type formal, loans.Ops ops,
     Boundary[]& boundaries, list.ArrayList<Exit>&! exits

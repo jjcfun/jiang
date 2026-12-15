@@ -1636,6 +1636,25 @@ awk '
     }
 ' "$work/exits.sema"
 
+# 已移出的位置可直接重填。连续覆盖只有首次写入依赖入口状态，循环复用同一标志。
+"$JIANGC" --dump-sema -o "$work/write.sema" test/rebuild/run/specialization_write.jiang
+awk '
+    /^jiang[.]sema[.]func/ {
+        refill = /@refill::@instance/
+        replace_value = /@replace::@instance/
+        delayed = /@delayed::@instance/
+        loop = /@loop::@instance/
+    }
+    /!core[.]arith[.]ui<1>.* = jiang[.]place[.]local/ {
+        if (refill) redundant++
+        if (replace_value) replaced++
+        if (delayed) late++
+        if (loop) carried++
+    }
+    refill && /jiang[.]ownership[.]heap_free/ { releases++ }
+    END { exit !(!redundant && releases == 1 && replaced == 1 && late == 2 && carried == 1) }
+' "$work/write.sema"
+
 "$JIANGC" --function width --dump-sema -o "$work/width.sema" test/rebuild/run/generic_function_layout.jiang
 grep -Fq 'core.param.layout(' "$work/width.sema"
 test "$(grep -c 'jiang.sema.comptime_read(' "$work/width.sema")" -eq 2
