@@ -104,6 +104,7 @@ cases="$cases|function/fail/(self_method_not_bound_fn|self_method_not_bound_fn_a
 cases="$cases|function/fail/(trailing_closure_duplicate_argument|trailing_closure_multiple)"
 cases="$cases|function/fail/(trailing_closure_positional_no_skip|trailing_closure_required_parameter)"
 cases="$cases|function/run/(fn_from_rawfn|lambda_fn|lambda_fn_owned_noncapturing|unused_rawfn_adapter)"
+cases="$cases|function/run/lambda_fn_reference_handle_capture_value"
 cases="$cases|generic/run/(generic_fn_lambda_arg|generic_fn_lambda_inferred_arg|generic_fn_lambda_result_arg)"
 cases="$cases|generic/run/generic_fn_lambda_uint8_inferred_arg"
 cases="$cases|lifetime/check/(aggregate_lifetime_paths|canonical_named_callable_contract)"
