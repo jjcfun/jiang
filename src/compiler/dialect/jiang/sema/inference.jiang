@@ -9,6 +9,7 @@ alias generic = import "./generics.jiang";
 alias params = import "./parameters.jiang";
 alias matching = import "./matching.jiang";
 alias patterns = import "./patterns.jiang";
+alias list = import "../../../support/list.jiang";
 alias map = import "../../../support/map.jiang";
 alias string = import "../../../support/string.jiang";
 
@@ -41,11 +42,14 @@ params.ConstArg? sentinel(ir.Context&! ctx, mem.Slice view) {
 struct Nominal: Copyable {
     ir.Symbol source;
     ir.Attribute? arguments;
+    ir.Operation? operation = null;
+    Bool symbolic = true;
 }
 
 /// 只索引声明身份和查询图里已驻留的实参。模板本身没有绑定，不能按字段布局展开。
 public struct TypeMatcher: Movable {
     ir.OperationName op;
+    map.WyHashMap<Int, ir.Type> layouts! = map.WyHashMap<Int, ir.Type>();
     map.WyHashMap<Int, Nominal> entries! = map.WyHashMap<Int, Nominal>();
 
     public TypeMatcher define(ir.Context&! ctx, ir.Dialect d) {
@@ -56,7 +60,7 @@ public struct TypeMatcher: Movable {
         self.entries.set(symbol.index, Nominal(source = symbol, arguments = null));
     }
 
-    public Void register(
+    public Bool register(
         Self&! self, ir.Context&! ctx, ir.Body&! graph, ir.Block block, ir.Symbol symbol,
         ir.Attribute instance, ir.Location loc
     ) {
@@ -65,8 +69,11 @@ public struct TypeMatcher: Movable {
         ir.Attribute[2] attrs = [ctx.attribute(d, "nominal", id[..]), instance];
         ir.Value[0] empty = [];
         _ op = graph.append(ctx, block, self.op, empty[..], loc, attrs[..]);
-        guard ctx.arguments(graph.attrs(op)[1])[1] is .attribute(args) else { assert(false); return; }
-        self.entries.set(symbol.index, Nominal(source = ctx.scope(symbol)$.some(), arguments = args));
+        guard ctx.arguments(graph.attrs(op)[1])[1] is .attribute(args) else { assert(false); return false; }
+        _ symbolic = self.symbolic_binding(ctx, args);
+        self.entries.set(symbol.index, Nominal(source = ctx.scope(symbol)$.some(), arguments = args,
+            operation = op, symbolic = symbolic));
+        return symbolic;
     }
 
     Nominal? lookup(self, ir.Context& ctx, ir.Type t) {
@@ -77,6 +84,90 @@ public struct TypeMatcher: Movable {
         else { return null; }
         if self.entries.get(symbol.index) is .some(entry) { return entry$.get(); }
         return null;
+    }
+
+    /// 类型参数可以只出现在实例键中。裸形参可直接替换，符号实例和带符号哨兵的切片需要重新构造。
+    public Bool dependent(self, ir.Context& ctx, ir.Type t, Bool needs_instance = false) {
+        if self.lookup(ctx, t) is .some(entry) { return entry.symbolic; }
+        if slice(ctx, t) is .some(view) && view.symbolic() { return true; }
+        if (!needs_instance && (params.parameter_symbol(ctx, t) != null
+            || params.DependentArray.decode(ctx, t) != null)) { return true; }
+        for arg in ctx.arguments(t) {
+            if arg is .type_ref(inner) && self.dependent(ctx, inner, needs_instance) { return true; }
+        }
+        return false;
+    }
+
+    Bool symbolic_binding(self, ir.Context& ctx, ir.Attribute args) {
+        _ d = ctx.dialect_of(args);
+        for arg in ctx.arguments(args) {
+            if arg is .type_ref(t) && self.dependent(ctx, t) { return true; }
+            if params.ConstArg.decode(ctx, d, arg) is .some(c) && c.symbol(ctx) != null { return true; }
+        }
+        return false;
+    }
+
+    /// 校验布局所属符号后才发布。布局未完成的实例只可参与模式推导。
+    public Bool publish(Self&! self, ir.Context&! ctx, ir.Body&! graph, ir.Symbol symbol, ir.Type t) {
+        guard self.entries.get(symbol.index) is .some(entry) && entry.operation is .some(op) else { return false; }
+        _ id = graph.attrs(op)[0];
+        _ key = graph.attrs(op)[1];
+        if self.layouts.get(key.index) is .some(known) { return known$.get() == t; }
+        ir.Parameter[1] args = [.type_ref(t)];
+        ir.Attribute[3] attrs = [id, key, ctx.attribute(ctx.signature(self.op).dialect, "layout", args[..])];
+        if (!graph.refine(ctx, op, self.op, attrs[..])) { return false; }
+        self.layouts.set(key.index, t);
+        return true;
+    }
+
+    /// 先替换嵌套实参。若目标尚无布局，保留整个原类型，防止给旧符号拼接新字段。
+    Void candidate_nominals(
+        self, ir.Context&! ctx, ir.Body& graph, ir.Type t, list.ArrayList<ir.Replacement>&! items
+    ) {
+        guard self.lookup(ctx, t) is .some(entry) else {
+            for Int i in 0..ctx.arguments(t).length {
+                if ctx.arguments(t)[i] is .type_ref(child) { self.candidate_nominals(ctx, graph, child, items); }
+            }
+            return;
+        }
+        guard entry.symbolic && entry.operation is .some(op) && entry.arguments is .some(args) else { return; }
+        // 多个实参可共享同一个嵌套实例，每个候选只替换一次。
+        for item in items.slice() { if item is .type_ref(source, _) && source == t { return; } }
+        for Int i in 0..ctx.arguments(args).length {
+            if ctx.arguments(args)[i] is .type_ref(child) { self.candidate_nominals(ctx, graph, child, items); }
+        }
+        ir.Substitution mapping! = ir.Substitution(items.slice());
+        _ key = generic.Instance.substituted_key(ctx, graph.attrs(op)[1], mapping$.mut_ref())$.some();
+        _ target = if self.layouts.get(key.index) is .some(found) { found$.get() } else { t };
+        items.add(.type_ref(t, target));
+    }
+
+    public ir.Type candidate_type(self, ir.Context&! ctx, ir.Body& graph, ir.Type formal, generic.Instance binding) {
+        if (!self.dependent(ctx, formal, true)) { return binding.result_type(ctx, formal); }
+        list.ArrayList<ir.Replacement> items! = list.ArrayList<ir.Replacement>();
+        binding.replacements(ctx, items$.mut_ref());
+        self.candidate_nominals(ctx, graph, formal, items$.mut_ref());
+        ir.Substitution mapping! = ir.Substitution(items.slice());
+        return mapping.apply(ctx, formal);
+    }
+
+    /// 普通声明先固定所有实参，再匹配条件。通配符不占用声明或实例的参数槽。
+    public Bool check_patterns(
+        self, ir.Context&! ctx, ir.Body& graph, matching.Rules& rules, ir.Attribute decl,
+        patterns.Tests tests, generic.Instance binding
+    ) {
+        generic.Inference capture! = generic.Inference(ctx, decl);
+        for Int i in 1..ctx.arguments(decl).length {
+            if (!capture.capture(ctx, ctx.arguments(decl)[i], binding.argument(ctx, i - 1))) { return false; }
+        }
+        for Int i in 0..tests.count(ctx) {
+            _ test = tests.get(ctx, i);
+            _ t = self.candidate_type(ctx, graph, test.formal, binding);
+            if (self.match_type(ctx, rules, capture$.mut_ref(), test.expected, t, true) != test.positive) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /// 实例按声明顺序匹配。常量槽已按声明类型编码，推导调用时只从类型槽收集线索。
