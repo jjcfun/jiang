@@ -202,6 +202,100 @@ public struct Body: Movable {
         }
     }
 
+    /// 接管新函数体，旧句柄随之失效。先取出旧表，让它们在作用域结束时析构。
+    /// 对可变引用直接调用 $.set 不会析构原值。
+    public Void replace(Self&! self, Body next) {
+        _ regions = self.regions.take();
+        _ blocks = self.blocks.take();
+        _ ops = self.ops.take();
+        _ values = self.values.take();
+        _ edges = self.edges.take();
+        _ targets = self.targets.take();
+        _ attributes = self.attributes.take();
+        self$.set(next);
+    }
+
+    /// 生成删除一组叶操作后的独立函数体。调用者负责证明副作用可删除。
+    /// 先映射定义，后重建使用链。允许前向边和整组移除的环，不允许遗留悬空使用。
+    public Body? without(self, s.Context&! ctx, Operation[]& removed) {
+        list.ArrayList<Int> ops! = list.ArrayList<Int>(self.operation_count());
+        for Int i in 0..self.operation_count() { ops.add(0); }
+        for op in removed {
+            if (op.owner != self.identity || op.index <= 0 || op.index >= ops.len()) { return null; }
+            _ sig = ctx.signature(self.name(op));
+            if (sig.regions != 0 || sig.successors != 0 || sig.behavior == .terminator) { return null; }
+            ops.set(op.index, -1);
+        }
+        Int count! = 0;
+        for Int i in 0..ops.len() {
+            if (ops.get(i) < 0) { continue; }
+            ops.set(i, count);
+            count += 1;
+        }
+        _ owner = ctx.allocate_body();
+        Body out! = Body(owner, self);
+        // 起始位置也用于零参数块和零结果操作，因此保留末尾边界。
+        list.ArrayList<Int> offsets! = list.ArrayList<Int>(self.value_count() + 1);
+        for v in self.values.slice() {
+            offsets.add(out.value_count());
+            if v.definition is .result(op, n) {
+                _ index = ops.get(op.index);
+                if (index < 0) { continue; }
+                _ source = out.operation(index);
+                out.add_value(v.value_type, .result(source, n));
+            } else {
+                _ origin = out.local_definition(v.definition);
+                out.add_value(v.value_type, origin);
+            }
+        }
+        offsets.add(out.value_count());
+        for r in self.regions.slice() {
+            _ region = RegionData(parent = out.operation(ops.get(r.parent.index)),
+                entry = out.local_block(r.entry), last = out.local_block(r.last));
+            out.regions.add(region);
+        }
+        for b in self.blocks.slice() {
+            _ block = BlockData(parent = Region(owner = owner, index = b.parent.index),
+                next = out.local_block(b.next), arg_start = offsets.get(b.arg_start), arg_count = b.arg_count,
+                first = null, last = null);
+            out.blocks.add(block);
+        }
+        for target in self.targets.slice() { out.targets.add(Block(owner = owner, index = target.index)); }
+        for Int i in 0..ops.len() {
+            if (ops.get(i) < 0) { continue; }
+            _ op = self.operation(i);
+            _ row = self.data(op);
+            _ user = out.operation(ops.get(i));
+            _ data = OpData(name = row.name, loc = row.loc, parent = out.local_block(row.parent),
+                before = null, after = null, region_start = row.region_start, result_start = offsets.get(row.result_start),
+                input_start = out.edges.len(), inputs = row.inputs, successor_start = row.successor_start,
+                successors = row.successors, attr_start = out.attributes.len(), attr_count = row.attr_count);
+            out.ops.add(data);
+            for attr in self.attrs(op) { out.attributes.add(attr); }
+            for Int j in 0..row.inputs {
+                _ v = self.input(op, j);
+                if (offsets.get(v.index) == offsets.get(v.index + 1)) { return null; }
+                out.bind_input(user, j, Value(owner = owner, index = offsets.get(v.index)));
+            }
+        }
+        // 插入和分块会改变程序顺序，不能用操作表顺序恢复链表。
+        for Int i in 0..self.block_count() {
+            Operation? cursor! = self.first(self.block(i));
+            Operation? last! = null;
+            while cursor is .some(old) {
+                cursor = self.next(old);
+                if (ops.get(old.index) < 0) { continue; }
+                _ op = out.operation(ops.get(old.index));
+                if last is .some(prev) { out.ops.mut_ref_at(prev.index).after = op; }
+                else { out.blocks.mut_ref_at(i).first = op; }
+                out.ops.mut_ref_at(op.index).before = last;
+                last = op;
+            }
+            out.blocks.mut_ref_at(i).last = last;
+        }
+        return out;
+    }
+
     public Int operation_count(self) { return self.ops.len(); }
     public Int value_count(self) { return self.values.len(); }
     public Int block_count(self) { return self.blocks.len(); }
@@ -342,12 +436,14 @@ public struct Body: Movable {
         return tail;
     }
 
+    Void bind_input(Self&! self, Operation op, Int position, Value v) {
+        _ index = self.edges.len();
+        _ head = self.link(v, index);
+        self.edges.add(Use(user = op, position = position, value = v, next = head, previous = null));
+    }
+
     Void bind_inputs(Self&! self, Operation op, Value[]& inputs) {
-        for Int i in 0..inputs.length {
-            Int index = self.edges.len();
-            Int? head = self.link(inputs[i], index);
-            self.edges.add(Use(user = op, position = i, value = inputs[i], next = head, previous = null));
-        }
+        for Int i in 0..inputs.length { self.bind_input(op, i, inputs[i]); }
     }
 
     Int? link(Self&! self, Value v, Int index) {
@@ -375,6 +471,17 @@ public struct Body: Movable {
         self.unlink(index);
         Int? head = self.link(replacement, index);
         self.edges.set(index, Use(user = op, position = position, value = replacement, next = head, previous = null));
+        return true;
+    }
+
+    /// 替换同类型的全部使用。可见性与支配关系由调用者保证。
+    public Bool replace_uses(Self&! self, Value source, Value target) {
+        if (!self.owns(source) || !self.owns(target) || self.type_of(source) != self.type_of(target)) { return false; }
+        if (source == target) { return true; }
+        while self.first_use(source) is .some(i) {
+            _ edge = self.use_at(i);
+            if (!self.set_input(edge.user, edge.position, target)) { return false; }
+        }
         return true;
     }
 

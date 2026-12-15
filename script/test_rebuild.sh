@@ -1698,6 +1698,13 @@ test "$(grep -c 'jiang[.]sema[.]inferred_call().*@sink' "$work/local-record.ir")
 "$JIANGC" --dump-resolution -o "$work/record-result.ir" test/rebuild/run/specialization_record_result.jiang
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@sink' "$work/record-result.ir")" -eq 2
 
+# 通过借用检查后消除只用来转交初值的地址，取址和投影仍需实际存储。
+"$JIANGC" --dump-core -o "$work/promote.core" test/rebuild/run/nominal_return.jiang
+grep -Fq 'core.aggregate.pack(%0)' "$work/promote.core"
+if grep -Eq 'core[.]mem[.](alloc_init|take|load)[(]' "$work/promote.core"; then exit 1; fi
+"$JIANGC" --dump-core -o "$work/borrowed.core" test/rebuild/run/nominal_borrow.jiang
+test "$(grep -c 'core[.]mem[.]alloc_init(' "$work/borrowed.core")" -eq 2
+
 # 同一模板保留一次调用推导，具体调用的返回视图按哨兵实参隔离。
 "$JIANGC" --dump-resolution -o "$work/sentinel.ir" test/rebuild/run/specialization_sentinel.jiang
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/sentinel.ir")" -eq 1
