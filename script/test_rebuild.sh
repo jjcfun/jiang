@@ -1612,6 +1612,14 @@ test "$(grep -c '^core.func.func(.*::@instance.*::@offset' "$work/specialized.co
 test "$(grep -c 'core.func.call(.*::@instance.*::@offset' "$work/specialized.core")" -eq 1
 if grep -Eq '@unused|jiang.sema.param' "$work/specialized.core"; then exit 1; fi
 
+# 泛型闭包只为具体签名生成析构函数。栈上和堆上的一次性闭包各有一个入口。
+for stage in core llvm; do
+    dump="$work/closure_generic.$stage"
+    "$JIANGC" "--dump-$stage" -o "$dump" test/rebuild/run/closure_generic_capture.jiang
+    test "$(grep -Ec '^(core[.]func|llvm)[.]func[(][)].*@builtin[.]FnOnce::.*::@deinit' "$dump")" -eq 2
+    if grep -Fq '!jiang.sema.param<' "$dump"; then exit 1; fi
+done
+
 # 相同长度复用方法，两个不同长度生成两个实例。公共 IR 不保留未绑定长度或常量读取。
 "$JIANGC" --dump-core -o "$work/pattern.core" test/rebuild/run/pattern_length.jiang
 test "$(grep -c '^core.func.func(.*::@instance.*::@size' "$work/pattern.core")" -eq 2
