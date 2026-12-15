@@ -458,6 +458,16 @@ cases="$cases|coroutine/fail/sync_(block|domain_function|function)_removed"
 cases="$cases|entry/fail/(empty_role|multiple_roles|unknown_role)|function/check/tail_expr_and_postfix"
 cases="$cases|function/fail/(call_arity_mismatch|inline_attribute_mode)"
 cases="$cases|function/fail/(legacy_lambda_syntax_removed|plain_expr_statement)"
+cases="$cases|function/check/lambda_(capture_modes|fn_mutable_capture_parameter_requirement)"
+cases="$cases|function/check/lambda_fn_(borrow_binding_capture|capture|explicit_capture)"
+cases="$cases|function/fail/lambda_(capture_duplicate_alias|capture_param_name_conflict|implicit_capture_is_immutable)"
+cases="$cases|function/fail/lambda_fn_mutable_capture_(live_ref|requirement_not_declared)"
+cases="$cases|function/fail/lambda_fn_return_(capture|explicit_ref_capture|local|snapshot_capture)_escape"
+cases="$cases|function/run/lambda_fn_(capture|enum_capture|explicit_and_implicit_capture|explicit_borrow_capture)"
+cases="$cases|function/run/lambda_fn_(explicit_mutable_borrow_slot_capture|implicit_owner_reference_capture)"
+cases="$cases|function/run/lambda_fn_(inferred_mutable_capture|mutable_capture|mutable_reference_explicit_capture)"
+cases="$cases|function/run/lambda_fn_(mutable_reference_reborrow_capture|raw_pointer_capture_value)"
+cases="$cases|function/run/lambda_fn_(scalar_reference_capture|struct_capture)"
 cases="$cases|function/fail/lambda_capture_(initializer_removed|requires_name|type_removed)"
 cases="$cases|function/fail/member_function_value_requires_expected_fn"
 cases="$cases|function/run/(empty_array_call_context|large_enum_(array_copy|by_value)|side_effect_base_evaluated_once)"
@@ -1637,6 +1647,12 @@ code=0
 test "$code" = 42
 
 # 默认实参反复取址时，匿名函数在各阶段只生成一份。常量求值也从语义方言开始。
+for stage in sema core; do
+    "$JIANGC" --dump-"$stage" -o "$work/environment.$stage" test/rebuild/run/closure_environment.jiang
+    test "$(grep -Fc 'func() #core.func.signature<@lambda.' "$work/environment.$stage")" -eq 2
+    test "$(grep -Fc '.call_indirect(' "$work/environment.$stage")" -eq 2
+    grep -Fq '!core.aggregate.tuple<!jiang.ownership.shared<' "$work/environment.$stage"
+done
 src_lambda=test/rebuild/run/lambda_eval.jiang
 for stage in sema core llvm comptime; do
     "$JIANGC" --dump-"$stage" -o "$work/lambda.$stage" "$src_lambda"

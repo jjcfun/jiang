@@ -8,6 +8,7 @@ alias sema = import "../dialect/jiang/sema";
 alias constraints = sema.constraints;
 alias patterns = sema.patterns;
 alias overload = sema.overload;
+alias captures = sema.captures;
 alias matching = sema.matching;
 alias map = import "../support/map.jiang";
 alias schema = import "./regions.jiang";
@@ -149,6 +150,7 @@ enum Bound: Copyable {
     deferred(ir.Value value, sema.ConstArg parameter),
     runtime,
     captured(Bool raw),
+    environment(Int index, Bool indirect),
 }
 
 struct PatternTest: Copyable {
@@ -5042,7 +5044,15 @@ public struct Frontend: Movable {
         _ op = body.append(p.ctx$.ref(), block, read, inputs[..], loc);
         _ result = body.result(op);
         // 字段声明给出句柄的最大权限，实际访问还受接收者或外层切片限制。
-        if (p.loan_access(t) != true || !p.shared_projection(body, value)) { return result; }
+        if (!p.shared_projection(body, value)) { return result; }
+        return self.shared_handle(p, body, block, result, loc);
+    }
+
+    ir.Value shared_handle(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, ir.Value result, ir.Location loc
+    ) {
+        _ t = body.type_of(result);
+        if (p.loan_access(t) != true) { return result; }
         if mem.Slice.decode(p.ctx$.ref(), t) is .some(view) {
             _ shared = mem.Slice(element = view.element, writable = false, sentinel = view.sentinel);
             _ target = self.slice_layout(p, shared);
@@ -8570,7 +8580,7 @@ public struct Frontend: Movable {
         }
         if data is .implicit_call(call) { return self.implicit(p, body, block, locals, id, call); }
         if data is .lambda_expr(lambda) {
-            return self.lambda_value(p, body, block$.get(), locals, id, lambda, hint);
+            return self.lambda_value(p, body, block, locals, id, lambda, hint);
         }
         guard data is .call(call) else { self.unsupported(id); return null; }
         _ callee = self.unit().get(call.callee).data;
@@ -9918,6 +9928,10 @@ public struct Frontend: Movable {
         std.StringBuilder label! = std.StringBuilder();
         label.append("lambda.");
         label.append(id.index);
+        if (func.arity(p.ctx$.ref(), t) != lambda.params.length) {
+            label.append(".env.");
+            label.append(t.index);
+        }
         if self.active is .some(scope) && scope.binding is .some(binding) {
             label.append(".");
             label.append(binding.key(p.ctx$.mut_ref()).index);
@@ -9926,8 +9940,9 @@ public struct Frontend: Movable {
             && self.symbols.target(existing) is .function(index) { return index; }
         _ index = self.functions.len();
         _ symbol = self.symbols.declare(p.ctx$.mut_ref(), self.current, label.slice(), .function(index), false)$.some();
-        list.ArrayList<ir.Type> inputs! = list.ArrayList<ir.Type>(lambda.params.length);
-        for Int i in 0..lambda.params.length { inputs.add(func.component(p.ctx$.ref(), t, i + 1)$.some()); }
+        _ count = func.arity(p.ctx$.ref(), t);
+        list.ArrayList<ir.Type> inputs! = list.ArrayList<ir.Type>(count);
+        for Int i in 0..count { inputs.add(func.component(p.ctx$.ref(), t, i + 1)$.some()); }
         _ result = func.component(p.ctx$.ref(), t, 0)$.some();
         _ unsafe_call = func.requires_unsafe(p.ctx$.ref(), t);
         _ contract = ownership.regions.declared(p.ctx$.ref(), func.contract(p.ctx$.ref(), t));
@@ -9941,9 +9956,131 @@ public struct Frontend: Movable {
         return index;
     }
 
+    ir.Attribute capture_name(self, convert.Pipeline&! p, ast.AstId name) {
+        ir.Parameter[0] empty = [];
+        _ d = sema.dialect(p.ctx$.mut_ref());
+        return p.ctx.attribute(d, self.spelling(name), empty[..]);
+    }
+
+    Void capture_children(
+        self, convert.Pipeline&! p, FunctionScope& outer, captures.Plan&! plan, ast.AstRange nodes
+    ) {
+        for Int i in 0..nodes.length {
+            self.capture_uses(p, outer, plan, self.unit().child_at(nodes, i));
+        }
+    }
+
+    /// 只向方言提交值路径的根。声明的初始值仍在引入新名字前解析。
+    Void capture_uses(self, convert.Pipeline&! p, FunctionScope& outer, captures.Plan&! plan, ast.AstId id) {
+        _ data = self.unit().get(id).data;
+        if data is .name_expr(expr) && self.unit().get(expr.value).data is .path(path) {
+            _ first = self.unit().child_at(path.segments, 0);
+            if self.lookup(outer, first) != null {
+                plan.include(self.capture_name(p, first), first.index, .implicit);
+            }
+            return;
+        }
+        if data is .block(b) {
+            _ depth = plan.depth();
+            self.capture_children(p, outer, plan, b.statements);
+            if b.tail_expr is .some(tail) { self.capture_uses(p, outer, plan, tail); }
+            plan.leave(depth);
+        } else if data is .let_stmt(local) {
+            if local.initializer is .some(rhs) { self.capture_uses(p, outer, plan, rhs); }
+            plan.bind(self.capture_name(p, local.name));
+        } else if data is .binary(b) {
+            self.capture_uses(p, outer, plan, b.left);
+            self.capture_uses(p, outer, plan, b.right);
+        } else if data is .assign_stmt(a) {
+            self.capture_uses(p, outer, plan, a.target);
+            self.capture_uses(p, outer, plan, a.value);
+        } else if data is .if_expr(branch) {
+            self.capture_uses(p, outer, plan, branch.condition);
+            self.capture_uses(p, outer, plan, branch.then_body);
+            if branch.else_body is .some(other) { self.capture_uses(p, outer, plan, other); }
+        } else if data is .call(call) {
+            self.capture_uses(p, outer, plan, call.callee);
+            self.capture_children(p, outer, plan, call.args);
+        } else if data is .implicit_call(call) {
+            self.capture_uses(p, outer, plan, call.base);
+            self.capture_children(p, outer, plan, call.args);
+        } else if data is .index_expr(index) {
+            self.capture_uses(p, outer, plan, index.base);
+            self.capture_uses(p, outer, plan, index.index);
+        } else if data is .control_stmt(stmt) && stmt.value is .some(value) {
+            self.capture_uses(p, outer, plan, value);
+        } else if data is .implicit_arg(arg) && arg is .value_arg(value) {
+            self.capture_uses(p, outer, plan, value);
+        } else if data is .field_expr(field) { self.capture_uses(p, outer, plan, field.base); }
+        else if data is .call_arg(arg) { self.capture_uses(p, outer, plan, arg.value); }
+        else if data is .stmt(stmt) { self.capture_uses(p, outer, plan, stmt.value); }
+        else if data is .unary(u) { self.capture_uses(p, outer, plan, u.value); }
+        else if data is .array_expr(items) { self.capture_children(p, outer, plan, items); }
+        else if data is .tuple_expr(items) { self.capture_children(p, outer, plan, items); }
+    }
+
+    Bool capture_plan(
+        Self&! self, convert.Pipeline&! p, FunctionScope& outer, ast.LambdaData lambda, captures.Plan&! plan
+    ) {
+        for Int i in 0..lambda.captures.length {
+            _ node = self.unit().child_at(lambda.captures, i);
+            guard self.unit().get(node).data is .lambda_capture_item(item) else { return self.unsupported(node); }
+            captures.Mode mode = if item.mutable_borrow { .exclusive }
+                else if item.borrow_binding { .shared } else { .snapshot };
+            if (!plan.include(self.capture_name(p, item.name), item.value.index, mode)) {
+                return self.reject(item.name, "duplicate_def", "duplicate capture");
+            }
+            if (self.lookup(outer, item.name) == null) {
+                return self.reject(item.name, "unresolved_name", "capture requires an existing local");
+            }
+        }
+        for Int i in 0..lambda.params.length {
+            _ node = self.unit().child_at(lambda.params, i);
+            guard self.unit().get(node).data is .lambda_param(param) && param.name is .some(name) else { continue; }
+            if (!plan.bind(self.capture_name(p, name), true)) {
+                return self.reject(name, "duplicate_def", "parameter conflicts with capture");
+            }
+        }
+        self.capture_uses(p, outer, plan, lambda.body);
+        return true;
+    }
+
+    ir.Value? closure_environment(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, captures.Plan& plan, list.ArrayList<Binding>&! fields
+    ) {
+        list.ArrayList<ir.Type> types! = list.ArrayList<ir.Type>(plan.fields.len());
+        list.ArrayList<ir.Value> values! = list.ArrayList<ir.Value>(plan.fields.len());
+        for field in plan.fields.slice() {
+            _ name = ast.AstId(field.source);
+            guard self.lookup(locals, name) is .some(binding)
+                && self.binding_type(p, body, binding) is .some(t) else { self.unsupported(name); return null; }
+            _ implicit = field.mode == .implicit;
+            _ snapshot = field.mode == .snapshot || implicit && p.pointer(t) != null;
+            if (snapshot && p.loan_access(t) != true && !self.copyable(p, t)) { self.unsupported(name); return null; }
+            _ captured = if snapshot { self.expression(p, body, block, locals, name, t, .bind) }
+                else { self.take_address(p, body, block, locals, name, field.mode == .exclusive, true) };
+            guard captured is .some(handle) else { return null; }
+            ir.Value v! = handle;
+            if (snapshot && p.loan_access(t) == true) {
+                guard self.consume(p, body, block$.get(), name, handle, locals, .move) is .some(moved)
+                    else { return null; }
+                v = moved;
+            } else if (!snapshot && field.mode != .exclusive) {
+                v = self.shared_handle(p, body, block$.get(), handle, self.location(name));
+            }
+            _ indirect = implicit && !snapshot && p.loan_access(t) == null && mem.boxed(p.ctx$.ref(), t) == null;
+            fields.add(Binding(name = name, value = .environment(values.len(), indirect)));
+            types.add(body.type_of(v));
+            values.add(v);
+        }
+        _ env = aggregate.tuple(p.ctx$.mut_ref(), types.slice());
+        return p.pack(body, block$.get(), env, values.slice(), self.location(id));
+    }
+
     /// 匿名函数继承词法类型环境。外层局部名字只用于识别捕获，不把 SSA 值引入独立的函数体。
     Bool check_lambda(
-        Self&! self, convert.Pipeline&! p, FunctionScope& outer, Int index, Bool raw
+        Self&! self, convert.Pipeline&! p, FunctionScope& outer, Int index, Bool raw, Binding[]& fields
     ) {
         _ f = self.functions.get(index);
         if (f.source_body != null) { return true; }
@@ -9955,6 +10092,7 @@ public struct Frontend: Movable {
             locals.bindings.add(Binding(name = item.name, value = .captured(raw),
                 destructor_self = item.destructor_self));
         }
+        for field in fields { locals.bindings.add(field); }
         ir.Body body! = self.function_body(p, f);
         if (!self.build_checked(p, f, body$.mut_ref(), .check, locals$.mut_ref())) { return false; }
         self.functions.mut_ref_at(index).source_body = self.anonymous.len();
@@ -9964,7 +10102,7 @@ public struct Frontend: Movable {
     }
 
     ir.Value? lambda_value(
-        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope& locals,
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.LambdaData lambda, ir.Type? hint
     ) {
         guard hint is .some(t) else {
@@ -9979,14 +10117,35 @@ public struct Frontend: Movable {
             self.reject(id, "lambda_arity", "lambda parameter count does not match expected type");
             return null;
         }
-        if (lambda.captures.length != 0) { self.capture_error(id, pointer == t); return null; }
+        _ raw = pointer == t;
+        if (raw && lambda.captures.length != 0) { self.capture_error(id, true); return null; }
         self.require_rebuild();
-        _ index = self.lambda_declaration(p, id, lambda, pointer);
-        if (!self.check_lambda(p, locals, index, pointer == t)) { return null; }
+        captures.Plan plan! = captures.Plan();
+        if (!raw && !self.capture_plan(p, locals, lambda, plan$.mut_ref())) { return null; }
+        ir.Type entry! = pointer;
+        ir.Value? environment! = null;
+        list.ArrayList<Binding> fields! = list.ArrayList<Binding>();
+        if (!plan.fields.empty()) {
+            if (sema.callable_once(p.ctx$.ref(), t) != false) { self.unsupported(id); return null; }
+            guard self.closure_environment(p, body, block, locals, id, plan$.ref(), fields$.mut_ref())
+                is .some(env) else { return null; }
+            guard captures.entry(p.ctx$.mut_ref(), pointer, body.type_of(env)) is .some(adapted)
+                else { self.unsupported(id); return null; }
+            entry = adapted;
+            environment = env;
+        }
+        _ index = self.lambda_declaration(p, id, lambda, entry);
+        if (!self.check_lambda(p, locals, index, raw, fields.slice())) { return null; }
         _ signature = self.functions.get(index).signature;
-        _ value = self.address(p, body, block, id, signature, signature);
-        if (pointer == t) { return value; }
-        return self.wrap_callable(p, body, block, id, t, value);
+        _ value = self.address(p, body, block$.get(), id, signature, signature);
+        if (raw) { return value; }
+        if environment is .some(env) {
+            if (body.type_of(value) != entry) { self.unsupported(id); return null; }
+            _ view = captures.view(p.ctx$.mut_ref(), t, entry, body.type_of(env));
+            ir.Value[2] parts = [value, env];
+            return p.pack(body, block$.get(), view, parts[..], self.location(id));
+        }
+        return self.wrap_callable(p, body, block$.get(), id, t, value);
     }
 
     /// 非捕获 lambda 和具名函数共用写回摘要。声明本身仍按原始签名查询函数体。
@@ -10137,8 +10296,24 @@ public struct Frontend: Movable {
         if mem.boxed(p.ctx$.ref(), t) is .some(view) && sema.callable_once(p.ctx$.ref(), view) is .some(once) {
             return self.call_owner(p, body, block, locals, id, call, value, once);
         }
-        guard self.call_entry(p, body, block$.get(), locals, call.callee, value) is .some(entry) else { return null; }
-        return self.call_pointer(p, body, block, locals, id, call, entry, null);
+        guard self.call_view(p, body, block$.get(), locals, call.callee, value) is .some(view) else { return null; }
+        return self.invoke_view(p, body, block, locals, id, call, view);
+    }
+
+    ir.Value? invoke_view(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.CallData call, ir.Value view
+    ) {
+        _ t = body.type_of(view);
+        if (sema.callable_once(p.ctx$.ref(), t) == null) {
+            return self.call_pointer(p, body, block, locals, id, call, view, null);
+        }
+        _ loc = self.location(call.callee);
+        _ entry = p.extract(body, block$.get(), view, 0, loc);
+        ir.Value? env = if aggregate.product_size(p.ctx$.ref(), t) == 2 {
+            p.extract(body, block$.get(), view, 1, loc)
+        } else { null };
+        return self.call_pointer(p, body, block, locals, id, call, entry, env);
     }
 
     /// 重复调用保留拥有者。一次性调用先转交所有权，临时拥有者和已消费的拥有者都在调用后释放。
@@ -10156,14 +10331,13 @@ public struct Frontend: Movable {
         _ slot = self.addressable(p, body, block$.get(), owner, loc);
         _ address = p.pointee(body, block$.get(), slot, loc);
         _ view = self.read(p, body, block$.get(), address, loc);
-        _ entry = p.extract(body, block$.get(), view, 0, loc);
-        _ result = self.call_pointer(p, body, block, locals, id, call, entry, null);
+        _ result = self.invoke_view(p, body, block, locals, id, call, view);
         if (temporary && result != null && !self.drop_now(p, body, block, slot, loc)) { return null; }
         return result;
     }
 
     /// Fn 的调用只读入口。FnOnce 要对原位置发出移动，供控制流上的初始化检查使用。
-    ir.Value? call_entry(
+    ir.Value? call_view(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope& locals,
         ast.AstId id, ir.Value value
     ) {
@@ -10186,10 +10360,8 @@ public struct Frontend: Movable {
             self.reject(id, "fnonce_borrowed_call", "calling FnOnce consumes the callable");
             return null;
         }
-        _ view = if once { self.consume(p, body, block, id, slot, locals) }
-            else { self.read(p, body, block, slot, loc) };
-        guard view is .some(v) else { return null; }
-        return p.extract(body, block, v, 0, loc);
+        if (once) { return self.consume(p, body, block, id, slot, locals); }
+        return self.read(p, body, block, slot, loc);
     }
 
     ir.Value? call_pointer(
@@ -10465,6 +10637,10 @@ public struct Frontend: Movable {
                 else { return null; }
             return self.project(p, body, block$.get(), v, field.name, false, writable, through_slice);
         }
+        // 隐式捕获只保存路径根的名字，取址时必须沿用外层绑定的存储。
+        if data is .name(_) && self.lookup(locals, target) is .some(binding) {
+            return self.root_slot(p, body, block$.get(), locals, target, binding, writable, receiver);
+        }
         if (!(data is .name_expr(_))) {
             // 方法查找前保留引用层。只有接收者自身没有对应方法才解引用。
             if (receiver) { return null; }
@@ -10601,6 +10777,9 @@ public struct Frontend: Movable {
             value = self.expression(p, body, block, locals, node, hint, .returned);
             guard value is .some(v) else { return p.terminated(body, block$.get()) && self.store.diagnostics.empty(); }
             if (locals.result != null && body.type_of(v) != locals.result) {
+                if locals.result is .some(t) && self.captured_initializer(p, t, body.type_of(v)) {
+                    return self.reject(node, "stack_fn_escape", "a stack callable cannot outlive its frame");
+                }
                 if (locals.global_initializer && !locals.explicit_block) {
                     return self.reject(node, "global_initializer_type_mismatch", "global initializer type mismatch");
                 }
@@ -11096,7 +11275,8 @@ public struct Frontend: Movable {
             else { self.expression(p, body, block, locals, rhs, expected, .bind) };
         guard initial is .some(init_value) else { return false; }
         if expected is .some(t) && body.type_of(init_value) != t
-            && ownership.regions.declared_type(p.ctx$.mut_ref(), body.type_of(init_value)) != t {
+            && ownership.regions.declared_type(p.ctx$.mut_ref(), body.type_of(init_value)) != t
+            && !self.captured_initializer(p, t, body.type_of(init_value)) {
             return self.reject(rhs, "initializer_type_mismatch", "initializer does not match binding type");
         }
         if local.is_const && p.integer_bits(body, init_value) is .some(bits) {
@@ -11118,6 +11298,13 @@ public struct Frontend: Movable {
             return true;
         }
         return self.bind(p, body, block$.get(), locals, local.name, init_value, local.mutable_binding, false, start);
+    }
+
+    Bool captured_initializer(self, convert.Pipeline& p, ir.Type expected, ir.Type actual) {
+        _ ctx = p.ctx$.ref();
+        guard sema.callable_once(ctx, expected) == false && sema.callable_once(ctx, actual) == false
+            && sema.callable_pointer(ctx, expected) is .some(pointer) else { return false; }
+        return captures.matches(ctx, pointer, actual);
     }
 
     /// 模板检查仍以 SSA 值检查表达式。类型引用局部常量时按声明区分符号，实例化后重新求值。
@@ -11172,6 +11359,18 @@ public struct Frontend: Movable {
         locals.extent = node;
         if (!locals.anonymous) { locals.record = f.record; }
         locals.in_unsafe = func.requires_unsafe(p.ctx$.ref(), f.signature);
+        _ captured = locals.anonymous && signature.inputs == params.length + 1;
+        if (captured) {
+            _ env = body.argument(block, 0);
+            for Int i in 0..start {
+                _ item = locals.bindings.get(i);
+                guard item.value is .environment(n, indirect) && item.name is .some(name) else { continue; }
+                _ value = p.extract(body, block, env, n, self.location(name));
+                Bound local = if indirect { .fixed(p.dereference(body, block, value, self.location(name))) }
+                    else { .local(value) };
+                locals.bindings.set(i, Binding(name = name, value = local));
+            }
+        }
         if (f.destructor) {
             _ slot = body.argument(block, 0);
             locals.bindings.add(Binding(name = f.name, value = .local(slot), destructor_self = true));
@@ -11180,7 +11379,7 @@ public struct Frontend: Movable {
             _ id = self.unit().child_at(params, i);
             if self.unit().get(id).data is .lambda_param(entry) {
                 _ name = if entry.name is .some(n) { n } else { id };
-                _ value = body.argument(block, i);
+                _ value = body.argument(block, if captured { i + 1 } else { i });
                 if (!self.bind(p, body, block, locals, name, value, false, true, start)) { return false; }
                 continue;
             }
