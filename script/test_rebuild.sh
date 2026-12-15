@@ -1698,6 +1698,14 @@ test "$(grep -c 'jiang[.]sema[.]inferred_call().*@sink' "$work/local-record.ir")
 "$JIANGC" --dump-resolution -o "$work/record-result.ir" test/rebuild/run/specialization_record_result.jiang
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@sink' "$work/record-result.ir")" -eq 2
 
+# 同一模板保留一次调用推导，具体调用的返回视图按哨兵实参隔离。
+"$JIANGC" --dump-resolution -o "$work/sentinel.ir" test/rebuild/run/specialization_sentinel.jiang
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/sentinel.ir")" -eq 1
+"$JIANGC" --dump-sema -o "$work/sentinel.sema" test/rebuild/run/specialization_sentinel.jiang
+for value in 17 23; do
+    test "$(grep -c "bits($value)> = jiang[.]sema[.]call.*@mark::@instance" "$work/sentinel.sema")" -eq 1
+done
+
 "$JIANGC" --function width --dump-sema -o "$work/width.sema" test/rebuild/run/generic_function_layout.jiang
 grep -Fq 'core.param.layout(' "$work/width.sema"
 test "$(grep -c 'jiang.sema.comptime_read(' "$work/width.sema")" -eq 2
