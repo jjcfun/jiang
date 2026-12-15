@@ -1947,6 +1947,11 @@ grep -Fq 'jiang.ownership.heap_free' "$work/heap.sema"
 "$JIANGC" --emit-llvm -o "$work/stack.ll" test/rebuild/run/closure_abi.jiang
 if grep -Eq '@(malloc|free)\(' "$work/stack.ll"; then exit 1; fi
 
+"$JIANGC" --dump-sema -o "$work/contract.sema" test/rebuild/run/closure_contract.jiang
+test "$(grep -Ec 'func\(\) #core.func.signature<@lambda.*#jiang.sema.param<2, 0>' "$work/contract.sema")" -eq 3
+"$JIANGC" --dump-sema -o "$work/write.sema" test/rebuild/run/closure_contract_write.jiang
+grep -Fq '#jiang.ownership.write<1, 1, #jiang.sema.param<2, 0>>' "$work/write.sema"
+
 src=test/rebuild/run/callable_owner.jiang
 "$JIANGC" --dump-sema -o "$work/callable.ir" "$src"
 grep -q '@builtin.FnOnce.*jiang.ownership.move(' "$work/callable.ir"

@@ -366,7 +366,9 @@ done
 - [同步闭包](closures.md)由 `jiang.sema` 按显式列表和首次使用顺序分配捕获槽。普通值隐式借用原位置，
   裸指针按值保存。[同步 Fn](../../test/rebuild/run/closure_abi.jiang) 用擦除借用与只读函数表统一调用。
   `Fn(raw)` 将动态函数指针放入环境。适配入口恢复具体环境，原 lambda 保留有类型的隐藏形参。
-  [回调契约](../../test/rebuild/run/callable_contract.jiang)暂时保留单入口布局。
+  [回调契约](../../test/rebuild/run/closure_contract.jiang)在构造入口时统一调整参数位置，具体入口与表中入口共用映射。
+  [裸函数适配](../../test/rebuild/run/closure_contract_write.jiang)按实际写回更新字段来源，解除旧版本的限制。
+  0.6.1 在这一用例中继续限制旧来源，并允许修改[仍被借用的新来源](../../test/rebuild/fail/closure_contract_write.jiang)。
   [堆上的 Fn](../../test/rebuild/run/closure_heap.jiang) 直接拥有环境，借用调用，按函数表清理捕获值并释放存储。
   [FnOnce](../../test/rebuild/run/closure_once.jiang) 调用时消费环境，捕获字段复用局部清理。未调用时沿函数表清理。
   异步和 send 保证尚未接入。
