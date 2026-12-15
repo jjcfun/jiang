@@ -1,0 +1,177 @@
+#doc(module)
+    参数化定义记录类型和属性依赖。绑定表区分可继承的形参与局部查询答案，
+    只有具体调用类型和有效替换都相同时才允许共享直接调用目标。
+#end
+
+import ir;
+alias map = import "../../../support/map.jiang";
+alias list = import "../../../support/list.jiang";
+alias param = import "./operations.jiang";
+
+/// 与语言方言在同一次遍历中收集依赖。只有显式指定的定义身份可从根属性中排除。
+public struct Dependencies: Movable {
+    ir.Operation root;
+    ir.Attribute? identity;
+    Int count;
+    Int scanned! = 1;
+    // 键为类型编号或负的属性编号。false 表示仅通过布局查询用到，true 表示克隆需要。
+    map.WyHashMap<Int, Bool> dependencies! = map.WyHashMap<Int, Bool>();
+
+    Void visit(Self&! self, ir.Context& ctx, Int key, ir.Parameter[]& args, Bool keep) {
+        if self.dependencies.get(key) is .some(old) && (old$.get() || !keep) { return; }
+        self.dependencies.set(key, keep);
+        for arg in args {
+            if arg is .type_ref(t) { self.visit(ctx, t.index, ctx.arguments(t), keep); }
+            if arg is .attribute(a) { self.visit(ctx, -1 - a.index, ctx.arguments(a), keep); }
+        }
+    }
+
+    Void collect(Self&! self, ir.Context& ctx, ir.Body& body, ir.Operation op, Bool layout) {
+        _ sig = ctx.signature(body.name(op));
+        for Int j in 0..sig.inputs {
+            _ t = ctx.input(sig, j);
+            self.visit(ctx, t.index, ctx.arguments(t), true);
+        }
+        for Int j in 0..sig.outputs {
+            _ t = ctx.output(sig, j);
+            self.visit(ctx, t.index, ctx.arguments(t), true);
+        }
+        _ count = body.attrs(op).length;
+        _ start = if op == self.root && self.identity != null { 1 } else { 0 };
+        for Int j in start..count {
+            _ a = body.attrs(op)[j];
+            self.visit(ctx, -1 - a.index, ctx.arguments(a), !layout);
+        }
+    }
+
+    Bool retained(self, Int key) {
+        guard self.dependencies.get(key) is .some(keep) else { return false; }
+        return keep$.get();
+    }
+
+    public Bool needs_value(self, ir.Type t, Bool include_layout = false) {
+        assert(self.scanned == self.count);
+        if (include_layout) { return self.dependencies.has(t.index); }
+        return self.retained(t.index);
+    }
+
+    public init(self, ir.Context& ctx, ir.Body& body, ir.Attribute? identity = null) {
+        self.root = body.root();
+        self.count = body.operation_count();
+        self.identity = identity;
+        if identity is .some(id) { assert(body.attrs(self.root)[0] == id); }
+        for Int i in 0..body.block_count() {
+            _ block = body.block(i);
+            for Int j in 0..body.argument_count(block) {
+                _ t = body.type_of(body.argument(block, j));
+                self.visit(ctx, t.index, ctx.arguments(t), true);
+            }
+        }
+        self.collect(ctx, body, self.root, false);
+    }
+
+    /// 每个操作只访问一次。查询的类型只决定答案，其他操作则要保留完整的类型替换。
+    public Bool record(Self&! self, ir.Context& ctx, ir.Body& body, Int index) {
+        assert(self.root == body.root() && index == self.scanned && index < self.count);
+        _ op = body.operation(index);
+        _ layout = param.is_layout(ctx, body.name(op));
+        self.collect(ctx, body, op, layout);
+        self.scanned += 1;
+        return layout;
+    }
+}
+
+/// 前缀包含形参和可选的定义身份。后缀只在当前区域内生效。
+public struct Bindings: Movable {
+    public ir.Operation root;
+    Int base!;
+    list.ArrayList<ir.Replacement> items!;
+    Bool shareable! = false;
+
+    public init(self, Dependencies& template, list.ArrayList<ir.Replacement> items) {
+        assert(template.scanned == template.count);
+        self.root = template.root;
+        self.base = items.len();
+        self.items = items;
+    }
+
+    public ir.Replacement[]& inherited(self) { return self.items.slice()[..self.base]; }
+    public ir.Replacement[]& replacements(self) { return self.items.slice(); }
+
+    public Void append(Self&! self, ir.Replacement answer) {
+        assert(!self.shareable);
+        self.items.add(answer);
+    }
+
+    /// 调用方完成查询后才能裁剪。定义身份仍参与克隆，只有比较共享目标时才忽略。
+    public Bool project(Self&! self, Dependencies& template) {
+        assert(self.root == template.root && !self.shareable);
+        if (self.base == 0) { return false; }
+        _ signature = self.base - 1;
+        guard template.identity is .some(root) else { return false; }
+        guard self.items.get(signature) is .attribute(original, _) && original == root else { return false; }
+        Int kept! = 0;
+        for Int i in 0..signature {
+            _ item = self.items.get(i);
+            Int key = switch item {
+                .type_ref(t, _) => t.index,
+                .attribute(a, _) => -1 - a.index,
+            };
+            if (!template.retained(key)) { continue; }
+            if (kept != i) { self.items.set(kept, item); }
+            kept += 1;
+        }
+        if (kept == signature) { return false; }
+        _ length = self.items.len();
+        for Int i in signature..length {
+            _ item = self.items.get(i);
+            self.items.set(kept + i - signature, item);
+        }
+        self.items.truncate(length - signature + kept);
+        self.base = kept + 1;
+        self.shareable = !template.retained(-1 - root.index);
+        return self.shareable;
+    }
+}
+
+/// 同一模板内，调用类型和有效替换序列共同确定代码。按前缀驻留，哈希碰撞仍逐项比较。
+struct Binding: Copyable, Equatable, Hashable {
+    Int prefix;
+    Int source;
+    Int target;
+
+    public Bool equal(Self& a, Self& b) {
+        return a.prefix == b.prefix && a.source == b.source && a.target == b.target;
+    }
+
+    public Void hash<H: Hasher>(self, H&! hasher) {
+        hasher.write(self.prefix);
+        hasher.write(self.source);
+        hasher.write(self.target);
+    }
+}
+
+/// 只有可省略部分绑定的模板才需要比较剩余替换项。签名通过调用类型比较。
+public struct Sharing: Movable {
+    ir.Operation? root! = null;
+    map.WyHashMap<Binding, Int> prefixes! = map.WyHashMap<Binding, Int>();
+    map.WyHashMap<Int, ir.Attribute> targets! = map.WyHashMap<Int, ir.Attribute>();
+
+    public ir.Attribute direct(Self&! self, Bindings& plan, ir.Type callable, ir.Attribute signature) {
+        assert(plan.shareable);
+        if (self.root == null) { self.root = plan.root; }
+        assert(self.root == plan.root);
+        Int prefix! = -1 - callable.index;
+        for Int i in 0..plan.items.len() {
+            if (i == plan.base - 1) { continue; }
+            _ item = plan.items.get(i);
+            Binding key = switch item {
+                .type_ref(a, b) => Binding(prefix = prefix, source = a.index, target = b.index),
+                .attribute(a, b) => Binding(prefix = prefix, source = -1 - a.index, target = b.index),
+            };
+            _ next = self.prefixes.len();
+            prefix = self.prefixes.get_or_insert(key, next)$.get();
+        }
+        return self.targets.get_or_insert(prefix, signature)$.get();
+    }
+}

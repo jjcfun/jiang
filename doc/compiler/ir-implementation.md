@@ -653,7 +653,10 @@ IR 框架提供会话内的方言登记与函数体构造。
 ### 泛型与按需下降
 
 0.7 以[已检查的中层 IR](ir-framework.md#已检查的中层-ir) 表达泛型函数体。
-[语义查询](../../src/compiler/dialect/jiang/sema/members.jiang)与函数共用 `jiang.sema`。
+[前端查询](../../src/compiler/dialect/jiang/sema/members.jiang)属于 `jiang.sema`。
+JIL 的[参数化方言](../../src/compiler/dialect/core/param/param.jiang)按声明符号区分类型形参，
+记录模板对类型和属性的依赖，区分仅用于布局查询的形参与实际参与计算的形参。
+Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.sema`，尚未完成分离。
 发布函数体前，检查成员查询、重载候选、声明任务等操作是否留在查询图内。声明和调用目标用符号引用，
 计算结果用 SSA 值，未替换的类型参数保持其声明身份。两个调用点可以引用同一函数，
 同时携带不同的类型或常量实参。
@@ -709,8 +712,8 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 具体调用第一次到达某个实例时才把函数体加入队列，[互递归](../../test/rebuild/run/generic_function_recursive.jiang)
 只引用已有签名。当前限制为连续 64 层新实例，用于终止实参类型不断增长的递归。
 
-`--function left --dump-sema` 可查看形参仍为 `!jiang.sema.param` 的声明体。
-依赖形参的[布局查询](../../test/rebuild/run/generic_function_layout.jiang)保留为 `jiang.sema.layout`。
+`--function left --dump-sema` 可查看形参仍为 `!core.param.type` 的声明体。
+依赖形参的[布局查询](../../test/rebuild/run/generic_function_layout.jiang)保留为 `core.param.layout`。
 声明体在 Jiang 层验证后缓存。读取实例时用绑定替换每个调用的有序实参，重新查询被调声明。
 即使值参数和结果完全相同，[不同类型的布局查询](../../test/rebuild/run/where_nested_layout.jiang)
 也能绑定到不同实例。模板中的移动语义由声明约束决定，整数实例保留相同的移动操作。
