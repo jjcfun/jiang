@@ -16,7 +16,7 @@ mkdir -p "$BUILD_DIR/bin"
   --linker "$LLVM_CLANG" -o "$BUILD_DIR/bin/jiangc" src/compiler/rebuild.jiang
 # 编译器从安装目录读取核心声明，构建产物移到源码树外后仍可独立使用。
 mkdir -p "$BUILD_DIR/src/compiler/core"
-for resource in src/compiler/core.jiang src/compiler/core/{traits,primitives}.jiang; do
+for resource in src/compiler/core.jiang src/compiler/core/{traits,primitives,value}.jiang; do
   if [[ ! "$resource" -ef "$BUILD_DIR/$resource" ]]; then
     cp "$resource" "$BUILD_DIR/$resource"
   fi

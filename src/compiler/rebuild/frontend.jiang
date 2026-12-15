@@ -23,6 +23,7 @@ alias source_id = import "../source.jiang";
 alias syntax = import "../syntax";
 alias ast = syntax.ast;
 alias diagnostic = import "../diagnostic.jiang";
+alias reporter = import "../diagnostic/reporter.jiang";
 alias ir = import "../ir";
 alias arith = import "../dialect/core/arith";
 alias func = import "../dialect/core/func";
@@ -267,6 +268,7 @@ public struct Frontend: Movable {
     list.ArrayList<ir.Body> compiled!;
     list.ArrayList<(Int, ast.AstId, Bool)> place_uses!;
     Int evaluation_depth! = 0;
+    Bool uses_assertion! = false;
     Bool dump_comptime;
     public std.StringBuilder trace! = std.StringBuilder();
     Bool missing_name! = false;
@@ -4087,7 +4089,8 @@ public struct Frontend: Movable {
         }
         _ needs_contract = self.needs_contract(p, inputs.slice(), constructor);
         if (link != null && needs_contract) { return self.unsupported(name); }
-        _ core = self.graph.primitives == self.current || self.graph.core_traits == self.current;
+        _ core = self.graph.primitives == self.current || self.graph.core_traits == self.current
+            || self.graph.core_value == self.current;
         BodyContract contract! = .absent;
         if (subject == null && needs_contract) { contract = .pending; }
         else if subject == null && has_receiver && block != null && p.referent(inputs.get(0)) != null
@@ -6785,15 +6788,22 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.CallData call
     ) {
-        if (call.args.length != 1) { self.unsupported(id); return null; }
-        _ arg = self.unit().child_at(call.args, 0);
-        guard self.unit().get(arg).data is .call_arg(actual) else { self.unsupported(arg); return null; }
-        if (actual.label != null || actual.trailing) { self.unsupported(arg); return null; }
-        _ flag = p.flag;
-        guard self.expression(p, body, block, locals, actual.value, flag) is .some(test) else { return null; }
-        if (body.type_of(test) != flag) { self.reject(arg, "expected_bool", "assert expects Bool"); return null; }
+        guard self.graph.core_value is .some(owner)
+            && self.symbols.local(p.ctx$.ref(), owner, null, "assert") is .some(symbol)
+            && self.symbols.target(symbol) is .function(index) else {
+            // 类型布局需要的常量可能先于核心函数签名被请求，沿用声明依赖的重试机制。
+            self.missing_name = true;
+            self.reject(id, "unresolved_value", "missing core assert declaration");
+            return null;
+        }
+        _ f = self.functions.get(index);
+        list.ArrayList<ir.Value> args! = list.ArrayList<ir.Value>(2);
+        Bool refined! = false;
+        if (!self.arguments(p, body, block, locals, id, call.args, f, args$.mut_ref(), refined$.mut_ref(),
+            omit_defaults = true)) { return null; }
         _ loc = self.location(id);
-        flow.require_valid(p, body, block, test, loc, .assertion);
+        ir.Value? message = if args.len() == 2 { args.get(1) } else { null };
+        flow.require_valid(p, body, block, args.get(0), loc, .assertion, message);
         return p.unit(body, block$.get(), loc);
     }
 
@@ -10224,7 +10234,8 @@ public struct Frontend: Movable {
     /// 位置实参直接追加。出现命名实参时才为剩余参数分配槽，按源码求值，按声明顺序传递。
     Bool arguments(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
-        ast.AstId id, ast.AstRange actuals, Declaration f, list.ArrayList<ir.Value>&! args, Bool&! refined
+        ast.AstId id, ast.AstRange actuals, Declaration f, list.ArrayList<ir.Value>&! args, Bool&! refined,
+        Bool omit_defaults = false
     ) {
         _ offset = args.len();
         _ count = actuals.length + offset;
@@ -10271,6 +10282,8 @@ public struct Frontend: Movable {
         _ start = args.len();
         for Int n in start..f.params.length {
             if labeled && named.get(n - start) is .some(value) { args.add(value); continue; }
+            // 内建操作可用缺省操作数表示尾部默认值，无需在成功路径构造空字符串。
+            if (omit_defaults && n >= f.required && n + 1 == f.params.length) { break; }
             guard self.default_argument(p, body, block, f, n, id) is .some(value) else { return false; }
             if (body.type_of(value) != p.ctx.input(p.ctx.signature(f.call), n)) { refined$.set(true); }
             args.add(value);
@@ -11377,6 +11390,22 @@ public struct Frontend: Movable {
         return self.write_body(p, body$.mut_ref(), output, text);
     }
 
+    /// 完成特化和转换后才格式化位置，编译期求值与未实例化模板无需运行时字符串。
+    Void assertion_sites(Self&! self, convert.Pipeline& p, ir.Body& body, std.StringBuilder&! text) {
+        for Int i in 0..body.block_count() {
+            guard body.last(body.block(i)) is .some(op)
+                && p.ctx.prototype(body.name(op)) == p.target.functions.trap
+                && func.failure_reason(p.ctx$.ref(), body.attrs(op)) is .some(reason)
+                && reason == .assertion else { continue; }
+            _ loc = body.location(op);
+            _ span = syntax.token.Span(loc.start, loc.length);
+            _ source = source_id.SourceId(loc.source$.some());
+            _ label = reporter.diagnostic_location(self.store.sources$.mut_ref(), source, span);
+            emit.assertion_site(text, body, op, label[..]);
+            self.uses_assertion = true;
+        }
+    }
+
     Bool write_body(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, Output output, std.StringBuilder&! text
     ) {
@@ -11394,6 +11423,7 @@ public struct Frontend: Movable {
             }
         }
         if (output == .assembly) {
+            self.assertion_sites(p, body, text);
             _ ok = if body.name(body.root()) == p.target.memory.globals.global {
                 emit.global(text, p.ctx$.ref(), body, p.target)
             } else { emit.function(text, p.ctx$.ref(), body, p.target) };
@@ -11825,6 +11855,10 @@ public struct Frontend: Movable {
                 return self.reject(id, "missing_main", "expected a main function in the entry file");
             }
             _ result = p.ctx.output(p.ctx.signature(entry.call), 0);
+            if self.uses_assertion && self.link_scope != null && p.ctx.lookup(self.link_scope, "dprintf") != null {
+                return self.reject(id, "conflicting_link_symbol", "assertions require variadic dprintf");
+            }
+            if (self.uses_assertion) { emit.assertion_runtime(text); }
             if (p.uses_heap) {
                 _ malloc = self.link_scope != null && p.ctx.lookup(self.link_scope, "malloc") != null;
                 _ free = self.link_scope != null && p.ctx.lookup(self.link_scope, "free") != null;
