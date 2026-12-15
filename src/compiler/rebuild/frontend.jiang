@@ -695,11 +695,19 @@ public struct Frontend: Movable {
         UInt8[]& label = if once { "builtin.FnOnce" } else { "builtin.Fn" };
         _ symbol = if p.ctx.lookup(null, label) is .some(s) { s }
             else { self.symbols.declare(p.ctx$.mut_ref(), 0, label, .missing, false)$.some() };
-        return self.callable_layout(p, symbol, pointer, once);
+        if (once && func.contract(p.ctx$.ref(), pointer) == null) {
+            std.StringBuilder name! = std.StringBuilder();
+            name.append("signature.");
+            name.append(pointer.index);
+            _ instance = if p.ctx.lookup(symbol, name.slice()) is .some(found) { found }
+                else { self.symbols.declare(p.ctx$.mut_ref(), 0, name.slice(), .missing, false, symbol)$.some() };
+            return self.callable_layout(p, instance, pointer);
+        }
+        return self.callable_layout(p, symbol, pointer);
     }
 
-    ir.Type callable_layout(self, convert.Pipeline&! p, ir.Symbol symbol, ir.Type pointer, Bool once) {
-        if (!once && func.contract(p.ctx$.ref(), pointer) == null) {
+    ir.Type callable_layout(self, convert.Pipeline&! p, ir.Symbol symbol, ir.Type pointer) {
+        if (func.contract(p.ctx$.ref(), pointer) == null) {
             _ opaque = mem.opaque(p.ctx$.mut_ref(), symbol, pointer);
             _ env = p.loan(opaque, false);
             _ abi = captures.Interface.define(p.ctx$.mut_ref(), env, pointer);
@@ -885,7 +893,7 @@ public struct Frontend: Movable {
         return true;
     }
 
-    /// 表尾的清理函数消费擦除后的堆句柄。恢复具体类型后沿普通拥有者路径析构和释放。
+    /// 表尾入口恢复具体类型。Trait 交出堆句柄，闭包只交出环境内容的清理责任。
     ir.Attribute? drop_adapter(
         Self&! self, convert.Pipeline&! p, ast.AstId id, ir.Type pointer, ir.Type? payload
     ) {
@@ -898,9 +906,11 @@ public struct Frontend: Movable {
         ir.Block block! = body.add_block(region, inputs[..]);
         if payload is .some(t) {
             _ erased = body.argument(block, 0);
-            _ concrete = mem.box_type(p.ctx$.mut_ref(), t);
+            _ boxed = mem.boxed(p.ctx$.ref(), inputs[0]) != null;
+            _ concrete = if boxed { mem.box_type(p.ctx$.mut_ref(), t) } else { p.loan(t, false) };
             _ handle = p.unary(body$.mut_ref(), block, p.retype, erased, concrete, loc);
-            if (!self.drop_now(p, body$.mut_ref(), block$.mut_ref(), handle, loc)) { return null; }
+            _ source = if boxed { handle } else { p.dereference(body$.mut_ref(), block, handle, loc) };
+            if (!self.drop_now(p, body$.mut_ref(), block$.mut_ref(), source, loc)) { return null; }
         }
         ir.Value[1] result = [p.unit(body$.mut_ref(), block, loc)];
         _ ret = p.ret(p.functions.unit_type);
@@ -924,11 +934,14 @@ public struct Frontend: Movable {
         _ region = body.region(body.root(), 0);
         _ block = body.add_block(region, inputs[..]);
         _ slot = body.argument(block, 0);
-        _ value = self.read(p, body$.mut_ref(), block, slot, loc);
+        _ owned = captures.owner(p.ctx$.ref(), owner);
+        _ value = if owned is .some(abi) { self.borrow_closure(p, body$.mut_ref(), block, slot, abi, loc) }
+            else { self.read(p, body$.mut_ref(), block, slot, loc) };
         _ drop = self.closure_method(p, body$.mut_ref(), block, value, 1, loc);
         _ handle = p.extract(body$.mut_ref(), block, value, 0, loc);
         ir.Value[2] args = [drop, handle];
         ir.Value[1] result = [p.indirect(body$.mut_ref(), block, args[..], loc)];
+        if (owned != null) { self.release_environment(p, body$.mut_ref(), block, slot, loc); }
         _ ret = p.ret(p.functions.unit_type);
         body.append(p.ctx$.ref(), block, ret, result[..], loc);
         if (!self.finish_adapter(p, index, body)) { return null; }
@@ -4074,8 +4087,13 @@ public struct Frontend: Movable {
     }
 
     ir.Type rebind_callable(self, convert.Pipeline&! p, ir.Type t, ir.Type pointer) {
-        guard sema.callable_once(p.ctx$.ref(), t) is .some(once) else { return pointer; }
-        return self.callable_layout(p, aggregate.identity(p.ctx$.ref(), t)$.some(), pointer, once);
+        if (sema.callable_once(p.ctx$.ref(), t) == null) { return pointer; }
+        _ symbol = aggregate.identity(p.ctx$.ref(), t)$.some();
+        if func.contract(p.ctx$.ref(), pointer) != null && sema.consumes_environment(p.ctx$.ref(), t) {
+            _ root = p.ctx.scope(symbol)$.some();
+            return sema.callable_view(p.ctx$.mut_ref(), root, pointer);
+        }
+        return self.callable_layout(p, symbol, pointer);
     }
 
     /// 回调内部的来源在构造外层签名前解析，外层函数的借用规则只处理其自身的位置。
@@ -4991,7 +5009,7 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, cleanup.Plan&! plan, Int depth,
         ir.Value slot, ir.Type t, Bool initialized, ir.Location loc, Int? path = null
     ) {
-        if (captures.owner(p.ctx$.ref(), t) != null) {
+        if (captures.owner(p.ctx$.ref(), t) != null || sema.consumes_environment(p.ctx$.ref(), t)) {
             guard self.closure_destructor(p, t, loc) is .some(index) else { return false; }
             _ f = self.functions.get(index);
             plan.add(p, body, block, depth, slot, .destroy(f.call, f.signature), initialized, loc, path);
@@ -5634,6 +5652,7 @@ public struct Frontend: Movable {
     }
 
     Bool needs_drop(self, convert.Pipeline& p, ir.Type t) {
+        if (sema.consumes_environment(p.ctx$.ref(), t)) { return true; }
         if (mem.boxed(p.ctx$.ref(), t) != null || mem.Slice.owned(p.ctx$.ref(), t) != null) { return true; }
         if self.record_index(p, t) is .some(i) { return self.records.ref_at(i).needs_drop; }
         if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(a) { return self.needs_drop(p, a.element); }
@@ -10186,11 +10205,11 @@ public struct Frontend: Movable {
         ir.Value? environment! = null;
         list.ArrayList<Binding> fields! = list.ArrayList<Binding>();
         if (!plan.fields.empty()) {
-            if (sema.callable_once(p.ctx$.ref(), t) != false) { self.unsupported(id); return null; }
+            if (captures.Interface.decode(p.ctx$.ref(), t) == null) { self.unsupported(id); return null; }
             guard self.closure_environment(p, body, block, locals, id, plan$.ref(), fields$.mut_ref())
                 is .some(env) else { return null; }
             _ payload = body.type_of(env);
-            _ hidden = p.loan(payload, false);
+            _ hidden = if sema.consumes_environment(p.ctx$.ref(), t) { payload } else { p.loan(payload, false) };
             guard captures.entry(p.ctx$.mut_ref(), pointer, hidden) is .some(adapted)
                 else { self.unsupported(id); return null; }
             entry = adapted;
@@ -10290,7 +10309,7 @@ public struct Frontend: Movable {
     /// 调用入口统一接收擦除借用。只有构建该表的适配函数知道具体环境类型。
     ir.Attribute? closure_table(
         Self&! self, convert.Pipeline&! p, ast.AstId id, captures.Interface abi,
-        Int? target, ir.Type? payload, Bool owned
+        Int? target, ir.Type? payload, Bool owned, Bool once
     ) {
         std.StringBuilder label! = std.StringBuilder();
         label.append("closure.table.");
@@ -10314,7 +10333,7 @@ public struct Frontend: Movable {
             _ concrete = p.loan(t, false);
             _ erased = body.argument(block, 0);
             _ handle = p.unary(body$.mut_ref(), block, p.retype, erased, concrete, loc);
-            if (target != null) { args.add(handle); }
+            if (target != null && !once) { args.add(handle); }
             else {
                 _ slot = p.dereference(body$.mut_ref(), block, handle, loc);
                 args.add(self.read(p, body$.mut_ref(), block, slot, loc));
@@ -10333,8 +10352,8 @@ public struct Frontend: Movable {
         body.append(p.ctx$.ref(), block, ret, values[..], loc);
         if (!self.finish_adapter(p, index, body)) { return null; }
         _ drop_type = aggregate.element(p.ctx$.ref(), abi.table, 1)$.some();
-        // 栈环境由创建者清理，表尾保留相同签名，无需引入堆释放。
-        ir.Type? stored = if !owned { null } else if payload is .some(t) { t } else { p.byte };
+        // 栈上普通 Fn 由创建者清理。FnOnce 未调用时由最后持有调用权的位置清理。
+        ir.Type? stored = if owned || once { payload } else { null };
         guard self.drop_adapter(p, id, drop_type, stored) is .some(drop) else { return null; }
         UInt64[2] entries = [UInt64(f.signature.index) + 1, UInt64(drop.index) + 1];
         return self.static_table(p, id, label.slice(), abi.table, entries[..]);
@@ -10348,6 +10367,7 @@ public struct Frontend: Movable {
         _ loc = self.location(id);
         _ pointer = aggregate.element(p.ctx$.ref(), t, 1)$.some();
         ir.Type? concrete = if payload is .some(v) { body.type_of(v) } else { null };
+        _ once = sema.consumes_environment(p.ctx$.ref(), t);
         ir.Value methods!;
         ir.Value slot!;
         if (self.checking_template()) {
@@ -10358,7 +10378,7 @@ public struct Frontend: Movable {
             methods = p.unary(body, block, p.memory.view, address, pointer, loc);
             slot = self.addressable(p, body, block, methods, loc);
         } else {
-            guard self.closure_table(p, id, abi, target, concrete, owner != null) is .some(binding)
+            guard self.closure_table(p, id, abi, target, concrete, owner != null, once) is .some(binding)
                 else { return null; }
             slot = p.address_of(body, block, binding, loc);
             methods = p.unary(body, block, p.memory.pointer, slot, pointer, loc);
@@ -10373,8 +10393,9 @@ public struct Frontend: Movable {
         }
         if payload is .some(value) {
             slot = self.addressable(p, body, block, value, loc);
-            if self.needs_drop(p, body.type_of(value)) && !self.plan_drop(p, body, block, locals.drops$.mut_ref(),
-                locals.bindings.len(), slot, body.type_of(value), true, loc) { return null; }
+            _ payload_type = body.type_of(value);
+            if !once && self.needs_drop(p, payload_type) && !self.plan_drop(p, body, block,
+                locals.drops$.mut_ref(), locals.bindings.len(), slot, payload_type, true, loc) { return null; }
             locals.own(locals.scope, slot, locals.bindings.len());
         }
         _ loan = p.loan(p.element(body.type_of(slot))$.some(), false);
@@ -10456,10 +10477,18 @@ public struct Frontend: Movable {
         _ t = self.subject_type(p, body, value);
         if captures.owner(p.ctx$.ref(), t) is .some(abi) {
             _ loc = self.location(call.callee);
-            _ slot = self.addressable(p, body, block$.get(), value, loc);
+            _ callable = self.owner_element(p, t)$.some();
+            _ once = sema.consumes_environment(p.ctx$.ref(), callable);
+            ir.Value source! = value;
+            if (once) {
+                guard self.consume(p, body, block$.get(), call.callee, value, locals) is .some(v) else { return null; }
+                source = v;
+            }
+            _ slot = self.addressable(p, body, block$.get(), source, loc);
             _ view = self.borrow_closure(p, body, block$.get(), slot, abi, loc);
             _ result = self.invoke_view(p, body, block, locals, id, call, view);
-            if slot != value && result != null && !self.drop_now(p, body, block, slot, loc) { return null; }
+            if (once && result != null) { self.release_environment(p, body, block$.get(), slot, loc); }
+            else if slot != value && result != null && !self.drop_now(p, body, block, slot, loc) { return null; }
             return result;
         }
         if mem.boxed(p.ctx$.ref(), t) is .some(view) && sema.callable_once(p.ctx$.ref(), view) is .some(once) {
@@ -10477,6 +10506,13 @@ public struct Frontend: Movable {
         _ table = p.index_address(body, block, methods, zero, loc);
         _ slot = p.field_address(body, block, table, index, loc);
         return self.read(p, body, block, slot, loc);
+    }
+
+    Void release_environment(
+        self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, ir.Value slot, ir.Location loc
+    ) {
+        _ field = p.field_address(body, block, slot, 0, loc);
+        p.release(body, block, field, loc);
     }
 
     ir.Value borrow_closure(
@@ -11558,10 +11594,19 @@ public struct Frontend: Movable {
         _ captured = locals.anonymous && signature.inputs == params.length + 1;
         if (captured) {
             _ env = body.argument(block, 0);
-            _ base = p.dereference(body, block, env, self.location(f.name));
+            _ once = aggregate.tuple_size(p.ctx$.ref(), body.type_of(env)) != null;
+            _ base = if once { env } else { p.dereference(body, block, env, self.location(f.name)) };
             for Int i in 0..start {
                 _ item = locals.bindings.get(i);
                 guard item.value is .environment(n, indirect) && item.name is .some(name) else { continue; }
+                if (once) {
+                    _ field = p.extract(body, block, env, n, self.location(name));
+                    if (indirect) {
+                        _ slot = p.dereference(body, block, field, self.location(name));
+                        locals.bindings.set(i, Binding(name = name, value = .fixed(slot)));
+                    } else if (!self.bind(p, body, block, locals, name, field, false, true, start)) { return false; }
+                    continue;
+                }
                 _ slot = p.field_address(body, block, base, n, self.location(name));
                 _ address = body.type_of(slot);
                 _ t = p.element(address)$.some();
