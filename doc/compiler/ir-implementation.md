@@ -715,7 +715,10 @@ Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.se
 `core.param` 记录引用符号或属性的类型，先登记内部类型。仅用于解析调用的实参参与查询，运行期可裁剪。
 `jiang.sema` 合并模板与求值区域的存储依赖，验证拥有者和初值数组使用同一哨兵，保留[借用来源](../../test/rebuild/fail/specialization_sentinel.jiang)。
 [依赖数组](../../test/rebuild/run/specialization_extent.jiang)绑定后检查实际存储大小，按[构造点](../../test/rebuild/fail/specialization_extent.jiang)核对逻辑元素数。
-末项由具体数组布局提供。元素需要按长度展开借用位置或清理时仍按实例重建。
+模板用 `jiang.sema.check_index` 区分读取、元素访问和裸地址。通过所有权检查后，
+[常量下标](../../test/rebuild/run/specialization_bounds.jiang)在逻辑范围内时直接投影字段。
+允许的尾后地址和哨兵读取保留下标投影，动态下标及[越界写入](../../test/rebuild/fail/specialization_bounds.jiang)保留检查。
+元素需要按长度展开借用位置或清理时仍按实例重建。
 [字段路径](../../src/compiler/dialect/jiang/ownership/fields.jiang)归并同一根位置下的重复投影。
 清理分支重新取得字段地址，未被读取的字段也按声明逆序清理。
 [混合字段](../../test/rebuild/run/specialization_cleanup_order.jiang)按父路径传播整值移动与覆盖。

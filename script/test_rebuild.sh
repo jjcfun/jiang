@@ -1716,6 +1716,14 @@ for value in 0 17 23 42; do
     test "$(grep -c "bits($value)> = core[.]mem[.]heap_alloc(" "$work/storage.core")" -eq 1
 done
 
+# 常量读写和哨兵读取消去检查，两个动态下标各保留一条越界路径。
+"$JIANGC" --dump-sema -o "$work/bounds.sema" test/rebuild/run/specialization_bounds.jiang
+"$JIANGC" --dump-core -o "$work/bounds.core" test/rebuild/run/specialization_bounds.jiang
+test "$(grep -c 'jiang[.]sema[.]check_index(.*bounds<!jiang[.]sema[.]array' "$work/bounds.sema")" -eq 5
+test "$(grep -c 'jiang[.]sema[.]check_index' "$work/bounds.core")" -eq 0
+test "$(grep -c 'core[.]mem[.]field(' "$work/bounds.core")" -eq 2
+test "$(grep -c 'core[.]cf[.]cond_br(' "$work/bounds.core")" -eq 3
+
 # 同一模板保留一次调用推导，具体调用的返回视图按哨兵实参隔离。
 "$JIANGC" --dump-resolution -o "$work/sentinel.ir" test/rebuild/run/specialization_sentinel.jiang
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/sentinel.ir")" -eq 1
