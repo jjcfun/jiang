@@ -71,8 +71,8 @@ struct PendingSignature: Copyable {
     ast.AstId id;
 }
 
-/// 构造器和独占参数的写回来源从函数体推导，普通返回仍使用签名契约。
-enum BodyContract { absent, pending, ready }
+/// 构造与写回必须检查函数体。只读方法的返回来源可以细化，递归边沿用声明。
+enum BodyContract { absent, pending, receiver, ready }
 
 struct Declaration: Copyable {
     Int? local_types = null;
@@ -85,6 +85,7 @@ struct Declaration: Copyable {
     Int owner;
     ast.AstId name;
     ast.AstRange params;
+    ast.AstId? result_syntax = null;
     /// 仅使用位置实参时，最后一个必填参数决定最少需要传入多少个值。
     Int required;
     Bool constructor;
@@ -1392,11 +1393,11 @@ public struct Frontend: Movable {
             self.reject_at(loc, "unsupported_syntax", "cannot bind nominal type");
             return null;
         }
-        _ regions = self.schemas.get(source.symbol.index)$.some().regions;
         _ symbolic = self.symbolic_binding(p, source, binding);
         _ active = generics.Scope(index = template, binding = binding, depth = if symbolic { 0 } else { depth },
             expansions = if symbolic { depth } else { 0 });
-        self.schemas.set(symbol.index, schema.Schema(source.owner, regions));
+        lifetimes.Resolver resolver! = self.resolver(p);
+        resolver.instantiate_regions(p.ctx$.ref(), source.symbol, symbol, binding);
         self.instances.set(key, index);
         if (enumeration) { self.instantiate_enum(p, prototype, symbol, active); }
         else {
@@ -2418,7 +2419,7 @@ public struct Frontend: Movable {
         if (!deferred && ownership.loans.width(p.ctx$.ref(), result) != 0 || method.annotation != null) {
             lifetimes.Resolver resolver! = self.resolver(p, method.owner);
             if (!resolver.loan_contract(p.ctx$.ref(), method.name, method.params, inputs.slice(),
-                signature, result, method.annotation, true)) { return null; }
+                signature, result, method.annotation, true, result_syntax = method.result_syntax)) { return null; }
         }
         return Declaration(scope = method.scope, owner = method.owner, name = method.name,
             params = method.params, block = null,
@@ -3153,7 +3154,7 @@ public struct Frontend: Movable {
         }
         if (source.prototype != null) {
             lifetimes.Resolver resolver! = self.resolver(p);
-            if (!resolver.declare_regions(symbol, source.regions, p.ctx$.ref(), decl)) { return false; }
+            if (!resolver.declare_regions(symbol, source.regions, p.ctx$.mut_ref(), decl)) { return false; }
         }
         self.templates.mut_ref_at(index).signature = decl;
         return true;
@@ -3185,7 +3186,7 @@ public struct Frontend: Movable {
             guard entry is .some(registered) else { return self.reject(n.name, "duplicate_def", "duplicate type"); }
             symbol = registered;
             lifetimes.Resolver resolver! = self.resolver(p);
-            if (!resolver.declare_regions(symbol, regions, p.ctx$.ref())) { return false; }
+            if (!resolver.declare_regions(symbol, regions, p.ctx$.mut_ref())) { return false; }
         }
         if (enumeration) { return self.declare_enum(p, n, symbol, scope); }
         self.records.add(records.Record(self.current, symbol, n, false, scope));
@@ -4013,9 +4014,14 @@ public struct Frontend: Movable {
         _ instance = if function_scope is .some(scope) { scope.binding != null } else { false };
         Bool bound_owner! = false;
         if record is .some(r) && self.records.ref_at(r).scope is .some(owner) { bound_owner = owner.binding != null; }
+        Bool specialized! = false;
+        if self.extending is .some(i) && self.extensions.groups.get(i).scope is .some(group) {
+            specialized = group.binding != null;
+        }
+        _ concrete = instance || bound_owner || specialized;
         if annotation is .some(id) && self.unit().get(id).data is .life_attribute(attr) {
             guard self.callback_types(p, attr.clauses, params, inputs$.mut_ref(), result, result_syntax,
-                instance || bound_owner) is .some(resolved) else { return false; }
+                concrete) is .some(resolved) else { return false; }
             result = resolved;
         }
         _ index = self.functions.len();
@@ -4060,29 +4066,29 @@ public struct Frontend: Movable {
                 prototype = self.functions.get(original).signature;
             }
             if (!resolver.loan_contract(p.ctx$.ref(), name, params, inputs.slice(), signature, result,
-                annotation, instance || bound_owner, prototype)) {
+                annotation, concrete, prototype, result_syntax)) {
                 return false;
             }
         }
         _ needs_contract = self.needs_contract(p, inputs.slice(), constructor);
         if (link != null && needs_contract) { return self.unsupported(name); }
         _ core = self.graph.primitives == self.current || self.graph.core_traits == self.current;
-        Bool specialized! = false;
-        if self.extending is .some(i) && self.extensions.groups.get(i).scope is .some(group) {
-            specialized = group.binding != null;
-        }
+        BodyContract contract! = .absent;
+        if (subject == null && needs_contract) { contract = .pending; }
+        else if subject == null && has_receiver && block != null && p.referent(inputs.get(0)) != null
+            && ownership.loans.width(p.ctx$.ref(), inputs.get(0)) > 1
+            && ownership.loans.width(p.ctx$.ref(), result) > 0 { contract = .receiver; }
         if (!core && !specialized && subject == null && !instance
             && (!bound_owner || function_scope == null && self.available(p, condition))) {
             self.worklist.add(index);
         }
         self.functions.add(Declaration(scope = function_scope, condition = condition, owner = self.current, name = name,
-            params = params, block = block, subject = subject, annotation = annotation,
+            params = params, block = block, subject = subject, annotation = annotation, result_syntax = result_syntax,
             local_types = self.local_types,
             extension = if record == null { self.extending } else { null },
             deferred = (core || specialized) && subject == null && function_scope == null,
             record = record, constructor = constructor, required = required, receiver = has_receiver,
-            signature = signature, call = call,
-            contract = if needs_contract && subject == null { BodyContract.pending } else { BodyContract.absent }));
+            signature = signature, call = call, contract = contract));
         return true;
     }
 
@@ -4678,6 +4684,7 @@ public struct Frontend: Movable {
         if (f.compiled != null || output == .check && f.contract == .ready) { return true; }
         if (f.preparing) {
             if (output == .check) {
+                if (f.contract == .receiver) { return true; }
                 UInt8[]& code = if f.constructor { "recursive_init_lifetime" } else { "recursive_writeback_lifetime" };
                 return self.reject_at(loc, code, "cannot infer recursive borrow effects");
             }
@@ -4691,7 +4698,7 @@ public struct Frontend: Movable {
         _ valid = self.check_body(p, f, body$.mut_ref(), output);
         self.current = previous;
         f.preparing = false;
-        if (valid && f.contract == .pending) { f.contract = .ready; }
+        if (valid && f.contract != .absent) { f.contract = .ready; }
         if (valid && output == .core_ir) {
             f.compiled = self.compiled.len();
             self.compiled.add(body);
@@ -10160,11 +10167,12 @@ public struct Frontend: Movable {
     }
 
     Bool prepare_call(Self&! self, convert.Pipeline&! p, Declaration f, ir.Location loc) {
-        if (!f.deferred && f.contract != .pending) { return true; }
+        _ pending = f.contract == .pending || f.contract == .receiver;
+        if (!f.deferred && !pending) { return true; }
         _ symbol = func.symbol(p.ctx$.ref(), f.signature)$.some();
         guard self.symbols.target(symbol) is .function(index) else { return false; }
         if (f.deferred) { self.request_body(index); }
-        return f.contract != .pending || self.prepare(p, index, loc, .check);
+        return !pending || self.prepare(p, index, loc, .check);
     }
 
     /// 回调的实际写回会改变外层函数的字段来源。按原声明与实参签名共享实例，无需传递额外参数。
@@ -10192,11 +10200,13 @@ public struct Frontend: Movable {
         _ effect = func.requires_unsafe(p.ctx$.ref(), f.signature);
         _ signature = func.signature(p.ctx$.mut_ref(), symbol, result, inputs.slice(), effect);
         if (!f.constructor) { self.contracts.inherit_declaration(f.signature, signature); }
-        _ state = if f.contract == .absent { BodyContract.absent } else { BodyContract.pending };
+        BodyContract state! = .absent;
+        if (self.needs_contract(p, inputs.slice(), f.constructor)) { state = .pending; }
+        else if (f.contract != .absent) { state = .receiver; }
         _ instance = Declaration(local_types = f.local_types, extension = f.extension, scope = f.scope,
             condition = f.condition, record = f.record, owner = f.owner, name = f.name, params = f.params,
             required = f.required, constructor = f.constructor, receiver = f.receiver, annotation = f.annotation,
-            block = f.block, signature = signature, call = call, contract = state);
+            block = f.block, signature = signature, call = call, contract = state, result_syntax = f.result_syntax);
         self.functions.add(instance);
         self.worklist.add(index);
         return instance;
@@ -10944,9 +10954,11 @@ public struct Frontend: Movable {
             if p.check_fields(body, writable.slice()) is .some(issue) { return self.initialization_error(issue); }
             if (f.contract != .absent) { destination = body.argument(body.block(0), 0); }
         }
-        _ errors = if checked is .some(index) {
-            p.check_loans(body, self.contracts$.mut_ref(), self.checked.ref_at(index).scopes.slice(), destination)
-        } else { p.check_loans(body, self.contracts$.mut_ref(), scopes, destination) };
+        _ receiver = if function_decl is .some(f) {
+            f.receiver && f.contract != .absent && p.referent(p.ctx.input(p.ctx.signature(f.call), 0)) != null
+        } else { false };
+        _ local_scopes = if checked is .some(index) { self.checked.ref_at(index).scopes.slice() } else { scopes };
+        _ errors = p.check_loans(body, self.contracts$.mut_ref(), local_scopes, destination, receiver);
         if errors is .some(issue) {
             _ at = issue.location;
             if (issue.problem == .escape) {
@@ -11495,7 +11507,7 @@ public struct Frontend: Movable {
                 continue;
             }
             if (!self.lower(p$.mut_ref(), f, output, text)) { return false; }
-            if (f.contract == .pending && f.block != null && output != .signatures) {
+            if (f.contract != .absent && f.block != null && output != .signatures) {
                 self.functions.mut_ref_at(i).contract = .ready;
             }
         }

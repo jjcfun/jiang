@@ -69,12 +69,11 @@ public struct Resolver: Movable {
     }
 
     public Bool declare_regions(
-        Self&! self, ir.Symbol symbol, ast.AstRange? declared, ir.Context& ctx, ir.Attribute? template = null
+        Self&! self, ir.Symbol symbol, ast.AstRange? declared, ir.Context&! ctx, ir.Attribute? template = null
     ) {
         _ index = symbol.index;
         _ items = if declared is .some(r) { r } else { ast.AstRange() };
-        self.schemas.set(index, regions.Schema(self.current, items));
-        _ record = self.schemas.get(index)$.some();
+        regions.Schema record! = regions.Schema(self.current, items);
         for Int i in 0..items.length {
             _ name = record.region_name(self.graph, i);
             if template is .some(decl) && ctx.lookup(symbol, self.spelling(name)) is .some(param)
@@ -85,15 +84,56 @@ public struct Resolver: Movable {
                 return self.reject(name, "duplicate_region_name", "duplicate region");
             }
             _ id = self.unit().child_at(items, i);
-            guard self.unit().get(id).data is .region_binding(pair) else { continue; }
-            if template is .some(decl) && ctx.lookup(symbol, self.spelling(pair.source)) is .some(param)
-                && sema.has_type(ctx.arguments(decl)[1..], param) && pair.default_source == null { continue; }
-            if (record.region(self.graph, self.spelling(pair.source)) == null) {
-                return self.reject(pair.source, "undeclared_region_name", "unknown region");
+            if self.unit().get(id).data is .region_binding(pair) {
+                if template is .some(decl) && ctx.lookup(symbol, self.spelling(pair.source)) is .some(param)
+                    && sema.has_type(ctx.arguments(decl)[1..], param) {
+                    if (!self.declare_shape(ctx, record$.mut_ref(), i, param, pair.default_source)) { return false; }
+                    continue;
+                }
+                if (record.region(self.graph, self.spelling(pair.source)) == null) {
+                    return self.reject(pair.source, "undeclared_region_name", "unknown region");
+                }
+                if (pair.default_source != null) { return self.unsupported(id); }
             }
-            if (pair.default_source != null) { return self.unsupported(id); }
+            if (!record.shapes.empty()) {
+                return self.reject(name, "region_shape_parameter_order", "fixed regions must precede generic regions");
+            }
         }
+        self.schemas.set(index, record);
         return true;
+    }
+
+    Bool declare_shape(
+        Self&! self, ir.Context&! ctx, regions.Schema&! schema, Int index, ir.Symbol param, ast.AstId? fallback
+    ) {
+        Int? source! = null;
+        if fallback is .some(id) {
+            guard schema.region(self.graph, self.spelling(id)) is .some(slot)
+                && slot < index - schema.shapes.len() else {
+                return self.reject(id, "invalid_region_default_source", "expected an earlier fixed region");
+            }
+            source = slot;
+        }
+        _ d = sema.dialect(ctx);
+        _ t = sema.type_parameter(ctx, d, param);
+        schema.shapes.add(regions.Shape(t = t, start = index, count = 1, fallback = source));
+        return true;
+    }
+
+    /// 每个实例从声明的形参推导公开区间，字段只负责把物理借用映射到这些区间。
+    public Void instantiate_regions(
+        Self&! self, ir.Context& ctx, ir.Symbol prototype, ir.Symbol symbol, sema.Instance binding
+    ) {
+        _ schema = self.schemas.get(prototype.index)$.some();
+        regions.Schema result! = regions.Schema(schema.owner, schema.regions);
+        Int start! = schema.fixed();
+        for shape in schema.shapes.slice() {
+            _ t = binding.resolve(ctx, shape.t);
+            _ count = self.positions(ctx, t);
+            result.shapes.add(regions.Shape(t = t, start = start, count = count, fallback = shape.fallback));
+            start += count;
+        }
+        self.schemas.set(symbol.index, result);
     }
 
     public Bool finish(Self&! self, ir.Context& ctx, ir.Symbol symbol, ir.Type t) {
@@ -194,7 +234,11 @@ public struct Resolver: Movable {
             }
         }
         if self.schema_index(ctx, t) is .some(index) {
-            guard self.schemas.get(index)$.some().region(self.graph, text) is .some(n) else { return null; }
+            _ schema = self.schemas.get(index)$.some();
+            guard schema.region(self.graph, text) is .some(n) else { return null; }
+            if schema.shape(n) is .some(shape) {
+                return Selection(start = parent.start + shape.start, count = shape.count, t = shape.t);
+            }
             return Selection(start = parent.start + n);
         }
         guard parent.syntax is .some(id) && self.unit().get(id).data is .tuple_type(tuple)
@@ -249,7 +293,8 @@ public struct Resolver: Movable {
     }
 
     Bool bind_source(
-        Self&! self, ir.Context& ctx, Int index, ast.AstId id, Selection target, list.ArrayList<Int?>&! binding
+        Self&! self, ir.Context& ctx, Int index, ast.AstId id, Selection target,
+        list.ArrayList<Int?>&! binding, Bool erased
     ) {
         _ node = self.unit().get(id).data;
         if node is .lifetime_expression_product(product) {
@@ -262,7 +307,7 @@ public struct Resolver: Movable {
                 _ child = self.unit().child_at(product.items, i);
                 _ part = if reference { self.reference_part(target, i)$.some() }
                     else { Selection(start = target.start + i) };
-                if (!self.bind_source(ctx, index, child, part, binding)) { return false; }
+                if (!self.bind_source(ctx, index, child, part, binding, erased)) { return false; }
             }
             return true;
         }
@@ -272,12 +317,19 @@ public struct Resolver: Movable {
         guard self.schemas.get(index)$.some().region(self.graph, self.spelling(id)) is .some(source) else {
             return self.reject(id, "undeclared_field_life_source", "unknown source region");
         }
-        // 单个名字绑定整个参数时，其内部各个位置共享这个来源。
+        // 固定名字广播到整个字段。由类型展开的区间按位置对应，不能把两个独立引用合并。
+        _ shape = self.schemas.get(index)$.some().shape(source);
+        // 实参没有借用时，模板仍占用一个校验位置。这个位置不能指向下一组的首项。
+        _ empty = if shape is .some(s) { erased && s.count == 0 } else { false };
+        if shape is .some(s) && s.count != target.count && !empty {
+            return self.reject(id, "field_life_shape_mismatch", "generic region and field have different shapes");
+        }
         for Int i in target.start..(target.start + target.count) {
             if (binding.get(i) != null) {
                 return self.reject(id, "duplicate_field_life_target", "duplicate region mapping");
             }
-            binding.set(i, source);
+            _ position = if shape is .some(s) { s.start + i - target.start } else { source };
+            binding.set(i, if empty { -1 } else { position });
         }
         return true;
     }
@@ -297,6 +349,8 @@ public struct Resolver: Movable {
 
     /// 类型形参可以展开成零个或多个位置。未绑定的载荷按一组接收同一个位置来源。
     Bool generic_shape(self, ir.Context& ctx, ir.Type t, Bool variant) {
+        if sema.DependentArray.decode(ctx, t) is .some(a) { return self.generic_shape(ctx, a.element, false); }
+        if aggregate.ArrayType.decode(ctx, t) is .some(a) { return self.generic_shape(ctx, a.element, false); }
         if (!variant) { return sema.parameter_symbol(ctx, t) != null; }
         _ count = aggregate.product_size(ctx, t)$.some();
         for Int i in 0..count {
@@ -312,7 +366,8 @@ public struct Resolver: Movable {
         ast.AstId? attribute, Bool variant = false, ir.Type? pattern = null
     ) {
         Int count! = self.positions(ctx, t);
-        if attribute != null && count == 0 && pattern is .some(formal) { count = self.positions(ctx, formal); }
+        _ erased = attribute != null && count == 0;
+        if erased && pattern is .some(formal) { count = self.positions(ctx, formal); }
         _ leaves = ownership.loans.width(ctx, t);
         _ explicit = self.schemas.get(index)$.some().regions.length != 0;
         guard attribute is .some(id) else {
@@ -347,6 +402,8 @@ public struct Resolver: Movable {
         }
         _ formal = if pattern is .some(item) { item } else { t };
         _ grouped = self.generic_shape(ctx, formal, variant);
+        _ nested = self.schema_index(ctx, t);
+        _ shaped = if nested is .some(n) { !self.schemas.get(n)$.some().shapes.empty() } else { false };
         Bool? named! = null;
         for Int i in 0..attr.clauses.length {
             _ item = self.unit().child_at(attr.clauses, i);
@@ -380,6 +437,14 @@ public struct Resolver: Movable {
                 }
                 target = part;
                 start += part.count;
+            } else if (shaped) {
+                _ schema = self.schemas.get(nested$.some())$.some();
+                if (i >= schema.regions.length) {
+                    return self.reject(item, "field_life_shape_mismatch", "too many field regions");
+                }
+                if schema.shape(i) is .some(s) {
+                    target = Selection(start = s.start, count = s.count, t = s.t);
+                }
             } else if (reference) {
                 _ whole = Selection(start = 0, count = count, t = t);
                 guard self.reference_part(whole, i) is .some(part) else {
@@ -387,7 +452,13 @@ public struct Resolver: Movable {
                 }
                 target = if attr.clauses.length == 1 { whole } else { part };
             }
-            if (!self.bind_source(ctx, index, c.source, target, binding$.mut_ref())) { return false; }
+            if (!self.bind_source(ctx, index, c.source, target, binding$.mut_ref(), erased)) { return false; }
+        }
+        if (shaped && !grouped && named != true && !variant) {
+            _ schema = self.schemas.get(nested$.some())$.some();
+            if (attr.clauses.length >= schema.fixed() && attr.clauses.length < schema.regions.length) {
+                self.fill_defaults(schema, attr.clauses.length, binding$.mut_ref());
+            }
         }
         for value in binding.slice() {
             if (value != null) { continue; }
@@ -400,6 +471,14 @@ public struct Resolver: Movable {
             self.schemas.get_mut(index)$.some().bind_leaf(source);
         }
         return true;
+    }
+
+    Void fill_defaults(self, regions.Schema& schema, Int first, list.ArrayList<Int?>&! binding) {
+        for Int i in first..schema.regions.length {
+            _ shape = schema.shape(i)$.some();
+            guard shape.fallback is .some(source) else { continue; }
+            for Int j in shape.start..shape.start + shape.count { binding.set(j, binding.get(source)); }
+        }
     }
 
     /// 函数契约中不带投影的引用表示一个整体。内部位置仅用于跟踪和显式投影。
@@ -443,13 +522,13 @@ public struct Resolver: Movable {
 
     /// 在声明的参数上逐层解析名称。方言类型相同的两个参数可以给同一位置起不同的名字。
     Selection? project(
-        Self&! self, ir.Context& ctx, ir.Type input, ast.AstId? type_ref, ast.AstRange path
+        Self&! self, ir.Context& ctx, ir.Type input, ast.AstId? type_ref, ast.AstRange path, Bool allow_empty = false
     ) {
         Selection selected! = Selection(start = 0, count = self.positions(ctx, input), t = input, syntax = type_ref);
         for Int i in 0..path.length {
             _ key = self.unit().child_at(path, i);
             guard self.unit().get(key).data is .lifetime_projection(projection) && projection.kind == .field
-                && self.select(ctx, selected, key) is .some(part) && part.count != 0 else {
+                && self.select(ctx, selected, key) is .some(part) && (part.count != 0 || allow_empty) else {
                 self.reject(key, "invalid_lifetime_name", "unknown public region");
                 return null;
             }
@@ -620,10 +699,21 @@ public struct Resolver: Movable {
         return func.with_contract(ctx, pointer, key);
     }
 
+    Bool projects_return(self, ast.AstRange clauses) {
+        for Int i in 0..clauses.length {
+            _ clause = self.unit().child_at(clauses, i);
+            if self.unit().get(clause).data is .life_clause(c) && c.target is .some(id)
+                && self.unit().get(id).data is .lifetime_name(n) && n.kind == .return_lifetime
+                && n.projections.length != 0 { return true; }
+        }
+        return false;
+    }
+
     Bool explicit_contract(
         Self&! self, ir.Context& ctx, ast.AstRange clauses, ast.AstRange params, ir.Type[]& inputs,
-        ir.Attribute signature, ir.Type result, Bool instance, ir.Attribute? prototype
+        ir.Attribute signature, ir.Type result, Bool instance, ir.Attribute? prototype, ast.AstId? result_syntax
     ) {
+        _ split = self.reference(ctx, result) && self.projects_return(clauses);
         _ first = self.contracts.bounds.len();
         _ returns = self.contracts.sources.len();
         list.ArrayList<(Int?, Selection)> targets! = list.ArrayList<(Int?, Selection)>();
@@ -635,7 +725,7 @@ public struct Resolver: Movable {
             guard self.unit().get(id).data is .lifetime_name(n) else { return self.unsupported(id); }
             Int? owner! = null;
             ir.Type t! = result;
-            ast.AstId? syntax! = null;
+            ast.AstId? syntax! = result_syntax;
             if (n.kind != .return_lifetime) {
                 guard self.parameter(params, n) is .some(index) else {
                     return self.reject(id, "invalid_lifetime_name", "unknown lifetime target");
@@ -649,7 +739,11 @@ public struct Resolver: Movable {
             if (n.projections.length != 0 && func.is_pointer(ctx, t)) { continue; }
             // 声明上的抽象位置已经验证。只略过特化后消失的目标，保留其他参数上的契约。
             if (instance && self.positions(ctx, t) == 0) { continue; }
-            guard self.project(ctx, t, syntax, n.projections) is .some(target) else { return false; }
+            _ inner = owner == null && split && n.projections.length != 0;
+            guard self.project(ctx, t, syntax, n.projections, instance && inner) is .some(part) else { return false; }
+            // return.v 单独指定被引用值的来源时，return 只约束引用地址。
+            _ target = if owner == null && split && !inner { Selection(start = 0, t = t) } else { part };
+            if (instance && inner && target.count == 0) { continue; }
             if (target.count == 0) {
                 return self.reject(id, "empty_lifetime_contract_position", "target carries no borrow");
             }
@@ -665,14 +759,15 @@ public struct Resolver: Movable {
     public Bool loan_contract(
         Self&! self, ir.Context& ctx, ast.AstId name, ast.AstRange params, ir.Type[]& inputs,
         ir.Attribute signature, ir.Type result, ast.AstId? annotation, Bool instance = false,
-        ir.Attribute? prototype = null
+        ir.Attribute? prototype = null, ast.AstId? result_syntax = null
     ) {
         if (annotation == null && self.positions(ctx, result) == 0) { return true; }
         if annotation is .some(id) {
             _ node = self.unit().get(id).data;
             if node is .lifetime_contract_attribute(_) { return true; }
             guard node is .life_attribute(attr) else { return self.unsupported(id); }
-            return self.explicit_contract(ctx, attr.clauses, params, inputs, signature, result, instance, prototype);
+            return self.explicit_contract(ctx, attr.clauses, params, inputs, signature, result, instance,
+                prototype, result_syntax);
         }
         Int? root! = null;
         for Int i in 0..inputs.length {

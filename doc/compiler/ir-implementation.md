@@ -210,6 +210,9 @@ done
 - [借用分析](../../src/compiler/dialect/jiang/ownership/loans.jiang)对普通引用和切片共用一张来源图。
   直接调用按签名查找返回来源，普通函数可推断唯一的借用参数，方法优先关联引用接收者。
   多个来源可用 `@life(return: left & right)` 指定。局部存储不能随借用返回给调用方。
+  [直接调用](../../test/rebuild/run/receiver_source_relay.jiang)可按需检查接收者方法体。所有返回路径都能追溯到
+  接收者内部保存的借用时，结果无需依赖接收者的存储地址。取字段地址、混合来源和无法证明的路径保留原约束。
+  [函数指针](../../test/rebuild/fail/receiver_source_indirect.jiang)、动态派发和递归检查中的回边使用声明契约。
 - [普通引用](../../test/rebuild/run/loan_call.jiang)使用 `jiang.ownership.shared` 和
   `jiang.ownership.exclusive`，借用和解引用沿用方法接收者的操作。已有独占引用直接绑定到另一个局部名时，
   `move_ref` 转移访问权限。传参可临时重借用。编译期返回的字段引用跟随底层根存储的寿命。
@@ -484,7 +487,10 @@ IR 框架不依赖任何预置方言。
 验证控制流和构造调用。`core.aggregate` 与 `jiang.sema` 均依赖 `core.arith` 提供的整数类型。
 `jiang.place`、`jiang.ownership` 和 `core.mem` 依赖 `core.aggregate`。
 `jiang.ownership` 通过 `jiang.sema` 识别类型形参和常量读取。模板检查为类型形参保留一个抽象借用位置，
-实例绑定后按实参展开或消去该位置。
+实例绑定后按实参展开或消去该位置。[泛型区域](../../test/rebuild/run/receiver_source_projection.jiang)
+`@region(v: T)` 按实参的公开位置逐项映射，空区间仍保留在声明顺序中。固定区域可以填充整组位置。
+[具名引用返回](../../test/rebuild/run/receiver_source_scope.jiang)中，`return` 约束地址，
+`return.inner` 约束所指对象的借用，复制对象后仍逐项检查来源。
 通过聚合入口可用 `dialect.core.arith` 或 `dialect.jiang.place` 引用相同模块。
 [`jiang.ownership` 的包配置](../../src/compiler/dialect/jiang/ownership/package.jiang) 同时声明
 `ir = "../../../ir"` 和 `place = "../place"`，源码通过 `import ir;` 和 `import place;` 使用它们。
