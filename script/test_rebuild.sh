@@ -1763,6 +1763,11 @@ test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/array-element.ir"
 grep -Fq '@drop::@T' "$work/array-element.sema"
 if grep -Fq 'jiang.ownership.drop(' "$work/array-element.sema"; then exit 1; fi
 
+# 记录构造、借用、字段覆盖和自定义析构共享同一份已检查的参数化定义。
+src=test/rebuild/run/specialization_heap_fields.jiang
+"$JIANGC" --dump-resolution -o "$work/heap-fields.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/heap-fields.ir")" -eq 1
+
 # 堆上记录和局部句柄分别检查。每个模板只推导一次，析构义务在下降到 Core 前完成。
 src=test/rebuild/run/specialization_box_cleanup.jiang
 "$JIANGC" --dump-resolution -o "$work/box-cleanup.ir" "$src"

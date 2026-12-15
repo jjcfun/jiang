@@ -5845,13 +5845,35 @@ public struct Frontend: Movable {
         if mem.boxed(p.ctx$.ref(), t) is .some(inner) {
             // 逆序执行时先递归析构堆上的值，最后释放外层分配。
             _ drop = self.needs_drop(p, inner);
-            _ pending = !drop && self.checking_template() && aggregate.identity(p.ctx$.ref(), inner) != null
-                && p.dependent(inner, true);
+            // 已知的 deinit 在模板内调用。字段清理依赖形参时，在释放分支内补齐。
+            _ pending = self.checking_template() && self.record_index(p, inner) != null
+                && p.dependent(inner, true) && !self.fields_need_drop(p, inner);
             plan.add(p, body, block, depth, slot, .release(pending), initialized, loc, path);
             if (!drop) { return true; }
             _ next = plan.project(path, .pointee);
             return self.plan_drop(p, body, block, plan, depth, slot, inner, initialized, loc, next);
         }
+        if (!self.plan_fields(p, body, block, plan, depth, slot, t, initialized, loc, path)) { return false; }
+        // 构造目标本身尚未成立，只有已写入字段才可能被再次覆盖。
+        if (depth < 0 && body.definition(slot) is .argument(_, _)) { return true; }
+        if self.record_index(p, t) is .some(index) && self.records.ref_at(index).destructor is .some(id) {
+            _ dtor = self.functions.get(id);
+            plan.add(p, body, block, depth, slot, .destroy(dtor.call, dtor.signature), initialized, loc, path);
+        }
+        return true;
+    }
+
+    Bool fields_need_drop(self, convert.Pipeline& p, ir.Type t) {
+        for Int i in 0..self.component_count(p, t) {
+            if (self.needs_drop(p, aggregate.element(p.ctx$.ref(), t, i)$.some())) { return true; }
+        }
+        return false;
+    }
+
+    Bool plan_fields(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, cleanup.Plan&! plan, Int depth,
+        ir.Value slot, ir.Type t, Bool initialized, ir.Location loc, Int? path
+    ) {
         _ tuple = aggregate.tuple_size(p.ctx$.ref(), t) != null;
         _ sum = aggregate.sum_storage(p.ctx$.ref(), t) != null;
         _ count = self.component_count(p, t);
@@ -5876,12 +5898,6 @@ public struct Frontend: Movable {
             } else if (path != null) { next = plan.project(path, .field(i)); }
             else { child = p.field_address(body, block, slot, i, loc); }
             if (!self.plan_drop(p, body, block, plan, depth, child, field, initialized, loc, next)) { return false; }
-        }
-        // 构造目标本身尚未成立，只有已写入字段才可能被再次覆盖。
-        if (depth < 0 && body.definition(slot) is .argument(_, _)) { return true; }
-        if self.record_index(p, t) is .some(index) && self.records.ref_at(index).destructor is .some(id) {
-            _ dtor = self.functions.get(id);
-            plan.add(p, body, block, depth, slot, .destroy(dtor.call, dtor.signature), initialized, loc, path);
         }
         return true;
     }
@@ -6510,10 +6526,7 @@ public struct Frontend: Movable {
         if self.record_index(p, t) is .some(i) { return self.records.ref_at(i).needs_drop; }
         if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(a) { return self.needs_drop(p, a.element); }
         if sema.DependentArray.decode(p.ctx$.ref(), t) is .some(a) { return self.needs_drop(p, a.element); }
-        for Int i in 0..self.component_count(p, t) {
-            if (self.needs_drop(p, aggregate.element(p.ctx$.ref(), t, i)$.some())) { return true; }
-        }
-        return false;
+        return self.fields_need_drop(p, t);
     }
 
     ir.Type? static_pointer(self, convert.Pipeline& p, ir.Type t) {
@@ -12710,6 +12723,7 @@ public struct Frontend: Movable {
         if p.callable_escape(body) is .some(at) {
             return self.reject_at(at, "stack_fn_escape", "a stack callable cannot outlive its frame");
         }
+        if checked is .some(index) && !self.expand_box_drops(p, body, index) { return false; }
         _ error = p.check_initialization(body, moves);
         if error is .some(issue) { return self.initialization_error(issue); }
         ir.Value? destination! = null;
@@ -12773,6 +12787,30 @@ public struct Frontend: Movable {
         return self.lower_checked(p, body, output, requested);
     }
 
+    /// 析构函数可读写所指对象内的借用。先插入实际访问，保留原操作编号供作用域和借用检查使用。
+    Bool expand_box_drops(Self&! self, convert.Pipeline&! p, ir.Body&! body, Int checked) {
+        Int i! = self.checked.ref_at(checked).template.expansion_count();
+        while i > 0 {
+            i -= 1;
+            _ site = self.checked.ref_at(checked).template.expansion(i);
+            if (!(site[1] is .box_fields)) { continue; }
+            _ op = body.operation(site[0]);
+            _ base = body.input(op, 0);
+            _ t = p.element(body.type_of(base))$.some();
+            _ inner = mem.boxed(p.ctx$.ref(), t)$.some();
+            if (!self.fields_need_drop(p, inner)) { continue; }
+            _ loc = body.location(op);
+            ir.Block block! = body.parent_block(op)$.some();
+            _ tail = body.detach_before(op);
+            _ slot = p.pointee(body, block, base, loc, true);
+            cleanup.Plan plan! = cleanup.Plan(definite = true);
+            if (!self.plan_fields(p, body, block, plan$.mut_ref(), 0, slot, inner, true, loc, null)) { return false; }
+            plan.emit(p, body, block$.mut_ref(), 0, loc);
+            body.append_suffix(block, tail);
+        }
+        return true;
+    }
+
     /// 借用检查用完原编号后，逆序展开可能引入控制流的操作，最后统一更新 SSA 编号。
     Bool expand_operations(Self&! self, convert.Pipeline&! p, ir.Body&! body, Int checked) {
         Int i! = self.checked.ref_at(checked).template.expansion_count();
@@ -12782,6 +12820,7 @@ public struct Frontend: Movable {
             i -= 1;
             _ site = self.checked.ref_at(checked).template.expansion(i);
             _ op = body.operation(site[0]);
+            if site[1] is .box_fields { removed.add(op); continue; }
             _ loc = body.location(op);
             ir.Block block! = body.parent_block(op)$.some();
             _ tail = body.detach_before(op);
@@ -12795,18 +12834,11 @@ public struct Frontend: Movable {
                     if (!self.destroy_at(p, body, block$.mut_ref(), base, ptr.element, loc)) { return false; }
                 } else {
                     _ t = p.element(body.type_of(base))$.some();
-                    if mem.boxed(p.ctx$.ref(), t) is .some(inner) {
-                        if (self.needs_drop(p, inner)) {
-                            _ slot = p.pointee(body, block, base, loc, true);
-                            if (!self.drop_now(p, body, block$.mut_ref(), slot, loc)) { return false; }
-                        }
-                    } else {
-                        _ owner = mem.Slice.owned(p.ctx$.ref(), t)$.some();
-                        cleanup.Plan plan! = cleanup.Plan(definite = true);
-                        if (!self.plan_elements(p, body, block, plan$.mut_ref(), 0, base, owner.element, true,
-                            loc, null, null)) { return false; }
-                        plan.emit(p, body, block$.mut_ref(), 0, loc);
-                    }
+                    _ owner = mem.Slice.owned(p.ctx$.ref(), t)$.some();
+                    cleanup.Plan plan! = cleanup.Plan(definite = true);
+                    if (!self.plan_elements(p, body, block, plan$.mut_ref(), 0, base, owner.element, true,
+                        loc, null, null)) { return false; }
+                    plan.emit(p, body, block$.mut_ref(), 0, loc);
                 }
             }
             body.append_suffix(block, tail);

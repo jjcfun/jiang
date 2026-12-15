@@ -714,9 +714,10 @@ Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.se
 普通函数和编译期区域从模板的调用点收集[返回记录](../../test/rebuild/run/specialization_record_result.jiang)。
 直接转交的临时值由所有权方言验证唯一使用者和交付路径。写入存储时还需跟踪字段，返回引用仍须验证[来源契约](../../test/rebuild/fail/specialization_record_result.jiang)。
 [堆上记录](../../test/rebuild/run/specialization_box_cleanup.jiang)的拥有者句柄独立于所指对象的字段。
-模板中仅依赖类型实参的析构用 `jiang.sema.destroy` 表示，与释放操作共用存活分支。
-实例化后按实际字段类型展开清理，整个句柄已移出时跳过该分支。
-涉及新增清理的字段投影或覆盖仍需复核具体函数体。
+模板保留记录自身的 `deinit` 调用。字段清理全部依赖实参时，`jiang.sema.destroy` 与释放操作共用存活分支。
+实例化后在借用检查前展开字段析构，整个句柄已移出时跳过该分支。
+[字段覆盖](../../test/rebuild/run/specialization_heap_fields.jiang)在写入前清理旧值。构造器首参初始化临时位置，
+其他实参按值转移。已知与待绑定的字段清理混合时仍需复核具体函数体。
 
 [借用切片](../../test/rebuild/run/specialization_sentinel.jiang)与[拥有型切片](../../test/rebuild/run/specialization_storage.jiang)按常量声明和元素类型绑定哨兵。
 `core.param` 记录引用符号或属性的类型，先登记内部类型。仅用于解析调用的实参参与查询，运行期可裁剪。
