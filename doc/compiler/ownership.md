@@ -27,9 +27,15 @@
 已有引用执行 `x$.ref()` 不再增加引用层。定义检查按符号借用类型归组，沿 SSA 使用链检查同型值的用途。
 若它们都只用于推导调用，`jiang.ownership` 绑定目标，`jiang.sema` 按实例和调用签名重新推导。
 [重复调用](../../test/rebuild/run/specialization_reborrow_calls.jiang)共享类型推导结果，各调用仍按原顺序执行。
-显式类型标注和[显式实参](../../test/rebuild/fail/specialization_reborrow_explicit.jiang)
-保留声明的约束。这里遵循[类型语法](../grammar.md)对句柄叠加的限制。文档只明确了
-[重借用的幂等性](../closure-design.md)，没有规定对泛型类型构造 `T&` 自动折叠引用。
+[语言设计](../language-design.md)区分源码拼写和泛型归一化。源码禁止直接写出 `&&`、`^^`、`^&` 或 `&^`。
+泛型替换产生的重复同类句柄可以合并，混合的 `^` 和 `&` 必须报错。
+例如 `T = Int&` 时，`T&` 可以归一化为 `Int&`，与 `x$.ref()` 的[重借用](../closure-design.md)结果一致。
+[显式标注和实参](../../test/rebuild/run/specialization_fold_handle.jiang)保留已绑定的类型实参，只归一化代入后的类型。
+显式标注为共享引用时允许收窄独占权限。省略标注时，
+[已有独占引用的 `$.ref()`](../../test/lang/type/check/ref_intrinsic_handle_identity.jiang) 保留独占类型。
+[反向转换](../../test/rebuild/fail/specialization_fold_handle_write.jiang)会报错。
+[类型别名展开](../../test/rebuild/fail/specialization_fold_handle_alias.jiang)和
+[混合句柄](../../test/rebuild/fail/specialization_reborrow_explicit.jiang)不适用折叠规则。
 
 目标是把依赖实参的检查保留在已检查定义中。布局变化只要求更新相关投影和布局查询。
 借用来源、移动或清理发生变化时，要沿数据流复核受影响的使用。控制流改变时可以重查整个函数。
