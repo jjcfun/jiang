@@ -699,6 +699,8 @@ Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.se
 [整值覆盖](../../test/rebuild/run/specialization_write.jiang)按块入口的持有状态决定是否清理第一次写入前的旧值。
 一旦发生移动或写入，后续清理只取决于最近的操作。移出前清零标志，写回后恢复。
 [记录参数](../../test/rebuild/run/specialization_fields.jiang)按实例键绑定签名和内层字段用到的记录符号。
+[局部记录](../../test/rebuild/run/specialization_local_record.jiang)与签名共享依赖顺序，先绑定内层实参，再处理外层布局。
+仅在函数体内引用的实例保留首次使用位置，缺少布局时通过声明宿主检查[实例约束](../../test/rebuild/fail/specialization_local_record.jiang)。
 [字段路径](../../src/compiler/dialect/jiang/ownership/fields.jiang)归并同一根位置下的重复投影。
 清理分支重新取得字段地址，未被读取的字段也按声明逆序清理。
 [混合字段](../../test/rebuild/run/specialization_cleanup_order.jiang)按父路径传播整值移动与覆盖。

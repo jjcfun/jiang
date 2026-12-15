@@ -1690,6 +1690,10 @@ awk '
     END { exit !(whole == 3 && inner == 3 && local == 2 && outer == 1 && destructor == 1) }
 ' "$work/mixed.sema"
 
+# 两个具体实例复用模板中同一处推导，局部记录没有出现在函数签名中。
+"$JIANGC" --dump-resolution -o "$work/local-record.ir" test/rebuild/run/specialization_local_record.jiang
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@sink' "$work/local-record.ir")" -eq 1
+
 "$JIANGC" --function width --dump-sema -o "$work/width.sema" test/rebuild/run/generic_function_layout.jiang
 grep -Fq 'core.param.layout(' "$work/width.sema"
 test "$(grep -c 'jiang.sema.comptime_read(' "$work/width.sema")" -eq 2

@@ -268,6 +268,8 @@ public struct Frontend: Movable {
     list.ArrayList<Declaration> functions!;
     ir.Symbol? link_scope! = null;
     list.ArrayList<Int> worklist! = list.ArrayList<Int>();
+    // 嵌套模板按检查范围收集名义类型使用点，完成后只保留方言生成的依赖顺序。
+    list.ArrayList<(ir.Type, ir.Location)> record_uses! = list.ArrayList<(ir.Type, ir.Location)>();
     list.ArrayList<generics.Checked> checked! = list.ArrayList<generics.Checked>();
     list.ArrayList<sema.ConstantTest> constant_tests! = list.ArrayList<sema.ConstantTest>();
     list.ArrayList<generics.Template> templates! = list.ArrayList<generics.Template>();
@@ -1462,25 +1464,20 @@ public struct Frontend: Movable {
         _ source = self.templates.get(template);
         guard self.explicit_binding(p, source, args, record, scope) is .some(raw)
             && self.bind_nominal(p, template, raw, self.location(id)) is .some(index) else { return null; }
-        if self.active is .some(active) && active.binding == null {
-            _ header = self.templates.get(active.index);
-            if enumeration || header.checking && !self.signature_record(p, header, index) {
+        if enumeration {
+            if self.active is .some(active) && active.binding == null {
                 self.templates.mut_ref_at(active.index).rebuild = true;
-            } else { self.templates.mut_ref_at(active.index).nominal = true; }
-        }
+            }
+        } else { self.note_record(index, self.location(id)); }
         return index;
     }
 
-    /// 只复用已由签名保证重新绑定的记录。仅在函数体内出现的名义类型仍要验证其实参约束。
-    Bool signature_record(self, convert.Pipeline& p, generics.Template source, Int index) {
-        guard source.nominal && source.prototype is .some(i) else { return false; }
-        _ call = self.functions.get(i).call;
-        list.ArrayList<sema.inference.Rebinding> order! = list.ArrayList<sema.inference.Rebinding>();
-        if (!p.resolution.matcher.record_signature(p.ctx$.ref(), call, order$.mut_ref())) { return false; }
-        for step in order.slice() {
-            if (self.records.ref_at(index).t == step.formal) { return true; }
+    Void note_record(Self&! self, Int index, ir.Location loc) {
+        guard self.active is .some(active) && active.binding == null else { return; }
+        self.templates.mut_ref_at(active.index).nominal = true;
+        if self.templates.get(active.index).checking && self.records.ref_at(index).t is .some(t) {
+            self.record_uses.add((t, loc));
         }
-        return false;
     }
 
     Int? bind_nominal(
@@ -2502,8 +2499,8 @@ public struct Frontend: Movable {
         return true;
     }
 
-    /// Trait 需求允许按需创建实例，查找模板和物化布局仍由声明宿主负责。
-    ir.Type? materialize_requirement(
+    /// Trait 需求和模板内的记录共享按实例键物化布局的入口。
+    ir.Type? materialize_nominal(
         Self&! self, convert.Pipeline&! p, ir.Symbol source, sema.Instance binding, ir.Location loc
     ) {
         _ target = self.symbols.target(source);
@@ -2529,7 +2526,7 @@ public struct Frontend: Movable {
         _ loc = self.location(method.name, method.owner);
         for step in order.slice() {
             _ binding = step.apply(p.ctx$.mut_ref(), p.resolution.graph$.ref(), items.slice());
-            guard self.materialize_requirement(p, step.source, binding, loc) is .some(t) else { return null; }
+            guard self.materialize_nominal(p, step.source, binding, loc) is .some(t) else { return null; }
             items.add(.type_ref(step.formal, t));
         }
         return p.substitute(method.call, items.slice());
@@ -4797,6 +4794,7 @@ public struct Frontend: Movable {
         if (source.checking) {
             return self.reject(f.name, "recursive_const_initializer", "recursive template evaluation");
         }
+        _ start = self.record_uses.len();
         self.templates.mut_ref_at(index).checking = true;
         _ outer = self.active;
         _ outer_types = self.local_types;
@@ -4808,21 +4806,28 @@ public struct Frontend: Movable {
         self.local_types = outer_types;
         self.active = outer;
         self.templates.mut_ref_at(index).checking = false;
-        if (!ok) { return false; }
+        if (!ok) {
+            self.record_uses.truncate(start);
+            return false;
+        }
         self.templates.mut_ref_at(index).checked = self.checked.len();
         generics.Checked checked! = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
             locals.drops.boundaries$.move());
         if self.templates.get(index).nominal && !self.templates.get(index).rebuild
-            && !self.record_parameters(p, f, checked$.mut_ref()) {
+            && !self.record_dependencies(p, f, start, checked$.mut_ref()) {
             self.templates.mut_ref_at(index).rebuild = true;
         }
+        self.record_uses.truncate(start);
         self.checked.add(checked);
         return true;
     }
 
     /// 参数和局部绑定共享名义类型替换表，带自定义析构的父记录仍需完整性检查。
-    Bool record_parameters(self, convert.Pipeline& p, Declaration f, generics.Checked&! checked) {
-        if (!p.resolution.matcher.record_signature(p.ctx$.ref(), f.call, checked.records$.mut_ref())) {
+    Bool record_dependencies(
+        self, convert.Pipeline& p, Declaration f, Int start, generics.Checked&! checked
+    ) {
+        if (!p.resolution.matcher.record_dependencies(p.ctx$.ref(), f.call,
+            self.record_uses.slice()[start..], checked.records$.mut_ref())) {
             return false;
         }
         _ body = checked.template.source$.ref();
@@ -5142,9 +5147,17 @@ public struct Frontend: Movable {
         _ prototype = self.functions.get(source.prototype$.some());
         list.ArrayList<ir.Replacement> items! = list.ArrayList<ir.Replacement>();
         binding.replacements(p.ctx$.mut_ref(), items$.mut_ref());
-        for step in self.checked.ref_at(checked).records.slice() {
-            guard p.resolution.matcher.bound_layout(p.ctx$.mut_ref(), p.resolution.graph$.ref(), step,
-                items.slice()) is .some(t) && self.record_index(p, t) is .some(index)
+        for Int n in 0..self.checked.ref_at(checked).records.len() {
+            _ step = self.checked.ref_at(checked).records.get(n);
+            ir.Type t;
+            if p.resolution.matcher.bound_layout(p.ctx$.mut_ref(), p.resolution.graph$.ref(), step,
+                items.slice()) is .some(known) { t = known; }
+            else if step.use_site is .some(loc) {
+                _ args = step.apply(p.ctx$.mut_ref(), p.resolution.graph$.ref(), items.slice());
+                guard self.materialize_nominal(p, step.source, args, loc) is .some(actual) else { return .failed; }
+                t = actual;
+            } else { return self.check_concrete(p, f, output); }
+            guard self.record_index(p, t) is .some(index)
                 && self.record_index(p, step.formal) is .some(original) && self.movable(p, t)
                 else { return self.check_concrete(p, f, output); }
             // 保留模板中析构与字段清理的先后关系，只重绑定析构调用的目标。
@@ -6742,6 +6755,7 @@ public struct Frontend: Movable {
             && self.bind_nominal(p, index, binding, self.location(rhs)) is .some(record)
             && self.records.ref_at(record).t is .some(t)
             && p.match_type(inferred$.mut_ref(), pattern, t, true) else { return null; }
+        self.note_record(record, self.location(rhs));
         return t;
     }
 
