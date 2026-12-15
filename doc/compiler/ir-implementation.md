@@ -844,8 +844,9 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 
 [条件方法](../../test/rebuild/run/equality_scope.jiang)可在 `@where` 中同时约束接收者和方法的类型形参。
 调用时分别检查两组实参，方法体内的额外约束不改变接收者声明。
-[Equatable](../../test/rebuild/run/equality_dispatch.jiang) 的 `T.equal` 和直接比较在高层 IR 里共用需求符号。
-实例化后标量使用内建比较，显式实现的记录调用用户方法。
+[Equatable](../../test/rebuild/run/equality_dispatch.jiang) 的 `T.equal` 和直接比较共用 `jiang.sema.equal`，两个共享借用持续到比较结束。
+[实例化](../../test/rebuild/run/specialization_equality.jiang)时先按模板编号检查借用，再展开比较。
+标量使用内建操作，显式实现的记录调用用户方法。
 聚合内部按存储结构比较，普通记录的结构比较能力不会自动满足 `Equatable` 约束。
 
 [用户声明的 Trait](../../src/compiler/rebuild/traits.jiang) 以声明符号标识。类型和形参的正向约束

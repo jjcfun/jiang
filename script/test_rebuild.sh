@@ -1762,11 +1762,13 @@ if grep -Fq '#jiang.sema.supplied<@extend.0>' "$work/borrowed-array.ir"; then ex
 "$JIANGC" --dump-core -o "$work/borrowed-array.core" "$src"
 grep -Fq 'core.func.signature<@extend.0::@tag,' "$work/borrowed-array.core"
 
-# 三种部分移动只推导一次。比较方式依赖实参而重查调用时，仍须遵守模板选中的协议。
+# 三种部分移动只推导一次。实例化比较操作保留模板选中的协议，省去对接收者的重复查询。
 src=test/rebuild/run/specialization_partial_array.jiang
 "$JIANGC" --dump-resolution -o "$work/partial-array.ir" "$src"
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/partial-array.ir")" -eq 3
-grep -Fq '#jiang.sema.supplied<@extend.0>' "$work/partial-array.ir"
+if grep -Fq '#jiang.sema.supplied<@extend.0>' "$work/partial-array.ir"; then exit 1; fi
+"$JIANGC" --dump-core -o "$work/partial-array.core" "$src"
+grep -Fq 'core.func.signature<@extend.0::@tag,' "$work/partial-array.core"
 
 # 常量读写和哨兵读取消去检查，两个动态下标各保留一条越界路径。
 "$JIANGC" --dump-sema -o "$work/bounds.sema" test/rebuild/run/specialization_bounds.jiang
@@ -1791,14 +1793,22 @@ test "$(grep -c '^jiang.sema.comptime(' "$work/width.sema")" -eq 2
 "$JIANGC" --dump-core -o "$work/width.core" test/rebuild/run/generic_function_layout.jiang
 if grep -Fq 'core.param.layout(' "$work/width.core"; then exit 1; fi
 
-# 运算符和显式需求调用共用同一符号。整数比较下降为内建操作，记录比较选择声明的方法。
+# 运算符和显式需求调用共用比较操作。整数比较下降为内建操作，记录比较选择声明的方法。
 src=test/rebuild/run/equality_dispatch.jiang
 "$JIANGC" --function same --dump-sema -o "$work/equality.sema" "$src"
-test "$(grep -c 'jiang.sema.call(.*@same::@T::@equal' "$work/equality.sema")" -eq 2
+test "$(grep -c 'jiang[.]sema[.]equal(.*#jiang[.]sema[.]dispatch<1>' "$work/equality.sema")" -eq 2
 "$JIANGC" --dump-core -o "$work/equality.core" "$src"
 test "$(grep -c '^core.func.func(.*@same::@instance' "$work/equality.core")" -eq 2
 test "$(grep -c 'core.func.call(.*@Key::@equal' "$work/equality.core")" -eq 2
 if grep -Fq '@same::@T' "$work/equality.core"; then exit 1; fi
+
+# 一个模板分别绑定标量、记录、数组和可选值。独立的调用只在声明处推导一次。
+src=test/rebuild/run/specialization_equality.jiang
+"$JIANGC" --dump-resolution -o "$work/equal.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/equal.ir")" -eq 1
+"$JIANGC" --dump-core -o "$work/equal.core" "$src"
+test "$(grep -c '^core.func.func(.*@same::@instance' "$work/equal.core")" -eq 4
+if grep -Fq 'jiang.sema.equal(' "$work/equal.core"; then exit 1; fi
 
 # 抽象方法只在模板中保留需求符号。实例化后各调用必须指向实际接收者的方法。
 src=test/rebuild/run/trait_dispatch.jiang
