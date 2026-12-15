@@ -141,6 +141,8 @@
 同一形参的多次出现目前需要形成连续区间。
 
 [泛型闭包](../../test/rebuild/run/specialization_closure_capture.jiang)和外围函数共享泛型实参，各自记录控制流、调用和清理责任。
+定义检查按操作编号记录[借用与捕获位置](../../test/compiler/ir/framework/run/specialization.jiang)。
+相同类型的多次捕获各有一个取址位置。独立求值区域继承类型绑定，只改写区域内的操作。
 绑定时按具体签名重建环境接口及调用、析构入口。按值捕获必须重新检查栈闭包逃逸。
 [捕获环境](../../test/rebuild/run/specialization_closure_cleanup.jiang)与局部元组共享字段路径，按捕获顺序析构。
 普通栈闭包借用环境，创建者负责清理。堆闭包和栈上一次性闭包通过方法表接管环境。
