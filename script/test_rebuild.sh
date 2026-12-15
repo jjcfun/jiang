@@ -1724,6 +1724,14 @@ for value in 16 24; do
     test "$(grep -c "bits($value)> = core[.]mem[.]heap_alloc(" "$work/local.core")" -eq 1
 done
 
+# 带借用的数组按具体下标分别检查，动态投影继续保留 SSA 输入。
+src=test/rebuild/run/specialization_array_loans.jiang
+"$JIANGC" --dump-resolution -o "$work/array-loans.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/array-loans.ir")" -eq 1
+"$JIANGC" --dump-sema -o "$work/array-loans.sema" "$src"
+grep -Eq 'jiang[.]place[.]field[(].*#core[.]aggregate[.]index<1>' "$work/array-loans.sema"
+grep -Eq 'jiang[.]place[.]index[(].*[)]$' "$work/array-loans.sema"
+
 # 常量读写和哨兵读取消去检查，两个动态下标各保留一条越界路径。
 "$JIANGC" --dump-sema -o "$work/bounds.sema" test/rebuild/run/specialization_bounds.jiang
 "$JIANGC" --dump-core -o "$work/bounds.core" test/rebuild/run/specialization_bounds.jiang

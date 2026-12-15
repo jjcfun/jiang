@@ -253,6 +253,12 @@
 写入 `items[i]` 通常需要同时保留原来源和新来源，随后给 `items[0]` 赋值即可清除第零项的旧版本。
 数组长度为一时，合法下标只能命中唯一元素。切片借用整个数组时保守地要求其中的借用仍然有效。
 
+[泛型数组](../../test/rebuild/run/specialization_array_loans.jiang)的字面量限制了合法实例的长度。
+模板可据此区分局部元素，检查[尚未实例化的逃逸](../../test/rebuild/fail/specialization_array_escape.jiang)。
+长度未知时保留下标投影，实例化后按实际元素数重查读写、返回来源和跨调用约束。
+源码中的字面量下标可以定位唯一元素。即使常量传播算出[变量下标](../../test/rebuild/fail/specialization_array_dynamic.jiang)的值，
+借用检查仍按动态下标合并来源。具体实例只有一个候选时，[写入](../../test/rebuild/fail/specialization_array_write.jiang)才会覆盖旧版本。
+
 ## 切片元素中的借用
 
 `Pair[]&` 的第一个位置表示数组存储，后续位置表示单个元素里携带的借用。

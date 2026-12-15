@@ -412,6 +412,48 @@ ir.Operation? next_use(ir.Body& body, ir.Value v, ir.Operation access) {
     return null;
 }
 
+struct Extent: Copyable {
+    ir.Type array;
+    Int? length;
+}
+
+/// 字面量约束每个有效实例的逻辑长度。只用于模板内的局部数据流，不改变类型或公开契约。
+struct ArrayLengths: Movable {
+    list.ArrayList<Extent> entries! = list.ArrayList<Extent>();
+
+    public Void collect(Self&! self, ir.Context& ctx, ir.Body& body, Ops ops) {
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            if (ctx.prototype(body.name(op)) != ops.pack) { continue; }
+            _ t = body.type_of(body.result(op));
+            if (pending_array(ctx, t)) { self.record(t, body.input_count(op)); }
+        }
+    }
+
+    Void record(Self&! self, ir.Type t, Int length) {
+        for Int i in 0..self.entries.len() {
+            _ item = self.entries.get(i);
+            if (item.array != t) { continue; }
+            // 不一致的构造点由实例化按实际长度定位，不能任取一个长度用于投影。
+            if (item.length != length) { self.entries.set(i, Extent(array = t, length = null)); }
+            return;
+        }
+        self.entries.add(Extent(array = t, length = length));
+    }
+
+    public Int? get(self, ir.Type t) {
+        for item in self.entries.slice() { if (item.array == t) { return item.length; } }
+        return null;
+    }
+
+    public Int slots(self, ir.Context& ctx, ir.Type t) {
+        if self.get(t) is .some(n) {
+            return n * width(ctx, sema.DependentArray.decode(ctx, t)$.some().element);
+        }
+        return width(ctx, t);
+    }
+}
+
 struct Graph: Movable {
     list.ArrayList<Link> links!;
     list.ArrayList<liveness.Write> saved!;
@@ -427,8 +469,11 @@ struct Graph: Movable {
     list.ArrayList<Access> accesses!;
     list.ArrayList<ReturnSource> returns!;
     ir.Value? destination;
+    ArrayLengths lengths! = ArrayLengths();
+    Bool template;
 
-    init(self, ir.Value? destination) {
+    init(self, ir.Value? destination, Bool template) {
+        self.template = template;
         self.destination = destination;
         self.links = list.ArrayList<Link>();
         self.saved = list.ArrayList<liveness.Write>();
@@ -456,7 +501,7 @@ struct Graph: Movable {
             for Int j in 0..body.argument_count(block) {
                 _ value = body.argument(block, j);
                 _ arg = body.input(op, offset + j);
-                self.forward(value, 0, arg, 0, width(ctx, body.type_of(value)));
+                self.forward(value, 0, arg, 0, self.lengths.slots(ctx, body.type_of(value)));
             }
             offset += body.argument_count(block);
         }
@@ -606,8 +651,22 @@ struct Graph: Movable {
                 start += offset(ctx, t, aggregate.index_of(ctx, body.attrs(op)[0])$.some());
                 continue;
             }
-            guard array_shape(ctx, t) is .some(element, length) else { break; }
-            _ stride = width(ctx, element);
+            Int length;
+            Int stride;
+            if array_shape(ctx, t) is .some(element, n) {
+                length = n;
+                stride = width(ctx, element);
+            } else if self.template && sema.DependentArray.decode(ctx, t) is .some(a) {
+                // 未知维度不能错误地落到根位置的第零项。保留投影，绑定后再展开所有候选。
+                guard self.lengths.get(t) is .some(n) else { return; }
+                length = n;
+                stride = width(ctx, a.element);
+            } else { break; }
+            if self.template && body.attrs(op).length == 1 && place.index_offset(ctx, body.attrs(op)[0]) is .some(i)
+                && i < length {
+                start += i * stride;
+                continue;
+            }
             for Int i in 0..length {
                 self.expand(ctx, body, ops, base, start + i * stride, follow);
             }
@@ -729,9 +788,10 @@ struct Graph: Movable {
     ) {
         _ arg = body.input(op, i);
         _ t = body.type_of(arg);
-        _ count = width(ctx, t);
+        _ store = name == ops.slots.local || name == ops.slots.parameter || name == ops.effects.store && i == 1;
+        _ count = if store { self.lengths.slots(ctx, t) } else { width(ctx, t) };
         if (count == 0) {
-            if (name == ops.slots.local || name == ops.slots.parameter || name == ops.effects.store && i == 1) {
+            if (store) {
                 _ slot = if name == ops.effects.store { body.input(op, 0) } else { body.result(op) };
                 _ carried = self.pointer_parts(ctx, body, ops, slot, t);
                 if (carried != 0) { return self.save(ctx, body, ops, op, slot, arg, carried); }
@@ -744,7 +804,7 @@ struct Graph: Movable {
             if (name == ops.ret) { self.returns.add(ReturnSource(op = op, source = part, output = j)); }
         }
         if (name == ops.ret || name == ops.pointer_equal || name == ops.pointer_index) { return null; }
-        if (name == ops.slots.local || name == ops.slots.parameter || name == ops.effects.store && i == 1) {
+        if (store) {
             _ slot = if name == ops.effects.store { body.input(op, 0) } else { body.result(op) };
             // 形参的抽象位置不代表元素一定含借用。保留写操作，实例化后按具体元素重新检查写回。
             if parametric.parameter_symbol(ctx, t) != null && body.definition(slot) is .result(address, _)
@@ -766,6 +826,10 @@ struct Graph: Movable {
             _ result = body.result(op);
             _ product = body.type_of(result);
             if (aggregate.product_size(ctx, product) == null && array_shape(ctx, product) == null) {
+                if (self.template && pending_array(ctx, product)) {
+                    self.forward(result, i * count, arg, 0, count);
+                    return null;
+                }
                 return Issue(location = body.location(op), problem = .unsupported);
             }
             self.forward(result, offset(ctx, product, i), arg, 0, count);
@@ -850,7 +914,7 @@ struct Graph: Movable {
     ) {
         _ value = body.result(op);
         _ t = body.type_of(value);
-        _ count = width(ctx, t);
+        _ count = self.lengths.slots(ctx, t);
         if (count == 0) {
             _ carried = self.pointer_parts(ctx, body, ops, body.input(op, 0), t);
             if (carried != 0) { self.read_parts(ctx, body, ops, op, contracts, carried, false); }
@@ -922,7 +986,10 @@ struct Graph: Movable {
             if (name == effects.borrow && mem.is_opaque(ctx, t)) {
                 // 通过擦除拥有者借用时，内部来源与堆地址共同约束借用的第零个位置。
                 self.read_parts(ctx, body, ops, op, contracts, 1, false);
-            } else { self.read_parts(ctx, body, ops, op, contracts, width(ctx, t), name != effects.drop); }
+            } else {
+                _ count = if name == ops.views.borrow { self.lengths.slots(ctx, t) } else { width(ctx, t) };
+                self.read_parts(ctx, body, ops, op, contracts, count, name != effects.drop);
+            }
         }
         // 类型擦除后只剩一个可见借用位置，接收者内部的全部来源也必须随它存活。
         if (name == ops.retype) {
@@ -1651,9 +1718,15 @@ struct Graph: Movable {
     }
 }
 
+Bool pending_array(ir.Context& ctx, ir.Type t) {
+    guard sema.DependentArray.decode(ctx, t) is .some(a) && a.count.bits(ctx) == null else { return false; }
+    return width(ctx, a.element) != 0;
+}
+
 public Bool uses_loans(ir.Context& ctx, ir.Body& body, Ops ops) {
     for Int i in 0..body.argument_count(body.block(0)) {
-        if (width(ctx, body.type_of(body.argument(body.block(0), i))) != 0) { return true; }
+        _ t = body.type_of(body.argument(body.block(0), i));
+        if (width(ctx, t) != 0 || pending_array(ctx, t)) { return true; }
     }
     for Int i in 1..body.operation_count() {
         _ op = body.operation(i);
@@ -1661,18 +1734,22 @@ public Bool uses_loans(ir.Context& ctx, ir.Body& body, Ops ops) {
         if (ops.borrows(name) || name == ops.effects.pointee || name == ops.pointer_range) { return true; }
         if name == ops.pointer && mem.Pointer.decode(ctx, body.type_of(body.result(op))) is .some(ptr)
             && width(ctx, ptr.element) != 0 { return true; }
-        if ((name == ops.call || name == ops.call_indirect) && ctx.signature(body.name(op)).outputs == 1
-            && width(ctx, body.type_of(body.result(op))) != 0) { return true; }
+        if (name == ops.pack && pending_array(ctx, body.type_of(body.result(op)))) { return true; }
+        if ((name == ops.call || name == ops.call_indirect) && ctx.signature(body.name(op)).outputs == 1) {
+            _ t = body.type_of(body.result(op));
+            if (width(ctx, t) != 0 || pending_array(ctx, t)) { return true; }
+        }
     }
     return false;
 }
 
 public Issue? check(
     ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts&! contracts, Scope[]& scopes,
-    ir.Value? destination = null, Bool receiver = false
+    ir.Value? destination = null, Bool receiver = false, Bool template = false
 ) {
     if (destination == null && !uses_loans(ctx, body, ops)) { return null; }
-    Graph graph! = Graph(destination);
+    Graph graph! = Graph(destination, template);
+    if (template) { graph.lengths.collect(ctx, body, ops); }
     graph.addresses(ctx, body, ops);
     _ reads = graph.loads.len();
     _ writes = graph.saved.len();
