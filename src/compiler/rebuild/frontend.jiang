@@ -5660,6 +5660,19 @@ public struct Frontend: Movable {
         self.assumed = outer;
         if (!ok || !self.store.diagnostics.empty()) { return false; }
         if (ordered) { locals.leave(body, null, 0); }
+        // 保留模板中的整组析构义务。仅当已有字段析构时，用同编号的副本检查其借用和移动。
+        if output == .check && self.checking_template() {
+            _ sites = self.fixed_box_drops(p, body);
+            if (!sites.empty()) {
+                ir.Replacement[0] empty = [];
+                ir.Body probe! = body.clone_with(p.ctx$.mut_ref(), empty[..]);
+                for site in sites.slice() {
+                    _ op = probe.operation(site[0]);
+                    if (!self.expand_box_drop(p, probe$.mut_ref(), op, site[1])) { return false; }
+                }
+                return self.validate(p, probe$.mut_ref(), output, locals.scopes.slice(), f, moves = moves);
+            }
+        }
         return self.validate(p, body, output, locals.scopes.slice(), f, moves = moves);
     }
 
@@ -5870,20 +5883,31 @@ public struct Frontend: Movable {
             _ drop = self.needs_drop(p, inner);
             // 已知的 deinit 在模板内调用。字段清理依赖形参时，在释放分支内补齐。
             _ pending = self.checking_template() && self.record_index(p, inner) != null
-                && p.dependent(inner, true) && !self.fields_need_drop(p, inner);
+                && p.dependent(inner, true) && (path == null || !self.fields_need_drop(p, inner));
             plan.add(p, body, block, depth, slot, .release(pending), initialized, loc, path);
             if (!drop) { return true; }
             _ next = plan.project(path, .pointee);
+            if (pending) {
+                self.plan_destructor(p, body, block, plan, depth, slot, inner, initialized, loc, next);
+                return true;
+            }
             return self.plan_drop(p, body, block, plan, depth, slot, inner, initialized, loc, next);
         }
         if (!self.plan_fields(p, body, block, plan, depth, slot, t, initialized, loc, path)) { return false; }
+        self.plan_destructor(p, body, block, plan, depth, slot, t, initialized, loc, path);
+        return true;
+    }
+
+    Void plan_destructor(
+        self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, cleanup.Plan&! plan, Int depth,
+        ir.Value slot, ir.Type t, Bool initialized, ir.Location loc, Int? path
+    ) {
         // 构造目标本身尚未成立，只有已写入字段才可能被再次覆盖。
-        if (depth < 0 && body.definition(slot) is .argument(_, _)) { return true; }
+        if (depth < 0 && body.definition(slot) is .argument(_, _)) { return; }
         if self.record_index(p, t) is .some(index) && self.records.ref_at(index).destructor is .some(id) {
             _ dtor = self.functions.get(id);
             plan.add(p, body, block, depth, slot, .destroy(dtor.call, dtor.signature), initialized, loc, path);
         }
-        return true;
     }
 
     Bool fields_need_drop(self, convert.Pipeline& p, ir.Type t) {
@@ -12810,7 +12834,24 @@ public struct Frontend: Movable {
         return self.lower_checked(p, body, output, requested);
     }
 
-    /// 析构函数可读写所指对象内的借用。先插入实际访问，保留原操作编号供作用域和借用检查使用。
+    /// 定义阶段只展开已确定的字段析构。按操作逆序收集，插入控制流时保留后继位置。
+    list.ArrayList<(Int, ir.Type)> fixed_box_drops(self, convert.Pipeline& p, ir.Body& body) {
+        list.ArrayList<(Int, ir.Type)> sites! = list.ArrayList<(Int, ir.Type)>();
+        guard p.ctx.lookup_operation(p.ctx.signature(p.source.func).dialect, "destroy") is .some(destroy)
+            else { return sites; }
+        Int i! = body.operation_count();
+        while i > 1 {
+            i -= 1;
+            _ op = body.operation(i);
+            if p.ctx.prototype(body.name(op)) == destroy
+                && p.element(body.type_of(body.input(op, 0))) is .some(owner)
+                && mem.boxed(p.ctx$.ref(), owner) is .some(inner) && self.fields_need_drop(p, inner) {
+                sites.add((i, inner));
+            }
+        }
+        return sites;
+    }
+
     Bool expand_box_drops(Self&! self, convert.Pipeline&! p, ir.Body&! body, Int checked) {
         Int i! = self.checked.ref_at(checked).template.expansion_count();
         while i > 0 {
@@ -12818,19 +12859,26 @@ public struct Frontend: Movable {
             _ site = self.checked.ref_at(checked).template.expansion(i);
             if (!(site[1] is .box_fields)) { continue; }
             _ op = body.operation(site[0]);
-            _ base = body.input(op, 0);
-            _ t = p.element(body.type_of(base))$.some();
+            _ t = p.element(body.type_of(body.input(op, 0)))$.some();
             _ inner = mem.boxed(p.ctx$.ref(), t)$.some();
-            if (!self.fields_need_drop(p, inner)) { continue; }
-            _ loc = body.location(op);
-            ir.Block block! = body.parent_block(op)$.some();
-            _ tail = body.detach_before(op);
-            _ slot = p.pointee(body, block, base, loc, true);
-            cleanup.Plan plan! = cleanup.Plan(definite = true);
-            if (!self.plan_fields(p, body, block, plan$.mut_ref(), 0, slot, inner, true, loc, null)) { return false; }
-            plan.emit(p, body, block$.mut_ref(), 0, loc);
-            body.append_suffix(block, tail);
+            if (self.fields_need_drop(p, inner) && !self.expand_box_drop(p, body, op, inner)) { return false; }
         }
+        return true;
+    }
+
+    /// 析构可读写借用。定义和实例都在借用检查前按同一字段顺序插入访问。
+    Bool expand_box_drop(Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Operation op, ir.Type inner) {
+        _ base = body.input(op, 0);
+        _ loc = body.location(op);
+        ir.Block block! = body.parent_block(op)$.some();
+        _ tail = body.detach_before(op);
+        cleanup.Plan plan! = cleanup.Plan(definite = true);
+        // 检查副本保留间接路径，防止嵌套字段再次延迟已知析构。具体实例共用一次解引用。
+        Int? path = if self.checking_template() { plan.project(null, .pointee) } else { null };
+        _ slot = if path == null { p.pointee(body, block, base, loc, true) } else { base };
+        if (!self.plan_fields(p, body, block, plan$.mut_ref(), 0, slot, inner, true, loc, path)) { return false; }
+        plan.emit(p, body, block$.mut_ref(), 0, loc);
+        body.append_suffix(block, tail);
         return true;
     }
 

@@ -714,10 +714,12 @@ Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.se
 普通函数和编译期区域从模板的调用点收集[返回记录](../../test/rebuild/run/specialization_record_result.jiang)。
 直接转交的临时值由所有权方言验证唯一使用者和交付路径。写入存储时还需跟踪字段，返回引用仍须验证[来源契约](../../test/rebuild/fail/specialization_record_result.jiang)。
 [堆上记录](../../test/rebuild/run/specialization_box_cleanup.jiang)的拥有者句柄独立于所指对象的字段。
-模板保留记录自身的 `deinit` 调用。字段清理全部依赖实参时，`jiang.sema.destroy` 与释放操作共用存活分支。
+模板保留记录自身的 `deinit` 调用。字段清理依赖实参时，`jiang.sema.destroy` 与释放操作共用存活分支。
 实例化后在借用检查前展开字段析构，整个句柄已移出时跳过该分支。
 [字段覆盖](../../test/rebuild/run/specialization_heap_fields.jiang)在写入前清理旧值。构造器首参初始化临时位置，
-其他实参按值转移。已知与待绑定的字段清理混合时仍需复核具体函数体。
+其他实参按值转移。[混合字段](../../test/rebuild/run/specialization_mixed_fields.jiang)共用一个析构位置。
+定义阶段在检查副本中展开已知字段，保留[固定字段析构的借用检查](../../test/rebuild/fail/specialization_mixed_fields_conflict.jiang)。
+实例阶段从同一位置按声明逆序展开全部字段，避免重复析构。
 
 [借用切片](../../test/rebuild/run/specialization_sentinel.jiang)与[拥有型切片](../../test/rebuild/run/specialization_storage.jiang)按常量声明和元素类型绑定哨兵。
 `core.param` 记录引用符号或属性的类型，先登记内部类型。仅用于解析调用的实参参与查询，运行期可裁剪。
