@@ -260,6 +260,7 @@ public struct Frontend: Movable {
     ir.Type? method_subject! = null;
     Int? body_group! = null;
     list.ArrayList<ir.Location> missing_contracts! = list.ArrayList<ir.Location>();
+    ir.Location? pending_transfer! = null;
     Int? extending! = null;
     extensions.Index extensions! = extensions.Index();
     list.ArrayList<traits.Extension> primitives! = list.ArrayList<traits.Extension>();
@@ -6200,20 +6201,26 @@ public struct Frontend: Movable {
 
     /// 不可移动约束沿按值聚合传播。借用指向的类型不影响引用本身能否转移。
     Bool movable(self, convert.Pipeline& p, ir.Type t) {
-        if self.active != null && self.parameter_bounds(t, self.assumed) is .some(bounds) {
+        return self.movable(p, t, self.assumed);
+    }
+
+    Bool movable(self, convert.Pipeline& p, ir.Type t, Int? assumptions) {
+        if self.active != null && self.parameter_bounds(t, assumptions) is .some(bounds) {
             return bounds.movable != false;
         }
         if self.record_index(p, t) is .some(i) { return self.records.ref_at(i).movable; }
-        if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(a) { return self.movable(p, a.element); }
-        if sema.DependentArray.decode(p.ctx$.ref(), t) is .some(a) { return self.movable(p, a.element); }
-        if p.optional_element(t) is .some(inner) { return self.movable(p, inner); }
+        if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(a) { return self.movable(p, a.element, assumptions); }
+        if sema.DependentArray.decode(p.ctx$.ref(), t) is .some(a) { return self.movable(p, a.element, assumptions); }
+        if p.optional_element(t) is .some(inner) { return self.movable(p, inner, assumptions); }
         if aggregate.sum_tag(p.ctx$.ref(), t) is .some(tag)
             && self.symbols.target(tag.symbol) is .enumeration(i) {
             return self.enums.get(i).movable;
         }
         if aggregate.product_size(p.ctx$.ref(), t) is .some(count) {
             for Int i in 0..count {
-                if (!self.movable(p, aggregate.element(p.ctx$.ref(), t, i)$.some())) { return false; }
+                if (!self.movable(p, aggregate.element(p.ctx$.ref(), t, i)$.some(), assumptions)) {
+                    return false;
+                }
             }
         }
         return true;
@@ -12221,6 +12228,34 @@ public struct Frontend: Movable {
         }
     }
 
+    Bool reject_transfer(Self&! self, ir.Location loc) {
+        return self.reject_at(loc, "non_movable_value_transfer", "cannot pass or return a fixed-address value");
+    }
+
+    /// 按已绑定的操作签名检查新构造的值。读取旧位置的移动限制由位置分析单独诊断。
+    Bool check_transfer(
+        Self&! self, convert.Pipeline& p, ir.Body& body, ir.Operation op, ir.OperationName kind, Int start,
+        Int? assumptions
+    ) {
+        _ sig = p.ctx.signature(body.name(op));
+        if sig.outputs == 1 && !self.movable(p, p.ctx.output(sig, 0), assumptions) {
+            return self.reject_transfer(body.location(op));
+        }
+        for Int n in start..sig.inputs {
+            if (self.movable(p, p.ctx.input(sig, n), assumptions)) { continue; }
+            // 泛型实例仍在检查队列中时，保留函数体内显式移动、遗忘等更具体的诊断。
+            // 进入编译期求值之前必须立即拒绝，不能执行跨边界的移动。
+            if kind == p.source.call && self.evaluation_depth == 0
+                && func.symbol(p.ctx$.ref(), body.attrs(op)[0]) is .some(symbol)
+                && self.symbols.target(symbol) is .function(index) && self.functions.get(index).scope != null {
+                if (self.pending_transfer == null) { self.pending_transfer = body.location(op); }
+                return true;
+            }
+            return self.reject_transfer(body.location(op));
+        }
+        return true;
+    }
+
     Bool validate(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, Output output,
         ownership.loans.Scope[]& scopes, Declaration? function_decl = null, Int? checked = null,
@@ -12260,16 +12295,20 @@ public struct Frontend: Movable {
         _ receiver = if function_decl is .some(f) {
             f.receiver && f.contract != .absent && p.referent(p.ctx.input(p.ctx.signature(f.call), 0)) != null
         } else { false };
-        _ local_scopes = if checked is .some(index) { self.checked.ref_at(index).scopes.slice() } else { scopes };
         _ template = checked == null && self.checking_template();
+        _ assumptions = if function_decl is .some(f) { f.condition } else { self.assumed };
         list.ArrayList<ownership.loans.Replacement> replacements! = list.ArrayList<ownership.loans.Replacement>();
         for Int i in 1..body.operation_count() {
             _ op = body.operation(i);
-            if p.ctx.prototype(body.name(op)) == p.construct && p.replacement_target(body, op) is .some(target)
-                && !self.movable(p, p.element(body.type_of(target))$.some()) {
+            _ kind = p.ctx.prototype(body.name(op));
+            if ownership.transfer_start(kind, p.source, p.construct, function) is .some(start)
+                && !self.check_transfer(p, body, op, kind, start, assumptions) { return false; }
+            if kind == p.construct && p.replacement_target(body, op) is .some(target)
+                && !self.movable(p, p.element(body.type_of(target))$.some(), assumptions) {
                 replacements.add(ownership.loans.Replacement(constructor = op, target = target));
             }
         }
+        _ local_scopes = if checked is .some(index) { self.checked.ref_at(index).scopes.slice() } else { scopes };
         _ errors = p.check_loans(body, self.contracts$.mut_ref(), local_scopes, replacements.slice(),
             destination, receiver, template);
         if errors is .some(issue) {
@@ -12976,6 +13015,7 @@ public struct Frontend: Movable {
             self.reject_at(loc, "implicit_lifetime_contract_requires_attribute", "specify return sources with @life");
         }
         if (!ok || !self.missing_contracts.empty()) { return false; }
+        if self.pending_transfer is .some(loc) { return self.reject_transfer(loc); }
         if (output == .resolution) {
             assert(ir.verify(p.ctx$.ref(), p.resolution.graph$.ref()) == null);
             text.append(ir.format_body(p.ctx$.ref(), p.resolution.graph$.ref()).bytes());
@@ -13292,6 +13332,7 @@ public struct Frontend: Movable {
                 self.functions.mut_ref_at(i).contract = .ready;
             }
         }
+        if self.pending_transfer is .some(loc) { return self.reject_transfer(loc); }
         // 函数体可能首次取得常量地址。所有使用点确定后，每个静态符号只发射一次。
         if (output != .signatures) {
             for Int i in 0..self.constants.globals.len() {
