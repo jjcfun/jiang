@@ -1289,6 +1289,9 @@ grep -Fq '#jiang.sema.layout<!core.aggregate.sum<!core.aggregate.tag<@Choice::@i
 grep -Fq '#jiang.sema.layout<!core.aggregate.tag<@Level::@instance' "$nominal"
 "$JIANGC" --dump-resolution -o "$nominal" test/rebuild/run/overload_nominal.jiang
 grep -Eq 'nominal_instance.*layout<.*record<@Box::@instance.*record<@Wrap::@instance' "$nominal"
+"$JIANGC" --dump-resolution -o "$nominal" test/rebuild/run/trait_assoc_nested.jiang
+test "$(grep -c 'nominal_instance.*nominal<@Wrap::' "$nominal")" -eq 2
+grep -Eq 'nominal_instance.*nominal<@Choice::.*arguments<.*record<@Wrap::.*sindex' "$nominal"
 members=test/rebuild/run/extension_priority.jiang
 "$JIANGC" --function main --dump-resolution -o "$work/members.ir" "$members"
 grep -Eq 'receiver.*#jiang.sema.methods<0, #jiang.sema.selected<@extend.0::@instance' "$work/members.ir"
