@@ -106,7 +106,17 @@
 旧版 `borrow_ref_result_type` 保留已有普通引用的句柄类型，`lower_borrow_ref_from_place` 有专门的重借用分支。
 显式绑定 `Int&! child = parent$.mut_ref()` 后，两个版本都允许在子引用最后使用后[继续使用父引用](../../test/rebuild/run/rebound_explicit.jiang)。
 `Int&! child = parent$.ref()` 在这两个版本中也保留[独占句柄类型](../../test/rebuild/run/rebound_handle.jiang)。
-0.6.1 还接受子引用最后使用前通过父引用写入。0.7 按[父引用写入反例](../../test/lang/lifetime/fail/reborrow_parent_write.jiang)
+[直接传参与局部推导](../../test/rebuild/run/shared_reborrow.jiang)需要分开处理。0.6.1 的 `check_inferred_binding_let`
+调用 `read_value_type` 去掉外层写权限。因此 `_ child = parent$.ref()` 得到共享引用，
+与 `Int& child = parent$.ref()` 一致，不能[传给独占形参](../../test/rebuild/fail/shared_reborrow.jiang)。
+直接用 `_ child = parent` 绑定仍会移动原独占引用，读取共享视图不撤销移动。
+
+可写切片作为返回值时，[推导绑定](../../test/rebuild/fail/shared_reborrow_slice.jiang)只读，
+[显式绑定](../../test/rebuild/run/slice_self_borrow.jiang)可以保留写权限。
+对已有 `Int[]&!` 直接调用 `$.mut_ref()` 时，0.6.1 拒绝把结果用作 `Int[]&!`。
+0.7 对[可写切片](../../test/rebuild/run/specialization_reborrow.jiang)与普通独占引用统一采用同权限重借用。
+
+0.6.1 还接受独占子引用最后使用前通过父引用写入。0.7 按[父引用写入反例](../../test/lang/lifetime/fail/reborrow_parent_write.jiang)
 冻结这段时间的父写权限。直接按值绑定则沿用[独占权限移动](../../test/lang/ownership/fail/mutable_reference_binding_use_after_move.jiang)规则。
 
 ## 文件级常量和全局引用

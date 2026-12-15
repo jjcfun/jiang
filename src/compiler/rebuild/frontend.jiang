@@ -8290,7 +8290,7 @@ public struct Frontend: Movable {
     /// 有位置的绑定沿用原地址。不可变 SSA 值在取址处物化为只读单元。
     ir.Value? take_address(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
-        ast.AstId base, Bool writable, Bool reference = false
+        ast.AstId base, Bool writable, Bool reference = false, Bool shared = false
     ) {
         _ loc = self.location(base);
         _ known = self.known_type(p, body, locals, base);
@@ -8321,10 +8321,10 @@ public struct Frontend: Movable {
                     self.reject(base, "immutable_borrow_source", "mutable slice requires writable storage");
                     return null;
                 }
-                return p.unary(body, block$.get(), p.slices.reborrow, view, body.type_of(view), loc);
+                return self.reborrow_handle(p, body, block$.get(), base, view, writable, shared);
             }
             guard self.expression(p, body, block, locals, base, null) is .some(v) else { return null; }
-            return self.reborrow_handle(p, body, block$.get(), base, v, writable);
+            return self.reborrow_handle(p, body, block$.get(), base, v, writable, shared);
         }
         Bool mutable! = false;
         ir.Value? slot! = self.storage_slot(p, body, block, locals, base, mutable$.mut_ref(),
@@ -8358,12 +8358,13 @@ public struct Frontend: Movable {
     }
 
     ir.Value? reborrow_handle(
-        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, ast.AstId base, ir.Value v, Bool writable
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block,
+        ast.AstId base, ir.Value v, Bool writable, Bool shared
     ) {
         _ loc = self.location(base);
         _ t = body.type_of(v);
         if (writable && p.loan_access(t) != true) {
-            self.reject(base, "immutable_borrow_source", "cannot reborrow through a shared path");
+            self.reject(base, "immutable_borrow_source", "mutable borrow requires writable storage");
             return null;
         }
         if p.referent(t) is .some(owner) && captures.owner(p.ctx$.ref(), owner) is .some(abi) {
@@ -8374,8 +8375,13 @@ public struct Frontend: Movable {
             _ slot = p.dereference(body, block, v, loc);
             return self.borrow_owner(p, body, block, slot, self.traits.get(i), writable, loc);
         }
-        // 显式重借用保留句柄类型，但需要独立的使用区间，避免绑定新名字时移动父引用。
-        if (p.loan_access(t) == true && p.referent(t) != null) {
+        if (shared && !writable) { return self.shared_handle(p, body, block, v, loc); }
+        if (p.loan_access(t) != true) { return v; }
+        if (mem.Slice.decode(p.ctx$.ref(), t) != null) {
+            return p.unary(body, block, p.slices.reborrow, v, t, loc);
+        }
+        // 独占重借用建立单独的使用区间，避免移动父引用。
+        if (p.referent(t) != null) {
             _ source = p.dereference(body, block, v, loc);
             return p.unary(body, block, p.borrow, source, t, loc);
         }
@@ -8596,7 +8602,7 @@ public struct Frontend: Movable {
 
     ir.Value? implicit(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
-        ast.AstId id, ast.ImplicitCallData call
+        ast.AstId id, ast.ImplicitCallData call, Bool shared
     ) {
         if (call.optional_chain) { self.unsupported(id); return null; }
         _ name = self.spelling(call.name);
@@ -8641,7 +8647,7 @@ public struct Frontend: Movable {
                 return null;
             }
             _ write = string.equal(name, "mut_ref");
-            return self.take_address(p, body, block, locals, call.base, write, true);
+            return self.take_address(p, body, block, locals, call.base, write, true, shared);
         }
         _ writable = string.equal(name, "mut_ptr");
         _ address = writable || string.equal(name, "ptr") || string.equal(name, "addr");
@@ -9686,7 +9692,10 @@ public struct Frontend: Movable {
             }
             return self.type_query(p, body, block$.get(), locals, id, call);
         }
-        if data is .implicit_call(call) { return self.implicit(p, body, block, locals, id, call); }
+        if data is .implicit_call(call) {
+            _ shared = if hint is .some(t) { p.loan_access(t) == false } else { mode == .bind };
+            return self.implicit(p, body, block, locals, id, call, shared);
+        }
         if data is .lambda_expr(lambda) {
             return self.lambda_value(p, body, block, locals, id, lambda, hint);
         }
@@ -11155,14 +11164,7 @@ public struct Frontend: Movable {
             guard self.binding_base(p, body, block, locals, id, item.value) is .some(v) else { return null; }
             if (snapshot) { return self.use_value(p, body, block, locals, id, v, .bind, t); }
             _ handle = self.read(p, body, block, v, loc);
-            if (write && p.loan_access(body.type_of(handle)) != true) {
-                self.reject(id, "immutable_borrow_source", "mutable borrow requires writable storage");
-                return null;
-            }
-            if (mem.Slice.decode(p.ctx$.ref(), t) != null) {
-                return p.unary(body, block, p.slices.reborrow, handle, body.type_of(handle), loc);
-            }
-            return self.reborrow_handle(p, body, block, id, handle, write);
+            return self.reborrow_handle(p, body, block, id, handle, write, !write);
         }
         Bool mutable! = false;
         _ slot = self.root_slot(p, body, block, locals, id, item.value, mutable$.mut_ref());
@@ -12519,7 +12521,10 @@ public struct Frontend: Movable {
         }
         _ initial = if bytes is .some(c) { self.constants.materialize(p, body, block$.get(), c, self.location(rhs)) }
             else { self.expression(p, body, block, locals, rhs, expected, .bind) };
-        guard initial is .some(init_value) else { return false; }
+        guard initial is .some(value) else { return false; }
+        // 推导局部类型时读取共享视图。显式独占绑定和直接传参保留表达式本身的权限。
+        _ init_value = if expected == null { self.shared_handle(p, body, block$.get(), value, self.location(rhs)) }
+            else { value };
         if expected is .some(t) && body.type_of(init_value) != t {
             return self.reject(rhs, "initializer_type_mismatch", "initializer does not match binding type");
         }
