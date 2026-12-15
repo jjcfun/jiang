@@ -144,6 +144,7 @@ enum Bound: Copyable {
     argument(sema.ConstArg value),
     type_parameter(ir.Symbol symbol),
     pending_constant,
+    cleanup(ast.AstId value, Bool in_unsafe),
     deferred(ir.Value value, sema.ConstArg parameter),
     runtime,
     captured,
@@ -177,6 +178,7 @@ struct FunctionScope: Movable {
     ir.Value? receiver! = null;
     ir.Type? result!;
     Bool in_unsafe! = false;
+    Bool in_cleanup! = false;
     Bool evaluating! = false;
     Bool anonymous! = false;
     Bool selecting! = false;
@@ -6645,7 +6647,7 @@ public struct Frontend: Movable {
         locals.result = hint;
         _ parent = locals.enter(body);
         _ tail = self.block_value(p, body, block, locals, id, source, hint, depth);
-        if (tail != null) { locals.drops.emit(p, body, block, depth, self.location(id)); }
+        if (tail != null && !self.exit_scope(p, body, block, locals, depth, id)) { return null; }
         locals.yield_depth = outer_depth;
         locals.leave(body, parent, depth);
         _ exit = locals.yield_block;
@@ -8418,7 +8420,7 @@ public struct Frontend: Movable {
             _ parent = locals.enter(body);
             _ value = self.block_value(p, body, block, locals, id, source, hint, depth, exit);
             locals.in_unsafe = outer;
-            if (value != null) { locals.drops.emit(p, body, block, depth, self.location(id)); }
+            if (value != null && !self.exit_scope(p, body, block, locals, depth, id)) { return null; }
             locals.leave(body, parent, depth);
             if hint is .some(t) && func.is_pointer(p.ctx$.ref(), t)
                 && value is .some(v) && !func.is_pointer(p.ctx$.ref(), body.type_of(v)) {
@@ -10411,6 +10413,54 @@ public struct Frontend: Movable {
         return true;
     }
 
+    /// defer 使用登记点可见的名字和权限，在出口读取最新值。隐藏后续声明时保留清理计划的深度。
+    Bool deferred_body(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, Bool in_unsafe
+    ) {
+        _ outer = locals.in_cleanup;
+        _ permission = locals.in_unsafe;
+        locals.in_cleanup = true;
+        locals.in_unsafe = in_unsafe;
+        Bool ok! = false;
+        if self.unit().get(id).data is .block(_) {
+            ok = self.statement(p, body, block, locals, id, locals.bindings.len());
+        } else if self.expression(p, body, block, locals, id, null) is .some(value) {
+            ok = self.drop_now(p, body, block, value, self.location(id));
+        }
+        locals.in_unsafe = permission;
+        locals.in_cleanup = outer;
+        return ok;
+    }
+
+    /// 先执行离开范围中的延迟语句，再运行自动析构。兄弟分支仍需同一组登记项。
+    Bool exit_scope(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        Int depth, ast.AstId id
+    ) {
+        if (p.terminated(body, block$.get())) { return true; }
+        list.ArrayList<Binding> hidden! = list.ArrayList<Binding>();
+        _ end = locals.bindings.len();
+        Bool ok! = true;
+        Int i! = end;
+        while i > depth {
+            i -= 1;
+            guard locals.bindings.get(i).value is .cleanup(node, permission) else { continue; }
+            // 只隐藏新越过的声明，保持析构计划的绑定深度不变。
+            while end - hidden.len() > i + 1 {
+                _ slot = end - hidden.len() - 1;
+                hidden.add(locals.bindings.get(slot));
+                locals.bindings.set(slot, Binding(name = null, value = .runtime));
+            }
+            ok = self.deferred_body(p, body, block, locals, node, permission);
+            if (!ok) { break; }
+        }
+        for Int j in 0..hidden.len() { locals.bindings.set(end - j - 1, hidden.get(j)); }
+        if (!ok) { return false; }
+        locals.drops.emit(p, body, block, depth, self.location(id));
+        return true;
+    }
+
     Bool return_value(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.AstId? expr
@@ -10444,7 +10494,7 @@ public struct Frontend: Movable {
         ir.Value[1] values = [self.refresh(p, body, block$.get(), value$.some(), self.location(id))];
         _ result = body.type_of(values[0]);
         locals.result = result;
-        locals.drops.emit(p, body, block, locals.yield_depth, self.location(id));
+        if (!self.exit_scope(p, body, block, locals, locals.yield_depth, id)) { return false; }
         if (locals.explicit_block) {
             if (locals.yield_block == null) {
                 ir.Type[1] types = [result];
@@ -10470,7 +10520,7 @@ public struct Frontend: Movable {
         guard locals.loop is .some(targets) else {
             return self.reject(id, "loop_control_outside_loop", "break and continue require an enclosing loop");
         }
-        locals.drops.emit(p, body, block, locals.loop_depth, self.location(id));
+        if (!self.exit_scope(p, body, block, locals, locals.loop_depth, id)) { return false; }
         if (stmt.kind == .break_loop) {
             p.jump(body, block$.get(), targets.stop, self.location(id));
         } else {
@@ -10819,13 +10869,23 @@ public struct Frontend: Movable {
             _ outer = locals.in_unsafe;
             locals.in_unsafe = outer || source.effects.has_unsafe;
             _ parent = locals.enter(body);
-            _ ok = self.statement_block(p, body, block, locals, id, source, depth);
+            _ ok = self.statement_block(p, body, block, locals, id, source, depth)
+                && self.exit_scope(p, body, block, locals, depth, id);
             locals.in_unsafe = outer;
-            if (ok) { locals.drops.emit(p, body, block, depth, self.location(id)); }
             locals.leave(body, parent, depth);
             return ok;
         }
-        if stmt is .control_stmt(exit) { return self.control(p, body, block, locals, id, exit); }
+        if stmt is .defer_stmt(cleanup) {
+            _ action = Bound.cleanup(cleanup.value, locals.in_unsafe);
+            locals.bindings.add(Binding(name = null, value = action, scope = locals.scope));
+            return true;
+        }
+        if stmt is .control_stmt(exit) {
+            if (locals.in_cleanup) {
+                return self.reject(id, "invalid_defer_control_flow", "defer cannot transfer control");
+            }
+            return self.control(p, body, block, locals, id, exit);
+        }
         if stmt is .if_expr(branch) { return self.conditional(p, body, block, locals, id, branch); }
         if stmt is .switch_expr(choice) {
             guard self.switch_value(p, body, block, locals, id, choice, null) is .some(v) else { return false; }
