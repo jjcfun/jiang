@@ -1709,6 +1709,17 @@ if grep -Eq 'jiang.sema.(param|const_read|const_param)' "$work/records.core" "$w
   exit 1
 fi
 
+# 使用标准库源码验证连续推进、元素内部的借用和隐式协议调用。
+cp src/std/collection/iterator.jiang "$work/iterator.jiang"
+cp test/rebuild/fixtures/iteration_std.jiang "$work/iteration.jiang"
+"$JIANGC" --dump-core -o "$work/iteration.core" "$work/iteration.jiang"
+test "$(grep -c 'core.func.call(.*::@make_iterator,' "$work/iteration.core")" -eq 1
+test "$(grep -c 'core.func.call(.*::@next,' "$work/iteration.core")" -eq 5
+"$JIANGC" --linker "$LLVM_CLANG" -o "$work/iteration" "$work/iteration.jiang"
+code=0
+"$work/iteration" || code=$?
+test "$code" = 42
+
 src=test/rebuild/run/calls.jiang
 for stage in ast sema core llvm; do
   "$JIANGC" "--dump-$stage" -o "$work/$stage.txt" "$src"

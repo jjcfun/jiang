@@ -406,6 +406,11 @@ done
 - `if`、`guard`、`while` 和 `for i in start..end` 共享分支操作。`return`、`break`、
   `continue` 终止当前块，只有仍能继续的路径参加合流。区间端点为 `Int`，进入循环前各求值一次。
   循环头用块参数接收初值和回边索引。`while` 回到完整条件的入口，`continue` 的目标随嵌套层次恢复。
+- [协议遍历](../../test/rebuild/run/iteration_generic.jiang)从核心 Trait 选择实现，沿用普通方法调用和关联类型绑定。
+  `Sequence` 的入口调用一次 `make_iterator`，循环头每轮调用一次 `next`，沿成功边解包同一个可选结果。
+  [游标和临时源](../../test/rebuild/run/iteration_temporary.jiang)由整个循环持有，每次跳转先清理本轮的元素。
+  [连续存储](../../test/rebuild/run/iteration_continuous.jiang)在循环前取得基址和长度，复用索引循环。
+  标准库 [SliceIterator](../../src/std/collection/iterator.jiang) 的元素位置按实参展开，空载荷没有借用来源。
 - 有初值的不可变绑定直接引用 SSA 值。已初始化的可变形参和局部变量使用 `jiang.place.parameter`
   与 `jiang.place.local`，读写使用 `jiang.ownership.copy` 与 `jiang.place.store`。
   离开块后恢复外层绑定，对外层位置的写入仍然可见。
@@ -679,6 +684,8 @@ IR 框架提供会话内的方言登记与函数体构造。
 包含所有父项，[菱形继承](../../test/rebuild/run/trait_diamond.jiang)只保留一份共同需求。
 负约束排除指定的 Trait，允许单独实现它的父项。模块别名不创建新身份。
 类型必须显式声明实现，方法签名、接收者权限和返回借用契约在替换 `Self` 后比较。
+实现可以[减少返回来源](../../test/rebuild/run/iteration_narrow.jiang)，不能增加调用者必须保证的寿命关系。
+动态派发遵守需求声明的契约。
 [默认方法](../../test/rebuild/run/trait_defaults.jiang)可调用其他需求，类型自己的同签名实现优先。
 
 [泛型调用](../../test/rebuild/run/trait_dispatch.jiang)在高层 IR 引用形参约束提供的需求，

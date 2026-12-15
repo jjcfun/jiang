@@ -1889,24 +1889,25 @@ Int x = {
 trait Iterator {
     associated Element;
     @life(return: self)
-    Element? next();
+    Element? next(Self&! self);
 }
 
 trait Sequence {
     associated Element;
     associated Iter: Iterator<Element = Element>;
-    Iter make_iterator();
+    @life(return: self)
+    Iter make_iterator(self);
 }
 
 trait Collection: Sequence {
-    Int length();
-    Bool is_empty() { return length() == 0; }
+    Int length(self);
+    Bool is_empty(self) { return self.length() == 0; }
 }
 
 trait Contiguous {
     associated Element;
-    Element* ptr();
-    Int length();
+    Element* ptr(self);
+    Int length(self);
 }
 ```
 
@@ -1915,8 +1916,14 @@ trait Contiguous {
 `Contiguous` 是正交的 storage capability，不是所有 collection 的前提；它的 `Element` 表示底层连续
 元素类型。`Vector<T>` 同时满足 `Collection` 和 `Contiguous`：前者继承的
 `Sequence.Element == T&`，后者的 `Contiguous.Element == T`。`HashMap` / `HashSet` 是
-`Collection`，但不是 `Contiguous`。type check 负责选择具体 iteration plan，并把 pattern 的 expected
-type 设为 iterator element；JIL lowering 只消费这个 plan，不重新做 trait lookup。
+`Collection`，但不是 `Contiguous`。0.7 在语义分析中选择协议、绑定元素类型，随后使用普通调用和控制流下降。
+同时实现两者时优先按 `Sequence` 遍历。只有 `Contiguous` 时，`ptr` 与 `length` 各求值一次，
+当前只支持按值复制不携带借用的元素。
+
+`for` 只向序列请求一次游标。每次推进独占借用游标，源集合可以保持只读。
+实现可以将返回借用限定到游标保存的外部引用，此时元素可跨越下一次推进。
+若返回值可能指向游标自身的存储，借用检查仍要求游标存活。空结果不携带元素借用。
+`continue` 清理本轮的元素，`break`、`return` 和正常结束还会清理游标及临时序列。
 
 HashMap 的 hash seed 属于实例内部状态，不进入 public identity、equality 或 artifact contract。有系统
 entropy 时，每个实际获得 storage 的 map 生成一次 seed，rehash 保持该 seed；lookup 热路径只做纯 hash

@@ -1937,6 +1937,10 @@ for resource in resources {
 }
 ```
 
+0.7 的 `for` 对序列调用一次 `make_iterator(self)`，随后用可写游标反复调用
+`next(Self&! self)`。游标可以改变位置，源集合仍可只读。手动推进时应使用可写绑定，
+例如 `_ it! = sequence.make_iterator();`。实现核心协议的两个方法都要声明为 `public`。
+
 自定义 `Sequence` 的 `Element` 是 iterator 实际产生的类型：它可以是 owned value，也可以是绑定
 source 的 reference。`Collection` 继承 `Sequence`，用于有限、可重复遍历并可查询长度的集合。
 当 iterator 返回借用元素时，它的 lifetime 绑定 collection，不能从局部 collection 中逃逸。
@@ -2634,7 +2638,7 @@ trait 还可以在 trait 体内部使用 `associated` 声明关联类型：
 ```c
 trait Iterator {
   associated Element;
-  Element? next();
+  Element? next(Self&! self);
 }
 ```
 
@@ -2653,7 +2657,7 @@ trait HasItem {
 trait Sequence {
   associated Element;
   associated Iter: Iterator<Element = Element>;
-  Iter make_iterator();
+  Iter make_iterator(self);
 }
 
 @where(Iter.[Iterator].Element == Element)
@@ -2759,13 +2763,13 @@ struct Box: HasValue {
 ```c
 trait Iterator {
   associated Element;
-  Element? next();
+  Element? next(Self&! self);
 }
 
 struct Counter: Iterator {
   associated Element = UInt8;
 
-  UInt8? next() {
+  UInt8? next(Self&! self) {
     return 42;
   }
 }
@@ -2805,7 +2809,7 @@ struct Pair: Left, Right {
 ```c
 trait Iterator {
   associated Element;
-  Element? next();
+  Element? next(Self&! self);
 }
 
 struct Counter {}
@@ -2813,7 +2817,7 @@ struct Counter {}
 extend Counter: Iterator {
   associated Element = UInt8;
 
-  UInt8? next() {
+  UInt8? next(Self&! self) {
     return 42;
   }
 }

@@ -664,6 +664,9 @@ switch_pattern_list
              / match_pattern ("," match_pattern)*
 ```
 
+在 0.7 重建版中，`for_stmt` 的模式绑定当前元素，遍历表达式只求值一次。
+序列的游标由循环持有。接收者与元素类型的要求见[遍历协议](language-design.md#for-insequence-和-iterator)。
+
 说明：`stmt` 永远不贡献 `block` 的值；`block` 的值只来自最后一个不带分号的
 `tail_expr`。没有 `tail_expr` 的 `block` 值为 `Void`。普通表达式不能随意写成
 `expr;`，只有调用语句、赋值语句、控制语句和声明等明确 statement 形态可以带
