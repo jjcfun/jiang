@@ -12,6 +12,7 @@ alias string = import "../../../support/string.jiang";
 alias inference = import "./inference.jiang";
 alias generics = import "./generics.jiang";
 alias params = import "./parameters.jiang";
+alias map = import "../../../support/map.jiang";
 alias list = import "../../../support/list.jiang";
 
 /// 独立求值区域的词法身份。实例符号已区分接收者、类型、常量实参和所选实现。
@@ -115,6 +116,7 @@ public struct Plan: Movable {
     public parametric.Bindings arguments!;
     Int cursor! = 0;
     Request? pending! = null;
+    list.ArrayList<ir.Replacement> storage! = list.ArrayList<ir.Replacement>();
 
     init(self, Template& template, list.ArrayList<ir.Replacement> items) {
         self.arguments = parametric.Bindings(template.dependencies$.ref(), items);
@@ -136,6 +138,22 @@ public struct Plan: Movable {
         list.ArrayList<ir.Replacement> items! = list.ArrayList<ir.Replacement>(bindings.length);
         for item in bindings { items.add(item); }
         return Plan(template, items);
+    }
+
+    /// 后续求值区域继承前序常量确定的存储类型。调用和布局答案仍留在原区域内。
+    public Plan child(self, Template& template) {
+        Plan result! = Plan.region(template, self.arguments.inherited());
+        for item in self.storage.slice() { result.arguments.append(item); }
+        return result;
+    }
+
+    public Bool bind_storage(
+        Self&! self, ir.Context&! ctx, Storage& ready, ir.Substitution&! mapping
+    ) {
+        _ start = self.storage.len();
+        if (!ready.bind_ready(ctx, mapping, self.storage$.mut_ref())) { return false; }
+        for item in self.storage.slice()[start..] { self.arguments.append(item); }
+        return true;
     }
 
     /// 所有查询完成后才可移除仅用于解析调用或求值的绑定。签名始终保留在绑定末尾。
@@ -184,6 +202,37 @@ public struct Plan: Movable {
     }
 }
 
+/// 同一符号首次求值后即可使用。按操作次序选出类型依赖的最后一个求值点。
+public struct StorageSchedule: Movable {
+    map.WyHashMap<Int, Int> positions! = map.WyHashMap<Int, Int>();
+    list.ArrayList<Int> regions! = list.ArrayList<Int>();
+
+    public Void record(Self&! self, ir.Symbol symbol, Int region) {
+        if (self.positions.has(symbol.index)) { return; }
+        self.positions.set(symbol.index, self.regions.len());
+        self.regions.add(region);
+    }
+
+    public Bool empty(self) { return self.regions.empty(); }
+
+    public Int? producer(self, ir.Context& ctx, ir.Type t) {
+        guard self.last(ctx, ctx.arguments(t)) is .some(pos) else { return null; }
+        return self.regions.get(pos);
+    }
+
+    Int? last(self, ir.Context& ctx, ir.Parameter[]& args) {
+        Int? result! = null;
+        for arg in args {
+            Int? next! = null;
+            if arg is .symbol_ref(s) && self.positions.get(s.index) is .some(i) { next = i$.get(); }
+            if arg is .type_ref(t) { next = self.last(ctx, ctx.arguments(t)); }
+            if arg is .attribute(a) { next = self.last(ctx, ctx.arguments(a)); }
+            if next is .some(i) && (result == null || i > result$.some()) { result = i; }
+        }
+        return result;
+    }
+}
+
 /// 模板和求值区域共享存储依赖。类型去重，每个依赖长度的构造点单独校验。
 public struct Storage: Movable {
     list.ArrayList<ir.Type> types! = list.ArrayList<ir.Type>();
@@ -207,9 +256,48 @@ public struct Storage: Movable {
         for item in other.literals.slice() { self.literals.add(item); }
     }
 
+    public Bool empty(self) { return self.types.empty(); }
+
+    /// 在模板中分组一次。后续每个实例只处理当前求值点唤醒的类型及其构造点。
+    public Void partition(
+        Self&! self, ir.Context& ctx, StorageSchedule& schedule, map.WyHashMap<Int, Storage>&! later
+    ) {
+        if (schedule.empty()) { return; }
+        map.WyHashMap<Int, Int> owners! = map.WyHashMap<Int, Int>();
+        Int kept! = 0;
+        for Int i in 0..self.types.len() {
+            _ t = self.types.get(i);
+            if schedule.producer(ctx, t) is .some(region) {
+                owners.set(t.index, region);
+                Storage batch = Storage();
+                later.get_or_insert(region, batch).include(t);
+            } else {
+                self.types.set(kept, t);
+                kept += 1;
+            }
+        }
+        self.types.truncate(kept);
+        if (owners.empty()) { return; }
+        kept = 0;
+        for Int i in 0..self.literals.len() {
+            _ item = self.literals.get(i);
+            if owners.get(item[0].index) is .some(region) {
+                later.get_mut(region$.get())$.some().literal(item);
+            } else {
+                self.literals.set(kept, item);
+                kept += 1;
+            }
+        }
+        self.literals.truncate(kept);
+    }
+
+    Void literal(Self&! self, (ir.Type, Int, ir.Location) item) {
+        self.literals.add(item);
+    }
+
     Void record_pack(Self&! self, ir.Context& ctx, ir.Type t, Int count, ir.Location loc) {
         if params.DependentArray.decode(ctx, t) is .some(a) && a.count.bits(ctx) == null {
-            self.literals.add((t, count, loc));
+            self.literal((t, count, loc));
         }
     }
 
@@ -242,10 +330,16 @@ public struct Storage: Movable {
     public Bool bind(self, ir.Context&! ctx, list.ArrayList<ir.Replacement>&! items) {
         if (self.types.empty()) { return true; }
         ir.Substitution mapping! = ir.Substitution(items.slice());
+        return self.bind_ready(ctx, mapping$.mut_ref(), items);
+    }
+
+    public Bool bind_ready(
+        self, ir.Context&! ctx, ir.Substitution&! mapping, list.ArrayList<ir.Replacement>&! items
+    ) {
         _ d = ctx.dialect(0, "jiang.sema");
         for t in self.types.slice() {
             if params.DependentArray.decode(ctx, t) is .some(a) {
-                guard self.array(ctx, mapping$.mut_ref(), a) is .some(array) else { return false; }
+                guard self.array(ctx, mapping, a) is .some(array) else { return false; }
                 _ actual = array.type_of(ctx);
                 if (!mapping.bind(t, actual)) { return false; }
                 items.add(.type_ref(t, actual));
@@ -254,7 +348,7 @@ public struct Storage: Movable {
             _ owner = mem.Slice.owned(ctx, t);
             _ view = if owner is .some(slice) { slice } else { mem.Slice.decode(ctx, t)$.some() };
             guard params.ConstArg.from_data(ctx, d, view.element, view.sentinel$.some()) is .some(formal)
-                && self.resolve(ctx, mapping$.mut_ref(), formal) is .some(actual) else { return false; }
+                && self.resolve(ctx, mapping, formal) is .some(actual) else { return false; }
             _ bound = mem.Slice(element = actual.t, writable = view.writable, sentinel = actual.data(ctx));
             _ result = if owner == null { bound.type_of(ctx) } else { bound.owner(ctx) };
             if (!mapping.bind(t, result)) { return false; }
@@ -281,6 +375,13 @@ public struct Template: Movable {
     ir.OperationName? evaluation;
     public parametric.Dependencies dependencies!;
     public Storage storage!;
+    map.WyHashMap<Int, Storage> later! = map.WyHashMap<Int, Storage>();
+
+    public Void schedule(Self&! self, ir.Context& ctx, StorageSchedule& order) {
+        self.storage.partition(ctx, order, self.later$.mut_ref());
+    }
+
+    public Storage&? ready(self, Int region) { return self.later.get(region); }
 
     public init(self, ir.Context& ctx, ir.OperationName call, ir.Body body) {
         _ d = ctx.signature(call).dialect;

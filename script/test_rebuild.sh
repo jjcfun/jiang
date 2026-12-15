@@ -1716,6 +1716,14 @@ for value in 0 17 23 42; do
     test "$(grep -c "bits($value)> = core[.]mem[.]heap_alloc(" "$work/storage.core")" -eq 1
 done
 
+# 局部常量先后决定布局。两个实例共用模板推导，保留不同的拥有者哨兵。
+"$JIANGC" --dump-resolution -o "$work/local.ir" test/rebuild/run/specialization_local_layout.jiang
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/local.ir")" -eq 1
+"$JIANGC" --dump-core -o "$work/local.core" test/rebuild/run/specialization_local_layout.jiang
+for value in 16 24; do
+    test "$(grep -c "bits($value)> = core[.]mem[.]heap_alloc(" "$work/local.core")" -eq 1
+done
+
 # 常量读写和哨兵读取消去检查，两个动态下标各保留一条越界路径。
 "$JIANGC" --dump-sema -o "$work/bounds.sema" test/rebuild/run/specialization_bounds.jiang
 "$JIANGC" --dump-core -o "$work/bounds.core" test/rebuild/run/specialization_bounds.jiang

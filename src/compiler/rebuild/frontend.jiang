@@ -79,6 +79,8 @@ struct PendingSignature: Copyable {
 /// 构造结果需要检查函数体。只读方法的返回来源可以细化，递归边沿用声明。
 enum BodyContract { absent, pending, receiver, ready }
 
+enum PlanResult { ready, rebuild, failed }
+
 /// 检查可独立完成。仅在需要具体操作时构造函数体。
 enum BodyResult: Movable {
     failed,
@@ -4682,12 +4684,16 @@ public struct Frontend: Movable {
         if name is .some(binding) {
             // 直接转发形参时沿用原符号，依赖该值的数组哨兵和调用签名才能在模板内匹配。
             _ owner = self.active$.some().index;
-            _ c = if body.block_count() == 1 && body.last(body.block(0)) is .some(ret)
-                && p.ctx.prototype(body.name(ret)) == p.source.ret {
-                self.local_constant(p, body$.ref(), owner, binding, body.input(ret, 0))
-            } else { self.local_constant(p, parent, owner, binding, value) };
+            sema.ConstArg c;
+            if body.block_count() == 1 && body.last(body.block(0)) is .some(ret)
+                && p.ctx.prototype(body.name(ret)) == p.source.ret
+                && self.forwarded_constant(p, body$.ref(), body.input(ret, 0)) is .some(existing) {
+                c = existing;
+            } else {
+                c = self.local_constant(p, owner, binding, t);
+                parameter = c;
+            }
             outer.bindings.add(Binding(name = binding, value = .deferred(value, c)));
-            parameter = c;
         }
         _ request = generics.Evaluation(expression = id, local = parameter, in_unsafe = outer.in_unsafe);
         generics.Checked region! = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
@@ -4860,6 +4866,16 @@ public struct Frontend: Movable {
             _ region = self.checked.ref_at(site.region).template$.ref();
             checked.template.storage.merge(region.storage$.ref());
         }
+        if (!checked.template.storage.empty()) {
+            specialization.StorageSchedule order! = specialization.StorageSchedule();
+            for Int i in 0..checked.template.count() {
+                guard checked.template.evaluation_at(p.ctx$.ref(), i) is .some(site)
+                    && self.checked.ref_at(site.region).evaluation is .some(request)
+                    && request.local is .some(c) && c.symbol(p.ctx$.ref()) is .some(symbol) else { continue; }
+                order.record(symbol, site.region);
+            }
+            checked.template.schedule(p.ctx$.ref(), order$.ref());
+        }
         if (checked.records.empty()) { return true; }
         _ body = checked.template.source$.ref();
         _ entry = body.block(0);
@@ -4981,17 +4997,40 @@ public struct Frontend: Movable {
         return true;
     }
 
-    Bool resolve_plan(
+    Bool accept_storage(Self&! self, convert.Pipeline& p, ir.Replacement[]& answers) {
+        for item in answers {
+            guard item is .type_ref(_, t) else { continue; }
+            if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(a) && !self.valid_storage(p, a) { return false; }
+            ownership.loans.inherit_relations(p.ctx$.ref(), t, self.contracts.relations$.mut_ref());
+        }
+        return true;
+    }
+
+    Bool check_literals(Self&! self, ir.Location? issue) {
+        guard issue is .some(loc) else { return true; }
+        return self.reject_at(loc, "array_literal_length_mismatch",
+            "array literal length does not match the array type");
+    }
+
+    PlanResult resolve_plan(
         Self&! self, convert.Pipeline&! p, Int index, specialization.Plan&! plan,
         ir.Substitution&! mapping, ir.Symbol? instance = null
     ) {
         while plan.next(p.ctx$.mut_ref(), self.checked.ref_at(index).template$.ref(), mapping) is .some(site) {
-            if site is .evaluate(request) {
-                guard instance is .some(symbol) && self.resolve_evaluation(p, symbol, request, mapping, plan)
-                    else { return false; }
-            } else if (!self.resolve_site(p, site, mapping, plan)) { return false; }
+            guard site is .evaluate(request) else {
+                if (!self.resolve_site(p, site, mapping, plan)) { return .failed; }
+                continue;
+            }
+            guard instance is .some(symbol) && self.resolve_evaluation(p, symbol, request, mapping, plan)
+                else { return .failed; }
+            guard self.checked.ref_at(index).template.ready(request.region) is .some(ready) else { continue; }
+            _ start = plan.arguments.replacements().length;
+            if (!plan.bind_storage(p.ctx$.mut_ref(), ready, mapping)) { return .rebuild; }
+            _ issue = ready.mismatch(p.ctx$.mut_ref(), mapping);
+            if (!self.accept_storage(p, plan.arguments.replacements()[start..])) { return .rebuild; }
+            if (!self.check_literals(issue)) { return .failed; }
         }
-        return true;
+        return .ready;
     }
 
     /// 包含隐式类型实参的调用也必须从其声明绑定出发，不能从值参数或结果反猜调用目标。
@@ -5110,11 +5149,11 @@ public struct Frontend: Movable {
     }
 
     scalar.Constant? evaluate_bound(
-        Self&! self, convert.Pipeline&! p, Int index, ir.Type t, ast.AstId id, ir.Replacement[]& bindings,
+        Self&! self, convert.Pipeline&! p, Int index, ir.Type t, ast.AstId id, specialization.Plan& outer,
         ir.Substitution&! mapping
     ) {
-        specialization.Plan plan! = specialization.Plan.region(self.checked.ref_at(index).template$.ref(), bindings);
-        if (!self.resolve_plan(p, index, plan$.mut_ref(), mapping)) { return null; }
+        specialization.Plan plan! = outer.child(self.checked.ref_at(index).template$.ref());
+        if (self.resolve_plan(p, index, plan$.mut_ref(), mapping) != .ready) { return null; }
         guard p.instantiate(self.checked.ref_at(index).template$.ref(), plan$.ref()) is .some(specialized) else {
             self.reject(id, "invalid_comptime_region", "cannot specialize compile-time region");
             return null;
@@ -5144,7 +5183,7 @@ public struct Frontend: Movable {
                 return self.reject_at(loc, "comptime_recursion_limit", "constant dependency depth exceeded");
             }
             self.evaluation_depth += 1;
-            _ result = self.evaluate_bound(p, index, t, id, plan.arguments.inherited(), mapping);
+            _ result = self.evaluate_bound(p, index, t, id, plan, mapping);
             self.evaluation_depth -= 1;
             guard result is .some(c) else { return false; }
             self.evaluated.set(key, c);
@@ -5202,30 +5241,22 @@ public struct Frontend: Movable {
             items.add(.type_ref(step.formal, t));
         }
         _ start = items.len();
-        if (!self.checked.ref_at(checked).template.storage.bind(p.ctx$.mut_ref(), items$.mut_ref())) {
-            return self.check_concrete(p, f, output);
-        }
-        for Int i in start..items.len() {
-            if items.get(i) is .type_ref(_, t) {
-                if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(a) && !self.valid_storage(p, a) {
-                    return self.check_concrete(p, f, output);
-                }
-                ownership.loans.inherit_relations(p.ctx$.ref(), t, self.contracts.relations$.mut_ref());
-            }
-        }
+        if (!self.checked.ref_at(checked).template.storage.bind(p.ctx$.mut_ref(), items$.mut_ref())
+            || !self.accept_storage(p, items.slice()[start..])) { return self.check_concrete(p, f, output); }
         specialization.Plan plan! = specialization.Plan.bound(
             self.checked.ref_at(checked).template$.ref(), items, f.signature);
         ir.Substitution mapping! = ir.Substitution(plan.arguments.inherited());
-        if self.checked.ref_at(checked).template.storage.mismatch(p.ctx$.mut_ref(), mapping$.mut_ref()) is .some(loc) {
-            self.reject_at(loc, "array_literal_length_mismatch", "array literal length does not match the array type");
-            return .failed;
-        }
+        _ initial = self.checked.ref_at(checked).template.storage$.ref();
+        _ issue = initial.mismatch(p.ctx$.mut_ref(), mapping$.mut_ref());
+        if (!self.check_literals(issue)) { return .failed; }
         // 具体类型会改变回调携带的借用位置，替换类型无法重写契约中的位置编号。
         if (p.substitute(prototype.call, mapping$.mut_ref()) != f.call) {
             return self.check_concrete(p, f, output);
         }
         _ instance = func.symbol(p.ctx$.ref(), f.signature)$.some();
-        if (!self.resolve_plan(p, checked, plan$.mut_ref(), mapping$.mut_ref(), instance)) { return .failed; }
+        _ status = self.resolve_plan(p, checked, plan$.mut_ref(), mapping$.mut_ref(), instance);
+        if (status == .failed) { return .failed; }
+        if (status == .rebuild) { return self.check_concrete(p, f, output); }
         // 已检查的控制流和初始化状态在同构替换下保持不变。无借用时，验证被调实例即可完成查询。
         if (f.contract == .absent && action == .preserve) {
             if (output == .check) { return .checked; }
@@ -12013,22 +12044,24 @@ public struct Frontend: Movable {
             if (self.lookup(locals, local.name, start) != null) {
                 return self.reject(local.name, "duplicate_def", "duplicate binding");
             }
-            _ c = self.local_constant(p, body, active.index, local.name, init_value);
+            _ c = if self.forwarded_constant(p, body, init_value) is .some(existing) { existing }
+                else { self.local_constant(p, active.index, local.name, body.type_of(init_value)) };
             locals.bindings.add(Binding(name = local.name, value = .deferred(init_value, c)));
             return true;
         }
         return self.bind(p, body, block$.get(), locals, local.name, init_value, local.mutable_binding, false, start);
     }
 
-    /// 模板检查仍以 SSA 值检查表达式。类型引用局部常量时按声明区分符号，实例化后重新求值。
-    sema.ConstArg local_constant(
-        Self&! self, convert.Pipeline&! p, ir.Body& body, Int template, ast.AstId name, ir.Value value
-    ) {
+    sema.ConstArg? forwarded_constant(self, convert.Pipeline& p, ir.Body& body, ir.Value value) {
+        guard body.definition(value) is .result(op, _) && sema.constant_read(p.ctx$.ref(), body.name(op))
+            else { return null; }
+        _ source = p.ctx.arguments(body.attrs(op)[0])[0];
+        return sema.ConstArg.decode(p.ctx$.ref(), source);
+    }
+
+    /// 局部常量按声明区分符号，类型引用和求值区域使用同一身份。
+    sema.ConstArg local_constant(Self&! self, convert.Pipeline&! p, Int template, ast.AstId name, ir.Type t) {
         _ d = sema.dialect(p.ctx$.mut_ref());
-        if body.definition(value) is .result(op, _) && sema.constant_read(p.ctx$.ref(), body.name(op)) {
-            _ source = p.ctx.arguments(body.attrs(op)[0])[0];
-            return sema.ConstArg.decode(p.ctx$.ref(), d, source)$.some();
-        }
         _ owner = self.templates.get(template).symbol;
         std.StringBuilder label! = std.StringBuilder();
         label.append("const.");
@@ -12036,7 +12069,7 @@ public struct Frontend: Movable {
         _ symbol = if p.ctx.lookup(owner, label.slice()) is .some(previous) { previous } else {
             self.symbols.declare(p.ctx$.mut_ref(), self.current, label.slice(), .missing, false, owner)$.some()
         };
-        return sema.ConstArg.parameter(p.ctx$.mut_ref(), d, symbol, body.type_of(value));
+        return sema.ConstArg.parameter(p.ctx$.mut_ref(), d, symbol, t);
     }
 
     /// 默认字段在用户语句之前依次写入目的位置，与普通赋值共用字段状态。
