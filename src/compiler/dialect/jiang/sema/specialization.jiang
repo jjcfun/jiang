@@ -185,53 +185,128 @@ public enum Request: Copyable {
     unbound(ir.Location location),
 }
 
-/// 仅记录取址表达式和由实参推导的调用。显式声明的 T& 与表达式结果可能同型，不能一并改写。
+/// 同一个符号借用类型共享替换。显式标注、嵌套类型和非推导用途都要求保留原约束。
+public struct BorrowGroup: Copyable {
+    public ir.Type loan;
+    Bool replaceable! = true;
+    Int? first! = null;
+}
+
+struct BorrowUser: Copyable {
+    ir.Operation call;
+    Int? next;
+}
+
+/// 降低源码时暂存推导和显式标注的区别。完成定义检查后只保留各组的使用条件。
 public struct BorrowUses: Movable {
-    public list.ArrayList<ir.Type> annotations! = list.ArrayList<ir.Type>();
     public list.ArrayList<ir.Value> values! = list.ArrayList<ir.Value>();
-    public list.ArrayList<ir.Operation> inferred! = list.ArrayList<ir.Operation>();
+    public list.ArrayList<ir.Type> annotations! = list.ArrayList<ir.Type>();
+    map.WyHashMap<Int, ir.Operation> inferred! = map.WyHashMap<Int, ir.Operation>();
 
+    public Void infer(Self&! self, ir.Operation op) { self.inferred.set(op.index, op); }
     public Bool contains(self, ir.Value value) {
-        for item in self.values.slice() { if (item == value) { return true; } }
-        return false;
-    }
-
-    Bool inferred_call(self, ir.Operation op) {
-        for item in self.inferred.slice() { if (item == op) { return true; } }
+        for v in self.values.slice() { if (v == value) { return true; } }
         return false;
     }
 }
 
-/// 只有同型的每个值都来自取址表达式且只参与推导时，才允许按类型替换。
-public struct BorrowPlan: Movable {
-    public list.ArrayList<(ir.Attribute, ir.OperationName)> calls! = list.ArrayList<(ir.Attribute, ir.OperationName)>();
+public struct BorrowGroups: Movable {
+    map.WyHashMap<Int, ir.Value> values! = map.WyHashMap<Int, ir.Value>();
+    list.ArrayList<BorrowUser> users! = list.ArrayList<BorrowUser>();
+    public list.ArrayList<BorrowGroup> groups! = list.ArrayList<BorrowGroup>();
 
-    public Bool collect(Self&! self, ir.Context& ctx, Template& template, ir.Type loan) {
-        _ body = template.source$.ref();
-        _ uses = template.borrows$.ref();
-        for t in uses.annotations.slice() { if (t == loan) { return false; } }
-        for t in template.dependencies.referencing_types() {
-            for arg in ctx.arguments(t) { if (arg == ir.Parameter.type_ref(loan)) { return false; } }
+    public Bool empty(self) { return self.groups.empty(); }
+    public Bool contains(self, ir.Value value) {
+        guard self.values.get(value.index) is .some(item) else { return false; }
+        return item$.get() == value;
+    }
+
+    /// 只在定义检查时遍历 SSA 使用链。绑定各个实例时只访问目标发生变化的组。
+    Void analyze(
+        Self&! self, ir.Context& ctx, ir.Body& body, ir.OperationName call,
+        parametric.Dependencies& deps, BorrowUses& uses
+    ) {
+        if (uses.values.empty()) { return; }
+        map.WyHashMap<Int, Int> indices! = map.WyHashMap<Int, Int>();
+        for v in uses.values.slice() {
+            self.values.set(v.index, v);
+            _ loan = body.type_of(v);
+            if (!indices.has(loan.index)) {
+                indices.set(loan.index, self.groups.len());
+                self.groups.add(BorrowGroup(loan = loan));
+            }
+        }
+        for t in uses.annotations.slice() {
+            if indices.get(t.index) is .some(n) { self.groups.mut_ref_at(n$.get()).replaceable = false; }
+        }
+        for t in deps.referencing_types() {
+            for arg in ctx.arguments(t) {
+                if arg is .type_ref(child) && indices.get(child.index) is .some(n) {
+                    self.groups.mut_ref_at(n$.get()).replaceable = false;
+                }
+            }
         }
         for Int i in 0..body.value_count() {
             _ v = body.value(i);
-            if (body.type_of(v) != loan) { continue; }
-            if (!uses.contains(v)) { return false; }
+            guard indices.get(body.type_of(v).index) is .some(n) else { continue; }
+            _ index = n$.get();
+            if (!self.contains(v)) { self.groups.mut_ref_at(index).replaceable = false; continue; }
             Int? cursor! = body.first_use(v);
             while cursor is .some(edge) {
                 _ use = body.use_at(edge);
                 _ op = use.user;
-                if (!uses.inferred_call(op) || ctx.prototype(body.name(op)) != template.call) { return false; }
-                self.calls.add((body.attrs(op)[0], body.name(op)));
+                if (!uses.inferred.has(op.index) || ctx.prototype(body.name(op)) != call) {
+                    self.groups.mut_ref_at(index).replaceable = false;
+                    break;
+                }
+                _ first = self.groups.get(index).first;
+                _ position = self.users.len();
+                self.users.add(BorrowUser(call = op, next = first));
+                self.groups.mut_ref_at(index).first = position;
                 cursor = use.next;
             }
+        }
+    }
+}
+
+struct BorrowCall: Copyable {
+    ir.OperationName name;
+    Bool resolved! = false;
+}
+
+/// 同一实例内，同一被调签名有相同的绑定后操作数。只复用推导结果，每次调用仍独立执行。
+public struct BorrowPlan: Movable {
+    map.WyHashMap<Int, BorrowCall> calls! = map.WyHashMap<Int, BorrowCall>();
+
+    public Bool include(Self&! self, Template& template, BorrowGroup group) {
+        if (!group.replaceable) { return false; }
+        _ body = template.source$.ref();
+        Int? cursor! = group.first;
+        while cursor is .some(position) {
+            _ user = template.borrows.users.get(position);
+            cursor = user.next;
+            _ op = user.call;
+            _ key = body.attrs(op)[0].index;
+            _ name = body.name(op);
+            if self.calls.get(key) is .some(previous) {
+                if (previous.name != name) { return false; }
+            } else { self.calls.set(key, BorrowCall(name = name)); }
         }
         return true;
     }
 
     public ir.OperationName? inferred(self, ir.Attribute signature) {
-        for entry in self.calls.slice() { if (entry[0] == signature) { return entry[1]; } }
-        return null;
+        guard self.calls.get(signature.index) is .some(entry) else { return null; }
+        return entry.name;
+    }
+
+    Bool resolved(self, ir.Attribute signature) {
+        guard self.calls.get(signature.index) is .some(entry) else { return false; }
+        return entry.resolved;
+    }
+
+    Void finish(Self&! self, ir.Attribute signature) {
+        if self.calls.get_mut(signature.index) is .some(entry) { entry.resolved = true; }
     }
 }
 
@@ -293,6 +368,10 @@ public struct Plan: Movable {
         if (self.pending != null) { return self.pending; }
         while (self.cursor < template.count()) {
             _ site = template.request(ctx, mapping, self.cursor);
+            if site is .call(signature, _) && self.borrows.resolved(signature) {
+                self.cursor += 1;
+                continue;
+            }
             if site is .constant(value) {
                 self.arguments.append(value);
                 self.cursor += 1;
@@ -308,6 +387,7 @@ public struct Plan: Movable {
         guard self.pending is .some(site) else { return false; }
         if site is .call(signature, _) {
             if (signature != query) { return false; }
+            self.borrows.finish(signature);
         } else if site is .address(signature, _) {
             if (signature != query) { return false; }
         } else if site is .table(key, _, _, _, _) {
@@ -540,7 +620,7 @@ public struct Template: Movable {
     ir.OperationName? address;
     public parametric.Dependencies dependencies!;
     public Storage storage!;
-    public BorrowUses borrows! = BorrowUses();
+    public BorrowGroups borrows! = BorrowGroups();
     public list.ArrayList<captures.Requirement> capture_uses! = list.ArrayList<captures.Requirement>();
     public list.ArrayList<ir.Type> capture_types! = list.ArrayList<ir.Type>();
     public list.ArrayList<ir.Type> closures! = list.ArrayList<ir.Type>();
@@ -684,7 +764,8 @@ public struct Template: Movable {
             && (string.equal(ctx.type_name(t), "capture") || allow_mutable && string.equal(ctx.type_name(t), "capture_mut"));
     }
 
-    public Void collect_storage(Self&! self, ir.Context& ctx, inference.TypeMatcher& matcher) {
+    public Void collect_storage(Self&! self, ir.Context& ctx, inference.TypeMatcher& matcher, BorrowUses& uses) {
+        self.borrows.analyze(ctx, self.source$.ref(), self.call, self.dependencies$.ref(), uses);
         self.storage.collect(ctx, self.dependencies$.ref());
         for t in self.dependencies.referencing_types() {
             if (self.capture_field(ctx, t, true)) {

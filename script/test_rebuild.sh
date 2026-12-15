@@ -1767,6 +1767,15 @@ if grep -Fq 'jiang.ownership.drop(' "$work/array-element.sema"; then exit 1; fi
 src=test/rebuild/run/specialization_reborrow.jiang
 "$JIANGC" --dump-resolution -o "$work/reborrow.ir" "$src"
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/reborrow.ir")" -eq 3
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@width,' "$work/reborrow.ir")" -eq 4
+
+# 三个模板调用点，两个需要重借用的实例各有两种签名。每个实例仍保留三个调用。
+src=test/rebuild/run/specialization_reborrow_calls.jiang
+"$JIANGC" --dump-resolution -o "$work/reborrow-calls.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/reborrow-calls.ir")" -eq 1
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@widths' "$work/reborrow-calls.ir")" -eq 7
+"$JIANGC" --dump-core -o "$work/reborrow-calls.core" "$src"
+test "$(grep -c 'core[.]func[.]call(.*@widths' "$work/reborrow-calls.core")" -eq 9
 
 # 引用写入、切片写入及数组投影只在模板中各推导一次，析构顺序由同一用例在编译期和运行期验证。
 src=test/rebuild/run/specialization_borrowed_array.jiang

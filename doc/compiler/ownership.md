@@ -24,8 +24,10 @@
 | `T` 需要析构 | 记录清理时机和被移动的路径 | 选择具体析构，检查所有退出路径 |
 
 [取址表达式](../../test/rebuild/run/specialization_reborrow.jiang)在实参绑定后可能变成重借用或堆对象投影。
-已有引用执行 `x$.ref()` 不再增加引用层。若该值只用于推导调用，`jiang.ownership` 绑定目标，
-`jiang.sema` 用绑定后的操作数重新推导这些调用。显式类型标注和[显式实参](../../test/rebuild/fail/specialization_reborrow_explicit.jiang)
+已有引用执行 `x$.ref()` 不再增加引用层。定义检查按符号借用类型归组，沿 SSA 使用链检查同型值的用途。
+若它们都只用于推导调用，`jiang.ownership` 绑定目标，`jiang.sema` 按实例和调用签名重新推导。
+[重复调用](../../test/rebuild/run/specialization_reborrow_calls.jiang)共享类型推导结果，各调用仍按原顺序执行。
+显式类型标注和[显式实参](../../test/rebuild/fail/specialization_reborrow_explicit.jiang)
 保留声明的约束。这里遵循[类型语法](../grammar.md)对句柄叠加的限制。文档只明确了
 [重借用的幂等性](../closure-design.md)，没有规定对泛型类型构造 `T&` 自动折叠引用。
 
