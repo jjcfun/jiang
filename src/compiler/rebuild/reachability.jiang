@@ -7,9 +7,22 @@ alias func = import "../dialect/core/func";
 alias list = import "../support/list.jiang";
 alias map = import "../support/map.jiang";
 alias convert = import "./convert.jiang";
+alias sema = import "../dialect/jiang/sema";
+
+/// 定义顺序独立于函数体存储顺序。特化计划只在可达时转为独占的运行期函数体。
+enum Source: Copyable {
+    owned(Int index),
+    evaluated(Int index),
+    anonymous(Int index),
+    planned(Int index, Int checked, ir.Symbol symbol),
+}
 
 public struct Program: Movable {
-    public list.ArrayList<ir.Body> bodies! = list.ArrayList<ir.Body>();
+    list.ArrayList<Source> sources! = list.ArrayList<Source>();
+    list.ArrayList<sema.specialization.Plan> plans! = list.ArrayList<sema.specialization.Plan>();
+    list.ArrayList<ir.Body> evaluated! = list.ArrayList<ir.Body>();
+    list.ArrayList<ir.Body> anonymous! = list.ArrayList<ir.Body>();
+    list.ArrayList<ir.Body> bodies! = list.ArrayList<ir.Body>();
     public list.ArrayList<Bool> live! = list.ArrayList<Bool>();
     public Bool uses_heap! = false;
     map.WyHashMap<Int, Int> definitions! = map.WyHashMap<Int, Int>();
@@ -22,23 +35,88 @@ public struct Program: Movable {
         pending.add(index);
     }
 
-    /// 只读取定义头。编译期调用可能已有公共方言副本，其余定义仍保留源方言。
-    public Void start(Self&! self, convert.Pipeline& p, ir.Symbol entry) {
-        for Int i in 0..self.bodies.len() {
-            _ body = self.bodies.ref_at(i);
-            self.live.add(false);
-            // 保留静态存储与外部声明。多个声明可以共享同一个链接名。
-            if (body.name(body.root()) == p.globals.global) {
-                Self.mark(self.live$.mut_ref(), self.pending$.mut_ref(), i);
-                continue;
-            }
-            _ signature = body.attrs(body.root())[0];
-            _ symbol = func.symbol(p.ctx$.ref(), signature)$.some();
-            self.definitions.set(symbol.index, i);
-            if (symbol == entry || func.linkage(p.ctx$.ref(), signature) != null) {
-                Self.mark(self.live$.mut_ref(), self.pending$.mut_ref(), i);
-            }
+    Void register(Self&! self, ir.Context& ctx, ir.Attribute? signature, Source source) {
+        _ index = self.sources.len();
+        self.sources.add(source);
+        self.live.add(false);
+        if signature is .some(attr) {
+            self.definitions.set(func.symbol(ctx, attr)$.some().index, index);
+            if (func.linkage(ctx, attr) == null) { return; }
         }
+        // 静态存储和外部符号是独立的运行期根。
+        Self.mark(self.live$.mut_ref(), self.pending$.mut_ref(), index);
+    }
+
+    public Void add(Self&! self, convert.Pipeline& p, ir.Body body) {
+        _ root = body.root();
+        ir.Attribute? signature = if body.name(root) == p.globals.global { null } else { body.attrs(root)[0] };
+        _ index = self.bodies.len();
+        self.register(p.ctx$.ref(), signature, .owned(index));
+        self.bodies.add(body);
+    }
+
+    public Void evaluated_body(Self&! self, ir.Context& ctx, ir.Attribute signature, Int index) {
+        self.register(ctx, signature, .evaluated(index));
+    }
+
+    public Void anonymous_body(Self&! self, ir.Context& ctx, ir.Attribute signature, Int index) {
+        self.register(ctx, signature, .anonymous(index));
+    }
+
+    public Void schedule(
+        Self&! self, ir.Context& ctx, ir.Attribute signature, Int checked, sema.specialization.Plan plan
+    ) {
+        _ index = self.plans.len();
+        self.register(ctx, signature, .planned(index, checked, func.symbol(ctx, signature)$.some()));
+        self.plans.add(plan);
+    }
+
+    /// 语义查询和编译期执行已结束，此后可在原存储上做目标转换。
+    public Void start(
+        Self&! self, ir.Symbol entry, list.ArrayList<ir.Body> evaluated, list.ArrayList<ir.Body> anonymous
+    ) {
+        self.evaluated = evaluated;
+        self.anonymous = anonymous;
+        if self.definitions.get(entry.index) is .some(index) {
+            Self.mark(self.live$.mut_ref(), self.pending$.mut_ref(), index$.get());
+        }
+    }
+
+    public (Int checked, ir.Symbol symbol)? request(self, Int index) {
+        if self.sources.get(index) is .planned(_, checked, symbol) { return (checked, symbol); }
+        return null;
+    }
+
+    public Bool instantiate(
+        Self&! self, convert.Pipeline&! p, Int index, sema.specialization.Template& template, ir.Body&! body
+    ) {
+        guard self.sources.get(index) is .planned(plan, _, _) else { return false; }
+        return p.instantiate(template, self.plans.ref_at(plan), body);
+    }
+
+    /// 登记计划后，后续常量求值可能已生成同一实例。
+    public Void use_evaluated(Self&! self, Int index, Int cached) {
+        assert(self.sources.get(index) is .planned(_, _, _));
+        self.sources.set(index, .evaluated(cached));
+    }
+
+    public Void publish(Self&! self, Int index, ir.Body body) {
+        assert(self.sources.get(index) is .planned(_, _, _));
+        self.sources.set(index, .owned(self.bodies.len()));
+        self.bodies.add(body);
+    }
+
+    Int? owned(self, Int index) {
+        if self.sources.get(index) is .owned(i) { return i; }
+        return null;
+    }
+
+    public ir.Body&! body(Self&! self, Int index) {
+        _ source = self.sources.get(index);
+        if source is .evaluated(i) { return self.evaluated.mut_ref_at(i); }
+        if source is .anonymous(i) { return self.anonymous.mut_ref_at(i); }
+        _ i = self.owned(index)$.some();
+        return self.bodies.mut_ref_at(i);
     }
 
     public Int? next(Self&! self) {
@@ -50,7 +128,14 @@ public struct Program: Movable {
 
     /// 在转换后发现依赖，构造、析构和普通调用共用同一条规则。
     public ir.Location? scan(Self&! self, convert.Pipeline& p, Int index) {
-        _ body = self.bodies.ref_at(index);
+        _ source = self.sources.get(index);
+        if source is .evaluated(i) { return self.dependencies(p, self.evaluated.ref_at(i)); }
+        if source is .anonymous(i) { return self.dependencies(p, self.anonymous.ref_at(i)); }
+        _ i = self.owned(index)$.some();
+        return self.dependencies(p, self.bodies.ref_at(i));
+    }
+
+    ir.Location? dependencies(Self&! self, convert.Pipeline& p, ir.Body& body) {
         for Int i in 1..body.operation_count() {
             _ op = body.operation(i);
             _ kind = p.ctx.prototype(body.name(op));

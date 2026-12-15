@@ -79,6 +79,14 @@ struct PendingSignature: Copyable {
 /// 构造结果需要检查函数体。只读方法的返回来源可以细化，递归边沿用声明。
 enum BodyContract { absent, pending, receiver, ready }
 
+/// 检查可独立完成。仅在需要具体操作时构造函数体。
+enum BodyResult: Movable {
+    failed,
+    checked,
+    planned(Int template, specialization.Plan plan),
+    ready(ir.Body body),
+}
+
 struct Declaration: Copyable {
     Int? local_types = null;
     /// 保留原始需求，实例化时用具体实现重新绑定 Self 和关联类型。
@@ -2811,8 +2819,7 @@ public struct Frontend: Movable {
             _ f = self.functions.get(self.requirements.get(i).index);
             if (f.block == null) { continue; }
             self.current = f.owner;
-            ir.Body body! = self.function_body(p, f);
-            if (!self.check_body(p, f, body$.mut_ref(), .check)) { return false; }
+            if self.check_body(p, f, .check) is .failed { return false; }
         }
         return true;
     }
@@ -4962,8 +4969,8 @@ public struct Frontend: Movable {
         return plan.resolve(site.query, result);
     }
 
-    Bool specialize_body(
-        Self&! self, convert.Pipeline&! p, Declaration f, ir.Body&! body, Output output,
+    BodyResult specialize_body(
+        Self&! self, convert.Pipeline&! p, Declaration f, Output output,
         generics.Template source, sema.Instance binding
     ) {
         _ checked = source.checked$.some();
@@ -4973,20 +4980,23 @@ public struct Frontend: Movable {
         ir.Substitution mapping! = ir.Substitution(plan.bindings());
         // 具体类型会改变回调携带的借用位置，替换类型无法重写契约中的位置编号。
         if (p.substitute(prototype.call, mapping$.mut_ref()) != f.call) {
-            FunctionScope locals! = FunctionScope(p.ctx.output(p.ctx.signature(f.call), 0));
-            return self.build_checked(p, f, body, output, locals$.mut_ref());
+            return self.check_concrete(p, f, output);
         }
         _ instance = func.symbol(p.ctx$.ref(), f.signature)$.some();
-        if (!self.resolve_plan(p, checked, plan$.mut_ref(), mapping$.mut_ref(), instance)) { return false; }
+        if (!self.resolve_plan(p, checked, plan$.mut_ref(), mapping$.mut_ref(), instance)) { return .failed; }
         // 已检查的控制流和初始化状态在同构替换下保持不变。无借用时，验证被调实例即可完成查询。
-        if (output == .check && f.contract == .absent && !self.checked.ref_at(checked).uses_loans) {
-            return true;
+        if (f.contract == .absent && !self.checked.ref_at(checked).uses_loans) {
+            if (output == .check) { return .checked; }
+            if (output == .assembly) { return .planned(checked, plan); }
         }
-        if (!p.instantiate(self.checked.ref_at(checked).template$.ref(), plan$.ref(), body)) {
-            return self.reject(f.name, "invalid_function", "cannot specialize generic body");
+        ir.Body body! = self.function_body(p, f);
+        if (!p.instantiate(self.checked.ref_at(checked).template$.ref(), plan$.ref(), body$.mut_ref())) {
+            self.reject(f.name, "invalid_function", "cannot specialize generic body");
+            return .failed;
         }
         ownership.loans.Scope[0] empty = [];
-        return self.validate(p, body, output, empty[..], f, checked);
+        if (!self.validate(p, body$.mut_ref(), output, empty[..], f, checked)) { return .failed; }
+        return .ready(body);
     }
 
     generics.Scope? body_scope(self, Declaration f) {
@@ -5001,28 +5011,38 @@ public struct Frontend: Movable {
         return f.subject;
     }
 
-    Bool check_body(Self&! self, convert.Pipeline&! p, Declaration f, ir.Body&! body, Output output) {
-        if (f.source_body != null) { return self.lower_checked(p, body, output, null); }
+    BodyResult check_body(Self&! self, convert.Pipeline&! p, Declaration f, Output output) {
+        if (f.source_body != null) {
+            ir.Body body! = self.function_body(p, f);
+            if (!self.lower_checked(p, body$.mut_ref(), output, null)) { return .failed; }
+            return .ready(body);
+        }
         _ outer = self.active;
         _ outer_types = self.local_types;
         self.local_types = f.local_types;
         self.active = self.body_scope(f);
-        _ ok = self.check_scoped_body(p, f, body, output);
+        _ result = self.check_scoped_body(p, f, output);
         self.local_types = outer_types;
         self.active = outer;
-        return ok;
+        return result;
     }
 
-    Bool check_scoped_body(Self&! self, convert.Pipeline&! p, Declaration f, ir.Body&! body, Output output) {
+    BodyResult check_scoped_body(Self&! self, convert.Pipeline&! p, Declaration f, Output output) {
         if f.scope is .some(scope) && scope.depth != 0 && scope.binding is .some(binding) {
-            if (!self.check_template(p, scope.index)) { return false; }
+            if (!self.check_template(p, scope.index)) { return .failed; }
             _ source = self.templates.get(scope.index);
             if (self.reusable(p, source, binding)) {
-                return self.specialize_body(p, f, body, output, source, binding);
+                return self.specialize_body(p, f, output, source, binding);
             }
         }
+        return self.check_concrete(p, f, output);
+    }
+
+    BodyResult check_concrete(Self&! self, convert.Pipeline&! p, Declaration f, Output output) {
+        ir.Body body! = self.function_body(p, f);
         FunctionScope locals! = FunctionScope(p.ctx.output(p.ctx.signature(f.call), 0));
-        return self.build_checked(p, f, body, output, locals$.mut_ref());
+        if (!self.build_checked(p, f, body$.mut_ref(), output, locals$.mut_ref())) { return .failed; }
+        return .ready(body);
     }
 
     Bool build_checked(
@@ -5062,15 +5082,22 @@ public struct Frontend: Movable {
         self.current = f.owner;
         f.preparing = true;
         self.functions.set(index, f);
-        ir.Body body! = self.function_body(p, f);
-        _ valid = self.check_body(p, f, body$.mut_ref(), output);
+        Bool valid! = false;
+        switch self.check_body(p, f, output) {
+            .failed => {},
+            .checked => { valid = output == .check; },
+            .planned(_, _) => {},
+            .ready(body) => {
+                if (output == .core_ir) {
+                    f.compiled = self.compiled.len();
+                    self.compiled.add(body);
+                }
+                valid = true;
+            },
+        }
         self.current = previous;
         f.preparing = false;
         if (valid && f.contract != .absent) { f.contract = .ready; }
-        if (valid && output == .core_ir) {
-            f.compiled = self.compiled.len();
-            self.compiled.add(body);
-        }
         self.functions.set(index, f);
         return valid;
     }
@@ -12007,7 +12034,7 @@ public struct Frontend: Movable {
         ownership.loans.Scope[0] scopes = [];
         if (!self.validate(p, body$.mut_ref(), output, scopes[..])) { return false; }
         if (output == .check) { return true; }
-        if (output == .assembly) { program.bodies.add(body); return true; }
+        if (output == .assembly) { program.add(p, body); return true; }
         return self.write_body(p, body$.mut_ref(), output, text);
     }
 
@@ -12045,7 +12072,7 @@ public struct Frontend: Movable {
             }
             if (output == .check) { return true; }
             if (!self.lower_checked(p, declaration$.mut_ref(), output, null)) { return false; }
-            if (output == .assembly) { program.bodies.add(declaration); return true; }
+            if (output == .assembly) { program.add(p, declaration); return true; }
             return self.write_body(p, declaration$.mut_ref(), output, text);
         }
         if f.scope is .some(scope) && scope.binding == null {
@@ -12056,6 +12083,14 @@ public struct Frontend: Movable {
             }
             return true;
         }
+        if output == .assembly && f.compiled is .some(index) {
+            program.evaluated_body(p.ctx$.ref(), f.signature, index);
+            return true;
+        }
+        if output == .assembly && f.source_body is .some(index) {
+            program.anonymous_body(p.ctx$.ref(), f.signature, index);
+            return true;
+        }
         ir.Body body!;
         if f.compiled is .some(index) && output != .sema_ir {
             if (output == .check) { return true; }
@@ -12063,11 +12098,18 @@ public struct Frontend: Movable {
             ir.Replacement[0] empty = [];
             body = self.compiled.ref_at(index).clone_with(p.ctx$.mut_ref(), empty[..]);
         } else {
-            body = self.function_body(p, f);
-            if (!self.check_body(p, f, body$.mut_ref(), output)) { return false; }
+            switch self.check_body(p, f, output) {
+                .failed => { return false; },
+                .checked => { return true; },
+                .planned(checked, plan) => {
+                    program.schedule(p.ctx$.ref(), f.signature, checked, plan);
+                    return true;
+                },
+                .ready(result) => { body = result; },
+            }
             if (output == .check) { return true; }
         }
-        if (output == .assembly) { program.bodies.add(body); return true; }
+        if (output == .assembly) { program.add(p, body); return true; }
         return self.write_body(p, body$.mut_ref(), output, text);
     }
 
@@ -12757,12 +12799,29 @@ public struct Frontend: Movable {
         return true;
     }
 
+    Bool materialize_runtime(Self&! self, convert.Pipeline&! p, reachability.Program&! program, Int index) {
+        guard program.request(index) is .some(checked, symbol) else { return true; }
+        guard self.symbols.target(symbol) is .function(i) else { return false; }
+        _ f = self.functions.get(i);
+        if f.compiled is .some(cached) { program.use_evaluated(index, cached); return true; }
+        ir.Body result! = self.function_body(p, f);
+        _ template = self.checked.ref_at(checked).template$.ref();
+        if (!program.instantiate(p, index, template, result$.mut_ref())) {
+            return self.reject_at(self.location(f.name, f.owner), "invalid_function", "cannot specialize body");
+        }
+        ownership.loans.Scope[0] empty = [];
+        if (!self.validate(p, result$.mut_ref(), .core_ir, empty[..], f, checked)) { return false; }
+        program.publish(index, result);
+        return true;
+    }
+
     Bool lower_runtime(
         Self&! self, convert.Pipeline&! p, reachability.Program&! program, ir.Symbol entry
     ) {
-        program.start(p, entry);
+        program.start(entry, self.compiled.take(), self.anonymous.take());
         while program.next() is .some(index) {
-            ir.Body&! body = program.bodies.mut_ref_at(index);
+            if (!self.materialize_runtime(p, program, index)) { return false; }
+            ir.Body&! body = program.body(index);
             if (body.name(body.root()) != p.functions.func && !self.lower_checked(p, body, .core_ir, null)) {
                 return false;
             }
@@ -12872,9 +12931,9 @@ public struct Frontend: Movable {
             }
             _ result = p.ctx.output(p.ctx.signature(entry.call), 0);
             if (!self.lower_runtime(p, program$.mut_ref(), main_symbol)) { return false; }
-            for Int i in 0..program.bodies.len() {
+            for Int i in 0..program.live.len() {
                 if (!program.live.get(i)) { continue; }
-                if (!self.write_body(p, program.bodies.mut_ref_at(i), output, text)) { return false; }
+                if (!self.write_body(p, program.body(i), output, text)) { return false; }
             }
             if self.uses_assertion && self.link_scope != null && p.ctx.lookup(self.link_scope, "dprintf") != null {
                 return self.reject(id, "conflicting_link_symbol", "assertions require variadic dprintf");
