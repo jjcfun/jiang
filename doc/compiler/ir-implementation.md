@@ -355,6 +355,8 @@ done
   `#jiang.ownership.writeback` 记录被写入的形参位置、可能来源和原有声明契约。
   [高阶调用](../../test/rebuild/run/pointer_write_forward.jiang)按原声明和实参签名复用函数实例，
   在实际写回约束下检查函数体。LLVM 仍只传函数地址和原有实参。
+- [内联函数](../../test/rebuild/run/inline_callback.jiang)的 `@inline` 与 `@inline(always)` 在定义上保留
+  `#core.func.alwaysinline`，发射 LLVM 时写为 `alwaysinline`。取址、调用和函数指针类型只携带原签名。
 - [不安全回调](../../test/rebuild/run/fn_effect_eval.jiang)的签名和指针类型都带有 `#core.func.unsafe`。
   效果参与重载选择和取址验证，不占用 ABI 参数。直接和间接调用都检查当前上下文，
   [匿名函数](../../test/rebuild/fail/fn_effect_scope.jiang)的调用效果由预期类型决定。

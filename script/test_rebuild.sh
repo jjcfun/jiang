@@ -91,6 +91,8 @@ cases="$cases|lifetime/fail/trait_method_lifetime_contract_mismatch"
 cases="$cases|generic/run/(conditional_owner_method_constraint|generic_aggregate_equality|optional_payload_equality)"
 cases="$cases|generic/run/(equatable_reference_operator|generic_equatable_operator_dispatch)"
 cases="$cases|generic/fail/(conditional_owner_method_constraint_unsatisfied|generic_aggregate_equality_missing_bound)"
+cases="$cases|function/check/inline_attribute|function/fail/inline_attribute_trait_signature"
+cases="$cases|type/fail/inline_attribute_struct"
 cases="$cases|function/check/mutable_binding_not_in_signature|generic/check/alias_attribute_order"
 cases="$cases|function/run/lambda_rawfn|constant/run/global_const_indirect_call"
 cases="$cases|type/check/extern_c(_block)?_unsafe_context|type/fail/extern_(block|c)_requires_unsafe_context"
@@ -1796,6 +1798,11 @@ grep -q 'icmp slt i8' "$work/scalars.ll"
 grep -q 'phi i1 ' "$work/scalars.ll"
 grep -q 'phi i8 ' "$work/scalars.ll"
 grep -q 'zext i8 ' "$work/scalars.ll"
+
+src=test/rebuild/run/inline_callback.jiang
+"$JIANGC" --emit-llvm -o "$work/inline.ll" "$src"
+test "$(grep -c '^define .* alwaysinline {' "$work/inline.ll")" = 2
+test "$(grep -c 'alwaysinline' "$work/inline.ll")" = 2
 
 src=test/rebuild/run/storage.jiang
 for stage in sema core llvm; do
