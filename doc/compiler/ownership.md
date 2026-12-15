@@ -122,6 +122,11 @@
 实例的具体类型决定各个位置的宽度，嵌套投影逐层进入对应实参。没有借用的实参不占物理位置。
 同一形参的多次出现目前需要形成连续区间。
 
+[泛型 Trait 视图](../../test/rebuild/run/specialization_vtable_view.jiang)以 `jiang.sema.method_table` 请求实现。
+绑定后按 Trait、接收者类型和实现作用域选择只读方法表，返回借用仍受原契约约束。
+[拥有对象](../../test/rebuild/run/specialization_vtable_owner.jiang)在同一块内将堆句柄唯一地交给对应的擦除对象后，
+由方法表中的析构入口清理具体值。
+
 [延迟物化](../../test/rebuild/run/specialization_delayed.jiang)时，借用检查区分显式借用与类型携带的借用位置。
 参数、取址和调用结果中的抽象位置按绑定后的类型复核。位置消失、延迟析构为空且无需其他复查时，
 运行期只为可达实例生成函数体。[未发射实例](../../test/rebuild/fail/specialization_delayed_unused.jiang)仍须通过布局和约束检查。

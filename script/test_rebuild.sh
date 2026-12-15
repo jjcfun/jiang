@@ -1965,6 +1965,16 @@ src_trait=test/lang/generic/run/generic_trait_object_vtable.jiang
 grep -Fq 'jiang.sema.method_table() #jiang.sema.implementation<' "$work/template.sema"
 "$JIANGC" --dump-core -o "$work/template.core" "$src_trait"
 if grep -Fq 'jiang.sema.method_table(' "$work/template.core"; then exit 1; fi
+# 共享视图、扩展实现和带析构的拥有者只推导一次，两个接收者各自绑定一个只读表。
+for kind in view owner; do
+    src="test/rebuild/run/specialization_vtable_$kind.jiang"
+    "$JIANGC" --dump-resolution -o "$work/vtable-$kind.calls" "$src"
+    test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/vtable-$kind.calls")" -eq 1
+    "$JIANGC" --dump-core -o "$work/vtable-$kind.core" "$src"
+    if grep -Fq 'jiang.sema.method_table(' "$work/vtable-$kind.core"; then exit 1; fi
+    "$JIANGC" --emit-llvm -o "$work/vtable-$kind.ll" "$src"
+    test "$(grep -Fc 'internal constant { i64, ptr, ptr }' "$work/vtable-$kind.ll")" -eq 2
+done
 src_view=test/rebuild/run/dynamic_view_dispatch.jiang
 for stage in sema core llvm; do
     "$JIANGC" --dump-"$stage" -o "$work/view.$stage" "$src_view"
