@@ -470,6 +470,10 @@ cases="$cases|function/run/lambda_fn_(mutable_reference_reborrow_capture|raw_poi
 cases="$cases|function/run/lambda_fn_(scalar_reference_capture|struct_capture|param_call_lifetime)"
 cases="$cases|constant/run/(global_const_closure|local_const_generic_closure)"
 cases="$cases|constant/fail/global_const_closure_(escape|external)"
+cases="$cases|function/run/lambda_fn_owned_(aggregate_escape|capture|owner_capture|owner_capture_move_drop)"
+cases="$cases|function/run/lambda_fn_owned_(owner_ref_callable_borrow|ref)"
+cases="$cases|function/run/lambda_fn_owner_capture"
+cases="$cases|function/fail/lambda_(fn_owned_owner_capture_use_after_move|capture_drop_keeps_borrow_live)"
 cases="$cases|function/run/(brace_closure|lambda_fn_owned_borrow_local|trailing_closure)"
 cases="$cases|function/fail/lambda_fn_(owned_)?inner_scope_capture_escape"
 cases="$cases|function/fail/lambda_(fn_owned_implicit_ref_capture_escape|implicit_copyable_capture_escape)"
@@ -1935,6 +1939,12 @@ grep -q 'icmp slt i8' "$work/scalars.ll"
 grep -q 'phi i1 ' "$work/scalars.ll"
 grep -q 'phi i8 ' "$work/scalars.ll"
 grep -q 'zext i8 ' "$work/scalars.ll"
+
+"$JIANGC" --dump-sema -o "$work/heap.sema" test/rebuild/run/closure_heap.jiang
+test "$(grep -Fc 'func() #core.func.signature<@builtin.Fn::@owner.' "$work/heap.sema")" -eq 1
+grep -Fq 'jiang.ownership.heap_free' "$work/heap.sema"
+"$JIANGC" --emit-llvm -o "$work/stack.ll" test/rebuild/run/closure_abi.jiang
+if grep -Eq '@(malloc|free)\(' "$work/stack.ll"; then exit 1; fi
 
 src=test/rebuild/run/callable_owner.jiang
 "$JIANGC" --dump-sema -o "$work/callable.ir" "$src"

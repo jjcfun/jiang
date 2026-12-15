@@ -367,7 +367,8 @@ done
   裸指针按值保存。[同步 Fn](../../test/rebuild/run/closure_abi.jiang) 用擦除借用与只读函数表统一调用。
   `Fn(raw)` 将动态函数指针放入环境。适配入口恢复具体环境，原 lambda 保留有类型的隐藏形参。
   [回调契约](../../test/rebuild/run/callable_contract.jiang)和非捕获 `FnOnce` 暂时保留单入口布局。
-  [一次性拥有者](../../test/rebuild/run/callable_owner.jiang)在调用后释放。堆环境析构、捕获型 `FnOnce`、
+  [堆上的 Fn](../../test/rebuild/run/closure_heap.jiang) 直接拥有环境，借用调用，按函数表清理捕获值并释放存储。
+  [一次性拥有者](../../test/rebuild/run/callable_owner.jiang)在调用后释放。捕获型 `FnOnce`、
   异步和 send 保证尚未接入。
 - [具名回调](../../test/rebuild/run/named_callback_apply.jiang)的 `@life(cb.r: cb.b, return: y)` 分别约束回调和外层函数。
   [返回函数值](../../test/rebuild/run/named_callback_returned.jiang)使用 `return.r` 选择回调结果。
