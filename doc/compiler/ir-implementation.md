@@ -622,7 +622,10 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 共享的嵌套实例只处理一次。
 [类型匹配](../../src/compiler/dialect/jiang/sema/inference.jiang)按声明与有序实参递归推导。
 扩展和构造器的精确匹配还检查重复捕获、数组长度与哨兵。
-[调用推导](../../src/compiler/dialect/jiang/sema/calls.jiang)以每个候选的 `jiang.sema.infer_call` 为输入。
+[形参绑定](../../src/compiler/dialect/jiang/sema/calls.jiang)在声明时保存形参名称与默认值标记。
+绑定跳过隐式接收者或构造目标，按标签选择具名形参，尾随闭包绑定最后一个位置。
+重载筛选、类型推断和评分共享候选的绑定结果。实际调用按源码顺序求值，再按声明顺序传参和补默认值。
+调用推导以每个候选的 `jiang.sema.infer_call` 为输入。
 已定型实参、结果上下文和字面量默认类型依次填充未绑定的槽。具名参数按形参位置匹配，保留源码顺序。
 绑定完整后原地转为 `jiang.sema.inferred_call` 并附上实例键。信息不足时保留请求。
 推导本身不执行实参，也不决定重载胜者。
