@@ -2056,14 +2056,30 @@ for kind in capture transfer adapter cleanup implicit reborrow explicit pointer 
     names=marker
     expected_calls=1
     if [ "$kind" = implicit ] || [ "$kind" = reborrow ] || [ "$kind" = pointer ]; then expected_calls=2; fi
-    if [ "$kind" = explicit ]; then expected_calls=3; fi
+    if [ "$kind" = explicit ] || [ "$kind" = view ]; then names="marker inner"; expected_calls=3; fi
     if [ "$kind" = cleanup ]; then expected_calls=4; fi
-    if [ "$kind" = view ]; then names="marker inner"; expected_calls=3; fi
     if [ "$kind" = indirect ]; then expected_calls=2; fi
     if [ "$kind" = capture ]; then names="outer inner direct"; fi
     for name in $names; do
         test "$(grep -c "jiang[.]sema[.]inferred_call().*@$name" "$work/closure-$kind.calls")" -eq "$expected_calls"
     done
+    if [ "$kind" = explicit ]; then
+        "$JIANGC" --dump-sema -o "$work/closure-explicit.sema" "$src"
+        # 两次调用使用独立的临时借用，不能移出父切片或复用上次的实参。
+        awk '
+            /^jiang[.]sema[.]func/ { delete loans }
+            /jiang[.]ownership[.]reborrow_slice[(]/ { sub(/:$/, "", $1); loans[$1] = 1 }
+            /jiang[.]sema[.]call[(].*@observe::@instance/ {
+                arg = $0
+                sub(/^.*jiang[.]sema[.]call[(]/, "", arg)
+                sub(/[)].*$/, "", arg)
+                if (!(arg in loans)) exit 1
+                delete loans[arg]
+                calls++
+            }
+            END { if (calls != 2) exit 1 }
+        ' "$work/closure-explicit.sema"
+    fi
     if [ "$kind" = view ]; then
         "$JIANGC" --dump-sema -o "$work/closure-view.sema" "$src"
         grep -Eq 'jiang[.]sema[.]call.*@pair::@instance.*!jiang[.]ownership[.]shared<.*!jiang[.]ownership[.]exclusive<' "$work/closure-view.sema"

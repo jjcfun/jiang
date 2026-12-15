@@ -40,7 +40,9 @@
 移动或其他访问时保留原槽。
 [隐式捕获](../../test/rebuild/run/specialization_closure_view.jiang)只用于共享取址并参与调用推导时，
 闭包模板按环境中的共享视图绑定位置。独占引用和堆对象借用其目标，可写切片收窄为只读切片。
-同一类型的普通形参仍按自身权限传递。涉及槽读取或显式约束时仍复核闭包体。
+同一类型的普通形参仍按自身权限传递。[显式捕获](../../test/rebuild/run/specialization_closure_explicit.jiang)
+沿同权限的解引用和取址追踪到调用，每次调用独立重借用。可写切片保留长度与哨兵，父句柄留在环境中。
+读取整个槽或将借用嵌入[回调签名](../../test/rebuild/run/specialization_closure_callback.jiang)时仍复核闭包体。
 [重复调用](../../test/rebuild/run/specialization_reborrow_calls.jiang)共享类型推导结果，各调用仍按原顺序执行。
 [语言设计](../language-design.md)区分源码拼写和泛型归一化。源码禁止直接写出 `&&`、`^^`、`^&` 或 `&^`。
 泛型替换产生的重复同类句柄可以合并，混合的 `^` 和 `&` 必须报错。
