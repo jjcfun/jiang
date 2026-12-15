@@ -1763,6 +1763,15 @@ test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/array-element.ir"
 grep -Fq '@drop::@T' "$work/array-element.sema"
 if grep -Fq 'jiang.ownership.drop(' "$work/array-element.sema"; then exit 1; fi
 
+# 默认实参的查询由调用方模板持有，实际副作用仍在每个省略参数的位置发生。
+src=test/rebuild/run/specialization_defaults.jiang
+"$JIANGC" --dump-resolution -o "$work/defaults.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/defaults.ir")" -eq 2
+"$JIANGC" --dump-sema -o "$work/defaults.sema" "$src"
+test "$(grep -c 'jiang[.]sema[.]comptime_read()' "$work/defaults.sema")" -eq 4
+"$JIANGC" --dump-core -o "$work/defaults.core" "$src"
+test "$(grep -c 'core[.]func[.]call(.*@next' "$work/defaults.core")" -eq 4
+
 # 取址目标变化只重新推导消费该借用的调用，三个外围模板各推导一次。
 src=test/rebuild/run/specialization_reborrow.jiang
 "$JIANGC" --dump-resolution -o "$work/reborrow.ir" "$src"

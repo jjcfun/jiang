@@ -581,7 +581,7 @@ public struct Frontend: Movable {
         // 整值数组由元素形参的转移证明决定清理。其他依赖布局仍需绑定后构造。
         if self.active is .some(active) && p.dependent(element)
             && sema.element_parameter(p.ctx$.ref(), element) == null {
-            self.templates.mut_ref_at(active.index).rebuild = true;
+            self.templates.mut_ref_at(active.expanded_in ?? active.index).rebuild = true;
         }
         _ shape = sema.DependentArray(element = element, count = length, sentinel = tail);
         return shape.type_of(p.ctx$.mut_ref());
@@ -1491,16 +1491,15 @@ public struct Frontend: Movable {
         guard self.explicit_binding(p, source, args, record, scope) is .some(raw)
             && self.bind_nominal(p, template, raw, self.location(id)) is .some(index) else { return null; }
         if enumeration {
-            if self.active is .some(active) && active.binding == null {
-                self.templates.mut_ref_at(active.index).rebuild = true;
+            if self.active is .some(active) && (active.binding == null || active.expanded_in != null) {
+                self.templates.mut_ref_at(active.expanded_in ?? active.index).rebuild = true;
             }
         } else { self.note_record(index, self.location(id)); }
         return index;
     }
 
     Void note_record(Self&! self, Int index, ir.Location loc) {
-        guard self.active is .some(active) && active.binding == null else { return; }
-        if self.templates.get(active.index).checking && self.records.ref_at(index).t is .some(t) {
+        if self.definition_template() != null && self.records.ref_at(index).t is .some(t) {
             self.record_uses.add((t, loc));
         }
     }
@@ -4672,9 +4671,8 @@ public struct Frontend: Movable {
     }
 
     Bool can_defer(self, convert.Pipeline& p, FunctionScope& locals, ir.Type? expected) {
-        guard !locals.evaluating && !locals.anonymous && self.active is .some(scope)
-            && scope.binding == null && self.templates.get(scope.index).checking else { return false; }
-        if (self.templates.get(scope.index).rebuild) { return false; }
+        guard !locals.evaluating && !locals.anonymous && self.definition_template() is .some(owner)
+            && !self.templates.get(owner).rebuild else { return false; }
         guard expected is .some(t) else { return true; }
         return sema.specialization.materializable(p.ctx$.ref(), t) && self.copyable(p, t) && !self.needs_drop(p, t);
     }
@@ -4702,7 +4700,7 @@ public struct Frontend: Movable {
         sema.ConstArg? parameter! = null;
         if name is .some(binding) {
             // 直接转发形参时沿用原符号，依赖该值的数组哨兵和调用签名才能在模板内匹配。
-            _ owner = self.active$.some().index;
+            _ owner = outer.instance ?? self.templates.get(self.active$.some().index).symbol;
             sema.ConstArg c;
             if body.block_count() == 1 && body.last(body.block(0)) is .some(ret)
                 && p.ctx.prototype(body.name(ret)) == p.source.ret
@@ -4714,7 +4712,8 @@ public struct Frontend: Movable {
             }
             outer.bindings.add(Binding(name = binding, value = .deferred(value, c)));
         }
-        _ request = generics.Evaluation(expression = id, local = parameter, in_unsafe = outer.in_unsafe);
+        _ request = generics.Evaluation(expression = id, module_index = self.current, declaration = outer.instance,
+            local = parameter, in_unsafe = outer.in_unsafe);
         generics.Checked region! = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
             locals.drops.boundaries$.move(), locals.table_origins$.move(), request);
         region.template.capture_uses = locals.pending_captures$.move();
@@ -4812,11 +4811,16 @@ public struct Frontend: Movable {
         return ir.Body.create(p.ctx$.mut_ref(), p.source.func, self.location(f.name, f.owner), attrs[..]);
     }
 
-    /// 需要重新检查存储、借用或依赖类型时，在绑定后构造具体操作。
+    /// 名称和类型参数来自词法作用域，默认实参的 IR 依赖则登记在调用方。
+    Int? definition_template(self) {
+        guard self.active is .some(scope) && scope.depth == 0 else { return null; }
+        if (scope.binding != null) { return scope.expanded_in; }
+        if (!self.templates.get(scope.index).checking) { return null; }
+        return scope.index;
+    }
+
     Void require_rebuild(Self&! self) {
-        if self.active is .some(scope) && scope.binding == null && self.templates.get(scope.index).checking {
-            self.templates.mut_ref_at(scope.index).rebuild = true;
-        }
+        if self.definition_template() is .some(owner) { self.templates.mut_ref_at(owner).rebuild = true; }
     }
 
     Bool check_template(Self&! self, convert.Pipeline&! p, Int index) {
@@ -5389,7 +5393,8 @@ public struct Frontend: Movable {
             return self.reject_at(loc, "invalid_comptime_region", "missing template evaluation");
         }
         _ id = request.expression;
-        _ key = EvaluationKey(instance = instance, expression = id.index, expected = t, in_unsafe = request.in_unsafe);
+        _ key = EvaluationKey(instance = instance, declaration = request.declaration, expression = id.index,
+            expected = t, in_unsafe = request.in_unsafe);
         scalar.Constant value;
         if self.evaluated.get(key) is .some(cached) { value = cached$.get(); }
         else {
@@ -5397,7 +5402,10 @@ public struct Frontend: Movable {
                 return self.reject_at(loc, "comptime_recursion_limit", "constant dependency depth exceeded");
             }
             self.evaluation_depth += 1;
+            _ previous = self.current;
+            self.current = request.module_index;
             _ result = self.evaluate_bound(p, index, t, id, plan, mapping);
+            self.current = previous;
             self.evaluation_depth -= 1;
             guard result is .some(c) else { return false; }
             self.evaluated.set(key, c);
@@ -5588,6 +5596,13 @@ public struct Frontend: Movable {
             if (!self.check_template(p, scope.index)) { return .failed; }
             _ source = self.templates.get(scope.index);
             _ prototype = self.functions.get(source.prototype$.some());
+            // 默认表达式独立于函数体，即使所有调用都传入实参，也要对具体绑定进行检查。
+            if (!source.rebuild) {
+                for Int i in 0..f.params.length {
+                    if (f.parameters.optional(p.ctx$.ref(), i)
+                        && !self.check_default(p, f, i, self.unit().child_at(f.params, i))) { return .failed; }
+                }
+            }
             if self.specialize_body(p, f, output, source, binding, source.checked$.some(), prototype) is .some(result) {
                 return result;
             }
@@ -10891,12 +10906,17 @@ public struct Frontend: Movable {
         }
         // 按声明检查默认值，其他调用传入的具体回调不能改变默认值的预期类型。
         _ t = p.ctx.input(p.ctx.signature(f.call), n);
-        self.require_rebuild();
+        _ caller = self.definition_template();
         self.defaults.add(loc);
         _ outer = self.active;
         _ outer_types = self.local_types;
         self.local_types = f.local_types;
         self.active = self.body_scope(f);
+        if self.active is .some(callee) && callee.binding != null && callee.depth == 0 {
+            generics.Scope context! = callee;
+            context.expanded_in = caller;
+            self.active = context;
+        }
         _ previous = self.current;
         self.current = f.owner;
         FunctionScope scope! = FunctionScope(t);
@@ -10916,6 +10936,9 @@ public struct Frontend: Movable {
         self.local_types = outer_types;
         self.active = outer;
         self.defaults.pop();
+        // 这些来源目前由函数作用域记录，不能将临时作用域的编号并入调用者。
+        if (!scope.table_origins.empty() || !scope.protocols.empty() || !scope.borrows.values.empty()
+            || !scope.pending_captures.empty()) { self.require_rebuild(); }
         if (!self.store.diagnostics.empty()) { return null; }
         return result;
     }
@@ -12450,7 +12473,8 @@ public struct Frontend: Movable {
                 return self.reject(local.name, "duplicate_def", "duplicate binding");
             }
             _ c = if self.forwarded_constant(p, body, init_value) is .some(existing) { existing }
-                else { self.local_constant(p, active.index, local.name, body.type_of(init_value)) };
+                else { self.local_constant(p, locals.instance ?? self.templates.get(active.index).symbol,
+                    local.name, body.type_of(init_value)) };
             locals.bindings.add(Binding(name = local.name, value = .deferred(init_value, c)));
             return true;
         }
@@ -12464,10 +12488,9 @@ public struct Frontend: Movable {
         return sema.ConstArg.decode(p.ctx$.ref(), source);
     }
 
-    /// 局部常量按声明区分符号，类型引用和求值区域使用同一身份。
-    sema.ConstArg local_constant(Self&! self, convert.Pipeline&! p, Int template, ast.AstId name, ir.Type t) {
+    /// 默认实参可以在一个模板内以不同类型展开，局部常量由声明实例和词法位置共同标识。
+    sema.ConstArg local_constant(Self&! self, convert.Pipeline&! p, ir.Symbol owner, ast.AstId name, ir.Type t) {
         _ d = sema.dialect(p.ctx$.mut_ref());
-        _ owner = self.templates.get(template).symbol;
         std.StringBuilder label! = std.StringBuilder();
         label.append("const.");
         label.append(name.index);
