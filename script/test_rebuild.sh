@@ -1810,6 +1810,23 @@ test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/equal.ir")" -eq 1
 test "$(grep -c '^core.func.func(.*@same::@instance' "$work/equal.core")" -eq 4
 if grep -Fq 'jiang.sema.equal(' "$work/equal.core"; then exit 1; fi
 
+# 直接比较保留原来的两个位置。标量实例没有额外的共享借用和跳转。
+"$JIANGC" --dump-sema -o "$work/simple-equal.ir" test/rebuild/run/equality_unbound.jiang
+sed -n '/^jiang[.]sema[.]func(.*@same::@instance/,/^}/p' "$work/simple-equal.ir" > "$work/simple-instance.ir"
+test "$(grep -c 'jiang[.]ownership[.]deref(' "$work/simple-instance.ir")" -eq 2
+test "$(grep -c '^  \^bb' "$work/simple-instance.ir")" -eq 1
+if grep -Fq 'jiang.ownership.borrow(' "$work/simple-instance.ir"; then exit 1; fi
+
+# 比较和析构共享模板，实例化只展开待定操作。
+src=test/rebuild/run/specialization_destroy.jiang
+"$JIANGC" --function dispose --dump-sema -o "$work/destroy.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]destroy(' "$work/destroy.ir")" -eq 1
+"$JIANGC" --dump-resolution -o "$work/destroy.calls" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/destroy.calls")" -eq 2
+"$JIANGC" --dump-core -o "$work/destroy.core" "$src"
+test "$(grep -c '^core.func.func(.*@dispose::@instance' "$work/destroy.core")" -eq 2
+if grep -Eq 'jiang[.]sema[.](destroy|equal)\(' "$work/destroy.core"; then exit 1; fi
+
 # 抽象方法只在模板中保留需求符号。实例化后各调用必须指向实际接收者的方法。
 src=test/rebuild/run/trait_dispatch.jiang
 "$JIANGC" --function read --dump-sema -o "$work/trait.sema" "$src"

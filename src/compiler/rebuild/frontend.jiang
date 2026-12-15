@@ -4981,8 +4981,14 @@ public struct Frontend: Movable {
         _ end = body.operation(item.before);
         _ loc = item.location;
         ir.Block block! = body.parent_block(end)$.some();
-        _ tail = body.split_before(end);
-        if (item.guarded) { block = cleanup.begin_exit(p, body, end, tail, flag$.some(), block); }
+        _ suffix = body.detach_before(end);
+        ir.Block? join! = null;
+        if (item.guarded) {
+            ir.Type[0] empty = [];
+            _ tail = body.add_block(body.parent_region(block), empty[..]);
+            block = cleanup.begin_exit(p, body, end, tail, flag$.some(), block);
+            join = tail;
+        }
         cleanup.Plan plan! = cleanup.Plan(definite = true);
         Int? path! = item.field;
         ownership.projections.Range? range! = null;
@@ -5000,7 +5006,11 @@ public struct Frontend: Movable {
             return false;
         }
         plan.emit(p, body, block$.mut_ref(), 0, loc);
-        p.jump(body, block, tail, loc);
+        if join is .some(tail) {
+            p.jump(body, block, tail, loc);
+            block = tail;
+        }
+        body.append_suffix(block, suffix);
         return true;
     }
 
@@ -5266,7 +5276,7 @@ public struct Frontend: Movable {
         if (status == .rebuild) { return self.check_concrete(p, f, output); }
         // 已检查的控制流和初始化状态在同构替换下保持不变。无借用时，验证被调实例即可完成查询。
         if (f.contract == .absent && action == .preserve
-            && self.checked.ref_at(checked).template.equalities().length == 0) {
+            && self.checked.ref_at(checked).template.expansion_count() == 0) {
             if (output == .check) { return .checked; }
             if (output == .assembly) { return .planned(checked, plan); }
         }
@@ -5590,6 +5600,20 @@ public struct Frontend: Movable {
     }
 
     /// 语句结果和通过独占访问得到的旧值已经完整初始化，可以当场清理。
+    /// 只析构所指对象，指针和存储仍归调用者管理。无需析构时不读取指针指向的内存。
+    Bool destroy_at(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block,
+        ir.Value base, ir.Type element, ir.Location loc
+    ) {
+        if (!self.needs_drop(p, element)) { return true; }
+        _ zero = p.constant(body, block$.get(), p.word, 0, loc);
+        _ slot = p.index_address(body, block$.get(), base, zero, loc);
+        cleanup.Plan plan! = cleanup.Plan(definite = true);
+        if (!self.plan_drop(p, body, block$.get(), plan$.mut_ref(), 0, slot, element, true, loc)) { return false; }
+        plan.emit(p, body, block, 0, loc);
+        return true;
+    }
+
     Bool drop_now(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, ir.Value value, ir.Location loc
     ) {
@@ -8285,13 +8309,10 @@ public struct Frontend: Movable {
                 self.reject(call.name, "unsafe_call_requires_unsafe_context", "destroy requires unsafe context");
                 return null;
             }
-            // 只析构所指对象，指针和存储仍归调用者管理。
-            if (p.dependent(ptr.element)) { self.require_rebuild(); }
-            if (self.needs_drop(p, ptr.element)) {
-                _ zero = p.constant(body, block$.get(), p.word, 0, loc);
-                _ slot = p.index_address(body, block$.get(), base, zero, loc);
-                if (!self.drop_now(p, body, block, slot, loc)) { return null; }
-            }
+            if (p.dependent(ptr.element)) {
+                _ d = p.ctx.signature(p.source.func).dialect;
+                specialization.defer_destroy(p.ctx$.mut_ref(), d, body, block$.get(), base, loc);
+            } else if (!self.destroy_at(p, body, block, base, ptr.element, loc)) { return null; }
             return p.unit(body, block$.get(), loc);
         }
         if (unwrap) {
@@ -12292,18 +12313,38 @@ public struct Frontend: Movable {
             }
             return self.reject_at(at, "unsupported_syntax", "borrow storage is not supported here");
         }
-        if checked is .some(index) {
-            _ sites = self.checked.ref_at(index).template.equalities();
-            if (sites.length != 0) {
-                if self.comparisons.expand(p, body, sites) is .some(at) {
-                    return self.reject_at(at, "generic_constraint_not_satisfied", "comparison requires Equatable");
-                }
-                if (ir.verify(p.ctx$.ref(), body) != null) {
-                    return self.reject_at(loc, "invalid_function", "invalid specialized comparison");
-                }
-            }
-        }
+        if checked is .some(index) && !self.expand_operations(p, body, index) { return false; }
         return self.lower_checked(p, body, output, requested);
+    }
+
+    /// 借用检查用完原编号后，逆序展开可能引入控制流的操作，最后统一更新 SSA 编号。
+    Bool expand_operations(Self&! self, convert.Pipeline&! p, ir.Body&! body, Int checked) {
+        Int i! = self.checked.ref_at(checked).template.expansion_count();
+        if (i == 0) { return true; }
+        list.ArrayList<ir.Operation> removed! = list.ArrayList<ir.Operation>(i);
+        while i > 0 {
+            i -= 1;
+            _ site = self.checked.ref_at(checked).template.expansion(i);
+            _ op = body.operation(site[0]);
+            _ loc = body.location(op);
+            ir.Block block! = body.parent_block(op)$.some();
+            _ tail = body.detach_before(op);
+            if site[1] is .equal(direct) {
+                if (!self.comparisons.expand(p, body, block$.mut_ref(), op, direct, removed$.mut_ref())) {
+                    return self.reject_at(loc, "generic_constraint_not_satisfied", "comparison requires Equatable");
+                }
+            } else {
+                _ base = body.input(op, 0);
+                _ ptr = p.pointer(body.type_of(base))$.some();
+                if (!self.destroy_at(p, body, block$.mut_ref(), base, ptr.element, loc)) { return false; }
+            }
+            body.append_suffix(block, tail);
+            removed.add(op);
+        }
+        if (!body.erase(p.ctx$.mut_ref(), removed.slice()) || ir.verify(p.ctx$.ref(), body) != null) {
+            return self.reject_at(body.location(body.root()), "invalid_function", "invalid specialized operations");
+        }
+        return true;
     }
 
     Bool lower_checked(

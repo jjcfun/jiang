@@ -202,6 +202,8 @@
 
 在 `unsafe` 中，`p$.destroy()` 根据裸指针的静态元素类型析构一个对象。
 [泛型指针](../../test/rebuild/run/destroy_generic.jiang)在实例化后使用具体类型的析构器和字段清理顺序。
+模板通过 `jiang.sema.destroy` 保留接收者和析构位置。[绑定后](../../test/rebuild/run/specialization_destroy.jiang)
+只展开该位置的清理动作。保存普通裸指针不转移所指对象，带存储约束的指针仍按约束检查。
 无需析构的类型仍会[求值一次接收者](../../test/rebuild/run/destroy_receiver.jiang)。
 调用者负责保证对象可以安全析构，避免原槽再次清理，并在需要时另行释放存储。
 
