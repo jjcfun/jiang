@@ -149,7 +149,7 @@ enum Bound: Copyable {
     cleanup(ast.AstId value, Bool in_unsafe),
     deferred(ir.Value value, sema.ConstArg parameter),
     runtime,
-    captured,
+    captured(Bool raw),
 }
 
 struct PatternTest: Copyable {
@@ -685,12 +685,23 @@ public struct Frontend: Movable {
         return self.reject(key, "duplicate_tuple_lifetime_name", "duplicate tuple region name");
     }
 
+    Bool callable_name(self, UInt8[]& name) {
+        return string.equal(name, "RawFn") || string.equal(name, "Fn") || string.equal(name, "FnOnce");
+    }
+
+    ir.Type callable_view(Self&! self, convert.Pipeline&! p, ir.Type pointer, Bool once) {
+        UInt8[]& label = if once { "builtin.FnOnce" } else { "builtin.Fn" };
+        _ symbol = if p.ctx.lookup(null, label) is .some(s) { s }
+            else { self.symbols.declare(p.ctx$.mut_ref(), 0, label, .missing, false)$.some() };
+        return sema.callable_view(p.ctx$.mut_ref(), symbol, pointer);
+    }
+
     /// 返回类型前的效果属于回调本身。契约名只参与查重。
-    ir.Type? raw_function_type(
+    ir.Type? function_type(
         Self&! self, convert.Pipeline&! p, ast.NamedTypeData named, Int? record, Binding[]&? scope, TypeUse use
     ) {
         if (named.args.length == 0) {
-            self.reject(named.path, "generic_arg_arity_mismatch", "RawFn needs a result type");
+            self.reject(named.path, "generic_arg_arity_mismatch", "callable needs a result type");
             return null;
         }
         for Int i in 0..named.contract_names.length {
@@ -723,7 +734,10 @@ public struct Frontend: Movable {
             }
             types.add(t);
         }
-        return func.pointer(p.ctx$.mut_ref(), types.slice(), requires_unsafe);
+        _ pointer = func.pointer(p.ctx$.mut_ref(), types.slice(), requires_unsafe);
+        _ name = self.spelling(named.path);
+        if (string.equal(name, "RawFn")) { return pointer; }
+        return self.callable_view(p, pointer, string.equal(name, "FnOnce"));
     }
 
     /// 伴生类型属于 Trait 的声明作用域，模块前缀由常规名称解析处理。
@@ -1124,12 +1138,14 @@ public struct Frontend: Movable {
         }
         if self.unit().get(id).data is .effect_type(effect) {
             guard self.value_type(p, effect.base, record, scope = scope, use = use) is .some(t) else { return null; }
-            if (!func.is_pointer(p.ctx$.ref(), t)) {
+            guard sema.callable_pointer(p.ctx$.ref(), t) is .some(pointer) else {
                 self.reject(id, "effect_requires_function_type", "effects require a function type");
                 return null;
             }
             if (!self.supported_effects(effect.effects)) { self.unsupported(id); return null; }
-            return if effect.effects.has_unsafe { func.with_unsafe(p.ctx$.mut_ref(), t) } else { t };
+            if (!effect.effects.has_unsafe) { return t; }
+            _ marked = func.with_unsafe(p.ctx$.mut_ref(), pointer);
+            return self.rebind_callable(p, t, marked);
         }
         if !value_context && self.unit().get(id).data is .errorable_type(e)
             && e.error_type is .some(error_id) {
@@ -1173,8 +1189,8 @@ public struct Frontend: Movable {
                 self.reject(id, "trait_companion_type_private", "method tables are compiler private");
                 return null;
             }
-            if string.equal(self.spelling(named.path), "RawFn") {
-                return self.raw_function_type(p, named, record, scope, child);
+            if self.callable_name(self.spelling(named.path)) {
+                return self.function_type(p, named, record, scope, child);
             }
             if string.equal(self.spelling(named.path), "Self") {
                 if (named.args.length != 0) {
@@ -3671,7 +3687,7 @@ public struct Frontend: Movable {
         if self.unit().get(id).data is .tuple_type(_) {
             return self.reject(id, "unsupported_extend_target", "cannot extend tuple types");
         }
-        if self.unit().get(id).data is .named_type(n) && string.equal(self.spelling(n.path), "RawFn") {
+        if self.unit().get(id).data is .named_type(n) && self.callable_name(self.spelling(n.path)) {
             return self.reject(id, "unsupported_extend_target_arg", "cannot extend function types");
         }
         if self.unit().get(id).data is .array_type(a) && a.count_kind == .inferred {
@@ -3975,6 +3991,11 @@ public struct Frontend: Movable {
         return false;
     }
 
+    ir.Type rebind_callable(self, convert.Pipeline&! p, ir.Type t, ir.Type pointer) {
+        guard aggregate.identity(p.ctx$.ref(), t) is .some(symbol) else { return pointer; }
+        return sema.callable_view(p.ctx$.mut_ref(), symbol, pointer);
+    }
+
     /// 回调内部的来源在构造外层签名前解析，外层函数的借用规则只处理其自身的位置。
     ir.Type? callback_types(
         Self&! self, convert.Pipeline&! p, ast.AstRange clauses, ast.AstRange params,
@@ -3983,15 +4004,17 @@ public struct Frontend: Movable {
         lifetimes.Resolver resolver! = self.resolver(p);
         for Int i in 0..params.length {
             _ t = inputs.get(i);
-            if (!func.is_pointer(p.ctx$.ref(), t)) { continue; }
+            guard sema.callable_pointer(p.ctx$.ref(), t) is .some(pointer) else { continue; }
             _ param = self.unit().child_at(params, i);
             guard self.unit().get(param).data is .param(data)
-                && resolver.callback_type(p.ctx$.mut_ref(), clauses, params, t, data.type_ref, i, instance)
+                && resolver.callback_type(p.ctx$.mut_ref(), clauses, params, pointer, data.type_ref, i, instance)
                     is .some(resolved) else { return null; }
-            inputs.set(i, resolved);
+            inputs.set(i, self.rebind_callable(p, t, resolved));
         }
-        if result_syntax is .some(syntax) && func.is_pointer(p.ctx$.ref(), result) {
-            return resolver.callback_type(p.ctx$.mut_ref(), clauses, params, result, syntax, null, instance);
+        if result_syntax is .some(syntax) && sema.callable_pointer(p.ctx$.ref(), result) is .some(pointer) {
+            guard resolver.callback_type(p.ctx$.mut_ref(), clauses, params, pointer, syntax, null, instance)
+                is .some(resolved) else { return null; }
+            return self.rebind_callable(p, result, resolved);
         }
         return result;
     }
@@ -4409,7 +4432,7 @@ public struct Frontend: Movable {
         locals.in_unsafe = in_unsafe;
         // 保留同名遮蔽，但不能把外层函数的 SSA 值带入独立的求值区域。
         for item in outer {
-            if item.value is .constant(_) || item.value is .captured { locals.bindings.add(item); }
+            if item.value is .constant(_) || item.value is .captured(_) { locals.bindings.add(item); }
             else { locals.bindings.add(Binding(name = item.name, value = .runtime)); }
         }
         _ ok = self.return_value(p, body$.mut_ref(), block$.mut_ref(), locals$.mut_ref(), id, id);
@@ -5467,7 +5490,7 @@ public struct Frontend: Movable {
             guard self.global_value(p, index, id) is .some(c) else { return null; }
             return self.constants.materialize(p, body, block, c, loc);
         }
-        if binding is .captured { self.capture_error(id); return null; }
+        if binding is .captured(raw) { self.capture_error(id, raw); return null; }
         self.runtime_capture(locals, id);
         return null;
     }
@@ -5534,6 +5557,7 @@ public struct Frontend: Movable {
     }
 
     Bool copyable(self, convert.Pipeline& p, ir.Type t) {
+        if (sema.callable_once(p.ctx$.ref(), t) != null) { return false; }
         if (self.dynamic_trait(p, t) != null) {
             return p.loan_access(aggregate.element(p.ctx$.ref(), t, 0)$.some()) == false;
         }
@@ -6347,8 +6371,9 @@ public struct Frontend: Movable {
         if data is .call(call) {
             _ callee = self.unit().get(call.callee).data;
             if callee is .call(_) || callee is .index_expr(_) || self.value_member(p, locals, call.callee) != null {
-                if self.known_type(p, body, locals, call.callee) is .some(t) && func.is_pointer(p.ctx$.ref(), t) {
-                    return func.component(p.ctx$.ref(), t, 0);
+                if self.known_type(p, body, locals, call.callee) is .some(t)
+                    && self.entry_type(p, t) is .some(pointer) {
+                    return func.component(p.ctx$.ref(), pointer, 0);
                 }
             }
             if self.value_member(p, locals, call.callee) is .some(field) {
@@ -7265,6 +7290,10 @@ public struct Frontend: Movable {
             address = p.pointee(body, block$.get(), address, loc);
         }
         guard p.element(body.type_of(address)) is .some(element) else { self.unsupported(base); return null; }
+        if (!reference && sema.callable_once(p.ctx$.ref(), element) != null) {
+            self.reject(base, "ptr_receiver_type_unsupported", "cannot take a raw pointer to a callable view");
+            return null;
+        }
         if (reference) {
             if (p.loan_access(element) != null || p.pointer(element) != null || element == p.functions.unit_type) {
                 self.unsupported(base);
@@ -7398,7 +7427,7 @@ public struct Frontend: Movable {
     Bool readable_value(self, convert.Pipeline& p, ir.Type t) {
         if (self.copyable(p, t)) { return true; }
         if (!self.movable(p, t) || self.needs_drop(p, t)) { return false; }
-        return !self.contains_exclusive(p, t);
+        return !self.contains_exclusive(p, t) && !sema.contains_stack_callable(p.ctx$.ref(), t);
     }
 
     Bool contains_exclusive(self, convert.Pipeline& p, ir.Type t) {
@@ -8278,6 +8307,16 @@ public struct Frontend: Movable {
             }
         }
         guard self.build_expression(p, body, block, locals, id, hint, mode) is .some(v) else { return null; }
+        if hint is .some(t) && func.is_pointer(p.ctx$.ref(), t)
+            && sema.callable_once(p.ctx$.ref(), body.type_of(v)) != null {
+            self.reject(id, "fn_to_rawfn_not_supported", "callable views cannot convert to RawFn");
+            return null;
+        }
+        if hint is .some(t) && sema.callable_once(p.ctx$.ref(), t) != null
+            && func.is_pointer(p.ctx$.ref(), body.type_of(v)) {
+            self.raw_conversion_error(id);
+            return null;
+        }
         // 裸指针可以丢弃写权限。反向或跨元素类型的转换仍须在 unsafe 中显式请求。
         if mode != .place && hint is .some(t) && p.pointer(t) is .some(target) && !target.writable
             && p.pointer(body.type_of(v)) is .some(source) && source.writable && source.element == target.element {
@@ -8413,7 +8452,7 @@ public struct Frontend: Movable {
                 guard self.call_target(p, locals, id) is .some(method) else { return null; }
                 return self.function_value(p, body, block$.get(), id, method, hint);
             }
-            if hint is .some(t) && func.is_pointer(p.ctx$.ref(), t)
+            if hint is .some(t) && sema.callable_pointer(p.ctx$.ref(), t) != null
                 && self.known_type(p, body, locals, field.base) is .some(base)
                 && self.method_value_target(p, base, field.name) is .some(method) {
                 return self.function_value(p, body, block$.get(), id, method, hint);
@@ -8423,7 +8462,7 @@ public struct Frontend: Movable {
         if data is .name_expr(_) || data is .name(_) {
             ast.AstRange rest! = ast.AstRange();
             if self.receiver(p, locals, id, rest$.mut_ref()) is .some(binding) {
-                if rest.length != 0 && hint is .some(t) && func.is_pointer(p.ctx$.ref(), t)
+                if rest.length != 0 && hint is .some(t) && sema.callable_pointer(p.ctx$.ref(), t) != null
                     && self.path_type(p, body, binding, rest, true) is .some(base) {
                     _ member = self.unit().child_at(rest, rest.length - 1);
                     if self.method_value_target(p, base, member) is .some(method) {
@@ -8482,8 +8521,8 @@ public struct Frontend: Movable {
             locals.in_unsafe = outer;
             if (value != null && !self.exit_scope(p, body, block, locals, depth, id)) { return null; }
             locals.leave(body, parent, depth);
-            if hint is .some(t) && func.is_pointer(p.ctx$.ref(), t)
-                && value is .some(v) && !func.is_pointer(p.ctx$.ref(), body.type_of(v)) {
+            if hint is .some(t) && sema.callable_pointer(p.ctx$.ref(), t) != null
+                && value is .some(v) && sema.callable_pointer(p.ctx$.ref(), body.type_of(v)) == null {
                 self.reject(id, "block_requires_lambda_arrow", "use => to introduce a lambda body");
                 return null;
             }
@@ -8522,7 +8561,7 @@ public struct Frontend: Movable {
                 guard self.inferred_case(p, hint, field.name) is .some(index) else { return null; }
                 return self.variant_value(p, body, block, locals, id, index, call.args);
             }
-            if self.known_type(p, body, locals, call.callee) is .some(t) && func.is_pointer(p.ctx$.ref(), t) {
+            if self.known_type(p, body, locals, call.callee) is .some(t) && self.entry_type(p, t) != null {
                 return self.indirect_call(p, body, block, locals, id, call);
             }
             _ slot = self.storage_slot(p, body, block, locals, field.base, writable$.mut_ref(), receiver = true);
@@ -8535,7 +8574,7 @@ public struct Frontend: Movable {
         }
         ast.AstRange rest! = ast.AstRange();
         if self.receiver(p, locals, call.callee, rest$.mut_ref()) is .some(binding) {
-            if binding is .captured { self.capture_error(call.callee); return null; }
+            if binding is .captured(raw) { self.capture_error(call.callee, raw); return null; }
             if (self.callable_path(p, body, binding, rest) != null) {
                 return self.indirect_call(p, body, block, locals, id, call);
             }
@@ -8623,6 +8662,11 @@ public struct Frontend: Movable {
         if target is .hidden { self.reject(call.callee, "private_access", "declaration is private"); return null; }
         if target is .type_alias(t) && p.numeric(t) { return self.numeric_call(p, body, block, locals, id, call, t); }
         if target is .missing {
+            if (string.equal(name, "Fn")) { return self.adapt_pointer(p, body, block, locals, id, call, hint); }
+            if (string.equal(name, "FnOnce")) {
+                self.reject(id, "generic_arg_arity_mismatch", "expected a FnOnce signature");
+                return null;
+            }
             if (string.equal(name, "assert")) { return self.assertion(p, body, block, locals, id, call); }
             if p.scalar(name) is .some(t) { return self.numeric_call(p, body, block, locals, id, call, t); }
             self.missing_name = true;
@@ -9586,8 +9630,8 @@ public struct Frontend: Movable {
             return matching.literal(p, expected, lit.kind, length);
         }
         if data is .lambda_expr(lambda) {
-            guard func.is_pointer(p.ctx$.ref(), expected)
-                && func.arity(p.ctx$.ref(), expected) == lambda.params.length else { return null; }
+            guard sema.callable_pointer(p.ctx$.ref(), expected) is .some(pointer)
+                && func.arity(p.ctx$.ref(), pointer) == lambda.params.length else { return null; }
             return overload.score(.exact);
         }
         ir.Type t! = expected;
@@ -10029,7 +10073,12 @@ public struct Frontend: Movable {
         return names.Target.methods(t, name, null);
     }
 
-    Bool capture_error(Self&! self, ast.AstId id) {
+    Void raw_conversion_error(Self&! self, ast.AstId id) {
+        self.reject(id, "rawfn_to_fn_requires_constructor", "use Fn(raw) or a lambda to bind a receiver");
+    }
+
+    Bool capture_error(Self&! self, ast.AstId id, Bool raw) {
+        if (!raw) { return self.unsupported(id); }
         return self.reject(id, "rawfn_lambda_captures", "RawFn lambda cannot capture local values");
     }
 
@@ -10065,7 +10114,7 @@ public struct Frontend: Movable {
 
     /// 匿名函数继承词法类型环境。外层局部名字只用于识别捕获，不把 SSA 值引入独立的函数体。
     Bool check_lambda(
-        Self&! self, convert.Pipeline&! p, FunctionScope& outer, Int index
+        Self&! self, convert.Pipeline&! p, FunctionScope& outer, Int index, Bool raw
     ) {
         _ f = self.functions.get(index);
         if (f.source_body != null) { return true; }
@@ -10074,7 +10123,8 @@ public struct Frontend: Movable {
         locals.record = outer.record;
         for item in outer.bindings.slice() {
             if (item.name == null) { continue; }
-            locals.bindings.add(Binding(name = item.name, value = .captured, destructor_self = item.destructor_self));
+            locals.bindings.add(Binding(name = item.name, value = .captured(raw),
+                destructor_self = item.destructor_self));
         }
         ir.Body body! = self.function_body(p, f);
         if (!self.build_checked(p, f, body$.mut_ref(), .check, locals$.mut_ref())) { return false; }
@@ -10092,20 +10142,22 @@ public struct Frontend: Movable {
             self.reject(id, "lambda_expected_type_required", "lambda requires an expected function type");
             return null;
         }
-        if (!func.is_pointer(p.ctx$.ref(), t)) {
+        guard sema.callable_pointer(p.ctx$.ref(), t) is .some(pointer) else {
             self.reject(id, "lambda_expected_callable_type", "expected a callable type for lambda");
             return null;
         }
-        if (lambda.params.length != func.arity(p.ctx$.ref(), t)) {
+        if (lambda.params.length != func.arity(p.ctx$.ref(), pointer)) {
             self.reject(id, "lambda_arity", "lambda parameter count does not match expected type");
             return null;
         }
-        if (lambda.captures.length != 0) { self.capture_error(id); return null; }
+        if (lambda.captures.length != 0) { self.capture_error(id, pointer == t); return null; }
         self.require_rebuild();
-        _ index = self.lambda_declaration(p, id, lambda, t);
-        if (!self.check_lambda(p, locals, index)) { return null; }
+        _ index = self.lambda_declaration(p, id, lambda, pointer);
+        if (!self.check_lambda(p, locals, index, pointer == t)) { return null; }
         _ signature = self.functions.get(index).signature;
-        return self.address(p, body, block, id, signature, signature);
+        _ value = self.address(p, body, block, id, signature, signature);
+        if (pointer == t) { return value; }
+        return self.wrap_callable(p, body, block, id, t, value);
     }
 
     /// 非捕获 lambda 和具名函数共用写回摘要。声明本身仍按原始签名查询函数体。
@@ -10179,6 +10231,11 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block,
         ast.AstId id, names.Target target, ir.Type? hint
     ) {
+        if hint is .some(t) && sema.callable_once(p.ctx$.ref(), t) != null
+            && self.select_reference(p, id, target, null, true) != null {
+            self.raw_conversion_error(id);
+            return null;
+        }
         guard self.select_reference(p, id, target, hint, false) is .some(index) else {
             if (!self.store.diagnostics.empty()) { return null; }
             self.reject(id, "initializer_type_mismatch", "no function matches the target signature");
@@ -10190,11 +10247,58 @@ public struct Frontend: Movable {
         return self.address(p, body, block, id, f.signature, signature);
     }
 
+    ir.Value? wrap_callable(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, ast.AstId id, ir.Type t, ir.Value entry
+    ) {
+        if (sema.callable_pointer(p.ctx$.ref(), t) != body.type_of(entry)) {
+            self.reject(id, "call_arg_type_mismatch", "cannot erase the callback contract");
+            return null;
+        }
+        ir.Value[1] fields = [entry];
+        return p.pack(body, block, t, fields[..], self.location(id));
+    }
+
+    ir.Value? adapt_pointer(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.CallData call, ir.Type? hint
+    ) {
+        guard call.args.length == 1 && self.unit().get(self.unit().child_at(call.args, 0)).data is .call_arg(arg)
+            && arg.label == null else {
+            self.reject(id, "call_arity_mismatch", "expected one function pointer");
+            return null;
+        }
+        ir.Type? expected! = null;
+        if hint is .some(t) && sema.callable_once(p.ctx$.ref(), t) == false {
+            expected = sema.callable_pointer(p.ctx$.ref(), t);
+        }
+        if self.known_type(p, body, locals, arg.value) is .some(actual)
+            && sema.callable_once(p.ctx$.ref(), actual) != null { expected = null; }
+        guard self.expression(p, body, block, locals, arg.value, expected) is .some(v) else { return null; }
+        _ pointer = body.type_of(v);
+        if (!func.is_pointer(p.ctx$.ref(), pointer)) {
+            self.reject(id, "call_arg_type_mismatch", "expected a RawFn");
+            return null;
+        }
+        _ target = self.callable_view(p, pointer, false);
+        return self.wrap_callable(p, body, block$.get(), id, target, v);
+    }
+
+    ir.Type? entry_type(self, convert.Pipeline& p, ir.Type t) {
+        if sema.callable_pointer(p.ctx$.ref(), t) is .some(pointer) { return pointer; }
+        _ inner = if p.referent(t) is .some(r) { r } else { mem.boxed(p.ctx$.ref(), t) };
+        guard inner is .some(view) else { return null; }
+        if p.referent(t) != null && mem.boxed(p.ctx$.ref(), view) is .some(item)
+            && sema.callable_once(p.ctx$.ref(), item) != null {
+            return sema.callable_pointer(p.ctx$.ref(), item);
+        }
+        if (sema.callable_once(p.ctx$.ref(), view) == null) { return null; }
+        return sema.callable_pointer(p.ctx$.ref(), view);
+    }
+
     /// 通过存储路径调用函数值时，由该位置的指针类型决定签名。
     ir.Type? callable_path(self, convert.Pipeline& p, ir.Body& body, Bound base, ast.AstRange rest) {
-        guard self.path_type(p, body, base, rest, false) is .some(t)
-            && func.is_pointer(p.ctx$.ref(), t) else { return null; }
-        return t;
+        guard self.path_type(p, body, base, rest, false) is .some(t) else { return null; }
+        return self.entry_type(p, t);
     }
 
     Bool call_context(Self&! self, ast.AstId id, FunctionScope& locals, Bool requires_unsafe) {
@@ -10206,8 +10310,64 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.CallData call
     ) {
-        guard self.expression(p, body, block, locals, call.callee, null) is .some(value) else { return null; }
-        return self.call_pointer(p, body, block, locals, id, call, value, null);
+        guard self.expression(p, body, block, locals, call.callee, null, .place) is .some(value) else { return null; }
+        _ t = self.subject_type(p, body, value);
+        if mem.boxed(p.ctx$.ref(), t) is .some(view) && sema.callable_once(p.ctx$.ref(), view) is .some(once) {
+            return self.call_owner(p, body, block, locals, id, call, value, once);
+        }
+        guard self.call_entry(p, body, block$.get(), locals, call.callee, value) is .some(entry) else { return null; }
+        return self.call_pointer(p, body, block, locals, id, call, entry, null);
+    }
+
+    /// 重复调用保留拥有者。一次性调用先转交所有权，临时拥有者和已消费的拥有者都在调用后释放。
+    ir.Value? call_owner(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
+        ast.AstId id, ast.CallData call, ir.Value value, Bool once
+    ) {
+        _ loc = self.location(call.callee);
+        ir.Value owner! = value;
+        if (once) {
+            guard self.consume(p, body, block$.get(), call.callee, value, locals) is .some(v) else { return null; }
+            owner = v;
+        }
+        _ temporary = p.element(body.type_of(owner)) == null;
+        _ slot = self.addressable(p, body, block$.get(), owner, loc);
+        _ address = p.pointee(body, block$.get(), slot, loc);
+        _ view = self.read(p, body, block$.get(), address, loc);
+        _ entry = p.extract(body, block$.get(), view, 0, loc);
+        _ result = self.call_pointer(p, body, block, locals, id, call, entry, null);
+        if (temporary && result != null && !self.drop_now(p, body, block, slot, loc)) { return null; }
+        return result;
+    }
+
+    /// Fn 的调用只读入口。FnOnce 要对原位置发出移动，供控制流上的初始化检查使用。
+    ir.Value? call_entry(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, FunctionScope& locals,
+        ast.AstId id, ir.Value value
+    ) {
+        _ loc = self.location(id);
+        ir.Value slot! = value;
+        _ t = self.subject_type(p, body, value);
+        if p.referent(t) is .some(view) && mem.boxed(p.ctx$.ref(), view) is .some(item)
+            && sema.callable_once(p.ctx$.ref(), item) != null {
+            self.reject(id, "owned_closure_ref_call_requires_ref", "borrow the callable through the owner first");
+            return null;
+        }
+        if p.referent(t) is .some(view) && sema.callable_once(p.ctx$.ref(), view) != null {
+            _ reference = self.read(p, body, block, slot, loc);
+            slot = p.dereference(body, block, reference, loc);
+        }
+        guard sema.callable_once(p.ctx$.ref(), self.subject_type(p, body, slot)) is .some(once) else {
+            return self.read(p, body, block, value, loc);
+        }
+        if (once && p.referent(t) != null) {
+            self.reject(id, "fnonce_borrowed_call", "calling FnOnce consumes the callable");
+            return null;
+        }
+        _ view = if once { self.consume(p, body, block, id, slot, locals) }
+            else { self.read(p, body, block, slot, loc) };
+        guard view is .some(v) else { return null; }
+        return p.extract(body, block, v, 0, loc);
     }
 
     ir.Value? call_pointer(
@@ -10259,6 +10419,10 @@ public struct Frontend: Movable {
     ) {
         _ offset = args.len();
         _ count = actuals.length + offset;
+        if actuals.length >= 2 && self.unit().get(self.unit().child_at(actuals, actuals.length - 2)).data
+            is .call_arg(before) && before.trailing {
+            return self.reject(id, "multiple_trailing_closures_not_supported", "expected one trailing closure");
+        }
         if (count > f.params.length) { return self.arity_error(f, id); }
         if count < f.required && actuals.length != 0 {
             _ last = self.unit().child_at(actuals, actuals.length - 1);
@@ -10282,6 +10446,9 @@ public struct Frontend: Movable {
                     labeled = true;
                 }
                 if (n < args.len() || named.get(n - args.len()) != null) {
+                    if (actual.trailing) {
+                        return self.reject(arg, "duplicate_trailing_closure_argument", "callback supplied twice");
+                    }
                     _ at = if actual.label is .some(label) { label } else { arg };
                     return self.reject(at, "duplicate_named_argument", "argument supplied more than once");
                 }
@@ -10428,7 +10595,7 @@ public struct Frontend: Movable {
             writable$.set(g.mutable_binding);
             return self.global_address(p, body, block, index, target);
         }
-        if binding is .captured { self.capture_error(target); }
+        if binding is .captured(raw) { self.capture_error(target, raw); }
         if binding is .runtime { self.runtime_capture(locals, target); }
         return null;
     }
@@ -11271,6 +11438,9 @@ public struct Frontend: Movable {
             }
             if (body.block_count() == 0) { return self.lower_checked(p, body, output, requested); }
         }
+        if p.callable_escape(body) is .some(at) {
+            return self.reject_at(at, "stack_fn_escape", "a stack callable cannot outlive its frame");
+        }
         _ error = p.check_initialization(body);
         if error is .some(issue) { return self.initialization_error(issue); }
         ir.Value? destination! = null;
@@ -11647,7 +11817,7 @@ public struct Frontend: Movable {
 
     Bool bind_alias(Self&! self, convert.Pipeline&! p, names.Alias binding) {
         _ id = binding.path;
-        if self.unit().get(id).data is .named_type(named) && !string.equal(self.spelling(named.path), "RawFn") {
+        if self.unit().get(id).data is .named_type(named) && !self.callable_name(self.spelling(named.path)) {
             _ target = self.symbols.resolve(p.ctx$.ref(), self.graph, self.current, id);
             if target is .missing {
                 self.missing_name = true;
