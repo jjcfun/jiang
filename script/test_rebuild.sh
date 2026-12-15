@@ -482,6 +482,7 @@ cases="$cases|function/run/lambda_fn_(scalar_reference_capture|struct_capture|pa
 cases="$cases|constant/run/(global_const_closure|global_const_closure_drop|local_const_generic_closure)"
 cases="$cases|function/run/fnonce_capture_move"
 cases="$cases|constant/run/global_const_closure_generic|function/run/closure_generic_instances"
+cases="$cases|constant/fail/global_const_bodyless_call"
 cases="$cases|constant/fail/global_const_closure_(escape|external)"
 cases="$cases|function/run/lambda_fn_owned_(aggregate_escape|capture|owner_capture|owner_capture_move_drop)"
 cases="$cases|function/run/lambda_fn_owned_(owner_ref_callable_borrow|ref)"
@@ -672,6 +673,18 @@ if "$JIANGC" -o "$work/bad-const" test/rebuild/fail/const_assert.jiang 2>"$work/
 grep -qx comptime_assertion_failed "$work/const.err"
 grep -Eq 'const_assert.jiang:5:[0-9]+' "$work/const.err"
 test ! -e "$work/bad-const"
+
+# 仅发射 main、invoke 和被取址的 twice。求值包装函数的未执行分支没有运行期依赖。
+"$JIANGC" --emit-llvm -o "$work/reachable.ll" test/rebuild/run/comptime_reachable.jiang
+test "$(grep -c '^define internal ' "$work/reachable.ll")" -eq 3
+
+grep -Eq 'call i64 %v[0-9]+\(i64 1\)' "$work/reachable.ll"
+if grep -Eq '@(malloc|free|dprintf)' "$work/reachable.ll"; then exit 1; fi
+printf '%s\n' 'Int missing();' 'Int main() { missing() }' > "$work/missing.jiang"
+"$JIANGC" --check "$work/missing.jiang"
+if "$JIANGC" --emit-llvm -o "$work/missing.ll" "$work/missing.jiang" 2>"$work/missing.err"; then exit 1; fi
+grep -qx unsupported_syntax "$work/missing.err"
+test ! -e "$work/missing.ll"
 
 # 签名可以按需求出长度，不触发无关函数或不参与布局的常量。
 cat > "$work/extent.jiang" <<'EOF'
@@ -1275,7 +1288,13 @@ grep -Fq 'jiang.ownership.cast_slice(' "$work/cast.sema"
 grep -Fq 'core.mem.cast_slice(' "$work/cast.core"
 grep -Fq 'llvm.cast_slice(' "$work/cast.llvm"
 "$JIANGC" --emit-llvm -o "$work/cast.ll" "$cast_slice"
-grep -Fq 'ret { ptr, i64 } %v0' "$work/cast.ll"
+if grep -Fq 'ret { ptr, i64 } %v0' "$work/cast.ll"; then exit 1; fi
+# 同一函数也从运行期调用时，仍应生成零开销的转换。
+sed '/^Int main() {/a\
+    assert(marked(data[1..3]).length == 2);
+' "$cast_slice" > "$work/cast-runtime.jiang"
+"$JIANGC" --emit-llvm -o "$work/cast-runtime.ll" "$work/cast-runtime.jiang"
+grep -Fq 'ret { ptr, i64 } %v0' "$work/cast-runtime.ll"
 grep -Eq 'getelementptr \(i64, ptr @.jiang.g[0-9]+, i64 1\), i64 2' "$work/cast.ll"
 
 # 拥有者的清理在源方言按存活标记执行。后缀保留哨兵，任意区间不能伪造该保证。
