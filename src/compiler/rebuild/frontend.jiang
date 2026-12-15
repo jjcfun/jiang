@@ -208,6 +208,8 @@ struct FunctionScope: Movable {
     list.ArrayList<Binding> bindings!;
     list.ArrayList<ownership.loans.Scope> scopes!;
     specialization.BorrowUses borrows! = specialization.BorrowUses();
+    list.ArrayList<generics.DefaultCheck> default_checks! = list.ArrayList<generics.DefaultCheck>();
+    Bool defaults_checked! = false;
     list.ArrayList<captures.Requirement> pending_captures! = list.ArrayList<captures.Requirement>();
     map.WyHashMap<Int, ast.AstId> table_origins! = map.WyHashMap<Int, ast.AstId>();
     map.WyHashMap<Int, ir.Symbol> protocols! = map.WyHashMap<Int, ir.Symbol>();
@@ -4738,8 +4740,12 @@ public struct Frontend: Movable {
             }
             outer.bindings.add(Binding(name = binding, value = .deferred(value, c)));
         }
-        _ request = generics.Evaluation(expression = id, module_index = self.current, declaration = outer.instance,
-            local = parameter, in_unsafe = outer.in_unsafe);
+        // 自身声明由实际实例唯一确定，与调用点直接求值共用缓存。展开其他声明时还需区分被调绑定。
+        ir.Symbol? declaration = if self.active is .some(scope) && scope.binding != null {
+            outer.instance
+        } else { null };
+        _ request = generics.Evaluation(expression = id, module_index = self.current, declaration = declaration,
+            local = parameter, inferred = expected == null, in_unsafe = outer.in_unsafe);
         generics.Checked region! = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
             locals.drops.boundaries$.move(), locals.table_origins$.move(), request);
         region.template.capture_uses = locals.pending_captures$.move();
@@ -4885,6 +4891,7 @@ public struct Frontend: Movable {
     ) {
         generics.Checked checked! = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
             locals.drops.boundaries$.move(), locals.table_origins$.move());
+        checked.defaults = locals.default_checks$.move();
         checked.template.capture_uses = locals.pending_captures$.move();
         if !self.templates.get(index).rebuild
             && (!self.collect_calls(p, checked.template$.mut_ref(), locals.borrows$.ref())
@@ -5430,8 +5437,9 @@ public struct Frontend: Movable {
             return self.reject_at(loc, "invalid_comptime_region", "missing template evaluation");
         }
         _ id = request.expression;
+        // 与 evaluate_local 使用同一查询条件。推导出的结果类型不属于原始请求。
         _ key = EvaluationKey(instance = instance, declaration = request.declaration, expression = id.index,
-            expected = t, in_unsafe = request.in_unsafe);
+            expected = if request.inferred { null } else { t }, in_unsafe = request.in_unsafe);
         scalar.Constant value;
         if self.evaluated.get(key) is .some(cached) { value = cached$.get(); }
         else {
@@ -5523,7 +5531,8 @@ public struct Frontend: Movable {
 
     BodyResult? specialize_body(
         Self&! self, convert.Pipeline&! p, Declaration f, Output output,
-        generics.Template source, sema.Instance binding, Int checked, Declaration prototype
+        generics.Template source, sema.Instance binding, Int checked, Declaration prototype,
+        Int? parameter = null
     ) {
         BodyResult failed = .failed;
         list.ArrayList<ownership.Exit> exits! = list.ArrayList<ownership.Exit>();
@@ -5569,16 +5578,18 @@ public struct Frontend: Movable {
         }
         if (!self.bind_closures(p, checked, f.name, items$.mut_ref())) { return null; }
         specialization.Plan plan! = specialization.Plan.bound(
-            self.checked.ref_at(checked).template$.ref(), items, f.signature);
+            self.checked.ref_at(checked).template$.ref(), items, if parameter == null { f.signature } else { null });
         plan.borrows = borrows$.move();
         ir.Substitution mapping! = ir.Substitution(plan.arguments.inherited());
         _ initial = self.checked.ref_at(checked).template.storage$.ref();
         _ issue = initial.mismatch(p.ctx$.mut_ref(), mapping$.mut_ref());
         if (!self.check_literals(issue)) { return failed; }
         // 具体类型会改变回调携带的借用位置，替换类型无法重写契约中的位置编号。
-        if (p.substitute(prototype.call, mapping$.mut_ref()) != f.call) {
-            return null;
-        }
+        if parameter is .some(n) {
+            _ expected = p.ctx.input(p.ctx.signature(f.call), n);
+            _ formal = p.ctx.input(p.ctx.signature(prototype.call), n);
+            if (mapping.apply(p.ctx$.mut_ref(), formal) != expected) { return null; }
+        } else if (p.substitute(prototype.call, mapping$.mut_ref()) != f.call) { return null; }
         _ instance = func.symbol(p.ctx$.ref(), f.signature)$.some();
         _ status = self.resolve_plan(p, checked, plan$.mut_ref(), mapping$.mut_ref(), instance);
         if (status == .failed) { return failed; }
@@ -5596,6 +5607,11 @@ public struct Frontend: Movable {
         ir.Body body! = specialized;
         if (!exits.empty() && !self.clean_slots(p, body$.mut_ref(), checked, exits.slice())) { return failed; }
         ownership.loans.Scope[0] empty = [];
+        if (parameter != null) {
+            if (!self.validate(p, body$.mut_ref(), .check, empty[..], checked = checked)) { return failed; }
+            BodyResult validated = .checked;
+            return validated;
+        }
         if (!self.validate(p, body$.mut_ref(), output, empty[..], f, checked)) { return failed; }
         return BodyResult.ready(body);
     }
@@ -5633,23 +5649,31 @@ public struct Frontend: Movable {
             if (!self.check_template(p, scope.index)) { return .failed; }
             _ source = self.templates.get(scope.index);
             _ prototype = self.functions.get(source.prototype$.some());
-            // 默认表达式独立于函数体，即使所有调用都传入实参，也要对具体绑定进行检查。
+            // 独立验证默认表达式，包括显式传参的实例。绑定可能登记新区域，不能跨调用持有切片。
             if (!source.rebuild) {
-                for Int i in 0..f.params.length {
-                    if (f.parameters.optional(p.ctx$.ref(), i)
-                        && !self.check_default(p, f, i, self.unit().child_at(f.params, i))) { return .failed; }
+                _ owner = source.checked$.some();
+                for Int i in 0..self.checked.ref_at(owner).defaults.len() {
+                    _ entry = self.checked.ref_at(owner).defaults.get(i);
+                    _ n = entry.parameter;
+                    if self.specialize_body(p, f, .check, source, binding, entry.region, prototype, n) is .some(result) {
+                        if result is .failed { return .failed; }
+                    } else if (!self.check_default(p, f, n, self.unit().child_at(f.params, n))) { return .failed; }
                 }
             }
             if self.specialize_body(p, f, output, source, binding, source.checked$.some(), prototype) is .some(result) {
                 return result;
             }
+            return self.check_concrete(p, f, output, !source.rebuild);
         }
         return self.check_concrete(p, f, output);
     }
 
-    BodyResult check_concrete(Self&! self, convert.Pipeline&! p, Declaration f, Output output) {
+    BodyResult check_concrete(
+        Self&! self, convert.Pipeline&! p, Declaration f, Output output, Bool defaults_checked = false
+    ) {
         ir.Body body! = self.function_body(p, f);
         FunctionScope locals! = FunctionScope(p.ctx.output(p.ctx.signature(f.call), 0));
+        locals.defaults_checked = defaults_checked;
         if (!self.build_checked(p, f, body$.mut_ref(), output, locals$.mut_ref())) { return .failed; }
         return .ready(body);
     }
@@ -10978,9 +11002,9 @@ public struct Frontend: Movable {
     }
 
     /// 默认实参在被调声明的模块中展开，不能捕获调用者的局部变量。
-    ir.Value? default_argument(
+    ir.Value? default_expression(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, Declaration f, Int n, ast.AstId id,
-        specialization.BorrowUses&! uses, list.ArrayList<ownership.loans.Scope>&! scopes
+        FunctionScope&! scope
     ) {
         _ unit = self.graph.unit(f.owner);
         _ param = unit.child_at(f.params, n);
@@ -11011,19 +11035,14 @@ public struct Frontend: Movable {
         }
         _ previous = self.current;
         self.current = f.owner;
-        FunctionScope scope! = FunctionScope(t);
+        scope.result = t;
         scope.record = f.record;
         scope.instance = func.symbol(p.ctx$.ref(), f.signature);
         _ prior = self.method_subject;
         _ group = self.body_group;
         self.body_group = f.extension;
         self.method_subject = self.body_subject(p, f);
-        _ first_value = body.value_count();
-        _ first_op = body.operation_count();
-        // 局部变量不可见，作用域的操作区间和存储编号仍相对于同一个函数体。
-        scope.scopes = scopes.take();
-        _ result = self.expression(p, body, block, scope$.mut_ref(), expr, t);
-        scopes$.set(scope.scopes$.move());
+        _ result = self.expression(p, body, block, scope, expr, t);
         self.body_group = group;
         self.method_subject = prior;
         if result is .some(value) && body.type_of(value) != t {
@@ -11038,26 +11057,52 @@ public struct Frontend: Movable {
         if (!scope.table_origins.empty() || !scope.protocols.empty() || !scope.pending_captures.empty()) {
             self.require_rebuild();
         }
-        uses.include_default(scope.borrows$.ref(), body, first_value, first_op);
+        return result;
+    }
+
+    /// 省略实参时在调用点展开。词法名字隔离，存储编号和作用域区间属于调用者。
+    ir.Value? default_argument(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, Declaration f, Int n, ast.AstId id,
+        FunctionScope&! caller
+    ) {
+        _ first_value = body.value_count();
+        _ first_op = body.operation_count();
+        FunctionScope scope! = FunctionScope(null);
+        scope.scopes = caller.scopes.take();
+        _ result = self.default_expression(p, body, block, f, n, id, scope$.mut_ref());
+        caller.scopes = scope.scopes$.move();
+        if (result != null) { caller.borrows.include_default(scope.borrows$.ref(), body, first_value, first_op); }
         return result;
     }
 
     /// 即使所有调用都显式传参，也要验证声明中的默认表达式。独立区域只检查，不执行副作用。
-    Bool check_default(Self&! self, convert.Pipeline&! p, Declaration f, Int n, ast.AstId id) {
+    Bool check_default(
+        Self&! self, convert.Pipeline&! p, Declaration f, Int n, ast.AstId id,
+        list.ArrayList<generics.DefaultCheck>&!? definitions = null
+    ) {
         _ loc = self.location(id);
         ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.initializer, loc);
         ir.Type[0] empty = [];
         _ region = body.region(body.root(), 0);
         ir.Block block! = body.add_block(region, empty[..]);
-        specialization.BorrowUses uses! = specialization.BorrowUses();
-        list.ArrayList<ownership.loans.Scope> scopes! = list.ArrayList<ownership.loans.Scope>();
-        _ result = self.default_argument(p, body$.mut_ref(), block$.mut_ref(), f, n, id, uses$.mut_ref(),
-            scopes$.mut_ref());
+        _ start = self.record_uses.len();
+        FunctionScope locals! = FunctionScope(null);
+        _ result = self.default_expression(p, body$.mut_ref(), block$.mut_ref(), f, n, id, locals$.mut_ref());
         guard result is .some(value) else { return false; }
         ir.Value[1] args = [value];
         _ ret = p.ret(body.type_of(value));
         body.append(p.ctx$.ref(), block, ret, args[..], loc);
-        return self.validate(p, body$.mut_ref(), .check, scopes.slice());
+        if definitions$.move() is .some(entries) && f.scope is .some(scope) && scope.binding == null
+            && self.definition_template() == scope.index {
+            ownership.initialization.Paths moves! = ownership.initialization.Paths();
+            if (!self.validate(p, body$.mut_ref(), .check, locals.scopes.slice(), moves = moves$.mut_ref())) {
+                return false;
+            }
+            entries.add(generics.DefaultCheck(parameter = n, region = self.checked.len()));
+            self.record_definition(p, scope.index, f, body, locals, moves$.ref(), start);
+            return true;
+        }
+        return self.validate(p, body$.mut_ref(), .check, locals.scopes.slice());
     }
 
     /// 传参和返回时重新读取独占引用的内部来源。调用可能写回字段时，已存在的独占实参
@@ -11775,8 +11820,7 @@ public struct Frontend: Movable {
             if slots.supplied(n) is .some(value) { args.add(value); continue; }
             // 内建操作可用缺省操作数表示尾部默认值，无需在成功路径构造空字符串。
             if (omit_defaults && n >= f.parameters.required && n + 1 == f.params.length) { break; }
-            guard self.default_argument(p, body, block, f, n, id, locals.borrows$.mut_ref(),
-                locals.scopes$.mut_ref()) is .some(value) else { return false; }
+            guard self.default_argument(p, body, block, f, n, id, locals) is .some(value) else { return false; }
             args.add(value);
         }
         return true;
@@ -12694,7 +12738,8 @@ public struct Frontend: Movable {
                 continue;
             }
             guard self.unit().get(id).data is .param(param) else { return self.unsupported(id); }
-            if (param.default_value != null && !self.check_default(p, f, i, id)) { return false; }
+            if (!locals.defaults_checked && param.default_value != null
+                && !self.check_default(p, f, i, id, locals.default_checks$.mut_ref())) { return false; }
             _ arg = body.argument(block, i);
             if (i == 0 && f.constructor) {
                 // 构造目标归调用方持有。深度 -1 的项参与覆盖，跳过本函数各层作用域的退出清理。

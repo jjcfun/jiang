@@ -1808,6 +1808,12 @@ src=test/rebuild/run/specialization_default_borrow.jiang
 "$JIANGC" --dump-resolution -o "$work/default-borrow.ir" "$src"
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/default-borrow.ir")" -eq 1
 
+# 两个声明的独立验证区域和一个省略实参的调用点各推导一次。
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@width' "$work/default-borrow.ir")" -eq 3
+src=test/rebuild/run/specialization_default_regions.jiang
+"$JIANGC" --dump-resolution -o "$work/default-regions.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@width' "$work/default-regions.ir")" -eq 1
+
 # 取址目标变化只重新推导消费该借用的调用，三个外围模板各推导一次。
 src=test/rebuild/run/specialization_reborrow.jiang
 "$JIANGC" --dump-resolution -o "$work/reborrow.ir" "$src"
@@ -2414,10 +2420,10 @@ for kind in variant optional tag; do
 done
 
 # 两个实例分别求值一次。默认参数中的局部常量与显式块是两个独立的请求。
-for kind in env field frame; do
+for kind in env inferred field frame; do
   "$JIANGC" --dump-comptime -o "$work/$kind.ir" "test/rebuild/run/comptime_cache_$kind.jiang"
   case "$kind" in
-    env) count=4 ;;
+    env|inferred) count=4 ;;
     field) count=2 ;;
     frame) count=1 ;;
   esac
