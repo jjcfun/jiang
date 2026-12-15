@@ -1770,6 +1770,15 @@ test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/array-element.ir"
 grep -Fq '@drop::@T' "$work/array-element.sema"
 if grep -Fq 'jiang.ownership.drop(' "$work/array-element.sema"; then exit 1; fi
 
+# 复合元素的布局按依赖绑定，三个定义的内部调用各推导一次。
+src=test/rebuild/run/specialization_array_composite.jiang
+"$JIANGC" --dump-resolution -o "$work/array-composite.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/array-composite.ir")" -eq 3
+
+src=test/rebuild/run/specialization_array_composite_drop.jiang
+"$JIANGC" --dump-resolution -o "$work/array-composite-drop.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/array-composite-drop.ir")" -eq 1
+
 # 记录构造、借用、字段覆盖和自定义析构共享同一份已检查的参数化定义。
 src=test/rebuild/run/specialization_heap_fields.jiang
 "$JIANGC" --dump-resolution -o "$work/heap-fields.ir" "$src"
