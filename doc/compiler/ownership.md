@@ -34,6 +34,9 @@
 [混合权限](../../test/rebuild/run/specialization_permissions.jiang)按 SSA 值绑定。局部共享绑定沿用共享类型，
 直接推导实参可保留原独占权限。克隆时同步结果和使用者签名，按声明绑定及操作签名复用推导答案。
 已有共享借用仍存活时，[独占调用](../../test/rebuild/fail/specialization_permissions_conflict.jiang)报冲突。
+若入口参数槽的每次使用都是已登记的取址，绑定普通独占引用时可[共用一次解引用](../../test/rebuild/run/specialization_permissions_pair.jiang)。
+每次借用仍保留自己的权限和最后使用点。遇到[分支写回](../../test/rebuild/run/specialization_parameter_rebind.jiang)、
+移动或其他访问时保留原槽。
 [重复调用](../../test/rebuild/run/specialization_reborrow_calls.jiang)共享类型推导结果，各调用仍按原顺序执行。
 [语言设计](../language-design.md)区分源码拼写和泛型归一化。源码禁止直接写出 `&&`、`^^`、`^&` 或 `&^`。
 泛型替换产生的重复同类句柄可以合并，混合的 `^` 和 `&` 必须报错。

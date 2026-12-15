@@ -1836,6 +1836,14 @@ src=test/rebuild/run/specialization_permissions_pair.jiang
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/permissions-pair.ir")" -eq 1
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@pair,' "$work/permissions-pair.ir")" -eq 4
 
+# 两个只用于取址的参数各投影一次，分支可能改写的参数继续从槽读取。
+"$JIANGC" --dump-sema -o "$work/permissions-pair.sema" "$src"
+test "$(grep -Fc 'jiang.ownership.deref(' "$work/permissions-pair.sema")" -eq 2
+if grep -Fq 'jiang.ownership.reborrow_slot(' "$work/permissions-pair.sema"; then exit 1; fi
+src=test/rebuild/run/specialization_parameter_rebind.jiang
+"$JIANGC" --dump-sema -o "$work/rebind.sema" "$src"
+grep -Fq 'jiang.ownership.reborrow_slot(' "$work/rebind.sema"
+
 # 三个模板调用点，两个需要重借用的实例各有两种签名。每个实例仍保留三个调用。
 src=test/rebuild/run/specialization_reborrow_calls.jiang
 "$JIANGC" --dump-resolution -o "$work/reborrow-calls.ir" "$src"
