@@ -629,6 +629,10 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 已定型实参、结果上下文和字面量默认类型依次填充未绑定的槽。具名参数按形参位置匹配，保留源码顺序。
 绑定完整后原地转为 `jiang.sema.inferred_call` 并附上实例键。信息不足时保留请求。
 推导本身不执行实参，也不决定重载胜者。
+[上下文匹配](../../src/compiler/dialect/jiang/sema/matching.jiang)确定数组元素、函数引用和枚举成员的目标。
+[重载决议](../../src/compiler/dialect/jiang/sema/overload.jiang)从 `jiang.sema.overload` 读取可行候选。
+每项记录声明符号、成员优先级、实例键和按源码顺序排列的匹配分数。普通函数用 0 表示无实例。
+唯一胜者将原操作改写为 `jiang.sema.selected_call`，验证器从候选集复算结果。歧义保留原请求。
 [泛型方法](../../test/rebuild/run/generic_method_demand.jiang)的声明位于接收者符号下。
 方法实参只绑定方法自己的形参，接收者绑定提供外层类型与常量。`value.method(args...)` 自动传入 `self`，
 [`Type.method(receiver, args...)`](../../test/rebuild/run/generic_method_explicit.jiang) 从首个实参绑定 `self`。

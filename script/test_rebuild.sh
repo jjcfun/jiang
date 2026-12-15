@@ -223,7 +223,7 @@ cases="$cases|import/fail/(alias_star_(namespace_path_private|private)|import_st
 cases="$cases|literal/run/integer_literals_and_switch"
 cases="$cases|aggregate/fail/(empty_array_literal|array_literal_element_type_mismatch)"
 cases="$cases|aggregate/fail/array_length_inference_(element_type_mismatch|requires_array_initializer)"
-cases="$cases|function/fail/empty_array_call_(length|nested_element)"
+cases="$cases|function/fail/empty_array_call_(length|nested_element|unbound_generic)"
 cases="$cases|runtime/run/global_array_variable_index"
 cases="$cases|runtime/run/fixed_array_open_slice|control_flow/check/for_in_slice"
 cases="$cases|type/check/(slice_expr|type_info_implicit_ops)|type/fail/plain_array_to_sentinel_slice"
@@ -1285,6 +1285,11 @@ grep -Eq 'inferred_call.*@measure,.*typed<2, .*ui<8>, 1, .*sindex.*arguments<.*s
 "$JIANGC" --dump-resolution -o "$calls" test/rebuild/run/generic_method_context.jiang
 grep -Eq 'inferred_call.*@Ops::@empty,.*expected<.*sindex.*arguments<.*sindex' "$calls"
 grep -Eq 'inferred_call.*@Ops::@pick,.*defaults<3, .*sindex.*arguments<.*ui<8>>' "$calls"
+"$JIANGC" --dump-resolution -o "$calls" test/rebuild/run/overload_numeric.jiang
+grep -Eq 'selected_call.*candidate<@read, 2, 0, 2>.*candidate<@read.1, 2, 0, 2>.*candidate<@read.2, 2, 0, 4>$' "$calls"
+"$JIANGC" --dump-resolution -o "$calls" test/rebuild/run/overload_context.jiang
+grep -Fq 'selected_call() #jiang.sema.overloads<#jiang.sema.candidate<@add, 2, 0, 2, 2>>' "$calls"
+if grep -Fq 'jiang.sema.overload(' "$calls"; then exit 1; fi
 nominal="$work/nominal.ir"
 "$JIANGC" --dump-resolution -o "$nominal" test/rebuild/run/where_shape_extension.jiang
 grep -Eq 'nominal_instance.*nominal<@Pair::@instance.*arguments<.*const_arg<.*bits\(42\)' "$nominal"
