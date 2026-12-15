@@ -129,7 +129,7 @@ done
   `jiang.sema.alias_path` 变为 `jiang.sema.alias_bound`。接收者、发起模块和作用域随查询保存。
   `jiang.sema.member` 找到可见重载组后原位改写为 `jiang.sema.member_set`，保留结果身份和源码位置。
   方法查询记录限定名、本次匹配的特化和外层提供的实现。方言按接收者展开扩展作用域，
-  直接导入后只沿公开导入传播。导入变化后可重查同一操作。前端仍同步发起查询并驱动泛型推断。
+  直接导入后只沿公开导入传播。导入变化后可重查同一操作。前端仍同步发起查询并收集实参类型。
   结构体、枚举布局与签名共享声明队列。缺少名称时按模块和拼写等待，缺少布局或泛型原型时按符号等待。
   `jiang.sema.declaration` 完成后变为 `jiang.sema.declared`，保存已解析的布局或函数签名。
   `jiang.sema.implements` 记录具体实现、泛型模式和特化实例。声明可同时等待多个依赖，
@@ -615,6 +615,9 @@ IR 框架提供会话内的方言登记与函数体构造。
 从值实参和返回上下文推导、内建移动与复制约束。形参符号隶属于声明。
 `Instance.key` 驻留声明和有序实参，类型槽存类型，常量槽存类型和完整的常量值。
 跨模块别名、编译期调用和运行期调用共享实例身份。
+查询图中的 `jiang.sema.nominal_instance` 将结构体或枚举的实例符号关联到完整实例键。
+[类型匹配](../../src/compiler/dialect/jiang/sema/inference.jiang)按声明与有序实参递归推导。
+调用推导收集类型线索，扩展和构造器的精确匹配还检查重复捕获、数组长度与哨兵。
 [泛型方法](../../test/rebuild/run/generic_method_demand.jiang)的声明位于接收者符号下。
 方法实参只绑定方法自己的形参，接收者绑定提供外层类型与常量。`value.method(args...)` 自动传入 `self`，
 [`Type.method(receiver, args...)`](../../test/rebuild/run/generic_method_explicit.jiang) 从首个实参绑定 `self`。

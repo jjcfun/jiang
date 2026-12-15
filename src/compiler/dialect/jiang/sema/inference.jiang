@@ -1,0 +1,236 @@
+#doc(module)
+    在语义方言内匹配类型和常量实参。普通调用只收集线索，精确匹配还检查构造器和每次重复捕获。
+#end
+
+import ir;
+import mem;
+import aggregate;
+alias generic = import "./generics.jiang";
+alias params = import "./parameters.jiang";
+alias matching = import "./matching.jiang";
+alias patterns = import "./patterns.jiang";
+alias map = import "../../../support/map.jiang";
+alias string = import "../../../support/string.jiang";
+
+/// 把已确定的数组长度与哨兵按声明类型还原为常量实参。符号数组保留原始形参身份。
+params.DependentArray? array(ir.Context&! ctx, ir.Type word, ir.Type actual) {
+    if params.DependentArray.decode(ctx, actual) is .some(shape) { return shape; }
+    guard aggregate.ArrayType.decode(ctx, actual) is .some(a) else { return null; }
+    _ d = ctx.dialect(0, "jiang.sema");
+    guard params.ConstArg.literal(ctx, d, word, UInt64(a.length)) is .some(count) else { return null; }
+    params.ConstArg? tail! = null;
+    if a.sentinel is .some(value) {
+        tail = params.ConstArg.from_data(ctx, d, a.element, value);
+        if (tail == null) { return null; }
+    }
+    return params.DependentArray(element = a.element, count = count, sentinel = tail);
+}
+
+mem.Slice? slice(ir.Context& ctx, ir.Type t) {
+    if mem.Slice.decode(ctx, t) is .some(view) { return view; }
+    return mem.Slice.owned(ctx, t);
+}
+
+/// 切片携带具体常量或未绑定的声明符号。捕获时恢复元素类型，交给公共实例校验。
+params.ConstArg? sentinel(ir.Context&! ctx, mem.Slice view) {
+    guard view.sentinel is .some(tail) else { return null; }
+    _ d = ctx.dialect(0, "jiang.sema");
+    return params.ConstArg.from_data(ctx, d, view.element, tail);
+}
+
+struct Nominal: Copyable {
+    ir.Symbol source;
+    ir.Attribute? arguments;
+}
+
+/// 只索引声明身份和查询图里已驻留的实参。模板本身没有绑定，不能按字段布局展开。
+public struct TypeMatcher: Movable {
+    ir.OperationName op;
+    map.WyHashMap<Int, Nominal> entries! = map.WyHashMap<Int, Nominal>();
+
+    public TypeMatcher define(ir.Context&! ctx, ir.Dialect d) {
+        return TypeMatcher(op = generic.define_nominal(ctx, d));
+    }
+
+    public Void prototype(Self&! self, ir.Symbol symbol) {
+        self.entries.set(symbol.index, Nominal(source = symbol, arguments = null));
+    }
+
+    public Void register(
+        Self&! self, ir.Context&! ctx, ir.Body&! graph, ir.Block block, ir.Symbol symbol,
+        ir.Attribute instance, ir.Location loc
+    ) {
+        _ d = ctx.signature(self.op).dialect;
+        ir.Parameter[1] id = [.symbol_ref(symbol)];
+        ir.Attribute[2] attrs = [ctx.attribute(d, "nominal", id[..]), instance];
+        ir.Value[0] empty = [];
+        _ op = graph.append(ctx, block, self.op, empty[..], loc, attrs[..]);
+        guard ctx.arguments(graph.attrs(op)[1])[1] is .attribute(args) else { assert(false); return; }
+        self.entries.set(symbol.index, Nominal(source = ctx.scope(symbol)$.some(), arguments = args));
+    }
+
+    Nominal? lookup(self, ir.Context& ctx, ir.Type t) {
+        if (self.entries.empty()) { return null; }
+        ir.Symbol symbol;
+        if aggregate.identity(ctx, t) is .some(record) { symbol = record; }
+        else if aggregate.tag_of(ctx, t) is .some(tag) { symbol = tag.symbol; }
+        else { return null; }
+        if self.entries.get(symbol.index) is .some(entry) { return entry$.get(); }
+        return null;
+    }
+
+    /// 实例按声明顺序匹配。常量槽已按声明类型编码，推导调用时只从类型槽收集线索。
+    Bool match_nominal(
+        self, ir.Context&! ctx, matching.Rules& rules, generic.Inference&! capture,
+        ir.Attribute left, ir.Attribute right, Bool exact
+    ) {
+        _ count = ctx.arguments(left).length;
+        if (count != ctx.arguments(right).length) { return false; }
+        for Int i in 0..count {
+            _ x = ctx.arguments(left)[i];
+            _ y = ctx.arguments(right)[i];
+            if x is .type_ref(a) && y is .type_ref(b) {
+                if (!self.match_type(ctx, rules, capture, a, b, exact) && exact) { return false; }
+            } else if (exact && !capture.capture(ctx, x, y)) { return false; }
+        }
+        return true;
+    }
+
+    /// 声明阶段可用模式自身推导，实际接收者必须属于同一模板，且按位置匹配全部实参。
+    Bool match_arguments(
+        self, ir.Context&! ctx, matching.Rules& rules, generic.Inference&! capture,
+        ir.Type pattern, ir.Symbol symbol, ir.Type actual
+    ) {
+        ir.Attribute? binding! = null;
+        _ count = ctx.arguments(pattern).length - 1;
+        if (pattern != actual) {
+            guard self.lookup(ctx, actual) is .some(entry) && entry.source == symbol
+                && entry.arguments is .some(args) && ctx.arguments(args).length == count else { return false; }
+            binding = args;
+        }
+        _ d = ctx.dialect_of(pattern);
+        for Int i in 0..count {
+            _ arg = ctx.arguments(pattern)[i + 1];
+            _ value = if binding is .some(b) { ctx.arguments(b)[i] } else { arg };
+            if arg is .type_ref(t) && value is .type_ref(u) {
+                if (!self.match_type(ctx, rules, capture, t, u, true)) { return false; }
+                continue;
+            }
+            if (patterns.wildcard(ctx, arg)) { continue; }
+            if binding != null && params.ConstArg.decode(ctx, d, value) is .some(c)
+                && patterns.literal_matches(ctx, arg, c) is .some(ok) {
+                if (!ok) { return false; }
+                continue;
+            }
+            if (!capture.capture(ctx, arg, value)) { return false; }
+        }
+        return true;
+    }
+
+    /// 调用推导只收集类型线索。扩展匹配还要求每层构造器、常量和重复形参一致。
+    public Bool match_type(
+        self, ir.Context&! ctx, matching.Rules& rules, generic.Inference&! inference,
+        ir.Type pattern, ir.Type actual, Bool exact = false
+    ) {
+        if exact {
+            _ shape = patterns.shape(ctx, pattern);
+            if shape is .any { return true; }
+            if shape is .nominal(symbol) {
+                return self.match_arguments(ctx, rules, inference, pattern, symbol, actual);
+            }
+            if shape is .any_length(element, tail) {
+                if (pattern == actual) { return self.match_type(ctx, rules, inference, element, element, true); }
+                guard array(ctx, rules.word, actual) is .some(a) else { return false; }
+                ir.Parameter? actual_tail = if a.sentinel is .some(s) { s.data(ctx) } else { null };
+                if (tail != actual_tail) { return false; }
+                return self.match_type(ctx, rules, inference, element, a.element, true);
+            }
+        }
+        if params.parameter_symbol(ctx, pattern) is .some(symbol) {
+            return inference.capture(ctx, .symbol_ref(symbol), .type_ref(actual));
+        }
+        if self.lookup(ctx, pattern) is .some(left) {
+            guard left.arguments is .some(a) && self.lookup(ctx, actual) is .some(right)
+                && left.source == right.source && right.arguments is .some(b) else { return pattern == actual; }
+            return self.match_nominal(ctx, rules, inference, a, b, exact);
+        }
+        if exact && params.DependentArray.decode(ctx, pattern) is .some(shape) {
+            return self.match_array(ctx, rules, inference, shape, actual);
+        }
+        // C& 和 C^ 的具体切片句柄都将元素与哨兵放在同一层。推导 C 时还原裸切片身份。
+        if slice(ctx, actual) is .some(view) {
+            _ owner = mem.Slice.owned(ctx, actual) != null;
+            _ referent = rules.referent;
+            ir.Type? base = if owner { mem.boxed(ctx, pattern) }
+                else if !exact { referent(ctx$.ref(), pattern) } else { null };
+            if base is .some(formal) {
+                _ slice = mem.Slice(element = view.element, writable = false, sentinel = view.sentinel);
+                _ borrowed = slice.type_of(ctx);
+                _ element = params.unsized_array(ctx, borrowed);
+                return self.match_type(ctx, rules, inference, formal, element, exact);
+            }
+        }
+        if (ctx.dialect_of(pattern).index != ctx.dialect_of(actual).index
+            || !string.equal(ctx.type_name(pattern), ctx.type_name(actual))) { return false; }
+        if exact && slice(ctx, pattern) is .some(a) && a.symbolic() {
+            guard slice(ctx, actual) is .some(b) && a.writable == b.writable
+                && self.match_type(ctx, rules, inference, a.element, b.element, true)
+                && sentinel(ctx, a) is .some(x) && sentinel(ctx, b) is .some(y) else { return false; }
+            return inference.constant(ctx, x, y);
+        }
+        _ count = ctx.arguments(pattern).length;
+        if (count != ctx.arguments(actual).length) { return false; }
+        for Int i in 0..count {
+            _ x = ctx.arguments(pattern)[i];
+            _ y = ctx.arguments(actual)[i];
+            if x is .type_ref(a) && y is .type_ref(b) {
+                if (!self.match_type(ctx, rules, inference, a, b, exact) && exact) { return false; }
+            } else if (exact && x != y) { return false; }
+        }
+        return true;
+    }
+
+    /// 未绑定长度的数组和具体数组分属两个方言。匹配时只读取类型中的逻辑长度和哨兵。
+    Bool match_array(
+        self, ir.Context&! ctx, matching.Rules& rules, generic.Inference&! inference,
+        params.DependentArray pattern, ir.Type actual
+    ) {
+        guard array(ctx, rules.word, actual) is .some(value)
+            && (pattern.sentinel == null) == (value.sentinel == null)
+            && self.match_type(ctx, rules, inference, pattern.element, value.element, true)
+            && inference.constant(ctx, pattern.count, value.count) else { return false; }
+        if pattern.sentinel is .some(tail) {
+            return inference.constant(ctx, tail, value.sentinel$.some());
+        }
+        return true;
+    }
+
+    /// 正等式反复补充未绑定的形参。声明时用模式自身检查可推导性，调用时再用负等式过滤完整绑定。
+    public generic.Instance? extension_binding(
+        self, ir.Context&! ctx, matching.Rules& rules, ir.Attribute decl, patterns.Tests tests,
+        ir.Type pattern, ir.Type actual, Bool declaration = false
+    ) {
+        generic.Inference capture! = generic.Inference(ctx, decl);
+        if (!self.match_type(ctx, rules, capture$.mut_ref(), pattern, actual, true)) { return null; }
+        _ end = tests.count(ctx);
+        Int prior! = -1;
+        while prior != capture.filled && end > 0 {
+            prior = capture.filled;
+            for Int i in 0..end {
+                _ test = tests.get(ctx, i);
+                guard test.positive && capture.captured(ctx, test.formal) is .some(t) else { continue; }
+                _ value = if declaration { test.expected } else { t };
+                if (!self.match_type(ctx, rules, capture$.mut_ref(), test.expected, value, true)) { return null; }
+            }
+        }
+        guard capture.bind(ctx) is .some(binding) else { return null; }
+        if (declaration) { return binding; }
+        for Int i in 0..end {
+            _ test = tests.get(ctx, i);
+            if (test.positive) { continue; }
+            guard capture.captured(ctx, test.formal) is .some(t) else { return null; }
+            if (self.match_type(ctx, rules, capture$.mut_ref(), test.expected, t, true)) { return null; }
+        }
+        return binding;
+    }
+}

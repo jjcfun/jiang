@@ -1276,6 +1276,14 @@ grep -Eq 'alias_bound.*#jiang.sema.next, #jiang.sema.selected, #jiang.sema.value
 test "$(grep -c 'module_selection.*selected_module' "$work/aliases.ir")" -eq 3
 if grep -Fq 'jiang.sema.declaration(' "$work/aliases.ir"; then exit 1; fi
 if grep -Fq 'jiang.sema.alias_path(' "$work/aliases.ir"; then exit 1; fi
+nominal="$work/nominal.ir"
+"$JIANGC" --dump-resolution -o "$nominal" test/rebuild/run/where_shape_extension.jiang
+grep -Eq 'nominal_instance.*nominal<@Pair::@instance.*arguments<.*const_arg<.*bits\(42\)' "$nominal"
+grep -Eq 'nominal_instance.*nominal<@Wrap::@instance.*arguments<.*record<@Pair::@instance' "$nominal"
+"$JIANGC" --dump-resolution -o "$nominal" test/rebuild/run/generic_sum_nested.jiang
+for width in 16 32; do
+    grep -Eq "nominal_instance.*nominal<@Choice::@instance.*arguments<!core.arith.ui<$width>" "$nominal"
+done
 members=test/rebuild/run/extension_priority.jiang
 "$JIANGC" --function main --dump-resolution -o "$work/members.ir" "$members"
 grep -Eq 'receiver.*#jiang.sema.methods<0, #jiang.sema.selected<@extend.0::@instance' "$work/members.ir"
