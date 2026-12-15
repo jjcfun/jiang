@@ -129,6 +129,9 @@ done
   `jiang.sema.alias_path` 变为 `jiang.sema.alias_bound`。接收者、发起模块和作用域随查询保存。
   `jiang.sema.member` 找到可见重载组后原位改写为 `jiang.sema.member_set`，保留结果身份和源码位置。
   成员查询支持重查同一操作。前端仍同步发起成员查找、展开扩展作用域并驱动泛型推断。
+  结构体、枚举布局与签名共享声明队列。缺少名称时按模块和拼写等待，缺少布局或泛型原型时按符号等待。
+  `jiang.sema.declaration` 完成后变为 `jiang.sema.declared`，保存已解析的布局或函数签名。
+  复杂约束尚未细分依赖，仍随声明表变化重试。常量求值和字段布局的递归检查继续由前端驱动。
   `convert_partial` 可以暂留没有规则的原始操作，规则生成的操作必须合法化。进入 Core 和 LLVM 仍用完整转换。
 - [文件加载器](../../src/compiler/rebuild/modules.jiang)按导入方所在目录解析文件，按规范路径去重。
   每批先收集静态导入图，再登记新增模块的声明和签名，因此文件导入环可以调用彼此的函数。

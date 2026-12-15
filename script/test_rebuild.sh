@@ -1258,6 +1258,12 @@ test ! -e "$work/no-global"
 
 deferred=test/rebuild/run/deferred.jiang
 "$JIANGC" --function choose --dump-sema -o "$work/deferred.sema" "$deferred"
+decls="$work/declarations.ir"
+"$JIANGC" --dump-resolution -o "$decls" test/rebuild/run/extent_dependency.jiang
+grep -Eq 'declared.*record_layout<0, @Wrapper>.*layout<.*array<.* 2>' "$decls"
+grep -Eq 'declared.*record_layout<1, @Header>.*layout<.*array<.* 2>' "$decls"
+grep -Eq 'declared.*signature.*#core.func.signature<@compute,' "$decls"
+if grep -Fq 'jiang.sema.declaration(' "$decls"; then exit 1; fi
 aliases=test/rebuild/run/module_conditional.jiang
 "$JIANGC" --dump-resolution -o "$work/aliases.ir" "$aliases"
 grep -Eq 'alias_bound.*#jiang.sema.next, #jiang.sema.selected, #jiang.sema.value>.*::@value>' "$work/aliases.ir"
