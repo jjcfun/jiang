@@ -625,10 +625,11 @@ IR 框架提供会话内的方言登记与函数体构造。
 
 [语义方言的模板转换](../../src/compiler/dialect/jiang/sema/specialization.jiang)记录调用和查询的操作编号。
 实例化时，方言读取已绑定的常量，并向宿主请求调用目标和具体类型的目标布局。
-在模板副本上把布局与常量读取改写为 `core.arith.constant`，保留操作位置和 SSA 使用链。
+在模板副本上按结果类型将查询改写为 `core.arith.constant` 或 `core.arith.fconstant`，保留操作位置和 SSA 使用链。
+[浮点实参](../../test/rebuild/run/specialization_float.jiang)与普通常量共用位模式编码，转发时不再舍入。
 [缺少查询结果](../../test/compiler/ir/framework/run/specialization.jiang)时不发布副本。
 [混合实例用例](../../test/rebuild/run/specialization_mixed.jiang)覆盖嵌套调用、类型与常量参数和重复使用。
-是否复用模板、调用目标调度及借用位置变化时的函数体重建仍由前端负责。
+方言按实例实参判断值表示能否直接替换。前端仍检查移动、借用和析构责任，调度调用目标并在必要时重建函数体。
 
 0.7 重建入口已支持[独立泛型函数](../../src/compiler/rebuild/generics.jiang)的显式类型与常量实参、
 从值实参和返回上下文推导、内建移动与复制约束。形参符号隶属于声明。
