@@ -2041,7 +2041,7 @@ test "$(grep -c 'core.func.call(.*::@instance.*::@offset' "$work/specialized.cor
 if grep -Eq '@unused|jiang.sema.param|core[.]param[.]' "$work/specialized.core"; then exit 1; fi
 
 # 外围函数、闭包体、裸函数和适配表独立绑定。每个辅助调用只在检查模板时推导一次。
-for kind in capture transfer adapter cleanup implicit reborrow explicit pointer; do
+for kind in capture transfer adapter cleanup implicit reborrow explicit pointer view; do
     src="test/rebuild/run/specialization_closure_$kind.jiang"
     "$JIANGC" --dump-resolution -o "$work/closure-$kind.calls" "$src"
     names=marker
@@ -2049,10 +2049,15 @@ for kind in capture transfer adapter cleanup implicit reborrow explicit pointer;
     if [ "$kind" = implicit ] || [ "$kind" = reborrow ] || [ "$kind" = pointer ]; then expected_calls=2; fi
     if [ "$kind" = explicit ]; then expected_calls=3; fi
     if [ "$kind" = cleanup ]; then expected_calls=4; fi
+    if [ "$kind" = view ]; then names="marker inner"; expected_calls=2; fi
     if [ "$kind" = capture ]; then names="outer inner direct"; fi
     for name in $names; do
         test "$(grep -c "jiang[.]sema[.]inferred_call().*@$name" "$work/closure-$kind.calls")" -eq "$expected_calls"
     done
+    if [ "$kind" = view ]; then
+        "$JIANGC" --dump-sema -o "$work/closure-view.sema" "$src"
+        grep -Eq 'jiang[.]sema[.]call.*@pair::@instance.*!jiang[.]ownership[.]shared<.*!jiang[.]ownership[.]exclusive<' "$work/closure-view.sema"
+    fi
     "$JIANGC" --dump-core -o "$work/closure-$kind.core" "$src"
     if grep -Eq 'jiang[.]sema[.]method_table[(]|!core[.]param[.]type<|!jiang[.]ownership[.]capture(_mut)?<' "$work/closure-$kind.core"; then exit 1; fi
 done

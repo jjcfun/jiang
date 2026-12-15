@@ -37,6 +37,9 @@
 若入口参数槽的每次使用都是已登记的取址，绑定普通独占引用时可[共用一次解引用](../../test/rebuild/run/specialization_permissions_pair.jiang)。
 每次借用仍保留自己的权限和最后使用点。遇到[分支写回](../../test/rebuild/run/specialization_parameter_rebind.jiang)、
 移动或其他访问时保留原槽。
+[隐式捕获](../../test/rebuild/run/specialization_closure_view.jiang)只用于共享取址并参与调用推导时，
+闭包模板按环境中的共享视图绑定位置。独占引用和堆对象借用其目标，可写切片收窄为只读切片。
+同一类型的普通形参仍按自身权限传递。涉及槽读取或显式约束时仍复核闭包体。
 [重复调用](../../test/rebuild/run/specialization_reborrow_calls.jiang)共享类型推导结果，各调用仍按原顺序执行。
 [语言设计](../language-design.md)区分源码拼写和泛型归一化。源码禁止直接写出 `&&`、`^^`、`^&` 或 `&^`。
 泛型替换产生的重复同类句柄可以合并，混合的 `^` 和 `&` 必须报错。
