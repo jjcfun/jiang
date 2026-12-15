@@ -1819,6 +1819,17 @@ if grep -Eq 'jiang.sema.comptime|core.func.(call|initializer)' "$work/folded.cor
 "$JIANGC" --dump-comptime -o "$work/demand.ir" test/rebuild/run/comptime_pass_demand.jiang
 grep -Fq 'core.func.func() #core.func.signature<@next,' "$work/demand.ir"
 if grep -Fq 'core.func.func() #core.func.signature<@unused,' "$work/demand.ir"; then exit 1; fi
+# 两个实例分别求值一次。默认参数中的局部常量与显式块是两个独立的请求。
+for kind in env field frame; do
+  "$JIANGC" --dump-comptime -o "$work/$kind.ir" "test/rebuild/run/comptime_cache_$kind.jiang"
+  case "$kind" in
+    env) count=4 ;;
+    field) count=2 ;;
+    frame) count=1 ;;
+  esac
+  test "$(grep -c '^jiang[.]sema[.]comptime(' "$work/$kind.ir")" -eq "$count"
+  test "$(grep -c '^core[.]func[.]initializer(' "$work/$kind.ir")" -eq "$count"
+done
 if "$JIANGC" --dump-comptime -o "$work/failed.ir" test/rebuild/fail/comptime_pass_limit.jiang 2>"$work/depth.err"; then
   exit 1
 fi
