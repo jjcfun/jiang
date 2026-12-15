@@ -126,6 +126,12 @@
 `@life(left: right, return: left)` 允许函数返回 `right`，调用方必须同时保留两个来源。
 循环依赖按已登记的位置对去重。重复或重叠的目标报 `duplicate_life_target`。
 
+例如 `reset(Buffer&! b, Int[]&! v)` 将 `v` 写入 `b.data`。可见函数体的写回摘要会追踪新来源。
+即使省略参数约束，仍[禁止在来源失效后读取](../../test/rebuild/fail/reference_bound_escape.jiang)。
+额外声明 [`@life(b: v)`](../../test/rebuild/run/reference_bound_root.jiang) 要求 `v` 的来源覆盖 `b` 的外层地址。
+[`@life(b.a: v)`](../../test/rebuild/fail/reference_bound_field.jiang) 则要求覆盖调用前所指记录的公开区域 `a`。
+这两条约束都不说明函数是否执行了赋值。
+
 - 比较局部存储时，外层作用域覆盖内层，同一作用域中先声明的绑定覆盖后声明的绑定。
   不可变值取址时才分配槽，仍使用原绑定的声明顺序。[具名实参](../../test/rebuild/run/writeback_scope.jiang)
   的求值顺序不影响这个判断。
