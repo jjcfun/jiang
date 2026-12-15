@@ -777,6 +777,9 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 泛型函数、构造器和扩展共享 `jiang.sema` 的实参推导。部分标注先固定已知槽位，再从签名匹配
 [嵌套类型和常量](../../test/rebuild/run/init_infer_constrained.jiang)。具名参数按标签对应，
 字面量优先使用已有类型。只有完整绑定才能建立实例并检查声明约束。
+[泛型函数内的部分标注](../../test/rebuild/run/specialization_inferred_record.jiang)在模板中完成推导。
+绑定后的局部记录沿用显式标注的类型依赖，实例化时按实参重绑定成员和清理操作。
+`jiang.sema.init` 与直接调用共用签名绑定。构造器按声明身份选择重载，并校验目标位置的类型与构造器归属一致。
 [具名构造器](../../test/rebuild/run/init_infer_module.jiang)在目标实例内查找，别名沿用原声明的成员可见性。
 查询阶段只读取类型信息，[实参表达式](../../test/rebuild/run/init_infer_labels.jiang)在调用处按源码顺序求值一次。
 

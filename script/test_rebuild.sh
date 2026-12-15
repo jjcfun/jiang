@@ -1763,6 +1763,11 @@ test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/array-element.ir"
 grep -Fq '@drop::@T' "$work/array-element.sema"
 if grep -Fq 'jiang.ownership.drop(' "$work/array-element.sema"; then exit 1; fi
 
+# 局部构造器的部分标注在模板内推导，两个外层函数各推导一次。
+src=test/rebuild/run/specialization_inferred_record.jiang
+"$JIANGC" --dump-resolution -o "$work/inferred-record.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/inferred-record.ir")" -eq 2
+
 # 默认实参的查询由调用方模板持有，实际副作用仍在每个省略参数的位置发生。
 src=test/rebuild/run/specialization_defaults.jiang
 "$JIANGC" --dump-resolution -o "$work/defaults.ir" "$src"
