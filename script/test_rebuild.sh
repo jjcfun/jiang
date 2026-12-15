@@ -1488,7 +1488,10 @@ for name in Float Float32 Float64 Double; do
     grep -Fq "#jiang.sema.methods<#jiang.sema.$name," "$work/qualified.ir"
 done
 "$JIANGC" --dump-resolution -o "$work/supplied.ir" test/rebuild/run/conformance_shadow.jiang
-grep -Fq '#jiang.sema.supplied<@extend.1>' "$work/supplied.ir"
+# 可复用的实例直接绑定约束选中的实现，无需再次查询 Heavy 的同名方法。
+if grep -Eq 'jiang.sema.receiver.*@Heavy' "$work/supplied.ir"; then exit 1; fi
+"$JIANGC" --dump-core -o "$work/supplied.core" test/rebuild/run/conformance_shadow.jiang
+grep -Fq 'core.func.signature<@extend.1::@n,' "$work/supplied.core"
 grep -Eq 'jiang.sema.member_set.*#jiang.sema.candidates<@Box.*@extend\.0.*@extend\.1' "$work/members.ir"
 "$JIANGC" --function main --dump-resolution -o "$work/init.ir" test/rebuild/run/init_infer_explicit.jiang
 grep -Eq 'jiang.sema.member_set.*#jiang.sema.candidates<@Box.*::@make>' "$work/init.ir"
@@ -1749,6 +1752,13 @@ test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/array-element.ir"
 "$JIANGC" --function drop --dump-sema -o "$work/array-element.sema" "$src"
 grep -Fq '@drop::@T' "$work/array-element.sema"
 if grep -Fq 'jiang.ownership.drop(' "$work/array-element.sema"; then exit 1; fi
+
+# 引用写入、切片写入及数组投影只在模板中各推导一次，析构顺序由同一用例在编译期和运行期验证。
+src=test/rebuild/run/specialization_borrowed_array.jiang
+"$JIANGC" --dump-resolution -o "$work/borrowed-array.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/borrowed-array.ir")" -eq 3
+# 部分移动仍需具体路径，重新检查方法调用时保留模板选中的协议。
+grep -Fq '#jiang.sema.supplied<@extend.0>' "$work/borrowed-array.ir"
 
 # 常量读写和哨兵读取消去检查，两个动态下标各保留一条越界路径。
 "$JIANGC" --dump-sema -o "$work/bounds.sema" test/rebuild/run/specialization_bounds.jiang

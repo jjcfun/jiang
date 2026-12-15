@@ -41,7 +41,12 @@
 按逻辑长度逆序析构元素。数组自身没有单独的堆分配，无需释放。
 [元素类型待绑定的数组](../../test/rebuild/run/specialization_array_element.jiang)保留整值转移与清理点。
 数组作为记录字段时，转移证明仍按字段路径区分。绑定后仅对需要析构且仍存活的数组生成逆序循环。
-涉及单个元素的投影时，整值证明不适用，需复核具体位置。
+[借用和取址](../../test/rebuild/run/specialization_borrowed_array.jiang)保留原位置的清理责任，实例复核借用冲突。
+数组元素、借用切片元素和引用目标被覆盖时，在右值求值后、写入前清理旧值。
+长度尚未绑定时，通过引用写入数组元素的目标留待实例展开。合流时还有待展开的路径，
+就不能按唯一位置清除旧来源。[动态下标写入的短借用](../../test/rebuild/fail/specialization_borrowed_array_escape.jiang)
+在绑定后按所有可能的元素检查。
+若某个元素单独移出，整值存活状态不足以决定清理，仍按具体路径检查部分初始化。
 外层自定义析构先于字段清理，禁止[单独移出字段](../../test/rebuild/fail/specialization_cleanup_order.jiang)。
 见[泛型与按需下降](ir-framework.md#泛型与按需下降)。
 
