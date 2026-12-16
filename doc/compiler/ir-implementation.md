@@ -785,6 +785,10 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 每次省略参数都保留运行期求值，显式传参仍要[检查声明的默认表达式](../../test/rebuild/fail/specialization_defaults_unused.jiang)。
 [嵌套默认表达式](../../test/rebuild/run/specialization_default_borrow.jiang)在同一 IR 函数体内展开。
 借用和消费它的调用按新增 SSA 编号登记，局部存储沿用原作用域边界。
+[方法表](../../test/rebuild/run/specialization_default_table.jiang)以调用方的操作编号登记，保留被调模块和源码节点。
+[匿名函数](../../test/rebuild/run/specialization_default_lambda.jiang)按被调声明绑定后的实参区分实例。
+[连续存储协议](../../test/rebuild/run/specialization_default_contiguous.jiang)沿用形参初始化区域的选择，
+全局常量提前触发具体调用时也先检查声明。
 [声明的默认表达式](../../test/rebuild/run/specialization_default_regions.jiang)按形参位置保留独立的初始化区域。
 实例化时按声明顺序绑定并检查这些区域，不执行运行期副作用。即使显式传参，仍要检查
 [各实例的编译期断言](../../test/rebuild/fail/specialization_default_regions.jiang)。

@@ -211,7 +211,7 @@ struct FunctionScope: Movable {
     list.ArrayList<generics.DefaultCheck> default_checks! = list.ArrayList<generics.DefaultCheck>();
     Bool defaults_checked! = false;
     list.ArrayList<captures.Requirement> pending_captures! = list.ArrayList<captures.Requirement>();
-    map.WyHashMap<Int, ast.AstId> table_origins! = map.WyHashMap<Int, ast.AstId>();
+    list.ArrayList<generics.TableOrigin> table_origins! = list.ArrayList<generics.TableOrigin>();
     specialization.ContiguousUses contiguous! = specialization.ContiguousUses();
     map.WyHashMap<Int, ir.Symbol> protocols! = map.WyHashMap<Int, ir.Symbol>();
     Int? scope! = null;
@@ -226,6 +226,10 @@ struct FunctionScope: Movable {
         self.scopes = list.ArrayList<ownership.loans.Scope>();
         self.loop = null;
         self.drops = cleanup.Plan();
+    }
+
+    Void note_table(Self&! self, ir.Operation op, Int owner, ast.AstId id) {
+        self.table_origins.add(generics.TableOrigin(operation = op.index, owner = owner, expression = id));
     }
 
     Int? enter(Self&! self, ir.Body& body) {
@@ -1154,7 +1158,7 @@ public struct Frontend: Movable {
             _ address = p.destination(table);
             slot = sema.method_table(p.ctx$.mut_ref(), body, block, address, decl.symbol, t, loc);
             guard body.definition(slot) is .result(op, _) else { return null; }
-            locals.table_origins.set(op.index, id);
+            locals.note_table(op, self.current, id);
         } else {
             guard self.provider(p, t, providers) is .some(provider) else { self.unsupported(id); return null; }
             guard self.method_table(p, id, decl, t, table, provider) is .some(binding) else { return null; }
@@ -5188,6 +5192,17 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, Declaration prototype, ir.Type t, ir.Substitution&! mapping,
         specialization.Plan&! plan, ir.Attribute query
     ) {
+        _ owner = self.current;
+        self.current = prototype.owner;
+        _ status = self.bind_lambda_body(p, prototype, t, mapping, plan, query);
+        self.current = owner;
+        return status;
+    }
+
+    PlanResult bind_lambda_body(
+        Self&! self, convert.Pipeline&! p, Declaration prototype, ir.Type t, ir.Substitution&! mapping,
+        specialization.Plan&! plan, ir.Attribute query
+    ) {
         guard self.active is .some(scope) && scope.binding is .some(binding)
             && prototype.lambda_template is .some(checked) else { return .rebuild; }
         _ owned = captures.owner(p.ctx$.ref(), t) != null;
@@ -5213,9 +5228,14 @@ public struct Frontend: Movable {
                 entry = abi.concrete(p.ctx$.mut_ref(), hidden, key);
             }
         } else if (!func.is_pointer(p.ctx$.ref(), t)) { return .rebuild; }
-        _ target = self.lambda_declaration(p, prototype.name, prototype.params, prototype.block$.some(), entry);
+        // IR 中仍引用调用者的形参，但同一匿名声明的身份由其词法实例决定。
+        _ expanded = self.checked.ref_at(checked).expanded_binding;
+        _ lexical = if expanded is .some(args) { args.substitute(p.ctx$.mut_ref(), mapping) } else { binding };
+        _ target = self.lambda_declaration(p, prototype.name, prototype.params, prototype.block$.some(), entry, lexical);
         _ f = self.functions.get(target);
         if f.source_body == null && original is .some(env) && self.recheck_environment(p, checked, mapping) {
+            // 环境改变时需要在被调声明的词法作用域重查捕获。
+            if (expanded != null) { return .rebuild; }
             if (!self.check_bound_lambda(p, checked, target, env, mapping)) { return .failed; }
         } else if (f.source_body == null) {
             _ source = self.templates.get(scope.index);
@@ -5231,6 +5251,17 @@ public struct Frontend: Movable {
             answer = table;
         }
         return if plan.resolve(query, answer) { PlanResult.ready } else { PlanResult.failed };
+    }
+
+    /// 默认表达式可展开到其他模块的函数体。适配器和静态表沿用原始声明模块。
+    ir.Attribute? bound_table(
+        Self&! self, convert.Pipeline&! p, generics.TableOrigin origin, ir.Symbol requirement, ir.Type t, ir.Location loc
+    ) {
+        _ previous = self.current;
+        self.current = origin.owner;
+        _ binding = self.bound_table(p, origin.expression, requirement, t, loc);
+        self.current = previous;
+        return binding;
     }
 
     /// 按实例的约束环境选择实现，与直接构造共用适配器和全局表。
@@ -6557,8 +6588,13 @@ public struct Frontend: Movable {
 
     Bool builtin_dispatch(self, convert.Pipeline& p, ast.AstId id, ir.Type t) {
         guard self.active is .some(scope) && scope.binding != null
-            && self.templates.get(scope.index).checked is .some(index)
-            && self.checked.ref_at(index).protocols.get(id.index) is .some(protocol)
+            && self.templates.get(scope.index).checked is .some(index) else { return false; }
+        Int region! = index;
+        if scope.default_parameter is .some(n) {
+            guard self.checked.ref_at(index).default_region(n) is .some(default_id) else { return false; }
+            region = default_id;
+        }
+        guard self.checked.ref_at(region).protocols.get(id.index) is .some(protocol)
             && self.contiguous_trait(p) == protocol$.get() else { return false; }
         return sema.contiguous_element(p.ctx$.ref(), p.referent(t) ?? t) != null;
     }
@@ -11161,9 +11197,10 @@ public struct Frontend: Movable {
         _ outer_types = self.local_types;
         self.local_types = f.local_types;
         self.active = self.body_scope(f);
-        if self.active is .some(callee) && callee.binding != null && callee.depth == 0 {
+        if self.active is .some(callee) && callee.binding != null {
             generics.Scope context! = callee;
-            context.expanded_in = caller;
+            if (callee.depth == 0) { context.expanded_in = caller; }
+            context.default_parameter = n;
             self.active = context;
         }
         _ previous = self.current;
@@ -11186,11 +11223,6 @@ public struct Frontend: Movable {
         self.active = outer;
         self.defaults.pop();
         if (!self.store.diagnostics.empty()) { return null; }
-        // 局部名字和声明来源属于被调方，借用及消费它的调用属于正在构造的函数体。
-        if (!scope.table_origins.empty() || !scope.protocols.empty()
-            || scope.contiguous.count() != 0 || !scope.pending_captures.empty()) {
-            self.require_rebuild();
-        }
         return result;
     }
 
@@ -11199,13 +11231,31 @@ public struct Frontend: Movable {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, Declaration f, Int n, ast.AstId id,
         FunctionScope&! caller
     ) {
+        // 全局常量可能在声明工作队列之前触发具体调用。先取得声明中已选择的协议。
+        if f.scope is .some(callee) && callee.binding != null && callee.depth != 0 {
+            _ source = self.templates.get(callee.index);
+            if (source.checked == null && !source.checking) {
+                _ owner = self.current;
+                self.current = f.owner;
+                _ ok = self.check_template(p, callee.index);
+                self.current = owner;
+                if (!ok) { return null; }
+            }
+        }
         _ first_value = body.value_count();
         _ first_op = body.operation_count();
         FunctionScope scope! = FunctionScope(null);
         scope.scopes = caller.scopes.take();
+        scope.table_origins = caller.table_origins.take();
         _ result = self.default_expression(p, body, block, f, n, id, scope$.mut_ref());
         caller.scopes = scope.scopes$.move();
-        if (result != null) { caller.borrows.include_default(scope.borrows$.ref(), body, first_value, first_op); }
+        caller.table_origins = scope.table_origins$.move();
+        if (result != null) {
+            // 默认实参与调用者共享 SSA 编号，循环产生的地址也属于调用者。
+            caller.contiguous.include_default(scope.contiguous$.ref());
+            for use in scope.pending_captures.slice() { caller.pending_captures.add(use); }
+            caller.borrows.include_default(scope.borrows$.ref(), body, first_value, first_op);
+        }
         return result;
     }
 
@@ -11280,7 +11330,8 @@ public struct Frontend: Movable {
 
     /// 同一默认实参可被检查及调用多次。即使函数类型相同，不同模板实例也可能引用不同的常量。
     Int lambda_declaration(
-        Self&! self, convert.Pipeline&! p, ast.AstId id, ast.AstRange params, ast.AstId block, ir.Type t
+        Self&! self, convert.Pipeline&! p, ast.AstId id, ast.AstRange params, ast.AstId block, ir.Type t,
+        sema.Instance? lexical = null
     ) {
         std.StringBuilder label! = std.StringBuilder();
         label.append("lambda.");
@@ -11289,7 +11340,9 @@ public struct Frontend: Movable {
             label.append(".env.");
             label.append(t.index);
         }
-        if self.active is .some(scope) && scope.binding is .some(binding) {
+        sema.Instance? context! = lexical;
+        if context == null && self.active is .some(scope) { context = scope.binding; }
+        if context is .some(binding) {
             label.append(".");
             label.append(binding.application.key(p.ctx$.mut_ref()).index);
         }
@@ -11450,8 +11503,10 @@ public struct Frontend: Movable {
             if (!self.build_checked(p, f, body$.mut_ref(), .check, locals$.mut_ref(), moves$.mut_ref())) { return false; }
             _ checked = self.checked.len();
             self.functions.mut_ref_at(index).lambda_template = checked;
-            _ enclosing = self.active$.some().index;
+            _ context = self.active$.some();
+            _ enclosing = context.expanded_in ?? context.index;
             self.record_definition(p, enclosing, f, body, locals, moves$.ref(), start);
+            self.checked.mut_ref_at(checked).expanded_binding = context.binding;
             if (!self.checked.ref_at(checked).template.capture_types.empty()) {
                 list.ArrayList<(ast.AstId, Bool)> environment! = list.ArrayList<(ast.AstId, Bool)>(fields.length);
                 for item in fields {
@@ -11667,7 +11722,7 @@ public struct Frontend: Movable {
             slot = sema.method_table(p.ctx$.mut_ref(), body, block, address, symbol, type, loc);
             if (target == null) {
                 guard body.definition(slot) is .result(op, _) else { return null; }
-                locals.table_origins.set(op.index, id);
+                locals.note_table(op, self.current, id);
             }
         } else {
             guard self.closure_table(p, id, abi, target, concrete, owner != null, once) is .some(binding)

@@ -1834,6 +1834,13 @@ src=test/rebuild/run/specialization_default_borrow.jiang
 "$JIANGC" --dump-resolution -o "$work/default-borrow.ir" "$src"
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/default-borrow.ir")" -eq 1
 
+# 方法表、闭包和连续存储操作的实例依赖由模板持有，不能重复推导外围函数。
+for item in table lambda contiguous; do
+    src="test/rebuild/run/specialization_default_$item.jiang"
+    "$JIANGC" --dump-resolution -o "$work/default-$item.ir" "$src"
+    test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/default-$item.ir")" -eq 1
+done
+
 # 两个声明的独立验证区域和一个省略实参的调用点各推导一次。
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@width' "$work/default-borrow.ir")" -eq 3
 src=test/rebuild/run/specialization_default_regions.jiang
