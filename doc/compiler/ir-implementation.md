@@ -17,13 +17,15 @@
 [签名索引](../../src/compiler/dialect/jiang/sema/signatures.jiang)登记声明并检查重名。
 检查单个函数时，按需绑定类型别名与被调函数的签名。`--dump-resolution` 显示解析结果。
 完整检查覆盖全部声明和函数体。
-[函数转换](../../src/compiler/dialect/jiang/sema/functions.jiang)支持单文件的 `Int` 形参与返回值、
-局部绑定、赋值、整数常量、加减乘、括号、位置实参、显式返回和尾表达式。`main` 不接收参数。
+[函数转换](../../src/compiler/dialect/jiang/sema/functions.jiang)支持单文件的 `Int` 和 `Bool` 形参与返回值、
+局部绑定、赋值、整数常量、加减乘、括号、位置实参、显式返回和尾表达式。`main` 不接收参数，返回 `Int`。
 可写和延迟初始化的变量使用 `jiang.place` 表示存储位置，读取产生 `jiang.ownership.copy`。
 `if`、`else if` 和 `while` 在语法层保留条件区域和各分支的词法作用域。
-条件支持布尔字面量和整数比较。转换为 `core.cf` 时只汇合仍可继续执行的路径。
+条件支持布尔值、整数比较、布尔相等比较和逻辑取反。转换为 `core.cf` 时只汇合仍可继续执行的路径。
+`&&` 和 `||` 在语法层将右操作数保存在独立区域。两个操作数都经过类型检查，
+运行时按左值决定是否执行右侧，汇合块参数接收实际结果。
 循环回边重新计算条件，`break` 和 `continue` 使用最近一层循环的目标。
-初始化和借用检查先于向 `core.mem` 的转换。当前只覆盖整型位置，引用和生命周期尚待接入。
+初始化和借用检查先于向 `core.mem` 的转换。当前覆盖整数和布尔位置，引用和生命周期尚待接入。
 
 与 0.6.1 对照时，[循环内赋值](../../test/rebuild/fail/direct_ir_loop_uninit.jiang)在旧版通过检查。
 新入口保留循环执行零次的路径，读取时报告 `local_maybe_uninitialized`。

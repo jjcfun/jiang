@@ -25,6 +25,7 @@ tar --exclude=src/compiler/syntax --exclude=src/compiler/rebuild/queries.jiang \
 
 TEST_ROOT=test/rebuild TEST_FILTER='/(direct_ir_[^/]*|return_int)\.jiang$' bash script/test.sh
 cases='runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
+cases="$cases|control_flow/fail/local_maybe_uninitialized|type/fail/main_return_type_mismatch"
 cases="$cases|control_flow/fail/use_before_initialization|ownership/fail/immutable_definite_assignment_reassign"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
@@ -89,6 +90,13 @@ grep -Fq '@unused' "$work/all.core"
 "$JIANGC" --emit-llvm -o "$work/live.ll" "$diamond"
 test "$(grep -c '^define internal ' "$work/live.ll")" = 4
 if grep -Fq '987654' "$work/live.ll"; then exit 1; fi
+logic=test/rebuild/run/direct_ir_short_circuit.jiang
+"$JIANGC" --dump-syntax -o "$work/logic.syntax" "$logic"
+grep -Fq 'jiang.syntax.and(' "$work/logic.syntax"
+grep -Fq 'jiang.syntax.or(' "$work/logic.syntax"
+"$JIANGC" --emit-llvm -o "$work/logic.ll" "$logic"
+grep -Fq 'phi i1' "$work/logic.ll"
+grep -Fq 'br i1' "$work/logic.ll"
 flow=test/rebuild/run/direct_ir_nested_loop.jiang
 "$JIANGC" --dump-syntax -o "$work/flow.syntax" "$flow"
 grep -Fq 'jiang.syntax.while()' "$work/flow.syntax"
