@@ -5,11 +5,13 @@
 import ir;
 import parametric;
 import func;
+import arith;
 alias generic = import "./generics.jiang";
 alias inference = import "./inference.jiang";
 alias params = import "./parameters.jiang";
 alias matching = import "./matching.jiang";
 alias string = import "../../../support/string.jiang";
+alias map = import "../../../support/map.jiang";
 alias list = import "../../../support/list.jiang";
 
 /// 形参名称和是否有默认值属于源级声明，默认表达式只在选中调用后求值。
@@ -62,7 +64,50 @@ public struct Parameters: Copyable {
 public enum Layout: Copyable {
     positional,
     named(Int first, Int end),
-    defaults,
+    defaults(Int start, Int count, Int first, Int end),
+}
+
+public struct Omitted: Copyable {
+    public Int parameter;
+    public Int? producer;
+}
+
+public struct Layouts: Movable {
+    map.WyHashMap<Int, Layout> entries! = map.WyHashMap<Int, Layout>();
+    public list.ArrayList<Omitted> omitted! = list.ArrayList<Omitted>();
+
+    public Void record(Self&! self, Int index, Layout layout) {
+        if layout is .positional { return; }
+        self.entries.set(index, layout);
+    }
+
+    public Layout get(self, Int index) {
+        if self.entries.get(index) is .some(layout) { return layout$.get(); }
+        return .positional;
+    }
+
+    /// 省略位置必须仍有默认值。已供应的具名参数不能因换声明而占用其他位置。
+    public Bool compatible(self, ir.Context& ctx, Layout layout, Parameters before, Parameters after) {
+        guard layout is .defaults(start, count, first, end) && before.labels is .some(a) && after.labels is .some(b)
+            && ctx.arguments(a).length == ctx.arguments(b).length else { return false; }
+        Int cursor! = start;
+        for Int i in first..end {
+            if (cursor < start + count && self.omitted.get(cursor).parameter == i) {
+                _ item = self.omitted.get(cursor);
+                if (!after.optional(ctx, i) || item.producer == null) { return false; }
+                cursor += 1;
+                continue;
+            }
+            guard ctx.arguments(a)[i] is .attribute(x) && ctx.arguments(b)[i] is .attribute(y)
+                && string.equal(ctx.attribute_name(x), ctx.attribute_name(y)) else { return false; }
+        }
+        return cursor == start + count;
+    }
+}
+
+struct DefaultRegion: Movable {
+    Int producer;
+    ir.Body expression;
 }
 
 struct Operand: Copyable {
@@ -71,11 +116,29 @@ struct Operand: Copyable {
     Int source;
 }
 
-/// 只记录需要改变的操作数。相同签名的多个调用可分别使用位置实参和具名实参。
-public struct Reordering: Movable {
+/// 操作数按调用点绑定。同一签名可分别使用位置实参、具名实参和默认值。
+public struct OperandPlan: Movable {
     list.ArrayList<Operand> moves! = list.ArrayList<Operand>();
 
-    public Bool empty(self) { return self.moves.empty(); }
+    list.ArrayList<DefaultRegion> regions! = list.ArrayList<DefaultRegion>();
+
+    public Bool empty(self) { return self.moves.empty() && self.regions.empty(); }
+
+    /// 重用调用者的 SSA 位置。只有标量直线表达式不携带额外的作用域或借用信息。
+    public Bool replace_default(
+        Self&! self, ir.Context& ctx, ir.Dialect numbers, Int producer, ir.Body expression, ir.Value result
+    ) {
+        guard expression.block_count() == 1 && expression.last(expression.block(0)) is .some(last)
+            && expression.definition(result) is .result(op, _) && op == last else { return false; }
+        for Int i in 1..expression.operation_count() {
+            _ step = expression.operation(i);
+            _ sig = ctx.signature(expression.name(step));
+            if (sig.regions != 0 || sig.successors != 0 || sig.inputs != expression.input_count(step)
+                || sig.outputs != 1 || arith.scalar_width(ctx, numbers, ctx.output(sig, 0)) == null) { return false; }
+        }
+        self.regions.add(DefaultRegion(producer = producer, expression = expression));
+        return true;
+    }
 
     /// 新目标已选定，参数类型按位置相同。只允许相同类型之间重排，默认值仍需按新声明求值。
     public Bool bind(
@@ -97,8 +160,13 @@ public struct Reordering: Movable {
     }
 
     /// 在实例副本上先读取全部来源再更新使用链，避免交换和循环置换覆盖后续输入。
-    public Bool apply(self, ir.Body&! body, Int[]& sites) {
-        if (self.empty()) { return true; }
+    public Bool apply(self, ir.Context& ctx, ir.Body&! body, Int[]& sites) {
+        for Int i in 0..self.regions.len() {
+            _ item = self.regions.ref_at(i);
+            _ op = body.operation(item.producer);
+            if (!body.replace_leaf(ctx, op, item.expression$.ref())) { return false; }
+        }
+        if (self.moves.empty()) { return true; }
         list.ArrayList<ir.Value> values! = list.ArrayList<ir.Value>(self.moves.len());
         for item in self.moves.slice() {
             values.add(body.input(body.operation(sites[item.site]), item.source));
@@ -128,10 +196,21 @@ public struct Bindings: Movable {
     Bool has_trailing! = false;
     list.ArrayList<Entry> suffix! = list.ArrayList<Entry>();
 
+    Int? default_start! = null;
+
+    public Void omit(Self&! self, Layouts&! layouts, Int parameter, Int start, ir.Body& body, ir.Value value) {
+        if (self.default_start == null) { self.default_start = layouts.omitted.len(); }
+        Int? producer! = null;
+        if body.operation_count() == start + 1 && body.definition(value) is .result(op, _)
+            && op.index == start && body.input_count(op) == 0 { producer = start; }
+        layouts.omitted.add(Omitted(parameter = parameter, producer = producer));
+    }
+
     public Layout layout(self, Int count) {
         _ start = self.offset + self.prefix;
-        if (start + self.suffix.len() < count) { return .defaults; }
         _ end = if self.has_trailing { count - 1 } else { count };
+        _ missing = count - start - self.suffix.len();
+        if (missing > 0) { return .defaults(self.default_start$.some(), missing, start, end); }
         if (start == end) { return .positional; }
         return .named(start, end);
     }

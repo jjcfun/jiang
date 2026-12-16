@@ -207,7 +207,7 @@ struct FunctionScope: Movable {
     ir.Block? yield_block! = null;
     list.ArrayList<Binding> bindings!;
     list.ArrayList<ownership.loans.Scope> scopes!;
-    map.WyHashMap<Int, sema.calls.Layout> call_layouts! = map.WyHashMap<Int, sema.calls.Layout>();
+    sema.calls.Layouts call_layouts! = sema.calls.Layouts();
     specialization.BorrowUses borrows! = specialization.BorrowUses();
     list.ArrayList<generics.DefaultCheck> default_checks! = list.ArrayList<generics.DefaultCheck>();
     Bool defaults_checked! = false;
@@ -5356,7 +5356,7 @@ public struct Frontend: Movable {
                     if (!self.prepare_call(p, target, loc) || !plan.resolve(signature, target.signature)) { return .failed; }
                     continue;
                 }
-                _ status = self.resolve_site(p, site, mapping, plan);
+                _ status = self.resolve_site(p, index, site, mapping, plan);
                 if (status != .ready) { return status; }
                 continue;
             }
@@ -5422,7 +5422,7 @@ public struct Frontend: Movable {
 
     /// 包含隐式类型实参的调用也必须从其声明绑定出发，不能从值参数或结果反猜调用目标。
     PlanResult resolve_site(
-        Self&! self, convert.Pipeline&! p, specialization.Request site, ir.Substitution&! mapping,
+        Self&! self, convert.Pipeline&! p, Int checked, specialization.Request site, ir.Substitution&! mapping,
         specialization.Plan&! plan
     ) {
         if site is .unbound(loc) {
@@ -5439,7 +5439,7 @@ public struct Frontend: Movable {
             _ attr = value.attribute(p.ctx$.mut_ref(), p.numbers);
             return if plan.resolve(query, attr) { PlanResult.ready } else { PlanResult.failed };
         }
-        guard site is .call(signature, loc, _) && func.symbol(p.ctx$.ref(), signature) is .some(symbol)
+        guard site is .call(signature, loc, layout) && func.symbol(p.ctx$.ref(), signature) is .some(symbol)
             && self.symbols.target(symbol) is .function(index) else { return .failed; }
         _ method = self.functions.get(index);
         Declaration target;
@@ -5449,9 +5449,9 @@ public struct Frontend: Movable {
             guard self.bound_extension(p, method, actual, loc, mapping) is .some(bound) else {
                 return if self.store.diagnostics.empty() { .rebuild } else { .failed };
             }
-            if (bound.owner != method.owner || bound.name != method.name)
-                && !plan.bind_parameters(p.ctx$.ref(), method.parameters, bound.parameters, bound.signature) {
-                return .rebuild;
+            if (bound.owner != method.owner || bound.name != method.name) {
+                _ status = self.rebind_arguments(p, plan, checked, layout, method, bound, loc);
+                if (status != .ready) { return status; }
             }
             target = bound;
         } else if method.subject is .some(t) {
@@ -11314,6 +11314,42 @@ public struct Frontend: Movable {
         return result;
     }
 
+    PlanResult rebind_arguments(
+        Self&! self, convert.Pipeline&! p, specialization.Plan&! plan, Int checked, sema.calls.Layout layout,
+        Declaration method, Declaration target, ir.Location loc
+    ) {
+        if (!plan.bind_parameters(p.ctx$.ref(), self.checked.ref_at(checked).template$.ref(),
+            method.parameters, target.parameters, target.signature)) { return .rebuild; }
+        guard layout is .defaults(start, count, _, _) else { return .ready; }
+        // 构造默认表达式可能登记其他模板，不能跨调用持有 checked 的引用。
+        for Int n in start..start + count {
+            _ item = self.checked.ref_at(checked).template.call_layouts.omitted.get(n);
+            _ status = self.rebind_default(p, plan, target, item, loc);
+            if (status != .ready) { return status; }
+        }
+        return .ready;
+    }
+
+    /// 换声明后只在新声明的词法环境构造缺省实参。带存储、借用或控制流的区域保留完整复核。
+    PlanResult rebind_default(
+        Self&! self, convert.Pipeline&! p, specialization.Plan&! plan, Declaration f,
+        sema.calls.Omitted item, ir.Location loc
+    ) {
+        _ t = p.ctx.input(p.ctx.signature(f.call), item.parameter);
+        if (!p.numeric(t)) { return .rebuild; }
+        ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.initializer, loc);
+        ir.Type[0] empty = [];
+        _ region = body.region(body.root(), 0);
+        ir.Block block! = body.add_block(region, empty[..]);
+        FunctionScope scope! = FunctionScope(null);
+        guard self.default_expression(p, body$.mut_ref(), block$.mut_ref(), f, item.parameter, f.name,
+            scope$.mut_ref()) is .some(value) else { return .failed; }
+        if (!plan.operands.replace_default(p.ctx$.ref(), p.numbers, item.producer$.some(), body, value)) {
+            return .rebuild;
+        }
+        return .ready;
+    }
+
     /// 省略实参时在调用点展开。词法名字隔离，存储编号和作用域区间属于调用者。
     ir.Value? default_argument(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, Declaration f, Int n, ast.AstId id,
@@ -12098,7 +12134,11 @@ public struct Frontend: Movable {
             if slots.supplied(n) is .some(value) { args.add(value); continue; }
             // 内建操作可用缺省操作数表示尾部默认值，无需在成功路径构造空字符串。
             if (omit_defaults && n >= f.parameters.required && n + 1 == f.params.length) { break; }
+            _ first = body.operation_count();
             guard self.default_argument(p, body, block, f, n, id, locals) is .some(value) else { return false; }
+            if (f.extension != null && self.checking_template()) {
+                slots.omit(locals.call_layouts$.mut_ref(), n, first, body, value);
+            }
             args.add(value);
         }
         return true;
@@ -12152,8 +12192,7 @@ public struct Frontend: Movable {
         _ op = body.append(p.ctx$.ref(), block$.get(), f.call, args.slice(), loc, attrs[..]);
         if (f.constructor) { return p.take(body, block$.get(), args.get(0), loc); }
         if (f.extension != null && self.checking_template()) {
-            _ layout = slots.layout(f.params.length);
-            if layout is .named(_, _) || layout is .defaults { locals.call_layouts.set(op.index, layout); }
+            locals.call_layouts.record(op.index, slots.layout(f.params.length));
         }
         if !locals.borrows.empty() && f.scope is .some(scope) && scope.binding != null
             && !f.receiver && f.record == null && f.subject == null
