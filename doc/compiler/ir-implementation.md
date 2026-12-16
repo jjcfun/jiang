@@ -352,6 +352,17 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 与 0.6.1 对照，旧版允许通过 `ref!` 修改只读切片，也允许临时数组的元素引用离开创建它的块。
 新入口分别报告 `immutable_borrow_source` 和 `borrowed_value_escape`，并支持遍历时的元组解构。
 循环外使用绑定时，新入口与其他词法块统一报告 `unknown_name`，旧用例 `range_scope` 期望 `unresolved_value`。
+[可选值](../../src/compiler/dialect/jiang/sema/optionals.jiang)用 `core.aggregate.sum` 表示，
+空负载和单元素负载分别对应 `.none` 与 `.some`。每层 `?` 保留自己的判别位和负载的借用来源。
+赋值、实参、返回和分支合流按期望类型补齐外层。与 `null` 比较只读判别位，
+两个可选整数或布尔值都存在时才比较负载。`??` 将右侧放在独立区域，`$.some()` 在空值路径触发陷阱。
+[条件绑定](../../test/rebuild/run/direct_ir_optional_chain.jiang)沿 `&&` 和逗号合取的成功边生效，
+失败边共用出口。`ref` 与 `ref!` 投影到原负载，`guard` 成功后绑定延续到外层块末尾。
+0.6.1 允许在[借用仍活跃时清空负载](../../test/rebuild/fail/direct_ir_optional_conflict.jiang)。
+新入口报告 `mutable_borrow_conflict`，因为清空后该候选已经失效。另有两处整数定型差异，
+`UInt8?` 的缺省表达式和左侧字面量比较采用 `UInt8`。分支外使用绑定统一报告 `unknown_name`。
+可选链、嵌套候选与字面量模式、完整元组展开、`switch` 和名义枚举仍待接入。
+
 [布尔条件 guard](../../test/rebuild/run/direct_ir_ops_guard.jiang)在语法层保留条件和失败区域。
 失败块须显式以 `return`、`break` 或 `continue` 结束。成功路径直接进入后续语句。模式绑定和 `throw` 待接入。
 初始化和借用检查先于向 `core.mem` 的转换。当前支持按值结构体和元组的字段读写。显式构造器支持默认参数与逐字段初始化。

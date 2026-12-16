@@ -9,6 +9,8 @@ import loan_types;
 import mem;
 import place;
 import source;
+alias variants = import "./variants.jiang";
+alias params = import "./parameters.jiang";
 alias arrays = import "./arrays.jiang";
 alias operators = import "./operators.jiang";
 alias signatures = import "./signatures.jiang";
@@ -48,8 +50,16 @@ public struct Uses: Movable {
                     self.addressed.set(input.attrs(op)[0].index, true);
                 }
             }
-            _ exclusive = name == syntax.iteration && source.binding_mode(ctx, input.attrs(op)) == .exclusive;
-            if (syntax.is_view(name) || name == syntax.iteration && !exclusive || prototype == syntax.invoke_member) {
+            Bool borrowed! = false;
+            Bool exclusive! = false;
+            if (name == syntax.iteration || name == syntax.is_case) {
+                _ start = if name == syntax.iteration { 0 } else { 1 };
+                _ binding = source.binding_mode(ctx, input.attrs(op)[start..]);
+                exclusive = binding == .exclusive;
+                borrowed = binding == .shared || binding == .exclusive;
+            }
+            if (syntax.is_view(name) || prototype == syntax.invoke_member
+                || !exclusive && (name == syntax.iteration || name == syntax.is_case && borrowed)) {
                 _ base = input.input(op, 0);
                 self.modes.set(base.index, .project_value);
                 if input.definition(base) is .result(def, _) && input.name(def) == syntax.reference {
@@ -70,6 +80,10 @@ public struct Uses: Movable {
             ir.Value target! = input.input(op, 0);
             while input.definition(target) is .result(producer, _) {
                 _ kind = input.name(producer);
+                if (exclusive && kind == syntax.get) {
+                    self.modes.set(target.index, .exclusive);
+                    break;
+                }
                 if (exclusive && kind != syntax.reference && kind != syntax.member && kind != syntax.subscript) {
                     break;
                 }
@@ -94,10 +108,13 @@ public struct Ops: Copyable {
     public ir.Type word;
     public arrays.Ops arrays;
     public place.LocalOps slots;
+    public ir.OperationName boolean;
     public ir.OperationName copy_op;
     public ir.OperationName take;
     public aggregate.Ops constructors;
     public ir.OperationName field;
+    public ir.OperationName payload;
+    public ir.OperationName load_tag;
     public ir.OperationName borrow;
     public ir.OperationName deref;
     public ir.OperationName move_ref;
@@ -165,11 +182,39 @@ public struct Ops: Copyable {
     }
 
     /// 参数和局部绑定可把独占借用收窄到共享借用，原句柄在最后一次使用后恢复权限。
+    public ir.Value wrap(
+        self, ir.Context&! ctx, ir.Body&! out, ir.Block block, ir.Type t, ir.Value? value, ir.Location loc
+    ) {
+        _ flag = aggregate.sum_storage(ctx, t)$.some();
+        UInt64 bits = if value == null { 0 } else { 1 };
+        ir.Attribute[1] literal = [arith.scalar_literal(ctx, flag, bits)$.some()];
+        ir.Value[0] empty = [];
+        _ def = out.append(ctx, block, self.boolean, empty[..], loc, literal[..]);
+        _ raw = out.result(def);
+        return variants.wrap(ctx, self.constructors, out, block, t, raw, value, loc);
+    }
+
+    public Bool accepts(ir.Context&! ctx, ir.Type actual, ir.Type expected) {
+        ir.Type target! = expected;
+        while actual != target {
+            if (loan_types.reborrow_type(ctx, actual, false) == target) { return true; }
+            guard params.optional_payload(ctx, target) is .some(inner) else { return false; }
+            target = inner;
+        }
+        return true;
+    }
+
     public ir.Value adapt(
         self, ir.Context&! ctx, ir.Body&! out, ir.Block block, ir.Value arg, ir.Type expected, ir.Location loc
     ) {
         _ t = out.type_of(arg);
-        if (expected == t || loan_types.reborrow_type(ctx, t, false) != expected) { return arg; }
+        if (expected == t) { return arg; }
+        if params.optional_payload(ctx, expected) is .some(inner) {
+            _ payload = self.adapt(ctx, out, block, arg, inner, loc);
+            if (out.type_of(payload) != inner) { return arg; }
+            return self.wrap(ctx, out, block, expected, payload, loc);
+        }
+        if (loan_types.reborrow_type(ctx, t, false) != expected) { return arg; }
         return self.reborrow(ctx, out, block, arg, expected, loc);
     }
 
@@ -196,13 +241,26 @@ public struct Ops: Copyable {
     public ir.Value extract(
         self, ir.Context&! ctx, ir.Body&! out, ir.Block block, ir.Value value, Int index, ir.Location loc
     ) {
-        ir.Type[1] inputs = [out.type_of(value)];
-        ir.Type[1] output = [aggregate.element(ctx, inputs[0], index)$.some()];
-        _ kind = ctx.specialize(self.constructors.extract, inputs[..], output[..]);
-        ir.Attribute[1] attrs = [aggregate.position(ctx, index)];
-        ir.Value[1] args = [value];
-        _ op = out.append(ctx, block, kind, args[..], loc, attrs[..]);
-        return out.result(op);
+        return variants.project(ctx, self.constructors, out, block, value, index, loc);
+    }
+
+    public ir.Value discriminant(
+        self, ir.Context&! ctx, ir.Body&! out, ir.Block block, ir.Value subject, ir.Type tag, ir.Location loc
+    ) {
+        _ op = if self.element(ctx, out, subject) != null { self.load_tag } else { self.constructors.discriminant };
+        return self.unary(ctx, out, block, op, subject, tag, loc);
+    }
+
+    /// 调用者已沿 some 分支进入此块。借用模式保留原存储的投影。
+    public ir.Value unwrap(
+        self, ir.Context&! ctx, ir.Body&! out, ir.Block block, ir.Value value, ir.Location loc
+    ) {
+        if (self.element(ctx, out, value) != null) {
+            _ payload = self.project(ctx, out, block, value, 1, loc);
+            return self.project(ctx, out, block, payload, 0, loc);
+        }
+        _ payload = self.extract(ctx, out, block, value, 1, loc);
+        return self.extract(ctx, out, block, payload, 0, loc);
     }
 
     public ir.Value project(
@@ -212,7 +270,8 @@ public struct Ops: Copyable {
         _ t = self.element(ctx, out, base)$.some();
         _ member = aggregate.element(ctx, t, index)$.some();
         ir.Type[1] result = [place.reference(ctx, ctx.signature(self.field).dialect, member)];
-        _ kind = ctx.specialize(self.field, inputs[..], result[..]);
+        _ operation = if aggregate.sum_storage(ctx, t) != null { self.payload } else { self.field };
+        _ kind = ctx.specialize(operation, inputs[..], result[..]);
         ir.Attribute[1] attrs = [aggregate.position(ctx, index)];
         ir.Value[1] args = [base];
         _ op = out.append(ctx, block, kind, args[..], loc, attrs[..]);
