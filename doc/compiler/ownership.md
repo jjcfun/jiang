@@ -193,7 +193,9 @@
 运行期只为可达实例生成函数体。[未发射实例](../../test/rebuild/fail/specialization_delayed_unused.jiang)仍须通过布局和约束检查。
 
 普通裸指针的[泛型读写](../../test/rebuild/run/specialization_raw_combined.jiang)以 `core.mem.read` 和
-`core.mem.write` 保留在模板里。`jiang.sema` 按元素类型记录第一次读写，绑定后核对可复制性和借用位置。
+`core.mem.write` 保留在模板里。`jiang.sema` 按元素类型和用途分别记录首次操作，绑定后核对可复制性和借用位置。
+[分配和取址](../../test/rebuild/run/specialization_raw_buffer.jiang)从结果指针取得元素类型，读写从输入指针取得。
+分配不授予读写权限，例如 `Void` 可以分配和释放，但不能解引用。
 抽象位置在检查模板时不视为一次具体的借用写出。[未发射实例](../../test/rebuild/fail/specialization_raw_unused.jiang)
 和[独立求值区域](../../test/rebuild/fail/specialization_raw_region_bad.jiang)同样接受验证。
 [下标](../../test/rebuild/run/specialization_projection_index.jiang)和[区间](../../test/rebuild/run/specialization_projection_range.jiang)
