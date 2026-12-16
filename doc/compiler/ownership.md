@@ -96,7 +96,7 @@
 [借用记录的嵌套字段](../../test/rebuild/run/specialization_projected_fields.jiang)沿投影路径定位。
 调用者保留记录和其他字段的清理责任，写入方只清理被覆盖的叶子。
 实例化后仍需核对[跨参数写回](../../test/rebuild/fail/specialization_projected_contract.jiang)的生命周期。
-[切片元素的间接写回](../../test/rebuild/fail/specialization_projected_slice.jiang)尚不能追踪内部借用，仍会被拒绝。
+[切片元素的间接写回](../../test/rebuild/fail/specialization_projected_slice.jiang)同样要求声明跨参数的生命周期约束。
 长度尚未绑定时，通过引用写入数组元素的目标留待实例展开。合流时还有待展开的路径，
 就不能按唯一位置清除旧来源。[动态下标写入的短借用](../../test/rebuild/fail/specialization_borrowed_array_escape.jiang)
 在绑定后按所有可能的元素检查。
@@ -413,6 +413,12 @@
 例如 [`@life(return: list.a)`](../../test/rebuild/run/slice_leaf_returned.jiang) 允许返回 `list[0].x`
 里保存的引用，即使数组先结束，引用指向的值仍可存活。对[元素内的普通字段取地址](../../test/rebuild/fail/slice_leaf_address.jiang)
 则依赖数组存储。当前不按区间缩小候选元素，切片之外的短借用也可能使检查失败。
+
+可写切片按元素的公开区域声明写回，例如 [`@life(row.a: next)`](../../test/rebuild/run/slice_write_fields.jiang)。
+调用时将新来源合入所有候选元素的对应字段，保留原来源和其他字段。即使[只有外部签名](../../test/rebuild/fail/slice_write_new.jiang)
+也要同时保护[原来源](../../test/rebuild/fail/slice_write_old.jiang)。
+移动、重借用和[再次截取](../../test/rebuild/fail/slice_write_range.jiang)从当前存储读取内部来源，
+避免把创建视图时的字段当成当前值。[空数组](../../test/rebuild/run/slice_write_empty.jiang)没有元素写回目标。
 
 [常量池](../../src/compiler/rebuild/constants.jiang)允许导出只读切片以及含有此类切片的记录、元组和数组。
 常量保存声明、字段与下标路径、起点和长度。下次求值按路径恢复只读地址，静态初值直接生成 LLVM 常量表达式。
