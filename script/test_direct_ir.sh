@@ -86,7 +86,24 @@ cases="$cases|lifetime/fail/(duplicate|empty|incomplete|mixed)_tuple_field_life_
 cases="$cases|lifetime/fail/(field_life_product_shape_mismatch|reference_shape_missing_ref_slot)"
 cases="$cases|lifetime/fail/(canonical_(fn|tuple)_positional_lifetime_path|invalid_tuple_lifetime_path)"
 cases="$cases|lifetime/fail/(tuple_field_region_(dead_component|unnamed_position)|tuple_unnamed_lifetime_position)"
+cases="$cases|generic/run/recursive_instance_worklist"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
+
+generic=test/rebuild/run/direct_ir_generic.jiang
+"$JIANGC" --dump-resolution -o "$work/generic.graph" "$generic"
+grep -Fq 'core.generic.declaration<@relay, @relay::@T>' "$work/generic.graph"
+"$JIANGC" --function relay --dump-sema -o "$work/generic.sema" "$generic"
+grep -Fq 'core.generic.type<@relay::@T>' "$work/generic.sema"
+grep -Fq 'jiang.ownership.move(' "$work/generic.sema"
+"$JIANGC" --emit-llvm -o "$work/generic.ll" "$generic"
+test "$(grep -c '^define internal i64 ' "$work/generic.ll")" -eq 3
+test "$(grep -c '^define internal i1 ' "$work/generic.ll")" -eq 2
+if grep -Fq 'core.generic' "$work/generic.ll"; then exit 1; fi
+"$JIANGC" --function main --check test/rebuild/fail/direct_ir_generic_return.jiang
+if "$JIANGC" --function main --check test/rebuild/fail/direct_ir_generic_mut_ref.jiang >"$work/mut" 2>&1; then
+    exit 1
+fi
+grep -Fxq mutable_borrow_conflict "$work/mut"
 
 "$JIANGC" --dump-syntax -o "$work/meet.syntax" test/rebuild/run/direct_ir_life_meet.jiang
 grep -Fq 'jiang.syntax.life_meet' "$work/meet.syntax"

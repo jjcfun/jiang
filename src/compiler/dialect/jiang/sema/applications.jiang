@@ -1,0 +1,221 @@
+#doc(module)
+    调用只绑定参数化签名。实例符号携带 core.generic 实参键，函数体由可达性分析在所有权检查后请求。
+#end
+
+import ir;
+import func;
+import parametric;
+import aggregate;
+import loan_types;
+import std;
+alias generics = import "./generics.jiang";
+alias shapes = import "./shapes.jiang";
+alias lifetime = import "./life.jiang";
+alias specialization = import "./specialization.jiang";
+alias map = import "../../../support/map.jiang";
+alias types = import "./type_names.jiang";
+alias list = import "../../../support/list.jiang";
+
+Bool match_type(ir.Context& ctx, generics.Inference&! inference, ir.Type pattern, ir.Type actual) {
+    if parametric.parameter_symbol(ctx, pattern) is .some(symbol) {
+        return inference.capture(ctx, .symbol_ref(symbol), .type_ref(actual));
+    }
+    if aggregate.tuple_size(ctx, pattern) is .some(n) {
+        if (aggregate.tuple_size(ctx, actual) != n) { return false; }
+        for Int i in 0..n {
+            _ a = aggregate.element(ctx, pattern, i)$.some();
+            _ b = aggregate.element(ctx, actual, i)$.some();
+            if (!match_type(ctx, inference, a, b)) { return false; }
+        }
+        return true;
+    }
+    if loan_types.referent(ctx, pattern) is .some(inner) {
+        guard loan_types.referent(ctx, actual) is .some(value) else { return false; }
+        return match_type(ctx, inference, inner, value);
+    }
+    return pattern == actual;
+}
+
+/// 一个形参位置在绑定后可能消失，也可能展开成多个物理位置。保留每个旧位置的起点和宽度。
+struct Positions: Movable {
+    list.ArrayList<Int> starts! = list.ArrayList<Int>();
+    list.ArrayList<shapes.Projection> spans! = list.ArrayList<shapes.Projection>();
+
+    Bool append(
+        Self&! self, ir.Context& ctx, shapes.Table& layouts, ir.Type formal, ir.Type actual, Int offset
+    ) {
+        if (parametric.parameter_symbol(ctx, formal) != null) {
+            self.spans.add(shapes.Projection(start = offset, count = layouts.width(actual)));
+            return true;
+        }
+        if (formal == actual) {
+            for Int i in 0..layouts.width(formal) {
+                self.spans.add(shapes.Projection(start = offset + i, count = 1));
+            }
+            return true;
+        }
+        if loan_types.referent(ctx, formal) is .some(inner)
+            && loan_types.referent(ctx, actual) is .some(base) {
+            self.spans.add(shapes.Projection(start = offset, count = 1));
+            if (!self.append(ctx, layouts, inner, base, offset + 1)) { return false; }
+            return true;
+        }
+        guard aggregate.tuple_size(ctx, formal) is .some(n) && aggregate.tuple_size(ctx, actual) == n
+            else { return false; }
+        Int start! = offset;
+        for Int i in 0..n {
+            _ a = aggregate.element(ctx, formal, i)$.some();
+            _ b = aggregate.element(ctx, actual, i)$.some();
+            if (!self.append(ctx, layouts, a, b, start)) { return false; }
+            start += layouts.width(b);
+        }
+        return true;
+    }
+
+    shapes.Projection? span(self, ir.Context& ctx, ir.Attribute path, Int index) {
+        _ args = ctx.arguments(path);
+        guard args.length > 0 && args[args.length - 1] is .integer(leaf)
+            && index >= -1 && index + 2 < self.starts.len() else { return null; }
+        _ start = self.starts.get(index + 1);
+        if (leaf < 0 || start + leaf >= self.starts.get(index + 2)) { return null; }
+        return self.spans.get(start + leaf);
+    }
+
+    ir.Attribute? expand(self, ir.Context&! ctx, ir.Attribute contract) {
+        _ d = ctx.dialect_of(contract);
+        _ flows! = list.ArrayList<ir.Parameter>();
+        _ n = ctx.arguments(contract).length;
+        for Int i in 0..n {
+            guard lifetime.endpoint(ctx, contract, i, false) is .some(from)
+                && lifetime.endpoint(ctx, contract, i, true) is .some(to)
+                && lifetime.argument_index(ctx, from) is .some(src) else { return null; }
+            _ dst = lifetime.argument_index(ctx, to) ?? -1;
+            guard self.span(ctx, from, src) is .some(a) && self.span(ctx, to, dst) is .some(b)
+                && a.count == b.count else { return null; }
+            for Int j in 0..a.count {
+                _ left = lifetime.path(ctx, d, src, a.start + j);
+                _ right = lifetime.path(ctx, d, dst, b.start + j);
+                lifetime.insert_flow(flows$.mut_ref(), lifetime.flow(ctx, d, left, right));
+            }
+        }
+        return lifetime.contract(ctx, d, flows.slice());
+    }
+}
+
+public ir.Attribute? signature(
+    ir.Context&! ctx, shapes.Table&! layouts, ir.Attribute prototype, generics.Instance binding
+) {
+    _ app = binding.application;
+    guard parametric.owner(ctx, app.declaration) is .some(owner)
+        && func.symbol(ctx, prototype) == owner else { return null; }
+    _ key = app.key(ctx);
+    _ name! = std.StringBuilder();
+    name.append("<instance.");
+    name.append(key.index);
+    name.append(">");
+    ir.Symbol symbol;
+    if ctx.lookup(owner, name.slice()) is .some(existing) { symbol = existing; }
+    else { symbol = ctx.declare(owner, name.slice(), key)$.some(); }
+    _ positions! = Positions();
+    _ bound! = list.ArrayList<ir.Type>();
+    _ count = func.arity(ctx, prototype) + 1;
+    for Int i in 0..count {
+        _ formal = func.component(ctx, prototype, i)$.some();
+        _ actual = binding.result_type(ctx, formal);
+        layouts.ensure(ctx, actual);
+        positions.starts.add(positions.spans.len());
+        if (!positions.append(ctx, layouts, formal, actual, 0)) { return null; }
+        bound.add(actual);
+    }
+    positions.starts.add(positions.spans.len());
+    ir.Attribute? contract! = null;
+    if func.contract(ctx, prototype) is .some(value) {
+        contract = positions.expand(ctx, value);
+        if (contract == null) { return null; }
+    }
+    _ restricted = func.requires_unsafe(ctx, prototype);
+    return func.signature(ctx, symbol, bound.get(0), bound.slice()[1..], restricted, contract = contract);
+}
+
+@life()
+public ir.Attribute@types.Issue infer(
+    ir.Context&! ctx, shapes.Table&! layouts, parametric.ExpansionGraph&! expansion,
+    ir.Attribute declaration, ir.Attribute prototype, ir.Type[]& actuals, ir.Type[]& supplied, ir.Location loc
+) {
+    _ inference! = generics.Inference(ctx, declaration);
+    if (supplied.length != 0 && supplied.length + 1 != ctx.arguments(declaration).length) {
+        throw types.Issue(location = loc, code = "generic_arg_arity_mismatch");
+    }
+    for Int i in 0..supplied.length {
+        if (!inference.capture(ctx, ctx.arguments(declaration)[i + 1], .type_ref(supplied[i]))) {
+            throw types.Issue(location = loc, code = "generic_arg_arity_mismatch");
+        }
+    }
+    for Int i in 0..actuals.length {
+        _ formal = func.component(ctx, prototype, i + 1)$.some();
+        if (!match_type(ctx, inference$.mut_ref(), formal, actuals[i])) {
+            throw types.Issue(location = loc, code = "call_arg_type_mismatch");
+        }
+    }
+    guard inference.bind(ctx) is .some(binding) else {
+        throw types.Issue(location = loc, code = "generic_arg_arity_mismatch");
+    }
+    if (!expansion.record(ctx, binding.application)) {
+        throw types.Issue(location = loc, code = "unbounded_generic_instantiation");
+    }
+    guard signature(ctx, layouts, prototype, binding) is .some(result) else {
+        throw types.Issue(location = loc, code = "incompatible_lifetime_shapes");
+    }
+    return result;
+}
+
+/// 只保留检查完成的方言定义。嵌套调用先替换实参，仍以被调函数自己的形参身份构造实例。
+public struct Definitions: Movable {
+    map.WyHashMap<Int, Int> indices! = map.WyHashMap<Int, Int>();
+    list.ArrayList<specialization.Definition> items! = list.ArrayList<specialization.Definition>();
+
+    public Void add(Self&! self, ir.Context& ctx, ir.OperationName call, ir.Body body) {
+        _ symbol = func.symbol(ctx, body.attrs(body.root())[0])$.some();
+        self.indices.set(symbol.index, self.items.len());
+        self.items.add(specialization.Definition(ctx, call, body));
+    }
+
+    public specialization.Definition& get(self, Int index) { return self.items.ref_at(index); }
+
+    Int? index(self, ir.Context& ctx, parametric.Application app) {
+        guard parametric.owner(ctx, app.declaration) is .some(owner)
+            && self.indices.get(owner.index) is .some(found) else { return null; }
+        return found$.get();
+    }
+
+    ir.Attribute? nested(
+        self, ir.Context&! ctx, shapes.Table&! layouts, ir.Attribute query, ir.Substitution&! mapping
+    ) {
+        guard func.symbol(ctx, query) is .some(symbol) && ctx.symbol_definition(symbol) is .some(key)
+            && parametric.Application.decode(ctx, key) is .some(app) else { return query; }
+        guard self.index(ctx, app) is .some(index) else { return null; }
+        _ body = self.get(index).body$.ref();
+        _ binding = generics.Instance(application = app.substitute(ctx, mapping));
+        return signature(ctx, layouts, body.attrs(body.root())[0], binding);
+    }
+
+    public (Int, specialization.Plan)? plan(
+        self, ir.Context&! ctx, shapes.Table&! layouts, ir.Attribute target
+    ) {
+        guard func.symbol(ctx, target) is .some(symbol) && ctx.symbol_definition(symbol) is .some(key)
+            && parametric.Application.decode(ctx, key) is .some(app)
+            && self.index(ctx, app) is .some(index) else { return null; }
+        _ definition = self.get(index);
+        _ binding = generics.Instance(application = app);
+        _ plan! = specialization.Plan.function(ctx, definition, binding, target);
+        _ items! = list.ArrayList<ir.Replacement>();
+        binding.replacements(ctx, items$.mut_ref());
+        _ mapping! = ir.Substitution(items.slice());
+        while plan.next(ctx, definition, mapping$.mut_ref()) is .some(request) {
+            guard request is .call(query, _, _)
+                && self.nested(ctx, layouts, query, mapping$.mut_ref()) is .some(answer)
+                && plan.resolve(query, answer) else { return null; }
+        }
+        return (index, plan);
+    }
+}
