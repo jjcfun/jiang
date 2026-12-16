@@ -30,7 +30,7 @@ cases="$cases|view_field_shared_(child|parent|ref)|package_(dependency|name|root
 cases="$cases|where_(stable|conflict|name|unknown|move|positive_missing|negative_int|negative_known|borrow)|intent_fixed"
 cases="$cases|trait_(copy|late_copy|cycle|parent_negative|pinned_parent|conflict|list)|where_(late|polarity|no_mutable)"
 cases="$cases|trait_(borrow|module|mutable|duplicate|missing_bound|unmarked|visibility|cross_module)"
-cases="$cases|trait_(parent_missing|receiver|static_mismatch|wrong)"
+cases="$cases|trait_(parent_missing|receiver|static_mismatch|wrong|self_nominal|static)"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|control_flow/fail/local_maybe_uninitialized|type/fail/main_return_type_mismatch"
@@ -125,6 +125,12 @@ cases="$cases|lifetime/check/(self_and_param_sources_explicit|self_lifetime_retu
 cases="$cases|lifetime/check/(implicit_trait_lifetime_contract|return_single_source_inferred)"
 cases="$cases|generic/fail/(missing_trait_method_impl|unbound_generic_member)"
 cases="$cases|lifetime/check/trait_self_lifetime_contract|lifetime/fail/trait_method_lifetime_contract_mismatch"
+cases="$cases|function/run/(reference_return_receiver_method|member_field_method_same_name)"
+cases="$cases|generic/check/(trait_static_without_keyword|explicit_self_trait_method)"
+cases="$cases|ownership/check/(nested_region_receiver_after_borrow|receiver_region_pointee_method_borrow)"
+cases="$cases|ownership/check/(explicit_)?self_move_receiver|ownership/fail/(explicit_)?self_move_receiver_use_after"
+cases="$cases|lifetime/check/implicit_(move_receiver_unique_root|reference_receiver_priority)"
+cases="$cases|lifetime/fail/(implicit_move_receiver_multiple_roots|self_and_param_sources_need_life)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 "$JIANGC" --emit-llvm -o "$work/nominal.ll" test/rebuild/run/direct_ir_nominal_nested.jiang
@@ -140,6 +146,12 @@ grep -Fq 'jiang.sema.trait() #jiang.sema.symbol<@api::@<types>::@Child>' "$work/
 grep -F 'jiang.sema.implements()' "$work/markers" | grep -Fq 'traits<@api::@<types>::@Child, @api::@<types>::@Root>'
 "$JIANGC" --dump-resolution -o "$work/pattern" test/rebuild/run/direct_ir_marker_pattern.jiang
 grep -Fq 'jiang.sema.implements() #jiang.sema.pattern<' "$work/pattern"
+
+"$JIANGC" --dump-syntax -o "$work/chain" test/rebuild/run/direct_ir_receiver_once.jiang
+test "$(grep -c 'jiang.syntax.invoke(.*) #jiang.syntax.make' "$work/chain")" -eq 1
+grep -Fq 'jiang.syntax.invoke_member(' "$work/chain"
+"$JIANGC" --dump-resolution -o "$work/factory" test/rebuild/run/trait_static.jiang
+grep -F 'core.generic.declaration<' "$work/factory" | grep -Fq '@Factory::@make::@Self'
 
 methods=test/rebuild/run/direct_ir_method_dispatch.jiang
 "$JIANGC" --dump-sema -o "$work/methods.sema" "$methods"

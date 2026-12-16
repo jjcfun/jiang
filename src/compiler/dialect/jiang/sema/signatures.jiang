@@ -7,6 +7,7 @@ import source;
 import func;
 import loan_types;
 import parametric;
+alias generics = import "./generics.jiang";
 alias applications = import "./applications.jiang";
 import aggregate;
 alias shapes = import "./shapes.jiang";
@@ -70,7 +71,7 @@ public struct Declaration: Copyable {
     }
 }
 
-// 接收者的 Self 在实现类型上具体化，其余分量按解析后的类型身份比较。
+// 先代入 Self，再按解析后的类型身份与生命周期契约比较。
 Bool compatible(ir.Context& ctx, Declaration required, Declaration actual) {
     _ a = required.signature;
     _ b = actual.signature;
@@ -78,11 +79,7 @@ Bool compatible(ir.Context& ctx, Declaration required, Declaration actual) {
         || func.requires_unsafe(ctx, a) != func.requires_unsafe(ctx, b)
         || func.contract(ctx, a) != func.contract(ctx, b)) { return false; }
     for Int i in 0..(func.arity(ctx, a) + 1) {
-        _ x = func.component(ctx, a, i)$.some();
-        _ y = func.component(ctx, b, i)$.some();
-        if (i == 1 && !required.method.is_static) {
-            if (loan_types.writable(ctx, x) != loan_types.writable(ctx, y)) { return false; }
-        } else if (x != y) { return false; }
+        if (func.component(ctx, a, i) != func.component(ctx, b, i)) { return false; }
     }
     return true;
 }
@@ -96,6 +93,12 @@ struct Header: Copyable {
     Int owner;
     ir.Symbol? requirement = null;
     ir.Symbol? previous = null;
+}
+
+enum Lookup: Copyable {
+    function(Header header),
+    type_path(Int length),
+    local_type(ir.Type t),
 }
 
 enum Pending: Copyable {
@@ -339,27 +342,47 @@ public struct Index: Movable {
             self.pending.add(.function(symbol));
         }
         if (method.container == null && method.exported) { self.plan.publish(owner, label, symbol); }
-        if requirement is .some(parent) { self.requirements.get_mut(parent.index)$.some().last = symbol; }
+        ir.Attribute? generic! = null;
+        if requirement is .some(parent) {
+            self.requirements.get_mut(parent.index)$.some().last = symbol;
+            _ formal = ctx.declare(symbol, "Self")$.some();
+            self.names.bind(formal, owner, false);
+            ir.Parameter[1] items = [.symbol_ref(formal)];
+            generic = parametric.declaration(ctx, .symbol_ref(symbol), items[..]);
+        }
         _ index = self.headers.len();
         self.headers.set(symbol.index, Header(method = method, symbol = symbol, location = loc,
-            index = index, owner = owner, requirement = requirement, previous = previous));
+            index = index, owner = owner, requirement = requirement, previous = previous, generic = generic));
         return null;
     }
 
-    Header?@Issue lookup(self, ir.Context& ctx, ir.Attribute[]& path, ir.Location site) {
+    Lookup@Issue lookup(
+        self, ir.Context&! ctx, ir.Attribute[]& path, ir.Location site, ir.Symbol? scope
+    ) {
+        if path.length <= 2 && scope is .some(current) {
+            _ label = ctx.attribute_name(path[0]);
+            if string.equal(label, "Self") && self.aliases.receivers.get(current.index) is .some(t) {
+                return .local_type(t$.get());
+            }
+            if path.length == 2 && ctx.lookup(current, label) is .some(param) {
+                return .local_type(parametric.type_parameter(ctx, param));
+            }
+        }
         Int owner! = self.names.owner_at(site);
         for Int i in 0..path.length {
             _ item = self.names.in_module(ctx, owner, ctx.attribute_name(path[i]), i != 0);
             if item is .hidden { throw Issue(location = site, code = "private_access"); }
             guard item is .found(symbol) else {
-                if (i + 1 == path.length && self.aliases.declared(owner, path[i])) { return null; }
+                if (i + 2 >= path.length && self.aliases.declared(owner, path[i])) {
+                    return .type_path(i + 1);
+                }
                 throw Issue(location = site, code = "unknown_function");
             }
             if (i + 1 == path.length) {
                 guard self.headers.get(symbol.index) is .some(header) else {
                     throw Issue(location = site, code = "callee_not_function");
                 }
-                return header$.get();
+                return .function(header$.get());
             }
             guard self.names.module_of(symbol) is .some(target) else {
                 throw Issue(location = site, code = "expected_module");
@@ -445,7 +468,7 @@ public struct Requests: Movable {
             if aggregate.identity(ctx, t) is .some(symbol)
                 && self.index.aliases.nominals.find(symbol) is .some(def)
                 && def.traits.named is .some(set) {
-                if self.conformance(ctx, resolution, symbol, set, loc, def.record.exported)
+                if self.conformance(ctx, resolution, symbol, t, set, loc, def.record.exported)
                     is .some(issue) { throw issue; }
             }
             return null;
@@ -461,6 +484,12 @@ public struct Requests: Movable {
     public Int? position(self, ir.Context& ctx, ir.Type t, ir.Attribute name) {
         guard aggregate.identity(ctx, t) is .some(symbol) else { return null; }
         return self.index.aliases.nominals.position(symbol, name);
+    }
+
+    public Bool writable_field(self, ir.Context& ctx, ir.Type t, Int index) {
+        guard aggregate.identity(ctx, t) is .some(symbol)
+            && self.index.aliases.nominals.find(symbol) is .some(def) else { return true; }
+        return def.record.field(ctx, index).writable;
     }
 
     public Int@Issue field(
@@ -485,26 +514,37 @@ public struct Requests: Movable {
 
     public Callee@Issue require(
         Self&! self, ir.Context&! ctx, members.Resolution&! resolution, ir.Attribute[]& path,
-        ir.Location site
+        ir.Location site, ir.Symbol? scope = null
     ) {
-        _ target = try self.index.lookup(ctx, path, site) catch issue { throw issue; };
-        guard target is .some(header) else {
-            _ t = try self.index.aliases.qualified(ctx, resolution, self.index.names$.ref(), path, site)
+        _ target = try self.index.lookup(ctx, path, site, scope) catch issue { throw issue; };
+        if target is .function(header) { return self.signature(ctx, resolution, header); }
+        ir.Type t;
+        Int length;
+        if target is .local_type(base) {
+            t = base;
+            length = 1;
+        } else {
+            guard target is .type_path(n) else { throw Issue(location = site, code = "unknown_function"); }
+            length = n;
+            t = try self.index.aliases.qualified(ctx, resolution, self.index.names$.ref(), path[..n], site)
                 catch issue { throw issue; };
-            guard aggregate.identity(ctx, t) is .some(symbol)
-                && self.index.aliases.nominals.find(symbol) is .some(def) else {
-                throw Issue(location = site, code = "callee_not_function");
-            }
-            _ pattern = self.index.aliases.nominals.layout(ctx, resolution, symbol);
-            ir.Attribute? generic = if pattern == t { def.generic } else { null };
-            return .record(t, def.record, def.owner != self.index.names.owner_at(site), generic);
         }
-        return self.signature(ctx, resolution, header);
+        if (length < path.length) {
+            _ decl = try self.receiver(ctx, resolution, t, path[length], site, true) catch issue { throw issue; };
+            return .function(decl);
+        }
+        guard aggregate.identity(ctx, t) is .some(symbol)
+            && self.index.aliases.nominals.find(symbol) is .some(def) else {
+            throw Issue(location = site, code = "callee_not_function");
+        }
+        _ pattern = self.index.aliases.nominals.layout(ctx, resolution, symbol);
+        ir.Attribute? generic = if pattern == t { def.generic } else { null };
+        return .record(t, def.record, def.owner != self.index.names.owner_at(site), generic);
     }
 
     Issue? conformance(
         Self&! self, ir.Context&! ctx, members.Resolution&! resolution, ir.Symbol record,
-        ir.Attribute traits, ir.Location loc, Bool exported
+        ir.Type base, ir.Attribute traits, ir.Location loc, Bool exported
     ) {
         _ count = ctx.arguments(traits).length;
         for Int i in 0..count {
@@ -526,7 +566,11 @@ public struct Requests: Movable {
                 _ required = try self.member(ctx, resolution, parent, name, header.location)
                     catch issue { return issue; };
                 _ actual = try self.member(ctx, resolution, record, name, loc) catch issue { return issue; };
-                if (!compatible(ctx, required, actual)) {
+                _ formal = self.index.aliases.receivers.get(symbol.index)$.some()$.get();
+                ir.Replacement[1] items = [.type_ref(formal, base)];
+                _ mapping! = ir.Substitution(items[..]);
+                _ bound = Declaration(method = required.method, signature = mapping.apply(ctx, required.signature));
+                if (!compatible(ctx, bound, actual)) {
                     return Issue(location = site, code = "trait_method_signature_mismatch");
                 }
                 self.witnesses.bind(symbol, record, actual.signature);
@@ -538,10 +582,14 @@ public struct Requests: Movable {
     /// 抽象调用只按形参声明的约束查找。保留需求符号，实例化再选择已检查的实现。
     public Declaration@Issue receiver(
         Self&! self, ir.Context&! ctx, members.Resolution&! resolution, ir.Type base,
-        ir.Attribute name, ir.Location loc
+        ir.Attribute name, ir.Location loc, Bool type_member = false
     ) {
         if aggregate.identity(ctx, base) is .some(record) {
-            return self.member(ctx, resolution, record, name, loc);
+            _ method = try self.member(ctx, resolution, record, name, loc) catch issue { throw issue; };
+            if (method.method.is_static != type_member) {
+                throw Issue(location = loc, code = "unresolved_member_for_type");
+            }
+            return method;
         }
         guard parametric.parameter_symbol(ctx, base) != null else {
             throw Issue(location = loc, code = "member_base_has_no_members");
@@ -553,20 +601,23 @@ public struct Requests: Movable {
                 guard ctx.arguments(set)[i] is .symbol_ref(parent)
                     && ctx.lookup(parent, ctx.attribute_name(name)) != null else { continue; }
                 _ candidate = try self.member(ctx, resolution, parent, name, loc) catch issue { throw issue; };
-                if candidate.method.is_static { continue; }
+                if (candidate.method.is_static != type_member) { continue; }
+                // 即使签名不含 Self，类型方法也必须在实例键中保留具体的分派类型。
+                ir.Parameter[1] actuals = [.type_ref(base)];
+                guard candidate.generic is .some(decl)
+                    && parametric.Application.bind(ctx, decl, actuals[..]) is .some(app)
+                    else { throw Issue(location = loc, code = "invalid_generic_application"); }
+                _ binding = generics.Instance(application = app);
+                guard applications.signature(ctx, self.layouts_mut(), candidate.signature, binding) is .some(sig)
+                    else { throw Issue(location = loc, code = "trait_method_signature_mismatch"); }
+                _ bound = Declaration(method = candidate.method, signature = sig);
                 if selected is .some(prior) {
-                    if (!compatible(ctx, prior, candidate)) { throw Issue(location = loc, code = "ambiguous_member"); }
-                } else { selected = candidate; }
+                    if (!compatible(ctx, prior, bound)) { throw Issue(location = loc, code = "ambiguous_member"); }
+                } else { selected = bound; }
             }
         }
         guard selected is .some(decl) else { throw Issue(location = loc, code = "unresolved_member_for_type"); }
-        _ parent = ctx.scope(func.symbol(ctx, decl.signature)$.some())$.some();
-        _ formal = parametric.type_parameter(ctx, parent);
-        ir.Replacement[1] items = [.type_ref(formal, base)];
-        _ mapping! = ir.Substitution(items[..]);
-        _ bound = mapping.apply(ctx, decl.signature);
-        self.layouts_mut().ensure(ctx, func.component(ctx, bound, 1)$.some());
-        return Declaration(method = decl.method, signature = bound);
+        return decl;
     }
 
     Declaration@Issue member(
@@ -599,7 +650,19 @@ public struct Requests: Movable {
         _ loc = header.location;
         _ op = self.tasks.request(ctx, resolution.graph$.mut_ref(), resolution.block, resolution.tasks,
             .signature(header.index, header.owner), loc);
-        ir.Symbol? scope = if header.generic != null { header.symbol } else { null };
+        ir.Symbol? scope = if header.generic != null || method.container != null { header.symbol } else { null };
+        if method.container is .some(container) {
+            ir.Type base;
+            if (header.requirement != null) {
+                _ formal = ctx.lookup(header.symbol, "Self")$.some();
+                base = parametric.type_parameter(ctx, formal);
+                self.layouts_mut().ensure(ctx, base);
+            } else {
+                base = try self.index.aliases.require(ctx, resolution, self.index.names$.ref(), container, loc)
+                    catch issue { throw issue; };
+            }
+            self.index.aliases.receivers.set(header.symbol.index, base);
+        }
         _ result = try self.resolve(ctx, resolution, method.result$.some(), loc, scope = scope) catch error {
             throw error;
         };
@@ -610,31 +673,23 @@ public struct Requests: Movable {
         _ inputs! = small.SmallVector<ir.Type>(method.inputs.length);
         for Int i in 0..method.inputs.length {
             _ param = method.inputs.get(ctx, i)$.some();
-            if (method.container != null && !method.is_static && i == 0) {
-                Bool writable! = false;
-                if param.annotation is .some(annotation) {
-                    _ expr = source.TypeExpr.decode(ctx, annotation)$.some();
-                    if (expr.count < 1 || expr.count > 2 || expr.layer(ctx, 0).kind != .reference
-                        || (expr.count == 2 && expr.layer(ctx, 1).kind != .mutable_type)) {
-                        throw Issue(location = loc, code = "unsupported_receiver");
-                    }
-                    writable = expr.count == 2;
-                }
-                ir.Type base;
-                if header.requirement is .some(parent) { base = parametric.type_parameter(ctx, parent); }
-                else {
-                    base = try self.index.aliases.require(ctx, resolution, self.index.names$.ref(),
-                        method.container$.some(), loc) catch issue { throw issue; };
-                }
+            if param.implicit_self {
+                _ base = self.index.aliases.receivers.get(header.symbol.index)$.some()$.get();
                 _ dialect = loan_types.dialect(ctx);
-                _ t = loan_types.loan_type(ctx, dialect, base, writable);
-                self.layouts_mut().reference(t, base, writable);
+                _ t = loan_types.loan_type(ctx, dialect, base, false);
+                self.layouts_mut().reference(t, base, false);
                 inputs.add(t);
                 continue;
             }
             guard param.annotation is .some(annotation) && !param.has_default()
                 else { throw Issue(location = loc, code = "unsupported_parameter"); }
             _ t = try self.resolve(ctx, resolution, annotation, loc, scope = scope) catch error { throw error; };
+            if (i == 0 && method.container != null && !method.is_static) {
+                _ base = self.index.aliases.receivers.get(header.symbol.index)$.some()$.get();
+                if (t != base && loan_types.referent(ctx, t) != base) {
+                    throw Issue(location = loc, code = "unsupported_receiver");
+                }
+            }
             inputs.add(t);
         }
         _ d = ctx.signature(resolution.tasks.request).dialect;

@@ -70,8 +70,22 @@
 [参数化调用](../../test/rebuild/run/direct_ir_method_dispatch.jiang)只在类型形参的约束中解析方法。
 `--dump-sema` 中 `read<T>` 借用 `T`，调用目标仍是 `Value.get`。
 [实例化](../../src/compiler/dialect/jiang/sema/applications.jiang)根据需求符号和具体接收者查表，
-分别绑定 `Left.get` 与 `Right.get`。同签名需求可共享实现。不同签名重载、默认方法、
-泛型记录方法和通过任意表达式链式调用仍待接入。
+分别绑定 `Left.get` 与 `Right.get`。同签名需求可共享实现。
+每个 Trait 方法将 `Self` 作为自身作用域下的 `core.generic` 形参。
+[类型方法](../../test/rebuild/run/direct_ir_receiver_static.jiang)即使参数和返回值都没有出现 `Self`，
+实例键仍包含分派类型。[嵌套替换](../../test/rebuild/run/trait_self_nominal.jiang)保留名义类型身份。
+
+[链式调用](../../test/rebuild/run/direct_ir_receiver_once.jiang)将接收者作为 `jiang.syntax.invoke_member`
+的首个 SSA 输入。查找方法和[推导实参类型](../../test/rebuild/run/direct_ir_receiver_context.jiang)
+共用已求值的接收者。按值的 `Self self` 按移动或复制规则传参。
+引用接收者的默认返回契约优先取 `self`，显式 `self.a` 只选择[对象内部的区域](../../test/lang/ownership/check/nested_region_receiver_after_borrow.jiang)。
+不同签名重载、默认方法和泛型记录方法仍待接入。
+
+[临时值借用逃逸](../../test/rebuild/fail/direct_ir_receiver_escape.jiang)两版都拒绝。
+0.6.1 报告 `return_lifetime_source_not_allowed`，新入口报告 `borrowed_value_escape`。
+[活跃借用时移动接收者](../../test/lang/ownership/fail/self_move_receiver_live_ref.jiang)
+两版都报告 `move_borrow_conflict`，0.6.1 还报告原测试指定的 `mutable_borrow_conflict`。
+新入口只报告前者，该项仍计为回归未通过。
 
 [泛型结构体](../../src/compiler/dialect/jiang/sema/type_names.jiang)在声明作用域绑定字段，保存参数化记录类型。
 `core.aggregate` 以声明符号和有序类型实参标识实例，构造和字段访问共用同一份字段布局。

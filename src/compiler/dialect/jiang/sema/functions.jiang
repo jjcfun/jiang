@@ -23,6 +23,12 @@ struct Local: Copyable {
     Bool writable;
 }
 alias Binding = scope.Binding<Local>;
+
+struct Call: Copyable {
+    signatures.Callee target;
+    ir.Value? root = null;
+    Int input_offset = 0;
+}
 alias operators = import "./operators.jiang";
 alias string = import "../../../support/string.jiang";
 alias list = import "../../../support/list.jiang";
@@ -170,11 +176,99 @@ public struct FunctionPass: Copyable {
             catch issue { throw issue; };
     }
 
+    /// 路径的首项可能是模块或局部值。查询只读已产生的值，不发射投影或借用。
+    Call@Issue lookup_call(
+        self, ir.Context&! ctx, members.Resolution&! resolution, signatures.Requests&! requests,
+        ir.Body& input, ir.Operation op, ir.Body& out, small.SmallVector<Binding>& locals,
+        list.ArrayList<ir.Value?>& values, source.Arguments args
+    ) {
+        _ attrs = input.attrs(op);
+        _ loc = input.location(op);
+        ir.Value root;
+        Int first;
+        if (ctx.prototype(input.name(op)) == self.syntax.invoke_member) {
+            root = values.get(input.input(op, 0).index)$.some();
+            first = 1;
+        } else if Binding.find(ctx, locals.slice(), ctx.attribute_name(attrs[0]), 0) is .some(index) {
+            if (args.path_length < 2) { throw Issue(location = loc, code = "callee_not_function"); }
+            root = locals.get(index).value.value;
+            first = 0;
+        } else {
+            _ owner = func.symbol(ctx, out.attrs(out.root())[0])$.some();
+            _ target = try requests.require(ctx, resolution, attrs[..args.path_length], loc, owner)
+                catch issue { throw issue; };
+            return Call(target = target);
+        }
+        ir.Type raw! = self.access.element(ctx, out, root) ?? out.type_of(root);
+        for Int i in (1 - first)..(args.path_length - 1) {
+            _ base = loan_types.referent(ctx, raw) ?? raw;
+            _ index = try requests.field(ctx, base, attrs[i], loc, false) catch issue { throw issue; };
+            raw = aggregate.element(ctx, base, index)$.some();
+        }
+        _ base = loan_types.referent(ctx, raw) ?? raw;
+        _ method = try requests.receiver(ctx, resolution, base, attrs[args.path_length - 1], loc)
+            catch issue { throw issue; };
+        return Call(target = .function(method), root = root, input_offset = first);
+    }
+
+    Bool writable(
+        self, ir.Context& ctx, signatures.Requests& requests, ir.Body& out, ir.Value slot,
+        small.SmallVector<Binding>& locals
+    ) {
+        ir.Value current! = slot;
+        while out.definition(current) is .result(def, _) {
+            _ kind = ctx.prototype(out.name(def));
+            if (kind == self.access.deref || kind == self.access.arrays.views.index) {
+                return loan_types.writable(ctx, out.type_of(out.input(def, 0))) == true;
+            }
+            if (kind != self.access.field && kind != self.access.arrays.index) { break; }
+            current = out.input(def, 0);
+            if (kind == self.access.field) {
+                _ t = self.access.element(ctx, out, current)$.some();
+                _ position = aggregate.index_of(ctx, out.attrs(def)[0])$.some();
+                if (!requests.writable_field(ctx, t, position)) { return false; }
+            }
+        }
+        for binding in locals.slice() {
+            if (binding.value.value == current) { return binding.value.writable; }
+        }
+        return false;
+    }
+
+    ir.Value@Issue bind_receiver(
+        self, ir.Context&! ctx, signatures.Requests& requests, ir.Body&! out, ir.Block block,
+        small.SmallVector<Binding>& locals, ir.Value root, ir.Attribute[]& fields, ir.Type expected, ir.Location loc
+    ) {
+        ir.Value value! = root;
+        for Int i in 0..(fields.length + 1) {
+            _ raw = self.access.element(ctx, out, value) ?? out.type_of(value);
+            _ base = loan_types.referent(ctx, raw) ?? raw;
+            if (base != raw) {
+                _ handle = self.access.read(ctx, out, block, value, loc);
+                value = self.access.address(ctx, out, block, handle, base, loc);
+            } else {
+                value = self.access.arrays.storage(ctx, out, block, value, raw, loc);
+            }
+            if (i < fields.length) {
+                _ index = requests.position(ctx, base, fields[i])$.some();
+                value = self.access.project(ctx, out, block, value, index, loc);
+            }
+        }
+        if (loan_types.referent(ctx, expected) == null) {
+            return self.access.consume(ctx, requests, out, block, value, loc);
+        }
+        if (loan_types.writable(ctx, expected) == true && !self.writable(ctx, requests, out, value, locals)) {
+            throw Issue(location = loc, code = "immutable_borrow_source");
+        }
+        return self.access.unary(ctx, out, block, self.access.borrow, value, expected, loc);
+    }
+
     /// 沿语法 IR 的唯一使用边查询期望类型，不从构造器字段值猜测名义类型实参。
     @life()
     ir.Type?@Issue expected(
         self, ir.Context&! ctx, members.Resolution&! resolution, signatures.Requests&! requests,
-        ir.Body& input, ir.Operation op, ir.Body& out, list.ArrayList<ir.Value?>& values
+        ir.Body& input, ir.Operation op, ir.Body& out, list.ArrayList<ir.Value?>& values,
+        small.SmallVector<Binding>& locals
     ) {
         guard input.first_use(input.result(op)) is .some(edge) else { return null; }
         _ use = input.use_at(edge);
@@ -194,18 +288,19 @@ public struct FunctionPass: Copyable {
             if expr.base is .wildcard { return null; }
             return try requests.resolve(ctx, resolution, attr, loc, scope = owner) catch issue { throw issue; };
         }
-        if (ctx.prototype(kind) != self.syntax.invoke) { return null; }
-        _ d = ctx.signature(self.syntax.invoke).dialect;
-        _ args = source.Arguments.decode(ctx, d, attrs, input.input_count(user))$.some();
-        _ target = try requests.require(ctx, resolution, attrs[..args.path_length], loc)
+        guard self.syntax.arguments(ctx, input, user) is .some(args) else { return null; }
+        if (ctx.prototype(kind) == self.syntax.invoke_member && use.position == 0) { return null; }
+        _ call = try self.lookup_call(ctx, resolution, requests, input, user, out, locals, values, args)
             catch issue { throw issue; };
+        _ target = call.target;
         if target is .function(callee) {
-            Int index! = use.position;
+            _ offset = if call.root == null { 0 } else { 1 };
+            Int index! = use.position - call.input_offset;
             if args.name(ctx, index) is .some(label) {
-                index = 0;
+                index = offset;
                 while index < callee.method.inputs.length
                     && callee.method.inputs.get(ctx, index)$.some().name != label { index += 1; }
-            }
+            } else { index += offset; }
             if (index >= callee.method.inputs.length) { return null; }
             _ t = func.component(ctx, callee.signature, index + 1)$.some();
             guard callee.generic is .some(decl) else { return t; }
@@ -224,7 +319,7 @@ public struct FunctionPass: Copyable {
                 parent = try self.specialize_record(ctx, requests, decl, pattern, supplied.slice(), loc)
                     catch issue { throw issue; };
             } else {
-                _ outer = try self.expected(ctx, resolution, requests, input, user, out, values)
+                _ outer = try self.expected(ctx, resolution, requests, input, user, out, values, locals)
                     catch issue { throw issue; };
                 guard outer is .some(t) && aggregate.identity(ctx, t) == aggregate.identity(ctx, pattern)
                     else { return null; }
@@ -241,34 +336,11 @@ public struct FunctionPass: Copyable {
     ) {
         _ loc = input.location(op);
         _ attrs = input.attrs(op);
-        _ count = input.input_count(op);
-        _ syntax_args = source.Arguments.decode(ctx, ctx.signature(self.syntax.invoke).dialect, attrs, count)$.some();
-        signatures.Callee target!;
-        ir.Value? receiver! = null;
-        if Binding.find(ctx, locals.slice(), ctx.attribute_name(attrs[0]), 0) is .some(index) {
-            if (syntax_args.path_length != 2) { throw Issue(location = loc, code = "callee_not_function"); }
-            _ local = locals.get(index).value.value;
-            _ raw = self.access.element(ctx, out, local) ?? out.type_of(local);
-            _ base = loan_types.referent(ctx, raw) ?? raw;
-            _ method = try requests.receiver(ctx, resolution, base, attrs[1], loc) catch issue { throw issue; };
-            if (method.method.is_static) { throw Issue(location = loc, code = "unresolved_member_for_type"); }
-            _ expected = func.component(ctx, method.signature, 1)$.some();
-            if (loan_types.writable(ctx, expected) == true) {
-                _ writable = if base == raw { locals.get(index).value.writable }
-                    else { loan_types.writable(ctx, raw) == true };
-                if (!writable) { throw Issue(location = loc, code = "immutable_borrow_source"); }
-            }
-            ir.Value slot! = local;
-            if (base != raw) {
-                _ handle = self.access.read(ctx, out, block, local, loc);
-                slot = self.access.address(ctx, out, block, handle, base, loc);
-            }
-            receiver = self.access.unary(ctx, out, block, self.access.borrow, slot, expected, loc);
-            target = .function(method);
-        } else {
-            target = try requests.require(ctx, resolution, attrs[..syntax_args.path_length], loc)
-                catch issue { throw issue; };
-        }
+        _ syntax_args = self.syntax.arguments(ctx, input, op)$.some();
+        _ call = try self.lookup_call(ctx, resolution, requests, input, op, out, locals, values, syntax_args)
+            catch issue { throw issue; };
+        _ count = input.input_count(op) - call.input_offset;
+        _ target = call.target;
         _ owner = func.symbol(ctx, out.attrs(out.root())[0])$.some();
         _ supplied = try self.type_arguments(ctx, resolution, requests, syntax_args, owner, loc)
             catch issue { throw issue; };
@@ -282,7 +354,7 @@ public struct FunctionPass: Copyable {
                     t = try self.specialize_record(ctx, requests, decl, pattern, supplied.slice(), loc)
                         catch issue { throw issue; };
                 } else {
-                    _ expected = try self.expected(ctx, resolution, requests, input, op, out, values)
+                    _ expected = try self.expected(ctx, resolution, requests, input, op, out, values, locals)
                         catch issue { throw issue; };
                     guard expected is .some(actual)
                         && aggregate.identity(ctx, actual) == aggregate.identity(ctx, pattern)
@@ -335,7 +407,7 @@ public struct FunctionPass: Copyable {
         if (!permitted && func.requires_unsafe(ctx, callee.signature)) {
             throw Issue(location = loc, code = "unsafe_call_requires_unsafe_context");
         }
-        _ offset = if receiver == null { 0 } else { 1 };
+        _ offset = if call.root == null { 0 } else { 1 };
         _ slots! = calls.Bindings(offset = offset);
         if (syntax_args.labels != null) {
             _ d = ctx.signature(self.call).dialect;
@@ -356,7 +428,7 @@ public struct FunctionPass: Copyable {
                     };
                     throw Issue(location = loc, code = code);
                 }
-                if (key != null) { slots.supply(input.input(op, i)); }
+                if (key != null) { slots.supply(input.input(op, i + call.input_offset)); }
             }
         }
         if (count + offset != func.arity(ctx, callee.signature)) {
@@ -366,7 +438,7 @@ public struct FunctionPass: Copyable {
         if callee.generic is .some(declaration) {
             _ types! = small.SmallVector<ir.Type>(count);
             for Int i in 0..count {
-                _ operand = if slots.supplied(i + offset) is .some(named) { named } else { input.input(op, i) };
+                _ operand = slots.supplied(i + offset) ?? input.input(op, i + call.input_offset);
                 types.add(out.type_of(values.get(operand.index)$.some()));
             }
             callee_type = try requests.apply(ctx, owner, declaration, callee.signature,
@@ -375,12 +447,16 @@ public struct FunctionPass: Copyable {
         }
         _ args! = small.SmallVector<ir.Value>(count);
         _ actual! = small.SmallVector<ir.Type>(count + offset);
-        if receiver is .some(handle) {
+        if call.root is .some(root) {
+            _ fields = attrs[(1 - call.input_offset)..(syntax_args.path_length - 1)];
+            _ expected = func.component(ctx, callee_type, 1)$.some();
+            _ handle = try self.bind_receiver(ctx, requests, out, block, locals, root, fields, expected, loc)
+                catch issue { throw issue; };
             args.add(handle);
             actual.add(out.type_of(handle));
         }
         for Int i in 0..count {
-            _ operand = if slots.supplied(i + offset) is .some(named) { named } else { input.input(op, i) };
+            _ operand = slots.supplied(i + offset) ?? input.input(op, i + call.input_offset);
             _ expected = func.component(ctx, callee_type, i + offset + 1)$.some();
             _ arg = self.access.adapt(ctx, out, block, values.get(operand.index)$.some(), expected, loc);
             _ t = out.type_of(arg);
@@ -709,7 +785,7 @@ public struct FunctionPass: Copyable {
                     }
                     result = local;
                 }
-            } else if (ctx.prototype(kind) == self.syntax.invoke) {
+            } else if (self.syntax.is_call(ctx.prototype(kind))) {
                 result = try self.invoke(ctx, resolution, requests, input, op, out, block, locals, values, permitted)
                     catch issue { throw issue; };
             } else if (ctx.prototype(kind) == self.syntax.array) {
