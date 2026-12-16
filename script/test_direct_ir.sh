@@ -24,6 +24,8 @@ tar --exclude=src/compiler/syntax --exclude=src/compiler/rebuild/queries.jiang \
 )
 
 cases='(direct_ir_[^/]*|bound_field_missing_(direct|alias|branch|empty|wrong|slice)|return_int|intcast|integer_range)'
+cases="$cases|fail/optional_(coverage|duplicate|recursive|mismatch)|fail/variant_clear"
+cases="$cases|fail/switch_(initialization|duplicate_else|literal)"
 cases="$cases|fail/optional_(arity|none_payload)|fail/variant_(readonly|uninit)|fail/sum_(optional|some)_escape"
 cases="$cases|run/range|fail/array_loop_binding|fail/view_field_loop_(shared|array)"
 cases="$cases|integer_ops|negative_shift|large_shift|zero_divisor|signed_div_overflow|signed_rem_overflow|shift_amount"
@@ -52,6 +54,8 @@ TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"
 cases="$cases|ownership/check/(nested_receiver_arena_value_borrow|disjoint_field_method_borrow)"
+cases="$cases|control_flow/fail/(optional_some_keyword_pattern_removed|optional_tuple_nested_payload_pattern)"
+cases="$cases|control_flow/fail/switch_alternative_missing"
 cases="$cases|control_flow/check/(guard_reference_optional_payload|optional_and_coalesce|optional_while_payload)"
 cases="$cases|control_flow/fail/(coalesce_left_not_optional|coalesce_type_mismatch|optional_pattern_requires_optional)"
 cases="$cases|control_flow/run/(compound_condition_pattern_binding|optional_while_struct_payload)"
@@ -562,6 +566,15 @@ grep -Fq 'phi i64 ' "$work/join.ll"
 test "$(grep -Fc 'alloca { i64 }' "$work/join-pin.ll")" -eq 1
 test "$(grep -c 'call void .*[(]ptr ' "$work/join-pin.ll")" -eq 2
 if grep -Fq 'store { i64 }' "$work/join-pin.ll"; then exit 1; fi
+selection=test/rebuild/run/direct_ir_match_switch.jiang
+"$JIANGC" --dump-syntax -o "$work/selection.syntax" "$selection"
+grep -Fq 'jiang.syntax.switch(' "$work/selection.syntax"
+grep -Fq 'jiang.syntax.arm(' "$work/selection.syntax"
+"$JIANGC" --dump-core -o "$work/selection.core" "$selection"
+grep -Fq 'core.aggregate.payload(' "$work/selection.core"
+grep -Fq 'core.cf.cond_br(' "$work/selection.core"
+if grep -Fq 'jiang.syntax.' "$work/selection.core"; then exit 1; fi
+
 optional=test/rebuild/run/direct_ir_optional_match.jiang
 "$JIANGC" --dump-syntax -o "$work/optional.syntax" "$optional"
 grep -Fq 'jiang.syntax.is_case(' "$work/optional.syntax"
