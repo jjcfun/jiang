@@ -218,13 +218,17 @@ public struct Effects: Copyable {
     public Bool has_send = false;
     public Bool has_unsafe = false;
     public Bool has_async = false;
+    public ir.Attribute? domain = null;
+    public ir.Attribute? context = null;
 
     public Bool empty(self) { return !self.has_send && !self.has_unsafe && !self.has_async; }
 
     ir.Attribute apply(self, ir.Context&! ctx, ir.Attribute value) {
         if (self.empty()) { return value; }
-        ir.Parameter[4] args = [.attribute(value), .integer(if self.has_send { 1 } else { 0 }),
-            .integer(if self.has_unsafe { 1 } else { 0 }), .integer(if self.has_async { 1 } else { 0 })];
+        ir.Parameter[6] args = [.attribute(value), .integer(if self.has_send { 1 } else { 0 }),
+            .integer(if self.has_unsafe { 1 } else { 0 }), .integer(if self.has_async { 1 } else { 0 }),
+            if self.domain is .some(d) { .attribute(d) } else { .integer(0) },
+            if self.context is .some(c) { .attribute(c) } else { .integer(0) }];
         return ctx.attribute(dialect(ctx), "effects", args[..]);
     }
 }
@@ -258,11 +262,20 @@ public struct TypeItem: Copyable {
         Effects effects! = Effects();
         if (string.equal(ctx.attribute_name(item), "effects")) {
             _ fields = ctx.arguments(item);
-            guard ctx.dialect_of(item).index == ctx.dialect_of(attr).index && fields.length == 4
+            guard ctx.dialect_of(item).index == ctx.dialect_of(attr).index && fields.length == 6
                 && fields[0] is .attribute(inner) && fields[1] is .integer(send) && (send == 0 || send == 1)
                 && fields[2] is .integer(unsafe_flag) && (unsafe_flag == 0 || unsafe_flag == 1)
                 && fields[3] is .integer(async_flag) && (async_flag == 0 || async_flag == 1) else { return null; }
-            effects = Effects(has_send = send == 1, has_unsafe = unsafe_flag == 1, has_async = async_flag == 1);
+            ir.Attribute? domain! = null;
+            ir.Attribute? context! = null;
+            for Int i in 4..6 {
+                if fields[i] is .integer(flag) && flag == 0 { continue; }
+                guard async_flag == 1 && fields[i] is .attribute(option)
+                    && NamePath.decode(ctx, option) is .some(path) && !path.contextual else { return null; }
+                if (i == 4) { domain = option; } else { context = option; }
+            }
+            effects = Effects(has_send = send == 1, has_unsafe = unsafe_flag == 1, has_async = async_flag == 1,
+                domain = domain, context = context);
             if (effects.empty()) { return null; }
             value = inner;
         }
@@ -309,6 +322,7 @@ public struct TypeList: Copyable {
 
 public enum Primary: Copyable {
     wildcard,
+    error_union(ir.Attribute success, ir.Attribute failure),
     name(NamePath path),
     tuple(TypeList fields),
     application(NamePath path, TypeList arguments),
@@ -349,6 +363,16 @@ public struct TypeExpr: Copyable {
             base = .wildcard;
             start = offset;
             end = offset + 1;
+        } else if string.equal(ctx.attribute_name(primary), "error_union")
+            && ctx.dialect_of(primary).index == ctx.dialect_of(attr).index {
+            _ parts = ctx.arguments(primary);
+            guard parts.length == 2 && parts[0] is .attribute(success) && parts[1] is .attribute(failure)
+                && TypeExpr.read(ctx, success, verify_children) is .some(left)
+                && TypeExpr.read(ctx, failure, verify_children) is .some(right)
+                && left.end + 1 == right.start else { return null; }
+            base = .error_union(success, failure);
+            start = left.start;
+            end = right.end;
         } else if NamePath.decode(ctx, primary) is .some(name) {
             if (name.contextual && count != 0) { return null; }
             base = .name(name);
@@ -573,23 +597,17 @@ Initializer? decode_initializer(ir.Context& ctx, ir.Parameter item) {
 }
 
 /// 载荷括号保留为元组语法，语义转换再根据契约名决定成员的参数个数。
-public enum Payload: Copyable {
-    absent,
-    deferred,
-    fields(TypeList items),
-}
-
 public struct Variant: Copyable {
     public ir.Attribute name;
     public Int start;
-    public Payload payload;
+    public TypeExpr? payload;
     public Initializer discriminant;
 
     public ir.Attribute encode(
-        ir.Context&! ctx, ir.Attribute name, Int start, ir.Attribute? payload, Bool deferred, Initializer value
+        ir.Context&! ctx, ir.Attribute name, Int start, ir.Attribute? payload, Initializer value
     ) {
         ir.Parameter data = if payload is .some(attr) { .attribute(attr) }
-            else { .integer(if deferred { 1 } else { 0 }) };
+            else { .integer(0) };
         ir.Parameter[4] args = [.attribute(name), .integer(start), data, encode_initializer(ctx, value)];
         return ctx.attribute(dialect(ctx), "variant", args[..]);
     }
@@ -598,7 +616,6 @@ public struct Variant: Copyable {
         _ args = ctx.arguments(attr);
         if (!ctx.is_dialect(ctx.dialect_of(attr), 0, "jiang.syntax")
             || !string.equal(ctx.attribute_name(attr), "variant") || args.length != 4) { return false; }
-        if args[2] is .integer(flag) { return flag == 1; }
         if args[2] is .attribute(_) { return true; }
         return false;
     }
@@ -611,14 +628,15 @@ public struct Variant: Copyable {
             && args[1] is .integer(start) && start >= 0
             && decode_initializer(ctx, args[3]) is .some(value) else { return null; }
         Int end! = start + ctx.attribute_name(name).length;
-        Payload payload;
-        if args[2] is .integer(flag) && (flag == 0 || flag == 1) {
-            payload = if flag == 0 { .absent } else { .deferred };
-        } else if args[2] is .attribute(a) && TypeExpr.decode(ctx, a) is .some(expr)
-            && expr.start >= end && expr.count == 0 && expr.base is .tuple(items) {
-            payload = .fields(items);
+        TypeExpr? payload! = null;
+        if args[2] is .attribute(a) {
+            guard TypeExpr.decode(ctx, a) is .some(expr) && expr.start >= end
+                && expr.count == 0 && expr.base is .tuple(_) else { return null; }
+            payload = expr;
             end = expr.end;
-        } else { return null; }
+        } else {
+            guard args[2] is .integer(flag) && flag == 0 else { return null; }
+        }
         if value is .literal(lit, minus) && (lit.kind != .int_lit || lit.location(null, minus).start <= end) {
             return null;
         }

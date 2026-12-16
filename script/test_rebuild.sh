@@ -852,6 +852,9 @@ test "$status" -eq 42
 echo 'enum Bad { item(Int[], Int) }' > "$work/bare_slice.jiang"
 if "$JIANGC" --check "$work/bare_slice.jiang" 2>"$work/bare_slice.err"; then exit 1; fi
 grep -qx slice_value_value_type "$work/bare_slice.err"
+echo 'enum Bad { item(Int@Int) }' >"$work/result_payload.jiang"
+if "$JIANGC" --check "$work/result_payload.jiang" 2>"$work/result_payload.err"; then exit 1; fi
+grep -qx result_type_not_return "$work/result_payload.err"
 
 # 同一模式按形参区分类型名和常量名。
 for arg in 'Missing, 1' 'Int, missing'; do
