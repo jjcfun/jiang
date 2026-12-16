@@ -2009,6 +2009,9 @@ test "$(grep -Fc 'core.arith.cmpi(%0, %1)' "$work/scalar-equal.core")" -eq 2
 test "$(grep -Ec '^define internal i1 @\.jiang\.f[0-9]+[(]i64 ' "$work/scalar-equal.ll")" -eq 1
 
 # 仅通过地址使用固定对象的函数和求值区域都只推导一次。每个区域仍按具体类型求值。
+src=test/rebuild/run/specialization_pinned_owner.jiang
+"$JIANGC" --dump-resolution -o "$work/pinned-owner.calls" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/pinned-owner.calls")" -eq 1
 src=test/rebuild/run/specialization_address.jiang
 "$JIANGC" --dump-resolution -o "$work/address.calls" "$src"
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/address.calls")" -eq 3

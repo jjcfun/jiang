@@ -20,7 +20,7 @@ public ir.Dialect dialect(ir.Context&! ctx) { return ctx.dialect(0, "jiang.owner
 
 /// 参数绑定可能保持原证明、需要复核借用来源，或改变模板中的操作。
 public enum Specialization {
-    preserve, recheck, check_pointer, check_view, check_shared_slice, check_address, check_transfer, check_cleanup, rebuild
+    preserve, recheck, check_pointer, check_view, check_shared_slice, check_address, check_transfer, check_cleanup, rebuild, failed
 }
 
 /// 仅持有地址时可以绑定不可移动类型。即使整值在所有路径上都已交付，仍然发生了转移。
@@ -360,6 +360,25 @@ Bool whole_box(ir.Context& ctx, ir.Body& body, ir.Value slot, loans.Ops ops) {
     return drops > 0 && drops == frees;
 }
 
+/// 返回前的条件清理可能把唯一交付点拆到后继块。仅跨越无条件边或立即合流的分支，
+/// 每条路径都必须到达同一 return。遇到循环或其他出口则不复用该证明。
+Bool returns_owner(ir.Body& body, ir.Operation producer, ir.Operation target) {
+    ir.Block block! = body.parent_block(producer)$.some();
+    _ end = body.parent_block(target)$.some();
+    for Int i in 0..body.block_count() {
+        if (block == end) { return true; }
+        _ branch = body.last(block)$.some();
+        _ count = body.successor_count(branch);
+        if (count == 1) { block = body.successor(branch, 0); continue; }
+        if (count != 2) { return false; }
+        _ cleanup = body.last(body.successor(branch, 0))$.some();
+        _ join = body.successor(branch, 1);
+        if (body.successor_count(cleanup) != 1 || body.successor(cleanup, 0) != join) { return false; }
+        block = join;
+    }
+    return false;
+}
+
 /// 长度待绑定的记录或元组数组按整块交付。字段分析已排除需要拆分的部分移动。
 Bool whole_storage(ir.Context& ctx, ir.Type t, ir.Type formal) {
     if (sema.element_parameter(ctx, t) == formal) { return true; }
@@ -382,25 +401,27 @@ Transfer value_transfer(
     if mem.boxed(ctx, t) is .some(inner)
         && (sema.element_parameter(ctx, inner) == formal || aggregate.tuple_size(ctx, inner) != null)
         && erased_owner(ctx, body, v, ops, true) { return .complete; }
+    // 交付 T^ 只转移句柄。分配时交付的 T 和通过解引用访问的 T 由各自的值单独证明。
     if mem.boxed(ctx, address) is .some(inner)
         && (aggregate.identity(ctx, inner) != null || inner == formal) {
-        if (element != null) { return if whole_box(ctx, body, v, ops) { .complete } else { .unsupported }; }
+        if (element != null) { return if whole_box(ctx, body, v, ops) { .address_only } else { .unsupported }; }
         if body.definition(v) is .argument(entry, _) && entry == body.block(0)
             && body.first_use(v) is .some(i) && body.use_at(i).next == null
-            && ctx.prototype(body.name(body.use_at(i).user)) == ops.slots.parameter { return .complete; }
+            && ctx.prototype(body.name(body.use_at(i).user)) == ops.slots.parameter { return .address_only; }
         if body.definition(v) is .result(move, _)
             && sema.specialization.released_move(ctx, body, move, ops.effects.take, ops.effects.free) {
-            return .complete;
+            return .address_only;
         }
-        // 分配或移出的句柄必须在同一块内唯一交付。局部位置的清理另行检查。
+        // 分配或移出的句柄必须唯一交付。局部位置的清理另行检查。
         guard body.definition(v) is .result(producer, _) && body.first_use(v) is .some(i)
             && body.use_at(i).next == null else { return .unsupported; }
         _ kind = ctx.prototype(body.name(producer));
         _ user = body.use_at(i).user;
-        if ((kind != ops.allocate && kind != ops.effects.take)
-            || body.parent_block(user) != body.parent_block(producer)) { return .unsupported; }
+        if (kind != ops.allocate && kind != ops.effects.take) { return .unsupported; }
         _ target = ctx.prototype(body.name(user));
-        if (target == ops.slots.local || ops.transfers(target, body.use_at(i).position)) { return .complete; }
+        if (body.parent_block(user) != body.parent_block(producer)
+            && (target != ops.ret || !returns_owner(body, producer, user))) { return .unsupported; }
+        if (target == ops.slots.local || ops.transfers(target, body.use_at(i).position)) { return .address_only; }
         return .unsupported;
     }
     // 拥有切片的存活标志和释放已由模板登记，绑定只补充元素析构。
@@ -495,6 +516,36 @@ Bool handed_off(
             || whole_storage(ctx, result, formal);
     }
     return ops.transfers(target, body.use_at(i).position);
+}
+
+/// 调用方检查按值交付，函数体只负责入口位置及其后续操作。
+/// 没有使用者的 move 还可能来自 forget、drop 或释放操作，不能推断为显式移出。
+public enum FixedAccess { parameter, moved(ir.Location location, Bool implicit), unknown }
+
+public FixedAccess fixed_access(ir.Context& ctx, ir.Body& body, ir.Type formal, loans.Ops ops) {
+    Bool parameter! = false;
+    Bool other! = false;
+    for Int i in 0..body.value_count() {
+        _ v = body.value(i);
+        _ t = body.type_of(v);
+        if (!stores_formal(ctx, t, formal)) { continue; }
+        if body.definition(v) is .argument(block, _) && block == body.block(0) && t == formal
+            && body.first_use(v) is .some(use) && body.use_at(use).next == null
+            && ctx.prototype(body.name(body.use_at(use).user)) == ops.slots.parameter {
+            parameter = true;
+            continue;
+        }
+        guard body.definition(v) is .result(op, _) else { other = true; continue; }
+        _ kind = ctx.prototype(body.name(op));
+        if (kind == ops.effects.take && t == formal) {
+            if (body.first_use(v) == null) { return .unknown; }
+            return .moved(body.location(op), body.attrs(op).length != 0);
+        }
+        if (kind == ops.slots.parameter && place.element_type(ctx, ops.places, t) == formal
+            && body.first_use(v) == null) { continue; }
+        other = true;
+    }
+    return if parameter && !other { .parameter } else { .unknown };
 }
 
 /// 仅对已验证的模板证明转移。未拆分的聚合与块参数合流仍需要具体检查。
