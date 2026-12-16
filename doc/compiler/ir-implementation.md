@@ -16,8 +16,16 @@
 `jiang.syntax` 函数，语法操作用 SSA 边记录表达式依赖，名字与类型在此处仍是拼写。
 [签名索引](../../src/compiler/dialect/jiang/sema/signatures.jiang)登记声明并检查重名。
 检查单个函数时，按需绑定类型别名与被调函数的签名。`--dump-resolution` 显示解析结果。
-完整检查覆盖全部声明和函数体。
-[函数转换](../../src/compiler/dialect/jiang/sema/functions.jiang)支持单文件的 `Int` 和 `Bool` 形参与返回值、
+完整检查覆盖全部已加载文件的声明和函数体。
+
+[文件加载](../../src/compiler/rebuild/inputs.jiang)按具名导入边遍历源码，规范路径对应唯一文件身份。
+`alias dep = import "lib.jiang";` 和 `import dep = "lib.jiang";` 产生相同的语法操作。
+每个文件有独立的函数和类型名字空间，跨文件访问逐段检查公开性。别名目标与函数签名在声明文件中解析。
+`--dump-syntax` 只解析入口文件。`--function` 选择入口文件中的函数，跨文件调用只请求签名。
+文档块和单行文档与原 Provider 共用[文档扫描器](../../src/lang/doc/scan.jiang)，当前只验证边界，尚未附着到声明。
+通配导入、包依赖和条件导入尚未接入。
+
+[函数转换](../../src/compiler/dialect/jiang/sema/functions.jiang)支持 `Int` 和 `Bool` 形参与返回值、
 局部绑定、赋值、整数常量、加减乘、括号、位置实参、显式返回和尾表达式。`main` 不接收参数，返回 `Int`。
 可写和延迟初始化的变量使用 `jiang.place` 表示存储位置，读取产生 `jiang.ownership.copy`。
 `if`、`else if` 和 `while` 在语法层保留条件区域和各分支的词法作用域。

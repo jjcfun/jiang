@@ -15,7 +15,7 @@ if [ "$(uname -s)" = Darwin ]; then jiang_ensure_build_helper; fi
 # 保留项目根和标准库布局，确保种子不会混用安装目录的核心类型。
 tar --exclude=src/compiler/syntax --exclude=src/compiler/rebuild/queries.jiang \
   --exclude=src/compiler/rebuild/modules.jiang --exclude=src/compiler/context.jiang \
-  -cf - package.jiang src/compiler src/std | tar -xf - -C "$work"
+  -cf - package.jiang src/compiler src/std src/lang/doc/scan.jiang | tar -xf - -C "$work"
 (
   cd "$work"
   test ! -e src/compiler/syntax
@@ -27,6 +27,7 @@ TEST_ROOT=test/rebuild TEST_FILTER='/(direct_ir_[^/]*|return_int)\.jiang$' bash 
 cases='runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|control_flow/fail/local_maybe_uninitialized|type/fail/main_return_type_mismatch"
 cases="$cases|control_flow/fail/use_before_initialization|ownership/fail/immutable_definite_assignment_reassign"
+cases="$cases|import/check/private_dep|import/fail/private_visibility|import/fail/import_not_found"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 sample=test/rebuild/run/direct_ir_forward.jiang
@@ -90,6 +91,25 @@ grep -Fq '@unused' "$work/all.core"
 "$JIANGC" --emit-llvm -o "$work/live.ll" "$diamond"
 test "$(grep -c '^define internal ' "$work/live.ll")" = 4
 if grep -Fq '987654' "$work/live.ll"; then exit 1; fi
+modules=test/rebuild/run/direct_ir_modules.jiang
+"$JIANGC" --function main --dump-resolution -o "$work/modules" "$modules"
+grep -Fq '@numbers::@value' "$work/modules"
+grep -Fq '@flags::@value' "$work/modules"
+test "$(grep -c 'jiang.sema.declared(' "$work/modules")" = 4
+"$JIANGC" --dump-signatures -o "$work/module-signatures" "$modules"
+grep -Fxq 'Local add(numbers.Result n)' "$work/module-signatures"
+test "$(grep -c 'Int hidden()' "$work/module-signatures")" = 1
+deferred=test/rebuild/fail/direct_ir_module_demand.jiang
+"$JIANGC" --function main --check "$deferred"
+if "$JIANGC" --check "$deferred" 2>"$work/module-error"; then exit 1; fi
+grep -Fq 'fixtures/modules/direct/invalid.jiang:5:1' "$work/module-error"
+mkdir -p "$work/inputs"
+printf '%s\n' 'alias lib = import "lib.jiang";' 'Int main() { lib.answer() }' >"$work/inputs/main.jiang"
+printf '%s\n' '/// 文档内容。' 'public Int answer() { 42 }' >"$work/inputs/lib.jiang"
+cp "$work/inputs/lib.jiang" "$work/original"
+if "$JIANGC" --dump-core -o "$work/inputs/lib.jiang" "$work/inputs/main.jiang" 2>"$work/conflict"; then exit 1; fi
+grep -Fq 'input and output paths must differ' "$work/conflict"
+cmp "$work/original" "$work/inputs/lib.jiang"
 logic=test/rebuild/run/direct_ir_short_circuit.jiang
 "$JIANGC" --dump-syntax -o "$work/logic.syntax" "$logic"
 grep -Fq 'jiang.syntax.and(' "$work/logic.syntax"
