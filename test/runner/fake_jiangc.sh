@@ -75,7 +75,7 @@ esac
 if [ "$check_only" = "1" ]; then
   case "$source_path" in
     *expected_failure.jiang)
-      echo "E_EXPECTED: requested diagnostic" >&2
+      echo "E_EXPECTED" >&2
       exit 1
       ;;
   esac

@@ -347,7 +347,8 @@ run_fail_case() {
   fi
 
   # 只匹配完整诊断码。测试文件名和消息可能包含相同片段。
-  expected="$(sed -nE 's@^[[:space:]]*//[[:space:]]*expected(-error)?:[[:space:]]*([^[:space:]]+).*@\2@p' \
+  expected="$(sed -nE \
+    's@^[[:space:]]*//[[:space:]]*(expected(-error)?|check-fail):[[:space:]]*([^[:space:]]+).*@\3@p' \
     "$source" | head -n 1)"
   if [ -n "$expected" ] && ! grep -Fqx -- "$expected" "$log"; then
     echo "FAIL fail $source missing expected diagnostic: $expected"

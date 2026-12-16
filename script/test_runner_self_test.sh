@@ -136,6 +136,17 @@ check_stable_parallel_output() {
   assert_contains "$diagnostic_log" "E_EXPECTED"
 }
 
+check_diagnostic_code() {
+  local fixture="$FIXTURE_ROOT/diagnostic"
+  local output="$SELF_TEST_ROOT/diagnostic.out"
+  write_case "$fixture/basic/fail/match_expected_failure.jiang" "// check-fail: E_EXPECTED"
+  write_case "$fixture/basic/fail/mismatch_expected_failure.jiang" "// check-fail: E_EXPECT"
+  run_fixture_suite "$fixture" "$SELF_TEST_ROOT/diagnostic-run" 1 1 0 0 "$output"
+  [ "$FIXTURE_STATUS" = "1" ] || fail_self_test "wrong diagnostic was accepted"
+  assert_contains "$output" "PASS fail"
+  assert_contains "$output" "missing expected diagnostic: E_EXPECT"
+}
+
 prepare_failure_fixture() {
   local root="$1"
   write_case "$root/basic/check/00_compile_error.jiang"
@@ -201,6 +212,7 @@ check_empty_and_invalid_options() {
 
 chmod +x "$FIXTURE_COMPILER" "$FIXTURE_CLANG"
 check_stable_parallel_output
+check_diagnostic_code
 check_failure_modes
 check_timeout
 check_empty_and_invalid_options
