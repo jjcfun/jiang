@@ -37,6 +37,12 @@ public struct Parameters: Copyable {
         return self.required;
     }
 
+    public Bool same_layout(self, ir.Context& ctx, Layout layout, Parameters other) {
+        if (self.count(ctx) != other.count(ctx)) { return false; }
+        if layout is .positional { return true; }
+        return self.labels == other.labels;
+    }
+
     public Int? named(self, ir.Context& ctx, Int offset, UInt8[]& label) {
         guard self.labels is .some(a) else { return null; }
         for Int i in offset..ctx.arguments(a).length {
@@ -85,17 +91,21 @@ public struct Layouts: Movable {
         return .positional;
     }
 
-    /// 重放已检查的实参绑定。位置前缀已占用，尾随闭包仍占用候选的最后一个参数。
-    public Bool accepts(self, ir.Context& ctx, Layout layout, Parameters before, Parameters after) {
-        if layout is .positional {
-            _ count = before.count(ctx);
-            return count >= after.required && count <= after.count(ctx);
-        }
-        if (before.labels == after.labels) { return true; }
-        guard before.labels is .some(labels) else { return false; }
-        guard layout is .suffix(start, count, first, end) else { return false; }
+    /// 每个目标形参对应一个已求值的原操作数或一个待求值的默认表达式。
+    /// 位置前缀保持不变。具名实参按标签匹配，尾随闭包占用新声明的最后一个位置。
+    public Bool project(
+        self, ir.Context& ctx, Layout layout, Parameters before, Parameters after, list.ArrayList<Int?>&! sources
+    ) {
+        _ size = after.count(ctx);
+        _ first = if layout is .suffix(_, _, prefix, _) { prefix } else { before.count(ctx) };
+        if (first > size) { return false; }
+        for Int i in 0..first { sources.add(i); }
+        for Int i in first..size { sources.add(null); }
         Bindings slots! = Bindings(offset = first, probing = true);
+        guard layout is .suffix(start, count, _, end) else { return slots.complete(ctx, after); }
+        guard before.labels is .some(labels) else { return false; }
         Int cursor! = start;
+        Int supplied! = 0;
         for Int i in first..end {
             if (cursor < start + count && self.omitted.get(cursor).parameter == i) {
                 cursor += 1;
@@ -103,17 +113,14 @@ public struct Layouts: Movable {
             }
             guard ctx.arguments(labels)[i] is .attribute(label)
                 && slots.add(ctx, after, ctx.attribute_name(label), false) == null else { return false; }
+            sources.set(slots.slot(supplied), i);
+            supplied += 1;
         }
-        if (end < before.count(ctx) && slots.add(ctx, after, null, true) != null) { return false; }
+        if (end < before.count(ctx)) {
+            if (slots.add(ctx, after, null, true) != null) { return false; }
+            sources.set(slots.slot(supplied), end);
+        }
         return slots.complete(ctx, after);
-    }
-
-    Bool omitted_at(self, Int start, Int count, Int parameter) {
-        for Int i in start..start + count {
-            _ slot = self.omitted.get(i).parameter;
-            if (slot >= parameter) { return slot == parameter; }
-        }
-        return false;
     }
 }
 
@@ -183,10 +190,17 @@ public struct DefaultRegions: Movable {
     }
 }
 
-struct Operand: Copyable {
-    Int site;
-    Int destination;
-    Int source;
+public enum Argument: Copyable {
+    input(Int source),
+    region(Int index),
+}
+
+struct Adaptation: Copyable {
+    Int call;
+    ir.OperationName target;
+    ir.Attribute signature;
+    Int start;
+    Int end;
 }
 
 struct DefaultBinding: Copyable {
@@ -197,18 +211,38 @@ struct DefaultBinding: Copyable {
 
 /// 操作数按调用点绑定。同一签名可分别使用位置实参、具名实参和默认值。
 public struct OperandPlan: Movable {
-    list.ArrayList<Operand> moves! = list.ArrayList<Operand>();
+    list.ArrayList<Adaptation> changes! = list.ArrayList<Adaptation>();
+    list.ArrayList<Argument> arguments! = list.ArrayList<Argument>();
+    list.ArrayList<Int> discarded! = list.ArrayList<Int>();
     list.ArrayList<(Int, ir.Attribute)> targets! = list.ArrayList<(Int, ir.Attribute)>();
     list.ArrayList<DefaultBinding> regions! = list.ArrayList<DefaultBinding>();
 
     /// 只切换同签名目标时，可延迟到实际生成函数体时应用。
-    public Bool requires_validation(self) { return !self.moves.empty() || !self.regions.empty(); }
+    public Bool requires_validation(self) { return !self.changes.empty() || !self.regions.empty(); }
 
     public Void select(Self&! self, Int site, ir.Attribute signature) {
         self.targets.add((site, signature));
     }
 
-    public Int default_count(self) { return self.regions.len(); }
+    public Int default_count(self) { return self.regions.len() + self.discarded.len(); }
+
+    /// 未展开的旧默认值没有执行副作用。替换调用后与其他延迟操作一起删除。
+    public Bool adapt(
+        Self&! self, Int call, ir.OperationName target, ir.Attribute signature, Argument[]& inputs,
+        Layouts& layouts, Layout layout
+    ) {
+        if layout is .suffix(start, count, _, _) {
+            for Int i in start..start + count {
+                guard layouts.omitted.get(i).producer is .some(op) else { return false; }
+                self.discarded.add(op);
+            }
+        }
+        _ first = self.arguments.len();
+        for item in inputs { self.arguments.add(item); }
+        self.changes.add(Adaptation(call = call, target = target, signature = signature,
+            start = first, end = self.arguments.len()));
+        return true;
+    }
 
     public Void bind_default(Self&! self, Int producer, Int region, Int call) {
         self.regions.add(DefaultBinding(producer = producer, region = region, call = call));
@@ -218,6 +252,14 @@ public struct OperandPlan: Movable {
     public Bool expand_defaults(
         self, ir.Context& ctx, ir.Body&! body, DefaultRegions& defaults, list.ArrayList<ir.Operation>&! removed
     ) {
+        for change in self.changes.slice() {
+            if (!self.adapt_call(ctx, body, defaults, change)) { return false; }
+        }
+        for index in self.discarded.slice() {
+            _ op = body.operation(index);
+            if (body.first_use(body.result(op)) != null) { return false; }
+            removed.add(op);
+        }
         for binding in self.regions.slice() {
             _ op = body.operation(binding.producer);
             _ attrs = body.attrs(op);
@@ -247,64 +289,34 @@ public struct OperandPlan: Movable {
         return true;
     }
 
-    /// 显式实参按标签匹配。未匹配的形参按新声明顺序依次占用原有的默认求值点。
-    public Bool bind(
-        Self&! self, ir.Context& ctx, Int site, Layouts& layouts, Layout layout,
-        Parameters before, Parameters after, ir.Attribute signature
-    ) {
-        if layout is .positional { return true; }
-        guard before.labels is .some(a) && after.labels is .some(b) else { return false; }
-        if (a == b) { return true; }
-        guard layout is .suffix(start, count, first, end) && ctx.arguments(a).length == ctx.arguments(b).length
-            && end <= ctx.arguments(b).length else { return false; }
-        Int cursor! = start;
-        for Int i in first..end {
-            guard ctx.arguments(b)[i] is .attribute(label) else { return false; }
-            Int source! = i;
-            if before.named(ctx, first, ctx.attribute_name(label)) is .some(slot) && slot < end
-                && !layouts.omitted_at(start, count, slot) {
-                source = slot;
-            } else {
-                if (cursor >= start + count || !after.optional(ctx, i)) { return false; }
-                source = layouts.omitted.get(cursor).parameter;
-                cursor += 1;
+    /// 所有显式实参已按源码顺序执行。在调用之前按新声明顺序展开缺省项，再一次替换输入和签名。
+    Bool adapt_call(self, ir.Context& ctx, ir.Body&! body, DefaultRegions& defaults, Adaptation change) {
+        _ call = body.operation(change.call);
+        list.ArrayList<ir.Value> inputs! = list.ArrayList<ir.Value>(change.end - change.start);
+        for Int i in change.start..change.end {
+            _ arg = self.arguments.get(i);
+            if arg is .input(source) {
+                inputs.add(body.input(call, source));
+                continue;
             }
-            if (source == i) { continue; }
-            guard func.component(ctx, signature, i + 1) is .some(t)
-                && func.component(ctx, signature, source + 1) == t else { return false; }
-            self.moves.add(Operand(site = site, destination = i, source = source));
+            guard arg is .region(index) else { return false; }
+            _ item = defaults.regions.ref_at(index);
+            _ key = ctx.arguments(item.key);
+            guard key.length == 2 && key[0] == ir.Parameter.attribute(change.signature)
+                && key[1] == ir.Parameter.integer(inputs.len())
+                && body.inline_before(ctx, call, item.expression$.ref(), item.exit) is .some(value)
+                else { return false; }
+            inputs.add(value);
         }
-        return cursor == start + count;
+        ir.Attribute[1] attrs = [change.signature];
+        return body.refine(ctx, call, change.target, inputs.slice(), attrs[..]);
     }
 
-    /// 只查询刚完成绑定的调用点，不跨调用共享形参映射。
-    public Int destination(self, Int site, Int source) {
-        Int n! = self.moves.len();
-        while (n > 0) {
-            n -= 1;
-            _ item = self.moves.get(n);
-            if (item.site != site) { break; }
-            if (item.source == source) { return item.destination; }
-        }
-        return source;
-    }
-
-    /// 在实例副本上先读取全部来源再更新使用链，避免交换和循环置换覆盖后续输入。
     public Bool apply(self, ir.Context& ctx, ir.Body&! body, Int[]& sites) {
         for target in self.targets.slice() {
             _ op = body.operation(sites[target[0]]);
             ir.Attribute[1] attrs = [target[1]];
             if (!body.refine(ctx, op, body.name(op), attrs[..])) { return false; }
-        }
-        if (self.moves.empty()) { return true; }
-        list.ArrayList<ir.Value> values! = list.ArrayList<ir.Value>(self.moves.len());
-        for item in self.moves.slice() {
-            values.add(body.input(body.operation(sites[item.site]), item.source));
-        }
-        for Int i in 0..self.moves.len() {
-            _ item = self.moves.get(i);
-            _ op = body.operation(sites[item.site]);
-            if (!body.set_input(op, item.destination, values.get(i))) { return false; }
         }
         return true;
     }

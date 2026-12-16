@@ -1821,7 +1821,7 @@ src=test/rebuild/run/specialization_inferred_record.jiang
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/inferred-record.ir")" -eq 2
 
 # 具体扩展覆盖泛型目标时只重选成员，方法自身的类型实参也只推导一次。
-for item in priority method labels defaults result cycle effects cleanup loop deferred aggregate mixed selection transfer owner loans; do
+for item in priority method labels defaults result cycle effects cleanup loop deferred aggregate mixed selection transfer owner loans shape shape_owner; do
     src="test/rebuild/run/specialization_extension_$item.jiang"
     "$JIANGC" --dump-resolution -o "$work/extension-$item.ir" "$src"
     test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/extension-$item.ir")" -eq 1
