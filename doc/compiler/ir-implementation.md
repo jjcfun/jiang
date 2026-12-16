@@ -467,6 +467,9 @@ done
   [相等比较](../../src/compiler/rebuild/equality.jiang)沿只读位置访问记录、元组、定长数组和可选值。
   两个可选值先比较判别位，再逐层比较活动载荷。`T?` 与 `T` 比较时，有值分支可调用 `T` 的 `equal`。
   已有位置保留所有权，独立临时值在比较后逆序清理。
+  若共享借用只用于[内建标量比较](../../test/rebuild/run/specialization_scalar_equal.jiang)，实例可复用模板证明。
+  `jiang.sema.equal` 保留分派方式和原始运算符，绑定为浮点时用[有序不等](../../test/rebuild/run/specialization_ordered_float.jiang)实现 `!=`。
+  左侧借用覆盖[右侧求值](../../test/rebuild/fail/specialization_scalar_equal_borrow.jiang)，用户方法和结构比较仍按实际类型展开检查。
 - [元组匹配](../../test/rebuild/run/tuple_pattern.jiang)与枚举载荷递归组合。元组本身只检查类型与元素数量，
   其中的字面量和枚举模式按顺序测试。[局部按值解构](../../test/rebuild/run/tuple_destructure.jiang)
   只计算一次右值，所有子模式检查完成后引入绑定。语法树区分空元组模式和通配符。

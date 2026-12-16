@@ -1940,7 +1940,7 @@ if grep -Fq 'core.param.layout(' "$work/width.core"; then exit 1; fi
 # 运算符和显式需求调用共用比较操作。整数比较下降为内建操作，记录比较选择声明的方法。
 src=test/rebuild/run/equality_dispatch.jiang
 "$JIANGC" --function same --dump-sema -o "$work/equality.sema" "$src"
-test "$(grep -c 'jiang[.]sema[.]equal(.*#jiang[.]sema[.]dispatch<1>' "$work/equality.sema")" -eq 2
+test "$(grep -c 'jiang[.]sema[.]equal(.*#jiang[.]sema[.]dispatch<1, 0>' "$work/equality.sema")" -eq 2
 "$JIANGC" --dump-core -o "$work/equality.core" "$src"
 test "$(grep -c '^core.func.func(.*@same::@instance' "$work/equality.core")" -eq 2
 test "$(grep -c 'core.func.call(.*@Key::@equal' "$work/equality.core")" -eq 2
@@ -1953,6 +1953,16 @@ test "$(grep -c 'jiang[.]sema[.]inferred_call().*@read' "$work/equal.ir")" -eq 1
 "$JIANGC" --dump-core -o "$work/equal.core" "$src"
 test "$(grep -c '^core.func.func(.*@same::@instance' "$work/equal.core")" -eq 4
 if grep -Fq 'jiang.sema.equal(' "$work/equal.core"; then exit 1; fi
+
+# 两个整数实例共用标量比较。记录实例仍通过用户方法比较。
+src=test/rebuild/run/specialization_scalar_equal.jiang
+"$JIANGC" --dump-sema -o "$work/scalar-equal.sema" "$src"
+test "$(grep -c 'jiang[.]sema[.]equal(.*#jiang[.]sema[.]dispatch<1, 1>' "$work/scalar-equal.sema")" -eq 1
+"$JIANGC" --dump-core -o "$work/scalar-equal.core" "$src"
+test "$(grep -c '^core.func.func(.*@same::@instance' "$work/scalar-equal.core")" -eq 3
+test "$(grep -c 'core.func.call(.*@Key::@equal' "$work/scalar-equal.core")" -eq 2
+"$JIANGC" --emit-llvm -o "$work/scalar-equal.ll" "$src"
+test "$(grep -Ec '^define internal i1 @\.jiang\.f[0-9]+[(]i64 ' "$work/scalar-equal.ll")" -eq 1
 
 # 仅通过地址使用固定对象的函数和求值区域都只推导一次。每个区域仍按具体类型求值。
 src=test/rebuild/run/specialization_address.jiang
