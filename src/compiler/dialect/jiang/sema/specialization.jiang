@@ -92,9 +92,8 @@ public ir.Value read_evaluation(
 public enum Expansion: Copyable {
     equal(Bool direct, Bool unequal),
     contiguous,
-    owner_release,
     destroy,
-    box_fields,
+    box(Bool fields_only),
 }
 
 /// 原地析构裸指针指向的值、堆记录的字段或拥有切片的元素。存储释放始终是独立操作。
@@ -289,6 +288,15 @@ public struct BorrowSlot: Copyable {
     public ir.Value slot;
     public ir.Type source;
     public Int uses;
+}
+
+/// 显式 dealloc 在释放后立即消费同一位置，移动结果没有接收者。
+public Bool released_move(
+    ir.Context& ctx, ir.Body& body, ir.Operation move, ir.OperationName? take, ir.OperationName? free
+) {
+    guard ctx.prototype(body.name(move)) == take && body.first_use(body.result(move)) == null
+        && body.previous(move) is .some(release) && ctx.prototype(body.name(release)) == free else { return false; }
+    return body.input(release, 0) == body.input(move, 0);
 }
 
 /// 按同一组操作原型识别存储、移动及跨调用的转交。无存储方言的模板可以省略整组。
@@ -785,6 +793,11 @@ public struct Storage: Movable {
         Self&! self, ir.Context& ctx, parametric.Dependencies& deps, inference.TypeMatcher& matcher
     ) {
         for t in deps.referencing_types() {
+            // 即使没有隐式析构，T^ 仍需在替换后检查句柄层。
+            if mem.boxed(ctx, t) is .some(inner) && parametric.parameter_symbol(ctx, inner) != null {
+                self.include(t);
+                continue;
+            }
             // 内层数组已先登记。是否需要重算布局与所有权能否证明整值转移相互独立。
             if params.DependentArray.decode(ctx, t) is .some(shape) {
                 if (matcher.dependent(ctx, shape.element) && !self.element_layout(ctx, matcher, shape.element)) {
@@ -894,14 +907,16 @@ public struct Storage: Movable {
         ir.Substitution mapping! = ir.Substitution(items.slice());
         for t in self.types.slice() {
             guard self.bind_type(ctx, mapping$.mut_ref(), t) is .some(actual) else { return false; }
+            // 不定长拥有者已经由借用视图绑定。
+            if (mem.boxed(ctx, t) != null && mem.Slice.owned(ctx, actual) != null) { continue; }
             items.add(.type_ref(t, actual));
         }
         return true;
     }
 
     ir.Type? bind_type(self, ir.Context&! ctx, ir.Substitution&! mapping, ir.Type t) {
-        // 定长数组可直接替换元素，绑定结果仍需交给目标布局检查。
-        if (aggregate.ArrayType.decode(ctx, t) != null) { return mapping.apply(ctx, t); }
+        // 定长数组和拥有指针可以直接替换元素，替换后仍需检查存储类型。
+        if (mem.boxed(ctx, t) != null || aggregate.ArrayType.decode(ctx, t) != null) { return mapping.apply(ctx, t); }
         ir.Type result;
         if params.DependentArray.decode(ctx, t) is .some(a) {
             guard self.array(ctx, mapping, a) is .some(array) else { return null; }
@@ -1074,7 +1089,9 @@ public struct Template: Movable {
                 _ address = self.source.type_of(self.source.input(op, 0));
                 Expansion action! = .destroy;
                 if place.element_type(ctx, ctx.dialect_of(address), address) is .some(owner)
-                    && mem.boxed(ctx, owner) != null { action = .box_fields; }
+                    && mem.boxed(ctx, owner) is .some(inner) {
+                    action = .box(parametric.parameter_symbol(ctx, inner) == null);
+                }
                 expansions.add((i, action));
             }
             if element_use(ctx, self.source$.ref(), op, name) is .some(t, use) {
@@ -1175,17 +1192,18 @@ public struct Template: Movable {
     }
 
     /// 每个拥有值只转交一次。调用和返回沿用已检查的按值签名，槽内转移沿用存活标记。
-    /// 只在本函数仍负责释放的分支补齐元素清理，字段沿用记录的移动路径。
-    Bool owner_view(
-        ir.Context& ctx, ir.Body& body, ir.Type owner, ir.OperationName call, StorageOps& ops,
-        list.ArrayList<(Int, Expansion)>&! expansions
-    ) {
+    /// 析构由清理计划显式登记。单独的释放也可能来自用户的 dealloc。
+    Bool owner_view(ir.Context& ctx, ir.Body& body, ir.Type owner, ir.OperationName call, StorageOps& ops) {
         _ slots = ops.slots;
-        list.ArrayList<Int> releases! = list.ArrayList<Int>();
+        _ destroy = ctx.lookup_operation(ctx.signature(call).dialect, "destroy");
+        Bool released! = false;
         for Int i in 0..body.value_count() {
             _ v = body.value(i);
             _ t = body.type_of(v);
             if (t == owner) {
+                if body.definition(v) is .result(op, _) && released_move(ctx, body, op, ops.take, ops.heap.free) {
+                    continue;
+                }
                 guard body.first_use(v) is .some(u) && body.use_at(u).next == null else { return false; }
                 _ use = body.use_at(u);
                 _ kind = ctx.prototype(body.name(use.user));
@@ -1212,15 +1230,14 @@ public struct Template: Movable {
             while cursor is .some(edge) {
                 _ use = body.use_at(edge);
                 _ kind = ctx.prototype(body.name(use.user));
-                if (kind == ops.heap.free) { releases.add(use.user.index); }
-                else if (kind != ops.heap.pointee && kind != ops.take && kind != slots.store) { return false; }
+                if (kind == ops.heap.free) { released = true; }
+                else if (kind != destroy && kind != ops.heap.pointee && kind != ops.take && kind != slots.store) {
+                    return false;
+                }
                 cursor = use.next;
             }
         }
-        if (releases.empty()) { return false; }
-        Expansion action = .owner_release;
-        for i in releases.slice() { expansions.add((i, action)); }
-        return true;
+        return released;
     }
 
     /// 按值接收的切片句柄只能通过已证明只取址的入口槽使用。裸切片仍不能存入槽。
@@ -1302,7 +1319,7 @@ public struct Template: Movable {
             matcher.collect_projection(t, self.type_projections$.mut_ref());
             if mem.boxed(ctx, t) is .some(inner) && parametric.parameter_symbol(ctx, inner) != null
                 && storage is .some(ops)
-                && Self.owner_view(ctx, self.source$.ref(), t, self.call, ops$.ref(), self.expansions$.mut_ref()) {
+                && Self.owner_view(ctx, self.source$.ref(), t, self.call, ops$.ref()) {
                 self.borrows.owners.add(t);
             }
             if self.contiguous.count() != 0 && BorrowGroups.view_element(ctx, t) is .some(formal)

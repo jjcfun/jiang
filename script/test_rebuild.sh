@@ -1799,13 +1799,17 @@ src=test/rebuild/run/specialization_mixed_fields.jiang
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/mixed-fields.ir")" -eq 1
 
 # 堆上记录和局部句柄分别检查。每个模板只推导一次，析构义务在下降到 Core 前完成。
-src=test/rebuild/run/specialization_box_cleanup.jiang
-"$JIANGC" --dump-resolution -o "$work/box-cleanup.ir" "$src"
-test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/box-cleanup.ir")" -eq 2
-"$JIANGC" --dump-sema -o "$work/box-cleanup.sema" "$src"
-grep -Fq 'jiang.sema.destroy(' "$work/box-cleanup.sema"
-"$JIANGC" --dump-core -o "$work/box-cleanup.core" "$src"
-if grep -Fq 'jiang.sema.destroy(' "$work/box-cleanup.core"; then exit 1; fi
+for sample in box_cleanup box_payload owner_dealloc; do
+    src="test/rebuild/run/specialization_$sample.jiang"
+    expected=2
+    if [ "$sample" = owner_dealloc ]; then expected=1; fi
+    "$JIANGC" --dump-resolution -o "$work/$sample.ir" "$src"
+    test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/$sample.ir")" -eq "$expected"
+    "$JIANGC" --dump-sema -o "$work/$sample.sema" "$src"
+    grep -Fq 'jiang.sema.destroy(' "$work/$sample.sema"
+    "$JIANGC" --dump-core -o "$work/$sample.core" "$src"
+    if grep -Fq 'jiang.sema.destroy(' "$work/$sample.core"; then exit 1; fi
+done
 
 # 局部构造器的部分标注在模板内推导，两个外层函数各推导一次。
 src=test/rebuild/run/specialization_inferred_record.jiang

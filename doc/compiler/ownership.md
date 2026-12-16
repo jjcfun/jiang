@@ -62,6 +62,11 @@
 [类型别名展开](../../test/rebuild/fail/specialization_fold_handle_alias.jiang)和
 [混合句柄](../../test/rebuild/fail/specialization_reborrow_explicit.jiang)不适用折叠规则。
 
+[泛型拥有指针](../../test/rebuild/run/specialization_box_payload.jiang)在原清理点记录整个载荷的析构义务。
+记录本身的析构已发射时只补齐字段清理。移动后由接收者负责清理，
+[显式释放](../../test/rebuild/run/specialization_owner_dealloc.jiang)跳过析构，不能从释放操作倒推析构义务。
+即使没有隐式清理，替换后也要检查[混合句柄](../../test/rebuild/fail/specialization_box_mixed.jiang)。
+
 目标是把依赖实参的检查保留在已检查定义中。布局变化只要求更新相关投影和布局查询。
 借用来源、移动或清理发生变化时，要沿数据流复核受影响的使用。控制流改变时可以重查整个函数。
 当前实现把未绑定形参视为一个抽象借用位置。共享引用及携带借用的可移动聚合值在无需析构、
