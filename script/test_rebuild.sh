@@ -599,7 +599,6 @@ if "$JIANGC" --check "$caller" 2>"$work/body.err"; then exit 1; fi
 grep -Fq 'dep.jiang:1:' "$work/body.err"
 grep -qx unresolved_value "$work/body.err"
 printf '%s\n' 'public Int inc(Int n) { n + 1' > "$dep"
-"$JIANGC" --dump-ast -o "$work/entry.ast" "$caller"
 if "$JIANGC" --check "$caller" 2>"$work/parse.err"; then exit 1; fi
 grep -Fq 'dep.jiang:' "$work/parse.err"
 cp "$work/source.copy" "$dep"
@@ -2709,10 +2708,10 @@ code=0
 test "$code" = 42
 
 src=test/rebuild/run/calls.jiang
-for stage in ast sema core llvm; do
+for stage in signatures sema core llvm; do
   "$JIANGC" "--dump-$stage" -o "$work/$stage.txt" "$src"
 done
-grep -q 'function_decl' "$work/ast.txt"
+grep -q 'core.func.signature<@main,' "$work/signatures.txt"
 grep -q 'jiang.sema.call(' "$work/sema.txt"
 grep -q 'core.arith.addi(' "$work/core.txt"
 grep -q 'core.func.call(' "$work/core.txt"

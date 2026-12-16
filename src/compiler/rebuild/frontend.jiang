@@ -25,6 +25,8 @@ alias names = import "./names.jiang";
 alias modules = import "./modules.jiang";
 alias source_id = import "../source.jiang";
 alias syntax = import "../syntax";
+alias lowering = import "./syntax.jiang";
+alias parsed = import "../dialect/jiang/syntax";
 alias ast = syntax.ast;
 alias diagnostic = import "../diagnostic.jiang";
 alias reporter = import "../diagnostic/reporter.jiang";
@@ -185,6 +187,7 @@ struct Binding: Copyable {
     // 临时迭代源参与作用域清理，不参加名字查找。
     ast.AstId? name;
     Bound value;
+    ir.Attribute? formal = null;
     Bool destructor_self = false;
     Int? scope = null;
 }
@@ -289,6 +292,8 @@ public struct Frontend: Movable, elaboration.Resolver {
     list.ArrayList<(ir.Type, ir.Location)> nominal_uses! = list.ArrayList<(ir.Type, ir.Location)>();
     list.ArrayList<generics.Checked> checked! = list.ArrayList<generics.Checked>();
     list.ArrayList<sema.ConstantTest> constant_tests! = list.ArrayList<sema.ConstantTest>();
+    list.ArrayList<generics.Formal> formals! = list.ArrayList<generics.Formal>();
+    list.ArrayList<generics.ConstantClause> const_clauses! = list.ArrayList<generics.ConstantClause>();
     list.ArrayList<generics.Declaration> templates! = list.ArrayList<generics.Declaration>();
     list.ArrayList<generics.Condition> conditions! = list.ArrayList<generics.Condition>();
     Int? assumed! = null;
@@ -396,7 +401,7 @@ public struct Frontend: Movable, elaboration.Resolver {
         generics.Scope? current! = self.active;
         while current is .some(scope) {
             _ source = self.templates.get(scope.index);
-            if source.lookup(p.ctx$.mut_ref(), self.graph, self.current, id, path) is .some(param) {
+            if source.lookup(p.ctx$.mut_ref(), self.location(id), self.spelling(path)) is .some(param) {
                 if scope.binding is .some(bound) { return bound.application.resolve(p.ctx$.ref(), param); }
                 return param;
             }
@@ -426,11 +431,11 @@ public struct Frontend: Movable, elaboration.Resolver {
             for Int n in 0..source.parameters.length {
                 guard source.formal(p.ctx$.mut_ref(), n) is .some(t) else { continue; }
                 if (self.used_parameters.get(t.index) != null) { continue; }
-                _ id = self.unit().child_at(source.parameters, n);
+                _ loc = self.formals.get(source.parameters.start + n).location;
                 UInt8[]& message = if self.symbols.target(source.symbol) is .enumeration(_) {
                     "unused type parameter in enum declaration"
                 } else { "unused type parameter in record declaration" };
-                return self.reject(id, "unused_nominal_type_parameter", message);
+                return self.reject_at(loc, "unused_nominal_type_parameter", message);
             }
         }
         return true;
@@ -440,10 +445,7 @@ public struct Frontend: Movable, elaboration.Resolver {
         generics.Scope? current! = self.active;
         while current is .some(scope) {
             _ source = self.templates.get(scope.index);
-            if (source.owner != self.current) { return null; }
-            _ span = self.unit().get(source.id).span;
-            _ at = self.unit().get(id).span;
-            if (at.start < span.start || at.end() > span.end()) { return null; }
+            if (!source.contains(self.location(id))) { return null; }
             current = self.enclosing(scope);
             guard source.constant(p.ctx$.ref(), self.symbols$.ref(), name) is .some(c) else { continue; }
             if scope.binding is .some(binding) { return binding.resolve_constant(p.ctx$.ref(), c); }
@@ -3113,14 +3115,13 @@ public struct Frontend: Movable, elaboration.Resolver {
         patterns.Tests&! types, list.ArrayList<sema.ConstantTest>&! constants, Int?&! obligations
     ) {
         for Int i in 0..source.parameters.length {
-            _ node = self.unit().child_at(source.parameters, i);
-            guard self.unit().get(node).data is .generic_param(g) else { return self.unsupported(node); }
+            _ param = self.formals.get(source.parameters.start + i);
             if (source.constant_at(p.ctx$.ref(), i) != null) {
-                if (g.type_bound != null) { return self.reject(node, "expected_trait_bound", "expected a type"); }
+                if (param.bound != null) { return self.reject_at(param.location, "expected_trait_bound", "expected a type"); }
                 continue;
             }
             constraints.Bounds required! = constraints.Bounds();
-            if g.type_bound is .some(t) && !self.type_bounds(p, t, required$.mut_ref()) { return false; }
+            if param.bound is .some(t) && !self.type_bounds(p, t, required$.mut_ref()) { return false; }
             _ formal = source.formal(p.ctx$.mut_ref(), i)$.some();
             self.bounds.set(formal.index, required);
         }
@@ -3218,28 +3219,61 @@ public struct Frontend: Movable, elaboration.Resolver {
             if (params.get(i) != ir.Parameter.symbol_ref(symbol)) { continue; }
             _ c = sema.ConstArg.parameter(p.ctx$.mut_ref(), d, symbol, t);
             params.set(i, .attribute(c.value));
-            scope.set(i, Binding(name = scope.get(i).name, value = .argument(c)));
+            scope.set(i, Binding(name = null, formal = scope.get(i).formal, value = .argument(c)));
             return true;
         }
         return self.reject(id, "duplicate_def", "duplicate constant parameter bound");
     }
 
-    /// 前置 const 约束按名字作用于声明列表，与行内 const 使用同一名字空间。
-    Bool constant_formal(self, ast.GenericParamData g, ast.AstRange attrs) {
-        if (g.is_const) { return true; }
+    /// 形参列表只读一次。类型表达式与约束仍按声明作用域延迟解析。
+    generics.Parameters? parameter_header(
+        Self&! self, convert.Pipeline&! p, ir.Symbol symbol, ast.GenericParamsData params, ast.AstRange attrs
+    ) {
+        _ first = self.formals.len();
+        _ offset = params.first_parameter$.some();
+        _ start = self.const_clauses.len();
+        list.ArrayList<ir.Attribute> constants! = list.ArrayList<ir.Attribute>();
+        list.ArrayList<generics.ConstantClause> clauses! = list.ArrayList<generics.ConstantClause>();
         for Int i in 0..attrs.length {
             _ id = self.unit().child_at(attrs, i);
-            if self.unit().get(id).data is .where_const(c)
-                && string.equal(self.spelling(c.param), self.spelling(g.name)) { return true; }
+            if self.unit().get(id).data is .where_const(c) {
+                _ label = self.spelling(c.param);
+                _ name = parsed.spelling(self.store.syntax_ir$.mut_ref(), label);
+                constants.add(name);
+                clauses.add(generics.ConstantClause(name = name, location = self.location(c.param), type_ref = c.type_ref));
+            }
         }
-        return false;
+        list.ArrayList<lowering.Parameter> slots! = list.ArrayList<lowering.Parameter>(params.parameter_count);
+        for Int i in 0..params.parameter_count {
+            _ param = self.graph.parameter(self.current, offset + i);
+            _ slot = lowering.Parameter.lower(self.store.syntax_ir$.ref(), param.syntax, constants.slice())$.some();
+            slots.add(slot);
+            if param.type_ref is .some(t) {
+                self.const_clauses.add(generics.ConstantClause(name = slot.name, location = param.name_location, type_ref = t));
+            }
+        }
+        for c in clauses.slice() { self.const_clauses.add(c); }
+        if self.symbols.declare_parameters(p.ctx$.mut_ref(), self.current, symbol, self.store.syntax_ir$.ref(),
+            slots$.mut_ref()) is .some(duplicate) {
+            _ item = self.graph.parameter(self.current, offset + duplicate);
+            self.reject_at(item.name_location, "duplicate_def", "duplicate parameter");
+            return null;
+        }
+        for Int i in 0..slots.len() {
+            _ node = self.graph.parameter(self.current, offset + i);
+            _ slot = slots.get(i);
+            self.formals.add(generics.Formal(symbol = slot.symbol$.some(), constant = slot.constant,
+                location = node.location, name = slot.name, bound = node.bound));
+        }
+        return generics.Parameters(start = first, length = params.parameter_count, clause_start = start,
+            clause_count = self.const_clauses.len() - start);
     }
 
     Bool declare_template(
         Self&! self, convert.Pipeline&! p, ast.AstId id, ast.AstId name, ast.AstId params, Bool exported,
         names.Target kind, ast.AstRange? regions = null, Int? record = null, UInt8[]& label = ""
     ) {
-        guard self.unit().get(params).data is .generic_params(data) else { return self.unsupported(params); }
+        guard self.unit().get(params).data is .generic_params(data) && data.first_parameter != null else { return self.unsupported(params); }
         _ index = self.templates.len();
         _ spelling = if label.length > 0 { label } else { self.spelling(name) };
         _ parent = self.method_parent(p, record);
@@ -3258,22 +3292,11 @@ public struct Frontend: Movable, elaboration.Resolver {
         guard entry is .some(symbol) else {
             return self.reject(name, "duplicate_declaration", "duplicate declaration");
         }
-        // 查找入口与形参顺序分离，后续按源码位置生成声明和绑定实参。
-        _ attrs = self.attributes(id);
-        for Int pass in 0..2 {
-            for Int i in 0..data.type_params.length {
-                _ node = self.unit().child_at(data.type_params, i);
-                guard self.unit().get(node).data is .generic_param(g) else { return self.unsupported(node); }
-                _ constant = self.constant_formal(g, attrs);
-                if (constant != (pass == 1)) { continue; }
-                _ label = self.spelling(g.name);
-                if (!self.symbols.declare_parameter(p.ctx$.mut_ref(), self.current, symbol, label, constant)) {
-                    return self.reject(g.name, "duplicate_def", "duplicate parameter");
-                }
-            }
-        }
+        guard self.parameter_header(p, symbol, data, self.attributes(id)) is .some(header)
+            else { return false; }
+        _ extent = self.location(id);
         self.templates.add(generics.Declaration(owner = self.current, id = id, symbol = symbol,
-            parameters = data.type_params, regions = regions, prototype = nominal, record = record,
+            parameters = header, extent = extent, regions = regions, prototype = nominal, record = record,
             subject = if record == null { self.method_subject } else { null },
             extension = if record == null { self.extending } else { null }));
         if nominal == null && parent == null && kind is .generic(_) {
@@ -3319,25 +3342,23 @@ public struct Frontend: Movable, elaboration.Resolver {
 
     /// 行内声明和 where 共享作用域。先建立具名类型的常量槽，让数组能引用任意位置的长度和哨兵。
     Bool constant_types(
-        Self&! self, convert.Pipeline&! p, generics.Declaration source, list.ArrayList<ir.Parameter>&! formals,
-        ast.WhereConstData[]& clauses
+        Self&! self, convert.Pipeline&! p, generics.Declaration source, list.ArrayList<ir.Parameter>&! formals
     ) {
         list.ArrayList<Binding> scope! = list.ArrayList<Binding>(formals.len());
         for Int i in 0..formals.len() {
-            _ node = self.unit().child_at(source.parameters, i);
-            guard self.unit().get(node).data is .generic_param(g) && formals.get(i) is .symbol_ref(symbol)
-                else { return self.unsupported(node); }
-            Bound slot = if g.is_const || self.symbols.value_parameter(symbol) == symbol { .pending_constant }
-                else { .type_parameter(symbol) };
-            scope.add(Binding(name = g.name, value = slot));
+            _ param = self.formals.get(source.parameters.start + i);
+            Bound slot = if param.constant { .pending_constant }
+                else { .type_parameter(param.symbol) };
+            scope.add(Binding(name = null, formal = param.name, value = slot));
         }
         for Int phase in 0..2 {
-            for clause in clauses {
+            for Int i in 0..source.parameters.clause_count {
+                _ clause = self.const_clauses.get(source.parameters.clause_start + i);
                 _ named = self.unit().get(clause.type_ref).data is .named_type(_);
                 if (named != (phase == 0)) { continue; }
-                guard p.ctx.lookup(source.symbol, self.spelling(clause.param)) is .some(param)
+                guard p.ctx.lookup(source.symbol, self.store.syntax_ir.attribute_name(clause.name)) is .some(param)
                     && self.symbols.value_parameter(param) is .some(value) else {
-                    return self.reject(clause.param, "unresolved_type", "expected a parameter of this declaration");
+                    return self.reject_at(clause.location, "unresolved_type", "expected a parameter of this declaration");
                 }
                 if (!self.declare_constant(p, formals, value, clause.type_ref, scope$.mut_ref())) { return false; }
             }
@@ -3352,21 +3373,10 @@ public struct Frontend: Movable, elaboration.Resolver {
         _ id = source.id;
         _ d = sema.dialect(p.ctx$.mut_ref());
         list.ArrayList<ir.Parameter> formals! = list.ArrayList<ir.Parameter>(source.parameters.length);
-        list.ArrayList<ast.WhereConstData> clauses! = list.ArrayList<ast.WhereConstData>();
         for Int i in 0..source.parameters.length {
-            _ node = self.unit().child_at(source.parameters, i);
-            guard self.unit().get(node).data is .generic_param(g) else { return self.unsupported(node); }
-            _ param = p.ctx.lookup(symbol, self.spelling(g.name))$.some();
-            _ slot = if g.is_const { self.symbols.value_parameter(param)$.some() } else { param };
-            formals.add(.symbol_ref(slot));
-            if g.type_ref is .some(t) { clauses.add(ast.WhereConstData(param = g.name, type_ref = t)); }
+            formals.add(.symbol_ref(self.formals.get(source.parameters.start + i).symbol));
         }
-        _ attrs = self.attributes(id);
-        for Int i in 0..attrs.length {
-            _ node = self.unit().child_at(attrs, i);
-            if self.unit().get(node).data is .where_const(clause) { clauses.add(clause); }
-        }
-        if (clauses.len() != 0 && !self.constant_types(p, source, formals$.mut_ref(), clauses.slice())) {
+        if (source.parameters.clause_count != 0 && !self.constant_types(p, source, formals$.mut_ref())) {
             return false;
         }
         if self.symbols.target(source.symbol) is .extension(i) {
@@ -3517,8 +3527,9 @@ public struct Frontend: Movable, elaboration.Resolver {
                     false)$.some();
                 if (end > first) {
                     scope = generics.Scope(index = self.templates.len());
+                    _ extent = self.location(id);
                     self.templates.add(generics.Declaration(owner = self.current, id = id, symbol = symbol,
-                        parameters = ast.AstRange()));
+                        parameters = generics.Parameters(), extent = extent));
                 }
             }
             self.extensions.groups.add(extensions.Group(owner = self.current, symbol = symbol, syntax = e,
@@ -6223,8 +6234,10 @@ public struct Frontend: Movable, elaboration.Resolver {
                 if (!type_only && string.equal(name, "self")) { return item.value; }
                 continue;
             }
-            guard item.name is .some(id) && string.equal(self.spelling(id), name) else { continue; }
-            if ((item.value is .type_parameter(_)) == type_only) { return item.value; }
+            if ((item.value is .type_parameter(_)) != type_only) { continue; }
+            if item.formal is .some(label) {
+                if (string.equal(self.store.syntax_ir.attribute_name(label), name)) { return item.value; }
+            } else if item.name is .some(id) && string.equal(self.spelling(id), name) { return item.value; }
         }
         return null;
     }
@@ -6755,7 +6768,7 @@ public struct Frontend: Movable, elaboration.Resolver {
         while current is .some(scope) {
             _ source = self.templates.get(scope.index);
             current = self.enclosing(scope);
-            guard source.lookup(p.ctx$.mut_ref(), self.graph, self.current, id, name) is .some(t) else { continue; }
+            guard source.lookup(p.ctx$.mut_ref(), self.location(id), self.spelling(name)) is .some(t) else { continue; }
             _ actual = if scope.binding is .some(b) { b.application.resolve(p.ctx$.ref(), t) } else { t };
             if (string.equal(self.spelling(member), "equal") && self.equatable(p, t)) {
                 return names.Target.requirement(actual);

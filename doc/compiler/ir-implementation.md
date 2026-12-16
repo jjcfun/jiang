@@ -11,8 +11,9 @@
 
 ## 0.7 独立编译入口
 
-[重建入口](../../src/compiler/rebuild.jiang) 复用词法、语法、源码位置和诊断存储。前端从 AST
-按模块收集声明，调用通过签名引用被调函数，函数体拥有各自的 SSA 值。操作按目标逐级转换，
+[重建入口](../../src/compiler/rebuild.jiang) 复用词法、语法、源码位置和诊断存储。[解析器](../../src/compiler/syntax/parser.jiang)在正常编译时直接生成泛型形参的语法属性，
+泛型形参及其名字不生成 AST 节点。外围声明、形参列表的范围和类型表达式仍有 AST 引用。
+前端按模块收集声明，调用通过签名引用被调函数，函数体拥有各自的 SSA 值。操作按目标逐级转换，
 通过验证后由 LLVM 方言发射器生成 LLVM IR，再交给 Clang 链接。用户函数体不经过旧语义分析、
 旧借用检查或 JIL。不支持的输入直接诊断。下文涉及 JIL 的实现记录描述对照编译器。
 
@@ -199,8 +200,8 @@ done
   该操作没有 LLVM 转换规则。新增模块可以继续选择依赖，具名和通配转导出沿用相同的可见性检查。
   [前向依赖](../../test/rebuild/run/module_conditional_forward.jiang)在其他选择完成后重试，
   整轮没有进展则报告缺失的名字。
-- `--function` 可以从入口按公开路径选择函数。`--dump-ast` 仅解析入口文件。
-  其他模式每次重新加载所有可达文件，签名变化会重新检查调用方。尚未接入持久化缓存。
+- `--function` 可以从入口按公开路径选择函数。
+  每次重新加载所有可达文件，签名变化会重新检查调用方。尚未接入持久化缓存。
   `main` 必须直接声明在入口文件内。
 - 传入目录时，[配置读取](../../src/compiler/rebuild/manifest.jiang)遍历内置 `#package` 或
   `#jiang.package` 生成的 AST，读取静态包名、版本、类型、入口及具名依赖。
@@ -693,7 +694,9 @@ IR 框架提供会话内的方言登记与函数体构造。
 ### 泛型与按需下降
 
 0.7 以[已检查的参数化 IR](ir-framework.md#已检查的中层-ir) 表达泛型函数体。
-`generics.Declaration` 记录前端声明和语法位置。
+`generics.Declaration` 记录声明范围和已登记的形参。`jiang.syntax.type_param` 与 `jiang.syntax.const_param` 保留行内写法。
+合并前置常量约束后先登记类型、再登记常量，按源码顺序保存符号。重试直接读取已登记的符号，
+不重新扫描形参列表。约束和常量类型表达式仍由前端解析。
 [`generics.Checked`](../../src/compiler/rebuild/generics.jiang) 保存已检查的定义及借用、字段和名义布局等检查结果。
 其中 `definition` 字段的类型是 [`sema.specialization.Definition`](../../src/compiler/dialect/jiang/sema/specialization.jiang)。
 通过 `checked.definition.body` 取得特化前的 `ir.Body`。每个实例在副本上进行替换。

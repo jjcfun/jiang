@@ -5,7 +5,7 @@
 
 ```mermaid
 flowchart LR
-    A["Jiang AST"] --> S["jiang.syntax · 源码语法"] --> Q["jiang.sema · 前端语义"]
+    A["Jiang Parser"] --> S["jiang.syntax · 源码语法"] --> Q["jiang.sema · 前端语义"]
     Q --> M["参数化定义 · core.generic 与其他方言"]
     X["自定义语言 IR"] --> M
     M -->|"按需绑定与验证"| I["具体实例"]
@@ -80,7 +80,7 @@ Pass 从选定操作出发分析或改写 IR。Trait 声明操作的静态性质
 
 ### 泛型与按需下降
 
-AST 供前端和 LSP 使用。泛型定义完成语义转换后，实例化应只依赖 IR。
+解析器直接生成 `jiang.syntax`，正常编译无需构建完整 AST。泛型定义完成语义转换后，实例化只依赖已检查的 IR。
 待确定的语义由方言显式表示，中层和后端不得回读 AST 重建函数体。
 
 声明、有序实参和选定的 Trait 实现共同确定语义实例。实例化（Elaboration）按需复用已检查定义，
