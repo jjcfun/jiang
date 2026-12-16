@@ -344,6 +344,14 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 `&&` 和 `||` 在语法层将右操作数保存在独立区域。两个操作数都经过类型检查，
 运行时按左值决定是否执行右侧，汇合块参数接收实际结果。
 循环回边重新计算条件，`break` 和 `continue` 使用最近一层循环的目标。
+[内建遍历](../../src/compiler/dialect/jiang/sema/iteration.jiang)将 `jiang.syntax.for_range` 和
+`jiang.syntax.for_in` 转换为带索引块参数的循环。半开区间边界、数组位置或切片句柄在进入循环前取得。
+每轮绑定独立于下一轮索引。集合按值绑定要求元素可复制，`_` 跳过读取，`ref` 和 `ref!` 借用元素位置。
+[临时数组](../../test/rebuild/fail/direct_ir_for_temp_escape.jiang)属于表达式所在的词法块，
+范围的借用绑定只在本轮拥有存储。共享切片禁止独占遍历。自定义迭代协议、裸指针诊断和析构清理待补。
+与 0.6.1 对照，旧版允许通过 `ref!` 修改只读切片，也允许临时数组的元素引用离开创建它的块。
+新入口分别报告 `immutable_borrow_source` 和 `borrowed_value_escape`，并支持遍历时的元组解构。
+循环外使用绑定时，新入口与其他词法块统一报告 `unknown_name`，旧用例 `range_scope` 期望 `unresolved_value`。
 [布尔条件 guard](../../test/rebuild/run/direct_ir_ops_guard.jiang)在语法层保留条件和失败区域。
 失败块须显式以 `return`、`break` 或 `continue` 结束。成功路径直接进入后续语句。模式绑定和 `throw` 待接入。
 初始化和借用检查先于向 `core.mem` 的转换。当前支持按值结构体和元组的字段读写。显式构造器支持默认参数与逐字段初始化。

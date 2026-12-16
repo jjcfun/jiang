@@ -46,11 +46,8 @@ alias signatures = import "./signatures.jiang";
 alias members = import "./members.jiang";
 alias Issue = signatures.Issue;
 
-/// 仅在循环体内可用，嵌套分支继承最近一层循环的出口和回边。
-struct Loop: Copyable {
-    ir.Block head;
-    ir.Block exit;
-}
+alias iteration = import "./iteration.jiang";
+alias Loop = iteration.Loop;
 
 public struct FunctionPass: Copyable {
     public source.FunctionOps syntax;
@@ -809,7 +806,9 @@ public struct FunctionPass: Copyable {
             }
             return null;
         }
-        _ local = source.Input.decode(ctx, .attribute(attr))$.some();
+        _ borrow = source.BorrowPattern.decode(ctx, attr);
+        _ binding = if borrow is .some(pattern) { pattern.binding } else { attr };
+        _ local = source.Input.decode(ctx, .attribute(binding))$.some();
         _ label = local.name;
         _ site = if local.name_start is .some(start) {
             ir.Location(source = loc.source, start = start, length = ctx.attribute_name(label).length)
@@ -817,26 +816,38 @@ public struct FunctionPass: Copyable {
         _ annotation = local.annotation$.some();
         _ expr = source.TypeExpr.decode(ctx, annotation)$.some();
         ir.Value? bound! = initial;
-        ir.Type t;
+        ir.Type t!;
         if expr.base is .wildcard {
             guard initial is .some(value) else {
                 return Issue(location = site, code = "local_infer_requires_initializer");
             }
-            t = out.type_of(value);
+            t = self.access.element(ctx, out, value) ?? out.type_of(value);
             requests.layouts_mut().ensure(ctx, t);
         } else {
-            ir.Type? inferred = if initial is .some(value) { out.type_of(value) } else { null };
+            ir.Type? inferred = if initial is .some(value) {
+                self.access.element(ctx, out, value) ?? out.type_of(value)
+            } else { null };
             _ owner = func.symbol(ctx, out.attrs(out.root())[0]);
             t = try requests.resolve(ctx, resolution, annotation, site, inferred, owner)
                 catch issue { return issue; };
-            if initial is .some(value) { bound = self.access.adapt(ctx, out, block, value, t, site); }
-            if bound is .some(value) && out.type_of(value) != t {
+            if (borrow != null && inferred != t) {
+                return Issue(location = site, code = "pattern_binding_type_mismatch");
+            }
+            if borrow == null && initial is .some(value) {
+                bound = self.access.adapt(ctx, out, block, value, t, site);
+            }
+            if borrow == null && bound is .some(value) && out.type_of(value) != t {
                 UInt8[]& code = if nested { "pattern_binding_type_mismatch" } else { "initializer_type_mismatch" };
                 return Issue(location = site, code = code);
             }
         }
         if (Binding.find(ctx, locals.slice(), ctx.attribute_name(label), base) != null) {
             return Issue(location = site, code = "duplicate_def");
+        }
+        if borrow is .some(pattern) {
+            _ slot = bound$.some();
+            t = loan_types.loan_type(ctx, ctx.signature(self.access.borrow).dialect, t, pattern.writable);
+            bound = self.access.unary(ctx, out, block, self.access.borrow, slot, t, site);
         }
         if bound is .some(arg) { bound = self.access.transfer(ctx, out, block, arg, site); }
         _ copyable = requests.layouts().copyable(t) == true;
@@ -864,7 +875,7 @@ public struct FunctionPass: Copyable {
         ir.Body& input, ir.Block source_block, ir.Body&! out, ir.Block entry,
         small.SmallVector<Binding>&! locals, list.ArrayList<ir.Value?>&! values,
         Uses& uses, list.ArrayList<place.Scope>&! scopes, Bool permitted,
-        Loop? targets = null
+        Loop? targets = null, ir.Value? item = null
     ) {
         _ base = locals.len();
         _ root = source_block == input.block(0);
@@ -872,6 +883,20 @@ public struct FunctionPass: Copyable {
         _ region = out.parent_region(entry);
         ir.Value[0] empty = [];
         ir.Type[0] none = [];
+        _ lifetime! = place.Scope(start);
+        if item is .some(value) {
+            ir.Value? temporary! = null;
+            _ parent = input.parent_op(input.parent_region(source_block));
+            _ binding = input.attrs(parent);
+            _ site = input.location(parent);
+            if (input.name(parent) == self.syntax.range_loop && source.BorrowPattern.decode(ctx, binding[0]) != null) {
+                _ slot = self.access.arrays.storage(ctx, out, entry, value, self.word, site);
+                temporary = slot;
+                lifetime.own(slot, base);
+            }
+            if self.pattern(ctx, resolution, requests, out, entry, locals, base,
+                binding[0], temporary ?? value, site, uses, true) is .some(issue) { throw issue; }
+        }
         _ cursor! = input.first(source_block);
         ir.Block? path! = entry;
         ir.Value? yielded! = null;
@@ -883,8 +908,8 @@ public struct FunctionPass: Copyable {
             _ attrs = input.attrs(op);
             if (kind == self.syntax.stop || kind == self.syntax.resume) {
                 guard targets is .some(edges) else { throw Issue(location = loc, code = "loop_control_outside_loop"); }
-                _ next = if kind == self.syntax.stop { edges.exit } else { edges.head };
-                self.jump(ctx, out, block, next, loc);
+                if (kind == self.syntax.stop) { self.jump(ctx, out, block, edges.exit, loc); }
+                else { edges.advance(ctx, out, self.branches.br, block, loc); }
                 path = null;
                 continue;
             }
@@ -919,6 +944,21 @@ public struct FunctionPass: Copyable {
                 if exit is .some(end) { end.jump(ctx, out, self.branches.br, join, loc); }
                 values.set(input.result(op).index, out.argument(join, 0));
                 path = join;
+                continue;
+            }
+            if (kind == self.syntax.range_loop || kind == self.syntax.iteration) {
+                _ first = values.get(input.input(op, 0).index)$.some();
+                ir.Value? bound! = null;
+                if (kind == self.syntax.range_loop) { bound = values.get(input.input(op, 1).index)$.some(); }
+                _ mode = source.binding_mode(ctx, attrs);
+                _ plan = try iteration.lower(ctx, requests, out, block, self.access, self.numbers,
+                    self.branches, first, bound, mode, loc) catch issue { throw issue; };
+                if plan.temporary is .some(slot) { lifetime.own(slot, locals.len()); }
+                _ body = input.entry(input.region(op, 0))$.some();
+                _ result = try self.sequence(ctx, resolution, requests, input, body, out, plan.entry,
+                    locals, values, uses, scopes, permitted, plan.edges, plan.item) catch issue { throw issue; };
+                if result is .some(end) { plan.edges.advance(ctx, out, self.branches.br, end.block, loc); }
+                path = plan.edges.exit;
                 continue;
             }
             if (kind == self.syntax.conditional || kind == self.syntax.loop || kind == self.syntax.guard_stmt) {
@@ -1227,7 +1267,6 @@ public struct FunctionPass: Copyable {
         }
         // 存储按源绑定的逆序结束生命。参数与函数体共享最外层作用域。
         _ first = if root { 0 } else { base };
-        _ lifetime! = place.Scope(start);
         for Int i in first..locals.len() {
             _ value = locals.get(i).value.value;
             if (self.access.element(ctx, out, value) != null) { lifetime.own(value, i); }

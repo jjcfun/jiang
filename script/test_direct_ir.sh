@@ -24,6 +24,7 @@ tar --exclude=src/compiler/syntax --exclude=src/compiler/rebuild/queries.jiang \
 )
 
 cases='(direct_ir_[^/]*|bound_field_missing_(direct|alias|branch|empty|wrong|slice)|return_int|intcast|integer_range)'
+cases="$cases|run/range|fail/array_loop_binding|fail/view_field_loop_(shared|array)"
 cases="$cases|integer_ops|negative_shift|large_shift|zero_divisor|signed_div_overflow|signed_rem_overflow|shift_amount"
 cases="$cases|bound_field_(direct|source|noop|extern_x|extern_y|package/main)|direct_ir_(packages|slice_package)/main"
 cases="$cases|view_field_(dupe|borrowed|readonly|noncopy|narrow|array|escape|parent|second|mixed|source_moved)"
@@ -48,6 +49,7 @@ cases="$cases|direct_ir_api_[^/]*/main|package_export_(alias|signature)/main"
 cases="$cases|surface_(alias|bound|condition|input|negative|output|parameter|parent|requirement)/main"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
+cases="$cases|control_flow/check/for_in_(mutable_binding|slice)|control_flow/fail/for_in_range_bound_type_mismatch"
 cases="$cases|generic/run/trait_default_method|type/run/concrete_generic_extension_self"
 cases="$cases|generic/check/generic_extend_owner_params"
 cases="$cases|generic/fail/extension_(copy_bound_no_nominal_leak|copy_bound_no_sibling_leak|non_movable_bound_transfer)"
@@ -551,6 +553,13 @@ grep -Fq 'phi i64 ' "$work/join.ll"
 test "$(grep -Fc 'alloca { i64 }' "$work/join-pin.ll")" -eq 1
 test "$(grep -c 'call void .*[(]ptr ' "$work/join-pin.ll")" -eq 2
 if grep -Fq 'store { i64 }' "$work/join-pin.ll"; then exit 1; fi
+iteration=test/rebuild/run/direct_ir_for_array.jiang
+"$JIANGC" --dump-syntax -o "$work/iteration.syntax" "$iteration"
+grep -Fq 'jiang.syntax.for_in(' "$work/iteration.syntax"
+grep -Fq 'jiang.syntax.for_range(' "$work/iteration.syntax"
+"$JIANGC" --emit-llvm -o "$work/iteration.ll" "$iteration"
+grep -Fq 'phi i64' "$work/iteration.ll"
+
 flow=test/rebuild/run/direct_ir_nested_loop.jiang
 "$JIANGC" --dump-syntax -o "$work/flow.syntax" "$flow"
 grep -Fq 'jiang.syntax.while()' "$work/flow.syntax"
