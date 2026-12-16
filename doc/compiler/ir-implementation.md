@@ -33,7 +33,7 @@
 0.6.1 报 `array_literal_length_mismatch`。
 [切片转发](../../test/rebuild/run/direct_ir_generic_slice_relay.jiang)允许可写实参临时重借用为只读切片。
 
-行内约束与 `@where` 共用 [Bounds](../../src/compiler/dialect/jiang/sema/constraints.jiang)。
+行内 Trait 约束与 `@where(T: Trait)` 共用 [Bounds](../../src/compiler/dialect/jiang/sema/constraints.jiang)。
 声明绑定时合并同向约束，拒绝同时要求 `Copyable` 和 `!Movable`，将结果保存在形参符号上。
 定义检查只依赖已知能力。外层参数可复制性未知时，[负约束](../../test/rebuild/fail/where_negative_int.jiang)
 沿调用关系向调用方传播，仅替换相关类型，按声明和类型去重。
@@ -126,7 +126,22 @@
 对照 0.6.1，旧版在默认实参中留下未绑定类型，无法解析上述默认方法和跨模块条件扩展中的成员，
 拒绝[具体扩展以外的负约束调用](../../test/rebuild/run/direct_ir_provider_negative.jiang)，
 却允许经泛型转发绕过负约束。隐藏扩展反例在旧版还多报了一处成员解析错误。
-相等条件、常量模式和核心源码的无成员扩展仍待接入。
+常量模式和核心源码的无成员扩展仍待接入。
+
+### 类型等式
+
+`jiang.syntax` 保留等式左侧的形参名和右侧的类型表达式。语义绑定生成
+[类型模式](../../src/compiler/dialect/jiang/sema/patterns.jiang)，名义模式只引用声明和有序实参，
+无需构造具体布局。匹配检查类型构造器、引用权限和名义声明身份，支持嵌套通配与数组长度通配。
+[普通函数](../../test/rebuild/fail/direct_ir_equation_function.jiang)先确定实参，再检查等式。
+扩展从接收者出发，反复应用正向等式直到没有新增绑定。[负向等式](../../test/rebuild/fail/direct_ir_equation_negative.jiang)
+只筛选候选。直接调用和 [Trait 分派](../../test/rebuild/run/direct_ir_equation_dispatch.jiang)共享匹配结果。
+
+0.6.1 仅在[链式等式](../../test/rebuild/run/direct_ir_equation_chain.jiang)按推导顺序书写时找到方法。
+新入口允许改换顺序。[实现方法额外要求 U == Int](../../test/rebuild/fail/direct_ir_equation_stronger.jiang)
+时，0.6.1 允许泛型调用方传入 Bool 并发射 LLVM。新入口按 Trait 的签名检查，拒绝实现擅自缩小可用范围。
+[等价签名](../../test/rebuild/run/direct_ir_equation_method.jiang)仍允许重命名形参、调整条件次序。
+关联类型投影、常量参数和哨兵模式仍待接入。
 
 ### Trait 默认方法
 
