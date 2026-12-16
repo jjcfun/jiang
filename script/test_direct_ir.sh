@@ -166,6 +166,7 @@ cases="$cases|type/check/sentinel_string_handle_type"
 cases="$cases|lifetime/check/(reference_public_region_projection|return_parameter_slice|return_slice_through_local)"
 cases="$cases|function/fail/plain_expr_statement|type/fail/tuple_type_extend_not_supported"
 cases="$cases|package/fail/public_api_unexported_type/main"
+cases="$cases|runtime/run/sentinel_string_literal_c_abi|type/run/extension_overload_applicability"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 "$JIANGC" --emit-llvm -o "$work/nominal.ll" test/rebuild/run/direct_ir_nominal_nested.jiang
@@ -477,6 +478,14 @@ grep -Fq 'jiang.syntax.or(' "$work/logic.syntax"
 "$JIANGC" --emit-llvm -o "$work/logic.ll" "$logic"
 grep -Fq 'phi i1' "$work/logic.ll"
 grep -Fq 'br i1' "$work/logic.ll"
+# 泛型的同一条分支在两个实例中具有不同的块参数类型。固定地址的构造不得复制聚合。
+"$JIANGC" --emit-llvm -o "$work/join.ll" test/rebuild/run/direct_ir_join_generic.jiang
+grep -Fq 'phi i1 ' "$work/join.ll"
+grep -Fq 'phi i64 ' "$work/join.ll"
+"$JIANGC" --emit-llvm -o "$work/join-pin.ll" test/rebuild/run/direct_ir_join_pin.jiang
+test "$(grep -Fc 'alloca { i64 }' "$work/join-pin.ll")" -eq 1
+test "$(grep -c 'call void .*[(]ptr ' "$work/join-pin.ll")" -eq 2
+if grep -Fq 'store { i64 }' "$work/join-pin.ll"; then exit 1; fi
 flow=test/rebuild/run/direct_ir_nested_loop.jiang
 "$JIANGC" --dump-syntax -o "$work/flow.syntax" "$flow"
 grep -Fq 'jiang.syntax.while()' "$work/flow.syntax"

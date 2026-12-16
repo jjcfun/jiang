@@ -14,6 +14,7 @@ import cf;
 import place;
 import mem;
 alias access = import "./access.jiang";
+alias flow = import "./flow.jiang";
 alias builtins = import "./builtins.jiang";
 alias Uses = access.Uses;
 alias overload = import "./overload.jiang";
@@ -154,7 +155,8 @@ public struct FunctionPass: Copyable {
                 }
                 return issue;
             };
-        if exit is .some(last) {
+        if exit is .some(end) {
+            _ last = end.block;
             _ loc = input.location(input.root());
             if (func.component(ctx, decl.signature, 0) != self.unit_type) {
                 return Issue(location = loc, code = "missing_return");
@@ -482,7 +484,13 @@ public struct FunctionPass: Copyable {
         _ user = use.user;
         _ kind = input.name(user);
         _ sig = out.attrs(out.root())[0];
-        if (kind == self.syntax.ret || kind == self.syntax.tail) { return func.component(ctx, sig, 0); }
+        if (kind == self.syntax.tail) {
+            _ parent = input.parent_op(input.parent_region(input.parent_block(user)$.some()));
+            if (parent == input.root()) { return func.component(ctx, sig, 0); }
+            if (!self.syntax.block_expression(input.name(parent))) { return null; }
+            return self.expected(ctx, resolution, requests, input, parent, out, values, locals);
+        }
+        if (kind == self.syntax.ret) { return func.component(ctx, sig, 0); }
         if kind == self.syntax.assign && values.get(input.input(user, 0).index) is .some(slot) {
             return self.access.element(ctx, out, slot);
         }
@@ -784,7 +792,7 @@ public struct FunctionPass: Copyable {
                 catch issue { return issue; };
             if initial is .some(value) { bound = self.access.adapt(ctx, out, block, value, t, site); }
             if bound is .some(value) && out.type_of(value) != t {
-                UInt8[]& code = if nested { "pattern_binding_type_mismatch" } else { "binding_type_mismatch" };
+                UInt8[]& code = if nested { "pattern_binding_type_mismatch" } else { "initializer_type_mismatch" };
                 return Issue(location = site, code = code);
             }
         }
@@ -798,13 +806,26 @@ public struct FunctionPass: Copyable {
         return null;
     }
 
+    /// 只有被外层表达式使用的区域才需要物化结果。
+    ir.Block? bind_exit(
+        self, ir.Context& ctx, ir.Body& input, ir.Operation op, ir.Body&! out,
+        list.ArrayList<ir.Value?>&! values, flow.Exit? exit
+    ) {
+        guard exit is .some(end) else { return null; }
+        _ result = input.result(op);
+        if (input.first_use(result) != null) {
+            values.set(result.index, end.result(ctx, out, self.unit, input.location(op)));
+        }
+        return end.block;
+    }
+
     /// 返回仍可继续执行的出口。两侧都已返回时不构造不可达的汇合块。
-    ir.Block?@Issue sequence(
+    flow.Exit?@Issue sequence(
         self, ir.Context&! ctx, members.Resolution&! resolution, signatures.Requests&! requests,
         ir.Body& input, ir.Block source_block, ir.Body&! out, ir.Block entry,
         small.SmallVector<Binding>&! locals, list.ArrayList<ir.Value?>&! values,
         Uses& uses, list.ArrayList<place.Scope>&! scopes, Bool permitted,
-        Loop? targets = null, Bool tail_position = true
+        Loop? targets = null
     ) {
         _ base = locals.len();
         _ root = source_block == input.block(0);
@@ -815,6 +836,7 @@ public struct FunctionPass: Copyable {
         ir.Type[0] none = [];
         _ cursor! = input.first(source_block);
         ir.Block? path! = entry;
+        ir.Value? yielded! = null;
         while cursor is .some(op) {
             cursor = input.next(op);
             _ loc = input.location(op);
@@ -831,13 +853,16 @@ public struct FunctionPass: Copyable {
             if (kind == self.syntax.lexical_block || kind == self.syntax.unsafe_block) {
                 _ allowed = permitted || kind == self.syntax.unsafe_block;
                 _ nested = input.entry(input.region(op, 0))$.some();
-                _ tail = tail_position && cursor == null;
-                path = try self.sequence(ctx, resolution, requests, input, nested, out, block,
-                    locals, values, uses, scopes, allowed, targets, tail) catch issue { throw issue; };
+                _ exit = try self.sequence(ctx, resolution, requests, input, nested, out, block,
+                    locals, values, uses, scopes, allowed, targets) catch issue { throw issue; };
+                path = self.bind_exit(ctx, input, op, out, values, exit);
+                if (path == null && input.first_use(input.result(op)) != null) { break; }
                 continue;
             }
-            if (kind == self.syntax.tail && !tail_position) {
-                throw Issue(location = loc, code = "unexpected_block_value");
+            // 嵌套块只产生区域结果。只有函数最外层的尾表达式成为返回值。
+            if (kind == self.syntax.tail && !root) {
+                yielded = values.get(input.input(op, 0).index);
+                continue;
             }
             // 短路边直接把左值交给汇合块。另一条边从右侧区域的实际出口传值。
             if (kind == self.syntax.logical_and || kind == self.syntax.logical_or) {
@@ -852,11 +877,8 @@ public struct FunctionPass: Copyable {
                 out.append(ctx, block, self.branches.cond_br, args[..], loc, edges[..]);
                 _ test = input.entry(input.region(op, 0))$.some();
                 _ exit = try self.sequence(ctx, resolution, requests, input, test, out, rhs,
-                    locals, values, uses, scopes, permitted) catch issue { throw issue; };
-                _ last = input.last(test)$.some();
-                ir.Value[1] right = [values.get(input.input(last, 0).index)$.some()];
-                ir.Block[1] dest = [join];
-                out.append(ctx, exit$.some(), self.branches.br, right[..], loc, dest[..]);
+                    locals, values, uses, scopes, permitted, targets) catch issue { throw issue; };
+                if exit is .some(end) { end.jump(ctx, out, self.branches.br, join, loc); }
                 values.set(input.result(op).index, out.argument(join, 0));
                 path = join;
                 continue;
@@ -867,38 +889,42 @@ public struct FunctionPass: Copyable {
                 if (loop) { self.jump(ctx, out, block, head, loc); }
                 _ test = input.entry(input.region(op, 0))$.some();
                 _ checked = try self.sequence(ctx, resolution, requests, input, test, out, head,
-                    locals, values, uses, scopes, permitted) catch issue { throw issue; };
-                _ last = input.last(test)$.some();
-                _ condition = values.get(input.input(last, 0).index)$.some();
+                    locals, values, uses, scopes, permitted, targets) catch issue { throw issue; };
+                guard checked is .some(test_exit) else { path = null; break; }
+                _ condition = test_exit.value$.some();
                 _ yes = out.add_block(region, none[..]);
                 _ no = out.add_block(region, none[..]);
                 ir.Value[1] arg = [condition];
                 ir.Block[2] edges = [yes, no];
-                out.append(ctx, checked$.some(), self.branches.cond_br, arg[..], loc, edges[..]);
+                out.append(ctx, test_exit.block, self.branches.cond_br, arg[..], loc, edges[..]);
                 _ body = input.entry(input.region(op, 1))$.some();
                 Loop? active = if loop { Loop(head = head, exit = no) } else { targets };
-                _ tail = tail_position && cursor == null && !loop;
                 _ left = try self.sequence(ctx, resolution, requests, input, body, out, yes,
-                    locals, values, uses, scopes, permitted, active, tail) catch issue { throw issue; };
+                    locals, values, uses, scopes, permitted, active) catch issue { throw issue; };
                 if (loop) {
-                    if left is .some(end) { self.jump(ctx, out, end, head, loc); }
+                    if left is .some(end) { self.jump(ctx, out, end.block, head, loc); }
                     path = no;
                     continue;
                 }
-                _ other = input.entry(input.region(op, 2))$.some();
-                _ right = try self.sequence(ctx, resolution, requests, input, other, out, no,
-                    locals, values, uses, scopes, permitted, targets, tail) catch issue { throw issue; };
-                if left is .some(a) && right is .some(b) {
-                    _ join = out.add_block(region, none[..]);
-                    self.jump(ctx, out, a, join, loc);
-                    self.jump(ctx, out, b, join, loc);
-                    path = join;
-                } else { path = if left != null { left } else { right }; }
+                flow.Exit? joined;
+                if input.entry(input.region(op, 2)) is .some(other) {
+                    _ right = try self.sequence(ctx, resolution, requests, input, other, out, no,
+                        locals, values, uses, scopes, permitted, targets) catch issue { throw issue; };
+                    joined = try flow.merge(ctx, out, self.access, self.branches.br, self.unit_type, left, right, loc)
+                        catch issue { throw issue; };
+                } else {
+                    // 缺少 else 时结果为 Void，假分支直接作为后继。
+                    if left is .some(end) { self.jump(ctx, out, end.block, no, loc); }
+                    joined = flow.Exit(block = no);
+                }
+                path = self.bind_exit(ctx, input, op, out, values, joined);
+                if (path == null && input.first_use(input.result(op)) != null) { break; }
                 continue;
             }
             if (kind == self.syntax.test) {
                 _ condition = values.get(input.input(op, 0).index)$.some();
                 if (out.type_of(condition) != self.flag) { throw Issue(location = loc, code = "expected_bool"); }
+                yielded = condition;
                 continue;
             }
             if (kind == self.syntax.ret || kind == self.syntax.tail) {
@@ -1141,6 +1167,7 @@ public struct FunctionPass: Copyable {
         lifetime.end = out.operation_count();
         if (!lifetime.slots.empty()) { scopes.add(lifetime); }
         locals.truncate(base);
-        return path;
+        if path is .some(end) { return flow.Exit(block = end, value = yielded); }
+        return null;
     }
 }
