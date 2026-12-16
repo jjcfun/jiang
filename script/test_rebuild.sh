@@ -1798,6 +1798,10 @@ src=test/rebuild/run/specialization_mixed_fields.jiang
 "$JIANGC" --dump-resolution -o "$work/mixed-fields.ir" "$src"
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/mixed-fields.ir")" -eq 1
 
+# 切片与可变引用各有一个模板，投影到嵌套字段后仍只推导一次。
+"$JIANGC" --dump-resolution -o "$work/projected-fields.ir" test/rebuild/run/specialization_projected_fields.jiang
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/projected-fields.ir")" -eq 2
+
 # 堆上记录和局部句柄分别检查。每个模板只推导一次，析构义务在下降到 Core 前完成。
 for sample in box_cleanup box_payload owner_dealloc; do
     src="test/rebuild/run/specialization_$sample.jiang"

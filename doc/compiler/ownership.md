@@ -93,6 +93,10 @@
 数组作为记录字段时，转移证明仍按字段路径区分。绑定后仅对需要析构且仍存活的数组生成逆序循环。
 [借用和取址](../../test/rebuild/run/specialization_borrowed_array.jiang)保留原位置的清理责任，实例复核借用冲突。
 数组元素、借用切片元素和引用目标被覆盖时，在右值求值后、写入前清理旧值。
+[借用记录的嵌套字段](../../test/rebuild/run/specialization_projected_fields.jiang)沿投影路径定位。
+调用者保留记录和其他字段的清理责任，写入方只清理被覆盖的叶子。
+实例化后仍需核对[跨参数写回](../../test/rebuild/fail/specialization_projected_contract.jiang)的生命周期。
+[切片元素的间接写回](../../test/rebuild/fail/specialization_projected_slice.jiang)尚不能追踪内部借用，仍会被拒绝。
 长度尚未绑定时，通过引用写入数组元素的目标留待实例展开。合流时还有待展开的路径，
 就不能按唯一位置清除旧来源。[动态下标写入的短借用](../../test/rebuild/fail/specialization_borrowed_array_escape.jiang)
 在绑定后按所有可能的元素检查。
