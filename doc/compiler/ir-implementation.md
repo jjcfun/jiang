@@ -19,7 +19,7 @@
 完整检查覆盖全部已加载文件的声明和函数体。
 
 泛型函数的形参由声明符号限定作用域。`--dump-resolution` 可见 `core.generic.declaration`，
-`--dump-sema` 保留 `core.generic.type`。未要求可复制的类型参数按移动处理。
+`--dump-sema` 保留 `core.generic.type`。无约束形参按移动处理，`!Movable` 禁止按值转移。
 [调用绑定](../../src/compiler/dialect/jiang/sema/applications.jiang)支持显式类型实参、按值推导、
 引用、元组、定长数组及借用切片匹配。实参键保存在实例符号上，签名中的抽象借用位置按实参展开为零个或多个位置。
 [字段逃逸](../../test/rebuild/fail/direct_ir_generic_tuple.jiang)和
@@ -33,12 +33,25 @@
 0.6.1 报 `array_literal_length_mismatch`。
 [切片转发](../../test/rebuild/run/direct_ir_generic_slice_relay.jiang)允许可写实参临时重借用为只读切片。
 
+行内约束与 `@where` 共用 [Bounds](../../src/compiler/dialect/jiang/sema/constraints.jiang)。
+声明绑定时合并同向约束，拒绝同时要求 `Copyable` 和 `!Movable`，将结果保存在形参符号上。
+定义检查只依赖已知能力。外层参数可复制性未知时，[负约束](../../test/rebuild/fail/where_negative_int.jiang)
+沿调用关系向调用方传播，仅替换相关类型，按声明和类型去重。
+仅检查单函数时不会进入未选中的函数体，函数体内产生的额外约束由全量检查验证。
+
+[类型布局](../../src/compiler/dialect/jiang/sema/shapes.jiang)分别缓存移动、隐式复制和显式读取能力。
+普通结构体默认可移动，隐式复制要求声明 `Copyable` 且所有字段可复制。
+[显式读取](../../test/rebuild/run/direct_ir_bounds_read.jiang)保留 Jiang 的 [`$.get()` 规则](ownership-compatibility.md#显式读取)。
+0.6.1 放行了[固定地址元素的数组转移](../../test/rebuild/fail/direct_ir_bounds_array.jiang)、
+上述负约束和[经过数组及递归调用的负约束](../../test/rebuild/fail/direct_ir_bounds_recursive.jiang)。
+新入口按[语言设计](../language-design.md)将不可移动性传递给聚合，并在具体实参可复制时拒绝 `!Copyable`。
+
 运行期发射从入口沿调用边请求实例。检查后的定义只保存方言 IR，嵌套调用替换实际类型并复用被调声明。
 [跨模块转发](../../test/rebuild/run/direct_ir_generic.jiang)中两个整数调用共享同一份实现，
 布尔调用使用独立实现，未调用函数中的元组实例不进入 LLVM 文本。
 [类型依赖检查](../../src/compiler/dialect/core/generic/expansion.jiang)允许同类型递归，
 拒绝沿调用环不断嵌套类型的替换。阶段转储展示声明上的方言转换，查看实际发射的实例用 `--emit-llvm`。
-泛型记录、常量形参、Trait 约束及完整的泛型借用形状替换尚未接入此入口。
+泛型记录、常量形参、用户定义 Trait 约束及完整的泛型借用形状替换尚未接入此入口。
 
 [文件加载](../../src/compiler/rebuild/inputs.jiang)按导入边遍历源码，规范路径对应唯一文件身份。
 `alias dep = import "lib.jiang";` 和 `import dep = "lib.jiang";` 产生相同的语法操作。

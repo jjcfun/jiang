@@ -27,6 +27,7 @@ cases='(direct_ir_[^/]*|bound_field_missing_(direct|alias|branch|empty|wrong|sli
 cases="$cases|bound_field_(direct|source|noop|extern_x|extern_y|package/main)|direct_ir_(packages|slice_package)/main"
 cases="$cases|view_field_(dupe|borrowed|readonly|noncopy|narrow|array|escape|parent|second|mixed|source_moved)"
 cases="$cases|view_field_shared_(child|parent|ref)|package_(dependency|name|root|self|version)/main"
+cases="$cases|where_(stable|conflict|name|unknown|move|positive_missing|negative_int|negative_known|borrow)|intent_fixed"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|control_flow/fail/local_maybe_uninitialized|type/fail/main_return_type_mismatch"
@@ -86,7 +87,12 @@ cases="$cases|lifetime/fail/(duplicate|empty|incomplete|mixed)_tuple_field_life_
 cases="$cases|lifetime/fail/(field_life_product_shape_mismatch|reference_shape_missing_ref_slot)"
 cases="$cases|lifetime/fail/(canonical_(fn|tuple)_positional_lifetime_path|invalid_tuple_lifetime_path)"
 cases="$cases|lifetime/fail/(tuple_field_region_(dead_component|unnamed_position)|tuple_unnamed_lifetime_position)"
-cases="$cases|generic/run/recursive_instance_worklist"
+cases="$cases|generic/run/recursive_instance_worklist|generic/check/copyable_bound_copy"
+cases="$cases|generic/fail/generic_non_movable_bound_transfer|ownership/check/move_after_last_ref_use"
+cases="$cases|function/fail/empty_array_call_unbound_generic|lifetime/fail/local_slice_projection_escape"
+cases="$cases|ownership/fail/(copyable_field_requires_copyable|copyable_requires_movable|default_nominal_requires_move)"
+cases="$cases|ownership/fail/(movable_field_requires_movable|movable_trait_does_not_imply_copyable)"
+cases="$cases|ownership/fail/(move_before_ref_last_use|non_movable_value_transfer|ownership_non_movable_field_transfer)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 generic=test/rebuild/run/direct_ir_generic.jiang

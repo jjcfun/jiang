@@ -1,6 +1,6 @@
 #doc(module)
     公开生命周期按声明顺序编号。每个物理借用位置映射到一个公开位置，多个字段可以共享同一位置。
-    只在类型完成时组合子项，函数签名无需再次遍历类型或字段语法。
+    类型完成时一并缓存移动、隐式复制和显式读取能力，函数签名无需再次遍历类型或字段语法。
 #end
 
 import ir;
@@ -9,6 +9,7 @@ import loan_types;
 import aggregate;
 import mem;
 import parametric;
+alias constraints = import "./constraints.jiang";
 alias map = import "../../../support/map.jiang";
 alias list = import "../../../support/list.jiang";
 alias string = import "../../../support/string.jiang";
@@ -20,13 +21,18 @@ public struct Relation: Copyable {
 
 struct Layout: Movable {
     Int count! = 0;
-    Bool exclusive! = false;
+    Bool? copyable! = true;
+    Bool movable! = true;
+    // 显式 $.get() 允许读取未声明 Copyable 的普通记录，不能复制独占权限或固定地址对象。
+    Bool readable! = true;
     list.ArrayList<Int> slots! = list.ArrayList<Int>();
-    ir.Attribute? names = null;
+    ir.Attribute? names! = null;
     list.ArrayList<Relation> edges! = list.ArrayList<Relation>();
 
     Void inherit(Self&! self, Layout& child) {
-        if (child.exclusive) { self.exclusive = true; }
+        if (self.copyable != false && child.copyable != true) { self.copyable = child.copyable; }
+        if (!child.readable) { self.readable = false; }
+        if (!child.movable) { self.movable = false; }
         _ offset = self.slots.len();
         for edge in child.edges.slice() {
             self.edges.add(Relation(target = offset + edge.target, origin = offset + edge.origin));
@@ -138,15 +144,28 @@ public struct Table: Movable {
         dest.count += child.count;
     }
 
-    public Bool exclusive(self, ir.Type t) {
-        guard self.entries.get(t.index) is .some(layout) else { return false; }
-        return layout.exclusive;
+    public Bool? copyable(self, ir.Type t) {
+        guard self.entries.get(t.index) is .some(layout) else { return true; }
+        return layout.copyable;
+    }
+
+    public Bool readable(self, ir.Type t) {
+        guard self.entries.get(t.index) is .some(layout) else { return true; }
+        return layout.readable;
+    }
+
+    public Bool movable(self, ir.Type t) {
+        guard self.entries.get(t.index) is .some(layout) else { return true; }
+        return layout.movable;
     }
 
     /// 推导出的借用与聚合值也要建立布局，不能依赖后续局部变量恰好有相同类型标注。
     public Void ensure(Self&! self, ir.Context& ctx, ir.Type t) {
         if (self.entries.has(t.index)) { return; }
-        if (parametric.parameter_symbol(ctx, t) != null) { self.parameter(t); return; }
+        if parametric.parameter_symbol(ctx, t) is .some(symbol) {
+            self.parameter(t, constraints.Bounds.transfer(ctx, symbol));
+            return;
+        }
         if loan_types.referent(ctx, t) is .some(base) {
             self.ensure(ctx, base);
             self.reference(t, base, loan_types.writable(ctx, t) == true);
@@ -168,9 +187,10 @@ public struct Table: Movable {
     }
 
     /// 类型参数与所有权分析共用一个抽象借用位置，具体宽度在绑定时确定。
-    public Void parameter(Self&! self, ir.Type t) {
+    Void parameter(Self&! self, ir.Type t, constraints.Bounds bounds) {
         if (self.entries.has(t.index)) { return; }
-        _ layout! = Layout(count = 1, exclusive = true);
+        _ layout! = Layout(count = 1, copyable = bounds.copyable, movable = bounds.movable != false,
+            readable = bounds.copyable == true);
         layout.slots.add(0);
         self.entries.set(t.index, layout);
     }
@@ -181,12 +201,22 @@ public struct Table: Movable {
         layout.slots.add(0);
         self.append(layout$.mut_ref(), base);
         // 共享句柄不会向外暴露所指对象中的独占权限。
-        layout.exclusive = writable;
+        layout.readable = !writable;
+        layout.copyable = !writable;
+        layout.movable = true;
         self.entries.set(t.index, layout);
     }
 
     public Void array(Self&! self, ir.Type t, ir.Type element, Int length) {
-        if (self.entries.has(t.index) || self.count(element) == 0) { return; }
+        if (self.entries.has(t.index)) { return; }
+        if (self.count(element) == 0) {
+            if (self.copyable(element) != true) {
+                _ layout = Layout(copyable = self.copyable(element), movable = self.movable(element),
+                    readable = self.readable(element));
+                self.entries.set(t.index, layout);
+            }
+            return;
+        }
         _ layout! = Layout();
         for Int i in 0..length { self.append(layout$.mut_ref(), element); }
         self.entries.set(t.index, layout);
@@ -301,16 +331,28 @@ public struct Table: Movable {
 
     @life()
     public UInt8[]&? record(Self&! self, ir.Context& ctx, ir.Type t, source.Record decl, ir.Type[]& fields) {
+        _ traits! = constraints.Bounds();
+        if traits.collect(ctx, decl.bounds, true) is .some(code) { return code; }
+        Bool movable! = traits.movable != false;
+        Bool readable! = movable;
+        for field in fields {
+            if (!self.readable(field)) { readable = false; }
+            if (traits.copyable == true && self.copyable(field) != true) { return "copyable_field_requires_copyable"; }
+            if (!self.movable(field)) { movable = false; }
+        }
+        _ layout! = Layout(copyable = traits.copyable == true, movable = movable, readable = readable);
         guard decl.regions is .some(names) else {
             for Int i in 0..decl.count {
                 if (decl.binding(ctx, i) != null) { return "field_life_requires_region"; }
             }
-            self.product(t, fields);
+            for field in fields { self.append(layout$.mut_ref(), field); }
+            self.entries.set(t.index, layout);
             return null;
         }
         _ args = ctx.arguments(names);
         _ n = args.length / 2;
-        _ layout! = Layout(count = n, names = names);
+        layout.count = n;
+        layout.names = names;
         for Int i in 0..n {
             guard args[i * 2] is .attribute(label) else { return "undeclared_region_name"; }
             if (position(ctx, names, label) != i) { return "duplicate_region_name"; }
