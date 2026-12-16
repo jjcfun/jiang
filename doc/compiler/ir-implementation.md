@@ -30,7 +30,9 @@
 这两种类型的完整语义检查仍待补齐。非字面量默认表达式仍引用 AST。
 [泛型约束](../../src/compiler/dialect/jiang/sema/requirements.jiang)由 `jiang.sema` 查询和比较。
 [Driver](../../src/compiler/rebuild/driver.jiang) 选择转换目标，持有 IR 上下文和可达程序。
-当前 `rebuild.Frontend` 仍收集声明和构造函数体，其临时状态在运行期发射前释放。
+Driver 按目标请求签名、指定函数或完整模块。完整模块持续处理函数体与枚举判别式，直到不再产生新请求。
+声明索引、函数体、泛型登记表与求值缓存分别创建。[语义查询](../../src/compiler/rebuild/queries.jiang)借用这些数据。
+声明收集和函数体构造仍集中在查询实现中，尚未完全迁入方言。
 [LLVM 转换和校验](../../src/compiler/rebuild/stages.jiang)由方言转储和运行期发射共用。
 调用通过签名引用被调函数，函数体拥有各自的 SSA 值。操作按目标逐级转换，
 通过验证后由 LLVM 方言发射器生成 LLVM IR，再交给 Clang 链接。用户函数体不经过旧语义分析、
@@ -73,7 +75,7 @@
 `jiang.sema.comptime` 表示独立的强制求值请求，下降到匿名的 `core.func.initializer` 后执行。
 普通函数不必再生成一套编译期专用指令。
 
-当前[驱动](../../src/compiler/rebuild/frontend.jiang)处理常量依赖、按需加载被调函数、静态地址与诊断。
+当前[语义查询](../../src/compiler/rebuild/queries.jiang)处理常量依赖、按需加载被调函数、静态地址与诊断。
 [求值 Pass](../../src/compiler/rebuild/evaluate.jiang)内部按基本块执行操作。每次调用有独立的
 SSA 值表和续接位置，一次求值共享逻辑地址空间、字段池和步数额度。帧仅记录被调函数体的索引，
 查询可能扩容的缓存时重新取得借用。返回到静态常量池的内容必须可以重新物化。
