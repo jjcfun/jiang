@@ -100,10 +100,12 @@ test "$(grep -c '^define internal i64 ' "$work/generic.ll")" -eq 3
 test "$(grep -c '^define internal i1 ' "$work/generic.ll")" -eq 2
 if grep -Fq 'core.generic' "$work/generic.ll"; then exit 1; fi
 "$JIANGC" --function main --check test/rebuild/fail/direct_ir_generic_return.jiang
-if "$JIANGC" --function main --check test/rebuild/fail/direct_ir_generic_mut_ref.jiang >"$work/mut" 2>&1; then
-    exit 1
-fi
-grep -Fxq mutable_borrow_conflict "$work/mut"
+"$JIANGC" --function main --check test/rebuild/run/direct_ir_generic_array_slots.jiang
+for name in mut_ref slice_mut array_element array_nested; do
+    file="test/rebuild/fail/direct_ir_generic_$name.jiang"
+    if "$JIANGC" --function main --check "$file" >"$work/caller" 2>&1; then exit 1; fi
+    grep -Fxq "$(sed -n '1s|^// expected: ||p' "$file")" "$work/caller"
+done
 
 "$JIANGC" --dump-syntax -o "$work/meet.syntax" test/rebuild/run/direct_ir_life_meet.jiang
 grep -Fq 'jiang.syntax.life_meet' "$work/meet.syntax"

@@ -21,10 +21,17 @@
 泛型函数的形参由声明符号限定作用域。`--dump-resolution` 可见 `core.generic.declaration`，
 `--dump-sema` 保留 `core.generic.type`。未要求可复制的类型参数按移动处理。
 [调用绑定](../../src/compiler/dialect/jiang/sema/applications.jiang)支持显式类型实参、按值推导、
-引用及元组匹配。实参键保存在实例符号上，签名中的抽象借用位置按实参展开为零个或多个位置。
+引用、元组、定长数组及借用切片匹配。实参键保存在实例符号上，签名中的抽象借用位置按实参展开为零个或多个位置。
 [字段逃逸](../../test/rebuild/fail/direct_ir_generic_tuple.jiang)和
 [独占借用冲突](../../test/rebuild/fail/direct_ir_generic_mut_ref.jiang)在调用方检查。
 0.6.1 放行了后一项，重建入口按返回引用仍指向原位置处理。
+
+定长数组只推导一次元素类型。[原样转发数组](../../test/rebuild/run/direct_ir_generic_array_slots.jiang)
+时按下标分别展开借用。[返回单个元素](../../test/rebuild/fail/direct_ir_generic_array_element.jiang)
+时，签名没有指定下标，调用方须保留所有候选元素的对应来源。0.6.1 允许后一个用例带出局部引用，
+新入口仅凭签名即可报告 `borrowed_value_escape`。数组字面量长度不符时，目前报 `call_arg_type_mismatch`，
+0.6.1 报 `array_literal_length_mismatch`。
+[切片转发](../../test/rebuild/run/direct_ir_generic_slice_relay.jiang)允许可写实参临时重借用为只读切片。
 
 运行期发射从入口沿调用边请求实例。检查后的定义只保存方言 IR，嵌套调用替换实际类型并复用被调声明。
 [跨模块转发](../../test/rebuild/run/direct_ir_generic.jiang)中两个整数调用共享同一份实现，
