@@ -1961,6 +1961,8 @@ test "$(grep -c 'jiang[.]sema[.]equal(.*#jiang[.]sema[.]dispatch<1, 1>' "$work/s
 "$JIANGC" --dump-core -o "$work/scalar-equal.core" "$src"
 test "$(grep -c '^core.func.func(.*@same::@instance' "$work/scalar-equal.core")" -eq 3
 test "$(grep -c 'core.func.call(.*@Key::@equal' "$work/scalar-equal.core")" -eq 2
+# 两个标量实例都可以直接读取 SSA 参数，记录实参仍通过共享引用传给 equal。
+test "$(grep -Fc 'core.arith.cmpi(%0, %1)' "$work/scalar-equal.core")" -eq 2
 "$JIANGC" --emit-llvm -o "$work/scalar-equal.ll" "$src"
 test "$(grep -Ec '^define internal i1 @\.jiang\.f[0-9]+[(]i64 ' "$work/scalar-equal.ll")" -eq 1
 
