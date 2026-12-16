@@ -1821,12 +1821,21 @@ src=test/rebuild/run/specialization_inferred_record.jiang
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/inferred-record.ir")" -eq 2
 
 # 具体扩展覆盖泛型目标时只重选成员，方法自身的类型实参也只推导一次。
-for item in priority method labels defaults result cycle effects cleanup loop; do
+for item in priority method labels defaults result cycle effects cleanup loop deferred aggregate; do
     src="test/rebuild/run/specialization_extension_$item.jiang"
     "$JIANGC" --dump-resolution -o "$work/extension-$item.ir" "$src"
     test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/extension-$item.ir")" -eq 1
 done
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@score' "$work/extension-method.ir")" -eq 1
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@note' "$work/extension-deferred.ir")" -eq 2
+"$JIANGC" --dump-sema -o "$work/extension-bound.ir" test/rebuild/run/specialization_extension_deferred.jiang
+awk '
+    /^jiang[.]sema[.]func/ { template = /signature<@use,/ }
+    /jiang[.]sema[.]default_argument/ { if (!template) exit 1; count++ }
+    END { if (count != 4) exit 1 }
+' "$work/extension-bound.ir"
+"$JIANGC" --dump-core -o "$work/extension-bound.core" test/rebuild/run/specialization_extension_deferred.jiang
+if grep -q 'jiang[.]sema[.]default_argument' "$work/extension-bound.core"; then exit 1; fi
 grep -q 'jiang[.]sema[.]selected_call().*@count' "$work/extension-priority.ir"
 
 # 默认实参的查询由调用方模板持有，实际副作用仍在每个省略参数的位置发生。

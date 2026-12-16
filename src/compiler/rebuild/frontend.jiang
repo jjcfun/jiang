@@ -298,6 +298,7 @@ public struct Frontend: Movable {
     schema.Table schemas!;
     ownership.regions.Contracts contracts!;
     list.ArrayList<ir.Location> defaults!;
+    sema.calls.DefaultRegions default_regions! = sema.calls.DefaultRegions();
     list.ArrayList<ir.Body> anonymous! = list.ArrayList<ir.Body>();
     list.ArrayList<ir.Body> compiled!;
     list.ArrayList<(Int, ast.AstId, Bool)> place_uses!;
@@ -4701,11 +4702,16 @@ public struct Frontend: Movable {
         return ok && self.store.diagnostics.empty();
     }
 
+    /// 编译期区域和延迟默认实参可独立传递的结果，不携带借用或清理责任。
+    Bool independent_result(self, convert.Pipeline& p, ir.Type t) {
+        return sema.specialization.materializable(p.ctx$.ref(), t) && self.copyable(p, t) && !self.needs_drop(p, t);
+    }
+
     Bool can_defer(self, convert.Pipeline& p, FunctionScope& locals, ir.Type? expected) {
         guard !locals.evaluating && !locals.anonymous && self.definition_template() is .some(owner)
             && !self.templates.get(owner).rebuild else { return false; }
         guard expected is .some(t) else { return true; }
-        return sema.specialization.materializable(p.ctx$.ref(), t) && self.copyable(p, t) && !self.needs_drop(p, t);
+        return self.independent_result(p, t);
     }
 
     /// 模板只构造和检查区域。每个实例在读取点执行已绑定的区域，再将结果替换为公共常量。
@@ -5369,6 +5375,7 @@ public struct Frontend: Movable {
             if (!self.accept_storage(p, plan.arguments.replacements()[start..])) { return .rebuild; }
             if (!self.check_literals(issue)) { return .failed; }
         }
+        if (plan.operands.default_count() != self.checked.ref_at(index).template.default_count) { return .rebuild; }
         // 先完成依赖布局和编译期绑定。未发射的实例、独立求值区域也必须通过同一检查。
         _ count = self.checked.ref_at(index).template.access_count();
         for Int i in 0..count {
@@ -5449,8 +5456,8 @@ public struct Frontend: Movable {
             guard self.bound_extension(p, method, actual, loc, mapping) is .some(bound) else {
                 return if self.store.diagnostics.empty() { .rebuild } else { .failed };
             }
-            if (bound.owner != method.owner || bound.name != method.name) {
-                _ status = self.rebind_arguments(p, plan, checked, layout, method, bound, loc);
+            if layout is .defaults(_, _, _, _) || bound.owner != method.owner || bound.name != method.name {
+                _ status = self.rebind_arguments(p, plan, checked, layout, method, bound);
                 if (status != .ready) { return status; }
             }
             target = bound;
@@ -11319,7 +11326,7 @@ public struct Frontend: Movable {
 
     PlanResult rebind_arguments(
         Self&! self, convert.Pipeline&! p, specialization.Plan&! plan, Int checked, sema.calls.Layout layout,
-        Declaration method, Declaration target, ir.Location loc
+        Declaration method, Declaration target
     ) {
         if (!plan.bind_parameters(p.ctx$.ref(), self.checked.ref_at(checked).template$.ref(),
             method.parameters, target.parameters, target.signature)) { return .rebuild; }
@@ -11327,39 +11334,32 @@ public struct Frontend: Movable {
         // 构造默认表达式可能登记其他模板，不能跨调用持有 checked 的引用。
         for Int n in start..start + count {
             _ item = self.checked.ref_at(checked).template.call_layouts.omitted.get(n);
-            _ status = self.rebind_default(p, plan, target, item, loc);
+            guard item.producer is .some(producer) else {
+                if (method.owner != target.owner || method.name != target.name) { return .rebuild; }
+                continue;
+            }
+            _ status = self.rebind_default(p, plan, target, item.parameter, producer);
             if (status != .ready) { return status; }
         }
         return .ready;
     }
 
-    /// 新默认表达式在声明模块验证作用域、退出清理和借用。只将独立标量结果交给调用方。
     PlanResult rebind_default(
-        Self&! self, convert.Pipeline&! p, specialization.Plan&! plan, Declaration f,
-        sema.calls.Omitted item, ir.Location loc
+        Self&! self, convert.Pipeline&! p, specialization.Plan&! plan, Declaration f, Int parameter, Int producer
     ) {
-        _ t = p.ctx.input(p.ctx.signature(f.call), item.parameter);
-        if (!p.numeric(t)) { return .rebuild; }
-        ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.initializer, loc);
-        ir.Type[0] empty = [];
-        _ region = body.region(body.root(), 0);
-        ir.Block block! = body.add_block(region, empty[..]);
-        FunctionScope scope! = FunctionScope(null);
-        guard self.default_expression(p, body$.mut_ref(), block$.mut_ref(), f, item.parameter, f.name,
-            scope$.mut_ref()) is .some(value) else { return .failed; }
-        if (plan.operands.direct(p.ctx$.ref(), p.numbers, item, body$.ref(), value)) {
-            plan.operands.replace_default(item, body);
-            return .ready;
+        _ sig = p.ctx.signature(f.call);
+        if (!self.independent_result(p, p.ctx.input(sig, parameter))) { return .rebuild; }
+        _ key = sema.calls.default_key(p.ctx$.mut_ref(), sig.dialect, f.signature, parameter);
+        if (self.default_regions.lookup(key) == null) {
+            _ owner = self.current;
+            self.current = f.owner;
+            _ id = self.unit().child_at(f.params, parameter);
+            _ ok = self.check_default(p, f, parameter, id, retain = key);
+            self.current = owner;
+            if (!ok) { return .failed; }
         }
-        for Int i in 1..body.operation_count() {
-            _ name = body.name(body.operation(i));
-            if (p.ctx.prototype(name) == p.source.ret || p.ctx.signature(name).regions != 0) { return .rebuild; }
-        }
-        ir.Value[1] args = [value];
-        _ ret = p.ret(t);
-        _ exit = body.append(p.ctx$.ref(), block, ret, args[..], loc);
-        if (!self.validate(p, body$.mut_ref(), .check, scope.scopes.slice())) { return .failed; }
-        plan.operands.replace_default(item, body, exit);
+        guard self.default_regions.lookup(key) is .some(index) else { return .rebuild; }
+        plan.operands.bind_default(producer, index);
         return .ready;
     }
 
@@ -11399,8 +11399,16 @@ public struct Frontend: Movable {
     /// 即使所有调用都显式传参，也要验证声明中的默认表达式。独立区域只检查，不执行副作用。
     Bool check_default(
         Self&! self, convert.Pipeline&! p, Declaration f, Int n, ast.AstId id,
-        list.ArrayList<generics.DefaultCheck>&!? definitions = null
+        list.ArrayList<generics.DefaultCheck>&!? definitions = null, ir.Attribute? retain = null
     ) {
+        ir.Attribute? key! = retain;
+        if key == null && f.extension is .some(group) && !self.checking_template()
+            && self.extensions.groups.get(group).subject is .some(t) && !p.dependent(t)
+            && self.independent_result(p, p.ctx.input(p.ctx.signature(f.call), n)) {
+            _ d = p.ctx.signature(f.call).dialect;
+            key = sema.calls.default_key(p.ctx$.mut_ref(), d, f.signature, n);
+            if (self.default_regions.lookup(key$.some()) != null) { return true; }
+        }
         _ loc = self.location(id);
         ir.Body body! = ir.Body.create(p.ctx$.mut_ref(), p.initializer, loc);
         ir.Type[0] empty = [];
@@ -11412,7 +11420,7 @@ public struct Frontend: Movable {
         guard result is .some(value) else { return false; }
         ir.Value[1] args = [value];
         _ ret = p.ret(body.type_of(value));
-        body.append(p.ctx$.ref(), block, ret, args[..], loc);
+        _ exit = body.append(p.ctx$.ref(), block, ret, args[..], loc);
         if definitions$.move() is .some(entries) && f.scope is .some(scope) && scope.binding == null
             && self.definition_template() == scope.index {
             ownership.initialization.Paths moves! = ownership.initialization.Paths();
@@ -11423,7 +11431,9 @@ public struct Frontend: Movable {
             self.record_definition(p, scope.index, f, body, locals, moves$.ref(), start);
             return true;
         }
-        return self.validate(p, body$.mut_ref(), .check, locals.scopes.slice());
+        if (!self.validate(p, body$.mut_ref(), .check, locals.scopes.slice())) { return false; }
+        if key is .some(k) { self.default_regions.record(p.ctx$.ref(), k, body, exit); }
+        return true;
     }
 
     /// 传参和返回时重新读取独占引用或切片的内部来源。调用可能写回字段时，已存在的独占实参
@@ -12147,11 +12157,21 @@ public struct Frontend: Movable {
             if slots.supplied(n) is .some(value) { args.add(value); continue; }
             // 内建操作可用缺省操作数表示尾部默认值，无需在成功路径构造空字符串。
             if (omit_defaults && n >= f.parameters.required && n + 1 == f.params.length) { break; }
-            _ first = body.operation_count();
-            guard self.default_argument(p, body, block, f, n, id, locals) is .some(value) else { return false; }
-            if (f.extension != null && self.checking_template()) {
-                slots.omit(p.ctx$.ref(), p.numbers, locals.call_layouts$.mut_ref(), n, first, body, value);
+            if f.extension is .some(group) && self.checking_template() {
+                _ sig = p.ctx.signature(f.call);
+                _ t = p.ctx.input(sig, n);
+                if self.defaults.empty() && !locals.anonymous && self.definition_template() != null
+                    && self.independent_result(p, t)
+                    && self.extensions.groups.get(group).subject is .some(subject) && p.dependent(subject) {
+                    _ op = sema.calls.deferred_default(p.ctx$.mut_ref(), sig.dialect, body, block$.get(),
+                        self.location(id), f.signature, n, t);
+                    slots.omit(locals.call_layouts$.mut_ref(), n, op.index);
+                    args.add(body.result(op));
+                    continue;
+                }
+                slots.omit(locals.call_layouts$.mut_ref(), n, null);
             }
+            guard self.default_argument(p, body, block, f, n, id, locals) is .some(value) else { return false; }
             args.add(value);
         }
         return true;
@@ -13163,7 +13183,8 @@ public struct Frontend: Movable {
     ) {
         _ loc = body.location(body.root());
         list.ArrayList<ir.Operation> removed! = list.ArrayList<ir.Operation>();
-        if operands is .some(plan) && !plan.expand_defaults(p.ctx$.ref(), body, removed$.mut_ref()) {
+        if operands is .some(plan) && !plan.expand_defaults(p.ctx$.ref(), body, self.default_regions$.ref(),
+            removed$.mut_ref()) {
             return self.reject_at(loc, "invalid_function", "cannot specialize default arguments");
         }
         _ function = body.name(body.root()) == p.source.func;

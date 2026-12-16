@@ -5,7 +5,6 @@
 import ir;
 import parametric;
 import func;
-import arith;
 alias generic = import "./generics.jiang";
 alias inference = import "./inference.jiang";
 alias params = import "./parameters.jiang";
@@ -69,7 +68,6 @@ public enum Layout: Copyable {
 
 public struct Omitted: Copyable {
     public Int parameter;
-    public Int first;
     public Int? producer;
 }
 
@@ -94,8 +92,7 @@ public struct Layouts: Movable {
         Int cursor! = start;
         for Int i in first..end {
             if (cursor < start + count && self.omitted.get(cursor).parameter == i) {
-                _ item = self.omitted.get(cursor);
-                if (!after.optional(ctx, i) || item.producer == null) { return false; }
+                if (!after.optional(ctx, i)) { return false; }
                 cursor += 1;
                 continue;
             }
@@ -106,11 +103,69 @@ public struct Layouts: Movable {
     }
 }
 
+/// 签名带有具体符号，参数位置区分同一声明中的不同默认表达式。
+public ir.Attribute default_key(ir.Context&! ctx, ir.Dialect d, ir.Attribute signature, Int parameter) {
+    ir.Parameter[2] args = [.attribute(signature), .integer(parameter)];
+    return ctx.attribute(d, "default", args[..]);
+}
+
+Int check_default(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    _ sig = ctx.signature(op);
+    if (attrs.length != 1 || ctx.dialect_of(attrs[0]).index != sig.dialect.index
+        || !string.equal(ctx.attribute_name(attrs[0]), "default")) { return 1; }
+    _ args = ctx.arguments(attrs[0]);
+    guard args.length == 2 && args[0] is .attribute(target) && func.symbol(ctx, target) != null
+        && args[1] is .integer(n) && n >= 0 && n < ctx.arguments(target).length
+        && func.component(ctx, target, n + 1) == ctx.output(sig, 0) else { return 2; }
+    return 0;
+}
+
+/// 默认实参可带副作用，只有选中具体声明后才能展开。
+public ir.Operation deferred_default(
+    ir.Context&! ctx, ir.Dialect d, ir.Body&! body, ir.Block block, ir.Location loc,
+    ir.Attribute signature, Int parameter, ir.Type t
+) {
+    ir.Type[0] inputs = [];
+    ir.Type[1] outputs = [t];
+    ir.OperationName op;
+    if ctx.lookup_operation(d, "default_argument") is .some(known) {
+        op = ctx.specialize(known, inputs[..], outputs[..]);
+    } else {
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> check = check_default;
+        op = ctx.define(d, "default_argument", .effectful, inputs[..], outputs[..], verifier = check)$.some();
+    }
+    ir.Attribute[1] attrs = [default_key(ctx, d, signature, parameter)];
+    ir.Value[0] empty = [];
+    return body.append(ctx, block, op, empty[..], loc, attrs[..]);
+}
+
 struct DefaultRegion: Movable {
-    Int first;
-    Int producer;
     ir.Body expression;
-    ir.Operation? exit = null;
+    ir.Operation exit;
+}
+
+/// 同一编译会话按具体声明共享已检查的表达式。每次展开独立复制操作，绝不共享执行结果。
+public struct DefaultRegions: Movable {
+    map.WyHashMap<Int, Int> indices! = map.WyHashMap<Int, Int>();
+    list.ArrayList<DefaultRegion> regions! = list.ArrayList<DefaultRegion>();
+
+    public Int? lookup(self, ir.Attribute key) {
+        if self.indices.get(key.index) is .some(index) { return index$.get(); }
+        return null;
+    }
+
+    public Void record(
+        Self&! self, ir.Context& ctx, ir.Attribute key, ir.Body expression, ir.Operation exit
+    ) {
+        for Int i in 1..expression.operation_count() {
+            _ op = expression.operation(i);
+            _ name = expression.name(op);
+            if (ctx.signature(name).regions != 0 || op != exit
+                && ctx.prototype(name) == ctx.prototype(expression.name(exit))) { return; }
+        }
+        self.indices.set(key.index, self.regions.len());
+        self.regions.add(DefaultRegion(expression = expression, exit = exit));
+    }
 }
 
 struct Operand: Copyable {
@@ -122,41 +177,31 @@ struct Operand: Copyable {
 /// 操作数按调用点绑定。同一签名可分别使用位置实参、具名实参和默认值。
 public struct OperandPlan: Movable {
     list.ArrayList<Operand> moves! = list.ArrayList<Operand>();
-
-    list.ArrayList<DefaultRegion> regions! = list.ArrayList<DefaultRegion>();
+    list.ArrayList<(Int, Int)> regions! = list.ArrayList<(Int, Int)>();
 
     public Bool empty(self) { return self.moves.empty() && self.regions.empty(); }
 
-    /// 单个无输入操作可原位替换，保留结果身份。其余表达式按独立区域验证后接入。
-    public Bool direct(self, ir.Context& ctx, ir.Dialect numbers, Omitted item, ir.Body& body, ir.Value result) {
-        guard item.first == item.producer && body.block_count() == 1 && body.last(body.block(0)) is .some(last)
-            && body.definition(result) is .result(op, _) && op == last else { return false; }
-        for Int i in 1..body.operation_count() {
-            _ step = body.operation(i);
-            _ sig = ctx.signature(body.name(step));
-            if (sig.regions != 0 || sig.successors != 0 || sig.inputs != body.input_count(step)
-                || sig.outputs != 1 || arith.scalar_width(ctx, numbers, ctx.output(sig, 0)) == null) { return false; }
-        }
-        return true;
+    public Int default_count(self) { return self.regions.len(); }
+
+    public Void bind_default(Self&! self, Int producer, Int region) {
+        self.regions.add((producer, region));
     }
 
-    public Void replace_default(Self&! self, Omitted item, ir.Body expression, ir.Operation? exit = null) {
-        self.regions.add(DefaultRegion(first = item.first, producer = item.producer$.some(),
-            expression = expression, exit = exit));
-    }
-
-    /// 先接入调用方一起检查，再与其他延迟展开共用一次批量删除。清理前保留原作用域编号。
+    /// 插入点在借用检查后与其他延迟操作一起删除，避免提前改变作用域编号。
     public Bool expand_defaults(
-        self, ir.Context& ctx, ir.Body&! body, list.ArrayList<ir.Operation>&! removed
+        self, ir.Context& ctx, ir.Body&! body, DefaultRegions& defaults, list.ArrayList<ir.Operation>&! removed
     ) {
-        for Int i in 0..self.regions.len() {
-            _ item = self.regions.ref_at(i);
-            guard item.exit is .some(exit) else { continue; }
-            _ start = body.operation(item.first);
-            _ old = body.result(body.operation(item.producer));
-            guard body.inline_before(ctx, start, item.expression$.ref(), exit) is .some(value)
+        for binding in self.regions.slice() {
+            _ op = body.operation(binding[0]);
+            _ attrs = body.attrs(op);
+            if (attrs.length != 1 || defaults.lookup(attrs[0]) != binding[1]) { return false; }
+            _ item = defaults.regions.ref_at(binding[1]);
+            _ exit = item.exit;
+            if (body.replace_leaf(ctx, op, item.expression$.ref(), exit)) { continue; }
+            _ old = body.result(op);
+            guard body.inline_before(ctx, op, item.expression$.ref(), exit) is .some(value)
                 && body.replace_uses(old, value) else { return false; }
-            for Int n in item.first..item.producer + 1 { removed.add(body.operation(n)); }
+            removed.add(op);
         }
         return true;
     }
@@ -181,13 +226,7 @@ public struct OperandPlan: Movable {
     }
 
     /// 在实例副本上先读取全部来源再更新使用链，避免交换和循环置换覆盖后续输入。
-    public Bool apply(self, ir.Context& ctx, ir.Body&! body, Int[]& sites) {
-        for Int i in 0..self.regions.len() {
-            _ item = self.regions.ref_at(i);
-            if (item.exit != null) { continue; }
-            _ op = body.operation(item.producer);
-            if (!body.replace_leaf(ctx, op, item.expression$.ref())) { return false; }
-        }
+    public Bool apply(self, ir.Body&! body, Int[]& sites) {
         if (self.moves.empty()) { return true; }
         list.ArrayList<ir.Value> values! = list.ArrayList<ir.Value>(self.moves.len());
         for item in self.moves.slice() {
@@ -220,30 +259,9 @@ public struct Bindings: Movable {
 
     Int? default_start! = null;
 
-    /// 仅可整体删除封闭的标量区间。地址、作用域和分支仍由完整的调用方检查。
-    Int? scalar_span(self, ir.Context& ctx, ir.Dialect numbers, ir.Body& body, Int first, ir.Value value) {
-        guard body.definition(value) is .result(last, _) && last.index + 1 == body.operation_count()
-            && last.index >= first else { return null; }
-        for Int i in first..body.operation_count() {
-            _ op = body.operation(i);
-            _ sig = ctx.signature(body.name(op));
-            if (sig.outputs != 1 || sig.regions != 0 || sig.successors != 0
-                || arith.scalar_width(ctx, numbers, ctx.output(sig, 0)) == null) { return null; }
-            for Int n in 0..body.input_count(op) {
-                guard body.definition(body.input(op, n)) is .result(from, _)
-                    && from.index >= first && from.index < i else { return null; }
-            }
-        }
-        return last.index;
-    }
-
-    public Void omit(
-        Self&! self, ir.Context& ctx, ir.Dialect numbers, Layouts&! layouts,
-        Int parameter, Int first, ir.Body& body, ir.Value value
-    ) {
+    public Void omit(Self&! self, Layouts&! layouts, Int parameter, Int? producer) {
         if (self.default_start == null) { self.default_start = layouts.omitted.len(); }
-        _ producer = self.scalar_span(ctx, numbers, body, first, value);
-        layouts.omitted.add(Omitted(parameter = parameter, first = first, producer = producer));
+        layouts.omitted.add(Omitted(parameter = parameter, producer = producer));
     }
 
     public Layout layout(self, Int count) {
