@@ -15,8 +15,10 @@
 符号表、诊断、公共方言和 LLVM 发射。[解析器](../../src/compiler/rebuild/parse.jiang)直接生成
 `jiang.syntax` 函数，语法操作用 SSA 边记录表达式依赖，名字与类型在此处仍是拼写。
 [函数转换](../../src/compiler/dialect/jiang/sema/functions.jiang)先登记签名，按请求解析局部绑定和函数调用。
-语义验证、初始化和借用检查先于公共操作转换。当前只支持单文件、无参 `Int` 函数、不可变 `Int` 绑定、
-整数常量、加减乘、括号、调用、显式返回和尾表达式。尚未接入的语法直接报错。
+语义验证、初始化和借用检查先于公共操作转换。当前支持单文件、不可变 `Int` 形参与局部绑定、
+整数常量、加减乘、括号、位置实参、显式返回和尾表达式。函数返回 `Int`，`main` 不接收参数。
+形参沿用 `jiang.syntax.inputs`，语义转换将它们绑定到入口块参数。局部变量初始化后才遮蔽同名形参。
+尚未接入的语法直接报错。
 
 ```sh
 BOOTSTRAP_RELEASE_VERSION=0.6.1 bash script/build_rebuild.sh

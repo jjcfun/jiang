@@ -24,7 +24,8 @@ tar --exclude=src/compiler/syntax --exclude=src/compiler/rebuild/queries.jiang \
 )
 
 TEST_ROOT=test/rebuild TEST_FILTER='/(direct_ir_[^/]*|return_int)\.jiang$' bash script/test.sh
-TEST_ROOT=test/lang TEST_FILTER='/runtime/run/main_return_code\.jiang$' bash script/test.sh
+cases='runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
+TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 sample=test/rebuild/run/direct_ir_forward.jiang
 for stage in syntax sema core llvm; do
@@ -45,4 +46,17 @@ fi
 test ! -e "$work/fail.ll"
 grep -Fq 'direct_ir_unresolved.jiang:4:16' "$work/err"
 grep -Fq 'unknown_name' "$work/err"
+args=test/rebuild/run/direct_ir_arguments.jiang
+"$JIANGC" --dump-signatures -o "$work/signatures" "$args"
+grep -Fxq 'Int combine(Int x, Int y, Int z, Int w, Int v)' "$work/signatures"
+"$JIANGC" --function main --dump-syntax -o "$work/calls" "$args"
+grep -Fq 'jiang.syntax.invoke(%0, %1)' "$work/calls"
+"$JIANGC" --function main --dump-core -o "$work/call-core" "$args"
+grep -Fq 'core.func.call(' "$work/call-core"
+if grep -Fq 'jiang.' "$work/call-core"; then exit 1; fi
+if "$JIANGC" --function main --check test/rebuild/fail/direct_ir_parameter_duplicate.jiang 2>"$work/dup"; then
+  exit 1
+fi
+grep -Fq 'direct_ir_parameter_duplicate.jiang:3:24' "$work/dup"
+grep -Fq 'duplicate_def' "$work/dup"
 echo 'PASS direct syntax IR, isolated dependencies, selected function and lowering stages'
