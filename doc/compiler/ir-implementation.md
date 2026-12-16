@@ -901,6 +901,8 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 [记录、元组和定长数组](../../test/rebuild/run/const_product_nested.jiang)保留完整类型，按声明顺序保存字段值。
 [实例复用](../../test/rebuild/run/const_product_identity.jiang)与常量等式使用同一表示，忽略常量名、
 初始化顺序和常量池位置。模板中的读取保留形参符号，绑定后再构造具体值。
+[静态字节串](../../test/rebuild/run/specialization_static_bytes.jiang)按内容参与实例键。特化时在读取点展开只读全局取址和切片借用，
+嵌套记录和可选值沿用同一规则，随后验证借用来源。
 
 [条件方法](../../test/rebuild/run/equality_scope.jiang)可在 `@where` 中同时约束接收者和方法的类型形参。
 调用时分别检查两组实参，方法体内的额外约束不改变接收者声明。

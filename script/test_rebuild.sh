@@ -2013,6 +2013,17 @@ for item in Pin Token; do
   grep -q "core[.]mem[.]ptr<.*@${item},.*core[.]mem[.]pointer_null()" "$work/address-region.ir"
 done
 
+# 同内容的后缀和字面量共享实例。嵌套常量的每个静态切片仍经过借用检查。
+src=test/rebuild/run/specialization_static_bytes.jiang
+"$JIANGC" --dump-resolution -o "$work/static-bytes.calls" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/static-bytes.calls")" -eq 1
+"$JIANGC" --dump-sema -o "$work/static-bytes.sema" "$src"
+test "$(grep -c '^jiang[.]sema[.]func().*@value::@instance' "$work/static-bytes.sema")" -eq 3
+awk '/^jiang[.]sema[.]func/ { active = /@value::@instance/ }
+     /^}/ { active = 0 }
+     active && /jiang[.]ownership[.]borrow_slice[(]/ { count++ }
+     END { exit count != 5 }' "$work/static-bytes.sema"
+
 # 重绑标签与载荷后，函数体内的调用只在定义时推导一次。
 for item in layout drop tag; do
     src="test/rebuild/run/specialization_enum_$item.jiang"
