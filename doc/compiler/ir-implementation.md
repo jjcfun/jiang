@@ -687,7 +687,11 @@ IR 框架提供会话内的方言登记与函数体构造。
 
 ### 泛型与按需下降
 
-0.7 以[已检查的中层 IR](ir-framework.md#已检查的中层-ir) 表达泛型函数体。
+0.7 以[已检查的参数化 IR](ir-framework.md#已检查的中层-ir) 表达泛型函数体。
+[`generics.Checked`](../../src/compiler/rebuild/generics.jiang) 保存模板及借用、字段和名义布局等检查结果。
+其中 `template` 字段的类型是 [`sema.specialization.Template`](../../src/compiler/dialect/jiang/sema/specialization.jiang)。
+通过 `checked.template.source` 取得特化前的 `ir.Body`。每个实例在副本上进行替换。
+目前闭包环境仍保存部分 AST 标识，某些特化失败时前端仍会重建函数体。
 [前端查询](../../src/compiler/dialect/jiang/sema/members.jiang)属于 `jiang.sema`。
 [`core.param`](../../src/compiler/dialect/core/param/param.jiang)按声明符号区分类型形参，
 记录模板对类型和属性的依赖，区分仅用于布局查询的形参与实际参与计算的形参。
@@ -737,6 +741,7 @@ Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.se
 一旦发生移动或写入，后续清理只取决于最近的操作。移出前清零标志，写回后恢复。
 [记录参数](../../test/rebuild/run/specialization_fields.jiang)按实例键绑定签名和内层字段用到的记录符号。
 [局部记录](../../test/rebuild/run/specialization_local_record.jiang)与签名共享依赖顺序，先绑定内层实参，再处理外层布局。
+[数组与普通裸指针字段](../../test/rebuild/run/specialization_field_layout.jiang)沿元素追踪名义类型，数组长度与哨兵由存储绑定验证。
 仅在函数体内引用的实例保留首次使用位置，缺少布局时通过声明宿主检查[实例约束](../../test/rebuild/fail/specialization_local_record.jiang)。
 普通函数和编译期区域从模板的调用点收集[返回记录](../../test/rebuild/run/specialization_record_result.jiang)。
 直接转交的临时值由所有权方言验证唯一使用者和交付路径。写入存储时还需跟踪字段，返回引用仍须验证[来源契约](../../test/rebuild/fail/specialization_record_result.jiang)。

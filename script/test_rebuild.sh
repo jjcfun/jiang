@@ -2013,6 +2013,11 @@ for item in Pin Token; do
   grep -q "core[.]mem[.]ptr<.*@${item},.*core[.]mem[.]pointer_null()" "$work/address-region.ir"
 done
 
+# 定长数组和裸指针字段各有两个实例，两个定义各推导一次。
+src=test/rebuild/run/specialization_field_layout.jiang
+"$JIANGC" --dump-resolution -o "$work/field-layout.calls" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/field-layout.calls")" -eq 2
+
 # 同内容的后缀和字面量共享实例。嵌套常量的每个静态切片仍经过借用检查。
 src=test/rebuild/run/specialization_static_bytes.jiang
 "$JIANGC" --dump-resolution -o "$work/static-bytes.calls" "$src"
