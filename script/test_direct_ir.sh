@@ -75,7 +75,29 @@ cases="$cases|lifetime/fail/(empty_function_life_position|imported_implicit_life
 cases="$cases|lifetime/fail/(lifetime_product_source_shape_mismatch|unknown_lifetime_name)"
 cases="$cases|lifetime/check/projected_return_life_target"
 cases="$cases|type/fail/(unsafe_call_requires_context|extern_block_requires_unsafe_context)"
+cases="$cases|lifetime/check/(canonical_function_life_contract|explicit_multiple_sources_(body|through_local))"
+cases="$cases|lifetime/check/(lifetime_region_expressions|multiple_lifetime_annotations)"
+cases="$cases|lifetime/check/(imported_tuple_field_region_binding|tuple_field_region_bindings)"
+cases="$cases|lifetime/check/(reference_shape_scalar_broadcast|tuple_named_lifetime_contract)"
+cases="$cases|lifetime/fail/(duplicate_callable_life_target|duplicate_parameter_lifetime_target)"
+cases="$cases|lifetime/fail/overlapping_callable_life_target"
+cases="$cases|lifetime/fail/lifetime_meet_(empty_shape|local_escape|source_shape_mismatch)"
+cases="$cases|lifetime/fail/(duplicate|empty|incomplete|mixed)_tuple_field_life_(target|binding)"
+cases="$cases|lifetime/fail/(field_life_product_shape_mismatch|reference_shape_missing_ref_slot)"
+cases="$cases|lifetime/fail/(canonical_(fn|tuple)_positional_lifetime_path|invalid_tuple_lifetime_path)"
+cases="$cases|lifetime/fail/(tuple_field_region_(dead_component|unnamed_position)|tuple_unnamed_lifetime_position)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
+
+"$JIANGC" --dump-syntax -o "$work/meet.syntax" test/rebuild/run/direct_ir_life_meet.jiang
+grep -Fq 'jiang.syntax.life_meet' "$work/meet.syntax"
+grep -Fq 'jiang.syntax.life_product' "$work/meet.syntax"
+"$JIANGC" --dump-sema -o "$work/meet.sema" test/rebuild/check/direct_ir_life_meet.jiang
+test "$(grep -Fo 'jiang.sema.flow<' "$work/meet.sema" | wc -l)" -eq 2
+if "$JIANGC" --function main --check test/rebuild/fail/direct_ir_life_meet.jiang >"$work/meet" 2>&1; then
+    exit 1
+fi
+grep -Fxq borrowed_value_escape "$work/meet"
+"$JIANGC" --function copy_pair --check test/lang/lifetime/check/reference_public_region_projection.jiang
 
 for source in bound_field_extern_x.jiang bound_field_extern_y.jiang bound_field_package; do
     if "$JIANGC" --function exercise --check "test/rebuild/fail/$source" >"$work/extern" 2>&1; then exit 1; fi

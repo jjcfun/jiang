@@ -6,6 +6,7 @@
 import ir;
 import source;
 import loan_types;
+import aggregate;
 alias map = import "../../../support/map.jiang";
 alias list = import "../../../support/list.jiang";
 alias string = import "../../../support/string.jiang";
@@ -63,6 +64,11 @@ Int? position(ir.Context& ctx, ir.Attribute decl, ir.Attribute name) {
     return null;
 }
 
+public struct Projection: Copyable {
+    public Int start;
+    public Int count;
+}
+
 public struct Table: Movable {
     map.WyHashMap<Int, Layout> entries! = map.WyHashMap<Int, Layout>();
 
@@ -71,16 +77,42 @@ public struct Table: Movable {
         return layout.edges.slice();
     }
 
-    public Int? region(self, ir.Context& ctx, ir.Type t, ir.Attribute name) {
-        ir.Type base! = t;
-        Int offset! = 0;
-        if loan_types.referent(ctx, t) is .some(inner) {
-            base = inner;
-            offset = 1;
+    /// 元组标签属于类型的使用位置，不参与类型驻留。一元组只保留名称，不增加布局层级。
+    public Projection? project(
+        self, ir.Context& ctx, ir.Type root, source.TypeExpr annotation, ir.Parameter[]& path
+    ) {
+        ir.Type t! = root;
+        _ expr! = annotation;
+        Int start! = 0;
+        for Int step in 0..path.length {
+            guard path[step] is .attribute(name) else { return null; }
+            if expr.count > 0 && loan_types.referent(ctx, t) is .some(base) {
+                start += 1;
+                t = base;
+            }
+            if expr.base is .tuple(fields) {
+                if (fields.count > 1 && aggregate.tuple_size(ctx, t) != fields.count) { return null; }
+                Bool found! = false;
+                for Int i in 0..fields.count {
+                    _ item = fields.field(ctx, i);
+                    ir.Type child! = t;
+                    if (fields.count > 1) { child = aggregate.element(ctx, t, i)$.some(); }
+                    if (item.name == name) {
+                        expr = item.type_expr(ctx)$.some();
+                        t = child;
+                        found = true;
+                        break;
+                    }
+                    start += self.count(child);
+                }
+                if (!found) { return null; }
+                continue;
+            }
+            guard step + 1 == path.length && self.entries.get(t.index) is .some(layout)
+                && layout.names is .some(names) && position(ctx, names, name) is .some(index) else { return null; }
+            return Projection(start = start + index, count = 1);
         }
-        guard self.entries.get(base.index) is .some(layout) && layout.names is .some(names)
-            && position(ctx, names, name) is .some(index) else { return null; }
-        return offset + index;
+        return Projection(start = start, count = self.count(t));
     }
 
     public Int count(self, ir.Type t) {
@@ -133,15 +165,48 @@ public struct Table: Movable {
         self.entries.set(t.index, layout);
     }
 
+    /// 引用的外层位置与所指对象分开绑定。标量来源覆盖整个子形状，显式列表必须完整。
     @life()
-    UInt8[]&? bind(
-        self, ir.Context& ctx, ir.Attribute names, ir.Attribute binding, ir.Type t, Layout&! layout
+    UInt8[]&? bind_reference(
+        self, ir.Context& ctx, ir.Attribute names, ir.Parameter[]& args, list.ArrayList<Int>&! mapping
     ) {
-        _ args = ctx.arguments(binding);
-        _ n = self.count(t);
-        if (n == 0) { return "empty_field_life_binding"; }
-        _ mapping! = list.ArrayList<Int>();
-        for Int i in 0..n { mapping.add(-1); }
+        if (args.length != 2 && args.length != 4) { return "field_life_shape_mismatch"; }
+        guard args[0] is .attribute(outer) && ctx.arguments(outer).length == 0
+            && args[1] is .integer(0) else { return "field_life_shape_mismatch"; }
+        if (string.equal(ctx.attribute_name(outer), "self")) { return "field_life_self_not_allowed"; }
+        guard position(ctx, names, outer) is .some(slot) else { return "undeclared_field_life_source"; }
+        mapping.set(0, slot);
+        if (args.length == 2) {
+            for Int i in 1..mapping.len() { mapping.set(i, slot); }
+            return null;
+        }
+        guard mapping.len() > 1 && args[2] is .attribute(inner) && args[3] is .integer(0)
+            && source.lifetime_kind(ctx, ctx.dialect_of(names), inner) is .some(kind) else {
+            return "field_life_shape_mismatch";
+        }
+        if (kind == .meet) { return "unsupported_field_life_meet"; }
+        _ parts = ctx.arguments(inner);
+        if (kind == .product && parts.length != mapping.len() - 1) { return "field_life_shape_mismatch"; }
+        for Int i in 1..mapping.len() {
+            ir.Attribute name! = inner;
+            if (kind == .product) {
+                guard parts[i - 1] is .attribute(item) else { return "field_life_shape_mismatch"; }
+                name = item;
+            }
+            if (ctx.arguments(name).length != 0) { return "field_life_shape_mismatch"; }
+            if (string.equal(ctx.attribute_name(name), "self")) { return "field_life_self_not_allowed"; }
+            guard position(ctx, names, name) is .some(index) else { return "undeclared_field_life_source"; }
+            mapping.set(i, index);
+        }
+        return null;
+    }
+
+    @life()
+    UInt8[]&? bind_fields(
+        self, ir.Context& ctx, ir.Attribute names, ir.Parameter[]& args, ir.Type t,
+        source.TypeExpr annotation, list.ArrayList<Int>&! mapping
+    ) {
+        _ n = mapping.len();
         Bool named! = false;
         for Int i in 0..(args.length / 2) {
             guard args[2 * i] is .attribute(label) else { return "field_life_shape_mismatch"; }
@@ -150,9 +215,12 @@ public struct Table: Movable {
             if args[2 * i + 1] is .attribute(value) {
                 if (i > 0 && !named) { return "mixed_field_life_binding"; }
                 named = true;
-                guard self.entries.get(t.index)$.some().names is .some(child)
-                    && position(ctx, child, label) is .some(target) else { return "unknown_field_life_target"; }
-                index = target;
+                guard self.project(ctx, t, annotation, args[2 * i..2 * i + 1]) is .some(target) else {
+                    return "unknown_field_life_target";
+                }
+                if (target.count == 0) { return "empty_field_life_target"; }
+                if (target.count != 1) { return "field_life_shape_mismatch"; }
+                index = target.start;
                 origin = value;
             } else if (named) { return "mixed_field_life_binding"; }
             if (string.equal(ctx.attribute_name(origin), "self")) { return "field_life_self_not_allowed"; }
@@ -161,15 +229,36 @@ public struct Table: Movable {
             guard position(ctx, names, origin) is .some(slot) else { return "undeclared_field_life_source"; }
             mapping.set(index, slot);
         }
-        _ reference = loan_types.referent(ctx, t) != null;
-        if (reference && args.length != 2) { return "field_life_shape_mismatch"; }
-        _ first = mapping.get(0);
+        if named && annotation.base is .tuple(fields) && aggregate.tuple_size(ctx, t) == fields.count {
+            for Int i in 0..fields.count {
+                if (fields.field(ctx, i).name == null && self.count(aggregate.element(ctx, t, i)$.some()) > 0) {
+                    return "unnamed_tuple_lifetime_position";
+                }
+            }
+        }
         for Int i in 0..n {
-            if (reference) { mapping.set(i, first); }
             if (mapping.get(i) < 0) {
                 if (named) { return "incomplete_field_life_binding"; }
                 return "field_life_shape_mismatch";
             }
+        }
+        return null;
+    }
+
+    @life()
+    UInt8[]&? bind(
+        self, ir.Context& ctx, ir.Attribute names, ir.Attribute binding, ir.Type t,
+        source.TypeExpr annotation, Layout&! layout
+    ) {
+        _ args = ctx.arguments(binding);
+        _ n = self.count(t);
+        if (n == 0) { return "empty_field_life_binding"; }
+        _ mapping! = list.ArrayList<Int>();
+        for Int i in 0..n { mapping.add(-1); }
+        if (loan_types.referent(ctx, t) != null) {
+            if self.bind_reference(ctx, names, args, mapping$.mut_ref()) is .some(code) { return code; }
+        } else if self.bind_fields(ctx, names, args, t, annotation, mapping$.mut_ref()) is .some(code) {
+            return code;
         }
         layout.inherit(self.entries.get(t.index)$.some());
         for Int i in 0..self.width(t) { layout.slots.add(mapping.get(self.slot(t, i))); }
@@ -198,7 +287,10 @@ public struct Table: Movable {
         for Int i in 0..decl.count {
             if (position(ctx, names, decl.field(ctx, i).name) != null) { return "region_name_conflict"; }
             if decl.binding(ctx, i) is .some(binding) {
-                if self.bind(ctx, names, binding, fields[i], layout$.mut_ref()) is .some(code) { return code; }
+                _ annotation = decl.field_type(ctx, i)$.some();
+                if self.bind(ctx, names, binding, fields[i], annotation, layout$.mut_ref()) is .some(code) {
+                    return code;
+                }
             } else if (self.count(fields[i]) > 0) { return "missing_field_life_binding"; }
         }
         for Int i in 0..n {

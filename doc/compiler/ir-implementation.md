@@ -53,7 +53,10 @@
 和字段 `@life` 指定公开位置，支持按序、具名绑定与覆盖关系。覆盖允许传递和成环。
 [签名契约](../../src/compiler/dialect/jiang/sema/life.jiang)把公开位置转换成物理借用位置之间的边。
 省略 `@life` 且返回值携带借用时，按非空输入根计数。一个多 region 的结构体只算一个根。
-显式 `@life()` 不推断返回来源。显式契约支持单层公开位置投影及来源组合，例如 `@life(return: (input.a, input.b))`。
+显式 `@life()` 不推断返回来源。同一契约内的目标位置不能重叠。来源 `(a, b)` 按顺序拼接，
+`a & b` 逐位合并等宽来源。例如 [`(a, b) & (c, d)`](../../test/rebuild/run/direct_ir_life_meet.jiang)
+只把 `a`、`c` 连接到第一项，第二项中短寿命的借用只限制第二项。
+语法方言保留组合结构，语义方言在生成签名时去重并固定来源顺序。
 [所有权方言](../../src/compiler/dialect/jiang/ownership/regions.jiang)从签名读取来源，调用方无需查看被调函数体。
 [共享引用](../../test/rebuild/run/direct_ir_loan_shared.jiang)能观察到原位置被写入的新值。
 当 `@life(return: left)` 指定可变引用来源，返回引用仍在使用期间，
@@ -73,8 +76,13 @@
 0.6.1 允许上述写新来源的情况，也允许写[经结构体返回的活跃可变引用来源](../../test/rebuild/fail/direct_ir_region_project.jiang)。
 [覆盖链](../../test/rebuild/fail/direct_ir_region_linked.jiang)和[环](../../test/rebuild/fail/direct_ir_region_cycle.jiang)
 在 0.6.1 的传递函数中报返回来源错误。新入口将覆盖来源一并写入签名，在调用方检查实际冲突。
-当前布局仅按公开位置顺序配对，尚未完整验证嵌套 Shape 的结构兼容性。泛型 region、
-多层具名路径及复杂的生命周期表达式仍待接入。
+[具名元组路径](../../test/lang/lifetime/check/tuple_named_lifetime_contract.jiang)按每次类型标注单独解析，
+[相同类型的不同标签](../../test/rebuild/run/direct_ir_life_tuple_names.jiang)不会改变类型身份。
+引用字段可用 [`@life(r, (y, x))`](../../test/rebuild/run/direct_ir_life_reference.jiang) 绑定外层和内部位置。
+同类型引用整体转发会携带内部来源。显式指定 `return.a` 时单独核对内部来源。
+0.6.1 放行[交换了两个声明来源却原样返回引用](../../test/rebuild/fail/direct_ir_life_reference.jiang)的实现。
+新入口按独立投影检查，报告 `return_lifetime_source_not_allowed`，此项行为差异仍需复核。
+泛型 region、字段位置的多来源绑定、任意嵌套 Shape 的结构兼容性仍待接入。
 
 [数组和切片](../../src/compiler/dialect/jiang/sema/arrays.jiang)支持固定长度、局部绑定 `T[_]`、
 数组字面量、切片长度和半开区间。合法的字面量下标在借用检查前形成精确投影。
