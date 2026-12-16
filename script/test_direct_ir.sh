@@ -31,13 +31,16 @@ cases="$cases|where_(stable|conflict|name|unknown|move|positive_missing|negative
 cases="$cases|trait_(copy|late_copy|cycle|parent_negative|pinned_parent|conflict|list)|where_(late|polarity|no_mutable)"
 cases="$cases|trait_(borrow|module|mutable|duplicate|missing_bound|unmarked|visibility|cross_module)"
 cases="$cases|trait_(parent_missing|receiver|static_mismatch|wrong|self_nominal|static)"
+cases="$cases|extension_(ambiguity|distinct|repeated|default|forward|generic|repeated_valid|self_type|shared)"
 cases="$cases|trait_(defaults|invalid_default)"
 cases="$cases|trait_record|generic_method_(mut|recursive|static|bad_source|receiver|receiver_type|duplicate|immutable|plain)"
 cases="$cases|overload_(constraints|module|nominal|demand|generic_tie|lifetime|permission)"
 cases="$cases|overload_(positional|private|result|unknown)|trait_overload|constructor_recursive_default"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
-cases="$cases|generic/run/trait_default_method"
+cases="$cases|generic/run/trait_default_method|type/run/concrete_generic_extension_self"
+cases="$cases|generic/check/generic_extend_owner_params"
+cases="$cases|generic/fail/extension_(copy_bound_no_nominal_leak|copy_bound_no_sibling_leak|non_movable_bound_transfer)"
 cases="$cases|function/check/default_parameter_(explicit_arg|overload_by_type)"
 cases="$cases|function/fail/default_parameter_(overload_ambiguous|positional_no_skip|required_missing)"
 cases="$cases|function/run/default_parameter_(call|named_reorder|named_skip)"
@@ -194,6 +197,17 @@ grep -F '@Read::@value::@<instance.' "$work/fallback.sema" | grep -Fq '@Read::@t
 test "$(grep -c '^define internal ' "$work/fallback.ll")" -eq 4
 if grep -Eq 'unavailable|core.generic' "$work/fallback.ll"; then exit 1; fi
 "$JIANGC" --function main --check test/rebuild/run/direct_ir_tdefault_forward.jiang
+
+# 扩展独立注册。扩展参数和方法自己的参数共同确定实例。
+extension=test/rebuild/run/extension_generic.jiang
+"$JIANGC" --dump-syntax -o "$work/extension.syntax" "$extension"
+grep -Fq 'jiang.syntax.extend()' "$work/extension.syntax"
+"$JIANGC" --dump-resolution -o "$work/extension.ir" "$extension"
+grep -F '@<extend.' "$work/extension.ir" | grep -F '@pick::@T' | grep -Fq '@pick::@U'
+"$JIANGC" --emit-llvm -o "$work/extension.ll" "$extension"
+test "$(grep -c '^define internal ' "$work/extension.ll")" -eq 2
+test "$(grep -c 'call i64 @.*(ptr ' "$work/extension.ll")" -eq 2
+"$JIANGC" --function main --check test/rebuild/run/direct_ir_extend_reexport.jiang
 
 generic_method=test/rebuild/run/direct_ir_gmethod_apply.jiang
 "$JIANGC" --dump-resolution -o "$work/gmethod.ir" "$generic_method"

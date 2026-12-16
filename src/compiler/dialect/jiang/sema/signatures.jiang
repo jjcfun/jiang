@@ -8,6 +8,8 @@ import func;
 import loan_types;
 import parametric;
 alias generics = import "./generics.jiang";
+alias extensions = import "./extensions.jiang";
+alias patterns = import "./patterns.jiang";
 alias calls = import "./calls.jiang";
 alias applications = import "./applications.jiang";
 import aggregate;
@@ -34,6 +36,7 @@ public struct Declaration: Copyable {
     public ir.Attribute signature;
     public ir.Attribute? generic = null;
     public ir.Attribute? receiver_args = null;
+    public Int priority = 2;
     public ir.Type? trait_receiver = null;
 
     public Void dump(self, ir.Context& ctx, std.StringBuilder&! text) {
@@ -140,7 +143,13 @@ enum Lookup: Copyable {
     local_type(ir.Type t),
 }
 
+struct Extension: Copyable {
+    ir.Attribute? generic;
+    ir.Type? target! = null;
+}
+
 enum Pending: Copyable {
+    extension(source.Extension decl, ir.Symbol symbol, ir.Location location, Int owner),
     record(source.Record decl, ir.Symbol symbol, ir.Location location, Int owner),
     function(ir.Symbol symbol),
 }
@@ -152,6 +161,8 @@ struct Requirements: Copyable {
 
 public struct Index: Movable {
     map.WyHashMap<Int, Requirements> requirements! = map.WyHashMap<Int, Requirements>();
+    extensions.Index methods! = extensions.Index();
+    map.WyHashMap<Int, Extension> extensions_by_scope! = map.WyHashMap<Int, Extension>();
     traits.Table parents! = traits.Table();
     list.ArrayList<Pending> pending! = list.ArrayList<Pending>();
     imports.Plan plan! = imports.Plan();
@@ -247,6 +258,15 @@ public struct Index: Movable {
             if imported is .some(target) { return self.bind_import(ctx, binding, owner, target); }
             return null;
         }
+        if (item.name(item.root()) == source.extension_op(ctx)) {
+            if (syntax_only) { return null; }
+            _ decl = source.Extension.decode(ctx, item.attrs(item.root()), loc)$.some();
+            guard self.names.declare_type(ctx, owner, decl.name) is .some(symbol) else {
+                return Issue(location = loc, code = "duplicate_def");
+            }
+            self.pending.add(.extension(decl, symbol, loc, owner));
+            return null;
+        }
         if (item.name(item.root()) == source.trait_op(ctx)) {
             if (syntax_only) { return null; }
             _ decl = source.TraitDecl.decode(ctx, item.attrs(item.root()))$.some();
@@ -283,6 +303,7 @@ public struct Index: Movable {
 
     /// 首条导入边为目标文件建立作用域。后续边只绑定相同文件身份，不复制声明。
     Issue? bind_import(Self&! self, ir.Context&! ctx, source.Alias binding, Int owner, Int target) {
+        self.methods.connect(owner, target, binding.exported);
         _ scope = self.names.scopes.get(owner);
         ir.Symbol symbol;
         if (binding.flatten(ctx)) {
@@ -317,11 +338,22 @@ public struct Index: Movable {
         }
         for Int i in 0..self.pending.len() {
             _ work = self.pending.get(i);
+            if work is .extension(decl, symbol, loc, owner) {
+                ir.Attribute? generic! = null;
+                if decl.parameters is .some(params) {
+                    generic = try self.parameters(ctx, resolution, symbol, owner, params, decl.clauses, loc)
+                        catch issue { return issue; };
+                } else if (decl.clauses != null) { return Issue(location = loc, code = "invalid_where_target"); }
+                self.extensions_by_scope.set(symbol.index, Extension(generic = generic));
+                continue;
+            }
             if work is .function(symbol) {
                 _ header = self.headers.get(symbol.index)$.some()$.get();
                 ir.Attribute? outer! = null;
-                if header.method.container != null && ctx.scope(symbol) is .some(parent)
-                    && self.aliases.nominals.find(parent) is .some(def) { outer = def.generic; }
+                if header.method.container != null && ctx.scope(symbol) is .some(parent) {
+                    if self.aliases.nominals.find(parent) is .some(def) { outer = def.generic; }
+                    else if self.extensions_by_scope.get(parent.index) is .some(group) { outer = group.generic; }
+                }
                 if (outer == null && header.method.parameters == null && header.requirement == null) {
                     if (header.method.clauses != null) {
                         return Issue(location = header.location, code = "unresolved_type");
@@ -352,9 +384,30 @@ public struct Index: Movable {
                 return Issue(location = site, code = "duplicate_def");
             }
         }
+        // 所有名义类型登记完成后解析目标，支持在被扩展类型前声明扩展。
+        for Int i in 0..self.pending.len() {
+            guard self.pending.get(i) is .extension(decl, symbol, loc, owner) else { continue; }
+            _ t = try self.aliases.resolve(ctx, resolution, self.names$.ref(), decl.target, loc, scope = symbol)
+                catch issue { return issue; };
+            self.extensions_by_scope.get_mut(symbol.index)$.some().target = t;
+            ir.Type key! = t;
+            if self.extensions_by_scope.get(symbol.index)$.some().generic is .some(generic) {
+                if (!applications.bindable_receiver(ctx, generic, t)) {
+                    return Issue(location = loc, code = "unbound_extension_parameter");
+                }
+                key = self.extension_key(ctx, resolution, t);
+            }
+            self.methods.bind(key, symbol, decl.name, owner, decl.exported, false);
+        }
         self.pending = list.ArrayList<Pending>();
         self.parents = traits.Table();
         return null;
+    }
+
+    ir.Type extension_key(self, ir.Context&! ctx, members.Resolution& resolution, ir.Type t) {
+        if aggregate.identity(ctx, t) is .some(record)
+            && self.aliases.nominals.layout(ctx, resolution, record) is .some(pattern) { return pattern; }
+        return patterns.any_type(ctx);
     }
 
     ir.Symbol? container(self, ir.Context& ctx, Int owner, ir.Attribute label) {
@@ -459,6 +512,9 @@ public struct Index: Movable {
             _ item = self.names.in_module(ctx, owner, ctx.attribute_name(path[i]), i != 0);
             if item is .hidden { throw Issue(location = site, code = "private_access"); }
             guard item is .found(symbol) else {
+                if i == 0 && path.length == 2 && self.aliases.builtin(ctx, path[i]) is .some(t) {
+                    return .local_type(t);
+                }
                 if (i + 2 >= path.length && self.aliases.declared(owner, path[i])) {
                     return .type_path(i + 1);
                 }
@@ -487,6 +543,7 @@ public enum Callee: Copyable {
 
 public struct Targets: Movable {
     public Callee? initializer = null;
+    Bool hidden! = false;
     public small.SmallVector<Declaration> candidates! = small.SmallVector<Declaration>();
 }
 
@@ -586,7 +643,8 @@ public struct Requests: Movable {
             }
             throw Issue(location = loc, code = "unknown_function");
         }
-        if (body.name(body.root()) == source.trait_op(ctx)) { return null; }
+        if (body.name(body.root()) == source.trait_op(ctx)
+            || body.name(body.root()) == source.extension_op(ctx)) { return null; }
         if (body.name(body.root()) == source.record_op(ctx)) {
             _ name = body.attrs(body.root())[0];
             _ t = try self.index.aliases.require(ctx, resolution, self.index.names$.ref(), name, loc)
@@ -645,7 +703,12 @@ public struct Requests: Movable {
     ) {
         _ target = try self.index.lookup(ctx, path, site, scope) catch issue { throw issue; };
         if target is .function(header) {
-            return self.family(ctx, resolution, header.symbol, site, null, true);
+            _ result! = Targets();
+            if self.family(ctx, resolution, header.symbol, site, null, true, result$.mut_ref()) is .some(issue) {
+                throw issue;
+            }
+            if (result.candidates.empty()) { throw Issue(location = site, code = "private_access"); }
+            return result;
         }
         ir.Type t;
         Int length;
@@ -760,28 +823,53 @@ public struct Requests: Movable {
         return Issue(location = site, code = "trait_method_signature_mismatch");
     }
 
-    @life()
-    Targets@Issue family(
+    Issue? family(
         Self&! self, ir.Context&! ctx, members.Resolution&! resolution, ir.Symbol first,
-        ir.Location loc, ir.Attribute? captured, Bool type_member
+        ir.Location loc, ir.Attribute? captured, Bool type_member, Targets&! result, Int priority = 2
     ) {
-        _ result! = Targets();
         ir.Symbol? cursor! = first;
         _ owner = self.index.names.owner_at(loc);
-        Bool visible! = false;
         while cursor is .some(symbol) {
             cursor = self.index.names.next(symbol);
-            if (!self.index.names.visible(symbol, owner)) { continue; }
-            visible = true;
+            if (!self.index.names.visible(symbol, owner)) { result.hidden = true; continue; }
             _ header = self.index.headers.get(symbol.index)$.some()$.get();
             if (header.method.is_static && !type_member) { continue; }
-            _ decl = try self.signature(ctx, resolution, header) catch issue { throw issue; };
+            _ decl = try self.signature(ctx, resolution, header) catch issue { return issue; };
             result.candidates.add(Declaration(method = decl.method, signature = decl.signature,
-                generic = decl.generic, receiver_args = captured));
+                generic = decl.generic, receiver_args = captured, priority = priority));
         }
-        if (!visible) { throw Issue(location = loc, code = "private_access"); }
-        if (result.candidates.empty()) { throw Issue(location = loc, code = "unresolved_member_for_type"); }
-        return result;
+        return null;
+    }
+
+    Issue? extension_methods(
+        Self&! self, ir.Context&! ctx, members.Resolution&! resolution, ir.Type base, ir.Attribute name,
+        ir.Location loc, Bool type_member, Targets&! result
+    ) {
+        if (self.index.extensions_by_scope.empty()) { return null; }
+        _ owner = self.index.names.owner_at(loc);
+        _ scopes! = list.ArrayList<ir.Symbol>();
+        ir.Symbol[0] empty = [];
+        _ key = self.index.extension_key(ctx, resolution, base);
+        self.index.methods.providers(base, owner, empty[..], scopes$.mut_ref());
+        if (key != base) { self.index.methods.providers(key, owner, empty[..], scopes$.mut_ref()); }
+        _ any = patterns.any_type(ctx);
+        if (key != any && base != any) { self.index.methods.providers(any, owner, empty[..], scopes$.mut_ref()); }
+        for scope in scopes.slice() {
+            guard ctx.lookup(scope, ctx.attribute_name(name)) is .some(first)
+                && self.index.headers.get(first.index) != null else { continue; }
+            _ group = self.index.extensions_by_scope.get(scope.index)$.some()$.get();
+            _ pattern = group.target$.some();
+            ir.Attribute? captured! = null;
+            if group.generic is .some(decl) {
+                guard applications.match_receiver(ctx, self.layouts_mut(), decl, pattern, base) is .some(binding)
+                    else { continue; }
+                captured = binding.application.arguments;
+            } else if (pattern != base) { continue; }
+            _ priority = if group.generic == null { 1 } else { 0 };
+            if self.family(ctx, resolution, first, loc, captured, type_member, result, priority)
+                is .some(issue) { return issue; }
+        }
+        return null;
     }
 
     /// 抽象接收者仅代入 Self 进行比较。确定候选之后才为需求创建实例符号。
@@ -795,13 +883,16 @@ public struct Requests: Movable {
         if concrete is .some(record) {
             if ctx.lookup(record, ctx.attribute_name(name)) is .some(first)
                 && self.index.headers.get(first.index) != null {
-                _ captured = aggregate.applied(ctx, base);
-                result = try self.family(ctx, resolution, first, loc, captured, type_member)
-                    catch issue { throw issue; };
+                ir.Attribute? captured! = null;
+                if aggregate.applied(ctx, base) is .some(key) {
+                    captured = ctx.attribute(ctx.dialect_of(key), "arguments", ctx.arguments(key)[1..]);
+                }
+                if self.family(ctx, resolution, first, loc, captured, type_member, result$.mut_ref())
+                    is .some(issue) { throw issue; }
             }
-        } else if (parametric.parameter_symbol(ctx, base) == null) {
-            throw Issue(location = loc, code = "member_base_has_no_members");
         }
+        if self.extension_methods(ctx, resolution, base, name, loc, type_member, result$.mut_ref())
+            is .some(issue) { throw issue; }
         if self.layouts().capabilities(ctx, base).named is .some(set) {
             _ count = ctx.arguments(set).length;
             for Int i in 0..count {
@@ -833,7 +924,13 @@ public struct Requests: Movable {
                 }
             }
         }
-        if (result.candidates.empty()) { throw Issue(location = loc, code = "unresolved_member_for_type"); }
+        if (result.candidates.empty()) {
+            if (result.hidden) { throw Issue(location = loc, code = "private_access"); }
+            if (concrete == null && parametric.parameter_symbol(ctx, base) == null && !type_member) {
+                throw Issue(location = loc, code = "member_base_has_no_members");
+            }
+            throw Issue(location = loc, code = "unresolved_member_for_type");
+        }
         return result;
     }
 
@@ -859,9 +956,11 @@ public struct Requests: Movable {
     }
 
     ir.Type@Issue method_base(Self&! self, ir.Context&! ctx, ir.Type pattern, Header header) {
-        guard aggregate.identity(ctx, pattern) is .some(parent)
-            && self.index.aliases.nominals.find(parent) is .some(def)
-            && def.generic is .some(outer) && header.generic is .some(decl) else { return pattern; }
+        _ parent = ctx.scope(header.symbol)$.some();
+        ir.Attribute? captured! = null;
+        if self.index.extensions_by_scope.get(parent.index) is .some(group) { captured = group.generic; }
+        else if self.index.aliases.nominals.find(parent) is .some(def) { captured = def.generic; }
+        guard captured is .some(outer) && header.generic is .some(decl) else { return pattern; }
         _ args! = small.SmallVector<ir.Type>();
         _ count = ctx.arguments(outer).length;
         for Int i in 1..count {
@@ -899,8 +998,14 @@ public struct Requests: Movable {
                 base = parametric.type_parameter(ctx, formal);
                 self.layouts_mut().ensure(ctx, base);
             } else {
-                _ pattern = try self.index.aliases.require(ctx, resolution, self.index.names$.ref(), container, loc)
-                    catch issue { throw issue; };
+                _ parent = ctx.scope(header.symbol)$.some();
+                ir.Type pattern;
+                if self.index.extensions_by_scope.get(parent.index) is .some(group) {
+                    pattern = group.target$.some();
+                } else {
+                    pattern = try self.index.aliases.require(ctx, resolution, self.index.names$.ref(), container, loc)
+                        catch issue { throw issue; };
+                }
                 base = try self.method_base(ctx, pattern, header) catch issue { throw issue; };
             }
             self.index.aliases.receivers.set(header.symbol.index, base);

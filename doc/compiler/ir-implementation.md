@@ -91,6 +91,26 @@
 [不断增长的实例](../../test/rebuild/fail/direct_ir_gmethod_dispatch_unbounded.jiang)。
 发射时只对可达实例替换函数体。常量形参仍待接入。
 
+### 类型扩展
+
+`jiang.syntax.extend` 将目标类型和形参放在独立作用域中。语义方言先登记名义类型，再绑定扩展目标。
+[扩展查询](../../src/compiler/dialect/jiang/sema/extensions.jiang)按调用模块检查可见性，
+通过类型模式捕获扩展形参，随后检查方法自己的实参。每个形参归所属声明，
+[重复形参](../../test/rebuild/fail/extension_repeated.jiang)必须绑定到同一类型。
+[重载](../../test/rebuild/run/direct_ir_extend_priority.jiang)在能接受实参的候选里依次优先选择
+固有方法、具体扩展和泛型扩展。同级候选按普通重载规则选择。
+
+从引用中按值取出泛型字段时，默认契约保留引用根和内部对应形参携带的借用。
+[局部容器的默认借用](../../test/rebuild/fail/direct_ir_extend_implicit.jiang)不能逃逸，
+[显式指定内部区域](../../test/rebuild/run/direct_ir_extend_borrow.jiang)可以独立转发外部引用。
+实例化时，引用根覆盖返回类型展开后的[每个借用位置](../../test/rebuild/run/direct_ir_extend_pair.jiang)。
+
+对照 0.6.1 检查和 LLVM 发射，旧版允许使用[未公开的扩展组](../../test/rebuild/fail/direct_ir_extend_hidden.jiang)
+和[私有导入的间接扩展](../../test/rebuild/fail/direct_ir_extend_transitive.jiang)，
+却拒绝了[公开转发](../../test/rebuild/run/direct_ir_extend_reexport.jiang)。
+新入口依照[语言设计](../language-design.md)要求扩展组与成员分别公开，首跳之后只沿公开导入传播。
+通过扩展实现 Trait、相等条件及常量模式尚待接入。
+
 ### Trait 默认方法
 
 `Self` 的约束包含当前 Trait 和所有父项。默认方法以参数化定义检查，未使用的
