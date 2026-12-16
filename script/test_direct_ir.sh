@@ -31,11 +31,13 @@ cases="$cases|where_(stable|conflict|name|unknown|move|positive_missing|negative
 cases="$cases|trait_(copy|late_copy|cycle|parent_negative|pinned_parent|conflict|list)|where_(late|polarity|no_mutable)"
 cases="$cases|trait_(borrow|module|mutable|duplicate|missing_bound|unmarked|visibility|cross_module)"
 cases="$cases|trait_(parent_missing|receiver|static_mismatch|wrong|self_nominal|static)"
+cases="$cases|trait_(defaults|invalid_default)"
 cases="$cases|trait_record|generic_method_(mut|recursive|static|bad_source|receiver|receiver_type|duplicate|immutable|plain)"
 cases="$cases|overload_(constraints|module|nominal|demand|generic_tie|lifetime|permission)"
 cases="$cases|overload_(positional|private|result|unknown)|trait_overload|constructor_recursive_default"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
+cases="$cases|generic/run/trait_default_method"
 cases="$cases|function/check/default_parameter_(explicit_arg|overload_by_type)"
 cases="$cases|function/fail/default_parameter_(overload_ambiguous|positional_no_skip|required_missing)"
 cases="$cases|function/run/default_parameter_(call|named_reorder|named_skip)"
@@ -183,6 +185,15 @@ test "$(grep -F 'jiang.sema.call()' "$work/default.sema" | grep -Fc '@dep::@<def
 "$JIANGC" --emit-llvm -o "$work/default.ll" test/rebuild/run/direct_ir_default_omit.jiang
 if grep -Fq 'no_such_default' "$work/default.ll"; then exit 1; fi
 test "$(grep -c '^define internal ' "$work/default.ll")" -eq 2
+
+# 默认方法仅检查一次。发射时绑定实际实现，未使用的默认体不引入外部依赖。
+fallback=test/rebuild/run/direct_ir_tdefault_override.jiang
+"$JIANGC" --dump-sema -o "$work/fallback.sema" "$fallback"
+grep -F '@Read::@value::@<instance.' "$work/fallback.sema" | grep -Fq '@Read::@twice::@Self'
+"$JIANGC" --emit-llvm -o "$work/fallback.ll" "$fallback"
+test "$(grep -c '^define internal ' "$work/fallback.ll")" -eq 4
+if grep -Eq 'unavailable|core.generic' "$work/fallback.ll"; then exit 1; fi
+"$JIANGC" --function main --check test/rebuild/run/direct_ir_tdefault_forward.jiang
 
 generic_method=test/rebuild/run/direct_ir_gmethod_apply.jiang
 "$JIANGC" --dump-resolution -o "$work/gmethod.ir" "$generic_method"

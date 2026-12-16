@@ -89,7 +89,27 @@
 再用记录的实参绑定实现方法。整个过程只读取签名和参数化绑定，用来检查
 [转发的负约束](../../test/rebuild/fail/direct_ir_gmethod_dispatch_bound.jiang)和
 [不断增长的实例](../../test/rebuild/fail/direct_ir_gmethod_dispatch_unbounded.jiang)。
-发射时只对可达实例替换函数体。默认方法及常量形参仍待接入。
+发射时只对可达实例替换函数体。常量形参仍待接入。
+
+### Trait 默认方法
+
+`Self` 的约束包含当前 Trait 和所有父项。默认方法以参数化定义检查，未使用的
+[非法方法](../../test/rebuild/fail/trait_invalid_default.jiang)也会报错。
+具体调用和约束调用按同一个需求符号选择实现。显式实现优先，缺少匹配实现时才采用默认体。
+[通过默认体调用其他需求](../../test/rebuild/run/direct_ir_tdefault_override.jiang)仍按具体记录分派，
+被覆盖的函数体不会引入链接依赖。[默认实参](../../test/rebuild/run/direct_ir_tdefault_args.jiang)
+继承方法的 `Self` 和类型形参，生成的私有函数不计入需求列表。
+
+[泛型方法](../../test/rebuild/run/direct_ir_tdefault_generic.jiang)在需求中依次绑定 `Self` 和方法实参。
+转到记录实现时，将 `Self` 展开成记录的类型实参，保留方法实参。检查约束与发射代码共用这套绑定。
+[借用返回值](../../test/rebuild/fail/direct_ir_tdefault_escape.jiang)沿方法契约传递到调用点。
+
+13 个新增用例与 0.6.1 对照有 4 项接受或拒绝结果不同。旧版拒绝在默认方法中
+[调用父项需求](../../test/rebuild/run/direct_ir_tdefault_parent.jiang)，新入口按继承闭包解析。
+旧版放行了[经默认方法转发的负约束冲突](../../test/rebuild/fail/direct_ir_tdefault_constraint.jiang)。
+两个 Trait 提供同签名不同默认体时，旧版接受[具体调用](../../test/rebuild/fail/direct_ir_tdefault_ambiguous.jiang)
+和[约束调用](../../test/rebuild/fail/direct_ir_tdefault_generic_ambiguous.jiang)。
+新入口报告歧义，避免按声明次序选择函数体。同签名的纯需求仍可共享实现。
 
 ### 调用与重载
 
@@ -123,7 +143,7 @@
 [显式提供实参](../../test/rebuild/run/direct_ir_default_omit.jiang)时，默认函数及其外部调用不进入可达集。
 7 个新增用例中，[泛型默认表达式](../../test/rebuild/run/direct_ir_default_generic.jiang)在 0.6.1 的
 JIL 验证阶段残留未绑定的 `T`，新入口返回 42。其余 6 项的检查结果一致。
-构造器和 Trait 需求的默认参数尚未接入。字符串字面量和全局可变状态仍限制原语言用例的覆盖。
+构造器默认参数尚未接入。字符串字面量和全局可变状态仍限制原语言用例的覆盖。
 
 ### 接收者与旧版的差异
 
