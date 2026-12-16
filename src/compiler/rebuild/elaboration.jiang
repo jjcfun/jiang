@@ -1,0 +1,96 @@
+#doc(module)
+    Jiang 已检查定义的按需实例化。普通函数和独立求值区域共用调度顺序。
+    解析请求可能递归登记定义，跨请求只保存定义索引，不持有定义表内部的引用。
+#end
+
+alias ir = import "../ir";
+alias parametric = import "../dialect/core/param";
+alias arith = import "../dialect/core/arith";
+alias sema = import "../dialect/jiang/sema";
+alias specialization = sema.specialization;
+alias ownership = import "../dialect/jiang/ownership";
+alias convert = import "./convert.jiang";
+
+public enum Result { ready, rebuild, failed }
+
+/// 实例化只向宿主请求依赖定义表、符号或语言约束的信息。
+public trait Resolver {
+    specialization.Definition& checked_definition(self, Int index);
+    Result resolve_site(
+        Self&! self, convert.Pipeline&! p, Int checked, specialization.Request site, ir.Substitution&! mapping,
+        specialization.Plan&! plan, ir.Symbol? instance
+    );
+    Bool accept_storage(Self&! self, convert.Pipeline& p, ir.Replacement[]& answers);
+    Result check_access(Self&! self, convert.Pipeline& p, ir.Type element, ir.Location loc, specialization.ElementUse use);
+    Bool reject_at(Self&! self, ir.Location loc, UInt8[]& code, UInt8[]& message);
+}
+
+public Bool check_literals<R: Resolver>(R&! resolver, ir.Location? issue) {
+    guard issue is .some(loc) else { return true; }
+    return resolver.reject_at(loc, "array_literal_length_mismatch",
+        "array literal length does not match the array type");
+}
+
+public Result run<R: Resolver>(
+    R&! resolver, convert.Pipeline&! p, Int index, specialization.Plan&! plan,
+    ir.Substitution&! mapping, ir.Symbol? instance = null
+) {
+    ownership.loans.prepare_projections(p.ctx$.mut_ref(), resolver.checked_definition(index),
+        mapping, plan.borrows$.mut_ref());
+    for use in resolver.checked_definition(index).capture_uses.slice() {
+        _ t = mapping.apply(p.ctx$.mut_ref(), use.source);
+        if (p.dependent(t)) { return .rebuild; }
+        // 待绑定的借用字段由 ownership 投影。可写指针槽的借用仍使用原位置。
+        if (p.capture_storage(use.mode, t) != use.storage) {
+            if (use.storage != .address || parametric.parameter_symbol(p.ctx$.ref(), use.source) == null) {
+                return .rebuild;
+            }
+        }
+        if (use.storage == .snapshot && sema.contains_stack_callable(p.ctx$.ref(), t)) {
+            resolver.reject_at(use.location, "stack_fn_escape", "stack callable cannot be moved into an environment");
+            return .failed;
+        }
+    }
+    while plan.next(p.ctx$.mut_ref(), resolver.checked_definition(index), mapping) is .some(site) {
+        if site is .unbound(loc) {
+            resolver.reject_at(loc, "const_generic_arg_not_const", "unbound constant");
+            return .failed;
+        }
+        if site is .layout(request) {
+            if (sema.type_only(p.ctx$.ref(), request.actual)) {
+                resolver.reject_at(request.location, "generic_constraint_not_satisfied", "expected a storable type");
+                return .failed;
+            }
+            if (p.dependent(request.actual)) {
+                resolver.reject_at(request.location, "invalid_function", "instance layout still contains an unbound type");
+                return .failed;
+            }
+            _ size = p.layout_value(request.actual, p.ctx.attribute_name(request.query));
+            _ value = arith.IntegerConstant(bits = UInt64(size), signed = true);
+            if (!plan.resolve(request.query, value.attribute(p.ctx$.mut_ref(), p.numbers))) { return .failed; }
+            continue;
+        }
+        _ before = plan.elaboration.position();
+        _ status = resolver.resolve_site(p, index, site, mapping, plan, instance);
+        if (status != .ready) { return status; }
+        // 一次答复只能完成当前请求。拒绝未推进或跳过依赖的宿主。
+        if (plan.elaboration.position() != before + 1) { return .failed; }
+        guard site is .evaluate(request) else { continue; }
+        guard resolver.checked_definition(index).ready(request.region) is .some(ready) else { continue; }
+        _ start = plan.elaboration.arguments.replacements().length;
+        if (!plan.bind_storage(p.ctx$.mut_ref(), ready, mapping)) { return .rebuild; }
+        _ issue = ready.mismatch(p.ctx$.mut_ref(), mapping);
+        if (!resolver.accept_storage(p, plan.elaboration.arguments.replacements()[start..])) { return .rebuild; }
+        if (!check_literals(resolver, issue)) { return .failed; }
+    }
+    if (plan.operands.default_count() != resolver.checked_definition(index).default_count) { return .rebuild; }
+    // 先完成依赖布局和编译期绑定。未发射的实例、独立求值区域也必须通过同一检查。
+    _ count = resolver.checked_definition(index).access_count();
+    for Int i in 0..count {
+        _ item = resolver.checked_definition(index).bound_access(p.ctx$.mut_ref(), mapping, i);
+        if (p.dependent(item[0])) { return .rebuild; }
+        _ status = resolver.check_access(p, item[0], item[1], item[2]);
+        if (status != .ready) { return status; }
+    }
+    return .ready;
+}

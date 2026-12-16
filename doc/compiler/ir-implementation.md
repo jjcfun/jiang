@@ -697,7 +697,9 @@ IR 框架提供会话内的方言登记与函数体构造。
 [`core.param.Elaboration`](../../src/compiler/dialect/core/param/elaboration.jiang) 按实例保存绑定和待答复的请求。
 [自定义方言](../../test/compiler/ir/framework/run/param.jiang)与 [Jiang](../../test/compiler/ir/framework/run/specialization.jiang) 共用布局绑定和答复校验。
 带键的答复替换本区域内对应的属性，局部答复只推进当前操作。目标平台提供具体布局。
-前端仍协调调用、闭包和独立求值区域。目前闭包环境仍保存部分 AST 标识，某些特化失败时前端仍会重建函数体。
+[Jiang 实例化调度](../../src/compiler/rebuild/elaboration.jiang)复核捕获，按操作顺序处理布局与外部请求，
+在独立求值返回后绑定依赖的存储。解析请求可递归登记定义，调度过程通过索引[重新取得定义](../../test/compiler/ir/framework/run/elaboration.jiang)。
+前端仍提供调用、闭包和独立求值的解析。闭包环境仍保存部分 AST 标识，某些特化失败时前端仍会重建函数体。
 [前端查询](../../src/compiler/dialect/jiang/sema/members.jiang)属于 `jiang.sema`。
 [`core.param`](../../src/compiler/dialect/core/param/param.jiang)按声明符号区分类型形参，
 记录模板对类型和属性的依赖，区分仅用于布局查询的形参与实际参与计算的形参。
