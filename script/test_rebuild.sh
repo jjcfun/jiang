@@ -1822,7 +1822,8 @@ test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/inferred-record
 
 # 具体扩展覆盖泛型目标时只重选成员，方法自身的类型实参也只推导一次。
 for item in priority method labels defaults result cycle effects cleanup loop deferred aggregate mixed selection transfer owner loans shape shape_owner \
-    ranks overloads method_overload method_explicit method_mixed method_priority method_constraint method_single integer integer_layout; do
+    ranks overloads method_overload method_explicit method_mixed method_priority method_constraint method_single integer integer_layout \
+    float explicit_integer explicit_float; do
     src="test/rebuild/run/specialization_extension_$item.jiang"
     "$JIANGC" --dump-resolution -o "$work/extension-$item.ir" "$src"
     test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/extension-$item.ir")" -eq 1

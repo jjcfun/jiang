@@ -10,6 +10,7 @@ alias generic = import "./generics.jiang";
 alias inference = import "./inference.jiang";
 alias params = import "./parameters.jiang";
 alias overload = import "./overload.jiang";
+alias patterns = import "./patterns.jiang";
 alias matching = import "./matching.jiang";
 alias string = import "../../../support/string.jiang";
 alias map = import "../../../support/map.jiang";
@@ -79,9 +80,15 @@ public struct Omitted: Copyable {
     public Int? producer;
 }
 
+/// 类型与具名常量复用原绑定。裸数值要按候选声明的常量形参重新检查。
+public enum ExplicitArgument: Copyable { fixed, integer, floating(ir.Attribute value), contextual }
+public enum Rebinding: Copyable { bound(generic.Instance value), mismatch, unsupported }
+
 struct Site: Copyable {
     Layout layout;
+    Int explicit_start;
     Int explicit_count;
+    Bool complete;
     Int first;
     Int end;
 }
@@ -93,20 +100,24 @@ struct Clue: Copyable {
 
 public struct Layouts: Movable {
     map.WyHashMap<Int, Site> entries! = map.WyHashMap<Int, Site>();
+    list.ArrayList<ExplicitArgument> explicit_args! = list.ArrayList<ExplicitArgument>();
     list.ArrayList<Clue> clues! = list.ArrayList<Clue>();
     public list.ArrayList<Omitted> omitted! = list.ArrayList<Omitted>();
 
     public Void record(
-        Self&! self, Int index, Bindings& slots, Int count, matching.Hint[]& hints, Int explicit_count
+        Self&! self, Int index, Bindings& slots, Int count, matching.Hint[]& hints,
+        Int supplied, ExplicitArgument[]& arguments
     ) {
         _ layout = slots.layout(count);
-        if layout is .positional && hints.length == 0 && explicit_count == 0 { return; }
+        if layout is .positional && hints.length == 0 && arguments.length == 0 { return; }
+        _ start = self.explicit_args.len();
+        for item in arguments { self.explicit_args.add(item); }
         _ first = self.clues.len();
         for Int i in 0..hints.length {
             self.clues.add(Clue(slot = slots.slot(i), hint = hints[i]));
         }
         self.entries.set(index, Site(layout = layout, first = first, end = self.clues.len(),
-            explicit_count = explicit_count));
+            explicit_start = start, explicit_count = arguments.length, complete = hints.length == supplied));
     }
 
     public Layout get(self, Int index) {
@@ -120,18 +131,57 @@ public struct Layouts: Movable {
         return 0;
     }
 
-    public Bool has_hints(self, Int index) {
+    public Bool complete(self, Int index) {
         guard self.entries.get(index) is .some(site) else { return false; }
-        return site.end != site.first;
+        return site.complete;
     }
 
-    Bool integer_literal(self, Int index, Int slot) {
-        guard self.entries.get(index) is .some(site) else { return false; }
+    /// 先代入调用方绑定，再按候选的类型槽解释常量。候选不匹配时不能向调用方发布错误。
+    public Rebinding rebind(
+        self, ir.Context&! ctx, Int index, generic.Instance original, ir.Attribute target, ir.Type flag
+    ) {
+        guard self.entries.get(index) is .some(site) else { return .unsupported; }
+        if original.rebind(ctx, target) is .some(bound) { return .bound(bound); }
+        list.ArrayList<ir.Parameter> items! = list.ArrayList<ir.Parameter>(site.explicit_count);
+        for item in original.application.actuals(ctx) { items.add(item); }
+        if (items.len() != site.explicit_count || ctx.arguments(target).length != items.len() + 1) {
+            return .unsupported;
+        }
+        for Int i in 0..items.len() {
+            _ old = params.ConstArg.decode(ctx, items.get(i));
+            guard params.ConstArg.decode(ctx, ctx.arguments(target)[i + 1]) is .some(formal) else {
+                if (old != null) { return .unsupported; }
+                continue;
+            }
+            guard old is .some(actual)
+                && generic.argument_type(ctx, target, items.slice(), formal.t) is .some(t) else { return .unsupported; }
+            if (actual.t == t) { continue; }
+            _ arg = self.explicit_args.get(site.explicit_start + i);
+            UInt64 bits;
+            if arg is .integer {
+                guard t != flag && arith.IntegerType.decode(ctx, t) is .some(n)
+                    && actual.bits(ctx) is .some(b) && b <= n.max_value() else { return .mismatch; }
+                bits = b;
+            } else if arg is .floating(value) {
+                guard patterns.float_bits(ctx, value, t) is .some(b) else { return .mismatch; }
+                bits = b;
+            } else if arg is .fixed { continue; }
+            else { return .unsupported; }
+            guard params.ConstArg.literal(ctx, ctx.dialect_of(formal.value), t, bits) is .some(value)
+                else { return .mismatch; }
+            items.set(i, .attribute(value.value));
+        }
+        guard generic.Instance.bind_args(ctx, target, items.slice()) is .some(result) else { return .mismatch; }
+        return .bound(result);
+    }
+
+    matching.Hint? hint(self, Int index, Int slot) {
+        guard self.entries.get(index) is .some(site) else { return null; }
         for Int i in site.first..site.end {
             _ clue = self.clues.get(i);
-            if (clue.slot == slot) { return clue.hint.literal == matching.LiteralKind.int_lit; }
+            if (clue.slot == slot) { return clue.hint; }
         }
-        return false;
+        return null;
     }
 
     Int destination(self, Int source, Int?[]&? inputs) {
@@ -306,7 +356,7 @@ struct DefaultBinding: Copyable {
 
 public enum LiteralBinding: Copyable { ready, unsupported, overflow(ir.Location loc) }
 
-struct IntegerBinding: Copyable {
+struct LiteralResult: Copyable {
     ir.Value value;
     ir.Type target;
     Int producer;
@@ -321,31 +371,40 @@ public struct OperandPlan: Movable {
     list.ArrayList<(Int, ir.Attribute)> targets! = list.ArrayList<(Int, ir.Attribute)>();
     list.ArrayList<DefaultBinding> regions! = list.ArrayList<DefaultBinding>();
 
-    list.ArrayList<IntegerBinding> integers! = list.ArrayList<IntegerBinding>();
+    list.ArrayList<LiteralResult> literals! = list.ArrayList<LiteralResult>();
 
-    /// 只有直接传入、独占常量操作的非负整数字面量允许重新定型。局部值沿用声明类型。
-    public LiteralBinding bind_integer(
+    /// 只重定型调用独占的裸字面量。浮点值从原始精度直接舍入，不能扩大已舍入的常量。
+    public LiteralBinding bind_literal(
         Self&! self, ir.Context&! ctx, ir.Body& body, Layouts& layouts, Int index, Int slot,
-        ir.OperationName constant, ir.Type target
+        ir.OperationName integer, ir.OperationName floating, ir.Type target
     ) {
-        if (!layouts.integer_literal(index, slot)) { return .unsupported; }
         _ call = body.operation(index);
         _ v = body.input(call, slot);
-        guard arith.IntegerType.decode(ctx, target) is .some(t)
-            && body.definition(v) is .result(op, _) && ctx.prototype(body.name(op)) == constant
+        guard layouts.hint(index, slot) is .some(hint)
+            && body.definition(v) is .result(op, _)
             && body.first_use(v) is .some(edge) && body.use_at(edge).next == null
-            && arith.IntegerConstant.decode(ctx, body.attrs(op)[0]) is .some(original)
             else { return .unsupported; }
-        if (original.bits > t.max_value()) { return .overflow(body.location(op)); }
-        _ attr = arith.scalar_literal(ctx, target, original.bits)$.some();
-        self.integers.add(IntegerBinding(value = v, target = target, producer = op.index, attr = attr));
+        _ kind = ctx.prototype(body.name(op));
+        UInt64 bits;
+        if hint.literal == matching.LiteralKind.int_lit && kind == integer {
+            guard arith.IntegerType.decode(ctx, target) is .some(t)
+                && arith.IntegerConstant.decode(ctx, body.attrs(op)[0]) is .some(original)
+                else { return .unsupported; }
+            if (original.bits > t.max_value()) { return .overflow(body.location(op)); }
+            bits = original.bits;
+        } else if kind == floating && hint.float_literal is .some(value)
+            && patterns.float_bits(ctx, value, target) is .some(rounded) {
+            bits = rounded;
+        } else { return .unsupported; }
+        _ attr = arith.scalar_literal(ctx, target, bits)$.some();
+        self.literals.add(LiteralResult(value = v, target = target, producer = op.index, attr = attr));
         return .ready;
     }
 
-    public Bool binds_integers(self) { return !self.integers.empty(); }
+    public Bool binds_literals(self) { return !self.literals.empty(); }
 
     public Void bind_results(self, list.ArrayList<(ir.Value, ir.Type)>&! results) {
-        for item in self.integers.slice() { results.add((item.value, item.target)); }
+        for item in self.literals.slice() { results.add((item.value, item.target)); }
     }
 
     /// 只切换同签名目标时，可延迟到实际生成函数体时应用。
@@ -444,7 +503,7 @@ public struct OperandPlan: Movable {
     }
 
     public Bool apply(self, ir.Context& ctx, ir.Body&! body, Int[]& sites) {
-        for item in self.integers.slice() {
+        for item in self.literals.slice() {
             _ op = body.operation(item.producer);
             ir.Attribute[1] attrs = [item.attr];
             if (!body.refine(ctx, op, body.name(op), attrs[..])) { return false; }

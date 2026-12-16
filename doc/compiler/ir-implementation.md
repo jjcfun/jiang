@@ -937,6 +937,8 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 [定义时只有一个候选](../../test/rebuild/run/specialization_extension_method_single.jiang)也保留线索，绑定后仍是同一方法时直接沿用原绑定。
 [裸整数字面量](../../test/rebuild/run/specialization_extension_integer.jiang)随获选形参重新定型，按目标范围检查后在克隆时只替换对应的单用 SSA 结果及其使用位置。
 [具名实参与默认值](../../test/rebuild/run/specialization_extension_integer_layout.jiang)仍按形参映射绑定，[越界](../../test/rebuild/fail/specialization_extension_integer_overflow.jiang)指向原始字面量。
+[浮点字面量](../../test/rebuild/run/specialization_extension_float.jiang)复用类型模式的多精度表示，按目标精度直接舍入。
+跨声明重绑显式实参时，先代入[常量依赖的类型槽](../../test/rebuild/run/specialization_extension_explicit_float.jiang)，再检查[整数范围和具名常量的类型](../../test/rebuild/run/specialization_extension_explicit_integer.jiang)。越界只排除当前候选。
 [泛型方法](../../test/rebuild/run/specialization_extension_method_overload.jiang)先按可见性、约束和实参布局过滤候选。
 调用点单独记录[显式泛型实参数量](../../test/rebuild/run/specialization_extension_method_explicit.jiang)，区分显式指定和推导。有多个候选时，用独立实参类型和字面量默认类型发起同一套推导查询。显式类型实参按候选声明重新绑定。
 [普通与泛型方法](../../test/rebuild/run/specialization_extension_method_mixed.jiang)先检查[约束](../../test/rebuild/run/specialization_extension_method_constraint.jiang)和实参匹配，再比较[扩展优先级](../../test/rebuild/run/specialization_extension_method_priority.jiang)、是否泛型和匹配代价。只有选中的方法才请求实例。
