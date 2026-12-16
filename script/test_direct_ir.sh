@@ -42,6 +42,7 @@ cases="$cases|overload_(constraints|module|nominal|demand|generic_tie|lifetime|p
 cases="$cases|overload_(positional|private|result|unknown)|trait_overload|constructor_recursive_default"
 cases="$cases|fail/constructor_(branch|compound|default|early|hidden|loop|maybe|method|nested|private|read|receiver|return|twice)"
 cases="$cases|fail/constructor_(unused_default|value)|fail/initlife_[^/]*|init_infer_context"
+cases="$cases|assertion_(arity|duplicate|missing|type|unknown|empty|generic|shadow)"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|generic/run/trait_default_method|type/run/concrete_generic_extension_self"
@@ -155,6 +156,12 @@ cases="$cases|lifetime/check/generic_slice_reference_shape|syntax/check/ref_cont
 cases="$cases|nominal/check/(custom_init_constructor|explicit_self_init)|function/check/default_parameter_constructor_named_arg"
 cases="$cases|nominal/fail/(named_init_not_unnamed_constructor|custom_init_constructor_arity_mismatch)"
 cases="$cases|nominal/fail/(named_init_function_name_conflict|named_init_not_function_value)"
+cases="$cases|runtime/run/(std_assert_location|std_assert_message|default_parameter_non_trailing)"
+cases="$cases|function/run/(indirect_struct_call_arg|named_argument_equals)|import/run/alias_star"
+cases="$cases|ownership/run/trivial_drop_result|package/run/source_dependency_app/main"
+cases="$cases|type/check/(borrowed_slice_value_type|builtin_slice_name|ref_slice_value_equivalence)"
+cases="$cases|type/check/sentinel_string_handle_type"
+cases="$cases|lifetime/check/(reference_public_region_projection|return_parameter_slice|return_slice_through_local)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 "$JIANGC" --emit-llvm -o "$work/nominal.ll" test/rebuild/run/direct_ir_nominal_nested.jiang
@@ -206,6 +213,22 @@ test "$(grep -c '^define internal ' "$work/default.ll")" -eq 2
 grep -F 'jiang.sema.call()' "$work/field.sema" | grep -Fq '@dep::@<types>::@Options::@<default.'
 "$JIANGC" --emit-llvm -o "$work/field.ll" test/rebuild/run/direct_ir_field_default.jiang
 if grep -Fq 'never_called' "$work/field.ll"; then exit 1; fi
+
+# 断言走公共分支和失败出口。只发射可达代码使用的静态字节串，消息不参与格式解析。
+assertions=test/rebuild/run/direct_ir_assert_bytes.jiang
+"$JIANGC" --dump-syntax -o "$work/assert.syntax" "$assertions"
+grep -Fq '"unreachable-message\0Aend"' "$work/assert.syntax"
+"$JIANGC" --dump-sema -o "$work/mut.sema" test/rebuild/check/direct_ir_assert_mut.jiang
+grep -Fq 'reborrow' "$work/mut.sema"
+"$JIANGC" --dump-core -o "$work/assert.core" test/lang/runtime/run/std_assert_message.jiang
+grep -Fq 'core.cf.cond_br(' "$work/assert.core"
+grep -Fq 'core.func.trap(' "$work/assert.core"
+"$JIANGC" --emit-llvm -o "$work/assert.ll" "$assertions"
+test "$(grep -c '^@\.jiang\.g[0-9].*private unnamed_addr constant' "$work/assert.ll")" -eq 1
+test "$(grep -Fc 'define internal void @.jiang.report(' "$work/assert.ll")" -eq 1
+if grep -Fq 'unreachable-message' "$work/assert.ll"; then exit 1; fi
+"$JIANGC" --emit-llvm -o "$work/shadow.ll" test/rebuild/run/assertion_shadow.jiang
+if grep -Fq '@.jiang.report' "$work/shadow.ll"; then exit 1; fi
 
 # 固定地址对象的目标直接传给构造器，禁止从额外的临时记录按值拷贝。
 pinned=test/rebuild/run/direct_ir_init_pin.jiang

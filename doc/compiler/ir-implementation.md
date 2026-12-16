@@ -228,6 +228,18 @@ JIL 验证阶段残留未绑定的 `T`，新入口返回 42。其余 6 项的检
 [第二个元素逃逸](../../test/rebuild/fail/direct_ir_init_tuple_escape.jiang)时报告 `borrowed_value_escape`。
 源码不可见的构造器仍需可导出的来源摘要。
 
+### 运行期断言与静态字节串
+
+`assert` 通过普通调用语法进入 IR。[语义方言](../../src/compiler/dialect/jiang/sema/builtins.jiang)
+在当前作用域不存在同名声明时绑定内建断言。具名和位置实参共用调用绑定，消息表达式在条件分支前
+[按书写顺序求值](../../test/rebuild/run/direct_ir_assert_order.jiang)。失败块保留原调用点，下降到
+`core.cf.cond_br` 和 `core.func.trap`。声明位置由实例化前的 IR 携带，泛型实例可定位到模板内的断言。
+
+字符串默认借用零结尾静态存储，类型为 `UInt8[:0]&`。期望 `UInt8[]&` 时可直接生成普通切片。
+[同内容字面量](../../test/rebuild/run/direct_ir_assert_bytes.jiang)共享只读全局符号，长度为解码后的
+UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数。可写零结尾消息通过共享重借用传入。
+编译期断言仍待接入求值流程，字符串到裸指针和定长数组的转换尚未覆盖。
+
 ### 接收者与旧版的差异
 
 0.6.1 拒绝显式调用 `Box<Bool>.pick<Int>(b$.ref(), true, 22)`，点调用通过。
