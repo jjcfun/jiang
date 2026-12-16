@@ -167,7 +167,22 @@ cases="$cases|lifetime/check/(reference_public_region_projection|return_paramete
 cases="$cases|function/fail/plain_expr_statement|type/fail/tuple_type_extend_not_supported"
 cases="$cases|package/fail/public_api_unexported_type/main"
 cases="$cases|runtime/run/sentinel_string_literal_c_abi|type/run/extension_overload_applicability"
+cases="$cases|type/fail/(plain_array_to_sentinel_slice|sentinel_slice_to_plain_slice_implicit)"
+cases="$cases|function/fail/empty_array_(call_(length|nested_element|slice_storage|unbound_generic)|overload_ambiguous)"
+cases="$cases|function/fail/empty_array_nested_overload_ambiguous"
+cases="$cases|lifetime/fail/(borrowed_slice_after_owner_scope|local_slice_escape|local_slice_from_local_array_escape)"
+cases="$cases|literal/run/(string_line_continuation|string_literal_escape_values)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
+
+# 先确认字节数组按声明的位宽发射，再检查失败确实发生在切片绑定处。
+"$JIANGC" --emit-llvm -o "$work/bytes.ll" test/rebuild/run/direct_ir_literal_bytes.jiang
+grep -Fq '[2 x [2 x i8]]' "$work/bytes.ll"
+grep -Fq 'icmp eq i8' "$work/bytes.ll"
+if "$JIANGC" --check test/lang/type/fail/plain_array_to_sentinel_slice.jiang >"$work/sentinel" 2>&1; then
+    exit 1
+fi
+grep -Fq 'plain_array_to_sentinel_slice.jiang:6:16' "$work/sentinel"
+grep -Fxq initializer_type_mismatch "$work/sentinel"
 
 "$JIANGC" --emit-llvm -o "$work/nominal.ll" test/rebuild/run/direct_ir_nominal_nested.jiang
 grep -Fq 'define internal { { i64 } }' "$work/nominal.ll"

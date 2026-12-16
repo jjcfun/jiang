@@ -29,9 +29,21 @@
 定长数组只推导一次元素类型。[原样转发数组](../../test/rebuild/run/direct_ir_generic_array_slots.jiang)
 时按下标分别展开借用。[返回单个元素](../../test/rebuild/fail/direct_ir_generic_array_element.jiang)
 时，签名没有指定下标，调用方须保留所有候选元素的对应来源。0.6.1 允许后一个用例带出局部引用，
-新入口仅凭签名即可报告 `borrowed_value_escape`。数组字面量长度不符时，目前报 `call_arg_type_mismatch`，
-0.6.1 报 `array_literal_length_mismatch`。
+新入口仅凭签名即可报告 `borrowed_value_escape`。已知数组形参长度时，字面量长度不符报
+`array_literal_length_mismatch`。形参仍含待推导元素类型时，泛型试配失败可能先报 `call_arg_type_mismatch`。
 [切片转发](../../test/rebuild/run/direct_ir_generic_slice_relay.jiang)允许可写实参临时重借用为只读切片。
+
+[数组字面量](../../src/compiler/dialect/jiang/sema/arrays.jiang)从使用点取得元素类型，
+`T[_]` 用语法操作的输入数补足长度。空数组需要元素类型，临时数组不能提供借用视图的稳定存储。
+[重载试配](../../src/compiler/dialect/jiang/sema/overload.jiang)只读取尚未转换的字面量形状和种类，
+不向候选函数发射操作。布尔值与整数分开处理，已绑定的整数变量不隐式缩窄。
+[字节数组](../../test/rebuild/run/direct_ir_literal_bytes.jiang)的 LLVM 元素和比较操作数均为 `i8`。
+原用例 `plain_array_to_sentinel_slice` 要求错误落在切片声明处，专项检查同时核对诊断码和位置。
+
+与 0.6.1 对照，新入口允许 [UInt8 推导数组长度](../../test/rebuild/run/direct_ir_literal_infer.jiang)
+和[数组实参内的简写构造](../../test/rebuild/run/direct_ir_literal_context.jiang)，两者都有明确的元素类型。
+0.6.1 把赋给 `UInt8` 的字面量 `256` 截为零。重建版按[字面量范围测试](../../test/rebuild/fail/integer_range.jiang)
+报 `invalid_integer_literal`。[显式整数转换](../../test/rebuild/run/intcast.jiang)的低位截断另行处理。
 
 行内 Trait 约束与 `@where(T: Trait)` 共用 [Bounds](../../src/compiler/dialect/jiang/sema/constraints.jiang)。
 声明绑定时合并同向约束，拒绝同时要求 `Copyable` 和 `!Movable`，将结果保存在形参符号上。
