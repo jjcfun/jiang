@@ -283,7 +283,7 @@ public struct Declarations: Movable {
     extensions.Index extensions! = extensions.Index();
     list.ArrayList<traits.Extension> primitives! = list.ArrayList<traits.Extension>();
     Bool requirements_ready! = false;
-    Bool resolving_declarations! = false;
+    Bool collected! = false;
     list.ArrayList<Enumeration> enums! = list.ArrayList<Enumeration>();
     list.ArrayList<Variant> variants! = list.ArrayList<Variant>();
     constants.Pool constants! = constants.Pool();
@@ -1686,10 +1686,17 @@ public struct Queries: Movable, elaboration.Resolver {
             _ instance = self.decls.records.ref_at(prototype).instantiate(symbol, active);
             self.decls.records.add(instance);
         }
-        // 正在处理声明时只取得当前类型的布局，新增成员由同一队列处理。
-        if (self.decls.resolving_declarations) {
-            if (!self.ensure_nominal(p, index, enumeration)) { return null; }
-        } else if (!self.complete_declarations(p, instances = true)) { return null; }
+        if (!self.ensure_nominal(p, index, enumeration)) { return null; }
+        if (self.decls.collected) {
+            _ task = if enumeration { sema.declarations.Task.enum_layout(index, symbol) }
+                else { sema.declarations.Task.record_layout(index, symbol) };
+            _ t = if enumeration { self.decls.enums.get(index).t } else { self.decls.records.ref_at(index).t };
+            _ op = self.decls.symbols.declarations.request(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(),
+                p.resolution.block, p.resolution.tasks, task, loc);
+            self.decls.symbols.declarations.finish(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(),
+                p.resolution.tasks, op, t);
+            if (!enumeration && !self.record_obligations(p, index)) { return null; }
+        }
         return index;
     }
 
@@ -3266,7 +3273,8 @@ public struct Queries: Movable, elaboration.Resolver {
     }
 
     /// 同一方法可能同时满足多个需求，实现的借用来源不能超出需求。
-    Int? implementation(self, convert.Pipeline&! p, Declaration method, ir.Symbol owner) {
+    Int? implementation(Self&! self, convert.Pipeline&! p, Declaration method, ir.Symbol owner) {
+        if (!self.request_members(p, owner, self.graph.spelling(method.owner, method.name))) { return null; }
         _ name = self.graph.spelling(method.owner, method.name);
         ir.Symbol? cursor! = p.ctx.lookup(owner, name);
         while cursor is .some(symbol) {
@@ -3311,7 +3319,7 @@ public struct Queries: Movable, elaboration.Resolver {
     }
 
     Int? implementation_for(
-        self, convert.Pipeline&! p, Declaration method, traits.Extension target
+        Self&! self, convert.Pipeline&! p, Declaration method, traits.Extension target
     ) {
         if self.implementation(p, method, target.symbol) is .some(i) { return i; }
         guard target.group != null && self.method_owner(p, target.t) is .some(parent) else { return null; }
@@ -3456,8 +3464,7 @@ public struct Queries: Movable, elaboration.Resolver {
             if (!self.validate_enum_traits(p, i)) { return false; }
         }
         for Int r in 0..self.decls.records.len() {
-            self.current = self.decls.records.ref_at(r).owner;
-            if (!self.validate_record_traits(p, r)) { return false; }
+            if (!self.record_obligations(p, r)) { return false; }
         }
         for Int i in 0..self.decls.extensions.groups.len() {
             self.current = self.decls.extensions.groups.get(i).owner;
@@ -4291,6 +4298,15 @@ public struct Queries: Movable, elaboration.Resolver {
                 if data is .init_decl(_) { self.decls.records.mut_ref_at(index).has_init = true; }
                 if data is .deinit_decl(_) { self.decls.records.mut_ref_at(index).needs_drop = true; }
                 if data is .function_decl(_) || data is .init_decl(_) || data is .deinit_decl(_) {
+                    if (n.generic_header != null) {
+                        _ symbol = self.decls.records.ref_at(index).symbol;
+                        UInt8[]& label = if data is .function_decl(f) { self.spelling(f.name) }
+                            else if data is .init_decl(ctor) { self.graph.member_label(self.current,
+                                if ctor.name is .some(name) { name } else { m.body }) }
+                            else { "deinit" };
+                        self.decls.symbols.declarations.index_member(p.ctx$.mut_ref(), p.resolution.tasks,
+                            symbol, label, self.decls.methods.len());
+                    }
                     self.decls.methods.add(child);
                 }
             }
@@ -4498,6 +4514,65 @@ public struct Queries: Movable, elaboration.Resolver {
         }
         names.Target target = if call == null { .global(index) } else { .function(index) };
         return self.decls.symbols.declare(p.ctx$.mut_ref(), 0, label, target, false, self.decls.link_scope);
+    }
+
+    /// 析构、协议和相等比较是类型本身的义务，不依赖是否出现显式方法调用。
+    Bool record_obligations(Self&! self, convert.Pipeline&! p, Int index) {
+        _ previous = self.current;
+        self.current = self.decls.records.ref_at(index).owner;
+        _ r = self.decls.records.ref_at(index);
+        _ drop = r.needs_drop && r.destructor == null;
+        _ equal = r.equatable;
+        _ symbol = r.symbol;
+        _ ok = (!drop || self.request_members(p, symbol, "deinit"))
+            && (!self.decls.requirements_ready || self.validate_record_traits(p, index))
+            && (!equal || self.request_members(p, symbol, "equal") && self.check_equal(p, index));
+        self.current = previous;
+        return ok;
+    }
+
+    /// 只绑定调用点同名的重载集合。实例符号与原型隔离，已发布的集合可直接复用。
+    Bool request_members(Self&! self, convert.Pipeline&! p, ir.Symbol symbol, UInt8[]& name) {
+        guard self.decls.symbols.record_for_symbol(symbol) is .some(index) else { return true; }
+        _ r = self.decls.records.ref_at(index);
+        if (r.signature_count == 0 || !r.deferred_methods(self.decls.collected)
+            || p.ctx.lookup(symbol, name) != null) { return true; }
+        _ owner = r.owner;
+        _ prototype = self.registry.templates.get(r.scope$.some().index).symbol;
+        Int? cursor! = self.decls.symbols.declarations.first_member(p.ctx$.mut_ref(), p.resolution.tasks,
+            prototype, name);
+        while cursor is .some(i) {
+            _ id = self.decls.methods.get(i);
+            _ site = self.location(id, owner);
+            _ op = self.decls.symbols.declarations.request(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(),
+                p.resolution.block, p.resolution.tasks, .member_signature(i, symbol), site);
+            if (!self.resolve_member(p, index, id, op)) { return false; }
+            cursor = self.decls.symbols.declarations.next_member(i);
+        }
+        return true;
+    }
+
+    Bool resolve_member(Self&! self, convert.Pipeline&! p, Int index, ast.AstId id, ir.Operation op) {
+        _ previous = self.current;
+        _ outer = self.active;
+        _ subject = self.method_subject;
+        _ extending = self.extending;
+        self.method_subject = null;
+        self.extending = null;
+        self.current = self.decls.records.ref_at(index).owner;
+        self.active = self.decls.records.ref_at(index).scope;
+        _ before = self.decls.functions.len();
+        _ ok = self.member_signature(p, index, id);
+        if (ok) {
+            _ result = self.resolved_signature(id, before);
+            self.decls.symbols.declarations.finish(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(),
+                p.resolution.tasks, op, null, result);
+        }
+        self.active = outer;
+        self.current = previous;
+        self.extending = extending;
+        self.method_subject = subject;
+        return ok;
     }
 
     Bool member_signature(Self&! self, convert.Pipeline&! p, Int index, ast.AstId id) {
@@ -5234,7 +5309,7 @@ public struct Queries: Movable, elaboration.Resolver {
         return true;
     }
 
-    names.Target resolve(self, convert.Pipeline& p, FunctionScope& locals, ast.AstId id) {
+    names.Target resolve(Self&! self, convert.Pipeline&! p, FunctionScope& locals, ast.AstId id) {
         // 局部值遮蔽同名的模块，后续成员访问必须由值自身的类型解析。
         ast.AstId node! = id;
         if self.unit().get(id).data is .name_expr(expr) { node = expr.value; }
@@ -5279,6 +5354,7 @@ public struct Queries: Movable, elaboration.Resolver {
             if self.decls.records.ref_at(index).t is .some(t) && self.has_extensions(p, t) {
                 return .methods(t, id, null);
             }
+            if (!self.request_members(p, parent, self.spelling(id))) { return .missing; }
             _ member = self.spelling(id);
             return self.decls.symbols.member(p.ctx$.ref(), parent, self.current, member);
         }
@@ -6490,7 +6566,9 @@ public struct Queries: Movable, elaboration.Resolver {
         ir.Location loc, ir.Substitution&! mapping
     ) {
         guard self.method_owner(p, actual) is .some(owner) else { return null; }
-        ir.Symbol? cursor! = p.ctx.lookup(owner, self.graph.member_label(method.owner, method.name));
+        if (!self.request_members(p, owner, self.graph.member_label(method.owner, method.name))) { return null; }
+        _ label = self.graph.member_label(method.owner, method.name);
+        ir.Symbol? cursor! = p.ctx.lookup(owner, label);
         while cursor is .some(symbol) {
             cursor = self.decls.symbols.table.next(symbol);
             guard self.prototype(self.decls.symbols.target(symbol)) is .some(i) else { continue; }
@@ -8432,6 +8510,7 @@ public struct Queries: Movable, elaboration.Resolver {
         }
         if (self.decls.records.ref_at(index).has_init) {
             _ parent = self.decls.records.ref_at(index).symbol;
+            if (!self.request_members(p, parent, "init")) { return null; }
             _ target = self.decls.symbols.member(p.ctx$.ref(), parent, self.current, "init");
             if target is .hidden { self.reject(id, "private_access", "constructor is private"); return null; }
             guard target is .function(fn_index) else {
@@ -10062,7 +10141,7 @@ public struct Queries: Movable, elaboration.Resolver {
     }
 
     Int? pattern_case(
-        Self&! self, convert.Pipeline& p, FunctionScope& locals, ast.AstId id, ast.PatternData pattern, ir.Type t
+        Self&! self, convert.Pipeline&! p, FunctionScope& locals, ast.AstId id, ast.PatternData pattern, ir.Type t
     ) {
         guard pattern.name is .some(name) && pattern.type_ref == null && !pattern.optional_pattern
             else { self.unsupported(id); return null; }
@@ -11012,6 +11091,7 @@ public struct Queries: Movable, elaboration.Resolver {
                 return null;
             }
             _ parent = self.decls.records.ref_at(index).symbol;
+            if (!self.request_members(p, parent, self.spelling(member))) { return null; }
             _ entry = self.decls.symbols.member(p.ctx$.ref(), parent, self.current, self.spelling(member));
             guard entry is .function(i) && self.decls.functions.get(i).constructor else {
                 self.reject(member, "unresolved_value", "unknown constructor");
@@ -12099,11 +12179,14 @@ public struct Queries: Movable, elaboration.Resolver {
     }
 
     Bool resolve_members(
-        self, convert.Pipeline&! p, ir.Type t, extensions.Lookup site, ir.Symbol[]& scopes,
+        Self&! self, convert.Pipeline&! p, ir.Type t, extensions.Lookup site, ir.Symbol[]& scopes,
         list.ArrayList<ir.Symbol>&! heads, ir.Attribute? methods = null
     ) {
-        _ op = p.resolution.request(p.ctx$.mut_ref(), t, self.current, scopes,
-            self.graph.member_label(site.owner, site.name), site.location, methods);
+        for owner in scopes {
+            if (!self.request_members(p, owner, self.graph.member_label(site.owner, site.name))) { return false; }
+        }
+        _ label = self.graph.member_label(site.owner, site.name);
+        _ op = p.resolution.request(p.ctx$.mut_ref(), t, self.current, scopes, label, site.location, methods);
         return p.resolution.resolve(p.ctx$.mut_ref(), self.decls.symbols.table$.ref(), op, heads);
     }
 
@@ -12121,7 +12204,7 @@ public struct Queries: Movable, elaboration.Resolver {
     }
 
     Bool method_groups(
-        self, convert.Pipeline&! p, ir.Type t, extensions.Lookup site, ast.AstId? qualifier,
+        Self&! self, convert.Pipeline&! p, ir.Type t, extensions.Lookup site, ast.AstId? qualifier,
         ir.Symbol[]& selected, list.ArrayList<ir.Symbol>&! heads
     ) {
         list.ArrayList<ir.Symbol> scopes! = list.ArrayList<ir.Symbol>();
@@ -14706,7 +14789,9 @@ public struct Queries: Movable, elaboration.Resolver {
 
     Bool collect(Self&! self, convert.Pipeline&! p) {
         if (!self.register(p, 0, 0)) { return false; }
-        return self.complete_declarations(p);
+        if (!self.complete_declarations(p)) { return false; }
+        self.decls.collected = true;
+        return true;
     }
 
     /// 两侧候选先经过语义检查，求值只返回选中的语法节点。只有此时才可增加文件和导入边。
@@ -14892,6 +14977,7 @@ public struct Queries: Movable, elaboration.Resolver {
             _ loc = self.location(r.syntax.name, r.owner);
             self.decls.symbols.declarations.add(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(), block, ops,
                 .record_layout(i, r.symbol), loc);
+            if (r.deferred_methods(false)) { continue; }
             for Int j in r.first_signature..r.first_signature + r.signature_count {
                 _ method = self.decls.methods.get(j);
                 _ site = self.location(method, r.owner);
@@ -14952,14 +15038,7 @@ public struct Queries: Movable, elaboration.Resolver {
             if (ok) { result = self.resolved_signature(item.id, before); }
         } else if task is .member_signature(i, symbol) {
             _ record = self.decls.symbols.record_for_symbol(symbol)$.some();
-            _ id = self.decls.methods.get(i);
-            _ before = self.decls.functions.len();
-            _ outer = self.active;
-            self.current = self.decls.records.ref_at(record).owner;
-            self.active = self.decls.records.ref_at(record).scope;
-            ok = self.member_signature(p, record, id);
-            self.active = outer;
-            if (ok) { result = self.resolved_signature(id, before); }
+            if (self.resolve_member(p, record, self.decls.methods.get(i), op)) { return true; }
         } else {
             if task is .enum_layout(i, _) { t = self.enum_layout(p, i); }
             if task is .record_layout(i, _) { t = self.layout(p, i); }
@@ -14977,34 +15056,10 @@ public struct Queries: Movable, elaboration.Resolver {
     }
 
     /// 每批只消费已就绪的操作。新发布的名称先传播别名，再处理被唤醒的布局和签名。
-    /// 函数体也会引入实例。同一批声明产生的新请求由外层队列继续处理。
-    Bool complete_declarations(Self&! self, convert.Pipeline&! p, Bool instances = false) {
-        _ start = self.decls.symbols.declarations.records;
-        _ previous = self.current;
-        _ outer = self.active;
-        self.active = null;
-        self.decls.resolving_declarations = true;
-        _ ok = self.drain_declarations(p, instances);
-        self.decls.resolving_declarations = false;
-        self.active = outer;
-        self.current = previous;
-        if (!ok) { return false; }
-        if (instances) {
-            for Int i in start..self.decls.records.len() {
-                self.current = self.decls.records.ref_at(i).owner;
-                _ valid = (!self.decls.requirements_ready || self.validate_record_traits(p, i))
-                    && self.check_equal(p, i);
-                self.current = previous;
-                if (!valid) { return false; }
-            }
-        }
-        return true;
-    }
-
-    Bool drain_declarations(Self&! self, convert.Pipeline&! p, Bool instances) {
+    Bool complete_declarations(Self&! self, convert.Pipeline&! p) {
         map.WyHashMap<Int, diagnostic.DiagnosticStore> suspended! = map.WyHashMap<Int, diagnostic.DiagnosticStore>();
         while true {
-            if (!instances && !self.forward_aliases(p, true)) { return false; }
+            if (!self.forward_aliases(p, true)) { return false; }
             self.enqueue_declarations(p);
             _ count = self.decls.symbols.declarations.batch();
             for Int i in 0..count {
@@ -15018,7 +15073,7 @@ public struct Queries: Movable, elaboration.Resolver {
                 && self.decls.symbols.declarations.enums == self.decls.enums.len()
                 && self.decls.symbols.declarations.signatures == self.decls.pending.len()) { break; }
         }
-        if (self.decls.symbols.declarations.complete()) { return instances || self.forward_aliases(p); }
+        if (self.decls.symbols.declarations.complete()) { return self.forward_aliases(p); }
         _ index = self.decls.symbols.declarations.blocked(p.ctx$.ref(), p.resolution.graph$.ref(), p.resolution.tasks);
         self.store.diagnostics.append(suspended.take(index)$.some());
         return false;
@@ -15432,11 +15487,6 @@ public struct Queries: Movable, elaboration.Resolver {
     public Bool signatures(Self&! self, convert.Pipeline&! p) {
         if (!self.collect(p) || !self.check_nominal_parameters(p)
             || !self.validate_traits(p) || !self.check_exports(p)) { return false; }
-        for Int i in 0..self.decls.records.len() {
-            if (!self.decls.records.ref_at(i).equatable) { continue; }
-            self.current = self.decls.records.ref_at(i).owner;
-            if (!self.check_equal(p, i)) { return false; }
-        }
         return true;
     }
 

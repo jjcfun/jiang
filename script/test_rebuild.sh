@@ -1597,15 +1597,38 @@ Int main() {
     a.right().left().value
 }
 EOF
-"$JIANGC" --dump-resolution -o "$work/members.ir" "$work/members.jiang"
+"$JIANGC" --dump-resolution -o "$work/recursive-members.ir" "$work/members.jiang"
 for owner in Left Right; do
   index=0
   if [[ "$owner" == Right ]]; then index=1; fi
   method="declared.*member_signature<$index, @$owner"
-  test "$(grep -c "$method>" "$work/members.ir")" -eq 1
-  grep -Eq "$method::@instance.*#core.func.signature" "$work/members.ir"
+  test "$(grep -c "$method>" "$work/recursive-members.ir")" -eq 1
+  grep -Eq "$method::@instance.*#core.func.signature" "$work/recursive-members.ir"
 done
-if grep -Fq 'jiang.sema.declaration(' "$work/members.ir"; then exit 1; fi
+if grep -Fq 'jiang.sema.declaration(' "$work/recursive-members.ir"; then exit 1; fi
+# 跨模块只读字段不绑定实例方法。两次调用同一重载组只需两个签名。
+cat >"$work/box.jiang" <<'EOF'
+public struct Box<T: Copyable> {
+    public T value;
+    public Int used(self) { 21 }
+    public Int unused(self) { 7 }
+    public Int used(self, Int x) { x }
+}
+EOF
+cat >"$work/lookup.jiang" <<'EOF'
+alias dep = import "./box.jiang";
+Int field() { dep.Box<Int> x = dep.Box(value = 42); x.value }
+Int method() { dep.Box<Int> x = dep.Box(value = 42); x.used() + x.used(21) }
+Int main() { assert(field() == 42); method() }
+EOF
+"$JIANGC" --function field --dump-resolution -o "$work/field.ir" "$work/lookup.jiang"
+grep -Eq 'record_layout<.*@Box::@instance' "$work/field.ir"
+if grep -Eq 'member_signature<.*@Box::@instance' "$work/field.ir"; then exit 1; fi
+"$JIANGC" --function method --dump-resolution -o "$work/method.ir" "$work/lookup.jiang"
+test "$(grep -c 'member_signature<.*@Box::@instance' "$work/method.ir")" -eq 2
+for slot in 0 2; do
+  grep -Eq "declared.*member_signature<$slot, .*@Box::@instance.*::@used" "$work/method.ir"
+done
 aliases=test/rebuild/run/module_conditional.jiang
 "$JIANGC" --dump-resolution -o "$work/aliases.ir" "$aliases"
 grep -Eq 'alias_bound.*#jiang.sema.next, #jiang.sema.selected, #jiang.sema.value>.*::@value>' "$work/aliases.ir"
