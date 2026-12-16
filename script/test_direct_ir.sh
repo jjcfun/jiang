@@ -24,7 +24,7 @@ tar --exclude=src/compiler/syntax --exclude=src/compiler/rebuild/queries.jiang \
 )
 
 cases='(direct_ir_[^/]*|bound_field_missing_(direct|alias|branch|empty|wrong|slice)|return_int)'
-cases="$cases|bound_field_(direct|source|noop)|direct_ir_(packages|slice_package)/main"
+cases="$cases|bound_field_(direct|source|noop|extern_x|extern_y|package/main)|direct_ir_(packages|slice_package)/main"
 cases="$cases|view_field_(dupe|borrowed|readonly|noncopy|narrow|array|escape|parent|second|mixed|source_moved)"
 cases="$cases|view_field_shared_(child|parent|ref)|package_(dependency|name|root|self|version)/main"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
@@ -68,7 +68,30 @@ cases="$cases|lifetime/fail/(fixed_array_runtime_index_lifetime|shared_slice_par
 cases="$cases|lifetime/fail/copied_shared_reference_parent_write"
 cases="$cases|lifetime/run/shared_slice_last_use|lifetime/check/slice_element_region_field_binding"
 cases="$cases|lifetime/fail/slice_field_self_binding_rejected"
+cases="$cases|lifetime/fail/(implicit_lifetime_zero_inputs|implicit_lifetime_shape_mismatch)"
+cases="$cases|lifetime/fail/(incompatible_function_life_shapes|private_field_lifetime_contract)"
+cases="$cases|lifetime/check/(flat_lifetime_position_shape|imported_implicit_lifetime_contract)"
+cases="$cases|lifetime/fail/(empty_function_life_position|imported_implicit_lifetime_local_escape)"
+cases="$cases|lifetime/fail/(lifetime_product_source_shape_mismatch|unknown_lifetime_name)"
+cases="$cases|lifetime/check/projected_return_life_target"
+cases="$cases|type/fail/(unsafe_call_requires_context|extern_block_requires_unsafe_context)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
+
+for source in bound_field_extern_x.jiang bound_field_extern_y.jiang bound_field_package; do
+    if "$JIANGC" --function exercise --check "test/rebuild/fail/$source" >"$work/extern" 2>&1; then exit 1; fi
+    grep -Fxq mutable_borrow_conflict "$work/extern"
+done
+"$JIANGC" --emit-llvm -o "$work/extern.ll" test/rebuild/run/direct_ir_extern.jiang
+test "$(grep -Fc 'declare i64 @"labs"(i64)' "$work/extern.ll")" = 1
+if grep -Fq unreachable_symbol "$work/extern.ll"; then exit 1; fi
+for stage in sema core llvm; do
+    "$JIANGC" "--dump-$stage" -o "$work/prototype.$stage" test/rebuild/check/direct_ir_prototype.jiang
+    grep -Fq '#core.func.declaration' "$work/prototype.$stage"
+done
+if "$JIANGC" --emit-llvm -o "$work/prototype.ll" test/rebuild/check/direct_ir_prototype.jiang 2>"$work/proto"; then
+    exit 1
+fi
+grep -Fxq missing_definition "$work/proto"
 
 record=test/rebuild/run/direct_ir_record_write.jiang
 "$JIANGC" --dump-syntax -o "$work/record.syntax" "$record"

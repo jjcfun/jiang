@@ -87,9 +87,21 @@
 [依赖包](../../test/rebuild/fixtures/direct_packages/borrow/lib.jiang)公开 `@life(b.a: v)` 后，
 只检查[调用方](../../test/rebuild/fail/direct_ir_slice_package/main.jiang)即可拒绝写入新数组。
 [原数组](../../test/rebuild/fail/bound_field_direct.jiang)同样保留到最后使用。
-这组测试使用带实现的普通公开函数。只有外部声明的 `extern` 调用和 `unsafe` 块还未接入。
+[仅有外部声明的包](../../test/rebuild/fixtures/packages/borrow_contract/lib.jiang)与普通函数共享同一套签名检查。
+单独检查 [exercise](../../test/rebuild/fail/bound_field_package/main.jiang) 时，调用后的写入同样触发
+`mutable_borrow_conflict`。`unsafe` 限定调用权限，保留所有权检查。
 
-0.6.1 放行了跨包写入新数组的用例。负下标、切片下标等于长度和反向区间在旧版运行时未触发 trap。
+无函数体声明使用空区域。普通原型保留 `core.func.declaration`，可达调用缺少定义时报告
+`missing_definition`。单条 `extern` 声明按显式 `unsafe` 判断调用权限，
+[`extern` 块](../../test/rebuild/fail/direct_ir_extern_block.jiang)中的函数默认要求不安全上下文。
+同一外部符号的声明需满足参数、返回值和生命周期契约一致，各自保留调用权限。
+[跨模块调用](../../test/rebuild/run/direct_ir_extern.jiang)只发射一份可达的 LLVM 声明。
+已验证本机整数调用，外部全局变量、可变参数和完整 C ABI 适配仍待接入。
+
+0.6.1 在带实现的跨包调用和仅有签名的跨文件、跨包调用中都放行了写入新数组的用例。
+0.6.1 的 `--check` 也放行了[外部函数签名冲突](../../test/rebuild/fail/direct_ir_extern_conflict.jiang)，
+新入口在语义检查阶段即报告 `conflicting_link_symbol`。
+负下标、切片下标等于长度和反向区间在旧版运行时未触发 trap。
 新入口保留显式检查，并允许从可写数组取得[可写子区间](../../test/rebuild/run/direct_ir_slice_ranges.jiang)，
 0.6.1 在这个用例中报 `initializer_type_mismatch`。这些差异仍需结合语言规范复核。
 
