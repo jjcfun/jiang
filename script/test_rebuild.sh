@@ -721,6 +721,15 @@ done
 test "$(grep -Ec '^define internal .* @\.jiang\.f[0-9]+[(]' "$work/delayed.ll")" -eq 3
 test "$(grep -Ec 'call .* @\.jiang\.f[0-9]+[(]' "$work/delayed.ll")" -eq 5
 
+# 完整转储保留四个语义实例。运行期合并 sum，add 的常量参与计算，保留两份。
+shared_receiver=test/rebuild/run/specialization_shared_receiver.jiang
+"$JIANGC" --dump-core -o "$work/receiver.core" "$shared_receiver"
+for name in sum add; do
+    test "$(grep -c "^core.func.func().*@$name::@instance" "$work/receiver.core")" -eq 2
+done
+"$JIANGC" --emit-llvm -o "$work/receiver.ll" "$shared_receiver"
+test "$(grep -c '^define internal ' "$work/receiver.ll")" -eq 4
+
 # 类型实参只参与布局或完全未使用时，无需复制该类型的借用和清理逻辑。
 cat > "$work/usage.jiang" <<'EOF'
 Int unused<T>() { 1 }
