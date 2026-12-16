@@ -62,8 +62,8 @@ public struct Parameters: Copyable {
 /// 再次选择目标时，位置实参只依赖签名。标签决定重排，默认表达式还依赖声明身份。
 public enum Layout: Copyable {
     positional,
-    named(Int first, Int end),
-    defaults(Int start, Int count, Int first, Int end),
+    /// [first, end) 排除位置前缀和尾随闭包，省略项从 omitted[start] 开始。
+    suffix(Int start, Int count, Int first, Int end),
 }
 
 public struct Omitted: Copyable {
@@ -83,6 +83,29 @@ public struct Layouts: Movable {
     public Layout get(self, Int index) {
         if self.entries.get(index) is .some(layout) { return layout$.get(); }
         return .positional;
+    }
+
+    /// 重放已检查的实参绑定。位置前缀已占用，尾随闭包仍占用候选的最后一个参数。
+    public Bool accepts(self, ir.Context& ctx, Layout layout, Parameters before, Parameters after) {
+        if layout is .positional {
+            _ count = before.count(ctx);
+            return count >= after.required && count <= after.count(ctx);
+        }
+        if (before.labels == after.labels) { return true; }
+        guard before.labels is .some(labels) else { return false; }
+        guard layout is .suffix(start, count, first, end) else { return false; }
+        Bindings slots! = Bindings(offset = first, probing = true);
+        Int cursor! = start;
+        for Int i in first..end {
+            if (cursor < start + count && self.omitted.get(cursor).parameter == i) {
+                cursor += 1;
+                continue;
+            }
+            guard ctx.arguments(labels)[i] is .attribute(label)
+                && slots.add(ctx, after, ctx.attribute_name(label), false) == null else { return false; }
+        }
+        if (end < before.count(ctx) && slots.add(ctx, after, null, true) != null) { return false; }
+        return slots.complete(ctx, after);
     }
 
     Bool omitted_at(self, Int start, Int count, Int parameter) {
@@ -166,17 +189,29 @@ struct Operand: Copyable {
     Int source;
 }
 
+struct DefaultBinding: Copyable {
+    Int producer;
+    Int region;
+    Int call;
+}
+
 /// 操作数按调用点绑定。同一签名可分别使用位置实参、具名实参和默认值。
 public struct OperandPlan: Movable {
     list.ArrayList<Operand> moves! = list.ArrayList<Operand>();
-    list.ArrayList<(Int, Int)> regions! = list.ArrayList<(Int, Int)>();
+    list.ArrayList<(Int, ir.Attribute)> targets! = list.ArrayList<(Int, ir.Attribute)>();
+    list.ArrayList<DefaultBinding> regions! = list.ArrayList<DefaultBinding>();
 
-    public Bool empty(self) { return self.moves.empty() && self.regions.empty(); }
+    /// 只切换同签名目标时，可延迟到实际生成函数体时应用。
+    public Bool requires_validation(self) { return !self.moves.empty() || !self.regions.empty(); }
+
+    public Void select(Self&! self, Int site, ir.Attribute signature) {
+        self.targets.add((site, signature));
+    }
 
     public Int default_count(self) { return self.regions.len(); }
 
-    public Void bind_default(Self&! self, Int producer, Int region) {
-        self.regions.add((producer, region));
+    public Void bind_default(Self&! self, Int producer, Int region, Int call) {
+        self.regions.add(DefaultBinding(producer = producer, region = region, call = call));
     }
 
     /// 插入点在借用检查后与其他延迟操作一起删除，避免提前改变作用域编号。
@@ -184,11 +219,12 @@ public struct OperandPlan: Movable {
         self, ir.Context& ctx, ir.Body&! body, DefaultRegions& defaults, list.ArrayList<ir.Operation>&! removed
     ) {
         for binding in self.regions.slice() {
-            _ op = body.operation(binding[0]);
+            _ op = body.operation(binding.producer);
             _ attrs = body.attrs(op);
-            _ item = defaults.regions.ref_at(binding[1]);
-            if (attrs.length != 1 || ctx.arguments(attrs[0]).length != 2
-                || ctx.arguments(attrs[0])[0] != ctx.arguments(item.key)[0]) { return false; }
+            _ item = defaults.regions.ref_at(binding.region);
+            _ call = body.attrs(body.operation(binding.call));
+            if (attrs.length != 1 || call.length != 1
+                || ctx.arguments(item.key)[0] != ir.Parameter.attribute(call[0])) { return false; }
             if (attrs[0] != item.key) {
                 ir.Attribute[1] selected = [item.key];
                 if (!body.refine(ctx, op, body.name(op), selected[..])) { return false; }
@@ -211,8 +247,7 @@ public struct OperandPlan: Movable {
         if layout is .positional { return true; }
         guard before.labels is .some(a) && after.labels is .some(b) else { return false; }
         if (a == b) { return true; }
-        _ range = if layout is .named(lo, hi) { Layout.defaults(0, 0, lo, hi) } else { layout };
-        guard range is .defaults(start, count, first, end) && ctx.arguments(a).length == ctx.arguments(b).length
+        guard layout is .suffix(start, count, first, end) && ctx.arguments(a).length == ctx.arguments(b).length
             && end <= ctx.arguments(b).length else { return false; }
         Int cursor! = start;
         for Int i in first..end {
@@ -247,7 +282,12 @@ public struct OperandPlan: Movable {
     }
 
     /// 在实例副本上先读取全部来源再更新使用链，避免交换和循环置换覆盖后续输入。
-    public Bool apply(self, ir.Body&! body, Int[]& sites) {
+    public Bool apply(self, ir.Context& ctx, ir.Body&! body, Int[]& sites) {
+        for target in self.targets.slice() {
+            _ op = body.operation(sites[target[0]]);
+            ir.Attribute[1] attrs = [target[1]];
+            if (!body.refine(ctx, op, body.name(op), attrs[..])) { return false; }
+        }
         if (self.moves.empty()) { return true; }
         list.ArrayList<ir.Value> values! = list.ArrayList<ir.Value>(self.moves.len());
         for item in self.moves.slice() {
@@ -289,9 +329,9 @@ public struct Bindings: Movable {
         _ start = self.offset + self.prefix;
         _ end = if self.has_trailing { count - 1 } else { count };
         _ missing = count - start - self.suffix.len();
-        if (missing > 0) { return .defaults(self.default_start$.some(), missing, start, end); }
-        if (start == end) { return .positional; }
-        return .named(start, end);
+        if (start == count) { return .positional; }
+        _ offset = if missing > 0 { self.default_start$.some() } else { 0 };
+        return .suffix(offset, missing, start, end);
     }
 
     public Bool ordered(self) { return self.suffix.empty(); }

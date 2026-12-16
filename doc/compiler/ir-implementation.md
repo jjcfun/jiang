@@ -936,6 +936,7 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 [方法自己的实参](../../test/rebuild/run/specialization_extension_method.jiang)按原声明重新绑定。
 复用前核对参数、结果、调用效果和公开借用来源。[结果不再携带借用](../../test/rebuild/run/specialization_extension_result.jiang)时仍检查参数之间的约束。
 [具名实参](../../test/rebuild/run/specialization_extension_labels.jiang)已按形参排列，换目标后按调用点[重排同类型操作数](../../test/rebuild/run/specialization_extension_cycle.jiang)，保持源码求值顺序和尾随闭包位置，再复核借用。
+候选按模板记录的位置前缀、标签和尾随闭包筛选。[同一签名的不同调用](../../test/rebuild/run/specialization_extension_selection.jiang)可分别选择扩展，目标和默认区域只绑定到各自的调用点。
 [混用具名与默认实参](../../test/rebuild/run/specialization_extension_mixed.jiang)时，先按源码顺序求值显式实参，再按选中声明的形参顺序求值缺省项。
 接收者仍待绑定时，无借用、无需析构且可独立复制的[默认实参](../../test/rebuild/run/specialization_extension_aggregate.jiang)以 `jiang.sema.default_argument` 保留求值位置。
 [原声明仍做类型检查](../../test/rebuild/fail/specialization_extension_invalid_default.jiang)。选定具体目标后，按声明签名和形参位置[共享已检查的区域](../../test/rebuild/run/specialization_extension_deferred.jiang)，每次调用独立执行。
