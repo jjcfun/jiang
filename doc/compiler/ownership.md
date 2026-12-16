@@ -168,6 +168,8 @@
 返回契约需写作 `@life(return: (x, x & y))`，覆盖第二个位置的全部来源。
 布局确定后计算传递闭包，可以处理环。
 [来源图](../../src/compiler/dialect/jiang/ownership/loans.jiang)沿打包、字段提取、块实参、槽读写和调用逐位置连边。
+[位置索引](../../src/compiler/dialect/jiang/ownership/sources.jiang)只登记有边的位置，保留同一块各参数的前驱次序。
+追踪时同一位置只入队一次，跨越[多批写入和循环](../../test/rebuild/run/slice_write_wide.jiang)也要保留[所有可达来源](../../test/rebuild/fail/slice_write_wide_escape.jiang)。
 读取单个字段只要求该字段及其依赖仍有效。复制或移动整个记录会使用全部字段。
 记录整体仍被借用时，改写其中携带借用的字段可能改变来源，当前保守拒绝。
 这些编号和关系只用于检查，不占用运行时记录空间。
