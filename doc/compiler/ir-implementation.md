@@ -690,9 +690,10 @@ IR 框架提供会话内的方言登记与函数体构造。
 ### 泛型与按需下降
 
 0.7 以[已检查的参数化 IR](ir-framework.md#已检查的中层-ir) 表达泛型函数体。
-[`generics.Checked`](../../src/compiler/rebuild/generics.jiang) 保存模板及借用、字段和名义布局等检查结果。
-其中 `template` 字段的类型是 [`sema.specialization.Template`](../../src/compiler/dialect/jiang/sema/specialization.jiang)。
-通过 `checked.template.source` 取得特化前的 `ir.Body`。每个实例在副本上进行替换。
+`generics.Declaration` 记录前端声明和语法位置。
+[`generics.Checked`](../../src/compiler/rebuild/generics.jiang) 保存已检查的定义及借用、字段和名义布局等检查结果。
+其中 `definition` 字段的类型是 [`sema.specialization.Definition`](../../src/compiler/dialect/jiang/sema/specialization.jiang)。
+通过 `checked.definition.body` 取得特化前的 `ir.Body`。每个实例在副本上进行替换。
 目前闭包环境仍保存部分 AST 标识，某些特化失败时前端仍会重建函数体。
 [前端查询](../../src/compiler/dialect/jiang/sema/members.jiang)属于 `jiang.sema`。
 [`core.param`](../../src/compiler/dialect/core/param/param.jiang)按声明符号区分类型形参，
