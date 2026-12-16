@@ -79,7 +79,23 @@
 的首个 SSA 输入。查找方法和[推导实参类型](../../test/rebuild/run/direct_ir_receiver_context.jiang)
 共用已求值的接收者。按值的 `Self self` 按移动或复制规则传参。
 引用接收者的默认返回契约优先取 `self`，显式 `self.a` 只选择[对象内部的区域](../../test/lang/ownership/check/nested_region_receiver_after_borrow.jiang)。
-不同签名重载、默认方法和泛型记录方法仍待接入。
+[泛型记录方法](../../test/rebuild/run/direct_ir_gmethod_apply.jiang)在方法的 `core.generic.declaration`
+中先声明记录的类型参数，再声明方法自己的类型参数。调用点从接收者取得前者，后者可显式提供或从实参推导。
+[同名形参](../../test/rebuild/run/direct_ir_gmethod_shadow.jiang)按符号身份区分。
+[方法的附加条件](../../test/rebuild/run/direct_ir_gmethod_local.jiang)只在方法内部生效。
+泛型记录实现 Trait 时，[方法不能收紧记录承诺的条件](../../test/rebuild/fail/direct_ir_gmethod_trait.jiang)。
+
+检查阶段沿调用关系把 [Trait 需求](../../test/rebuild/run/direct_ir_gmethod_dispatch.jiang)传递到具体记录，
+再用记录的实参绑定实现方法。整个过程只读取签名和参数化绑定，用来检查
+[转发的负约束](../../test/rebuild/fail/direct_ir_gmethod_dispatch_bound.jiang)和
+[不断增长的实例](../../test/rebuild/fail/direct_ir_gmethod_dispatch_unbounded.jiang)。
+发射时只对可达实例替换函数体。不同签名重载、默认方法及常量形参仍待接入。
+
+0.6.1 拒绝显式调用 `Box<Bool>.pick<Int>(b$.ref(), true, 22)`，点调用通过。
+新入口按[显式接收者规则](../language-design.md)让两者共享一个实例。
+0.6.1 放行了[互斥条件](../../test/rebuild/fail/direct_ir_gmethod_conflict.jiang)、
+[跨函数负约束冲突](../../test/rebuild/fail/direct_ir_gmethod_deferred.jiang)、
+通过 Trait 转发的负约束冲突和收紧实现条件的用例。新入口均拒绝。
 
 [临时值借用逃逸](../../test/rebuild/fail/direct_ir_receiver_escape.jiang)两版都拒绝。
 0.6.1 报告 `return_lifetime_source_not_allowed`，新入口报告 `borrowed_value_escape`。

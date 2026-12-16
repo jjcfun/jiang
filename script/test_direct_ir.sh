@@ -31,6 +31,7 @@ cases="$cases|where_(stable|conflict|name|unknown|move|positive_missing|negative
 cases="$cases|trait_(copy|late_copy|cycle|parent_negative|pinned_parent|conflict|list)|where_(late|polarity|no_mutable)"
 cases="$cases|trait_(borrow|module|mutable|duplicate|missing_bound|unmarked|visibility|cross_module)"
 cases="$cases|trait_(parent_missing|receiver|static_mismatch|wrong|self_nominal|static)"
+cases="$cases|trait_record|generic_method_(mut|recursive|static|bad_source|receiver|receiver_type|duplicate|immutable|plain)"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|control_flow/fail/local_maybe_uninitialized|type/fail/main_return_type_mismatch"
@@ -131,6 +132,7 @@ cases="$cases|ownership/check/(nested_region_receiver_after_borrow|receiver_regi
 cases="$cases|ownership/check/(explicit_)?self_move_receiver|ownership/fail/(explicit_)?self_move_receiver_use_after"
 cases="$cases|lifetime/check/implicit_(move_receiver_unique_root|reference_receiver_priority)"
 cases="$cases|lifetime/fail/(implicit_move_receiver_multiple_roots|self_and_param_sources_need_life)"
+cases="$cases|lifetime/check/generic_slice_reference_shape|syntax/check/ref_contextual_keyword"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 "$JIANGC" --emit-llvm -o "$work/nominal.ll" test/rebuild/run/direct_ir_nominal_nested.jiang
@@ -159,6 +161,16 @@ grep -F 'jiang.sema.call(' "$work/methods.sema" | grep -F '@Value::@get' | grep 
 "$JIANGC" --emit-llvm -o "$work/methods.ll" "$methods"
 test "$(grep -E 'call i64 @[^ (]+\(ptr ' "$work/methods.ll" | cut -d@ -f2 | cut -d'(' -f1 | sort -u | wc -l)" -eq 2
 if grep -Fq 'core.generic' "$work/methods.ll"; then exit 1; fi
+
+generic_method=test/rebuild/run/direct_ir_gmethod_apply.jiang
+"$JIANGC" --dump-resolution -o "$work/gmethod.ir" "$generic_method"
+grep -Fq 'core.generic.declaration<@<types>::@Box::@pick, @<types>::@Box::@pick::@T, @<types>::@Box::@pick::@U>' \
+    "$work/gmethod.ir"
+"$JIANGC" --emit-llvm -o "$work/gmethod.ll" "$generic_method"
+test "$(grep -c '^define internal ' "$work/gmethod.ll")" -eq 3
+test "$(grep -c 'call i64 @.*(ptr ' "$work/gmethod.ll")" -eq 2
+test "$(grep 'call i64 @.*(ptr ' "$work/gmethod.ll" | cut -d@ -f2 | cut -d'(' -f1 | sort -u | wc -l)" -eq 1
+if grep -Fq 'core.generic' "$work/gmethod.ll"; then exit 1; fi
 
 generic=test/rebuild/run/direct_ir_generic.jiang
 "$JIANGC" --dump-resolution -o "$work/generic.graph" "$generic"

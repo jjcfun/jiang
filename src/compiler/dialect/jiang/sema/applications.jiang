@@ -124,6 +124,16 @@ struct Caller: Copyable {
     ir.Location site;
 }
 
+struct Dispatch: Copyable {
+    ir.Symbol requirement;
+    ir.Type receiver;
+}
+
+struct Edge: Copyable {
+    Dispatch request;
+    Caller caller;
+}
+
 struct Exclusion: Copyable {
     ir.Symbol owner;
     ir.Symbol formal;
@@ -139,7 +149,60 @@ public struct Obligations: Movable {
     map.WyHashMap<Int, list.ArrayList<Caller>> callers! = map.WyHashMap<Int, list.ArrayList<Caller>>();
     list.ArrayList<Exclusion> pending! = list.ArrayList<Exclusion>();
 
-    public types.Issue? check(Self&! self, ir.Context&! ctx, shapes.Table&! layouts) {
+    map.WyHashMap<Int, list.ArrayList<Dispatch>> requests! = map.WyHashMap<Int, list.ArrayList<Dispatch>>();
+    map.WyHashMap<Int, Bool> visited! = map.WyHashMap<Int, Bool>();
+    list.ArrayList<Edge> edges! = list.ArrayList<Edge>();
+
+    // 调用和需求的登记顺序不固定。每个新需求只与已有调用配对，新增调用也只通知已有需求。
+    public Void dispatch(Self&! self, ir.Context&! ctx, ir.Type receiver, ir.Symbol requirement) {
+        guard parametric.parameter_symbol(ctx, receiver) is .some(parameter)
+            && ctx.scope(parameter) is .some(owner) else { return; }
+        ir.Parameter[2] parts = [.type_ref(receiver), .symbol_ref(requirement)];
+        _ key = ctx.attribute(ctx.dialect(0, "jiang.sema"), "dispatch", parts[..]);
+        if (self.visited.has(key.index)) { return; }
+        self.visited.set(key.index, true);
+        _ request = Dispatch(receiver = receiver, requirement = requirement);
+        self.requests.get_or_insert(owner.index, list.ArrayList<Dispatch>()).add(request);
+        if self.callers.get(owner.index) is .some(calls) {
+            for call in calls.slice() { self.edges.add(Edge(request = request, caller = call)); }
+        }
+    }
+
+    Void register(Self&! self, ir.Context& ctx, Caller caller) {
+        _ target = parametric.owner(ctx, caller.binding.application.declaration)$.some();
+        self.callers.get_or_insert(target.index, list.ArrayList<Caller>()).add(caller);
+        if self.requests.get(target.index) is .some(requests) {
+            for request in requests.slice() { self.edges.add(Edge(request = request, caller = caller)); }
+        }
+    }
+
+    // 将抽象接收者沿实参转发，直到取得具体记录。只绑定方法声明，检查期间不实例化函数体。
+    types.Issue? link(Self&! self, ir.Context&! ctx, Witnesses& witnesses) {
+        _ seen! = map.WyHashMap<Int, Bool>();
+        while !self.edges.empty() {
+            _ edge = self.edges.pop();
+            _ caller = edge.caller;
+            _ requirement = edge.request.requirement;
+            _ base = caller.binding.application.resolve(ctx, edge.request.receiver);
+            if (parametric.parameter_symbol(ctx, base) != null) {
+                self.dispatch(ctx, base, requirement);
+                continue;
+            }
+            guard witnesses.find(ctx, requirement, base) is .some(witness)
+                && witness.bind(ctx, base) is .some(binding) else { continue; }
+            _ key = binding.application.key(ctx);
+            if (seen.has(key.index)) { continue; }
+            seen.set(key.index, true);
+            if (!self.expansion.record(ctx, binding.application)) {
+                return types.Issue(location = caller.site, code = "unbounded_generic_instantiation");
+            }
+            self.register(ctx, Caller(owner = caller.owner, binding = binding, site = caller.site));
+        }
+        return null;
+    }
+
+    public types.Issue? check(Self&! self, ir.Context&! ctx, shapes.Table&! layouts, Witnesses& witnesses) {
+        if self.link(ctx, witnesses) is .some(issue) { return issue; }
         if (self.pending.empty()) { return null; }
         _ seen! = map.WyHashMap<Int, Bool>();
         while !self.pending.empty() {
@@ -169,10 +232,11 @@ public struct Obligations: Movable {
 @life()
 public ir.Attribute@types.Issue infer(
     ir.Context&! ctx, shapes.Table&! layouts, Obligations&! obligations, ir.Symbol owner,
-    ir.Attribute declaration, ir.Attribute prototype, ir.Type[]& actuals, ir.Type[]& supplied, ir.Location loc
+    ir.Attribute declaration, ir.Attribute prototype, ir.Type[]& actuals, ir.Type[]& supplied,
+    ir.Location loc, Int offset
 ) {
     _ inference! = generics.Inference(ctx, declaration);
-    if (supplied.length != 0 && supplied.length + 1 != ctx.arguments(declaration).length) {
+    if (supplied.length + 1 > ctx.arguments(declaration).length) {
         throw types.Issue(location = loc, code = "generic_arg_arity_mismatch");
     }
     for Int i in 0..supplied.length {
@@ -181,7 +245,7 @@ public ir.Attribute@types.Issue infer(
         }
     }
     for Int i in 0..actuals.length {
-        _ formal = func.component(ctx, prototype, i + 1)$.some();
+        _ formal = func.component(ctx, prototype, i + offset + 1)$.some();
         if (!match_type(ctx, inference$.mut_ref(), formal, actuals[i])) {
             throw types.Issue(location = loc, code = "call_arg_type_mismatch");
         }
@@ -207,34 +271,55 @@ public ir.Attribute@types.Issue infer(
     if (!obligations.expansion.record(ctx, binding.application)) {
         throw types.Issue(location = loc, code = "unbounded_generic_instantiation");
     }
-    _ target = parametric.owner(ctx, declaration)$.some();
-    _ edge = Caller(owner = owner, binding = binding, site = loc);
-    obligations.callers.get_or_insert(target.index, list.ArrayList<Caller>()).add(edge);
+    obligations.register(ctx, Caller(owner = owner, binding = binding, site = loc));
     guard signature(ctx, layouts, prototype, binding) is .some(result) else {
         throw types.Issue(location = loc, code = "incompatible_lifetime_shapes");
     }
     return result;
 }
 
-/// 键为需求声明和实现类型的符号，值只保留通过一致性检查的签名。
-public struct Witnesses: Movable {
-    map.WyHashMap<Int, map.WyHashMap<Int, ir.Attribute>> methods! =
-        map.WyHashMap<Int, map.WyHashMap<Int, ir.Attribute>>();
+/// 泛型记录的实现保留声明，只有具体的 Self 确定后才能为方法选择实参。
+struct Witness: Copyable {
+    ir.Attribute prototype;
+    ir.Attribute? declaration;
 
-    public Void bind(Self&! self, ir.Symbol requirement, ir.Symbol record, ir.Attribute implementation) {
-        self.methods.get_or_insert(requirement.index, map.WyHashMap<Int, ir.Attribute>())
-            .set(record.index, implementation);
-    }
-
-    ir.Attribute? resolve(self, ir.Context& ctx, ir.Symbol requirement, parametric.Application bound) {
-        guard self.methods.get(requirement.index) is .some(entries)
-            && bound.argument(ctx, 0) is .type_ref(base) && aggregate.identity(ctx, base) is .some(record)
-            && entries.get(record.index) is .some(implementation) else { return null; }
-        return implementation$.get();
+    generics.Instance? bind(self, ir.Context&! ctx, ir.Type base) {
+        guard self.declaration is .some(decl) && aggregate.applied(ctx, base) is .some(key)
+            && parametric.Application.bind(ctx, decl, ctx.arguments(key)[1..]) is .some(app) else { return null; }
+        return generics.Instance(application = app);
     }
 }
 
-/// 只保留检查完成/// 只保留检查完成的方言定义。嵌套调用先替换实参，仍以被调函数自己的形参身份构造实例。
+public struct Witnesses: Movable {
+    map.WyHashMap<Int, map.WyHashMap<Int, Witness>> methods! =
+        map.WyHashMap<Int, map.WyHashMap<Int, Witness>>();
+
+    public Void bind(
+        Self&! self, ir.Symbol requirement, ir.Symbol record, ir.Attribute prototype, ir.Attribute? declaration
+    ) {
+        self.methods.get_or_insert(requirement.index, map.WyHashMap<Int, Witness>())
+            .set(record.index, Witness(prototype = prototype, declaration = declaration));
+    }
+
+    Witness? find(self, ir.Context& ctx, ir.Symbol requirement, ir.Type base) {
+        guard self.methods.get(requirement.index) is .some(entries)
+            && aggregate.identity(ctx, base) is .some(record)
+            && entries.get(record.index) is .some(found) else { return null; }
+        return found$.get();
+    }
+
+    ir.Attribute? resolve(
+        self, ir.Context&! ctx, shapes.Table&! layouts, ir.Symbol requirement, parametric.Application bound
+    ) {
+        guard bound.argument(ctx, 0) is .type_ref(base)
+            && self.find(ctx, requirement, base) is .some(implementation) else { return null; }
+        if (implementation.declaration == null) { return implementation.prototype; }
+        guard implementation.bind(ctx, base) is .some(binding) else { return null; }
+        return signature(ctx, layouts, implementation.prototype, binding);
+    }
+}
+
+/// 只保留检查完成的方言定义。嵌套调用先替换实参，仍以被调函数自己的形参身份构造实例。
 public struct Definitions: Movable {
     public Witnesses witnesses! = Witnesses();
     map.WyHashMap<Int, Int> indices! = map.WyHashMap<Int, Int>();
@@ -261,7 +346,7 @@ public struct Definitions: Movable {
             && parametric.Application.decode(ctx, key) is .some(app) else { return query; }
         _ bound = app.substitute(ctx, mapping);
         if parametric.owner(ctx, app.declaration) is .some(owner) && self.witnesses.methods.has(owner.index) {
-            return self.witnesses.resolve(ctx, owner, bound);
+            return self.witnesses.resolve(ctx, layouts, owner, bound);
         }
         guard self.index(ctx, app) is .some(index) else { return null; }
         _ body = self.get(index).body$.ref();
