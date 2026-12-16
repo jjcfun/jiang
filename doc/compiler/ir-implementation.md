@@ -697,7 +697,8 @@ IR 框架提供会话内的方言登记与函数体构造。
 0.7 以[已检查的参数化 IR](ir-framework.md#已检查的中层-ir) 表达泛型函数体。
 `generics.Declaration` 记录声明范围和已登记的形参。`jiang.syntax.type_param` 与 `jiang.syntax.const_param` 保留行内写法。
 合并前置常量约束后先登记类型、再登记常量，按源码顺序保存符号。重试直接读取已登记的符号，
-不重新扫描形参列表。约束和常量类型表达式仍由前端解析。
+不重新扫描形参列表。行内 Trait 约束由 `jiang.syntax.bounds` 按顺序保存路径、正负和源码位置。
+名称解析先合并所有 Trait，再绑定关联项。关联项实参、常量类型和独立的 `where` 子句仍由前端解析。
 [`generics.Checked`](../../src/compiler/rebuild/generics.jiang) 保存已检查的定义及借用、字段和名义布局等检查结果。
 其中 `definition` 字段的类型是 [`sema.specialization.Definition`](../../src/compiler/dialect/jiang/sema/specialization.jiang)。
 通过 `checked.definition.body` 取得特化前的 `ir.Body`。每个实例在副本上进行替换。
