@@ -92,6 +92,7 @@ public ir.Value read_evaluation(
 public enum Expansion: Copyable {
     equal(Bool direct),
     contiguous,
+    owner_release,
     destroy,
     box_fields,
 }
@@ -197,7 +198,8 @@ public struct BorrowGroup: Copyable {
     // 解引用的结果位置仍保存完整的形参值，折叠时必须保留该类型。
     public Bool reads_slot! = false;
     public Bool declared! = false;
-    public Bool callback! = false;
+    // 回调签名和协议接收者都可以要求对裸切片进行借用。
+    public Bool signature_view! = false;
     public Bool inferred_local! = false;
     public Bool direct! = false;
     public Bool projected! = false;
@@ -217,14 +219,19 @@ struct BorrowBinding: Copyable {
     Bool inferred_local! = false;
 }
 
+enum CallUse { inferred, declared, receiver }
+
 /// 降低源码时暂存推导和显式标注的区别。完成定义检查后只保留各组的使用条件。
 public struct BorrowUses: Movable {
     map.WyHashMap<Int, BorrowBinding> bindings! = map.WyHashMap<Int, BorrowBinding>();
-    map.WyHashMap<Int, Bool> calls! = map.WyHashMap<Int, Bool>();
+    map.WyHashMap<Int, CallUse> calls! = map.WyHashMap<Int, CallUse>();
 
     public Bool empty(self) { return self.bindings.empty(); }
     public Void record(Self&! self, ir.Value value) { self.bindings.set(value.index, BorrowBinding(value = value)); }
-    public Void record_call(Self&! self, ir.Operation op, Bool inferred) { self.calls.set(op.index, inferred); }
+    public Void record_call(Self&! self, ir.Operation op, Bool inferred) {
+        self.calls.set(op.index, if inferred { CallUse.inferred } else { CallUse.declared });
+    }
+    public Void record_receiver(Self&! self, ir.Operation op) { self.calls.set(op.index, .receiver); }
 
     /// 同一函数体内展开的默认表达式共享 SSA 编号，只接收该表达式新增的值与调用。
     public Void include_default(
@@ -238,7 +245,7 @@ public struct BorrowUses: Movable {
         }
         if (nested.calls.empty()) { return; }
         for Int i in first_op..body.operation_count() {
-            if nested.calls.get(i) is .some(inferred) { self.calls.set(i, inferred$.get()); }
+            if nested.calls.get(i) is .some(kind) { self.calls.set(i, kind$.get()); }
         }
     }
 
@@ -273,6 +280,13 @@ public struct BorrowGroups: Movable {
     public list.ArrayList<BorrowSite> sites! = list.ArrayList<BorrowSite>();
     map.WyHashMap<Int, BorrowCall> inferred! = map.WyHashMap<Int, BorrowCall>();
     list.ArrayList<BorrowUser> users! = list.ArrayList<BorrowUser>();
+    public list.ArrayList<ir.Type> owners! = list.ArrayList<ir.Type>();
+
+    Bool owns_view(self, ir.Type owner) {
+        for t in self.owners.slice() { if (t == owner) { return true; } }
+        return false;
+    }
+
     public list.ArrayList<BorrowGroup> groups! = list.ArrayList<BorrowGroup>();
 
     public Bool projects(self, ir.Type field) {
@@ -280,17 +294,17 @@ public struct BorrowGroups: Movable {
         return false;
     }
 
-    /// 参数取址可以创建环境字段。沿捕获的解引用和取址追踪同权限的重借用。
+    /// 参数取址可以创建环境字段。沿解引用和取址追踪不提升权限的重借用。
     /// 记录位置与借用结果，后续可区分重借用和对整个 T 的读取。
     BorrowSlot? borrow_slot(
         ir.Context& ctx, ir.Body& body, ir.Operation op, ir.OperationName borrow,
-        BorrowUses& uses, map.WyHashMap<Int, Bool>&! projected
+        BorrowUses& uses, map.WyHashMap<Int, Bool>&! projected, ir.Type? owner = null
     ) {
         _ slot = body.result(op);
         _ input = body.input(op, 0);
-        _ source = body.type_of(input);
+        _ source = owner ?? body.type_of(input);
         _ field = capture_field(ctx, source);
-        _ reborrow = field || projected.has(input.index);
+        _ reborrow = owner != null || field || projected.has(input.index);
         Int? cursor! = body.first_use(slot);
         Int count! = 0;
         while cursor is .some(edge) {
@@ -301,11 +315,19 @@ public struct BorrowGroups: Movable {
             if (field || !reborrow && !capture_field(ctx, loan)) {
                 guard uses.bindings.get(v.index) is .some(binding) && binding.value == v else { return null; }
             }
-            if (field) {
+            if (owner != null) {
+                if (!string.equal(ctx.type_name(loan), "shared")
+                    || mem.element_type(ctx, loan) != mem.boxed(ctx, source)) { return null; }
+            } else if (field) {
                 _ write = string.equal(ctx.type_name(source), "capture_mut");
                 UInt8[]& expected = if write { "exclusive" } else { "shared" };
                 if (!string.equal(ctx.type_name(loan), expected)) { return null; }
-            } else if (reborrow && loan != source) { return null; }
+            } else if (reborrow && loan != source) {
+                // 独占入口可派生同一目标的共享视图，不能沿反方向提升权限。
+                if (!string.equal(ctx.type_name(source), "exclusive")
+                    || !string.equal(ctx.type_name(loan), "shared")
+                    || mem.element_type(ctx, loan) != mem.element_type(ctx, source)) { return null; }
+            }
             if (reborrow) { projected.set(v.index, true); }
             count += 1;
             cursor = use.next;
@@ -315,20 +337,27 @@ public struct BorrowGroups: Movable {
         return BorrowSlot(slot = slot, source = source, uses = count);
     }
 
-    /// 回调的形参和结果可能只出现在签名中，没有对应的取址操作。
-    /// 显式契约的位置编号还需按具体签名复核。
+    Void signature_view(Self&! self, ir.Type loan, map.WyHashMap<Int, Int>&! indices) {
+        if (indices.has(loan.index)) { return; }
+        indices.set(loan.index, self.groups.len());
+        self.groups.add(BorrowGroup(loan = loan, signature_view = true));
+    }
+
+    ir.Type? view_element(ir.Context& ctx, ir.Type t) {
+        guard ctx.is_dialect(ctx.dialect_of(t), 0, "jiang.ownership")
+            && (string.equal(ctx.type_name(t), "shared") || string.equal(ctx.type_name(t), "exclusive"))
+            && mem.element_type(ctx, t) is .some(element) && parametric.parameter_symbol(ctx, element) != null
+            else { return null; }
+        return element;
+    }
+
+    /// 回调的形参和结果可能只出现在签名中。显式契约的位置编号还需按具体签名复核。
     Void callback_views(
         Self&! self, ir.Context& ctx, ir.Type pointer, map.WyHashMap<Int, Int>&! indices
     ) {
         if (func.contract(ctx, pointer) != null) { return; }
         for arg in ctx.arguments(pointer) {
-            guard arg is .type_ref(t) && ctx.is_dialect(ctx.dialect_of(t), 0, "jiang.ownership")
-                && (string.equal(ctx.type_name(t), "shared") || string.equal(ctx.type_name(t), "exclusive"))
-                && mem.element_type(ctx, t) is .some(element) && parametric.parameter_symbol(ctx, element) != null
-                else { continue; }
-            if (indices.has(t.index)) { continue; }
-            indices.set(t.index, self.groups.len());
-            self.groups.add(BorrowGroup(loan = t, callback = true));
+            if arg is .type_ref(t) && Self.view_element(ctx, t) != null { self.signature_view(t, indices); }
         }
     }
 
@@ -336,10 +365,10 @@ public struct BorrowGroups: Movable {
     Void analyze(
         Self&! self, ir.Context& ctx, ir.Body& body, ir.OperationName call,
         parametric.Dependencies& deps, BorrowUses& uses, ir.OperationName borrow, ir.OperationName deref,
-        ir.OperationName? parameter, map.WyHashMap<Int, Int> indices!
+        ir.OperationName? parameter, ir.OperationName? pointee, map.WyHashMap<Int, Int> indices!
     ) {
         map.WyHashMap<Int, Bool> projected! = map.WyHashMap<Int, Bool>();
-        // 回调形参和入口借用同型时，允许直接转发或沿同权限重借用链传递。
+        // 只有已登记的签名可沿入口借用和重借用链传递。
         if (!indices.empty()) {
             _ entry = body.block(0);
             for Int i in 0..body.argument_count(entry) {
@@ -360,6 +389,15 @@ public struct BorrowGroups: Movable {
                     && parametric.parameter_symbol(ctx, body.type_of(arg)) != null
                     && Self.borrow_slot(ctx, body, op, borrow, uses, projected$.mut_ref()) is .some(item) {
                     self.parameters.add(item);
+                }
+                continue;
+            }
+            if kind == pointee && !self.owners.empty() {
+                _ slot = body.type_of(body.input(op, 0));
+                if place.element_type(ctx, ctx.dialect_of(slot), slot) is .some(owner) && self.owns_view(owner)
+                    && Self.borrow_slot(ctx, body, op, borrow, uses, projected$.mut_ref(), owner) is .some(item) {
+                    self.projections.add(item);
+                    self.sites.add(BorrowSite(operation = i, source = null));
                 }
                 continue;
             }
@@ -424,18 +462,23 @@ public struct BorrowGroups: Movable {
                     cursor = use.next;
                     continue;
                 }
-                if (kind == indirect && group.callback && use.position > 0) {
+                if (kind == indirect && group.signature_view && use.position > 0) {
                     _ pointer = body.type_of(body.input(op, 0));
                     if (func.component(ctx, pointer, use.position) == group.loan) {
                         cursor = use.next;
                         continue;
                     }
                 }
-                guard kind == call && uses.calls.get(op.index) is .some(inferred) else {
+                guard kind == call && uses.calls.get(op.index) is .some(mode) else {
                     group.replaceable = false;
                     break;
                 }
-                if (!inferred$.get()) {
+                if (mode$.get() == .receiver) {
+                    if (use.position != 0) { group.replaceable = false; break; }
+                    cursor = use.next;
+                    continue;
+                }
+                if (mode$.get() == .declared) {
                     group.declared = true;
                     cursor = use.next;
                     continue;
@@ -874,6 +917,11 @@ public struct ContiguousUses: Movable {
         self.entries.add(ContiguousUse(receiver = receiver, iteration = iteration));
     }
 
+    public Bool contains(self, ir.Type receiver) {
+        for use in self.entries.slice() { if (use.receiver == receiver) { return true; } }
+        return false;
+    }
+
     public Void merge(Self&! self, ContiguousUses& other) {
         for use in other.entries.slice() { self.record(use.receiver, use.iteration); }
     }
@@ -1004,7 +1052,8 @@ public struct Template: Movable {
     }
 
     /// 已绑定的普通实现保留调用，内建数组在借用检查消费完原操作编号后展开。
-    public Void record_contiguous(Self&! self, Int site, ir.Type receiver) {
+    public Void record_contiguous(Self&! self, Int site, ir.Type receiver, BorrowUses&! uses) {
+        uses.record_receiver(self.source.operation(self.sites.get(site)));
         self.contiguous.record(receiver, false);
         Expansion action = .contiguous;
         self.expansions.add((self.sites.get(site), action));
@@ -1058,7 +1107,41 @@ public struct Template: Movable {
         return false;
     }
 
-    /// 裸数组没有独立布局。只能通过已登记的回调借用及其重借用位置使用。
+    /// 只有入口拥有者经参数槽借出、按原出口释放的情况能直接换成切片。
+    /// 显式移动、重新赋值或转交给其他调用都需要重新规划清理。
+    Bool owner_view(
+        ir.Context& ctx, ir.Body& body, ir.Type owner, ir.OperationName parameter, mem.HeapOps heap,
+        list.ArrayList<(Int, Expansion)>&! expansions
+    ) {
+        list.ArrayList<Int> releases! = list.ArrayList<Int>();
+        for Int i in 0..body.value_count() {
+            _ v = body.value(i);
+            _ t = body.type_of(v);
+            if (t == owner) {
+                guard body.definition(v) is .argument(entry, _) && entry == body.block(0)
+                    && body.first_use(v) is .some(u) && body.use_at(u).next == null
+                    && ctx.prototype(body.name(body.use_at(u).user)) == parameter else { return false; }
+                continue;
+            }
+            if (place.element_type(ctx, ctx.dialect_of(t), t) != owner) { continue; }
+            guard body.definition(v) is .result(op, _) && ctx.prototype(body.name(op)) == parameter
+                else { return false; }
+            Int? cursor! = body.first_use(v);
+            while cursor is .some(edge) {
+                _ use = body.use_at(edge);
+                _ kind = ctx.prototype(body.name(use.user));
+                if (kind == heap.free) { releases.add(use.user.index); }
+                else if (kind != heap.pointee) { return false; }
+                cursor = use.next;
+            }
+        }
+        if (releases.empty()) { return false; }
+        Expansion action = .owner_release;
+        for i in releases.slice() { expansions.add((i, action)); }
+        return true;
+    }
+
+    /// 裸切片没有独立布局。只允许已登记的签名借用及其重借用位置。
     public Bool view_only(self, ir.Context& ctx, ir.Type formal) {
         Bool found! = false;
         for t in self.dependencies.referencing_types() {
@@ -1066,9 +1149,10 @@ public struct Template: Movable {
                 if (arg != ir.Parameter.type_ref(formal)) { continue; }
                 _ d = ctx.dialect_of(t);
                 if (ctx.is_dialect(d, 0, "jiang.place") && place.element_type(ctx, d, t) == formal) { continue; }
+                if (self.borrows.owns_view(t)) { continue; }
                 Bool bound! = false;
                 for group in self.borrows.groups.slice() {
-                    if (group.loan == t && group.callback && group.replaceable && !group.reads_slot) {
+                    if (group.loan == t && group.signature_view && group.replaceable && !group.reads_slot) {
                         bound = true;
                         break;
                     }
@@ -1119,12 +1203,21 @@ public struct Template: Movable {
 
     public Bool collect_storage(
         Self&! self, ir.Context& ctx, inference.TypeMatcher& matcher, BorrowUses& uses,
-        ir.OperationName borrow, ir.OperationName deref, ir.OperationName? parameter = null
+        ir.OperationName borrow, ir.OperationName deref, ir.OperationName? parameter = null, mem.HeapOps? heap = null
     ) {
         if (!self.storage.collect(ctx, self.dependencies$.ref(), matcher)) { return false; }
         map.WyHashMap<Int, Int> indices! = map.WyHashMap<Int, Int>();
         for t in self.dependencies.referencing_types() {
             matcher.collect_projection(t, self.type_projections$.mut_ref());
+            if self.contiguous.count() != 0 && heap is .some(ops) && parameter is .some(root)
+                && mem.boxed(ctx, t) is .some(inner) && self.contiguous.contains(inner)
+                && Self.owner_view(ctx, self.source$.ref(), t, root, ops, self.expansions$.mut_ref()) {
+                self.borrows.owners.add(t);
+            }
+            if self.contiguous.count() != 0 && BorrowGroups.view_element(ctx, t) is .some(formal)
+                && self.contiguous.contains(formal) {
+                self.borrows.signature_view(t, indices$.mut_ref());
+            }
             if (capture_field(ctx, t)) {
                 self.capture_types.add(t);
                 continue;
@@ -1139,7 +1232,7 @@ public struct Template: Movable {
         }
         if (!indices.empty() || !uses.empty() || !self.capture_types.empty()) {
             self.borrows.analyze(ctx, self.source$.ref(), self.call, self.dependencies$.ref(), uses, borrow, deref,
-                parameter, indices);
+                parameter, if heap is .some(ops) { ops.pointee } else { null }, indices);
         }
         return true;
     }

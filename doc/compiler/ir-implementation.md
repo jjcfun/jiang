@@ -493,7 +493,13 @@ done
   [模板选中的协议](../../test/rebuild/run/contiguous_dispatch.jiang)在实例化时优先于同名普通扩展。
   [定长数组](../../test/rebuild/run/specialization_contiguous_array.jiang)的协议调用通过借用检查后展开为逻辑长度和首地址。
   [显式调用与循环](../../test/rebuild/run/specialization_contiguous_dispatch.jiang)按接收者合并依赖。
-  只有循环需要检查优先级更高的 `Sequence` 实现。切换遍历方式或绑定内建切片时仍需重查。
+  只有循环需要检查优先级更高的 `Sequence` 实现。切换遍历方式时仍需重查。
+  [借用切片](../../test/rebuild/run/specialization_contiguous_slice.jiang)和回调共用签名检查。显式句柄和推导出的裸切片仅在模板不读取整个形参值时共用视图。
+  重借用允许收窄权限，
+  保留哨兵与[来源](../../test/rebuild/fail/specialization_contiguous_conflict.jiang)。
+  [元素类型](../../test/rebuild/run/specialization_contiguous_element.jiang)由实参绑定。
+  [拥有型切片](../../test/rebuild/run/specialization_contiguous_owner.jiang)仅在入口参数用于借用和释放时复用清理分支，
+  在释放前补齐元素析构。
 - [协议遍历](../../test/rebuild/run/iteration_generic.jiang)从核心 Trait 选择实现，沿用普通方法调用和关联类型绑定。
   `Sequence` 的入口调用一次 `make_iterator`，循环头每轮调用一次 `next`，沿成功边解包同一个可选结果。
   [游标和临时源](../../test/rebuild/run/iteration_temporary.jiang)由整个循环持有，每次跳转先清理本轮的元素。
