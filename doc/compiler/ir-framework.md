@@ -5,7 +5,7 @@
 
 ```mermaid
 flowchart LR
-    A["Jiang AST"] --> Q["jiang.sema · 前端语义"]
+    A["Jiang AST"] --> S["jiang.syntax · 源码语法"] --> Q["jiang.sema · 前端语义"]
     Q --> M["参数化定义 · core.generic 与其他方言"]
     X["自定义语言 IR"] --> M
     M -->|"按需绑定与验证"| I["具体实例"]
@@ -38,6 +38,7 @@ flowchart LR
 
 | 方言 | 负责的语义 |
 | --- | --- |
+| `jiang.syntax` | 源码中的声明、未解析路径和位置，不依赖解析器节点或语义结果 |
 | `jiang.sema` | 前端名称解析、类型推导、约束、重载选择和编译期求值请求 |
 | `jiang.place` | 存储位置的身份与投影，包括字段、下标和解引用 |
 | `jiang.ownership` | 初始化、复制、移动、借用来源、生命周期契约与析构 |
