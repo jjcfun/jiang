@@ -1986,6 +1986,13 @@ for item in Pin Token; do
   grep -q "core[.]mem[.]ptr<.*@${item},.*core[.]mem[.]pointer_null()" "$work/address-region.ir"
 done
 
+# 重绑标签与载荷后，函数体内的调用只在定义时推导一次。
+for item in layout drop; do
+    src="test/rebuild/run/specialization_enum_$item.jiang"
+    "$JIANGC" --dump-resolution -o "$work/enum-$item.calls" "$src"
+    test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/enum-$item.calls")" -eq 1
+done
+
 # 裸指针读写在模板中保留，绑定后验证具体元素。嵌套调用和编译期区域均只推导一次。
 for item in combined forward region buffer composite; do
     src="test/rebuild/run/specialization_raw_$item.jiang"

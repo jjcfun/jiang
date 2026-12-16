@@ -877,6 +877,8 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 [类型布局](../../test/rebuild/run/generic_sum_layout.jiang)。模板先检查表达式和已知值。
 依赖符号的判别式及随后的隐式递增成员保留到实例化时求值，构造、模式和
 [清理](../../test/rebuild/run/generic_sum_drop.jiang)通过 `jiang.sema.const_read` 读取成员符号。
+[函数模板](../../test/rebuild/run/specialization_enum_layout.jiang)按声明顺序同时替换枚举、标签和载荷记录，
+[退出清理](../../test/rebuild/run/specialization_enum_drop.jiang)按具体判别值选择活动成员。
 绑定后重新检查范围与重复值，包含仅在函数体中出现的实例。具体操作复用公共方言的整数和聚合表示。
 引用载荷按实际借用位置绑定，类型形参实例化为[无借用的值](../../test/rebuild/run/generic_sum_region.jiang)
 时可以保留声明上的来源约束。
