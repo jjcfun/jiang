@@ -828,6 +828,31 @@ echo '@region(a) struct S { @life(x: a) (Int& x)? item; }' > "$work/optional_fie
 if "$JIANGC" --check "$work/optional_field.jiang" 2>"$work/optional_field.err"; then exit 1; fi
 grep -qx structured_field_life_binding_required "$work/optional_field.err"
 
+# 匿名括号不增加载荷层级，带契约名的元组作为一个实参传递。
+cat > "$work/variant.jiang" <<'EOF'
+enum [Int8] Entry: Copyable { empty = -128, pair(((Int, Int))), single((Int, Int) p) = 127 }
+Int value(Entry e) {
+    switch e {
+        .empty => 0,
+        .pair(a, b) => a + b,
+        .single(p) => p[0] + p[1]
+    }
+}
+const Int first = value(.pair(20, 1));
+Int main() {
+    assert(Int(Entry.empty) == -128);
+    assert(Int(Entry.pair(0, 1)) == -127);
+    first + value(.single((19, 2)))
+}
+EOF
+"$JIANGC" -o "$work/variant" "$work/variant.jiang"
+status=0
+"$work/variant" || status=$?
+test "$status" -eq 42
+echo 'enum Bad { item(Int[], Int) }' > "$work/bare_slice.jiang"
+if "$JIANGC" --check "$work/bare_slice.jiang" 2>"$work/bare_slice.err"; then exit 1; fi
+grep -qx slice_value_value_type "$work/bare_slice.err"
+
 # 同一模式按形参区分类型名和常量名。
 for arg in 'Missing, 1' 'Int, missing'; do
     cat > "$work/pattern.jiang" <<EOF
