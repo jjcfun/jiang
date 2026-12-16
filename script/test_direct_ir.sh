@@ -44,6 +44,11 @@ cases="$cases|import/check/alias_star_(leaf|mid|namespace_path_mid|namespace_pub
 cases="$cases|import/check/import_star_(direct|leaf|mid|private_mid|public_reexport)|import/fail/alias_star_private"
 cases="$cases|import/run/alias_star_namespace(_legacy|_public)?"
 cases="$cases|package/check/public_api_exported_alias_(app/main|lib/internal|lib/lib)"
+cases="$cases|lifetime/check/(borrow_source_write_then_use|return_parameter_reference|return_through_local_reference)"
+cases="$cases|lifetime/fail/(explicit_life_restricts_return_sources|return_multiple_sources_need_life)"
+cases="$cases|ownership/check/(borrow_reference_basic|mutable_reference_after_last_use|mutable_reference_parameter)"
+cases="$cases|ownership/fail/(borrow_return_local_escape|mutable_reference_binding_use_after_move)"
+cases="$cases|ownership/fail/mutable_reference_(blocks_source_access|conflicts_with_live_shared|duplicate_call_argument)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 record=test/rebuild/run/direct_ir_record_write.jiang
@@ -165,6 +170,12 @@ cp "$work/inputs/lib.jiang" "$work/original"
 if "$JIANGC" --dump-core -o "$work/inputs/lib.jiang" "$work/inputs/main.jiang" 2>"$work/conflict"; then exit 1; fi
 grep -Fq 'input and output paths must differ' "$work/conflict"
 cmp "$work/original" "$work/inputs/lib.jiang"
+# 只检查调用方，返回来源应完全由签名决定。
+"$JIANGC" --function main --check test/rebuild/run/direct_ir_loan_source.jiang
+if "$JIANGC" --function main --check test/rebuild/fail/direct_ir_loan_source.jiang >"$work/loan" 2>&1; then
+    exit 1
+fi
+grep -Fq 'mutable_borrow_conflict' "$work/loan"
 logic=test/rebuild/run/direct_ir_short_circuit.jiang
 "$JIANGC" --dump-syntax -o "$work/logic.syntax" "$logic"
 grep -Fq 'jiang.syntax.and(' "$work/logic.syntax"

@@ -46,7 +46,17 @@
 `&&` 和 `||` 在语法层将右操作数保存在独立区域。两个操作数都经过类型检查，
 运行时按左值决定是否执行右侧，汇合块参数接收实际结果。
 循环回边重新计算条件，`break` 和 `continue` 使用最近一层循环的目标。
-初始化和借用检查先于向 `core.mem` 的转换。当前支持按值结构体和元组的字段读写。字段默认值、自定义构造、引用和生命周期尚待接入。
+初始化和借用检查先于向 `core.mem` 的转换。当前支持按值结构体和元组的字段读写。字段默认值和自定义构造尚待接入。
+
+直接引用支持 `T&`、`T&!`、`$.ref()`、`$.mut_ref()`、`$.get()` 和 `$.set()`。取址时为局部值保留存储。
+[签名契约](../../src/compiler/dialect/jiang/sema/life.jiang)把直接引用的返回来源写入函数签名。
+省略 `@life` 时，返回直接引用要求恰有一个直接引用输入。显式 `@life()` 不推断返回来源。
+[所有权方言](../../src/compiler/dialect/jiang/ownership/regions.jiang)从签名读取来源，调用方无需查看被调函数体。
+[共享引用](../../test/rebuild/run/direct_ir_loan_shared.jiang)能观察到原位置被写入的新值。
+当 `@life(return: left)` 指定可变引用来源，返回引用仍在使用期间，
+[写左参数的来源](../../test/rebuild/fail/direct_ir_loan_source.jiang)报 `mutable_borrow_conflict`，
+[写右参数的来源](../../test/rebuild/run/direct_ir_loan_source.jiang)通过。0.6.1 对这两个用例均放行。
+聚合内部的生命周期位置、`@region`、切片和跨调用字段写回仍待验证和补齐。
 
 按[一元组规则](../jiang.md#一元组)，[具名一元组](../../test/rebuild/run/direct_ir_tuple_unary.jiang)与元素等价，
 0.6.1 会报返回类型和解构类型不匹配。[解构中的元组类型](../../test/rebuild/run/direct_ir_tuple_alias.jiang)

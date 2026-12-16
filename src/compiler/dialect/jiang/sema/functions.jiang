@@ -12,13 +12,55 @@ import cf;
 import place;
 alias calls = import "./calls.jiang";
 alias scope = import "./scope.jiang";
-alias Binding = scope.Binding<ir.Value>;
+import loan_types;
+alias map = import "../../../support/map.jiang";
+struct Local: Copyable {
+    ir.Value value;
+    Bool writable;
+}
+alias Binding = scope.Binding<Local>;
 alias operators = import "./operators.jiang";
 alias string = import "../../../support/string.jiang";
 alias list = import "../../../support/list.jiang";
 alias signatures = import "./signatures.jiang";
 alias members = import "./members.jiang";
 alias Issue = signatures.Issue;
+
+enum Access { value, assign, shared, exclusive, project_write, project_read }
+
+/// 位置需求只沿投影的基值传播。名字集合只决定是否预留存储，身份、遮蔽和权限仍按实际绑定检查。
+struct Uses: Movable {
+    list.ArrayList<Access> modes! = list.ArrayList<Access>();
+    map.WyHashMap<Int, Bool> addressed! = map.WyHashMap<Int, Bool>();
+
+    Issue? collect(Self&! self, source.FunctionOps syntax, ir.Body& input) {
+        for Int i in 0..input.value_count() { self.modes.add(.value); }
+        for Int i in 0..input.operation_count() {
+            _ op = input.operation(i);
+            _ name = input.name(op);
+            Access mode!;
+            if (name == syntax.assign) { mode = .assign; }
+            else if (name == syntax.borrow) { mode = .shared; }
+            else if (name == syntax.borrow_mut) { mode = .exclusive; }
+            else { continue; }
+            ir.Value target! = input.input(op, 0);
+            while input.definition(target) is .result(producer, _) {
+                self.modes.set(target.index, mode);
+                _ kind = input.name(producer);
+                if (kind == syntax.reference) {
+                    if (name != syntax.assign) { self.addressed.set(input.attrs(producer)[0].index, true); }
+                    break;
+                }
+                if (kind != syntax.member && kind != syntax.subscript) {
+                    return Issue(location = input.location(op), code = "immutable_assignment_target");
+                }
+                mode = if name == syntax.borrow { .project_read } else { .project_write };
+                target = input.input(producer, 0);
+            }
+        }
+        return null;
+    }
+}
 
 /// 仅在循环体内可用，嵌套分支继承最近一层循环的出口和回边。
 struct Loop: Copyable {
@@ -43,6 +85,12 @@ public struct FunctionPass: Copyable {
     public ir.OperationName copy_op;
     public aggregate.Ops constructors;
     public ir.OperationName field;
+    public ir.OperationName borrow;
+    public ir.OperationName deref;
+    public ir.OperationName move_ref;
+    public ir.OperationName reborrow_slot;
+    public ir.OperationName unit;
+    public ir.Type unit_type;
 
     ir.Type? element(self, ir.Context& ctx, ir.Body& body, ir.Value value) {
         return place.element_type(ctx, ctx.signature(self.slots.local).dialect, body.type_of(value));
@@ -51,9 +99,10 @@ public struct FunctionPass: Copyable {
     /// 已初始化的只读变量直接绑定 SSA 值。存储操作按元素类型特化，保留原操作的访问语义。
     ir.Value bind(
         self, ir.Context&! ctx, ir.Body&! out, ir.Block block, source.Input local,
-        ir.Type t, ir.Value? initial, ir.Location loc, Bool parameter = false
+        ir.Type t, ir.Value? initial, ir.Location loc, Uses& uses, Bool parameter = false
     ) {
-        if initial is .some(value) && !local.mutable_binding { return value; }
+        if initial is .some(value) && !local.mutable_binding
+            && (!uses.addressed.has(local.name.index) || loan_types.referent(ctx, t) != null) { return value; }
         _ d = ctx.signature(self.slots.local).dialect;
         ir.Type[1] result = [place.reference(ctx, d, t)];
         if initial is .some(value) {
@@ -76,9 +125,35 @@ public struct FunctionPass: Copyable {
         guard self.element(ctx, out, value) is .some(t) else { return value; }
         ir.Type[1] inputs = [out.type_of(value)];
         ir.Type[1] result = [t];
-        _ name = ctx.specialize(self.copy_op, inputs[..], result[..]);
+        _ load = if loan_types.writable(ctx, t) == true { self.reborrow_slot } else { self.copy_op };
+        _ name = ctx.specialize(load, inputs[..], result[..]);
         ir.Value[1] args = [value];
         _ op = out.append(ctx, block, name, args[..], loc);
+        return out.result(op);
+    }
+
+    ir.Value unary(
+        self, ir.Context&! ctx, ir.Body&! out, ir.Block block, ir.OperationName prototype,
+        ir.Value arg, ir.Type t, ir.Location loc
+    ) {
+        ir.Type[1] inputs = [out.type_of(arg)];
+        ir.Type[1] result = [t];
+        ir.Value[1] args = [arg];
+        _ kind = ctx.specialize(prototype, inputs[..], result[..]);
+        _ op = out.append(ctx, block, kind, args[..], loc);
+        return out.result(op);
+    }
+
+    ir.Value address(
+        self, ir.Context&! ctx, ir.Body&! out, ir.Block block, ir.Value arg, ir.Type referent, ir.Location loc
+    ) {
+        _ slot = place.reference(ctx, ctx.signature(self.field).dialect, referent);
+        return self.unary(ctx, out, block, self.deref, arg, slot, loc);
+    }
+
+    ir.Value empty_value(self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Location loc) {
+        ir.Value[0] empty = [];
+        _ op = out.append(ctx, block, self.unit, empty[..], loc);
         return out.result(op);
     }
 
@@ -122,6 +197,8 @@ public struct FunctionPass: Copyable {
         self, ir.Context&! ctx, members.Resolution&! resolution, signatures.Requests&! requests,
         signatures.Declaration decl, ir.Body& input, ir.Body&! out
     ) {
+        _ uses! = Uses();
+        if uses.collect(self.syntax, input) is .some(issue) { return issue; }
         _ params = decl.method.inputs;
         _ types! = small.SmallVector<ir.Type>(params.length);
         for Int i in 0..params.length { types.add(func.component(ctx, decl.signature, i + 1)$.some()); }
@@ -135,31 +212,24 @@ public struct FunctionPass: Copyable {
             _ site = if param.name_start is .some(start) {
                 ir.Location(source = loc.source, start = start, length = ctx.attribute_name(param.name).length)
             } else { loc };
-            _ value = self.bind(ctx, out, block, param, types.get(i), arg, site, true);
-            locals.add(Binding(name = param.name, value = value));
+            _ value = self.bind(ctx, out, block, param, types.get(i), arg, site, uses$.ref(), true);
+            locals.add(Binding(name = param.name, value = Local(value = value, writable = param.mutable_binding)));
         }
         _ values! = list.ArrayList<ir.Value?>();
         for Int i in 0..input.value_count() { values.add(null); }
-        // 仅沿赋值目标的基值反向传递位置需求，下标和右侧表达式仍按值求值。
-        _ destinations! = list.ArrayList<Bool>();
-        for Int i in 0..input.value_count() { destinations.add(false); }
-        for Int i in 0..input.operation_count() {
-            _ op = input.operation(i);
-            if (input.name(op) != self.syntax.assign) { continue; }
-            ir.Value target! = input.input(op, 0);
-            while input.definition(target) is .result(producer, _) {
-                destinations.set(target.index, true);
-                _ kind = input.name(producer);
-                if (kind == self.syntax.reference) { break; }
-                if (kind != self.syntax.member && kind != self.syntax.subscript) {
-                    return Issue(location = input.location(op), code = "immutable_assignment_target");
-                }
-                target = input.input(producer, 0);
-            }
-        }
         _ exit = try self.sequence(ctx, resolution, requests, input, input.block(0), out,
-            block, locals$.mut_ref(), values$.mut_ref(), destinations$.ref()) catch issue { return issue; };
-        if (exit != null) { return Issue(location = input.location(input.root()), code = "missing_return"); }
+            block, locals$.mut_ref(), values$.mut_ref(), uses$.ref()) catch issue { return issue; };
+        if exit is .some(last) {
+            _ loc = input.location(input.root());
+            if (func.component(ctx, decl.signature, 0) != self.unit_type) {
+                return Issue(location = loc, code = "missing_return");
+            }
+            ir.Value[1] args = [self.empty_value(ctx, out, last, loc)];
+            ir.Type[1] inputs = [self.unit_type];
+            ir.Type[0] none = [];
+            _ ret = ctx.specialize(self.ret, inputs[..], none[..]);
+            out.append(ctx, last, ret, args[..], loc);
+        }
         return null;
     }
 
@@ -290,7 +360,7 @@ public struct FunctionPass: Copyable {
     Issue? pattern(
         self, ir.Context&! ctx, members.Resolution&! resolution, signatures.Requests&! requests,
         ir.Body&! out, ir.Block block, small.SmallVector<Binding>&! locals, Int base,
-        ir.Attribute attr, ir.Value? initial, ir.Location loc, Bool nested = false
+        ir.Attribute attr, ir.Value? initial, ir.Location loc, Uses& uses, Bool nested = false
     ) {
         if (string.equal(ctx.attribute_name(attr), "tuple_pattern")) {
             _ value = initial$.some();
@@ -304,7 +374,7 @@ public struct FunctionPass: Copyable {
             for Int i in 0..count {
                 guard ctx.arguments(attr)[i] is .attribute(child) else { continue; }
                 _ arg = if count == 1 { value } else { self.extract(ctx, out, block, value, i, loc) };
-                if self.pattern(ctx, resolution, requests, out, block, locals, base, child, arg, loc, true)
+                if self.pattern(ctx, resolution, requests, out, block, locals, base, child, arg, loc, uses, true)
                     is .some(issue) { return issue; }
             }
             return null;
@@ -332,8 +402,12 @@ public struct FunctionPass: Copyable {
         if (Binding.find(ctx, locals.slice(), ctx.attribute_name(label), base) != null) {
             return Issue(location = site, code = "duplicate_def");
         }
-        _ value = self.bind(ctx, out, block, local, t, initial, site);
-        locals.add(Binding(name = label, value = value));
+        ir.Value? bound! = initial;
+        if initial is .some(arg) && loan_types.writable(ctx, t) == true {
+            bound = self.unary(ctx, out, block, self.move_ref, arg, t, site);
+        }
+        _ value = self.bind(ctx, out, block, local, t, bound, site, uses);
+        locals.add(Binding(name = label, value = Local(value = value, writable = local.mutable_binding)));
         return null;
     }
 
@@ -342,7 +416,7 @@ public struct FunctionPass: Copyable {
         self, ir.Context&! ctx, members.Resolution&! resolution, signatures.Requests&! requests,
         ir.Body& input, ir.Block source_block, ir.Body&! out, ir.Block entry,
         small.SmallVector<Binding>&! locals, list.ArrayList<ir.Value?>&! values,
-        list.ArrayList<Bool>& destinations, Loop? targets = null, Bool tail_position = true
+        Uses& uses, Loop? targets = null, Bool tail_position = true
     ) {
         _ base = locals.len();
         _ number = arith.IntegerType.decode(ctx, self.word)$.some();
@@ -380,7 +454,7 @@ public struct FunctionPass: Copyable {
                 out.append(ctx, block, self.branches.cond_br, args[..], loc, edges[..]);
                 _ test = input.entry(input.region(op, 0))$.some();
                 _ exit = try self.sequence(ctx, resolution, requests, input, test, out, rhs,
-                    locals, values, destinations) catch issue { throw issue; };
+                    locals, values, uses) catch issue { throw issue; };
                 _ last = input.last(test)$.some();
                 ir.Value[1] right = [values.get(input.input(last, 0).index)$.some()];
                 ir.Block[1] dest = [join];
@@ -395,7 +469,7 @@ public struct FunctionPass: Copyable {
                 if (loop) { self.jump(ctx, out, block, head, loc); }
                 _ test = input.entry(input.region(op, 0))$.some();
                 _ checked = try self.sequence(ctx, resolution, requests, input, test, out, head,
-                    locals, values, destinations) catch issue { throw issue; };
+                    locals, values, uses) catch issue { throw issue; };
                 _ last = input.last(test)$.some();
                 _ condition = values.get(input.input(last, 0).index)$.some();
                 _ yes = out.add_block(region, none[..]);
@@ -407,7 +481,7 @@ public struct FunctionPass: Copyable {
                 Loop? active = if loop { Loop(head = head, exit = no) } else { targets };
                 _ tail = tail_position && cursor == null && !loop;
                 _ left = try self.sequence(ctx, resolution, requests, input, body, out, yes,
-                    locals, values, destinations, active, tail) catch issue { throw issue; };
+                    locals, values, uses, active, tail) catch issue { throw issue; };
                 if (loop) {
                     if left is .some(end) { self.jump(ctx, out, end, head, loc); }
                     path = no;
@@ -415,7 +489,7 @@ public struct FunctionPass: Copyable {
                 }
                 _ other = input.entry(input.region(op, 2))$.some();
                 _ right = try self.sequence(ctx, resolution, requests, input, other, out, no,
-                    locals, values, destinations, targets, tail) catch issue { throw issue; };
+                    locals, values, uses, targets, tail) catch issue { throw issue; };
                 if left is .some(a) && right is .some(b) {
                     _ join = out.add_block(region, none[..]);
                     self.jump(ctx, out, a, join, loc);
@@ -447,7 +521,7 @@ public struct FunctionPass: Copyable {
             if (kind == self.syntax.bind || kind == self.syntax.uninit) {
                 ir.Value? initial! = null;
                 if (kind == self.syntax.bind) { initial = values.get(input.input(op, 0).index); }
-                if self.pattern(ctx, resolution, requests, out, block, locals, base, attrs[0], initial, loc)
+                if self.pattern(ctx, resolution, requests, out, block, locals, base, attrs[0], initial, loc, uses)
                     is .some(issue) { throw issue; }
                 continue;
             }
@@ -466,7 +540,37 @@ public struct FunctionPass: Copyable {
                 continue;
             }
             ir.Value result!;
-            if (kind == self.syntax.negate) {
+            if (kind == self.syntax.unit) {
+                result = self.empty_value(ctx, out, block, loc);
+            } else if (kind == self.syntax.borrow || kind == self.syntax.borrow_mut) {
+                _ slot = values.get(input.input(op, 0).index)$.some();
+                guard self.element(ctx, out, slot) is .some(element) else {
+                    throw Issue(location = loc, code = "borrow_binding_ref_source");
+                }
+                _ t = loan_types.loan_type(ctx, ctx.signature(self.borrow).dialect, element,
+                    kind == self.syntax.borrow_mut);
+                result = self.unary(ctx, out, block, self.borrow, slot, t, loc);
+            } else if (kind == self.syntax.get || kind == self.syntax.set) {
+                _ ref_value = values.get(input.input(op, 0).index)$.some();
+                _ t = out.type_of(ref_value);
+                guard loan_types.referent(ctx, t) is .some(element) else {
+                    throw Issue(location = loc, code = "expected_reference");
+                }
+                _ slot = self.address(ctx, out, block, ref_value, element, loc);
+                if (kind == self.syntax.get) { result = self.read(ctx, out, block, slot, loc); }
+                else {
+                    if (loan_types.writable(ctx, t) != true) {
+                        throw Issue(location = loc, code = "immutable_assignment_target");
+                    }
+                    _ rhs = values.get(input.input(op, 1).index)$.some();
+                    if (out.type_of(rhs) != element) { throw Issue(location = loc, code = "assignment_type_mismatch"); }
+                    ir.Value[2] args = [slot, rhs];
+                    ir.Type[2] types = [out.type_of(slot), element];
+                    _ store = ctx.specialize(self.slots.store, types[..], none[..]);
+                    out.append(ctx, block, store, args[..], loc);
+                    result = self.empty_value(ctx, out, block, loc);
+                }
+            } else if (kind == self.syntax.negate) {
                 _ value = values.get(input.input(op, 0).index)$.some();
                 if (out.type_of(value) != self.flag) { throw Issue(location = loc, code = "expected_bool"); }
                 ir.Attribute[1] zero = [arith.scalar_literal(ctx, self.flag, 0)$.some()];
@@ -489,13 +593,30 @@ public struct FunctionPass: Copyable {
                 guard Binding.find(ctx, locals.slice(), ctx.attribute_name(attrs[0]), 0) is .some(index) else {
                     throw Issue(location = loc, code = "unknown_name");
                 }
-                _ local = locals.get(index).value;
-                if (destinations.get(input.result(op).index)) {
-                    if (self.element(ctx, out, local) == null) {
+                _ binding = locals.get(index).value;
+                _ local = binding.value;
+                _ mode = uses.modes.get(input.result(op).index);
+                _ raw = self.element(ctx, out, local) ?? out.type_of(local);
+                if (mode == .value) { result = self.read(ctx, out, block, local, loc); }
+                else if mode != .assign && loan_types.referent(ctx, raw) is .some(inner) {
+                    if ((mode == .exclusive || mode == .project_write) && loan_types.writable(ctx, raw) != true) {
+                        throw Issue(location = loc, code = "immutable_borrow_source");
+                    }
+                    _ handle = self.read(ctx, out, block, local, loc);
+                    result = self.address(ctx, out, block, handle, inner, loc);
+                } else {
+                    if (mode == .exclusive && !binding.writable) {
+                        throw Issue(location = loc, code = "immutable_borrow_source");
+                    }
+                    if (self.element(ctx, out, local) == null || (mode == .project_write && !binding.writable)) {
+                        throw Issue(location = loc, code = "immutable_assignment_target");
+                    }
+                    if mode == .assign && !binding.writable && out.definition(local) is .result(def, _)
+                        && ctx.prototype(out.name(def)) != self.slots.uninit {
                         throw Issue(location = loc, code = "immutable_assignment_target");
                     }
                     result = local;
-                } else { result = self.read(ctx, out, block, local, loc); }
+                }
             } else if (ctx.prototype(kind) == self.syntax.invoke) {
                 result = try self.invoke(ctx, resolution, requests, input, op, out, block, locals, values)
                     catch issue { throw issue; };
@@ -513,9 +634,14 @@ public struct FunctionPass: Copyable {
                 _ def = out.append(ctx, block, pack, args.slice(), loc);
                 result = out.result(def);
             } else if (kind == self.syntax.member || kind == self.syntax.subscript) {
-                _ value = values.get(input.input(op, 0).index)$.some();
-                _ writing = destinations.get(input.result(op).index);
-                _ t = if writing { self.element(ctx, out, value)$.some() } else { out.type_of(value) };
+                _ value! = values.get(input.input(op, 0).index)$.some();
+                _ mode = uses.modes.get(input.result(op).index);
+                _ writing = mode == .assign || mode == .project_write || mode == .exclusive;
+                if mode == .value && loan_types.referent(ctx, out.type_of(value)) is .some(inner) {
+                    _ slot = self.address(ctx, out, block, value, inner, loc);
+                    value = self.read(ctx, out, block, slot, loc);
+                }
+                _ t = if mode != .value { self.element(ctx, out, value)$.some() } else { out.type_of(value) };
                 if writing && out.definition(value) is .result(root, _)
                     && ctx.prototype(out.name(root)) == self.slots.uninit {
                     throw Issue(location = loc, code = "immutable_assignment_target");
@@ -543,7 +669,7 @@ public struct FunctionPass: Copyable {
                     if (raw >= UInt64(count)) { throw Issue(location = loc, code = "tuple_index_out_of_bounds"); }
                     position = Int(raw);
                 }
-                result = if writing { self.project(ctx, out, block, value, position, loc) }
+                result = if mode != .value { self.project(ctx, out, block, value, position, loc) }
                     else { self.extract(ctx, out, block, value, position, loc) };
             } else if (kind == self.syntax.binary) {
                 _ sign = ctx.attribute_name(attrs[0]);
