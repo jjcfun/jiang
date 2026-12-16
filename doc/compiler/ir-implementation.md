@@ -73,8 +73,25 @@
 0.6.1 允许上述写新来源的情况，也允许写[经结构体返回的活跃可变引用来源](../../test/rebuild/fail/direct_ir_region_project.jiang)。
 [覆盖链](../../test/rebuild/fail/direct_ir_region_linked.jiang)和[环](../../test/rebuild/fail/direct_ir_region_cycle.jiang)
 在 0.6.1 的传递函数中报返回来源错误。新入口将覆盖来源一并写入签名，在调用方检查实际冲突。
-当前布局仅按公开位置顺序配对，尚未完整验证嵌套 Shape 的结构兼容性。切片、泛型 region、
+当前布局仅按公开位置顺序配对，尚未完整验证嵌套 Shape 的结构兼容性。泛型 region、
 多层具名路径及复杂的生命周期表达式仍待接入。
+
+[数组和切片](../../src/compiler/dialect/jiang/sema/arrays.jiang)支持固定长度、局部绑定 `T[_]`、
+数组字面量、切片长度和半开区间。合法的字面量下标在借用检查前形成精确投影。
+[动态下标](../../test/lang/lifetime/fail/fixed_array_runtime_index_lifetime.jiang)保留全部可能来源，
+即使变量当前绑定到常量。索引检查上下界，区间检查起止顺序及长度，失败进入 trap。
+哨兵、拥有型切片、隐式数组到切片的转换及复杂元素的析构仍待接入。
+
+[位置与借用转换](../../src/compiler/dialect/jiang/sema/access.jiang)区分切片的按值移动和临时重借用。
+独占实参单独生成重借用，调用返回后，签名允许写回的来源可以通过目标字段继续活跃。
+[依赖包](../../test/rebuild/fixtures/direct_packages/borrow/lib.jiang)公开 `@life(b.a: v)` 后，
+只检查[调用方](../../test/rebuild/fail/direct_ir_slice_package/main.jiang)即可拒绝写入新数组。
+[原数组](../../test/rebuild/fail/bound_field_direct.jiang)同样保留到最后使用。
+这组测试使用带实现的普通公开函数。只有外部声明的 `extern` 调用和 `unsafe` 块还未接入。
+
+0.6.1 放行了跨包写入新数组的用例。负下标、切片下标等于长度和反向区间在旧版运行时未触发 trap。
+新入口保留显式检查，并允许从可写数组取得[可写子区间](../../test/rebuild/run/direct_ir_slice_ranges.jiang)，
+0.6.1 在这个用例中报 `initializer_type_mismatch`。这些差异仍需结合语言规范复核。
 
 按[一元组规则](../jiang.md#一元组)，[具名一元组](../../test/rebuild/run/direct_ir_tuple_unary.jiang)与元素等价，
 0.6.1 会报返回类型和解构类型不匹配。[解构中的元组类型](../../test/rebuild/run/direct_ir_tuple_alias.jiang)

@@ -23,7 +23,10 @@ tar --exclude=src/compiler/syntax --exclude=src/compiler/rebuild/queries.jiang \
   "$BOOTSTRAP_BIN" --check src/compiler/rebuild.jiang
 )
 
-cases='(direct_ir_[^/]*|bound_field_missing_(direct|alias|branch|empty|wrong)|return_int)|direct_ir_packages/main|package_(dependency|name|root|self|version)/main'
+cases='(direct_ir_[^/]*|bound_field_missing_(direct|alias|branch|empty|wrong|slice)|return_int)'
+cases="$cases|bound_field_(direct|source|noop)|direct_ir_(packages|slice_package)/main"
+cases="$cases|view_field_(dupe|borrowed|readonly|noncopy|narrow|array|escape|parent|second|mixed|source_moved)"
+cases="$cases|view_field_shared_(child|parent|ref)|package_(dependency|name|root|self|version)/main"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|control_flow/fail/local_maybe_uninitialized|type/fail/main_return_type_mismatch"
@@ -57,9 +60,14 @@ cases="$cases|lifetime/fail/(field_region_vector_shape_mismatch|field_region_sel
 cases="$cases|lifetime/fail/(field_lifetime_local_escape|return_struct_field_local_escape|undeclared_field_life_source)"
 cases="$cases|lifetime/fail/(reference_public_region_projection_escape|region_attribute_invalid_target)"
 cases="$cases|lifetime/check/(field_sensitive_return_flow|nominal_field_lifetime_relation|field_region_vector_flow)"
-cases="$cases|lifetime/check/public_region_function_contract"
+cases="$cases|lifetime/check/(public_region_function_contract|fixed_array_constant_index_lifetime)"
 cases="$cases|lifetime/fail/(region_outlives_short_source|nominal_field_lifetime_relation)"
 cases="$cases|lifetime/fail/(field_sensitive_return_flow_dead_field|field_region_vector_dead_component)"
+cases="$cases|ownership/check/mutable_reference_(field_)?call_reborrow"
+cases="$cases|lifetime/fail/(fixed_array_runtime_index_lifetime|shared_slice_parent_write)"
+cases="$cases|lifetime/fail/copied_shared_reference_parent_write"
+cases="$cases|lifetime/run/shared_slice_last_use|lifetime/check/slice_element_region_field_binding"
+cases="$cases|lifetime/fail/slice_field_self_binding_rejected"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 record=test/rebuild/run/direct_ir_record_write.jiang
@@ -197,6 +205,18 @@ for name in write_x write_y linked project cycle; do
     if "$JIANGC" --function main --check "$file" >"$work/region" 2>&1; then exit 1; fi
     grep -Fq 'mutable_borrow_conflict' "$work/region"
 done
+# 只请求另一个包的签名。调用前的旧数组和签名允许写入的新数组都不能被提前改写。
+"$JIANGC" --function main --check test/rebuild/run/direct_ir_slice_package
+if "$JIANGC" --function main --check test/rebuild/fail/direct_ir_slice_package >"$work/slice" 2>&1; then exit 1; fi
+grep -Fq 'mutable_borrow_conflict' "$work/slice"
+if "$JIANGC" --function exercise --check test/rebuild/fail/bound_field_direct.jiang >"$work/array" 2>&1; then
+    exit 1
+fi
+grep -Fq 'mutable_borrow_conflict' "$work/array"
+"$JIANGC" --dump-sema -o "$work/view.sema" test/rebuild/run/direct_ir_slice_ranges.jiang
+grep -Fq 'jiang.ownership.reborrow_slice(' "$work/view.sema"
+grep -Fq 'jiang.ownership.slice_index(' "$work/view.sema"
+grep -Fq 'core.cf.cond_br(' "$work/view.sema"
 logic=test/rebuild/run/direct_ir_short_circuit.jiang
 "$JIANGC" --dump-syntax -o "$work/logic.syntax" "$logic"
 grep -Fq 'jiang.syntax.and(' "$work/logic.syntax"
