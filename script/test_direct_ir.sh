@@ -23,13 +23,26 @@ tar --exclude=src/compiler/syntax --exclude=src/compiler/rebuild/queries.jiang \
   "$BOOTSTRAP_BIN" --check src/compiler/rebuild.jiang
 )
 
-TEST_ROOT=test/rebuild TEST_FILTER='/(direct_ir_[^/]*|return_int)\.jiang$' bash script/test.sh
+cases='(direct_ir_[^/]*|return_int)|direct_ir_packages/main|package_(dependency|name|root|self|version)/main'
+TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|control_flow/fail/local_maybe_uninitialized|type/fail/main_return_type_mismatch"
 cases="$cases|control_flow/fail/use_before_initialization|ownership/fail/immutable_definite_assignment_reassign"
 cases="$cases|import/fail/alias_star_missing|import/fail/alias_star_local"
 cases="$cases|import/check/private_dep|import/fail/private_visibility|import/fail/import_not_found"
+cases="$cases|package/fail/(dependency_cycle_a|cross_package_file_app|directory_module_bare)/main"
+cases="$cases|package/fail/directory_module_(file|foreign_boundary|entry_file|library_path)"
+cases="$cases|package/check/(source_dependency_base/base|std/main|tail_cross_module_lib/tail_cross_module_lib)"
+cases="$cases|package/run/tail_cross_module_app/main|import/fail/(core_package_user_import|std_internal_file_import)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
+
+app=test/rebuild/run/direct_ir_packages
+"$JIANGC" --emit-llvm -o "$work/packages.ll" "$app"
+test "$(grep -c '^define internal ' "$work/packages.ll")" = 4
+"$JIANGC" --function main --check "$app"
+if "$JIANGC" --function read --check "$app" 2>"$work/selection.err"; then exit 1; fi
+grep -Fq 'unknown_function' "$work/selection.err"
+grep -Fq 'direct_ir_packages/main.jiang:' "$work/selection.err"
 
 sample=test/rebuild/run/direct_ir_forward.jiang
 for stage in syntax sema core llvm; do

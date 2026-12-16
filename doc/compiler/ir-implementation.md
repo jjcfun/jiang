@@ -26,7 +26,11 @@
 每个文件有独立的函数和类型名字空间，跨文件访问逐段检查公开性。别名目标与函数签名在声明文件中解析。
 `--dump-syntax` 只解析入口文件。`--function` 选择入口文件中的函数，跨文件调用只请求签名。
 文档块和单行文档与原 Provider 共用[文档扫描器](../../src/lang/doc/scan.jiang)，当前只验证边界，尚未附着到声明。
-包依赖和条件导入尚未接入。
+
+目录输入的字面量清单直接生成 `jiang.syntax.package_field`，由[语义方言](../../src/compiler/dialect/jiang/sema/package_info.jiang)检查。
+[包图](../../src/compiler/rebuild/package_graph.jiang)按规范化清单路径区分包，依赖别名只在声明包内有效。
+清单和普通源码共用诊断位置表，模块身份单独分配。包依赖环报错，文件导入环允许。
+清单内的计算表达式、`package.info`、隐式标准库和条件导入仍待接入。
 
 [函数转换](../../src/compiler/dialect/jiang/sema/functions.jiang)支持 `Int` 和 `Bool` 形参与返回值、
 局部绑定、赋值、整数常量、加减乘、括号、位置实参、显式返回和尾表达式。`main` 不接收参数，返回 `Int`。

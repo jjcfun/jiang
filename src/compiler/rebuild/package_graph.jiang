@@ -1,0 +1,199 @@
+#doc(module)
+    以规范化清单路径标识包。深度优先检查所有依赖，源码仅沿实际导入边加载。
+#end
+
+import std;
+alias ir = import "../ir";
+alias syntax = import "../dialect/jiang/syntax";
+alias sema = import "../dialect/jiang/sema";
+alias source = import "../source.jiang";
+alias sources = import "../source/store.jiang";
+alias list = import "../support/list.jiang";
+alias map = import "../support/map.jiang";
+alias string = import "../support/string.jiang";
+alias fs = import "../system/fs.jiang";
+alias diagnostic = import "../diagnostic.jiang";
+alias stages = import "./stages.jiang";
+alias parser = import "./parse.jiang";
+
+struct Package: Movable {
+    UInt8[]^ manifest;
+    source.SourceId root;
+    sema.package_info.Info info;
+    map.WyHashMap<Int, Int> targets! = map.WyHashMap<Int, Int>();
+    Int cursor! = 0;
+    Bool ready! = false;
+}
+
+public struct Graph: Movable {
+    list.ArrayList<Package> packages! = list.ArrayList<Package>();
+    map.WyHashMap<Int, Int> by_manifest! = map.WyHashMap<Int, Int>();
+    map.WyHashMap<Int, Int> owners! = map.WyHashMap<Int, Int>();
+
+    map.WyHashMap<Int, Bool> headers! = map.WyHashMap<Int, Bool>();
+
+    Int? boundary(Self&! self, sources.SourceStore&! files, UInt8[]& path) {
+        UInt8[]& dir! = std.path.dirname(path);
+        while dir.length > 0 {
+            _ config = std.path.join(dir, "package.jiang");
+            if (fs.file_exists(config.bytes())) {
+                _ file = files.reserve_path(config.bytes());
+                if self.headers.get(file.index) is .some(header) {
+                    if (header$.get()) { return file.index; }
+                } else {
+                    if (!files.ensure_source(file)) { return file.index; }
+                    _ found = parser.has_manifest(file, files.get(file).text[..]);
+                    self.headers.set(file.index, found);
+                    if (found) { return file.index; }
+                }
+            }
+            if (dir.length == 1) { break; }
+            dir = std.path.dirname(dir);
+        }
+        return null;
+    }
+
+    @life()
+    Int? discover(
+        Self&! self, ir.Context&! ctx, syntax.FunctionOps ops, sources.SourceStore&! files,
+        source.SourceId file, ir.Location site, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        if self.by_manifest.get(file.index) is .some(known) {
+            _ id = known$.get();
+            if (self.packages.ref_at(id).ready) { return id; }
+            stages.report(diagnostics, site, "package_dependency_cycle", "package dependency cycle");
+            return null;
+        }
+        if (!files.ensure_source(file)) {
+            stages.report(diagnostics, site, "package_configuration_missing", "cannot read package.jiang");
+            return null;
+        }
+        _ loc = ir.Location(source = file.index, start = 0, length = 0);
+        _ fields! = list.ArrayList<ir.Body>();
+        if (!parser.parse(ctx, ops, file, files.get(file).text[..], diagnostics, fields$.mut_ref(), true)) {
+            return null;
+        }
+        _ info = try sema.package_info.check(ctx, fields$.ref(), loc) catch issue {
+            stages.report(diagnostics, issue.location, issue.code, issue.code);
+            return null;
+        };
+        _ manifest = try fs.canonical_path(files.entry(file).name()) catch {
+            stages.report(diagnostics, loc, "package_configuration_missing", "cannot resolve manifest");
+            return null;
+        };
+        _ dir = std.path.dirname(manifest[..]);
+        if (files.reserve_path(manifest[..]).index != file.index) {
+            stages.report(diagnostics, loc, "package_root_invalid", "manifest must belong to the package directory");
+            return null;
+        }
+        _ joined = std.path.join(dir, ctx.attribute_name(info.root$.some()));
+        _ lexical = std.path.normalize(joined.bytes());
+        self.headers.set(file.index, true);
+        if (self.boundary(files, lexical.bytes()) != file.index) {
+            stages.report(diagnostics, loc, "package_root_invalid", "root crosses package boundary");
+            return null;
+        }
+        _ path = try fs.canonical_path(joined.bytes()) catch {
+            stages.report(diagnostics, loc, "source_file_not_found", "cannot resolve root");
+            return null;
+        };
+        if (self.boundary(files, path[..]) != file.index || string.equal(path[..], manifest[..])
+            || !fs.file_exists(path[..])) {
+            stages.report(diagnostics, loc, "package_root_invalid", "invalid package root");
+            return null;
+        }
+        _ root = files.reserve_path(path[..]);
+        _ id = self.packages.len();
+        self.packages.add(Package(manifest = manifest, root = root, info = info));
+        self.by_manifest.set(file.index, id);
+        self.owners.set(root.index, id);
+        return id;
+    }
+
+    Void bind(Self&! self, Int id, Int name, Int child) {
+        Package&! pkg = self.packages.mut_ref_at(id);
+        pkg.targets.set(name, child);
+        pkg.cursor += 1;
+    }
+
+    public source.SourceId? load(
+        Self&! self, ir.Context&! ctx, syntax.FunctionOps ops, sources.SourceStore&! files,
+        source.SourceId file, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        _ site = ir.Location(source = file.index, start = 0, length = 0);
+        guard self.discover(ctx, ops, files, file, site, diagnostics) is .some(first) else { return null; }
+        _ stack! = list.ArrayList<Int>();
+        stack.add(first);
+        while stack.len() > 0 {
+            _ id = stack.get(stack.len() - 1);
+            _ pkg = self.packages.ref_at(id);
+            if (pkg.cursor == pkg.info.dependencies.len()) {
+                self.packages.mut_ref_at(id).ready = true;
+                stack.pop();
+                continue;
+            }
+            _ dep = pkg.info.dependencies.get(pkg.cursor);
+            _ dir = std.path.dirname(pkg.manifest[..]);
+            _ destination = std.path.join(dir, ctx.attribute_name(dep.path));
+            _ config = std.path.join(destination.bytes(), "package.jiang");
+            _ path = try fs.canonical_path(config.bytes()) catch {
+                stages.report(diagnostics, dep.location, "package_configuration_missing", "missing manifest");
+                return null;
+            };
+            _ folder = try fs.canonical_path(destination.bytes()) catch {
+                stages.report(diagnostics, dep.location, "package_configuration_missing", "invalid dependency path");
+                return null;
+            };
+            if (!string.equal(std.path.dirname(path[..]), folder[..])) {
+                stages.report(diagnostics, dep.location, "package_root_invalid", "foreign dependency manifest");
+                return null;
+            }
+            _ target = files.reserve_path(path[..]);
+            guard self.discover(ctx, ops, files, target, dep.location, diagnostics) is .some(child) else {
+                return null;
+            }
+            self.bind(id, dep.name.index, child);
+            if (!self.packages.ref_at(child).ready) { stack.add(child); }
+        }
+        return self.packages.ref_at(first).root;
+    }
+
+    public source.SourceId? dependency(self, source.SourceId file, ir.Attribute name) {
+        guard self.owners.get(file.index) is .some(owner)
+            && self.packages.ref_at(owner$.get()).targets.get(name.index) is .some(target) else { return null; }
+        return self.packages.ref_at(target$.get()).root;
+    }
+
+    public source.SourceId? relative(
+        Self&! self, ir.Context&! ctx, syntax.FunctionOps ops, sources.SourceStore&! files,
+        source.SourceId file, UInt8[]& path, ir.Location loc, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        _ origin = try fs.canonical_path(files.entry(file).name()) catch { return null; };
+        _ joined = std.path.join(std.path.dirname(origin[..]), path);
+        _ canonical = try fs.canonical_path(joined.bytes()) catch { return null; };
+        _ lexical = std.path.normalize(joined.bytes());
+        _ owner = self.boundary(files, origin[..]);
+        if (self.boundary(files, lexical.bytes()) != owner || self.boundary(files, canonical[..]) != owner) {
+            stages.report(diagnostics, loc, "cross_package_file_import", "foreign source file");
+            return null;
+        }
+        if (fs.dir_exists(canonical[..])) {
+            _ config = std.path.join(canonical[..], "package.jiang");
+            _ manifest = files.reserve_path(config.bytes());
+            if (files.ensure_source(manifest) && parser.has_manifest(manifest, files.get(manifest).text[..])) {
+                guard self.load(ctx, ops, files, manifest, diagnostics) is .some(root) else { return null; }
+                _ id = self.by_manifest.get(manifest.index)$.some()$.get();
+                if self.packages.ref_at(id).info.kind is .some(kind)
+                    && string.equal(ctx.attribute_name(kind), "module") { return root; }
+            }
+            stages.report(diagnostics, loc, "import_directory_not_module", "expected a directory module");
+            return null;
+        }
+        _ target = files.reserve_path(canonical[..]);
+        if self.owners.get(file.index) is .some(pkg) {
+            _ id = pkg$.get();
+            self.owners.set(target.index, id);
+        }
+        return target;
+    }
+}
