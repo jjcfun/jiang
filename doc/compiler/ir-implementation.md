@@ -922,7 +922,11 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 
 [关联类型](../../test/rebuild/run/assoc_qualified.jiang)由所属 Trait 的声明符号区分。
 `T: Source<Item = Int>` 与 `T.[Source].Item == Int` 提供相同的类型等式。
-没有等式时，两个形参各自的 `Item` 保持独立，实例化时根据选中的实现确定布局和借用位置。
+没有等式时，模板只记录实际使用的关联类型，按接收者、协议和成员声明区分。
+实例化时先绑定[嵌套投影的接收者](../../test/rebuild/run/specialization_projection.jiang)，
+再按协议实现确定成员类型，和显式类型参数一起检查布局、清理与[借用来源](../../test/rebuild/fail/specialization_projection_escape.jiang)。
+[泛型遍历](../../test/rebuild/run/specialization_iterator.jiang)中的关联游标也按此规则选择 `Iterator.next`。
+源和游标与局部变量共用[按作用域清理](../../test/rebuild/run/specialization_iterator_drop.jiang)的规则。
 [嵌套名义类型](../../test/lang/generic/check/associated_type_nested_signature.jiang)按替换后的完整实参重新绑定。
 核心 `Iterator`、`Sequence`、`Collection` 和 `Contiguous` 复用这些规则。
 [关联常量](../../test/rebuild/run/associated_const_dispatch.jiang)与关联类型共用投影等式。

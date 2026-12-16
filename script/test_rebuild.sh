@@ -2013,6 +2013,15 @@ test "$(grep -c '^core.func.func(.*@borrow::@instance' "$work/conformance.core")
 if grep -Eq '[.]bound[.]|jiang.sema.param|core[.]param[.]' "$work/conformance.core"; then exit 1; fi
 
 # 未显式绑定的关联类型由各接收者分别确定。具体布局必须在进入公共方言前就绪。
+for name in assoc_unbound specialization_projection; do
+    "$JIANGC" --dump-resolution -o "$work/$name.ir" "test/rebuild/run/$name.jiang"
+    test "$(grep -c 'jiang[.]sema[.]inferred_call().*@width' "$work/$name.ir")" -eq 2
+done
+for name in specialization_iterator specialization_iterator_drop; do
+    "$JIANGC" --dump-resolution -o "$work/$name.ir" "test/rebuild/run/$name.jiang"
+    test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/$name.ir")" -eq 1
+done
+
 src=test/rebuild/run/assoc_unbound.jiang
 "$JIANGC" --dump-core -o "$work/projections.core" "$src"
 test "$(grep -c '^core.func.func(.*@width::@instance' "$work/projections.core")" -eq 2
