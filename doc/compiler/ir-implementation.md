@@ -938,11 +938,12 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 [具名实参](../../test/rebuild/run/specialization_extension_labels.jiang)已按形参排列，换目标后按调用点[重排同类型操作数](../../test/rebuild/run/specialization_extension_cycle.jiang)，保持源码求值顺序和尾随闭包位置，再复核借用。
 候选按模板记录的位置前缀、标签和尾随闭包筛选。[同一签名的不同调用](../../test/rebuild/run/specialization_extension_selection.jiang)可分别选择扩展，目标和默认区域只绑定到各自的调用点。
 [混用具名与默认实参](../../test/rebuild/run/specialization_extension_mixed.jiang)时，先按源码顺序求值显式实参，再按选中声明的形参顺序求值缺省项。
-接收者仍待绑定时，类型已确定、可移动且不携带借用的[按值默认实参](../../test/rebuild/run/specialization_extension_aggregate.jiang)以 `jiang.sema.default_argument` 保留求值位置。
+接收者仍待绑定时，类型已确定、可移动的[按值默认实参](../../test/rebuild/run/specialization_extension_aggregate.jiang)以 `jiang.sema.default_argument` 保留求值位置。
 [原声明仍做类型检查](../../test/rebuild/fail/specialization_extension_invalid_default.jiang)。选定具体目标后，按声明签名和形参位置[共享已检查的区域](../../test/rebuild/run/specialization_extension_deferred.jiang)，每次调用独立执行。
 直线表达式可原位替换。含[借用和析构](../../test/rebuild/run/specialization_extension_cleanup.jiang)或[循环](../../test/rebuild/run/specialization_extension_loop.jiang)的区域接回调用方后复核借用，清理展开结束时删除插入点。
 展开前检查结果仅由选中的形参使用一次。[局部对象](../../test/rebuild/run/specialization_extension_transfer.jiang)在默认区域内析构，移交的值由形参接管，包括[堆所有者](../../test/rebuild/run/specialization_extension_owner.jiang)。编译期常量的复制限制不适用于这种移交。
-换声明后需传递借用、裸指针、闭包环境或改变实参转换时仍重新检查函数体。
+[带借用的默认实参](../../test/rebuild/run/specialization_extension_loans.jiang)在模板副本上按原声明检查，实例中按实际目标展开。借用检查沿取址和投影重新连接来源，按块内执行顺序定位[冲突](../../test/rebuild/fail/specialization_extension_default_alias.jiang)。
+换声明后需传递裸指针、闭包环境或改变实参转换时仍重新检查函数体。
 扩展可从[数组](../../test/rebuild/run/pattern_length.jiang)、切片和名义类型捕获带类型的常量。
 正等式可继续推导内层参数，负等式只过滤已绑定的候选。目标上的每个类型通配符独立参与实例身份。
 

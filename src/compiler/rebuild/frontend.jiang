@@ -4707,9 +4707,9 @@ public struct Frontend: Movable {
         return sema.specialization.materializable(p.ctx$.ref(), t) && self.copyable(p, t) && !self.needs_drop(p, t);
     }
 
-    /// 默认表达式每次独立执行，按值实参直接移交给形参。跨区域的借用来源仍需单独映射。
+    /// 默认表达式每次独立执行。借用来源随区域中的取址、投影和调用一起接入使用者。
     Bool transferable_default(self, convert.Pipeline& p, ir.Type t) {
-        return !p.dependent(t) && self.movable(p, t) && ownership.loans.width(p.ctx$.ref(), t) == 0
+        return !p.dependent(t) && self.movable(p, t)
             && self.static_pointer(p, t) == null && !sema.consumes_environment(p.ctx$.ref(), t);
     }
 
@@ -4734,7 +4734,7 @@ public struct Frontend: Movable {
             self.reject(id, "missing_statement_value", "cannot infer the compile-time result type");
             return null;
         }
-        if (!self.validate(p, body$.mut_ref(), .check, locals.scopes.slice(), requested = t)) { return null; }
+        if (!self.validate_template(p, body$.mut_ref(), locals$.ref(), requested = t)) { return null; }
         // 推断出的值可能需要借用分析或清理。保留区域供检查，具体实例仍重新构造存储操作。
         if (expected == null && !self.can_defer(p, outer, t)) { self.require_rebuild(); }
         _ index = self.checked.len();
@@ -4784,7 +4784,7 @@ public struct Frontend: Movable {
         _ t = locals.result$.some();
         if pending$.move() is .some(slot) && self.checking_template()
             && sema.specialization.symbolic(p.ctx$.ref(), p.ctx.signature(p.source.func).dialect, body$.ref()) {
-            if (!self.validate(p, body$.mut_ref(), .check, locals.scopes.slice(), requested = t)) { return null; }
+            if (!self.validate_template(p, body$.mut_ref(), locals$.ref(), requested = t)) { return null; }
             slot$.set(t);
             return null;
         }
@@ -5955,20 +5955,40 @@ public struct Frontend: Movable {
         self.assumed = outer;
         if (!ok || !self.store.diagnostics.empty()) { return false; }
         if (ordered) { locals.leave(body, null, 0); }
-        // 保留模板中的整组析构义务。仅当已有字段析构时，用同编号的副本检查其借用和移动。
         if output == .check && self.checking_template() {
-            _ sites = self.fixed_box_drops(p, body);
-            if (!sites.empty()) {
-                ir.Replacement[0] empty = [];
-                ir.Body probe! = body.clone_with(p.ctx$.mut_ref(), empty[..]);
-                for site in sites.slice() {
-                    _ op = probe.operation(site[0]);
-                    if (!self.expand_box_drop(p, probe$.mut_ref(), op, site[1])) { return false; }
-                }
-                return self.validate(p, probe$.mut_ref(), output, locals.scopes.slice(), f, moves = moves);
-            }
+            return self.validate_template(p, body, locals, f, moves = moves);
         }
         return self.validate(p, body, output, locals.scopes.slice(), f, moves = moves);
+    }
+
+    /// 定义时检查原声明的借用冲突，即使没有实例也要诊断。模板自身保留求值点供实际目标重绑。
+    Bool validate_template(
+        Self&! self, convert.Pipeline&! p, ir.Body&! body, FunctionScope& locals, Declaration? f = null,
+        ir.Type? requested = null, ownership.initialization.Paths&!? moves = null
+    ) {
+        sema.calls.OperandPlan defaults! = sema.calls.OperandPlan();
+        for item in locals.call_layouts.omitted.slice() {
+            guard item.producer is .some(index) else { continue; }
+            _ op = body.operation(index);
+            if (ownership.loans.width(p.ctx$.ref(), body.type_of(body.result(op))) == 0) { continue; }
+            guard self.default_regions.lookup(body.attrs(op)[0]) is .some(region)
+                && body.first_use(body.result(op)) is .some(edge) else {
+                return self.reject_at(body.location(op), "invalid_function", "missing default borrow source");
+            }
+            defaults.bind_default(index, region, body.use_at(edge).user.index);
+        }
+        _ sites = self.fixed_box_drops(p, body);
+        if (sites.empty() && defaults.default_count() == 0) {
+            return self.validate(p, body, .check, locals.scopes.slice(), f, requested = requested, moves = moves);
+        }
+        ir.Replacement[0] empty = [];
+        ir.Body probe! = body.clone_with(p.ctx$.mut_ref(), empty[..]);
+        for site in sites.slice() {
+            _ op = probe.operation(site[0]);
+            if (!self.expand_box_drop(p, probe$.mut_ref(), op, site[1])) { return false; }
+        }
+        return self.validate(p, probe$.mut_ref(), .check, locals.scopes.slice(), f, requested = requested,
+            moves = moves, operands = defaults$.ref());
     }
 
     /// 仅借用契约依赖时停在 Jiang 方言。编译期执行才需要缓存已下降的公共方言函数。
@@ -11360,18 +11380,24 @@ public struct Frontend: Movable {
     ) {
         _ sig = p.ctx.signature(f.call);
         if (!self.transferable_default(p, p.ctx.input(sig, parameter))) { return .rebuild; }
-        _ key = sema.calls.default_key(p.ctx$.mut_ref(), sig.dialect, f.signature, parameter);
-        if (self.default_regions.lookup(key) == null) {
-            _ owner = self.current;
-            self.current = f.owner;
-            _ id = self.unit().child_at(f.params, parameter);
-            _ ok = self.check_default(p, f, parameter, id, retain = key);
-            self.current = owner;
-            if (!ok) { return .failed; }
+        guard self.default_region(p, f, parameter) is .some(index) else {
+            return if self.store.diagnostics.empty() { .rebuild } else { .failed };
         }
-        guard self.default_regions.lookup(key) is .some(index) else { return .rebuild; }
         plan.bind_default(self.checked.ref_at(checked).template$.ref(), producer, index);
         return .ready;
+    }
+
+    Int? default_region(Self&! self, convert.Pipeline&! p, Declaration f, Int parameter) {
+        _ sig = p.ctx.signature(f.call);
+        _ key = sema.calls.default_key(p.ctx$.mut_ref(), sig.dialect, f.signature, parameter);
+        if self.default_regions.lookup(key) is .some(index) { return index; }
+        _ owner = self.current;
+        self.current = f.owner;
+        _ id = self.unit().child_at(f.params, parameter);
+        _ ok = self.check_default(p, f, parameter, id, retain = key);
+        self.current = owner;
+        if (!ok) { return null; }
+        return self.default_regions.lookup(key);
     }
 
     /// 省略实参时在调用点展开。词法名字隔离，存储编号和作用域区间属于调用者。
@@ -12173,13 +12199,15 @@ public struct Frontend: Movable {
                 _ t = p.ctx.input(sig, n);
                 if self.defaults.empty() && !locals.anonymous && self.definition_template() != null
                     && self.transferable_default(p, t)
-                    && self.extensions.groups.get(group).subject is .some(subject) && p.dependent(subject) {
+                    && self.extensions.groups.get(group).subject is .some(subject) && p.dependent(subject)
+                    && (ownership.loans.width(p.ctx$.ref(), t) == 0 || self.default_region(p, f, n) != null) {
                     _ op = sema.calls.deferred_default(p.ctx$.mut_ref(), sig.dialect, body, block$.get(),
                         self.location(id), f.signature, n, t);
                     slots.omit(locals.call_layouts$.mut_ref(), n, op.index);
                     args.add(body.result(op));
                     continue;
                 }
+                if (!self.store.diagnostics.empty()) { return false; }
                 slots.omit(locals.call_layouts$.mut_ref(), n, null);
             }
             guard self.default_argument(p, body, block, f, n, id, locals) is .some(value) else { return false; }
