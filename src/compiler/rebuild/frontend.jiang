@@ -5459,12 +5459,16 @@ public struct Frontend: Movable {
         if method.extension is .some(i) && self.extensions.groups.get(i).subject is .some(receiver)
             && p.dependent(receiver) {
             _ actual = mapping.apply(p.ctx$.mut_ref(), receiver);
-            guard self.bound_extension(p, method, actual, loc, mapping, checked, layout) is .some(bound) else {
+            _ op = plan.operation(self.checked.ref_at(checked).template$.ref());
+            guard self.bound_extension(p, method, actual, loc, mapping, checked, op, layout) is .some(bound) else {
                 return if self.store.diagnostics.empty() { .rebuild } else { .failed };
             }
             _ same = method.parameters.same_layout(p.ctx$.ref(), layout, bound.parameters);
+            if (same && !overload.preserves_call(p.ctx$.mut_ref(), mapping, method.signature, bound.signature)) {
+                return .rebuild;
+            }
             _ status = if same { self.rebind_arguments(p, plan, checked, layout, method, bound) }
-                else { self.adapt_arguments(p, plan, checked, layout, method, bound) };
+                else { self.adapt_arguments(p, plan, checked, layout, method, bound, mapping) };
             if (status != .ready) { return status; }
             if (!self.prepare_call(p, bound, loc)) { return .failed; }
             _ ok = plan.select_extension(signature, bound.signature, same);
@@ -5498,7 +5502,7 @@ public struct Frontend: Movable {
     /// 重选扩展时保留调用方的可见范围。只有已检查的实参、结果和调用效果仍然适用才复用原操作。
     Declaration? bound_extension(
         Self&! self, convert.Pipeline&! p, Declaration method, ir.Type actual, ir.Location loc,
-        ir.Substitution&! mapping, Int checked, sema.calls.Layout layout
+        ir.Substitution&! mapping, Int checked, Int op, sema.calls.Layout layout
     ) {
         if (p.dependent(actual)) { return null; }
         _ site = extensions.Lookup(owner = method.owner, name = method.name, location = loc);
@@ -5507,6 +5511,8 @@ public struct Frontend: Movable {
         list.ArrayList<ir.Symbol> heads! = list.ArrayList<ir.Symbol>();
         self.method_groups(p, actual, site, null, selected.slice(), heads$.mut_ref());
         _ unique = heads.len() == 1 && self.symbols.table.next(heads.get(0)) == null;
+        _ ranked = self.checked.ref_at(checked).template.call_layouts.has_hints(op);
+        _ rules = p.matching();
         overload.Candidates candidates! = overload.Candidates();
         for head in heads.slice() {
             ir.Symbol? cursor! = head;
@@ -5524,16 +5530,19 @@ public struct Frontend: Movable {
                 guard self.bound_method(p, method, f, loc, mapping) is .some(target)
                     && target.contract == .absent else { return null; }
                 Int?[]&? inputs = if same { null } else { sources.slice() };
-                if (!overload.preserves_call(p.ctx$.mut_ref(), mapping, method.signature, target.signature, inputs)) {
-                    return null;
-                }
-                _ result = p.ctx.output(p.ctx.signature(target.call), 0);
-                _ borrowed = ownership.loans.width(p.ctx$.ref(), result) != 0;
-                if (!self.contracts.preserves_contract(p.ctx$.mut_ref(), method.signature, target.signature, borrowed)) {
-                    return null;
-                }
-                if (unique) { return target; }
                 candidates.begin(symbol, self.method_priority(p, target));
+                if ranked {
+                    guard self.checked.ref_at(checked).template.call_layouts.rank(p.ctx$.mut_ref(), rules, mapping,
+                        op, method.signature, target.signature, inputs, candidates$.mut_ref()) is .some(match)
+                        else { return null; }
+                    if (!match) { continue; }
+                } else if !unique && !overload.preserves_call(p.ctx$.mut_ref(), mapping, method.signature,
+                    target.signature, inputs) {
+                    return null;
+                }
+                if (unique) {
+                    return self.check_extension_contract(p, method, target);
+                }
                 candidates.finish(p.ctx$.mut_ref(), null);
             }
         }
@@ -5541,8 +5550,24 @@ public struct Frontend: Movable {
         _ query = p.resolution.overloads.request(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(),
             p.resolution.block, candidates$.ref(), loc);
         guard p.resolution.overloads.resolve(p.ctx$.ref(), p.resolution.graph$.mut_ref(), query)
-            is .some(best) && self.symbols.target(best.symbol) is .function(index) else { return null; }
-        return self.functions.get(index);
+            is .some(best) else {
+            self.reject_at(loc, "ambiguous_call_overload", "multiple overloads match this call");
+            return null;
+        }
+        guard self.symbols.target(best.symbol) is .function(index) else { return null; }
+        return self.check_extension_contract(p, method, self.functions.get(index));
+    }
+
+    /// 来源契约只约束胜出的调用，不参与重载排序。
+    Declaration? check_extension_contract(
+        Self&! self, convert.Pipeline&! p, Declaration method, Declaration target
+    ) {
+        _ result = p.ctx.output(p.ctx.signature(target.call), 0);
+        _ borrowed = ownership.loans.width(p.ctx$.ref(), result) != 0;
+        if (!self.contracts.preserves_contract(p.ctx$.mut_ref(), method.signature, target.signature, borrowed)) {
+            return null;
+        }
+        return target;
     }
 
     /// 名义记录的每个实例有独立的方法声明。按原声明定位重载，再绑定方法自身的实参。
@@ -6714,24 +6739,25 @@ public struct Frontend: Movable {
 
     Resolution? receiver_method(
         Self&! self, convert.Pipeline&! p, ir.Body& body, FunctionScope& locals,
-        ast.AstId id, ast.CallData call, ir.Type t, ast.AstId name
+        ast.AstId id, ast.CallData call, ir.Type t, ast.AstId name, list.ArrayList<matching.Hint>&! hints
     ) {
         if (self.builtin_dispatch(p, id, t)) { return Resolution(target = .missing); }
         if (mem.boxed(p.ctx$.ref(), t) != null || p.referent(t) != null || p.pointer(t) != null) {
             if (!self.has_extensions(p, t)) { return Resolution(target = .missing); }
-            guard self.select_overload(p, body, locals, id, call, .methods(t, name, null), true)
+            guard self.select_overload(p, body, locals, id, call, .methods(t, name, null), true, hints)
                 is .some(chosen) else { return null; }
             if chosen.target is .invalid_member { return Resolution(target = .missing); }
             return chosen;
         }
         _ target = self.method(p, t, name);
-        guard self.select_overload(p, body, locals, id, call, target, true) is .some(chosen) else { return null; }
+        guard self.select_overload(p, body, locals, id, call, target, true, hints$.mut_ref())
+            is .some(chosen) else { return null; }
         // 先查可写视图本身的扩展，再用裸切片的查找入口。权限由选中的接收者签名决定。
         if !(chosen.target is .invalid_member || chosen.target is .missing) { return chosen; }
         guard mem.Slice.decode(p.ctx$.ref(), t) is .some(view) && view.writable else { return chosen; }
         _ shared = mem.Slice(element = view.element, writable = false, sentinel = view.sentinel);
         _ lookup = shared.type_of(p.ctx$.mut_ref());
-        return self.select_overload(p, body, locals, id, call, .methods(lookup, name, null), true);
+        return self.select_overload(p, body, locals, id, call, .methods(lookup, name, null), true, hints);
     }
 
     ir.Type? method_result(
@@ -6745,7 +6771,9 @@ public struct Frontend: Movable {
             return func.component(p.ctx$.ref(), pointer, 0);
         }
         if (string.equal(self.spelling(name), "to_bits") && p.float_width(t) != null) { return p.bits_type(t); }
-        guard self.receiver_method(p, body, locals, id, call, t, name) is .some(chosen) else { return null; }
+        list.ArrayList<matching.Hint> hints! = list.ArrayList<matching.Hint>();
+        guard self.receiver_method(p, body, locals, id, call, t, name, hints$.mut_ref()) is .some(chosen)
+            else { return null; }
         if chosen.target is .missing || chosen.target is .invalid_member {
             if self.contiguous_result(p, t, name) is .some(result) { return result; }
         }
@@ -10846,7 +10874,9 @@ public struct Frontend: Movable {
             _ value = self.read(p, body, block$.get(), base, loc);
             return p.unary(body, block$.get(), p.floats.bitcast, value, raw, loc);
         }
-        guard self.receiver_method(p, body, locals, id, call, t, name) is .some(chosen) else { return null; }
+        list.ArrayList<matching.Hint> hints! = list.ArrayList<matching.Hint>();
+        guard self.receiver_method(p, body, locals, id, call, t, name, hints$.mut_ref()) is .some(chosen)
+            else { return null; }
         _ target = chosen.target;
         if (target is .missing || target is .invalid_member)
             && self.contiguous_result(p, t, name) is .some(result) {
@@ -10901,7 +10931,7 @@ public struct Frontend: Movable {
             if view.writable && f.extension is .some(i) && !self.extensions.groups.get(i).bare_slice(self.graph) {
                 guard self.consume(p, body, block$.get(), call.callee, base, locals, .move) is .some(arg)
                     else { return null; }
-                return self.invoke(p, body, block, locals, id, call.args, f, arg);
+                return self.invoke(p, body, block, locals, id, call.args, f, arg, hints.slice());
             }
             // 已借出的切片和显式首参遵循相同的重借用规则。后续实参仍可读取元素，调用时检查重叠。
             Int? begin = if f.contract != .absent || self.contracts.has_bounds(f.signature) {
@@ -10916,11 +10946,11 @@ public struct Frontend: Movable {
             _ arg = if source.writable && !view.writable {
                 p.unary(body, block$.get(), p.slices.reborrow, value, loan, loc)
             } else { self.refresh(p, body, block$.get(), value, loc, begin) };
-            return self.invoke(p, body, block, locals, id, call.args, f, arg);
+            return self.invoke(p, body, block, locals, id, call.args, f, arg, hints.slice());
         }
         if (loan == t) {
             guard self.consume(p, body, block$.get(), call.callee, base, locals) is .some(arg) else { return null; }
-            return self.invoke(p, body, block, locals, id, call.args, f, arg);
+            return self.invoke(p, body, block, locals, id, call.args, f, arg, hints.slice());
         }
         if (!writable && ownership.loan_kind(p.ctx$.ref(), loan) == ownership.Kind.exclusive_borrow) {
             self.reject(call.callee, "immutable_borrow_source", "mutable receiver requires writable storage");
@@ -10938,7 +10968,7 @@ public struct Frontend: Movable {
             slot = body.result(body.append(p.ctx$.ref(), block$.get(), alloc, input[..], loc));
         }
         _ arg = p.unary(body, block$.get(), p.borrow, slot, loan, loc);
-        _ result = self.invoke(p, body, block, locals, id, call.args, f, arg);
+        _ result = self.invoke(p, body, block, locals, id, call.args, f, arg, hints.slice());
         if (element != null || !self.needs_drop(p, t)) { return result; }
         return self.finish_receiver(p, body, block, id, slot, result);
     }
@@ -10979,18 +11009,25 @@ public struct Frontend: Movable {
         return slots.complete(ctx, f.parameters);
     }
 
+    matching.LiteralKind literal_kind(self, ast.LiteralData lit) {
+        return switch lit.kind {
+            .int_lit => .int_lit, .float_lit => .float_lit, .char_lit => .char_lit,
+            .string_lit => .string_lit, .bool_lit => .bool_lit, .null_lit => .null_lit,
+        };
+    }
+
+    Int literal_length(self, ast.LiteralData lit) {
+        return if lit.kind == .string_lit { self.store.symbols.text(lit.symbol_id$.some()).length } else { 0 };
+    }
+
     /// 依赖上下文的表达式只匹配候选形状，选定目标后再检查 lambda 体。
     overload.Match? contextual_match(
         Self&! self, convert.Pipeline&! p, FunctionScope& locals, ast.AstId id, ir.Type expected
     ) {
         _ data = self.unit().get(id).data;
         if data is .literal(lit) {
-            _ length = if lit.kind == .string_lit { self.store.symbols.text(lit.symbol_id$.some()).length } else { 0 };
-            matching.LiteralKind kind = switch lit.kind {
-                .int_lit => .int_lit, .float_lit => .float_lit, .char_lit => .char_lit,
-                .string_lit => .string_lit, .bool_lit => .bool_lit, .null_lit => .null_lit,
-            };
-            return matching.literal(p.ctx$.ref(), p.matching(), expected, kind, length);
+            return matching.literal(p.ctx$.ref(), p.matching(), expected,
+                self.literal_kind(lit), self.literal_length(lit));
         }
         if data is .lambda_expr(lambda) {
             return sema.match_lambda(p.ctx$.ref(), expected, lambda.params.length);
@@ -11176,21 +11213,28 @@ public struct Frontend: Movable {
         return if group.scope == null { 1 } else { 0 };
     }
 
-    /// 选择唯一的扩展声明后，实参顺序与默认表达式由调用操作记录。
+    /// 所有候选都能由绑定后的接收者重新查询时，保留模板和本次重载匹配的实参线索。
     Bool rebindable_extension(self, ir.Symbol[]& heads) {
-        guard heads.length == 1 && self.symbols.table.next(heads[0]) == null
-            && self.prototype(self.symbols.target(heads[0])) is .some(index) else { return false; }
-        _ f = self.functions.get(index);
-        guard f.extension is .some(i) && self.extensions.groups.get(i).scope is .some(scope)
-            else { return false; }
-        return scope.binding != null && f.receiver && f.contract == .absent;
+        for head in heads {
+            ir.Symbol? cursor! = head;
+            while cursor is .some(symbol) {
+                cursor = self.symbols.table.next(symbol);
+                guard self.prototype(self.symbols.target(symbol)) is .some(index) else { return false; }
+                _ f = self.functions.get(index);
+                guard f.extension is .some(i) && self.extensions.groups.get(i).scope is .some(scope)
+                    && scope.binding != null && f.receiver && f.contract == .absent else { return false; }
+            }
+        }
+        return heads.length > 0;
     }
 
     /// 结果查询和实际构图使用同一决议。只查询一次各实参的独立类型，实参求值留给选中的调用。
     Resolution? select_overload(
         Self&! self, convert.Pipeline&! p, ir.Body& body, FunctionScope& locals,
-        ast.AstId id, ast.CallData call, names.Target raw, Bool implicit_receiver = false
+        ast.AstId id, ast.CallData call, names.Target raw, Bool implicit_receiver = false,
+        list.ArrayList<matching.Hint>&!? hints = null
     ) {
+        Bool record! = false;
         ir.Symbol first;
         list.ArrayList<ir.Symbol> heads! = list.ArrayList<ir.Symbol>();
         if raw is .methods(t, name, qualifier) {
@@ -11200,8 +11244,9 @@ public struct Frontend: Movable {
                 && self.defaults.empty() && self.definition_template() != null && p.dependent(t);
             if (!self.specialize_extensions(p, t, selected$.mut_ref(), site, deferred_call = deferred)) { return null; }
             _ hidden = self.method_groups(p, t, site, qualifier, selected.slice(), heads$.mut_ref());
-            if (deferred && !selected.empty() && !self.rebindable_extension(heads.slice())) {
-                self.require_rebuild();
+            if (deferred && !selected.empty()) {
+                record = self.rebindable_extension(heads.slice());
+                if (!record) { self.require_rebuild(); }
             }
             if (heads.empty()) {
                 if (hidden) { return Resolution(target = .hidden); }
@@ -11218,15 +11263,24 @@ public struct Frontend: Movable {
         }
         _ args = call.args;
         list.ArrayList<ir.Type?> types! = list.ArrayList<ir.Type?>(args.length);
+        list.ArrayList<matching.Hint> evidence! = list.ArrayList<matching.Hint>();
         for Int i in 0..args.length {
             _ node = self.unit().child_at(args, i);
             guard self.unit().get(node).data is .call_arg(arg) else { self.unsupported(node); return null; }
             // 裸字面量从形参获得上下文，算术表达式先按独立表达式推断默认数值类型。
-            if self.unit().get(arg.value).data is .literal(_) {
+            if self.unit().get(arg.value).data is .literal(lit) {
                 types.add(self.argument_type(p, body, locals, arg.value));
-            } else { types.add(self.element_hint(p, body, locals, arg.value)); }
+                if (record) { evidence.add(.literal(self.literal_kind(lit), self.literal_length(lit))); }
+                continue;
+            }
+            _ t = self.element_hint(p, body, locals, arg.value);
+            types.add(t);
+            if (!record) { continue; }
+            if t is .some(value) { evidence.add(.typed(value)); }
+            else { evidence.add(.contextual); }
         }
         if (!self.store.diagnostics.empty()) { return null; }
+        if record && hints$.move() is .some(saved) { saved$.set(evidence$.move()); }
         overload.Candidates candidates! = overload.Candidates();
         ir.Symbol? cursor! = first;
         Int group! = 1;
@@ -11360,11 +11414,14 @@ public struct Frontend: Movable {
     /// 先确定显式实参的位置，再请求实际用到的默认区域。候选筛选期间不触发默认表达式。
     PlanResult adapt_arguments(
         Self&! self, convert.Pipeline&! p, specialization.Plan&! plan, Int checked, sema.calls.Layout layout,
-        Declaration method, Declaration target
+        Declaration method, Declaration target, ir.Substitution&! mapping
     ) {
         list.ArrayList<Int?> sources! = list.ArrayList<Int?>();
         if (!self.checked.ref_at(checked).template.call_layouts.project(p.ctx$.ref(), layout,
             method.parameters, target.parameters, sources$.mut_ref())) { return .rebuild; }
+        if (!overload.preserves_call(p.ctx$.mut_ref(), mapping, method.signature, target.signature, sources.slice())) {
+            return .rebuild;
+        }
         list.ArrayList<sema.calls.Argument> inputs! = list.ArrayList<sema.calls.Argument>(sources.len());
         for Int i in 0..sources.len() {
             if sources.get(i) is .some(source) {
@@ -12261,7 +12318,7 @@ public struct Frontend: Movable {
 
     ir.Value? invoke(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
-        ast.AstId id, ast.AstRange actuals, Declaration target, ir.Value? receiver
+        ast.AstId id, ast.AstRange actuals, Declaration target, ir.Value? receiver, matching.Hint[]&? hints = null
     ) {
         Declaration f! = target;
         if (!self.available(p, f.condition)) {
@@ -12291,7 +12348,8 @@ public struct Frontend: Movable {
         _ op = body.append(p.ctx$.ref(), block$.get(), f.call, args.slice(), loc, attrs[..]);
         if (f.constructor) { return p.take(body, block$.get(), args.get(0), loc); }
         if (f.extension != null && self.checking_template()) {
-            locals.call_layouts.record(op.index, slots.layout(f.params.length));
+            matching.Hint[0] none = [];
+            locals.call_layouts.record(op.index, slots$.ref(), f.params.length, hints ?? none[..]);
         }
         if !locals.borrows.empty() && f.scope is .some(scope) && scope.binding != null
             && !f.receiver && f.record == null && f.subject == null

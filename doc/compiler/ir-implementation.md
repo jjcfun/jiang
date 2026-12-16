@@ -932,7 +932,8 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 公开扩展可由[公开导入转发](../../test/rebuild/run/extension_transitive.jiang)，成员另行检查访问权限。
 泛型扩展从接收者推导类型实参，核对完整目标类型和约束后，再绑定[方法自己的形参](../../test/rebuild/run/extension_generic.jiang)。
 [适用的候选](../../test/rebuild/run/extension_priority.jiang)依次优先选固有成员、具体扩展、泛型扩展。
-模板中唯一确定的扩展调用在接收者绑定后[重新查询可见成员](../../test/rebuild/run/specialization_extension_priority.jiang)。
+模板中的扩展调用在接收者绑定后[重新查询可见成员](../../test/rebuild/run/specialization_extension_priority.jiang)。
+[重载方法](../../test/rebuild/run/specialization_extension_overloads.jiang)在调用点保留转换前的类型、字面量种类及字符串长度。实例按形参映射重放[匹配和排序](../../test/rebuild/run/specialization_extension_ranks.jiang)，再复核选中目标的调用效果和来源契约。
 [方法自己的实参](../../test/rebuild/run/specialization_extension_method.jiang)按原声明重新绑定。
 复用前核对参数、结果、调用效果和公开借用来源。[结果不再携带借用](../../test/rebuild/run/specialization_extension_result.jiang)时仍检查参数之间的约束。
 [具名实参](../../test/rebuild/run/specialization_extension_labels.jiang)已按形参排列，换目标后按调用点[重排操作数](../../test/rebuild/run/specialization_extension_cycle.jiang)，保持源码求值顺序和尾随闭包位置，再复核借用。
