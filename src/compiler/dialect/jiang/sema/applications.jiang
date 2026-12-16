@@ -14,37 +14,11 @@ alias shapes = import "./shapes.jiang";
 alias lifetime = import "./life.jiang";
 alias specialization = import "./specialization.jiang";
 alias map = import "../../../support/map.jiang";
+alias symbols = import "./symbols.jiang";
 alias types = import "./type_names.jiang";
 alias list = import "../../../support/list.jiang";
 
-Bool match_type(ir.Context& ctx, generics.Inference&! inference, ir.Type pattern, ir.Type actual) {
-    if parametric.parameter_symbol(ctx, pattern) is .some(symbol) {
-        return inference.capture(ctx, .symbol_ref(symbol), .type_ref(actual));
-    }
-    if aggregate.applied(ctx, pattern) is .some(key) {
-        guard aggregate.applied(ctx, actual) is .some(other)
-            && ctx.arguments(key)[0] == ctx.arguments(other)[0]
-            && ctx.arguments(key).length == ctx.arguments(other).length else { return false; }
-        for Int i in 1..ctx.arguments(key).length {
-            guard ctx.arguments(key)[i] is .type_ref(a) && ctx.arguments(other)[i] is .type_ref(b)
-                && match_type(ctx, inference, a, b) else { return false; }
-        }
-        return true;
-    }
-    if aggregate.tuple_size(ctx, pattern) is .some(n) {
-        if (aggregate.tuple_size(ctx, actual) != n) { return false; }
-        for Int i in 0..n {
-            _ a = aggregate.element(ctx, pattern, i)$.some();
-            _ b = aggregate.element(ctx, actual, i)$.some();
-            if (!match_type(ctx, inference, a, b)) { return false; }
-        }
-        return true;
-    }
-    if shapes.elements(ctx, pattern, actual) is .some(pair) {
-        return match_type(ctx, inference, pair.formal, pair.actual);
-    }
-    return pattern == actual;
-}
+alias providers = import "./providers.jiang";
 
 /// 一个形参位置在绑定后可能消失，也可能展开成多个物理位置。保留每个旧位置的起点和宽度。
 struct Positions: Movable {
@@ -186,14 +160,14 @@ public struct Obligations: Movable {
             _ items! = list.ArrayList<ir.Replacement>();
             caller.binding.replacements(ctx, items$.mut_ref());
             _ mapping! = ir.Substitution(items.slice());
-            _ request = edge.request.substitute(ctx, mapping$.mut_ref());
+            _ request = providers.substitute(ctx, edge.request, mapping$.mut_ref(), caller.binding.application);
             guard request.argument(ctx, 0) is .type_ref(base)
                 && parametric.owner(ctx, request.declaration) is .some(requirement) else { continue; }
             if (parametric.parameter_symbol(ctx, base) != null) {
                 self.dispatch(ctx, request);
                 continue;
             }
-            guard witnesses.find(ctx, requirement, base) is .some(witness)
+            guard witnesses.find(ctx, requirement, base, request) is .some(witness)
                 && witness.bind(ctx, base, request) is .some(binding) else { continue; }
             _ key = binding.application.key(ctx);
             if (seen.has(key.index)) { continue; }
@@ -206,7 +180,9 @@ public struct Obligations: Movable {
         return null;
     }
 
-    public types.Issue? check(Self&! self, ir.Context&! ctx, shapes.Table&! layouts, Witnesses& witnesses) {
+    public types.Issue? check(
+        Self&! self, ir.Context&! ctx, types.Names&! names, symbols.Symbols& modules, Witnesses& witnesses
+    ) {
         if self.link(ctx, witnesses) is .some(issue) { return issue; }
         if (self.pending.empty()) { return null; }
         _ seen! = map.WyHashMap<Int, Bool>();
@@ -220,11 +196,10 @@ public struct Obligations: Movable {
             _ required = constraints.Bounds.of_parameter(ctx, item.formal);
             for call in calls.slice() {
                 _ t = call.binding.result_type(ctx, item.t);
-                layouts.ensure(ctx, t);
-                _ actual = layouts.capabilities(ctx, t);
-                if (!required.accepts(ctx, actual)) {
-                    return types.Issue(location = call.site, code = "generic_constraint_not_satisfied");
-                }
+                names.lifetimes.ensure(ctx, t);
+                _ actual! = names.lifetimes.capabilities(ctx, t);
+                if names.implementations.deferred_check(ctx, names.lifetimes$.mut_ref(), modules.owner_at(call.site),
+                    call.site, t, required, actual$.mut_ref()) is .some(issue) { return issue; }
                 if (required.pending(ctx, t, actual)) {
                     self.pending.add(Exclusion(owner = call.owner, formal = item.formal, t = t));
                 }
@@ -234,33 +209,9 @@ public struct Obligations: Movable {
     }
 }
 
-public Bool bindable_receiver(ir.Context& ctx, ir.Attribute declaration, ir.Type pattern) {
-    _ inference! = generics.Inference(ctx, declaration);
-    return match_type(ctx, inference$.mut_ref(), pattern, pattern)
-        && inference.filled + 1 == ctx.arguments(declaration).length;
-}
-
-/// 形参属于扩展的独立声明。重复出现的形参必须捕获到同一类型。
-public generics.Instance? match_receiver(
-    ir.Context&! ctx, shapes.Table&! layouts, ir.Attribute declaration, ir.Type pattern, ir.Type receiver
-) {
-    _ inference! = generics.Inference(ctx, declaration);
-    guard match_type(ctx, inference$.mut_ref(), pattern, receiver)
-        && inference.bind(ctx) is .some(binding)
-        && binding.result_type(ctx, pattern) == receiver else { return null; }
-    for Int i in 0..binding.application.actuals(ctx).length {
-        guard ctx.arguments(declaration)[i + 1] is .symbol_ref(symbol)
-            && binding.application.argument(ctx, i) is .type_ref(t) else { return null; }
-        layouts.ensure(ctx, t);
-        _ bounds = constraints.Bounds.of_parameter(ctx, symbol);
-        if (!bounds.accepts(ctx, layouts.capabilities(ctx, t))) { return null; }
-    }
-    return binding;
-}
-
 @life()
 public generics.Instance@types.Issue probe(
-    ir.Context&! ctx, shapes.Table&! layouts,
+    ir.Context&! ctx, types.Names&! names, Int owner,
     ir.Attribute declaration, ir.Attribute prototype, ir.Type?[]& actuals, ir.Type[]& supplied,
     ir.Location loc, Int offset
 ) {
@@ -276,26 +227,14 @@ public generics.Instance@types.Issue probe(
     for Int i in 0..actuals.length {
         guard actuals[i] is .some(t) else { continue; }
         _ formal = func.component(ctx, prototype, i + offset + 1)$.some();
-        if (!match_type(ctx, inference$.mut_ref(), formal, t)) {
+        if (!providers.match_type(ctx, inference$.mut_ref(), formal, t)) {
             throw types.Issue(location = loc, code = "call_arg_type_mismatch");
         }
     }
     guard inference.bind(ctx) is .some(binding) else {
         throw types.Issue(location = loc, code = "generic_arg_arity_mismatch");
     }
-    for Int i in 0..binding.application.actuals(ctx).length {
-        guard ctx.arguments(declaration)[i + 1] is .symbol_ref(symbol)
-            && binding.application.argument(ctx, i) is .type_ref(t) else {
-            throw types.Issue(location = loc, code = "unsupported_generic_parameter");
-        }
-        layouts.ensure(ctx, t);
-        _ required = constraints.Bounds.of_parameter(ctx, symbol);
-        _ actual = layouts.capabilities(ctx, t);
-        if (!required.accepts(ctx, actual)) {
-            throw types.Issue(location = loc, code = "generic_constraint_not_satisfied");
-        }
-    }
-    return binding;
+    return names.implementations.check(ctx, names.lifetimes$.mut_ref(), owner, binding, loc, true);
 }
 
 @life()
@@ -331,17 +270,25 @@ struct Witness: Copyable {
     ir.Attribute? declaration;
 
     Bool inherited;
+    providers.Group? extension;
 
     /// 默认实现以整个 Self 为首项，记录方法将其拆成外层类型参数。两者都保留方法自己的实参。
     generics.Instance? bind(self, ir.Context&! ctx, ir.Type base, parametric.Application request) {
         guard self.declaration is .some(decl) else { return null; }
         if (self.inherited) { return generics.Instance(application = request); }
         _ args! = list.ArrayList<ir.Parameter>();
-        if aggregate.applied(ctx, base) is .some(key) {
+        if self.extension is .some(group) {
+            if group.generic is .some(outer) {
+                guard providers.match_receiver(ctx, outer, group.target$.some(), base) is .some(captured)
+                    else { return null; }
+                for item in captured.application.actuals(ctx) { args.add(item); }
+            }
+        } else if aggregate.applied(ctx, base) is .some(key) {
             for item in ctx.arguments(key)[1..] { args.add(item); }
         }
         for item in request.actuals(ctx)[1..] { args.add(item); }
         guard parametric.Application.bind(ctx, decl, args.slice()) is .some(app) else { return null; }
+        if request.evidence is .some(set) { return generics.Instance(application = app.with_evidence(set)); }
         return generics.Instance(application = app);
     }
 }
@@ -352,10 +299,11 @@ public struct Witnesses: Movable {
 
     public Void bind(
         Self&! self, ir.Symbol requirement, ir.Symbol record, ir.Attribute prototype,
-        ir.Attribute? declaration, Bool inherited = false
+        ir.Attribute? declaration, Bool inherited = false, providers.Group? extension = null
     ) {
         self.methods.get_or_insert(requirement.index, map.WyHashMap<Int, Witness>())
-            .set(record.index, Witness(prototype = prototype, declaration = declaration, inherited = inherited));
+            .set(record.index, Witness(prototype = prototype, declaration = declaration,
+                inherited = inherited, extension = extension));
     }
 
     public Bool has(self, ir.Symbol requirement, ir.Symbol record) {
@@ -367,10 +315,15 @@ public struct Witnesses: Movable {
         return self.methods.get(requirement.index)$.some().get(record.index)$.some().inherited;
     }
 
-    Witness? find(self, ir.Context& ctx, ir.Symbol requirement, ir.Type base) {
+    Witness? find(
+        self, ir.Context& ctx, ir.Symbol requirement, ir.Type base, parametric.Application request
+    ) {
         guard self.methods.get(requirement.index) is .some(entries)
-            && aggregate.identity(ctx, base) is .some(record)
-            && entries.get(record.index) is .some(found) else { return null; }
+            && ctx.scope(requirement) is .some(parent) else { return null; }
+        _ binding = generics.Instance(application = request);
+        ir.Symbol? selected! = binding.provider(ctx, base, parent);
+        if (selected == null) { selected = aggregate.identity(ctx, base); }
+        guard selected is .some(record) && entries.get(record.index) is .some(found) else { return null; }
         return found$.get();
     }
 
@@ -378,7 +331,7 @@ public struct Witnesses: Movable {
         self, ir.Context&! ctx, shapes.Table&! layouts, ir.Symbol requirement, parametric.Application bound
     ) {
         guard bound.argument(ctx, 0) is .type_ref(base)
-            && self.find(ctx, requirement, base) is .some(implementation) else { return null; }
+            && self.find(ctx, requirement, base, bound) is .some(implementation) else { return null; }
         if (implementation.declaration == null) { return implementation.prototype; }
         guard implementation.bind(ctx, base, bound) is .some(binding) else { return null; }
         return signature(ctx, layouts, implementation.prototype, binding);
@@ -406,11 +359,12 @@ public struct Definitions: Movable {
     }
 
     ir.Attribute? nested(
-        self, ir.Context&! ctx, shapes.Table&! layouts, ir.Attribute query, ir.Substitution&! mapping
+        self, ir.Context&! ctx, shapes.Table&! layouts, ir.Attribute query,
+        ir.Substitution&! mapping, parametric.Application outer
     ) {
         guard func.symbol(ctx, query) is .some(symbol) && ctx.symbol_definition(symbol) is .some(key)
             && parametric.Application.decode(ctx, key) is .some(app) else { return query; }
-        _ bound = app.substitute(ctx, mapping);
+        _ bound = providers.substitute(ctx, app, mapping, outer);
         if parametric.owner(ctx, app.declaration) is .some(owner) && self.witnesses.methods.has(owner.index) {
             return self.witnesses.resolve(ctx, layouts, owner, bound);
         }
@@ -434,7 +388,7 @@ public struct Definitions: Movable {
         _ mapping! = ir.Substitution(items.slice());
         while plan.next(ctx, definition, mapping$.mut_ref()) is .some(request) {
             guard request is .call(query, _, _)
-                && self.nested(ctx, layouts, query, mapping$.mut_ref()) is .some(answer)
+                && self.nested(ctx, layouts, query, mapping$.mut_ref(), app) is .some(answer)
                 && plan.resolve(query, answer) else { return null; }
         }
         return (index, plan);

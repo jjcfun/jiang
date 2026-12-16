@@ -109,7 +109,24 @@
 和[私有导入的间接扩展](../../test/rebuild/fail/direct_ir_extend_transitive.jiang)，
 却拒绝了[公开转发](../../test/rebuild/run/direct_ir_extend_reexport.jiang)。
 新入口依照[语言设计](../language-design.md)要求扩展组与成员分别公开，首跳之后只沿公开导入传播。
-通过扩展实现 Trait、相等条件及常量模式尚待接入。
+
+### 扩展提供的 Trait 实现
+
+[实现选择](../../src/compiler/dialect/jiang/sema/providers.jiang)按调用模块查询可见的扩展，
+优先选择具体实现，同级冲突报歧义。条件扩展递归验证前提，正负约束均不能用自身完成证明。
+对尚未绑定的类型参数，[负约束](../../test/rebuild/fail/direct_ir_provider_deferred.jiang)推迟到具体调用点检查。
+
+选中的类型、Trait 和扩展作用域作为 Jiang 属性进入 `core.generic` 实例键。
+[两个模块](../../test/rebuild/run/direct_ir_provider_modules.jiang)可对相同类型绑定不同的私有实现。
+检查和发射共用同一份绑定，嵌套调用在替换类型参数时合并转发的实现。
+[默认实参](../../test/rebuild/run/direct_ir_provider_argument.jiang)沿用被调函数的绑定。
+[固有方法与扩展同名](../../test/rebuild/run/direct_ir_provider_default.jiang)时，
+普通调用选择固有方法，Trait 默认体内部调用使用该 Trait 的实现。
+
+对照 0.6.1，旧版在默认实参中留下未绑定类型，无法解析上述默认方法和跨模块条件扩展中的成员，
+拒绝[具体扩展以外的负约束调用](../../test/rebuild/run/direct_ir_provider_negative.jiang)，
+却允许经泛型转发绕过负约束。隐藏扩展反例在旧版还多报了一处成员解析错误。
+相等条件、常量模式和核心源码的无成员扩展仍待接入。
 
 ### Trait 默认方法
 
