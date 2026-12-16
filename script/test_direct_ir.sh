@@ -59,4 +59,16 @@ if "$JIANGC" --function main --check test/rebuild/fail/direct_ir_parameter_dupli
 fi
 grep -Fq 'direct_ir_parameter_duplicate.jiang:3:24' "$work/dup"
 grep -Fq 'duplicate_def' "$work/dup"
+# 转储覆盖用户请求的定义，发射只从运行期根遍历。
+diamond=test/rebuild/run/direct_ir_reachable.jiang
+"$JIANGC" --dump-core -o "$work/all.core" "$diamond"
+grep -Fq '@unused' "$work/all.core"
+"$JIANGC" --emit-llvm -o "$work/live.ll" "$diamond"
+test "$(grep -c '^define internal ' "$work/live.ll")" = 4
+if grep -Fq '987654' "$work/live.ll"; then exit 1; fi
+cycle=test/rebuild/check/direct_ir_recursion.jiang
+"$JIANGC" --emit-llvm -o "$work/cycle.ll" "$cycle"
+test "$(grep -c '^define internal ' "$work/cycle.ll")" = 3
+"$JIANGC" --emit-llvm -o "$work/repeat.ll" "$cycle"
+cmp "$work/cycle.ll" "$work/repeat.ll"
 echo 'PASS direct syntax IR, isolated dependencies, selected function and lowering stages'

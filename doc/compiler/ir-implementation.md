@@ -20,6 +20,12 @@
 形参沿用 `jiang.syntax.inputs`，语义转换将它们绑定到入口块参数。局部变量初始化后才遮蔽同名形参。
 尚未接入的语法直接报错。
 
+运行期目标先检查全部函数，再从 `main` 沿公共 IR 的引用请求转换，按声明顺序发射可达定义。
+`--dump-core` 和 `--dump-llvm` 默认仍显示所有函数，可用 `--function` 限定单个函数。
+[PassManager](../../src/compiler/ir/pass.jiang) 按根操作检查流程衔接，依次运行转换目标与自定义回调。
+[跨包测试](../../test/compiler/ir/framework/run/passes.jiang)在几何到向量、向量到标量的转换之间插入向量包的检查。
+目前由宿主显式注册操作和组装流程，尚未接入包依赖自动加载。
+
 ```sh
 BOOTSTRAP_RELEASE_VERSION=0.6.1 bash script/build_rebuild.sh
 BOOTSTRAP_RELEASE_VERSION=0.6.1 bash script/test_direct_ir.sh
