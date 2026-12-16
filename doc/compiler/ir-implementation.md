@@ -13,7 +13,9 @@
 
 [重建入口](../../src/compiler/rebuild.jiang) 复用词法、语法、源码位置和诊断存储。[解析器](../../src/compiler/syntax/parser.jiang)在正常编译时直接生成泛型形参的语法属性，
 声明直接携带 `jiang.syntax.parameters` 和列表位置。形参列表、形参及其名字不生成 AST 节点。
-函数和构造器通过 `jiang.syntax.inputs` 共享参数属性。词法绑定和闭包环境直接使用语法属性，类型和默认表达式仍引用 AST。
+函数和构造器通过 `jiang.syntax.inputs` 共享参数属性。词法绑定和闭包环境直接使用语法属性。
+`jiang.sema` 从形参属性判定构造目标和接收者。`Self self`、`Self& self`、`Self&! self` 直接携带语法类型，
+其余形参类型和默认表达式仍引用 AST。
 [泛型约束](../../src/compiler/dialect/jiang/sema/requirements.jiang)由 `jiang.sema` 查询和比较。
 [Driver](../../src/compiler/rebuild/driver.jiang) 选择转换目标，持有 IR 上下文和可达程序。
 当前 `rebuild.Frontend` 仍收集声明和构造函数体，其临时状态在运行期发射前释放。
@@ -170,7 +172,7 @@ done
   `--check` 或方言打印的范围。仍会解析整个文件、收集全部声明。检查调用时只取被调函数的签名。
   发射 LLVM 文本和生成可执行文件时必须检查所有函数。
 - 普通路径别名和通配导入先生成 `jiang.syntax.alias`。模块加载器提供作用域和已加载的导入目标，
-  [转换](../../src/compiler/rebuild/syntax.jiang)在原位置将语法操作改写为 `jiang.sema.alias_path`。
+  [转换](../../src/compiler/dialect/jiang/sema/lowering.jiang)在原位置将语法操作改写为 `jiang.sema.alias_path`。
   重试、内建类型匹配与冲突诊断无需再读语法树。带类型实参的别名和条件选取表达式仍由前端处理。
 - `--dump-resolution` 输出本次检查产生的名称查询图。模块别名按路径订阅缺失的名称，
   声明或可见性变化会唤醒相关操作。通配导入订阅模块的导出集。解析成功后，
