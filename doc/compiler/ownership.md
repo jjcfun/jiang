@@ -205,6 +205,10 @@
 
 普通裸指针的[泛型读写](../../test/rebuild/run/specialization_raw_combined.jiang)以 `core.mem.read` 和
 `core.mem.write` 保留在模板里。`jiang.sema` 按元素类型和用途分别记录首次操作，绑定后核对可复制性和借用位置。
+[嵌套记录](../../test/rebuild/run/specialization_raw_composite.jiang)按值展开成员，普通裸指针本身不持有所指记录。
+[已知引用字段](../../test/rebuild/fail/specialization_raw_record_known.jiang)在定义时检查，
+只有形参代表的抽象位置等到绑定后再验证。通过普通指针按值读取时不从地址推导字段来源，
+带逻辑存储标注的指针仍按契约追踪字段。
 [分配和取址](../../test/rebuild/run/specialization_raw_buffer.jiang)从结果指针取得元素类型，读写从输入指针取得。
 分配不授予读写权限，例如 `Void` 可以分配和释放，但不能解引用。
 抽象位置在检查模板时不视为一次具体的借用写出。[未发射实例](../../test/rebuild/fail/specialization_raw_unused.jiang)
