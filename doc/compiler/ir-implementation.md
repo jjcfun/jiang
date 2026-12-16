@@ -499,6 +499,8 @@ done
   保留哨兵与[来源](../../test/rebuild/fail/specialization_contiguous_conflict.jiang)。
   [元素类型](../../test/rebuild/run/specialization_contiguous_element.jiang)由实参绑定。
   [拥有型切片](../../test/rebuild/run/specialization_contiguous_owner.jiang)可以在参数槽和局部槽间移动，也可以通过直接调用和返回值转交。
+  [回调和记录字段](../../test/rebuild/run/specialization_contiguous_callback.jiang)先绑定拥有者，再确定记录布局。
+  间接调用按函数指针的实际签名核对参数和结果，包含闭包环境。字段仅沿本函数管理的槽追溯。
   每个拥有值只转交一次，按绑定后的签名核对生命周期。沿用模板的存活标记和释放分支，在释放前补齐元素析构。
 - [协议遍历](../../test/rebuild/run/iteration_generic.jiang)从核心 Trait 选择实现，沿用普通方法调用和关联类型绑定。
   `Sequence` 的入口调用一次 `make_iterator`，循环头每轮调用一次 `next`，沿成功边解包同一个可选结果。

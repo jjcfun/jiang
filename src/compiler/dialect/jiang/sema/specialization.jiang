@@ -274,6 +274,35 @@ public struct BorrowSlot: Copyable {
     public Int uses;
 }
 
+/// 按同一组操作原型识别存储、移动及跨调用的转交。无存储方言的模板可以省略整组。
+public struct StorageOps: Copyable {
+    public place.LocalOps slots;
+    public mem.HeapOps heap;
+    public ir.OperationName take;
+    public ir.OperationName pack;
+    public ir.OperationName field;
+    public ir.OperationName ret;
+    public ir.OperationName indirect;
+
+    /// 字段只沿本函数管理的存储追溯。解引用和索引需要单独的来源证明。
+    Bool local_slot(self, ir.Context& ctx, ir.Body& body, ir.Value value) {
+        ir.Value v! = value;
+        while body.definition(v) is .result(op, _) {
+            _ kind = ctx.prototype(body.name(op));
+            if (kind != self.field) { return self.slots.declares(kind); }
+            v = body.input(op, 0);
+        }
+        return false;
+    }
+}
+
+/// 间接调用的输入零是函数指针。签名位置零是结果，其余位置与 SSA 输入一一对应，
+/// 包括闭包的隐藏环境。具体契约仍由实例签名和所有权检查核对。
+Bool callback_slot(ir.Context& ctx, ir.Body& body, ir.Operation op, Int position, ir.Type t) {
+    _ pointer = body.type_of(body.input(op, 0));
+    return func.is_pointer(ctx, pointer) && func.component(ctx, pointer, position) == t;
+}
+
 public struct BorrowGroups: Movable {
     public list.ArrayList<BorrowSlot> projections! = list.ArrayList<BorrowSlot>();
     public list.ArrayList<BorrowSlot> parameters! = list.ArrayList<BorrowSlot>();
@@ -365,8 +394,11 @@ public struct BorrowGroups: Movable {
     Void analyze(
         Self&! self, ir.Context& ctx, ir.Body& body, ir.OperationName call,
         parametric.Dependencies& deps, BorrowUses& uses, ir.OperationName borrow, ir.OperationName deref,
-        ir.OperationName? parameter, ir.OperationName? pointee, map.WyHashMap<Int, Int> indices!
+        StorageOps? storage, map.WyHashMap<Int, Int> indices!
     ) {
+        ir.OperationName? parameter = if storage is .some(ops) { ops.slots.parameter } else { null };
+        ir.OperationName? pointee = if storage is .some(ops) { ops.heap.pointee } else { null };
+        ir.OperationName? indirect = if storage is .some(ops) { ops.indirect } else { null };
         map.WyHashMap<Int, Bool> projected! = map.WyHashMap<Int, Bool>();
         // 只有已登记的签名可沿入口借用和重借用链传递。
         if (!indices.empty()) {
@@ -376,9 +408,6 @@ public struct BorrowGroups: Movable {
                 if (indices.has(body.type_of(v).index)) { projected.set(v.index, true); }
             }
         }
-        ir.OperationName? indirect = if indices.empty() { null } else {
-            ctx.lookup_operation(ctx.signature(call).dialect, "call_indirect")
-        };
         Bool complete! = true;
         for Int i in 1..body.operation_count() {
             _ op = body.operation(i);
@@ -462,12 +491,10 @@ public struct BorrowGroups: Movable {
                     cursor = use.next;
                     continue;
                 }
-                if (kind == indirect && group.signature_view && use.position > 0) {
-                    _ pointer = body.type_of(body.input(op, 0));
-                    if (func.component(ctx, pointer, use.position) == group.loan) {
-                        cursor = use.next;
-                        continue;
-                    }
+                if (kind == indirect && group.signature_view && use.position > 0
+                    && callback_slot(ctx, body, op, use.position, group.loan)) {
+                    cursor = use.next;
+                    continue;
                 }
                 guard kind == call && uses.calls.get(op.index) is .some(mode) else {
                     group.replaceable = false;
@@ -1108,12 +1135,12 @@ public struct Template: Movable {
     }
 
     /// 每个拥有值只转交一次。调用和返回沿用已检查的按值签名，槽内转移沿用存活标记。
-    /// 只在本函数仍负责释放的分支补齐元素清理，投影存储和间接调用保留重查。
+    /// 只在本函数仍负责释放的分支补齐元素清理，字段沿用记录的移动路径。
     Bool owner_view(
-        ir.Context& ctx, ir.Body& body, ir.Type owner, place.LocalOps slots, ir.OperationName take,
-        ir.OperationName call, ir.OperationName ret,
-        mem.HeapOps heap, list.ArrayList<(Int, Expansion)>&! expansions
+        ir.Context& ctx, ir.Body& body, ir.Type owner, ir.OperationName call, StorageOps& ops,
+        list.ArrayList<(Int, Expansion)>&! expansions
     ) {
+        _ slots = ops.slots;
         list.ArrayList<Int> releases! = list.ArrayList<Int>();
         for Int i in 0..body.value_count() {
             _ v = body.value(i);
@@ -1127,21 +1154,26 @@ public struct Template: Movable {
                 } else {
                     guard body.definition(v) is .result(op, _) else { return false; }
                     _ producer = ctx.prototype(body.name(op));
-                    if (producer != take && producer != call) { return false; }
-                    if (kind != call && kind != ret && kind != slots.local
+                    if (producer != ops.take && producer != call
+                        && !(producer == ops.indirect && callback_slot(ctx, body, op, 0, owner))) { return false; }
+                    if (kind == ops.indirect) {
+                        if (use.position == 0 || !callback_slot(ctx, body, use.user, use.position, owner)) { return false; }
+                    } else if (kind == ops.pack) {
+                        _ record = body.type_of(body.result(use.user));
+                        if (aggregate.element(ctx, record, use.position) != owner) { return false; }
+                    } else if (kind != call && kind != ops.ret && kind != slots.local
                         && !(kind == slots.store && use.position == 1)) { return false; }
                 }
                 continue;
             }
             if (place.element_type(ctx, ctx.dialect_of(t), t) != owner) { continue; }
-            guard body.definition(v) is .result(op, _) && slots.declares(ctx.prototype(body.name(op)))
-                else { return false; }
+            if (!ops.local_slot(ctx, body, v)) { return false; }
             Int? cursor! = body.first_use(v);
             while cursor is .some(edge) {
                 _ use = body.use_at(edge);
                 _ kind = ctx.prototype(body.name(use.user));
-                if (kind == heap.free) { releases.add(use.user.index); }
-                else if (kind != heap.pointee && kind != take && kind != slots.store) { return false; }
+                if (kind == ops.heap.free) { releases.add(use.user.index); }
+                else if (kind != ops.heap.pointee && kind != ops.take && kind != slots.store) { return false; }
                 cursor = use.next;
             }
         }
@@ -1213,17 +1245,15 @@ public struct Template: Movable {
 
     public Bool collect_storage(
         Self&! self, ir.Context& ctx, inference.TypeMatcher& matcher, BorrowUses& uses,
-        ir.OperationName borrow, ir.OperationName deref, place.LocalOps? slots = null,
-        mem.HeapOps? heap = null, ir.OperationName? take = null, ir.OperationName? ret = null
+        ir.OperationName borrow, ir.OperationName deref, StorageOps? storage = null
     ) {
         if (!self.storage.collect(ctx, self.dependencies$.ref(), matcher)) { return false; }
         map.WyHashMap<Int, Int> indices! = map.WyHashMap<Int, Int>();
         for t in self.dependencies.referencing_types() {
             matcher.collect_projection(t, self.type_projections$.mut_ref());
             if mem.boxed(ctx, t) is .some(inner) && parametric.parameter_symbol(ctx, inner) != null
-                && heap is .some(ops) && slots is .some(locals) && take is .some(move_op) && ret is .some(exit_op)
-                && Self.owner_view(ctx, self.source$.ref(), t, locals, move_op, self.call, exit_op, ops,
-                    self.expansions$.mut_ref()) {
+                && storage is .some(ops)
+                && Self.owner_view(ctx, self.source$.ref(), t, self.call, ops$.ref(), self.expansions$.mut_ref()) {
                 self.borrows.owners.add(t);
             }
             if self.contiguous.count() != 0 && BorrowGroups.view_element(ctx, t) is .some(formal)
@@ -1244,8 +1274,7 @@ public struct Template: Movable {
         }
         if (!indices.empty() || !uses.empty() || !self.capture_types.empty()) {
             self.borrows.analyze(ctx, self.source$.ref(), self.call, self.dependencies$.ref(), uses, borrow, deref,
-                if slots is .some(locals) { locals.parameter } else { null },
-                if heap is .some(ops) { ops.pointee } else { null }, indices);
+                storage, indices);
         }
         return true;
     }
