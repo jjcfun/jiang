@@ -13,7 +13,7 @@
 
 [重建入口](../../src/compiler/rebuild.jiang) 复用词法、语法、源码位置和诊断存储。[解析器](../../src/compiler/syntax/parser.jiang)在正常编译时直接生成泛型形参的语法属性，
 声明直接携带 `jiang.syntax.parameters` 和列表位置。形参列表、形参及其名字不生成 AST 节点。
-函数和构造器通过 `jiang.syntax.inputs` 共享参数属性。绑定名、类型和默认表达式仍引用 AST。
+函数和构造器通过 `jiang.syntax.inputs` 共享参数属性。词法绑定和闭包环境直接使用语法属性，类型和默认表达式仍引用 AST。
 [泛型约束](../../src/compiler/dialect/jiang/sema/requirements.jiang)由 `jiang.sema` 查询和比较。
 当前 `rebuild.Frontend` 仍收集声明和构造函数体。两项职责迁入方言后，前端只负责调度转换。
 调用通过签名引用被调函数，函数体拥有各自的 SSA 值。操作按目标逐级转换，
