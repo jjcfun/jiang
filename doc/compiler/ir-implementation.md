@@ -195,7 +195,22 @@
 [显式提供实参](../../test/rebuild/run/direct_ir_default_omit.jiang)时，默认函数及其外部调用不进入可达集。
 7 个新增用例中，[泛型默认表达式](../../test/rebuild/run/direct_ir_default_generic.jiang)在 0.6.1 的
 JIL 验证阶段残留未绑定的 `T`，新入口返回 42。其余 6 项的检查结果一致。
-构造器默认参数尚未接入。字符串字面量和全局可变状态仍限制原语言用例的覆盖。
+字符串字面量和全局可变状态仍限制原语言用例的覆盖。
+
+### 默认构造与字段默认值
+
+`.(...)` 在语法 IR 中保留空调用路径。语义方言从返回值、声明、赋值或调用参数请求期望类型，
+随后与显式构造共享字段检查。字段默认值和参数默认值共用私有函数及依赖图。
+[省略字段](../../test/rebuild/run/direct_ir_field_module.jiang)按声明顺序补齐，在记录所属模块解析名字。
+[显式赋值](../../test/rebuild/run/direct_ir_field_default.jiang)仍检查默认表达式，但不会将它带入可达集。
+[泛型默认值](../../test/rebuild/run/direct_ir_field_generic.jiang)沿用记录的类型实参，在使用点选择 Trait 实现。
+
+0.6.1 无法从普通调用形参推断上述简写构造，改用显式类型后通过。泛型字段默认值在旧版发射时
+残留未绑定类型。旧版还拒绝从[临时记录](../../test/rebuild/run/direct_ir_field_nested.jiang)移出非
+`Copyable` 的字段，仅为字段类型增加 `Copyable` 后通过。当前按拥有整个临时值处理，
+接入析构时须复核自定义析构限制及剩余字段清理。字段默认值类型错误与循环的诊断沿用重建用例
+`field_initializer_type_mismatch`、`recursive_field_initializer`，旧版分别报告
+`field_default_type_mismatch`、`cyclic_expression_type`。
 
 ### 接收者与旧版的差异
 
@@ -247,7 +262,7 @@ JIL 验证阶段残留未绑定的 `T`，新入口返回 42。其余 6 项的检
 `&&` 和 `||` 在语法层将右操作数保存在独立区域。两个操作数都经过类型检查，
 运行时按左值决定是否执行右侧，汇合块参数接收实际结果。
 循环回边重新计算条件，`break` 和 `continue` 使用最近一层循环的目标。
-初始化和借用检查先于向 `core.mem` 的转换。当前支持按值结构体和元组的字段读写。字段默认值和自定义构造尚待接入。
+初始化和借用检查先于向 `core.mem` 的转换。当前支持按值结构体和元组的字段读写。自定义 `init` 及其默认参数尚待接入。
 
 直接引用支持 `T&`、`T&!`、`$.ref()`、`$.mut_ref()`、`$.get()` 和 `$.set()`。取址时为局部值保留存储。
 [生命周期布局](../../src/compiler/dialect/jiang/sema/shapes.jiang)在类型完成时组合子项。结构体可用 `@region`

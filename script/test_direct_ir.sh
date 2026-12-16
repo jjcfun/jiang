@@ -33,6 +33,7 @@ cases="$cases|trait_(borrow|module|mutable|duplicate|missing_bound|unmarked|visi
 cases="$cases|trait_(parent_missing|receiver|static_mismatch|wrong|self_nominal|static)"
 cases="$cases|extension_(ambiguity|distinct|repeated|default|forward|generic|repeated_valid|self_type|shared)"
 cases="$cases|trait_(defaults|invalid_default)"
+cases="$cases|record_default_(cycle|type)"
 cases="$cases|where_shape_(identity|wrong_pair|unused|nested|negative|array|overload)|conformance_where"
 cases="$cases|conformance_(forward|inherent|nested|priority|reexport|static|builtin|cycle|hidden|implicit|method_only)"
 cases="$cases|conformance_(missing|negative_cycle|nontrait|overlap|private_inherent|public_trait|unknown|wrong)"
@@ -59,6 +60,7 @@ cases="$cases|aggregate/check/tuple_literal|control_flow/fail/destructure_duplic
 cases="$cases|lifetime/fail/tuple_index_(must_be_constant|out_of_bounds)|ownership/check/local_infer_binding"
 cases="$cases|ownership/fail/local_infer_(drops_rhs_mutability|requires_initializer)"
 cases="$cases|nominal/check/type_identifier_field|nominal/fail/recursive_struct_field"
+cases="$cases|nominal/check/struct_default_constructor(_field_defaults)?"
 cases="$cases|nominal/fail/struct_default_constructor_(duplicate_field|field_type_mismatch|missing_field)"
 cases="$cases|nominal/fail/struct_default_constructor_(positional_arg|unknown_field)"
 cases="$cases|import/check/alias_star_(leaf|mid|namespace_path_mid|namespace_public_mid)"
@@ -193,6 +195,12 @@ test "$(grep -F 'jiang.sema.call()' "$work/default.sema" | grep -Fc '@dep::@<def
 "$JIANGC" --emit-llvm -o "$work/default.ll" test/rebuild/run/direct_ir_default_omit.jiang
 if grep -Fq 'no_such_default' "$work/default.ll"; then exit 1; fi
 test "$(grep -c '^define internal ' "$work/default.ll")" -eq 2
+
+# 省略的私有字段使用所属记录的默认表达式，显式提供的字段不发射默认调用。
+"$JIANGC" --function main --dump-sema -o "$work/field.sema" test/rebuild/run/direct_ir_field_module.jiang
+grep -F 'jiang.sema.call()' "$work/field.sema" | grep -Fq '@dep::@<types>::@Options::@<default.'
+"$JIANGC" --emit-llvm -o "$work/field.ll" test/rebuild/run/direct_ir_field_default.jiang
+if grep -Fq 'never_called' "$work/field.ll"; then exit 1; fi
 
 # 默认方法仅检查一次。发射时绑定实际实现，未使用的默认体不引入外部依赖。
 fallback=test/rebuild/run/direct_ir_tdefault_override.jiang
