@@ -5663,10 +5663,27 @@ public struct Frontend: Movable, elaboration.Resolver {
             guard self.bound_extension(p, method, actual, loc, mapping, checked, op, layout) is .some(bound) else {
                 return if self.store.diagnostics.empty() { .rebuild } else { .failed };
             }
+            _ definition = self.checked_definition(checked);
+            _ context = definition.call_layouts.unsafe_context(op);
+            if (func.requires_unsafe(p.ctx$.ref(), bound.signature) && context == false) {
+                self.reject_at(loc, "unsafe_call_requires_unsafe_context", "unsafe function call requires unsafe context");
+                return .failed;
+            }
             _ same = method.parameters.same_layout(p.ctx$.ref(), layout, bound.parameters)
-                && overload.preserves_call(p.ctx$.mut_ref(), mapping, method.signature, bound.signature);
+                && overload.preserves_call(p.ctx$.mut_ref(), mapping, method.signature, bound.signature,
+                    in_unsafe = context == true);
             // 参数之间的写回约束不可丢失。布局不变时可按具体目标重新验证返回来源。
             _ result = p.ctx.output(p.ctx.signature(bound.call), 0);
+            if !same && definition.call_layouts.result_use(op) is .some(use) {
+                _ body = definition.body$.ref();
+                _ expected = mapping.apply(p.ctx$.mut_ref(), body.type_of(body.result(body.operation(op))));
+                // 基础标量之间没有隐式结果转换。可选包装等依赖原表达式的情况仍需单独解析。
+                if (result != expected && (result == p.flag || p.numeric(result))
+                    && (expected == p.flag || p.numeric(expected))) {
+                    self.reject_result(loc, use);
+                    return .failed;
+                }
+            }
             _ borrowed = ownership.loans.width(p.ctx$.ref(), result) != 0;
             if (!self.contracts.preserves_contract(p.ctx$.mut_ref(), method.signature, bound.signature,
                 borrowed && !same)) { return .rebuild; }
@@ -6038,6 +6055,16 @@ public struct Frontend: Movable, elaboration.Resolver {
         return true;
     }
 
+    BodyResult? borrow_failure(
+        Self&! self, convert.Pipeline&! p, specialization.Definition& definition, ir.Replacement[]& items
+    ) {
+        guard ownership.loans.immutable_source(p.ctx$.mut_ref(), definition, items) is .some(loc)
+            else { return null; }
+        self.reject_at(loc, "immutable_borrow_source", "mutable borrow requires writable storage");
+        BodyResult failed = .failed;
+        return failed;
+    }
+
     BodyResult? specialize_body(
         Self&! self, convert.Pipeline&! p, Declaration f, Output output,
         generics.Declaration source, sema.Instance binding, Int checked, Declaration prototype,
@@ -6094,12 +6121,12 @@ public struct Frontend: Movable, elaboration.Resolver {
             guard definition.evaluation_at(p.ctx$.ref(), i) is .some(site) else { continue; }
             _ region = self.checked.ref_at(site.region).definition$.ref();
             if (!ownership.loans.bind_views(p.ctx$.mut_ref(), region, items$.mut_ref(), borrows$.mut_ref(),
-                independent = true)) { return null; }
+                independent = true)) { return self.borrow_failure(p, region, items.slice()); }
         }
-        if (!ownership.loans.bind_views(p.ctx$.mut_ref(), definition, items$.mut_ref(), borrows$.mut_ref())) {
-            return null;
+        if (!ownership.loans.bind_views(p.ctx$.mut_ref(), definition, items$.mut_ref(), borrows$.mut_ref())
+            || !self.bind_closures(p, checked, f.name, items$.mut_ref())) {
+            return self.borrow_failure(p, self.checked_definition(checked), items.slice());
         }
-        if (!self.bind_closures(p, checked, f.name, items$.mut_ref())) { return null; }
         _ before_callbacks = items.len();
         if parameter == null && !specialization.bind_callbacks(p.ctx$.mut_ref(), prototype.call, f.call, items$.mut_ref()) {
             return null;
@@ -11671,9 +11698,10 @@ public struct Frontend: Movable, elaboration.Resolver {
         list.ArrayList<Int?> sources! = list.ArrayList<Int?>();
         if (!self.checked.ref_at(checked).definition.call_layouts.project(p.ctx$.ref(), layout,
             method.parameters, target.parameters, sources$.mut_ref())) { return .rebuild; }
-        guard overload.compatible_effects(p.ctx$.mut_ref(), mapping, method.signature, target.signature)
-            is .some(original) else { return .rebuild; }
         _ op = plan.operation(self.checked.ref_at(checked).definition$.ref());
+        _ context = self.checked_definition(checked).call_layouts.unsafe_context(op);
+        guard overload.compatible_effects(p.ctx$.mut_ref(), mapping, method.signature, target.signature,
+            context == true) is .some(original) else { return .rebuild; }
         list.ArrayList<sema.calls.Argument> inputs! = list.ArrayList<sema.calls.Argument>(sources.len());
         for Int i in 0..sources.len() {
             _ t = p.ctx.input(p.ctx.signature(target.call), i);
@@ -12612,7 +12640,7 @@ public struct Frontend: Movable, elaboration.Resolver {
                 }
             }
             locals.call_layouts.record(op.index, slots$.ref(), f.params.length, hints ?? none[..],
-                actuals.length, explicit_args.slice());
+                actuals.length, explicit_args.slice(), locals.in_unsafe);
         }
         if !locals.borrows.empty() && f.scope is .some(scope) && scope.binding != null
             && !f.receiver && f.record == null && f.subject == null
@@ -12824,6 +12852,16 @@ public struct Frontend: Movable, elaboration.Resolver {
         return true;
     }
 
+    Bool reject_result(Self&! self, ir.Location loc, sema.calls.ResultUse use) {
+        switch use {
+            .global => { return self.reject_at(loc, "global_initializer_type_mismatch", "global initializer type mismatch"); },
+            .constant => { return self.reject_at(loc, "initializer_type_mismatch", "const initializer has incompatible type"); },
+            .local => { return self.reject_at(loc, "initializer_type_mismatch", "initializer does not match binding type"); },
+            .lambda_result => { return self.reject_at(loc, "lambda_return_type_mismatch", "lambda result type does not match"); },
+            .returned => { return self.reject_at(loc, "return_type_mismatch", "return value does not match function result type"); },
+        }
+    }
+
     Bool return_value(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.AstId? expr
@@ -12833,17 +12871,13 @@ public struct Frontend: Movable, elaboration.Resolver {
             _ hint = locals.result;
             value = self.expression(p, body, block, locals, node, hint, .returned);
             guard value is .some(v) else { return p.terminated(body, block$.get()) && self.store.diagnostics.empty(); }
-            if (locals.result != null && body.type_of(v) != locals.result) {
-                if (locals.global_initializer && !locals.explicit_block) {
-                    return self.reject(node, "global_initializer_type_mismatch", "global initializer type mismatch");
-                }
-                if (locals.evaluating && !locals.explicit_block) {
-                    return self.reject(node, "initializer_type_mismatch", "const initializer has incompatible type");
-                }
-                if (locals.anonymous && locals.extent == id) {
-                    return self.reject(node, "lambda_return_type_mismatch", "lambda result type does not match");
-                }
-                return self.reject(node, "return_type_mismatch", "return value does not match function result type");
+            if locals.result is .some(expected) && (body.type_of(v) != expected || self.checking_template()) {
+                sema.calls.ResultUse use = if locals.global_initializer && !locals.explicit_block { .global }
+                    else if locals.evaluating && !locals.explicit_block { .constant }
+                    else if locals.anonymous && locals.extent == id { .lambda_result } else { .returned };
+                _ loc = self.location(node);
+                if (body.type_of(v) != expected) { return self.reject_result(loc, use); }
+                locals.call_layouts.constrain(body, v, loc, use);
             }
         } else {
             if (locals.result != null && locals.result != p.functions.unit_type) {
@@ -13352,8 +13386,10 @@ public struct Frontend: Movable, elaboration.Resolver {
         // 推导局部类型时读取共享视图。显式独占绑定和直接传参保留表达式本身的权限。
         _ init_value = if expected == null { self.shared_handle(p, body, block$.get(), value, self.location(rhs)) }
             else { value };
-        if expected is .some(t) && body.type_of(init_value) != t {
-            return self.reject(rhs, "initializer_type_mismatch", "initializer does not match binding type");
+        if expected is .some(t) && (body.type_of(init_value) != t || self.checking_template()) {
+            _ loc = self.location(rhs);
+            if (body.type_of(init_value) != t) { return self.reject_result(loc, .local); }
+            locals.call_layouts.constrain(body, init_value, loc, .local);
         }
         if (!locals.borrows.empty()) { locals.borrows.bind(init_value, expected != null); }
         if local.is_const && p.integer_bits(body, init_value) is .some(bits) {
