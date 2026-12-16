@@ -1,0 +1,175 @@
+#doc(module)
+    普通源码直接构造语法操作。解析完成后即可释放 token 与词法符号，不把解析器状态传给转换。
+#end
+
+import std;
+alias ir = import "../ir";
+alias syntax = import "../dialect/jiang/syntax";
+alias scanner = import "../lexical/tokenizer.jiang";
+alias source = import "../source.jiang";
+alias interner = import "../resolve/interner.jiang";
+alias diagnostic = import "../diagnostic.jiang";
+alias list = import "../support/list.jiang";
+alias Token = std.jiang.Token<std.jiang.TokenKind>;
+
+@region(a)
+struct Parser: Movable {
+    @life(a)
+    Token[]& tokens;
+    @life(a)
+    interner.SymbolStore& symbols;
+    @life(a)
+    diagnostic.DiagnosticStore&! diagnostics;
+    source.SourceId file;
+    syntax.FunctionOps ops;
+    Int cursor! = 0;
+
+    Token peek(self, Int offset = 0) {
+        _ n = self.cursor + offset;
+        return self.tokens[if n < self.tokens.length { n } else { self.tokens.length - 1 }];
+    }
+
+    ir.Location location(self, Token tok) {
+        return ir.Location(source = self.file.to_index(), start = tok.span.start, length = tok.span.length);
+    }
+
+    Bool fail(Self&! self, UInt8[]& code) {
+        _ span = self.peek().span;
+        self.diagnostics.add(diagnostic.Diagnostic(.error, .parser, diagnostic.DiagnosticCode(code),
+            diagnostic.SourceRange(self.file, span), code));
+        return false;
+    }
+
+    Bool eat(Self&! self, std.jiang.TokenKind kind) {
+        if (!self.peek().kind.same_case(kind)) { return false; }
+        self.cursor += 1;
+        return true;
+    }
+
+    ir.Attribute? name(Self&! self, ir.Context&! ctx) {
+        _ kind = self.peek().kind;
+        if kind is .ident(id) && self.symbols.keyword(id) == null {
+            self.cursor += 1;
+            return syntax.spelling(ctx, self.symbols.text(id));
+        }
+        self.fail("expected_identifier");
+        return null;
+    }
+
+    ir.Value? primary(Self&! self, ir.Context&! ctx, ir.Body&! body, ir.Block block, Int depth) {
+        _ tok = self.peek();
+        if (self.eat(.left_paren())) {
+            _ value = self.expression(ctx, body, block, 0, depth + 1);
+            if (value == null) { return null; }
+            if (!self.eat(.right_paren())) { self.fail("expected_right_paren"); return null; }
+            return value;
+        }
+        ir.OperationName op! = self.ops.integer;
+        ir.Attribute attr!;
+        if tok.kind is .int_lit(id) {
+            self.cursor += 1;
+            attr = syntax.spelling(ctx, self.symbols.text(id));
+        } else {
+            guard self.name(ctx) is .some(label) else { return null; }
+            attr = label;
+            op = self.ops.reference;
+            if (self.eat(.left_paren())) {
+                if (!self.eat(.right_paren())) { self.fail("unsupported_call_arguments"); return null; }
+                op = self.ops.invoke;
+            }
+        }
+        ir.Value[0] args = [];
+        ir.Attribute[1] attrs = [attr];
+        _ result = body.append(ctx, block, op, args[..], self.location(tok), attrs[..]);
+        return body.result(result);
+    }
+
+    ir.Value? expression(Self&! self, ir.Context&! ctx, ir.Body&! body, ir.Block block, Int min, Int depth) {
+        if (depth > 128) { self.fail("expression_nesting_limit"); return null; }
+        guard self.primary(ctx, body, block, depth) is .some(first) else { return null; }
+        ir.Value left! = first;
+        while true {
+            _ tok = self.peek();
+            _ kind = tok.kind;
+            if (!(kind is .star || kind is .plus || kind is .minus)) { break; }
+            Int priority = if kind is .star { 2 } else { 1 };
+            if (priority < min) { break; }
+            self.cursor += 1;
+            guard self.expression(ctx, body, block, priority + 1, depth + 1) is .some(right) else { return null; }
+            UInt8[]& sign = if kind is .star { "*" } else if kind is .plus { "+" } else { "-" };
+            ir.Attribute[1] attrs = [syntax.spelling(ctx, sign)];
+            ir.Value[2] pair = [left, right];
+            _ op = body.append(ctx, block, self.ops.binary, pair[..], self.location(tok), attrs[..]);
+            left = body.result(op);
+        }
+        return left;
+    }
+
+    Bool statement(Self&! self, ir.Context&! ctx, ir.Body&! body, ir.Block block) {
+        _ start = self.peek();
+        _ loc = self.location(start);
+        Bool returning! = false;
+        if start.kind is .ident(id) && self.symbols.keyword(id) is .some(kw) { returning = kw == .kw_return; }
+        if (returning) { self.cursor += 1; }
+        else if self.peek(1).kind is .ident(_) {
+            guard self.name(ctx) is .some(t) && self.name(ctx) is .some(label) else { return false; }
+            if (!self.eat(.assign())) { return self.fail("expected_initializer"); }
+            guard self.expression(ctx, body, block, 0, 0) is .some(value) else { return false; }
+            if (!self.eat(.semicolon())) { return self.fail("expected_semicolon"); }
+            ir.Attribute[2] attrs = [t, label];
+            ir.Value[1] args = [value];
+            body.append(ctx, block, self.ops.bind, args[..], loc, attrs[..]);
+            return true;
+        }
+        guard self.expression(ctx, body, block, 0, 0) is .some(value) else { return false; }
+        if (returning && !self.eat(.semicolon())) { return self.fail("expected_semicolon"); }
+        if (!returning && !(self.peek().kind is .right_brace)) { return self.fail("expected_right_brace"); }
+        ir.Value[1] args = [value];
+        _ op = if returning { self.ops.ret } else { self.ops.tail };
+        body.append(ctx, block, op, args[..], loc);
+        return true;
+    }
+
+    Bool functions(Self&! self, ir.Context&! ctx, list.ArrayList<ir.Body>&! out) {
+        while !(self.peek().kind is .eof) {
+            _ loc = self.location(self.peek(1));
+            guard self.name(ctx) is .some(t) && self.name(ctx) is .some(label) else { return false; }
+            if (!self.eat(.left_paren())) { return self.fail("expected_left_paren"); }
+            if (!self.eat(.right_paren())) { return self.fail("unsupported_function_parameters"); }
+            if (!self.eat(.left_brace())) { return self.fail("expected_left_brace"); }
+            ir.Attribute[2] attrs = [t, label];
+            _ body! = ir.Body.create(ctx, self.ops.function, loc, attrs[..]);
+            ir.Type[0] empty = [];
+            _ region = body.region(body.root(), 0);
+        _ block = body.add_block(region, empty[..]);
+            while !self.eat(.right_brace()) {
+                if self.peek().kind is .eof { return self.fail("expected_right_brace"); }
+                if (!self.statement(ctx, body$.mut_ref(), block)) { return false; }
+            }
+            out.add(body);
+        }
+        return true;
+    }
+}
+
+public Bool parse(
+    ir.Context&! ctx, syntax.FunctionOps ops, source.SourceId file, UInt8[]& bytes,
+    diagnostic.DiagnosticStore&! diagnostics, list.ArrayList<ir.Body>&! out
+) {
+    _ text = std.jiang.syntax.Source(std.jiang.syntax.SourceId(file.to_index()), bytes);
+    _ lexer! = scanner.Tokenizer.from_source(file, .lexer, text);
+    list.ArrayList<Token> tokens! = list.ArrayList<Token>();
+    _ symbols! = interner.SymbolStore();
+    {
+        _ inputs! = scanner.Inputs(symbols = symbols$.mut_ref(), diagnostics = diagnostics$.mut_ref());
+        while true {
+            _ tok = lexer.next(inputs$.mut_ref());
+            tokens.add(tok);
+            if tok.kind is .eof { break; }
+        }
+    }
+    if (!diagnostics.empty()) { return false; }
+    _ parser! = Parser(tokens = tokens.slice(), symbols = symbols$.ref(), diagnostics = diagnostics,
+        file = file, ops = ops);
+    return parser.functions(ctx, out);
+}

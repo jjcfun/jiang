@@ -1,25 +1,23 @@
 #doc(module)
-    编译驱动加载入口文件及其导入。只在显式选择的输出阶段成功后写入产物，诊断共用原始源码位置。
+    编译驱动选择转换终点。只在显式选择的输出阶段成功后写入产物，诊断共用原始源码位置。
 #end
 
 alias stages = import "./stages.jiang";
 alias ir = import "../ir";
 alias convert = import "./convert.jiang";
-alias reachability = import "./reachability.jiang";
-alias func = import "../dialect/core/func";
 alias arith = import "../dialect/core/arith";
-alias source_id = import "../source.jiang";
+alias syntax = import "../dialect/jiang/syntax";
+alias sema = import "../dialect/jiang/sema";
+alias functions = sema.functions;
+alias diagnostic = import "../diagnostic.jiang";
+alias sources = import "../source/store.jiang";
+alias parser = import "./parse.jiang";
 alias emit = import "./emit.jiang";
-alias modules = import "./modules.jiang";
-alias queries = import "./queries.jiang";
-alias generics = import "./generics.jiang";
-alias evaluate = import "./evaluate.jiang";
 alias process = import "../system/process.jiang";
 alias fs = import "../system/fs.jiang";
 alias io = import "../system/io.jiang";
 alias string = import "../support/string.jiang";
 alias list = import "../support/list.jiang";
-alias syntax = import "../syntax";
 alias reporter = import "../diagnostic/reporter.jiang";
 import std;
 
@@ -33,104 +31,80 @@ Int error(UInt8[]& message) {
 @life()
 UInt8[]& arg(process.ProgramArguments args, Int i) { return args.argument(i)[..]; }
 
-/// Driver 选择转换目标。签名查询和单函数查询均不触发全模块的函数体遍历。
-Bool convert_module(
-    queries.Queries&! q, convert.Pipeline&! p, reachability.Program&! program,
-    stages.Stage mode, UInt8[]&? selected, std.StringBuilder&! text
-) {
-    if (!q.signatures(p)) { return false; }
-    _ signatures_only = mode == .signatures;
-    if (!signatures_only && !q.check_defaults(p)) { return false; }
-    if selected is .some(name) { return q.selected_body(p, program, mode, text, name); }
-    if (!signatures_only && (!q.enum_values(p) || !q.global_values(p))) { return false; }
-
-    // 局部声明、常量和泛型实例都可能引入新的函数体或判别表达式。
-    while true {
-        while q.next_body() is .some(index) {
-            if (!q.convert_body(p, program, mode, text, index)) { return false; }
-        }
-        if (signatures_only || !q.pending_enums()) { break; }
-        if (!q.enum_values(p)) { return false; }
-    }
-    if (!q.check_transfers()) { return false; }
-    if (!signatures_only && !q.static_storage(p, program, mode, text)) { return false; }
-    if (mode != .runtime) { return true; }
-    if (!q.entry_point(p, program)) { return false; }
-    _ symbol = program.entry$.some().symbol;
-    return q.lower_runtime(p, program, symbol);
-}
-
-/// 各类数据由驱动创建。查询结束后只传递可达程序及用户请求的求值记录。
 Bool lower(
-    modules.Graph&! graph, syntax.session.Session&! store, convert.Pipeline&! p, reachability.Program&! program,
-    stages.Stage mode, UInt8[]&? selected, Bool dump_comptime, std.StringBuilder&! text
+    convert.Pipeline&! p, syntax.FunctionOps ops, list.ArrayList<ir.Body>& input,
+    stages.Stage mode, UInt8[]&? selected, std.StringBuilder&! text, diagnostic.DiagnosticStore&! diagnostics
 ) {
-    _ decls! = queries.Declarations();
-    _ bodies! = queries.Bodies();
-    _ registry! = generics.Registry();
-    _ cache! = evaluate.Cache(dump_comptime);
-    {
-        _ q! = queries.Queries(graph, store, decls$.mut_ref(), bodies$.mut_ref(),
-            registry$.mut_ref(), cache$.mut_ref());
-        _ ok = convert_module(q$.mut_ref(), p, program, mode, selected, text);
-        if (!q.finish(ok)) { return false; }
-    }
-    if (dump_comptime) { text$.set(cache.take_trace()); }
-    return true;
-}
-
-/// 完成特化和转换后才格式化位置，编译期求值与未实例化模板无需运行时字符串。
-Bool assertion_sites(
-    syntax.session.Session&! store, convert.Pipeline& p, ir.Body& body, std.StringBuilder&! text
-) {
-    Bool found! = false;
-    for Int i in 0..body.block_count() {
-        guard body.last(body.block(i)) is .some(op)
-            && p.ctx.prototype(body.name(op)) == p.target.functions.trap
-            && func.failure_reason(p.ctx$.ref(), body.attrs(op)) is .some(reason)
-            && reason == .assertion else { continue; }
-        _ loc = body.location(op);
-        _ span = syntax.token.Span(loc.start, loc.length);
-        _ source = source_id.SourceId(loc.source$.some());
-        _ label = reporter.diagnostic_location(store.sources$.mut_ref(), source, span);
-        emit.assertion_site(text, body, op, label[..]);
-        found = true;
-    }
-    return found;
-}
-
-Bool emit_program(
-    syntax.session.Session&! store, convert.Pipeline& p, reachability.Program&! program,
-    std.StringBuilder&! text, Bool&! unaligned
-) {
-    _ entry = program.entry$.some();
-    Bool uses_assertion! = false;
-    for Int i in 0..program.live.len() {
-        if (!program.live.get(i)) { continue; }
-        ir.Body&! body = program.body(i);
-        if (!stages.lower_llvm(p, body, store.diagnostics$.mut_ref())) { return false; }
-        if (assertion_sites(store, p, body, text)) { uses_assertion = true; }
-        _ ok = if body.name(body.root()) == p.target.memory.globals.global {
-            emit.global(text, p.ctx$.ref(), body, p.target, unaligned)
-        } else { emit.function(text, p.ctx$.ref(), body, p.target) };
-        if (!ok) {
-            return modules.report(store.diagnostics$.mut_ref(), body.location(body.root()),
-                "llvm_emission_failed", "cannot emit LLVM IR");
+    _ decls! = functions.Declarations();
+    for Int i in 0..input.len() {
+        _ item = input.ref_at(i);
+        if (ir.verify(p.ctx$.ref(), item) != null || !ops.matches(p.ctx$.ref(), item)) {
+            return stages.report(diagnostics, item.location(item.root()), "invalid_syntax", "invalid syntax IR");
+        }
+        if (mode == .syntax_ir) { continue; }
+        if decls.collect(p.ctx$.mut_ref(), item, p.word) is .some(issue) {
+            return stages.report(diagnostics, issue.location, issue.code, issue.code);
         }
     }
-    if uses_assertion && entry.link_scope != null && p.ctx.lookup(entry.link_scope, "dprintf") != null {
-        return modules.report(store.diagnostics$.mut_ref(), entry.location,
-            "conflicting_link_symbol", "assertions require variadic dprintf");
+    ir.Type[0] empty = [];
+    _ call = p.call(empty[..], p.word);
+    _ pass = functions.FunctionPass(syntax = ops, word = p.word, constant = p.constant_op(p.word),
+        add = p.binary.add, sub = p.binary.sub, mul = p.binary.mul, call = call, ret = p.ret(p.word));
+    Bool found! = false;
+    for Int i in 0..input.len() {
+        _ item = input.ref_at(i);
+        _ attrs = item.attrs(item.root());
+        _ loc = item.location(item.root());
+        if selected is .some(name) && !string.equal(p.ctx.attribute_name(attrs[1]), name) { continue; }
+        found = true;
+        if (mode == .syntax_ir) {
+            text.append(ir.format_body(p.ctx$.ref(), item).bytes());
+            continue;
+        }
+        ir.Attribute[1] signature = [decls.lookup(attrs[1])$.some()];
+        if (mode == .signatures) {
+            text.append(p.ctx.attribute_name(attrs[0]));
+            text.append(" ");
+            text.append(p.ctx.attribute_name(attrs[1]));
+            text.append("()\n");
+            continue;
+        }
+        _ body! = ir.Body.create(p.ctx$.mut_ref(), p.source.func, loc, signature[..]);
+        if pass.run(p.ctx$.mut_ref(), decls$.ref(), item, body$.mut_ref()) is .some(issue) {
+            return stages.report(diagnostics, issue.location, issue.code, issue.code);
+        }
+        if (ir.verify(p.ctx$.ref(), body$.ref()) != null || !p.source.matches(p.ctx$.ref(), body$.ref())) {
+            return stages.report(diagnostics, loc, "invalid_sema", "invalid semantic function");
+        }
+        if (!stages.check_ownership(p, body$.ref(), diagnostics)) { return false; }
+        if (mode == .check) { continue; }
+        if (mode != .sema_ir) {
+            if p.to_core.convert(p.ctx$.ref(), body$.mut_ref()) is .some(issue) {
+                return stages.report(diagnostics, issue.location, "core_conversion_failed", "cannot lower to core");
+            }
+            if (!p.functions.matches(p.ctx$.ref(), body$.ref())) {
+                return stages.report(diagnostics, loc, "invalid_core", "invalid core function");
+            }
+        }
+        if (mode != .runtime) {
+            if (!stages.dump(p, body$.mut_ref(), mode, text, diagnostics)) { return false; }
+            continue;
+        }
+        if (!stages.lower_llvm(p, body$.mut_ref(), diagnostics)) { return false; }
+        if (!emit.function(text, p.ctx$.ref(), body$.ref(), p.target)) {
+            return stages.report(diagnostics, loc, "invalid_llvm_function", "cannot emit LLVM IR");
+        }
     }
-    if (uses_assertion) { emit.assertion_runtime(text); }
-    if (program.uses_heap) {
-        _ malloc = entry.link_scope != null && p.ctx.lookup(entry.link_scope, "malloc") != null;
-        _ free = entry.link_scope != null && p.ctx.lookup(entry.link_scope, "free") != null;
-        _ aligned = entry.link_scope != null && p.ctx.lookup(entry.link_scope, "aligned_alloc") != null;
-        emit.heap_runtime(text, malloc, free, aligned);
+    if (selected != null && !found) {
+        return stages.report(diagnostics, ir.Location(source = 0, start = 0, length = 0),
+            "unknown_function", "no matching function");
     }
-    if (entry.result == p.functions.unit_type) { emit.entry(text, entry.symbol, null); }
-    else { emit.entry(text, entry.symbol, arith.IntegerType.decode(p.ctx$.ref(), entry.result)$.some()); }
+    if (mode != .runtime) { return true; }
+    guard p.ctx.lookup(null, "main") is .some(entry) else {
+        return stages.report(diagnostics, ir.Location(source = 0, start = 0, length = 0),
+            "missing_main", "expected Int main()");
+    }
+    emit.entry(text, entry, arith.IntegerType.decode(p.ctx$.ref(), p.word)$.some());
     return true;
 }
 
@@ -140,9 +114,7 @@ public Int run(process.ProgramArguments args) {
     Int compiler! = 0;
     list.ArrayList<UInt8[]&> link_args! = list.ArrayList<UInt8[]&>();
     UInt8[]&? selected! = null;
-    Bool dump_comptime! = false;
     Bool executable! = true;
-    Bool dump_resolution! = false;
     stages.Stage mode! = .runtime;
     Int i! = 1;
     while i < args.length {
@@ -163,9 +135,8 @@ public Int run(process.ProgramArguments args) {
             executable = false;
             if (string.equal(option, "--dump-signatures")) { mode = .signatures; }
             else if (string.equal(option, "--check")) { mode = .check; }
-            else if (string.equal(option, "--dump-resolution")) { dump_resolution = true; mode = .check; }
+            else if (string.equal(option, "--dump-syntax")) { mode = .syntax_ir; }
             else if (string.equal(option, "--dump-sema")) { mode = .sema_ir; }
-            else if (string.equal(option, "--dump-comptime")) { dump_comptime = true; mode = .check; }
             else if (string.equal(option, "--dump-core")) { mode = .core_ir; }
             else if (string.equal(option, "--dump-llvm")) { mode = .llvm_ir; }
             else if (!string.equal(option, "--emit-llvm")) { return error("unknown compiler option"); }
@@ -176,50 +147,40 @@ public Int run(process.ProgramArguments args) {
         i += 1;
     }
     if (input == 0) {
-        return error("usage: jiangc [--check|--dump-resolution|--dump-sema|--emit-llvm] [-o output] file");
+        return error("usage: jiangc [--check|--dump-syntax|--dump-sema|--emit-llvm] [-o output] file");
     }
     if (selected != null && mode == .runtime) {
         return error("--function requires --check or a signature or dialect dump");
     }
     _ path = arg(args, input);
-    syntax.session.Session^ store! = new syntax.session.Session();
-    modules.Graph graph! = modules.Graph();
-    Bool ok! = graph.load(store$.mut_ref(), path);
-    if (!ok && store.diagnostics.empty()) { return error("cannot read input"); }
-    std.StringBuilder text! = std.StringBuilder();
-    Bool unaligned_relocations! = false;
-    if (ok) {
-        convert.Pipeline p! = convert.Pipeline();
-        reachability.Program program! = reachability.Program();
-        ok = lower(graph$.mut_ref(), store$.mut_ref(), p$.mut_ref(), program$.mut_ref(), mode, selected,
-            dump_comptime, text$.mut_ref());
-        if (ok && dump_resolution) {
-            assert(ir.verify(p.ctx$.ref(), p.resolution.graph$.ref()) == null);
-            text.append(ir.format_body(p.ctx$.ref(), p.resolution.graph$.ref()).bytes());
-        }
-        if (ok && mode == .runtime) {
-            ok = emit_program(store$.mut_ref(), p$.ref(), program$.mut_ref(), text$.mut_ref(),
-                unaligned_relocations$.mut_ref());
-        }
+    _ canonical = try fs.canonical_path(path) catch { return error("cannot read input"); };
+    guard fs.read_all_owned(canonical[..]) is .some(bytes) else { return error("cannot read input"); }
+    _ files! = sources.SourceStore();
+    _ file = files.intern_path(path, bytes[..]);
+    _ diagnostics! = diagnostic.DiagnosticStore();
+    _ text! = std.StringBuilder();
+    _ p! = convert.Pipeline();
+    _ ops = syntax.FunctionOps.define(p.ctx$.mut_ref());
+    _ bodies! = list.ArrayList<ir.Body>();
+    if (!parser.parse(p.ctx$.mut_ref(), ops, file, bytes[..], diagnostics$.mut_ref(), bodies$.mut_ref())
+        || !lower(p$.mut_ref(), ops, bodies$.ref(), mode, selected, text$.mut_ref(), diagnostics$.mut_ref())) {
+        reporter.report_to_stderr(diagnostics$.ref(), files$.mut_ref());
+        return 1;
     }
-    if (!store.diagnostics.empty()) {
-        reporter.report_to_stderr(store.diagnostics$.ref(), store.sources$.mut_ref());
-    }
-    if (!ok) { return 1; }
-    if (mode == .check && !dump_comptime && !dump_resolution) { return 0; }
+    if (mode == .check) { return 0; }
     UInt8[]& dest = if output == 0 { "a.out" } else { arg(args, output) };
     if (executable || output != 0) {
         if (string.equal(path, dest)) { return error("input and output paths must differ"); }
         if (fs.exists(dest)) {
             _ output_path = try fs.canonical_path(dest) catch { return error("invalid output path"); };
-            if (graph.find(output_path[..]) != null || store.sources.find(.file(output_path[..])) != null) {
+            if (string.equal(canonical[..], output_path[..])) {
                 return error("input and output paths must differ");
             }
         }
     }
     if (executable) {
         UInt8[]& clang = if compiler == 0 { "clang" } else { arg(args, compiler) };
-        if (!emit.link(dest, text.slice(), clang, link_args$.ref(), unaligned_relocations)) {
+        if (!emit.link(dest, text.slice(), clang, link_args$.ref(), false)) {
             return error("link failed");
         }
     } else if output != 0 {

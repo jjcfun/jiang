@@ -11,6 +11,24 @@
 
 ## 0.7 独立编译入口
 
+[Driver](../../src/compiler/rebuild/driver.jiang) 复用[共享扫描器](../../src/compiler/lexical/tokenizer.jiang)、
+符号表、诊断、公共方言和 LLVM 发射。[解析器](../../src/compiler/rebuild/parse.jiang)直接生成
+`jiang.syntax` 函数，语法操作用 SSA 边记录表达式依赖，名字与类型在此处仍是拼写。
+[函数转换](../../src/compiler/dialect/jiang/sema/functions.jiang)先登记签名，按请求解析局部绑定和函数调用。
+语义验证、初始化和借用检查先于公共操作转换。当前只支持单文件、无参 `Int` 函数、不可变 `Int` 绑定、
+整数常量、加减乘、括号、调用、显式返回和尾表达式。尚未接入的语法直接报错。
+
+```sh
+BOOTSTRAP_RELEASE_VERSION=0.6.1 bash script/build_rebuild.sh
+BOOTSTRAP_RELEASE_VERSION=0.6.1 bash script/test_direct_ir.sh
+build/rebuild-0.7/dev/bin/jiangc --dump-syntax test/rebuild/run/direct_ir_forward.jiang
+```
+
+独立测试在移除旧语法目录和集中查询实现的源码副本上检查依赖，再验证分阶段输出、诊断和运行结果。
+`script/test_rebuild.sh` 仍保留完整回归要求。下文为切换前的实现与验证记录，用于恢复功能时对照。
+
+## 旧前端对照记录（2a8aaa99）
+
 [重建入口](../../src/compiler/rebuild.jiang) 复用词法、语法、源码位置和诊断存储。[解析器](../../src/compiler/syntax/parser.jiang)在正常编译时直接生成泛型形参的语法属性，
 声明直接携带 `jiang.syntax.parameters` 和列表位置。形参列表、形参及其名字不生成 AST 节点。
 行内形参与 `@where(T: Trait, N: const Int)` 共用语法属性和约束检查。声明属性列表暂存约束引用，

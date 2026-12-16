@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# 独立验证前端边界。完整语言回归仍由 test_rebuild.sh 负责。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export BOOTSTRAP_RELEASE_VERSION="${BOOTSTRAP_RELEASE_VERSION:-0.6.1}"
+export BOOTSTRAP_BIN="${BOOTSTRAP_BIN:-$HOME/.jiang/versions/$BOOTSTRAP_RELEASE_VERSION/bin/jiangc}"
+BUILD_DIR="${BUILD_DIR:-$PWD/build/rebuild-0.7/dev}"
+export JIANGC="$BUILD_DIR/bin/jiangc"
+export TEST_WORK_ROOT="$BUILD_DIR/direct"
+mkdir -p "$TEST_WORK_ROOT"
+work="$(mktemp -d "$TEST_WORK_ROOT/frontend.XXXXXX")"
+source script/llvm_env.sh
+if [ "$(uname -s)" = Darwin ]; then jiang_ensure_build_helper; fi
+
+# 保留项目根和标准库布局，确保种子不会混用安装目录的核心类型。
+tar --exclude=src/compiler/syntax --exclude=src/compiler/rebuild/queries.jiang \
+  --exclude=src/compiler/rebuild/modules.jiang --exclude=src/compiler/context.jiang \
+  -cf - package.jiang src/compiler src/std | tar -xf - -C "$work"
+(
+  cd "$work"
+  test ! -e src/compiler/syntax
+  test ! -e src/compiler/rebuild/queries.jiang
+  "$BOOTSTRAP_BIN" --check src/compiler/rebuild.jiang
+)
+
+TEST_ROOT=test/rebuild TEST_FILTER='/(direct_ir_[^/]*|return_int)\.jiang$' bash script/test.sh
+TEST_ROOT=test/lang TEST_FILTER='/runtime/run/main_return_code\.jiang$' bash script/test.sh
+
+sample=test/rebuild/run/direct_ir_forward.jiang
+for stage in syntax sema core llvm; do
+  "$JIANGC" "--dump-$stage" -o "$work/$stage" "$sample"
+done
+grep -Fq 'jiang.syntax.invoke' "$work/syntax"
+grep -Fq 'jiang.syntax.bind' "$work/syntax"
+grep -Fq 'jiang.sema.call' "$work/sema"
+grep -Fq 'core.arith.muli' "$work/core"
+grep -Fq 'llvm.call' "$work/llvm"
+if grep -F 'jiang.syntax.' "$work/sema" || grep -F 'jiang.' "$work/core"; then exit 1; fi
+"$JIANGC" --emit-llvm -o "$work/out.ll" "$sample"
+grep -Fq 'define i32 @main()' "$work/out.ll"
+"$JIANGC" --function main --check test/rebuild/fail/direct_ir_unresolved.jiang
+if "$JIANGC" --emit-llvm -o "$work/fail.ll" test/rebuild/fail/direct_ir_unresolved.jiang 2>"$work/err"; then
+  exit 1
+fi
+test ! -e "$work/fail.ll"
+grep -Fq 'direct_ir_unresolved.jiang:4:16' "$work/err"
+grep -Fq 'unknown_name' "$work/err"
+echo 'PASS direct syntax IR, isolated dependencies, selected function and lowering stages'
