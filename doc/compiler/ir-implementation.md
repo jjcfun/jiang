@@ -43,7 +43,14 @@
 与 0.6.1 对照，新入口允许 [UInt8 推导数组长度](../../test/rebuild/run/direct_ir_literal_infer.jiang)
 和[数组实参内的简写构造](../../test/rebuild/run/direct_ir_literal_context.jiang)，两者都有明确的元素类型。
 0.6.1 把赋给 `UInt8` 的字面量 `256` 截为零。重建版按[字面量范围测试](../../test/rebuild/fail/integer_range.jiang)
-报 `invalid_integer_literal`。[显式整数转换](../../test/rebuild/run/intcast.jiang)的低位截断另行处理。
+报 `invalid_integer_literal`。[显式整数转换](../../test/rebuild/run/intcast.jiang)通过 `core.arith.intcast`
+缩窄到低位，同宽时保留位模式，扩展时按源类型选择符号扩展或零扩展。普通变量仍须显式转换。
+
+`jiang.syntax.minus` 保留一元负号。单用整数字面量可延迟到负号或二元操作处定型，
+以便直接表示[最小有符号整数](../../test/rebuild/run/direct_ir_integer_minus.jiang)，
+也允许[左侧字面量](../../test/rebuild/run/direct_ir_integer_left.jiang)按右侧整数类型定型。
+0.6.1 在窄类型负值和左侧整数常量的部分场景中按默认 Int 检查。
+这里遵循[数值字面量的上下文规则](../jiang.md)，仅推迟纯字面量，保留表达式的求值顺序。
 
 行内 Trait 约束与 `@where(T: Trait)` 共用 [Bounds](../../src/compiler/dialect/jiang/sema/constraints.jiang)。
 声明绑定时合并同向约束，拒绝同时要求 `Copyable` 和 `!Movable`，将结果保存在形参符号上。
@@ -299,8 +306,10 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 `member_base_has_no_members`。元组无法提供扩展命名空间，新入口在目标解析后即报 `unsupported_extend_target`。
 语句位置只允许最外层调用或其他明确的语句形式，尾表达式仍保留其值。
 
-[函数转换](../../src/compiler/dialect/jiang/sema/functions.jiang)支持 `Int` 和 `Bool` 形参与返回值、
-局部绑定、赋值、整数常量、加减乘、括号、位置实参、显式返回和尾表达式。`main` 不接收参数，返回 `Int`。
+[函数转换](../../src/compiler/dialect/jiang/sema/functions.jiang)支持 `Bool`、`Int`、`UInt` 和 8、16、32、64 位整数，
+支持局部绑定、赋值、整数常量、加减乘、括号、位置实参、显式返回和尾表达式。
+`main` 不接收参数，返回整数或 `Void`。驱动从已检查签名读取返回类型，宿主入口统一返回 i32，
+窄整数按符号性扩展，宽整数截断，`Void` 返回零。
 元组字段名保留在类型注解中，供生命周期契约使用。单元素类型与元素共用类型和存储，
 多元素按字段顺序生成 `core.aggregate.tuple`。解构与常量下标共用字段提取，忽略的字段不生成提取操作。
 `_` 按右值推导局部类型，绑定自身的 `!` 决定是否可以重新赋值。

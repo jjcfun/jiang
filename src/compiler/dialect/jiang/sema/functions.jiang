@@ -83,6 +83,50 @@ public struct FunctionPass: Copyable {
         return null;
     }
 
+    ir.Value constant_integer(
+        self, ir.Context&! ctx, ir.Body&! out, ir.Block block, ir.Type t, UInt64 bits, ir.Location loc
+    ) {
+        ir.Attribute[1] literal = [arith.scalar_literal(ctx, t, bits)$.some()];
+        ir.Type[0] none = [];
+        ir.Type[1] output = [t];
+        ir.Value[0] empty = [];
+        _ constant = ctx.specialize(self.constant, none[..], output[..]);
+        _ def = out.append(ctx, block, constant, empty[..], loc, literal[..]);
+        return out.result(def);
+    }
+
+    /// 单用整数可以等到负号或右操作数定型。仅延迟纯字面量，不改变其他表达式的求值顺序。
+    Bool defer_integer(self, ir.Body& input, ir.Operation op) {
+        guard input.first_use(input.result(op)) is .some(edge) else { return false; }
+        _ use = input.use_at(edge);
+        if (use.next != null) { return false; }
+        _ user = input.name(use.user);
+        return user == self.syntax.binary && use.position == 0
+            || user == self.syntax.minus && input.name(op) == self.syntax.integer;
+    }
+
+    ir.Value@Issue integer_literal(
+        self, ir.Context&! ctx, ir.Body& input, ir.Operation op, ir.Body&! out, ir.Block block, ir.Type? hint
+    ) {
+        _ negative = input.name(op) == self.syntax.minus;
+        _ loc = input.location(op);
+        ir.Operation literal! = op;
+        if (negative) {
+            guard input.definition(input.input(op, 0)) is .result(origin, _) else {
+                throw Issue(location = loc, code = "invalid_integer_literal");
+            }
+            literal = origin;
+        }
+        _ t! = self.word;
+        if hint is .some(target) && operators.integer(ctx, ctx.dialect_of(self.word), target) { t = target; }
+        _ number = arith.IntegerType.decode(ctx, t)$.some();
+        _ digits = ctx.attribute_name(input.attrs(literal)[0]);
+        guard operators.word_literal(digits, number, negative) is .some(bits) else {
+            throw Issue(location = loc, code = "invalid_integer_literal");
+        }
+        return self.constant_integer(ctx, out, block, t, bits, loc);
+    }
+
     ir.Value calculate(
         self, ir.Context&! ctx, ir.Body&! out, ir.Block block, ir.OperationName op, ir.Value[]& pair, ir.Location loc
     ) {
@@ -475,17 +519,18 @@ public struct FunctionPass: Copyable {
         return self.access.unary(ctx, out, block, self.access.borrow, value, expected, loc);
     }
 
-    Bool assertion(
+    /// 内建调用只在没有同名绑定时参与解析，期望类型和实际发射使用同一判断。
+    ir.Attribute? builtin_name(
         self, ir.Context& ctx, signatures.Requests& requests, ir.Body& input, ir.Operation op,
         small.SmallVector<Binding>& locals, source.Arguments args
     ) {
         if (args.path_length != 1 || args.owner_type != null || ctx.prototype(input.name(op)) != self.syntax.invoke) {
-            return false;
+            return null;
         }
         _ name = input.attrs(op)[0];
-        return string.equal(ctx.attribute_name(name), "assert")
-            && Binding.find(ctx, locals.slice(), "assert", 0) == null
-            && requests.fallback(ctx, name, input.location(op));
+        if (Binding.find(ctx, locals.slice(), ctx.attribute_name(name), 0) != null
+            || !requests.fallback(ctx, name, input.location(op))) { return null; }
+        return name;
     }
 
     /// 沿语法 IR 的唯一使用边查询期望类型，不从构造器字段值猜测名义类型实参。
@@ -531,7 +576,16 @@ public struct FunctionPass: Copyable {
                 catch issue { throw issue; };
         }
         guard self.syntax.arguments(ctx, input, user) is .some(args) else { return null; }
-        if (self.assertion(ctx, requests, input, user, locals, args)) { return null; }
+        if self.builtin_name(ctx, requests, input, user, locals, args) is .some(name) {
+            _ text = ctx.attribute_name(name);
+            if (string.equal(text, "assert")) { return null; }
+            if operators.integer_type(ctx, self.word, text) is .some(target) {
+                // 转换输入先按默认整数求值。无符号宽字面量允许使用完整的目标位宽。
+                _ number = arith.IntegerType.decode(ctx, target)$.some();
+                if (!number.signed && number.width == 64 && input.name(op) == self.syntax.integer) { return target; }
+                return null;
+            }
+        }
         if (ctx.prototype(kind) == self.syntax.invoke_member && use.position == 0) { return null; }
         _ call = try self.lookup_call(ctx, resolution, requests, input, user, out, locals, values, args)
             catch issue {
@@ -1070,22 +1124,21 @@ public struct FunctionPass: Copyable {
                 _ hint = try self.expected(ctx, resolution, requests, input, op, out, values, locals)
                     catch issue { throw issue; };
                 result = self.builtin.text(ctx, self.access, out, block, attrs[0], loc, hint);
-            } else if (kind == self.syntax.integer) {
-                _ hint = try self.expected(ctx, resolution, requests, input, op, out, values, locals)
-                    catch issue { throw issue; };
-                _ t! = self.word;
-                if hint is .some(target) && target != self.flag && arith.IntegerType.decode(ctx, target) != null {
-                    t = target;
+            } else if (kind == self.syntax.integer || kind == self.syntax.minus) {
+                if kind == self.syntax.minus && values.get(input.input(op, 0).index) is .some(value) {
+                    _ t = out.type_of(value);
+                    if (!operators.integer(ctx, ctx.dialect_of(self.word), t)) {
+                        throw Issue(location = loc, code = "unary_numeric_operand_required");
+                    }
+                    _ zero = self.constant_integer(ctx, out, block, t, 0, loc);
+                    ir.Value[2] pair = [zero, value];
+                    result = self.calculate(ctx, out, block, self.sub, pair[..], loc);
+                } else {
+                    if (self.defer_integer(input, op)) { continue; }
+                    _ hint = try self.expected(ctx, resolution, requests, input, op, out, values, locals)
+                        catch issue { throw issue; };
+                    result = try self.integer_literal(ctx, input, op, out, block, hint) catch issue { throw issue; };
                 }
-                _ number = arith.IntegerType.decode(ctx, t)$.some();
-                guard operators.word_literal(ctx.attribute_name(attrs[0]), number, false) is .some(bits) else {
-                    throw Issue(location = loc, code = "invalid_integer_literal");
-                }
-                ir.Attribute[1] literal = [arith.scalar_literal(ctx, t, bits)$.some()];
-                ir.Type[1] output = [t];
-                _ constant = ctx.specialize(self.constant, none[..], output[..]);
-                _ def = out.append(ctx, block, constant, empty[..], loc, literal[..]);
-                result = out.result(def);
             } else if (kind == self.syntax.reference) {
                 guard Binding.find(ctx, locals.slice(), ctx.attribute_name(attrs[0]), 0) is .some(index) else {
                     _ path! = small.SmallVector<ir.Attribute>();
@@ -1137,12 +1190,21 @@ public struct FunctionPass: Copyable {
                 }
             } else if (self.syntax.is_call(ctx.prototype(kind))) {
                 _ args = self.syntax.arguments(ctx, input, op)$.some();
-                if (self.assertion(ctx, requests, input, op, locals, args)) {
-                    _ next = try self.builtin.require_true(ctx, self.access, input, op, args, out, block,
-                        values) catch issue { throw issue; };
-                    path = next;
-                    values.set(input.result(op).index, self.empty_value(ctx, out, next, loc));
-                    continue;
+                if self.builtin_name(ctx, requests, input, op, locals, args) is .some(name) {
+                    _ text = ctx.attribute_name(name);
+                    if (string.equal(text, "assert")) {
+                        _ next = try self.builtin.require_true(ctx, self.access, input, op, args, out, block,
+                            values) catch issue { throw issue; };
+                        path = next;
+                        values.set(input.result(op).index, self.empty_value(ctx, out, next, loc));
+                        continue;
+                    }
+                    if operators.integer_type(ctx, self.word, text) is .some(target) {
+                        _ cast = try self.builtin.convert_integer(ctx, input, op, args, out, block, values, target)
+                            catch issue { throw issue; };
+                        values.set(input.result(op).index, cast);
+                        continue;
+                    }
                 }
                 result = try self.invoke(ctx, resolution, requests, input, op, out, block, locals, values, permitted)
                     catch issue { throw issue; };
@@ -1182,9 +1244,20 @@ public struct FunctionPass: Copyable {
                     catch issue { throw issue; };
                 path = next;
             } else if (kind == self.syntax.binary) {
+                _ lhs = input.input(op, 0);
+                _ rhs = values.get(input.input(op, 1).index)$.some();
+                ir.Value left;
+                if values.get(lhs.index) is .some(value) { left = value; }
+                else {
+                    guard input.definition(lhs) is .result(origin, _) else {
+                        throw Issue(location = loc, code = "invalid_integer_literal");
+                    }
+                    _ hint = out.type_of(rhs);
+                    left = try self.integer_literal(ctx, input, origin, out, block, hint)
+                        catch issue { throw issue; };
+                }
                 _ sign = ctx.attribute_name(attrs[0]);
-                ir.Value[2] pair = [values.get(input.input(op, 0).index)$.some(),
-                    values.get(input.input(op, 1).index)$.some()];
+                ir.Value[2] pair = [left, rhs];
                 _ t = out.type_of(pair[0]);
                 _ equality = string.equal(sign, "==") || string.equal(sign, "!=");
                 _ comparable = if t == self.flag { equality } else { arith.IntegerType.decode(ctx, t) != null };
