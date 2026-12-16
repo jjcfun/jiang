@@ -2042,7 +2042,7 @@ test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/contiguous-disp
 # 只读和独占入口各检查一次，Element 和拥有者清理都由实参绑定。
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/contiguous-slice.ir")" -eq 2
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@width' "$work/contiguous-element.ir")" -eq 1
-test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/contiguous-owner.ir")" -eq 1
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/contiguous-owner.ir")" -eq 2
 
 # 三次调用共用两个常量实例，关联等式在语义阶段完成校验。
 src=test/rebuild/run/associated_const_generic.jiang
