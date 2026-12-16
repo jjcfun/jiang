@@ -176,7 +176,30 @@ cases="$cases|function/fail/empty_array_(call_(length|nested_element|slice_stora
 cases="$cases|function/fail/empty_array_nested_overload_ambiguous"
 cases="$cases|lifetime/fail/(borrowed_slice_after_owner_scope|local_slice_escape|local_slice_from_local_array_escape)"
 cases="$cases|literal/run/(string_line_continuation|string_literal_escape_values)"
+cases="$cases|entry/(check|fail|run)/[^/]+"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
+
+# 入口按模块角色引用确切声明。普通 main 和其他角色没有运行期可达边时不应发射。
+launch=test/lang/entry/run/main_overload.jiang
+"$JIANGC" --dump-syntax -o "$work/entry.syntax" "$launch"
+grep -Fq '#jiang.syntax.entry<#jiang.syntax.main>' "$work/entry.syntax"
+"$JIANGC" --dump-resolution -o "$work/overload.entry" "$launch"
+grep -Fq 'jiang.sema.entry() #jiang.sema.main<0, @<overload.' "$work/overload.entry"
+roles=test/rebuild/run/direct_ir_entry_roles.jiang
+"$JIANGC" --dump-resolution -o "$work/roles" "$roles"
+grep -Fq 'jiang.sema.entry() #jiang.sema.main<0, @run>' "$work/roles"
+grep -Fq 'jiang.sema.entry() #jiang.sema.generate<0, @produce>' "$work/roles"
+grep -Fq 'jiang.sema.entry() #jiang.sema.lang<0, @<types>::@Parser>' "$work/roles"
+grep -Fq '!jiang.sema.reflect_module' "$work/roles"
+"$JIANGC" --emit-llvm -o "$work/roles.ll" "$roles"
+test "$(grep -c '^define internal ' "$work/roles.ll")" -eq 1
+"$JIANGC" --emit-llvm -o "$work/explicit.ll" test/rebuild/run/direct_ir_entry_last.jiang
+if grep -Fq 'missing' "$work/explicit.ll"; then exit 1; fi
+no_entry=test/rebuild/fixtures/modules/direct/no_local_entry.jiang
+"$JIANGC" --dump-resolution -o "$work/imported.entry" "$no_entry"
+grep -Fq 'jiang.sema.entry() #jiang.sema.main<1,' "$work/imported.entry"
+if "$JIANGC" --emit-llvm "$no_entry" >"$work/entry.error" 2>&1; then exit 1; fi
+grep -Fxq missing_main "$work/entry.error"
 
 # 移位量按原宽度检查，除余和右移依据左值的符号性选择指令。
 operations=test/rebuild/run/integer_ops.jiang

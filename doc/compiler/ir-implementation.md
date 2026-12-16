@@ -308,8 +308,17 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 
 [函数转换](../../src/compiler/dialect/jiang/sema/functions.jiang)支持 `Bool`、`Int`、`UInt` 和 8、16、32、64 位整数，
 支持局部绑定、赋值、整数常量、算术与位运算、括号、位置实参、显式返回和尾表达式。
-`main` 不接收参数，返回整数或 `Void`。驱动从已检查签名读取返回类型，宿主入口统一返回 i32，
+[入口选择](../../src/compiler/dialect/jiang/sema/entries.jiang)按模块分别登记 `@entry(main)`、
+`@entry(generate)` 和 `@entry(lang)`。声明收集结束后，根模块没有显式程序入口时才选择直接声明的 `main`。
+解析图中的 `jiang.sema.entry` 记录模块和实际符号，支持[选定同名重载](../../test/rebuild/run/direct_ir_entry_overload.jiang)。
+驱动只读取根模块的程序入口，导入、公开转发和其他入口角色不产生额外的运行期根。
+程序入口不接收参数，返回整数或 `Void`。驱动从已检查签名读取返回类型，宿主入口统一返回 i32，
 窄整数按符号性扩展，宽整数截断，`Void` 返回零。
+
+[生成入口](../../test/rebuild/run/direct_ir_entry_roles.jiang)检查同步非泛型函数的
+`Void (reflect.Module)` 签名，类型别名解析后核对 `!jiang.sema.reflect_module`。
+普通用户模块中的同名记录不具备该身份。语言入口登记具体结构体，生成任务的执行与 Provider 契约仍待接入。
+外部声明可用 `@link_symbol` 绑定不同于源码的链接名。带函数体的自定义链接名、普通异步函数仍未接入。
 
 [整数转换规则](../../src/compiler/dialect/jiang/sema/integers.jiang)在类型确定后直接生成
 `core.arith` 和 `core.cf`。普通运算和复合赋值共用检查，左侧位置只求值一次，写回发生在成功路径。
