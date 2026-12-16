@@ -43,6 +43,8 @@ cases="$cases|overload_(positional|private|result|unknown)|trait_overload|constr
 cases="$cases|fail/constructor_(branch|compound|default|early|hidden|loop|maybe|method|nested|private|read|receiver|return|twice)"
 cases="$cases|fail/constructor_(unused_default|value)|fail/initlife_[^/]*|init_infer_context"
 cases="$cases|assertion_(arity|duplicate|missing|type|unknown|empty|generic|shadow)"
+cases="$cases|direct_ir_api_[^/]*/main|package_export_(alias|signature)/main"
+cases="$cases|surface_(alias|bound|condition|input|negative|output|parameter|parent|requirement)/main"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|generic/run/trait_default_method|type/run/concrete_generic_extension_self"
@@ -162,6 +164,8 @@ cases="$cases|ownership/run/trivial_drop_result|package/run/source_dependency_ap
 cases="$cases|type/check/(borrowed_slice_value_type|builtin_slice_name|ref_slice_value_equivalence)"
 cases="$cases|type/check/sentinel_string_handle_type"
 cases="$cases|lifetime/check/(reference_public_region_projection|return_parameter_slice|return_slice_through_local)"
+cases="$cases|function/fail/plain_expr_statement|type/fail/tuple_type_extend_not_supported"
+cases="$cases|package/fail/public_api_unexported_type/main"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 "$JIANGC" --emit-llvm -o "$work/nominal.ll" test/rebuild/run/direct_ir_nominal_nested.jiang

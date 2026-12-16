@@ -1,0 +1,208 @@
+#doc(module)
+    从包入口沿已解析的公开导入收集可命名的声明。先确定所有公开路径，再校验签名和公开字段。
+    结构体的布局属于实现细节，只有类型实参和显式公开的成员会扩大接口。
+#end
+
+import ir;
+import aggregate;
+import func;
+alias declarations = import "./declarations.jiang";
+alias types = import "./type_names.jiang";
+alias imports = import "./imports.jiang";
+alias symbols = import "./symbols.jiang";
+alias patterns = import "./patterns.jiang";
+alias constraints = import "./constraints.jiang";
+alias members = import "./members.jiang";
+alias issues = import "./issues.jiang";
+alias Issue = issues.Issue;
+alias list = import "../../../support/list.jiang";
+alias map = import "../../../support/map.jiang";
+alias string = import "../../../support/string.jiang";
+
+struct Path: Copyable {
+    Int owner;
+    Int index;
+}
+
+ir.Symbol? identity(ir.Context& ctx, ir.Type t) {
+    if aggregate.identity(ctx, t) is .some(symbol) { return symbol; }
+    if ctx.is_dialect(ctx.dialect_of(t), 0, "jiang.sema") && string.equal(ctx.type_name(t), "trait")
+        && ctx.arguments(t)[0] is .symbol_ref(symbol) { return symbol; }
+    return null;
+}
+
+@life()
+Issue hidden(ir.Location loc) { return Issue(location = loc, code = "public_api_unexported_type"); }
+
+public struct Api: Movable {
+    // 根文件身份来自包加载器。单文件编译不隐式创建包。
+    public list.ArrayList<Int?> roots! = list.ArrayList<Int?>();
+    public map.WyHashMap<Int, Bool> visible! = map.WyHashMap<Int, Bool>();
+    public map.WyHashMap<Int, Bool> extensions! = map.WyHashMap<Int, Bool>();
+    map.WyHashMap<Int, Bool> functions! = map.WyHashMap<Int, Bool>();
+    list.ArrayList<Path> paths! = list.ArrayList<Path>();
+    map.WyHashMap<Int, Bool> names! = map.WyHashMap<Int, Bool>();
+
+    public Void collect(Self&! self, imports.Plan& plan, symbols.Symbols& table) {
+        _ queue! = list.ArrayList<Int>();
+        for Int i in 0..self.roots.len() {
+            if self.roots.get(i) is .some(root) && table.file_at(i) == root {
+                self.visible.set(i, true);
+                queue.add(i);
+            }
+        }
+        Int cursor! = 0;
+        while cursor < queue.len() {
+            _ owner = queue.get(cursor);
+            cursor += 1;
+            for entry in plan.published(owner) {
+                if entry.target is .type_name(index) {
+                    self.paths.add(Path(owner = owner, index = index));
+                    continue;
+                }
+                guard entry.target is .symbol(symbol) else { continue; }
+                _ original = table.original(symbol);
+                if table.module_of(original) is .some(next) {
+                    if (self.visible.has(next) || self.roots.get(next) != self.roots.get(owner)) { continue; }
+                    self.visible.set(next, true);
+                    queue.add(next);
+                    continue;
+                }
+                ir.Symbol? member! = original;
+                while member is .some(id) {
+                    if (table.is_public(id)) { self.functions.set(id.index, true); }
+                    member = table.next(id);
+                }
+            }
+        }
+    }
+
+    Bool allowed(self, symbols.Symbols& table, Int owner, ir.Symbol symbol) {
+        return self.roots.get(owner) != self.roots.get(table.owner(symbol)) || self.names.has(symbol.index);
+    }
+
+    Bool accepts(self, ir.Context& ctx, symbols.Symbols& table, Int owner, ir.Type t) {
+        if identity(ctx, t) is .some(symbol) {
+            if (!self.allowed(table, owner, symbol)) { return false; }
+            guard aggregate.applied(ctx, t) is .some(key) else { return true; }
+            return self.arguments(ctx, table, owner, ctx.arguments(key));
+        }
+        if patterns.shape(ctx, t) is .nominal(symbol) && !self.allowed(table, owner, symbol) { return false; }
+        return self.arguments(ctx, table, owner, ctx.arguments(t));
+    }
+
+    Bool arguments(self, ir.Context& ctx, symbols.Symbols& table, Int owner, ir.Parameter[]& items) {
+        for item in items {
+            if item is .type_ref(t) && !self.accepts(ctx, table, owner, t) { return false; }
+        }
+        return true;
+    }
+
+    Bool traits(self, ir.Context& ctx, symbols.Symbols& table, Int owner, ir.Attribute? set) {
+        guard set is .some(values) else { return true; }
+        for value in ctx.arguments(values) {
+            if value is .symbol_ref(symbol) && !self.allowed(table, owner, symbol) { return false; }
+        }
+        return true;
+    }
+
+    Bool bounds(self, ir.Context& ctx, symbols.Symbols& table, Int owner, constraints.Bounds terms) {
+        return self.traits(ctx, table, owner, terms.named) && self.traits(ctx, table, owner, terms.excluded);
+    }
+
+    Bool parameters(
+        self, ir.Context& ctx, symbols.Symbols& table, types.Names& aliases, Int owner, ir.Attribute? generic
+    ) {
+        guard generic is .some(decl) else { return true; }
+        for part in ctx.arguments(decl)[1..] {
+            if part is .symbol_ref(symbol)
+                && !self.bounds(ctx, table, owner, constraints.Bounds.of_parameter(ctx, symbol)) { return false; }
+        }
+        if aliases.implementations.equations.get(decl.index) is .some(tests) {
+            for Int i in 0..tests.count(ctx) {
+                if (!self.accepts(ctx, table, owner, tests.get(ctx, i).expected)) { return false; }
+            }
+        }
+        return true;
+    }
+
+    Bool exposed(self, ir.Context& ctx, symbols.Symbols& table, types.Names& aliases, ir.Symbol symbol) {
+        if (self.functions.has(symbol.index)) { return true; }
+        guard ctx.scope(symbol) is .some(parent) else { return false; }
+        if (self.extensions.has(parent.index)) { return table.is_public(symbol); }
+        if (!self.names.has(parent.index)) { return false; }
+        // Trait 的需求隐式公开。记录和扩展的普通方法按自身可见性检查。
+        return aliases.nominals.find(parent) == null || table.is_public(symbol);
+    }
+
+    Issue? record(
+        self, ir.Context& ctx, symbols.Symbols& table, types.Names& aliases, ir.Symbol symbol, ir.Type t
+    ) {
+        if (!self.names.has(symbol.index)) { return null; }
+        _ def = aliases.nominals.find(symbol)$.some();
+        if (!self.parameters(ctx, table, aliases, def.owner, def.generic)
+            || !self.bounds(ctx, table, def.owner, def.traits)) { return hidden(def.location); }
+        for Int j in 0..def.record.count {
+            if (!def.record.visible(ctx, j)) { continue; }
+            _ field = aggregate.element(ctx, t, j)$.some();
+            if (!self.accepts(ctx, table, def.owner, field)) {
+                return hidden(def.record.field(ctx, j).location(ctx, def.location.source));
+            }
+        }
+        return null;
+    }
+
+    // 别名可以出现在使用点之后。等所有路径映射到原始符号，再检查复合类型中的实参。
+    Issue? publish(
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& table, types.Names& aliases
+    ) {
+        for path in self.paths.slice() {
+            _ item = aliases.published(ctx, resolution, path.index);
+            ir.Symbol symbol;
+            if item is .symbol_ref(id) { symbol = id; }
+            else if item is .type_ref(t) && identity(ctx, t) is .some(id) { symbol = id; }
+            else { continue; }
+            if (self.roots.get(table.owner(symbol)) == self.roots.get(path.owner)) {
+                self.names.set(symbol.index, true);
+            }
+        }
+        for path in self.paths.slice() {
+            if aliases.published(ctx, resolution, path.index) is .type_ref(t)
+                && !self.accepts(ctx, table, path.owner, t) {
+                return hidden(aliases.alias_site(resolution, path.index)$.some());
+            }
+        }
+        return null;
+    }
+
+    public Issue? check(
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& table, types.Names& aliases
+    ) {
+        if (self.visible.len() == 0) { return null; }
+        if self.publish(ctx, resolution, table, aliases) is .some(issue) { return issue; }
+        _ graph = resolution.graph$.ref();
+        for Int i in 1..graph.operation_count() {
+            _ op = graph.operation(i);
+            _ attrs = graph.attrs(op);
+            _ loc = graph.location(op);
+            if graph.name(op) == resolution.trait_decl && ctx.arguments(attrs[0])[0] is .symbol_ref(symbol)
+                && self.names.has(symbol.index) {
+                _ terms = constraints.Bounds.decode(ctx, attrs[1])$.some();
+                if (!self.bounds(ctx, table, table.owner(symbol), terms)) { return hidden(loc); }
+            }
+            if (graph.name(op) != resolution.tasks.declared || attrs.length < 2) { continue; }
+            if declarations.decode(ctx, attrs[0]) is .some(task) && task is .record_layout(_, symbol)
+                && ctx.arguments(attrs[1])[0] is .type_ref(t) {
+                if self.record(ctx, table, aliases, symbol, t) is .some(issue) { return issue; }
+                continue;
+            }
+            guard func.symbol(ctx, attrs[1]) is .some(symbol)
+                && self.exposed(ctx, table, aliases, symbol) else { continue; }
+            _ owner = table.owner(symbol);
+            ir.Attribute? generic = if attrs.length == 3 { attrs[2] } else { null };
+            if (!self.parameters(ctx, table, aliases, owner, generic)
+                || !self.arguments(ctx, table, owner, ctx.arguments(attrs[1]))) { return hidden(loc); }
+        }
+        return null;
+    }
+}

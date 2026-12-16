@@ -276,6 +276,17 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 清单和普通源码共用诊断位置表，模块身份单独分配。包依赖环报错，文件导入环允许。
 清单内的计算表达式、`package.info`、隐式标准库和条件导入仍待接入。
 
+[包接口检查](../../src/compiler/dialect/jiang/sema/surface.jiang)从每个包的入口沿公开模块边收集路径。
+显式别名和通配重导出复用原声明身份。全部声明解析完成后，直接读取语义图中的别名、布局、Trait 和函数签名。
+检查公开字段、方法、类型实参、Trait 继承、正负约束和类型等式。私有字段和函数体不会扩大接口。
+单函数检查保留按需解析，完整包检查负责报告 `public_api_unexported_type`。
+
+对照 0.6.1，旧版接受[公开别名指向的记录](../../test/rebuild/fail/direct_ir_api_method/main.jiang)
+在公开方法中暴露私有类型。按[公开路径规则](../language-design.md)拒绝此例。
+旧版还接受[元组别名扩展](../../test/rebuild/fail/direct_ir_tuple_extension.jiang)，调用该方法时却报
+`member_base_has_no_members`。元组无法提供扩展命名空间，新入口在目标解析后即报 `unsupported_extend_target`。
+语句位置只允许最外层调用或其他明确的语句形式，尾表达式仍保留其值。
+
 [函数转换](../../src/compiler/dialect/jiang/sema/functions.jiang)支持 `Int` 和 `Bool` 形参与返回值、
 局部绑定、赋值、整数常量、加减乘、括号、位置实参、显式返回和尾表达式。`main` 不接收参数，返回 `Int`。
 元组字段名保留在类型注解中，供生命周期契约使用。单元素类型与元素共用类型和存储，
