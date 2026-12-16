@@ -699,7 +699,9 @@ IR 框架提供会话内的方言登记与函数体构造。
 合并前置常量约束后先登记类型、再登记常量，按源码顺序保存符号。重试直接读取已登记的符号，
 不重新扫描形参列表。行内 Trait 约束由 `jiang.syntax.bounds` 按顺序保存路径、正负和源码位置。
 行内关联项的名称和位置保存在 `jiang.syntax.arguments` 中。先合并所有 Trait，再按各自的作用域查找关联项。
-关联项右值、常量类型和独立的 `where` 子句仍由前端解析。
+独立的字面量直接保存在实参属性中，数字保留原文，字符和普通字符串保存解码内容。
+[字面量转换](../../src/compiler/rebuild/literals.jiang)按关联常量的目标类型检查取值范围。
+其余关联项右值、常量类型和独立的 `where` 子句仍由前端解析。
 [`generics.Checked`](../../src/compiler/rebuild/generics.jiang) 保存已检查的定义及借用、字段和名义布局等检查结果。
 其中 `definition` 字段的类型是 [`sema.specialization.Definition`](../../src/compiler/dialect/jiang/sema/specialization.jiang)。
 通过 `checked.definition.body` 取得特化前的 `ir.Body`。每个实例在副本上进行替换。
