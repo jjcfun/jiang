@@ -33,9 +33,12 @@ cases="$cases|trait_(borrow|module|mutable|duplicate|missing_bound|unmarked|visi
 cases="$cases|trait_(parent_missing|receiver|static_mismatch|wrong|self_nominal|static)"
 cases="$cases|trait_record|generic_method_(mut|recursive|static|bad_source|receiver|receiver_type|duplicate|immutable|plain)"
 cases="$cases|overload_(constraints|module|nominal|demand|generic_tie|lifetime|permission)"
-cases="$cases|overload_(positional|private|result|unknown)|trait_overload"
+cases="$cases|overload_(positional|private|result|unknown)|trait_overload|constructor_recursive_default"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
+cases="$cases|function/check/default_parameter_(explicit_arg|overload_by_type)"
+cases="$cases|function/fail/default_parameter_(overload_ambiguous|positional_no_skip|required_missing)"
+cases="$cases|function/run/default_parameter_(call|named_reorder|named_skip)"
 cases="$cases|control_flow/fail/local_maybe_uninitialized|type/fail/main_return_type_mismatch"
 cases="$cases|control_flow/fail/use_before_initialization|ownership/fail/immutable_definite_assignment_reassign"
 cases="$cases|import/fail/alias_star_missing|import/fail/alias_star_local"
@@ -171,6 +174,15 @@ test "$(grep -c '^define internal ' "$work/overload.ll")" -eq 3
 test "$(grep -c 'call i64 @.*(i1 ' "$work/overload.ll")" -eq 2
 test "$(grep 'call i64 @.*(i1 ' "$work/overload.ll" | cut -d@ -f2 | cut -d'(' -f1 | sort -u | wc -l)" -eq 1
 "$JIANGC" --function main --check test/rebuild/run/overload_module.jiang
+
+# 默认表达式保留声明上下文。仅为省略的实参生成调用，显式传参不能带入不可达的外部符号。
+"$JIANGC" --dump-syntax -o "$work/default.syntax" test/rebuild/run/direct_ir_default_generic.jiang
+grep -Fq 'jiang.syntax.default_expr' "$work/default.syntax"
+"$JIANGC" --function main --dump-sema -o "$work/default.sema" test/rebuild/run/direct_ir_default_module.jiang
+test "$(grep -F 'jiang.sema.call()' "$work/default.sema" | grep -Fc '@dep::@<default.')" -eq 3
+"$JIANGC" --emit-llvm -o "$work/default.ll" test/rebuild/run/direct_ir_default_omit.jiang
+if grep -Fq 'no_such_default' "$work/default.ll"; then exit 1; fi
+test "$(grep -c '^define internal ' "$work/default.ll")" -eq 2
 
 generic_method=test/rebuild/run/direct_ir_gmethod_apply.jiang
 "$JIANGC" --dump-resolution -o "$work/gmethod.ir" "$generic_method"

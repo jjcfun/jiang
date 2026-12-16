@@ -101,7 +101,7 @@
 
 试配只检查类型及约束。选定后才登记调用边、[延迟约束](../../test/rebuild/run/direct_ir_overload_exclude.jiang)
 和分派需求。[按需发射](../../test/rebuild/run/overload_demand.jiang)验证未选模板不发射，
-同一绑定的显式调用和推导调用共用实例。默认参数、数值字面量打分和依赖后续未知实参的上下文推导仍待补齐。
+同一绑定的显式调用和推导调用共用实例。数值字面量打分和依赖后续未知实参的上下文推导仍待补齐。
 
 新增 8 项对照中有 3 项与 0.6.1 不同。旧版拒绝[泛型记录上的方法重载](../../test/rebuild/run/direct_ir_overload_receiver.jiang)，
 新入口分开绑定外层和方法参数。旧版接受[只改名形参并更换返回值](../../test/rebuild/fail/direct_ir_overload_generic_duplicate.jiang)
@@ -109,6 +109,21 @@
 新入口按形参替换后的相同输入签名和仍活跃的独占借用拒绝。
 另有[实参未解析](../../test/rebuild/fail/overload_unknown_value.jiang)两版定位相同，
 新入口报 `unknown_name`，与原断言 `unresolved_value` 不同，未计入通过项。
+
+### 默认实参
+
+默认表达式保存在声明模块的私有 `jiang.syntax.function` 中，形参通过 `default_expr` 引用它。
+完整检查会验证[未使用的默认值](../../test/rebuild/fail/direct_ir_default_unused.jiang)。
+重载检查比较可共同接受的位置参数前缀。具名实参按标签落位，显式实参按源码顺序求值一次，
+省略的实参在调用点按形参顺序补齐。[跨模块调用](../../test/rebuild/run/direct_ir_default_module.jiang)
+仍在声明模块解析默认表达式。[默认值依赖图](../../src/compiler/dialect/jiang/sema/calls.jiang)
+只记录默认表达式内实际省略的参数，显式提供实参可以[终止依赖链](../../test/rebuild/run/direct_ir_default_no_cycle.jiang)。
+
+选定目标后，默认表达式复用该目标的泛型绑定和常规调用下降。
+[显式提供实参](../../test/rebuild/run/direct_ir_default_omit.jiang)时，默认函数及其外部调用不进入可达集。
+7 个新增用例中，[泛型默认表达式](../../test/rebuild/run/direct_ir_default_generic.jiang)在 0.6.1 的
+JIL 验证阶段残留未绑定的 `T`，新入口返回 42。其余 6 项的检查结果一致。
+构造器和 Trait 需求的默认参数尚未接入。字符串字面量和全局可变状态仍限制原语言用例的覆盖。
 
 ### 接收者与旧版的差异
 
