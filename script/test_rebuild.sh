@@ -752,6 +752,29 @@ echo 'Int size<T>() { T$.size() } Int main() { size<Int[]>() }' > "$work/unsized
 if "$JIANGC" --check "$work/unsized.jiang" 2>"$work/unsized.err"; then exit 1; fi
 grep -qx generic_constraint_not_satisfied "$work/unsized.err"
 
+# 跨模块默认值在声明处检查。编译期和运行期共用带哨兵的字符串、最小负数和空可选值。
+mkdir -p "$work/defaults"
+cat > "$work/defaults/values.jiang" <<'EOF'
+public Int read(UInt8[:0]& bytes = "*", Int8 offset = -128, Int? item = null) {
+    assert(item == null);
+    assert(Int(offset) == -128);
+    Int(bytes[0])
+}
+EOF
+cat > "$work/defaults/main.jiang" <<'EOF'
+alias values = import "./values.jiang";
+const Int folded = values.read();
+Int main() {
+    assert(folded == 42);
+    assert(values.read("#") == 35);
+    values.read()
+}
+EOF
+"$JIANGC" -o "$work/defaults/run" "$work/defaults/main.jiang"
+status=0
+"$work/defaults/run" || status=$?
+test "$status" -eq 42
+
 # 同一模式按形参区分类型名和常量名。
 for arg in 'Missing, 1' 'Int, missing'; do
     cat > "$work/pattern.jiang" <<EOF
