@@ -2194,7 +2194,7 @@ test "$(grep -c 'core.func.call(.*::@instance.*::@offset' "$work/specialized.cor
 if grep -Eq '@unused|jiang.sema.param|core[.]generic[.]' "$work/specialized.core"; then exit 1; fi
 
 # 外围函数、闭包体、裸函数和适配表独立绑定。每个辅助调用只在检查模板时推导一次。
-for kind in capture transfer adapter cleanup implicit reborrow explicit pointer view indirect callback shared; do
+for kind in capture evaluation transfer adapter cleanup implicit reborrow explicit pointer view indirect callback shared; do
     src="test/rebuild/run/specialization_closure_$kind.jiang"
     "$JIANGC" --dump-resolution -o "$work/closure-$kind.calls" "$src"
     names=marker
