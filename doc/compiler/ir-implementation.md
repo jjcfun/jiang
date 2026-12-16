@@ -938,7 +938,9 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 [具名实参](../../test/rebuild/run/specialization_extension_labels.jiang)已按形参排列，换目标后按调用点[重排同类型操作数](../../test/rebuild/run/specialization_extension_cycle.jiang)，保持源码求值顺序和尾随闭包位置，再复核借用。
 [省略的实参](../../test/rebuild/run/specialization_extension_defaults.jiang)依赖原声明。换声明时在目标模块[重新绑定默认表达式](../../test/rebuild/run/specialization_extension_effects.jiang)。
 原默认值由单个无输入操作产生时，可在原位置插入独立的标量直线表达式，保留求值顺序和结果身份。
-标签缺失、默认值涉及控制流或借用、转换与契约不匹配时重新检查函数体。
+旧表达式为封闭的标量操作序列时，新区域可包含[分支、借用和析构](../../test/rebuild/run/specialization_extension_cleanup.jiang)及[循环](../../test/rebuild/run/specialization_extension_loop.jiang)。
+先独立检查新区域，再接回调用方复核借用。原操作编号保留到清理展开结束，随后统一删除旧区间。
+旧区间涉及存储或分支、标签缺失、转换与契约不匹配时仍重新检查函数体。
 扩展可从[数组](../../test/rebuild/run/pattern_length.jiang)、切片和名义类型捕获带类型的常量。
 正等式可继续推导内层参数，负等式只过滤已绑定的候选。目标上的每个类型通配符独立参与实例身份。
 
