@@ -6,7 +6,7 @@
 ```mermaid
 flowchart LR
     A["Jiang AST"] --> Q["jiang.sema · 前端语义"]
-    Q --> M["参数化定义 · core.param 与其他方言"]
+    Q --> M["参数化定义 · core.generic 与其他方言"]
     X["自定义语言 IR"] --> M
     M -->|"按需绑定与验证"| I["具体实例"]
     I --> C["公共操作"]
@@ -41,7 +41,7 @@ flowchart LR
 | `jiang.sema` | 前端名称解析、类型推导、约束、重载选择和编译期求值请求 |
 | `jiang.place` | 存储位置的身份与投影，包括字段、下标和解引用 |
 | `jiang.ownership` | 初始化、复制、移动、借用来源、生命周期契约与析构 |
-| `core.param` | 形参、实参绑定、实例键和布局查询 |
+| `core.generic` | 形参、实参绑定、实例键和布局查询 |
 | `core.func`、`core.cf` | 函数、调用、返回与控制流 |
 | `core.arith`、`core.aggregate`、`core.mem` | 数值、聚合值和内存访问 |
 | `llvm` | 可导出为 LLVM IR 的目标操作 |
@@ -69,8 +69,8 @@ Pass 从选定操作出发分析或改写 IR。Trait 声明操作的静态性质
 
 仍保留形参的定义称为**参数化 IR**。在声明约束下通过验证、显式保留待绑定条件的定义称为**已检查的参数化 IR**。
 它与具体实例共用一套 IR 结构。例如 `empty<T>` 中，`core.mem` 表达空指针，
-`core.param` 表达尚未绑定的元素类型 `T`。绑定为 `Int` 后，空指针操作仍属于 `core.mem`。
-自定义语言可以直接生成含 `core.param` 的 IR，使用自己的类型规则和调用约定，无需经过 `jiang.sema`。
+`core.generic` 表达尚未绑定的元素类型 `T`。绑定为 `Int` 后，空指针操作仍属于 `core.mem`。
+自定义语言可以直接生成含 `core.generic` 的 IR，使用自己的类型规则和调用约定，无需经过 `jiang.sema`。
 
 以 `Pair<T>` 的 `left` 字段为例，`jiang.place` 保留从根位置到字段的路径及符号类型 `T`，
 字段偏移可以稍后确定。两次投影产生不同的 SSA 值，仍可能指向同一位置。

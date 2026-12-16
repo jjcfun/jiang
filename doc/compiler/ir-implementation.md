@@ -694,8 +694,8 @@ IR 框架提供会话内的方言登记与函数体构造。
 [`generics.Checked`](../../src/compiler/rebuild/generics.jiang) 保存已检查的定义及借用、字段和名义布局等检查结果。
 其中 `definition` 字段的类型是 [`sema.specialization.Definition`](../../src/compiler/dialect/jiang/sema/specialization.jiang)。
 通过 `checked.definition.body` 取得特化前的 `ir.Body`。每个实例在副本上进行替换。
-[`core.param.Elaboration`](../../src/compiler/dialect/core/param/elaboration.jiang) 按实例保存绑定和待答复的请求。
-[自定义方言](../../test/compiler/ir/framework/run/param.jiang)与 [Jiang](../../test/compiler/ir/framework/run/specialization.jiang) 共用布局绑定和答复校验。
+[`core.generic.Elaboration`](../../src/compiler/dialect/core/generic/elaboration.jiang) 按实例保存绑定和待答复的请求。
+[自定义方言](../../test/compiler/ir/framework/run/generic.jiang)与 [Jiang](../../test/compiler/ir/framework/run/specialization.jiang) 共用布局绑定和答复校验。
 带键的答复替换本区域内对应的属性，局部答复只推进当前操作。目标平台提供具体布局。
 [Jiang 实例化调度](../../src/compiler/rebuild/elaboration.jiang)复核捕获，按操作顺序处理布局与外部请求，
 在独立求值返回后绑定依赖的存储。解析请求可递归登记定义，调度过程通过索引[重新取得定义](../../test/compiler/ir/framework/run/elaboration.jiang)。
@@ -703,7 +703,7 @@ IR 框架提供会话内的方言登记与函数体构造。
 直接形参及普通借用替换后按实际位置重算隐式来源。依赖布局、句柄折叠和需重投影的显式契约仍回读声明。
 前端仍提供调用、闭包和独立求值的解析。闭包环境仍保存部分 AST 标识，某些特化失败时前端仍会重建函数体。
 [前端查询](../../src/compiler/dialect/jiang/sema/members.jiang)属于 `jiang.sema`。
-[`core.param`](../../src/compiler/dialect/core/param/param.jiang)按声明符号区分类型形参，
+[`core.generic`](../../src/compiler/dialect/core/generic/generic.jiang)按声明符号区分类型形参，
 记录模板对类型和属性的依赖，区分仅用于布局查询的形参与实际参与计算的形参。
 Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.sema`，尚未完成分离。
 发布函数体前，检查成员查询、重载候选、声明任务等操作是否留在查询图内。声明和调用目标用符号引用，
@@ -722,7 +722,7 @@ Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.se
 遇到调用、布局和编译期求值时等待宿主答复。依赖未就绪时保留当前请求，不发布部分改写的函数体。
 各区域共享当前实例的类型和常量绑定，分别收集调用、布局与求值答案。
 [嵌套区域](../../test/rebuild/run/specialization_region_inputs.jiang)只复制克隆所需的绑定，包括前序求值确定的数组布局。
-运行期计划[裁剪](../../test/compiler/ir/framework/run/param.jiang)仅用于查询或求值的类型，保留函数身份和本区域的查询答案。
+运行期计划[裁剪](../../test/compiler/ir/framework/run/generic.jiang)仅用于查询或求值的类型，保留函数身份和本区域的查询答案。
 在模板副本上按结果类型将查询改写为 `core.arith.constant` 或 `core.arith.fconstant`，保留操作位置和 SSA 使用链。
 [浮点实参](../../test/rebuild/run/specialization_float.jiang)与普通常量共用位模式编码，转发时不再舍入。
 [缺少查询结果](../../test/compiler/ir/framework/run/specialization.jiang)时不发布副本。
@@ -764,7 +764,7 @@ Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.se
 实例阶段从同一位置按声明逆序展开全部字段，避免重复析构。
 
 [借用切片](../../test/rebuild/run/specialization_sentinel.jiang)与[拥有型切片](../../test/rebuild/run/specialization_storage.jiang)按常量声明和元素类型绑定哨兵。
-`core.param` 记录引用符号或属性的类型，先登记内部类型。仅用于解析调用的实参参与查询，运行期可裁剪。
+`core.generic` 记录引用符号或属性的类型，先登记内部类型。仅用于解析调用的实参参与查询，运行期可裁剪。
 `jiang.sema` 合并模板与求值区域的存储依赖，验证拥有者和初值数组使用同一哨兵，保留[借用来源](../../test/rebuild/fail/specialization_sentinel.jiang)。
 [局部常量](../../test/rebuild/run/specialization_local_layout.jiang)按声明符号关联求值点，直接转发沿用原符号。
 模板按最后一个依赖就绪的时机对存储类型和构造点分组。后续求值区域继承已绑定的类型，独立解析调用和布局。
@@ -782,10 +782,10 @@ Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.se
 
 0.7 重建入口已支持[独立泛型函数](../../src/compiler/rebuild/generics.jiang)的显式类型与常量实参、
 从值实参和返回上下文推导、内建移动与复制约束。形参符号隶属于声明。
-[参数绑定](../../src/compiler/dialect/core/param/application.jiang)使用 `#core.param.declaration` 记录定义身份和形参。
-类型形参引用声明下的符号，值形参携带类型和符号。`#core.param.arguments` 按声明顺序记录类型和带类型的值。
-`#core.param.instance` 将两者与可选的语言属性组合成实例键。替换外层实参和改绑声明都会清除原来的实现选择。
-[自定义方言](../../test/compiler/ir/framework/run/param.jiang)直接复用槽位检查、实例键和替换。
+[参数绑定](../../src/compiler/dialect/core/generic/application.jiang)使用 `#core.generic.declaration` 记录定义身份和形参。
+类型形参引用声明下的符号，值形参携带类型和符号。`#core.generic.arguments` 按声明顺序记录类型和带类型的值。
+`#core.generic.instance` 将两者与可选的语言属性组合成实例键。替换外层实参和改绑声明都会清除原来的实现选择。
+[自定义方言](../../test/compiler/ir/framework/run/generic.jiang)直接复用槽位检查、实例键和替换。
 [Jiang](../../src/compiler/dialect/jiang/sema/generics.jiang) 检查方法接收者捕获、常量类型和 Trait 实现，
 并在依赖数组具体化时补充布局替换。
 跨模块别名、编译期调用和运行期调用共享实例身份。
@@ -832,8 +832,8 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 具体调用第一次到达某个实例时才把函数体加入队列，[互递归](../../test/rebuild/run/generic_function_recursive.jiang)
 只引用已有签名。当前限制为连续 64 层新实例，用于终止实参类型不断增长的递归。
 
-`--function left --dump-sema` 可查看形参仍为 `!core.param.type` 的声明体。
-依赖形参的[布局查询](../../test/rebuild/run/generic_function_layout.jiang)保留为 `core.param.layout`。
+`--function left --dump-sema` 可查看形参仍为 `!core.generic.type` 的声明体。
+依赖形参的[布局查询](../../test/rebuild/run/generic_function_layout.jiang)保留为 `core.generic.layout`。
 声明体在 Jiang 层验证后缓存。读取实例时用绑定替换每个调用的有序实参，重新查询被调声明。
 即使值参数和结果完全相同，[不同类型的布局查询](../../test/rebuild/run/where_nested_layout.jiang)
 也能绑定到不同实例。模板中的移动语义由声明约束决定，整数实例保留相同的移动操作。
@@ -1015,7 +1015,7 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 相关事实。不同实例可以共享已验证的只读泛型体，各自持有替换环境和局部改写结果。
 
 需要改写类型参数化的 `jiang.sema.func` 时，`Instance.materialize` 核对模板的声明和验证结果，
-在独立的 Body 上把根属性改为 `#core.param.instance`，再次验证后交给转换目标。
+在独立的 Body 上把根属性改为 `#core.generic.instance`，再次验证后交给转换目标。
 实例根不能再次当作模板。查询签名只需绑定有序实参，无需克隆函数体。
 
 框架层的 `Body.clone_with` 接收同时生效的类型和属性替换。直接命中的目标不做二次替换，
