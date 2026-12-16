@@ -700,7 +700,8 @@ IR 框架提供会话内的方言登记与函数体构造。
 [Jiang 实例化调度](../../src/compiler/rebuild/elaboration.jiang)复核捕获，按操作顺序处理布局与外部请求，
 在独立求值返回后绑定依赖的存储。解析请求可递归登记定义，调度过程通过索引[重新取得定义](../../test/compiler/ir/framework/run/elaboration.jiang)。
 签名绑定从原型读取输入、结果和 unsafe 效果，沿用参数名与默认值标记。类型不变时复用契约，
-直接形参及普通借用替换后按实际位置重算隐式来源。依赖布局、句柄折叠和需重投影的显式契约仍回读声明。
+直接形参替换后按实际位置重算隐式来源。`jiang.ownership` 绑定 `T&` 和 `T&!`，保留切片哨兵并禁止提升已有借用权限。
+依赖布局和需重投影的显式契约仍回读声明。
 前端仍提供调用、闭包和独立求值的解析。闭包环境仍保存部分 AST 标识，某些特化失败时前端仍会重建函数体。
 [前端查询](../../src/compiler/dialect/jiang/sema/members.jiang)属于 `jiang.sema`。
 [`core.generic`](../../src/compiler/dialect/core/generic/generic.jiang)按声明符号区分类型形参，
