@@ -1582,6 +1582,30 @@ grep -Eq 'declared.*record_layout<0, @Wrapper>.*layout<.*array<.* 2>' "$decls"
 grep -Eq 'declared.*record_layout<1, @Header>.*layout<.*array<.* 2>' "$decls"
 grep -Eq 'declared.*signature.*#core.func.signature<@compute,' "$decls"
 if grep -Fq 'jiang.sema.declaration(' "$decls"; then exit 1; fi
+# 泛型记录布局和方法签名独立完成。同一声明索引由不同的接收者实例共享。
+cat >"$work/members.jiang" <<'EOF'
+struct Left<T: Copyable> {
+    T value;
+    Right<T> right(self) { Right<T>(value = self.value) }
+}
+struct Right<T: Copyable> {
+    T value;
+    Left<T> left(self) { Left<T>(value = self.value) }
+}
+Int main() {
+    Left<Int> a = Left<Int>(value = 42);
+    a.right().left().value
+}
+EOF
+"$JIANGC" --dump-resolution -o "$work/members.ir" "$work/members.jiang"
+for owner in Left Right; do
+  index=0
+  if [[ "$owner" == Right ]]; then index=1; fi
+  method="declared.*member_signature<$index, @$owner"
+  test "$(grep -c "$method>" "$work/members.ir")" -eq 1
+  grep -Eq "$method::@instance.*#core.func.signature" "$work/members.ir"
+done
+if grep -Fq 'jiang.sema.declaration(' "$work/members.ir"; then exit 1; fi
 aliases=test/rebuild/run/module_conditional.jiang
 "$JIANGC" --dump-resolution -o "$work/aliases.ir" "$aliases"
 grep -Eq 'alias_bound.*#jiang.sema.next, #jiang.sema.selected, #jiang.sema.value>.*::@value>' "$work/aliases.ir"
