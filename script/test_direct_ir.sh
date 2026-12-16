@@ -27,6 +27,7 @@ TEST_ROOT=test/rebuild TEST_FILTER='/(direct_ir_[^/]*|return_int)\.jiang$' bash 
 cases='runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|control_flow/fail/local_maybe_uninitialized|type/fail/main_return_type_mismatch"
 cases="$cases|control_flow/fail/use_before_initialization|ownership/fail/immutable_definite_assignment_reassign"
+cases="$cases|import/fail/alias_star_missing|import/fail/alias_star_local"
 cases="$cases|import/check/private_dep|import/fail/private_visibility|import/fail/import_not_found"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
@@ -91,6 +92,12 @@ grep -Fq '@unused' "$work/all.core"
 "$JIANGC" --emit-llvm -o "$work/live.ll" "$diamond"
 test "$(grep -c '^define internal ' "$work/live.ll")" = 4
 if grep -Fq '987654' "$work/live.ll"; then exit 1; fi
+wildcard=test/rebuild/run/direct_ir_wildcard.jiang
+"$JIANGC" --dump-resolution -o "$work/wildcard" "$wildcard"
+test "$(grep -c 'jiang.sema.declared(' "$work/wildcard")" = 3
+if grep -Fq 'jiang.sema.alias_path(' "$work/wildcard"; then exit 1; fi
+"$JIANGC" --emit-llvm -o "$work/wildcard.ll" "$wildcard"
+test "$(grep -c '^define internal ' "$work/wildcard.ll")" = 3
 modules=test/rebuild/run/direct_ir_modules.jiang
 "$JIANGC" --function main --dump-resolution -o "$work/modules" "$modules"
 grep -Fq '@numbers::@value' "$work/modules"

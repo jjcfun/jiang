@@ -18,12 +18,15 @@
 检查单个函数时，按需绑定类型别名与被调函数的签名。`--dump-resolution` 显示解析结果。
 完整检查覆盖全部已加载文件的声明和函数体。
 
-[文件加载](../../src/compiler/rebuild/inputs.jiang)按具名导入边遍历源码，规范路径对应唯一文件身份。
+[文件加载](../../src/compiler/rebuild/inputs.jiang)按导入边遍历源码，规范路径对应唯一文件身份。
 `alias dep = import "lib.jiang";` 和 `import dep = "lib.jiang";` 产生相同的语法操作。
+`import "lib.jiang";` 默认绑定模块名 `lib`，`public` 可再导出模块、通配名字和显式别名。
+[导入解析](../../src/compiler/dialect/jiang/sema/imports.jiang)按名称和导出集唤醒依赖。
+每条通配边只消费新增导出，重复路径共享原声明。函数和模块名字稳定后，类型别名仍按需绑定。
 每个文件有独立的函数和类型名字空间，跨文件访问逐段检查公开性。别名目标与函数签名在声明文件中解析。
 `--dump-syntax` 只解析入口文件。`--function` 选择入口文件中的函数，跨文件调用只请求签名。
 文档块和单行文档与原 Provider 共用[文档扫描器](../../src/lang/doc/scan.jiang)，当前只验证边界，尚未附着到声明。
-通配导入、包依赖和条件导入尚未接入。
+包依赖和条件导入尚未接入。
 
 [函数转换](../../src/compiler/dialect/jiang/sema/functions.jiang)支持 `Int` 和 `Bool` 形参与返回值、
 局部绑定、赋值、整数常量、加减乘、括号、位置实参、显式返回和尾表达式。`main` 不接收参数，返回 `Int`。
@@ -38,6 +41,8 @@
 与 0.6.1 对照时，[循环内赋值](../../test/rebuild/fail/direct_ir_loop_uninit.jiang)在旧版通过检查。
 新入口保留循环执行零次的路径，读取时报告 `local_maybe_uninitialized`。
 循环外的 `continue` 在语义阶段报告 `loop_control_outside_loop`，旧版在生成 JIL 时报错。
+跨模块访问[未再导出的通配函数](../../test/rebuild/fail/direct_ir_wildcard_hidden.jiang)时，
+新入口保留私有绑定并报告 `private_access`，0.6.1 报告 `unresolved_value`。两者都拒绝访问。
 分支外引用局部名字仍报告 `unknown_name`，旧版为 `unresolved_value`。
 
 运行期目标先检查全部函数，再从 `main` 沿公共 IR 的引用请求转换，按声明顺序发射可达定义。
