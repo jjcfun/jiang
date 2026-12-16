@@ -506,7 +506,9 @@ done
   [模板选中的协议](../../test/rebuild/run/contiguous_dispatch.jiang)在实例化时优先于同名普通扩展。
   [定长数组](../../test/rebuild/run/specialization_contiguous_array.jiang)的协议调用通过借用检查后展开为逻辑长度和首地址。
   [显式调用与循环](../../test/rebuild/run/specialization_contiguous_dispatch.jiang)按接收者合并依赖。
-  只有循环需要检查优先级更高的 `Sequence` 实现。切换遍历方式时仍需重查。
+  只有循环需要检查优先级更高的 `Sequence` 实现。元素类型相同且游标可移动、不携带借用、无需析构时，
+  实例绑定用 `make_iterator` 和 `next` 替换索引遍历，复用[循环体及其出口](../../test/rebuild/run/specialization_contiguous_control.jiang)。
+  其他协议切换仍需重查。
   [内建遍历](../../test/rebuild/run/specialization_contiguous_indexed.jiang)沿用模板的循环控制流。
   在初始化和借用检查前，循环生成的裸指针索引改为数组位置或切片索引。显式指针访问和用户协议调用保持原语义。
   [入口借用](../../test/rebuild/run/specialization_signature_view.jiang)、[借用切片](../../test/rebuild/run/specialization_contiguous_slice.jiang)和回调共用签名检查。

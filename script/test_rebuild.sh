@@ -2122,15 +2122,16 @@ grep -q '^core.func.func(.*@width::@instance.*!core.arith.ui<8>' "$work/projecti
 grep -q '^core.func.func(.*@width::@instance.*!core.arith.ui<64>' "$work/projections.core"
 if grep -Eq 'projection[.]|jiang.sema.param|core[.]generic[.]' "$work/projections.core"; then exit 1; fi
 
-# 定长数组只推导一次。普通调用和循环各推导一次，仅切换到序列的实例重查循环。
-for name in array dispatch slice element owner callback indexed; do
+# 切换到序列时复用循环体。普通调用和循环各推导一次，多个循环也只检查一次定义。
+for name in array dispatch control slice element owner callback indexed; do
     src="test/rebuild/run/specialization_contiguous_$name.jiang"
     "$JIANGC" --dump-resolution -o "$work/contiguous-$name.ir" "$src"
     "$JIANGC" --dump-core -o "$work/contiguous-$name.core" "$src"
     if grep -Eq '[.]bound[.]|core[.]generic[.]|unsized_array' "$work/contiguous-$name.core"; then exit 1; fi
 done
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/contiguous-array.ir")" -eq 1
-test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/contiguous-dispatch.ir")" -eq 3
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/contiguous-dispatch.ir")" -eq 2
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/contiguous-control.ir")" -eq 1
 
 # 只读和独占入口各检查一次，Element 和拥有者清理都由实参绑定。
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/contiguous-slice.ir")" -eq 2

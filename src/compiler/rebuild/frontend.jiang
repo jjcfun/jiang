@@ -5504,9 +5504,9 @@ public struct Frontend: Movable, elaboration.Resolver {
         return self.method_table(p, id, decl, t, table, provider);
     }
 
-    /// 先核对模板的遍历选择。定长数组的显式方法可原地展开，切换至序列则要重建循环。
-    Bool retains_contiguous(
-        Self&! self, convert.Pipeline&! p, Int index, ir.Substitution&! mapping
+    /// 只为隐式循环选择优先协议。显式的连续存储方法仍按原需求分派。
+    Bool bind_iterations(
+        Self&! self, convert.Pipeline&! p, Int index, ir.Substitution&! mapping, specialization.Plan&! plan
     ) {
         for Int i in 0..self.checked.ref_at(index).definition.contiguous.count() {
             _ use = self.checked.ref_at(index).definition.contiguous.get(i);
@@ -5518,10 +5518,22 @@ public struct Frontend: Movable, elaboration.Resolver {
                     && !self.checked.mut_ref_at(index).view_only(p.ctx$.ref(), use.receiver) { return false; }
                 continue;
             }
-            if (!use.iteration) { continue; }
+            guard use.element is .some(element) else { continue; }
             guard self.graph.core_traits is .some(owner)
                 && self.symbols.local(p.ctx$.ref(), owner, null, "Sequence") is .some(seq) else { return false; }
-            if (self.dispatch_provider(p, actual, seq, null) != null) { return false; }
+            if (self.dispatch_provider(p, actual, seq, null) == null) { continue; }
+            _ body = self.checked.ref_at(index).definition.body$.ref();
+            _ loc = body.location(body.root());
+            guard self.resolve_protocol(p, loc, actual, "Sequence", "make_iterator") is .some(make) else { return false; }
+            _ cursor = p.ctx.output(p.ctx.signature(make.call), 0);
+            // 借用外部存储或需要析构的游标还需要独立的作用域和出口。
+            guard self.movable(p, cursor) && !self.needs_drop(p, cursor)
+                && ownership.loans.width(p.ctx$.ref(), cursor) == 0
+                && self.resolve_protocol(p, loc, cursor, "Iterator", "next") is .some(step)
+                && p.optional_element(p.ctx.output(p.ctx.signature(step.call), 0)) == mapping.apply(p.ctx$.mut_ref(), element)
+                && self.prepare_call(p, make, loc) && self.prepare_call(p, step, loc) else { return false; }
+            plan.sequences.add(specialization.SequenceBinding(receiver = use.receiver, make = make.call,
+                make_signature = make.signature, step = step.call, step_signature = step.signature));
         }
         return true;
     }
@@ -5868,7 +5880,7 @@ public struct Frontend: Movable, elaboration.Resolver {
         ir.Body body! = specialized;
         ownership.loans.Scope[0] empty = [];
         if (!self.validate(p, body$.mut_ref(), .core_ir, empty[..], checked = index, requested = t,
-            operands = plan.operands$.ref())) { return null; }
+            operands = plan.operands$.ref(), sequences = plan.sequences.slice())) { return null; }
         return self.fold_comptime(p, body$.ref(), id, t, false);
     }
 
@@ -6076,7 +6088,7 @@ public struct Frontend: Movable, elaboration.Resolver {
             self.checked.ref_at(checked).definition$.ref(), items, if parameter == null { f.signature } else { null });
         plan.borrows = borrows$.move();
         ir.Substitution mapping! = ir.Substitution(plan.elaboration.arguments.inherited());
-        if (!self.retains_contiguous(p, checked, mapping$.mut_ref())) { return null; }
+        if (!self.bind_iterations(p, checked, mapping$.mut_ref(), plan$.mut_ref())) { return null; }
         _ initial = self.checked.ref_at(checked).definition.storage$.ref();
         _ issue = initial.mismatch(p.ctx$.mut_ref(), mapping$.mut_ref());
         if (!elaboration.check_literals(self, issue)) { return failed; }
@@ -6092,7 +6104,7 @@ public struct Frontend: Movable, elaboration.Resolver {
         if (status == .rebuild) { return null; }
         // 已检查的控制流和初始化状态在同构替换下保持不变。无需复核借用时，验证被调实例即可完成查询。
         if ((output == .check || output == .assembly) && !rebound && f.contract == .absent && action == .preserve
-            && !plan.operands.requires_validation() && self.preserves_checks(p, checked, mapping$.mut_ref())) {
+            && plan.sequences.empty() && !plan.operands.requires_validation() && self.preserves_checks(p, checked, mapping$.mut_ref())) {
             if (output == .check) { BodyResult result = .checked; return result; }
             if (output == .assembly) { return BodyResult.planned(checked, plan); }
         }
@@ -6105,12 +6117,12 @@ public struct Frontend: Movable, elaboration.Resolver {
         ownership.loans.Scope[0] empty = [];
         if (parameter != null) {
             if (!self.validate(p, body$.mut_ref(), .check, empty[..], checked = checked,
-                operands = plan.operands$.ref())) { return failed; }
+                operands = plan.operands$.ref(), sequences = plan.sequences.slice())) { return failed; }
             BodyResult validated = .checked;
             return validated;
         }
         if (!self.validate(p, body$.mut_ref(), output, empty[..], f, checked,
-            operands = plan.operands$.ref())) { return failed; }
+            operands = plan.operands$.ref(), sequences = plan.sequences.slice())) { return failed; }
         return BodyResult.ready(body);
     }
 
@@ -7256,10 +7268,7 @@ public struct Frontend: Movable, elaboration.Resolver {
         self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, ir.Value value, ir.Location loc
     ) {
         if (p.element(body.type_of(value)) != null) { return value; }
-        _ alloc = p.allocate(body.type_of(value), false);
-        ir.Value[1] input = [value];
-        _ op = body.append(p.ctx$.ref(), block, alloc, input[..], loc);
-        return body.result(op);
+        return p.local_value(body, block, value, loc);
     }
 
     ir.Value? bound(
@@ -12909,6 +12918,12 @@ public struct Frontend: Movable, elaboration.Resolver {
     Declaration? protocol_method(
         Self&! self, convert.Pipeline&! p, ast.AstId id, ir.Type t, UInt8[]& protocol, UInt8[]& name
     ) {
+        return self.resolve_protocol(p, self.location(id), t, protocol, name);
+    }
+
+    Declaration? resolve_protocol(
+        Self&! self, convert.Pipeline&! p, ir.Location loc, ir.Type t, UInt8[]& protocol, UInt8[]& name
+    ) {
         guard self.graph.core_traits is .some(owner)
             && self.symbols.local(p.ctx$.ref(), owner, null, protocol) is .some(symbol)
             && self.symbols.target(symbol) is .trait_decl(index) else { return null; }
@@ -12916,7 +12931,7 @@ public struct Frontend: Movable, elaboration.Resolver {
         constraints.Bounds required! = constraints.Bounds();
         required.declare(p.ctx$.mut_ref(), symbol, true);
         list.ArrayList<ir.Parameter> providers! = list.ArrayList<ir.Parameter>();
-        if (!self.satisfies(p, t, required, providers$.mut_ref(), self.location(id))) { return null; }
+        if (!self.satisfies(p, t, required, providers$.mut_ref(), loc)) { return null; }
         if parametric.parameter_symbol(p.ctx$.ref(), t) is .some(param) {
             guard self.requirement_method(p, t, param, name, symbol) is .function(fn) else { return null; }
             return self.functions.get(fn);
@@ -12925,7 +12940,7 @@ public struct Frontend: Movable, elaboration.Resolver {
             _ source = self.functions.get(self.requirements.get(i).index);
             if (!string.equal(self.graph.spelling(owner, source.name), name)) { continue; }
             guard self.provider(p, t, providers.slice()) is .some(provider) else { return null; }
-            _ target = self.implementation_target(p, id, decl, t, provider);
+            _ target = self.implementation_target(p, source.name, decl, t, provider);
             _ key = func.symbol(p.ctx$.ref(), source.signature)$.some();
             guard self.bind_requirement(p, source, t, key, target.projections) is .some(method)
                 && self.implementation_for(p, method, target) is .some(fn) else { return null; }
@@ -12974,7 +12989,6 @@ public struct Frontend: Movable, elaboration.Resolver {
         guard self.loop_storage(p, body, block$.get(), locals, base, loc) is .some(source)
             && self.protocol_call(p, body, block, locals, expr, source, pointer) is .some(address)
             && self.protocol_call(p, body, block, locals, expr, source, length) is .some(last) else { return null; }
-        if (parametric.parameter_symbol(p.ctx$.ref(), t) != null) { locals.contiguous.loop(t, address); }
         _ item = p.pointer(body.type_of(address))$.some().element;
         if self.unit().get(pattern).data is .pattern(binding) && binding.borrow_binding {
             self.reject(pattern, "borrow_binding_ref_source", "raw storage cannot provide an element loan");
@@ -12985,7 +12999,9 @@ public struct Frontend: Movable, elaboration.Resolver {
             return null;
         }
         iteration$.set(locals.bindings.len());
-        return self.indexed_loop(p, body, block, locals, pattern, address, last, false, loc);
+        ir.Type? receiver = if parametric.parameter_symbol(p.ctx$.ref(), t) != null { t } else { null };
+        if (receiver != null) { locals.contiguous.record(t, item); }
+        return self.indexed_loop(p, body, block, locals, pattern, address, last, false, loc, receiver);
     }
 
     flow.LoopTargets? sequence_loop(
@@ -13089,11 +13105,15 @@ public struct Frontend: Movable, elaboration.Resolver {
 
     flow.LoopTargets? indexed_loop(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
-        ast.AstId pattern, ir.Value address, ir.Value last, Bool writable, ir.Location loc
+        ast.AstId pattern, ir.Value address, ir.Value last, Bool writable, ir.Location loc, ir.Type? receiver = null
     ) {
         _ first = p.constant(body, block$.get(), p.word, 0, loc);
         _ targets = flow.LoopTargets.range(p, body, block, first, last, loc);
         _ slot = p.index_address(body, block$.get(), address, body.argument(targets.resume, 0), loc);
+        if receiver is .some(t) {
+            locals.contiguous.loops.add(specialization.IndexedLoop(receiver = t, address = address,
+                length = last, start = first, increment = targets.next$.some(), slot = slot));
+        }
         if (!self.bind_item(p, body, block, locals, pattern, slot, writable)) { return null; }
         return targets;
     }
@@ -13545,13 +13565,20 @@ public struct Frontend: Movable, elaboration.Resolver {
         Self&! self, convert.Pipeline&! p, ir.Body&! body, Output output,
         ownership.loans.Scope[]& scopes, Declaration? function_decl = null, Int? checked = null,
         ir.Type? requested = null, ownership.initialization.Paths&!? moves = null, Bool loans_proven = false,
-        sema.calls.OperandPlan&? operands = null
+        sema.calls.OperandPlan&? operands = null, specialization.SequenceBinding[]&? sequences = null
     ) {
         _ loc = body.location(body.root());
         list.ArrayList<ir.Operation> removed! = list.ArrayList<ir.Operation>();
+        list.ArrayList<ir.Value> discarded! = list.ArrayList<ir.Value>();
         if operands is .some(plan) && !plan.expand_defaults(p.ctx$.ref(), body, self.default_regions$.ref(),
             removed$.mut_ref()) {
             return self.reject_at(loc, "invalid_function", "cannot specialize default arguments");
+        }
+        if sequences is .some(choices) && checked is .some(index) && choices.length != 0 {
+            _ loops = self.checked.ref_at(index).definition.contiguous.loops.slice();
+            if (!p.bind_sequences(body, loops, choices, removed$.mut_ref(), discarded$.mut_ref())) {
+                return self.reject_at(loc, "invalid_function", "cannot specialize iteration");
+            }
         }
         _ function = body.name(body.root()) == p.source.func;
         if (ir.verify(p.ctx$.ref(), body) != null || (function && !p.source.matches(p.ctx$.ref(), body))) {
@@ -13636,7 +13663,7 @@ public struct Frontend: Movable, elaboration.Resolver {
             }
             return self.reject_at(at, "unsupported_syntax", "borrow storage is not supported here");
         }
-        if checked is .some(index) && !self.expand_operations(p, body, index, removed$.mut_ref()) { return false; }
+        if checked is .some(index) && !self.expand_operations(p, body, index, removed$.mut_ref(), discarded.slice()) { return false; }
         return self.lower_checked(p, body, output, requested);
     }
 
@@ -13697,7 +13724,7 @@ public struct Frontend: Movable, elaboration.Resolver {
     /// 借用检查用完原编号后，逆序展开可能引入控制流的操作，最后统一更新 SSA 编号。
     Bool expand_operations(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, Int checked,
-        list.ArrayList<ir.Operation>&! removed
+        list.ArrayList<ir.Operation>&! removed, ir.Value[]& discarded
     ) {
         Int i! = self.checked.ref_at(checked).definition.expansion_count();
         while i > 0 {
@@ -13736,7 +13763,7 @@ public struct Frontend: Movable, elaboration.Resolver {
             removed.add(op);
         }
         if (removed.empty()) { return true; }
-        if (!body.erase(p.ctx$.mut_ref(), removed.slice()) || ir.verify(p.ctx$.ref(), body) != null) {
+        if (!body.erase(p.ctx$.mut_ref(), removed.slice(), discarded) || ir.verify(p.ctx$.ref(), body) != null) {
             return self.reject_at(body.location(body.root()), "invalid_function", "invalid specialized operations");
         }
         return true;
