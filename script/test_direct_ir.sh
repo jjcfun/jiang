@@ -40,6 +40,8 @@ cases="$cases|conformance_(missing|negative_cycle|nontrait|overlap|private_inher
 cases="$cases|trait_record|generic_method_(mut|recursive|static|bad_source|receiver|receiver_type|duplicate|immutable|plain)"
 cases="$cases|overload_(constraints|module|nominal|demand|generic_tie|lifetime|permission)"
 cases="$cases|overload_(positional|private|result|unknown)|trait_overload|constructor_recursive_default"
+cases="$cases|fail/constructor_(branch|compound|default|early|hidden|loop|maybe|method|nested|private|read|receiver|return|twice)"
+cases="$cases|fail/constructor_(unused_default|value)|fail/initlife_[^/]*|init_infer_context"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|generic/run/trait_default_method|type/run/concrete_generic_extension_self"
@@ -150,6 +152,9 @@ cases="$cases|ownership/check/(explicit_)?self_move_receiver|ownership/fail/(exp
 cases="$cases|lifetime/check/implicit_(move_receiver_unique_root|reference_receiver_priority)"
 cases="$cases|lifetime/fail/(implicit_move_receiver_multiple_roots|self_and_param_sources_need_life)"
 cases="$cases|lifetime/check/generic_slice_reference_shape|syntax/check/ref_contextual_keyword"
+cases="$cases|nominal/check/(custom_init_constructor|explicit_self_init)|function/check/default_parameter_constructor_named_arg"
+cases="$cases|nominal/fail/(named_init_not_unnamed_constructor|custom_init_constructor_arity_mismatch)"
+cases="$cases|nominal/fail/(named_init_function_name_conflict|named_init_not_function_value)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 "$JIANGC" --emit-llvm -o "$work/nominal.ll" test/rebuild/run/direct_ir_nominal_nested.jiang
@@ -201,6 +206,20 @@ test "$(grep -c '^define internal ' "$work/default.ll")" -eq 2
 grep -F 'jiang.sema.call()' "$work/field.sema" | grep -Fq '@dep::@<types>::@Options::@<default.'
 "$JIANGC" --emit-llvm -o "$work/field.ll" test/rebuild/run/direct_ir_field_default.jiang
 if grep -Fq 'never_called' "$work/field.ll"; then exit 1; fi
+
+# 固定地址对象的目标直接传给构造器，禁止从额外的临时记录按值拷贝。
+pinned=test/rebuild/run/direct_ir_init_pin.jiang
+"$JIANGC" --dump-sema -o "$work/pinned.sema" "$pinned"
+test "$(grep -Fc 'jiang.sema.init(' "$work/pinned.sema")" -eq 2
+"$JIANGC" --emit-llvm -o "$work/pinned.ll" "$pinned"
+test "$(grep -Fc 'alloca { i64 }' "$work/pinned.ll")" -eq 2
+test "$(grep -c 'call void .*[(]ptr ' "$work/pinned.ll")" -eq 2
+if grep -Fq 'store { i64 }' "$work/pinned.ll"; then exit 1; fi
+
+# 单函数检查也必须沿依赖找到构造器正文，按字段传播来源。
+"$JIANGC" --function make --check test/rebuild/run/direct_ir_init_forward.jiang
+if "$JIANGC" --function bad --check test/rebuild/fail/initlife_caller.jiang >"$work/init.log" 2>&1; then exit 1; fi
+grep -Fxq 'borrowed_value_escape' "$work/init.log"
 
 # 默认方法仅检查一次。发射时绑定实际实现，未使用的默认体不引入外部依赖。
 fallback=test/rebuild/run/direct_ir_tdefault_override.jiang

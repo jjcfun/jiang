@@ -7,8 +7,13 @@ alias diagnostic = import "../diagnostic.jiang";
 alias source = import "../source.jiang";
 alias sema = import "../dialect/jiang/sema";
 alias ownership = import "../dialect/jiang/ownership";
+alias placement = import "./placement.jiang";
 alias convert = import "./convert.jiang";
 import std;
+alias func = import "../dialect/core/func";
+alias syntax = import "../dialect/jiang/syntax";
+alias map = import "../support/map.jiang";
+alias list = import "../support/list.jiang";
 
 public Bool report(
     diagnostic.DiagnosticStore&! diagnostics, ir.Location loc, UInt8[]& code, UInt8[]& message
@@ -19,12 +24,25 @@ public Bool report(
 }
 
 /// 标量与聚合值共用初始化及借用检查，字段投影沿原存储路径追踪。
-public Bool check_ownership(
-    convert.Pipeline& p, ir.Body& body, sema.shapes.Table& layouts, Bool explicit_lifetime,
-    ownership.loans.Scope[]& scopes, diagnostic.DiagnosticStore&! diagnostics, Bool generic = false
+Bool check_ownership(
+    convert.Pipeline& p, Function& item, sema.signatures.Requests& requests,
+    diagnostic.DiagnosticStore&! diagnostics, ownership.initializers.Sources&! sources, ir.Worklist&! work
 ) {
+    _ body = item.body$.ref();
     if (body.block_count() == 0) { return true; }
-    if p.check_initialization(body, null) is .some(issue) {
+    _ layouts = requests.layouts();
+    _ initial! = p.check_initialization(body, null);
+    ir.Value? destination! = null;
+    _ entry = body.block(0);
+    if (initial == null && item.constructor) {
+        destination = body.argument(entry, 0);
+        _ t = p.element(body.type_of(body.argument(entry, 0)))$.some();
+        _ record = requests.record(p.ctx$.ref(), t);
+        _ fields! = list.ArrayList<Bool>(record.count);
+        for Int i in 0..record.count { fields.add(record.field(p.ctx$.ref(), i).writable); }
+        initial = p.check_fields(body, fields.slice());
+    }
+    if initial is .some(issue) {
         UInt8[]& code = switch issue.problem {
             .moved => "use_after_move",
             .uninitialized => "use_before_initialization",
@@ -39,20 +57,143 @@ public Bool check_ownership(
     if contracts.read_body(p.ctx$.ref(), body, p.source.call, layouts) is .some(loc) {
         return report(diagnostics, loc, "invalid_lifetime_contract", "invalid contract");
     }
+    if sources.load(p.ctx$.ref(), body, p.construct, layouts, contracts$.mut_ref()) is .some(site) {
+        return report(diagnostics, site, "invalid_lifetime_contract", "invalid constructor sources");
+    }
     ownership.loans.Replacement[0] replacements = [];
-    if p.check_loans(body, contracts$.mut_ref(), scopes, replacements[..], null, false, generic) is .some(issue) {
-        _ code = issue.code(explicit_lifetime);
+    if p.check_loans(body, contracts$.mut_ref(), item.scopes.slice(), replacements[..], destination,
+        false, item.generic) is .some(issue) {
+        _ code = issue.code(item.explicit_lifetime);
         return report(diagnostics, issue.location, code, code);
     }
+    if (destination != null) {
+        _ symbol = sources.publish(p.ctx$.ref(), body, contracts$.ref());
+        work.wake(UInt64(symbol.index));
+    }
     return true;
+}
+
+public struct Function: Movable {
+    public ir.Body body!;
+    public Bool generic;
+    Bool constructor;
+    Bool explicit_lifetime;
+    list.ArrayList<ownership.loans.Scope> scopes;
+}
+
+/// 仅在构造结果携带借用时等待目标位置的来源。完成顺序不改变转储与发射顺序。
+public struct Functions: Movable {
+    // 检查模式立即释放已完成的函数。仅等待来源的函数进入队列，任务编号与发射顺序分离。
+    public Bool retain;
+    Int count! = 0;
+    list.ArrayList<Int> pending! = list.ArrayList<Int>();
+    ownership.initializers.Sources sources! = ownership.initializers.Sources();
+    map.WyHashMap<Int, Function> items! = map.WyHashMap<Int, Function>();
+    map.WyHashMap<Int, Bool> constructors! = map.WyHashMap<Int, Bool>();
+    ir.Worklist work! = ir.Worklist();
+
+    public Int len(self) { return self.count; }
+
+    public Function take(Self&! self, Int index) { return self.items.take(index)$.some(); }
+
+    public Bool add(
+        Self&! self, convert.Pipeline&! p, sema.functions.FunctionPass pass, sema.signatures.Requests&! requests,
+        sema.signatures.Declaration decl, ir.Body& item, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        _ loc = item.location(item.root());
+        _ body! = decl.body(p.ctx$.mut_ref(), p.source.func, loc);
+        _ scopes! = list.ArrayList<ownership.loans.Scope>();
+        if p.lower_function(pass, requests, decl, item, body$.mut_ref(), scopes$.mut_ref()) is .some(issue) {
+            return report(diagnostics, issue.location, issue.code, issue.code);
+        }
+        if (ir.verify(p.ctx$.ref(), body$.ref()) != null || !p.source.matches(p.ctx$.ref(), body$.ref())) {
+            return report(diagnostics, loc, "invalid_sema", "invalid semantic function");
+        }
+        if (decl.method.initializes()) {
+            _ symbol = func.symbol(p.ctx$.ref(), decl.signature)$.some();
+            self.constructors.set(symbol.index, true);
+        }
+        _ index = self.count;
+        self.count += 1;
+        _ function = Function(body = body, generic = decl.generic != null, constructor = decl.method.initializes(),
+            explicit_lifetime = decl.method.lifetime_attr != null, scopes = scopes);
+        if (self.sources.dependency(p.ctx$.ref(), function.body$.ref(), p.construct) != null) {
+            self.pending.add(index);
+            self.work.add();
+        } else {
+            if (!check_ownership(p, function$.ref(), requests, diagnostics, self.sources$.mut_ref(),
+                self.work$.mut_ref())) { return false; }
+            if (!self.retain) { return true; }
+        }
+        self.items.set(index, function);
+        return true;
+    }
+
+    // 单函数检查只按需加载缺失的构造器定义。
+    Bool require(
+        Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, sema.signatures.Requests&! requests,
+        list.ArrayList<ir.Body>& input, ir.Symbol symbol, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        _ loc = requests.location(symbol);
+        for Int i in 0..input.len() {
+            _ item = input.ref_at(i);
+            _ site = item.location(item.root());
+            if (site.source != loc.source || site.start != loc.start || item.name(item.root()) != ops.function) {
+                continue;
+            }
+            _ result = try requests.item(p.ctx$.mut_ref(), p.resolution$.mut_ref(), ops, item) catch issue {
+                return report(diagnostics, issue.location, issue.code, issue.code);
+            };
+            guard result is .some(decl) else { break; }
+            _ pass = p.function_pass(ops);
+            return self.add(p, pass, requests, decl, item, diagnostics);
+        }
+        return report(diagnostics, loc, "missing_definition", "missing constructor");
+    }
+
+    public Bool check(
+        Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, sema.signatures.Requests&! requests,
+        list.ArrayList<ir.Body>& input, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        ir.Location? waiting! = null;
+        while self.work.next() is .some(task) {
+            _ index = self.pending.get(task);
+            _ item = self.items.get(index)$.some();
+            if self.sources.dependency(p.ctx$.ref(), item.body$.ref(), p.construct) is .some(dep) {
+                waiting = dep.site;
+                self.work.depend(task, UInt64(dep.symbol.index));
+                if (!self.constructors.has(dep.symbol.index)
+                    && !self.require(p, ops, requests, input, dep.symbol, diagnostics)) { return false; }
+                continue;
+            }
+            if (!check_ownership(p, item, requests, diagnostics, self.sources$.mut_ref(),
+                self.work$.mut_ref())) { return false; }
+            if (!self.retain) { self.items.take(index); }
+        }
+        if (!self.work.idle()) {
+            return report(diagnostics, waiting$.some(), "recursive_init_lifetime", "recursive constructor source");
+        }
+        return true;
+    }
 }
 
 public enum Stage { syntax_ir, check, resolution, signatures, sema_ir, core_ir, llvm_ir, runtime }
 
 /// 转储和运行期发射共用同一套目标转换与验证。
 public Bool lower_core(
-    convert.Pipeline& p, ir.Body&! body, diagnostic.DiagnosticStore&! diagnostics
+    convert.Pipeline&! p, ir.Body&! body, diagnostic.DiagnosticStore&! diagnostics
 ) {
+    // 所有权检查完成后，按唯一使用链将构造目标直接绑定到最终存储。
+    _ plan! = placement.Placement();
+    Int i! = body.operation_count();
+    while i > 1 {
+        i -= 1;
+        _ op = body.operation(i);
+        if (p.ctx.prototype(body.name(op)) == p.construct) { plan.collect(p, body, op); }
+    }
+    if (!plan.finish(p, body)) {
+        return report(diagnostics, body.location(body.root()), "invalid_placement", "cannot place constructor");
+    }
     _ passes! = ir.PassManager();
     passes.convert(p.source.func, p.functions.func, p.to_core$.ref());
     if passes.run(p.ctx$.ref(), body) is .some(issue) {

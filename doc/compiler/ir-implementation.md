@@ -212,6 +212,22 @@ JIL 验证阶段残留未绑定的 `T`，新入口返回 42。其余 6 项的检
 `field_initializer_type_mismatch`、`recursive_field_initializer`，旧版分别报告
 `field_default_type_mismatch`、`cyclic_expression_type`。
 
+### 显式构造与借用来源
+
+[具名与无名构造](../../test/rebuild/run/direct_ir_init_basic.jiang)共享方法签名与参数绑定。
+声明了构造器的记录不再自动提供按字段构造。重载按声明顺序匹配位置和标签，再检查可见性与类型。
+字段默认值先于构造器正文执行。初始化分析检查每条正常返回路径上的必填字段、读取和重复写入。
+
+`jiang.sema.init` 的首个操作数是目标位置。所有权检查完成后，局部初始化将该位置直接绑定到
+[最终存储](../../test/rebuild/run/direct_ir_init_pin.jiang)，LLVM 通过指针传入目标，避免整值搬移。
+
+[来源表](../../src/compiler/dialect/jiang/ownership/initializers.jiang)按声明符号记录各字段在正常出口
+可能借用的参数位置。只有构造结果携带借用且来源尚未就绪时，调用方才进入等待队列。
+[单函数检查](../../test/rebuild/run/direct_ir_init_forward.jiang)按需加载嵌套构造器，普通函数调用沿用签名契约。
+[泛型字段](../../test/rebuild/run/direct_ir_init_tuple.jiang)在调用点展开到具体借用位置，
+[第二个元素逃逸](../../test/rebuild/fail/direct_ir_init_tuple_escape.jiang)时报告 `borrowed_value_escape`。
+源码不可见的构造器仍需可导出的来源摘要。
+
 ### 接收者与旧版的差异
 
 0.6.1 拒绝显式调用 `Box<Bool>.pick<Int>(b$.ref(), true, 22)`，点调用通过。
@@ -262,7 +278,7 @@ JIL 验证阶段残留未绑定的 `T`，新入口返回 42。其余 6 项的检
 `&&` 和 `||` 在语法层将右操作数保存在独立区域。两个操作数都经过类型检查，
 运行时按左值决定是否执行右侧，汇合块参数接收实际结果。
 循环回边重新计算条件，`break` 和 `continue` 使用最近一层循环的目标。
-初始化和借用检查先于向 `core.mem` 的转换。当前支持按值结构体和元组的字段读写。自定义 `init` 及其默认参数尚待接入。
+初始化和借用检查先于向 `core.mem` 的转换。当前支持按值结构体和元组的字段读写。显式构造器支持默认参数与逐字段初始化。
 
 直接引用支持 `T&`、`T&!`、`$.ref()`、`$.mut_ref()`、`$.get()` 和 `$.set()`。取址时为局部值保留存储。
 [生命周期布局](../../src/compiler/dialect/jiang/sema/shapes.jiang)在类型完成时组合子项。结构体可用 `@region`
