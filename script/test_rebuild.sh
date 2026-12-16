@@ -798,6 +798,36 @@ if "$JIANGC" --check "$work/defaults/bad.jiang" 2>"$work/defaults/bad.err"; then
 grep -qx field_initializer_type_mismatch "$work/defaults/bad.err"
 grep -q 'bad.jiang:1:24$' "$work/defaults/bad.err"
 
+# 一元组契约名可绑定引用本身。类型和借用位置与元素相同，不允许局部借用逃逸。
+cat > "$work/single_field.jiang" <<'EOF'
+@region(a)
+struct View { @life(x: a) ((Int& x)) item; }
+View wrap(Int& input) { View(item = input) }
+Int main() {
+    Int n = 42;
+    View v = wrap(n$.ref());
+    v.item$.get()
+}
+EOF
+"$JIANGC" -o "$work/single_field" "$work/single_field.jiang"
+status=0
+"$work/single_field" || status=$?
+test "$status" -eq 42
+cat > "$work/escape_field.jiang" <<'EOF'
+@region(a)
+struct View { @life(x: a) (Int& x) item; }
+@life()
+View bad() {
+    Int local = 42;
+    return View(item = local$.ref());
+}
+EOF
+if "$JIANGC" --check "$work/escape_field.jiang" 2>"$work/escape_field.err"; then exit 1; fi
+grep -qx borrowed_value_escape "$work/escape_field.err"
+echo '@region(a) struct S { @life(x: a) (Int& x)? item; }' > "$work/optional_field.jiang"
+if "$JIANGC" --check "$work/optional_field.jiang" 2>"$work/optional_field.err"; then exit 1; fi
+grep -qx structured_field_life_binding_required "$work/optional_field.err"
+
 # 同一模式按形参区分类型名和常量名。
 for arg in 'Missing, 1' 'Int, missing'; do
     cat > "$work/pattern.jiang" <<EOF
