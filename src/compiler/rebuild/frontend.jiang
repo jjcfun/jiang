@@ -5353,7 +5353,8 @@ public struct Frontend: Movable {
                     if (!self.prepare_call(p, target, loc) || !plan.resolve(signature, target.signature)) { return .failed; }
                     continue;
                 }
-                if (!self.resolve_site(p, site, mapping, plan)) { return .failed; }
+                _ status = self.resolve_site(p, site, mapping, plan);
+                if (status != .ready) { return status; }
                 continue;
             }
             guard instance is .some(symbol) && self.resolve_evaluation(p, symbol, request, mapping, plan)
@@ -5417,49 +5418,99 @@ public struct Frontend: Movable {
     }
 
     /// 包含隐式类型实参的调用也必须从其声明绑定出发，不能从值参数或结果反猜调用目标。
-    Bool resolve_site(
+    PlanResult resolve_site(
         Self&! self, convert.Pipeline&! p, specialization.Request site, ir.Substitution&! mapping,
         specialization.Plan&! plan
     ) {
         if site is .unbound(loc) {
-            return self.reject_at(loc, "const_generic_arg_not_const", "unbound constant");
+            self.reject_at(loc, "const_generic_arg_not_const", "unbound constant");
+            return .failed;
         }
         if site is .layout(query, actual, loc) {
             if (p.dependent(actual)) {
-                return self.reject_at(loc, "invalid_function", "instance layout still contains an unbound type");
+                self.reject_at(loc, "invalid_function", "instance layout still contains an unbound type");
+                return .failed;
             }
             _ size = generics.layout_value(p, actual, p.ctx.attribute_name(query));
             _ value = arith.IntegerConstant(bits = UInt64(size), signed = true);
-            return plan.resolve(query, value.attribute(p.ctx$.mut_ref(), p.numbers));
+            _ attr = value.attribute(p.ctx$.mut_ref(), p.numbers);
+            return if plan.resolve(query, attr) { PlanResult.ready } else { PlanResult.failed };
         }
         guard site is .call(signature, loc) && func.symbol(p.ctx$.ref(), signature) is .some(symbol)
-            && self.symbols.target(symbol) is .function(index) else { return false; }
+            && self.symbols.target(symbol) is .function(index) else { return .failed; }
         _ method = self.functions.get(index);
         Declaration target;
-        if method.subject is .some(t) {
+        if method.extension is .some(i) && self.extensions.groups.get(i).subject is .some(receiver)
+            && p.dependent(receiver) {
+            _ actual = mapping.apply(p.ctx$.mut_ref(), receiver);
+            guard self.bound_extension(p, method, actual, loc, mapping) is .some(bound) else {
+                return if self.store.diagnostics.empty() { .rebuild } else { .failed };
+            }
+            target = bound;
+        } else if method.subject is .some(t) {
             _ actual = mapping.apply(p.ctx$.mut_ref(), t);
             if sema.contiguous_element(p.ctx$.ref(), actual) != null && method.requirement is .some(req)
                 && self.contiguous_trait(p) == self.requirements.get(req).parent {
-                return plan.resolve(signature, signature);
+                return if plan.resolve(signature, signature) { PlanResult.ready } else { PlanResult.failed };
             }
-            guard self.dispatch(p, method, actual, symbol, loc, mapping) is .some(impl) else { return false; }
+            guard self.dispatch(p, method, actual, symbol, loc, mapping) is .some(impl) else { return .failed; }
             target = impl;
         } else if method.record is .some(record) && self.records.ref_at(record).t is .some(owner)
             && p.dependent(owner, true) {
             _ actual = mapping.apply(p.ctx$.mut_ref(), owner);
-            guard self.bound_member(p, method, actual, loc, mapping) is .some(bound) else { return false; }
+            guard self.bound_member(p, method, actual, loc, mapping) is .some(bound) else { return .failed; }
             target = bound;
         } else {
             guard method.scope is .some(scope) && scope.binding is .some(callee) else {
                 if (method.deferred) { self.request_body(index); }
-                return plan.resolve(signature, signature);
+                return if plan.resolve(signature, signature) { PlanResult.ready } else { PlanResult.failed };
             }
             _ actual = callee.substitute(p.ctx$.mut_ref(), mapping);
-            guard self.instance(p, loc, scope.index, actual) is .some(f) else { return false; }
+            guard self.instance(p, loc, scope.index, actual) is .some(f) else { return .failed; }
             target = f;
         }
-        if (!self.prepare_call(p, target, loc)) { return false; }
-        return plan.resolve(signature, target.signature);
+        if (!self.prepare_call(p, target, loc)) { return .failed; }
+        return if plan.resolve(signature, target.signature) { PlanResult.ready } else { PlanResult.failed };
+    }
+
+    /// 重选扩展时保留调用方的可见范围。只有已检查的实参、结果和调用效果仍然适用才复用原操作。
+    Declaration? bound_extension(
+        Self&! self, convert.Pipeline&! p, Declaration method, ir.Type actual, ir.Location loc,
+        ir.Substitution&! mapping
+    ) {
+        if (p.dependent(actual)) { return null; }
+        _ site = extensions.Lookup(owner = method.owner, name = method.name, location = loc);
+        list.ArrayList<ir.Symbol> selected! = list.ArrayList<ir.Symbol>();
+        if (!self.specialize_extensions(p, actual, selected$.mut_ref(), site)) { return null; }
+        list.ArrayList<ir.Symbol> heads! = list.ArrayList<ir.Symbol>();
+        self.method_groups(p, actual, site, null, selected.slice(), heads$.mut_ref());
+        _ expected = self.contracts.reference_signature(p.ctx$.mut_ref(), method.signature);
+        _ unique = heads.len() == 1 && self.symbols.table.next(heads.get(0)) == null;
+        overload.Candidates candidates! = overload.Candidates();
+        for head in heads.slice() {
+            ir.Symbol? cursor! = head;
+            while cursor is .some(symbol) {
+                cursor = self.symbols.table.next(symbol);
+                if (!self.symbols.table.visible(symbol, self.current)) { continue; }
+                guard self.prototype(self.symbols.target(symbol)) is .some(i) else { return null; }
+                _ f = self.functions.get(i);
+                if (!self.available(p, f.condition)) { continue; }
+                if (!f.receiver || !unique && (method.scope != null || f.scope != null)) { return null; }
+                guard self.bound_method(p, method, f, loc, mapping) is .some(target)
+                    && target.contract == .absent else { return null; }
+                _ signature = self.contracts.reference_signature(p.ctx$.mut_ref(), target.signature);
+                if (!overload.preserves_call(p.ctx$.mut_ref(), mapping, expected, signature)) { return null; }
+                if (unique) { return target; }
+                candidates.begin(symbol, self.method_priority(p, target));
+                candidates.finish(p.ctx$.mut_ref(), null);
+            }
+        }
+        if (candidates.empty()) { return null; }
+        _ query = p.resolution.overloads.request(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(),
+            p.resolution.block, candidates$.ref(), loc);
+        guard p.resolution.overloads.resolve(p.ctx$.ref(), p.resolution.graph$.mut_ref(), query)
+            is .some(best) && self.symbols.target(best.symbol) is .function(index) else { return null; }
+        return self.functions.get(index);
     }
 
     /// 名义记录的每个实例有独立的方法声明。按原声明定位重载，再绑定方法自身的实参。
@@ -5474,17 +5525,23 @@ public struct Frontend: Movable {
             guard self.prototype(self.symbols.target(symbol)) is .some(i) else { continue; }
             _ f = self.functions.get(i);
             if (f.owner != method.owner || f.name != method.name) { continue; }
-            guard f.scope is .some(scope) else {
-                if (f.deferred) { self.request_body(i); }
-                return f;
-            }
-            guard method.scope is .some(original) && original.binding is .some(args) else { return null; }
-            _ call = args.substitute(p.ctx$.mut_ref(), mapping);
-            _ source = self.templates.get(scope.index);
-            guard call.rebind(p.ctx$.ref(), source.declaration()) is .some(binding) else { return null; }
-            return self.instance(p, loc, scope.index, binding);
+            return self.bound_method(p, method, f, loc, mapping);
         }
         return null;
+    }
+
+    /// 接收者决定新的方法声明，方法自己的实参仍来自原始调用。
+    Declaration? bound_method(
+        Self&! self, convert.Pipeline&! p, Declaration method, Declaration target,
+        ir.Location loc, ir.Substitution&! mapping
+    ) {
+        if (method.scope == null && target.scope == null) { return target; }
+        guard target.owner == method.owner && target.name == method.name && target.scope is .some(scope)
+            && method.scope is .some(original) && original.binding is .some(args) else { return null; }
+        _ call = args.substitute(p.ctx$.mut_ref(), mapping);
+        _ source = self.templates.get(scope.index);
+        guard call.rebind(p.ctx$.ref(), source.declaration()) is .some(binding) else { return null; }
+        return self.instance(p, loc, scope.index, binding);
     }
 
     /// 投影得到的接收者没有独立的形参绑定。与约束检查一样先查声明，再查可见扩展。
@@ -6439,7 +6496,8 @@ public struct Frontend: Movable {
         guard self.method_owner(p, t) is .some(parent) else { return .missing; }
         ir.Symbol[1] scopes = [parent];
         list.ArrayList<ir.Symbol> heads! = list.ArrayList<ir.Symbol>();
-        _ hidden = self.resolve_members(p, t, name, scopes[..], heads$.mut_ref());
+        _ site = extensions.Lookup(owner = self.current, name = name, location = self.location(name));
+        _ hidden = self.resolve_members(p, t, site, scopes[..], heads$.mut_ref());
         if (!heads.empty()) { return self.symbols.target(heads.get(0)); }
         if (hidden) { return .hidden; }
         return .missing;
@@ -10942,13 +11000,14 @@ public struct Frontend: Movable {
     /// 不适用的模式不会登记实例或请求方法体。
     Bool specialize_extensions(
         Self&! self, convert.Pipeline&! p, ir.Type t, list.ArrayList<ir.Symbol>&! selected,
-        ast.AstId? name, ir.Symbol? requirement = null
+        extensions.Lookup? lookup, ir.Symbol? requirement = null, Bool deferred_call = false
     ) {
         for Int n in 0..self.extensions.patterns.len() {
             _ i = self.extensions.patterns.get(n);
             _ group = self.extensions.groups.get(i);
             if (group.subject == t) { continue; }
-            if name is .some(id) && p.ctx.lookup(group.symbol, self.spelling(id)) == null { continue; }
+            if lookup is .some(site)
+                && p.ctx.lookup(group.symbol, self.graph.member_label(site.owner, site.name)) == null { continue; }
             if requirement is .some(r) {
                 guard group.implementation is .some(op) else { continue; }
                 _ provider = constraints.Implementation.read(p.ctx$.ref(), p.resolution.graph$.ref(), op);
@@ -10961,7 +11020,7 @@ public struct Frontend: Movable {
                 is .some(raw)
                 && self.check_binding(p, source, raw, null, providers$.mut_ref()) else { continue; }
             _ binding = raw.with_implementations(p.ctx$.mut_ref(), providers.slice());
-            if (p.dependent(t)) { self.require_rebuild(); }
+            if (!deferred_call && p.dependent(t)) { self.require_rebuild(); }
             _ key = binding.application.key(p.ctx$.mut_ref()).index;
             if self.instances.get(key) is .some(existing) {
                 selected.add(self.extensions.groups.get(existing$.get()).symbol);
@@ -11006,11 +11065,11 @@ public struct Frontend: Movable {
     }
 
     Bool resolve_members(
-        self, convert.Pipeline&! p, ir.Type t, ast.AstId name, ir.Symbol[]& scopes,
+        self, convert.Pipeline&! p, ir.Type t, extensions.Lookup site, ir.Symbol[]& scopes,
         list.ArrayList<ir.Symbol>&! heads, ir.Attribute? methods = null
     ) {
         _ op = p.resolution.request(p.ctx$.mut_ref(), t, self.current, scopes,
-            self.spelling(name), self.location(name), methods);
+            self.graph.member_label(site.owner, site.name), site.location, methods);
         return p.resolution.resolve(p.ctx$.mut_ref(), self.symbols.table$.ref(), op, heads);
     }
 
@@ -11028,7 +11087,7 @@ public struct Frontend: Movable {
     }
 
     Bool method_groups(
-        self, convert.Pipeline&! p, ir.Type t, ast.AstId name, ast.AstId? qualifier,
+        self, convert.Pipeline&! p, ir.Type t, extensions.Lookup site, ast.AstId? qualifier,
         ir.Symbol[]& selected, list.ArrayList<ir.Symbol>&! heads
     ) {
         list.ArrayList<ir.Symbol> scopes! = list.ArrayList<ir.Symbol>();
@@ -11039,7 +11098,7 @@ public struct Frontend: Movable {
         ir.Attribute? label! = null;
         if qualifier is .some(id) { label = sema.extensions.label(p.ctx$.mut_ref(), d, self.spelling(id)); }
         _ query = sema.extensions.query(p.ctx$.mut_ref(), d, label, selected, evidence.supplied.slice());
-        _ hidden = self.resolve_members(p, t, name, scopes.slice(), heads, query);
+        _ hidden = self.resolve_members(p, t, site, scopes.slice(), heads, query);
         Int count! = 0;
         for Int i in 0..heads.len() {
             _ target = self.symbols.target(heads.get(i));
@@ -11061,6 +11120,21 @@ public struct Frontend: Movable {
         return if group.scope == null { 1 } else { 0 };
     }
 
+    /// 已经完成实参排列的普通方法可以按签名重选。省略参数、具名参数仍需原始实参上下文。
+    Bool rebindable_extension(self, ir.Symbol[]& heads, ast.AstRange args) {
+        guard heads.length == 1 && self.symbols.table.next(heads[0]) == null
+            && self.prototype(self.symbols.target(heads[0])) is .some(index) else { return false; }
+        _ f = self.functions.get(index);
+        guard f.extension is .some(i) && self.extensions.groups.get(i).scope is .some(scope)
+            && scope.binding != null && f.receiver && f.params.length == args.length + 1
+            && f.contract == .absent else { return false; }
+        for Int n in 0..args.length {
+            guard self.unit().get(self.unit().child_at(args, n)).data is .call_arg(arg)
+                && arg.label == null && !arg.trailing else { return false; }
+        }
+        return true;
+    }
+
     /// 结果查询和实际构图使用同一决议。只查询一次各实参的独立类型，实参求值留给选中的调用。
     Resolution? select_overload(
         Self&! self, convert.Pipeline&! p, ir.Body& body, FunctionScope& locals,
@@ -11070,8 +11144,14 @@ public struct Frontend: Movable {
         list.ArrayList<ir.Symbol> heads! = list.ArrayList<ir.Symbol>();
         if raw is .methods(t, name, qualifier) {
             list.ArrayList<ir.Symbol> selected! = list.ArrayList<ir.Symbol>();
-            if (!self.specialize_extensions(p, t, selected$.mut_ref(), name)) { return null; }
-            _ hidden = self.method_groups(p, t, name, qualifier, selected.slice(), heads$.mut_ref());
+            _ site = extensions.Lookup(owner = self.current, name = name, location = self.location(name));
+            _ deferred = implicit_receiver && qualifier == null
+                && self.defaults.empty() && self.definition_template() != null && p.dependent(t);
+            if (!self.specialize_extensions(p, t, selected$.mut_ref(), site, deferred_call = deferred)) { return null; }
+            _ hidden = self.method_groups(p, t, site, qualifier, selected.slice(), heads$.mut_ref());
+            if (deferred && !selected.empty() && !self.rebindable_extension(heads.slice(), call.args)) {
+                self.require_rebuild();
+            }
             if (heads.empty()) {
                 if (hidden) { return Resolution(target = .hidden); }
                 return Resolution(target = .invalid_member);
@@ -11598,8 +11678,9 @@ public struct Frontend: Movable {
         list.ArrayList<ir.Symbol> heads! = list.ArrayList<ir.Symbol>();
         if target is .methods(t, name, qualifier) {
             list.ArrayList<ir.Symbol> selected! = list.ArrayList<ir.Symbol>();
-            if (!self.specialize_extensions(p, t, selected$.mut_ref(), name)) { return null; }
-            _ hidden = self.method_groups(p, t, name, qualifier, selected.slice(), heads$.mut_ref());
+            _ site = extensions.Lookup(owner = self.current, name = name, location = self.location(name));
+            if (!self.specialize_extensions(p, t, selected$.mut_ref(), site)) { return null; }
+            _ hidden = self.method_groups(p, t, site, qualifier, selected.slice(), heads$.mut_ref());
             if (hidden && heads.empty()) {
                 if (probe) { return null; }
                 self.reject(id, "private_access", "method is private");

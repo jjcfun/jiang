@@ -932,6 +932,9 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 公开扩展可由[公开导入转发](../../test/rebuild/run/extension_transitive.jiang)，成员另行检查访问权限。
 泛型扩展从接收者推导类型实参，核对完整目标类型和约束后，再绑定[方法自己的形参](../../test/rebuild/run/extension_generic.jiang)。
 [适用的候选](../../test/rebuild/run/extension_priority.jiang)依次优先选固有成员、具体扩展、泛型扩展。
+模板中唯一确定的普通位置调用在接收者绑定后[重新查询可见成员](../../test/rebuild/run/specialization_extension_priority.jiang)。
+[方法自己的实参](../../test/rebuild/run/specialization_extension_method.jiang)按原声明重新绑定。
+复用调用前核对参数、结果、调用效果和公开借用来源。候选需要不同的实参转换或契约时重新检查函数体。
 扩展可从[数组](../../test/rebuild/run/pattern_length.jiang)、切片和名义类型捕获带类型的常量。
 正等式可继续推导内层参数，负等式只过滤已绑定的候选。目标上的每个类型通配符独立参与实例身份。
 

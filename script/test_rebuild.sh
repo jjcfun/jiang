@@ -1820,6 +1820,15 @@ src=test/rebuild/run/specialization_inferred_record.jiang
 "$JIANGC" --dump-resolution -o "$work/inferred-record.ir" "$src"
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/inferred-record.ir")" -eq 2
 
+# 具体扩展覆盖泛型目标时只重选成员，方法自身的类型实参也只推导一次。
+for item in priority method; do
+    src="test/rebuild/run/specialization_extension_$item.jiang"
+    "$JIANGC" --dump-resolution -o "$work/extension-$item.ir" "$src"
+    test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/extension-$item.ir")" -eq 1
+done
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@score' "$work/extension-method.ir")" -eq 1
+grep -q 'jiang[.]sema[.]selected_call().*@count' "$work/extension-priority.ir"
+
 # 默认实参的查询由调用方模板持有，实际副作用仍在每个省略参数的位置发生。
 src=test/rebuild/run/specialization_defaults.jiang
 "$JIANGC" --dump-resolution -o "$work/defaults.ir" "$src"
