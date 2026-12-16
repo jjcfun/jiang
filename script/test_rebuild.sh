@@ -775,6 +775,29 @@ status=0
 "$work/defaults/run" || status=$?
 test "$status" -eq 42
 
+# 同一字段声明混合字面量和延迟表达式。覆盖 z 不改变其余默认值的顺序和名称查找范围。
+cat >> "$work/defaults/values.jiang" <<'EOF'
+Int base() { 40 }
+public struct Data { public Int x = -2, y = base(), z = 3, w = 2 * 4; }
+EOF
+cat > "$work/defaults/fields.jiang" <<'EOF'
+alias values = import "./values.jiang";
+Int base() { 10 }
+Int main() {
+    _ d = values.Data(z = 2);
+    assert(d.x == -2 && d.w == 8);
+    d.y + d.z
+}
+EOF
+"$JIANGC" -o "$work/defaults/fields" "$work/defaults/fields.jiang"
+status=0
+"$work/defaults/fields" || status=$?
+test "$status" -eq 42
+echo 'struct S { Bool flag = 42; } Int main() { _ s = S(); 0 }' > "$work/defaults/bad.jiang"
+if "$JIANGC" --check "$work/defaults/bad.jiang" 2>"$work/defaults/bad.err"; then exit 1; fi
+grep -qx field_initializer_type_mismatch "$work/defaults/bad.err"
+grep -q 'bad.jiang:1:24$' "$work/defaults/bad.err"
+
 # 同一模式按形参区分类型名和常量名。
 for arg in 'Missing, 1' 'Int, missing'; do
     cat > "$work/pattern.jiang" <<EOF
