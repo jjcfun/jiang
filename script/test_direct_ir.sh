@@ -23,7 +23,7 @@ tar --exclude=src/compiler/syntax --exclude=src/compiler/rebuild/queries.jiang \
   "$BOOTSTRAP_BIN" --check src/compiler/rebuild.jiang
 )
 
-cases='(direct_ir_[^/]*|return_int)|direct_ir_packages/main|package_(dependency|name|root|self|version)/main'
+cases='(direct_ir_[^/]*|bound_field_missing_(direct|alias|branch|empty|wrong)|return_int)|direct_ir_packages/main|package_(dependency|name|root|self|version)/main'
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|control_flow/fail/local_maybe_uninitialized|type/fail/main_return_type_mismatch"
@@ -49,6 +49,17 @@ cases="$cases|lifetime/fail/(explicit_life_restricts_return_sources|return_multi
 cases="$cases|ownership/check/(borrow_reference_basic|mutable_reference_after_last_use|mutable_reference_parameter)"
 cases="$cases|ownership/fail/(borrow_return_local_escape|mutable_reference_binding_use_after_move)"
 cases="$cases|ownership/fail/mutable_reference_(blocks_source_access|conflicts_with_live_shared|duplicate_call_argument)"
+cases="$cases|lifetime/check/(field_lifetime_parameter_inferred|region_field_bindings|region_target_declared_once)"
+cases="$cases|lifetime/check/(nominal_without_region_structural_reference|projected_product_value_flow)"
+cases="$cases|lifetime/fail/(duplicate_region_name|duplicate_region_attribute|repeated_region_target|dangling_region_name)"
+cases="$cases|lifetime/fail/(undeclared_region_name|field_life_requires_region|missing_field_life_binding)"
+cases="$cases|lifetime/fail/(field_region_vector_shape_mismatch|field_region_self_binding_rejected|empty_field_life_binding)"
+cases="$cases|lifetime/fail/(field_lifetime_local_escape|return_struct_field_local_escape|undeclared_field_life_source)"
+cases="$cases|lifetime/fail/(reference_public_region_projection_escape|region_attribute_invalid_target)"
+cases="$cases|lifetime/check/(field_sensitive_return_flow|nominal_field_lifetime_relation|field_region_vector_flow)"
+cases="$cases|lifetime/check/public_region_function_contract"
+cases="$cases|lifetime/fail/(region_outlives_short_source|nominal_field_lifetime_relation)"
+cases="$cases|lifetime/fail/(field_sensitive_return_flow_dead_field|field_region_vector_dead_component)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 record=test/rebuild/run/direct_ir_record_write.jiang
@@ -176,6 +187,16 @@ if "$JIANGC" --function main --check test/rebuild/fail/direct_ir_loan_source.jia
     exit 1
 fi
 grep -Fq 'mutable_borrow_conflict' "$work/loan"
+"$JIANGC" --function main --check test/rebuild/run/direct_ir_region_write.jiang
+if "$JIANGC" --function main --check test/rebuild/fail/direct_ir_region_order.jiang >"$work/order" 2>&1; then
+    exit 1
+fi
+grep -Fq 'lifetime_constraint_not_satisfied' "$work/order"
+for name in write_x write_y linked project cycle; do
+    file="test/rebuild/fail/direct_ir_region_${name}.jiang"
+    if "$JIANGC" --function main --check "$file" >"$work/region" 2>&1; then exit 1; fi
+    grep -Fq 'mutable_borrow_conflict' "$work/region"
+done
 logic=test/rebuild/run/direct_ir_short_circuit.jiang
 "$JIANGC" --dump-syntax -o "$work/logic.syntax" "$logic"
 grep -Fq 'jiang.syntax.and(' "$work/logic.syntax"

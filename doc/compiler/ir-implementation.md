@@ -49,14 +49,32 @@
 初始化和借用检查先于向 `core.mem` 的转换。当前支持按值结构体和元组的字段读写。字段默认值和自定义构造尚待接入。
 
 直接引用支持 `T&`、`T&!`、`$.ref()`、`$.mut_ref()`、`$.get()` 和 `$.set()`。取址时为局部值保留存储。
-[签名契约](../../src/compiler/dialect/jiang/sema/life.jiang)把直接引用的返回来源写入函数签名。
-省略 `@life` 时，返回直接引用要求恰有一个直接引用输入。显式 `@life()` 不推断返回来源。
+[生命周期布局](../../src/compiler/dialect/jiang/sema/shapes.jiang)在类型完成时组合子项。结构体可用 `@region`
+和字段 `@life` 指定公开位置，支持按序、具名绑定与覆盖关系。覆盖允许传递和成环。
+[签名契约](../../src/compiler/dialect/jiang/sema/life.jiang)把公开位置转换成物理借用位置之间的边。
+省略 `@life` 且返回值携带借用时，按非空输入根计数。一个多 region 的结构体只算一个根。
+显式 `@life()` 不推断返回来源。显式契约支持单层公开位置投影及来源组合，例如 `@life(return: (input.a, input.b))`。
 [所有权方言](../../src/compiler/dialect/jiang/ownership/regions.jiang)从签名读取来源，调用方无需查看被调函数体。
 [共享引用](../../test/rebuild/run/direct_ir_loan_shared.jiang)能观察到原位置被写入的新值。
 当 `@life(return: left)` 指定可变引用来源，返回引用仍在使用期间，
 [写左参数的来源](../../test/rebuild/fail/direct_ir_loan_source.jiang)报 `mutable_borrow_conflict`，
 [写右参数的来源](../../test/rebuild/run/direct_ir_loan_source.jiang)通过。0.6.1 对这两个用例均放行。
-聚合内部的生命周期位置、`@region`、切片和跨调用字段写回仍待验证和补齐。
+
+`jiang.syntax.scope` 保留词法块。转换时 `jiang.place` 记录存储的有效范围和声明顺序，借用检查在首次改写前消费。
+从存储读取字段时先投影再加载，SSA 聚合值的提取只使用所选字段和它的覆盖来源。
+[跨文件写回](../../test/rebuild/fixtures/modules/direct/links.jiang)使用 `@life(b.a: v)`，其中 `a` 是字段的公开 region。
+这条边允许写回，调用方不能假定所有控制流路径都执行了覆盖。
+若新来源比原来源晚声明，[调用](../../test/rebuild/fail/direct_ir_region_order.jiang)报 `lifetime_constraint_not_satisfied`。
+满足声明顺序后，在字段仍活跃时写[原来源](../../test/rebuild/fail/direct_ir_region_write_x.jiang)
+或[新来源](../../test/rebuild/fail/direct_ir_region_write_y.jiang)均报 `mutable_borrow_conflict`。
+函数体写回未声明来源时，缺省契约报 `implicit_lifetime_contract_requires_attribute`，
+显式空契约或仅约束外层地址则报 `writeback_lifetime_source_not_allowed`。
+
+0.6.1 允许上述写新来源的情况，也允许写[经结构体返回的活跃可变引用来源](../../test/rebuild/fail/direct_ir_region_project.jiang)。
+[覆盖链](../../test/rebuild/fail/direct_ir_region_linked.jiang)和[环](../../test/rebuild/fail/direct_ir_region_cycle.jiang)
+在 0.6.1 的传递函数中报返回来源错误。新入口将覆盖来源一并写入签名，在调用方检查实际冲突。
+当前布局仅按公开位置顺序配对，尚未完整验证嵌套 Shape 的结构兼容性。切片、泛型 region、
+多层具名路径及复杂的生命周期表达式仍待接入。
 
 按[一元组规则](../jiang.md#一元组)，[具名一元组](../../test/rebuild/run/direct_ir_tuple_unary.jiang)与元素等价，
 0.6.1 会报返回类型和解构类型不匹配。[解构中的元组类型](../../test/rebuild/run/direct_ir_tuple_alias.jiang)
