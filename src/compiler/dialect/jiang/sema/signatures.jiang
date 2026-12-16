@@ -15,6 +15,8 @@ import std;
 alias declarations = import "./declarations.jiang";
 alias lifetime = import "./life.jiang";
 alias members = import "./members.jiang";
+alias traits = import "./traits.jiang";
+alias list = import "../../../support/list.jiang";
 alias small = import "../../../support/small_vector.jiang";
 alias map = import "../../../support/map.jiang";
 alias string = import "../../../support/string.jiang";
@@ -67,14 +69,21 @@ public struct Declaration: Copyable {
 
 struct Header: Copyable {
     source.Method method;
-    ir.Attribute? generic;
+    ir.Attribute? generic! = null;
     ir.Symbol symbol;
     ir.Location location;
     Int index;
     Int owner;
 }
 
+enum Pending: Copyable {
+    record(source.Record decl, ir.Symbol symbol, ir.Location location, Int owner),
+    function(ir.Symbol symbol),
+}
+
 public struct Index: Movable {
+    traits.Table parents! = traits.Table();
+    list.ArrayList<Pending> pending! = list.ArrayList<Pending>();
     imports.Plan plan! = imports.Plan();
     symbols.Symbols names! = symbols.Symbols();
     types.Names aliases!;
@@ -91,7 +100,8 @@ public struct Index: Movable {
     public Int? file_at(self, Int id) { return self.names.file_at(id); }
 
     ir.Attribute@Issue parameters(
-        Self&! self, ir.Context&! ctx, ir.Symbol symbol, Int owner, source.ParameterList items,
+        Self&! self, ir.Context&! ctx, members.Resolution&! resolution, ir.Symbol symbol, Int owner,
+        source.ParameterList items,
         ir.Attribute? conditions, ir.Location loc
     ) {
         _ formals! = small.SmallVector<ir.Parameter>();
@@ -102,19 +112,21 @@ public struct Index: Movable {
                 throw Issue(location = loc, code = "unsupported_generic_parameter");
             }
             _ bounds! = constraints.Bounds();
-            if bounds.collect(ctx, item.bounds) is .some(code) { throw Issue(location = loc, code = code); }
+            if self.parents.merge(ctx, resolution, self.names$.ref(), self.aliases$.mut_ref(),
+                bounds$.mut_ref(), item.bounds, loc, .parameter) is .some(issue) { throw issue; }
             if conditions is .some(clauses) {
-                for part in ctx.arguments(clauses) {
+                _ n = ctx.arguments(clauses).length;
+                for Int j in 0..n {
+                    _ part = ctx.arguments(clauses)[j];
                     guard part is .attribute(attr) else { throw Issue(location = loc, code = "invalid_syntax"); }
                     _ clause = source.GenericParameter.decode(ctx, attr)$.some();
                     if (clause.name != item.name) { continue; }
                     matched += 1;
-                    if bounds.collect(ctx, clause.bounds) is .some(code) {
-                        throw Issue(location = loc, code = code);
-                    }
+                    if self.parents.merge(ctx, resolution, self.names$.ref(), self.aliases$.mut_ref(),
+                        bounds$.mut_ref(), clause.bounds, loc, .parameter) is .some(issue) { throw issue; }
                 }
             }
-            _ definition = bounds.transfer_attr(ctx);
+            _ definition = bounds.encode(ctx);
             guard ctx.declare(symbol, ctx.attribute_name(item.name), definition) is .some(parameter) else {
                 throw Issue(location = loc, code = "duplicate_def");
             }
@@ -141,6 +153,19 @@ public struct Index: Movable {
             if imported is .some(target) { return self.bind_import(ctx, binding, owner, target); }
             return null;
         }
+        if (item.name(item.root()) == source.trait_op(ctx)) {
+            if (syntax_only) { return null; }
+            _ decl = source.TraitDecl.decode(ctx, item.attrs(item.root()))$.some();
+            guard self.names.declare_type(ctx, owner, decl.name) is .some(symbol) else {
+                return Issue(location = loc, code = "duplicate_def");
+            }
+            _ index = self.aliases.add_trait(symbol);
+            _ bound = try self.aliases.bind(owner, decl.name, index, decl.exported, loc)
+                catch issue { return issue; };
+            if (decl.exported) { self.plan.publish_type(owner, decl.name, index); }
+            self.parents.add(symbol, loc, decl.parents);
+            return null;
+        }
         if (item.name(item.root()) == source.record_op(ctx)) {
             if (syntax_only) { return null; }
             _ record = source.Record.decode(ctx, item.attrs(item.root()), loc)$.some();
@@ -151,19 +176,7 @@ public struct Index: Movable {
             _ bound = try self.aliases.bind(owner, record.name, index, record.exported, loc)
                 catch issue { return issue; };
             if (record.exported) { self.plan.publish_type(owner, record.name, index); }
-            ir.Attribute? generic! = null;
-            if (record.parameters == null && record.clauses != null) {
-                return Issue(location = loc, code = "unresolved_type");
-            }
-            if record.parameters is .some(params) {
-                generic = try self.parameters(ctx, symbol, owner, params, record.clauses, loc)
-                    catch issue { return issue; };
-            }
-            _ def = records.Definition(record = record, generic = generic, symbol = symbol,
-                owner = owner, location = loc);
-            if self.aliases.nominals.add(ctx, def) is .some(site) {
-                return Issue(location = site, code = "duplicate_def");
-            }
+            self.pending.add(.record(record, symbol, loc, owner));
             return null;
         }
         guard ops.verified_header(ctx, item) is .some(method) else {
@@ -203,7 +216,41 @@ public struct Index: Movable {
     public Issue? finish(Self&! self, ir.Context&! ctx, members.Resolution&! resolution) {
         _ issue = self.plan.finish(ctx, resolution, self.names$.mut_ref(), self.aliases$.mut_ref());
         self.plan = imports.Plan();
-        return issue;
+        if (issue != null) { return issue; }
+        if self.parents.finish(ctx, resolution, self.names$.ref(), self.aliases$.mut_ref()) is .some(error) {
+            return error;
+        }
+        for Int i in 0..self.pending.len() {
+            _ work = self.pending.get(i);
+            if work is .function(symbol) {
+                _ header = self.headers.get(symbol.index)$.some()$.get();
+                _ generic = try self.parameters(ctx, resolution, symbol, header.owner,
+                    header.method.parameters$.some(), header.method.clauses, header.location)
+                    catch error { return error; };
+                self.headers.get_mut(symbol.index)$.some().generic = generic;
+                continue;
+            }
+            guard work is .record(record, symbol, loc, owner) else { continue; }
+            ir.Attribute? generic! = null;
+            if (record.parameters == null && record.clauses != null) {
+                return Issue(location = loc, code = "unresolved_type");
+            }
+            if record.parameters is .some(params) {
+                generic = try self.parameters(ctx, resolution, symbol, owner, params, record.clauses, loc)
+                    catch error { return error; };
+            }
+            _ bounds! = constraints.Bounds();
+            if self.parents.merge(ctx, resolution, self.names$.ref(), self.aliases$.mut_ref(),
+                bounds$.mut_ref(), record.bounds, loc, .record) is .some(error) { return error; }
+            _ def = records.Definition(record = record, generic = generic, symbol = symbol,
+                owner = owner, location = loc, traits = bounds);
+            if self.aliases.nominals.add(ctx, def) is .some(site) {
+                return Issue(location = site, code = "duplicate_def");
+            }
+        }
+        self.pending = list.ArrayList<Pending>();
+        self.parents = traits.Table();
+        return null;
     }
 
     Issue? insert(Self&! self, ir.Context&! ctx, source.Method method, ir.Location loc, Int owner) {
@@ -226,7 +273,6 @@ public struct Index: Movable {
             return Issue(location = loc, code = "duplicate_function");
         }
         self.names.bind(symbol, owner, method.exported);
-        ir.Attribute? generic! = null;
         if (method.parameters == null && method.clauses != null) {
             return Issue(location = loc, code = "unresolved_type");
         }
@@ -237,12 +283,11 @@ public struct Index: Movable {
             if (owner == 0 && string.equal(ctx.attribute_name(label), "main")) {
                 return Issue(location = loc, code = "generic_main_not_supported");
             }
-            generic = try self.parameters(ctx, symbol, owner, items, method.clauses, loc)
-                catch issue { return issue; };
+            self.pending.add(.function(symbol));
         }
         if (method.exported) { self.plan.publish(owner, label, symbol); }
         _ index = self.headers.len();
-        self.headers.set(symbol.index, Header(method = method, generic = generic, symbol = symbol, location = loc,
+        self.headers.set(symbol.index, Header(method = method, symbol = symbol, location = loc,
             index = index, owner = owner));
         return null;
     }
@@ -327,6 +372,7 @@ public struct Requests: Movable {
             guard target is .function(decl) else { throw Issue(location = loc, code = "callee_not_function"); }
             return decl;
         }
+        if (body.name(body.root()) == source.trait_op(ctx)) { return null; }
         if (body.name(body.root()) == source.record_op(ctx)) {
             _ name = body.attrs(body.root())[0];
             _ t = try self.index.aliases.require(ctx, resolution, self.index.names$.ref(), name, loc)

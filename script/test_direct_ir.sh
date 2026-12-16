@@ -28,6 +28,7 @@ cases="$cases|bound_field_(direct|source|noop|extern_x|extern_y|package/main)|di
 cases="$cases|view_field_(dupe|borrowed|readonly|noncopy|narrow|array|escape|parent|second|mixed|source_moved)"
 cases="$cases|view_field_shared_(child|parent|ref)|package_(dependency|name|root|self|version)/main"
 cases="$cases|where_(stable|conflict|name|unknown|move|positive_missing|negative_int|negative_known|borrow)|intent_fixed"
+cases="$cases|trait_(copy|late_copy|cycle|parent_negative|pinned_parent|conflict|list)|where_(late|polarity|no_mutable)"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|control_flow/fail/local_maybe_uninitialized|type/fail/main_return_type_mismatch"
@@ -102,6 +103,9 @@ cases="$cases|lifetime/fail/generic_(borrow_shape_local_escape|nominal_field_lif
 cases="$cases|lifetime/fail/generic_(outlives_structural_shape_escape|region_outlives_violation)"
 cases="$cases|lifetime/fail/inferred_region_(missing_binding|parameter_order)"
 cases="$cases|lifetime/fail/structural_generic_(lifetime_name_escape|occurrence_wrong_origin)"
+cases="$cases|generic/check/(call_and_where|generic_param_duplicate_inline_where_bound|negative_trait_bound)"
+cases="$cases|generic/check/negative_mutable_bound|generic/fail/(generic_param_inline_bound_unsatisfied|non_trait_where_bound)"
+cases="$cases|generic/fail/(trailing_comma_trait_list|trait_parent_cycle)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 "$JIANGC" --emit-llvm -o "$work/nominal.ll" test/rebuild/run/direct_ir_nominal_nested.jiang
@@ -111,6 +115,12 @@ if "$JIANGC" --function main --check test/rebuild/fail/direct_ir_nominal_escape.
     exit 1
 fi
 grep -Fxq borrowed_value_escape "$work/escape"
+
+"$JIANGC" --dump-resolution -o "$work/markers" test/rebuild/run/direct_ir_marker_alias.jiang
+grep -Fq 'jiang.sema.trait() #jiang.sema.symbol<@api::@<types>::@Child>' "$work/markers"
+grep -F 'jiang.sema.implements()' "$work/markers" | grep -Fq 'traits<@api::@<types>::@Child, @api::@<types>::@Root>'
+"$JIANGC" --dump-resolution -o "$work/pattern" test/rebuild/run/direct_ir_marker_pattern.jiang
+grep -Fq 'jiang.sema.implements() #jiang.sema.pattern<' "$work/pattern"
 
 generic=test/rebuild/run/direct_ir_generic.jiang
 "$JIANGC" --dump-resolution -o "$work/generic.graph" "$generic"

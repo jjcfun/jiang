@@ -51,7 +51,16 @@
 布尔调用使用独立实现，未调用函数中的元组实例不进入 LLVM 文本。
 [类型依赖检查](../../src/compiler/dialect/core/generic/expansion.jiang)允许同类型递归，
 拒绝沿调用环不断嵌套类型的替换。阶段转储展示声明上的方言转换，查看实际发射的实例用 `--emit-llvm`。
-常量形参、用户定义 Trait 约束及完整的泛型借用形状替换尚未接入此入口。
+
+[标记 Trait](../../src/compiler/dialect/jiang/sema/traits.jiang)在导入解析后计算继承关系。
+普通结构体和泛型结构体按声明记录实现，正约束包含父 Trait，负约束只排除指定的 Trait。
+[跨函数传递的排除条件](../../test/rebuild/fail/direct_ir_marker_forward.jiang)在实参确定时检查。
+`--dump-resolution` 展示声明、继承与实现关系。常量形参、Trait 方法及完整的泛型借用形状替换仍待接入。
+
+与 0.6.1 对照时，新入口允许[菱形继承的复制能力](../../test/rebuild/run/direct_ir_marker_diamond.jiang)
+和 [Mutable 约束转发](../../test/rebuild/run/direct_ir_marker_mutable.jiang)，
+拒绝经泛型转发违反 `!Parent` 或 [`!Mutable`](../../test/rebuild/fail/direct_ir_marker_mutable_forward.jiang)
+的实参，也拒绝[构造时违反类型约束](../../test/rebuild/fail/direct_ir_marker_struct.jiang)的实例。
 
 [泛型结构体](../../src/compiler/dialect/jiang/sema/type_names.jiang)在声明作用域绑定字段，保存参数化记录类型。
 `core.aggregate` 以声明符号和有序类型实参标识实例，构造和字段访问共用同一份字段布局。
