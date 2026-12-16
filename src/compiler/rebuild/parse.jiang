@@ -67,8 +67,8 @@ struct Parser: Movable {
         return true;
     }
 
-    Bool at_keyword(self, keyword.Keyword key) {
-        guard self.peek().kind is .ident(id) else { return false; }
+    Bool at_keyword(self, keyword.Keyword key, Int offset = 0) {
+        guard self.peek(offset).kind is .ident(id) else { return false; }
         return self.symbols.keyword(id) == key;
     }
 
@@ -152,6 +152,13 @@ struct Parser: Movable {
             fields.set(1, .integer(self.tokens[self.cursor - 1].span.end()));
             return ctx.attribute(syntax.dialect(ctx), "tuple", fields.slice());
         }
+        if (self.at_keyword(.kw_self_type)) {
+            self.cursor += 1;
+            _ label = syntax.spelling(ctx, "Self");
+            ir.Parameter[1] parts = [.attribute(label)];
+            _ path = ctx.attribute(syntax.dialect(ctx), "path", parts[..]);
+            return syntax.NamePath(path = path, start = start, length = 4).encode(ctx);
+        }
         guard self.type_path(ctx, "path") is .some(path) else { return null; }
         _ last = self.tokens[self.cursor - 1].span;
         _ name = syntax.NamePath(path = path, start = start, length = last.start + last.length - start).encode(ctx);
@@ -184,8 +191,24 @@ struct Parser: Movable {
             implicit_self = false, mutable_binding = self.eat(.bang()));
     }
 
-    ir.Attribute? inputs(Self&! self, ir.Context&! ctx) {
+    ir.Attribute? inputs(Self&! self, ir.Context&! ctx, Bool member) {
         _ items! = small.SmallVector<ir.Parameter>();
+        if (member && (self.at_keyword(.kw_self) || self.at_keyword(.kw_self_type))) {
+            ir.Attribute? annotation! = null;
+            if (self.at_keyword(.kw_self_type)) {
+                guard self.annotation(ctx) is .some(t) else { return null; }
+                annotation = t;
+                if (!self.at_keyword(.kw_self)) { self.fail("expected_identifier"); return null; }
+            }
+            self.cursor += 1;
+            _ receiver = syntax.Input(name = syntax.spelling(ctx, "self"), annotation = annotation,
+                implicit_self = annotation == null, mutable_binding = false);
+            items.add(receiver.encode(ctx));
+            if (!self.eat(.comma()) && !(self.peek().kind is .right_paren)) {
+                self.fail("expected_comma");
+                return null;
+            }
+        }
         while !self.eat(.right_paren()) {
             guard self.binding(ctx) is .some(param) else { return null; }
             items.add(param.encode(ctx));
@@ -313,6 +336,13 @@ struct Parser: Movable {
             attr = syntax.spelling(ctx, if self.at_keyword(.kw_true) { "true" } else { "false" });
             self.cursor += 1;
             op = self.ops.boolean;
+        } else if (self.at_keyword(.kw_self)) {
+            self.cursor += 1;
+            attr = syntax.spelling(ctx, "self");
+            op = self.ops.reference;
+            if self.peek().kind is .dot && self.call_start(2) {
+                return self.invoke(ctx, body, block, depth, attr, self.location(tok));
+            }
         } else if tok.kind is .int_lit(id) {
             self.cursor += 1;
             attr = syntax.spelling(ctx, self.symbols.text(id));
@@ -668,6 +698,48 @@ struct Parser: Movable {
         return true;
     }
 
+    Bool function(
+        Self&! self, ir.Context&! ctx, list.ArrayList<ir.Body>&! out, ir.Location loc,
+        ir.Attribute t, ir.Attribute label, ir.Attribute? container, Bool exported, Bool restricted,
+        Bool external, Bool extern_block, ir.Attribute? lifetime_attr, ir.Parameter[]& clauses
+    ) {
+        syntax.ParameterList? parameters! = null;
+        if (self.eat(.lt())) {
+            guard self.type_parameters(ctx, loc) is .some(items) else { return false; }
+            parameters = items;
+        }
+        if (!self.eat(.left_paren())) { return self.fail("expected_left_paren"); }
+        guard self.inputs(ctx, container != null) is .some(params) else { return false; }
+        _ prototype = self.eat(.semicolon());
+        if (external && !prototype) { return self.fail("extern_function_body_not_allowed"); }
+        if (!prototype && !self.eat(.left_brace())) { return self.fail("expected_left_brace"); }
+        _ attrs! = small.SmallVector<ir.Attribute>();
+        attrs.add(t);
+        attrs.add(label);
+        attrs.add(params);
+        if container is .some(owner) {
+            ir.Parameter[1] args = [.attribute(owner)];
+            attrs.add(ctx.attribute(syntax.dialect(ctx), "container", args[..]));
+        }
+        if parameters is .some(items) { attrs.add(items.value); }
+        if (clauses.length > 0) {
+            attrs.add(ctx.attribute(syntax.dialect(ctx), "where", clauses));
+        }
+        if (exported) { attrs.add(syntax.spelling(ctx, "public")); }
+        if (restricted) { attrs.add(syntax.spelling(ctx, "unsafe")); }
+        if (extern_block) { attrs.add(syntax.spelling(ctx, "extern_block")); }
+        else if (prototype) { attrs.add(syntax.spelling(ctx, if external { "extern" } else { "prototype" })); }
+        if lifetime_attr is .some(contract) { attrs.add(contract); }
+        _ body! = ir.Body.create(ctx, self.ops.function, loc, attrs.slice());
+        if (prototype) { out.add(body); return true; }
+        ir.Type[0] empty = [];
+        _ region = body.region(body.root(), 0);
+        _ block = body.add_block(region, empty[..]);
+        if (!self.statements(ctx, body$.mut_ref(), block, 0)) { return false; }
+        out.add(body);
+        return true;
+    }
+
     Bool record(
         Self&! self, ir.Context&! ctx, list.ArrayList<ir.Body>&! out, Bool exported, ir.Location loc,
         ir.Attribute? regions, ir.Parameter[]& clauses
@@ -685,16 +757,32 @@ struct Parser: Movable {
             traits = set;
         }
         if (!self.eat(.left_brace())) { return self.fail("expected_left_brace"); }
+        // 先保留声明的位置。字段解析完成后再填充成员列表，方法维持源码顺序。
+        _ position = out.len();
+        _ kind = syntax.record_op(ctx);
+        out.add(ir.Body.create(ctx, kind, loc));
         _ fields! = small.SmallVector<ir.Parameter>();
         while !self.eat(.right_brace()) {
             ir.Parameter binding! = .integer(0);
+            ir.Attribute? contract! = null;
             if self.peek().kind is .at {
-                guard self.lifetime(ctx, true) is .some(value) else { return false; }
-                binding = .attribute(value);
+                _ function_life = self.at_keyword(.kw_return, 3) || self.peek(3).kind is .right_paren;
+                guard self.lifetime(ctx, !function_life) is .some(value) else { return false; }
+                if function_life { contract = value; } else { binding = .attribute(value); }
             }
             _ visible = self.at_keyword(.kw_public);
             if (visible) { self.cursor += 1; }
+            _ site = self.location(self.peek());
             guard self.annotation(ctx) is .some(t) else { return false; }
+            if self.peek(1).kind is .left_paren {
+                if (parameters != null || binding is .attribute(_)) { return self.fail("unsupported_method"); }
+                guard self.name(ctx) is .some(name) else { return false; }
+                ir.Parameter[0] empty = [];
+                if (!self.function(ctx, out, site, t, name, label, visible, false, false,
+                    false, contract, empty[..])) { return false; }
+                continue;
+            }
+            if (contract != null) { return self.fail("invalid_lifetime_name"); }
             while true {
                 _ start = self.peek().span.start;
                 guard self.name(ctx) is .some(name) else { return false; }
@@ -716,8 +804,7 @@ struct Parser: Movable {
         if (clauses.length > 0) { attrs.add(ctx.attribute(syntax.dialect(ctx), "where", clauses)); }
         if traits is .some(set) { attrs.add(set); }
         if regions is .some(decl) { attrs.add(decl); }
-        _ kind = syntax.record_op(ctx);
-        out.add(ir.Body.create(ctx, kind, loc, attrs.slice()));
+        out.set(position, ir.Body.create(ctx, kind, loc, attrs.slice()));
         return true;
     }
 
@@ -735,6 +822,11 @@ struct Parser: Movable {
 
     ir.Attribute? lifetime_atom(Self&! self, ir.Context&! ctx, Int depth) {
         if (!self.eat(.left_paren())) {
+            if (self.at_keyword(.kw_self)) {
+                self.cursor += 1;
+                _ label = syntax.spelling(ctx, "self");
+                return self.lifetime_path(ctx, label);
+            }
             guard self.name(ctx) is .some(root) else { return null; }
             return self.lifetime_path(ctx, root);
         }
@@ -817,7 +909,14 @@ struct Parser: Movable {
         while true {
             _ negative = self.eat(.bang());
             _ start = self.peek().span.start;
-            guard self.type_path(ctx, "path") is .some(path) else { return null; }
+            if (self.at_keyword(.kw_self_type)) {
+            self.cursor += 1;
+            _ label = syntax.spelling(ctx, "Self");
+            ir.Parameter[1] parts = [.attribute(label)];
+            _ path = ctx.attribute(syntax.dialect(ctx), "path", parts[..]);
+            return syntax.NamePath(path = path, start = start, length = 4).encode(ctx);
+        }
+        guard self.type_path(ctx, "path") is .some(path) else { return null; }
             _ last = self.tokens[self.cursor - 1].span;
             _ bound = syntax.TraitBound(path = path, negative = negative, start = start,
                 length = last.start + last.length - start, arguments = args);
@@ -917,12 +1016,22 @@ struct Parser: Movable {
                     guard self.bounds(ctx, true) is .some(set) else { return false; }
                     attrs.add(set);
                 }
-                if (!self.eat(.semicolon())) {
-                    if (!self.eat(.left_brace())) { return self.fail("expected_left_brace"); }
-                    if (!self.eat(.right_brace())) { return self.fail("unsupported_trait_member"); }
-                }
                 _ kind = syntax.trait_op(ctx);
                 out.add(ir.Body.create(ctx, kind, loc, attrs.slice()));
+                if (self.eat(.semicolon())) { continue; }
+                if (!self.eat(.left_brace())) { return self.fail("expected_left_brace"); }
+                while !self.eat(.right_brace()) {
+                    ir.Attribute? contract! = null;
+                    if self.peek().kind is .at {
+                        guard self.lifetime(ctx) is .some(value) else { return false; }
+                        contract = value;
+                    }
+                    _ site = self.location(self.peek());
+                    guard self.annotation(ctx) is .some(t) && self.name(ctx) is .some(method) else { return false; }
+                    ir.Parameter[0] empty = [];
+                    if (!self.function(ctx, out, site, t, method, name, false, false, false, false,
+                        contract, empty[..])) { return false; }
+                }
                 continue;
             }
             if (self.at_keyword(.kw_struct)) {
@@ -972,36 +1081,8 @@ struct Parser: Movable {
                 continue;
             }
             guard self.annotation(ctx) is .some(t) && self.name(ctx) is .some(label) else { return false; }
-            syntax.ParameterList? parameters! = null;
-            if (self.eat(.lt())) {
-                guard self.type_parameters(ctx, loc) is .some(items) else { return false; }
-                parameters = items;
-            }
-            if (!self.eat(.left_paren())) { return self.fail("expected_left_paren"); }
-            guard self.inputs(ctx) is .some(params) else { return false; }
-            _ prototype = self.eat(.semicolon());
-            if (external && !prototype) { return self.fail("extern_function_body_not_allowed"); }
-            if (!prototype && !self.eat(.left_brace())) { return self.fail("expected_left_brace"); }
-            _ attrs! = small.SmallVector<ir.Attribute>();
-            attrs.add(t);
-            attrs.add(label);
-            attrs.add(params);
-            if parameters is .some(items) { attrs.add(items.value); }
-            if (clauses.slice().length > 0) {
-                attrs.add(ctx.attribute(syntax.dialect(ctx), "where", clauses.slice()));
-            }
-            if (exported) { attrs.add(syntax.spelling(ctx, "public")); }
-            if (restricted) { attrs.add(syntax.spelling(ctx, "unsafe")); }
-            if (extern_block) { attrs.add(syntax.spelling(ctx, "extern_block")); }
-            else if (prototype) { attrs.add(syntax.spelling(ctx, if external { "extern" } else { "prototype" })); }
-            if lifetime_attr is .some(contract) { attrs.add(contract); }
-            _ body! = ir.Body.create(ctx, self.ops.function, loc, attrs.slice());
-            if (prototype) { out.add(body); continue; }
-            ir.Type[0] empty = [];
-            _ region = body.region(body.root(), 0);
-            _ block = body.add_block(region, empty[..]);
-            if (!self.statements(ctx, body$.mut_ref(), block, 0)) { return false; }
-            out.add(body);
+            if (!self.function(ctx, out, loc, t, label, null, exported, restricted, external, extern_block,
+                lifetime_attr, clauses.slice())) { return false; }
         }
         if (extern_block) { return self.fail("expected_right_brace"); }
         return true;

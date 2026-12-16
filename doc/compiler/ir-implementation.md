@@ -55,12 +55,23 @@
 [标记 Trait](../../src/compiler/dialect/jiang/sema/traits.jiang)在导入解析后计算继承关系。
 普通结构体和泛型结构体按声明记录实现，正约束包含父 Trait，负约束只排除指定的 Trait。
 [跨函数传递的排除条件](../../test/rebuild/fail/direct_ir_marker_forward.jiang)在实参确定时检查。
-`--dump-resolution` 展示声明、继承与实现关系。常量形参、Trait 方法及完整的泛型借用形状替换仍待接入。
+`--dump-resolution` 展示声明、继承与实现关系。常量形参及完整的泛型借用形状替换仍待接入。
 
 与 0.6.1 对照时，新入口允许[菱形继承的复制能力](../../test/rebuild/run/direct_ir_marker_diamond.jiang)
 和 [Mutable 约束转发](../../test/rebuild/run/direct_ir_marker_mutable.jiang)，
 拒绝经泛型转发违反 `!Parent` 或 [`!Mutable`](../../test/rebuild/fail/direct_ir_marker_mutable_forward.jiang)
 的实参，也拒绝[构造时违反类型约束](../../test/rebuild/fail/direct_ir_marker_struct.jiang)的实例。
+
+[方法签名](../../src/compiler/dialect/jiang/sema/signatures.jiang)按所属声明建立符号作用域。
+`self` 和 `Self& self` 共享借用接收者，`Self&! self` 要求可写位置。
+[返回引用](../../test/rebuild/run/direct_ir_method_reference.jiang)与普通函数共用生命周期契约。
+完整检查会核对每个结构体的直接和继承需求，记录通过检查的具体方法签名。
+
+[参数化调用](../../test/rebuild/run/direct_ir_method_dispatch.jiang)只在类型形参的约束中解析方法。
+`--dump-sema` 中 `read<T>` 借用 `T`，调用目标仍是 `Value.get`。
+[实例化](../../src/compiler/dialect/jiang/sema/applications.jiang)根据需求符号和具体接收者查表，
+分别绑定 `Left.get` 与 `Right.get`。同签名需求可共享实现。不同签名重载、默认方法、
+泛型记录方法和通过任意表达式链式调用仍待接入。
 
 [泛型结构体](../../src/compiler/dialect/jiang/sema/type_names.jiang)在声明作用域绑定字段，保存参数化记录类型。
 `core.aggregate` 以声明符号和有序类型实参标识实例，构造和字段访问共用同一份字段布局。

@@ -29,6 +29,8 @@ cases="$cases|view_field_(dupe|borrowed|readonly|noncopy|narrow|array|escape|par
 cases="$cases|view_field_shared_(child|parent|ref)|package_(dependency|name|root|self|version)/main"
 cases="$cases|where_(stable|conflict|name|unknown|move|positive_missing|negative_int|negative_known|borrow)|intent_fixed"
 cases="$cases|trait_(copy|late_copy|cycle|parent_negative|pinned_parent|conflict|list)|where_(late|polarity|no_mutable)"
+cases="$cases|trait_(borrow|module|mutable|duplicate|missing_bound|unmarked|visibility|cross_module)"
+cases="$cases|trait_(parent_missing|receiver|static_mismatch|wrong)"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|control_flow/fail/local_maybe_uninitialized|type/fail/main_return_type_mismatch"
@@ -106,6 +108,23 @@ cases="$cases|lifetime/fail/structural_generic_(lifetime_name_escape|occurrence_
 cases="$cases|generic/check/(call_and_where|generic_param_duplicate_inline_where_bound|negative_trait_bound)"
 cases="$cases|generic/check/negative_mutable_bound|generic/fail/(generic_param_inline_bound_unsatisfied|non_trait_where_bound)"
 cases="$cases|generic/fail/(trailing_comma_trait_list|trait_parent_cycle)"
+cases="$cases|ownership/fail/(mutable_struct_ref_field_live_ref|self_mutable_receiver_live_ref)"
+cases="$cases|ownership/fail/(mutable_receiver_loop_live_borrow|mutable_reference_requirement_not_declared)"
+cases="$cases|ownership/fail/(mutable_receiver_conflicts_with_live_shared|mutable_receiver_live_borrow)"
+cases="$cases|ownership/fail/(mutable_receiver_and_parameter_self_live_ref)"
+cases="$cases|ownership/fail/(mutable_receiver_and_parameter_arg_live_ref)"
+cases="$cases|ownership/check/(self_mutable_receiver_after_shared_last_use|self_ref_receiver_keeps_owner)"
+cases="$cases|ownership/check/(self_mutable_receiver_after_last_ref_use)"
+cases="$cases|ownership/check/(mutable_reference_requirement_declared|self_mutable_receiver)"
+cases="$cases|ownership/check/(mutable_receiver_and_parameter_after_last_ref_use)"
+cases="$cases|ownership/check/(explicit_self_reference_receiver|mutable_receiver_after_call_destination_reborrow)"
+cases="$cases|ownership/check/(borrowed_field_pointee_owner_mutation|explicit_self_receiver)"
+cases="$cases|lifetime/fail/(self_lifetime_on_free_function)"
+cases="$cases|lifetime/fail/(direct_call_local_receiver_escape|receiver_whole_return_mixed_sources)"
+cases="$cases|lifetime/check/(self_and_param_sources_explicit|self_lifetime_return_field_reference)"
+cases="$cases|lifetime/check/(implicit_trait_lifetime_contract|return_single_source_inferred)"
+cases="$cases|generic/fail/(missing_trait_method_impl|unbound_generic_member)"
+cases="$cases|lifetime/check/trait_self_lifetime_contract|lifetime/fail/trait_method_lifetime_contract_mismatch"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 "$JIANGC" --emit-llvm -o "$work/nominal.ll" test/rebuild/run/direct_ir_nominal_nested.jiang
@@ -121,6 +140,13 @@ grep -Fq 'jiang.sema.trait() #jiang.sema.symbol<@api::@<types>::@Child>' "$work/
 grep -F 'jiang.sema.implements()' "$work/markers" | grep -Fq 'traits<@api::@<types>::@Child, @api::@<types>::@Root>'
 "$JIANGC" --dump-resolution -o "$work/pattern" test/rebuild/run/direct_ir_marker_pattern.jiang
 grep -Fq 'jiang.sema.implements() #jiang.sema.pattern<' "$work/pattern"
+
+methods=test/rebuild/run/direct_ir_method_dispatch.jiang
+"$JIANGC" --dump-sema -o "$work/methods.sema" "$methods"
+grep -F 'jiang.sema.call(' "$work/methods.sema" | grep -F '@Value::@get' | grep -Fq '!core.generic.type<@read::@T>'
+"$JIANGC" --emit-llvm -o "$work/methods.ll" "$methods"
+test "$(grep -E 'call i64 @[^ (]+\(ptr ' "$work/methods.ll" | cut -d@ -f2 | cut -d'(' -f1 | sort -u | wc -l)" -eq 2
+if grep -Fq 'core.generic' "$work/methods.ll"; then exit 1; fi
 
 generic=test/rebuild/run/direct_ir_generic.jiang
 "$JIANGC" --dump-resolution -o "$work/generic.graph" "$generic"
