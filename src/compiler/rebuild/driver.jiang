@@ -2,6 +2,13 @@
     编译驱动加载入口文件及其导入。只在显式选择的输出阶段成功后写入产物，诊断共用原始源码位置。
 #end
 
+alias stages = import "./stages.jiang";
+alias ir = import "../ir";
+alias convert = import "./convert.jiang";
+alias reachability = import "./reachability.jiang";
+alias func = import "../dialect/core/func";
+alias arith = import "../dialect/core/arith";
+alias source_id = import "../source.jiang";
 alias emit = import "./emit.jiang";
 alias modules = import "./modules.jiang";
 alias frontend = import "./frontend.jiang";
@@ -24,6 +31,72 @@ Int error(UInt8[]& message) {
 @life()
 UInt8[]& arg(process.ProgramArguments args, Int i) { return args.argument(i)[..]; }
 
+/// 语义检查的临时状态在发射之前释放。运行期只接管已验证的程序与 IR 上下文。
+Bool lower(
+    modules.Graph&! graph, syntax.session.Session&! store, convert.Pipeline&! p, reachability.Program&! program,
+    stages.Stage mode, UInt8[]&? selected, Bool dump_comptime, std.StringBuilder&! text
+) {
+    frontend.Frontend analysis! = frontend.Frontend(graph, store, dump_comptime);
+    if (!analysis.compile(p, program, mode, text, selected)) { return false; }
+    if (dump_comptime) { text$.set(analysis.trace$.move()); }
+    return true;
+}
+
+/// 完成特化和转换后才格式化位置，编译期求值与未实例化模板无需运行时字符串。
+Bool assertion_sites(
+    syntax.session.Session&! store, convert.Pipeline& p, ir.Body& body, std.StringBuilder&! text
+) {
+    Bool found! = false;
+    for Int i in 0..body.block_count() {
+        guard body.last(body.block(i)) is .some(op)
+            && p.ctx.prototype(body.name(op)) == p.target.functions.trap
+            && func.failure_reason(p.ctx$.ref(), body.attrs(op)) is .some(reason)
+            && reason == .assertion else { continue; }
+        _ loc = body.location(op);
+        _ span = syntax.token.Span(loc.start, loc.length);
+        _ source = source_id.SourceId(loc.source$.some());
+        _ label = reporter.diagnostic_location(store.sources$.mut_ref(), source, span);
+        emit.assertion_site(text, body, op, label[..]);
+        found = true;
+    }
+    return found;
+}
+
+Bool emit_program(
+    syntax.session.Session&! store, convert.Pipeline& p, reachability.Program&! program,
+    std.StringBuilder&! text, Bool&! unaligned
+) {
+    _ entry = program.entry$.some();
+    Bool uses_assertion! = false;
+    for Int i in 0..program.live.len() {
+        if (!program.live.get(i)) { continue; }
+        ir.Body&! body = program.body(i);
+        if (!stages.lower_llvm(p, body, store.diagnostics$.mut_ref())) { return false; }
+        if (assertion_sites(store, p, body, text)) { uses_assertion = true; }
+        _ ok = if body.name(body.root()) == p.target.memory.globals.global {
+            emit.global(text, p.ctx$.ref(), body, p.target, unaligned)
+        } else { emit.function(text, p.ctx$.ref(), body, p.target) };
+        if (!ok) {
+            return modules.report(store.diagnostics$.mut_ref(), body.location(body.root()),
+                "llvm_emission_failed", "cannot emit LLVM IR");
+        }
+    }
+    if uses_assertion && entry.link_scope != null && p.ctx.lookup(entry.link_scope, "dprintf") != null {
+        return modules.report(store.diagnostics$.mut_ref(), entry.location,
+            "conflicting_link_symbol", "assertions require variadic dprintf");
+    }
+    if (uses_assertion) { emit.assertion_runtime(text); }
+    if (program.uses_heap) {
+        _ malloc = entry.link_scope != null && p.ctx.lookup(entry.link_scope, "malloc") != null;
+        _ free = entry.link_scope != null && p.ctx.lookup(entry.link_scope, "free") != null;
+        _ aligned = entry.link_scope != null && p.ctx.lookup(entry.link_scope, "aligned_alloc") != null;
+        emit.heap_runtime(text, malloc, free, aligned);
+    }
+    if (entry.result == p.functions.unit_type) { emit.entry(text, entry.symbol, null); }
+    else { emit.entry(text, entry.symbol, arith.IntegerType.decode(p.ctx$.ref(), entry.result)$.some()); }
+    return true;
+}
+
 public Int run(process.ProgramArguments args) {
     Int input! = 0;
     Int output! = 0;
@@ -32,7 +105,8 @@ public Int run(process.ProgramArguments args) {
     UInt8[]&? selected! = null;
     Bool dump_comptime! = false;
     Bool executable! = true;
-    frontend.Output mode! = .assembly;
+    Bool dump_resolution! = false;
+    stages.Stage mode! = .runtime;
     Int i! = 1;
     while i < args.length {
         _ option = arg(args, i);
@@ -52,7 +126,7 @@ public Int run(process.ProgramArguments args) {
             executable = false;
             if (string.equal(option, "--dump-signatures")) { mode = .signatures; }
             else if (string.equal(option, "--check")) { mode = .check; }
-            else if (string.equal(option, "--dump-resolution")) { mode = .resolution; }
+            else if (string.equal(option, "--dump-resolution")) { dump_resolution = true; mode = .check; }
             else if (string.equal(option, "--dump-sema")) { mode = .sema_ir; }
             else if (string.equal(option, "--dump-comptime")) { dump_comptime = true; mode = .check; }
             else if (string.equal(option, "--dump-core")) { mode = .core_ir; }
@@ -67,7 +141,7 @@ public Int run(process.ProgramArguments args) {
     if (input == 0) {
         return error("usage: jiangc [--check|--dump-resolution|--dump-sema|--emit-llvm] [-o output] file");
     }
-    if (selected != null && mode == .assembly) {
+    if (selected != null && mode == .runtime) {
         return error("--function requires --check or a signature or dialect dump");
     }
     _ path = arg(args, input);
@@ -78,16 +152,24 @@ public Int run(process.ProgramArguments args) {
     std.StringBuilder text! = std.StringBuilder();
     Bool unaligned_relocations! = false;
     if (ok) {
-        frontend.Frontend driver! = frontend.Frontend(graph$.mut_ref(), store$.mut_ref(), dump_comptime);
-        ok = driver.compile(mode, text$.mut_ref(), selected);
-        unaligned_relocations = driver.unaligned_relocations;
-        if (ok && dump_comptime) { text = driver.trace$.move(); }
+        convert.Pipeline p! = convert.Pipeline();
+        reachability.Program program! = reachability.Program();
+        ok = lower(graph$.mut_ref(), store$.mut_ref(), p$.mut_ref(), program$.mut_ref(), mode, selected,
+            dump_comptime, text$.mut_ref());
+        if (ok && dump_resolution) {
+            assert(ir.verify(p.ctx$.ref(), p.resolution.graph$.ref()) == null);
+            text.append(ir.format_body(p.ctx$.ref(), p.resolution.graph$.ref()).bytes());
+        }
+        if (ok && mode == .runtime) {
+            ok = emit_program(store$.mut_ref(), p$.ref(), program$.mut_ref(), text$.mut_ref(),
+                unaligned_relocations$.mut_ref());
+        }
     }
     if (!store.diagnostics.empty()) {
         reporter.report_to_stderr(store.diagnostics$.ref(), store.sources$.mut_ref());
     }
     if (!ok) { return 1; }
-    if (mode == .check && !dump_comptime) { return 0; }
+    if (mode == .check && !dump_comptime && !dump_resolution) { return 0; }
     UInt8[]& dest = if output == 0 { "a.out" } else { arg(args, output) };
     if (executable || output != 0) {
         if (string.equal(path, dest)) { return error("input and output paths must differ"); }

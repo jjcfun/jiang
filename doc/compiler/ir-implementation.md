@@ -15,7 +15,9 @@
 声明直接携带 `jiang.syntax.parameters` 和列表位置。形参列表、形参及其名字不生成 AST 节点。
 函数和构造器通过 `jiang.syntax.inputs` 共享参数属性。词法绑定和闭包环境直接使用语法属性，类型和默认表达式仍引用 AST。
 [泛型约束](../../src/compiler/dialect/jiang/sema/requirements.jiang)由 `jiang.sema` 查询和比较。
-当前 `rebuild.Frontend` 仍收集声明和构造函数体。两项职责迁入方言后，前端只负责调度转换。
+[Driver](../../src/compiler/rebuild/driver.jiang) 选择转换目标，持有 IR 上下文和可达程序。
+当前 `rebuild.Frontend` 仍收集声明和构造函数体，其临时状态在运行期发射前释放。
+[LLVM 转换和校验](../../src/compiler/rebuild/stages.jiang)由方言转储和运行期发射共用。
 调用通过签名引用被调函数，函数体拥有各自的 SSA 值。操作按目标逐级转换，
 通过验证后由 LLVM 方言发射器生成 LLVM IR，再交给 Clang 链接。用户函数体不经过旧语义分析、
 旧借用检查或 JIL。不支持的输入直接诊断。下文涉及 JIL 的实现记录描述对照编译器。

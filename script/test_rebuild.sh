@@ -752,6 +752,17 @@ echo 'Int size<T>() { T$.size() } Int main() { size<Int[]>() }' > "$work/unsized
 if "$JIANGC" --check "$work/unsized.jiang" 2>"$work/unsized.err"; then exit 1; fi
 grep -qx generic_constraint_not_satisfied "$work/unsized.err"
 
+# 语义检查和方言转储不引入断言运行库。只有发射可达断言时才占用 dprintf。
+echo 'extern [C] Int dprintf(Int n); Int main() { assert(true); 42 }' > "$work/assert_link.jiang"
+"$JIANGC" --check "$work/assert_link.jiang"
+"$JIANGC" --dump-llvm -o "$work/assert_link.dump" "$work/assert_link.jiang"
+if "$JIANGC" --emit-llvm -o "$work/assert_link.ll" "$work/assert_link.jiang" 2>"$work/assert_link.err"; then
+    exit 1
+fi
+grep -qx conflicting_link_symbol "$work/assert_link.err"
+grep -Fq 'assert_link.jiang:1:1' "$work/assert_link.err"
+test ! -e "$work/assert_link.ll"
+
 # 仅发射 main、invoke 和被取址的 twice。求值包装函数的未执行分支没有运行期依赖。
 "$JIANGC" --emit-llvm -o "$work/reachable.ll" test/rebuild/run/comptime_reachable.jiang
 test "$(grep -c '^define internal ' "$work/reachable.ll")" -eq 3

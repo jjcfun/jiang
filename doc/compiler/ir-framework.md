@@ -16,7 +16,7 @@ flowchart LR
     C --> L["llvm"] --> O["LLVM IR"]
 ```
 
-Parser 生成 `jiang.syntax`。`Frontend` 只调度方言转换，按依赖提交请求并汇总结果。
+Parser 生成 `jiang.syntax`。Driver 选择转换目标，IR 框架按依赖调度转换。
 名称解析、类型检查、求值和下降均由方言处理。各函数独立推进，非泛型函数可直接验证为具体定义。
 
 ## 框架与语言的职责
