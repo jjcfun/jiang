@@ -207,6 +207,7 @@ struct FunctionScope: Movable {
     ir.Block? yield_block! = null;
     list.ArrayList<Binding> bindings!;
     list.ArrayList<ownership.loans.Scope> scopes!;
+    map.WyHashMap<Int, sema.calls.Layout> call_layouts! = map.WyHashMap<Int, sema.calls.Layout>();
     specialization.BorrowUses borrows! = specialization.BorrowUses();
     list.ArrayList<generics.DefaultCheck> default_checks! = list.ArrayList<generics.DefaultCheck>();
     Bool defaults_checked! = false;
@@ -4750,6 +4751,7 @@ public struct Frontend: Movable {
             local = parameter, inferred = expected == null, in_unsafe = outer.in_unsafe);
         generics.Checked region! = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
             locals.drops.boundaries$.move(), locals.table_origins$.move(), request);
+        region.template.call_layouts = locals.call_layouts$.move();
         region.template.contiguous = locals.contiguous$.move();
         region.template.capture_uses = locals.pending_captures$.move();
         if (!self.collect_calls(p, region.template$.mut_ref(), locals.borrows$.mut_ref())) { self.require_rebuild(); }
@@ -4895,6 +4897,7 @@ public struct Frontend: Movable {
         generics.Checked checked! = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
             locals.drops.boundaries$.move(), locals.table_origins$.move());
         checked.defaults = locals.default_checks$.move();
+        checked.template.call_layouts = locals.call_layouts$.move();
         checked.template.contiguous = locals.contiguous$.move();
         checked.template.capture_uses = locals.pending_captures$.move();
         if !self.templates.get(index).rebuild
@@ -5436,14 +5439,14 @@ public struct Frontend: Movable {
             _ attr = value.attribute(p.ctx$.mut_ref(), p.numbers);
             return if plan.resolve(query, attr) { PlanResult.ready } else { PlanResult.failed };
         }
-        guard site is .call(signature, loc) && func.symbol(p.ctx$.ref(), signature) is .some(symbol)
+        guard site is .call(signature, loc, layout) && func.symbol(p.ctx$.ref(), signature) is .some(symbol)
             && self.symbols.target(symbol) is .function(index) else { return .failed; }
         _ method = self.functions.get(index);
         Declaration target;
         if method.extension is .some(i) && self.extensions.groups.get(i).subject is .some(receiver)
             && p.dependent(receiver) {
             _ actual = mapping.apply(p.ctx$.mut_ref(), receiver);
-            guard self.bound_extension(p, method, actual, loc, mapping) is .some(bound) else {
+            guard self.bound_extension(p, method, actual, loc, layout, mapping) is .some(bound) else {
                 return if self.store.diagnostics.empty() { .rebuild } else { .failed };
             }
             target = bound;
@@ -5476,7 +5479,7 @@ public struct Frontend: Movable {
     /// 重选扩展时保留调用方的可见范围。只有已检查的实参、结果和调用效果仍然适用才复用原操作。
     Declaration? bound_extension(
         Self&! self, convert.Pipeline&! p, Declaration method, ir.Type actual, ir.Location loc,
-        ir.Substitution&! mapping
+        sema.calls.Layout layout, ir.Substitution&! mapping
     ) {
         if (p.dependent(actual)) { return null; }
         _ site = extensions.Lookup(owner = method.owner, name = method.name, location = loc);
@@ -5484,7 +5487,6 @@ public struct Frontend: Movable {
         if (!self.specialize_extensions(p, actual, selected$.mut_ref(), site)) { return null; }
         list.ArrayList<ir.Symbol> heads! = list.ArrayList<ir.Symbol>();
         self.method_groups(p, actual, site, null, selected.slice(), heads$.mut_ref());
-        _ expected = self.contracts.reference_signature(p.ctx$.mut_ref(), method.signature);
         _ unique = heads.len() == 1 && self.symbols.table.next(heads.get(0)) == null;
         overload.Candidates candidates! = overload.Candidates();
         for head in heads.slice() {
@@ -5498,8 +5500,18 @@ public struct Frontend: Movable {
                 if (!f.receiver || !unique && (method.scope != null || f.scope != null)) { return null; }
                 guard self.bound_method(p, method, f, loc, mapping) is .some(target)
                     && target.contract == .absent else { return null; }
-                _ signature = self.contracts.reference_signature(p.ctx$.mut_ref(), target.signature);
-                if (!overload.preserves_call(p.ctx$.mut_ref(), mapping, expected, signature)) { return null; }
+                if (target.owner != method.owner || target.name != method.name)
+                    && !sema.calls.preserves_layout(p.ctx$.ref(), layout, method.parameters, target.parameters) {
+                    return null;
+                }
+                if (!overload.preserves_call(p.ctx$.mut_ref(), mapping, method.signature, target.signature)) {
+                    return null;
+                }
+                _ result = p.ctx.output(p.ctx.signature(target.call), 0);
+                _ borrowed = ownership.loans.width(p.ctx$.ref(), result) != 0;
+                if (!self.contracts.preserves_contract(p.ctx$.mut_ref(), method.signature, target.signature, borrowed)) {
+                    return null;
+                }
                 if (unique) { return target; }
                 candidates.begin(symbol, self.method_priority(p, target));
                 candidates.finish(p.ctx$.mut_ref(), null);
@@ -8224,8 +8236,9 @@ public struct Frontend: Movable {
         }
         _ f = self.functions.get(index);
         list.ArrayList<ir.Value> args! = list.ArrayList<ir.Value>(2);
+        sema.calls.Bindings slots! = sema.calls.Bindings(offset = 0);
         if (!self.arguments(p, body, block, locals, id, call.args, f, args$.mut_ref(),
-            omit_defaults = true)) { return null; }
+            slots$.mut_ref(), omit_defaults = true)) { return null; }
         _ loc = self.location(id);
         ir.Value? message = if args.len() == 2 { args.get(1) } else { null };
         flow.require_valid(p, body, block, args.get(0), loc, .assertion, message);
@@ -11120,19 +11133,14 @@ public struct Frontend: Movable {
         return if group.scope == null { 1 } else { 0 };
     }
 
-    /// 已经完成实参排列的普通方法可以按签名重选。省略参数、具名参数仍需原始实参上下文。
-    Bool rebindable_extension(self, ir.Symbol[]& heads, ast.AstRange args) {
+    /// 选择唯一的扩展声明后，实参顺序与默认表达式由调用操作记录。
+    Bool rebindable_extension(self, ir.Symbol[]& heads) {
         guard heads.length == 1 && self.symbols.table.next(heads[0]) == null
             && self.prototype(self.symbols.target(heads[0])) is .some(index) else { return false; }
         _ f = self.functions.get(index);
         guard f.extension is .some(i) && self.extensions.groups.get(i).scope is .some(scope)
-            && scope.binding != null && f.receiver && f.params.length == args.length + 1
-            && f.contract == .absent else { return false; }
-        for Int n in 0..args.length {
-            guard self.unit().get(self.unit().child_at(args, n)).data is .call_arg(arg)
-                && arg.label == null && !arg.trailing else { return false; }
-        }
-        return true;
+            else { return false; }
+        return scope.binding != null && f.receiver && f.contract == .absent;
     }
 
     /// 结果查询和实际构图使用同一决议。只查询一次各实参的独立类型，实参求值留给选中的调用。
@@ -11149,7 +11157,7 @@ public struct Frontend: Movable {
                 && self.defaults.empty() && self.definition_template() != null && p.dependent(t);
             if (!self.specialize_extensions(p, t, selected$.mut_ref(), site, deferred_call = deferred)) { return null; }
             _ hidden = self.method_groups(p, t, site, qualifier, selected.slice(), heads$.mut_ref());
-            if (deferred && !selected.empty() && !self.rebindable_extension(heads.slice(), call.args)) {
+            if (deferred && !selected.empty() && !self.rebindable_extension(heads.slice())) {
                 self.require_rebuild();
             }
             if (heads.empty()) {
@@ -12052,7 +12060,7 @@ public struct Frontend: Movable {
     Bool arguments(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
         ast.AstId id, ast.AstRange actuals, Declaration f, list.ArrayList<ir.Value>&! args,
-        Bool omit_defaults = false
+        sema.calls.Bindings&! slots, Bool omit_defaults = false
     ) {
         _ offset = args.len();
         _ count = actuals.length + offset;
@@ -12067,7 +12075,6 @@ public struct Frontend: Movable {
                 return self.arity_error(f, id);
             }
         }
-        sema.calls.Bindings slots! = sema.calls.Bindings(offset = offset);
         _ reborrow = f.contract != .absent || self.contracts.has_bounds(f.signature);
         for Int i in 0..actuals.length {
             _ arg = self.unit().child_at(actuals, i);
@@ -12136,13 +12143,18 @@ public struct Frontend: Movable {
             _ op = body.append(p.ctx$.ref(), block$.get(), alloc, empty[..], loc);
             args.add(body.result(op));
         } else if receiver is .some(v) { args.add(v); }
-        if (!self.arguments(p, body, block, locals, id, actuals, f, args$.mut_ref())) {
+        sema.calls.Bindings slots! = sema.calls.Bindings(offset = args.len());
+        if (!self.arguments(p, body, block, locals, id, actuals, f, args$.mut_ref(), slots$.mut_ref())) {
             return null;
         }
         if (!self.prepare_call(p, f, loc)) { return null; }
         ir.Attribute[1] attrs = [f.signature];
         _ op = body.append(p.ctx$.ref(), block$.get(), f.call, args.slice(), loc, attrs[..]);
         if (f.constructor) { return p.take(body, block$.get(), args.get(0), loc); }
+        if (f.extension != null && self.checking_template()) {
+            _ layout = slots.layout(f.params.length);
+            if layout is .named(_) || layout is .defaults { locals.call_layouts.set(op.index, layout); }
+        }
         if !locals.borrows.empty() && f.scope is .some(scope) && scope.binding != null
             && !f.receiver && f.record == null && f.subject == null
             && self.unit().get(id).data is .call(call) {
