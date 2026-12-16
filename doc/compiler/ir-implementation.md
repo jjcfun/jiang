@@ -494,7 +494,9 @@ done
   [定长数组](../../test/rebuild/run/specialization_contiguous_array.jiang)的协议调用通过借用检查后展开为逻辑长度和首地址。
   [显式调用与循环](../../test/rebuild/run/specialization_contiguous_dispatch.jiang)按接收者合并依赖。
   只有循环需要检查优先级更高的 `Sequence` 实现。切换遍历方式时仍需重查。
-  [借用切片](../../test/rebuild/run/specialization_contiguous_slice.jiang)和回调共用签名检查。显式句柄和推导出的裸切片仅在模板不读取整个形参值时共用视图。
+  [内建遍历](../../test/rebuild/run/specialization_contiguous_indexed.jiang)沿用模板的循环控制流。
+  在初始化和借用检查前，循环生成的裸指针索引改为数组位置或切片索引。显式指针访问和用户协议调用保持原语义。
+  [借用切片](../../test/rebuild/run/specialization_contiguous_slice.jiang)和回调共用签名检查。显式句柄和推导出的裸切片仅在模板不读取整个形参值时共用视图。按值传入的切片可通过仅取址的参数槽提供协议接收者。
   重借用允许收窄权限，
   保留哨兵与[来源](../../test/rebuild/fail/specialization_contiguous_conflict.jiang)。
   [元素类型](../../test/rebuild/run/specialization_contiguous_element.jiang)由实参绑定。

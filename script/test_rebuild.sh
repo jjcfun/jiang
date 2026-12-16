@@ -2030,7 +2030,7 @@ grep -q '^core.func.func(.*@width::@instance.*!core.arith.ui<64>' "$work/project
 if grep -Eq 'projection[.]|jiang.sema.param|core[.]param[.]' "$work/projections.core"; then exit 1; fi
 
 # 定长数组只推导一次。普通调用和循环各推导一次，仅切换到序列的实例重查循环。
-for name in array dispatch slice element owner callback; do
+for name in array dispatch slice element owner callback indexed; do
     src="test/rebuild/run/specialization_contiguous_$name.jiang"
     "$JIANGC" --dump-resolution -o "$work/contiguous-$name.ir" "$src"
     "$JIANGC" --dump-core -o "$work/contiguous-$name.core" "$src"
@@ -2044,6 +2044,12 @@ test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/contiguous-slic
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@width' "$work/contiguous-element.ir")" -eq 1
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/contiguous-owner.ir")" -eq 4
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/contiguous-callback.ir")" -eq 2
+
+# 两个循环沿用同一模板。绑定后数组和切片都按原位置访问，不经过裸指针。
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/contiguous-indexed.ir")" -eq 1
+grep -Fq 'core.mem.index(' "$work/contiguous-indexed.core"
+grep -Fq 'core.mem.slice_index(' "$work/contiguous-indexed.core"
+if grep -Fq 'core.mem.pointer_index(' "$work/contiguous-indexed.core"; then exit 1; fi
 
 # 三次调用共用两个常量实例，关联等式在语义阶段完成校验。
 src=test/rebuild/run/associated_const_generic.jiang

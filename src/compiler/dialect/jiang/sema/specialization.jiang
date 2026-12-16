@@ -200,6 +200,8 @@ public struct BorrowGroup: Copyable {
     public Bool declared! = false;
     // 回调签名和协议接收者都可以要求对裸切片进行借用。
     public Bool signature_view! = false;
+    // 只有协议调用隐式取得的视图可以从按值传入的拥有者借出。
+    public Bool receiver_only! = true;
     public Bool inferred_local! = false;
     public Bool direct! = false;
     public Bool projected! = false;
@@ -215,6 +217,7 @@ struct BorrowUser: Copyable {
 /// 局部绑定读取共享视图，直接推导实参时保留已有句柄权限。
 struct BorrowBinding: Copyable {
     ir.Value value;
+    Bool implicit_receiver = false;
     Bool declared! = false;
     Bool inferred_local! = false;
 }
@@ -231,7 +234,15 @@ public struct BorrowUses: Movable {
     public Void record_call(Self&! self, ir.Operation op, Bool inferred) {
         self.calls.set(op.index, if inferred { CallUse.inferred } else { CallUse.declared });
     }
-    public Void record_receiver(Self&! self, ir.Operation op) { self.calls.set(op.index, .receiver); }
+    public Void record_receiver(Self&! self, ir.Body& body, ir.Operation op) {
+        self.calls.set(op.index, .receiver);
+        // 协议显式调用和 for-in 合成调用共用这条路径。保留已登记的显式取址语义。
+        _ v = body.input(op, 0);
+        if !self.bindings.has(v.index) && body.definition(v) is .result(_, _)
+            && body.first_use(v) is .some(edge) && body.use_at(edge).next == null {
+            self.bindings.set(v.index, BorrowBinding(value = v, implicit_receiver = true));
+        }
+    }
 
     /// 同一函数体内展开的默认表达式共享 SSA 编号，只接收该表达式新增的值与调用。
     public Void include_default(
@@ -461,6 +472,7 @@ public struct BorrowGroups: Movable {
         for t in deps.referencing_types() {
             for arg in ctx.arguments(t) {
                 if arg is .type_ref(child) && indices.get(child.index) is .some(n) {
+                    self.groups.mut_ref_at(n$.get()).receiver_only = false;
                     if (func.is_pointer(ctx, t) && func.contract(ctx, t) == null) { continue; }
                     self.groups.mut_ref_at(n$.get()).replaceable = false;
                 }
@@ -477,6 +489,7 @@ public struct BorrowGroups: Movable {
                 group.replaceable = false;
                 continue;
             }
+            if (!binding.implicit_receiver) { group.receiver_only = false; }
             if (view) { group.projected = true; }
             if (binding.declared) { group.declared = true; }
             if (binding.inferred_local) { group.inferred_local = true; }
@@ -934,6 +947,13 @@ public struct ContiguousUse: Copyable {
 
 public struct ContiguousUses: Movable {
     list.ArrayList<ContiguousUse> entries! = list.ArrayList<ContiguousUse>();
+    // 只有循环生成的 ptr 调用能改为安全投影。区域间只合并分派条件，不合并 SSA 编号。
+    public list.ArrayList<ir.Value> addresses! = list.ArrayList<ir.Value>();
+
+    public Void loop(Self&! self, ir.Type receiver, ir.Value address) {
+        self.record(receiver, true);
+        self.addresses.add(address);
+    }
 
     public Void record(Self&! self, ir.Type receiver, Bool iteration) {
         for Int i in 0..self.entries.len() {
@@ -1080,7 +1100,7 @@ public struct Template: Movable {
 
     /// 已绑定的普通实现保留调用，内建数组在借用检查消费完原操作编号后展开。
     public Void record_contiguous(Self&! self, Int site, ir.Type receiver, BorrowUses&! uses) {
-        uses.record_receiver(self.source.operation(self.sites.get(site)));
+        uses.record_receiver(self.source$.ref(), self.source.operation(self.sites.get(site)));
         self.contiguous.record(receiver, false);
         Expansion action = .contiguous;
         self.expansions.add((self.sites.get(site), action));
@@ -1183,7 +1203,7 @@ public struct Template: Movable {
         return true;
     }
 
-    /// 裸切片没有独立布局。只允许已登记的签名借用及其重借用位置。
+    /// 按值接收的切片句柄只能通过已证明只取址的入口槽使用。裸切片仍不能存入槽。
     public Bool view_only(self, ir.Context& ctx, ir.Type formal) {
         Bool found! = false;
         for t in self.dependencies.referencing_types() {
@@ -1204,12 +1224,18 @@ public struct Template: Movable {
             }
         }
         if (!found) { return false; }
-        // 每个投影对应唯一的解引用结果，比较数量即可验证所有位置都被覆盖。
+        // 每个参数槽对应唯一入口值，每个投影对应唯一解引用。两种位置都必须完整覆盖。
         Int slots! = 0;
+        Int inputs! = 0;
         for Int i in 0..self.source.value_count() {
             _ v = self.source.value(i);
             _ t = self.source.type_of(v);
-            if (t == formal) { return false; }
+            if (t == formal) {
+                guard self.source.definition(v) is .argument(entry, _) && entry == self.source.block(0)
+                    && self.source.first_use(v) is .some(u) && self.source.use_at(u).next == null else { return false; }
+                inputs += 1;
+                continue;
+            }
             _ d = ctx.dialect_of(t);
             if (!ctx.is_dialect(d, 0, "jiang.place") || place.element_type(ctx, d, t) != formal) { continue; }
             slots += 1;
@@ -1218,7 +1244,10 @@ public struct Template: Movable {
             _ t = self.source.type_of(item.slot);
             if (place.element_type(ctx, ctx.dialect_of(t), t) == formal) { slots -= 1; }
         }
-        if (slots != 0) { return false; }
+        for item in self.borrows.parameters.slice() {
+            if (item.source == formal) { inputs -= 1; slots -= 1; }
+        }
+        if (slots != 0 || inputs != 0) { return false; }
         for index in self.sites.slice() {
             if (parametric.is_layout(ctx, self.source.name(self.source.operation(index)))) { return false; }
         }
