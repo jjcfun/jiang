@@ -535,6 +535,8 @@ done
   `$.as(T)` 和调用 `unsafe` 函数需要不安全上下文。取址要求已初始化，`$.mut_ptr()` 还要求可写。
   `$.get()` 和 `$.set(value)` 分别生成 `core.mem.read` 和 `core.mem.write`，写入要求可写视图。
   `core.mem.pointer` 取得位置的地址，`core.mem.view` 改变视图，发射到 LLVM 时两者复用原地址。
+  [泛型复合值取址](../../test/rebuild/run/specialization_raw_address.jiang)按操作复核存储类型。数组取址保留投影前的[数组约束](../../test/rebuild/fail/specialization_raw_array_borrow.jiang)。
+  [显式取首元素地址](../../test/rebuild/run/specialization_raw_first.jiang)只检查该位置，[按值读取](../../test/rebuild/fail/specialization_raw_first_read.jiang)还需验证复制能力和借用来源。
   运行期地址可以经机器字与整数互转。见[跨调用写入](../../test/rebuild/run/pointer_view.jiang)和
   [运行期整数地址](../../test/rebuild/run/pointer_number.jiang)。
 - 标量和记录的 `const` 与 `comptime` 通过匿名的 `core.func.initializer` 区域求值。

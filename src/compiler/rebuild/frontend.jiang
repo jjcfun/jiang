@@ -213,6 +213,7 @@ struct FunctionScope: Movable {
     Bool defaults_checked! = false;
     list.ArrayList<captures.Requirement> pending_captures! = list.ArrayList<captures.Requirement>();
     list.ArrayList<generics.TableOrigin> table_origins! = list.ArrayList<generics.TableOrigin>();
+    list.ArrayList<specialization.ArrayAddress> array_addresses! = list.ArrayList<specialization.ArrayAddress>();
     specialization.ContiguousUses contiguous! = specialization.ContiguousUses();
     map.WyHashMap<Int, ir.Symbol> protocols! = map.WyHashMap<Int, ir.Symbol>();
     Int? scope! = null;
@@ -1425,12 +1426,11 @@ public struct Frontend: Movable {
     }
 
     /// 裸指针不能绕过借用契约或复制拥有者。Void 的地址可传递，不能读写或索引。
-    Bool raw_element(Self&! self, convert.Pipeline& p, ir.Type t, specialization.ElementUse? operation = null) {
+    Bool raw_element(Self&! self, convert.Pipeline& p, ir.Type t, Bool has_operation = false) {
         if (!self.copyable(p, t)) { return false; }
-        // 数组取址可能改为首元素投影，只有已确定会生成的操作才能登记元素约束。
-        _ recorded = self.checking_template() && (operation == specialization.ElementUse.allocate
-            && specialization.parameterized_element(p.ctx$.ref(), t)
-            || operation == specialization.ElementUse.address && parametric.parameter_symbol(p.ctx$.ref(), t) != null);
+        // 只有产生实际存储操作的使用点才有可在实例中复核的约束。
+        _ recorded = has_operation && self.checking_template()
+            && specialization.parameterized_element(p.ctx$.ref(), t);
         return self.unborrowed_element(p, t, recorded);
     }
 
@@ -4761,7 +4761,7 @@ public struct Frontend: Movable {
         _ request = generics.Evaluation(expression = id, module_index = self.current, declaration = declaration,
             local = parameter, inferred = expected == null, in_unsafe = outer.in_unsafe);
         generics.Checked region! = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
-            locals.drops.boundaries$.move(), locals.table_origins$.move(), request);
+            locals.drops.boundaries$.move(), locals.table_origins$.move(), locals.array_addresses.slice(), request);
         region.template.call_layouts = locals.call_layouts$.move();
         region.template.contiguous = locals.contiguous$.move();
         region.template.capture_uses = locals.pending_captures$.move();
@@ -4906,7 +4906,7 @@ public struct Frontend: Movable {
         FunctionScope locals!, ownership.initialization.Paths& moves, Int start
     ) {
         generics.Checked checked! = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
-            locals.drops.boundaries$.move(), locals.table_origins$.move());
+            locals.drops.boundaries$.move(), locals.table_origins$.move(), locals.array_addresses.slice());
         checked.defaults = locals.default_checks$.move();
         checked.template.call_layouts = locals.call_layouts$.move();
         checked.template.contiguous = locals.contiguous$.move();
@@ -6431,7 +6431,8 @@ public struct Frontend: Movable {
         _ owned = p.element(t) == null && p.loan_access(t) != true
             && (array || !self.copyable(p, t) || self.needs_place(locals, name, p.loan_access(t) != null));
         // 保存带借用字段的记录，后续投影只读取对应的字段版本。
-        _ carried = p.loan_access(t) == null && ownership.loans.width(p.ctx$.ref(), t) > 0;
+        _ carried = !owned && !mutable_binding && p.loan_access(t) == null
+            && ownership.loans.needs_loan_slot(p.ctx$.ref(), body, value, p.memory.read);
         if (mutable_binding || owned || carried) {
             _ alloc = p.allocate(t, parameter);
             ir.Value[1] init_value = [bound];
@@ -8752,8 +8753,8 @@ public struct Frontend: Movable {
             }
             slot = self.borrow_slot(p, body, block$.get(), locals, base, value);
         }
-        guard self.address_view(p, body, block$.get(), base, slot$.some(), known, mutable, writable, reference)
-            is .some(view) else { return null; }
+        guard self.address_view(p, body, block$.get(), base, slot$.some(), known, mutable, writable, reference,
+            locals.array_addresses$.mut_ref()) is .some(view) else { return null; }
         if reference && self.checking_template() && p.referent(body.type_of(view)) is .some(element)
             && parametric.parameter_symbol(p.ctx$.ref(), element) != null {
             locals.borrows.record(view);
@@ -8794,7 +8795,8 @@ public struct Frontend: Movable {
 
     ir.Value? address_view(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, ast.AstId base, ir.Value slot,
-        ir.Type? known, Bool mutable, Bool writable, Bool reference
+        ir.Type? known, Bool mutable, Bool writable, Bool reference,
+        list.ArrayList<specialization.ArrayAddress>&!? arrays = null
     ) {
         _ loc = self.location(base);
         if reference && known is .some(t) && captures.owner(p.ctx$.ref(), t) is .some(abi) {
@@ -8828,13 +8830,19 @@ public struct Frontend: Movable {
             && p.ctx.prototype(body.name(op)) == p.memory.pointer_index {
             specialization.access_element(p.ctx$.ref(), body, op, p.memory.pointer_index) == element
         } else { false };
-        if (!indexed && self.record_index(p, element) == null && !self.raw_element(p, element, specialization.ElementUse.address)) {
+        if (!indexed && self.record_index(p, element) == null && !self.raw_element(p, element, has_operation = true)) {
             self.unsupported(base);
             return null;
         }
         if known is .some(t) && aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(array) {
             _ ptr = p.pointer_type(array.element, writable);
-            return p.first_pointer(body, block, address, ptr, loc);
+            _ value = p.first_pointer(body, block, address, ptr, loc);
+            if self.checking_template() && specialization.parameterized_element(p.ctx$.ref(), t) {
+                guard arrays$.move() is .some(origins) && body.definition(value) is .result(op, _)
+                    else { self.require_rebuild(); return value; }
+                origins.add(specialization.ArrayAddress(pointer = op, array = t));
+            }
+            return value;
         }
         _ ptr = p.pointer_type(element, mutable);
         _ raw = p.unary(body, block, p.memory.pointer, address, ptr, loc);
@@ -8849,7 +8857,7 @@ public struct Frontend: Movable {
     ) {
         guard self.value_type(p, call.base, locals.record, scope = locals.bindings.slice()) is .some(element)
             else { self.type_error(p, call.base, locals.record); return null; }
-        if (!self.raw_element(p, element, specialization.ElementUse.allocate)) {
+        if (!self.raw_element(p, element, has_operation = true)) {
             self.reject(call.base, "generic_constraint_not_satisfied", "expected a storable buffer element");
             return null;
         }
@@ -11597,6 +11605,7 @@ public struct Frontend: Movable {
         if (result != null) {
             // 默认实参与调用者共享 SSA 编号，循环产生的地址也属于调用者。
             caller.contiguous.include_default(scope.contiguous$.ref());
+            for origin in scope.array_addresses.slice() { caller.array_addresses.add(origin); }
             for use in scope.pending_captures.slice() { caller.pending_captures.add(use); }
             caller.borrows.include_default(scope.borrows$.ref(), body, first_value, first_op);
         }

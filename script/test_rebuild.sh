@@ -2021,7 +2021,7 @@ for item in layout drop; do
 done
 
 # 裸指针读写在模板中保留，绑定后验证具体元素。嵌套调用和编译期区域均只推导一次。
-for item in combined forward region buffer composite; do
+for item in combined forward region buffer composite address first; do
     src="test/rebuild/run/specialization_raw_$item.jiang"
     "$JIANGC" --dump-resolution -o "$work/raw-$item.calls" "$src"
     test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/raw-$item.calls")" -eq 1
