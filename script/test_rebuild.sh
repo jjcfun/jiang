@@ -2029,6 +2029,16 @@ grep -q '^core.func.func(.*@width::@instance.*!core.arith.ui<8>' "$work/projecti
 grep -q '^core.func.func(.*@width::@instance.*!core.arith.ui<64>' "$work/projections.core"
 if grep -Eq 'projection[.]|jiang.sema.param|core[.]param[.]' "$work/projections.core"; then exit 1; fi
 
+# 定长数组只推导一次。普通调用和循环各推导一次，仅切换到序列的实例重查循环。
+for name in array dispatch; do
+    src="test/rebuild/run/specialization_contiguous_$name.jiang"
+    "$JIANGC" --dump-resolution -o "$work/contiguous-$name.ir" "$src"
+    "$JIANGC" --dump-core -o "$work/contiguous-$name.core" "$src"
+    if grep -Eq '[.]bound[.]|core[.]param[.]' "$work/contiguous-$name.core"; then exit 1; fi
+done
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/contiguous-array.ir")" -eq 1
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/contiguous-dispatch.ir")" -eq 3
+
 # 三次调用共用两个常量实例，关联等式在语义阶段完成校验。
 src=test/rebuild/run/associated_const_generic.jiang
 "$JIANGC" --dump-core -o "$work/associated.core" "$src"

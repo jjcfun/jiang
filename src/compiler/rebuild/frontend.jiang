@@ -212,6 +212,7 @@ struct FunctionScope: Movable {
     Bool defaults_checked! = false;
     list.ArrayList<captures.Requirement> pending_captures! = list.ArrayList<captures.Requirement>();
     map.WyHashMap<Int, ast.AstId> table_origins! = map.WyHashMap<Int, ast.AstId>();
+    specialization.ContiguousUses contiguous! = specialization.ContiguousUses();
     map.WyHashMap<Int, ir.Symbol> protocols! = map.WyHashMap<Int, ir.Symbol>();
     Int? scope! = null;
     flow.LoopTargets? loop!;
@@ -4739,6 +4740,7 @@ public struct Frontend: Movable {
             local = parameter, inferred = expected == null, in_unsafe = outer.in_unsafe);
         generics.Checked region! = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
             locals.drops.boundaries$.move(), locals.table_origins$.move(), request);
+        region.template.contiguous = locals.contiguous$.move();
         region.template.capture_uses = locals.pending_captures$.move();
         if (!self.collect_calls(p, region.template$.mut_ref(), locals.borrows$.ref())) { self.require_rebuild(); }
         self.checked.add(region);
@@ -4883,6 +4885,7 @@ public struct Frontend: Movable {
         generics.Checked checked! = generics.Checked(p, body, locals.scopes$.move(), locals.protocols$.move(),
             locals.drops.boundaries$.move(), locals.table_origins$.move());
         checked.defaults = locals.default_checks$.move();
+        checked.template.contiguous = locals.contiguous$.move();
         checked.template.capture_uses = locals.pending_captures$.move();
         if !self.templates.get(index).rebuild
             && (!self.collect_calls(p, checked.template$.mut_ref(), locals.borrows$.ref())
@@ -4906,9 +4909,13 @@ public struct Frontend: Movable {
                 return false;
             }
             guard func.symbol(ctx, signature) is .some(symbol)
-                && self.symbols.target(symbol) is .function(index)
-                && self.functions.get(index).scope is .some(scope) && scope.binding is .some(binding)
-                else { continue; }
+                && self.symbols.target(symbol) is .function(index) else { continue; }
+            _ f = self.functions.get(index);
+            if f.requirement is .some(req) && self.contiguous_trait(p) == self.requirements.get(req).parent {
+                guard f.subject is .some(receiver) else { return false; }
+                template.record_contiguous(i, receiver);
+            }
+            guard f.scope is .some(scope) && scope.binding is .some(binding) else { continue; }
             template.dependencies.query(ctx, binding.application.arguments);
         }
         return template.collect_storage(ctx, p.resolution.matcher$.ref(), uses, p.borrow, p.deref, p.parameter_op());
@@ -4926,6 +4933,7 @@ public struct Frontend: Movable {
             guard checked.template.evaluation_at(p.ctx$.ref(), i) is .some(site) else { continue; }
             _ region = self.checked.ref_at(site.region).template$.ref();
             checked.template.storage.merge(region.storage$.ref());
+            checked.template.contiguous.merge(region.contiguous$.ref());
             for step in region.type_projections.slice() {
                 p.resolution.matcher.collect_projection(step.result, checked.template.type_projections$.mut_ref());
             }
@@ -5223,6 +5231,26 @@ public struct Frontend: Movable {
         return self.method_table(p, id, decl, t, table, provider);
     }
 
+    /// 先核对模板的遍历选择。定长数组的显式方法可原地展开，切换至序列则要重建循环。
+    Bool retains_contiguous(
+        Self&! self, convert.Pipeline&! p, Int index, ir.Substitution&! mapping
+    ) {
+        for Int i in 0..self.checked.ref_at(index).template.contiguous.count() {
+            _ use = self.checked.ref_at(index).template.contiguous.get(i);
+            _ actual = mapping.apply(p.ctx$.mut_ref(), use.receiver);
+            if (p.dependent(actual)) { return false; }
+            if (sema.contiguous_element(p.ctx$.ref(), actual) != null) {
+                if (use.iteration || aggregate.ArrayType.decode(p.ctx$.ref(), actual) == null) { return false; }
+                continue;
+            }
+            if (!use.iteration) { continue; }
+            guard self.graph.core_traits is .some(owner)
+                && self.symbols.local(p.ctx$.ref(), owner, null, "Sequence") is .some(seq) else { return false; }
+            if (self.dispatch_provider(p, actual, seq, null) != null) { return false; }
+        }
+        return true;
+    }
+
     PlanResult resolve_plan(
         Self&! self, convert.Pipeline&! p, Int index, specialization.Plan&! plan,
         ir.Substitution&! mapping, ir.Symbol? instance = null
@@ -5344,6 +5372,10 @@ public struct Frontend: Movable {
         Declaration target;
         if method.subject is .some(t) {
             _ actual = mapping.apply(p.ctx$.mut_ref(), t);
+            if aggregate.ArrayType.decode(p.ctx$.ref(), actual) != null && method.requirement is .some(req)
+                && self.contiguous_trait(p) == self.requirements.get(req).parent {
+                return plan.resolve(signature, signature);
+            }
             guard self.dispatch(p, method, actual, symbol, loc, mapping) is .some(impl) else { return false; }
             target = impl;
         } else if method.record is .some(record) && self.records.ref_at(record).t is .some(owner)
@@ -5509,6 +5541,7 @@ public struct Frontend: Movable {
         _ definition = self.checked.ref_at(checked);
         if (definition.loans.recheck(p.ctx$.mut_ref(), mapping)) { return false; }
         for Int i in 0..definition.template.expansion_count() {
+            if definition.template.expansion(i)[1] is .contiguous { continue; }
             guard definition.template.destroy_element(p.ctx$.mut_ref(), mapping, i) is .some(t)
                 && !p.dependent(t) && !self.needs_drop(p, t) else { return false; }
         }
@@ -5611,6 +5644,7 @@ public struct Frontend: Movable {
             self.checked.ref_at(checked).template$.ref(), items, if parameter == null { f.signature } else { null });
         plan.borrows = borrows$.move();
         ir.Substitution mapping! = ir.Substitution(plan.arguments.inherited());
+        if (!self.retains_contiguous(p, checked, mapping$.mut_ref())) { return null; }
         _ initial = self.checked.ref_at(checked).template.storage$.ref();
         _ issue = initial.mismatch(p.ctx$.mut_ref(), mapping$.mut_ref());
         if (!self.check_literals(issue)) { return failed; }
@@ -8343,19 +8377,6 @@ public struct Frontend: Movable {
         return null;
     }
 
-    ir.Value first_pointer(
-        self, convert.Pipeline&! p, ir.Body&! body, ir.Block block, ir.Value base, ir.Type ptr, ir.Location loc
-    ) {
-        _ zero = p.constant(body, block, p.word, 0, loc);
-        if p.element(body.type_of(base)) is .some(t)
-            && sema.DependentArray.decode(p.ctx$.ref(), t) is .some(a) {
-            _ slot = p.dependent_index(body, block, base, zero, a.element, loc);
-            return p.unary(body, block, p.memory.pointer, slot, ptr, loc);
-        }
-        _ first = p.index_address(body, block, base, zero, loc);
-        return p.unary(body, block, p.memory.pointer, first, ptr, loc);
-    }
-
     /// 有位置的绑定沿用原地址。不可变 SSA 值在取址处物化为只读单元。
     ir.Value? take_address(
         Self&! self, convert.Pipeline&! p, ir.Body&! body, ir.Block&! block, FunctionScope&! locals,
@@ -8374,7 +8395,7 @@ public struct Frontend: Movable {
                 return null;
             }
             _ ptr = p.pointer_type(view.element, writable);
-            return self.first_pointer(p, body, block$.get(), value, ptr, loc);
+            return p.first_pointer(body, block$.get(), value, ptr, loc);
         }
         // 裸指针的共享取址保留指针值，独占取址借用指针所在的槽。
         if reference && known is .some(t) && (p.loan_access(t) != null || !writable && p.pointer(t) != null) {
@@ -8500,7 +8521,7 @@ public struct Frontend: Movable {
         }
         if known is .some(t) && aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(array) {
             _ ptr = p.pointer_type(array.element, writable);
-            return self.first_pointer(p, body, block, address, ptr, loc);
+            return p.first_pointer(body, block, address, ptr, loc);
         }
         _ ptr = p.pointer_type(element, mutable);
         _ raw = p.unary(body, block, p.memory.pointer, address, ptr, loc);
@@ -10577,7 +10598,7 @@ public struct Frontend: Movable {
             } else {
                 address = self.addressable(p, body, block$.get(), slot, loc);
             }
-            value = self.first_pointer(p, body, block$.get(), address, result, loc);
+            value = p.first_pointer(body, block$.get(), address, result, loc);
         }
         if (!temporary) { return value; }
         return self.finish_receiver(p, body, block, id, slot, value);
@@ -10642,7 +10663,6 @@ public struct Frontend: Movable {
         }
         if f.requirement is .some(index) && self.contiguous_trait(p) == self.requirements.get(index).parent {
             locals.protocols.set(id.index, self.requirements.get(index).parent);
-            self.require_rebuild();
         }
         if (f.constructor) {
             self.reject(name, "unresolved_member_for_type", "constructor requires a type");
@@ -11091,7 +11111,8 @@ public struct Frontend: Movable {
         self.defaults.pop();
         if (!self.store.diagnostics.empty()) { return null; }
         // 局部名字和声明来源属于被调方，借用及消费它的调用属于正在构造的函数体。
-        if (!scope.table_origins.empty() || !scope.protocols.empty() || !scope.pending_captures.empty()) {
+        if (!scope.table_origins.empty() || !scope.protocols.empty()
+            || scope.contiguous.count() != 0 || !scope.pending_captures.empty()) {
             self.require_rebuild();
         }
         return result;
@@ -12241,8 +12262,6 @@ public struct Frontend: Movable {
         list.ArrayList<ir.Parameter> providers! = list.ArrayList<ir.Parameter>();
         if (!self.satisfies(p, t, required, providers$.mut_ref(), self.location(id))) { return null; }
         if parametric.parameter_symbol(p.ctx$.ref(), t) is .some(param) {
-            // 连续存储的内建实现可能直接改写为数组或切片操作。
-            if (self.contiguous_trait(p) == symbol) { self.require_rebuild(); }
             guard self.requirement_method(p, t, param, name, symbol) is .function(fn) else { return null; }
             return self.functions.get(fn);
         }
@@ -12295,6 +12314,7 @@ public struct Frontend: Movable {
             }
             return null;
         }
+        if (parametric.parameter_symbol(p.ctx$.ref(), t) != null) { locals.contiguous.record(t, true); }
         _ loc = self.location(expr);
         guard self.loop_storage(p, body, block$.get(), locals, base, loc) is .some(source)
             && self.protocol_call(p, body, block, locals, expr, source, pointer) is .some(address)
@@ -13007,6 +13027,10 @@ public struct Frontend: Movable {
             _ site = self.checked.ref_at(checked).template.expansion(i);
             _ op = body.operation(site[0]);
             if site[1] is .box_fields { removed.add(op); continue; }
+            if site[1] is .contiguous {
+                if (!p.expand_contiguous(body, op, removed$.mut_ref())) { return false; }
+                continue;
+            }
             _ loc = body.location(op);
             ir.Block block! = body.parent_block(op)$.some();
             _ tail = body.detach_before(op);
@@ -13030,6 +13054,7 @@ public struct Frontend: Movable {
             body.append_suffix(block, tail);
             removed.add(op);
         }
+        if (removed.empty()) { return true; }
         if (!body.erase(p.ctx$.mut_ref(), removed.slice()) || ir.verify(p.ctx$.ref(), body) != null) {
             return self.reject_at(body.location(body.root()), "invalid_function", "invalid specialized operations");
         }
