@@ -2550,7 +2550,32 @@ grep -Eq 'call i64 @[.]jiang[.]f[0-9]+[(]i64 %v[0-9]+[)]' "$work/effect.ll"
 if grep -Fq 'core.func.unsafe' "$work/effect.ll"; then exit 1; fi
 
 # 两个源码声明共享一个外部链接名，直接调用和函数取址都保留调用效果。
+# 显式接收者按声明类型检查。通过只读引用写字段必须失败。
+cat >"$work/receiver.jiang" <<'JIANG'
+struct A {
+    Int n!;
+    Int get(A& self) { self.n }
+    Void set(A&! self, Int n) { self.n = n; }
+    Int take(A self) { self.n }
+}
+Int main() {
+    A a! = A(n = 40);
+    a.set(42);
+    assert(a.get() == 42);
+    a.take()
+}
+JIANG
+"$JIANGC" --check "$work/receiver.jiang"
+sed 's/set(A&!/set(A\&/' "$work/receiver.jiang" >"$work/readonly.jiang"
+if "$JIANGC" --check "$work/readonly.jiang" 2>"$work/readonly.err"; then exit 1; fi
+grep -Fxq immutable_assignment_target "$work/readonly.err"
+
 src_extern=test/rebuild/run/extern_shared.jiang
+# 单条声明与声明块中的函数均在请求上发布自己的签名，即使链接名相同。
+"$JIANGC" --dump-resolution "$src_extern" >"$work/extern.resolution"
+for name in labs second; do
+    grep -Eq "sema[.]declared.*#core[.]func[.]signature<@${name}," "$work/extern.resolution"
+done
 for stage in sema core llvm; do
     "$JIANGC" --dump-"$stage" -o "$work/extern.$stage" "$src_extern"
     test "$(grep -Ec '^[a-z.]+[.]func[(][)] .*#core.func.unsafe, @.abi::@labs>' "$work/extern.$stage")" -eq 2
