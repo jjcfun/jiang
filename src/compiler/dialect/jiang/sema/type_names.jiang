@@ -4,6 +4,8 @@
 
 import ir;
 import parametric;
+alias generics = import "./generics.jiang";
+alias constraints = import "./constraints.jiang";
 import loan_types;
 import arith;
 import mem;
@@ -54,12 +56,54 @@ Void dump_base(ir.Context& ctx, source.TypeExpr t, std.StringBuilder&! text) {
         text.append(")");
         return;
     }
-    guard t.base is .name(name) else { return; }
-    _ parts = ctx.arguments(name.path);
+    ir.Attribute path;
+    if t.base is .name(name) { path = name.path; }
+    else if t.base is .application(name, _) { path = name.path; }
+    else { return; }
+    _ parts = ctx.arguments(path);
     for Int i in 0..parts.length {
         if (i != 0) { text.append("."); }
         if parts[i] is .attribute(label) { text.append(ctx.attribute_name(label)); }
     }
+    if t.base is .application(_, args) {
+        text.append("<");
+        for Int i in 0..args.count {
+            if (i != 0) { text.append(", "); }
+            dump(ctx, args.field(ctx, i).value, text);
+        }
+        text.append(">");
+    }
+}
+
+Bool occurs(ir.Context& ctx, ir.Type t, ir.Type parameter) {
+    if (t == parameter) { return true; }
+    for arg in ctx.arguments(t) {
+        if arg is .type_ref(child) && occurs(ctx, child, parameter) { return true; }
+    }
+    return false;
+}
+
+/// 只替换已检查的记录类型。字段、名义实参和嵌套聚合共用一次 IR 替换。
+@life()
+public ir.Type@Issue instantiate(
+    ir.Context&! ctx, shapes.Table&! layouts, ir.Type pattern, generics.Instance binding, ir.Location site
+) {
+    _ app = binding.application;
+    for Int i in 0..app.actuals(ctx).length {
+        guard ctx.arguments(app.declaration)[i + 1] is .symbol_ref(symbol)
+            && app.argument(ctx, i) is .type_ref(t) else {
+            throw Issue(location = site, code = "unsupported_generic_parameter");
+        }
+        layouts.ensure(ctx, t);
+        _ required = constraints.Bounds.transfer(ctx, symbol);
+        _ actual = constraints.Bounds(movable = layouts.movable(t), copyable = layouts.copyable(t));
+        if (!required.accepts(ctx, actual) || required.copyable == false && actual.copyable == null) {
+            throw Issue(location = site, code = "generic_constraint_not_satisfied");
+        }
+    }
+    _ result = binding.result_type(ctx, pattern);
+    layouts.ensure(ctx, result);
+    return result;
 }
 
 /// 每个名字保存指向声明的索引。多条导入路径共享同一条类型查询及其绑定结果。
@@ -80,7 +124,8 @@ struct Binding: Copyable {
 
 enum Step: Copyable {
     expression(source.TypeExpr value, ir.Location site, ir.Symbol? scope),
-    lookup(ir.Attribute path, ir.Location site, Bool declaration),
+    lookup(ir.Attribute path, ir.Location site, Bool declaration, Bool allow_pattern),
+    apply(source.TypeList items, ir.Location site),
     product(Int count),
     array(Int length),
     view(Bool writable),
@@ -156,7 +201,7 @@ public struct Names: Movable {
         _ args! = small.SmallVector<ir.Parameter>();
         for part in parts { args.add(.attribute(part)); }
         _ path = ctx.attribute(source.dialect(ctx), "path", args.slice());
-        _ t = try self.evaluate(ctx, resolution, modules, .lookup(path, loc, false)) catch issue { throw issue; };
+        _ t = try self.evaluate(ctx, resolution, modules, .lookup(path, loc, false, true)) catch issue { throw issue; };
         return t;
     }
 
@@ -164,7 +209,7 @@ public struct Names: Movable {
         Self&! self, ir.Context&! ctx, members.Resolution&! resolution, symbols.Symbols& modules,
         ir.Attribute name, ir.Location loc
     ) {
-        _ t = try self.evaluate(ctx, resolution, modules, .lookup(name, loc, true)) catch issue { throw issue; };
+        _ t = try self.evaluate(ctx, resolution, modules, .lookup(name, loc, true, true)) catch issue { throw issue; };
         return t;
     }
 
@@ -217,11 +262,49 @@ public struct Names: Movable {
                 _ start = values.len() - count;
                 _ fields = values.slice()[start..values.len()];
                 _ def = self.nominals.find(symbol)$.some();
-                _ t = aggregate.record(ctx, symbol, fields);
+                ir.Type t;
+                if def.generic is .some(decl) {
+                    _ args! = small.SmallVector<ir.Type>();
+                    _ n = ctx.arguments(decl).length;
+                    for Int i in 1..n {
+                        if ctx.arguments(decl)[i] is .symbol_ref(param) {
+                            _ t = parametric.type_parameter(ctx, param);
+                            Bool used! = false;
+                            for field in fields { if (occurs(ctx, field, t)) { used = true; break; } }
+                            if (!used) {
+                                throw Issue(location = def.location, code = "unused_nominal_type_parameter");
+                            }
+                            args.add(t);
+                        }
+                    }
+                    t = aggregate.record(ctx, symbol, fields, parameters = args.slice());
+                } else { t = aggregate.record(ctx, symbol, fields); }
                 if self.lifetimes.record(ctx, t, def.record, fields) is .some(code) {
                     throw Issue(location = def.location, code = code);
                 }
                 self.nominals.finish(ctx, resolution, symbol, t);
+                values.truncate(start);
+                values.add(t);
+                continue;
+            }
+            if step is .apply(items, site) {
+                _ start = values.len() - items.count - 1;
+                _ pattern = values.get(start);
+                guard aggregate.identity(ctx, pattern) is .some(symbol)
+                    && self.nominals.find(symbol) is .some(def) && def.generic is .some(decl)
+                    && self.nominals.layout(ctx, resolution, symbol) == pattern
+                    && generics.Instance.bind(ctx, decl, values.slice()[start + 1..]) is .some(binding) else {
+                    throw Issue(location = site, code = "generic_arg_arity_mismatch");
+                }
+                if (def.record.regions != null) {
+                    for Int i in 0..items.count {
+                        if (items.field(ctx, i).name != null) {
+                            throw Issue(location = site, code = "generic_lifetime_name_region_conflict");
+                        }
+                    }
+                }
+                _ t = try instantiate(ctx, self.lifetimes$.mut_ref(), pattern, binding, site)
+                    catch issue { throw issue; };
                 values.truncate(start);
                 values.add(t);
                 continue;
@@ -274,6 +357,22 @@ public struct Names: Movable {
                     }
                     continue;
                 }
+                if expr.base is .application(name, items) {
+                    if items.duplicate(ctx, loc.source) is .some(duplicate) {
+                        throw Issue(location = duplicate, code = "duplicate_generic_lifetime_name");
+                    }
+                    pending.add(.apply(items, site));
+                    Int i! = items.count;
+                    while i > 0 {
+                        i -= 1;
+                        guard items.child(ctx, i) is .some(child) else {
+                            throw Issue(location = site, code = "unsupported_generic_parameter");
+                        }
+                        pending.add(.expression(child, site, scope));
+                    }
+                    pending.add(.lookup(name.path, site, false, true));
+                    continue;
+                }
                 guard expr.count == 0 && expr.base is .name(name) && !name.contextual else {
                     throw Issue(location = site, code = "unsupported_type");
                 }
@@ -286,10 +385,10 @@ public struct Names: Movable {
                     values.add(t);
                     continue;
                 }
-                pending.add(.lookup(name.path, site, false));
+                pending.add(.lookup(name.path, site, false, false));
                 continue;
             }
-            guard step is .lookup(path, at, declaration) else { assert(false); continue; }
+            guard step is .lookup(path, at, declaration, allow_pattern) else { assert(false); continue; }
             Int owner! = modules.owner_at(at);
             ir.Attribute name! = path;
             Bool external! = false;
@@ -324,6 +423,9 @@ public struct Names: Movable {
             _ entry = self.entries.get(binding.index);
             if entry.definition is .record(symbol) {
                 _ def = self.nominals.find(symbol)$.some();
+                if (!allow_pattern && def.generic != null) {
+                    throw Issue(location = at, code = "generic_arg_arity_mismatch");
+                }
                 if self.nominals.layout(ctx, resolution, symbol) is .some(t) {
                     values.add(t);
                     continue;
@@ -336,7 +438,7 @@ public struct Names: Movable {
                 while i > 0 {
                     i -= 1;
                     _ expr = def.record.field_type(ctx, i)$.some();
-                    pending.add(.expression(expr, def.location, null));
+                    pending.add(.expression(expr, def.location, symbol));
                 }
                 continue;
             }
@@ -363,7 +465,7 @@ public struct Names: Movable {
             _ site = resolution.graph.location(op);
             if (expression) {
                 pending.add(.expression(source.TypeExpr.decode(ctx, rhs_path)$.some(), site, null));
-            } else { pending.add(.lookup(rhs_path, site, false)); }
+            } else { pending.add(.lookup(rhs_path, site, false, false)); }
         }
         assert(values.len() == 1);
         return values.get(0);

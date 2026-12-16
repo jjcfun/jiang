@@ -93,7 +93,24 @@ cases="$cases|function/fail/empty_array_call_unbound_generic|lifetime/fail/local
 cases="$cases|ownership/fail/(copyable_field_requires_copyable|copyable_requires_movable|default_nominal_requires_move)"
 cases="$cases|ownership/fail/(movable_field_requires_movable|movable_trait_does_not_imply_copyable)"
 cases="$cases|ownership/fail/(move_before_ref_last_use|non_movable_value_transfer|ownership_non_movable_field_transfer)"
+cases="$cases|generic/fail/generic_type_arg_arity_mismatch"
+cases="$cases|lifetime/check/generic_(borrow_shape|explicit_region_positional_binding|outlives_structural_shape)"
+cases="$cases|lifetime/check/generic_region_(field_binding|shape_substitution)"
+cases="$cases|lifetime/check/structural_generic_(composition|lifetime_name|nested_lifetime_name|shape)"
+cases="$cases|lifetime/fail/(duplicate_generic_lifetime_name|empty_generic_region_contract|phantom_generic_lifetime_name)"
+cases="$cases|lifetime/fail/generic_(borrow_shape_local_escape|nominal_field_lifetime_relation)"
+cases="$cases|lifetime/fail/generic_(outlives_structural_shape_escape|region_outlives_violation)"
+cases="$cases|lifetime/fail/inferred_region_(missing_binding|parameter_order)"
+cases="$cases|lifetime/fail/structural_generic_(lifetime_name_escape|occurrence_wrong_origin)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
+
+"$JIANGC" --emit-llvm -o "$work/nominal.ll" test/rebuild/run/direct_ir_nominal_nested.jiang
+grep -Fq 'define internal { { i64 } }' "$work/nominal.ll"
+if grep -Fq 'core.generic' "$work/nominal.ll"; then exit 1; fi
+if "$JIANGC" --function main --check test/rebuild/fail/direct_ir_nominal_escape.jiang >"$work/escape" 2>&1; then
+    exit 1
+fi
+grep -Fxq borrowed_value_escape "$work/escape"
 
 generic=test/rebuild/run/direct_ir_generic.jiang
 "$JIANGC" --dump-resolution -o "$work/generic.graph" "$generic"

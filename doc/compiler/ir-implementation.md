@@ -51,7 +51,15 @@
 布尔调用使用独立实现，未调用函数中的元组实例不进入 LLVM 文本。
 [类型依赖检查](../../src/compiler/dialect/core/generic/expansion.jiang)允许同类型递归，
 拒绝沿调用环不断嵌套类型的替换。阶段转储展示声明上的方言转换，查看实际发射的实例用 `--emit-llvm`。
-泛型记录、常量形参、用户定义 Trait 约束及完整的泛型借用形状替换尚未接入此入口。
+常量形参、用户定义 Trait 约束及完整的泛型借用形状替换尚未接入此入口。
+
+[泛型结构体](../../src/compiler/dialect/jiang/sema/type_names.jiang)在声明作用域绑定字段，保存参数化记录类型。
+`core.aggregate` 以声明符号和有序类型实参标识实例，构造和字段访问共用同一份字段布局。
+[嵌套实例](../../test/rebuild/run/direct_ir_nominal_nested.jiang)直接替换类型图。
+省略构造器实参时，沿语法 IR 使用边查询局部标注、赋值目标、返回类型、调用参数或外层字段。
+[没有期望类型](../../test/rebuild/fail/direct_ir_nominal_context_missing.jiang)时报告 `generic_initializer_requires_context`。
+0.6.1 对[显式构造](../../test/rebuild/fail/direct_ir_nominal_bound.jiang)放行了不满足 `Copyable` 的实参，
+在相同类型出现在函数签名时拒绝它。新入口在两处都检查约束。
 
 [文件加载](../../src/compiler/rebuild/inputs.jiang)按导入边遍历源码，规范路径对应唯一文件身份。
 `alias dep = import "lib.jiang";` 和 `import dep = "lib.jiang";` 产生相同的语法操作。
@@ -117,7 +125,11 @@
 同类型引用整体转发会携带内部来源。显式指定 `return.a` 时单独核对内部来源。
 0.6.1 放行[交换了两个声明来源却原样返回引用](../../test/rebuild/fail/direct_ir_life_reference.jiang)的实现。
 新入口按独立投影检查，报告 `return_lifetime_source_not_allowed`，此项行为差异仍需复核。
-泛型 region、字段位置的多来源绑定、任意嵌套 Shape 的结构兼容性仍待接入。
+[泛型记录的公开位置](../../test/lang/lifetime/check/structural_generic_composition.jiang)按类型形参区分，
+相同类型实参可以保留不同的借用来源。显式 `@region(a)` 始终保留一个公开位置，
+[`@region(a: T)`](../../test/lang/lifetime/check/generic_region_shape_substitution.jiang)随实参展开。
+函数契约和记录字段共用物理位置展开规则。参数化区域的默认来源、字段位置的多来源绑定和任意嵌套
+Shape 的结构兼容性仍待完善。
 
 [数组和切片](../../src/compiler/dialect/jiang/sema/arrays.jiang)支持固定长度、局部绑定 `T[_]`、
 数组字面量、切片长度和半开区间。合法的字面量下标在借用检查前形成精确投影。

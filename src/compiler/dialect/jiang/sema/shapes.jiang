@@ -14,6 +14,30 @@ alias map = import "../../../support/map.jiang";
 alias list = import "../../../support/list.jiang";
 alias string = import "../../../support/string.jiang";
 
+/// 数组只推导一次元素类型，展开契约时按长度重复。引用和切片在元素前各占一个地址位置。
+public struct Elements: Copyable {
+    public ir.Type formal;
+    public ir.Type actual;
+    public Int length = 1;
+    public Int prefix = 0;
+}
+
+public Elements? elements(ir.Context& ctx, ir.Type formal, ir.Type actual) {
+    if aggregate.ArrayType.decode(ctx, formal) is .some(a) {
+        guard aggregate.ArrayType.decode(ctx, actual) is .some(b)
+            && a.length == b.length && a.sentinel == b.sentinel else { return null; }
+        return Elements(formal = a.element, actual = b.element, length = a.length);
+    }
+    if mem.Slice.decode(ctx, formal) is .some(a) {
+        guard mem.Slice.decode(ctx, actual) is .some(b) && (!a.writable || b.writable) else { return null; }
+        return Elements(formal = a.element, actual = b.element, prefix = 1);
+    }
+    if loan_types.referent(ctx, formal) is .some(a) && loan_types.referent(ctx, actual) is .some(b) {
+        return Elements(formal = a, actual = b, prefix = 1);
+    }
+    return null;
+}
+
 public struct Relation: Copyable {
     public Int target;
     public Int origin;
@@ -27,6 +51,7 @@ struct Layout: Movable {
     Bool readable! = true;
     list.ArrayList<Int> slots! = list.ArrayList<Int>();
     ir.Attribute? names! = null;
+    list.ArrayList<Projection> regions! = list.ArrayList<Projection>();
     list.ArrayList<Relation> edges! = list.ArrayList<Relation>();
 
     Void inherit(Self&! self, Layout& child) {
@@ -75,10 +100,58 @@ Int? position(ir.Context& ctx, ir.Attribute decl, ir.Attribute name) {
 public struct Projection: Copyable {
     public Int start;
     public Int count;
+    public ir.Type? parameter = null;
 }
 
 public struct Table: Movable {
+    public Bool expand(
+        self, ir.Context& ctx, list.ArrayList<Projection>&! spans, ir.Type formal, ir.Type actual, Int offset
+    ) {
+        if (parametric.parameter_symbol(ctx, formal) != null) {
+            spans.add(Projection(start = offset, count = self.width(actual), parameter = formal));
+            return true;
+        }
+        if (formal == actual && self.width(formal) == 0 && aggregate.identity(ctx, formal) == null) { return true; }
+        if (formal == actual && aggregate.product_size(ctx, formal) == null && elements(ctx, formal, actual) == null) {
+            for Int i in 0..self.width(formal) {
+                spans.add(Projection(start = offset + i, count = 1));
+            }
+            return true;
+        }
+        if elements(ctx, formal, actual) is .some(pair) {
+            if (pair.prefix > 0) { spans.add(Projection(start = offset, count = 1)); }
+            if (self.width(pair.formal) == 0) { return true; }
+            _ stride = self.width(pair.actual);
+            for Int i in 0..pair.length {
+                _ start = offset + pair.prefix + i * stride;
+                if (!self.expand(ctx, spans, pair.formal, pair.actual, start)) { return false; }
+            }
+            return true;
+        }
+        guard aggregate.product_size(ctx, formal) is .some(n) && aggregate.product_size(ctx, actual) == n
+            && aggregate.identity(ctx, formal) == aggregate.identity(ctx, actual)
+            else { return false; }
+        Int start! = offset;
+        for Int i in 0..n {
+            _ a = aggregate.element(ctx, formal, i)$.some();
+            _ b = aggregate.element(ctx, actual, i)$.some();
+            if (!self.expand(ctx, spans, a, b, start)) { return false; }
+            start += self.width(b);
+        }
+        return true;
+    }
+
+    map.WyHashMap<Int, ir.Type> patterns! = map.WyHashMap<Int, ir.Type>();
     map.WyHashMap<Int, Layout> entries! = map.WyHashMap<Int, Layout>();
+
+    ir.Type? shape_parameter(ir.Context& ctx, ir.Type t, ir.Attribute label) {
+        guard aggregate.applied(ctx, t) is .some(key) else { return null; }
+        for item in ctx.arguments(key)[1..] {
+            if item is .type_ref(arg) && parametric.parameter_symbol(ctx, arg) is .some(symbol)
+                && string.equal(ctx.symbol_name(symbol), ctx.attribute_name(label)) { return arg; }
+        }
+        return null;
+    }
 
     public Relation[]&? relations(self, ir.Type t) {
         guard self.entries.get(t.index) is .some(layout) && !layout.edges.empty() else { return null; }
@@ -116,9 +189,18 @@ public struct Table: Movable {
                 if (!found) { return null; }
                 continue;
             }
-            guard step + 1 == path.length && self.entries.get(t.index) is .some(layout)
-                && layout.names is .some(names) && position(ctx, names, name) is .some(index) else { return null; }
-            return Projection(start = start + index, count = 1);
+            guard self.entries.get(t.index) is .some(layout) else { return null; }
+            if layout.names is .some(names) {
+                guard step + 1 == path.length && position(ctx, names, name) is .some(index) else { return null; }
+                _ region = layout.regions.get(index);
+                return Projection(start = start + region.start, count = region.count);
+            }
+            guard expr.base is .application(_, args) && args.index_of(ctx, ctx.attribute_name(name)) is .some(index)
+                && index < layout.regions.len() && layout.regions.get(index).parameter is .some(child)
+                && args.child(ctx, index) is .some(next) else { return null; }
+            start += layout.regions.get(index).start;
+            t = child;
+            expr = next;
         }
         return Projection(start = start, count = self.count(t));
     }
@@ -159,6 +241,76 @@ public struct Table: Movable {
         return layout.movable;
     }
 
+    // 结构化记录以形参顺序公开来源。同一形参重复作为字段时共享一组公开位置。
+    Void structural(self, ir.Context& ctx, ir.Type pattern, ir.Type t, Layout&! layout) {
+        _ formal = ctx.arguments(aggregate.applied(ctx, pattern)$.some());
+        _ actual = ctx.arguments(aggregate.applied(ctx, t)$.some());
+        _ spans! = list.ArrayList<Projection>();
+        if (!self.expand(ctx, spans$.mut_ref(), pattern, t, 0)) { return; }
+        Int start! = 0;
+        for Int i in 1..formal.length {
+            guard formal[i] is .type_ref(param) && actual[i] is .type_ref(arg) else { return; }
+            _ n = self.count(arg);
+            layout.regions.add(Projection(start = start, count = n, parameter = arg));
+            for part in spans.slice() {
+                if (part.parameter != param) { continue; }
+                for Int j in 0..part.count { layout.slots.set(part.start + j, start + self.slot(arg, j)); }
+            }
+            start += n;
+        }
+        for part in spans.slice() {
+            if (part.parameter != null) { continue; }
+            for Int i in 0..part.count {
+                layout.slots.set(part.start + i, start);
+                start += 1;
+            }
+        }
+        layout.count = start;
+    }
+
+    // 显式 region 的宽度来自声明，固定区域始终占一个位置。仅参数化区域随类型实参展开。
+    Void specialize(self, ir.Context& ctx, ir.Type pattern, ir.Type t, Layout&! layout) {
+        _ original = self.entries.get(pattern.index)$.some();
+        if (original.names == null) { self.structural(ctx, pattern, t, layout); return; }
+        layout.names = original.names;
+        _ formal = ctx.arguments(aggregate.applied(ctx, pattern)$.some());
+        _ actual = ctx.arguments(aggregate.applied(ctx, t)$.some());
+        layout.count = 0;
+        for region in original.regions.slice() {
+            ir.Type? shape! = null;
+            if region.parameter is .some(param) {
+                for Int i in 1..formal.length {
+                    if formal[i] == ir.Parameter.type_ref(param) && actual[i] is .type_ref(arg) { shape = arg; break; }
+                }
+            }
+            _ n = if shape is .some(arg) { self.count(arg) } else { 1 };
+            layout.regions.add(Projection(start = layout.count, count = n, parameter = shape));
+            layout.count += n;
+        }
+        _ spans! = list.ArrayList<Projection>();
+        if (!self.expand(ctx, spans$.mut_ref(), pattern, t, 0)) { return; }
+        for Int i in 0..spans.len() {
+            _ span = spans.get(i);
+            _ region = layout.regions.get(original.slots.get(i));
+            for Int j in 0..span.count {
+                _ offset = if region.parameter is .some(arg) { self.slot(arg, j) } else { 0 };
+                layout.slots.set(span.start + j, region.start + offset);
+            }
+        }
+        for edge in original.edges.slice() {
+            _ src = spans.get(edge.origin);
+            _ dst = spans.get(edge.target);
+            for Int i in 0..src.count {
+                for Int j in 0..dst.count {
+                    if (original.slots.get(edge.origin) == original.slots.get(edge.target)
+                        && layout.slots.get(src.start + i) != layout.slots.get(dst.start + j)) { continue; }
+                    layout.edges.add(Relation(origin = src.start + i, target = dst.start + j));
+                }
+            }
+        }
+        layout.close();
+    }
+
     /// 推导出的借用与聚合值也要建立布局，不能依赖后续局部变量恰好有相同类型标注。
     public Void ensure(Self&! self, ir.Context& ctx, ir.Type t) {
         if (self.entries.has(t.index)) { return; }
@@ -175,6 +327,19 @@ public struct Table: Movable {
         } else if aggregate.ArrayType.decode(ctx, t) is .some(array) {
             self.ensure(ctx, array.element);
             self.array(t, array.element, array.length);
+        } else if aggregate.identity(ctx, t) is .some(symbol)
+            && self.patterns.get(symbol.index) is .some(template) {
+            _ pattern = template$.get();
+            _ layout! = Layout(copyable = self.copyable(pattern), movable = self.movable(pattern),
+                readable = self.movable(pattern));
+            _ n = aggregate.product_size(ctx, t)$.some();
+            for Int i in 0..n {
+                _ child = aggregate.element(ctx, t, i)$.some();
+                self.ensure(ctx, child);
+                self.append(layout$.mut_ref(), child);
+            }
+            self.specialize(ctx, pattern, t, layout$.mut_ref());
+            self.entries.set(t.index, layout);
         } else if aggregate.tuple_size(ctx, t) is .some(n) {
             _ fields! = list.ArrayList<ir.Type>();
             for Int i in 0..n {
@@ -331,6 +496,7 @@ public struct Table: Movable {
 
     @life()
     public UInt8[]&? record(Self&! self, ir.Context& ctx, ir.Type t, source.Record decl, ir.Type[]& fields) {
+        if (decl.parameters != null) { self.patterns.set(aggregate.identity(ctx, t)$.some().index, t); }
         _ traits! = constraints.Bounds();
         if traits.collect(ctx, decl.bounds, true) is .some(code) { return code; }
         Bool movable! = traits.movable != false;
@@ -346,6 +512,7 @@ public struct Table: Movable {
                 if (decl.binding(ctx, i) != null) { return "field_life_requires_region"; }
             }
             for field in fields { self.append(layout$.mut_ref(), field); }
+            if (decl.parameters != null) { self.structural(ctx, t, t, layout$.mut_ref()); }
             self.entries.set(t.index, layout);
             return null;
         }
@@ -356,9 +523,16 @@ public struct Table: Movable {
         for Int i in 0..n {
             guard args[i * 2] is .attribute(label) else { return "undeclared_region_name"; }
             if (position(ctx, names, label) != i) { return "duplicate_region_name"; }
+            if (self.shape_parameter(ctx, t, label) != null) { return "region_name_conflict"; }
+            ir.Type? shape! = null;
             if args[i * 2 + 1] is .attribute(origin) && position(ctx, names, origin) == null {
-                return "undeclared_region_name";
+                shape = self.shape_parameter(ctx, t, origin);
+                if (shape == null) { return "undeclared_region_name"; }
             }
+            if (shape == null && i > 0 && layout.regions.get(i - 1).parameter != null) {
+                return "region_shape_parameter_order";
+            }
+            layout.regions.add(Projection(start = i, count = 1, parameter = shape));
         }
         for Int i in 0..decl.count {
             if (position(ctx, names, decl.field(ctx, i).name) != null) { return "region_name_conflict"; }
@@ -369,6 +543,20 @@ public struct Table: Movable {
                 }
             } else if (self.count(fields[i]) > 0) { return "missing_field_life_binding"; }
         }
+        if (decl.parameters != null) {
+            _ spans! = list.ArrayList<Projection>();
+            Int offset! = 0;
+            for field in fields {
+                if (!self.expand(ctx, spans$.mut_ref(), field, field, offset)) { return "field_life_shape_mismatch"; }
+                offset += self.width(field);
+            }
+            for Int i in 0..layout.slots.len() {
+                _ region = layout.regions.get(layout.slots.get(i));
+                if (region.parameter != null && spans.get(i).parameter != region.parameter) {
+                    return "field_life_shape_mismatch";
+                }
+            }
+        }
         for Int i in 0..n {
             Bool used! = false;
             for k in layout.slots.slice() { if (k == i) { used = true; break; } }
@@ -377,7 +565,9 @@ public struct Table: Movable {
         for Int i in 0..layout.slots.len() {
             _ target = layout.slots.get(i);
             Int origin! = target;
-            if args[target * 2 + 1] is .attribute(label) { origin = position(ctx, names, label)$.some(); }
+            if args[target * 2 + 1] is .attribute(label) && position(ctx, names, label) is .some(slot) {
+                origin = slot;
+            }
             for Int j in 0..layout.slots.len() {
                 _ slot = layout.slots.get(j);
                 if (i != j && (slot == target || slot == origin)) {
