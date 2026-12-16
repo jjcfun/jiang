@@ -14,7 +14,8 @@
 [重建入口](../../src/compiler/rebuild.jiang) 复用词法、语法、源码位置和诊断存储。[解析器](../../src/compiler/syntax/parser.jiang)在正常编译时直接生成泛型形参的语法属性，
 声明直接携带 `jiang.syntax.parameters` 和列表位置。形参列表、形参及其名字不生成 AST 节点。
 行内形参与 `@where(T: Trait, N: const Int)` 共用语法属性和约束检查。声明属性列表暂存约束引用，
-等式、投影和部分复杂实参仍通过 AST 读取。
+等式与限定投影通过 `jiang.syntax` 表示主体、路径和右侧值。名义类型模式只构造匹配条件，
+不会创建具体实例。尚不能编码为语法属性的复杂实参仍通过 AST 读取。
 函数和构造器通过 `jiang.syntax.inputs` 共享参数属性。词法绑定和闭包环境直接使用语法属性。
 `jiang.sema` 从形参属性判定构造目标和接收者。`Self self`、`Self& self`、`Self&! self` 直接携带语法类型，
 其余形参类型和默认表达式仍引用 AST。

@@ -752,6 +752,22 @@ echo 'Int size<T>() { T$.size() } Int main() { size<Int[]>() }' > "$work/unsized
 if "$JIANGC" --check "$work/unsized.jiang" 2>"$work/unsized.err"; then exit 1; fi
 grep -qx generic_constraint_not_satisfied "$work/unsized.err"
 
+# 同一模式按形参区分类型名和常量名。
+for arg in 'Missing, 1' 'Int, missing'; do
+    cat > "$work/pattern.jiang" <<EOF
+struct Tag<T, N: const T> { T v; }
+@where(T == Tag<$arg>)
+Int read<T>() { 42 }
+Int main() { 42 }
+EOF
+    if "$JIANGC" --check "$work/pattern.jiang" 2>"$work/pattern.err"; then exit 1; fi
+    if [[ $arg == Missing* ]]; then
+        grep -qx unresolved_type "$work/pattern.err"
+    else
+        grep -qx unresolved_value "$work/pattern.err"
+    fi
+done
+
 # 语义检查和方言转储不引入断言运行库。只有发射可达断言时才占用 dprintf。
 echo 'extern [C] Int dprintf(Int n); Int main() { assert(true); 42 }' > "$work/assert_link.jiang"
 "$JIANGC" --check "$work/assert_link.jiang"
