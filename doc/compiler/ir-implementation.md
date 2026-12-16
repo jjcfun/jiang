@@ -17,8 +17,9 @@
 等式与限定投影通过 `jiang.syntax` 表示主体、路径和右侧值。名义类型模式只构造匹配条件，
 不会创建具体实例。尚不能编码为语法属性的复杂实参仍通过 AST 读取。
 函数和构造器通过 `jiang.syntax.inputs` 共享参数属性。词法绑定和闭包环境直接使用语法属性。
-`jiang.sema` 从形参属性判定构造目标和接收者。`Self self`、`Self& self`、`Self&! self` 直接携带语法类型，
-其余形参类型和默认表达式仍引用 AST。
+`jiang.sema` 从形参属性判定构造目标和接收者。普通形参的名称路径、类型后缀、元组、泛型和回调签名
+直接携带语法类型。`@life` 从声明上的类型属性读取契约名，名称不参与值类型的身份。
+效果前缀等尚未迁移的类型、默认表达式及返回类型仍引用 AST。
 [泛型约束](../../src/compiler/dialect/jiang/sema/requirements.jiang)由 `jiang.sema` 查询和比较。
 [Driver](../../src/compiler/rebuild/driver.jiang) 选择转换目标，持有 IR 上下文和可达程序。
 当前 `rebuild.Frontend` 仍收集声明和构造函数体，其临时状态在运行期发射前释放。

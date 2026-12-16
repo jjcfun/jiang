@@ -20,12 +20,28 @@ alias diagnostic = import "../diagnostic.jiang";
 alias list = import "../support/list.jiang";
 alias string = import "../support/string.jiang";
 
+/// 声明上的类型位置。返回类型和字段尚未全部迁移，投影算法只通过此视图访问契约名。
+enum TypeSite: Copyable {
+    node(ast.AstId id),
+    expr(parsed.TypeExpr value, Int layers),
+}
+
+enum Fields: Copyable {
+    nodes(ast.AstRange items, ast.AstRange names),
+    types(parsed.TypeList items),
+}
+
+TypeSite? node_site(ast.AstId? id) {
+    if id is .some(value) { return TypeSite.node(value); }
+    return null;
+}
+
 /// 公开位置的连续区间。记录的单个 region 没有可继续投影的类型。
 struct Selection: Copyable {
     Int start;
     Int count = 1;
     ir.Type? t = null;
-    ast.AstId? syntax = null;
+    TypeSite? syntax = null;
 }
 
 /// 名称只属于本次声明的类型语法，不能进入可复用的 IR 类型身份。
@@ -46,6 +62,8 @@ public ast.AstId? duplicate_name(ast.AstUnit& unit, ast.TupleTypeData tuple) {
 public struct Resolver: Movable {
     @life(a)
     public modules.Graph& graph;
+    @life(b)
+    public ir.Context& source;
     public Int current;
     @life(b)
     public diagnostic.DiagnosticStore&! diagnostics;
@@ -208,16 +226,66 @@ public struct Resolver: Movable {
         return base;
     }
 
-    /// 隐式接收者可以没有显式类型层。具名括号在类型驻留时折叠，契约仍须保留名称。
-    ast.AstId? borrowed_syntax(self, ast.AstId? syntax) {
-        guard syntax is .some(id) && self.unit().get(id).data is .type_ref(layer) else { return null; }
-        if (layer.layer == .mutable_type) { return self.borrowed_syntax(layer.base); }
-        return layer.base;
+    TypeSite? input_site(self, parsed.InputList params, Int index) {
+        if params.get(self.source, index) is .some(input) && input.annotation is .some(attr)
+            && parsed.TypeExpr.decode(self.source, attr) is .some(expr) {
+            return TypeSite.expr(expr, expr.count);
+        }
+        return node_site(self.graph.input(self.current, params.first + index).type_ref);
+    }
+
+    /// 可写标记和它修饰的引用属于同一层。
+    TypeSite? inner_site(self, TypeSite? site) {
+        guard site is .some(value) else { return null; }
+        if value is .expr(expr, depth) {
+            if (depth == 0) { return null; }
+            _ n = if expr.layer(self.source, depth - 1).kind == .mutable_type { depth - 2 } else { depth - 1 };
+            if (n < 0) { return null; }
+            return TypeSite.expr(expr, n);
+        }
+        guard value is .node(id) && self.unit().get(id).data is .type_ref(layer) else { return null; }
+        if (layer.layer == .mutable_type) { return self.inner_site(TypeSite.node(layer.base)); }
+        return TypeSite.node(layer.base);
+    }
+
+    Fields? fields(self, TypeSite? site, Bool tuple) {
+        guard site is .some(value) else { return null; }
+        if value is .expr(expr, depth) {
+            if (depth != 0) { return null; }
+            if tuple && expr.base is .tuple(items) { return Fields.types(items); }
+            if !tuple && expr.base is .application(_, args) { return Fields.types(args); }
+        } else if value is .node(id) {
+            _ data = self.unit().get(id).data;
+            if tuple && data is .tuple_type(t) { return Fields.nodes(t.items, t.contract_names); }
+            if !tuple && data is .named_type(t) { return Fields.nodes(t.args, t.contract_names); }
+        }
+        return null;
+    }
+
+    Int field_count(self, Fields items) {
+        return switch items { .types(t) => t.count, .nodes(args, _) => args.length };
+    }
+
+    TypeSite? field_site(self, Fields items, Int index) {
+        if items is .nodes(args, _) { return TypeSite.node(self.unit().child_at(args, index)); }
+        guard items is .types(t) && t.child(self.source, index) is .some(expr) else { return null; }
+        return TypeSite.expr(expr, expr.count);
+    }
+
+    Int? field_index(self, Fields items, ast.AstId key) {
+        _ text = self.spelling(key);
+        if items is .nodes(_, names) {
+            for Int i in 0..names.length {
+                _ name = self.unit().child_at(names, i);
+                if self.unit().get(name).data is .name(_) && string.equal(self.spelling(name), text) { return i; }
+            }
+        } else if items is .types(t) { return t.index_of(self.source, text); }
+        return null;
     }
 
     /// 先在模板里按符号选中形参，再用具体实参的宽度计算偏移。
     Selection? argument_region(
-        self, ir.Context& ctx, regions.Schema& schema, Selection parent, ast.NamedTypeData named, Int index
+        self, ir.Context& ctx, regions.Schema& schema, Selection parent, Fields named, Int index
     ) {
         guard schema.prototype is .some(layout) && schema.instance is .some(instance)
             && instance.application.argument(ctx, index) is .type_ref(t) else { return null; }
@@ -240,7 +308,7 @@ public struct Resolver: Movable {
         }
         guard start is .some(first) && offset == parent.count else { return null; }
         return Selection(start = parent.start + first, count = count, t = t,
-            syntax = self.unit().child_at(named.args, index));
+            syntax = self.field_site(named, index));
     }
 
     Selection? select(self, ir.Context& ctx, Selection parent, ast.AstId name) {
@@ -248,31 +316,26 @@ public struct Resolver: Movable {
         _ owned = mem.boxed(ctx, t);
         _ wrapped = if owned != null { owned } else { sema.optional_element(ctx, self.flag, t) };
         if wrapped is .some(inner) {
-            guard parent.syntax is .some(id) && self.unit().get(id).data is .type_ref(layer) else { return null; }
-            _ item = Selection(start = parent.start, count = parent.count, t = inner, syntax = layer.base);
+            guard self.inner_site(parent.syntax) is .some(base) else { return null; }
+            _ item = Selection(start = parent.start, count = parent.count, t = inner, syntax = base);
             return self.select(ctx, item, name);
         }
         if ownership.loans.borrowed_element(ctx, t) is .some(inner) {
-            _ base = self.borrowed_syntax(parent.syntax);
-            _ element = if mem.Slice.decode(ctx, t) != null { self.borrowed_syntax(base) } else { base };
+            _ base = self.inner_site(parent.syntax);
+            _ element = if mem.Slice.decode(ctx, t) != null { self.inner_site(base) } else { base };
             _ item = Selection(start = parent.start + 1, count = parent.count - 1, t = inner, syntax = element);
             return self.select(ctx, item, name);
         }
         _ text = self.spelling(name);
-        if parent.syntax is .some(id) && self.unit().get(id).data is .tuple_type(single)
-            && single.items.length == 1 && single.contract_names.length == 1 {
-            _ key = self.unit().child_at(single.contract_names, 0);
-            if self.unit().get(key).data is .name(_) && string.equal(self.spelling(key), text) {
-                return Selection(start = parent.start, count = parent.count, t = t,
-                    syntax = self.unit().child_at(single.items, 0));
-            }
+        _ fields = self.fields(parent.syntax, true);
+        if fields is .some(single) && self.field_count(single) == 1 && self.field_index(single, name) == 0 {
+            return Selection(start = parent.start, count = parent.count, t = t, syntax = self.field_site(single, 0));
         }
         if self.schema_index(ctx, t) is .some(index) {
             _ schema = self.schemas.get(index)$.some();
-            if schema.instance != null && parent.syntax is .some(id)
-                && self.unit().get(id).data is .named_type(named) {
-                _ arg = self.argument_index(named, name);
-                if arg is .some(i) { return self.argument_region(ctx, schema, parent, named, i); }
+            if schema.instance != null && self.fields(parent.syntax, false) is .some(named)
+                && self.field_index(named, name) is .some(i) {
+                return self.argument_region(ctx, schema, parent, named, i);
             }
             guard schema.region(self.graph, text) is .some(n) else { return null; }
             if schema.shape(n) is .some(shape) {
@@ -280,20 +343,13 @@ public struct Resolver: Movable {
             }
             return Selection(start = parent.start + n);
         }
-        guard parent.syntax is .some(id) && self.unit().get(id).data is .tuple_type(tuple)
-            && aggregate.product_size(ctx, t) == tuple.items.length else { return null; }
+        guard fields is .some(tuple) && aggregate.product_size(ctx, t) == self.field_count(tuple)
+            && self.field_index(tuple, name) is .some(index) else { return null; }
         Int start! = parent.start;
-        for Int i in 0..tuple.contract_names.length {
-            _ key = self.unit().child_at(tuple.contract_names, i);
-            _ item = aggregate.element(ctx, t, i)$.some();
-            _ count = self.positions(ctx, item);
-            if self.unit().get(key).data is .name(_) && string.equal(self.spelling(key), text) {
-                _ child = self.unit().child_at(tuple.items, i);
-                return Selection(start = start, count = count, t = item, syntax = child);
-            }
-            start += count;
-        }
-        return null;
+        for Int i in 0..index { start += self.positions(ctx, aggregate.element(ctx, t, i)$.some()); }
+        _ item = aggregate.element(ctx, t, index)$.some();
+        return Selection(start = start, count = self.positions(ctx, item), t = item,
+            syntax = self.field_site(tuple, index));
     }
 
     Bool check_names(Self&! self, ir.Context& ctx, ir.Type t, ast.AstId id) {
@@ -399,16 +455,6 @@ public struct Resolver: Movable {
         return false;
     }
 
-    Int? argument_index(self, ast.NamedTypeData named, ast.AstId key) {
-        for Int i in 0..named.contract_names.length {
-            _ name = self.unit().child_at(named.contract_names, i);
-            if self.unit().get(name).data is .name(_) && string.equal(self.spelling(name), self.spelling(key)) {
-                return i;
-            }
-        }
-        return null;
-    }
-
     /// 每个含借用的签名分量对应一组区域。签名约束只标记使用，环境借用另占物理位置。
     Bool bind_callback(
         Self&! self, ir.Context& ctx, Int index, ast.AstId id, ast.NamedTypeData named,
@@ -433,7 +479,7 @@ public struct Resolver: Movable {
                 if (named.contract_names.length == 0) {
                     return self.reject(key, "fn_field_lifetime_names_required", "callback needs named positions");
                 }
-                guard self.argument_index(named, key) is .some(n) else {
+                guard self.field_index(.nodes(named.args, named.contract_names), key) is .some(n) else {
                     return self.reject(key, "unknown_field_life_target", "unknown callback position");
                 }
                 pos = n;
@@ -554,7 +600,7 @@ public struct Resolver: Movable {
             named = named_slice || c.target != null;
             Selection target! = Selection(start = if named_slice { 0 } else { i });
             if c.target is .some(key) {
-                _ field = Selection(start = 0, count = count, t = t, syntax = type_ref);
+                _ field = Selection(start = 0, count = count, t = t, syntax = TypeSite.node(type_ref));
                 guard self.select(ctx, field, key) is .some(part) else {
                     return self.reject(key, "unknown_field_life_target", "unknown field region");
                 }
@@ -661,7 +707,7 @@ public struct Resolver: Movable {
 
     /// 在声明的参数上逐层解析名称。方言类型相同的两个参数可以给同一位置起不同的名字。
     Selection? project(
-        Self&! self, ir.Context& ctx, ir.Type input, ast.AstId? type_ref, ast.AstRange path, Bool allow_empty = false
+        Self&! self, ir.Context& ctx, ir.Type input, TypeSite? type_ref, ast.AstRange path, Bool allow_empty = false
     ) {
         Selection selected! = Selection(start = 0, count = self.positions(ctx, input), t = input, syntax = type_ref);
         for Int i in 0..path.length {
@@ -730,9 +776,8 @@ public struct Resolver: Movable {
         guard self.parameter(params, n) is .some(i) else {
             return self.reject(id, "invalid_lifetime_name", "unknown borrowed parameter");
         }
-        _ data = self.graph.input(self.current, params.first + i);
         _ input = inputs[i];
-        guard self.project(ctx, input, data.type_ref, n.projections) is .some(part) else { return false; }
+        guard self.project(ctx, input, self.input_site(params, i), n.projections) is .some(part) else { return false; }
         _ selected = self.bound_part(ctx, part, owner != null && n.projections.length == 0);
         if (selected.count == 0) {
             if (owner == null && n.projections.length == 0 && self.eliminated(prototype, i)) { return true; }
@@ -764,20 +809,16 @@ public struct Resolver: Movable {
         return owner != null && self.parameter(params, name) == owner;
     }
 
-    Int? component(self, ast.NamedTypeData named, ast.AstRange path) {
+    Int? component(self, Fields named, ast.AstRange path) {
         if (path.length == 0) { return null; }
         _ key = self.unit().child_at(path, 0);
         guard self.unit().get(key).data is .lifetime_projection(p) && p.kind == .field else { return null; }
-        for Int i in 0..named.contract_names.length {
-            _ id = self.unit().child_at(named.contract_names, i);
-            if self.unit().get(id).data is .name(label) && p.symbol_id == label.symbol_id { return i; }
-        }
-        return null;
+        return self.field_index(named, key);
     }
 
     /// 第一段名称选择函数签名内的位置，余下路径按该位置的公开区域解析。
     Bool callback_clause(
-        Self&! self, ir.Context& ctx, ast.NamedTypeData named, ir.Type pointer, ir.Attribute pending,
+        Self&! self, ir.Context& ctx, Fields named, ir.Type pointer, ir.Attribute pending,
         ast.AstId id, ast.AstRange lhs, ast.AstId source, ast.AstRange rhs,
         list.ArrayList<(Int?, Selection)>&! targets, Bool instance
     ) {
@@ -792,8 +833,8 @@ public struct Resolver: Movable {
         }
         _ input = func.component(ctx, pointer, from)$.some();
         _ result = func.component(ctx, pointer, to)$.some();
-        _ dest = self.unit().child_at(named.args, to);
-        _ src = self.unit().child_at(named.args, from);
+        _ dest = self.field_site(named, to);
+        _ src = self.field_site(named, from);
         guard self.project(ctx, result, dest, ast.AstRange(lhs.start + 1, lhs.length - 1)) is .some(left)
             && self.project(ctx, input, src, ast.AstRange(rhs.start + 1, rhs.length - 1)) is .some(right)
             else { return false; }
@@ -816,22 +857,26 @@ public struct Resolver: Movable {
     /// 每个回调独立解析其内部约束。空边集只在收集期间标记尚未确定的匿名签名。
     public ir.Type? callback_type(
         Self&! self, ir.Context&! ctx, ast.AstRange clauses, parsed.InputList params,
-        ir.Type pointer, ast.AstId syntax, Int? owner, Bool instance
+        ir.Type pointer, ast.AstId? syntax, Int? owner, Bool instance
     ) {
         _ first = self.contracts.bounds.len();
         _ returns = self.contracts.sources.len();
         ir.Parameter[0] empty = [];
         _ d = sema.dialect(ctx);
         _ pending = sema.lifetime.contract(ctx, d, empty[..]);
-        _ base = if self.unit().get(syntax).data is .effect_type(e) { e.base } else { syntax };
+        TypeSite? base! = node_site(syntax);
+        if owner is .some(i) { base = self.input_site(params, i); }
+        if base is .some(site) && site is .node(id) && self.unit().get(id).data is .effect_type(e) {
+            base = TypeSite.node(e.base);
+        }
         list.ArrayList<(Int?, Selection)> targets! = list.ArrayList<(Int?, Selection)>();
         for Int i in 0..clauses.length {
             _ node = self.unit().child_at(clauses, i);
             guard self.unit().get(node).data is .life_clause(c) && c.target is .some(id)
                 && self.unit().get(id).data is .lifetime_name(n) && n.projections.length != 0
                 && self.belongs(params, n, owner) else { continue; }
-            guard self.unit().get(base).data is .named_type(named)
-                && named.args.length == func.arity(ctx, pointer) + 1 else {
+            guard self.fields(base, false) is .some(named)
+                && self.field_count(named) == func.arity(ctx, pointer) + 1 else {
                 self.reject(id, "invalid_lifetime_name", "expected named callback positions");
                 return null;
             }
@@ -873,15 +918,14 @@ public struct Resolver: Movable {
             guard self.unit().get(id).data is .lifetime_name(n) else { return self.unsupported(id); }
             Int? owner! = null;
             ir.Type t! = result;
-            ast.AstId? syntax! = result_syntax;
+            TypeSite? syntax! = node_site(result_syntax);
             if (n.kind != .return_lifetime) {
                 guard self.parameter(params, n) is .some(index) else {
                     return self.reject(id, "invalid_lifetime_name", "unknown lifetime target");
                 }
-                _ data = self.graph.input(self.current, params.first + index);
                 owner = index;
                 t = inputs[index];
-                syntax = data.type_ref;
+                syntax = self.input_site(params, index);
             }
             if (n.projections.length != 0 && sema.callable_pointer(ctx, t) != null) { continue; }
             if (owner == null && n.projections.length != 0 && sema.captures.owner(ctx, t) != null) { continue; }
