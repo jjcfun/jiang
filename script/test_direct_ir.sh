@@ -89,6 +89,16 @@ grep -Fq '@unused' "$work/all.core"
 "$JIANGC" --emit-llvm -o "$work/live.ll" "$diamond"
 test "$(grep -c '^define internal ' "$work/live.ll")" = 4
 if grep -Fq '987654' "$work/live.ll"; then exit 1; fi
+flow=test/rebuild/run/direct_ir_nested_loop.jiang
+"$JIANGC" --dump-syntax -o "$work/flow.syntax" "$flow"
+grep -Fq 'jiang.syntax.while()' "$work/flow.syntax"
+grep -Fq 'jiang.syntax.if()' "$work/flow.syntax"
+grep -Fq 'jiang.syntax.break()' "$work/flow.syntax"
+grep -Fq 'jiang.syntax.continue()' "$work/flow.syntax"
+"$JIANGC" --dump-sema -o "$work/flow.sema" "$flow"
+grep -Fq 'core.cf.cond_br(' "$work/flow.sema"
+grep -Fq 'core.cf.br()' "$work/flow.sema"
+if grep -Fq 'jiang.syntax.' "$work/flow.sema"; then exit 1; fi
 cycle=test/rebuild/check/direct_ir_recursion.jiang
 "$JIANGC" --emit-llvm -o "$work/cycle.ll" "$cycle"
 test "$(grep -c '^define internal ' "$work/cycle.ll")" = 3
