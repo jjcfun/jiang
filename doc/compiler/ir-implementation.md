@@ -89,7 +89,28 @@
 再用记录的实参绑定实现方法。整个过程只读取签名和参数化绑定，用来检查
 [转发的负约束](../../test/rebuild/fail/direct_ir_gmethod_dispatch_bound.jiang)和
 [不断增长的实例](../../test/rebuild/fail/direct_ir_gmethod_dispatch_unbounded.jiang)。
-发射时只对可达实例替换函数体。不同签名重载、默认方法及常量形参仍待接入。
+发射时只对可达实例替换函数体。默认方法及常量形参仍待接入。
+
+### 调用与重载
+
+同名声明沿[符号链](../../src/compiler/dialect/jiang/sema/symbols.jiang)保留各自的身份和可见性。
+自由函数、结构体方法与 Trait 需求共用实参槽位和候选评分。已知实参可为
+[后续构造表达式](../../test/rebuild/run/direct_ir_overload_context.jiang)选择上下文。
+同等条件优先非泛型方法，记录自身的类型参数不计作方法形参。签名比较忽略返回值、借用写权限和生命期来源。
+[同一 Trait 的重载](../../test/rebuild/run/direct_ir_overload_witness.jiang)分别按需求符号绑定实现。
+
+试配只检查类型及约束。选定后才登记调用边、[延迟约束](../../test/rebuild/run/direct_ir_overload_exclude.jiang)
+和分派需求。[按需发射](../../test/rebuild/run/overload_demand.jiang)验证未选模板不发射，
+同一绑定的显式调用和推导调用共用实例。默认参数、数值字面量打分和依赖后续未知实参的上下文推导仍待补齐。
+
+新增 8 项对照中有 3 项与 0.6.1 不同。旧版拒绝[泛型记录上的方法重载](../../test/rebuild/run/direct_ir_overload_receiver.jiang)，
+新入口分开绑定外层和方法参数。旧版接受[只改名形参并更换返回值](../../test/rebuild/fail/direct_ir_overload_generic_duplicate.jiang)
+以及[返回独占借用后写入原位置](../../test/rebuild/fail/direct_ir_overload_borrow.jiang)，
+新入口按形参替换后的相同输入签名和仍活跃的独占借用拒绝。
+另有[实参未解析](../../test/rebuild/fail/overload_unknown_value.jiang)两版定位相同，
+新入口报 `unknown_name`，与原断言 `unresolved_value` 不同，未计入通过项。
+
+### 接收者与旧版的差异
 
 0.6.1 拒绝显式调用 `Box<Bool>.pick<Int>(b$.ref(), true, 22)`，点调用通过。
 新入口按[显式接收者规则](../language-design.md)让两者共享一个实例。

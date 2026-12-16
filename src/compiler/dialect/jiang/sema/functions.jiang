@@ -15,6 +15,8 @@ import place;
 import mem;
 alias access = import "./access.jiang";
 alias Uses = access.Uses;
+alias overload = import "./overload.jiang";
+alias applications = import "./applications.jiang";
 alias calls = import "./calls.jiang";
 alias scope = import "./scope.jiang";
 import loan_types;
@@ -24,7 +26,13 @@ struct Local: Copyable {
 }
 alias Binding = scope.Binding<Local>;
 
+struct Ranked: Copyable {
+    Int score;
+    generics.Instance? binding = null;
+}
+
 struct Call: Copyable {
+    generics.Instance? binding = null;
     signatures.Callee target;
     ir.Value? root = null;
     Int input_offset = 0;
@@ -193,6 +201,123 @@ public struct FunctionPass: Copyable {
             catch issue { throw issue; };
     }
 
+    @life()
+    calls.Bindings@Issue arguments(
+        self, ir.Context&! ctx, ir.Body& input, ir.Operation op, source.Arguments syntax_args,
+        signatures.Declaration callee, Int offset, Int first
+    ) {
+        _ loc = input.location(op);
+        _ count = input.input_count(op) - first;
+        _ slots! = calls.Bindings(offset = offset);
+        if (syntax_args.labels != null) {
+            _ d = ctx.signature(self.call).dialect;
+            _ labels! = small.SmallVector<ir.Parameter>();
+            _ params = callee.method.inputs;
+            for Int i in 0..params.length {
+                _ param = params.get(ctx, i)$.some();
+                labels.add(calls.parameter(ctx, d, ctx.attribute_name(param.name), param.has_default()));
+            }
+            _ layout = calls.Parameters.define(ctx, d, labels.slice());
+            for Int i in 0..count {
+                UInt8[]&? key = if syntax_args.name(ctx, i) is .some(name) { ctx.attribute_name(name) } else { null };
+                if slots.add(ctx, layout, key, false) is .some(error) {
+                    UInt8[]& code = switch error {
+                        .unknown => "unknown_named_argument",
+                        .duplicate => "duplicate_named_argument",
+                        .positional_after_named => "positional_after_named_arg",
+                    };
+                    throw Issue(location = loc, code = code);
+                }
+                if (key != null) { slots.supply(input.input(op, i + first)); }
+            }
+        }
+        if (count + offset != func.arity(ctx, callee.signature)) {
+            throw Issue(location = loc, code = "call_arity_mismatch");
+        }
+        return slots;
+    }
+
+    /// 试配只读取现有 SSA 值。重借用、实例符号和调用边都留到选定目标后生成。
+    Ranked@Issue rank(
+        self, ir.Context&! ctx, members.Resolution&! resolution, signatures.Requests&! requests,
+        ir.Body& input, ir.Operation op, ir.Body& out, list.ArrayList<ir.Value?>& values,
+        source.Arguments args, signatures.Declaration candidate, Int offset, Int first
+    ) {
+        _ loc = input.location(op);
+        _ owner = func.symbol(ctx, out.attrs(out.root())[0])$.some();
+        _ supplied = try self.type_arguments(ctx, resolution, requests, args, owner, loc, .function(candidate))
+            catch issue { throw issue; };
+        _ slots = try self.arguments(ctx, input, op, args, candidate, offset, first)
+            catch issue { throw issue; };
+        _ count = input.input_count(op) - first;
+        generics.Instance? binding! = null;
+        if candidate.generic is .some(decl) {
+            _ types! = small.SmallVector<ir.Type>(count);
+            for Int i in 0..count {
+                _ operand = slots.supplied(i + offset) ?? input.input(op, i + first);
+                guard values.get(operand.index) is .some(value) else { break; }
+                types.add(out.type_of(value));
+            }
+            if (types.len() == count) {
+                binding = try applications.probe(ctx, requests.layouts_mut(), decl, candidate.signature,
+                    types.slice(), supplied.slice(), loc, offset) catch issue { throw issue; };
+            } else {
+                // 构造表达式向使用点请求上下文时，后续 SSA 输入可能尚未产生。
+                binding = generics.Instance.bind(ctx, decl, supplied.slice());
+                if (binding == null) { return Ranked(score = 0); }
+            }
+        }
+        Int score! = 0;
+        for Int i in 0..count {
+            _ operand = slots.supplied(i + offset) ?? input.input(op, i + first);
+            guard values.get(operand.index) is .some(value) else { continue; }
+            _ t = out.type_of(value);
+            _ formal = func.component(ctx, candidate.signature, i + offset + 1)$.some();
+            _ expected = if binding is .some(instance) { instance.result_type(ctx, formal) } else { formal };
+            if (t == expected) { score += overload.score(.exact); }
+            else if (loan_types.reborrow_type(ctx, t, false) == expected) { score += overload.score(.converted); }
+            else { throw Issue(location = loc, code = "call_arg_type_mismatch"); }
+        }
+        return Ranked(score = score, binding = binding);
+    }
+
+    Call@Issue choose(
+        self, ir.Context&! ctx, members.Resolution&! resolution, signatures.Requests&! requests,
+        ir.Body& input, ir.Operation op, ir.Body& out, list.ArrayList<ir.Value?>& values,
+        source.Arguments args, signatures.Targets& targets, ir.Value? root = null, Int first = 0
+    ) {
+        if targets.initializer is .some(target) { return Call(target = target); }
+        _ candidates = targets.candidates.slice();
+        if (candidates.length == 1 && candidates[0].generic == null && args.type_arguments == null) {
+            return Call(target = .function(candidates[0]), root = root, input_offset = first);
+        }
+        _ offset = if root == null { 0 } else { 1 };
+        _ selection! = overload.Selection();
+        Int winner! = 0;
+        generics.Instance? binding! = null;
+        Issue? mismatch! = null;
+        for Int i in 0..candidates.length {
+            _ candidate = candidates[i];
+            _ ranked = try self.rank(ctx, resolution, requests, input, op, out, values, args,
+                candidate, offset, first) catch issue {
+                if (mismatch == null || candidate.method.inputs.length == input.input_count(op) - first + offset) {
+                    mismatch = issue;
+                }
+                continue;
+            };
+            _ symbol = func.symbol(ctx, candidate.signature)$.some();
+            if (selection.consider(symbol, ranked.score, candidate.method.parameters != null)) {
+                winner = i;
+                binding = ranked.binding;
+            }
+        }
+        if (selection.best == null) { throw mismatch$.some(); }
+        if (selection.ambiguous) {
+            throw Issue(location = input.location(op), code = "ambiguous_call_overload");
+        }
+        return Call(target = .function(candidates[winner]), root = root, input_offset = first, binding = binding);
+    }
+
     /// 路径的首项可能是模块或局部值。查询只读已产生的值，不发射投影或借用。
     Call@Issue lookup_call(
         self, ir.Context&! ctx, members.Resolution&! resolution, signatures.Requests&! requests,
@@ -205,7 +330,7 @@ public struct FunctionPass: Copyable {
             _ owner = func.symbol(ctx, out.attrs(out.root())[0])$.some();
             _ t = try requests.resolve(ctx, resolution, annotation, loc, scope = owner) catch issue { throw issue; };
             _ method = try requests.receiver(ctx, resolution, t, attrs[1], loc, true) catch issue { throw issue; };
-            return Call(target = .function(method));
+            return self.choose(ctx, resolution, requests, input, op, out, values, args, method$.ref());
         }
         ir.Value root;
         Int first;
@@ -220,7 +345,7 @@ public struct FunctionPass: Copyable {
             _ owner = func.symbol(ctx, out.attrs(out.root())[0])$.some();
             _ target = try requests.require(ctx, resolution, attrs[..args.path_length], loc, owner)
                 catch issue { throw issue; };
-            return Call(target = target);
+            return self.choose(ctx, resolution, requests, input, op, out, values, args, target$.ref());
         }
         ir.Type raw! = self.access.element(ctx, out, root) ?? out.type_of(root);
         for Int i in (1 - first)..(args.path_length - 1) {
@@ -231,7 +356,7 @@ public struct FunctionPass: Copyable {
         _ base = loan_types.referent(ctx, raw) ?? raw;
         _ method = try requests.receiver(ctx, resolution, base, attrs[args.path_length - 1], loc)
             catch issue { throw issue; };
-        return Call(target = .function(method), root = root, input_offset = first);
+        return self.choose(ctx, resolution, requests, input, op, out, values, args, method$.ref(), root, first);
     }
 
     Bool writable(
@@ -326,10 +451,8 @@ public struct FunctionPass: Copyable {
             } else { index += offset; }
             if (index >= callee.method.inputs.length) { return null; }
             _ t = func.component(ctx, callee.signature, index + 1)$.some();
-            guard callee.generic is .some(decl) else { return t; }
-            _ supplied = try self.type_arguments(ctx, resolution, requests, args, owner, loc, target)
-                catch issue { throw issue; };
-            guard generics.Instance.bind(ctx, decl, supplied.slice()) is .some(binding) else { return null; }
+            if (callee.generic == null) { return t; }
+            guard call.binding is .some(binding) else { return null; }
             return binding.result_type(ctx, t);
         }
         guard target is .record(pattern, _, _, generic) && args.name(ctx, use.position) is .some(label)
@@ -365,9 +488,9 @@ public struct FunctionPass: Copyable {
         _ count = input.input_count(op) - call.input_offset;
         _ target = call.target;
         _ owner = func.symbol(ctx, out.attrs(out.root())[0])$.some();
-        _ supplied = try self.type_arguments(ctx, resolution, requests, syntax_args, owner, loc, target)
-            catch issue { throw issue; };
         if target is .record(pattern, record, external, generic) {
+            _ supplied = try self.type_arguments(ctx, resolution, requests, syntax_args, owner, loc, target)
+                catch issue { throw issue; };
             if (generic == null && supplied.len() != 0) {
                 throw Issue(location = loc, code = "generic_arg_arity_mismatch");
             }
@@ -423,46 +546,17 @@ public struct FunctionPass: Copyable {
             _ init_op = out.append(ctx, block, pack, fields.slice(), loc);
             return out.result(init_op);
         }
-        guard target is .function(callee) else { throw Issue(location = loc, code = "callee_not_function"); }
+        guard target is .function(selected) else { throw Issue(location = loc, code = "callee_not_function"); }
+        _ callee = try requests.dispatch(ctx, resolution, selected, loc) catch issue { throw issue; };
         if (!permitted && func.requires_unsafe(ctx, callee.signature)) {
             throw Issue(location = loc, code = "unsafe_call_requires_unsafe_context");
         }
         _ offset = if call.root == null { 0 } else { 1 };
-        _ slots! = calls.Bindings(offset = offset);
-        if (syntax_args.labels != null) {
-            _ d = ctx.signature(self.call).dialect;
-            _ labels! = small.SmallVector<ir.Parameter>();
-            _ params = callee.method.inputs;
-            for Int i in 0..params.length {
-                _ param = params.get(ctx, i)$.some();
-                labels.add(calls.parameter(ctx, d, ctx.attribute_name(param.name), param.has_default()));
-            }
-            _ layout = calls.Parameters.define(ctx, d, labels.slice());
-            for Int i in 0..count {
-                UInt8[]&? key = if syntax_args.name(ctx, i) is .some(name) { ctx.attribute_name(name) } else { null };
-                if slots.add(ctx, layout, key, false) is .some(error) {
-                    UInt8[]& code = switch error {
-                        .unknown => "unknown_named_argument",
-                        .duplicate => "duplicate_named_argument",
-                        .positional_after_named => "positional_after_named_arg",
-                    };
-                    throw Issue(location = loc, code = code);
-                }
-                if (key != null) { slots.supply(input.input(op, i + call.input_offset)); }
-            }
-        }
-        if (count + offset != func.arity(ctx, callee.signature)) {
-            throw Issue(location = loc, code = "call_arity_mismatch");
-        }
+        _ slots = try self.arguments(ctx, input, op, syntax_args, callee, offset, call.input_offset)
+            catch issue { throw issue; };
         ir.Attribute callee_type! = callee.signature;
-        if callee.generic is .some(declaration) {
-            _ types! = small.SmallVector<ir.Type>(count);
-            for Int i in 0..count {
-                _ operand = slots.supplied(i + offset) ?? input.input(op, i + call.input_offset);
-                types.add(out.type_of(values.get(operand.index)$.some()));
-            }
-            callee_type = try requests.apply(ctx, owner, declaration, callee.signature,
-                types.slice(), supplied.slice(), loc, offset)
+        if call.binding is .some(binding) {
+            callee_type = try requests.apply(ctx, owner, callee.signature, binding, loc)
                 catch issue { throw issue; };
         }
         _ args! = small.SmallVector<ir.Value>(count);

@@ -32,6 +32,8 @@ cases="$cases|trait_(copy|late_copy|cycle|parent_negative|pinned_parent|conflict
 cases="$cases|trait_(borrow|module|mutable|duplicate|missing_bound|unmarked|visibility|cross_module)"
 cases="$cases|trait_(parent_missing|receiver|static_mismatch|wrong|self_nominal|static)"
 cases="$cases|trait_record|generic_method_(mut|recursive|static|bad_source|receiver|receiver_type|duplicate|immutable|plain)"
+cases="$cases|overload_(constraints|module|nominal|demand|generic_tie|lifetime|permission)"
+cases="$cases|overload_(positional|private|result|unknown)|trait_overload"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|control_flow/fail/local_maybe_uninitialized|type/fail/main_return_type_mismatch"
@@ -161,6 +163,14 @@ grep -F 'jiang.sema.call(' "$work/methods.sema" | grep -F '@Value::@get' | grep 
 "$JIANGC" --emit-llvm -o "$work/methods.ll" "$methods"
 test "$(grep -E 'call i64 @[^ (]+\(ptr ' "$work/methods.ll" | cut -d@ -f2 | cut -d'(' -f1 | sort -u | wc -l)" -eq 2
 if grep -Fq 'core.generic' "$work/methods.ll"; then exit 1; fi
+
+# 普通目标胜出时不生成另一个泛型实例。显式绑定与推导绑定共享同一函数。
+overloaded=test/rebuild/run/overload_demand.jiang
+"$JIANGC" --emit-llvm -o "$work/overload.ll" "$overloaded"
+test "$(grep -c '^define internal ' "$work/overload.ll")" -eq 3
+test "$(grep -c 'call i64 @.*(i1 ' "$work/overload.ll")" -eq 2
+test "$(grep 'call i64 @.*(i1 ' "$work/overload.ll" | cut -d@ -f2 | cut -d'(' -f1 | sort -u | wc -l)" -eq 1
+"$JIANGC" --function main --check test/rebuild/run/overload_module.jiang
 
 generic_method=test/rebuild/run/direct_ir_gmethod_apply.jiang
 "$JIANGC" --dump-resolution -o "$work/gmethod.ir" "$generic_method"
