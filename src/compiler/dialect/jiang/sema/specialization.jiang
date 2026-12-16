@@ -187,7 +187,7 @@ public enum Request: Copyable {
     reinfer(ir.Attribute signature, ir.Location location, ir.OperationName call),
     address(ir.Attribute signature, ir.Type pointer),
     table(ir.Attribute query, ir.Symbol requirement, ir.Type actual, Int operation, ir.Location location),
-    layout(ir.Attribute query, ir.Type actual, ir.Location location),
+    layout(parametric.Layout request),
     constant(ir.Replacement replacement),
     static_data(params.ConstArg value, ir.Location location),
     evaluate(Evaluation request),
@@ -627,15 +627,13 @@ public struct BorrowPlan: Movable {
 
 /// 一个实例独占替换表和查询进度。宿主处理依赖时可以追加其他模板，因此只保留源体身份。
 public struct Plan: Movable {
-    public parametric.Bindings arguments!;
+    public parametric.Elaboration<Request> elaboration!;
     public BorrowPlan borrows! = BorrowPlan();
     public calls.OperandPlan operands! = calls.OperandPlan();
     map.WyHashMap<Int, ir.Body> static_values! = map.WyHashMap<Int, ir.Body>();
-    Int cursor! = 0;
-    Request? pending! = null;
 
     init(self, Definition& definition, list.ArrayList<ir.Replacement> items) {
-        self.arguments = parametric.Bindings(definition.dependencies$.ref(), items);
+        self.elaboration = parametric.Elaboration<Request>(definition.dependencies$.ref(), definition.count(), items);
     }
 
     public Plan function(ir.Context&! ctx, Definition& definition, generics.Instance binding, ir.Attribute signature) {
@@ -661,7 +659,7 @@ public struct Plan: Movable {
 
     /// 区域共享活动替换表，实例只保存克隆本区域所需的类型和属性。
     public Plan child(self, Definition& definition) {
-        return Plan(definition, self.arguments.region_inputs(definition.dependencies$.ref()));
+        return Plan(definition, self.elaboration.arguments.region_inputs(definition.dependencies$.ref()));
     }
 
     public Bool bind_storage(
@@ -669,105 +667,89 @@ public struct Plan: Movable {
     ) {
         for t in ready.types.slice() {
             guard ready.bind_type(ctx, mapping, t) is .some(actual) else { return false; }
-            self.arguments.append(.type_ref(t, actual));
+            self.elaboration.arguments.append(.type_ref(t, actual));
         }
         return true;
     }
 
     /// 所有查询完成后才可移除仅用于解析调用或求值的绑定。签名始终保留在绑定末尾。
     public Bool prepare_runtime(Self&! self, Definition& definition) {
-        assert(self.cursor == definition.count());
-        return self.arguments.project(definition.dependencies$.ref());
+        return self.elaboration.prepare_runtime(definition.dependencies$.ref());
     }
 
     /// 常量读取在方言内完成。外部依赖未答复前，重复请求返回同一位置。
     public Request? next(Self&! self, ir.Context&! ctx, Definition& definition, ir.Substitution&! mapping) {
-        assert(self.arguments.root == definition.body.root());
-        if (self.pending != null) { return self.pending; }
-        while (self.cursor < definition.count()) {
-            _ site = definition.request(ctx, mapping, self.cursor);
+        assert(self.elaboration.arguments.root == definition.body.root());
+        if self.elaboration.current() is .some(pending) { return pending; }
+        while (!self.elaboration.ready(definition.body$.ref())) {
+            _ index = self.elaboration.position();
+            _ site = definition.request(ctx, mapping, index);
             if site is .call(signature, loc, _) && !self.borrows.targets.empty()
-                && self.borrows.lookup(definition.borrows$.ref(), definition.sites.get(self.cursor)) is .some(call)
+                && self.borrows.lookup(definition.borrows$.ref(), definition.sites.get(index)) is .some(call)
                 && self.borrows.targets.get(call) is .some(answer) {
                 if (answer$.get() != null) {
-                    self.cursor += 1;
+                    self.elaboration.advance();
                     continue;
                 }
-                self.pending = Request.reinfer(signature, loc, call.name);
-                return self.pending;
+                return self.elaboration.request(Request.reinfer(signature, loc, call.name));
             }
             if site is .constant(value) {
-                self.arguments.append(value);
-                self.cursor += 1;
+                self.elaboration.advance(value);
                 continue;
             }
-            self.pending = site;
-            return site;
+            if site is .static_data(_, _) || site is .unbound(_) { return self.elaboration.request(site); }
+            // 其余请求都以原操作的第一个属性为键。局部推导和静态数据不参与全局替换。
+            _ op = definition.body.operation(definition.sites.get(index));
+            return self.elaboration.request(site, definition.body.attrs(op)[0]);
         }
         return null;
     }
 
-    public Int operation(self, Definition& definition) { return definition.sites.get(self.cursor); }
+    public Int operation(self, Definition& definition) { return definition.sites.get(self.elaboration.position()); }
 
     public Void bind_default(Self&! self, Definition& definition, Int producer, Int region) {
-        self.operands.bind_default(producer, region, definition.sites.get(self.cursor));
+        self.operands.bind_default(producer, region, definition.sites.get(self.elaboration.position()));
     }
 
     /// 同一方法的不同调用可能按标签选中不同扩展，目标只属于当前操作。
     public Bool select_extension(Self&! self, ir.Attribute query, ir.Attribute target, Bool same_layout) {
-        guard self.pending is .some(site) && site is .call(signature, _, _) && signature == query else { return false; }
+        guard self.elaboration.current() is .some(site) && site is .call(signature, _, _) && signature == query else { return false; }
         // 改变输入列表时，目标签名与新操作数必须在展开默认区域后一起安装。
-        if (same_layout) { self.operands.select(self.cursor, target); }
+        if (same_layout) { self.operands.select(self.elaboration.position(), target); }
         return self.resolve(query, query);
     }
 
     public Bool adapt_call(
         Self&! self, Definition& definition, ir.OperationName target, ir.Attribute signature, calls.Argument[]& inputs
     ) {
-        guard self.pending is .some(site) && site is .call(_, _, layout) else { return false; }
-        return self.operands.adapt(definition.sites.get(self.cursor), target, signature, inputs,
+        guard self.elaboration.current() is .some(site) && site is .call(_, _, layout) else { return false; }
+        return self.operands.adapt(definition.sites.get(self.elaboration.position()), target, signature, inputs,
             definition.call_layouts$.ref(), layout);
     }
 
     /// 只读全局取址和切片借用按读取点展开，不将存储符号代入泛型实参。
     public Bool resolve_static(Self&! self, Definition& definition, ir.Body expression) {
-        if (self.arguments.root != definition.body.root() || !(self.pending is .some(.static_data(_, _)))) {
+        if (self.elaboration.arguments.root != definition.body.root() || !(self.elaboration.current() is .some(.static_data(_, _)))) {
             return false;
         }
-        self.static_values.set(definition.sites.get(self.cursor), expression);
-        self.pending = null;
-        self.cursor += 1;
-        return true;
+        self.static_values.set(definition.sites.get(self.elaboration.position()), expression);
+        return self.elaboration.resolve_local();
     }
 
     public Bool resolve(Self&! self, ir.Attribute query, ir.Attribute value) {
-        guard self.pending is .some(site) else { return false; }
-        if site is .call(signature, _, _) {
-            if (signature != query) { return false; }
-        } else if site is .reinfer(signature, _, name) {
-            if (signature != query) { return false; }
+        if self.elaboration.current() is .some(.reinfer(signature, _, name)) {
+            if (signature != query || !self.elaboration.resolve_local()) { return false; }
             self.borrows.targets.set(BorrowCall(signature = signature, name = name), value);
-        } else if site is .address(signature, _) {
-            if (signature != query) { return false; }
-        } else if site is .table(key, _, _, _, _) {
-            if (key != query) { return false; }
-        } else if site is .layout(key, _, _) {
-            if (key != query) { return false; }
-        } else if site is .evaluate(eval) {
-            if (eval.query != query) { return false; }
-        } else { return false; }
-        // 推导答案只作用于登记的调用点，不能替换共享同一签名的显式调用或取址。
-        if (!(site is .reinfer(_, _, _)) && query != value) { self.arguments.append(.attribute(query, value)); }
-        self.pending = null;
-        self.cursor += 1;
-        return true;
+            return true;
+        }
+        return self.elaboration.resolve(query, value);
     }
 
     public ir.Body? materialize(
         self, ir.Context&! ctx, Definition& definition, ir.OperationName integer, ir.OperationName floating
     ) {
-        if (self.arguments.root != definition.body.root() || self.cursor != definition.count()) { return null; }
-        guard definition.materialize(ctx, self.arguments.replacements(), integer, floating,
+        if (!self.elaboration.ready(definition.body$.ref())) { return null; }
+        guard definition.materialize(ctx, self.elaboration.arguments.replacements(), integer, floating,
             self.borrows$.ref(), self.operands$.ref(), self.static_values$.ref())
             is .some(instance) else { return null; }
         ir.Body body! = instance;
@@ -1469,8 +1451,8 @@ public struct Definition: Movable {
             return .table(query, requirement, mapping.apply(ctx, t), op.index, loc);
         }
         if (parametric.is_layout(ctx, name)) {
-            guard parametric.layout_type(ctx, self.body.name(op), attrs) is .some(t) else { return .unbound(loc); }
-            return .layout(query, mapping.apply(ctx, t), loc);
+            guard parametric.Layout.bind(ctx, self.body$.ref(), op, mapping) is .some(item) else { return .unbound(loc); }
+            return .layout(item);
         }
         guard args.length == 1 && args[0] is .attribute(param) else { return .unbound(loc); }
         _ value = mapping.apply(ctx, param);
