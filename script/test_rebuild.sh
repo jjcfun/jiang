@@ -2014,7 +2014,7 @@ for item in Pin Token; do
 done
 
 # 重绑标签与载荷后，函数体内的调用只在定义时推导一次。
-for item in layout drop; do
+for item in layout drop tag; do
     src="test/rebuild/run/specialization_enum_$item.jiang"
     "$JIANGC" --dump-resolution -o "$work/enum-$item.calls" "$src"
     test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/enum-$item.calls")" -eq 1

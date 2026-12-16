@@ -345,6 +345,7 @@ done
 - [无载荷枚举](../../test/rebuild/run/enum_storage.jiang)使用 `!core.aggregate.tag<声明符号, 整数类型>`。
   `jiang.sema.tag/discriminant` 经 `core.aggregate` 降到 `llvm`。各层验证底层整数的宽度与符号性，
   发射时只使用该整数。默认底层类型为 `Int32`，支持显式整数类型、成员简写、相等比较和 `is .case`。
+  [泛型类型实参](../../test/rebuild/run/specialization_enum_tag.jiang)保留标签类型。绑定依赖该类型的常量时，按底层整数宽度验证位模式，再构造原标签。
   [模块别名](../../test/rebuild/run/enum_modules.jiang)保留原枚举的身份，判别值在声明模块中求值。
 - 查询成员时从最近的显式值或已缓存值开始，按声明顺序填充连续隐式值。显式表达式复用编译期求值器，
   `jiang.sema` 按原值的符号和位宽检查[目标范围](../../test/rebuild/run/enum_limits.jiang)及递增溢出。
