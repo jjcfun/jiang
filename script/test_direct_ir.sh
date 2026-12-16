@@ -34,7 +34,22 @@ cases="$cases|package/fail/(dependency_cycle_a|cross_package_file_app|directory_
 cases="$cases|package/fail/directory_module_(file|foreign_boundary|entry_file|library_path)"
 cases="$cases|package/check/(source_dependency_base/base|std/main|tail_cross_module_lib/tail_cross_module_lib)"
 cases="$cases|package/run/tail_cross_module_app/main|import/fail/(core_package_user_import|std_internal_file_import)"
+cases="$cases|aggregate/check/tuple_literal|control_flow/fail/destructure_duplicate_binding"
+cases="$cases|lifetime/fail/tuple_index_(must_be_constant|out_of_bounds)|ownership/check/local_infer_binding"
+cases="$cases|ownership/fail/local_infer_(drops_rhs_mutability|requires_initializer)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
+
+tuple=test/rebuild/run/direct_ir_tuple.jiang
+"$JIANGC" --dump-syntax -o "$work/tuple.syntax" "$tuple"
+grep -Fq 'jiang.syntax.tuple(' "$work/tuple.syntax"
+grep -Fq 'jiang.syntax.subscript(' "$work/tuple.syntax"
+"$JIANGC" --dump-core -o "$work/tuple.core" "$tuple"
+grep -Fq 'core.aggregate.pack(' "$work/tuple.core"
+grep -Fq 'core.aggregate.extract(' "$work/tuple.core"
+"$JIANGC" --emit-llvm -o "$work/unary.ll" test/rebuild/run/direct_ir_tuple_unary.jiang
+if grep -Eq 'insertvalue|extractvalue' "$work/unary.ll"; then exit 1; fi
+"$JIANGC" --dump-resolution -o "$work/pairs" test/rebuild/run/direct_ir_tuple_alias.jiang
+test "$(grep -c 'jiang.sema.alias_bound(' "$work/pairs")" = 4
 
 app=test/rebuild/run/direct_ir_packages
 "$JIANGC" --emit-llvm -o "$work/packages.ll" "$app"
