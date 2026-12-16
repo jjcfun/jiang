@@ -2020,6 +2020,13 @@ for item in layout drop; do
     test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/enum-$item.calls")" -eq 1
 done
 
+# 模板实例的存储错误指向定义中的元素或数组，不能落到实例调用处。
+for pair in array_borrow:10:17 buffer_borrow:8:20 record_alloc:8:17 first_read:11:17 alloc_order:9:21; do
+    src="test/rebuild/fail/specialization_raw_${pair%%:*}.jiang"
+    if "$JIANGC" --check "$src" 2>"$work/raw.err"; then exit 1; fi
+    grep -Fxq "$src:${pair#*:}" "$work/raw.err"
+done
+
 # 裸指针读写在模板中保留，绑定后验证具体元素。嵌套调用和编译期区域均只推导一次。
 for item in combined forward region buffer composite address first; do
     src="test/rebuild/run/specialization_raw_$item.jiang"

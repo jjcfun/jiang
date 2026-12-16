@@ -536,6 +536,7 @@ done
   `$.get()` 和 `$.set(value)` 分别生成 `core.mem.read` 和 `core.mem.write`，写入要求可写视图。
   `core.mem.pointer` 取得位置的地址，`core.mem.view` 改变视图，发射到 LLVM 时两者复用原地址。
   [泛型复合值取址](../../test/rebuild/run/specialization_raw_address.jiang)按操作复核存储类型。数组取址保留投影前的[数组约束](../../test/rebuild/fail/specialization_raw_array_borrow.jiang)。
+  元素类型绑定后，整数组取址与[缓冲区分配](../../test/rebuild/fail/specialization_raw_buffer_borrow.jiang)直接在模板操作处报告借用冲突，保留定义中的检查顺序。
   [显式取首元素地址](../../test/rebuild/run/specialization_raw_first.jiang)只检查该位置，[按值读取](../../test/rebuild/fail/specialization_raw_first_read.jiang)还需验证复制能力和借用来源。
   运行期地址可以经机器字与整数互转。见[跨调用写入](../../test/rebuild/run/pointer_view.jiang)和
   [运行期整数地址](../../test/rebuild/run/pointer_number.jiang)。
