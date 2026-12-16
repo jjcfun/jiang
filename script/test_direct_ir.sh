@@ -24,6 +24,7 @@ tar --exclude=src/compiler/syntax --exclude=src/compiler/rebuild/queries.jiang \
 )
 
 cases='(direct_ir_[^/]*|bound_field_missing_(direct|alias|branch|empty|wrong|slice)|return_int|intcast|integer_range)'
+cases="$cases|integer_ops|negative_shift|large_shift|zero_divisor|signed_div_overflow|signed_rem_overflow|shift_amount"
 cases="$cases|bound_field_(direct|source|noop|extern_x|extern_y|package/main)|direct_ir_(packages|slice_package)/main"
 cases="$cases|view_field_(dupe|borrowed|readonly|noncopy|narrow|array|escape|parent|second|mixed|source_moved)"
 cases="$cases|view_field_shared_(child|parent|ref)|package_(dependency|name|root|self|version)/main"
@@ -168,12 +169,25 @@ cases="$cases|function/fail/plain_expr_statement|type/fail/tuple_type_extend_not
 cases="$cases|package/fail/public_api_unexported_type/main"
 cases="$cases|runtime/run/sentinel_string_literal_c_abi|type/run/extension_overload_applicability"
 cases="$cases|runtime/run/main_(unit|uint8)_return_code|control_flow/fail/unary_negate_requires_numeric"
+cases="$cases|control_flow/check/operators_and_compound_assignment|generic/check/nested_type_args_and_shift"
+cases="$cases|control_flow/fail/(bitwise_not_requires_integer|compound_assignment_requires_numeric|guard_else_must_exit)"
 cases="$cases|type/fail/(plain_array_to_sentinel_slice|sentinel_slice_to_plain_slice_implicit)"
 cases="$cases|function/fail/empty_array_(call_(length|nested_element|slice_storage|unbound_generic)|overload_ambiguous)"
 cases="$cases|function/fail/empty_array_nested_overload_ambiguous"
 cases="$cases|lifetime/fail/(borrowed_slice_after_owner_scope|local_slice_escape|local_slice_from_local_array_escape)"
 cases="$cases|literal/run/(string_line_continuation|string_literal_escape_values)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
+
+# 移位量按原宽度检查，除余和右移依据左值的符号性选择指令。
+operations=test/rebuild/run/integer_ops.jiang
+"$JIANGC" --dump-syntax -o "$work/ops.syntax" "$operations"
+grep -Fq 'jiang.syntax.guard()' "$work/ops.syntax"
+grep -Fq 'jiang.syntax.complement(' "$work/ops.syntax"
+"$JIANGC" --emit-llvm -o "$work/ops.ll" "$operations"
+for instruction in sdiv srem udiv urem ashr lshr; do
+    grep -Fq "$instruction i8 " "$work/ops.ll"
+done
+grep -Fq 'icmp ult i16 ' "$work/ops.ll"
 
 # 源类型决定扩展方向，入口 ABI 按实际返回类型归一化为 i32。
 integer=test/rebuild/run/direct_ir_integer_extend.jiang
