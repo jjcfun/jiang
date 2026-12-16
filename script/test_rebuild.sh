@@ -1867,6 +1867,14 @@ src=test/rebuild/run/specialization_default_regions.jiang
 "$JIANGC" --dump-resolution -o "$work/default-regions.ir" "$src"
 test "$(grep -c 'jiang[.]sema[.]inferred_call().*@width' "$work/default-regions.ir")" -eq 1
 
+# 借用形参绑定裸切片时，其他形参仍可查询布局。裸切片自身没有可用布局。
+src=test/rebuild/run/specialization_signature_view.jiang
+"$JIANGC" --dump-resolution -o "$work/signature-view.ir" "$src"
+test "$(grep -c 'jiang[.]sema[.]inferred_call().*@marker' "$work/signature-view.ir")" -eq 2
+src=test/rebuild/fail/specialization_callback_layout.jiang
+if "$JIANGC" --check "$src" 2>"$work/view-layout.err"; then exit 1; fi
+grep -Fxq "$src:6:12" "$work/view-layout.err"
+
 # 取址目标变化只重新推导消费该借用的调用，三个外围模板各推导一次。
 src=test/rebuild/run/specialization_reborrow.jiang
 "$JIANGC" --dump-resolution -o "$work/reborrow.ir" "$src"

@@ -504,7 +504,9 @@ done
   只有循环需要检查优先级更高的 `Sequence` 实现。切换遍历方式时仍需重查。
   [内建遍历](../../test/rebuild/run/specialization_contiguous_indexed.jiang)沿用模板的循环控制流。
   在初始化和借用检查前，循环生成的裸指针索引改为数组位置或切片索引。显式指针访问和用户协议调用保持原语义。
-  [借用切片](../../test/rebuild/run/specialization_contiguous_slice.jiang)和回调共用签名检查。显式句柄和推导出的裸切片仅在模板不读取整个形参值时共用视图。按值传入的切片可通过仅取址的参数槽提供协议接收者。
+  [入口借用](../../test/rebuild/run/specialization_signature_view.jiang)、[借用切片](../../test/rebuild/run/specialization_contiguous_slice.jiang)和回调共用签名检查。
+  布局请求在绑定后逐项验证，查询[裸切片自身的布局](../../test/rebuild/fail/specialization_callback_layout.jiang)时在查询处报错。
+  显式句柄和推导出的裸切片仅在模板不读取整个形参值时共用视图。按值传入的切片可通过仅取址的参数槽提供协议接收者。
   重借用允许收窄权限，
   保留哨兵与[来源](../../test/rebuild/fail/specialization_contiguous_conflict.jiang)。
   [元素类型](../../test/rebuild/run/specialization_contiguous_element.jiang)由实参绑定。
