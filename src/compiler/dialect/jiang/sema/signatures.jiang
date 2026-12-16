@@ -1,0 +1,164 @@
+#doc(module)
+    索引阶段固定声明身份并检查名字。类型绑定按需生成声明操作，完成后直接从语义图读取签名。
+#end
+
+import ir;
+import source;
+import func;
+import std;
+alias declarations = import "./declarations.jiang";
+alias members = import "./members.jiang";
+alias small = import "../../../support/small_vector.jiang";
+alias map = import "../../../support/map.jiang";
+alias string = import "../../../support/string.jiang";
+
+alias types = import "./type_names.jiang";
+public alias Issue = types.Issue;
+
+public struct Declaration: Copyable {
+    public source.Method method;
+    public ir.Attribute signature;
+
+    public Void dump(self, ir.Context& ctx, std.StringBuilder&! text) {
+        text.append(ctx.attribute_name(types.spelling(ctx, self.method.result$.some())$.some()));
+        text.append(" ");
+        text.append(ctx.attribute_name(self.method.name));
+        text.append("(");
+        for Int i in 0..self.method.inputs.length {
+            if (i != 0) { text.append(", "); }
+            _ param = self.method.inputs.get(ctx, i)$.some();
+            text.append(ctx.attribute_name(types.spelling(ctx, param.annotation$.some())$.some()));
+            text.append(" ");
+            text.append(ctx.attribute_name(param.name));
+            if (param.mutable_binding) { text.append("!"); }
+        }
+        text.append(")\n");
+    }
+
+    public ir.Body body(self, ir.Context&! ctx, ir.OperationName op, ir.Location loc) {
+        ir.Attribute[1] attrs = [self.signature];
+        return ir.Body.create(ctx, op, loc, attrs[..]);
+    }
+}
+
+struct Header: Copyable {
+    source.Method method;
+    ir.Symbol symbol;
+    ir.Location location;
+    Int index;
+    Int owner;
+}
+
+public struct Index: Movable {
+    types.Names aliases! = types.Names();
+    map.WyHashMap<Int, Header> headers! = map.WyHashMap<Int, Header>();
+
+    public Issue? collect(
+        Self&! self, ir.Context&! ctx, source.FunctionOps ops, ir.Body& item, Int owner, Bool syntax_only
+    ) {
+        _ loc = item.location(item.root());
+        if (ir.verify(ctx, item) != null) { return Issue(location = loc, code = "invalid_syntax"); }
+        if (item.name(item.root()) == source.alias_op(ctx)) {
+            if (syntax_only) { return null; }
+            return self.aliases.insert(ctx, item, owner);
+        }
+        guard ops.verified_header(ctx, item) is .some(method) else {
+            return Issue(location = loc, code = "invalid_syntax");
+        }
+        if (syntax_only) { return null; }
+        return self.insert(ctx, method, loc, owner);
+    }
+
+    Issue? insert(Self&! self, ir.Context&! ctx, source.Method method, ir.Location loc, Int owner) {
+        _ label = method.name;
+        if (method.inputs.length != 0 && string.equal(ctx.attribute_name(label), "main")) {
+            return Issue(location = loc, code = "main_parameter_not_supported");
+        }
+        _ names! = map.WyHashMap<Int, Bool>();
+        for Int i in 0..method.inputs.length {
+            _ param = method.inputs.get(ctx, i)$.some();
+            if (names.get(param.name.index) != null) {
+                _ site = if param.name_start is .some(start) {
+                    ir.Location(source = loc.source, start = start, length = ctx.attribute_name(param.name).length)
+                } else { loc };
+                return Issue(location = site, code = "duplicate_def");
+            }
+            names.set(param.name.index, true);
+        }
+        guard ctx.declare(null, ctx.attribute_name(label)) is .some(symbol) else {
+            return Issue(location = loc, code = "duplicate_function");
+        }
+        _ index = self.headers.len();
+        self.headers.set(label.index, Header(method = method, symbol = symbol, location = loc,
+            index = index, owner = owner));
+        return null;
+    }
+
+    Header? lookup(self, ir.Attribute name) {
+        guard self.headers.get(name.index) is .some(item) else { return null; }
+        return item$.get();
+    }
+}
+
+/// 名称索引在发起查询前完成。缓存只保存操作句柄，签名以 declared 操作的结果为准。
+public struct Requests: Movable {
+    Index index!;
+    declarations.Worklist tasks! = declarations.Worklist();
+    map.WyHashMap<Int, ir.Operation> resolved! = map.WyHashMap<Int, ir.Operation>();
+
+    public init(self, Index index) { self.index = index; }
+
+    public ir.Type@Issue resolve(
+        Self&! self, ir.Context&! ctx, members.Resolution&! resolution, ir.Attribute annotation,
+        ir.Location loc, ir.Type word
+    ) {
+        return self.index.aliases.resolve(ctx, resolution, annotation, loc, word);
+    }
+
+    /// 类型别名也参与完整模块检查。单函数检查只沿实际类型引用发起请求。
+    public Declaration?@Issue item(
+        Self&! self, ir.Context&! ctx, members.Resolution&! resolution, source.FunctionOps ops,
+        ir.Body& body, ir.Type word
+    ) {
+        _ loc = body.location(body.root());
+        if (body.name(body.root()) == ops.function) {
+            _ decl = try self.require(ctx, resolution, ops.name(body), loc, word) catch error { throw error; };
+            return decl;
+        }
+        _ name = body.attrs(body.root())[0];
+        _ t = try self.index.aliases.require(ctx, resolution, name, loc, word, true) catch error { throw error; };
+        return null;
+    }
+
+    public Declaration@Issue require(
+        Self&! self, ir.Context&! ctx, members.Resolution&! resolution, ir.Attribute name,
+        ir.Location site, ir.Type word
+    ) {
+        guard self.index.lookup(name) is .some(header) else {
+            throw Issue(location = site, code = "unknown_function");
+        }
+        _ method = header.method;
+        if self.resolved.get(header.index) is .some(cached) {
+            _ op = cached$.get();
+            return Declaration(method = method, signature = resolution.graph.attrs(op)[1]);
+        }
+        _ loc = header.location;
+        _ op = self.tasks.request(ctx, resolution.graph$.mut_ref(), resolution.block, resolution.tasks,
+            .signature(header.index, header.owner), loc);
+        _ result = try self.resolve(ctx, resolution, method.result$.some(), loc, word) catch error {
+            throw error;
+        };
+        _ inputs! = small.SmallVector<ir.Type>(method.inputs.length);
+        for Int i in 0..method.inputs.length {
+            _ param = method.inputs.get(ctx, i)$.some();
+            guard param.annotation is .some(annotation) && !param.has_default()
+                && !param.implicit_self else { throw Issue(location = loc, code = "unsupported_parameter"); }
+            _ t = try self.resolve(ctx, resolution, annotation, loc, word) catch error { throw error; };
+            inputs.add(t);
+        }
+        _ signature = func.signature(ctx, header.symbol, result, inputs.slice());
+        self.tasks.finish(ctx, resolution.graph$.mut_ref(), resolution.tasks, op, null, signature);
+        self.resolved.set(header.index, op);
+        return Declaration(method = method, signature = signature);
+    }
+}

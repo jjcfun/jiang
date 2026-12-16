@@ -14,11 +14,13 @@
 [Driver](../../src/compiler/rebuild/driver.jiang) 复用[共享扫描器](../../src/compiler/lexical/tokenizer.jiang)、
 符号表、诊断、公共方言和 LLVM 发射。[解析器](../../src/compiler/rebuild/parse.jiang)直接生成
 `jiang.syntax` 函数，语法操作用 SSA 边记录表达式依赖，名字与类型在此处仍是拼写。
-[函数转换](../../src/compiler/dialect/jiang/sema/functions.jiang)先登记签名，按请求解析局部绑定和函数调用。
-语义验证、初始化和借用检查先于公共操作转换。当前支持单文件、不可变 `Int` 形参与局部绑定、
-整数常量、加减乘、括号、位置实参、显式返回和尾表达式。函数返回 `Int`，`main` 不接收参数。
-形参沿用 `jiang.syntax.inputs`，语义转换将它们绑定到入口块参数。局部变量初始化后才遮蔽同名形参。
-尚未接入的语法直接报错。
+[签名索引](../../src/compiler/dialect/jiang/sema/signatures.jiang)登记声明并检查重名。
+检查单个函数时，按需绑定类型别名与被调函数的签名。`--dump-resolution` 显示解析结果。
+完整检查覆盖全部声明和函数体。
+[函数转换](../../src/compiler/dialect/jiang/sema/functions.jiang)支持单文件的 `Int` 形参与返回值、
+局部绑定、赋值、整数常量、加减乘、括号、位置实参、显式返回和尾表达式。`main` 不接收参数。
+可写和延迟初始化的变量使用 `jiang.place` 表示存储位置，读取产生 `jiang.ownership.copy`。
+初始化和借用检查先于向 `core.mem` 的转换。当前只覆盖整型位置，引用和生命周期尚待接入。
 
 运行期目标先检查全部函数，再从 `main` 沿公共 IR 的引用请求转换，按声明顺序发射可达定义。
 `--dump-core` 和 `--dump-llvm` 默认仍显示所有函数，可用 `--function` 限定单个函数。

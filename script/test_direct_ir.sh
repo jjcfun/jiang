@@ -25,6 +25,7 @@ tar --exclude=src/compiler/syntax --exclude=src/compiler/rebuild/queries.jiang \
 
 TEST_ROOT=test/rebuild TEST_FILTER='/(direct_ir_[^/]*|return_int)\.jiang$' bash script/test.sh
 cases='runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
+cases="$cases|control_flow/fail/use_before_initialization|ownership/fail/immutable_definite_assignment_reassign"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 sample=test/rebuild/run/direct_ir_forward.jiang
@@ -59,6 +60,28 @@ if "$JIANGC" --function main --check test/rebuild/fail/direct_ir_parameter_dupli
 fi
 grep -Fq 'direct_ir_parameter_duplicate.jiang:3:24' "$work/dup"
 grep -Fq 'duplicate_def' "$work/dup"
+# 签名绑定按需发生，重复请求共享同一个已完成操作。
+demand=test/rebuild/fail/direct_ir_alias_missing.jiang
+"$JIANGC" --dump-resolution --function main -o "$work/partial" "$demand"
+test "$(grep -c 'jiang.sema.declared(' "$work/partial")" = 2
+grep -Fq '@twice,' "$work/partial"
+if grep -Fq '@invalid,' "$work/partial"; then exit 1; fi
+if "$JIANGC" --function twice --check "$demand" 2>"$work/missing"; then exit 1; fi
+grep -Fq 'direct_ir_alias_missing.jiang:5:13' "$work/missing"
+grep -Fq 'unresolved_type' "$work/missing"
+"$JIANGC" --function main --check test/rebuild/fail/direct_ir_alias_cycle.jiang
+places=test/rebuild/run/direct_ir_places.jiang
+"$JIANGC" --dump-resolution -o "$work/aliases" "$places"
+test "$(grep -c 'jiang.sema.alias_bound(' "$work/aliases")" = 2
+"$JIANGC" --dump-signatures -o "$work/bindings" "$places"
+grep -Fxq 'Count step(Count n!)' "$work/bindings"
+"$JIANGC" --dump-sema -o "$work/places" "$places"
+for op in place.local place.parameter place.uninit place.store ownership.copy; do
+  grep -Fq "jiang.$op(" "$work/places"
+done
+"$JIANGC" --dump-core -o "$work/storage" "$places"
+for op in alloc_init alloc store load; do grep -Fq "core.mem.$op(" "$work/storage"; done
+if grep -Eq 'jiang\.(place\.(local|store)|ownership\.copy)\(' "$work/storage"; then exit 1; fi
 # 转储覆盖用户请求的定义，发射只从运行期根遍历。
 diamond=test/rebuild/run/direct_ir_reachable.jiang
 "$JIANGC" --dump-core -o "$work/all.core" "$diamond"

@@ -1,96 +1,21 @@
 #doc(module)
-    从语法函数收集签名，再独立转换所请求的函数体。只访问方言操作、符号和类型。
+    转换已取得签名的函数体。直接调用按需请求被调函数的签名，不递归转换其函数体。
 #end
 
-import std;
 import ir;
 alias small = import "../../../support/small_vector.jiang";
 import source;
 import arith;
 import func;
+import place;
 alias scope = import "./scope.jiang";
 alias Binding = scope.Binding<ir.Value>;
 alias operators = import "./operators.jiang";
 alias string = import "../../../support/string.jiang";
 alias list = import "../../../support/list.jiang";
-alias map = import "../../../support/map.jiang";
-
-public struct Issue: Copyable {
-    public ir.Location location;
-    public UInt8[]& code;
-}
-
-Bool is_word(ir.Context& ctx, ir.Attribute attr) {
-    guard source.TypeExpr.decode(ctx, attr) is .some(t) && t.count == 0 && t.base is .name(name)
-        && !name.contextual && ctx.arguments(name.path).length == 1
-        && name.last(ctx) is .some(label) else { return false; }
-    return string.equal(ctx.attribute_name(label), "Int");
-}
-
-public struct Declaration: Copyable {
-    public source.Method method;
-    public ir.Attribute signature;
-
-    public Void dump(self, ir.Context& ctx, std.StringBuilder&! text) {
-        text.append("Int ");
-        text.append(ctx.attribute_name(self.method.name));
-        text.append("(");
-        for Int i in 0..self.method.inputs.length {
-            if (i != 0) { text.append(", "); }
-            _ param = self.method.inputs.get(ctx, i)$.some();
-            text.append("Int ");
-            text.append(ctx.attribute_name(param.name));
-        }
-        text.append(")\n");
-    }
-
-    public ir.Body body(self, ir.Context&! ctx, ir.OperationName op, ir.Location loc) {
-        ir.Attribute[1] attrs = [self.signature];
-        return ir.Body.create(ctx, op, loc, attrs[..]);
-    }
-}
-
-public struct Declarations: Movable {
-    map.WyHashMap<Int, Declaration> signatures! = map.WyHashMap<Int, Declaration>();
-
-    public Issue? collect(Self&! self, ir.Context&! ctx, source.Method method, ir.Location loc, ir.Type word) {
-        if (!is_word(ctx, method.result$.some())) {
-            return Issue(location = loc, code = "unsupported_result_type");
-        }
-        _ label = method.name;
-        if (method.inputs.length != 0 && string.equal(ctx.attribute_name(label), "main")) {
-            return Issue(location = loc, code = "main_parameter_not_supported");
-        }
-        _ inputs! = small.SmallVector<ir.Type>(method.inputs.length);
-        _ names! = map.WyHashMap<Int, Bool>();
-        for Int i in 0..method.inputs.length {
-            _ param = method.inputs.get(ctx, i)$.some();
-            guard param.annotation is .some(annotation) && !param.mutable_binding && !param.has_default()
-                && !param.implicit_self else { return Issue(location = loc, code = "unsupported_parameter"); }
-            _ at = source.TypeExpr.decode(ctx, annotation)$.some().location(loc.source);
-            if (!is_word(ctx, annotation)) { return Issue(location = at, code = "unsupported_parameter_type"); }
-            if (names.get(param.name.index) != null) {
-                _ site = if param.name_start is .some(start) {
-                    ir.Location(source = loc.source, start = start, length = ctx.attribute_name(param.name).length)
-                } else { at };
-                return Issue(location = site, code = "duplicate_def");
-            }
-            names.set(param.name.index, true);
-            inputs.add(word);
-        }
-        guard ctx.declare(null, ctx.attribute_name(label)) is .some(symbol) else {
-            return Issue(location = loc, code = "duplicate_function");
-        }
-        _ signature = func.signature(ctx, symbol, word, inputs.slice());
-        self.signatures.set(label.index, Declaration(method = method, signature = signature));
-        return null;
-    }
-
-    public Declaration? lookup(self, ir.Attribute name) {
-        guard self.signatures.get(name.index) is .some(decl) else { return null; }
-        return decl$.get();
-    }
-}
+alias signatures = import "./signatures.jiang";
+alias members = import "./members.jiang";
+alias Issue = signatures.Issue;
 
 public struct FunctionPass: Copyable {
     public source.FunctionOps syntax;
@@ -101,6 +26,37 @@ public struct FunctionPass: Copyable {
     public ir.OperationName mul;
     public ir.OperationName call;
     public ir.OperationName ret;
+    public place.LocalOps slots;
+    public ir.OperationName copy_op;
+
+    Bool is_place(self, ir.Context& ctx, ir.Body& body, ir.Value value) {
+        return place.element_type(ctx, ctx.signature(self.slots.local).dialect, body.type_of(value)) != null;
+    }
+
+    /// 已初始化的只读标量直接绑定 SSA 值。可写或尚未初始化的位置保留存储身份。
+    ir.Value bind(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, source.Input local,
+        ir.Value? initial, ir.Location loc, Bool parameter = false
+    ) {
+        if initial is .some(value) {
+            if (!local.mutable_binding) { return value; }
+            ir.Value[1] args = [value];
+            _ kind = if parameter { self.slots.parameter } else { self.slots.local };
+            _ op = out.append(ctx, block, kind, args[..], loc);
+            return out.result(op);
+        }
+        _ kind = if local.mutable_binding { self.slots.uninit_mut } else { self.slots.uninit };
+        ir.Value[0] empty = [];
+        _ op = out.append(ctx, block, kind, empty[..], loc);
+        return out.result(op);
+    }
+
+    ir.Value read(self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Value value, ir.Location loc) {
+        if (!self.is_place(ctx, out, value)) { return value; }
+        ir.Value[1] args = [value];
+        _ op = out.append(ctx, block, self.copy_op, args[..], loc);
+        return out.result(op);
+    }
 
     ir.OperationName? arithmetic(self, UInt8[]& sign) {
         if (string.equal(sign, "+")) { return self.add; }
@@ -109,9 +65,11 @@ public struct FunctionPass: Copyable {
         return null;
     }
 
-    public Issue? run(self, ir.Context&! ctx, Declarations& decls, ir.Body& input, ir.Body&! out) {
+    public Issue? run(
+        self, ir.Context&! ctx, members.Resolution&! resolution, signatures.Requests&! requests,
+        signatures.Declaration decl, ir.Body& input, ir.Body&! out
+    ) {
         _ number = arith.IntegerType.decode(ctx, self.word)$.some();
-        _ decl = decls.lookup(self.syntax.name(input))$.some();
         _ params = decl.method.inputs;
         _ types! = small.SmallVector<ir.Type>(params.length);
         for Int i in 0..params.length { types.add(func.component(ctx, decl.signature, i + 1)$.some()); }
@@ -121,7 +79,13 @@ public struct FunctionPass: Copyable {
         _ locals! = small.SmallVector<Binding>(params.length);
         for Int i in 0..params.length {
             _ param = params.get(ctx, i)$.some();
-            locals.add(Binding(name = param.name, value = out.argument(block, i)));
+            _ arg = out.argument(block, i);
+            _ loc = input.location(input.root());
+            _ site = if param.name_start is .some(start) {
+                ir.Location(source = loc.source, start = start, length = ctx.attribute_name(param.name).length)
+            } else { loc };
+            _ value = self.bind(ctx, out, block, param, arg, site, true);
+            locals.add(Binding(name = param.name, value = value));
         }
         _ values! = list.ArrayList<ir.Value?>();
         for Int i in 0..input.value_count() { values.add(null); }
@@ -139,16 +103,35 @@ public struct FunctionPass: Copyable {
                 exited = true;
                 continue;
             }
-            if (kind == self.syntax.bind) {
-                if (!is_word(ctx, attrs[0])) {
-                    return Issue(location = loc, code = "unsupported_binding_type");
+            if (kind == self.syntax.bind || kind == self.syntax.uninit) {
+                _ local = source.Input.decode(ctx, .attribute(attrs[0]))$.some();
+                _ annotation = local.annotation$.some();
+                _ t = try requests.resolve(ctx, resolution, annotation, loc, self.word) catch issue { return issue; };
+                ir.Value? initial! = null;
+                if (kind == self.syntax.bind) {
+                    initial = values.get(input.input(op, 0).index);
+                    if (out.type_of(initial$.some()) != t) {
+                        return Issue(location = loc, code = "binding_type_mismatch");
+                    }
                 }
                 // 形参属于外层，局部变量在自己的初始化表达式完成后才可见。
-                if (Binding.find(ctx, locals.slice(), ctx.attribute_name(attrs[1]), params.length) != null) {
+                if (Binding.find(ctx, locals.slice(), ctx.attribute_name(local.name), params.length) != null) {
                     return Issue(location = loc, code = "duplicate_def");
                 }
-                _ value = values.get(input.input(op, 0).index)$.some();
-                locals.add(Binding(name = attrs[1], value = value));
+                _ value = self.bind(ctx, out, block, local, initial, loc);
+                locals.add(Binding(name = local.name, value = value));
+                continue;
+            }
+            if (kind == self.syntax.assign) {
+                guard Binding.find(ctx, locals.slice(), ctx.attribute_name(attrs[0]), 0) is .some(index) else {
+                    return Issue(location = loc, code = "unknown_name");
+                }
+                _ slot = locals.get(index).value;
+                if (!self.is_place(ctx, out, slot)) {
+                    return Issue(location = loc, code = "immutable_assignment_target");
+                }
+                ir.Value[2] args = [slot, values.get(input.input(op, 0).index)$.some()];
+                out.append(ctx, block, self.slots.store, args[..], loc);
                 continue;
             }
             ir.Value result!;
@@ -163,14 +146,14 @@ public struct FunctionPass: Copyable {
                 guard Binding.find(ctx, locals.slice(), ctx.attribute_name(attrs[0]), 0) is .some(index) else {
                     return Issue(location = loc, code = "unknown_name");
                 }
-                result = locals.get(index).value;
+                result = self.read(ctx, out, block, locals.get(index).value, loc);
             } else if (ctx.prototype(kind) == self.syntax.invoke) {
                 if (Binding.find(ctx, locals.slice(), ctx.attribute_name(attrs[0]), 0) != null) {
                     return Issue(location = loc, code = "callee_not_function");
                 }
-                guard decls.lookup(attrs[0]) is .some(callee) else {
-                    return Issue(location = loc, code = "unknown_function");
-                }
+                _ callee = try requests.require(ctx, resolution, attrs[0], loc, self.word) catch issue {
+                    return issue;
+                };
                 _ count = input.input_count(op);
                 if (count != func.arity(ctx, callee.signature)) {
                     return Issue(location = loc, code = "call_arity_mismatch");
