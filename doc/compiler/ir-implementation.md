@@ -935,7 +935,8 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 模板中的扩展调用在接收者绑定后[重新查询可见成员](../../test/rebuild/run/specialization_extension_priority.jiang)。
 [重载方法](../../test/rebuild/run/specialization_extension_overloads.jiang)在调用点保留转换前的类型、字面量种类及字符串长度。实例按形参映射重放[匹配和排序](../../test/rebuild/run/specialization_extension_ranks.jiang)，再复核选中目标的调用效果和来源契约。
 [泛型方法](../../test/rebuild/run/specialization_extension_method_overload.jiang)先按可见性、约束和实参布局过滤候选。
-调用点单独记录[显式泛型实参数量](../../test/rebuild/run/specialization_extension_method_explicit.jiang)，区分显式指定和推导。只剩原方法时复用其绑定。
+调用点单独记录[显式泛型实参数量](../../test/rebuild/run/specialization_extension_method_explicit.jiang)，区分显式指定和推导。有多个候选时，用独立实参类型和字面量默认类型发起同一套推导查询。显式类型实参按候选声明重新绑定。
+[普通与泛型方法](../../test/rebuild/run/specialization_extension_method_mixed.jiang)先检查[约束](../../test/rebuild/run/specialization_extension_method_constraint.jiang)和实参匹配，再比较[扩展优先级](../../test/rebuild/run/specialization_extension_method_priority.jiang)、是否泛型和匹配代价。只有选中的方法才请求实例。
 [方法自己的实参](../../test/rebuild/run/specialization_extension_method.jiang)按原声明重新绑定。
 复用前核对参数、结果、调用效果和公开借用来源。[结果不再携带借用](../../test/rebuild/run/specialization_extension_result.jiang)时仍检查参数之间的约束。
 [具名实参](../../test/rebuild/run/specialization_extension_labels.jiang)已按形参排列，换目标后按调用点[重排操作数](../../test/rebuild/run/specialization_extension_cycle.jiang)，保持源码求值顺序和尾随闭包位置，再复核借用。

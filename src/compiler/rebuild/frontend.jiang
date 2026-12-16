@@ -5534,41 +5534,62 @@ public struct Frontend: Movable {
                 if (!same && !self.checked.ref_at(checked).template.call_layouts.project(p.ctx$.ref(), layout,
                     method.parameters, f.parameters, sources$.mut_ref())) { continue; }
                 if (!f.receiver) { return null; }
-                // 方法自身有类型参数时，等所有声明通过可见性、可用性和实参布局筛选后再绑定。
-                if (method.scope != null) {
+                // 定义时无需排序的调用没有保存实参线索，只能复用唯一原方法。
+                if (method.scope != null && !ranked) {
                     if (generic != null || !same || f.scope == null) { return null; }
                     generic = symbol;
                     continue;
                 }
-                guard self.bound_method(p, method, f, loc, mapping) is .some(target)
-                    && target.contract == .absent else { return null; }
                 Int?[]&? inputs = if same { null } else { sources.slice() };
-                candidates.begin(symbol, self.method_priority(p, target));
+                sema.Instance? binding! = null;
+                if declaration is .generic(index) {
+                    if (!ranked) { return null; }
+                    _ source = self.templates.get(index);
+                    sema.Instance? inferred;
+                    if (explicit_count == 0) {
+                        sema.calls.Evidence facts! = sema.calls.Evidence();
+                        self.checked.ref_at(checked).template.call_layouts.evidence(p.ctx$.mut_ref(),
+                            p.resolution.matcher$.ref(), mapping, op, f.signature, inputs, facts$.mut_ref());
+                        inferred = self.infer_arguments(p, source, f, facts$.ref(), null, loc);
+                    } else {
+                        guard method.scope is .some(original) && original.binding is .some(args) else { return null; }
+                        // 常量实参可能依赖原声明的目标类型，跨声明时不能复用转换后的值。
+                        if (method.owner != f.owner || method.name != f.name) {
+                            for Int n in 0..explicit_count {
+                                if (source.constant_at(p.ctx$.ref(), n) != null
+                                    || self.templates.get(original.index).constant_at(p.ctx$.ref(), n) != null) {
+                                    return null;
+                                }
+                            }
+                        }
+                        _ call = args.substitute(p.ctx$.mut_ref(), mapping);
+                        inferred = call.rebind(p.ctx$.ref(), source.declaration());
+                    }
+                    list.ArrayList<ir.Parameter> providers! = list.ArrayList<ir.Parameter>();
+                    guard inferred is .some(b)
+                        && self.check_binding(p, source, b, null, providers$.mut_ref()) else { continue; }
+                    binding = b;
+                }
+                if (f.contract != .absent) { return null; }
+                candidates.begin(symbol, self.method_priority(p, f));
                 if ranked {
                     guard self.checked.ref_at(checked).template.call_layouts.rank(p.ctx$.mut_ref(), rules, mapping,
-                        op, method.signature, target.signature, inputs, candidates$.mut_ref()) is .some(match)
+                        op, method.signature, f.signature, inputs, candidates$.mut_ref(),
+                        p.resolution.matcher$.ref(), p.resolution.graph$.ref(), binding) is .some(match)
                         else { return null; }
                     if (!match) { continue; }
                 } else if !unique && !overload.preserves_call(p.ctx$.mut_ref(), mapping, method.signature,
-                    target.signature, inputs) {
+                    f.signature, inputs) {
                     return null;
                 }
-                if (unique) {
-                    return self.check_extension_contract(p, method, target);
-                }
-                candidates.finish(p.ctx$.mut_ref(), null);
+                if (unique && binding == null) { return self.check_extension_contract(p, method, f); }
+                candidates.finish(p.ctx$.mut_ref(), binding);
             }
         }
         if generic is .some(symbol) {
             guard self.prototype(self.symbols.target(symbol)) is .some(i) else { return null; }
             guard self.bound_method(p, method, self.functions.get(i), loc, mapping) is .some(target)
                 && target.contract == .absent else { return null; }
-            if ranked {
-                candidates.begin(symbol, self.method_priority(p, target));
-                guard self.checked.ref_at(checked).template.call_layouts.rank(p.ctx$.mut_ref(), rules, mapping,
-                    op, method.signature, target.signature, null, candidates$.mut_ref()) is .some(match)
-                    && match else { return null; }
-            }
             return self.check_extension_contract(p, method, target);
         }
         if (candidates.empty()) { return null; }
@@ -5578,6 +5599,11 @@ public struct Frontend: Movable {
             is .some(best) else {
             self.reject_at(loc, "ambiguous_call_overload", "multiple overloads match this call");
             return null;
+        }
+        if self.symbols.target(best.symbol) is .generic(index) {
+            guard best.binding is .some(binding) && self.instance(p, loc, index, binding) is .some(target)
+                && target.contract == .absent else { return null; }
+            return self.check_extension_contract(p, method, target);
         }
         guard self.symbols.target(best.symbol) is .function(index) else { return null; }
         return self.check_extension_contract(p, method, self.functions.get(index));
@@ -10310,9 +10336,16 @@ public struct Frontend: Movable {
             _ known = if evidence is .some(types) { types[i] } else { self.argument_type(p, body, locals, arg.value) };
             facts.add(n, known, self.literal_type(p, arg.value));
         }
+        return self.infer_arguments(p, source, f, facts$.ref(), hint, self.location(call.callee), missing$.move());
+    }
+
+    sema.Instance? infer_arguments(
+        self, convert.Pipeline&! p, generics.Template source, Declaration f, sema.calls.Evidence& facts,
+        ir.Type? hint, ir.Location loc, list.ArrayList<ir.Symbol>&!? missing = null
+    ) {
         _ rules = p.matching();
         _ query = p.resolution.calls.request(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(), p.resolution.block,
-            source.declaration(), f.signature, facts$.ref(), hint, self.location(call.callee));
+            source.declaration(), f.signature, facts, hint, loc);
         return p.resolution.calls.resolve(p.ctx$.mut_ref(), p.resolution.graph$.mut_ref(),
             p.resolution.matcher$.ref(), rules$.ref(), query, missing$.move());
     }
@@ -11294,15 +11327,18 @@ public struct Frontend: Movable {
             guard self.unit().get(node).data is .call_arg(arg) else { self.unsupported(node); return null; }
             // 裸字面量从形参获得上下文，算术表达式先按独立表达式推断默认数值类型。
             if self.unit().get(arg.value).data is .literal(lit) {
-                types.add(self.argument_type(p, body, locals, arg.value));
-                if (record) { evidence.add(.literal(self.literal_kind(lit), self.literal_length(lit))); }
+                _ t = self.argument_type(p, body, locals, arg.value);
+                types.add(t);
+                if (record) {
+                    evidence.add(matching.Hint(known = t, fallback = self.literal_type(p, arg.value),
+                        literal = self.literal_kind(lit), length = self.literal_length(lit)));
+                }
                 continue;
             }
             _ t = self.element_hint(p, body, locals, arg.value);
             types.add(t);
             if (!record) { continue; }
-            if t is .some(value) { evidence.add(.typed(value)); }
-            else { evidence.add(.contextual); }
+            evidence.add(matching.Hint(known = t, fallback = self.literal_type(p, arg.value)));
         }
         if (!self.store.diagnostics.empty()) { return null; }
         if record && hints$.move() is .some(saved) { saved$.set(evidence$.move()); }
