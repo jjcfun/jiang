@@ -10,6 +10,7 @@ import aggregate;
 import func;
 import cf;
 import place;
+alias calls = import "./calls.jiang";
 alias scope = import "./scope.jiang";
 alias Binding = scope.Binding<ir.Value>;
 alias operators = import "./operators.jiang";
@@ -41,12 +42,13 @@ public struct FunctionPass: Copyable {
     public place.LocalOps slots;
     public ir.OperationName copy_op;
     public aggregate.Ops constructors;
+    public ir.OperationName field;
 
     ir.Type? element(self, ir.Context& ctx, ir.Body& body, ir.Value value) {
         return place.element_type(ctx, ctx.signature(self.slots.local).dialect, body.type_of(value));
     }
 
-    /// 已初始化的只读标量直接绑定 SSA 值。存储操作按元素类型特化，保留原操作的访问语义。
+    /// 已初始化的只读变量直接绑定 SSA 值。存储操作按元素类型特化，保留原操作的访问语义。
     ir.Value bind(
         self, ir.Context&! ctx, ir.Body&! out, ir.Block block, source.Input local,
         ir.Type t, ir.Value? initial, ir.Location loc, Bool parameter = false
@@ -138,8 +140,25 @@ public struct FunctionPass: Copyable {
         }
         _ values! = list.ArrayList<ir.Value?>();
         for Int i in 0..input.value_count() { values.add(null); }
+        // 仅沿赋值目标的基值反向传递位置需求，下标和右侧表达式仍按值求值。
+        _ destinations! = list.ArrayList<Bool>();
+        for Int i in 0..input.value_count() { destinations.add(false); }
+        for Int i in 0..input.operation_count() {
+            _ op = input.operation(i);
+            if (input.name(op) != self.syntax.assign) { continue; }
+            ir.Value target! = input.input(op, 0);
+            while input.definition(target) is .result(producer, _) {
+                destinations.set(target.index, true);
+                _ kind = input.name(producer);
+                if (kind == self.syntax.reference) { break; }
+                if (kind != self.syntax.member && kind != self.syntax.subscript) {
+                    return Issue(location = input.location(op), code = "immutable_assignment_target");
+                }
+                target = input.input(producer, 0);
+            }
+        }
         _ exit = try self.sequence(ctx, resolution, requests, input, input.block(0), out,
-            block, locals$.mut_ref(), values$.mut_ref()) catch issue { return issue; };
+            block, locals$.mut_ref(), values$.mut_ref(), destinations$.ref()) catch issue { return issue; };
         if (exit != null) { return Issue(location = input.location(input.root()), code = "missing_return"); }
         return null;
     }
@@ -154,22 +173,81 @@ public struct FunctionPass: Copyable {
         if (Binding.find(ctx, locals.slice(), ctx.attribute_name(attrs[0]), 0) != null) {
             throw Issue(location = loc, code = "callee_not_function");
         }
-        _ callee = try requests.require(ctx, resolution, attrs, loc) catch issue {
-            throw issue;
-        };
         _ count = input.input_count(op);
+        _ syntax_args = source.Arguments.decode(ctx, ctx.signature(self.syntax.invoke).dialect, attrs, count)$.some();
+        _ target = try requests.require(ctx, resolution, attrs[..syntax_args.path_length], loc)
+            catch issue { throw issue; };
+        if target is .record(t, record, external) {
+            _ ordered! = small.SmallVector<ir.Value?>(record.count);
+            for Int i in 0..record.count { ordered.add(null); }
+            for Int i in 0..count {
+                _ operand = input.input(op, i);
+                _ site = if input.definition(operand) is .result(def, _) { input.location(def) } else { loc };
+                guard syntax_args.name(ctx, i) is .some(name) else {
+                    throw Issue(location = site, code = "default_initializer_requires_labels");
+                }
+                guard requests.position(ctx, t, name) is .some(index) else {
+                    throw Issue(location = site, code = "unknown_field_initializer");
+                }
+                if (external && !record.visible(ctx, index)) { throw Issue(location = site, code = "private_set"); }
+                if (ordered.get(index) != null) {
+                    throw Issue(location = site, code = "duplicate_field_initializer");
+                }
+                _ value = values.get(operand.index)$.some();
+                if (aggregate.element(ctx, t, index) != out.type_of(value)) {
+                    throw Issue(location = site, code = "field_initializer_type_mismatch");
+                }
+                ordered.set(index, value);
+            }
+            _ fields! = small.SmallVector<ir.Value>(record.count);
+            _ types! = small.SmallVector<ir.Type>(record.count);
+            for Int i in 0..record.count {
+                guard ordered.get(i) is .some(field) else {
+                    throw Issue(location = loc, code = "missing_field_initializer");
+                }
+                fields.add(field);
+                types.add(out.type_of(field));
+            }
+            ir.Type[1] result = [t];
+            _ pack = ctx.specialize(self.constructors.pack, types.slice(), result[..]);
+            _ init_op = out.append(ctx, block, pack, fields.slice(), loc);
+            return out.result(init_op);
+        }
+        guard target is .function(callee) else { throw Issue(location = loc, code = "callee_not_function"); }
+        _ slots! = calls.Bindings(offset = 0);
+        if (syntax_args.labels != null) {
+            _ d = ctx.signature(self.call).dialect;
+            _ labels! = small.SmallVector<ir.Parameter>();
+            _ params = callee.method.inputs;
+            for Int i in 0..params.length {
+                _ param = params.get(ctx, i)$.some();
+                labels.add(calls.parameter(ctx, d, ctx.attribute_name(param.name), param.has_default()));
+            }
+            _ layout = calls.Parameters.define(ctx, d, labels.slice());
+            for Int i in 0..count {
+                UInt8[]&? key = if syntax_args.name(ctx, i) is .some(name) { ctx.attribute_name(name) } else { null };
+                if slots.add(ctx, layout, key, false) is .some(error) {
+                    UInt8[]& code = switch error {
+                        .unknown => "unknown_named_argument",
+                        .duplicate => "duplicate_named_argument",
+                        .positional_after_named => "positional_after_named_arg",
+                    };
+                    throw Issue(location = loc, code = code);
+                }
+                if (key != null) { slots.supply(input.input(op, i)); }
+            }
+        }
         if (count != func.arity(ctx, callee.signature)) {
             throw Issue(location = loc, code = "call_arity_mismatch");
         }
         _ args! = small.SmallVector<ir.Value>(count);
         _ actual! = small.SmallVector<ir.Type>(count);
         for Int i in 0..count {
-            _ arg = values.get(input.input(op, i).index)$.some();
+            _ operand = if slots.supplied(i) is .some(named) { named } else { input.input(op, i) };
+            _ arg = values.get(operand.index)$.some();
             _ t = out.type_of(arg);
             if (func.component(ctx, callee.signature, i + 1) != t) {
-                _ site = if input.definition(input.input(op, i)) is .result(def, _) {
-                    input.location(def)
-                } else { loc };
+                _ site = if input.definition(operand) is .result(def, _) { input.location(def) } else { loc };
                 throw Issue(location = site, code = "call_arg_type_mismatch");
             }
             args.add(arg);
@@ -177,8 +255,8 @@ public struct FunctionPass: Copyable {
         }
         ir.Type[1] result_types = [func.component(ctx, callee.signature, 0)$.some()];
         _ invoke = ctx.specialize(self.call, actual.slice(), result_types[..]);
-        ir.Attribute[1] target = [callee.signature];
-        _ def = out.append(ctx, block, invoke, args.slice(), loc, target[..]);
+        ir.Attribute[1] signature = [callee.signature];
+        _ def = out.append(ctx, block, invoke, args.slice(), loc, signature[..]);
         return out.result(def);
     }
 
@@ -190,6 +268,20 @@ public struct FunctionPass: Copyable {
         _ kind = ctx.specialize(self.constructors.extract, inputs[..], output[..]);
         ir.Attribute[1] attrs = [aggregate.position(ctx, index)];
         ir.Value[1] args = [value];
+        _ op = out.append(ctx, block, kind, args[..], loc, attrs[..]);
+        return out.result(op);
+    }
+
+    ir.Value project(
+        self, ir.Context&! ctx, ir.Body&! out, ir.Block block, ir.Value base, Int index, ir.Location loc
+    ) {
+        ir.Type[1] inputs = [out.type_of(base)];
+        _ t = self.element(ctx, out, base)$.some();
+        _ member = aggregate.element(ctx, t, index)$.some();
+        ir.Type[1] result = [place.reference(ctx, ctx.signature(self.field).dialect, member)];
+        _ kind = ctx.specialize(self.field, inputs[..], result[..]);
+        ir.Attribute[1] attrs = [aggregate.position(ctx, index)];
+        ir.Value[1] args = [base];
         _ op = out.append(ctx, block, kind, args[..], loc, attrs[..]);
         return out.result(op);
     }
@@ -250,7 +342,7 @@ public struct FunctionPass: Copyable {
         self, ir.Context&! ctx, members.Resolution&! resolution, signatures.Requests&! requests,
         ir.Body& input, ir.Block source_block, ir.Body&! out, ir.Block entry,
         small.SmallVector<Binding>&! locals, list.ArrayList<ir.Value?>&! values,
-        Loop? targets = null, Bool tail_position = true
+        list.ArrayList<Bool>& destinations, Loop? targets = null, Bool tail_position = true
     ) {
         _ base = locals.len();
         _ number = arith.IntegerType.decode(ctx, self.word)$.some();
@@ -287,8 +379,8 @@ public struct FunctionPass: Copyable {
                 ir.Value[2] args = [left, left];
                 out.append(ctx, block, self.branches.cond_br, args[..], loc, edges[..]);
                 _ test = input.entry(input.region(op, 0))$.some();
-                _ exit = try self.sequence(ctx, resolution, requests, input, test, out, rhs, locals, values)
-                    catch issue { throw issue; };
+                _ exit = try self.sequence(ctx, resolution, requests, input, test, out, rhs,
+                    locals, values, destinations) catch issue { throw issue; };
                 _ last = input.last(test)$.some();
                 ir.Value[1] right = [values.get(input.input(last, 0).index)$.some()];
                 ir.Block[1] dest = [join];
@@ -302,8 +394,8 @@ public struct FunctionPass: Copyable {
                 _ head = if loop { out.add_block(region, none[..]) } else { block };
                 if (loop) { self.jump(ctx, out, block, head, loc); }
                 _ test = input.entry(input.region(op, 0))$.some();
-                _ checked = try self.sequence(ctx, resolution, requests, input, test, out, head, locals, values)
-                    catch issue { throw issue; };
+                _ checked = try self.sequence(ctx, resolution, requests, input, test, out, head,
+                    locals, values, destinations) catch issue { throw issue; };
                 _ last = input.last(test)$.some();
                 _ condition = values.get(input.input(last, 0).index)$.some();
                 _ yes = out.add_block(region, none[..]);
@@ -315,7 +407,7 @@ public struct FunctionPass: Copyable {
                 Loop? active = if loop { Loop(head = head, exit = no) } else { targets };
                 _ tail = tail_position && cursor == null && !loop;
                 _ left = try self.sequence(ctx, resolution, requests, input, body, out, yes,
-                    locals, values, active, tail) catch issue { throw issue; };
+                    locals, values, destinations, active, tail) catch issue { throw issue; };
                 if (loop) {
                     if left is .some(end) { self.jump(ctx, out, end, head, loc); }
                     path = no;
@@ -323,7 +415,7 @@ public struct FunctionPass: Copyable {
                 }
                 _ other = input.entry(input.region(op, 2))$.some();
                 _ right = try self.sequence(ctx, resolution, requests, input, other, out, no,
-                    locals, values, targets, tail) catch issue { throw issue; };
+                    locals, values, destinations, targets, tail) catch issue { throw issue; };
                 if left is .some(a) && right is .some(b) {
                     _ join = out.add_block(region, none[..]);
                     self.jump(ctx, out, a, join, loc);
@@ -360,14 +452,11 @@ public struct FunctionPass: Copyable {
                 continue;
             }
             if (kind == self.syntax.assign) {
-                guard Binding.find(ctx, locals.slice(), ctx.attribute_name(attrs[0]), 0) is .some(index) else {
-                    throw Issue(location = loc, code = "unknown_name");
-                }
-                _ slot = locals.get(index).value;
+                _ slot = values.get(input.input(op, 0).index)$.some();
                 guard self.element(ctx, out, slot) is .some(t) else {
                     throw Issue(location = loc, code = "immutable_assignment_target");
                 }
-                ir.Value[2] args = [slot, values.get(input.input(op, 0).index)$.some()];
+                ir.Value[2] args = [slot, values.get(input.input(op, 1).index)$.some()];
                 if (out.type_of(args[1]) != t) {
                     throw Issue(location = loc, code = "assignment_type_mismatch");
                 }
@@ -400,7 +489,13 @@ public struct FunctionPass: Copyable {
                 guard Binding.find(ctx, locals.slice(), ctx.attribute_name(attrs[0]), 0) is .some(index) else {
                     throw Issue(location = loc, code = "unknown_name");
                 }
-                result = self.read(ctx, out, block, locals.get(index).value, loc);
+                _ local = locals.get(index).value;
+                if (destinations.get(input.result(op).index)) {
+                    if (self.element(ctx, out, local) == null) {
+                        throw Issue(location = loc, code = "immutable_assignment_target");
+                    }
+                    result = local;
+                } else { result = self.read(ctx, out, block, local, loc); }
             } else if (ctx.prototype(kind) == self.syntax.invoke) {
                 result = try self.invoke(ctx, resolution, requests, input, op, out, block, locals, values)
                     catch issue { throw issue; };
@@ -417,23 +512,39 @@ public struct FunctionPass: Copyable {
                 _ pack = ctx.specialize(self.constructors.pack, fields.slice(), output[..]);
                 _ def = out.append(ctx, block, pack, args.slice(), loc);
                 result = out.result(def);
-            } else if (kind == self.syntax.subscript) {
+            } else if (kind == self.syntax.member || kind == self.syntax.subscript) {
                 _ value = values.get(input.input(op, 0).index)$.some();
-                guard aggregate.tuple_size(ctx, out.type_of(value)) is .some(count) else {
-                    throw Issue(location = loc, code = "not_indexable");
+                _ writing = destinations.get(input.result(op).index);
+                _ t = if writing { self.element(ctx, out, value)$.some() } else { out.type_of(value) };
+                if writing && out.definition(value) is .result(root, _)
+                    && ctx.prototype(out.name(root)) == self.slots.uninit {
+                    throw Issue(location = loc, code = "immutable_assignment_target");
                 }
-                _ operand = input.input(op, 1);
-                guard input.definition(operand) is .result(index, _) else {
-                    throw Issue(location = loc, code = "invalid_syntax");
+                Int position;
+                if (kind == self.syntax.member) {
+                    position = try requests.field(ctx, t, attrs[0], loc, writing) catch issue { throw issue; };
+                } else {
+                    guard aggregate.tuple_size(ctx, t) is .some(count) else {
+                        throw Issue(location = loc, code = "not_indexable");
+                    }
+                    _ operand = input.input(op, 1);
+                    guard input.definition(operand) is .result(index, _) else {
+                        throw Issue(location = loc, code = "invalid_syntax");
+                    }
+                    if (out.type_of(values.get(operand.index)$.some()) != self.word) {
+                        throw Issue(location = input.location(index), code = "index_type_mismatch");
+                    }
+                    if (input.name(index) != self.syntax.integer) {
+                        throw Issue(location = loc, code = "tuple_index_must_be_constant");
+                    }
+                    _ digits = ctx.attribute_name(input.attrs(index)[0]);
+                    guard operators.word_literal(digits, number, false) is .some(raw)
+                        else { throw Issue(location = loc, code = "tuple_index_must_be_constant"); }
+                    if (raw >= UInt64(count)) { throw Issue(location = loc, code = "tuple_index_out_of_bounds"); }
+                    position = Int(raw);
                 }
-                if (out.type_of(values.get(operand.index)$.some()) != self.word) {
-                    throw Issue(location = input.location(index), code = "index_type_mismatch");
-                }
-                guard input.name(index) == self.syntax.integer
-                    && operators.word_literal(ctx.attribute_name(input.attrs(index)[0]), number, false) is .some(raw)
-                    else { throw Issue(location = loc, code = "tuple_index_must_be_constant"); }
-                if (raw >= UInt64(count)) { throw Issue(location = loc, code = "tuple_index_out_of_bounds"); }
-                result = self.extract(ctx, out, block, value, Int(raw), loc);
+                result = if writing { self.project(ctx, out, block, value, position, loc) }
+                    else { self.extract(ctx, out, block, value, position, loc) };
             } else if (kind == self.syntax.binary) {
                 _ sign = ctx.attribute_name(attrs[0]);
                 ir.Value[2] pair = [values.get(input.input(op, 0).index)$.some(),

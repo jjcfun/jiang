@@ -37,7 +37,27 @@ cases="$cases|package/run/tail_cross_module_app/main|import/fail/(core_package_u
 cases="$cases|aggregate/check/tuple_literal|control_flow/fail/destructure_duplicate_binding"
 cases="$cases|lifetime/fail/tuple_index_(must_be_constant|out_of_bounds)|ownership/check/local_infer_binding"
 cases="$cases|ownership/fail/local_infer_(drops_rhs_mutability|requires_initializer)"
+cases="$cases|nominal/check/type_identifier_field|nominal/fail/recursive_struct_field"
+cases="$cases|nominal/fail/struct_default_constructor_(duplicate_field|field_type_mismatch|missing_field)"
+cases="$cases|nominal/fail/struct_default_constructor_(positional_arg|unknown_field)"
+cases="$cases|import/check/alias_star_(leaf|mid|namespace_path_mid|namespace_public_mid)"
+cases="$cases|import/check/import_star_(direct|leaf|mid|private_mid|public_reexport)|import/fail/alias_star_private"
+cases="$cases|import/run/alias_star_namespace(_legacy|_public)?"
+cases="$cases|package/check/public_api_exported_alias_(app/main|lib/internal|lib/lib)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
+
+record=test/rebuild/run/direct_ir_record_write.jiang
+"$JIANGC" --dump-syntax -o "$work/record.syntax" "$record"
+grep -Fq 'jiang.syntax.record(' "$work/record.syntax"
+grep -Fq 'jiang.syntax.member(' "$work/record.syntax"
+"$JIANGC" --dump-sema -o "$work/record.sema" "$record"
+grep -Fq 'jiang.place.field(' "$work/record.sema"
+"$JIANGC" --dump-core -o "$work/record.core" "$record"
+grep -Fq 'core.mem.field(' "$work/record.core"
+"$JIANGC" --function main --check test/rebuild/fail/direct_ir_record_foreign.jiang
+"$JIANGC" --function main --dump-resolution -o "$work/point" test/rebuild/run/direct_ir_record_import.jiang
+test "$(grep -c 'jiang.sema.record_layout<' "$work/point")" = 1
+if grep -Fq 'Secret' "$work/point"; then exit 1; fi
 
 tuple=test/rebuild/run/direct_ir_tuple.jiang
 "$JIANGC" --dump-syntax -o "$work/tuple.syntax" "$tuple"
