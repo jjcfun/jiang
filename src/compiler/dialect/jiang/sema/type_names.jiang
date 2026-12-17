@@ -46,9 +46,11 @@ public Void dump(ir.Context& ctx, ir.Attribute attr, std.StringBuilder&! text) {
         if layer.kind == .array && layer.count is .some(size) {
             text.append("[");
             text.append(ctx.attribute_name(size.text));
+            if layer.sentinel is .some(tail) { text.append(":"); text.append(ctx.attribute_name(tail.text)); }
             text.append("]");
         }
         if (layer.kind == .reference) { text.append("&"); }
+        if (layer.kind == .raw_pointer) { text.append("*"); }
         if (layer.kind == .mutable_type) { text.append("!"); }
     }
 }
@@ -135,11 +137,10 @@ enum Step: Copyable {
     lookup(ir.Attribute path, ir.Location site, Bool declaration, Lookup mode),
     apply(source.TypeList items, ir.Location site, Bool matching),
     product(Int count),
-    array(Int length, ir.Location site),
-    dependent_array(params.ConstArg length),
+    array(source.Dimension length, source.Dimension? sentinel, ir.Location site, ir.Symbol? scope),
+    pointer(Bool writable),
     optional,
-    any_length,
-    view(Bool writable, source.Dimension? sentinel, ir.Location site),
+    view(Bool writable, source.Dimension? sentinel, ir.Location site, ir.Symbol? scope),
     reference(Bool writable, ir.Location site),
     layout(ir.Symbol symbol, Int count),
     sum(ir.Symbol symbol, Int count),
@@ -153,7 +154,7 @@ public struct Demand: Copyable {
 }
 
 public struct Names: Movable {
-    public map.WyHashMap<Int, Int> lengths! = map.WyHashMap<Int, Int>();
+    public map.WyHashMap<Int, params.ConstArg> dimensions! = map.WyHashMap<Int, params.ConstArg>();
     public map.WyHashMap<Int, Bool> initializers! = map.WyHashMap<Int, Bool>();
     public Demand? waiting! = null;
     public map.WyHashMap<Int, map.WyHashMap<Int, params.ConstArg>> constants! =
@@ -271,14 +272,26 @@ public struct Names: Movable {
                 local_names = local_names)
                 catch issue { throw issue; };
             // 字面量尚未产生 SSA 值时，元素来自声明，长度来自语法操作的输入数。
-            if literal_count is .some(count) {
-                return aggregate.ArrayType(element = element, length = count).type_of(ctx);
+            Int length;
+            if literal_count is .some(count) { length = count; }
+            else {
+                guard initializer is .some(t) && aggregate.ArrayType.decode(ctx, t) is .some(array) else {
+                    throw Issue(location = loc, code = "array_length_inference_requires_array_initializer");
+                }
+                if (array.element != element) {
+                    throw Issue(location = loc, code = "array_literal_element_type_mismatch");
+                }
+                length = array.length;
             }
-            guard initializer is .some(t) && aggregate.ArrayType.decode(ctx, t) is .some(array) else {
-                throw Issue(location = loc, code = "array_length_inference_requires_array_initializer");
+            ir.Parameter? tail! = null;
+            if expr.layer(ctx, expr.count - 1).sentinel is .some(value) {
+                _ arg = try self.dimension(ctx, modules, .expression(expr, loc, scope), local_names, scope,
+                    loc, value, element) catch issue { throw issue; };
+                tail = arg.data(ctx);
+                if (arg.symbol(ctx) != null) { throw Issue(location = loc, code = "sentinel_value_not_const"); }
             }
-            if (array.element != element) { throw Issue(location = loc, code = "array_literal_element_type_mismatch"); }
-            self.lifetimes.array(t, element, array.length);
+            _ t = aggregate.ArrayType(element = element, length = length, sentinel = tail).type_of(ctx);
+            self.lifetimes.array(t, element, length);
             return t;
         }
         _ t = try self.evaluate(ctx, resolution, modules, .expression(expr, loc, scope), local_names = local_names)
@@ -321,12 +334,33 @@ public struct Names: Movable {
     }
 
     /// 同名局部值优先于形参和模块常量。展开其他声明时不继承调用点的词法环境。
-    Step@Issue dimension(
-        Self&! self, ir.Context& ctx, symbols.Symbols& modules, Step first, lexical.Values&? local_names,
-        ir.Symbol? scope, ir.Location site, source.Dimension size
+    params.ConstArg@Issue dimension(
+        Self&! self, ir.Context&! ctx, symbols.Symbols& modules, Step first, lexical.Values&? local_names,
+        ir.Symbol? scope, ir.Location site, source.Dimension size, ir.Type? sentinel = null
     ) {
         _ at = ir.Location(source = site.source, start = size.start, length = size.length);
-        _ issue = Issue(location = at, code = "const_generic_arg_not_const");
+        _ t = sentinel ?? self.word;
+        if (sentinel != null && self.lifetimes.copyable(t) != true) {
+            throw Issue(location = at, code = "generic_constraint_not_satisfied");
+        }
+        if (size.kind == .bool_true || size.kind == .bool_false) {
+            if (t != self.flag) { throw Issue(location = at, code = "invalid_sentinel_type"); }
+            UInt64 bits = if size.kind == .bool_true { 1 } else { 0 };
+            return params.ConstArg.literal(ctx, ctx.dialect(0, "jiang.sema"), t, bits)$.some();
+        }
+        UInt8[]& error = if sentinel == null { "const_generic_arg_not_const" } else { "sentinel_value_not_const" };
+        _ issue = Issue(location = at, code = error);
+        if (size.kind == .int_lit) {
+            guard t != self.flag && arith.IntegerType.decode(ctx, t) is .some(number) else {
+                throw Issue(location = at, code = "invalid_sentinel_type");
+            }
+            guard operators.word_literal(ctx.attribute_name(size.text), number, false) is .some(bits) else {
+                if (sentinel == null) { throw Issue(location = at, code = "invalid_array_length"); }
+                throw Issue(location = at, code = "sentinel_value_out_of_range");
+            }
+            return params.ConstArg.literal(ctx, ctx.dialect(0, "jiang.sema"), t, bits)$.some();
+        }
+        if (size.kind != .const_name) { throw issue; }
         Demand task;
         if local_names is .some(names) && first is .expression(root, origin, _)
             && origin.source == at.source && root.start <= size.start && size.start < root.end
@@ -336,19 +370,23 @@ public struct Names: Movable {
             task = Demand(symbol = symbol, site = at, local = true);
         } else if scope is .some(owner) && self.constants.get(owner.index) is .some(entries)
             && entries.get(size.text.index) is .some(length) {
-            if (length.t != self.word) { throw issue; }
-            return .dependent_array(length$.get());
+            if (length.t != t) { throw issue; }
+            return length$.get();
         } else {
             _ name = ctx.attribute_name(size.text);
             guard modules.in_module(ctx, modules.owner_at(site), name, false) is .found(symbol)
                 && self.initializers.has(symbol.index) else { throw issue; }
             task = Demand(symbol = symbol, site = at);
         }
-        guard self.lengths.get(task.symbol.index) is .some(count) else {
+        guard self.dimensions.get(task.symbol.index) is .some(count) else {
             self.waiting = task;
             throw issue;
         }
-        return .array(count$.get(), at);
+        if (count.t != t) {
+            if (sentinel != null) { throw Issue(location = at, code = "invalid_sentinel_type"); }
+            throw issue;
+        }
+        return count$.get();
     }
 
     /// 展开别名和元组共用一次遍历。字段按源顺序求值，最后一个子项完成后才发布父类型。
@@ -367,11 +405,6 @@ public struct Names: Movable {
                 resolution.paths.bind(ctx, resolution.graph$.mut_ref(), op, .type_ref(t));
                 continue;
             }
-            if step is .any_length {
-                _ element = values.pop();
-                values.add(patterns.any_length(ctx, element, null));
-                continue;
-            }
             if step is .optional {
                 _ element = values.pop();
                 _ t = params.optional_type(ctx, self.flag, element);
@@ -379,30 +412,54 @@ public struct Names: Movable {
                 values.add(t);
                 continue;
             }
-            if step is .dependent_array(length) {
-                _ t = params.DependentArray(element = values.pop(), count = length).type_of(ctx);
+            if step is .pointer(writable) {
+                _ t = mem.Pointer(element = values.pop(), writable = writable).type_of(ctx);
                 self.lifetimes.ensure(ctx, t);
                 values.add(t);
                 continue;
             }
-            if step is .array(length, site) {
+            if step is .array(size, sentinel, site, scope) {
                 _ element = values.pop();
-                _ t = aggregate.ArrayType(element = element, length = length).type_of(ctx);
-                if (!self.lifetimes.fits(ctx, t)) {
-                    throw Issue(location = site, code = "array_length_out_of_range");
+                params.ConstArg? tail! = null;
+                ir.Parameter? data! = null;
+                if sentinel is .some(value) {
+                    _ arg = try self.dimension(ctx, modules, first, local_names, scope, site, value, element)
+                        catch issue { throw issue; };
+                    tail = arg;
+                    data = arg.data(ctx);
                 }
-                self.lifetimes.array(t, element, length);
-                values.add(t);
+                if (size.kind == .inferred && pattern_scope != null && scope == pattern_scope) {
+                    values.add(patterns.any_length(ctx, element, data));
+                    continue;
+                }
+                _ count = try self.dimension(ctx, modules, first, local_names, scope, site, size)
+                    catch issue { throw issue; };
+                if count.bits(ctx) is .some(n) && n >= arith.IntegerType.decode(ctx, self.word)$.some().high_bit() {
+                    _ at = ir.Location(source = site.source, start = size.start, length = size.length);
+                    throw Issue(location = at, code = "const_generic_arg_not_const");
+                }
+                if count.bits(ctx) is .some(n) && (tail == null || tail$.some().symbol(ctx) == null) {
+                    _ array = aggregate.ArrayType(element = element, length = Int(n), sentinel = data);
+                    _ t = array.type_of(ctx);
+                    if (aggregate.ArrayType.decode(ctx, t) == null || !self.lifetimes.fits(ctx, t)) {
+                        throw Issue(location = site, code = "array_length_out_of_range");
+                    }
+                    self.lifetimes.array(t, element, array.length);
+                    values.add(t);
+                } else {
+                    _ t = params.DependentArray(element = element, count = count, sentinel = tail).type_of(ctx);
+                    self.lifetimes.ensure(ctx, t);
+                    values.add(t);
+                }
                 continue;
             }
-            if step is .view(writable, sentinel, site) {
+            if step is .view(writable, sentinel, site, scope) {
                 _ element = values.pop();
                 ir.Parameter? tail! = null;
                 if sentinel is .some(value) {
-                    guard element != self.flag && arith.IntegerType.decode(ctx, element) is .some(number)
-                        && operators.word_literal(ctx.attribute_name(value.text), number, false) is .some(bits)
-                        else { throw Issue(location = site, code = "invalid_sentinel_type"); }
-                    tail = ir.Parameter.bits(bits);
+                    _ arg = try self.dimension(ctx, modules, first, local_names, scope, site, value, element)
+                        catch issue { throw issue; };
+                    tail = arg.data(ctx);
                 }
                 _ t = mem.Slice(element = element, writable = writable, sentinel = tail).type_of(ctx);
                 self.lifetimes.reference(t, element, writable);
@@ -536,34 +593,23 @@ public struct Names: Movable {
                         continue;
                     }
                     if layer.kind == .array && layer.count is .some(size) {
-                        if (size.kind == .const_name) {
-                            _ step = try self.dimension(ctx, modules, first, local_names, scope, site, size)
-                                catch issue { throw issue; };
-                            pending.add(step);
-                            pending.add(.expression(expr.prefix(ctx, expr.count - 1), loc, scope));
-                            continue;
-                        }
-                        if (matching && size.kind == .inferred) {
-                            pending.add(.any_length);
-                            pending.add(.expression(expr.prefix(ctx, expr.count - 1), loc, scope));
-                            continue;
-                        }
-                        _ number = arith.IntegerType.decode(ctx, self.word)$.some();
-                        guard operators.word_literal(ctx.attribute_name(size.text), number, false) is .some(bits) else {
-                            throw Issue(location = site, code = "invalid_array_length");
-                        }
-                        pending.add(.array(Int(bits), site));
+                        pending.add(.array(size, layer.sentinel, site, scope));
                         pending.add(.expression(expr.prefix(ctx, expr.count - 1), loc, scope));
                         continue;
                     }
                     if (layer.kind == .slice) { throw Issue(location = site, code = "slice_value_value_type"); }
                     _ writable = layer.kind == .mutable_type;
                     _ last = expr.count - (if writable { 2 } else { 1 });
+                    if (last >= 0 && expr.layer(ctx, last).kind == .raw_pointer) {
+                        pending.add(.pointer(writable));
+                        pending.add(.expression(expr.prefix(ctx, last), loc, scope));
+                        continue;
+                    }
                     if (last < 0 || expr.layer(ctx, last).kind != .reference) {
                         throw Issue(location = site, code = "unsupported_type");
                     }
                     if (last > 0 && expr.layer(ctx, last - 1).kind == .slice) {
-                        pending.add(.view(writable, expr.layer(ctx, last - 1).sentinel, site));
+                        pending.add(.view(writable, expr.layer(ctx, last - 1).sentinel, site, scope));
                         pending.add(.expression(expr.prefix(ctx, last - 1), loc, scope));
                         continue;
                     }

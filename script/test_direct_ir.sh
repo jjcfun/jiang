@@ -233,6 +233,10 @@ cases="$cases|generic/fail/(const_generic_param_type_position|conflicting_const_
 cases="$cases|constant/fail/local_const_generic_runtime"
 cases="$cases|constant/run/local_const_generic_argument|generic/run/const_generic_(forwarding|array_param_identity)"
 cases="$cases|constant/run/(comptime_block_generic|local_const_generic(_aggregate|_array|_closed)?)"
+cases+="|type/check/type_info_implicit_ops|runtime/run/sentinel_type_size"
+cases+="|constant/run/(const_array_names|local_const_generic_type)"
+cases+="|generic/check/(where_array_wildcard|const_generic_sentinel_slice_syntax)"
+cases+="|generic/fail/where_array_wildcard_element|generic/run/const_generic_sentinel_slice_identity"
 cases+="|constant/fail/const_array_(negative|bool|runtime_shadow)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
@@ -299,6 +303,14 @@ grep -Fq 'jiang.sema.const_read()' "$work/array.sema"
 "$JIANGC" --dump-core -o "$work/array.core" "$array"
 grep -Fq '!core.aggregate.array<' "$work/array.core"
 if grep -Eq 'jiang.sema.array|const_read|const_param' "$work/array.core"; then exit 1; fi
+
+query=test/rebuild/run/direct_ir_type_layout.jiang
+"$JIANGC" --dump-syntax -o "$work/query.syntax" "$query"
+grep -Fq 'jiang.syntax.layout()' "$work/query.syntax"
+"$JIANGC" --dump-sema -o "$work/query.sema" "$query"
+grep -Fq 'core.generic.layout() #core.generic.size<!core.generic.type<' "$work/query.sema"
+"$JIANGC" --dump-core -o "$work/query.core" "$query"
+if grep -Eq 'core.generic.layout|jiang.syntax.layout|jiang.sema.array' "$work/query.core"; then exit 1; fi
 
 layout=test/rebuild/run/direct_ir_layout_forward.jiang
 "$JIANGC" --dump-signatures -o "$work/layout.sig" "$layout"

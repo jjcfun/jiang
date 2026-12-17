@@ -42,7 +42,7 @@
 [嵌套切片](../../test/rebuild/run/slice_leaf_frozen.jiang)和
 [跨模块引用](../../test/rebuild/run/slice_leaf_module.jiang)共用这条路径。
 
-完整 `--check` 和发射均执行模块级块和所有常量初始化。语法、签名转储不触发求值。
+完整 `--check` 和发射均执行模块级块和所有常量初始化。语法转储不触发求值，签名转储只求解签名所需的布局依赖。
 `--function` 只收集选中函数所引用的常量及其初值依赖。单函数转储不会额外输出这些依赖的函数体。
 [局部常量和显式求值块](../../test/rebuild/run/direct_ir_local_comptime.jiang)由
 `jiang.syntax.const` 和 `jiang.syntax.comptime` 保留区域边界。运行期函数中的最外层求值区域
@@ -87,7 +87,20 @@
 [参数化数组](../../test/rebuild/run/const_param_array.jiang)的长度在语义方言中保留为 `Int` 常量形参，
 由显式实参或已有数组类型确定。绑定后按目标的元素步长验证容量，再生成 `core.aggregate.array`。
 0.6.1 在部分调用上要求显式长度，也拒绝读取数组的 `.length`。新入口支持两者。
-嵌套数组推导及符号哨兵仍待补齐。
+嵌套数组推导仍待补齐。
+
+[类型布局查询](../../test/rebuild/run/direct_ir_type_layout.jiang)从 `jiang.syntax.layout` 转为
+`core.generic.layout`。普通函数在转换到 Core 时读取目标布局，泛型实例在裁剪仅用于查询的类型实参前
+将布局答案写入替换表。两条路径与 LLVM 发射共用目标表示，查询本身不要求移动或借用值。
+`max_align` 沿用当前目标的字长对齐，跨目标分配器保证仍待核对。
+
+[固定数组和切片](../../test/lang/type/check/type_info_implicit_ops.jiang)的哨兵参与类型身份。
+[语言设计](../language-design.md)规定固定数组逻辑长度为 `N`，带哨兵时物理存储为 `N + 1`。
+[泛型哨兵切片](../../test/lang/generic/run/const_generic_sentinel_slice_identity.jiang)按实例绑定。
+0.6.1 在[推导布尔数组长度](../../test/rebuild/run/direct_ir_tail_bool.jiang)后拒绝赋给相同哨兵的显式类型，
+在[读取逻辑长度](../../test/rebuild/run/direct_ir_tail_layout.jiang)时报成员不存在。新入口保留推导前的
+哨兵，并分别检查逻辑长度和物理大小。[不同哨兵](../../test/rebuild/fail/direct_ir_tail_identity.jiang)
+仍不可隐式赋值。0.6.1 在该例中还提前拒绝了用作哨兵的局部常量。
 
 [模块常量作为长度](../../test/rebuild/run/direct_ir_layout_forward.jiang)时，语义转换按符号请求初值，
 用已检查的 IR 求值，确认结果是非负的 `Int` 后恢复原声明。布局和 Trait 实现表由语义阶段持有，
