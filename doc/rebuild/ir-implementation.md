@@ -72,6 +72,9 @@
 [`jiang.sema.extension_binding`](../../src/compiler/dialect/jiang/sema/extension_bindings.jiang)记录导入边、基础模块、扩展声明和接收者。
 扩展可能等待常量求值，方法候选链按接收者实际发布顺序重建。模块可达集在首次查找时计算。
 `jiang.sema.generic_conditions` 保存泛型声明的类型等式与常量测试。局部假设和调用点选出的实现证据仍属于各自的检查请求。
+声明处为关联项选定的直接实现写入 `jiang.sema.item_binding` 属性，随扩展索引一起恢复。
+[嵌套调用](../../test/rebuild/run/associated_evidence.jiang)按需沿绑定查找，递归路径只展开每组选择一次。
+泛型转发沿被调形参的约束筛选关联项实现，仅传递外层实例已经选定的实现。调用点已有的选择优先。
 当前 `sema.Index` 和 `sema.Requests` 仍保存其他语义状态，尚未全部迁到操作和可重建的索引。
 [PassManager](../../src/compiler/ir/pass.jiang) 已支持按根操作顺序运行转换和自定义 Pass。
 [AnalysisManager](../../src/compiler/ir/analysis.jiang)按 IR 单元管理作用域索引和跨块支配查询。
@@ -122,6 +125,7 @@
 [堆上记录](../../test/rebuild/run/direct_ir_box_nested.jiang)禁止独立移出子字段，释放父分配前逐层清理子对象。
 
 [非泛型析构器](../../test/rebuild/run/direct_ir_deinit_order.jiang)接收原存储的位置。
+[泛型析构器](../../test/rebuild/run/direct_ir_generic_array_drop.jiang)从函数声明头取得泛型声明，沿用接收者的实参。
 析构调用在 `jiang.ownership.drop` 中保留声明身份，下降到 `core.func.call` 后由编译期和运行期共用。
 先调用父对象的析构器，再逆序清理记录字段。带析构器的记录禁止隐式复制和部分移动。
 [临时接收者](../../test/rebuild/run/drop_temporary.jiang)借用结束后清理，按值传入时交给被调方。
