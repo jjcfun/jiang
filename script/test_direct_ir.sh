@@ -78,6 +78,7 @@ cases+="|run/lambda_(eval|mutable|nested)|run/named_callback_lambda|fail/named_c
 cases+="|fail/lambda_(borrow|capture_callback|capture_nested|capture_self|capture_shadow|capture_write)"
 cases+="|fail/lambda_(comptime_capture|duplicate|escape|missing|optional|writeback)"
 cases+="|run/lambda_(generic|module|overload|static|trailing)|fail/lambda_ambiguity"
+cases="$cases|run/pattern_(forward|length|nested|sentinel)"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"
@@ -273,6 +274,8 @@ cases+="|import/run/alias_(import_selected|star_conditional(_public)?|star_names
 cases+="|import/check/alias_member_(public|private)_leaf|import/fail/alias_member_(duplicate|private|no_leak)"
 cases+="|import/run/alias_member_(enum|extension|namespace|nested|public|trait|type)"
 cases+="|nominal/check/nested_nominal_members|package/check/nested_nominal_(app/main|dep/lib)"
+cases="$cases|generic/check/(const_generic_array_extension|trailing_comma)"
+cases="$cases|syntax/check/keyword_options|type/check/extern_c_(block_)?unsafe_context"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 # 确认语法区域、效果和字面量保留到 IR，后续语义支持由独立运行用例验证。

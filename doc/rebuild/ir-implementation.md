@@ -295,6 +295,11 @@
 [重载](../../test/rebuild/run/direct_ir_extend_priority.jiang)在能接受实参的候选里依次优先选择
 固有方法、具体扩展和泛型扩展。同级候选按普通重载规则选择。
 
+[数组类型调用与下标调用](../../test/rebuild/run/direct_ir_static_array.jiang)共用下标语法，语义方言先查值绑定。
+匹配扩展目标时连同类型一起捕获[长度](../../test/rebuild/run/pattern_length.jiang)和
+[哨兵值](../../test/rebuild/run/pattern_sentinel.jiang)。方法在自己的作用域中绑定这些形参，
+实例键保留所有实参，避免同长度、不同哨兵的数组共用错误的函数体。
+
 从引用中按值取出泛型字段时，默认契约保留引用根和内部对应形参携带的借用。
 [局部容器的默认借用](../../test/rebuild/fail/direct_ir_extend_implicit.jiang)不能逃逸，
 [显式指定内部区域](../../test/rebuild/run/direct_ir_extend_borrow.jiang)可以独立转发外部引用。
