@@ -3,6 +3,8 @@
 #end
 
 alias ir = import "../ir";
+alias evaluate = import "./evaluate.jiang";
+alias reachability = import "./reachability.jiang";
 alias emit = import "./emit.jiang";
 alias mem = import "../dialect/core/mem";
 alias llvm = import "../dialect/llvm";
@@ -81,9 +83,22 @@ Bool check_ownership(
 public struct Function: Movable {
     public ir.Body body!;
     public Bool generic;
+    public Bool evaluate;
     Bool constructor;
     Bool explicit_lifetime;
     list.ArrayList<ownership.loans.Scope> scopes;
+
+    /// 作用域和借用检查需要声明签名。检查结束后求值块成为匿名区域，没有运行期调用入口。
+    public Bool finish(Self&! self, convert.Pipeline& p, diagnostic.DiagnosticStore&! diagnostics) {
+        if (!self.evaluate) { return true; }
+        ir.Attribute[0] empty = [];
+        _ root = self.body.root();
+        if (!self.body.refine(p.ctx$.ref(), root, p.comptime_region, empty[..])
+            || !p.source.matches_initializer(p.ctx$.ref(), self.body$.ref(), p.comptime_region, p.source.unit_type)) {
+            return report(diagnostics, self.body.location(root), "invalid_comptime_region", "invalid evaluation block");
+        }
+        return true;
+    }
 }
 
 /// 仅在构造结果携带借用时等待目标位置的来源。完成顺序不改变转储与发射顺序。
@@ -120,7 +135,8 @@ public struct Functions: Movable {
         }
         _ index = self.count;
         self.count += 1;
-        _ function = Function(body = body, generic = decl.generic != null, constructor = decl.method.initializes(),
+        _ function = Function(body = body, generic = decl.generic != null, evaluate = decl.method.evaluate,
+            constructor = decl.method.initializes(),
             explicit_lifetime = decl.method.lifetime_attr != null, scopes = scopes);
         if (self.sources.dependency(p.ctx$.ref(), function.body$.ref(), p.construct) != null) {
             self.pending.add(index);
@@ -200,14 +216,61 @@ public Bool lower_core(
         return report(diagnostics, body.location(body.root()), "invalid_placement", "cannot place constructor");
     }
     _ passes! = ir.PassManager();
-    passes.convert(p.source.func, p.functions.func, p.to_core$.ref());
+    _ request = body.name(body.root()) == p.comptime_region;
+    if (request) { passes.convert(p.comptime_region, p.initializer, p.to_core$.ref()); }
+    else { passes.convert(p.source.func, p.functions.func, p.to_core$.ref()); }
     if passes.run(p.ctx$.ref(), body) is .some(issue) {
         return report(diagnostics, issue.location, "core_conversion_failed", "cannot lower to core");
+    }
+    if (request) {
+        if (p.functions.matches_initializer(p.ctx$.ref(), body, p.initializer, p.functions.unit_type)) { return true; }
+        return report(diagnostics, body.location(body.root()), "invalid_comptime_region", "invalid core initializer");
     }
     if (!p.functions.matches(p.ctx$.ref(), body)) {
         return report(diagnostics, body.location(body.root()), "invalid_core", "invalid core function");
     }
     return true;
+}
+
+/// 同一个已检查实例只转换一次，编译期执行不会消费运行期的可达队列。
+public Bool prepare(
+    convert.Pipeline&! p, reachability.Program&! program, Int index, ir.Location site,
+    diagnostic.DiagnosticStore&! diagnostics
+) {
+    if (!program.materialize(p, index)) {
+        return report(diagnostics, site,
+            "invalid_specialization", "could not materialize checked generic definition");
+    }
+    ir.Body&! body = program.body(index);
+    return body.name(body.root()) == p.functions.func || lower_core(p, body, diagnostics);
+}
+
+/// 等控制流真正到达调用点再请求被调函数。每个根请求独占内存、聚合值和执行预算。
+public Bool evaluate_block(
+    convert.Pipeline&! p, reachability.Program&! program, ir.Body&! root, diagnostic.DiagnosticStore&! diagnostics
+) {
+    if (!lower_core(p, root, diagnostics)) { return false; }
+    _ pass! = evaluate.Pass(root);
+    _ fields! = list.ArrayList<UInt64>();
+    while true {
+        _ event = pass.run(p, root, program.compiled(), fields$.mut_ref());
+        if event is .returned(_) { return true; }
+        if event is .address(binding) && pass.static_bytes(p.ctx$.ref(), binding, fields$.mut_ref()) is .some(raw) {
+            pass.resume(root, program.compiled(), raw);
+            continue;
+        }
+        guard event is .call(signature) else {
+            _ code = evaluate.failure_code(event$.ref());
+            return report(diagnostics, pass.location, code, code);
+        }
+        guard func.linkage(p.ctx$.ref(), signature) == null && program.resolve(p, signature) is .some(index) else {
+            return report(diagnostics, pass.location, "comptime_call_not_supported", "expected a definition");
+        }
+        if (!prepare(p, program, index, pass.location, diagnostics)) { return false; }
+        _ slot = program.owned(index)$.some();
+        pass.enter(program.compiled()[slot]$.ref(), slot);
+    }
+    return false;
 }
 
 /// 只为可达的 LLVM 操作发射静态数据。不同实例共享字节串，断言位置沿用定义处的源码映射。
@@ -262,6 +325,14 @@ public Bool lower_llvm(
         return report(diagnostics, loc, "invalid_llvm_function", "invalid LLVM function");
     }
     return true;
+}
+
+public Bool dump_checked(
+    convert.Pipeline&! p, ir.Body&! body, Stage stage, std.StringBuilder&! text,
+    diagnostic.DiagnosticStore&! diagnostics
+) {
+    if (stage != .sema_ir && !lower_core(p, body, diagnostics)) { return false; }
+    return dump(p, body, stage, text, diagnostics);
 }
 
 public Bool dump(

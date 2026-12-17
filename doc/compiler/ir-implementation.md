@@ -18,6 +18,17 @@
 检查单个函数时，按需绑定类型别名与被调函数的签名。`--dump-resolution` 显示解析结果。
 完整检查覆盖全部已加载文件的声明和函数体。
 
+[顶层求值块](../../test/rebuild/run/direct_ir_comptime.jiang)在语法 IR 中带有 `comptime` 标记。
+块内的局部绑定、调用和控制流共用函数的语义与所有权检查。检查结束后移除临时签名，
+由 `jiang.sema.comptime` 下降到匿名的 `core.func.initializer`，验证入口参数和返回类型。
+[求值 Pass](../../src/compiler/rebuild/evaluate.jiang)只在实际执行调用时请求定义。
+[实例计划](../../src/compiler/rebuild/reachability.jiang)在两种目标间共享，运行期可达性单独计算。
+[静态字节串](../../test/rebuild/check/direct_ir_comptime_data.jiang)在一次请求内共享只读地址。
+调用深度与执行步数按请求限制，失败定位到实际执行的操作。
+
+完整 `--check` 和发射均执行模块级块。语法、签名转储及单函数检查不触发无关的模块级求值。
+当前入口仅接入模块级语句块，尚待接入有返回值的表达式、常量初始化和泛型环境中的延迟求值。
+
 泛型函数的形参由声明符号限定作用域。`--dump-resolution` 可见 `core.generic.declaration`，
 `--dump-sema` 保留 `core.generic.type`。无约束形参按移动处理，`!Movable` 禁止按值转移。
 [调用绑定](../../src/compiler/dialect/jiang/sema/applications.jiang)支持显式类型实参、按值推导、

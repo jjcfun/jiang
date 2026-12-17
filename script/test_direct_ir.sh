@@ -208,7 +208,28 @@ cases="$cases|lifetime/fail/(enum_array_slice_payload_escape|generic_outlives_pr
 cases="$cases|lifetime/check/inferred_region_(shape|empty_position)|lifetime/fail/invalid_inferred_region_source"
 cases="$cases|lifetime/fail/inferred_region_(default_escape|empty_position_mismatch)"
 cases="$cases|lifetime/fail/field_life_(expression_self_not_allowed|meet_shape_mismatch)"
+cases="$cases|comptime/fail/(top_level_assert|inactive_branch_type_error)|import/check/local_value_shadows_module"
+cases="$cases|comptime/run/(inactive_branch_assert|top_level_local_statement)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
+
+# 求值和运行期共用泛型定义。只在求值时调用的函数和布尔实例都不应发射。
+ct=test/rebuild/run/direct_ir_comptime.jiang
+"$JIANGC" --dump-syntax -o "$work/ct.syntax" "$ct"
+test "$(grep -c '#jiang.syntax.comptime' "$work/ct.syntax")" -eq 2
+"$JIANGC" --dump-sema -o "$work/ct.sema" "$ct"
+test "$(grep -c '^jiang.sema.comptime(' "$work/ct.sema")" -eq 2
+"$JIANGC" --dump-core -o "$work/ct.core" "$ct"
+test "$(grep -c '^core.func.initializer(' "$work/ct.core")" -eq 2
+grep -Fq 'core.func.call' "$work/ct.core"
+"$JIANGC" --emit-llvm -o "$work/ct.ll" "$ct"
+test "$(grep -c '^define internal ' "$work/ct.ll")" -eq 2
+grep -Eq '^define internal i64 .*[(]i64 ' "$work/ct.ll"
+if "$JIANGC" --emit-llvm -o "$work/ct-fail.ll" test/rebuild/fail/direct_ir_comptime_assert.jiang 2>"$work/ct.err"; then
+  exit 1
+fi
+grep -Fq 'direct_ir_comptime_assert.jiang:6:35' "$work/ct.err"
+grep -Fq 'comptime_assertion_failed' "$work/ct.err"
+test ! -e "$work/ct-fail.ll"
 
 # 入口按模块角色引用确切声明。普通 main 和其他角色没有运行期可达边时不应发射。
 launch=test/lang/entry/run/main_overload.jiang
