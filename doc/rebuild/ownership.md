@@ -220,6 +220,11 @@
 参数、取址和调用结果中的抽象位置按绑定后的类型复核。位置消失、延迟析构为空且无需其他复查时，
 运行期只为可达实例生成函数体。[未发射实例](../../test/rebuild/fail/specialization_delayed_unused.jiang)仍须通过布局和约束检查。
 
+[已有裸指针](../../test/rebuild/run/extern_projection.jiang)上的 `$.ptr()` 和 `$.mut_ptr()` 保留所指地址，
+`$.addr()` 取得指针槽的地址。指针变量可重新赋值不代表[目标可写](../../test/rebuild/fail/extern_readonly.jiang)。
+裸指针的 `$.get()` 会复制元素，因此重建版要求 [`Copyable`](../../test/rebuild/run/direct_ir_link_pointer.jiang)。
+0.6.1 的 `--check` 放行了[未声明可复制的记录](../../test/rebuild/fail/extern_opaque.jiang)，此处保留重建版的限制。
+
 普通裸指针的[泛型读写](../../test/rebuild/run/specialization_raw_combined.jiang)以 `core.mem.read` 和
 `core.mem.write` 保留在模板里。`jiang.sema` 按元素类型和用途分别记录首次操作，绑定后核对可复制性和借用位置。
 [嵌套记录](../../test/rebuild/run/specialization_raw_composite.jiang)按值展开成员，普通裸指针本身不持有所指记录。

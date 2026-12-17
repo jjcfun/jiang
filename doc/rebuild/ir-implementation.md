@@ -837,7 +837,9 @@ Shape 的结构兼容性仍待完善。
 [`extern` 块](../../test/rebuild/fail/direct_ir_extern_block.jiang)中的函数默认要求不安全上下文。
 同一外部符号的声明需满足参数、返回值和生命周期契约一致，各自保留调用权限。
 [跨模块调用](../../test/rebuild/run/direct_ir_extern.jiang)只发射一份可达的 LLVM 声明。
-已验证本机整数调用，外部全局变量、可变参数和完整 C ABI 适配仍待接入。
+[反引号标识符](../../test/rebuild/run/extern_block.jiang)保留原始链接名，Jiang 代码可通过别名引用。
+发布签名前，目标端检查保留符号、[堆分配签名](../../test/rebuild/fail/direct_ir_link_runtime.jiang)和按值传递的布局。
+当前直接 ABI 接受至多两个机器字，拒绝需要析构或间接传递的值。外部全局变量、可变参数和完整 C ABI 仍待接入。
 
 0.6.1 在带实现的跨包调用和仅有签名的跨文件、跨包调用中都放行了写入新数组的用例。
 0.6.1 的 `--check` 也放行了[外部函数签名冲突](../../test/rebuild/fail/direct_ir_extern_conflict.jiang)，
