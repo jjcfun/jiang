@@ -267,7 +267,8 @@
 见[分支与投影](../../test/rebuild/run/specialization_destination.jiang)、
 [常量求值](../../test/rebuild/run/specialization_destination_const.jiang)和
 [覆盖顺序](../../test/rebuild/run/specialization_destination_replace.jiang)。
-原地覆盖要求构造器实参的借用来源与旧对象分离，避免析构后再读取旧字段。
+可移动对象先在临时位置完成构造，再析构并覆盖旧对象。固定地址对象在旧位置重建，
+要求构造器实参的借用来源与旧对象分离，避免析构后再读取旧字段。
 [借用旧字段](../../test/rebuild/fail/specialization_destination_alias.jiang)会报 `mutable_borrow_conflict`，
 [借用独立对象](../../test/rebuild/run/specialization_destination_independent.jiang)仍然合法。
 
@@ -286,8 +287,10 @@
 各分支仍须分别检查构造实参与旧值是否存在借用冲突。
 
 函数边界按操作签名检查实际传入和返回的类型。即使没有从旧位置读取，直接构造的固定地址值也不能按值交付。
-间接调用跳过函数指针，构造调用跳过接收地址。常量初始化区域的结果仍按初始化处理。
-借用、裸指针和拥有型指针可以跨越函数边界，所指对象的地址保持不变。
+间接调用跳过函数指针，构造调用跳过接收地址。[常量初始化区域](../../test/rebuild/run/direct_ir_pin_constant.jiang)的结果仍按初始化处理。
+[泛型回调](../../test/rebuild/fail/direct_ir_pin_forward.jiang)的按值传递约束沿调用链复核，无需发射调用者。
+借用、裸指针和[拥有型指针](../../test/rebuild/run/specialization_pinned_owner.jiang)可以跨越函数边界，所指对象的地址保持不变。
+析构器可以更新可变字段，不能重新初始化[不可变字段](../../test/rebuild/fail/direct_ir_deinit_field.jiang)。
 
 - 对每个出口可达的写入，沿来源图追踪到形参和物理位置。局部存储、按值参数自身的地址及构造目标自身的地址不能逃逸。
 - 多个出口、分支合流和循环的候选来源按字段合并。后续确定写入截断同一位置的旧来源，
