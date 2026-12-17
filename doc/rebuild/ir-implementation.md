@@ -22,6 +22,8 @@
 源码符号只登记作用域与名称。只有 `derived_symbol` 可以携带 `symbol_key`，键和名称在同一把锁内发布。
 `core.generic.Application` 为实参和实现证据生成实例符号，反查时验证键的结构及其所属声明。
 `jiang.sema.parameter` 保存类型形参约束或常量形参绑定。常量绑定包含原名、带类型的形参符号和遮蔽状态。
+类型形参按需追加从关联项声明键到投影槽的映射，独立于约束中的显式等式。声明图收齐后检查槽的归属和目标形参。
+[嵌套投影测试](../../test/compiler/ir/framework/run/high_level.jiang)在两次重建之间追加下一层投影，验证槽身份与约束。
 [方法捕获](../../test/rebuild/run/generic_method_shadow.jiang)保留外层实参槽。被遮蔽的常量仍可按符号替换，按源码名查找时只返回当前作用域的可见绑定。
 [形参索引](../../src/compiler/dialect/jiang/sema/constraints.jiang)随绑定一起重建，供重载、Trait、布局和枚举判别值检查查询。
 [重建测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖同名类型与常量、不同作用域的同名常量、外层遮蔽、无约束形参和显式负约束。
@@ -58,6 +60,10 @@
 [公开接口检查](../../test/rebuild/fail/surface_default/main.jiang)也检查默认值中的类型。
 形参等关联项声明就绪后再建立投影。每个[接收者](../../test/rebuild/run/associated_declared_bound.jiang)有独立的投影，
 [递归约束](../../test/rebuild/run/associated_recursive.jiang)按访问深度展开，实例化时根据实现逐层代入。
+记录和枚举在合并[关联项默认值](../../test/rebuild/run/associated_nominal_defaults.jiang)后将最终约束写回 `jiang.sema.nominal_header`。
+声明头和已解析布局共同恢复 Trait 实现、关联项和泛型布局索引。
+0.6.1 对公开类型的 `Source<Item = Hidden>` 报错，却允许在类型体内写 `associated Item = Hidden`。
+重建版按[公开实现](../../test/rebuild/fail/surface_impl/main.jiang)对外暴露的类型检查，两种写法都要求该类型有公开访问路径。
 记录和枚举共用按声明符号查找的[布局请求索引](../../src/compiler/dialect/jiang/sema/members.jiang)。
 挂起依赖保留在 `jiang.sema.declaration` 上，完成时原地改写为携带布局类型的 `jiang.sema.declared`。
 布局依赖的常量求值完成后，`jiang.sema.layout_constant` 保存初值符号和带类型的值。等待队列和循环检测栈只属于当前求值。
