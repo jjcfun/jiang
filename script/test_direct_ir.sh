@@ -59,7 +59,9 @@ cases="$cases|run/slice_leaf_(empty|frozen|function|import|module|nested|record|
 cases="$cases|run/static_ref_(constructor|field_return|late|payload|slice)"
 cases="$cases|run/const_param_(scalars|evaluate|mixed|duplicate|negative|local|typed|order|array|array_eval|empty)"
 cases="$cases|fail/const_param_(bool|constant_type|forward|missing|range|runtime|conflict|type|index|length|overflow)|fail/path_index"
-cases+="|fail/(specialization_local_layout|specialization_extent)"
+cases+="|fail/(specialization_local_layout|specialization_extent|literal_end_borrow|literal_end_write)"
+cases+="|fail/(extent_sentinel_bounds|sentinel_product_write_mismatch)|const_param_sentinel"
+cases+="|run/(specialization_extent|sentinel_product_field|sentinel_product_write)"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"

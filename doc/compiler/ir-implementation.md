@@ -102,6 +102,16 @@
 哨兵，并分别检查逻辑长度和物理大小。[不同哨兵](../../test/rebuild/fail/direct_ir_tail_identity.jiang)
 仍不可隐式赋值。0.6.1 在该例中还提前拒绝了用作哨兵的局部常量。
 
+[数组实参推导](../../test/rebuild/run/direct_ir_tail_inference.jiang)与扩展匹配共用长度和哨兵的绑定规则，
+递归匹配元素类型。0.6.1 对未显式给出哨兵的泛型转发和固定长度调用报告实参数量不符。
+新入口允许从实参推导，多个实参绑定到同一形参时要求[取值一致](../../test/rebuild/fail/direct_ir_tail_conflict.jiang)。
+
+带哨兵的数组和[切片后缀](../../test/rebuild/run/direct_ir_tail_slice_read.jiang)可在逻辑长度处读取，
+包括[继续读取字段](../../test/rebuild/run/sentinel_product_field.jiang)。0.6.1 在固定下标对照中允许写入、
+借用哨兵和越过末端读取。新入口沿用[重建规则](literals.md)，运行期对这些操作触发边界检查，
+编译期[借用哨兵字段](../../test/rebuild/fail/direct_ir_tail_field_borrow.jiang)报告 `comptime_invalid_projection`。
+从数组显式构造 `a[..]` 仍产生普通切片，按带哨兵的形参类型直接借用数组时保留哨兵。
+
 [模块常量作为长度](../../test/rebuild/run/direct_ir_layout_forward.jiang)时，语义转换按符号请求初值，
 用已检查的 IR 求值，确认结果是非负的 `Int` 后恢复原声明。布局和 Trait 实现表由语义阶段持有，
 求值与运行期实例规划只在使用时借用。请求可以[嵌套](../../test/rebuild/run/direct_ir_layout_chain.jiang)，
