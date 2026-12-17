@@ -915,6 +915,10 @@ for source in bound_field_extern_x.jiang bound_field_extern_y.jiang bound_field_
     if "$JIANGC" --function exercise --check "test/rebuild/fail/$source" >"$work/extern" 2>&1; then exit 1; fi
     grep -Fxq mutable_borrow_conflict "$work/extern"
 done
+# 跨模块的外部声明共享链接名，调用权限仍保留在各自的函数签名上。
+"$JIANGC" --dump-resolution -o "$work/extern.ir" test/rebuild/run/direct_ir_extern.jiang
+test "$(grep -Fc 'jiang.sema.external() #builtin.labs ' "$work/extern.ir")" = 1
+test "$(grep -Fc 'jiang.sema.linkage()' "$work/extern.ir")" = 1
 "$JIANGC" --emit-llvm -o "$work/extern.ll" test/rebuild/run/direct_ir_extern.jiang
 test "$(grep -Fc 'declare i64 @"labs"(i64)' "$work/extern.ll")" = 1
 if grep -Fq unreachable_symbol "$work/extern.ll"; then exit 1; fi

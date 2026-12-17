@@ -738,6 +738,7 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 支持局部绑定、赋值、整数常量、算术与位运算、括号、位置实参、显式返回和尾表达式。
 [入口选择](../../src/compiler/dialect/jiang/sema/entries.jiang)按模块分别登记 `@entry(main)`、
 `@entry(generate)` 和 `@entry(lang)`。声明收集结束后，根模块没有显式程序入口时才选择直接声明的 `main`。
+函数入口候选与构造器索引可从声明图的函数头恢复，语言入口直接检查解析图中已登记的角色。
 解析图中的 `jiang.sema.entry` 记录模块和实际符号，支持[选定同名重载](../../test/rebuild/run/direct_ir_entry_overload.jiang)。
 驱动只读取根模块的程序入口，导入、公开转发和其他入口角色不产生额外的运行期根。
 程序入口不接收参数，返回整数或 `Void`。驱动从已检查签名读取返回类型，宿主入口统一返回 i32，
@@ -746,7 +747,10 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 [生成入口](../../test/rebuild/run/direct_ir_entry_roles.jiang)检查同步非泛型函数的
 `Void (reflect.Module)` 签名，类型别名解析后核对 `!jiang.sema.reflect_module`。
 普通用户模块中的同名记录不具备该身份。语言入口登记具体结构体，生成任务的执行与 Provider 契约仍待接入。
-外部声明可用 `@link_symbol` 绑定不同于源码的链接名。带函数体的自定义链接名、普通异步函数仍未接入。
+外部声明可用 `@link_symbol` 绑定不同于源码的链接名。首次通过目标平台检查时，
+解析图在 `jiang.sema.linkage` 作用域内发布 `jiang.sema.external`，后续声明按链接名核对签名和生命周期契约。
+源码名称和调用权限仍由各自的函数声明决定。[索引重建测试](../../test/compiler/ir/framework/run/high_level.jiang)
+检查清空分析缓存后仍可区分同名源码作用域与外部符号。带函数体的自定义链接名、普通异步函数仍未接入。
 
 [数值转换规则](../../src/compiler/dialect/jiang/sema/numeric.jiang)在类型确定后直接生成
 `core.arith` 和 `core.cf`。普通运算和复合赋值共用检查，左侧位置只求值一次，写回发生在成功路径。
