@@ -85,6 +85,8 @@ Driver 从入口文件和完整引入的核心协议、扩展出发，沿实际�
 [重建绑定](../../test/compiler/ir/framework/run/alias_queries.jiang)时从解析图恢复常量索引。同一符号重复发布相同值只保留一条操作，冲突值会被拒绝。
 [声明依赖测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖重建后复用挂起请求和读取已完成结果。
 [`jiang.sema.extension_binding`](../../src/compiler/dialect/jiang/sema/extension_bindings.jiang)记录导入边、基础模块、扩展声明和接收者。
+接收者登记期间，字段布局先代入实参，待候选完整后按[原使用点](../../test/rebuild/run/receiver_bounds_forward.jiang)验证约束。
+[无成员的泛型 Sendable 担保](../../test/rebuild/run/receiver_bounds_marker.jiang)用名义模式匹配已构造的记录，使用时仍检查扩展条件。
 扩展可能等待常量求值，方法候选链按接收者实际发布顺序重建。模块可达集在首次查找时计算。
 `jiang.sema.generic_conditions` 保存泛型声明的类型等式与常量测试。局部假设和调用点选出的实现证据仍属于各自的检查请求。
 声明处为关联项选定的直接实现写入 `jiang.sema.item_binding` 属性，随扩展索引一起恢复。
@@ -978,6 +980,7 @@ Shape 的结构兼容性仍待完善。
 
 [数组和切片](../../src/compiler/dialect/jiang/sema/arrays.jiang)支持固定长度、局部绑定 `T[_]`、
 数组字面量、切片长度和半开区间。合法的字面量下标在借用检查前形成精确投影。
+[固定数组字段](../../test/rebuild/run/array_field_region.jiang)按元素形状声明一次区域，映射到各下标的实际借用位置。
 [动态下标](../../test/lang/lifetime/fail/fixed_array_runtime_index_lifetime.jiang)保留全部可能来源，
 即使变量当前绑定到常量。索引检查上下界，区间检查起止顺序及长度，失败进入 trap。
 哨兵、拥有型切片和隐式数组到切片的转换仍待补齐。
