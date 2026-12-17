@@ -44,6 +44,8 @@ Parser 生成 `jiang.syntax`。Driver 选择转换目标，IR 框架按依赖调
 - **Value** 是操作结果或块参数定义的 SSA 值。**Symbol** 用于跨作用域引用声明。
 - **Type** 描述值的类型，**Attribute** 携带静态信息，**Location** 记录来源。
 
+具名类型可先由声明符号确定身份，再一次性发布定义。间接引用只需类型身份，按值布局需要完整定义。
+
 ### 符号与作用域
 
 沿用 [MLIR 的符号表模型](https://mlir.llvm.org/docs/SymbolsAndSymbolTables/)。

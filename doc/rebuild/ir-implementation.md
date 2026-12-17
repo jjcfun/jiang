@@ -81,6 +81,10 @@ Driver 从入口文件和完整引入的核心协议、扩展出发，沿实际�
 重建版按[公开实现](../../test/rebuild/fail/surface_impl/main.jiang)对外暴露的类型检查，两种写法都要求该类型有公开访问路径。
 记录和枚举共用按声明符号查找的[布局请求索引](../../src/compiler/dialect/jiang/sema/members.jiang)。
 挂起依赖保留在 `jiang.sema.declaration` 上，完成时原地改写为携带布局类型的 `jiang.sema.declared`。
+非泛型记录经[回调](../../test/rebuild/run/recursive_record_alias.jiang)或
+[裸指针](../../test/rebuild/run/recursive_record_pointer.jiang)指回自身时，
+原请求记录 `core.aggregate.named_record` 身份。[常量求值后恢复](../../test/rebuild/run/recursive_record_resume.jiang)仍使用同一类型。
+驻留表一次性发布字段属性，替换只遍历身份参数。直接或经可选值形成的[按值环](../../test/rebuild/fail/recursive_record_mixed.jiang)仍被拒绝。
 布局依赖的常量求值完成后，`jiang.sema.layout_constant` 保存初值符号和带类型的值。等待队列和循环检测栈只属于当前求值。
 [重建绑定](../../test/compiler/ir/framework/run/alias_queries.jiang)时从解析图恢复常量索引。同一符号重复发布相同值只保留一条操作，冲突值会被拒绝。
 [声明依赖测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖重建后复用挂起请求和读取已完成结果。
@@ -1399,7 +1403,7 @@ done
   `jiang.ownership` 的 `heap_alloc`、`pointee` 和 `heap_free` 逐级转到 `core.mem` 和 `llvm`。
   推导绑定保留所有权，明确需要可复制的元素时读取堆位置。移动转交清理义务，释放前递归析构。
   清理分支仅在位置存活时读取当前句柄，覆盖和重新初始化后不复用旧指针。
-  编译期分配独立于调用帧。原生分配遇到空指针时终止。递归记录布局待接入。
+  编译期分配独立于调用帧。原生分配遇到空指针时终止。通过拥有指针递归的记录仍需处理析构和借用布局。
 - [拥有型切片](../../test/rebuild/run/owned_slice_transfer.jiang)对应 `!core.mem.owned_slice<元素类型, 写权限[, 哨兵]>`。
   从数组或字符串字面量构造时，`heap_alloc` 接收完整数组并返回地址与逻辑长度。堆上只保存一份元素和可选哨兵。
   借用操作从持有位置读取视图，移动交接清理义务。源方言通过 `cleanup_slice` 在存活分支取回视图，

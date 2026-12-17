@@ -35,6 +35,7 @@ else
 fi
 
 cases='(direct_ir_[^/]*|bound_field_missing_(direct|alias|branch|empty|wrong|slice)|return_int|intcast|integer_range)'
+cases+="|(run|fail)/recursive_record_[^/]*"
 cases="$cases|fail/optional_(coverage|duplicate|recursive|mismatch)|fail/variant_clear"
 cases="$cases|fail/switch_(initialization|duplicate_else|literal)"
 cases="$cases|fail/optional_(arity|none_payload)|fail/variant_(readonly|uninit)|fail/sum_(optional|some)_escape"
