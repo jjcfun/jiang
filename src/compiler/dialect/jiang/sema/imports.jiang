@@ -14,25 +14,47 @@ alias Issue = types.Issue;
 alias string = import "../../../support/string.jiang";
 alias small = import "../../../support/small_vector.jiang";
 
-/// 只折叠由单个值及其投影构成的区域。包含语句或调用时保留完整区域，不能跳过副作用。
-ir.Operation? selected(ir.Context& ctx, source.FunctionOps ops, ir.Body& body, ir.Region region) {
-    guard body.entry(region) is .some(block) && body.last(block) is .some(end)
-        && (body.name(end) == ops.tail || body.name(end) == ops.ret)
-        && body.definition(body.input(end, 0)) is .result(value, _)
-        && body.previous(end) == value else { return null; }
-    _ kind = body.name(value);
-    if (kind == ops.member) { return value; }
-    if (body.first(block) != value) { return null; }
-    if (kind == ops.evaluation || kind == ops.lexical_block) {
-        return selected(ctx, ops, body, body.region(value, 0));
+/// 只有直接流向别名结果的路径可以变成选择编号。条件、局部值和嵌套函数仍按普通表达式检查。
+Bool result_site(source.FunctionOps ops, ir.Body& body, ir.Operation end) {
+    _ cursor! = end;
+    while body.parent_block(cursor) is .some(block) {
+        _ parent = body.parent_op(body.parent_region(block));
+        _ kind = body.name(parent);
+        if (body.name(cursor) == ops.ret) {
+            _ boundary! = parent;
+            while boundary != body.root() && body.name(boundary) != ops.evaluation {
+                _ owner = body.name(boundary);
+                if (owner == ops.lambda || owner == ops.local_constant) { return false; }
+                guard body.parent_block(boundary) is .some(outer) else { return false; }
+                boundary = body.parent_op(body.parent_region(outer));
+            }
+            if (boundary == body.root()) { return true; }
+            guard body.next(boundary) is .some(exit) && body.input_count(exit) == 1
+                && body.input(exit, 0) == body.result(boundary) else { return false; }
+            cursor = exit;
+            continue;
+        }
+        if (body.name(cursor) != ops.tail) { return false; }
+        if (parent == body.root()) { return true; }
+        if (kind != ops.conditional && kind != ops.evaluation && kind != ops.lexical_block) { return false; }
+        guard body.next(parent) is .some(next) && body.input_count(next) == 1
+            && body.input(next, 0) == body.result(parent) else { return false; }
+        cursor = next;
     }
-    if (kind != ops.conditional) { return value; }
-    guard body.entry(body.region(value, 0)) is .some(test) && body.first(test) is .some(flag)
-        && body.name(flag) == ops.boolean && body.next(flag) is .some(branch)
-        && body.last(test) == branch && body.name(branch) == ops.test
-        && body.input(branch, 0) == body.result(flag) else { return null; }
-    _ yes = string.equal(ctx.attribute_name(body.attrs(flag)[0]), "true");
-    return selected(ctx, ops, body, body.region(value, if yes { 1 } else { 2 }));
+    return false;
+}
+
+public ir.Operation? path_end(source.FunctionOps ops, ir.Body& body, ir.Operation op) {
+    _ current! = op;
+    while body.next(current) is .some(next) && body.input_count(next) == 1
+        && body.input(next, 0) == body.result(current) {
+        if (body.name(next) != ops.member) {
+            if (result_site(ops, body, next)) { return current; }
+            return null;
+        }
+        current = next;
+    }
+    return null;
 }
 
 ir.Attribute? selected_path(ir.Context&! ctx, source.FunctionOps ops, ir.Body& body, ir.Operation value) {
@@ -45,26 +67,61 @@ ir.Attribute? selected_path(ir.Context&! ctx, source.FunctionOps ops, ir.Body& b
             else { return null; }
         current = parent;
     }
-    if (body.name(current) != ops.reference || body.previous(current) != null) { return null; }
+    if (body.name(current) != ops.reference) { return null; }
     parts.add(.attribute(body.attrs(current)[0]));
     _ path! = small.SmallVector<ir.Parameter>();
     for Int i in 0..parts.len() { path.add(parts.get(parts.len() - i - 1)); }
     return ctx.attribute(source.dialect(ctx), "type_path", path.slice());
 }
 
-/// 在模块发现之前把可确定的条件别名归约为普通别名。模块加载只消费归约后的导入边。
+/// 路径只携带发现请求。逐段检查已有命名空间，尚未执行的 import 不接触文件系统。
 @life()
-public Issue? fold_alias(ir.Context&! ctx, source.FunctionOps ops, ir.Body&! body) {
+public Issue? validate(
+    ir.Context&! ctx, source.FunctionOps ops, ir.Body& body, symbols.Symbols& names
+) {
+    _ loc = body.location(body.root());
+    for Int i in 1..body.operation_count() {
+        _ end = body.operation(i);
+        if (!result_site(ops, body, end)) { continue; }
+        _ site = body.location(end);
+        guard body.input_count(end) == 1 && body.definition(body.input(end, 0)) is .result(value, _) else {
+            return Issue(location = site, code = "branch_type_mismatch");
+        }
+        _ kind = body.name(value);
+        if (kind == ops.conditional || kind == ops.evaluation || kind == ops.lexical_block
+            || kind == ops.import_value) { continue; }
+        guard selected_path(ctx, ops, body, value) is .some(path) else {
+            return Issue(location = body.location(value), code = "branch_type_mismatch");
+        }
+        _ owner! = names.owner_at(loc);
+        Bool external! = false;
+        for part in ctx.arguments(path) {
+            guard part is .attribute(label) else { return Issue(location = site, code = "invalid_syntax"); }
+            _ found = names.in_module(ctx, owner, ctx.attribute_name(label), external);
+            if found is .hidden { return Issue(location = site, code = "private_access"); }
+            guard found is .found(symbol) else { return Issue(location = site, code = "unresolved_value"); }
+            guard names.module_of(symbol) is .some(target) else {
+                return Issue(location = site, code = "branch_type_mismatch");
+            }
+            owner = target;
+            external = true;
+        }
+    }
+    return null;
+}
+
+@life()
+public Issue? fold_alias(ir.Context&! ctx, source.FunctionOps ops, ir.Body&! body, Int choice) {
     _ root = body.root();
     _ loc = body.location(root);
-    if (ir.verify(ctx, body) != null || !ops.valid_alias(ctx, body)) {
-        return Issue(location = loc, code = "invalid_syntax");
-    }
     _ attrs = body.attrs(root);
     _ container = source.container_name(ctx, attrs[attrs.length - 1]);
-    guard selected(ctx, ops, body, body.region(root, 0)) is .some(value)
-        && selected_path(ctx, ops, body, value) is .some(path) else {
-        return Issue(location = loc, code = "unsupported_alias_initializer");
+    if (choice <= 0 || choice >= body.operation_count()) {
+        return Issue(location = loc, code = "invalid_alias_result");
+    }
+    _ value = body.operation(choice);
+    guard path_end(ops, body, value) == value && selected_path(ctx, ops, body, value) is .some(path) else {
+        return Issue(location = loc, code = "invalid_alias_result");
     }
     _ replacement = source.alias_body(ctx, body.attrs(root)[0], loc, path,
         body.location(value), attrs.length == (if container == null { 2 } else { 3 }), container);
@@ -115,6 +172,7 @@ public struct Plan: Movable {
         _ info = lowering.lower_alias(ctx, resolution.graph$.mut_ref(), op, resolution.paths,
             owner, imported, member)$.some();
         if imported is .some(target) {
+            if member is .some(symbol) { self.tasks.changed_member(symbol); }
             resolution.paths.bind(ctx, resolution.graph$.mut_ref(), op, .integer(target));
             if (!info.flatten) { return; }
         }
@@ -150,7 +208,11 @@ public struct Plan: Movable {
         return null;
     }
 
-    Issue? drain(
+    public Void changed(Self&! self, ir.Context& ctx, Int owner, ir.Attribute name, Bool exported) {
+        self.tasks.changed(owner, ctx.attribute_name(name), exported);
+    }
+
+    public Issue? drain(
         Self&! self, ir.Context&! ctx, members.Resolution&! resolution, symbols.Symbols&! names, types.Names&! table
     ) {
         while self.tasks.next() is .some(i) {

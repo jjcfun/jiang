@@ -628,9 +628,13 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 `alias dep = import "lib.jiang";` 和 `import dep = "lib.jiang";` 产生相同的语法操作。
 `import "lib.jiang";` 默认绑定模块名 `lib`，`public` 可再导出模块、通配名字和显式别名。
 [条件别名](../../test/lang/import/run/alias_import_selected.jiang)用 `jiang.syntax.computed_alias` 保存初始化区域。
-`jiang.syntax.import` 表示模块引用，解析时保留两条分支。语义方言在模块发现前折叠布尔字面量分支，
-再把选中的导入、[命名空间路径](../../test/lang/import/run/alias_star_namespace_path.jiang)转为普通别名。
-带局部语句、前向常量或函数调用的条件仍待接入共享编译期求值。
+模块发现先登记普通声明和成员别名，再传播已知名字。语义方言检查每个分支及
+[提前返回](../../test/rebuild/fail/direct_ir_alias_unselected_return.jiang)的命名空间结果。
+路径在当前初始化区域中用操作编号表示。普通编译期求值负责
+[局部循环与前向调用](../../test/lang/import/check/alias_import_forward.jiang)，
+只有最终选中的路径会成为导入边。未执行的 `import` 不读取文件。
+[前向依赖](../../test/rebuild/run/module_conditional_forward.jiang)在发现新绑定后重试。
+当一轮没有新增绑定时，报告未决请求的诊断。
 
 [嵌套声明](../../test/rebuild/run/direct_ir_nested_scope.jiang)在语法方言中保留路径，语义方言为每一层建立符号。
 成员别名使用所属作用域内的声明符号作为查询身份，前向引用和公开路径复用别名依赖队列。

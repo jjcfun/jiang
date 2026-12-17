@@ -456,9 +456,37 @@ public struct Index: Movable {
         return decl;
     }
 
+    /// 延迟计算的成员先占据词法作用域，防止同名外层声明提前满足转发请求。
+    ir.Symbol?@Issue reserve_alias(
+        Self&! self, ir.Context&! ctx, Int owner, ir.Attribute? container, ir.Attribute name,
+        Bool exported, ir.Location loc
+    ) {
+        guard container is .some(label) else { return null; }
+        guard self.container(ctx, owner, label) is .some(parent) else {
+            throw Issue(location = loc, code = "unresolved_type");
+        }
+        guard ctx.declare(parent, ctx.attribute_name(name)) is .some(symbol) else {
+            throw Issue(location = loc, code = "duplicate_def");
+        }
+        self.names.bind(symbol, owner, exported, null, true);
+        self.names.note_member(parent);
+        return symbol;
+    }
+
+    public ir.Symbol?@Issue reserve_computed(Self&! self, ir.Context&! ctx, source.FunctionOps ops, ir.Body& item) {
+        _ loc = item.location(item.root());
+        if (ir.verify(ctx, item) != null || !ops.valid_alias(ctx, item)) {
+            throw Issue(location = loc, code = "invalid_syntax");
+        }
+        _ attrs = item.attrs(item.root());
+        _ container = source.container_name(ctx, attrs[attrs.length - 1]);
+        return try self.reserve_alias(ctx, self.names.owner_at(loc), container, attrs[0], attrs.length == 3, loc)
+            catch issue { throw issue; };
+    }
+
     public Issue? collect(
         Self&! self, ir.Context&! ctx, members.Resolution&! resolution, source.FunctionOps ops,
-        ir.Body& item, Int? imported, Bool syntax_only
+        ir.Body& item, Int? imported, Bool syntax_only, ir.Symbol? reserved = null
     ) {
         _ loc = item.location(item.root());
         _ owner = self.names.owner_at(loc);
@@ -496,18 +524,12 @@ public struct Index: Movable {
         if (item.name(item.root()) == source.alias_op(ctx)) {
             if (syntax_only) { return null; }
             _ binding = source.Alias.decode(ctx, item.attrs(item.root()), loc)$.some();
-            ir.Symbol? member! = null;
-            if binding.container is .some(label) {
-                guard self.container(ctx, owner, label) is .some(parent) else {
-                    return Issue(location = loc, code = "unresolved_type");
-                }
-                guard ctx.declare(parent, ctx.attribute_name(binding.name)) is .some(symbol) else {
-                    return Issue(location = binding.location, code = "duplicate_def");
-                }
-                self.names.bind(symbol, owner, binding.exported, imported, true);
-                self.names.note_member(parent);
-                member = symbol;
+            _ member! = reserved;
+            if (member == null) {
+                member = try self.reserve_alias(ctx, owner, binding.container, binding.name, binding.exported,
+                    binding.location) catch issue { return issue; };
             }
+            if member is .some(symbol) && imported is .some(target) { self.names.bind_module(symbol, target); }
             self.plan.add(ctx, resolution, item, binding, owner, imported, member);
             if imported is .some(target) { return self.bind_import(ctx, binding, owner, target, member); }
             return null;
@@ -560,6 +582,14 @@ public struct Index: Movable {
             _ index = self.aliases.add_record(symbol);
             if self.bind_type(ctx, owner, record.name, symbol, index, record.exported, loc)
                 is .some(issue) { return issue; }
+            // 无约束的普通记录在发现阶段即可按需计算布局，字段引用仍等实际请求时解析。
+            if (record.parameters == null && record.clauses == null && record.bounds == null) {
+                _ def = records.Definition(record = record, symbol = symbol, owner = owner, location = loc,
+                    traits = constraints.Bounds());
+                if self.aliases.nominals.add(ctx, def) is .some(site) {
+                    return Issue(location = site, code = "duplicate_def");
+                }
+            }
             self.pending.add(.record(record, symbol, loc, owner));
             return null;
         }
@@ -606,6 +636,7 @@ public struct Index: Movable {
             symbol = named;
             self.names.bind(symbol, owner, binding.exported, target);
             if (binding.exported) { self.plan.publish(owner, binding.name, symbol); }
+            self.plan.changed(ctx, owner, binding.name, binding.exported);
         }
         if (target == self.names.scopes.len()) {
             self.names.scopes.add(symbol);
@@ -651,6 +682,11 @@ public struct Index: Movable {
         return null;
     }
 
+    /// 增量传播当前可达的导入。未解析的路径在发现结束前不能归类为类型别名。
+    public Issue? propagate(Self&! self, ir.Context&! ctx, members.Resolution&! resolution) {
+        return self.plan.drain(ctx, resolution, self.names$.mut_ref(), self.aliases$.mut_ref());
+    }
+
     public Issue? finish(Self&! self, ir.Context&! ctx, members.Resolution&! resolution) {
         if self.entries.finish() is .some(issue) { return issue; }
         if self.entries.selected() is .some(symbol) {
@@ -674,7 +710,7 @@ public struct Index: Movable {
         // 布局只需继承能力。父项等式中引用的记录此时也可以按需建立布局。
         for Int i in 0..self.pending.len() {
             guard self.pending.get(i) is .record(record, symbol, loc, owner) && record.parameters == null
-                && record.clauses == null else { continue; }
+                && record.clauses == null && record.bounds != null else { continue; }
             _ bounds! = constraints.Bounds();
             if self.parents.merge(ctx, resolution, self.names$.ref(), self.aliases$.mut_ref(),
                 bounds$.mut_ref(), record.bounds, loc, .record, symbol, true) is .some(error) { return error; }
@@ -1100,6 +1136,31 @@ public struct Requests: Movable {
     map.WyHashMap<Int, ir.Operation> resolved! = map.WyHashMap<Int, ir.Operation>();
 
     public init(self, Index index) { self.index = index; }
+
+    public Index&! declarations(Self&! self) { return self.index$.mut_ref(); }
+
+    /// 选择请求没有源码可见的名字。重复请求沿用同一符号和模块作用域。
+    public Declaration@Issue selection(Self&! self, ir.Context&! ctx, source.FunctionOps ops, ir.Body& body) {
+        if imports.validate(ctx, ops, body, self.index.names$.ref()) is .some(issue) { throw issue; }
+        _ loc = body.location(body.root());
+        _ owner = self.index.names.owner_at(loc);
+        _ scope = self.index.names.scopes.get(owner);
+        _ name! = std.StringBuilder();
+        name.append("<alias.");
+        name.append(loc.start);
+        name.append(">");
+        ir.Symbol symbol;
+        if ctx.lookup(scope, name.slice()) is .some(key) { symbol = key; }
+        else {
+            symbol = ctx.declare(scope, name.slice())$.some();
+            self.index.names.bind(symbol, owner, false);
+        }
+        _ method = source.Method(name = source.spelling(ctx, name.slice()), kind = .function,
+            evaluation = source.Evaluation.constant, exported = false, is_static = false);
+        ir.Type[0] empty = [];
+        _ sig = func.signature(ctx, symbol, self.index.aliases.word, empty[..]);
+        return Declaration(method = method, signature = sig);
+    }
 
     public Bool has_value(self, ir.Context& ctx, ir.Attribute label, ir.Location site) {
         _ owner = self.index.names.owner_at(site);

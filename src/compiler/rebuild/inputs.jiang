@@ -12,59 +12,105 @@ alias diagnostic = import "../diagnostic.jiang";
 alias list = import "../support/list.jiang";
 alias packages = import "./package_graph.jiang";
 alias stages = import "./stages.jiang";
+alias evaluations = import "./evaluations.jiang";
+alias convert = import "./convert.jiang";
 
-public Bool collect(
-    ir.Context&! ctx, syntax.FunctionOps ops, sources.SourceStore&! files, list.ArrayList<ir.Body>&! bodies,
+Bool register(
+    ir.Context&! ctx, syntax.FunctionOps ops, sources.SourceStore&! files, ir.Body& item,
     packages.Graph&! graph, sema.signatures.Index&! index, sema.Resolution&! resolution, Bool syntax_only,
-    diagnostic.DiagnosticStore&! diagnostics
+    diagnostic.DiagnosticStore&! diagnostics, ir.Symbol? reserved = null
 ) {
     _ alias_op = syntax.alias_op(ctx);
-    Int cursor! = 0;
-    while index.file_at(cursor) is .some(id) {
-        _ file = source.SourceId(id);
-        index.add_file(graph.root_file(file));
-        cursor += 1;
-        _ start = bodies.len();
-        if (!parser.parse(ctx, ops, file, files.get(file).text[..], diagnostics, bodies)) { return false; }
-        for Int i in start..bodies.len() {
-            if (!syntax_only) {
-                ir.Body&! pending = bodies.mut_ref_at(i);
-                if pending.name(pending.root()) == ops.computed_alias
-                    && sema.imports.fold_alias(ctx, ops, pending) is .some(issue) {
-                    return stages.report(diagnostics, issue.location, issue.code, issue.code);
+    _ file = source.SourceId(item.location(item.root()).source$.some());
+    _ root = item.root();
+    Int? imported! = null;
+    if (!syntax_only && item.name(root) == alias_op) {
+        _ loc = item.location(root);
+        if syntax.Alias.decode(ctx, item.attrs(root), loc) is .some(binding)
+            && binding.importing()
+            && ctx.arguments(binding.path)[0] is .attribute(path) {
+            source.SourceId? entry;
+            if (binding.kind == .import_package) {
+                entry = graph.dependency(file, path);
+            } else {
+                _ bytes = ctx.attribute_name(path);
+                for ch in bytes {
+                    if (ch == 0) { return stages.report(diagnostics, loc, "import_not_found", "invalid path"); }
                 }
+                entry = graph.relative(ctx, ops, files, file, bytes, loc, diagnostics);
             }
-            _ item = bodies.ref_at(i);
-            _ root = item.root();
-            Int? imported! = null;
-            if (!syntax_only && item.name(root) == alias_op) {
-                _ loc = item.location(root);
-                if syntax.Alias.decode(ctx, item.attrs(root), loc) is .some(binding)
-                    && binding.importing()
-                    && ctx.arguments(binding.path)[0] is .attribute(path) {
-                    source.SourceId? entry;
-                    if (binding.kind == .import_package) {
-                        entry = graph.dependency(file, path);
-                    } else {
-                        _ bytes = ctx.attribute_name(path);
-                        for ch in bytes {
-                            if (ch == 0) { return stages.report(diagnostics, loc, "import_not_found", "invalid path"); }
-                        }
-                        entry = graph.relative(ctx, ops, files, file, bytes, loc, diagnostics);
-                    }
-                    if (!diagnostics.empty()) { return false; }
-                    guard entry is .some(target) && files.ensure_source(target) else {
-                        return stages.report(diagnostics, loc, "import_not_found", "cannot load import");
-                    }
-                    imported = index.intern_module(target.index);
-                }
+            if (!diagnostics.empty()) { return false; }
+            guard entry is .some(target) && files.ensure_source(target) else {
+                return stages.report(diagnostics, loc, "import_not_found", "cannot load import");
             }
-            if index.collect(ctx, resolution, ops, item, imported, syntax_only) is .some(issue) {
-                return stages.report(diagnostics, issue.location, issue.code, issue.code);
-            }
+            imported = index.intern_module(target.index);
         }
     }
-    if index.finish(ctx, resolution) is .some(issue) {
+    if index.collect(ctx, resolution, ops, item, imported, syntax_only, reserved) is .some(issue) {
+        return stages.report(diagnostics, issue.location, issue.code, issue.code);
+    }
+    return true;
+}
+
+public Bool collect(
+    convert.Pipeline&! p, syntax.FunctionOps ops, sources.SourceStore&! files, list.ArrayList<ir.Body>&! bodies,
+    packages.Graph&! graph, sema.signatures.Requests&! requests, Bool syntax_only,
+    diagnostic.DiagnosticStore&! diagnostics
+) {
+    _ pending! = list.ArrayList<(Int, ir.Symbol?)>();
+    Int cursor! = 0;
+    while true {
+        while requests.declarations().file_at(cursor) is .some(id) {
+            _ file = source.SourceId(id);
+            requests.declarations().add_file(graph.root_file(file));
+            cursor += 1;
+            _ start = bodies.len();
+            if (!parser.parse(p.ctx$.mut_ref(), ops, file, files.get(file).text[..], diagnostics, bodies)) {
+                return false;
+            }
+            for Int i in start..bodies.len() {
+                _ item = bodies.ref_at(i);
+                if (!syntax_only && item.name(item.root()) == ops.computed_alias) {
+                    _ member = try requests.declarations().reserve_computed(p.ctx$.mut_ref(), ops, item)
+                        catch issue { return stages.report(diagnostics, issue.location, issue.code, issue.code); };
+                    pending.add((i, member));
+                    continue;
+                }
+                if (!register(p.ctx$.mut_ref(), ops, files, item, graph, requests.declarations(),
+                    p.resolution$.mut_ref(), syntax_only, diagnostics)) { return false; }
+            }
+        }
+        if (pending.empty()) { break; }
+        if requests.declarations().propagate(p.ctx$.mut_ref(), p.resolution$.mut_ref()) is .some(issue) {
+            return stages.report(diagnostics, issue.location, issue.code, issue.code);
+        }
+        // 同一轮内的请求可能依赖稍后才发现的模块。只有整轮都没有新增绑定时才提交未决诊断。
+        _ deferred! = list.ArrayList<(Int, ir.Symbol?)>();
+        _ errors! = diagnostic.DiagnosticStore();
+        for task in pending.slice() {
+            _ i = task[0];
+            _ roots! = evaluations.Requests();
+            _ local! = diagnostic.DiagnosticStore();
+            guard roots.select_alias(p, ops, bodies, requests, bodies.ref_at(i), local$.mut_ref()) is .some(choice)
+                else {
+                    if (errors.empty()) { errors.append(local); }
+                    deferred.add(task);
+                    continue;
+                }
+            ir.Body&! item = bodies.mut_ref_at(i);
+            if sema.imports.fold_alias(p.ctx$.mut_ref(), ops, item, choice) is .some(issue) {
+                return stages.report(diagnostics, issue.location, issue.code, issue.code);
+            }
+            if (!register(p.ctx$.mut_ref(), ops, files, item, graph, requests.declarations(),
+                p.resolution$.mut_ref(), false, diagnostics, task[1])) { return false; }
+        }
+        if (deferred.len() == pending.len()) {
+            diagnostics.append(errors);
+            return false;
+        }
+        pending = deferred;
+    }
+    if requests.declarations().finish(p.ctx$.mut_ref(), p.resolution$.mut_ref()) is .some(issue) {
         return stages.report(diagnostics, issue.location, issue.code, issue.code);
     }
     return true;
