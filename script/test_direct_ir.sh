@@ -266,6 +266,16 @@ cases+="|function/fail/lambda_(arity|expected_type_required|rawfn_captures|rawfn
 cases+="|function/fail/lambda_capture_(initializer_removed|requires_name|type_removed)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
+# 单独验证所有权相关的语法保真度，语义检查与清理下降另行验证。
+"$JIANGC" --dump-syntax -o "$work/owner.syntax" test/lang/ownership/run/box_ref_borrows_pointee.jiang
+grep -q 'jiang.syntax.new(' "$work/owner.syntax"
+grep -q '#jiang.syntax.owner<' "$work/owner.syntax"
+"$JIANGC" --dump-syntax -o "$work/defer.syntax" test/lang/ownership/check/defer_scope_cleanup.jiang
+grep -q 'jiang.syntax.defer() {' "$work/defer.syntax"
+"$JIANGC" --dump-syntax -o "$work/drop.syntax" test/lang/ownership/run/ownership_field_move.jiang
+grep -q 'jiang.syntax.intrinsic(.*#jiang.syntax.mut_ptr' "$work/drop.syntax"
+grep -q 'jiang.syntax.function() #jiang.syntax.deinit' "$work/drop.syntax"
+
 # 匿名函数必须从语法区域下降为独立函数，和普通函数共用取址操作。
 for stage in syntax sema core llvm; do
     "$JIANGC" "--dump-$stage" -o "$work/lambda.$stage" test/rebuild/run/named_callback_lambda.jiang
