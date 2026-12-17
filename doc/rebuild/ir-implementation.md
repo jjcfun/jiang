@@ -45,6 +45,9 @@
 改名或重排后重新索引受影响的块。首个定义直接存入索引，第二个不同名称才需要分配桶数组。
 `jiang.sema.declaration` 表示待处理请求，
 `jiang.sema.declared` 携带完成的签名和可选的泛型信息。重复请求直接检查操作种类。
+记录和枚举共用按声明符号查找的[布局请求索引](../../src/compiler/dialect/jiang/sema/members.jiang)。
+挂起依赖保留在 `jiang.sema.declaration` 上，完成时原地改写为携带布局类型的 `jiang.sema.declared`。
+[声明依赖测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖重建后复用挂起请求和读取已完成结果。
 当前 `sema.Index` 和 `sema.Requests` 仍保存其他语义状态，尚未全部迁到操作和可重建的索引。
 [PassManager](../../src/compiler/ir/pass.jiang) 已支持按根操作顺序运行转换和自定义 Pass。
 [AnalysisManager](../../src/compiler/ir/analysis.jiang)按 IR 单元管理作用域索引和跨块支配查询。
