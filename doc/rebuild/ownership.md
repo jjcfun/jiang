@@ -218,7 +218,11 @@
 
 [泛型拥有切片](../../test/rebuild/run/specialization_projection_drop.jiang)在绑定后检查元素的可移动性和借用位置。
 模板在存活分支内的释放操作前记录 `jiang.sema.destroy`，按具体元素类型展开为逆序析构或消去。
-移动后由新位置负责清理。显式 `$.dealloc()` 只释放存储。
+[裸指针区间](../../test/rebuild/fail/direct_ir_range_forward.jiang)与
+[拥有切片初始化](../../test/rebuild/fail/direct_ir_owner_forward.jiang)
+沿泛型调用链复核元素类型，未发射的调用点也要检查。两者目前都不能保存元素内部的借用来源。
+移动后由新位置负责清理。显式 `$.dealloc()` 需要 `unsafe`，消费拥有者并跳过元素析构。
+[元素仍被借用](../../test/rebuild/fail/direct_ir_buffer_live.jiang)时不能释放。
 
 [逻辑存储](../../test/rebuild/run/raw_storage_project.jiang)用 `#jiang.ownership.storage` 标记指针字段。
 检查器按元素类型展开内部来源，地址本身不增加借用位置。取址读取当前槽版本，连续指针视图转换
