@@ -35,7 +35,15 @@
 重复读取同一字段只借用它的位置。清理按叶子字段跟踪父值和局部投影的移动及覆盖。
 [分支移出](../../test/rebuild/run/direct_ir_box_field_move.jiang)只改变对应字段的存活状态。
 [堆上记录](../../test/rebuild/run/direct_ir_box_nested.jiang)禁止独立移出子字段，释放父分配前逐层清理子对象。
-数组、可选载荷和自定义析构的清理仍待补齐。
+
+[非泛型析构器](../../test/rebuild/run/direct_ir_deinit_order.jiang)接收原存储的位置。
+析构调用在 `jiang.ownership.drop` 中保留声明身份，下降到 `core.func.call` 后由编译期和运行期共用。
+先调用父对象的析构器，再逆序清理记录字段。带析构器的记录禁止隐式复制和部分移动。
+[临时接收者](../../test/rebuild/run/drop_temporary.jiang)借用结束后清理，按值传入时交给被调方。
+[构造器重复写入](../../test/rebuild/run/drop_constructor.jiang)区分首次初始化和覆盖旧值。
+[数组](../../test/rebuild/run/drop_aggregates.jiang)按实际长度逆序循环，
+[可选值](../../test/rebuild/run/drop_optional.jiang)和[枚举](../../test/rebuild/run/direct_ir_deinit_variant.jiang)
+只投影实际判别值选中的载荷。泛型记录的自定义析构仍待接入。
 
 [临时拥有者](../../test/rebuild/run/direct_ir_box_temporary.jiang)与具名绑定遵循同一套目标类型规则。
 调用结果被丢弃或已复制出标量时立即结束临时存储，按值传参时由接收方接管。
@@ -526,7 +534,7 @@ JIL 验证阶段残留未绑定的 `T`，新入口返回 42。其余 6 项的检
 0.6.1 无法从普通调用形参推断上述简写构造，改用显式类型后通过。泛型字段默认值在旧版发射时
 残留未绑定类型。旧版还拒绝从[临时记录](../../test/rebuild/run/direct_ir_field_nested.jiang)移出非
 `Copyable` 的字段，仅为字段类型增加 `Copyable` 后通过。当前按拥有整个临时值处理，
-接入析构时须复核自定义析构限制及剩余字段清理。字段默认值类型错误与循环的诊断沿用重建用例
+字段默认值类型错误与循环的诊断沿用重建用例
 `field_initializer_type_mismatch`、`recursive_field_initializer`，旧版分别报告
 `field_default_type_mismatch`、`cyclic_expression_type`。
 
@@ -677,7 +685,7 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 `jiang.syntax.for_in` 转换为带索引块参数的循环。半开区间边界、数组位置或切片句柄在进入循环前取得。
 每轮绑定独立于下一轮索引。集合按值绑定要求元素可复制，`_` 跳过读取，`ref` 和 `ref!` 借用元素位置。
 [临时数组](../../test/rebuild/fail/direct_ir_for_temp_escape.jiang)属于表达式所在的词法块，
-范围的借用绑定只在本轮拥有存储。共享切片禁止独占遍历。自定义迭代协议、裸指针诊断和析构清理待补。
+范围的借用绑定只在本轮拥有存储。共享切片禁止独占遍历。自定义迭代协议和裸指针诊断待补。
 与 0.6.1 对照，旧版允许通过 `ref!` 修改只读切片，也允许临时数组的元素引用离开创建它的块。
 新入口分别报告 `immutable_borrow_source` 和 `borrowed_value_escape`，并支持遍历时的元组解构。
 循环外使用绑定时，新入口与其他词法块统一报告 `unknown_name`，旧用例 `range_scope` 期望 `unresolved_value`。
@@ -695,7 +703,7 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 [名义枚举](../../src/compiler/dialect/jiang/sema/enums.jiang)沿类型依赖发起 `enum_layout` 请求。
 无载荷时使用 `core.aggregate.tag`，有载荷时使用 `core.aggregate.sum`。每个候选对应一条记录。
 构造和匹配共享成员表，按声明顺序定位载荷，按底层整数值比较判别值。默认存储为 `Int32`，
-显式整数标签保留符号和位宽。编译期表达式、枚举内方法和析构仍待接入。
+显式整数标签保留符号和位宽。编译期表达式和枚举内方法仍待接入。
 [泛型枚举](../../test/rebuild/run/direct_ir_enum_generic.jiang)在标签上保留与结构体相同的实例键，
 重复使用同一形参的载荷共享公开生命周期位置。实例化和跨包调用均沿用泛型函数的处理流程。
 整数枚举默认可复制，带载荷的枚举需声明 `Copyable`，不可复制的载荷须用借用模式访问。
@@ -773,7 +781,7 @@ Shape 的结构兼容性仍待完善。
 数组字面量、切片长度和半开区间。合法的字面量下标在借用检查前形成精确投影。
 [动态下标](../../test/lang/lifetime/fail/fixed_array_runtime_index_lifetime.jiang)保留全部可能来源，
 即使变量当前绑定到常量。索引检查上下界，区间检查起止顺序及长度，失败进入 trap。
-哨兵、拥有型切片、隐式数组到切片的转换及复杂元素的析构仍待接入。
+哨兵、拥有型切片和隐式数组到切片的转换仍待补齐。
 
 [位置与借用转换](../../src/compiler/dialect/jiang/sema/access.jiang)区分切片的按值移动和临时重借用。
 独占实参单独生成重借用，调用返回后，签名允许写回的来源可以通过目标字段继续活跃。

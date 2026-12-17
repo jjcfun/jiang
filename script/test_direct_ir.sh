@@ -84,7 +84,11 @@ cases+="|run/(array_empty|array_index|array_loop|array_method|constructor_order|
 cases+="|run/(optional_coalesce|payload_conditions|payload_order)"
 cases+="|run/specialization_extension_(deferred|effects|loans|mixed)"
 cases+="|fail/specialization_extension_default_(alias|unused)"
-cases+="|run/specialization_extension_(owner|shape_owner)"
+cases+="|run/specialization_extension_(owner|shape_owner|cleanup|transfer)"
+cases+="|run/drop_(aggregates|borrow|branch|constructor|dynamic|explicit|expression|loop|module|optional)"
+cases+="|run/drop_(overwrite|pinned|return|temporary|variants)"
+cases+="|fail/drop_(copy|double|duplicate|nested|partial|visibility)|fail/view_field_deinit"
+cases+="|run/heap_(dealloc|empty|loop|nested|optional|partial|raw|replace|transfer)|fail/heap_raw_expired"
 cases+="|run/heap_(access|array|backedge|branch|observe|siblings|temporary|value|write)"
 cases+="|fail/heap_(backedge|field_rhs|readonly|ref_escape|ref_move|ref_replace|ref_scope)"
 cases+="|fail/heap_(after_free|double_free|field|ref_free|replace_call|replace_parent|set_rhs|wrong_return)"
@@ -425,6 +429,14 @@ test "$(grep -c ' = internal global ' "$work/globals.ll")" -eq 1
 grep -F ' = internal constant ptr getelementptr' "$work/globals.ll" >/dev/null
 "$JIANGC" --dump-core --function main -o "$work/globals.core" test/rebuild/run/static_init.jiang
 grep -F 'core.mem.address_of' "$work/globals.core" >/dev/null
+# 析构保留在所有权方言，到 Core 后才成为调用。单独选择入口仍要解析隐式依赖。
+"$JIANGC" --dump-sema -o "$work/drop.sema" test/rebuild/run/direct_ir_deinit_order.jiang
+test "$(grep -c 'jiang.ownership.drop(' "$work/drop.sema")" -eq 6
+"$JIANGC" --dump-core -o "$work/drop.core" test/rebuild/run/direct_ir_deinit_order.jiang
+test "$(grep -c 'core.func.call(.*@deinit' "$work/drop.core")" -eq 6
+if "$JIANGC" --function main --dump-core -o "$work/drop-failed.core" \
+  test/rebuild/fail/direct_ir_deinit_comptime.jiang >"$work/drop.err" 2>&1; then exit 1; fi
+grep -Fx comptime_assertion_failed "$work/drop.err" >/dev/null
 # 分支移交后按存活标志覆盖，循环的 break、continue 和返回分别清理当前轮的绑定。
 "$JIANGC" --dump-core -o "$work/box.core" test/rebuild/run/direct_ir_box_branch.jiang
 test "$(grep -c 'core.mem.heap_free(' "$work/box.core")" -eq 3
