@@ -49,7 +49,11 @@
 显式生命周期契约和无法证明的槽访问保留具体实例复核。
 [重复调用](../../test/rebuild/run/specialization_reborrow_calls.jiang)共享类型推导结果，各调用仍按原顺序执行。
 [语言设计](../language-design.md)区分源码拼写和泛型归一化。源码禁止直接写出 `&&`、`^^`、`^&` 或 `&^`。
+[别名展开](../../test/rebuild/fail/direct_ir_handle_alias_owner.jiang)也遵守源码限制。
 泛型替换产生的重复同类句柄可以合并，混合的 `^` 和 `&` 必须报错。
+独立入口在重载试配时检查已给定的实参。选定调用后，[显式实参](../../test/rebuild/fail/direct_ir_handle_forward.jiang)
+和[局部类型标注](../../test/rebuild/fail/direct_ir_handle_local_box.jiang)中的外层约束沿调用链传递，
+即使调用点不发射也会检查。推导调用重新选择目标仍未完整接入。
 例如 `T = Int&` 时，`T&` 可以归一化为 `Int&`，与 `x$.ref()` 的[重借用](../closure-design.md)结果一致。
 合并须保留已检查操作的结果类型。[泛型读取](../../test/rebuild/run/specialization_slot_read.jiang)中，
 `T& v = x$.ref()` 或 `_ v = x$.ref()` 后的 `v$.get()` 读出一个完整的 `T`。
