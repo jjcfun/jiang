@@ -78,7 +78,22 @@
 若递归路径把本实例的局部初值作为新实参传回同一槽位，实例键会逐层嵌套，
 [展开检查](../../test/rebuild/fail/direct_ir_const_param_unbounded.jiang)报 `unbounded_generic_instantiation`。
 这项检查按区域身份保守判断，尚未证明局部表达式的值是否收敛。
-依赖类型的常量形参和参数化数组长度仍待接入。
+
+[依赖类型的常量形参](../../test/rebuild/run/direct_ir_const_dependent.jiang)先登记类型名，再绑定声明中的
+`N: const T`。调用先确定类型槽，再按相应的类型检查常量。0.6.1 拒绝后置类型形参，
+却放行了[两个独立类型槽之间的常量转发](../../test/rebuild/fail/direct_ir_const_dependent_forward.jiang)。
+新入口允许前向引用，转发时要求类型已证明相同。
+
+[参数化数组](../../test/rebuild/run/const_param_array.jiang)的长度在语义方言中保留为 `Int` 常量形参，
+由显式实参或已有数组类型确定。绑定后按目标的元素步长验证容量，再生成 `core.aggregate.array`。
+0.6.1 在部分调用上要求显式长度，也拒绝读取数组的 `.length`。新入口支持两者。
+从具名常量初值取得数组布局、嵌套数组推导及符号哨兵仍待补齐。
+
+长度未知时，所有权分析按元素的借用位置汇总所有下标的来源。绑定后，
+[返回单个引用](../../test/rebuild/fail/direct_ir_const_array_escape.jiang)会在调用方合并所有候选来源。
+[既有正例](../../test/rebuild/run/const_param_element.jiang)使用 `@life()` 返回数组内部的泛型元素。
+0.6.1、固定长度模板和新入口都报 `return_lifetime_source_not_allowed`。保留原用例记录差异。
+[显式标明来源](../../test/rebuild/run/direct_ir_const_array_element.jiang)后可以通过。
 
 0.6.1 拒绝[同名类型与常量形参转发](../../test/rebuild/run/direct_ir_const_param_spaces.jiang)，
 新入口按[语言设计](../language-design.md)分别查找类型和值。0.6.1 放行的布尔值传入整数槽、

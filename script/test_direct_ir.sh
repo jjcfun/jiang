@@ -57,8 +57,8 @@ cases="$cases|direct_ir_const_module/main|run/sum_(cell|change|clear|empty|empty
 cases="$cases|run/sum_(independent|mixed|optional|optional_slice|select|slice|some)"
 cases="$cases|run/slice_leaf_(empty|frozen|function|import|module|nested|record|selected)"
 cases="$cases|run/static_ref_(constructor|field_return|late|payload|slice)"
-cases="$cases|run/const_param_(scalars|evaluate|mixed|duplicate|negative|local)"
-cases="$cases|fail/const_param_(bool|constant_type|forward|missing|range|runtime)"
+cases="$cases|run/const_param_(scalars|evaluate|mixed|duplicate|negative|local|typed|order|array|array_eval|empty)"
+cases="$cases|fail/const_param_(bool|constant_type|forward|missing|range|runtime|conflict|type|index|length|overflow)|fail/path_index"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"
@@ -231,7 +231,7 @@ cases="$cases|comptime/check/comptime_identifier_names|comptime/run/(local_eval|
 cases="$cases|generic/check/const_generic_param_decl|comptime/check/const_generic_function_binding"
 cases="$cases|generic/fail/(const_generic_param_type_position|conflicting_const_constraint)"
 cases="$cases|constant/fail/local_const_generic_runtime"
-cases="$cases|constant/run/local_const_generic_argument|generic/run/const_generic_forwarding"
+cases="$cases|constant/run/local_const_generic_argument|generic/run/const_generic_(forwarding|array_param_identity)"
 cases="$cases|constant/run/(comptime_block_generic|local_const_generic(_aggregate|_array|_closed)?)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
@@ -289,6 +289,15 @@ test "$(grep -c '^define internal i64 ' "$work/named.ll")" -eq 3
 if "$JIANGC" --check --function main test/rebuild/fail/direct_ir_const_param_dependency.jiang \
   2>"$work/named.err"; then exit 1; fi
 grep -Fq 'comptime_assertion_failed' "$work/named.err"
+
+# 未绑定数组保留长度形参，运行时只消费特化后的具体存储和下标。
+array=test/rebuild/run/const_param_array.jiang
+"$JIANGC" --dump-sema -o "$work/array.sema" "$array"
+grep -Fq '!jiang.sema.array<' "$work/array.sema"
+grep -Fq 'jiang.sema.const_read()' "$work/array.sema"
+"$JIANGC" --dump-core -o "$work/array.core" "$array"
+grep -Fq '!core.aggregate.array<' "$work/array.core"
+if grep -Eq 'jiang.sema.array|const_read|const_param' "$work/array.core"; then exit 1; fi
 
 fold=test/rebuild/run/direct_ir_const.jiang
 "$JIANGC" --dump-sema -o "$work/fold.sema" "$fold"
