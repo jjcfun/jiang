@@ -328,6 +328,18 @@
 [类型依赖检查](../../src/compiler/dialect/core/generic/expansion.jiang)允许同类型递归，
 拒绝沿调用环不断嵌套类型的替换。阶段转储展示声明上的方言转换，查看实际发射的实例用 `--emit-llvm`。
 
+核心 Trait 由[普通源码](../../src/compiler/core/traits.jiang)声明。模块发现根据新出现的语法名字按需加载核心文件，
+非限定类型名先查当前模块，缺失时才查核心公开声明。隐式可见性不转发给导入者。
+[标量扩展](../../src/compiler/core/primitives.jiang)通过普通 Trait 需求和泛型方法实现相等比较和哈希。
+核心 `Hashable` 的父项指向声明处的 `Equatable`，调用方的[本地同名协议](../../test/rebuild/run/direct_ir_prelude_shadow.jiang)
+保留独立身份。按[公开方法规则](../jiang.md)检查实现，私有类型也必须公开对应的实现方法。
+0.6.1 允许部分私有实现，早期重建的 `equality_dispatch` 等用例仍保留这种写法。
+
+`Sendable` 和 `Contiguous` 的结构规则使用核心声明符号识别。
+[Sendable](../../test/rebuild/run/sendable_parts.jiang) 在实现处检查字段和枚举负载，
+在使用处按声明或可见扩展验证名义类型。[显式担保](../../test/rebuild/run/sendable_wrapper.jiang)
+只作用于指定类型。数组和切片的 `Contiguous.Element` 从元素类型获得，泛型需求的方法分派仍待补齐。
+
 [标记 Trait](../../src/compiler/dialect/jiang/sema/traits.jiang)在导入解析后计算继承关系。
 普通结构体和泛型结构体按声明记录实现，正约束包含父 Trait，负约束只排除指定的 Trait。
 [跨函数传递的排除条件](../../test/rebuild/fail/direct_ir_marker_forward.jiang)在实参确定时检查。
