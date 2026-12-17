@@ -12,16 +12,27 @@ work="$(mktemp -d "$TEST_WORK_ROOT/frontend.XXXXXX")"
 source script/llvm_env.sh
 if [ "$(uname -s)" = Darwin ]; then jiang_ensure_build_helper; fi
 
-# 保留项目根和标准库布局，确保种子不会混用安装目录的核心类型。
-tar --exclude=src/compiler/syntax --exclude=src/compiler/rebuild/queries.jiang \
-  --exclude=src/compiler/rebuild/modules.jiang --exclude=src/compiler/context.jiang \
-  -cf - package.jiang src/compiler src/std src/lang/doc/scan.jiang | tar -xf - -C "$work"
-(
-  cd "$work"
+# 隔离检查只读取源码副本。与独立编译器的用例并行，单任务模式仍按顺序执行。
+check_isolated_frontend() (
+  isolated="$work/isolated"
+  mkdir "$isolated"
+  tar --exclude=src/compiler/syntax --exclude=src/compiler/rebuild/queries.jiang \
+    --exclude=src/compiler/rebuild/modules.jiang --exclude=src/compiler/context.jiang \
+    -cf - package.jiang src/compiler src/std src/lang/doc/scan.jiang | tar -xf - -C "$isolated"
+  cd "$isolated"
   test ! -e src/compiler/syntax
   test ! -e src/compiler/rebuild/queries.jiang
   "$BOOTSTRAP_BIN" --check src/compiler/rebuild.jiang
 )
+
+if [ "${TEST_JOBS:-}" = 1 ]; then
+  check_isolated_frontend
+else
+  check_isolated_frontend &
+  isolation_pid=$!
+  # 用例提前失败时也等待种子退出，保证返回后可以安全开始下一批构建。
+  trap 'wait "$isolation_pid" || true' EXIT
+fi
 
 cases='(direct_ir_[^/]*|bound_field_missing_(direct|alias|branch|empty|wrong|slice)|return_int|intcast|integer_range)'
 cases="$cases|fail/optional_(coverage|duplicate|recursive|mismatch)|fail/variant_clear"
@@ -84,6 +95,8 @@ cases="$cases|fail/assoc_(nested_wrong|nominal_wrong|projection)|fail/surface_as
 cases="$cases|fail/associated_const_(ambiguous|bad_default|conflict|duplicate|enum_missing|foreign|mismatch|missing)"
 cases="$cases|fail/associated_const_(override|unknown_case|unknown_value|wrong_type)"
 cases="$cases|run/assoc_(borrow|container|cross|generic_method|generic_value|inherited|method|nested|pattern|qualified)"
+cases="$cases|run/associated_const_(generic|enum_generic|extension)"
+cases="$cases|run/(pattern_nominal|nominal_method|where_shape_extension|where_shape_mixed)"
 cases="$cases|run/associated_const_(boolean|diamond|dispatch|enum|forward|modules|projection|qualified|shared)"
 cases="$cases|run/trait_assoc_nested|run/assoc_(defaults|same|sibling|unbound)"
 cases="$cases|(run|fail)/refine_[^/]*"
@@ -256,6 +269,11 @@ cases="$cases|constant/fail/(comptime_block_runtime|local_const_(assignment|dest
 cases="$cases|constant/run/comptime_block_(aggregate|const_context|nested|return|statement|value)"
 cases="$cases|constant/run/local_const_(aggregate|block|value)"
 cases="$cases|comptime/check/comptime_identifier_names|comptime/run/(local_eval|top_level_scope)"
+cases="$cases|generic/run/const_generic_(array_identity|canonical_where|mixed_arg_order)"
+cases="$cases|generic/run/const_generic_struct_(field|param)_identity"
+cases="$cases|generic/fail/where_mixed_arguments_(binding|const)"
+cases="$cases|package/check/source_const_generic_(app/main|lib/cg)|package/run/source_const_generic_app/main"
+cases="$cases|generic/check/const_generic_(array_syntax|sentinel_array_syntax|value_type_arg|decl_scope)"
 cases="$cases|generic/check/const_generic_param_decl|comptime/check/const_generic_function_binding"
 cases="$cases|generic/fail/(const_generic_param_type_position|conflicting_const_constraint)"
 cases="$cases|constant/fail/local_const_generic_runtime"
@@ -918,4 +936,8 @@ cycle=test/rebuild/check/direct_ir_recursion.jiang
 test "$(grep -c '^define internal ' "$work/cycle.ll")" = 3
 "$JIANGC" --emit-llvm -o "$work/repeat.ll" "$cycle"
 cmp "$work/cycle.ll" "$work/repeat.ll"
+if [ "${TEST_JOBS:-}" != 1 ]; then
+  trap - EXIT
+  wait "$isolation_pid"
+fi
 echo 'PASS direct syntax IR, isolated dependencies, selected function and lowering stages'

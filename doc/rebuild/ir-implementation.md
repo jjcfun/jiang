@@ -295,7 +295,10 @@
 子 Trait 可以对同级项增加[嵌套约束](../../test/rebuild/run/refine_nested.jiang)，
 其他继承路径不受影响。[部分绑定](../../test/rebuild/run/refine_partial.jiang)在声明处检查已知的等式，
 尚未确定的等式留到[具体实现](../../test/rebuild/fail/refine_partial_impl.jiang)检查。
-依赖常量的名义类型和内建迭代协议仍待完善。
+[记录](../../test/rebuild/run/associated_const_generic.jiang)、
+[枚举](../../test/rebuild/run/associated_const_enum_generic.jiang)和
+[扩展](../../test/rebuild/run/associated_const_extension.jiang)按接收者实参替换关联常量。
+内建迭代协议和常量表达式模式仍待完善。
 
 [链式调用](../../test/rebuild/run/direct_ir_receiver_once.jiang)将接收者作为 `jiang.syntax.invoke_member`
 的首个 SSA 输入。查找方法和[推导实参类型](../../test/rebuild/run/direct_ir_receiver_context.jiang)
@@ -482,7 +485,10 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 新入口只报告前者，该项仍计为回归未通过。
 
 [泛型结构体](../../src/compiler/dialect/jiang/sema/type_names.jiang)在声明作用域绑定字段，保存参数化记录类型。
-`core.aggregate` 以声明符号和有序类型实参标识实例，构造和字段访问共用同一份字段布局。
+`core.aggregate` 以声明符号和有序实参标识实例，类型和常量保留[声明顺序](../../test/rebuild/run/direct_ir_nominal_constants.jiang)。
+即使[空记录](../../test/rebuild/fail/direct_ir_nominal_constant_identity.jiang)也按实参区分。
+`jiang.sema` 先绑定类型，再按形参要求解析整数、布尔值和转发的常量。
+[数组字段](../../test/rebuild/run/direct_ir_nominal_array_slots.jiang)按实例长度展开，各元素沿用元素形参的公开区域。
 [嵌套实例](../../test/rebuild/run/direct_ir_nominal_nested.jiang)直接替换类型图。
 省略构造器实参时，沿语法 IR 使用边查询局部标注、赋值目标、返回类型、调用参数或外层字段。
 [没有期望类型](../../test/rebuild/fail/direct_ir_nominal_context_missing.jiang)时报告 `generic_initializer_requires_context`。
