@@ -52,7 +52,15 @@
 [返回错误来源](../../test/rebuild/fail/named_callback_wrong_lambda.jiang)和
 [写回后修改新来源](../../test/rebuild/fail/lambda_writeback.jiang)都会被拒绝。
 0.6.1 在写回用例中先拒绝契约名，在[捕获局部回调](../../test/rebuild/fail/lambda_capture_callback.jiang)时报告调用参数数量错误。
-新入口分别报告借用冲突和非法捕获。泛型定义内部的匿名函数、尾随语法及 `Fn` 捕获环境仍待接入。
+新入口分别报告借用冲突和非法捕获。
+[尾随闭包](../../test/rebuild/run/lambda_trailing.jiang)绑定最后一个形参，允许前面的形参使用默认值。
+[泛型调用](../../test/rebuild/run/lambda_generic.jiang)先从普通实参推导类型，再检查闭包。
+[条件表达式](../../test/rebuild/run/direct_ir_trailing_control.jiang)保留控制流块，括号内允许尾随调用。
+泛型定义内部的匿名函数和 `Fn` 捕获环境仍待接入。
+
+`jiang.syntax` 已保留异步域、调用效果、错误联合、抛出与捕获、全局变量、类型转换和字符及浮点字面量。
+`try` 的两个区域分别保存受保护表达式和处理分支。单引号内的内容必须恰好包含一个 Unicode 标量。
+上述语法可以独立导出，后续类型检查和执行支持仍在恢复。
 
 [顶层求值块](../../test/rebuild/run/direct_ir_comptime.jiang)在语法 IR 中带有 `comptime` 标记。
 块内的局部绑定、调用和控制流共用函数的语义与所有权检查。检查结束后移除临时签名，
@@ -656,9 +664,15 @@ Shape 的结构兼容性仍待完善。
 
 ```sh
 BOOTSTRAP_RELEASE_VERSION=0.6.1 bash script/build_rebuild.sh
+python3 script/scan_rebuild_syntax.py
 BOOTSTRAP_RELEASE_VERSION=0.6.1 bash script/test_direct_ir.sh
 build/rebuild-0.7/dev/bin/jiangc --dump-syntax test/rebuild/run/direct_ir_forward.jiang
 ```
+
+批量迁移语法时先用 `script/scan_rebuild_syntax.py` 并行导出当前平台的 check、emit 和 run 源文件。
+它跳过包清单，逐文件验证，结果写入 `$BUILD_DIR/syntax.log`。传入 `--baseline 上一批目录/syntax.log`
+可比较通过集合。原已通过的文件丢失、超时、异常退出和 IR 验证错误都会让命令失败。
+当前尚未支持的语法记录为 FAIL。语义、诊断和运行结果由 `script/test.sh` 另行验证。
 
 独立测试在移除旧语法目录和集中查询实现的源码副本上检查依赖，再验证分阶段输出、诊断和运行结果。
 `script/test_rebuild.sh` 仍保留完整回归要求。下文为切换前的实现与验证记录，用于恢复功能时对照。

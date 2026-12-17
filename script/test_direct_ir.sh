@@ -77,6 +77,7 @@ cases+="|fail/pointer_write_(expired_forward|hold|inside)|run/pointer_write_temp
 cases+="|run/lambda_(eval|mutable|nested)|run/named_callback_lambda|fail/named_callback_wrong_lambda"
 cases+="|fail/lambda_(borrow|capture_callback|capture_nested|capture_self|capture_shadow|capture_write)"
 cases+="|fail/lambda_(comptime_capture|duplicate|escape|missing|optional|writeback)"
+cases+="|run/lambda_(generic|module|overload|static|trailing)|fail/lambda_ambiguity"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"
@@ -264,7 +265,26 @@ cases+="|lifetime/check/imported_explicit_empty_lifetime_contract|constant/fail/
 cases+="|function/run/lambda_rawfn|constant/run/global_const_indirect_call"
 cases+="|function/fail/lambda_(arity|expected_type_required|rawfn_captures|rawfn_implicit_capture|return_type_mismatch)"
 cases+="|function/fail/lambda_capture_(initializer_removed|requires_name|type_removed)"
+cases+="|literal/fail/invalid_char_contents|function/fail/trailing_closure_(last_parameter_type|multiple)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
+
+# 确认语法区域、效果和字面量保留到 IR，后续语义支持由独立运行用例验证。
+"$JIANGC" --dump-syntax -o "$work/async.syntax" test/lang/coroutine/check/async_domain_context_options.jiang
+grep -q 'jiang.syntax.load_page_keyed.*jiang.syntax.async<.*jiang.syntax.PageDomainValue' "$work/async.syntax"
+grep -q 'jiang.syntax.lambda() {' "$work/async.syntax"
+"$JIANGC" --dump-syntax -o "$work/errors.syntax" test/lang/error_handling/run/errorable_auto_propagation.jiang
+grep -q 'jiang.syntax.error_union<' "$work/errors.syntax"
+grep -q 'jiang.syntax.throw(' "$work/errors.syntax"
+grep -q 'jiang.syntax.try() {' "$work/errors.syntax"
+grep -q 'jiang.syntax.catch() #jiang.syntax.input<#jiang.syntax.error,.*jiang.syntax.Int' "$work/errors.syntax"
+"$JIANGC" --dump-syntax -o "$work/global.syntax" test/lang/import/check/global_symbol_a.jiang
+grep -q 'jiang.syntax.global() #jiang.syntax.input<#jiang.syntax.value, 1,.*jiang.syntax.public {' "$work/global.syntax"
+"$JIANGC" --dump-syntax -o "$work/cast.syntax" test/lang/import/check/extern_block.jiang
+grep -q 'jiang.syntax.cast(.*jiang.syntax.Int>' "$work/cast.syntax"
+"$JIANGC" --dump-syntax -o "$work/float.syntax" test/lang/generic/check/std_floating_point_trait.jiang
+grep -q 'jiang.syntax.literal() #jiang.syntax.float<#jiang.syntax.1.5,' "$work/float.syntax"
+"$JIANGC" --dump-syntax -o "$work/char.syntax" test/lang/aggregate/check/nested_array_and_tuple_literal.jiang
+grep -q 'jiang.syntax.literal() #jiang.syntax.character<#jiang.syntax.x,' "$work/char.syntax"
 
 # 域种类和关联项路径保留在语法层，尚未参与 Trait 求解。
 generic=test/lang/generic/check

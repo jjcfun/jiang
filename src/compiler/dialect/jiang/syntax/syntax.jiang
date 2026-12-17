@@ -259,6 +259,15 @@ public struct Effects: Copyable {
     public ir.Attribute? domain = null;
     public ir.Attribute? context = null;
 
+    public ir.Attribute? async_marker(self, ir.Context&! ctx) {
+        if (!self.has_async) { return null; }
+        ir.Parameter[2] options = [
+            if self.domain is .some(d) { .attribute(d) } else { .integer(0) },
+            if self.context is .some(c) { .attribute(c) } else { .integer(0) }
+        ];
+        return ctx.attribute(dialect(ctx), "async", options[..]);
+    }
+
     public Bool empty(self) { return !self.has_send && !self.has_unsafe && !self.has_async; }
 
     ir.Attribute apply(self, ir.Context&! ctx, ir.Attribute value) {
@@ -1440,6 +1449,8 @@ public struct Arguments: Copyable {
     public ir.Attribute? owner_type = null;
     public ir.Attribute? type_arguments = null;
     public ir.Attribute? labels = null;
+    public Bool has_named = false;
+    public Int? trailing = null;
 
     public ir.Attribute? name(self, ir.Context& ctx, Int index) {
         if self.labels is .some(keys) && ctx.arguments(keys)[index] is .attribute(key) { return key; }
@@ -1476,11 +1487,21 @@ public struct Arguments: Copyable {
         if (!named) { return Arguments(path_length = length, owner_type = owner, type_arguments = types); }
         if (ctx.dialect_of(last).index != d.index || !string.equal(ctx.attribute_name(last), "labels")
             || ctx.arguments(last).length != count) { return null; }
-        for arg in ctx.arguments(last) {
-            if arg is .integer(positional) && positional == 0 { continue; }
-            guard arg is .attribute(key) && label(ctx, d, key) else { return null; }
+        Int? trailing! = null;
+        Bool has_named! = false;
+        for Int i in 0..count {
+            _ arg = ctx.arguments(last)[i];
+            if arg is .integer(marker) {
+                if (marker == 0) { continue; }
+                if (marker != 1 || i + 1 != count) { return null; }
+                trailing = i;
+            } else {
+                guard arg is .attribute(key) && label(ctx, d, key) else { return null; }
+                has_named = true;
+            }
         }
-        return Arguments(path_length = length, owner_type = owner, type_arguments = types, labels = last);
+        return Arguments(path_length = length, owner_type = owner, type_arguments = types, labels = last,
+            has_named = has_named, trailing = trailing);
     }
 }
 
@@ -1576,7 +1597,8 @@ Bool valid_pattern(ir.Context& ctx, ir.Attribute attr, Int depth) {
     if (!string.equal(ctx.attribute_name(attr), "tuple_pattern") || fields.length == 0) { return false; }
     for part in fields {
         if part is .integer(ignore) && ignore == 0 { continue; }
-        guard part is .attribute(child) && valid_pattern(ctx, child, depth + 1) else { return false; }
+        guard part is .attribute(child) && (BorrowPattern.decode(ctx, child) != null
+            || valid_pattern(ctx, child, depth + 1)) else { return false; }
     }
     return true;
 }
@@ -1588,8 +1610,14 @@ public Bool layout_query(UInt8[]& name) {
 /// 解析阶段只表达求值顺序。名字引用仍待解析，表达式的语言类型由语义方言确定。
 public struct FunctionOps: Copyable {
     public ir.OperationName function;
+    public ir.OperationName global_binding;
+    public ir.OperationName try_expr;
+    public ir.OperationName handler;
+    public ir.OperationName raise;
     public ir.OperationName layout;
     public ir.OperationName integer;
+    public ir.OperationName scalar_literal;
+    public ir.OperationName cast;
     public ir.OperationName text_literal;
     public ir.OperationName reference;
     public ir.OperationName invoke;
@@ -1718,9 +1746,11 @@ public struct FunctionOps: Copyable {
         ir.Attribute? async_attr! = null;
         if (next < attrs.length && string.equal(ctx.attribute_name(attrs[next]), "async")) {
             _ parts = ctx.arguments(attrs[next]);
-            if (ctx.dialect_of(attrs[next]).index != d.index || parts.length > 1) { return null; }
-            if (parts.length == 1) {
-                guard parts[0] is .attribute(domain) && label(ctx, d, domain) else { return null; }
+            if (ctx.dialect_of(attrs[next]).index != d.index || parts.length != 2) { return null; }
+            for item in parts {
+                if item is .integer(n) && n == 0 { continue; }
+                guard item is .attribute(option) && NamePath.decode(ctx, option) is .some(path)
+                    && !path.contextual else { return null; }
             }
             async_attr = attrs[next];
             next += 1;
@@ -1790,7 +1820,7 @@ public struct FunctionOps: Copyable {
     public Bool exits(self, ir.Body& body, ir.Block block) {
         guard body.last(block) is .some(last) else { return false; }
         _ name = body.name(last);
-        return name == self.ret || name == self.stop || name == self.resume;
+        return name == self.ret || name == self.raise || name == self.stop || name == self.resume;
     }
 
     /// 捕获属性先于参数名，每个捕获保留模式和源名字。
@@ -1846,9 +1876,30 @@ public struct FunctionOps: Copyable {
         guard Arguments.decode(ctx, d, body.attrs(op), body.input_count(op) - offset) is .some(args)
             else { return null; }
         if ((prototype == self.invoke_member || prototype == self.intrinsic) && args.path_length != 1) { return null; }
+        if args.trailing is .some(i) {
+            guard body.definition(body.input(op, i + offset)) is .result(def, _)
+                && body.name(def) == self.lambda else { return null; }
+        }
         if (prototype == self.invoke_value && args.path_length != 0) { return null; }
         if (prototype == self.variant && (args.path_length != 1 || args.type_arguments != null)) { return null; }
         return args;
+    }
+
+    public Bool valid_global(self, ir.Context& ctx, ir.Body& body) {
+        _ root = body.root();
+        _ attrs = body.attrs(root);
+        guard body.name(root) == self.global_binding && (attrs.length == 1 || attrs.length == 2)
+            && Input.decode(ctx, .attribute(attrs[0])) is .some(binding)
+            && binding.annotation != null && !binding.implicit_self && !binding.has_default() else { return false; }
+        if (attrs.length == 2 && (!label(ctx, ctx.signature(self.function).dialect, attrs[1])
+            || !string.equal(ctx.attribute_name(attrs[1]), "public"))) { return false; }
+        _ region = body.region(root, 0);
+        if (body.entry(region) == null) { return true; }
+        _ seen! = list.ArrayList<Bool>();
+        for Int i in 0..body.value_count() { seen.add(false); }
+        guard self.verify_region(ctx, body, region, seen$.mut_ref(), false, 0)
+            && body.last(body.entry(region)$.some()) is .some(end) else { return false; }
+        return body.name(end) == self.tail;
     }
 
     /// 图区域允许前向边，但表达式必须先求值再消费。名称前向引用通过属性单独解析。
@@ -1880,7 +1931,7 @@ public struct FunctionOps: Copyable {
             _ name = body.name(op);
             _ attrs = body.attrs(op);
             if (test && (name == self.bind || name == self.uninit || name == self.assign
-                || name == self.tail || name == self.ret)) { return false; }
+                || name == self.tail || name == self.ret || name == self.raise)) { return false; }
             for Int i in 0..body.input_count(op) {
                 _ value = body.input(op, i);
                 guard seen.get(value.index) && body.definition(value) is .result(def, _)
@@ -1899,6 +1950,19 @@ public struct FunctionOps: Copyable {
                 if (attrs.length != 0 || !self.verify_region(ctx, body, body.region(op, 0), seen, true, depth + 1)) {
                     return false;
                 }
+                seen.set(body.result(op).index, true);
+            } else if (name == self.try_expr) {
+                _ value = body.region(op, 0);
+                _ handlers = body.region(op, 1);
+                guard attrs.length == 0 && self.verify_region(ctx, body, value, seen, false, depth + 1)
+                    && body.entry(value) is .some(start) && body.last(start) is .some(tail)
+                    && body.name(tail) == self.tail && body.entry(handlers) is .some(entry)
+                    && body.next_block(entry) == null && body.argument_count(entry) == 0
+                    && body.first(entry) is .some(clause) && body.next(clause) == null
+                    && body.name(clause) == self.handler else { return false; }
+                _ patterns = body.attrs(clause);
+                if (patterns.length > 1 || patterns.length == 1 && !valid_match(ctx, patterns[0], 1)) { return false; }
+                if (!self.verify_region(ctx, body, body.region(clause, 0), seen, false, depth + 1)) { return false; }
                 seen.set(body.result(op).index, true);
             } else if (name == self.selection) {
                 guard attrs.length == 0 && body.entry(body.region(op, 0)) is .some(arms)
@@ -1966,7 +2030,7 @@ public struct FunctionOps: Copyable {
                 seen.set(body.result(op).index, true);
             } else if (name == self.assign && attrs.length == 1) {
                 if (!label(ctx, d, attrs[0]) || binary_priority(ctx.attribute_name(attrs[0])) <= 4) { return false; }
-            } else if (name == self.ret || name == self.tail || name == self.assign) {
+            } else if (name == self.ret || name == self.raise || name == self.tail || name == self.assign) {
                 if (attrs.length != 0 || (name == self.tail && body.next(op) != null)) { return false; }
             } else if (self.is_call(ctx.prototype(name))) {
                 if (self.arguments(ctx, body, op) == null) { return false; }
@@ -1975,6 +2039,13 @@ public struct FunctionOps: Copyable {
                 if (attrs.length != 2 || TypeExpr.decode(ctx, attrs[0]) == null) { return false; }
                 _ query = ctx.attribute_name(attrs[1]);
                 if (!layout_query(query)) { return false; }
+                seen.set(body.result(op).index, true);
+            } else if (name == self.cast) {
+                if (attrs.length != 1 || TypeExpr.decode(ctx, attrs[0]) == null) { return false; }
+                seen.set(body.result(op).index, true);
+            } else if (name == self.scalar_literal) {
+                guard attrs.length == 1 && Literal.decode(ctx, attrs[0]) is .some(lit)
+                    && (lit.kind == .float_lit || lit.kind == .char_lit) else { return false; }
                 seen.set(body.result(op).index, true);
             } else if (name == self.text_literal) {
                 // 解码后的字节串可以为空，不适用标识符的非空限制。
@@ -2004,9 +2075,15 @@ public struct FunctionOps: Copyable {
         ir.Type[2] pair = [expr, expr];
         ir.Type[3] triple = [expr, expr, expr];
         return FunctionOps(
+            global_binding = ctx.define(d, "global", .effectful, none[..], none[..], 1, region_kind = .graph)$.some(),
+            try_expr = ctx.define(d, "try", .effectful, none[..], one[..], 2, region_kind = .graph)$.some(),
+            handler = ctx.define(d, "catch", .effectful, none[..], none[..], 1, region_kind = .graph)$.some(),
+            raise = ctx.define(d, "throw", .effectful, one[..], none[..])$.some(),
             function = ctx.define(d, "function", .effectful, none[..], none[..], 1, region_kind = .graph)$.some(),
             layout = ctx.define(d, "layout", .pure, none[..], one[..])$.some(),
             integer = ctx.define(d, "integer", .pure, none[..], one[..])$.some(),
+            scalar_literal = ctx.define(d, "literal", .pure, none[..], one[..])$.some(),
+            cast = ctx.define(d, "cast", .pure, one[..], one[..])$.some(),
             text_literal = ctx.define(d, "text", .pure, none[..], one[..])$.some(),
             reference = ctx.define(d, "reference", .effectful, none[..], one[..])$.some(),
             tuple = ctx.define(d, "tuple", .pure, none[..], one[..], variadic_inputs = true)$.some(),
