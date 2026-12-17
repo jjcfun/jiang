@@ -196,7 +196,7 @@ cases+="|run/iteration_(collection|extensions|generic|narrow|priority|ref_source
 cases+="|fail/iteration_(element|fake|mismatch|not_public|precondition|readonly|receiver|temp_escape)"
 cases+="|(run|fail)/receiver_source_[^/]*|run/iteration_(borrowed|stored)|fail/iteration_(escape|cursor_escape)"
 cases+="|fail/iteration_raw|run/iteration_continuous"
-cases+="|run/equality_scope"
+cases+="|run/equality_scope|fail/specialization_default(s_unused|_regions)"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"
@@ -791,6 +791,17 @@ test "$(grep -F 'jiang.sema.call()' "$work/default.sema" | grep -Fc '@dep::@<def
 "$JIANGC" --emit-llvm -o "$work/default.ll" test/rebuild/run/direct_ir_default_omit.jiang
 if grep -Fq 'no_such_default' "$work/default.ll"; then exit 1; fi
 test "$(grep -c '^define internal ' "$work/default.ll")" -eq 2
+
+# 实例检查独立于实际的默认调用，定向检查也应包含默认表达式的编译期断言。
+for test in specialization_defaults_unused specialization_default_regions direct_ir_default_check_nested; do
+  if "$JIANGC" --function main --check "test/rebuild/fail/$test.jiang" >"$work/check.err" 2>&1; then exit 1; fi
+  grep -Fxq comptime_assertion_failed "$work/check.err"
+done
+"$JIANGC" --dump-core -o "$work/explicit.core" test/rebuild/run/direct_ir_default_check_explicit.jiang
+if grep -Fq '@<default.' "$work/explicit.core"; then exit 1; fi
+"$JIANGC" --dump-core -o "$work/mixed.core" test/rebuild/run/direct_ir_default_check_mixed.jiang
+test "$(grep -c 'core.func.call().*@<default[.]' "$work/mixed.core")" -eq 1
+test "$(grep -c 'core.func.func().*@<default[.]' "$work/mixed.core")" -eq 1
 
 # 省略的私有字段使用所属记录的默认表达式，显式提供的字段不发射默认调用。
 "$JIANGC" --function main --dump-sema -o "$work/field.sema" test/rebuild/run/direct_ir_field_module.jiang

@@ -225,7 +225,9 @@
 按投影下标计算槽号。相同长度在[字节元素](../../test/rebuild/check/direct_ir_extent_forward.jiang)下可表示，
 [机器字元素](../../test/rebuild/fail/direct_ir_extent_forward.jiang)则可能越界。
 0.6.1 在部分调用上要求显式长度，也拒绝读取数组的 `.length`。新入口支持两者。
-嵌套数组推导仍待补齐。
+[旧重建负例](../../test/rebuild/fail/pattern_explicit.jiang)沿用 0.6.1 的显式长度要求，
+与[按已知数组类型推导长度](../../test/rebuild/run/direct_ir_const_array_infer.jiang)的正例冲突。
+当前保留推导行为和两份原始用例，语言规则待确认。嵌套数组推导仍待补齐。
 
 [类型布局查询](../../test/rebuild/run/direct_ir_type_layout.jiang)从 `jiang.syntax.layout` 转为
 `core.generic.layout`。普通函数在转换到 Core 时读取目标布局，泛型实例在裁剪仅用于查询的类型实参前
@@ -428,6 +430,10 @@
 发射时只对可达实例替换函数体。[常量方法形参](../../test/rebuild/run/require_constant.jiang)
 按声明位置对齐，比较类型与取值条件。重复项不能抵消[额外条件](../../test/rebuild/fail/require_mismatch.jiang)。
 
+[仅在成员签名中嵌套类型](../../test/rebuild/fail/nominal_growth.jiang)时，
+`Wrap<Wrap<T>>` 没有触发对成员函数的递归调用。0.6.1 和当前入口均接受该定义。
+旧重建负例期望的深度错误依赖于提前展开所有成员，按需实例化时没有这样的展开链。
+
 ### 类型扩展
 
 `jiang.syntax.extend` 将目标类型和形参放在独立作用域中。语义方言先登记名义类型，再绑定扩展目标。
@@ -563,6 +569,14 @@
 省略的实参在调用点按形参顺序补齐。[跨模块调用](../../test/rebuild/run/direct_ir_default_module.jiang)
 仍在声明模块解析默认表达式。[默认值依赖图](../../src/compiler/dialect/jiang/sema/calls.jiang)
 只记录默认表达式内实际省略的参数，显式提供实参可以[终止依赖链](../../test/rebuild/run/direct_ir_default_no_cycle.jiang)。
+
+泛型定义另行记录默认表达式的验证依赖。每个具体实例用自己的类型、常量和实现选择绑定这些声明。
+即使[显式提供参数](../../test/rebuild/fail/specialization_defaults_unused.jiang)，也会验证默认表达式中的
+[编译期断言](../../test/rebuild/fail/specialization_default_regions.jiang)。这条依赖参与
+[实例增长检查](../../test/rebuild/fail/direct_ir_default_check_growing.jiang)。
+先处理实际调用，再验证尚未访问的默认表达式。两者共享实例去重表，
+[仅需验证的定义](../../test/rebuild/run/direct_ir_default_check_explicit.jiang)不进入运行期可达集，
+[同时省略和显式传参](../../test/rebuild/run/direct_ir_default_check_mixed.jiang)时仍保留省略处的调用。
 
 默认表达式带有借用时，先检查声明，拒绝[局部地址逃逸](../../test/rebuild/fail/direct_ir_default_local_escape.jiang)。
 在调用者的分析副本中展开已检查的默认表达式，沿 SSA 使用链复查全局位置和字段。
