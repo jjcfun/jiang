@@ -345,7 +345,10 @@
 再按目标精度处理字面量。没有约束的直接类型参数使用[字面量默认类型](../../test/rebuild/run/direct_ir_extension_expected.jiang)，
 不沿用模板候选的精度。[已定型的数值](../../test/rebuild/fail/direct_ir_numeric_binding.jiang)需要显式转换。
 例如 `Float f = 2` 在重建入口按目标类型初始化，0.6.1 在此报 `initializer_type_mismatch`。
-重选后生命周期契约变化时仍保守拒绝，尚需按新签名重新验证调用者的借用来源。
+重选时将生命周期契约映射到[原调用的实参位置](../../test/rebuild/fail/direct_ir_extension_life_labels.jiang)。
+同一调用者实例中的[契约变化](../../test/rebuild/fail/direct_ir_extension_life_chain.jiang)一起交给所有权方言复查，
+不修改共享模板。调用者[允许新的来源](../../test/rebuild/run/direct_ir_extension_life.jiang)时可以正常返回。
+新默认实参若参与契约且没有对应的原操作数，仍保守拒绝。
 
 [数组类型调用与下标调用](../../test/rebuild/run/direct_ir_static_array.jiang)共用下标语法，语义方言先查值绑定。
 匹配扩展目标时连同类型一起捕获[长度](../../test/rebuild/run/pattern_length.jiang)和
