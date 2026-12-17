@@ -282,7 +282,20 @@
 独立入口会拒绝这种签名，原有[限定实现](../../test/lang/generic/check/associated_type_qualified_impl.jiang)、
 [扩展实现](../../test/lang/generic/check/associated_type_extend_qualified_impl.jiang)和
 [方法返回关联类型](../../test/lang/generic/check/associated_type_trait_method_signature.jiang)用例仍保留作对照。
-未绑定的投影、父项等式、默认方法实例化及依赖常量的名义类型仍待完善。
+
+未绑定的关联类型以接收者形参和成员声明为身份。
+[同一形参](../../test/rebuild/run/assoc_same.jiang)上的两次访问可以复用结果，
+[不同形参](../../test/rebuild/fail/assoc_isolate.jiang)的投影独立。
+[嵌套调用](../../test/rebuild/run/assoc_unbound.jiang)在语义 IR 中保留两次不同的类型请求。
+实际绑定来自记录或调用点选择的[泛型扩展](../../test/rebuild/run/direct_ir_open_extension.jiang)，
+[默认方法](../../test/rebuild/run/assoc_defaults.jiang)的签名和方法体沿用同一组替换。
+即使元素允许复制，[显式空生命周期契约](../../test/rebuild/fail/direct_ir_open_extension.jiang)仍限制借用来源。
+
+继承关系先确定布局需要的能力，随后按父项在前的顺序合并[强制等式](../../test/rebuild/run/refine_diamond.jiang)。
+子 Trait 可以对同级项增加[嵌套约束](../../test/rebuild/run/refine_nested.jiang)，
+其他继承路径不受影响。[部分绑定](../../test/rebuild/run/refine_partial.jiang)在声明处检查已知的等式，
+尚未确定的等式留到[具体实现](../../test/rebuild/fail/refine_partial_impl.jiang)检查。
+依赖常量的名义类型和内建迭代协议仍待完善。
 
 [链式调用](../../test/rebuild/run/direct_ir_receiver_once.jiang)将接收者作为 `jiang.syntax.invoke_member`
 的首个 SSA 输入。查找方法和[推导实参类型](../../test/rebuild/run/direct_ir_receiver_context.jiang)

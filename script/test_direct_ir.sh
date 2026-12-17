@@ -85,7 +85,8 @@ cases="$cases|fail/associated_const_(ambiguous|bad_default|conflict|duplicate|en
 cases="$cases|fail/associated_const_(override|unknown_case|unknown_value|wrong_type)"
 cases="$cases|run/assoc_(borrow|container|cross|generic_method|generic_value|inherited|method|nested|pattern|qualified)"
 cases="$cases|run/associated_const_(boolean|diamond|dispatch|enum|forward|modules|projection|qualified|shared)"
-cases="$cases|run/trait_assoc_nested"
+cases="$cases|run/trait_assoc_nested|run/assoc_(defaults|same|sibling|unbound)"
+cases="$cases|(run|fail)/refine_[^/]*"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"
@@ -543,6 +544,15 @@ if "$JIANGC" --function main --check test/rebuild/fail/direct_ir_nominal_escape.
 fi
 grep -Fxq borrowed_value_escape "$work/escape"
 
+# 两个抽象接收者的关联项必须拥有各自的类型身份，防止嵌套实例合并。
+"$JIANGC" --function sum --dump-sema -o "$work/items.sema" test/rebuild/run/assoc_unbound.jiang
+for receiver in T U; do
+  grep -F '@width::@' "$work/items.sema" | grep -Fq "@sum::@$receiver::@Source.Item"
+done
+"$JIANGC" --dump-resolution -o "$work/items.graph" test/rebuild/run/associated_const_projection.jiang
+for owner in Left Right; do
+  grep -F 'jiang.sema.associated()' "$work/items.graph" | grep -Fq "@$owner::@n, !core.arith."
+done
 "$JIANGC" --dump-resolution -o "$work/markers" test/rebuild/run/direct_ir_marker_alias.jiang
 grep -Fq 'jiang.sema.trait() #jiang.sema.symbol<@api::@<types>::@Child>' "$work/markers"
 grep -F 'jiang.sema.implements()' "$work/markers" | grep -Fq 'traits<@api::@<types>::@Child, @api::@<types>::@Root>'

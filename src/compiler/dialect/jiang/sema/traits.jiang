@@ -19,6 +19,7 @@ struct Node: Copyable {
     ir.Symbol symbol;
     ir.Location site;
     ir.Attribute? parents;
+    ir.Attribute? clauses;
     constraints.Bounds closure! = constraints.Bounds();
     Bool active! = false;
     Bool complete! = false;
@@ -36,9 +37,11 @@ public struct Table: Movable {
     map.WyHashMap<Int, Int> indices! = map.WyHashMap<Int, Int>();
     list.ArrayList<Node> nodes! = list.ArrayList<Node>();
 
-    public Void add(Self&! self, ir.Symbol symbol, ir.Location site, ir.Attribute? parents) {
+    public Void add(
+        Self&! self, ir.Symbol symbol, ir.Location site, ir.Attribute? parents, ir.Attribute? clauses
+    ) {
         self.indices.set(symbol.index, self.nodes.len());
-        self.nodes.add(Node(symbol = symbol, site = site, parents = parents));
+        self.nodes.add(Node(symbol = symbol, site = site, parents = parents, clauses = clauses));
     }
 
     public constraints.Bounds bounds(self, ir.Symbol symbol) {
@@ -51,7 +54,7 @@ public struct Table: Movable {
         constraints.Bounds&! bounds, source.TraitBound term, ir.Location site, Target target
     ) {
         _ loc = ir.Location(source = site.source, start = term.start, length = term.length);
-        if (ctx.arguments(term.arguments).length != 0 && (term.negative || target == .parent)) {
+        if (ctx.arguments(term.arguments).length != 0 && term.negative) {
             throw Issue(location = loc, code = "unsupported_trait_arguments");
         }
         if ctx.arguments(term.path).length == 1 && ctx.arguments(term.path)[0] is .attribute(label)
@@ -84,7 +87,10 @@ public struct Table: Movable {
         return self.indices.get(symbol.index)$.some()$.get();
     }
 
-    public Issue? finish(
+    // 父项先于子项。第一遍只确定继承关系和布局能力，等记录登记后再求解投影。
+    list.ArrayList<Int> order! = list.ArrayList<Int>();
+
+    public Issue? index(
         Self&! self, ir.Context&! ctx, members.Resolution&! resolution, symbols.Symbols& names, types.Names&! aliases
     ) {
         _ pending! = list.ArrayList<Frame>();
@@ -117,17 +123,73 @@ public struct Table: Movable {
                     }
                     pending.add(Frame(index = frame.index, next = frame.next + 1));
                 } else {
-                    _ d = ctx.signature(resolution.trait_decl).dialect;
-                    ir.Parameter[1] symbol = [.symbol_ref(node.symbol)];
-                    _ name = ctx.attribute(d, "symbol", symbol[..]);
-                    ir.Attribute[2] attrs = [name, node.closure.encode(ctx)$.some()];
-                    ir.Value[0] empty = [];
-                    resolution.graph.append(ctx, resolution.block, resolution.trait_decl, empty[..],
-                        node.site, attrs[..]);
+                    self.order.add(frame.index);
                     node.complete = true;
                     node.active = false;
                 }
                 self.nodes.set(frame.index, node);
+            }
+        }
+        return null;
+    }
+
+    public Issue? finish(
+        Self&! self, ir.Context&! ctx, members.Resolution&! resolution, symbols.Symbols& names, types.Names&! aliases
+    ) {
+        for Int i in 0..self.order.len() {
+            _ index = self.order.get(i);
+            _ node! = self.nodes.get(index);
+            if self.merge(ctx, resolution, names, aliases, node.closure$.mut_ref(), node.parents, node.site, .parent)
+                is .some(issue) { return issue; }
+            if node.clauses is .some(clauses) {
+                _ size = ctx.arguments(clauses).length;
+                for Int j in 0..size {
+                    guard ctx.arguments(clauses)[j] is .attribute(attr) else { continue; }
+                    guard source.TypeEquation.decode(ctx, attr) is .some(eq) else { continue; }
+                    if (!eq.equal) {
+                        return Issue(location = node.site, code = "unsupported_associated_constraint");
+                    }
+                    _ item = try self.items.lookup(ctx, node.closure.named, eq.name, node.site)
+                        catch issue { return issue; };
+                    if self.items.bind(ctx, resolution, names, aliases, node.closure.projections$.mut_ref(),
+                        item, eq.pattern, node.site) is .some(issue) { return issue; }
+                }
+            }
+            _ d = ctx.signature(resolution.trait_decl).dialect;
+            ir.Parameter[1] symbol = [.symbol_ref(node.symbol)];
+            _ name = ctx.attribute(d, "symbol", symbol[..]);
+            ir.Attribute[2] attrs = [name, node.closure.encode(ctx)$.some()];
+            ir.Value[0] empty = [];
+            resolution.graph.append(ctx, resolution.block, resolution.trait_decl, empty[..],
+                node.site, attrs[..]);
+            self.nodes.set(index, node);
+        }
+        // 继承闭包完成后再解析关联项的 Trait 要求，允许引用后置声明。
+        for Int i in 0..self.nodes.len() {
+            _ node = self.nodes.get(i);
+            guard node.clauses is .some(set) else { continue; }
+            _ size = ctx.arguments(set).length;
+            for Int j in 0..size {
+                guard ctx.arguments(set)[j] is .attribute(attr) else { continue; }
+                _ required! = constraints.Bounds();
+                projections.Requirement item;
+                if source.GenericParameter.decode(ctx, attr) is .some(term) {
+                    item = try self.items.lookup(ctx, node.closure.named, term.name, node.site)
+                        catch issue { return issue; };
+                    if (item.constant != null || term.bounds == null) {
+                        return Issue(location = node.site, code = "unsupported_associated_constraint");
+                    }
+                    if self.merge(ctx, resolution, names, aliases, required$.mut_ref(), term.bounds,
+                        node.site, .parameter, item.owner) is .some(issue) { return issue; }
+                } else if source.Equation.decode(ctx, attr) is .some(eq) && eq.qualifier != null {
+                    item = try self.items.lookup(ctx, node.closure.named, eq.subject, node.site)
+                        catch issue { return issue; };
+                    if (item.constant != null) { return Issue(location = node.site, code = "unresolved_type"); }
+                    if self.project(ctx, resolution, names, aliases, required$.mut_ref(), eq,
+                        node.site, item.owner) is .some(issue) { return issue; }
+                } else { continue; }
+                self.items.refinements.add(projections.Refinement(owner = node.symbol, key = item.key,
+                    bounds = required));
             }
         }
         return null;
@@ -146,8 +208,8 @@ public struct Table: Movable {
                     return Issue(location = item.site, code = "duplicate_def");
                 }
             }
-            if self.merge(ctx, graph, names, aliases, item.required$.mut_ref(), item.bounds, item.site, .parameter)
-                is .some(issue) { return issue; }
+            if self.merge(ctx, graph, names, aliases, item.required$.mut_ref(), item.bounds,
+                item.site, .parameter, item.owner) is .some(issue) { return issue; }
             _ d = ctx.signature(graph.associated_decl).dialect;
             ir.Parameter[2] parts! = [.symbol_ref(item.key), .integer(0)];
             Int size! = 1;
@@ -174,7 +236,7 @@ public struct Table: Movable {
 
     public Issue? project(
         self, ir.Context&! ctx, members.Resolution&! graph, symbols.Symbols& names, types.Names&! aliases,
-        constraints.Bounds&! bounds, source.Equation eq, ir.Location site
+        constraints.Bounds&! bounds, source.Equation eq, ir.Location site, ir.Symbol? scope = null
     ) {
         _ path = eq.qualifier$.some();
         _ symbol = try aliases.trait_symbol(ctx, graph, names, path.path, site) catch issue { return issue; };
@@ -185,7 +247,7 @@ public struct Table: Movable {
         _ item = try self.items.lookup(ctx, inherited.named, eq.binding.name$.some(), site)
             catch issue { return issue; };
         return self.items.bind(ctx, graph, names, aliases, bounds.projections$.mut_ref(),
-            item, eq.binding.value$.some(), site);
+            item, eq.binding.value$.some(), site, scope);
     }
 
     public Issue? complete(
@@ -193,6 +255,16 @@ public struct Table: Movable {
         ir.Symbol symbol, constraints.Bounds&! bounds, ir.Location site, Bool declaration = false
     ) {
         _ explicit! = bounds.projections;
+        _ inherited! = constraints.Associated();
+        if !declaration && bounds.named is .some(traits) {
+            _ count = ctx.arguments(traits).length;
+            for Int i in 0..count {
+                guard ctx.arguments(traits)[i] is .symbol_ref(parent) else { continue; }
+                if (!inherited.inherit(ctx, self.bounds(parent).projections)) {
+                    return Issue(location = site, code = "generic_constraint_not_satisfied");
+                }
+            }
+        }
         _ defaults! = constraints.Associated();
         for Int i in 0..self.items.assignments.len() {
             _ entry = self.items.assignments.get(i);
@@ -209,10 +281,11 @@ public struct Table: Movable {
                 catch issue { return issue; };
             if (item.constant != null) {
                 _ key = try item.formal(ctx, graph, names, aliases) catch issue { return issue; };
-                if (explicit.constant(ctx, key) != null) {
+                if (explicit.constant(ctx, key) != null && inherited.constant(ctx, key) == null) {
                     return Issue(location = entry.site, code = "duplicate_def");
                 }
-            } else if (explicit.get(ctx, parametric.type_parameter(ctx, item.key)) != null) {
+            } else if (explicit.get(ctx, parametric.type_parameter(ctx, item.key)) != null
+                && inherited.get(ctx, parametric.type_parameter(ctx, item.key)) == null) {
                 return Issue(location = entry.site, code = "duplicate_def");
             }
             if self.items.bind(ctx, graph, names, aliases, explicit$.mut_ref(), item, entry.value, entry.site, symbol)
@@ -246,7 +319,10 @@ public struct Table: Movable {
                 guard explicit.get(ctx, key) is .some(t) else {
                     return Issue(location = site, code = "missing_associated_type_impl");
                 }
-                if (!item.required.accepts(ctx, aliases.lifetimes.capabilities(ctx, t))) {
+                guard self.items.requirements_for(ctx, item, bounds$.get()) is .some(required) else {
+                    return Issue(location = site, code = "generic_constraint_not_satisfied");
+                }
+                if (!required.accepts(ctx, aliases.lifetimes.capabilities(ctx, t))) {
                     return Issue(location = site, code = "associated_type_bound_not_satisfied");
                 }
             }
@@ -262,6 +338,34 @@ public struct Table: Movable {
         for Int i in 0..self.nodes.len() {
             _ node = self.nodes.get(i);
             _ bounds! = node.closure;
+            for Int j in 0..self.items.requirements.len() {
+                _ item = self.items.requirements.get(j);
+                if (item.constant != null || !constraints.contains(ctx, bounds.named, .symbol_ref(item.owner))) {
+                    continue;
+                }
+                guard self.items.requirements_for(ctx, item, bounds) is .some(required) else {
+                    return Issue(location = node.site, code = "generic_constraint_not_satisfied");
+                }
+                guard bounds.projections.get(ctx, parametric.type_parameter(ctx, item.key)) is .some(t)
+                    else { continue; }
+                _ known! = required;
+                // 只推迟依赖未绑定同级项的等式，其他条件仍在声明处检查。
+                if required.projections.attribute() is .some(pairs) {
+                    _ count = ctx.arguments(pairs).length / 2;
+                    for Int k in 0..count {
+                        if ctx.arguments(pairs)[2 * k] is .type_ref(lhs)
+                            && ctx.arguments(pairs)[2 * k + 1] is .type_ref(rhs)
+                            && parametric.parameter_symbol(ctx, rhs) is .some(other)
+                            && aliases.associated_types.has(other.index) {
+                            known.projections.omit_type(ctx, lhs);
+                        }
+                    }
+                }
+                if (!known.accepts(ctx, aliases.lifetimes.capabilities(ctx, t))) {
+                    return Issue(location = node.site, code = "associated_type_bound_not_satisfied");
+                }
+            }
+            bounds.projections = constraints.Associated();
             if self.complete(ctx, graph, names, aliases, node.symbol, bounds$.mut_ref(), node.site, true)
                 is .some(issue) { return issue; }
             if (bounds.projections.attribute() != null) { self.defaults.set(node.symbol.index, bounds.projections); }
@@ -269,9 +373,29 @@ public struct Table: Movable {
         return null;
     }
 
+    Issue? arguments(
+        self, ir.Context&! ctx, members.Resolution&! resolution, symbols.Symbols& names, types.Names&! aliases,
+        constraints.Bounds&! bounds, constraints.Bounds inherited, source.TraitBound term,
+        ir.Location site, ir.Symbol? scope
+    ) {
+        _ size = ctx.arguments(term.arguments).length;
+        for Int j in 0..size {
+            guard source.BoundArgument.decode(ctx, ctx.arguments(term.arguments)[j]) is .some(arg)
+                && arg.name is .some(label) && arg.value is .some(value) else {
+                return Issue(location = site, code = "unsupported_trait_arguments");
+            }
+            _ loc = ir.Location(source = site.source, start = arg.start, length = arg.length);
+            _ item = try self.items.lookup(ctx, inherited.named, label, loc) catch issue { return issue; };
+            if self.items.bind(ctx, resolution, names, aliases, bounds.projections$.mut_ref(),
+                item, value, loc, scope) is .some(issue) { return issue; }
+        }
+        return null;
+    }
+
     public Issue? merge(
         self, ir.Context&! ctx, members.Resolution&! resolution, symbols.Symbols& names, types.Names&! aliases,
-        constraints.Bounds&! bounds, ir.Attribute? terms, ir.Location site, Target target, ir.Symbol? scope = null
+        constraints.Bounds&! bounds, ir.Attribute? terms, ir.Location site, Target target, ir.Symbol? scope = null,
+        Bool layout_only = false
     ) {
         guard terms is .some(set) else { return null; }
         _ count = ctx.arguments(set).length;
@@ -284,17 +408,9 @@ public struct Table: Movable {
             if (!bounds.inherit(ctx, inherited)) {
                 return Issue(location = site, code = "generic_constraint_not_satisfied");
             }
-            _ size = ctx.arguments(term.arguments).length;
-            for Int j in 0..size {
-                guard source.BoundArgument.decode(ctx, ctx.arguments(term.arguments)[j]) is .some(arg)
-                    && arg.name is .some(label) && arg.value is .some(value) else {
-                    return Issue(location = site, code = "unsupported_trait_arguments");
-                }
-                _ loc = ir.Location(source = site.source, start = arg.start, length = arg.length);
-                _ item = try self.items.lookup(ctx, inherited.named, label, loc) catch issue { return issue; };
-                if self.items.bind(ctx, resolution, names, aliases, bounds.projections$.mut_ref(),
-                    item, value, loc, scope) is .some(issue) { return issue; }
-            }
+            if (layout_only) { continue; }
+            if self.arguments(ctx, resolution, names, aliases, bounds, inherited, term, site, scope)
+                is .some(issue) { return issue; }
         }
         return null;
     }
