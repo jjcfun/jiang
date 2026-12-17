@@ -75,6 +75,9 @@
 声明处为关联项选定的直接实现写入 `jiang.sema.item_binding` 属性，随扩展索引一起恢复。
 [嵌套调用](../../test/rebuild/run/associated_evidence.jiang)按需沿绑定查找，递归路径只展开每组选择一次。
 泛型转发沿被调形参的约束筛选关联项实现，仅传递外层实例已经选定的实现。调用点已有的选择优先。
+`jiang.sema.method_binding` 记录 Trait 需求、实现方及目标方法三个符号。默认实现以需求自身为目标。
+[恢复方法绑定](../../test/rebuild/run/method_bindings.jiang)时从解析图已有的签名和声明头重建索引，不发起新请求。
+`--dump-resolution` 在复核实例约束前重建该索引。调用点的扩展重选单独按所属函数、实例和操作编号查找，源码位置只用于诊断。
 当前 `sema.Index` 和 `sema.Requests` 仍保存其他语义状态，尚未全部迁到操作和可重建的索引。
 [PassManager](../../src/compiler/ir/pass.jiang) 已支持按根操作顺序运行转换和自定义 Pass。
 [AnalysisManager](../../src/compiler/ir/analysis.jiang)按 IR 单元管理作用域索引和跨块支配查询。
