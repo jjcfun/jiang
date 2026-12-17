@@ -18,6 +18,20 @@
 检查单个函数时，按需绑定类型别名与被调函数的签名。`--dump-resolution` 显示解析结果。
 完整检查覆盖全部已加载文件的声明和函数体。
 
+[同步裸函数指针](../../test/rebuild/run/raw_fn_eval.jiang)复用 `core.func.pointer`。
+签名按结果和参数递归解析，保留[嵌套类型实参](../../test/lang/constant/run/const_nested_type_argument.jiang)、
+调用权限和借用来源。函数名按目标类型选择重载，[未绑定方法](../../test/lang/function/run/self_method_function_pointer.jiang)
+需要显式传入接收者。`jiang.syntax.invoke_value` 用首个输入保存[被调表达式](../../test/rebuild/run/raw_fn_order.jiang)，
+取址和间接调用经 `jiang.sema`、`core.func` 下降到 LLVM。编译期按同一签名调用，函数地址不能随常量离开求值区域。
+
+裸回调的缺省返回来源为空。推导得到的函数指针保留声明契约，所有权检查从被调值类型读取
+[返回来源](../../test/rebuild/fail/direct_ir_callback_escape.jiang)和
+[字段写回](../../test/rebuild/fail/direct_ir_callback_writeback.jiang)。
+0.6.1 也拒绝返回局部借用，但允许后一个用例改写新来源。新入口在写入处报告 `mutable_borrow_conflict`。
+当外层函数和回调都存在重载时，0.6.1 拒绝[唯一可行组合](../../test/rebuild/run/fn_effect_match.jiang)，
+却接受[两组均可行](../../test/rebuild/fail/fn_effect_select.jiang)的调用。新入口逐个候选核对回调类型与调用权限，
+只有唯一最佳组合才取址。具名回调的嵌套生命周期约束、匿名函数和捕获环境仍待接入。
+
 [顶层求值块](../../test/rebuild/run/direct_ir_comptime.jiang)在语法 IR 中带有 `comptime` 标记。
 块内的局部绑定、调用和控制流共用函数的语义与所有权检查。检查结束后移除临时签名，
 由 `jiang.sema.comptime` 下降到匿名的 `core.func.initializer`，验证入口参数和返回类型。

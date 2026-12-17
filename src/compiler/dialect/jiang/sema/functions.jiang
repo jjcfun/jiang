@@ -62,6 +62,8 @@ public struct FunctionPass: Copyable {
     public ir.OperationName boolean;
     public cf.BranchOps branches;
     public ir.OperationName call;
+    public ir.OperationName address_of;
+    public ir.OperationName call_indirect;
     public ir.OperationName construct;
     public builtins.Ops builtin;
     public ir.OperationName ret;
@@ -381,6 +383,26 @@ public struct FunctionPass: Copyable {
             }
             guard values.get(operand.index) is .some(value) else {
                 if (!competing) { continue; }
+                // 回调自身也可能有重载。按当前候选的形参类型试配，不提前发射取址操作。
+                if func.is_pointer(ctx, expected) && input.definition(operand) is .result(ref_op, _)
+                    && input.name(ref_op) == self.syntax.reference {
+                    ir.Attribute[1] path = [input.attrs(ref_op)[0]];
+                    if (Binding.find(ctx, locals.slice(), ctx.attribute_name(path[0]), 0) == null
+                        && requests.constant_parameter(owner, path[0]) == null) {
+                        _ site = input.location(ref_op);
+                        _ target = try requests.member_value(ctx, resolution, path[..], site, owner)
+                            catch issue { throw issue; };
+                        if target is .function(_) {
+                            _ selected = try requests.function_value(ctx, resolution, target, expected, site)
+                                catch issue { throw issue; };
+                            if (!func.matches_pointer(ctx, expected, selected)) {
+                                throw Issue(location = site, code = "call_arg_type_mismatch");
+                            }
+                            score += overload.score(.exact);
+                            continue;
+                        }
+                    }
+                }
                 guard overload.literal_score(ctx, self.syntax, input, operand, expected, self.word, self.flag)
                     is .some(weight) else { throw Issue(location = loc, code = "call_arg_type_mismatch"); }
                 score += weight;
@@ -684,12 +706,21 @@ public struct FunctionPass: Copyable {
                 return null;
             }
         }
-        if (ctx.prototype(kind) == self.syntax.invoke_member && use.position == 0) { return null; }
+        if (self.syntax.has_callee_input(ctx.prototype(kind)) && use.position == 0) { return null; }
+        if (ctx.prototype(kind) == self.syntax.invoke_value) {
+            guard values.get(input.input(user, 0).index) is .some(value)
+                && func.is_pointer(ctx, out.type_of(value)) else { return null; }
+            return func.component(ctx, out.type_of(value), use.position);
+        }
+        if self.callback(ctx, input, user, out, locals, args) is .some(_, pointer) {
+            return func.component(ctx, pointer, use.position + 1);
+        }
         _ call = try self.lookup_call(ctx, resolution, requests, input, user, out, locals, values, args)
             catch issue {
                 // 未产生的实参可能解除重载歧义。等完整调用再做最终决议。
                 if (string.equal(issue.code, "ambiguous_call_overload")
-                    && ctx.prototype(input.name(op)) != self.syntax.array) { return null; }
+                    && ctx.prototype(input.name(op)) != self.syntax.array
+                    && input.name(op) != self.syntax.reference) { return null; }
                 throw issue;
             };
         _ target = call.target;
@@ -822,6 +853,95 @@ public struct FunctionPass: Copyable {
         return variants.inject(ctx, self.access.constructors, out, block, t, item.index, raw, out.result(payload), loc);
     }
 
+    /// 未绑定方法仍保留接收者形参。取址本身不捕获对象，也不执行目标函数。
+    ir.Value@Issue function_address(
+        self, ir.Context&! ctx, members.Resolution&! resolution, signatures.Requests&! requests,
+        ir.Body& input, ir.Operation op, ir.Body&! out, ir.Block block,
+        small.SmallVector<Binding>& locals, list.ArrayList<ir.Value?>& values,
+        signatures.ResolvedValue target, Bool type_member
+    ) {
+        _ loc = input.location(op);
+        _ hint = try self.expected(ctx, resolution, requests, input, op, out, values, locals)
+            catch issue { throw issue; };
+        _ signature = try requests.function_value(ctx, resolution, target, hint, loc, type_member)
+            catch issue { throw issue; };
+        ir.Type[0] none = [];
+        ir.Type[1] result = [func.pointer_from_signature(ctx, signature)];
+        _ address = ctx.specialize(self.address_of, none[..], result[..]);
+        ir.Attribute[1] attrs = [signature];
+        ir.Value[0] args = [];
+        _ def = out.append(ctx, block, address, args[..], loc, attrs[..]);
+        return out.result(def);
+    }
+
+    /// 直接和间接调用共用实参转换、移动检查和临时重借用。
+    ir.Value@Issue argument(
+        self, ir.Context&! ctx, signatures.Requests&! requests, ir.Body& input, ir.Value operand,
+        ir.Body&! out, ir.Block block, list.ArrayList<ir.Value?>& values, ir.Type expected, ir.Location loc
+    ) {
+        _ arg = self.access.adapt(ctx, out, block, values.get(operand.index)$.some(), expected, loc);
+        _ t = out.type_of(arg);
+        if (expected != t) {
+            _ site = if input.definition(operand) is .result(def, _) { input.location(def) } else { loc };
+            throw Issue(location = site, code = "call_arg_type_mismatch");
+        }
+        requests.layouts_mut().ensure(ctx, t);
+        if (!requests.layouts().movable(t)) {
+            throw Issue(location = loc, code = "non_movable_value_transfer");
+        }
+        // 调用方保留父句柄。契约传播的是实参重借用，写回后可独立于父句柄继续活跃。
+        if (loan_types.writable(ctx, t) == true) {
+            return self.access.reborrow(ctx, out, block, arg, t, loc);
+        }
+        return arg;
+    }
+
+    /// 词法绑定遮蔽同名函数。查询期望类型时仅读取签名，实际调用时才加载指针。
+    (ir.Value, ir.Type)? callback(
+        self, ir.Context& ctx, ir.Body& input, ir.Operation op, ir.Body& out,
+        small.SmallVector<Binding>& locals, source.Arguments args
+    ) {
+        guard args.path_length == 1 && args.owner_type == null && ctx.prototype(input.name(op)) == self.syntax.invoke
+            && Binding.find(ctx, locals.slice(), ctx.attribute_name(input.attrs(op)[0]), 0) is .some(index)
+            && !locals.get(index).value.unavailable else { return null; }
+        _ value = locals.get(index).value.value;
+        _ t = self.access.element(ctx, out, value) ?? out.type_of(value);
+        if (!func.is_pointer(ctx, t)) { return null; }
+        return (value, t);
+    }
+
+    ir.Value@Issue indirect(
+        self, ir.Context&! ctx, signatures.Requests&! requests, ir.Body& input, ir.Operation op,
+        ir.Body&! out, ir.Block block, list.ArrayList<ir.Value?>& values, Bool permitted,
+        source.Arguments syntax_args, ir.Value value, ir.Type pointer
+    ) {
+        _ loc = input.location(op);
+        if (!permitted && func.requires_unsafe(ctx, pointer)) {
+            throw Issue(location = loc, code = "unsafe_call_requires_unsafe_context");
+        }
+        _ count = func.arity(ctx, pointer);
+        _ offset = if ctx.prototype(input.name(op)) == self.syntax.invoke_value { 1 } else { 0 };
+        if (input.input_count(op) != count + offset || syntax_args.labels != null
+            || syntax_args.type_arguments != null) {
+            throw Issue(location = loc, code = "call_arity_mismatch");
+        }
+        _ args! = small.SmallVector<ir.Value>(count + 1);
+        _ types! = small.SmallVector<ir.Type>(count + 1);
+        args.add(self.access.read(ctx, out, block, value, loc));
+        types.add(pointer);
+        for Int i in 0..count {
+            _ t = func.component(ctx, pointer, i + 1)$.some();
+            _ arg = try self.argument(ctx, requests, input, input.input(op, i + offset), out, block, values, t, loc)
+                catch issue { throw issue; };
+            args.add(arg);
+            types.add(t);
+        }
+        ir.Type[1] result = [func.component(ctx, pointer, 0)$.some()];
+        _ kind = ctx.specialize(self.call_indirect, types.slice(), result[..]);
+        _ def = out.append(ctx, block, kind, args.slice(), loc);
+        return out.result(def);
+    }
+
     ir.Value@Issue invoke(
         self, ir.Context&! ctx, members.Resolution&! resolution, signatures.Requests&! requests,
         ir.Body& input, ir.Operation op, ir.Body&! out, ir.Block block,
@@ -830,6 +950,15 @@ public struct FunctionPass: Copyable {
         _ loc = input.location(op);
         _ attrs = input.attrs(op);
         _ syntax_args = self.syntax.arguments(ctx, input, op)$.some();
+        if (ctx.prototype(input.name(op)) == self.syntax.invoke_value) {
+            _ value = values.get(input.input(op, 0).index)$.some();
+            _ pointer = out.type_of(value);
+            if (!func.is_pointer(ctx, pointer)) { throw Issue(location = loc, code = "callee_not_function"); }
+            return self.indirect(ctx, requests, input, op, out, block, values, permitted, syntax_args, value, pointer);
+        }
+        if self.callback(ctx, input, op, out, locals, syntax_args) is .some(value, pointer) {
+            return self.indirect(ctx, requests, input, op, out, block, values, permitted, syntax_args, value, pointer);
+        }
         _ call = try self.lookup_call(ctx, resolution, requests, input, op, out, locals, values, syntax_args)
             catch issue { throw issue; };
         _ count = input.input_count(op) - call.input_offset;
@@ -951,21 +1080,10 @@ public struct FunctionPass: Copyable {
                 actual.add(expected);
                 continue;
             }
-            _ arg = self.access.adapt(ctx, out, block, values.get(operand.index)$.some(), expected, loc);
-            _ t = out.type_of(arg);
-            if (expected != t) {
-                _ site = if input.definition(operand) is .result(def, _) { input.location(def) } else { loc };
-                throw Issue(location = site, code = "call_arg_type_mismatch");
-            }
-            requests.layouts_mut().ensure(ctx, t);
-            if (!requests.layouts().movable(t)) {
-                throw Issue(location = loc, code = "non_movable_value_transfer");
-            }
-            // 调用方保留父句柄。契约传播的是实参重借用，写回后可独立于父句柄继续活跃。
-            if (loan_types.writable(ctx, t) == true) {
-                args.add(self.access.reborrow(ctx, out, block, arg, t, loc));
-            } else { args.add(arg); }
-            actual.add(t);
+            _ arg = try self.argument(ctx, requests, input, operand, out, block, values, expected, loc)
+                catch issue { throw issue; };
+            args.add(arg);
+            actual.add(expected);
         }
         ir.Type[1] result_types = [func.component(ctx, callee_type, 0)$.some()];
         _ kind = if callee.method.initializes() { self.construct } else { self.call };
@@ -1772,6 +1890,13 @@ public struct FunctionPass: Copyable {
                     }
                     _ target = try requests.member_value(ctx, resolution, path.slice(), input.location(end), scope)
                         catch issue { throw issue; };
+                    if target is .function(_) || target is .method(_, _) {
+                        _ pointer = try self.function_address(ctx, resolution, requests, input, end, out, block,
+                            locals, values, target, true) catch issue { throw issue; };
+                        values.set(input.result(end).index, pointer);
+                        cursor = input.next(end);
+                        continue;
+                    }
                     if target is .constant(attr, length) {
                         for Int i in length..path.len() {
                             guard input.definition(input.input(end, 0)) is .result(base, _) else {
@@ -1923,6 +2048,18 @@ public struct FunctionPass: Copyable {
                 _ def = out.append(ctx, block, pack, args.slice(), loc);
                 result = out.result(def);
             } else if (kind == self.syntax.member || kind == self.syntax.subscript) {
+                if (kind == self.syntax.member && uses.modes.get(input.result(op).index) == .value) {
+                    _ value = values.get(input.input(op, 0).index)$.some();
+                    _ raw = self.access.element(ctx, out, value) ?? out.type_of(value);
+                    _ base = loan_types.referent(ctx, raw) ?? raw;
+                    if (aggregate.identity(ctx, base) != null && requests.position(ctx, base, attrs[0]) == null) {
+                        _ target = signatures.ResolvedValue.method(base, attrs[0]);
+                        _ pointer = try self.function_address(ctx, resolution, requests, input, op, out, block,
+                            locals, values, target, false) catch issue { throw issue; };
+                        values.set(input.result(op).index, pointer);
+                        continue;
+                    }
+                }
                 _ next! = block;
                 result = try self.access.projection(ctx, requests, input, op, out, next$.mut_ref(), values, uses)
                     catch issue { throw issue; };

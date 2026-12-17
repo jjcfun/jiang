@@ -62,6 +62,14 @@ cases="$cases|fail/const_param_(bool|constant_type|forward|missing|range|runtime
 cases+="|fail/(specialization_local_layout|specialization_extent|literal_end_borrow|literal_end_write)"
 cases+="|fail/(extent_sentinel_bounds|sentinel_product_write_mismatch)|const_param_sentinel"
 cases+="|run/(specialization_extent|sentinel_product_field|sentinel_product_write)"
+cases+="|fail/raw_fn_[^/]*|run/raw_fn_(arguments|array|borrow|context|eval|field|higher|infer|local|method)"
+cases+="|run/raw_fn_(mutable|names|optional|order|reborrow|zero)"
+cases+="|fail/fn_effect_(conversion|erase|escape|inferred|returned|select)"
+cases+="|run/fn_effect_(eval|generic|match|mutate|overload|result)"
+cases+="|fail/pointer_write_(bad_return|dead_field|dead_return|expired|mismatch|missing_new|missing_original)"
+cases+="|fail/pointer_write_(overwrite|recursive|unsafe|wrong_bound)"
+cases+="|run/pointer_write_(alias|bound|branch|cleared|conditional|effect|exchange|explicit)"
+cases+="|run/pointer_write_(later|method|ordered|read|static)"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"
@@ -242,7 +250,20 @@ cases+="|generic/check/(where_array_wildcard|const_generic_sentinel_slice_syntax
 cases+="|generic/fail/where_array_wildcard_element|generic/run/const_generic_sentinel_slice_identity"
 cases+="|constant/fail/const_array_(negative|bool|runtime_shadow)"
 cases+="|constant/run/const_array_(generic_local|generic_sentinel|nested_dependency|type_argument)"
+cases+="|constant/run/const_nested_type_argument|function/check/mutable_binding_not_in_signature"
+cases+="|function/run/(function_pointer_overload|self_method_function_pointer)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
+
+# 被调值由语法 IR 的首个输入提供。编译期和运行期共用指针签名。
+callback=test/rebuild/run/raw_fn_eval.jiang
+for stage in syntax sema core llvm; do
+    "$JIANGC" "--dump-$stage" -o "$work/callback.$stage" "$callback"
+done
+grep -q 'jiang.syntax.invoke_value(' "$work/callback.syntax"
+grep -q 'jiang.sema.call_indirect(' "$work/callback.sema"
+grep -q 'core.func.address(' "$work/callback.core"
+grep -q 'core.func.call_indirect(' "$work/callback.core"
+grep -q 'llvm.call_indirect(' "$work/callback.llvm"
 
 # 求值和运行期共用泛型定义。只在求值时调用的函数和布尔实例都不应发射。
 ct=test/rebuild/run/direct_ir_comptime.jiang
