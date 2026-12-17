@@ -334,7 +334,10 @@ Driver 从入口文件和完整引入的核心协议、扩展出发，沿实际�
 包括[继续读取字段](../../test/rebuild/run/sentinel_product_field.jiang)。0.6.1 在固定下标对照中允许写入、
 借用哨兵和越过末端读取。新入口沿用[重建规则](literals.md)，运行期对这些操作触发边界检查，
 编译期[借用哨兵字段](../../test/rebuild/fail/direct_ir_tail_field_borrow.jiang)报告 `comptime_invalid_projection`。
-从数组显式构造 `a[..]` 仍产生普通切片，按带哨兵的形参类型直接借用数组时保留哨兵。
+固定数组和[泛型数组](../../test/rebuild/run/slice_plain_generic.jiang)共用元素类型和哨兵提取规则。
+数组或借用切片的 `a[..]` 默认产生普通切片，[拥有者](../../test/rebuild/run/slice_plain_owner.jiang)默认保留哨兵。
+[显式截取](../../test/rebuild/run/slice_plain.jiang)可以按目标类型放弃末尾保证，直接赋值不能隐式放弃。
+0.6.1 对借用切片的后缀总是去除哨兵。重建版在没有普通视图要求时保留后缀的末尾保证。
 
 [模块常量作为长度](../../test/rebuild/run/direct_ir_layout_forward.jiang)时，语义转换按符号请求初值，
 用已检查的 IR 求值，确认结果是非负的 `Int` 后恢复原声明。布局和 Trait 实现表由语义阶段持有，
@@ -1737,6 +1740,9 @@ IR 框架提供会话内的方言登记与函数体构造。
   可取得从源操作到失败点的操作名序列。副作用操作可以保留为输入值的定义。
 
 ### 生命周期契约与借用范围
+
+[可选引用](../../test/rebuild/run/optional_reference_region.jiang)的标签不增加借用位置。
+`return` 约束地址，`return.v` 单独约束载荷的具名位置。重复指定同一路径仍会报错。
 
 [裸指针字段](../../test/lang/lifetime/check/raw_pointer_logical_storage.jiang)的空 `@life()` 表示只保存地址。
 非空绑定通过 `jiang.ownership.storage` 标记元素的逻辑存储，按元素展开借用位置。
