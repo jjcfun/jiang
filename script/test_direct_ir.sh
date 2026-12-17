@@ -276,6 +276,10 @@ grep -q 'jiang.syntax.defer() {' "$work/defer.syntax"
 grep -q 'jiang.syntax.intrinsic(.*#jiang.syntax.mut_ptr' "$work/drop.syntax"
 grep -q 'jiang.syntax.function() #jiang.syntax.deinit' "$work/drop.syntax"
 
+# 布局依赖触发两次重试，已经发布的回调不能重复生成。
+"$JIANGC" --dump-core -o "$work/retry.core" test/rebuild/run/direct_ir_nested_retry.jiang
+test "$(grep -c 'core.func.func().*<lambda[.]' "$work/retry.core")" -eq 1
+
 # 匿名函数必须从语法区域下降为独立函数，和普通函数共用取址操作。
 for stage in syntax sema core llvm; do
     "$JIANGC" "--dump-$stage" -o "$work/lambda.$stage" test/rebuild/run/named_callback_lambda.jiang
