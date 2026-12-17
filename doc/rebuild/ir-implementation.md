@@ -1193,6 +1193,10 @@ done
   继续读取上一轮的局部借用。
 - [契约解析](../../src/compiler/rebuild/lifetimes.jiang)在声明上查找[元组位置名](../../test/rebuild/run/product_named.jiang)，
   输出按公开位置绑定的来源。定长数组对外使用元素的生命周期形状，函数体内为各个下标分别跟踪写入。
+  泛型数组的下标操作保留源码中的字面量位置。变量下标即使被常量传播也按动态访问处理。
+  当未定长度使写入可能保留旧借用，且该借用可能逃逸时，沿调用边取得具体长度并复核。
+  [单元素数组](../../test/rebuild/run/direct_ir_array_update_forward.jiang)上的合法写入会覆盖唯一元素，
+  [双元素数组](../../test/rebuild/fail/direct_ir_array_update_forward.jiang)仍需考虑旧借用。没有可用的具体长度时保留诊断。
   [多维下标](../../test/rebuild/run/product_grid.jiang)只合并动态维度对应的候选来源。
 - [结构体借用契约](../../src/compiler/dialect/jiang/ownership/regions.jiang)将公开 region 解析为借用字段间的关系。
   直接调用根据签名逐位置传播来源，记录的打包、投影和整值移动沿用同一组字段编号。

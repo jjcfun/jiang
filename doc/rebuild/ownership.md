@@ -396,6 +396,9 @@
 定长数组在签名中沿用元素的公开位置。只依据签名检查调用方时，任一下标的借用都可能成为返回来源。
 例如返回 `input[0]` 的函数若只声明了整个数组的来源，调用方也必须保证第二项仍然有效。
 这项保守规则可能拒绝需要按下标表达返回来源的程序。
+返回数组时，[每个结果下标](../../test/rebuild/fail/direct_ir_array_return_fixed.jiang)都继承声明的元素来源。
+当字面量已确定泛型数组长度时，定义检查会逐项跟踪[分支合流](../../test/rebuild/fail/direct_ir_array_return_branch.jiang)
+后的来源，按元素内的借用位置核对契约。
 
 函数体内按各维下标分别编号。例如 `grid[i][1]` 只需要合并每行的第二列。
 [写入版本](../../src/compiler/dialect/jiang/ownership/liveness.jiang)只有在目标唯一时才截断旧来源。

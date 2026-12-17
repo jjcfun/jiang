@@ -272,7 +272,9 @@ public Int width(ir.Context& ctx, ir.Type t, Bool include_parameters = true) {
 public struct DeferredWrites: Movable {
     list.ArrayList<ir.Type> types! = list.ArrayList<ir.Type>();
 
-    public Bool empty(self) { return self.types.empty(); }
+    public Issue? pending! = null;
+
+    public Bool empty(self) { return self.types.empty() && self.pending == null; }
 
     public Void collect(Self&! self, ir.Context& ctx, ir.Body& body, Ops ops) {
         for Int i in 1..body.operation_count() {
@@ -287,6 +289,10 @@ public struct DeferredWrites: Movable {
     }
 
     public Bool required(self, ir.Context&! ctx, sema.Instance binding) {
+        if self.pending is .some(issue) && issue.extent is .some(t) {
+            _ array = binding.result_type(ctx, t);
+            return array_shape(ctx, array) != null;
+        }
         for t in self.types.slice() {
             _ actual = binding.result_type(ctx, t);
             if (width(ctx, actual, false) > 0) { return true; }
@@ -398,7 +404,10 @@ ir.Type leaf_type(ir.Context& ctx, ir.Type t, Int leaf, Bool access) {
     if array_shape(ctx, t) is .some(element, _) {
         return leaf_type(ctx, element, leaf % width(ctx, element), access);
     }
-    if sema.DependentArray.decode(ctx, t) is .some(a) { return leaf_type(ctx, a.element, leaf, access); }
+    if sema.DependentArray.decode(ctx, t) is .some(a) {
+        _ stride = width(ctx, a.element);
+        return if stride > 0 { leaf_type(ctx, a.element, leaf % stride, access) } else { t };
+    }
     guard arity(ctx, t) is .some(count) else { return t; }
     Int start! = 0;
     for Int i in 0..count {
@@ -535,6 +544,7 @@ public enum Problem {
 public struct Issue: Copyable {
     public ir.Location location;
     public Problem problem;
+    public ir.Type? extent = null;
 
     @life()
     public UInt8[]& code(self, Bool explicit_lifetime) {
@@ -944,7 +954,7 @@ struct Graph: Movable {
                 continue;
             }
             guard self.layout(ctx, t) is .some(length, stride) else { break; }
-            if self.template && body.attrs(op).length == 1 && place.index_offset(ctx, body.attrs(op)[0]) is .some(i)
+            if body.attrs(op).length == 1 && place.index_offset(ctx, body.attrs(op)[0]) is .some(i)
                 && i < length {
                 start += i * stride;
                 continue;
@@ -1091,7 +1101,8 @@ struct Graph: Movable {
         _ arg = body.input(op, i);
         _ t = body.type_of(arg);
         _ store = name == ops.slots.local || name == ops.slots.parameter || name == ops.effects.store && i == 1;
-        _ count = if store { self.lengths.slots(ctx, t) } else { width(ctx, t) };
+        _ returning = name == ops.ret;
+        _ count = if store || returning { self.lengths.slots(ctx, t) } else { width(ctx, t) };
         if (count == 0) {
             if (store) {
                 _ slot = if name == ops.effects.store { body.input(op, 0) } else { body.result(op) };
@@ -1106,10 +1117,15 @@ struct Graph: Movable {
             || ops.projects_slice(name) || name == ops.transfer)
             && writable(ctx, t) == true && self.resolve_storage(ctx, body, ops, arg, 0);
         _ used = if address { 1 } else { count };
+        _ stride = if returning && self.template && pending_array(ctx, t) { width(ctx, t) } else { 0 };
         for Int j in 0..used {
             _ part = Part(value = arg, leaf = j);
             if (!liveness.contains(self.views.slice(), part)) { self.views.add(part); }
-            if (name == ops.ret) { self.returns.add(ReturnSource(op = op, source = part, output = j)); }
+            // 模板内按实际下标检查所有元素，公开契约只含一组元素位置。
+            if (returning) {
+                _ output = if stride > 0 { j % stride } else { j };
+                self.returns.add(ReturnSource(op = op, source = part, output = output));
+            }
         }
         if (name == ops.ret || name == ops.pointer_equal || name == ops.pointer_index) { return null; }
         // 抽象位置尚不代表实际借用。普通裸指针写入的元素必须在绑定后证明不含借用。
@@ -1439,8 +1455,24 @@ struct Graph: Movable {
         self.returns.add(ReturnSource(op = load.reader, source = source, output = load.leaf, target = target));
     }
 
+    /// 只有逃逸路径经过未定长数组的弱写入时，才可能由绑定后的唯一目标截断旧来源。
+    ir.Type? unresolved_write(self, ir.Context& ctx, ir.Body& body, Ops ops, Part[]& path) {
+        if (!self.template) { return null; }
+        for load in self.loads.slice() {
+            guard place.element_type(ctx, ops.places, body.type_of(load.slot.value)) is .some(t)
+                && pending_array(ctx, t) && self.lengths.get(t) == null
+                && ctx.signature(body.name(load.reader)).outputs == 1
+                && liveness.contains(path, Part(value = body.result(load.reader), leaf = load.leaf)) else { continue; }
+            for write in self.saved.slice() {
+                if (!write.definite && write.slot == load.slot) { return t; }
+            }
+        }
+        return null;
+    }
+
     Issue? check_scopes(
-        self, ir.Body& body, Scope[]& scopes, Int?[]& owners, list.ArrayList<Part>&! path, Positions& positions
+        self, ir.Context& ctx, ir.Body& body, Ops ops, Scope[]& scopes, Int?[]& owners,
+        list.ArrayList<Part>&! path, Positions& positions
     ) {
         if (scopes.length == 0) { return null; }
         for view in self.views.slice() {
@@ -1449,7 +1481,8 @@ struct Graph: Movable {
                 guard owners[part.value.index] is .some(i) else { continue; }
                 _ scope = scopes[i]$.ref();
                 if scope.escaped(body, view.value, positions) is .some(op) {
-                    return Issue(location = body.location(op), problem = .escape);
+                    _ extent = self.unresolved_write(ctx, body, ops, path.slice());
+                    return Issue(location = body.location(op), problem = .escape, extent = extent);
                 }
             }
         }
@@ -2225,7 +2258,9 @@ public Issue? check(
     }
     if (pending != null) { return pending; }
     if graph.constraints(ctx, body, ops, contracts, scopes, owners.slice()) is .some(issue) { return issue; }
-    if graph.check_scopes(body, scopes, owners.slice(), path$.mut_ref(), positions) is .some(issue) { return issue; }
+    if graph.check_scopes(ctx, body, ops, scopes, owners.slice(), path$.mut_ref(), positions) is .some(issue) {
+        return issue;
+    }
     // 共享引用可以观察一般赋值，但原地重建期间旧对象已析构，不能再通过实参访问。
     for site in replacements {
         graph.sources.trace(Part(value = site.target), path$.mut_ref());
