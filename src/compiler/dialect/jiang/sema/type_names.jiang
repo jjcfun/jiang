@@ -20,6 +20,8 @@ import std;
 alias symbols = import "./symbols.jiang";
 alias list = import "../../../support/list.jiang";
 alias shapes = import "./shapes.jiang";
+alias enums = import "./enums.jiang";
+alias declarations = import "./declarations.jiang";
 alias records = import "./records.jiang";
 alias members = import "./members.jiang";
 alias small = import "../../../support/small_vector.jiang";
@@ -89,10 +91,28 @@ Bool occurs(ir.Context& ctx, ir.Type t, ir.Type parameter) {
     return false;
 }
 
+/// 有效的类型实参必须能从名义布局中恢复，防止不同实例在替换后合并。
+@life()
+Issue? nominal_parameters(
+    ir.Context&! ctx, ir.Attribute decl, ir.Type[]& fields, ir.Location loc, small.SmallVector<ir.Type>&! args
+) {
+    _ n = ctx.arguments(decl).length;
+    for Int i in 1..n {
+        guard ctx.arguments(decl)[i] is .symbol_ref(param) else { continue; }
+        _ t = parametric.type_parameter(ctx, param);
+        Bool used! = false;
+        for field in fields { if (occurs(ctx, field, t)) { used = true; break; } }
+        if (!used) { return Issue(location = loc, code = "unused_nominal_type_parameter"); }
+        args.add(t);
+    }
+    return null;
+}
+
 /// 每个名字保存指向声明的索引。多条导入路径共享同一条类型查询及其绑定结果。
 enum Definition: Copyable {
     synonym(ir.Attribute path, Bool expression, ir.Operation query),
     record(ir.Symbol symbol),
+    enumeration(ir.Symbol symbol),
     marker(ir.Symbol symbol),
 }
 
@@ -120,6 +140,7 @@ enum Step: Copyable {
     view(Bool writable, source.Dimension? sentinel, ir.Location site),
     reference(Bool writable, ir.Location site),
     layout(ir.Symbol symbol, Int count),
+    sum(ir.Symbol symbol, Int count),
     publish(ir.Operation query),
 }
 
@@ -129,6 +150,8 @@ public struct Names: Movable {
     public providers.Table implementations! = providers.Table();
     public shapes.Table lifetimes! = shapes.Table();
     public records.Table nominals! = records.Table();
+    public enums.Table enumerations! = enums.Table();
+    declarations.Worklist tasks! = declarations.Worklist();
     Int traversal! = 0;
     list.ArrayList<Entry> entries! = list.ArrayList<Entry>();
     list.ArrayList<map.WyHashMap<Int, Binding>> scopes! = list.ArrayList<map.WyHashMap<Int, Binding>>();
@@ -167,6 +190,7 @@ public struct Names: Movable {
     public ir.Parameter published(self, ir.Context& ctx, members.Resolution& graph, Int index) {
         switch self.entries.get(index).definition {
             .record(symbol) => { return .symbol_ref(symbol); },
+            .enumeration(symbol) => { return .symbol_ref(symbol); },
             .marker(symbol) => { return .symbol_ref(symbol); },
             .synonym(_, _, op) => { return ctx.arguments(graph.graph.attrs(op)[1])[0]; },
         }
@@ -186,6 +210,12 @@ public struct Names: Movable {
     public Int add_trait(Self&! self, ir.Symbol symbol) {
         _ index = self.entries.len();
         self.entries.add(Entry(definition = .marker(symbol)));
+        return index;
+    }
+
+    public Int add_enum(Self&! self, ir.Symbol symbol) {
+        _ index = self.entries.len();
+        self.entries.add(Entry(definition = .enumeration(symbol)));
         return index;
     }
 
@@ -340,6 +370,21 @@ public struct Names: Movable {
                 }
                 continue;
             }
+            if step is .sum(symbol, count) {
+                enums.State&! state = self.enumerations.get_mut(symbol.index)$.some();
+                _ start = values.len() - count - 1;
+                _ args! = small.SmallVector<ir.Type>();
+                if state.definition.generic is .some(decl) {
+                    if nominal_parameters(ctx, decl, values.slice()[start + 1..], state.definition.location,
+                        args$.mut_ref()) is .some(issue) { throw issue; }
+                }
+                _ t = try state.resolve(ctx, self.lifetimes$.mut_ref(), symbol, values.get(start),
+                    values.slice()[start + 1..], args.slice()) catch issue { throw issue; };
+                self.tasks.finish(ctx, resolution.graph$.mut_ref(), resolution.tasks, state.query$.some(), t);
+                values.truncate(start);
+                values.add(t);
+                continue;
+            }
             if step is .layout(symbol, count) {
                 _ start = values.len() - count;
                 _ fields = values.slice()[start..values.len()];
@@ -347,18 +392,8 @@ public struct Names: Movable {
                 ir.Type t;
                 if def.generic is .some(decl) {
                     _ args! = small.SmallVector<ir.Type>();
-                    _ n = ctx.arguments(decl).length;
-                    for Int i in 1..n {
-                        if ctx.arguments(decl)[i] is .symbol_ref(param) {
-                            _ t = parametric.type_parameter(ctx, param);
-                            Bool used! = false;
-                            for field in fields { if (occurs(ctx, field, t)) { used = true; break; } }
-                            if (!used) {
-                                throw Issue(location = def.location, code = "unused_nominal_type_parameter");
-                            }
-                            args.add(t);
-                        }
-                    }
+                    if nominal_parameters(ctx, decl, fields, def.location, args$.mut_ref())
+                        is .some(issue) { throw issue; }
                     t = aggregate.record(ctx, symbol, fields, parameters = args.slice());
                 } else { t = aggregate.record(ctx, symbol, fields); }
                 if self.lifetimes.record(ctx, t, def.record, fields, def.traits) is .some(code) {
@@ -387,6 +422,19 @@ public struct Names: Movable {
                     _ args! = small.SmallVector<ir.Parameter>();
                     for Int i in 0..items.count { args.add(.type_ref(values.get(start + i + 1))); }
                     _ t = patterns.nominal(ctx, symbol, args.slice());
+                    values.truncate(start);
+                    values.add(t);
+                    continue;
+                }
+                if aggregate.tag_of(ctx, pattern) is .some(tag) {
+                    guard self.enumerations.get(tag.symbol.index) is .some(state)
+                        && state.definition.generic is .some(decl) && state.query is .some(op)
+                        && ctx.arguments(resolution.graph.attrs(op)[1])[0] == ir.Parameter.type_ref(pattern)
+                        && generics.Instance.bind(ctx, decl, values.slice()[start + 1..]) is .some(binding) else {
+                        throw Issue(location = site, code = "generic_arg_arity_mismatch");
+                    }
+                    _ t = try self.instantiate(ctx, modules.owner_at(site), pattern, binding, site)
+                        catch issue { throw issue; };
                     values.truncate(start);
                     values.add(t);
                     continue;
@@ -547,6 +595,44 @@ public struct Names: Movable {
                 ir.Parameter[1] args = [.symbol_ref(symbol)];
                 _ d = ctx.dialect(0, "jiang.sema");
                 values.add(ctx.intern_type(d, "trait", args[..]));
+                continue;
+            }
+            if entry.definition is .enumeration(symbol) {
+                if (trait_only) { throw Issue(location = at, code = "expected_trait_bound"); }
+                enums.State&! state = self.enumerations.get_mut(symbol.index)$.some();
+                _ def = state.definition;
+                if (mode == .concrete && def.generic != null) {
+                    throw Issue(location = at, code = "generic_arg_arity_mismatch");
+                }
+                if state.query is .some(op) && resolution.graph.name(op) == resolution.tasks.declared
+                    && ctx.arguments(resolution.graph.attrs(op)[1])[0] is .type_ref(t) {
+                    values.add(t);
+                    continue;
+                }
+                if (entry.visit == self.traversal) { throw Issue(location = at, code = "recursive_value_type"); }
+                self.entries.mut_ref_at(binding.index).visit = self.traversal;
+                if (state.query == null) {
+                    state.query = self.tasks.request(ctx, resolution.graph$.mut_ref(), resolution.block,
+                        resolution.tasks, .enum_layout(symbol.index, symbol), def.location);
+                }
+                _ pos = pending.len();
+                pending.add(.sum(symbol, 0));
+                Int count! = 0;
+                Int i! = def.decl.count(ctx);
+                while i > 0 {
+                    i -= 1;
+                    _ item = def.decl.member(ctx, i)$.some();
+                    guard item.payload is .some(payload) && payload.base is .tuple(fields) else { continue; }
+                    count += fields.count;
+                    Int j! = fields.count;
+                    while j > 0 {
+                        j -= 1;
+                        pending.add(.expression(fields.child(ctx, j)$.some(), def.location, symbol));
+                    }
+                }
+                pending.set(pos, .sum(symbol, count));
+                if def.decl.storage is .some(storage) { pending.add(.expression(storage, def.location, null)); }
+                else { values.add(arith.integer(ctx, ctx.dialect_of(self.word), 32, true)); }
                 continue;
             }
             if entry.definition is .record(symbol) {

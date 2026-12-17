@@ -361,13 +361,26 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 0.6.1 允许在[借用仍活跃时清空负载](../../test/rebuild/fail/direct_ir_optional_conflict.jiang)。
 新入口报告 `mutable_borrow_conflict`，因为清空后该候选已经失效。另有两处整数定型差异，
 `UInt8?` 的缺省表达式和左侧字面量比较采用 `UInt8`。分支外使用绑定统一报告 `unknown_name`。
-可选链和名义枚举仍待接入。
+可选链仍待接入。
+
+[名义枚举](../../src/compiler/dialect/jiang/sema/enums.jiang)沿类型依赖发起 `enum_layout` 请求。
+无载荷时使用 `core.aggregate.tag`，有载荷时使用 `core.aggregate.sum`。每个候选对应一条记录。
+构造和匹配共享成员表，按声明顺序定位载荷，按底层整数值比较判别值。默认存储为 `Int32`，
+显式整数标签保留符号和位宽。编译期表达式、枚举内方法、显式区域和析构仍待接入。
+[泛型枚举](../../test/rebuild/run/direct_ir_enum_generic.jiang)在标签上保留与结构体相同的实例键，
+重复使用同一形参的载荷共享公开生命周期位置。实例化和跨包调用均沿用泛型函数的处理流程。
+整数枚举默认可复制，带载荷的枚举需声明 `Copyable`，不可复制的载荷须用借用模式访问。
+
+0.6.1 接受[缺少其他整数的分支](../../test/rebuild/fail/direct_ir_enum_partial.jiang)和
+[借用仍活跃时更换候选](../../test/rebuild/fail/direct_ir_enum_conflict.jiang)，新入口分别报告
+`non_exhaustive_enum_switch` 和 `mutable_borrow_conflict`。新入口接受全宽无符号标签、
+按期望类型绑定泛型枚举成员、显式类型实参和无载荷成员取值。不同枚举比较沿用 `binary_type_mismatch`。
 
 [模式匹配](../../src/compiler/dialect/jiang/sema/cases.jiang)由 `is` 和 `switch` 共享，
-支持布尔值、整数、元组和嵌套可选值。判别位匹配后再投影，子模式失败时尝试下一个模式。
+支持布尔值、整数、元组、名义枚举和嵌套可选值。判别位匹配后再投影，子模式失败时尝试下一个模式。
 同一分支的替代模式分别校验绑定，在各自的成功路径建立借用，再按名称将值传给公共分支的块参数。
 `else` 总在显式模式之后执行，提前退出不参与结果合流。标量匹配未命中且没有默认分支时触发陷阱。
-[可选值穷尽检查](../../src/compiler/dialect/jiang/sema/coverage.jiang)保留同一行内各字段的组合约束。
+[可选值和枚举穷尽检查](../../src/compiler/dialect/jiang/sema/coverage.jiang)保留同一行内各字段的组合约束。
 `.some(1)` 与 `.some(2)` 可以共存，二者和 `.none` 仍未覆盖其他整数。
 与 0.6.1 对照，新入口拒绝两处未穷尽匹配和一处通过替代绑定借用后清空原值的程序，
 并接受模式里的负整数字面量。

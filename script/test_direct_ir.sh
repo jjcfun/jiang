@@ -192,6 +192,13 @@ cases="$cases|function/fail/empty_array_nested_overload_ambiguous"
 cases="$cases|lifetime/fail/(borrowed_slice_after_owner_scope|local_slice_escape|local_slice_from_local_array_escape)"
 cases="$cases|literal/run/(string_line_continuation|string_literal_escape_values)"
 cases="$cases|entry/(check|fail|run)/[^/]+"
+cases="$cases|control_flow/check/payload_enum_exhaustive_switch|control_flow/fail/payload_enum_non_exhaustive_switch"
+cases="$cases|control_flow/fail/switch_alternative_(borrow|missing|modes|names|types)"
+cases="$cases|nominal/check/(enum_variants|enum_variant_constructor|payload_enum_discriminants)"
+cases="$cases|nominal/fail/(payload_)?enum_duplicate_discriminant|nominal/fail/recursive_(enum_payload|payload_enum)"
+cases="$cases|nominal/fail/payload_enum_(constructor_type_mismatch|pattern_type_mismatch|underlying_type)"
+cases="$cases|nominal/run/payload_enum_discriminant_conversion|function/run/large_enum_(array_copy|by_value)"
+cases="$cases|ownership/check/(enum_default_copyable|payload_enum_borrow_pattern)|package/check/payload_enum_lib/lib"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 # 入口按模块角色引用确切声明。普通 main 和其他角色没有运行期可达边时不应发射。
@@ -566,6 +573,21 @@ grep -Fq 'phi i64 ' "$work/join.ll"
 test "$(grep -Fc 'alloca { i64 }' "$work/join-pin.ll")" -eq 1
 test "$(grep -c 'call void .*[(]ptr ' "$work/join-pin.ll")" -eq 2
 if grep -Fq 'store { i64 }' "$work/join-pin.ll"; then exit 1; fi
+enumeration=test/rebuild/run/direct_ir_enum_generic.jiang
+"$JIANGC" --dump-syntax -o "$work/enum.syntax" "$enumeration"
+grep -Fq 'jiang.syntax.enum(' "$work/enum.syntax"
+grep -Fq 'jiang.syntax.variant(' "$work/enum.syntax"
+"$JIANGC" --dump-resolution -o "$work/enum.resolution" "$enumeration"
+test "$(grep -c 'jiang.sema.enum_layout<' "$work/enum.resolution")" = 1
+grep -Fq 'core.aggregate.tag<#core.aggregate.applied<' "$work/enum.resolution"
+"$JIANGC" --dump-core -o "$work/enum.core" "$enumeration"
+grep -Fq 'core.aggregate.inject(' "$work/enum.core"
+grep -Fq 'core.mem.load_tag(' "$work/enum.core"
+grep -Fq 'core.mem.payload_address(' "$work/enum.core"
+"$JIANGC" --emit-llvm -o "$work/enum.ll" "$enumeration"
+if grep -Fq 'core.generic' "$work/enum.ll"; then exit 1; fi
+test "$(grep -Ec '^define internal i[0-9]+ .*\(\{ i32,' "$work/enum.ll")" = 2
+
 selection=test/rebuild/run/direct_ir_match_switch.jiang
 "$JIANGC" --dump-syntax -o "$work/selection.syntax" "$selection"
 grep -Fq 'jiang.syntax.switch(' "$work/selection.syntax"
