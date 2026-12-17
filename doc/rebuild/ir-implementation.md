@@ -1432,6 +1432,9 @@ done
   `$.as(T)` 和调用 `unsafe` 函数需要不安全上下文。取址要求已初始化，`$.mut_ptr()` 还要求可写。
   `$.get()` 和 `$.set(value)` 分别生成 `core.mem.read` 和 `core.mem.write`，写入要求可写视图。
   `core.mem.pointer` 取得位置的地址，`core.mem.view` 改变视图，发射到 LLVM 时两者复用原地址。
+  裸指针自身不占用所指元素的借用槽。字段指向可能含借用的类型时必须声明存储策略。
+  普通裸指针读写和分配在定义处拒绝[已知含借用的元素](../../test/rebuild/fail/specialization_raw_record_known.jiang)。
+  仅由形参决定的借用随调用关系检查，检查过程保留原操作的位置。
   [泛型复合值取址](../../test/rebuild/run/specialization_raw_address.jiang)按操作复核存储类型。数组取址保留投影前的[数组约束](../../test/rebuild/fail/specialization_raw_array_borrow.jiang)。
   元素类型绑定后，整数组取址与[缓冲区分配](../../test/rebuild/fail/specialization_raw_buffer_borrow.jiang)直接在模板操作处报告借用冲突，保留定义中的检查顺序。
   [显式取首元素地址](../../test/rebuild/run/specialization_raw_first.jiang)只检查该位置，[按值读取](../../test/rebuild/fail/specialization_raw_first_read.jiang)还需验证复制能力和借用来源。

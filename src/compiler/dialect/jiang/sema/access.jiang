@@ -23,7 +23,7 @@ alias Issue = signatures.Issue;
 
 public enum Access { value, project_value, assign, shared, exclusive, project_write, project_read }
 
-enum UseKind { read, consume, argument }
+enum UseKind { read, consume, argument, move, pointer }
 enum Storage { required, array_only }
 
 /// 位置需求只沿投影的基值传播。名字集合只决定是否预留存储，身份、遮蔽和权限仍按实际绑定检查。
@@ -45,8 +45,11 @@ public struct Uses: Movable {
         return self.modes.get(value.index) == .exclusive;
     }
 
+    public Bool moved(self, ir.Value value) { return self.kinds.get(value.index) == .move; }
+
     /// 只有最终取值的纯投影链能读取哨兵。方法接收者、切片和借用仍要求普通元素。
     indexing.IndexUse index_use(self, source.FunctionOps syntax, ir.Body& input, ir.Value result) {
+        if (self.kinds.get(result.index) == .pointer) { return .pointer; }
         ir.Value value! = result;
         while self.modes.get(value.index) == .project_value {
             guard input.first_use(value) is .some(edge) && input.use_at(edge).next == null else { return .element; }
@@ -129,12 +132,19 @@ public struct Uses: Movable {
             if (prototype == syntax.intrinsic) {
                 _ label = ctx.attribute_name(input.attrs(op)[0]);
                 if (string.equal(label, "move") || string.equal(label, "drop") || string.equal(label, "forget")) {
-                    self.kinds.set(input.input(op, 0).index, .consume);
+                    _ arg = input.input(op, 0);
+                    UseKind usage = if string.equal(label, "move") { .move } else { .consume };
+                    self.kinds.set(arg.index, usage);
+                    if usage == .move && input.definition(arg) is .result(def, _)
+                        && input.name(def) == syntax.reference {
+                        self.addressed.set(input.attrs(def)[0].index, .required);
+                    }
                     continue;
                 }
                 if (string.equal(label, "ptr")) { mode = .shared; }
                 else if (string.equal(label, "mut_ptr")) { mode = .exclusive; }
                 else { continue; }
+                self.kinds.set(input.input(op, 0).index, .pointer);
             } else if (name == syntax.assign) { mode = .assign; }
             else if (name == syntax.borrow) { mode = .shared; }
             else if (name == syntax.borrow_mut || exclusive) { mode = .exclusive; }
@@ -155,6 +165,7 @@ public struct Uses: Movable {
                     break;
                 }
                 if (kind != syntax.member && kind != syntax.subscript) {
+                    if (prototype == syntax.intrinsic) { break; }
                     if (name == syntax.borrow || name == syntax.borrow_mut) {
                         return Issue(location = input.location(op), code = "borrow_requires_place");
                     }
@@ -175,9 +186,8 @@ public struct Ops: Copyable {
     public ir.Type word;
     public arrays.Ops arrays;
     public mem.HeapOps heap;
-    public ir.OperationName pointer;
-    public ir.OperationName pointer_read;
-    public ir.OperationName pointer_write;
+    public mem.Ops memory;
+    public ir.Type unit;
     public place.LocalOps slots;
     public ir.OperationName boolean;
     public ir.OperationName copy_op;
@@ -250,6 +260,32 @@ public struct Ops: Copyable {
         return out.result(op);
     }
 
+    /// 对序列取首地址不读取元素，也不要求逻辑长度非零。实际解引用再检查存储是否有效。
+    public ir.Value@Issue pointer(
+        self, ir.Context&! ctx, ir.Body&! out, ir.Block block, ir.Value value, Bool writable, ir.Location loc
+    ) {
+        _ t = self.element(ctx, out, value) ?? out.type_of(value);
+        ir.Value slot! = value;
+        ir.Type element! = t;
+        if mem.Slice.decode(ctx, t) is .some(view) {
+            if (writable && !view.writable) { throw Issue(location = loc, code = "immutable_borrow_source"); }
+            _ base = self.read(ctx, out, block, value, loc);
+            _ zero = self.arrays.number(ctx, out, block, 0, loc);
+            element = view.element;
+            slot = self.arrays.indexed_place(ctx, out, block, base, zero, element, self.arrays.views.index, loc);
+        } else {
+            if (self.element(ctx, out, value) == null) { throw Issue(location = loc, code = "borrow_requires_place"); }
+            if aggregate.ArrayType.decode(ctx, t) is .some(array) { element = array.element; }
+            else if params.DependentArray.decode(ctx, t) is .some(array) { element = array.element; }
+            if (element != t) {
+                _ zero = self.arrays.number(ctx, out, block, 0, loc);
+                slot = self.arrays.indexed_place(ctx, out, block, value, zero, element, self.arrays.index, loc);
+            }
+        }
+        _ ptr = mem.Pointer(element = element, writable = writable).type_of(ctx);
+        return self.unary(ctx, out, block, self.memory.pointer, slot, ptr, loc);
+    }
+
     public ir.Value pointee(
         self, ir.Context&! ctx, ir.Body&! out, ir.Block block, ir.Value owner, ir.Type element, ir.Location loc
     ) {
@@ -277,10 +313,17 @@ public struct Ops: Copyable {
         return variants.wrap(ctx, self.constructors, out, block, t, raw, value, loc);
     }
 
+    Bool readonly_pointer(ir.Context& ctx, ir.Type actual, ir.Type expected) {
+        guard mem.Pointer.decode(ctx, actual) is .some(a) && mem.Pointer.decode(ctx, expected) is .some(b)
+            else { return false; }
+        return a.writable && !b.writable && a.element == b.element && a.annotation == b.annotation;
+    }
+
     public Bool accepts(ir.Context&! ctx, ir.Type actual, ir.Type expected) {
         ir.Type target! = expected;
         while actual != target {
-            if (loan_types.reborrow_type(ctx, actual, false) == target) { return true; }
+            if (Self.readonly_pointer(ctx, actual, target)
+                || loan_types.reborrow_type(ctx, actual, false) == target) { return true; }
             guard params.optional_payload(ctx, target) is .some(inner) else { return false; }
             target = inner;
         }
@@ -292,6 +335,9 @@ public struct Ops: Copyable {
     ) {
         _ t = out.type_of(arg);
         if (expected == t) { return arg; }
+        if (Self.readonly_pointer(ctx, t, expected)) {
+            return self.unary(ctx, out, block, self.memory.view, arg, expected, loc);
+        }
         if params.optional_payload(ctx, expected) is .some(inner) {
             _ payload = self.adapt(ctx, out, block, arg, inner, loc);
             if (out.type_of(payload) != inner) { return arg; }
@@ -363,7 +409,7 @@ public struct Ops: Copyable {
 
     public ir.Value@Issue view(
         self, ir.Context&! ctx, ir.Body& input, ir.Operation op, ir.Body&! out, ir.Block&! path,
-        list.ArrayList<ir.Value?>& values, Bool writable
+        list.ArrayList<ir.Value?>& values, Bool writable, Bool permitted, ir.Type? hint
     ) {
         _ loc = input.location(op);
         _ kind = input.name(op);
@@ -373,12 +419,26 @@ public struct Ops: Copyable {
         _ value = values.get(base.index)$.some();
         _ t = self.element(ctx, out, value) ?? out.type_of(value);
         if aggregate.ArrayType.decode(ctx, t) is .some(array) {
-            _ target = mem.Slice(element = array.element, writable = writable).type_of(ctx);
+            ir.Parameter? sentinel! = null;
+            if hint is .some(expected) && mem.Slice.decode(ctx, expected) is .some(view)
+                && view.sentinel != null { sentinel = array.sentinel; }
+            _ target = mem.Slice(element = array.element, writable = writable, sentinel = sentinel).type_of(ctx);
             _ slot = self.arrays.storage(ctx, out, block, value, t, loc);
             result = self.unary(ctx, out, block, self.arrays.views.borrow, slot, target, loc);
         } else if mem.Slice.decode(ctx, t) is .some(view) {
             _ handle = self.read(ctx, out, block, value, loc);
             result = self.unary(ctx, out, block, self.arrays.views.reborrow, handle, t, loc);
+        } else if mem.Pointer.decode(ctx, t) is .some(ptr) {
+            if (kind == self.syntax.view || kind == self.syntax.suffix_view) {
+                throw Issue(location = loc, code = "open_slice_requires_slice_base");
+            }
+            if (!permitted) { throw Issue(location = loc, code = "unsafe_call_requires_unsafe_context"); }
+            if (ptr.element == self.unit) {
+                throw Issue(location = loc, code = "void_pointer_operation_not_supported");
+            }
+            if !ptr.writable && hint is .some(target) && mem.Slice.decode(ctx, target) is .some(view)
+                && view.writable { throw Issue(location = loc, code = "immutable_borrow_source"); }
+            result = self.read(ctx, out, block, value, loc);
         } else { throw Issue(location = loc, code = "not_indexable"); }
         if (kind != self.syntax.view) {
             ir.Value? first! = null;
@@ -387,7 +447,7 @@ public struct Ops: Copyable {
             if (kind != self.syntax.suffix_view) {
                 last = values.get(input.input(op, input.input_count(op) - 1).index);
             }
-            return self.arrays.range(ctx, out, path, result, first, last, loc);
+            return self.arrays.range(ctx, out, path, result, first, last, loc, self.memory.pointer_range);
         }
         return result;
     }
@@ -397,7 +457,8 @@ public struct Ops: Copyable {
         ir.Value root! = value;
         while body.definition(root) is .result(def, _) {
             _ kind = ctx.prototype(body.name(def));
-            if (kind == self.deref || kind == self.arrays.views.index || kind == self.heap.pointee) { return true; }
+            if (kind == self.deref || kind == self.arrays.views.index || kind == self.heap.pointee
+                || kind == self.memory.pointer_index) { return true; }
             if (kind != self.field && kind != self.arrays.index) { break; }
             root = body.input(def, 0);
         }
@@ -455,7 +516,7 @@ public struct Ops: Copyable {
 
     public ir.Value@Issue projection(
         self, ir.Context&! ctx, signatures.Requests& requests, ir.Body& input, ir.Operation op,
-        ir.Body&! out, ir.Block&! path, list.ArrayList<ir.Value?>& values, Uses& uses
+        ir.Body&! out, ir.Block&! path, list.ArrayList<ir.Value?>& values, Uses& uses, Bool permitted
     ) {
         _ loc = input.location(op);
         _ attrs = input.attrs(op);
@@ -503,13 +564,24 @@ public struct Ops: Copyable {
             return length;
         }
         if (kind == self.syntax.subscript && aggregate.tuple_size(ctx, t) == null) {
+            if mem.Pointer.decode(ctx, t) is .some(ptr) {
+                if (!permitted) { throw Issue(location = loc, code = "unsafe_call_requires_unsafe_context"); }
+                if (ptr.element == self.unit) {
+                    throw Issue(location = loc, code = "void_pointer_operation_not_supported");
+                }
+                if (writing && !ptr.writable) { throw Issue(location = loc, code = "immutable_assignment_target"); }
+                _ offset = values.get(input.input(op, 1).index)$.some();
+                if (out.type_of(offset) != self.word) { throw Issue(location = loc, code = "index_type_mismatch"); }
+                _ base = self.read(ctx, out, block, value, loc);
+                _ slot = self.arrays.indexed_place(ctx, out, block, base, offset, ptr.element,
+                    self.memory.pointer_index, loc);
+                return self.projected_value(ctx, requests, out, block, slot, mode, usage, loc);
+            }
             if mode == .exclusive && mem.Slice.decode(ctx, t) is .some(view) && !view.writable {
                 throw Issue(location = loc, code = "immutable_borrow_source");
             }
             // 即使元素可复制，显式移动也不能让动态缓冲区留下未初始化的空位。
-            if mem.Slice.decode(ctx, t) != null && input.first_use(input.result(op)) is .some(edge)
-                && ctx.prototype(input.name(input.use_at(edge).user)) == self.syntax.intrinsic
-                && string.equal(ctx.attribute_name(input.attrs(input.use_at(edge).user)[0]), "move") {
+            if (mem.Slice.decode(ctx, t) != null && usage == .move) {
                 throw Issue(location = loc, code = "projection_move_not_allowed");
             }
             _ source_index = input.input(op, 1);
