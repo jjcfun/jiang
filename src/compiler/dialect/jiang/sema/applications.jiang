@@ -118,6 +118,16 @@ struct Positions: Movable {
 public ir.Type? bound_type(
     ir.Context&! ctx, shapes.Table&! layouts, generics.Instance binding, ir.Type formal
 ) {
+    if loan_types.referent(ctx, formal) is .some(base) && parametric.parameter_symbol(ctx, base) != null {
+        _ target = binding.result_type(ctx, base);
+        if (loan_types.writable(ctx, target) != null) {
+            return loan_types.reborrow_type(ctx, target, loan_types.writable(ctx, formal) == true);
+        }
+        if params.unsized_view(ctx, target) is .some(view) && mem.Slice.decode(ctx, view) is .some(shape) {
+            return mem.Slice(element = shape.element, writable = loan_types.writable(ctx, formal) == true,
+                sentinel = shape.sentinel).type_of(ctx);
+        }
+    }
     _ actual = binding.result_type(ctx, formal);
     guard actual != formal && func.is_pointer(ctx, formal) && func.contract(ctx, formal) is .some(original)
         else { return actual; }
@@ -777,7 +787,8 @@ public struct Definitions: Movable {
 
     public Void add(
         Self&! self, ir.Context& ctx, ir.OperationName call, ir.Body body, list.ArrayList<place.Scope> scopes,
-        Bool nested, Bool constructor
+        Bool nested, Bool constructor, specialization.BorrowFact[]& facts, ir.OperationName borrow,
+        ir.OperationName deref
     ) {
         _ symbol = func.symbol(ctx, body.attrs(body.root())[0])$.some();
         if (nested) {
@@ -785,7 +796,8 @@ public struct Definitions: Movable {
             self.regions.get_or_insert(owner.index, list.ArrayList<Int>()).add(self.items.len());
             self.local_symbols.set(symbol.index, body.attrs(body.root())[0]);
         } else { self.indices.set(symbol.index, self.items.len()); }
-        _ definition = specialization.Definition(ctx, call, body, null, scopes, constructor);
+        _ definition! = specialization.Definition(ctx, call, body, null, scopes, constructor);
+        definition.collect_borrows(ctx, facts, borrow, deref);
         _ inputs! = LayoutInputs();
         inputs.collect(ctx, definition$.ref());
         // 局部哨兵和常量形参共用符号表示，只有局部求值区域需要等待实例的答复。
@@ -815,6 +827,57 @@ public struct Definitions: Movable {
         guard parametric.owner(ctx, app.declaration) is .some(owner)
             && self.indices.get(owner.index) is .some(found) else { return null; }
         return found$.get();
+    }
+
+    /// 调用点借用类型变化后，按原声明与具体操作数重推导。未参与输入的形参保留原绑定。
+    ir.Attribute? reinfer(
+        self, ir.Context&! ctx, Bindings&! bindings, ir.Attribute query, ir.OperationName name,
+        ir.Substitution&! mapping, parametric.Application outer
+    ) {
+        guard func.symbol(ctx, query) is .some(symbol) && ctx.symbol_definition(symbol) is .some(key)
+            && parametric.Application.decode(ctx, key) is .some(app) && self.index(ctx, app) is .some(index)
+            else { return self.nested(ctx, bindings, query, mapping, outer); }
+        _ body = self.get(index).body$.ref();
+        _ prototype = body.attrs(body.root())[0];
+        _ inference! = generics.Inference(ctx, app.declaration);
+        _ op = ctx.signature(name);
+        if (op.inputs != func.arity(ctx, prototype)) { return null; }
+        for Int i in 0..op.inputs {
+            _ pattern = func.component(ctx, prototype, i + 1)$.some();
+            _ actual = mapping.apply(ctx, ctx.input(op, i));
+            if loan_types.referent(ctx, pattern) is .some(base) && mem.Slice.decode(ctx, actual) is .some(view) {
+                if (loan_types.writable(ctx, pattern) == true && !view.writable) { return null; }
+                _ shared = mem.Slice(element = view.element, writable = false, sentinel = view.sentinel).type_of(ctx);
+                _ array = params.unsized_array(ctx, shared);
+                if (!providers.match_type(ctx, inference$.mut_ref(), base, array)) { return null; }
+                continue;
+            }
+            if (!providers.match_type(ctx, inference$.mut_ref(), pattern, actual, defer_contract = true)) {
+                return null;
+            }
+        }
+        _ bound = providers.substitute(ctx, app, mapping, outer);
+        for Int i in 0..bound.actuals(ctx).length {
+            _ formal = ctx.arguments(app.declaration)[i + 1];
+            if formal is .symbol_ref(param) {
+                _ t = parametric.type_parameter(ctx, param);
+                if (inference.captured(ctx, t) != null) { continue; }
+            }
+            if (!inference.capture(ctx, formal, bound.argument(ctx, i))) { return null; }
+        }
+        guard inference.bind(ctx) is .some(binding) else { return null; }
+        if (binding.application.arguments == bound.arguments) {
+            return self.nested(ctx, bindings, query, mapping, outer);
+        }
+        if (bound.evidence != null) { return null; }
+        for Int i in 0..binding.application.actuals(ctx).length {
+            guard ctx.arguments(app.declaration)[i + 1] is .symbol_ref(param)
+                && binding.application.argument(ctx, i) is .type_ref(t) else { continue; }
+            bindings.layouts.ensure(ctx, t);
+            _ required = constraints.Bounds.of_parameter(ctx, param);
+            if (!required.accepts(ctx, bindings.layouts.capabilities(ctx, t))) { return null; }
+        }
+        return signature(ctx, bindings.layouts, prototype, binding, bindings.providers);
     }
 
     ir.Attribute? nested(
@@ -1030,6 +1093,11 @@ public struct Definitions: Movable {
             if request is .address(query, pointer) {
                 guard self.nested(ctx, bindings, query, mapping, app) is .some(answer)
                     && func.matches_pointer(ctx, pointer, answer) && plan.resolve(query, answer) else { return false; }
+                continue;
+            }
+            if request is .reinfer(query, _, name) {
+                guard self.reinfer(ctx, bindings, query, name, mapping, app) is .some(answer)
+                    && plan.resolve(query, answer) else { return false; }
                 continue;
             }
             guard request is .call(query, loc, _)

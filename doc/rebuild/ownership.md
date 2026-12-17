@@ -53,7 +53,10 @@
 泛型替换产生的重复同类句柄可以合并，混合的 `^` 和 `&` 必须报错。
 独立入口在重载试配时检查已给定的实参。选定调用后，[显式实参](../../test/rebuild/fail/direct_ir_handle_forward.jiang)
 和[局部类型标注](../../test/rebuild/fail/direct_ir_handle_local_box.jiang)中的外层约束沿调用链传递，
-即使调用点不发射也会检查。推导调用重新选择目标仍未完整接入。
+即使调用点不发射也会检查。
+重借用改变实参类型时，推导调用按绑定后的输入重新推导，显式调用保留给定类型。
+两者可以[按任意顺序使用同一实参](../../test/rebuild/run/direct_ir_rebind_order.jiang)。
+若绑定后按值传递的句柄具有独占权限，须复核[跨层转发时仍然存活的借用](../../test/rebuild/fail/direct_ir_rebind_conflict.jiang)。
 例如 `T = Int&` 时，`T&` 可以归一化为 `Int&`，与 `x$.ref()` 的[重借用](../closure-design.md)结果一致。
 合并须保留已检查操作的结果类型。[泛型读取](../../test/rebuild/run/specialization_slot_read.jiang)中，
 `T& v = x$.ref()` 或 `_ v = x$.ref()` 后的 `v$.get()` 读出一个完整的 `T`。
