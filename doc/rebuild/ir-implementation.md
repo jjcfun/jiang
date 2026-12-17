@@ -38,6 +38,9 @@
 文件身份及对应的模块编号由输入层提供，不跨编译复用。
 `Parameter.symbol_ref` 保存会话内句柄。[符号路径](../../src/compiler/ir/symbols.jiang)则从最近的作用域逐段查找定义。
 
+[构建常量](../../src/compiler/rebuild/build_constants.jiang)在语法图中保留为 `jiang.syntax.builtin_constant`。
+输入层核对工具链的构建模块路径后，按宿主目标和本次 `--mode` 生成普通常量初值，交给统一的类型检查和求值流程。
+
 声明发现与签名请求分开。未使用的函数参与名称决议，无需为它生成已检查签名。
 `--dump-resolution` 在检查函数前从声明图重建符号绑定、函数头和[类型名称索引](../../src/compiler/dialect/jiang/sema/type_bindings.jiang)。
 `jiang.sema.type_binding` 记录所属模块、名字、可见性和可选的成员符号。记录、枚举和 Trait 引用各自的声明符号，

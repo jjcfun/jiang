@@ -458,7 +458,32 @@ cases+="|function/fail/lambda_fn_return_(optional|snapshot_capture|tuple)_escape
 cases+="|lifetime/check/callable_field_region_bindings|lifetime/fail/callable_field_[^/]*"
 cases+="|function/check/inline_attribute|function/fail/inline_attribute_(mode|trait_signature)"
 cases+="|type/fail/inline_attribute_struct|type/check/(sentinel_pointer_intrinsic_ops|type_pattern_extension_targets)"
+cases+="|comptime/check/(build_(target|mode)_public_const|comptime_target_select)|runtime/run/std_build_mode"
+cases+="|comptime/fail/(comptime_condition_not_bool|inactive_branch_syntax_error)"
+cases+="|constant/fail/extern_builtin_user_source"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
+
+# 同一份源码按本次构建模式求值，不能沿用种子编译器的构建模式。
+cat >"$work/mode.jiang" <<'END'
+import build;
+const Int choice = comptime { if (build.mode == .release) { 42 } else { 17 } };
+Int main() { choice }
+END
+for mode in debug release; do
+  "$JIANGC" --mode "$mode" -o "$work/$mode" "$work/mode.jiang"
+  code=0
+  "$work/$mode" || code=$?
+  if [ "$mode" = debug ]; then test "$code" = 17; else test "$code" = 42; fi
+done
+
+# 未请求的异步声明仍可参与索引。查询签名时不能将其当作同步函数。
+cat >"$work/selected.jiang" <<'END'
+async [current] Int pending() { 42 }
+Int ready() { 1 }
+END
+"$JIANGC" --check --function ready "$work/selected.jiang"
+if "$JIANGC" --check --function pending "$work/selected.jiang" 2>"$work/pending.log"; then exit 1; fi
+grep -q 'unsupported_async_function' "$work/pending.log"
 
 # 多个模块中的声明共享同一数据符号。宿主仍可更新只读外部变量。
 "$JIANGC" --dump-resolution -o "$work/data.ir" test/rebuild/run/foreign_global_paths.jiang
