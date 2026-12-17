@@ -19,9 +19,11 @@
 完整检查覆盖全部已加载文件的声明和函数体。
 
 [符号登记器](../../src/compiler/ir/schema.jiang)按父符号和名称查找会话身份。
-可选的 `symbol_key` 单独存储，与名称在同一张表的锁内发布，重复驻留时必须一致。
+源码符号只登记作用域与名称。只有 `derived_symbol` 可以携带 `symbol_key`，键和名称在同一把锁内发布。
 `core.generic.Application` 为实参和实现证据生成实例符号，反查时验证键的结构及其所属声明。
-Jiang 的形参约束和常量形参原名仍通过驻留键读取，后续需迁入声明 IR。
+`jiang.sema.parameter` 保存类型形参约束或常量形参原名，包含方法捕获和关联类型投影。
+[形参索引](../../src/compiler/dialect/jiang/sema/constraints.jiang)随绑定一起重建，供重载、Trait、布局和枚举判别值检查查询。
+[重建测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖同名类型与常量、无约束形参和显式负约束。
 [声明图](../../src/compiler/dialect/jiang/sema/symbols.jiang)用 `jiang.sema.symbol_binding` 记录所属模块、可见性、
 导入目标、转发来源、成员关系和下一个重载。导入传播直接改写绑定操作。
 [函数头](../../src/compiler/dialect/jiang/sema/headers.jiang)用 `jiang.sema.function_header` 保存绑定、Trait 归属、
