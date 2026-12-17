@@ -266,6 +266,16 @@ cases+="|function/fail/lambda_(arity|expected_type_required|rawfn_captures|rawfn
 cases+="|function/fail/lambda_capture_(initializer_removed|requires_name|type_removed)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
+# 域种类和关联项路径保留在语法层，尚未参与 Trait 求解。
+generic=test/lang/generic/check
+"$JIANGC" --dump-syntax -o "$work/domain.syntax" "$generic/associated_const_trait_binding.jiang"
+grep -q 'jiang.syntax.named.*jiang.syntax.kind.*jiang.syntax.member.*jiang.syntax.serial' "$work/domain.syntax"
+grep -q 'jiang.syntax.associated().*jiang.syntax.ExecutorType.*jiang.syntax.ConcurrentExecutor' "$work/domain.syntax"
+"$JIANGC" --dump-syntax -o "$work/assoc.syntax" "$generic/associated_type_where_projection.jiang"
+grep -q 'jiang.syntax.associated().*jiang.syntax.projection_equal.*jiang.syntax.Element' "$work/assoc.syntax"
+"$JIANGC" --dump-syntax -o "$work/path.syntax" "$generic/associated_type_qualified_impl.jiang"
+grep -q 'jiang.syntax.path<#jiang.syntax.Left, #jiang.syntax.Element>' "$work/path.syntax"
+
 # 单独验证所有权相关的语法保真度，语义检查与清理下降另行验证。
 "$JIANGC" --dump-syntax -o "$work/owner.syntax" test/lang/ownership/run/box_ref_borrows_pointee.jiang
 grep -q 'jiang.syntax.new(' "$work/owner.syntax"
