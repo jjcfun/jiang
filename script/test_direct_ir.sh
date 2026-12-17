@@ -85,9 +85,9 @@ cases+="|run/(optional_coalesce|payload_conditions|payload_order)"
 cases+="|run/specialization_extension_(deferred|effects|loans|mixed)"
 cases+="|fail/specialization_extension_default_(alias|unused)"
 cases+="|run/specialization_extension_(owner|shape_owner)"
-cases+="|run/heap_(array|backedge|branch|observe|siblings|value|write)"
+cases+="|run/heap_(access|array|backedge|branch|observe|siblings|temporary|value|write)"
 cases+="|fail/heap_(backedge|field_rhs|readonly|ref_escape|ref_move|ref_replace|ref_scope)"
-cases+="|fail/heap_(replace_call|set_rhs|wrong_return)"
+cases+="|fail/heap_(after_free|double_free|field|ref_free|replace_call|replace_parent|set_rhs|wrong_return)"
 cases="$cases|run/static_ref_(constructor|field_return|late|payload|slice)"
 cases="$cases|run/generic_domain_(compare|extension|forward|order|overload|owner|record|require|require_reverse)"
 cases="$cases|run/generic_domain_(layout|require_array|sentinel|shadow|shape)"
@@ -430,6 +430,13 @@ grep -F 'core.mem.address_of' "$work/globals.core" >/dev/null
 test "$(grep -c 'core.mem.heap_free(' "$work/box.core")" -eq 3
 "$JIANGC" --dump-core -o "$work/loop.core" test/rebuild/run/direct_ir_box_loop.jiang
 test "$(grep -c 'core.mem.heap_free(' "$work/loop.core")" -eq 5
+# 调用结果按值转交后由接收方清理。丢弃、自动读取及显式读取各自只清理一次。
+"$JIANGC" --dump-core -o "$work/temporary.core" test/rebuild/run/direct_ir_box_temporary.jiang
+test "$(grep -c 'core.mem.heap_free(' "$work/temporary.core")" -eq 5
+# 重复读同一个字段不产生额外释放，未访问的兄弟字段仍需清理。
+"$JIANGC" --dump-core -o "$work/fields.core" test/rebuild/run/direct_ir_box_fields.jiang
+test "$(grep -c 'core.mem.heap_free(' "$work/fields.core")" -eq 2
+if grep -F 'core.mem.take(' "$work/fields.core" >/dev/null; then exit 1; fi
 # 只检查调用者也要加载实际省略的默认表达式，包含具体扩展新增的形参。
 for test in direct_ir_default_projection direct_ir_default_added specialization_extension_default_alias; do
   if "$JIANGC" --function main --check "test/rebuild/fail/$test.jiang" >"$work/default.err" 2>&1; then exit 1; fi

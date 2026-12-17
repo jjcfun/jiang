@@ -29,7 +29,22 @@
 仅对[合流后可能已移出](../../test/rebuild/run/direct_ir_box_branch.jiang)的路径使用存活标志。
 [循环跳转](../../test/rebuild/run/direct_ir_box_loop.jiang)逐轮结束内层绑定，
 [泛型转交](../../test/rebuild/run/direct_ir_box_forward.jiang)由接收方负责释放。
-编译期和运行期使用相同的清理操作。目前覆盖直接拥有者，聚合字段、临时对象与自定义析构仍待补齐。
+编译期和运行期使用相同的清理操作。
+
+[记录和元组的拥有字段](../../test/rebuild/run/direct_ir_box_fields.jiang)沿用模板的投影路径，
+重复读取同一字段只借用它的位置。清理按叶子字段跟踪父值和局部投影的移动及覆盖。
+[分支移出](../../test/rebuild/run/direct_ir_box_field_move.jiang)只改变对应字段的存活状态。
+[堆上记录](../../test/rebuild/run/direct_ir_box_nested.jiang)禁止独立移出子字段，释放父分配前逐层清理子对象。
+数组、可选载荷和自定义析构的清理仍待补齐。
+
+[临时拥有者](../../test/rebuild/run/direct_ir_box_temporary.jiang)与具名绑定遵循同一套目标类型规则。
+调用结果被丢弃或已复制出标量时立即结束临时存储，按值传参时由接收方接管。
+[字段、方法和下标投影](../../test/rebuild/run/heap_temporary.jiang)将临时所有者保留到所在词法块退出。
+0.6.1 拒绝将 `new 7` 或返回 `Int^` 的调用直接用于 `Int` 初始化，
+这里遵循[语言文档](../jiang.md)的目标类型解引用规则。
+直接对调用结果取引用仍报 `borrow_requires_place`。
+[显式释放](../../test/rebuild/run/direct_ir_box_dealloc.jiang)只允许在 `unsafe` 上下文中使用，
+按值移走句柄并交还分配，借用未结束时由所有权检查拒绝。
 
 [同步裸函数指针](../../test/rebuild/run/raw_fn_eval.jiang)复用 `core.func.pointer`。
 签名按结果和参数递归解析，保留[嵌套类型实参](../../test/lang/constant/run/const_nested_type_argument.jiang)、
