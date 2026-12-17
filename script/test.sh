@@ -193,20 +193,30 @@ collect_llvm_link_args() {
   done
 }
 
-case_selected() {
-  local source="$1"
-  local platform
-  if [ "${source##*/}" = package.jiang ]; then
-    return 1
-  fi
-  if [ -n "$TEST_LIST" ] && ! grep -Fqx "$source" "$TEST_LIST"; then
-    return 1
-  fi
-  if [ -n "$TEST_FILTER" ] && [[ ! "$source" =~ $TEST_FILTER ]]; then
-    return 1
-  fi
-  platform="$(sed -n 's/^.*test-platform:[[:space:]]*//p' "$source" | head -n 1)"
-  [ -z "$platform" ] || [ "$platform" = "$TEST_HOST_PLATFORM" ]
+# 批量读取清单和平台标记，保留 find 的路径格式及排序。读取错误必须传给父进程。
+case_sources() {
+  local kind="$1"
+  find "$TEST_ROOT" -path "*/$kind/*.jiang" -type f ! -name package.jiang | sort |
+    TEST_LIST="$TEST_LIST" awk -v host="$TEST_HOST_PLATFORM" '
+      BEGIN {
+        list = ENVIRON["TEST_LIST"]
+        if (list != "") {
+          while ((rc = getline path < list) > 0) selected[path] = 1
+          if (rc < 0) exit 2
+          close(list)
+        }
+      }
+      list != "" && !($0 in selected) { next }
+      {
+        platform = ""
+        while ((rc = getline line < $0) > 0) {
+          if (sub(/^.*test-platform:[[:space:]]*/, "", line)) { platform = line; break }
+        }
+        close($0)
+        if (rc < 0) { print "cannot read " $0 > "/dev/stderr"; exit 2 }
+        if (platform == "" || platform == host) print
+      }
+    '
 }
 
 add_case() {
@@ -218,34 +228,20 @@ add_case() {
 
 collect_kind_cases() {
   local kind="$1"
-  local source
+  local source paths
+  if [ "$kind" = release ]; then
+    paths="$(case_sources run)"
+  else
+    paths="$(case_sources "$kind")"
+  fi
   while IFS= read -r source; do
-    if case_selected "$source"; then
-      add_case "$kind" "$source"
-    fi
-  done < <(find "$TEST_ROOT" -path "*/$kind/*.jiang" -type f | sort)
-}
-
-collect_run_cases() {
-  local source
-  while IFS= read -r source; do
-    if ! case_selected "$source"; then
+    [ -n "$source" ] || continue
+    if [ -n "$TEST_FILTER" ] && [[ ! "$source" =~ $TEST_FILTER ]]; then continue; fi
+    if [ "$kind" = run ] && [ -n "$TEST_RUN_FILTER" ] && [[ ! "$source" =~ $TEST_RUN_FILTER ]]; then
       continue
     fi
-    if [ -n "$TEST_RUN_FILTER" ] && [[ ! "$source" =~ $TEST_RUN_FILTER ]]; then
-      continue
-    fi
-    add_case run "$source"
-  done < <(find "$TEST_ROOT" -path '*/run/*.jiang' -type f | sort)
-}
-
-collect_release_cases() {
-  local source
-  while IFS= read -r source; do
-    if case_selected "$source"; then
-      add_case release "$source"
-    fi
-  done < <(find "$TEST_ROOT" -path '*/run/*.jiang' -type f | sort)
+    add_case "$kind" "$source"
+  done <<<"$paths"
 }
 
 collect_cases() {
@@ -255,12 +251,12 @@ collect_cases() {
     collect_kind_cases emit
   fi
   if [ -x "$LLVM_CLANG" ]; then
-    collect_run_cases
+    collect_kind_cases run
   else
     echo "SKIP run cases: missing LLVM_CLANG=$LLVM_CLANG"
   fi
   if [ "$TEST_RELEASE_RUNS" = "1" ]; then
-    collect_release_cases
+    collect_kind_cases release
   fi
 }
 
@@ -817,24 +813,6 @@ write_jobs() {
   done
 }
 
-claim_next_job() {
-  local worker_id="$1"
-  local job
-  local claim
-  CLAIMED_JOB=""
-  for job in "$QUEUE_DIR"/*.job; do
-    if [ ! -f "$job" ]; then
-      continue
-    fi
-    claim="$CLAIM_DIR/$(basename "$job").$worker_id"
-    if mv "$job" "$claim" 2>/dev/null; then
-      CLAIMED_JOB="$claim"
-      return 0
-    fi
-  done
-  return 1
-}
-
 run_case_with_timeout() {
   local kind="$1"
   local source="$2"
@@ -878,18 +856,17 @@ run_claimed_job() {
 
 worker_loop() {
   local worker_id="$1"
-  local index
-  while true; do
-    if [ "$TEST_KEEP_GOING" != "1" ] && [ -d "$FAIL_MARKER" ]; then
-      return 0
-    fi
-    if ! claim_next_job "$worker_id"; then
-      return 0
-    fi
+  local index job claim
+  # 任务在启动 worker 前已全部写入。每个 worker 只展开一次队列，按原顺序竞争领取。
+  for job in "$QUEUE_DIR"/*.job; do
+    if [ "$TEST_KEEP_GOING" != "1" ] && [ -d "$FAIL_MARKER" ]; then return 0; fi
+    [ -f "$job" ] || continue
+    claim="$CLAIM_DIR/${job##*/}.$worker_id"
+    if ! mv "$job" "$claim" 2>/dev/null; then continue; fi
     while IFS= read -r index <&3; do
       if [ "$TEST_KEEP_GOING" != "1" ] && [ -d "$FAIL_MARKER" ]; then return 0; fi
       run_claimed_job "$index"
-    done 3<"$CLAIMED_JOB"
+    done 3<"$claim"
   done
 }
 
@@ -940,10 +917,8 @@ print_results_live() {
   local code
   local status=0
   while [ "$index" -lt "$count" ]; do
-    while [ ! -f "$RESULT_DIR/$index.status" ]; do
-      if all_workers_done "$worker_count"; then
-        break
-      fi
+    while [ ! -s "$RESULT_DIR/$index.status" ]; do
+      if all_workers_done "$worker_count"; then break; fi
       sleep 0.05
     done
     if [ ! -f "$RESULT_DIR/$index.status" ]; then
@@ -952,7 +927,7 @@ print_results_live() {
       continue
     fi
     cat "$RESULT_DIR/$index.out"
-    code="$(sed -n '1p' "$RESULT_DIR/$index.status")"
+    IFS= read -r code <"$RESULT_DIR/$index.status" || code=1
     if [ "$code" != "0" ]; then
       status=1
     fi

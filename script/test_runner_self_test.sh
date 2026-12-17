@@ -136,6 +136,25 @@ check_stable_parallel_output() {
   assert_contains "$diagnostic_log" "E_EXPECTED"
 }
 
+check_filtered_selection() {
+  local fixture="$FIXTURE_ROOT/selection"
+  local output="$SELF_TEST_ROOT/selection.out"
+  local list="$SELF_TEST_ROOT/selection.list"
+  prepare_success_fixture "$fixture"
+  write_case "$fixture/basic/run/not_listed.jiang"
+  # 清单顺序和重复项不改变发现顺序。run 过滤器不限制 release。
+  printf '%s\n' "$fixture/basic/run/"{run_success,run_exit,run_exit,skipped_platform}.jiang \
+    "$fixture/basic/check/slow_success.jiang" >"$list"
+  TEST_LIST="$list" TEST_FILTER='/run/' TEST_RUN_FILTER='run_exit' \
+    run_fixture_suite "$fixture" "$SELF_TEST_ROOT/selected" 3 0 0 1 "$output"
+  [ "$FIXTURE_STATUS" = 0 ] || fail_self_test "filtered suite failed"
+  printf '%s\n' "PASS run $fixture/basic/run/run_exit.jiang" \
+    "PASS release-run $fixture/basic/run/run_exit.jiang" \
+    "PASS release-run $fixture/basic/run/run_success.jiang" >"$list.expected"
+  result_lines "$output" >"$list.actual"
+  diff -u "$list.expected" "$list.actual" || fail_self_test "filtered selection or order changed"
+}
+
 check_diagnostic_code() {
   local fixture="$FIXTURE_ROOT/diagnostic"
   local output="$SELF_TEST_ROOT/diagnostic.out"
@@ -212,6 +231,7 @@ check_empty_and_invalid_options() {
 
 chmod +x "$FIXTURE_COMPILER" "$FIXTURE_CLANG"
 check_stable_parallel_output
+check_filtered_selection
 check_diagnostic_code
 check_failure_modes
 check_timeout
