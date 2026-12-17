@@ -463,7 +463,14 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 [条件别名](../../test/lang/import/run/alias_import_selected.jiang)用 `jiang.syntax.computed_alias` 保存初始化区域。
 `jiang.syntax.import` 表示模块引用，解析时保留两条分支。语义方言在模块发现前折叠布尔字面量分支，
 再把选中的导入、[命名空间路径](../../test/lang/import/run/alias_star_namespace_path.jiang)转为普通别名。
-带局部语句、前向常量或函数调用的条件仍待接入共享编译期求值。成员别名保留所属类型，尚未参与语义解析。
+带局部语句、前向常量或函数调用的条件仍待接入共享编译期求值。
+
+[嵌套声明](../../test/rebuild/run/direct_ir_nested_scope.jiang)在语法方言中保留路径，语义方言为每一层建立符号。
+成员别名使用所属作用域内的声明符号作为查询身份，前向引用和公开路径复用别名依赖队列。
+[跨包路径](../../test/lang/package/check/nested_nominal_app/main.jiang)逐段检查公开性，
+[词法查找](../../test/rebuild/fail/direct_ir_member_import_boundary.jiang)止于当前文件作用域。
+[具体记录的扩展别名](../../test/rebuild/run/direct_ir_member_extension.jiang)按调用模块可见的扩展筛选，
+[私有导入](../../test/rebuild/fail/direct_ir_member_extension.jiang)不会向下游公开扩展。
 [类型别名](../../test/rebuild/run/direct_ir_alias_layers.jiang)保留数组、引用和可选后缀。裸路径仍参与名字转发。
 [导入解析](../../src/compiler/dialect/jiang/sema/imports.jiang)按名称和导出集唤醒依赖。
 每条通配边只消费新增导出，重复路径共享原声明。函数和模块名字稳定后，类型别名仍按需绑定。

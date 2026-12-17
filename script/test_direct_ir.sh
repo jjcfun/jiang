@@ -270,6 +270,9 @@ cases+="|import/check/(alias_import_(expression|public|reexport)|alias_star_cond
 cases+="|import/check/public_alias_same_name(_leaf)?"
 cases+="|import/fail/(alias_import_statement_scope|alias_star_(member|namespace_path_private))"
 cases+="|import/run/alias_(import_selected|star_conditional(_public)?|star_namespace_(conditional|path))"
+cases+="|import/check/alias_member_(public|private)_leaf|import/fail/alias_member_(duplicate|private|no_leak)"
+cases+="|import/run/alias_member_(enum|extension|namespace|nested|public|trait|type)"
+cases+="|nominal/check/nested_nominal_members|package/check/nested_nominal_(app/main|dep/lib)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 # 确认语法区域、效果和字面量保留到 IR，后续语义支持由独立运行用例验证。

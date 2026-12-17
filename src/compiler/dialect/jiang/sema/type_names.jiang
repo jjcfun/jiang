@@ -135,7 +135,7 @@ enum Lookup: Copyable { concrete, generic, nominal_pattern }
 
 enum Step: Copyable {
     expression(source.TypeExpr value, ir.Location site, ir.Symbol? scope),
-    lookup(ir.Attribute path, ir.Location site, Bool declaration, Lookup mode),
+    lookup(ir.Attribute path, ir.Location site, ir.Symbol? scope, Lookup mode),
     apply(source.TypeList items, ir.Location site, Bool matching),
     product(Int count),
     raw_pointer(Int count, Bool restricted),
@@ -157,6 +157,7 @@ public struct Demand: Copyable {
 }
 
 public struct Names: Movable {
+    public map.WyHashMap<Int, Int> member_types! = map.WyHashMap<Int, Int>();
     public map.WyHashMap<Int, params.ConstArg> dimensions! = map.WyHashMap<Int, params.ConstArg>();
     public map.WyHashMap<Int, Bool> initializers! = map.WyHashMap<Int, Bool>();
     public Demand? waiting! = null;
@@ -302,6 +303,35 @@ public struct Names: Movable {
         return t;
     }
 
+    /// 直接声明优先。具体记录的扩展成员按调用模块的可见性筛选，不写回记录自身的名字空间。
+    @life()
+    public (symbols.Lookup, Int)@Issue qualified_member(
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules, Int owner,
+        ir.Parameter[]& parts, Int start, Bool external, ir.Location site, ir.Symbol? lexical
+    ) {
+        _ direct = modules.qualified_member(ctx, owner, parts, start, external, lexical);
+        guard direct[0] is .missing && start + 1 < parts.length && parts[start] is .attribute(label)
+            && parts[start + 1] is .attribute(name)
+            && modules.container(ctx, owner, ctx.attribute_name(label)) is .some(parent)
+            && self.nominals.find(parent) != null && self.nominals.layout(ctx, resolution, parent) is .some(t)
+            && self.implementations.methods.has(t) else { return direct; }
+        _ requester = modules.owner_at(site);
+        _ candidates! = list.ArrayList<ir.Symbol>();
+        ir.Symbol[0] empty = [];
+        self.implementations.methods.providers(t, requester, empty[..], candidates$.mut_ref());
+        ir.Symbol? selected! = null;
+        for provider in candidates.slice() {
+            guard modules.member(ctx, provider, ctx.attribute_name(name)) is .some(member) else { continue; }
+            if (external && !modules.is_public(parent) || !modules.visible(member, requester)) {
+                throw Issue(location = site, code = "private_access");
+            }
+            if (selected != null) { throw Issue(location = site, code = "ambiguous_member"); }
+            selected = member;
+        }
+        if selected is .some(symbol) { return (symbols.Lookup.found(symbol), start + 1); }
+        return direct;
+    }
+
     public ir.Type@Issue qualified(
         Self&! self, ir.Context&! ctx, members.Resolution&! resolution, symbols.Symbols& modules,
         ir.Attribute[]& parts, ir.Location loc
@@ -309,7 +339,7 @@ public struct Names: Movable {
         _ args! = small.SmallVector<ir.Parameter>();
         for part in parts { args.add(.attribute(part)); }
         _ path = ctx.attribute(source.dialect(ctx), "path", args.slice());
-        _ t = try self.evaluate(ctx, resolution, modules, .lookup(path, loc, false, .generic))
+        _ t = try self.evaluate(ctx, resolution, modules, .lookup(path, loc, null, .generic))
             catch issue { throw issue; };
         return t;
     }
@@ -318,7 +348,7 @@ public struct Names: Movable {
         Self&! self, ir.Context&! ctx, members.Resolution&! resolution, symbols.Symbols& modules,
         ir.Attribute name, ir.Location loc
     ) {
-        _ t = try self.evaluate(ctx, resolution, modules, .lookup(name, loc, true, .generic))
+        _ t = try self.evaluate(ctx, resolution, modules, .lookup(name, loc, null, .generic))
             catch issue { throw issue; };
         return t;
     }
@@ -327,7 +357,7 @@ public struct Names: Movable {
         Self&! self, ir.Context&! ctx, members.Resolution&! resolution, symbols.Symbols& modules,
         ir.Attribute path, ir.Location loc
     ) {
-        _ t = try self.evaluate(ctx, resolution, modules, .lookup(path, loc, false, .concrete), true)
+        _ t = try self.evaluate(ctx, resolution, modules, .lookup(path, loc, null, .concrete), true)
             catch issue { throw issue; };
         guard ctx.is_dialect(ctx.dialect_of(t), 0, "jiang.sema") && string.equal(ctx.type_name(t), "trait")
             && ctx.arguments(t)[0] is .symbol_ref(symbol) else {
@@ -678,7 +708,7 @@ public struct Names: Movable {
                     }
                     if (raw) { continue; }
                     Lookup mode = if matching { .nominal_pattern } else { .generic };
-                    pending.add(.lookup(name.path, site, false, mode));
+                    pending.add(.lookup(name.path, site, scope, mode));
                     continue;
                 }
                 guard expr.count == 0 && expr.base is .name(name) && !name.contextual else {
@@ -691,21 +721,23 @@ public struct Names: Movable {
                         values.add(t$.get());
                         continue;
                     }
-                    if ctx.lookup(owner, ctx.attribute_name(label)) is .some(symbol) {
+                    if ctx.lookup(owner, ctx.attribute_name(label)) is .some(symbol)
+                        && modules.member(ctx, owner, ctx.attribute_name(label)) == null {
                         _ t = parametric.type_parameter(ctx, symbol);
                         self.lifetimes.ensure(ctx, t);
                         values.add(t);
                         continue;
                     }
                 }
-                pending.add(.lookup(name.path, site, false, .concrete));
+                pending.add(.lookup(name.path, site, scope, .concrete));
                 continue;
             }
-            guard step is .lookup(path, at, declaration, mode) else { assert(false); continue; }
+            guard step is .lookup(path, at, scope, mode) else { assert(false); continue; }
             Int owner! = modules.owner_at(at);
             ir.Attribute name! = path;
+            Int? member_index! = null;
             Bool external! = false;
-            if (!declaration) {
+            if (ctx.arguments(path).length != 0) {
                 _ parts = ctx.arguments(path);
                 if parts.length == 2 && parts[0] is .attribute(root) && parts[1] is .attribute(item)
                     && string.equal(ctx.attribute_name(root), "reflect")
@@ -714,26 +746,48 @@ public struct Names: Movable {
                     values.add(entries.module_handle(ctx));
                     continue;
                 }
-                for Int i in 0..parts.length {
+                Int i! = 0;
+                while i < parts.length {
                     guard parts[i] is .attribute(part) else { throw Issue(location = at, code = "unresolved_type"); }
-                    if (i + 1 == parts.length) { name = part; break; }
-                    _ item = modules.in_module(ctx, owner, ctx.attribute_name(part), external);
+                    _ text = ctx.attribute_name(part);
+                    symbols.Lookup item! = .missing;
+                    if (i + 1 < parts.length) { item = modules.in_module(ctx, owner, text, external); }
+                    if item is .missing && (i + 1 < parts.length || i == 0 && scope != null) {
+                        _ child = try self.qualified_member(ctx, resolution, modules, owner, parts, i, external,
+                            at, if i == 0 { scope } else { null }) catch issue { throw issue; };
+                        if child[0] is .hidden { throw Issue(location = at, code = "private_access"); }
+                        if child[0] is .found(member) {
+                            i = child[1];
+                            if i + 1 == parts.length && self.member_types.get(member.index) is .some(index) {
+                                member_index = index$.get();
+                                break;
+                            }
+                            item = .found(member);
+                        }
+                    }
+                    if i + 1 == parts.length && item is .missing { name = part; break; }
                     if item is .hidden { throw Issue(location = at, code = "private_access"); }
                     guard item is .found(symbol) && modules.module_of(symbol) is .some(target) else {
                         throw Issue(location = at, code = "unresolved_type");
                     }
                     owner = target;
                     external = true;
+                    i += 1;
                 }
-                if (!external) {
+                if (!external && member_index == null) {
                     if self.builtin(ctx, name) is .some(t) { values.add(t); continue; }
                 }
             }
-            guard self.scopes.ref_at(owner).get(name.index) is .some(binding) else {
-                throw Issue(location = at, code = "unresolved_type");
+            Int entry_index;
+            if member_index is .some(index) { entry_index = index; }
+            else {
+                guard self.scopes.ref_at(owner).get(name.index) is .some(binding) else {
+                    throw Issue(location = at, code = "unresolved_type");
+                }
+                if (external && !binding.exported) { throw Issue(location = at, code = "private_access"); }
+                entry_index = binding.index;
             }
-            if (external && !binding.exported) { throw Issue(location = at, code = "private_access"); }
-            _ entry = self.entries.get(binding.index);
+            _ entry = self.entries.get(entry_index);
             if entry.definition is .marker(symbol) {
                 ir.Parameter[1] args = [.symbol_ref(symbol)];
                 _ d = ctx.dialect(0, "jiang.sema");
@@ -753,7 +807,7 @@ public struct Names: Movable {
                     continue;
                 }
                 if (entry.visit == self.traversal) { throw Issue(location = at, code = "recursive_value_type"); }
-                self.entries.mut_ref_at(binding.index).visit = self.traversal;
+                self.entries.mut_ref_at(entry_index).visit = self.traversal;
                 if (state.query == null) {
                     state.query = self.tasks.request(ctx, resolution.graph$.mut_ref(), resolution.block,
                         resolution.tasks, .enum_layout(symbol.index, symbol), def.location);
@@ -824,12 +878,14 @@ public struct Names: Movable {
                 }
                 throw Issue(location = at, code = "cyclic_alias_definition");
             }
-            self.entries.mut_ref_at(binding.index).visit = self.traversal;
+            self.entries.mut_ref_at(entry_index).visit = self.traversal;
             pending.add(.publish(op));
             _ site = resolution.graph.location(op);
+            _ root = ctx.arguments(resolution.graph.attrs(op)[0])[0];
+            ir.Symbol? parent = if root is .symbol_ref(member) { ctx.scope(member) } else { null };
             if (expression) {
-                pending.add(.expression(source.TypeExpr.decode(ctx, rhs_path)$.some(), site, null));
-            } else { pending.add(.lookup(rhs_path, site, false, .concrete)); }
+                pending.add(.expression(source.TypeExpr.decode(ctx, rhs_path)$.some(), site, parent));
+            } else { pending.add(.lookup(rhs_path, site, parent, .concrete)); }
         }
         assert(values.len() == 1);
         return values.get(0);
