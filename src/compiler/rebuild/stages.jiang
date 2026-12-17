@@ -35,7 +35,8 @@ public Bool report(
 /// 标量与聚合值共用初始化及借用检查，字段投影沿原存储路径追踪。
 Bool check_ownership(
     convert.Pipeline&! p, Function&! item, sema.signatures.Requests&! requests,
-    diagnostic.DiagnosticStore&! diagnostics, ownership.initializers.Sources&! sources, ir.Worklist&! work
+    diagnostic.DiagnosticStore&! diagnostics, ownership.initializers.Sources&! sources,
+    ownership.regions.Receivers&! receivers, ir.Worklist&! work
 ) {
     if (item.body.block_count() == 0) { return true; }
     if p.resolve_transfers(item.body$.mut_ref()) is .some(issue) {
@@ -77,9 +78,15 @@ Bool check_ownership(
     _ checked = item.body$.ref();
     _ contracts! = ownership.regions.Contracts();
     ownership.loans.Issue? pending! = null;
-    if (!check_sources(p, item, checked, requests, diagnostics, sources, contracts$.mut_ref(), destination,
+    if (!check_sources(p, item, checked, requests, diagnostics, sources, receivers, contracts$.mut_ref(),
+        destination,
         delayed = pending$.mut_ref())) { return false; }
     item.writes.pending = pending;
+    _ signature = checked.attrs(checked.root())[0];
+    if requests.receiver_definition(p.ctx$.ref(), signature) is .some(method) {
+        receivers.publish(method, contracts.fields_only(signature));
+        work.wake(UInt64(method.index));
+    }
     if (destination != null) {
         _ symbol = sources.publish(p.ctx$.ref(), checked, contracts$.ref());
         work.wake(UInt64(symbol.index));
@@ -90,7 +97,8 @@ Bool check_ownership(
 Bool check_sources(
     convert.Pipeline& p, Function& item, ir.Body& body, sema.signatures.Requests& requests,
     diagnostic.DiagnosticStore&! diagnostics, ownership.initializers.Sources&! sources,
-    ownership.regions.Contracts&! contracts, ir.Value? destination, Bool bound = false,
+    ownership.regions.Receivers& receivers, ownership.regions.Contracts&! contracts, ir.Value? destination,
+    Bool bound = false,
     ownership.loans.Issue?&!? delayed = null
 ) {
     _ layouts = requests.layouts();
@@ -100,8 +108,10 @@ Bool check_sources(
     if sources.load(p.ctx$.ref(), body, p.construct, layouts, contracts) is .some(site) {
         return report(diagnostics, site, "invalid_lifetime_contract", "invalid constructor sources");
     }
+    receivers.load(p.ctx$.ref(), body, p.source.call, contracts);
+    _ receiver = requests.receiver_definition(p.ctx$.ref(), body.attrs(body.root())[0]) != null;
     if p.check_loans(body, contracts, item.scopes.slice(), item.positions$.ref(), layouts,
-        destination, false, item.generic && !bound, if bound { item.writes$.ref() } else { null }) is .some(issue) {
+        destination, receiver, item.generic && !bound, if bound { item.writes$.ref() } else { null }) is .some(issue) {
         if issue.extent != null && !item.nested && destination == null && delayed$.move() is .some(slot) {
             slot$.set(issue);
             return true;
@@ -169,6 +179,8 @@ public struct Functions: Movable {
     list.ArrayList<(Int, Int)> deferred_calls! = list.ArrayList<(Int, Int)>();
     list.ArrayList<Int> pending! = list.ArrayList<Int>();
     ownership.initializers.Sources sources! = ownership.initializers.Sources();
+    ownership.regions.Receivers receivers! = ownership.regions.Receivers();
+    map.WyHashMap<Int, Bool> methods! = map.WyHashMap<Int, Bool>();
     map.WyHashMap<Int, Function> items! = map.WyHashMap<Int, Function>();
     map.WyHashMap<Int, Bool> constructors! = map.WyHashMap<Int, Bool>();
     ir.Worklist work! = ir.Worklist();
@@ -194,7 +206,7 @@ public struct Functions: Movable {
         ir.Value? destination! = null;
         if (item.constructor) { destination = body.argument(body.block(0), 0); }
         return check_sources(p, item, body$.ref(), requests, diagnostics, self.sources$.mut_ref(),
-            contracts$.mut_ref(), destination);
+            self.receivers$.ref(), contracts$.mut_ref(), destination);
     }
 
     Bool review_writes(
@@ -219,7 +231,7 @@ public struct Functions: Movable {
             ir.Value? dest! = null;
             if (item.constructor) { dest = body.argument(body.block(0), 0); }
             if (!check_sources(p, item, body$.ref(), requests, diagnostics, self.sources$.mut_ref(),
-                contracts$.mut_ref(), dest, true)) { return false; }
+                self.receivers$.ref(), contracts$.mut_ref(), dest, true)) { return false; }
         }
         if !checked && item.writes.pending is .some(issue) {
             _ code = issue.code(item.explicit_lifetime);
@@ -344,6 +356,18 @@ public struct Functions: Movable {
         return self.retain;
     }
 
+    ir.Symbol? receiver_dependency(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, ir.Body& body, ir.Symbol owner
+    ) {
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            if (p.ctx.prototype(body.name(op)) != p.source.call) { continue; }
+            if requests.receiver_definition(p.ctx$.ref(), body.attrs(op)[0]) is .some(symbol)
+                && !self.receivers.ready(symbol) && !self.receivers.recursive(owner, symbol) { return symbol; }
+        }
+        return null;
+    }
+
     Bool enqueue(
         Self&! self, convert.Pipeline&! p, sema.signatures.Requests&! requests,
         Function function!, Int index, diagnostic.DiagnosticStore&! diagnostics
@@ -354,12 +378,16 @@ public struct Functions: Movable {
             function.writes.collect(p.ctx$.ref(), function.body$.ref(), p.loan_ops());
             function.writes.record(function.borrows.slice());
         }
-        if (self.sources.dependency(p.ctx$.ref(), function.body$.ref(), p.construct) != null) {
+        if (requests.receiver_definition(p.ctx$.ref(), function.body.attrs(function.body.root())[0]) != null) {
+            self.methods.set(symbol.index, true);
+        }
+        if (self.sources.dependency(p.ctx$.ref(), function.body$.ref(), p.construct) != null
+            || self.receiver_dependency(p, requests, function.body$.ref(), symbol) != null) {
             self.pending.add(index);
             self.work.add();
         } else {
             if (!check_ownership(p, function$.mut_ref(), requests, diagnostics, self.sources$.mut_ref(),
-                self.work$.mut_ref())) { return false; }
+                self.receivers$.mut_ref(), self.work$.mut_ref())) { return false; }
             _ review = function.review(requests, symbol);
             if (!self.keep(review, symbol, index)) { return true; }
         }
@@ -470,16 +498,25 @@ public struct Functions: Movable {
         while self.work.next() is .some(task) {
             _ index = self.pending.get(task);
             _ item = self.items.get(index)$.some();
+            _ symbol = func.symbol(p.ctx$.ref(), item.body.attrs(item.body.root())[0])$.some();
+            self.receivers.resume(symbol);
             if self.sources.dependency(p.ctx$.ref(), item.body$.ref(), p.construct) is .some(dep) {
+                self.receivers.wait_for(symbol, dep.symbol);
                 waiting = dep.site;
                 self.work.depend(task, UInt64(dep.symbol.index));
                 if (!self.constructors.has(dep.symbol.index)
                     && !self.require(p, ops, requests, input, dep.symbol, diagnostics)) { return false; }
                 continue;
             }
-            _ symbol = func.symbol(p.ctx$.ref(), item.body.attrs(item.body.root())[0])$.some();
+            if self.receiver_dependency(p, requests, item.body$.ref(), symbol) is .some(method) {
+                self.receivers.wait_for(symbol, method);
+                self.work.depend(task, UInt64(method.index));
+                if (!self.methods.has(method.index)
+                    && !self.require(p, ops, requests, input, method, diagnostics)) { return false; }
+                continue;
+            }
             if (!check_ownership(p, self.items.get_mut(index)$.some(), requests, diagnostics,
-                self.sources$.mut_ref(), self.work$.mut_ref())) { return false; }
+                self.sources$.mut_ref(), self.receivers$.mut_ref(), self.work$.mut_ref())) { return false; }
             _ review = self.items.get(index)$.some().review(requests, symbol);
             if (!self.keep(review, symbol, index)) { self.items.take(index); }
         }

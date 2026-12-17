@@ -731,7 +731,8 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 范围的借用绑定只在本轮拥有存储。共享切片禁止独占遍历。裸指针诊断待补。
 [序列遍历](../../test/rebuild/run/iteration_generic.jiang)通过核心声明选择实现，入口建立游标，循环头调用 `next`。
 关联类型约束在声明模块的扩展可见后检查。泛型实例沿用已选中的[游标实现](../../test/rebuild/run/specialization_iterator.jiang)，
-同名固有方法不能替换协议方法。返回借用元素的来源分析仍待完善。
+同名固有方法不能替换协议方法。[返回借用元素](../../test/rebuild/run/iteration_stored.jiang)时，
+所有权检查区分集合携带的借用与游标自身的地址。
 与 0.6.1 对照，旧版允许通过 `ref!` 修改只读切片，也允许临时数组的元素引用离开创建它的块。
 新入口分别报告 `immutable_borrow_source` 和 `borrowed_value_escape`，并支持遍历时的元组解构。
 循环外使用绑定时，新入口与其他词法块统一报告 `unknown_name`，旧用例 `range_scope` 期望 `unresolved_value`。
@@ -1201,6 +1202,7 @@ done
 - [借用分析](../../src/compiler/dialect/jiang/ownership/loans.jiang)对普通引用和切片共用一张来源图。
   直接调用按签名查找返回来源，普通函数可推断唯一的借用参数，方法优先关联引用接收者。
   多个来源可用 `@life(return: left & right)` 指定。局部存储不能随借用返回给调用方。
+  默认接收者契约对单个借用位置保留接收者地址和内部借用。非泛型方法的
   [直接调用](../../test/rebuild/run/receiver_source_relay.jiang)可按需检查接收者方法体。所有返回路径都能追溯到
   接收者内部保存的借用时，结果无需依赖接收者的存储地址。取字段地址、混合来源和无法证明的路径保留原约束。
   [函数指针](../../test/rebuild/fail/receiver_source_indirect.jiang)、动态派发和递归检查中的回边使用声明契约。

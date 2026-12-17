@@ -194,6 +194,7 @@ cases+="|run/specialization_contiguous_(array|element|owner|slice)"
 cases+="|run/(assoc_iterator|assoc_sequence|specialization_iterator|specialization_iterator_drop)"
 cases+="|run/iteration_(collection|extensions|generic|narrow|priority|ref_source|temporary)"
 cases+="|fail/iteration_(element|fake|mismatch|not_public|precondition|readonly|receiver|temp_escape)"
+cases+="|(run|fail)/receiver_source_[^/]*|run/iteration_(borrowed|stored)|fail/iteration_(escape|cursor_escape)"
 cases+="|run/equality_scope"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
@@ -1097,6 +1098,7 @@ for operation in inject discriminant payload; do
     grep -Fq "core.aggregate.$operation(" "$work/optional.core"
 done
 
+"$JIANGC" --check --function read test/rebuild/run/direct_ir_receiver_forward.jiang
 iteration=test/rebuild/run/direct_ir_for_array.jiang
 "$JIANGC" --dump-syntax -o "$work/iteration.syntax" "$iteration"
 grep -Fq 'jiang.syntax.for_in(' "$work/iteration.syntax"
