@@ -191,6 +191,9 @@ cases+="|(run|fail)/(hash|sendable)_[^/]*"
 cases+="|fail/(equality_(condition|forward|missing|negative|requirement|signature))"
 cases+="|(run|fail)/contiguous_[^/]*|fail/specialization_contiguous_[^/]*|fail/specialization_callback_layout"
 cases+="|run/specialization_contiguous_(array|element|owner|slice)"
+cases+="|run/(assoc_iterator|assoc_sequence|specialization_iterator|specialization_iterator_drop)"
+cases+="|run/iteration_(collection|extensions|generic|narrow|priority|ref_source|temporary)"
+cases+="|fail/iteration_(element|fake|mismatch|not_public|precondition|readonly|receiver|temp_escape)"
 cases+="|run/equality_scope"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'

@@ -728,7 +728,10 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 `jiang.syntax.for_in` 转换为带索引块参数的循环。半开区间边界、数组位置或切片句柄在进入循环前取得。
 每轮绑定独立于下一轮索引。集合按值绑定要求元素可复制，`_` 跳过读取，`ref` 和 `ref!` 借用元素位置。
 [临时数组](../../test/rebuild/fail/direct_ir_for_temp_escape.jiang)属于表达式所在的词法块，
-范围的借用绑定只在本轮拥有存储。共享切片禁止独占遍历。自定义迭代协议和裸指针诊断待补。
+范围的借用绑定只在本轮拥有存储。共享切片禁止独占遍历。裸指针诊断待补。
+[序列遍历](../../test/rebuild/run/iteration_generic.jiang)通过核心声明选择实现，入口建立游标，循环头调用 `next`。
+关联类型约束在声明模块的扩展可见后检查。泛型实例沿用已选中的[游标实现](../../test/rebuild/run/specialization_iterator.jiang)，
+同名固有方法不能替换协议方法。返回借用元素的来源分析仍待完善。
 与 0.6.1 对照，旧版允许通过 `ref!` 修改只读切片，也允许临时数组的元素引用离开创建它的块。
 新入口分别报告 `immutable_borrow_source` 和 `borrowed_value_escape`，并支持遍历时的元组解构。
 循环外使用绑定时，新入口与其他词法块统一报告 `unknown_name`，旧用例 `range_scope` 期望 `unresolved_value`。

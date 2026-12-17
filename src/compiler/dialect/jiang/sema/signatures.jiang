@@ -94,12 +94,29 @@ public struct Declaration: Copyable {
 }
 
 // 先代入 Self，再按解析后的类型身份与生命周期契约比较。
-Bool compatible(ir.Context& ctx, Declaration required, Declaration actual) {
+Bool compatible(ir.Context& ctx, Declaration required, Declaration actual, Bool implementation = false) {
     _ a = required.signature;
     _ b = actual.signature;
     if (required.method.is_static != actual.method.is_static || func.arity(ctx, a) != func.arity(ctx, b)
-        || func.requires_unsafe(ctx, a) != func.requires_unsafe(ctx, b)
-        || func.contract(ctx, a) != func.contract(ctx, b)) { return false; }
+        || func.requires_unsafe(ctx, a) != func.requires_unsafe(ctx, b)) { return false; }
+    _ expected = func.contract(ctx, a);
+    _ supplied = func.contract(ctx, b);
+    if (expected != supplied) {
+        // 实现可以减少返回来源。参数间的写回约束仍须完全一致，需求去重也必须双向等价。
+        if (!implementation) { return false; }
+        if supplied is .some(contract) {
+            for edge in ctx.arguments(contract) {
+                if (!constraints.contains(ctx, expected, edge)) { return false; }
+            }
+        }
+        if expected is .some(contract) {
+            for Int i in 0..ctx.arguments(contract).length {
+                guard lifetime.endpoint(ctx, contract, i, true) is .some(path) else { return false; }
+                if lifetime.argument_index(ctx, path) != null
+                    && !constraints.contains(ctx, supplied, ctx.arguments(contract)[i]) { return false; }
+            }
+        }
+    }
     for Int i in 0..(func.arity(ctx, a) + 1) {
         if (func.component(ctx, a, i) != func.component(ctx, b, i)) { return false; }
     }
@@ -567,6 +584,8 @@ public struct Index: Movable {
             if (owner == self.names.prelude) {
                 _ name = ctx.attribute_name(decl.name);
                 if (string.equal(name, "Sendable")) { self.aliases.implementations.sendable = symbol; }
+                if (string.equal(name, "Sequence")) { self.aliases.implementations.sequence = symbol; }
+                if (string.equal(name, "Iterator")) { self.aliases.implementations.iterator = symbol; }
                 if (string.equal(name, "Contiguous")) { self.aliases.implementations.contiguous = symbol; }
             }
             _ index = self.aliases.add_trait(symbol);
@@ -857,7 +876,6 @@ public struct Index: Movable {
                 self.aliases.implementations.groups.get_mut(symbol.index)$.some().traits = bounds;
             }
         }
-        self.parents = traits.Table();
         for work in self.conditions.slice() {
             self.aliases.implementations.unresolved.set(work.declaration.index, true);
         }
@@ -912,7 +930,13 @@ public struct Index: Movable {
             self.aliases.implementations.methods.bind(key, symbol, decl.name, owner, decl.exported, false);
         }
         self.aliases.waiting = demand;
-        if (demand == null) { self.pending = list.ArrayList<Pending>(); }
+        if (demand == null) {
+            if self.parents.check_bounds(ctx, self.names$.ref(), self.aliases$.mut_ref()) is .some(issue) {
+                return issue;
+            }
+            self.parents = traits.Table();
+            self.pending = list.ArrayList<Pending>();
+        }
         return null;
     }
 
@@ -1893,11 +1917,19 @@ public struct Requests: Movable {
         return null;
     }
 
-    // 关联项替换可能改变结果的借用位置数。显式契约保留，默认契约按新签名重新推导。
+    // 显式契约沿用原有来源并展开物理位置，默认契约按新签名重新推导。
     ir.Attribute? projected_signature(
-        self, ir.Context&! ctx, Declaration requirement, ir.Substitution&! mapping
+        Self&! self, ir.Context&! ctx, Declaration requirement, ir.Substitution&! mapping
     ) {
         _ sig = mapping.apply(ctx, requirement.signature);
+        if (sig == requirement.signature) { return sig; }
+        if requirement.method.lifetime_attr != null && func.contract(ctx, requirement.signature) is .some(original) {
+            _ formal = func.pointer_from_signature(ctx, requirement.signature);
+            _ actual = func.pointer_from_signature(ctx, sig);
+            guard applications.project_contract(ctx, self.layouts_mut(), formal, actual, original)
+                is .some(bound) else { return null; }
+            return func.with_contract(ctx, sig, func.contract(ctx, bound));
+        }
         _ result = func.component(ctx, sig, 0)$.some();
         if (requirement.method.lifetime_attr != null || result == func.component(ctx, requirement.signature, 0)) {
             return sig;
@@ -1913,7 +1945,8 @@ public struct Requests: Movable {
     }
 
     Bool implements(
-        self, ir.Context&! ctx, ir.Symbol provider, ir.Symbol implementation, Declaration required, Declaration actual
+        Self&! self, ir.Context&! ctx, ir.Symbol provider, ir.Symbol implementation, Declaration required,
+        Declaration actual
     ) {
         _ receiver = self.index.aliases.receivers.get(implementation.index)$.some()$.get();
         _ needed = required.generic$.some();
@@ -1945,7 +1978,7 @@ public struct Requests: Movable {
         }
         guard self.projected_signature(ctx, required, mapping$.mut_ref()) is .some(sig) else { return false; }
         _ bound = Declaration(method = required.method, signature = sig);
-        return compatible(ctx, bound, actual);
+        return compatible(ctx, bound, actual, true);
     }
 
     Issue? conformance(
@@ -2033,7 +2066,7 @@ public struct Requests: Movable {
         return null;
     }
 
-    Issue? default_method(
+    Issue? require_implementation(
         Self&! self, ir.Context&! ctx, members.Resolution&! resolution, ir.Symbol record,
         ir.Symbol parent, Header header, ir.Location loc
     ) {
@@ -2054,6 +2087,66 @@ public struct Requests: Movable {
         return false;
     }
 
+    @life()
+    ir.Attribute@Issue requirement_signature(
+        Self&! self, ir.Context&! ctx, ir.Type base, Declaration candidate, ir.Location loc
+    ) {
+        _ projections! = self.layouts().capabilities(ctx, base).projections;
+        if parametric.parameter_symbol(ctx, base) is .some(receiver)
+            && self.layouts().open_items.get(receiver.index) is .some(slots) {
+            if (!projections.inherit(ctx, slots$.get())) {
+                throw Issue(location = loc, code = "generic_constraint_not_satisfied");
+            }
+        }
+        ir.Attribute signature! = candidate.signature;
+        if (projections.attribute() != null) {
+            _ items! = list.ArrayList<ir.Replacement>();
+            projections.replacements(ctx, items$.mut_ref());
+            _ mapping! = ir.Substitution(items.slice());
+            guard self.projected_signature(ctx, candidate, mapping$.mut_ref()) is .some(bound) else {
+                throw Issue(location = loc, code = "incompatible_lifetime_shapes");
+            }
+            signature = bound;
+        }
+        return signature;
+    }
+
+    /// 隐式调用直接绑定核心协议符号。普通同名方法不参与协议选择。
+    @life()
+    public ir.Attribute?@Issue iteration_method(
+        Self&! self, ir.Context&! ctx, members.Resolution&! resolution, ir.Symbol owner, ir.Type base,
+        Bool advance, ir.Location loc
+    ) {
+        _ protocol = if advance { self.index.aliases.implementations.iterator }
+            else { self.index.aliases.implementations.sequence };
+        guard protocol is .some(parent)
+            && ctx.lookup(parent, if advance { "next" } else { "make_iterator" }) is .some(symbol)
+            && self.index.headers.get(symbol.index) is .some(entry) else { return null; }
+        _ header = entry$.get();
+        _ candidate = try self.signature(ctx, resolution, header) catch issue { throw issue; };
+        ir.Parameter[1] arguments = [.type_ref(base)];
+        guard candidate.generic is .some(decl)
+            && generics.Instance.bind_args(ctx, decl, arguments[..]) is .some(raw) else { return null; }
+        _ module = self.index.names.owner_at(loc);
+        _ binding = try self.index.aliases.implementations.check(ctx, self.index.aliases.lifetimes$.mut_ref(),
+            module, raw, loc, true) catch issue {
+                if (string.equal(issue.code, "generic_constraint_not_satisfied")) { return null; }
+                throw issue;
+            };
+        if (parametric.parameter_symbol(ctx, base) == null) {
+            ir.Symbol? provider! = binding.provider(ctx, base, parent);
+            if (provider == null) { provider = aggregate.identity(ctx, base); }
+            guard provider is .some(record) else { return null; }
+            if self.require_implementation(ctx, resolution, record, parent, header, loc) is .some(issue) {
+                throw issue;
+            }
+            return self.witnesses.resolve(ctx, self.index.aliases.lifetimes$.mut_ref(), symbol, binding.application,
+                self.index.aliases.implementations$.ref());
+        }
+        _ sig = try self.requirement_signature(ctx, base, candidate, loc) catch issue { throw issue; };
+        return try self.apply(ctx, owner, sig, binding, loc, true) catch issue { throw issue; };
+    }
+
     Issue? trait_methods(
         Self&! self, ir.Context&! ctx, members.Resolution&! resolution, ir.Type base, ir.Attribute name,
         ir.Location loc, Bool type_member, Targets&! result, ir.Attribute set, ir.Symbol? concrete, Int priority
@@ -2068,29 +2161,14 @@ public struct Requests: Movable {
                 _ header = entry$.get();
                 if concrete is .some(record) {
                     if (header.method.form != .definition || header.method.is_static && !type_member) { continue; }
-                    if self.default_method(ctx, resolution, record, parent, header, loc)
+                    if self.require_implementation(ctx, resolution, record, parent, header, loc)
                         is .some(issue) { return issue; }
                     if (!self.witnesses.inherited(symbol, record)) { continue; }
                 } else if (header.method.is_static != type_member) { continue; }
                 _ candidate = try self.signature(ctx, resolution, header) catch issue { return issue; };
                 if concrete == null && self.duplicate_requirement(ctx, result, candidate) { continue; }
-                _ projections! = self.layouts().capabilities(ctx, base).projections;
-                if parametric.parameter_symbol(ctx, base) is .some(receiver)
-                    && self.layouts().open_items.get(receiver.index) is .some(slots) {
-                    if (!projections.inherit(ctx, slots$.get())) {
-                        return Issue(location = loc, code = "generic_constraint_not_satisfied");
-                    }
-                }
-                ir.Attribute signature! = candidate.signature;
-                if (projections.attribute() != null) {
-                    _ items! = list.ArrayList<ir.Replacement>();
-                    projections.replacements(ctx, items$.mut_ref());
-                    _ mapping! = ir.Substitution(items.slice());
-                    guard self.projected_signature(ctx, candidate, mapping$.mut_ref()) is .some(bound) else {
-                        return Issue(location = loc, code = "incompatible_lifetime_shapes");
-                    }
-                    signature = bound;
-                }
+                _ signature = try self.requirement_signature(ctx, base, candidate, loc)
+                    catch issue { return issue; };
                 result.candidates.add(Declaration(method = candidate.method, signature = signature,
                     generic = candidate.generic, trait_receiver = base, priority = priority));
             }
