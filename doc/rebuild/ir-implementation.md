@@ -42,11 +42,14 @@
 [`jiang.sema.nominal_header`](../../src/compiler/dialect/jiang/sema/nominal_headers.jiang)保存记录和枚举的声明属性、泛型信息与约束。
 字段索引按声明顺序恢复。已有布局的枚举从标签类型读取存储宽度和泛型参数，重建成员位置与判别值，未请求的布局继续按需解析。
 [别名测试](../../test/compiler/ir/framework/run/alias_queries.jiang)覆盖绑定前后的重建、失败重试、重复声明和枚举成员恢复。
+方法签名解析出 `Self` 后将其写回[函数头](../../src/compiler/dialect/jiang/sema/headers.jiang)，重试和索引重建时直接复用。
+静态方法同样有 `Self`。裸切片保留未定长类型，显式切片视图保留借用权限。模块常量由函数头的求值种类识别。
 解析图根操作和 `jiang.sema.namespace` 提供符号表。签名请求按父作用域和名称查找。
 [作用域索引](../../test/compiler/ir/framework/run/symbol_scopes.jiang)可从操作重建。末尾追加时只扫描新增部分，
 改名或重排后重新索引受影响的块。首个定义直接存入索引，第二个不同名称才需要分配桶数组。
 `jiang.sema.declaration` 表示待处理请求，
 `jiang.sema.declared` 携带完成的签名和可选的泛型信息。重复请求直接检查操作种类。
+解析图重建索引时同时恢复外部链接作用域和 Trait 关联类型。`jiang.sema.associated` 中带常量类型的声明不会进入关联类型索引。
 记录和枚举共用按声明符号查找的[布局请求索引](../../src/compiler/dialect/jiang/sema/members.jiang)。
 挂起依赖保留在 `jiang.sema.declaration` 上，完成时原地改写为携带布局类型的 `jiang.sema.declared`。
 [声明依赖测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖重建后复用挂起请求和读取已完成结果。
