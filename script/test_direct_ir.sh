@@ -222,6 +222,10 @@ cases="$cases|constant/run/(comptime_finite_recursion|global_const_(aggregate_ar
 cases="$cases|control_flow/run/(payload_pattern_conditions|switch_alternative_bindings)"
 cases="$cases|comptime/check/default_constructor_enum_const|import/check/alias_import_leaf"
 cases="$cases|constant/run/global_const_(struct_slice|string_slice_result)|lifetime/run/global_slice_projection"
+cases="$cases|constant/fail/(comptime_block_runtime|local_const_(assignment|destructure|mutable|runtime))"
+cases="$cases|constant/run/comptime_block_(aggregate|const_context|nested|return|statement|value)"
+cases="$cases|constant/run/local_const_(aggregate|block|value)"
+cases="$cases|comptime/check/comptime_identifier_names|comptime/run/(local_eval|top_level_scope)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 # 求值和运行期共用泛型定义。只在求值时调用的函数和布尔实例都不应发射。
@@ -244,6 +248,15 @@ grep -Fq 'comptime_assertion_failed' "$work/ct.err"
 test ! -e "$work/ct-fail.ll"
 
 # 完整求值保留语义阶段的符号依赖，公共方言转储和发射只消费已物化的值。
+# 选中函数的局部求值根按调用链加载依赖。求值完成后只发射 main 和折叠的返回值。
+local_eval=test/rebuild/run/direct_ir_local_const_call.jiang
+"$JIANGC" --check --function main "$local_eval"
+"$JIANGC" --dump-core --function main -o "$work/local.core" "$local_eval"
+grep -Fq 'bits(42)' "$work/local.core"
+if grep -Eq 'constant_ref|core.func.call|initializer' "$work/local.core"; then exit 1; fi
+"$JIANGC" --emit-llvm -o "$work/local.ll" "$local_eval"
+test "$(grep -c '^define internal ' "$work/local.ll")" -eq 1
+
 fold=test/rebuild/run/direct_ir_const.jiang
 "$JIANGC" --dump-sema -o "$work/fold.sema" "$fold"
 grep -Fq 'core.func.constant_ref() #core.func.signature<@result,' "$work/fold.sema"

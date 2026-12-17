@@ -26,8 +26,8 @@
 [静态字节串](../../test/rebuild/check/direct_ir_comptime_data.jiang)在一次请求内共享只读地址。
 调用深度与执行步数按请求限制，失败定位到实际执行的操作。
 
-模块级 [`const` 初始化](../../test/rebuild/run/direct_ir_const.jiang)支持普通表达式和作为完整初值的
-`comptime { ... }`，两者都使用相同的求值区域。解析名称时区分模块前缀、常量和后续字段投影。
+模块级 [`const` 初始化](../../test/rebuild/run/direct_ir_const.jiang)是隐式求值区域，
+显式 `comptime { ... }` 可以作为子表达式。解析名称时区分模块前缀、常量和后续字段投影。
 `core.func.constant_ref` 持有声明签名，结果类型与声明一致，源码不能把常量当成无参函数调用。
 [求值请求](../../src/compiler/rebuild/evaluations.jiang)遇到未完成的常量时保存执行位置，转去求值其初值。
 如果读到仍在求值栈上的常量，在读取处报告 `recursive_const_initializer`。
@@ -44,7 +44,18 @@
 
 完整 `--check` 和发射均执行模块级块和所有常量初始化。语法、签名转储不触发求值。
 `--function` 只收集选中函数所引用的常量及其初值依赖。单函数转储不会额外输出这些依赖的函数体。
-当前入口还缺少局部常量、普通表达式中的独立求值块、泛型环境中的延迟求值和普通引用常量的重定位。
+[局部常量和显式求值块](../../test/rebuild/run/direct_ir_local_comptime.jiang)由
+`jiang.syntax.const` 和 `jiang.syntax.comptime` 保留区域边界。运行期函数中的最外层求值区域
+独立生成语义 IR，经过初始化与借用检查后进入同一个求值队列。捕获只通过已绑定的常量签名传递，
+读取运行期局部变量会报错。已在求值上下文中的嵌套块共享局部状态，提前返回只汇入本块出口。
+[选中函数检查](../../test/rebuild/run/direct_ir_local_const_call.jiang)同时收集被调函数的局部求值根。
+仅供求值的调用不进入运行期调用图。
+
+[语言设计](../language-design.md#编译期执行)允许后续计算读取已绑定聚合常量的成员，并限制局部存储逃逸。
+0.6.1 对读取前一条局部字符串常量的 `length` 和[借用捕获副本](../../test/rebuild/run/direct_ir_local_const_borrow.jiang)
+都报 `comptime_uninitialized_value`。新入口允许读取已完成的值，按需在当前求值任务内建立局部副本。
+[返回副本引用](../../test/rebuild/fail/direct_ir_local_const_escape.jiang)仍拒绝，诊断为 `borrowed_value_escape`。
+泛型参数依赖的延迟求值、`defer` 清理和普通引用常量的重定位仍待接入。
 [常量数组的局部切片](../../test/rebuild/run/direct_ir_const_view.jiang)可以在当前请求内读取，
 跨请求返回切片仍可能报告 `borrowed_value_escape` 或 `comptime_value_not_materializable`。
 
