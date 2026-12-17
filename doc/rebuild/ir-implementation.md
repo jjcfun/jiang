@@ -1897,7 +1897,12 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 `Self&`、`Self&!` 和 [`Self^`](../../test/rebuild/run/slice_self_owner.jiang) 分别构造共享视图、可写视图和拥有者。
 可写视图优先查找自身扩展，调用只读方法时收窄权限。[已借出的可写视图](../../test/rebuild/run/slice_self_order.jiang)
 作为接收者时遵循显式首参的求值与借用规则。显式扩展 `T[]&!` 的 `Self self` 消耗句柄。
-元素仍是类型形参时，所有权分析保留写操作，等实例化后再检查元素内部的借用写回。
+泛型定义先检查抽象位置。所有权方言记录写入值中仍依赖形参的类型，沿实际调用边绑定后，
+仅对携带借用的位置复核来源。[切片元素](../../test/rebuild/fail/slice_self_hidden.jiang)、
+[记录字段](../../test/rebuild/fail/specialization_projected_contract.jiang)和
+[跨层转发](../../test/rebuild/fail/direct_ir_view_write_forward.jiang)均须满足写回契约。
+对共享句柄调用 [`$.mut_ref()`](../../test/rebuild/fail/direct_ir_view_exclusive_forward.jiang)
+会在绑定后报告 `immutable_borrow_source`，即使变量本身允许重新赋值。
 
 [值调用](../../test/rebuild/run/pattern_layers.jiang)先查接收者自身的扩展，再查引用或拥有者所指类型。
 `extend Type: Trait` 检查需求签名和公开性，可复用固有方法或采用默认方法。
