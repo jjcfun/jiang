@@ -4,6 +4,8 @@
 #end
 
 import ir;
+import func;
+alias map = import "../../../support/map.jiang";
 import source;
 import aggregate;
 import loan_types;
@@ -114,12 +116,27 @@ public ir.Attribute path(ir.Context&! ctx, ir.Dialect d, Int index, Int leaf) {
     return ctx.attribute(d, "param", args[..]);
 }
 
+/// 回调契约只附着于相应的指针类型。外层位置 -1 表示返回值，非负值表示形参。
+public struct Callbacks: Movable {
+    map.WyHashMap<Int, list.ArrayList<ir.Parameter>> groups! = map.WyHashMap<Int, list.ArrayList<ir.Parameter>>();
+
+    public ir.Type bind(self, ir.Context&! ctx, ir.Dialect d, Int index, ir.Type t) {
+        guard self.groups.get(index) is .some(edges) && !edges.empty() else { return t; }
+        _ key = contract(ctx, d, edges.slice());
+        return func.with_contract(ctx, t, key);
+    }
+}
+
 struct Range: Copyable {
+    Int? callback = null;
     Int index;
     ir.Type t;
     Int start = 0;
     Int count;
     Bool forward_reference! = false;
+
+    /// 外层签名、返回的回调、各形参回调依次编号。
+    Int group(self) { return if self.callback is .some(owner) { owner + 2 } else { 0 }; }
 }
 
 Range? select(
@@ -146,8 +163,21 @@ Range? select(
                 && layouts.region(ctx, base, name) is .some(part) else { return null; }
             return Range(index = index, t = t, start = 1 + part.start, count = part.count);
         }
-        guard annotation is .some(attr) && source.TypeExpr.decode(ctx, attr) is .some(site)
-            && layouts.project(ctx, t, site, ctx.arguments(expr)[1..]) is .some(part) else { return null; }
+        guard annotation is .some(attr) && source.TypeExpr.decode(ctx, attr) is .some(site) else { return null; }
+        if (func.is_pointer(ctx, t)) {
+            _ parts = ctx.arguments(expr);
+            guard site.base is .application(_, names) && parts.length >= 2 && parts[1] is .attribute(name)
+                && names.index_of(ctx, ctx.attribute_name(name)) is .some(slot)
+                && func.component(ctx, t, slot) is .some(component) else { return null; }
+            if (parts.length == 2) {
+                _ count = if loan_types.referent(ctx, component) != null { 1 } else { layouts.count(component) };
+                return Range(callback = index, index = slot - 1, t = component, count = count);
+            }
+            guard names.child(ctx, slot) is .some(child)
+                && layouts.project(ctx, component, child, parts[2..]) is .some(part) else { return null; }
+            return Range(callback = index, index = slot - 1, t = component, start = part.start, count = part.count);
+        }
+        guard layouts.project(ctx, t, site, ctx.arguments(expr)[1..]) is .some(part) else { return null; }
         return Range(index = index, t = t, start = part.start, count = part.count);
     }
     _ count = if loan_types.referent(ctx, t) != null { 1 } else { layouts.count(t) };
@@ -206,7 +236,7 @@ Int? position(ir.Context& ctx, source.InputList inputs, ir.Attribute label) {
     return null;
 }
 
-enum Problem { unknown, empty, mismatch }
+enum Problem { unknown, empty, mismatch, crossed }
 
 /// product 的子项沿目标顺序排列。meet 的各分支共享同一个起点，且必须覆盖同样多的位置。
 Int@Problem lower_source(
@@ -217,15 +247,16 @@ Int@Problem lower_source(
     if (kind == .path) {
         guard select(ctx, method, inputs, result, layouts, origin) is .some(input)
             && input.index >= 0 else { throw Problem.unknown; }
+        if (input.callback != dest.callback) { throw Problem.crossed; }
         if (input.count == 0) { throw Problem.empty; }
         if (offset == 0 && connect_element(ctx, d, layouts, flows, input, dest)) { return dest.count; }
         if (offset + input.count > dest.count) { throw Problem.mismatch; }
         // 完整引用转发时，所指对象的借用随引用一起传递。显式 return.a 独立约束内部位置。
-        if dest.forward_reference && input.start == 0 && loan_types.referent(ctx, result) is .some(base)
+        if dest.forward_reference && input.start == 0 && loan_types.referent(ctx, dest.t) is .some(base)
             && loan_types.referent(ctx, input.t) == base {
-            _ n = layouts.count(result);
+            _ n = layouts.count(dest.t);
             connect(ctx, d, layouts, flows, Range(index = input.index, t = input.t, count = n),
-                Range(index = -1, t = result, count = n));
+                Range(index = -1, t = dest.t, count = n));
         } else {
             connect(ctx, d, layouts, flows, input, dest, offset);
         }
@@ -271,7 +302,8 @@ Bool forward_parameter(
 /// 默认契约按非空参数根计数，显式空契约也会覆盖默认来源。
 @life()
 public Contract resolve(
-    ir.Context&! ctx, ir.Dialect d, source.Method method, ir.Type[]& inputs, ir.Type result, shapes.Table& layouts
+    ir.Context&! ctx, ir.Dialect d, source.Method method, ir.Type[]& inputs, ir.Type result, shapes.Table& layouts,
+    Callbacks&! callbacks
 ) {
     _ output = layouts.count(result);
     _ flows! = list.ArrayList<ir.Parameter>();
@@ -280,7 +312,7 @@ public Contract resolve(
     if method.lifetime_attr is .some(annotation) {
         _ count = ctx.arguments(annotation).length / 2;
         _ targets! = list.ArrayList<Range>();
-        Bool projected! = false;
+        _ projected! = map.WyHashMap<Int, Bool>();
         for Int i in 0..count {
             guard ctx.arguments(annotation)[i * 2] is .attribute(target)
                 && select(ctx, method, inputs, result, layouts, target) is .some(dest) else {
@@ -288,12 +320,13 @@ public Contract resolve(
             }
             if (dest.count == 0) { return .invalid("empty_lifetime_contract_position"); }
             for previous in targets.slice() {
-                if (previous.index == dest.index && previous.start < dest.start + dest.count
+                if (previous.callback == dest.callback && previous.index == dest.index
+                    && previous.start < dest.start + dest.count
                     && dest.start < previous.start + previous.count) {
                     return .invalid("duplicate_life_target");
                 }
             }
-            if (dest.index < 0 && dest.start > 0) { projected = true; }
+            if (dest.index < 0 && dest.start > 0) { projected.set(dest.group(), true); }
             targets.add(dest);
         }
         for Int i in 0..count {
@@ -301,9 +334,13 @@ public Contract resolve(
                 return .invalid("invalid_lifetime_name");
             }
             _ dest! = targets.get(i);
-            dest.forward_reference = dest.index < 0 && !projected && output > 1;
-            _ width = try lower_source(ctx, d, method, inputs, result, layouts, flows$.mut_ref(), dest, origin, 0)
+            dest.forward_reference = dest.index < 0 && !projected.has(dest.group()) && layouts.count(dest.t) > 1;
+            list.ArrayList<ir.Parameter>&! edges = if dest.callback is .some(owner) {
+                callbacks.groups.get_or_insert(owner, list.ArrayList<ir.Parameter>())
+            } else { flows$.mut_ref() };
+            _ width = try lower_source(ctx, d, method, inputs, result, layouts, edges, dest, origin, 0)
                 catch error {
+                    if (error == .crossed) { return .invalid("invalid_callable_lifetime_constraint"); }
                     if (error == .unknown) { return .invalid("invalid_lifetime_name"); }
                     if (error == .empty) { return .invalid("empty_lifetime_contract_position"); }
                     return .invalid("incompatible_lifetime_shapes");

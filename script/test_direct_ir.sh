@@ -70,6 +70,10 @@ cases+="|fail/pointer_write_(bad_return|dead_field|dead_return|expired|mismatch|
 cases+="|fail/pointer_write_(overwrite|recursive|unsafe|wrong_bound)"
 cases+="|run/pointer_write_(alias|bound|branch|cleared|conditional|effect|exchange|explicit)"
 cases+="|run/pointer_write_(later|method|ordered|read|static)"
+cases+="|fail/named_callback_(cross|dead|duplicate|empty|erased|storage|unknown|unsafe|write)"
+cases+="|fail/named_callback_(wrong_bound|wrong_return|wrong_source)"
+cases+="|run/named_callback_(apply|bounds|closure|effect|field|forward|generic|infer|pair|returned|scalar)"
+cases+="|fail/pointer_write_(expired_forward|hold|inside)|run/pointer_write_template"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"
@@ -252,6 +256,8 @@ cases+="|constant/fail/const_array_(negative|bool|runtime_shadow)"
 cases+="|constant/run/const_array_(generic_local|generic_sentinel|nested_dependency|type_argument)"
 cases+="|constant/run/const_nested_type_argument|function/check/mutable_binding_not_in_signature"
 cases+="|function/run/(function_pointer_overload|self_method_function_pointer)"
+cases+="|lifetime/fail/(callback_contract_only_overload|rawfn_named_lifetime_contract_mismatch)"
+cases+="|lifetime/check/imported_explicit_empty_lifetime_contract|constant/fail/global_const_indirect_recursion"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 # 被调值由语法 IR 的首个输入提供。编译期和运行期共用指针签名。

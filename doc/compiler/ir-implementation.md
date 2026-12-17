@@ -30,7 +30,21 @@
 0.6.1 也拒绝返回局部借用，但允许后一个用例改写新来源。新入口在写入处报告 `mutable_borrow_conflict`。
 当外层函数和回调都存在重载时，0.6.1 拒绝[唯一可行组合](../../test/rebuild/run/fn_effect_match.jiang)，
 却接受[两组均可行](../../test/rebuild/fail/fn_effect_select.jiang)的调用。新入口逐个候选核对回调类型与调用权限，
-只有唯一最佳组合才取址。具名回调的嵌套生命周期约束、匿名函数和捕获环境仍待接入。
+只有唯一最佳组合才取址。
+
+[具名回调](../../test/rebuild/run/named_callback_pair.jiang)的生命周期在声明时按回调分组，
+`cb.r: cb.b` 只约束该指针内部的结果和形参，`return: y` 约束外层函数。名称只用于解析，
+转发时可以[重新命名](../../test/rebuild/run/named_callback_forward.jiang)，不能
+[跨回调引用](../../test/rebuild/fail/named_callback_cross.jiang)或
+[仅凭契约重载](../../test/lang/lifetime/fail/callback_contract_only_overload.jiang)。
+返回的回调用 [`return.r: return.b`](../../test/rebuild/run/named_callback_returned.jiang) 描述自己的来源。
+泛型实例按实际布局重算回调的物理位置，试配、签名和函数体采用同一份绑定结果。
+
+0.6.1 拒绝[特化为纯值](../../test/rebuild/run/named_callback_scalar.jiang)的回调和
+[回调参数的字段来源](../../test/rebuild/run/named_callback_field.jiang)。
+新入口在纯值实例中消除空契约，保留字段来源和[转发的写回](../../test/rebuild/run/pointer_write_template.jiang)。
+[转发后修改新来源](../../test/rebuild/fail/pointer_write_hold.jiang)时，0.6.1 先报告契约名无效，
+新入口能定位到冲突的写入。匿名函数和捕获环境仍待接入。
 
 [顶层求值块](../../test/rebuild/run/direct_ir_comptime.jiang)在语法 IR 中带有 `comptime` 标记。
 块内的局部绑定、调用和控制流共用函数的语义与所有权检查。检查结束后移除临时签名，
