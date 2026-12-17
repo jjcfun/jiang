@@ -23,6 +23,12 @@
 | `T` 包含多个引用 | 保留字段路径与公开生命周期关系 | 展开每个借用来源，重查读写冲突和逃逸 |
 | `T` 需要析构 | 记录清理时机和被移动的路径 | 选择具体析构，检查所有退出路径 |
 
+泛型调用先匹配显式类型和实参，缺少绑定时再查询[结果的期望类型](../../test/rebuild/run/direct_ir_result_context.jiang)。
+对 [`R? absent<U, R>(U& x)`](../../test/rebuild/run/specialization_narrow.jiang)，可选值的标签不携带借用。
+默认契约以唯一引用根 `x` 为来源，随 `R` 展开。绑定为 `Int` 时返回值没有借用位置，
+绑定为引用时仍须拒绝[局部来源逃逸](../../test/rebuild/fail/direct_ir_result_escape.jiang)。
+若 `U&` 绑定为切片，首位表示切片地址，之后的位置属于元素内部的借用。
+
 [取址表达式](../../test/rebuild/run/specialization_reborrow.jiang)在实参绑定后可能变成重借用或堆对象投影。
 已有引用执行 `x$.ref()` 不再增加引用层。定义检查按符号借用类型归组，沿 SSA 使用链检查同型值的用途。
 `jiang.ownership` 绑定目标，`jiang.sema` 按调用位置区分推导和显式实参。
