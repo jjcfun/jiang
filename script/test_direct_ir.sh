@@ -50,6 +50,9 @@ cases="$cases|fail/constructor_(unused_default|value)|fail/initlife_[^/]*|init_i
 cases="$cases|assertion_(arity|duplicate|missing|type|unknown|empty|generic|shadow)"
 cases="$cases|direct_ir_api_[^/]*/main|package_export_(alias|signature)/main"
 cases="$cases|surface_(alias|bound|condition|input|negative|output|parameter|parent|requirement)/main"
+cases="$cases|fail/sum_(broadcast|cell_escape|change_escape|dangling|dependency|enum_loop_escape|flat|hidden)"
+cases="$cases|fail/sum_(missing|unknown|wrong_case|wrong_parameter)|fail/generic_sum_(escape|mixed_invalid)"
+cases="$cases|run/generic_sum_(forward|mixed|region)"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"
@@ -199,6 +202,12 @@ cases="$cases|nominal/fail/(payload_)?enum_duplicate_discriminant|nominal/fail/r
 cases="$cases|nominal/fail/payload_enum_(constructor_type_mismatch|pattern_type_mismatch|underlying_type)"
 cases="$cases|nominal/run/payload_enum_discriminant_conversion|function/run/large_enum_(array_copy|by_value)"
 cases="$cases|ownership/check/(enum_default_copyable|payload_enum_borrow_pattern)|package/check/payload_enum_lib/lib"
+cases="$cases|lifetime/check/(enum_adt_region_field_binding|payload_enum_region_field_binding|field_region_vector_bindings)"
+cases="$cases|lifetime/fail/(enum_adt|payload_enum)(_tuple)?(_payload)?_local_escape"
+cases="$cases|lifetime/fail/(enum_array_slice_payload_escape|generic_outlives_product_binding)"
+cases="$cases|lifetime/check/inferred_region_(shape|empty_position)|lifetime/fail/invalid_inferred_region_source"
+cases="$cases|lifetime/fail/inferred_region_(default_escape|empty_position_mismatch)"
+cases="$cases|lifetime/fail/field_life_(expression_self_not_allowed|meet_shape_mismatch)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 # 入口按模块角色引用确切声明。普通 main 和其他角色没有运行期可达边时不应发射。

@@ -366,7 +366,7 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 [名义枚举](../../src/compiler/dialect/jiang/sema/enums.jiang)沿类型依赖发起 `enum_layout` 请求。
 无载荷时使用 `core.aggregate.tag`，有载荷时使用 `core.aggregate.sum`。每个候选对应一条记录。
 构造和匹配共享成员表，按声明顺序定位载荷，按底层整数值比较判别值。默认存储为 `Int32`，
-显式整数标签保留符号和位宽。编译期表达式、枚举内方法、显式区域和析构仍待接入。
+显式整数标签保留符号和位宽。编译期表达式、枚举内方法和析构仍待接入。
 [泛型枚举](../../test/rebuild/run/direct_ir_enum_generic.jiang)在标签上保留与结构体相同的实例键，
 重复使用同一形参的载荷共享公开生命周期位置。实例化和跨包调用均沿用泛型函数的处理流程。
 整数枚举默认可复制，带载荷的枚举需声明 `Copyable`，不可复制的载荷须用借用模式访问。
@@ -390,8 +390,19 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 初始化和借用检查先于向 `core.mem` 的转换。当前支持按值结构体和元组的字段读写。显式构造器支持默认参数与逐字段初始化。
 
 直接引用支持 `T&`、`T&!`、`$.ref()`、`$.mut_ref()`、`$.get()` 和 `$.set()`。取址时为局部值保留存储。
-[生命周期布局](../../src/compiler/dialect/jiang/sema/shapes.jiang)在类型完成时组合子项。结构体可用 `@region`
-和字段 `@life` 指定公开位置，支持按序、具名绑定与覆盖关系。覆盖允许传递和成环。
+[生命周期布局](../../src/compiler/dialect/jiang/sema/shapes.jiang)在类型完成时组合子项。结构体和带载荷的枚举
+共用 `@region` 的公开位置、覆盖关系与泛型替换。覆盖允许传递和成环。枚举按候选声明顺序保留物理位置，
+各候选的 `@life` 可以重新排列位置或共享来源。无借用字段不占位置。对含两个位置的记录和一个引用，
+`@life((a, b), c)` 分别指定三个来源，`@life(a, c)` 将记录的两个位置都绑定到 `a`。
+[泛型区域](../../test/rebuild/run/direct_ir_enum_life_default.jiang)按实际类型展开宽度。
+`@region(anchor, value: T = anchor)` 允许位置绑定省略末尾的 `value`，由 `anchor` 填充各位置。
+具名绑定仍要求完整。空位置用 `()` 显式保序。字段来源的交集表达式尚未完整接入。
+
+与 0.6.1 有两处差异。可选值的空候选不携带借用，故允许通过
+[`input.b`](../../test/rebuild/run/direct_ir_enum_life_named.jiang)选择内层枚举公开位置，
+声明 [`b: a`](../../test/rebuild/fail/direct_ir_enum_life_dependent.jiang) 时仍检查来自 `a` 的借用。
+数组变量作为切片载荷实参时沿用显式切片借用规则，在最后一次读取前
+[改写原数组](../../test/rebuild/fail/direct_ir_enum_life_slice_write.jiang)会报告 `mutable_borrow_conflict`。
 [签名契约](../../src/compiler/dialect/jiang/sema/life.jiang)把公开位置转换成物理借用位置之间的边。
 省略 `@life` 且返回值携带借用时，按非空输入根计数。一个多 region 的结构体只算一个根。
 显式 `@life()` 不推断返回来源。同一契约内的目标位置不能重叠。来源 `(a, b)` 按顺序拼接，
