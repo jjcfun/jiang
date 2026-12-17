@@ -1002,6 +1002,14 @@ if "$JIANGC" --function twice --check "$demand" 2>"$work/missing"; then exit 1; 
 grep -Fq 'direct_ir_alias_missing.jiang:5:13' "$work/missing"
 grep -Fq 'unresolved_type' "$work/missing"
 "$JIANGC" --function main --check test/rebuild/fail/direct_ir_alias_cycle.jiang
+# 从声明图恢复泛型声明与 Trait 需求。默认实参的辅助函数无需实现，真正缺失的方法仍应报错。
+"$JIANGC" --dump-resolution -o "$work/headers" test/rebuild/run/direct_ir_tdefault_args.jiang
+grep -Fq '#core.generic.declaration<@read, @read::@T>' "$work/headers"
+grep -Fq '#core.func.signature<@<types>::@Read::@answer,' "$work/headers"
+if "$JIANGC" --dump-resolution -o "$work/absent" test/rebuild/fail/conformance_missing.jiang 2>"$work/required"; then
+  exit 1
+fi
+grep -Fxq 'missing_trait_method_impl' "$work/required"
 places=test/rebuild/run/direct_ir_places.jiang
 "$JIANGC" --dump-resolution -o "$work/aliases" "$places"
 test "$(grep -c 'jiang.sema.alias_bound(' "$work/aliases")" = 2
