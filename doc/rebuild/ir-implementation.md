@@ -1183,6 +1183,9 @@ done
   共享引用允许通过原位置直接更新值，但仍会阻止新的独占借用。经父引用写入需等待子引用的最后一次使用。
 - [共享引用位置](../../test/rebuild/run/loan_slot.jiang)和[独占引用位置](../../test/rebuild/run/origin_exclusive.jiang)
   按控制流连接读取点可达的写入版本。`reborrow_slot` 临时使用独占权限，转交绑定用 `move`。
+  初始化检查前，沿单次使用的块参数追踪 [if](../../test/rebuild/fail/origin_branch_move.jiang) 和
+  [switch](../../test/rebuild/fail/origin_switch_move.jiang) 的结果。若最终转移独占引用或切片，
+  在对应分支将源位置的读取改为移动。临时传参结束后仍可继续使用原句柄。
   整值覆盖截断旧来源，循环重新执行定义也结束上一轮的值。来源唯一时可区分不同静态字段，动态下标与切片区间按可能重叠处理。
 - [词法作用域](../../test/rebuild/run/capture_scope.jiang)在首次转换前检查。前端记录每个块构图时产生的操作范围
   和所属存储。不可变绑定需要取址时，物化位置跟随原绑定。借用分析沿使用链检查来源是否已离开作用域。

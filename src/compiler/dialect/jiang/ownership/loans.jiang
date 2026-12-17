@@ -501,7 +501,9 @@ public ir.OperationName define_transfer(ir.Context&! ctx, ir.Dialect d, ir.Type 
     return ctx.define(d, name, .effectful, value[..], value[..], verifier = check)$.some();
 }
 
-public enum Problem { escape, forbidden, write_source, constraint, conflict, move_conflict, moved, unsupported }
+public enum Problem {
+    escape, forbidden, write_source, constraint, conflict, move_conflict, moved, projection, partial_drop, unsupported
+}
 
 public struct Issue: Copyable {
     public ir.Location location;
@@ -520,6 +522,8 @@ public struct Issue: Copyable {
             .conflict => "mutable_borrow_conflict",
             .move_conflict => "move_borrow_conflict",
             .moved => "use_after_move",
+            .projection => "projection_move_not_allowed",
+            .partial_drop => "partial_move_from_deinit_type",
             .unsupported => "unsupported_access",
         };
     }
@@ -554,6 +558,7 @@ ir.Operation? next_use(ir.Body& body, ir.Value v, ir.Operation access) {
     for Int i in 0..size { seen.add(false); }
     _ definition = body.definition(v);
     ir.Operation? cursor! = body.next(access);
+    for Int i in 0..body.successor_count(access) { pending.add(body.successor(access, i).index); }
     while cursor != null || pending.len() != 0 {
         if (cursor == null) {
             _ state = pending.pop();
@@ -568,6 +573,66 @@ ir.Operation? next_use(ir.Body& body, ir.Value v, ir.Operation access) {
         if definition is .result(d, _) && d == op { cursor = null; continue; }
         for Int i in 0..body.input_count(op) { if (body.input(op, i) == v) { return op; } }
         for Int i in 0..body.successor_count(op) { pending.add(body.successor(op, i).index); }
+    }
+    return null;
+}
+
+/// 条件表达式的结果沿单后继跳转交给块参数。只跨越唯一使用的转发链，调用和重借用均终止查找。
+Bool consumed(ir.Context& ctx, ir.Body& body, Ops ops, ir.Value value) {
+    ir.Value current! = value;
+    for Int i in 0..body.value_count() {
+        guard body.first_use(current) is .some(index) else { return false; }
+        _ edge = body.use_at(index);
+        if (edge.next != null) { return false; }
+        _ op = edge.user;
+        if (ops.moves(ctx.prototype(body.name(op)))) { return true; }
+        if (body.successor_count(op) != 1) { return false; }
+        _ offset = ctx.signature(body.name(op)).inputs;
+        if (edge.position < offset) { return false; }
+        current = body.argument(body.successor(op, 0), edge.position - offset);
+    }
+    return false;
+}
+
+/// 确定转移发生的原位置，交给初始化分析处理字段、覆盖和循环回边。
+public Issue? resolve_transfers(ir.Context&! ctx, ir.Body&! body, Ops ops) {
+    ir.Attribute[0] empty = [];
+    for Int i in 1..body.operation_count() {
+        _ op = body.operation(i);
+        if (body.successor_count(op) == 1) {
+            _ target = body.successor(op, 0);
+            _ offset = ctx.signature(body.name(op)).inputs;
+            for Int j in 0..body.argument_count(target) {
+                _ arg = body.argument(target, j);
+                if (writable(ctx, body.type_of(arg)) != true || !consumed(ctx, body, ops, arg)) { continue; }
+                _ input = body.input(op, offset + j);
+                if body.first_use(input) is .some(edge) && body.use_at(edge).next == null { continue; }
+                if next_use(body, input, op) is .some(user) {
+                    return Issue(location = body.location(user), problem = .moved);
+                }
+            }
+            continue;
+        }
+        if (ctx.prototype(body.name(op)) != ops.effects.reborrow_slot
+            || !consumed(ctx, body, ops, body.result(op))) { continue; }
+        _ source = body.input(op, 0);
+        ir.Value root! = source;
+        while body.definition(root) is .result(def, _) && ctx.prototype(body.name(def)) == ops.effects.field {
+            root = body.input(def, 0);
+            _ parent = place.element_type(ctx, ops.places, body.type_of(root))$.some();
+            if (sema.shapes.destructor(ctx, parent) != null) {
+                return Issue(location = body.location(op), problem = .partial_drop);
+            }
+        }
+        guard body.definition(root) is .result(def, _) && ops.slots.declares(ctx.prototype(body.name(def))) else {
+            return Issue(location = body.location(op), problem = .projection);
+        }
+        ir.Type[1] input = [body.type_of(source)];
+        ir.Type[1] output = [body.type_of(body.result(op))];
+        _ move = ctx.specialize(ops.effects.take$.some(), input[..], output[..]);
+        if (!body.refine(ctx, op, move, empty[..])) {
+            return Issue(location = body.location(op), problem = .unsupported);
+        }
     }
     return null;
 }
@@ -1831,6 +1896,12 @@ struct Graph: Movable {
             if ((live & bit) == 0) { continue; }
             _ view = views[i];
             if (liveness.contains(path, view)) { continue; }
+            // 同一独占槽的重复读取仍使用该句柄。独立派生的子借用和调用实参另行检查。
+            if !access.write && start == null && body.definition(view.value) is .result(load, _)
+                && ctx.prototype(body.name(load)) == ops.effects.reborrow_slot
+                && self.slot_read(ctx, body, ops, path) is .some(read)
+                && ctx.prototype(body.name(read)) == ops.effects.reborrow_slot
+                && body.input(read, 0) == body.input(load, 0) { continue; }
             if body.definition(view.value) is .result(op, _) && op == access.op { continue; }
             _ t = access_type(ctx, body.type_of(view.value), view.leaf);
             _ hidden = self.erased(ctx, t);
