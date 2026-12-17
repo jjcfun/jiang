@@ -1117,6 +1117,27 @@ grep -Fq 'jiang.syntax.continue()' "$work/flow.syntax"
 grep -Fq 'core.cf.cond_br(' "$work/flow.sema"
 grep -Fq 'core.cf.br()' "$work/flow.sema"
 if grep -Fq 'jiang.syntax.' "$work/flow.sema"; then exit 1; fi
+# 同批文件的完成顺序不得影响符号编号和首个诊断。后发现的文件先结束时也沿用导入顺序。
+batch="$work/file_batch"
+mkdir -p "$batch"
+cat >"$batch/main.jiang" <<'END'
+alias first = import "./first.jiang";
+alias second = import "./second.jiang";
+Int main() { first.read() + second.read() }
+END
+printf 'public Int read() { 20 }\n' >"$batch/first.jiang"
+printf 'public Int read() { 22 }\n' >"$batch/second.jiang"
+"$JIANGC" --dump-core -o "$batch/before.ir" "$batch/main.jiang"
+"$JIANGC" --dump-core -o "$batch/after.ir" "$batch/main.jiang"
+cmp "$batch/before.ir" "$batch/after.ir"
+awk 'BEGIN { for (i=0; i<2048; ++i) print "// padding" }' >>"$batch/first.jiang"
+printf "Int bad() { 'abc' }\n" >>"$batch/first.jiang"
+printf 'Int bad() { "unterminated\n' >>"$batch/second.jiang"
+if "$JIANGC" --check "$batch/main.jiang" >"$batch/issues" 2>&1; then exit 1; fi
+grep -Fq 'first.jiang:' "$batch/issues"
+grep -Fq 'invalid_char_literal' "$batch/issues"
+if grep -Fq 'second.jiang:' "$batch/issues"; then exit 1; fi
+
 cycle=test/rebuild/check/direct_ir_recursion.jiang
 "$JIANGC" --emit-llvm -o "$work/cycle.ll" "$cycle"
 test "$(grep -c '^define internal ' "$work/cycle.ll")" = 3

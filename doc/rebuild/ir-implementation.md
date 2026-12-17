@@ -18,6 +18,11 @@
 检查单个函数时，按需绑定类型别名与被调函数的签名。`--dump-resolution` 显示解析结果。
 完整检查覆盖全部已加载文件的声明和函数体。
 
+[文件收集](../../src/compiler/rebuild/inputs.jiang)在有多个待扫描文件且有多个可用处理器时，
+每批最多为每个可用处理器分配一个文件。任务只借用本批源码，独占词法符号、token 和扫描诊断。
+全部回收后按导入发现顺序解析，保持首个错误、声明编号和输出顺序稳定。
+单文件和清单直接扫描。构造语法 IR、登记声明和语义转换仍在同一任务中完成。
+
 泛型函数调用和[局部记录构造](../../test/rebuild/run/direct_ir_record_predicate_forward.jiang)共用常量条件检查。
 `@where` 中尚未确定的常量等式沿调用边替换，[未发射的调用](../../test/rebuild/fail/direct_ir_record_predicate_forward.jiang)
 也要验证。局部记录无需出现在函数签名中。
