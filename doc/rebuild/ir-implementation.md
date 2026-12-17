@@ -18,6 +18,15 @@
 检查单个函数时，按需绑定类型别名与被调函数的签名。`--dump-resolution` 显示解析结果。
 完整检查覆盖全部已加载文件的声明和函数体。
 
+泛型定义保留已检查的 IR 和词法作用域。实例替换类型并确定复制或移动后，
+[清理规划](../../src/compiler/rebuild/cleanup.jiang)按具体类型生成析构操作。
+[分支移出](../../test/rebuild/run/specialization_cleanup.jiang)后只清理仍由当前函数持有的值。
+定长数组按[静态移出路径](../../test/rebuild/run/specialization_array_composite_drop.jiang)拆分，
+连续区间使用逆序循环，[嵌套数组字段](../../test/rebuild/run/direct_ir_generic_array_drop.jiang)同样处理。
+[动态下标移出](../../test/rebuild/fail/specialization_array_drop_index.jiang)仍报 `projection_move_not_allowed`。
+编译期结果递归导出时复用存储的生存期检查，
+[聚合中的失效局部地址](../../test/rebuild/fail/drop_ptr_escape.jiang)报 `comptime_invalid_pointer`。
+
 [拥有指针](../../test/rebuild/run/heap_value.jiang)在类型解析时保留为 `core.mem.box<T>`。
 `new` 接收[初始化目标的元素类型](../../test/rebuild/run/direct_ir_box_literal.jiang)，
 `_ q = p` 转移句柄，读取和借用则使用堆位置。
