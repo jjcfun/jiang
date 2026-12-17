@@ -717,7 +717,14 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 [名义枚举](../../src/compiler/dialect/jiang/sema/enums.jiang)沿类型依赖发起 `enum_layout` 请求。
 无载荷时使用 `core.aggregate.tag`，有载荷时使用 `core.aggregate.sum`。每个候选对应一条记录。
 构造和匹配共享成员表，按声明顺序定位载荷，按底层整数值比较判别值。默认存储为 `Int32`，
-显式整数标签保留符号和位宽。声明中的普通函数调用、布局表达式和枚举内方法仍待接入。
+显式整数标签保留符号和位宽。[判别值表达式](../../test/lang/nominal/run/enum_comptime_discriminant.jiang)
+在声明作用域内进入共享编译期求值流程。引用成员时只请求该成员依赖的初值，
+支持[前向引用](../../test/lang/nominal/run/enum_comptime_forward.jiang)，
+由求值任务检测[循环](../../test/lang/nominal/fail/enum_comptime_implicit_cycle.jiang)。
+枚举声明还会检查所有未引用成员的范围和重复值。
+[跨模块的常量实参](../../test/rebuild/run/direct_ir_enum_module_arg.jiang)沿用值路径解析，
+[清理分支](../../test/rebuild/run/direct_ir_enum_computed_drop.jiang)按实例读取判别值。
+依赖泛型类型布局的表达式和枚举内方法仍待接入。
 [依赖整数常量形参的判别值](../../test/rebuild/run/specialization_enum_layout.jiang)保留实参位置和递增量。
 沿调用边替换实参时，先求出[具名常量](../../test/rebuild/run/direct_ir_enum_forward_negative.jiang)，
 再按底层类型检查[溢出](../../test/rebuild/fail/specialization_enum_range.jiang)
