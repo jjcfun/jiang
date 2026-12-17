@@ -74,6 +74,9 @@ cases+="|fail/named_callback_(cross|dead|duplicate|empty|erased|storage|unknown|
 cases+="|fail/named_callback_(wrong_bound|wrong_return|wrong_source)"
 cases+="|run/named_callback_(apply|bounds|closure|effect|field|forward|generic|infer|pair|returned|scalar)"
 cases+="|fail/pointer_write_(expired_forward|hold|inside)|run/pointer_write_template"
+cases+="|run/lambda_(eval|mutable|nested)|run/named_callback_lambda|fail/named_callback_wrong_lambda"
+cases+="|fail/lambda_(borrow|capture_callback|capture_nested|capture_self|capture_shadow|capture_write)"
+cases+="|fail/lambda_(comptime_capture|duplicate|escape|missing|optional|writeback)"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"
@@ -258,7 +261,19 @@ cases+="|constant/run/const_nested_type_argument|function/check/mutable_binding_
 cases+="|function/run/(function_pointer_overload|self_method_function_pointer)"
 cases+="|lifetime/fail/(callback_contract_only_overload|rawfn_named_lifetime_contract_mismatch)"
 cases+="|lifetime/check/imported_explicit_empty_lifetime_contract|constant/fail/global_const_indirect_recursion"
+cases+="|function/run/lambda_rawfn|constant/run/global_const_indirect_call"
+cases+="|function/fail/lambda_(arity|expected_type_required|rawfn_captures|rawfn_implicit_capture|return_type_mismatch)"
+cases+="|function/fail/lambda_capture_(initializer_removed|requires_name|type_removed)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
+
+# 匿名函数必须从语法区域下降为独立函数，和普通函数共用取址操作。
+for stage in syntax sema core llvm; do
+    "$JIANGC" "--dump-$stage" -o "$work/lambda.$stage" test/rebuild/run/named_callback_lambda.jiang
+done
+grep -q 'jiang.syntax.lambda()' "$work/lambda.syntax"
+grep -q 'jiang.sema.func().*<lambda[.]' "$work/lambda.sema"
+grep -q 'core.func.address().*<lambda[.]' "$work/lambda.core"
+grep -q 'llvm.func().*<lambda[.]' "$work/lambda.llvm"
 
 # 被调值由语法 IR 的首个输入提供。编译期和运行期共用指针签名。
 callback=test/rebuild/run/raw_fn_eval.jiang

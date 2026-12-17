@@ -44,7 +44,15 @@
 [回调参数的字段来源](../../test/rebuild/run/named_callback_field.jiang)。
 新入口在纯值实例中消除空契约，保留字段来源和[转发的写回](../../test/rebuild/run/pointer_write_template.jiang)。
 [转发后修改新来源](../../test/rebuild/fail/pointer_write_hold.jiang)时，0.6.1 先报告契约名无效，
-新入口能定位到冲突的写入。匿名函数和捕获环境仍待接入。
+新入口能定位到冲突的写入。
+
+[非捕获匿名函数](../../test/lang/function/run/lambda_rawfn.jiang)由 `jiang.syntax.lambda` 保存参数名和函数体区域。
+期望的 `RawFn` 提供参数与返回类型、调用权限和借用契约。语义转换建立独立函数体，复用函数取址与所有权检查。
+[具名回调](../../test/rebuild/run/named_callback_lambda.jiang)在编译期和运行期使用同一份函数体。
+[返回错误来源](../../test/rebuild/fail/named_callback_wrong_lambda.jiang)和
+[写回后修改新来源](../../test/rebuild/fail/lambda_writeback.jiang)都会被拒绝。
+0.6.1 在写回用例中先拒绝契约名，在[捕获局部回调](../../test/rebuild/fail/lambda_capture_callback.jiang)时报告调用参数数量错误。
+新入口分别报告借用冲突和非法捕获。泛型定义内部的匿名函数、尾随语法及 `Fn` 捕获环境仍待接入。
 
 [顶层求值块](../../test/rebuild/run/direct_ir_comptime.jiang)在语法 IR 中带有 `comptime` 标记。
 块内的局部绑定、调用和控制流共用函数的语义与所有权检查。检查结束后移除临时签名，
