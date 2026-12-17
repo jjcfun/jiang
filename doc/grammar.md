@@ -521,7 +521,10 @@ enum_member <- member_modifier* (nominal_decl / method_decl)
 
 `enum [T]` 的 `T` 必须是具体整数类型；未写 `T` 时默认使用 `Int32`。
 旧的 `enum(T)` options 形式不再保留。
-未显式指定值的 enum case 从 `0` 开始递增；显式值目前只接受整数 literal，包括负整数字面量。
+首个成员省略判别值时取 `0`，后续省略时取上一项的值加一。
+显式判别值是编译期整数表达式。泛型枚举可以引用整数常量形参，
+例如 `enum [UInt8] Level<N: const Int> { first = N, next }`。
+每个具体实例的所有判别值都必须在底层整数类型的范围内且互不重复。
 带 payload 的 enum 是 tagged sum type，并保留整数底层类型、隐式递增值和显式 discriminant。
 enum 值通过目标整数类型构造表达式转换，例如 `Int(Mode.read)`。无 payload 整数 enum
 保留 `Type.init?(integer)`，并在整数不匹配任何 case 时返回 `.none`。

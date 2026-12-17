@@ -5,8 +5,11 @@
 
 import ir;
 import arith;
+import func;
 import aggregate;
 import source;
+alias params = import "./parameters.jiang";
+alias numeric = import "./numeric.jiang";
 alias operators = import "./operators.jiang";
 alias constraints = import "./constraints.jiang";
 alias shapes = import "./shapes.jiang";
@@ -16,13 +19,60 @@ alias list = import "../../../support/list.jiang";
 alias map = import "../../../support/map.jiang";
 alias small = import "../../../support/small_vector.jiang";
 
+public alias Constants = map.WyHashMap<Int, params.ConstArg>;
 public alias Table = map.WyHashMap<Int, State>;
 
 public struct Member: Copyable {
     public ir.Attribute name;
     public Int index;
-    public UInt64 bits;
+    // 当 base 指向常量实参时，bits 表示从该成员起的递增量。
+    UInt64 bits;
+    Int? base = null;
     public source.TypeList? fields;
+
+    params.ConstArg? argument(self, ir.Context& ctx, ir.Type t) {
+        guard self.base is .some(i) && aggregate.applied(ctx, t) is .some(key) else { return null; }
+        return params.ConstArg.decode(ctx, ctx.arguments(key)[i + 1]);
+    }
+
+    /// 先检查原值的符号和范围，再按存储位宽递增。负数跨过零时允许位模式回绕。
+    public UInt64? value(self, ir.Context& ctx, ir.Type t, Constants&? constants = null) {
+        if (self.base == null) { return self.bits; }
+        guard self.argument(ctx, t) is .some(actual) else { return null; }
+        params.ConstArg arg! = actual;
+        if actual.initializer(ctx) is .some(sig) {
+            guard constants is .some(values) && func.symbol(ctx, sig) is .some(key)
+                && values.get(key.index) is .some(value) else { return null; }
+            arg = value$.get();
+        }
+        guard arg.bits(ctx) is .some(raw)
+            && arith.IntegerType.decode(ctx, arg.t) is .some(source_type)
+            && aggregate.tag_of(ctx, t) is .some(tag)
+            && arith.IntegerType.decode(ctx, tag.storage) is .some(target) else { return null; }
+        if (source_type.signed && raw >= source_type.high_bit()) {
+            _ magnitude = source_type.mask() - raw + 1;
+            if (!target.signed || magnitude > target.high_bit()) { return null; }
+            if (self.bits < magnitude) { return target.mask() - (magnitude - self.bits) + 1; }
+            _ positive = self.bits - magnitude;
+            return if positive <= target.max_value() { positive } else { null };
+        }
+        if (raw > target.max_value() || self.bits > target.max_value() - raw) { return null; }
+        return raw + self.bits;
+    }
+
+    /// 形参读取由实例化绑定。转换和递增只作用于已经验证范围的判别值。
+    public ir.Value read(
+        self, ir.Context&! ctx, numeric.Ops numbers, ir.Body&! out, ir.Block block, ir.Type t, ir.Location loc
+    ) {
+        _ storage = aggregate.tag_of(ctx, t)$.some().storage;
+        if self.value(ctx, t) is .some(bits) { return numbers.constant(ctx, out, block, storage, bits, loc); }
+        _ param = self.argument(ctx, t)$.some();
+        _ raw = param.read(ctx, out, block, loc);
+        _ base = numeric.cast(ctx, out, numbers.math.intcast, block, raw, storage, loc);
+        if (self.bits == 0) { return base; }
+        ir.Value[2] pair = [base, numbers.constant(ctx, out, block, storage, self.bits, loc)];
+        return numbers.calculate(ctx, out, block, numbers.math.addi, pair[..], loc);
+    }
 
     public Int count(self) {
         if self.fields is .some(items) { return items.count; }
@@ -45,13 +95,46 @@ public struct Definition: Copyable {
 
 public struct State: Movable {
     public Definition definition;
+    public Bool dependent! = false;
     public ir.Operation? query! = null;
     public list.ArrayList<Member> members! = list.ArrayList<Member>();
     map.WyHashMap<Int, Int> positions! = map.WyHashMap<Int, Int>();
 
+    public Bool template(self, ir.Context& ctx, ir.Body& graph, ir.Type t) {
+        guard self.definition.generic != null && self.query is .some(op) else { return false; }
+        return ctx.arguments(graph.attrs(op)[1])[0] == ir.Parameter.type_ref(t);
+    }
+
     public Member? find(self, ir.Attribute name) {
         guard self.positions.get(name.index) is .some(index) else { return null; }
         return self.members.get(index$.get());
+    }
+
+    /// 仅请求用在判别值上的初值。其他常量实参不影响判别值的合法性。
+    public ir.Symbol? waiting(self, ir.Context& ctx, ir.Type t, Constants& constants) {
+        for member in self.members.slice() {
+            if member.argument(ctx, t) is .some(arg) && arg.initializer(ctx) is .some(sig)
+                && func.symbol(ctx, sig) is .some(symbol) && !constants.has(symbol.index) { return symbol; }
+        }
+        return null;
+    }
+
+    /// 所有成员共享实例的判别值空间，未用到的分支同样参与查重。
+    public ir.Symbol?@Issue validate(self, ir.Context& ctx, ir.Type t, ir.Location site, Constants& values) {
+        _ used! = map.WyHashMap<UInt64, Bool>();
+        ir.Symbol? owner! = null;
+        for member in self.members.slice() {
+            if member.argument(ctx, t) is .some(arg) && arg.symbol(ctx) is .some(symbol) {
+                owner = ctx.scope(symbol);
+                continue;
+            }
+            guard member.value(ctx, t, values) is .some(bits) else {
+                throw Issue(location = site, code = "enum_case_value_out_of_range");
+            }
+            if (used.has(bits)) { throw Issue(location = site, code = "duplicate_enum_case_value"); }
+            used.set(bits, true);
+        }
+        return owner;
     }
 
     @life()
@@ -66,6 +149,7 @@ public struct State: Movable {
         _ tag = aggregate.Tag(symbol = symbol, storage = storage).type_of(ctx, parameters);
         _ cases! = small.SmallVector<ir.Type>();
         _ used! = map.WyHashMap<UInt64, Bool>();
+        Int? base! = null;
         UInt64 next! = 0;
         Bool overflow! = false;
         Int offset! = 0;
@@ -78,11 +162,28 @@ public struct State: Movable {
                     throw Issue(location = lit.location(loc.source, minus), code = "enum_case_value_out_of_range");
                 }
                 next = raw;
+                base = null;
+            } else if item.discriminant is .reference(name) {
+                base = null;
+                for Int j in 0..parameters.length {
+                    guard params.ConstArg.decode(ctx, parameters[j]) is .some(arg)
+                        && arg.symbol(ctx) is .some(key) && ctx.symbol_definition(key) == name else { continue; }
+                    guard arith.IntegerType.decode(ctx, arg.t) is .some(n) && n.width > 1 else {
+                        throw Issue(location = loc, code = "enum_case_value_not_integer");
+                    }
+                    base = j;
+                    break;
+                }
+                if (base == null) { throw Issue(location = loc, code = "unresolved_value"); }
+                self.dependent = true;
+                next = 0;
             } else if !(item.discriminant is .absent) {
                 throw Issue(location = loc, code = "enum_case_value_not_integer");
             } else if (overflow) { throw Issue(location = loc, code = "enum_case_value_out_of_range"); }
-            if (used.has(next)) { throw Issue(location = loc, code = "duplicate_enum_case_value"); }
-            used.set(next, true);
+            if (base == null) {
+                if (used.has(next)) { throw Issue(location = loc, code = "duplicate_enum_case_value"); }
+                used.set(next, true);
+            }
             source.TypeList? fields! = null;
             Int count! = 0;
             if item.payload is .some(payload) && payload.base is .tuple(items) {
@@ -96,8 +197,8 @@ public struct State: Movable {
                 }
             }
             self.positions.set(item.name.index, i);
-            self.members.add(Member(name = item.name, index = i, bits = next, fields = fields));
-            overflow = next == number.max_value();
+            self.members.add(Member(name = item.name, index = i, bits = next, base = base, fields = fields));
+            overflow = next == (if base != null { number.mask() } else { number.max_value() });
             if (!overflow) { next = if next == number.mask() { 0 } else { next + 1 }; }
             if (types.length == 0) { continue; }
             guard ctx.declare(symbol, ctx.attribute_name(item.name)) is .some(id) else {

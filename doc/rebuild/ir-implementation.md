@@ -717,7 +717,14 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 [名义枚举](../../src/compiler/dialect/jiang/sema/enums.jiang)沿类型依赖发起 `enum_layout` 请求。
 无载荷时使用 `core.aggregate.tag`，有载荷时使用 `core.aggregate.sum`。每个候选对应一条记录。
 构造和匹配共享成员表，按声明顺序定位载荷，按底层整数值比较判别值。默认存储为 `Int32`，
-显式整数标签保留符号和位宽。编译期表达式和枚举内方法仍待接入。
+显式整数标签保留符号和位宽。声明中的普通函数调用、布局表达式和枚举内方法仍待接入。
+[依赖整数常量形参的判别值](../../test/rebuild/run/specialization_enum_layout.jiang)保留实参位置和递增量。
+沿调用边替换实参时，先求出[具名常量](../../test/rebuild/run/direct_ir_enum_forward_negative.jiang)，
+再按底层类型检查[溢出](../../test/rebuild/fail/specialization_enum_range.jiang)
+和[重复值](../../test/rebuild/fail/direct_ir_enum_forward_duplicate.jiang)。
+构造、匹配和[析构](../../test/rebuild/run/direct_ir_enum_named_drop.jiang)使用同一成员表。
+[限定模式](../../test/rebuild/run/generic_sum_context.jiang)先解析限定路径，再用成员名检查穷尽性。
+[具名实例别名](../../test/rebuild/fail/direct_ir_enum_pattern_alias.jiang)还须与被匹配类型的实参一致。
 [泛型枚举](../../test/rebuild/run/direct_ir_enum_generic.jiang)在标签上保留与结构体相同的实例键，
 重复使用同一形参的载荷共享公开生命周期位置。实例化和跨包调用均沿用泛型函数的处理流程。
 整数枚举默认可复制，带载荷的枚举需声明 `Copyable`，不可复制的载荷须用借用模式访问。
