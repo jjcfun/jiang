@@ -1387,8 +1387,9 @@ done
 - [嵌套字段写入](../../test/rebuild/run/field_update.jiang)要求绑定和路径中每个字段都可写。
   有存储的字段使用 `jiang.place.field → core.mem.field → llvm.field`，最终发射 `getelementptr`。
   纯值字段仍使用 `extract`。两条路径由公共聚合方言验证相同的布局、字段索引及结果类型。
-  [复合赋值](../../test/rebuild/run/field_order.jiang)只解析一次左侧位置，在执行右侧前读取旧值，
-  之后只写目标字段。取标量字段的裸指针也沿用这条位置链。
+  [复合赋值](../../test/rebuild/run/field_order.jiang)只解析一次左侧位置，`jiang.syntax.update_read` 在右侧求值前读取旧值。
+  `jiang.syntax.update` 接收原位置、旧值和右侧结果，验证旧值只用于该位置的这次写回。普通赋值直接使用 `jiang.syntax.assign`。
+  取标量字段的裸指针也沿用这条位置链。
 - [编译期字段地址](../../test/rebuild/run/field_alias.jiang)保留父位置和字段索引，始终从根位置访问最新的值。
   写入时只复制路径上的记录，其他副本仍指向原来的不可变字段序列。调用帧退出时字段地址随根位置失效。
 - `Bool`、`Int`、`UInt` 和 8、16、32、64 位整数共用函数与运算的转换规则。字长整数与同宽
