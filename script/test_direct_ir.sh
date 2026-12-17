@@ -197,6 +197,8 @@ cases+="|fail/iteration_(element|fake|mismatch|not_public|precondition|readonly|
 cases+="|(run|fail)/receiver_source_[^/]*|run/iteration_(borrowed|stored)|fail/iteration_(escape|cursor_escape)"
 cases+="|fail/iteration_raw|run/iteration_continuous"
 cases+="|run/equality_scope|fail/specialization_default(s_unused|_regions)"
+cases+="|run/closure_(binding_receiver|binding_shadow|environment|exclusive|forward|loops|nested_snapshot|overload|patterns)"
+cases+="|fail/closure_(implicit_write|result_parameter|signature)|fail/callable_escape_(array|generic|record|write)"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"
@@ -441,6 +443,17 @@ cases="$cases|lifetime/check/trait_associated_lifetime_contract"
 cases+="|literal/check/string_and_char_escape_tokens|runtime/run/float16_builtin"
 cases+="|constant/run/global_const_(float|numeric_cast)|constant/fail/float_cast_(infinity|nan|overflow)"
 cases+="|generic/fail/array_count_requires_const_generic"
+cases+="|function/check/((imported_|partial_)?fn_contract_names|lambda_fn_(borrow_binding_|explicit_)?capture)"
+cases+="|function/run/lambda_fn(_(capture|enum_capture|struct_capture|param_call_lifetime))?"
+cases+="|function/run/lambda_fn_(implicit_owner_reference|raw_pointer|scalar_reference)_capture(_value)?"
+cases+="|function/run/lambda_fn_(explicit_and_implicit|explicit_borrow|explicit_mutable_borrow_slot)_capture"
+cases+="|function/run/lambda_fn_(inferred_mutable|mutable|mutable_reference_explicit|mutable_reference_reborrow)_capture"
+cases+="|function/fail/(duplicate_fn_contract_name|fn_copy_requires_move|fn_ptr_unsupported)"
+cases+="|function/fail/lambda_fn_(inner_scope_capture_escape|mutable_capture_live_ref|owned_implicit_ref_capture_escape)"
+cases+="|function/fail/lambda_fn_(mutable_capture_requirement_not_declared|return_noncapturing)"
+cases+="|function/fail/lambda_fn_return_(array|capture|explicit_ref_capture|field_capture|holder_capture|local)_escape"
+cases+="|function/fail/lambda_fn_return_(optional|snapshot_capture|tuple)_escape"
+cases+="|lifetime/check/callable_field_region_bindings|lifetime/fail/callable_field_[^/]*"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 # 确认语法区域、效果和字面量保留到 IR，后续语义支持由独立运行用例验证。

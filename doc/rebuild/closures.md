@@ -46,7 +46,17 @@
 - `FnOnce` 调用消费原位置，已移出字段跳过析构。未调用、正常返回、异常退出和异步取消都要验证清理。
 - 调用目标已知且不改变借用与析构行为时，可以直接调用具体入口，省去函数表查询和环境分配。
 
-## 当前边界
+## 当前入口
+
+[栈环境](../../src/compiler/dialect/jiang/sema/closure_env.jiang)已接入同步 `Fn`。入口按捕获顺序恢复环境，
+支持隐式借用、显式共享与独占重借用、原始指针快照和可复制值快照。
+[环境用例](../../test/rebuild/run/closure_environment.jiang)验证编译期和运行期调用。
+结构体中的 [回调字段](../../test/lang/lifetime/check/callable_field_region_bindings.jiang)按返回值和参数顺序绑定寿命。
+每个含借用的位置需要一项来源，可按名字指定。单个来源覆盖该位置的全部区域，显式列表必须匹配区域数量。
+签名引用的区域只参与契约检查，[环境借用](../../test/lang/lifetime/fail/callable_field_capture_is_separate.jiang)单独占用存储位置。
+拥有型闭包、消费型闭包、泛型闭包以及跨调用的完整寿命契约仍需单独验收。
+
+## 目标行为与对照用例
 
 [同步 Fn](../../test/rebuild/run/closure_abi.jiang) 采用环境借用和只读函数表指针。
 环境的具体类型只出现在创建处和对应的适配入口，调用方只依赖公开签名。普通调用、间接传参、

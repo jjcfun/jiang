@@ -15,6 +15,8 @@ import func;
 import cf;
 import place;
 import mem;
+alias environment = import "./closure_env.jiang";
+alias closure = import "./captures.jiang";
 alias access = import "./access.jiang";
 alias specialization = import "./specialization.jiang";
 alias imports = import "./imports.jiang";
@@ -106,6 +108,7 @@ public struct FunctionPass: Copyable {
     public ir.OperationName call;
     public ir.OperationName address_of;
     public ir.OperationName call_indirect;
+    public ir.OperationName retype;
     public ir.OperationName construct;
     public builtins.Ops builtin;
     public ir.OperationName ret;
@@ -933,8 +936,8 @@ public struct FunctionPass: Copyable {
         if (self.syntax.has_callee_input(ctx.prototype(kind)) && use.position == 0) { return null; }
         if (ctx.prototype(kind) == self.syntax.invoke_value) {
             guard values.get(input.input(user, 0).index) is .some(value)
-                && func.is_pointer(ctx, out.type_of(value)) else { return null; }
-            return func.component(ctx, out.type_of(value), use.position);
+                && closure.pointer_type(ctx, out.type_of(value)) is .some(pointer) else { return null; }
+            return func.component(ctx, pointer, use.position);
         }
         if self.callback(ctx, input, user, out, locals, args) is .some(_, pointer) {
             return func.component(ctx, pointer, use.position + 1);
@@ -1132,8 +1135,8 @@ public struct FunctionPass: Copyable {
             && !locals.get(index).value.unavailable else { return null; }
         _ value = locals.get(index).value.value;
         _ t = self.access.element(ctx, out, value) ?? out.type_of(value);
-        if (!func.is_pointer(ctx, t)) { return null; }
-        return (value, t);
+        guard closure.pointer_type(ctx, t) is .some(pointer) else { return null; }
+        return (value, pointer);
     }
 
     ir.Value@Issue indirect(
@@ -1153,8 +1156,19 @@ public struct FunctionPass: Copyable {
         }
         _ args! = small.SmallVector<ir.Value>(count + 1);
         _ types! = small.SmallVector<ir.Type>(count + 1);
-        args.add(self.access.read(ctx, out, block, value, loc));
-        types.add(pointer);
+        _ callee = self.access.read(ctx, out, block, value, loc);
+        if closure.Interface.decode(ctx, out.type_of(callee)) is .some(abi) {
+            _ methods = self.access.extract(ctx, out, block, callee, 1, loc);
+            _ table = self.access.unary(ctx, out, block, self.access.memory.read, methods, abi.table, loc);
+            _ entry = self.access.extract(ctx, out, block, table, 0, loc);
+            args.add(entry);
+            types.add(out.type_of(entry));
+            args.add(self.access.extract(ctx, out, block, callee, 0, loc));
+            types.add(abi.environment);
+        } else {
+            args.add(callee);
+            types.add(pointer);
+        }
         for Int i in 0..count {
             _ t = func.component(ctx, pointer, i + 1)$.some();
             _ arg = try self.argument(ctx, requests, input, input.input(op, i + offset), out, block, values, t, loc)
@@ -1238,8 +1252,8 @@ public struct FunctionPass: Copyable {
         _ syntax_args = self.syntax.arguments(ctx, input, op)$.some();
         if (ctx.prototype(input.name(op)) == self.syntax.invoke_value) {
             _ value = values.get(input.input(op, 0).index)$.some();
-            _ pointer = out.type_of(value);
-            if (!func.is_pointer(ctx, pointer)) { throw Issue(location = loc, code = "callee_not_function"); }
+            guard closure.pointer_type(ctx, out.type_of(value)) is .some(pointer)
+                else { throw Issue(location = loc, code = "callee_not_function"); }
             return self.indirect(ctx, requests, input, op, out, block, values, permitted, syntax_args, value, pointer);
         }
         if self.callback(ctx, input, op, out, locals, syntax_args) is .some(value, pointer) {
@@ -1841,30 +1855,82 @@ public struct FunctionPass: Copyable {
         return signature;
     }
 
+    ir.Value pair(
+        self, ir.Context&! ctx, ir.Body&! body, ir.Block block, ir.Type t, ir.Value a, ir.Value b, ir.Location loc
+    ) {
+        ir.Type[2] inputs = [body.type_of(a), body.type_of(b)];
+        ir.Type[1] output = [t];
+        ir.Value[2] args = [a, b];
+        _ pack = ctx.specialize(self.access.constructors.pack, inputs[..], output[..]);
+        _ op = body.append(ctx, block, pack, args[..], loc);
+        return body.result(op);
+    }
+
+    /// 栈环境由创建者持有。无捕获时借用函数表作为空环境。
+    ir.Value stack_lambda(
+        self, ir.Context&! ctx, ir.Body&! out, ir.Block block, ir.Operation op, FunctionTask&! task,
+        ir.Type t, closure.Interface abi, ir.Value entry, ir.Value? payload, ir.Location loc
+    ) {
+        _ owner = func.symbol(ctx, out.attrs(out.root())[0])$.some();
+        _ symbol = signatures.Requests.nested_symbol(ctx, owner, op, "<lambda_drop.");
+        ir.Type[1] env = [abi.environment];
+        _ drop = func.signature(ctx, symbol, self.unit_type, env[..]);
+        ir.Attribute[1] attrs = [drop];
+        _ body! = ir.Body.create(ctx, out.name(out.root()), loc, attrs[..]);
+        _ region = body.region(body.root(), 0);
+        _ start = body.add_block(region, env[..]);
+        ir.Value[1] args = [self.empty_value(ctx, body$.mut_ref(), start, loc)];
+        ir.Type[1] unit = [self.unit_type];
+        ir.Type[0] none = [];
+        _ ret = ctx.specialize(self.ret, unit[..], none[..]);
+        body.append(ctx, start, ret, args[..], loc);
+        task.definitions.add(NestedFunction(initializer = false, body = body, scopes = list.ArrayList<place.Scope>()));
+        _ cleanup = self.emit_address(ctx, out, block, drop, loc);
+        _ table = self.pair(ctx, out, block, abi.table, entry, cleanup, loc);
+        _ slot = self.access.arrays.storage(ctx, out, block, table, abi.table, loc);
+        _ ptr = aggregate.element(ctx, t, 1)$.some();
+        _ methods = self.access.unary(ctx, out, block, self.access.memory.pointer, slot, ptr, loc);
+        _ base = payload ?? slot;
+        _ element = self.access.element(ctx, out, base)$.some();
+        _ loan = loan_types.loan_type(ctx, loan_types.dialect(ctx), element, false);
+        _ source = self.access.unary(ctx, out, block, self.access.borrow, base, loan, loc);
+        _ erased = self.access.unary(ctx, out, block, self.retype, source, abi.environment, loc);
+        return self.pair(ctx, out, block, t, erased, methods, loc);
+    }
+
     /// 匿名函数拥有独立的参数、返回边界和所有权作用域。回调签名决定权限与借用契约。
-    ir.Attribute@Issue lambda_signature(
+    (ir.Attribute, ir.Type, ir.Value?)@Issue lambda_signature(
         self, ir.Context&! ctx, members.Resolution&! resolution, signatures.Requests&! requests,
-        ir.Body& input, ir.Operation op, ir.Body& out, small.SmallVector<Binding>& locals,
+        ir.Body& input, ir.Operation op, ir.Body&! out, ir.Block block, small.SmallVector<Binding>& locals,
         list.ArrayList<ir.Value?>&! values, FunctionTask&! task
     ) {
         _ loc = input.location(op);
         _ hint = try self.expected(ctx, resolution, requests, input, op, out, values, locals)
             catch issue { throw issue; };
         guard hint is .some(t) else { throw Issue(location = loc, code = "lambda_expected_type_required"); }
-        if (!func.is_pointer(ctx, t)) { throw Issue(location = loc, code = "lambda_expected_callable_type"); }
-        _ names = input.attrs(op);
-        if (self.syntax.capture_count(ctx, input, op) != 0) {
+        guard closure.pointer_type(ctx, t) is .some(pointer)
+            else { throw Issue(location = loc, code = "lambda_expected_callable_type"); }
+        _ count = self.syntax.capture_count(ctx, input, op);
+        _ names = input.attrs(op)[count..];
+        if (count != 0 && func.is_pointer(ctx, t)) {
             throw Issue(location = loc, code = "rawfn_lambda_captures");
         }
-        if (names.length != func.arity(ctx, t)) { throw Issue(location = loc, code = "lambda_arity"); }
+        if (names.length != func.arity(ctx, pointer)) { throw Issue(location = loc, code = "lambda_arity"); }
         if (self.parameterized) { throw Issue(location = loc, code = "unsupported_generic_lambda"); }
         _ owner = func.symbol(ctx, out.attrs(out.root())[0])$.some();
         _ symbol = signatures.Requests.nested_symbol(ctx, owner, op, "<lambda.");
-        _ types! = small.SmallVector<ir.Type>(names.length);
-        for Int i in 0..names.length { types.add(func.component(ctx, t, i + 1)$.some()); }
-        _ unsafe_call = func.requires_unsafe(ctx, t);
-        _ signature = func.signature(ctx, symbol, func.component(ctx, t, 0)$.some(), types.slice(),
-            unsafe_call, contract = func.contract(ctx, t));
+        _ types! = small.SmallVector<ir.Type>(names.length + 1);
+        _ env! = environment.Environment();
+        if closure.Interface.decode(ctx, t) is .some(abi) {
+            types.add(abi.environment);
+            if env.build(ctx, self.access, requests.layouts(), input, op, out, block, locals.slice())
+                is .some(issue) { throw issue; }
+        }
+        _ offset = types.len();
+        for Int i in 0..names.length { types.add(func.component(ctx, pointer, i + 1)$.some()); }
+        _ unsafe_call = func.requires_unsafe(ctx, pointer);
+        _ signature = func.signature(ctx, symbol, func.component(ctx, pointer, 0)$.some(), types.slice(),
+            unsafe_call, contract = func.contract(ctx, pointer));
         ir.Attribute[1] attrs = [signature];
         _ body! = ir.Body.create(ctx, out.name(out.root()), loc, attrs[..]);
         _ region = body.region(body.root(), 0);
@@ -1876,12 +1942,13 @@ public struct FunctionPass: Copyable {
                 throw Issue(location = loc, code = "duplicate_def");
             }
             _ param = source.Input(name = names[i], implicit_self = false, mutable_binding = false);
-            _ arg = body.argument(entry, i);
-            _ copyable = requests.layouts().copyable(types.get(i)) == true;
-            _ value = self.access.bind(ctx, body$.mut_ref(), entry, param, types.get(i), arg, loc,
+            _ arg = body.argument(entry, i + offset);
+            _ copyable = requests.layouts().copyable(types.get(i + offset)) == true;
+            _ value = self.access.bind(ctx, body$.mut_ref(), entry, param, types.get(i + offset), arg, loc,
                 task.uses$.ref(), copyable, true);
             bindings.add(Binding(name = names[i], value = Local(value = value, writable = false)));
         }
+        env.open(ctx, self.access, self.retype, out, body$.mut_ref(), entry, bindings$.mut_ref(), loc);
         if (locals.len() > 0) {
             self.capture_names(ctx, input, op, body$.mut_ref(), entry, out, locals, bindings$.mut_ref());
         }
@@ -1897,7 +1964,7 @@ public struct FunctionPass: Copyable {
             bindings$.mut_ref(), values, task, scopes$.mut_ref(), unsafe_call) catch issue { throw issue; };
         if pass.finish(ctx, body$.mut_ref(), exit, loc) is .some(issue) { throw issue; }
         task.definitions.add(NestedFunction(initializer = false, body = body, scopes = scopes));
-        return signature;
+        return (signature, t, env.storage);
     }
 
     /// 绑定和临时结果共用解引用规则。无投影时保留所有者，投影后按使用点选择读取或保留地址。
@@ -2100,9 +2167,13 @@ public struct FunctionPass: Copyable {
                 continue;
             }
             if (kind == self.syntax.lambda) {
-                _ sig = try self.lambda_signature(ctx, resolution, requests, input, op, out, locals, values, task)
-                    catch issue { throw issue; };
-                _ value = self.emit_address(ctx, out, block, sig, loc);
+                _ lambda = try self.lambda_signature(ctx, resolution, requests, input, op, out, block, locals,
+                    values, task) catch issue { throw issue; };
+                if lambda[2] is .some(slot) { lifetime.own(slot, locals.len()); }
+                _ entry = self.emit_address(ctx, out, block, lambda[0], loc);
+                _ value = if closure.Interface.decode(ctx, lambda[1]) is .some(abi) {
+                    self.stack_lambda(ctx, out, block, op, task, lambda[1], abi, entry, lambda[2], loc)
+                } else { entry };
                 values.set(input.result(op).index, value);
                 continue;
             }

@@ -4,6 +4,7 @@
 #end
 
 import ir;
+alias captures = import "./captures.jiang";
 import func;
 import source;
 import loan_types;
@@ -91,6 +92,8 @@ struct Layout: Movable {
     // 无跨槽约束的数组按元素重复。只在实际投影时计算槽号，不为每个元素复制布局。
     ir.Type? repeated = null;
     list.ArrayList<Int> slots! = list.ArrayList<Int>();
+    // 回调契约中的区域按字段和签名顺序排列，不占用运行期存储位置。
+    list.ArrayList<Int> contract_regions! = list.ArrayList<Int>();
     ir.Attribute? names! = null;
     list.ArrayList<Projection> regions! = list.ArrayList<Projection>();
     list.ArrayList<Relation> edges! = list.ArrayList<Relation>();
@@ -564,6 +567,11 @@ public struct Table: Movable {
                 fields.add(child);
             }
             self.product(t, fields.slice());
+            if (captures.callable_once(ctx, t) != null) {
+                Layout&! entry = self.entries.get_mut(t.index)$.some();
+                entry.copyable = false;
+                entry.readable = false;
+            }
         }
     }
 
@@ -735,6 +743,15 @@ public struct Table: Movable {
         return null;
     }
 
+    Bool has_contract(self, ir.Context& ctx, source.TypeList items, ir.Type pointer) {
+        for Int i in 0..items.count {
+            if (items.field(ctx, i).name != null || self.count(func.component(ctx, pointer, i)$.some()) > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     @life()
     UInt8[]&? bind(
         self, ir.Context& ctx, ir.Attribute names, ir.Attribute binding, ir.Type t,
@@ -743,6 +760,18 @@ public struct Table: Movable {
         _ args = ctx.arguments(binding);
         for arg in args {
             if arg is .attribute(value) && Table.contains_self(ctx, value) { return "field_life_self_not_allowed"; }
+        }
+        if annotation.base is .application(_, items) && captures.pointer_type(ctx, t) is .some(pointer)
+            && items.count == func.arity(ctx, pointer) + 1 && self.has_contract(ctx, items, pointer) {
+            if self.bind_positions(ctx, names, binding, items, pointer, layout, true) is .some(code) {
+                return code;
+            }
+            // 栈环境独立借用，不能让签名上某个形参的来源延长环境寿命。
+            if (self.width(t) > 0) {
+                layout.regions.add(Projection(start = layout.count, count = 1));
+                self.append(layout, t);
+            }
+            return null;
         }
         _ n = self.count(t);
         if (n == 0) { return "empty_field_life_binding"; }
@@ -814,10 +843,14 @@ public struct Table: Movable {
         for Int i in 0..n {
             Bool used! = false;
             for k in layout.slots.slice() { if (k == i) { used = true; break; } }
+            if (!used) {
+                for k in layout.contract_regions.slice() { if (k == i) { used = true; break; } }
+            }
             if (!used) { return "dangling_region_name"; }
         }
         for Int i in 0..layout.slots.len() {
             _ target = layout.slots.get(i);
+            if (target >= n) { continue; }
             Int origin! = target;
             if args[target * 2 + 1] is .attribute(label) && position(ctx, names, label) is .some(slot) {
                 origin = slot;
@@ -835,8 +868,9 @@ public struct Table: Movable {
 
     /// 一个载荷参数占一个绑定项。标量广播到参数的全部公开位置，括号按位置逐项绑定。
     @life()
-    UInt8[]&? payload_origin(
-        self, ir.Context& ctx, ir.Attribute names, ir.Type t, ir.Attribute origin, Layout&! layout
+    UInt8[]&? bind_origin(
+        self, ir.Context& ctx, ir.Attribute names, ir.Type t, ir.Attribute origin, Layout&! layout,
+        Bool contract
     ) {
         guard source.lifetime_kind(ctx, ctx.dialect_of(names), origin) is .some(kind) else {
             return "field_life_shape_mismatch";
@@ -844,16 +878,19 @@ public struct Table: Movable {
         if (kind == .meet) { return "unsupported_field_life_meet"; }
         _ parts = ctx.arguments(origin);
         if (kind == .product && parts.length != self.count(t)) { return "field_life_shape_mismatch"; }
-        layout.inherit(self.entries.get(t.index)$.some());
-        for Int i in 0..self.width(t) {
+        if (!contract) { layout.inherit(self.entries.get(t.index)$.some()); }
+        _ width = if contract { self.count(t) } else { self.width(t) };
+        for Int i in 0..width {
             ir.Attribute label! = origin;
             if (kind == .product) {
-                guard parts[self.slot(t, i)] is .attribute(item) else { return "field_life_shape_mismatch"; }
+                _ index = if contract { i } else { self.slot(t, i) };
+                guard parts[index] is .attribute(item) else { return "field_life_shape_mismatch"; }
                 label = item;
             }
             if (ctx.arguments(label).length != 0) { return "field_life_shape_mismatch"; }
             guard position(ctx, names, label) is .some(slot) else { return "undeclared_field_life_source"; }
-            layout.slots.add(slot);
+            if (contract) { layout.contract_regions.add(slot); }
+            else { layout.slots.add(slot); }
         }
         return null;
     }
@@ -878,17 +915,24 @@ public struct Table: Movable {
             _ expr = fields.child(ctx, 0)$.some();
             if expr.count == 0 && expr.base is .tuple(inner) && inner.count > 1 {
                 _ tuple = aggregate.element(ctx, record, 0)$.some();
-                return self.payload_fields(ctx, names, binding, inner, tuple, layout);
+                return self.bind_positions(ctx, names, binding, inner, tuple, layout);
             }
         }
-        return self.payload_fields(ctx, names, binding, fields, record, layout);
+        return self.bind_positions(ctx, names, binding, fields, record, layout);
     }
 
     @life()
-    UInt8[]&? payload_fields(
+    UInt8[]&? bind_positions(
         self, ir.Context& ctx, ir.Attribute names, ir.Attribute binding, source.TypeList fields, ir.Type record,
-        Layout&! layout
+        Layout&! layout, Bool contract = false
     ) {
+        _ types! = list.ArrayList<ir.Type>(fields.count);
+        Bool has_names! = false;
+        for Int i in 0..fields.count {
+            if (fields.field(ctx, i).name != null) { has_names = true; }
+            _ item = if contract { func.component(ctx, record, i) } else { aggregate.element(ctx, record, i) };
+            types.add(item$.some());
+        }
         _ args = ctx.arguments(binding);
         _ count = args.length / 2;
         _ named = count > 0 && args[1] is .attribute(_);
@@ -898,11 +942,12 @@ public struct Table: Movable {
             guard args[2 * i] is .attribute(target) else { return "field_life_shape_mismatch"; }
             if args[2 * i + 1] is .attribute(origin) {
                 if (!named) { return "mixed_field_life_binding"; }
+                if (contract && !has_names) { return "fn_field_lifetime_names_required"; }
                 guard fields.index_of(ctx, ctx.attribute_name(target)) is .some(index) else {
                     return "unknown_field_life_target";
                 }
                 if (ordered.get(index) != null) { return "duplicate_field_life_target"; }
-                if (self.count(aggregate.element(ctx, record, index)$.some()) == 0) {
+                if (self.count(types.get(index)) == 0) {
                     return "empty_field_life_target";
                 }
                 ordered.set(index, origin);
@@ -915,7 +960,7 @@ public struct Table: Movable {
         Int concrete! = 0;
         Int generic! = 0;
         for Int i in 0..fields.count {
-            _ t = aggregate.element(ctx, record, i)$.some();
+            _ t = types.get(i);
             if (self.count(t) == 0) { continue; }
             if (parametric.parameter_symbol(ctx, t) != null) { generic += 1; }
             else { concrete += 1; }
@@ -926,17 +971,20 @@ public struct Table: Movable {
         } else if (!named && concrete != count) { return "field_life_shape_mismatch"; }
         Int cursor! = 0;
         for Int i in 0..fields.count {
-            _ t = aggregate.element(ctx, record, i)$.some();
+            _ t = types.get(i);
             if (self.count(t) == 0) {
-                if self.entries.get(t.index) is .some(child) { layout.inherit(child); }
+                if !contract && self.entries.get(t.index) is .some(child) { layout.inherit(child); }
                 continue;
             }
             _ index = if named { i } else { cursor };
             guard ordered.get(index) is .some(origin) else {
-                if (fields.field(ctx, i).name == null) { return "unnamed_tuple_lifetime_position"; }
+                if (fields.field(ctx, i).name == null) {
+                    if (contract) { return "unnamed_fn_lifetime_position"; }
+                    return "unnamed_tuple_lifetime_position";
+                }
                 return "incomplete_field_life_binding";
             }
-            if self.payload_origin(ctx, names, t, origin, layout) is .some(code) { return code; }
+            if self.bind_origin(ctx, names, t, origin, layout, contract) is .some(code) { return code; }
             if (generic == 0) { cursor += 1; }
         }
         return null;
