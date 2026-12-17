@@ -395,7 +395,8 @@
 `jiang.sema.obligation` 在解析图中保留[原始要求](../../src/compiler/dialect/jiang/sema/generic_checks.jiang)。
 泛型调用记录调用方和实例键，Trait 调用保留分派需求。默认值验证单独连接形参，不产生运行期调用。
 [存储要求](../../src/compiler/dialect/jiang/sema/storage_checks.jiang)、负约束、常量条件和判别值检查都保留来源位置。
-复核时从图中重建调用关系和工作队列，沿调用边推导出的结果只在当前轮次使用。
+登记泛型调用和默认值时立即检查实例增长，避免编译期求值进入无限实例化。首次发布到空图时复用这些检查。
+读取已有要求或再次复核时，从解析图重建增长依赖、调用关系和工作队列。删除全部要求后也会清空旧推导。
 [重建测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖追加和删除调用、重复发布以及经过默认值的递归增长。
 
 [类型布局](../../src/compiler/dialect/jiang/sema/shapes.jiang)分别缓存移动、隐式复制和显式读取能力。
