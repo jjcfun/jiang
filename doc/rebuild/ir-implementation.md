@@ -204,6 +204,9 @@
 
 [参数化数组](../../test/rebuild/run/const_param_array.jiang)的长度在语义方言中保留为 `Int` 常量形参，
 由显式实参或已有数组类型确定。绑定后按目标的元素步长验证容量，再生成 `core.aggregate.array`。
+函数体内的定长数组也会随泛型调用逐层校验布局。没有跨槽约束时，数组复用元素的借用布局，
+按投影下标计算槽号。相同长度在[字节元素](../../test/rebuild/check/direct_ir_extent_forward.jiang)下可表示，
+[机器字元素](../../test/rebuild/fail/direct_ir_extent_forward.jiang)则可能越界。
 0.6.1 在部分调用上要求显式长度，也拒绝读取数组的 `.length`。新入口支持两者。
 嵌套数组推导仍待补齐。
 
