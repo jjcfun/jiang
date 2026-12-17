@@ -1217,6 +1217,10 @@ done
   借用操作从持有位置读取视图，移动交接清理义务。源方言通过 `cleanup_slice` 在存活分支取回视图，
   按[逆序循环](../../test/rebuild/run/owned_slice_nested.jiang)递归析构各元素，最后释放缓冲区。
   [临时迭代源](../../test/rebuild/run/owned_slice_loop_drop.jiang)由整个循环持有，单次迭代退出不会释放它。
+  正常退出和 `break` 共享出口，[提前返回](../../test/rebuild/run/direct_ir_owned_slice_exit.jiang)也只清理一次。
+  [动态下标](../../test/rebuild/run/owned_slice_index.jiang)先求值，再从持有位置借出元素。
+  [局部哨兵](../../test/rebuild/run/slice_param_owner.jiang)在类型中保留符号，
+  实例化后初值数组、拥有者和视图使用同一个求值结果。
   拥有者和视图不能互相冒充，只有全局静态地址才能导出为常量。暂限可移动且不携带借用来源的元素。
   0.6.1 的 `x$.mut_ref()` 对拥有型切片尝试借用句柄，不能直接得到可写元素视图。
   新入口与单对象拥有者保持一致，可写位置可借出 [`T[]&!`](../../test/rebuild/run/owned_slice_mutable.jiang)。
