@@ -432,12 +432,57 @@ public struct Bindings: Movable {
     public Witnesses& witnesses;
 }
 
+/// 记录布局直接使用的初值。调用实参可能仅出现在实例键内，不出现在调用的输入输出类型中。
+struct LayoutInputs: Movable {
+    public list.ArrayList<ir.Attribute> signatures! = list.ArrayList<ir.Attribute>();
+    public list.ArrayList<ir.Type> arrays! = list.ArrayList<ir.Type>();
+    map.WyHashMap<Int, Bool> visited! = map.WyHashMap<Int, Bool>();
+
+    Void include(Self&! self, ir.Context& ctx, ir.Type t) {
+        if (self.visited.has(t.index)) { return; }
+        self.visited.set(t.index, true);
+        for arg in ctx.arguments(t) {
+            if arg is .type_ref(child) { self.include(ctx, child); }
+        }
+        if params.DependentArray.decode(ctx, t) is .some(shape) {
+            self.arrays.add(t);
+            if shape.count.initializer(ctx) is .some(sig) { self.signatures.add(sig); }
+            if shape.sentinel is .some(tail) && tail.initializer(ctx) is .some(sig) { self.signatures.add(sig); }
+        }
+    }
+
+    public Void collect(Self&! self, ir.Context& ctx, specialization.Definition& definition) {
+        for t in definition.dependencies.referencing_types() { self.include(ctx, t); }
+        for Int i in 0..definition.count() {
+            guard definition.call_at(ctx, i) is .some(query) && func.symbol(ctx, query) is .some(symbol)
+                && ctx.symbol_definition(symbol) is .some(key)
+                && parametric.Application.decode(ctx, key) is .some(app) else { continue; }
+            for arg in app.actuals(ctx) {
+                if arg is .type_ref(t) { self.include(ctx, t); }
+            }
+        }
+    }
+}
+
 /// 只保留检查完成的方言定义。嵌套调用先替换实参，仍以被调函数自己的形参身份构造实例。
 public struct Definitions: Movable {
     map.WyHashMap<Int, list.ArrayList<Int>> regions! = map.WyHashMap<Int, list.ArrayList<Int>>();
     map.WyHashMap<Int, Bool> local_symbols! = map.WyHashMap<Int, Bool>();
 
-    public Bool has_regions(self) { return self.regions.len() != 0; }
+    map.WyHashMap<Int, list.ArrayList<ir.Attribute>> inputs! = map.WyHashMap<Int, list.ArrayList<ir.Attribute>>();
+    map.WyHashMap<Int, list.ArrayList<ir.Type>> arrays! = map.WyHashMap<Int, list.ArrayList<ir.Type>>();
+    map.WyHashMap<Int, ir.Parameter> answers! = map.WyHashMap<Int, ir.Parameter>();
+
+    Void append(Self&! self, ir.Context& ctx, ir.OperationName call, ir.Body body) {
+        _ definition = specialization.Definition(ctx, call, body);
+        _ inputs! = LayoutInputs();
+        inputs.collect(ctx, definition$.ref());
+        if (!inputs.signatures.empty()) { self.inputs.set(self.items.len(), inputs.signatures$.move()); }
+        if (!inputs.arrays.empty()) { self.arrays.set(self.items.len(), inputs.arrays$.move()); }
+        self.items.add(definition);
+    }
+
+    public Bool needs_preparation(self) { return self.regions.len() != 0 || self.arrays.len() != 0; }
 
     /// 已检查的局部初值随所属模板保存。独立的操作和作用域不会进入运行期函数。
     public Void add_region(Self&! self, ir.Context& ctx, ir.OperationName call, ir.Body body) {
@@ -445,7 +490,7 @@ public struct Definitions: Movable {
         _ owner = ctx.scope(symbol)$.some();
         self.regions.get_or_insert(owner.index, list.ArrayList<Int>()).add(self.items.len());
         self.local_symbols.set(symbol.index, true);
-        self.items.add(specialization.Definition(ctx, call, body));
+        self.append(ctx, call, body);
     }
     map.WyHashMap<Int, Int> indices! = map.WyHashMap<Int, Int>();
     list.ArrayList<specialization.Definition> items! = list.ArrayList<specialization.Definition>();
@@ -453,7 +498,7 @@ public struct Definitions: Movable {
     public Void add(Self&! self, ir.Context& ctx, ir.OperationName call, ir.Body body) {
         _ symbol = func.symbol(ctx, body.attrs(body.root())[0])$.some();
         self.indices.set(symbol.index, self.items.len());
-        self.items.add(specialization.Definition(ctx, call, body));
+        self.append(ctx, call, body);
     }
 
     public specialization.Definition& get(self, Int index) { return self.items.ref_at(index); }
@@ -470,6 +515,9 @@ public struct Definitions: Movable {
     ) {
         guard func.symbol(ctx, query) is .some(symbol) && ctx.symbol_definition(symbol) is .some(key)
             && parametric.Application.decode(ctx, key) is .some(app) else { return query; }
+        for Int i in 0..app.actuals(ctx).length {
+            if app.argument(ctx, i) is .type_ref(t) { params.substitute_type(ctx, mapping, t); }
+        }
         _ bound = providers.substitute(ctx, app, mapping, outer);
         if parametric.owner(ctx, app.declaration) is .some(owner) && bindings.witnesses.methods.has(owner.index) {
             return bindings.witnesses.resolve(ctx, bindings.layouts, owner, bound);
@@ -498,9 +546,22 @@ public struct Definitions: Movable {
 
     /// 嵌套调用的实参也可能引用当前模板的局部初值。发现依赖和物化调用必须使用相同的替换。
     Void replacements(
-        self, ir.Context&! ctx, ir.Symbol instance, generics.Instance binding, list.ArrayList<ir.Replacement>&! items
+        self, ir.Context&! ctx, ir.Symbol instance, generics.Instance binding, Int index,
+        list.ArrayList<ir.Replacement>&! items
     ) {
         binding.replacements(ctx, items);
+        if self.inputs.get(index) is .some(inputs) {
+            _ d = ctx.dialect(0, "jiang.sema");
+            for sig in inputs.slice() {
+                _ source = func.symbol(ctx, sig)$.some();
+                _ symbol = Self.local_symbol(ctx, instance, source);
+                guard self.answers.get(symbol.index) is .some(answer) else { continue; }
+                _ result = func.component(ctx, Self.local_signature(ctx, instance, sig, binding), 0)$.some();
+                if params.ConstArg.from_data(ctx, d, result, answer$.get()) is .some(arg) {
+                    items.add(.attribute(params.ConstArg.reference(ctx, d, sig).value, arg.value));
+                }
+            }
+        }
         guard ctx.scope(instance) is .some(owner) && self.regions.get(owner.index) is .some(regions)
             else { return; }
         for index in regions.slice() {
@@ -531,21 +592,76 @@ public struct Definitions: Movable {
         }
     }
 
-    /// 检查阶段沿具体实参传播调用签名。只特化求值区域，运行期函数体仍按可达性物化。
-    public Bool dependencies(
-        self, ir.Context&! ctx, Bindings&! bindings, ir.Attribute target,
-        list.ArrayList<ir.Attribute>&! calls, list.ArrayList<Int>&! pending
-    ) {
+    public Int? regions_for(self, ir.Context& ctx, ir.Attribute target, list.ArrayList<Int>&! pending) {
         guard func.symbol(ctx, target) is .some(symbol) && ctx.symbol_definition(symbol) is .some(key)
             && parametric.Application.decode(ctx, key) is .some(app)
-            && self.index(ctx, app) is .some(index) else { return false; }
+            && self.index(ctx, app) is .some(index) else { return null; }
         _ owner = parametric.owner(ctx, app.declaration)$.some();
         if self.regions.get(owner.index) is .some(items) {
             for item in items.slice() { pending.add(item); }
         }
+        return index;
+    }
+
+    /// 实例作用域决定局部初值身份。尚未求出的值不写入模板或其他实例的替换表。
+    public ir.Symbol? waiting(self, ir.Context&! ctx, ir.Attribute target, Int index) {
+        guard self.inputs.get(index) is .some(inputs) else { return null; }
+        _ instance = func.symbol(ctx, target)$.some();
+        for sig in inputs.slice() {
+            _ symbol = Self.local_symbol(ctx, instance, func.symbol(ctx, sig)$.some());
+            if (!self.answers.has(symbol.index)) { return symbol; }
+        }
+        return null;
+    }
+
+    public ir.Symbol? waiting(self, ir.Context&! ctx, ir.Attribute target) {
+        guard func.symbol(ctx, target) is .some(symbol) && ctx.symbol_definition(symbol) is .some(key)
+            && parametric.Application.decode(ctx, key) is .some(app)
+            && self.index(ctx, app) is .some(parent) else { return null; }
+        return self.waiting(ctx, target, parent);
+    }
+
+    /// 即使只检查而不发射函数体，也要验证每个具体实例中的布局和字面量。
+    @life()
+    public types.Issue? validate(
+        self, ir.Context&! ctx, Bindings& bindings, ir.Attribute target, Int index
+    ) {
+        guard self.arrays.get(index) is .some(arrays) else { return null; }
+        _ symbol = func.symbol(ctx, target)$.some();
+        _ app = parametric.Application.decode(ctx, ctx.symbol_definition(symbol)$.some())$.some();
+        _ items! = list.ArrayList<ir.Replacement>();
+        self.replacements(ctx, symbol, generics.Instance(application = app), index, items$.mut_ref());
+        _ mapping! = ir.Substitution(items.slice());
+        _ definition = self.get(index);
+        _ body = definition.body$.ref();
+        for t in arrays.slice() {
+            _ site = definition.storage_location(t) ?? body.location(body.root());
+            guard params.bind_shape(ctx, mapping$.mut_ref(), t) is .some(actual) else {
+                return types.Issue(location = site, code = "const_generic_arg_not_const");
+            }
+            if (!bindings.layouts.fits(ctx, actual)) {
+                return types.Issue(location = site, code = "array_length_out_of_range");
+            }
+        }
+        if definition.storage.mismatch(ctx, mapping$.mut_ref()) is .some(site) {
+            return types.Issue(location = site, code = "array_literal_length_mismatch");
+        }
+        return null;
+    }
+
+    public Void publish(Self&! self, ir.Symbol symbol, ir.Parameter value) {
+        self.answers.set(symbol.index, value);
+    }
+
+    public Void dependencies(
+        self, ir.Context&! ctx, Bindings&! bindings, ir.Attribute target,
+        list.ArrayList<ir.Attribute>&! calls, Int index
+    ) {
+        _ symbol = func.symbol(ctx, target)$.some();
+        _ app = parametric.Application.decode(ctx, ctx.symbol_definition(symbol)$.some())$.some();
         _ definition = self.get(index);
         _ items! = list.ArrayList<ir.Replacement>();
-        self.replacements(ctx, symbol, generics.Instance(application = app), items$.mut_ref());
+        self.replacements(ctx, symbol, generics.Instance(application = app), index, items$.mut_ref());
         _ mapping! = ir.Substitution(items.slice());
         for Int i in 0..definition.count() {
             if definition.call_at(ctx, i) is .some(query)
@@ -553,7 +669,6 @@ public struct Definitions: Movable {
                 calls.add(answer);
             }
         }
-        return true;
     }
 
     public (Int, specialization.Plan)? plan(
@@ -572,7 +687,7 @@ public struct Definitions: Movable {
         _ plan! = specialization.Plan.function(ctx, definition, binding, root);
         self.bind_regions(ctx, symbol, binding, body, plan$.mut_ref());
         _ items! = list.ArrayList<ir.Replacement>();
-        self.replacements(ctx, symbol, binding, items$.mut_ref());
+        self.replacements(ctx, symbol, binding, index, items$.mut_ref());
         _ mapping! = ir.Substitution(items.slice());
         if (!plan.bind_storage(ctx, definition.storage$.ref(), mapping$.mut_ref())) { return null; }
         while plan.next(ctx, definition, mapping$.mut_ref()) is .some(request) {

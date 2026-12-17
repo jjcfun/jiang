@@ -59,6 +59,7 @@ cases="$cases|run/slice_leaf_(empty|frozen|function|import|module|nested|record|
 cases="$cases|run/static_ref_(constructor|field_return|late|payload|slice)"
 cases="$cases|run/const_param_(scalars|evaluate|mixed|duplicate|negative|local|typed|order|array|array_eval|empty)"
 cases="$cases|fail/const_param_(bool|constant_type|forward|missing|range|runtime|conflict|type|index|length|overflow)|fail/path_index"
+cases+="|fail/(specialization_local_layout|specialization_extent)"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"
@@ -238,6 +239,7 @@ cases+="|constant/run/(const_array_names|local_const_generic_type)"
 cases+="|generic/check/(where_array_wildcard|const_generic_sentinel_slice_syntax)"
 cases+="|generic/fail/where_array_wildcard_element|generic/run/const_generic_sentinel_slice_identity"
 cases+="|constant/fail/const_array_(negative|bool|runtime_shadow)"
+cases+="|constant/run/const_array_(generic_local|generic_sentinel|nested_dependency|type_argument)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 # 求值和运行期共用泛型定义。只在求值时调用的函数和布尔实例都不应发射。

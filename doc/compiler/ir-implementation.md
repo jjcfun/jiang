@@ -115,7 +115,15 @@
 `comptime_dependency_cycle`，0.6.1 在该例中先报告 JIL 不支持局部声明。
 
 [泛型函数可以为模块长度提供结果](../../test/rebuild/run/direct_ir_lexical_layout_generic.jiang)。
-泛型函数体内以局部初值决定的数组布局仍待按实例求值，不能把单个实例的值写入共享定义。
+泛型定义以 `jiang.sema.const_ref` 保留局部长度和哨兵的引用。实例按自己的符号请求初值，
+[跨实例依赖](../../test/rebuild/run/direct_ir_instance_layout_chain.jiang)沿用 IR 工作队列，
+分别等待求值区域登记和结果就绪。绑定从[内层数组](../../test/rebuild/run/direct_ir_instance_layout_nested.jiang)
+开始，逐个校验字面量，不修改共享定义。未能解除的[递归依赖](../../test/rebuild/fail/direct_ir_instance_layout_cycle.jiang)
+报告 `comptime_dependency_cycle`。
+
+与 0.6.1 有两处已核对的差异。旧版在长度绑定前拒绝[长度相符的字面量](../../test/rebuild/run/direct_ir_instance_layout_literal.jiang)，
+又允许[负长度的布局查询](../../test/rebuild/fail/direct_ir_instance_layout_negative.jiang)生成退出码 255 的程序。
+新入口按实例长度判断字面量是否匹配，负数沿用普通数组长度的诊断 `const_generic_arg_not_const`。
 
 0.6.1 也拒绝[布局环](../../test/rebuild/fail/direct_ir_layout_cycle.jiang)，首条诊断为
 `recursive_const_initializer`，新入口在长度引用处报告 `comptime_dependency_cycle`。

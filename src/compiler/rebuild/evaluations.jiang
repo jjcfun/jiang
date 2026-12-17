@@ -26,10 +26,45 @@ struct Root: Movable {
     Bool active! = false;
 }
 
+enum Preparation: Copyable {
+    instance(ir.Attribute target, Int index, Bool region),
+    value(ir.Symbol symbol),
+}
+
 struct Task: Movable {
     Int index;
     evaluate.Pass pass!;
     Int start;
+}
+
+/// 只有等待实例布局的求值帧需要跨任务保留。各区域的地址和中间值不能混用。
+struct Execution: Movable {
+    public list.ArrayList<Task> stack! = list.ArrayList<Task>();
+    public list.ArrayList<UInt64> fields! = list.ArrayList<UInt64>();
+    public ir.Symbol? waiting! = null;
+}
+
+// 区域登记和初值可用是同一符号的两个独立事件。
+UInt64 region_key(ir.Symbol symbol) { return UInt64(symbol.index) * 2; }
+UInt64 value_key(ir.Symbol symbol) { return region_key(symbol) + 1; }
+
+struct Schedule: Movable {
+    public ir.Worklist queue! = ir.Worklist();
+    public list.ArrayList<Preparation> jobs! = list.ArrayList<Preparation>();
+    public map.WyHashMap<Int, Execution> frames! = map.WyHashMap<Int, Execution>();
+    map.WyHashMap<Int, Bool> requested! = map.WyHashMap<Int, Bool>();
+
+    public Void add(Self&! self, Preparation job) {
+        self.jobs.add(job);
+        self.queue.add(job is .value(_));
+    }
+
+    public Void suspend(Self&! self, Int job, ir.Symbol symbol) {
+        self.queue.depend(job, value_key(symbol));
+        if (self.requested.has(symbol.index)) { return; }
+        self.requested.set(symbol.index, true);
+        self.add(.value(symbol));
+    }
 }
 
 /// 每个模块常量只求值一次。读取尚未就绪的符号时暂停当前帧，沿实际执行路径检测循环。
@@ -81,7 +116,7 @@ public struct Requests: Movable {
         Self&! self, convert.Pipeline&! p, reachability.Program&! program, diagnostic.DiagnosticStore&! diagnostics,
         sema.applications.Bindings&! bindings, Bool concrete
     ) {
-        if (!concrete && !program.templates.has_regions()) { return true; }
+        if (!concrete && !program.templates.needs_preparation()) { return true; }
         _ calls! = list.ArrayList<ir.Attribute>();
         _ pending! = list.ArrayList<Int>();
         _ seen! = map.WyHashMap<Int, Bool>();
@@ -89,35 +124,96 @@ public struct Requests: Movable {
             Self.collect(p, program.compiled()[i]$.ref(), calls$.mut_ref());
         }
         for Int i in 0..self.roots.len() { Self.collect(p, self.roots.ref_at(i).body$.ref(), calls$.mut_ref()); }
+        _ schedule! = Schedule();
         Int cursor! = 0;
-        while cursor < calls.len() {
-            _ target = calls.get(cursor);
-            cursor += 1;
-            if (seen.has(target.index)) { continue; }
-            seen.set(target.index, true);
-            pending.clear();
-            if (!program.templates.dependencies(p.ctx$.mut_ref(), bindings, target,
-                calls$.mut_ref(), pending$.mut_ref())) { continue; }
-            if (concrete) { self.instances.add(target); }
-            for region in pending.slice() {
-                _ source = program.templates.get(region).body$.ref();
-                _ loc = source.location(source.root());
-                guard program.templates.plan(p.ctx$.mut_ref(), bindings, target, region)
-                    is .some(index, plan) && p.instantiate(program.templates.get(index), plan$.ref()) is .some(item)
-                    else { return stages.report(diagnostics, loc, "invalid_specialization", "invalid initializer"); }
-                ir.Body body! = item;
-                _ root = body.root();
-                _ sig = body.attrs(root)[0];
-                _ result = func.component(p.ctx$.ref(), sig, 0)$.some();
-                ir.Attribute[0] empty = [];
-                if (ir.verify(p.ctx$.ref(), body$.ref()) != null
-                    || !body.refine(p.ctx$.ref(), root, p.comptime_region, empty[..])
-                    || !p.source.matches_initializer(p.ctx$.ref(), body$.ref(), p.comptime_region, result)) {
-                    return stages.report(diagnostics, loc, "invalid_comptime_region", "invalid specialized region");
-                }
-                Self.collect(p, body$.ref(), calls$.mut_ref());
-                self.add(p.ctx$.ref(), sig, body, true);
+        ir.Location? blocked! = null;
+        while true {
+            while cursor < calls.len() {
+                _ target = calls.get(cursor);
+                cursor += 1;
+                if (seen.has(target.index)) { continue; }
+                seen.set(target.index, true);
+                pending.clear();
+                guard program.templates.regions_for(p.ctx$.ref(), target, pending$.mut_ref()) is .some(parent)
+                    else { continue; }
+                if (concrete) { self.instances.add(target); }
+                for index in pending.slice() { schedule.add(.instance(target, index, true)); }
+                schedule.add(.instance(target, parent, false));
             }
+            guard schedule.queue.next() is .some(id) else { break; }
+            _ job = schedule.jobs.get(id);
+            if job is .value(key) {
+                guard self.indices.get(key.index) is .some(found) else {
+                    // 产生该值的区域本身也可能依赖布局。区域登记后再启动求值。
+                    schedule.queue.depend(id, region_key(key));
+                    continue;
+                }
+                _ index = found$.get();
+                _ frame! = schedule.frames.take(id) ?? Execution();
+                if (!self.evaluate_root(p, program, bindings, index, frame$.mut_ref(), diagnostics, true)) {
+                    return false;
+                }
+                if frame.waiting is .some(dependency) {
+                    schedule.suspend(id, dependency);
+                    schedule.frames.set(id, frame);
+                    continue;
+                }
+                guard self.values.get(key.index) is .some(value) else { return false; }
+                program.templates.publish(key, value$.get());
+                schedule.queue.wake(value_key(key));
+                continue;
+            }
+            guard job is .instance(target, region, nested) else { return false; }
+            if program.templates.waiting(p.ctx$.mut_ref(), target, region) is .some(key) {
+                _ body = program.templates.get(region).body$.ref();
+                blocked = body.location(body.root());
+                schedule.suspend(id, key);
+                continue;
+            }
+            if program.templates.validate(p.ctx$.mut_ref(), bindings, target, region) is .some(issue) {
+                return stages.report(diagnostics, issue.location, issue.code, issue.code);
+            }
+            if (!nested) {
+                program.templates.dependencies(p.ctx$.mut_ref(), bindings, target, calls$.mut_ref(), region);
+                continue;
+            }
+            _ source = program.templates.get(region).body$.ref();
+            _ loc = source.location(source.root());
+            guard program.templates.plan(p.ctx$.mut_ref(), bindings, target, region)
+                is .some(index, plan) && p.instantiate(program.templates.get(index), plan$.ref()) is .some(item)
+                else { return stages.report(diagnostics, loc, "invalid_specialization", "invalid initializer"); }
+            ir.Body body! = item;
+            _ root = body.root();
+            _ sig = body.attrs(root)[0];
+            _ result = func.component(p.ctx$.ref(), sig, 0)$.some();
+            ir.Attribute[0] empty = [];
+            if (ir.verify(p.ctx$.ref(), body$.ref()) != null
+                || !body.refine(p.ctx$.ref(), root, p.comptime_region, empty[..])
+                || !p.source.matches_initializer(p.ctx$.ref(), body$.ref(), p.comptime_region, result)) {
+                return stages.report(diagnostics, loc, "invalid_comptime_region", "invalid specialized region");
+            }
+            Self.collect(p, body$.ref(), calls$.mut_ref());
+            self.add(p.ctx$.ref(), sig, body, true);
+            schedule.queue.wake(region_key(func.symbol(p.ctx$.ref(), sig)$.some()));
+        }
+        if (!schedule.queue.idle()) {
+            return stages.report(diagnostics, blocked$.some(), "comptime_dependency_cycle",
+                "recursive instance layout");
+        }
+        return true;
+    }
+
+    Bool evaluate_root(
+        Self&! self, convert.Pipeline&! p, reachability.Program&! program,
+        sema.applications.Bindings&! bindings, Int index, Execution&! frame,
+        diagnostic.DiagnosticStore&! diagnostics, Bool preparing = false
+    ) {
+        frame.waiting = null;
+        if (self.values.has(self.roots.ref_at(index).symbol.index)) { return true; }
+        if (frame.stack.empty() && !self.push(p, index, 0, frame.stack$.mut_ref(), diagnostics)) { return false; }
+        while !frame.stack.empty() && frame.waiting == null {
+            if (!self.advance(p, program, bindings, frame.stack$.mut_ref(), frame.fields$.mut_ref(),
+                frame.waiting$.mut_ref(), diagnostics, preparing)) { return false; }
         }
         return true;
     }
@@ -127,16 +223,9 @@ public struct Requests: Movable {
         sema.applications.Bindings&! bindings, Bool concrete
     ) {
         if (!self.specialize(p, program, diagnostics, bindings, concrete)) { return false; }
-        _ stack! = list.ArrayList<Task>();
-        _ fields! = list.ArrayList<UInt64>();
+        _ frame! = Execution();
         for Int i in 0..self.roots.len() {
-            if (self.values.has(self.roots.ref_at(i).symbol.index)) { continue; }
-            if (!self.push(p, i, 0, stack$.mut_ref(), diagnostics)) { return false; }
-            while !stack.empty() {
-                if (!self.advance(p, program, bindings, stack$.mut_ref(), fields$.mut_ref(), diagnostics)) {
-                    return false;
-                }
-            }
+            if (!self.evaluate_root(p, program, bindings, i, frame$.mut_ref(), diagnostics)) { return false; }
         }
         if (concrete && !self.roots.empty()) {
             Int kept! = 0;
@@ -153,8 +242,8 @@ public struct Requests: Movable {
 
     Bool advance(
         Self&! self, convert.Pipeline&! p, reachability.Program&! program,
-        sema.applications.Bindings&! bindings, list.ArrayList<Task>&! stack,
-        list.ArrayList<UInt64>&! fields, diagnostic.DiagnosticStore&! diagnostics
+        sema.applications.Bindings&! bindings, list.ArrayList<Task>&! stack, list.ArrayList<UInt64>&! fields,
+        ir.Symbol?&! waiting, diagnostic.DiagnosticStore&! diagnostics, Bool preparing
     ) {
         _ top = stack.len() - 1;
         Task&! task = stack.mut_ref_at(top);
@@ -192,6 +281,11 @@ public struct Requests: Movable {
                 guard event is .constant(symbol) else { return false; }
                 key = symbol;
             }
+            if (preparing && !self.values.has(key.index)) {
+                pass.remaining += 1;
+                waiting$.set(key);
+                return true;
+            }
             guard self.indices.get(key.index) is .some(found) else {
                 return stages.report(diagnostics, loc, "missing_definition", "missing constant definition");
             }
@@ -215,6 +309,11 @@ public struct Requests: Movable {
         guard event is .call(signature) else {
             _ code = evaluate.failure_code(event$.ref());
             return stages.report(diagnostics, loc, code, code);
+        }
+        if preparing && program.templates.waiting(p.ctx$.mut_ref(), signature) is .some(key) {
+            task.pass.remaining += 1;
+            waiting$.set(key);
+            return true;
         }
         guard func.linkage(p.ctx$.ref(), signature) == null
             && program.resolve(p, bindings, signature) is .some(index) else {
