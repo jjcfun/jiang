@@ -13,6 +13,8 @@ import aggregate;
 import mem;
 alias constraints = import "./constraints.jiang";
 alias generics = import "./generics.jiang";
+alias storage = import "./storage_checks.jiang";
+alias checks = import "./generic_checks.jiang";
 alias shapes = import "./shapes.jiang";
 alias lifetime = import "./life.jiang";
 alias dispatch = import "./dispatch.jiang";
@@ -262,15 +264,6 @@ struct Edge: Copyable {
     Caller caller;
 }
 
-enum StorageKind { read_write, allocation, array, exclusive, handle, transfer, layout }
-
-struct StorageUse: Copyable {
-    ir.Symbol owner;
-    ir.Type t;
-    ir.Location site;
-    StorageKind kind;
-}
-
 struct Exclusion: Copyable {
     ir.Symbol owner;
     ir.Symbol formal;
@@ -285,66 +278,9 @@ public struct Obligations: Movable {
     parametric.ExpansionGraph expansion! = parametric.ExpansionGraph();
     map.WyHashMap<Int, list.ArrayList<Caller>> callers! = map.WyHashMap<Int, list.ArrayList<Caller>>();
     list.ArrayList<Exclusion> pending! = list.ArrayList<Exclusion>();
-    list.ArrayList<StorageUse> storage! = list.ArrayList<StorageUse>();
-
-    /// 裸切片可作为类型实参，但不提供独立布局。沿调用边转发尚未确定的布局要求。
-    public Void layout(Self&! self, ir.Context& ctx, ir.Symbol owner, ir.Type t, ir.Location site) {
-        if (parametric.parameter_symbol(ctx, t) != null) {
-            self.storage.add(StorageUse(owner = owner, t = t, site = site, kind = .layout));
-        }
-    }
-
-    /// 只对显式类型保留外层约束，取址推导的目标可以随具体句柄改变。
-    public Void handle(Self&! self, ir.Context& ctx, ir.Symbol owner, ir.Type t, ir.Location site) {
-        if params.handle_base(ctx, t) is .some(base) && parametric.parameter_symbol(ctx, base) != null {
-            self.storage.add(StorageUse(owner = owner, t = t, site = site, kind = .handle));
-        }
-    }
-
-    /// 可赋值的槽不授予所存句柄额外的权限。类型形参沿实际调用边继续检查。
-    public types.Issue? exclusive(
-        Self&! self, ir.Context& ctx, ir.Symbol owner, ir.Type t, ir.Location site
-    ) {
-        if (loan_types.writable(ctx, t) == false) {
-            return types.Issue(location = site, code = "immutable_borrow_source");
-        }
-        if (parametric.parameter_symbol(ctx, t) != null) {
-            self.storage.add(StorageUse(owner = owner, t = t, site = site, kind = .exclusive));
-        }
-        return null;
-    }
-
-    /// 按值跨越调用边界时，刚构造的临时值也需要移动。只沿按值字段复核未绑定的类型。
-    public types.Issue? transfer(
-        Self&! self, ir.Context& ctx, shapes.Table&! layouts, ir.Symbol owner, ir.Type t, ir.Location site
-    ) {
-        layouts.ensure(ctx, t);
-        if (!layouts.movable(t)) { return types.Issue(location = site, code = "non_movable_value_transfer"); }
-        if (specialization.parameterized_element(ctx, t)) {
-            self.storage.add(StorageUse(owner = owner, t = t, site = site, kind = .transfer));
-        }
-        return null;
-    }
-
-    /// 定长数组也可能依赖形参。沿调用边替换整个数组，逐层检查步长与长度的乘积。
-    public Void local_array(Self&! self, ir.Symbol owner, ir.Type t, ir.Location site) {
-        self.storage.add(StorageUse(owner = owner, t = t, site = site, kind = .array));
-    }
-
-    /// 裸指针和拥有切片不记录元素内部的借用来源。尚未确定的元素类型沿调用边复核。
-    public types.Issue? buffer_element(
-        Self&! self, ir.Context& ctx, shapes.Table&! layouts, ir.Symbol owner, ir.Type t, ir.Location loc, Bool alloc
-    ) {
-        layouts.ensure(ctx, t);
-        if (specialization.parameterized_element(ctx, t) && !layouts.known_borrow(t)) {
-            self.storage.add(StorageUse(owner = owner, t = t, site = loc,
-                kind = if alloc { .allocation } else { .read_write }));
-        } else if (layouts.width(t) != 0) {
-            UInt8[]& code = if alloc { "generic_constraint_not_satisfied" } else { "unsupported_syntax" };
-            return types.Issue(location = loc, code = code);
-        }
-        return null;
-    }
+    storage.Storage requirements! = storage.Storage();
+    list.ArrayList<types.Predicate> predicates! = list.ArrayList<types.Predicate>();
+    list.ArrayList<(ir.Symbol, ir.Type)> tags! = list.ArrayList<(ir.Symbol, ir.Type)>();
 
     map.WyHashMap<Int, list.ArrayList<parametric.Application>> requests! =
         map.WyHashMap<Int, list.ArrayList<parametric.Application>>();
@@ -389,6 +325,38 @@ public struct Obligations: Movable {
             }
         }
         return true;
+    }
+
+    /// 只读解析图中的原始要求。具体 Trait 分派和沿调用链推导出的约束留在本轮工作队列。
+    public types.Issue? read(
+        Self&! self, ir.Context&! ctx, symbols.Symbols& modules, ir.Body& graph, checks.Index& index, Int start
+    ) {
+        for Int i in start..index.len() {
+            _ entry = index.get(ctx, graph, i);
+            _ fact = entry[0];
+            _ loc = entry[1];
+            if fact is .application(owner, app, dynamic) {
+                if modules.header(owner) is .some(header) && !self.finite(ctx, owner, header.generic, app) {
+                    return types.Issue(location = loc, code = "unbounded_generic_instantiation");
+                }
+                if (!self.expansion.record(ctx, app)) {
+                    return types.Issue(location = loc, code = "unbounded_generic_instantiation");
+                }
+                if (dynamic) { self.dispatch(ctx, app); }
+                else { self.register(ctx, Caller(owner = owner, binding = generics.Instance(application = app),
+                    site = loc)); }
+            } else if fact is .default_check(owner, target) {
+                if (!self.forward_default(ctx, owner, target)) {
+                    return types.Issue(location = loc, code = "unbounded_generic_instantiation");
+                }
+            } else if fact is .storage_use(use) { self.requirements.items.add(use); }
+            else if fact is .exclusion(owner, formal, t) {
+                self.pending.add(Exclusion(owner = owner, formal = formal, t = t));
+            } else if fact is .predicate(owner, test) {
+                self.predicates.add(types.Predicate(owner = owner, test = test, site = loc));
+            } else if fact is .discriminant(owner, t) { self.tags.add((owner, t)); }
+        }
+        return null;
     }
 
     // 调用和需求的登记顺序不固定。每个新需求只与已有调用配对，新增调用也只通知已有需求。
@@ -506,19 +474,17 @@ public struct Obligations: Movable {
         Self&! self, ir.Context&! ctx, types.Names&! names, symbols.Symbols& modules, Witnesses& witnesses
     ) {
         if self.link(ctx, witnesses) is .some(issue) { return issue; }
-        while !names.pending_handles.empty() {
-            _ item = names.pending_handles.pop();
-            self.handle(ctx, item[0], item[1], item[2]);
-        }
-        if (self.storage.empty() && self.pending.empty() && names.predicates.empty()
-            && names.pending_tags.empty()) { return null; }
+        if (self.requirements.items.empty() && self.pending.empty() && self.predicates.empty()
+            && self.tags.empty()) { return null; }
         _ seen! = map.WyHashMap<Int, Bool>();
         // 判别值只依赖枚举实参。沿调用边替换形参，重复的实例无需重建函数体。
-        while !names.pending_tags.empty() {
-            _ item = names.pending_tags.pop();
+        while !self.tags.empty() {
+            _ item = self.tags.pop();
             guard self.callers.get(item[0].index) is .some(calls) else { continue; }
             _ tag = aggregate.tag_of(ctx, item[1])$.some();
-            _ state = names.enumerations.get(tag.symbol.index)$.some();
+            guard names.enumerations.get(tag.symbol.index) is .some(state) else {
+                return types.Issue(location = calls.get(0).site, code = "invalid_bindings");
+            }
             for call in calls.slice() {
                 _ t = call.binding.result_type(ctx, item[1]);
                 _ key = aggregate.applied(ctx, t)$.some();
@@ -527,19 +493,17 @@ public struct Obligations: Movable {
                 if state.waiting(ctx, t, names.dimensions$.ref()) is .some(symbol) {
                     _ local = !modules.constant_initializer(symbol);
                     names.waiting = types.Demand(symbol = symbol, site = call.site, local = local);
-                    names.pending_tags.add(item);
                     return null;
                 }
                 _ pending = try state.validate(ctx, t, call.site, names.dimensions$.ref())
                     catch issue { return issue; };
-                if pending is .some(parent) { names.pending_tags.add((parent, t)); }
+                if pending is .some(parent) { self.tags.add((parent, t)); }
             }
         }
-        while !names.predicates.empty() {
-            _ item = names.predicates.pop();
+        while !self.predicates.empty() {
+            _ item = self.predicates.pop();
             guard item.resolve(ctx, names, modules, item.test.left) is .some(left)
                 && item.resolve(ctx, names, modules, item.test.right) is .some(right) else {
-                names.predicates.add(item);
                 return null;
             }
             _ predicate = generics.ConstantTest(left = left, right = right, equal = item.test.equal,
@@ -556,19 +520,15 @@ public struct Obligations: Movable {
                 _ test = predicate.bind(ctx, call.binding);
                 if test.result(ctx) is .some(valid) {
                     if (!valid) { return types.Issue(location = call.site, code = "generic_constraint_not_satisfied"); }
-                } else { names.predicates.add(types.Predicate(owner = call.owner, test = test, site = call.site)); }
+                } else { self.predicates.add(types.Predicate(owner = call.owner, test = test, site = call.site)); }
             }
         }
-        while !self.storage.empty() {
-            _ item = self.storage.pop();
+        while !self.requirements.items.empty() {
+            _ item = self.requirements.items.pop();
             guard self.callers.get(item.owner.index) is .some(calls) else { continue; }
             _ count = calls.len();
-            Int mode = switch item.kind {
-                .read_write => 0, .allocation => 1, .array => 2, .exclusive => 3, .handle => 4, .transfer => 5,
-                .layout => 6,
-            };
-            ir.Parameter[3] args = [.symbol_ref(item.owner), .type_ref(item.t), .integer(mode)];
-            _ key = ctx.attribute(ctx.dialect(0, "jiang.sema"), "storage_use", args[..]);
+            _ d = ctx.dialect(0, "jiang.sema");
+            _ key = item.encode(ctx, d);
             if (seen.has(key.index)) { continue; }
             seen.set(key.index, true);
             for Int i in 0..count {
@@ -580,7 +540,7 @@ public struct Obligations: Movable {
                         return types.Issue(location = item.site, code = "generic_constraint_not_satisfied");
                     }
                     if (parametric.parameter_symbol(ctx, actual) != null) {
-                        self.handle(ctx, call.owner, call.binding.result_type(ctx, item.t), item.site);
+                        self.requirements.handle(ctx, call.owner, call.binding.result_type(ctx, item.t), item.site);
                     }
                     continue;
                 }
@@ -589,19 +549,20 @@ public struct Obligations: Movable {
                     if (params.unsized_view(ctx, t) != null) {
                         return types.Issue(location = item.site, code = "generic_constraint_not_satisfied");
                     }
-                    self.layout(ctx, call.owner, t, item.site);
+                    self.requirements.layout(ctx, call.owner, t, item.site);
                 } else if (item.kind == .transfer) {
-                    if self.transfer(ctx, names.lifetimes$.mut_ref(), call.owner, t, item.site) is .some(issue) {
+                    if self.requirements.transfer(ctx, names.lifetimes$.mut_ref(), call.owner, t, item.site)
+                        is .some(issue) {
                         return issue;
                     }
                 } else if (item.kind == .exclusive) {
-                    if self.exclusive(ctx, call.owner, t, item.site) is .some(issue) { return issue; }
+                    if self.requirements.exclusive(ctx, call.owner, t, item.site) is .some(issue) { return issue; }
                 } else if (item.kind == .array) {
                     if (!names.lifetimes.fits(ctx, t)) {
                         return types.Issue(location = item.site, code = "array_length_out_of_range");
                     }
-                    if (self.callers.has(call.owner.index)) { self.local_array(call.owner, t, item.site); }
-                } else if self.buffer_element(ctx, names.lifetimes$.mut_ref(), call.owner, t, item.site,
+                    if (self.callers.has(call.owner.index)) { self.requirements.local_array(call.owner, t, item.site); }
+                } else if self.requirements.buffer_element(ctx, names.lifetimes$.mut_ref(), call.owner, t, item.site,
                     item.kind == .allocation) is .some(issue) {
                     return issue;
                 }
@@ -703,7 +664,8 @@ public generics.Instance@types.Issue probe(
 @life()
 public ir.Attribute@types.Issue commit(
     ir.Context&! ctx, shapes.Table&! layouts, Obligations&! obligations, ir.Symbol owner,
-    ir.Attribute prototype, generics.Instance binding, ir.Location loc, Bool dispatch, providers.Table& groups
+    ir.Attribute prototype, generics.Instance binding, ir.Location loc, Bool dispatch, providers.Table& groups,
+    checks.Batch&! batch
 ) {
     _ declaration = binding.application.declaration;
     for Int i in 0..binding.application.actuals(ctx).length {
@@ -714,14 +676,12 @@ public ir.Attribute@types.Issue commit(
         }
         _ required = layouts.formals.bounds(ctx, symbol);
         if (required.pending(ctx, t, layouts.capabilities(ctx, t))) {
-            obligations.pending.add(Exclusion(owner = owner, formal = symbol, t = t));
+            batch.add(.exclusion(owner, symbol, t), loc);
         }
     }
     if (!obligations.expansion.record(ctx, binding.application)) {
         throw types.Issue(location = loc, code = "unbounded_generic_instantiation");
     }
-    if (dispatch) { obligations.dispatch(ctx, binding.application); }
-    else { obligations.register(ctx, Caller(owner = owner, binding = binding, site = loc)); }
     guard signature(ctx, layouts, prototype, binding, groups) is .some(result) else {
         throw types.Issue(location = loc, code = "incompatible_lifetime_shapes");
     }
@@ -729,6 +689,7 @@ public ir.Attribute@types.Issue commit(
         && captures.contains_stack_callable(ctx, func.component(ctx, result, 0)$.some())) {
         throw types.Issue(location = loc, code = "stack_fn_escape");
     }
+    batch.add(.application(owner, binding.application, dispatch), loc);
     return result;
 }
 

@@ -392,6 +392,12 @@
 沿调用关系向调用方传播，仅替换相关类型，按声明和类型去重。
 仅检查单函数时不会进入未选中的函数体，函数体内产生的额外约束由全量检查验证。
 
+`jiang.sema.obligation` 在解析图中保留[原始要求](../../src/compiler/dialect/jiang/sema/generic_checks.jiang)。
+泛型调用记录调用方和实例键，Trait 调用保留分派需求。默认值验证单独连接形参，不产生运行期调用。
+[存储要求](../../src/compiler/dialect/jiang/sema/storage_checks.jiang)、负约束、常量条件和判别值检查都保留来源位置。
+复核时从图中重建调用关系和工作队列，沿调用边推导出的结果只在当前轮次使用。
+[重建测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖追加和删除调用、重复发布以及经过默认值的递归增长。
+
 [类型布局](../../src/compiler/dialect/jiang/sema/shapes.jiang)分别缓存移动、隐式复制和显式读取能力。
 普通结构体默认可移动，隐式复制要求声明 `Copyable` 且所有字段可复制。
 [显式读取](../../test/rebuild/run/direct_ir_bounds_read.jiang)保留 Jiang 的 [`$.get()` 规则](ownership-compatibility.md#显式读取)。
