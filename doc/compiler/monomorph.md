@@ -1,7 +1,7 @@
 # JIL 实例化设计
 
 以下是 0.6.1 的逻辑依赖。实际流水线在整包借用检查前已经收集部分可达实例。
-0.7 的[泛型与按需下降](ir-implementation.md#泛型与按需下降)沿用先检查泛型体、按需生成具体代码的原则。
+0.7 的[泛型与按需下降](../rebuild/ir-implementation.md#泛型与按需下降)沿用先检查泛型体、按需生成具体代码的原则。
 
 每个源码函数只 lower 一份允许包含泛型参数的 generic JIL。可达实例由
 `InstanceKey = DefId + GenericArgs` 标识；实例化是对 generic body 的读取视图，不生成第二份 CFG。

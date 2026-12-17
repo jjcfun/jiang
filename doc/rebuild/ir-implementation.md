@@ -1341,7 +1341,7 @@ IR 框架提供会话内的方言登记与函数体构造。
 - **借用来源与权限**由 `jiang.place` 和 `jiang.ownership` 表达。`jiang.ownership.borrow` 接收一个位置，
   返回 `!jiang.ownership.shared<T>` 或 `!jiang.ownership.exclusive<T>`。输入可沿投影追溯到根存储。
   重借用还需保留父借用关系，跨调用时依据签名传播。扩展提供的借用结束点也必须经过验证。
-- **有效范围**由[借用检查](borrow-check.md)结合控制流、后续使用和逃逸关系计算。最后一次使用
+- **有效范围**由[借用检查](../compiler/borrow-check.md)结合控制流、后续使用和逃逸关系计算。最后一次使用
   之后可恢复对来源位置的访问。分支合流和循环需考虑所有可达路径，不能按文本顺序截断借用。
   IR 的 `Region` 表示操作拥有的结构区域，与引用能在哪些程序点使用是两件事。
 
@@ -1722,7 +1722,7 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 **原有编译入口默认启用方言下降。** 编译器从 Jiang AST 和已检查的语义事实构造高层操作，
 按目标下降到 JIL。词法块、整数运算、条件分支、循环、字段与索引投影以及调用契约已接入。
 借用检查、单态化、析构、编译期求值和后端继续消费 JIL。未接管的部分保留宿主语义。
-[Language Provider](dsl.md) 的 `parse` 仍可返回宿主管理的 Jiang AST。
+[Language Provider](../compiler/dsl.md) 的 `parse` 仍可返回宿主管理的 Jiang AST。
 成员访问和生命周期签名已接入宿主语义查询。几何示例通过标准语法工厂向宿主提交跨包的
 纯整数操作和转换规则。下文区分已实现的整数表达式接口和仍在设计中的通用方言接口。
 
@@ -1825,7 +1825,7 @@ public const std.jiang.IntegerOperation[1] operations = [
 即使替换后的类型相同也不能绕过计算或写入另一个字段。运算、隐式转换和提前退出仍沿用宿主语义。
 
 对有析构义务的局部值或按值形参的静态字段，右侧成功后才替换旧值。
-借用检查之后由 [JIL 析构处理](jil.md#drop-elaboration) 根据字段是否已经移出决定是否析构。
+借用检查之后由 [JIL 析构处理](../compiler/jil.md#drop-elaboration) 根据字段是否已经移出决定是否析构。
 通过引用、动态下标或全局存储写入的目标不复用局部字段的初始化标记。
 
 ### 内建索引投影
@@ -1907,7 +1907,7 @@ public const std.jiang.IntegerOperation[1] operations = [
 
 ## 编译器中的方言下降
 
-从 [Semantic Model](semantic-model.md) 到 [JIL](jil.md) 的边界开始迁移。
+从 [Semantic Model](../compiler/semantic-model.md) 到 [JIL](../compiler/jil.md) 的边界开始迁移。
 先沿用类型检查和目标布局信息，验证方言下降后生成的 JIL 能直接交给现有的借用检查、
 析构处理、编译期执行和 LLVM 后端。当前可以从同一份源码快照的 AST 构造首批整数函数。
 

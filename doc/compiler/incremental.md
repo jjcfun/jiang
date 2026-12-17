@@ -1,5 +1,7 @@
 # Incremental Compilation 设计
 
+本文记录 0.6.1 的方案。0.7 见[重构版增量编译设计](../rebuild/incremental.md)。
+
 增量编译只复用具有稳定身份的语义事实和构建产物。`DefId`、`TypeId`、Semantic Model node、
 `jil.FunctionId` 等均为单次 compilation 的 handle，不能写入长期缓存。
 

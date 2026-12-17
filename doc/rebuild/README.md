@@ -1,0 +1,18 @@
+# Jiang 0.7 编译器重构
+
+从 [IR Framework 与方言分层](ir-framework.md) 开始，了解 Parser 如何直接生成
+`jiang.syntax`，以及 Jiang 和自定义语言如何共享按需转换流程。
+
+## 设计
+
+- [增量编译与并发调度](incremental.md) 说明请求去重、依赖失效、协程和 Domain 的职责。
+- [借用与存储寿命](ownership.md) 说明位置、借用来源、生命周期契约和清理规则。
+- [闭包](closures.md) 说明可调用类型、捕获环境与调用权限。
+- [字符与字符串](literals.md) 说明字面量表示、类型检查和存储。
+
+## 实现与对照
+
+- [IR 实现与验证记录](ir-implementation.md) 从独立编译入口开始，另保留早期迁移实验和旧前端对照。
+- [0.6.1 与 0.7 借用语义对照](ownership-compatibility.md) 记录历史行为、复现用例与设计取舍。
+
+语言规则见[语言设计](../language-design.md)。旧版编译器的阶段设计见[编译器架构](../architecture.md)。
