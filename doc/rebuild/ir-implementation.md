@@ -38,6 +38,10 @@
 首次导入的绑定标记为 `module_scope`，同一文件的其他别名只引用模块编号。
 根操作用 `prelude` 按查找顺序记录隐式模块。[执行器类型](../../test/rebuild/run/implicit_executor.jiang)按需加载，本地声明优先。
 [显式导入](../../test/rebuild/run/prelude_explicit_first.jiang)与隐式加载复用同一模块和 Trait 身份。
+[同步原语](../../test/rebuild/run/prelude_storage.jiang)通过 `implicit_type` 记录模块和选中的名字，
+隐式查找不暴露[其他内建函数](../../test/rebuild/fail/prelude_hidden.jiang)。
+Driver 从入口文件和完整引入的核心协议、扩展出发，沿实际导入边确定完整检查范围。
+选择性引入的类型只加载所需定义，显式导入同一文件后仍完整检查。
 重建时恢复每个模块的作用域，并检查重载链入边与模块编号。
 文件身份及对应的模块编号由输入层提供，不跨编译复用。
 `Parameter.symbol_ref` 保存会话内句柄。[符号路径](../../src/compiler/ir/symbols.jiang)则从最近的作用域逐段查找定义。
@@ -65,6 +69,8 @@
 `jiang.sema.associated` 保存关联类型的基础约束或关联常量的类型。`jiang.sema.refinement` 记录子 Trait 为关联类型追加的约束。
 在确认父项后，Trait 内的 [`associated Context = Int`](../../test/rebuild/run/associated_type_default.jiang)
 沿用已有成员的符号。没有同名成员时，无限定的类型默认值同时声明关联类型。
+默认方法的[关联类型等式](../../test/rebuild/run/associated_method_conditions.jiang)约束当前方法的 `Self`。
+显式类型与常量形参优先，其他方法仍使用原来的约束。
 默认值作为 `jiang.sema.trait` 的可选属性写回，与强制等式分开保存。显式实现可覆盖默认值，
 [公开接口检查](../../test/rebuild/fail/surface_default/main.jiang)也检查默认值中的类型。
 形参等关联项声明就绪后再建立投影。每个[接收者](../../test/rebuild/run/associated_declared_bound.jiang)有独立的投影，
@@ -776,7 +782,9 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 [词法查找](../../test/rebuild/fail/direct_ir_member_import_boundary.jiang)止于当前文件作用域。
 [具体记录的扩展别名](../../test/rebuild/run/direct_ir_member_extension.jiang)按调用模块可见的扩展筛选，
 [私有导入](../../test/rebuild/fail/direct_ir_member_extension.jiang)不会向下游公开扩展。
-[类型别名](../../test/rebuild/run/direct_ir_alias_layers.jiang)保留数组、引用和可选后缀。裸路径仍参与名字转发。
+[类型别名](../../test/rebuild/run/direct_ir_alias_layers.jiang)保留数组、引用和可选后缀。
+[裸路径别名](../../test/rebuild/run/param_alias.jiang)转发记录、枚举或 Trait 的声明键。
+不同使用点独立绑定类型实参，[已固定实参的别名](../../test/rebuild/fail/param_alias_closed.jiang)不能再次绑定。
 [导入解析](../../src/compiler/dialect/jiang/sema/imports.jiang)按名称和导出集唤醒依赖。
 每条通配边只消费新增导出，重复路径共享原声明。函数和模块名字稳定后，类型别名仍按需绑定。
 每个文件有独立的函数和类型名字空间，跨文件访问逐段检查公开性。别名目标与函数签名在声明文件中解析。
@@ -1726,6 +1734,10 @@ IR 框架提供会话内的方言登记与函数体构造。
   可取得从源操作到失败点的操作名序列。副作用操作可以保留为输入值的定义。
 
 ### 生命周期契约与借用范围
+
+[裸指针字段](../../test/lang/lifetime/check/raw_pointer_logical_storage.jiang)的空 `@life()` 表示只保存地址。
+非空绑定通过 `jiang.ownership.storage` 标记元素的逻辑存储，按元素展开借用位置。
+写入字段时通过指针视图传递元素来源，保留原指针的写权限限制。
 
 生命周期涉及函数接口和函数体两个层面。以返回某个参数的字段引用为例，调用方通过签名就能
 知道引用可能来自哪个参数，函数体检查还需要证明每条返回路径都满足该约定。

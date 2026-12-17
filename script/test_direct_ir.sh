@@ -190,6 +190,8 @@ cases+="|run/(module_conditional(_forward)?|extent_modules|record_conditional|tr
 cases+="|fail/module_conditional_(type|private|missing)"
 cases+="|run/((build|enum)_conditional|generic_member_parameter|implicit_executor|prelude_explicit_first)"
 cases+="|fail/(private_function_reexport|generic_member_shadow_unused)"
+cases+="|run/(param_alias|prelude_storage|prelude_shadow)|fail/(param_alias_(closed|missing)|prelude_hidden)"
+cases+="|(run|fail)/associated_method_conditions"
 cases+="|(run|fail)/(hash|sendable)_[^/]*"
 cases+="|fail/(equality_(condition|forward|missing|negative|requirement|signature))"
 cases+="|(run|fail)/contiguous_[^/]*|fail/specialization_contiguous_[^/]*|fail/specialization_callback_layout"
@@ -458,6 +460,7 @@ cases+="|function/fail/lambda_fn_(inner_scope_capture_escape|mutable_capture_liv
 cases+="|function/fail/lambda_fn_(mutable_capture_requirement_not_declared|return_noncapturing)"
 cases+="|function/fail/lambda_fn_return_(array|capture|explicit_ref_capture|field_capture|holder_capture|local)_escape"
 cases+="|function/fail/lambda_fn_return_(optional|snapshot_capture|tuple)_escape"
+cases+="|lifetime/check/raw_pointer_logical_storage|lifetime/fail/(imported_)?raw_pointer_generic_outlives_escape"
 cases+="|lifetime/check/callable_field_region_bindings|lifetime/fail/callable_field_[^/]*"
 cases+="|function/check/inline_attribute|function/fail/inline_attribute_(mode|trait_signature)"
 cases+="|type/fail/inline_attribute_struct|type/check/(sentinel_pointer_intrinsic_ops|type_pattern_extension_targets)"
@@ -486,6 +489,13 @@ done
 "$JIANGC" --dump-resolution -o "$work/implicit.ir" test/rebuild/run/implicit_executor.jiang
 grep -Fq '@<executor>::@<types>::@Domain' "$work/implicit.ir"
 grep -Fq '@<traits>::@<types>::@Sendable' "$work/implicit.ir"
+
+# 选择性导入只公开类型，已在当前文件中声明的类型不应触发隐式模块加载。
+"$JIANGC" --dump-resolution -o "$work/storage.ir" test/rebuild/run/prelude_storage.jiang
+grep -Fq '@<atomic>::@<types>::@Atomic' "$work/storage.ir"
+grep -Fq '@<mutex>::@<types>::@Mutex' "$work/storage.ir"
+"$JIANGC" --dump-resolution -o "$work/shadow.ir" test/rebuild/run/prelude_shadow.jiang
+if grep -Eq '@<(executor|atomic|mutex)>' "$work/shadow.ir"; then exit 1; fi
 
 # 未请求的异步声明仍可参与索引。查询签名时不能将其当作同步函数。
 cat >"$work/selected.jiang" <<'END'
