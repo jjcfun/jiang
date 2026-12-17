@@ -36,7 +36,10 @@
 `Parameter.symbol_ref` 保存会话内句柄。[符号路径](../../src/compiler/ir/symbols.jiang)则从最近的作用域逐段查找定义。
 
 声明发现与签名请求分开。未使用的函数参与名称决议，无需为它生成已检查签名。
-`--dump-resolution` 在检查函数前从声明图重建绑定和函数头索引，只输出按需生成的解析图。
+`--dump-resolution` 在检查函数前从声明图重建符号绑定、函数头和[类型名称索引](../../src/compiler/dialect/jiang/sema/type_bindings.jiang)。
+`jiang.sema.type_binding` 记录所属模块、名字、可见性和可选的成员符号。记录、枚举和 Trait 引用各自的声明符号，
+类型别名通过路径属性关联解析图中的 `alias_path` 或 `alias_bound`。通配导入共享原始声明，公开转发只修改本地绑定。
+[别名测试](../../test/compiler/ir/framework/run/alias_queries.jiang)覆盖绑定前后的重建、失败重试和重复声明。
 解析图根操作和 `jiang.sema.namespace` 提供符号表。签名请求按父作用域和名称查找。
 [作用域索引](../../test/compiler/ir/framework/run/symbol_scopes.jiang)可从操作重建。末尾追加时只扫描新增部分，
 改名或重排后重新索引受影响的块。首个定义直接存入索引，第二个不同名称才需要分配桶数组。
