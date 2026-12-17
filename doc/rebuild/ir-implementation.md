@@ -340,9 +340,12 @@
 [重复形参](../../test/rebuild/fail/extension_repeated.jiang)必须绑定到同一类型。
 [重载](../../test/rebuild/run/direct_ir_extend_priority.jiang)在能接受实参的候选里依次优先选择
 固有方法、具体扩展和泛型扩展。同级候选按普通重载规则选择。
-[依赖接收者的扩展选择](../../test/rebuild/run/specialization_extension_float.jiang)尚未完成。
-当数组长度在实例化时才确定，模板阶段选中的泛型方法可能遮蔽届时才适用的具体扩展。
-0.6.1 和当前入口在该例的第 27 行都触发断言。需要保留调用点的候选和字面量信息，按实例重新试配。
+[依赖接收者的扩展选择](../../test/rebuild/run/specialization_extension_float.jiang)按实例和调用位置重选。
+语义方言保留实参标签、显式泛型实参和裸字面量信息。先由形参和已定型实参确定期望类型，
+再按目标精度处理字面量。没有约束的直接类型参数使用[字面量默认类型](../../test/rebuild/run/direct_ir_extension_expected.jiang)，
+不沿用模板候选的精度。[已定型的数值](../../test/rebuild/fail/direct_ir_numeric_binding.jiang)需要显式转换。
+例如 `Float f = 2` 在重建入口按目标类型初始化，0.6.1 在此报 `initializer_type_mismatch`。
+重选后生命周期契约变化时仍保守拒绝，尚需按新签名重新验证调用者的借用来源。
 
 [数组类型调用与下标调用](../../test/rebuild/run/direct_ir_static_array.jiang)共用下标语法，语义方言先查值绑定。
 匹配扩展目标时连同类型一起捕获[长度](../../test/rebuild/run/pattern_length.jiang)和

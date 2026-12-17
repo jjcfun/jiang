@@ -48,6 +48,12 @@ cases="$cases|trait_(copy|late_copy|cycle|parent_negative|pinned_parent|conflict
 cases="$cases|trait_(borrow|module|mutable|duplicate|missing_bound|unmarked|visibility|cross_module)"
 cases="$cases|trait_(parent_missing|receiver|static_mismatch|wrong|self_nominal|static)"
 cases="$cases|extension_(ambiguity|distinct|repeated|default|forward|generic|repeated_valid|self_type|shared)"
+cases="$cases|fail/specialization_extension_(ambiguous|effect|explicit_tie|initializer|integer_overflow)"
+cases="$cases|fail/specialization_extension_(invalid_default|method_arity|method_tie|mismatch|overload_tie)"
+cases="$cases|run/specialization_extension_(aggregate|changed|cycle|defaults|explicit_float|explicit_integer)"
+cases="$cases|run/specialization_extension_(float|integer|integer_layout|labels|loop|method|overloads|priority)"
+cases="$cases|run/specialization_extension_method_(constraint|explicit|mixed|overload|priority|single)"
+cases="$cases|run/specialization_extension_(ranks|reorder|result|selection|unsafe)"
 cases="$cases|trait_(defaults|invalid_default)"
 cases="$cases|record_default_(cycle|type)"
 cases="$cases|where_shape_(identity|wrong_pair|unused|nested|negative|array|overload)|conformance_where"
@@ -388,6 +394,11 @@ grep -q 'jiang.syntax.intrinsic(.*#jiang.syntax.mut_ptr' "$work/drop.syntax"
 grep -q 'jiang.syntax.function() #jiang.syntax.deinit' "$work/drop.syntax"
 
 # 布局依赖触发两次重试，已经发布的回调不能重复生成。
+# 同一实例中的两个调用共享模板签名，只有裸字面量按具体扩展的形参重新定型。
+"$JIANGC" --dump-core -o "$work/score.core" test/rebuild/run/specialization_extension_float.jiang
+for width in 32 64; do
+  grep -E "core.func.call.*@score.*array<.*>, 2>>.*!core.arith.f<$width>" "$work/score.core" >/dev/null
+done
 "$JIANGC" --dump-core -o "$work/retry.core" test/rebuild/run/direct_ir_nested_retry.jiang
 test "$(grep -c 'core.func.func().*<lambda[.]' "$work/retry.core")" -eq 1
 

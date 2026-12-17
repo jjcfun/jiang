@@ -15,6 +15,8 @@ alias generics = import "./generics.jiang";
 alias predicates = import "./requirements.jiang";
 alias patterns = import "./patterns.jiang";
 alias providers = import "./providers.jiang";
+alias overload = import "./overload.jiang";
+alias dispatch = import "./dispatch.jiang";
 alias calls = import "./calls.jiang";
 alias applications = import "./applications.jiang";
 import aggregate;
@@ -1048,6 +1050,7 @@ public struct Requests: Movable {
 
     Index index!;
     calls.DefaultDependencies defaults! = calls.DefaultDependencies();
+    public dispatch.Evidence extensions! = dispatch.Evidence();
     applications.Witnesses witnesses! = applications.Witnesses();
     applications.Obligations obligations! = applications.Obligations();
     // 同一链接名只对应一个运行期符号，源码模块各自保留声明身份。
@@ -1151,7 +1154,142 @@ public struct Requests: Movable {
         return self.index.api.check(ctx, resolution, self.index.names$.ref(), self.index.aliases$.ref());
     }
 
-    public Issue? check_constraints(Self&! self, ir.Context&! ctx) {
+    /// 重新匹配形参位置和实参类型。原始 SSA 值先按源码顺序求值，候选只产生位置映射。
+    dispatch.Choice? extension_choice(
+        Self&! self, ir.Context&! ctx, dispatch.Site site, parametric.Application app,
+        ir.Attribute original, Declaration candidate
+    ) {
+        _ count = candidate.method.inputs.length;
+        if (count < site.count + 1) { return null; }
+        _ slots! = calls.Bindings(offset = 1, probing = true);
+        _ labels! = small.SmallVector<ir.Parameter>();
+        _ d = ctx.dialect(0, "jiang.sema");
+        for Int i in 0..count {
+            _ param = candidate.method.inputs.get(ctx, i)$.some();
+            _ label = ctx.attribute_name(param.name);
+            labels.add(calls.parameter(ctx, d, label, param.has_default()));
+        }
+        _ params = calls.Parameters.define(ctx, d, labels.slice());
+        _ order! = small.SmallVector<Int>();
+        for Int i in 1..count { order.add(-1); }
+        for Int i in 0..site.count {
+            _ arg = self.extensions.inputs.get(site.first + i);
+            UInt8[]&? label = if arg.label is .some(key) { ctx.attribute_name(key) } else { null };
+            if (slots.add(ctx, params, label, arg.trailing) != null) { return null; }
+            order.set(slots.slot(i) - 1, site.first + i);
+        }
+        if (!slots.complete(ctx, params)) { return null; }
+        generics.Instance? selected! = null;
+        ir.Attribute signature! = candidate.signature;
+        if candidate.generic is .some(decl) {
+            _ supplied! = list.ArrayList<ir.Parameter>();
+            if (!self.extensions.supply(ctx, site, app, decl, supplied$.mut_ref())) { return null; }
+            _ types! = small.SmallVector<ir.Type?>();
+            _ defaults! = small.SmallVector<ir.Type?>();
+            _ word = self.index.aliases.word;
+            for index in order.slice() {
+                if (index < 0) { types.add(null); defaults.add(null); continue; }
+                _ arg = self.extensions.inputs.get(index);
+                if arg.literal is .fixed {
+                    types.add(func.component(ctx, original, arg.slot + 1));
+                    defaults.add(null);
+                } else {
+                    types.add(null);
+                    if arg.literal is .integer(_) { defaults.add(word); }
+                    else { defaults.add(arith.floating(ctx, ctx.dialect_of(word), 64)); }
+                }
+            }
+            _ owner = self.index.names.owner_at(site.location);
+            _ binding = try applications.probe(ctx, self.index.aliases$.mut_ref(), owner, decl, signature,
+                types.slice(), supplied.slice(), site.location, 1, defaults.slice())
+                catch { return null; };
+            guard applications.signature(ctx, self.index.aliases.lifetimes$.mut_ref(), signature,
+                binding, self.index.aliases.implementations$.ref()) is .some(concrete) else { return null; }
+            signature = concrete;
+            selected = binding;
+        } else if (site.explicit_count != 0) { return null; }
+        if (func.component(ctx, signature, 1) != func.component(ctx, original, 1)) { return null; }
+        _ choice! = dispatch.Choice(signature = signature, binding = selected);
+        choice.operands.add(dispatch.Operand(source = 0));
+        for Int i in 0..order.len() {
+            if (order.get(i) < 0) { choice.operands.add(dispatch.Operand()); continue; }
+            _ arg = self.extensions.inputs.get(order.get(i));
+            _ actual = func.component(ctx, original, arg.slot + 1)$.some();
+            _ target = func.component(ctx, signature, i + 2)$.some();
+            ir.Attribute? replacement! = null;
+            overload.Match rank! = .exact;
+            if arg.literal is .integer(n) && arith.IntegerType.decode(ctx, target) is .some(number)
+                && number.width > 1 {
+                if (n > number.max_value()) { choice.overflow = arg.location; }
+                else if (actual != target) { replacement = arith.scalar_literal(ctx, target, n); }
+                if (target == self.index.aliases.word) { rank = .preferred; }
+            } else if arg.literal is .floating(raw) && patterns.float_bits(ctx, raw, target) is .some(bits) {
+                if (actual != target) { replacement = arith.scalar_literal(ctx, target, bits); }
+                if (arith.float_width(ctx, target) == 32) { rank = .preferred; }
+            } else if (target != actual) { return null; }
+            choice.score += overload.score(rank);
+            choice.operands.add(dispatch.Operand(source = arg.slot, literal = replacement));
+        }
+        return choice;
+    }
+
+    @life()
+    Issue? select_extension(
+        Self&! self, ir.Context&! ctx, members.Resolution&! resolution, dispatch.Site site,
+        parametric.Application app
+    ) {
+        _ loc = site.location;
+        _ binding = generics.Instance(application = app);
+        guard applications.signature(ctx, self.index.aliases.lifetimes$.mut_ref(), site.prototype,
+            binding, self.index.aliases.implementations$.ref()) is .some(original) else { return null; }
+        _ receiver = func.component(ctx, original, 1)$.some();
+        _ base = loan_types.referent(ctx, receiver) ?? receiver;
+        _ targets = try self.receiver(ctx, resolution, base, site.name, loc) catch issue { return issue; };
+        _ selection! = overload.Selection();
+        dispatch.Choice? best! = null;
+        Declaration? method! = null;
+        for candidate in targets.candidates.slice() {
+            if (candidate.priority != 1) { continue; }
+            guard self.extension_choice(ctx, site, app, original, candidate) is .some(choice) else { continue; }
+            _ symbol = func.symbol(ctx, candidate.signature)$.some();
+            if (selection.consider(symbol, choice.score, candidate.method.parameters != null, candidate.priority)) {
+                best = choice;
+                method = candidate;
+            }
+        }
+        if (selection.ambiguous) { return Issue(location = loc, code = "ambiguous_call_overload"); }
+        guard best$.move() is .some(chosen) else { return null; }
+        _ winner! = chosen;
+        if winner.overflow is .some(at) { return Issue(location = at, code = "invalid_integer_literal"); }
+        if (!site.permitted && func.requires_unsafe(ctx, winner.signature)) {
+            return Issue(location = loc, code = "unsafe_call_requires_unsafe_context");
+        }
+        if (func.component(ctx, original, 0) != func.component(ctx, winner.signature, 0)) {
+            UInt8[]& code = if site.initializer { "initializer_type_mismatch" } else { "return_type_mismatch" };
+            return Issue(location = loc, code = code);
+        }
+        if (func.contract(ctx, original) != func.contract(ctx, winner.signature)) {
+            return Issue(location = loc, code = "incompatible_lifetime_shapes");
+        }
+        for Int i in 1..winner.operands.len() {
+            if (winner.operands.get(i).source != null) { continue; }
+            _ fallback = try self.default_signature(ctx, resolution, site.owner, method$.some(),
+                winner.binding, i, loc) catch issue { return issue; };
+            winner.operands.mut_ref_at(i).fallback = fallback;
+        }
+        self.witnesses.extensions.select(ctx, original, loc, winner);
+        return null;
+    }
+
+    public Issue? check_constraints(Self&! self, ir.Context&! ctx, members.Resolution&! resolution) {
+        for Int i in 0..self.extensions.sites.len() {
+            _ site = self.extensions.sites.get(i);
+            _ instances! = list.ArrayList<parametric.Application>();
+            self.obligations.instances(ctx, site, instances$.mut_ref());
+            for app in instances.slice() {
+                if self.select_extension(ctx, resolution, site, app) is .some(issue) { return issue; }
+            }
+        }
         return self.obligations.check(ctx, self.index.aliases$.mut_ref(), self.index.names$.ref(),
             self.witnesses$.ref());
     }
