@@ -72,6 +72,7 @@ public struct FunctionTask: Movable {
 }
 
 public struct FunctionPass: Copyable {
+    public mem.HeapOps heap;
     public source.FunctionOps syntax;
     public access.Ops access;
     public ir.Type word;
@@ -752,6 +753,12 @@ public struct FunctionPass: Copyable {
         _ user = use.user;
         _ kind = input.name(user);
         _ sig = out.attrs(out.root())[0];
+        if (kind == self.syntax.allocate) {
+            _ hint = try self.expected(ctx, resolution, requests, input, user, out, values, locals)
+                catch issue { throw issue; };
+            if hint is .some(t) { return mem.boxed(ctx, t); }
+            return null;
+        }
         if (kind == self.syntax.tail) {
             _ parent = input.parent_op(input.parent_region(input.parent_block(user)$.some()));
             if (self.boundary == parent) { return self.hint; }
@@ -1724,6 +1731,34 @@ public struct FunctionPass: Copyable {
         if (binding.unavailable) { throw self.capture_issue(loc); }
         _ local = binding.value;
         _ raw = self.access.element(ctx, out, local) ?? out.type_of(local);
+        if mode != .assign && mem.boxed(ctx, raw) is .some(element)
+            && input.first_use(input.result(op)) is .some(edge) {
+            _ user = input.name(input.use_at(edge).user);
+            _ explicit = user == self.syntax.get || user == self.syntax.set;
+            _ borrow = mode == .shared || mode == .exclusive;
+            _ project = mode == .project_value || mode == .project_read || mode == .project_write;
+            Bool read! = user == self.syntax.binary || user == self.syntax.minus || user == self.syntax.complement
+                || user == self.syntax.negate;
+            if (!explicit && !borrow && !read && mode == .value && ctx.prototype(user) != self.syntax.intrinsic) {
+                _ hint = try self.expected(ctx, resolution, requests, input, op, out, values, locals)
+                    catch issue { throw issue; };
+                read = hint == element;
+            }
+            if (explicit || borrow || read || project) {
+                if (user == self.syntax.set && !binding.writable) {
+                    throw Issue(location = loc, code = "immutable_pointer_pointee");
+                }
+                _ write = user == self.syntax.set || mode == .exclusive || mode == .project_write;
+                if (write && !binding.writable) { throw Issue(location = loc, code = "immutable_borrow_source"); }
+                _ address = place.reference(ctx, ctx.signature(self.access.field).dialect, element);
+                _ slot = self.access.unary(ctx, out, block, self.heap.pointee, local, address, loc);
+                if (borrow || project || explicit) { return slot; }
+                if (!requests.layouts().readable(element)) {
+                    throw Issue(location = loc, code = "projection_move_not_allowed");
+                }
+                return self.access.read(ctx, out, block, slot, loc);
+            }
+        }
         if mode == .value && aggregate.ArrayType.decode(ctx, raw) is .some(array) {
             _ hint = try self.expected(ctx, resolution, requests, input, op, out, values, locals)
                 catch issue { throw issue; };
@@ -2119,6 +2154,11 @@ public struct FunctionPass: Copyable {
                 result = parametric.layout_query(ctx, out, block, self.word, t, name, loc);
             } else if (kind == self.syntax.unit) {
                 result = self.empty_value(ctx, out, block, loc);
+            } else if (kind == self.syntax.allocate) {
+                _ value = values.get(input.input(op, 0).index)$.some();
+                _ t = mem.box_type(ctx, out.type_of(value));
+                requests.layouts_mut().ensure(ctx, t);
+                result = self.access.unary(ctx, out, block, self.heap.alloc, value, t, loc);
             } else if (kind == self.syntax.borrow || kind == self.syntax.borrow_mut) {
                 _ slot = values.get(input.input(op, 0).index)$.some();
                 _ raw = self.access.element(ctx, out, slot) ?? out.type_of(slot);
@@ -2141,13 +2181,20 @@ public struct FunctionPass: Copyable {
             } else if (kind == self.syntax.get || kind == self.syntax.set) {
                 _ ref_value = values.get(input.input(op, 0).index)$.some();
                 _ t = out.type_of(ref_value);
-                guard loan_types.referent(ctx, t) is .some(element) else {
-                    throw Issue(location = loc, code = "expected_reference");
-                }
-                _ slot = self.access.address(ctx, out, block, ref_value, element, loc);
+                // 拥有指针已在绑定处检查写权限，直接访问堆位置，不制造额外独占借用。
+                _ direct = self.access.element(ctx, out, ref_value);
+                ir.Type element;
+                ir.Value slot;
+                if direct is .some(inner) {
+                    element = inner;
+                    slot = ref_value;
+                } else if loan_types.referent(ctx, t) is .some(inner) {
+                    element = inner;
+                    slot = self.access.address(ctx, out, block, ref_value, element, loc);
+                } else { throw Issue(location = loc, code = "expected_reference"); }
                 if (kind == self.syntax.get) {
                     _ mode = task.uses.modes.get(input.result(op).index);
-                    if (mode == .exclusive && loan_types.writable(ctx, t) != true) {
+                    if (mode == .exclusive && direct == null && loan_types.writable(ctx, t) != true) {
                         throw Issue(location = loc, code = "immutable_borrow_source");
                     }
                     if (mode == .exclusive || mode == .project_value) {
@@ -2160,7 +2207,7 @@ public struct FunctionPass: Copyable {
                     result = self.access.read(ctx, out, block, slot, loc);
                 }
                 else {
-                    if (loan_types.writable(ctx, t) != true) {
+                    if (direct == null && loan_types.writable(ctx, t) != true) {
                         throw Issue(location = loc, code = "immutable_pointer_pointee");
                     }
                     _ rhs = values.get(input.input(op, 1).index)$.some();
@@ -2328,7 +2375,11 @@ public struct FunctionPass: Copyable {
                 result = try self.use_binding(ctx, resolution, requests, input, op, out, block, locals,
                     values, locals.get(index).value, mode) catch issue { throw issue; };
             } else if (ctx.prototype(kind) == self.syntax.intrinsic) {
-                throw Issue(location = loc, code = "unsupported_intrinsic");
+                if input.input_count(op) == 1 && attrs.length > 0 && string.equal(ctx.attribute_name(attrs[0]), "move")
+                    && values.get(input.input(op, 0).index) is .some(value)
+                    && mem.boxed(ctx, out.type_of(value)) != null {
+                    result = value;
+                } else { throw Issue(location = loc, code = "unsupported_intrinsic"); }
             } else if (self.syntax.is_call(ctx.prototype(kind))) {
                 _ args = self.syntax.arguments(ctx, input, op)$.some();
                 if self.builtin_name(ctx, requests, input, op, locals, args) is .some(name) {
@@ -2465,6 +2516,10 @@ public struct FunctionPass: Copyable {
             if (self.access.element(ctx, out, value) != null) { lifetime.own(value, i); }
         }
         lifetime.end = out.operation_count();
+        if path is .some(end) {
+            lifetime.exit_block = end.index;
+            if out.last(end) is .some(last) { lifetime.exit_after = last.index; }
+        }
         if (!lifetime.slots.empty()) { scopes.add(lifetime); }
         locals.truncate(base);
         if path is .some(end) { return flow.Exit(block = end, value = yielded); }

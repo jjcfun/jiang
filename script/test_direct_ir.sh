@@ -84,6 +84,10 @@ cases+="|run/(array_empty|array_index|array_loop|array_method|constructor_order|
 cases+="|run/(optional_coalesce|payload_conditions|payload_order)"
 cases+="|run/specialization_extension_(deferred|effects|loans|mixed)"
 cases+="|fail/specialization_extension_default_(alias|unused)"
+cases+="|run/specialization_extension_(owner|shape_owner)"
+cases+="|run/heap_(array|backedge|branch|observe|siblings|value|write)"
+cases+="|fail/heap_(backedge|field_rhs|readonly|ref_escape|ref_move|ref_replace|ref_scope)"
+cases+="|fail/heap_(replace_call|set_rhs|wrong_return)"
 cases="$cases|run/static_ref_(constructor|field_return|late|payload|slice)"
 cases="$cases|run/generic_domain_(compare|extension|forward|order|overload|owner|record|require|require_reverse)"
 cases="$cases|run/generic_domain_(layout|require_array|sentinel|shadow|shape)"
@@ -421,6 +425,11 @@ test "$(grep -c ' = internal global ' "$work/globals.ll")" -eq 1
 grep -F ' = internal constant ptr getelementptr' "$work/globals.ll" >/dev/null
 "$JIANGC" --dump-core --function main -o "$work/globals.core" test/rebuild/run/static_init.jiang
 grep -F 'core.mem.address_of' "$work/globals.core" >/dev/null
+# 分支移交后按存活标志覆盖，循环的 break、continue 和返回分别清理当前轮的绑定。
+"$JIANGC" --dump-core -o "$work/box.core" test/rebuild/run/direct_ir_box_branch.jiang
+test "$(grep -c 'core.mem.heap_free(' "$work/box.core")" -eq 3
+"$JIANGC" --dump-core -o "$work/loop.core" test/rebuild/run/direct_ir_box_loop.jiang
+test "$(grep -c 'core.mem.heap_free(' "$work/loop.core")" -eq 5
 # 只检查调用者也要加载实际省略的默认表达式，包含具体扩展新增的形参。
 for test in direct_ir_default_projection direct_ir_default_added specialization_extension_default_alias; do
   if "$JIANGC" --function main --check "test/rebuild/fail/$test.jiang" >"$work/default.err" 2>&1; then exit 1; fi

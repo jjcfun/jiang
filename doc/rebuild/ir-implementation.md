@@ -18,6 +18,19 @@
 检查单个函数时，按需绑定类型别名与被调函数的签名。`--dump-resolution` 显示解析结果。
 完整检查覆盖全部已加载文件的声明和函数体。
 
+[拥有指针](../../test/rebuild/run/heap_value.jiang)在类型解析时保留为 `core.mem.box<T>`。
+`new` 接收[初始化目标的元素类型](../../test/rebuild/run/direct_ir_box_literal.jiang)，
+`_ q = p` 转移句柄，读取和借用则使用堆位置。
+[共享引用可观察原位置写入](../../test/rebuild/run/heap_observe.jiang)，
+[活跃引用阻止替换旧分配](../../test/rebuild/fail/direct_ir_box_replace.jiang)。
+
+[所有权方言](../../src/compiler/dialect/jiang/ownership/ownership.jiang)根据位置的移动、写入和词法出口计算释放点。
+[清理转换](../../src/compiler/rebuild/cleanup.jiang)在借用检查后插入释放操作，
+仅对[合流后可能已移出](../../test/rebuild/run/direct_ir_box_branch.jiang)的路径使用存活标志。
+[循环跳转](../../test/rebuild/run/direct_ir_box_loop.jiang)逐轮结束内层绑定，
+[泛型转交](../../test/rebuild/run/direct_ir_box_forward.jiang)由接收方负责释放。
+编译期和运行期使用相同的清理操作。目前覆盖直接拥有者，聚合字段、临时对象与自定义析构仍待补齐。
+
 [同步裸函数指针](../../test/rebuild/run/raw_fn_eval.jiang)复用 `core.func.pointer`。
 签名按结果和参数递归解析，保留[嵌套类型实参](../../test/lang/constant/run/const_nested_type_argument.jiang)、
 调用权限和借用来源。函数名按目标类型选择重载，[未绑定方法](../../test/lang/function/run/self_method_function_pointer.jiang)
