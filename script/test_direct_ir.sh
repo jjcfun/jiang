@@ -73,6 +73,16 @@ cases="$cases|run/generic_sum_(forward|mixed|region)"
 cases="$cases|direct_ir_const_module/main|run/sum_(cell|change|clear|empty|empty_return|enum|enum_loop|enum_nested)"
 cases="$cases|run/sum_(independent|mixed|optional|optional_slice|select|slice|some)"
 cases="$cases|run/slice_leaf_(empty|frozen|function|import|module|nested|record|selected)"
+cases+="|run/static_(forward|init|shadow|types|unselected)"
+cases+="|run/static_ref_(access|both|conditional|late_write|module|nested|nested_mutable|no_storage)"
+cases+="|run/static_ref_(projection|root_swap|slice_index|through|top_block)"
+cases+="|fail/static_(collision|immutable|local|read|self|type|write)"
+cases+="|fail/static_ref_(alternate|const_cycle|const_ref|const_ref_read|copy|incompatible|local_const|oob)"
+cases+="|fail/static_ref_(rt_index|rt_read|rt_write|runtime_read|scratch|shadow|short|write|mut|write_ref)"
+cases+="|fail/(slice_leaf_runtime|view_alias_global|array_readonly|loan_readonly)"
+cases+="|run/(array_empty|array_index|array_loop|array_method|constructor_order|method_order|record_order)"
+cases+="|run/(optional_coalesce|payload_conditions|payload_order)"
+cases+="|run/specialization_extension_(deferred|effects|mixed)"
 cases="$cases|run/static_ref_(constructor|field_return|late|payload|slice)"
 cases="$cases|run/generic_domain_(compare|extension|forward|order|overload|owner|record|require|require_reverse)"
 cases="$cases|run/generic_domain_(layout|require_array|sentinel|shadow|shape)"
@@ -284,6 +294,16 @@ cases="$cases|lifetime/fail/inferred_region_(default_escape|empty_position_misma
 cases="$cases|lifetime/fail/field_life_(expression_self_not_allowed|meet_shape_mismatch)"
 cases="$cases|comptime/fail/(top_level_assert|inactive_branch_type_error)|import/check/local_value_shadows_module"
 cases="$cases|comptime/run/(inactive_branch_assert|top_level_local_statement)"
+cases+="|constant/fail/global_static_initializer_(assert|call|runtime_read)"
+cases+="|runtime/run/global_(array_variable_index|duplicate_symbol_names|variable_read_write)"
+cases+="|import/check/global_symbol_(a|b)|nominal/check/declarations|ownership/check/mutable_binding_name_suffix"
+cases+="|lifetime/check/parameter_lifetime_constraint|control_flow/run/index_evaluation"
+cases+="|function/run/default_parameter_expression|generic/fail/const_generic_value_arg_global_not_const"
+cases+="|generic/fail/(array_count_local_value_not_const_generic|const_generic_value_arg_string_literal)"
+cases+="|literal/fail/(bool_literal_to_int|char_literal_to_int|float_literal_to_int|string_literal_to_(array|int))"
+cases+="|aggregate/fail/(array_length_inference_requires_array_initializer|array_literal_element_type_mismatch)"
+cases+="|type/fail/(effect_requires_function_type|reference_type_removed|sentinel_literal_must_match_element)"
+cases+="|type/fail/sentinel_value_out_of_range"
 cases="$cases|constant/(check|run)/global_const_(call_initializer|control_flow|custom_init|literal)"
 cases="$cases|constant/fail/(comptime_(branch_quota|recursion_limit)|recursive_global_const(_function|_transitive)?)"
 cases="$cases|constant/fail/global_const_(bodyless_call|indirect_borrow_escape|mutable_reference|reference_local_escape)"
@@ -394,6 +414,12 @@ grep -q 'jiang.syntax.intrinsic(.*#jiang.syntax.mut_ptr' "$work/drop.syntax"
 grep -q 'jiang.syntax.function() #jiang.syntax.deinit' "$work/drop.syntax"
 
 # 布局依赖触发两次重试，已经发布的回调不能重复生成。
+# 重定位先于可写定义出现。按声明发射一次，不能因首次取址只读而改变存储权限。
+"$JIANGC" --emit-llvm -o "$work/globals.ll" test/rebuild/run/direct_ir_global_identity.jiang
+test "$(grep -c ' = internal global ' "$work/globals.ll")" -eq 1
+grep -F ' = internal constant ptr getelementptr' "$work/globals.ll" >/dev/null
+"$JIANGC" --dump-core --function main -o "$work/globals.core" test/rebuild/run/static_init.jiang
+grep -F 'core.mem.address_of' "$work/globals.core" >/dev/null
 # 同一实例中的两个调用共享模板签名，只有裸字面量按具体扩展的形参重新定型。
 "$JIANGC" --dump-core -o "$work/score.core" test/rebuild/run/specialization_extension_float.jiang
 for width in 32 64; do

@@ -79,6 +79,13 @@
 [记录、数组和枚举](../../test/rebuild/run/direct_ir_const_product.jiang)与泛型实例化共用
 [聚合值展开](../../src/compiler/dialect/core/aggregate/aggregate.jiang)，保留原有 SSA 使用链。
 
+[非 const 全局变量](../../test/rebuild/run/static_init.jiang)复用求值区域生成静态初值。
+省略初值时，当前仅为整数、布尔和浮点类型生成零值。运行期取址保留声明符号，
+与局部存储共用投影、切片和读写权限检查。[重复取址](../../test/rebuild/fail/view_alias_global.jiang)指向同一位置。
+全局初值可以保存[共享引用](../../test/rebuild/run/static_ref_nested_mutable.jiang)，记录根符号、类型和投影路径。
+求值期间仅能取得运行期全局的地址，不能读写其内容。普通 [const 求值](../../test/rebuild/fail/static_ref_alternate.jiang)
+也不能取得该地址。发射时按声明决定存储权限，即使[首次引用](../../test/rebuild/run/direct_ir_global_identity.jiang)只读。
+
 [静态切片](../../test/rebuild/run/direct_ir_const_relocation.jiang)按只读全局符号、根类型、
 字段或数组下标路径和元素区间保存。请求结束后释放本次的字段空间，读取时在当前请求中恢复地址。
 局部地址不能导出。指定上界的区间不保留数组末尾的哨兵保证，后缀保留。
@@ -470,7 +477,7 @@
 [显式提供实参](../../test/rebuild/run/direct_ir_default_omit.jiang)时，默认函数及其外部调用不进入可达集。
 7 个新增用例中，[泛型默认表达式](../../test/rebuild/run/direct_ir_default_generic.jiang)在 0.6.1 的
 JIL 验证阶段残留未绑定的 `T`，新入口返回 42。其余 6 项的检查结果一致。
-字符串字面量和全局可变状态仍限制原语言用例的覆盖。
+[跨模块默认实参](../../test/rebuild/run/specialization_extension_effects.jiang)用全局计数验证重选后的求值次数和顺序。
 
 ### 默认构造与字段默认值
 

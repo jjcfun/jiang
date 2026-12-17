@@ -156,6 +156,21 @@ public struct FunctionPass: Copyable {
         list.ArrayList<place.Scope>&! scopes, FunctionTask&! task
     ) {
         if (decl.method.form != .definition) { return null; }
+        // 省略初值时只为具有明确零值的标量生成初值，不能伪造借用或所有者。
+        if (decl.method.evaluation == source.Evaluation.storage && input.block_count() == 0) {
+            _ loc = input.location(input.root());
+            _ t = func.component(ctx, decl.signature, 0)$.some();
+            if (arith.IntegerType.decode(ctx, t) == null && arith.float_width(ctx, t) == null) {
+                return Issue(location = loc, code = "unsupported_global_zero_initializer");
+            }
+            ir.Type[0] none = [];
+            _ block = out.add_block(out.region(out.root(), 0), none[..]);
+            ir.Value[1] args = [self.numbers.constant(ctx, out, block, t, 0, loc)];
+            ir.Type[1] inputs = [t];
+            _ ret = ctx.specialize(self.ret, inputs[..], none[..]);
+            out.append(ctx, block, ret, args[..], loc);
+            return null;
+        }
         if task.uses.collect(ctx, self.syntax, input) is .some(issue) { return issue; }
         _ params = decl.method.inputs;
         _ types! = small.SmallVector<ir.Type>(params.length);
@@ -190,6 +205,10 @@ public struct FunctionPass: Copyable {
         _ exit = try pass.sequence(ctx, resolution, requests, input, input.block(0), out,
             block, locals$.mut_ref(), values$.mut_ref(), task, scopes, func.requires_unsafe(ctx, decl.signature))
             catch issue {
+                if (decl.method.evaluation == source.Evaluation.storage
+                    && string.equal(issue.code, "function_body_type_mismatch")) {
+                    return Issue(location = issue.location, code = "global_initializer_type_mismatch");
+                }
                 if (decl.method.default_kind != .absent && string.equal(issue.code, "function_body_type_mismatch")) {
                     UInt8[]& code = if decl.method.default_kind == .field { "field_initializer_type_mismatch" }
                         else { "parameter_default_type_mismatch" };
@@ -1695,6 +1714,72 @@ public struct FunctionPass: Copyable {
         return signature;
     }
 
+    /// 名字解析后，局部和静态存储共用投影、借用、切片及读写权限规则。
+    ir.Value@Issue use_binding(
+        self, ir.Context&! ctx, members.Resolution&! resolution, signatures.Requests&! requests,
+        ir.Body& input, ir.Operation op, ir.Body&! out, ir.Block block, small.SmallVector<Binding>& locals,
+        list.ArrayList<ir.Value?>& values, Local binding, access.Access mode
+    ) {
+        _ loc = input.location(op);
+        if (binding.unavailable) { throw self.capture_issue(loc); }
+        _ local = binding.value;
+        _ raw = self.access.element(ctx, out, local) ?? out.type_of(local);
+        if mode == .value && aggregate.ArrayType.decode(ctx, raw) is .some(array) {
+            _ hint = try self.expected(ctx, resolution, requests, input, op, out, values, locals)
+                catch issue { throw issue; };
+            if variants.literal_target(ctx, hint) is .some(t) && mem.Slice.decode(ctx, t) is .some(view)
+                && view.element == array.element && (view.sentinel == null || view.sentinel == array.sentinel) {
+                if (view.writable && !binding.writable) {
+                    throw Issue(location = loc, code = "immutable_borrow_source");
+                }
+                _ slot = self.access.arrays.storage(ctx, out, block, local, raw, loc);
+                _ borrow = self.access.arrays.views.borrow;
+                return self.access.unary(ctx, out, block, borrow, slot, t, loc);
+            }
+        }
+        // switch 和判别值转换保留原存储，只有选中的模式才能读取载荷。
+        if mode == .value && aggregate.sum_tag(ctx, raw) != null
+            && input.first_use(input.result(op)) is .some(edge) {
+            _ user = input.use_at(edge).user;
+            if (input.name(user) == self.syntax.selection) {
+                return local;
+            }
+            if self.syntax.arguments(ctx, input, user) is .some(args)
+                && self.builtin_name(ctx, requests, input, user, locals, args) is .some(label)
+                && operators.integer_type(ctx, self.word, ctx.attribute_name(label)) != null {
+                return local;
+            }
+        }
+        if (mode == .value && !requests.layouts().movable(raw)) {
+            throw Issue(location = loc, code = "non_movable_value_transfer");
+        }
+        if (mode == .value && requests.layouts().copyable(raw) != true
+            && loan_types.writable(ctx, raw) == null) {
+            return self.access.unary(ctx, out, block, self.access.take, local, raw, loc);
+        } else if (mode == .value) { return self.access.read(ctx, out, block, local, loc); }
+        else if (mode == .project_value || mode != .assign && mem.Slice.decode(ctx, raw) != null) {
+            return local;
+        } else if mode != .assign && loan_types.referent(ctx, raw) is .some(inner) {
+            if ((mode == .exclusive || mode == .project_write) && loan_types.writable(ctx, raw) != true) {
+                throw Issue(location = loc, code = "immutable_borrow_source");
+            }
+            _ handle = self.access.read(ctx, out, block, local, loc);
+            return self.access.address(ctx, out, block, handle, inner, loc);
+        } else {
+            if (mode == .exclusive && !binding.writable) {
+                throw Issue(location = loc, code = "immutable_borrow_source");
+            }
+            if (self.access.element(ctx, out, local) == null || (mode == .project_write && !binding.writable)) {
+                throw Issue(location = loc, code = "immutable_assignment_target");
+            }
+            if mode == .assign && !binding.writable && out.definition(local) is .result(def, _)
+                && ctx.prototype(out.name(def)) != self.access.slots.uninit {
+                throw Issue(location = loc, code = "immutable_assignment_target");
+            }
+            return local;
+        }
+    }
+
     /// 返回仍可继续执行的出口。两侧都已返回时不构造不可达的汇合块。
     flow.Exit?@Issue sequence(
         self, ir.Context&! ctx, members.Resolution&! resolution, signatures.Requests&! requests,
@@ -2076,7 +2161,7 @@ public struct FunctionPass: Copyable {
                 }
                 else {
                     if (loan_types.writable(ctx, t) != true) {
-                        throw Issue(location = loc, code = "immutable_assignment_target");
+                        throw Issue(location = loc, code = "immutable_pointer_pointee");
                     }
                     _ rhs = values.get(input.input(op, 1).index)$.some();
                     if (out.type_of(rhs) != element) { throw Issue(location = loc, code = "assignment_type_mismatch"); }
@@ -2182,6 +2267,25 @@ public struct FunctionPass: Copyable {
                         cursor = input.next(end);
                         continue;
                     }
+                    if target is .storage(attr, length, writable) {
+                        for Int i in length..path.len() {
+                            guard input.definition(input.input(end, 0)) is .result(base, _) else {
+                                throw Issue(location = loc, code = "invalid_member_path");
+                            }
+                            end = base;
+                        }
+                        _ mode = task.uses.modes.get(input.result(end).index);
+                        _ t = func.component(ctx, attr, 0)$.some();
+                        _ symbol = func.symbol(ctx, attr)$.some();
+                        _ site = input.location(end);
+                        _ slot = self.builtin.static_slot(ctx, self.access, out, block, symbol, t, site, writable);
+                        _ binding = Local(value = slot, writable = writable);
+                        _ value = try self.use_binding(ctx, resolution, requests, input, end, out, block,
+                            locals, values, binding, mode) catch issue { throw issue; };
+                        values.set(input.result(end).index, value);
+                        cursor = input.next(end);
+                        continue;
+                    }
                     if target is .constant(attr, length) {
                         for Int i in length..path.len() {
                             guard input.definition(input.input(end, 0)) is .result(base, _) else {
@@ -2190,7 +2294,9 @@ public struct FunctionPass: Copyable {
                             end = base;
                         }
                         _ mode = task.uses.modes.get(input.result(end).index);
-                        if (mode == .exclusive) { throw Issue(location = loc, code = "immutable_borrow_source"); }
+                        if (task.uses.exclusive(self.syntax, input, input.result(end))) {
+                            throw Issue(location = loc, code = "immutable_borrow_source");
+                        }
                         if (mode == .assign || mode == .project_write) {
                             throw Issue(location = loc, code = "immutable_assignment_target");
                         }
@@ -2218,68 +2324,9 @@ public struct FunctionPass: Copyable {
                     cursor = input.next(end);
                     continue;
                 }
-                _ binding = locals.get(index).value;
-                if (binding.unavailable) { throw self.capture_issue(loc); }
-                _ local = binding.value;
                 _ mode = task.uses.modes.get(input.result(op).index);
-                _ raw = self.access.element(ctx, out, local) ?? out.type_of(local);
-                if mode == .value && aggregate.ArrayType.decode(ctx, raw) is .some(array) {
-                    _ hint = try self.expected(ctx, resolution, requests, input, op, out, values, locals)
-                        catch issue { throw issue; };
-                    if variants.literal_target(ctx, hint) is .some(t) && mem.Slice.decode(ctx, t) is .some(view)
-                        && view.element == array.element && (view.sentinel == null || view.sentinel == array.sentinel) {
-                        if (view.writable && !binding.writable) {
-                            throw Issue(location = loc, code = "immutable_borrow_source");
-                        }
-                        _ slot = self.access.arrays.storage(ctx, out, block, local, raw, loc);
-                        _ borrow = self.access.arrays.views.borrow;
-                        values.set(input.result(op).index, self.access.unary(ctx, out, block, borrow, slot, t, loc));
-                        continue;
-                    }
-                }
-                // switch 和判别值转换保留原存储，只有选中的模式才能读取载荷。
-                if mode == .value && aggregate.sum_tag(ctx, raw) != null
-                    && input.first_use(input.result(op)) is .some(edge) {
-                    _ user = input.use_at(edge).user;
-                    if (input.name(user) == self.syntax.selection) {
-                        values.set(input.result(op).index, local);
-                        continue;
-                    }
-                    if self.syntax.arguments(ctx, input, user) is .some(args)
-                        && self.builtin_name(ctx, requests, input, user, locals, args) is .some(label)
-                        && operators.integer_type(ctx, self.word, ctx.attribute_name(label)) != null {
-                        values.set(input.result(op).index, local);
-                        continue;
-                    }
-                }
-                if (mode == .value && !requests.layouts().movable(raw)) {
-                    throw Issue(location = loc, code = "non_movable_value_transfer");
-                }
-                if (mode == .value && requests.layouts().copyable(raw) != true
-                    && loan_types.writable(ctx, raw) == null) {
-                    result = self.access.unary(ctx, out, block, self.access.take, local, raw, loc);
-                } else if (mode == .value) { result = self.access.read(ctx, out, block, local, loc); }
-                else if (mode == .project_value || mode != .assign && mem.Slice.decode(ctx, raw) != null) {
-                    result = local;
-                } else if mode != .assign && loan_types.referent(ctx, raw) is .some(inner) {
-                    if ((mode == .exclusive || mode == .project_write) && loan_types.writable(ctx, raw) != true) {
-                        throw Issue(location = loc, code = "immutable_borrow_source");
-                    }
-                    _ handle = self.access.read(ctx, out, block, local, loc);
-                    result = self.access.address(ctx, out, block, handle, inner, loc);
-                } else {
-                    if (mode == .exclusive && !binding.writable) {
-                        throw Issue(location = loc, code = "immutable_borrow_source");
-                    }
-                    if (self.access.element(ctx, out, local) == null || (mode == .project_write && !binding.writable)) {
-                        throw Issue(location = loc, code = "immutable_assignment_target");
-                    }
-                    if mode == .assign && !binding.writable && out.definition(local) is .result(def, _)
-                        && ctx.prototype(out.name(def)) != self.access.slots.uninit {
-                        throw Issue(location = loc, code = "immutable_assignment_target");
-                    }
-                    result = local;
-                }
+                result = try self.use_binding(ctx, resolution, requests, input, op, out, block, locals,
+                    values, locals.get(index).value, mode) catch issue { throw issue; };
             } else if (ctx.prototype(kind) == self.syntax.intrinsic) {
                 throw Issue(location = loc, code = "unsupported_intrinsic");
             } else if (self.syntax.is_call(ctx.prototype(kind))) {
