@@ -1016,6 +1016,11 @@ if grep -Fq 'jiang.sema.alias_path(' "$work/wildcard"; then exit 1; fi
 test "$(grep -c '^define internal ' "$work/wildcard.ll")" = 3
 modules=test/rebuild/run/direct_ir_modules.jiang
 "$JIANGC" --function main --dump-resolution -o "$work/modules" "$modules"
+for namespace in numbers flags; do
+  test "$(grep -Fc "jiang.sema.namespace() #builtin.$namespace {" "$work/modules")" = 1
+  grep -F -A2 "jiang.sema.namespace() #builtin.$namespace {" "$work/modules" |
+    grep -Fq "#builtin.value> #core.func.signature<@$namespace::@value,"
+done
 grep -Fq '@numbers::@value' "$work/modules"
 grep -Fq '@flags::@value' "$work/modules"
 test "$(grep -c 'jiang.sema.declared(' "$work/modules")" = 4

@@ -25,17 +25,14 @@ Parser 生成 `jiang.syntax`。Driver 选择转换目标，IR 框架按依赖调
 
 | 组件 | 职责 |
 | --- | --- |
-| `ir.Context` | 管理会话内的身份、方言与操作注册，提供符号登记、类型和属性驻留 |
+| `ir.Context` | 管理会话内的身份、方言与操作注册，提供符号身份分配、类型和属性驻留 |
 | Dialect | 定义操作、类型、属性、验证规则及接口 |
 | Operation | 表达声明、作用域、待解问题和已确定的语义事实 |
 | AnalysisManager | 按 IR 单元缓存可重算的分析结果，跟踪依赖并在改写后使受影响的结果失效 |
 | PassManager | 组织 Pass，检查运行范围和所需方言，按依赖调度分析与转换 |
 | Driver | 管理编译会话、输入快照、目标选择、执行资源与产物 |
 
-例如，`Context` 为函数分配符号身份，声明操作记录签名和生命周期契约。
-作用域索引帮助查找可见声明，借用分析根据契约计算函数内的借用关系。
-删除索引或分析缓存后，应能从同一份 IR 重建它们。方言无需向 `Context` 注册通用的 `DialectState`。
-同一方言可以表达多个检查状态，仅改变就绪状态时沿用原方言。
+方言无需向 `Context` 注册通用的 `DialectState`。同一方言可以表达多个检查状态。
 
 ### IR 结构
 
@@ -46,6 +43,17 @@ Parser 生成 `jiang.syntax`。Driver 选择转换目标，IR 框架按依赖调
 - **Block** 定义块参数并容纳有序的操作。Region 和 Block 均独立于 Operation。
 - **Value** 是操作结果或块参数定义的 SSA 值。**Symbol** 用于跨作用域引用声明。
 - **Type** 描述值的类型，**Attribute** 携带静态信息，**Location** 记录来源。
+
+### 符号与作用域
+
+沿用 [MLIR 的符号表模型](https://mlir.llvm.org/docs/SymbolsAndSymbolTables/)。
+带 `SymbolTable` Trait 的操作形成符号作用域，直接包含的符号操作提供定义。
+例如模块定义 `@math`，内部函数定义 `@add`，其他操作用 `SymbolRefAttr` 路径 `@math::@add` 引用它。
+查找从最近的符号表开始，逐段进入嵌套符号表。Jiang 的导入、遮蔽和重载选择由 `jiang.sema` 处理。
+
+`SymbolTableCollection` 按作用域操作及版本缓存可从 IR 重建的索引。
+只改函数体时可以复用模块的名称索引。移动或改名时更新受影响的作用域，并重新验证相关引用。
+`Context` 中的符号句柄只提供会话内身份，不能单独证明某个声明在当前版本可见。
 
 ### 方言分工
 

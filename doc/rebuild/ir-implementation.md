@@ -18,7 +18,14 @@
 检查单个函数时，按需绑定类型别名与被调函数的签名。`--dump-resolution` 显示解析结果。
 完整检查覆盖全部已加载文件的声明和函数体。
 
-签名请求按符号索引到解析图中的操作。`jiang.sema.declaration` 表示待处理请求，
+[符号登记器](../../src/compiler/ir/schema.jiang)目前仍以父符号和名称为键。
+[语义符号表](../../src/compiler/dialect/jiang/sema/symbols.jiang)另行记录模块、作用域和可见性。
+`Parameter.symbol_ref` 保存会话内句柄。[符号路径](../../src/compiler/ir/symbols.jiang)则从最近的作用域逐段查找定义。
+
+解析图根操作和 `jiang.sema.namespace` 提供符号表。签名请求按父作用域和名称查找。
+[作用域索引](../../test/compiler/ir/framework/run/symbol_scopes.jiang)可从操作重建。末尾追加时只扫描新增部分，
+改名或重排后重新索引受影响的块。首个定义直接存入索引，第二个不同名称才需要分配桶数组。
+`jiang.sema.declaration` 表示待处理请求，
 `jiang.sema.declared` 携带完成的签名和可选的泛型信息。重复请求直接检查操作种类。
 当前 `sema.Index` 和 `sema.Requests` 仍保存其他语义状态，尚未全部迁到操作和可重建的索引。
 [PassManager](../../src/compiler/ir/pass.jiang) 已支持按根操作顺序运行转换和自定义 Pass。
