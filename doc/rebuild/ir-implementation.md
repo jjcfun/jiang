@@ -108,6 +108,9 @@
 直接、间接和经过函数调用的已执行循环均保留原诊断。
 
 函数的整数和布尔常量形参支持字面量及同类型形参转发。
+[枚举实参](../../test/rebuild/run/enum_arg_identity.jiang)保留枚举声明和判别值。
+读取常量后恢复标签类型，供[成员推导与模式匹配](../../test/rebuild/run/enum_arg_match.jiang)使用。
+[载荷布局生成的内部符号](../../test/rebuild/run/direct_ir_predicate_enum.jiang)不进入源码名称查询和导出列表。
 [泛型局部常量](../../test/rebuild/run/direct_ir_const_param_regions.jiang)的初值保留为已检查的 IR，
 按可达实例分别绑定和求值。只用于编译期的实例不进入运行时代码。
 实例内部循环依赖报 `comptime_dependency_cycle`，模块常量初始化环仍报 `recursive_const_initializer`。
@@ -298,7 +301,7 @@
 [记录](../../test/rebuild/run/associated_const_generic.jiang)、
 [枚举](../../test/rebuild/run/associated_const_enum_generic.jiang)和
 [扩展](../../test/rebuild/run/associated_const_extension.jiang)按接收者实参替换关联常量。
-内建迭代协议和常量表达式模式仍待完善。
+内建迭代协议和更复杂的常量模式仍待完善。
 
 [链式调用](../../test/rebuild/run/direct_ir_receiver_once.jiang)将接收者作为 `jiang.syntax.invoke_member`
 的首个 SSA 输入。查找方法和[推导实参类型](../../test/rebuild/run/direct_ir_receiver_context.jiang)
@@ -314,7 +317,8 @@
 再用记录的实参绑定实现方法。整个过程只读取签名和参数化绑定，用来检查
 [转发的负约束](../../test/rebuild/fail/direct_ir_gmethod_dispatch_bound.jiang)和
 [不断增长的实例](../../test/rebuild/fail/direct_ir_gmethod_dispatch_unbounded.jiang)。
-发射时只对可达实例替换函数体。常量形参仍待接入。
+发射时只对可达实例替换函数体。[常量方法形参](../../test/rebuild/run/require_constant.jiang)
+按声明位置对齐，比较类型与取值条件。重复项不能抵消[额外条件](../../test/rebuild/fail/require_mismatch.jiang)。
 
 ### 类型扩展
 
@@ -371,7 +375,25 @@
 新入口允许改换顺序。[实现方法额外要求 U == Int](../../test/rebuild/fail/direct_ir_equation_stronger.jiang)
 时，0.6.1 允许泛型调用方传入 Bool 并发射 LLVM。新入口按 Trait 的签名检查，拒绝实现擅自缩小可用范围。
 [等价签名](../../test/rebuild/run/direct_ir_equation_method.jiang)仍允许重命名形参、调整条件次序。
-关联类型投影、常量参数和哨兵模式仍待接入。
+
+泛型候选重新绑定时清除上一候选的实现选择。
+[已选函数的默认实参](../../test/rebuild/run/direct_ir_provider_argument.jiang)沿用该调用点的选择。
+
+[常量谓词](../../src/compiler/dialect/jiang/sema/requirements.jiang)与类型等式按声明共同保存。
+名义模式支持[常量通配](../../test/rebuild/run/where_shape_constant.jiang)和
+[数组长度捕获](../../test/lang/generic/check/const_generic_array_where_pattern.jiang)。
+未定型整数按实际类型检查范围，[超出位宽](../../test/rebuild/fail/const_param_truncate.jiang)时不能截断匹配。
+[同名类型和值](../../test/rebuild/run/generic_domain_extension.jiang)分开绑定，Trait 约束查类型，
+等式优先查常量。方法只遮蔽[同一名字空间](../../test/rebuild/run/generic_domain_owner.jiang)中的外层形参。
+[具名常量](../../test/rebuild/run/direct_ir_predicate_named.jiang)按声明作用域请求初值并比较类型和值。
+条件依赖外层形参时，沿已登记的调用关系替换两端。
+[递归](../../test/rebuild/run/direct_ir_predicate_cycle.jiang)按调用方与条件去重，
+[不同实例](../../test/rebuild/fail/direct_ir_predicate_cycle.jiang)分别验证。
+0.6.1 接受了[具名常量类型不同](../../test/rebuild/fail/const_param_equal.jiang)、
+[转发后违反等式](../../test/rebuild/fail/const_param_relay.jiang)和
+[初值违反不等条件](../../test/rebuild/fail/direct_ir_predicate_named.jiang)的调用。
+新入口遵循[语言设计](../language-design.md)的常量绑定规则，在调用处报告 `generic_constraint_not_satisfied`。
+浮点、字符串和可选值的常量模式仍待接入。
 
 ### Trait 默认方法
 

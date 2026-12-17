@@ -12,6 +12,7 @@ import loan_types;
 import parametric;
 alias constants = import "./parameters.jiang";
 alias generics = import "./generics.jiang";
+alias predicates = import "./requirements.jiang";
 alias patterns = import "./patterns.jiang";
 alias providers = import "./providers.jiang";
 alias calls = import "./calls.jiang";
@@ -115,17 +116,11 @@ Bool overlapping_inputs(ir.Context&! ctx, providers.Table& impl, Declaration a, 
     if (common > a.method.inputs.length || common > b.method.inputs.length
         || a.method.is_static != b.method.is_static
         || (a.generic == null) != (b.generic == null)) { return false; }
-    _ substitutions! = small.SmallVector<ir.Replacement>();
+    _ substitutions! = list.ArrayList<ir.Replacement>();
     if a.generic is .some(left) && b.generic is .some(right) {
         _ n = ctx.arguments(left).length;
-        if (n != ctx.arguments(right).length) { return false; }
-        for Int i in 1..n {
-            guard ctx.arguments(left)[i] is .symbol_ref(x) && ctx.arguments(right)[i] is .symbol_ref(y)
-                && constraints.Bounds.of_parameter(ctx, x).equivalent(ctx, constraints.Bounds.of_parameter(ctx, y))
-                else { return false; }
-            _ from_type = parametric.type_parameter(ctx, x);
-            substitutions.add(.type_ref(from_type, parametric.type_parameter(ctx, y)));
-        }
+        if (n != ctx.arguments(right).length
+            || !predicates.align(ctx, left, 1, right, 1, n - 1, substitutions$.mut_ref())) { return false; }
     }
     _ mapping! = ir.Substitution(substitutions.slice());
     if a.generic is .some(left) && b.generic is .some(right)
@@ -183,6 +178,7 @@ struct ConstantSlot: Copyable {
     ir.Attribute name;
     source.TypeExpr? expr = null;
     ir.Type? captured = null;
+    Bool shadowed = false;
 }
 
 public struct Index: Movable {
@@ -223,7 +219,8 @@ public struct Index: Movable {
     public Int? file_at(self, Int id) { return self.names.file_at(id); }
 
     ir.Type@Issue constant_type(
-        self, ir.Context&! ctx, ir.Symbol owner, source.TypeExpr expr, ir.Location loc
+        Self&! self, ir.Context&! ctx, members.Resolution&! resolution, ir.Symbol owner,
+        source.TypeExpr expr, ir.Location loc
     ) {
         guard expr.count == 0 && expr.base is .name(path) && ctx.arguments(path.path).length == 1
             && ctx.arguments(path.path)[0] is .attribute(label) else {
@@ -232,8 +229,11 @@ public struct Index: Movable {
         if ctx.lookup(owner, ctx.attribute_name(label)) is .some(symbol) {
             return parametric.type_parameter(ctx, symbol);
         }
-        guard self.aliases.builtin(ctx, label) is .some(t) else {
-            throw Issue(location = expr.location(loc.source), code = "unresolved_type");
+        ir.Type t;
+        if self.aliases.builtin(ctx, label) is .some(builtin) { t = builtin; }
+        else {
+            t = try self.aliases.require(ctx, resolution, self.names$.ref(), label, expr.location(loc.source))
+                catch issue { throw issue; };
         }
         if (!constants.constant_parameter_type(ctx, t)) {
             throw Issue(location = expr.location(loc.source), code = "unsupported_generic_parameter");
@@ -242,9 +242,11 @@ public struct Index: Movable {
     }
 
     constants.ConstArg@Issue declare_constant(
-        Self&! self, ir.Context&! ctx, ir.Symbol symbol, Int owner, ir.Attribute name, ir.Type t, ir.Location loc
+        Self&! self, ir.Context&! ctx, ir.Symbol symbol, Int owner, ir.Attribute name, ir.Type t,
+        ir.Location loc, Bool shadowed = false
     ) {
         _ label! = std.StringBuilder();
+        if (shadowed) { label.append("<outer>."); }
         label.append("<const>.");
         label.append(ctx.attribute_name(name));
         guard ctx.declare(symbol, label.slice(), name) is .some(key) else {
@@ -252,6 +254,7 @@ public struct Index: Movable {
         }
         self.names.bind(key, owner, false);
         _ param = constants.ConstArg.parameter(ctx, ctx.dialect(0, "jiang.sema"), key, t);
+        if (shadowed) { return param; }
         self.aliases.constants.get_or_insert(symbol.index, map.WyHashMap<Int, constants.ConstArg>())
             .set(name.index, param);
         return param;
@@ -282,6 +285,17 @@ public struct Index: Movable {
         }
         Int matched! = 0;
         Bool equations! = false;
+        _ value_names! = map.WyHashMap<Int, Bool>();
+        if conditions is .some(clauses) {
+            for part in ctx.arguments(clauses) {
+                guard part is .attribute(attr) else { throw Issue(location = loc, code = "invalid_syntax"); }
+                // 等式只登记一次。等形参的两个名字空间都建好后，再按值优先的规则解析左侧。
+                if (source.TypeEquation.decode(ctx, attr) != null) { matched += 1; equations = true; }
+                if source.GenericParameter.decode(ctx, attr) is .some(clause) && clause.constant_type != null {
+                    value_names.set(clause.name.index, true);
+                }
+            }
+        }
         _ captured = if outer is .some(decl) { ctx.arguments(decl).length - 1 } else { 0 };
         _ count = if items is .some(params) { params.count(ctx) } else { 0 };
         // 接收者的实参排在方法自身的形参之前。方法约束只加强本作用域内的符号。
@@ -292,16 +306,23 @@ public struct Index: Movable {
             _ start = deferred.len();
             if (i < captured) {
                 _ argument = ctx.arguments(outer$.some())[i + 1];
+                ir.Type? value_type! = null;
                 if argument is .symbol_ref(parent) {
                     bounds = constraints.Bounds.of_parameter(ctx, parent);
                     name = source.spelling(ctx, ctx.symbol_name(parent));
                 } else if constants.ConstArg.decode(ctx, argument) is .some(formal)
                     && formal.symbol(ctx) is .some(parent) && ctx.symbol_definition(parent) is .some(label) {
                     name = label;
-                    deferred.add(ConstantSlot(index = formals.len(), name = name, captured = formal.t));
+                    value_type = formal.t;
                 } else { throw Issue(location = loc, code = "unsupported_generic_parameter"); }
                 for Int j in 0..count {
-                    if (items$.some().get(ctx, j)$.some().name == name) { shadowed = true; break; }
+                    _ child = items$.some().get(ctx, j)$.some();
+                    if (child.name != name) { continue; }
+                    _ constant = child.constant_type != null || value_names.has(name.index);
+                    if (constant == (value_type != null)) { shadowed = true; break; }
+                }
+                if value_type is .some(t) {
+                    deferred.add(ConstantSlot(index = formals.len(), name = name, captured = t, shadowed = shadowed));
                 }
             } else {
                 _ item = items$.some().get(ctx, i - captured)$.some();
@@ -317,12 +338,9 @@ public struct Index: Movable {
                 for Int j in 0..n {
                     _ part = ctx.arguments(clauses)[j];
                     guard part is .attribute(attr) else { throw Issue(location = loc, code = "invalid_syntax"); }
-                    if source.TypeEquation.decode(ctx, attr) is .some(term) {
-                        if (!shadowed && term.name == name) { matched += 1; equations = true; }
-                        continue;
-                    }
+                    if (source.TypeEquation.decode(ctx, attr) != null) { continue; }
                     if source.Equation.decode(ctx, attr) is .some(eq) && eq.qualifier != null {
-                        if (!shadowed && eq.subject == name) {
+                        if (!shadowed && deferred.len() == start && eq.subject == name) {
                             if self.parents.project(ctx, resolution, self.names$.ref(), self.aliases$.mut_ref(),
                                 bounds$.mut_ref(), eq, loc, symbol) is .some(issue) { throw issue; }
                             matched += 1;
@@ -334,6 +352,7 @@ public struct Index: Movable {
                     }
                     if (shadowed || clause.name != name) { continue; }
                     if clause.constant_type is .some(expr) {
+                        if (i < captured && deferred.len() == start) { continue; }
                         deferred.add(ConstantSlot(index = formals.len(), name = name, expr = expr));
                         matched += 1;
                         continue;
@@ -386,7 +405,8 @@ public struct Index: Movable {
                     t = parametric.type_parameter(ctx, local);
                 } else { t = value_type; }
             } else {
-                t = try self.constant_type(ctx, symbol, slot.expr$.some(), loc) catch issue { throw issue; };
+                t = try self.constant_type(ctx, resolution, symbol, slot.expr$.some(), loc)
+                    catch issue { throw issue; };
             }
             if constants.ConstArg.decode(ctx, formals.get(slot.index)) is .some(prior) {
                 if (prior.t != t) {
@@ -395,7 +415,8 @@ public struct Index: Movable {
                 }
                 continue;
             }
-            _ param = try self.declare_constant(ctx, symbol, owner, slot.name, t, loc) catch issue { throw issue; };
+            _ param = try self.declare_constant(ctx, symbol, owner, slot.name, t, loc, slot.shadowed)
+                catch issue { throw issue; };
             formals.set(slot.index, .attribute(param.value));
         }
         _ decl = parametric.declaration(ctx, .symbol_ref(symbol), formals.slice());
@@ -567,12 +588,23 @@ public struct Index: Movable {
         Self&! self, ir.Context&! ctx, members.Resolution&! resolution, Conditions work
     ) {
         _ set! = patterns.Tests();
+        _ tests! = list.ArrayList<generics.ConstantTest>();
         _ n = ctx.arguments(work.clauses).length;
         for Int i in 0..n {
             guard ctx.arguments(work.clauses)[i] is .attribute(attr)
                 && source.TypeEquation.decode(ctx, attr) is .some(term) else { continue; }
-            guard source.Literal.decode(ctx, term.pattern) == null
-                && ctx.lookup(work.scope, ctx.attribute_name(term.name)) is .some(symbol) else {
+            if self.aliases.constants.get(work.scope.index) is .some(slots)
+                && slots.get(term.name.index) is .some(left) {
+                _ formal = left$.get();
+                _ test = try self.aliases.predicate(ctx, resolution, self.names$.ref(), work.scope,
+                    work.location, formal, term) catch issue { return issue; };
+                tests.add(test);
+                continue;
+            }
+            guard ctx.lookup(work.scope, ctx.attribute_name(term.name)) is .some(symbol) else {
+                return Issue(location = work.location, code = "unresolved_type");
+            }
+            guard source.TypeExpr.decode(ctx, term.pattern) != null else {
                 return Issue(location = work.location, code = "unsupported_const_constraint");
             }
             _ lhs = parametric.type_parameter(ctx, symbol);
@@ -580,7 +612,8 @@ public struct Index: Movable {
                 work.location, work.scope) catch issue { return issue; };
             set.add(ctx, lhs, rhs, term.equal);
         }
-        self.aliases.implementations.equations.set(work.declaration.index, set);
+        _ clauses = predicates.Clauses.create(ctx, null, set, tests.slice());
+        self.aliases.implementations.equations.set(work.declaration.index, clauses);
         if self.aliases.implementations.groups.get_mut(work.scope.index) is .some(group) {
             group.equations = set;
         }
@@ -724,15 +757,34 @@ public struct Index: Movable {
                 self.aliases.implementations.groups.get_mut(symbol.index)$.some().traits = bounds;
             }
         }
+        self.parents = traits.Table();
+        for work in self.conditions.slice() {
+            self.aliases.implementations.unresolved.set(work.declaration.index, true);
+        }
+        return null;
+    }
+
+    /// 常量条件可能依赖其他定义。先发布独立条件和扩展，重试时只保留仍在等待的声明。
+    Issue? prepare(Self&! self, ir.Context&! ctx, members.Resolution&! resolution) {
+        _ pending! = list.ArrayList<Conditions>();
+        types.Demand? demand! = null;
         for Int i in 0..self.conditions.len() {
             _ work = self.conditions.get(i);
-            if self.bind_equations(ctx, resolution, work) is .some(issue) { return issue; }
+            if self.bind_equations(ctx, resolution, work) is .some(issue) {
+                guard self.aliases.waiting is .some(dependency) else { return issue; }
+                if (demand == null) { demand = dependency; }
+                self.aliases.waiting = null;
+                pending.add(work);
+            } else { self.aliases.implementations.unresolved.remove(work.declaration.index); }
         }
-        self.conditions = list.ArrayList<Conditions>();
+        self.conditions = pending$.move();
         // 所有名义类型登记完成后解析目标，支持在被扩展类型前声明扩展。
         for Int i in 0..self.pending.len() {
             guard self.pending.get(i) is .extension(decl, symbol, loc, owner) else { continue; }
-            if (!self.aliases.implementations.groups.get(symbol.index)$.some().has_members) {
+            _ header = self.aliases.implementations.groups.get(symbol.index)$.some()$.get();
+            if (header.target != null) { continue; }
+            if header.generic is .some(key) && self.aliases.implementations.unresolved.has(key.index) { continue; }
+            if (!header.has_members) {
                 return Issue(location = loc, code = "extern_extension_core_only");
             }
             _ t = try self.aliases.resolve(ctx, resolution, self.names$.ref(), decl.target, loc, scope = symbol)
@@ -753,8 +805,8 @@ public struct Index: Movable {
             }
             self.aliases.implementations.methods.bind(key, symbol, decl.name, owner, decl.exported, false);
         }
-        self.pending = list.ArrayList<Pending>();
-        self.parents = traits.Table();
+        self.aliases.waiting = demand;
+        if (demand == null) { self.pending = list.ArrayList<Pending>(); }
         return null;
     }
 
@@ -933,6 +985,35 @@ public struct Targets: Movable {
 
 /// 名称索引在发起查询前完成。缓存只保存操作句柄，签名以 declared 操作的结果为准。
 public struct Requests: Movable {
+    public constants.ConstArg@Issue case_argument(
+        Self&! self, ir.Context&! ctx, members.Resolution&! graph, ir.Type t, ir.Attribute value, Issue error
+    ) {
+        return self.index.aliases.case_argument(ctx, graph, self.index.names$.ref(), t, value, error);
+    }
+
+    /// 重载候选需要常量值时请求求值。其他实参仍可保留初值引用直到实例化。
+    public constants.ConstArg@Issue argument(
+        Self&! self, ir.Context& ctx, ir.Attribute declaration, constants.ConstArg formal,
+        constants.ConstArg actual, ir.Location site
+    ) {
+        guard actual.initializer(ctx) is .some(signature) && func.symbol(ctx, signature) is .some(symbol)
+            else { return actual; }
+        Bool needed! = aggregate.tag_of(ctx, actual.t) != null;
+        if self.index.aliases.implementations.equations.get(declaration.index) is .some(clauses) {
+            for Int i in 0..clauses.count(ctx) {
+                _ test = clauses.test(ctx, i);
+                if (test.left.value == formal.value || test.right.value == formal.value) { needed = true; break; }
+            }
+        }
+        if (!needed) { return actual; }
+        _ local = !self.index.aliases.initializers.has(symbol.index);
+        _ task = types.Demand(symbol = symbol, site = site, local = local);
+        guard self.index.aliases.evaluated(task) is .some(value) else {
+            throw Issue(location = site, code = "const_generic_arg_not_const");
+        }
+        return value;
+    }
+
     public constants.ConstArg? constant_parameter(self, ir.Symbol owner, ir.Attribute name) {
         guard self.index.aliases.constants.get(owner.index) is .some(entries)
             && entries.get(name.index) is .some(param) else { return null; }
@@ -1044,7 +1125,7 @@ public struct Requests: Movable {
         _ decl = try self.default_declaration(ctx, resolution, caller, ctx.scope(target), name, .parameter, loc)
             catch issue { throw issue; };
         guard decl.generic is .some(generic) else { return decl.signature; }
-        guard binding is .some(instance) && instance.rebind(ctx, generic) is .some(bound)
+        guard binding is .some(instance) && instance.default_binding(ctx, generic) is .some(bound)
             else { throw Issue(location = loc, code = "invalid_generic_application"); }
         return self.apply(ctx, caller, decl.signature, bound, loc);
     }
@@ -1056,6 +1137,10 @@ public struct Requests: Movable {
     public Issue? check_constraints(Self&! self, ir.Context&! ctx) {
         return self.obligations.check(ctx, self.index.aliases$.mut_ref(), self.index.names$.ref(),
             self.witnesses$.ref());
+    }
+
+    public Issue? prepare(Self&! self, ir.Context&! ctx, members.Resolution&! resolution) {
+        return self.index.prepare(ctx, resolution);
     }
 
     public types.Demand? waiting(self) { return self.index.aliases.waiting; }
@@ -1433,20 +1518,11 @@ public struct Requests: Movable {
             _ captured = self.outer_parameters(ctx.scope(implementation)$.some());
             _ outer_count = if captured is .some(key) { ctx.arguments(key).length - 1 } else { 0 };
             if (ctx.arguments(decl).length != 1 + outer_count + local) { return false; }
-            for Int i in 0..outer_count {
-                guard ctx.arguments(decl)[i + 1] is .symbol_ref(param)
-                    && ctx.arguments(captured$.some())[i + 1] is .symbol_ref(outer) else { return false; }
-                _ bounds = constraints.Bounds.of_parameter(ctx, param);
-                if (!bounds.equivalent(ctx, constraints.Bounds.of_parameter(ctx, outer))) { return false; }
+            if captured is .some(outer) {
+                _ captures! = list.ArrayList<ir.Replacement>();
+                if (!predicates.align(ctx, outer, 1, decl, 1, outer_count, captures$.mut_ref())) { return false; }
             }
-            for Int i in 0..local {
-                guard ctx.arguments(needed)[i + 2] is .symbol_ref(left)
-                    && ctx.arguments(decl)[i + outer_count + 1] is .symbol_ref(right) else { return false; }
-                _ bounds = constraints.Bounds.of_parameter(ctx, left);
-                if (!bounds.equivalent(ctx, constraints.Bounds.of_parameter(ctx, right))) { return false; }
-                _ before = parametric.type_parameter(ctx, left);
-                items.add(.type_ref(before, parametric.type_parameter(ctx, right)));
-            }
+            if (!predicates.align(ctx, needed, 2, decl, 1 + outer_count, local, items$.mut_ref())) { return false; }
         } else if (local != 0) { return false; }
         _ mapping! = ir.Substitution(items.slice());
         if actual.generic is .some(decl)
@@ -1680,14 +1756,9 @@ public struct Requests: Movable {
         _ b = right.generic$.some();
         _ count = ctx.arguments(a).length;
         if (ctx.arguments(b).length != count) { return false; }
-        _ items! = small.SmallVector<ir.Replacement>();
-        for Int i in 1..count {
-            guard ctx.arguments(a)[i] is .symbol_ref(x) && ctx.arguments(b)[i] is .symbol_ref(y)
-                else { return false; }
-            if (i > 1 && !constraints.Bounds.of_parameter(ctx, x).equivalent(ctx,
-                constraints.Bounds.of_parameter(ctx, y))) { return false; }
-            _ t = parametric.type_parameter(ctx, x);
-            items.add(.type_ref(t, parametric.type_parameter(ctx, y)));
+        _ items! = list.ArrayList<ir.Replacement>();
+        if (!predicates.align(ctx, a, 1, b, 1, count - 1, items$.mut_ref(), skip_receiver = true)) {
+            return false;
         }
         _ mapping! = ir.Substitution(items.slice());
         if (!self.index.aliases.implementations.same_equations(ctx, a, b, mapping$.mut_ref())) { return false; }
