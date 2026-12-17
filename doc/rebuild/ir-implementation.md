@@ -505,7 +505,8 @@
 [重载](../../test/rebuild/run/direct_ir_extend_priority.jiang)在能接受实参的候选里依次优先选择
 固有方法、具体扩展和泛型扩展。同级候选按普通重载规则选择。
 [依赖接收者的扩展选择](../../test/rebuild/run/specialization_extension_float.jiang)按实例和调用位置重选。
-语义方言保留实参标签、显式泛型实参和裸字面量信息。先由形参和已定型实参确定期望类型，
+函数体检查成功后，`jiang.sema.extension_call` 在解析图中保存扩展签名、参数绑定、实参标签和裸字面量。
+[重建调用索引](../../test/compiler/ir/framework/run/high_level.jiang)只保留操作句柄和所属函数。先由形参和已定型实参确定期望类型，
 再按目标精度处理字面量。没有约束的直接类型参数使用[字面量默认类型](../../test/rebuild/run/direct_ir_extension_expected.jiang)，
 不沿用模板候选的精度。[已定型的数值](../../test/rebuild/fail/direct_ir_numeric_binding.jiang)需要显式转换。
 [浮点初始化与算术](../../test/rebuild/run/direct_ir_float_context.jiang)沿用期望类型。
@@ -629,8 +630,9 @@
 完整检查会验证[未使用的默认值](../../test/rebuild/fail/direct_ir_default_unused.jiang)。
 重载检查比较可共同接受的位置参数前缀。具名实参按标签落位，显式实参按源码顺序求值一次，
 省略的实参在调用点按形参顺序补齐。[跨模块调用](../../test/rebuild/run/direct_ir_default_module.jiang)
-仍在声明模块解析默认表达式。[默认值依赖图](../../src/compiler/dialect/jiang/sema/calls.jiang)
-只记录默认表达式内实际省略的参数，显式提供实参可以[终止依赖链](../../test/rebuild/run/direct_ir_default_no_cycle.jiang)。
+仍在声明模块解析默认表达式。`jiang.sema.default_use` 记录调用方、使用的初值、是否处于默认表达式内及是否需要借用复核。
+[默认值依赖图](../../src/compiler/dialect/jiang/sema/calls.jiang)只对初值间的依赖检查递归。
+显式提供实参可以[终止依赖链](../../test/rebuild/run/direct_ir_default_no_cycle.jiang)。
 
 泛型定义另行记录默认表达式的验证依赖。每个具体实例用自己的类型、常量和实现选择绑定这些声明。
 即使[显式提供参数](../../test/rebuild/fail/specialization_defaults_unused.jiang)，也会验证默认表达式中的
