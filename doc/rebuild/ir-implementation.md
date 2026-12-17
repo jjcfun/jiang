@@ -50,7 +50,10 @@
 改名或重排后重新索引受影响的块。首个定义直接存入索引，第二个不同名称才需要分配桶数组。
 `jiang.sema.declaration` 表示待处理请求，
 `jiang.sema.declared` 携带完成的签名和可选的泛型信息。重复请求直接检查操作种类。
-解析图重建索引时同时恢复外部链接作用域和 Trait 关联类型。`jiang.sema.associated` 中带常量类型的声明不会进入关联类型索引。
+解析图从当前根操作取得入口块，重建索引时同时恢复外部链接作用域、Trait 继承闭包和关联类型。
+`jiang.sema.trait` 按父项优先发布，包含自身、继承的能力和关联项等式。默认项检查仍按源码顺序进行。
+[继承索引测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖重复声明和压缩存储后重新发布。
+`jiang.sema.associated` 中带常量类型的声明不会进入关联类型索引。
 记录和枚举共用按声明符号查找的[布局请求索引](../../src/compiler/dialect/jiang/sema/members.jiang)。
 挂起依赖保留在 `jiang.sema.declaration` 上，完成时原地改写为携带布局类型的 `jiang.sema.declared`。
 布局依赖的常量求值完成后，`jiang.sema.layout_constant` 保存初值符号和带类型的值。等待队列和循环检测栈只属于当前求值。
