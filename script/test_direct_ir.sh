@@ -266,6 +266,10 @@ cases+="|function/run/lambda_rawfn|constant/run/global_const_indirect_call"
 cases+="|function/fail/lambda_(arity|expected_type_required|rawfn_captures|rawfn_implicit_capture|return_type_mismatch)"
 cases+="|function/fail/lambda_capture_(initializer_removed|requires_name|type_removed)"
 cases+="|literal/fail/invalid_char_contents|function/fail/trailing_closure_(last_parameter_type|multiple)"
+cases+="|import/check/(alias_import_(expression|public|reexport)|alias_star_conditional_mid)"
+cases+="|import/check/public_alias_same_name(_leaf)?"
+cases+="|import/fail/(alias_import_statement_scope|alias_star_(member|namespace_path_private))"
+cases+="|import/run/alias_(import_selected|star_conditional(_public)?|star_namespace_(conditional|path))"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 # 确认语法区域、效果和字面量保留到 IR，后续语义支持由独立运行用例验证。
@@ -285,6 +289,14 @@ grep -q 'jiang.syntax.cast(.*jiang.syntax.Int>' "$work/cast.syntax"
 grep -q 'jiang.syntax.literal() #jiang.syntax.float<#jiang.syntax.1.5,' "$work/float.syntax"
 "$JIANGC" --dump-syntax -o "$work/char.syntax" test/lang/aggregate/check/nested_array_and_tuple_literal.jiang
 grep -q 'jiang.syntax.literal() #jiang.syntax.character<#jiang.syntax.x,' "$work/char.syntax"
+
+# 保留两个条件分支和成员所属的命名空间。只有选中的导入边会进入文件加载。
+"$JIANGC" --dump-syntax -o "$work/branches.syntax" test/lang/import/run/alias_import_selected.jiang
+grep -q 'jiang.syntax.computed_alias() #jiang.syntax.selected' "$work/branches.syntax"
+test "$(grep -c 'jiang.syntax.import() #jiang.syntax.import_path' "$work/branches.syntax")" = 2
+"$JIANGC" --dump-syntax -o "$work/owners.syntax" test/lang/import/check/alias_member_public_leaf.jiang
+grep -q 'selected.*alias_import_leaf.jiang.*jiang.syntax.container<#jiang.syntax.First>' "$work/owners.syntax"
+grep -q 'selected.*alias_star_leaf.jiang.*jiang.syntax.container<#jiang.syntax.Second>' "$work/owners.syntax"
 
 # 域种类和关联项路径保留在语法层，尚未参与 Trait 求解。
 generic=test/lang/generic/check
