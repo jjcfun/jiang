@@ -22,6 +22,8 @@
 源码符号只登记作用域与名称。只有 `derived_symbol` 可以携带 `symbol_key`，键和名称在同一把锁内发布。
 `core.generic.Application` 为实参和实现证据生成实例符号，反查时验证键的结构及其所属声明。
 `jiang.sema.parameter` 保存类型形参约束或常量形参绑定。常量绑定包含原名、带类型的形参符号和遮蔽状态。
+同一声明先登记全部类型形参，再求解内联和 `@where` 约束。[前向引用](../../test/rebuild/check/associated_forward_parameter.jiang)与声明顺序无关。
+判断[名义类型形参](../../test/rebuild/run/generic_member_parameter.jiang)是否使用时也检查方法签名，排除被方法自身形参遮蔽的名字。
 类型形参按需追加从关联项声明键到投影槽的映射，独立于约束中的显式等式。声明图收齐后检查槽的归属和目标形参。
 [嵌套投影测试](../../test/compiler/ir/framework/run/high_level.jiang)在两次重建之间追加下一层投影，验证槽身份与约束。
 [方法捕获](../../test/rebuild/run/generic_method_shadow.jiang)保留外层实参槽。被遮蔽的常量仍可按符号替换，按源码名查找时只返回当前作用域的可见绑定。
@@ -34,7 +36,9 @@
 符号编号到绑定的索引保存解码结果和操作位置，重载链入边、函数编号和 Trait 需求顺序由索引推导。
 默认实参生成的辅助函数保留 Trait 的 `Self`，不加入实现要求。
 首次导入的绑定标记为 `module_scope`，同一文件的其他别名只引用模块编号。
-根操作用 `prelude` 标记隐式可见模块。重建时恢复每个模块的作用域，并检查重载链入边与模块编号。
+根操作用 `prelude` 按查找顺序记录隐式模块。[执行器类型](../../test/rebuild/run/implicit_executor.jiang)按需加载，本地声明优先。
+[显式导入](../../test/rebuild/run/prelude_explicit_first.jiang)与隐式加载复用同一模块和 Trait 身份。
+重建时恢复每个模块的作用域，并检查重载链入边与模块编号。
 文件身份及对应的模块编号由输入层提供，不跨编译复用。
 `Parameter.symbol_ref` 保存会话内句柄。[符号路径](../../src/compiler/ir/symbols.jiang)则从最近的作用域逐段查找定义。
 
@@ -59,6 +63,8 @@
 `jiang.sema.trait` 按父项优先发布，包含自身、继承的能力和关联项等式。默认项检查仍按源码顺序进行。
 [继承索引测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖重复声明和压缩存储后重新发布。
 `jiang.sema.associated` 保存关联类型的基础约束或关联常量的类型。`jiang.sema.refinement` 记录子 Trait 为关联类型追加的约束。
+在确认父项后，Trait 内的 [`associated Context = Int`](../../test/rebuild/run/associated_type_default.jiang)
+沿用已有成员的符号。没有同名成员时，无限定的类型默认值同时声明关联类型。
 默认值作为 `jiang.sema.trait` 的可选属性写回，与强制等式分开保存。显式实现可覆盖默认值，
 [公开接口检查](../../test/rebuild/fail/surface_default/main.jiang)也检查默认值中的类型。
 形参等关联项声明就绪后再建立投影。每个[接收者](../../test/rebuild/run/associated_declared_bound.jiang)有独立的投影，
@@ -430,7 +436,8 @@
 `Sendable` 和 `Contiguous` 的结构规则使用核心声明符号识别。
 [Sendable](../../test/rebuild/run/sendable_parts.jiang) 在实现处检查字段和枚举负载，
 在使用处按声明或可见扩展验证名义类型。[显式担保](../../test/rebuild/run/sendable_wrapper.jiang)
-只作用于指定类型。数组和切片的 `Contiguous.Element` 从元素类型获得，泛型调用按定义阶段绑定的需求符号分派。
+只作用于指定类型。[核心库的无体扩展](../../test/rebuild/check/contiguous_core.jiang)和内建派发都从数组或切片取得 `Contiguous.Element`。
+泛型调用按定义阶段绑定的需求符号分派。
 原生存储的 `ptr` 和 `length` 在实例化时展开，保留哨兵信息和原有借用权限。
 泛型遍历只登记编译器生成的操作。[双协议实例](../../test/rebuild/run/specialization_contiguous_dispatch.jiang)
 可在游标无需额外清理和借用时优先选择序列，显式协议调用保持原义。
@@ -753,7 +760,9 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 `alias dep = import "lib.jiang";` 和 `import dep = "lib.jiang";` 产生相同的语法操作。
 `import "lib.jiang";` 默认绑定模块名 `lib`，`public` 可再导出模块、通配名字和显式别名。
 [条件别名](../../test/lang/import/run/alias_import_selected.jiang)用 `jiang.syntax.computed_alias` 保存初始化区域。
-模块发现先登记普通声明和成员别名，再传播已知名字。语义方言检查每个分支及
+模块发现先登记普通声明和成员别名，再传播已知名字。只依赖内建约束的非泛型记录和枚举可提前参与
+[目标选择](../../test/rebuild/run/build_conditional.jiang)和[枚举条件](../../test/rebuild/run/enum_conditional.jiang)求值，之后复用布局。
+语义方言检查每个分支及
 [提前返回](../../test/rebuild/fail/direct_ir_alias_unselected_return.jiang)的命名空间结果。
 路径在当前初始化区域中用操作编号表示。普通编译期求值负责
 [局部循环与前向调用](../../test/lang/import/check/alias_import_forward.jiang)，

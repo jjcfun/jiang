@@ -180,6 +180,7 @@ cases="$cases|fail/assoc_(nested_wrong|nominal_wrong|projection)|fail/surface_as
 cases="$cases|fail/associated_const_(ambiguous|bad_default|conflict|duplicate|enum_missing|foreign|mismatch|missing)"
 cases="$cases|fail/associated_const_(override|unknown_case|unknown_value|wrong_type)"
 cases="$cases|run/assoc_(borrow|container|cross|generic_method|generic_value|inherited|method|nested|pattern|qualified)"
+cases+="|run/associated_type_default|check/associated_forward_parameter|check/contiguous_core"
 cases="$cases|run/associated_const_(generic|enum_generic|extension)"
 cases="$cases|run/(pattern_nominal|nominal_method|where_shape_extension|where_shape_mixed)"
 cases="$cases|run/associated_const_(boolean|diamond|dispatch|enum|forward|modules|projection|qualified|shared)"
@@ -187,6 +188,8 @@ cases="$cases|run/trait_assoc_nested|run/assoc_(defaults|same|sibling|unbound)"
 cases="$cases|(run|fail)/refine_[^/]*"
 cases+="|run/(module_conditional(_forward)?|extent_modules|record_conditional|trait_conditional|tuple_module|conformance_conditional)"
 cases+="|fail/module_conditional_(type|private|missing)"
+cases+="|run/((build|enum)_conditional|generic_member_parameter|implicit_executor|prelude_explicit_first)"
+cases+="|fail/(private_function_reexport|generic_member_shadow_unused)"
 cases+="|(run|fail)/(hash|sendable)_[^/]*"
 cases+="|fail/(equality_(condition|forward|missing|negative|requirement|signature))"
 cases+="|(run|fail)/contiguous_[^/]*|fail/specialization_contiguous_[^/]*|fail/specialization_callback_layout"
@@ -464,10 +467,13 @@ cases+="|constant/fail/extern_builtin_user_source"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 # 同一份源码按本次构建模式求值，不能沿用种子编译器的构建模式。
+printf 'public Int code() { 17 }\n' >"$work/debug.jiang"
+printf 'public Int code() { 42 }\n' >"$work/release.jiang"
 cat >"$work/mode.jiang" <<'END'
 import build;
 const Int choice = comptime { if (build.mode == .release) { 42 } else { 17 } };
-Int main() { choice }
+alias selected = if (build.mode == .release) { import "release.jiang" } else { import "debug.jiang" };
+Int main() { assert(selected.code() == choice); choice }
 END
 for mode in debug release; do
   "$JIANGC" --mode "$mode" -o "$work/$mode" "$work/mode.jiang"
@@ -475,6 +481,11 @@ for mode in debug release; do
   "$work/$mode" || code=$?
   if [ "$mode" = debug ]; then test "$code" = 17; else test "$code" = 42; fi
 done
+
+# 重建声明索引后保留两个隐式模块。
+"$JIANGC" --dump-resolution -o "$work/implicit.ir" test/rebuild/run/implicit_executor.jiang
+grep -Fq '@<executor>::@<types>::@Domain' "$work/implicit.ir"
+grep -Fq '@<traits>::@<types>::@Sendable' "$work/implicit.ir"
 
 # 未请求的异步声明仍可参与索引。查询签名时不能将其当作同步函数。
 cat >"$work/selected.jiang" <<'END'
@@ -509,6 +520,14 @@ mkdir -p "$fixture/src/compiler" "$fixture/src/std" "$fixture/app" "$fixture/loc
   compiler="$(cd "$(dirname "$JIANGC")" && pwd)/jiangc"
   cd "$fixture"
   printf 'public Int read() { 1 }\n' >src/compiler/core.jiang
+  # 内建函数允许核心库通过公开别名转发，无需实例化函数体。
+  cat >src/compiler/sample.jiang <<'END'
+extern [builtin] Int primitive(Int x);
+public alias api = primitive;
+Int ready() { 42 }
+END
+  "$compiler" --dump-resolution --function ready -o builtin.ir src/compiler/sample.jiang
+  grep -Fq '#jiang.sema.api, #jiang.sema.primitive> #jiang.sema.target<@primitive>' builtin.ir
   printf 'public Int read() { 2 }\n' >src/compiler/helper.jiang
   printf '#package { name = "std"; root = "std.jiang"; type = .lib; }\n' >src/std/package.jiang
   printf 'public Int read() { 4 }\n' >src/std/build.jiang
