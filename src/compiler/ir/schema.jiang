@@ -19,7 +19,7 @@ public struct Type: Copyable, Equatable {
     public Bool equal(Type& a, Type& b) { return a.index == b.index; }
 }
 
-public struct Symbol: Copyable, Equatable {
+public struct Symbol: Copyable, Equatable, Sendable {
     public Int index;
 
     public Bool equal(Symbol& a, Symbol& b) { return a.index == b.index; }
@@ -142,7 +142,7 @@ struct SymbolEntry: Movable {
 }
 
 /// 声明和生成符号共享会话编号，分别持有名称、定义和冲突链。查询只访问所在表。
-public struct SymbolTable: Movable {
+struct SymbolStorage: Movable {
     map.WyHashMap<Int, SymbolEntry> entries! = map.WyHashMap<Int, SymbolEntry>();
     map.WyHashMap<UInt64, Int> heads! = map.WyHashMap<UInt64, Int>();
 
@@ -167,7 +167,9 @@ public struct SymbolTable: Movable {
         return null;
     }
 
-    Symbol? insert(Self&! self, Int id, Symbol? scope, UInt8[]& text, Attribute? definition, Bool reuse) {
+    Symbol? insert(
+        Self&! self, Atomic<Int>& counter, Symbol? scope, UInt8[]& text, Attribute? definition, Bool reuse
+    ) {
         if (text.length == 0) { return null; }
         _ owner = if scope is .some(parent) { parent.index + 1 } else { 0 };
         _ bucket = Self.key(owner, text);
@@ -176,6 +178,9 @@ public struct SymbolTable: Movable {
             if (reuse && self.definition(found) == definition) { return found; }
             return null;
         }
+        // 计数器只分配编号。表锁负责发布完整条目，重复请求不消耗编号。
+        Int id! = counter.get(.relaxed);
+        while !counter.compare_and_set(id, id + 1, .relaxed, .relaxed) { id = counter.get(.relaxed); }
         self.entries.set(id, SymbolEntry(owner = owner, text = std.String.from_valid_utf8(text),
             definition = definition, previous = prior));
         self.heads.set(bucket, id);
@@ -195,6 +200,87 @@ public struct SymbolTable: Movable {
 
     public Attribute? definition(self, Symbol symbol) { return self.entries.get(symbol.index)$.some().definition; }
     public UInt8[]& name(self, Symbol symbol) { return self.entries.get(symbol.index)$.some().text.bytes(); }
+}
+
+// 两张哈希表独占其分配，所有条目仅持有自有字符串和数值句柄。移动不保留外部指针。
+unsafe extend SymbolStorage: Sendable;
+
+/// 读写使用同一把表锁，锁内不请求其他表，也不执行方言回调。
+public struct SymbolTable: Movable, Sendable {
+    Mutex<SymbolStorage>^ storage;
+
+    public init(self) { self.storage = new Mutex<SymbolStorage>(SymbolStorage()); }
+
+    Symbol? insert(self, Atomic<Int>& counter, Symbol? scope, UInt8[]& text, Attribute? definition, Bool reuse) {
+        return self.storage.with_lock({ [counter, scope, text, definition, reuse] data =>
+            data.insert(counter, scope, text, definition, reuse)
+        });
+    }
+
+    Bool contains(self, Symbol symbol) {
+        return self.storage.with_lock({ [symbol] data => data.entries.has(symbol.index) });
+    }
+
+    public Symbol? lookup(self, Symbol? scope, UInt8[]& text) {
+        return self.storage.with_lock({ [scope, text] data => data.lookup(scope, text) });
+    }
+
+    public Symbol? scope(self, Symbol symbol) {
+        return self.storage.with_lock({ [symbol] data => data.scope(symbol) });
+    }
+
+    public Attribute? definition(self, Symbol symbol) {
+        return self.storage.with_lock({ [symbol] data => data.definition(symbol) });
+    }
+
+    // 名称只追加。扩容只移动 String 的拥有者，字节分配保持不变，直到表析构。
+    @life(return: self)
+    public UInt8[]& name(self, Symbol symbol) {
+        _ view = self.storage.with_lock<(UInt8*, Int)>({ [symbol] data =>
+            _ bytes = data.name(symbol);
+            unsafe { (bytes[0]$.ptr(), bytes.length) }
+        });
+        return unsafe { view[0][0..view[1]] };
+    }
+}
+
+/// 工作域只共享符号登记能力，无需取得整个 IR 上下文的可变借用。
+public struct SymbolRegistry: Movable, Sendable {
+    SymbolTable symbols = SymbolTable();
+    SymbolTable generated = SymbolTable();
+    Atomic<Int> counter = Atomic<Int>(0);
+
+    /// 查名只需借用符号表。声明与读取仍由同一个上下文管理生命周期。
+    public SymbolTable& symbol_table(self) { return self.symbols$.ref(); }
+
+    public Symbol? declare(self, Symbol? scope, UInt8[]& name, Attribute? definition = null) {
+        return self.symbols.insert(self.counter$.ref(), scope, name, definition, false);
+    }
+
+    /// 可重复登记的具名声明必须具有相同定义。源码重名仍由 declare 拒绝。
+    public Symbol? intern_symbol(self, Symbol? scope, UInt8[]& name, Attribute? definition = null) {
+        return self.symbols.insert(self.counter$.ref(), scope, name, definition, true);
+    }
+
+    /// 临时区域和特化实例使用独立的名字空间，生成身份不会改变声明查找结果。
+    public Symbol? derived_symbol(self, Symbol? scope, UInt8[]& name, Attribute? definition = null) {
+        return self.generated.insert(self.counter$.ref(), scope, name, definition, true);
+    }
+
+    public SymbolTable& derived_symbols(self) { return self.generated$.ref(); }
+
+    SymbolTable& table_for(self, Symbol symbol) {
+        if (self.generated.contains(symbol)) { return self.generated$.ref(); }
+        return self.symbols$.ref();
+    }
+
+    public Attribute? symbol_definition(self, Symbol symbol) { return self.table_for(symbol).definition(symbol); }
+
+    public Symbol? lookup(self, Symbol? scope, UInt8[]& name) { return self.symbols.lookup(scope, name); }
+
+    public Symbol? scope(self, Symbol symbol) { return self.table_for(symbol).scope(symbol); }
+
+    public UInt8[]& symbol_name(self, Symbol symbol) { return self.table_for(symbol).name(symbol); }
 }
 
 UInt64 instance_key(Int name, Parameter[]& args) {
@@ -303,8 +389,7 @@ UInt64 signature_key(Int family, Type[]& inputs, Type[]& outputs) {
 
 public struct Context: Movable {
     list.ArrayList<Name> dialects!;
-    SymbolTable symbols!;
-    SymbolTable generated! = SymbolTable();
+    SymbolRegistry registry_data;
     Instances types!;
     Instances attributes!;
     list.ArrayList<Name> names!;
@@ -316,7 +401,7 @@ public struct Context: Movable {
 
     public init(self) {
         self.dialects = list.ArrayList<Name>();
-        self.symbols = SymbolTable();
+        self.registry_data = SymbolRegistry();
         self.types = Instances();
         self.attributes = Instances();
         self.names = list.ArrayList<Name>();
@@ -357,40 +442,25 @@ public struct Context: Movable {
     public Parameter[]& arguments(self, Type t) { return self.types.arguments(t.index); }
     public Parameter[]& arguments(self, Attribute attr) { return self.attributes.arguments(attr.index); }
 
-    /// 查名只需借用符号表。声明与读取仍由同一个上下文管理生命周期。
-    public SymbolTable& symbol_table(self) { return self.symbols$.ref(); }
+    public SymbolRegistry& registry(self) { return self.registry_data$.ref(); }
+    public SymbolTable& symbol_table(self) { return self.registry_data.symbol_table(); }
+    public SymbolTable& derived_symbols(self) { return self.registry_data.derived_symbols(); }
 
-    Int next_symbol(self) { return self.symbols.entries.len() + self.generated.entries.len(); }
-
-    public Symbol? declare(Self&! self, Symbol? scope, UInt8[]& name, Attribute? definition = null) {
-        _ id = self.next_symbol();
-        return self.symbols.insert(id, scope, name, definition, false);
+    public Symbol? declare(self, Symbol? scope, UInt8[]& name, Attribute? definition = null) {
+        return self.registry_data.declare(scope, name, definition);
     }
 
-    /// 可重复登记的具名声明必须具有相同定义。源码重名仍由 declare 拒绝。
-    public Symbol? intern_symbol(Self&! self, Symbol? scope, UInt8[]& name, Attribute? definition = null) {
-        _ id = self.next_symbol();
-        return self.symbols.insert(id, scope, name, definition, true);
+    public Symbol? intern_symbol(self, Symbol? scope, UInt8[]& name, Attribute? definition = null) {
+        return self.registry_data.intern_symbol(scope, name, definition);
     }
 
-    /// 临时区域和特化实例使用独立的名字空间，生成身份不会改变声明查找结果。
-    public Symbol? derived_symbol(Self&! self, Symbol? scope, UInt8[]& name, Attribute? definition = null) {
-        _ id = self.next_symbol();
-        return self.generated.insert(id, scope, name, definition, true);
+    public Symbol? derived_symbol(self, Symbol? scope, UInt8[]& name, Attribute? definition = null) {
+        return self.registry_data.derived_symbol(scope, name, definition);
     }
 
-    public SymbolTable& derived_symbols(self) { return self.generated$.ref(); }
-
-    SymbolTable& table_for(self, Symbol symbol) {
-        if (self.generated.entries.has(symbol.index)) { return self.generated$.ref(); }
-        return self.symbols$.ref();
-    }
-
-    public Attribute? symbol_definition(self, Symbol symbol) { return self.table_for(symbol).definition(symbol); }
-
-    public Symbol? lookup(self, Symbol? scope, UInt8[]& name) { return self.symbols.lookup(scope, name); }
-
-    public Symbol? scope(self, Symbol symbol) { return self.table_for(symbol).scope(symbol); }
+    public Attribute? symbol_definition(self, Symbol symbol) { return self.registry_data.symbol_definition(symbol); }
+    public Symbol? lookup(self, Symbol? scope, UInt8[]& name) { return self.registry_data.lookup(scope, name); }
+    public Symbol? scope(self, Symbol symbol) { return self.registry_data.scope(symbol); }
 
     /// 按方言和名字取回已注册的原型，不受后续签名特化的影响。
     public OperationName? lookup_operation(self, Dialect dialect, UInt8[]& name) {
@@ -527,7 +597,7 @@ public struct Context: Movable {
     }
     public UInt8[]& dialect_name(self, Dialect dialect) { return self.dialects.ref_at(dialect.index).text.bytes(); }
     public UInt8[]& type_name(self, Type t) { return self.types.name(t.index).text.bytes(); }
-    public UInt8[]& symbol_name(self, Symbol symbol) { return self.table_for(symbol).name(symbol); }
+    public UInt8[]& symbol_name(self, Symbol symbol) { return self.registry_data.symbol_name(symbol); }
     public UInt8[]& attribute_name(self, Attribute attr) { return self.attributes.name(attr.index).text.bytes(); }
     public Dialect dialect_of(self, Type t) { return Dialect(index = self.types.name(t.index).owner); }
     public Dialect dialect_of(self, Attribute attr) { return Dialect(index = self.attributes.name(attr.index).owner); }

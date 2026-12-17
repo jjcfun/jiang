@@ -1579,7 +1579,9 @@ IR 框架提供会话内的方言登记与函数体构造。
   `SymbolTable&`，查询不写缓存。源码通过 `declare` 拒绝重名，可重复登记的声明使用 `intern_symbol`。
   [生成符号](../../test/compiler/ir/framework/run/derived_symbols.jiang)通过 `derived_symbol` 在独立表中驻留，
   泛型实例、嵌套区域、内部字符标签和条件导入求值不会遮蔽同名声明。两表共享会话编号，
-  上下文可按句柄读取任一表的元数据。写入仍由上下文独占，尚未实现跨域发布。
+  [跨域符号登记](../../test/compiler/ir/framework/run/symbol_concurrency.jiang)只需借用 `SymbolRegistry&`。
+  每张表用各自的互斥锁保护查重、插入和读取，跨表编号使用原子计数器。名称字节由表独占且永不替换，
+  已返回的名称切片在表扩容后仍有效。其余上下文状态仍由单个任务管理。
   类型、属性和操作签名各自按结构哈希筛选候选项，完整比较后复用编号。撤销操作时按登记的逆序恢复索引，
   已发布的类型和属性仍可复用。见[驻留与回滚测试](../../test/compiler/ir/framework/run/core.jiang)。
 - **方言约束**。同一操作可以登记不同的具体输入输出类型，保留原定义的效果和验证入口。
