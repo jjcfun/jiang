@@ -270,6 +270,20 @@
 [类型方法](../../test/rebuild/run/direct_ir_receiver_static.jiang)即使参数和返回值都没有出现 `Self`，
 实例键仍包含分派类型。[嵌套替换](../../test/rebuild/run/trait_self_nominal.jiang)保留名义类型身份。
 
+[关联声明](../../src/compiler/dialect/jiang/sema/associated.jiang)在解析图中形成 `jiang.sema.associated`。
+`--dump-resolution` 为[同名成员](../../test/rebuild/run/associated_const_projection.jiang)保留各自的 Trait 符号路径，
+关联常量另带声明类型。包接口检查沿声明检查[公开约束](../../test/rebuild/fail/surface_associated/main.jiang)。
+内联实参和限定投影等式都进入 `Bounds`。调用从记录或选中的可见扩展取得对应绑定，
+支持[按接收者替换类型](../../test/rebuild/run/assoc_pattern.jiang)和[转发常量](../../test/rebuild/run/associated_const_forward.jiang)。
+显式实现优先于继承的默认值。方法结果替换后重新推导默认生命周期，[显式契约](../../test/rebuild/run/assoc_borrow.jiang)继续生效。
+
+[无接收者的需求](../../test/lang/generic/check/trait_static_without_keyword.jiang)按语言文档作为类型方法检查。
+0.6.1 检查和发射时允许[实例方法实现类型方法](../../test/rebuild/fail/trait_static_mismatch.jiang)。
+独立入口会拒绝这种签名，原有[限定实现](../../test/lang/generic/check/associated_type_qualified_impl.jiang)、
+[扩展实现](../../test/lang/generic/check/associated_type_extend_qualified_impl.jiang)和
+[方法返回关联类型](../../test/lang/generic/check/associated_type_trait_method_signature.jiang)用例仍保留作对照。
+未绑定的投影、父项等式、默认方法实例化及依赖常量的名义类型仍待完善。
+
 [链式调用](../../test/rebuild/run/direct_ir_receiver_once.jiang)将接收者作为 `jiang.syntax.invoke_member`
 的首个 SSA 输入。查找方法和[推导实参类型](../../test/rebuild/run/direct_ir_receiver_context.jiang)
 共用已求值的接收者。按值的 `Self self` 按移动或复制规则传参。

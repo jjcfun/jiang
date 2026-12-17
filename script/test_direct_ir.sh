@@ -79,6 +79,13 @@ cases+="|fail/lambda_(borrow|capture_callback|capture_nested|capture_self|captur
 cases+="|fail/lambda_(comptime_capture|duplicate|escape|missing|optional|writeback)"
 cases+="|run/lambda_(generic|module|overload|static|trailing)|fail/lambda_ambiguity"
 cases="$cases|run/pattern_(forward|length|nested|sentinel)"
+cases="$cases|fail/assoc_(ambiguous|conflict|duplicate|inherit_duplicate|isolate|mismatch|missing)"
+cases="$cases|fail/assoc_(nested_wrong|nominal_wrong|projection)|fail/surface_associated/main"
+cases="$cases|fail/associated_const_(ambiguous|bad_default|conflict|duplicate|enum_missing|foreign|mismatch|missing)"
+cases="$cases|fail/associated_const_(override|unknown_case|unknown_value|wrong_type)"
+cases="$cases|run/assoc_(borrow|container|cross|generic_method|generic_value|inherited|method|nested|pattern|qualified)"
+cases="$cases|run/associated_const_(boolean|diamond|dispatch|enum|forward|modules|projection|qualified|shared)"
+cases="$cases|run/trait_assoc_nested"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"
@@ -276,6 +283,14 @@ cases+="|import/run/alias_member_(enum|extension|namespace|nested|public|trait|t
 cases+="|nominal/check/nested_nominal_members|package/check/nested_nominal_(app/main|dep/lib)"
 cases="$cases|generic/check/(const_generic_array_extension|trailing_comma)"
 cases="$cases|syntax/check/keyword_options|type/check/extern_c_(block_)?unsafe_context"
+cases="$cases|generic/check/associated_const_(decl|trait_binding_call|trait_default)"
+cases="$cases|generic/check/associated_type_(nested_signature|struct_direct_impl)"
+cases="$cases|generic/check/(trait_list_assoc_binding|where_trait_assoc_binding_call)"
+cases="$cases|generic/fail/(associated_const_trait_binding_call_mismatch|associated_constraint_requires_trait)"
+cases="$cases|generic/fail/(associated_type_bound_not_satisfied|missing_associated_(const|type)_impl)"
+cases="$cases|generic/fail/(projected_associated_type_missing|trait_bound_assoc_binding_missing)"
+cases="$cases|generic/fail/(trait_companion_associated_(any|receiver|vtable)|where_trait_assoc_binding_call_mismatch)"
+cases="$cases|lifetime/check/trait_associated_lifetime_contract"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 # 确认语法区域、效果和字面量保留到 IR，后续语义支持由独立运行用例验证。
