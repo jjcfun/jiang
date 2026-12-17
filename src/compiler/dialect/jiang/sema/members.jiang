@@ -68,6 +68,9 @@ Int verify_candidates(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attr
     return 0;
 }
 
+alias TraitIndex = map.WyHashMap<Int, (ir.Operation, constraints.TraitDeclaration)>;
+alias AssociatedIndex = map.WyHashMap<Int, constraints.AssociatedDeclaration>;
+
 /// 查询图与函数体分开，未定类型不能流进执行路径。重复解析同一操作可以观察后来登记的声明。
 public struct Resolution: Movable {
     public ir.Body graph!;
@@ -86,18 +89,21 @@ public struct Resolution: Movable {
     public ir.OperationName implements;
     public ir.OperationName trait_decl;
     public ir.OperationName associated_decl;
+    public ir.OperationName refinement;
+    public list.ArrayList<constraints.Refinement> refinements! = list.ArrayList<constraints.Refinement>();
+    public list.ArrayList<ir.Symbol> associated_keys! = list.ArrayList<ir.Symbol>();
     ir.Operation? linkage! = null;
 
     // 只保存操作句柄。挂起依赖和完成结果都由声明操作持有。
     map.WyHashMap<Int, ir.Operation> layouts! = map.WyHashMap<Int, ir.Operation>();
 
-    map.WyHashMap<Int, ir.Operation> associated_types! = map.WyHashMap<Int, ir.Operation>();
+    AssociatedIndex associated_items! = AssociatedIndex();
 
     // 缓存解码后的继承闭包，避免每次合并约束都重新验证关联项等式。
-    map.WyHashMap<Int, constraints.Bounds> inherited! = map.WyHashMap<Int, constraints.Bounds>();
+    TraitIndex inherited! = TraitIndex();
 
     public constraints.Bounds? trait_bounds(self, ir.Symbol symbol) {
-        if self.inherited.get(symbol.index) is .some(value) { return value$.get(); }
+        if self.inherited.get(symbol.index) is .some(value) { return value$.get()[1].bounds; }
         return null;
     }
 
@@ -112,23 +118,71 @@ public struct Resolution: Movable {
         guard constraints.TraitDeclaration.decode(ctx, self.trait_decl, attrs[..]) is .some(item)
             else { return false; }
         ir.Value[0] empty = [];
-        self.graph.append(ctx, self.block, self.trait_decl, empty[..], loc, attrs[..]);
-        self.inherited.set(symbol.index, item.bounds);
+        _ op = self.graph.append(ctx, self.block, self.trait_decl, empty[..], loc, attrs[..]);
+        self.inherited.set(symbol.index, (op, item));
         return true;
     }
 
-    public Bool associated_type(self, ir.Symbol symbol) { return self.associated_types.has(symbol.index); }
+    public constraints.Associated? trait_defaults(self, ir.Symbol symbol) {
+        guard self.inherited.get(symbol.index) is .some(value) else { return null; }
+        _ defaults = value$.get()[1].defaults;
+        if (defaults.attribute() == null) { return null; }
+        return defaults;
+    }
 
-    public Void publish_associated(Self&! self, ir.Context& ctx, ir.Attribute[]& attrs, ir.Location loc) {
+    public Bool publish_defaults(
+        Self&! self, ir.Context& ctx, ir.Symbol symbol, constraints.Associated defaults
+    ) {
+        guard self.inherited.get(symbol.index) is .some(value) && defaults.attribute() is .some(attr)
+            else { return false; }
+        _ op = value$.get()[0];
+        _ attrs = self.graph.attrs(op);
+        if (attrs.length == 3) { return attrs[2] == attr; }
+        ir.Attribute[3] updated = [attrs[0], attrs[1], attr];
+        if (!self.graph.refine(ctx, op, self.trait_decl, updated[..])) { return false; }
+        _ item = constraints.TraitDeclaration(symbol = symbol, bounds = self.trait_bounds(symbol)$.some(),
+            defaults = defaults);
+        self.inherited.set(symbol.index, (op, item));
+        return true;
+    }
+
+    public constraints.AssociatedDeclaration? associated_item(self, ir.Symbol symbol) {
+        if self.associated_items.get(symbol.index) is .some(item) { return item$.get(); }
+        return null;
+    }
+
+    public Bool associated_type(self, ir.Symbol symbol) {
+        guard self.associated_item(symbol) is .some(item) else { return false; }
+        return item.constant == null;
+    }
+
+    public Bool publish_associated(Self&! self, ir.Context& ctx, ir.Attribute[]& attrs, ir.Location loc) {
+        guard constraints.AssociatedDeclaration.decode(ctx, self.associated_decl, attrs) is .some(item)
+            && !self.associated_items.has(item.key.index) else { return false; }
         ir.Value[0] empty = [];
-        _ op = self.graph.append(ctx, self.block, self.associated_decl, empty[..], loc, attrs);
-        _ args = ctx.arguments(attrs[0]);
-        if args.length == 1 && args[0] is .symbol_ref(key) { self.associated_types.set(key.index, op); }
+        self.graph.append(ctx, self.block, self.associated_decl, empty[..], loc, attrs);
+        self.associated_items.set(item.key.index, item);
+        if (item.constant == null) { self.associated_keys.add(item.key); }
+        return true;
+    }
+
+    public Void refine_item(
+        Self&! self, ir.Context&! ctx, ir.Symbol owner, ir.Symbol key, constraints.Bounds required, ir.Location site
+    ) {
+        guard required.encode(ctx) is .some(bound) else { return; }
+        _ d = ctx.signature(self.refinement).dialect;
+        ir.Parameter[2] args = [.symbol_ref(owner), .symbol_ref(key)];
+        ir.Attribute[2] attrs = [ctx.attribute(d, "refinement_key", args[..]), bound];
+        ir.Value[0] empty = [];
+        self.graph.append(ctx, self.block, self.refinement, empty[..], site, attrs[..]);
+        self.refinements.add(constraints.Refinement(owner = owner, key = key, bounds = required));
     }
 
     public Bool rebuild_indices(Self&! self, ir.Context& ctx) {
-        _ traits! = map.WyHashMap<Int, constraints.Bounds>();
-        _ types! = map.WyHashMap<Int, ir.Operation>();
+        _ traits! = TraitIndex();
+        _ items! = AssociatedIndex();
+        _ keys! = list.ArrayList<ir.Symbol>();
+        _ rules! = list.ArrayList<constraints.Refinement>();
         ir.Operation? linkage! = null;
         _ fresh! = map.WyHashMap<Int, ir.Operation>();
         // erase 压缩存储后，旧入口块和操作句柄都不再属于当前图。
@@ -146,17 +200,20 @@ public struct Resolution: Movable {
             if (kind == self.trait_decl) {
                 guard constraints.TraitDeclaration.decode(ctx, kind, self.graph.attrs(op)) is .some(item)
                     && !traits.has(item.symbol.index) else { return false; }
-                traits.set(item.symbol.index, item.bounds);
+                traits.set(item.symbol.index, (op, item));
                 continue;
             }
             if (kind == self.associated_decl) {
-                _ attrs = self.graph.attrs(op);
-                if (ctx.validate(kind, attrs) != 0) { return false; }
-                _ args = ctx.arguments(attrs[0]);
-                if args.length == 1 && args[0] is .symbol_ref(key) {
-                    if (types.has(key.index)) { return false; }
-                    types.set(key.index, op);
-                }
+                guard constraints.AssociatedDeclaration.decode(ctx, kind, self.graph.attrs(op)) is .some(item)
+                    && !items.has(item.key.index) else { return false; }
+                items.set(item.key.index, item);
+                if (item.constant == null) { keys.add(item.key); }
+                continue;
+            }
+            if (kind == self.refinement) {
+                guard constraints.Refinement.decode(ctx, kind, self.graph.attrs(op)) is .some(rule)
+                    else { return false; }
+                rules.add(rule);
                 continue;
             }
             if (kind != self.tasks.request && kind != self.tasks.declared) { continue; }
@@ -169,9 +226,16 @@ public struct Resolution: Movable {
             if (fresh.has(symbol.index)) { return false; }
             fresh.set(symbol.index, op);
         }
+        for rule in rules.slice() {
+            guard items.get(rule.key.index) is .some(item) && item.constant == null
+                && traits.get(rule.owner.index) is .some(parent) && ctx.scope(rule.key) is .some(owner)
+                && constraints.contains(ctx, parent$.get()[1].bounds.named, .symbol_ref(owner)) else { return false; }
+        }
+        self.associated_keys = keys;
+        self.refinements = rules;
         self.block = entry;
         self.inherited = traits;
-        self.associated_types = types;
+        self.associated_items = items;
         self.linkage = linkage;
         self.layouts = fresh;
         return true;
@@ -254,6 +318,7 @@ public struct Resolution: Movable {
         return Resolution(graph = graph, block = block, paths = paths, tasks = tasks, receiver = receiver,
             matcher = matcher, calls = calls.Ops.define(ctx, d), overloads = overload.Ops.define(ctx, d),
             member = member, candidates = candidates, implements = implements,
+            refinement = constraints.define_refinement(ctx, d),
             trait_decl = constraints.define_trait(ctx, d), associated_decl = constraints.define_associated(ctx, d));
     }
 
@@ -287,7 +352,7 @@ public struct Resolution: Movable {
                 || name == self.paths.request || name == self.paths.bound || name == self.tasks.layout_constant
                 || name == self.tasks.namespace || name == self.tasks.request || name == self.tasks.declared
                 || self.calls.contains(name) || self.overloads.contains(name)
-                || name == self.trait_decl || name == self.associated_decl
+                || name == self.trait_decl || name == self.associated_decl || name == self.refinement
                 || name == self.implements || name == self.matcher.op) { return op; }
         }
         return null;
