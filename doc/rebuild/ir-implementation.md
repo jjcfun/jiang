@@ -460,6 +460,11 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 [文件加载](../../src/compiler/rebuild/inputs.jiang)按导入边遍历源码，规范路径对应唯一文件身份。
 `alias dep = import "lib.jiang";` 和 `import dep = "lib.jiang";` 产生相同的语法操作。
 `import "lib.jiang";` 默认绑定模块名 `lib`，`public` 可再导出模块、通配名字和显式别名。
+[条件别名](../../test/lang/import/run/alias_import_selected.jiang)用 `jiang.syntax.computed_alias` 保存初始化区域。
+`jiang.syntax.import` 表示模块引用，解析时保留两条分支。语义方言在模块发现前折叠布尔字面量分支，
+再把选中的导入、[命名空间路径](../../test/lang/import/run/alias_star_namespace_path.jiang)转为普通别名。
+带局部语句、前向常量或函数调用的条件仍待接入共享编译期求值。成员别名保留所属类型，尚未参与语义解析。
+[类型别名](../../test/rebuild/run/direct_ir_alias_layers.jiang)保留数组、引用和可选后缀。裸路径仍参与名字转发。
 [导入解析](../../src/compiler/dialect/jiang/sema/imports.jiang)按名称和导出集唤醒依赖。
 每条通配边只消费新增导出，重复路径共享原声明。函数和模块名字稳定后，类型别名仍按需绑定。
 每个文件有独立的函数和类型名字空间，跨文件访问逐段检查公开性。别名目标与函数签名在声明文件中解析。
@@ -469,7 +474,7 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 目录输入的字面量清单直接生成 `jiang.syntax.package_field`，由[语义方言](../../src/compiler/dialect/jiang/sema/package_info.jiang)检查。
 [包图](../../src/compiler/rebuild/package_graph.jiang)按规范化清单路径区分包，依赖别名只在声明包内有效。
 清单和普通源码共用诊断位置表，模块身份单独分配。包依赖环报错，文件导入环允许。
-清单内的计算表达式、`package.info`、隐式标准库和条件导入仍待接入。
+清单内的计算表达式、`package.info` 和隐式标准库仍待接入。
 
 [包接口检查](../../src/compiler/dialect/jiang/sema/surface.jiang)从每个包的入口沿公开模块边收集路径。
 显式别名和通配重导出复用原声明身份。全部声明解析完成后，直接读取语义图中的别名、布局、Trait 和函数签名。
