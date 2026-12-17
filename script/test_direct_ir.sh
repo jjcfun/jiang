@@ -199,7 +199,7 @@ cases+="|fail/iteration_raw|run/iteration_continuous"
 cases+="|run/equality_scope|fail/specialization_default(s_unused|_regions)"
 cases+="|run/closure_(binding_receiver|binding_shadow|environment|exclusive|forward|loops|nested_snapshot|overload|patterns)"
 cases+="|fail/closure_(implicit_write|result_parameter|signature)|fail/callable_escape_(array|generic|record|write)"
-cases+="|(run|fail)/foreign_global_[^/]*"
+cases+="|(run|fail)/foreign_(function|global)_[^/]*"
 cases+="|(run|fail)/optional_chain(_receiver|_unsafe)?|run/(generic_method_chain|array_optional|sum_optional_select)"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
@@ -484,6 +484,15 @@ END
 "$JIANGC" --check --function ready "$work/selected.jiang"
 if "$JIANGC" --check --function pending "$work/selected.jiang" 2>"$work/pending.log"; then exit 1; fi
 grep -q 'unsupported_async_function' "$work/pending.log"
+
+# 链接索引保留唯一的已定义函数。显式声明不再额外生成 declare。
+"$JIANGC" --dump-resolution -o "$work/export.ir" test/rebuild/run/foreign_function_export.jiang
+test "$(grep -Fc 'jiang.sema.external() #builtin.jiang_increment ' "$work/export.ir")" = 1
+"$JIANGC" --emit-llvm -o "$work/export.ll" test/rebuild/run/foreign_function_export.jiang
+for symbol in jiang_increment jiang_hook jiang_launch; do
+  test "$(grep -Fc "define i64 @\"$symbol\"(" "$work/export.ll")" = 1
+  if grep -Fq "declare i64 @\"$symbol\"(" "$work/export.ll"; then exit 1; fi
+done
 
 # 多个模块中的声明共享同一数据符号。宿主仍可更新只读外部变量。
 "$JIANGC" --dump-resolution -o "$work/data.ir" test/rebuild/run/foreign_global_paths.jiang

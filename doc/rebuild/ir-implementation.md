@@ -803,10 +803,13 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 [生成入口](../../test/rebuild/run/direct_ir_entry_roles.jiang)检查同步非泛型函数的
 `Void (reflect.Module)` 签名，类型别名解析后核对 `!jiang.sema.reflect_module`。
 普通用户模块中的同名记录不具备该身份。语言入口登记具体结构体，生成任务的执行与 Provider 契约仍待接入。
-外部声明可用 `@link_symbol` 绑定不同于源码的链接名。首次通过目标平台检查时，
+外部声明与函数定义可用 `@link_symbol` 绑定不同于源码的链接名。首次通过目标平台检查时，
 解析图在 `jiang.sema.linkage` 作用域内发布 `jiang.sema.external`，后续声明按链接名核对签名和生命周期契约。
 源码名称和调用权限仍由各自的函数声明决定。[索引重建测试](../../test/compiler/ir/framework/run/high_level.jiang)
-检查清空分析缓存后仍可区分同名源码作用域与外部符号。带函数体的自定义链接名、普通异步函数仍未接入。
+检查清空分析缓存后仍可区分同名源码作用域与外部符号。
+`core.func.declaration` 表示函数没有实现。链接名独立于该标记，兼容的声明和定义共享一个链接绑定。
+[导出函数](../../test/rebuild/run/foreign_function_export.jiang)始终是发射根，
+[宿主代码](../../test/rebuild/run/foreign_function_host.c)可直接调用。编译期调用仍要求有可用的定义。
 
 [数值转换规则](../../src/compiler/dialect/jiang/sema/numeric.jiang)在类型确定后直接生成
 `core.arith` 和 `core.cf`。普通运算和复合赋值共用检查，左侧位置只求值一次，写回发生在成功路径。
