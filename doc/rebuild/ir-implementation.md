@@ -131,6 +131,18 @@
 却放行了[两个独立类型槽之间的常量转发](../../test/rebuild/fail/direct_ir_const_dependent_forward.jiang)。
 新入口允许前向引用，转发时要求类型已证明相同。
 
+[聚合常量形参](../../test/rebuild/run/const_shape_relay.jiang)可引用同一声明内的元素类型、长度和哨兵。
+语义方言先绑定标量，再解析复合类型，实参顺序始终按声明保留。
+[方法捕获](../../test/rebuild/run/direct_ir_dependent_capture.jiang)将接收者的依赖一起替换到方法作用域。
+模板转发时，[两次独立绑定](../../test/rebuild/fail/const_shape_proof.jiang)即使在某次调用中取值相同，
+也不能证明长度相同。0.6.1 到 JIL 校验时才拒绝该例，新入口在语义检查时指出常量实参不匹配。
+[名义实例](../../test/rebuild/fail/direct_ir_dependent_nominal.jiang)还要比较声明和有序实参。
+[实例复用](../../test/rebuild/run/const_shape_identity.jiang)按具体类型和值判断。
+
+[按值数组返回元素](../../test/rebuild/run/const_param_element.jiang)的旧正例仍有分歧。
+其中 `@life()` 排除了返回来源，0.6.1 和新入口都报 `return_lifetime_source_not_allowed`。
+暂保留用例和检查，等待明确泛型元素的生命周期规则。
+
 [参数化数组](../../test/rebuild/run/const_param_array.jiang)的长度在语义方言中保留为 `Int` 常量形参，
 由显式实参或已有数组类型确定。绑定后按目标的元素步长验证容量，再生成 `core.aggregate.array`。
 0.6.1 在部分调用上要求显式长度，也拒绝读取数组的 `.length`。新入口支持两者。

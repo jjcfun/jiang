@@ -69,10 +69,17 @@ cases="$cases|run/sum_(independent|mixed|optional|optional_slice|select|slice|so
 cases="$cases|run/slice_leaf_(empty|frozen|function|import|module|nested|record|selected)"
 cases="$cases|run/static_ref_(constructor|field_return|late|payload|slice)"
 cases="$cases|run/generic_domain_(compare|extension|forward|order|overload|owner|record|require|require_reverse)"
-cases="$cases|run/generic_domain_(sentinel|shadow)"
+cases="$cases|run/generic_domain_(layout|require_array|sentinel|shadow|shape)"
+cases+="|fail/generic_domain_(length|require_length)"
 cases="$cases|fail/generic_domain_(bound|equal|owner|require|types|unused|values?|where)"
 cases="$cases|run/enum_arg_(forward|identity|match|order|record|types|where|wide)"
 cases="$cases|fail/enum_arg_(bool|constraint|shadow|unknown|wrong)"
+cases="$cases|const_shape_[^/]*|run/const_nominal|fail/const_nominal_(argument|count|owner)"
+cases="$cases|run/const_product_(array|dependent|empty|equal|identity|index|mixed|nested"
+cases+="|nominal|record|shadow|tail|tuple)"
+cases="$cases|fail/const_product_(element|length|mismatch|runtime|type)"
+cases="$cases|run/sentinel_variant_(direct|identity|none|null|optional|pair|pattern|payload|relay|slice)"
+cases="$cases|fail/sentinel_variant_(member|move|nominal|value)"
 cases="$cases|run/const_param_(module|predicate|relay)|fail/const_param_(equal|negative|predicate|relay|truncate)"
 cases="$cases|run/(generic_method_constant|require_constant|pattern_count_where|where_shape_constant)"
 cases="$cases|fail/(generic_method_where|nominal_constraint|require_predicate|require_mismatch)"
@@ -458,6 +465,17 @@ grep -Fq 'jiang.sema.const_read()' "$work/array.sema"
 "$JIANGC" --dump-core -o "$work/array.core" "$array"
 grep -Fq '!core.aggregate.array<' "$work/array.core"
 if grep -Eq 'jiang.sema.array|const_read|const_param' "$work/array.core"; then exit 1; fi
+
+shape=test/rebuild/run/const_shape_relay.jiang
+"$JIANGC" --dump-sema -o "$work/shape.sema" "$shape"
+grep -Fq '!jiang.sema.array<!core.generic.type<@first::@T>' "$work/shape.sema"
+grep -Fq '@first::@<const>.N' "$work/shape.sema"
+grep -Fq 'jiang.place.index(' "$work/shape.sema"
+"$JIANGC" --dump-core -o "$work/shape.core" "$shape"
+test "$(grep -c '^core.func.func(.*@first::@<instance' "$work/shape.core")" -eq 1
+if grep -Eq 'jiang.sema[.]|core[.]generic[.]' "$work/shape.core"; then exit 1; fi
+"$JIANGC" --dump-core -o "$work/keys.core" test/rebuild/run/const_shape_identity.jiang
+test "$(grep -c '^core.func.func(.*@score::@<instance' "$work/keys.core")" -eq 3
 
 query=test/rebuild/run/direct_ir_type_layout.jiang
 "$JIANGC" --dump-syntax -o "$work/query.syntax" "$query"
