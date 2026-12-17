@@ -67,7 +67,18 @@
 [泛型局部常量](../../test/rebuild/run/direct_ir_const_param_regions.jiang)的初值保留为已检查的 IR，
 按可达实例分别绑定和求值。只用于编译期的实例不进入运行时代码。
 实例内部循环依赖报 `comptime_dependency_cycle`，模块常量初始化环仍报 `recursive_const_initializer`。
-具名常量实参、依赖类型的常量形参和参数化数组长度仍待接入。
+
+[具名标量实参](../../test/rebuild/run/direct_ir_const_param_named.jiang)在语义 IR 中保存初值签名。
+按声明作用域查找模块常量，按实例替换局部初值，单函数检查也沿实参加载依赖。
+初值闭合后，直接调用按声明、类型、值和实现证据共享目标。
+[同值实参](../../test/rebuild/run/direct_ir_const_param_identity.jiang)在 Core 转储和运行时各只发射一份函数。
+求值前仍保留独立请求。0.6.1 允许将具名布尔常量传入整数槽，新入口要求声明类型一致。
+
+[直接转发的递归](../../test/rebuild/run/direct_ir_const_param_recursion.jiang)可以复用实例。
+若递归路径把本实例的局部初值作为新实参传回同一槽位，实例键会逐层嵌套，
+[展开检查](../../test/rebuild/fail/direct_ir_const_param_unbounded.jiang)报 `unbounded_generic_instantiation`。
+这项检查按区域身份保守判断，尚未证明局部表达式的值是否收敛。
+依赖类型的常量形参和参数化数组长度仍待接入。
 
 0.6.1 拒绝[同名类型与常量形参转发](../../test/rebuild/run/direct_ir_const_param_spaces.jiang)，
 新入口按[语言设计](../language-design.md)分别查找类型和值。0.6.1 放行的布尔值传入整数槽、
