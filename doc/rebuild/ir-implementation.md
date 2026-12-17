@@ -857,7 +857,10 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 0.6.1 允许在[借用仍活跃时清空负载](../../test/rebuild/fail/direct_ir_optional_conflict.jiang)。
 新入口报告 `mutable_borrow_conflict`，因为清空后该候选已经失效。另有两处整数定型差异，
 `UInt8?` 的缺省表达式和左侧字面量比较采用 `UInt8`。分支外使用绑定统一报告 `unknown_name`。
-可选链仍待接入。
+`jiang.syntax.chain` 的区域用块参数接收非空负载。接收者只求值一次，
+[方法实参](../../test/rebuild/run/optional_chain_receiver.jiang)和[下标](../../test/rebuild/run/array_optional.jiang)
+只在有值路径求值。普通结果装入一层，已有的可选结果保留原层数，Void 调用只合并控制流。
+`T?.method()` 的名称绑定到类型时按静态方法解析。
 
 [名义枚举](../../src/compiler/dialect/jiang/sema/enums.jiang)沿类型依赖发起 `enum_layout` 请求。
 无载荷时使用 `core.aggregate.tag`，有载荷时使用 `core.aggregate.sum`。每个候选对应一条记录。

@@ -559,7 +559,14 @@ struct Parser: Movable {
                 if (borrowed) { self.cursor += 1; }
                 _ writable = borrowed && self.eat(.bang());
                 if self.peek().kind is .underscore { return self.fail("expected_name"); }
-                guard self.name(ctx) is .some(label) else { return false; }
+                ir.Attribute label;
+                if (self.at_keyword(.kw_self)) {
+                    self.cursor += 1;
+                    label = syntax.spelling(ctx, "self");
+                } else {
+                    guard self.name(ctx) is .some(name) else { return false; }
+                    label = name;
+                }
                 if self.peek().kind is .assign { return self.fail("capture_initializer_removed"); }
                 if self.peek().kind is .ident(_) { return self.fail("capture_declaration_removed"); }
                 UInt8[]& mode = if writable { "ref!" } else if borrowed { "ref" } else { "value" };
@@ -787,7 +794,7 @@ struct Parser: Movable {
             _ end = self.after_arguments(offset);
             // 单个下标仍保留为 SSA 投影，等作用域确定后再区分数组类型与数组值。
             if tok.kind is .ident(_) && self.after_type(0) is .some(last)
-                && (self.peek(last).kind is .dot || self.peek(last).kind is .question_dot)
+                && (self.peek(last).kind is .dot || last > offset && self.peek(last).kind is .question_dot)
                 && self.peek(last + 1).kind is .ident(_) && self.call_start(last + 2, trailing)
                 && !(self.peek(last).kind is .dot && end == offset && last == end + 3
                     && self.peek(end).kind is .left_bracket
@@ -809,6 +816,97 @@ struct Parser: Movable {
         return body.result(result);
     }
 
+    /// 普通投影与可选链共用一个后缀。可选链的实参和下标在独立区域内求值。
+    ir.Value? postfix(
+        Self&! self, ir.Context&! ctx, ir.Body&! body, ir.Block block, Int depth, Bool trailing, ir.Value left
+    ) {
+        _ tok = self.peek();
+        if (self.eat(.dollar())) {
+            if (!self.eat(.dot())) { self.fail("expected_dot"); return null; }
+            _ site = self.location(self.peek());
+            guard self.peek().kind is .ident(id) else { self.fail("expected_identifier"); return null; }
+            self.cursor += 1;
+            _ name = self.symbols.text(id);
+            if (string.equal(name, "as")) {
+                if (!self.eat(.left_paren())) { self.fail("expected_left_paren"); return null; }
+                guard self.annotation(ctx) is .some(target) else { return null; }
+                if (!self.eat(.right_paren())) { self.fail("expected_right_paren"); return null; }
+                ir.Value[1] args = [left];
+                ir.Attribute[1] attrs = [target];
+                _ cast = body.append(ctx, block, self.ops.cast, args[..], site, attrs[..]);
+                return body.result(cast);
+            }
+            _ borrow = string.equal(name, "ref") || string.equal(name, "mut_ref");
+            _ simple = self.peek().kind is .left_paren && self.peek(1).kind is .right_paren;
+            if (!((borrow || string.equal(name, "get")) && simple
+                || string.equal(name, "some") || string.equal(name, "set"))) {
+                _ label = syntax.spelling(ctx, name);
+                guard self.invoke(ctx, body, block, depth, label, site, trailing, left, intrinsic = true)
+                    is .some(call) else { return null; }
+                return call;
+            }
+            ir.OperationName intrinsic;
+            if (string.equal(name, "ref")) { intrinsic = self.ops.borrow; }
+            else if (string.equal(name, "mut_ref")) { intrinsic = self.ops.borrow_mut; }
+            else if (string.equal(name, "some")) { intrinsic = self.ops.unwrap; }
+            else if (string.equal(name, "get")) { intrinsic = self.ops.get; }
+            else { intrinsic = self.ops.set; }
+            if (!self.eat(.left_paren())) { self.fail("expected_left_paren"); return null; }
+            _ args! = small.SmallVector<ir.Value>();
+            args.add(left);
+            if (intrinsic == self.ops.unwrap && !(self.peek().kind is .right_paren)) {
+                self.fail("implicit_call_arity_mismatch");
+                return null;
+            }
+            if (intrinsic == self.ops.set) {
+                guard self.expression(ctx, body, block, 0, depth + 1) is .some(rhs) else { return null; }
+                args.add(rhs);
+            }
+            if (!self.eat(.right_paren())) { self.fail("expected_right_paren"); return null; }
+            _ op = body.append(ctx, block, intrinsic, args.slice(), site);
+            return body.result(op);
+        }
+        if (self.eat(.dot()) || self.eat(.question_dot())) {
+            _ site = self.location(self.peek());
+            guard self.name(ctx) is .some(field) else { return null; }
+            if (self.call_start(0, trailing)) {
+                guard self.invoke(ctx, body, block, depth, field, site, trailing, left) is .some(value)
+                    else { return null; }
+                return value;
+            }
+            ir.Value[1] args = [left];
+            ir.Attribute[1] attrs = [field];
+            _ op = body.append(ctx, block, self.ops.member, args[..], site, attrs[..]);
+            return body.result(op);
+        }
+        if (self.eat(.left_bracket())) {
+            _ args! = small.SmallVector<ir.Value>();
+            args.add(left);
+            _ has_first = !(self.peek().kind is .dot_dot);
+            if (has_first) {
+                guard self.expression(ctx, body, block, 0, depth + 1) is .some(first) else { return null; }
+                args.add(first);
+            }
+            ir.OperationName projection! = self.ops.subscript;
+            if (self.eat(.dot_dot())) {
+                if self.peek().kind is .right_bracket {
+                    projection = if has_first { self.ops.suffix_view } else { self.ops.view };
+                } else {
+                    guard self.expression(ctx, body, block, 0, depth + 1) is .some(last) else { return null; }
+                    args.add(last);
+                    projection = if has_first { self.ops.range_view } else { self.ops.prefix_view };
+                }
+            }
+            if (!self.eat(.right_bracket())) { self.fail("expected_right_bracket"); return null; }
+            _ site = ir.Location(source = self.file.to_index(), start = tok.span.start,
+                length = self.tokens[self.cursor - 1].span.end() - tok.span.start);
+            _ op = body.append(ctx, block, projection, args.slice(), site);
+            return body.result(op);
+        }
+        self.fail("expected_member");
+        return null;
+    }
+
     /// 条件、迭代源和 switch 主体后的花括号属于控制流。括号内的子表达式重新允许尾随闭包。
     ir.Value? expression(
         Self&! self, ir.Context&! ctx, ir.Body&! body, ir.Block block, Int min, Int depth, Bool trailing = true
@@ -825,92 +923,25 @@ struct Parser: Movable {
                 left = value;
                 continue;
             }
-            if (self.eat(.dollar())) {
-                if (!self.eat(.dot())) { self.fail("expected_dot"); return null; }
-                _ site = self.location(self.peek());
-                guard self.peek().kind is .ident(id) else { self.fail("expected_identifier"); return null; }
-                self.cursor += 1;
-                _ name = self.symbols.text(id);
-                if (string.equal(name, "as")) {
-                    if (!self.eat(.left_paren())) { self.fail("expected_left_paren"); return null; }
-                    guard self.annotation(ctx) is .some(target) else { return null; }
-                    if (!self.eat(.right_paren())) { self.fail("expected_right_paren"); return null; }
-                    ir.Value[1] args = [left];
-                    ir.Attribute[1] attrs = [target];
-                    _ cast = body.append(ctx, block, self.ops.cast, args[..], site, attrs[..]);
-                    left = body.result(cast);
-                    continue;
-                }
-                _ borrow = string.equal(name, "ref") || string.equal(name, "mut_ref");
-                _ simple = self.peek().kind is .left_paren && self.peek(1).kind is .right_paren;
-                if (!((borrow || string.equal(name, "get")) && simple
-                    || string.equal(name, "some") || string.equal(name, "set"))) {
-                    _ label = syntax.spelling(ctx, name);
-                    guard self.invoke(ctx, body, block, depth, label, site, trailing, left, intrinsic = true)
-                        is .some(call) else { return null; }
-                    left = call;
-                    continue;
-                }
-                ir.OperationName intrinsic;
-                if (string.equal(name, "ref")) { intrinsic = self.ops.borrow; }
-                else if (string.equal(name, "mut_ref")) { intrinsic = self.ops.borrow_mut; }
-                else if (string.equal(name, "some")) { intrinsic = self.ops.unwrap; }
-                else if (string.equal(name, "get")) { intrinsic = self.ops.get; }
-                else { intrinsic = self.ops.set; }
-                if (!self.eat(.left_paren())) { self.fail("expected_left_paren"); return null; }
-                _ args! = small.SmallVector<ir.Value>();
-                args.add(left);
-                if (intrinsic == self.ops.unwrap && !(self.peek().kind is .right_paren)) {
-                    self.fail("implicit_call_arity_mismatch");
-                    return null;
-                }
-                if (intrinsic == self.ops.set) {
-                    guard self.expression(ctx, body, block, 0, depth + 1) is .some(rhs) else { return null; }
-                    args.add(rhs);
-                }
-                if (!self.eat(.right_paren())) { self.fail("expected_right_paren"); return null; }
-                _ op = body.append(ctx, block, intrinsic, args.slice(), site);
-                left = body.result(op);
-                continue;
-            }
-            if (self.eat(.dot())) {
-                _ site = self.location(self.peek());
-                guard self.name(ctx) is .some(field) else { return null; }
-                if (self.call_start(0, trailing)) {
-                    guard self.invoke(ctx, body, block, depth, field, site, trailing, left) is .some(value)
-                        else { return null; }
-                    left = value;
-                    continue;
-                }
+            _ chain = kind is .question_dot || kind is .question
+                && (self.peek(1).kind is .dollar || self.peek(1).kind is .left_bracket);
+            if chain {
+                if kind is .question { self.cursor += 1; }
+                _ loc = self.location(tok);
                 ir.Value[1] args = [left];
-                ir.Attribute[1] attrs = [field];
-                _ op = body.append(ctx, block, self.ops.member, args[..], site, attrs[..]);
+                _ op = body.append(ctx, block, self.ops.chain, args[..], loc);
+                ir.Type[1] payload = [body.type_of(left)];
+                _ nested = body.add_block(body.region(op, 0), payload[..]);
+                guard self.postfix(ctx, body, nested, depth + 1, trailing, body.argument(nested, 0))
+                    is .some(result) else { return null; }
+                ir.Value[1] tail = [result];
+                body.append(ctx, nested, self.ops.tail, tail[..], loc);
                 left = body.result(op);
                 continue;
             }
-            if (self.eat(.left_bracket())) {
-                _ args! = small.SmallVector<ir.Value>();
-                args.add(left);
-                _ has_first = !(self.peek().kind is .dot_dot);
-                if (has_first) {
-                    guard self.expression(ctx, body, block, 0, depth + 1) is .some(first) else { return null; }
-                    args.add(first);
-                }
-                ir.OperationName projection! = self.ops.subscript;
-                if (self.eat(.dot_dot())) {
-                    if self.peek().kind is .right_bracket {
-                        projection = if has_first { self.ops.suffix_view } else { self.ops.view };
-                    } else {
-                        guard self.expression(ctx, body, block, 0, depth + 1) is .some(last) else { return null; }
-                        args.add(last);
-                        projection = if has_first { self.ops.range_view } else { self.ops.prefix_view };
-                    }
-                }
-                if (!self.eat(.right_bracket())) { self.fail("expected_right_bracket"); return null; }
-                _ site = ir.Location(source = self.file.to_index(), start = tok.span.start,
-                    length = self.tokens[self.cursor - 1].span.end() - tok.span.start);
-                _ op = body.append(ctx, block, projection, args.slice(), site);
-                left = body.result(op);
+            if kind is .dot || kind is .dollar || kind is .left_bracket {
+                guard self.postfix(ctx, body, block, depth, trailing, left) is .some(result) else { return null; }
+                left = result;
                 continue;
             }
             if (self.at_keyword(.kw_is)) {

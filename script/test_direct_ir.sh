@@ -200,6 +200,7 @@ cases+="|run/equality_scope|fail/specialization_default(s_unused|_regions)"
 cases+="|run/closure_(binding_receiver|binding_shadow|environment|exclusive|forward|loops|nested_snapshot|overload|patterns)"
 cases+="|fail/closure_(implicit_write|result_parameter|signature)|fail/callable_escape_(array|generic|record|write)"
 cases+="|(run|fail)/foreign_global_[^/]*"
+cases+="|(run|fail)/optional_chain(_receiver|_unsafe)?|run/(generic_method_chain|array_optional|sum_optional_select)"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"
@@ -456,7 +457,7 @@ cases+="|function/fail/lambda_fn_return_(array|capture|explicit_ref_capture|fiel
 cases+="|function/fail/lambda_fn_return_(optional|snapshot_capture|tuple)_escape"
 cases+="|lifetime/check/callable_field_region_bindings|lifetime/fail/callable_field_[^/]*"
 cases+="|function/check/inline_attribute|function/fail/inline_attribute_(mode|trait_signature)"
-cases+="|type/fail/inline_attribute_struct"
+cases+="|type/fail/inline_attribute_struct|type/check/(sentinel_pointer_intrinsic_ops|type_pattern_extension_targets)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 # 多个模块中的声明共享同一数据符号。宿主仍可更新只读外部变量。
