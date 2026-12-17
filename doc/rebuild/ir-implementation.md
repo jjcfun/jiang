@@ -338,7 +338,9 @@
 `Sendable` 和 `Contiguous` 的结构规则使用核心声明符号识别。
 [Sendable](../../test/rebuild/run/sendable_parts.jiang) 在实现处检查字段和枚举负载，
 在使用处按声明或可见扩展验证名义类型。[显式担保](../../test/rebuild/run/sendable_wrapper.jiang)
-只作用于指定类型。数组和切片的 `Contiguous.Element` 从元素类型获得，泛型需求的方法分派仍待补齐。
+只作用于指定类型。数组和切片的 `Contiguous.Element` 从元素类型获得，泛型调用按定义阶段绑定的需求符号分派。
+原生存储的 `ptr` 和 `length` 在实例化时展开，保留哨兵信息和原有借用权限。
+[用户实现](../../test/rebuild/run/direct_ir_contiguous_custom.jiang)沿用普通 Trait 分派，直接调用仍优先匹配显式扩展。
 
 [标记 Trait](../../src/compiler/dialect/jiang/sema/traits.jiang)在导入解析后计算继承关系。
 普通结构体和泛型结构体按声明记录实现，正约束包含父 Trait，负约束只排除指定的 Trait。

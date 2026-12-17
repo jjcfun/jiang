@@ -188,7 +188,9 @@ cases="$cases|(run|fail)/refine_[^/]*"
 cases+="|run/(module_conditional(_forward)?|extent_modules|record_conditional|trait_conditional|tuple_module|conformance_conditional)"
 cases+="|fail/module_conditional_(type|private|missing)"
 cases+="|(run|fail)/(hash|sendable)_[^/]*"
-cases+="|fail/(equality_(condition|forward|missing|negative|requirement|signature)|contiguous_(excluded|shadow))"
+cases+="|fail/(equality_(condition|forward|missing|negative|requirement|signature))"
+cases+="|(run|fail)/contiguous_[^/]*|fail/specialization_contiguous_[^/]*|fail/specialization_callback_layout"
+cases+="|run/specialization_contiguous_(array|element|owner|slice)"
 cases+="|run/equality_scope"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
