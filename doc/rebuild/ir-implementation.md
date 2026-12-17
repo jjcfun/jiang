@@ -39,7 +39,9 @@
 `--dump-resolution` 在检查函数前从声明图重建符号绑定、函数头和[类型名称索引](../../src/compiler/dialect/jiang/sema/type_bindings.jiang)。
 `jiang.sema.type_binding` 记录所属模块、名字、可见性和可选的成员符号。记录、枚举和 Trait 引用各自的声明符号，
 类型别名通过路径属性关联解析图中的 `alias_path` 或 `alias_bound`。通配导入共享原始声明，公开转发只修改本地绑定。
-[别名测试](../../test/compiler/ir/framework/run/alias_queries.jiang)覆盖绑定前后的重建、失败重试和重复声明。
+[`jiang.sema.nominal_header`](../../src/compiler/dialect/jiang/sema/nominal_headers.jiang)保存记录和枚举的声明属性、泛型信息与约束。
+字段索引按声明顺序恢复。已有布局的枚举从标签类型读取存储宽度和泛型参数，重建成员位置与判别值，未请求的布局继续按需解析。
+[别名测试](../../test/compiler/ir/framework/run/alias_queries.jiang)覆盖绑定前后的重建、失败重试、重复声明和枚举成员恢复。
 解析图根操作和 `jiang.sema.namespace` 提供符号表。签名请求按父作用域和名称查找。
 [作用域索引](../../test/compiler/ir/framework/run/symbol_scopes.jiang)可从操作重建。末尾追加时只扫描新增部分，
 改名或重排后重新索引受影响的块。首个定义直接存入索引，第二个不同名称才需要分配桶数组。
