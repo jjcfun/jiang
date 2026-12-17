@@ -740,6 +740,8 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 在相同类型出现在函数签名时拒绝它。新入口在两处都检查约束。
 
 [文件加载](../../src/compiler/rebuild/inputs.jiang)按导入边遍历源码，规范路径对应唯一文件身份。
+[包图](../../src/compiler/rebuild/package_graph.jiang)优先查清单声明的依赖，再按工具链资源根定位 `std` 和 `build`。
+`core` 仅供工具链内部源码导入。内部跨包文件引用同时检查规范路径和词法路径。
 `alias dep = import "lib.jiang";` 和 `import dep = "lib.jiang";` 产生相同的语法操作。
 `import "lib.jiang";` 默认绑定模块名 `lib`，`public` 可再导出模块、通配名字和显式别名。
 [条件别名](../../test/lang/import/run/alias_import_selected.jiang)用 `jiang.syntax.computed_alias` 保存初始化区域。

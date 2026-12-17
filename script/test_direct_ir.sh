@@ -454,7 +454,50 @@ cases+="|function/fail/lambda_fn_(mutable_capture_requirement_not_declared|retur
 cases+="|function/fail/lambda_fn_return_(array|capture|explicit_ref_capture|field_capture|holder_capture|local)_escape"
 cases+="|function/fail/lambda_fn_return_(optional|snapshot_capture|tuple)_escape"
 cases+="|lifetime/check/callable_field_region_bindings|lifetime/fail/callable_field_[^/]*"
+cases+="|function/check/inline_attribute|function/fail/inline_attribute_(mode|trait_signature)"
+cases+="|type/fail/inline_attribute_struct"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
+
+# 独立的资源树覆盖工具链内部导入及同名显式依赖，不依赖完整标准库的语义进度。
+fixture="$work/resources"
+mkdir -p "$fixture/src/compiler" "$fixture/src/std" "$fixture/app" "$fixture/local"
+(
+  compiler="$(cd "$(dirname "$JIANGC")" && pwd)/jiangc"
+  cd "$fixture"
+  printf 'public Int read() { 1 }\n' >src/compiler/core.jiang
+  printf 'public Int read() { 2 }\n' >src/compiler/helper.jiang
+  printf '#package { name = "std"; root = "std.jiang"; type = .lib; }\n' >src/std/package.jiang
+  printf 'public Int read() { 4 }\n' >src/std/build.jiang
+  cat >src/std/std.jiang <<'END'
+import core;
+alias helper = import "../compiler/helper.jiang";
+public Int value() { core.read() + helper.read() }
+END
+  printf 'import std; import build; Int main() { std.value() + build.read() }\n' >app/main.jiang
+  "$compiler" --check app/main.jiang
+  printf '#package { name = "local"; root = "local.jiang"; }\n' >local/package.jiang
+  printf 'public Int local_value() { 42 }\n' >local/local.jiang
+  printf '#package { name = "app"; root = "main.jiang"; dependencies { std = "../local"; } }\n' >app/package.jiang
+  printf 'import std; Int main() { std.local_value() }\n' >app/main.jiang
+  "$compiler" --check app
+)
+
+cat >"$work/receiver.jiang" <<'END'
+struct Box {
+    @life()
+    @inline
+    public Int@Int read(Self self!) { 42 }
+}
+END
+"$JIANGC" --dump-syntax -o "$work/receiver.syntax" "$work/receiver.jiang"
+grep -q 'syntax.error_union<.*syntax.self, 1, 0,.*syntax.inline .*syntax.life' "$work/receiver.syntax"
+
+# 取址不影响调用签名，内联标记只出现在函数定义和可达泛型实例上。
+"$JIANGC" --emit-llvm -o "$work/inline.ll" test/rebuild/run/inline_callback.jiang
+test "$(grep -c '^define .* alwaysinline {' "$work/inline.ll")" = 2
+test "$(grep -c 'alwaysinline' "$work/inline.ll")" = 2
+"$JIANGC" --emit-llvm -o "$work/method.ll" test/lang/function/check/inline_attribute.jiang
+test "$(grep -c '^define .* alwaysinline {' "$work/method.ll")" = 3
 
 # 确认语法区域、效果和字面量保留到 IR，后续语义支持由独立运行用例验证。
 "$JIANGC" --dump-syntax -o "$work/async.syntax" test/lang/coroutine/check/async_domain_context_options.jiang
