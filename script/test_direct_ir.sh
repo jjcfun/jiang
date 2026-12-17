@@ -109,6 +109,7 @@ cases+="|fail/specialization_array_drop(_index)?|(run|fail)/specialization_clean
 cases+="|fail/specialization_(projected_contract|projected_slice|reborrow_write)"
 cases+="|fail/specialization_(box_mixed|fold_handle_alias|fold_handle_write|reborrow_explicit)"
 cases+="|run/specialization_slot_read"
+cases+="|(run|fail)/specialization_local_record|run/specialization_box_payload"
 cases+="|fail/slice_self_(alias|bare|binding|box|consume|dangling|escape|hidden|mismatch|move|move_slot)"
 cases+="|fail/slice_self_(nested|overlap|readonly)"
 cases+="|run/slice_self_(borrow|forward|generic|generic_mut|length|local|mutate|order|owned_result|owner)"

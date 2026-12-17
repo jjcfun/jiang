@@ -70,6 +70,10 @@
 记录本身的析构已发射时只补齐字段清理。移动后由接收者负责清理，
 [显式释放](../../test/rebuild/run/specialization_owner_dealloc.jiang)跳过析构，不能从释放操作倒推析构义务。
 即使没有隐式清理，替换后也要检查[混合句柄](../../test/rebuild/fail/specialization_box_mixed.jiang)。
+[记录字段和函数参数](../../test/rebuild/run/direct_ir_owner_fold.jiang)中的 `T^` 绑定 `T = U^` 后合并为 `U^`，
+实例键仍保留 `T = U^`。[仅查询记录布局](../../test/rebuild/fail/direct_ir_owner_fold_late.jiang)也检查字段约束。
+在 `T^ value = new x` 中，若 `x` 的类型 `T` 已是拥有指针，0.7 按同类句柄合并规则转移已有分配，
+[只析构一次](../../test/rebuild/run/direct_ir_owner_fold_cleanup.jiang)。0.6.1 在这个例子中会再次分配并存入原指针。
 
 目标是把依赖实参的检查保留在已检查定义中。布局变化只要求更新相关投影和布局查询。
 借用来源、移动或清理发生变化时，要沿数据流复核受影响的使用。控制流改变时可以重查整个函数。

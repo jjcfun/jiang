@@ -18,6 +18,10 @@
 检查单个函数时，按需绑定类型别名与被调函数的签名。`--dump-resolution` 显示解析结果。
 完整检查覆盖全部已加载文件的声明和函数体。
 
+泛型函数调用和[局部记录构造](../../test/rebuild/run/direct_ir_record_predicate_forward.jiang)共用常量条件检查。
+`@where` 中尚未确定的常量等式沿调用边替换，[未发射的调用](../../test/rebuild/fail/direct_ir_record_predicate_forward.jiang)
+也要验证。局部记录无需出现在函数签名中。
+
 泛型定义保留已检查的 IR 和词法作用域。实例替换类型并确定复制或移动后，
 [清理规划](../../src/compiler/rebuild/cleanup.jiang)按具体类型生成析构操作。
 [分支移出](../../test/rebuild/run/specialization_cleanup.jiang)后只清理仍由当前函数持有的值。
