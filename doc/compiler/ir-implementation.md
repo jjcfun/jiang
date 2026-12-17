@@ -35,9 +35,16 @@
 [记录、数组和枚举](../../test/rebuild/run/direct_ir_const_product.jiang)与泛型实例化共用
 [聚合值展开](../../src/compiler/dialect/core/aggregate/aggregate.jiang)，保留原有 SSA 使用链。
 
+[静态切片](../../test/rebuild/run/direct_ir_const_relocation.jiang)按只读全局符号、根类型、
+字段或数组下标路径和元素区间保存。请求结束后释放本次的字段空间，读取时在当前请求中恢复地址。
+局部地址不能导出。指定上界的区间不保留数组末尾的哨兵保证，后缀保留。
+运行期从可达函数取址的符号开始，递归收集初始化器引用的静态数据，按符号去重。
+[嵌套切片](../../test/rebuild/run/slice_leaf_frozen.jiang)和
+[跨模块引用](../../test/rebuild/run/slice_leaf_module.jiang)共用这条路径。
+
 完整 `--check` 和发射均执行模块级块和所有常量初始化。语法、签名转储不触发求值。
 `--function` 只收集选中函数所引用的常量及其初值依赖。单函数转储不会额外输出这些依赖的函数体。
-当前入口还缺少局部常量、普通表达式中的独立求值块、泛型环境中的延迟求值和静态引用重定位。
+当前入口还缺少局部常量、普通表达式中的独立求值块、泛型环境中的延迟求值和普通引用常量的重定位。
 [常量数组的局部切片](../../test/rebuild/run/direct_ir_const_view.jiang)可以在当前请求内读取，
 跨请求返回切片仍可能报告 `borrowed_value_escape` 或 `comptime_value_not_materializable`。
 

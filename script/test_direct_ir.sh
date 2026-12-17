@@ -55,6 +55,8 @@ cases="$cases|fail/sum_(missing|unknown|wrong_case|wrong_parameter)|fail/generic
 cases="$cases|run/generic_sum_(forward|mixed|region)"
 cases="$cases|direct_ir_const_module/main|run/sum_(cell|change|clear|empty|empty_return|enum|enum_loop|enum_nested)"
 cases="$cases|run/sum_(independent|mixed|optional|optional_slice|select|slice|some)"
+cases="$cases|run/slice_leaf_(empty|frozen|function|import|module|nested|record|selected)"
+cases="$cases|run/static_ref_(constructor|field_return|late|payload|slice)"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"
@@ -219,6 +221,7 @@ cases="$cases|constant/fail/global_const_(slice_view_bounds|string_(past_borrow|
 cases="$cases|constant/run/(comptime_finite_recursion|global_const_(aggregate_argument|enum_equality|extension_getter))"
 cases="$cases|control_flow/run/(payload_pattern_conditions|switch_alternative_bindings)"
 cases="$cases|comptime/check/default_constructor_enum_const|import/check/alias_import_leaf"
+cases="$cases|constant/run/global_const_(struct_slice|string_slice_result)|lifetime/run/global_slice_projection"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 # 求值和运行期共用泛型定义。只在求值时调用的函数和布尔实例都不应发射。
@@ -258,6 +261,13 @@ if "$JIANGC" --check --function main test/lang/constant/fail/recursive_global_co
 grep -Fq 'recursive_const_initializer' "$work/fold.err"
 
 # 入口按模块角色引用确切声明。普通 main 和其他角色没有运行期可达边时不应发射。
+# 两个区间共享同一份记录数组。未取址的常量和仅供求值的中间数据不生成全局存储。
+projection=test/rebuild/run/direct_ir_const_relocation.jiang
+"$JIANGC" --check --function read "$projection"
+"$JIANGC" --emit-llvm -o "$work/relocation.ll" "$projection"
+test "$(grep -c '^@\.jiang\.g[0-9].*internal constant' "$work/relocation.ll")" -eq 3
+test "$(grep -c '^@\.jiang\.g[0-9].*internal constant .*ptr getelementptr' "$work/relocation.ll")" -eq 2
+
 launch=test/lang/entry/run/main_overload.jiang
 "$JIANGC" --dump-syntax -o "$work/entry.syntax" "$launch"
 grep -Fq '#jiang.syntax.entry<#jiang.syntax.main>' "$work/entry.syntax"

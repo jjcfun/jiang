@@ -3,6 +3,7 @@
 #end
 
 alias ir = import "../ir";
+alias mem = import "../dialect/core/mem";
 alias aggregate = import "../dialect/core/aggregate";
 alias arith = import "../dialect/core/arith";
 alias func = import "../dialect/core/func";
@@ -18,34 +19,36 @@ alias reachability = import "./reachability.jiang";
 struct Root: Movable {
     ir.Body body!;
     ir.Type result;
-    ir.Parameter? value! = null;
+    ir.Symbol symbol;
     Bool active! = false;
 }
 
 struct Task: Movable {
     Int index;
     evaluate.Pass pass!;
+    Int start;
 }
 
 /// 每个模块常量只求值一次。读取尚未就绪的符号时暂停当前帧，沿实际执行路径检测循环。
 public struct Requests: Movable {
     list.ArrayList<Root> roots! = list.ArrayList<Root>();
+    evaluate.Values values! = evaluate.Values();
     map.WyHashMap<Int, Int> indices! = map.WyHashMap<Int, Int>();
 
     public Void add(Self&! self, ir.Context& ctx, ir.Attribute signature, ir.Body body) {
         _ symbol = func.symbol(ctx, signature)$.some();
         self.indices.set(symbol.index, self.roots.len());
-        self.roots.add(Root(body = body, result = func.component(ctx, signature, 0)$.some()));
+        self.roots.add(Root(symbol = symbol, body = body, result = func.component(ctx, signature, 0)$.some()));
     }
 
     Bool push(
-        Self&! self, convert.Pipeline&! p, Int index, list.ArrayList<Task>&! stack,
+        Self&! self, convert.Pipeline&! p, Int index, Int start, list.ArrayList<Task>&! stack,
         diagnostic.DiagnosticStore&! diagnostics
     ) {
         Root&! root = self.roots.mut_ref_at(index);
         if (!stages.lower_core(p, root.body$.mut_ref(), diagnostics, root.result)) { return false; }
         root.active = true;
-        stack.add(Task(index = index, pass = evaluate.Pass(root.body$.ref())));
+        stack.add(Task(index = index, start = start, pass = evaluate.Pass(root.body$.ref())));
         return true;
     }
 
@@ -55,9 +58,8 @@ public struct Requests: Movable {
         _ stack! = list.ArrayList<Task>();
         _ fields! = list.ArrayList<UInt64>();
         for Int i in 0..self.roots.len() {
-            if (self.roots.ref_at(i).value != null) { continue; }
-            fields.clear();
-            if (!self.push(p, i, stack$.mut_ref(), diagnostics)) { return false; }
+            if (self.values.has(self.roots.ref_at(i).symbol.index)) { continue; }
+            if (!self.push(p, i, 0, stack$.mut_ref(), diagnostics)) { return false; }
             while !stack.empty() {
                 if (!self.advance(p, program, stack$.mut_ref(), fields$.mut_ref(), diagnostics)) { return false; }
             }
@@ -76,39 +78,53 @@ public struct Requests: Movable {
         _ loc = task.pass.location;
         if event is .returned(bits) {
             _ result = if root.result == p.functions.unit_type { ir.Parameter.bits(0) }
-                else { evaluate.freeze(p.ctx$.mut_ref(), root.result, bits, fields.slice()) };
+                else { evaluate.freeze(p.ctx$.mut_ref(), root.result, bits,
+                    fields.slice(), task.pass.memory.cells.slice()) };
             guard result is .some(value) else {
                 return stages.report(diagnostics, loc, "comptime_value_not_materializable",
                     "expected a closed value");
             }
-            self.roots.mut_ref_at(task.index).value = value;
+            self.values.set(root.symbol.index, value);
             self.roots.mut_ref_at(task.index).active = false;
+            fields.truncate(task.start);
             stack.truncate(top);
-            if (top > 0) {
-                Task&! parent = stack.mut_ref_at(top - 1);
-                parent.pass.resume(self.roots.ref_at(parent.index).body$.ref(), program.compiled(), bits);
-            }
             return true;
         }
-        if event is .constant(symbol) {
-            guard self.indices.get(symbol.index) is .some(found) else {
+        if event is .constant(_) || event is .address(_) {
+            ir.Symbol key!;
+            evaluate.Pass&! pass = task.pass$.mut_ref();
+            if event is .address(binding) {
+                key = binding.symbol;
+                guard !binding.writable && mem.element_type(p.ctx$.ref(), binding.address) is .some(t) else {
+                    return stages.report(diagnostics, loc, "comptime_access_error", "expected static storage");
+                }
+                if pass.memory.address(p.ctx$.ref(), key, t, fields,
+                    self.values$.ref()) is .some(raw) {
+                    pass.resume(root.body$.ref(), program.compiled(), raw);
+                    return true;
+                }
+            } else {
+                guard event is .constant(symbol) else { return false; }
+                key = symbol;
+            }
+            guard self.indices.get(key.index) is .some(found) else {
                 return stages.report(diagnostics, loc, "missing_definition", "missing constant definition");
             }
             _ index = found$.get();
             _ dependency = self.roots.ref_at(index);
-            if dependency.value is .some(value) {
-                _ raw = evaluate.unpack(p.ctx$.ref(), dependency.result, value, fields);
-                task.pass.resume(root.body$.ref(), program.compiled(), raw);
-            } else if (dependency.active) {
+            if self.values.get(key.index) is .some(value) {
+                _ raw = pass.memory.unpack(p.ctx$.ref(), dependency.result, value$.get(), fields,
+                    self.values$.ref());
+                pass.resume(root.body$.ref(), program.compiled(), raw);
+                return true;
+            }
+            if (dependency.active) {
                 return stages.report(diagnostics, loc, "recursive_const_initializer",
                     "cyclic constant initializer");
-            } else if (!self.push(p, index, stack, diagnostics)) { return false; }
-            return true;
-        }
-        if event is .address(binding)
-            && task.pass.static_bytes(p.ctx$.ref(), binding, fields) is .some(raw) {
-            task.pass.resume(root.body$.ref(), program.compiled(), raw);
-            return true;
+            }
+            // 子任务只提交闭合属性。恢复时重试当前操作，在父任务的地址空间中重建值。
+            pass.remaining += 1;
+            return self.push(p, index, fields.len(), stack, diagnostics);
         }
         guard event is .call(signature) else {
             _ code = evaluate.failure_code(event$.ref());
@@ -122,6 +138,24 @@ public struct Requests: Movable {
         _ slot = program.owned(index)$.some();
         task.pass.enter(program.compiled()[slot]$.ref(), slot);
         return true;
+    }
+
+    /// 只为被取址的定义建立全局存储，目标布局留给后端决定。
+    public ir.Body? global(self, convert.Pipeline&! p, mem.Global binding) {
+        guard self.indices.get(binding.symbol.index) is .some(found)
+            && self.values.get(binding.symbol.index) is .some(data) else { return null; }
+        _ root = self.roots.ref_at(found$.get());
+        _ loc = root.body.location(root.body.root());
+        ir.Attribute[1] attrs = [binding.attribute(p.ctx$.mut_ref())];
+        _ body! = ir.Body.create(p.ctx$.mut_ref(), p.globals.global, loc, attrs[..]);
+        ir.Type[0] empty = [];
+        _ region = body.region(body.root(), 0);
+        _ block = body.add_block(region, empty[..]);
+        _ value = materialize(p, body$.mut_ref(), block, root.result, data$.get(), loc);
+        ir.Value[1] args = [value];
+        _ ret = p.ret(root.result);
+        body.append(p.ctx$.ref(), block, ret, args[..], loc);
+        return body;
     }
 
     /// 保留原有 SSA 结果、使用链和源码位置。运行期不再需要求值块及其被调函数。
@@ -144,7 +178,7 @@ public struct Requests: Movable {
                 if (body.refine(p.ctx$.ref(), op, p.functions.unit, empty[..])) { continue; }
                 return stages.report(diagnostics, body.location(op), "invalid_constant", "invalid unit literal");
             }
-            _ data = root.value$.some();
+            _ data = self.values.get(symbol.index)$.some()$.get();
             if data is .bits(bits) && arith.scalar_literal(p.ctx$.mut_ref(), root.result, bits) is .some(attr) {
                 ir.Attribute[1] attrs = [attr];
                 _ constant = p.constant_op(root.result);
@@ -162,4 +196,57 @@ public struct Requests: Movable {
         }
         return true;
     }
+}
+
+/// 用有类型的投影和切片操作恢复静态地址，避免在求值时计算字节偏移。
+ir.Value relocate(
+    convert.Pipeline&! p, ir.Body&! body, ir.Block block, ir.Type t, mem.Relocation r, ir.Location loc
+) {
+    _ binding = p.global_binding(r.symbol, r.element, false);
+    ir.Value slot! = p.address_of(body, block, binding, loc);
+    for Int i in 0..r.depth(p.ctx$.ref()) {
+        _ n = r.position(p.ctx$.ref(), i);
+        _ parent = p.element(body.type_of(slot))$.some();
+        if (aggregate.ArrayType.decode(p.ctx$.ref(), parent) != null) {
+            _ index = p.constant(body, block, p.word, UInt64(n), loc);
+            slot = p.index_address(body, block, slot, index, loc);
+        } else { slot = p.field_address(body, block, slot, n, loc); }
+    }
+    _ array = aggregate.ArrayType.decode(p.ctx$.ref(), p.element(body.type_of(slot))$.some())$.some();
+    _ slice = mem.Slice.decode(p.ctx$.ref(), t)$.some();
+    _ suffix = r.offset + r.length == UInt64(array.length);
+    _ cast = slice.sentinel != null && (!suffix || slice.sentinel != array.sentinel);
+    _ source = if cast { mem.Slice(element = slice.element, writable = false).type_of(p.ctx$.mut_ref()) }
+        else { t };
+    ir.Value view! = p.unary(body, block, p.slices.borrow, slot, source, loc);
+    if (r.offset != 0 || !suffix) {
+        _ begin = p.constant(body, block, p.word, r.offset, loc);
+        if (!cast && slice.sentinel != null) { return p.suffix(body, block, view, begin, source, loc); }
+        _ end = p.constant(body, block, p.word, r.offset + r.length, loc);
+        view = p.subslice(body, block, view, begin, end, source, loc);
+    }
+    if (cast) { return p.unary(body, block, p.slices.cast, view, t, loc); }
+    return view;
+}
+
+ir.Value materialize(
+    convert.Pipeline&! p, ir.Body&! body, ir.Block block, ir.Type t, ir.Parameter data, ir.Location loc
+) {
+    if (t == p.functions.unit_type) { return p.unit(body, block, loc); }
+    if data is .bits(bits) { return p.constant(body, block, t, bits, loc); }
+    guard data is .attribute(value) else { assert(false); return p.unit(body, block, loc); }
+    if mem.Relocation.decode(p.ctx$.ref(), value) is .some(r) { return relocate(p, body, block, t, r, loc); }
+    if aggregate.Variant.decode(p.ctx$.ref(), t, value) is .some(v) {
+        _ item = aggregate.alternative(p.ctx$.ref(), t, v.index)$.some();
+        _ payload = materialize(p, body, block, item, .attribute(v.payload), loc);
+        return p.inject(body, block, t, v.index, v.tag, payload, loc);
+    }
+    _ fields! = list.ArrayList<ir.Value>();
+    _ count = aggregate.product_size(p.ctx$.ref(), t)$.some();
+    for Int i in 0..count {
+        _ item = aggregate.element(p.ctx$.ref(), t, i)$.some();
+        _ child = p.ctx.arguments(value)[i + 1];
+        fields.add(materialize(p, body, block, item, child, loc));
+    }
+    return p.pack(body, block, t, fields.slice(), loc);
 }

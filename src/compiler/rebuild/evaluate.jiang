@@ -17,6 +17,7 @@ alias floating = import "./floating.jiang";
 
 alias storage = import "./storage.jiang";
 alias Cell = storage.Cell;
+public alias Values = storage.Values;
 alias EvaluationKey = sema.specialization.EvaluationKey;
 alias map = import "../support/map.jiang";
 import std;
@@ -123,7 +124,6 @@ Bool same_width(convert.Pipeline& p, ir.Type a, ir.Type b) {
 public struct Pass: Movable {
     list.ArrayList<Frame> stack!;
     public storage.Memory memory! = storage.Memory();
-    map.WyHashMap<Int, UInt64> literals! = map.WyHashMap<Int, UInt64>();
     public Int remaining!;
     public ir.Location location!;
 
@@ -133,23 +133,6 @@ public struct Pass: Movable {
         self.location = root.location(root.root());
         UInt64[0] args = [];
         self.stack.add(Frame(root, args[..], null, 0));
-    }
-
-    /// 公共方言的静态字节串在同一请求中共享只读地址。尾哨兵由数组类型提供。
-    public UInt64? static_bytes(
-        Self&! self, ir.Context& ctx, mem.Global binding, list.ArrayList<UInt64>&! fields
-    ) {
-        _ key = binding.symbol.index;
-        if self.literals.get(key) is .some(address) { return address$.get(); }
-        guard !binding.writable && mem.byte_data(ctx, binding.symbol) is .some(bytes)
-            && mem.element_type(ctx, binding.address) is .some(t)
-            && aggregate.ArrayType.decode(ctx, t) is .some(array) && array.length == bytes.length else { return null; }
-        _ start = UInt64(fields.len());
-        for byte in bytes { fields.add(UInt64(byte)); }
-        _ raw = (UInt64(self.memory.cells.len()) << 1) | 1;
-        self.memory.cells.add(Cell(element = t, bits = start, global = key));
-        self.literals.set(key, raw);
-        return raw;
     }
 
     /// 仅当控制流到达调用点时才向宿主请求函数体。进入被调函数前复制实参。
@@ -297,7 +280,9 @@ struct Frame: Movable {
             // 数组常量只保存逻辑元素。哨兵在类型中，读取末端时不应访问相邻常量的字段。
             if aggregate.ArrayType.decode(ctx, t) is .some(array) && child.position == array.length {
                 guard replacement == null && array.sentinel is .some(tail) else { return null; }
-                bits = unpack(ctx, array.element, tail, fields);
+                _ empty! = storage.Memory();
+                _ values = Values();
+                bits = empty.unpack(ctx, array.element, tail, fields, values$.ref());
                 t = array.element;
                 continue;
             }
@@ -736,40 +721,39 @@ struct Frame: Movable {
     }
 }
 
-/// 读取外部常量和数组哨兵时，把属性展开到当前求值池。
-public UInt64 unpack(
-    ir.Context& ctx, ir.Type t, ir.Parameter data, list.ArrayList<UInt64>&! fields
-) {
-    if data is .bits(bits) { return bits; }
-    guard data is .attribute(value) else { assert(false); return 0; }
-    if aggregate.Variant.decode(ctx, t, value) is .some(v) {
-        _ record = aggregate.element(ctx, t, v.index)$.some();
-        _ item = unpack(ctx, record, ir.Parameter.attribute(v.payload), fields);
-        _ start = fields.len();
-        fields.add(v.tag);
-        fields.add(UInt64(v.index));
-        fields.add(item);
-        return UInt64(start);
-    }
-    _ args = ctx.arguments(value);
-    _ start = fields.len();
-    for Int i in 1..args.length { fields.add(0); }
-    for Int i in 1..args.length {
-        _ field = aggregate.element(ctx, t, i - 1)$.some();
-        _ child = unpack(ctx, field, args[i], fields);
-        fields.set(start + i - 1, child);
-    }
-    return UInt64(start);
-}
-
 /// 跨请求只传递闭合值，字段偏移和求值帧里的地址不能成为常量的身份。
-public ir.Parameter? freeze(ir.Context&! ctx, ir.Type t, UInt64 bits, UInt64[]& fields) {
+public ir.Parameter? freeze(ir.Context&! ctx, ir.Type t, UInt64 bits, UInt64[]& fields, Cell[]& cells) {
+    if mem.Slice.decode(ctx, t) is .some(view) {
+        _ start = Int(bits);
+        _ raw = fields[start];
+        if (view.writable || raw == storage.null_address || raw >> 1 >= UInt64(cells.length)) { return null; }
+        Int cursor! = Int(raw >> 1);
+        _ offset = fields[start + 1];
+        _ length = fields[start + 2];
+        guard aggregate.ArrayType.decode(ctx, cells[cursor].element) is .some(array)
+            && array.element == view.element && offset <= UInt64(array.length)
+            && length <= UInt64(array.length) - offset else { return null; }
+        _ args! = list.ArrayList<ir.Parameter>();
+        args.add(.bits(0));
+        args.add(.bits(0));
+        args.add(.bits(offset));
+        args.add(.bits(length));
+        while cells[cursor].parent is .some(parent) {
+            if (aggregate.sum_storage(ctx, cells[parent].element) != null) { return null; }
+            args.add(.integer(cells[cursor].position));
+            cursor = parent;
+        }
+        guard cells[cursor].live && cells[cursor].global is .some(key) else { return null; }
+        args.set(0, .symbol_ref(ir.Symbol(index = key)));
+        args.set(1, .type_ref(cells[cursor].element));
+        return ir.Parameter.attribute(ctx.attribute(mem.dialect(ctx), "relocation", args.slice()));
+    }
     if (aggregate.valid_bits(ctx, t, bits)) { return ir.Parameter.bits(bits); }
     if (aggregate.sum_storage(ctx, t) != null) {
         _ start = Int(bits);
         _ index = Int(fields[start + 1]);
         _ item = aggregate.alternative(ctx, t, index)$.some();
-        guard freeze(ctx, item, fields[start + 2], fields) is .some(child)
+        guard freeze(ctx, item, fields[start + 2], fields, cells) is .some(child)
             && child is .attribute(payload) else { return null; }
         _ value = aggregate.Variant(tag = fields[start], index = index, payload = payload);
         return ir.Parameter.attribute(value.value(ctx, t));
@@ -778,7 +762,7 @@ public ir.Parameter? freeze(ir.Context&! ctx, ir.Type t, UInt64 bits, UInt64[]& 
     _ values! = list.ArrayList<ir.Parameter>(n);
     for Int i in 0..n {
         _ element = aggregate.element(ctx, t, i)$.some();
-        guard freeze(ctx, element, fields[Int(bits) + i], fields) is .some(child) else { return null; }
+        guard freeze(ctx, element, fields[Int(bits) + i], fields, cells) is .some(child) else { return null; }
         values.add(child);
     }
     return ir.Parameter.attribute(aggregate.product(ctx, t, values.slice()));
