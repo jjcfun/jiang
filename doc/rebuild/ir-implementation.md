@@ -53,6 +53,8 @@
 解析图重建索引时同时恢复外部链接作用域和 Trait 关联类型。`jiang.sema.associated` 中带常量类型的声明不会进入关联类型索引。
 记录和枚举共用按声明符号查找的[布局请求索引](../../src/compiler/dialect/jiang/sema/members.jiang)。
 挂起依赖保留在 `jiang.sema.declaration` 上，完成时原地改写为携带布局类型的 `jiang.sema.declared`。
+布局依赖的常量求值完成后，`jiang.sema.layout_constant` 保存初值符号和带类型的值。等待队列和循环检测栈只属于当前求值。
+[重建绑定](../../test/compiler/ir/framework/run/alias_queries.jiang)时从解析图恢复常量索引。同一符号重复发布相同值只保留一条操作，冲突值会被拒绝。
 [声明依赖测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖重建后复用挂起请求和读取已完成结果。
 [`jiang.sema.extension_binding`](../../src/compiler/dialect/jiang/sema/extension_bindings.jiang)记录导入边、基础模块、扩展声明和接收者。
 扩展可能等待常量求值，方法候选链按接收者实际发布顺序重建。模块可达集在首次查找时计算。
