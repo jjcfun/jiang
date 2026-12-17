@@ -21,9 +21,10 @@
 [符号登记器](../../src/compiler/ir/schema.jiang)按父符号和名称查找会话身份。
 源码符号只登记作用域与名称。只有 `derived_symbol` 可以携带 `symbol_key`，键和名称在同一把锁内发布。
 `core.generic.Application` 为实参和实现证据生成实例符号，反查时验证键的结构及其所属声明。
-`jiang.sema.parameter` 保存类型形参约束或常量形参原名，包含方法捕获和关联类型投影。
+`jiang.sema.parameter` 保存类型形参约束或常量形参绑定。常量绑定包含原名、带类型的形参符号和遮蔽状态。
+[方法捕获](../../test/rebuild/run/generic_method_shadow.jiang)保留外层实参槽。被遮蔽的常量仍可按符号替换，按源码名查找时只返回当前作用域的可见绑定。
 [形参索引](../../src/compiler/dialect/jiang/sema/constraints.jiang)随绑定一起重建，供重载、Trait、布局和枚举判别值检查查询。
-[重建测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖同名类型与常量、无约束形参和显式负约束。
+[重建测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖同名类型与常量、不同作用域的同名常量、外层遮蔽、无约束形参和显式负约束。
 [声明图](../../src/compiler/dialect/jiang/sema/symbols.jiang)用 `jiang.sema.symbol_binding` 记录所属模块、可见性、
 导入目标、转发来源、成员关系和下一个重载。导入传播直接改写绑定操作。
 [函数头](../../src/compiler/dialect/jiang/sema/headers.jiang)用 `jiang.sema.function_header` 保存绑定、Trait 归属、
