@@ -1130,6 +1130,13 @@ printf 'public Int read() { 22 }\n' >"$batch/second.jiang"
 "$JIANGC" --dump-core -o "$batch/before.ir" "$batch/main.jiang"
 "$JIANGC" --dump-core -o "$batch/after.ir" "$batch/main.jiang"
 cmp "$batch/before.ir" "$batch/after.ir"
+# 字符串和注释不会引入核心模块。另一个文件中的真实标识符即使同名也必须触发加载。
+printf 'public Int read() { _ text = "hash"; 20 } // Equatable\n' >"$batch/first.jiang"
+"$JIANGC" --dump-resolution -o "$batch/literal.ir" "$batch/main.jiang"
+if grep -Fq '@<traits>' "$batch/literal.ir"; then exit 1; fi
+printf 'Int hash() { 22 }\npublic Int read() { hash() }\n' >"$batch/second.jiang"
+"$JIANGC" --dump-resolution -o "$batch/identifier.ir" "$batch/main.jiang"
+grep -Fq '@<traits>::@<types>::@Equatable' "$batch/identifier.ir"
 awk 'BEGIN { for (i=0; i<2048; ++i) print "// padding" }' >>"$batch/first.jiang"
 printf "Int bad() { 'abc' }\n" >>"$batch/first.jiang"
 printf 'Int bad() { "unterminated\n' >>"$batch/second.jiang"
