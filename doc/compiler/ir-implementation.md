@@ -55,13 +55,23 @@
 0.6.1 对读取前一条局部字符串常量的 `length` 和[借用捕获副本](../../test/rebuild/run/direct_ir_local_const_borrow.jiang)
 都报 `comptime_uninitialized_value`。新入口允许读取已完成的值，按需在当前求值任务内建立局部副本。
 [返回副本引用](../../test/rebuild/fail/direct_ir_local_const_escape.jiang)仍拒绝，诊断为 `borrowed_value_escape`。
-泛型参数依赖的延迟求值、`defer` 清理和普通引用常量的重定位仍待接入。
+`defer` 清理和普通引用常量的重定位仍待接入。
 [常量数组的局部切片](../../test/rebuild/run/direct_ir_const_view.jiang)可以在当前请求内读取，
 跨请求返回切片仍可能报告 `borrowed_value_escape` 或 `comptime_value_not_materializable`。
 
 有一处语义差异待核定。0.6.1 拒绝 `const Int x = if false { x } else { 42 };`，
 也拒绝在未选中分支调用读取 `x` 的函数。新入口检查两个分支的类型，只在实际执行读取时判定求值循环。
 直接、间接和经过函数调用的已执行循环均保留原诊断。
+
+函数的整数和布尔常量形参支持字面量及同类型形参转发。
+[泛型局部常量](../../test/rebuild/run/direct_ir_const_param_regions.jiang)的初值保留为已检查的 IR，
+按可达实例分别绑定和求值。只用于编译期的实例不进入运行时代码。
+实例内部循环依赖报 `comptime_dependency_cycle`，模块常量初始化环仍报 `recursive_const_initializer`。
+具名常量实参、依赖类型的常量形参和参数化数组长度仍待接入。
+
+0.6.1 拒绝[同名类型与常量形参转发](../../test/rebuild/run/direct_ir_const_param_spaces.jiang)，
+新入口按[语言设计](../language-design.md)分别查找类型和值。0.6.1 放行的布尔值传入整数槽、
+跨位宽形参转发和超范围整数字面量，新入口按常量形参的声明类型拒绝。
 
 泛型函数的形参由声明符号限定作用域。`--dump-resolution` 可见 `core.generic.declaration`，
 `--dump-sema` 保留 `core.generic.type`。无约束形参按移动处理，`!Movable` 禁止按值转移。
@@ -119,7 +129,7 @@
 [标记 Trait](../../src/compiler/dialect/jiang/sema/traits.jiang)在导入解析后计算继承关系。
 普通结构体和泛型结构体按声明记录实现，正约束包含父 Trait，负约束只排除指定的 Trait。
 [跨函数传递的排除条件](../../test/rebuild/fail/direct_ir_marker_forward.jiang)在实参确定时检查。
-`--dump-resolution` 展示声明、继承与实现关系。常量形参及完整的泛型借用形状替换仍待接入。
+`--dump-resolution` 展示声明、继承与实现关系。完整的泛型借用形状替换仍待接入。
 
 与 0.6.1 对照时，新入口允许[菱形继承的复制能力](../../test/rebuild/run/direct_ir_marker_diamond.jiang)
 和 [Mutable 约束转发](../../test/rebuild/run/direct_ir_marker_mutable.jiang)，

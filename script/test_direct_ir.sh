@@ -57,6 +57,8 @@ cases="$cases|direct_ir_const_module/main|run/sum_(cell|change|clear|empty|empty
 cases="$cases|run/sum_(independent|mixed|optional|optional_slice|select|slice|some)"
 cases="$cases|run/slice_leaf_(empty|frozen|function|import|module|nested|record|selected)"
 cases="$cases|run/static_ref_(constructor|field_return|late|payload|slice)"
+cases="$cases|run/const_param_(scalars|evaluate|mixed|duplicate)"
+cases="$cases|fail/const_param_(bool|constant_type|forward|missing|range|runtime)"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"
@@ -226,6 +228,10 @@ cases="$cases|constant/fail/(comptime_block_runtime|local_const_(assignment|dest
 cases="$cases|constant/run/comptime_block_(aggregate|const_context|nested|return|statement|value)"
 cases="$cases|constant/run/local_const_(aggregate|block|value)"
 cases="$cases|comptime/check/comptime_identifier_names|comptime/run/(local_eval|top_level_scope)"
+cases="$cases|generic/check/const_generic_param_decl|comptime/check/const_generic_function_binding"
+cases="$cases|generic/fail/(const_generic_param_type_position|conflicting_const_constraint)"
+cases="$cases|constant/fail/local_const_generic_runtime"
+cases="$cases|constant/run/(comptime_block_generic|local_const_generic(_aggregate|_array|_closed)?)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 # 求值和运行期共用泛型定义。只在求值时调用的函数和布尔实例都不应发射。
@@ -256,6 +262,19 @@ grep -Fq 'bits(42)' "$work/local.core"
 if grep -Eq 'constant_ref|core.func.call|initializer' "$work/local.core"; then exit 1; fi
 "$JIANGC" --emit-llvm -o "$work/local.ll" "$local_eval"
 test "$(grep -c '^define internal ' "$work/local.ll")" -eq 1
+
+# 模板保留常量读取。三个具体实参只需三个求值结果，最终可执行文件只需两对运行期实例。
+params=test/rebuild/run/direct_ir_const_param_regions.jiang
+"$JIANGC" --dump-sema -o "$work/params.sema" "$params"
+grep -Fq 'jiang.sema.const_read()' "$work/params.sema"
+"$JIANGC" --dump-core -o "$work/params.core" "$params"
+test "$(grep -c '^core.func.func.*@leaf::@<instance' "$work/params.core")" -eq 3
+if grep -Eq 'constant_ref|const_read' "$work/params.core"; then exit 1; fi
+"$JIANGC" --emit-llvm -o "$work/params.ll" "$params"
+test "$(grep -c '^define internal i64 ' "$work/params.ll")" -eq 5
+if "$JIANGC" --check --function main test/rebuild/fail/direct_ir_const_param_assert.jiang \
+  2>"$work/params.err"; then exit 1; fi
+grep -Fq 'comptime_assertion_failed' "$work/params.err"
 
 fold=test/rebuild/run/direct_ir_const.jiang
 "$JIANGC" --dump-sema -o "$work/fold.sema" "$fold"
