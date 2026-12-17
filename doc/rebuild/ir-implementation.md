@@ -29,7 +29,10 @@
 `jiang.sema.declared` 携带完成的签名和可选的泛型信息。重复请求直接检查操作种类。
 当前 `sema.Index` 和 `sema.Requests` 仍保存其他语义状态，尚未全部迁到操作和可重建的索引。
 [PassManager](../../src/compiler/ir/pass.jiang) 已支持按根操作顺序运行转换和自定义 Pass。
-通用 AnalysisManager、跨文件语义任务调度和跨编译结果复用仍是设计目标。
+[AnalysisManager](../../src/compiler/ir/analysis.jiang)按 IR 单元管理作用域索引和跨块支配查询。
+同一次 Pass 流程的前后验证共享缓存，语义解析图的查找与验证也共享一份索引。
+[控制流变化](../../test/compiler/ir/framework/run/analysis_cache.jiang)使支配查询失效，普通改名只影响所在块的符号索引。
+缓存可随时清空，管理器限同一 Context 使用。第三方分析注册、跨文件语义任务调度和跨编译复用仍待实现。
 
 [文件收集](../../src/compiler/rebuild/inputs.jiang)在有多个待扫描文件且有多个可用处理器时，
 每批最多为每个可用处理器分配一个文件。任务只借用本批源码，独占词法符号、token 和扫描诊断。
