@@ -34,7 +34,11 @@
 [活跃引用阻止替换旧分配](../../test/rebuild/fail/direct_ir_box_replace.jiang)。
 
 [所有权方言](../../src/compiler/dialect/jiang/ownership/ownership.jiang)根据位置的移动、写入和词法出口计算释放点。
-[清理转换](../../src/compiler/rebuild/cleanup.jiang)在借用检查后插入释放操作，
+具体函数在初始化检查后执行[清理转换](../../src/compiler/rebuild/cleanup.jiang)，再分析借用。
+新增操作沿用覆盖语句或作用域出口的词法位置，析构器读取的引用必须存活到实际调用点。
+因此[提前释放](../../test/rebuild/fail/owner_loan_drop_free.jiang)和
+[逆序清理冲突](../../test/rebuild/fail/owner_loan_drop_order.jiang)在检查阶段就会被拒绝。
+泛型定义保留作用域，实例绑定具体布局后再生成清理。
 仅对[合流后可能已移出](../../test/rebuild/run/direct_ir_box_branch.jiang)的路径使用存活标志。
 [循环跳转](../../test/rebuild/run/direct_ir_box_loop.jiang)逐轮结束内层绑定，
 [泛型转交](../../test/rebuild/run/direct_ir_box_forward.jiang)由接收方负责释放。
@@ -821,7 +825,8 @@ Shape 的结构兼容性仍待完善。
 `mutable_borrow_conflict`。`unsafe` 限定调用权限，保留所有权检查。
 
 无函数体声明使用空区域。普通原型保留 `core.func.declaration`，可达调用缺少定义时报告
-`missing_definition`。单条 `extern` 声明按显式 `unsafe` 判断调用权限，
+`missing_definition`。普通单条 `extern` 声明按显式 `unsafe` 判断调用权限。
+[`extern [C]`](../../test/lang/type/fail/extern_c_requires_unsafe_context.jiang) 和
 [`extern` 块](../../test/rebuild/fail/direct_ir_extern_block.jiang)中的函数默认要求不安全上下文。
 同一外部符号的声明需满足参数、返回值和生命周期契约一致，各自保留调用权限。
 [跨模块调用](../../test/rebuild/run/direct_ir_extern.jiang)只发射一份可达的 LLVM 声明。
