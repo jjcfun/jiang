@@ -352,10 +352,10 @@
 再按目标精度处理字面量。没有约束的直接类型参数使用[字面量默认类型](../../test/rebuild/run/direct_ir_extension_expected.jiang)，
 不沿用模板候选的精度。[已定型的数值](../../test/rebuild/fail/direct_ir_numeric_binding.jiang)需要显式转换。
 例如 `Float f = 2` 在重建入口按目标类型初始化，0.6.1 在此报 `initializer_type_mismatch`。
-重选时将生命周期契约映射到[原调用的实参位置](../../test/rebuild/fail/direct_ir_extension_life_labels.jiang)。
+重选时按[实参标签](../../test/rebuild/fail/direct_ir_extension_life_labels.jiang)重排输入，同时更新调用契约。
 同一调用者实例中的[契约变化](../../test/rebuild/fail/direct_ir_extension_life_chain.jiang)一起交给所有权方言复查，
 不修改共享模板。调用者[允许新的来源](../../test/rebuild/run/direct_ir_extension_life.jiang)时可以正常返回。
-新默认实参若参与契约且没有对应的原操作数，仍保守拒绝。
+[新增默认实参](../../test/rebuild/run/direct_ir_default_return.jiang)可以作为返回借用来源。
 
 [数组类型调用与下标调用](../../test/rebuild/run/direct_ir_static_array.jiang)共用下标语法，语义方言先查值绑定。
 匹配扩展目标时连同类型一起捕获[长度](../../test/rebuild/run/pattern_length.jiang)和
@@ -472,6 +472,14 @@
 省略的实参在调用点按形参顺序补齐。[跨模块调用](../../test/rebuild/run/direct_ir_default_module.jiang)
 仍在声明模块解析默认表达式。[默认值依赖图](../../src/compiler/dialect/jiang/sema/calls.jiang)
 只记录默认表达式内实际省略的参数，显式提供实参可以[终止依赖链](../../test/rebuild/run/direct_ir_default_no_cycle.jiang)。
+
+默认表达式带有借用时，先检查声明，拒绝[局部地址逃逸](../../test/rebuild/fail/direct_ir_default_local_escape.jiang)。
+在调用者的分析副本中展开已检查的默认表达式，沿 SSA 使用链复查全局位置和字段。
+[未实例化的模板](../../test/rebuild/fail/specialization_extension_default_unused.jiang)检查原始实参。
+重选后使用同一份调用计划，覆盖[新增形参](../../test/rebuild/fail/direct_ir_default_added.jiang)及
+[记录内的引用](../../test/rebuild/fail/specialization_extension_default_alias.jiang)。
+[同一字段](../../test/rebuild/fail/direct_ir_default_projection.jiang)的重复独占借用被拒绝，
+[不同字段](../../test/rebuild/run/direct_ir_default_sources.jiang)可以分开借用。分析副本不参与发射。
 
 选定目标后，默认表达式复用该目标的泛型绑定和常规调用下降。
 [显式提供实参](../../test/rebuild/run/direct_ir_default_omit.jiang)时，默认函数及其外部调用不进入可达集。

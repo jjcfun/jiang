@@ -82,7 +82,8 @@ cases+="|fail/static_ref_(rt_index|rt_read|rt_write|runtime_read|scratch|shadow|
 cases+="|fail/(slice_leaf_runtime|view_alias_global|array_readonly|loan_readonly)"
 cases+="|run/(array_empty|array_index|array_loop|array_method|constructor_order|method_order|record_order)"
 cases+="|run/(optional_coalesce|payload_conditions|payload_order)"
-cases+="|run/specialization_extension_(deferred|effects|mixed)"
+cases+="|run/specialization_extension_(deferred|effects|loans|mixed)"
+cases+="|fail/specialization_extension_default_(alias|unused)"
 cases="$cases|run/static_ref_(constructor|field_return|late|payload|slice)"
 cases="$cases|run/generic_domain_(compare|extension|forward|order|overload|owner|record|require|require_reverse)"
 cases="$cases|run/generic_domain_(layout|require_array|sentinel|shadow|shape)"
@@ -420,6 +421,11 @@ test "$(grep -c ' = internal global ' "$work/globals.ll")" -eq 1
 grep -F ' = internal constant ptr getelementptr' "$work/globals.ll" >/dev/null
 "$JIANGC" --dump-core --function main -o "$work/globals.core" test/rebuild/run/static_init.jiang
 grep -F 'core.mem.address_of' "$work/globals.core" >/dev/null
+# 只检查调用者也要加载实际省略的默认表达式，包含具体扩展新增的形参。
+for test in direct_ir_default_projection direct_ir_default_added specialization_extension_default_alias; do
+  if "$JIANGC" --function main --check "test/rebuild/fail/$test.jiang" >"$work/default.err" 2>&1; then exit 1; fi
+  grep -Fx mutable_borrow_conflict "$work/default.err" >/dev/null
+done
 # 同一实例中的两个调用共享模板签名，只有裸字面量按具体扩展的形参重新定型。
 "$JIANGC" --dump-core -o "$work/score.core" test/rebuild/run/specialization_extension_float.jiang
 for width in 32 64; do
