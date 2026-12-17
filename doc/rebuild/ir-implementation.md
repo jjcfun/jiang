@@ -18,7 +18,10 @@
 检查单个函数时，按需绑定类型别名与被调函数的签名。`--dump-resolution` 显示解析结果。
 完整检查覆盖全部已加载文件的声明和函数体。
 
-[符号登记器](../../src/compiler/ir/schema.jiang)目前仍以父符号和名称为键。
+[符号登记器](../../src/compiler/ir/schema.jiang)按父符号和名称查找会话身份。
+可选的 `symbol_key` 单独存储，与名称在同一张表的锁内发布，重复驻留时必须一致。
+`core.generic.Application` 为实参和实现证据生成实例符号，反查时验证键的结构及其所属声明。
+Jiang 的形参约束和常量形参原名仍通过驻留键读取，后续需迁入声明 IR。
 [声明图](../../src/compiler/dialect/jiang/sema/symbols.jiang)用 `jiang.sema.symbol_binding` 记录所属模块、可见性、
 导入目标、转发来源、成员关系和下一个重载。导入传播直接改写绑定操作。
 [函数头](../../src/compiler/dialect/jiang/sema/headers.jiang)用 `jiang.sema.function_header` 保存绑定、Trait 归属、
@@ -1625,7 +1628,7 @@ IR 框架提供会话内的方言登记与函数体构造。
   和名称字节查找，由语言决定是否继续向外搜索。声明顺序决定编号。模块和成员查找只借用
   `SymbolTable&`，查询不写缓存。源码通过 `declare` 拒绝重名，可重复登记的声明使用 `intern_symbol`。
   [生成符号](../../test/compiler/ir/framework/run/derived_symbols.jiang)通过 `derived_symbol` 在独立表中驻留，
-  泛型实例、嵌套区域、内部字符标签和条件导入求值不会遮蔽同名声明。两表共享会话编号，
+  泛型实例、静态字节、嵌套区域和内部字符标签不会遮蔽同名声明。两表共享会话编号，
   [跨域符号登记](../../test/compiler/ir/framework/run/symbol_concurrency.jiang)只需借用 `SymbolRegistry&`。
   每张表用各自的互斥锁保护查重、插入和读取，跨表编号使用原子计数器。名称字节由表独占且永不替换，
   已返回的名称切片在表扩容后仍有效。
