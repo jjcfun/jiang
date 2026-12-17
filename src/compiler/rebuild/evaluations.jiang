@@ -1,0 +1,165 @@
+#doc(module)
+    调度已检查的求值区域。嵌套请求按需暂停和恢复，共享可达实例，只有闭合的 IR 属性可以跨请求复用。
+#end
+
+alias ir = import "../ir";
+alias aggregate = import "../dialect/core/aggregate";
+alias arith = import "../dialect/core/arith";
+alias func = import "../dialect/core/func";
+alias diagnostic = import "../diagnostic.jiang";
+alias list = import "../support/list.jiang";
+alias map = import "../support/map.jiang";
+alias convert = import "./convert.jiang";
+alias evaluate = import "./evaluate.jiang";
+alias stages = import "./stages.jiang";
+alias reachability = import "./reachability.jiang";
+
+/// 只保存已检查的请求。暂停时调用栈归求值任务所有，完成后只保留可导出的值。
+struct Root: Movable {
+    ir.Body body!;
+    ir.Type result;
+    ir.Parameter? value! = null;
+    Bool active! = false;
+}
+
+struct Task: Movable {
+    Int index;
+    evaluate.Pass pass!;
+}
+
+/// 每个模块常量只求值一次。读取尚未就绪的符号时暂停当前帧，沿实际执行路径检测循环。
+public struct Requests: Movable {
+    list.ArrayList<Root> roots! = list.ArrayList<Root>();
+    map.WyHashMap<Int, Int> indices! = map.WyHashMap<Int, Int>();
+
+    public Void add(Self&! self, ir.Context& ctx, ir.Attribute signature, ir.Body body) {
+        _ symbol = func.symbol(ctx, signature)$.some();
+        self.indices.set(symbol.index, self.roots.len());
+        self.roots.add(Root(body = body, result = func.component(ctx, signature, 0)$.some()));
+    }
+
+    Bool push(
+        Self&! self, convert.Pipeline&! p, Int index, list.ArrayList<Task>&! stack,
+        diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        Root&! root = self.roots.mut_ref_at(index);
+        if (!stages.lower_core(p, root.body$.mut_ref(), diagnostics, root.result)) { return false; }
+        root.active = true;
+        stack.add(Task(index = index, pass = evaluate.Pass(root.body$.ref())));
+        return true;
+    }
+
+    public Bool run(
+        Self&! self, convert.Pipeline&! p, reachability.Program&! program, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        _ stack! = list.ArrayList<Task>();
+        _ fields! = list.ArrayList<UInt64>();
+        for Int i in 0..self.roots.len() {
+            if (self.roots.ref_at(i).value != null) { continue; }
+            fields.clear();
+            if (!self.push(p, i, stack$.mut_ref(), diagnostics)) { return false; }
+            while !stack.empty() {
+                if (!self.advance(p, program, stack$.mut_ref(), fields$.mut_ref(), diagnostics)) { return false; }
+            }
+        }
+        return true;
+    }
+
+    Bool advance(
+        Self&! self, convert.Pipeline&! p, reachability.Program&! program,
+        list.ArrayList<Task>&! stack, list.ArrayList<UInt64>&! fields, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        _ top = stack.len() - 1;
+        Task&! task = stack.mut_ref_at(top);
+        _ root = self.roots.ref_at(task.index);
+        _ event = task.pass.run(p, root.body$.ref(), program.compiled(), fields);
+        _ loc = task.pass.location;
+        if event is .returned(bits) {
+            _ result = if root.result == p.functions.unit_type { ir.Parameter.bits(0) }
+                else { evaluate.freeze(p.ctx$.mut_ref(), root.result, bits, fields.slice()) };
+            guard result is .some(value) else {
+                return stages.report(diagnostics, loc, "comptime_value_not_materializable",
+                    "expected a closed value");
+            }
+            self.roots.mut_ref_at(task.index).value = value;
+            self.roots.mut_ref_at(task.index).active = false;
+            stack.truncate(top);
+            if (top > 0) {
+                Task&! parent = stack.mut_ref_at(top - 1);
+                parent.pass.resume(self.roots.ref_at(parent.index).body$.ref(), program.compiled(), bits);
+            }
+            return true;
+        }
+        if event is .constant(symbol) {
+            guard self.indices.get(symbol.index) is .some(found) else {
+                return stages.report(diagnostics, loc, "missing_definition", "missing constant definition");
+            }
+            _ index = found$.get();
+            _ dependency = self.roots.ref_at(index);
+            if dependency.value is .some(value) {
+                _ raw = evaluate.unpack(p.ctx$.ref(), dependency.result, value, fields);
+                task.pass.resume(root.body$.ref(), program.compiled(), raw);
+            } else if (dependency.active) {
+                return stages.report(diagnostics, loc, "recursive_const_initializer",
+                    "cyclic constant initializer");
+            } else if (!self.push(p, index, stack, diagnostics)) { return false; }
+            return true;
+        }
+        if event is .address(binding)
+            && task.pass.static_bytes(p.ctx$.ref(), binding, fields) is .some(raw) {
+            task.pass.resume(root.body$.ref(), program.compiled(), raw);
+            return true;
+        }
+        guard event is .call(signature) else {
+            _ code = evaluate.failure_code(event$.ref());
+            return stages.report(diagnostics, loc, code, code);
+        }
+        guard func.linkage(p.ctx$.ref(), signature) == null
+            && program.resolve(p, signature) is .some(index) else {
+            return stages.report(diagnostics, loc, "comptime_call_not_supported", "expected a definition");
+        }
+        if (!stages.prepare(p, program, index, loc, diagnostics)) { return false; }
+        _ slot = program.owned(index)$.some();
+        task.pass.enter(program.compiled()[slot]$.ref(), slot);
+        return true;
+    }
+
+    /// 保留原有 SSA 结果、使用链和源码位置。运行期不再需要求值块及其被调函数。
+    public Bool bind(
+        self, convert.Pipeline&! p, ir.Body&! body, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        if (self.roots.empty()) { return true; }
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            if (p.ctx.prototype(body.name(op)) != p.constant_ref) { continue; }
+            _ symbol = func.symbol(p.ctx$.ref(), body.attrs(op)[0])$.some();
+            guard self.indices.get(symbol.index) is .some(found) else {
+                return stages.report(diagnostics, body.location(op), "missing_definition",
+                    "missing constant definition");
+            }
+            _ index = found$.get();
+            _ root = self.roots.ref_at(index);
+            if (root.result == p.functions.unit_type) {
+                ir.Attribute[0] empty = [];
+                if (body.refine(p.ctx$.ref(), op, p.functions.unit, empty[..])) { continue; }
+                return stages.report(diagnostics, body.location(op), "invalid_constant", "invalid unit literal");
+            }
+            _ data = root.value$.some();
+            if data is .bits(bits) && arith.scalar_literal(p.ctx$.mut_ref(), root.result, bits) is .some(attr) {
+                ir.Attribute[1] attrs = [attr];
+                _ constant = p.constant_op(root.result);
+                if (body.refine(p.ctx$.ref(), op, constant, attrs[..])) { continue; }
+                return stages.report(diagnostics, body.location(op), "invalid_constant", "invalid scalar literal");
+            }
+            _ rule! = ir.RewritePattern(body.name(op));
+            _ d = p.ctx.signature(p.records.pack).dialect;
+            if (!aggregate.expand(d, p.ctx$.mut_ref(), rule$.mut_ref(), p.math.constant, p.floats.constant,
+                root.result, data)
+                || !body.rewrite(p.ctx$.ref(), op, rule$.ref(), consume_attributes = true)) {
+                return stages.report(diagnostics, body.location(op), "invalid_constant",
+                    "cannot materialize constant");
+            }
+        }
+        return true;
+    }
+}

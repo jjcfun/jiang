@@ -3,7 +3,6 @@
 #end
 
 alias ir = import "../ir";
-alias evaluate = import "./evaluate.jiang";
 alias reachability = import "./reachability.jiang";
 alias emit = import "./emit.jiang";
 alias mem = import "../dialect/core/mem";
@@ -83,18 +82,19 @@ Bool check_ownership(
 public struct Function: Movable {
     public ir.Body body!;
     public Bool generic;
-    public Bool evaluate;
+    public ir.Attribute? evaluation;
     Bool constructor;
     Bool explicit_lifetime;
     list.ArrayList<ownership.loans.Scope> scopes;
 
     /// 作用域和借用检查需要声明签名。检查结束后求值块成为匿名区域，没有运行期调用入口。
     public Bool finish(Self&! self, convert.Pipeline& p, diagnostic.DiagnosticStore&! diagnostics) {
-        if (!self.evaluate) { return true; }
+        guard self.evaluation is .some(signature) else { return true; }
+        _ result = func.component(p.ctx$.ref(), signature, 0)$.some();
         ir.Attribute[0] empty = [];
         _ root = self.body.root();
         if (!self.body.refine(p.ctx$.ref(), root, p.comptime_region, empty[..])
-            || !p.source.matches_initializer(p.ctx$.ref(), self.body$.ref(), p.comptime_region, p.source.unit_type)) {
+            || !p.source.matches_initializer(p.ctx$.ref(), self.body$.ref(), p.comptime_region, result)) {
             return report(diagnostics, self.body.location(root), "invalid_comptime_region", "invalid evaluation block");
         }
         return true;
@@ -135,7 +135,8 @@ public struct Functions: Movable {
         }
         _ index = self.count;
         self.count += 1;
-        _ function = Function(body = body, generic = decl.generic != null, evaluate = decl.method.evaluate,
+        ir.Attribute? evaluation = if decl.method.evaluation != null { decl.signature } else { null };
+        _ function = Function(body = body, generic = decl.generic != null, evaluation = evaluation,
             constructor = decl.method.initializes(),
             explicit_lifetime = decl.method.lifetime_attr != null, scopes = scopes);
         if (self.sources.dependency(p.ctx$.ref(), function.body$.ref(), p.construct) != null) {
@@ -150,7 +151,48 @@ public struct Functions: Movable {
         return true;
     }
 
-    // 单函数检查只按需加载缺失的构造器定义。
+    /// 选中的函数只请求它读取的常量。进入初值后继续收集求值可能需要的函数定义。
+    public Bool dependencies(
+        Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, sema.signatures.Requests&! requests,
+        list.ArrayList<ir.Body>& input, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        _ loaded! = map.WyHashMap<Int, Int>();
+        _ queue! = list.ArrayList<ir.Symbol>();
+        for Int i in 0..self.count {
+            _ item = self.items.get(i)$.some();
+            _ body = item.body$.ref();
+            _ symbol = func.symbol(p.ctx$.ref(), body.attrs(body.root())[0])$.some();
+            loaded.set(symbol.index, i);
+            Self.collect(p, body, item.evaluation != null, queue$.mut_ref());
+        }
+        _ seen! = map.WyHashMap<Int, Bool>();
+        Int cursor! = 0;
+        while cursor < queue.len() {
+            _ target = queue.get(cursor);
+            cursor += 1;
+            guard requests.definition(p.ctx$.ref(), target) is .some(symbol) else { continue; }
+            if (seen.has(symbol.index)) { continue; }
+            seen.set(symbol.index, true);
+            if (!loaded.has(symbol.index)) {
+                loaded.set(symbol.index, self.count);
+                if (!self.require(p, ops, requests, input, symbol, diagnostics)) { return false; }
+            }
+            _ index = loaded.get(symbol.index)$.some()$.get();
+            Self.collect(p, self.items.get(index)$.some().body$.ref(), true, queue$.mut_ref());
+        }
+        return true;
+    }
+
+    Void collect(convert.Pipeline& p, ir.Body& body, Bool calls, list.ArrayList<ir.Symbol>&! queue) {
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            _ kind = p.ctx.prototype(body.name(op));
+            if (kind != p.constant_ref && !(calls && (kind == p.source.call || kind == p.construct))) { continue; }
+            queue.add(func.symbol(p.ctx$.ref(), body.attrs(op)[0])$.some());
+        }
+    }
+
+    // 按声明位置复用语法项，不重新解析源码。
     Bool require(
         Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, sema.signatures.Requests&! requests,
         list.ArrayList<ir.Body>& input, ir.Symbol symbol, diagnostic.DiagnosticStore&! diagnostics
@@ -169,7 +211,7 @@ public struct Functions: Movable {
             _ pass = p.function_pass(ops);
             return self.add(p, pass, requests, decl, item, diagnostics);
         }
-        return report(diagnostics, loc, "missing_definition", "missing constructor");
+        return report(diagnostics, loc, "missing_definition", "missing definition");
     }
 
     public Bool check(
@@ -202,7 +244,7 @@ public enum Stage { syntax_ir, check, resolution, signatures, sema_ir, core_ir, 
 
 /// 转储和运行期发射共用同一套目标转换与验证。
 public Bool lower_core(
-    convert.Pipeline&! p, ir.Body&! body, diagnostic.DiagnosticStore&! diagnostics
+    convert.Pipeline&! p, ir.Body&! body, diagnostic.DiagnosticStore&! diagnostics, ir.Type? result = null
 ) {
     // 所有权检查完成后，按唯一使用链将构造目标直接绑定到最终存储。
     _ plan! = placement.Placement();
@@ -216,14 +258,13 @@ public Bool lower_core(
         return report(diagnostics, body.location(body.root()), "invalid_placement", "cannot place constructor");
     }
     _ passes! = ir.PassManager();
-    _ request = body.name(body.root()) == p.comptime_region;
-    if (request) { passes.convert(p.comptime_region, p.initializer, p.to_core$.ref()); }
+    if (result != null) { passes.convert(p.comptime_region, p.initializer, p.to_core$.ref()); }
     else { passes.convert(p.source.func, p.functions.func, p.to_core$.ref()); }
     if passes.run(p.ctx$.ref(), body) is .some(issue) {
         return report(diagnostics, issue.location, "core_conversion_failed", "cannot lower to core");
     }
-    if (request) {
-        if (p.functions.matches_initializer(p.ctx$.ref(), body, p.initializer, p.functions.unit_type)) { return true; }
+    if result is .some(t) {
+        if (p.functions.matches_initializer(p.ctx$.ref(), body, p.initializer, t)) { return true; }
         return report(diagnostics, body.location(body.root()), "invalid_comptime_region", "invalid core initializer");
     }
     if (!p.functions.matches(p.ctx$.ref(), body)) {
@@ -243,34 +284,6 @@ public Bool prepare(
     }
     ir.Body&! body = program.body(index);
     return body.name(body.root()) == p.functions.func || lower_core(p, body, diagnostics);
-}
-
-/// 等控制流真正到达调用点再请求被调函数。每个根请求独占内存、聚合值和执行预算。
-public Bool evaluate_block(
-    convert.Pipeline&! p, reachability.Program&! program, ir.Body&! root, diagnostic.DiagnosticStore&! diagnostics
-) {
-    if (!lower_core(p, root, diagnostics)) { return false; }
-    _ pass! = evaluate.Pass(root);
-    _ fields! = list.ArrayList<UInt64>();
-    while true {
-        _ event = pass.run(p, root, program.compiled(), fields$.mut_ref());
-        if event is .returned(_) { return true; }
-        if event is .address(binding) && pass.static_bytes(p.ctx$.ref(), binding, fields$.mut_ref()) is .some(raw) {
-            pass.resume(root, program.compiled(), raw);
-            continue;
-        }
-        guard event is .call(signature) else {
-            _ code = evaluate.failure_code(event$.ref());
-            return report(diagnostics, pass.location, code, code);
-        }
-        guard func.linkage(p.ctx$.ref(), signature) == null && program.resolve(p, signature) is .some(index) else {
-            return report(diagnostics, pass.location, "comptime_call_not_supported", "expected a definition");
-        }
-        if (!prepare(p, program, index, pass.location, diagnostics)) { return false; }
-        _ slot = program.owned(index)$.some();
-        pass.enter(program.compiled()[slot]$.ref(), slot);
-    }
-    return false;
 }
 
 /// 只为可达的 LLVM 操作发射静态数据。不同实例共享字节串，断言位置沿用定义处的源码映射。

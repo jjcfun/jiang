@@ -53,6 +53,8 @@ cases="$cases|surface_(alias|bound|condition|input|negative|output|parameter|par
 cases="$cases|fail/sum_(broadcast|cell_escape|change_escape|dangling|dependency|enum_loop_escape|flat|hidden)"
 cases="$cases|fail/sum_(missing|unknown|wrong_case|wrong_parameter)|fail/generic_sum_(escape|mixed_invalid)"
 cases="$cases|run/generic_sum_(forward|mixed|region)"
+cases="$cases|direct_ir_const_module/main|run/sum_(cell|change|clear|empty|empty_return|enum|enum_loop|enum_nested)"
+cases="$cases|run/sum_(independent|mixed|optional|optional_slice|select|slice|some)"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"
@@ -210,6 +212,13 @@ cases="$cases|lifetime/fail/inferred_region_(default_escape|empty_position_misma
 cases="$cases|lifetime/fail/field_life_(expression_self_not_allowed|meet_shape_mismatch)"
 cases="$cases|comptime/fail/(top_level_assert|inactive_branch_type_error)|import/check/local_value_shadows_module"
 cases="$cases|comptime/run/(inactive_branch_assert|top_level_local_statement)"
+cases="$cases|constant/(check|run)/global_const_(call_initializer|control_flow|custom_init|literal)"
+cases="$cases|constant/fail/(comptime_(branch_quota|recursion_limit)|recursive_global_const(_function|_transitive)?)"
+cases="$cases|constant/fail/global_const_(bodyless_call|indirect_borrow_escape|mutable_reference|reference_local_escape)"
+cases="$cases|constant/fail/global_const_(slice_view_bounds|string_(past_borrow|sentinel_bounds|slice_bounds))"
+cases="$cases|constant/run/(comptime_finite_recursion|global_const_(aggregate_argument|enum_equality|extension_getter))"
+cases="$cases|control_flow/run/(payload_pattern_conditions|switch_alternative_bindings)"
+cases="$cases|comptime/check/default_constructor_enum_const|import/check/alias_import_leaf"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 # 求值和运行期共用泛型定义。只在求值时调用的函数和布尔实例都不应发射。
@@ -230,6 +239,23 @@ fi
 grep -Fq 'direct_ir_comptime_assert.jiang:6:35' "$work/ct.err"
 grep -Fq 'comptime_assertion_failed' "$work/ct.err"
 test ! -e "$work/ct-fail.ll"
+
+# 完整求值保留语义阶段的符号依赖，公共方言转储和发射只消费已物化的值。
+fold=test/rebuild/run/direct_ir_const.jiang
+"$JIANGC" --dump-sema -o "$work/fold.sema" "$fold"
+grep -Fq 'core.func.constant_ref() #core.func.signature<@result,' "$work/fold.sema"
+"$JIANGC" --dump-core -o "$work/fold.core" "$fold"
+if grep -Fq 'constant_ref' "$work/fold.core"; then exit 1; fi
+"$JIANGC" --emit-llvm -o "$work/fold.ll" "$fold"
+test "$(grep -c '^define internal ' "$work/fold.ll")" -eq 1
+grep -Fq '42' "$work/fold.ll"
+"$JIANGC" --dump-llvm --function main -o "$work/fold.selected" "$fold"
+test "$(grep -c '^llvm.func(' "$work/fold.selected")" -eq 1
+grep -Fq 'bits(42)' "$work/fold.selected"
+"$JIANGC" --check --function main test/rebuild/fail/direct_ir_const_unused.jiang
+if "$JIANGC" --check --function main test/lang/constant/fail/recursive_global_const_function.jiang \
+  2>"$work/fold.err"; then exit 1; fi
+grep -Fq 'recursive_const_initializer' "$work/fold.err"
 
 # 入口按模块角色引用确切声明。普通 main 和其他角色没有运行期可达边时不应发射。
 launch=test/lang/entry/run/main_overload.jiang

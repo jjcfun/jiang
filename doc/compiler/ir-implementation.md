@@ -26,8 +26,24 @@
 [静态字节串](../../test/rebuild/check/direct_ir_comptime_data.jiang)在一次请求内共享只读地址。
 调用深度与执行步数按请求限制，失败定位到实际执行的操作。
 
-完整 `--check` 和发射均执行模块级块。语法、签名转储及单函数检查不触发无关的模块级求值。
-当前入口仅接入模块级语句块，尚待接入有返回值的表达式、常量初始化和泛型环境中的延迟求值。
+模块级 [`const` 初始化](../../test/rebuild/run/direct_ir_const.jiang)支持普通表达式和作为完整初值的
+`comptime { ... }`，两者都使用相同的求值区域。解析名称时区分模块前缀、常量和后续字段投影。
+`core.func.constant_ref` 持有声明签名，结果类型与声明一致，源码不能把常量当成无参函数调用。
+[求值请求](../../src/compiler/rebuild/evaluations.jiang)遇到未完成的常量时保存执行位置，转去求值其初值。
+如果读到仍在求值栈上的常量，在读取处报告 `recursive_const_initializer`。
+缓存按符号保存独立于求值帧的 IR 属性。标量直接替换为字面量，
+[记录、数组和枚举](../../test/rebuild/run/direct_ir_const_product.jiang)与泛型实例化共用
+[聚合值展开](../../src/compiler/dialect/core/aggregate/aggregate.jiang)，保留原有 SSA 使用链。
+
+完整 `--check` 和发射均执行模块级块和所有常量初始化。语法、签名转储不触发求值。
+`--function` 只收集选中函数所引用的常量及其初值依赖。单函数转储不会额外输出这些依赖的函数体。
+当前入口还缺少局部常量、普通表达式中的独立求值块、泛型环境中的延迟求值和静态引用重定位。
+[常量数组的局部切片](../../test/rebuild/run/direct_ir_const_view.jiang)可以在当前请求内读取，
+跨请求返回切片仍可能报告 `borrowed_value_escape` 或 `comptime_value_not_materializable`。
+
+有一处语义差异待核定。0.6.1 拒绝 `const Int x = if false { x } else { 42 };`，
+也拒绝在未选中分支调用读取 `x` 的函数。新入口检查两个分支的类型，只在实际执行读取时判定求值循环。
+直接、间接和经过函数调用的已执行循环均保留原诊断。
 
 泛型函数的形参由声明符号限定作用域。`--dump-resolution` 可见 `core.generic.declaration`，
 `--dump-sema` 保留 `core.generic.type`。无约束形参按移动处理，`!Movable` 禁止按值转移。
