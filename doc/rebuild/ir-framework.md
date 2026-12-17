@@ -49,7 +49,8 @@ Parser 生成 `jiang.syntax`。Driver 选择转换目标，IR 框架按依赖调
 沿用 [MLIR 的符号表模型](https://mlir.llvm.org/docs/SymbolsAndSymbolTables/)。
 带 `SymbolTable` Trait 的操作形成符号作用域，直接包含的符号操作提供定义。
 例如模块定义 `@math`，内部函数定义 `@add`，其他操作用 `SymbolRefAttr` 路径 `@math::@add` 引用它。
-查找从最近的符号表开始，逐段进入嵌套符号表。Jiang 的导入、遮蔽和重载选择由 `jiang.sema` 处理。
+查找从最近的符号表开始，逐段进入嵌套符号表。Jiang 的可见性、转发和重载关系由 `jiang.sema` 的绑定操作表达。
+名称可见时即可参与候选选择，签名按需解析。
 
 `SymbolTableCollection` 按作用域操作及版本缓存可从 IR 重建的索引。
 只改函数体时可以复用模块的名称索引。移动或改名时更新受影响的作用域，并重新验证相关引用。

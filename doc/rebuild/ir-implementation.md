@@ -19,9 +19,16 @@
 完整检查覆盖全部已加载文件的声明和函数体。
 
 [符号登记器](../../src/compiler/ir/schema.jiang)目前仍以父符号和名称为键。
-[语义符号表](../../src/compiler/dialect/jiang/sema/symbols.jiang)另行记录模块、作用域和可见性。
+[声明图](../../src/compiler/dialect/jiang/sema/symbols.jiang)用 `jiang.sema.symbol_binding` 记录所属模块、可见性、
+导入目标、转发来源、成员关系和下一个重载。导入传播直接改写绑定操作。
+符号编号到绑定的索引保存解码结果和操作位置，重载链的入边由索引推导。
+首次导入的绑定标记为 `module_scope`，同一文件的其他别名只引用模块编号。
+根操作用 `prelude` 标记隐式可见模块。重建时恢复每个模块的作用域，并检查重载链入边与模块编号。
+文件身份及对应的模块编号由输入层提供，不跨编译复用。
 `Parameter.symbol_ref` 保存会话内句柄。[符号路径](../../src/compiler/ir/symbols.jiang)则从最近的作用域逐段查找定义。
 
+声明发现与签名请求分开。未使用的函数参与名称决议，无需为它生成已检查签名。
+`--dump-resolution` 在检查函数前从声明图重建绑定索引，只输出按需生成的解析图。
 解析图根操作和 `jiang.sema.namespace` 提供符号表。签名请求按父作用域和名称查找。
 [作用域索引](../../test/compiler/ir/framework/run/symbol_scopes.jiang)可从操作重建。末尾追加时只扫描新增部分，
 改名或重排后重新索引受影响的块。首个定义直接存入索引，第二个不同名称才需要分配桶数组。
