@@ -313,6 +313,15 @@ if grep -Eq '@compute|@inner|@outer' "$work/layout.core"; then exit 1; fi
 "$JIANGC" --dump-core --function main -o "$work/isolated.core" test/rebuild/fail/direct_ir_layout_unrelated.jiang
 grep -Fq '@main' "$work/isolated.core"
 
+lexical=test/rebuild/run/direct_ir_lexical_layout_chain.jiang
+"$JIANGC" --dump-sema -o "$work/lexical.sema" "$lexical"
+# 三个局部初值和一个模块初值。两次布局请求不应重复发布区域。
+test "$(grep -c '^jiang.sema.comptime()' "$work/lexical.sema")" -eq 4
+"$JIANGC" --dump-core --function main -o "$work/lexical.core" "$lexical"
+grep -Eq '!core.aggregate.array<.*>, 2>' "$work/lexical.core"
+grep -Eq '!core.aggregate.array<.*>, 3>' "$work/lexical.core"
+if grep -Eq '@helper|constant_ref|jiang.sema.comptime' "$work/lexical.core"; then exit 1; fi
+
 fold=test/rebuild/run/direct_ir_const.jiang
 "$JIANGC" --dump-sema -o "$work/fold.sema" "$fold"
 grep -Fq 'core.func.constant_ref() #core.func.signature<@result,' "$work/fold.sema"

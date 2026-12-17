@@ -93,7 +93,16 @@
 用已检查的 IR 求值，确认结果是非负的 `Int` 后恢复原声明。布局和 Trait 实现表由语义阶段持有，
 求值与运行期实例规划只在使用时借用。请求可以[嵌套](../../test/rebuild/run/direct_ir_layout_chain.jiang)，
 [重试](../../test/rebuild/run/direct_ir_layout_reuse.jiang)沿用原有声明和局部求值区域的符号。
-局部同名绑定遮蔽模块常量，局部常量本身用于布局仍待支持。
+
+[局部常量](../../test/rebuild/run/direct_ir_lexical_layout_chain.jiang)参与布局时，按词法作用域绑定长度，
+以局部求值区域的符号请求结果。函数体可以在提交区域后暂停，重试时复用已检查的定义。
+[嵌套求值块](../../test/rebuild/run/direct_ir_lexical_layout_capture.jiang)也捕获仅出现在类型中的名字。
+展开[其他声明](../../test/rebuild/run/direct_ir_lexical_layout_record.jiang)时使用声明自己的环境。
+[局部初值形成环](../../test/rebuild/fail/direct_ir_lexical_layout_cycle.jiang)时直接报告
+`comptime_dependency_cycle`，0.6.1 在该例中先报告 JIL 不支持局部声明。
+
+[泛型函数可以为模块长度提供结果](../../test/rebuild/run/direct_ir_lexical_layout_generic.jiang)。
+泛型函数体内以局部初值决定的数组布局仍待按实例求值，不能把单个实例的值写入共享定义。
 
 0.6.1 也拒绝[布局环](../../test/rebuild/fail/direct_ir_layout_cycle.jiang)，首条诊断为
 `recursive_const_initializer`，新入口在长度引用处报告 `comptime_dependency_cycle`。
