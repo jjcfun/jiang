@@ -141,14 +141,19 @@ _ name = "Jiang"; // 推断为 UInt8[:0]&
 - 字符串字面量按 UTF-8 字节序列处理，默认类型为 `UInt8[:0]&`；backing storage 自动追加末尾 `0`，但 sentinel 不计入 length。当前可用于 `UInt8[_]` / `UInt8[]&` / `UInt8[:0]&`，也可按 expected type 转成 `UInt8*` 或 `UInt8[N:0]`
 - `Void` 表示 Void type，`()` 是它唯一的值；该值大小为零，同时承担无返回值语义
 
-数值字面量在类型检查前保持未定型，优先由上下文决定最终类型。普通已经定型的数值之间不做隐式提升：
+数值字面量在类型检查前保持未定型，优先由上下文决定最终类型。
+从 0.7 起，初始化目标为浮点类型时，整数字面量可以直接按该类型定型。
+浮点字面量不能直接初始化整数，已经定型的数值之间也不做隐式提升。
 
 ```c
-Float f = 0.5;          // 0.5 按期望类型定为 Float
+Float f = 2;            // 2 按初始化目标定为 Float
+Float g = 0.5;          // 0.5 按期望类型定为 Float
 Float a = 2 + f;        // 2 是字面量，可按 Float 参与表达式
 Double b = 2 + 0.5;     // 2 和 0.5 按 Double 参与表达式
 
 Int two = 2;
+Float x = two;          // 错误：two 已定型为 Int
+Float y = Float(two);   // 显式转换
 Float c = two + f;      // 错误：Int 变量不会隐式提升为 Float
 ```
 

@@ -52,7 +52,10 @@
 [构造器重复写入](../../test/rebuild/run/drop_constructor.jiang)区分首次初始化和覆盖旧值。
 [数组](../../test/rebuild/run/drop_aggregates.jiang)按实际长度逆序循环，
 [可选值](../../test/rebuild/run/drop_optional.jiang)和[枚举](../../test/rebuild/run/direct_ir_deinit_variant.jiang)
-只投影实际判别值选中的载荷。泛型记录的自定义析构仍待接入。
+只投影实际判别值选中的载荷。
+[泛型记录的析构器](../../test/rebuild/run/direct_ir_deinit_generic.jiang)按接收者的类型和常量实参绑定。
+析构和普通方法共用实例符号，所有权方言[逐项校验实参](../../test/compiler/ir/framework/run/generic_drop.jiang)，
+即使两个实例的布局相同也不能互换。
 
 [临时拥有者](../../test/rebuild/run/direct_ir_box_temporary.jiang)与具名绑定遵循同一套目标类型规则。
 调用结果被丢弃或已复制出标量时立即结束临时存储，按值传参时由接收方接管。
@@ -396,7 +399,9 @@
 语义方言保留实参标签、显式泛型实参和裸字面量信息。先由形参和已定型实参确定期望类型，
 再按目标精度处理字面量。没有约束的直接类型参数使用[字面量默认类型](../../test/rebuild/run/direct_ir_extension_expected.jiang)，
 不沿用模板候选的精度。[已定型的数值](../../test/rebuild/fail/direct_ir_numeric_binding.jiang)需要显式转换。
-例如 `Float f = 2` 在重建入口按目标类型初始化，0.6.1 在此报 `initializer_type_mismatch`。
+[浮点初始化与算术](../../test/rebuild/run/direct_ir_float_context.jiang)沿用期望类型。
+0.6.1 对 `Float f = 2` 报 `initializer_type_mismatch`，对文档中 `2 + f` 和 `2 + 0.5` 的示例报
+`binary_operand_type_mismatch`。重建入口接受这三种写法。
 重选时按[实参标签](../../test/rebuild/fail/direct_ir_extension_life_labels.jiang)重排输入，同时更新调用契约。
 同一调用者实例中的[契约变化](../../test/rebuild/fail/direct_ir_extension_life_chain.jiang)一起交给所有权方言复查，
 不修改共享模板。调用者[允许新的来源](../../test/rebuild/run/direct_ir_extension_life.jiang)时可以正常返回。
