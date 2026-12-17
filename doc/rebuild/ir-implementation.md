@@ -50,6 +50,9 @@
 记录和枚举共用按声明符号查找的[布局请求索引](../../src/compiler/dialect/jiang/sema/members.jiang)。
 挂起依赖保留在 `jiang.sema.declaration` 上，完成时原地改写为携带布局类型的 `jiang.sema.declared`。
 [声明依赖测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖重建后复用挂起请求和读取已完成结果。
+[`jiang.sema.extension_binding`](../../src/compiler/dialect/jiang/sema/extension_bindings.jiang)记录导入边、基础模块、扩展声明和接收者。
+扩展可能等待常量求值，方法候选链按接收者实际发布顺序重建。模块可达集在首次查找时计算。
+`jiang.sema.generic_conditions` 保存泛型声明的类型等式与常量测试。局部假设和调用点选出的实现证据仍属于各自的检查请求。
 当前 `sema.Index` 和 `sema.Requests` 仍保存其他语义状态，尚未全部迁到操作和可重建的索引。
 [PassManager](../../src/compiler/ir/pass.jiang) 已支持按根操作顺序运行转换和自定义 Pass。
 [AnalysisManager](../../src/compiler/ir/analysis.jiang)按 IR 单元管理作用域索引和跨块支配查询。
