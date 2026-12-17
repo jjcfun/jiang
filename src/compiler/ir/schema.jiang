@@ -9,11 +9,11 @@ alias map = import "../support/map.jiang";
 alias string = import "../support/string.jiang";
 import std;
 
-public struct Dialect: Copyable {
+public struct Dialect: Copyable, Sendable {
     public Int index;
 }
 
-public struct Type: Copyable, Equatable {
+public struct Type: Copyable, Equatable, Sendable {
     public Int index;
 
     public Bool equal(Type& a, Type& b) { return a.index == b.index; }
@@ -25,14 +25,14 @@ public struct Symbol: Copyable, Equatable, Sendable {
     public Bool equal(Symbol& a, Symbol& b) { return a.index == b.index; }
 }
 
-public struct Attribute: Copyable, Equatable {
+public struct Attribute: Copyable, Equatable, Sendable {
     public Int index;
 
     public Bool equal(Attribute& a, Attribute& b) { return a.index == b.index; }
 }
 
 /// 方言决定参数的顺序和含义。只引用已驻留的数据，参数图不持有函数体内的值。
-public enum Parameter: Copyable, Equatable {
+public enum Parameter: Copyable, Equatable, Sendable {
     integer(Int),
     bits(UInt64),
     type_ref(Type),
@@ -370,11 +370,76 @@ struct Instances: Movable {
         return self.pages.ref_at(row.page).slice()[row.start..row.start + row.count];
     }
 
-    Parameter argument(self, Instance row, Int offset) {
-        return self.pages.ref_at(row.page).get(row.start + offset);
+    Name& name(self, Int index) { return self.names.ref_at(self.entries.get(index).name); }
+}
+
+// 这些容器只持有自有分配和数值句柄。独占存储在构造后移入互斥容器。
+unsafe extend Instances: Sendable;
+
+/// 只追加的类型与属性共享驻留设施。两张表独立加锁，读取后在锁外递归访问参数。
+public struct Interner: Movable, Sendable {
+    Mutex<Instances>^ types;
+    Mutex<Instances>^ attributes;
+
+    public init(self) {
+        self.types = new Mutex<Instances>(Instances());
+        self.attributes = new Mutex<Instances>(Instances());
     }
 
-    Name& name(self, Int index) { return self.names.ref_at(self.entries.get(index).name); }
+    public Type intern_type(self, Dialect dialect, UInt8[]& name, Parameter[]& args) {
+        _ id = self.types.with_lock<Int>({ [dialect, name, args] data => data.get_or_add(dialect, name, args) });
+        return Type(index = id);
+    }
+
+    public Attribute attribute(self, Dialect dialect, UInt8[]& name, Parameter[]& args) {
+        _ id = self.attributes.with_lock<Int>({ [dialect, name, args] data => data.get_or_add(dialect, name, args) });
+        return Attribute(index = id);
+    }
+
+    public Int attribute_count(self) {
+        return self.attributes.with_lock<Int>({ data => data.entries.len() });
+    }
+
+    // 锁内取得参数页中已初始化的区间。页内不扩容、不替换，目录移动不影响返回的切片。
+    @life(return: table)
+    Parameter[]& read_arguments(Mutex<Instances>& table, Int id) {
+        _ view = table.with_lock<(Parameter*, Int)>({ [id] data =>
+            _ args = data.arguments(id);
+            unsafe { (args$.ptr(), args.length) }
+        });
+        return unsafe { view[0][0..view[1]] };
+    }
+
+    // 名字可能为空。只借用字符串持有的字节，不借用会搬迁的名称表条目。
+    @life(return: table)
+    UInt8[]& read_name(Mutex<Instances>& table, Int id) {
+        _ view = table.with_lock<(UInt8*, Int)>({ [id] data =>
+            _ text = data.name(id).text.bytes();
+            unsafe { (text$.ptr(), text.length) }
+        });
+        return unsafe { view[0][0..view[1]] };
+    }
+
+    public Parameter[]& arguments(self, Type t) { return Self.read_arguments(self.types$.ref(), t.index); }
+    public Parameter[]& arguments(self, Attribute a) { return Self.read_arguments(self.attributes$.ref(), a.index); }
+    public UInt8[]& type_name(self, Type t) { return Self.read_name(self.types$.ref(), t.index); }
+    public UInt8[]& attribute_name(self, Attribute a) { return Self.read_name(self.attributes$.ref(), a.index); }
+
+    public Dialect dialect_of(self, Type t) {
+        return Dialect(index = self.types.with_lock<Int>({ [t] data => data.name(t.index).owner }));
+    }
+
+    public Dialect dialect_of(self, Attribute a) {
+        return Dialect(index = self.attributes.with_lock<Int>({ [a] data => data.name(a.index).owner }));
+    }
+
+    Int replace_arguments(self, Bool is_type, Int index, Parameter[]& args) {
+        Mutex<Instances>& table = if is_type { self.types$.ref() } else { self.attributes$.ref() };
+        return table.with_lock<Int>({ [index, args] data =>
+            _ key = data.entries.get(index).name;
+            data.get_or_add(key, args)
+        });
+    }
 }
 
 /// 族内的输出数固定，可变输入的长度参与索引。命中后仍逐项核对签名。
@@ -390,8 +455,7 @@ UInt64 signature_key(Int family, Type[]& inputs, Type[]& outputs) {
 public struct Context: Movable {
     list.ArrayList<Name> dialects!;
     SymbolRegistry registry_data;
-    Instances types!;
-    Instances attributes!;
+    Interner values;
     list.ArrayList<Name> names!;
     list.ArrayList<Signature> signatures!;
     InternIndex operations! = InternIndex();
@@ -402,8 +466,7 @@ public struct Context: Movable {
     public init(self) {
         self.dialects = list.ArrayList<Name>();
         self.registry_data = SymbolRegistry();
-        self.types = Instances();
-        self.attributes = Instances();
+        self.values = Interner();
         self.names = list.ArrayList<Name>();
         self.signatures = list.ArrayList<Signature>();
         self.prototypes = list.ArrayList<OperationName>();
@@ -426,21 +489,23 @@ public struct Context: Movable {
         return item.owner == package_key && string.equal(item.text.bytes(), name);
     }
 
-    public Type intern_type(Self&! self, Dialect dialect, UInt8[]& name) {
+    public Interner& interner(self) { return self.values$.ref(); }
+
+    public Type intern_type(self, Dialect dialect, UInt8[]& name) {
         Parameter[0] empty = [];
-        return self.intern_type(dialect, name, empty[..]);
+        return self.values.intern_type(dialect, name, empty[..]);
     }
 
-    public Type intern_type(Self&! self, Dialect dialect, UInt8[]& name, Parameter[]& args) {
-        return Type(index = self.types.get_or_add(dialect, name, args));
+    public Type intern_type(self, Dialect dialect, UInt8[]& name, Parameter[]& args) {
+        return self.values.intern_type(dialect, name, args);
     }
 
-    public Attribute attribute(Self&! self, Dialect dialect, UInt8[]& name, Parameter[]& args) {
-        return Attribute(index = self.attributes.get_or_add(dialect, name, args));
+    public Attribute attribute(self, Dialect dialect, UInt8[]& name, Parameter[]& args) {
+        return self.values.attribute(dialect, name, args);
     }
 
-    public Parameter[]& arguments(self, Type t) { return self.types.arguments(t.index); }
-    public Parameter[]& arguments(self, Attribute attr) { return self.attributes.arguments(attr.index); }
+    public Parameter[]& arguments(self, Type t) { return self.values.arguments(t); }
+    public Parameter[]& arguments(self, Attribute attr) { return self.values.arguments(attr); }
 
     public SymbolRegistry& registry(self) { return self.registry_data$.ref(); }
     public SymbolTable& symbol_table(self) { return self.registry_data.symbol_table(); }
@@ -547,7 +612,7 @@ public struct Context: Movable {
         return true;
     }
 
-    public Int attribute_count(self) { return self.attributes.entries.len(); }
+    public Int attribute_count(self) { return self.values.attribute_count(); }
     public Int operation_count(self) { return self.signatures.len(); }
 
     #doc
@@ -596,11 +661,11 @@ public struct Context: Movable {
         return self.names.ref_at(self.signature(name).family).text.bytes();
     }
     public UInt8[]& dialect_name(self, Dialect dialect) { return self.dialects.ref_at(dialect.index).text.bytes(); }
-    public UInt8[]& type_name(self, Type t) { return self.types.name(t.index).text.bytes(); }
+    public UInt8[]& type_name(self, Type t) { return self.values.type_name(t); }
     public UInt8[]& symbol_name(self, Symbol symbol) { return self.registry_data.symbol_name(symbol); }
-    public UInt8[]& attribute_name(self, Attribute attr) { return self.attributes.name(attr.index).text.bytes(); }
-    public Dialect dialect_of(self, Type t) { return Dialect(index = self.types.name(t.index).owner); }
-    public Dialect dialect_of(self, Attribute attr) { return Dialect(index = self.attributes.name(attr.index).owner); }
+    public UInt8[]& attribute_name(self, Attribute attr) { return self.values.attribute_name(attr); }
+    public Dialect dialect_of(self, Type t) { return self.values.dialect_of(t); }
+    public Dialect dialect_of(self, Attribute attr) { return self.values.dialect_of(attr); }
 }
 
 /// 同一轮替换同时生效。直接命中的目标作为最终结果，不再对它递归替换。
@@ -647,36 +712,36 @@ public struct Substitution: Movable {
         return true;
     }
 
-    public Type apply(Self&! self, Context&! ctx, Type t) {
+    public Type apply(Self&! self, Context& ctx, Type t) { return self.apply(ctx.interner(), t); }
+    public Attribute apply(Self&! self, Context& ctx, Attribute a) { return self.apply(ctx.interner(), a); }
+
+    public Type apply(Self&! self, Interner& values, Type t) {
         if self.lookup(t) is .some(found) { return found; }
-        Type result = Type(index = self.rebuild(ctx, true, t.index));
+        _ result = Type(index = self.rebuild(values, true, t.index, values.arguments(t)));
         self.types.set(t.index, result);
         return result;
     }
 
-    public Attribute apply(Self&! self, Context&! ctx, Attribute attr) {
+    public Attribute apply(Self&! self, Interner& values, Attribute attr) {
         if self.attributes.get(attr.index) is .some(found) { return found$.get(); }
-        Attribute result = Attribute(index = self.rebuild(ctx, false, attr.index));
+        _ result = Attribute(index = self.rebuild(values, false, attr.index, values.arguments(attr)));
         self.attributes.set(attr.index, result);
         return result;
     }
 
-    Int rebuild(Self&! self, Context&! ctx, Bool is_type, Int index) {
-        Instance row = if is_type { ctx.types.entries.get(index) } else { ctx.attributes.entries.get(index) };
-        if (row.count == 0) { return index; }
-        small.SmallVector<Parameter> args! = small.SmallVector<Parameter>(row.count);
+    Int rebuild(Self&! self, Interner& values, Bool is_type, Int index, Parameter[]& source) {
+        if (source.length == 0) { return index; }
+        small.SmallVector<Parameter> args! = small.SmallVector<Parameter>(source.length);
         Bool changed! = false;
-        for Int n in 0..row.count {
-            Parameter old = if is_type { ctx.types.argument(row, n) } else { ctx.attributes.argument(row, n) };
+        for old in source {
             Parameter next! = old;
-            if old is .type_ref(t) { next = .type_ref(self.apply(ctx, t)); }
-            if old is .attribute(attr) { next = .attribute(self.apply(ctx, attr)); }
+            if old is .type_ref(t) { next = .type_ref(self.apply(values, t)); }
+            if old is .attribute(attr) { next = .attribute(self.apply(values, attr)); }
             if (next != old) { changed = true; }
             args.add(next);
         }
         if (!changed) { return index; }
-        if (is_type) { return ctx.types.get_or_add(row.name, args.slice()); }
-        return ctx.attributes.get_or_add(row.name, args.slice());
+        return values.replace_arguments(is_type, index, args.slice());
     }
 
     public OperationName apply(Self&! self, Context&! ctx, OperationName name) {
