@@ -75,6 +75,12 @@ cases="$cases|fail/generic_domain_(bound|equal|owner|require|types|unused|values
 cases="$cases|run/enum_arg_(forward|identity|match|order|record|types|where|wide)"
 cases="$cases|fail/enum_arg_(bool|constraint|shadow|unknown|wrong)"
 cases="$cases|const_shape_[^/]*|run/const_nominal|fail/const_nominal_(argument|count|owner)"
+cases+="|run/const_product_(bytes|text)|run/where_shape_(string|named_string|suffix|direct_float|floating)"
+cases+="|run/(specialization_static_bytes|specialization_float|const_param_character|comptime_template_scalar)"
+cases+="|run/(literal_byte|floating|float_(casts|infinity|nan|negative|overflow|special|underflow)|overload_numeric)"
+cases+="|fail/float_(compound|main|mixed|mod|not|shift)|fail/literal_(arith|byte_variable|cast|non_ascii|wide_byte)"
+cases+="|run/sentinel_product_(argument|constant|empty|float|identity|layout|local|nested|slice|tag|tuple)"
+cases+="|fail/sentinel_product_(argument_mismatch|move|nominal|value)"
 cases="$cases|run/const_product_(array|dependent|empty|equal|identity|index|mixed|nested"
 cases+="|nominal|record|shadow|tail|tuple)"
 cases="$cases|fail/const_product_(element|length|mismatch|runtime|type)"
@@ -290,7 +296,7 @@ cases="$cases|generic/run/const_generic_enum_value|import/check/import_star_alia
 cases="$cases|generic/check/const_where_expected_member|generic/fail/(const_where_value_mismatch|where_const_call_pair)"
 cases="$cases|generic/run/where_dependent_named_value|generic/fail/sentinel_const_non_copyable_element"
 cases="$cases|generic/fail/where_mixed_arguments_(binding|const|type|named)"
-cases="$cases|generic/fail/where_dependent_const_pattern_(bool_as_int|type|value)"
+cases="$cases|generic/fail/where_dependent_const_pattern_(bool_as_int|type|value|float|null|string)"
 cases="$cases|generic/check/const_generic_(array_where_pattern|constraint_syntax)"
 cases="$cases|package/check/source_const_generic_(app/main|lib/cg)|package/run/source_const_generic_app/main"
 cases="$cases|generic/check/const_generic_(array_syntax|sentinel_array_syntax|value_type_arg|decl_scope)"
@@ -330,6 +336,9 @@ cases="$cases|generic/fail/(associated_type_bound_not_satisfied|missing_associat
 cases="$cases|generic/fail/(projected_associated_type_missing|trait_bound_assoc_binding_missing)"
 cases="$cases|generic/fail/(trait_companion_associated_(any|receiver|vtable)|where_trait_assoc_binding_call_mismatch)"
 cases="$cases|lifetime/check/trait_associated_lifetime_contract"
+cases+="|literal/check/string_and_char_escape_tokens|runtime/run/float16_builtin"
+cases+="|constant/run/global_const_(float|numeric_cast)|constant/fail/float_cast_(infinity|nan|overflow)"
+cases+="|generic/fail/array_count_requires_const_generic"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 # 确认语法区域、效果和字面量保留到 IR，后续语义支持由独立运行用例验证。
@@ -476,6 +485,13 @@ test "$(grep -c '^core.func.func(.*@first::@<instance' "$work/shape.core")" -eq 
 if grep -Eq 'jiang.sema[.]|core[.]generic[.]' "$work/shape.core"; then exit 1; fi
 "$JIANGC" --dump-core -o "$work/keys.core" test/rebuild/run/const_shape_identity.jiang
 test "$(grep -c '^core.func.func(.*@score::@<instance' "$work/keys.core")" -eq 3
+
+# 不同的静态地址不进入实例身份。逻辑长度和内嵌零仍参与比较。
+"$JIANGC" --dump-core -o "$work/bytes.core" test/rebuild/run/direct_ir_bytes_identity.jiang
+test "$(grep -c '^core.func.func(.*@size::@<instance' "$work/bytes.core")" -eq 3
+"$JIANGC" --dump-core -o "$work/part.core" test/rebuild/run/direct_ir_bytes_projection.jiang
+test "$(grep -c '^core.func.func(.*@read::@<instance' "$work/part.core")" -eq 1
+if grep -Eq 'jiang.sema[.]|core[.]generic[.]' "$work/bytes.core" "$work/part.core"; then exit 1; fi
 
 query=test/rebuild/run/direct_ir_type_layout.jiang
 "$JIANGC" --dump-syntax -o "$work/query.syntax" "$query"

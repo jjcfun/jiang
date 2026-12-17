@@ -340,6 +340,9 @@
 [重复形参](../../test/rebuild/fail/extension_repeated.jiang)必须绑定到同一类型。
 [重载](../../test/rebuild/run/direct_ir_extend_priority.jiang)在能接受实参的候选里依次优先选择
 固有方法、具体扩展和泛型扩展。同级候选按普通重载规则选择。
+[依赖接收者的扩展选择](../../test/rebuild/run/specialization_extension_float.jiang)尚未完成。
+当数组长度在实例化时才确定，模板阶段选中的泛型方法可能遮蔽届时才适用的具体扩展。
+0.6.1 和当前入口在该例的第 27 行都触发断言。需要保留调用点的候选和字面量信息，按实例重新试配。
 
 [数组类型调用与下标调用](../../test/rebuild/run/direct_ir_static_array.jiang)共用下标语法，语义方言先查值绑定。
 匹配扩展目标时连同类型一起捕获[长度](../../test/rebuild/run/pattern_length.jiang)和
@@ -405,7 +408,9 @@
 [转发后违反等式](../../test/rebuild/fail/const_param_relay.jiang)和
 [初值违反不等条件](../../test/rebuild/fail/direct_ir_predicate_named.jiang)的调用。
 新入口遵循[语言设计](../language-design.md)的常量绑定规则，在调用处报告 `generic_constraint_not_satisfied`。
-浮点、字符串和可选值的常量模式仍待接入。
+未定型模式在实际常量上匹配。[浮点](../../test/lang/generic/fail/where_dependent_const_pattern_float.jiang)
+按实参位宽舍入，[字节串](../../test/rebuild/run/where_shape_named_string.jiang)比较解码内容，
+[空值](../../test/rebuild/run/sentinel_variant_pattern.jiang)检查可选值的活动分支。
 
 ### Trait 默认方法
 
@@ -502,7 +507,15 @@ JIL 验证阶段残留未绑定的 `T`，新入口返回 42。其余 6 项的检
 字符串默认借用零结尾静态存储，类型为 `UInt8[:0]&`。期望 `UInt8[]&` 时可直接生成普通切片。
 [同内容字面量](../../test/rebuild/run/direct_ir_assert_bytes.jiang)共享只读全局符号，长度为解码后的
 UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数。可写零结尾消息通过共享重借用传入。
-编译期断言仍待接入求值流程，字符串到裸指针和定长数组的转换尚未覆盖。
+显式期望同长度的零哨兵字节数组时读取数组值。字符串到裸指针仍待接入。
+
+[常量数据转换](../../src/compiler/rebuild/constant_data.jiang)只在绑定泛型实参时将静态切片转成字节内容。
+普通初值保留原地址。读取实参时，实例计划按需生成只读存储和切片借用，随后继续处理剩余调用。
+[静态投影](../../test/rebuild/run/direct_ir_bytes_projection.jiang)先定位根下的数组，再截取逻辑区间。
+[实例键](../../test/rebuild/run/direct_ir_bytes_identity.jiang)区分空串、内嵌零和实际长度，
+相同类型和内容的切片可以来自不同存储。[可写切片](../../test/rebuild/fail/direct_ir_bytes_mutable.jiang)
+不能声明为常量形参。0.6.1 放行了将字符串字面量绑定到可写切片的例子。
+新入口遵循[字符串存储规则](../jiang.md)，只为静态字节提供只读视图。
 
 ### 接收者与旧版的差异
 
@@ -580,12 +593,19 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 普通用户模块中的同名记录不具备该身份。语言入口登记具体结构体，生成任务的执行与 Provider 契约仍待接入。
 外部声明可用 `@link_symbol` 绑定不同于源码的链接名。带函数体的自定义链接名、普通异步函数仍未接入。
 
-[整数转换规则](../../src/compiler/dialect/jiang/sema/integers.jiang)在类型确定后直接生成
+[数值转换规则](../../src/compiler/dialect/jiang/sema/numeric.jiang)在类型确定后直接生成
 `core.arith` 和 `core.cf`。普通运算和复合赋值共用检查，左侧位置只求值一次，写回发生在成功路径。
 除余拒绝零除数以及有符号最小值与负一的组合。移位量可以有不同位宽，先用原位宽作无符号比较，
 通过后才转成左值类型。短路跳过右侧时也跳过这些检查。
 0.6.1 拒绝部分跨位宽的复合移位和 `UInt8 all = ~0`。新入口沿用[语言文档](../jiang.md)的整数位运算规则，
 普通移位和复合移位都保留左值类型。
+
+[浮点字面量](../../test/rebuild/run/direct_ir_numeric_context.jiang)无上下文时默认双精度。
+重载试配优先单精度，显式标注按目标精度舍入。浮点负号和 `to_bits()` 保留负零。
+[浮点转整数](../../test/rebuild/run/float_casts.jiang)在生成转换指令前检查向零截断的有效域。
+[字符常量](../../test/rebuild/run/const_param_character.jiang)使用独立标签和 UInt32 存储。
+[字节上下文](../../test/rebuild/run/literal_byte.jiang)只接受 ASCII 字符字面量。
+
 元组字段名保留在类型注解中，供生命周期契约使用。单元素类型与元素共用类型和存储，
 多元素按字段顺序生成 `core.aggregate.tuple`。解构与常量下标共用字段提取，忽略的字段不生成提取操作。
 `_` 按右值推导局部类型，绑定自身的 `!` 决定是否可以重新赋值。
