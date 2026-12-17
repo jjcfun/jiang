@@ -39,7 +39,7 @@ UInt8[]& arg(process.ProgramArguments args, Int i) { return args.argument(i)[..]
 Bool emit_program(
     convert.Pipeline&! p, reachability.Program&! program, ir.Symbol? selected, Int root_file, std.StringBuilder&! text,
     diagnostic.DiagnosticStore&! diagnostics, sources.SourceStore&! files, evaluations.Requests&! roots,
-    Bool&! unaligned
+    sema.applications.Bindings&! bindings, Bool&! unaligned
 ) {
     guard selected is .some(entry) && program.definition_index(entry) is .some(root) else {
         return stages.report(diagnostics, ir.Location(source = root_file, start = 0, length = 0),
@@ -54,7 +54,7 @@ Bool emit_program(
         _ site = ir.Location(source = root_file, start = 0, length = 0);
         if (!stages.prepare(p, program, index, site, diagnostics)) { return false; }
         if (!roots.bind(p, program.body(index), diagnostics)) { return false; }
-        if program.scan(p, index) is .some(loc) {
+        if program.scan(p, index, bindings) is .some(loc) {
             return stages.report(diagnostics, loc, "missing_definition", "no runtime definition for referenced symbol");
         }
     }
@@ -122,32 +122,43 @@ Bool lower(
             text.append(ir.format_body(p.ctx$.ref(), item).bytes());
             continue;
         }
-        _ result = try requests.item(p.ctx$.mut_ref(), p.resolution$.mut_ref(), ops, item) catch issue {
-            return stages.report(diagnostics, issue.location, issue.code, issue.code);
-        };
-        guard result is .some(decl) else { continue; }
-        if (mode == .signatures) {
-            decl.dump(p.ctx$.ref(), text);
-            continue;
+        while true {
+            sema.signatures.Declaration? result = try requests.item(
+                p.ctx$.mut_ref(), p.resolution$.mut_ref(), ops, item) catch issue {
+                if (requests.waiting() == null) {
+                    return stages.report(diagnostics, issue.location, issue.code, issue.code);
+                }
+                guard roots.resolve_layout(p, ops, input, functions$.mut_ref(), requests$.mut_ref(),
+                    diagnostics) else { return false; }
+                continue;
+            };
+            if result is .some(decl) {
+                if (mode == .signatures) { decl.dump(p.ctx$.ref(), text); break; }
+                if (functions.add(p, pass, requests$.mut_ref(), decl, item, diagnostics, true)) { break; }
+                if (requests.waiting() == null) { return false; }
+            } else if (requests.waiting() == null) { break; }
+            guard roots.resolve_layout(p, ops, input, functions$.mut_ref(), requests$.mut_ref(),
+                diagnostics) else { return false; }
         }
-        if (!functions.add(p, pass, requests$.mut_ref(), decl, item, diagnostics)) { return false; }
     }
-    _ visible = functions.len();
-    if (evaluate && selected != null
-        && !functions.dependencies(p, ops, requests$.mut_ref(), input, diagnostics)) { return false; }
+    while evaluate && selected != null && !functions.dependencies(p, ops, requests$.mut_ref(), input, diagnostics) {
+        guard requests.waiting() != null && roots.resolve_layout(p, ops, input, functions$.mut_ref(),
+            requests$.mut_ref(), diagnostics) else { return false; }
+    }
     _ count = functions.len();
     if (!functions.check(p, ops, requests$.mut_ref(), input, diagnostics)) { return false; }
     for Int i in 0..count {
-        if (checking && !evaluate) { break; }
+        if (mode == .signatures || checking && !evaluate) { break; }
         _ item! = functions.take(i);
-        if (i < visible && selected != null && item.generic && !item.nested
+        if (item.direct && selected != null && item.generic && !item.nested
             && (mode == .core_ir || mode == .llvm_ir)) {
             return stages.report(diagnostics, item.body.location(item.body.root()), "unbound_generic_parameter",
                 "select a concrete caller or dump the generic semantic IR");
         }
         if (!item.finish(p, diagnostics)) { return false; }
         _ body! = item.body$.move();
-        if (i < visible && !checking && mode != .runtime && !(item.evaluation != null && mode == .llvm_ir)
+        if ((selected == null || item.direct) && !checking && mode != .runtime
+            && !(item.evaluation != null && mode == .llvm_ir)
             && (!(item.nested || item.generic) || mode == .sema_ir)) {
             if (evaluate && mode != .sema_ir) {
                 ir.Replacement[0] empty = [];
@@ -157,11 +168,7 @@ Bool lower(
             } else if (!stages.dump_checked(p, body$.mut_ref(), mode, text, diagnostics)) { return false; }
             if (!evaluate) { continue; }
         }
-        if (item.generic && item.nested) { program.templates.add_region(p.ctx$.ref(), p.source.call, body); }
-        else if item.evaluation is .some(signature) { roots.add(p.ctx$.ref(), signature, body); }
-        else if (item.generic && body.block_count() > 0) {
-            program.templates.add(p.ctx$.ref(), p.source.call, body);
-        } else { program.add_function(p.ctx$.ref(), body); }
+        roots.register(p, program$.mut_ref(), body, item.generic, item.nested, item.evaluation);
     }
     if selected == null && mode != .syntax_ir
         && requests.check_exports(p.ctx$.ref(), p.resolution$.ref()) is .some(issue) {
@@ -182,8 +189,8 @@ Bool lower(
         text.append(ir.format_body(p.ctx$.ref(), graph).bytes());
     }
     if (mode != .runtime && !evaluate) { return true; }
-    program.layouts = requests.finish(program.templates$.mut_ref());
-    if (!roots.run(p, program$.mut_ref(), diagnostics, concrete)) { return false; }
+    _ bindings! = requests.bindings();
+    if (!roots.run(p, program$.mut_ref(), diagnostics, bindings$.mut_ref(), concrete)) { return false; }
     for Int i in 0..dumps.len() {
         ir.Body&! body = dumps.mut_ref_at(i);
         if (!roots.bind(p, body, diagnostics) || !stages.lower_core(p, body, diagnostics, results.get(i))
@@ -191,7 +198,7 @@ Bool lower(
     }
     for Int i in 0..roots.instances.len() {
         _ signature = roots.instances.get(i);
-        guard program.resolve(p, signature) is .some(index) else {
+        guard program.resolve(p, bindings$.mut_ref(), signature) is .some(index) else {
             return stages.report(diagnostics, ir.Location(source = root_file, start = 0, length = 0),
                 "invalid_specialization", "cannot dump generic instance");
         }
@@ -203,7 +210,8 @@ Bool lower(
     }
     if (mode != .runtime) { return true; }
     _ entry = p.resolution.program_entry(p.ctx$.ref());
-    return emit_program(p, program$.mut_ref(), entry, root_file, text, diagnostics, files, roots$.mut_ref(), unaligned);
+    return emit_program(p, program$.mut_ref(), entry, root_file, text, diagnostics, files, roots$.mut_ref(),
+        bindings$.mut_ref(), unaligned);
 }
 
 public Int run(process.ProgramArguments args) {

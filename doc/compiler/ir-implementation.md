@@ -87,7 +87,18 @@
 [参数化数组](../../test/rebuild/run/const_param_array.jiang)的长度在语义方言中保留为 `Int` 常量形参，
 由显式实参或已有数组类型确定。绑定后按目标的元素步长验证容量，再生成 `core.aggregate.array`。
 0.6.1 在部分调用上要求显式长度，也拒绝读取数组的 `.length`。新入口支持两者。
-从具名常量初值取得数组布局、嵌套数组推导及符号哨兵仍待补齐。
+嵌套数组推导及符号哨兵仍待补齐。
+
+[模块常量作为长度](../../test/rebuild/run/direct_ir_layout_forward.jiang)时，语义转换按符号请求初值，
+用已检查的 IR 求值，确认结果是非负的 `Int` 后恢复原声明。布局和 Trait 实现表由语义阶段持有，
+求值与运行期实例规划只在使用时借用。请求可以[嵌套](../../test/rebuild/run/direct_ir_layout_chain.jiang)，
+[重试](../../test/rebuild/run/direct_ir_layout_reuse.jiang)沿用原有声明和局部求值区域的符号。
+局部同名绑定遮蔽模块常量，局部常量本身用于布局仍待支持。
+
+0.6.1 也拒绝[布局环](../../test/rebuild/fail/direct_ir_layout_cycle.jiang)，首条诊断为
+`recursive_const_initializer`，新入口在长度引用处报告 `comptime_dependency_cycle`。
+[无关初值](../../test/rebuild/fail/direct_ir_layout_unrelated.jiang)的未定义调用在完整检查中由
+`unresolved_value` 改报 `unknown_function`，单函数转换不加载该初值。
 
 长度未知时，所有权分析按元素的借用位置汇总所有下标的来源。绑定后，
 [返回单个引用](../../test/rebuild/fail/direct_ir_const_array_escape.jiang)会在调用方合并所有候选来源。

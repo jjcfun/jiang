@@ -2,6 +2,7 @@
     调度已检查的求值区域。嵌套请求按需暂停和恢复，共享可达实例，只有闭合的 IR 属性可以跨请求复用。
 #end
 
+alias syntax = import "../dialect/jiang/syntax";
 alias sema = import "../dialect/jiang/sema";
 alias ir = import "../ir";
 alias mem = import "../dialect/core/mem";
@@ -39,7 +40,18 @@ public struct Requests: Movable {
     evaluate.Values values! = evaluate.Values();
     map.WyHashMap<Int, Int> indices! = map.WyHashMap<Int, Int>();
 
-    public Void add(Self&! self, ir.Context& ctx, ir.Attribute signature, ir.Body body, Bool deferred = false) {
+    public Void register(
+        Self&! self, convert.Pipeline& p, reachability.Program&! program, ir.Body body,
+        Bool generic, Bool nested, ir.Attribute? evaluation
+    ) {
+        if (generic && nested) { program.templates.add_region(p.ctx$.ref(), p.source.call, body); }
+        else if evaluation is .some(signature) { self.add(p.ctx$.ref(), signature, body); }
+        else if (generic && body.block_count() > 0) {
+            program.templates.add(p.ctx$.ref(), p.source.call, body);
+        } else { program.add_function(p.ctx$.ref(), body); }
+    }
+
+    Void add(Self&! self, ir.Context& ctx, ir.Attribute signature, ir.Body body, Bool deferred = false) {
         _ symbol = func.symbol(ctx, signature)$.some();
         self.indices.set(symbol.index, self.roots.len());
         self.roots.add(Root(symbol = symbol, body = body, deferred = deferred,
@@ -67,7 +79,7 @@ public struct Requests: Movable {
 
     Bool specialize(
         Self&! self, convert.Pipeline&! p, reachability.Program&! program, diagnostic.DiagnosticStore&! diagnostics,
-        Bool concrete
+        sema.applications.Bindings&! bindings, Bool concrete
     ) {
         if (!concrete && !program.templates.has_regions()) { return true; }
         _ calls! = list.ArrayList<ir.Attribute>();
@@ -84,13 +96,13 @@ public struct Requests: Movable {
             if (seen.has(target.index)) { continue; }
             seen.set(target.index, true);
             pending.clear();
-            if (!program.templates.dependencies(p.ctx$.mut_ref(), program.layouts$.mut_ref(), target,
+            if (!program.templates.dependencies(p.ctx$.mut_ref(), bindings, target,
                 calls$.mut_ref(), pending$.mut_ref())) { continue; }
             if (concrete) { self.instances.add(target); }
             for region in pending.slice() {
                 _ source = program.templates.get(region).body$.ref();
                 _ loc = source.location(source.root());
-                guard program.templates.plan(p.ctx$.mut_ref(), program.layouts$.mut_ref(), target, region)
+                guard program.templates.plan(p.ctx$.mut_ref(), bindings, target, region)
                     is .some(index, plan) && p.instantiate(program.templates.get(index), plan$.ref()) is .some(item)
                     else { return stages.report(diagnostics, loc, "invalid_specialization", "invalid initializer"); }
                 ir.Body body! = item;
@@ -112,16 +124,18 @@ public struct Requests: Movable {
 
     public Bool run(
         Self&! self, convert.Pipeline&! p, reachability.Program&! program, diagnostic.DiagnosticStore&! diagnostics,
-        Bool concrete
+        sema.applications.Bindings&! bindings, Bool concrete
     ) {
-        if (!self.specialize(p, program, diagnostics, concrete)) { return false; }
+        if (!self.specialize(p, program, diagnostics, bindings, concrete)) { return false; }
         _ stack! = list.ArrayList<Task>();
         _ fields! = list.ArrayList<UInt64>();
         for Int i in 0..self.roots.len() {
             if (self.values.has(self.roots.ref_at(i).symbol.index)) { continue; }
             if (!self.push(p, i, 0, stack$.mut_ref(), diagnostics)) { return false; }
             while !stack.empty() {
-                if (!self.advance(p, program, stack$.mut_ref(), fields$.mut_ref(), diagnostics)) { return false; }
+                if (!self.advance(p, program, bindings, stack$.mut_ref(), fields$.mut_ref(), diagnostics)) {
+                    return false;
+                }
             }
         }
         if (concrete && !self.roots.empty()) {
@@ -139,7 +153,8 @@ public struct Requests: Movable {
 
     Bool advance(
         Self&! self, convert.Pipeline&! p, reachability.Program&! program,
-        list.ArrayList<Task>&! stack, list.ArrayList<UInt64>&! fields, diagnostic.DiagnosticStore&! diagnostics
+        sema.applications.Bindings&! bindings, list.ArrayList<Task>&! stack,
+        list.ArrayList<UInt64>&! fields, diagnostic.DiagnosticStore&! diagnostics
     ) {
         _ top = stack.len() - 1;
         Task&! task = stack.mut_ref_at(top);
@@ -202,7 +217,7 @@ public struct Requests: Movable {
             return stages.report(diagnostics, loc, code, code);
         }
         guard func.linkage(p.ctx$.ref(), signature) == null
-            && program.resolve(p, signature) is .some(index) else {
+            && program.resolve(p, bindings, signature) is .some(index) else {
             return stages.report(diagnostics, loc, "comptime_call_not_supported", "expected a definition");
         }
         if (!stages.prepare(p, program, index, loc, diagnostics)) { return false; }
@@ -276,6 +291,54 @@ public struct Requests: Movable {
             }
         }
         return true;
+    }
+
+    /// 布局依赖只沿实际请求的定义前进。挂起时保留符号和引用位置，重新绑定仍然使用原语法 IR。
+    public Bool resolve_layout(
+        Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, list.ArrayList<ir.Body>& input,
+        stages.Functions&! functions,
+        sema.signatures.Requests&! requests, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        _ stack! = list.ArrayList<(ir.Symbol symbol, ir.Location site)>();
+        _ active! = map.WyHashMap<Int, Bool>();
+        while true {
+            if requests.suspend() is .some(next) {
+                if (active.has(next.symbol.index)) {
+                    stages.report(diagnostics, next.site, "comptime_dependency_cycle", "recursive layout dependency");
+                    return false;
+                }
+                active.set(next.symbol.index, true);
+                stack.add((next.symbol, next.site));
+            }
+            if (stack.empty()) { return true; }
+            _ task = stack.last();
+            if (!functions.dependencies(p, ops, requests, input, diagnostics, task[0])
+                || !functions.check(p, ops, requests, input, diagnostics)) {
+                if (requests.waiting() != null) { continue; }
+                return false;
+            }
+            // 尚在使用的语义定义不原位下降。只克隆本次依赖闭包，复用已检查的模板和目标布局。
+            _ program! = reachability.Program();
+            _ roots! = Requests();
+            for index in functions.closure.slice() {
+                _ item! = functions.snapshot(p.ctx$.mut_ref(), index);
+                if (!item.finish(p, diagnostics)) { return false; }
+                roots.register(p, program$.mut_ref(), item.body$.move(), item.generic, item.nested, item.evaluation);
+            }
+            _ bindings! = requests.bindings();
+            if (!roots.run(p, program$.mut_ref(), diagnostics, bindings$.mut_ref(), false)) { return false; }
+            guard roots.indices.get(task[0].index) is .some(index)
+                && roots.values.get(task[0].index) is .some(value)
+                && requests.publish_length(p.ctx$.ref(), task[0], roots.roots.ref_at(index$.get()).result, value$.get())
+                else {
+                    stages.report(diagnostics, task[1], "const_generic_arg_not_const", "expected a nonnegative Int");
+                    return false;
+                }
+            self.values.set(task[0].index, value$.get());
+            active.remove(task[0].index);
+            stack.pop();
+        }
+        return false;
     }
 }
 

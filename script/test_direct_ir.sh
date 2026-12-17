@@ -233,6 +233,7 @@ cases="$cases|generic/fail/(const_generic_param_type_position|conflicting_const_
 cases="$cases|constant/fail/local_const_generic_runtime"
 cases="$cases|constant/run/local_const_generic_argument|generic/run/const_generic_(forwarding|array_param_identity)"
 cases="$cases|constant/run/(comptime_block_generic|local_const_generic(_aggregate|_array|_closed)?)"
+cases+="|constant/fail/const_array_(negative|bool|runtime_shadow)"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 
 # 求值和运行期共用泛型定义。只在求值时调用的函数和布尔实例都不应发射。
@@ -298,6 +299,19 @@ grep -Fq 'jiang.sema.const_read()' "$work/array.sema"
 "$JIANGC" --dump-core -o "$work/array.core" "$array"
 grep -Fq '!core.aggregate.array<' "$work/array.core"
 if grep -Eq 'jiang.sema.array|const_read|const_param' "$work/array.core"; then exit 1; fi
+
+layout=test/rebuild/run/direct_ir_layout_forward.jiang
+"$JIANGC" --dump-signatures -o "$work/layout.sig" "$layout"
+grep -Fq 'Int last(Int[count] a)' "$work/layout.sig"
+if grep -Eq 'func\.|initializer' "$work/layout.sig"; then exit 1; fi
+"$JIANGC" --dump-resolution -o "$work/layout.graph" "$layout"
+grep -Fq '!core.aggregate.array<' "$work/layout.graph"
+if grep -Fq 'jiang.sema.request(' "$work/layout.graph"; then exit 1; fi
+"$JIANGC" --dump-core --function main -o "$work/layout.core" test/rebuild/run/direct_ir_layout_chain.jiang
+grep -Fq '!core.aggregate.array<' "$work/layout.core"
+if grep -Eq '@compute|@inner|@outer' "$work/layout.core"; then exit 1; fi
+"$JIANGC" --dump-core --function main -o "$work/isolated.core" test/rebuild/fail/direct_ir_layout_unrelated.jiang
+grep -Fq '@main' "$work/isolated.core"
 
 fold=test/rebuild/run/direct_ir_const.jiang
 "$JIANGC" --dump-sema -o "$work/fold.sema" "$fold"
