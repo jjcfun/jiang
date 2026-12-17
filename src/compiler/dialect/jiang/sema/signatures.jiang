@@ -1142,13 +1142,14 @@ public enum ResolvedValue: Copyable {
     function(ir.Symbol first),
     method(ir.Type base, ir.Attribute name),
     constant(ir.Attribute signature, Int length),
-    storage(ir.Attribute signature, Int length, Bool writable),
+    storage(mem.Global binding, Int length),
     variant(ir.Type t, enums.Member item),
 }
 
 public enum IterationMethod { make, next, pointer, length }
 
 public enum Callee: Copyable {
+    stored_pointer(mem.Global binding, ir.Type pointer),
     float_bits(ir.Type t),
     contiguous(ir.Type base, Bool pointer),
     variant(ir.Type t, enums.Member item),
@@ -1853,6 +1854,25 @@ public struct Requests: Movable {
         return signature;
     }
 
+    @life()
+    mem.Global@Issue storage_binding(
+        self, ir.Context&! ctx, members.Resolution&! resolution, Header header, ir.Attribute signature,
+        ir.Location site
+    ) {
+        if (header.method.external() || header.method.link_name != null) {
+            _ label = header.method.link_name ?? header.method.name;
+            _ name = ir.symbol_name_attr(ctx, ctx.attribute_name(label));
+            guard resolution.external_signature(ctx, name) is .some(attr)
+                && mem.Global.decode(ctx, attr) is .some(binding)
+                else { throw Issue(location = site, code = "conflicting_link_symbol"); }
+            return binding;
+        }
+        _ t = func.component(ctx, signature, 0)$.some();
+        _ address = place.reference(ctx, place.dialect(ctx), t);
+        return mem.Global(symbol = header.symbol, address = address,
+            writable = header.method.writable_storage);
+    }
+
     /// 类型成员取值只解析前缀。读取无载荷枚举成员不需要伪造函数声明。
     @life()
     public ResolvedValue@Issue member_value(
@@ -1870,7 +1890,9 @@ public struct Requests: Movable {
         if target is .constant(header, length) {
             _ decl = try self.signature(ctx, resolution, header) catch issue { throw issue; };
             if (header.method.evaluation == source.Evaluation.storage) {
-                return .storage(decl.signature, length, header.method.writable_storage);
+                _ binding = try self.storage_binding(ctx, resolution, header, decl.signature, site)
+                    catch issue { throw issue; };
+                return .storage(binding, length);
             }
             return .constant(decl.signature, length);
         }
@@ -1904,7 +1926,18 @@ public struct Requests: Movable {
         ir.Location site, ir.Symbol? scope = null
     ) {
         _ target = try self.index.lookup(ctx, resolution, path, site, scope) catch issue { throw issue; };
-        if target is .constant(_, _) { throw Issue(location = site, code = "callee_not_function"); }
+        if target is .constant(header, length) {
+            if (length == path.length && header.method.evaluation == source.Evaluation.storage) {
+                _ decl = try self.signature(ctx, resolution, header) catch issue { throw issue; };
+                _ t = func.component(ctx, decl.signature, 0)$.some();
+                if (func.is_pointer(ctx, t)) {
+                    _ binding = try self.storage_binding(ctx, resolution, header, decl.signature, site)
+                        catch issue { throw issue; };
+                    return Targets(direct = Callee.stored_pointer(binding, t));
+                }
+            }
+            throw Issue(location = site, code = "callee_not_function");
+        }
         if target is .function(header) {
             _ result! = Targets();
             if self.family(ctx, resolution, header.symbol, site, null, true, result$.mut_ref()) is .some(issue) {
@@ -2537,7 +2570,8 @@ public struct Requests: Movable {
         ir.Attribute? publish! = null;
         // C ABI 和外部块默认要求 unsafe。普通 extern 保留声明的调用权限。
         _ restricted = method.requires_unsafe || method.form == .external_c || method.form == .external_block;
-        if (method.external()) {
+        _ storage = method.evaluation == source.Evaluation.storage;
+        if (method.external() || storage && method.link_name != null) {
             _ label = method.link_name ?? method.name;
             _ name = ir.symbol_name_attr(ctx, ctx.attribute_name(label));
             if (string.equal(ctx.attribute_name(label), "main")) {
@@ -2545,16 +2579,25 @@ public struct Requests: Movable {
             }
             if resolution.external_signature(ctx, name) is .some(prior) {
                 // 链接名共享 ABI。调用权限仍由各自声明决定。
-                if (func.arity(ctx, prior) != inputs.len() || func.component(ctx, prior, 0) != result
-                    || func.contract(ctx, prior) != contract) {
-                    throw Issue(location = loc, code = "conflicting_link_symbol");
-                }
-                for Int i in 0..inputs.len() {
-                    if (func.component(ctx, prior, i + 1) != inputs.get(i)) {
+                if storage {
+                    guard mem.Global.decode(ctx, prior) is .some(binding) && binding.external() && method.external()
+                        && binding.writable == method.writable_storage
+                        && mem.element_type(ctx, binding.address) == result
+                        else { throw Issue(location = loc, code = "conflicting_link_symbol"); }
+                    link = binding.link;
+                } else {
+                    if (func.symbol(ctx, prior) == null || func.arity(ctx, prior) != inputs.len()
+                        || func.component(ctx, prior, 0) != result
+                        || func.contract(ctx, prior) != contract) {
                         throw Issue(location = loc, code = "conflicting_link_symbol");
                     }
+                    for Int i in 0..inputs.len() {
+                        if (func.component(ctx, prior, i + 1) != inputs.get(i)) {
+                            throw Issue(location = loc, code = "conflicting_link_symbol");
+                        }
+                    }
+                    link = func.linkage(ctx, prior);
                 }
-                link = func.linkage(ctx, prior);
             } else {
                 publish = name;
                 if (string.equal(ctx.symbol_name(header.symbol), ctx.attribute_name(label))) {
@@ -2568,10 +2611,18 @@ public struct Requests: Movable {
             }
         }
         _ signature = func.signature(ctx, header.symbol, result, inputs.slice(),
-            requires_unsafe = restricted, link = link, contract = contract);
-        if (link != null) {
+            requires_unsafe = restricted, link = if storage { null } else { link }, contract = contract);
+        ir.Attribute abi! = signature;
+        if link is .some(symbol) {
+            if (storage) {
+                _ address = place.reference(ctx, place.dialect(ctx), result);
+                _ binding = mem.Global(symbol = if method.external() { symbol } else { header.symbol },
+                    address = address, writable = method.writable_storage, link = symbol,
+                    exported = !method.external());
+                abi = binding.attribute(ctx);
+            }
             _ unit = ctx.intern_type(func.dialect(ctx), "unit");
-            switch self.index.linkage(ctx, signature, unit) {
+            switch self.index.linkage(ctx, abi, unit) {
                 .valid => {},
                 .reserved => { throw Issue(location = loc, code = "invalid_link_symbol"); },
                 .conflict => { throw Issue(location = loc, code = "conflicting_link_symbol"); },
@@ -2579,7 +2630,7 @@ public struct Requests: Movable {
             }
         }
         self.tasks.finish(ctx, resolution.graph$.mut_ref(), resolution.tasks, op, null, signature, header.generic);
-        if publish is .some(name) { resolution.publish_external(ctx, name, signature, loc); }
+        if publish is .some(name) { resolution.publish_external(ctx, name, abi, loc); }
         if role is .some(kind) {
             entries.publish(ctx, resolution.graph$.mut_ref(), resolution.block, resolution.tasks.entry,
                 kind, header.owner, header.symbol, loc);

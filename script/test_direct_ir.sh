@@ -199,6 +199,7 @@ cases+="|fail/iteration_raw|run/iteration_continuous"
 cases+="|run/equality_scope|fail/specialization_default(s_unused|_regions)"
 cases+="|run/closure_(binding_receiver|binding_shadow|environment|exclusive|forward|loops|nested_snapshot|overload|patterns)"
 cases+="|fail/closure_(implicit_write|result_parameter|signature)|fail/callable_escape_(array|generic|record|write)"
+cases+="|(run|fail)/foreign_global_[^/]*"
 TEST_ROOT=test/rebuild TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
 cases='type/fail/bodyless_extend_core_only|runtime/run/main_return_code|type/fail/main_parameter_not_supported|function/fail/callee_not_function'
 cases="$cases|type/check/option_type_sugar|type/fail/some_receiver_type_mismatch|lifetime/check/wrapped_field_region_binding"
@@ -457,6 +458,14 @@ cases+="|lifetime/check/callable_field_region_bindings|lifetime/fail/callable_fi
 cases+="|function/check/inline_attribute|function/fail/inline_attribute_(mode|trait_signature)"
 cases+="|type/fail/inline_attribute_struct"
 TEST_ROOT=test/lang TEST_FILTER="/($cases)\.jiang$" bash script/test.sh
+
+# 多个模块中的声明共享同一数据符号。宿主仍可更新只读外部变量。
+"$JIANGC" --dump-resolution -o "$work/data.ir" test/rebuild/run/foreign_global_paths.jiang
+test "$(grep -Fc 'jiang.sema.external() #builtin.ffi_count #core.mem.binding<' "$work/data.ir")" = 1
+"$JIANGC" --emit-llvm -o "$work/data.ll" test/rebuild/run/foreign_global_paths.jiang
+test "$(grep -Fxc '@"ffi_count" = external global i64' "$work/data.ll")" = 1
+"$JIANGC" --emit-llvm -o "$work/status.ll" test/rebuild/run/foreign_global_storage.jiang
+grep -Fxq '@"status" = external global i64' "$work/status.ll"
 
 # 独立的资源树覆盖工具链内部导入及同名显式依赖，不依赖完整标准库的语义进度。
 fixture="$work/resources"

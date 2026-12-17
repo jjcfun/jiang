@@ -217,6 +217,11 @@
 求值期间仅能取得运行期全局的地址，不能读写其内容。普通 [const 求值](../../test/rebuild/fail/static_ref_alternate.jiang)
 也不能取得该地址。发射时按声明决定存储权限，即使[首次引用](../../test/rebuild/run/direct_ir_global_identity.jiang)只读。
 
+外部数据和函数共享解析图中的链接作用域。兼容的外部数据声明共用一个 `core.mem.binding`，
+即使[跨模块使用不同名称](../../test/rebuild/fail/foreign_global_write_alias.jiang)，借用检查也能识别同一个位置。
+[静态字段引用](../../test/rebuild/run/foreign_global_record.jiang)的重定位保留链接绑定和投影路径。
+带 `@link_symbol` 的[数据定义](../../test/rebuild/run/foreign_global_export.jiang)是发射根，外部声明仅在被引用时发射。
+
 [静态切片](../../test/rebuild/run/direct_ir_const_relocation.jiang)按只读全局符号、根类型、
 字段或数组下标路径和元素区间保存。请求结束后释放本次的字段空间，读取时在当前请求中恢复地址。
 局部地址不能导出。指定上界的区间不保留数组末尾的哨兵保证，后缀保留。
