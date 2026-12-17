@@ -340,6 +340,9 @@
 在使用处按声明或可见扩展验证名义类型。[显式担保](../../test/rebuild/run/sendable_wrapper.jiang)
 只作用于指定类型。数组和切片的 `Contiguous.Element` 从元素类型获得，泛型调用按定义阶段绑定的需求符号分派。
 原生存储的 `ptr` 和 `length` 在实例化时展开，保留哨兵信息和原有借用权限。
+泛型遍历只登记编译器生成的操作。[双协议实例](../../test/rebuild/run/specialization_contiguous_dispatch.jiang)
+可在游标无需额外清理和借用时优先选择序列，显式协议调用保持原义。
+[丢弃元素](../../test/rebuild/run/direct_ir_contiguous_discard.jiang)仍推进游标，省去元素解包。
 [用户实现](../../test/rebuild/run/direct_ir_contiguous_custom.jiang)沿用普通 Trait 分派，直接调用仍优先匹配显式扩展。
 
 [标记 Trait](../../src/compiler/dialect/jiang/sema/traits.jiang)在导入解析后计算继承关系。
