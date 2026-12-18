@@ -1258,6 +1258,27 @@ grep -Fq '@unused' "$work/all.core"
 "$JIANGC" --emit-llvm -o "$work/live.ll" "$diamond"
 test "$(grep -c '^define internal ' "$work/live.ll")" = 4
 if grep -Fq '987654' "$work/live.ll"; then exit 1; fi
+# 同一声明图在常规检查和完整恢复后都应沿公开路径检查重载，私有导入不扩大接口。
+surface="$work/package_surface"
+mkdir -p "$surface"
+echo '#package { name = "surface"; root = "main.jiang"; }' > "$surface/package.jiang"
+cat > "$surface/lib.jiang" <<'END'
+struct Hidden {}
+Void reveal(Int n) {}
+public Void reveal(Hidden value) {}
+END
+for mode in --check --dump-resolution; do
+  echo 'alias lib = import "lib.jiang";' > "$surface/main.jiang"
+  "$JIANGC" "$mode" "$surface" > /dev/null
+  for edge in 'public alias lib = import "lib.jiang";' 'public alias * = import "lib.jiang";' \
+      'alias lib = import "lib.jiang"; public alias api = lib;'; do
+    echo "$edge" > "$surface/main.jiang"
+    if "$JIANGC" "$mode" "$surface" > /dev/null 2>"$work/surface.err"; then exit 1; fi
+    grep -Fxq public_api_unexported_type "$work/surface.err"
+    grep -Fq 'lib.jiang:3:' "$work/surface.err"
+  done
+done
+
 wildcard=test/rebuild/run/direct_ir_wildcard.jiang
 "$JIANGC" --dump-resolution -o "$work/wildcard" "$wildcard"
 test "$(grep -c 'jiang.sema.declared(' "$work/wildcard")" = 3

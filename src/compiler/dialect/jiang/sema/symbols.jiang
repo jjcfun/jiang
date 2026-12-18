@@ -137,8 +137,8 @@ Int verify_module(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
     guard attrs.length == 1 && ctx.dialect_of(attrs[0]).index == ctx.signature(op).dialect.index
         && string.equal(ctx.attribute_name(attrs[0]), "source_module") else { return 1; }
     _ args = ctx.arguments(attrs[0]);
-    guard args.length == 2 && args[0] is .integer(id) && id >= 0
-        && args[1] is .integer(file) && file >= 0 else { return 1; }
+    guard args.length == 3 && args[0] is .integer(id) && id >= 0 && args[1] is .integer(file)
+        && file >= 0 && args[2] is .integer(root) && root >= -1 else { return 1; }
     return 0;
 }
 
@@ -286,7 +286,7 @@ public struct Symbols: Movable {
     list.ArrayList<ir.Symbol?> scopes! = list.ArrayList<ir.Symbol?>();
     list.ArrayList<Prelude> prelude! = list.ArrayList<Prelude>();
     map.WyHashMap<Int, Int> owners! = map.WyHashMap<Int, Int>();
-    list.ArrayList<Int> modules! = list.ArrayList<Int>();
+    list.ArrayList<(Int, Int?)> modules! = list.ArrayList<(Int, Int?)>();
 
     public init(self) { self.scopes.add(null); }
 
@@ -324,26 +324,63 @@ public struct Symbols: Movable {
     }
 
     /// 只有源码模块进入解析队列。清单等其他输入仍有独立的诊断位置。
-    public Int intern_module(Self&! self, ir.Context& ctx, Int file) {
+    public Int intern_module(Self&! self, ir.Context& ctx, Int file, Int? root = null) {
         if self.owners.get(file) is .some(id) { return id$.get(); }
         self.ensure_graph(ctx);
         guard self.declarations is .some(ref _ unit!) else { assert(false); return -1; }
         // 空文件也有模块身份。文件编号可能穿插清单，不能用作用域或首条声明的位置推断。
         _ id = self.modules.len();
-        ir.Parameter[2] args = [.integer(id), .integer(file)];
+        ir.Parameter[3] args = [.integer(id), .integer(file), .integer(root ?? -1)];
         ir.Attribute[1] attrs = [ctx.attribute(ctx.signature(unit.source_module).dialect, "source_module", args[..])];
         ir.Value[0] empty = [];
         _ loc = ir.Location(source = file, start = 0, length = 0);
         unit.graph.append(ctx, unit.block, unit.source_module, empty[..], loc, attrs[..]);
         unit.publish(ctx, unit.block);
-        self.modules.add(file);
+        self.modules.add((file, root));
         self.owners.set(file, id);
         return id;
     }
 
     public Int? file_at(self, Int id) {
         if (id < 0 || id >= self.modules.len()) { return null; }
-        return self.modules.get(id);
+        return self.modules.get(id)[0];
+    }
+
+    public Int? package_root(self, Int id) {
+        if (id < 0 || id >= self.modules.len()) { return null; }
+        return self.modules.get(id)[1];
+    }
+
+    /// 只访问模块直属的值绑定。重载按首项导出，转发保留目标符号身份。
+    public Void exported_values(self, ir.Context& ctx, Int owner, list.ArrayList<ir.Symbol>&! out) {
+        guard self.declarations is .some(ref _ unit)
+            && unit.scope(self.bindings$.ref(), self.scope_at(owner)) is .some(block) else { return; }
+        _ cursor! = unit.graph.first(block);
+        while cursor is .some(op) {
+            cursor = unit.graph.next(op);
+            _ kind = unit.graph.name(op);
+            if (kind != unit.binding && kind != unit.function_header) { continue; }
+            guard ctx.arguments(unit.graph.attrs(op)[0])[0] is .symbol_ref(symbol)
+                && self.primary(symbol, owner) && self.exported(symbol) else { continue; }
+            out.add(self.original(symbol));
+        }
+    }
+
+    /// 类型绑定统一位于根块。只为公开可达的模块收集路径，保留各模块内的声明顺序。
+    public Void exported_types(
+        self, ir.Context& ctx, map.WyHashMap<Int, Bool>& visible,
+        map.WyHashMap<Int, list.ArrayList<ir.Attribute>>&! paths
+    ) {
+        guard self.declarations is .some(ref _ unit) else { return; }
+        _ cursor! = unit.graph.first(unit.block);
+        while cursor is .some(op) {
+            cursor = unit.graph.next(op);
+            if (unit.graph.name(op) != unit.type_binding) { continue; }
+            _ attrs = unit.graph.attrs(op);
+            guard type_bindings.export_owner(ctx, unit.type_binding, attrs[0]) is .some(owner)
+                && visible.has(owner) else { continue; }
+            paths.get_or_insert(owner, list.ArrayList<ir.Attribute>()).add(attrs[1]);
+        }
     }
 
     public Int? module_at(self, ir.Location loc) {
@@ -412,7 +449,7 @@ public struct Symbols: Movable {
         self.bindings.set(symbol.index, decoded);
     }
 
-    /// 模块编号和文件身份由输入层提供。可见性、别名及重载关系完全由声明操作恢复。
+    /// 模块和包入口、可见性、别名及重载关系均由绑定图恢复。
     public constraints.Formals? rebuild(Self&! self, ir.Context& ctx) {
         _ types! = list.ArrayList<nominal.Header>();
         return self.rebuild(ctx, types$.mut_ref());
@@ -429,7 +466,7 @@ public struct Symbols: Movable {
         if (ir.verify_with(ctx, unit.graph$.ref(), analyses$.mut_ref()) != null) { return null; }
         _ d = ctx.signature(unit.binding).dialect;
         _ owners! = map.WyHashMap<Int, Int>();
-        _ modules! = list.ArrayList<Int>();
+        _ modules! = list.ArrayList<(Int, Int?)>();
         _ fresh! = list.ArrayList<Slot?>();
         _ parameters! = constraints.Formals();
         _ functions! = headers.Functions();
@@ -452,8 +489,10 @@ public struct Symbols: Movable {
             if (kind == unit.source_module) {
                 _ args = ctx.arguments(attrs[0]);
                 guard unit.graph.parent_block(op) == unit.block && args[0] is .integer(id)
-                    && id == modules.len() && args[1] is .integer(file) && !owners.has(file) else { return null; }
-                modules.add(file);
+                    && id == modules.len() && args[1] is .integer(file) && !owners.has(file)
+                    && args[2] is .integer(package_file) else { return null; }
+                Int? package_root = if package_file < 0 { null } else { package_file };
+                modules.add((file, package_root));
                 owners.set(file, id);
                 continue;
             }
