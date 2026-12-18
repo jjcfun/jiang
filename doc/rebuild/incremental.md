@@ -98,6 +98,8 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 正式语义 Pass 借用 `Resolution&`，只订阅结果时借用 `RequestManager&`。
 独立任务可用 `share()` 延长请求表的寿命。句柄不授予声明图写权限。
 最后一个句柄释放时销毁请求表。当前每次编译独立建表。
+显式完整恢复时，`RequestManager.clear` 要求独占访问。仍有其他句柄、生产者或订阅者时保留原表并返回失败。
+清理成功后旧提交凭据失效，旧存储在锁外释放。此操作只用于整图恢复，局部编辑仍需按依赖校验。
 [并发用例](../../test/compiler/ir/framework/run/requests.jiang)覆盖重复认领、等待、取消、循环检测和过期发布。
 [声明检查与按需加载](../../src/compiler/dialect/jiang/sema/signatures.jiang)按声明符号共享签名。
 调用点和声明遍历都可首次生成签名。声明图与关联索引由 `Resolution` 一起保护，请求表单独同步。

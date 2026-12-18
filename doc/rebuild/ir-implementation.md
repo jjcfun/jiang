@@ -17,12 +17,12 @@
 | --- | --- | --- |
 | Driver / Parser | Parser 直接生成语法 IR。Driver 选择输入、目标和执行域 | Driver 仍遍历定义并安排约束检查、实例准备和发射 |
 | Context | `convert.Pipeline.ctx` 管理方言、身份与驻留。操作记录分段存储，每条记录只保存一次 | 验证并发驻留的一致性 |
-| IR Storage | 源码绑定图、解析图和函数体保存事实。`Resolution` 分开共享查询和独占恢复 | 整图恢复仍需等待共享任务结束 |
+| IR Storage | 源码绑定图包含文件与模块的对应关系。`Resolution` 分开共享查询和独占恢复 | 整图恢复仍需等待共享任务结束 |
 | AnalysisManager | 管理作用域索引和部分派生分析 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
 | RequestManager | `Resolution.shared` 负责签名认领与唤醒 | `evaluations.Requests` 仍协调布局重试和求值 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
 | 函数任务 | 函数体、待发布约束和默认值依赖遍历由任务独占 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
-| 增量编译 | 同一解析图内可重建作用域索引与签名查询状态 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
+| 增量编译 | 完整恢复会清除请求结果，按需从声明操作恢复签名 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
 
 三个名称相近的对象有不同职责。`sema.signatures.Requests` 提供语义查询，`evaluations.Requests` 管理求值根与结果，
 `ir.RequestManager` 管理跨任务协作。前两者仍有调度逻辑待迁移。
@@ -44,6 +44,19 @@ Driver.lower → evaluations.convert_item → stages.resolve_item / FunctionPass
 [清空缓存后恢复](../../test/compiler/ir/framework/run/alias_queries.jiang)使用正式提交和查询接口。
 
 ### P0 索引恢复
+
+| 数据 | 事实来源 | 恢复方式 |
+| --- | --- | --- |
+| 模块与文件的双向索引 | 绑定图中的 `jiang.sema.source_module` | 校验模块顺序和文件唯一性，包含没有声明的文件 |
+| 名称、重载、可见性和声明头 | 绑定图的作用域和绑定操作 | 新建 AnalysisManager，验证图后替换索引 |
+| 已解析的签名和接收者 | 解析图的 `jiang.sema.declared` | 完整恢复时清除请求结果与图分析，首次请求读取原操作并发布 |
+| Trait 方法选择 | 解析图的 `jiang.sema.method_binding` | 重建选择索引并核对要求和实现的签名 |
+| 约束与调用边 | 解析图中已提交的操作 | 仅复核约束时保留现有签名请求，要求声明未变 |
+
+完整恢复要求任务已汇合。独立请求句柄、未完成的生产或未撤销的订阅会阻止清理。
+清理后只读订阅可观察到 `missing`，首次主动请求负责恢复签名。恢复失败时不能把旧请求结果当成当前声明。
+[回归用例](../../test/compiler/ir/framework/run/alias_queries.jiang)覆盖同名旧签名、重载顺序、空文件、未解析类型和循环别名。
+包入口及公开导入可达性、语法中是否需要求值仍有独立状态，尚未验证整个会话从 IR 恢复。
 
 [完整恢复](../../src/compiler/dialect/jiang/sema/signatures.jiang)在解析图的一次遍历中重建声明索引，
 同时提取类型别名查询、布局常量和按父子排序的投影。任务在锁外从源码绑定图恢复类型名，核对投影和布局。
