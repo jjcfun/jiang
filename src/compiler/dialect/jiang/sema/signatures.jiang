@@ -1524,69 +1524,88 @@ public struct Requests: Movable, Sendable {
         return true;
     }
 
-    /// 同一文件的语法单元按声明次序对照。无法确定单个替换时，在修改任何绑定之前退出。
+    /// 先收集全部变化。声明位置变化也更新诊断位置，名称冲突不得留下部分绑定。
     public async Bool revise_file(
         Self&! self, ir.Context& ctx, members.Resolution& resolution, source.FunctionOps ops,
         list.ArrayList<ir.Body>& previous, list.ArrayList<ir.Body>& input
     ) {
         if (!self.incremental || previous.len() != input.len()) { return false; }
-        Int? changed! = null;
-        for Int i in 0..input.len() {
-            if (previous.ref_at(i).same_structure(input.ref_at(i))) { continue; }
-            if (changed != null) { return false; }
-            changed = i;
-        }
-        guard changed is .some(index) else { return true; }
-        _ item = previous.ref_at(index);
+        _ changes! = list.ArrayList<headers.Change>();
         _ names = self.index.names$.ref();
-        guard ops.header(ctx, item) is .some(method) && method.container == null
-            && names.module_at(item.location(item.root())) is .some(owner)
-            && names.definition(ctx, names.scope_at(owner), ctx.attribute_name(method.name)) is .some(old)
-            && names.same_header(old, item.attrs(item.root())) else { return false; }
-        return self.revise_function(ctx, resolution, ops, old, input.ref_at(index));
+        for Int i in 0..input.len() {
+            _ item = previous.ref_at(i);
+            if (item.same_structure(input.ref_at(i))) { continue; }
+            guard ops.header(ctx, item) is .some(method) && method.container == null
+                && names.module_at(item.location(item.root())) is .some(owner)
+                && names.definition(ctx, names.scope_at(owner), ctx.attribute_name(method.name)) is .some(old)
+                && names.header(old) is .some(header) && header.index == i
+                && names.same_header(old, item.attrs(item.root()))
+                && self.plan_change(ctx, ops, old, input.ref_at(i)) is .some(change) else { return false; }
+            changes.add(change);
+        }
+        return self.apply_changes(ctx, resolution, changes.slice());
     }
 
-    /// 声明收集与编辑共用参数检查。调用者独占源码绑定，解析图仍由共享请求协调。
     public async Bool revise_function(
         Self&! self, ir.Context& ctx, members.Resolution& resolution, source.FunctionOps ops,
         ir.Symbol old, ir.Body& item
     ) {
+        guard self.plan_change(ctx, ops, old, item) is .some(change) else { return false; }
+        headers.Change[1] changes = [change];
+        return self.apply_changes(ctx, resolution, changes[..]);
+    }
+
+    @life(return: item)
+    headers.Change? plan_change(self, ir.Context& ctx, source.FunctionOps ops, ir.Symbol old, ir.Body& item) {
         _ loc = item.location(item.root());
         _ names = self.index.names$.ref();
         guard names.header(old) is .some(previous) && previous.location.source == loc.source
             && names.next(old) == null && !names.is_public(old) && Self.independent(ctx, previous.method)
             && names.definition(ctx, ctx.scope(old), ctx.attribute_name(previous.method.name)) == old
             && ops.header(ctx, item) is .some(method) && Self.independent(ctx, method)
-            && duplicate_parameter(ctx, method, loc) == null else { return false; }
+            && duplicate_parameter(ctx, method, loc) == null
+            && ctx.intern_symbol(ctx.scope(old), ctx.attribute_name(method.name)) is .some(target)
+            else { return null; }
         _ syntax = item.attrs(item.root());
-        _ changed = !names.same_header(old, syntax);
         _ site = previous.location;
-        if (!changed && loc.start == site.start && loc.length == site.length) {
-            ir.Attribute[2] body = [resolution.ops.syntax_key(ctx, old), resolution.ops.body_key(ctx, old)];
-            return resolution.shared.update(body[..], { => true });
-        }
-        _ target = if previous.method.name == method.name { old } else {
-            guard names.available(ctx, ctx.scope(old), ctx.attribute_name(method.name)) is .some(symbol)
-                else { return false; }
-            symbol
-        };
         _ next = Header(method = method, symbol = target, location = loc,
             index = previous.index, owner = previous.owner);
+        return headers.Change(old = old, next = next, signature = !names.same_header(old, syntax),
+            location = loc.start != site.start || loc.length != site.length, syntax = syntax);
+    }
+
+    /// 整组改名可以互换已有名字。只有组外仍保留的声明会与目标名冲突。
+    async Bool apply_changes(
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, headers.Change[]& changes
+    ) {
+        if (changes.length == 0) { return true; }
         _ keys! = list.ArrayList<ir.Attribute>();
+        _ removed! = map.WyHashMap<Int, Bool>();
+        _ targets! = map.WyHashMap<Int, Bool>();
         _ tasks = resolution.ops;
-        keys.add(tasks.syntax_key(ctx, old));
-        keys.add(tasks.body_key(ctx, old));
-        if (changed) { keys.add(tasks.signature_key(ctx, old)); }
-        if (target != old) {
+        for change in changes {
+            _ old = change.old;
+            _ target = change.next.symbol;
+            if (removed.has(old.index) || targets.has(target.index)) { return false; }
+            removed.set(old.index, true);
+            targets.set(target.index, true);
+            keys.add(tasks.syntax_key(ctx, old));
+            keys.add(tasks.body_key(ctx, old));
+            if (change.signature) { keys.add(tasks.signature_key(ctx, old)); }
+        }
+        for change in changes {
+            _ target = change.next.symbol;
+            if (removed.has(target.index)) { continue; }
+            if (self.index.names.available(ctx, ctx.scope(target), ctx.symbol_name(target)) == null) { return false; }
             keys.add(tasks.signature_key(ctx, target));
             keys.add(tasks.body_key(ctx, target));
             keys.add(tasks.syntax_key(ctx, target));
         }
-        return resolution.shared.update(keys.slice(), { [ref! self, ctx, resolution, old, next, changed, syntax] =>
-            if (!resolution.with_declarations<Bool>({ [ctx, old, next, changed] data =>
-                data.graph.revise_signature(ctx, old, next, changed)
+        return resolution.shared.update(keys.slice(), { [ref! self, ctx, resolution, changes, ref removed] =>
+            if (!resolution.with_declarations<Bool>({ [ctx, changes, removed] data =>
+                data.graph.revise_signatures(ctx, changes, removed)
             })) { return false; }
-            self.index.names.revise_function(ctx, old, next, syntax);
+            self.index.names.revise_functions(ctx, changes);
             true
         });
     }
