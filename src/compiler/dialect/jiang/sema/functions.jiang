@@ -89,6 +89,9 @@ enum Arm: Copyable, Sendable { condition, body(ir.Block yes, Int hidden), otherw
 enum Resume: Copyable, Sendable {
     current,
     binding,
+    capture(flow.Capture item),
+    matched(Int before),
+    selection,
     branch(ir.Block head, ir.Block no, Int before, flow.Scope scope, Arm arm),
     iteration(Int start, Int base, iteration.Iteration plan),
     conjunct(ir.Block yes),
@@ -96,11 +99,13 @@ enum Resume: Copyable, Sendable {
     optional(optionals.Paths paths, ir.Value payload)
 }
 
-/// 只有分支体挂起时才把整组出口移交函数任务。模式尝试和公共绑定已在入口完成。
+/// 入口准备和分支体都可能等待。公共绑定在所有替代路径接入后才交给分支体。
 struct Selection: Movable, Sendable {
     small.SmallVector<ir.Operation> arms! = small.SmallVector<ir.Operation>();
     small.SmallVector<flow.Exit> exits! = small.SmallVector<flow.Exit>();
     Int cursor! = 0;
+    Int alternative! = 0;
+    cases.Arm shared! = cases.Arm();
     ir.Block? next!;
     ir.Block start!;
 }
@@ -148,6 +153,7 @@ public struct FunctionState: Movable, Sendable {
     // 只有当前叶子可能等待类型。沿嵌套解构路径保存已提取的 SSA 值，不重放前面的绑定。
     list.ArrayList<(Int, ir.Value)> projections! = list.ArrayList<(Int, ir.Value)>();
     list.ArrayList<LambdaFrame> lambdas! = list.ArrayList<LambdaFrame>();
+    list.ArrayList<cases.Attempt> attempts! = list.ArrayList<cases.Attempt>();
     list.ArrayList<Selection> selections! = list.ArrayList<Selection>();
     list.ArrayList<Binding> hidden! = list.ArrayList<Binding>();
 
@@ -1865,46 +1871,76 @@ public struct FunctionPass: Copyable, Sendable {
         return (paths, self.access.unwrap(ctx, out, paths.present, base, loc));
     }
 
+    /// switch 在汇合后绑定，is 沿成功边逐项绑定。两者只重试尚未完成的捕获。
     @life()
-    async flow.Scope@Issue enter_arm(
+    cases.Attempt@Issue match_pattern(
+        self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests,
+        ir.Body&! out, ir.Block block, ir.Block? failure, ir.Attribute pattern, ir.Value subject,
+        ir.Location site, small.SmallVector<Binding>&! locals, FunctionTask&! task, Int? scope, Bool resumable
+    ) {
+        _ attempt! = if task.state.attempts.empty() { cases.Attempt(block, failure) }
+            else { task.state.attempts.pop() };
+        if (attempt.cursor < 0) {
+            if attempt.probe(ctx, out, self.access, self.numbers, resolution, requests, pattern, subject, site)
+                is .some(issue) {
+                if (resumable && issue.dependency != null) { task.state.attempts.add(attempt); }
+                throw issue;
+            }
+            attempt.cursor = 0;
+        }
+        while attempt.cursor < attempt.captures.len() {
+            _ capture = attempt.captures.get(attempt.cursor);
+            _ prepared = try self.prepare(ctx, resolution, requests, locals, out, attempt.block,
+                capture.pattern, capture.value, site, true, task) catch issue {
+                    if (resumable && issue.dependency != null) { task.state.attempts.add(attempt); }
+                    throw issue;
+                };
+            if scope is .some(base) {
+                if self.introduce(ctx, requests, out, attempt.block, locals, base, capture.pattern,
+                    prepared[0], prepared[1], site, task.uses) is .some(issue) { throw issue; }
+            } else {
+                attempt.captures.set(attempt.cursor, flow.Capture(pattern = capture.pattern,
+                    value = prepared[1]$.some(), site = site));
+            }
+            attempt.cursor += 1;
+        }
+        return attempt;
+    }
+
+    @life()
+    flow.Scope@Issue enter_arm(
         self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests,
         ir.Body& input, ir.Operation arm, ir.Body&! out, ir.Value subject,
-        small.SmallVector<Binding>&! locals, FunctionTask&! task, Selection&! path
+        small.SmallVector<Binding>&! locals, FunctionTask&! task, Selection&! path, Bool resumable
     ) {
         _ site = input.location(arm);
         _ patterns = input.attrs(arm);
-        _ shared! = cases.Arm();
         if (patterns.length == 0) {
-            shared.entry = path.next;
+            path.shared.entry = path.next;
             path.next = null;
         }
-        for pattern in patterns {
+        while path.alternative < patterns.length {
             guard path.next is .some(block) else { throw Issue(location = site, code = "unreachable_statement"); }
-            _ attempt! = cases.Attempt(block);
-            if attempt.probe(ctx, out, self.access, self.numbers, resolution, requests, pattern, subject, site)
-                is .some(issue) { throw issue; }
+            _ attempt = try self.match_pattern(ctx, resolution, requests, out, block, null,
+                patterns[path.alternative], subject, site, locals, task, null, resumable) catch issue { throw issue; };
             path.next = attempt.failed;
-            for Int i in 0..attempt.captures.len() {
-                _ capture = attempt.captures.get(i);
-                _ prepared = try self.prepare(ctx, resolution, requests, locals, out, attempt.block,
-                    capture.pattern, capture.value, site, true, task) catch issue { throw issue; };
-                attempt.captures.set(i, flow.Capture(pattern = capture.pattern, value = prepared[1]$.some(),
-                    site = site));
-            }
             if (patterns.length == 1) {
-                shared.entry = attempt.block;
-                for binding in attempt.captures.slice() { shared.bindings.add(binding); }
-            } else if shared.connect(ctx, out, self.branches.br, attempt$.ref(), site)
+                path.shared.entry = attempt.block;
+                for binding in attempt.captures.slice() { path.shared.bindings.add(binding); }
+            } else if path.shared.connect(ctx, out, self.branches.br, attempt$.ref(), site)
                 is .some(issue) { throw issue; }
+            path.alternative += 1;
         }
-        guard shared.entry is .some(start) else { throw Issue(location = site, code = "unreachable_statement"); }
+        guard path.shared.entry is .some(start) else { throw Issue(location = site, code = "unreachable_statement"); }
         path.start = start;
         _ scope = flow.Scope(base = locals.len(), start = out.operation_count());
-        for binding in shared.bindings.slice() {
+        for binding in path.shared.bindings.slice() {
             _ actual = out.type_of(binding.value);
             if self.introduce(ctx, requests, out, start, locals, scope.base, binding.pattern,
                 actual, binding.value, site, task.uses) is .some(issue) { throw issue; }
         }
+        path.shared = cases.Arm();
+        path.alternative = 0;
         return scope;
     }
 
@@ -1914,12 +1950,12 @@ public struct FunctionPass: Copyable, Sendable {
         ir.Body& input, ir.Operation op, ir.Body&! out, ir.Block entry,
         small.SmallVector<Binding>&! locals, list.ArrayList<ir.Value?>&! values,
         FunctionTask&! task, list.ArrayList<place.Scope>&! scopes, Bool permitted, Loop? targets,
-        Bool resumable
+        Bool resumable, Resume resume
     ) {
         _ subject = values.get(input.input(op, 0).index)$.some();
         _ t = self.access.element(ctx, out, subject) ?? out.type_of(subject);
         Selection path!;
-        if (resumable && task.state.paused()) {
+        if resume is .selection {
             path = task.state.selections.pop();
         } else {
             path = Selection(next = entry, start = entry);
@@ -1930,7 +1966,10 @@ public struct FunctionPass: Copyable, Sendable {
             flow.Scope? scope! = null;
             if (!task.state.paused()) {
                 scope = try self.enter_arm(ctx, resolution, requests, input, arm, out, subject, locals, task,
-                    path$.mut_ref()) catch issue { throw issue; };
+                    path$.mut_ref(), resumable) catch issue {
+                        if (!task.state.attempts.empty()) { task.state.selections.add(path); }
+                        throw issue;
+                    };
             }
             _ body = input.entry(input.region(arm, 0))$.some();
             _ result = try self.sequence(ctx, resolution, requests, input, body, out, path.start,
@@ -2417,15 +2456,7 @@ public struct FunctionPass: Copyable, Sendable {
         ir.Value[0] empty = [];
         ir.Type[0] none = [];
         _ lifetime! = place.Scope(start);
-        if capture is .some(binding) {
-            ir.Value value! = binding.value;
-            if (binding.temporary) {
-                value = self.access.arrays.storage(ctx, out, entry, value, out.type_of(value), binding.site);
-                lifetime.own(value, base);
-            }
-            if self.pattern(ctx, resolution, requests, out, entry, locals, base,
-                binding.pattern, value, binding.site, task, true) is .some(issue) { throw issue; }
-        }
+        flow.Capture? pending! = capture;
         _ cursor! = input.first(source_block);
         ir.Block? path! = entry;
         ir.Value? yielded! = null;
@@ -2433,13 +2464,28 @@ public struct FunctionPass: Copyable, Sendable {
         Resume next! = .current;
         if (resumable && task.state.paused()) {
             _ saved! = task.state.positions.pop();
-            cursor = saved.op;
+            if saved.resume is .capture(item) { pending = item; }
+            else { cursor = saved.op; }
             path = saved.block;
             base = saved.base;
             initializer = saved.initializer;
             lifetime = place.Scope(saved.start);
             lifetime.slots = saved.slots.take();
             next = saved.resume;
+        }
+        if pending is .some(binding) {
+            ir.Value value! = binding.value;
+            if (binding.temporary) {
+                value = self.access.arrays.storage(ctx, out, entry, value, out.type_of(value), binding.site);
+                lifetime.own(value, base);
+            }
+            if self.pattern(ctx, resolution, requests, out, entry, locals, base,
+                binding.pattern, value, binding.site, task, true, resumable) is .some(issue) {
+                _ item = flow.Capture(pattern = binding.pattern, value = value, site = binding.site);
+                throw task.state.pause(issue, resumable, input.parent_op(input.parent_region(source_block)),
+                    entry, base, initializer, lifetime$.mut_ref(), .capture(item));
+            }
+            next = .current;
         }
         _ scope_base = base;
         while cursor is .some(op) {
@@ -2537,9 +2583,10 @@ public struct FunctionPass: Copyable, Sendable {
             }
             if (kind == self.syntax.selection) {
                 _ end = try self.selection(ctx, resolution, requests, input, op, out, block, locals, values,
-                    task, scopes, permitted, targets, resumable) catch issue {
-                        throw task.state.pause(issue, task.state.paused(), op, block, scope_base, initializer,
-                            lifetime$.mut_ref());
+                    task, scopes, permitted, targets, resumable, resume) catch issue {
+                        _ saved = task.state.paused() || !task.state.attempts.empty();
+                        throw task.state.pause(issue, saved, op, block, scope_base, initializer,
+                            lifetime$.mut_ref(), .selection);
                     };
                 path = self.bind_exit(ctx, input, op, out, values, end);
                 if (path == null && input.first_use(input.result(op)) != null) { break; }
@@ -2893,15 +2940,13 @@ public struct FunctionPass: Copyable, Sendable {
                 _ subject = values.get(input.input(op, 0).index)$.some();
                 _ propagate = testing != null && flow.Condition.conjunct(self.syntax, input, op);
                 ir.Block? failure = if propagate { testing$.some().failed } else { null };
-                _ matched! = cases.Attempt(block, failure);
-                if matched.probe(ctx, out, self.access, self.numbers, resolution, requests, attrs[0], subject, loc)
-                    is .some(issue) { throw issue; }
-                _ before = locals.len();
+                _ before = if resume is .matched(saved) { saved } else { locals.len() };
                 _ scope = if propagate { testing$.some().scope.base } else { before };
-                for binding in matched.captures.slice() {
-                    if self.pattern(ctx, resolution, requests, out, matched.block, locals, scope, binding.pattern,
-                        binding.value, loc, task, true) is .some(issue) { throw issue; }
-                }
+                _ matched = try self.match_pattern(ctx, resolution, requests, out, block, failure,
+                    attrs[0], subject, loc, locals, task, scope, resumable) catch issue {
+                        throw task.state.pause(issue, !task.state.attempts.empty(), op, block, scope_base,
+                            initializer, lifetime$.mut_ref(), .matched(before));
+                    };
                 path = matched.block;
                 if (propagate) { continue; }
                 locals.truncate(before);
