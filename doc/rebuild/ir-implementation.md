@@ -348,7 +348,7 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 
 ### P1 函数体恢复点
 
-[FunctionPass](../../src/compiler/dialect/jiang/sema/functions.jiang)在期望类型或局部类型查询等待布局时，
+[FunctionPass](../../src/compiler/dialect/jiang/sema/functions.jiang)在期望类型、局部类型或调用目标查询等待布局时，
 只在当前操作尚未写入 IR 的位置暂停。函数任务独占原函数体、绑定、SSA 映射和未提交的约束。
 每层区域按退出顺序记录操作位置、输出块、作用域起点、待绑定初值和清理记录。恢复时从外向内
 取出记录，重新借用访问分析、声明和共享上下文。局部初值可独立交付求值，外层函数仍须验证成功后才能发布。
@@ -359,7 +359,14 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 [作用域用例](../../test/rebuild/run/direct_ir_resume_scope.jiang)和[控制流用例](../../test/rebuild/run/direct_ir_resume_control.jiang)
 覆盖引用、分支汇合、匹配绑定和连续布局请求。
 
-恢复位置仍由方言显式记录。switch、可选链、闭包、调用解析和已部分写入的操作仍可能触发整函数重建。
+[分支与可选值](../../test/rebuild/run/direct_ir_resume_selection.jiang)沿已建立的边继续。switch 分支体等待时，
+函数任务接管分支顺序、当前入口、下一个匹配位置和已完成的出口。恢复后跳过已执行的模式测试和绑定，
+所有分支完成后再检查覆盖范围。可选链和缺省表达式复用原判别边和负载，不重复执行实参。
+直接调用先借用只读函数体查找目标，查找完成后才允许发射接收者和参数转换。
+
+方言仍显式记录恢复位置。闭包、模式准备、已开始写入的调用和其他部分完成的操作仍可能触发整函数重建。
+函数转换与布局生产仍需独占访问同一个 `signatures.Requests`。让协程跨布局等待保留整个调用栈之前，
+需要先分离这两种访问，避免等待者持有生产者需要的可变借用。
 
 ### P1 约束传播恢复
 
