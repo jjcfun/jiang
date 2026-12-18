@@ -20,7 +20,7 @@
 | IR Storage | 源码绑定图记录模块、文件、包入口、泛型条件、扩展目标与关联类型检查。`Resolution` 分开共享查询和独占恢复 | 整图恢复仍需等待共享任务结束 |
 | AnalysisManager | 管理作用域索引和部分派生分析。公开接口检查按需计算可达性 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
 | RequestManager | `Resolution.shared` 统一签名、布局常量、初值求值与泛型实例准备的认领、等待和发布 | 签名等待可交错，布局依赖的提交仍由协调域顺序推进 |
-| PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
+| PassManager | [函数转换与所有权检查](#p1-函数转换与所有权-pass)、core 与 LLVM 下降已接入 | 泛型实例的写入来源和调用契约仍由 Driver 触发同步复核 |
 | 函数任务 | 正式入口[分批并行转换](#p1-函数批量转换)，同组等待期间继续启动函数，按源码顺序提交结果和诊断 | [单项转换与按需加载](#p1-单项转换与按需加载)可交错推进，批次之间仍需汇合 |
 | 增量编译 | 完整恢复清除旧请求，重新发布布局常量，按需读取签名，从绑定图恢复核心 Trait、未完成条件、扩展和关联类型选择 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
 
@@ -33,7 +33,7 @@ PassManager 负责已接入的转换，Pass 沿用调用方的域。
 ### P0 签名提交与作用域索引
 
 ```text
-Driver.lower → evaluations.Requests.complete → evaluations.advance_work → stages.resolve_item / FunctionPass
+Driver.lower → evaluations.Requests.complete → evaluations.advance_work → stages.resolve_item / PassManager.run_on → FunctionPass
     → Resolution.shared (RequestManager)       认领或订阅签名
     → Resolution.with_declarations           定位声明槽或读取已有签名
     → 锁外准备类型、推导契约并构造签名
@@ -479,7 +479,25 @@ Functions.accept_load                同步提交或保存等待布局的函数�
 [独立入口用例](../../test/rebuild/run/direct_ir_resume_layout.jiang)覆盖初值中间的调用需要另一份布局的情况。
 直接转换和按需加载共用签名解析与访问分析。函数集合按符号暂存等待中的按需定义，
 恢复时取出原语法项序号、已完成的签名和访问分析。只有再次等待才放回，结束时没有额外副本。
-下一步将转换和所有权检查接入 PassManager，保留方言对布局需求和诊断的解释权。
+
+### P1 函数转换与所有权 Pass
+
+[PassManager.run_on](../../src/compiler/ir/pass.jiang) 对任务独占的函数帧执行一次异步 Pass。
+输入根操作必须符合约定。回调未完成时，依赖和诊断留在调用方，框架跳过输出验证。
+完成后与普通 Pass 共用结构和输出根检查。Pass 沿用调用方的执行域。
+
+- [Conversion.lower](../../src/compiler/rebuild/stages.jiang) 读取收集阶段已验证的语法 IR，
+  把转换结果写入函数帧。输出通过结构检查后，方言核对已发布的签名和嵌套定义。
+- [Commit.finish](../../src/compiler/rebuild/evaluations.jiang) 按提交顺序处理新增函数。
+  方法或构造器的来源尚未就绪时，函数留在集合中，依赖就绪后由工作队列重新交付编号。
+- `Publication.check_one` 取出单个函数，结束对集合的独占访问，再运行所有权 Pass。
+  来源读取使用同步回调，借用检查在回调外执行。验证成功后才发布契约并唤醒依赖者。
+
+提交仍由协调域串行执行。`Publication.access` 用锁移交集合，回调期间槽位为空，
+不能由多个 worker 同时进入。后续并行检查需通过协调域交付函数和回收结果。
+
+批次选择、按需加载和约束调度仍分布在 Driver 与工作队列中，
+`Functions.check_instances` 仍在实例准备后同步复核。
 
 ### P1 函数体恢复点
 
@@ -551,7 +569,7 @@ Functions.accept_load                同步提交或保存等待布局的函数�
 接收者收集阶段仍由声明准备任务独占。默认值依赖的版本覆盖整张依赖图，无关嵌套边也可能触发重查。
 方法和投影索引随解析图整体重建，尚未支持跨版本局部失效。
 约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。布局常量已共享认领，暂停时的工作项由当前函数任务独占。
-core 和 LLVM 使用 PassManager，前端仍直接调用 FunctionPass。
+Driver 仍安排批次和泛型实例复核。
 后续按[数据所有权与重构顺序](incremental.md#数据所有权与重构顺序)推进。
 
 ## 0.7 独立编译入口

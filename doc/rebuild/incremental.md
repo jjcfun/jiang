@@ -92,7 +92,7 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 
 [文件收集](../../src/compiler/rebuild/inputs.jiang)已支持按文件并发扫描和构造语法 IR，
 [PassManager](../../src/compiler/ir/pass.jiang) 统一使用异步入口，
-[框架用例](../../test/compiler/ir/framework/run/async_pass.jiang)覆盖同域挂起与恢复。
+[框架用例](../../test/compiler/ir/framework/run/async_pass.jiang)覆盖同域挂起与恢复、独占任务的中断和输出校验。
 每个 Pipeline 的 [Resolution](../../src/compiler/dialect/jiang/sema/members.jiang) 持有本轮的
 [RequestManager](../../src/compiler/ir/requests.jiang)，语义规则和后续 Pass 共享同一份请求表。
 正式语义 Pass 借用 `Resolution&`，只订阅结果时借用 `RequestManager&`。
@@ -221,7 +221,8 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 
 ### 执行域与共享状态
 
-以下是调度目标。当前入口的 core 和 LLVM 下降已接入 PassManager，前端仍直接调用 FunctionPass。
+[函数转换与所有权检查](ir-implementation.md#p1-函数转换与所有权-pass)通过 PassManager 运行。
+单个任务持有可变函数体，跨任务发布在验证之后进行。Driver 仍安排批次和实例复核。
 类型查询通过本次返回值交付缺失的常量及引用位置。重载筛选必须保留未决依赖，求值后再决定候选是否匹配。
 声明准备、[单项转换和依赖加载](ir-implementation.md#p1-单项转换与按需加载)、约束检查按工作项恢复。
 按需加载任务可脱离函数集合运行，协调器仍负责同步提交。嵌套求值沿父请求登记依赖。
@@ -252,7 +253,7 @@ Driver 固定本轮输入和方言注册表。入口在[协调域](../../src/com
 
 ### Pass 与执行域
 
-`PassManager.run` 和所有自定义 Pass 统一声明为 [不绑定执行域的 `async`](../capability-design.md#默认-domain)。
+`PassManager.run`、`run_on` 和所有自定义 Pass 统一声明为 [不绑定执行域的 `async`](../capability-design.md#默认-domain)。
 Driver 在进入协程运行时时选择 Domain。Pass 沿用调用方的执行域，挂起后在同一域恢复，
 无需为每次调用创建 Task。并发域内的任务仍须独占自己的 Body，同域不保证同一线程。
 Pass 内部可[调用绑定其他域的服务](../../test/compiler/ir/framework/run/async_pass.jiang)，

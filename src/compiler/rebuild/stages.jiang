@@ -60,8 +60,7 @@ public async sema.signatures.Declaration?@sema.signatures.Issue resolve_item(
 /// 标量与聚合值共用初始化及借用检查，字段投影沿原存储路径追踪。
 Bool check_ownership(
     convert.Pipeline& p, Function&! item, sema.signatures.Requests& requests,
-    diagnostic.DiagnosticStore&! diagnostics, ownership.initializers.Sources&! sources,
-    ownership.regions.Receivers&! receivers, ir.Worklist&! work, sema.dispatch.Table& sites
+    diagnostic.DiagnosticStore&! diagnostics, Publication& publication, ownership.regions.Contracts&! contracts
 ) {
     if (item.body.block_count() == 0) { return true; }
     if p.resolve_transfers(item.body$.mut_ref(), requests.symbols_view()) is .some(issue) {
@@ -97,28 +96,20 @@ Bool check_ownership(
     // 清理依赖初始化状态。析构器可能读取字段中的借用，必须在来源与活跃性分析之前可见。
     // 模板保留作用域，待实例有具体布局后生成清理。
     if (!item.generic) {
-        _ bindings = requests.bindings(sites);
+        _ bindings = requests.bindings(publication.calls.sites$.ref());
         if cleanup.release_owners(p, bindings$.ref(), item.body$.mut_ref(), item.scopes.slice(),
             item.constructor, item.positions$.mut_ref()) is .some(loc) {
             return report(diagnostics, loc, "unsupported_owner_cleanup", "cannot determine owner cleanup");
         }
     }
     _ checked = item.body$.ref();
-    _ contracts! = ownership.regions.Contracts();
+    if (!publication.access<Bool>({ [p, requests, checked, ref! diagnostics, ref! contracts] data =>
+        load_sources(p, checked, requests, diagnostics, data.sources$.ref(), data.receivers$.ref(), contracts)
+    })) { return false; }
     ownership.loans.Issue? pending! = null;
-    if (!check_sources(p, item, checked, requests, diagnostics, sources, receivers, contracts$.mut_ref(),
-        destination,
+    if (!check_loans(p, item, checked, requests, diagnostics, contracts, destination,
         delayed = pending$.mut_ref())) { return false; }
     item.writes.pending = pending;
-    _ signature = checked.attrs(checked.root())[0];
-    if requests.receiver_definition(p.ctx$.ref(), signature) is .some(method) {
-        receivers.publish(method, contracts.fields_only(signature));
-        work.wake(UInt64(method.index) * 2);
-    }
-    if (destination != null) {
-        _ symbol = sources.publish(p.ctx$.ref(), checked, contracts$.ref());
-        work.wake(UInt64(symbol.index) * 2);
-    }
     return true;
 }
 
@@ -126,8 +117,16 @@ Bool check_sources(
     convert.Pipeline& p, Function& item, ir.Body& body, sema.signatures.Requests& requests,
     diagnostic.DiagnosticStore&! diagnostics, ownership.initializers.Sources& sources,
     ownership.regions.Receivers& receivers, ownership.regions.Contracts&! contracts, ir.Value? destination,
-    Bool bound = false,
-    ownership.loans.Issue?&!? delayed = null
+    Bool bound = false
+) {
+    if (!load_sources(p, body, requests, diagnostics, sources, receivers, contracts)) { return false; }
+    return check_loans(p, item, body, requests, diagnostics, contracts, destination, bound);
+}
+
+Bool load_sources(
+    convert.Pipeline& p, ir.Body& body, sema.signatures.Requests& requests,
+    diagnostic.DiagnosticStore&! diagnostics, ownership.initializers.Sources& sources,
+    ownership.regions.Receivers& receivers, ownership.regions.Contracts&! contracts
 ) {
     _ layouts = requests.layouts();
     if contracts.read_body(p.ctx$.ref(), body, p.source.call, p.source.call_indirect, layouts) is .some(loc) {
@@ -137,6 +136,15 @@ Bool check_sources(
         return report(diagnostics, site, "invalid_lifetime_contract", "invalid constructor sources");
     }
     receivers.load(p.ctx$.ref(), body, p.source.call, contracts);
+    return true;
+}
+
+Bool check_loans(
+    convert.Pipeline& p, Function& item, ir.Body& body, sema.signatures.Requests& requests,
+    diagnostic.DiagnosticStore&! diagnostics, ownership.regions.Contracts&! contracts, ir.Value? destination,
+    Bool bound = false, ownership.loans.Issue?&!? delayed = null
+) {
+    _ layouts = requests.layouts();
     _ receiver = requests.receiver_definition(p.ctx$.ref(), body.attrs(body.root())[0]) != null;
     if p.check_loans(body, contracts, item.scopes.slice(), item.positions$.ref(), layouts,
         destination, receiver, item.generic && !bound, if bound { item.writes$.ref() } else { null }) is .some(issue) {
@@ -151,6 +159,8 @@ Bool check_sources(
 }
 
 public struct Function: Movable {
+    public ir.Body& view(Self& item) { return item.body$.ref(); }
+
     public ir.Body body!;
     public Bool generic;
     public ir.Attribute? evaluation;
@@ -195,12 +205,13 @@ async sema.signatures.Issue? verify_functions(
     ir.Location? nested;
     if (!synthetic && signature != null && !task.definitions.empty() && cpu.available_count() > UInt32(1)) {
         Task<Bool> outer = Task(domain = domains.worker) { [ctx, ops, tasks, shared, symbol, body] =>
-            sema.functions.verify_published(ctx, ops, tasks, shared, symbol, body)
+            sema.functions.matches_published(ctx, ops, tasks, shared, symbol, body)
         };
         nested = task.invalid_region(ctx, ops);
         valid = outer.await();
     } else {
-        valid = ops.verify(ctx, body, signature) && func.symbol(ctx, body.attrs(body.root())[0]) == symbol;
+        valid = ops.matches(ctx, body) && (signature == null || body.attrs(body.root())[0] == signature)
+            && func.symbol(ctx, body.attrs(body.root())[0]) == symbol;
         nested = task.invalid_region(ctx, ops);
     }
     if (!valid) {
@@ -306,7 +317,22 @@ public struct Conversion: Movable, Sendable {
             sema.functions.FunctionFrame(body = decl.body(ctx, source.func, item.location(item.root())),
                 state = sema.functions.FunctionState(pending = requests.definition_checks(ctx, decl)))
         } else { self.saved.pop() };
-        if pass.run(ctx, resolution, requests, decl, item, frame$.mut_ref(), self.uses$.ref()) is .some(issue) {
+        _ alias_item = item.name(item.root()) == pass.syntax.computed_alias;
+        _ input = if alias_item { pass.syntax.computed_alias }
+            else if decl.method.evaluation == syntax.Evaluation.storage { pass.syntax.global_binding }
+            else { pass.syntax.function };
+        _ uses = self.uses$.ref();
+        sema.signatures.Issue? failure! = null;
+        _ complete = try ir.PassManager.run_on<sema.functions.FunctionFrame>(
+            ctx, frame$.mut_ref(), sema.functions.FunctionFrame.view, input, source.func,
+            { [ctx, resolution, requests, pass, decl, item, uses, ref! failure] target =>
+                failure$.set(pass.run(ctx, resolution, requests, decl, item, target, uses));
+                failure$.get() == null
+            }, item) catch problem {
+                throw sema.signatures.Issue(location = problem.location, code = "invalid_sema");
+            };
+        if (!complete) {
+            _ issue = failure$.some();
             if issue.dependency is .some(demand) {
                 if demand.local && frame.state.invalid_region(ctx, source) is .some(site) {
                     throw sema.signatures.Issue(location = site, code = "invalid_nested_function");
@@ -321,7 +347,7 @@ public struct Conversion: Movable, Sendable {
         } else { decl.signature };
         _ symbol = func.symbol(ctx, decl.signature)$.some();
         if verify_functions(ctx, source, resolution.ops, resolution.shared$.ref(), symbol, expected,
-            frame.body$.ref(), frame.state$.ref(), item.name(item.root()) == pass.syntax.computed_alias)
+            frame.body$.ref(), frame.state$.ref(), alias_item)
             is .some(issue) { throw issue; }
         return frame;
     }
@@ -376,6 +402,7 @@ public struct Conversion: Movable, Sendable {
 
 /// 所有权等待者在加载目标也缺少布局时，同时订阅该常量。
 public enum Step: Copyable {
+    check(Int index),
     done,
     failed,
     load(ir.Symbol symbol, Int? waiter),
@@ -429,10 +456,34 @@ public struct Publication: Movable {
         self, convert.Pipeline& p, sema.signatures.Requests& requests,
         diagnostic.DiagnosticStore&! diagnostics, Work&! work
     ) {
-        _ graph = self.calls$.ref();
-        return self.access<Step>({ [p, requests, graph, diagnostics, work] data =>
-            data.next(p, requests, graph, diagnostics, work)
+        return self.access<Step>({ [p, requests, diagnostics, work] data =>
+            data.next(p, requests, diagnostics, work)
         });
+    }
+
+    /// 新定义先检查依赖。已就绪的任务独占一份函数体，验证完成后再唤醒依赖者。
+    public async Bool check_one(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests,
+        diagnostic.DiagnosticStore&! diagnostics, Int index, Bool fresh = false
+    ) {
+        _ claimed! = self.access<Function?>({ [p, requests, index, fresh] data =>
+            if (fresh && data.defer_ownership(p, requests, index)) { return null; }
+            return data.take(index);
+        });
+        guard claimed$.move() is .some(ready) else { return true; }
+        _ item! = ready;
+        _ contracts! = ownership.regions.Contracts();
+        _ ok = try ir.PassManager.run_on<Function>(p.ctx$.ref(), item$.mut_ref(), Function.view,
+            p.source.func, p.source.func, { [p, requests, ref! diagnostics, self, ref! contracts] target =>
+                check_ownership(p, target, requests, diagnostics, self, contracts)
+            }) catch issue {
+                return report(diagnostics, issue.location, "invalid_ownership", "invalid ownership IR");
+            };
+        if (!ok) { return false; }
+        self.access<Void>({ [p, requests, index, item, contracts] data =>
+            data.finish_ownership(p, requests, index, item, contracts$.ref());
+        });
+        return true;
     }
 
     public Void published(self, ir.Symbol symbol) {
@@ -573,7 +624,7 @@ public struct Functions: Movable {
 
     /// 函数体完整后才提交约束、嵌套定义与所有权检查任务。
     Bool publish(
-        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
         sema.signatures.Declaration decl, ir.Symbol symbol, sema.functions.FunctionFrame frame!,
         diagnostic.DiagnosticStore&! diagnostics, Bool direct
     ) {
@@ -583,9 +634,7 @@ public struct Functions: Movable {
         if (decl.method.initializes()) {
             self.constructors.set(symbol.index, true);
         }
-        if (!self.regions(p, requests, graph, frame.state$.mut_ref(), diagnostics, decl.generic != null, direct)) {
-            return false;
-        }
+        self.regions(p, requests, frame.state$.mut_ref(), decl.generic != null, direct);
         ir.Attribute? evaluation = if decl.method.evaluation != null {
             frame.body.attrs(frame.body.root())[0]
         } else { null };
@@ -601,17 +650,17 @@ public struct Functions: Movable {
             self.defaults.bodies.set(symbol.index, function.body.clone_with(p.ctx$.ref(), empty[..]));
         }
         _ position = self.count;
-        if (!self.enqueue(p, requests, graph, function, position, diagnostics)) { return false; }
+        self.enqueue(p, requests, function);
         if (self.retain) { self.loaded.set(symbol.index, position); }
         return true;
     }
 
     /// 布局请求可在函数体完成前提交已闭合的局部区域。重试时按原符号复用检查结果。
-    Bool regions(
-        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
-        sema.functions.FunctionState&! task, diagnostic.DiagnosticStore&! diagnostics, Bool generic, Bool direct
+    Void regions(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
+        sema.functions.FunctionState&! task, Bool generic, Bool direct
     ) {
-        if (task.definitions.empty()) { return true; }
+        if (task.definitions.empty()) { return; }
         _ reverse! = list.ArrayList<sema.functions.NestedFunction>();
         while !task.definitions.empty() { reverse.add(task.definitions.pop()); }
         while !reverse.empty() {
@@ -629,10 +678,9 @@ public struct Functions: Movable {
                 scopes = region.scopes$.move(),
                 direct = direct);
             _ position = self.count;
-            if (!self.enqueue(p, requests, graph, nested, position, diagnostics)) { return false; }
+            self.enqueue(p, requests, nested);
             self.loaded.set(key, position);
         }
-        return true;
     }
 
     // 来源检查完成后才知道是否有依赖具体数组长度的写入需要复核。
@@ -656,11 +704,7 @@ public struct Functions: Movable {
         return null;
     }
 
-    Bool enqueue(
-        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
-        Function function!, Int index, diagnostic.DiagnosticStore&! diagnostics
-    ) {
-        self.count += 1;
+    Void enqueue(Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, Function function!) {
         _ symbol = func.symbol(p.ctx$.ref(), function.body.attrs(function.body.root())[0])$.some();
         if (function.generic && !function.nested) {
             function.writes.collect(p.ctx$.ref(), function.body$.ref(), p.loan_ops());
@@ -669,18 +713,39 @@ public struct Functions: Movable {
         if (requests.receiver_definition(p.ctx$.ref(), function.body.attrs(function.body.root())[0]) != null) {
             self.methods.set(symbol.index, true);
         }
-        if (self.sources.dependency(p.ctx$.ref(), function.body$.ref(), p.construct) != null
-            || self.receiver_dependency(p, requests, function.body$.ref(), symbol) != null) {
-            self.pending.add(index);
-            self.work.add();
-        } else {
-            if (!check_ownership(p, function$.mut_ref(), requests, diagnostics, self.sources$.mut_ref(),
-                self.receivers$.mut_ref(), self.work$.mut_ref(), graph.sites$.ref())) { return false; }
-            _ review = function.review(p.resolution$.ref(), symbol);
-            if (!self.keep(review, symbol, index)) { return true; }
-        }
-        self.items.set(index, function);
+        self.items.set(self.count, function);
+        self.count += 1;
+    }
+
+    Bool defer_ownership(Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, Int index) {
+        _ body = self.items.get(index)$.some().body$.ref();
+        _ symbol = func.symbol(p.ctx$.ref(), body.attrs(body.root())[0])$.some();
+        if (self.sources.dependency(p.ctx$.ref(), body, p.construct) == null
+            && self.receiver_dependency(p, requests, body, symbol) == null) { return false; }
+        self.pending.add(index);
+        self.work.add();
         return true;
+    }
+
+    Void finish_ownership(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, Int index, Function item!,
+        ownership.regions.Contracts& contracts
+    ) {
+        _ body = item.body$.ref();
+        _ signature = body.attrs(body.root())[0];
+        _ symbol = func.symbol(p.ctx$.ref(), signature)$.some();
+        if (body.block_count() != 0) {
+            if requests.receiver_definition(p.ctx$.ref(), signature) is .some(method) {
+                self.receivers.publish(method, contracts.fields_only(signature));
+                self.work.wake(UInt64(method.index) * 2);
+            }
+            if (item.constructor) {
+                _ source = self.sources.publish(p.ctx$.ref(), body, contracts);
+                self.work.wake(UInt64(source.index) * 2);
+            }
+        }
+        item.blocked_at = null;
+        if self.keep(item.review(p.resolution$.ref(), symbol), symbol, index) { self.items.set(index, item); }
     }
 
     @life()
@@ -753,7 +818,7 @@ public struct Functions: Movable {
 
     /// 先前的布局求值可能已按需加载同一个函数，提交前按符号重新检查。
     public Bool@sema.signatures.Demand accept(
-        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
         ir.Body& item, diagnostic.DiagnosticStore&! diagnostics, Conversion&! state, Outcome outcome!, Bool only, Bool direct
     ) {
         if outcome$.ref() is .failed(site, code) {
@@ -772,8 +837,7 @@ public struct Functions: Movable {
             if (demand.local) {
                 _ pending! = state.saved.pop();
                 _ paused = pending.state.paused();
-                if (!self.regions(p, requests, graph, pending.state$.mut_ref(), diagnostics, false,
-                    direct && paused)) { return false; }
+                self.regions(p, requests, pending.state$.mut_ref(), false, direct && paused);
                 if (paused) { state.saved.add(pending); }
             }
             throw demand;
@@ -781,7 +845,7 @@ public struct Functions: Movable {
         if outcome$.move() is .ready(frame) {
             _ decl = state.signature$.some();
             _ symbol = func.symbol(p.ctx$.ref(), decl.signature)$.some();
-            return self.publish(p, requests, graph, decl, symbol, frame, diagnostics, direct);
+            return self.publish(p, requests, decl, symbol, frame, diagnostics, direct);
         }
         if (only || direct || state.signature != null) { return true; }
         return report(diagnostics, item.location(item.root()), "missing_definition", "missing definition");
@@ -789,15 +853,15 @@ public struct Functions: Movable {
 
     /// 遍历时只选出下一项依赖。转换和等待均发生在此借用结束后。
     public Step next(
-        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
         diagnostic.DiagnosticStore&! diagnostics, Work&! work
     ) {
         if work is .dependencies(ref! path, calls, root) {
             if self.dependency(p, requests, path, root, calls) is .some(symbol) { return .load(symbol, null); }
             if (root == null) { return .done; }
-            return self.check(p, requests, graph, diagnostics, path);
+            return self.check(p, requests, diagnostics, path);
         }
-        if work$.ref() is .ownership { return self.check(p, requests, graph, diagnostics); }
+        if work$.ref() is .ownership { return self.check(p, requests, diagnostics); }
         guard work$.ref() is .defaults else { return .failed; }
         while p.resolution.borrowed_default(self.loaded_defaults) is .some(symbol) {
             if (!self.defaults.bodies.has(symbol.index) && !self.loaded.has(symbol.index)) {
@@ -900,10 +964,10 @@ public struct Functions: Movable {
 
     /// 只有提交成功才能推进默认参数游标。依赖闭包必须能从索引取回已完成的函数体。
     public Bool@sema.signatures.Demand accept_load(
-        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
         ir.Body& item, diagnostic.DiagnosticStore&! diagnostics, Work& work, ir.Symbol symbol, Int? waiter, Converted result!
     ) {
-        _ ok = try self.accept(p, requests, graph, item, diagnostics, result.state$.mut_ref(),
+        _ ok = try self.accept(p, requests, item, diagnostics, result.state$.mut_ref(),
             result.outcome$.move(), false, false) catch demand {
             self.suspended.set(symbol.index, result.state$.move());
             if waiter is .some(task) { self.work.depend(task, UInt64(demand.symbol.index) * 2 + 1); }
@@ -921,7 +985,7 @@ public struct Functions: Movable {
     public Void published(Self&! self, ir.Symbol symbol) { self.work.wake(UInt64(symbol.index) * 2 + 1); }
 
     Step check(
-        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
         diagnostic.DiagnosticStore&! diagnostics, Dependencies&? path = null
     ) {
         while self.work.next() is .some(task) {
@@ -944,13 +1008,7 @@ public struct Functions: Movable {
                 if (!self.methods.has(method.index)) { return .load(method, task); }
                 continue;
             }
-            if (!check_ownership(p, self.items.get_mut(index)$.some(), requests, diagnostics,
-                self.sources$.mut_ref(), self.receivers$.mut_ref(), self.work$.mut_ref(), graph.sites$.ref())) {
-                return .failed;
-            }
-            self.items.get_mut(index)$.some().blocked_at = null;
-            _ review = self.items.get(index)$.some().review(p.resolution$.ref(), symbol);
-            if (!self.keep(review, symbol, index)) { self.items.take(index); }
+            return .check(index);
         }
         if (!self.work.idle()) {
             // 外层函数可能正在等待当前常量。诊断位置跟随被阻塞的函数，跨嵌套求值保留。
