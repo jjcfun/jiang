@@ -7,8 +7,8 @@
 
 0.6.1 在异步循环中可能从错误的局部槽读取已经移入协程帧的数组下标。
 独立入口采用 `0.6.1 stable → 0.7.0-bootstrap next → rebuild`。
-过渡源码固定在 `bootstrap/0.7.0` 的 `3f15b29a`。在主仓库根目录设置
-`BOOTSTRAP_SOURCE` 指向该提交的独立工作树，执行以下命令。
+过渡源码固定在 `bootstrap/0.7.0` 的 `da16a851`。该版本减少了嵌套协程的借用分析和布局计算开销，
+并限制大子帧的内嵌。在主仓库根目录设置 `BOOTSTRAP_SOURCE` 指向该提交的独立工作树，执行以下命令。
 
 ```bash
 export BUILD_DIR="$PWD/build/rebuild-0.7/bootstrap"
@@ -16,6 +16,7 @@ export BUILD_DIR="$PWD/build/rebuild-0.7/bootstrap"
   cd "${BOOTSTRAP_SOURCE:?set BOOTSTRAP_SOURCE to the bootstrap checkout}"
   BOOTSTRAP_RELEASE_VERSION=0.6.1 BOOTSTRAP_BIN="$HOME/.jiang/versions/0.6.1/bin/jiangc" \
     COMPILER_BUILD_MODE=release BOOTSTRAP_DEPTH=next VERIFY=none bash script/build_next.sh
+  JIANGC="$BUILD_DIR/bin/jiangc.next" bash script/test_continuation_liveness.sh
 )
 unset BUILD_DIR
 BOOTSTRAP_RELEASE_VERSION=0.7.0-bootstrap bash script/build_rebuild.sh
