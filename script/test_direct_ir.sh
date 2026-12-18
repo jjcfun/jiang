@@ -492,6 +492,30 @@ for mode in debug release; do
   if [ "$mode" = debug ]; then test "$code" = 17; else test "$code" = 42; fi
 done
 
+# 两份直接导入一起解析，声明按文件发现顺序和文件内源码顺序发布。
+mkdir "$work/parallel"
+cat > "$work/parallel/main.jiang" <<'END'
+alias a = import "a.jiang";
+alias b = import "b.jiang";
+Int main() { a.first() + b.last() }
+END
+cat > "$work/parallel/a.jiang" <<'END'
+public Int first() { 10 }
+public Int second() { 11 }
+END
+echo 'public Int last() { 32 }' > "$work/parallel/b.jiang"
+"$JIANGC" --dump-resolution -o "$work/parallel.ir" "$work/parallel/main.jiang"
+grep -Eo '@[ab]::@(first|second|last)' "$work/parallel.ir" > "$work/order"
+printf '%s\n' '@a::@first' '@a::@second' '@b::@last' | diff - "$work/order"
+
+# 首个文件的解析错误优先于后续文件的词法错误。
+echo 'public Int broken( {' >> "$work/parallel/a.jiang"
+echo 'public Int last() { "' > "$work/parallel/b.jiang"
+if "$JIANGC" --check "$work/parallel/main.jiang" 2>"$work/parallel.log"; then exit 1; fi
+grep -Fq 'a.jiang:3:' "$work/parallel.log"
+grep -Fq 'expected_identifier' "$work/parallel.log"
+if grep -Fq 'b.jiang:' "$work/parallel.log"; then exit 1; fi
+
 # 重建声明索引后保留两个隐式模块。
 "$JIANGC" --dump-resolution -o "$work/implicit.ir" test/rebuild/run/implicit_executor.jiang
 grep -Fq '@<executor>::@<types>::@Domain' "$work/implicit.ir"

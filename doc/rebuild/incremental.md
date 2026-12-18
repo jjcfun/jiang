@@ -64,7 +64,7 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 
 ## 并发执行与结果发布
 
-**目标架构**。目前[文件收集](../../src/compiler/rebuild/inputs.jiang)已支持并发词法扫描，
+**目标架构**。目前[文件收集](../../src/compiler/rebuild/inputs.jiang)已支持按文件并发扫描和构造语法 IR，
 [PassManager](../../src/compiler/ir/pass.jiang) 统一使用异步入口，
 [框架用例](../../test/compiler/ir/framework/run/async_pass.jiang)覆盖同域挂起与恢复。
 每个 Pipeline 拥有一个 [RequestManager](../../src/compiler/ir/requests.jiang)，
@@ -102,6 +102,8 @@ Driver 固定本轮输入快照和方言注册表，配置两个 [Domain](../../
 `PassManager.run` 和所有自定义 Pass 统一声明为 [不绑定执行域的 `async`](../capability-design.md#默认-domain)。
 Driver 在进入协程运行时时选择 Domain。Pass 沿用调用方的执行域，挂起后在同一域恢复，
 无需为每次调用创建 Task。并发域内的任务仍须独占自己的 Body，同域不保证同一线程。
+Pass 内部可[调用绑定其他域的服务](../../test/compiler/ir/framework/run/async_pass.jiang)，
+只传递可跨域的参数和结果。`Body&!` 留在原任务，等待返回后继续改写。
 
 局部 IR 改写、转换规则、验证和驻留保持同步。只有需要调用异步操作的辅助函数才声明为 `async`。
 Worklist 仍可在一次 Pass 内管理就绪操作。
