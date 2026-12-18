@@ -6,6 +6,8 @@ import ir;
 import source;
 import func;
 import mem;
+import place;
+alias headers = import "./headers.jiang";
 import aggregate;
 alias map = import "../../../support/map.jiang";
 alias overload = import "./overload.jiang";
@@ -77,8 +79,8 @@ Int verify_candidates(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attr
 alias TraitIndex = map.WyHashMap<Int, (ir.Operation, constraints.TraitDeclaration)>;
 alias AssociatedIndex = map.WyHashMap<Int, constraints.AssociatedDeclaration>;
 
-/// 同一声明的签名、外部链接和入口在请求完成前一起写入。
-public struct SignatureUpdate: Copyable {
+/// 已完成的签名和提交时必须仍然成立的链接事实。跨域传递时不借用声明图和索引。
+public struct SignatureUpdate: Copyable, Sendable {
     public ir.Operation op;
     public Int index;
     public Int owner;
@@ -87,31 +89,83 @@ public struct SignatureUpdate: Copyable {
     public ir.Attribute? external = null;
     public ir.Attribute abi;
     public source.Entry? role = null;
+    ir.Attribute? prior = null;
+    Bool publish = true;
+
+    /// 同名声明共享 ABI，各自保留源码身份和调用权限。返回空值表示链接冲突。
+    public SignatureUpdate? build(
+        ir.Context& ctx, headers.Header header, ir.Operation op, ir.Type[]& inputs, ir.Type result,
+        ir.Attribute? contract, source.Entry? role, ir.Attribute? prior
+    ) {
+        _ method = header.method;
+        _ storage = method.evaluation == source.Evaluation.storage;
+        _ name = header.link_name(ctx);
+        ir.Symbol? link! = null;
+        if name is .some(label) {
+            _ text = ctx.attribute_name(label);
+            if (string.equal(text, "main")) { return null; }
+            if prior is .some(existing) {
+                if storage {
+                    guard mem.Global.decode(ctx, existing) is .some(binding) && binding.external() && method.external()
+                        && binding.writable == method.writable_storage
+                        && mem.element_type(ctx, binding.address) == result else { return null; }
+                    link = binding.link;
+                } else {
+                    if (func.symbol(ctx, existing) == null || func.arity(ctx, existing) != inputs.length
+                        || func.component(ctx, existing, 0) != result || func.contract(ctx, existing) != contract) {
+                        return null;
+                    }
+                    for Int i in 0..inputs.length {
+                        if (func.component(ctx, existing, i + 1) != inputs[i]) { return null; }
+                    }
+                    link = func.linkage(ctx, existing);
+                }
+                guard link is .some(target) && string.equal(ctx.symbol_name(target), text) else { return null; }
+            } else if (string.equal(ctx.symbol_name(header.symbol), text)) {
+                link = header.symbol;
+            } else {
+                link = ctx.derived_symbol(header.symbol, text);
+                if (link == null) { return null; }
+            }
+        } else if (prior != null) { return null; }
+        _ restricted = method.requires_unsafe || method.form == .external_c || method.form == .external_block;
+        _ signature = func.signature(ctx, header.symbol, result, inputs,
+            requires_unsafe = restricted, link = if storage { null } else { link }, contract = contract);
+        ir.Attribute abi! = signature;
+        if storage && link is .some(symbol) {
+            _ address = place.reference(ctx, place.dialect(ctx), result);
+            _ binding = mem.Global(symbol = if method.external() { symbol } else { header.symbol },
+                address = address, writable = method.writable_storage, link = symbol,
+                exported = !method.external());
+            abi = binding.attribute(ctx);
+        }
+        return SignatureUpdate(op = op, index = header.index, owner = header.owner, generic = header.generic,
+            signature = signature, external = name, abi = abi, role = role, prior = prior,
+            publish = prior == null || !method.external());
+    }
 }
 
 Void write_external(
-    ir.Context& ctx, ir.Body&! graph, ir.Block root, declarations.Ops ops, ir.SymbolTableCollection&! tables,
-    ir.Operation?&! linkage, ir.Attribute name, ir.Attribute signature, ir.Location loc
+    ir.Context& ctx, ir.Body&! graph, ir.Block root, declarations.Ops ops, ir.Operation?&! linkage,
+    ir.Operation? previous, ir.Attribute name, ir.Attribute signature, ir.Location loc
 ) {
+    ir.Attribute[2] attrs = [name, signature];
+    if previous is .some(existing) {
+        // 同名的兼容声明升级为定义，符号索引和所有引用保持有效。
+        assert(graph.refine(ctx, existing, ops.external, attrs[..]));
+        return;
+    }
     ir.Value[0] none = [];
     ir.Block block;
     if linkage$.get() is .some(scope) {
-        // 同名的兼容声明升级为定义，符号索引和所有引用保持有效。
-        if tables.lookup(ctx, graph, scope, name) is .some(existing) {
-            ir.Attribute[2] updated = [name, signature];
-            assert(graph.refine(ctx, existing, ops.external, updated[..]));
-            return;
-        }
         block = graph.entry(graph.region(scope, 0))$.some();
     } else {
-        ir.Attribute[0] attrs = [];
-        _ scope = graph.append(ctx, root, ops.linkage, none[..], loc, attrs[..]);
+        ir.Attribute[0] empty_attrs = [];
+        _ scope = graph.append(ctx, root, ops.linkage, none[..], loc, empty_attrs[..]);
         ir.Type[0] empty = [];
-        _ region = graph.region(scope, 0);
-        block = graph.add_block(region, empty[..]);
+        block = graph.add_block(graph.region(scope, 0), empty[..]);
         linkage$.set(scope);
     }
-    ir.Attribute[2] attrs = [name, signature];
     graph.append(ctx, block, ops.external, none[..], loc, attrs[..]);
 }
 
@@ -148,10 +202,20 @@ public struct DeclarationGraph: Movable, Sendable {
                 && declarations.decode(ctx, graph.attrs(update.op)[0]) is .some(task)
                 && task is .signature(index, owner) && index == update.index && owner == update.owner
                 else { return false; }
+            // 两个声明可能在相同链接记录上完成计算。提交前检查记录，失败时不改图和工作队列。
+            ir.Operation? previous! = null;
+            if update.external is .some(name) {
+                ir.Attribute[2] attrs = [name, update.abi];
+                if (ctx.validate(ops.external, attrs[..]) != 0) { return false; }
+                if linkage$.get() is .some(scope) { previous = tables.lookup(ctx, graph, scope, name); }
+                if previous is .some(record) {
+                    if (graph.attrs(record)[1] != update.prior) { return false; }
+                } else if (update.prior != null) { return false; }
+            }
             _ loc = graph.location(update.op);
             work.finish(ctx, graph, ops, update.op, null, update.signature, update.generic);
-            if update.external is .some(name) {
-                write_external(ctx, graph, root, ops, tables, linkage, name, update.abi, loc);
+            if update.publish && update.external is .some(name) {
+                write_external(ctx, graph, root, ops, linkage, previous, name, update.abi, loc);
             }
             if update.role is .some(role) {
                 entries.publish(ctx, graph, root, ops.entry, role, owner, symbol, loc);
