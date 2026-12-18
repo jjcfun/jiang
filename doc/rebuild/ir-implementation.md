@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | Driver / Parser | Parser 直接生成语法 IR。Driver 选择输入、目标和执行域 | Driver 仍遍历定义并安排约束检查、实例准备和发射 |
 | Context | `convert.Pipeline.ctx` 管理方言、身份与驻留。操作记录分段存储，每条记录只保存一次 | 验证并发驻留的一致性 |
-| IR Storage | 源码绑定图、解析图和函数体保存事实。`Resolution.state` 保护声明和解析图 | 完整恢复时仍需持锁扫描一次解析图 |
+| IR Storage | 源码绑定图、解析图和函数体保存事实。`Resolution` 分开共享查询和独占恢复 | 整图恢复仍需等待共享任务结束 |
 | AnalysisManager | 管理作用域索引和部分派生分析 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
 | RequestManager | `Resolution.shared` 负责签名认领与唤醒 | `evaluations.Requests` 仍协调布局重试和求值 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
@@ -32,7 +32,7 @@
 ```text
 Driver.lower → evaluations.convert_item → stages.resolve_item / FunctionPass → sema.Requests
     → Resolution.shared (RequestManager)       认领或订阅签名
-    → Resolution.state (Mutex<Declarations>)  定位声明槽或读取已有签名
+    → Resolution.with_declarations           定位声明槽或读取已有签名
     → 锁外准备类型、推导契约并构造签名
     → RequestManager.commit                   核对提交权后释放请求锁
     → DeclarationGraph                        核对声明并改写操作、链接和入口
@@ -55,7 +55,11 @@ Driver.lower → evaluations.convert_item → stages.resolve_item / FunctionPass
 [静态数据收集](../../src/compiler/rebuild/stages.jiang)在外部链接写入结束后按声明顺序读取。
 图锁内每批只取固定数量的操作属性句柄，锁外解码并收集导出全局变量。游标只在本轮发射期间有效。
 显式转储解析图时，[Driver](../../src/compiler/rebuild/driver.jiang)触发完整恢复、约束索引复核和最终验证与格式化。
-这些操作仍需持锁遍历，正常发射不经过该路径。
+这三项操作均要求独占 `Resolution&!`，正常发射不经过该路径。
+[Resolution](../../src/compiler/dialect/jiang/sema/members.jiang) 的共享入口只允许在同步回调里借用声明。
+任务汇合后，私有的独占入口在锁内取走单元素容器的底层存储，锁外执行整图操作，再在锁内归还。
+图内对象不搬移。校验失败也经过同一归还路径。独占期间没有并发读者，不能从回调重入查询。
+[跨域默认值用例](../../test/compiler/ir/framework/run/high_level.jiang)在两个任务发布后重复检查恢复、转储与后续查询。
 
 ### P0 类型匹配
 

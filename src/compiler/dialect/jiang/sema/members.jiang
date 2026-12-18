@@ -356,22 +356,51 @@ public struct Resolution: Movable, Sendable {
     public declarations.Ops ops;
     public inference.TypeMatcher matcher!;
     public ir.RequestManager shared! = ir.RequestManager();
-    // 回调只操作传入的声明，禁止在回调内重新进入同一张图。
-    public Mutex<Declarations>^ state;
+    // 只存一张图。单元素容器允许独占阶段移交整块存储，不移动图内对象。
+    Mutex<list.ArrayList<Declarations>>^ state;
 
     public Resolution define(ir.Context&! ctx, ir.Dialect d) {
-        _ data = Declarations.define(ctx, d);
+        return Resolution.from_graph(Declarations.define(ctx, d));
+    }
+
+    public Resolution from_graph(Declarations data) {
         _ ops = data.graph.ops;
         _ matcher = inference.TypeMatcher(op = data.nominal);
-        return Resolution(ops = ops, matcher = matcher, state = new Mutex<Declarations>(data));
+        _ slot! = list.ArrayList<Declarations>(1);
+        slot.add(data);
+        return Resolution(ops = ops, matcher = matcher, state = new Mutex<list.ArrayList<Declarations>>(slot));
+    }
+
+    /// 共享路径只在同步回调内借用声明。回调不能重入同一张图。
+    @inline
+    @life(return: action.r)
+    public R with_declarations<R>(self, FnOnce<R r, Declarations&! x> action) {
+        return self.state.with_lock<R>({ [action] slot => action(slot.mut_ref_at(0)) });
+    }
+
+    /// 仅在任务汇合后使用。锁内移交所有权，验证失败也将原存储归还。
+    @life(return: action.r)
+    R exclusive<R>(Self&! self, FnOnce<R r, Declarations&! x> action) {
+        _ owned! = self.state.with_lock<list.ArrayList<Declarations>>({ slot => slot.take() });
+        _ result = action(owned.mut_ref_at(0));
+        self.state.with_lock<Void>({ [owned] slot => slot$.set(owned); });
+        return result;
+    }
+
+    public Bool restore_checks(Self&! self, ir.Context& ctx) {
+        return self.exclusive<Bool>({ [ctx] data => data.rebuild_indices(ctx) });
+    }
+
+    public Bool restore_indices(Self&! self, ir.Context& ctx, RestoredTypes&! types) {
+        return self.exclusive<Bool>({ [ctx, types] data => data.rebuild_indices(ctx, types) });
     }
 
     public ir.Type? receiver(self, ir.Context& ctx, ir.Symbol symbol) {
-        return self.state.with_lock<ir.Type?>({ [ctx, symbol] data => data.graph.receiver(ctx, symbol) });
+        return self.with_declarations<ir.Type?>({ [ctx, symbol] data => data.graph.receiver(ctx, symbol) });
     }
 
     public ir.Attribute? method(self, ir.Context& ctx, ir.Symbol requirement, ir.Symbol provider) {
-        return self.state.with_lock<ir.Attribute?>({ [ctx, requirement, provider] data =>
+        return self.with_declarations<ir.Attribute?>({ [ctx, requirement, provider] data =>
             _ key = data.method_key(ctx, requirement, provider);
             guard data.methods.get(key.index) is .some(op) else { return null; }
             data.method_signature(ctx, op$.get())
@@ -382,7 +411,7 @@ public struct Resolution: Movable, Sendable {
     public Bool record_method(
         self, ir.Context& ctx, ir.Symbol requirement, ir.Symbol provider, ir.Attribute signature, ir.Location loc
     ) {
-        return self.state.with_lock<Bool>({ [ctx, requirement, provider, signature, loc] data =>
+        return self.with_declarations<Bool>({ [ctx, requirement, provider, signature, loc] data =>
             _ key = data.method_key(ctx, requirement, provider);
             if data.methods.get(key.index) is .some(op) { return data.method_signature(ctx, op$.get()) == signature; }
             guard func.symbol(ctx, signature) is .some(target)
@@ -399,18 +428,18 @@ public struct Resolution: Movable, Sendable {
     }
 
     public Bool uses_default(self, Int index) {
-        return self.state.with_lock<Bool>({ [index] data => data.defaults.users.has(index) });
+        return self.with_declarations<Bool>({ [index] data => data.defaults.users.has(index) });
     }
 
     /// 普通函数只需复核默认值依赖，泛型还需复核实例化后可能重选的调用。
     public Bool needs_call_review(self, ir.Symbol symbol, Bool generic) {
-        return self.state.with_lock<Bool>({ [symbol, generic] data =>
+        return self.with_declarations<Bool>({ [symbol, generic] data =>
             data.defaults.users.has(symbol.index) || generic && data.has_calls(symbol)
         });
     }
 
     public ir.Symbol? borrowed_default(self, Int index) {
-        return self.state.with_lock<ir.Symbol?>({ [index] data =>
+        return self.with_declarations<ir.Symbol?>({ [index] data =>
             if (index >= data.defaults.borrowed.len()) { return null; }
             data.defaults.borrowed.get(index)
         });
@@ -423,7 +452,7 @@ public struct Resolution: Movable, Sendable {
         while true {
             batch.clear();
             _ start = cursor;
-            cursor = self.state.with_lock<ir.Operation?>({ [start, ref! batch] data =>
+            cursor = self.with_declarations<ir.Operation?>({ [start, ref! batch] data =>
                 data.graph.read_links(start, batch$.mut_ref())
             });
             for attr in batch.slice() {
@@ -434,15 +463,15 @@ public struct Resolution: Movable, Sendable {
     }
 
     public ir.Symbol? program_entry(self, ir.Context& ctx) {
-        return self.state.with_lock<ir.Symbol?>({ [ctx] data => data.graph.program_entry(ctx) });
+        return self.with_declarations<ir.Symbol?>({ [ctx] data => data.graph.program_entry(ctx) });
     }
 
     public ir.Type? layout(self, ir.Context& ctx, ir.Symbol symbol) {
-        return self.state.with_lock<ir.Type?>({ [ctx, symbol] data => data.layout(ctx, symbol) });
+        return self.with_declarations<ir.Type?>({ [ctx, symbol] data => data.layout(ctx, symbol) });
     }
 
     public AliasState alias_state(self, ir.Context& ctx, ir.Operation op) {
-        return self.state.with_lock<AliasState>({ [ctx, op] data =>
+        return self.with_declarations<AliasState>({ [ctx, op] data =>
             _ body = data.graph.body$.ref();
             ir.Parameter? target! = null;
             if (body.name(op) == data.paths.bound) { target = ctx.arguments(body.attrs(op)[1])[0]; }
@@ -452,7 +481,7 @@ public struct Resolution: Movable, Sendable {
 
     /// 隐式导入可被迟到的同名声明遮蔽。允许重选目标，但不能覆盖查询后被别人修改的绑定。
     public Bool bind_import(self, ir.Context& ctx, ir.Operation op, AliasState prior, ir.Symbol symbol) {
-        return self.state.with_lock<Bool>({ [ctx, op, prior, symbol] data =>
+        return self.with_declarations<Bool>({ [ctx, op, prior, symbol] data =>
             _ body = data.graph.body$.ref();
             if (op.owner != body.root().owner || op.index < 0 || op.index >= body.operation_count()) { return false; }
             _ kind = body.name(op);
@@ -470,17 +499,17 @@ public struct Resolution: Movable, Sendable {
     }
 
     public ir.Operation request_layout(self, ir.Context& ctx, ir.Symbol symbol, ir.Location site, Bool sum) {
-        return self.state.with_lock<ir.Operation>({ [ctx, symbol, site, sum] data =>
+        return self.with_declarations<ir.Operation>({ [ctx, symbol, site, sum] data =>
             data.request_layout(ctx, symbol, site, sum)
         });
     }
 
     public ir.Type? forward_type(self, ir.Context& ctx, ir.Symbol symbol) {
-        return self.state.with_lock<ir.Type?>({ [ctx, symbol] data => data.forward_type(ctx, symbol) });
+        return self.with_declarations<ir.Type?>({ [ctx, symbol] data => data.forward_type(ctx, symbol) });
     }
 
     public ir.Type forward_record(self, ir.Context& ctx, ir.Symbol symbol) {
-        return self.state.with_lock<ir.Type>({ [ctx, symbol] data =>
+        return self.with_declarations<ir.Type>({ [ctx, symbol] data =>
             if data.layout(ctx, symbol) is .some(t) { return t; }
             data.forward_record(ctx, symbol)
         });
@@ -488,7 +517,7 @@ public struct Resolution: Movable, Sendable {
 
     /// 计算已经完成，提交时校验请求身份。冲突结果不能追加约束或 Trait 实现。
     public Bool publish_type(self, ir.Context& ctx, TypeUpdate update, checks.Batch&!? batch = null) {
-        return self.state.with_lock<Bool>({ [ctx, update, batch] data =>
+        return self.with_declarations<Bool>({ [ctx, update, batch] data =>
             if (!data.apply_type(ctx, update)) { return false; }
             if batch$.move() is .some(items) { data.publish_checks(ctx, items); }
             true
@@ -496,39 +525,39 @@ public struct Resolution: Movable, Sendable {
     }
 
     public constraints.Bounds? trait_bounds(self, ir.Symbol symbol) {
-        return self.state.with_lock<constraints.Bounds?>({ [symbol] data => data.trait_bounds(symbol) });
+        return self.with_declarations<constraints.Bounds?>({ [symbol] data => data.trait_bounds(symbol) });
     }
 
     public constraints.Associated? trait_defaults(self, ir.Symbol symbol) {
-        return self.state.with_lock<constraints.Associated?>({ [symbol] data => data.trait_defaults(symbol) });
+        return self.with_declarations<constraints.Associated?>({ [symbol] data => data.trait_defaults(symbol) });
     }
 
     public constraints.AssociatedDeclaration? associated_item(self, ir.Symbol key) {
-        return self.state.with_lock<constraints.AssociatedDeclaration?>({ [key] data => data.associated_item(key) });
+        return self.with_declarations<constraints.AssociatedDeclaration?>({ [key] data => data.associated_item(key) });
     }
 
     public Bool associated_type(self, ir.Symbol key) {
-        return self.state.with_lock<Bool>({ [key] data => data.associated_type(key) });
+        return self.with_declarations<Bool>({ [key] data => data.associated_type(key) });
     }
 
     public Bool publish_trait(self, ir.Context& ctx, ir.Symbol key, constraints.Bounds bounds, ir.Location site) {
-        return self.state.with_lock<Bool>({ [ctx, key, bounds, site] data =>
+        return self.with_declarations<Bool>({ [ctx, key, bounds, site] data =>
             data.publish_trait(ctx, key, bounds, site)
         });
     }
 
     public Bool publish_defaults(self, ir.Context& ctx, ir.Symbol key, constraints.Associated defaults) {
-        return self.state.with_lock<Bool>({ [ctx, key, defaults] data => data.publish_defaults(ctx, key, defaults) });
+        return self.with_declarations<Bool>({ [ctx, key, defaults] data => data.publish_defaults(ctx, key, defaults) });
     }
 
     public Bool publish_associated(self, ir.Context& ctx, ir.Attribute[]& attrs, ir.Location site) {
-        return self.state.with_lock<Bool>({ [ctx, attrs, site] data => data.publish_associated(ctx, attrs, site) });
+        return self.with_declarations<Bool>({ [ctx, attrs, site] data => data.publish_associated(ctx, attrs, site) });
     }
 
     public Void refine_item(
         self, ir.Context& ctx, ir.Symbol owner, ir.Symbol key, constraints.Bounds required, ir.Location site
     ) {
-        self.state.with_lock<Void>({ [ctx, owner, key, required, site] data =>
+        self.with_declarations<Void>({ [ctx, owner, key, required, site] data =>
             data.refine_item(ctx, owner, key, required, site);
         });
     }
@@ -536,15 +565,15 @@ public struct Resolution: Movable, Sendable {
     /// 提交时核对声明身份并原地改写，离开图锁后再通知订阅者。
     public Bool commit_signature(self, ir.Context& ctx, ir.RequestAttempt ticket, SignatureUpdate update) {
         return self.shared.commit(ticket, update.signature, { [self, ctx, update] key =>
-            self.state.with_lock<Bool>({ [ctx, key, update] data =>
+            self.with_declarations<Bool>({ [ctx, key, update] data =>
                 data.graph.write_signature(ctx, key, update)
             })
         });
     }
 
     /// 仅在显式转储时验证并格式化同一版本的解析图。
-    public ir.Location? dump(self, ir.Context& ctx, std.StringBuilder&! text) {
-        return self.state.with_lock<ir.Location?>({ [ctx, text] data =>
+    public ir.Location? dump(Self&! self, ir.Context& ctx, std.StringBuilder&! text) {
+        return self.exclusive<ir.Location?>({ [ctx, text] data =>
             _ graph = data.graph.body$.ref();
             if ir.verify_with(ctx, graph, data.graph.analyses$.mut_ref()) is .some(issue) { return issue.location; }
             text.append(ir.format_body(ctx, graph).bytes());
@@ -553,7 +582,7 @@ public struct Resolution: Movable, Sendable {
     }
 
     public Int check_count(self) {
-        return self.state.with_lock<Int>({ data => data.obligations.len() });
+        return self.with_declarations<Int>({ data => data.obligations.len() });
     }
 
     /// 本轮只追加约束，读取者各自保留游标。解析属性和验证语义时不再持有图锁。
@@ -561,7 +590,7 @@ public struct Resolution: Movable, Sendable {
         self, Int start, Int end, small.SmallVector<(ir.Attribute, ir.Location)>&! facts
     ) {
         facts.clear();
-        self.state.with_lock<Void>({ [start, end, facts] data =>
+        self.with_declarations<Void>({ [start, end, facts] data =>
             for Int i in start..end {
                 facts.add(data.obligations.get(data.graph.body$.ref(), i));
                 if (facts.len() == facts.capacity()) { break; }
@@ -575,7 +604,7 @@ public struct Resolution: Movable, Sendable {
             _ edge = edges[i];
             if (!edge.use.nested) { continue; }
             _ cyclic = calls.cyclic_default(edge.use, edges[..i], { [ref self] node, pending =>
-                self.state.with_lock<Void>({ [node, pending] data => data.defaults.enqueue(node, pending); });
+                self.with_declarations<Void>({ [node, pending] data => data.defaults.enqueue(node, pending); });
             });
             if (!cyclic) { continue; }
             UInt8[]& code = if edge.field { "recursive_field_initializer" }
@@ -587,7 +616,7 @@ public struct Resolution: Movable, Sendable {
 
     /// 只在依赖图未变时接受检查结果。失败和过期的尝试都保留任务的整批待发布数据。
     Bool commit_definition(self, ir.Context& ctx, checks.Definition&! task, Int? revision) {
-        return self.state.with_lock<Bool>({ [ctx, task, revision] data =>
+        return self.with_declarations<Bool>({ [ctx, task, revision] data =>
             if revision is .some(expected) && expected != data.default_revision { return false; }
             for edge in task.defaults.slice() { data.append_default(ctx, edge.use, edge.site); }
             for site in task.sites.slice() { data.record_call(ctx, site); }
@@ -607,9 +636,11 @@ public struct Resolution: Movable, Sendable {
             return null;
         }
         while true {
-            _ version = self.state.with_lock<Int>({ data => data.default_revision });
+            _ version = self.with_declarations<Int>({ data => data.default_revision });
             if self.check_defaults(task.defaults.slice()) is .some(issue) {
-                if self.state.with_lock<Bool>({ [version] data => data.default_revision == version }) { return issue; }
+                if self.with_declarations<Bool>({ [version] data => data.default_revision == version }) {
+                    return issue;
+                }
                 continue;
             }
             if (self.commit_definition(ctx, task, version)) { break; }
