@@ -492,26 +492,64 @@ public struct Interner: Movable, Sendable {
     }
 }
 
-/// 族内的输出数固定，可变输入的长度参与索引。命中后仍逐项核对签名。
-UInt64 signature_key(Int family, Type[]& inputs, Type[]& outputs) {
-    hash.WyHasher h! = hash.WyHasher();
+/// 族内的输出数固定，可变输入的长度参与索引。回退时按相同顺序读取跨页的参数。
+hash.WyHasher signature_prefix(Int family, Int inputs) {
+    _ h! = hash.WyHasher();
     h.write(UInt64(family));
-    h.write(UInt64(inputs.length));
+    h.write(UInt64(inputs));
+    return h;
+}
+
+UInt64 signature_key(Int family, Type[]& inputs, Type[]& outputs) {
+    _ h! = signature_prefix(family, inputs.length);
     for t in inputs { h.write(UInt64(t.index)); }
     for t in outputs { h.write(UInt64(t.index)); }
     return h.finish();
 }
 
-/// 签名及其参数和冲突链一起发布。锁内只复制签名和类型，方言回调在锁外执行。
-struct OperationStorage: Movable, Sendable {
-    list.ArrayList<Name> names! = list.ArrayList<Name>();
+/// 签名和全部参数随所属操作一起发布。两个区间共用同一套全局编号。
+struct OperationRecords: Movable, Sendable {
     list.ArrayList<OperationName> prototypes! = list.ArrayList<OperationName>();
     list.ArrayList<Signature> signatures! = list.ArrayList<Signature>();
-    InternIndex operations! = InternIndex();
     list.ArrayList<Type> parameters! = list.ArrayList<Type>();
 
+    Void absorb(Self&! self, OperationRecords&! tail) {
+        if (tail.signatures.empty()) { return; }
+        if (self.signatures.empty()) {
+            self.prototypes = tail.prototypes.take();
+            self.signatures = tail.signatures.take();
+            self.parameters = tail.parameters.take();
+            return;
+        }
+        self.prototypes.append_all(tail.prototypes.take());
+        self.signatures.append_all(tail.signatures.take());
+        self.parameters.append_all(tail.parameters.take());
+    }
+}
+
+/// 锁内只追加待发布条目。按名称和结构查找的索引覆盖已发布和新增两个区间。
+struct OperationStorage: Movable, Sendable {
+    list.ArrayList<Name> names! = list.ArrayList<Name>();
+    InternIndex operations! = InternIndex();
+    OperationRecords tail! = OperationRecords();
+
+    OperationName prototype(self, OperationRecords& prefix, Int i) {
+        if (i < prefix.prototypes.len()) { return prefix.prototypes.get(i); }
+        return self.tail.prototypes.get(i - prefix.prototypes.len());
+    }
+
+    Signature signature(self, OperationRecords& prefix, Int i) {
+        if (i < prefix.signatures.len()) { return prefix.signatures.get(i); }
+        return self.tail.signatures.get(i - prefix.signatures.len());
+    }
+
+    Type parameter(self, OperationRecords& prefix, Int i) {
+        if (i < prefix.parameters.len()) { return prefix.parameters.get(i); }
+        return self.tail.parameters.get(i - prefix.parameters.len());
+    }
+
     OperationName? register(
-        Self&! self, Bool reuse, Dialect dialect, UInt8[]& name, Behavior behavior,
+        Self&! self, OperationRecords& prefix, Bool reuse, Dialect dialect, UInt8[]& name, Behavior behavior,
         Type[]& inputs, Type[]& outputs, Int regions, Int successors,
         RegionKind region_kind, RawFn<Int, Context&, OperationName, Attribute[]&>? verifier,
         Bool variadic_inputs, Bool symbol_table, SymbolName? symbol_name
@@ -525,13 +563,13 @@ struct OperationStorage: Movable, Sendable {
         _ id = intern(self.names$.mut_ref(), dialect.index, name);
         if (id != family) {
             if (!reuse) { return null; }
-            _ prototype = self.prototypes.get(id);
-            _ old = self.signatures.get(prototype.index);
+            _ prototype = self.prototype(prefix, id);
+            _ old = self.signature(prefix, prototype.index);
             if (old.behavior != behavior || old.inputs != inputs.length || old.outputs != outputs.length
                 || old.regions != regions || old.successors != successors || old.region_kind != region_kind
                 || old.variadic_inputs != variadic_inputs || old.symbol_table != symbol_table
                 || old.symbol_name != symbol_name || old.verifier != verifier) { return null; }
-            return self.specialize(prototype, inputs, outputs);
+            return self.specialize(prefix, prototype, inputs, outputs);
         }
         _ sig = Signature(
             family = family, dialect = dialect, behavior = behavior, input_start = 0, inputs = inputs.length,
@@ -539,18 +577,20 @@ struct OperationStorage: Movable, Sendable {
             output_start = inputs.length, outputs = outputs.length,
             regions = regions, successors = successors, region_kind = region_kind, verifier = verifier
         );
-        _ op = self.append(signature_key(family, inputs, outputs), sig, inputs, outputs);
-        self.prototypes.add(op);
+        _ op = self.append(prefix, signature_key(family, inputs, outputs), sig, inputs, outputs);
+        self.tail.prototypes.add(op);
         return op;
     }
 
-    OperationName append(Self&! self, UInt64 key, Signature sig, Type[]& inputs, Type[]& outputs) {
-        Int index = self.signatures.len();
+    OperationName append(
+        Self&! self, OperationRecords& prefix, UInt64 key, Signature sig, Type[]& inputs, Type[]& outputs
+    ) {
+        Int index = self.operations.previous.len();
         self.operations.add(key);
-        Int start = self.parameters.len();
-        for t in inputs { self.parameters.add(t); }
-        for t in outputs { self.parameters.add(t); }
-        self.signatures.add(Signature(
+        Int start = prefix.parameters.len() + self.tail.parameters.len();
+        for t in inputs { self.tail.parameters.add(t); }
+        for t in outputs { self.tail.parameters.add(t); }
+        self.tail.signatures.add(Signature(
             family = sig.family, dialect = sig.dialect, behavior = sig.behavior, input_start = start,
             variadic_inputs = sig.variadic_inputs, symbol_table = sig.symbol_table, symbol_name = sig.symbol_name,
             inputs = inputs.length, output_start = start + inputs.length, outputs = sig.outputs, regions = sig.regions,
@@ -560,88 +600,71 @@ struct OperationStorage: Movable, Sendable {
     }
 
     /// 按输入、输出顺序改写签名中的一个类型，保留操作族和其他形参。
-    OperationName specialize_type(Self&! self, OperationName op, Int position, Type t) {
-        _ sig = self.signatures.get(op.index);
+    OperationName specialize_type(Self&! self, OperationRecords& prefix, OperationName op, Int position, Type t) {
+        _ sig = self.signature(prefix, op.index);
         _ count = sig.inputs + sig.outputs;
         assert(position >= 0 && position < count);
         small.SmallVector<Type> types! = small.SmallVector<Type>(count);
         for Int i in 0..count {
-            types.add(if i == position { t } else { self.parameters.get(sig.input_start + i) });
+            types.add(if i == position { t } else { self.parameter(prefix, sig.input_start + i) });
         }
-        return self.specialize(op, types.slice()[..sig.inputs], types.slice()[sig.inputs..]);
+        return self.specialize(prefix, op, types.slice()[..sig.inputs], types.slice()[sig.inputs..]);
     }
 
     /// 可变输入原型允许不同实参数量。每个具体签名仍有固定的输入个数和类型。
     OperationName specialize(
-        Self&! self, OperationName op, Type[]& inputs, Type[]& outputs
+        Self&! self, OperationRecords& prefix, OperationName op, Type[]& inputs, Type[]& outputs
     ) {
-        Signature sig = self.signatures.get(op.index);
+        Signature sig = self.signature(prefix, op.index);
         assert((sig.variadic_inputs || sig.inputs == inputs.length) && sig.outputs == outputs.length);
-        if (sig.inputs == inputs.length && self.same_types(sig.input_start, inputs)
-            && self.same_types(sig.output_start, outputs)) { return op; }
+        if (sig.inputs == inputs.length && self.same_types(prefix, sig.input_start, inputs)
+            && self.same_types(prefix, sig.output_start, outputs)) { return op; }
         _ key = signature_key(sig.family, inputs, outputs);
         Int i! = self.operations.first(key);
         while i >= 0 {
-            _ other = self.signatures.get(i);
+            _ other = self.signature(prefix, i);
             if (sig.family == other.family && other.inputs == inputs.length
-                && self.same_types(other.input_start, inputs) && self.same_types(other.output_start, outputs)) {
+                && self.same_types(prefix, other.input_start, inputs)
+                && self.same_types(prefix, other.output_start, outputs)) {
                 return OperationName(index = i);
             }
             i = self.operations.previous.get(i);
         }
-        return self.append(key, sig, inputs, outputs);
+        return self.append(prefix, key, sig, inputs, outputs);
     }
 
-    Bool same_types(self, Int start, Type[]& types) {
+    Bool same_types(self, OperationRecords& prefix, Int start, Type[]& types) {
         for Int i in 0..types.length {
-            if (self.parameters.get(start + i) != types[i]) { return false; }
+            if (self.parameter(prefix, start + i) != types[i]) { return false; }
         }
         return true;
     }
 
-    Void rewind(Self&! self, Int count) {
-        assert(count >= 0 && count <= self.signatures.len());
-        if (count == self.signatures.len()) { return; }
-        // 按发布顺序逆向移除，冲突链上更早的签名仍可被查询。
+    Void rewind(Self&! self, OperationRecords&! prefix, Int count) {
+        assert(count >= 0 && count <= self.operations.previous.len());
+        if (count == self.operations.previous.len()) { return; }
         while self.operations.previous.len() > count {
-            _ sig = self.signatures.get(self.operations.previous.len() - 1);
-            _ params = self.parameters.slice();
-            _ key = signature_key(sig.family, params[sig.input_start..sig.output_start],
-                params[sig.output_start..sig.output_start + sig.outputs]);
-            self.operations.undo(key);
+            _ sig = self.signature(prefix, self.operations.previous.len() - 1);
+            _ h! = signature_prefix(sig.family, sig.inputs);
+            for Int j in sig.input_start..sig.output_start + sig.outputs {
+                h.write(UInt64(self.parameter(prefix, j).index));
+            }
+            self.operations.undo(h.finish());
         }
-        self.parameters.truncate(self.signatures.get(count).input_start);
-        self.signatures.truncate(count);
-        Int families! = self.prototypes.len();
-        while (families > 0 && self.prototypes.get(families - 1).index >= count) { families -= 1; }
-        self.prototypes.truncate(families);
+        _ start = self.signature(prefix, count).input_start;
+        Int families! = self.names.len();
+        while (families > 0 && self.prototype(prefix, families - 1).index >= count) { families -= 1; }
         self.names.truncate(families);
-    }
-}
-
-/// 已发布的签名不可变。独占上下文时补齐只读前缀，追加的特化仍从同步存储读取。
-struct OperationSnapshot: Movable, Sendable {
-    list.ArrayList<OperationName> prototypes! = list.ArrayList<OperationName>();
-    list.ArrayList<Signature> signatures! = list.ArrayList<Signature>();
-    list.ArrayList<Type> parameters! = list.ArrayList<Type>();
-
-    Void extend_from(Self&! view, OperationStorage& data) {
-        _ prototypes = view.prototypes.len();
-        view.prototypes.reserve(data.prototypes.len() - prototypes);
-        _ signatures = view.signatures.len();
-        view.signatures.reserve(data.signatures.len() - signatures);
-        _ parameters = view.parameters.len();
-        view.parameters.reserve(data.parameters.len() - parameters);
-        for Int i in prototypes..data.prototypes.len() { view.prototypes.add(data.prototypes.get(i)); }
-        for Int i in signatures..data.signatures.len() { view.signatures.add(data.signatures.get(i)); }
-        for Int i in parameters..data.parameters.len() { view.parameters.add(data.parameters.get(i)); }
-    }
-
-    Void rewind(Self&! self, Int count) {
-        if (count >= self.signatures.len()) { return; }
-        self.parameters.truncate(self.signatures.get(count).input_start);
-        self.signatures.truncate(count);
-        while !self.prototypes.empty() && self.prototypes.last().index >= count { self.prototypes.pop(); }
+        if (count < prefix.signatures.len()) {
+            self.tail = OperationRecords();
+            prefix.parameters.truncate(start);
+            prefix.signatures.truncate(count);
+            prefix.prototypes.truncate(families);
+        } else {
+            self.tail.parameters.truncate(start - prefix.parameters.len());
+            self.tail.signatures.truncate(count - prefix.signatures.len());
+            self.tail.prototypes.truncate(families - prefix.prototypes.len());
+        }
     }
 }
 
@@ -650,7 +673,7 @@ public struct Context: Movable, Sendable {
     SymbolInterner symbol_ids;
     Interner values;
     Mutex<OperationStorage>^ storage = new Mutex<OperationStorage>(OperationStorage());
-    OperationSnapshot published! = OperationSnapshot();
+    OperationRecords published! = OperationRecords();
     Atomic<Int> body_count = Atomic<Int>(0);
 
     public init(self) {
@@ -719,9 +742,10 @@ public struct Context: Movable, Sendable {
 
     /// 按方言和名字取回已注册的原型，不受后续签名特化的影响。
     public OperationName? lookup_operation(self, Dialect dialect, UInt8[]& name) {
-        return self.storage.with_lock<OperationName?>({ [dialect, name] data =>
+        _ prefix = self.published$.ref();
+        return self.storage.with_lock<OperationName?>({ [prefix, dialect, name] data =>
             guard find(data.names$.ref(), dialect.index, name) is .some(family) else { return null; }
-            data.prototypes.get(family)
+            data.prototype(prefix, family)
         });
     }
 
@@ -753,50 +777,56 @@ public struct Context: Movable, Sendable {
         RegionKind region_kind, RawFn<Int, Context&, OperationName, Attribute[]&>? verifier,
         Bool variadic_inputs, Bool symbol_table, SymbolName? symbol_name
     ) {
+        _ prefix = self.published$.ref();
         return self.storage.with_lock<OperationName?>({
-            [reuse, dialect, name, behavior, inputs, outputs, regions, successors,
+            [prefix, reuse, dialect, name, behavior, inputs, outputs, regions, successors,
                 region_kind, verifier, variadic_inputs, symbol_table, symbol_name] data =>
-            data.register(reuse, dialect, name, behavior, inputs, outputs, regions, successors,
+            data.register(prefix, reuse, dialect, name, behavior, inputs, outputs, regions, successors,
                 region_kind, verifier, variadic_inputs, symbol_table, symbol_name)
         });
     }
 
     public OperationName specialize_type(self, OperationName op, Int position, Type t) {
-        return self.storage.with_lock<OperationName>({ [op, position, t] data =>
-            data.specialize_type(op, position, t)
+        _ prefix = self.published$.ref();
+        return self.storage.with_lock<OperationName>({ [prefix, op, position, t] data =>
+            data.specialize_type(prefix, op, position, t)
         });
     }
 
     public OperationName specialize(self, OperationName op, Type[]& inputs, Type[]& outputs) {
-        return self.storage.with_lock<OperationName>({ [op, inputs, outputs] data =>
-            data.specialize(op, inputs, outputs)
+        _ prefix = self.published$.ref();
+        return self.storage.with_lock<OperationName>({ [prefix, op, inputs, outputs] data =>
+            data.specialize(prefix, op, inputs, outputs)
         });
     }
 
     public Int attribute_count(self) { return self.values.attribute_count(); }
-    public Int operation_count(self) { return self.storage.with_lock<Int>({ data => data.signatures.len() }); }
+    public Int operation_count(self) {
+        return self.storage.with_lock<Int>({ data => data.operations.previous.len() });
+    }
 
     #doc
         撤销尚未发布的操作定义与特化。调用方须先丢弃引用这些签名的函数体和规则。
         类型、属性和方言仍可驻留。操作族仅在其原型也被撤销时移除。
     #end
     public Void rewind_operations(Self&! self, Int count) {
-        self.published.rewind(count);
-        self.storage.with_lock<Void>({ [count] data => data.rewind(count) });
+        OperationRecords&! prefix = self.published$.mut_ref();
+        self.storage.with_lock<Void>({ [ref! prefix, count] data => data.rewind(prefix, count) });
     }
 
-    /// 并发遍历 IR 前调用。只读前缀不保存存储内部指针，写入方仍可扩容。
+    /// 并发遍历 IR 前调用。将新增记录移入只读前缀，原编号不变。
     public Void publish_operations(Self&! self) {
-        OperationSnapshot&! view = self.published$.mut_ref();
-        self.storage.with_lock<Void>({ [ref! view] data => OperationSnapshot.extend_from(view, data); });
+        OperationRecords&! view = self.published$.mut_ref();
+        self.storage.with_lock<Void>({ [ref! view] data => view.absorb(data.tail$.mut_ref()); });
     }
 
     public OperationName prototype(self, OperationName op) {
         if (op.index < self.published.signatures.len()) {
             return self.published.prototypes.get(self.published.signatures.get(op.index).family);
         }
-        return self.storage.with_lock<OperationName>({ [op] data =>
-            data.prototypes.get(data.signatures.get(op.index).family)
+        _ prefix = self.published$.ref();
+        return self.storage.with_lock<OperationName>({ [prefix, op] data =>
+            data.prototype(prefix, data.signature(prefix, op.index).family)
         });
     }
     /// 结构检查完成后调用方言规则。零表示通过，非零诊断编号归该操作的方言解释。
@@ -811,12 +841,14 @@ public struct Context: Movable, Sendable {
 
     public Signature signature(self, OperationName name) {
         if (name.index < self.published.signatures.len()) { return self.published.signatures.get(name.index); }
-        return self.storage.with_lock<Signature>({ [name] data => data.signatures.get(name.index) });
+        _ i = name.index - self.published.signatures.len();
+        return self.storage.with_lock<Signature>({ [i] data => data.tail.signatures.get(i) });
     }
 
     Type parameter(self, Int index) {
         if (index < self.published.parameters.len()) { return self.published.parameters.get(index); }
-        return self.storage.with_lock<Type>({ [index] data => data.parameters.get(index) });
+        _ i = index - self.published.parameters.len();
+        return self.storage.with_lock<Type>({ [i] data => data.tail.parameters.get(i) });
     }
 
     public Type input(self, Signature sig, Int n) {
@@ -832,8 +864,9 @@ public struct Context: Movable, Sendable {
     // 名称字节独立分配。回退需要独占 Context，不能与已借出的切片并存。
     @life(return: self)
     public UInt8[]& operation_name(self, OperationName name) {
-        _ view = self.storage.with_lock<(UInt8*, Int)>({ [name] data =>
-            _ bytes = data.names.ref_at(data.signatures.get(name.index).family).text.bytes();
+        _ prefix = self.published$.ref();
+        _ view = self.storage.with_lock<(UInt8*, Int)>({ [prefix, name] data =>
+            _ bytes = data.names.ref_at(data.signature(prefix, name.index).family).text.bytes();
             unsafe { (bytes$.ptr(), bytes.length) }
         });
         return unsafe { view[0][0..view[1]] };
