@@ -17,11 +17,12 @@
 | --- | --- | --- |
 | Driver / Parser | Parser 直接生成语法 IR。Driver 选择输入、目标和执行域 | Driver 仍遍历定义并安排约束检查、实例准备和发射 |
 | Context | `convert.Pipeline.ctx` 管理方言、身份与驻留 | 验证并发驻留的一致性 |
-| IR Storage | 源码绑定图、解析图和函数体保存事实。`Resolution.state` 保护声明和解析图 | 缩短递归类型查询的持锁范围 |
+| IR Storage | 源码绑定图、解析图和函数体保存事实。`Resolution.state` 保护声明和解析图 | 投影展开、导入和导出检查仍有持锁遍历 |
 | AnalysisManager | 管理作用域索引和部分派生分析 | 类型匹配等索引仍由方言维护 |
 | RequestManager | `Resolution.shared` 负责签名认领与唤醒 | `evaluations.Requests` 仍协调布局重试和求值 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
 | 函数任务 | 函数体和部分待发布约束已独立 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
+| 增量编译 | 同一解析图内可重建作用域索引与签名查询状态 | 跨编辑版本的局部失效和复用仍待验证 |
 
 三个名称相近的对象有不同职责。`sema.signatures.Requests` 提供语义查询，`evaluations.Requests` 管理求值根与结果，
 `ir.RequestManager` 管理跨任务协作。前两者仍有调度逻辑待迁移。
@@ -31,8 +32,8 @@
 ```text
 Driver.lower → evaluations.convert_item → stages.resolve_item / FunctionPass → sema.Requests
     → Resolution.shared (RequestManager)       认领或订阅签名
-    → Resolution.state (Mutex<Declarations>)  准备类型和定位请求
-    → 锁外推导契约并构造签名
+    → Resolution.state (Mutex<Declarations>)  定位声明槽或读取已有签名
+    → 锁外准备类型、推导契约并构造签名
     → RequestManager.commit                   核对提交权后释放请求锁
     → DeclarationGraph                        核对声明并改写操作、链接和入口
     → 解锁后通知等待者
@@ -173,8 +174,7 @@ applications.find_witness → Resolution.method → 查找目标声明，返回�
 形参占位槽可以随实例化消失，含有确定借用的聚合不能作为缓冲区元素。
 [高层测试](../../test/compiler/ir/framework/run/high_level.jiang)对照布局生成前后固定地址、形参、零长度数组和拥有句柄的诊断。
 
-`Index.prepare` 在单个条件的类型、常量或扩展接收者查询期间借用解析图。
-登记扩展、验证待决泛型约束和关联项时已释放解析图锁。
+`Index.prepare` 按需读取条件、常量和扩展接收者。扩展登记和待决约束验证在图锁外完成。
 `Obligations.check` 只读名称和布局，返回完成、等待或失败。等待时保留符号和位置，调用方不会拿到半份调用图。
 [组合用例](../../test/rebuild/run/direct_ir_constraint_demands.jiang)在一次转发中引入枚举判别值和常量等式，
 [反例](../../test/rebuild/fail/direct_ir_constraint_demands.jiang)验证求值后仍会拒绝错误的实参。
@@ -195,7 +195,18 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 [重载用例](../../test/rebuild/run/direct_ir_layout_overload.jiang)验证两次调用按求值结果选择不同候选。
 [递归构造器](../../test/rebuild/fail/direct_ir_layout_recursive_init.jiang)在无关常量求值后仍保留原调用位置。
 
-**剩余偏差**　单次类型查询仍在图锁内递归，函数转换仍独占 Requests 中的类型绑定和布局准备。
+### P0 类型遍历与发布
+
+[声明收集](../../src/compiler/rebuild/inputs.jiang)、Trait 约束、签名准备和函数体按需访问同一份 `Resolution&`。
+[类型遍历](../../src/compiler/dialect/jiang/sema/type_names.jiang)独占访问集合、遍历栈和约束批次。
+类型索引只保存声明定义，嵌套查询互不覆盖循环检测标记。字段和泛型实参的计算在图锁外完成。
+
+[提交](../../src/compiler/dialect/jiang/sema/members.jiang)核对别名或布局操作。相同结果可复用，
+冲突结果不发布约束。记录的 Trait 实现、布局与本层约束共同提交。
+[跨域用例](../../test/compiler/ir/framework/run/high_level.jiang)核对同一布局的重复提交、另一张图的请求、
+冲突写入和索引重建。这里的身份校验只覆盖本轮追加式更新。
+
+**剩余偏差**　函数转换仍独占 Requests 中的类型绑定和布局准备。
 接收者尚未全部登记时，已完成类型的待验证条件仍暂存在 `Names.pending_bounds`。
 按需展开投影仍在解析图锁内查找关联项并计算约束。方法和投影索引随解析图整体重建，尚未支持跨版本局部失效。
 约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。布局重试仍由求值模块协调，未接入 RequestManager 的跨任务认领和取消。

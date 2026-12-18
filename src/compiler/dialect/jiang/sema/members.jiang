@@ -318,6 +318,18 @@ public struct DeclarationGraph: Movable, Sendable {
     }
 }
 
+/// 只带出不可变句柄。类型遍历不保留解析图中的属性切片或操作引用。
+public struct AliasState: Copyable {
+    public ir.Location site;
+    public ir.Parameter? target;
+}
+
+public enum TypeUpdate: Copyable {
+    binding(ir.Operation op, ir.Parameter target),
+    layout(ir.Operation request, ir.Symbol symbol, ir.Type t, constraints.Implementation? implementation),
+    checks_only,
+}
+
 /// 请求表与声明图独立同步。共享任务只在同步回调内借用声明和索引，等待依赖时释放图锁。
 public struct Resolution: Movable, Sendable {
     public declarations.Ops ops;
@@ -380,6 +392,79 @@ public struct Resolution: Movable, Sendable {
 
     public ir.Type? layout(self, ir.Context& ctx, ir.Symbol symbol) {
         return self.state.with_lock<ir.Type?>({ [ctx, symbol] data => data.layout(ctx, symbol) });
+    }
+
+    public AliasState alias_state(self, ir.Context& ctx, ir.Operation op) {
+        return self.state.with_lock<AliasState>({ [ctx, op] data =>
+            _ body = data.graph.body$.ref();
+            ir.Parameter? target! = null;
+            if (body.name(op) == data.paths.bound) { target = ctx.arguments(body.attrs(op)[1])[0]; }
+            AliasState(site = body.location(op), target = target)
+        });
+    }
+
+    public ir.Operation request_layout(self, ir.Context& ctx, ir.Symbol symbol, ir.Location site, Bool sum) {
+        return self.state.with_lock<ir.Operation>({ [ctx, symbol, site, sum] data =>
+            data.request_layout(ctx, symbol, site, sum)
+        });
+    }
+
+    public ir.Type? forward_type(self, ir.Context& ctx, ir.Symbol symbol) {
+        return self.state.with_lock<ir.Type?>({ [ctx, symbol] data => data.forward_type(ctx, symbol) });
+    }
+
+    public ir.Type forward_record(self, ir.Context& ctx, ir.Symbol symbol) {
+        return self.state.with_lock<ir.Type>({ [ctx, symbol] data =>
+            if data.layout(ctx, symbol) is .some(t) { return t; }
+            data.forward_record(ctx, symbol)
+        });
+    }
+
+    /// 计算已经完成，提交时校验请求身份。冲突结果不能追加约束或 Trait 实现。
+    public Bool publish_type(self, ir.Context& ctx, TypeUpdate update, checks.Batch&!? batch = null) {
+        return self.state.with_lock<Bool>({ [ctx, update, batch] data =>
+            if (!data.apply_type(ctx, update)) { return false; }
+            if batch$.move() is .some(items) { data.publish_checks(ctx, items); }
+            true
+        });
+    }
+
+    public constraints.Bounds? trait_bounds(self, ir.Symbol symbol) {
+        return self.state.with_lock<constraints.Bounds?>({ [symbol] data => data.trait_bounds(symbol) });
+    }
+
+    public constraints.Associated? trait_defaults(self, ir.Symbol symbol) {
+        return self.state.with_lock<constraints.Associated?>({ [symbol] data => data.trait_defaults(symbol) });
+    }
+
+    public constraints.AssociatedDeclaration? associated_item(self, ir.Symbol key) {
+        return self.state.with_lock<constraints.AssociatedDeclaration?>({ [key] data => data.associated_item(key) });
+    }
+
+    public Bool associated_type(self, ir.Symbol key) {
+        return self.state.with_lock<Bool>({ [key] data => data.associated_type(key) });
+    }
+
+    public Bool publish_trait(self, ir.Context& ctx, ir.Symbol key, constraints.Bounds bounds, ir.Location site) {
+        return self.state.with_lock<Bool>({ [ctx, key, bounds, site] data =>
+            data.publish_trait(ctx, key, bounds, site)
+        });
+    }
+
+    public Bool publish_defaults(self, ir.Context& ctx, ir.Symbol key, constraints.Associated defaults) {
+        return self.state.with_lock<Bool>({ [ctx, key, defaults] data => data.publish_defaults(ctx, key, defaults) });
+    }
+
+    public Bool publish_associated(self, ir.Context& ctx, ir.Attribute[]& attrs, ir.Location site) {
+        return self.state.with_lock<Bool>({ [ctx, attrs, site] data => data.publish_associated(ctx, attrs, site) });
+    }
+
+    public Void refine_item(
+        self, ir.Context& ctx, ir.Symbol owner, ir.Symbol key, constraints.Bounds required, ir.Location site
+    ) {
+        self.state.with_lock<Void>({ [ctx, owner, key, required, site] data =>
+            data.refine_item(ctx, owner, key, required, site);
+        });
     }
 
     /// 提交时核对声明身份并原地改写，离开图锁后再通知订阅者。
@@ -713,14 +798,37 @@ public struct Declarations: Movable, Sendable {
         return t;
     }
 
-    public Void request_layout(
+    public Bool apply_type(Self&! self, ir.Context& ctx, TypeUpdate update) {
+        if update is .binding(op, target) {
+            _ body = self.graph.body$.ref();
+            if (op.owner != body.root().owner || op.index < 0 || op.index >= body.operation_count()) { return false; }
+            if (body.name(op) == self.paths.bound) { return ctx.arguments(body.attrs(op)[1])[0] == target; }
+            if (body.name(op) != self.paths.request) { return false; }
+            self.paths.bind(ctx, self.graph.body$.mut_ref(), op, target);
+        } else if update is .layout(op, symbol, t, implementation) {
+            guard self.layouts.get(symbol.index) is .some(current) && current$.get() == op else { return false; }
+            if self.layout(ctx, symbol) is .some(prior) { return prior == t; }
+            if (self.graph.body.name(op) != self.graph.ops.request) { return false; }
+            if self.forward_type(ctx, symbol) is .some(forward) && forward != t { return false; }
+            if implementation is .some(impl) {
+                if (impl.symbol != symbol || impl.receiver != t) { return false; }
+                _ site = self.graph.body.location(op);
+                impl.append(ctx, self.graph.body$.mut_ref(), self.graph.block, self.implements, site);
+            }
+            self.finish_layout(ctx, symbol, t);
+        }
+        return true;
+    }
+
+    public ir.Operation request_layout(
         Self&! self, ir.Context& ctx, ir.Symbol symbol, ir.Location loc, Bool enumeration
     ) {
-        if (self.layouts.has(symbol.index)) { return; }
+        if self.layouts.get(symbol.index) is .some(prior) { return prior$.get(); }
         declarations.Task task = if enumeration { .enum_layout(symbol.index, symbol) }
             else { .record_layout(symbol.index, symbol) };
         _ op = self.graph.ops.append(ctx, self.graph.body$.mut_ref(), self.graph.block, task, loc);
         self.layouts.set(symbol.index, op);
+        return op;
     }
 
     /// 前向身份属于布局请求。字段长度等待常量求值时，重试不能改用另一种记录表示。
