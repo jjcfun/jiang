@@ -162,7 +162,8 @@ public struct FunctionState: Movable, Sendable {
         return self.lambdas.ref_at(self.lambdas.len() - 1 - depth).body$.ref();
     }
 
-    public Bool paused(self) { return !self.positions.empty(); }
+    Bool entering! = false;
+    public Bool paused(self) { return self.entering || !self.positions.empty(); }
 
     @life()
     Issue pause(
@@ -331,7 +332,7 @@ public struct FunctionPass: Copyable, Sendable {
             out.append(ctx, block, ret, args[..], loc);
             return null;
         }
-        if !task.state.paused() && self.begin(ctx, resolution, requests, decl, input, out, task,
+        if task.state.positions.empty() && self.begin(ctx, resolution, requests, decl, input, out, task,
             locals, values) is .some(issue) { return issue; }
         _ block = out.block(0);
         FunctionPass pass! = self$.get();
@@ -370,6 +371,12 @@ public struct FunctionPass: Copyable, Sendable {
         return pass.finish(ctx, out, exit, input.location(input.root()));
     }
 
+    ir.Location parameter_site(ir.Context& ctx, source.Input param, ir.Location loc) {
+        return if param.name_start is .some(start) {
+            ir.Location(source = loc.source, start = start, length = ctx.attribute_name(param.name).length)
+        } else { loc };
+    }
+
     async Issue? begin(
         self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests,
         signatures.Declaration decl, ir.Body& input, ir.Body&! out, FunctionTask&! task,
@@ -378,15 +385,25 @@ public struct FunctionPass: Copyable, Sendable {
         _ params = decl.method.inputs;
         _ types! = small.SmallVector<ir.Type>(params.length);
         for Int i in 0..params.length { types.add(func.component(ctx, decl.signature, i + 1)$.some()); }
+        _ defaults! = list.ArrayList<signatures.Declaration>();
+        if (decl.method.initializes()) {
+            _ t = place.element_type(ctx, ctx.signature(self.access.slots.local).dialect, types.get(0))$.some();
+            _ loc = input.location(input.root());
+            _ param = params.get(ctx, 0)$.some();
+            _ site = Self.parameter_site(ctx, param, loc);
+            if self.prepare_fields(ctx, resolution, requests, t, site, defaults$.mut_ref()) is .some(issue) {
+                task.state.entering = issue.dependency != null;
+                return issue;
+            }
+            task.state.entering = false;
+        }
         _ region = out.region(out.root(), 0);
         _ block = out.add_block(region, types.slice());
         for Int i in 0..params.length {
             _ param = params.get(ctx, i)$.some();
             _ arg = out.argument(block, i);
             _ loc = input.location(input.root());
-            _ site = if param.name_start is .some(start) {
-                ir.Location(source = loc.source, start = start, length = ctx.attribute_name(param.name).length)
-            } else { loc };
+            _ site = Self.parameter_site(ctx, param, loc);
             if decl.generic is .some(owner) && param.initializer is .expression(name) {
                 _ check = try requests.default_check(ctx, owner, name, site) catch issue { return issue; };
                 if check is .some(target) {
@@ -401,7 +418,7 @@ public struct FunctionPass: Copyable, Sendable {
             }
             if (i == 0 && decl.method.initializes()) {
                 locals.add(Binding(name = param.name, value = Local(value = arg, writable = true)));
-                if self.initialize_defaults(ctx, resolution, requests, out, block, arg, site, task) is .some(issue) {
+                if self.initialize_defaults(ctx, requests, out, block, arg, site, defaults.slice(), task) is .some(issue) {
                     return issue;
                 }
                 continue;
@@ -1203,19 +1220,37 @@ public struct FunctionPass: Copyable, Sendable {
         return aggregate.element(ctx, parent, index);
     }
 
-    async Issue? initialize_defaults(
-        self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests,
-        ir.Body&! out, ir.Block block, ir.Value destination, ir.Location loc,
-        FunctionTask&! task
+    /// 只查询省略的字段。此时尚未建立构造器入口，也未把显式实参移入聚合。
+    async Issue? prepare_fields(
+        self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests, ir.Type t,
+        ir.Location loc, list.ArrayList<signatures.Declaration>&! defaults,
+        small.SmallVector<ir.Value?>&? supplied = null
+    ) {
+        _ record = requests.record(ctx, t);
+        for Int i in 0..record.count {
+            if supplied is .some(fields) && fields.get(i) != null { continue; }
+            guard record.field(ctx, i).initializer is .expression(name) else { continue; }
+            _ decl = try requests.field_declaration(ctx, resolution, t, name, loc)
+                catch issue { return issue; };
+            defaults.add(decl);
+        }
+        return null;
+    }
+
+    Issue? initialize_defaults(
+        self, ir.Context& ctx, signatures.Requests& requests, ir.Body&! out, ir.Block block,
+        ir.Value destination, ir.Location loc, signatures.Declaration[]& defaults, FunctionTask&! task
     ) {
         _ t = self.access.element(ctx, out, destination)$.some();
         _ record = requests.record(ctx, t);
         _ owner = func.symbol(ctx, out.attrs(out.root())[0])$.some();
+        Int cursor! = 0;
         for Int i in 0..record.count {
-            guard record.field(ctx, i).initializer is .expression(name) else { continue; }
+            guard record.field(ctx, i).initializer is .expression(_) else { continue; }
             _ expected = aggregate.element(ctx, t, i)$.some();
-            _ value = try self.field_value(ctx, resolution, requests, out, block, owner, t, name, expected, loc, task)
+            _ value = try self.field_value(ctx, requests, out, block, owner, t, defaults[cursor], expected, loc, task)
                 catch issue { return issue; };
+            cursor += 1;
             _ slot = self.access.project(ctx, out, block, destination, i, loc);
             ir.Type[2] types = [out.type_of(slot), expected];
             ir.Type[0] none = [];
@@ -1226,12 +1261,11 @@ public struct FunctionPass: Copyable, Sendable {
         return null;
     }
 
-    async ir.Value@Issue field_value(
-        self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests, ir.Body&! out,
-        ir.Block block, ir.Symbol owner, ir.Type t, ir.Attribute name, ir.Type expected, ir.Location loc,
-        FunctionTask&! task
+    ir.Value@Issue field_value(
+        self, ir.Context& ctx, signatures.Requests& requests, ir.Body&! out, ir.Block block,
+        ir.Symbol owner, ir.Type t, signatures.Declaration decl, ir.Type expected, ir.Location loc, FunctionTask&! task
     ) {
-        _ signature = try requests.field_default(ctx, resolution, owner, t, name, loc, task.state.pending$.mut_ref())
+        _ signature = try requests.field_default(ctx, owner, t, decl, loc, task.state.pending$.mut_ref())
             catch issue { throw issue; };
         if (func.component(ctx, signature, 0) != expected) {
             throw Issue(location = loc, code = "field_initializer_type_mismatch");
@@ -1551,11 +1585,12 @@ public struct FunctionPass: Copyable, Sendable {
             if (generic == null && supplied.len() != 0) {
                 throw Issue(location = loc, code = "generic_arg_arity_mismatch");
             }
+            _ constraints! = checks.Batch();
             ir.Type t! = pattern;
             if generic is .some(decl) {
                 if (supplied.len() > 0) {
                     t = try self.specialize_record(ctx, resolution, requests, decl, pattern, supplied.slice(), loc,
-                        task.state.pending.batch$.mut_ref()) catch issue { throw issue; };
+                        constraints$.mut_ref()) catch issue { throw issue; };
                 } else {
                     _ expected = try self.expected(ctx, resolution, requests, input, op, out, values, locals)
                         catch issue { throw issue; };
@@ -1565,6 +1600,7 @@ public struct FunctionPass: Copyable, Sendable {
                     t = actual;
                 }
             }
+            _ positions! = small.SmallVector<(Int, ir.Location)>(count);
             _ ordered! = small.SmallVector<ir.Value?>(record.count);
             for Int i in 0..record.count { ordered.add(null); }
             for Int i in 0..count {
@@ -1580,14 +1616,28 @@ public struct FunctionPass: Copyable, Sendable {
                 if (ordered.get(index) != null) {
                     throw Issue(location = site, code = "duplicate_field_initializer");
                 }
-                _ expected = aggregate.element(ctx, t, index)$.some();
+                // 在读取下一个标签前检查类型，保持多个错误同时存在时的源码诊断顺序。
                 _ arg = values.get(operand.index)$.some();
-                _ value = self.access.pack_argument(ctx, out, block, arg, expected, site);
-                if (expected != out.type_of(value)) {
+                _ expected = aggregate.element(ctx, t, index)$.some();
+                if (!access.Ops.accepts(ctx, out.type_of(arg), expected)) {
                     throw Issue(location = site, code = "field_initializer_type_mismatch");
                 }
+                positions.add((index, site));
+                ordered.set(index, arg);
+            }
+            _ defaults! = list.ArrayList<signatures.Declaration>();
+            if count < record.count && self.prepare_fields(ctx, resolution, requests, t, loc, defaults$.mut_ref(),
+                ordered$.ref()) is .some(issue) { throw issue; }
+            task.state.pending.batch.merge(constraints);
+            // 先按源码顺序转换调用方的值，再按字段顺序发射初值。
+            for position in positions.slice() {
+                _ index = position[0];
+                _ expected = aggregate.element(ctx, t, index)$.some();
+                _ arg = ordered.get(index)$.some();
+                _ value = self.access.pack_argument(ctx, out, block, arg, expected, position[1]);
                 ordered.set(index, value);
             }
+            Int cursor! = 0;
             _ fields! = small.SmallVector<ir.Value>(record.count);
             _ types! = small.SmallVector<ir.Type>(record.count);
             for Int i in 0..record.count {
@@ -1597,12 +1647,12 @@ public struct FunctionPass: Copyable, Sendable {
                     fields.add(field);
                     continue;
                 }
-                guard record.field(ctx, i).initializer is .expression(name) else {
+                guard record.field(ctx, i).initializer is .expression(_) else {
                     throw Issue(location = loc, code = "missing_field_initializer");
                 }
-                _ value = try self.field_value(ctx, resolution, requests, out, block, owner, t,
-                    name, expected, loc, task)
-                    catch issue { throw issue; };
+                _ value = try self.field_value(ctx, requests, out, block, owner, t,
+                    defaults.get(cursor), expected, loc, task) catch issue { throw issue; };
+                cursor += 1;
                 fields.add(value);
             }
             ir.Type[1] result = [t];
@@ -1617,6 +1667,17 @@ public struct FunctionPass: Copyable, Sendable {
         _ offset = if call.root == null && !callee.method.initializes() { 0 } else { 1 };
         _ slots = try self.arguments(ctx, input, op, syntax_args, callee, offset, call.input_offset)
             catch issue { throw issue; };
+        // 接收者、构造目标和实参均在所有缺省签名就绪后才写入函数体。
+        _ defaults! = list.ArrayList<signatures.Declaration>();
+        if (count + offset < callee.method.inputs.length) {
+            for Int slot in offset..callee.method.inputs.length {
+                if (slots.operand(input, op, call.input_offset, slot) != null) { continue; }
+                _ decl = try requests.parameter_declaration(ctx, resolution, callee, slot, loc)
+                    catch issue { throw issue; };
+                defaults.add(decl);
+            }
+        }
+        Int cursor! = 0;
         ir.Attribute callee_type! = callee.signature;
         if call.binding is .some(binding) {
             _ dispatch = if callee.trait_receiver is .some(base) {
@@ -1656,9 +1717,9 @@ public struct FunctionPass: Copyable, Sendable {
         for Int slot in offset..callee.method.inputs.length {
             _ expected = func.component(ctx, callee_type, slot + 1)$.some();
             guard slots.operand(input, op, call.input_offset, slot) is .some(operand) else {
-                _ signature = try requests.default_signature(ctx, resolution, owner, callee, call.binding,
-                    slot, loc, task.state.pending$.mut_ref())
-                    catch issue { throw issue; };
+                _ signature = try requests.default_signature(ctx, owner, defaults.get(cursor), call.binding,
+                    loc, task.state.pending$.mut_ref()) catch issue { throw issue; };
+                cursor += 1;
                 if (func.component(ctx, signature, 0) != expected) {
                     throw Issue(location = loc, code = "parameter_default_type_mismatch");
                 }
@@ -3251,10 +3312,16 @@ public struct FunctionPass: Copyable, Sendable {
                         throw Issue(location = loc, code = "unknown_name");
                     }
                     _ target = try requests.member_value(ctx, resolution, path.slice(), input.location(end), scope)
-                        catch issue { throw issue; };
+                        catch issue {
+                            throw task.state.pause(issue, resumable, op, block, scope_base, initializer,
+                                lifetime$.mut_ref());
+                        };
                     if target is .function(_) || target is .method(_, _) {
                         _ pointer = try self.function_address(ctx, resolution, requests, input, end, out, block,
-                            locals, values, target, true) catch issue { throw issue; };
+                            locals, values, target, true) catch issue {
+                                throw task.state.pause(issue, resumable, op, block, scope_base, initializer,
+                                    lifetime$.mut_ref());
+                            };
                         values.set(input.result(end).index, pointer);
                         cursor = input.next(end);
                         continue;
@@ -3304,7 +3371,10 @@ public struct FunctionPass: Copyable, Sendable {
                     }
                     guard target is .variant(pattern, item) else { throw Issue(location = loc, code = "unknown_name"); }
                     _ t = try self.enum_type(ctx, resolution, requests, input, end, out, values, locals, pattern)
-                        catch issue { throw issue; };
+                        catch issue {
+                            throw task.state.pause(issue, resumable, op, block, scope_base, initializer,
+                                lifetime$.mut_ref());
+                        };
                     _ args = source.Arguments(path_length = path.len());
                     _ value = try self.construct_case(ctx, input, op, out, block, values, args, t, item)
                         catch issue { throw issue; };
@@ -3313,7 +3383,10 @@ public struct FunctionPass: Copyable, Sendable {
                     continue;
                 }
                 result = try self.use_binding(ctx, resolution, requests, input, op, out, block, locals,
-                    values, locals.get(index).value, task.uses) catch issue { throw issue; };
+                    values, locals.get(index).value, task.uses) catch issue {
+                        throw task.state.pause(issue, resumable, op, block, scope_base, initializer,
+                            lifetime$.mut_ref());
+                    };
             } else if (ctx.prototype(kind) == self.syntax.intrinsic) {
                 guard input.input_count(op) == 1 && self.syntax.arguments(ctx, input, op) is .some(args)
                     && args.type_arguments == null && values.get(input.input(op, 0).index) is .some(value) else {
@@ -3399,7 +3472,10 @@ public struct FunctionPass: Copyable, Sendable {
                                 lifetime$.mut_ref());
                         };
                     result = try self.invoke(ctx, resolution, requests, input, op, out, block, locals, values,
-                        permitted, receiver$.mut_ref(), task, args, call) catch issue { throw issue; };
+                        permitted, receiver$.mut_ref(), task, args, call) catch issue {
+                            throw task.state.pause(issue, resumable, op, block, scope_base, initializer,
+                                lifetime$.mut_ref());
+                        };
                 }
                 if receiver is .some(slot) {
                     if (requests.layouts().width(out.type_of(result)) != 0) { lifetime.own(slot, locals.len()); }
@@ -3467,7 +3543,10 @@ public struct FunctionPass: Copyable, Sendable {
                     if (aggregate.identity(ctx, base) != null && requests.position(ctx, base, attrs[0]) == null) {
                         _ target = signatures.ResolvedValue.method(base, attrs[0]);
                         _ pointer = try self.function_address(ctx, resolution, requests, input, op, out, block,
-                            locals, values, target, false) catch issue { throw issue; };
+                            locals, values, target, false) catch issue {
+                                throw task.state.pause(issue, resumable, op, block, scope_base, initializer,
+                                    lifetime$.mut_ref());
+                            };
                         values.set(input.result(op).index, pointer);
                         continue;
                     }
