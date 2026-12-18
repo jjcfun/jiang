@@ -27,6 +27,21 @@ Driver.lower → stages.resolve_item / FunctionPass → sema.Requests
 签名完成状态只由图中操作表示。[跨域提交](../../test/compiler/ir/framework/run/high_level.jiang)和
 [清空缓存后恢复](../../test/compiler/ir/framework/run/alias_queries.jiang)使用正式提交和查询接口。
 
+### P0 接收者与源码绑定
+
+```text
+Index.selection → 计算型导入登记 → 求值与导入选择
+Requests.prepare_signature → 本次推导使用的 Self 和签名类型
+    → SignatureUpdate → Resolution.commit_signature → jiang.sema.declared
+    → DeclarationGraph.receiver → 按作用域读取已提交的 Self
+```
+
+[函数声明头](../../src/compiler/dialect/jiang/sema/headers.jiang)保留容器语法和泛型声明。
+解析图在已完成的签名属性中保留接收者，复用同一作用域索引。别名和嵌套声明按原作用域解析。
+[同名静态方法](../../test/compiler/ir/framework/run/high_level.jiang)验证过期提交不可见、跨域提交与清空分析后重查。
+[泛型签名重试](../../test/rebuild/run/generic_method_retry.jiang)需要等待数组长度，
+[计算型导入](../../test/rebuild/run/direct_ir_alias_discovery.jiang)在发现后续模块后重试。
+
 ### P0 泛型约束与调用复核
 
 ```text
@@ -69,7 +84,7 @@ applications.find_witness → Resolution.method → 查找目标声明，返回�
 `sema` 包内的文件导入已无环。语义依赖仍允许递归，由签名和类型请求处理。
 
 **剩余偏差**　类型准备仍持图锁，函数转换仍独占 Requests 中的类型绑定、扩展匹配和增长检查。
-方法接收者仍在首次解析签名时写入声明头。方法索引随解析图整体重建，尚未支持跨版本局部失效。
+按需展开嵌套关联类型时，`Index.open_projection` 仍可能向源码绑定图追加形参并改写投影。方法索引随解析图整体重建，尚未支持跨版本局部失效。
 约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。Driver 仍处理布局重试。
 core 和 LLVM 使用 PassManager，前端仍直接调用 FunctionPass。
 后续按[数据所有权与重构顺序](incremental.md#数据所有权与重构顺序)推进。
