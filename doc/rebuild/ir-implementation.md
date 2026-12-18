@@ -21,8 +21,11 @@
 | AnalysisManager | 管理作用域索引和部分派生分析。公开接口检查按需计算可达性 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
 | RequestManager | `Resolution.shared` 统一签名、布局常量、初值求值与泛型实例准备的认领、等待和发布 | 依赖收集与函数发布仍由同一协调器串行推进 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
-| 函数任务 | 正式入口[分批并行转换](#p1-函数批量转换)，共享签名查询和规则，独占函数帧，按源码顺序提交 | 单项转换、按需加载和布局求值仍通过串行协调器推进 |
+| 函数任务 | 正式入口[分批并行转换](#p1-函数批量转换)，共享签名查询和规则，独占函数帧，按源码顺序提交 | [单项转换与按需加载](#p1-单项转换与按需加载)已拆开计算和提交，外层协调器仍独占函数集合与诊断表 |
 | 增量编译 | 完整恢复清除旧请求，重新发布布局常量，按需读取签名，从绑定图恢复核心 Trait、未完成条件、扩展和关联类型选择 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
+
+执行域由运行时提供。入口选择协调域，函数批次由协调域和独立串行域分担，解析和 LLVM 下降还会使用并发工作域。
+PassManager 负责已接入的转换，Pass 沿用调用方的域。
 
 三个名称相近的对象有不同职责。`sema.signatures.Requests` 提供语义查询，`evaluations.Requests` 管理求值根与结果，
 `ir.RequestManager` 管理跨任务协作。前两者仍有调度逻辑待迁移。
@@ -30,7 +33,7 @@
 ### P0 签名提交与作用域索引
 
 ```text
-Driver.lower → evaluations.Requests.complete → stages.Functions.advance → stages.resolve_item / FunctionPass
+Driver.lower → evaluations.Requests.complete → evaluations.advance_work → stages.resolve_item / FunctionPass
     → Resolution.shared (RequestManager)       认领或订阅签名
     → Resolution.with_declarations           定位声明槽或读取已有签名
     → 锁外准备类型、推导契约并构造签名
@@ -308,7 +311,30 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 [函数转换](../../src/compiler/rebuild/stages.jiang)由 `Conversion.lower` 运行 FunctionPass 和嵌套定义验证。
 成功后 `Functions.publish` 同步提交约束、嵌套定义、默认实参和所有权工作项。
 等待局部初值时，协调器可先发布已经闭合的区域，恢复帧仍归任务持有。
-批量转换和单项转换共用 `Conversion.compute` 与 `Functions.accept`。单项路径仍在等待期间持有独占借用。
+批量转换和单项转换共用 `Conversion.prepare`、`Conversion.emit` 与 `Functions.accept`。
+所有权检查与清理生成只借用 `Pipeline&`，改写归任务所有的 Body。延迟析构、比较和常量读取通过
+`Context.intern_operation` 在同一个临界区内查重和注册。
+
+### P1 单项转换与按需加载
+
+[协调器](../../src/compiler/rebuild/evaluations.jiang)先准备单个定义的签名，返回后才查询函数集合，
+已提交的函数跳过正文。按需加载使用以下边界。
+
+```text
+Functions.next / take_definition     同步选取依赖，移交恢复状态
+    ↓
+Converted.run                        只借用共享输入，任务独占 Conversion
+    ↓
+Functions.accept_load                同步提交或保存等待布局的函数帧
+```
+
+依赖闭包、重选的默认实参和所有权来源共用这条路径。遇到布局常量时保留原游标，
+等待方法或构造器的任务同时订阅该常量。仅在提交成功后推进默认实参游标。
+[跨挂起点用例](../../test/compiler/ir/framework/run/function_tasks.jiang)让按需加载的函数等待签名，
+期间另外一个函数可提交到同一集合。恢复后核对闭包中的函数编号与提交次数。
+
+这一边界允许调度器另行安排生产者。正式入口的 `advance_work` 仍顺序等待当前工作，
+持有函数集合和诊断表的独占借用。`resolve_layout` 还借用可变 Pipeline 进行求值。
 
 ### P1 共享签名查询
 
