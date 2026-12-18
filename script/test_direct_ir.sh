@@ -554,6 +554,25 @@ test "$(grep -Fxc '@"ffi_count" = external global i64' "$work/data.ll")" = 1
 "$JIANGC" --emit-llvm -o "$work/status.ll" test/rebuild/run/foreign_global_storage.jiang
 grep -Fxq '@"status" = external global i64' "$work/status.ll"
 
+# 外部链接可能混合函数、外部变量和未被源码引用的导出。跨批读取应保持顺序和唯一性。
+for count in 1 3 4 5 8 9 33; do
+  {
+    for ((i = 0; i < count; i++)); do
+      printf '@link_symbol("export_%d") public Int value_%d! = %d;\n' "$i" "$i" "$i"
+      printf 'extern [C] Int ignore_%d;\n' "$i"
+      printf 'extern [C] Int helper_%d();\n' "$i"
+    done
+    echo 'Int main() { 42 }'
+  } > "$work/exports.jiang"
+  "$JIANGC" --emit-llvm -o "$work/exports.ll" "$work/exports.jiang"
+  if grep -Eq '@"(ignore|helper)_' "$work/exports.ll"; then exit 1; fi
+  grep '^@"export_' "$work/exports.ll" > "$work/exports.actual"
+  for ((i = 0; i < count; i++)); do
+    printf '@"export_%d" = global i64 %d\n' "$i" "$i"
+  done > "$work/exports.expected"
+  cmp "$work/exports.expected" "$work/exports.actual"
+done
+
 # 独立的资源树覆盖工具链内部导入及同名显式依赖，不依赖完整标准库的语义进度。
 fixture="$work/resources"
 mkdir -p "$fixture/src/compiler" "$fixture/src/std" "$fixture/app" "$fixture/local"
@@ -595,6 +614,29 @@ struct Box {
 END
 "$JIANGC" --dump-syntax -o "$work/receiver.syntax" "$work/receiver.jiang"
 grep -q 'syntax.error_union<.*syntax.self, 1, 0,.*syntax.inline .*syntax.life' "$work/receiver.syntax"
+
+# 成员种类确定后才区分字段绑定和方法契约，异步选项与错误联合都属于方法签名。
+cat > "$work/async-life.jiang" <<'END'
+struct Reader {
+    @life(a) Int& current;
+    @life() public init(self) {}
+    @life() deinit(self) {}
+    @life()
+    async Int@Int read(self) { 42 }
+    @life(return: value)
+    public async [domain = PageDomainValue] Int& forward(self, Int& value) { value }
+}
+END
+"$JIANGC" --dump-syntax -o "$work/async-life.syntax" "$work/async-life.jiang"
+grep 'syntax.record()' "$work/async-life.syntax" | grep -q 'syntax.life<#jiang.syntax.a, 0>'
+grep 'syntax.init ' "$work/async-life.syntax" | grep -q 'syntax.life'
+grep 'syntax.deinit ' "$work/async-life.syntax" | grep -q 'syntax.life'
+grep 'syntax.read ' "$work/async-life.syntax" | grep 'syntax.life' | grep -q 'syntax.async'
+grep 'syntax.forward ' "$work/async-life.syntax" | grep 'syntax.life' | grep -q 'syntax.PageDomainValue'
+
+echo 'struct Bad { @life() @life() async Int f(self) { 0 } }' > "$work/duplicate-life.jiang"
+if "$JIANGC" --dump-syntax "$work/duplicate-life.jiang" 2>"$work/duplicate-life.err"; then exit 1; fi
+grep -qx duplicate_life_attribute "$work/duplicate-life.err"
 
 # 取址不影响调用签名，内联标记只出现在函数定义和可达泛型实例上。
 "$JIANGC" --emit-llvm -o "$work/inline.ll" test/rebuild/run/inline_callback.jiang

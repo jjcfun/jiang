@@ -16,13 +16,13 @@
 | 组件 | 当前实现 | 待收敛 |
 | --- | --- | --- |
 | Driver / Parser | Parser 直接生成语法 IR。Driver 选择输入、目标和执行域 | Driver 仍遍历定义并安排约束检查、实例准备和发射 |
-| Context | `convert.Pipeline.ctx` 管理方言、身份与驻留 | 验证并发驻留的一致性 |
+| Context | `convert.Pipeline.ctx` 管理方言、身份与驻留。操作记录分段存储，每条记录只保存一次 | 验证并发驻留的一致性 |
 | IR Storage | 源码绑定图、解析图和函数体保存事实。`Resolution.state` 保护声明和解析图 | 完整恢复时仍需持锁扫描一次解析图 |
 | AnalysisManager | 管理作用域索引和部分派生分析 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
 | RequestManager | `Resolution.shared` 负责签名认领与唤醒 | `evaluations.Requests` 仍协调布局重试和求值 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
 | 函数任务 | 函数体、待发布约束和默认值依赖遍历由任务独占 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
-| 增量编译 | 同一解析图内可重建作用域索引与签名查询状态 | 跨编辑版本的局部失效和复用仍待验证 |
+| 增量编译 | 同一解析图内可重建作用域索引与签名查询状态 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
 
 三个名称相近的对象有不同职责。`sema.signatures.Requests` 提供语义查询，`evaluations.Requests` 管理求值根与结果，
 `ir.RequestManager` 管理跨任务协作。前两者仍有调度逻辑待迁移。
@@ -52,9 +52,10 @@ Driver.lower → evaluations.convert_item → stages.resolve_item / FunctionPass
 删除操作可能压缩 IR 存储，旧操作句柄随之失效。当前恢复范围是整张图，恢复期间需要独占修改权。
 [别名与常量用例](../../test/compiler/ir/framework/run/alias_queries.jiang)覆盖冲突、删除和再次恢复。
 
-当前持锁遍历分两种。显式转储解析图时，[Driver](../../src/compiler/rebuild/driver.jiang)触发完整恢复、
-约束索引复核和最终验证与格式化。正常生成可执行文件时，[静态数据收集](../../src/compiler/rebuild/stages.jiang)
-还会持锁遍历外部链接作用域来找出导出的全局变量。
+[静态数据收集](../../src/compiler/rebuild/stages.jiang)在外部链接写入结束后按声明顺序读取。
+图锁内每批只取固定数量的操作属性句柄，锁外解码并收集导出全局变量。游标只在本轮发射期间有效。
+显式转储解析图时，[Driver](../../src/compiler/rebuild/driver.jiang)触发完整恢复、约束索引复核和最终验证与格式化。
+这些操作仍需持锁遍历，正常发射不经过该路径。
 
 ### P0 类型匹配
 
@@ -455,6 +456,7 @@ Driver 从入口文件和完整引入的核心协议、扩展出发，沿实际�
 [条件表达式](../../test/rebuild/run/direct_ir_trailing_control.jiang)保留控制流块，括号内允许尾随调用。
 泛型定义内部的匿名函数和 `Fn` 捕获环境仍待接入。
 
+[成员解析](../../src/compiler/rebuild/parse.jiang)根据实际声明种类区分字段的 `@life` 绑定和方法生命周期契约。
 `jiang.syntax` 已保留异步域、调用效果、错误联合、抛出与捕获、全局变量、类型转换和字符及浮点字面量。
 `try` 的两个区域分别保存受保护表达式和处理分支。单引号内的内容必须恰好包含一个 Unicode 标量。
 上述语法可以独立导出，后续类型检查和执行支持仍在恢复。
