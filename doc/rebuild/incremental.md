@@ -79,7 +79,9 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 [声明查询](../../src/compiler/rebuild/stages.jiang)按重载顺序检查签名。遇到已认领的签名时，
 `DeclarationQuery` 保存候选和当前位置，结束本次声明图写入。协程只向请求表订阅，
 收到结果后继续检查当前重载。若生产者放弃请求，查询报告该重载的位置，后续查询可重新认领。
-Driver 仍独占 Pipeline，函数体内的调用解析仍为同步。清空请求缓存后，
+[候选筛选](../../src/compiler/dialect/jiang/sema/signatures.jiang)只读符号索引。选出的 `Candidate` 持有声明头、
+接收者实参、可见性和优先级，可跨域等待签名，无需借用索引或声明图。共享请求只发布签名，
+各调用点分别绑定自己的候选信息。Driver 仍独占 Pipeline，函数体内的调用解析仍为同步。清空请求缓存后，
 [读取任务](../../test/compiler/ir/framework/run/alias_queries.jiang)可用只读声明图和自己的符号索引恢复签名。
 
 [访问分析](../../src/compiler/dialect/jiang/sema/access.jiang)只依赖当前语法体。

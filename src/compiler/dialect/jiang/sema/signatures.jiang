@@ -50,7 +50,7 @@ alias types = import "./type_names.jiang";
 alias issues = import "./issues.jiang";
 public alias Issue = issues.Issue;
 
-public struct Declaration: Copyable {
+public struct Declaration: Copyable, Sendable {
     public source.Method method;
     public ir.Attribute signature;
     public ir.Attribute? generic = null;
@@ -1258,15 +1258,73 @@ public struct Targets: Movable {
     public small.SmallVector<Declaration> candidates! = small.SmallVector<Declaration>();
 }
 
-/// 重载检查的进度由发起任务独占。等待期间只有请求键需要交给调度器。
+/// 候选只携带声明头和调用点的匹配信息，可以在不借用符号表和声明图的任务中等待签名。
+public struct Candidate: Copyable, Sendable {
+    Header header;
+    ir.Attribute? captured = null;
+    Int priority = 2;
+    Bool hidden = false;
+
+    public ir.Symbol symbol(self) { return self.header.symbol; }
+
+    public Declaration? bind(self, ir.Context& ctx, ir.Attribute signature) {
+        if (func.symbol(ctx, signature) != self.header.symbol) { return null; }
+        return Declaration(method = self.header.method, signature = signature, generic = self.header.generic,
+            receiver_args = self.captured, priority = self.priority, hidden = self.hidden);
+    }
+
+    public async Declaration? read(
+        self, ir.Context& ctx, declarations.Ops ops, ir.RequestManager& shared, ir.RequestAttempt? parent = null
+    ) {
+        guard shared.observe(ops.signature_key(ctx, self.header.symbol), parent) is .ready(value) else { return null; }
+        return self.bind(ctx, value);
+    }
+}
+
+/// 只读筛选重载。隐藏的构造器仍参与匹配，普通私有方法只影响最终诊断。
+public struct Family: Movable {
+    ir.Symbol? cursor!;
+    Int owner;
+    Bool type_member;
+    ir.Attribute? captured;
+    Int priority;
+    public Bool hidden! = false;
+
+    @life()
+    public init(self, symbols.Symbols& names, ir.Symbol first, ir.Location site, Bool type_member,
+        ir.Attribute? captured = null, Int priority = 2
+    ) {
+        self.cursor = first;
+        self.owner = names.owner_at(site);
+        self.type_member = type_member;
+        self.captured = captured;
+        self.priority = priority;
+    }
+
+    @life()
+    public Candidate? next(Self&! self, symbols.Symbols& names) {
+        while self.cursor is .some(symbol) {
+            self.cursor = names.next(symbol);
+            _ header = names.header(symbol)$.some()$.get();
+            _ hidden = !names.visible(symbol, self.owner);
+            if (hidden && !header.method.initializes()) { self.hidden = true; continue; }
+            if header.method.kind is .destructor { continue; }
+            if ((header.method.is_static || header.method.initializes()) && !self.type_member) { continue; }
+            return Candidate(header = header, hidden = hidden, captured = self.captured, priority = self.priority);
+        }
+        return null;
+    }
+}
+
+/// 重载检查的进度由发起任务独占。等待期间只需传递当前候选。
 public struct DeclarationQuery: Movable {
     ir.Location site;
     ir.Symbol? cursor! = null;
     small.SmallVector<Declaration> prior! = small.SmallVector<Declaration>();
     Declaration? selected! = null;
-    ir.Attribute? pending! = null;
+    Candidate? pending! = null;
 
-    public ir.Attribute? dependency(self) { return self.pending; }
+    public Candidate? dependency(self) { return self.pending; }
 
     public Declaration? result(self) {
         assert(self.pending == null);
@@ -1783,15 +1841,15 @@ public struct Requests: Movable {
     }
 
     public Issue? resume_item(
-        Self&! self, ir.Context&! ctx, members.Resolution&! resolution, DeclarationQuery&! item, ir.RequestClaim reply
+        Self&! self, ir.Context&! ctx, members.Resolution&! resolution, DeclarationQuery&! item, Declaration? reply
     ) {
         assert(item.pending != null);
-        guard reply is .ready(value) else {
+        guard reply is .some(value) else {
             _ site = self.location(item.cursor$.some());
             return Issue(location = site, code = "signature_unavailable");
         }
         item.pending = null;
-        return self.advance(ctx, resolution, item, value);
+        return self.advance(ctx, resolution, item, value.signature);
     }
 
     Issue? advance(
@@ -1806,9 +1864,10 @@ public struct Requests: Movable {
             } else {
                 _ key = resolution.tasks.signature_key(ctx, symbol);
                 claim = resolution.shared.try_request(key);
-                if claim is .busy { item.pending = key; return null; }
+                if claim is .busy { item.pending = Candidate(header = header); return null; }
             }
-            _ decl = try self.complete_signature(ctx, resolution, header, claim) catch issue { return issue; };
+            _ decl = try self.complete_signature(ctx, resolution, Candidate(header = header), claim)
+                catch issue { return issue; };
             _ current = header.location.source == item.site.source && header.location.start == item.site.start;
             // 首个构造器进入正文前检查整组签名，避免正文错误掩盖默认参数冲突。
             if (item.selected != null || current) {
@@ -2337,19 +2396,13 @@ public struct Requests: Movable {
         Self&! self, ir.Context&! ctx, members.Resolution&! resolution, ir.Symbol first,
         ir.Location loc, ir.Attribute? captured, Bool type_member, Targets&! result, Int priority = 2
     ) {
-        ir.Symbol? cursor! = first;
-        _ owner = self.index.names.owner_at(loc);
-        while cursor is .some(symbol) {
-            cursor = self.index.names.next(symbol);
-            _ header = self.index.names.header(symbol)$.some()$.get();
-            _ hidden = !self.index.names.visible(symbol, owner);
-            if (hidden && !header.method.initializes()) { result.hidden = true; continue; }
-            if header.method.kind is .destructor { continue; }
-            if ((header.method.is_static || header.method.initializes()) && !type_member) { continue; }
-            _ decl = try self.signature(ctx, resolution, header) catch issue { return issue; };
-            result.candidates.add(Declaration(method = decl.method, signature = decl.signature,
-                generic = decl.generic, receiver_args = captured, priority = priority, hidden = hidden));
+        _ family! = Family(self.index.names$.ref(), first, loc, type_member, captured, priority);
+        while family.next(self.index.names$.ref()) is .some(candidate) {
+            _ claim = resolution.shared.try_request(resolution.tasks.signature_key(ctx, candidate.symbol()));
+            _ decl = try self.complete_signature(ctx, resolution, candidate, claim) catch issue { return issue; };
+            result.candidates.add(decl);
         }
+        if (family.hidden) { result.hidden = true; }
         return null;
     }
 
@@ -2607,30 +2660,31 @@ public struct Requests: Movable {
         Self&! self, ir.Context&! ctx, members.Resolution&! resolution, Header header
     ) {
         _ claim = resolution.shared.try_request(resolution.tasks.signature_key(ctx, header.symbol));
-        return try self.complete_signature(ctx, resolution, header, claim) catch issue { throw issue; };
+        return self.complete_signature(ctx, resolution, Candidate(header = header), claim);
     }
 
-    /// 同步调用解析与异步声明请求共用生产凭据。当前声明图只有一个写者，认领后同步完成或放弃。
+    /// 只共享签名属性。首次计算、缓存命中和异步订阅都在使用点绑定接收者与优先级。
     Declaration@Issue complete_signature(
-        Self&! self, ir.Context&! ctx, members.Resolution&! resolution, Header header, ir.RequestClaim claim
+        Self&! self, ir.Context&! ctx, members.Resolution&! resolution, Candidate candidate, ir.RequestClaim claim
     ) {
-        if claim is .ready(value) && func.symbol(ctx, value) == header.symbol {
-            return Declaration(method = header.method, signature = value, generic = header.generic);
-        }
+        _ header = candidate.header;
+        if claim is .ready(value) && candidate.bind(ctx, value) is .some(decl) { return decl; }
         guard claim is .produce(ticket) else {
             throw Issue(location = header.location, code = "signature_unavailable");
         }
-        _ decl = try self.resolve_signature(ctx, resolution, header) catch issue {
+        _ signature = try self.resolve_signature(ctx, resolution, header) catch issue {
             resolution.shared.finish(ticket, null);
             throw issue;
         };
-        if (!resolution.shared.finish(ticket, decl.signature)) {
+        _ bound = candidate.bind(ctx, signature);
+        guard resolution.shared.finish(ticket, if bound != null { signature } else { null })
+            && bound is .some(decl) else {
             throw Issue(location = header.location, code = "signature_unavailable");
         }
         return decl;
     }
 
-    Declaration@Issue resolve_signature(
+    ir.Attribute@Issue resolve_signature(
         Self&! self, ir.Context&! ctx, members.Resolution&! resolution, Header header
     ) {
         _ method = header.method;
@@ -2642,9 +2696,7 @@ public struct Requests: Movable {
         ir.Operation op;
         if resolution.lookup_declaration(ctx, header.symbol) is .some(existing) {
             if resolution.tasks.signature(ctx, resolution.graph$.ref(), existing, header.symbol) is .some(value) {
-                _ attrs = resolution.graph.attrs(existing);
-                ir.Attribute? generic = if attrs.length == 3 { attrs[2] } else { null };
-                return Declaration(method = method, signature = value, generic = generic);
+                return value;
             }
             if (resolution.graph.name(existing) != resolution.tasks.request) {
                 throw Issue(location = loc, code = "signature_unavailable");
@@ -2660,7 +2712,7 @@ public struct Requests: Movable {
     }
 
     @life()
-    Declaration@Issue define_signature(
+    ir.Attribute@Issue define_signature(
         Self&! self, ir.Context&! ctx, members.Resolution&! resolution, Header header, ir.Operation op
     ) {
         _ method = header.method;
@@ -2843,6 +2895,6 @@ public struct Requests: Movable {
             entries.publish(ctx, resolution.graph$.mut_ref(), resolution.block, resolution.tasks.entry,
                 kind, header.owner, header.symbol, loc);
         }
-        return Declaration(method = method, signature = signature, generic = header.generic);
+        return signature;
     }
 }
