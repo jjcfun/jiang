@@ -69,10 +69,13 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 [框架用例](../../test/compiler/ir/framework/run/async_pass.jiang)覆盖同域挂起与恢复。
 每个 Pipeline 的 [Resolution](../../src/compiler/dialect/jiang/sema/members.jiang) 持有当前快照的
 [RequestManager](../../src/compiler/ir/requests.jiang)，语义规则和后续 Pass 共享同一份请求表。
+普通调用借用 `RequestManager&`。当调用方要独占 `Resolution` 并等待结果时，
+先用 `share()` 为生产任务取得独立句柄。句柄只延长原请求表的寿命，不授予声明图写权限。
+切换快照后，旧任务仍向原表发布，最后一个句柄释放时销毁该表。
 [并发用例](../../test/compiler/ir/framework/run/requests.jiang)覆盖重复认领、等待、取消、循环检测和过期发布。
 [声明检查与按需加载](../../src/compiler/dialect/jiang/sema/signatures.jiang)按声明符号共享签名。
 调用点和声明遍历都可首次生成签名。`Resolution` 分别持有 `DeclarationGraph` 和请求表。
-声明图拥有 IR、根块和链接作用域。签名生产者独占声明图，等待者只借用请求表和只读上下文。
+声明图拥有 IR、根块和链接作用域。签名生产者独占声明图，订阅签名只需请求表和共享上下文。
 [声明提交](../../src/compiler/dialect/jiang/sema/members.jiang)
 在取得提交权后按完整作用域查找符号，核对请求键、目标操作和声明身份。
 签名、外部链接与入口写入同一张图后，订阅者才能看到完成结果。
