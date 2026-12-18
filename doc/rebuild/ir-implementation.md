@@ -1725,7 +1725,7 @@ IR 框架提供会话内的方言登记与函数体构造。
   `SymbolTable&`，查询不写缓存。源码通过 `declare` 拒绝重名，可重复登记的声明使用 `intern_symbol`。
   [生成符号](../../test/compiler/ir/framework/run/derived_symbols.jiang)通过 `derived_symbol` 在独立表中驻留，
   泛型实例、静态字节、嵌套区域和内部字符标签不会遮蔽同名声明。两表共享会话编号，
-  [跨域符号登记](../../test/compiler/ir/framework/run/symbol_concurrency.jiang)只需借用 `SymbolRegistry&`。
+  [跨域符号登记](../../test/compiler/ir/framework/run/symbol_concurrency.jiang)只需借用 `SymbolInterner&`。
   每张表用各自的互斥锁保护查重、插入和读取，跨表编号使用原子计数器。名称字节由表独占且永不替换，
   已返回的名称切片在表扩容后仍有效。
   [跨域类型与属性驻留](../../test/compiler/ir/framework/run/interner_concurrency.jiang)通过 `Interner&` 访问，
