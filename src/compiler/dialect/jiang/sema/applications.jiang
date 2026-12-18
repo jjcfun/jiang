@@ -404,6 +404,36 @@ public struct CallGraph: Movable {
     }
 }
 
+/// 只有完成检查的轮次可以交付调用图。等待时将依赖直接交给本轮调用方。
+public enum CheckResult: Copyable {
+    ready,
+    waiting(types.Demand task),
+    failed(types.Issue issue),
+}
+
+struct Predicate: Copyable {
+    public ir.Symbol owner;
+    public generics.ConstantTest test;
+    public ir.Location site;
+
+    types.Demand? resolve(
+        self, ir.Context& ctx, enums.Constants& values, symbols.Symbols& modules, params.ConstArg&! value
+    ) {
+        guard value.initializer(ctx) is .some(signature) && func.symbol(ctx, signature) is .some(symbol)
+            else { return null; }
+        if values.get(symbol.index) is .some(known) {
+            value$.set(known$.get());
+            return null;
+        }
+        return types.Demand(symbol = symbol, local = !modules.constant_initializer(symbol), site = self.site);
+    }
+
+    ir.Attribute key(self, ir.Context& ctx) {
+        _ d = ctx.dialect(0, "jiang.sema");
+        return checks.predicate(ctx, d, self.owner, self.test);
+    }
+}
+
 #doc
     负约束在定义阶段可能缺少证据。仅沿实际调用反向替换相关类型，直到得到确定的能力。
     对递归调用按调用方、约束形参和类型去重，不需要实例化函数体。
@@ -412,7 +442,7 @@ public struct Obligations: Movable {
     public CallGraph graph! = CallGraph();
     list.ArrayList<Exclusion> pending! = list.ArrayList<Exclusion>();
     storage.Storage requirements! = storage.Storage();
-    list.ArrayList<types.Predicate> predicates! = list.ArrayList<types.Predicate>();
+    list.ArrayList<Predicate> predicates! = list.ArrayList<Predicate>();
     list.ArrayList<(ir.Symbol, ir.Type)> tags! = list.ArrayList<(ir.Symbol, ir.Type)>();
 
     map.WyHashMap<Int, list.ArrayList<parametric.Application>> requests! =
@@ -472,7 +502,7 @@ public struct Obligations: Movable {
             else if fact is .exclusion(owner, formal, t) {
                 self.pending.add(Exclusion(owner = owner, formal = formal, t = t));
             } else if fact is .predicate(owner, test) {
-                self.predicates.add(types.Predicate(owner = owner, test = test, site = loc));
+                self.predicates.add(Predicate(owner = owner, test = test, site = loc));
             } else if fact is .discriminant(owner, t) { self.tags.add((owner, t)); }
         }
         return null;
@@ -532,15 +562,15 @@ public struct Obligations: Movable {
         return null;
     }
 
-    public types.Issue? check(
-        Self&! self, ir.Context& ctx, types.Names&! names, symbols.Symbols& modules,
+    public CheckResult check(
+        Self&! self, ir.Context& ctx, types.Names& names, symbols.Symbols& modules,
         members.Resolution& resolution
     ) {
         if self.link(ctx, resolution, modules, names.implementations$.ref()) is .some(issue) {
-            return issue;
+            return .failed(issue);
         }
         if (self.requirements.items.empty() && self.pending.empty() && self.predicates.empty()
-            && self.tags.empty()) { return null; }
+            && self.tags.empty()) { return .ready; }
         _ seen! = map.WyHashMap<Int, Bool>();
         // 判别值只依赖枚举实参。沿调用边替换形参，重复的实例无需重建函数体。
         while !self.tags.empty() {
@@ -548,7 +578,7 @@ public struct Obligations: Movable {
             guard self.graph.callers.get(item[0].index) is .some(calls) else { continue; }
             _ tag = aggregate.tag_of(ctx, item[1])$.some();
             guard names.enumerations.get(tag.symbol.index) is .some(state) else {
-                return types.Issue(location = calls.get(0).site, code = "invalid_bindings");
+                return .failed(types.Issue(location = calls.get(0).site, code = "invalid_bindings"));
             }
             for call in calls.slice() {
                 _ t = call.binding.result_type(ctx, item[1]);
@@ -557,24 +587,29 @@ public struct Obligations: Movable {
                 seen.set(key.index, true);
                 if state.waiting(ctx, t, names.dimensions$.ref()) is .some(symbol) {
                     _ local = !modules.constant_initializer(symbol);
-                    names.waiting = types.Demand(symbol = symbol, site = call.site, local = local);
-                    return null;
+                    return .waiting(types.Demand(symbol = symbol, site = call.site, local = local));
                 }
                 _ pending = try state.validate(ctx, t, call.site, names.dimensions$.ref())
-                    catch issue { return issue; };
+                    catch issue { return .failed(issue); };
                 if pending is .some(parent) { self.tags.add((parent, t)); }
             }
         }
         while !self.predicates.empty() {
             _ item = self.predicates.pop();
-            guard item.resolve(ctx, names, modules, item.test.left) is .some(left)
-                && item.resolve(ctx, names, modules, item.test.right) is .some(right) else {
-                return null;
+            _ left! = item.test.left;
+            _ right! = item.test.right;
+            if item.resolve(ctx, names.dimensions$.ref(), modules, left$.mut_ref()) is .some(task) {
+                return .waiting(task);
+            }
+            if item.resolve(ctx, names.dimensions$.ref(), modules, right$.mut_ref()) is .some(task) {
+                return .waiting(task);
             }
             _ predicate = generics.ConstantTest(left = left, right = right, equal = item.test.equal,
                 integer_literal = item.test.integer_literal);
             if predicate.result(ctx) is .some(valid) {
-                if (!valid) { return types.Issue(location = item.site, code = "generic_constraint_not_satisfied"); }
+                if (!valid) {
+                    return .failed(types.Issue(location = item.site, code = "generic_constraint_not_satisfied"));
+                }
                 continue;
             }
             guard self.graph.callers.get(item.owner.index) is .some(calls) else { continue; }
@@ -584,8 +619,10 @@ public struct Obligations: Movable {
             for call in calls.slice() {
                 _ test = predicate.bind(ctx, call.binding);
                 if test.result(ctx) is .some(valid) {
-                    if (!valid) { return types.Issue(location = call.site, code = "generic_constraint_not_satisfied"); }
-                } else { self.predicates.add(types.Predicate(owner = call.owner, test = test, site = call.site)); }
+                    if (!valid) {
+                        return .failed(types.Issue(location = call.site, code = "generic_constraint_not_satisfied"));
+                    }
+                } else { self.predicates.add(Predicate(owner = call.owner, test = test, site = call.site)); }
             }
         }
         while !self.requirements.items.empty() {
@@ -602,7 +639,7 @@ public struct Obligations: Movable {
                     _ base = params.handle_base(ctx, item.t)$.some();
                     _ actual = call.binding.result_type(ctx, base);
                     if (!params.compatible_handle(ctx, item.t, actual)) {
-                        return types.Issue(location = item.site, code = "generic_constraint_not_satisfied");
+                        return .failed(types.Issue(location = item.site, code = "generic_constraint_not_satisfied"));
                     }
                     if (parametric.parameter_symbol(ctx, actual) != null) {
                         self.requirements.handle(ctx, call.owner, call.binding.result_type(ctx, item.t), item.site);
@@ -612,26 +649,28 @@ public struct Obligations: Movable {
                 _ t = call.binding.result_type(ctx, item.t);
                 if (item.kind == .layout) {
                     if (params.unsized_view(ctx, t) != null) {
-                        return types.Issue(location = item.site, code = "generic_constraint_not_satisfied");
+                        return .failed(types.Issue(location = item.site, code = "generic_constraint_not_satisfied"));
                     }
                     self.requirements.layout(ctx, call.owner, t, item.site);
                 } else if (item.kind == .transfer) {
-                    if self.requirements.transfer(ctx, names.lifetimes$.mut_ref(), call.owner, t, item.site)
+                    if self.requirements.transfer(ctx, names.lifetimes$.ref(), call.owner, t, item.site)
                         is .some(issue) {
-                        return issue;
+                        return .failed(issue);
                     }
                 } else if (item.kind == .exclusive) {
-                    if self.requirements.exclusive(ctx, call.owner, t, item.site) is .some(issue) { return issue; }
+                    if self.requirements.exclusive(ctx, call.owner, t, item.site) is .some(issue) {
+                        return .failed(issue);
+                    }
                 } else if (item.kind == .array) {
                     if (!names.lifetimes.fits(ctx, t)) {
-                        return types.Issue(location = item.site, code = "array_length_out_of_range");
+                        return .failed(types.Issue(location = item.site, code = "array_length_out_of_range"));
                     }
                     if (self.graph.callers.has(call.owner.index)) {
                         self.requirements.local_array(call.owner, t, item.site);
                     }
-                } else if self.requirements.buffer_element(ctx, names.lifetimes$.mut_ref(), call.owner, t, item.site,
+                } else if self.requirements.buffer_element(ctx, names.lifetimes$.ref(), call.owner, t, item.site,
                     item.kind == .allocation) is .some(issue) {
-                    return issue;
+                    return .failed(issue);
                 }
             }
         }
@@ -648,13 +687,13 @@ public struct Obligations: Movable {
                 _ actual! = names.lifetimes.capabilities(ctx, t);
                 _ checked = try names.implementations.deferred_check(ctx, names.lifetimes$.ref(),
                     modules.owner_at(call.site), call.site, t, required, actual$.mut_ref())
-                    catch issue { return issue; };
+                    catch issue { return .failed(issue); };
                 if (required.pending(ctx, t, actual)) {
                     self.pending.add(Exclusion(owner = call.owner, formal = item.formal, t = t));
                 }
             }
         }
-        return null;
+        return .ready;
     }
 }
 

@@ -129,16 +129,29 @@ applications.find_witness → Resolution.method → 查找目标声明，返回�
 
 `Requests.probe → applications.probe → providers.Table.check` 只读声明、实现和布局。
 [类型能力查询](../../src/compiler/dialect/jiang/sema/shapes.jiang)优先读取已发布的布局。
-对尚未生成布局的类型，查询和完整布局使用相同的类型拆解规则。查询局部缓存只记录复制、移动能力和是否含借用槽，
+对尚未生成布局的类型，查询和完整布局使用相同的类型拆解规则。查询局部缓存记录复制与移动能力、公开区域、物理借用槽和确定借用，
 数组只访问一次元素类型。形参的未知复制能力保留到实例化。
 
 [跨域约束测试](../../test/compiler/ir/framework/run/high_level.jiang)让两个域通过同一个条件实现检查数组，
 核对实现证据、失败位置和错误码，确认检查没有写入共享布局。再生成完整布局，对照共享和独占借用、
 嵌套元组、零长度数组和拥有句柄的复制能力。
 
-**剩余偏差**　类型准备仍持图锁，函数转换仍独占 Requests 中的类型绑定和布局准备。类型准备的约束仍由 `type_names.Names` 收集。
+### P0 存储检查、声明准备与常量依赖
+
+[存储检查](../../src/compiler/dialect/jiang/sema/storage_checks.jiang)只读类型属性。
+形参占位槽可以随实例化消失，含有确定借用的聚合不能作为缓冲区元素。
+[高层测试](../../test/compiler/ir/framework/run/high_level.jiang)对照布局生成前后固定地址、形参、零长度数组和拥有句柄的诊断。
+
+`Index.prepare` 在单个条件的类型、常量或扩展接收者查询期间借用解析图。
+登记扩展、验证待决泛型约束和关联项时已释放解析图锁。
+`Obligations.check` 只读名称和布局，返回完成、等待或失败。等待时保留符号和位置，调用方不会拿到半份调用图。
+[组合用例](../../test/rebuild/run/direct_ir_constraint_demands.jiang)在一次转发中引入枚举判别值和常量等式，
+[反例](../../test/rebuild/fail/direct_ir_constraint_demands.jiang)验证求值后仍会拒绝错误的实参。
+
+**剩余偏差**　单次类型查询仍在图锁内递归，函数转换仍独占 Requests 中的类型绑定和布局准备。
+类型准备产生的约束仍在 `type_names.Names` 中收集。
 按需展开投影仍在解析图锁内查找关联项并计算约束。方法和投影索引随解析图整体重建，尚未支持跨版本局部失效。
-约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。Driver 仍处理布局重试。
+约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。Driver 仍处理单项转换和依赖加载的布局重试。
 core 和 LLVM 使用 PassManager，前端仍直接调用 FunctionPass。
 后续按[数据所有权与重构顺序](incremental.md#数据所有权与重构顺序)推进。
 
