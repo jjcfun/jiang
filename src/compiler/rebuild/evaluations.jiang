@@ -26,7 +26,7 @@ struct Root: Movable {
     ir.Type result;
     ir.Symbol symbol;
     Bool deferred;
-    Bool active! = false;
+    ir.Attribute key;
 }
 
 /// 任务独占依赖路径。失败和协程取消都从叶到根放弃生产权，避免留下悬挂的父请求。
@@ -50,6 +50,7 @@ enum Preparation: Copyable {
 }
 
 struct Task: Movable {
+    ir.RequestAttempt ticket;
     Int index;
     evaluate.Pass pass!;
     Int start;
@@ -57,6 +58,18 @@ struct Task: Movable {
 
 /// 只有等待实例布局的求值帧需要跨任务保留。各区域的地址和中间值不能混用。
 struct Execution: Movable {
+    ir.RequestManager shared;
+    ir.RequestAttempt? lowering! = null;
+
+    deinit(self) {
+        if self.lowering is .some(ticket) { self.shared.finish(ticket, null); }
+        Int i! = self.stack.len();
+        while i > 0 {
+            i -= 1;
+            self.shared.finish(self.stack.ref_at(i).ticket, null);
+        }
+    }
+
     public list.ArrayList<Task> stack! = list.ArrayList<Task>();
     public list.ArrayList<UInt64> fields! = list.ArrayList<UInt64>();
     public ir.Symbol? waiting! = null;
@@ -114,18 +127,36 @@ public struct Requests: Movable {
     Void add(Self&! self, ir.Context& ctx, ir.Attribute signature, ir.Body body, Bool deferred = false) {
         _ symbol = func.symbol(ctx, signature)$.some();
         self.indices.set(symbol.index, self.roots.len());
-        self.roots.add(Root(symbol = symbol, body = body, deferred = deferred,
-            result = func.component(ctx, signature, 0)$.some()));
+        _ t = func.component(ctx, signature, 0)$.some();
+        _ key = data_ir.evaluation_key(ctx, symbol, t, self.runtime.has(symbol.index));
+        self.roots.add(Root(symbol = symbol, body = body, deferred = deferred, result = t, key = key));
     }
 
+    /// 先认领再下降。命中时只恢复闭合值，当前任务按需为重定位分配逻辑地址。
     async Bool push(
-        Self&! self, convert.Pipeline&! p, Int index, Int start, list.ArrayList<Task>&! stack,
-        diagnostic.DiagnosticStore&! diagnostics, sema.shapes.Table& layouts
+        Self&! self, convert.Pipeline&! p, Int index, Execution&! frame,
+        diagnostic.DiagnosticStore&! diagnostics, sema.shapes.Table& layouts, ir.Location site
     ) {
         Root&! root = self.roots.mut_ref_at(index);
+        ir.RequestAttempt? parent = if frame.stack.empty() { null }
+            else { frame.stack.ref_at(frame.stack.len() - 1).ticket };
+        _ claim = frame.shared.request(root.key, parent);
+        if claim is .cycle {
+            UInt8[]& code = if root.deferred { "comptime_dependency_cycle" } else { "recursive_const_initializer" };
+            return stages.report(diagnostics, site, code, "cyclic constant initializer");
+        }
+        if claim is .ready(answer) {
+            if (data_ir.restore(p.ctx$.ref(), frame.shared$.ref(), self.values$.mut_ref(), root.key, answer)) {
+                return true;
+            }
+            return stages.report(diagnostics, site, "invalid_constant", "invalid shared constant");
+        }
+        guard claim is .produce(ticket) else { return false; }
+        frame.lowering = ticket;
         if (!stages.lower_core(p, root.body$.mut_ref(), diagnostics, layouts, root.result)) { return false; }
-        root.active = true;
-        stack.add(Task(index = index, start = start, pass = evaluate.Pass(root.body$.ref())));
+        frame.stack.add(Task(index = index, start = frame.fields.len(), ticket = ticket,
+            pass = evaluate.Pass(root.body$.ref())));
+        frame.lowering = null;
         return true;
     }
 
@@ -183,7 +214,7 @@ public struct Requests: Movable {
                     continue;
                 }
                 _ index = found$.get();
-                _ frame! = schedule.frames.take(id) ?? Execution();
+                _ frame! = schedule.frames.take(id) ?? Execution(shared = p.resolution.shared.share());
                 if (!self.evaluate_root(p, program, bindings, index, frame$.mut_ref(), diagnostics, true)) {
                     return false;
                 }
@@ -248,12 +279,13 @@ public struct Requests: Movable {
     ) {
         frame.waiting = null;
         if (self.values.has(self.roots.ref_at(index).symbol.index)) { return true; }
-        if (frame.stack.empty() && !self.push(p, index, 0, frame.stack$.mut_ref(), diagnostics, bindings.layouts)) {
-            return false;
+        if (frame.stack.empty()) {
+            _ body = self.roots.ref_at(index).body$.ref();
+            _ site = body.location(body.root());
+            if (!self.push(p, index, frame, diagnostics, bindings.layouts, site)) { return false; }
         }
         while !frame.stack.empty() && frame.waiting == null {
-            if (!self.advance(p, program, bindings, frame.stack$.mut_ref(), frame.fields$.mut_ref(),
-                frame.waiting$.mut_ref(), diagnostics, preparing)) { return false; }
+            if (!self.advance(p, program, bindings, frame, diagnostics, preparing)) { return false; }
         }
         return true;
     }
@@ -263,7 +295,7 @@ public struct Requests: Movable {
         sema.applications.Bindings&! bindings, Bool concrete
     ) {
         if (!self.specialize(p, program, diagnostics, bindings, concrete)) { return false; }
-        _ frame! = Execution();
+        _ frame! = Execution(shared = p.resolution.shared.share());
         for Int i in 0..self.roots.len() {
             if (!self.evaluate_root(p, program, bindings, i, frame$.mut_ref(), diagnostics)) { return false; }
         }
@@ -282,11 +314,12 @@ public struct Requests: Movable {
 
     async Bool advance(
         Self&! self, convert.Pipeline&! p, reachability.Program&! program,
-        sema.applications.Bindings&! bindings, list.ArrayList<Task>&! stack, list.ArrayList<UInt64>&! fields,
-        ir.Symbol?&! waiting, diagnostic.DiagnosticStore&! diagnostics, Bool preparing
+        sema.applications.Bindings&! bindings, Execution&! frame,
+        diagnostic.DiagnosticStore&! diagnostics, Bool preparing
     ) {
-        _ top = stack.len() - 1;
-        Task&! task = stack.mut_ref_at(top);
+        _ top = frame.stack.len() - 1;
+        Task&! task = frame.stack.mut_ref_at(top);
+        list.ArrayList<UInt64>&! fields = frame.fields$.mut_ref();
         _ root = self.roots.ref_at(task.index);
         _ event = task.pass.run(p, root.body$.ref(), program.compiled(), fields);
         _ loc = task.pass.location;
@@ -303,10 +336,11 @@ public struct Requests: Movable {
                 return stages.report(diagnostics, loc, "comptime_value_not_materializable",
                     "expected a closed value");
             }
+            _ answer = data_ir.frozen(p.ctx$.ref(), root.key, value);
+            if (!frame.shared.finish(task.ticket, answer)) { return false; }
             self.values.set(root.symbol.index, value);
-            self.roots.mut_ref_at(task.index).active = false;
             fields.truncate(task.start);
-            stack.truncate(top);
+            frame.stack.truncate(top);
             return true;
         }
         if event is .constant(_) || event is .address(_) {
@@ -337,7 +371,7 @@ public struct Requests: Movable {
             }
             if (preparing && !self.values.has(key.index)) {
                 pass.remaining += 1;
-                waiting$.set(key);
+                frame.waiting = key;
                 return true;
             }
             guard self.indices.get(key.index) is .some(found) else {
@@ -351,14 +385,9 @@ public struct Requests: Movable {
                 pass.resume(root.body$.ref(), program.compiled(), raw);
                 return true;
             }
-            if (dependency.active) {
-                UInt8[]& code = if dependency.deferred { "comptime_dependency_cycle" }
-                    else { "recursive_const_initializer" };
-                return stages.report(diagnostics, loc, code, "cyclic constant initializer");
-            }
-            // 子任务只提交闭合属性。恢复时重试当前操作，在父任务的地址空间中重建值。
+            // 子任务只提交闭合属性。恢复后在父任务的地址空间中重建值。
             pass.remaining += 1;
-            return self.push(p, index, fields.len(), stack, diagnostics, bindings.layouts);
+            return self.push(p, index, frame, diagnostics, bindings.layouts, loc);
         }
         guard event is .call(signature) else {
             if self.runtime.has(root.symbol.index) && event is .trap(reason) && reason == .out_of_bounds {
@@ -372,7 +401,7 @@ public struct Requests: Movable {
         }
         if preparing && program.templates.waiting(p.ctx$.mut_ref(), signature) is .some(key) {
             task.pass.remaining += 1;
-            waiting$.set(key);
+            frame.waiting = key;
             return true;
         }
         Int? target! = null;
@@ -665,7 +694,6 @@ public struct Requests: Movable {
                     stages.report(diagnostics, task.site, "const_generic_arg_not_const", "expected a layout constant");
                     return false;
                 }
-            self.values.set(task.symbol.index, value$.get());
             path.frames.pop();
             functions.published(task.symbol);
         }

@@ -19,7 +19,7 @@
 | Context | `convert.Pipeline.ctx` 管理方言、身份与驻留。操作记录只存一份，[跨任务读取](../../test/compiler/ir/framework/run/interner_concurrency.jiang)已覆盖批量发布前后的身份和参数 | 衡量并发驻留的锁等待 |
 | IR Storage | 源码绑定图记录模块、文件、包入口、泛型条件、扩展目标与关联类型检查。`Resolution` 分开共享查询和独占恢复 | 整图恢复仍需等待共享任务结束 |
 | AnalysisManager | 管理作用域索引和部分派生分析。公开接口检查按需计算可达性 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
-| RequestManager | `Resolution.shared` 统一签名与布局常量的认领、等待和发布 | 普通求值根与泛型实例的调度仍在 `evaluations.Requests` 中 |
+| RequestManager | `Resolution.shared` 统一签名、布局常量与初值求值的认领、等待和发布 | 泛型实例的区域登记和依赖调度仍在 `evaluations.Requests` 中 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
 | 函数任务 | 函数体、待发布约束和默认值依赖遍历由任务独占 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
 | 增量编译 | 完整恢复清除旧请求，重新发布布局常量，按需读取签名，从绑定图恢复核心 Trait、未完成条件、扩展和关联类型选择 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
@@ -309,7 +309,20 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 
 [跨域测试](../../test/compiler/ir/framework/run/alias_queries.jiang)检查同域和工作域消费同一结果、
 签名与布局之间的等待环、失效凭据、重复写入和损坏图恢复。
-此处覆盖布局需要的常量。普通求值根、实例准备和上层转换的手工重试仍待迁移。
+### P1 编译期求值
+
+[初值求值](../../src/compiler/rebuild/evaluations.jiang)在下降前认领请求。键由符号、结果类型和用途构成。
+普通常量使用 `comptime_request`，静态存储初值使用 `storage_request`，布局参数仍单独校验。
+普通嵌套读取通过父凭据在共享等待图上检测环。任务退出时先释放正在下降的初值，再从栈顶放弃未完成的请求。
+
+只发布[冻结的结果](../../src/compiler/rebuild/constant_data.jiang)。静态投影保留根符号、类型、路径和切片区间。
+命中普通常量时通过 `RequestManager.completed` 读取已发布的存储根，按需在本任务内重建地址。
+读取失败不会生成新的生产者。运行期全局引用交给发射阶段处理。
+
+[框架测试](../../test/compiler/ir/framework/run/rebuild.jiang)用独立任务验证失败后重新认领、命中时跳过下降、
+请求清空后重新计算，以及同一切片在不同内存中使用各自的逻辑地址。
+泛型实例的局部初值共用上述求值路径。区域登记与实例等待仍由本次特化的工作队列调度，
+跨任务的实例依赖环、取消和上层转换重试仍待处理。
 
 ### P0 类型遍历与发布
 
@@ -548,7 +561,7 @@ Driver 从入口文件和完整引入的核心协议、扩展出发，沿实际�
 `core.func.constant_ref` 持有声明签名，结果类型与声明一致，源码不能把常量当成无参函数调用。
 [求值请求](../../src/compiler/rebuild/evaluations.jiang)遇到未完成的常量时保存执行位置，转去求值其初值。
 如果读到仍在求值栈上的常量，在读取处报告 `recursive_const_initializer`。
-缓存按符号保存独立于求值帧的 IR 属性。标量直接替换为字面量，
+缓存按初值符号、结果类型和用途保存独立于求值帧的 IR 属性。标量直接替换为字面量，
 [记录、数组和枚举](../../test/rebuild/run/direct_ir_const_product.jiang)与泛型实例化共用
 [聚合值展开](../../src/compiler/dialect/core/aggregate/aggregate.jiang)，保留原有 SSA 使用链。
 
