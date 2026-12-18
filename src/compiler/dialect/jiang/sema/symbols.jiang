@@ -181,6 +181,7 @@ struct Declarations: Movable, Sendable {
     ir.OperationName source_module;
     ir.OperationName binding;
     ir.OperationName function_header;
+    ir.OperationName vacant;
     ir.OperationName nominal_header;
     ir.OperationName parameter;
     ir.OperationName type_binding;
@@ -203,6 +204,8 @@ struct Declarations: Movable, Sendable {
         RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> validate = verify_header;
         _ function = ctx.intern_operation(d, "function_header", .effectful, empty[..], empty[..], 1, 0, .graph,
             verifier = validate, symbol_table = true, symbol_name = named)$.some();
+        _ vacant = ctx.intern_operation(d, "vacant_scope", .effectful, empty[..], empty[..], 1, 0, .graph,
+            symbol_table = true)$.some();
         RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> formal = verify_parameter;
         _ parameter = ctx.intern_operation(d, "parameter", .effectful, empty[..], empty[..], 1, 0, .graph,
             verifier = formal, symbol_table = true, symbol_name = named)$.some();
@@ -217,7 +220,7 @@ struct Declarations: Movable, Sendable {
             verifier = verify)$.some();
         return Declarations(condition_request = request, graph = graph, block = block,
             builtin = ctx.dialect(0, "builtin"),
-            source_module = module, binding = binding, function_header = function,
+            source_module = module, binding = binding, function_header = function, vacant = vacant,
             nominal_header = header, parameter = parameter, type_binding = type_bindings.define(ctx, d),
             extension_binding = ext.define(ctx, d, "extension_binding"),
             conditions = ext.define(ctx, d, "generic_conditions"));
@@ -589,7 +592,8 @@ public struct Symbols: Movable, Sendable {
                 owners.set(file, id);
                 continue;
             }
-            if (kind == unit.extension_binding || kind == unit.conditions || kind == unit.condition_request) {
+            if (kind == unit.vacant || kind == unit.extension_binding
+                || kind == unit.conditions || kind == unit.condition_request) {
                 continue;
             }
             _ function = kind == unit.function_header;
@@ -597,7 +601,6 @@ public struct Symbols: Movable, Sendable {
             _ named = unit.graph.name(op) == unit.nominal_header;
             guard (function || named || parameter || unit.graph.name(op) == unit.binding)
                 && Binding.decode(ctx, d, attrs[0]) is .some(symbol, value) else { return null; }
-            if (unit.scope(fresh$.ref(), ctx.scope(symbol)) != unit.graph.parent_block(op)) { return null; }
             while fresh.len() <= symbol.index { fresh.add(null); }
             if (fresh.get(symbol.index) != null) { return null; }
             if (parameter && attrs.length > 1) {
@@ -628,8 +631,10 @@ public struct Symbols: Movable, Sendable {
         }
         for Int i in 0..fresh.len() {
             guard fresh.get(i) is .some(slot) else { continue; }
-            // 投影槽在接收者之后声明，所有绑定收齐后再核对目标。
+            // 移入另一个模块的函数可能早于该模块分配。收齐所有绑定后再核对父作用域和投影目标。
             _ op = unit.graph.operation(slot.operation);
+            _ scope = ctx.scope(ir.Symbol(index = i));
+            if (unit.scope(fresh$.ref(), scope) != unit.graph.parent_block(op)) { return null; }
             if unit.graph.name(op) == unit.parameter && unit.graph.attrs(op).length == 3
                 && !unit.valid_targets(ctx, fresh$.ref(), slot.value.owner, unit.graph.attrs(op)[2]) { return null; }
             if slot.value.original is .some(origin) {
@@ -690,37 +695,93 @@ public struct Symbols: Movable, Sendable {
         return ordered;
     }
 
-    /// 重新排列函数前，从绑定图恢复文件、具名导入及模块可见性。通配导入还需重新展开导出集合。
-    public Bool prepare_modules(self, ir.Context& ctx, Int count, Symbols&! next) {
+    /// 仅具名导入和普通函数允许就地编辑。操作按声明顺序分配，删除留下的尾部空位按原序复用。
+    public Bool editable_functions(self, ir.Context& ctx, Int count, list.ArrayList<ir.Operation>&! slots) {
         guard self.declarations is .some(ref _ unit) && self.modules.len() == self.scopes.len()
             && self.prelude.empty() && self.functions.items.len() == count else { return false; }
-        for module in self.modules.slice() { next.intern_module(ctx, module[0], module[1]); }
         _ d = ctx.signature(unit.binding).dialect;
         Int imports! = 0;
         Int edges! = 0;
         for Int i in 1..unit.graph.operation_count() {
             _ op = unit.graph.operation(i);
             _ kind = unit.graph.name(op);
-            if (kind == unit.source_module || kind == unit.function_header) { continue; }
+            if (kind == unit.source_module) { continue; }
+            if (kind == unit.function_header || kind == unit.vacant) {
+                if ((slots.len() < count) != (kind == unit.function_header)) { return false; }
+                slots.add(op);
+                continue;
+            }
             _ attrs = unit.graph.attrs(op);
             if (kind == unit.extension_binding) {
                 guard ext.decode(ctx, kind, attrs) is .some(fact) && fact is .edge(_, _, _) else { return false; }
-                next.record_extension(ctx, fact, unit.graph.location(op));
                 edges += 1;
                 continue;
             }
             guard kind == unit.binding && Binding.decode(ctx, d, attrs[0]) is .some(symbol, value)
                 && value.module_index != null && value.original == null && !value.namespace_member
-                && value.owner < next.scope_count() && ctx.scope(symbol) == next.scope_at(value.owner)
                 && ctx.symbol_name(symbol)[0] != '*' else { return false; }
-            next.insert(ctx, symbol, value);
-            if (value.module_scope) {
-                if (value.module_index != next.scope_count()) { return false; }
-                next.scopes.add(symbol);
-            }
             imports += 1;
         }
-        return imports == edges && next.scope_count() == self.scope_count();
+        return imports == edges && slots.len() >= count;
+    }
+
+    /// 只在预检整组通过后调用。先撤回旧符号，最后一次性刷新受影响的块。
+    public Void edit_functions(
+        Self&! self, ir.Context& ctx, ir.Operation[]& slots, Header[]& updates, list.ArrayList<ir.Body>& input
+    ) {
+        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
+        _ dirty! = map.WyHashMap<Int, Bool>();
+        _ blocks! = list.ArrayList<ir.Block>();
+        list.ArrayList<Header>&! items = self.functions.items$.mut_ref();
+        for header in updates {
+            if (header.index < items.len()) { self.bindings.set(items.get(header.index).symbol.index, null); }
+        }
+        while items.len() > input.len() {
+            _ prior = items.pop();
+            self.bindings.set(prior.symbol.index, null);
+            _ op = slots[prior.index];
+            _ block = unit.graph.parent_block(op)$.some();
+            if (!dirty.has(block.index)) { dirty.set(block.index, true); blocks.add(block); }
+            ir.Attribute[0] empty = [];
+            assert(unit.graph.refine(ctx, op, unit.vacant, empty[..]));
+            unit.graph.set_location(op, ir.Location(source = null, start = 0, length = 0));
+        }
+        _ d = ctx.signature(unit.function_header).dialect;
+        for header in updates {
+            _ symbol = header.symbol;
+            _ item = input.ref_at(header.index);
+            _ value = Binding(owner = header.owner, exported = header.exported(), module_index = null);
+            _ attrs = Self.function_attributes(ctx, unit.builtin, d, value, header, item.attrs(item.root()));
+            _ block = unit.scope(self.bindings$.ref(), ctx.scope(symbol))$.some();
+            if (!dirty.has(block.index)) { dirty.set(block.index, true); blocks.add(block); }
+            ir.Operation op;
+            if (header.index < slots.length) {
+                op = slots[header.index];
+                _ old = unit.graph.parent_block(op)$.some();
+                if (!dirty.has(old.index)) { dirty.set(old.index, true); blocks.add(old); }
+                if (old != block) { assert(unit.graph.move_declaration(ctx, op, block)); }
+                assert(unit.graph.refine(ctx, op, unit.function_header, attrs.slice()));
+                unit.graph.set_location(op, header.location);
+            } else {
+                ir.Value[0] none = [];
+                op = unit.graph.append(ctx, block, unit.function_header, none[..], header.location, attrs.slice());
+                ir.Type[0] empty = [];
+                _ region = unit.graph.region(op, 0);
+                unit.graph.add_block(region, empty[..]);
+            }
+            if (header.index < items.len()) { items.set(header.index, header); }
+            else { items.add(header); }
+            while self.bindings.len() <= symbol.index { self.bindings.add(null); }
+            self.bindings.set(symbol.index, Slot(operation = op.index, value = value, header = header.index));
+        }
+        for block in blocks.slice() { unit.publish(ctx, block); }
+    }
+
+    /// 供持有分析结果的调用者核对所属作用域与修订号。
+    public (ir.Block, Int)? scope_revision(self, Int owner) {
+        guard self.declarations is .some(ref _ unit) else { return null; }
+        _ block = unit.scope(self.bindings$.ref(), self.scope_at(owner))$.some();
+        return (block, unit.graph.revision(block));
     }
 
     public Int function_count(self) { return self.functions.items.len(); }
