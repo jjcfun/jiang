@@ -59,20 +59,49 @@ ir.Value invoke(
     return out.result(op);
 }
 
+/// 在建立循环入口之前解析完整的协议，避免等待第二个方法时留下临时槽或部分约束。
+enum Methods: Copyable {
+    sequence(ir.Attribute factory, ir.Attribute next),
+    contiguous(ir.Attribute address, ir.Attribute size, ir.Type element)
+}
+
 @life()
-async Iteration@Issue sequence(
-    ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests, ir.Body&! out,
-    ir.Block from, access.Ops storage, ir.OperationName call, ir.Type flag, ir.Value slot,
-    ir.Value? temporary, ir.Attribute factory, ir.Symbol owner, ir.Location loc,
-    checks.Definition&! pending
+async Methods@Issue methods(
+    ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests,
+    ir.Symbol owner, ir.Type base, ir.Location loc, checks.Definition&! pending
+) {
+    _ batch! = checks.Batch();
+    _ make = try requests.iteration_method(ctx, resolution, owner, base, .make, loc, batch$.mut_ref())
+        catch issue { throw issue; };
+    if make is .some(factory) {
+        _ t = func.component(ctx, factory, 0)$.some();
+        if batch.requirements.transfer(ctx, requests.layouts(), pending.owner, t, loc) is .some(issue) { throw issue; }
+        _ step = try requests.iteration_method(ctx, resolution, owner, t, .next, loc, batch$.mut_ref())
+            catch issue { throw issue; };
+        guard step is .some(next) else { throw Issue(location = loc, code = "for_iterable_type_mismatch"); }
+        _ result = func.component(ctx, next, 0)$.some();
+        if batch.requirements.transfer(ctx, requests.layouts(), pending.owner, result, loc) is .some(issue) {
+            throw issue;
+        }
+        pending.batch.merge(batch);
+        return .sequence(factory, next);
+    }
+    _ ptr = try requests.iteration_method(ctx, resolution, owner, base, .pointer, loc, batch$.mut_ref())
+        catch issue { throw issue; };
+    _ length = try requests.iteration_method(ctx, resolution, owner, base, .length, loc, batch$.mut_ref())
+        catch issue { throw issue; };
+    guard ptr is .some(address) && length is .some(size)
+        && mem.Pointer.decode(ctx, func.component(ctx, address, 0)$.some()) is .some(pointer)
+        else { throw Issue(location = loc, code = "for_iterable_type_mismatch"); }
+    pending.batch.merge(batch);
+    return .contiguous(address, size, pointer.element);
+}
+
+Iteration sequence(
+    ir.Context& ctx, ir.Body&! out, ir.Block from, access.Ops storage, ir.OperationName call,
+    ir.Type flag, ir.Value slot, ir.Value? temporary, ir.Attribute factory, ir.Attribute next, ir.Location loc
 ) {
     _ t = func.component(ctx, factory, 0)$.some();
-    if pending.transfer(ctx, requests.layouts(), t, loc) is .some(issue) { throw issue; }
-    _ step = try requests.iteration_method(ctx, resolution, owner, t, .next, loc, pending.batch$.mut_ref())
-        catch issue { throw issue; };
-    guard step is .some(next) else { throw Issue(location = loc, code = "for_iterable_type_mismatch"); }
-    _ result = func.component(ctx, next, 0)$.some();
-    if pending.transfer(ctx, requests.layouts(), result, loc) is .some(issue) { throw issue; }
     _ value = invoke(ctx, out, from, storage, call, factory, slot, loc);
     _ cursor = storage.arrays.storage(ctx, out, from, value, t, loc);
     ir.Type[0] none = [];
@@ -107,19 +136,21 @@ public async Iteration@Issue lower(
         limit = last;
     } else {
         _ t = storage.element(ctx, out, iterable) ?? out.type_of(iterable);
-        first = arrays.number(ctx, out, from, 0, loc);
         if aggregate.ArrayType.decode(ctx, t) is .some(array) {
+            first = arrays.number(ctx, out, from, 0, loc);
             _ base = arrays.storage(ctx, out, from, iterable, t, loc);
             if (base != iterable) { temporary = base; }
             collection = Collection(base = base, element = array.element, projection = arrays.index);
             limit = arrays.number(ctx, out, from, array.length, loc);
         } else if mem.Slice.owned(ctx, t) is .some(owner) {
+            first = arrays.number(ctx, out, from, 0, loc);
             _ slot = arrays.storage(ctx, out, from, iterable, t, loc);
             if (slot != iterable) { temporary = slot; }
             _ base = storage.borrow_buffer(ctx, out, from, slot, owner, mode == .exclusive, loc);
             collection = Collection(base = base, element = owner.element, projection = arrays.views.index);
             limit = arrays.length(ctx, out, from, base, loc);
         } else if mem.Slice.decode(ctx, t) is .some(view) {
+            first = arrays.number(ctx, out, from, 0, loc);
             if (mode == .exclusive && !view.writable) {
                 throw Issue(location = loc, code = "immutable_borrow_source");
             }
@@ -129,6 +160,9 @@ public async Iteration@Issue lower(
         } else {
             _ owner = func.symbol(ctx, out.attrs(out.root())[0])$.some();
             _ base = loan_types.referent(ctx, t) ?? t;
+            _ selected = try methods(ctx, resolution, requests, owner, base, loc, pending)
+                catch issue { throw issue; };
+            first = arrays.number(ctx, out, from, 0, loc);
             ir.Value slot;
             if (base == t) {
                 slot = arrays.storage(ctx, out, from, iterable, base, loc);
@@ -137,25 +171,17 @@ public async Iteration@Issue lower(
                 _ view = storage.read(ctx, out, from, iterable, loc);
                 slot = storage.address(ctx, out, from, view, base, loc);
             }
-            _ make = try requests.iteration_method(ctx, resolution, owner, base, .make, loc,
-                pending.batch$.mut_ref()) catch issue { throw issue; };
-            if make is .some(factory) {
-                return sequence(ctx, resolution, requests, out, from, storage, call, numbers.flag, slot,
-                    temporary, factory, owner, loc, pending);
+            if selected is .sequence(factory, next) {
+                return sequence(ctx, out, from, storage, call, numbers.flag, slot, temporary, factory, next, loc);
             }
-            _ ptr = try requests.iteration_method(ctx, resolution, owner, base, .pointer, loc,
-                pending.batch$.mut_ref()) catch issue { throw issue; };
-            _ length = try requests.iteration_method(ctx, resolution, owner, base, .length, loc,
-                pending.batch$.mut_ref()) catch issue { throw issue; };
-            guard ptr is .some(address) && length is .some(size)
-                && mem.Pointer.decode(ctx, func.component(ctx, address, 0)$.some()) is .some(pointer)
+            guard selected is .contiguous(address, size, element)
                 else { throw Issue(location = loc, code = "for_iterable_type_mismatch"); }
             if (mode == .shared || mode == .exclusive) {
                 throw Issue(location = loc, code = "borrow_binding_ref_source");
             }
             _ raw = invoke(ctx, out, from, storage, call, address, slot, loc);
             limit = invoke(ctx, out, from, storage, call, size, slot, loc);
-            collection = Collection(base = raw, element = pointer.element, projection = storage.memory.pointer_index);
+            collection = Collection(base = raw, element = element, projection = storage.memory.pointer_index);
             protocol = base;
         }
     }
