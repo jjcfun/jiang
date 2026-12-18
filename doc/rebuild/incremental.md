@@ -69,8 +69,8 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 [框架用例](../../test/compiler/ir/framework/run/async_pass.jiang)覆盖同域挂起与恢复。
 每个 Pipeline 的 [Resolution](../../src/compiler/dialect/jiang/sema/members.jiang) 持有当前快照的
 [RequestManager](../../src/compiler/ir/requests.jiang)，语义规则和后续 Pass 共享同一份请求表。
-普通调用借用 `RequestManager&`。当调用方要独占 `Resolution` 并等待结果时，
-先用 `share()` 为生产任务取得独立句柄。句柄只延长原请求表的寿命，不授予声明图写权限。
+正式编译路径借用 `RequestManager&`。[框架测试](../../test/compiler/ir/framework/run/alias_queries.jiang)
+用 `share()` 为独立任务延长请求表的寿命。句柄不授予声明图写权限。
 切换快照后，旧任务仍向原表发布，最后一个句柄释放时销毁该表。
 [并发用例](../../test/compiler/ir/framework/run/requests.jiang)覆盖重复认领、等待、取消、循环检测和过期发布。
 [声明检查与按需加载](../../src/compiler/dialect/jiang/sema/signatures.jiang)按声明符号共享签名。
@@ -126,6 +126,8 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 请求表无需绑定执行域。跨快照复用仍待实现。
 
 函数体转换和签名查询共享 `Context&`，各任务独占自己的 Body。
+函数体产生的调用记录和[存储要求](../../src/compiler/dialect/jiang/sema/storage_checks.jiang)暂存于函数任务中。
+转换成功后统一提交，等待布局而重试时丢弃本次记录。独立完成的类型和签名检查保留。
 `define` 独占注册操作原型，拒绝重名。`intern_operation` 在一个临界区内完成
 [按需注册与签名特化](../../test/compiler/ir/framework/run/interner_concurrency.jiang)，同名操作必须沿用原有结构和验证规则。
 批量转换前，`publish_operations` 将新增的操作签名、原型和参数追加到只读快照。
@@ -133,6 +135,11 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 回退时同步截断快照。并发分配的编号只区分身份，不能决定输出顺序。
 
 ### 执行域与共享状态
+
+目标是让语义 Pass 只借用 `Resolution&`。请求表由内部 Mutex 保护，声明图及其关联索引在
+同一个短写入步骤内更新。可跨域的状态用 Mutex，必须留在原域的状态由 Isolate 托管。
+读取只返回值或稳定句柄。等待签名之前结束写入并释放锁，恢复后核对版本再提交。
+函数私有状态和可变 Body 始终由任务独占。
 
 Driver 固定本轮输入快照和方言注册表，配置两个 [Domain](../../src/compiler/support/domains.jiang)
 及工作域并发度。文件、声明、函数体和泛型实例是任务或依赖的粒度，无需各建一个 Domain。
