@@ -92,6 +92,12 @@ Bool changing(Status status) {
     return status is .draining || status is .updating || status is .discarding;
 }
 
+// 每条边的两端互存数组下标。替换一个结果时只访问其直接输入，不扫描所有使用者。
+struct Link: Copyable {
+    Int key;
+    Int position;
+}
+
 struct Registry: Movable {
     Int owners! = 1;
     Int identity = next_identity();
@@ -100,6 +106,10 @@ struct Registry: Movable {
     Int producers! = 0;
     map.WyHashMap<Int, Entry> entries! = map.WyHashMap<Int, Entry>();
     map.WyHashMap<Int, Slot> slots! = map.WyHashMap<Int, Slot>();
+
+    // 只为实际观察到的输入建边。提交中和已发布的结果都参与失效传播。
+    map.WyHashMap<Int, list.ArrayList<Link>> inputs! = map.WyHashMap<Int, list.ArrayList<Link>>();
+    map.WyHashMap<Int, list.ArrayList<Link>> users! = map.WyHashMap<Int, list.ArrayList<Link>>();
 
     // 同一生产协程顺序等待。不同调用方可以同时订阅同一结果。
     map.WyHashMap<Int, Edge> waits! = map.WyHashMap<Int, Edge>();
@@ -125,11 +135,39 @@ struct Registry: Movable {
         return entry.generation == token.generation && entry.status is .ready(_);
     }
 
+    Void track(Self&! self, Int key, Observation[]& reads) {
+        if (reads.length == 0) { return; }
+        _ sources! = list.ArrayList<Link>(reads.length);
+        for read in reads {
+            _ source = read.source.key.index;
+            list.ArrayList<Link>&! targets = self.users.get_or_insert(source, list.ArrayList<Link>());
+            sources.add(Link(key = source, position = targets.len()));
+            targets.add(Link(key = key, position = sources.len() - 1));
+        }
+        self.inputs.set(key, sources);
+    }
+
+    Void forget(Self&! self, Int key) {
+        while self.inputs.get_mut(key) is .some(links) {
+            if (links.empty()) { self.inputs.remove(key); return; }
+            _ source = links.pop();
+            list.ArrayList<Link>&! targets = self.users.get_mut(source.key)$.some();
+            _ last = targets.pop();
+            if (source.position < targets.len()) {
+                targets.set(source.position, last);
+                _ reverse = Link(key = source.key, position = source.position);
+                self.inputs.get_mut(last.key)$.some().set(last.position, reverse);
+            }
+            if (targets.empty()) { self.users.remove(source.key); }
+        }
+    }
+
     Bool reserve(Self&! self, Attempt owner, Observation[]&? inputs = null) {
         if inputs is .some(reads) {
             for read in reads { if (!self.current(read)) { return false; } }
         }
         if (!self.active(owner)) { return false; }
+        if inputs is .some(reads) { self.track(owner.key.index, reads); }
         Entry&! entry = self.entries.get_mut(owner.key.index)$.some();
         entry.status = .committing;
         return true;
@@ -236,16 +274,28 @@ struct Registry: Movable {
         if entry.status is .draining { entry.status = .updating; }
         else if !discard && result is .some(value) { entry.status = .ready(value); }
         else { self.entries.remove(key); }
+        if (committing && result == null) { self.forget(key); }
         self.collect(key, ids.slice(), answer(result, !discard), wake);
         return !discard;
     }
 
-    // 先检查整个集合。重叠更新不得只关闭部分键，重复的键只处理一次。
-    Bool begin_update(Self&! self, s.Attribute[]& keys, list.ArrayList<Consumer>&! wake) {
-        for key in keys {
-            if self.entries.get(key.index) is .some(entry) && changing(entry.status) { return false; }
+    // 先求出反向依赖闭包，再统一关闭。重叠更新失败时不改变任何请求状态。
+    Bool begin_update(Self&! self, list.ArrayList<s.Attribute>&! keys, list.ArrayList<Consumer>&! wake) {
+        _ seen! = map.WyHashMap<Int, Bool>();
+        Int i! = 0;
+        for key in keys.slice() { seen.set(key.index, true); }
+        while i < keys.len() {
+            _ key = keys.get(i).index;
+            i += 1;
+            if self.entries.get(key) is .some(entry) && changing(entry.status) { return false; }
+            guard self.users.get(key) is .some(targets) else { continue; }
+            for target in targets.slice() {
+                if (seen.has(target.key)) { continue; }
+                seen.set(target.key, true);
+                keys.add(s.Attribute(index = target.key));
+            }
         }
-        for key in keys { self.close(key.index, wake); }
+        for key in keys.slice() { self.close(key.index, wake); }
         return true;
     }
 
@@ -261,6 +311,7 @@ struct Registry: Movable {
         _ ids = entry.subscribers.take();
         if entry.status is .committing { entry.status = .draining; }
         else { entry.status = .updating; }
+        self.forget(key);
         if (producing) {
             self.producers -= 1;
             // 生产者可能正等待组外的依赖。撤销它的订阅，不撤销依赖本身。
@@ -354,8 +405,13 @@ public struct RequestManager: Movable, Sendable {
     }
 
     /// 读取值和版本在同一次加锁内进行。尚未发布时用 observe 等待。
-    public Observation? read(self, s.Attribute key) {
-        return self.handle.registry().with_lock<Observation?>({ [key] state =>
+    public Observation? read(self, s.Attribute key, s.Attribute? initial = null) {
+        return self.handle.registry().with_lock<Observation?>({ [key, initial] state =>
+            // 外部输入由调用者提供初值。只有空键可以初始化，不能越过更新或覆盖已有结果。
+            if initial is .some(input) && !state.entries.has(key.index) {
+                state.sequence += 1;
+                state.entries.set(key.index, Entry(generation = state.sequence, status = .ready(input)));
+            }
             guard state.entries.get(key.index) is .some(entry) && entry.status is .ready(value)
                 else { return null; }
             _ token = Attempt(manager = state.identity, key = key, generation = entry.generation);
@@ -367,14 +423,14 @@ public struct RequestManager: Movable, Sendable {
         return self.handle.registry().with_lock<Bool>({ [read] state => state.current(read) });
     }
 
-    /// 更新方提供全部受影响的键，包括依赖这些输入的结果。回调在请求锁外同步替换事实。
+    /// 更新方提供直接变化的键，框架沿已登记的依赖传播失效。回调在请求锁外同步替换事实。
     public async Bool update(self, s.Attribute[]& keys, FnOnce<Bool> replace) {
         // 更新可能挂起，恢复和取消时都必须使用最初关闭的那组键。
         _ affected! = list.ArrayList<s.Attribute>(keys.length);
         for key in keys { affected.add(key); }
         _ wake! = list.ArrayList<Consumer>();
-        if !self.handle.registry().with_lock<Bool>({ [ref affected, ref! wake] state =>
-            state.begin_update(affected.slice(), wake)
+        if !self.handle.registry().with_lock<Bool>({ [ref! affected, ref! wake] state =>
+            state.begin_update(affected, wake)
         }) { return false; }
         _ edit = Edit(manager = self, keys = affected);
         notify(wake, .failed);

@@ -163,6 +163,7 @@ public struct Function: Movable {
 
     public ir.Body body!;
     public Bool generic;
+    public ir.RequestObservation? version! = null;
     public ir.Attribute? evaluation;
     public Bool? storage = null;
     public Bool nested = false;
@@ -301,8 +302,10 @@ Outcome failure(ir.Context& ctx, sema.signatures.Issue issue) {
 /// 签名成功后，函数体因布局挂起时仍复用签名和访问分析。
 public struct Conversion: Movable, Sendable {
     public Int index;
+    public Bool replaced! = false;
     public sema.signatures.Declaration? signature! = null;
     public sema.access.Uses uses! = sema.access.Uses();
+    list.ArrayList<ir.RequestObservation> inputs! = list.ArrayList<ir.RequestObservation>();
     list.ArrayList<sema.functions.FunctionFrame> saved! = list.ArrayList<sema.functions.FunctionFrame>();
 
     /// 挂起时只持有共享查询、输入和本任务的局部状态。转换不访问函数集合或诊断表。
@@ -374,8 +377,20 @@ public struct Conversion: Movable, Sendable {
         Self&! self, ir.Context& ctx, sema.Resolution& resolution, sema.signatures.Requests& requests,
         sema.functions.FunctionPass& pass, func.Ops source, ir.Body& item
     ) {
+        if (requests.incremental && self.inputs.empty()) {
+            _ symbol = func.symbol(ctx, self.signature$.some().signature)$.some();
+            _ key = resolution.ops.syntax_key(ctx, symbol);
+            guard resolution.shared.read(key, key) is .some(read) else {
+                return .failed(item.location(item.root()), syntax.spelling(ctx, "stale_function"));
+            }
+            self.inputs.add(read);
+        }
         _ frame = try self.lower(ctx, resolution, requests, pass, source, self.signature$.some(), item)
             catch issue { return failure(ctx, issue); };
+        if (requests.incremental
+            && !pass.observe_signatures(ctx, resolution, frame.body$.ref(), self.inputs$.mut_ref())) {
+            return .failed(item.location(item.root()), syntax.spelling(ctx, "untracked_signature"));
+        }
         return .ready(frame);
     }
 
@@ -629,13 +644,40 @@ public struct Functions: Movable {
 
     public Int len(self) { return self.count; }
 
+    /// 只在上一轮检查汇合后使用。每个输入对应一个独立函数，保留原有发射顺序和未失效的函数体。
+    public Bool begin_revision(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
+        syntax.FunctionOps ops, list.ArrayList<ir.Body>& input, list.ArrayList<Int>&! changed
+    ) {
+        if (!requests.incremental || !self.retain || !self.pending.empty() || !self.deferred_calls.empty()
+            || self.count != input.len() || !changed.empty()) { return false; }
+        for Int i in 0..self.count {
+            guard self.items.get(i) is .some(item) && item.version is .some(version)
+                && item.direct && !item.generic && !item.constructor && !item.nested && item.evaluation == null
+                else { return false; }
+            _ syntax_body = input.ref_at(i);
+            guard ops.header(p.ctx$.ref(), syntax_body) is .some(method)
+                && method.container == null && method.default_kind == .absent else { return false; }
+            _ signature = item.body.attrs(item.body.root())[0];
+            _ old = func.symbol(p.ctx$.ref(), signature)$.some();
+            if (!p.resolution.shared.current(version)) { changed.add(i); continue; }
+            guard requests.symbols_view().header(old) is .some(header)
+                && header.index == i && header.method.name == method.name else { return false; }
+        }
+        for index in changed.slice() {
+            _ body = self.items.get(index)$.some().body$.ref();
+            self.loaded.remove(func.symbol(p.ctx$.ref(), body.attrs(body.root())[0])$.some().index);
+        }
+        return true;
+    }
+
     public Function take(Self&! self, Int index) { return self.items.take(index)$.some(); }
 
     /// 函数体完整后才提交约束、嵌套定义与所有权检查任务。
     Bool publish(
         Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
         sema.signatures.Declaration decl, ir.Symbol symbol, sema.functions.FunctionFrame frame!,
-        diagnostic.DiagnosticStore&! diagnostics, Bool direct
+        diagnostic.DiagnosticStore&! diagnostics, Bool direct, Int? replace = null
     ) {
         if p.resolution.publish_definition(p.ctx$.ref(), frame.state.pending$.mut_ref()) is .some(issue) {
             return report(diagnostics, issue.location, issue.code, issue.code);
@@ -658,8 +700,9 @@ public struct Functions: Movable {
             ir.Replacement[0] empty = [];
             self.defaults.bodies.set(symbol.index, function.body.clone_with(p.ctx$.ref(), empty[..]));
         }
-        _ position = self.count;
-        self.enqueue(p, requests, function);
+        _ position = replace ?? self.count;
+        if (replace != null) { self.items.set(position, function); }
+        else { self.enqueue(p, requests, function); }
         if (self.retain) { self.loaded.set(symbol.index, position); }
         return true;
     }
@@ -754,6 +797,9 @@ public struct Functions: Movable {
             }
         }
         item.blocked_at = null;
+        if (requests.incremental) {
+            item.version = p.resolution.shared.read(p.resolution.ops.body_key(p.ctx$.ref(), symbol));
+        }
         if self.keep(item.review(p.resolution$.ref(), symbol), symbol, index) { self.items.set(index, item); }
     }
 
@@ -854,7 +900,22 @@ public struct Functions: Movable {
         if outcome$.move() is .ready(frame) {
             _ decl = state.signature$.some();
             _ symbol = func.symbol(p.ctx$.ref(), decl.signature)$.some();
-            return self.publish(p, requests, decl, symbol, frame, diagnostics, direct);
+            if (!requests.incremental) { return self.publish(p, requests, decl, symbol, frame, diagnostics, direct); }
+            _ shared = p.resolution.shared$.ref();
+            if (state.index < self.count) {
+                guard self.items.get(state.index) is .some(old) && old.version is .some(version)
+                    && !shared.current(version) else { return false; }
+            }
+            _ key = p.resolution.ops.body_key(p.ctx$.ref(), symbol);
+            guard shared.try_request(key) is .produce(ticket) else { return false; }
+            Int? replace = if state.index < self.count { state.index } else { null };
+            state.replaced = replace != null;
+            _ ok = shared.commit(ticket, decl.signature,
+                { [ref! self, p, requests, decl, symbol, frame, diagnostics, direct, replace] target =>
+                    self.publish(p, requests, decl, symbol, frame, diagnostics, direct, replace)
+                }, state.inputs.slice());
+            if (!ok) { shared.finish(ticket, null); }
+            return ok;
         }
         if (only || direct || state.signature != null) { return true; }
         return report(diagnostics, item.location(item.root()), "missing_definition", "missing definition");
