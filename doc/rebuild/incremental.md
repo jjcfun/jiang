@@ -67,11 +67,13 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 **目标架构**。目前[文件收集](../../src/compiler/rebuild/inputs.jiang)已支持按文件并发扫描和构造语法 IR，
 [PassManager](../../src/compiler/ir/pass.jiang) 统一使用异步入口，
 [框架用例](../../test/compiler/ir/framework/run/async_pass.jiang)覆盖同域挂起与恢复。
-每个 Pipeline 拥有一个 [RequestManager](../../src/compiler/ir/requests.jiang)，
-不同 Pass 可在同一快照内共享方言定义的属性结果。
+每个 Pipeline 的 [Resolution](../../src/compiler/dialect/jiang/sema/members.jiang) 持有当前快照的
+[RequestManager](../../src/compiler/ir/requests.jiang)，语义规则和后续 Pass 共享同一份请求表。
 [并发用例](../../test/compiler/ir/framework/run/requests.jiang)覆盖重复认领、等待、取消、循环检测和过期发布。
 [声明检查与按需加载](../../src/compiler/dialect/jiang/sema/signatures.jiang)按声明符号共享签名。
-签名解析和声明图写入仍串行执行。写入期间，调用方可通过 `observe` 读取已发布的结果或订阅正在计算的请求。
+调用点和声明遍历都可首次生成签名，完成声明操作后再发布属性。失败时放弃本次认领，后续请求可重试。
+签名解析和声明图写入仍由单个任务负责。同步规则用 `try_request` 认领或读取结果，遇到进行中的请求
+返回 `busy`，不登记等待者。异步调用方可通过 `observe` 读取已发布的结果或订阅正在计算的请求。
 尚无生产者时返回 `missing`，由有权写入的任务按需启动计算。清空请求缓存后，
 [读取任务](../../test/compiler/ir/framework/run/alias_queries.jiang)可用只读声明图和自己的符号索引恢复签名。
 
