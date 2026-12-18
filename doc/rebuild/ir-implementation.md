@@ -21,7 +21,7 @@
 | AnalysisManager | 管理作用域索引和部分派生分析。公开接口检查按需计算可达性 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
 | RequestManager | `Resolution.shared` 统一签名、布局常量、初值求值与泛型实例准备的认领、等待和发布 | 布局请求的生产仍依赖当前任务独占的函数集合 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
-| 函数任务 | 任务独占函数体、按需转换的恢复状态和约束传播进度 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
+| 函数任务 | 任务独占函数体、嵌套区域的恢复位置和约束传播进度 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
 | 增量编译 | 完整恢复清除旧请求，重新发布布局常量，按需读取签名，从绑定图恢复核心 Trait、未完成条件、扩展和关联类型选择 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
 
 三个名称相近的对象有不同职责。`sema.signatures.Requests` 提供语义查询，`evaluations.Requests` 管理求值根与结果，
@@ -348,14 +348,18 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 
 ### P1 函数体恢复点
 
-[FunctionPass](../../src/compiler/dialect/jiang/sema/functions.jiang)在函数最外层查询期望类型或局部类型时，
-若当前操作尚未写入 IR，记录操作位置、当前输出块、作用域起点和待绑定初值。
-转换任务持有原始函数体、绑定、SSA 映射、清理顺序和未提交的约束。恢复时重新借用分析和共享上下文，
-沿用原函数体，直接从当前操作继续。局部初值可独立交付求值，外层函数仍须验证成功后才能发布。
+[FunctionPass](../../src/compiler/dialect/jiang/sema/functions.jiang)在期望类型或局部类型查询等待布局时，
+只在当前操作尚未写入 IR 的位置暂停。函数任务独占原函数体、绑定、SSA 映射和未提交的约束。
+每层区域按退出顺序记录操作位置、输出块、作用域起点、待绑定初值和清理记录。恢复时从外向内
+取出记录，重新借用访问分析、声明和共享上下文。局部初值可独立交付求值，外层函数仍须验证成功后才能发布。
 
-[框架测试](../../test/compiler/ir/framework/run/rebuild.jiang)检查重复等待时的操作数量和恢复前后的函数体身份。
-[运行用例](../../test/rebuild/run/direct_ir_resume_scope.jiang)覆盖分支汇合、引用和连续布局请求。
-当前恢复位置由方言显式记录。嵌套控制流内部或已写入部分结果的操作遇到依赖时，仍需重新转换函数体。
+词法块和 unsafe 块沿用父块。条件和短路表达式保留已生成的边，进入 else 前保留左侧出口，
+包括左侧提前返回的情况。guard 失败路径暂存成功匹配的绑定。循环复用原入口、回边和游标。
+[框架测试](../../test/compiler/ir/framework/run/rebuild.jiang)检查嵌套循环重复等待时的操作数量和恢复前后的函数体身份。
+[作用域用例](../../test/rebuild/run/direct_ir_resume_scope.jiang)和[控制流用例](../../test/rebuild/run/direct_ir_resume_control.jiang)
+覆盖引用、分支汇合、匹配绑定和连续布局请求。
+
+恢复位置仍由方言显式记录。switch、可选链、闭包、调用解析和已部分写入的操作仍可能触发整函数重建。
 
 ### P1 约束传播恢复
 

@@ -83,12 +83,26 @@ public struct NestedFunction: Movable {
 
 alias BorrowFact = specialization.BorrowFact;
 
-/// 只在未写入当前操作的查询边界保存位置。局部绑定和 SSA 映射仍属于原函数体。
-struct Position: Copyable {
+/// 子区域等待时只保留已经建立的边和出口。右侧恢复时左侧可能已经提前返回。
+enum Arm: Copyable { condition, body(ir.Block yes, Int hidden), otherwise(flow.Exit? left) }
+
+enum Resume: Copyable {
+    current,
+    branch(ir.Block head, ir.Block no, Int before, flow.Scope scope, Arm arm),
+    iteration(Int start, Int base, iteration.Iteration plan),
+    conjunct(ir.Block yes),
+    logical(ir.Block rhs, ir.Block join)
+}
+
+/// 每层只移动尚未关闭的清理记录。绑定和 SSA 映射仍属于原函数体。
+struct Position: Movable {
     ir.Operation op;
     ir.Block block;
     Int base;
     ir.Attribute? initializer;
+    Int start;
+    list.ArrayList<(Int, Int)> slots!;
+    Resume resume;
 }
 
 /// 帧仅持有本次转换的值。恢复时重新借用访问分析、声明和共享上下文。
@@ -109,19 +123,20 @@ struct FunctionTask: Movable {
 }
 
 public struct FunctionState: Movable {
-    Position? position! = null;
-    list.ArrayList<(Int, Int)> slots! = list.ArrayList<(Int, Int)>();
+    // 等待时从内向外压入，恢复时沿原路径从外向内取出。
+    list.ArrayList<Position> positions! = list.ArrayList<Position>();
+    list.ArrayList<Binding> hidden! = list.ArrayList<Binding>();
 
-    public Bool paused(self) { return self.position != null; }
+    public Bool paused(self) { return !self.positions.empty(); }
 
     @life()
     Issue pause(
         Self&! self, Issue issue, Bool resumable, ir.Operation op, ir.Block block, Int base,
-        ir.Attribute? initializer, place.Scope&! lifetime
+        ir.Attribute? initializer, place.Scope&! lifetime, Resume resume = .current
     ) {
         if (resumable && issue.dependency != null) {
-            self.position = Position(op = op, block = block, base = base, initializer = initializer);
-            self.slots = lifetime.slots.take();
+            self.positions.add(Position(op = op, block = block, base = base, initializer = initializer,
+                start = lifetime.begin, slots = lifetime.slots.take(), resume = resume));
         }
         return issue;
     }
@@ -303,7 +318,8 @@ public struct FunctionPass: Copyable {
             return null;
         }
         _ exit = try pass.sequence(ctx, resolution, requests, input, input.block(0), out,
-            block, locals, values, task, scopes, func.requires_unsafe(ctx, decl.signature))
+            block, locals, values, task, scopes, func.requires_unsafe(ctx, decl.signature),
+            resumable = pass.lambda_root == null && pass.boundary == null)
             catch issue {
                 if (decl.method.evaluation == source.Evaluation.storage
                     && string.equal(issue.code, "function_body_type_mismatch")) {
@@ -2299,7 +2315,7 @@ public struct FunctionPass: Copyable {
         small.SmallVector<Binding>&! locals, list.ArrayList<ir.Value?>&! values,
         FunctionTask&! task, list.ArrayList<place.Scope>&! scopes, Bool permitted,
         Loop? targets = null, flow.Capture? capture = null,
-        flow.Condition? testing = null, flow.Scope? matched = null
+        flow.Condition? testing = null, flow.Scope? matched = null, Bool resumable = false
     ) {
         Int base! = if matched is .some(chain) { chain.base } else { locals.len() };
         _ root = if self.lambda_root is .some(parent) {
@@ -2323,17 +2339,21 @@ public struct FunctionPass: Copyable {
         ir.Block? path! = entry;
         ir.Value? yielded! = null;
         ir.Attribute? initializer! = null;
-        _ resumable = root && self.lambda_root == null && self.boundary == null;
-        if resumable && task.state.position is .some(saved) {
+        Resume next! = .current;
+        if (resumable && task.state.paused()) {
+            _ saved! = task.state.positions.pop();
             cursor = saved.op;
             path = saved.block;
             base = saved.base;
             initializer = saved.initializer;
-            lifetime.slots = task.state.slots.take();
-            task.state.position = null;
+            lifetime = place.Scope(saved.start);
+            lifetime.slots = saved.slots.take();
+            next = saved.resume;
         }
         _ scope_base = base;
         while cursor is .some(op) {
+            _ resume = next;
+            next = .current;
             cursor = input.next(op);
             _ loc = input.location(op);
             guard path is .some(block) else { throw Issue(location = loc, code = "unreachable_statement"); }
@@ -2395,7 +2415,11 @@ public struct FunctionPass: Copyable {
                 _ allowed = permitted || kind == self.syntax.unsafe_block;
                 _ nested = input.entry(input.region(op, 0))$.some();
                 _ exit = try self.sequence(ctx, resolution, requests, input, nested, out, block,
-                    locals, values, task, scopes, allowed, targets) catch issue { throw issue; };
+                    locals, values, task, scopes, allowed, targets,
+                    resumable = resumable) catch issue {
+                        throw task.state.pause(issue, task.state.paused(), op, block, scope_base, initializer,
+                            lifetime$.mut_ref(), .current);
+                    };
                 path = self.bind_exit(ctx, input, op, out, values, exit);
                 if (path == null && input.first_use(input.result(op)) != null) { break; }
                 continue;
@@ -2465,57 +2489,90 @@ public struct FunctionPass: Copyable {
             }
             if testing is .some(chain) && (kind == self.syntax.test
                 || kind == self.syntax.logical_and && flow.Condition.conjunct(self.syntax, input, op)) {
-                _ yes = try self.confirm(ctx, input, input.input(op, 0), out, block, values, chain)
-                    catch issue { throw issue; };
+                ir.Block yes;
+                if resume is .conjunct(saved) { yes = saved; }
+                else {
+                    yes = try self.confirm(ctx, input, input.input(op, 0), out, block, values, chain)
+                        catch issue { throw issue; };
+                }
                 if (kind == self.syntax.test) { return flow.Exit(block = yes); }
                 _ rhs = input.entry(input.region(op, 0))$.some();
                 _ exit = try self.sequence(ctx, resolution, requests, input, rhs, out, yes,
-                    locals, values, task, scopes, permitted, targets, testing = chain) catch issue { throw issue; };
+                    locals, values, task, scopes, permitted, targets, testing = chain,
+                    resumable = resumable) catch issue {
+                        throw task.state.pause(issue, task.state.paused(), op, block, scope_base, initializer,
+                            lifetime$.mut_ref(), .conjunct(yes));
+                    };
                 guard exit is .some(end) else { path = null; break; }
                 path = end.block;
                 continue;
             }
             // 短路边直接把左值交给汇合块。另一条边从右侧区域的实际出口传值。
             if (kind == self.syntax.logical_and || kind == self.syntax.logical_or) {
-                _ left = values.get(input.input(op, 0).index)$.some();
-                if (out.type_of(left) != self.flag) { throw Issue(location = loc, code = "expected_bool"); }
-                _ rhs = out.add_block(region, none[..]);
-                ir.Type[1] types = [self.flag];
-                _ join = out.add_block(region, types[..]);
-                _ and_op = kind == self.syntax.logical_and;
-                ir.Block[2] edges = [if and_op { rhs } else { join }, if and_op { join } else { rhs }];
-                ir.Value[2] args = [left, left];
-                out.append(ctx, block, self.branches.cond_br, args[..], loc, edges[..]);
+                ir.Block rhs;
+                ir.Block join;
+                if resume is .logical(saved_rhs, saved_join) { rhs = saved_rhs; join = saved_join; }
+                else {
+                    _ left = values.get(input.input(op, 0).index)$.some();
+                    if (out.type_of(left) != self.flag) { throw Issue(location = loc, code = "expected_bool"); }
+                    rhs = out.add_block(region, none[..]);
+                    ir.Type[1] types = [self.flag];
+                    join = out.add_block(region, types[..]);
+                    _ and_op = kind == self.syntax.logical_and;
+                    ir.Block[2] edges = [if and_op { rhs } else { join }, if and_op { join } else { rhs }];
+                    ir.Value[2] args = [left, left];
+                    out.append(ctx, block, self.branches.cond_br, args[..], loc, edges[..]);
+                }
                 _ test = input.entry(input.region(op, 0))$.some();
                 _ exit = try self.sequence(ctx, resolution, requests, input, test, out, rhs,
-                    locals, values, task, scopes, permitted, targets) catch issue { throw issue; };
+                    locals, values, task, scopes, permitted, targets,
+                    resumable = resumable) catch issue {
+                        throw task.state.pause(issue, task.state.paused(), op, block, scope_base, initializer,
+                            lifetime$.mut_ref(), .logical(rhs, join));
+                    };
                 if exit is .some(end) { end.jump(ctx, out, self.branches.br, join, loc); }
                 values.set(input.result(op).index, out.argument(join, 0));
                 path = join;
                 continue;
             }
             if (kind == self.syntax.range_loop || kind == self.syntax.iteration) {
-                _ first = values.get(input.input(op, 0).index)$.some();
-                ir.Value? bound! = null;
-                if (kind == self.syntax.range_loop) { bound = values.get(input.input(op, 1).index)$.some(); }
-                _ mode = source.binding_mode(ctx, attrs);
-                _ loop_scope! = place.Scope(out.operation_count());
-                _ plan = try iteration.lower(ctx, resolution, requests, out, block, self.call, self.access,
-                    self.numbers, self.branches, first, bound, mode, loc, task.state.pending$.mut_ref())
-                        catch issue { throw issue; };
-                if plan.temporary is .some(slot) { loop_scope.own(slot, locals.len()); }
-                if self.parameterized && plan.indexed is .some(loop) {
-                    task.state.record_loop(out, loop);
-                }
-                if plan.cursor is .some(slot) { loop_scope.own(slot, locals.len()); }
-                _ body = input.entry(input.region(op, 0))$.some();
+                Int begin;
+                Int loop_base;
+                iteration.Iteration plan;
                 flow.Capture? item! = null;
-                if plan.item is .some(value) {
-                    _ temporary = (bound != null || plan.cursor != null) && (mode == .shared || mode == .exclusive);
-                    item = flow.Capture(pattern = attrs[0], value = value, site = loc, temporary = temporary);
+                if resume is .iteration(saved_start, saved_base, saved_plan) {
+                    begin = saved_start;
+                    loop_base = saved_base;
+                    plan = saved_plan;
+                } else {
+                    begin = out.operation_count();
+                    loop_base = locals.len();
+                    _ first = values.get(input.input(op, 0).index)$.some();
+                    ir.Value? bound! = null;
+                    if (kind == self.syntax.range_loop) { bound = values.get(input.input(op, 1).index)$.some(); }
+                    _ mode = source.binding_mode(ctx, attrs);
+                    plan = try iteration.lower(ctx, resolution, requests, out, block, self.call, self.access,
+                        self.numbers, self.branches, first, bound, mode, loc, task.state.pending$.mut_ref())
+                            catch issue { throw issue; };
+                    if self.parameterized && plan.indexed is .some(loop) {
+                        task.state.record_loop(out, loop);
+                    }
+                    if plan.item is .some(value) {
+                        _ by_ref = mode == .shared || mode == .exclusive;
+                        _ temporary = (bound != null || plan.cursor != null) && by_ref;
+                        item = flow.Capture(pattern = attrs[0], value = value, site = loc, temporary = temporary);
+                    }
                 }
+                _ body = input.entry(input.region(op, 0))$.some();
                 _ result = try self.sequence(ctx, resolution, requests, input, body, out, plan.entry,
-                    locals, values, task, scopes, permitted, plan.edges, item) catch issue { throw issue; };
+                    locals, values, task, scopes, permitted, plan.edges, item,
+                    resumable = resumable) catch issue {
+                        throw task.state.pause(issue, task.state.paused(), op, block, scope_base, initializer,
+                            lifetime$.mut_ref(), .iteration(begin, loop_base, plan));
+                    };
+                _ loop_scope! = place.Scope(begin);
+                if plan.temporary is .some(slot) { loop_scope.own(slot, loop_base); }
+                if plan.cursor is .some(slot) { loop_scope.own(slot, loop_base); }
                 if result is .some(end) { plan.edges.advance(ctx, out, self.branches.br, end.block, loc); }
                 path = plan.edges.exit;
                 if (!loop_scope.slots.empty()) {
@@ -2526,35 +2583,78 @@ public struct FunctionPass: Copyable {
             }
             if (kind == self.syntax.conditional || kind == self.syntax.loop || kind == self.syntax.guard_stmt) {
                 _ loop = kind == self.syntax.loop;
-                _ head = if loop { out.add_block(region, none[..]) } else { block };
-                if (loop) { self.jump(ctx, out, block, head, loc); }
-                _ test = input.entry(input.region(op, 0))$.some();
-                _ no = out.add_block(region, none[..]);
                 _ guard_stmt = kind == self.syntax.guard_stmt;
-                _ before = locals.len();
-                _ scope = flow.Scope(base = if guard_stmt { base } else { before }, start = out.operation_count());
-                _ chain = flow.Condition(failed = no, scope = scope);
-                _ checked = try self.sequence(ctx, resolution, requests, input, test, out, head,
-                    locals, values, task, scopes, permitted, targets, testing = chain) catch issue { throw issue; };
-                guard checked is .some(test_exit) else { path = null; break; }
-                _ yes = test_exit.block;
-                _ body = input.entry(input.region(op, 1))$.some();
-                if (guard_stmt) {
-                    if (!self.syntax.exits(input, body)) { throw Issue(location = loc, code = "expected_guard_exit"); }
-                    // 失败路径看不到任何部分匹配。成功路径的绑定随外层作用域结束。
-                    _ saved! = small.SmallVector<Binding>();
-                    for Int i in before..locals.len() { saved.add(locals.get(i)); }
-                    locals.truncate(before);
-                    _ failed = try self.sequence(ctx, resolution, requests, input, body, out, no,
-                        locals, values, task, scopes, permitted, targets) catch issue { throw issue; };
-                    if (failed != null) { throw Issue(location = loc, code = "expected_guard_exit"); }
-                    for binding in saved.slice() { locals.add(binding); }
-                    path = yes;
-                    continue;
+                ir.Block head;
+                ir.Block no;
+                Int before;
+                flow.Scope scope;
+                Arm arm;
+                if resume is .branch(h, n, count, saved_scope, phase) {
+                    head = h;
+                    no = n;
+                    before = count;
+                    scope = saved_scope;
+                    arm = phase;
+                } else {
+                    head = if loop { out.add_block(region, none[..]) } else { block };
+                    if (loop) { self.jump(ctx, out, block, head, loc); }
+                    no = out.add_block(region, none[..]);
+                    before = locals.len();
+                    scope = flow.Scope(base = if guard_stmt { base } else { before }, start = out.operation_count());
+                    arm = .condition;
                 }
-                Loop? active = if loop { Loop(head = head, exit = no) } else { targets };
-                _ left = try self.sequence(ctx, resolution, requests, input, body, out, yes,
-                    locals, values, task, scopes, permitted, active, matched = scope) catch issue { throw issue; };
+                flow.Exit? left;
+                if arm is .otherwise(done) { left = done; }
+                else {
+                    ir.Block yes;
+                    if arm is .body(saved, _) { yes = saved; }
+                    else {
+                        _ test = input.entry(input.region(op, 0))$.some();
+                        _ chain = flow.Condition(failed = no, scope = scope);
+                        _ checked = try self.sequence(ctx, resolution, requests, input, test, out, head,
+                            locals, values, task, scopes, permitted, targets, testing = chain,
+                            resumable = resumable) catch issue {
+                                throw task.state.pause(issue, task.state.paused(), op, block, scope_base, initializer,
+                                    lifetime$.mut_ref(), .branch(head, no, before, scope, .condition));
+                            };
+                        guard checked is .some(test_exit) else { path = null; break; }
+                        yes = test_exit.block;
+                    }
+                    _ body = input.entry(input.region(op, 1))$.some();
+                    if (guard_stmt) {
+                        if (!self.syntax.exits(input, body)) {
+                            throw Issue(location = loc, code = "expected_guard_exit");
+                        }
+                        // guard 的成功绑定在失败路径不可见。嵌套等待时由函数任务持有。
+                        Int count! = 0;
+                        if arm is .body(_, saved_count) {
+                            count = saved_count;
+                        } else {
+                            count = locals.len() - before;
+                            for Int i in before..locals.len() { task.state.hidden.add(locals.get(i)); }
+                            locals.truncate(before);
+                        }
+                        _ failed = try self.sequence(ctx, resolution, requests, input, body, out, no,
+                            locals, values, task, scopes, permitted, targets,
+                            resumable = resumable) catch issue {
+                                throw task.state.pause(issue, task.state.paused(), op, block, scope_base, initializer,
+                                    lifetime$.mut_ref(), .branch(head, no, before, scope, .body(yes, count)));
+                            };
+                        if (failed != null) { throw Issue(location = loc, code = "expected_guard_exit"); }
+                        _ offset = task.state.hidden.len() - count;
+                        for Int i in offset..task.state.hidden.len() { locals.add(task.state.hidden.get(i)); }
+                        task.state.hidden.truncate(offset);
+                        path = yes;
+                        continue;
+                    }
+                    Loop? active = if loop { Loop(head = head, exit = no) } else { targets };
+                    left = try self.sequence(ctx, resolution, requests, input, body, out, yes,
+                        locals, values, task, scopes, permitted, active, matched = scope,
+                        resumable = resumable) catch issue {
+                            throw task.state.pause(issue, task.state.paused(), op, block, scope_base, initializer,
+                                lifetime$.mut_ref(), .branch(head, no, before, scope, .body(yes, 0)));
+                        };
+                }
                 if (loop) {
                     if left is .some(end) { self.jump(ctx, out, end.block, head, loc); }
                     path = no;
@@ -2563,7 +2663,11 @@ public struct FunctionPass: Copyable {
                 flow.Exit? joined;
                 if input.entry(input.region(op, 2)) is .some(other) {
                     _ right = try self.sequence(ctx, resolution, requests, input, other, out, no,
-                        locals, values, task, scopes, permitted, targets) catch issue { throw issue; };
+                        locals, values, task, scopes, permitted, targets,
+                        resumable = resumable) catch issue {
+                            throw task.state.pause(issue, task.state.paused(), op, block, scope_base, initializer,
+                                lifetime$.mut_ref(), .branch(head, no, before, scope, .otherwise(left)));
+                        };
                     joined = try flow.merge(ctx, out, self.access, self.branches.br, self.unit_type, left, right, loc)
                         catch issue { throw issue; };
                 } else {
