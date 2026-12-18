@@ -13,6 +13,7 @@ import loan_types;
 import parametric;
 alias params = import "./parameters.jiang";
 alias shapes = import "./shapes.jiang";
+alias small = import "../../../support/small_vector.jiang";
 alias list = import "../../../support/list.jiang";
 alias string = import "../../../support/string.jiang";
 
@@ -21,12 +22,31 @@ public ir.Attribute flow(ir.Context& ctx, ir.Dialect d, ir.Attribute source, ir.
     return ctx.attribute(d, "flow", paths[..]);
 }
 
-/// 在同一上下文内按驻留属性编号去重排序，声明和出口的遍历顺序不影响指针身份。
-public Void insert_flow(list.ArrayList<ir.Parameter>&! flows, ir.Attribute edge) {
+// 物理路径只有 result(位置) 和 param(形参, 位置)。返回值排在形参之前。
+Bool before(ir.Context& ctx, ir.Attribute left, ir.Attribute right) {
+    _ a = ctx.arguments(left);
+    _ b = ctx.arguments(right);
+    for Int i in 0..2 {
+        if (a[i] == b[i]) { continue; }
+        guard a[i] is .attribute(x) && b[i] is .attribute(y) else { assert(false); return false; }
+        _ lhs = ctx.arguments(x);
+        _ rhs = ctx.arguments(y);
+        if (lhs.length != rhs.length) { return lhs.length < rhs.length; }
+        for Int j in 0..lhs.length {
+            if (lhs[j] == rhs[j]) { continue; }
+            guard lhs[j] is .integer(u) && rhs[j] is .integer(v) else { assert(false); return false; }
+            return u < v;
+        }
+    }
+    return false;
+}
+
+/// 按来源和目标的物理路径去重排序，属性驻留的先后不会影响契约。
+public Void insert_flow(ir.Context& ctx, list.ArrayList<ir.Parameter>&! flows, ir.Attribute edge) {
     Int pos! = flows.len();
     while pos > 0 && flows.get(pos - 1) is .attribute(prev) {
         if (prev == edge) { return; }
-        if (prev.index < edge.index) { break; }
+        if (before(ctx, prev, edge)) { break; }
         pos -= 1;
     }
     flows.add(.attribute(edge));
@@ -104,9 +124,49 @@ public Bool valid(ir.Context& ctx, ir.Dialect d, ir.Attribute attr, Int arity) {
     return true;
 }
 
-public enum Contract: Copyable {
+public enum Contract: Copyable, Sendable {
     inferred(ir.Attribute? value),
-    invalid(UInt8[]& code),
+    invalid(ContractError reason),
+}
+
+public enum ContractError: Copyable, Sendable {
+    invalid_lifetime_name,
+    empty_lifetime_contract_position,
+    duplicate_life_target,
+    invalid_callable_lifetime_constraint,
+    incompatible_lifetime_shapes,
+    implicit_lifetime_contract_requires_attribute,
+}
+
+/// 工作任务只返回诊断种类，调用方按声明顺序附加源码位置。
+@life()
+public UInt8[]& diagnostic(ContractError failure) {
+    switch failure {
+        .invalid_lifetime_name => { return "invalid_lifetime_name"; },
+        .empty_lifetime_contract_position => { return "empty_lifetime_contract_position"; },
+        .duplicate_life_target => { return "duplicate_life_target"; },
+        .invalid_callable_lifetime_constraint => { return "invalid_callable_lifetime_constraint"; },
+        .incompatible_lifetime_shapes => { return "incompatible_lifetime_shapes"; },
+        .implicit_lifetime_contract_requires_attribute => { return "implicit_lifetime_contract_requires_attribute"; },
+    }
+}
+
+/// 已解析的签名类型归单个任务所有，回调契约只改写本次计算的输入和结果类型。
+public struct SignatureTypes: Movable, Sendable {
+    public small.SmallVector<ir.Type> inputs!;
+    public ir.Type result!;
+
+    public Contract infer(Self&! self, ir.Context& ctx, ir.Dialect d, source.Method method, shapes.Table& layouts) {
+        _ callbacks! = Callbacks();
+        _ effect = resolve(ctx, d, method, self.inputs.slice(), self.result, layouts, callbacks$.mut_ref());
+        if (method.lifetime_attr == null || !(effect is .inferred(_))) { return effect; }
+        self.result = callbacks.bind(ctx, d, -1, self.result);
+        for Int i in 0..self.inputs.len() {
+            _ t = callbacks.bind(ctx, d, i, self.inputs.get(i));
+            self.inputs.set(i, t);
+        }
+        return effect;
+    }
 }
 
 public ir.Attribute path(ir.Context& ctx, ir.Dialect d, Int index, Int leaf) {
@@ -119,10 +179,10 @@ public ir.Attribute path(ir.Context& ctx, ir.Dialect d, Int index, Int leaf) {
 }
 
 /// 回调契约只附着于相应的指针类型。外层位置 -1 表示返回值，非负值表示形参。
-public struct Callbacks: Movable {
+struct Callbacks: Movable {
     map.WyHashMap<Int, list.ArrayList<ir.Parameter>> groups! = map.WyHashMap<Int, list.ArrayList<ir.Parameter>>();
 
-    public ir.Type bind(self, ir.Context& ctx, ir.Dialect d, Int index, ir.Type t) {
+    ir.Type bind(self, ir.Context& ctx, ir.Dialect d, Int index, ir.Type t) {
         guard self.groups.get(index) is .some(edges) && !edges.empty() else { return t; }
         _ key = contract(ctx, d, edges.slice());
         return func.with_contract(ctx, t, key);
@@ -216,7 +276,7 @@ Void connect(
             }
             if (!matches) { continue; }
             _ to = path(ctx, d, output.index, j);
-            insert_flow(flows, flow(ctx, d, from, to));
+            insert_flow(ctx, flows, flow(ctx, d, from, to));
         }
     }
 }
@@ -323,11 +383,11 @@ Bool forward_parameter(
     for part in spans.slice() {
         if (part.parameter != payload) { continue; }
         _ from = path(ctx, d, index, part.start);
-        insert_flow(flows, flow(ctx, d, from, to));
+        insert_flow(ctx, flows, flow(ctx, d, from, to));
     }
     // 即使返回的形参和输入不同，唯一引用根仍是默认来源。内部位置只转发同一形参。
     _ root = path(ctx, d, index, 0);
-    insert_flow(flows, flow(ctx, d, root, to));
+    insert_flow(ctx, flows, flow(ctx, d, root, to));
     return true;
 }
 
@@ -351,14 +411,14 @@ public ir.Attribute? receiver_sources(
     if (!found) { return original; }
     for Int i in 1..layouts.width(input) {
         _ from = path(ctx, d, 0, i);
-        insert_flow(edges$.mut_ref(), flow(ctx, d, from, target));
+        insert_flow(ctx, edges$.mut_ref(), flow(ctx, d, from, target));
     }
     return contract(ctx, d, edges.slice());
 }
 
 /// 默认契约按非空参数根计数，显式空契约也会覆盖默认来源。
 @life()
-public Contract resolve(
+Contract resolve(
     ir.Context& ctx, ir.Dialect d, source.Method method, ir.Type[]& inputs, ir.Type result, shapes.Table& layouts,
     Callbacks&! callbacks
 ) {
@@ -375,14 +435,14 @@ public Contract resolve(
         for Int i in 0..count {
             guard ctx.arguments(annotation)[i * 2] is .attribute(target)
                 && select(ctx, method, inputs, result, layouts, target) is .some(dest) else {
-                return .invalid("invalid_lifetime_name");
+                return .invalid(.invalid_lifetime_name);
             }
-            if (dest.count == 0) { return .invalid("empty_lifetime_contract_position"); }
+            if (dest.count == 0) { return .invalid(.empty_lifetime_contract_position); }
             for previous in targets.slice() {
                 if (previous.callback == dest.callback && previous.index == dest.index
                     && previous.start < dest.start + dest.count
                     && dest.start < previous.start + previous.count) {
-                    return .invalid("duplicate_life_target");
+                    return .invalid(.duplicate_life_target);
                 }
             }
             if (dest.index < 0 && dest.start > 0) { projected.set(dest.group(), true); }
@@ -390,7 +450,7 @@ public Contract resolve(
         }
         for Int i in 0..count {
             guard ctx.arguments(annotation)[i * 2 + 1] is .attribute(origin) else {
-                return .invalid("invalid_lifetime_name");
+                return .invalid(.invalid_lifetime_name);
             }
             _ dest! = targets.get(i);
             dest.forward_reference = dest.index < 0 && !projected.has(dest.group()) && layouts.count(dest.t) > 1;
@@ -399,12 +459,12 @@ public Contract resolve(
             } else { flows$.mut_ref() };
             _ width = try lower_source(ctx, d, method, inputs, result, layouts, edges, dest, origin, 0)
                 catch error {
-                    if (error == .crossed) { return .invalid("invalid_callable_lifetime_constraint"); }
-                    if (error == .unknown) { return .invalid("invalid_lifetime_name"); }
-                    if (error == .empty) { return .invalid("empty_lifetime_contract_position"); }
-                    return .invalid("incompatible_lifetime_shapes");
+                    if (error == .crossed) { return .invalid(.invalid_callable_lifetime_constraint); }
+                    if (error == .unknown) { return .invalid(.invalid_lifetime_name); }
+                    if (error == .empty) { return .invalid(.empty_lifetime_contract_position); }
+                    return .invalid(.incompatible_lifetime_shapes);
                 };
-            if (width != dest.count) { return .invalid("incompatible_lifetime_shapes"); }
+            if (width != dest.count) { return .invalid(.incompatible_lifetime_shapes); }
         }
     } else if (output > 0) {
         // 引用接收者优先，复用显式 @life(return: self) 的根位置和转发规则。
@@ -417,22 +477,22 @@ public Contract resolve(
             _ count = root_count(ctx, layouts, result);
             _ dest = Range(index = -1, t = result, count = count, forward_reference = output > 1);
             _ width = try lower_source(ctx, d, method, inputs, result, layouts, flows$.mut_ref(), dest, origin, 0)
-                catch error { return .invalid("implicit_lifetime_contract_requires_attribute"); };
-            if (width != count) { return .invalid("implicit_lifetime_contract_requires_attribute"); }
+                catch error { return .invalid(.implicit_lifetime_contract_requires_attribute); };
+            if (width != count) { return .invalid(.implicit_lifetime_contract_requires_attribute); }
             _ key = contract(ctx, d, flows.slice());
             return .inferred(receiver_sources(ctx, layouts, inputs[0], result, key));
         }
         Int? root! = null;
         for Int i in 0..inputs.length {
             if (layouts.count(inputs[i]) == 0) { continue; }
-            if (root != null) { return .invalid("implicit_lifetime_contract_requires_attribute"); }
+            if (root != null) { return .invalid(.implicit_lifetime_contract_requires_attribute); }
             root = i;
         }
         guard root is .some(index) else {
             // 无来源的类型方法可以构造独立的 Self。实际实现仍按具体返回类型检查契约。
             if (method.is_static && method.form == .prototype && method.container != null
                 && parametric.parameter_symbol(ctx, result) != null) { return .inferred(null); }
-            return .invalid("implicit_lifetime_contract_requires_attribute");
+            return .invalid(.implicit_lifetime_contract_requires_attribute);
         }
         if (forward_parameter(ctx, d, layouts, flows$.mut_ref(), inputs[index], index, result)) {
             return .inferred(contract(ctx, d, flows.slice()));
@@ -441,7 +501,7 @@ public Contract resolve(
         _ dest = Range(index = -1, t = result, count = output);
         if (input.count == output) { connect(ctx, d, layouts, flows$.mut_ref(), input, dest); }
         else if (!connect_element(ctx, d, layouts, flows$.mut_ref(), input, dest)) {
-            return .invalid("implicit_lifetime_contract_requires_attribute");
+            return .invalid(.implicit_lifetime_contract_requires_attribute);
         }
     }
     // 缺省来源已在上方展开。没有任何来源或写回边时，普通函数和裸回调共用空契约。

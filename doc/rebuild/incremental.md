@@ -76,6 +76,8 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 [声明检查与按需加载](../../src/compiler/dialect/jiang/sema/signatures.jiang)按声明符号共享签名。
 调用点和声明遍历都可首次生成签名。`Resolution` 分别持有 `DeclarationGraph` 和请求表。
 声明图拥有 IR、根块和链接作用域。签名生产者独占声明图，订阅签名只需请求表和共享上下文。
+类型准备阶段可请求布局并更新声明图。[生命周期推导](../../src/compiler/dialect/jiang/sema/life.jiang)
+只读已解析类型和布局，按来源和目标排列生命周期流，避免驻留顺序影响契约。
 类型和生命周期契约就绪后，[签名构造](../../src/compiler/dialect/jiang/sema/members.jiang)
 只读取共享上下文、声明头、已解析类型、契约和此前的链接记录，结果可跨域传递。
 提交者取得提交权后按完整作用域核对请求键、目标操作和声明身份，并再次核对链接记录。
@@ -89,7 +91,7 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 `busy` 只表示探测时有人计算。`observe` 在登记时重新检查该键，可能读到已发布的结果、
 订阅新的尝试，或在无人计算时返回 `missing`。只有登记成功才与具体尝试建立等待关系。
 
-[声明查询](../../src/compiler/rebuild/stages.jiang)按重载顺序检查签名。遇到已认领的签名时，
+[声明查询](../../src/compiler/dialect/jiang/sema/signatures.jiang)按重载顺序检查签名。遇到已认领的签名时，
 `DeclarationQuery` 保存候选和当前位置，结束本次声明图写入。协程只向请求表订阅，
 收到结果后继续检查当前重载。若生产者放弃请求，查询报告该重载的位置，后续查询可重新认领。
 [候选筛选](../../src/compiler/dialect/jiang/sema/signatures.jiang)只读符号索引。选出的 `Candidate` 持有声明头、
@@ -102,9 +104,10 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 创建命名空间和写入声明仍须独占图。[读取用例](../../test/compiler/ir/framework/run/alias_queries.jiang)
 覆盖清空请求缓存后从图恢复签名，以及两个任务在同一张只读图上分别建索引、查询存在和缺失的符号。
 
-[访问分析](../../src/compiler/dialect/jiang/sema/access.jiang)只依赖当前语法体。
-同一声明等待布局后重试时，新的转换任务只读复用已完成的分析。结果随本次声明请求释放。
-分析与转换在同一任务中执行，按[源码顺序](../../test/rebuild/fail/direct_ir_access_diagnostic_order.jiang)报告诊断。
+[访问分析](../../src/compiler/dialect/jiang/sema/access.jiang)只读取语法体和共享上下文。
+多核环境下，[多块函数](../../src/compiler/rebuild/stages.jiang)的访问分析可与签名解析并行。
+无论签名是否成功，调用者都等待分析任务结束。布局重试可复用结果。
+仅转储签名时跳过分析。转换函数体时先报告签名错误，再按[源码顺序](../../test/rebuild/fail/direct_ir_access_diagnostic_order.jiang)报告访问错误。
 
 [函数检查](../../src/compiler/rebuild/stages.jiang)在多核环境下可并行验证外层函数和嵌套定义。
 工作任务按符号读取已发布的完整签名，检查外层函数的入口、出口和调用契约。

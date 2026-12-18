@@ -1133,6 +1133,8 @@ grep -Fq 'unknown_name' "$work/err"
 args=test/rebuild/run/direct_ir_arguments.jiang
 "$JIANGC" --dump-signatures -o "$work/signatures" "$args"
 grep -Fxq 'Int combine(Int x, Int y, Int z, Int w, Int v)' "$work/signatures"
+"$JIANGC" --dump-signatures -o "$work/access.sig" test/rebuild/fail/direct_ir_access_after_signature.jiang
+grep -Fxq 'Int& pick(Bool flag, Int& x, Int& y)' "$work/access.sig"
 "$JIANGC" --function main --dump-syntax -o "$work/calls" "$args"
 grep -Fq 'jiang.syntax.invoke(%0, %1)' "$work/calls"
 "$JIANGC" --function main --dump-core -o "$work/call-core" "$args"
