@@ -1391,11 +1391,9 @@ public struct Requests: Movable {
     }
 
     Index index!;
-    public map.WyHashMap<Int, dispatch.Reviews> reviews! = map.WyHashMap<Int, dispatch.Reviews>();
     applications.Witnesses witnesses! = applications.Witnesses();
-    dispatch.Table sites! = dispatch.Table();
     Bool checked_constraints! = false;
-    applications.Obligations obligations! = applications.Obligations();
+    parametric.ExpansionGraph expansion! = parametric.ExpansionGraph();
 
     public init(self, Index index) { self.index = index; }
 
@@ -1455,7 +1453,7 @@ public struct Requests: Movable {
         generics.Instance binding, ir.Location loc, Bool dispatch = false, Bool explicit = false
     ) {
         if self.index.names.header(owner) is .some(header)
-            && !self.obligations.finite(ctx, owner, header.generic, binding.application) {
+            && !applications.finite(self.expansion$.mut_ref(), ctx, owner, header.generic, binding.application) {
             throw Issue(location = loc, code = "unbounded_generic_instantiation");
         }
         if (explicit) {
@@ -1466,7 +1464,7 @@ public struct Requests: Movable {
             }
         }
         self.index.aliases.defer_tests(ctx, binding, owner, loc);
-        return applications.commit(ctx, self.index.aliases.lifetimes$.mut_ref(), self.obligations$.mut_ref(),
+        return applications.commit(ctx, self.index.aliases.lifetimes$.mut_ref(), self.expansion$.mut_ref(),
             owner, prototype, binding, loc, dispatch, self.index.aliases.implementations$.ref(),
             self.index.aliases.deferred$.mut_ref());
     }
@@ -1481,7 +1479,7 @@ public struct Requests: Movable {
             && header.method.default_kind == .parameter
             else { throw Issue(location = loc, code = "invalid_parameter_default"); }
         guard header.generic is .some(decl) else { return null; }
-        if (!self.obligations.forward_default(ctx, owner, decl)) {
+        if (!applications.forward_default(self.expansion$.mut_ref(), ctx, owner, decl)) {
             throw Issue(location = loc, code = "unbounded_generic_instantiation");
         }
         self.index.aliases.deferred.add(.default_check(owner, decl), loc);
@@ -1630,7 +1628,7 @@ public struct Requests: Movable {
     @life()
     async Issue? select_extension(
         Self&! self, ir.Context& ctx, members.Resolution& resolution, dispatch.Site site,
-        parametric.Application app, ir.Attribute caller
+        parametric.Application app, ir.Attribute caller, applications.CallGraph&! graph
     ) {
         _ loc = site.location;
         _ binding = generics.Instance(application = app);
@@ -1670,57 +1668,66 @@ public struct Requests: Movable {
             winner.operands.mut_ref_at(i).fallback = fallback;
             if (self.layouts().count(func.component(ctx, fallback, 0)$.some()) > 0) { review = true; }
         }
-        if (review || resolution.uses_default(site.owner.index)) {
-            self.reviews.get_or_insert(site.owner.index, dispatch.Reviews()).record(caller, site.operation);
-        }
-        self.sites.select(site.owner, caller, site.operation, winner);
+        graph.select(site.owner, caller, site.operation, winner, review || resolution.uses_default(site.owner.index));
         return null;
     }
 
-    public Void write_bindings(
-        self, ir.Context& ctx, ir.Symbol owner, list.ArrayList<parametric.Application>&! result
+    /// 图在本轮检查期间只追加要求。先取得本批的结束位置，锁外按原顺序传播依赖。
+    Issue? read_checks(
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, applications.Obligations&! work,
+        Int&! cursor, Bool first
     ) {
-        self.obligations.bindings(ctx, owner, result);
-    }
-
-    public Bool plan_review(
-        self, ir.Context& ctx, ir.Body& body, Int owner, Int key, calls.OperandPlan&! plan
-    ) {
-        _ changes = self.reviews.get(owner)$.some().changes.get(key)$.some();
-        for operation in changes.slice() {
-            guard self.sites.lookup(owner, key, operation) is .some(choice)
-                && plan.reselect(ctx, body, operation, choice) else { return false; }
-        }
-        return true;
-    }
-
-    Issue? read_checks(Self&! self, ir.Context& ctx, members.Declarations&! data, Bool first) {
-        _ replay = first && (self.checked_constraints || data.obligations.len() != 0);
+        _ range = resolution.state.with_lock<(Int, Int)>({ [ref! self, ctx] data =>
+            _ before = data.obligations.len();
+            data.publish_checks(ctx, self.index.aliases.deferred$.mut_ref());
+            (before, data.obligations.len())
+        });
+        _ replay = first && (self.checked_constraints || range[0] != 0);
+        if (replay) { self.expansion = parametric.ExpansionGraph(); }
         self.checked_constraints = true;
-        if (replay) { self.obligations = applications.Obligations(); }
-        _ start = if first { 0 } else { data.obligations.len() };
-        data.publish_checks(ctx, self.index.aliases.deferred$.mut_ref());
-        return self.obligations.read(ctx, self.index.names$.ref(), data.graph.body$.ref(),
-            data.obligations$.ref(), start, replay);
+        _ facts! = small.SmallVector<(ir.Attribute, ir.Location)>();
+        while cursor$.get() < range[1] {
+            _ start = cursor$.get();
+            facts.clear();
+            resolution.state.with_lock<Void>({ [start, range, ref! facts] data =>
+                for Int i in start..range[1] {
+                    facts.add(data.obligations.get(data.graph.body$.ref(), i));
+                    if (facts.len() == facts.capacity()) { break; }
+                }
+            });
+            if work.read(ctx, self.index.names$.ref(), self.expansion$.mut_ref(), facts.slice(), replay)
+                is .some(issue) { return issue; }
+            cursor$.set(start + facts.len());
+        }
+        return null;
     }
 
-    public async Issue? check_constraints(Self&! self, ir.Context& ctx, members.Resolution& resolution) {
-        _ initial = resolution.state.with_lock<Issue?>({ [ref! self, ctx] data => self.read_checks(ctx, data, true) });
-        if (initial != null) { return initial; }
+    public async Issue? check_constraints(
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, applications.CallGraph&! result
+    ) {
+        result$.set(applications.CallGraph());
+        _ work! = applications.Obligations();
+        Int cursor! = 0;
+        if self.read_checks(ctx, resolution, work$.mut_ref(), cursor$.mut_ref(), true) is .some(issue) {
+            return issue;
+        }
         _ count = resolution.state.with_lock<Int>({ data => data.call_count() });
         for Int i in 0..count {
             _ site = resolution.state.with_lock<dispatch.Site>({ [ctx, i] data => data.call_site(ctx, i) });
             _ instances! = list.ArrayList<(parametric.Application, ir.Attribute)>();
-            self.obligations.instances(ctx, site, instances$.mut_ref());
+            work.graph.instances(ctx, site, instances$.mut_ref());
             for app in instances.slice() {
-                if self.select_extension(ctx, resolution, site, app[0], app[1]) is .some(issue) { return issue; }
+                if self.select_extension(ctx, resolution, site, app[0], app[1], work.graph$.mut_ref())
+                    is .some(issue) { return issue; }
             }
             // 重选可以引入此前未使用的默认实参，后续调用也需要看到这些边。
-            if resolution.state.with_lock<Issue?>({ [ref! self, ctx] data => self.read_checks(ctx, data, false) })
+            if self.read_checks(ctx, resolution, work$.mut_ref(), cursor$.mut_ref(), false)
                 is .some(issue) { return issue; }
         }
-        return self.obligations.check(ctx, self.index.aliases$.mut_ref(), self.index.names$.ref(),
-            self.witnesses$.ref());
+        if work.check(ctx, self.index.aliases$.mut_ref(), self.index.names$.ref(), self.witnesses$.ref(),
+            self.expansion$.mut_ref()) is .some(issue) { return issue; }
+        result$.set(work.graph$.move());
+        return null;
     }
 
     public Issue? prepare(Self&! self, ir.Context& ctx, members.Resolution& resolution) {
@@ -1750,10 +1757,10 @@ public struct Requests: Movable {
         });
     }
 
-    @life(return: (self, self, self, self, self, self, self))
-    public applications.Bindings bindings(Self&! self) {
+    @life(return: (self, self, self, self, self, self, sites))
+    public applications.Bindings bindings(Self&! self, dispatch.Table& sites) {
         return applications.Bindings(names = self.index.names$.ref(), layouts = self.index.aliases.lifetimes$.mut_ref(),
-            witnesses = self.witnesses$.ref(), sites = self.sites$.ref(),
+            witnesses = self.witnesses$.ref(), sites = sites,
             enumerations = self.index.aliases.enumerations$.ref(),
             constants = self.index.aliases.dimensions$.ref(), providers = self.index.aliases.implementations$.ref());
     }

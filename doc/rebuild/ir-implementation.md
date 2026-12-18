@@ -27,8 +27,25 @@ Driver.lower → stages.resolve_item / FunctionPass → sema.Requests
 签名完成状态只由图中操作表示。[跨域提交](../../test/compiler/ir/framework/run/high_level.jiang)和
 [清空缓存后恢复](../../test/compiler/ir/framework/run/alias_queries.jiang)使用正式提交和查询接口。
 
-**剩余偏差**　正式入口仍在调用任务中构造签名。类型准备仍持图锁，函数体转换仍独占包含类型绑定、
-约束和调用复核状态的 Requests。Driver 仍处理布局重试。core 和 LLVM 使用 PassManager，前端仍直接调用 FunctionPass。
+### P0 泛型约束与调用复核
+
+```text
+解析图中的 obligation 与 extension_call
+    → Requests.check_constraints
+        → Obligations                  本轮传播队列、去重和未决条件
+        → CallGraph                    调用关系、扩展选择和复核顺序
+    → Functions.check_instances        只读复核写入来源和调用契约
+    → applications.Bindings            实例规划只借用重选表
+```
+
+解析图锁内按批读取约束属性和位置，在锁外解码、检查增长并传播调用。检查开始时清空上轮结果，
+失败时丢弃本轮临时状态。布局求值可以使用本轮选择，依赖就绪后重新检查。仅在约束全部通过后复核借用并发射。
+[重查测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖错误与删除调用后的失效，
+[扩展用例](../../test/rebuild/run/direct_ir_dispatch_recheck.jiang)对照编译期与运行期的默认实参。
+
+**剩余偏差**　类型准备仍持图锁，函数转换仍独占 Requests 中的类型绑定、Trait 实现证据和增长检查。
+约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。Driver 仍处理布局重试。
+core 和 LLVM 使用 PassManager，前端仍直接调用 FunctionPass。
 后续按[数据所有权与重构顺序](incremental.md#数据所有权与重构顺序)推进。
 
 ## 0.7 独立编译入口
