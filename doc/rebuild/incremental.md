@@ -173,7 +173,8 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 
 [访问分析](../../src/compiler/dialect/jiang/sema/access.jiang)只读取语法体和共享上下文。
 多核环境下，[多块函数](../../src/compiler/rebuild/stages.jiang)的访问分析可与签名解析并行。
-无论签名是否成功，调用者都等待分析任务结束。布局重试可复用结果。
+无论签名是否成功，调用者都等待分析任务结束。直接转换函数体遇到布局依赖时，工作项保留已解析签名和访问分析。
+[嵌套布局](ir-implementation.md#p1-布局等待与恢复)各自保存遍历位置，需求就绪后继续当前定义。
 仅转储签名时跳过分析。转换函数体时先报告签名错误，再按[源码顺序](../../test/rebuild/fail/direct_ir_access_diagnostic_order.jiang)报告访问错误。
 
 [函数检查](../../src/compiler/rebuild/stages.jiang)在多核环境下可并行验证外层函数和嵌套定义。

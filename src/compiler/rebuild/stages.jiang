@@ -212,13 +212,44 @@ async Bool verify_functions(
     return true;
 }
 
+/// 每次遍历独占队列和已发现的定义。挂起期间嵌套布局可以遍历另一份闭包。
+public struct Dependencies: Movable {
+    public list.ArrayList<ir.Symbol> queue! = list.ArrayList<ir.Symbol>();
+    public map.WyHashMap<Int, Bool> seen! = map.WyHashMap<Int, Bool>();
+    public Int cursor! = 0;
+    public list.ArrayList<Int> closure! = list.ArrayList<Int>();
+}
+
+/// 签名成功后，函数体因布局挂起时仍复用签名和访问分析。
+public struct Conversion: Movable {
+    public sema.signatures.Declaration? signature! = null;
+    public sema.access.Uses uses! = sema.access.Uses();
+}
+
+/// 每项工作只携带自身的恢复状态。源码序号仅在本次输入中使用。
+public enum Work: Movable {
+    declarations,
+    function(Int index, Bool signature_only, Bool direct, Conversion state),
+    dependencies(Dependencies path, Bool calls, ir.Symbol? root),
+    ownership,
+    constraints,
+    defaults,
+}
+
+public Work function_work(Int index, Bool signature_only, sema.signatures.Declaration? alias_decl = null) {
+    return .function(index, signature_only, alias_decl == null, Conversion(signature = alias_decl));
+}
+
+public Work closure_work(ir.Symbol root) {
+    return .dependencies(Dependencies(), false, root);
+}
+
 /// 仅在构造结果携带借用时等待目标位置的来源。完成顺序不改变转储与发射顺序。
 public struct Functions: Movable {
     // 检查模式立即释放已完成的函数。仅等待来源的函数进入队列，任务编号与发射顺序分离。
     public Bool retain;
     // 局部区域允许先于所属函数完成，依赖只沿 IR 中的符号引用收集。
     map.WyHashMap<Int, Int> loaded! = map.WyHashMap<Int, Int>();
-    public list.ArrayList<Int> closure! = list.ArrayList<Int>();
 
     public Function snapshot(self, ir.Context&! ctx, Int index) {
         _ item = self.items.get(index)$.some();
@@ -462,47 +493,74 @@ public struct Functions: Movable {
         return true;
     }
 
-    public async Bool@sema.signatures.Demand prepare_closure(
-        Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, sema.signatures.Requests&! requests,
-        list.ArrayList<ir.Body>& input, diagnostic.DiagnosticStore&! diagnostics, ir.Symbol root
+    public async Bool@sema.signatures.Demand advance(
+        Self&! self, convert.Pipeline&! p, sema.functions.FunctionPass& pass, sema.signatures.Requests&! requests,
+        list.ArrayList<ir.Body>& input, diagnostic.DiagnosticStore&! diagnostics, Work&! work
     ) {
-        _ loaded = try self.dependencies(p, ops, requests, input, diagnostics, root) catch task { throw task; };
-        if (!loaded) { return false; }
-        return try self.check(p, ops, requests, input, diagnostics, evaluating = true) catch task { throw task; };
+        _ ops = pass.syntax;
+        if work is .function(index, only, direct, ref! state) {
+            _ item = input.ref_at(index);
+            if (state.signature == null) {
+                state.signature = try resolve_item(p.ctx$.ref(), p.resolution$.ref(), requests, ops, item,
+                    state.uses$.mut_ref(), !only) catch issue {
+                    if issue.dependency is .some(task) { throw task; }
+                    return report(diagnostics, issue.location, issue.code, issue.code);
+                };
+            }
+            guard !only && state.signature is .some(decl) else { return true; }
+            return try self.add(p, pass$.get(), requests, decl, item, diagnostics, state.uses$.mut_ref(), direct)
+                catch task { throw task; };
+        }
+        if work is .dependencies(ref! path, calls, root) {
+            _ loaded = try self.dependencies(p, ops, requests, input, diagnostics, path, root, calls)
+                catch task { throw task; };
+            if (!loaded || root == null) { return loaded; }
+            return try self.check(p, ops, requests, input, diagnostics, path) catch task { throw task; };
+        }
+        if work$.ref() is .ownership {
+            return try self.check(p, ops, requests, input, diagnostics) catch task { throw task; };
+        }
+        if work$.ref() is .defaults {
+            return try self.load_defaults(p, ops, requests, input, diagnostics) catch task { throw task; };
+        }
+        _ outcome = if work$.ref() is .declarations { requests.prepare(p.ctx$.ref(), p.resolution$.ref()) }
+            else { requests.check_constraints(p.ctx$.ref(), p.resolution$.ref(), self.calls$.mut_ref()) };
+        if outcome is .failed(issue) { return report(diagnostics, issue.location, issue.code, issue.code); }
+        if outcome is .waiting(task) { throw task; }
+        return true;
     }
 
-    /// 选中的函数只请求它读取的常量。进入初值后继续收集求值可能需要的函数定义。
+    /// 只在首次进入时收集起点。依赖尚未就绪时，游标停在当前定义上。
     public async Bool@sema.signatures.Demand dependencies(
         Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, sema.signatures.Requests&! requests,
-        list.ArrayList<ir.Body>& input, diagnostic.DiagnosticStore&! diagnostics, ir.Symbol? root = null,
-        Bool calls = false
+        list.ArrayList<ir.Body>& input, diagnostic.DiagnosticStore&! diagnostics, Dependencies&! path,
+        ir.Symbol? root = null, Bool calls = false
     ) {
-        self.closure.clear();
-        _ queue! = list.ArrayList<ir.Symbol>();
-        if root is .some(symbol) { queue.add(symbol); }
-        else {
+        list.ArrayList<ir.Symbol>&! queue = path.queue$.mut_ref();
+        if queue.empty() && root is .some(symbol) { queue.add(symbol); }
+        if (queue.empty()) {
             for Int i in 0..self.count {
                 _ item = self.items.get(i)$.some();
-                Self.collect(p, requests.symbols_view(), item, calls || item.evaluation != null, queue$.mut_ref());
+                Self.collect(p, requests.symbols_view(), item, calls || item.evaluation != null, queue);
             }
         }
-        _ seen! = map.WyHashMap<Int, Bool>();
-        Int cursor! = 0;
-        while cursor < queue.len() {
-            _ target = queue.get(cursor);
-            cursor += 1;
+        while path.cursor < queue.len() {
+            _ target = queue.get(path.cursor);
             _ definition = if self.loaded.has(target.index) { target }
                 else { requests.definition(p.ctx$.ref(), target) };
-            guard definition is .some(symbol) else { continue; }
-            if (seen.has(symbol.index)) { continue; }
-            seen.set(symbol.index, true);
+            guard definition is .some(symbol) && !path.seen.has(symbol.index) else {
+                path.cursor += 1;
+                continue;
+            }
             if (!self.loaded.has(symbol.index)) {
                 _ loaded = try self.require(p, ops, requests, input, symbol, diagnostics) catch task { throw task; };
                 if (!loaded) { return false; }
             }
+            path.seen.set(symbol.index, true);
+            path.cursor += 1;
             _ index = self.loaded.get(symbol.index)$.some()$.get();
-            if (root != null) { self.closure.add(index); }
-            Self.collect(p, requests.symbols_view(), self.items.get(index)$.some(), true, queue$.mut_ref());
+            if (root != null) { path.closure.add(index); }
+            Self.collect(p, requests.symbols_view(), self.items.get(index)$.some(), true, queue);
         }
         return true;
     }
@@ -598,7 +656,7 @@ public struct Functions: Movable {
 
     public async Bool@sema.signatures.Demand check(
         Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, sema.signatures.Requests&! requests,
-        list.ArrayList<ir.Body>& input, diagnostic.DiagnosticStore&! diagnostics, Bool evaluating = false
+        list.ArrayList<ir.Body>& input, diagnostic.DiagnosticStore&! diagnostics, Dependencies&? path = null
     ) {
         while self.work.next() is .some(task) {
             _ index = self.pending.get(task);
@@ -632,7 +690,7 @@ public struct Functions: Movable {
         }
         if (!self.work.idle()) {
             // 外层函数可能正在等待当前常量。诊断位置跟随被阻塞的函数，跨嵌套求值保留。
-            _ scope = if evaluating { self.closure.slice() } else { self.pending.slice() };
+            _ scope = if path is .some(active) { active.closure.slice() } else { self.pending.slice() };
             for index in scope {
                 if self.items.get(index) is .some(item) && item.blocked_at is .some(site) {
                     return report(diagnostics, site, "recursive_init_lifetime", "recursive constructor source");

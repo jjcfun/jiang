@@ -19,7 +19,7 @@
 | Context | `convert.Pipeline.ctx` 管理方言、身份与驻留。操作记录只存一份，[跨任务读取](../../test/compiler/ir/framework/run/interner_concurrency.jiang)已覆盖批量发布前后的身份和参数 | 衡量并发驻留的锁等待 |
 | IR Storage | 源码绑定图记录模块、文件、包入口、泛型条件、扩展目标与关联类型检查。`Resolution` 分开共享查询和独占恢复 | 整图恢复仍需等待共享任务结束 |
 | AnalysisManager | 管理作用域索引和部分派生分析。公开接口检查按需计算可达性 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
-| RequestManager | `Resolution.shared` 统一签名、布局常量、初值求值与泛型实例准备的认领、等待和发布 | 上层声明和函数转换仍由求值模块手工重试 |
+| RequestManager | `Resolution.shared` 统一签名、布局常量、初值求值与泛型实例准备的认领、等待和发布 | 布局请求的生产仍依赖当前任务独占的函数集合 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
 | 函数任务 | 函数体、待发布约束和默认值依赖遍历由任务独占 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
 | 增量编译 | 完整恢复清除旧请求，重新发布布局常量，按需读取签名，从绑定图恢复核心 Trait、未完成条件、扩展和关联类型选择 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
@@ -30,7 +30,7 @@
 ### P0 签名提交与作用域索引
 
 ```text
-Driver.lower → evaluations.convert_item → stages.resolve_item / FunctionPass → sema.Requests
+Driver.lower → evaluations.Requests.complete → stages.Functions.advance → stages.resolve_item / FunctionPass
     → Resolution.shared (RequestManager)       认领或订阅签名
     → Resolution.with_declarations           定位声明槽或读取已有签名
     → 锁外准备类型、推导契约并构造签名
@@ -333,6 +333,18 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 这样即使中间需要先计算数组长度，[相互等待](../../test/rebuild/fail/direct_ir_instance_layout_mutual.jiang)也能报告循环。
 [框架测试](../../test/compiler/ir/framework/run/rebuild.jiang)覆盖实例隔离、等待环、取消、重新认领和命中后的调用点重选。
 
+### P1 布局等待与恢复
+
+[函数集合](../../src/compiler/rebuild/stages.jiang)按工作项推进声明、函数、依赖、所有权、约束和默认实参。
+[求值模块](../../src/compiler/rebuild/evaluations.jiang)仅在收到布局请求时取得共享句柄。
+命中后唤醒相关工作，取得生产权后沿当前依赖栈求值。每帧保留自己的队列、游标、已访问符号和可达定义。
+已登记的调用不会因为内层数组长度求值而重新收集。默认实参引入新定义时仍需再次检查约束。
+
+[框架用例](../../test/compiler/ir/framework/run/rebuild.jiang)检查函数签名和依赖队列的恢复。
+[独立入口用例](../../test/rebuild/run/direct_ir_resume_layout.jiang)覆盖初值中间的调用需要另一份布局的情况。
+恢复粒度是工作项。未完成的函数体仍会重新转换，约束传播仍会重算当前轮。
+下一步将转换和所有权检查接入 PassManager，保留方言对布局需求和诊断的解释权。
+
 ### P0 类型遍历与发布
 
 [声明收集](../../src/compiler/rebuild/inputs.jiang)、Trait 约束、签名准备和函数体按需访问同一份 `Resolution&`。
@@ -347,7 +359,7 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 **剩余偏差**　函数转换仍独占 Requests 中的类型绑定和布局准备。
 接收者收集阶段仍由声明准备任务独占。默认值依赖的版本覆盖整张依赖图，无关嵌套边也可能触发重查。
 方法和投影索引随解析图整体重建，尚未支持跨版本局部失效。
-约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。布局常量已共享认领，依赖它的上层转换仍由求值模块协调重试。
+约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。布局常量已共享认领，暂停时的工作项由当前函数任务独占。
 core 和 LLVM 使用 PassManager，前端仍直接调用 FunctionPass。
 后续按[数据所有权与重构顺序](incremental.md#数据所有权与重构顺序)推进。
 
