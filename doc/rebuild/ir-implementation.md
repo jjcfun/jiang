@@ -181,7 +181,7 @@ FunctionPass.run → FunctionTask.pending
 ```
 
 [函数任务](../../src/compiler/dialect/jiang/sema/functions.jiang)独占普通调用、隐式迭代、默认值、
-常量条件和存储要求。转换中途等待布局时，局部求值仍可使用已闭合的区域，外层函数批次随任务丢弃。
+常量条件和存储要求。转换中途等待布局时，局部求值可使用已闭合的区域，外层函数批次仍归任务独占。
 [提交](../../src/compiler/dialect/jiang/sema/members.jiang)只为默认表达式之间的依赖检查递归。
 任务按节点读取邻接边，在锁外维护访问集合和队列。追加嵌套依赖或重建索引会推进版本。
 提交和报告成环前都要核对版本。版本变化时保留任务数据，重新检查，不重复执行函数转换。
@@ -344,8 +344,18 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 [独立入口用例](../../test/rebuild/run/direct_ir_resume_layout.jiang)覆盖初值中间的调用需要另一份布局的情况。
 直接转换和按需加载共用签名解析与访问分析。函数集合按符号暂存等待中的按需定义，
 恢复时取出原语法项序号、已完成的签名和访问分析。只有再次等待才放回，结束时没有额外副本。
-函数体内尚未提交的操作仍会重新转换。
 下一步将转换和所有权检查接入 PassManager，保留方言对布局需求和诊断的解释权。
+
+### P1 函数体恢复点
+
+[FunctionPass](../../src/compiler/dialect/jiang/sema/functions.jiang)在函数最外层查询期望类型或局部类型时，
+若当前操作尚未写入 IR，记录操作位置、当前输出块、作用域起点和待绑定初值。
+转换任务持有原始函数体、绑定、SSA 映射、清理顺序和未提交的约束。恢复时重新借用分析和共享上下文，
+沿用原函数体，直接从当前操作继续。局部初值可独立交付求值，外层函数仍须验证成功后才能发布。
+
+[框架测试](../../test/compiler/ir/framework/run/rebuild.jiang)检查重复等待时的操作数量和恢复前后的函数体身份。
+[运行用例](../../test/rebuild/run/direct_ir_resume_scope.jiang)覆盖分支汇合、引用和连续布局请求。
+当前恢复位置由方言显式记录。嵌套控制流内部或已写入部分结果的操作遇到依赖时，仍需重新转换函数体。
 
 ### P1 约束传播恢复
 
