@@ -219,6 +219,7 @@ Pass 声明运行范围和可能生成的方言，PassManager 在运行前确保
 转换 Pass 可以组合多个包提供的规则。例如[几何包](../../test/compiler/ir/framework/geometry)
 将 `geom.length_sq` 转成 `vec.dot2`，[向量包](../../test/compiler/ir/framework/vector)提供点积展开规则。
 [转换目标](../../test/compiler/ir/framework/run/conversion.jiang)允许点积时保留它，仅允许标量算术时继续展开为乘加。
+对于保持结构的一对一转换，目标可以允许具体签名沿用操作原型的规则。具体签名的显式规则优先。
 跨语言传递借用时必须保留访问效果和来源契约。
 
 自定义语言可以直接生成公共操作，也可以复用 Jiang 的语义规则。能降到已有求值规则支持的操作时，

@@ -186,10 +186,10 @@ public struct Function: Movable {
 
 /// 只有存在独立的嵌套定义时才拆分任务。先收回外层检查，再按原有次序报告错误。
 @life()
-async Bool verify_functions(
+async sema.signatures.Issue? verify_functions(
     ir.Context& ctx, func.Ops ops, sema.declarations.Ops tasks, ir.RequestManager& shared,
     ir.Symbol symbol, ir.Attribute? signature, ir.Body& body, sema.functions.FunctionState& task,
-    Bool synthetic, diagnostic.DiagnosticStore&! diagnostics
+    Bool synthetic
 ) {
     Bool valid;
     ir.Location? nested;
@@ -204,12 +204,12 @@ async Bool verify_functions(
         nested = task.invalid_region(ctx, ops);
     }
     if (!valid) {
-        return report(diagnostics, body.location(body.root()), "invalid_sema", "invalid semantic function");
+        return sema.signatures.Issue(location = body.location(body.root()), code = "invalid_sema");
     }
     if nested is .some(site) {
-        return report(diagnostics, site, "invalid_nested_function", "invalid nested function");
+        return sema.signatures.Issue(location = site, code = "invalid_nested_function");
     }
-    return true;
+    return null;
 }
 
 /// 每次遍历独占队列和已发现的定义。挂起期间嵌套布局可以遍历另一份闭包。
@@ -226,6 +226,38 @@ public struct Conversion: Movable {
     public sema.signatures.Declaration? signature! = null;
     public sema.access.Uses uses! = sema.access.Uses();
     list.ArrayList<sema.functions.FunctionFrame> saved! = list.ArrayList<sema.functions.FunctionFrame>();
+
+    /// 挂起时只持有共享查询、输入和本任务的局部状态。转换不访问函数集合或诊断表。
+    @life()
+    public async sema.functions.FunctionFrame@sema.signatures.Issue lower(
+        Self&! self, ir.Context& ctx, sema.Resolution& resolution, sema.signatures.Requests& requests,
+        sema.functions.FunctionPass& pass, func.Ops source, sema.signatures.Declaration decl, ir.Body& item
+    ) {
+        if decl.method.form == .definition && item.block_count() != 0
+            && self.uses.prepare(ctx, pass.syntax, item) is .some(issue) { throw issue; }
+        sema.functions.FunctionFrame frame! = if self.saved.empty() {
+            sema.functions.FunctionFrame(body = decl.body(ctx, source.func, item.location(item.root())),
+                state = sema.functions.FunctionState(pending = requests.definition_checks(ctx, decl)))
+        } else { self.saved.pop() };
+        if pass.run(ctx, resolution, requests, decl, item, frame$.mut_ref(), self.uses$.ref()) is .some(issue) {
+            if issue.dependency is .some(demand) {
+                if demand.local && frame.state.invalid_region(ctx, source) is .some(site) {
+                    throw sema.signatures.Issue(location = site, code = "invalid_nested_function");
+                }
+                if (demand.local || frame.state.paused()) { self.saved.add(frame); }
+            }
+            throw issue;
+        }
+        // 判别值以实际整数类型结束求值，初始签名只提供符号和预期类型。
+        ir.Attribute? expected = if decl.method.evaluation == syntax.Evaluation.discriminant {
+            null
+        } else { decl.signature };
+        _ symbol = func.symbol(ctx, decl.signature)$.some();
+        if verify_functions(ctx, source, resolution.ops, resolution.shared$.ref(), symbol, expected,
+            frame.body$.ref(), frame.state$.ref(), item.name(item.root()) == pass.syntax.computed_alias)
+            is .some(issue) { throw issue; }
+        return frame;
+    }
 
     public ir.Body&? paused_body(self) {
         if (self.saved.empty()) { return null; }
@@ -355,49 +387,12 @@ public struct Functions: Movable {
 
     public Function take(Self&! self, Int index) { return self.items.take(index)$.some(); }
 
-    public async Bool@sema.signatures.Demand add(
-        Self&! self, convert.Pipeline&! p, sema.functions.FunctionPass pass, sema.signatures.Requests& requests,
-        sema.signatures.Declaration decl, ir.Body& item, diagnostic.DiagnosticStore&! diagnostics,
-        Conversion&! state, Bool direct = false
+    /// 函数体完整后才提交约束、嵌套定义与所有权检查任务。
+    Bool publish(
+        Self&! self, convert.Pipeline&! p, sema.signatures.Requests& requests,
+        sema.signatures.Declaration decl, ir.Symbol symbol, sema.functions.FunctionFrame frame!,
+        diagnostic.DiagnosticStore&! diagnostics, Bool direct
     ) {
-        // 外部存储的身份与权限已经发布到链接作用域，没有可求值的初始化区域。
-        if (decl.method.evaluation == syntax.Evaluation.storage && decl.method.external()) { return true; }
-        _ symbol = func.symbol(p.ctx$.ref(), decl.signature)$.some();
-        _ key = symbol.index;
-        if self.loaded.get(key) is .some(found) {
-            if (direct) { self.items.get_mut(found$.get())$.some().direct = true; }
-            return true;
-        }
-        _ loc = item.location(item.root());
-        if decl.method.form == .definition && item.block_count() != 0
-            && state.uses.prepare(p.ctx$.ref(), pass.syntax, item) is .some(issue) {
-            return report(diagnostics, issue.location, issue.code, issue.code);
-        }
-        sema.functions.FunctionFrame frame! = if state.saved.empty() {
-            sema.functions.FunctionFrame(body = decl.body(p.ctx$.mut_ref(), p.source.func, loc),
-                state = sema.functions.FunctionState(pending = requests.definition_checks(p.ctx$.ref(), decl)))
-        } else { state.saved.pop() };
-        if p.lower_function(pass, requests, decl, item, frame$.mut_ref(), state.uses$.ref()) is .some(issue) {
-            guard issue.dependency is .some(demand) else {
-                return report(diagnostics, issue.location, issue.code, issue.code);
-            }
-            // 局部初值要先交给求值任务。外层函数及其约束仍由帧独占。
-            if demand.local && frame.state.invalid_region(p.ctx$.ref(), p.source) is .some(site) {
-                return report(diagnostics, site, "invalid_nested_function", "invalid nested function");
-            }
-            _ paused = frame.state.paused();
-            if (demand.local && !self.regions(p, requests, frame.state$.mut_ref(), diagnostics, false,
-                direct && paused)) { return false; }
-            if (paused) { state.saved.add(frame); }
-            throw demand;
-        }
-        // 判别值以实际整数类型结束求值，初始签名只提供符号和预期类型。
-        ir.Attribute? expected = if decl.method.evaluation == syntax.Evaluation.discriminant {
-            null
-        } else { decl.signature };
-        if (!verify_functions(p.ctx$.ref(), p.source, p.resolution.ops, p.resolution.shared$.ref(), symbol,
-            expected, frame.body$.ref(), frame.state$.ref(), item.name(item.root()) == pass.syntax.computed_alias,
-            diagnostics)) { return false; }
         if p.resolution.publish_definition(p.ctx$.ref(), frame.state.pending$.mut_ref()) is .some(issue) {
             return report(diagnostics, issue.location, issue.code, issue.code);
         }
@@ -419,11 +414,11 @@ public struct Functions: Movable {
         if (decl.method.default_kind != .absent
             && ownership.loans.width(p.ctx$.ref(), func.component(p.ctx$.ref(), decl.signature, 0)$.some()) > 0) {
             ir.Replacement[0] empty = [];
-            self.defaults.bodies.set(key, function.body.clone_with(p.ctx$.mut_ref(), empty[..]));
+            self.defaults.bodies.set(symbol.index, function.body.clone_with(p.ctx$.ref(), empty[..]));
         }
         _ position = self.count;
         if (!self.enqueue(p, requests, function, position, diagnostics)) { return false; }
-        if (self.retain) { self.loaded.set(key, position); }
+        if (self.retain) { self.loaded.set(symbol.index, position); }
         return true;
     }
 
@@ -522,8 +517,30 @@ public struct Functions: Movable {
             if (direct) { return true; }
             return report(diagnostics, item.location(item.root()), "missing_definition", "missing definition");
         }
-        return try self.add(p, pass$.get(), requests, decl, item, diagnostics, state, direct)
-            catch task { throw task; };
+        // 外部存储的身份与权限已经发布到链接作用域，没有可求值的初始化区域。
+        if (decl.method.evaluation == syntax.Evaluation.storage && decl.method.external()) { return true; }
+        _ symbol = func.symbol(p.ctx$.ref(), decl.signature)$.some();
+        _ key = symbol.index;
+        if self.loaded.get(key) is .some(found) {
+            if (direct) { self.items.get_mut(found$.get())$.some().direct = true; }
+            return true;
+        }
+        _ frame = try state.lower(p.ctx$.ref(), p.resolution$.ref(), requests, pass, p.source, decl, item)
+            catch issue {
+                guard issue.dependency is .some(demand) else {
+                    return report(diagnostics, issue.location, issue.code, issue.code);
+                }
+                // 局部初值依赖只发布已闭合的区域，外层函数仍属于当前任务。
+                if (demand.local) {
+                    _ pending! = state.saved.pop();
+                    _ paused = pending.state.paused();
+                    if (!self.regions(p, requests, pending.state$.mut_ref(), diagnostics, false,
+                        direct && paused)) { return false; }
+                    if (paused) { state.saved.add(pending); }
+                }
+                throw demand;
+            };
+        return self.publish(p, requests, decl, symbol, frame, diagnostics, direct);
     }
 
     /// 旧图在新一轮开始时失效。未完成的调用选择只属于本次工作项。

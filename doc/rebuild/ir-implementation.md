@@ -19,9 +19,9 @@
 | Context | `convert.Pipeline.ctx` 管理方言、身份与驻留。操作记录只存一份，[跨任务读取](../../test/compiler/ir/framework/run/interner_concurrency.jiang)已覆盖批量发布前后的身份和参数 | 衡量并发驻留的锁等待 |
 | IR Storage | 源码绑定图记录模块、文件、包入口、泛型条件、扩展目标与关联类型检查。`Resolution` 分开共享查询和独占恢复 | 整图恢复仍需等待共享任务结束 |
 | AnalysisManager | 管理作用域索引和部分派生分析。公开接口检查按需计算可达性 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
-| RequestManager | `Resolution.shared` 统一签名、布局常量、初值求值与泛型实例准备的认领、等待和发布 | 构建初值依赖闭包仍独占函数集合 |
+| RequestManager | `Resolution.shared` 统一签名、布局常量、初值求值与泛型实例准备的认领、等待和发布 | 依赖收集与函数发布仍由同一协调器串行推进 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
-| 函数任务 | 任务独占函数体、嵌套区域的恢复位置和约束传播进度 | 函数转换共享签名查询，仍需拆分 Pipeline 与函数集合的可变访问并验证跨域执行 |
+| 函数任务 | 函数任务独占局部 IR，转换与验证只借用共享查询。函数集合统一发布结果 | 外层调用仍独占函数集合、Pipeline 和诊断表，尚未并发启动多个函数任务 |
 | 增量编译 | 完整恢复清除旧请求，重新发布布局常量，按需读取签名，从绑定图恢复核心 Trait、未完成条件、扩展和关联类型选择 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
 
 三个名称相近的对象有不同职责。`sema.signatures.Requests` 提供语义查询，`evaluations.Requests` 管理求值根与结果，
@@ -297,6 +297,19 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 [重载用例](../../test/rebuild/run/direct_ir_layout_overload.jiang)验证两次调用按求值结果选择不同候选。
 [递归构造器](../../test/rebuild/fail/direct_ir_layout_recursive_init.jiang)在无关常量求值后仍保留原调用位置。
 
+### P1 转换规则与函数发布
+
+[转换目标](../../src/compiler/ir/conversion.jiang)默认只匹配具体签名。独立入口的 core 与 LLVM 目标开启原型匹配。
+精确规则优先，缺失时才沿用一对一保结构规则。一对多展开仍需显式匹配签名。
+目标操作按源操作的实际输入和结果类型驻留，转换路径、展开预算和属性验证由本次计划管理。
+[跨域用例](../../test/compiler/ir/framework/run/conversion.jiang)让两个任务使用同一个目标转换可变参数操作，
+核对目标身份、SSA 结果、精确规则优先级和共享规则表不变。
+
+[函数转换](../../src/compiler/rebuild/stages.jiang)由 `Conversion.lower` 运行 FunctionPass 和嵌套定义验证。
+成功后 `Functions.publish` 同步提交约束、嵌套定义、默认实参和所有权工作项。
+等待局部初值时，协调器可先发布已经闭合的区域，恢复帧仍归任务持有。
+外层 `convert_definition` 仍在等待期间持有独占借用。下一步需要让调度方能在等待期间推进其他函数。
+
 ### P1 共享签名查询
 
 [函数转换](../../src/compiler/dialect/jiang/sema/functions.jiang)、初值依赖收集和约束传播共用
@@ -391,7 +404,7 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 直接调用先借用只读函数体查找目标，查找完成后才允许发射接收者和参数转换。
 
 方言仍显式记录恢复位置。闭包、模式准备、已开始写入的调用和其他部分完成的操作仍可能触发整函数重建。
-函数转换和初值依赖闭包已共享签名查询。让协程在布局等待期间保留调用栈还需分离函数集合与 Pipeline 的可变访问。
+函数转换和初值依赖闭包已共享签名查询。让协程在布局等待期间保留调用栈还需解除外层协调器对函数集合与 Pipeline 的独占借用。
 
 ### P1 约束传播恢复
 

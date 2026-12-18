@@ -1,5 +1,5 @@
 #doc(module)
-    在同一上下文登记源操作、公共操作与目标操作。按具体调用签名补充规则，保留 SSA 身份和位置。
+    在同一上下文登记源操作、公共操作与目标操作。转换时按原型匹配具体签名，保留 SSA 身份和位置。
 #end
 
 alias ir = import "../ir";
@@ -72,6 +72,7 @@ public struct Pipeline: Movable {
     public ir.OperationName candidate;
     public ir.Type namespace_type;
     public llvm.Ops target;
+    // 宿主可在启动转换前追加外部方言规则。函数任务只共享读取。
     public ir.ConversionTarget to_core!;
     public ir.ConversionTarget to_llvm!;
 
@@ -128,7 +129,7 @@ public struct Pipeline: Movable {
         _ slices = mem.SliceOps.define(ctx$.mut_ref(), owners, address, word, check);
         _ memory = mem.Ops.define(ctx$.mut_ref(), storage, address, word);
         _ target = llvm.Ops.define(ctx$.mut_ref(), word, address);
-        ir.ConversionTarget core! = ir.ConversionTarget();
+        ir.ConversionTarget core! = ir.ConversionTarget(specialize_replacements = true);
         core.allow(functions);
         core.allow(numbers);
         core.allow(flow);
@@ -152,7 +153,7 @@ public struct Pipeline: Movable {
         _ cleanup_slice = slices.cleanup(ctx$.mut_ref(), owners);
         core.replace(cleanup_slice, memory.slices.borrow);
         slices.lower(core$.mut_ref(), memory.slices);
-        core.replace(retype, memory.retype);
+        core.replace(retype, ctx.specialize_like(memory.retype, retype));
         core.replace(transfer, memory.slices.reborrow);
         core.replace(index, memory.index);
         core.replace(field, memory.field);
@@ -164,8 +165,10 @@ public struct Pipeline: Movable {
 
         core.replace(access.copy_op, memory.load);
         core.replace(access.move_op, memory.take);
-        core.replace(construct, common.call);
-        core.replace(drop, common.call);
+        // 构造和析构都返回 unit，通用调用原型的占位结果是机器整数。
+        _ action = ctx.specialize_like(common.call, construct);
+        core.replace(construct, action);
+        core.replace(drop, action);
         core.replace(request, initializer);
         core.replace(source.func, common.func);
         core.replace(source.unit, common.unit);
@@ -177,7 +180,7 @@ public struct Pipeline: Movable {
         core.replace(binary.add, math.addi);
         core.replace(binary.sub, math.subi);
         core.replace(binary.mul, math.muli);
-        ir.ConversionTarget backend! = ir.ConversionTarget();
+        ir.ConversionTarget backend! = ir.ConversionTarget(specialize_replacements = true);
         backend.allow(llvm.dialect(ctx$.mut_ref()));
         backend.replace(records.inject, target.records.inject);
         backend.replace(records.payload, target.records.payload);
@@ -192,19 +195,11 @@ public struct Pipeline: Movable {
         backend.replace(memory.store, target.memory.store);
         backend.replace(memory.alias_view, target.memory.alias_view);
         backend.replace(memory.retype, target.memory.retype);
-        // 原型本身也可命中 Int 的具体签名；两个目标都必须保留已登记的输入与输出类型。
+        // 引用操作与内存操作的原型类型不同。具体特化沿用源操作的输入和结果类型。
         ir.OperationName[4] references = [borrow, deref, move_ref, access.reborrow_slot];
         for op in references {
-            _ sig = ctx.signature(op);
-            ir.Type[1] input = [ctx.input(sig, 0)];
-            ir.Type[1] result = [ctx.output(sig, 0)];
-            _ load = op == access.reborrow_slot;
-            _ common_op = if load { memory.load } else { memory.alias_view };
-            _ target_op = if load { target.memory.load } else { target.memory.alias_view };
-            _ middle = ctx.specialize(common_op, input[..], result[..]);
-            _ last = ctx.specialize(target_op, input[..], result[..]);
-            core.replace(op, middle);
-            backend.replace(middle, last);
+            _ common_op = if op == access.reborrow_slot { memory.load } else { memory.alias_view };
+            core.replace(op, ctx.specialize_like(common_op, op));
         }
         memory.heap.lower(backend$.mut_ref(), target.memory.heap);
         memory.slices.lower(backend$.mut_ref(), target.memory.slices);
@@ -340,33 +335,6 @@ public struct Pipeline: Movable {
         return sema.operators.numeric_type(self.ctx$.mut_ref(), self.word, name);
     }
 
-    /// 特化的三层签名共享同一批 SSA 类型。首个使用点登记转换，同型操作复用已驻留的签名。
-    ir.OperationName specialize(Self&! self, ir.OperationName source, ir.Type[]& inputs, ir.Type[]& outputs) {
-        Int count = self.ctx.operation_count();
-        _ first = self.ctx.specialize(source, inputs, outputs);
-        if (first.index >= count) { self.register_conversion(first, inputs, outputs); }
-        return first;
-    }
-
-    Void register_conversion(
-        Self&! self, ir.OperationName first, ir.Type[]& inputs, ir.Type[]& outputs
-    ) {
-        _ source = self.ctx.prototype(first);
-        _ count = self.ctx.operation_count();
-        ir.OperationName middle! = first;
-        if self.to_core.replacement(source) is .some(common) {
-            middle = self.ctx.specialize(common, inputs, outputs);
-            self.to_core.replace(first, middle);
-        }
-        // 形参和局部变量可以共享同一个已登记的存储操作。
-        if (middle != first && middle.index < count) { return; }
-        _ prototype = self.ctx.prototype(middle);
-        if self.to_llvm.replacement(prototype) is .some(target) {
-            _ last = self.ctx.specialize(target, inputs, outputs);
-            self.to_llvm.replace(middle, last);
-        }
-    }
-
     public sema.functions.FunctionPass function_pass(Self&! self, syntax.FunctionOps ops) {
         _ word = self.word;
         _ constant = self.constant_op(word);
@@ -393,64 +361,23 @@ public struct Pipeline: Movable {
             construct = self.construct, unit = self.source.unit, unit_type = self.source.unit_type);
     }
 
-    /// 语义转换可按调用签名产生新的特化操作。统一登记它们到后续转换目标。
-    public async sema.signatures.Issue? lower_function(
-        Self&! self, sema.functions.FunctionPass pass, sema.signatures.Requests& requests,
-        sema.signatures.Declaration decl, ir.Body& input, sema.functions.FunctionFrame&! frame, sema.access.Uses& uses
-    ) {
-        _ start = self.ctx.operation_count();
-        _ issue = pass.run(self.ctx$.ref(), self.resolution$.ref(), requests, decl, input, frame, uses);
-        self.register_since(start);
-        return issue;
-    }
-
-    /// 替换单个需求签名和物化完整函数体都可能首次驻留特化操作。统一登记这批操作的转换。
-    Void register_since(Self&! self, Int start) {
-        _ end = self.ctx.operation_count();
-        if (start == end) { return; }
-        list.ArrayList<ir.Type> types! = list.ArrayList<ir.Type>();
-        for Int i in start..end {
-            _ op = ir.OperationName(index = i);
-            _ sig = self.ctx.signature(op);
-            types.clear();
-            for Int n in 0..sig.inputs { types.add(self.ctx.input(sig, n)); }
-            for Int n in 0..sig.outputs { types.add(self.ctx.output(sig, n)); }
-            self.register_conversion(op, types.slice()[..sig.inputs], types.slice()[sig.inputs..]);
-        }
-    }
-
     public ir.OperationName substitute(Self&! self, ir.OperationName op, ir.Replacement[]& replacements) {
         ir.Substitution binding! = ir.Substitution(replacements);
         return self.substitute(op, binding$.mut_ref());
     }
 
     public ir.OperationName substitute(Self&! self, ir.OperationName op, ir.Substitution&! binding) {
-        _ start = self.ctx.operation_count();
-        _ result = binding.apply(self.ctx$.mut_ref(), op);
-        self.register_since(start);
-        return result;
+        return binding.apply(self.ctx$.mut_ref(), op);
     }
 
     public Bool review_calls(
         Self&! self, ir.Body&! body, sema.calls.OperandPlan& plan, sema.calls.DefaultBodies& defaults
     ) {
-        _ start = self.ctx.operation_count();
-        _ valid = plan.apply_selected(self.ctx$.mut_ref(), body, true)
+        return plan.apply_selected(self.ctx$.mut_ref(), body, true)
             && defaults.expand(self.ctx$.mut_ref(), body, self.source.call, self.source.ret);
-        self.register_since(start);
-        return valid;
     }
 
     public ir.Body? instantiate(
-        Self&! self, sema.specialization.Definition& definition, sema.specialization.Plan& plan
-    ) {
-        _ start = self.ctx.operation_count();
-        _ result = self.bind_instance(definition, plan);
-        self.register_since(start);
-        return result;
-    }
-
-    ir.Body? bind_instance(
         Self&! self, sema.specialization.Definition& definition, sema.specialization.Plan& plan
     ) {
         guard plan.materialize(self.ctx$.mut_ref(), definition, self.math.constant, self.floats.constant)
@@ -514,7 +441,7 @@ public struct Pipeline: Movable {
         list.ArrayList<ir.Type> inputs! = list.ArrayList<ir.Type>(fields.length);
         for field in fields { inputs.add(body.type_of(field)); }
         ir.Type[1] result = [t];
-        _ name = self.specialize(self.constructors.pack, inputs.slice(), result[..]);
+        _ name = self.ctx.specialize(self.constructors.pack, inputs.slice(), result[..]);
         _ op = body.append(self.ctx$.ref(), block, name, fields, loc);
         return body.result(op);
     }
@@ -580,20 +507,14 @@ public struct Pipeline: Movable {
         Self&! self, ir.Body&! body, ir.Block block, ir.Type t, Int index,
         ir.Value raw, ir.Value payload, ir.Location loc
     ) {
-        _ start = self.ctx.operation_count();
-        _ value = sema.variants.inject(self.ctx$.mut_ref(), self.constructors, body, block, t, index,
+        return sema.variants.inject(self.ctx$.mut_ref(), self.constructors, body, block, t, index,
             raw, payload, loc);
-        self.register_since(start);
-        return value;
     }
 
     public ir.Value extract(
         Self&! self, ir.Body&! body, ir.Block block, ir.Value base, Int index, ir.Location loc
     ) {
-        _ start = self.ctx.operation_count();
-        _ value = sema.variants.project(self.ctx$.mut_ref(), self.constructors, body, block, base, index, loc);
-        self.register_since(start);
-        return value;
+        return sema.variants.project(self.ctx$.mut_ref(), self.constructors, body, block, base, index, loc);
     }
 
     public ir.Value unit(self, ir.Body&! body, ir.Block block, ir.Location loc) {
@@ -666,7 +587,7 @@ public struct Pipeline: Movable {
         ir.Type[0] inputs = [];
         ir.Type[1] outputs = [t];
         _ proto = if self.float_width(t) != null { self.floats.constant } else { self.math.constant };
-        return self.specialize(proto, inputs[..], outputs[..]);
+        return self.ctx.specialize(proto, inputs[..], outputs[..]);
     }
 
     public ir.Value constant(Self&! self, ir.Body&! body, ir.Block block, ir.Type t, UInt64 bits, ir.Location loc) {
@@ -759,11 +680,8 @@ public struct Pipeline: Movable {
     public ownership.loans.Issue? resolve_transfers(
         Self&! self, ir.Body&! body, sema.symbols.Symbols& names
     ) {
-        _ start = self.ctx.operation_count();
         _ ops = self.loan_ops();
-        _ issue = ownership.loans.resolve_transfers(self.ctx$.mut_ref(), body, ops, names);
-        self.register_since(start);
-        return issue;
+        return ownership.loans.resolve_transfers(self.ctx$.mut_ref(), body, ops, names);
     }
 
     public ownership.initialization.Issue? check_initialization(
@@ -921,7 +839,7 @@ public struct Pipeline: Movable {
         _ tag = body.type_of(body.input(source, 0));
         ir.Type[2] inputs = [body.type_of(target), tag];
         ir.Type[1] outputs = [self.destination(body.type_of(body.input(source, 1)))];
-        _ name = self.specialize(self.memory.init_variant, inputs[..], outputs[..]);
+        _ name = self.ctx.specialize(self.memory.init_variant, inputs[..], outputs[..]);
         ir.Attribute[1] attrs = [body.attrs(source)[0]];
         ir.Value[2] args = [target, self.constant(body, block, tag, bits, loc)];
         return body.result(body.append(self.ctx$.ref(), block, name, args[..], loc, attrs[..]));
@@ -1011,10 +929,7 @@ public struct Pipeline: Movable {
     }
 
     public ir.Body review_body(Self&! self, ir.Body& body, ir.Replacement[]& items) {
-        _ start = self.ctx.operation_count();
-        _ result = body.clone_with(self.ctx$.mut_ref(), items);
-        self.register_since(start);
-        return result;
+        return body.clone_with(self.ctx$.mut_ref(), items);
     }
 
     public Bool stores(self, ir.Body& body, ir.Operation op) {
@@ -1048,7 +963,7 @@ public struct Pipeline: Movable {
     ) {
         ir.Type[0] inputs = [];
         ir.Type[1] outputs = [t];
-        _ reserve = self.specialize(self.heap.reserve, inputs[..], outputs[..]);
+        _ reserve = self.ctx.specialize(self.heap.reserve, inputs[..], outputs[..]);
         ir.Value[0] empty = [];
         return body.result(body.append(self.ctx$.ref(), block, reserve, empty[..], loc));
     }
@@ -1091,7 +1006,7 @@ public struct Pipeline: Movable {
         ir.Type[0] outputs = [];
         ir.Value[1] values = [holder];
         _ raw = self.pointer(inputs[0]) != null;
-        _ op = self.specialize(if raw { self.memory.buffer_free } else { self.heap.free }, inputs[..], outputs[..]);
+        _ op = self.ctx.specialize(if raw { self.memory.buffer_free } else { self.heap.free }, inputs[..], outputs[..]);
         body.append(self.ctx$.ref(), block, op, values[..], loc);
     }
 
@@ -1102,7 +1017,7 @@ public struct Pipeline: Movable {
         if (!implicit) { return self.unary(body, block, self.access.move_op, slot, t, loc); }
         ir.Type[1] input = [body.type_of(slot)];
         ir.Type[1] output = [t];
-        _ op = self.specialize(self.access.move_op, input[..], output[..]);
+        _ op = self.ctx.specialize(self.access.move_op, input[..], output[..]);
         ir.Value[1] args = [slot];
         ir.Attribute[1] attrs = [self.access.implicit_move(self.ctx$.mut_ref())];
         return body.result(body.append(self.ctx$.ref(), block, op, args[..], loc, attrs[..]));
@@ -1123,7 +1038,7 @@ public struct Pipeline: Movable {
         ir.Type[0] empty = [];
         ir.Type[1] outputs = [binding.address];
         _ proto = self.globals.address_of;
-        _ op = self.specialize(proto, empty[..], outputs[..]);
+        _ op = self.ctx.specialize(proto, empty[..], outputs[..]);
         ir.Value[0] inputs = [];
         ir.Attribute[1] attrs = [attr];
         _ ref = body.append(self.ctx$.ref(), block, op, inputs[..], loc, attrs[..]);
@@ -1135,7 +1050,7 @@ public struct Pipeline: Movable {
     ) {
         ir.Type[2] inputs = [body.type_of(base), self.word];
         ir.Type[1] outputs = [t];
-        _ name = self.specialize(self.slices.suffix, inputs[..], outputs[..]);
+        _ name = self.ctx.specialize(self.slices.suffix, inputs[..], outputs[..]);
         ir.Value[2] args = [base, first];
         _ op = body.append(self.ctx$.ref(), block, name, args[..], loc);
         return body.result(op);
@@ -1148,7 +1063,7 @@ public struct Pipeline: Movable {
         ir.Type[3] inputs = [body.type_of(base), self.word, self.word];
         ir.Type[1] outputs = [t];
         _ proto = if self.pointer(inputs[0]) != null { self.memory.pointer_range } else { self.slices.range };
-        _ name = self.specialize(proto, inputs[..], outputs[..]);
+        _ name = self.ctx.specialize(proto, inputs[..], outputs[..]);
         ir.Value[3] args = [base, first, last];
         _ op = body.append(self.ctx$.ref(), block, name, args[..], loc);
         return body.result(op);
@@ -1162,7 +1077,7 @@ public struct Pipeline: Movable {
         ir.Type[2] inputs = [body.type_of(base), body.type_of(offset)];
         _ container = self.element(inputs[0])$.some();
         ir.Type[1] outputs = [place.reference(self.ctx$.mut_ref(), self.places, element)];
-        _ name = self.specialize(self.index, inputs[..], outputs[..]);
+        _ name = self.ctx.specialize(self.index, inputs[..], outputs[..]);
         _ projection = place.checked_index(self.ctx$.mut_ref(), self.places, container, element, inputs[1], position);
         ir.Attribute[1] attrs = [projection];
         ir.Value[2] args = [base, offset];
@@ -1364,7 +1279,7 @@ public struct Pipeline: Movable {
                 _ proto = if kind == self.deref { self.slices.reborrow } else { self.slices.borrow };
                 ir.Type[1] types = [body.type_of(origin)];
                 ir.Type[1] outputs = [input];
-                _ target = self.specialize(proto, types[..], outputs[..]);
+                _ target = self.ctx.specialize(proto, types[..], outputs[..]);
                 ir.Value[1] args = [origin];
                 ir.Attribute[0] attrs = [];
                 if (!body.refine(self.ctx$.ref(), loan, target, args[..], attrs[..])) { return false; }
@@ -1405,7 +1320,7 @@ public struct Pipeline: Movable {
         ir.Type[1] outputs = [place.reference(self.ctx$.mut_ref(), self.places, t)];
         _ proto = if raw != null { self.memory.pointer_index }
             else if view == null { self.index } else { self.slices.index };
-        _ name = self.specialize(proto, inputs[..], outputs[..]);
+        _ name = self.ctx.specialize(proto, inputs[..], outputs[..]);
         ir.Value[2] args = [base, offset];
         _ op = body.append(self.ctx$.ref(), block, name, args[..], loc);
         return body.result(op);
@@ -1418,10 +1333,7 @@ public struct Pipeline: Movable {
         guard body.next(check) is .some(op) && self.ctx.prototype(body.name(op)) == self.index
             && body.input(op, 1) == body.input(check, 0)
             && self.element(body.type_of(body.input(op, 0))) == array else { return true; }
-        _ start = self.ctx.operation_count();
-        _ ok = place.fold_index(self.ctx$.mut_ref(), body, op, position);
-        self.register_since(start);
-        return ok;
+        return place.fold_index(self.ctx$.mut_ref(), body, op, position);
     }
 
     public ir.Value field_address(
@@ -1432,7 +1344,7 @@ public struct Pipeline: Movable {
         _ t = aggregate.element(self.ctx$.ref(), base, index)$.some();
         ir.Type[1] outputs = [place.reference(self.ctx$.mut_ref(), self.places, t)];
         _ proto = if aggregate.sum_storage(self.ctx$.ref(), base) == null { self.field } else { self.payload };
-        _ name = self.specialize(proto, inputs[..], outputs[..]);
+        _ name = self.ctx.specialize(proto, inputs[..], outputs[..]);
         ir.Attribute[1] attrs = [aggregate.position(self.ctx$.mut_ref(), index)];
         ir.Value[1] args = [slot];
         _ op = body.append(self.ctx$.ref(), block, name, args[..], loc, attrs[..]);
@@ -1454,14 +1366,14 @@ public struct Pipeline: Movable {
         ir.Type[0] empty = [];
         ir.Type[1] outputs = [place.reference(self.ctx$.mut_ref(), self.places, t)];
         _ proto = if mutable_binding { self.slots.uninit_mut } else { self.slots.uninit };
-        return self.specialize(proto, empty[..], outputs[..]);
+        return self.ctx.specialize(proto, empty[..], outputs[..]);
     }
 
     public ir.OperationName allocate(Self&! self, ir.Type t, Bool parameter) {
         ir.Type[1] inputs = [t];
         ir.Type[1] outputs = [place.reference(self.ctx$.mut_ref(), self.places, t)];
         _ op = if parameter { self.slots.parameter } else { self.slots.local };
-        return self.specialize(op, inputs[..], outputs[..]);
+        return self.ctx.specialize(op, inputs[..], outputs[..]);
     }
 
     /// 沿投影找到访问路径的权限边界。只读接收者不能通过独占引用字段获得写权限。
@@ -1483,14 +1395,14 @@ public struct Pipeline: Movable {
         ir.Type[1] inputs = [address];
         ir.Type[1] outputs = [t];
         _ op = if self.loan_access(t) == true { self.access.reborrow_slot } else { self.access.copy_op };
-        return self.specialize(op, inputs[..], outputs[..]);
+        return self.ctx.specialize(op, inputs[..], outputs[..]);
     }
 
     public ir.OperationName store(Self&! self, ir.Type address, ir.Type t) {
         ir.Type[2] inputs = [address, t];
         ir.Type[0] empty = [];
         _ proto = if self.pointer(address) != null { self.memory.write } else { self.slots.store };
-        return self.specialize(proto, inputs[..], empty[..]);
+        return self.ctx.specialize(proto, inputs[..], empty[..]);
     }
 
     public ir.Value function_address(
@@ -1498,7 +1410,7 @@ public struct Pipeline: Movable {
     ) {
         ir.Type[0] inputs = [];
         ir.Type[1] result = [t];
-        _ name = self.specialize(self.source.address_of, inputs[..], result[..]);
+        _ name = self.ctx.specialize(self.source.address_of, inputs[..], result[..]);
         ir.Attribute[1] attrs = [signature];
         ir.Value[0] empty = [];
         return body.result(body.append(self.ctx$.ref(), block, name, empty[..], loc, attrs[..]));
@@ -1510,39 +1422,39 @@ public struct Pipeline: Movable {
         list.ArrayList<ir.Type> inputs! = list.ArrayList<ir.Type>(values.length);
         for value in values { inputs.add(body.type_of(value)); }
         ir.Type[1] result = [func.component(self.ctx$.ref(), inputs.get(0), 0)$.some()];
-        _ name = self.specialize(self.source.call_indirect, inputs.slice(), result[..]);
+        _ name = self.ctx.specialize(self.source.call_indirect, inputs.slice(), result[..]);
         return body.result(body.append(self.ctx$.ref(), block, name, values, loc));
     }
 
     public ir.OperationName destructor(Self&! self, ir.Type address) {
         ir.Type[1] inputs = [address];
         ir.Type[1] outputs = [self.functions.unit_type];
-        return self.specialize(self.drop, inputs[..], outputs[..]);
+        return self.ctx.specialize(self.drop, inputs[..], outputs[..]);
     }
 
     public ir.OperationName call(Self&! self, ir.Type[]& inputs, ir.Type result, Bool constructor = false) {
         ir.Type[1] outputs = [result];
         _ op = if constructor { self.construct } else { self.source.call };
-        return self.specialize(op, inputs, outputs[..]);
+        return self.ctx.specialize(op, inputs, outputs[..]);
     }
 
     public ir.OperationName message_trap(Self&! self, ir.Type t) {
         ir.Type[1] inputs = [t];
         ir.Type[0] empty = [];
-        return self.specialize(self.source.trap, inputs[..], empty[..]);
+        return self.ctx.specialize(self.source.trap, inputs[..], empty[..]);
     }
 
     public ir.OperationName ret(Self&! self, ir.Type t) {
         ir.Type[1] inputs = [t];
         ir.Type[0] empty = [];
-        return self.specialize(self.source.ret, inputs[..], empty[..]);
+        return self.ctx.specialize(self.source.ret, inputs[..], empty[..]);
     }
 
     public ir.OperationName compare(Self&! self, ir.Type t) {
         ir.Type[2] inputs = [t, t];
         ir.Type[1] outputs = [self.flag];
         _ proto = if self.float_width(t) != null { self.floats.cmp } else { self.math.cmpi };
-        return self.specialize(proto, inputs[..], outputs[..]);
+        return self.ctx.specialize(proto, inputs[..], outputs[..]);
     }
 
     public ir.Value cast(
@@ -1561,7 +1473,7 @@ public struct Pipeline: Movable {
     ) {
         ir.Type[1] inputs = [body.type_of(value)];
         ir.Type[1] outputs = [t];
-        _ name = self.specialize(proto, inputs[..], outputs[..]);
+        _ name = self.ctx.specialize(proto, inputs[..], outputs[..]);
         ir.Value[1] args = [value];
         _ op = body.append(self.ctx$.ref(), block, name, args[..], loc);
         return body.result(op);
@@ -1579,6 +1491,6 @@ public struct Pipeline: Movable {
     ir.OperationName arithmetic(Self&! self, ir.OperationName op, ir.Type t) {
         ir.Type[2] inputs = [t, t];
         ir.Type[1] outputs = [t];
-        return self.specialize(op, inputs[..], outputs[..]);
+        return self.ctx.specialize(op, inputs[..], outputs[..]);
     }
 }
