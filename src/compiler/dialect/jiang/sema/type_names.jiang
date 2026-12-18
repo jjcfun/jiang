@@ -227,8 +227,15 @@ Bool receiver_member(ir.Context& ctx, source.NamePath path) {
     return string.equal(ctx.attribute_name(prefix), "Self");
 }
 
+/// 类型查询独占未提交的要求。已完成的别名和布局单独发布，外层失败不会丢失它们的约束。
+struct TypeChecks: Movable {
+    Int depth;
+    checks.Batch batch! = checks.Batch();
+    list.ArrayList<(generics.Instance, ir.Location, ir.Symbol?)> bounds! =
+        list.ArrayList<(generics.Instance, ir.Location, ir.Symbol?)>();
+}
+
 public struct Names: Movable {
-    public checks.Batch deferred! = checks.Batch();
     public bindings.Index names! = bindings.Index();
     public map.WyHashMap<Int, params.ConstArg> dimensions! = map.WyHashMap<Int, params.ConstArg>();
     public ir.Type word;
@@ -242,21 +249,49 @@ public struct Names: Movable {
     list.ArrayList<(generics.Instance, ir.Location, ir.Symbol?)> pending_bounds! =
         list.ArrayList<(generics.Instance, ir.Location, ir.Symbol?)>();
 
+    // 仅实例化泛型时分配批次，普通别名链不需要为每一层分配空列表。
+    Void finish_checks(
+        Self&! self, ir.Context& ctx, members.Declarations&! resolution, list.ArrayList<TypeChecks>&! tasks, Int depth
+    ) {
+        if (tasks.len() == 0 || tasks.ref_at(tasks.len() - 1).depth != depth) { return; }
+        _ task! = tasks.pop();
+        resolution.publish_checks(ctx, task.batch$.mut_ref());
+        for item in task.bounds.slice() { self.pending_bounds.add(item); }
+    }
+
+    @life()
+    ir.Type@Issue apply_type(
+        Self&! self, ir.Context& ctx, Int owner, ir.Type pattern, generics.Instance binding, ir.Location site,
+        ir.Symbol? scope, list.ArrayList<TypeChecks>&! tasks, Int depth
+    ) {
+        _ count = tasks.len();
+        if (count == 0 || tasks.ref_at(count - 1).depth != depth) { tasks.add(TypeChecks(depth = depth)); }
+        _ last = tasks.len() - 1;
+        TypeChecks&! task = tasks.mut_ref_at(last);
+        _ t = try self.instantiate(ctx, owner, pattern, binding, site, task.batch$.mut_ref(), scope,
+            self.collecting_receivers) catch issue { throw issue; };
+        if (self.collecting_receivers) { task.bounds.add((binding, site, scope)); }
+        return t;
+    }
+
     Issue? check_bounds(
-        Self&! self, ir.Context& ctx, Int owner, generics.Instance binding, ir.Location site, ir.Symbol? scope
+        self, ir.Context& ctx, Int owner, generics.Instance binding, ir.Location site, ir.Symbol? scope,
+        checks.Batch&! batch
     ) {
         _ checked = try self.implementations.check(ctx, self.lifetimes$.ref(), owner, binding, site, false)
             catch issue { return issue; };
-        self.deferred.defer_tests(ctx, self.implementations$.ref(), checked, scope, site);
+        batch.defer_tests(ctx, self.implementations$.ref(), checked, scope, site);
         return null;
     }
 
     /// 布局替换只依赖实参。等扩展候选和条件完整后，再从原使用点验证，包括歧义和负约束。
-    public Issue? check_pending_bounds(Self&! self, ir.Context& ctx, symbols.Symbols& modules) {
+    public Issue? check_pending_bounds(
+        Self&! self, ir.Context& ctx, symbols.Symbols& modules, checks.Batch&! batch
+    ) {
         self.collecting_receivers = false;
         for Int i in 0..self.pending_bounds.len() {
             _ item = self.pending_bounds.get(i);
-            if self.check_bounds(ctx, modules.owner_at(item[1]), item[0], item[1], item[2]) is .some(issue) {
+            if self.check_bounds(ctx, modules.owner_at(item[1]), item[0], item[1], item[2], batch) is .some(issue) {
                 return issue;
             }
         }
@@ -267,11 +302,11 @@ public struct Names: Movable {
     @life()
     public ir.Type@Issue instantiate(
         Self&! self, ir.Context& ctx, Int owner, ir.Type pattern, generics.Instance binding,
-        ir.Location site, ir.Symbol? scope = null
+        ir.Location site, checks.Batch&! batch, ir.Symbol? scope = null, Bool defer_bounds = false
     ) {
-        if (self.collecting_receivers) {
-            self.pending_bounds.add((binding, site, scope));
-        } else if self.check_bounds(ctx, owner, binding, site, scope) is .some(issue) { throw issue; }
+        if !defer_bounds && self.check_bounds(ctx, owner, binding, site, scope, batch) is .some(issue) {
+            throw issue;
+        }
         // 记录的字段即使没有被投影，也必须满足定义时的句柄约束。
         for Int i in 0..ctx.arguments(pattern).length {
             guard ctx.arguments(pattern)[i] is .type_ref(field)
@@ -282,7 +317,7 @@ public struct Names: Movable {
                 throw Issue(location = site, code = "generic_constraint_not_satisfied");
             }
             if parametric.parameter_symbol(ctx, actual) is .some(symbol) && ctx.scope(symbol) is .some(parent) {
-                self.deferred.requirements.handle(ctx, parent, binding.result_type(ctx, field), site);
+                batch.requirements.handle(ctx, parent, binding.result_type(ctx, field), site);
             }
         }
         _ result = binding.result_type(ctx, pattern);
@@ -293,7 +328,7 @@ public struct Names: Movable {
                     dependency = Demand(symbol = key, site = site));
             }
             _ pending = try state.validate(ctx, result, site, self.dimensions$.ref()) catch issue { throw issue; };
-            if pending is .some(parent) { self.deferred.add(.discriminant(parent, result), site); }
+            if pending is .some(parent) { batch.add(.discriminant(parent, result), site); }
         }
         self.lifetimes.ensure(ctx, result);
         return result;
@@ -661,6 +696,8 @@ public struct Names: Movable {
         Bool trait_only = false, ir.Symbol? pattern_scope = null, lexical.Values&? local_names = null,
         Bool type_target = false, Bool receiver_pattern = false, ir.Type? self_type = null
     ) {
+        Int depth! = 0;
+        _ tasks! = list.ArrayList<TypeChecks>();
         _ pending! = small.SmallVector<Step>();
         _ values! = small.SmallVector<ir.Type>();
         pending.add(first);
@@ -670,6 +707,8 @@ public struct Names: Movable {
         while pending.len() > 0 {
             _ step = pending.pop();
             if step is .publish(op, _) {
+                self.finish_checks(ctx, resolution, tasks$.mut_ref(), depth);
+                depth -= 1;
                 if (resolution.graph.body.name(op) == resolution.paths.bound) { continue; }
                 _ t = values.get(values.len() - 1);
                 resolution.paths.bind(ctx, resolution.graph.body$.mut_ref(), op, .type_ref(t));
@@ -776,6 +815,8 @@ public struct Names: Movable {
                 _ t = try state.resolve(ctx, modules, self.lifetimes$.mut_ref(), symbol, values.get(start),
                     values.slice()[start + 1..], args.slice()) catch issue { throw issue; };
                 resolution.finish_layout(ctx, symbol, t);
+                self.finish_checks(ctx, resolution, tasks$.mut_ref(), depth);
+                depth -= 1;
                 values.truncate(start);
                 values.add(t);
                 continue;
@@ -816,6 +857,8 @@ public struct Names: Movable {
                         def.location);
                 }
                 resolution.finish_layout(ctx, symbol, t);
+                self.finish_checks(ctx, resolution, tasks$.mut_ref(), depth);
+                depth -= 1;
                 values.truncate(start);
                 values.add(t);
                 continue;
@@ -940,8 +983,8 @@ public struct Names: Movable {
                     values.add(patterns.nominal(ctx, symbol, args.slice()));
                     continue;
                 }
-                _ t = try self.instantiate(ctx, modules.owner_at(site), pattern, binding, site, scope)
-                    catch issue { throw issue; };
+                _ t = try self.apply_type(ctx, modules.owner_at(site), pattern, binding, site, scope,
+                    tasks$.mut_ref(), depth) catch issue { throw issue; };
                 values.add(t);
                 continue;
             }
@@ -1222,6 +1265,8 @@ public struct Names: Movable {
                     guard pending.get(pending.len() - 1) is .publish(query, path_alias) && path_alias else { break; }
                     pending.pop();
                     resolution.paths.bind(ctx, resolution.graph.body$.mut_ref(), query, .attribute(canonical));
+                    self.finish_checks(ctx, resolution, tasks$.mut_ref(), depth);
+                    depth -= 1;
                 }
             }
             if entry is .marker(symbol) {
@@ -1246,6 +1291,7 @@ public struct Names: Movable {
                 if (!self.names.visit(canonical, self.traversal)) {
                     throw Issue(location = at, code = "recursive_value_type");
                 }
+                depth += 1;
                 resolution.request_layout(ctx, symbol, def.location, true);
                 _ pos = pending.len();
                 pending.add(.sum(symbol, 0));
@@ -1291,6 +1337,7 @@ public struct Names: Movable {
                     values.add(resolution.forward_record(ctx, symbol));
                     continue;
                 }
+                depth += 1;
                 resolution.request_layout(ctx, symbol, def.location, false);
                 pending.add(.layout(symbol, def.record.count));
                 Int i! = def.record.count;
@@ -1325,6 +1372,7 @@ public struct Names: Movable {
                 }
                 throw Issue(location = at, code = "cyclic_alias_definition");
             }
+            depth += 1;
             pending.add(.publish(op, expression == null));
             _ site = resolution.graph.body.location(op);
             _ root = args[0];
@@ -1332,7 +1380,8 @@ public struct Names: Movable {
             if expression is .some(rhs) { pending.add(.expression(rhs, site, parent)); }
             else { pending.add(.lookup(entry_key, site, parent, mode)); }
         }
-        assert(values.len() == 1);
+        assert(values.len() == 1 && depth == 0);
+        self.finish_checks(ctx, resolution, tasks$.mut_ref(), depth);
         return values.get(0);
     }
 }

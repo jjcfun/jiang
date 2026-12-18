@@ -21,7 +21,7 @@
 | AnalysisManager | 管理作用域索引和部分派生分析 | 类型匹配等索引仍由方言维护 |
 | RequestManager | `Resolution.shared` 负责签名认领与唤醒 | `evaluations.Requests` 仍协调布局重试和求值 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
-| 函数任务 | 函数体和部分待发布约束已独立 | 函数转换仍独占 sema.signatures.Requests，类型准备还会写入 Names.deferred |
+| 函数任务 | 函数体和部分待发布约束已独立 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
 
 三个名称相近的对象有不同职责。`sema.signatures.Requests` 提供语义查询，`evaluations.Requests` 管理求值根与结果，
 `ir.RequestManager` 管理跨任务协作。前两者仍有调度逻辑待迁移。
@@ -83,8 +83,24 @@ FunctionPass.run → FunctionTask.pending
 常量条件和存储要求。转换中途等待布局时，局部求值仍可使用已闭合的区域，外层函数批次随任务丢弃。
 [提交](../../src/compiler/dialect/jiang/sema/members.jiang)在图锁内先检查整批默认值依赖，再写入操作和索引。
 [重试测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖同批成环、借用标记以及重试后的来源位置。
-扩展重选按选定调用点独立提交。类型准备产生的约束仍在传播前单独发布。
+扩展重选按选定调用点独立提交。类型准备产生的约束随各自的类型查询提交。
 本次提交边界是函数转换和 IR 验证完成，后续所有权检查仍可能报告错误。
+
+### P0 类型约束提交
+
+[类型查询](../../src/compiler/dialect/jiang/sema/type_names.jiang)按别名和布局的嵌套深度记录泛型条件、
+句柄和枚举判别值要求。只有发生实例化的层才分配批次。别名绑定或布局闭合时提交本层要求。
+外层失败会丢弃剩余批次，再次查询可直接读取已完成的内层结果。扩展接收者收集完成后，
+[声明准备](../../src/compiler/dialect/jiang/sema/signatures.jiang)在锁外检查待验证条件，再提交新要求。
+
+[记录构造](../../src/compiler/dialect/jiang/sema/functions.jiang)用独立的临时批次探测期望类型。
+实际构造的要求随函数任务提交。约束传播和索引恢复只读取已发布操作。
+[高层测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖挂起时取消构造任务、放弃探测、
+重试后只保留成功位置，以及在两次读取之间显式追加增长边。
+
+与 `d61b9cc8` 对照，8 个输入的解析图只改变了约束操作的位置。类型要求在查询完成时即可见。
+[断言位置符号](../../src/compiler/rebuild/emit.jiang)使用签名属性编号和操作编号，3 个输入的私有符号随驻留顺序改变。
+源码位置、诊断和运行结果相同。并发验收仍需验证调度顺序对输出可复现性的影响。
 
 ### P0 泛型约束与调用复核
 
@@ -180,7 +196,7 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 [递归构造器](../../test/rebuild/fail/direct_ir_layout_recursive_init.jiang)在无关常量求值后仍保留原调用位置。
 
 **剩余偏差**　单次类型查询仍在图锁内递归，函数转换仍独占 Requests 中的类型绑定和布局准备。
-类型准备产生的约束仍在 `type_names.Names` 中收集。
+接收者尚未全部登记时，已完成类型的待验证条件仍暂存在 `Names.pending_bounds`。
 按需展开投影仍在解析图锁内查找关联项并计算约束。方法和投影索引随解析图整体重建，尚未支持跨版本局部失效。
 约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。布局重试仍由求值模块协调，未接入 RequestManager 的跨任务认领和取消。
 core 和 LLVM 使用 PassManager，前端仍直接调用 FunctionPass。
