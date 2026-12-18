@@ -83,6 +83,43 @@ public struct Relation: Copyable, Sendable {
     public Int origin;
 }
 
+// 完整布局和约束查询只拆解一次类型规则。聚合的字段按声明顺序访问。
+struct Fields: Copyable {
+    Int count;
+    Bool sum = false;
+    ir.Type? pattern = null;
+    Bool once = false;
+
+    ir.Type child(self, ir.Context& ctx, ir.Type t, Int i) {
+        if (self.sum) { return aggregate.alternative(ctx, t, i)$.some(); }
+        return aggregate.element(ctx, t, i)$.some();
+    }
+}
+
+enum Shape: Copyable {
+    scalar,
+    parameter(ir.Symbol symbol),
+    embedded(ir.Type child),
+    owned(ir.Type child),
+    borrow(ir.Type base, Bool writable),
+    array(ir.Type element, Int length),
+    fields(Fields parts),
+}
+
+Bool? combined_copy(Bool? outer, Bool? child) {
+    if (outer != false && child != true) { return child; }
+    return outer;
+}
+
+// 查询只关心是否含有借用槽，零长度数组需要区分有槽与无槽的元素。
+struct Properties: Copyable {
+    Bool? copyable! = true;
+    Bool movable! = true;
+    Bool slots! = false;
+}
+
+alias PropertyCache = map.WyHashMap<Int, Properties>;
+
 struct Layout: Movable, Sendable {
     Int count! = 0;
     Bool? copyable! = true;
@@ -101,7 +138,7 @@ struct Layout: Movable, Sendable {
     list.ArrayList<Relation> edges! = list.ArrayList<Relation>();
 
     Void inherit(Self&! self, Layout& child) {
-        if (self.copyable != false && child.copyable != true) { self.copyable = child.copyable; }
+        self.copyable = combined_copy(self.copyable, child.copyable);
         if (child.known_borrow) { self.known_borrow = true; }
         if (!child.readable) { self.readable = false; }
         if (!child.movable) { self.movable = false; }
@@ -412,7 +449,9 @@ public struct Table: Movable, Sendable {
 
     public constraints.Bounds capabilities(self, ir.Context& ctx, ir.Type t) {
         if parametric.parameter_symbol(ctx, t) is .some(symbol) { return self.formals.bounds(ctx, symbol); }
-        _ result! = constraints.Bounds(copyable = self.copyable(t), movable = self.movable(t),
+        _ cache! = PropertyCache();
+        _ traits = self.properties(ctx, t, cache$.mut_ref());
+        _ result! = constraints.Bounds(copyable = traits.copyable, movable = traits.movable,
             writable = loan_types.writable(ctx, t) == true);
         if mem.Pointer.decode(ctx, t) is .some(ptr) && ptr.annotation == null { result.writable = ptr.writable; }
         ir.Symbol? owner! = aggregate.identity(ctx, t);
@@ -525,89 +564,117 @@ public struct Table: Movable, Sendable {
         layout.close();
     }
 
+    Shape shape(self, ir.Context& ctx, ir.Type t) {
+        if parametric.parameter_symbol(ctx, t) is .some(symbol) { return .parameter(symbol); }
+        if loan_types.storage_element(ctx, t) is .some(child) { return .embedded(child); }
+        if mem.Slice.owned(ctx, t) is .some(view) { return .owned(view.element); }
+        if mem.boxed(ctx, t) is .some(element) { return .owned(element); }
+        if loan_types.referent(ctx, t) is .some(base) { return .borrow(base, loan_types.writable(ctx, t) == true); }
+        if mem.Slice.decode(ctx, t) is .some(view) { return .borrow(view.element, view.writable); }
+        // 长度未知时将所有元素来源作为整体保留，签名绑定后才展开物理槽。
+        if params.DependentArray.decode(ctx, t) is .some(array) { return .embedded(array.element); }
+        if aggregate.ArrayType.decode(ctx, t) is .some(array) { return .array(array.element, array.length); }
+        if aggregate.identity(ctx, t) is .some(symbol) && self.pattern(symbol) is .some(pattern) {
+            return .fields(Fields(count = aggregate.product_size(ctx, t)$.some(), pattern = pattern));
+        }
+        if (aggregate.sum_storage(ctx, t) != null) {
+            ir.Type? pattern! = null;
+            if aggregate.sum_tag(ctx, t) is .some(tag) { pattern = self.pattern(tag.symbol); }
+            return .fields(Fields(count = ctx.arguments(t).length - 1, sum = true, pattern = pattern));
+        }
+        if aggregate.product_size(ctx, t) is .some(n) {
+            return .fields(Fields(count = n, once = captures.callable_once(ctx, t) != null));
+        }
+        return .scalar;
+    }
+
+    // 未发布的类型只在本次查询内合并能力。共享子树按类型身份复用，不展开物理借用槽。
+    Properties properties(self, ir.Context& ctx, ir.Type t, PropertyCache&! cache) {
+        if self.entries.get(t.index) is .some(layout) {
+            return Properties(copyable = layout.copyable, movable = layout.movable, slots = layout.count > 0);
+        }
+        if cache.get(t.index) is .some(known) { return known$.get(); }
+        _ result! = Properties();
+        switch self.shape(ctx, t) {
+            .scalar => { return result; },
+            .parameter(symbol) => {
+                _ bounds = self.formals.bounds(ctx, symbol);
+                return Properties(copyable = bounds.copyable, movable = bounds.movable != false, slots = true);
+            },
+            .borrow(_, writable) => { return Properties(copyable = !writable, slots = true); },
+            .owned(child) => {
+                result.copyable = false;
+                result.slots = self.properties(ctx, child, cache).slots;
+            },
+            .embedded(child) => { result = self.properties(ctx, child, cache); },
+            .array(element, length) => {
+                _ item = self.properties(ctx, element, cache);
+                if (item.slots && length > 0 || !item.slots && item.copyable != true) { result = item; }
+            },
+            .fields(parts) => {
+                if parts.pattern is .some(pattern) {
+                    result.copyable = self.copyable(pattern);
+                    result.movable = self.movable(pattern);
+                }
+                for Int i in 0..parts.count {
+                    _ item = self.properties(ctx, parts.child(ctx, t, i), cache);
+                    result.copyable = combined_copy(result.copyable, item.copyable);
+                    if (!item.movable) { result.movable = false; }
+                    if (item.slots) { result.slots = true; }
+                }
+                if (parts.once) { result.copyable = false; }
+            },
+        }
+        cache.set(t.index, result);
+        return result;
+    }
+
     /// 推导出的借用与聚合值也要建立布局，不能依赖后续局部变量恰好有相同类型标注。
     public Void ensure(Self&! self, ir.Context& ctx, ir.Type t) {
         if (self.entries.has(t.index)) { return; }
-        if parametric.parameter_symbol(ctx, t) is .some(symbol) {
-            self.parameter(t, self.formals.bounds(ctx, symbol));
-            return;
-        }
-        if loan_types.storage_element(ctx, t) is .some(child) {
-            self.ensure(ctx, child);
-            _ layout! = Layout();
-            self.append(layout$.mut_ref(), child);
-            self.entries.set(t.index, layout);
-            return;
-        }
-        _ owned = mem.Slice.owned(ctx, t);
-        if owned != null || mem.boxed(ctx, t) != null {
-            _ element = if owned is .some(view) { view.element } else { mem.boxed(ctx, t)$.some() };
-            self.ensure(ctx, element);
-            _ layout! = Layout(copyable = false, readable = false);
-            self.append(layout$.mut_ref(), element);
-            // 移动拥有句柄不改变堆上对象的地址。只继承元素携带的借用位置。
-            layout.movable = true;
-            self.entries.set(t.index, layout);
-        } else if loan_types.referent(ctx, t) is .some(base) {
-            self.ensure(ctx, base);
-            self.reference(t, base, loan_types.writable(ctx, t) == true);
-        } else if mem.Slice.decode(ctx, t) is .some(view) {
-            self.ensure(ctx, view.element);
-            self.reference(t, view.element, view.writable);
-        } else if params.DependentArray.decode(ctx, t) is .some(array) {
-            // 长度未知时将所有元素来源作为整体保留，签名绑定后才展开物理槽。
-            _ element = array.element;
-            self.ensure(ctx, element);
-            _ layout! = Layout();
-            self.append(layout$.mut_ref(), element);
-            self.entries.set(t.index, layout);
-        } else if aggregate.ArrayType.decode(ctx, t) is .some(array) {
-            self.ensure(ctx, array.element);
-            self.array(t, array.element, array.length);
-        } else if aggregate.identity(ctx, t) is .some(symbol)
-            && self.pattern(symbol) is .some(pattern) {
-            _ layout! = Layout(copyable = self.copyable(pattern), movable = self.movable(pattern),
-                readable = self.movable(pattern));
-            _ n = aggregate.product_size(ctx, t)$.some();
-            for Int i in 0..n {
-                _ child = aggregate.element(ctx, t, i)$.some();
+        switch self.shape(ctx, t) {
+            .scalar => { return; },
+            .parameter(symbol) => { self.parameter(t, self.formals.bounds(ctx, symbol)); },
+            .embedded(child) => {
                 self.ensure(ctx, child);
+                _ layout! = Layout();
                 self.append(layout$.mut_ref(), child);
-            }
-            self.specialize(ctx, pattern, t, layout$.mut_ref());
-            self.entries.set(t.index, layout);
-        } else if aggregate.sum_storage(ctx, t) != null {
-            // 每个候选的借用槽按声明顺序编号，只有活动候选携带来源。
-            _ layout! = Layout();
-            _ count = ctx.arguments(t).length - 1;
-            ir.Type? pattern! = null;
-            if aggregate.sum_tag(ctx, t) is .some(tag) && self.pattern(tag.symbol) is .some(template) {
-                pattern = template;
-                layout.copyable = self.copyable(template);
-                layout.movable = self.movable(template);
-            }
-            for Int i in 0..count {
-                _ payload = aggregate.alternative(ctx, t, i)$.some();
-                self.ensure(ctx, payload);
-                self.append(layout$.mut_ref(), payload);
-            }
-            if pattern is .some(template) && aggregate.applied(ctx, t) != null {
-                self.specialize(ctx, template, t, layout$.mut_ref());
-            }
-            self.entries.set(t.index, layout);
-        } else if aggregate.product_size(ctx, t) is .some(n) {
-            _ fields! = list.ArrayList<ir.Type>();
-            for Int i in 0..n {
-                _ child = aggregate.element(ctx, t, i)$.some();
-                self.ensure(ctx, child);
-                fields.add(child);
-            }
-            self.product(t, fields.slice());
-            if (captures.callable_once(ctx, t) != null) {
-                Layout&! entry = self.entries.get_mut(t.index)$.some();
-                entry.copyable = false;
-                entry.readable = false;
-            }
+                self.entries.set(t.index, layout);
+            },
+            .owned(element) => {
+                self.ensure(ctx, element);
+                _ layout! = Layout(copyable = false, readable = false);
+                self.append(layout$.mut_ref(), element);
+                // 移动拥有句柄不改变堆上对象的地址。只继承元素携带的借用位置。
+                layout.movable = true;
+                self.entries.set(t.index, layout);
+            },
+            .borrow(base, writable) => {
+                self.ensure(ctx, base);
+                self.reference(t, base, writable);
+            },
+            .array(element, length) => {
+                self.ensure(ctx, element);
+                self.array(t, element, length);
+            },
+            .fields(parts) => {
+                _ layout! = Layout();
+                if parts.pattern is .some(pattern) {
+                    layout.copyable = self.copyable(pattern);
+                    layout.movable = self.movable(pattern);
+                    if (!parts.sum) { layout.readable = layout.movable; }
+                }
+                for Int i in 0..parts.count {
+                    _ child = parts.child(ctx, t, i);
+                    self.ensure(ctx, child);
+                    self.append(layout$.mut_ref(), child);
+                }
+                if parts.pattern is .some(pattern) && (!parts.sum || aggregate.applied(ctx, t) != null) {
+                    self.specialize(ctx, pattern, t, layout$.mut_ref());
+                }
+                if (parts.once) { layout.copyable = false; layout.readable = false; }
+                self.entries.set(t.index, layout);
+            },
         }
     }
 

@@ -125,6 +125,17 @@ applications.find_witness → Resolution.method → 查找目标声明，返回�
 [实现匹配](../../src/compiler/dialect/jiang/sema/providers.jiang)只读实现表。候选、递归检查栈和临时证据由调用方或本次查询持有。
 [跨域测试](../../test/compiler/ir/framework/run/high_level.jiang)从扩展声明恢复索引，检查两个域对私有导入和公开转发的选择及顺序。
 
+### P0 泛型约束与布局
+
+`Requests.probe → applications.probe → providers.Table.check` 只读声明、实现和布局。
+[类型能力查询](../../src/compiler/dialect/jiang/sema/shapes.jiang)优先读取已发布的布局。
+对尚未生成布局的类型，查询和完整布局使用相同的类型拆解规则。查询局部缓存只记录复制、移动能力和是否含借用槽，
+数组只访问一次元素类型。形参的未知复制能力保留到实例化。
+
+[跨域约束测试](../../test/compiler/ir/framework/run/high_level.jiang)让两个域通过同一个条件实现检查数组，
+核对实现证据、失败位置和错误码，确认检查没有写入共享布局。再生成完整布局，对照共享和独占借用、
+嵌套元组、零长度数组和拥有句柄的复制能力。
+
 **剩余偏差**　类型准备仍持图锁，函数转换仍独占 Requests 中的类型绑定和布局准备。类型准备的约束仍由 `type_names.Names` 收集。
 按需展开投影仍在解析图锁内查找关联项并计算约束。方法和投影索引随解析图整体重建，尚未支持跨版本局部失效。
 约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。Driver 仍处理布局重试。
