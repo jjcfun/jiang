@@ -17,8 +17,8 @@
 | --- | --- | --- |
 | Driver / Parser | Parser 直接生成语法 IR。Driver 选择输入、目标和执行域 | Driver 仍遍历定义并安排约束检查、实例准备和发射 |
 | Context | `convert.Pipeline.ctx` 管理方言、身份与驻留 | 验证并发驻留的一致性 |
-| IR Storage | 源码绑定图、解析图和函数体保存事实。`Resolution.state` 保护声明和解析图 | 恢复声明索引和别名查询时仍持锁扫描解析图 |
-| AnalysisManager | 管理作用域索引和部分派生分析 | 类型匹配等索引仍由方言维护 |
+| IR Storage | 源码绑定图、解析图和函数体保存事实。`Resolution.state` 保护声明和解析图 | 完整恢复时仍需持锁扫描一次解析图 |
+| AnalysisManager | 管理作用域索引和部分派生分析 | 类型匹配索引仍由方言维护，递归匹配还占用声明图锁 |
 | RequestManager | `Resolution.shared` 负责签名认领与唤醒 | `evaluations.Requests` 仍协调布局重试和求值 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
 | 函数任务 | 函数体、待发布约束和默认值依赖遍历由任务独占 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
@@ -42,6 +42,19 @@ Driver.lower → evaluations.convert_item → stages.resolve_item / FunctionPass
 以上为首次计算路径。请求表命中时直接读取结果。解析图的 AnalysisManager 缓存作用域索引，
 签名完成状态只由图中操作表示。[跨域提交](../../test/compiler/ir/framework/run/high_level.jiang)和
 [清空缓存后恢复](../../test/compiler/ir/framework/run/alias_queries.jiang)使用正式提交和查询接口。
+
+### P0 索引恢复
+
+[完整恢复](../../src/compiler/dialect/jiang/sema/signatures.jiang)在解析图的一次遍历中重建声明索引，
+同时提取类型别名查询、布局常量和按父子排序的投影。任务在锁外从源码绑定图恢复类型名，核对投影和布局。
+别名和布局常量索引只在恢复成功后替换。单独恢复函数约束时跳过这批类型数据。
+
+删除操作可能压缩 IR 存储，旧操作句柄随之失效。当前恢复范围是整张图，恢复期间需要独占修改权。
+[别名与常量用例](../../test/compiler/ir/framework/run/alias_queries.jiang)覆盖冲突、删除和再次恢复。
+
+[类型匹配](../../src/compiler/rebuild/convert.jiang)的依赖判断、候选类型替换、模式核对、类型匹配和扩展绑定仍持有图锁。
+[重新绑定](../../src/compiler/dialect/jiang/sema/inference.jiang)通过操作句柄读取实例键。
+索引恢复还需覆盖名义类型实例，避免压缩后继续使用旧操作句柄。
 
 ### P0 嵌套关联类型
 
@@ -119,10 +132,6 @@ FunctionPass.run → FunctionTask.pending
 实际构造的要求随函数任务提交。约束传播和索引恢复只读取已发布操作。
 [高层测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖挂起时取消构造任务、放弃探测、
 重试后只保留成功位置，以及在两次读取之间显式追加增长边。
-
-与 `d61b9cc8` 对照，8 个输入的解析图只改变了约束操作的位置。类型要求在查询完成时即可见。
-[断言位置符号](../../src/compiler/rebuild/emit.jiang)使用签名属性编号和操作编号，3 个输入的私有符号随驻留顺序改变。
-源码位置、诊断和运行结果相同。并发验收仍需验证调度顺序对输出可复现性的影响。
 
 ### P0 泛型约束与调用复核
 
@@ -951,6 +960,9 @@ JIL 验证阶段残留未绑定的 `T`，新入口返回 42。其余 6 项的检
 源码不可见的构造器仍需可导出的来源摘要。
 
 ### 运行期断言与静态字节串
+
+[断言位置符号](../../src/compiler/rebuild/emit.jiang)由定义的发射序号和函数内操作编号组成。
+静态数据和调用点使用同一序号。后端按可达定义顺序收取并发结果，属性驻留顺序不参与命名。
 
 `assert` 通过普通调用语法进入 IR。[语义方言](../../src/compiler/dialect/jiang/sema/builtins.jiang)
 在当前作用域不存在同名声明时绑定内建断言。具名和位置实参共用调用绑定，消息表达式在条件分支前

@@ -709,6 +709,21 @@ grep -q 'core.func.address(' "$work/callback.core"
 grep -q 'core.func.call_indirect(' "$work/callback.core"
 grep -q 'llvm.call_indirect(' "$work/callback.llvm"
 
+# 改变无关类型的驻留顺序。两个函数中的同号断言各有独立位置，整份 LLVM 保持一致。
+for padding in 'Int' 'Int[6][5]'; do
+  cat > "$work/sites.jiang" <<EOF
+alias Padding = $padding;
+Int a(Int n) { assert(n > 0); n }
+Int b(Int n) { assert(n > 0); n }
+Int main() { a(20) + b(22) }
+EOF
+  "$JIANGC" --emit-llvm -o "$work/sites.$padding.ll" "$work/sites.jiang"
+done
+cmp "$work/sites.Int.ll" "$work/sites.Int[6][5].ll"
+test "$(grep '^@\.jiang\.site\.' "$work/sites.Int.ll" | cut -d ' ' -f 1 | sort -u | wc -l)" -eq 2
+grep -Fq 'sites.jiang:2:16' "$work/sites.Int.ll"
+grep -Fq 'sites.jiang:3:16' "$work/sites.Int.ll"
+
 # 求值和运行期共用泛型定义。只在求值时调用的函数和布尔实例都不应发射。
 ct=test/rebuild/run/direct_ir_comptime.jiang
 "$JIANGC" --dump-syntax -o "$work/ct.syntax" "$ct"
