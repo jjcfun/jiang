@@ -2,8 +2,8 @@
 # 独立验证前端边界。完整语言回归仍由 test_rebuild.sh 负责。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export BOOTSTRAP_RELEASE_VERSION="${BOOTSTRAP_RELEASE_VERSION:-0.6.1}"
-export BOOTSTRAP_BIN="${BOOTSTRAP_BIN:-$HOME/.jiang/versions/$BOOTSTRAP_RELEASE_VERSION/bin/jiangc}"
+export BOOTSTRAP_RELEASE_VERSION="${BOOTSTRAP_RELEASE_VERSION:-0.7.0-bootstrap}"
+export BOOTSTRAP_BIN="${BOOTSTRAP_BIN:-$PWD/build/rebuild-0.7/bootstrap/bin/jiangc.next}"
 BUILD_DIR="${BUILD_DIR:-$PWD/build/rebuild-0.7/dev}"
 export JIANGC="$BUILD_DIR/bin/jiangc"
 export TEST_WORK_ROOT="$BUILD_DIR/direct"

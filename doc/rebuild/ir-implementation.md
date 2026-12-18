@@ -1036,9 +1036,9 @@ Shape 的结构兼容性仍待完善。
 目前由宿主显式注册操作和组装流程，尚未接入包依赖自动加载。
 
 ```sh
-BOOTSTRAP_RELEASE_VERSION=0.6.1 bash script/build_rebuild.sh
+BOOTSTRAP_RELEASE_VERSION=0.7.0-bootstrap bash script/build_rebuild.sh
 python3 script/scan_rebuild_syntax.py
-BOOTSTRAP_RELEASE_VERSION=0.6.1 bash script/test_direct_ir.sh
+BOOTSTRAP_RELEASE_VERSION=0.7.0-bootstrap bash script/test_direct_ir.sh
 build/rebuild-0.7/dev/bin/jiangc --dump-syntax test/rebuild/run/direct_ir_forward.jiang
 ```
 
@@ -1206,15 +1206,15 @@ src=test/rebuild/run/comptime_pass_call.jiang
 
 ### 构建与验证
 
-在仓库根目录用 0.6.1 stable 构建并验证独立入口。
+按[开发流程](../develop.md#07-独立入口)构建过渡编译器后，在仓库根目录验证独立入口。
 
 ```bash
-BOOTSTRAP_RELEASE_VERSION=0.6.1 BOOTSTRAP_BIN="$HOME/.jiang/versions/0.6.1/bin/jiangc" bash script/build_rebuild.sh
+BOOTSTRAP_RELEASE_VERSION=0.7.0-bootstrap bash script/build_rebuild.sh
 bash script/test_rebuild.sh
 c=build/rebuild-0.7/dev/bin/jiangc
 "$c" --dump-signatures test/rebuild/run/range.jiang
 "$c" --function sum --dump-core test/rebuild/run/range.jiang
-for stage in ast lang core llvm; do
+for stage in syntax sema core llvm; do
   "$c" "--dump-$stage" test/rebuild/run/calls.jiang
 done
 "$c" --emit-llvm test/rebuild/run/scalars.jiang

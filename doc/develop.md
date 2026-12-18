@@ -3,6 +3,28 @@
 本文记录 Jiang 的自举和验证流程。常规开发使用上一版正式 release 编译器；只有该编译器
 无法直接编译新源码时，才建立一个或多个最小 bootstrap 过渡阶段。
 
+## 0.7 独立入口
+
+0.6.1 在异步循环中可能从错误的局部槽读取已经移入协程帧的数组下标。
+独立入口采用 `0.6.1 stable → 0.7.0-bootstrap next → rebuild`。
+过渡源码固定在 `bootstrap/0.7.0` 的 `3f15b29a`。在主仓库根目录设置
+`BOOTSTRAP_SOURCE` 指向该提交的独立工作树，执行以下命令。
+
+```bash
+export BUILD_DIR="$PWD/build/rebuild-0.7/bootstrap"
+(
+  cd "${BOOTSTRAP_SOURCE:?set BOOTSTRAP_SOURCE to the bootstrap checkout}"
+  BOOTSTRAP_RELEASE_VERSION=0.6.1 BOOTSTRAP_BIN="$HOME/.jiang/versions/0.6.1/bin/jiangc" \
+    COMPILER_BUILD_MODE=release BOOTSTRAP_DEPTH=next VERIFY=none bash script/build_next.sh
+)
+unset BUILD_DIR
+BOOTSTRAP_RELEASE_VERSION=0.7.0-bootstrap bash script/build_rebuild.sh
+bash script/test_direct_ir.sh
+```
+
+过渡编译器位于其他目录时，对构建和验证命令显式指定同一个 `BOOTSTRAP_BIN`。
+独立入口的验证不代替发布前的 next 和 stable 自举。
+
 ## 0.6.1 自举
 
 0.6.1 使用已发布的 0.6.0 stable 自举。0.6.0 需要用普通文件导入语法前端。

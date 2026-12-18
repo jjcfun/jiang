@@ -65,9 +65,9 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 ## 并发执行与结果发布
 
 **目标架构**。目前[文件收集](../../src/compiler/rebuild/inputs.jiang)已支持并发词法扫描，
-[PassManager](../../src/compiler/ir/pass.jiang) 已支持同步与异步 Pass 混排，
+[PassManager](../../src/compiler/ir/pass.jiang) 统一使用异步入口，
 [框架用例](../../test/compiler/ir/framework/run/async_pass.jiang)覆盖同域挂起与恢复。
-正式语义转换仍同步执行，统一的 `RequestManager` 尚未接入。
+签名解析仍串行执行，统一的 `RequestManager` 尚未接入。
 
 ### 执行域与共享状态
 
@@ -84,11 +84,14 @@ Driver 固定本轮输入快照和方言注册表，配置两个 [Domain](../../
 按文件并行扫描和解析，按声明、函数体或实例执行语义检查与下降。一个请求挂起时，
 同文件的其他就绪定义仍可推进。单线程和多线程遵守相同的依赖规则，诊断与产物按稳定的源码和符号顺序合并。
 
-### Pass 按需异步
+### Pass 与执行域
 
-每个 Pass 只实现一个入口，由 `PassManager` 按声明调用。只使用局部 IR 和已备齐输入的转换
-保持同步，例如常量折叠。可能等待其他任务的 Pass 声明为 `async`，即使多数请求会命中缓存。
-调用链上可能挂起的函数也需要支持异步。局部渐进式改写仍可用 Worklist 管理就绪操作。
+`PassManager.run` 和所有自定义 Pass 统一声明为 [不绑定执行域的 `async`](../capability-design.md#默认-domain)。
+Driver 在进入协程运行时时选择 Domain。Pass 沿用调用方的执行域，挂起后在同一域恢复，
+无需为每次调用创建 Task。并发域内的任务仍须独占自己的 Body，同域不保证同一线程。
+
+局部 IR 改写、转换规则、验证和驻留保持同步。只有需要调用异步操作的辅助函数才声明为 `async`。
+Worklist 仍可在一次 Pass 内管理就绪操作。
 
 方言定义请求键、结果和语义规则。例如 `jiang.sema` 提供函数签名请求，`ir.Context` 只提供
 同步的身份与驻留操作。第三方方言复用同一个请求管理器，无需各自维护等待队列。
