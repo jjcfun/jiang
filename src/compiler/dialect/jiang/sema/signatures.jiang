@@ -777,6 +777,22 @@ public struct Index: Movable, Sendable {
             if (binding.exported) { self.plan.publish(owner, binding.name, named); }
             self.plan.changed(ctx, owner, binding.name, binding.exported);
         }
+        self.open_module(ctx, target);
+        if (member == null) {
+            _ edge = ext.Fact.edge(owner, target, binding.exported, binding.flatten(ctx));
+            self.publish_extension(ctx, edge, binding.location);
+        }
+        return null;
+    }
+
+    /// 新发现的文件先取得稳定身份。导入边和函数绑定在整轮预检通过后再发布。
+    public Int discover(Self&! self, ir.Context& ctx, Int file, Int? root) {
+        _ target = self.intern_module(ctx, file, root);
+        self.open_module(ctx, target, false);
+        return target;
+    }
+
+    Void open_module(Self&! self, ir.Context& ctx, Int target, Bool collecting = true) {
         if (target == self.names.scope_count()) {
             // 模块身份独立于首次导入的别名。改名或切换目标时，原模块的声明仍有稳定的父作用域。
             _ anonymous! = std.StringBuilder();
@@ -786,13 +802,8 @@ public struct Index: Movable, Sendable {
             self.names.bind(ctx, scope, target, false, target);
             self.names.open_scope(ctx, scope);
             self.aliases.names.add_scope();
-            self.plan.scope();
+            if (collecting) { self.plan.scope(); }
         }
-        if (member == null) {
-            _ edge = ext.Fact.edge(owner, target, binding.exported, binding.flatten(ctx));
-            self.publish_extension(ctx, edge, binding.location);
-        }
-        return null;
     }
 
     Bool index_conditions(Self&! self, ir.Context& ctx) {
@@ -1596,10 +1607,40 @@ public struct Requests: Movable, Sendable {
         Self&! self, ir.Context& ctx, members.Resolution& resolution, source.FunctionOps ops,
         list.ArrayList<ir.Body>& previous, list.ArrayList<ir.Body>& input
     ) {
+        _ ordered! = list.ArrayList<ir.Body&>(input.len());
+        for Int i in 0..input.len() { ordered.add(input.ref_at(i)); }
+        return self.revise_sources(ctx, resolution, ops, previous, ordered$.ref(), null);
+    }
+
+    /// 普通函数可通过限定路径引用模块。嵌套语法属性中的路径也参与检查，同名局部值保守重查。
+    Bool mentions(ir.Context& ctx, ir.Attribute attr, map.WyHashMap<Int, Bool>& labels) {
+        if (labels.has(attr.index)) { return true; }
+        for arg in ctx.arguments(attr) {
+            if arg is .attribute(child) && Self.mentions(ctx, child, labels) { return true; }
+        }
+        return false;
+    }
+
+    Bool uses_import(ir.Context& ctx, ir.Body& body, map.WyHashMap<Int, Bool>& labels) {
+        for Int i in 0..body.operation_count() {
+            for attr in body.attrs(body.operation(i)) {
+                if (Self.mentions(ctx, attr, labels)) { return true; }
+            }
+        }
+        return false;
+    }
+
+    /// 一次更新可同时更改导入和函数。输入借用未修改的语法与新解析的语法，成功后由加载方移交所有权。
+    public async Bool revise_sources(
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, source.FunctionOps ops,
+        list.ArrayList<ir.Body>& previous, list.ArrayList<ir.Body&>& input, symbols.Import[]&? imports
+    ) {
         _ names = self.index.names$.ref();
         _ slots! = list.ArrayList<ir.Operation>();
         _ forwards! = symbols.ForwardEdits();
-        if (!names.editable_functions(ctx, previous.len(), slots$.mut_ref(), forwards$.mut_ref())) { return false; }
+        symbols.ImportEdit edit = if imports != null { .batch } else { .fixed };
+        if (!self.incremental || !names.editable_functions(ctx, previous.len(), slots$.mut_ref(),
+            forwards$.mut_ref(), edit)) { return false; }
         _ tasks = resolution.ops;
         _ keys! = list.ArrayList<ir.Attribute>();
         _ stale! = list.ArrayList<ir.Symbol>();
@@ -1614,11 +1655,13 @@ public struct Requests: Movable, Sendable {
                 && names.definition(ctx, names.scope_at(owner), ctx.attribute_name(method.name)) is .some(symbol)
                 && names.header(symbol) is .some(old) && old.index == i && names.next(symbol) == null
                 && names.same_header(symbol, item.attrs(item.root())) else { return false; }
-            if (i < input.len() && item.same_structure(input.ref_at(i))) { continue; }
+            if (i < input.len() && (item.root() == input.get(i).root() || item.same_structure(input.get(i)))) {
+                continue;
+            }
             keys.add(tasks.syntax_key(ctx, symbol));
             keys.add(tasks.body_key(ctx, symbol));
             if (i < input.len()) {
-                _ replacement = input.ref_at(i);
+                _ replacement = input.get(i);
                 _ loc = replacement.location(replacement.root());
                 if (loc.source == old.location.source && loc.start == old.location.start
                     && loc.length == old.location.length
@@ -1634,8 +1677,11 @@ public struct Requests: Movable, Sendable {
         if (input.len() > previous.len()) {
             for Int i in previous.len()..input.len() { positions.add(i); }
         }
+        if imports is .some(batch) {
+            if (!forwards.replace_imports(ctx, names, batch, removed$.mut_ref())) { return false; }
+        }
         for i in positions.slice() {
-            _ item = input.ref_at(i);
+            _ item = input.get(i);
             _ loc = item.location(item.root());
             guard names.module_at(loc) is .some(owner) && ops.header(ctx, item) is .some(method)
                 && Self.independent(ctx, method) && duplicate_parameter(ctx, method, loc) == null
@@ -1649,13 +1695,41 @@ public struct Requests: Movable, Sendable {
             keys.add(tasks.body_key(ctx, symbol));
             keys.add(tasks.signature_key(ctx, symbol));
         }
-        if (!forwards.plan(ctx, names, removed$.ref(), targets$.ref(), updates.slice())) { return false; }
+        if (imports != null) {
+            _ all! = list.ArrayList<Header>(input.len());
+            Int cursor! = 0;
+            for Int i in 0..input.len() {
+                if (cursor < updates.len() && updates.get(cursor).index == i) {
+                    all.add(updates.get(cursor));
+                    cursor += 1;
+                } else {
+                    _ retained = names.function_headers()[i];
+                    if (targets.has(retained.symbol.index)) { return false; }
+                    targets.set(retained.symbol.index, true);
+                    all.add(retained);
+                }
+            }
+            if (!forwards.plan(ctx, names, removed$.ref(), targets$.ref(), all.slice())) { return false; }
+            _ modules! = map.WyHashMap<Int, Bool>();
+            forwards.affected(names, modules$.mut_ref());
+            _ labels! = map.WyHashMap<Int, Bool>();
+            forwards.changed_names(ctx, labels$.mut_ref());
+            for header in names.function_headers() {
+                if (modules.has(header.owner) && header.index < input.len()
+                    && (previous.ref_at(header.index).root() == input.get(header.index).root()
+                        || previous.ref_at(header.index).same_structure(input.get(header.index)))
+                    && Self.uses_import(ctx, input.get(header.index), labels$.ref())) {
+                    keys.add(tasks.body_key(ctx, header.symbol));
+                }
+            }
+        } else if (!forwards.plan(ctx, names, removed$.ref(), targets$.ref(), updates.slice())) { return false; }
         return resolution.shared.update(keys.slice(), {
-            [ref! self, ctx, resolution, input, ref slots, ref updates, ref stale, ref! forwards] =>
-            if (!resolution.with_declarations<Bool>({ [ctx, stale, updates] data =>
-                data.graph.edit_signatures(ctx, data.paths, stale.slice(), updates.slice())
+            [ref! self, ctx, resolution, input, imports, ref slots, ref updates, ref stale, ref! forwards] =>
+            if (!resolution.with_declarations<Bool>({ [ctx, stale, updates, imports] data =>
+                data.graph.edit_signatures(ctx, data.paths, stale.slice(), updates.slice(), imports)
             })) { return false; }
-            self.index.names.edit_functions(ctx, slots.slice(), updates.slice(), input, forwards);
+            self.index.names.edit_functions(ctx, slots.slice(), updates.slice(), input, forwards, imports);
+            if (imports != null) { assert(self.index.restore_extensions(ctx)); }
             true
         });
     }
