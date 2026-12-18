@@ -336,10 +336,46 @@ struct Slot: Copyable, Sendable {
 
 /// 一次结构编辑中受通配导入影响的转发操作。重导出沿反向导入边传播，冲突必须在撤销旧名字前发现。
 public struct ForwardEdits: Movable {
-    list.ArrayList<(Int, Int, Bool)> edges! = list.ArrayList<(Int, Int, Bool)>();
+    list.ArrayList<(Int, Int, Bool, Bool, ir.Operation)> edges!
+        = list.ArrayList<(Int, Int, Bool, Bool, ir.Operation)>();
     list.ArrayList<ir.Symbol> existing! = list.ArrayList<ir.Symbol>();
     list.ArrayList<ir.Operation> free! = list.ArrayList<ir.Operation>();
     list.ArrayList<(ir.Symbol, Binding)> additions! = list.ArrayList<(ir.Symbol, Binding)>();
+
+    public Bool rename(
+        Self&! self, ir.Context& ctx, Symbols& names, Int owner, source.Alias prior, Int old,
+        source.Alias next, Int target
+    ) {
+        _ scope = names.scope_at(owner);
+        guard names.definition(ctx, scope, ctx.attribute_name(prior.name)) is .some(previous)
+            && names.module_of(previous) == old && names.is_public(previous) == prior.exported
+            && ctx.intern_symbol(scope, ctx.attribute_name(next.name)) is .some(symbol)
+            && (previous == symbol || !names.primary(symbol, owner)) else { return false; }
+        self.existing.clear();
+        if (previous == symbol && old == target && prior.exported == next.exported) { return true; }
+        // 公开模块名经通配导入转发时，还需要传播模块本身的别名。
+        for edge in self.edges.slice() {
+            if (next.exported && edge[3] && edge[1] == owner) { return false; }
+        }
+        self.existing.add(previous);
+        self.additions.add((symbol, Binding(owner = owner, exported = next.exported, module_index = target)));
+        return true;
+    }
+
+    /// 直接使用名字的模块和通过具名路径访问这些模块的调用方均需重新检查。
+    public Void affected(self, Symbols& names, map.WyHashMap<Int, Bool>&! modules) {
+        for symbol in self.existing.slice() { modules.set(names.owner(symbol), true); }
+        for addition in self.additions.slice() { modules.set(addition[1].owner, true); }
+        Bool changed! = true;
+        while changed {
+            changed = false;
+            for edge in self.edges.slice() {
+                if (edge[3] || !modules.has(edge[1]) || modules.has(edge[0])) { continue; }
+                modules.set(edge[0], true);
+                changed = true;
+            }
+        }
+    }
 
     public Bool plan(
         Self&! self, ir.Context& ctx, Symbols& names, map.WyHashMap<Int, Bool>& removed,
@@ -359,7 +395,7 @@ public struct ForwardEdits: Movable {
                 cursor += 1;
                 for edge in self.edges.slice() {
                     _ owner = edge[0];
-                    if (edge[1] != target || owner == header.owner) { continue; }
+                    if (!edge[3] || edge[1] != target || owner == header.owner) { continue; }
                     guard ctx.intern_symbol(names.scope_at(owner), ctx.symbol_name(origin)) is .some(symbol)
                         && !targets.has(symbol.index) else { return false; }
                     if seen.get(symbol.index) is .some(found) {
@@ -386,10 +422,25 @@ public struct ForwardEdits: Movable {
         for Int i in 0..self.existing.len() {
             _ symbol = self.existing.get(i);
             if (!removed.has(names.original(symbol).index)) { continue; }
+            if seen.get(symbol.index) is .some(index) {
+                _ next = self.additions.get(index$.get())[1];
+                if (next.original == names.original(symbol) && next.exported == names.is_public(symbol)) {
+                    seen.remove(symbol.index);
+                    continue;
+                }
+            }
             self.existing.set(retained, symbol);
             retained += 1;
         }
         self.existing.truncate(retained);
+        Int count! = 0;
+        for Int i in 0..self.additions.len() {
+            _ pair = self.additions.get(i);
+            if (!seen.has(pair[0].index)) { continue; }
+            self.additions.set(count, pair);
+            count += 1;
+        }
+        self.additions.truncate(count);
         return true;
     }
 }
@@ -410,7 +461,7 @@ public struct Symbols: Movable, Sendable {
     public Int? prelude_module(self) { return if self.prelude.empty() { null } else { self.prelude.get(0).owner }; }
     public Prelude[]& implicit_modules(self) { return self.prelude.slice(); }
 
-    /// 同一文件的多个别名都可导入，只有首次确定的那个符号承载该文件的声明。
+    /// 同一文件的多个别名共享一个声明作用域。
     public Void open_scope(Self&! self, ir.Context& ctx, ir.Symbol symbol) {
         _ value! = self.binding(symbol)$.some();
         assert(value.module_index == self.scopes.len() && value.original == null);
@@ -796,7 +847,7 @@ public struct Symbols: Movable, Sendable {
             if (kind == unit.extension_binding) {
                 guard ext.decode(ctx, kind, attrs) is .some(fact)
                     && fact is .edge(owner, target, exported, flatten) else { return false; }
-                if (flatten) { forwards.edges.add((owner, target, exported)); }
+                forwards.edges.add((owner, target, exported, flatten, op));
                 continue;
             }
             guard kind == unit.binding && Binding.decode(ctx, d, attrs[0]) is .some(symbol, value)
@@ -809,23 +860,53 @@ public struct Symbols: Movable, Sendable {
         return slots.len() >= count;
     }
 
+    public Header[]& function_headers(self) { return self.functions.items.slice(); }
+
+    /// 同一模块可以有多条通配边。位置和原目标共同标识本轮替换的语句。
+    public ir.Operation? replace_edge(
+        self, ir.Context& ctx, ForwardEdits&! forwards, Int owner, source.Alias prior, Int old,
+        source.Alias next, Int target
+    ) {
+        guard self.declarations is .some(ref _ unit) else { return null; }
+        ir.Operation? result! = null;
+        for Int i in 0..forwards.edges.len() {
+            _ edge = forwards.edges.get(i);
+            if (edge[0] != owner || edge[1] != old || edge[2] != prior.exported
+                || edge[3] != prior.flatten(ctx)) { continue; }
+            _ loc = unit.graph.location(edge[4]);
+            if (loc.source != prior.location.source || loc.start != prior.location.start
+                || loc.length != prior.location.length) { continue; }
+            if (result != null) { return null; }
+            result = edge[4];
+            forwards.edges.set(i, (owner, target, next.exported, next.flatten(ctx), edge[4]));
+        }
+        return result;
+    }
+
+    public Void write_edge(Self&! self, ir.Context& ctx, ir.Operation op, ext.Fact fact,
+        ir.Location loc, ForwardEdits&! forwards
+    ) {
+        _ dirty! = map.WyHashMap<Int, Bool>();
+        _ blocks! = list.ArrayList<ir.Block>();
+        self.withdraw(ctx, forwards, dirty$.mut_ref(), blocks$.mut_ref());
+        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
+        _ kind = unit.extension_binding;
+        ir.Attribute[1] attrs = [ext.encode(ctx, ctx.signature(kind).dialect, fact)$.some()];
+        assert(unit.graph.refine(ctx, op, kind, attrs[..]));
+        unit.graph.set_location(op, loc);
+        if (!dirty.has(unit.block.index)) { blocks.add(unit.block); dirty.set(unit.block.index, true); }
+        self.forward_updates(ctx, forwards, dirty$.mut_ref(), blocks$.mut_ref());
+    }
+
     /// 只在预检整组通过后调用。先撤回旧符号，最后一次性刷新受影响的块。
     public Void edit_functions(
         Self&! self, ir.Context& ctx, ir.Operation[]& slots, Header[]& updates,
         list.ArrayList<ir.Body>& input, ForwardEdits&! forwards
     ) {
-        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
         _ dirty! = map.WyHashMap<Int, Bool>();
         _ blocks! = list.ArrayList<ir.Block>();
-        for symbol in forwards.existing.slice() {
-            _ op = unit.graph.operation(self.bindings.get(symbol.index)$.some().operation);
-            self.bindings.set(symbol.index, null);
-            _ block = unit.graph.parent_block(op)$.some();
-            if (!dirty.has(block.index)) { dirty.set(block.index, true); blocks.add(block); }
-            ir.Attribute[0] empty = [];
-            assert(unit.graph.refine(ctx, op, unit.vacant_import, empty[..]));
-            forwards.free.add(op);
-        }
+        self.withdraw(ctx, forwards, dirty$.mut_ref(), blocks$.mut_ref());
+        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
         list.ArrayList<Header>&! items = self.functions.items$.mut_ref();
         for header in updates {
             if (header.index < items.len()) { self.bindings.set(items.get(header.index).symbol.index, null); }
@@ -859,6 +940,31 @@ public struct Symbols: Movable, Sendable {
             while self.bindings.len() <= symbol.index { self.bindings.add(null); }
             self.bindings.set(symbol.index, Slot(operation = op.index, value = value, header = header.index));
         }
+        self.forward_updates(ctx, forwards, dirty$.mut_ref(), blocks$.mut_ref());
+    }
+
+    Void withdraw(
+        Self&! self, ir.Context& ctx, ForwardEdits&! forwards,
+        map.WyHashMap<Int, Bool>&! dirty, list.ArrayList<ir.Block>&! blocks
+    ) {
+        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
+        for symbol in forwards.existing.slice() {
+            _ op = unit.graph.operation(self.bindings.get(symbol.index)$.some().operation);
+            self.bindings.set(symbol.index, null);
+            _ block = unit.graph.parent_block(op)$.some();
+            if (!dirty.has(block.index)) { dirty.set(block.index, true); blocks.add(block); }
+            ir.Attribute[0] empty = [];
+            assert(unit.graph.refine(ctx, op, unit.vacant_import, empty[..]));
+            forwards.free.add(op);
+        }
+    }
+
+    Void forward_updates(
+        Self&! self, ir.Context& ctx, ForwardEdits&! forwards,
+        map.WyHashMap<Int, Bool>&! dirty, list.ArrayList<ir.Block>&! blocks
+    ) {
+        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
+        _ d = ctx.signature(unit.binding).dialect;
         for addition in forwards.additions.slice() {
             _ symbol = addition[0];
             _ value = addition[1];
@@ -1097,7 +1203,11 @@ public struct Symbols: Movable, Sendable {
 
     /// 声明操作决定名字是否存在。重载的后续项只能沿首项的重载链访问。
     public ir.Symbol? definition(self, ir.Context& ctx, ir.Symbol? scope, UInt8[]& name) {
-        guard self.find(ctx, scope, name) is .some(symbol)
+        ir.Symbol? parent! = scope;
+        if scope is .some(alias_id) && self.module_of(alias_id) is .some(module_id) {
+            parent = self.scope_at(module_id);
+        }
+        guard self.find(ctx, parent, name) is .some(symbol)
             && !self.bindings.get(symbol.index)$.some().secondary else { return null; }
         return symbol;
     }
