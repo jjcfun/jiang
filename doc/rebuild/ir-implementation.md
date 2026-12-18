@@ -43,7 +43,33 @@ Driver.lower → stages.resolve_item / FunctionPass → sema.Requests
 [重查测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖错误与删除调用后的失效，
 [扩展用例](../../test/rebuild/run/direct_ir_dispatch_recheck.jiang)对照编译期与运行期的默认实参。
 
-**剩余偏差**　类型准备仍持图锁，函数转换仍独占 Requests 中的类型绑定、Trait 实现证据和增长检查。
+### P0 Trait 方法选择
+
+```text
+Requests.implementation → 核对需求与实现的签名
+    → Resolution.record_method → 解析图的 method_binding
+
+applications.find_witness → Resolution.method → 查找目标声明，返回其签名
+    → Witness.bind → 锁外绑定接收者和方法泛型实参
+```
+
+解析图以需求和实现方的符号对索引方法选择，索引只保存操作句柄。目标签名通过图的作用域索引读取。
+调用检查、泛型约束传播、常量求值和实例规划共用同一条查询路径。源码绑定图不再追加方法选择。
+[方法绑定测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖缺失签名、跨域重复提交、冲突和删除后重建。
+[默认实参辅助函数](../../test/rebuild/run/direct_ir_tdefault_args.jiang)也能使用 `Self`。
+声明登记与实例规划共用 `Header.is_method`，避免将这类函数当作协议要求分派。
+
+### P0 语义模块依赖
+
+- [生命周期契约](../../src/compiler/dialect/jiang/ownership/types/lifetime.jiang)定义路径、来源与目标、排序和验证。
+  [签名推导](../../src/compiler/dialect/jiang/sema/life.jiang)解释 Jiang 的缺省规则和 `@life`。闭包和借用检查直接读取契约。
+- [数值检查](../../src/compiler/dialect/jiang/sema/numeric.jiang)通过 `control.require` 生成失败分支，独立于函数体的值合流和字段访问。
+- [数组索引](../../src/compiler/dialect/jiang/sema/arrays.jiang)只依赖通用诊断结构，无需导入类型解析模块。
+
+`sema` 包内的文件导入已无环。语义依赖仍允许递归，由签名和类型请求处理。
+
+**剩余偏差**　类型准备仍持图锁，函数转换仍独占 Requests 中的类型绑定、扩展匹配和增长检查。
+方法接收者仍在首次解析签名时写入声明头。方法索引随解析图整体重建，尚未支持跨版本局部失效。
 约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。Driver 仍处理布局重试。
 core 和 LLVM 使用 PassManager，前端仍直接调用 FunctionPass。
 后续按[数据所有权与重构顺序](incremental.md#数据所有权与重构顺序)推进。
@@ -136,7 +162,7 @@ Driver 从入口文件和完整引入的核心协议、扩展出发，沿实际�
 [嵌套调用](../../test/rebuild/run/associated_evidence.jiang)按需沿绑定查找，递归路径只展开每组选择一次。
 泛型转发沿被调形参的约束筛选关联项实现，仅传递外层实例已经选定的实现。调用点已有的选择优先。
 `jiang.sema.method_binding` 记录 Trait 需求、实现方及目标方法三个符号。默认实现以需求自身为目标。
-[恢复方法绑定](../../test/rebuild/run/method_bindings.jiang)时从解析图已有的签名和声明头重建索引，不发起新请求。
+[恢复方法绑定](../../test/rebuild/run/method_bindings.jiang)时从解析图操作重建索引并校验引用的签名，不发起新请求。
 `--dump-resolution` 在复核实例约束前重建该索引。调用点的扩展重选单独按所属函数、实例和操作编号查找，源码位置只用于诊断。
 当前 `sema.Index` 和 `sema.Requests` 仍保存其他语义状态，尚未全部迁到操作和可重建的索引。
 [PassManager](../../src/compiler/ir/pass.jiang) 已支持按根操作顺序运行转换和自定义 Pass。

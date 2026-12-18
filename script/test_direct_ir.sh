@@ -928,6 +928,14 @@ grep -Fq 'jiang.syntax.invoke_member(' "$work/chain"
 "$JIANGC" --dump-resolution -o "$work/factory" test/rebuild/run/trait_static.jiang
 grep -F 'core.generic.declaration<' "$work/factory" | grep -Fq '@Factory::@make::@Self'
 
+# 同一扩展可以使用记录方法、扩展方法或协议默认方法。重建后每项只保留一个选择。
+"$JIANGC" --dump-resolution -o "$work/bindings.ir" test/rebuild/run/method_bindings.jiang
+grep -F 'jiang.sema.method_binding()' "$work/bindings.ir" | grep -F '@Read::@' > "$work/read.methods"
+test "$(wc -l < "$work/read.methods")" -eq 3
+grep -F '@Read::@value,' "$work/read.methods" | grep -Fq '#jiang.sema.symbol<@<types>::@Box::@value>'
+grep -F '@Read::@twice,' "$work/read.methods" | grep -Fq '#jiang.sema.symbol<@<types>::@Read::@twice>'
+grep -F '@Read::@offset,' "$work/read.methods" | grep -Eq '#jiang.sema.symbol<@<types>::@<extend\.[0-9]+>::@offset>'
+
 methods=test/rebuild/run/direct_ir_method_dispatch.jiang
 "$JIANGC" --dump-sema -o "$work/methods.sema" "$methods"
 grep -F 'jiang.sema.call(' "$work/methods.sema" | grep -F '@Value::@get' | grep -Fq '!core.generic.type<@read::@T>'

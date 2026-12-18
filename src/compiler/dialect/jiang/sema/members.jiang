@@ -170,6 +170,20 @@ Void write_external(
     graph.append(ctx, block, ops.external, none[..], loc, attrs[..]);
 }
 
+// 复合键区分重载和不同扩展。目标仅引用已发布的声明，不复制签名。
+Int verify_method(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    _ d = ctx.signature(op).dialect;
+    guard attrs.length == 2 && ctx.dialect_of(attrs[0]).index == d.index
+        && ctx.dialect_of(attrs[1]).index == d.index && string.equal(ctx.attribute_name(attrs[0]), "method_binding")
+        && string.equal(ctx.attribute_name(attrs[1]), "symbol") else { return 1; }
+    _ key = ctx.arguments(attrs[0]);
+    _ value = ctx.arguments(attrs[1]);
+    guard key.length == 2 && key[0] is .symbol_ref(requirement) && key[1] is .symbol_ref(_)
+        && value.length == 1 && value[0] is .symbol_ref(target)
+        && ctx.scope(requirement) != null && ctx.scope(target) != null else { return 2; }
+    return 0;
+}
+
 /// 声明操作、根块和链接作用域共用同一份存储。独占写入期间，其他任务仍可订阅请求表。
 public struct DeclarationGraph: Movable, Sendable {
     public ir.Body body!;
@@ -284,6 +298,34 @@ public struct Resolution: Movable, Sendable {
         return Resolution(ops = ops, state = new Mutex<Declarations>(data));
     }
 
+    public ir.Attribute? method(self, ir.Context& ctx, ir.Symbol requirement, ir.Symbol provider) {
+        return self.state.with_lock<ir.Attribute?>({ [ctx, requirement, provider] data =>
+            _ key = data.method_key(ctx, requirement, provider);
+            guard data.methods.get(key.index) is .some(op) else { return null; }
+            data.method_signature(ctx, op$.get())
+        });
+    }
+
+    /// 并行检查命中同一实现时只发布一次。旧签名或不同目标不能覆盖已有绑定。
+    public Bool record_method(
+        self, ir.Context& ctx, ir.Symbol requirement, ir.Symbol provider, ir.Attribute signature, ir.Location loc
+    ) {
+        return self.state.with_lock<Bool>({ [ctx, requirement, provider, signature, loc] data =>
+            _ key = data.method_key(ctx, requirement, provider);
+            if data.methods.get(key.index) is .some(op) { return data.method_signature(ctx, op$.get()) == signature; }
+            guard func.symbol(ctx, signature) is .some(target)
+                && data.graph.lookup_signature(ctx, target) == signature
+                && data.graph.lookup_signature(ctx, requirement) != null else { return false; }
+            ir.Parameter[1] args = [.symbol_ref(target)];
+            ir.Attribute[2] attrs = [key, ctx.attribute(ctx.dialect_of(key), "symbol", args[..])];
+            if (ctx.validate(data.method_binding, attrs[..]) != 0) { return false; }
+            ir.Value[0] empty = [];
+            _ op = data.graph.body.append(ctx, data.graph.block, data.method_binding, empty[..], loc, attrs[..]);
+            data.methods.set(key.index, op);
+            true
+        });
+    }
+
     public Bool uses_default(self, Int index) {
         return self.state.with_lock<Bool>({ [index] data => data.defaults.users.has(index) });
     }
@@ -350,6 +392,19 @@ public struct Declarations: Movable, Sendable {
 
     public Void publish_checks(Self&! self, ir.Context& ctx, checks.Batch&! batch) {
         self.obligations.publish(ctx, self.graph.body$.mut_ref(), self.graph.block, self.obligation, batch);
+    }
+
+    ir.OperationName method_binding;
+    map.WyHashMap<Int, ir.Operation> methods! = map.WyHashMap<Int, ir.Operation>();
+
+    ir.Attribute method_key(self, ir.Context& ctx, ir.Symbol requirement, ir.Symbol provider) {
+        ir.Parameter[2] args = [.symbol_ref(requirement), .symbol_ref(provider)];
+        return ctx.attribute(ctx.signature(self.method_binding).dialect, "method_binding", args[..]);
+    }
+
+    ir.Attribute? method_signature(Self&! self, ir.Context& ctx, ir.Operation op) {
+        guard ctx.arguments(self.graph.body.attrs(op)[1])[0] is .symbol_ref(target) else { return null; }
+        return self.graph.lookup_signature(ctx, target);
     }
 
     ir.OperationName extension_call;
@@ -484,6 +539,7 @@ public struct Declarations: Movable, Sendable {
         _ owners! = map.WyHashMap<Int, Bool>();
         _ defaults! = calls.DefaultDependencies();
         _ obligations! = checks.Index();
+        _ methods! = map.WyHashMap<Int, ir.Operation>();
         _ fresh! = map.WyHashMap<Int, ir.Operation>();
         // erase 压缩存储后，旧入口块和操作句柄都不再属于当前图。
         _ root = self.graph.body.root();
@@ -494,6 +550,16 @@ public struct Declarations: Movable, Sendable {
             _ kind = self.graph.body.name(op);
             if (kind == self.obligation) {
                 if (!obligations.restore(ctx, self.graph.body$.ref(), op)) { return false; }
+                continue;
+            }
+            if (kind == self.method_binding) {
+                _ attrs = self.graph.body.attrs(op);
+                if (ctx.validate(kind, attrs) != 0) { return false; }
+                _ key = attrs[0];
+                guard !methods.has(key.index) && ctx.arguments(key)[0] is .symbol_ref(requirement)
+                    && self.graph.lookup_signature(ctx, requirement) != null
+                    && self.method_signature(ctx, op) != null else { return false; }
+                methods.set(key.index, op);
                 continue;
             }
             if (kind == self.extension_call) {
@@ -559,6 +625,7 @@ public struct Declarations: Movable, Sendable {
         self.owners = owners;
         self.defaults = defaults;
         self.obligations = obligations;
+        self.methods = methods;
         return true;
     }
 
@@ -627,11 +694,14 @@ public struct Declarations: Movable, Sendable {
         _ tasks = declarations.Ops.define(ctx, d);
         _ implements = constraints.define_implementation(ctx, d);
         _ matcher = inference.TypeMatcher.define(ctx, d);
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> method = verify_method;
+        _ selected = ctx.intern_operation(d, "method_binding", .effectful, empty[..], empty[..],
+            verifier = method)$.some();
         _ tree = DeclarationGraph(body = graph, block = block, ops = tasks);
         return Declarations(graph = tree, paths = paths, receiver = receiver,
             matcher = matcher, calls = calls.Ops.define(ctx, d), overloads = overload.Ops.define(ctx, d),
             member = member, candidates = candidates, implements = implements,
-            obligation = checks.define(ctx, d),
+            obligation = checks.define(ctx, d), method_binding = selected,
             extension_call = dispatch.define_site(ctx, d), default_use = calls.define_default_use(ctx, d),
             refinement = constraints.define_refinement(ctx, d),
             trait_decl = constraints.define_trait(ctx, d), associated_decl = constraints.define_associated(ctx, d));
@@ -648,6 +718,7 @@ public struct Declarations: Movable, Sendable {
                 || name == self.paths.request || name == self.paths.bound || name == self.graph.ops.layout_constant
                 || name == self.graph.ops.namespace || name == self.graph.ops.request || name == self.graph.ops.declared
                 || name == self.extension_call || name == self.default_use || name == self.obligation
+                || name == self.method_binding
                 || self.calls.contains(name) || self.overloads.contains(name)
                 || name == self.trait_decl || name == self.associated_decl || name == self.refinement
                 || name == self.implements || name == self.matcher.op) { return op; }

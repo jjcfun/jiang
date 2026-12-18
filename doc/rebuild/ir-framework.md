@@ -78,6 +78,9 @@ Driver 无需检查方言的等待状态或重新调用失败的 Pass。
 | `core.arith`、`core.aggregate`、`core.mem` | 数值、聚合值和内存访问 |
 | `llvm` | 可导出为 LLVM IR 的目标操作 |
 
+同一方言的操作定义、分析和转换可以分模块实现。生命周期契约由所有权方言提供共享表示，
+`jiang.sema` 按源码推导契约，`jiang.ownership` 根据契约检查调用。只有需要独立表达和验证的语义才引入新方言。
+
 ## 按需语义分析与下降
 
 Pass 从选定操作出发分析或改写 IR。Trait 声明操作的静态性质，Interface 提供可查询的行为。
