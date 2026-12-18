@@ -179,13 +179,25 @@ configure_sanitizer() {
   fi
 }
 
+load_sdk_args() {
+  local arg
+  sdk_args=()
+  while IFS= read -r arg; do
+    if [ -n "$arg" ]; then sdk_args+=("$arg"); fi
+  done <<< "$TEST_SDK_ARGS"
+}
+
 collect_llvm_link_args() {
   local arg
+  # 超时模式会重新启动脚本，子进程沿用父进程解析的 SDK 参数。
+  TEST_SDK_ARGS="$(jiang_macos_sdkroot_link_args)"
+  export TEST_SDK_ARGS
+  load_sdk_args
   for arg in \
     $("$LLVM_CONFIG" --link-static --ldflags) \
     $("$LLVM_CONFIG" --link-static --libs all) \
     $("$LLVM_CONFIG" --link-static --system-libs) \
-    $(jiang_macos_sdkroot_link_args) \
+    ${sdk_args[@]+"${sdk_args[@]}"} \
     $(jiang_llvm_cxx_runtime_link_args)
   do
     llvm_link_args+=("$arg")
@@ -533,8 +545,6 @@ run_release_case() {
   local build_log="$work_dir/build.out"
   local run_log="$work_dir/run.out"
   local companion_link_args=()
-  local companion_compile_args=()
-  local sdk_arg
   local build_started=$SECONDS
   local build_time
   local run_started
@@ -544,10 +554,7 @@ run_release_case() {
   local temp_dir
 
   if [ -f "$companion" ]; then
-    while IFS= read -r sdk_arg; do
-      companion_compile_args+=("$sdk_arg")
-    done < <(jiang_macos_sdkroot_link_args)
-    if ! "$LLVM_CLANG" ${companion_compile_args[@]+"${companion_compile_args[@]}"} \
+    if ! "$LLVM_CLANG" ${sdk_args[@]+"${sdk_args[@]}"} \
       -c "$companion" -o "$companion_object" >"$companion_log" 2>&1; then
       echo "FAIL release-run $source companion compile failed"
       print_log_prefix "$companion_log"
@@ -957,6 +964,7 @@ run_internal_case() {
   llvm_link_args=()
   jiang_llvm_link_args=()
   configure_sanitizer
+  load_sdk_args
   load_arg_file "$LINK_ARGS_FILE" llvm
   load_arg_file "$JIANG_LINK_ARGS_FILE" jiang
   cd "$ROOT_DIR"
