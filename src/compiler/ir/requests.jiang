@@ -1,0 +1,190 @@
+#doc(module)
+    一个输入快照内共享按需计算的属性。认领、订阅和发布在短临界区中完成，
+    恢复协程前先移走等待者，方言计算始终在临界区外执行。
+#end
+alias s = import "./schema.jiang";
+alias map = import "../support/map.jiang";
+alias list = import "../support/list.jiang";
+
+// 不同会话可能驻留出相同编号。只在创建管理器时分配一次身份。
+Atomic<Int> identities = Atomic<Int>(0);
+
+Int next_identity() {
+    Int id! = identities.get(.relaxed);
+    while !identities.compare_and_set(id, id + 1, .relaxed, .relaxed) { id = identities.get(.relaxed); }
+    return id;
+}
+
+/// 只有首次认领返回生产凭据。放弃后，同一请求可以由新尝试接管。
+public struct Attempt: Copyable, Sendable {
+    Int manager;
+    s.Attribute key;
+    Int generation;
+}
+
+public enum Claim: Copyable, Sendable {
+    produce(Attempt attempt),
+    ready(s.Attribute value),
+    failed,
+    cycle,
+}
+
+Claim answer(s.Attribute? result) {
+    if result is .some(value) { return .ready(value); }
+    return .failed;
+}
+
+alias Consumer = coroutine.Continuation<Claim>;
+
+struct Resume: Movable {
+    Consumer consumer;
+    Claim result;
+}
+
+enum Decision: Copyable {
+    immediate(Claim result),
+    subscribe(Int id),
+}
+
+enum Slot: Movable {
+    completed(Claim result),
+    registering,
+    waiting(Consumer consumer),
+}
+
+struct Entry: Movable {
+    Int generation;
+    s.Attribute? value! = null;
+    list.ArrayList<Int> subscribers! = list.ArrayList<Int>();
+}
+
+struct Registry: Movable {
+    Int identity = next_identity();
+    Int sequence! = 0;
+    map.WyHashMap<Int, Entry> entries! = map.WyHashMap<Int, Entry>();
+    map.WyHashMap<Int, Slot> slots! = map.WyHashMap<Int, Slot>();
+
+    // 同一生产协程顺序等待。不同调用方可以同时订阅同一结果。
+    map.WyHashMap<Int, Int> waits! = map.WyHashMap<Int, Int>();
+    map.WyHashMap<Int, Int> parents! = map.WyHashMap<Int, Int>();
+
+    Bool active(self, Attempt owner) {
+        guard owner.manager == self.identity && !self.waits.has(owner.generation)
+            && self.entries.get(owner.key.index) is .some(e) else { return false; }
+        return e.generation == owner.generation && e.value == null;
+    }
+
+    Bool recursive(self, Int caller, Int target) {
+        Int cursor! = target;
+        while cursor != caller {
+            guard self.waits.get(cursor) is .some(next) else { return false; }
+            cursor = next$.get();
+        }
+        return true;
+    }
+
+    Void link(Self&! self, Attempt? parent, Int target, Int id) {
+        if parent is .some(owner) {
+            self.waits.set(owner.generation, target);
+            self.parents.set(id, owner.generation);
+        }
+    }
+
+    Void unlink(Self&! self, Int id) {
+        if self.parents.take(id) is .some(parent) { self.waits.remove(parent); }
+    }
+
+    Decision claim(Self&! self, s.Attribute key, Attempt? parent) {
+        if parent is .some(caller) && !self.active(caller) { return .immediate(.failed); }
+        if self.entries.get_mut(key.index) is .some(entry) {
+            if entry.value is .some(value) { return .immediate(.ready(value)); }
+            _ target = entry.generation;
+            if parent is .some(owner) && self.recursive(owner.generation, target) { return .immediate(.cycle); }
+            self.sequence += 1;
+            entry.subscribers.add(self.sequence);
+            self.link(parent, target, self.sequence);
+            self.slots.set(self.sequence, .registering);
+            return .subscribe(self.sequence);
+        }
+        self.sequence += 1;
+        self.link(parent, self.sequence, self.sequence);
+        self.entries.set(key.index, Entry(generation = self.sequence));
+        _ ticket = Attempt(manager = self.identity, key = key, generation = self.sequence);
+        return .immediate(.produce(ticket));
+    }
+
+    // 在安装取消处理器之前先预留订阅。若发布先到，就由订阅者取走完成记录。
+    Resume? subscribe(Self&! self, Int id, Consumer consumer) {
+        guard self.slots.take(id) is .some(slot) else {
+            return Resume(consumer = consumer, result = .failed);
+        }
+        if slot is .completed(value) { return Resume(consumer = consumer, result = value); }
+        self.slots.set(id, .waiting(consumer));
+        return null;
+    }
+
+    Consumer? detach(Self&! self, Int id) {
+        self.unlink(id);
+        if self.slots.take(id) is .some(slot) && slot$.move() is .waiting(consumer) { return consumer; }
+        return null;
+    }
+
+    list.ArrayList<Consumer>? finish(Self&! self, Attempt attempt, s.Attribute? result) {
+        _ key = attempt.key.index;
+        if (!self.active(attempt)) { return null; }
+        self.unlink(attempt.generation);
+        Entry&! entry = self.entries.get_mut(key)$.some();
+        _ ids = entry.subscribers.take();
+        entry.value = result;
+        if (result == null) { self.entries.remove(key); }
+        _ wake! = list.ArrayList<Consumer>(ids.len());
+        for id in ids.slice() {
+            self.unlink(id);
+            guard self.slots.take(id) is .some(slot) else { continue; }
+            if slot$.move() is .waiting(consumer) { wake.add(consumer); }
+            else { self.slots.set(id, .completed(answer(result))); }
+        }
+        return wake;
+    }
+}
+
+// 表只持有自有存储、整数、属性句柄和可跨域恢复的 continuation。
+unsafe extend Registry: Sendable;
+
+public struct RequestManager: Movable, Sendable {
+    Mutex<Registry>^ registry = new Mutex<Registry>(Registry());
+
+    Void cancel(self, Int id) {
+        _ removed = self.registry.with_lock<Consumer?>({ [id] state => state.detach(id) });
+        if removed$.move() is .some(consumer) { consumer.resume(.failed); }
+    }
+
+    /// 生产者递归请求时传入自己的凭据。认领子请求后，先完成子请求再继续父请求。
+    public async Claim request(self, s.Attribute key, Attempt? parent = null) {
+        _ first = self.registry.with_lock<Decision>({ [key, parent] state => state.claim(key, parent) });
+        if first is .immediate(answer) { return answer; }
+        guard first is .subscribe(id) else { return .failed; }
+        return coroutine.suspend({ [ref self, id] consumer =>
+            consumer.on_cancel({ [ref self, id] => self.cancel(id); });
+            _ immediate = self.registry.with_lock<Resume?>({ [id, consumer] state =>
+                state.subscribe(id, consumer)
+            });
+            if immediate$.move() is .some(item) { item.consumer.resume(item.result); }
+        });
+    }
+
+    /// 空结果放弃本轮尝试，通知所有订阅者，允许下一次请求重新计算。
+    public Bool finish(self, Attempt attempt, s.Attribute? result) {
+        _ completed = self.registry.with_lock<list.ArrayList<Consumer>?>({ [attempt, result] state =>
+            state.finish(attempt, result)
+        });
+        guard completed$.move() is .some(consumers) else { return false; }
+        _ wake! = consumers$.move();
+        _ response = answer(result);
+        while !wake.empty() {
+            _ consumer = wake.pop();
+            consumer.resume(response);
+        }
+        return true;
+    }
+}

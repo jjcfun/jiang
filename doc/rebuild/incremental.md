@@ -67,7 +67,14 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 **目标架构**。目前[文件收集](../../src/compiler/rebuild/inputs.jiang)已支持并发词法扫描，
 [PassManager](../../src/compiler/ir/pass.jiang) 统一使用异步入口，
 [框架用例](../../test/compiler/ir/framework/run/async_pass.jiang)覆盖同域挂起与恢复。
-签名解析仍串行执行，统一的 `RequestManager` 尚未接入。
+每个 Pipeline 拥有一个 [RequestManager](../../src/compiler/ir/requests.jiang)，
+不同 Pass 可在同一快照内共享方言定义的属性结果。
+[并发用例](../../test/compiler/ir/framework/run/requests.jiang)覆盖重复认领、等待、取消、循环检测和过期发布。
+正式签名解析仍串行执行。
+
+当前请求表用一把互斥锁保护认领、等待边和发布。方言计算与协程恢复均在锁外执行。
+每个生产协程一次等待一个子请求。等待者可单独取消，生产者须显式发布结果或放弃尝试。
+协调域接管请求表、生产任务自动清理和跨快照复用仍待实现。
 
 ### 执行域与共享状态
 
