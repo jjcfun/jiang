@@ -21,7 +21,7 @@
 | AnalysisManager | 管理作用域索引和部分派生分析。公开接口检查按需计算可达性 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
 | RequestManager | `Resolution.shared` 统一签名、布局常量、初值求值与泛型实例准备的认领、等待和发布 | 布局请求的生产仍依赖当前任务独占的函数集合 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
-| 函数任务 | 函数体、待发布约束和默认值依赖遍历由任务独占 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
+| 函数任务 | 任务独占函数体、按需转换的恢复状态和约束传播进度 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
 | 增量编译 | 完整恢复清除旧请求，重新发布布局常量，按需读取签名，从绑定图恢复核心 Trait、未完成条件、扩展和关联类型选择 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
 
 三个名称相近的对象有不同职责。`sema.signatures.Requests` 提供语义查询，`evaluations.Requests` 管理求值根与结果，
@@ -342,8 +342,20 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 
 [框架用例](../../test/compiler/ir/framework/run/rebuild.jiang)检查函数签名和依赖队列的恢复。
 [独立入口用例](../../test/rebuild/run/direct_ir_resume_layout.jiang)覆盖初值中间的调用需要另一份布局的情况。
-恢复粒度是工作项。未完成的函数体仍会重新转换，约束传播仍会重算当前轮。
+直接转换和按需加载共用签名解析与访问分析。函数集合按符号暂存等待中的按需定义，
+恢复时取出原语法项序号、已完成的签名和访问分析。只有再次等待才放回，结束时没有额外副本。
+函数体内尚未提交的操作仍会重新转换。
 下一步将转换和所有权检查接入 PassManager，保留方言对布局需求和诊断的解释权。
+
+### P1 约束传播恢复
+
+[语义方言](../../src/compiler/dialect/jiang/sema/signatures.jiang)的每轮检查独占候选列表、传播队列和未交付的调用图。
+布局值就绪后，从未完成的候选或[判别值与条件](../../src/compiler/dialect/jiang/sema/applications.jiang)继续。
+判别值通过验证后才标记为已处理，等式两侧都就绪后才移除该条件。整轮成功才交付调用图。
+
+同一轮只允许追加事实。若求值期间新增约束或调用点，原调用关系可能遗漏新实参，需要从解析图重建本轮。
+[框架测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖两侧分别等待，以及等待期间追加相反条件。
+此处的数量核对只适用于同一轮，不能代替跨编辑版本的失效检查。
 
 ### P0 类型遍历与发布
 

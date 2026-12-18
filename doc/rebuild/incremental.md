@@ -164,8 +164,9 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 [Trait 方法选择](../../src/compiler/dialect/jiang/sema/members.jiang)随解析图发布，锁内验证目标签名并按需求与实现方去重。
 同一选择可重复提交，冲突不得覆盖。查询只带出签名句柄，接收者和泛型实参在锁外绑定。
 约束传播按批读取图中的属性与位置，锁外计算。判别值和条件表达式缺少常量时，直接返回依赖符号与位置。
-[求值模块](../../src/compiler/rebuild/evaluations.jiang)解析依赖后发起新一轮检查。只有本轮完成时才交付调用图。
-增长图、读取进度和临时队列随本轮检查释放，
+[等待布局时](ir-implementation.md#p1-约束传播恢复)保留增长图、读取进度、候选和临时队列。
+新增约束或调用点时重建本轮，单纯发布布局值则恢复原进度。只有本轮完成时才交付调用图。
+
 [调用图](../../src/compiler/dialect/jiang/sema/applications.jiang)由本轮函数集合持有，重查时整体替换。
 解析图持有自己的 `AnalysisManager`，锁内复用作用域索引。签名提交无需借用调用方的队列或索引，
 `declaration` 原地变为 `declared` 即表示完成。[读取用例](../../test/compiler/ir/framework/run/alias_queries.jiang)
@@ -173,7 +174,7 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 
 [访问分析](../../src/compiler/dialect/jiang/sema/access.jiang)只读取语法体和共享上下文。
 多核环境下，[多块函数](../../src/compiler/rebuild/stages.jiang)的访问分析可与签名解析并行。
-无论签名是否成功，调用者都等待分析任务结束。直接转换函数体遇到布局依赖时，工作项保留已解析签名和访问分析。
+无论签名是否成功，调用者都等待分析任务结束。直接转换和按需加载遇到布局依赖时，任务保留已解析签名和访问分析。
 [嵌套布局](ir-implementation.md#p1-布局等待与恢复)各自保存遍历位置，需求就绪后继续当前定义。
 仅转储签名时跳过分析。转换函数体时先报告签名错误，再按[源码顺序](../../test/rebuild/fail/direct_ir_access_diagnostic_order.jiang)报告访问错误。
 
