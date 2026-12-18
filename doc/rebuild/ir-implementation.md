@@ -15,12 +15,12 @@
 
 | 组件 | 当前实现 | 待收敛 |
 | --- | --- | --- |
-| Driver / Parser | Parser 直接生成语法 IR。Driver 选择输入、目标和执行域 | Driver 仍遍历定义并安排批次、约束检查、实例准备和发射 |
+| Driver / Parser | Parser 直接生成语法 IR。[Driver](#p1-编译入口与转换流程)组装输入和目标并交付产物 | 构建配置与执行域仍按单次编译选择 |
 | Context | `convert.Pipeline.ctx` 管理方言、身份与驻留。操作记录只存一份。类型与属性按句柄[直接读已发布页](../../test/compiler/ir/framework/run/interner_concurrency.jiang) | 写入、按名字查重和具名类型定义仍需分表加锁 |
 | IR Storage | 源码绑定图记录模块、文件、包入口、泛型条件、扩展目标与关联类型检查。`Resolution` 分开共享查询和独占恢复 | 整图恢复仍需等待共享任务结束 |
 | AnalysisManager | 管理作用域索引和部分派生分析。公开接口检查按需计算可达性 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
 | RequestManager | `Resolution.shared` 统一签名、布局常量、初值求值与泛型实例准备的认领、等待和发布 | 签名等待可交错，布局依赖的提交仍由协调域顺序推进 |
-| PassManager | [函数转换与所有权检查](#p1-函数转换与所有权-pass)、core 与 LLVM 下降已接入 | 泛型实例的写入来源和调用契约仍由 Driver 触发同步复核 |
+| PassManager | [函数转换与所有权检查](#p1-函数转换与所有权-pass)、core 与 LLVM 下降已接入 | 发布函数集合时仍同步复核实例的写入来源和调用契约 |
 | 函数任务 | 正式入口[分批并行转换](#p1-函数批量转换)，同组等待期间继续启动函数，按源码顺序提交结果和诊断 | [单项转换与按需加载](#p1-单项转换与按需加载)可交错推进，批次之间仍需汇合 |
 | 增量编译 | 完整恢复清除旧请求，重新发布布局常量，按需读取签名，从绑定图恢复核心 Trait、未完成条件、扩展和关联类型选择 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
 
@@ -33,7 +33,7 @@ PassManager 负责已接入的转换，Pass 沿用调用方的域。
 ### P0 签名提交与作用域索引
 
 ```text
-Driver.lower → evaluations.Requests.complete → evaluations.advance_work → stages.resolve_item / PassManager.run_on → FunctionPass
+pipeline.lower → evaluations.Requests.convert_roots → complete → evaluations.advance_work → stages.resolve_item / PassManager.run_on → FunctionPass
     → Resolution.shared (RequestManager)       认领或订阅签名
     → Resolution.with_declarations           定位声明槽或读取已有签名
     → 锁外准备类型、推导契约并构造签名
@@ -95,7 +95,7 @@ Driver.lower → evaluations.Requests.complete → evaluations.advance_work → 
 
 [静态数据收集](../../src/compiler/rebuild/stages.jiang)在外部链接写入结束后按声明顺序读取。
 图锁内每批只取固定数量的操作属性句柄，锁外解码并收集导出全局变量。游标只在本轮发射期间有效。
-显式转储解析图时，[Driver](../../src/compiler/rebuild/driver.jiang)触发完整恢复、约束索引复核和最终验证与格式化。
+显式转储解析图时，[转换流程](../../src/compiler/rebuild/pipeline.jiang)触发完整恢复、约束索引复核和最终验证与格式化。
 这三项操作均要求独占 `Resolution&!`，正常发射不经过该路径。
 [Resolution](../../src/compiler/dialect/jiang/sema/members.jiang) 的共享入口只允许在同步回调里借用声明。
 任务汇合后，私有的独占入口在锁内取走单元素容器的底层存储，锁外执行整图操作，再在锁内归还。
@@ -287,7 +287,7 @@ applications.find_witness → Resolution.method → 查找目标声明，返回�
 ### P0 查询独立返回布局依赖
 
 ```text
-Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
+pipeline.lower → evaluations.Requests → stages.Functions → jiang.sema
                          ↑                   ↑              │
                          └──── Demand ───────┴─ Issue.dependency
 ```
@@ -362,14 +362,22 @@ Functions.accept_load                同步提交或保存等待布局的函数�
 签名生产者只需符号、认领凭据及共享查询。启动时筛掉过期凭据，写入时由请求表重新核对提交权。
 立即计算与延后计算复用同一套签名规则和失败清理。
 
-测试限制一个 worker，在两个调用者均已订阅后交付签名。检查旧凭据不能唤醒等待者，
+竞争用例在并发域启动两个任务，只有拿到生产凭据的一方计算签名。
+先收齐两个认领结果，确认一个任务取得生产凭据、另一个遇到占用。
+协调域启动声明查询并确认订阅后才让工作域发布，恢复后核对签名与发布值一致。
+
+循环用例用两个函数的签名键显式建立相互等待。请求表应拒绝一条边，通知另一方失败并清理订阅。
+之后两个函数都能重新认领。普通源码互递归只需要对方的签名，不会构成这种等待环。
+[独立入口测试](../../script/test_direct_ir.sh)分别验证互递归的运行结果与跨两个函数的布局求值环。
+
+原有双订阅用例在两个调用者均已订阅后交付签名。检查旧凭据不能唤醒等待者，
 恢复后每个调用者恰好保留一次加法和一次调用，三个函数均通过 IR 验证。订阅数仅供观测，调度依靠发布唤醒。
 用例还调用正式批处理入口，强制同组两个调用者同时订阅一个签名，检查第三项在签名发布前完成自己的查询。
 另一路让生产者退出，等待者重新认领。即使第三项先失败，也只提交前面成功的定义并报告源码中最早的错误。
 
 ### P1 函数批量转换
 
-[正式入口](../../src/compiler/rebuild/driver.jiang)用 [Batches](../../src/compiler/rebuild/stages.jiang)
+[根定义调度](../../src/compiler/rebuild/evaluations.jiang)用 [Batches](../../src/compiler/rebuild/stages.jiang)
 选取同一文件的连续函数。多核下每批至多八个函数，累计达到 4,096 个语法 IR 操作后停止加入新函数。
 预算按完整函数累计，最后一个函数可使批次超出预算。首个函数已达到预算时单独处理。
 独立串行域执行前半组，协调域同时执行后半组。
@@ -496,8 +504,25 @@ Functions.accept_load                同步提交或保存等待布局的函数�
 提交仍由协调域串行执行。`Publication.access` 用锁移交集合，回调期间槽位为空，
 不能由多个 worker 同时进入。后续并行检查需通过协调域交付函数和回收结果。
 
-批次选择、按需加载和约束调度仍分布在 Driver 与工作队列中，
-`Functions.check_instances` 仍在实例准备后同步复核。
+### P1 编译入口与转换流程
+
+[Driver](../../src/compiler/rebuild/driver.jiang) 选择输入、构建配置和目标，组装方言并交付产物。
+[转换流程](../../src/compiler/rebuild/pipeline.jiang) 在本轮创建声明索引和语法 IR。
+语法转储在收集后结束，与后续阶段共用顶层函数选择规则。
+
+```text
+pipeline.compile
+    inputs.collect → jiang.syntax
+    evaluations.Requests.convert_roots
+        声明准备 → 分批或定向转换 → 按需补齐依赖 → 所有权与约束闭合
+    stages.Publication.finish → 按最终调用图复核实例
+    已检查的函数 → 按目标求值、转储或发射可达程序
+```
+
+[工作队列](../../src/compiler/rebuild/evaluations.jiang)决定批次和提交次序，单个函数的 Pass 仍由 PassManager 执行。
+[函数集合](../../src/compiler/rebuild/stages.jiang)复核失败时不交付结果。
+[运行时输出](../../src/compiler/rebuild/runtime.jiang)负责发现可达定义、按序下降和发射，链接参数留在 Driver。
+上述调用使用局部数据，共享依赖仍走同一份 RequestManager。
 
 ### P1 函数体恢复点
 
@@ -565,11 +590,11 @@ Functions.accept_load                同步提交或保存等待布局的函数�
 [跨域用例](../../test/compiler/ir/framework/run/high_level.jiang)核对同一布局的重复提交、另一张图的请求、
 冲突写入和索引重建。这里的身份校验只覆盖本轮追加式更新。
 
-**剩余偏差**　函数转换已共享签名和类型查询，完整查询表尚未跨域使用。
+**剩余偏差**　函数转换已共享签名和类型查询，完整查询表已可跨域借用，声明准备仍要求独占。
 接收者收集阶段仍由声明准备任务独占。默认值依赖的版本覆盖整张依赖图，无关嵌套边也可能触发重查。
 方法和投影索引随解析图整体重建，尚未支持跨版本局部失效。
 约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。布局常量已共享认领，暂停时的工作项由当前函数任务独占。
-Driver 仍安排批次和泛型实例复核。
+函数集合按序提交，实例复核尚未并行。
 后续按[数据所有权与重构顺序](incremental.md#数据所有权与重构顺序)推进。
 
 ## 0.7 独立编译入口
@@ -603,7 +628,7 @@ Driver 仍安排批次和泛型实例复核。
 [显式导入](../../test/rebuild/run/prelude_explicit_first.jiang)与隐式加载复用同一模块和 Trait 身份。
 [同步原语](../../test/rebuild/run/prelude_storage.jiang)通过 `implicit_type` 记录模块和选中的名字，
 隐式查找不暴露[其他内建函数](../../test/rebuild/fail/prelude_hidden.jiang)。
-Driver 从入口文件和完整引入的核心协议、扩展出发，沿实际导入边确定完整检查范围。
+转换流程从入口文件和完整引入的核心协议、扩展出发，沿实际导入边确定完整检查范围。
 选择性引入的类型只加载所需定义，显式导入同一文件后仍完整检查。
 重建时恢复每个模块的作用域，并检查重载链入边与模块编号。
 文件身份及对应的模块编号由输入层提供，不跨编译复用。
@@ -1292,7 +1317,9 @@ JIL 验证阶段残留未绑定的 `T`，新入口返回 42。其余 6 项的检
 ### 运行期断言与静态字节串
 
 [断言位置符号](../../src/compiler/rebuild/emit.jiang)由定义的发射序号和函数内操作编号组成。
-静态数据和调用点使用同一序号。后端按可达定义顺序收取并发结果，属性驻留顺序不参与命名。
+静态数据和调用点使用同一序号。后端按可达定义顺序收取并发结果，属性驻留顺序不参与断言位置命名。
+私有函数和全局量仍把符号索引写入 LLVM 名称。重复编译已观察到 `@.jiang.f` 的编号变化。
+规范化对照按首次出现顺序重编号，只能证明这部分差异可消去，不能证明原始输出逐字一致。
 
 `assert` 通过普通调用语法进入 IR。[语义方言](../../src/compiler/dialect/jiang/sema/builtins.jiang)
 在当前作用域不存在同名声明时绑定内建断言。具名和位置实参共用调用绑定，消息表达式在条件分支前
@@ -1390,8 +1417,8 @@ UTF-8 字节数，不含尾零。仅为可达代码发射数据和报告函数�
 `@entry(generate)` 和 `@entry(lang)`。声明收集结束后，根模块没有显式程序入口时才选择直接声明的 `main`。
 函数入口候选与构造器索引可从声明图的函数头恢复，语言入口直接检查解析图中已登记的角色。
 解析图中的 `jiang.sema.entry` 记录模块和实际符号，支持[选定同名重载](../../test/rebuild/run/direct_ir_entry_overload.jiang)。
-驱动只读取根模块的程序入口，导入、公开转发和其他入口角色不产生额外的运行期根。
-程序入口不接收参数，返回整数或 `Void`。驱动从已检查签名读取返回类型，宿主入口统一返回 i32，
+转换流程只读取根模块的程序入口，导入、公开转发和其他入口角色不产生额外的运行期根。
+程序入口不接收参数，返回整数或 `Void`。运行时输出从已检查签名读取返回类型，宿主入口统一返回 i32，
 窄整数按符号性扩展，宽整数截断，`Void` 返回零。
 
 [生成入口](../../test/rebuild/run/direct_ir_entry_roles.jiang)检查同步非泛型函数的

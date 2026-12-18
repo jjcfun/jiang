@@ -615,6 +615,45 @@ END
 "$JIANGC" --dump-syntax -o "$work/receiver.syntax" "$work/receiver.jiang"
 grep -q 'syntax.error_union<.*syntax.self, 1, 0,.*syntax.inline .*syntax.life' "$work/receiver.syntax"
 
+# 语法转储和定向检查只选择同名顶层函数。语法转储保留尚未解析的调用。
+cat >"$work/selection.jiang" <<'END'
+struct Box { public Int read(self) { 7 } }
+Int read() { missing_name() }
+Int main() { 42 }
+END
+"$JIANGC" --function read --dump-syntax -o "$work/selection.syntax" "$work/selection.jiang"
+test "$(grep -c '^jiang.syntax.function(' "$work/selection.syntax")" = 1
+grep -q '#jiang.syntax.missing_name' "$work/selection.syntax"
+"$JIANGC" --function main --check "$work/selection.jiang"
+if "$JIANGC" --function read --check "$work/selection.jiang" 2>"$work/selection.err"; then exit 1; fi
+grep -qx unknown_function "$work/selection.err"
+if "$JIANGC" --function read --dump-syntax "$work/receiver.jiang" 2>"$work/member.err"; then exit 1; fi
+grep -qx unknown_function "$work/member.err"
+
+# 互递归函数可以先发布签名，数组长度依赖两份初值时必须诊断真实求值环。
+cat >"$work/mutual.jiang" <<'END'
+Int first(Int n) { if n == 0 { return 42; } second(n - 1) }
+Int second(Int n) { if n == 0 { return 42; } first(n - 1) }
+Int main() { first(5) }
+END
+"$JIANGC" -o "$work/mutual" "$work/mutual.jiang"
+mutual_exit=0
+"$work/mutual" || mutual_exit=$?
+test "$mutual_exit" = 42
+cat >"$work/circular.jiang" <<'END'
+Int first() { Int[b] data = [1]; data.length }
+Int second() { Int[a] data = [1]; data.length }
+const Int a = first();
+const Int b = second();
+Int main() { first() }
+END
+if "$JIANGC" --check "$work/circular.jiang" 2>"$work/circular.err"; then exit 1; fi
+grep -qx comptime_dependency_cycle "$work/circular.err"
+for name in first second; do
+  if "$JIANGC" --function "$name" --check "$work/circular.jiang" 2>"$work/circular.err"; then exit 1; fi
+  grep -qx comptime_dependency_cycle "$work/circular.err"
+done
+
 # 成员种类确定后才区分字段绑定和方法契约，异步选项与错误联合都属于方法签名。
 cat > "$work/async-life.jiang" <<'END'
 struct Reader {

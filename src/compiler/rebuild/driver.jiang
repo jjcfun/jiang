@@ -2,28 +2,21 @@
     编译驱动选择转换终点。只在显式选择的输出阶段成功后写入产物，诊断共用原始源码位置。
 #end
 
-alias representation = import "./representation.jiang";
-alias reachability = import "./reachability.jiang";
-alias evaluations = import "./evaluations.jiang";
 alias stages = import "./stages.jiang";
-alias ir = import "../ir";
 alias convert = import "./convert.jiang";
-alias func = import "../dialect/core/func";
-alias arith = import "../dialect/core/arith";
 alias syntax = import "../dialect/jiang/syntax";
-alias sema = import "../dialect/jiang/sema";
 alias diagnostic = import "../diagnostic.jiang";
 alias sources = import "../source/store.jiang";
 alias packages = import "./package_graph.jiang";
-alias inputs = import "./inputs.jiang";
 alias emit = import "./emit.jiang";
-alias cpu = import "../system/cpu.jiang";
 alias process = import "../system/process.jiang";
 alias fs = import "../system/fs.jiang";
 alias io = import "../system/io.jiang";
 alias string = import "../support/string.jiang";
 alias list = import "../support/list.jiang";
 alias reporter = import "../diagnostic/reporter.jiang";
+alias pipeline = import "./pipeline.jiang";
+alias source = import "../source.jiang";
 import std;
 
 Int error(UInt8[]& message) {
@@ -35,228 +28,6 @@ Int error(UInt8[]& message) {
 
 @life()
 UInt8[]& arg(process.ProgramArguments args, Int i) { return args.argument(i)[..]; }
-
-/// 先完成全部源码定义的语义检查。目标转换只沿公共 IR 中实际出现的引用继续。
-async Bool emit_program(
-    convert.Pipeline&! p, reachability.Program program!, ir.Symbol? selected, Int root_file, std.StringBuilder&! text,
-    diagnostic.DiagnosticStore&! diagnostics, sources.SourceStore&! files, evaluations.Requests&! roots,
-    sema.applications.Bindings& bindings, Bool&! unaligned
-) {
-    guard selected is .some(entry) && program.definition_index(entry) is .some(root) else {
-        return stages.report(diagnostics, ir.Location(source = root_file, start = 0, length = 0),
-            "missing_main", "expected @entry(main) or main()");
-    }
-    _ main_body = program.body(root);
-    _ signature = main_body.attrs(main_body.root())[0];
-    _ result = func.component(p.ctx$.ref(), signature, 0)$.some();
-    _ exit_type = arith.IntegerType.decode(p.ctx$.ref(), result);
-    p.ctx.publish_operations();
-    program.start(entry);
-    while program.next() is .some(index) {
-        _ site = ir.Location(source = root_file, start = 0, length = 0);
-        if (!stages.prepare(p, program$.mut_ref(), index, site, diagnostics, bindings)) {
-            return false;
-        }
-        if (!roots.bind(p, program.body(index), diagnostics)) { return false; }
-        if program.scan(p, index, bindings) is .some(loc) {
-            return stages.report(diagnostics, loc, "missing_definition", "no runtime definition for referenced symbol");
-        }
-    }
-    // 依赖发现顺序与输出顺序分开，保证同一份源码的符号和发射顺序稳定。
-    _ data! = stages.StaticData();
-    data.exports(p);
-    Bool has_malloc! = false;
-    Bool has_free! = false;
-    Bool has_aligned! = false;
-    _ uses_heap = program.uses_heap;
-    _ input! = program.take_runtime();
-    p.ctx.publish_operations();
-    _ output! = list.ArrayList<stages.Lowered>();
-    _ limit = Int(cpu.available_count());
-    _ count = input.len();
-    for Int ordinal in 0..count {
-        if (output.empty()) { output = stages.lower_batch(p, input$.mut_ref(), limit); }
-        _ lowered = output.pop();
-        _ body = lowered.body$.ref();
-        if (!stages.verify_llvm(p, body, lowered.issue, diagnostics)) { return false; }
-        if uses_heap && func.linkage(p.ctx$.ref(), body.attrs(body.root())[0]) is .some(link) {
-            _ name = p.ctx.symbol_name(link);
-            if (string.equal(name, "malloc")) { has_malloc = true; }
-            if (string.equal(name, "free")) { has_free = true; }
-            if (string.equal(name, "aligned_alloc")) { has_aligned = true; }
-        }
-        data.collect(text, p.ctx$.ref(), body, p.target, files, ordinal);
-        if (!emit.function(text, p.ctx$.ref(), body, p.target, ordinal)) {
-            return stages.report(diagnostics, body.location(body.root()),
-                "invalid_llvm_function", "cannot emit LLVM IR");
-        }
-    }
-    Int cursor! = 0;
-    while cursor < data.pending.len() {
-        _ binding = data.pending.get(cursor);
-        guard roots.global(p, binding) is .some(initializer) else {
-            return stages.report(diagnostics, ir.Location(source = root_file, start = 0, length = 0),
-                "missing_definition", "missing global initializer");
-        }
-        _ body! = initializer$.move();
-        if (!stages.lower_core(p, body$.mut_ref(), diagnostics, bindings.layouts)
-            || !stages.lower_llvm(p, body$.mut_ref(), diagnostics)) { return false; }
-        data.collect(text, p.ctx$.ref(), body$.ref(), p.target, files, count + cursor);
-        if (!emit.global(text, p.ctx$.ref(), body$.ref(), p.target, unaligned)) {
-            return stages.report(diagnostics, body.location(body.root()), "invalid_global", "cannot emit global");
-        }
-        cursor += 1;
-    }
-    if (uses_heap) { emit.heap_runtime(text, has_malloc, has_free, has_aligned); }
-    if func.linkage(p.ctx$.ref(), signature) is .some(link) {
-        emit.entry(text, entry, exit_type, p.ctx.symbol_name(link));
-    } else { emit.entry(text, entry, exit_type); }
-    return true;
-}
-
-async Bool lower(
-    convert.Pipeline&! p, syntax.FunctionOps ops, list.ArrayList<ir.Body>& input, sema.signatures.Requests requests!,
-    stages.Stage mode, UInt8[]&? selected, std.StringBuilder&! text, diagnostic.DiagnosticStore&! diagnostics,
-    sources.SourceStore&! files, Bool&! unaligned, packages.Graph& graph
-) {
-    _ root_file = requests.declarations().file_at(0)$.some();
-    if mode == .resolution && !requests.rebuild_bindings(p.ctx$.ref(), p.resolution$.mut_ref()) {
-        _ loc = ir.Location(source = root_file, start = 0, length = 0);
-        return stages.report(diagnostics, loc, "invalid_bindings", "invalid declaration bindings");
-    }
-    _ concrete = selected == null && (mode == .core_ir || mode == .llvm_ir);
-    _ evaluate = concrete || mode != .syntax_ir && mode != .signatures
-        && ops.needs_evaluation(p.ctx$.ref(), input);
-    _ pass = p.function_pass(ops);
-    _ program! = reachability.Program();
-    _ checking = mode == .check || mode == .resolution;
-    // 完整导入的源码全部检查。选择性导入的类型按实际调用关系加载定义。
-    _ roots_by_file = graph.reachable(root_file);
-    _ lazy = mode != .syntax_ir && requests.declarations().file_at(roots_by_file.len()) != null;
-    _ publication! = stages.Publication(retain = evaluate || !checking || lazy);
-    _ roots! = evaluations.Requests();
-    if mode != .syntax_ir && !evaluations.Requests.prepare_declarations(p, pass$.ref(), input,
-        publication$.ref(), requests$.mut_ref(), diagnostics) { return false; }
-    if mode == .resolution && !requests.declarations().restore_extensions(p.ctx$.mut_ref()) {
-        _ loc = ir.Location(source = root_file, start = 0, length = 0);
-        return stages.report(diagnostics, loc, "invalid_bindings", "invalid extension bindings");
-    }
-    _ dumps! = list.ArrayList<ir.Body>();
-    _ results! = list.ArrayList<ir.Type?>();
-    Bool found! = false;
-    // 解析图转储可观察声明写入顺序，定向查询保留原来的按需边界。
-    _ batches! = stages.Batches(p.ctx$.ref(), requests$.ref(), selected == null && mode != .resolution
-        && mode != .signatures && mode != .syntax_ir);
-    for Int i in 0..input.len() {
-        if (i < batches.end) { continue; }
-        _ item = input.ref_at(i);
-        _ loc = item.location(item.root());
-        if selected is .some(name) {
-            if (loc.source != root_file || item.name(item.root()) != ops.function
-                || !string.equal(p.ctx.attribute_name(ops.name(item)), name)
-                || ops.header(p.ctx$.ref(), item)$.some().container != null) {
-                continue;
-            }
-        }
-        if (lazy && !roots_by_file.has(loc.source$.some())) { continue; }
-        found = true;
-        if (mode == .syntax_ir) {
-            text.append(ir.format_body(p.ctx$.ref(), item).bytes());
-            continue;
-        }
-        if (batches.begin(p.ctx$.ref(), p.resolution$.ref(), ops, input, i)) {
-            if (!evaluations.Requests.convert_batch(p, pass$.ref(), input, publication$.mut_ref(), requests$.ref(),
-                diagnostics, i, batches.end)) { return false; }
-            continue;
-        }
-        stages.Work work! = stages.function_work(i, mode == .signatures);
-        _ local! = diagnostic.DiagnosticStore();
-        _ ok = evaluations.Requests.complete(p, pass$.ref(), input, publication$.ref(), requests$.ref(),
-            local$.mut_ref(), work$.mut_ref());
-        if (!local.empty()) { diagnostics.append(local); }
-        if (!ok) { return false; }
-        if mode == .signatures && work is .function(_, _, ref state) && state.signature is .some(decl) {
-            decl.dump(p.ctx$.ref(), text);
-        }
-    }
-    _ demand = lazy && mode != .signatures;
-    if (evaluate && selected != null || demand) {
-        stages.Work deps! = .dependencies(stages.Dependencies(), demand, null);
-        if (!evaluations.Requests.complete(p, pass$.ref(), input, publication$.ref(), requests$.ref(), diagnostics,
-            deps$.mut_ref())) { return false; }
-    }
-    if (!evaluations.Requests.resolve_constraints(p, pass$.ref(), input, publication$.mut_ref(), requests$.ref(), diagnostics,
-        restore = mode == .resolution, defaults = selected != null || demand)) { return false; }
-    _ functions! = publication.take();
-    if (!functions.check_instances(p, requests$.ref(), publication.calls$.ref(), diagnostics)) { return false; }
-    _ count = functions.len();
-    for Int i in 0..count {
-        if (mode == .signatures || checking && !evaluate) { break; }
-        _ item! = functions.take(i);
-        if (item.direct && selected != null && item.generic && !item.nested
-            && (mode == .core_ir || mode == .llvm_ir)) {
-            return stages.report(diagnostics, item.body.location(item.body.root()), "unbound_generic_parameter",
-                "select a concrete caller or dump the generic semantic IR");
-        }
-        if (!item.finish(p, diagnostics)) { return false; }
-        _ body! = item.body$.move();
-        if ((selected == null || item.direct) && !checking && mode != .runtime
-            && !(item.evaluation != null && mode == .llvm_ir)
-            && (!(item.nested || item.generic) || mode == .sema_ir)) {
-            if (evaluate && mode != .sema_ir) {
-                ir.Replacement[0] empty = [];
-                dumps.add(body.clone_with(p.ctx$.mut_ref(), empty[..]));
-                ir.Type? t = if item.evaluation is .some(sig) { func.component(p.ctx$.ref(), sig, 0) } else { null };
-                results.add(t);
-            } else if (!stages.dump_checked(p, body$.mut_ref(), mode, text, diagnostics, requests.layouts())) {
-                return false;
-            }
-            if (!evaluate) { continue; }
-        }
-        roots.register(p, program$.mut_ref(), body, item.generic, item.nested, item.evaluation, item.storage,
-            item.scopes$.move(), item.constructor, item.facts$.ref());
-    }
-    if selected == null && mode != .syntax_ir
-        && requests.check_exports(p.ctx$.ref(), p.resolution$.ref()) is .some(issue) {
-        return stages.report(diagnostics, issue.location, issue.code, issue.code);
-    }
-    if (selected != null && !found) {
-        return stages.report(diagnostics, ir.Location(source = root_file, start = 0, length = 0),
-            "unknown_function", "no matching function");
-    }
-    if (mode == .resolution) {
-        if p.resolution.dump(p.ctx$.ref(), text) is .some(loc) {
-            return stages.report(diagnostics, loc, "invalid_resolution", "invalid resolution graph");
-        }
-    }
-    if (mode != .runtime && !evaluate) { return true; }
-    _ bindings = requests.bindings(publication.calls.sites$.ref());
-    if (!roots.run(p, program$.mut_ref(), diagnostics, bindings$.ref(), concrete)) { return false; }
-    for Int i in 0..dumps.len() {
-        ir.Body&! body = dumps.mut_ref_at(i);
-        if (!roots.bind(p, body, diagnostics)
-            || !stages.lower_core(p, body, diagnostics, bindings.layouts, results.get(i))
-            || !stages.dump(p, body, mode, text, diagnostics)) { return false; }
-    }
-    for Int i in 0..roots.instances.len() {
-        _ signature = roots.instances.get(i);
-        guard program.resolve(p, bindings$.ref(), signature) is .some(index) else {
-            return stages.report(diagnostics, ir.Location(source = root_file, start = 0, length = 0),
-                "invalid_specialization", "cannot dump generic instance");
-        }
-        _ site = ir.Location(source = root_file, start = 0, length = 0);
-        if (!stages.prepare(p, program$.mut_ref(), index, site, diagnostics, bindings$.ref())) {
-            return false;
-        }
-        ir.Body&! instance = program.body(index);
-        if (!roots.bind(p, instance, diagnostics)
-            || !stages.dump(p, instance, mode, text, diagnostics)) { return false; }
-    }
-    if (mode != .runtime) { return true; }
-    _ entry = p.resolution.program_entry(p.ctx$.ref());
-    return emit_program(p, program, entry, root_file, text, diagnostics, files, roots$.mut_ref(),
-        bindings$.ref(), unaligned);
-}
 
 public async Int run(process.ProgramArguments args) {
     Int input! = 0;
@@ -318,9 +89,7 @@ public async Int run(process.ProgramArguments args) {
     _ p! = convert.Pipeline();
     _ ops = syntax.FunctionOps.define(p.ctx$.mut_ref());
     p.ctx.publish_operations();
-    _ bodies! = list.ArrayList<ir.Body>();
-    _ index! = sema.signatures.Index(p.word, p.flag);
-    index.target(p.ctx$.ref(), representation.fits, representation.answer, representation.check_link);
+    source.SourceId entry;
     if (fs.dir_exists(canonical[..])) {
         _ config = std.path.join(canonical[..], "package.jiang");
         _ manifest = files.reserve_path(config.bytes());
@@ -331,18 +100,15 @@ public async Int run(process.ProgramArguments args) {
                 return 1;
             }
         if (!files.ensure_source(root)) { return error("cannot read input"); }
-        index.intern_module(p.ctx$.ref(), root.index, graph.root_file(root));
+        entry = root;
     } else {
         _ file = files.reserve_path(canonical[..]);
         if (!files.ensure_source(file)) { return error("cannot read input"); }
-        index.intern_module(p.ctx$.ref(), file.index);
+        entry = file;
     }
     Bool unaligned! = false;
-    _ requests! = sema.signatures.Requests(index);
-    if (!inputs.collect(p$.mut_ref(), ops, files$.mut_ref(), bodies$.mut_ref(),
-        graph$.mut_ref(), requests$.mut_ref(), mode == .syntax_ir, release, diagnostics$.mut_ref())
-        || !lower(p$.mut_ref(), ops, bodies$.ref(), requests, mode, selected, text$.mut_ref(),
-            diagnostics$.mut_ref(), files$.mut_ref(), unaligned$.mut_ref(), graph$.ref())) {
+    if (!pipeline.compile(p$.mut_ref(), ops, entry, graph$.mut_ref(), files$.mut_ref(), mode, selected,
+        release, text$.mut_ref(), diagnostics$.mut_ref(), unaligned$.mut_ref())) {
         reporter.report_to_stderr(diagnostics$.ref(), files$.mut_ref());
         return 1;
     }
