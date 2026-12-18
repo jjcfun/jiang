@@ -2,6 +2,7 @@
     调度已检查的求值区域。嵌套请求按需暂停和恢复，共享可达实例，只有闭合的 IR 属性可以跨请求复用。
 #end
 
+import std;
 alias syntax = import "../dialect/jiang/syntax";
 alias sema = import "../dialect/jiang/sema";
 alias ir = import "../ir";
@@ -20,10 +21,42 @@ alias evaluate = import "./evaluate.jiang";
 alias stages = import "./stages.jiang";
 alias reachability = import "./reachability.jiang";
 
+enum Commit: Copyable {
+    done(Bool ok),
+    waiting(sema.signatures.Demand task),
+}
+
+Bool@sema.signatures.Demand commit(
+    stages.Publication& functions, convert.Pipeline& p, sema.signatures.Requests& requests, ir.Body& item,
+    diagnostic.DiagnosticStore&! diagnostics, stages.Conversion&! state, stages.Outcome outcome, Bool only, Bool direct
+) {
+    _ graph = functions.calls$.ref();
+    _ result = functions.access<Commit>({ [p, requests, graph, item, diagnostics, state, outcome, only, direct] data =>
+        _ ok = try data.accept(p, requests, graph, item, diagnostics, state, outcome, only, direct)
+            catch task { return .waiting(task); };
+        .done(ok)
+    });
+    if result is .waiting(task) { throw task; }
+    guard result is .done(ok) else { return false; }
+    return ok;
+}
+
+Commit commit_load(
+    stages.Publication& functions, convert.Pipeline& p, sema.signatures.Requests& requests, ir.Body& item,
+    diagnostic.DiagnosticStore&! diagnostics, stages.Work& work, ir.Symbol symbol, Int? waiter, stages.Converted result
+) {
+    _ graph = functions.calls$.ref();
+    return functions.access<Commit>({ [p, requests, graph, item, diagnostics, work, symbol, waiter, result] data =>
+        _ ok = try data.accept_load(p, requests, graph, item, diagnostics, work, symbol, waiter, result)
+            catch task { return .waiting(task); };
+        .done(ok)
+    });
+}
+
 /// 每个转换任务独占状态。只在两次异步操作之间查重、提交或保存恢复点。
 public async Bool@sema.signatures.Demand advance_work(
     convert.Pipeline& p, sema.functions.FunctionPass& pass, list.ArrayList<ir.Body>& input,
-    stages.Functions&! functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+    stages.Publication& functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
     stages.Work&! work
 ) {
     if work is .function(only, direct, ref! state) {
@@ -36,7 +69,7 @@ public async Bool@sema.signatures.Demand advance_work(
         } else {
             outcome = state.emit(p.ctx$.ref(), p.resolution$.ref(), requests, pass, p.source, item);
         }
-        return try functions.accept(p, requests, item, diagnostics, state, outcome, only, direct)
+        return try commit(functions, p, requests, item, diagnostics, state, outcome, only, direct)
             catch task { throw task; };
     }
     if work is .constraints(ref! round) {
@@ -48,14 +81,16 @@ public async Bool@sema.signatures.Demand advance_work(
     while true {
         _ step = functions.next(p, requests, diagnostics, work);
         guard step is .load(symbol, waiter) else { return step is .done; }
-        guard functions.take_definition(pass.syntax, requests, input, symbol) is .some(pending) else {
+        guard functions.access<stages.Conversion?>({ [pass, requests, input, symbol] data =>
+            data.take_definition(pass.syntax, requests, input, symbol)
+        }) is .some(pending) else {
             return stages.report(diagnostics, requests.location(symbol), "missing_definition", "missing definition");
         }
         _ item = input.ref_at(pending.index);
         _ result = stages.Converted.run(p.ctx$.ref(), p.resolution$.ref(), requests, pass, p.source, item, pending);
-        _ ok = try functions.accept_load(p, requests, item, diagnostics, work, symbol, waiter, result)
-            catch task { throw task; };
-        if (!ok) { return false; }
+        _ accepted = commit_load(functions, p, requests, item, diagnostics, work, symbol, waiter, result);
+        if accepted is .waiting(task) { throw task; }
+        if (!(accepted is .done(true))) { return false; }
     }
     return false;
 }
@@ -70,6 +105,7 @@ struct Root: Movable {
 }
 
 struct LayoutFrame: Movable {
+    public ir.Attribute key;
     public sema.signatures.Demand task;
     public ir.RequestAttempt ticket;
     public stages.Work work!;
@@ -85,11 +121,23 @@ struct LayoutPath: Movable {
         _ depth = self.frames.len();
         ir.RequestAttempt? parent = if depth == 0 { null }
             else { self.frames.ref_at(depth - 1).ticket };
-        _ claim = self.shared.request(key, parent);
-        if claim is .produce(ticket) {
-            self.frames.add(LayoutFrame(task = task, ticket = ticket, work = stages.closure_work(task.symbol)));
+        while true {
+            _ claim = self.shared.request(key, parent);
+            if claim is .failed {
+                // 生产者放弃后由等待者重新认领，得到自己的结果或诊断。取消和失效的父请求不能重试。
+                coroutine.check_cancelled();
+                if parent is .some(owner) && !self.shared.active(owner, self.frames.ref_at(depth - 1).key) {
+                    return .failed;
+                }
+                continue;
+            }
+            if claim is .produce(ticket) {
+                self.frames.add(LayoutFrame(key = key, task = task, ticket = ticket,
+                    work = stages.closure_work(task.symbol)));
+            }
+            return claim;
         }
-        return claim;
+        return .failed;
     }
 
     deinit(self) {
@@ -205,7 +253,7 @@ public struct Requests: Movable {
 
     /// 先认领再下降。命中时只恢复闭合值，当前任务按需为重定位分配逻辑地址。
     async Bool push(
-        Self&! self, convert.Pipeline&! p, Int index, Execution&! frame,
+        Self&! self, convert.Pipeline& p, Int index, Execution&! frame,
         diagnostic.DiagnosticStore&! diagnostics, sema.shapes.Table& layouts, ir.Location site, Bool preparing = false
     ) {
         Root&! root = self.roots.mut_ref_at(index);
@@ -243,7 +291,7 @@ public struct Requests: Movable {
     }
 
     async Bool specialize(
-        Self&! self, convert.Pipeline&! p, reachability.Program&! program, diagnostic.DiagnosticStore&! diagnostics,
+        Self&! self, convert.Pipeline& p, reachability.Program&! program, diagnostic.DiagnosticStore&! diagnostics,
         sema.applications.Bindings& bindings, Bool concrete
     ) {
         if (!concrete && !program.templates.needs_preparation()) { return true; }
@@ -309,7 +357,7 @@ public struct Requests: Movable {
             _ target = job[0];
             _ region = job[1];
             _ nested = job[2];
-            if program.templates.waiting(p.ctx$.mut_ref(), target, region) is .some(key) {
+            if program.templates.waiting(p.ctx$.ref(), target, region) is .some(key) {
                 _ body = program.templates.get(region).body$.ref();
                 blocked = body.location(body.root());
                 ir.Symbol? producer = if nested {
@@ -353,7 +401,7 @@ public struct Requests: Movable {
     }
 
     async Bool evaluate_root(
-        Self&! self, convert.Pipeline&! p, reachability.Program&! program,
+        Self&! self, convert.Pipeline& p, reachability.Program&! program,
         sema.applications.Bindings& bindings, Int index, Execution&! frame,
         diagnostic.DiagnosticStore&! diagnostics
     ) {
@@ -370,7 +418,7 @@ public struct Requests: Movable {
     }
 
     public async Bool run(
-        Self&! self, convert.Pipeline&! p, reachability.Program&! program, diagnostic.DiagnosticStore&! diagnostics,
+        Self&! self, convert.Pipeline& p, reachability.Program&! program, diagnostic.DiagnosticStore&! diagnostics,
         sema.applications.Bindings& bindings, Bool concrete
     ) {
         if (!self.specialize(p, program, diagnostics, bindings, concrete)) { return false; }
@@ -382,7 +430,7 @@ public struct Requests: Movable {
             Int kept! = 0;
             for Int i in 0..self.instances.len() {
                 _ target = self.instances.get(i);
-                if (self.calls.direct(p.ctx$.mut_ref(), target, self.values$.ref()) != target) { continue; }
+                if (self.calls.direct(p.ctx$.ref(), target, self.values$.ref()) != target) { continue; }
                 self.instances.set(kept, target);
                 kept += 1;
             }
@@ -392,7 +440,7 @@ public struct Requests: Movable {
     }
 
     async Bool advance(
-        Self&! self, convert.Pipeline&! p, reachability.Program&! program,
+        Self&! self, convert.Pipeline& p, reachability.Program&! program,
         sema.applications.Bindings& bindings, Execution&! frame,
         diagnostic.DiagnosticStore&! diagnostics, Bool preparing
     ) {
@@ -405,7 +453,7 @@ public struct Requests: Movable {
         if event is .returned(bits) {
             evaluate.Event failure! = .unsupported;
             _ result = if root.result == p.functions.unit_type { ir.Parameter.bits(0) }
-                else { evaluate.freeze(p.ctx$.mut_ref(), root.result, bits,
+                else { evaluate.freeze(p.ctx$.ref(), root.result, bits,
                     fields.slice(), task.pass.memory$.ref(), failure$.mut_ref(), self.runtime.has(root.symbol.index)) };
             guard result is .some(value) else {
                 if failure is .access_error(_) {
@@ -435,7 +483,7 @@ public struct Requests: Movable {
                         return stages.report(diagnostics, loc, "comptime_global_not_supported",
                             "runtime global access");
                     }
-                    _ raw = pass.memory.runtime_address(p.ctx$.mut_ref(), binding, t);
+                    _ raw = pass.memory.runtime_address(p.ctx$.ref(), binding, t);
                     pass.resume(root.body$.ref(), program.compiled(), raw);
                     return true;
                 }
@@ -478,7 +526,7 @@ public struct Requests: Movable {
             _ code = evaluate.failure_code(event$.ref());
             return stages.report(diagnostics, loc, code, code);
         }
-        if preparing && program.templates.waiting(p.ctx$.mut_ref(), signature) is .some(key) {
+        if preparing && program.templates.waiting(p.ctx$.ref(), signature) is .some(key) {
             task.pass.remaining += 1;
             if self.values.get(key.index) is .some(value) {
                 program.templates.publish(key, value$.get());
@@ -502,11 +550,11 @@ public struct Requests: Movable {
     }
 
     /// 只为被取址的定义建立全局存储，目标布局留给后端决定。
-    public ir.Body? global(self, convert.Pipeline&! p, mem.Global binding) {
+    public ir.Body? global(self, convert.Pipeline& p, mem.Global binding) {
         if (binding.external()) {
-            ir.Attribute[1] attrs = [binding.attribute(p.ctx$.mut_ref())];
+            ir.Attribute[1] attrs = [binding.attribute(p.ctx$.ref())];
             _ loc = ir.Location(source = null, start = 0, length = 0);
-            return ir.Body.create(p.ctx$.mut_ref(), p.globals.global, loc, attrs[..]);
+            return ir.Body.create(p.ctx$.ref(), p.globals.global, loc, attrs[..]);
         }
         guard self.indices.get(binding.symbol.index) is .some(found)
             && self.values.get(binding.symbol.index) is .some(data) else { return null; }
@@ -517,8 +565,8 @@ public struct Requests: Movable {
         _ definition = mem.Global(symbol = binding.symbol, address = binding.address, link = binding.link,
             exported = binding.exported,
             writable = if writable is .some(flag) { flag$.get() } else { binding.writable });
-        ir.Attribute[1] attrs = [definition.attribute(p.ctx$.mut_ref())];
-        _ body! = ir.Body.create(p.ctx$.mut_ref(), p.globals.global, loc, attrs[..]);
+        ir.Attribute[1] attrs = [definition.attribute(p.ctx$.ref())];
+        _ body! = ir.Body.create(p.ctx$.ref(), p.globals.global, loc, attrs[..]);
         ir.Type[0] empty = [];
         _ region = body.region(body.root(), 0);
         _ block = body.add_block(region, empty[..]);
@@ -531,7 +579,7 @@ public struct Requests: Movable {
 
     /// 保留原有 SSA 结果、使用链和源码位置。运行期不再需要求值块及其被调函数。
     public Bool bind(
-        Self&! self, convert.Pipeline&! p, ir.Body&! body, diagnostic.DiagnosticStore&! diagnostics
+        Self&! self, convert.Pipeline& p, ir.Body&! body, diagnostic.DiagnosticStore&! diagnostics
     ) {
         if (self.roots.empty()) { return true; }
         for Int i in 1..body.operation_count() {
@@ -540,7 +588,7 @@ public struct Requests: Movable {
             _ kind = p.ctx.prototype(name);
             if (kind == p.source.call || kind == p.functions.call || kind == p.construct) {
                 _ target = body.attrs(op)[0];
-                _ selected = self.calls.direct(p.ctx$.mut_ref(), target, self.values$.ref());
+                _ selected = self.calls.direct(p.ctx$.ref(), target, self.values$.ref());
                 if (selected == target) { continue; }
                 ir.Attribute[1] attrs = [selected];
                 if (body.refine(p.ctx$.ref(), op, name, attrs[..])) { continue; }
@@ -560,7 +608,7 @@ public struct Requests: Movable {
                 return stages.report(diagnostics, body.location(op), "invalid_constant", "invalid unit literal");
             }
             _ data = self.values.get(symbol.index)$.some()$.get();
-            if data is .bits(bits) && arith.scalar_literal(p.ctx$.mut_ref(), root.result, bits) is .some(attr) {
+            if data is .bits(bits) && arith.scalar_literal(p.ctx$.ref(), root.result, bits) is .some(attr) {
                 ir.Attribute[1] attrs = [attr];
                 _ constant = p.constant_op(root.result);
                 if (body.refine(p.ctx$.ref(), op, constant, attrs[..])) { continue; }
@@ -568,7 +616,7 @@ public struct Requests: Movable {
             }
             _ rule! = ir.RewritePattern(body.name(op));
             _ d = p.ctx.signature(p.records.pack).dialect;
-            if (!aggregate.expand(d, p.ctx$.mut_ref(), rule$.mut_ref(), p.math.constant, p.floats.constant,
+            if (!aggregate.expand(d, p.ctx$.ref(), rule$.mut_ref(), p.math.constant, p.floats.constant,
                 root.result, data)
                 || !body.rewrite(p.ctx$.ref(), op, rule$.ref(), consume_attributes = true)) {
                 return stages.report(diagnostics, body.location(op), "invalid_constant",
@@ -580,13 +628,13 @@ public struct Requests: Movable {
 
     /// 布局和模块选择共用已检查的依赖闭包。临时结果不会进入运行期程序。
     async Bool evaluate_closure(
-        Self&! self, convert.Pipeline&! p, stages.Functions& functions, sema.signatures.Requests& requests,
+        Self&! self, convert.Pipeline& p, stages.Publication& functions, sema.signatures.Requests& requests,
         diagnostic.DiagnosticStore&! diagnostics, stages.Work& work
     ) {
         guard work is .dependencies(ref path, _, _) else { return false; }
         _ program! = reachability.Program();
         for index in path.closure.slice() {
-            _ item! = functions.snapshot(p.ctx$.mut_ref(), index);
+            _ item! = functions.access<stages.Function>({ [p, index] data => data.snapshot(p.ctx$.ref(), index) });
             if (!item.finish(p, diagnostics)) { return false; }
             self.register(p, program$.mut_ref(), item.body$.move(), item.generic, item.nested,
                 item.evaluation, item.storage, item.scopes$.move(), item.constructor, item.facts$.ref());
@@ -600,19 +648,19 @@ public struct Requests: Movable {
     }
 
     public async Int? select_alias(
-        Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, list.ArrayList<ir.Body>& input,
+        Self&! self, convert.Pipeline& p, syntax.FunctionOps ops, list.ArrayList<ir.Body>& input,
         sema.signatures.Requests& requests, sema.signatures.Declaration decl, Int index,
         diagnostic.DiagnosticStore&! diagnostics
     ) {
         _ symbol = func.symbol(p.ctx$.ref(), decl.signature)$.some();
-        _ functions! = stages.Functions(retain = true);
+        _ functions! = stages.Publication(retain = true);
         _ pass = p.function_pass(ops);
         stages.Work bind! = stages.function_work(index, false, decl);
-        if (!self.complete(p, pass$.ref(), input, functions$.mut_ref(), requests, diagnostics, bind$.mut_ref())) {
+        if (!Self.complete(p, pass$.ref(), input, functions$.ref(), requests, diagnostics, bind$.mut_ref())) {
             return null;
         }
         stages.Work closure! = stages.closure_work(symbol);
-        if (!self.complete(p, pass$.ref(), input, functions$.mut_ref(), requests, diagnostics, closure$.mut_ref())
+        if (!Self.complete(p, pass$.ref(), input, functions$.ref(), requests, diagnostics, closure$.mut_ref())
             || !self.evaluate_closure(p, functions$.ref(), requests, diagnostics, closure$.ref())) { return null; }
         _ item = input.ref_at(index);
         guard self.values.get(symbol.index) is .some(value) && value$.get() is .bits(bits) else {
@@ -624,20 +672,20 @@ public struct Requests: Movable {
 
     /// 只有新定义加入时才启动下一轮，等待常量只恢复当前工作。
     public async Bool resolve_constraints(
-        Self&! self, convert.Pipeline&! p, sema.functions.FunctionPass& pass, list.ArrayList<ir.Body>& input,
-        stages.Functions&! functions, sema.signatures.Requests& requests,
+        convert.Pipeline&! p, sema.functions.FunctionPass& pass, list.ArrayList<ir.Body>& input,
+        stages.Publication&! functions, sema.signatures.Requests& requests,
         diagnostic.DiagnosticStore&! diagnostics, Bool restore, Bool defaults
     ) {
         while true {
             stages.Work check! = .ownership;
-            if (!self.complete(p, pass, input, functions, requests, diagnostics, check$.mut_ref())) { return false; }
+            if (!Self.complete(p, pass, input, functions, requests, diagnostics, check$.mut_ref())) { return false; }
             if restore && !p.resolution.restore_checks(p.ctx$.ref()) {
                 _ loc = ir.Location(source = requests.symbols_view().file_at(0)$.some(), start = 0, length = 0);
                 return stages.report(diagnostics, loc, "invalid_bindings",
                     "invalid resolution bindings or obligations");
             }
             _ constraints! = functions.begin_constraints();
-            if (!self.complete(p, pass, input, functions, requests, diagnostics, constraints$.mut_ref())) {
+            if (!Self.complete(p, pass, input, functions, requests, diagnostics, constraints$.mut_ref())) {
                 return false;
             }
             guard constraints$.move() is .constraints(round) else { return false; }
@@ -645,7 +693,7 @@ public struct Requests: Movable {
             if (!defaults) { return true; }
             _ before = functions.len();
             stages.Work load! = .defaults;
-            if (!self.complete(p, pass, input, functions, requests, diagnostics, load$.mut_ref())) { return false; }
+            if (!Self.complete(p, pass, input, functions, requests, diagnostics, load$.mut_ref())) { return false; }
             if (before == functions.len()) { return true; }
         }
         return false;
@@ -653,8 +701,8 @@ public struct Requests: Movable {
 
     /// 扩展目标和条件仍在登记中。需要常量时仅把共享查询交给函数转换。
     public async Bool prepare_declarations(
-        convert.Pipeline&! p, sema.functions.FunctionPass& pass, list.ArrayList<ir.Body>& input,
-        stages.Functions&! functions, sema.signatures.Requests&! requests, diagnostic.DiagnosticStore&! diagnostics
+        convert.Pipeline& p, sema.functions.FunctionPass& pass, list.ArrayList<ir.Body>& input,
+        stages.Publication& functions, sema.signatures.Requests&! requests, diagnostic.DiagnosticStore&! diagnostics
     ) {
         while true {
             _ outcome = requests.prepare(p.ctx$.ref(), p.resolution$.ref());
@@ -667,18 +715,18 @@ public struct Requests: Movable {
 
     /// 等待布局时保留同批其余结果。恢复只推进当前定义，不重新调度整批。
     public async Bool submit(
-        Self&! self, convert.Pipeline&! p, sema.functions.FunctionPass& pass, list.ArrayList<ir.Body>& input,
-        stages.Functions&! functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+        convert.Pipeline& p, sema.functions.FunctionPass& pass, list.ArrayList<ir.Body>& input,
+        stages.Publication& functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
         list.ArrayList<stages.Converted>&! batch
     ) {
         while !batch.empty() {
             _ result! = batch.pop();
             _ item = input.ref_at(result.state.index);
-            _ ok = try functions.accept(p, requests, item, diagnostics, result.state$.mut_ref(),
+            _ ok = try commit(functions, p, requests, item, diagnostics, result.state$.mut_ref(),
                 result.outcome$.move(), false, true) catch task {
                 if (!Self.resolve_layout(p, pass, input, functions, requests, diagnostics, task)) { return false; }
                 stages.Work work! = .function(false, true, result.state$.move());
-                self.complete(p, pass, input, functions, requests, diagnostics, work$.mut_ref())
+                Self.complete(p, pass, input, functions, requests, diagnostics, work$.mut_ref())
             };
             if (!ok) { return false; }
         }
@@ -687,8 +735,8 @@ public struct Requests: Movable {
 
     /// 每次只推进栈顶工作。布局发布后恢复直接等待它的步骤，失败时整条路径放弃生产权。
     public async Bool complete(
-        Self&! self, convert.Pipeline&! p, sema.functions.FunctionPass& pass, list.ArrayList<ir.Body>& input,
-        stages.Functions&! functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+        convert.Pipeline& p, sema.functions.FunctionPass& pass, list.ArrayList<ir.Body>& input,
+        stages.Publication& functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
         stages.Work&! work
     ) {
         while true {
@@ -702,8 +750,8 @@ public struct Requests: Movable {
 
     /// 只有确实缺少布局时才获取共享句柄。每个未决初值独占自己的依赖遍历。
     async Bool resolve_layout(
-        convert.Pipeline&! p, sema.functions.FunctionPass& pass, list.ArrayList<ir.Body>& input,
-        stages.Functions&! functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+        convert.Pipeline& p, sema.functions.FunctionPass& pass, list.ArrayList<ir.Body>& input,
+        stages.Publication& functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
         sema.signatures.Demand initial
     ) {
         _ path! = LayoutPath(shared = p.resolution.shared.share());
@@ -738,7 +786,7 @@ public struct Requests: Movable {
             if (!roots.evaluate_closure(p, functions, requests, diagnostics, frame.work$.ref())) { return false; }
             guard roots.indices.get(task.symbol.index) is .some(index)
                 && roots.values.get(task.symbol.index) is .some(value)
-                && data_ir.argument(p.ctx$.mut_ref(), value$.get(), roots.values$.ref()) is .some(argument)
+                && data_ir.argument(p.ctx$.ref(), value$.get(), roots.values$.ref()) is .some(argument)
                 && p.resolution.commit_dimension(p.ctx$.ref(), frame.ticket, task.symbol, task.site,
                     roots.roots.ref_at(index$.get()).result, argument) != null
                 else {

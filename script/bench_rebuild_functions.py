@@ -40,9 +40,13 @@ def main():
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--repeat", type=int, default=9)
+    parser.add_argument("--package", type=Path, action="append", default=[], help="额外检查的包目录，可重复")
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat 必须为正数")
+    for package in args.package:
+        if not package.is_dir():
+            parser.error(f"找不到包目录 {package}")
     print("case,compiler,wall_ms,user_ms,system_ms,peak_MiB")
     with TemporaryDirectory() as directory:
         for kind, count, depth in [
@@ -56,6 +60,19 @@ def main():
             lines.append("Int main() { f0(1) }")
             source.write_text("\n".join(lines) + "\n", encoding="utf-8")
             compare((args.baseline, args.candidate), source, args.repeat)
+
+        # 相同的工作量，分别把长函数集中、分散到各个批次中。
+        for distribution, depths in [
+            ("clustered", [600] * 8 + [1] * 56),
+            ("spread", ([600] + [1] * 7) * 8),
+        ]:
+            source = Path(directory) / f"mixed_{distribution}.jiang"
+            lines = [f"Int f{i}(Int n) {{ n{' + 1' * depth} }}" for i, depth in enumerate(depths)]
+            lines.append("Int main() { f0(1) }")
+            source.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            compare((args.baseline, args.candidate), source, args.repeat)
+    for package in args.package:
+        compare((args.baseline, args.candidate), package, args.repeat)
 
 
 if __name__ == "__main__":

@@ -170,7 +170,7 @@ public struct Function: Movable {
     }
 
     /// 作用域和借用检查需要声明签名。检查结束后求值块成为匿名区域，没有运行期调用入口。
-    public Bool finish(Self&! self, convert.Pipeline&! p, diagnostic.DiagnosticStore&! diagnostics) {
+    public Bool finish(Self&! self, convert.Pipeline& p, diagnostic.DiagnosticStore&! diagnostics) {
         if (self.generic) { return true; }
         guard self.evaluation is .some(signature) else { return true; }
         _ result = func.component(p.ctx$.ref(), signature, 0)$.some();
@@ -395,6 +395,75 @@ public Work closure_work(ir.Symbol root) {
     return .dependencies(Dependencies(), false, root);
 }
 
+/// 同一协调域内，任务只在同步步骤独占定义。调用图在整轮任务汇合后替换。
+public struct Publication: Movable {
+    public sema.applications.CallGraph calls! = sema.applications.CallGraph();
+    Mutex<list.ArrayList<Functions>>^ slot;
+
+    public init(self, Bool retain) {
+        _ owned! = list.ArrayList<Functions>(1);
+        owned.add(Functions(retain = retain));
+        self.slot = new Mutex<list.ArrayList<Functions>>(owned);
+    }
+
+    // 锁只保护所有权移交。禁止重入，回调不能挂起或带出对定义的借用。
+    @life(return: action.r)
+    public R access<R>(self, FnOnce<R r, Functions&! x> action) {
+        _ owned! = self.slot.with_lock<list.ArrayList<Functions>>({ slot => slot.take() });
+        assert(!owned.empty());
+        _ result = action(owned.mut_ref_at(0));
+        self.slot.with_lock<Void>({ [owned] slot => slot$.set(owned); });
+        return result;
+    }
+
+    public Int len(self) { return self.access<Int>({ data => data.len() }); }
+
+    public Bool committed(self, ir.Context& ctx, Conversion& state) {
+        return self.access<Bool>({ [ctx, state] data => data.committed(ctx, state) });
+    }
+
+    public Step next(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests,
+        diagnostic.DiagnosticStore&! diagnostics, Work&! work
+    ) {
+        _ graph = self.calls$.ref();
+        return self.access<Step>({ [p, requests, graph, diagnostics, work] data =>
+            data.next(p, requests, graph, diagnostics, work)
+        });
+    }
+
+    public Void published(self, ir.Symbol symbol) {
+        self.access<Void>({ [symbol] data => data.published(symbol); });
+    }
+
+    /// 同批只读已提交的索引。回收全部工作域任务后，调用方按源码顺序从尾部取出结果。
+    @life()
+    public async list.ArrayList<Converted> batch(
+        Self&! self, ir.Context& ctx, sema.Resolution& resolution, sema.signatures.Requests& requests,
+        sema.functions.FunctionPass& pass, func.Ops source, list.ArrayList<ir.Body>& input, Int first, Int end
+    ) {
+        _ ready = self.take();
+        _ results = ready.batch(ctx, resolution, requests, pass, source, input, first, end);
+        self.restore(ready);
+        return results;
+    }
+
+    /// 汇合后取回集合。
+    public Functions take(Self&! self) {
+        return self.slot.with_lock<Functions>({ slot => slot.pop() });
+    }
+
+    public Void restore(Self&! self, Functions data) {
+        self.slot.with_lock<Void>({ [data] slot => assert(slot.empty()); slot.add(data); });
+    }
+
+    /// 旧图在新一轮开始时失效。未完成的调用选择只属于本次工作项。
+    public Work begin_constraints(Self&! self) {
+        self.calls = sema.applications.CallGraph();
+        return .constraints(sema.signatures.Constraints());
+    }
+}
+
 /// 仅在构造结果携带借用时等待目标位置的来源。完成顺序不改变转储与发射顺序。
 public struct Functions: Movable {
     // 检查模式立即释放已完成的函数。仅等待来源的函数进入队列，任务编号与发射顺序分离。
@@ -402,7 +471,7 @@ public struct Functions: Movable {
     // 局部区域允许先于所属函数完成，依赖只沿 IR 中的符号引用收集。
     map.WyHashMap<Int, Int> loaded! = map.WyHashMap<Int, Int>();
 
-    public Function snapshot(self, ir.Context&! ctx, Int index) {
+    public Function snapshot(self, ir.Context& ctx, Int index) {
         _ item = self.items.get(index)$.some();
         ir.Replacement[0] empty = [];
         _ scopes! = list.ArrayList<ownership.loans.Scope>();
@@ -422,19 +491,18 @@ public struct Functions: Movable {
     map.WyHashMap<Int, Bool> constructors! = map.WyHashMap<Int, Bool>();
     ir.Worklist work! = ir.Worklist();
 
-    public sema.applications.CallGraph calls! = sema.applications.CallGraph();
     sema.calls.DefaultBodies defaults! = sema.calls.DefaultBodies();
 
     Bool review(
-        self, convert.Pipeline&! p, sema.signatures.Requests& requests,
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
         diagnostic.DiagnosticStore&! diagnostics, Int index, Int owner, Int? key
     ) {
         _ item = self.items.get(index)$.some();
         ir.Replacement[0] empty = [];
-        _ body! = item.body.clone_with(p.ctx$.mut_ref(), empty[..]);
+        _ body! = item.body.clone_with(p.ctx$.ref(), empty[..]);
         _ plan! = sema.calls.OperandPlan();
-        if key is .some(instance) && !self.calls.plan_review(
-            p.ctx$.mut_ref(), body$.ref(), owner, instance, plan$.mut_ref()) {
+        if key is .some(instance) && !graph.plan_review(
+            p.ctx$.ref(), body$.ref(), owner, instance, plan$.mut_ref()) {
             return report(diagnostics, body.location(body.root()), "invalid_specialization", "invalid operands");
         }
         if (!p.review_calls(body$.mut_ref(), plan$.ref(), self.defaults$.ref())) {
@@ -448,7 +516,7 @@ public struct Functions: Movable {
     }
 
     Bool review_writes(
-        self, convert.Pipeline&! p, sema.signatures.Requests& requests,
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
         diagnostic.DiagnosticStore&! diagnostics, Int index
     ) {
         _ item = self.items.get(index)$.some();
@@ -456,14 +524,14 @@ public struct Functions: Movable {
         _ source = item.body$.ref();
         _ symbol = func.symbol(p.ctx$.ref(), source.attrs(source.root())[0])$.some();
         _ calls! = list.ArrayList<parametric.Application>();
-        self.calls.bindings(p.ctx$.mut_ref(), symbol, calls$.mut_ref());
+        graph.bindings(p.ctx$.ref(), symbol, calls$.mut_ref());
         Bool checked! = false;
         for app in calls.slice() {
             _ binding = sema.Instance(application = app);
-            if (!item.writes.required(p.ctx$.mut_ref(), binding)) { continue; }
+            if (!item.writes.required(p.ctx$.ref(), binding)) { continue; }
             checked = true;
             _ changes! = list.ArrayList<ir.Replacement>();
-            binding.replacements(p.ctx$.mut_ref(), changes$.mut_ref());
+            binding.replacements(p.ctx$.ref(), changes$.mut_ref());
             _ body = p.review_body(source, changes.slice());
             _ contracts! = ownership.regions.Contracts();
             ir.Value? dest! = null;
@@ -480,17 +548,17 @@ public struct Functions: Movable {
 
     /// 未实例化的模板也要检查原默认值。具体实例按实参计划同时替换所有发生变化的调用。
     public Bool check_instances(
-        self, convert.Pipeline&! p, sema.signatures.Requests& requests,
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
         diagnostic.DiagnosticStore&! diagnostics
     ) {
         for Int i in 0..self.deferred_calls.len() {
             _ entry = self.deferred_calls.get(i);
-            if (!self.review_writes(p, requests, diagnostics, entry[0])) { return false; }
+            if (!self.review_writes(p, requests, graph, diagnostics, entry[0])) { return false; }
             if (p.resolution.uses_default(entry[1])
-                && !self.review(p, requests, diagnostics, entry[0], entry[1], null)) { return false; }
-            guard self.calls.review(entry[1]) is .some(reviews) else { continue; }
+                && !self.review(p, requests, graph, diagnostics, entry[0], entry[1], null)) { return false; }
+            guard graph.review(entry[1]) is .some(reviews) else { continue; }
             for key in reviews.instances.slice() {
-                if (!self.review(p, requests, diagnostics, entry[0], entry[1], key)) { return false; }
+                if (!self.review(p, requests, graph, diagnostics, entry[0], entry[1], key)) { return false; }
             }
         }
         return true;
@@ -502,7 +570,7 @@ public struct Functions: Movable {
 
     /// 函数体完整后才提交约束、嵌套定义与所有权检查任务。
     Bool publish(
-        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
         sema.signatures.Declaration decl, ir.Symbol symbol, sema.functions.FunctionFrame frame!,
         diagnostic.DiagnosticStore&! diagnostics, Bool direct
     ) {
@@ -512,7 +580,7 @@ public struct Functions: Movable {
         if (decl.method.initializes()) {
             self.constructors.set(symbol.index, true);
         }
-        if (!self.regions(p, requests, frame.state$.mut_ref(), diagnostics, decl.generic != null, direct)) {
+        if (!self.regions(p, requests, graph, frame.state$.mut_ref(), diagnostics, decl.generic != null, direct)) {
             return false;
         }
         ir.Attribute? evaluation = if decl.method.evaluation != null {
@@ -530,14 +598,14 @@ public struct Functions: Movable {
             self.defaults.bodies.set(symbol.index, function.body.clone_with(p.ctx$.ref(), empty[..]));
         }
         _ position = self.count;
-        if (!self.enqueue(p, requests, function, position, diagnostics)) { return false; }
+        if (!self.enqueue(p, requests, graph, function, position, diagnostics)) { return false; }
         if (self.retain) { self.loaded.set(symbol.index, position); }
         return true;
     }
 
     /// 布局请求可在函数体完成前提交已闭合的局部区域。重试时按原符号复用检查结果。
     Bool regions(
-        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
         sema.functions.FunctionState&! task, diagnostic.DiagnosticStore&! diagnostics, Bool generic, Bool direct
     ) {
         if (task.definitions.empty()) { return true; }
@@ -558,7 +626,7 @@ public struct Functions: Movable {
                 scopes = region.scopes$.move(),
                 direct = direct);
             _ position = self.count;
-            if (!self.enqueue(p, requests, nested, position, diagnostics)) { return false; }
+            if (!self.enqueue(p, requests, graph, nested, position, diagnostics)) { return false; }
             self.loaded.set(key, position);
         }
         return true;
@@ -586,7 +654,7 @@ public struct Functions: Movable {
     }
 
     Bool enqueue(
-        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
         Function function!, Int index, diagnostic.DiagnosticStore&! diagnostics
     ) {
         self.count += 1;
@@ -604,7 +672,7 @@ public struct Functions: Movable {
             self.work.add();
         } else {
             if (!check_ownership(p, function$.mut_ref(), requests, diagnostics, self.sources$.mut_ref(),
-                self.receivers$.mut_ref(), self.work$.mut_ref(), self.calls.sites$.ref())) { return false; }
+                self.receivers$.mut_ref(), self.work$.mut_ref(), graph.sites$.ref())) { return false; }
             _ review = function.review(p.resolution$.ref(), symbol);
             if (!self.keep(review, symbol, index)) { return true; }
         }
@@ -622,7 +690,6 @@ public struct Functions: Movable {
         return Converted(state = state, outcome = outcome);
     }
 
-    /// 同批只读已提交的索引。回收全部工作域任务后，调用方按源码顺序从尾部取出结果。
     @life()
     public async list.ArrayList<Converted> batch(
         self, ir.Context& ctx, sema.Resolution& resolution, sema.signatures.Requests& requests,
@@ -671,8 +738,8 @@ public struct Functions: Movable {
 
     /// 先前的布局求值可能已按需加载同一个函数，提交前按符号重新检查。
     public Bool@sema.signatures.Demand accept(
-        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, ir.Body& item,
-        diagnostic.DiagnosticStore&! diagnostics, Conversion&! state, Outcome outcome!, Bool only, Bool direct
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
+        ir.Body& item, diagnostic.DiagnosticStore&! diagnostics, Conversion&! state, Outcome outcome!, Bool only, Bool direct
     ) {
         if outcome$.ref() is .failed(site, code) {
             _ text = p.ctx.attribute_name(code);
@@ -690,7 +757,7 @@ public struct Functions: Movable {
             if (demand.local) {
                 _ pending! = state.saved.pop();
                 _ paused = pending.state.paused();
-                if (!self.regions(p, requests, pending.state$.mut_ref(), diagnostics, false,
+                if (!self.regions(p, requests, graph, pending.state$.mut_ref(), diagnostics, false,
                     direct && paused)) { return false; }
                 if (paused) { state.saved.add(pending); }
             }
@@ -699,29 +766,23 @@ public struct Functions: Movable {
         if outcome$.move() is .ready(frame) {
             _ decl = state.signature$.some();
             _ symbol = func.symbol(p.ctx$.ref(), decl.signature)$.some();
-            return self.publish(p, requests, decl, symbol, frame, diagnostics, direct);
+            return self.publish(p, requests, graph, decl, symbol, frame, diagnostics, direct);
         }
         if (only || direct || state.signature != null) { return true; }
         return report(diagnostics, item.location(item.root()), "missing_definition", "missing definition");
     }
 
-    /// 旧图在新一轮开始时失效。未完成的调用选择只属于本次工作项。
-    public Work begin_constraints(Self&! self) {
-        self.calls = sema.applications.CallGraph();
-        return .constraints(sema.signatures.Constraints());
-    }
-
     /// 遍历时只选出下一项依赖。转换和等待均发生在此借用结束后。
     public Step next(
-        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
         diagnostic.DiagnosticStore&! diagnostics, Work&! work
     ) {
         if work is .dependencies(ref! path, calls, root) {
             if self.dependency(p, requests, path, root, calls) is .some(symbol) { return .load(symbol, null); }
             if (root == null) { return .done; }
-            return self.check(p, requests, diagnostics, path);
+            return self.check(p, requests, graph, diagnostics, path);
         }
-        if work$.ref() is .ownership { return self.check(p, requests, diagnostics); }
+        if work$.ref() is .ownership { return self.check(p, requests, graph, diagnostics); }
         guard work$.ref() is .defaults else { return .failed; }
         while p.resolution.borrowed_default(self.loaded_defaults) is .some(symbol) {
             if (!self.defaults.bodies.has(symbol.index) && !self.loaded.has(symbol.index)) {
@@ -824,10 +885,10 @@ public struct Functions: Movable {
 
     /// 只有提交成功才能推进默认参数游标。依赖闭包必须能从索引取回已完成的函数体。
     public Bool@sema.signatures.Demand accept_load(
-        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, ir.Body& item,
-        diagnostic.DiagnosticStore&! diagnostics, Work& work, ir.Symbol symbol, Int? waiter, Converted result!
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
+        ir.Body& item, diagnostic.DiagnosticStore&! diagnostics, Work& work, ir.Symbol symbol, Int? waiter, Converted result!
     ) {
-        _ ok = try self.accept(p, requests, item, diagnostics, result.state$.mut_ref(),
+        _ ok = try self.accept(p, requests, graph, item, diagnostics, result.state$.mut_ref(),
             result.outcome$.move(), false, false) catch demand {
             self.suspended.set(symbol.index, result.state$.move());
             if waiter is .some(task) { self.work.depend(task, UInt64(demand.symbol.index) * 2 + 1); }
@@ -845,7 +906,7 @@ public struct Functions: Movable {
     public Void published(Self&! self, ir.Symbol symbol) { self.work.wake(UInt64(symbol.index) * 2 + 1); }
 
     Step check(
-        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
         diagnostic.DiagnosticStore&! diagnostics, Dependencies&? path = null
     ) {
         while self.work.next() is .some(task) {
@@ -869,7 +930,7 @@ public struct Functions: Movable {
                 continue;
             }
             if (!check_ownership(p, self.items.get_mut(index)$.some(), requests, diagnostics,
-                self.sources$.mut_ref(), self.receivers$.mut_ref(), self.work$.mut_ref(), self.calls.sites$.ref())) {
+                self.sources$.mut_ref(), self.receivers$.mut_ref(), self.work$.mut_ref(), graph.sites$.ref())) {
                 return .failed;
             }
             self.items.get_mut(index)$.some().blocked_at = null;
@@ -894,7 +955,7 @@ public enum Stage { syntax_ir, check, resolution, signatures, sema_ir, core_ir, 
 
 /// 转储和运行期发射共用同一套目标转换与验证。
 public async Bool lower_core(
-    convert.Pipeline&! p, ir.Body&! body, diagnostic.DiagnosticStore&! diagnostics,
+    convert.Pipeline& p, ir.Body&! body, diagnostic.DiagnosticStore&! diagnostics,
     sema.shapes.Table& layouts, ir.Type? result = null
 ) {
     // 所有权检查完成后，按唯一使用链将构造目标直接绑定到最终存储。
@@ -909,7 +970,7 @@ public async Bool lower_core(
             plan.collect(p, body, op);
         }
         if parametric.layout_type(p.ctx$.ref(), body.name(op), body.attrs(op)) is .some(t) {
-            guard representation.answer(p.ctx$.mut_ref(), t, body.attrs(op)[0]) is .some(value) else {
+            guard representation.answer(p.ctx$.ref(), t, body.attrs(op)[0]) is .some(value) else {
                 return report(diagnostics, body.location(op), "invalid_layout", "expected a concrete type");
             }
             ir.Attribute[1] attrs = [value];
@@ -946,7 +1007,7 @@ public async Bool lower_core(
 
 /// 同一个已检查实例只转换一次，编译期执行不会消费运行期的可达队列。
 public async Bool prepare(
-    convert.Pipeline&! p, reachability.Program&! program, Int index, ir.Location site,
+    convert.Pipeline& p, reachability.Program&! program, Int index, ir.Location site,
     diagnostic.DiagnosticStore&! diagnostics, sema.applications.Bindings& bindings
 ) {
     if (!program.materialize(p, index, bindings)) {
@@ -1112,7 +1173,7 @@ public Bool verify_llvm(
 }
 
 public async Bool dump_checked(
-    convert.Pipeline&! p, ir.Body&! body, Stage stage, std.StringBuilder&! text,
+    convert.Pipeline& p, ir.Body&! body, Stage stage, std.StringBuilder&! text,
     diagnostic.DiagnosticStore&! diagnostics, sema.shapes.Table& layouts
 ) {
     if (stage != .sema_ir && !lower_core(p, body, diagnostics, layouts)) { return false; }
