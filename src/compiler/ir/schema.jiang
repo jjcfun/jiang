@@ -507,9 +507,45 @@ UInt64 signature_key(Int family, Type[]& inputs, Type[]& outputs) {
 
 /// 签名及其参数和冲突链一起发布。锁内只复制签名和类型，方言回调在锁外执行。
 struct OperationStorage: Movable {
+    list.ArrayList<Name> names! = list.ArrayList<Name>();
+    list.ArrayList<OperationName> prototypes! = list.ArrayList<OperationName>();
     list.ArrayList<Signature> signatures! = list.ArrayList<Signature>();
     InternIndex operations! = InternIndex();
     list.ArrayList<Type> parameters! = list.ArrayList<Type>();
+
+    OperationName? register(
+        Self&! self, Bool reuse, Dialect dialect, UInt8[]& name, Behavior behavior,
+        Type[]& inputs, Type[]& outputs, Int regions, Int successors,
+        RegionKind region_kind, RawFn<Int, Context&, OperationName, Attribute[]&>? verifier,
+        Bool variadic_inputs, Bool symbol_table, SymbolName? symbol_name
+    ) {
+        if (symbol_table && (regions != 1 || region_kind != .graph)) { return null; }
+        if (regions < 0 || successors < 0 || name.length == 0) { return null; }
+        if (variadic_inputs && (inputs.length != 0 || successors != 0)) { return null; }
+        if (successors > 0 && behavior != .terminator) { return null; }
+        if (behavior == .terminator && outputs.length > 0) { return null; }
+        Int family = self.names.len();
+        _ id = intern(self.names$.mut_ref(), dialect.index, name);
+        if (id != family) {
+            if (!reuse) { return null; }
+            _ prototype = self.prototypes.get(id);
+            _ old = self.signatures.get(prototype.index);
+            if (old.behavior != behavior || old.inputs != inputs.length || old.outputs != outputs.length
+                || old.regions != regions || old.successors != successors || old.region_kind != region_kind
+                || old.variadic_inputs != variadic_inputs || old.symbol_table != symbol_table
+                || old.symbol_name != symbol_name || old.verifier != verifier) { return null; }
+            return self.specialize(prototype, inputs, outputs);
+        }
+        _ sig = Signature(
+            family = family, dialect = dialect, behavior = behavior, input_start = 0, inputs = inputs.length,
+            variadic_inputs = variadic_inputs, symbol_table = symbol_table, symbol_name = symbol_name,
+            output_start = inputs.length, outputs = outputs.length,
+            regions = regions, successors = successors, region_kind = region_kind, verifier = verifier
+        );
+        _ op = self.append(signature_key(family, inputs, outputs), sig, inputs, outputs);
+        self.prototypes.add(op);
+        return op;
+    }
 
     OperationName append(Self&! self, UInt64 key, Signature sig, Type[]& inputs, Type[]& outputs) {
         Int index = self.signatures.len();
@@ -579,6 +615,10 @@ struct OperationStorage: Movable {
         }
         self.parameters.truncate(self.signatures.get(count).input_start);
         self.signatures.truncate(count);
+        Int families! = self.prototypes.len();
+        while (families > 0 && self.prototypes.get(families - 1).index >= count) { families -= 1; }
+        self.prototypes.truncate(families);
+        self.names.truncate(families);
     }
 }
 
@@ -586,20 +626,16 @@ struct OperationStorage: Movable {
 unsafe extend OperationStorage: Sendable;
 
 public struct Context: Movable, Sendable {
-    list.ArrayList<Name> dialects!;
+    Mutex<list.ArrayList<Name>>^ dialects;
     SymbolInterner symbol_ids;
     Interner values;
-    list.ArrayList<Name> names!;
-    list.ArrayList<OperationName> prototypes!;
     Mutex<OperationStorage>^ storage = new Mutex<OperationStorage>(OperationStorage());
     Atomic<Int> body_count = Atomic<Int>(0);
 
     public init(self) {
-        self.dialects = list.ArrayList<Name>();
+        self.dialects = new Mutex<list.ArrayList<Name>>(list.ArrayList<Name>());
         self.symbol_ids = SymbolInterner();
         self.values = Interner();
-        self.names = list.ArrayList<Name>();
-        self.prototypes = list.ArrayList<OperationName>();
     }
 
     /// 编号仅区分存储身份，不承担发布 Body 的同步职责。
@@ -611,18 +647,23 @@ public struct Context: Movable, Sendable {
         return id + 1;
     }
 
-    public Dialect dialect(Self&! self, Int package_key, UInt8[]& name) {
-        return Dialect(index = intern(self.dialects$.mut_ref(), package_key, name));
+    /// 方言身份只追加，按包和名称驻留。
+    public Dialect dialect(self, Int package_key, UInt8[]& name) {
+        _ id = self.dialects.with_lock<Int>({ [package_key, name] items => intern(items, package_key, name) });
+        return Dialect(index = id);
     }
 
     public Dialect? lookup_dialect(self, Int package_key, UInt8[]& name) {
-        guard find(self.dialects$.ref(), package_key, name) is .some(index) else { return null; }
+        _ id = self.dialects.with_lock<Int?>({ [package_key, name] items => find(items, package_key, name) });
+        guard id is .some(index) else { return null; }
         return Dialect(index = index);
     }
 
     public Bool is_dialect(self, Dialect d, Int package_key, UInt8[]& name) {
-        Name& item = self.dialects.ref_at(d.index);
-        return item.owner == package_key && string.equal(item.text.bytes(), name);
+        return self.dialects.with_lock<Bool>({ [d, package_key, name] items =>
+            Name& item = items.ref_at(d.index);
+            item.owner == package_key && string.equal(item.text.bytes(), name)
+        });
     }
 
     public Interner& interner(self) { return self.values$.ref(); }
@@ -657,8 +698,10 @@ public struct Context: Movable, Sendable {
 
     /// 按方言和名字取回已注册的原型，不受后续签名特化的影响。
     public OperationName? lookup_operation(self, Dialect dialect, UInt8[]& name) {
-        guard find(self.names$.ref(), dialect.index, name) is .some(family) else { return null; }
-        return self.prototypes.get(family);
+        return self.storage.with_lock<OperationName?>({ [dialect, name] data =>
+            guard find(data.names$.ref(), dialect.index, name) is .some(family) else { return null; }
+            data.prototypes.get(family)
+        });
     }
 
     /// 同一方言不能覆盖已经发布的操作。分支传给后继块的参数接在固定输入之后。
@@ -668,24 +711,33 @@ public struct Context: Movable, Sendable {
         RegionKind region_kind = .ssa_cfg, RawFn<Int, Context&, OperationName, Attribute[]&>? verifier = null,
         Bool variadic_inputs = false, Bool symbol_table = false, SymbolName? symbol_name = null
     ) {
-        if (symbol_table && (regions != 1 || region_kind != .graph)) { return null; }
-        if (regions < 0 || successors < 0 || name.length == 0) { return null; }
-        if (variadic_inputs && (inputs.length != 0 || successors != 0)) { return null; }
-        if (successors > 0 && behavior != .terminator) { return null; }
-        if (behavior == .terminator && outputs.length > 0) { return null; }
-        Int family = self.names.len();
-        if (intern(self.names$.mut_ref(), dialect.index, name) != family) { return null; }
-        _ sig = Signature(
-            family = family, dialect = dialect, behavior = behavior, input_start = 0, inputs = inputs.length,
-            variadic_inputs = variadic_inputs, symbol_table = symbol_table, symbol_name = symbol_name,
-            output_start = inputs.length, outputs = outputs.length,
-            regions = regions, successors = successors, region_kind = region_kind, verifier = verifier
-        );
-        _ op = self.storage.with_lock<OperationName>({ [sig, inputs, outputs] data =>
-            data.append(signature_key(sig.family, inputs, outputs), sig, inputs, outputs)
+        return self.register(false, dialect, name, behavior, inputs, outputs, regions, successors,
+            region_kind, verifier, variadic_inputs, symbol_table, symbol_name);
+    }
+
+    /// 按需登记同一操作族。重复请求只能特化类型，不能替换验证规则或修改结构。
+    public OperationName? intern_operation(
+        self, Dialect dialect, UInt8[]& name, Behavior behavior,
+        Type[]& inputs, Type[]& outputs, Int regions = 0, Int successors = 0,
+        RegionKind region_kind = .ssa_cfg, RawFn<Int, Context&, OperationName, Attribute[]&>? verifier = null,
+        Bool variadic_inputs = false, Bool symbol_table = false, SymbolName? symbol_name = null
+    ) {
+        return self.register(true, dialect, name, behavior, inputs, outputs, regions, successors,
+            region_kind, verifier, variadic_inputs, symbol_table, symbol_name);
+    }
+
+    OperationName? register(
+        self, Bool reuse, Dialect dialect, UInt8[]& name, Behavior behavior,
+        Type[]& inputs, Type[]& outputs, Int regions, Int successors,
+        RegionKind region_kind, RawFn<Int, Context&, OperationName, Attribute[]&>? verifier,
+        Bool variadic_inputs, Bool symbol_table, SymbolName? symbol_name
+    ) {
+        return self.storage.with_lock<OperationName?>({
+            [reuse, dialect, name, behavior, inputs, outputs, regions, successors,
+                region_kind, verifier, variadic_inputs, symbol_table, symbol_name] data =>
+            data.register(reuse, dialect, name, behavior, inputs, outputs, regions, successors,
+                region_kind, verifier, variadic_inputs, symbol_table, symbol_name)
         });
-        self.prototypes.add(op);
-        return op;
     }
 
     public OperationName specialize_type(self, OperationName op, Int position, Type t) {
@@ -709,14 +761,12 @@ public struct Context: Movable, Sendable {
     #end
     public Void rewind_operations(Self&! self, Int count) {
         self.storage.with_lock<Void>({ [count] data => data.rewind(count) });
-        Int families! = self.prototypes.len();
-        while (families > 0 && self.prototypes.get(families - 1).index >= count) { families -= 1; }
-        self.prototypes.truncate(families);
-        self.names.truncate(families);
     }
 
     public OperationName prototype(self, OperationName op) {
-        return self.prototypes.get(self.signature(op).family);
+        return self.storage.with_lock<OperationName>({ [op] data =>
+            data.prototypes.get(data.signatures.get(op.index).family)
+        });
     }
     /// 结构检查完成后调用方言规则。零表示通过，非零诊断编号归该操作的方言解释。
     public Int validate(self, OperationName name, Attribute[]& attrs) {
@@ -746,10 +796,24 @@ public struct Context: Movable, Sendable {
         return self.parameter(sig.output_start + n);
     }
 
+    // 名称字节独立分配。回退需要独占 Context，不能与已借出的切片并存。
+    @life(return: self)
     public UInt8[]& operation_name(self, OperationName name) {
-        return self.names.ref_at(self.signature(name).family).text.bytes();
+        _ view = self.storage.with_lock<(UInt8*, Int)>({ [name] data =>
+            _ bytes = data.names.ref_at(data.signatures.get(name.index).family).text.bytes();
+            unsafe { (bytes$.ptr(), bytes.length) }
+        });
+        return unsafe { view[0][0..view[1]] };
     }
-    public UInt8[]& dialect_name(self, Dialect dialect) { return self.dialects.ref_at(dialect.index).text.bytes(); }
+    // 字节由各自的 String 持有，名称表只追加。扩容移动条目时字节地址不变，切片随 Context 失效。
+    @life(return: self)
+    public UInt8[]& dialect_name(self, Dialect dialect) {
+        _ view = self.dialects.with_lock<(UInt8*, Int)>({ [dialect] items =>
+            _ bytes = items.ref_at(dialect.index).text.bytes();
+            unsafe { (bytes$.ptr(), bytes.length) }
+        });
+        return unsafe { view[0][0..view[1]] };
+    }
     public UInt8[]& type_name(self, Type t) { return self.values.type_name(t); }
     public UInt8[]& symbol_name(self, Symbol symbol) { return self.symbol_ids.symbol_name(symbol); }
     public UInt8[]& attribute_name(self, Attribute attr) { return self.values.attribute_name(attr); }
