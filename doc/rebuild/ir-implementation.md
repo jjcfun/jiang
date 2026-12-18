@@ -55,6 +55,22 @@ Requests.prepare_signature → 本次推导使用的 Self 和签名类型
 [泛型签名重试](../../test/rebuild/run/generic_method_retry.jiang)需要等待数组长度，
 [计算型导入](../../test/rebuild/run/direct_ir_alias_discovery.jiang)在发现后续模块后重试。
 
+### P0 函数约束提交
+
+```text
+FunctionPass.run → FunctionTask.pending
+    → verify_functions → Resolution.publish_definition
+        → 检查已有的默认值依赖和本批次内的环
+        → default_use + extension_call + obligation
+```
+
+[函数任务](../../src/compiler/dialect/jiang/sema/functions.jiang)独占普通调用、隐式迭代、默认值、
+常量条件和存储要求。转换中途等待布局时，局部求值仍可使用已闭合的区域，外层函数批次随任务丢弃。
+[提交](../../src/compiler/dialect/jiang/sema/members.jiang)在图锁内先检查整批默认值依赖，再写入操作和索引。
+[重试测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖同批成环、借用标记以及重试后的来源位置。
+扩展重选按选定调用点独立提交。类型准备产生的约束仍在传播前单独发布。
+本次提交边界是函数转换和 IR 验证完成，后续所有权检查仍可能报告错误。
+
 ### P0 泛型约束与调用复核
 
 ```text
@@ -100,7 +116,7 @@ applications.find_witness → Resolution.method → 查找目标声明，返回�
 
 `sema` 包内的文件导入已无环。语义依赖仍允许递归，由签名和类型请求处理。
 
-**剩余偏差**　类型准备仍持图锁，函数转换仍独占 Requests 中的类型绑定、扩展匹配和待提交约束。
+**剩余偏差**　类型准备仍持图锁，函数转换仍独占 Requests 中的类型绑定和扩展匹配。类型准备的约束仍由 `type_names.Names` 收集。
 按需展开投影仍在解析图锁内查找关联项并计算约束。方法和投影索引随解析图整体重建，尚未支持跨版本局部失效。
 约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。Driver 仍处理布局重试。
 core 和 LLVM 使用 PassManager，前端仍直接调用 FunctionPass。
