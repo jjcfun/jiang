@@ -18,7 +18,7 @@
 | Driver / Parser | Parser 直接生成语法 IR。Driver 选择输入、目标和执行域 | Driver 仍遍历定义并安排约束检查、实例准备和发射 |
 | Context | `convert.Pipeline.ctx` 管理方言、身份与驻留 | 验证并发驻留的一致性 |
 | IR Storage | 源码绑定图、解析图和函数体保存事实。`Resolution.state` 保护声明和解析图 | 完整恢复时仍需持锁扫描一次解析图 |
-| AnalysisManager | 管理作用域索引和部分派生分析 | 类型匹配索引仍由方言维护，递归匹配还占用声明图锁 |
+| AnalysisManager | 管理作用域索引和部分派生分析 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
 | RequestManager | `Resolution.shared` 负责签名认领与唤醒 | `evaluations.Requests` 仍协调布局重试和求值 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
 | 函数任务 | 函数体、待发布约束和默认值依赖遍历由任务独占 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
@@ -52,9 +52,20 @@ Driver.lower → evaluations.convert_item → stages.resolve_item / FunctionPass
 删除操作可能压缩 IR 存储，旧操作句柄随之失效。当前恢复范围是整张图，恢复期间需要独占修改权。
 [别名与常量用例](../../test/compiler/ir/framework/run/alias_queries.jiang)覆盖冲突、删除和再次恢复。
 
-[类型匹配](../../src/compiler/rebuild/convert.jiang)的依赖判断、候选类型替换、模式核对、类型匹配和扩展绑定仍持有图锁。
-[重新绑定](../../src/compiler/dialect/jiang/sema/inference.jiang)通过操作句柄读取实例键。
-索引恢复还需覆盖名义类型实例，避免压缩后继续使用旧操作句柄。
+当前持锁遍历分两种。显式转储解析图时，[Driver](../../src/compiler/rebuild/driver.jiang)触发完整恢复、
+约束索引复核和最终验证与格式化。正常生成可执行文件时，[静态数据收集](../../src/compiler/rebuild/stages.jiang)
+还会持锁遍历外部链接作用域来找出导出的全局变量。
+
+### P0 类型匹配
+
+`Resolution` 持有 [TypeMatcher](../../src/compiler/dialect/jiang/sema/inference.jiang)。
+任务共享只读索引。依赖判断、候选类型替换、模式检查和扩展匹配都不需要借用声明图。
+重新绑定持有驻留的实例键。只有发布布局需要定位操作，发布前核对所属图、实例符号和键。
+
+完整恢复需要独占 `Resolution`。扫描解析图时收集 `nominal_instance` 的操作和属性句柄，
+解锁后校验实参和布局，构建新索引。恢复失败时丢弃新索引。操作压缩后，写入前必须完成恢复。
+[正式入口](../../src/compiler/rebuild/convert.jiang)直接查询类型依赖。
+[方言测试](../../test/compiler/ir/framework/run/high_level.jiang)单独覆盖嵌套名义实例的替换和重新发布。
 
 ### P0 嵌套关联类型
 

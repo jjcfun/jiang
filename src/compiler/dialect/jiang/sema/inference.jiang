@@ -42,16 +42,21 @@ params.ConstArg? sentinel(ir.Context& ctx, mem.Slice view) {
 
 struct Nominal: Copyable, Sendable {
     ir.Symbol source;
-    ir.Attribute? arguments;
+    ir.Attribute? key;
     ir.Operation? operation = null;
     Bool symbolic = true;
+
+    ir.Attribute? arguments(self, ir.Context& ctx) {
+        guard self.key is .some(instance) && ctx.arguments(instance)[1] is .attribute(args) else { return null; }
+        return args;
+    }
 }
 
 /// 同一个名义类型可在签名与局部声明中重复出现。只保存稳定句柄，创建内层实例时查询图可以继续增长。
 public struct Rebinding: Copyable {
     public ir.Type formal;
     public ir.Symbol source;
-    ir.Operation operation;
+    ir.Attribute key;
     /// 签名已负责参数和返回值的布局。仅函数体引用的实例需保留首次使用位置以诊断约束。
     public ir.Location? use_site = null;
 
@@ -76,10 +81,9 @@ public struct Rebinding: Copyable {
         return true;
     }
 
-    public generic.Instance apply(self, ir.Context& ctx, ir.Body& graph, ir.Replacement[]& items) {
+    public generic.Instance apply(self, ir.Context& ctx, ir.Replacement[]& items) {
         ir.Substitution mapping! = ir.Substitution(items);
-        _ key = graph.attrs(self.operation)[1];
-        return generic.Instance.substitute_key(ctx, key, mapping$.mut_ref())$.some();
+        return generic.Instance.substitute_key(ctx, self.key, mapping$.mut_ref())$.some();
     }
 }
 
@@ -89,6 +93,14 @@ public struct Projection: Copyable, Sendable {
     public ir.Type receiver;
     public ir.Symbol requirement;
     public ir.Type member;
+}
+
+/// 恢复时只从图中带出句柄，不让属性切片或图内借用离开临界区。
+public struct InstanceSite: Copyable {
+    public ir.Operation op;
+    public ir.Attribute identity;
+    public ir.Attribute key;
+    public ir.Attribute? layout;
 }
 
 /// 只索引声明身份和查询图里已驻留的实参。模板本身没有绑定，不能按字段布局展开。
@@ -116,8 +128,32 @@ public struct TypeMatcher: Movable, Sendable {
         return TypeMatcher(op = generic.define_nominal(ctx, d));
     }
 
-    public Void prototype(Self&! self, ir.Symbol symbol) {
-        self.entries.set(symbol.index, Nominal(source = symbol, arguments = null));
+    // 原型由实例所属的声明确定。首次登记和恢复都在操作校验通过后写入索引。
+    Bool index_instance(Self&! self, ir.Context& ctx, ir.Symbol symbol, ir.Operation op, ir.Type? layout) {
+        guard ctx.scope(symbol) is .some(owner) && ctx.symbol_key(symbol) is .some(key)
+            && !self.entries.has(symbol.index) && ctx.arguments(key)[1] is .attribute(args) else { return false; }
+        if (!self.entries.has(owner.index)) { self.entries.set(owner.index, Nominal(source = owner, key = null)); }
+        _ symbolic = self.symbolic_binding(ctx, args);
+        self.entries.set(symbol.index, Nominal(source = owner, key = key, operation = op, symbolic = symbolic));
+        if layout is .some(t) {
+            if (self.layouts.has(key.index)) { return false; }
+            self.layouts.set(key.index, t);
+        }
+        return true;
+    }
+
+    /// 调用方在锁外构造新索引。只在全部实例恢复成功后发布。
+    public Bool restore(Self&! self, ir.Context& ctx, InstanceSite[]& instances) {
+        for item in instances {
+            ir.Attribute[3] attrs = [item.identity, item.key, item.layout ?? item.identity];
+            _ count = if item.layout == null { 2 } else { 3 };
+            guard ctx.validate(self.op, attrs[..count]) == 0
+                && ctx.arguments(item.identity)[0] is .symbol_ref(symbol) else { return false; }
+            ir.Type? layout! = null;
+            if item.layout is .some(value) && ctx.arguments(value)[0] is .type_ref(t) { layout = t; }
+            if (!self.index_instance(ctx, symbol, item.op, layout)) { return false; }
+        }
+        return true;
     }
 
     public Bool register(
@@ -128,12 +164,10 @@ public struct TypeMatcher: Movable, Sendable {
         ir.Parameter[1] id = [.symbol_ref(symbol)];
         ir.Attribute[2] attrs = [ctx.attribute(d, "nominal", id[..]), instance];
         ir.Value[0] empty = [];
+        assert(!self.entries.has(symbol.index) && ctx.validate(self.op, attrs[..]) == 0);
         _ op = graph.append(ctx, block, self.op, empty[..], loc, attrs[..]);
-        guard ctx.arguments(graph.attrs(op)[1])[1] is .attribute(args) else { assert(false); return false; }
-        _ symbolic = self.symbolic_binding(ctx, args);
-        self.entries.set(symbol.index, Nominal(source = ctx.scope(symbol)$.some(), arguments = args,
-            operation = op, symbolic = symbolic));
-        return symbolic;
+        assert(self.index_instance(ctx, symbol, op, null));
+        return self.entries.get(symbol.index)$.some().symbolic;
     }
 
     Nominal? lookup(self, ir.Context& ctx, ir.Type t) {
@@ -169,8 +203,13 @@ public struct TypeMatcher: Movable, Sendable {
     /// 校验布局所属符号后才发布。布局未完成的实例只可参与模式推导。
     public Bool publish(Self&! self, ir.Context& ctx, ir.Body&! graph, ir.Symbol symbol, ir.Type t) {
         guard self.entries.get(symbol.index) is .some(entry) && entry.operation is .some(op) else { return false; }
-        _ id = graph.attrs(op)[0];
-        _ key = graph.attrs(op)[1];
+        if (op.owner != graph.root().owner || op.index >= graph.operation_count()
+            || graph.name(op) != self.op) { return false; }
+        _ current = graph.attrs(op);
+        guard current.length >= 2 && entry.key == current[1]
+            && ctx.arguments(current[0])[0] == ir.Parameter.symbol_ref(symbol) else { return false; }
+        _ id = current[0];
+        _ key = current[1];
         if self.layouts.get(key.index) is .some(known) { return known$.get() == t; }
         ir.Parameter[1] args = [.type_ref(t)];
         ir.Attribute[3] attrs = [id, key, ctx.attribute(ctx.signature(self.op).dialect, "layout", args[..])];
@@ -187,12 +226,12 @@ public struct TypeMatcher: Movable, Sendable {
             }
             return;
         }
-        guard entry.symbolic && entry.operation is .some(op) && entry.arguments is .some(args) else { return; }
+        guard entry.symbolic && entry.key is .some(key) && entry.arguments(ctx) is .some(args) else { return; }
         for step in order.slice() { if (step.formal == t) { return; } }
         for arg in ctx.arguments(args) {
             if arg is .type_ref(child) { self.collect(ctx, child, order, loc); }
         }
-        order.add(Rebinding(formal = t, source = entry.source, operation = op, use_site = loc));
+        order.add(Rebinding(formal = t, source = entry.source, key = key, use_site = loc));
     }
 
     /// 参数和返回值共享同一个替换顺序。即使没有关联类型，Self 也可以出现在泛型实例内部。
@@ -262,22 +301,22 @@ public struct TypeMatcher: Movable, Sendable {
 
     /// 只选择已经完成布局且实例键相符的记录。实参变化后不得复用原符号。
     public ir.Type? bound_layout(
-        self, ir.Context& ctx, ir.Body& graph, Rebinding step, ir.Replacement[]& items
+        self, ir.Context& ctx, Rebinding step, ir.Replacement[]& items
     ) {
-        _ key = step.apply(ctx, graph, items).application.key(ctx);
+        _ key = step.apply(ctx, items).application.key(ctx);
         if self.layouts.get(key.index) is .some(found) { return found$.get(); }
         return null;
     }
 
     /// 若目标尚无布局，保留整个原类型，防止给旧符号拼接新字段。
-    public ir.Type candidate_type(self, ir.Context& ctx, ir.Body& graph, ir.Type formal, generic.Instance binding) {
+    public ir.Type candidate_type(self, ir.Context& ctx, ir.Type formal, generic.Instance binding) {
         if (!self.dependent(ctx, formal, true)) { return binding.result_type(ctx, formal); }
         list.ArrayList<ir.Replacement> items! = list.ArrayList<ir.Replacement>();
         binding.replacements(ctx, items$.mut_ref());
         list.ArrayList<Rebinding> order! = list.ArrayList<Rebinding>();
         self.collect(ctx, formal, order$.mut_ref());
         for step in order.slice() {
-            _ target = if self.bound_layout(ctx, graph, step, items.slice()) is .some(t) { t } else { step.formal };
+            _ target = if self.bound_layout(ctx, step, items.slice()) is .some(t) { t } else { step.formal };
             items.add(.type_ref(step.formal, target));
         }
         ir.Substitution mapping! = ir.Substitution(items.slice());
@@ -286,7 +325,7 @@ public struct TypeMatcher: Movable, Sendable {
 
     /// 普通声明先固定所有实参，再匹配条件。通配符不占用声明或实例的参数槽。
     public Bool check_patterns(
-        self, ir.Context& ctx, ir.Body& graph, matching.Rules& rules, ir.Attribute decl,
+        self, ir.Context& ctx, matching.Rules& rules, ir.Attribute decl,
         patterns.Tests tests, generic.Instance binding
     ) {
         generic.Inference capture! = generic.Inference(ctx, decl);
@@ -296,7 +335,7 @@ public struct TypeMatcher: Movable, Sendable {
         }
         for Int i in 0..tests.count(ctx) {
             _ test = tests.get(ctx, i);
-            _ t = self.candidate_type(ctx, graph, test.formal, binding);
+            _ t = self.candidate_type(ctx, test.formal, binding);
             if (self.match_type(ctx, rules, capture$.mut_ref(), test.expected, t, true) != test.positive) {
                 return false;
             }
@@ -330,7 +369,7 @@ public struct TypeMatcher: Movable, Sendable {
         _ count = ctx.arguments(pattern).length - 1;
         if (pattern != actual) {
             guard self.lookup(ctx, actual) is .some(entry) && entry.source == symbol
-                && entry.arguments is .some(args) && ctx.arguments(args).length == count else { return false; }
+                && entry.arguments(ctx) is .some(args) && ctx.arguments(args).length == count else { return false; }
             binding = args;
         }
         _ d = ctx.dialect_of(pattern);
@@ -375,8 +414,8 @@ public struct TypeMatcher: Movable, Sendable {
             return inference.capture(ctx, .symbol_ref(symbol), .type_ref(actual));
         }
         if self.lookup(ctx, pattern) is .some(left) {
-            guard left.arguments is .some(a) && self.lookup(ctx, actual) is .some(right)
-                && left.source == right.source && right.arguments is .some(b) else { return pattern == actual; }
+            guard left.arguments(ctx) is .some(a) && self.lookup(ctx, actual) is .some(right)
+                && left.source == right.source && right.arguments(ctx) is .some(b) else { return pattern == actual; }
             return self.match_nominal(ctx, rules, inference, a, b, exact);
         }
         if exact && params.DependentArray.decode(ctx, pattern) is .some(shape) {
