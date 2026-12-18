@@ -855,7 +855,7 @@ run_claimed_job() {
   if [ "$code" = "124" ]; then
     printf 'FAIL %s %s timed out after %ss\n' "$kind" "$source" "$TEST_TIMEOUT" >>"$output"
   fi
-  printf '%s\n' "$code" >"$RESULT_DIR/$index.status"
+  printf '%s\n' "$code" >"$RESULT_DIR/$index.status" || return 1
   if [ "$code" != "0" ] && [ "$TEST_KEEP_GOING" != "1" ]; then
     mkdir "$FAIL_MARKER" 2>/dev/null || true
   fi
@@ -872,7 +872,7 @@ worker_loop() {
     if ! mv "$job" "$claim" 2>/dev/null; then continue; fi
     while IFS= read -r index <&3; do
       if [ "$TEST_KEEP_GOING" != "1" ] && [ -d "$FAIL_MARKER" ]; then return 0; fi
-      run_claimed_job "$index"
+      run_claimed_job "$index" || return 1
     done 3<"$claim"
   done
 }
@@ -928,8 +928,14 @@ print_results_live() {
       if all_workers_done "$worker_count"; then break; fi
       sleep 0.05
     done
-    if [ ! -f "$RESULT_DIR/$index.status" ]; then
-      echo "SKIP ${CASE_KINDS[$index]} ${CASE_SOURCES[$index]} after earlier failure"
+    # 缺失结果也要让整轮失败，避免写盘失败时误报通过。
+    if [ ! -s "$RESULT_DIR/$index.status" ]; then
+      status=1
+      if [ -d "$FAIL_MARKER" ]; then
+        echo "SKIP ${CASE_KINDS[$index]} ${CASE_SOURCES[$index]} after earlier failure"
+      else
+        echo "FAIL ${CASE_KINDS[$index]} ${CASE_SOURCES[$index]} missing test status"
+      fi
       index=$((index + 1))
       continue
     fi

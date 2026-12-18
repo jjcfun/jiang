@@ -640,6 +640,18 @@ END
 mutual_exit=0
 "$work/mutual" || mutual_exit=$?
 test "$mutual_exit" = 42
+
+# 未引用声明会改变驻留编号，不能改变可达函数和全局变量的 LLVM 名字。
+cat >"$work/private.jiang" <<'END'
+Int[2] data! = [40, 2];
+Int read(Int i) { data[i] }
+Int main() { read(0) + read(1) }
+END
+{ echo 'Int unused() { 13 }'; cat "$work/private.jiang"; } >"$work/shifted.jiang"
+"$JIANGC" --emit-llvm -o "$work/private.ll" "$work/private.jiang"
+"$JIANGC" --emit-llvm -o "$work/shifted.ll" "$work/shifted.jiang"
+cmp "$work/private.ll" "$work/shifted.ll"
+
 cat >"$work/circular.jiang" <<'END'
 Int first() { Int[b] data = [1]; data.length }
 Int second() { Int[a] data = [1]; data.length }
