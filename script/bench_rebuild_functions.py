@@ -47,7 +47,7 @@ def main():
     with TemporaryDirectory() as directory:
         for kind, count, depth in [
             ("call", 256, 1), ("call", 128, 24), ("call", 32, 100),
-            ("add", 128, 24), ("add", 32, 100),
+            ("add", 128, 24), ("add", 32, 100), ("add", 16, 600),
         ]:
             source = Path(directory) / f"{kind}_{count}_{depth}.jiang"
             expr = "step(" * depth + "n" + ")" * depth if kind == "call" else "n" + " + 1" * depth

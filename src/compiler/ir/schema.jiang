@@ -302,17 +302,80 @@ UInt64 instance_key(Int name, Parameter[]& args) {
     return h.finish();
 }
 
-struct Instance: Copyable, Sendable {
+/// 名字和参数由驻留表独占，字节和参数在表销毁前不会移动或改写。
+struct Instance: Copyable {
     Int name;
-    Int page;
-    Int start;
+    Int owner;
+    UInt8* text;
+    Int length;
+    Parameter* args;
     Int count;
 }
+
+struct Page: Copyable {
+    Instance*! rows;
+}
+
+/// 页容量逐次翻倍，目录地址固定。写者在驻留锁内初始化新槽并发布长度。
+/// 读者取得长度后只读已发布的槽。每页的指针只写一次，销毁须独占整张表。
+struct Rows: Movable {
+    Page*! pages;
+    Atomic<Int> count = Atomic<Int>(0);
+
+    init(self) { self.pages = unsafe { Page$.alloc(64) }; }
+
+    deinit(self) {
+        Int left! = self.len();
+        Int level! = 0;
+        Int size! = 128;
+        while left > 0 {
+            unsafe { self.pages[level].rows$.dealloc(); }
+            left -= size;
+            level += 1;
+            size *= 2;
+        }
+        unsafe { self.pages$.dealloc(); }
+    }
+
+    @inline
+    Int len(self) { return self.count.get(.acquire); }
+
+    (Int, Int, Int) slot(Int index!) {
+        Int level! = 0;
+        Int size! = 128;
+        while index >= size {
+            index -= size;
+            level += 1;
+            size *= 2;
+        }
+        return (level, index, size);
+    }
+
+    @inline
+    Instance get(self, Int index) {
+        assert(index >= 0 && index < self.len());
+        _ at = Self.slot(index);
+        return unsafe { self.pages[at[0]].rows[at[1]] };
+    }
+
+    Int add(self, Instance value) {
+        _ index = self.count.get(.relaxed);
+        _ at = Self.slot(index);
+        unsafe {
+            Page*! pages = self.pages$.as(Page*!);
+            if (at[1] == 0) { pages[at[0]] = Page(rows = Instance$.alloc(at[2])); }
+            pages[at[0]].rows[at[1]] = value;
+        }
+        self.count.set(index + 1, .release);
+        return index;
+    }
+}
+
+unsafe extend Rows: Sendable;
 
 /// 类型和属性使用不同的身份空间，共用同一套结构化驻留逻辑。
 struct Instances: Movable, Sendable {
     list.ArrayList<Name> names!;
-    list.ArrayList<Instance> entries!;
     map.WyHashMap<Int, Attribute> bodies! = map.WyHashMap<Int, Attribute>();
     InternIndex spellings! = InternIndex();
     InternIndex lookup! = InternIndex();
@@ -321,7 +384,6 @@ struct Instances: Movable, Sendable {
 
     init(self) {
         self.names = list.ArrayList<Name>();
-        self.entries = list.ArrayList<Instance>();
         self.pages = list.ArrayList<list.ArrayList<Parameter>>();
     }
 
@@ -335,38 +397,37 @@ struct Instances: Movable, Sendable {
         return null;
     }
 
-    Int get_or_add(Self&! self, Dialect dialect, UInt8[]& name, Parameter[]& args) {
+    Int get_or_add(Self&! self, Rows& rows, Dialect dialect, UInt8[]& name, Parameter[]& args) {
         _ bucket = name_hash(dialect.index, name);
-        if self.spelling(bucket, dialect, name) is .some(key) { return self.get_or_add(key, args); }
+        if self.spelling(bucket, dialect, name) is .some(key) { return self.get_or_add(rows, key, args); }
         _ key = self.names.len();
         self.names.add(Name(owner = dialect.index, text = std.String.from_valid_utf8(name)));
         self.spellings.add(bucket);
-        return self.get_or_add(key, args);
+        return self.get_or_add(rows, key, args);
     }
 
-    Int? instance(self, UInt64 bucket, Int key, Parameter[]& args) {
+    Int? instance(self, Rows& rows, UInt64 bucket, Int key, Parameter[]& args) {
         Int i! = self.lookup.first(bucket);
         while i >= 0 {
-            Instance row = self.entries.get(i);
+            Instance row = rows.get(i);
             if (row.name == key && row.count == args.length && self.same(row, args)) { return i; }
             i = self.lookup.previous.get(i);
         }
         return null;
     }
 
-    Attribute? find_name(self, Dialect dialect, UInt8[]& name) {
+    Attribute? find_name(self, Rows& rows, Dialect dialect, UInt8[]& name) {
         Parameter[0] empty = [];
         guard self.spelling(name_hash(dialect.index, name), dialect, name) is .some(key)
-            && self.instance(instance_key(key, empty[..]), key, empty[..]) is .some(id) else { return null; }
+            && self.instance(rows, instance_key(key, empty[..]), key, empty[..]) is .some(id) else { return null; }
         return Attribute(index = id);
     }
 
-    Int get_or_add(Self&! self, Int key, Parameter[]& args) {
+    Int get_or_add(Self&! self, Rows& rows, Int key, Parameter[]& args) {
         _ bucket = instance_key(key, args);
-        if self.instance(bucket, key, args) is .some(found) { return found; }
+        if self.instance(rows, bucket, key, args) is .some(found) { return found; }
         _ row = self.store(key, args);
-        Int index = self.entries.len();
-        self.entries.add(row);
+        Int index = rows.add(row);
         self.lookup.add(bucket);
         return index;
     }
@@ -381,7 +442,11 @@ struct Instances: Movable, Sendable {
         list.ArrayList<Parameter>&! page = self.pages.mut_ref_at(index);
         _ start = page.len();
         for arg in args { page.add(arg); }
-        return Instance(name = key, page = index, start = start, count = args.length);
+        _ name = self.names.ref_at(key);
+        _ text = name.text.bytes();
+        _ values = page.slice()[start..start + args.length];
+        return unsafe { Instance(name = key, owner = name.owner, text = text$.ptr(), length = text.length,
+            args = values$.ptr(), count = args.length) };
     }
 
     Int remaining(self) {
@@ -390,49 +455,59 @@ struct Instances: Movable, Sendable {
     }
 
     Bool same(self, Instance row, Parameter[]& args) {
-        list.ArrayList<Parameter>& page = self.pages.ref_at(row.page);
         for Int i in 0..args.length {
-            if (page.get(row.start + i) != args[i]) { return false; }
+            if (unsafe { row.args[i] } != args[i]) { return false; }
         }
         return true;
     }
-
-    Parameter[]& arguments(self, Int index) {
-        Instance row = self.entries.get(index);
-        return self.pages.ref_at(row.page).slice()[row.start..row.start + row.count];
-    }
-
-    Name& name(self, Int index) { return self.names.ref_at(self.entries.get(index).name); }
 }
 
-/// 只追加的类型与属性共享驻留设施。两张表独立加锁，读取后在锁外递归访问参数。
-public struct Interner: Movable, Sendable {
-    Mutex<Instances>^ types;
-    Mutex<Instances>^ attributes;
+struct InstanceTable: Movable, Sendable {
+    Rows rows = Rows();
+    Mutex<Instances>^ index = new Mutex<Instances>(Instances());
 
-    public init(self) {
-        self.types = new Mutex<Instances>(Instances());
-        self.attributes = new Mutex<Instances>(Instances());
+    Int intern(self, Dialect dialect, UInt8[]& name, Parameter[]& args) {
+        _ rows = self.rows$.ref();
+        return self.index.with_lock<Int>({ [rows, dialect, name, args] data =>
+            data.get_or_add(rows, dialect, name, args)
+        });
     }
 
+    Parameter[]& arguments(self, Int id) {
+        _ row = self.rows.get(id);
+        return unsafe { row.args[0..row.count] };
+    }
+
+    UInt8[]& name(self, Int id) {
+        _ row = self.rows.get(id);
+        return unsafe { row.text[0..row.length] };
+    }
+}
+
+/// 类型和属性分别串行驻留，已发布的句柄直接读取不可变记录。
+public struct Interner: Movable, Sendable {
+    InstanceTable types = InstanceTable();
+    InstanceTable attributes = InstanceTable();
+
     public Type intern_type(self, Dialect dialect, UInt8[]& name, Parameter[]& args) {
-        _ id = self.types.with_lock<Int>({ [dialect, name, args] data => data.get_or_add(dialect, name, args) });
-        return Type(index = id);
+        return Type(index = self.types.intern(dialect, name, args));
     }
 
     public Attribute attribute(self, Dialect dialect, UInt8[]& name, Parameter[]& args) {
-        _ id = self.attributes.with_lock<Int>({ [dialect, name, args] data => data.get_or_add(dialect, name, args) });
-        return Attribute(index = id);
+        return Attribute(index = self.attributes.intern(dialect, name, args));
     }
 
     /// 查找已驻留的无参名称属性。未命中不创建名字或属性。
     public Attribute? find_name(self, Dialect dialect, UInt8[]& name) {
-        return self.attributes.with_lock<Attribute?>({ [dialect, name] data => data.find_name(dialect, name) });
+        _ rows = self.attributes.rows$.ref();
+        return self.attributes.index.with_lock<Attribute?>({ [rows, dialect, name] data =>
+            data.find_name(rows, dialect, name)
+        });
     }
 
     /// 具名类型以声明身份驻留，定义单独发布。重复发布只接受同一份定义。
     public Bool define_type(self, Type name, Attribute body) {
-        return self.types.with_lock<Bool>({ [name, body] data =>
+        return self.types.index.with_lock<Bool>({ [name, body] data =>
             if data.bodies.get(name.index) is .some(prior) { return prior$.get() == body; }
             data.bodies.set(name.index, body);
             return true;
@@ -440,55 +515,26 @@ public struct Interner: Movable, Sendable {
     }
 
     public Attribute? type_body(self, Type name) {
-        return self.types.with_lock<Attribute?>({ [name] data =>
+        return self.types.index.with_lock<Attribute?>({ [name] data =>
             if data.bodies.get(name.index) is .some(body) { return body$.get(); }
             return null;
         });
     }
 
-    public Int attribute_count(self) {
-        return self.attributes.with_lock<Int>({ data => data.entries.len() });
-    }
+    public Int attribute_count(self) { return self.attributes.rows.len(); }
+    public Parameter[]& arguments(self, Type t) { return self.types.arguments(t.index); }
+    public Parameter[]& arguments(self, Attribute a) { return self.attributes.arguments(a.index); }
+    public UInt8[]& type_name(self, Type t) { return self.types.name(t.index); }
+    public UInt8[]& attribute_name(self, Attribute a) { return self.attributes.name(a.index); }
 
-    // 锁内取得参数页中已初始化的区间。页内不扩容、不替换，目录移动不影响返回的切片。
-    @life(return: table)
-    Parameter[]& read_arguments(Mutex<Instances>& table, Int id) {
-        _ view = table.with_lock<(Parameter*, Int)>({ [id] data =>
-            _ args = data.arguments(id);
-            unsafe { (args$.ptr(), args.length) }
-        });
-        return unsafe { view[0][0..view[1]] };
-    }
-
-    // 名字可能为空。只借用字符串持有的字节，不借用会搬迁的名称表条目。
-    @life(return: table)
-    UInt8[]& read_name(Mutex<Instances>& table, Int id) {
-        _ view = table.with_lock<(UInt8*, Int)>({ [id] data =>
-            _ text = data.name(id).text.bytes();
-            unsafe { (text$.ptr(), text.length) }
-        });
-        return unsafe { view[0][0..view[1]] };
-    }
-
-    public Parameter[]& arguments(self, Type t) { return Self.read_arguments(self.types$.ref(), t.index); }
-    public Parameter[]& arguments(self, Attribute a) { return Self.read_arguments(self.attributes$.ref(), a.index); }
-    public UInt8[]& type_name(self, Type t) { return Self.read_name(self.types$.ref(), t.index); }
-    public UInt8[]& attribute_name(self, Attribute a) { return Self.read_name(self.attributes$.ref(), a.index); }
-
-    public Dialect dialect_of(self, Type t) {
-        return Dialect(index = self.types.with_lock<Int>({ [t] data => data.name(t.index).owner }));
-    }
-
-    public Dialect dialect_of(self, Attribute a) {
-        return Dialect(index = self.attributes.with_lock<Int>({ [a] data => data.name(a.index).owner }));
-    }
+    public Dialect dialect_of(self, Type t) { return Dialect(index = self.types.rows.get(t.index).owner); }
+    public Dialect dialect_of(self, Attribute a) { return Dialect(index = self.attributes.rows.get(a.index).owner); }
 
     Int replace_arguments(self, Bool is_type, Int index, Parameter[]& args) {
-        Mutex<Instances>& table = if is_type { self.types$.ref() } else { self.attributes$.ref() };
-        return table.with_lock<Int>({ [index, args] data =>
-            _ key = data.entries.get(index).name;
-            data.get_or_add(key, args)
-        });
+        InstanceTable& table = if is_type { self.types$.ref() } else { self.attributes$.ref() };
+        _ rows = table.rows$.ref();
+        _ key = rows.get(index).name;
+        return table.index.with_lock<Int>({ [rows, key, args] data => data.get_or_add(rows, key, args) });
     }
 }
 
@@ -669,6 +715,8 @@ struct OperationStorage: Movable, Sendable {
 }
 
 public struct Context: Movable, Sendable {
+    // 编译流程登记的方言随原型一起移交，后续追加的方言在下次移交前仍通过锁访问。
+    list.ArrayList<Name> registered! = list.ArrayList<Name>();
     Mutex<list.ArrayList<Name>>^ dialects;
     SymbolInterner symbol_ids;
     Interner values;
@@ -693,19 +741,26 @@ public struct Context: Movable, Sendable {
 
     /// 方言身份只追加，按包和名称驻留。
     public Dialect dialect(self, Int package_key, UInt8[]& name) {
+        if find(self.registered$.ref(), package_key, name) is .some(id) { return Dialect(index = id); }
         _ id = self.dialects.with_lock<Int>({ [package_key, name] items => intern(items, package_key, name) });
-        return Dialect(index = id);
+        return Dialect(index = self.registered.len() + id);
     }
 
     public Dialect? lookup_dialect(self, Int package_key, UInt8[]& name) {
+        if find(self.registered$.ref(), package_key, name) is .some(id) { return Dialect(index = id); }
         _ id = self.dialects.with_lock<Int?>({ [package_key, name] items => find(items, package_key, name) });
         guard id is .some(index) else { return null; }
-        return Dialect(index = index);
+        return Dialect(index = self.registered.len() + index);
     }
 
     public Bool is_dialect(self, Dialect d, Int package_key, UInt8[]& name) {
-        return self.dialects.with_lock<Bool>({ [d, package_key, name] items =>
-            Name& item = items.ref_at(d.index);
+        _ index = d.index - self.registered.len();
+        if (index < 0) {
+            _ item = self.registered.ref_at(d.index);
+            return item.owner == package_key && string.equal(item.text.bytes(), name);
+        }
+        return self.dialects.with_lock<Bool>({ [index, package_key, name] items =>
+            Name& item = items.ref_at(index);
             item.owner == package_key && string.equal(item.text.bytes(), name)
         });
     }
@@ -828,6 +883,8 @@ public struct Context: Movable, Sendable {
 
     /// 并发遍历 IR 前调用。将新增记录移入只读前缀，原编号不变。
     public Void publish_operations(Self&! self) {
+        _ additions = self.dialects.with_lock<list.ArrayList<Name>>({ items => items.take() });
+        self.registered.append_all(additions);
         OperationRecords&! view = self.published$.mut_ref();
         self.storage.with_lock<Void>({ [ref! view] data => view.absorb(data.tail$.mut_ref()); });
     }
@@ -886,8 +943,10 @@ public struct Context: Movable, Sendable {
     // 字节由各自的 String 持有，名称表只追加。扩容移动条目时字节地址不变，切片随 Context 失效。
     @life(return: self)
     public UInt8[]& dialect_name(self, Dialect dialect) {
-        _ view = self.dialects.with_lock<(UInt8*, Int)>({ [dialect] items =>
-            _ bytes = items.ref_at(dialect.index).text.bytes();
+        _ index = dialect.index - self.registered.len();
+        if (index < 0) { return self.registered.ref_at(dialect.index).text.bytes(); }
+        _ view = self.dialects.with_lock<(UInt8*, Int)>({ [index] items =>
+            _ bytes = items.ref_at(index).text.bytes();
             unsafe { (bytes$.ptr(), bytes.length) }
         });
         return unsafe { view[0][0..view[1]] };

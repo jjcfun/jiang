@@ -1279,6 +1279,20 @@ for mode in --check --dump-resolution; do
   done
 done
 
+# 前向调用让第二个非法签名先发布，首条诊断仍须指向源码靠前的声明。
+cat > "$surface/main.jiang" <<'END'
+struct Hidden {}
+Void caller(Hidden x) { leak2(x); }
+public Void leak(Hidden x) {}
+public Void leak2(Hidden y) {}
+Int main() { 0 }
+END
+for mode in --check --dump-resolution --emit-llvm; do
+  if "$JIANGC" "$mode" "$surface" > /dev/null 2>"$work/surface.err"; then exit 1; fi
+  grep -Fxq public_api_unexported_type "$work/surface.err"
+  grep -Fq 'main.jiang:3:13' "$work/surface.err"
+done
+
 wildcard=test/rebuild/run/direct_ir_wildcard.jiang
 "$JIANGC" --dump-resolution -o "$work/wildcard" "$wildcard"
 test "$(grep -c 'jiang.sema.declared(' "$work/wildcard")" = 3
