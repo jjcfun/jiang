@@ -130,12 +130,36 @@ public ir.OperationName define(ir.Context& ctx, ir.Dialect d) {
     return ctx.intern_operation(d, "type_binding", .effectful, empty[..], empty[..], verifier = check)$.some();
 }
 
+/// 只缓存函数头直接读到的名字。签名未发布或请求表已清空时也能由语法恢复。
+public struct HeaderUses: Movable, Sendable {
+    map.WyHashMap<Int, list.ArrayList<Int>> readers! = map.WyHashMap<Int, list.ArrayList<Int>>();
+
+    public Void add(Self&! self, ir.Attribute key, Int header) {
+        self.readers.get_or_insert(key.index, list.ArrayList<Int>()).add(header);
+    }
+
+    public Void collect(self, ir.Attribute[]& keys, list.ArrayList<Int>&! result) {
+        _ seen! = map.WyHashMap<Int, Bool>();
+        for key in keys {
+            if self.readers.get(key.index) is .some(users) {
+                for index in users.slice() {
+                    if (seen.has(index)) { continue; }
+                    seen.set(index, true);
+                    result.add(index);
+                }
+            }
+        }
+    }
+}
+
 public struct Index: Movable, Sendable {
     list.ArrayList<map.WyHashMap<Int, Binding>> scopes! = list.ArrayList<map.WyHashMap<Int, Binding>>();
     map.WyHashMap<Int, Definition> entries! = map.WyHashMap<Int, Definition>();
     public map.WyHashMap<Int, ir.Attribute> members! = map.WyHashMap<Int, ir.Attribute>();
 
-    public Bool empty(self) { return self.entries.empty(); }
+    public Void forget_query(Self&! self, ir.Attribute path) { assert(self.entries.remove(path.index)); }
+
+    public HeaderUses? headers! = null;
 
     public Void add_scope(Self&! self) { self.scopes.add(map.WyHashMap<Int, Binding>()); }
 
@@ -221,6 +245,39 @@ public struct Edits: Movable {
     map.WyHashMap<Int, Int> positions! = map.WyHashMap<Int, Int>();
     list.ArrayList<Int> exports! = list.ArrayList<Int>();
     public Bool rewrite! = false;
+    public map.WyHashMap<Int, Bool> paths! = map.WyHashMap<Int, Bool>();
+    public map.WyHashMap<Int, Bool> affected! = map.WyHashMap<Int, Bool>();
+    map.WyHashMap<Int, list.ArrayList<ir.Attribute>> readers! = map.WyHashMap<Int, list.ArrayList<ir.Attribute>>();
+
+    public Void observe(Self&! self, ir.Attribute input, ir.Attribute reader) {
+        self.readers.get_or_insert(input.index, list.ArrayList<ir.Attribute>()).add(reader);
+    }
+
+    /// 名字 → 读取它的路径 → 所有引用这条路径的名字。每个节点至多展开一次。
+    public Void propagate(Self&! self, ir.Context& ctx, Int start, list.ArrayList<ir.Attribute>&! keys) {
+        for Int i in 0..self.rows.len() {
+            _ row = self.rows.get(i);
+            self.observe(row[1], lookup_key(ctx, row[0].owner, row[0].name));
+        }
+        _ pending! = list.ArrayList<ir.Attribute>();
+        for Int i in start..keys.len() {
+            _ key = keys.get(i);
+            if (self.affected.has(key.index)) { continue; }
+            self.affected.set(key.index, true);
+            pending.add(key);
+        }
+        while !pending.empty() {
+            _ key = pending.pop();
+            if self.readers.get(key.index) is .some(users) {
+                for user in users.slice() {
+                    if (self.affected.has(user.index)) { continue; }
+                    self.affected.set(user.index, true);
+                    pending.add(user);
+                    if (!self.paths.has(user.index)) { keys.add(user); }
+                }
+            }
+        }
+    }
 
     public Issue? declare(
         Self&! self, ir.Context& ctx, Int owner, source.Alias decl, ir.Attribute path, ir.Location site
@@ -228,6 +285,7 @@ public struct Edits: Movable {
         if (self.positions.has(lookup_key(ctx, owner, decl.name).index)) {
             return Issue(location = decl.location, code = "duplicate_def");
         }
+        self.paths.set(path.index, true);
         self.queries.add((path, site));
         return self.add(ctx, owner, decl.name, path, decl.exported, decl.location);
     }
@@ -295,25 +353,48 @@ public struct Edits: Movable {
     }
 
     public Void write(
-        self, ir.Context& ctx, ir.Body&! graph, ir.Block block, ir.OperationName kind, ir.OperationName vacant
+        self, ir.Context& ctx, ir.Body&! graph, ir.Block block, ir.OperationName kind, ir.OperationName vacant,
+        Index&! index
     ) {
         _ d = ctx.signature(kind).dialect;
-        for Int i in 0..self.rows.len() {
-            _ row = self.rows.get(i);
-            ir.Attribute[2] attrs = [row[0].encode(ctx, d), row[1]];
-            if (i < self.slots.len()) {
-                _ op = self.slots.get(i);
+        _ free! = list.ArrayList<ir.Operation>();
+        for op in self.slots.slice() {
+            if (graph.name(op) == vacant) { free.add(op); continue; }
+            _ site = Site.decode(ctx, d, graph.attrs(op)[0])$.some();
+            if (self.positions.has(lookup_key(ctx, site.owner, site.name).index)) { continue; }
+            assert(index.scopes.mut_ref_at(site.owner).remove(site.name.index));
+            free.add(op);
+        }
+        for row in self.rows.slice() {
+            _ site = row[0];
+            _ prior = index.lookup(site.owner, site.name);
+            if prior is .some(binding) && binding.key == row[1] && binding.exported == site.exported {
+                _ loc = graph.location(binding.op);
+                if (loc.source != row[2].source || loc.start != row[2].start || loc.length != row[2].length) {
+                    graph.set_location(binding.op, row[2]);
+                }
+                continue;
+            }
+            ir.Attribute[2] attrs = [site.encode(ctx, d), row[1]];
+            ir.Operation op;
+            if prior is .some(old) {
+                op = old.op;
+                assert(graph.refine(ctx, op, kind, attrs[..]));
+                graph.set_location(op, row[2]);
+            } else if (!free.empty()) {
+                op = free.pop();
                 assert(graph.refine(ctx, op, kind, attrs[..]));
                 graph.set_location(op, row[2]);
             } else {
                 ir.Value[0] empty = [];
-                graph.append(ctx, block, kind, empty[..], row[2], attrs[..]);
+                op = graph.append(ctx, block, kind, empty[..], row[2], attrs[..]);
             }
+            assert(index.entries.has(row[1].index));
+            _ next = Binding(key = row[1], exported = site.exported, op = op);
+            index.scopes.mut_ref_at(site.owner).set(site.name.index, next);
         }
-        if (self.rows.len() >= self.slots.len()) { return; }
         ir.Attribute[0] empty = [];
-        for Int i in self.rows.len()..self.slots.len() {
-            _ op = self.slots.get(i);
+        for op in free.slice() {
             if (graph.name(op) != vacant) { assert(graph.refine(ctx, op, vacant, empty[..])); }
         }
     }
