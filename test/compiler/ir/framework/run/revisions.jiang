@@ -1,0 +1,152 @@
+#doc(module)
+    作用域更新与请求提交交错。旧读取不能参与新提交，未变的作用域继续使用已发布结果。
+#end
+// compiler-integration
+import std;
+alias ir = import "../../../../../src/compiler/ir";
+alias domains = import "../../../../../src/compiler/support/domains.jiang";
+
+ir.Attribute? symbol(ir.Context& ctx, ir.Attribute[]& attrs) {
+    if (attrs.length == 0) { return null; }
+    return attrs[0];
+}
+
+Bool publish(ir.RequestManager& table, ir.Attribute key, ir.Attribute value) {
+    guard table.try_request(key) is .produce(owner) else { return false; }
+    return table.finish(owner, value);
+}
+
+async Bool rename() {
+    _ ctx! = ir.Context();
+    _ d = ctx.dialect(1, "test");
+    ir.Type[0] empty = [];
+    ir.Value[0] none = [];
+    _ loc = ir.Location(source = null, start = 0, length = 0);
+    ir.SymbolName read = symbol;
+    _ module = ctx.define(d, "module", .effectful, empty[..], empty[..], 1, 0, .graph,
+        symbol_table = true, symbol_name = read)$.some();
+    _ fn = ctx.define(d, "fn", .effectful, empty[..], empty[..], 0, 0, symbol_name = read)$.some();
+    _ outer = ir.symbol_name_attr(ctx$.mut_ref(), "Outer");
+    _ inner = ir.symbol_name_attr(ctx$.mut_ref(), "Inner");
+    _ before = ir.symbol_name_attr(ctx$.mut_ref(), "read");
+    _ after = ir.symbol_name_attr(ctx$.mut_ref(), "get");
+    _ body! = ir.Body.create(ctx$.ref(), module, loc);
+    _ root = body.root();
+    _ region = body.region(root, 0);
+    _ block = body.add_block(region, empty[..]);
+    ir.Attribute[1] name = [inner];
+    ir.Attribute[1] old = [before];
+    _ scope = body.append(ctx$.ref(), block, module, none[..], loc, name[..]);
+    _ nested = body.region(scope, 0);
+    _ members = body.add_block(nested, empty[..]);
+    _ method = body.append(ctx$.ref(), members, fn, none[..], loc, old[..]);
+    _ analyses! = ir.AnalysisManager();
+    _ table = ir.RequestManager();
+    assert(publish(table$.ref(), outer, inner) && publish(table$.ref(), inner, before));
+    _ retained = table.read(outer)$.some();
+    _ first = table.read(inner)$.some();
+    assert(analyses.tables.lookup(ctx$.ref(), body$.ref(), root, inner) == scope);
+    assert(analyses.tables.lookup(ctx$.ref(), body$.ref(), scope, first.value) == method);
+    guard table.try_request(before) is .produce(delayed) else { return false; }
+    guard table.try_request(after) is .produce(pending) else { return false; }
+    Task<Bool> waiting = Task { [ref table, before] => table.observe(before) is .failed };
+    ir.Attribute[4] changed = [inner, before, after, inner];
+    assert(table.update(changed[..], { [ref table, retained, ref! body, ref ctx, method, fn, after] =>
+        assert(table.current(retained) && table.try_request(after) is .busy);
+        ir.Attribute[1] attrs = [after];
+        body.refine(ctx, method, fn, attrs[..])
+    }));
+    assert(waiting.await() && !table.current(first) && table.current(retained));
+    assert(!table.finish(delayed, before) && !table.finish(pending, after));
+    assert(analyses.tables.prepared(body$.ref(), block, inner) == scope);
+    assert(analyses.tables.lookup(ctx$.ref(), body$.ref(), scope, before) == null);
+    assert(analyses.tables.lookup(ctx$.ref(), body$.ref(), scope, after) == method);
+    assert(publish(table$.ref(), inner, after));
+    _ second = table.read(inner)$.some();
+    guard table.try_request(after) is .produce(owner) else { return false; }
+    ir.RequestObservation[2] mixed = [retained, first];
+    ir.RequestObservation[2] current = [retained, second];
+    assert(!table.commit(owner, after, { key => assert(false); false }, mixed[..]));
+    assert(table.commit(owner, after, { key => true }, current[..]));
+    // 改回原值也不能复用旧批次的读取凭据。
+    assert(table.update(changed[..], { => true }));
+    assert(publish(table$.ref(), inner, before) && !table.current(first));
+    return table.current(retained);
+}
+
+// 只撤销父任务自己的订阅，保留组外的生产者及其其他等待者。
+async Bool dependencies() {
+    _ table! = ir.RequestManager();
+    _ a = ir.Attribute(index = 11);
+    _ b = ir.Attribute(index = 12);
+    guard table.try_request(a) is .produce(parent) else { return false; }
+    guard table.try_request(b) is .produce(child) else { return false; }
+    {
+        Task<Bool> abandoned = Task { [ref table, parent, b] => table.observe(b, parent) is .failed };
+        Task<Bool> retained = Task { [ref table, b] => table.request(b) is .ready(_) };
+        assert(table.waiter_count(b) == 2);
+        ir.Attribute[1] changed = [a];
+        assert(!table.update(changed[..], { => false }));
+        assert(abandoned.await() && table.waiter_count(b) == 1);
+        guard table.try_request(a) is .produce(fresh) else { return false; }
+        Task<Bool> next = Task { [ref table, a, b] =>
+            guard table.observe(a) is .ready(value) else { return false; }
+            value == b
+        };
+        assert(!table.finish(parent, a) && table.waiter_count(a) == 1);
+        assert(table.finish(fresh, b) && next.await());
+        assert(table.finish(child, b) && retained.await());
+    }
+    _ read = table.read(a)$.some();
+    assert(table.clear() && publish(table$.ref(), a, b));
+    return !table.current(read);
+}
+
+async Bool drain(Bool cancel) {
+    _ table = ir.RequestManager();
+    _ a = ir.Attribute(index = 1);
+    _ b = ir.Attribute(index = 2);
+    _ c = ir.Attribute(index = 3);
+    assert(publish(table$.ref(), b, b) && publish(table$.ref(), c, c));
+    guard table.try_request(a) is .produce(old) else { return false; }
+    _ inside = std.Atomic<Bool>(false);
+    _ release = std.Atomic<Bool>(false);
+    Task<Bool> observer = Task { [ref table, a] => table.observe(a) is .failed };
+    Task<Bool> writer = Task(domain = domains.worker) { [ref table, old, a, ref inside, ref release] =>
+        table.commit(old, a, { [inside, release] key =>
+            inside.set(true);
+            while (!release.get()) {}
+            true
+        })
+    };
+    while (!inside.get()) {}
+    Task<Bool> edit = Task { [ref table, a, b, ref release] =>
+        ir.Attribute[2] keys = [a, b];
+        table.update(keys[..], { [release] => release.get() })
+    };
+    assert(table.try_request(a) is .busy && table.try_request(b) is .busy);
+    assert(table.completed(c) == c && table.completed(b) == null);
+    ir.Attribute[2] overlap = [c, b];
+    assert(!table.update(overlap[..], { => assert(false); false }));
+    assert(table.completed(c) == c);
+    Task<Bool> reader = Task { [ref table, a, c] =>
+        guard table.request(a) is .produce(fresh) else { return false; }
+        table.finish(fresh, c)
+    };
+    assert(table.waiter_count(a) == 2);
+    if (cancel) { edit.cancel_and_await(); release.set(true); }
+    else { release.set(true); assert(edit.await()); }
+    assert(!writer.await());
+    return observer.await() && reader.await() && table.completed(a) == c && table.waiter_count(a) == 0;
+}
+
+Int main() {
+    domains.configure_worker_limit(UInt32(2));
+    return coroutine.sync(domains.coordinator) {
+        assert(rename());
+        assert(dependencies());
+        assert(drain(false));
+        assert(drain(true));
+        0
+    };
+}
