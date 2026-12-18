@@ -12,6 +12,8 @@ import place;
 alias nominal = import "./nominal_headers.jiang";
 alias headers = import "./headers.jiang";
 public alias Header = headers.Header;
+alias alias_ops = import "./aliases.jiang";
+alias lowering = import "./lowering.jiang";
 alias type_bindings = import "./type_bindings.jiang";
 alias entries = import "./entries.jiang";
 alias operators = import "./operators.jiang";
@@ -1583,10 +1585,76 @@ public struct Requests: Movable, Sendable {
             catch issue { return false; };
     }
 
+    /// 从语法中的类型路径追踪到原始别名，即使中间路径已缓存具体类型也要保留依赖。
+    public Void type_inputs(
+        self, ir.Context& ctx, declarations.Ops tasks, ir.Body& body, Bool header,
+        list.ArrayList<ir.Attribute>&! keys
+    ) {
+        if (self.index.aliases.names.empty()) { return; }
+        _ owner = self.index.names.owner_at(body.location(body.root()));
+        _ first = if header { 0 } else { 1 };
+        _ end = if header { 1 } else { body.operation_count() };
+        _ pending! = list.ArrayList<(Int, ir.Attribute)>();
+        for Int i in first..end {
+            for attr in body.attrs(body.operation(i)) {
+                if (ctx.arguments(attr).length != 0) { pending.add((owner, attr)); }
+            }
+        }
+        _ seen! = map.WyHashMap<Int, Bool>();
+        _ names = self.index.names$.ref();
+        while !pending.empty() {
+            _ item = pending.pop();
+            _ attr = item[1];
+            _ args = ctx.arguments(attr);
+            if (args.length == 0) { continue; }
+            _ alias_path = ctx.is_dialect(ctx.dialect_of(attr), 0, "jiang.sema");
+            Int module_id! = item[0];
+            ir.Parameter[]& parts;
+            if alias_path && args.length >= 3 && args[0] is .integer(root) {
+                module_id = root;
+                if args.length == 3 && args[2] is .attribute(expr) && source.TypeExpr.decode(ctx, expr) != null {
+                    pending.add((root, expr));
+                    continue;
+                }
+                parts = args[2..];
+            } else if source.NamePath.decode(ctx, attr) is .some(path) {
+                parts = ctx.arguments(path.path);
+            } else {
+                for arg in args {
+                    if arg is .attribute(child) && ctx.arguments(child).length > 0 {
+                        pending.add((module_id, child));
+                    }
+                }
+                continue;
+            }
+            for Int i in 0..parts.length {
+                guard parts[i] is .attribute(part) else { break; }
+                _ text = ctx.attribute_name(part);
+                if (i + 1 < parts.length) {
+                    guard ctx.intern_symbol(names.scope_at(module_id), text) is .some(symbol) else { break; }
+                    keys.add(tasks.lookup_key(ctx, symbol));
+                    guard names.module_of(symbol) is .some(target) else { break; }
+                    module_id = target;
+                    continue;
+                }
+                _ name = if alias_path { source.spelling(ctx, text) } else { part };
+                _ key = type_bindings.lookup_key(ctx, module_id, name);
+                if (seen.has(key.index)) { break; }
+                seen.set(key.index, true);
+                keys.add(key);
+                if self.index.aliases.names.lookup(module_id, name) is .some(binding)
+                    && self.index.aliases.names.definition(binding.key) is .synonym(_) {
+                    pending.add((module_id, binding.key));
+                }
+            }
+        }
+    }
+
     /// 一次更新可同时更改导入和函数。输入借用未修改的语法与新解析的语法，成功后由加载方移交所有权。
     public async Bool@Issue revise_sources(
         Self&! self, ir.Context& ctx, members.Resolution& resolution, source.FunctionOps ops,
-        list.ArrayList<ir.Body>& previous, list.ArrayList<ir.Body&>& input, symbols.Import[]&? imports
+        list.ArrayList<ir.Body>& previous, list.ArrayList<ir.Body&>& input, symbols.Import[]&? imports,
+        (source.Alias, ir.Location)[]&? aliases = null
     ) {
         _ names = self.index.names$.ref();
         _ slots! = list.ArrayList<ir.Operation>();
@@ -1651,11 +1719,13 @@ public struct Requests: Movable, Sendable {
             keys.add(tasks.lookup_key(ctx, old.family(ctx)));
             stale.add(symbol);
         }
+        _ replaced! = map.WyHashMap<Int, Bool>();
         for header in all.slice() {
             _ symbol = header.symbol;
             if header.index < previous.len() && names.function_headers()[header.index].symbol == symbol
                 && !removed.has(symbol.index) { continue; }
             updates.add(header);
+            replaced.set(symbol.index, true);
         }
         if imports is .some(batch) {
             if (!forwards.replace_imports(ctx, names, batch, removed$.mut_ref())) { return false; }
@@ -1669,14 +1739,59 @@ public struct Requests: Movable, Sendable {
             keys.add(tasks.body_key(ctx, symbol));
             keys.add(tasks.signature_key(ctx, symbol));
         }
-        if (!forwards.plan(ctx, names, removed$.mut_ref(), targets$.ref(), all.slice())) { return false; }
+        if aliases is .some(batch) && batch.length != 0 {
+            if (imports == null) { return false; }
+            _ paths = resolution.with_declarations<alias_ops.Ops>({ data => data.paths });
+            for pair in batch {
+                _ owner = names.owner_at(pair[1]);
+                guard lowering.alias_path(ctx, paths, owner, pair[0], null) is .some(path) else { return false; }
+                if forwards.types.declare(ctx, owner, pair[0], path, pair[1]) is .some(issue) { throw issue; }
+            }
+        }
+        _ valid = try forwards.plan(ctx, names, removed$.mut_ref(), targets$.ref(), all.slice())
+            catch issue { throw issue; };
+        if (!valid) { return false; }
+        _ first_name = keys.len();
         forwards.changed_names(ctx, tasks, keys$.mut_ref());
+        if (imports != null) {
+            names.compare_types(ctx, forwards.types$.mut_ref(), self.index.aliases.names$.ref(), keys$.mut_ref());
+            if (!forwards.types.queries.empty() && forwards.modules_changed(names)) { forwards.types.rewrite = true; }
+        }
+        if (forwards.types.rewrite) {
+            // 签名可能先于函数体发布。即使没有可复用的函数体也必须撤回图中的旧签名。
+            _ changed! = map.WyHashMap<Int, Bool>();
+            for Int i in first_name..keys.len() { changed.set(keys.get(i).index, true); }
+            _ reads! = list.ArrayList<ir.Attribute>();
+            for header in names.function_headers() {
+                if (header.index >= input.len() || all.get(header.index).symbol != header.symbol) { continue; }
+                _ old = previous.ref_at(header.index);
+                reads.clear();
+                self.type_inputs(ctx, tasks, old, true, reads$.mut_ref());
+                for key in reads.slice() {
+                    if (!changed.has(key.index)) { continue; }
+                    keys.add(tasks.lookup_key(ctx, header.family(ctx)));
+                    keys.add(tasks.signature_key(ctx, header.symbol));
+                    keys.add(tasks.body_key(ctx, header.symbol));
+                    if (!replaced.has(header.symbol.index)) {
+                        stale.add(header.symbol);
+                        updates.add(all.get(header.index));
+                    }
+                    break;
+                }
+            }
+        }
         return resolution.shared.update(keys.slice(), {
             [ref! self, ctx, resolution, input, imports, ref slots, ref updates, ref stale, ref links, ref! forwards] =>
-            if (!resolution.with_declarations<Bool>({ [ctx, stale, updates, imports] data =>
-                data.graph.edit_signatures(ctx, data.paths, stale.slice(), updates.slice(), imports)
+            _ types! = type_bindings.Index();
+            _ edits = forwards.types$.ref();
+            if (!resolution.with_declarations<Bool>({ [ctx, stale, updates, imports, edits, ref! types] data =>
+                data.graph.edit_signatures(ctx, data.paths, stale.slice(), updates.slice(), imports, edits, types)
             })) { return false; }
             self.index.names.edit_functions(ctx, slots.slice(), updates.slice(), input, forwards, imports, links);
+            if (forwards.types.rewrite) {
+                assert(self.index.names.restore_types(ctx, types$.mut_ref()));
+                self.index.aliases.names = types$.move();
+            }
             if (imports != null) { assert(self.index.restore_extensions(ctx)); }
             true
         });

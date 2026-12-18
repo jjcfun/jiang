@@ -188,6 +188,7 @@ struct Declarations: Movable, Sendable {
     ir.OperationName nominal_header;
     ir.OperationName parameter;
     ir.OperationName type_binding;
+    ir.OperationName vacant_type;
     ir.OperationName extension_binding;
     ir.OperationName condition_request;
     ir.OperationName conditions;
@@ -229,6 +230,7 @@ struct Declarations: Movable, Sendable {
             vacant_edge = ctx.intern_operation(d, "vacant_import_edge", .effectful, empty[..], empty[..])$.some(),
             vacant_import = vacant_import, nominal_header = header, parameter = parameter,
             type_binding = type_bindings.define(ctx, d),
+            vacant_type = ctx.intern_operation(d, "vacant_type_binding", .effectful, empty[..], empty[..])$.some(),
             extension_binding = ext.define(ctx, d, "extension_binding"),
             conditions = ext.define(ctx, d, "generic_conditions"));
     }
@@ -364,7 +366,9 @@ public enum ImportEdit: Copyable {
 
 /// 一次编辑只保留导入和转发的差异。新绑定通过预检后才能撤回旧名字。
 public struct ForwardEdits: Movable {
-    list.ArrayList<(Int, Int, Bool, Bool)> edges! = list.ArrayList<(Int, Int, Bool, Bool)>();
+    public type_bindings.Edits types! = type_bindings.Edits();
+    list.ArrayList<(Int, Int, Bool, Bool, ir.Location)> edges!
+        = list.ArrayList<(Int, Int, Bool, Bool, ir.Location)>();
     list.ArrayList<ir.Symbol> existing! = list.ArrayList<ir.Symbol>();
     list.ArrayList<ir.Operation> free! = list.ArrayList<ir.Operation>();
     list.ArrayList<(ir.Symbol, Binding)> additions! = list.ArrayList<(ir.Symbol, Binding)>();
@@ -387,10 +391,17 @@ public struct ForwardEdits: Movable {
     ) {
         for symbol in self.existing.slice() { removed.set(names.original(symbol).index, true); }
         for item in imports {
-            self.edges.add((item.owner, item.target, item.binding.exported, item.binding.flatten(ctx)));
+            self.edges.add((item.owner, item.target, item.binding.exported, item.binding.flatten(ctx),
+                item.binding.location));
             if (!self.named(ctx, names, item)) { return false; }
         }
         return true;
+    }
+
+    public Bool modules_changed(self, Symbols& names) {
+        for symbol in self.existing.slice() { if (names.module_of(symbol) != null) { return true; } }
+        for item in self.additions.slice() { if (item[1].module_index != null) { return true; } }
+        return false;
     }
 
     /// 保留转发所在作用域的名字。原函数签名不变时，别名本身仍可能改指其他模块。
@@ -399,7 +410,7 @@ public struct ForwardEdits: Movable {
         for item in self.additions.slice() { keys.add(ops.lookup_key(ctx, item[0])); }
     }
 
-    public Bool plan(
+    public Bool@issues.Issue plan(
         Self&! self, ir.Context& ctx, Symbols& names, map.WyHashMap<Int, Bool>&! removed,
         map.WyHashMap<Int, Bool>& targets, Header[]& updates
     ) {
@@ -430,6 +441,30 @@ public struct ForwardEdits: Movable {
             if (!self.propagate(ctx, names, removed, targets, seen$.mut_ref(),
                 queue$.mut_ref(), head, header.owner, null)) { return false; }
         }
+        // 路径语法也能表示值别名。完整收集会先解析值，增量编辑不能把已知值误记成类型。
+        for query in self.types.queries.slice() {
+            _ path = ctx.arguments(query[0]);
+            guard path[0] is .integer(root) else { return false; }
+            if path.length == 3 && path[2] is .attribute(rhs) && source.TypeExpr.decode(ctx, rhs) != null {
+                continue;
+            }
+            Int owner! = root;
+            for Int i in 2..path.length {
+                guard path[i] is .attribute(part)
+                    && ctx.intern_symbol(names.scope_at(owner), ctx.attribute_name(part)) is .some(key)
+                    else { return false; }
+                if (i + 1 == path.length) {
+                    if (targets.has(key.index) || seen.has(key.index)) {
+                        throw issues.Issue(location = query[1], code = "unsupported_incremental_declaration");
+                    }
+                    break;
+                }
+                guard seen.get(key.index) is .some(slot)
+                    && self.additions.get(slot$.get())[1].module_index is .some(target) else { break; }
+                owner = target;
+            }
+        }
+        if self.types.forward(ctx, self.edges.slice()) is .some(issue) { throw issue; }
         Int retained! = 0;
         for Int i in 0..self.existing.len() {
             _ symbol = self.existing.get(i);
@@ -759,7 +794,7 @@ public struct Symbols: Movable, Sendable {
         Int anchors! = 0;
         for Int i in 1..unit.graph.operation_count() {
             _ op = unit.graph.operation(i);
-            if (unit.graph.name(op) == unit.type_binding) { continue; }
+            if (unit.graph.name(op) == unit.type_binding || unit.graph.name(op) == unit.vacant_type) { continue; }
             _ attrs = unit.graph.attrs(op);
             _ kind = unit.graph.name(op);
             if (kind == unit.source_module) {
@@ -894,6 +929,11 @@ public struct Symbols: Movable, Sendable {
             _ kind = unit.graph.name(op);
             if (kind == unit.source_module) { continue; }
             if (kind == unit.vacant_import) { forwards.free.add(op); continue; }
+            if (kind == unit.type_binding || kind == unit.vacant_type) {
+                if (!replace_all && kind == unit.type_binding) { return false; }
+                forwards.types.slots.add(op);
+                continue;
+            }
             if (kind == unit.vacant_edge) {
                 if (replace_all) { forwards.edge_slots.add(op); }
                 else if (prior == null) { forwards.edge_slot = op; }
@@ -919,7 +959,7 @@ public struct Symbols: Movable, Sendable {
                     found = true;
                     continue;
                 }
-                forwards.edges.add((owner, target, exported, flatten));
+                forwards.edges.add((owner, target, exported, flatten, loc));
                 continue;
             }
             guard kind == unit.binding && Binding.decode(ctx, d, attrs[0]) is .some(symbol, value)
@@ -945,6 +985,14 @@ public struct Symbols: Movable, Sendable {
         return slots.len() >= count;
     }
 
+    public Void compare_types(
+        self, ir.Context& ctx, type_bindings.Edits&! edits, type_bindings.Index& index,
+        list.ArrayList<ir.Attribute>&! keys
+    ) {
+        guard self.declarations is .some(ref _ unit) else { assert(false); return; }
+        edits.compare(ctx, unit.graph$.ref(), unit.type_binding, index, keys);
+    }
+
     public Header[]& function_headers(self) { return self.functions.items.slice(); }
 
     public Bool plan_import(
@@ -955,14 +1003,16 @@ public struct Symbols: Movable, Sendable {
             return false;
         }
         if next is .some(item) {
-            forwards.edges.add((item.owner, item.target, item.binding.exported, item.binding.flatten(ctx)));
+            forwards.edges.add((item.owner, item.target, item.binding.exported, item.binding.flatten(ctx),
+                item.binding.location));
             if (!forwards.named(ctx, self, item)) { return false; }
         }
         _ removed! = map.WyHashMap<Int, Bool>();
         for symbol in forwards.existing.slice() { removed.set(self.original(symbol).index, true); }
         _ targets! = map.WyHashMap<Int, Bool>();
         for header in self.function_headers() { targets.set(header.symbol.index, true); }
-        return forwards.plan(ctx, self, removed$.mut_ref(), targets$.ref(), self.function_headers());
+        return try forwards.plan(ctx, self, removed$.mut_ref(), targets$.ref(), self.function_headers())
+            catch issue { return false; };
     }
 
     Void write_import(
@@ -1021,6 +1071,9 @@ public struct Symbols: Movable, Sendable {
             }
         }
         guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
+        if (forwards.types.rewrite) {
+            forwards.types.write(ctx, unit.graph$.mut_ref(), unit.block, unit.type_binding, unit.vacant_type);
+        }
         if (imports != null && !dirty.has(unit.block.index)) {
             dirty.set(unit.block.index, true);
             blocks.add(unit.block);
