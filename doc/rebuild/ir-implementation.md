@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | Driver / Parser | Parser 直接生成语法 IR。Driver 选择输入、目标和执行域 | Driver 仍遍历定义并安排约束检查、实例准备和发射 |
 | Context | `convert.Pipeline.ctx` 管理方言、身份与驻留 | 验证并发驻留的一致性 |
-| IR Storage | 源码绑定图、解析图和函数体保存事实。`Resolution.state` 保护声明和解析图 | 投影展开、导入和导出检查仍有持锁遍历 |
+| IR Storage | 源码绑定图、解析图和函数体保存事实。`Resolution.state` 保护声明和解析图 | 恢复声明索引和别名查询时仍持锁扫描解析图 |
 | AnalysisManager | 管理作用域索引和部分派生分析 | 类型匹配等索引仍由方言维护 |
 | RequestManager | `Resolution.shared` 负责签名认领与唤醒 | `evaluations.Requests` 仍协调布局重试和求值 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
@@ -55,6 +55,20 @@ Driver.lower → evaluations.convert_item → stages.resolve_item / FunctionPass
 槽的父符号标识接收者，同一接收者的映射仅登记一次。重建时按父子顺序重算约束并核对映射。
 [跨域测试](../../test/compiler/ir/framework/run/high_level.jiang)用两份独立的形参索引查询同一路径，
 检查槽身份、重复发布、索引重建和未展开的下一层。正式入口的形参索引仍由 Requests 独占。
+
+[关联类型查询](../../src/compiler/dialect/jiang/sema/associated.jiang)只取接收者涉及的 Trait 成员和成员对应的细化规则。
+在图锁外按原声明顺序合并约束、驻留槽位，随后核对并发布投影。索引重建按操作顺序收集已发布的投影，
+解锁后按同一路径重算。声明序号只用于排序，清空索引后可从 IR 恢复。
+
+### P0 导入传播和导出检查
+
+[导入队列](../../src/compiler/dialect/jiang/sema/imports.jiang)持有待处理边和各模块的导出进度。
+只有读取路径和提交绑定需要访问解析图。迟到的本地声明可以替换隐式导入，提交时核对操作、路径和原目标。
+相同绑定重复提交不改写操作。传播队列、源码符号表和类型索引仍由声明收集任务独占。
+
+[公开接口](../../src/compiler/dialect/jiang/sema/surface.jiang)在本轮声明完成后检查。
+每次最多读取 32 个操作，带出相关的属性句柄和位置。检查泛型、签名、关联类型和字段时已释放图锁。
+按原操作顺序返回首个诊断。检查期不允许并发删除或替换本轮声明。
 
 ### P0 接收者与源码绑定
 
@@ -208,7 +222,7 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 
 **剩余偏差**　函数转换仍独占 Requests 中的类型绑定和布局准备。
 接收者尚未全部登记时，已完成类型的待验证条件仍暂存在 `Names.pending_bounds`。
-按需展开投影仍在解析图锁内查找关联项并计算约束。方法和投影索引随解析图整体重建，尚未支持跨版本局部失效。
+方法和投影索引随解析图整体重建，尚未支持跨版本局部失效。
 约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。布局重试仍由求值模块协调，未接入 RequestManager 的跨任务认领和取消。
 core 和 LLVM 使用 PassManager，前端仍直接调用 FunctionPass。
 后续按[数据所有权与重构顺序](incremental.md#数据所有权与重构顺序)推进。

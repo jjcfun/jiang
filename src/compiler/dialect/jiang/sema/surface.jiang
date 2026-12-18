@@ -35,6 +35,34 @@ ir.Symbol? identity(ir.Context& ctx, ir.Type t) {
 @life()
 Issue hidden(ir.Location loc) { return Issue(location = loc, code = "public_api_unexported_type"); }
 
+/// 只带出接口检查所需的属性句柄。操作的属性切片不能在解析图解锁后使用。
+enum Input: Copyable {
+    member(ir.Attribute key, ir.Attribute? required),
+    refinement(ir.Attribute key, ir.Attribute required),
+    protocol(ir.Attribute key, ir.Attribute required, ir.Attribute? defaults),
+    declared(ir.Attribute request, ir.Attribute result, ir.Attribute? generic),
+}
+
+Void read_batch(members.Declarations& data, Int start, Int end, list.ArrayList<(ir.Location, Input)>&! batch) {
+    _ body = data.graph.body$.ref();
+    for Int i in start..end {
+        _ op = body.operation(i);
+        _ kind = body.name(op);
+        _ attrs = body.attrs(op);
+        Input input;
+        if (kind == data.associated_decl) {
+            input = .member(attrs[0], if attrs.length == 2 { attrs[1] } else { null });
+        } else if (kind == data.refinement) {
+            input = .refinement(attrs[0], attrs[1]);
+        } else if (kind == data.trait_decl) {
+            input = .protocol(attrs[0], attrs[1], if attrs.length == 3 { attrs[2] } else { null });
+        } else if (kind == data.graph.ops.declared && attrs.length >= 2) {
+            input = .declared(attrs[0], attrs[1], if attrs.length == 3 { attrs[2] } else { null });
+        } else { continue; }
+        batch.add((body.location(op), input));
+    }
+}
+
 public struct Api: Movable {
     // 根文件身份来自包加载器。单文件编译不隐式创建包。
     public list.ArrayList<Int?> roots! = list.ArrayList<Int?>();
@@ -177,7 +205,7 @@ public struct Api: Movable {
 
     // 别名可以出现在使用点之后。等所有路径映射到原始符号，再检查复合类型中的实参。
     Issue? publish(
-        Self&! self, ir.Context& ctx, members.Declarations& resolution, symbols.Symbols& table, types.Names& aliases
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& table, types.Names& aliases
     ) {
         for path in self.paths.slice() {
             _ item = aliases.published(ctx, resolution, path.key);
@@ -200,59 +228,77 @@ public struct Api: Movable {
         for path in self.paths.slice() {
             if aliases.published(ctx, resolution, path.key) is .type_ref(t)
                 && !self.accepts(ctx, table, path.owner, t) {
-                return hidden(aliases.alias_site(resolution, path.key)$.some());
+                return hidden(aliases.alias_site(ctx, resolution, path.key)$.some());
             }
         }
         return null;
     }
 
+    Issue? check_input(
+        self, ir.Context& ctx, symbols.Symbols& table, types.Names& aliases, ir.Location loc, Input input
+    ) {
+        if input is .member(key, required) {
+            _ args = ctx.arguments(key);
+            guard args[0] is .symbol_ref(member) && ctx.scope(member) is .some(parent)
+                && self.names.has(parent.index) else { return null; }
+            _ owner = table.owner(parent);
+            if (!self.arguments(ctx, table, owner, args)) { return hidden(loc); }
+            if required is .some(attr)
+                && !self.bounds(ctx, table, owner, constraints.Bounds.decode(ctx, attr)$.some()) {
+                return hidden(loc);
+            }
+            return null;
+        }
+        if input is .refinement(key, required) {
+            guard ctx.arguments(key)[0] is .symbol_ref(symbol) && self.names.has(symbol.index) else { return null; }
+            _ bound = constraints.Bounds.decode(ctx, required)$.some();
+            if (!self.bounds(ctx, table, table.owner(symbol), bound)) { return hidden(loc); }
+            return null;
+        }
+        if input is .protocol(key, required, defaults) {
+            guard ctx.arguments(key)[0] is .symbol_ref(symbol) && self.names.has(symbol.index) else { return null; }
+            _ owner = table.owner(symbol);
+            _ bound = constraints.Bounds.decode(ctx, required)$.some();
+            if (!self.bounds(ctx, table, owner, bound)) { return hidden(loc); }
+            if defaults is .some(values) && !self.arguments(ctx, table, owner, ctx.arguments(values)) {
+                return hidden(loc);
+            }
+            return null;
+        }
+        guard input is .declared(request, result, generic) else { return null; }
+        if declarations.decode(ctx, request) is .some(task)
+            && (task is .enum_layout(_, _) || task is .record_layout(_, _))
+            && ctx.arguments(result)[0] is .type_ref(t) {
+            if task is .enum_layout(_, symbol) { return self.enumeration(ctx, table, aliases, symbol, t); }
+            if task is .record_layout(_, symbol) { return self.record(ctx, table, aliases, symbol, t); }
+        }
+        guard func.symbol(ctx, result) is .some(symbol) && self.exposed(ctx, table, aliases, symbol)
+            else { return null; }
+        _ owner = table.owner(symbol);
+        if (!self.parameters(ctx, table, aliases, owner, generic)
+            || !self.arguments(ctx, table, owner, ctx.arguments(result))) { return hidden(loc); }
+        return null;
+    }
+
     public Issue? check(
-        Self&! self, ir.Context& ctx, members.Declarations& resolution, symbols.Symbols& table, types.Names& aliases
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& table, types.Names& aliases
     ) {
         if (self.visible.len() == 0) { return null; }
         if self.publish(ctx, resolution, table, aliases) is .some(issue) { return issue; }
-        _ graph = resolution.graph.body$.ref();
-        for Int i in 1..graph.operation_count() {
-            _ op = graph.operation(i);
-            _ attrs = graph.attrs(op);
-            _ loc = graph.location(op);
-            if graph.name(op) == resolution.associated_decl && ctx.arguments(attrs[0])[0] is .symbol_ref(key)
-                && ctx.scope(key) is .some(parent) && self.names.has(parent.index) {
-                _ owner = table.owner(parent);
-                if (!self.arguments(ctx, table, owner, ctx.arguments(attrs[0]))) { return hidden(loc); }
-                _ item = resolution.associated_item(key)$.some();
-                if (!self.bounds(ctx, table, owner, item.required)) { return hidden(loc); }
+        // 当前版本的声明已完成。按操作顺序分批读取，保持首个诊断稳定，锁内不遍历类型。
+        _ count = resolution.state.with_lock<Int>({ data => data.graph.body.operation_count() });
+        _ batch! = list.ArrayList<(ir.Location, Input)>(32);
+        Int start! = 1;
+        while (start < count) {
+            _ end = if start + 32 < count { start + 32 } else { count };
+            batch.clear();
+            resolution.state.with_lock<Void>({ [start, end, ref! batch] data =>
+                read_batch(data, start, end, batch$.mut_ref());
+            });
+            for item in batch.slice() {
+                if self.check_input(ctx, table, aliases, item[0], item[1]) is .some(issue) { return issue; }
             }
-            if graph.name(op) == resolution.refinement
-                && constraints.Refinement.decode(ctx, resolution.refinement, attrs) is .some(rule)
-                && self.names.has(rule.owner.index) && !self.bounds(ctx, table, table.owner(rule.owner), rule.bounds) {
-                return hidden(loc);
-            }
-            if graph.name(op) == resolution.trait_decl && ctx.arguments(attrs[0])[0] is .symbol_ref(symbol)
-                && self.names.has(symbol.index) {
-                _ terms = resolution.trait_bounds(symbol)$.some();
-                _ owner = table.owner(symbol);
-                if (!self.bounds(ctx, table, owner, terms)) { return hidden(loc); }
-                if resolution.trait_defaults(symbol) is .some(defaults) && defaults.attribute() is .some(values)
-                    && !self.arguments(ctx, table, owner, ctx.arguments(values)) { return hidden(loc); }
-            }
-            if (graph.name(op) != resolution.graph.ops.declared || attrs.length < 2) { continue; }
-            if declarations.decode(ctx, attrs[0]) is .some(task) && task is .enum_layout(_, symbol)
-                && ctx.arguments(attrs[1])[0] is .type_ref(t) {
-                if self.enumeration(ctx, table, aliases, symbol, t) is .some(issue) { return issue; }
-                continue;
-            }
-            if declarations.decode(ctx, attrs[0]) is .some(task) && task is .record_layout(_, symbol)
-                && ctx.arguments(attrs[1])[0] is .type_ref(t) {
-                if self.record(ctx, table, aliases, symbol, t) is .some(issue) { return issue; }
-                continue;
-            }
-            guard func.symbol(ctx, attrs[1]) is .some(symbol)
-                && self.exposed(ctx, table, aliases, symbol) else { continue; }
-            _ owner = table.owner(symbol);
-            ir.Attribute? generic = if attrs.length == 3 { attrs[2] } else { null };
-            if (!self.parameters(ctx, table, aliases, owner, generic)
-                || !self.arguments(ctx, table, owner, ctx.arguments(attrs[1]))) { return hidden(loc); }
+            start = end;
         }
         return null;
     }

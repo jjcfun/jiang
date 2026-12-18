@@ -81,6 +81,19 @@ Int verify_candidates(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attr
 
 alias TraitIndex = map.WyHashMap<Int, (ir.Operation, constraints.TraitDeclaration)>;
 alias AssociatedIndex = map.WyHashMap<Int, constraints.AssociatedDeclaration>;
+alias MemberOrder = map.WyHashMap<Int, list.ArrayList<(Int, ir.Symbol)>>;
+alias Refinements = map.WyHashMap<Int, list.ArrayList<constraints.Refinement>>;
+
+/// 声明序号来自解析图的遍历顺序，不能用并发驻留分配的符号编号代替。
+Void index_member(ir.Context& ctx, MemberOrder&! keys, Int order, constraints.AssociatedDeclaration item) {
+    if (item.constant != null) { return; }
+    _ owner = ctx.scope(item.key)$.some();
+    keys.get_or_insert(owner.index, list.ArrayList<(Int, ir.Symbol)>()).add((order, item.key));
+}
+
+Void index_rule(Refinements&! rules, constraints.Refinement rule) {
+    rules.get_or_insert(rule.key.index, list.ArrayList<constraints.Refinement>()).add(rule);
+}
 
 /// 已完成的签名和提交时必须仍然成立的链接事实。跨域传递时不借用声明图和索引。
 public struct SignatureUpdate: Copyable, Sendable {
@@ -320,6 +333,7 @@ public struct DeclarationGraph: Movable, Sendable {
 
 /// 只带出不可变句柄。类型遍历不保留解析图中的属性切片或操作引用。
 public struct AliasState: Copyable {
+    public ir.Attribute path;
     public ir.Location site;
     public ir.Parameter? target;
 }
@@ -399,7 +413,26 @@ public struct Resolution: Movable, Sendable {
             _ body = data.graph.body$.ref();
             ir.Parameter? target! = null;
             if (body.name(op) == data.paths.bound) { target = ctx.arguments(body.attrs(op)[1])[0]; }
-            AliasState(site = body.location(op), target = target)
+            AliasState(path = body.attrs(op)[0], site = body.location(op), target = target)
+        });
+    }
+
+    /// 隐式导入可被迟到的同名声明遮蔽。允许重选目标，但不能覆盖查询后被别人修改的绑定。
+    public Bool bind_import(self, ir.Context& ctx, ir.Operation op, AliasState prior, ir.Symbol symbol) {
+        return self.state.with_lock<Bool>({ [ctx, op, prior, symbol] data =>
+            _ body = data.graph.body$.ref();
+            if (op.owner != body.root().owner || op.index < 0 || op.index >= body.operation_count()) { return false; }
+            _ kind = body.name(op);
+            if (kind != data.paths.request && kind != data.paths.bound || body.attrs(op)[0] != prior.path) {
+                return false;
+            }
+            if (kind == data.paths.bound) {
+                _ old = ctx.arguments(body.attrs(op)[1])[0];
+                if (old == .symbol_ref(symbol)) { return true; }
+                if (prior.target != old) { return false; }
+            } else if (prior.target != null) { return false; }
+            data.paths.bind(ctx, data.graph.body$.mut_ref(), op, .symbol_ref(symbol));
+            true
         });
     }
 
@@ -596,8 +629,18 @@ public struct Declarations: Movable, Sendable {
     public ir.OperationName trait_decl;
     public ir.OperationName associated_decl;
     public ir.OperationName refinement;
-    public list.ArrayList<constraints.Refinement> refinements! = list.ArrayList<constraints.Refinement>();
-    public list.ArrayList<ir.Symbol> associated_keys! = list.ArrayList<ir.Symbol>();
+    Refinements refinements! = Refinements();
+    MemberOrder associated_keys! = MemberOrder();
+
+    public (Int, ir.Symbol)[]&? member_keys(self, ir.Symbol owner) {
+        if self.associated_keys.get(owner.index) is .some(entries) { return entries.slice(); }
+        return null;
+    }
+
+    public constraints.Refinement[]&? rules_for(self, ir.Symbol key) {
+        if self.refinements.get(key.index) is .some(entries) { return entries.slice(); }
+        return null;
+    }
 
     // 只保存操作句柄。挂起依赖和完成结果都由声明操作持有。
     map.WyHashMap<Int, ir.Operation> layouts! = map.WyHashMap<Int, ir.Operation>();
@@ -667,7 +710,7 @@ public struct Declarations: Movable, Sendable {
         ir.Value[0] empty = [];
         self.graph.body.append(ctx, self.graph.block, self.associated_decl, empty[..], loc, attrs);
         self.associated_items.set(item.key.index, item);
-        if (item.constant == null) { self.associated_keys.add(item.key); }
+        index_member(ctx, self.associated_keys$.mut_ref(), self.associated_items.len(), item);
         return true;
     }
 
@@ -680,13 +723,21 @@ public struct Declarations: Movable, Sendable {
         ir.Attribute[2] attrs = [ctx.attribute(d, "refinement_key", args[..]), bound];
         ir.Value[0] empty = [];
         self.graph.body.append(ctx, self.graph.block, self.refinement, empty[..], site, attrs[..]);
-        self.refinements.add(constraints.Refinement(owner = owner, key = key, bounds = required));
+        index_rule(self.refinements$.mut_ref(), constraints.Refinement(owner = owner, key = key, bounds = required));
     }
 
     public Bool rebuild_indices(Self&! self, ir.Context& ctx) {
+        _ unused! = list.ArrayList<(ir.Symbol, ir.Attribute)>();
+        return self.rebuild_indices(ctx, unused$.mut_ref(), false);
+    }
+
+    /// 整图恢复时一并提取父子有序的投影句柄，调用方仅在成功后使用。
+    public Bool rebuild_indices(
+        Self&! self, ir.Context& ctx, list.ArrayList<(ir.Symbol, ir.Attribute)>&! projections, Bool collect = true
+    ) {
         _ traits! = TraitIndex();
         _ items! = AssociatedIndex();
-        _ keys! = list.ArrayList<ir.Symbol>();
+        _ keys! = MemberOrder();
         _ rules! = list.ArrayList<constraints.Refinement>();
         ir.Operation? linkage! = null;
         _ sites! = list.ArrayList<ir.Operation>();
@@ -712,6 +763,7 @@ public struct Declarations: Movable, Sendable {
                 guard projection_owner(ctx, attrs) is .some(owner) && !projected.has(owner.index)
                     else { return false; }
                 projected.set(owner.index, attrs[0]);
+                if (collect) { projections.add((owner, attrs[0])); }
                 continue;
             }
             if (kind == self.method_binding) {
@@ -752,7 +804,7 @@ public struct Declarations: Movable, Sendable {
                 guard constraints.AssociatedDeclaration.decode(ctx, kind, self.graph.body.attrs(op)) is .some(item)
                     && !items.has(item.key.index) else { return false; }
                 items.set(item.key.index, item);
-                if (item.constant == null) { keys.add(item.key); }
+                index_member(ctx, keys$.mut_ref(), items.len(), item);
                 continue;
             }
             if (kind == self.refinement) {
@@ -771,13 +823,15 @@ public struct Declarations: Movable, Sendable {
             if (fresh.has(symbol.index)) { return false; }
             fresh.set(symbol.index, op);
         }
+        _ by_member! = Refinements();
         for rule in rules.slice() {
             guard items.get(rule.key.index) is .some(item) && item.constant == null
                 && traits.get(rule.owner.index) is .some(parent) && ctx.scope(rule.key) is .some(owner)
                 && constraints.contains(ctx, parent$.get()[1].bounds.named, .symbol_ref(owner)) else { return false; }
+            index_rule(by_member$.mut_ref(), rule);
         }
         self.associated_keys = keys;
-        self.refinements = rules;
+        self.refinements = by_member;
         self.graph.block = entry;
         self.inherited = traits;
         self.associated_items = items;
