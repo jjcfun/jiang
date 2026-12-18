@@ -186,42 +186,38 @@ public struct DeclarationGraph: Movable, Sendable {
     }
 
     /// 先验证请求和目标操作，再写入所有声明事实。通知订阅者时图与工作队列已同步更新。
-    public Bool commit_signature(
-        Self&! self, ir.Context& ctx, ir.RequestManager& shared, declarations.Worklist&! work,
-        ir.RequestAttempt ticket, SignatureUpdate update, ir.SymbolTableCollection&! tables
+    Bool write_signature(
+        Self&! self, ir.Context& ctx, declarations.Worklist&! work,
+        ir.Attribute key, SignatureUpdate update, ir.SymbolTableCollection&! tables
     ) {
         _ ops = self.ops;
         _ root = self.block;
-        ir.Body&! graph = self.body$.mut_ref();
-        ir.Operation?&! linkage = self.linkage$.mut_ref();
-        return shared.commit(ticket, update.signature, {
-            [ctx, graph, root, ops, work, update, tables, linkage] key =>
-            guard func.symbol(ctx, update.signature) is .some(symbol) && key == ops.signature_key(ctx, symbol)
-                && ops.lookup(ctx, graph, tables, symbol) == update.op
-                && graph.name(update.op) == ops.request
-                && declarations.decode(ctx, graph.attrs(update.op)[0]) is .some(task)
-                && task is .signature(index, owner) && index == update.index && owner == update.owner
-                else { return false; }
-            // 两个声明可能在相同链接记录上完成计算。提交前检查记录，失败时不改图和工作队列。
-            ir.Operation? previous! = null;
-            if update.external is .some(name) {
-                ir.Attribute[2] attrs = [name, update.abi];
-                if (ctx.validate(ops.external, attrs[..]) != 0) { return false; }
-                if linkage$.get() is .some(scope) { previous = tables.lookup(ctx, graph, scope, name); }
-                if previous is .some(record) {
-                    if (graph.attrs(record)[1] != update.prior) { return false; }
-                } else if (update.prior != null) { return false; }
-            }
-            _ loc = graph.location(update.op);
-            work.finish(ctx, graph, ops, update.op, null, update.signature, update.generic);
-            if update.publish && update.external is .some(name) {
-                write_external(ctx, graph, root, ops, linkage, previous, name, update.abi, loc);
-            }
-            if update.role is .some(role) {
-                entries.publish(ctx, graph, root, ops.entry, role, owner, symbol, loc);
-            }
-            return true;
-        });
+        guard func.symbol(ctx, update.signature) is .some(symbol) && key == ops.signature_key(ctx, symbol)
+            && ops.lookup(ctx, self.body$.ref(), tables, symbol) == update.op
+            && self.body.name(update.op) == ops.request
+            && declarations.decode(ctx, self.body.attrs(update.op)[0]) is .some(task)
+            && task is .signature(index, owner) && index == update.index && owner == update.owner
+            else { return false; }
+        // 两个声明可能在相同链接记录上完成计算。提交前检查记录，失败时不改图和工作队列。
+        ir.Operation? previous! = null;
+        if update.external is .some(name) {
+            ir.Attribute[2] attrs = [name, update.abi];
+            if (ctx.validate(ops.external, attrs[..]) != 0) { return false; }
+            if self.linkage is .some(scope) { previous = tables.lookup(ctx, self.body$.ref(), scope, name); }
+            if previous is .some(record) {
+                if (self.body.attrs(record)[1] != update.prior) { return false; }
+            } else if (update.prior != null) { return false; }
+        }
+        _ loc = self.body.location(update.op);
+        work.finish(ctx, self.body$.mut_ref(), ops, update.op, null, update.signature, update.generic);
+        if update.publish && update.external is .some(name) {
+            write_external(ctx, self.body$.mut_ref(), root, ops, self.linkage$.mut_ref(), previous,
+                name, update.abi, loc);
+        }
+        if update.role is .some(role) {
+            entries.publish(ctx, self.body$.mut_ref(), root, ops.entry, role, owner, symbol, loc);
+        }
+        return true;
     }
 
     /// 链接名对宿主可见的定义也是发射根。未使用的外部声明无需提供宿主对象。
@@ -264,11 +260,65 @@ public struct DeclarationGraph: Movable, Sendable {
     }
 }
 
-/// 查询图与函数体分开，未定类型不能流进执行路径。重复解析同一操作可以观察后来登记的声明。
-public struct Resolution: Movable {
-    public DeclarationGraph graph!;
-    // 请求只在当前声明快照内共享。工作任务借用请求表，不持有可变声明图。
+/// 请求表与声明图独立同步。共享任务只在同步回调内借用声明和索引，等待依赖时释放图锁。
+public struct Resolution: Movable, Sendable {
+    public declarations.Ops ops;
     public ir.RequestManager shared! = ir.RequestManager();
+    // 回调只操作传入的声明，禁止在回调内重新进入同一张图。
+    public Mutex<Declarations>^ state;
+
+    public Resolution define(ir.Context&! ctx, ir.Dialect d) {
+        _ data = Declarations.define(ctx, d);
+        _ ops = data.graph.ops;
+        return Resolution(ops = ops, state = new Mutex<Declarations>(data));
+    }
+
+    public Bool uses_default(self, Int index) {
+        return self.state.with_lock<Bool>({ [index] data => data.defaults.users.has(index) });
+    }
+
+    public ir.Symbol? borrowed_default(self, Int index) {
+        return self.state.with_lock<ir.Symbol?>({ [index] data =>
+            if (index >= data.defaults.borrowed.len()) { return null; }
+            data.defaults.borrowed.get(index)
+        });
+    }
+
+    public ir.Symbol? program_entry(self, ir.Context& ctx) {
+        return self.state.with_lock<ir.Symbol?>({ [ctx] data => data.graph.program_entry(ctx) });
+    }
+
+    public ir.Type? layout(self, ir.Context& ctx, ir.Symbol symbol) {
+        return self.state.with_lock<ir.Type?>({ [ctx, symbol] data => data.layout(ctx, symbol) });
+    }
+
+    /// 请求表认领提交权后再进入图锁，更新完图与工作队列并解锁后才唤醒订阅者。
+    public Bool commit_signature(
+        self, ir.Context& ctx, declarations.Worklist&! work, ir.RequestAttempt ticket,
+        SignatureUpdate update, ir.SymbolTableCollection&! tables
+    ) {
+        return self.shared.commit(ticket, update.signature, { [self, ctx, work, update, tables] key =>
+            self.state.with_lock<Bool>({ [ctx, work, key, update, tables] data =>
+                data.graph.write_signature(ctx, work, key, update, tables)
+            })
+        });
+    }
+
+    public Void record_calls(self, ir.Context& ctx, dispatch.Site[]& sites) {
+        if (sites.length == 0) { return; }
+        self.state.with_lock<Void>({ [ctx, sites] data =>
+            for site in sites { data.record_call(ctx, site); }
+        });
+    }
+
+    public Bool record_default(self, ir.Context& ctx, calls.DefaultUse use, ir.Location loc) {
+        return self.state.with_lock<Bool>({ [ctx, use, loc] data => data.record_default(ctx, use, loc) });
+    }
+}
+
+/// 查询图与函数体分开，未定类型不能流进执行路径。重复解析同一操作可以观察后来登记的声明。
+public struct Declarations: Movable, Sendable {
+    public DeclarationGraph graph!;
     public inference.TypeMatcher matcher!;
     public bounds.Environment requirements! = bounds.Environment();
     public extensions.Index extensions! = extensions.Index();
@@ -537,7 +587,7 @@ public struct Resolution: Movable {
         self.graph.ops.finish(ctx, self.graph.body$.mut_ref(), op, t);
     }
 
-    public Resolution define(ir.Context&! ctx, ir.Dialect d) {
+    public Declarations define(ir.Context&! ctx, ir.Dialect d) {
         ir.Type[0] empty = [];
         ir.Type[1] pending = [ctx.intern_type(d, "pending")];
         _ root = if ctx.lookup_operation(d, "resolution") is .some(op) { op } else {
@@ -560,7 +610,7 @@ public struct Resolution: Movable {
         _ implements = constraints.define_implementation(ctx, d);
         _ matcher = inference.TypeMatcher.define(ctx, d);
         _ tree = DeclarationGraph(body = graph, block = block, ops = tasks);
-        return Resolution(graph = tree, paths = paths, receiver = receiver,
+        return Declarations(graph = tree, paths = paths, receiver = receiver,
             matcher = matcher, calls = calls.Ops.define(ctx, d), overloads = overload.Ops.define(ctx, d),
             member = member, candidates = candidates, implements = implements,
             obligation = checks.define(ctx, d),

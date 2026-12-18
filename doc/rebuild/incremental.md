@@ -69,21 +69,20 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 [框架用例](../../test/compiler/ir/framework/run/async_pass.jiang)覆盖同域挂起与恢复。
 每个 Pipeline 的 [Resolution](../../src/compiler/dialect/jiang/sema/members.jiang) 持有当前快照的
 [RequestManager](../../src/compiler/ir/requests.jiang)，语义规则和后续 Pass 共享同一份请求表。
-正式编译路径借用 `RequestManager&`。[框架测试](../../test/compiler/ir/framework/run/alias_queries.jiang)
-用 `share()` 为独立任务延长请求表的寿命。句柄不授予声明图写权限。
+正式语义 Pass 借用 `Resolution&`，只订阅结果时借用 `RequestManager&`。
+独立任务可用 `share()` 延长请求表的寿命。句柄不授予声明图写权限。
 切换快照后，旧任务仍向原表发布，最后一个句柄释放时销毁该表。
 [并发用例](../../test/compiler/ir/framework/run/requests.jiang)覆盖重复认领、等待、取消、循环检测和过期发布。
 [声明检查与按需加载](../../src/compiler/dialect/jiang/sema/signatures.jiang)按声明符号共享签名。
-调用点和声明遍历都可首次生成签名。`Resolution` 分别持有 `DeclarationGraph` 和请求表。
-声明图拥有 IR、根块和链接作用域。签名生产者独占声明图，订阅签名只需请求表和共享上下文。
-类型准备阶段可请求布局并更新声明图。[生命周期推导](../../src/compiler/dialect/jiang/sema/life.jiang)
+调用点和声明遍历都可首次生成签名。声明图与关联索引存入 `Mutex<Declarations>`，请求表单独同步。
+类型准备阶段在图锁内请求布局、读取链接记录并更新声明图，然后释放锁。[生命周期推导](../../src/compiler/dialect/jiang/sema/life.jiang)
 只读已解析类型和布局，按来源和目标排列生命周期流，避免驻留顺序影响契约。
 类型和生命周期契约就绪后，[签名构造](../../src/compiler/dialect/jiang/sema/members.jiang)
 只读取共享上下文、声明头、已解析类型、契约和此前的链接记录，结果可跨域传递。
 提交者取得提交权后按完整作用域核对请求键、目标操作和声明身份，并再次核对链接记录。
 [同名外部声明](../../test/compiler/ir/framework/run/high_level.jiang)若依据过期记录计算，提交失败且保留待处理操作，
 重新认领后按最新记录检查 ABI。
-签名、外部链接与入口写入同一张图后，订阅者才能看到完成结果。
+取得提交权时不持有图锁。签名、外部链接与入口在图锁内一起写入，解锁后才发布结果并恢复订阅者。
 从已有声明恢复缓存时只发布签名属性。失败时放弃本次认领，后续请求可重试。
 正式编译路径在调用任务内同步构造签名，命名空间、待处理的请求操作和类型绑定仍由单个任务维护。
 同步规则用 `try_request` 认领或读取结果，遇到进行中的请求
@@ -99,7 +98,8 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 各调用点分别绑定自己的候选信息。
 [函数体转换](../../src/compiler/dialect/jiang/sema/functions.jiang)与声明遍历共用签名认领规则。
 重载遍历同步处理已就绪或可立即计算的候选，仅在遇到其他生产者时挂起，恢复后从下一个候选继续。
-函数体转换的外层调用仍借用可变的 `Resolution`，同一张声明图尚不能交给另一个任务同时写入。
+等待签名期间，其他工作域可通过同一个 `Resolution&` 访问声明图。函数转换仍独占 `Requests`
+中的类型绑定、工作队列和分析缓存，多个函数体尚未同时转换。
 声明图的作用域索引由查询任务的 `AnalysisManager` 缓存。查找已发布的声明只借用 `ir.Body&`，
 创建命名空间和写入声明仍须独占图。[读取用例](../../test/compiler/ir/framework/run/alias_queries.jiang)
 覆盖清空请求缓存后从图恢复签名，以及两个任务在同一张只读图上分别建索引、查询存在和缺失的符号。
@@ -136,9 +136,8 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 
 ### 执行域与共享状态
 
-目标是让语义 Pass 只借用 `Resolution&`。请求表由内部 Mutex 保护，声明图及其关联索引在
-同一个短写入步骤内更新。可跨域的状态用 Mutex，必须留在原域的状态由 Isolate 托管。
-读取只返回值或稳定句柄。等待签名之前结束写入并释放锁，恢复后核对版本再提交。
+可跨域的共享状态用 Mutex 保护。回调只操作传入的数据，禁止重入同一张图，
+也不能带出对图内存储的借用。必须留在原域的状态可由 Isolate 托管。
 函数私有状态和可变 Body 始终由任务独占。
 
 Driver 固定本轮输入快照和方言注册表，配置两个 [Domain](../../src/compiler/support/domains.jiang)
