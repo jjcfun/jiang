@@ -16,7 +16,7 @@
 | 组件 | 当前实现 | 待收敛 |
 | --- | --- | --- |
 | Driver / Parser | Parser 直接生成语法 IR。Driver 选择输入、目标和执行域 | Driver 仍遍历定义并安排约束检查、实例准备和发射 |
-| Context | `convert.Pipeline.ctx` 管理方言、身份与驻留。操作记录分段存储，每条记录只保存一次 | 验证并发驻留的一致性 |
+| Context | `convert.Pipeline.ctx` 管理方言、身份与驻留。操作记录只存一份，[跨任务读取](../../test/compiler/ir/framework/run/interner_concurrency.jiang)已覆盖批量发布前后的身份和参数 | 衡量并发驻留的锁等待 |
 | IR Storage | 源码绑定图记录模块、文件和包入口。`Resolution` 分开共享查询和独占恢复 | 整图恢复仍需等待共享任务结束 |
 | AnalysisManager | 管理作用域索引和部分派生分析。公开接口检查按需计算可达性 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
 | RequestManager | `Resolution.shared` 负责签名认领与唤醒 | `evaluations.Requests` 仍协调布局重试和求值 |
@@ -52,12 +52,15 @@ Driver.lower → evaluations.convert_item → stages.resolve_item / FunctionPass
 | 求值需求 | 本轮语法 IR | 按目标检查声明和函数体，遇到第一个求值点即停止 |
 | 名称、重载、可见性和声明头 | 绑定图的作用域和绑定操作 | 新建 AnalysisManager，验证图后替换索引 |
 | 已解析的签名和接收者 | 解析图的 `jiang.sema.declared` | 完整恢复时清除请求结果与图分析，首次请求读取原操作并发布 |
+| 借用槽、区域映射、复制与移动权限 | 绑定图中的类型头和形参约束，解析图中的布局、签名、别名与实例 | 清空布局和原型索引，用任务局部栈按依赖顺序重建 |
 | Trait 方法选择 | 解析图的 `jiang.sema.method_binding` | 重建选择索引并核对要求和实现的签名 |
 | 约束与调用边 | 解析图中已提交的操作 | 仅复核约束时保留现有签名请求，要求声明未变 |
 
 完整恢复要求任务已汇合。独立请求句柄、未完成的生产或未撤销的订阅会阻止清理。
 清理后只读订阅可观察到 `missing`，首次主动请求负责恢复签名。恢复失败时不能把旧请求结果当成当前声明。
 [回归用例](../../test/compiler/ir/framework/run/alias_queries.jiang)覆盖同名旧签名、重载顺序、空文件、未解析类型和循环别名。
+[布局恢复用例](../../test/compiler/ir/framework/run/rebuild.jiang)先完成声明和签名，清空布局并向整数类型注入错误借用槽。
+连续恢复两次，核对反向绑定的区域、泛型枚举载荷、形参的 Copyable 约束、固定地址记录和可变切片。
 [求值需求](../../src/compiler/dialect/jiang/syntax/syntax.jiang)由语法方言识别全局存储、常量、编译期语句、枚举判别值、
 局部求值和数组操作。Driver 只决定所选目标是否需要这项查询。跨编辑时仍需验证布局和类型准备的失效范围。
 
