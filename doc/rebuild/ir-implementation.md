@@ -116,7 +116,16 @@ applications.find_witness → Resolution.method → 查找目标声明，返回�
 
 `sema` 包内的文件导入已无环。语义依赖仍允许递归，由签名和类型请求处理。
 
-**剩余偏差**　类型准备仍持图锁，函数转换仍独占 Requests 中的类型绑定和扩展匹配。类型准备的约束仍由 `type_names.Names` 收集。
+### P0 扩展查询共享
+
+[扩展索引](../../src/compiler/dialect/jiang/sema/extensions.jiang)从导入边推导模块可达集。
+同模块、私有声明、基础模块以及无导入的查询直接返回。其余查询先查缓存，未命中时在锁外遍历导入图。
+同一模块允许并发计算，只有第一份结果进入缓存。修改导入图需要独占索引，新增私有边仅使起点失效，新增公开边清空缓存。
+
+[实现匹配](../../src/compiler/dialect/jiang/sema/providers.jiang)只读实现表。候选、递归检查栈和临时证据由调用方或本次查询持有。
+[跨域测试](../../test/compiler/ir/framework/run/high_level.jiang)从扩展声明恢复索引，检查两个域对私有导入和公开转发的选择及顺序。
+
+**剩余偏差**　类型准备仍持图锁，函数转换仍独占 Requests 中的类型绑定和布局准备。类型准备的约束仍由 `type_names.Names` 收集。
 按需展开投影仍在解析图锁内查找关联项并计算约束。方法和投影索引随解析图整体重建，尚未支持跨版本局部失效。
 约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。Driver 仍处理布局重试。
 core 和 LLVM 使用 PassManager，前端仍直接调用 FunctionPass。
