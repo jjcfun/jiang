@@ -5,33 +5,85 @@
 
 ## 编译器全景
 
-下图固定展示目标职责。箭头表示数据流，框架设施按职责并列，具体对象可由各 IR 单元或任务持有。
-[当前实现对照](ir-implementation.md#当前架构核对)沿用相同顺序。只有职责或依赖边界变化才调整全景。
+[框架架构](#框架架构)说明职责归属，[方言体系](#方言体系)说明 IR 如何转换，
+[并发执行](#并发执行)说明任务如何协作。三张图描述同一目标。
+[当前实现对照](ir-implementation.md#当前架构核对)记录已接入的路径和剩余差距。
+
+### 框架架构
 
 ```text
-Driver   输入、目标、执行域、产物
-  │
-  ├─ Parser → jiang.syntax
-  └─ IR Framework
-       ├─ Context           方言注册、符号身份、类型和属性驻留
-       ├─ IR Storage        作用域、声明、签名、函数体
-       ├─ AnalysisManager   符号与类型匹配索引、分析失效
-       ├─ RequestManager    跨任务依赖、认领、发布与唤醒
-       └─ PassManager       组织异步 Pass，驱动以下转换
-
-           jiang.syntax → jiang.sema
-                             ↓
-           参数化定义  core.generic + jiang.place + jiang.ownership + 公共操作
-                             ↓ 按需实例化并验证剩余条件
-           具体定义 → core.func / cf / arith / aggregate / mem
-                             ├─ 编译期求值 → 常量或诊断返回请求方
-                             └─ llvm → LLVM IR → 目标文件或可执行文件
-
-函数任务  A、B、C 共享已发布的声明和类型，各自独占可变函数体、局部分析和待提交结果。
+Driver
+├── Parser → jiang.syntax
+└── IR Framework
+    ├── Context
+    │   ├── DialectRegistry
+    │   ├── SymbolInterner
+    │   ├── TypeInterner
+    │   └── AttributeInterner
+    ├── IR Storage
+    │   ├── Operations / Regions / Blocks
+    │   ├── Values / Uses
+    │   ├── Declaration Graph
+    │   └── Function Bodies
+    ├── AnalysisManager
+    │   ├── SymbolTableCollection
+    │   ├── Type Matching Index
+    │   └── Derived Analyses
+    ├── RequestManager
+    │   ├── Dependency Graph
+    │   ├── In-flight Requests
+    │   ├── Result Publication
+    │   └── Invalidation
+    └── PassManager
+        ├── Async Passes
+        ├── Dialect Conversion
+        └── Verification
 ```
 
-每个函数可以独立推进。非泛型函数可直接验证为具体定义。编译期求值只下降被请求的依赖。
-自定义语言可从自己的前端接入 `core.generic` 或公共操作，按需选择位置和所有权规则。
+树形层次表示职责分组。各 IR 单元或任务可分别持有对应的存储和分析结果。
+
+### 方言体系
+
+```mermaid
+flowchart TD
+    P["Jiang Parser"] --> S["jiang.syntax"] --> F["jiang.sema"]
+    F --> M["参数化定义<br/>core.generic · jiang.place · jiang.ownership<br/>与公共操作混用"]
+    F -->|非泛型定义验证| D["已检查的具体定义"]
+    X["自定义语言前端"] -->|按需复用| M
+    X --> C["公共方言<br/>core.func · core.cf · core.arith<br/>core.aggregate · core.mem"]
+    M -->|泛型优化、按需单态化和验证| D
+    D --> C
+    C --> E["编译期求值"]
+    E -.->|常量或诊断| F
+    C --> L["llvm"] --> O["LLVM IR"] --> B["目标文件或可执行文件"]
+```
+
+PassManager 组织转换。图中按已验证的语义划分层次，同一函数可混用多个方言。
+编译期求值只下降被请求的依赖，结果返回请求方。虚线举例说明 Jiang 前端如何取得常量。
+自定义语言可直接使用公共操作，按需选择泛型、位置和所有权规则。
+
+### 并发执行
+
+```mermaid
+flowchart TD
+    D["Driver · 配置执行域和资源"] --> P["PassManager · 调度异步 Pass"]
+    P --> A["函数 A<br/>局部 IR、分析、待提交结果"]
+    P --> B["函数 B<br/>局部 IR、分析、待提交结果"]
+    P --> C["函数 C<br/>局部 IR、分析、待提交结果"]
+    A <--> R["RequestManager<br/>认领、订阅、提交、唤醒"]
+    B <--> R
+    C <--> R
+    R -->|协调发布| I["IR Storage · 已发布的声明、签名和契约"]
+    I -->|按版本派生| M["AnalysisManager · 可重建索引和分析"]
+    T["Context · 共享身份与驻留"] --> I
+    I -.->|共享只读| A
+    I -.->|共享只读| B
+    I -.->|共享只读| C
+```
+
+各函数独占可变 IR、局部分析和待提交结果，可直接读取已发布事实。缺少依赖时，任务订阅请求并挂起。
+生产者在锁外计算，提交时短暂同步，解锁后唤醒等待者。Pass 沿用调用方的执行域。
+详见[执行域与共享状态](incremental.md#执行域与共享状态)。
 
 ## 框架与语言的职责
 
@@ -46,8 +98,6 @@ Driver   输入、目标、执行域、产物
 | PassManager | 组织 Pass，检查运行范围和所需方言，在调用方的执行域中依次运行异步 Pass |
 | RequestManager | 合并相同请求，跟踪跨任务依赖，协调结果发布、唤醒与增量失效 |
 | Driver | 管理编译会话、输入快照、目标选择、执行资源与产物 |
-
-方言在锁外计算，发布时短暂同步，解锁后再唤醒等待者。
 
 Driver 只选择编译目标、组装流程和交付产物。PassManager 在每个 IR 单元上运行并验证有序的 Pass。
 当一个 Pass 需要另一个单元的签名、布局或常量时，由方言发起请求，RequestManager 合并计算并唤醒等待者。

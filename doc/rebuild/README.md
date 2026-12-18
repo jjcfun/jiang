@@ -3,6 +3,15 @@
 从 [IR Framework 与方言分层](ir-framework.md) 开始，了解 Parser 如何直接生成
 `jiang.syntax`，以及 Jiang 和自定义语言如何共享按需转换流程。
 
+## 架构图
+
+| 视图 | 阅读重点 |
+| --- | --- |
+| [框架架构](ir-framework.md#框架架构) | Driver、Parser 和 IR Framework 内的五类设施 |
+| [方言体系](ir-framework.md#方言体系) | 前端、参数化定义、单态化、编译期求值与 LLVM |
+| [并发执行](ir-framework.md#并发执行) | 函数任务、共享数据、依赖等待与发布 |
+| [当前实现对照](ir-implementation.md#当前架构核对) | 各组件的接入状态和剩余差距 |
+
 ## 设计
 
 - [数据所有权与重构顺序](incremental.md#数据所有权与重构顺序)列出各项优先级和验收条件。
