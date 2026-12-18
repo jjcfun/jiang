@@ -19,7 +19,7 @@
 | Context | `convert.Pipeline.ctx` 管理方言、身份与驻留。操作记录只存一份，[跨任务读取](../../test/compiler/ir/framework/run/interner_concurrency.jiang)已覆盖批量发布前后的身份和参数 | 衡量并发驻留的锁等待 |
 | IR Storage | 源码绑定图记录模块、文件、包入口、泛型条件、扩展目标与关联类型检查。`Resolution` 分开共享查询和独占恢复 | 整图恢复仍需等待共享任务结束 |
 | AnalysisManager | 管理作用域索引和部分派生分析。公开接口检查按需计算可达性 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
-| RequestManager | `Resolution.shared` 统一签名、布局常量、初值求值与泛型实例准备的认领、等待和发布 | 布局请求的生产仍依赖当前任务独占的函数集合 |
+| RequestManager | `Resolution.shared` 统一签名、布局常量、初值求值与泛型实例准备的认领、等待和发布 | 布局认领不借用语义表，生产依赖闭包仍独占函数集合和签名查询状态 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
 | 函数任务 | 任务独占函数体、嵌套区域的恢复位置和约束传播进度 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
 | 增量编译 | 完整恢复清除旧请求，重新发布布局常量，按需读取签名，从绑定图恢复核心 Trait、未完成条件、扩展和关联类型选择 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
@@ -304,7 +304,10 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 遇到环时按引入回边的使用位置报告。任务保留迭代栈，退出时从最深层开始放弃未提交的凭据。
 
 [提交](../../src/compiler/dialect/jiang/sema/members.jiang)先校验类型和值，再取得提交权。
-声明图解锁后，请求表唤醒等待者。各任务按需接收带类型的常量，临时地址和求值帧不进入共享表。
+声明图解锁后，请求表唤醒等待者。类型解析、泛型约束、枚举判别值和清理代码都通过
+`Resolution.dimension` 读取已完成的属性，在请求锁外解码。任务不再维护独立的布局常量表。
+[布局请求](../../src/compiler/rebuild/evaluations.jiang)只在认领成功后建立生产帧。
+认领与等待只借用本任务的路径和共享请求句柄。外层协调器仍需独占函数集合和签名查询状态来构建依赖闭包。
 独占恢复从解析图重新发布常量，重复的初值会使恢复失败并清空本次发布的结果。
 
 [跨域测试](../../test/compiler/ir/framework/run/alias_queries.jiang)检查同域和工作域消费同一结果、
@@ -365,7 +368,7 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 直接调用先借用只读函数体查找目标，查找完成后才允许发射接收者和参数转换。
 
 方言仍显式记录恢复位置。闭包、模式准备、已开始写入的调用和其他部分完成的操作仍可能触发整函数重建。
-函数转换与布局生产仍需独占访问同一个 `signatures.Requests`。让协程跨布局等待保留整个调用栈之前，
+布局常量发布已脱离 `signatures.Requests`，函数转换和初值依赖闭包的构建仍需独占访问它。让协程跨布局等待保留整个调用栈之前，
 需要先分离这两种访问，避免等待者持有生产者需要的可变借用。
 
 ### P1 约束传播恢复
