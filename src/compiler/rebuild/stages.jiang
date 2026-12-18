@@ -113,11 +113,11 @@ Bool check_ownership(
     _ signature = checked.attrs(checked.root())[0];
     if requests.receiver_definition(p.ctx$.ref(), signature) is .some(method) {
         receivers.publish(method, contracts.fields_only(signature));
-        work.wake(UInt64(method.index));
+        work.wake(UInt64(method.index) * 2);
     }
     if (destination != null) {
         _ symbol = sources.publish(p.ctx$.ref(), checked, contracts$.ref());
-        work.wake(UInt64(symbol.index));
+        work.wake(UInt64(symbol.index) * 2);
     }
     return true;
 }
@@ -159,6 +159,7 @@ public struct Function: Movable {
     public Bool direct! = false;
     public Bool constructor;
     Bool explicit_lifetime;
+    ir.Location? blocked_at! = null;
     ownership.loans.DeferredWrites writes! = ownership.loans.DeferredWrites();
     public list.ArrayList<ownership.loans.Scope> scopes!;
     public sema.specialization.DefinitionFacts facts;
@@ -321,7 +322,7 @@ public struct Functions: Movable {
 
     public Function take(Self&! self, Int index) { return self.items.take(index)$.some(); }
 
-    public async Bool add(
+    public async Bool@sema.signatures.Demand add(
         Self&! self, convert.Pipeline&! p, sema.functions.FunctionPass pass, sema.signatures.Requests&! requests,
         sema.signatures.Declaration decl, ir.Body& item, diagnostic.DiagnosticStore&! diagnostics,
         sema.access.Uses&! uses, Bool direct = false
@@ -344,16 +345,15 @@ public struct Functions: Movable {
         _ task! = sema.functions.FunctionTask(uses = uses, pending = requests.definition_checks(p.ctx$.ref(), decl));
         if p.lower_function(pass, requests, decl, item, body$.mut_ref(), scopes$.mut_ref(), task$.mut_ref())
             is .some(issue) {
-            if requests.waiting() is .some(demand) {
+            if issue.dependency is .some(demand) {
                 // 局部布局依赖只发布本次已闭合的区域，外部依赖则直接丢弃本次结果。
                 if demand.local && task.invalid_region(p.ctx$.ref(), p.source) is .some(site) {
-                    requests.suspend();
                     return report(diagnostics, site, "invalid_nested_function", "invalid nested function");
                 }
                 if (demand.local && !self.regions(p, requests, task$.mut_ref(), diagnostics, false, false)) {
-                    requests.suspend();
+                    return false;
                 }
-                return false;
+                throw demand;
             }
             return report(diagnostics, issue.location, issue.code, issue.code);
         }
@@ -466,8 +466,17 @@ public struct Functions: Movable {
         return true;
     }
 
+    public async Bool@sema.signatures.Demand prepare_closure(
+        Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, sema.signatures.Requests&! requests,
+        list.ArrayList<ir.Body>& input, diagnostic.DiagnosticStore&! diagnostics, ir.Symbol root
+    ) {
+        _ loaded = try self.dependencies(p, ops, requests, input, diagnostics, root) catch task { throw task; };
+        if (!loaded) { return false; }
+        return try self.check(p, ops, requests, input, diagnostics, evaluating = true) catch task { throw task; };
+    }
+
     /// 选中的函数只请求它读取的常量。进入初值后继续收集求值可能需要的函数定义。
-    public async Bool dependencies(
+    public async Bool@sema.signatures.Demand dependencies(
         Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, sema.signatures.Requests&! requests,
         list.ArrayList<ir.Body>& input, diagnostic.DiagnosticStore&! diagnostics, ir.Symbol? root = null,
         Bool calls = false
@@ -491,8 +500,10 @@ public struct Functions: Movable {
             guard definition is .some(symbol) else { continue; }
             if (seen.has(symbol.index)) { continue; }
             seen.set(symbol.index, true);
-            if (!self.loaded.has(symbol.index)
-                && !self.require(p, ops, requests, input, symbol, diagnostics)) { return false; }
+            if (!self.loaded.has(symbol.index)) {
+                _ loaded = try self.require(p, ops, requests, input, symbol, diagnostics) catch task { throw task; };
+                if (!loaded) { return false; }
+            }
             _ index = self.loaded.get(symbol.index)$.some()$.get();
             if (root != null) { self.closure.add(index); }
             Self.collect(p, requests.symbols_view(), self.items.get(index)$.some(), true, queue$.mut_ref());
@@ -531,7 +542,7 @@ public struct Functions: Movable {
     }
 
     // 按声明位置复用语法项，不重新解析源码。
-    async Bool require(
+    async Bool@sema.signatures.Demand require(
         Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, sema.signatures.Requests&! requests,
         list.ArrayList<ir.Body>& input, ir.Symbol symbol, diagnostic.DiagnosticStore&! diagnostics
     ) {
@@ -546,12 +557,13 @@ public struct Functions: Movable {
             _ uses! = sema.access.Uses();
             _ result = try resolve_item(p.ctx$.ref(), p.resolution$.ref(), requests, ops, item,
                 uses$.mut_ref()) catch issue {
-                if (requests.waiting() != null) { return false; }
+                if issue.dependency is .some(task) { throw task; }
                 return report(diagnostics, issue.location, issue.code, issue.code);
             };
             guard result is .some(decl) else { break; }
             _ pass = p.function_pass(ops);
-            return self.add(p, pass, requests, decl, item, diagnostics, uses$.mut_ref());
+            return try self.add(p, pass, requests, decl, item, diagnostics, uses$.mut_ref())
+                catch task { throw task; };
         }
         return report(diagnostics, loc, "missing_definition", "missing definition");
     }
@@ -559,23 +571,39 @@ public struct Functions: Movable {
     Int loaded_defaults! = 0;
 
     /// 定向检查时，重选的默认表达式可能不在原调用图中。
-    public async Bool load_defaults(
+    public async Bool@sema.signatures.Demand load_defaults(
         Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, sema.signatures.Requests&! requests,
         list.ArrayList<ir.Body>& input, diagnostic.DiagnosticStore&! diagnostics
     ) {
         while p.resolution.borrowed_default(self.loaded_defaults) is .some(symbol) {
-            if (!self.defaults.bodies.has(symbol.index) && !self.loaded.has(symbol.index)
-                && !self.require(p, ops, requests, input, symbol, diagnostics)) { return false; }
+            if (!self.defaults.bodies.has(symbol.index) && !self.loaded.has(symbol.index)) {
+                _ loaded = try self.require(p, ops, requests, input, symbol, diagnostics) catch task { throw task; };
+                if (!loaded) { return false; }
+            }
             self.loaded_defaults += 1;
         }
         return true;
     }
 
-    public async Bool check(
+    // 偶数键等待构造器或方法的借用来源，奇数键等待常量。任一依赖就绪后重新检查本任务。
+    public Void published(Self&! self, ir.Symbol symbol) { self.work.wake(UInt64(symbol.index) * 2 + 1); }
+
+    async Bool@sema.signatures.Demand require_source(
         Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, sema.signatures.Requests&! requests,
-        list.ArrayList<ir.Body>& input, diagnostic.DiagnosticStore&! diagnostics
+        list.ArrayList<ir.Body>& input, diagnostic.DiagnosticStore&! diagnostics, Int task, ir.Symbol symbol, Bool loaded
     ) {
-        ir.Location? waiting! = null;
+        self.work.depend(task, UInt64(symbol.index) * 2);
+        if (loaded) { return true; }
+        return try self.require(p, ops, requests, input, symbol, diagnostics) catch demand {
+            self.work.depend(task, UInt64(demand.symbol.index) * 2 + 1);
+            throw demand;
+        };
+    }
+
+    public async Bool@sema.signatures.Demand check(
+        Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, sema.signatures.Requests&! requests,
+        list.ArrayList<ir.Body>& input, diagnostic.DiagnosticStore&! diagnostics, Bool evaluating = false
+    ) {
         while self.work.next() is .some(task) {
             _ index = self.pending.get(task);
             _ item = self.items.get(index)$.some();
@@ -583,28 +611,37 @@ public struct Functions: Movable {
             self.receivers.resume(symbol);
             if self.sources.dependency(p.ctx$.ref(), item.body$.ref(), p.construct) is .some(dep) {
                 self.receivers.wait_for(symbol, dep.symbol);
-                waiting = dep.site;
-                self.work.depend(task, UInt64(dep.symbol.index));
-                if (!self.constructors.has(dep.symbol.index)
-                    && !self.require(p, ops, requests, input, dep.symbol, diagnostics)) { return false; }
+                self.items.get_mut(index)$.some().blocked_at = dep.site;
+                _ loaded = try self.require_source(p, ops, requests, input, diagnostics, task, dep.symbol,
+                    self.constructors.has(dep.symbol.index)) catch demand { throw demand; };
+                if (!loaded) { return false; }
                 continue;
             }
             if self.receiver_dependency(p, requests, item.body$.ref(), symbol) is .some(method) {
                 self.receivers.wait_for(symbol, method);
-                self.work.depend(task, UInt64(method.index));
-                if (!self.methods.has(method.index)
-                    && !self.require(p, ops, requests, input, method, diagnostics)) { return false; }
+                _ site = item.body.location(item.body.root());
+                self.items.get_mut(index)$.some().blocked_at = site;
+                _ loaded = try self.require_source(p, ops, requests, input, diagnostics, task, method,
+                    self.methods.has(method.index)) catch demand { throw demand; };
+                if (!loaded) { return false; }
                 continue;
             }
             if (!check_ownership(p, self.items.get_mut(index)$.some(), requests, diagnostics,
                 self.sources$.mut_ref(), self.receivers$.mut_ref(), self.work$.mut_ref(), self.calls.sites$.ref())) {
                 return false;
             }
+            self.items.get_mut(index)$.some().blocked_at = null;
             _ review = self.items.get(index)$.some().review(p.resolution$.ref(), symbol);
             if (!self.keep(review, symbol, index)) { self.items.take(index); }
         }
         if (!self.work.idle()) {
-            return report(diagnostics, waiting$.some(), "recursive_init_lifetime", "recursive constructor source");
+            // 外层函数可能正在等待当前常量。诊断位置跟随被阻塞的函数，跨嵌套求值保留。
+            _ scope = if evaluating { self.closure.slice() } else { self.pending.slice() };
+            for index in scope {
+                if self.items.get(index) is .some(item) && item.blocked_at is .some(site) {
+                    return report(diagnostics, site, "recursive_init_lifetime", "recursive constructor source");
+                }
+            }
         }
         return true;
     }

@@ -480,11 +480,22 @@ public struct Requests: Movable {
         _ functions! = stages.Functions(retain = true);
         _ pass = p.function_pass(ops);
         _ uses! = sema.access.Uses();
-        while !functions.add(p, pass, requests, decl, item, diagnostics, uses$.mut_ref())
-            || !functions.dependencies(p, ops, requests, input, diagnostics, symbol)
-            || !functions.check(p, ops, requests, input, diagnostics) {
-            if (requests.waiting() == null
-                || !self.resolve_layout(p, ops, input, functions$.mut_ref(), requests, diagnostics)) { return null; }
+        while true {
+            _ ready = try functions.add(p, pass, requests, decl, item, diagnostics, uses$.mut_ref()) catch task {
+                if (!self.resolve_layout(p, ops, input, functions$.mut_ref(), requests, diagnostics, task)) {
+                    return null;
+                }
+                continue;
+            };
+            if (!ready) { return null; }
+            _ closed = try functions.prepare_closure(p, ops, requests, input, diagnostics, symbol) catch task {
+                if (!self.resolve_layout(p, ops, input, functions$.mut_ref(), requests, diagnostics, task)) {
+                    return null;
+                }
+                continue;
+            };
+            if (!closed) { return null; }
+            break;
         }
         if (!self.evaluate_closure(p, functions$.ref(), requests, diagnostics)) { return null; }
         guard self.values.get(symbol.index) is .some(value) && value$.get() is .bits(bits) else {
@@ -492,6 +503,51 @@ public struct Requests: Movable {
             return null;
         }
         return Int(bits);
+    }
+
+    /// 声明与函数体各自返回缺失的常量。函数体等待期间保留签名和本次访问分析。
+    public async Bool convert_item(
+        Self&! self, convert.Pipeline&! p, sema.functions.FunctionPass pass, list.ArrayList<ir.Body>& input,
+        stages.Functions&! functions, sema.signatures.Requests&! requests, diagnostic.DiagnosticStore&! diagnostics,
+        ir.Body& item, Bool signature_only, sema.signatures.Declaration?&! signature
+    ) {
+        _ uses! = sema.access.Uses();
+        while true {
+            _ result = try stages.resolve_item(p.ctx$.ref(), p.resolution$.ref(), requests, pass.syntax, item,
+                uses$.mut_ref(), !signature_only) catch issue {
+                guard issue.dependency is .some(task) else {
+                    return stages.report(diagnostics, issue.location, issue.code, issue.code);
+                }
+                if (!self.resolve_layout(p, pass.syntax, input, functions, requests, diagnostics, task)) { return false; }
+                continue;
+            };
+            if (signature_only) { signature$.set(result); return true; }
+            guard result is .some(decl) else { return true; }
+            while true {
+                return try functions.add(p, pass, requests, decl, item, diagnostics, uses$.mut_ref(), true)
+                    catch task {
+                        if (!self.resolve_layout(p, pass.syntax, input, functions, requests, diagnostics, task)) {
+                            return false;
+                        }
+                        continue;
+                    };
+            }
+        }
+        return false;
+    }
+
+    public async Bool load_dependencies(
+        Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, list.ArrayList<ir.Body>& input,
+        stages.Functions&! functions, sema.signatures.Requests&! requests, diagnostic.DiagnosticStore&! diagnostics,
+        Bool calls
+    ) {
+        while true {
+            return try functions.dependencies(p, ops, requests, input, diagnostics, calls = calls) catch task {
+                if (!self.resolve_layout(p, ops, input, functions, requests, diagnostics, task)) { return false; }
+                continue;
+            };
+        }
+        return false;
     }
 
     /// 已完成的声明会从待处理列表移除。只给当前未决条件求值，随后继续检查其余声明。
@@ -517,7 +573,11 @@ public struct Requests: Movable {
         diagnostic.DiagnosticStore&! diagnostics, Bool restore, Bool defaults
     ) {
         while true {
-            if (!functions.check(p, ops, requests, input, diagnostics)) { return false; }
+            _ checked = try functions.check(p, ops, requests, input, diagnostics) catch task {
+                if (!self.resolve_layout(p, ops, input, functions, requests, diagnostics, task)) { return false; }
+                continue;
+            };
+            if (!checked) { return false; }
             if restore && !requests.restore_checks(p.ctx$.ref(), p.resolution$.ref()) {
                 _ loc = ir.Location(source = requests.declarations().file_at(0)$.some(), start = 0, length = 0);
                 return stages.report(diagnostics, loc, "invalid_bindings",
@@ -531,64 +591,58 @@ public struct Requests: Movable {
                 if (!self.resolve_layout(p, ops, input, functions, requests, diagnostics, task)) { return false; }
                 continue;
             }
-            if (requests.waiting() == null) {
-                if (!defaults) { return true; }
-                _ before = functions.len();
-                if (functions.load_defaults(p, ops, requests, input, diagnostics)) {
-                    if (before == functions.len()) { return true; }
-                    continue;
-                }
-                if (requests.waiting() == null) { return false; }
-            }
-            if (!self.resolve_layout(p, ops, input, functions, requests, diagnostics)) { return false; }
+            if (!defaults) { return true; }
+            _ before = functions.len();
+            _ loaded = try functions.load_defaults(p, ops, requests, input, diagnostics) catch task {
+                if (!self.resolve_layout(p, ops, input, functions, requests, diagnostics, task)) { return false; }
+                continue;
+            };
+            if (!loaded) { return false; }
+            if (before == functions.len()) { return true; }
         }
         return false;
     }
 
     /// 布局依赖只沿实际请求的定义前进。挂起时保留符号和引用位置，重新绑定仍然使用原语法 IR。
-    public async Bool resolve_layout(
+    async Bool resolve_layout(
         Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, list.ArrayList<ir.Body>& input,
         stages.Functions&! functions,
         sema.signatures.Requests&! requests, diagnostic.DiagnosticStore&! diagnostics,
-        sema.signatures.Demand? initial = null
+        sema.signatures.Demand initial
     ) {
-        _ stack! = list.ArrayList<(ir.Symbol symbol, ir.Location site)>();
+        _ stack! = list.ArrayList<sema.signatures.Demand>();
         _ active! = map.WyHashMap<Int, Bool>();
-        _ pending! = initial;
-        while true {
-            if (pending == null) { pending = requests.suspend(); }
-            if pending is .some(next) {
-                pending = null;
+        stack.add(initial);
+        active.set(initial.symbol.index, true);
+        while !stack.empty() {
+            _ task = stack.last();
+            _ ready = try functions.prepare_closure(p, ops, requests, input, diagnostics, task.symbol) catch next {
                 if (active.has(next.symbol.index)) {
-                    stages.report(diagnostics, next.site, "comptime_dependency_cycle", "recursive layout dependency");
-                    return false;
+                    return stages.report(diagnostics, next.site, "comptime_dependency_cycle",
+                        "recursive layout dependency");
                 }
                 active.set(next.symbol.index, true);
-                stack.add((next.symbol, next.site));
-            }
-            if (stack.empty()) { return true; }
-            _ task = stack.last();
-            if (!functions.dependencies(p, ops, requests, input, diagnostics, task[0])
-                || !functions.check(p, ops, requests, input, diagnostics)) {
-                if (requests.waiting() != null) { continue; }
-                return false;
-            }
+                stack.add(next);
+                continue;
+            };
+            if (!ready) { return false; }
             // 尚在使用的语义定义不原位下降。只克隆本次依赖闭包，复用已检查的模板和目标布局。
             _ roots! = Requests();
             if (!roots.evaluate_closure(p, functions, requests, diagnostics)) { return false; }
-            guard roots.indices.get(task[0].index) is .some(index)
-                && roots.values.get(task[0].index) is .some(value)
+            guard roots.indices.get(task.symbol.index) is .some(index)
+                && roots.values.get(task.symbol.index) is .some(value)
                 && data_ir.argument(p.ctx$.mut_ref(), value$.get(), roots.values$.ref()) is .some(argument)
-                && requests.publish_dimension(p.ctx$.mut_ref(), p.resolution$.ref(), task[0], task[1],
+                && requests.publish_dimension(p.ctx$.mut_ref(), p.resolution$.ref(), task.symbol, task.site,
                     roots.roots.ref_at(index$.get()).result, argument)
                 else {
-                    stages.report(diagnostics, task[1], "const_generic_arg_not_const", "expected a layout constant");
+                    stages.report(diagnostics, task.site, "const_generic_arg_not_const", "expected a layout constant");
                     return false;
                 }
-            self.values.set(task[0].index, value$.get());
-            active.remove(task[0].index);
+            self.values.set(task.symbol.index, value$.get());
+            active.remove(task.symbol.index);
+            functions.published(task.symbol);
             stack.pop();
         }
-        return false;
+        return true;
     }
 }

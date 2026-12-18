@@ -11,10 +11,25 @@
 
 ## 当前架构核对
 
+以[编译器全景](ir-framework.md#编译器全景)为准。下表记录独立入口的实际分工，后续各节只追踪局部调用。
+
+| 组件 | 当前实现 | 待收敛 |
+| --- | --- | --- |
+| Driver / Parser | Parser 直接生成语法 IR。Driver 选择输入、目标和执行域 | Driver 仍遍历定义并安排约束检查、实例准备和发射 |
+| Context | `convert.Pipeline.ctx` 管理方言、身份与驻留 | 验证并发驻留的一致性 |
+| IR Storage | 源码绑定图、解析图和函数体保存事实。`Resolution.state` 保护声明和解析图 | 缩短递归类型查询的持锁范围 |
+| AnalysisManager | 管理作用域索引和部分派生分析 | 类型匹配等索引仍由方言维护 |
+| RequestManager | `Resolution.shared` 负责签名认领与唤醒 | `evaluations.Requests` 仍协调布局重试和求值 |
+| PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
+| 函数任务 | 函数体和部分待发布约束已独立 | 函数转换仍独占 sema.signatures.Requests，类型准备还会写入 Names.deferred |
+
+三个名称相近的对象有不同职责。`sema.signatures.Requests` 提供语义查询，`evaluations.Requests` 管理求值根与结果，
+`ir.RequestManager` 管理跨任务协作。前两者仍有调度逻辑待迁移。
+
 ### P0 签名提交与作用域索引
 
 ```text
-Driver.lower → stages.resolve_item / FunctionPass → sema.Requests
+Driver.lower → evaluations.convert_item → stages.resolve_item / FunctionPass → sema.Requests
     → Resolution.shared (RequestManager)       认领或订阅签名
     → Resolution.state (Mutex<Declarations>)  准备类型和定位请求
     → 锁外推导契约并构造签名
@@ -148,10 +163,26 @@ applications.find_witness → Resolution.method → 查找目标声明，返回�
 [组合用例](../../test/rebuild/run/direct_ir_constraint_demands.jiang)在一次转发中引入枚举判别值和常量等式，
 [反例](../../test/rebuild/fail/direct_ir_constraint_demands.jiang)验证求值后仍会拒绝错误的实参。
 
+### P0 查询独立返回布局依赖
+
+```text
+Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
+                         ↑                   ↑              │
+                         └──── Demand ───────┴─ Issue.dependency
+```
+
+数组长度、哨兵、枚举判别值和泛型实参缺少初值时，查询返回符号、引用位置和局部标记。
+[候选筛选](../../src/compiler/dialect/jiang/sema/functions.jiang)遇到未决依赖就交回调用方。
+[求值模块](../../src/compiler/rebuild/evaluations.jiang)在本次调用栈中检测循环，发布布局常量后重试。
+[所有权检查](../../src/compiler/rebuild/stages.jiang)区分来源和常量的唤醒事件，嵌套求值只要求其可达函数完成检查。
+[只读查询](../../test/compiler/ir/framework/run/high_level.jiang)反序发布两个实参，
+[重载用例](../../test/rebuild/run/direct_ir_layout_overload.jiang)验证两次调用按求值结果选择不同候选。
+[递归构造器](../../test/rebuild/fail/direct_ir_layout_recursive_init.jiang)在无关常量求值后仍保留原调用位置。
+
 **剩余偏差**　单次类型查询仍在图锁内递归，函数转换仍独占 Requests 中的类型绑定和布局准备。
 类型准备产生的约束仍在 `type_names.Names` 中收集。
 按需展开投影仍在解析图锁内查找关联项并计算约束。方法和投影索引随解析图整体重建，尚未支持跨版本局部失效。
-约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。Driver 仍处理单项转换和依赖加载的布局重试。
+约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。布局重试仍由求值模块协调，未接入 RequestManager 的跨任务认领和取消。
 core 和 LLVM 使用 PassManager，前端仍直接调用 FunctionPass。
 后续按[数据所有权与重构顺序](incremental.md#数据所有权与重构顺序)推进。
 

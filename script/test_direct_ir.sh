@@ -812,6 +812,13 @@ if grep -Eq '@compute|@inner|@outer' "$work/layout.core"; then exit 1; fi
 "$JIANGC" --dump-core --function main -o "$work/isolated.core" test/rebuild/fail/direct_ir_layout_unrelated.jiang
 grep -Fq '@main' "$work/isolated.core"
 
+# 无关的常量求值不能丢失被阻塞构造器的诊断位置。
+recursive=test/rebuild/fail/direct_ir_layout_recursive_init.jiang
+if "$JIANGC" --check "$recursive" >"$work/recursive.err" 2>&1; then exit 1; fi
+grep -Fxq 'recursive_init_lifetime' "$work/recursive.err"
+grep -Fq 'direct_ir_layout_recursive_init.jiang:9:23' "$work/recursive.err"
+"$JIANGC" --check --function main "$recursive"
+
 lexical=test/rebuild/run/direct_ir_lexical_layout_chain.jiang
 "$JIANGC" --dump-sema -o "$work/lexical.sema" "$lexical"
 # 三个局部初值和一个模块初值。两次布局请求不应重复发布区域。

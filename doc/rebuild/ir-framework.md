@@ -3,21 +3,35 @@
 **方言划分语义职责，层次说明已经验证了什么。** 同一函数可以混用多种方言，
 同一方言也可以跨层保留。以下是目标架构，[实现进度与限制](ir-implementation.md)单独记录。
 
-```mermaid
-flowchart LR
-    A["Jiang Parser"] --> S["jiang.syntax · 源码语法"] --> Q["jiang.sema · 前端语义"]
-    Q --> M["参数化定义 · core.generic 与其他方言"]
-    X["自定义语言 IR"] --> M
-    M -->|"按需绑定与验证"| I["具体实例"]
-    I --> C["公共操作"]
-    X --> C
-    C --> E["编译期求值"]
-    E -->|"常量或诊断"| Q
-    C --> L["llvm"] --> O["LLVM IR"]
+## 编译器全景
+
+下图固定展示目标职责。箭头表示数据流，框架设施按职责并列，具体对象可由各 IR 单元或任务持有。
+[当前实现对照](ir-implementation.md#当前架构核对)沿用相同顺序。只有职责或依赖边界变化才调整全景。
+
+```text
+Driver   输入、目标、执行域、产物
+  │
+  ├─ Parser → jiang.syntax
+  └─ IR Framework
+       ├─ Context           方言注册、符号身份、类型和属性驻留
+       ├─ IR Storage        作用域、声明、签名、函数体
+       ├─ AnalysisManager   符号与类型匹配索引、分析失效
+       ├─ RequestManager    跨任务依赖、认领、发布与唤醒
+       └─ PassManager       组织异步 Pass，驱动以下转换
+
+           jiang.syntax → jiang.sema
+                             ↓
+           参数化定义  core.generic + jiang.place + jiang.ownership + 公共操作
+                             ↓ 按需实例化并验证剩余条件
+           具体定义 → core.func / cf / arith / aggregate / mem
+                             ├─ 编译期求值 → 常量或诊断返回请求方
+                             └─ llvm → LLVM IR → 目标文件或可执行文件
+
+函数任务  A、B、C 共享已发布的声明和类型，各自独占可变函数体、局部分析和待提交结果。
 ```
 
-Parser 生成 `jiang.syntax`。Driver 选择转换目标，IR 框架按依赖调度转换。
-名称解析、类型检查、求值和下降均由方言处理。各函数独立推进，非泛型函数可直接验证为具体定义。
+每个函数可以独立推进。非泛型函数可直接验证为具体定义。编译期求值只下降被请求的依赖。
+自定义语言可从自己的前端接入 `core.generic` 或公共操作，按需选择位置和所有权规则。
 
 ## 框架与语言的职责
 
@@ -32,6 +46,8 @@ Parser 生成 `jiang.syntax`。Driver 选择转换目标，IR 框架按依赖调
 | PassManager | 组织 Pass，检查运行范围和所需方言，在调用方的执行域中依次运行异步 Pass |
 | RequestManager | 合并相同请求，跟踪跨任务依赖，协调结果发布、唤醒与增量失效 |
 | Driver | 管理编译会话、输入快照、目标选择、执行资源与产物 |
+
+方言在锁外计算，发布时短暂同步，解锁后再唤醒等待者。
 
 Driver 只选择编译目标、组装流程和交付产物。PassManager 在每个 IR 单元上运行并验证有序的 Pass。
 当一个 Pass 需要另一个单元的签名、布局或常量时，由方言发起请求，RequestManager 合并计算并唤醒等待者。
