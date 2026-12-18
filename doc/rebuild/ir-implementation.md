@@ -9,6 +9,28 @@
 - [跨包实验](#用现有-provider-验证跨包组合)
 - [原有编译入口到 JIL 的转换](#编译器中的方言下降)
 
+## 当前架构核对
+
+### P0 签名提交与作用域索引
+
+```text
+Driver.lower → stages.resolve_item / FunctionPass → sema.Requests
+    → Resolution.shared (RequestManager)       认领或订阅签名
+    → Resolution.state (Mutex<Declarations>)  准备类型和定位请求
+    → 锁外推导契约并构造签名
+    → RequestManager.commit                   核对提交权后释放请求锁
+    → DeclarationGraph                        核对声明并改写操作、链接和入口
+    → 解锁后通知等待者
+```
+
+以上为首次计算路径。请求表命中时直接读取结果。解析图的 AnalysisManager 缓存作用域索引，
+签名完成状态只由图中操作表示。[跨域提交](../../test/compiler/ir/framework/run/high_level.jiang)和
+[清空缓存后恢复](../../test/compiler/ir/framework/run/alias_queries.jiang)使用正式提交和查询接口。
+
+**剩余偏差**　正式入口仍在调用任务中构造签名。类型准备仍持图锁，函数体转换仍独占包含类型绑定、
+约束和调用复核状态的 Requests。Driver 仍处理布局重试。core 和 LLVM 使用 PassManager，前端仍直接调用 FunctionPass。
+后续按[数据所有权与重构顺序](incremental.md#数据所有权与重构顺序)推进。
+
 ## 0.7 独立编译入口
 
 [Driver](../../src/compiler/rebuild/driver.jiang) 复用[共享扫描器](../../src/compiler/lexical/tokenizer.jiang)、

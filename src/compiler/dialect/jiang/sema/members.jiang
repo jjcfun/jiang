@@ -3,6 +3,7 @@
 #end
 
 import ir;
+import std;
 import source;
 import func;
 import mem;
@@ -176,40 +177,50 @@ public struct DeclarationGraph: Movable, Sendable {
     public declarations.Ops ops;
     ir.Operation? linkage! = null;
 
-    /// 链接记录保存在声明图中，查找使用调用任务的可重建索引。
-    public ir.Attribute? external_signature(
-        self, ir.Context& ctx, ir.Attribute name, ir.SymbolTableCollection&! tables
-    ) {
+    ir.AnalysisManager analyses! = ir.AnalysisManager();
+
+    public Void clear_analyses(Self&! self) { self.analyses.clear(); }
+
+    public ir.Operation? lookup(Self&! self, ir.Context& ctx, ir.Symbol symbol) {
+        return self.ops.lookup(ctx, self.body$.ref(), self.analyses.tables$.mut_ref(), symbol);
+    }
+
+    public ir.Attribute? lookup_signature(Self&! self, ir.Context& ctx, ir.Symbol symbol) {
+        return self.ops.lookup_signature(ctx, self.body$.ref(), self.analyses.tables$.mut_ref(), symbol);
+    }
+
+    public ir.Attribute? external_signature(Self&! self, ir.Context& ctx, ir.Attribute name) {
         guard self.linkage is .some(scope)
-            && tables.lookup(ctx, self.body$.ref(), scope, name) is .some(op) else { return null; }
+            && self.analyses.tables.lookup(ctx, self.body$.ref(), scope, name) is .some(op) else { return null; }
         return self.body.attrs(op)[1];
     }
 
-    /// 先验证请求和目标操作，再写入所有声明事实。通知订阅者时图与工作队列已同步更新。
+    /// 先验证请求和目标操作，再写入所有声明事实。完成状态由操作本身表示。
     Bool write_signature(
-        Self&! self, ir.Context& ctx, declarations.Worklist&! work,
-        ir.Attribute key, SignatureUpdate update, ir.SymbolTableCollection&! tables
+        Self&! self, ir.Context& ctx, ir.Attribute key, SignatureUpdate update
     ) {
         _ ops = self.ops;
         _ root = self.block;
         guard func.symbol(ctx, update.signature) is .some(symbol) && key == ops.signature_key(ctx, symbol)
-            && ops.lookup(ctx, self.body$.ref(), tables, symbol) == update.op
+            && self.lookup(ctx, symbol) == update.op
             && self.body.name(update.op) == ops.request
             && declarations.decode(ctx, self.body.attrs(update.op)[0]) is .some(task)
             && task is .signature(index, owner) && index == update.index && owner == update.owner
             else { return false; }
-        // 两个声明可能在相同链接记录上完成计算。提交前检查记录，失败时不改图和工作队列。
+        // 两个声明可能在相同链接记录上完成计算。提交前检查记录，失败时保留原请求。
         ir.Operation? previous! = null;
         if update.external is .some(name) {
             ir.Attribute[2] attrs = [name, update.abi];
             if (ctx.validate(ops.external, attrs[..]) != 0) { return false; }
-            if self.linkage is .some(scope) { previous = tables.lookup(ctx, self.body$.ref(), scope, name); }
+            if self.linkage is .some(scope) {
+                previous = self.analyses.tables.lookup(ctx, self.body$.ref(), scope, name);
+            }
             if previous is .some(record) {
                 if (self.body.attrs(record)[1] != update.prior) { return false; }
             } else if (update.prior != null) { return false; }
         }
         _ loc = self.body.location(update.op);
-        work.finish(ctx, self.body$.mut_ref(), ops, update.op, null, update.signature, update.generic);
+        ops.finish(ctx, self.body$.mut_ref(), update.op, null, update.signature, update.generic);
         if update.publish && update.external is .some(name) {
             write_external(ctx, self.body$.mut_ref(), root, ops, self.linkage$.mut_ref(), previous,
                 name, update.abi, loc);
@@ -240,12 +251,12 @@ public struct DeclarationGraph: Movable, Sendable {
 
     /// 只在首次请求声明时建立所属的命名空间。词法块与此处的声明作用域分开。
     public ir.Operation namespace(
-        Self&! self, ir.Context& ctx, ir.Symbol? symbol, ir.Location loc, ir.SymbolTableCollection&! tables
+        Self&! self, ir.Context& ctx, ir.Symbol? symbol, ir.Location loc
     ) {
         guard symbol is .some(id) else { return self.body.root(); }
-        _ parent = self.namespace(ctx, ctx.scope(id), loc, tables);
+        _ parent = self.namespace(ctx, ctx.scope(id), loc);
         _ key = self.ops.spelling(ctx, id);
-        if tables.lookup(ctx, self.body$.ref(), parent, key) is .some(existing) {
+        if self.analyses.tables.lookup(ctx, self.body$.ref(), parent, key) is .some(existing) {
             assert(self.body.name(existing) == self.ops.namespace);
             return existing;
         }
@@ -292,15 +303,22 @@ public struct Resolution: Movable, Sendable {
         return self.state.with_lock<ir.Type?>({ [ctx, symbol] data => data.layout(ctx, symbol) });
     }
 
-    /// 请求表认领提交权后再进入图锁，更新完图与工作队列并解锁后才唤醒订阅者。
-    public Bool commit_signature(
-        self, ir.Context& ctx, declarations.Worklist&! work, ir.RequestAttempt ticket,
-        SignatureUpdate update, ir.SymbolTableCollection&! tables
-    ) {
-        return self.shared.commit(ticket, update.signature, { [self, ctx, work, update, tables] key =>
-            self.state.with_lock<Bool>({ [ctx, work, key, update, tables] data =>
-                data.graph.write_signature(ctx, work, key, update, tables)
+    /// 提交时核对声明身份并原地改写，离开图锁后再通知订阅者。
+    public Bool commit_signature(self, ir.Context& ctx, ir.RequestAttempt ticket, SignatureUpdate update) {
+        return self.shared.commit(ticket, update.signature, { [self, ctx, update] key =>
+            self.state.with_lock<Bool>({ [ctx, key, update] data =>
+                data.graph.write_signature(ctx, key, update)
             })
+        });
+    }
+
+    /// 仅在显式转储时验证并格式化同一版本的解析图。
+    public ir.Location? dump(self, ir.Context& ctx, std.StringBuilder&! text) {
+        return self.state.with_lock<ir.Location?>({ [ctx, text] data =>
+            _ graph = data.graph.body$.ref();
+            if ir.verify_with(ctx, graph, data.graph.analyses$.mut_ref()) is .some(issue) { return issue.location; }
+            text.append(ir.format_body(ctx, graph).bytes());
+            null
         });
     }
 
