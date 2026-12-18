@@ -47,6 +47,10 @@ const Int continuation_context_word = 4;
 const Int continuation_resume_word = 5;
 const Int continuation_task_word = 6;
 
+// 与 SuspendContinuationLayout 中的两个 handler 字段对应。
+const Int suspend_handler_context_word = 7;
+const Int suspend_handler_function_word = 8;
+
 struct RuntimeState: Copyable {
     thread.Group group!;
     Bool initialized!;
@@ -109,6 +113,46 @@ public Void request_domain(
 ) {
     Void* executor = domain_executor.materialize_uncached(domain_id, domain_kind);
     request_static(executor, raw_task, context, resume);
+}
+
+// 取消只通知活跃的等待操作。根帧可能仍在等待直接调用的子协程完成。
+@link_symbol("__jiang_runtime_task_cancel")
+public Void cancel_task(Void* executor, Void* raw_task, Void* frame, Void* resume) {
+    if (raw_task == null) { return; }
+    UInt8* task = unsafe { raw_task$.as(UInt8*) };
+    if (atomic_word(task, task_cancel_target_word).get() <= 3) { return; }
+    RawFn<Void, Void*> callback = notify_cancellation;
+    Int publishing = publish_request(task, executor, raw_task, unsafe { callback$.as(Void*) }, true);
+    if (publishing >= 0) { schedule_published(task, publishing, false); }
+}
+
+Bool is_cancel_notification(Void* resume) {
+    RawFn<Void, Void*> callback = notify_cancellation;
+    return resume == unsafe { callback$.as(Void*) };
+}
+
+// 持有任务执行权时检查目标。0、2、3 分别表示无目标、已认领、等待自然恢复。
+// 奇数指向 SuspendContinuationLayout，只有 CAS 成功才能读取 handler 和环境。
+@life()
+Void notify_cancellation(Void* raw_task) {
+    UInt8* task = unsafe { raw_task$.as(UInt8*) };
+    atomic.Atomic<Int>& target = atomic_word(task, task_cancel_target_word);
+    Int observed = target.get();
+    if (observed > 3 && atomic_word(task, task_cancellation_requested_word).get() == 1) {
+        if ((observed & 1) == 0) {
+            // 显式 child.await 的取消传播由根帧负责。
+            invoke_resume(load_pointer(task, task_resume_word), load_pointer(task, task_frame_word));
+            return;
+        }
+        if (target.compare_and_set(observed, 2)) {
+            UInt8* record = unsafe { (observed - 1)$.as(UInt8*) };
+            invoke_resume(
+                load_pointer(record, suspend_handler_function_word),
+                load_pointer(record, suspend_handler_context_word)
+            );
+        }
+    }
+    suspend_task(raw_task);
 }
 
 @link_symbol("__jiang_runtime_task_request")
@@ -464,6 +508,10 @@ Void request_local(
         return;
     }
     if (kind == schedule_pending) {
+        if (is_cancel_notification(load_pointer(task, schedule_resume_word))) {
+            publish_target(task, executor, context, resume);
+            return;
+        }
         assert(published_target_matches(task, executor, context, resume));
         return;
     }
@@ -524,9 +572,10 @@ Void keep_local_task_abi_reachable(Bool enabled) {
     handoff_local(null, null, null, null);
 }
 
-// backend 直接引用 static protocol symbol；不可执行锚点确保两个 wrapper 进入 JIL。
+// backend 直接引用 static protocol symbol；不可执行锚点确保调度入口进入 JIL。
 Void keep_static_task_abi_reachable(Bool enabled) {
     if (!enabled) { return; }
+    cancel_task(null, null, null, null);
     request_static(null, null, null, null);
     handoff_static(null, null, null, null);
 }
@@ -559,7 +608,8 @@ Int publish_request(
     UInt8* task,
     Void* executor,
     Void* context,
-    Void* resume
+    Void* resume,
+    Bool cancellation = false
 ) {
     while (true) {
         atomic.Atomic<Int>& state = atomic_word(task, schedule_state_word);
@@ -571,17 +621,25 @@ Int publish_request(
             publish_target(task, executor, context, resume);
             return publishing;
         }
-        if (kind == schedule_running) {
+        if (kind == schedule_pending || kind == schedule_queued) {
+            // 已有恢复目标时，实际恢复的协程会在恢复边界观察取消请求。
+            if (cancellation) { return -1; }
+            Bool notification = kind == schedule_pending && is_cancel_notification(
+                published_pointer(task, schedule_resume_word)
+            );
+            if (!notification) {
+                Bool matches = published_target_matches(task, executor, context, resume);
+                if (!published_target_is_stable(task, observed)) { continue; }
+                assert(matches);
+                return -1;
+            }
+            // 自然恢复携带真实子帧，优先于尚未执行的通知。CAS 确保只替换看到的这一代。
+        }
+        if (kind == schedule_running || kind == schedule_pending) {
             Int publishing = schedule_next(observed, schedule_publishing_pending);
             if (!state.compare_and_set(observed, publishing)) { continue; }
             publish_target(task, executor, context, resume);
             assert(state.compare_and_set(publishing, schedule_as(publishing, schedule_pending)));
-            return -1;
-        }
-        if (kind == schedule_pending || kind == schedule_queued) {
-            Bool matches = published_target_matches(task, executor, context, resume);
-            if (!published_target_is_stable(task, observed)) { continue; }
-            assert(matches);
             return -1;
         }
         if (kind == schedule_completed) { return -1; }
@@ -635,6 +693,13 @@ Bool schedule_published_inline(UInt8* task, Int expected, Bool handoff) {
     Void* context = load_pointer(task, schedule_context_word);
     Void* resume = load_pointer(task, schedule_resume_word);
     atomic.Atomic<Int>& state = atomic_word(task, schedule_state_word);
+    if (is_cancel_notification(resume)) {
+        // 通知只占用执行权，真实唤醒随时可以写入 pending。
+        assert(state.compare_and_set(expected, schedule_as(expected, schedule_running)));
+        store_word(task, schedule_active_executor_word, unsafe { executor$.as(Int) });
+        schedule_raw(executor, context, resume);
+        return true;
+    }
     Bool can_inline = target_can_inline(task, executor, context, handoff);
     if (can_inline && domain_executor.try_enter_inline(executor, handoff)) {
         assert(state.compare_and_set(expected, schedule_as(expected, schedule_running)));
@@ -762,10 +827,16 @@ Void leave_and_drain_inline(Void* executor) {
     domain_executor.leave_inline(executor);
 }
 
+// 并发发布者可能在校验代次之前读到正在替换的目标。每个字单独原子读写，
+// 由 schedule_state 的发布和代次校验保证三个字属于同一次发布。
+Void* published_pointer(UInt8* task, Int index) {
+    return unsafe { atomic_word(task, index).get(.relaxed)$.as(Void*) };
+}
+
 Void publish_target(UInt8* task, Void* executor, Void* context, Void* resume) {
-    store_word(task, schedule_executor_word, unsafe { executor$.as(Int) });
-    store_word(task, schedule_context_word, unsafe { context$.as(Int) });
-    store_word(task, schedule_resume_word, unsafe { resume$.as(Int) });
+    atomic_word(task, schedule_executor_word).set(unsafe { executor$.as(Int) }, .relaxed);
+    atomic_word(task, schedule_context_word).set(unsafe { context$.as(Int) }, .relaxed);
+    atomic_word(task, schedule_resume_word).set(unsafe { resume$.as(Int) }, .relaxed);
 }
 
 Bool published_target_matches(
@@ -774,9 +845,9 @@ Bool published_target_matches(
     Void* context,
     Void* resume
 ) {
-    return load_pointer(task, schedule_executor_word) == executor
-        && load_pointer(task, schedule_context_word) == context
-        && load_pointer(task, schedule_resume_word) == resume;
+    return published_pointer(task, schedule_executor_word) == executor
+        && published_pointer(task, schedule_context_word) == context
+        && published_pointer(task, schedule_resume_word) == resume;
 }
 
 Bool published_target_is_stable(UInt8* task, Int observed) {
