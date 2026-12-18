@@ -60,13 +60,17 @@ Requests.prepare_signature → 本次推导使用的 Self 和签名类型
 ```text
 解析图中的 obligation 与 extension_call
     → Requests.check_constraints
-        → Obligations                  本轮传播队列、去重和未决条件
+        → Obligations.read             本轮读取进度、增长图、传播队列
+        → Obligations.link             沿 Trait 调用补充实现依赖
         → CallGraph                    调用关系、扩展选择和复核顺序
     → Functions.check_instances        只读复核写入来源和调用契约
     → applications.Bindings            实例规划只借用重选表
 ```
 
-解析图锁内按批读取约束属性和位置，在锁外解码、检查增长并传播调用。检查开始时清空上轮结果，
+解析图锁内按批读取约束属性和位置，在锁外解码、检查增长并传播调用。
+函数转换只登记调用和默认值依赖。每轮检查独占 `core.generic.ExpansionGraph`，重选扩展时续读新增要求。
+[布局和计算型导入](../../src/compiler/rebuild/evaluations.jiang)若先请求泛型实例，在求值前单独运行读取和链接。
+检查开始时清空上轮结果，
 失败时丢弃本轮临时状态。布局求值可以使用本轮选择，依赖就绪后重新检查。仅在约束全部通过后复核借用并发射。
 [重查测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖错误与删除调用后的失效，
 [扩展用例](../../test/rebuild/run/direct_ir_dispatch_recheck.jiang)对照编译期与运行期的默认实参。
@@ -96,7 +100,7 @@ applications.find_witness → Resolution.method → 查找目标声明，返回�
 
 `sema` 包内的文件导入已无环。语义依赖仍允许递归，由签名和类型请求处理。
 
-**剩余偏差**　类型准备仍持图锁，函数转换仍独占 Requests 中的类型绑定、扩展匹配和增长检查。
+**剩余偏差**　类型准备仍持图锁，函数转换仍独占 Requests 中的类型绑定、扩展匹配和待提交约束。
 按需展开投影仍在解析图锁内查找关联项并计算约束。方法和投影索引随解析图整体重建，尚未支持跨版本局部失效。
 约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。Driver 仍处理布局重试。
 core 和 LLVM 使用 PassManager，前端仍直接调用 FunctionPass。
@@ -517,8 +521,9 @@ Driver 从入口文件和完整引入的核心协议、扩展出发，沿实际�
 `jiang.sema.obligation` 在解析图中保留[原始要求](../../src/compiler/dialect/jiang/sema/generic_checks.jiang)。
 泛型调用记录调用方和实例键，Trait 调用保留分派需求。默认值验证单独连接形参，不产生运行期调用。
 [存储要求](../../src/compiler/dialect/jiang/sema/storage_checks.jiang)、负约束、常量条件和判别值检查都保留来源位置。
-登记泛型调用和默认值时立即检查实例增长，避免编译期求值进入无限实例化。首次发布到空图时复用这些检查。
-读取已有要求或再次复核时，从解析图重建增长依赖、调用关系和工作队列。删除全部要求后也会清空旧推导。
+首次检查和重查都从解析图构造增长依赖、调用关系和工作队列。删除增长边后重查不继承旧推导。
+求值前的增长检查拒绝沿递归调用不断嵌套的[常量参数](../../test/rebuild/fail/direct_ir_layout_unbounded.jiang)
+和[类型参数](../../test/rebuild/fail/direct_ir_layout_type_unbounded.jiang)。
 [重建测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖追加和删除调用、重复发布以及经过默认值的递归增长。
 
 [类型布局](../../src/compiler/dialect/jiang/sema/shapes.jiang)分别缓存移动、隐式复制和显式读取能力。

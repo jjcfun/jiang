@@ -25,6 +25,7 @@ alias specialization = import "./specialization.jiang";
 alias map = import "../../../support/map.jiang";
 alias symbols = import "./symbols.jiang";
 alias types = import "./type_names.jiang";
+alias small = import "../../../support/small_vector.jiang";
 alias list = import "../../../support/list.jiang";
 
 alias providers = import "./providers.jiang";
@@ -280,7 +281,7 @@ ir.Symbol? formal(ir.Context& ctx, ir.Parameter slot) {
 }
 
 /// 默认表达式继承所属声明的形参。即使显式传参，验证依赖也必须参与实例增长检查。
-public Bool forward_default(
+Bool forward_default(
     parametric.ExpansionGraph&! expansion, ir.Context& ctx, ir.Attribute owner, ir.Attribute target
 ) {
     _ from = ctx.arguments(owner);
@@ -294,7 +295,7 @@ public Bool forward_default(
 }
 
 /// 转发常量形参不增加层级。局部求值区域的身份包含完整外层实例键，不能沿环再次嵌套。
-public Bool finite(
+Bool finite(
     parametric.ExpansionGraph&! expansion, ir.Context& ctx, ir.Symbol owner, ir.Attribute? caller,
     parametric.Application app
 ) {
@@ -419,30 +420,52 @@ public struct Obligations: Movable {
     map.WyHashMap<Int, Bool> visited! = map.WyHashMap<Int, Bool>();
     list.ArrayList<Edge> edges! = list.ArrayList<Edge>();
 
-    /// 只接受脱离图锁的属性和位置。实例增长与调用传播不会阻塞其他声明的提交。
+    Int cursor! = 0;
+    parametric.ExpansionGraph expansion! = parametric.ExpansionGraph();
+
+    /// 本轮只读取新增约束。扩展重选追加的调用与先前的调用共用增长图，重查时从空图开始。
     public types.Issue? read(
-        Self&! self, ir.Context& ctx, symbols.Symbols& modules, parametric.ExpansionGraph&! expansion,
-        (ir.Attribute, ir.Location)[]& facts, Bool replay
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules, checks.Batch&! batch
     ) {
+        _ end = resolution.state.with_lock<Int>({ [ctx, batch] data =>
+            data.publish_checks(ctx, batch);
+            data.obligations.len()
+        });
+        _ facts! = small.SmallVector<(ir.Attribute, ir.Location)>();
+        while self.cursor < end {
+            _ start = self.cursor;
+            facts.clear();
+            resolution.state.with_lock<Void>({ [start, end, ref! facts] data =>
+                for Int i in start..end {
+                    facts.add(data.obligations.get(data.graph.body$.ref(), i));
+                    if (facts.len() == facts.capacity()) { break; }
+                }
+            });
+            if self.collect(ctx, modules, facts.slice()) is .some(issue) { return issue; }
+            self.cursor += facts.len();
+        }
+        return null;
+    }
+
+    /// 只接受脱离图锁的属性和位置。实例增长与调用传播不会阻塞其他声明的提交。
+    types.Issue? collect(Self&! self, ir.Context& ctx, symbols.Symbols& modules, (ir.Attribute, ir.Location)[]& facts) {
         for entry in facts {
             ir.Attribute[1] attrs = [entry[0]];
             _ loc = entry[1];
             _ fact = checks.decode(ctx, attrs[..], loc)$.some();
             if fact is .application(owner, app, dynamic) {
-                if (replay) {
-                    if modules.header(owner) is .some(header)
-                        && !finite(expansion, ctx, owner, header.generic, app) {
-                        return types.Issue(location = loc, code = "unbounded_generic_instantiation");
-                    }
-                    if (!expansion.record(ctx, app)) {
-                        return types.Issue(location = loc, code = "unbounded_generic_instantiation");
-                    }
+                if modules.header(owner) is .some(header)
+                    && !finite(self.expansion$.mut_ref(), ctx, owner, header.generic, app) {
+                    return types.Issue(location = loc, code = "unbounded_generic_instantiation");
+                }
+                if (!self.expansion.record(ctx, app)) {
+                    return types.Issue(location = loc, code = "unbounded_generic_instantiation");
                 }
                 if (dynamic) { self.dispatch(ctx, app); }
                 else { self.register(ctx, Caller(owner = owner, binding = generics.Instance(application = app),
                     site = loc)); }
             } else if fact is .default_check(owner, target) {
-                if (replay && !forward_default(expansion, ctx, owner, target)) {
+                if (!forward_default(self.expansion$.mut_ref(), ctx, owner, target)) {
                     return types.Issue(location = loc, code = "unbounded_generic_instantiation");
                 }
             } else if fact is .storage_use(use) { self.requirements.items.add(use); }
@@ -478,9 +501,9 @@ public struct Obligations: Movable {
     }
 
     // 将抽象接收者沿实参转发，直到取得具体记录。只绑定方法声明，检查期间不实例化函数体。
-    types.Issue? link(
+    public types.Issue? link(
         Self&! self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
-        providers.Table& groups, parametric.ExpansionGraph&! expansion
+        providers.Table& groups
     ) {
         _ seen! = map.WyHashMap<Int, Bool>();
         while !self.edges.empty() {
@@ -501,7 +524,7 @@ public struct Obligations: Movable {
             _ key = binding.application.key(ctx);
             if (seen.has(key.index)) { continue; }
             seen.set(key.index, true);
-            if (!expansion.record(ctx, binding.application)) {
+            if (!self.expansion.record(ctx, binding.application)) {
                 return types.Issue(location = caller.site, code = "unbounded_generic_instantiation");
             }
             self.register(ctx, Caller(owner = caller.owner, binding = binding, site = caller.site));
@@ -511,9 +534,9 @@ public struct Obligations: Movable {
 
     public types.Issue? check(
         Self&! self, ir.Context& ctx, types.Names&! names, symbols.Symbols& modules,
-        members.Resolution& resolution, parametric.ExpansionGraph&! expansion
+        members.Resolution& resolution
     ) {
-        if self.link(ctx, resolution, modules, names.implementations$.ref(), expansion) is .some(issue) {
+        if self.link(ctx, resolution, modules, names.implementations$.ref()) is .some(issue) {
             return issue;
         }
         if (self.requirements.items.empty() && self.pending.empty() && self.predicates.empty()
@@ -707,7 +730,7 @@ public generics.Instance@types.Issue probe(
 
 @life()
 public ir.Attribute@types.Issue commit(
-    ir.Context& ctx, shapes.Table&! layouts, parametric.ExpansionGraph&! expansion, ir.Symbol owner,
+    ir.Context& ctx, shapes.Table&! layouts, ir.Symbol owner,
     ir.Attribute prototype, generics.Instance binding, ir.Location loc, Bool dispatch, providers.Table& groups,
     checks.Batch&! batch
 ) {
@@ -722,9 +745,6 @@ public ir.Attribute@types.Issue commit(
         if (required.pending(ctx, t, layouts.capabilities(ctx, t))) {
             batch.add(.exclusion(owner, symbol, t), loc);
         }
-    }
-    if (!expansion.record(ctx, binding.application)) {
-        throw types.Issue(location = loc, code = "unbounded_generic_instantiation");
     }
     guard signature(ctx, layouts, prototype, binding, groups) is .some(result) else {
         throw types.Issue(location = loc, code = "incompatible_lifetime_shapes");
@@ -901,6 +921,8 @@ public struct Definitions: Movable {
         if (!inputs.arrays.empty()) { self.arrays.set(self.items.len(), inputs.arrays$.move()); }
         self.items.add(definition);
     }
+
+    public Bool empty(self) { return self.items.empty(); }
 
     public Bool needs_preparation(self) { return self.regions.len() != 0 || self.arrays.len() != 0; }
 
