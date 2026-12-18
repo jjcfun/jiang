@@ -19,9 +19,9 @@
 | Context | `convert.Pipeline.ctx` 管理方言、身份与驻留。操作记录只存一份，[跨任务读取](../../test/compiler/ir/framework/run/interner_concurrency.jiang)已覆盖批量发布前后的身份和参数 | 衡量并发驻留的锁等待 |
 | IR Storage | 源码绑定图记录模块、文件、包入口、泛型条件、扩展目标与关联类型检查。`Resolution` 分开共享查询和独占恢复 | 整图恢复仍需等待共享任务结束 |
 | AnalysisManager | 管理作用域索引和部分派生分析。公开接口检查按需计算可达性 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
-| RequestManager | `Resolution.shared` 统一签名、布局常量、初值求值与泛型实例准备的认领、等待和发布 | 布局认领不借用语义表，生产依赖闭包仍独占函数集合和签名查询状态 |
+| RequestManager | `Resolution.shared` 统一签名、布局常量、初值求值与泛型实例准备的认领、等待和发布 | 构建初值依赖闭包仍独占函数集合 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
-| 函数任务 | 任务独占函数体、嵌套区域的恢复位置和约束传播进度 | 函数转换仍独占 sema.signatures.Requests，名义声明和接收者准备仍需可变访问 |
+| 函数任务 | 任务独占函数体、嵌套区域的恢复位置和约束传播进度 | 函数转换共享签名查询，仍需拆分 Pipeline 与函数集合的可变访问并验证跨域执行 |
 | 增量编译 | 完整恢复清除旧请求，重新发布布局常量，按需读取签名，从绑定图恢复核心 Trait、未完成条件、扩展和关联类型选择 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
 
 三个名称相近的对象有不同职责。`sema.signatures.Requests` 提供语义查询，`evaluations.Requests` 管理求值根与结果，
@@ -136,8 +136,8 @@ Driver.lower → evaluations.Requests.complete → stages.Functions.advance → 
 
 [递归 Trait](../../test/rebuild/run/associated_recursive.jiang) 的每个已用接收者只展开下一层。
 槽的父符号标识接收者，同一接收者的映射仅登记一次。重建时按父子顺序重算约束并核对映射。
-[跨域测试](../../test/compiler/ir/framework/run/high_level.jiang)用两份独立的形参索引查询同一路径，
-检查槽身份、重复发布、索引重建和未展开的下一层。正式入口的形参索引仍由 Requests 独占。
+[跨域测试](../../test/compiler/ir/framework/run/high_level.jiang)共享同一份形参索引展开嵌套关联类型，再从独立索引查询同一路径，
+检查槽身份、重复发布、索引重建和未展开的下一层。正式入口通过共享借用展开关联槽。
 
 [关联类型查询](../../src/compiler/dialect/jiang/sema/associated.jiang)只取接收者涉及的 Trait 成员和成员对应的细化规则。
 在图锁外按原声明顺序合并约束、驻留槽位，随后核对并发布投影。索引重建按操作顺序收集已发布的投影，
@@ -297,15 +297,28 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 [重载用例](../../test/rebuild/run/direct_ir_layout_overload.jiang)验证两次调用按求值结果选择不同候选。
 [递归构造器](../../test/rebuild/fail/direct_ir_layout_recursive_init.jiang)在无关常量求值后仍保留原调用位置。
 
+### P1 共享签名查询
+
+[函数转换](../../src/compiler/dialect/jiang/sema/functions.jiang)、初值依赖收集和约束传播共用
+`signatures.Requests&`。输入登记、条件和扩展目标准备及绑定恢复保留独占访问。
+声明准备遇到布局常量依赖时，向生产者借出共享查询。函数工作项不再负责修改声明索引。
+
+- [枚举](../../src/compiler/dialect/jiang/sema/enums.jiang)在任务内检查判别值和载荷，成功后一次发布成员索引。
+  锁内读取成员值，锁外查询布局常量。失败的查询不留下部分成员。
+- [形参约束](../../src/compiler/dialect/jiang/sema/constraints.jiang)按符号同步。
+  声明阶段拒绝重复定义，关联类型展开允许不同任务提交相同槽位事实。常量名索引在函数转换期间只读。
+- [重载测试](../../test/compiler/ir/framework/run/alias_queries.jiang)在一个查询未结束时用同一张表准备另一个方法签名。
+  这只验证共享借用。跨域传递完整查询表以及两个函数同时转换仍待验证。
+
 ### P1 借用布局的并发发布
 
 [布局表](../../src/compiler/dialect/jiang/sema/shapes.jiang)允许通过共享借用推导引用、数组和聚合类型的借用槽。
 索引指向固定容量的页。锁内只查找地址或发布完整布局，锁外读取字段、递归展开子类型。
-共享期间条目不可替换，返回的引用受表的借用期限约束。声明定义与整体恢复使用独占借用。
+共享期间条目不可替换，返回的引用受表的借用期限约束。名义类型的约束和泛型原型通过同一把锁按符号读写。整体恢复使用独占借用。
 [跨域测试](../../test/compiler/ir/framework/run/high_level.jiang)反向遍历同一组数组类型，验证页扩容、槽号和清空后重算。
 
 已完成依赖收集的初值求值和所有权检查通过共享借用读取签名，实例规划只读绑定。
-收集过程中仍可能新增函数和解析声明，需要独占函数集合与签名查询状态。
+收集过程中仍可能新增函数和解析声明，需要独占函数集合。
 
 ### P1 布局常量认领
 
@@ -317,7 +330,7 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 声明图解锁后，请求表唤醒等待者。类型解析、泛型约束、枚举判别值和清理代码都通过
 `Resolution.dimension` 读取已完成的属性，在请求锁外解码。任务不再维护独立的布局常量表。
 [布局请求](../../src/compiler/rebuild/evaluations.jiang)只在认领成功后建立生产帧。
-认领与等待只借用本任务的路径和共享请求句柄。外层协调器仍需独占函数集合和签名查询状态来构建依赖闭包。
+认领与等待只借用本任务的路径和共享请求句柄。外层协调器仍需独占函数集合来构建依赖闭包。
 独占恢复从解析图重新发布常量，重复的初值会使恢复失败并清空本次发布的结果。
 
 [跨域测试](../../test/compiler/ir/framework/run/alias_queries.jiang)检查同域和工作域消费同一结果、
@@ -378,8 +391,7 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 直接调用先借用只读函数体查找目标，查找完成后才允许发射接收者和参数转换。
 
 方言仍显式记录恢复位置。闭包、模式准备、已开始写入的调用和其他部分完成的操作仍可能触发整函数重建。
-布局常量发布已脱离 `signatures.Requests`，函数转换和初值依赖闭包的构建仍需独占访问它。让协程跨布局等待保留整个调用栈之前，
-需要先分离这两种访问，避免等待者持有生产者需要的可变借用。
+函数转换和初值依赖闭包已共享签名查询。让协程在布局等待期间保留调用栈还需分离函数集合与 Pipeline 的可变访问。
 
 ### P1 约束传播恢复
 
@@ -402,7 +414,7 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 [跨域用例](../../test/compiler/ir/framework/run/high_level.jiang)核对同一布局的重复提交、另一张图的请求、
 冲突写入和索引重建。这里的身份校验只覆盖本轮追加式更新。
 
-**剩余偏差**　函数转换仍独占 Requests 中的类型绑定和名义声明准备。
+**剩余偏差**　函数转换已共享签名和类型查询，完整查询表尚未跨域使用。
 接收者收集阶段仍由声明准备任务独占。默认值依赖的版本覆盖整张依赖图，无关嵌套边也可能触发重查。
 方法和投影索引随解析图整体重建，尚未支持跨版本局部失效。
 约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。布局常量已共享认领，暂停时的工作项由当前函数任务独占。
