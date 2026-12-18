@@ -17,12 +17,12 @@
 | --- | --- | --- |
 | Driver / Parser | Parser 直接生成语法 IR。Driver 选择输入、目标和执行域 | Driver 仍遍历定义并安排约束检查、实例准备和发射 |
 | Context | `convert.Pipeline.ctx` 管理方言、身份与驻留。操作记录只存一份，[跨任务读取](../../test/compiler/ir/framework/run/interner_concurrency.jiang)已覆盖批量发布前后的身份和参数 | 衡量并发驻留的锁等待 |
-| IR Storage | 源码绑定图记录模块、文件和包入口。`Resolution` 分开共享查询和独占恢复 | 整图恢复仍需等待共享任务结束 |
+| IR Storage | 源码绑定图记录模块、文件、包入口与泛型条件。`Resolution` 分开共享查询和独占恢复 | 整图恢复仍需等待共享任务结束 |
 | AnalysisManager | 管理作用域索引和部分派生分析。公开接口检查按需计算可达性 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
 | RequestManager | `Resolution.shared` 负责签名认领与唤醒 | `evaluations.Requests` 仍协调布局重试和求值 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
 | 函数任务 | 函数体、待发布约束和默认值依赖遍历由任务独占 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
-| 增量编译 | 完整恢复会清除请求结果，按需从声明操作恢复签名 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
+| 增量编译 | 完整恢复清除请求结果，按需读取签名，重新索引核心 Trait 与未完成条件 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
 
 三个名称相近的对象有不同职责。`sema.signatures.Requests` 提供语义查询，`evaluations.Requests` 管理求值根与结果，
 `ir.RequestManager` 管理跨任务协作。前两者仍有调度逻辑待迁移。
@@ -53,20 +53,30 @@ Driver.lower → evaluations.convert_item → stages.resolve_item / FunctionPass
 | 名称、重载、可见性和声明头 | 绑定图的作用域和绑定操作 | 新建 AnalysisManager，验证图后替换索引 |
 | 已解析的签名和接收者 | 解析图的 `jiang.sema.declared` | 完整恢复时清除请求结果与图分析，首次请求读取原操作并发布 |
 | 借用槽、区域映射、复制与移动权限 | 绑定图中的类型头和形参约束，解析图中的布局、签名、别名与实例 | 清空布局和原型索引，用任务局部栈按依赖顺序重建 |
+| 核心 Trait 身份 | 绑定图中的隐式模块、类型声明与关联项 | 从当前核心模块重新查找 Sendable、Sequence、Iterator、Contiguous 和 Element |
+| 泛型等式与常量条件 | 绑定图中的 `jiang.sema.condition_request` 和 `jiang.sema.generic_conditions` | 按操作顺序收集未完成请求，已完成的测试按泛型声明身份加入实现索引 |
 | Trait 方法选择 | 解析图的 `jiang.sema.method_binding` | 重建选择索引并核对要求和实现的签名 |
 | 约束与调用边 | 解析图中已提交的操作 | 仅复核约束时保留现有签名请求，要求声明未变 |
+
+绑定图根块追加模块、扩展和条件请求时统一更新作用域索引。即使操作没有符号名，块尾也已改变，
+只读查找会拒绝沿用旧的索引位置。条件请求完成时原地更新，保留原操作的位置和身份。
 
 完整恢复要求任务已汇合。独立请求句柄、未完成的生产或未撤销的订阅会阻止清理。
 清理后只读订阅可观察到 `missing`，首次主动请求负责恢复签名。恢复失败时不能把旧请求结果当成当前声明。
 [回归用例](../../test/compiler/ir/framework/run/alias_queries.jiang)覆盖同名旧签名、重载顺序、空文件、未解析类型和循环别名。
 [布局恢复用例](../../test/compiler/ir/framework/run/rebuild.jiang)先完成声明和签名，清空布局并向整数类型注入错误借用槽。
 连续恢复两次，核对反向绑定的区域、泛型枚举载荷、形参的 Copyable 约束、固定地址记录和可变切片。
+[泛型条件恢复用例](../../test/compiler/ir/framework/run/rebuild.jiang)分别在首次准备前、部分失败后和全部完成后恢复索引。
+[扩展索引测试](../../test/compiler/ir/framework/run/high_level.jiang)验证旧的核心符号和待处理标记被清除，以及条件先于扩展头出现时的绑定。
 [求值需求](../../src/compiler/dialect/jiang/syntax/syntax.jiang)由语法方言识别全局存储、常量、编译期语句、枚举判别值、
 局部求值和数组操作。Driver 只决定所选目标是否需要这项查询。跨编辑时仍需验证布局和类型准备的失效范围。
 
 [完整恢复](../../src/compiler/dialect/jiang/sema/signatures.jiang)在解析图的一次遍历中重建声明索引，
 同时提取类型别名查询、布局常量和按父子排序的投影。任务在锁外从源码绑定图恢复类型名，核对投影和布局。
-别名和布局常量索引只在恢复成功后替换。单独恢复函数约束时跳过这批类型数据。
+别名与布局常量先经过解析图校验，再用于恢复其余索引。单独恢复函数约束时跳过这批类型数据。
+完整恢复中途失败后必须先修复输入并重试，不能将部分恢复的状态交给其他任务。
+声明准备期间的扩展目标仍由 `Index.pending` 提供，关联类型待验证的约束仍保存在 `traits.Table.pending`。
+现有恢复测试保留这两张队列，尚未证明清空它们后仍能选出相同的实现并报告相同的错误。
 
 删除操作可能压缩 IR 存储，旧操作句柄随之失效。当前恢复范围是整张图，恢复期间需要独占修改权。
 [别名与常量用例](../../test/compiler/ir/framework/run/alias_queries.jiang)覆盖冲突、删除和再次恢复。
@@ -79,6 +89,22 @@ Driver.lower → evaluations.convert_item → stages.resolve_item / FunctionPass
 任务汇合后，私有的独占入口在锁内取走单元素容器的底层存储，锁外执行整图操作，再在锁内归还。
 图内对象不搬移。校验失败也经过同一归还路径。独占期间没有并发读者，不能从回调重入查询。
 [跨域默认值用例](../../test/compiler/ir/framework/run/high_level.jiang)在两个任务发布后重复检查恢复、转储与后续查询。
+
+### P0 共享状态与锁范围
+
+| 入口 | 持锁工作 | 锁外工作 |
+| --- | --- | --- |
+| [RequestManager](../../src/compiler/ir/requests.jiang) | 认领、检查等待环、登记或分离订阅者、确认提交权 | 生产、声明写入、协程挂起和恢复 |
+| [签名](../../src/compiler/dialect/jiang/sema/signatures.jiang) | 查找或建立声明槽，读取链接，复核目标后提交 | 推导接收者、形参、返回类型和契约 |
+| [类型和布局常量](../../src/compiler/dialect/jiang/sema/type_names.jiang) | 读取请求与结果，核对并发布操作和索引 | 展开类型、校验嵌套常量、构造初值属性 |
+| [函数提交](../../src/compiler/dialect/jiang/sema/members.jiang) | 逐节点读取默认值依赖，核对版本后整批发布 | 遍历函数体、检查默认值循环、传播约束 |
+| [扩展](../../src/compiler/dialect/jiang/sema/extensions.jiang) | 查询、发布及失效可达性缓存 | 遍历导入图，选择适用实现 |
+| [关联项](../../src/compiler/dialect/jiang/sema/associated.jiang)与[公开接口](../../src/compiler/dialect/jiang/sema/surface.jiang) | 读取成员键、规则和操作属性 | 排序、合并约束、计算公开路径和诊断 |
+
+函数提交的锁内成本随调用点、默认值和约束数量增长。整批可见性依赖同一次提交，仍需在函数并发时测量锁等待。
+[取消和重试测试](../../test/compiler/ir/framework/run/high_level.jiang)先用反向依赖确认任务已挂起，再取消构造任务，
+检查未提交的约束不会进入图。跨函数泛型增长环在索引恢复后保留调用点诊断，删除增长边后重新检查可通过。
+[共享声明测试](../../test/compiler/ir/framework/run/shared_declaration.jiang)覆盖取消订阅、重新等待与过期提交。
 
 ### P0 类型匹配
 
