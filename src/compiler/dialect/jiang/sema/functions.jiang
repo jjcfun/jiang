@@ -88,6 +88,7 @@ enum Arm: Copyable, Sendable { condition, body(ir.Block yes, Int hidden), otherw
 
 enum Resume: Copyable, Sendable {
     current,
+    binding,
     branch(ir.Block head, ir.Block no, Int before, flow.Scope scope, Arm arm),
     iteration(Int start, Int base, iteration.Iteration plan),
     conjunct(ir.Block yes),
@@ -102,6 +103,15 @@ struct Selection: Movable, Sendable {
     Int cursor! = 0;
     ir.Block? next!;
     ir.Block start!;
+}
+
+/// 闭包入口只生成一次。语法值编号由整棵函数共享，绑定和清理作用域属于各自的函数体。
+struct LambdaFrame: Movable, Sendable {
+    ir.Body body!;
+    small.SmallVector<Binding> bindings!;
+    list.ArrayList<place.Scope> scopes! = list.ArrayList<place.Scope>();
+    ir.Type callable;
+    ir.Value? storage;
 }
 
 /// 每层只移动尚未关闭的清理记录。绑定和 SSA 映射仍属于原函数体。
@@ -135,8 +145,16 @@ struct FunctionTask: Movable {
 public struct FunctionState: Movable, Sendable {
     // 等待时从内向外压入，恢复时沿原路径从外向内取出。
     list.ArrayList<Position> positions! = list.ArrayList<Position>();
+    // 只有当前叶子可能等待类型。沿嵌套解构路径保存已提取的 SSA 值，不重放前面的绑定。
+    list.ArrayList<(Int, ir.Value)> projections! = list.ArrayList<(Int, ir.Value)>();
+    list.ArrayList<LambdaFrame> lambdas! = list.ArrayList<LambdaFrame>();
     list.ArrayList<Selection> selections! = list.ArrayList<Selection>();
     list.ArrayList<Binding> hidden! = list.ArrayList<Binding>();
+
+    public ir.Body&? paused_lambda(self, Int depth) {
+        if (depth < 0 || depth >= self.lambdas.len()) { return null; }
+        return self.lambdas.ref_at(self.lambdas.len() - 1 - depth).body$.ref();
+    }
 
     public Bool paused(self) { return !self.positions.empty(); }
 
@@ -1687,7 +1705,7 @@ public struct FunctionPass: Copyable, Sendable {
     Issue? pattern(
         self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests,
         ir.Body&! out, ir.Block block, small.SmallVector<Binding>&! locals, Int base,
-        ir.Attribute attr, ir.Value? initial, ir.Location loc, FunctionTask&! task, Bool nested = false
+        ir.Attribute attr, ir.Value? initial, ir.Location loc, FunctionTask&! task, Bool nested = false, Bool resumable = false
     ) {
         if (string.equal(ctx.attribute_name(attr), "tuple_pattern")) {
             _ value = initial$.some();
@@ -1698,11 +1716,23 @@ public struct FunctionPass: Copyable, Sendable {
                 }
                 if (count != size) { return Issue(location = loc, code = "tuple_pattern_arity_mismatch"); }
             }
-            for Int i in 0..count {
+            Int start! = 0;
+            ir.Value? projected! = null;
+            if (resumable && !task.state.projections.empty()) {
+                _ saved = task.state.projections.pop();
+                start = saved[0];
+                projected = saved[1];
+            }
+            for Int i in start..count {
                 guard ctx.arguments(attr)[i] is .attribute(child) else { continue; }
-                _ arg = if count == 1 { value } else { self.access.extract(ctx, out, block, value, i, loc) };
-                if self.pattern(ctx, resolution, requests, out, block, locals, base, child, arg, loc, task, true)
-                    is .some(issue) { return issue; }
+                _ arg = if projected is .some(saved) { saved } else if count == 1 { value }
+                    else { self.access.extract(ctx, out, block, value, i, loc) };
+                projected = null;
+                if self.pattern(ctx, resolution, requests, out, block, locals, base, child, arg, loc, task,
+                    true, resumable) is .some(issue) {
+                    if (resumable && issue.dependency != null) { task.state.projections.add((i, arg)); }
+                    return issue;
+                }
             }
             return null;
         }
@@ -2143,14 +2173,12 @@ public struct FunctionPass: Copyable, Sendable {
     }
 
     /// 匿名函数拥有独立的参数、返回边界和所有权作用域。回调签名决定权限与借用契约。
-    async (ir.Attribute, ir.Type, ir.Value?)@Issue lambda_signature(
-        self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests,
-        ir.Body& input, ir.Operation op, ir.Body&! out, ir.Block block, small.SmallVector<Binding>& locals,
-        list.ArrayList<ir.Value?>&! values, FunctionTask&! task
+    @life()
+    LambdaFrame@Issue begin_lambda(
+        self, ir.Context& ctx, signatures.Requests& requests, ir.Body& input, ir.Operation op,
+        ir.Body&! out, ir.Block block, small.SmallVector<Binding>& locals, FunctionTask&! task, ir.Type? hint
     ) {
         _ loc = input.location(op);
-        _ hint = try self.expected(ctx, resolution, requests, input, op, out, values, locals)
-            catch issue { throw issue; };
         guard hint is .some(t) else { throw Issue(location = loc, code = "lambda_expected_type_required"); }
         guard closure.pointer_type(ctx, t) is .some(pointer)
             else { throw Issue(location = loc, code = "lambda_expected_callable_type"); }
@@ -2196,7 +2224,17 @@ public struct FunctionPass: Copyable, Sendable {
         if (locals.len() > 0) {
             self.capture_names(ctx, input, op, body$.mut_ref(), entry, out, locals, bindings$.mut_ref());
         }
-        _ scopes! = list.ArrayList<place.Scope>();
+        return LambdaFrame(body = body, bindings = bindings, callable = t, storage = env.storage);
+    }
+
+    async (ir.Attribute, ir.Type, ir.Value?)@Issue finish_lambda(
+        self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests,
+        ir.Body& input, ir.Operation op, list.ArrayList<ir.Value?>&! values, FunctionTask&! task,
+        LambdaFrame frame!, Bool resumable
+    ) {
+        _ loc = input.location(op);
+        _ signature = frame.body.attrs(frame.body.root())[0];
+        _ entry = frame.body.block(0);
         _ start = input.entry(input.region(op, 0))$.some();
         FunctionPass pass! = self$.get();
         pass.lambda_root = op;
@@ -2204,11 +2242,16 @@ public struct FunctionPass: Copyable, Sendable {
         pass.evaluating = false;
         pass.implicit_constant = false;
         pass.hint = null;
-        _ exit = try pass.sequence(ctx, resolution, requests, input, start, body$.mut_ref(), entry,
-            bindings$.mut_ref(), values, task, scopes$.mut_ref(), unsafe_call) catch issue { throw issue; };
-        if pass.finish(ctx, body$.mut_ref(), exit, loc) is .some(issue) { throw issue; }
-        task.state.definitions.add(NestedFunction(initializer = false, body = body, scopes = scopes));
-        return (signature, t, env.storage);
+        _ exit = try pass.sequence(ctx, resolution, requests, input, start, frame.body$.mut_ref(), entry,
+            frame.bindings$.mut_ref(), values, task, frame.scopes$.mut_ref(), func.requires_unsafe(ctx, signature),
+            resumable = resumable) catch issue {
+                if (task.state.paused()) { task.state.lambdas.add(frame); }
+                throw issue;
+            };
+        if pass.finish(ctx, frame.body$.mut_ref(), exit, loc) is .some(issue) { throw issue; }
+        task.state.definitions.add(NestedFunction(initializer = false, body = frame.body$.move(),
+            scopes = frame.scopes$.move()));
+        return (signature, frame.callable, frame.storage);
     }
 
     /// 绑定和临时结果共用解引用规则。无投影时保留所有者，投影后按使用点选择读取或保留地址。
@@ -2427,8 +2470,23 @@ public struct FunctionPass: Copyable, Sendable {
                 continue;
             }
             if (kind == self.syntax.lambda) {
-                _ lambda = try self.lambda_signature(ctx, resolution, requests, input, op, out, block, locals,
-                    values, task) catch issue { throw issue; };
+                LambdaFrame frame;
+                if (resumable && task.state.paused()) {
+                    frame = task.state.lambdas.pop();
+                } else {
+                    _ hint = try self.expected(ctx, resolution, requests, input, op, out, values, locals)
+                        catch issue {
+                            throw task.state.pause(issue, resumable, op, block, scope_base, initializer,
+                                lifetime$.mut_ref());
+                        };
+                    frame = try self.begin_lambda(ctx, requests, input, op, out, block, locals, task, hint)
+                        catch issue { throw issue; };
+                }
+                _ lambda = try self.finish_lambda(ctx, resolution, requests, input, op, values, task, frame, resumable)
+                    catch issue {
+                        throw task.state.pause(issue, task.state.paused(), op, block, scope_base, initializer,
+                            lifetime$.mut_ref());
+                    };
                 if lambda[2] is .some(slot) { lifetime.own(slot, locals.len()); }
                 _ entry = self.emit_address(ctx, out, block, lambda[0], loc);
                 _ value = if closure.Interface.decode(ctx, lambda[1]) is .some(abi) {
@@ -2780,14 +2838,17 @@ public struct FunctionPass: Copyable, Sendable {
             if (kind == self.syntax.bind || kind == self.syntax.uninit) {
                 ir.Value? initial! = null;
                 if (kind == self.syntax.bind) { initial = values.get(input.input(op, 0).index); }
-                if self.parameterized && initial is .some(value)
+                if !(resume is .binding) && self.parameterized && initial is .some(value)
                     && !string.equal(ctx.attribute_name(attrs[0]), "tuple_pattern")
                     && source.binding_leaf(ctx, attrs[0]).annotation is .some(annotation)
                     && source.TypeExpr.decode(ctx, annotation) is .some(expr) {
                     task.state.record(out, .local(value.index, !(expr.base is .wildcard)));
                 }
                 if self.pattern(ctx, resolution, requests, out, block, locals, base, attrs[0], initial, loc,
-                    task) is .some(issue) { throw issue; }
+                    task, resumable = resumable) is .some(issue) {
+                    throw task.state.pause(issue, resumable, op, block, scope_base, initializer,
+                        lifetime$.mut_ref(), .binding);
+                }
                 if initializer is .some(sig) {
                     _ index = locals.len() - 1;
                     _ binding = locals.get(index);
