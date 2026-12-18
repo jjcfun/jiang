@@ -25,6 +25,7 @@ alias specialization = import "./specialization.jiang";
 alias map = import "../../../support/map.jiang";
 alias symbols = import "./symbols.jiang";
 alias types = import "./type_names.jiang";
+alias string = import "../../../support/string.jiang";
 alias small = import "../../../support/small_vector.jiang";
 alias list = import "../../../support/list.jiang";
 
@@ -1116,6 +1117,13 @@ public struct Definitions: Movable {
         return index;
     }
 
+    /// 区域尚未物化时也可以用同一身份连接布局依赖。
+    public ir.Symbol region_symbol(self, ir.Context& ctx, ir.Attribute target, Int index) {
+        _ body = self.get(index).body$.ref();
+        _ original = func.symbol(ctx, body.attrs(body.root())[0])$.some();
+        return Self.local_symbol(ctx, func.symbol(ctx, target)$.some(), original);
+    }
+
     /// 实例作用域决定局部初值身份。尚未求出的值不写入模板或其他实例的替换表。
     public ir.Symbol? waiting(self, ir.Context& ctx, ir.Attribute target, Int index) {
         guard self.inputs.get(index) is .some(inputs) else { return null; }
@@ -1169,15 +1177,92 @@ public struct Definitions: Movable {
         self.answers.set(symbol.index, value);
     }
 
-    public types.Issue? dependencies(
+    /// 序号只在当前定义集合内有效。共享键使用实例签名、原声明头和已确定的局部初值。
+    public ir.Attribute? preparation_key(self, ir.Context& ctx, ir.Attribute target, Int index) {
+        _ body = self.get(index).body$.ref();
+        _ prototype = body.attrs(body.root())[0];
+        guard func.symbol(ctx, target) is .some(symbol)
+            && parametric.Application.from_symbol(ctx, symbol) is .some(app)
+            && parametric.owner(ctx, app.declaration) is .some(owner)
+            && func.symbol(ctx, prototype) is .some(source)
+            && (source == owner || ctx.scope(source) == owner) else { return null; }
+        _ args! = list.ArrayList<ir.Parameter>();
+        args.add(.attribute(target));
+        args.add(.attribute(prototype));
+        if self.inputs.get(index) is .some(inputs) {
+            for sig in inputs.slice() {
+                _ local = Self.local_symbol(ctx, symbol, func.symbol(ctx, sig)$.some());
+                guard self.answers.get(local.index) is .some(value) else { return null; }
+                args.add(value$.get());
+            }
+        }
+        return ctx.attribute(ctx.dialect(0, "jiang.sema"), "instance_request", args.slice());
+    }
+
+    /// 只共享布局检查与已绑定的调用签名。操作编号属于原定义，调用点重选由消费任务决定。
+    @life()
+    public async types.Issue? prepare(
         self, ir.Context& ctx, members.Resolution& resolution, Bindings&! bindings, ir.Attribute target,
-        list.ArrayList<ir.Attribute>&! calls, list.ArrayList<ir.Attribute>&! checks, Int index
+        list.ArrayList<ir.Attribute>&! calls, list.ArrayList<ir.Attribute>&! checks, Int index,
+        ir.RequestAttempt? parent = null
+    ) {
+        _ body = self.get(index).body$.ref();
+        _ site = body.location(body.root());
+        _ invalid = types.Issue(location = site, code = "invalid_generic_application");
+        guard self.preparation_key(ctx, target, index) is .some(key) else { return invalid; }
+        _ claim = resolution.shared.request(key, parent);
+        if claim is .cycle { return types.Issue(location = site, code = "comptime_dependency_cycle"); }
+        ir.Attribute result;
+        if claim is .produce(ticket) {
+            _ edges! = list.ArrayList<ir.Parameter>();
+            edges.add(.attribute(key));
+            if self.validate(ctx, bindings, target, index) is .some(issue) {
+                resolution.shared.finish(ticket, null);
+                return issue;
+            }
+            if !self.local_symbols.has(func.symbol(ctx, body.attrs(body.root())[0])$.some().index)
+                && self.dependencies(ctx, resolution, bindings, target, edges$.mut_ref(), index) is .some(issue) {
+                resolution.shared.finish(ticket, null);
+                return issue;
+            }
+            result = ctx.attribute(ctx.dialect_of(key), "instance_dependencies", edges.slice());
+            if (!resolution.shared.finish(ticket, result)) { return invalid; }
+        } else if claim is .ready(answer) { result = answer; }
+        else { return invalid; }
+        _ args = ctx.arguments(result);
+        guard ctx.dialect_of(result).index == ctx.dialect_of(key).index
+            && string.equal(ctx.attribute_name(result), "instance_dependencies")
+            && args.length % 2 == 1 && args[0] is .attribute(id) && id == key else { return invalid; }
+        _ owner = func.symbol(ctx, body.attrs(body.root())[0])$.some();
+        _ instance = ctx.symbol_key(func.symbol(ctx, target)$.some())$.some();
+        for Int i in 0..args.length / 2 {
+            guard args[i * 2 + 1] is .integer(op) && args[i * 2 + 2] is .attribute(sig)
+                && func.symbol(ctx, sig) != null else { return invalid; }
+            if claim is .ready(_) {
+                for Int j in 0..func.arity(ctx, sig) + 1 {
+                    bindings.layouts.ensure(ctx, func.component(ctx, sig, j)$.some());
+                }
+            }
+            if (op == -1) { checks.add(sig); continue; }
+            if (op <= 0 || op >= body.operation_count()) { return invalid; }
+            if bindings.sites.lookup(owner.index, instance.index, op) is .some(choice) {
+                for input in choice.operands.slice() {
+                    if input.fallback is .some(signature) { calls.add(signature); }
+                }
+                calls.add(choice.signature);
+            } else { calls.add(sig); }
+        }
+        return null;
+    }
+
+    types.Issue? dependencies(
+        self, ir.Context& ctx, members.Resolution& resolution, Bindings&! bindings, ir.Attribute target,
+        list.ArrayList<ir.Parameter>&! edges, Int index
     ) {
         _ symbol = func.symbol(ctx, target)$.some();
         _ instance = ctx.symbol_key(symbol)$.some();
         _ app = parametric.Application.decode(ctx, instance, symbol)$.some();
         _ definition = self.get(index);
-        _ owner = func.symbol(ctx, definition.body.attrs(definition.body.root())[0])$.some();
         _ items! = list.ArrayList<ir.Replacement>();
         _ binding = generics.Instance(application = app);
         for decl in definition.defaults.slice() {
@@ -1191,7 +1276,8 @@ public struct Definitions: Movable {
                 is .some(check) else {
                 return types.Issue(location = body.location(body.root()), code = "incompatible_lifetime_shapes");
             }
-            checks.add(check);
+            edges.add(.integer(-1));
+            edges.add(.attribute(check));
         }
         project(ctx, bindings.layouts, binding, items$.mut_ref(), bindings.providers);
         self.replacements(ctx, symbol, binding, index, items$.mut_ref());
@@ -1199,12 +1285,8 @@ public struct Definitions: Movable {
         for Int i in 0..definition.count() {
             if definition.call_at(ctx, i) is .some(query)
                 && self.nested(ctx, resolution, bindings, query, mapping$.mut_ref(), app) is .some(answer) {
-                if bindings.sites.lookup(owner.index, instance.index, definition.site_operation(i)) is .some(choice) {
-                    for input in choice.operands.slice() {
-                        if input.fallback is .some(signature) { calls.add(signature); }
-                    }
-                    calls.add(choice.signature);
-                } else { calls.add(answer); }
+                edges.add(.integer(definition.site_operation(i)));
+                edges.add(.attribute(answer));
             }
         }
         return null;

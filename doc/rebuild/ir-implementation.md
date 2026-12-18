@@ -19,7 +19,7 @@
 | Context | `convert.Pipeline.ctx` 管理方言、身份与驻留。操作记录只存一份，[跨任务读取](../../test/compiler/ir/framework/run/interner_concurrency.jiang)已覆盖批量发布前后的身份和参数 | 衡量并发驻留的锁等待 |
 | IR Storage | 源码绑定图记录模块、文件、包入口、泛型条件、扩展目标与关联类型检查。`Resolution` 分开共享查询和独占恢复 | 整图恢复仍需等待共享任务结束 |
 | AnalysisManager | 管理作用域索引和部分派生分析。公开接口检查按需计算可达性 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
-| RequestManager | `Resolution.shared` 统一签名、布局常量与初值求值的认领、等待和发布 | 泛型实例的区域登记和依赖调度仍在 `evaluations.Requests` 中 |
+| RequestManager | `Resolution.shared` 统一签名、布局常量、初值求值与泛型实例准备的认领、等待和发布 | 上层声明和函数转换仍由求值模块手工重试 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
 | 函数任务 | 函数体、待发布约束和默认值依赖遍历由任务独占 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
 | 增量编译 | 完整恢复清除旧请求，重新发布布局常量，按需读取签名，从绑定图恢复核心 Trait、未完成条件、扩展和关联类型选择 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
@@ -321,8 +321,17 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 
 [框架测试](../../test/compiler/ir/framework/run/rebuild.jiang)用独立任务验证失败后重新认领、命中时跳过下降、
 请求清空后重新计算，以及同一切片在不同内存中使用各自的逻辑地址。
-泛型实例的局部初值共用上述求值路径。区域登记与实例等待仍由本次特化的工作队列调度，
-跨任务的实例依赖环、取消和上层转换重试仍待处理。
+
+### P1 泛型实例准备
+
+[实例准备](../../src/compiler/dialect/jiang/sema/applications.jiang)按具体签名、原声明头和已求出的局部初值认领。
+生产者检查布局并发布原定义中调用点对应的签名及默认值检查项。各任务独立应用重载重选和缺省实参，
+独占可变函数体。任务内的定义序号不参与跨任务查找。
+
+[局部调度](../../src/compiler/rebuild/evaluations.jiang)用工作队列登记区域，每个任务只推进一条求值栈。
+遇到未登记的区域时，沿区域依赖找到可求值的初值，并继承栈顶请求凭据。
+这样即使中间需要先计算数组长度，[相互等待](../../test/rebuild/fail/direct_ir_instance_layout_mutual.jiang)也能报告循环。
+[框架测试](../../test/compiler/ir/framework/run/rebuild.jiang)覆盖实例隔离、等待环、取消、重新认领和命中后的调用点重选。
 
 ### P0 类型遍历与发布
 
@@ -338,7 +347,7 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 **剩余偏差**　函数转换仍独占 Requests 中的类型绑定和布局准备。
 接收者收集阶段仍由声明准备任务独占。默认值依赖的版本覆盖整张依赖图，无关嵌套边也可能触发重查。
 方法和投影索引随解析图整体重建，尚未支持跨版本局部失效。
-约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。布局重试仍由求值模块协调，未接入 RequestManager 的跨任务认领和取消。
+约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。布局常量已共享认领，依赖它的上层转换仍由求值模块协调重试。
 core 和 LLVM 使用 PassManager，前端仍直接调用 FunctionPass。
 后续按[数据所有权与重构顺序](incremental.md#数据所有权与重构顺序)推进。
 

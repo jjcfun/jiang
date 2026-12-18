@@ -44,11 +44,6 @@ struct LayoutPath: Movable {
     }
 }
 
-enum Preparation: Copyable {
-    instance(ir.Attribute target, Int index, Bool region),
-    value(ir.Symbol symbol),
-}
-
 struct Task: Movable {
     ir.RequestAttempt ticket;
     Int index;
@@ -75,26 +70,45 @@ struct Execution: Movable {
     public ir.Symbol? waiting! = null;
 }
 
-// 区域登记和初值可用是同一符号的两个独立事件。
-UInt64 region_key(ir.Symbol symbol) { return UInt64(symbol.index) * 2; }
-UInt64 value_key(ir.Symbol symbol) { return region_key(symbol) + 1; }
-
+/// 一个任务只有一条活跃的求值路径。工作队列只负责登记本地实例与区域。
 struct Schedule: Movable {
     public ir.Worklist queue! = ir.Worklist();
-    public list.ArrayList<Preparation> jobs! = list.ArrayList<Preparation>();
-    public map.WyHashMap<Int, Execution> frames! = map.WyHashMap<Int, Execution>();
-    map.WyHashMap<Int, Bool> requested! = map.WyHashMap<Int, Bool>();
+    public list.ArrayList<(ir.Attribute, Int, Bool)> jobs! = list.ArrayList<(ir.Attribute, Int, Bool)>();
+    list.ArrayList<ir.Symbol> demands! = list.ArrayList<ir.Symbol>();
+    Int cursor! = 0;
+    // 尚未生成的局部区域先等待它自己的布局初值。
+    map.WyHashMap<Int, ir.Symbol> blockers! = map.WyHashMap<Int, ir.Symbol>();
 
-    public Void add(Self&! self, Preparation job) {
-        self.jobs.add(job);
-        self.queue.add(job is .value(_));
+    public Void add(Self&! self, ir.Attribute target, Int index, Bool nested) {
+        self.jobs.add((target, index, nested));
+        self.queue.add();
     }
 
-    public Void suspend(Self&! self, Int job, ir.Symbol symbol) {
-        self.queue.depend(job, value_key(symbol));
-        if (self.requested.has(symbol.index)) { return; }
-        self.requested.set(symbol.index, true);
-        self.add(.value(symbol));
+    public Void suspend(Self&! self, Int job, ir.Symbol? region, ir.Symbol symbol) {
+        self.queue.depend(job, UInt64(symbol.index));
+        if region is .some(key) { self.blockers.set(key.index, symbol); }
+        self.demands.add(symbol);
+    }
+
+    public Void registered(Self&! self, ir.Symbol symbol) { self.blockers.remove(symbol.index); }
+
+    public ir.Symbol? next(Self&! self) {
+        if (self.cursor >= self.demands.len()) { return null; }
+        _ key = self.demands.get(self.cursor);
+        if (!self.blockers.has(key.index)) { self.cursor += 1; }
+        return key;
+    }
+
+    /// 沿尚未物化的区域找到能求值的初值。超过未决区域数意味着登记本身成环。
+    public ir.Symbol? available(self, ir.Symbol symbol) {
+        _ key! = symbol;
+        Int remaining! = self.blockers.len();
+        while self.blockers.get(key.index) is .some(next) {
+            if (remaining == 0) { return null; }
+            remaining -= 1;
+            key = next$.get();
+        }
+        return key;
     }
 }
 
@@ -135,13 +149,16 @@ public struct Requests: Movable {
     /// 先认领再下降。命中时只恢复闭合值，当前任务按需为重定位分配逻辑地址。
     async Bool push(
         Self&! self, convert.Pipeline&! p, Int index, Execution&! frame,
-        diagnostic.DiagnosticStore&! diagnostics, sema.shapes.Table& layouts, ir.Location site
+        diagnostic.DiagnosticStore&! diagnostics, sema.shapes.Table& layouts, ir.Location site, Bool preparing = false
     ) {
         Root&! root = self.roots.mut_ref_at(index);
         ir.RequestAttempt? parent = if frame.stack.empty() { null }
             else { frame.stack.ref_at(frame.stack.len() - 1).ticket };
         _ claim = frame.shared.request(root.key, parent);
         if claim is .cycle {
+            if (preparing) {
+                return stages.report(diagnostics, site, "comptime_dependency_cycle", "recursive instance layout");
+            }
             UInt8[]& code = if root.deferred { "comptime_dependency_cycle" } else { "recursive_const_initializer" };
             return stages.report(diagnostics, site, code, "cyclic constant initializer");
         }
@@ -183,6 +200,7 @@ public struct Requests: Movable {
         }
         for Int i in 0..self.roots.len() { Self.collect(p, self.roots.ref_at(i).body$.ref(), calls$.mut_ref()); }
         _ schedule! = Schedule();
+        _ frame! = Execution(shared = p.resolution.shared.share());
         Int cursor! = 0;
         ir.Location? blocked! = null;
         while true {
@@ -195,56 +213,61 @@ public struct Requests: Movable {
                 guard program.templates.regions_for(p.ctx$.ref(), target, pending$.mut_ref()) is .some(parent)
                     else { continue; }
                 if (concrete && !checking) { self.instances.add(target); }
-                for index in pending.slice() { schedule.add(.instance(target, index, true)); }
-                schedule.add(.instance(target, parent, false));
+                for index in pending.slice() { schedule.add(target, index, true); }
+                schedule.add(target, parent, false);
             }
             guard schedule.queue.next() is .some(id) else {
-                // 先收齐真实调用，再检查其余默认表达式。两者共用去重表，后者不进入发射集合。
-                if (checks.empty() || !schedule.queue.idle()) { break; }
-                checking = true;
-                for check in checks.slice() { calls.add(check); }
-                checks.clear();
+                // 先处理当前帧的依赖，再开始其他初值。未登记区域的前置初值也继承当前生产凭据。
+                ir.Symbol? demand! = frame.waiting;
+                if (demand == null && frame.stack.empty()) { demand = schedule.next(); }
+                ir.Symbol? completed! = null;
+                if demand is .some(key) {
+                    guard schedule.available(key) is .some(symbol)
+                        && self.indices.get(symbol.index) is .some(found) else { break; }
+                    frame.waiting = null;
+                    if (!self.values.has(symbol.index) && !self.push(p, found$.get(), frame$.mut_ref(),
+                        diagnostics, bindings.layouts, blocked$.some(), true)) { return false; }
+                    completed = symbol;
+                } else if (!frame.stack.empty()) {
+                    _ depth = frame.stack.len();
+                    _ index = frame.stack.ref_at(depth - 1).index;
+                    while frame.stack.len() == depth && frame.waiting == null {
+                        if (!self.advance(p, program, bindings, frame$.mut_ref(), diagnostics, true)) { return false; }
+                    }
+                    completed = self.roots.ref_at(index).symbol;
+                } else {
+                    if (checks.empty() || !schedule.queue.idle()) { break; }
+                    checking = true;
+                    for check in checks.slice() { calls.add(check); }
+                    checks.clear();
+                    continue;
+                }
+                if completed is .some(symbol) && self.values.get(symbol.index) is .some(value) {
+                    program.templates.publish(symbol, value$.get());
+                    schedule.queue.wake(UInt64(symbol.index));
+                }
                 continue;
             }
             _ job = schedule.jobs.get(id);
-            if job is .value(key) {
-                guard self.indices.get(key.index) is .some(found) else {
-                    // 产生该值的区域本身也可能依赖布局。区域登记后再启动求值。
-                    schedule.queue.depend(id, region_key(key));
-                    continue;
-                }
-                _ index = found$.get();
-                _ frame! = schedule.frames.take(id) ?? Execution(shared = p.resolution.shared.share());
-                if (!self.evaluate_root(p, program, bindings, index, frame$.mut_ref(), diagnostics, true)) {
-                    return false;
-                }
-                if frame.waiting is .some(dependency) {
-                    schedule.suspend(id, dependency);
-                    schedule.frames.set(id, frame);
-                    continue;
-                }
-                guard self.values.get(key.index) is .some(value) else { return false; }
-                program.templates.publish(key, value$.get());
-                schedule.queue.wake(value_key(key));
-                continue;
-            }
-            guard job is .instance(target, region, nested) else { return false; }
+            _ target = job[0];
+            _ region = job[1];
+            _ nested = job[2];
             if program.templates.waiting(p.ctx$.mut_ref(), target, region) is .some(key) {
                 _ body = program.templates.get(region).body$.ref();
                 blocked = body.location(body.root());
-                schedule.suspend(id, key);
+                ir.Symbol? producer = if nested {
+                    program.templates.region_symbol(p.ctx$.ref(), target, region)
+                } else { null };
+                schedule.suspend(id, producer, key);
                 continue;
             }
-            if program.templates.validate(p.ctx$.mut_ref(), bindings, target, region) is .some(issue) {
+            ir.RequestAttempt? parent = if frame.stack.empty() { null }
+                else { frame.stack.ref_at(frame.stack.len() - 1).ticket };
+            if program.templates.prepare(p.ctx$.ref(), p.resolution$.ref(), bindings, target,
+                calls$.mut_ref(), checks$.mut_ref(), region, parent) is .some(issue) {
                 return stages.report(diagnostics, issue.location, issue.code, issue.code);
             }
-            if (!nested) {
-                if program.templates.dependencies(p.ctx$.ref(), p.resolution$.ref(), bindings, target, calls$.mut_ref(),
-                    checks$.mut_ref(), region) is .some(issue) {
-                    return stages.report(diagnostics, issue.location, issue.code, issue.code);
-                }
-                continue;
-            }
+            if (!nested) { continue; }
             _ source = program.templates.get(region).body$.ref();
             _ loc = source.location(source.root());
             guard program.plan(p, bindings, target, region)
@@ -263,9 +286,9 @@ public struct Requests: Movable {
             }
             Self.collect(p, body$.ref(), calls$.mut_ref());
             self.add(p.ctx$.ref(), sig, body, true);
-            schedule.queue.wake(region_key(func.symbol(p.ctx$.ref(), sig)$.some()));
+            schedule.registered(func.symbol(p.ctx$.ref(), sig)$.some());
         }
-        if (!schedule.queue.idle()) {
+        if (!schedule.queue.idle() || !frame.stack.empty()) {
             return stages.report(diagnostics, blocked$.some(), "comptime_dependency_cycle",
                 "recursive instance layout");
         }
@@ -275,17 +298,16 @@ public struct Requests: Movable {
     async Bool evaluate_root(
         Self&! self, convert.Pipeline&! p, reachability.Program&! program,
         sema.applications.Bindings&! bindings, Int index, Execution&! frame,
-        diagnostic.DiagnosticStore&! diagnostics, Bool preparing = false
+        diagnostic.DiagnosticStore&! diagnostics
     ) {
-        frame.waiting = null;
         if (self.values.has(self.roots.ref_at(index).symbol.index)) { return true; }
         if (frame.stack.empty()) {
             _ body = self.roots.ref_at(index).body$.ref();
             _ site = body.location(body.root());
             if (!self.push(p, index, frame, diagnostics, bindings.layouts, site)) { return false; }
         }
-        while !frame.stack.empty() && frame.waiting == null {
-            if (!self.advance(p, program, bindings, frame, diagnostics, preparing)) { return false; }
+        while !frame.stack.empty() {
+            if (!self.advance(p, program, bindings, frame, diagnostics, false)) { return false; }
         }
         return true;
     }
@@ -401,6 +423,10 @@ public struct Requests: Movable {
         }
         if preparing && program.templates.waiting(p.ctx$.mut_ref(), signature) is .some(key) {
             task.pass.remaining += 1;
+            if self.values.get(key.index) is .some(value) {
+                program.templates.publish(key, value$.get());
+                return true;
+            }
             frame.waiting = key;
             return true;
         }
