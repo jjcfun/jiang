@@ -21,7 +21,7 @@
 | AnalysisManager | 管理作用域索引和部分派生分析 | 类型匹配等索引仍由方言维护 |
 | RequestManager | `Resolution.shared` 负责签名认领与唤醒 | `evaluations.Requests` 仍协调布局重试和求值 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
-| 函数任务 | 函数体和部分待发布约束已独立 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
+| 函数任务 | 函数体、待发布约束和默认值依赖遍历由任务独占 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
 | 增量编译 | 同一解析图内可重建作用域索引与签名查询状态 | 跨编辑版本的局部失效和复用仍待验证 |
 
 三个名称相近的对象有不同职责。`sema.signatures.Requests` 提供语义查询，`evaluations.Requests` 管理求值根与结果，
@@ -90,14 +90,19 @@ Requests.prepare_signature → 本次推导使用的 Self 和签名类型
 ```text
 FunctionPass.run → FunctionTask.pending
     → verify_functions → Resolution.publish_definition
-        → 检查已有的默认值依赖和本批次内的环
+        → 锁外检查已发布的依赖和本批次内的环
+        → 锁内核对依赖版本
         → default_use + extension_call + obligation
 ```
 
 [函数任务](../../src/compiler/dialect/jiang/sema/functions.jiang)独占普通调用、隐式迭代、默认值、
 常量条件和存储要求。转换中途等待布局时，局部求值仍可使用已闭合的区域，外层函数批次随任务丢弃。
-[提交](../../src/compiler/dialect/jiang/sema/members.jiang)在图锁内先检查整批默认值依赖，再写入操作和索引。
+[提交](../../src/compiler/dialect/jiang/sema/members.jiang)只为默认表达式之间的依赖检查递归。
+任务按节点读取邻接边，在锁外维护访问集合和队列。追加嵌套依赖或重建索引会推进版本。
+提交和报告成环前都要核对版本。版本变化时保留任务数据，重新检查，不重复执行函数转换。
+无嵌套依赖的任务直接提交。独占重建索引时复用相同的可达性算法。
 [重试测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖同批成环、借用标记以及重试后的来源位置。
+跨域用例让两个任务连接两条依赖链，验证只有一个方向提交成功，重建后仍拒绝反向连接。
 扩展重选按选定调用点独立提交。类型准备产生的约束随各自的类型查询提交。
 本次提交边界是函数转换和 IR 验证完成，后续所有权检查仍可能报告错误。
 
@@ -105,8 +110,10 @@ FunctionPass.run → FunctionTask.pending
 
 [类型查询](../../src/compiler/dialect/jiang/sema/type_names.jiang)按别名和布局的嵌套深度记录泛型条件、
 句柄和枚举判别值要求。只有发生实例化的层才分配批次。别名绑定或布局闭合时提交本层要求。
-外层失败会丢弃剩余批次，再次查询可直接读取已完成的内层结果。扩展接收者收集完成后，
-[声明准备](../../src/compiler/dialect/jiang/sema/signatures.jiang)在锁外检查待验证条件，再提交新要求。
+外层失败会丢弃剩余批次，再次查询可直接读取已完成的内层结果。
+扩展接收者尚未齐备时，查询将实例键、可选作用域和使用位置作为 `jiang.sema.obligation` 的 `type_bound` 记录提交。
+[声明准备](../../src/compiler/dialect/jiang/sema/signatures.jiang)在接收者就绪后从解析图分批读取，锁外复核约束。
+复核产生的条件通过原有的约束传播流程处理。类型实参检查本身不会引入调用边或触发单态化。
 
 [记录构造](../../src/compiler/dialect/jiang/sema/functions.jiang)用独立的临时批次探测期望类型。
 实际构造的要求随函数任务提交。约束传播和索引恢复只读取已发布操作。
@@ -221,7 +228,7 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 冲突写入和索引重建。这里的身份校验只覆盖本轮追加式更新。
 
 **剩余偏差**　函数转换仍独占 Requests 中的类型绑定和布局准备。
-接收者尚未全部登记时，已完成类型的待验证条件仍暂存在 `Names.pending_bounds`。
+接收者收集阶段仍由声明准备任务独占。默认值依赖的版本覆盖整张依赖图，无关嵌套边也可能触发重查。
 方法和投影索引随解析图整体重建，尚未支持跨版本局部失效。
 约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。布局重试仍由求值模块协调，未接入 RequestManager 的跨任务认领和取消。
 core 和 LLVM 使用 PassManager，前端仍直接调用 FunctionPass。

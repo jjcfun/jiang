@@ -26,6 +26,7 @@ alias constraints = import "./constraints.jiang";
 alias aliases = import "./aliases.jiang";
 alias symbols = import "./symbols.jiang";
 alias string = import "../../../support/string.jiang";
+alias small = import "../../../support/small_vector.jiang";
 alias list = import "../../../support/list.jiang";
 
 Int verify_member(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
@@ -519,26 +520,69 @@ public struct Resolution: Movable, Sendable {
         });
     }
 
-    /// 同一任务的默认值依赖、调用点和约束在一次提交中可见。
-    public issues.Issue? publish_definition(self, ir.Context& ctx, checks.Definition&! task) {
-        if (task.defaults.empty() && task.sites.empty() && task.batch.items.empty()
-            && task.batch.requirements.items.empty()) { return null; }
-        return self.state.with_lock<issues.Issue?>({ [ctx, task] data =>
-            for Int i in 0..task.defaults.len() {
-                _ edge = task.defaults.get(i);
-                if (data.defaults.cyclic(edge.use, task.defaults.slice()[..i])) {
-                    UInt8[]& code = if edge.field { "recursive_field_initializer" }
-                        else { "recursive_parameter_default" };
-                    return issues.Issue(location = edge.site, code = code);
-                }
+    public Int check_count(self) {
+        return self.state.with_lock<Int>({ data => data.obligations.len() });
+    }
+
+    /// 本轮只追加约束，读取者各自保留游标。解析属性和验证语义时不再持有图锁。
+    public Void read_checks(
+        self, Int start, Int end, small.SmallVector<(ir.Attribute, ir.Location)>&! facts
+    ) {
+        facts.clear();
+        self.state.with_lock<Void>({ [start, end, facts] data =>
+            for Int i in start..end {
+                facts.add(data.obligations.get(data.graph.body$.ref(), i));
+                if (facts.len() == facts.capacity()) { break; }
             }
+        });
+    }
+
+    @life()
+    issues.Issue? check_defaults(self, calls.PendingDefault[]& edges) {
+        for Int i in 0..edges.length {
+            _ edge = edges[i];
+            if (!edge.use.nested) { continue; }
+            _ cyclic = calls.cyclic_default(edge.use, edges[..i], { [ref self] node, pending =>
+                self.state.with_lock<Void>({ [node, pending] data => data.defaults.enqueue(node, pending); });
+            });
+            if (!cyclic) { continue; }
+            UInt8[]& code = if edge.field { "recursive_field_initializer" }
+                else { "recursive_parameter_default" };
+            return issues.Issue(location = edge.site, code = code);
+        }
+        return null;
+    }
+
+    /// 只在依赖图未变时接受检查结果。失败和过期的尝试都保留任务的整批待发布数据。
+    Bool commit_definition(self, ir.Context& ctx, checks.Definition&! task, Int? revision) {
+        return self.state.with_lock<Bool>({ [ctx, task, revision] data =>
+            if revision is .some(expected) && expected != data.default_revision { return false; }
             for edge in task.defaults.slice() { data.append_default(ctx, edge.use, edge.site); }
             for site in task.sites.slice() { data.record_call(ctx, site); }
             data.publish_checks(ctx, task.batch$.mut_ref());
             task.defaults.clear();
             task.sites.clear();
-            null
+            true
         });
+    }
+
+    /// 同一任务的默认值依赖、调用点和约束在一次提交中可见。
+    public issues.Issue? publish_definition(self, ir.Context& ctx, checks.Definition&! task) {
+        if (task.defaults.empty() && task.sites.empty() && task.batch.items.empty()
+            && task.batch.requirements.items.empty()) { return null; }
+        if (!task.has_nested_defaults()) {
+            assert(self.commit_definition(ctx, task, null));
+            return null;
+        }
+        while true {
+            _ version = self.state.with_lock<Int>({ data => data.default_revision });
+            if self.check_defaults(task.defaults.slice()) is .some(issue) {
+                if self.state.with_lock<Bool>({ [version] data => data.default_revision == version }) { return issue; }
+                continue;
+            }
+            if (self.commit_definition(ctx, task, version)) { break; }
+        }
+        return null;
     }
 }
 
@@ -592,6 +636,8 @@ public struct Declarations: Movable, Sendable {
     ir.OperationName default_use;
     list.ArrayList<ir.Operation> sites! = list.ArrayList<ir.Operation>();
     map.WyHashMap<Int, Bool> owners! = map.WyHashMap<Int, Bool>();
+    // 只为能改变可达性的嵌套依赖和整图重建推进版本，避免普通调用互相触发重查。
+    Int default_revision! = 0;
     public calls.DefaultDependencies defaults! = calls.DefaultDependencies();
 
     public Void record_call(Self&! self, ir.Context& ctx, dispatch.Site site) {
@@ -609,8 +655,7 @@ public struct Declarations: Movable, Sendable {
     }
 
     public Bool record_default(Self&! self, ir.Context& ctx, calls.DefaultUse use, ir.Location loc) {
-        calls.PendingDefault[0] empty = [];
-        if (self.defaults.cyclic(use, empty[..])) { return false; }
+        if (self.defaults.cyclic(use)) { return false; }
         self.append_default(ctx, use, loc);
         return true;
     }
@@ -619,6 +664,7 @@ public struct Declarations: Movable, Sendable {
         _ key = use.encode(ctx, ctx.signature(self.default_use).dialect);
         if (self.defaults.contains(key)) { return; }
         self.defaults.insert_validated(key, use);
+        if (use.nested) { self.default_revision += 1; }
         ir.Attribute[1] attrs = [key];
         ir.Value[0] none = [];
         self.graph.body.append(ctx, self.graph.block, self.default_use, none[..], loc, attrs[..]);
@@ -840,6 +886,7 @@ public struct Declarations: Movable, Sendable {
         self.sites = sites;
         self.owners = owners;
         self.defaults = defaults;
+        self.default_revision += 1;
         self.obligations = obligations;
         self.projected = projected;
         self.methods = methods;
