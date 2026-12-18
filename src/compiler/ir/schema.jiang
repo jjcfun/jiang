@@ -95,6 +95,13 @@ public struct Signature: Copyable {
     public RawFn<Int, Context&, OperationName, Attribute[]&>? verifier;
 }
 
+UInt64 name_hash(Int owner, UInt8[]& text) {
+    hash.WyHasher h! = hash.WyHasher();
+    h.write(UInt64(owner));
+    h.write(text);
+    return h.finish();
+}
+
 struct Name: Movable {
     Int owner;
     std.String text;
@@ -152,13 +159,6 @@ struct SymbolStorage: Movable {
 
     map.WyHashMap<Int, Attribute> keys! = map.WyHashMap<Int, Attribute>();
 
-    UInt64 key(Int owner, UInt8[]& text) {
-        hash.WyHasher h! = hash.WyHasher();
-        h.write(UInt64(owner));
-        h.write(text);
-        return h.finish();
-    }
-
     Int first(self, UInt64 bucket) {
         return if self.heads.get(bucket) is .some(id) { id$.get() } else { -1 };
     }
@@ -178,7 +178,7 @@ struct SymbolStorage: Movable {
     ) {
         if (text.length == 0) { return null; }
         _ owner = if scope is .some(parent) { parent.index + 1 } else { 0 };
-        _ bucket = Self.key(owner, text);
+        _ bucket = name_hash(owner, text);
         _ prior = self.first(bucket);
         if self.find_symbol(prior, owner, text) is .some(found) {
             if (reuse && self.identity_key(found) == identity) { return found; }
@@ -192,11 +192,6 @@ struct SymbolStorage: Movable {
         if identity is .some(attr) { self.keys.set(id, attr); }
         self.heads.set(bucket, id);
         return Symbol(index = id);
-    }
-
-    public Symbol? lookup(self, Symbol? scope, UInt8[]& text) {
-        _ owner = if scope is .some(parent) { parent.index + 1 } else { 0 };
-        return self.find_symbol(self.first(Self.key(owner, text)), owner, text);
     }
 
     public Symbol? scope(self, Symbol symbol) {
@@ -216,7 +211,7 @@ struct SymbolStorage: Movable {
 unsafe extend SymbolStorage: Sendable;
 
 /// 读写使用同一把表锁，锁内不请求其他表，也不执行方言回调。
-public struct SymbolTable: Movable, Sendable {
+struct SymbolPool: Movable, Sendable {
     Mutex<SymbolStorage>^ storage;
 
     public init(self) { self.storage = new Mutex<SymbolStorage>(SymbolStorage()); }
@@ -229,10 +224,6 @@ public struct SymbolTable: Movable, Sendable {
 
     Bool contains(self, Symbol symbol) {
         return self.storage.with_lock({ [symbol] data => data.entries.has(symbol.index) });
-    }
-
-    public Symbol? lookup(self, Symbol? scope, UInt8[]& text) {
-        return self.storage.with_lock({ [scope, text] data => data.lookup(scope, text) });
     }
 
     public Symbol? scope(self, Symbol symbol) {
@@ -256,18 +247,16 @@ public struct SymbolTable: Movable, Sendable {
 
 /// 工作域只共享符号登记能力，无需取得整个 IR 上下文的可变借用。
 public struct SymbolInterner: Movable, Sendable {
-    SymbolTable symbols = SymbolTable();
-    SymbolTable generated = SymbolTable();
+    SymbolPool symbols = SymbolPool();
+    SymbolPool generated = SymbolPool();
     Atomic<Int> counter = Atomic<Int>(0);
 
-    /// 查名只需借用符号表。声明与读取仍由同一个上下文管理生命周期。
-    public SymbolTable& symbol_table(self) { return self.symbols$.ref(); }
-
-    public Symbol? declare(self, Symbol? scope, UInt8[]& name) {
+    /// 仅首次驻留成功，供并发任务判断谁创建了身份。声明是否存在由所在 IR 作用域决定。
+    public Symbol? try_intern(self, Symbol? scope, UInt8[]& name) {
         return self.symbols.insert(self.counter$.ref(), scope, name, null, false);
     }
 
-    /// 重复驻留只复用作用域和名称。源码重名仍由 declare 拒绝。
+    /// 同一作用域和名称可在多版 IR 间复用身份。
     public Symbol? intern_symbol(self, Symbol? scope, UInt8[]& name) {
         return self.symbols.insert(self.counter$.ref(), scope, name, null, true);
     }
@@ -277,9 +266,9 @@ public struct SymbolInterner: Movable, Sendable {
         return self.generated.insert(self.counter$.ref(), scope, name, identity, true);
     }
 
-    public SymbolTable& derived_symbols(self) { return self.generated$.ref(); }
+    public Bool is_derived(self, Symbol symbol) { return self.generated.contains(symbol); }
 
-    SymbolTable& table_for(self, Symbol symbol) {
+    SymbolPool& table_for(self, Symbol symbol) {
         if (self.generated.contains(symbol)) { return self.generated$.ref(); }
         return self.symbols$.ref();
     }
@@ -289,7 +278,6 @@ public struct SymbolInterner: Movable, Sendable {
         return self.generated.identity_key(symbol);
     }
 
-    public Symbol? lookup(self, Symbol? scope, UInt8[]& name) { return self.symbols.lookup(scope, name); }
 
     public Symbol? scope(self, Symbol symbol) { return self.table_for(symbol).scope(symbol); }
 
@@ -323,6 +311,7 @@ struct Instances: Movable {
     list.ArrayList<Name> names!;
     list.ArrayList<Instance> entries!;
     map.WyHashMap<Int, Attribute> bodies! = map.WyHashMap<Int, Attribute>();
+    InternIndex spellings! = InternIndex();
     InternIndex lookup! = InternIndex();
     // 每条参数序列连续存放，页满后只追加新页。页目录搬迁不会改变已发布切片的地址。
     list.ArrayList<list.ArrayList<Parameter>> pages!;
@@ -333,19 +322,45 @@ struct Instances: Movable {
         self.pages = list.ArrayList<list.ArrayList<Parameter>>();
     }
 
+    Int? spelling(self, UInt64 bucket, Dialect dialect, UInt8[]& name) {
+        _ i! = self.spellings.first(bucket);
+        while i >= 0 {
+            _ item = self.names.ref_at(i);
+            if (item.owner == dialect.index && string.equal(name, item.text.bytes())) { return i; }
+            i = self.spellings.previous.get(i);
+        }
+        return null;
+    }
+
     Int get_or_add(Self&! self, Dialect dialect, UInt8[]& name, Parameter[]& args) {
-        Int key = intern(self.names$.mut_ref(), dialect.index, name);
+        _ bucket = name_hash(dialect.index, name);
+        if self.spelling(bucket, dialect, name) is .some(key) { return self.get_or_add(key, args); }
+        _ key = self.names.len();
+        self.names.add(Name(owner = dialect.index, text = std.String.from_valid_utf8(name)));
+        self.spellings.add(bucket);
         return self.get_or_add(key, args);
     }
 
-    Int get_or_add(Self&! self, Int key, Parameter[]& args) {
-        _ bucket = instance_key(key, args);
+    Int? instance(self, UInt64 bucket, Int key, Parameter[]& args) {
         Int i! = self.lookup.first(bucket);
         while i >= 0 {
             Instance row = self.entries.get(i);
             if (row.name == key && row.count == args.length && self.same(row, args)) { return i; }
             i = self.lookup.previous.get(i);
         }
+        return null;
+    }
+
+    Attribute? find_name(self, Dialect dialect, UInt8[]& name) {
+        Parameter[0] empty = [];
+        guard self.spelling(name_hash(dialect.index, name), dialect, name) is .some(key)
+            && self.instance(instance_key(key, empty[..]), key, empty[..]) is .some(id) else { return null; }
+        return Attribute(index = id);
+    }
+
+    Int get_or_add(Self&! self, Int key, Parameter[]& args) {
+        _ bucket = instance_key(key, args);
+        if self.instance(bucket, key, args) is .some(found) { return found; }
         _ row = self.store(key, args);
         Int index = self.entries.len();
         self.entries.add(row);
@@ -408,6 +423,11 @@ public struct Interner: Movable, Sendable {
     public Attribute attribute(self, Dialect dialect, UInt8[]& name, Parameter[]& args) {
         _ id = self.attributes.with_lock<Int>({ [dialect, name, args] data => data.get_or_add(dialect, name, args) });
         return Attribute(index = id);
+    }
+
+    /// 查找已驻留的无参名称属性。未命中不创建名字或属性。
+    public Attribute? find_name(self, Dialect dialect, UInt8[]& name) {
+        return self.attributes.with_lock<Attribute?>({ [dialect, name] data => data.find_name(dialect, name) });
     }
 
     /// 具名类型以声明身份驻留，定义单独发布。重复发布只接受同一份定义。
@@ -538,13 +558,6 @@ public struct Context: Movable {
     public Parameter[]& arguments(self, Attribute attr) { return self.values.arguments(attr); }
 
     public SymbolInterner& symbol_interner(self) { return self.symbol_ids$.ref(); }
-    public SymbolTable& symbol_table(self) { return self.symbol_ids.symbol_table(); }
-    public SymbolTable& derived_symbols(self) { return self.symbol_ids.derived_symbols(); }
-
-    public Symbol? declare(self, Symbol? scope, UInt8[]& name) {
-        return self.symbol_ids.declare(scope, name);
-    }
-
     public Symbol? intern_symbol(self, Symbol? scope, UInt8[]& name) {
         return self.symbol_ids.intern_symbol(scope, name);
     }
@@ -554,7 +567,6 @@ public struct Context: Movable {
     }
 
     public Attribute? symbol_key(self, Symbol symbol) { return self.symbol_ids.symbol_key(symbol); }
-    public Symbol? lookup(self, Symbol? scope, UInt8[]& name) { return self.symbol_ids.lookup(scope, name); }
     public Symbol? scope(self, Symbol symbol) { return self.symbol_ids.scope(symbol); }
 
     /// 按方言和名字取回已注册的原型，不受后续签名特化的影响。

@@ -1075,7 +1075,7 @@ build/rebuild-0.7/dev/bin/jiangc --dump-syntax test/rebuild/run/direct_ir_forwar
 [泛型约束](../../src/compiler/dialect/jiang/sema/requirements.jiang)由 `jiang.sema` 查询和比较。
 [Driver](../../src/compiler/rebuild/driver.jiang) 选择转换目标，持有 IR 上下文和可达程序。
 Driver 按目标请求签名、指定函数或完整模块。完整模块持续处理函数体与枚举判别式，直到不再产生新请求。
-声明索引、函数体、泛型登记表与求值缓存分别创建。[语义查询](../../src/compiler/rebuild/queries.jiang)借用这些数据。
+声明索引、函数体、泛型登记表与求值缓存分别创建。语义查询（旧版 `1e91ba84:queries.jiang`）借用这些数据。
 声明收集和函数体构造仍集中在查询实现中，尚未完全迁入方言。
 [LLVM 转换和校验](../../src/compiler/rebuild/stages.jiang)由方言转储和运行期发射共用。
 调用通过签名引用被调函数，函数体拥有各自的 SSA 值。操作按目标逐级转换，
@@ -1119,7 +1119,7 @@ Driver 按目标请求签名、指定函数或完整模块。完整模块持续�
 `jiang.sema.comptime` 表示独立的强制求值请求，下降到匿名的 `core.func.initializer` 后执行。
 普通函数不必再生成一套编译期专用指令。
 
-当前[语义查询](../../src/compiler/rebuild/queries.jiang)处理常量依赖、按需加载被调函数、静态地址与诊断。
+当前语义查询（旧版 `1e91ba84:queries.jiang`）处理常量依赖、按需加载被调函数、静态地址与诊断。
 [求值 Pass](../../src/compiler/rebuild/evaluate.jiang)内部按基本块执行操作。每次调用有独立的
 SSA 值表和续接位置，一次求值共享逻辑地址空间、字段池和步数额度。帧仅记录被调函数体的索引，
 查询可能扩容的缓存时重新取得借用。返回到静态常量池的内容必须可以重新物化。
@@ -1253,9 +1253,9 @@ done
   用 `selected_module` 记录目标，登记新增声明并更新扩展可见范围。队列停滞时直接报告挂起的诊断。
   常量求值和字段布局的递归检查继续由前端驱动。
   `convert_partial` 可以暂留没有规则的原始操作，规则生成的操作必须合法化。进入 Core 和 LLVM 仍用完整转换。
-- [文件加载器](../../src/compiler/rebuild/modules.jiang)按导入方所在目录解析文件，按规范路径去重。
+- 文件加载器（旧版 `1e91ba84:modules.jiang`）按导入方所在目录解析文件，按规范路径去重。
   每批先收集静态导入图，再登记新增模块的声明和签名，因此文件导入环可以调用彼此的函数。
-  [模块名称空间](../../src/compiler/rebuild/names.jiang)使用 IR 符号作用域。限定路径逐段检查可见性，
+  模块名称空间（旧版 `1e91ba84:names.jiang`）使用 IR 符号作用域。限定路径逐段检查可见性，
   支持默认文件名、显式别名、声明别名、公开转导出和通配导入。转导出保留原声明身份，
   通配路径重复引用同一声明时去重，同名不同声明报错。见[模块调用](../../test/rebuild/run/module_calls.jiang)
   和[文件环](../../test/rebuild/run/module_cycle.jiang)。
@@ -1271,9 +1271,9 @@ done
 - `--function` 可以从入口按公开路径选择函数。
   每次重新加载所有可达文件，签名变化会重新检查调用方。尚未接入持久化缓存。
   `main` 必须直接声明在入口文件内。
-- 传入目录时，[配置读取](../../src/compiler/rebuild/manifest.jiang)遍历内置 `#package` 或
+- 传入目录时，配置读取（旧版 `1e91ba84:manifest.jiang`）遍历内置 `#package` 或
   `#jiang.package` 生成的 AST，读取静态包名、版本、类型、入口及具名依赖。
-  [包加载器](../../src/compiler/rebuild/packages.jiang)按规范目录登记包，在加载配置时检查依赖环，
+  包加载器（旧版 `1e91ba84:packages.jiang`）按规范目录登记包，在加载配置时检查依赖环，
   源码使用依赖时才读取其入口。裸名字仅查所属包显式声明的依赖。不同目录里的同名包可以用别名区分，
   多个别名指向同一目录时共享声明及存储。版本字段用于记录和校验，依赖由本地路径指定。
   见[多版本共存测试](../../test/rebuild/run/package_versions/main.jiang)。
@@ -1281,7 +1281,7 @@ done
   可以引用宿主包的普通文件。外部文件只能通过入口访问目录模块，不能越过中间包直接导入内部源码。
   同时检查规范化的书写路径与符号链接指向的实际路径。配置和入口不能互相替代。
   尚未支持计算配置字段、读取 `package.info`、加载语言提供器及生成任务。
-- [结构体声明](../../src/compiler/rebuild/records.jiang)先登记符号再按值解析字段，拒绝递归布局。
+- 结构体声明（旧版 `1e91ba84:records.jiang`）先登记符号再按值解析字段，拒绝递归布局。
   条件导入可以提供签名和字段所需的类型。每轮先发布已知签名供条件求值，导入后再补齐其余声明。
   [公共聚合方言](../../src/compiler/dialect/core/aggregate/aggregate.jiang)以声明符号和有序字段类型
   标识记录，验证构造实参、字段索引和结果类型。字段名、默认值及可见性由 Jiang 解析。
@@ -1334,7 +1334,7 @@ done
   [指定终点的截取](../../test/rebuild/fail/owned_slice_cut.jiang)不能凭原序列的哨兵为新末尾作保证。
   `slice_length` 取逻辑长度，`slice_index` 返回元素位置。各操作依次转为
   `core.mem` 和 `llvm` 的同名操作。宿主 LLVM 使用 `{ ptr, i64 }`，编译期求值保存存储单元、偏移和长度。
-  [编译会话的常量池](../../src/compiler/rebuild/constants.jiang)在导出只读切片时把求值器地址换成静态路径。
+  编译会话的常量池（旧版 `1e91ba84:constants.jiang`）在导出只读切片时把求值器地址换成静态路径。
   再次构图复用取址、数组借用和截取操作。[元素借用](ownership.md#切片元素中的借用)的来源关系由所有权方言保存。
   对区间按无符号数检查 `起点 ≤ 终点 ≤ 长度`。数组与切片允许在下标等于长度时读取已声明的哨兵。
   写入、安全借用和遍历只涉及逻辑元素。取裸地址可以到达尾后。
@@ -1368,7 +1368,7 @@ done
   和所属存储。不可变绑定需要取址时，物化位置跟随原绑定。借用分析沿使用链检查来源是否已离开作用域。
   引用槽的版本活跃性检查是否越过作用域边界，避免[下一轮循环](../../test/rebuild/fail/capture_iteration.jiang)
   继续读取上一轮的局部借用。
-- [契约解析](../../src/compiler/rebuild/lifetimes.jiang)在声明上查找[元组位置名](../../test/rebuild/run/product_named.jiang)，
+- 契约解析（旧版 `1e91ba84:lifetimes.jiang`）在声明上查找[元组位置名](../../test/rebuild/run/product_named.jiang)，
   输出按公开位置绑定的来源。定长数组对外使用元素的生命周期形状，函数体内为各个下标分别跟踪写入。
   泛型数组的下标操作保留源码中的字面量位置。变量下标即使被常量传播也按动态访问处理。
   当未定长度使写入可能保留旧借用，且该借用可能逃逸时，沿调用边取得具体长度并复核。
@@ -1481,7 +1481,7 @@ done
 - 普通运算与复合赋值在操作数定型后共用 [jiang.sema 运算规则](../../src/compiler/dialect/jiang/sema/operators.jiang)。
   前端处理求值顺序和字面量上下文。方言判断类型兼容性，选择整数、浮点、指针或标签操作。
   整数加减乘在特化后再次校验输入与结果类型。判空和重载匹配共享裸指针及可选值规则。
-- 普通运算和复合赋值共用[整数运算检查](../../src/compiler/rebuild/integer.jiang)。移位量可与左值
+- 普通运算和复合赋值共用整数运算检查（旧版 `1e91ba84:integer.jiang`）。移位量可与左值
   不同宽，检查原始值后才转换。当前新入口对除零、有符号最小值除以或取余于 -1、负位移和
   超出位宽的移位生成显式陷阱。检查位于实际求值路径，短路跳过的操作数不会触发检查。
   这一运行时策略仍待语言层确认。
@@ -1551,7 +1551,7 @@ done
 - [空值合并](../../test/rebuild/run/optional_coalesce.jiang)只在空值路径执行备用表达式。
   [可选链](../../test/rebuild/run/optional_chain.jiang)只在有值路径读取字段、计算数组下标、提取元组元素或调用只读方法。
   强制解包失败时执行陷阱，编译期报告 `comptime_inactive_payload`。
-  [相等比较](../../src/compiler/rebuild/equality.jiang)沿只读位置访问记录、元组、定长数组和可选值。
+  相等比较（旧版 `1e91ba84:equality.jiang`）沿只读位置访问记录、元组、定长数组和可选值。
   两个可选值先比较判别位，再逐层比较活动载荷。`T?` 与 `T` 比较时，有值分支可调用 `T` 的 `equal`。
   已有位置保留所有权，独立临时值在比较后逆序清理。
   若共享借用只用于[内建标量比较](../../test/rebuild/run/specialization_scalar_equal.jiang)，实例可复用模板证明。
@@ -1720,9 +1720,9 @@ IR 框架提供会话内的方言登记与函数体构造。
   SSACFG 验证支配关系、终止操作和后继实参。Graph 最多有一个块，允许反馈边，
   不要求终止操作。两者都禁止隐式跨区域捕获。
 - **参数与身份**。类型和属性分别按方言、名称及有序参数驻留。参数可以是整数、
-  类型、符号或已驻留的属性。[符号表](../../test/compiler/ir/framework/run/symbol_table.jiang)按直接作用域
-  和名称字节查找，由语言决定是否继续向外搜索。声明顺序决定编号。模块和成员查找只借用
-  `SymbolTable&`，查询不写缓存。源码通过 `declare` 拒绝重名，可重复登记的声明使用 `intern_symbol`。
+  类型、符号或已驻留的属性。[符号驻留](../../test/compiler/ir/framework/run/symbol_table.jiang)按直接作用域和名称分配身份。
+  [作用域索引](../../test/compiler/ir/framework/run/symbol_scopes.jiang)由 `AnalysisManager` 管理。
+  声明发布时更新当前块，查名只读已发布的索引。重名、可见性和重载顺序以当前 IR 为准。
   [生成符号](../../test/compiler/ir/framework/run/derived_symbols.jiang)通过 `derived_symbol` 在独立表中驻留，
   泛型实例、静态字节、嵌套区域和内部字符标签不会遮蔽同名声明。两表共享会话编号，
   [跨域符号登记](../../test/compiler/ir/framework/run/symbol_concurrency.jiang)只需借用 `SymbolInterner&`。
@@ -1802,9 +1802,9 @@ IR 框架提供会话内的方言登记与函数体构造。
 不重新扫描形参列表。行内 Trait 约束由 `jiang.syntax.bounds` 按顺序保存路径、正负和源码位置。
 行内关联项的名称和位置保存在 `jiang.syntax.arguments` 中。先合并所有 Trait，再按各自的作用域查找关联项。
 独立的字面量直接保存在实参属性中，数字保留原文，字符和普通字符串保存解码内容。
-[字面量转换](../../src/compiler/rebuild/literals.jiang)按关联常量的目标类型检查取值范围。
+字面量转换（旧版 `1e91ba84:literals.jiang`）按关联常量的目标类型检查取值范围。
 其余关联项右值、常量类型和独立的 `where` 子句仍由前端解析。
-[`generics.Checked`](../../src/compiler/rebuild/generics.jiang) 保存已检查的定义及借用、字段和名义布局等检查结果。
+`generics.Checked`（旧版 `1e91ba84:generics.jiang`） 保存已检查的定义及借用、字段和名义布局等检查结果。
 其中 `definition` 字段的类型是 [`sema.specialization.Definition`](../../src/compiler/dialect/jiang/sema/specialization.jiang)。
 通过 `checked.definition.body` 取得特化前的 `ir.Body`。每个实例在副本上进行替换。
 [`core.generic.Elaboration`](../../src/compiler/dialect/core/generic/elaboration.jiang) 按实例保存绑定和待答复的请求。
@@ -1894,7 +1894,7 @@ Jiang 的函数、调用、常量读取和 Trait 选择目前仍使用 `jiang.se
 不可移动值或模板无法确定清理顺序时仍可能从 AST 重建。
 仅用于布局的类型实参不引入上述值传递义务。
 
-0.7 重建入口已支持[独立泛型函数](../../src/compiler/rebuild/generics.jiang)的显式类型与常量实参、
+0.7 重建入口已支持独立泛型函数（旧版 `1e91ba84:generics.jiang`）的显式类型与常量实参、
 从值实参和返回上下文推导、内建移动与复制约束。形参符号隶属于声明。
 [参数绑定](../../src/compiler/dialect/core/generic/application.jiang)使用 `#core.generic.declaration` 记录定义身份和形参。
 类型形参引用声明下的符号，值形参携带类型和符号。`#core.generic.arguments` 按声明顺序记录类型和带类型的值。
@@ -2040,7 +2040,7 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 标量使用内建操作，显式实现的记录调用用户方法。
 聚合内部按存储结构比较，普通记录的结构比较能力不会自动满足 `Equatable` 约束。
 
-[用户声明的 Trait](../../src/compiler/rebuild/traits.jiang) 以声明符号标识。类型和形参的正向约束
+用户声明的 Trait（旧版 `1e91ba84:traits.jiang`） 以声明符号标识。类型和形参的正向约束
 包含所有父项，[菱形继承](../../test/rebuild/run/trait_diamond.jiang)只保留一份共同需求。
 负约束排除指定的 Trait，允许单独实现它的父项。模块别名不创建新身份。
 类型必须显式声明实现，方法签名、接收者权限和返回借用契约在替换 `Self` 后比较。
@@ -2063,7 +2063,7 @@ Trait 需求签名沿用同一替换顺序，允许按需创建实例。参数�
 参与实例身份，[同内容的静态后缀](../../test/rebuild/run/where_shape_suffix.jiang)可复用字面量实例。
 裸数组和错误联合可供类型匹配。裸指针保留目标类型身份，传递地址可用，读写、下标和切片要求元素具有布局。
 
-[用户扩展](../../src/compiler/rebuild/extensions.jiang)各自拥有成员作用域。普通扩展仅在声明模块中可见，
+用户扩展（旧版 `1e91ba84:extensions.jiang`）各自拥有成员作用域。普通扩展仅在声明模块中可见，
 公开扩展可由[公开导入转发](../../test/rebuild/run/extension_transitive.jiang)，成员另行检查访问权限。
 泛型扩展从接收者推导类型实参，核对完整目标类型和约束后，再绑定[方法自己的形参](../../test/rebuild/run/extension_generic.jiang)。
 [适用的候选](../../test/rebuild/run/extension_priority.jiang)依次优先选固有成员、具体扩展、泛型扩展。

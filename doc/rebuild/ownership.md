@@ -418,7 +418,7 @@
 
 ## 元组与定长数组
 
-[契约解析器](../../src/compiler/rebuild/lifetimes.jiang)在参数的类型语法上解析 `input.pair.x`。
+契约解析器（旧版 `1e91ba84:lifetimes.jiang`）在参数的类型语法上解析 `input.pair.x`。
 名称不参与 IR 类型身份，因此两个相同布局的元组可以使用不同的名字。没有借用的元素不占公开位置。
 选中子元组时，整个区间按声明顺序对应返回位置。记录的约束随布局平移到所在元素，兄弟元素互不影响。
 
@@ -458,7 +458,7 @@
 移动、重借用和[再次截取](../../test/rebuild/fail/slice_write_range.jiang)从当前存储读取内部来源，
 避免把创建视图时的字段当成当前值。[空数组](../../test/rebuild/run/slice_write_empty.jiang)没有元素写回目标。
 
-[常量池](../../src/compiler/rebuild/constants.jiang)允许导出只读切片以及含有此类切片的记录、元组和数组。
+常量池（旧版 `1e91ba84:constants.jiang`）允许导出只读切片以及含有此类切片的记录、元组和数组。
 常量保存声明、字段与下标路径、起点和长度。下次求值按路径恢复只读地址，静态初值直接生成 LLVM 常量表达式。
 [嵌套视图](../../test/rebuild/run/slice_leaf_nested.jiang)每一层的偏移都以自己的元素为单位。
 运行期全局数组、局部数组和变体载荷的地址不能作为常量切片的根。

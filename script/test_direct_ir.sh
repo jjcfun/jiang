@@ -16,12 +16,14 @@ if [ "$(uname -s)" = Darwin ]; then jiang_ensure_build_helper; fi
 check_isolated_frontend() (
   isolated="$work/isolated"
   mkdir "$isolated"
-  tar --exclude=src/compiler/syntax --exclude=src/compiler/rebuild/queries.jiang \
-    --exclude=src/compiler/rebuild/modules.jiang --exclude=src/compiler/context.jiang \
+  tar --exclude=src/compiler/syntax \
+    --exclude=src/compiler/context.jiang \
     -cf - package.jiang src/compiler src/std src/lang/doc/scan.jiang | tar -xf - -C "$isolated"
   cd "$isolated"
   test ! -e src/compiler/syntax
   test ! -e src/compiler/rebuild/queries.jiang
+  test ! -e src/compiler/rebuild/names.jiang
+  test ! -e src/compiler/rebuild/modules.jiang
   "$BOOTSTRAP_BIN" --check src/compiler/rebuild.jiang
 )
 
