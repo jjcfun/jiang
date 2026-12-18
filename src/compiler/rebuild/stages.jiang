@@ -707,19 +707,112 @@ public struct StaticData: Movable {
     }
 }
 
+/// 可达性确定后转换表只读。每个任务独占函数体和 Pass 的分析缓存。
+public struct Lowered: Movable, Sendable {
+    public ir.Body body;
+    public ir.Issue? issue;
+}
+
+struct LLVMRoots: Copyable, Sendable {
+    ir.OperationName function;
+    ir.OperationName global;
+    ir.OperationName target_function;
+    ir.OperationName target_global;
+
+    LLVMRoots from_pipeline(convert.Pipeline& p) {
+        return LLVMRoots(function = p.functions.func, global = p.memory.globals.global,
+            target_function = p.target.functions.func, target_global = p.target.memory.globals.global);
+    }
+
+    async ir.Issue? apply(
+        self, ir.Context& ctx, ir.RequestManager& shared, ir.ConversionTarget& target, ir.Body&! body
+    ) {
+        _ passes! = ir.PassManager();
+        if (body.name(body.root()) == self.global) { passes.convert(self.global, self.target_global, target); }
+        else { passes.convert(self.function, self.target_function, target); }
+        return passes.run(ctx, body, shared);
+    }
+}
+
+/// 按操作数合并相邻的小函数。单个大函数仍由一个任务独占。
+list.ArrayList<ir.Body> take_group(list.ArrayList<ir.Body?>&! input, Int budget) {
+    _ group! = list.ArrayList<ir.Body>();
+    Int cost! = 0;
+    while !input.empty() && cost < budget {
+        _ body = input.pop()$.some();
+        cost += body.operation_count();
+        group.add(body);
+    }
+    return group;
+}
+
+@life()
+async list.ArrayList<Lowered> lower_group(
+    LLVMRoots roots, ir.Context& ctx, ir.RequestManager& shared, ir.ConversionTarget& target,
+    list.ArrayList<ir.Body> group!
+) {
+    _ output! = list.ArrayList<Lowered>(group.len());
+    while !group.empty() {
+        _ body! = group.pop();
+        _ issue = roots.apply(ctx, shared, target, body$.mut_ref());
+        _ item = Lowered(body = body, issue = issue);
+        output.add(item);
+    }
+    return output;
+}
+
+/// 逆序收回整批任务，调用方按定义顺序取出并报告错误。任务不借用 Program 或诊断存储。
+@life()
+public async list.ArrayList<Lowered> lower_batch(
+    convert.Pipeline& p, list.ArrayList<ir.Body?>&! input, Int limit, Int budget = 128
+) {
+    assert(limit > 0 && budget > 0 && !input.empty());
+    return convert_batch(p.ctx$.ref(), p.resolution.shared$.ref(), p.to_llvm$.ref(), LLVMRoots.from_pipeline(p),
+        input, limit, budget);
+}
+
+@life()
+async list.ArrayList<Lowered> convert_batch(
+    ir.Context& ctx, ir.RequestManager& shared, ir.ConversionTarget& target, LLVMRoots roots,
+    list.ArrayList<ir.Body?>&! input, Int limit, Int budget
+) {
+    _ pending! = list.ArrayList<Task<list.ArrayList<Lowered>>^>();
+    Int count! = 0;
+    while !input.empty() && pending.len() < limit {
+        _ group = take_group(input, budget);
+        // 同一预算内挤入许多短函数时，跨域交接与签名检查的开销超过了并行收益。
+        if (pending.empty() && (limit == 1 || input.empty() || group.len() >= 16)) {
+            return lower_group(roots, ctx, shared, target, group);
+        }
+        count += group.len();
+        Task<list.ArrayList<Lowered>>^ worker = new Task(domain = domains.worker) {
+            [ctx, shared, target, roots, group] => lower_group(roots, ctx, shared, target, group)
+        };
+        pending.add(worker);
+    }
+    _ output! = list.ArrayList<Lowered>(count);
+    while !pending.empty() {
+        _ task = pending.pop();
+        output.append_all(task.await());
+    }
+    return output;
+}
+
 public async Bool lower_llvm(
     convert.Pipeline& p, ir.Body&! body, diagnostic.DiagnosticStore&! diagnostics
 ) {
-    _ loc = body.location(body.root());
-    _ passes! = ir.PassManager();
-    if (body.name(body.root()) == p.memory.globals.global) {
-        passes.convert(p.memory.globals.global, p.target.memory.globals.global, p.to_llvm$.ref());
-    } else {
-        passes.convert(p.functions.func, p.target.functions.func, p.to_llvm$.ref());
-    }
-    if passes.run(p.ctx$.ref(), body, p.resolution.shared$.ref()) is .some(issue) {
+    _ roots = LLVMRoots.from_pipeline(p);
+    _ failure = roots.apply(p.ctx$.ref(), p.resolution.shared$.ref(), p.to_llvm$.ref(), body);
+    return verify_llvm(p, body, failure, diagnostics);
+}
+
+public Bool verify_llvm(
+    convert.Pipeline& p, ir.Body& body, ir.Issue? failure, diagnostic.DiagnosticStore&! diagnostics
+) {
+    if failure is .some(issue) {
         return report(diagnostics, issue.location, "llvm_conversion_failed", "cannot lower to LLVM operations");
     }
+    _ loc = body.location(body.root());
     if (body.name(body.root()) == p.target.memory.globals.global) {
         if (!p.target.memory.globals.matches(p.ctx$.ref(), body, p.target.functions.ret)) {
             return report(diagnostics, loc, "invalid_global", "invalid LLVM global");

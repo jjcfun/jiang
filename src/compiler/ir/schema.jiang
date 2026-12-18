@@ -51,7 +51,7 @@ public enum Parameter: Copyable, Equatable, Sendable {
     }
 }
 
-public enum RegionKind {
+public enum RegionKind: Copyable, Sendable {
     ssa_cfg,
     graph,
 }
@@ -69,7 +69,7 @@ public struct Location: Copyable, Sendable {
     public Int length;
 }
 
-public enum Behavior {
+public enum Behavior: Copyable, Sendable {
     pure,
     effectful,
     terminator,
@@ -78,7 +78,7 @@ public enum Behavior {
 /// 方言从操作属性中提取规范名称。允许同一操作族中的匿名项返回 null。
 public alias SymbolName = RawFn<Attribute?, Context&, Attribute[]&>;
 
-public struct Signature: Copyable {
+public struct Signature: Copyable, Sendable {
     public Bool symbol_table;
     public SymbolName? symbol_name;
     public Int family;
@@ -128,7 +128,7 @@ Int intern(list.ArrayList<Name>&! names, Int owner, UInt8[]& text) {
 }
 
 /// 索引只筛选候选项。编号由原表的插入顺序决定，冲突时仍比较完整结构。
-struct InternIndex: Movable {
+struct InternIndex: Movable, Sendable {
     map.WyHashMap<UInt64, Int> heads! = map.WyHashMap<UInt64, Int>();
     list.ArrayList<Int> previous! = list.ArrayList<Int>();
 
@@ -302,7 +302,7 @@ UInt64 instance_key(Int name, Parameter[]& args) {
     return h.finish();
 }
 
-struct Instance: Copyable {
+struct Instance: Copyable, Sendable {
     Int name;
     Int page;
     Int start;
@@ -310,7 +310,7 @@ struct Instance: Copyable {
 }
 
 /// 类型和属性使用不同的身份空间，共用同一套结构化驻留逻辑。
-struct Instances: Movable {
+struct Instances: Movable, Sendable {
     list.ArrayList<Name> names!;
     list.ArrayList<Instance> entries!;
     map.WyHashMap<Int, Attribute> bodies! = map.WyHashMap<Int, Attribute>();
@@ -404,9 +404,6 @@ struct Instances: Movable {
 
     Name& name(self, Int index) { return self.names.ref_at(self.entries.get(index).name); }
 }
-
-// 这些容器只持有自有分配和数值句柄。独占存储在构造后移入互斥容器。
-unsafe extend Instances: Sendable;
 
 /// 只追加的类型与属性共享驻留设施。两张表独立加锁，读取后在锁外递归访问参数。
 public struct Interner: Movable, Sendable {
@@ -506,7 +503,7 @@ UInt64 signature_key(Int family, Type[]& inputs, Type[]& outputs) {
 }
 
 /// 签名及其参数和冲突链一起发布。锁内只复制签名和类型，方言回调在锁外执行。
-struct OperationStorage: Movable {
+struct OperationStorage: Movable, Sendable {
     list.ArrayList<Name> names! = list.ArrayList<Name>();
     list.ArrayList<OperationName> prototypes! = list.ArrayList<OperationName>();
     list.ArrayList<Signature> signatures! = list.ArrayList<Signature>();
@@ -622,14 +619,38 @@ struct OperationStorage: Movable {
     }
 }
 
-// 哈希表及数组由存储独占，签名只包含值和无捕获的函数指针。
-unsafe extend OperationStorage: Sendable;
+/// 已发布的签名不可变。独占上下文时补齐只读前缀，追加的特化仍从同步存储读取。
+struct OperationSnapshot: Movable, Sendable {
+    list.ArrayList<OperationName> prototypes! = list.ArrayList<OperationName>();
+    list.ArrayList<Signature> signatures! = list.ArrayList<Signature>();
+    list.ArrayList<Type> parameters! = list.ArrayList<Type>();
+
+    Void extend_from(Self&! view, OperationStorage& data) {
+        _ prototypes = view.prototypes.len();
+        view.prototypes.reserve(data.prototypes.len() - prototypes);
+        _ signatures = view.signatures.len();
+        view.signatures.reserve(data.signatures.len() - signatures);
+        _ parameters = view.parameters.len();
+        view.parameters.reserve(data.parameters.len() - parameters);
+        for Int i in prototypes..data.prototypes.len() { view.prototypes.add(data.prototypes.get(i)); }
+        for Int i in signatures..data.signatures.len() { view.signatures.add(data.signatures.get(i)); }
+        for Int i in parameters..data.parameters.len() { view.parameters.add(data.parameters.get(i)); }
+    }
+
+    Void rewind(Self&! self, Int count) {
+        if (count >= self.signatures.len()) { return; }
+        self.parameters.truncate(self.signatures.get(count).input_start);
+        self.signatures.truncate(count);
+        while !self.prototypes.empty() && self.prototypes.last().index >= count { self.prototypes.pop(); }
+    }
+}
 
 public struct Context: Movable, Sendable {
     Mutex<list.ArrayList<Name>>^ dialects;
     SymbolInterner symbol_ids;
     Interner values;
     Mutex<OperationStorage>^ storage = new Mutex<OperationStorage>(OperationStorage());
+    OperationSnapshot published! = OperationSnapshot();
     Atomic<Int> body_count = Atomic<Int>(0);
 
     public init(self) {
@@ -760,10 +781,20 @@ public struct Context: Movable, Sendable {
         类型、属性和方言仍可驻留。操作族仅在其原型也被撤销时移除。
     #end
     public Void rewind_operations(Self&! self, Int count) {
+        self.published.rewind(count);
         self.storage.with_lock<Void>({ [count] data => data.rewind(count) });
     }
 
+    /// 并发遍历 IR 前调用。只读前缀不保存存储内部指针，写入方仍可扩容。
+    public Void publish_operations(Self&! self) {
+        OperationSnapshot&! view = self.published$.mut_ref();
+        self.storage.with_lock<Void>({ [ref! view] data => OperationSnapshot.extend_from(view, data); });
+    }
+
     public OperationName prototype(self, OperationName op) {
+        if (op.index < self.published.signatures.len()) {
+            return self.published.prototypes.get(self.published.signatures.get(op.index).family);
+        }
         return self.storage.with_lock<OperationName>({ [op] data =>
             data.prototypes.get(data.signatures.get(op.index).family)
         });
@@ -779,10 +810,12 @@ public struct Context: Movable, Sendable {
     }
 
     public Signature signature(self, OperationName name) {
+        if (name.index < self.published.signatures.len()) { return self.published.signatures.get(name.index); }
         return self.storage.with_lock<Signature>({ [name] data => data.signatures.get(name.index) });
     }
 
     Type parameter(self, Int index) {
+        if (index < self.published.parameters.len()) { return self.published.parameters.get(index); }
         return self.storage.with_lock<Type>({ [index] data => data.parameters.get(index) });
     }
 
