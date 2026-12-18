@@ -75,6 +75,10 @@ Query 表示对某项结果的请求。只在结果可以独立请求、跨任�
 尚无生产者时返回 `missing`，由有权写入的任务按需启动计算。清空请求缓存后，
 [读取任务](../../test/compiler/ir/framework/run/alias_queries.jiang)可用只读声明图和自己的符号索引恢复签名。
 
+[访问分析](../../src/compiler/dialect/jiang/sema/access.jiang)只依赖当前语法体。
+同一声明等待布局后重试时，新的转换任务只读复用已完成的分析。结果随本次声明请求释放。
+分析与转换在同一任务中执行，按[源码顺序](../../test/rebuild/fail/direct_ir_access_diagnostic_order.jiang)报告诊断。
+
 [函数检查](../../src/compiler/rebuild/stages.jiang)在多核环境下可并行验证外层函数和嵌套定义。
 工作任务按符号读取已发布的完整签名，检查外层函数的入口、出口和调用契约。
 原任务验证闭包和局部求值区域，两边结束后先报告外层错误，再按定义顺序报告嵌套错误。
