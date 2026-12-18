@@ -17,12 +17,12 @@
 | --- | --- | --- |
 | Driver / Parser | Parser 直接生成语法 IR。Driver 选择输入、目标和执行域 | Driver 仍遍历定义并安排约束检查、实例准备和发射 |
 | Context | `convert.Pipeline.ctx` 管理方言、身份与驻留。操作记录只存一份，[跨任务读取](../../test/compiler/ir/framework/run/interner_concurrency.jiang)已覆盖批量发布前后的身份和参数 | 衡量并发驻留的锁等待 |
-| IR Storage | 源码绑定图记录模块、文件、包入口与泛型条件。`Resolution` 分开共享查询和独占恢复 | 整图恢复仍需等待共享任务结束 |
+| IR Storage | 源码绑定图记录模块、文件、包入口、泛型条件、扩展目标与关联类型检查。`Resolution` 分开共享查询和独占恢复 | 整图恢复仍需等待共享任务结束 |
 | AnalysisManager | 管理作用域索引和部分派生分析。公开接口检查按需计算可达性 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
 | RequestManager | `Resolution.shared` 负责签名认领与唤醒 | `evaluations.Requests` 仍协调布局重试和求值 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
 | 函数任务 | 函数体、待发布约束和默认值依赖遍历由任务独占 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
-| 增量编译 | 完整恢复清除请求结果，按需读取签名，重新索引核心 Trait 与未完成条件 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
+| 增量编译 | 完整恢复清除请求结果，按需读取签名，从绑定图恢复核心 Trait、未完成条件、扩展和关联类型选择 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
 
 三个名称相近的对象有不同职责。`sema.signatures.Requests` 提供语义查询，`evaluations.Requests` 管理求值根与结果，
 `ir.RequestManager` 管理跨任务协作。前两者仍有调度逻辑待迁移。
@@ -75,8 +75,17 @@ Driver.lower → evaluations.convert_item → stages.resolve_item / FunctionPass
 同时提取类型别名查询、布局常量和按父子排序的投影。任务在锁外从源码绑定图恢复类型名，核对投影和布局。
 别名与布局常量先经过解析图校验，再用于恢复其余索引。单独恢复函数约束时跳过这批类型数据。
 完整恢复中途失败后必须先修复输入并重试，不能将部分恢复的状态交给其他任务。
-声明准备期间的扩展目标仍由 `Index.pending` 提供，关联类型待验证的约束仍保存在 `traits.Table.pending`。
-现有恢复测试保留这两张队列，尚未证明清空它们后仍能选出相同的实现并报告相同的错误。
+
+声明收集结束时，扩展目标和关联类型约束写入绑定图的 `extension_binding` 操作，随即释放
+`Index.pending` 和整个 `traits.Table`。声明准备只持有可重建的操作句柄。
+
+- `extension_target` 保留目标类型表达式、可见性、来源和权限。恢复时按接收者实际发布顺序重建候选链，
+  跳过已有接收者的目标，允许扩展先于类型声明。
+- `associated_bound` 检查成功后原地改写为 `item_binding`。无需扩展时也记录完成状态。
+  检查失败则保留原约束和位置，重试时之前的选择只计一次。
+
+[恢复测试](../../test/compiler/ir/framework/run/rebuild.jiang)在准备前和重试前分别清空缓存，
+核对前向扩展、关联类型的实现身份、记录条数及后续约束失败的位置。
 
 删除操作可能压缩 IR 存储，旧操作句柄随之失效。当前恢复范围是整张图，恢复期间需要独占修改权。
 [别名与常量用例](../../test/compiler/ir/framework/run/alias_queries.jiang)覆盖冲突、删除和再次恢复。
