@@ -19,10 +19,10 @@
 | Context | `convert.Pipeline.ctx` 管理方言、身份与驻留。操作记录只存一份，[跨任务读取](../../test/compiler/ir/framework/run/interner_concurrency.jiang)已覆盖批量发布前后的身份和参数 | 衡量并发驻留的锁等待 |
 | IR Storage | 源码绑定图记录模块、文件、包入口、泛型条件、扩展目标与关联类型检查。`Resolution` 分开共享查询和独占恢复 | 整图恢复仍需等待共享任务结束 |
 | AnalysisManager | 管理作用域索引和部分派生分析。公开接口检查按需计算可达性 | 类型匹配索引由方言维护，跨版本失效范围待收敛 |
-| RequestManager | `Resolution.shared` 负责签名认领与唤醒 | `evaluations.Requests` 仍协调布局重试和求值 |
+| RequestManager | `Resolution.shared` 统一签名与布局常量的认领、等待和发布 | 普通求值根与泛型实例的调度仍在 `evaluations.Requests` 中 |
 | PassManager | core 与 LLVM 下降已接入 | 前端直接运行 FunctionPass，所有权检查由 stages.Functions 协调 |
 | 函数任务 | 函数体、待发布约束和默认值依赖遍历由任务独占 | 函数转换仍独占 sema.signatures.Requests，类型布局和接收者准备仍需可变访问 |
-| 增量编译 | 完整恢复清除请求结果，按需读取签名，从绑定图恢复核心 Trait、未完成条件、扩展和关联类型选择 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
+| 增量编译 | 完整恢复清除旧请求，重新发布布局常量，按需读取签名，从绑定图恢复核心 Trait、未完成条件、扩展和关联类型选择 | [按作用域更新与修订号校验](incremental.md#声明索引更新)尚未实现 |
 
 三个名称相近的对象有不同职责。`sema.signatures.Requests` 提供语义查询，`evaluations.Requests` 管理求值根与结果，
 `ir.RequestManager` 管理跨任务协作。前两者仍有调度逻辑待迁移。
@@ -291,11 +291,25 @@ Driver.lower → evaluations.Requests → stages.Functions → jiang.sema
 
 数组长度、哨兵、枚举判别值和泛型实参缺少初值时，查询返回符号、引用位置和局部标记。
 [候选筛选](../../src/compiler/dialect/jiang/sema/functions.jiang)遇到未决依赖就交回调用方。
-[求值模块](../../src/compiler/rebuild/evaluations.jiang)在本次调用栈中检测循环，发布布局常量后重试。
+[求值模块](../../src/compiler/rebuild/evaluations.jiang)把布局常量依赖交给同一张请求表，发布后继续转换。
 [所有权检查](../../src/compiler/rebuild/stages.jiang)区分来源和常量的唤醒事件，嵌套求值只要求其可达函数完成检查。
 [只读查询](../../test/compiler/ir/framework/run/high_level.jiang)反序发布两个实参，
 [重载用例](../../test/rebuild/run/direct_ir_layout_overload.jiang)验证两次调用按求值结果选择不同候选。
 [递归构造器](../../test/rebuild/fail/direct_ir_layout_recursive_init.jiang)在无关常量求值后仍保留原调用位置。
+
+### P1 布局常量认领
+
+布局常量使用 `initializer(symbol)` 作为请求键，签名使用 `signature_request(symbol)`。
+同一初值在不同源码位置只认领一次。请求的父凭据把嵌套依赖连接到共享等待图，
+遇到环时按引入回边的使用位置报告。任务保留迭代栈，退出时从最深层开始放弃未提交的凭据。
+
+[提交](../../src/compiler/dialect/jiang/sema/members.jiang)先校验类型和值，再取得提交权。
+声明图解锁后，请求表唤醒等待者。各任务按需接收带类型的常量，临时地址和求值帧不进入共享表。
+独占恢复从解析图重新发布常量，重复的初值会使恢复失败并清空本次发布的结果。
+
+[跨域测试](../../test/compiler/ir/framework/run/alias_queries.jiang)检查同域和工作域消费同一结果、
+签名与布局之间的等待环、失效凭据、重复写入和损坏图恢复。
+此处覆盖布局需要的常量。普通求值根、实例准备和上层转换的手工重试仍待迁移。
 
 ### P0 类型遍历与发布
 
@@ -391,7 +405,7 @@ Driver 从入口文件和完整引入的核心协议、扩展出发，沿实际�
 [裸指针](../../test/rebuild/run/recursive_record_pointer.jiang)指回自身时，
 原请求记录 `core.aggregate.named_record` 身份。[常量求值后恢复](../../test/rebuild/run/recursive_record_resume.jiang)仍使用同一类型。
 驻留表一次性发布字段属性，替换只遍历身份参数。直接或经可选值形成的[按值环](../../test/rebuild/fail/recursive_record_mixed.jiang)仍被拒绝。
-布局依赖的常量求值完成后，`jiang.sema.layout_constant` 保存初值符号和带类型的值。等待队列和循环检测栈只属于当前求值。
+布局依赖的常量求值完成后，`jiang.sema.layout_constant` 保存初值符号和带类型的值。请求表管理等待关系和循环检测，求值栈归各任务独占。
 [重建绑定](../../test/compiler/ir/framework/run/alias_queries.jiang)时从解析图恢复常量索引。同一符号重复发布相同值只保留一条操作，冲突值会被拒绝。
 [声明依赖测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖重建后复用挂起请求和读取已完成结果。
 [`jiang.sema.extension_binding`](../../src/compiler/dialect/jiang/sema/extension_bindings.jiang)记录导入边、基础模块、扩展声明和接收者。
