@@ -250,7 +250,7 @@ public struct PackageBorrowChecker: Movable {
         checker.timing.slowest_region_value_loans = checker.region_value_loan_count;
         checker.timing.slowest_function_ns = checker.timing.dataflow_check_ns;
         self.timing.add(checker.timing);
-        Int live_bytes = (checker.loan_liveness.point_count + checker.loan_liveness.path_count)
+        Int live_bytes = checker.loan_liveness.point_count
             * checker.loan_liveness.word_count * Int$.size();
         self.print_memory(function, "end", checker.paths.len(), live_bytes);
     }
@@ -382,13 +382,10 @@ struct BorrowDataflowState: Movable {
 
 struct LoanLivenessData: Movable {
     public UInt64*! live_after;
-    public UInt64*! overlap_bits;
-    public Bool*! overlap_ready;
     public Bool*! closure_drop_known;
     public Bool*! closure_drop_uses_borrow;
     public Int*! block_points;
     public Int*! path_bits;
-    public Int*! tracked_paths;
     public Int point_count;
     public Int path_count;
     public Int tracked_path_count;
@@ -408,26 +405,17 @@ struct LoanLivenessData: Movable {
             self.tracked_path_count = tracked_path_count;
             self.word_count = (tracked_path_count + 63) / 64;
             self.live_after = UInt64$.alloc(point_count * self.word_count);
-            self.overlap_bits = UInt64$.alloc(path_count * self.word_count);
-            self.overlap_ready = Bool$.alloc(path_count);
             self.closure_drop_known = Bool$.alloc(path_count);
             self.closure_drop_uses_borrow = Bool$.alloc(path_count);
             self.block_points = Int$.alloc(block_count);
             self.path_bits = Int$.alloc(path_count);
-            self.tracked_paths = Int$.alloc(tracked_path_count);
             Int index! = 0;
             while (index < point_count * self.word_count) {
                 self.live_after[index] = UInt64(0);
                 index = index + 1;
             }
             index = 0;
-            while (index < path_count * self.word_count) {
-                self.overlap_bits[index] = UInt64(0);
-                index = index + 1;
-            }
-            index = 0;
             while (index < path_count) {
-                self.overlap_ready[index] = false;
                 self.closure_drop_known[index] = false;
                 self.closure_drop_uses_borrow[index] = false;
                 index = index + 1;
@@ -445,17 +433,12 @@ struct LoanLivenessData: Movable {
             if (self.point_count > 0 && self.word_count > 0) {
                 self.live_after$.dealloc();
             }
-            if (self.path_count > 0 && self.word_count > 0) {
-                self.overlap_bits$.dealloc();
-            }
             if (self.path_count > 0) {
-                self.overlap_ready$.dealloc();
                 self.closure_drop_known$.dealloc();
                 self.closure_drop_uses_borrow$.dealloc();
             }
             if (self.block_count > 0) { self.block_points$.dealloc(); }
             if (self.path_count > 0) { self.path_bits$.dealloc(); }
-            if (self.tracked_path_count > 0) { self.tracked_paths$.dealloc(); }
         }
     }
 }
@@ -644,7 +627,7 @@ struct FunctionBorrowChecker: Movable {
                 if (acyclic) {
                     self.dataflow = in_states[block_index];
                     in_states[block_index] = BorrowDataflowState(0);
-                } else { self.dataflow = self.clone_state(in_states[block_index]$.ref()); }
+                } else { self.load_state(in_states[block_index]$.ref()); }
                 self.timing.dataflow_clone_ns = self.timing.dataflow_clone_ns
                     + borrow_timing_elapsed(self.timing_enabled, operation_started);
                 operation_started = borrow_timing_start(self.timing_enabled);
@@ -743,6 +726,15 @@ struct FunctionBorrowChecker: Movable {
         Int index! = 0;
         while (index < self.body.locals.length) {
             jil.LocalDecl local = self.body.locals[index];
+            Bool frame! = local.kind == .continuation_frame;
+            if (local.coroutine_capture_kind is .some(kind)) {
+                if (kind == .task_frame) { frame = true; }
+            }
+            if (frame) {
+                self.prebuild_continuation_lifetime_paths(self.paths.root_for_local(local.id));
+                index = index + 1;
+                continue;
+            }
             qid.TypeId type_id = local.type_id;
             if (self.type_may_carry_borrow(type_id)) {
                 list.ArrayList<qid.DefId> visiting! = list.ArrayList<qid.DefId>();
@@ -754,6 +746,20 @@ struct FunctionBorrowChecker: Movable {
                 );
             }
             index = index + 1;
+        }
+    }
+
+    // The caller owns the argument projections it initializes, not the
+    // callee's private locals or the frames of its transitive callees.
+    Void prebuild_continuation_lifetime_paths(Self&! self, move_path.MovePathId root) {
+        list.ArrayList<move_path.MovePathId> fields! = list.ArrayList<move_path.MovePathId>();
+        self.paths.append_children(root, fields$.mut_ref());
+        while (!fields.empty()) {
+            move_path.MovePathId field = fields.pop();
+            qid.TypeId type_id = self.move_path_type(field);
+            if (!self.type_may_carry_borrow(type_id)) { continue; }
+            list.ArrayList<qid.DefId> visiting! = list.ArrayList<qid.DefId>();
+            self.prebuild_type_lifetime_paths(field, type_id, visiting$.mut_ref(), false);
         }
     }
 
@@ -1378,52 +1384,31 @@ struct FunctionBorrowChecker: Movable {
         }
     }
 
-    BorrowDataflowState clone_state(self, BorrowDataflowState& source) {
-        BorrowDataflowState clone! = BorrowDataflowState(self.paths.len());
+    // A cyclic CFG can revisit a block many times. Keep the working buffers
+    // separate from the incoming facts and reuse their capacity across visits.
+    Void load_state(Self&! self, BorrowDataflowState& source) {
+        assert(self.dataflow.word_count == source.word_count);
+        Int index! = 0;
         unsafe {
-            Int index! = 0;
             while (index < source.word_count) {
-                clone.moved[index] = source.moved[index];
-                clone.live_locals[index] = source.live_locals[index];
-                index = index + 1;
+                self.dataflow.moved[index] = source.moved[index];
+                self.dataflow.live_locals[index] = source.live_locals[index];
+                index += 1;
             }
         }
-        clone.consumed_tasks = self.duplicate_task_consume_facts(
-            source.consumed_tasks$.ref()
-        );
-        clone.active_loans = source.active_loans.duplicate();
-        clone.borrow_boundaries = self.duplicate_borrow_boundaries(
-            source.borrow_boundaries$.ref()
-        );
-        return clone;
-    }
-
-    list.ArrayList<TaskConsumeFact> duplicate_task_consume_facts(
-        self,
-        list.ArrayList<TaskConsumeFact>& source
-    ) {
-        list.ArrayList<TaskConsumeFact> result! =
-            list.ArrayList<TaskConsumeFact>(source.len());
-        Int index! = 0;
-        while (index < source.len()) {
-            result.add(source.get(index));
-            index = index + 1;
+        self.dataflow.active_loans.copy_from(source.active_loans$.ref());
+        self.dataflow.consumed_tasks.clear();
+        index = 0;
+        while (index < source.consumed_tasks.len()) {
+            self.dataflow.consumed_tasks.add(source.consumed_tasks.get(index));
+            index += 1;
         }
-        return result;
-    }
-
-    list.ArrayList<BorrowBoundaryFact> duplicate_borrow_boundaries(
-        self,
-        list.ArrayList<BorrowBoundaryFact>& source
-    ) {
-        list.ArrayList<BorrowBoundaryFact> result! =
-            list.ArrayList<BorrowBoundaryFact>(source.len());
-        Int index! = 0;
-        while (index < source.len()) {
-            result.add(source.get(index));
-            index = index + 1;
+        self.dataflow.borrow_boundaries.clear();
+        index = 0;
+        while (index < source.borrow_boundaries.len()) {
+            self.dataflow.borrow_boundaries.add(source.borrow_boundaries.get(index));
+            index += 1;
         }
-        return result;
     }
 
     // CFG 合流采用 may-analysis：任一前驱 move/borrow 过的 path，在后继入口都视为可能存在。
@@ -1631,39 +1616,11 @@ struct FunctionBorrowChecker: Movable {
                 move_path.MovePathId path = move_path.MovePathId(path_index);
                 if (self.loan_liveness_tracks_path(path)) {
                     self.loan_liveness.path_bits[path_index] = bit;
-                    self.loan_liveness.tracked_paths[bit] = path_index;
                     bit = bit + 1;
                 }
                 path_index = path_index + 1;
             }
             assert(bit == self.loan_liveness.tracked_path_count);
-        }
-    }
-
-    Void initialize_liveness_overlap_bits_for_path(
-        Self&! self,
-        move_path.MovePathId path
-    ) {
-        unsafe {
-            Int path_index = path.to_index();
-            if (self.loan_liveness.overlap_ready[path_index]) { return; }
-            move_path.MovePath current = self.paths.get(path);
-            move_path.MovePathId root = self.paths.root_for_local(current.local_id);
-            list.ArrayList<move_path.MovePathId> pending! =
-                list.ArrayList<move_path.MovePathId>();
-            pending.add(root);
-            while (!pending.empty()) {
-                move_path.MovePathId target = pending.pop();
-                Int tracked_index = self.loan_liveness.path_bits[target.to_index()];
-                if (tracked_index >= 0 && self.loan_target_matches_path(target, path)) {
-                    Int word = path_index * self.loan_liveness.word_count + tracked_index / 64;
-                    self.loan_liveness.overlap_bits[word] =
-                        self.loan_liveness.overlap_bits[word]
-                        | (UInt64(1) << UInt64(tracked_index % 64));
-                }
-                self.paths.append_children(target, pending$.mut_ref());
-            }
-            self.loan_liveness.overlap_ready[path_index] = true;
         }
     }
 
@@ -1851,15 +1808,23 @@ struct FunctionBorrowChecker: Movable {
         move_path.MovePathId path
     ) {
         if (!self.valid_move_path(path)) { return; }
-        self.initialize_liveness_overlap_bits_for_path(path);
+        // Only paths under the same local can overlap. Write their bits directly
+        // into the fact row instead of allocating a path-by-path matrix.
         unsafe {
-            Int target_word = row * self.loan_liveness.word_count;
-            Int source_word = path.to_index() * self.loan_liveness.word_count;
-            Int word! = 0;
-            while (word < self.loan_liveness.word_count) {
-                rows[target_word + word] = rows[target_word + word]
-                    | self.loan_liveness.overlap_bits[source_word + word];
-                word = word + 1;
+            move_path.MovePath current = self.paths.get(path);
+            move_path.MovePathId root = self.paths.root_for_local(current.local_id);
+            list.ArrayList<move_path.MovePathId> pending! =
+                list.ArrayList<move_path.MovePathId>();
+            pending.add(root);
+            while (!pending.empty()) {
+                move_path.MovePathId target = pending.pop();
+                Int tracked_index = self.loan_liveness.path_bits[target.to_index()];
+                if (tracked_index >= 0 && self.loan_target_matches_path(target, path)) {
+                    Int word = row * self.loan_liveness.word_count + tracked_index / 64;
+                    rows[word] = rows[word]
+                        | (UInt64(1) << UInt64(tracked_index % 64));
+                }
+                self.paths.append_children(target, pending$.mut_ref());
             }
         }
     }
@@ -2019,16 +1984,15 @@ struct FunctionBorrowChecker: Movable {
         UInt64*! uses
     ) {
         move_path.MovePathId root = self.paths.root_for_local(local_id);
-        Int index! = 0;
-        while (index < self.loan_liveness.tracked_path_count) {
-            move_path.MovePathId target = unsafe {
-                move_path.MovePathId(self.loan_liveness.tracked_paths[index])
-            };
-            if (self.path_matches_or_contains(root, target)
+        list.ArrayList<move_path.MovePathId> pending! = list.ArrayList<move_path.MovePathId>();
+        pending.add(root);
+        while (!pending.empty()) {
+            move_path.MovePathId target = pending.pop();
+            if (self.loan_liveness_tracks_target(target)
                 && self.loan_target_has_task_owner_ancestor(target, root)) {
                 self.set_liveness_bit(uses, point, target.to_index());
             }
-            index = index + 1;
+            self.paths.append_children(target, pending$.mut_ref());
         }
     }
 
@@ -7094,16 +7058,17 @@ struct FunctionBorrowChecker: Movable {
 
     Void remove_active_loan_facts_under(Self&! self, move_path.MovePathId path) {
         if (!self.has_active_loan_fact_under(path)) { return; }
-        loan_facts.ActiveLoanFacts kept! = loan_facts.ActiveLoanFacts(self.dataflow.active_loans.len());
+        Int kept! = 0;
         Int index! = 0;
         while (index < self.dataflow.active_loans.len()) {
             loan_facts.ActiveLoanFact fact = self.dataflow.active_loans.get(index);
             if (!self.active_loan_target_under_path(fact, path)) {
-                kept.add(fact);
+                self.dataflow.active_loans.facts.set(kept, fact);
+                kept += 1;
             }
             index = index + 1;
         }
-        self.dataflow.active_loans = kept;
+        self.dataflow.active_loans.retain_prefix(kept);
     }
 
     Void remove_borrow_boundaries_under(Self&! self, move_path.MovePathId path) {
