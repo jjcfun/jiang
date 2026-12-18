@@ -220,8 +220,61 @@ public struct Dependencies: Movable {
     public list.ArrayList<Int> closure! = list.ArrayList<Int>();
 }
 
+/// 同一文件内的连续函数共用可见性边界。前向调用也可能触发链接声明，冲突组就绪前保持请求顺序。
+public struct Batches: Movable {
+    Int width;
+    list.ArrayList<ir.Symbol> ordered!;
+    public Int end! = 0;
+
+    public init(self, ir.Context& ctx, sema.signatures.Requests& requests, Bool parallel) {
+        self.width = if parallel { Int(cpu.available_count()) } else { 1 };
+        self.ordered = if self.width > 1 { requests.symbols_view().shared_links(ctx) }
+            else { list.ArrayList<ir.Symbol>() };
+    }
+
+    public Bool begin(
+        Self&! self, ir.Context& ctx, sema.Resolution& resolution, syntax.FunctionOps ops,
+        list.ArrayList<ir.Body>& input, Int first
+    ) {
+        if (self.width <= 1) { return false; }
+        while !self.ordered.empty() {
+            _ key = resolution.ops.signature_key(ctx, self.ordered.last());
+            if (resolution.shared.completed(key) == null) { return false; }
+            self.ordered.pop();
+        }
+        _ start = input.ref_at(first);
+        if (start.name(start.root()) != ops.function) { return false; }
+        _ file = start.location(start.root()).source;
+        self.end = first + 1;
+        while self.end < input.len() && self.end - first < self.width {
+            _ item = input.ref_at(self.end);
+            if (item.name(item.root()) != ops.function || item.location(item.root()).source != file) { break; }
+            self.end += 1;
+        }
+        return self.end > first + 1;
+    }
+}
+
+/// 工作域只交付拥有的数据，诊断码通过驻留属性跨域传递。
+public enum Outcome: Movable, Sendable {
+    skip,
+    ready(sema.functions.FunctionFrame frame),
+    waiting(sema.signatures.Demand demand),
+    failed(ir.Location site, ir.Attribute code)
+}
+
+public struct Converted: Movable, Sendable {
+    public Conversion state!;
+    public Outcome outcome!;
+}
+
+Outcome failure(ir.Context& ctx, sema.signatures.Issue issue) {
+    if issue.dependency is .some(task) { return .waiting(task); }
+    return .failed(issue.location, syntax.spelling(ctx, issue.code));
+}
+
 /// 签名成功后，函数体因布局挂起时仍复用签名和访问分析。
-public struct Conversion: Movable {
+public struct Conversion: Movable, Sendable {
     public Int index;
     public sema.signatures.Declaration? signature! = null;
     public sema.access.Uses uses! = sema.access.Uses();
@@ -257,6 +310,25 @@ public struct Conversion: Movable {
             frame.body$.ref(), frame.state$.ref(), item.name(item.root()) == pass.syntax.computed_alias)
             is .some(issue) { throw issue; }
         return frame;
+    }
+
+    @life()
+    async Outcome compute(
+        Self&! self, ir.Context& ctx, sema.Resolution& resolution, sema.signatures.Requests& requests,
+        sema.functions.FunctionPass& pass, func.Ops source, ir.Body& item, map.WyHashMap<Int, Int>& loaded,
+        Bool only
+    ) {
+        if (self.signature == null) {
+            self.signature = try resolve_item(ctx, resolution, requests, pass.syntax, item, self.uses$.mut_ref(), !only)
+                catch issue { return failure(ctx, issue); };
+        }
+        if (only) { return .skip; }
+        guard self.signature is .some(decl) else { return .skip; }
+        if (decl.method.evaluation == syntax.Evaluation.storage && decl.method.external()) { return .skip; }
+        if (loaded.has(func.symbol(ctx, decl.signature)$.some().index)) { return .skip; }
+        _ frame = try self.lower(ctx, resolution, requests, pass, source, decl, item)
+            catch issue { return failure(ctx, issue); };
+        return .ready(frame);
     }
 
     public ir.Body&? paused_body(self) {
@@ -499,48 +571,93 @@ public struct Functions: Movable {
         return true;
     }
 
+    @life()
+    async Converted convert_one(
+        ir.Context& ctx, sema.Resolution& resolution, sema.signatures.Requests& requests,
+        sema.functions.FunctionPass& pass, func.Ops source, ir.Body& item, map.WyHashMap<Int, Int>& loaded, Int index
+    ) {
+        _ state! = Conversion(index = index);
+        _ outcome = state.compute(ctx, resolution, requests, pass, source, item, loaded, false);
+        return Converted(state = state, outcome = outcome);
+    }
+
+    /// 同批只读已提交的索引。回收全部工作域任务后，调用方按源码顺序从尾部取出结果。
+    @life()
+    public async list.ArrayList<Converted> batch(
+        self, ir.Context& ctx, sema.Resolution& resolution, sema.signatures.Requests& requests,
+        sema.functions.FunctionPass& pass, func.Ops source, list.ArrayList<ir.Body>& input, Int first, Int end
+    ) {
+        return Self.dispatch(ctx, resolution, requests, pass, source, input, self.loaded$.ref(), first, end);
+    }
+
+    @life()
+    async list.ArrayList<Converted> dispatch(
+        ir.Context& ctx, sema.Resolution& resolution, sema.signatures.Requests& requests,
+        sema.functions.FunctionPass& pass, func.Ops source, list.ArrayList<ir.Body>& input,
+        map.WyHashMap<Int, Int>& loaded, Int first, Int end
+    ) {
+        _ pending! = list.ArrayList<Task<Converted>^>();
+        for Int i in first..end {
+            Task<Converted>^ worker = new Task(domain = domains.worker) {
+                [ctx, resolution, requests, pass, source, input, loaded, i] =>
+                Self.convert_one(ctx, resolution, requests, pass, source, input.ref_at(i), loaded, i)
+            };
+            pending.add(worker);
+        }
+        _ results! = list.ArrayList<Converted>(pending.len());
+        while !pending.empty() {
+            _ task = pending.pop();
+            results.add(task.await());
+        }
+        return results;
+    }
+
     async Bool@sema.signatures.Demand convert_definition(
         Self&! self, convert.Pipeline&! p, sema.functions.FunctionPass& pass, sema.signatures.Requests& requests,
         list.ArrayList<ir.Body>& input, diagnostic.DiagnosticStore&! diagnostics, Conversion&! state,
         Bool only, Bool direct
     ) {
         _ item = input.ref_at(state.index);
-        if (state.signature == null) {
-            state.signature = try resolve_item(p.ctx$.ref(), p.resolution$.ref(), requests, pass.syntax, item,
-                state.uses$.mut_ref(), !only) catch issue {
-                if issue.dependency is .some(task) { throw task; }
-                return report(diagnostics, issue.location, issue.code, issue.code);
-            };
+        _ outcome = state.compute(p.ctx$.ref(), p.resolution$.ref(), requests, pass, p.source, item,
+            self.loaded$.ref(), only);
+        return try self.accept(p, requests, item, diagnostics, state, outcome, only, direct)
+            catch task { throw task; };
+    }
+
+    /// 先前的布局求值可能已按需加载同一个函数，提交前按符号重新检查。
+    public Bool@sema.signatures.Demand accept(
+        Self&! self, convert.Pipeline&! p, sema.signatures.Requests& requests, ir.Body& item,
+        diagnostic.DiagnosticStore&! diagnostics, Conversion&! state, Outcome outcome!, Bool only, Bool direct
+    ) {
+        if outcome$.ref() is .failed(site, code) {
+            _ text = p.ctx.attribute_name(code);
+            return report(diagnostics, site, text, text);
         }
-        if (only) { return true; }
-        guard state.signature is .some(decl) else {
-            if (direct) { return true; }
-            return report(diagnostics, item.location(item.root()), "missing_definition", "missing definition");
+        if !only && state.signature is .some(decl) {
+            _ symbol = func.symbol(p.ctx$.ref(), decl.signature)$.some();
+            if self.loaded.get(symbol.index) is .some(found) {
+                if (direct) { self.items.get_mut(found$.get())$.some().direct = true; }
+                return true;
+            }
         }
-        // 外部存储的身份与权限已经发布到链接作用域，没有可求值的初始化区域。
-        if (decl.method.evaluation == syntax.Evaluation.storage && decl.method.external()) { return true; }
-        _ symbol = func.symbol(p.ctx$.ref(), decl.signature)$.some();
-        _ key = symbol.index;
-        if self.loaded.get(key) is .some(found) {
-            if (direct) { self.items.get_mut(found$.get())$.some().direct = true; }
-            return true;
+        if outcome$.ref() is .waiting(demand) {
+            // 局部初值依赖只发布已闭合的区域，外层函数仍属于当前任务。
+            if (demand.local) {
+                _ pending! = state.saved.pop();
+                _ paused = pending.state.paused();
+                if (!self.regions(p, requests, pending.state$.mut_ref(), diagnostics, false,
+                    direct && paused)) { return false; }
+                if (paused) { state.saved.add(pending); }
+            }
+            throw demand;
         }
-        _ frame = try state.lower(p.ctx$.ref(), p.resolution$.ref(), requests, pass, p.source, decl, item)
-            catch issue {
-                guard issue.dependency is .some(demand) else {
-                    return report(diagnostics, issue.location, issue.code, issue.code);
-                }
-                // 局部初值依赖只发布已闭合的区域，外层函数仍属于当前任务。
-                if (demand.local) {
-                    _ pending! = state.saved.pop();
-                    _ paused = pending.state.paused();
-                    if (!self.regions(p, requests, pending.state$.mut_ref(), diagnostics, false,
-                        direct && paused)) { return false; }
-                    if (paused) { state.saved.add(pending); }
-                }
-                throw demand;
-            };
-        return self.publish(p, requests, decl, symbol, frame, diagnostics, direct);
+        if outcome$.move() is .ready(frame) {
+            _ decl = state.signature$.some();
+            _ symbol = func.symbol(p.ctx$.ref(), decl.signature)$.some();
+            return self.publish(p, requests, decl, symbol, frame, diagnostics, direct);
+        }
+        if (only || direct || state.signature != null) { return true; }
+        return report(diagnostics, item.location(item.root()), "missing_definition", "missing definition");
     }
 
     /// 旧图在新一轮开始时失效。未完成的调用选择只属于本次工作项。
