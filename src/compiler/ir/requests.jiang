@@ -48,15 +48,28 @@ enum Decision: Copyable {
     subscribe(Int id),
 }
 
-enum Slot: Movable {
+enum Subscription: Movable {
     completed(Claim result),
     registering,
     waiting(Consumer consumer),
 }
 
+// 活跃订阅记录在对应请求数组中的位置，取消时直接用末项补位。
+struct Slot: Movable {
+    Int key;
+    Int position!;
+    Subscription state! = .registering;
+}
+
+enum Status: Copyable {
+    producing,
+    committing,
+    ready(s.Attribute value),
+}
+
 struct Entry: Movable {
     Int generation;
-    s.Attribute? value! = null;
+    Status status! = .producing;
     list.ArrayList<Int> subscribers! = list.ArrayList<Int>();
 }
 
@@ -70,10 +83,23 @@ struct Registry: Movable {
     map.WyHashMap<Int, Int> waits! = map.WyHashMap<Int, Int>();
     map.WyHashMap<Int, Int> parents! = map.WyHashMap<Int, Int>();
 
-    Bool active(self, Attempt owner) {
+    deinit(self) {
+        // 订阅者借用管理器。最后一个借用归还时，取消和发布都应已清理其登记。
+        assert(self.slots.empty());
+    }
+
+    Bool active(self, Attempt owner, Bool committing = false) {
         guard owner.manager == self.identity && !self.waits.has(owner.generation)
             && self.entries.get(owner.key.index) is .some(e) else { return false; }
-        return e.generation == owner.generation && e.value == null;
+        if (e.generation != owner.generation) { return false; }
+        return if committing { e.status is .committing } else { e.status is .producing };
+    }
+
+    Bool reserve(Self&! self, Attempt owner) {
+        if (!self.active(owner)) { return false; }
+        Entry&! entry = self.entries.get_mut(owner.key.index)$.some();
+        entry.status = .committing;
+        return true;
     }
 
     Bool recursive(self, Int caller, Int target) {
@@ -99,14 +125,15 @@ struct Registry: Movable {
     Decision claim(Self&! self, s.Attribute key, Attempt? parent, Bool allow_production, Bool subscribe = true) {
         if parent is .some(caller) && !self.active(caller) { return .immediate(.failed); }
         if self.entries.get_mut(key.index) is .some(entry) {
-            if entry.value is .some(value) { return .immediate(.ready(value)); }
+            if entry.status is .ready(value) { return .immediate(.ready(value)); }
             _ target = entry.generation;
             if parent is .some(owner) && self.recursive(owner.generation, target) { return .immediate(.cycle); }
             if (!subscribe) { return .immediate(.busy); }
             self.sequence += 1;
+            _ position = entry.subscribers.len();
             entry.subscribers.add(self.sequence);
             self.link(parent, target, self.sequence);
-            self.slots.set(self.sequence, .registering);
+            self.slots.set(self.sequence, Slot(key = key.index, position = position));
             return .subscribe(self.sequence);
         }
         if (!allow_production) { return .immediate(.missing); }
@@ -119,34 +146,52 @@ struct Registry: Movable {
 
     // 在安装取消处理器之前先预留订阅。若发布先到，就由订阅者取走完成记录。
     Resume? subscribe(Self&! self, Int id, Consumer consumer) {
-        guard self.slots.take(id) is .some(slot) else {
+        guard self.slots.get_mut(id) is .some(slot) else {
             return Resume(consumer = consumer, result = .failed);
         }
-        if slot is .completed(value) { return Resume(consumer = consumer, result = value); }
-        self.slots.set(id, .waiting(consumer));
+        if slot.state is .completed(value) {
+            self.slots.remove(id);
+            return Resume(consumer = consumer, result = value);
+        }
+        slot.state = .waiting(consumer);
         return null;
     }
 
     Consumer? detach(Self&! self, Int id) {
+        guard self.slots.take(id) is .some(slot) else { return null; }
+        // 发布已取走整个数组时，原请求可能已被重新认领，不能再用旧位置访问它。
+        if slot.state$.ref() is .completed(_) { return null; }
         self.unlink(id);
-        if self.slots.take(id) is .some(slot) && slot$.move() is .waiting(consumer) { return consumer; }
+        Entry&! entry = self.entries.get_mut(slot.key)$.some();
+        _ last = entry.subscribers.pop();
+        if (last != id) {
+            entry.subscribers.set(slot.position, last);
+            self.slots.get_mut(last)$.some().position = slot.position;
+        }
+        _ state = slot.state$.move();
+        if state$.move() is .waiting(consumer) { return consumer; }
         return null;
     }
 
-    list.ArrayList<Consumer>? finish(Self&! self, Attempt attempt, s.Attribute? result) {
+    list.ArrayList<Consumer>? finish(Self&! self, Attempt attempt, s.Attribute? result, Bool committing) {
         _ key = attempt.key.index;
-        if (!self.active(attempt)) { return null; }
+        if (!self.active(attempt, committing)) { return null; }
         self.unlink(attempt.generation);
         Entry&! entry = self.entries.get_mut(key)$.some();
         _ ids = entry.subscribers.take();
-        entry.value = result;
-        if (result == null) { self.entries.remove(key); }
+        if result is .some(value) { entry.status = .ready(value); }
+        else { self.entries.remove(key); }
         _ wake! = list.ArrayList<Consumer>(ids.len());
         for id in ids.slice() {
             self.unlink(id);
-            guard self.slots.take(id) is .some(slot) else { continue; }
-            if slot$.move() is .waiting(consumer) { wake.add(consumer); }
-            else { self.slots.set(id, .completed(answer(result))); }
+            _ slot = self.slots.take(id)$.some();
+            _ state = slot.state$.move();
+            if state$.move() is .waiting(consumer) { wake.add(consumer); }
+            else {
+                _ response = answer(result);
+                _ complete = Slot(key = key, position = -1, state = .completed(response));
+                self.slots.set(id, complete);
+            }
         }
         return wake;
     }
@@ -186,13 +231,17 @@ public struct RequestManager: Movable, Sendable {
         });
         if first is .immediate(answer) { return answer; }
         guard first is .subscribe(id) else { return .failed; }
-        return coroutine.suspend({ [ref self, id] consumer =>
+        // 取消检查可能在 registration 执行之前退出，此时还没有 on_cancel 回调。
+        _ reservation! = Reservation(manager = self, id = id);
+        Claim result = coroutine.suspend({ [ref self, id] consumer =>
             consumer.on_cancel({ [ref self, id] => self.cancel(id); });
             _ immediate = self.registry.with_lock<Resume?>({ [id, consumer] state =>
                 state.subscribe(id, consumer)
             });
             if immediate$.move() is .some(item) { item.consumer.resume(item.result); }
         });
+        reservation.done = true;
+        return result;
     }
 
     /// 在生产协程退出时释放认领。回调取消或失败都允许其他请求重新认领。
@@ -208,10 +257,22 @@ public struct RequestManager: Movable, Sendable {
         return answer(result);
     }
 
+    /// 在修改共享声明之前独占本轮提交。写入在请求表锁外同步执行，失败时不得留下部分修改。
+    /// 已放弃或重复的凭据不会触发写入。提交期间仍可订阅，同一凭据不能再被放弃或另行发布。
+    public Bool commit(self, Attempt attempt, s.Attribute result, FnOnce<Bool, s.Attribute> write) {
+        if (!self.registry.with_lock<Bool>({ [attempt] state => state.reserve(attempt) })) { return false; }
+        _ ok = write(attempt.key);
+        return self.complete(attempt, if ok { result } else { null }, true) && ok;
+    }
+
     /// 空结果放弃本轮尝试，通知所有订阅者，允许下一次请求重新计算。
     public Bool finish(self, Attempt attempt, s.Attribute? result) {
-        _ completed = self.registry.with_lock<list.ArrayList<Consumer>?>({ [attempt, result] state =>
-            state.finish(attempt, result)
+        return self.complete(attempt, result, false);
+    }
+
+    Bool complete(self, Attempt attempt, s.Attribute? result, Bool committing) {
+        _ completed = self.registry.with_lock<list.ArrayList<Consumer>?>({ [attempt, result, committing] state =>
+            state.finish(attempt, result, committing)
         });
         guard completed$.move() is .some(consumers) else { return false; }
         _ wake! = consumers$.move();
@@ -221,6 +282,18 @@ public struct RequestManager: Movable, Sendable {
             consumer.resume(response);
         }
         return true;
+    }
+}
+
+@region(a)
+struct Reservation: Movable {
+    @life(a)
+    RequestManager& manager;
+    Int id;
+    Bool done! = false;
+
+    deinit(self) {
+        if (!self.done) { self.manager.cancel(self.id); }
     }
 }
 

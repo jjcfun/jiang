@@ -1,0 +1,127 @@
+// compiler-integration
+#doc(module)
+    同一份共享引用同时提供声明图和签名请求。等待者保留私有函数体，发布者在另一执行域更新声明。
+#end
+alias ir = import "../../../../../src/compiler/ir";
+alias domains = import "../../../../../src/compiler/support/domains.jiang";
+
+struct Declarations: Movable, Sendable {
+    Mutex<ir.Body>^ graph;
+    ir.RequestManager requests = ir.RequestManager();
+
+    ir.Attribute lookup(self) {
+        return self.graph.with_lock<ir.Attribute>({ body => body.attrs(body.root())[0] });
+    }
+
+    Bool publish(self, ir.Context& ctx, ir.RequestAttempt owner, ir.Attribute signature) {
+        return self.requests.commit(owner, signature, { [ref self, ctx, owner, signature] key =>
+            // 可以重新访问请求表，但即使持有同一份凭据也不能中途取消提交。
+            assert(self.requests.try_request(key) is .busy);
+            assert(!self.requests.finish(owner, null));
+            self.graph.with_lock<Bool>({ [ctx, key, signature] body =>
+                ir.Attribute[1] attrs = [signature];
+                body.attrs(body.root())[0] == key && body.refine(ctx, body.root(), body.name(body.root()), attrs[..])
+            })
+        });
+    }
+
+    async Bool resolve(self, ir.Context& ctx, ir.Body&! call, ir.RequestAttempt caller) {
+        _ key = self.lookup();
+        _ root = call.root();
+        assert(call.attrs(root)[0] == key);
+        guard self.requests.observe(key, caller) is .ready(value) else { return false; }
+        assert(value != key && self.lookup() == value);
+        ir.Attribute[1] args = [value];
+        return call.refine(ctx, root, call.name(root), args[..]);
+    }
+}
+
+async Bool check_call(Declarations& declarations, ir.Context& ctx, ir.OperationName op,
+    ir.RequestAttempt caller, ir.Attribute key, ir.Attribute signature) {
+    ir.Attribute[1] args = [key];
+    _ call! = ir.Body.create(ctx, op, ir.Location(source = 1, start = 0, length = 1), args[..]);
+    return declarations.resolve(ctx, call$.mut_ref(), caller) && call.attrs(call.root())[0] == signature;
+}
+
+// 无效凭据必须在进入回调前被拒绝，即使另一张表使用相同的属性编号和尝试编号。
+Bool rejected(ir.RequestManager& table, ir.RequestAttempt ticket, ir.Attribute signature) {
+    return !table.commit(ticket, signature, { key => assert(false); false });
+}
+
+async Int rejected_commit(ir.Attribute key, ir.Attribute signature) {
+    _ table = ir.RequestManager();
+    _ other = ir.RequestManager();
+    guard table.try_request(key) is .produce(ticket) else { return 1; }
+    guard other.try_request(key) is .produce(foreign) else { return 2; }
+    assert(rejected(table$.ref(), foreign, signature));
+    assert(other.finish(foreign, null));
+    Task<Bool> reader = Task { [ref table, key] => table.observe(key) is .failed };
+    assert(!table.commit(ticket, signature, { [ref table, ticket, signature] current =>
+        assert(rejected(table, ticket, signature));
+        false
+    }));
+    assert(reader.await());
+    assert(table.observe(key) is .missing);
+    guard table.try_request(key) is .produce(retry) else { return 3; }
+    assert(rejected(table$.ref(), ticket, signature));
+    assert(table.commit(retry, signature, { [key] current => current == key }));
+    assert(rejected(table$.ref(), retry, signature));
+    guard table.observe(key) is .ready(found) else { return 4; }
+    assert(found == signature);
+    return 0;
+}
+
+async Int run() {
+    _ ctx! = ir.Context();
+    _ d = ctx.dialect(1, "test");
+    ir.Type[0] empty = [];
+    _ decl = ctx.define(d, "decl", .effectful, empty[..], empty[..], 0)$.some();
+    _ call = ctx.define(d, "call", .effectful, empty[..], empty[..], 0)$.some();
+    ir.Parameter[0] args = [];
+    _ parent = ctx.attribute(d, "foo", args[..]);
+    _ key = ctx.attribute(d, "bar", args[..]);
+    _ signature = ctx.attribute(d, "signature", args[..]);
+    assert(rejected_commit(key, signature) == 0);
+    ir.Attribute[1] attrs = [key];
+    _ graph = ir.Body.create(ctx$.ref(), decl, ir.Location(source = 2, start = 0, length = 1), attrs[..]);
+    _ state = Declarations(graph = new Mutex<ir.Body>(graph));
+    guard state.requests.request(parent) is .produce(caller) else { return 1; }
+
+    // 同步探测不会登记订阅。订阅前生产者放弃时，观察者不会替它重新认领。
+    guard state.requests.try_request(key) is .produce(aborted) else { return 2; }
+    assert(state.requests.try_request(key) is .busy);
+    assert(state.requests.finish(aborted, null));
+    assert(state.requests.observe(key, caller) is .missing);
+    guard state.requests.try_request(key) is .produce(owner) else { return 3; }
+
+    Task<Bool> first = Task { [ref state, ref ctx, call, caller, key, signature] =>
+        check_call(state, ctx, call, caller, key, signature)
+    };
+    // 反向依赖只有在调用方已经挂起时才成环。取消后同一调用方可再次等待。
+    assert(state.requests.observe(parent, owner) is .cycle);
+    first.cancel_and_await();
+    Task<Bool> retry = Task { [ref state, ref ctx, call, caller, key, signature] =>
+        check_call(state, ctx, call, caller, key, signature)
+    };
+    assert(state.requests.observe(parent, owner) is .cycle);
+    // 已放弃的任务晚到时，不能在发布失败之前就把旧签名写入声明图。
+    assert(!state.publish(ctx$.ref(), aborted, parent));
+    assert(state.lookup() == key);
+    assert(state.requests.try_request(key) is .busy);
+    Task<Bool> writer = Task(domain = domains.worker) { [ref state, ref ctx, owner, signature] =>
+        state.publish(ctx, owner, signature)
+    };
+    assert(retry.await());
+    assert(writer.await());
+
+    // 另一观察者在同步探测后错过发布，仍可读取已完成的签名。
+    guard state.requests.observe(key) is .ready(late) else { return 4; }
+    assert(late == signature);
+    assert(state.requests.finish(caller, signature));
+    return 0;
+}
+
+Int main() {
+    domains.configure_worker_limit(UInt32(1));
+    coroutine.sync(domains.coordinator) { run() }
+}
