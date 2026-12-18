@@ -27,6 +27,19 @@ Driver.lower → stages.resolve_item / FunctionPass → sema.Requests
 签名完成状态只由图中操作表示。[跨域提交](../../test/compiler/ir/framework/run/high_level.jiang)和
 [清空缓存后恢复](../../test/compiler/ir/framework/run/alias_queries.jiang)使用正式提交和查询接口。
 
+### P0 嵌套关联类型
+
+```text
+声明阶段  Index.open_projection → 源码图的 parameter 与直接投影
+查询阶段  requirement_signature → expand_projection → 解析图的 jiang.sema.projection
+重建阶段  Symbols.rebuild → restore_projections → Formals → 单态化逐层代入
+```
+
+[递归 Trait](../../test/rebuild/run/associated_recursive.jiang) 的每个已用接收者只展开下一层。
+槽的父符号标识接收者，同一接收者的映射仅登记一次。重建时按父子顺序重算约束并核对映射。
+[跨域测试](../../test/compiler/ir/framework/run/high_level.jiang)用两份独立的形参索引查询同一路径，
+检查槽身份、重复发布、索引重建和未展开的下一层。正式入口的形参索引仍由 Requests 独占。
+
 ### P0 接收者与源码绑定
 
 ```text
@@ -84,7 +97,7 @@ applications.find_witness → Resolution.method → 查找目标声明，返回�
 `sema` 包内的文件导入已无环。语义依赖仍允许递归，由签名和类型请求处理。
 
 **剩余偏差**　类型准备仍持图锁，函数转换仍独占 Requests 中的类型绑定、扩展匹配和增长检查。
-按需展开嵌套关联类型时，`Index.open_projection` 仍可能向源码绑定图追加形参并改写投影。方法索引随解析图整体重建，尚未支持跨版本局部失效。
+按需展开投影仍在解析图锁内查找关联项并计算约束。方法和投影索引随解析图整体重建，尚未支持跨版本局部失效。
 约束读取假定同一轮中只追加事实，改写或删除发生在两轮之间。Driver 仍处理布局重试。
 core 和 LLVM 使用 PassManager，前端仍直接调用 FunctionPass。
 后续按[数据所有权与重构顺序](incremental.md#数据所有权与重构顺序)推进。
@@ -104,8 +117,8 @@ core 和 LLVM 使用 PassManager，前端仍直接调用 FunctionPass。
 `jiang.sema.parameter` 保存类型形参约束或常量形参绑定。常量绑定包含原名、带类型的形参符号和遮蔽状态。
 同一声明先登记全部类型形参，再求解内联和 `@where` 约束。[前向引用](../../test/rebuild/check/associated_forward_parameter.jiang)与声明顺序无关。
 判断[名义类型形参](../../test/rebuild/run/generic_member_parameter.jiang)是否使用时也检查方法签名，排除被方法自身形参遮蔽的名字。
-类型形参按需追加从关联项声明键到投影槽的映射，独立于约束中的显式等式。声明图收齐后检查槽的归属和目标形参。
-[嵌套投影测试](../../test/compiler/ir/framework/run/high_level.jiang)在两次重建之间追加下一层投影，验证槽身份与约束。
+类型形参的直接投影随声明绑定，独立于约束中的显式等式。声明图收齐后检查槽的归属和目标形参。
+嵌套投影只在使用时展开，恢复形参索引时同时读取源码图和解析图。
 [方法捕获](../../test/rebuild/run/generic_method_shadow.jiang)保留外层实参槽。被遮蔽的常量仍可按符号替换，按源码名查找时只返回当前作用域的可见绑定。
 [形参索引](../../src/compiler/dialect/jiang/sema/constraints.jiang)随绑定一起重建，供重载、Trait、布局和枚举判别值检查查询。
 [重建测试](../../test/compiler/ir/framework/run/high_level.jiang)覆盖同名类型与常量、不同作用域的同名常量、外层遮蔽、无约束形参和显式负约束。

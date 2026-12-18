@@ -186,7 +186,7 @@ cases="$cases|fail/assoc_(nested_wrong|nominal_wrong|projection)|fail/surface_as
 cases="$cases|fail/associated_const_(ambiguous|bad_default|conflict|duplicate|enum_missing|foreign|mismatch|missing)"
 cases="$cases|fail/associated_const_(override|unknown_case|unknown_value|wrong_type)"
 cases="$cases|run/assoc_(borrow|container|cross|generic_method|generic_value|inherited|method|nested|pattern|qualified)"
-cases+="|run/associated_type_default|check/associated_forward_parameter|check/contiguous_core"
+cases+="|run/associated_(type_default|recursive)|check/associated_forward_parameter|check/contiguous_core"
 cases="$cases|run/associated_const_(generic|enum_generic|extension)"
 cases="$cases|run/(pattern_nominal|nominal_method|where_shape_extension|where_shape_mixed)"
 cases="$cases|run/associated_const_(boolean|diamond|dispatch|enum|forward|modules|projection|qualified|shared)"
@@ -912,6 +912,10 @@ grep -Fxq borrowed_value_escape "$work/escape"
 for receiver in T U; do
   grep -F '@width::@' "$work/items.sema" | grep -Fq "@sum::@$receiver::@Source.Item"
 done
+# T 的第一层槽在声明时确定。两次 next 分别引入一层新的接收者，递归约束不能无限展开。
+"$JIANGC" --dump-resolution -o "$work/chain.graph" test/rebuild/run/associated_recursive.jiang
+test "$(grep -Fc 'jiang.sema.projection()' "$work/chain.graph")" -eq 2
+grep -F 'jiang.sema.projection()' "$work/chain.graph" | grep -Fq '@read::@T::@Chain.Item'
 "$JIANGC" --dump-resolution -o "$work/items.graph" test/rebuild/run/associated_const_projection.jiang
 for owner in Left Right; do
   grep -F 'jiang.sema.associated()' "$work/items.graph" | grep -Fq "@$owner::@n, !core.arith."
