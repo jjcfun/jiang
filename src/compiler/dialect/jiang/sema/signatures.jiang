@@ -1258,6 +1258,22 @@ public struct Targets: Movable {
     public small.SmallVector<Declaration> candidates! = small.SmallVector<Declaration>();
 }
 
+/// 重载检查的进度由发起任务独占。等待期间只有请求键需要交给调度器。
+public struct DeclarationQuery: Movable {
+    ir.Location site;
+    ir.Symbol? cursor! = null;
+    small.SmallVector<Declaration> prior! = small.SmallVector<Declaration>();
+    Declaration? selected! = null;
+    ir.Attribute? pending! = null;
+
+    public ir.Attribute? dependency(self) { return self.pending; }
+
+    public Declaration? result(self) {
+        assert(self.pending == null);
+        return self.selected;
+    }
+}
+
 /// 名称索引在发起查询前完成。缓存只保存操作句柄，签名以 declared 操作的结果为准。
 public struct Requests: Movable {
     public constants.ConstArg@Issue case_argument(
@@ -1745,46 +1761,80 @@ public struct Requests: Movable {
             annotation, loc, initializer, scope, literal_count, local_names, type_target);
     }
 
-    /// 类型别名也参与完整模块检查。单函数检查只沿实际类型引用发起请求。
+    /// 只在同步步骤借用声明图。若另一个任务已认领当前签名，保留前面的候选和重载位置。
     @life()
-    public async Declaration?@Issue item(
-        Self&! self, ir.Context&! ctx, members.Resolution&! resolution, source.FunctionOps ops,
-        ir.Body& body
+    public DeclarationQuery@Issue begin_item(
+        Self&! self, ir.Context&! ctx, members.Resolution&! resolution, source.FunctionOps ops, ir.Body& body
     ) {
         _ loc = body.location(body.root());
-        if (body.name(body.root()) == ops.function || body.name(body.root()) == ops.global_binding) {
-            _ method = ops.header(ctx, body)$.some();
-            _ owner = self.index.names.owner_at(loc);
-            _ scope = if method.container is .some(label) {
-                self.index.container(ctx, owner, label)
-            } else { self.index.names.scope_at(owner) };
-            ir.Symbol? next! = self.index.names.definition(ctx, scope, ctx.attribute_name(method.name));
-            _ prior! = small.SmallVector<Declaration>();
-            Declaration? selected! = null;
-            while next is .some(symbol) {
-                _ header = self.index.names.header(symbol)$.some()$.get();
-                _ claim = resolution.shared.request(resolution.tasks.signature_key(ctx, header.symbol));
-                _ decl = try self.complete_signature(ctx, resolution, header, claim) catch issue { throw issue; };
-                _ current = header.location.source == loc.source && header.location.start == loc.start;
-                // 首个构造器进入正文前检查整组签名，避免正文错误掩盖默认参数冲突。
-                if (selected != null || current) {
-                    for other in prior.slice() {
-                        if overlapping_inputs(ctx, self.index.aliases$.ref(), other, decl) {
-                            throw Issue(location = header.location, code = "ambiguous_default_parameter_overload");
-                        }
+        _ item! = DeclarationQuery(site = loc);
+        if (body.name(body.root()) != ops.function && body.name(body.root()) != ops.global_binding) {
+            if self.check_type(ctx, resolution, body, loc) is .some(issue) { throw issue; }
+            return item;
+        }
+        _ method = ops.header(ctx, body)$.some();
+        _ owner = self.index.names.owner_at(loc);
+        _ scope = if method.container is .some(label) {
+            self.index.container(ctx, owner, label)
+        } else { self.index.names.scope_at(owner) };
+        item.cursor = self.index.names.definition(ctx, scope, ctx.attribute_name(method.name));
+        if self.advance(ctx, resolution, item$.mut_ref(), null) is .some(issue) { throw issue; }
+        return item;
+    }
+
+    public Issue? resume_item(
+        Self&! self, ir.Context&! ctx, members.Resolution&! resolution, DeclarationQuery&! item, ir.RequestClaim reply
+    ) {
+        assert(item.pending != null);
+        guard reply is .ready(value) else {
+            _ site = self.location(item.cursor$.some());
+            return Issue(location = site, code = "signature_unavailable");
+        }
+        item.pending = null;
+        return self.advance(ctx, resolution, item, value);
+    }
+
+    Issue? advance(
+        Self&! self, ir.Context&! ctx, members.Resolution&! resolution, DeclarationQuery&! item, ir.Attribute? published!
+    ) {
+        while item.cursor is .some(symbol) {
+            _ header = self.index.names.header(symbol)$.some()$.get();
+            ir.RequestClaim claim;
+            if published is .some(value) {
+                claim = .ready(value);
+                published = null;
+            } else {
+                _ key = resolution.tasks.signature_key(ctx, symbol);
+                claim = resolution.shared.try_request(key);
+                if claim is .busy { item.pending = key; return null; }
+            }
+            _ decl = try self.complete_signature(ctx, resolution, header, claim) catch issue { return issue; };
+            _ current = header.location.source == item.site.source && header.location.start == item.site.start;
+            // 首个构造器进入正文前检查整组签名，避免正文错误掩盖默认参数冲突。
+            if (item.selected != null || current) {
+                for other in item.prior.slice() {
+                    if overlapping_inputs(ctx, self.index.aliases$.ref(), other, decl) {
+                        return Issue(location = header.location, code = "ambiguous_default_parameter_overload");
                     }
                 }
-                if (current) {
-                    if (header.requirement != null && method.form == .prototype) { return null; }
-                    if (!method.initializes() || prior.len() != 0) { return decl; }
-                    selected = decl;
-                }
-                prior.add(decl);
-                next = self.index.names.next(symbol);
             }
-            if (selected != null) { return selected; }
-            throw Issue(location = loc, code = "unknown_function");
+            if (current) {
+                if (header.requirement != null && header.method.form == .prototype) { return null; }
+                item.selected = decl;
+                if (!header.method.initializes() || item.prior.len() != 0) { return null; }
+            }
+            item.prior.add(decl);
+            item.cursor = self.index.names.next(symbol);
         }
+        if (item.selected != null) { return null; }
+        return Issue(location = item.site, code = "unknown_function");
+    }
+
+    /// 类型别名也参与完整模块检查。单函数检查只沿实际类型引用发起请求。
+    @life()
+    Issue? check_type(
+        Self&! self, ir.Context&! ctx, members.Resolution&! resolution, ir.Body& body, ir.Location loc
+    ) {
         if (body.name(body.root()) == source.trait_op(ctx) || body.name(body.root()) == source.associated_op(ctx)) {
             return null;
         }
@@ -1800,18 +1850,18 @@ public struct Requests: Movable {
             required.named = null;
             required.projections = constraints.Associated();
             if (!required.accepts(ctx, self.layouts().capabilities(ctx, base))) {
-                throw Issue(location = loc, code = "generic_constraint_not_satisfied");
+                return Issue(location = loc, code = "generic_constraint_not_satisfied");
             }
             if group.traits.named is .some(set) {
                 if self.conformance(ctx, resolution, provider, base, set, loc)
-                    is .some(issue) { throw issue; }
+                    is .some(issue) { return issue; }
             }
             return null;
         }
         if (body.name(body.root()) == source.record_op(ctx) || body.name(body.root()) == source.enum_op(ctx)) {
             _ name = body.attrs(body.root())[0];
             _ t = try self.index.aliases.require(ctx, resolution, self.index.names$.ref(), name, loc)
-                catch issue { throw issue; };
+                catch issue { return issue; };
             if aggregate.tag_of(ctx, t) is .some(tag)
                 && self.enumerations().get(tag.symbol.index) is .some(state) && state.computed {
                 _ values = self.index.aliases.dimensions$.ref();
@@ -1819,21 +1869,21 @@ public struct Requests: Movable {
                     self.index.aliases.waiting = types.Demand(symbol = symbol, site = loc);
                     return null;
                 }
-                _ pending = try state.validate(ctx, t, loc, values) catch issue { throw issue; };
+                _ pending = try state.validate(ctx, t, loc, values) catch issue { return issue; };
             }
             if aggregate.tag_of(ctx, t) is .some(tag)
                 && self.index.aliases.enumerations.get(tag.symbol.index) is .some(state) {
                 _ traits = state.definition.traits.named;
                 if (!self.index.aliases.implementations.valid_transfer(ctx, self.index.aliases.lifetimes$.mut_ref(),
                     self.index.names.owner_at(loc), t, traits)) {
-                    throw Issue(location = loc, code = "sendable_field_requires_sendable");
+                    return Issue(location = loc, code = "sendable_field_requires_sendable");
                 }
             }
             if aggregate.identity(ctx, t) is .some(symbol)
                 && self.index.aliases.nominals.find(symbol) is .some(def)
                 && def.traits.named is .some(set) {
                 if self.conformance(ctx, resolution, symbol, t, set, loc)
-                    is .some(issue) { throw issue; }
+                    is .some(issue) { return issue; }
             }
             return null;
         }
@@ -1846,12 +1896,12 @@ public struct Requests: Movable {
                 && self.index.aliases.names.members.has(member.index) else { return null; }
             _ path = source.nested_name(ctx, label, binding.name);
             _ t = try self.index.aliases.require(ctx, resolution, self.index.names$.ref(), path, loc)
-                catch error { throw error; };
+                catch error { return error; };
             return null;
         }
         if (!self.index.aliases.declared(owner, binding.name)) { return null; }
         _ t = try self.index.aliases.require(ctx, resolution, self.index.names$.ref(), binding.name, loc)
-            catch error { throw error; };
+            catch error { return error; };
         return null;
     }
 
