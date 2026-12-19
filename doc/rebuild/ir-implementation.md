@@ -52,6 +52,7 @@ PassManager 负责已接入的转换，Pass 沿用调用方的域。
 等宽修改整数默认值只替换附属函数。移动默认表达式还会重检正文位置改变的主函数。
 测试从解析图核对唯一的 `default_use`，修改切片默认值时检查整组复核。
 跨 Context 对照会展开实例与静态字节符号中的驻留编号，核对其实际内容。
+嵌套默认值测试反复反转和删除依赖，从空槽和存活边分别恢复索引，核对图大小、无关函数身份和成环诊断。
 
 [属性驻留测试](../../test/compiler/ir/framework/run/interning.jiang)区分整数和同值源码偏移。
 `Context.same_after_shift` 核对统一平移量。`Symbols.compare_header` 使用 `Context.same_except_offsets` 判断语义是否改变，
@@ -413,7 +414,8 @@ pipeline.lower → tasks.convert_roots → stages.FunctionBatch → jiang.sema
 核对目标身份、SSA 结果、精确规则优先级和共享规则表不变。
 
 [函数转换](../../src/compiler/rebuild/stages.jiang)由 `Conversion.lower` 运行 FunctionPass 和嵌套定义验证。
-成功后 `FunctionBatch.publish` 同步提交约束、嵌套定义、默认实参和所有权工作项。
+完整编译时 `FunctionBatch.publish` 同步提交约束、嵌套定义、默认实参和所有权工作项。
+完整组的局部编辑先在 `FunctionChecks` 暂存非借用默认值依赖，安装结果时由 `Resolution.replace_defaults` 检查并写回。
 等待局部初值时，协调器可先发布已经闭合的区域，恢复帧仍归任务持有。
 批量转换和单项转换共用 `Conversion.prepare`、`Conversion.emit` 与 `FunctionBatch.accept`。
 所有权检查与清理生成只借用 `Pipeline&`，改写归任务所有的 Body。延迟析构、比较和常量读取通过
