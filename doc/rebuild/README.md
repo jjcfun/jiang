@@ -9,7 +9,7 @@
 
 ## 当前实现与审计
 
-初始审计基于 `aaafc600e` 和当时工作树中的请求表改动。下图已更新到 R2 的声明定位。
+初始审计基于 `aaafc600e` 和当时工作树中的请求表改动。下图已更新到 R2 的按需顺序和 R3 的递归声明身份。
 常规 [jiangc](../../src/compiler/jiangc.jiang) 与
 [独立入口](../../src/compiler/rebuild.jiang) 仍分别构建。独立 CLI 每次创建新的 Pipeline。
 
@@ -40,9 +40,8 @@ FileInputs.refresh
 | 优先级 | 已从代码确认 | 影响与待验证场景 |
 | --- | --- | --- |
 | 高 | [文件会话](../../src/compiler/rebuild/inputs.jiang)的局部重检仍单独安装结果。模板、求值区域和部分转储仍需工作副本 | 统一发布时机，用[完整冷对照](../../test/compiler/ir/framework/run/cold_check.jiang)约束失败恢复和多目标复用 |
-| 高 | [递归记录](../../src/compiler/dialect/core/aggregate/aggregate.jiang)按符号驻留，[具名定义](../../src/compiler/ir/schema.jiang)只能重复写入相同内容。整组重建仍沿用 Context | 同名递归记录改变字段后可能被误报为值递归。验证同一会话修改、撤销和重试 |
 | 高 | [请求提交](../../src/compiler/ir/requests.jiang)在锁外写入，再确认发布。[函数安装](../../src/compiler/rebuild/stages.jiang)逐项执行 | 请求结果被拒绝时，回调已经写入的图事实不会自动回滚。当前编辑先汇合任务，仍需验证真实图写入、取消及后续项失败 |
-| 中 | [编辑调度](../../src/compiler/rebuild/revisions.jiang)另行分批，按槽位和旧加载顺序接受变更。函数转换后再扫描语法和 IR 推断部分依赖 | 插入定义、增加嵌套区域或更换按需调用可能扩大重检范围。候选未命中和隐式读取容易遗漏 |
+| 中 | [编辑调度](../../src/compiler/rebuild/revisions.jiang)另行分批，按需集合增删仍需重建声明组。函数转换后再扫描语法和 IR 推断部分依赖 | 插入定义、增加嵌套区域或更换按需调用可能扩大重检范围。候选未命中和隐式读取容易遗漏 |
 | 中 | [Pipeline](../../src/compiler/rebuild/convert.jiang)承担方言组装、构造目标判定、借用准备与序列重写。[PassManager](../../src/compiler/ir/pass.jiang)执行局部 Pass，[tasks](../../src/compiler/rebuild/tasks.jiang)推进跨定义工作 | 保留两者的执行分工，将 Jiang 专用规则逐步移回所属方言 |
 | 中 | Body 能整理废弃属性槽，Context 持续追加驻留记录。失效闭包在请求表锁内遍历 | 长期会话需要量化存活量、驻留量和高扇入锁等待。逻辑记录增长不能直接推断进程泄漏 |
 
@@ -95,6 +94,15 @@ flowchart TD
 声明同步区分正文、签名、可见性、候选集合和位置的变化。作用域决定名称是否存在，驻留表只提供身份。
 无法稳定匹配的重载或匿名定义随所属范围失效。源码偏移单独核对，只有能可靠重定位的结果才允许在移动后复用。
 反射、调试信息或诊断读取的位置也属于输入。
+
+普通函数编辑和冷收集通过同一份函数头选择并校验入口。已发布的入口角色随签名移动或撤回。
+正文按符号存放，访问顺序独立维护。按需调用变化时，沿当前直接入口和暂存正文遍历依赖，
+命中已有定义仍继续发现其依赖。集合相同可在提交时换序，集合变化还需要同步处理证明、默认值和约束。
+
+[递归记录](../../src/compiler/dialect/core/aggregate/aggregate.jiang)首次前向引用从
+[类型表](../../src/compiler/ir/schema.jiang)分配名义身份，保存在解析图的布局操作上。
+同一声明重复读取和重建索引都能恢复原句柄。重新声明同名记录时取得新句柄，旧定义的字段不变。
+结构类型仍按方言、名称和参数驻留。新旧名义类型都随 Context 存活，长期会话的内存预算需要单独验证。
 
 ## 框架架构
 
