@@ -48,6 +48,11 @@ PassManager 负责已接入的转换，Pass 沿用调用方的域。
 [刷新入口](../../src/compiler/rebuild/revisions.jiang)按源码顺序对失效区间执行原有转换与所有权检查，
 在原位置替换函数。独立编译默认不记录跨版本依赖。
 
+[默认值编辑测试](../../test/compiler/ir/framework/run/file_inputs.jiang)同时保留显式传参和省略实参的调用方。
+等宽修改整数默认值只替换附属函数。移动默认表达式还会重检正文位置改变的主函数。
+测试从解析图核对唯一的 `default_use`，修改切片默认值时检查整组复核。
+跨 Context 对照会展开实例与静态字节符号中的驻留编号，核对其实际内容。
+
 [属性驻留测试](../../test/compiler/ir/framework/run/interning.jiang)区分整数和同值源码偏移。
 `Context.same_after_shift` 核对统一平移量。`Symbols.compare_header` 使用 `Context.same_except_offsets` 判断语义是否改变，
 保留方言、驻留名称和所有非偏移参数的比较。局部间距改变后，绑定图记录新坐标，未移动的调用方保留原请求版本。
