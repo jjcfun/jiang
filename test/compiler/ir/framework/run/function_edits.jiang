@@ -2,6 +2,7 @@
 #doc(module)
     从源码生成语法 IR，在同一语义会话中修改函数并与重新收集声明的结果核对。
 #end
+import std;
 alias ir = import "../../../../../src/compiler/ir";
 alias arith = import "../../../../../src/compiler/dialect/core/arith";
 alias sema = import "../../../../../src/compiler/dialect/jiang/sema";
@@ -47,6 +48,63 @@ Void check_shift(ir.Context& ctx, syntax.FunctionOps ops, UInt8[]& original, UIn
     assert(ops.shifted_header(ctx, b.ref_at(0), a.ref_at(0)) == expected);
 }
 
+/// 用声明锁固定写者取得提交权后的窗口，再让真实的签名编辑撤回旧请求。
+async Void drain(
+    ir.Context& ctx, sema.Resolution& r, syntax.FunctionOps ops, ir.Type word, ir.Type flag, Bool cancel
+) {
+    _ initial = parse(ctx, ops, "Int f() { 1 }");
+    _ changed = parse(ctx, ops, "Bool f() { true }");
+    _ q! = collect(ctx, r, ops, word, flag, initial$.ref());
+    _ symbol = q.symbols_view().definition(ctx, null, "f")$.some();
+    _ header = q.symbols_view().header(symbol)$.some()$.get();
+    _ key = r.ops.signature_key(ctx, symbol);
+    _ op = r.with_declarations<ir.Operation>({ [ctx, header] data =>
+        _ block = data.graph.block;
+        _ spelling = data.graph.ops.spelling(ctx, header.symbol);
+        data.graph.ops.append(ctx, data.graph.body$.mut_ref(), block,
+            .signature(header.index, header.owner), header.location, symbol_name = spelling)
+    });
+    ir.Type[0] params = [];
+    _ update = sema.SignatureUpdate.build(ctx, header, op, params[..], word, null, null, null)$.some();
+    guard r.shared.try_request(key) is .produce(ticket) else { assert(false); return; }
+    _ held = std.Atomic<Bool>(false);
+    _ release = std.Atomic<Bool>(false);
+    Task<Bool> lock = Task(domain = domains.worker) { [r, ref held, ref release] =>
+        r.with_declarations<Bool>({ [held, release] data =>
+            held.set(true);
+            while (!release.get()) {}
+            true
+        })
+    };
+    while (!held.get()) {}
+    Task<Bool> writer = Task(domain = domains.worker) { [ctx, r, ticket, update] =>
+        r.commit_signature(ctx, ticket, update)
+    };
+    while (r.shared.active(ticket, key)) {}
+    {
+        Task<Bool> edit = Task { [ctx, r, ops, ref! q, symbol, ref changed] =>
+            q.revise_function(ctx, r, ops, symbol, changed.ref_at(0))
+        };
+        assert(r.shared.waiter_count(key) == 1);
+        if (cancel) { edit.cancel_and_await(); release.set(true); }
+        else { release.set(true); assert(edit.await()); }
+        assert(lock.await() && !writer.await());
+    }
+    assert(r.shared.completed(key) == null && r.shared.waiter_count(key) == 0);
+    if (cancel) {
+        assert(resolve(ctx, r, q$.ref(), ops, initial.ref_at(0)) == update.signature);
+        assert(q.revise_function(ctx, r, ops, symbol, changed.ref_at(0)));
+    }
+    assert(!r.commit_signature(ctx, ticket, update));
+    _ current = resolve(ctx, r, q$.ref(), ops, changed.ref_at(0))$.some();
+    assert(current != update.signature && r.shared.completed(key) == current);
+    assert(r.with_declarations<Bool>({ [ctx, symbol, current, op] data =>
+        data.graph.clear_analyses();
+        data.graph.lookup(ctx, symbol) == op && data.graph.lookup_signature(ctx, symbol) == current
+            && ir.verify(ctx, data.graph.body$.ref()) == null
+    }));
+}
+
 async Int check() {
     _ ctx! = ir.Context();
     _ d = sema.dialect(ctx$.mut_ref());
@@ -56,7 +114,11 @@ async Int check() {
     _ ops = syntax.FunctionOps.define(ctx$.mut_ref());
     _ r! = sema.Resolution.define(ctx$.mut_ref(), d);
     _ cold = sema.Resolution.define(ctx$.mut_ref(), d);
+    _ edited_graph = sema.Resolution.define(ctx$.mut_ref(), d);
+    _ cancelled_graph = sema.Resolution.define(ctx$.mut_ref(), d);
     _ c = ctx$.ref();
+    drain(c, edited_graph$.ref(), ops, word, flag, false);
+    drain(c, cancelled_graph$.ref(), ops, word, flag, true);
     UInt8[]& source = "Int f(Box<(Int a, Bool b), 3>[]& x, Int[4] y) { 0 }";
     check_shift(c, ops, source, "  Int f(Box<(Int a, Bool b), 3>[]& x, Int[4] y) { 1 }", true);
     check_shift(c, ops, source, "  Int f(Box<(Int a, Bool b), 3>[]& x, Int[5] y) { 0 }", false);
@@ -121,5 +183,6 @@ async Int check() {
 }
 
 Int main() {
+    domains.configure_worker_limit(UInt32(4));
     return coroutine.sync(domains.coordinator) { check() };
 }
