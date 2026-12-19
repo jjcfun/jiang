@@ -1,0 +1,131 @@
+#doc(module)
+    从已收集的声明执行目标转换。只有完整目标通过后才向调用方交付可复用的函数定义。
+#end
+alias reachability = import "./reachability.jiang";
+alias evaluations = import "./evaluations.jiang";
+alias tasks = import "./tasks.jiang";
+alias stages = import "./stages.jiang";
+alias ir = import "../ir";
+alias convert = import "./convert.jiang";
+alias func = import "../dialect/core/func";
+alias syntax = import "../dialect/jiang/syntax";
+alias sema = import "../dialect/jiang/sema";
+alias diagnostic = import "../diagnostic.jiang";
+alias sources = import "../source/store.jiang";
+alias packages = import "./package_graph.jiang";
+alias list = import "../support/list.jiang";
+alias runtime = import "./runtime.jiang";
+import std;
+
+public Bool missing(diagnostic.DiagnosticStore&! diagnostics, Int root) {
+    return stages.report(diagnostics, ir.Location(source = root, start = 0, length = 0),
+        "unknown_function", "no matching function");
+}
+
+/// 保留定义时，求值和发射只能改写独立正文。一次性编译直接移交所有权。
+public async stages.Publication? run(
+    convert.Pipeline&! p, syntax.FunctionOps ops, list.ArrayList<ir.Body>& input, sema.signatures.Requests&! requests,
+    stages.Stage mode, UInt8[]&? selected, std.StringBuilder&! text, diagnostic.DiagnosticStore&! diagnostics,
+    sources.SourceStore&! files, Bool&! unaligned, packages.Graph& graph, Bool preserve = false
+) {
+    _ root_file = requests.declarations().file_at(0)$.some();
+    if mode == .resolution && !requests.rebuild_bindings(p.ctx$.ref(), p.resolution$.mut_ref()) {
+        _ loc = ir.Location(source = root_file, start = 0, length = 0);
+        stages.report(diagnostics, loc, "invalid_bindings", "invalid declaration bindings");
+        return null;
+    }
+    _ concrete = selected == null && (mode == .core_ir || mode == .llvm_ir);
+    _ evaluate = concrete || mode != .signatures && ops.needs_evaluation(p.ctx$.ref(), input);
+    _ checking = mode == .check || mode == .resolution;
+    // 完整导入的源码全部检查。选择性导入的类型按实际调用关系加载定义。
+    _ roots_by_file = p.resolution.reachable_files(p.ctx$.ref(), requests.symbols_view(), root_file, graph.included());
+    _ lazy = requests.declarations().file_at(roots_by_file.len()) != null;
+    _ publication! = stages.Publication(retain = preserve || evaluate || !checking || lazy);
+    guard tasks.convert_roots(p, ops, input, publication$.mut_ref(), requests,
+        diagnostics, roots_by_file$.ref(), lazy, evaluate, mode, selected, text) is .some(found)
+        else { return null; }
+    if (!finish(p, requests$.ref(), publication$.mut_ref(), preserve, root_file, mode, selected, found,
+        checking, evaluate, concrete, text, diagnostics, files, unaligned)) { return null; }
+    return publication;
+}
+
+/// 所有目标先复核公开接口，需要求值时再执行完整依赖闭包。
+async Bool finish(
+    convert.Pipeline&! p, sema.signatures.Requests& requests, stages.Publication&! publication,
+    Bool preserve, Int root_file, stages.Stage mode, UInt8[]&? selected, Bool found, Bool checking, Bool evaluate,
+    Bool concrete, std.StringBuilder&! text, diagnostic.DiagnosticStore&! diagnostics,
+    sources.SourceStore&! files, Bool&! unaligned
+) {
+    _ program! = reachability.Program();
+    _ roots! = evaluations.Requests();
+    _ functions_access! = publication.exclusive();
+    stages.Functions&! functions = functions_access.value().results$.mut_ref();
+    _ dumps! = list.ArrayList<ir.Body>();
+    _ results! = list.ArrayList<ir.Type?>();
+    _ count = functions.len();
+    for Int i in 0..count {
+        if (mode == .signatures || checking && !evaluate) { break; }
+        _ item! = if preserve { functions.snapshot(p.ctx$.ref(), i) } else { functions.take(i) };
+        if (item.direct && selected != null && item.generic && !item.nested
+            && (mode == .core_ir || mode == .llvm_ir)) {
+            return stages.report(diagnostics, item.body.location(item.body.root()), "unbound_generic_parameter",
+                "select a concrete caller or dump the generic semantic IR");
+        }
+        if (!item.finish(p, diagnostics)) { return false; }
+        _ body! = item.body$.move();
+        if ((selected == null || item.direct) && !checking && mode != .runtime
+            && !(item.evaluation != null && mode == .llvm_ir)
+            && (!(item.nested || item.generic) || mode == .sema_ir)) {
+            if (evaluate && mode != .sema_ir) {
+                ir.Replacement[0] empty = [];
+                dumps.add(body.clone_with(p.ctx$.mut_ref(), empty[..]));
+                ir.Type? t = if item.evaluation is .some(sig) { func.component(p.ctx$.ref(), sig, 0) } else { null };
+                results.add(t);
+            } else if (!stages.dump_checked(p, body$.mut_ref(), mode, text, diagnostics, requests.layouts())) {
+                return false;
+            }
+            if (!evaluate) { continue; }
+        }
+        roots.register(p, program$.mut_ref(), body, item.generic, item.nested, item.evaluation, item.storage,
+            item.scopes$.move(), item.constructor, item.facts$.ref());
+    }
+    if selected == null
+        && requests.check_exports(p.ctx$.ref(), p.resolution$.ref()) is .some(issue) {
+        return stages.report(diagnostics, issue.location, issue.code, issue.code);
+    }
+    if (selected != null && !found) {
+        return missing(diagnostics, root_file);
+    }
+    if (mode == .resolution) {
+        if p.resolution.dump(p.ctx$.ref(), text) is .some(loc) {
+            return stages.report(diagnostics, loc, "invalid_resolution", "invalid resolution graph");
+        }
+    }
+    if (mode != .runtime && !evaluate) { return true; }
+    _ bindings = requests.bindings(publication.calls.sites$.ref());
+    if (!roots.run(p, program$.mut_ref(), diagnostics, bindings$.ref(), concrete)) { return false; }
+    for Int i in 0..dumps.len() {
+        ir.Body&! body = dumps.mut_ref_at(i);
+        if (!roots.bind(p, body, diagnostics)
+            || !stages.lower_core(p, body, diagnostics, bindings.layouts, results.get(i))
+            || !stages.dump(p, body, mode, text, diagnostics)) { return false; }
+    }
+    for Int i in 0..roots.instances.len() {
+        _ signature = roots.instances.get(i);
+        guard program.resolve(p, bindings$.ref(), signature) is .some(index) else {
+            return stages.report(diagnostics, ir.Location(source = root_file, start = 0, length = 0),
+                "invalid_specialization", "cannot dump generic instance");
+        }
+        _ site = ir.Location(source = root_file, start = 0, length = 0);
+        if (!stages.prepare(p, program$.mut_ref(), index, site, diagnostics, bindings$.ref())) {
+            return false;
+        }
+        ir.Body&! instance = program.body(index);
+        if (!roots.bind(p, instance, diagnostics)
+            || !stages.dump(p, instance, mode, text, diagnostics)) { return false; }
+    }
+    if (mode != .runtime) { return true; }
+    _ entry = p.resolution.program_entry(p.ctx$.ref());
+    return runtime.emit_program(p, program, entry, root_file, text, diagnostics, files, roots$.mut_ref(),
+        bindings$.ref(), unaligned);
+}
