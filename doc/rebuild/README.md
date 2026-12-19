@@ -22,16 +22,20 @@ FileInputs.refresh → check_group ────────┴→ collect_group 
 FileInputs.refresh
   普通声明 → prepare → revise_sources 或正文更新 → refresh_bodies
   组内编辑 → Edits.apply ─┐
-  refresh_bodies ─────────┴→ convert_changes → 临时 Publication → install
+  refresh_bodies ─────────┴→ convert_changes → 临时 Publication → check_exports → install
+  已检查的定义 → lowering.finish → 转储、求值或发射
 ```
 
 正式编译和编辑会话的完整组共用[目标转换](../../src/compiler/rebuild/lowering.jiang)。
 只有收尾成功，编辑会话才接收定义和有效版本。增量更新仅处理能独立发布的正文。
 需要求值的输入进入完整组，仍须消除重复解析和整组重算。
+目标由当前语法和请求的阶段共同确定。完成检查后，语义 IR、Core、LLVM 和运行期发射
+可重复读取同一批定义。语法和签名在更早的阶段输出。一次性编译可移交正文所有权。
+保留定义时，检查和运行期发射先借用普通函数，首次改写才在 Program 内物化。
 
 | 优先级 | 已从代码确认 | 影响与待验证场景 |
 | --- | --- | --- |
-| 高 | [文件会话](../../src/compiler/rebuild/inputs.jiang)的局部重检仍直接安装结果。求值时 [Program](../../src/compiler/rebuild/reachability.jiang) 接收独占正文，长期会话须复制整批参与注册的定义 | 让求值按需取得工作正文，继续用[完整冷对照](../../test/compiler/ir/framework/run/cold_check.jiang)约束发布时机和失败恢复 |
+| 高 | [文件会话](../../src/compiler/rebuild/inputs.jiang)的局部重检仍单独安装结果。模板、求值区域和部分转储仍需工作副本 | 统一发布时机，用[完整冷对照](../../test/compiler/ir/framework/run/cold_check.jiang)约束失败恢复和多目标复用 |
 | 高 | [递归记录](../../src/compiler/dialect/core/aggregate/aggregate.jiang)按符号驻留，[具名定义](../../src/compiler/ir/schema.jiang)只能重复写入相同内容。整组重建仍沿用 Context | 同名递归记录改变字段后可能被误报为值递归。验证同一会话修改、撤销和重试 |
 | 高 | [请求提交](../../src/compiler/ir/requests.jiang)在锁外写入，再确认发布。[函数安装](../../src/compiler/rebuild/stages.jiang)逐项执行 | 请求结果被拒绝时，回调已经写入的图事实不会自动回滚。当前编辑先汇合任务，仍需验证真实图写入、取消及后续项失败 |
 | 中 | [编辑调度](../../src/compiler/rebuild/revisions.jiang)另行分批，按槽位和旧加载顺序接受变更。函数转换后再扫描语法和 IR 推断部分依赖 | 插入定义、增加嵌套区域或更换按需调用可能扩大重检范围。候选未命中和隐式读取容易遗漏 |

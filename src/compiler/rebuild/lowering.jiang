@@ -32,6 +32,26 @@ public Bool check_exports(
     return true;
 }
 
+/// 由请求的终点和当前语法共同决定转换边界。不同阶段不能各自推断是否需要求值。
+public struct Target: Copyable {
+    stages.Stage mode;
+    Bool selected;
+    Bool checking;
+    Bool concrete;
+    Bool evaluate;
+
+    public init(
+        self, ir.Context& ctx, syntax.FunctionOps ops, list.ArrayList<ir.Body>& input,
+        stages.Stage mode, Bool selected = false
+    ) {
+        self.mode = mode;
+        self.selected = selected;
+        self.checking = mode == .check || mode == .resolution;
+        self.concrete = !selected && (mode == .core_ir || mode == .llvm_ir);
+        self.evaluate = self.concrete || mode != .signatures && ops.needs_evaluation(ctx, input);
+    }
+}
+
 /// 保留定义时，求值和发射只能改写独立正文。一次性编译直接移交所有权。
 public async stages.Publication? run(
     convert.Pipeline&! p, syntax.FunctionOps ops, list.ArrayList<ir.Body>& input, sema.signatures.Requests&! requests,
@@ -44,28 +64,31 @@ public async stages.Publication? run(
         stages.report(diagnostics, loc, "invalid_bindings", "invalid declaration bindings");
         return null;
     }
-    _ concrete = selected == null && (mode == .core_ir || mode == .llvm_ir);
-    _ evaluate = concrete || mode != .signatures && ops.needs_evaluation(p.ctx$.ref(), input);
-    _ checking = mode == .check || mode == .resolution;
+    _ target = Target(p.ctx$.ref(), ops, input, mode, selected != null);
     // 完整导入的源码全部检查。选择性导入的类型按实际调用关系加载定义。
     _ roots_by_file = p.resolution.reachable_files(p.ctx$.ref(), requests.symbols_view(), root_file, graph.included());
     _ lazy = requests.declarations().file_at(roots_by_file.len()) != null;
-    _ publication! = stages.Publication(retain = preserve || evaluate || !checking || lazy);
+    _ publication! = stages.Publication(retain = preserve || target.evaluate || !target.checking || lazy);
     guard tasks.convert_roots(p, ops, input, publication$.mut_ref(), requests,
-        diagnostics, roots_by_file$.ref(), lazy, evaluate, mode, selected, text) is .some(found)
+        diagnostics, roots_by_file$.ref(), lazy, target.evaluate, mode, selected, text) is .some(found)
         else { return null; }
-    if (!finish(p, requests$.ref(), publication$.mut_ref(), preserve, root_file, mode, selected, found,
-        checking, evaluate, concrete, text, diagnostics, files, unaligned)) { return null; }
+    if (selected != null && !found) {
+        missing(diagnostics, root_file);
+        return null;
+    }
+    if (!finish(target, p, requests$.ref(), publication$.mut_ref(), text, diagnostics, files,
+        unaligned, preserve)) { return null; }
     return publication;
 }
 
-/// 所有目标先复核公开接口，需要求值时再执行完整依赖闭包。
-async Bool finish(
-    convert.Pipeline&! p, sema.signatures.Requests& requests, stages.Publication&! publication,
-    Bool preserve, Int root_file, stages.Stage mode, UInt8[]&? selected, Bool found, Bool checking, Bool evaluate,
-    Bool concrete, std.StringBuilder&! text, diagnostic.DiagnosticStore&! diagnostics,
-    sources.SourceStore&! files, Bool&! unaligned
+/// 对本轮完整转换的定义执行目标收尾。复用已检查定义时保留原始正文。
+public async Bool finish(
+    Target target, convert.Pipeline&! p, sema.signatures.Requests& requests, stages.Publication&! publication,
+    std.StringBuilder&! text, diagnostic.DiagnosticStore&! diagnostics, sources.SourceStore&! files,
+    Bool&! unaligned, Bool preserve = true
 ) {
+    _ root_file = requests.symbols_view().file_at(0)$.some();
+    _ mode = target.mode;
     _ roots! = evaluations.Requests();
     _ functions_access! = publication.exclusive();
     stages.Functions&! functions = functions_access.value().results$.mut_ref();
@@ -74,23 +97,24 @@ async Bool finish(
     _ results! = list.ArrayList<ir.Type?>();
     _ count = functions.len();
     for Int i in 0..count {
-        if (mode == .signatures || checking && !evaluate) { break; }
-        if preserve && (checking || mode == .runtime) && functions.reusable_body(i) is .some(checked) {
+        if (mode == .signatures || target.checking && !target.evaluate) { break; }
+        if preserve && (target.checking || mode == .runtime)
+            && functions.reusable_body(i) is .some(checked) {
             program.retain(p.ctx$.ref(), checked);
             continue;
         }
         _ item! = if preserve { functions.snapshot(p.ctx$.ref(), i) } else { functions.take(i) };
-        if (item.direct && selected != null && item.generic && !item.nested
+        if (item.direct && target.selected && item.generic && !item.nested
             && (mode == .core_ir || mode == .llvm_ir)) {
             return stages.report(diagnostics, item.body.location(item.body.root()), "unbound_generic_parameter",
                 "select a concrete caller or dump the generic semantic IR");
         }
         if (!item.finish(p, diagnostics)) { return false; }
         _ body! = item.body$.move();
-        if ((selected == null || item.direct) && !checking && mode != .runtime
+        if ((!target.selected || item.direct) && !target.checking && mode != .runtime
             && !(item.evaluation != null && mode == .llvm_ir)
             && (!(item.nested || item.generic) || mode == .sema_ir)) {
-            if (evaluate && mode != .sema_ir) {
+            if (target.evaluate && mode != .sema_ir) {
                 ir.Replacement[0] empty = [];
                 dumps.add(body.clone_with(p.ctx$.mut_ref(), empty[..]));
                 ir.Type? t = if item.evaluation is .some(sig) { func.component(p.ctx$.ref(), sig, 0) } else { null };
@@ -98,23 +122,20 @@ async Bool finish(
             } else if (!stages.dump_checked(p, body$.mut_ref(), mode, text, diagnostics, requests.layouts())) {
                 return false;
             }
-            if (!evaluate) { continue; }
+            if (!target.evaluate) { continue; }
         }
         roots.register(p, program$.mut_ref(), body, item.generic, item.nested, item.evaluation, item.storage,
             item.scopes$.move(), item.constructor, item.facts$.ref());
     }
-    if (selected == null && !check_exports(p$.ref(), requests, diagnostics)) { return false; }
-    if (selected != null && !found) {
-        return missing(diagnostics, root_file);
-    }
+    if (!target.selected && !check_exports(p$.ref(), requests, diagnostics)) { return false; }
     if (mode == .resolution) {
         if p.resolution.dump(p.ctx$.ref(), text) is .some(loc) {
             return stages.report(diagnostics, loc, "invalid_resolution", "invalid resolution graph");
         }
     }
-    if (mode != .runtime && !evaluate) { return true; }
+    if (mode != .runtime && !target.evaluate) { return true; }
     _ bindings = requests.bindings(publication.calls.sites$.ref());
-    if (!roots.run(p, program$.mut_ref(), diagnostics, bindings$.ref(), concrete)) { return false; }
+    if (!roots.run(p, program$.mut_ref(), diagnostics, bindings$.ref(), target.concrete)) { return false; }
     for Int i in 0..dumps.len() {
         ir.Body&! body = dumps.mut_ref_at(i);
         if (!roots.bind(p, body, diagnostics)
