@@ -9,7 +9,7 @@
 
 ## 当前实现与审计
 
-初始审计基于 `aaafc600e` 和当时工作树中的请求表改动。下图已更新到 R2 的按需顺序和 R3 的递归声明身份。
+初始审计基于 `aaafc600e` 和当时工作树中的请求表改动。下图涵盖目标验收、按需顺序和文件修订复用。
 常规 [jiangc](../../src/compiler/jiangc.jiang) 与
 [独立入口](../../src/compiler/rebuild.jiang) 仍分别构建。独立 CLI 每次创建新的 Pipeline。
 
@@ -21,14 +21,14 @@ FileInputs.refresh → check_group ────────┴→ collect_group 
 
 FileInputs.refresh
   普通声明 → prepare → revise_sources 或正文更新 → refresh_bodies
-  组内编辑 → Edits.apply ─┐
-  refresh_bodies ─────────┴→ convert_changes → 临时 Publication → check_exports → install
+  组内编辑 → plan/accept ─┐
+  refresh_bodies ─────────┴→ convert_changes → 临时 Publication → install → lowering.finish
   已检查的定义 → lowering.finish → 转储、求值或发射
 ```
 
 正式编译和编辑会话的完整组共用[目标转换](../../src/compiler/rebuild/lowering.jiang)。
 只有收尾成功，编辑会话才接收定义和有效版本。增量更新仅处理能独立发布的正文。
-需要求值的输入进入完整组，仍须消除重复解析和整组重算。
+局部编辑安装成功后也要完成同一目标验收。需要求值的输入进入完整组，仍须收窄重算范围。
 目标由当前语法和请求的阶段共同确定。完成检查后，语义 IR、Core、LLVM 和运行期发射
 可重复读取同一批定义。语法和签名在更早的阶段输出。一次性编译可移交正文所有权。
 保留定义时，检查和运行期发射先借用普通函数，首次改写才在 Program 内物化。
@@ -89,7 +89,9 @@ flowchart TD
 整轮没有进展时才报告仍未解决的导入。
 
 构建常量依赖构建配置，计算型导入依赖求值读取的定义。重算时必须能取得原始表达式。
-当前收集过程会原地物化或折叠这两类语法，迁移时应将结果写到语义事实或局部工作 IR，保持文件语法可重用。
+文件会话按修订复用语法和预导入候选。物化时移出原声明，重新发现入口前按位置恢复，再按本轮配置和依赖求值。
+[条件导入对照](../../test/compiler/ir/framework/run/demand_outputs.jiang)覆盖配置往返、未选中模块变更、
+条件函数变更和导入失败恢复。原始表达式可以复用，语义结果仍按组重算。
 
 声明同步区分正文、签名、可见性、候选集合和位置的变化。作用域决定名称是否存在，驻留表只提供身份。
 无法稳定匹配的重载或匿名定义随所属范围失效。源码偏移单独核对，只有能可靠重定位的结果才允许在移动后复用。
