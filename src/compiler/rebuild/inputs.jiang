@@ -67,7 +67,7 @@ struct CoreImports: Movable {
 
 source.SourceId? resolve_import(
     ir.Context&! ctx, syntax.FunctionOps ops, sources.SourceStore&! files, packages.Graph&! graph,
-    syntax.Alias binding, ir.Location loc, diagnostic.DiagnosticStore&! diagnostics, Bool reload
+    syntax.Alias binding, ir.Location loc, diagnostic.DiagnosticStore&! diagnostics
 ) {
     guard ctx.arguments(binding.path)[0] is .attribute(path) else { return null; }
     _ file = source.SourceId(loc.source$.some());
@@ -85,10 +85,7 @@ source.SourceId? resolve_import(
         entry = graph.relative(ctx, ops, files, file, bytes, loc, diagnostics);
     }
     if (!diagnostics.empty()) { return null; }
-    if entry is .some(target) {
-        _ loaded = if reload { packages.read_source(files, target) } else { files.ensure_source(target) };
-        if (loaded) { return target; }
-    }
+    if entry is .some(target) && graph.read_source(files, target) { return target; }
     stages.report(diagnostics, loc, "import_not_found", "cannot load import");
     return null;
 }
@@ -98,20 +95,8 @@ struct FileBinding: Copyable {
     Bool library = false;
 }
 
-Bool independent(syntax.File& unit, ir.Context& ctx, syntax.FunctionOps ops) {
-    if (!unit.names.empty() || unit.evaluations != 0) { return false; }
-    for ref item in unit.bodies.slice() {
-        _ root = item.root();
-        if (item.name(root) == ops.function) { continue; }
-        guard item.name(root) == syntax.alias_op(ctx)
-            && syntax.Alias.decode(ctx, item.attrs(root), item.location(root)) is .some(binding)
-            && binding.container == null && (binding.importing() || !binding.flatten(ctx)) else { return false; }
-    }
-    return true;
-}
-
 /// 协调任务只持有本轮新解析、待接受的文件。
-public alias ParsedFiles = map.WyHashMap<Int, parser.ParsedFile>;
+alias ParsedFiles = map.WyHashMap<Int, parser.ParsedFile>;
 
 /// 完整声明组只记录包归属和导入凭据。
 struct GroupInputs: Movable {
@@ -126,9 +111,10 @@ struct GroupInputs: Movable {
     ir.RequestObservation? version! = null;
 
     source.SourceId? builtin(
-        Self&! self, ir.Context& ctx, sources.SourceStore&! files, UInt8[]& path, Bool include
+        Self&! self, Discovery&! found, ir.Context& ctx, sources.SourceStore&! files, UInt8[]& path, Bool include
     ) {
         guard packages.Graph.builtin(files, path) is .some(file) else { return null; }
+        found.include(file);
         if (self.track) { self.builtins.add((syntax.spelling(ctx, path), file, include)); }
         return file;
     }
@@ -143,7 +129,7 @@ struct GroupInputs: Movable {
         for Int i in 0..self.bindings.len() {
             _ item = current.file_at(i);
             _ file = source.SourceId(item.id);
-            if (!packages.read_source(files, file)) { return false; }
+            if (!graph.read_source(files, file)) { return false; }
             if (files.revision(file) != item.revision) {
                 if (!self.local_edits || self.bindings.get(i).library) { return false; }
                 changed.add(i);
@@ -154,7 +140,7 @@ struct GroupInputs: Movable {
         }
         _ diagnostics! = diagnostic.DiagnosticStore();
         for edge in self.imports.slice() {
-            if (resolve_import(ctx, ops, files, graph, edge[0], edge[1], diagnostics$.mut_ref(), true) != edge[2]) {
+            if (resolve_import(ctx, ops, files, graph, edge[0], edge[1], diagnostics$.mut_ref()) != edge[2]) {
                 return false;
             }
         }
@@ -234,16 +220,16 @@ struct GroupInputs: Movable {
 Bool register(
     ir.Context&! ctx, syntax.FunctionOps ops, sources.SourceStore&! files, ir.Body& item, Int input,
     packages.Graph&! graph, sema.signatures.Index&! index, sema.Resolution& resolution, Bool syntax_only,
-    diagnostic.DiagnosticStore&! diagnostics, GroupInputs&! group, ir.Symbol? reserved = null, Bool library = false
+    diagnostic.DiagnosticStore&! diagnostics, Discovery&! found,
+    ir.Symbol? reserved = null, Bool library = false
 ) {
     _ root = item.root();
     Int? imported! = null;
     if (!syntax_only && item.name(root) == syntax.alias_op(ctx)) {
         _ loc = item.location(root);
         if syntax.Alias.decode(ctx, item.attrs(root), loc) is .some(binding) && binding.importing() {
-            guard resolve_import(ctx, ops, files, graph, binding, loc, diagnostics, group.track) is .some(target)
+            guard found.resolve(ctx, ops, files, graph, binding, loc, diagnostics) is .some(target)
                 else { return false; }
-            if (group.track) { group.imports.add((binding, loc, target)); }
             imported = index.intern_module(ctx, target.index, graph.root_file(target));
         }
     }
@@ -256,23 +242,19 @@ Bool register(
 async Bool collect_group(
     convert.Pipeline&! p, syntax.FunctionOps ops, sources.SourceStore&! files, syntax.Files&! bodies,
     packages.Graph&! graph, sema.signatures.Requests&! requests, Bool syntax_only, Bool release,
-    diagnostic.DiagnosticStore&! diagnostics, GroupInputs&! group, ParsedFiles&! ready
+    diagnostic.DiagnosticStore&! diagnostics, GroupInputs&! group, Discovery&! found
 ) {
     bodies.begin();
     _ pending! = list.ArrayList<(Int, ir.Symbol?)>();
-    Int cursor! = 0;
     Bool core! = false;
     _ imports! = CoreImports();
     Bool executor! = false;
     while true {
-        while requests.declarations().file_at(cursor) is .some(id) {
-            _ file = source.SourceId(id);
-            _ index = requests.symbols_view();
-            tasks.parse_files(p.ctx$.ref(), ops, files, bodies$.ref(), ready, file, cursor + 1,
-                { [index] i => index.file_at(i) });
-            cursor += 1;
+        while found.next(p.ctx$.ref(), ops, files, bodies$.ref()) is .some(file) {
+            _ id = file.index;
+            _ slot = bodies.file_count();
             _ start = bodies.len();
-            if ready.take(id) is .some(unit) {
+            if found.parsed.take(id) is .some(unit) {
                 _ parsed! = unit;
                 if (!parsed.publish(diagnostics, bodies)) { return false; }
             } else { bodies.include(id); }
@@ -304,19 +286,20 @@ async Bool collect_group(
                     continue;
                 }
                 if (!register(p.ctx$.mut_ref(), ops, files, item, i, graph, requests.declarations(),
-                    p.resolution$.ref(), syntax_only, diagnostics, group, library = library)) { return false; }
+                    p.resolution$.ref(), syntax_only, diagnostics, found, library = library)) { return false; }
             }
             if (!syntax_only) {
-                imports.collect(p.ctx$.mut_ref(), requests, bodies.file_at(cursor - 1).names.slice(), id);
+                imports.collect(p.ctx$.mut_ref(), requests, bodies.file_at(slot).names.slice(), id);
             }
             if (group.track) {
-                if (!library && bodies.needs_evaluation(cursor - 1)) { group.local_edits = false; }
+                if (!library && bodies.needs_evaluation(slot)) { group.local_edits = false; }
                 group.bindings.add(FileBinding(root = graph.root_file(file), library = library));
             }
         }
         if (imports.traits && !core) {
-            guard group.builtin(p.ctx$.ref(), files, "src/compiler/core/traits.jiang", true) is .some(base)
-                && group.builtin(p.ctx$.ref(), files, "src/compiler/core/primitives.jiang", true) is .some(scalars) else {
+            _ ctx = p.ctx$.ref();
+            guard group.builtin(found, ctx, files, "src/compiler/core/traits.jiang", true) is .some(base)
+                && group.builtin(found, ctx, files, "src/compiler/core/primitives.jiang", true) is .some(scalars) else {
                 _ site = ir.Location(source = null, start = 0, length = 0);
                 return stages.report(diagnostics, site, "import_not_found", "missing core declarations");
             }
@@ -328,7 +311,8 @@ async Bool collect_group(
             continue;
         }
         if (imports.executor && !executor) {
-            guard group.builtin(p.ctx$.ref(), files, "src/compiler/core/executor.jiang", true) is .some(module) else {
+            _ ctx = p.ctx$.ref();
+            guard group.builtin(found, ctx, files, "src/compiler/core/executor.jiang", true) is .some(module) else {
                 _ site = ir.Location(source = null, start = 0, length = 0);
                 return stages.report(diagnostics, site, "import_not_found", "missing executor declarations");
             }
@@ -344,7 +328,7 @@ async Bool collect_group(
                 _ scalar = string.equal(p.ctx.attribute_name(name), "AtomicValue");
                 UInt8[]& path = if mutex { "src/compiler/core/mutex.jiang" }
                     else if scalar { "src/compiler/core/atomic_value.jiang" } else { "src/compiler/core/atomic.jiang" };
-                guard group.builtin(p.ctx$.ref(), files, path, false) is .some(module) else {
+                guard group.builtin(found, p.ctx$.ref(), files, path, false) is .some(module) else {
                     _ site = ir.Location(source = null, start = 0, length = 0);
                     return stages.report(diagnostics, site, "import_not_found", "missing implicit core type");
                 }
@@ -380,7 +364,7 @@ async Bool collect_group(
             bodies.derive(p.ctx$.ref(), ops, i, selected);
             _ item = bodies.ref_at(i);
             if (!register(p.ctx$.mut_ref(), ops, files, item, i, graph, requests.declarations(),
-                p.resolution$.ref(), false, diagnostics, group, task[1])) { return false; }
+                p.resolution$.ref(), false, diagnostics, found, task[1])) { return false; }
         }
         if (deferred.len() == pending.len()) {
             diagnostics.append(errors);
@@ -389,6 +373,8 @@ async Bool collect_group(
         pending = deferred;
     }
     bodies.finish();
+    assert(found.consumed == found.imports.len());
+    if (group.track) { group.imports = found.imports.take(); }
     ir.Context&! ctx = p.ctx$.mut_ref();
     if requests.declarations().finish(ctx, p.resolution$.ref()) is .some(issue) {
         return stages.report(diagnostics, issue.location, issue.code, issue.code);
@@ -398,8 +384,11 @@ async Bool collect_group(
 
 enum Preparation: Copyable { ready, group, failed }
 
-/// 按源码身份发现显式导入。文件槽只在这次遍历中定位目标，声明图尚未分配模块编号。
-struct Discovery: Movable {
+/// 本轮按文件身份调度解析。显式导入、隐式模块和求值选出的目标都追加到同一队列。
+public struct Discovery: Movable {
+    ParsedFiles parsed! = ParsedFiles();
+    Int cursor! = 0;
+    Int consumed! = 0;
     list.ArrayList<source.SourceId> files! = list.ArrayList<source.SourceId>();
     map.WyHashMap<Int, Int> slots! = map.WyHashMap<Int, Int>();
     list.ArrayList<(syntax.Alias, ir.Location, source.SourceId)> imports!
@@ -412,36 +401,69 @@ struct Discovery: Movable {
         self.files.add(file);
     }
 
+    /// 预检与声明登记都按源码顺序消费同一批导入。重新遍历不重复解析路径或加载文件。
+    Void begin(Self&! self, source.SourceId entry) {
+        self.include(entry);
+        self.cursor = 0;
+        self.consumed = 0;
+    }
+
+    async source.SourceId? next(
+        Self&! self, ir.Context& ctx, syntax.FunctionOps ops, sources.SourceStore& store, syntax.Files& current
+    ) {
+        if (self.cursor == self.files.len()) { return null; }
+        _ file = self.files.get(self.cursor);
+        self.cursor += 1;
+        _ order = self.files.slice();
+        tasks.parse_files(ctx, ops, store, current, self.parsed$.mut_ref(), file, self.cursor,
+            { [order] i =>
+                if (i >= order.length) { return null; }
+                order[i].index
+            });
+        return file;
+    }
+
+    /// 同轮预检只消费原声明的连续前缀。登记时先沿用这些边，随后按实际选择追加新边。
+    source.SourceId? resolve(
+        Self&! self, ir.Context&! ctx, syntax.FunctionOps ops, sources.SourceStore&! store, packages.Graph&! graph,
+        syntax.Alias binding, ir.Location loc, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        if (self.consumed < self.imports.len()) {
+            _ edge = self.imports.get(self.consumed);
+            assert(edge[1].source == loc.source && edge[1].start == loc.start && edge[0].path == binding.path);
+            self.consumed += 1;
+            return edge[2];
+        }
+        guard resolve_import(ctx, ops, store, graph, binding, loc, diagnostics) is .some(target)
+            else { return null; }
+        self.imports.add((binding, loc, target));
+        self.consumed += 1;
+        self.include(target);
+        return target;
+    }
+
     async Preparation discover(
         Self&! self, ir.Context&! ctx, syntax.FunctionOps ops, sources.SourceStore&! store, source.SourceId entry,
-        packages.Graph&! graph, syntax.Files& current, ParsedFiles&! parsed, diagnostic.DiagnosticStore&! diagnostics
+        packages.Graph&! graph, syntax.Files& current, diagnostic.DiagnosticStore&! diagnostics
     ) {
-        self.include(entry);
-        Int cursor! = 0;
-        while cursor < self.files.len() {
-            _ file = self.files.get(cursor);
-            cursor += 1;
-            _ order = self.files.slice();
-            tasks.parse_files(ctx, ops, store, current, parsed, file, cursor,
-                { [order] i =>
-                    if (i >= order.length) { return null; }
-                    order[i].index
-                });
+        self.begin(entry);
+        while self.next(ctx, ops, store, current) is .some(file) {
             syntax.File& unit;
-            if parsed.get(file.index) is .some(result) {
+            if self.parsed.get(file.index) is .some(result) {
                 if (!result.ready()) { return .group; }
                 unit = result.file$.ref();
             } else { unit = current.find(file.index)$.some(); }
-            if (!independent(unit, ctx, ops)) { return .group; }
+            if (!unit.names.empty() || unit.evaluations != 0) { return .group; }
             for ref item in unit.bodies.slice() {
-                if (item.name(item.root()) == ops.function) { continue; }
-                _ loc = item.location(item.root());
-                _ binding = syntax.Alias.decode(ctx, item.attrs(item.root()), loc)$.some();
+                _ root = item.root();
+                if (item.name(root) == ops.function) { continue; }
+                _ loc = item.location(root);
+                guard item.name(root) == syntax.alias_op(ctx)
+                    && syntax.Alias.decode(ctx, item.attrs(root), loc) is .some(binding)
+                    && binding.container == null && (binding.importing() || !binding.flatten(ctx))
+                    else { return .group; }
                 if (!binding.importing()) { self.aliases.add((binding, loc)); continue; }
-                guard resolve_import(ctx, ops, store, graph, binding, loc, diagnostics, true) is .some(target)
-                    else { return .failed; }
-                self.imports.add((binding, loc, target));
-                self.include(target);
+                if (self.resolve(ctx, ops, store, graph, binding, loc, diagnostics) == null) { return .failed; }
             }
         }
         return .ready;
@@ -485,7 +507,7 @@ public struct FileInputs: Movable {
                 else { return null; }
             entry = root;
         } else { entry = input; }
-        if (!packages.read_source(files, entry)) {
+        if (!graph.read_source(files, entry)) {
             _ loc = ir.Location(source = entry.index, start = 0, length = 0);
             stages.report(diagnostics, loc, "import_not_found", "cannot load entry");
             return null;
@@ -526,16 +548,15 @@ public struct FileInputs: Movable {
                 return null;
             }
         }
-        _ found! = Discovery();
-        _ state! = found.discover(p.ctx$.mut_ref(), pass.syntax, files, entry, graph, self.current$.ref(),
-            parsed$.mut_ref(), diagnostics);
+        _ found! = Discovery(parsed = parsed);
+        _ state! = found.discover(p.ctx$.mut_ref(), pass.syntax, files, entry, graph, self.current$.ref(), diagnostics);
         _ root = requests.symbols_view().file_at(0);
         if (state == .ready && (self.group != null || root != null && root != entry.index)) {
             _ fresh! = requests.fresh_entry(true);
             _ dialect = sema.dialect(p.ctx$.mut_ref());
             _ resolution = sema.Resolution.define(p.ctx$.mut_ref(), dialect);
-            state = self.prepare(p.ctx$.ref(), resolution$.ref(), pass.syntax, found$.ref(), graph,
-                fresh$.mut_ref(), diagnostics, parsed$.mut_ref());
+            state = self.prepare(p.ctx$.ref(), resolution$.ref(), pass.syntax, found$.mut_ref(), graph,
+                fresh$.mut_ref(), diagnostics);
             if (state == .ready) {
                 if (self.group == null) { publication$.set(stages.Publication(retain = true)); }
                 self.group = null;
@@ -543,8 +564,8 @@ public struct FileInputs: Movable {
                 p.resolution = resolution;
             }
         } else if (state == .ready) {
-            state = self.prepare(p.ctx$.ref(), p.resolution$.ref(), pass.syntax, found$.ref(), graph,
-                requests, diagnostics, parsed$.mut_ref());
+            state = self.prepare(p.ctx$.ref(), p.resolution$.ref(), pass.syntax, found$.mut_ref(), graph,
+                requests, diagnostics);
         }
         if (state == .failed) {
             if (self.group != null) { self.current = syntax.Files(); }
@@ -560,7 +581,7 @@ public struct FileInputs: Movable {
             if !(result is .rebuild) { return null; }
         }
         return self.check_group(p, pass.syntax, files, entry, graph, requests, publication,
-            diagnostics, parsed, release);
+            diagnostics, found, release);
     }
 
     /// 安装只替换定义。目标检查通过后，外层才能交付本轮结果或恢复版本凭据。
@@ -583,7 +604,7 @@ public struct FileInputs: Movable {
         Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, sources.SourceStore&! files,
         source.SourceId entry, packages.Graph&! graph, sema.signatures.Requests&! requests,
         stages.Publication&! publication, diagnostic.DiagnosticStore&! diagnostics,
-        ParsedFiles parsed, Bool release
+        Discovery found, Bool release
     ) {
         _ dialect = sema.dialect(p.ctx$.mut_ref());
         p.resolution = sema.Resolution.define(p.ctx$.mut_ref(), dialect);
@@ -594,7 +615,7 @@ public struct FileInputs: Movable {
         _ text! = std.StringBuilder();
         Bool unaligned! = false;
         guard self.compile(p, ops, entry, graph, files, requests, .check, null, release,
-            text$.mut_ref(), diagnostics, unaligned$.mut_ref(), true, parsed) is .definitions(results) else {
+            text$.mut_ref(), diagnostics, unaligned$.mut_ref(), true, found) is .definitions(results) else {
             self.current = syntax.Files();
             return null;
         }
@@ -608,21 +629,22 @@ public struct FileInputs: Movable {
         packages.Graph&! graph, sources.SourceStore&! files, sema.signatures.Requests&! requests,
         stages.Stage mode, UInt8[]&? selected, Bool release, std.StringBuilder&! text,
         diagnostic.DiagnosticStore&! diagnostics, Bool&! unaligned, Bool preserve = false,
-        ParsedFiles parsed! = ParsedFiles()
+        Discovery found! = Discovery()
     ) {
+        found.begin(entry);
         requests.declarations().intern_module(p.ctx$.ref(), entry.index, graph.root_file(entry));
         _ inputs! = GroupInputs(track = preserve, release = release);
         if (!collect_group(p, ops, files, self.current$.mut_ref(), graph, requests, mode == .syntax_ir,
-            release, diagnostics, inputs$.mut_ref(), parsed$.mut_ref())) { return .failed; }
+            release, diagnostics, inputs$.mut_ref(), found$.mut_ref())) { return .failed; }
         if (mode == .syntax_ir) {
-            Bool found! = false;
+            Bool matched! = false;
             for Int i in 0..self.current.len() {
                 _ item = self.current.ref_at(i);
                 if selected is .some(name) && !ops.matches_function(p.ctx$.ref(), item, entry.index, name) { continue; }
                 text.append(ir.format_body(p.ctx$.ref(), item).bytes());
-                found = true;
+                matched = true;
             }
-            if (selected != null && !found) {
+            if (selected != null && !matched) {
                 lowering.missing(diagnostics, entry.index);
                 return .failed;
             }
@@ -641,8 +663,8 @@ public struct FileInputs: Movable {
     /// 只有完整发现入口可达文件后才分配模块作用域。失败的导入不会向当前声明图添加模块。
     async Preparation prepare(
         Self&! self, ir.Context& ctx, sema.Resolution& resolution, syntax.FunctionOps ops,
-        Discovery& found, packages.Graph& graph, sema.signatures.Requests&! requests,
-        diagnostic.DiagnosticStore&! diagnostics, ParsedFiles&! parsed
+        Discovery&! found, packages.Graph& graph, sema.signatures.Requests&! requests,
+        diagnostic.DiagnosticStore&! diagnostics
     ) {
         _ order! = list.ArrayList<Int>(found.files.len());
         for file in found.files.slice() {
@@ -656,12 +678,12 @@ public struct FileInputs: Movable {
             imports.add(sema.symbols.Import(owner = names.owner_at(edge[1]), target = target,
                 binding = edge[0], site = edge[1]));
         }
-        if (!self.revise(ctx, resolution, ops, requests, graph, order.slice(), parsed,
+        if (!self.revise(ctx, resolution, ops, requests, graph, order.slice(), found.parsed$.ref(),
             imports.slice(), found.aliases.slice(), diagnostics)) {
             if (diagnostics.empty()) { return .group; }
             return .failed;
         }
-        self.accept(requests.symbols_view(), order.slice(), parsed);
+        self.accept(requests.symbols_view(), order.slice(), found.parsed$.mut_ref());
         return .ready;
     }
 
