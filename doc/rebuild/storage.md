@@ -21,7 +21,9 @@ flowchart TD
     S --> X["扩展与导入索引"]
     S --> A["Formals · 形参与关联类型槽"]
     A -.从投影操作恢复嵌套槽.-> G
-    C --> O["Publication · Isolated&lt;Functions&gt; 与调用图"]
+    C --> O["Publication · Isolated&lt;FunctionBatch&gt; 与调用图"]
+    O --> ZR["Functions · 结果与符号槽位"]
+    O --> ZW["FunctionChecks · 本轮队列、等待边和挂起帧"]
     D["revisions · 本轮变更位置与待检语法"] -.借用.-> F
     D -.声明预检.-> S
     D -.检查与替换.-> O
@@ -45,7 +47,7 @@ flowchart TD
 | 声明批次或增量会话 | [Resolution](../../src/compiler/dialect/jiang/sema/members.jiang) 中的声明图记录已解析签名、方法、投影、布局与约束。[TypeMatcher](../../src/compiler/dialect/jiang/sema/inference.jiang) 保存名义实例、实参键与已发布布局 | 图由一把锁保护。匹配索引在并行期只读。整图恢复须先汇合，再从相关操作重建 |
 | 请求代次 | [RequestManager](../../src/compiler/ir/requests.jiang) 共享同一 Registry，保存键、代次、提交权、结果句柄、订阅者、等待边与跨编辑依赖 | 等待边用于检测当前任务环，输入和反向边用于后续失效。锁外计算、提交回调和唤醒。清空请求可能丢失依赖，不能等同清空分析缓存 |
 | 单个任务 | [FunctionState](../../src/compiler/dialect/jiang/sema/functions.jiang)、[Conversion](../../src/compiler/rebuild/stages.jiang)、[DiagnosticStore](../../src/compiler/diagnostic.jiang) 保存局部解析、恢复位置、私有 Body、读取记录和诊断 | 挂起时由任务保留，提交前复核依赖。取消时丢弃未发布结果，按源序合并诊断 |
-| 函数检查与发布 | [Ownership](../../src/compiler/dialect/jiang/ownership/regions.jiang) 持有局部关系和来源证明。[Publication](../../src/compiler/rebuild/stages.jiang) 持有调用图与 Functions，后者保存函数、符号到位置的映射、构造器来源、默认体和待处理队列 | 协调域提交。检查模式可释放定义，增量模式保留已检查结果。含跨函数约束的更新仍可能整组重检 |
+| 函数检查与发布 | [Ownership](../../src/compiler/dialect/jiang/ownership/regions.jiang) 持有局部关系和来源证明。[Publication](../../src/compiler/rebuild/stages.jiang) 持有调用图与一个隔离的 FunctionBatch。Functions 保存结果和符号槽位，FunctionChecks 保存本轮构造器来源、默认体、等待边和挂起帧 | 协调域同步提交。复核通过后释放检查工作区。检查模式可释放定义，增量模式保留已检查结果。含跨函数约束的更新仍可能整组重检 |
 | 求值与实例化 | [evaluations.Requests](../../src/compiler/rebuild/evaluations.jiang) 保存求值根、实例、调用与静态初值。[evaluate.Pass](../../src/compiler/rebuild/evaluate.jiang) 持有调用帧与 [Memory](../../src/compiler/rebuild/storage.jiang) 中的单元、地址和元素映射。[Program](../../src/compiler/rebuild/reachability.jiang) 持有参数化定义、实例计划、可达工作队列与目标 Body | 按需展开。求值栈、局部内存及可达工作区随本次执行结束释放 |
 | 转换与输出 | [Pipeline](../../src/compiler/rebuild/convert.jiang) 组装方言操作句柄、目标规则及转换目标。[PassManager](../../src/compiler/ir/pass.jiang) 持有步骤。[Output](../../src/compiler/rebuild/emit.jiang) 保存输出缓冲借用及私有符号编号 | 每次发射按确定顺序分配编号，当前增量路径不复用 LLVM 产物 |
 
@@ -127,8 +129,8 @@ flowchart TD
 | 1 | 独立函数已共用正文预检、请求失效和批次转换。普通批次按槽位更新，预导入组仍按符号核对。声明结构变化还会触发整组检查 | 扩展依赖记录到按需定义与跨函数约束。对照冷编译，检查未改调用方的 Body 身份及失败恢复 |
 | 2 | 声明头已统一标记偏移，移动时保留语义签名。含默认值的函数仍需要完整收集 | 扩大复用范围前，记录默认值和附属定义的依赖，验证错误位置与冷编译一致 |
 | 3 | 解析图已统一恢复实例匹配和布局常量。方法选择、投影和约束仍以整图恢复为主 | 将局部失效结果与整图恢复对照，覆盖删除、替换和未命中变为命中 |
-| 4 | `Functions` 混放已发布定义和等待队列。`evaluations.Requests` 同时承担初值、声明准备、依赖推进与批次提交 | 按生命周期分离任务工作区和跨轮结果。求值只拥有求值状态，PassManager 执行步骤，RequestManager 管理依赖。验证任务取消后不会遗留待提交定义 |
-| 5 | `RegistryHandle` 手写引用计数、裸指针和释放。Context 的页存储也有独立的底层内存操作。长期编辑下追加量未知 | 先核对求值帧持有共享句柄的必要性，再决定是否改用借用或通用共享所有者。测量连续编辑后的页数、存活记录、空槽和峰值内存，再决定回收策略 |
+| 4 | [tasks](../../src/compiler/rebuild/tasks.jiang) 已统一正式编译与增量重检的提交逻辑。等待队列和结果共用一个隔离边界，生命周期分开 | 挂起时拒绝收尾且保留原帧。恢复并复核后丢弃工作区。增量快速路径仅接受无待解依赖的结果，不能把未完成的检查带入下一轮 |
+| 5 | `RegistryHandle` 手写引用计数、裸指针和释放。Context 的页存储也有独立的底层内存操作。长期编辑下追加量未知 | 布局路径和求值帧借用会话请求表。`share()` 仅供需要独立存活的任务。测量连续编辑后的页数、存活记录、空槽和峰值内存，再决定回收策略 |
 
 ### 更改一个函数的验收路径
 

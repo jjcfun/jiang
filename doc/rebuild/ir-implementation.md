@@ -127,7 +127,7 @@ PassManager 负责已接入的转换，Pass 沿用调用方的域。
 ### P0 签名提交与作用域索引
 
 ```text
-pipeline.lower → evaluations.Requests.convert_roots → complete → evaluations.advance_work → stages.resolve_item / PassManager.run_on → FunctionPass
+pipeline.lower → tasks.convert_roots → complete → tasks.advance_work → stages.resolve_item / PassManager.run_on → FunctionPass
     → Resolution.shared (RequestManager)       认领或订阅签名
     → Resolution.with_declarations           定位声明槽或读取已有签名
     → 锁外准备类型、推导契约并构造签名
@@ -313,7 +313,7 @@ FunctionPass.run → FunctionTask.pending
         → Obligations.read             本轮读取进度、增长图、传播队列
         → Obligations.link             沿 Trait 调用补充实现依赖
         → CallGraph                    调用关系、扩展选择和复核顺序
-    → Functions.check_instances        只读复核写入来源和调用契约
+    → FunctionBatch.check_instances        只读复核写入来源和调用契约
     → applications.Bindings            实例规划只借用重选表
 ```
 
@@ -384,14 +384,14 @@ applications.find_witness → Resolution.method → 查找目标声明，返回�
 ### P0 查询独立返回布局依赖
 
 ```text
-pipeline.lower → evaluations.Requests → stages.Functions → jiang.sema
+pipeline.lower → tasks.convert_roots → stages.FunctionBatch → jiang.sema
                          ↑                   ↑              │
                          └──── Demand ───────┴─ Issue.dependency
 ```
 
 数组长度、哨兵、枚举判别值和泛型实参缺少初值时，查询返回符号、引用位置和局部标记。
 [候选筛选](../../src/compiler/dialect/jiang/sema/functions.jiang)遇到未决依赖就交回调用方。
-[求值模块](../../src/compiler/rebuild/evaluations.jiang)把布局常量依赖交给同一张请求表，发布后继续转换。
+[布局调度](../../src/compiler/rebuild/tasks.jiang)把布局常量依赖交给同一张请求表，发布后继续转换。
 [所有权检查](../../src/compiler/rebuild/stages.jiang)区分来源和常量的唤醒事件，嵌套求值只要求其可达函数完成检查。
 [只读查询](../../test/compiler/ir/framework/run/high_level.jiang)反序发布两个实参，
 [重载用例](../../test/rebuild/run/direct_ir_layout_overload.jiang)验证两次调用按求值结果选择不同候选。
@@ -406,23 +406,23 @@ pipeline.lower → evaluations.Requests → stages.Functions → jiang.sema
 核对目标身份、SSA 结果、精确规则优先级和共享规则表不变。
 
 [函数转换](../../src/compiler/rebuild/stages.jiang)由 `Conversion.lower` 运行 FunctionPass 和嵌套定义验证。
-成功后 `Functions.publish` 同步提交约束、嵌套定义、默认实参和所有权工作项。
+成功后 `FunctionBatch.publish` 同步提交约束、嵌套定义、默认实参和所有权工作项。
 等待局部初值时，协调器可先发布已经闭合的区域，恢复帧仍归任务持有。
-批量转换和单项转换共用 `Conversion.prepare`、`Conversion.emit` 与 `Functions.accept`。
+批量转换和单项转换共用 `Conversion.prepare`、`Conversion.emit` 与 `FunctionBatch.accept`。
 所有权检查与清理生成只借用 `Pipeline&`，改写归任务所有的 Body。延迟析构、比较和常量读取通过
 `Context.intern_operation` 在同一个临界区内查重和注册。
 
 ### P1 单项转换与按需加载
 
-[协调器](../../src/compiler/rebuild/evaluations.jiang)先准备单个定义的签名，返回后才查询函数集合，
+[协调器](../../src/compiler/rebuild/tasks.jiang)先准备单个定义的签名，返回后才查询函数集合，
 已提交的函数跳过正文。按需加载使用以下边界。
 
 ```text
-Functions.next / take_definition     同步选取依赖，移交恢复状态
+FunctionBatch.next / take_definition     同步选取依赖，移交恢复状态
     ↓
 Converted.run                        只借用共享输入，任务独占 Conversion
     ↓
-Functions.accept_load                同步提交或保存等待布局的函数帧
+FunctionBatch.accept_load                同步提交或保存等待布局的函数帧
 ```
 
 依赖闭包、重选的默认实参和所有权来源共用这条路径。遇到布局常量时保留原游标，
@@ -430,12 +430,12 @@ Functions.accept_load                同步提交或保存等待布局的函数�
 [跨挂起点用例](../../test/compiler/ir/framework/run/function_tasks.jiang)让按需加载的函数等待签名，
 期间另外一个函数可提交到同一集合。恢复后核对闭包中的函数编号与提交次数。
 
-[Publication](../../src/compiler/rebuild/stages.jiang)只在协调域内管理一份函数集合。同域任务通过同步回调查重、提取或提交定义。
+[Publication](../../src/compiler/rebuild/stages.jiang)在协调域内隔离一个 `FunctionBatch`，其 `results` 保存函数和槽位，`checks` 只保存本轮检查状态。同域任务通过同步回调查重、提取或提交定义。
 `access` 原地借用集合。回调不能重入、挂起或返回集合内的引用。工作域只接收批量转换所需的只读索引。
 任务汇合后，持有 `Publication&!` 的调用方通过 `exclusive()` 取得有作用域的访问对象，借用随访问对象结束。
 调用图在一轮内只读，汇合后整体替换。所有权规则初始化时登记隐式移动标记，后续转换与布局求值只读 Pipeline。
 
-`Requests.complete` 可同时推进多个独立工作项，每项独占自己的恢复状态和诊断。
+`tasks.complete` 可同时推进多个独立工作项，每项独占自己的恢复状态和诊断。
 正式入口为每个直接定义独立收集诊断，合并到首个失败项为止。批内签名等待允许其他任务推进，
 提交阶段遇到布局依赖时仍优先完成当前定义。
 
@@ -475,7 +475,7 @@ Functions.accept_load                同步提交或保存等待布局的函数�
 
 ### P1 函数批量转换
 
-[根定义调度](../../src/compiler/rebuild/evaluations.jiang)用 [Batches](../../src/compiler/rebuild/stages.jiang)
+[根定义调度](../../src/compiler/rebuild/tasks.jiang)用 [Batches](../../src/compiler/rebuild/stages.jiang)
 选取同一文件的连续函数。多核下每批至多八个函数，累计达到 4,096 个语法 IR 操作后停止加入新函数。
 预算按完整函数累计，最后一个函数可使批次超出预算。首个函数已达到预算时单独处理。
 独立串行域执行前半组，协调域同时执行后半组。
@@ -483,7 +483,7 @@ Functions.accept_load                同步提交或保存等待布局的函数�
 两组共享输入、签名查询、转换规则和已加载符号索引，
 任务独占访问分析、局部绑定、恢复点和函数体。任务不借用 Pipeline 或诊断表，也不持有函数集合的写权限。
 
-[协调器](../../src/compiler/rebuild/evaluations.jiang)通过 `Requests.convert_batch` 启动转换。
+[协调器](../../src/compiler/rebuild/tasks.jiang)通过 `tasks.convert_batch` 启动转换。
 各组调用者持有结果数组，组内递归只借用数组，按与输入相反的顺序回收子任务。
 后半组预留整批容量，追加前半组后从尾部按源码顺序提交。
 转换失败时只传回位置和诊断码。提交时为每项建立局部诊断表，依赖求值和恢复共用该表。
@@ -576,7 +576,7 @@ Functions.accept_load                同步提交或保存等待布局的函数�
 [提交](../../src/compiler/dialect/jiang/sema/members.jiang)先校验类型和值，再取得提交权。
 声明图解锁后，请求表唤醒等待者。类型解析、泛型约束、枚举判别值和清理代码都通过
 `Resolution.dimension` 读取已完成的属性，在请求锁外解码。任务不再维护独立的布局常量表。
-[布局请求](../../src/compiler/rebuild/evaluations.jiang)只在认领成功后建立生产帧。
+[布局请求](../../src/compiler/rebuild/tasks.jiang)只在认领成功后建立生产帧。
 认领与等待只借用本任务的路径和共享请求句柄。外层协调器逐项提取依赖闭包中的函数，求值时共享本轮调用图。
 生产者放弃布局请求后，等待者检查取消状态和父凭据，再重新认领同一布局。若已有新生产者，继续订阅。
 [嵌套恢复测试](../../test/compiler/ir/framework/run/rebuild.jiang)在等待期间提交独立函数，随后放弃原凭据，核对原函数体身份、结果和订阅清理。
@@ -611,7 +611,8 @@ Functions.accept_load                同步提交或保存等待布局的函数�
 ### P1 布局等待与恢复
 
 [函数集合](../../src/compiler/rebuild/stages.jiang)按工作项推进声明、函数、依赖、所有权、约束和默认实参。
-[求值模块](../../src/compiler/rebuild/evaluations.jiang)仅在收到布局请求时取得共享句柄。
+[布局路径](../../src/compiler/rebuild/tasks.jiang)和[求值帧](../../src/compiler/rebuild/evaluations.jiang)借用会话的请求表，取消时按栈逆序撤销未完成的生产权。
+[独立任务](../../test/compiler/ir/framework/run/requests.jiang)需要在原所有者被替换后继续运行时，才用 `share()` 延长请求表的寿命。
 命中后唤醒相关工作，取得生产权后沿当前依赖栈求值。每帧保留自己的队列、游标、已访问符号和可达定义。
 已登记的调用不会因为内层数组长度求值而重新收集。默认实参引入新定义时仍需再次检查约束。
 
@@ -628,7 +629,7 @@ Functions.accept_load                同步提交或保存等待布局的函数�
 
 - [Conversion.lower](../../src/compiler/rebuild/stages.jiang) 读取收集阶段已验证的语法 IR，
   把转换结果写入函数帧。输出通过结构检查后，方言核对已发布的签名和嵌套定义。
-- [Commit.finish](../../src/compiler/rebuild/evaluations.jiang) 按提交顺序处理新增函数。
+- [Commit.finish](../../src/compiler/rebuild/tasks.jiang) 按提交顺序处理新增函数。
   方法或构造器的来源尚未就绪时，函数留在集合中，依赖就绪后由工作队列重新交付编号。
 - `Publication.check_one` 取出单个函数，结束对集合的独占访问，再运行所有权 Pass。
   来源读取使用同步回调，借用检查在回调外执行。验证成功后才发布契约并唤醒依赖者。
@@ -645,13 +646,13 @@ Functions.accept_load                同步提交或保存等待布局的函数�
 ```text
 pipeline.compile
     inputs.collect → jiang.syntax
-    evaluations.Requests.convert_roots
+    tasks.convert_roots
         声明准备 → 分批或定向转换 → 按需补齐依赖 → 所有权与约束闭合
-    stages.Publication.finish → 按最终调用图复核实例
+        stages.Publication.finish → 按最终调用图复核实例
     已检查的函数 → 按目标求值、转储或发射可达程序
 ```
 
-[工作队列](../../src/compiler/rebuild/evaluations.jiang)决定批次和提交次序，单个函数的 Pass 仍由 PassManager 执行。
+[工作队列](../../src/compiler/rebuild/tasks.jiang)决定批次和提交次序，单个函数的 Pass 仍由 PassManager 执行。
 [函数集合](../../src/compiler/rebuild/stages.jiang)复核失败时不交付结果。
 [运行时输出](../../src/compiler/rebuild/runtime.jiang)负责发现可达定义、按序下降和发射，链接参数留在 Driver。
 上述调用使用局部数据，共享依赖仍走同一份 RequestManager。
