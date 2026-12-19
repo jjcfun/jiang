@@ -3,8 +3,8 @@
 Jiang 编译器围绕稳定的阶段边界组织。本文只保留整体架构、跨阶段边界和目录约定；
 各阶段的详细设计放在对应阶段文档中。
 
-本文描述 0.6.1 编译器。0.7 的[框架架构](rebuild/ir-framework.md#框架架构)、
-[方言体系](rebuild/ir-framework.md#方言体系)和[并发执行](rebuild/ir-framework.md#并发执行)见[重构设计](rebuild/README.md)。
+本文描述 0.6.1 编译器。0.7 见[重构设计与审计](rebuild/README.md)，涵盖
+[统一主流程](rebuild/README.md#统一主流程)、[方言体系](rebuild/README.md#方言体系)和[并发执行](rebuild/README.md#并发执行)。
 
 ## 顶层流程
 
