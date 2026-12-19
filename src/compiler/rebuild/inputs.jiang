@@ -98,6 +98,42 @@ struct FileBinding: Copyable {
 /// 协调任务只持有本轮新解析、待接受的文件。
 alias ParsedFiles = map.WyHashMap<Int, parser.ParsedFile>;
 
+/// 正文编辑从预检到提交使用同一组有序文件槽和声明位置，不依赖发射顺序。
+struct BodyEdits: Movable {
+    list.ArrayList<Int> slots! = list.ArrayList<Int>();
+    list.ArrayList<Int> positions! = list.ArrayList<Int>();
+
+    async Bool prepare(
+        Self&! self, ir.Context& ctx, sema.Resolution& resolution, syntax.FunctionOps ops,
+        sema.signatures.Requests&! requests, syntax.Files& current, ParsedFiles& parsed,
+        list.ArrayList<ir.Symbol>&!? targets = null, sema.symbols.Import[]&? imports = null
+    ) {
+        _ input! = list.ArrayList<ir.Body&>();
+        for slot in self.slots.slice() {
+            _ id = current.file_at(slot).id();
+            _ file = parsed.get(id)$.some().file$.ref();
+            if (!current.changes(slot, file, self.positions$.mut_ref(), input$.mut_ref())) { return false; }
+        }
+        return requests.prepare_body_edits(ctx, resolution, ops, current, self.positions.slice(),
+            input$.ref(), targets, imports);
+    }
+
+    Void install(Self self, ParsedFiles&! parsed, syntax.Files&! current) {
+        Int cursor! = self.positions.len();
+        Int i! = self.slots.len();
+        while i > 0 {
+            i -= 1;
+            _ slot = self.slots.get(i);
+            _ start = current.first(slot);
+            _ end = cursor;
+            while cursor > 0 && self.positions.get(cursor - 1) >= start { cursor -= 1; }
+            _ unit! = parsed.take(current.file_at(slot).id())$.some();
+            current.install_bodies(slot, unit.file$.move(), self.positions.slice()[cursor..end]);
+        }
+        assert(cursor == 0);
+    }
+}
+
 /// 完整声明组只记录包归属和导入凭据。
 struct GroupInputs: Movable {
     Bool track;
@@ -158,11 +194,12 @@ struct GroupInputs: Movable {
 
     /// 预检只借用文件。整组按原语法位置转换，挂起时仍能定位本轮其他文件里的定义。
     async Bool plan(
-        convert.Pipeline& p, syntax.FunctionOps ops, sources.SourceStore& files, Int[]& changed,
+        convert.Pipeline& p, syntax.FunctionOps ops, sources.SourceStore& files, BodyEdits&! batch,
         syntax.Files& previous, ParsedFiles&! parsed, sema.signatures.Requests&! requests,
         stages.Publication& output, list.ArrayList<stages.Edit>&! edits
     ) {
         _ ctx = p.ctx$.ref();
+        _ changed = batch.slots.slice();
         for Int cursor in 0..changed.length {
             _ old = previous.file_at(changed[cursor]);
             tasks.parse_files(ctx, ops, files, previous, parsed, source.SourceId(old.id()), cursor + 1,
@@ -179,45 +216,15 @@ struct GroupInputs: Movable {
                 if (name[0] != names.get(i)[0] || name[1] != names.get(i)[1]) { return false; }
             }
         }
-        _ positions! = list.ArrayList<Int>();
-        _ input! = list.ArrayList<ir.Body&>();
-        for index in changed {
-            _ id = previous.file_at(index).id();
-            _ file = parsed.get(id)$.some().file$.ref();
-            if (!previous.changes(index, file, positions$.mut_ref(), input$.mut_ref())) { return false; }
-        }
-        if (positions.empty()) { return true; }
         _ symbols! = list.ArrayList<ir.Symbol>();
-        if (!requests.prepare_body_edits(ctx, p.resolution$.ref(), ops, previous,
-            positions.slice(), input$.ref(), symbols$.mut_ref())) { return false; }
-        return output.access<Bool>({ [ref symbols, ref positions, edits] data =>
-            data.independent() && data.results.select_edits(symbols.slice(), positions.slice(), edits)
-        });
-    }
-
-    /// 声明同步成功即接管新语法。失败或取消时不发布该轮的版本凭据。
-    Void accept(
-        Int[]& changed, ParsedFiles&! parsed, syntax.Files&! current, stages.Edit[]& edits
-    ) {
-        Int cursor! = edits.length;
-        Int i! = changed.length;
-        while i > 0 {
-            i -= 1;
-            _ index = changed[i];
-            _ start = current.first(index);
-            _ id = current.file_at(index).id();
-            _ unit! = parsed.take(id)$.some();
-            _ items! = unit.file.bodies.take();
-            while !items.empty() {
-                _ item = items.pop();
-                _ position = start + items.len();
-                if (cursor == 0 || edits[cursor - 1].input != position) { continue; }
-                current.replace_declaration(index, items.len(), item);
-                cursor -= 1;
-            }
-            current.set_revision(index, unit.file.revision);
+        if (!batch.prepare(ctx, p.resolution$.ref(), ops, requests, previous, parsed, symbols$.mut_ref())) {
+            return false;
         }
-        assert(cursor == 0);
+        _ positions = batch.positions.slice();
+        if (positions.length == 0) { return true; }
+        return output.access<Bool>({ [ref symbols, positions, edits] data =>
+            data.independent() && data.results.select_edits(symbols.slice(), positions, edits)
+        });
     }
 }
 
@@ -528,16 +535,16 @@ public struct FileInputs: Movable {
         }
         _ parsed! = ParsedFiles();
         if self.group is .some(ref _ prior!) {
-            _ changed! = list.ArrayList<Int>();
+            _ batch! = BodyEdits();
             if (prior.release == release && prior.current(p.ctx$.mut_ref(), pass.syntax, files, graph, entry,
-                p.resolution$.ref(), self.current$.ref(), changed$.mut_ref())) {
-                if (changed.empty()) { return 0; }
+                p.resolution$.ref(), self.current$.ref(), batch.slots$.mut_ref())) {
+                if (batch.slots.empty()) { return 0; }
                 _ edits! = list.ArrayList<stages.Edit>();
                 _ version = prior.version;
                 prior.version = null;
-                if GroupInputs.plan(p$.ref(), pass.syntax, files, changed.slice(), self.current$.ref(),
+                if GroupInputs.plan(p$.ref(), pass.syntax, files, batch$.mut_ref(), self.current$.ref(),
                     parsed$.mut_ref(), requests, publication, edits$.mut_ref()) {
-                    GroupInputs.accept(changed.slice(), parsed$.mut_ref(), self.current$.mut_ref(), edits.slice());
+                    batch.install(parsed$.mut_ref(), self.current$.mut_ref());
                     _ result = revisions.convert_changes(p, pass, self.current$.ref(), publication,
                         requests, diagnostics, edits.slice());
                     if result is .installed(count) {
@@ -692,6 +699,8 @@ public struct FileInputs: Movable {
             imports.add(sema.symbols.Import(owner = names.owner_at(edge[1]), target = target,
                 binding = edge[0], site = edge[1]));
         }
+        if (self.revise_bodies(ctx, resolution, ops, requests, graph, order.slice(),
+            found.parsed$.mut_ref(), imports.slice())) { return .ready; }
         if (!self.revise(ctx, resolution, ops, requests, graph, order.slice(), found.parsed$.ref(),
             imports.slice(), found.aliases.slice(), diagnostics)) {
             if (diagnostics.empty()) { return .group; }
@@ -703,23 +712,22 @@ public struct FileInputs: Movable {
 
     /// 文件顺序、包根、别名与导入目标稳定时，只交付变动的语法。结构变化仍走整组预检。
     async Bool revise_bodies(
-        self, ir.Context& ctx, sema.Resolution& resolution, syntax.FunctionOps ops,
+        Self&! self, ir.Context& ctx, sema.Resolution& resolution, syntax.FunctionOps ops,
         sema.signatures.Requests&! requests, packages.Graph& graph, Int[]& order,
-        ParsedFiles& fresh, sema.symbols.Import[]& imports
+        ParsedFiles&! fresh, sema.symbols.Import[]& imports
     ) {
         if (self.group != null || !self.same_order(requests.symbols_view(), order)) { return false; }
-        _ positions! = list.ArrayList<Int>();
-        _ input! = list.ArrayList<ir.Body&>();
+        _ batch! = BodyEdits();
         for Int slot in 0..order.length {
             _ file = source.SourceId(self.current.file_at(slot).id());
             if (graph.root_file(file) != requests.symbols_view().package_root(order[slot])) { return false; }
-            guard fresh.get(file.index) is .some(next) else { continue; }
-            if (!self.current.changes(slot, next.file$.ref(), positions$.mut_ref(), input$.mut_ref())) {
-                return false;
-            }
+            if (fresh.has(file.index)) { batch.slots.add(slot); }
         }
-        return requests.prepare_body_edits(ctx, resolution, ops, self.current$.ref(), positions.slice(),
-            input$.ref(), imports = imports);
+        if (!batch.prepare(ctx, resolution, ops, requests, self.current$.ref(), fresh, imports = imports)) {
+            return false;
+        }
+        batch.install(fresh, self.current$.mut_ref());
+        return true;
     }
 
     /// 按本轮发现顺序组织声明，模块编号只定位作用域。提交前只借用新旧函数，名字冲突时之前的语法和产物保持有效。
@@ -729,7 +737,6 @@ public struct FileInputs: Movable {
         ParsedFiles& fresh, sema.symbols.Import[]& imports, (syntax.Alias, ir.Location)[]& aliases,
         diagnostic.DiagnosticStore&! diagnostics
     ) {
-        if (self.revise_bodies(ctx, resolution, ops, requests, graph, order, fresh, imports)) { return true; }
         _ ordered! = list.ArrayList<ir.Body&>();
         _ count = requests.symbols_view().scope_count();
         _ roots! = list.ArrayList<Int?>(count);

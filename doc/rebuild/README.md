@@ -22,9 +22,9 @@ FileInputs.refresh → check_group ─┴→ FileInputs.compile → collect_grou
     lowering.finish → 公开接口、必要的实例化和求值 → 交付目标结果
 
 FileInputs.refresh
-  普通声明 → Discovery.discover → prepare → revise_sources 或正文更新 → refresh_bodies
-  组内编辑 → plan/accept ─┐
-  refresh_bodies ─────────┴→ convert_changes → 临时 Publication → install → lowering.finish
+  普通声明 → Discovery.discover → prepare → revise_sources 或 BodyEdits → refresh_bodies
+  组内编辑 → plan → BodyEdits ─┐
+  refresh_bodies ─────────────┴→ convert_changes → 临时 Publication → install → lowering.finish
   已检查的定义 → lowering.finish → 转储、求值或发射
 ```
 
@@ -36,7 +36,7 @@ FileInputs.refresh
 目标由当前语法和请求的阶段共同确定。完成检查后，语义 IR、Core、LLVM 和运行期发射
 可重复读取同一批定义。语法和签名在更早的阶段输出。一次性编译可移交正文所有权。
 保留定义时，检查和运行期发射先借用普通函数，首次改写才在 Program 内物化。
-普通编辑和组内正文更新仍各有预检与安装逻辑，尚未共用从输入到定义交付的全部调度。
+普通编辑和组内更新共用正文差异检查与语法安装。文件发现、结构变更处理和待转换定义的选择仍需统一。
 
 按需加载先从符号找到[声明头](../../src/compiler/dialect/jiang/sema/headers.jiang)，再按 `input`
 取得本轮语法。声明序号 `index` 只计算函数和全局绑定，语法序号还计算类型和导入。
@@ -123,7 +123,9 @@ flowchart TD
 `syntax.Files` 按源文件编号持有当前语法，文件记录解析所用的修订号。本轮新解析的结果在接受前由协调任务持有。
 重新发现时清空顺序索引和派生声明，按发现顺序选入仍有效的文件或替换已变化的文件，结束时释放未选入的文件。
 空文件也有文件槽。语法序号定位到文件槽和文件内序号，或定位到本轮派生声明。
-普通编辑与组内预检都比较文件中的原始声明，再把变化位置映射到本轮顺序。组内另存包根与库归属。
+普通编辑和组内编辑都由 BodyEdits 按文件顺序比较原始声明。声明形状稳定时，预检和提交使用同一组
+变化位置。只替换变动的函数正文，保留文件根和未变声明，更新文件修订、隐式导入候选和求值计数。
+只有空白变化且语法位置不变时也要推进修订。组内另存包根与库归属。
 文件槽和声明起点只在对应的声明顺序下有效。跨轮请求用文件身份作键，读取源码修订作为依赖。
 
 文件根与各声明仍是独立的 Body。通用 IR 遍历尚未覆盖文件到声明的包含关系，声明仍在登记时单独验证。
