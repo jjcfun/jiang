@@ -1,5 +1,5 @@
 #doc(module)
-    每份 Body 独占一棵以操作为根的 IR。句柄包含所属函数体身份，表扩容和局部插入都不改变已有身份。
+    每份 Body 独占一棵以操作为根的 IR。句柄包含所属 Body 身份，表扩容和局部插入都不改变已有身份。
     操作的输入边按值串起反向使用链，重写只更新受影响的边。
 #end
 
@@ -112,6 +112,8 @@ public struct Body: Movable, Sendable {
     list.ArrayList<Use> edges!;
     list.ArrayList<Block> targets!;
     list.ArrayList<s.Attribute> attributes!;
+    // 单块图区域可以直接拥有隔离的子根。普通 Body 不为子项分配空间。
+    list.ArrayList<Body> nested! = list.ArrayList<Body>();
     Int unused_attrs! = 0;
 
     /// 属性表的逻辑槽数，含尚未回收的区间，不含数组预留容量。
@@ -149,6 +151,10 @@ public struct Body: Movable, Sendable {
     /// 比较同一 Context 内按相同编号顺序构造的 IR。忽略存储身份、空闲空间和使用链顺序。
     /// 源码位置参与比较，避免复用带有旧诊断位置的结果。
     public Bool same_structure(self, Body& other) {
+        if (self.nested.len() != other.nested.len()) { return false; }
+        for Int i in 0..self.nested.len() {
+            if (!self.nested.ref_at(i).same_structure(other.nested.ref_at(i))) { return false; }
+        }
         if (self.ops.len() != other.ops.len() || self.blocks.len() != other.blocks.len()
             || self.regions.len() != other.regions.len() || self.values.len() != other.values.len()) { return false; }
         for Int i in 0..self.ops.len() {
@@ -197,6 +203,8 @@ public struct Body: Movable, Sendable {
         assert(extra_unary >= 0);
         s.Substitution mapping! = s.Substitution(replacements);
         Body result! = Body(ctx.allocate_body(), self, extra_unary);
+        result.nested.reserve(self.nested.len());
+        for ref child in self.nested.slice() { result.nested.add(child.clone_with(ctx, replacements)); }
         for r in self.regions.slice() {
             RegionData row = RegionData(parent = result.operation(r.parent.index),
                 entry = result.local_block(r.entry), last = result.local_block(r.last));
@@ -476,6 +484,7 @@ public struct Body: Movable, Sendable {
         }
     }
 
+    /// 局部编号只在本 Body 中有效。跨隔离边界的遍历使用 visit_block 或 walk。
     public Int operation_count(self) { return self.ops.len(); }
     public Int value_count(self) { return self.values.len(); }
     public Value value(self, Int index) { return Value(owner = self.identity, index = index); }
@@ -483,6 +492,49 @@ public struct Body: Movable, Sendable {
     public Operation root(self) { return self.operation(0); }
     public Operation operation(self, Int index) { return Operation(owner = self.identity, index = index); }
     public Block block(self, Int index) { return Block(owner = self.identity, index = index); }
+
+    public list.ArrayList<Body>& children(self) { return self.nested$.ref(); }
+
+    /// 只有容器的唯一空块能采用独立存储。结构调整期间独占整个容器。
+    public list.ArrayList<Body>&! children_mut(Self&! self) {
+        assert(self.ops.len() == 1 && self.regions.len() == 1 && self.blocks.len() == 1 && self.values.empty());
+        return self.nested$.mut_ref();
+    }
+
+    /// 按块内顺序枚举直接子操作。回调返回 false 时停止。
+    public Bool visit_block(self, Block block, Fn<Bool, Body&, Operation> visit) {
+        _ cursor! = self.first(block);
+        while cursor is .some(op) {
+            if (!visit(self, op)) { return false; }
+            cursor = self.next(op);
+        }
+        if (block.index == 0) {
+            for ref child in self.nested.slice() {
+                if (!visit(child, child.root())) { return false; }
+            }
+        }
+        return true;
+    }
+
+    /// 从根开始前序遍历。只选独立根时，遇到局部存储即可跳过整个正文。
+    public Bool walk(self, s.Context& ctx, Fn<Bool, Body&, Operation> visit, Bool roots_only = false) {
+        return self.walk_from(ctx, self.root(), visit$.ref(), roots_only);
+    }
+
+    Bool walk_from(self, s.Context& ctx, Operation op, Fn<Bool, Body&, Operation>& visit, Bool roots_only) {
+        if (!visit(self, op)) { return false; }
+        if (roots_only && self.nested.empty()) { return true; }
+        for Int i in 0..ctx.signature(self.name(op)).regions {
+            _ cursor! = self.entry(self.region(op, i));
+            while cursor is .some(block) {
+                if !self.visit_block(block, { [ctx, visit, roots_only] owner, item =>
+                    owner.walk_from(ctx, item, visit, roots_only)
+                }) { return false; }
+                cursor = self.next_block(block);
+            }
+        }
+        return true;
+    }
 
     OpData data(self, Operation op) {
         assert(op.owner == self.identity);
@@ -691,6 +743,25 @@ public struct Body: Movable, Sendable {
         _ left! = self.last(target);
         while left is .some(previous) && previous.index > op.index { left = self.previous(previous); }
         _ right = if left is .some(before) { self.next(before) } else { self.first(target) };
+        self.relink(op, row, source, target, left, right);
+        return true;
+    }
+
+    /// 图区域内复用旧槽时，保持遍历顺序与新操作的发布顺序一致。
+    public Void move_to_end(Self&! self, s.Context& ctx, Operation op) {
+        _ row = self.data(op);
+        _ block = row.parent$.some();
+        _ schema = ctx.signature(row.name);
+        assert(row.inputs == 0 && schema.outputs == 0 && row.successors == 0 && schema.regions == 0
+            && schema.behavior != .terminator);
+        assert(ctx.signature(self.name(self.parent_op(self.parent_region(block)))).region_kind == .graph);
+        _ last = self.last(block);
+        if (row.after != null) { self.relink(op, row, block, block, last, null); }
+    }
+
+    Void relink(
+        Self&! self, Operation op, OpData row, Block source, Block target, Operation? left, Operation? right
+    ) {
         self.invalidate(op);
         if row.before is .some(prev) { self.ops.mut_ref_at(prev.index).after = row.after; }
         else { self.blocks.mut_ref_at(source.index).first = row.after; }
@@ -705,7 +776,6 @@ public struct Body: Movable, Sendable {
         else { self.blocks.mut_ref_at(target.index).last = op; }
         self.invalidate(op);
         self.control_version += 1;
-        return true;
     }
 
     /// 在原操作前打开插入点。后缀仍由当前函数体持有，接回前不遍历整块或验证函数体。
