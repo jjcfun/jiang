@@ -11,7 +11,6 @@ alias sources = import "../source/store.jiang";
 alias syntax = import "../dialect/jiang/syntax";
 alias sema = import "../dialect/jiang/sema";
 alias parser = import "./parse.jiang";
-alias domains = import "../support/domains.jiang";
 alias diagnostic = import "../diagnostic.jiang";
 alias list = import "../support/list.jiang";
 alias packages = import "./package_graph.jiang";
@@ -23,35 +22,7 @@ alias convert = import "./convert.jiang";
 
 alias string = import "../support/string.jiang";
 
-/// 只决定是否加载隐式核心模块。可见性和重载决议仍由声明索引处理。
-Bool core_name(UInt8[]& name) {
-    return string.equal(name, "Equatable") || string.equal(name, "Hashable") || string.equal(name, "Hasher")
-        || string.equal(name, "hash") || string.equal(name, "to_bits") || string.equal(name, "equal")
-        || string.equal(name, "Iterator") || string.equal(name, "Sequence") || string.equal(name, "Collection")
-        || string.equal(name, "Contiguous") || string.equal(name, "Sendable");
-}
-
-Bool executor_name(UInt8[]& name) {
-    return string.equal(name, "Executor") || string.equal(name, "ExecutorJob")
-        || string.equal(name, "Domain") || string.equal(name, "DomainKind")
-        || string.equal(name, "MainExecutor") || string.equal(name, "SerialExecutor")
-        || string.equal(name, "ConcurrentExecutor") || string.equal(name, "GlobalDomain")
-        || string.equal(name, "MainDomain") || string.equal(name, "global_domain")
-        || string.equal(name, "main_domain");
-}
-
-enum CoreUse: Copyable { traits, executor, atomic, scalar, mutex }
-
-/// 两个入口只共享候选判断。是否被同名声明遮蔽，要等该文件的声明全部登记。
-CoreUse? core_use(parser.ScannedFile& stream, Int i, UInt8[]& name) {
-    if (core_name(name)) { return CoreUse.traits; }
-    if (stream.qualified(i)) { return null; }
-    if (executor_name(name)) { return CoreUse.executor; }
-    if (string.equal(name, "Atomic") || string.equal(name, "MemoryOrder")) { return CoreUse.atomic; }
-    if (string.equal(name, "AtomicValue")) { return CoreUse.scalar; }
-    if (string.equal(name, "Mutex")) { return CoreUse.mutex; }
-    return null;
-}
+alias CoreUse = parser.CoreUse;
 
 /// 先登记文件声明，再判断是否需要隐式模块。只在模块发现阶段保留此工作表。
 struct CoreImports: Movable {
@@ -133,80 +104,22 @@ struct FileRange: Copyable {
     Bool library = false;
 }
 
-/// 文件版本只保留声明和可能触发预导入的名称。是否遮蔽由本轮的绑定决定。
-struct FileRevision: Movable {
-    Int revision;
-    list.ArrayList<ir.Body> bodies! = list.ArrayList<ir.Body>();
-    list.ArrayList<(CoreUse, ir.Attribute)> names! = list.ArrayList<(CoreUse, ir.Attribute)>();
-    diagnostic.DiagnosticStore errors! = diagnostic.DiagnosticStore();
-    Bool valid! = true;
-
-    @life()
-    FileRevision collect(ir.Context& ctx, Int revision, parser.ParsedFile parsed!) {
-        _ result! = FileRevision(revision = revision);
-        result.valid = parsed.publish(result.errors$.mut_ref(), result.bodies$.mut_ref());
-        _ stream = parsed.stream$.ref();
-        for Int i in 0..stream.token_count() {
-            guard stream.identifier(i) is .some(name) && core_use(stream, i, name) is .some(use) else { continue; }
-            result.names.add((use, syntax.spelling(ctx, name)));
-        }
-        return result;
+Bool independent(parser.ParsedFile& unit, ir.Context& ctx, syntax.FunctionOps ops) {
+    if (!unit.ready() || ops.needs_evaluation(ctx, unit.bodies$.ref())) { return false; }
+    if (!unit.names.empty()) { return false; }
+    for ref item in unit.bodies.slice() {
+        _ root = item.root();
+        if (item.name(root) == ops.function) { continue; }
+        guard item.name(root) == syntax.alias_op(ctx)
+            && syntax.Alias.decode(ctx, item.attrs(root), item.location(root)) is .some(binding)
+            && binding.container == null && (binding.importing() || !binding.flatten(ctx)) else { return false; }
     }
-
-    Bool independent(self, ir.Context& ctx, syntax.FunctionOps ops) {
-        if (!self.ready() || ops.needs_evaluation(ctx, self.bodies$.ref())) { return false; }
-        if (!self.names.empty()) { return false; }
-        for ref item in self.bodies.slice() {
-            _ root = item.root();
-            if (item.name(root) == ops.function) { continue; }
-            guard item.name(root) == syntax.alias_op(ctx)
-                && syntax.Alias.decode(ctx, item.attrs(root), item.location(root)) is .some(binding)
-                && binding.container == null && (binding.importing() || !binding.flatten(ctx)) else { return false; }
-        }
-        return true;
-    }
-
-    Bool ready(self) { return self.valid && self.errors.empty(); }
+    return true;
 }
 
 /// 一次刷新内的解析结果只有一个所有者。预检借用整份文件，接受后移交正文和诊断。
 struct ParsedFiles: Movable {
-    map.WyHashMap<Int, FileRevision> units! = map.WyHashMap<Int, FileRevision>();
-
-    /// 本轮按文件修订请求语法。已发现的后续文件可并行计算，调用方仍按发现顺序消费。
-    async Void request(
-        Self&! self, ir.Context& ctx, syntax.FunctionOps ops, sources.SourceStore& files, source.SourceId file,
-        sema.signatures.Index&? index = null, Int next = 0
-    ) {
-        if (self.current(files, file)) { return; }
-        _ pending! = list.ArrayList<Task<parser.ParsedFile>^>();
-        if index is .some(batch) {
-            _ end = next + Int(domains.worker_limit()) - 1;
-            for Int i in next..end {
-                guard batch.file_at(i) is .some(id) else { break; }
-                if (self.current(files, source.SourceId(id))) { continue; }
-                _ bytes = files.get(source.SourceId(id)).text[..];
-                pending.add(new Task(domain = domains.worker) { [ctx, ops, id, bytes] =>
-                    parser.ParsedFile(ctx, ops, id, bytes)
-                });
-            }
-        }
-        self.receive(ctx, files, parser.ParsedFile(ctx, ops, file.index, files.get(file).text[..]));
-        while !pending.empty() {
-            _ task = pending.pop();
-            self.receive(ctx, files, task.await());
-        }
-    }
-
-    Void receive(Self&! self, ir.Context& ctx, sources.SourceStore& files, parser.ParsedFile parsed) {
-        _ file = parsed.stream.file;
-        self.units.set(file.index, FileRevision.collect(ctx, files.revision(file), parsed));
-    }
-
-    Bool current(self, sources.SourceStore& files, source.SourceId file) {
-        guard self.units.get(file.index) is .some(unit) else { return false; }
-        return unit.revision == files.revision(file);
-    }
+    map.WyHashMap<Int, parser.ParsedFile> units! = map.WyHashMap<Int, parser.ParsedFile>();
 
     /// 反向回收连续区间。若预检已取得较新版本，直接释放旧区间。
     Void restore(
@@ -218,7 +131,7 @@ struct ParsedFiles: Movable {
             bodies.truncate(file.start);
             return;
         }
-        _ unit! = FileRevision(revision = file.revision);
+        _ unit! = parser.ParsedFile(file.file.index, file.revision);
         if names is .some(candidates) {
             for name in candidates[file.first..file.end] { unit.names.add(name); }
         }
@@ -316,9 +229,14 @@ struct GroupInputs: Movable {
         stages.Publication& output, list.ArrayList<stages.Edit>&! edits
     ) {
         _ ctx = p.ctx$.ref();
-        for index in changed {
-            _ old = self.sources_read.get(index);
-            parsed.request(ctx, ops, files, old.file);
+        _ inputs = self.sources_read.slice();
+        for Int cursor in 0..changed.length {
+            _ old = inputs[changed[cursor]];
+            tasks.parse_files(ctx, ops, files, parsed.units$.mut_ref(), old.file, cursor + 1,
+                { [inputs, changed] i =>
+                    if (i >= changed.length) { return null; }
+                    inputs[changed[i]].file.index
+                });
             _ unit = parsed.units.get(old.file.index)$.some();
             if (!unit.ready() || unit.bodies.len() != old.count
                 || ops.needs_evaluation(ctx, unit.bodies$.ref())) { return false; }
@@ -419,13 +337,13 @@ async Bool collect_group(
     while true {
         while requests.declarations().file_at(cursor) is .some(id) {
             _ file = source.SourceId(id);
-            ready.request(p.ctx$.ref(), ops, files, file, requests.declarations(), cursor + 1);
+            _ index = requests.symbols_view();
+            tasks.parse_files(p.ctx$.ref(), ops, files, ready.units$.mut_ref(), file, cursor + 1,
+                { [index] i => index.file_at(i) });
             cursor += 1;
             _ start = bodies.len();
             _ unit! = ready.units.take(id)$.some();
-            diagnostics.append(unit.errors.take());
-            if (!unit.valid) { return false; }
-            bodies.append_all(unit.bodies.take());
+            if (!unit.publish(diagnostics, bodies)) { return false; }
             _ library = !syntax_only && packages.Graph.library_file(files, file);
             for Int i in start..bodies.len() {
                 _ kind = bodies.ref_at(i).name(bodies.ref_at(i).root());
@@ -702,6 +620,15 @@ public struct FileInputs: Movable {
         return publication.len();
     }
 
+    FileRange? current_file(
+        FileRange[]& active, map.WyHashMap<Int, Int>& previous, sources.SourceStore& files, source.SourceId file
+    ) {
+        guard previous.get(file.index) is .some(slot) else { return null; }
+        _ item = active[slot$.get()];
+        if (item.revision != files.revision(file)) { return null; }
+        return item;
+    }
+
     async Preparation prepare(
         Self&! self, ir.Context&! ctx, sema.Resolution& resolution, syntax.FunctionOps ops,
         sources.SourceStore&! files, source.SourceId entry, packages.Graph&! graph,
@@ -720,16 +647,26 @@ public struct FileInputs: Movable {
         while cursor < queue.len() {
             _ id = queue.get(cursor);
             cursor += 1;
-            _ file = source.SourceId(requests.declarations().file_at(id)$.some());
+            _ index = requests.symbols_view();
+            _ file = source.SourceId(index.file_at(id)$.some());
+            _ active = self.active.slice();
             ir.Body[]& items;
-            if previous.get(file.index) is .some(slot)
-                && self.active.get(slot$.get()).revision == files.revision(file) {
-                _ cached = self.active.get(slot$.get());
+            if Self.current_file(active, previous$.ref(), files, file) is .some(cached) {
                 items = self.current.slice()[cached.start..(cached.start + cached.count)];
             } else {
-                parsed.request(ctx, ops, files, file);
+                _ order = queue.slice();
+                _ inputs = files$.ref();
+                tasks.parse_files(ctx, ops, inputs, parsed.units$.mut_ref(), file, cursor,
+                    { [index, order, active, inputs, ref previous] i =>
+                        if (i >= order.length) { return null; }
+                        _ candidate = index.file_at(order[i])$.some();
+                        if (Self.current_file(active, previous, inputs, source.SourceId(candidate)) != null) {
+                            return null;
+                        }
+                        candidate
+                    });
                 _ unit = parsed.units.get(file.index)$.some();
-                if (!unit.independent(ctx, ops)) { return .group; }
+                if (!independent(unit, ctx, ops)) { return .group; }
                 items = unit.bodies.slice();
             }
             if (!Self.discover(ctx, ops, files, graph, requests, items, queue$.mut_ref(),
