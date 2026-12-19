@@ -16,10 +16,22 @@ alias diagnostic = import "../diagnostic.jiang";
 alias stages = import "./stages.jiang";
 alias parser = import "./parse.jiang";
 
-struct Package: Movable {
-    UInt8[]^ manifest;
-    source.SourceId root;
+/// 磁盘文件每轮读取一次，编辑器覆盖内容由 SourceStore 优先提供。
+public Bool read_source(sources.SourceStore&! files, source.SourceId file) {
+    guard files.entry(file).key is .file(path) else { return files.has_source(file); }
+    _ name = std.path.normalize(path);
+    return files.load_path(name.bytes()) == file;
+}
+
+struct CheckedManifest: Movable {
+    Int revision;
     sema.package_info.Info info;
+}
+
+struct Package: Movable {
+    std.path.Path manifest;
+    source.SourceId root;
+    source.SourceId file;
     map.WyHashMap<Int, Int> targets! = map.WyHashMap<Int, Int>();
     Int cursor! = 0;
     Bool ready! = false;
@@ -30,30 +42,51 @@ public struct Graph: Movable {
     map.WyHashMap<Int, Int> by_manifest! = map.WyHashMap<Int, Int>();
     map.WyHashMap<Int, Int> owners! = map.WyHashMap<Int, Int>();
 
+    map.WyHashMap<Int, CheckedManifest> checked! = map.WyHashMap<Int, CheckedManifest>();
+    Bool editing! = false;
     map.WyHashMap<Int, Bool> headers! = map.WyHashMap<Int, Bool>();
 
     // 完整引入的协议与扩展提供泛型派发的候选实现，也属于检查入口。
     list.ArrayList<Int> roots! = list.ArrayList<Int>();
 
+    /// 路径、目录边界和依赖边只在本轮有效。通过检查的字段仅依赖同一会话中的清单版本。
+    public Void begin_generation(Self&! self) {
+        self.editing = true;
+        self.headers.clear();
+        self.packages.clear();
+        self.by_manifest.clear();
+        self.owners.clear();
+        self.roots.clear();
+    }
+
     public Void include(Self&! self, source.SourceId file) { self.roots.add(file.index); }
 
     public Int[]& included(self) { return self.roots.slice(); }
+
+    Bool read_manifest(self, sources.SourceStore&! files, source.SourceId file) {
+        if (!self.editing) { return files.ensure_source(file); }
+        return read_source(files, file);
+    }
+
+    /// 同一轮只探测一次目录。读不到已有清单时不可越过该边界。
+    Bool? manifest_header(Self&! self, sources.SourceStore&! files, source.SourceId file) {
+        if self.headers.get(file.index) is .some(header) { return header$.get(); }
+        if (!files.has_overlay(file) && !fs.file_exists(files.entry(file).name())) {
+            self.headers.set(file.index, false);
+            return false;
+        }
+        if (!self.read_manifest(files, file)) { return null; }
+        _ found = parser.has_manifest(file, files.get(file).text[..]);
+        self.headers.set(file.index, found);
+        return found;
+    }
 
     Int? boundary(Self&! self, sources.SourceStore&! files, UInt8[]& path) {
         UInt8[]& dir! = std.path.dirname(path);
         while dir.length > 0 {
             _ config = std.path.join(dir, "package.jiang");
-            if (fs.file_exists(config.bytes())) {
-                _ file = files.reserve_path(config.bytes());
-                if self.headers.get(file.index) is .some(header) {
-                    if (header$.get()) { return file.index; }
-                } else {
-                    if (!files.ensure_source(file)) { return file.index; }
-                    _ found = parser.has_manifest(file, files.get(file).text[..]);
-                    self.headers.set(file.index, found);
-                    if (found) { return file.index; }
-                }
-            }
+            _ file = files.reserve_path(config.bytes());
+            if (self.manifest_header(files, file) != false) { return file.index; }
             if (dir.length == 1) { break; }
             dir = std.path.dirname(dir);
         }
@@ -71,25 +104,33 @@ public struct Graph: Movable {
             stages.report(diagnostics, site, "package_dependency_cycle", "package dependency cycle");
             return null;
         }
-        if (!files.ensure_source(file)) {
+        if (!self.read_manifest(files, file)) {
             stages.report(diagnostics, site, "package_configuration_missing", "cannot read package.jiang");
             return null;
         }
         _ loc = ir.Location(source = file.index, start = 0, length = 0);
-        _ fields! = list.ArrayList<ir.Body>();
-        if (!parser.parse(ctx, ops, file, files.get(file).text[..], diagnostics, fields$.mut_ref(), true)) {
-            return null;
+        _ revision = files.revision(file);
+        if self.checked.get(file.index) is .some(prior) && prior.revision != revision {
+            self.checked.remove(file.index);
         }
-        _ info = try sema.package_info.check(ctx, fields$.ref(), loc) catch issue {
-            stages.report(diagnostics, issue.location, issue.code, issue.code);
-            return null;
-        };
-        _ manifest = try fs.canonical_path(files.entry(file).name()) catch {
+        if (!self.checked.has(file.index)) {
+            _ fields! = list.ArrayList<ir.Body>();
+            if (!parser.parse(ctx, ops, file, files.get(file).text[..], diagnostics, fields$.mut_ref(), true)) {
+                return null;
+            }
+            _ parsed = try sema.package_info.check(ctx, fields$.ref(), loc) catch issue {
+                stages.report(diagnostics, issue.location, issue.code, issue.code);
+                return null;
+            };
+            self.checked.set(file.index, CheckedManifest(revision = revision, info = parsed));
+        }
+        _ info = self.checked.get(file.index)$.some().info$.ref();
+        guard Self.source_path(files, files.entry(file).name()) is .some(manifest) else {
             stages.report(diagnostics, loc, "package_configuration_missing", "cannot resolve manifest");
             return null;
-        };
-        _ dir = std.path.dirname(manifest[..]);
-        if (files.reserve_path(manifest[..]).index != file.index) {
+        }
+        _ dir = manifest.dirname();
+        if (files.reserve_path(manifest.bytes()).index != file.index) {
             stages.report(diagnostics, loc, "package_root_invalid", "manifest must belong to the package directory");
             return null;
         }
@@ -100,18 +141,18 @@ public struct Graph: Movable {
             stages.report(diagnostics, loc, "package_root_invalid", "root crosses package boundary");
             return null;
         }
-        _ path = try fs.canonical_path(joined.bytes()) catch {
+        guard Self.source_path(files, joined.bytes()) is .some(path) else {
             stages.report(diagnostics, loc, "source_file_not_found", "cannot resolve root");
             return null;
-        };
-        if (self.boundary(files, path[..]) != file.index || string.equal(path[..], manifest[..])
-            || !fs.file_exists(path[..])) {
+        }
+        if (self.boundary(files, path.bytes()) != file.index || string.equal(path.bytes(), manifest.bytes())
+            || !fs.file_exists(path.bytes()) && !files.has_overlay_path(path.bytes())) {
             stages.report(diagnostics, loc, "package_root_invalid", "invalid package root");
             return null;
         }
-        _ root = files.reserve_path(path[..]);
+        _ root = files.reserve_path(path.bytes());
         _ id = self.packages.len();
-        self.packages.add(Package(manifest = manifest, root = root, info = info));
+        self.packages.add(Package(manifest = manifest, root = root, file = file));
         self.by_manifest.set(file.index, id);
         self.owners.set(root.index, id);
         return id;
@@ -134,28 +175,29 @@ public struct Graph: Movable {
         while stack.len() > 0 {
             _ id = stack.get(stack.len() - 1);
             _ pkg = self.packages.ref_at(id);
-            if (pkg.cursor == pkg.info.dependencies.len()) {
+            _ info = self.checked.get(pkg.file.index)$.some().info$.ref();
+            if (pkg.cursor == info.dependencies.len()) {
                 self.packages.mut_ref_at(id).ready = true;
                 stack.pop();
                 continue;
             }
-            _ dep = pkg.info.dependencies.get(pkg.cursor);
-            _ dir = std.path.dirname(pkg.manifest[..]);
+            _ dep = info.dependencies.get(pkg.cursor);
+            _ dir = std.path.dirname(pkg.manifest.bytes());
             _ destination = std.path.join(dir, ctx.attribute_name(dep.path));
             _ config = std.path.join(destination.bytes(), "package.jiang");
-            _ path = try fs.canonical_path(config.bytes()) catch {
+            guard Self.source_path(files, config.bytes()) is .some(path) else {
                 stages.report(diagnostics, dep.location, "package_configuration_missing", "missing manifest");
                 return null;
-            };
+            }
             _ folder = try fs.canonical_path(destination.bytes()) catch {
                 stages.report(diagnostics, dep.location, "package_configuration_missing", "invalid dependency path");
                 return null;
             };
-            if (!string.equal(std.path.dirname(path[..]), folder[..])) {
+            if (!string.equal(path.dirname(), folder[..])) {
                 stages.report(diagnostics, dep.location, "package_root_invalid", "foreign dependency manifest");
                 return null;
             }
-            _ target = files.reserve_path(path[..]);
+            _ target = files.reserve_path(path.bytes());
             guard self.discover(ctx, ops, files, target, dep.location, diagnostics) is .some(child) else {
                 return null;
             }
@@ -264,10 +306,9 @@ public struct Graph: Movable {
         if (fs.dir_exists(canonical.bytes())) {
             _ config = std.path.join(canonical.bytes(), "package.jiang");
             _ manifest = files.reserve_path(config.bytes());
-            if (files.ensure_source(manifest) && parser.has_manifest(manifest, files.get(manifest).text[..])) {
+            if (self.manifest_header(files, manifest) == true) {
                 guard self.load(ctx, ops, files, manifest, diagnostics) is .some(root) else { return null; }
-                _ id = self.by_manifest.get(manifest.index)$.some()$.get();
-                if self.packages.ref_at(id).info.kind is .some(kind)
+                if self.checked.get(manifest.index)$.some().info.kind is .some(kind)
                     && string.equal(ctx.attribute_name(kind), "module") { return root; }
             }
             stages.report(diagnostics, loc, "import_directory_not_module", "expected a directory module");

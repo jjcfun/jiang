@@ -81,13 +81,6 @@ struct CoreImports: Movable {
     }
 }
 
-/// 磁盘文件每轮读取一次，编辑器覆盖内容由 SourceStore 优先提供。
-Bool read_source(sources.SourceStore&! files, source.SourceId file) {
-    guard files.entry(file).key is .file(path) else { return files.has_source(file); }
-    _ name = std.path.normalize(path);
-    return files.load_path(name.bytes()) == file;
-}
-
 source.SourceId? resolve_import(
     ir.Context&! ctx, syntax.FunctionOps ops, sources.SourceStore&! files, packages.Graph&! graph,
     syntax.Alias binding, ir.Location loc, diagnostic.DiagnosticStore&! diagnostics, Bool reload
@@ -109,7 +102,7 @@ source.SourceId? resolve_import(
     }
     if (!diagnostics.empty()) { return null; }
     if entry is .some(target) {
-        _ loaded = if reload { read_source(files, target) } else { files.ensure_source(target) };
+        _ loaded = if reload { packages.read_source(files, target) } else { files.ensure_source(target) };
         if (loaded) { return target; }
     }
     stages.report(diagnostics, loc, "import_not_found", "cannot load import");
@@ -339,19 +332,46 @@ public struct FileInputs: Movable {
 
     public async Int? refresh(
         Self&! self, convert.Pipeline&! p, sema.functions.FunctionPass& pass, sources.SourceStore&! files,
-        source.SourceId entry, packages.Graph&! graph, sema.signatures.Requests&! requests,
-        stages.Publication&! publication, diagnostic.DiagnosticStore&! diagnostics
+        source.SourceId input, packages.Graph&! graph, sema.signatures.Requests&! requests,
+        stages.Publication&! publication, diagnostic.DiagnosticStore&! diagnostics, Bool package_entry = false
     ) {
         diagnostics$.set(diagnostic.DiagnosticStore());
         files.begin_generation();
         if (!requests.incremental) { return null; }
-        if (!read_source(files, entry)) {
+        graph.begin_generation();
+        source.SourceId entry;
+        if (package_entry) {
+            guard graph.load(p.ctx$.mut_ref(), pass.syntax, files, input, diagnostics) is .some(root)
+                else { return null; }
+            entry = root;
+        } else { entry = input; }
+        if (!packages.read_source(files, entry)) {
             _ loc = ir.Location(source = entry.index, start = 0, length = 0);
             stages.report(diagnostics, loc, "import_not_found", "cannot load entry");
             return null;
         }
-        ir.Context&! ctx = p.ctx$.mut_ref();
-        if (requests.declarations().discover(ctx, entry.index, graph.root_file(entry)) != 0) { return null; }
+        if requests.symbols_view().file_at(0) is .some(previous) && previous != entry.index {
+            // 根作用域固定为零。新入口预检失败时仍保留上次接受的语法、声明和请求。
+            _ next! = FileInputs();
+            _ fresh! = requests.fresh_entry();
+            _ dialect = sema.dialect(p.ctx$.mut_ref());
+            _ resolution = sema.Resolution.define(p.ctx$.mut_ref(), dialect);
+            if (!next.prepare(p.ctx$.mut_ref(), resolution$.ref(), pass.syntax, files, entry, graph,
+                fresh$.mut_ref(), diagnostics)) { return null; }
+            self$.set(next);
+            requests$.set(fresh);
+            p.resolution = resolution;
+        } else if (!self.prepare(p.ctx$.mut_ref(), p.resolution$.ref(), pass.syntax, files, entry, graph,
+            requests, diagnostics)) { return null; }
+        return evaluations.Requests.refresh_bodies(p, pass, self.current$.ref(), publication, requests, diagnostics);
+    }
+
+    async Bool prepare(
+        Self&! self, ir.Context&! ctx, sema.Resolution& resolution, syntax.FunctionOps ops,
+        sources.SourceStore&! files, source.SourceId entry, packages.Graph&! graph,
+        sema.signatures.Requests&! requests, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        if (requests.declarations().discover(ctx, entry.index, graph.root_file(entry)) != 0) { return false; }
         _ queue! = list.ArrayList<Int>();
         _ seen! = map.WyHashMap<Int, Bool>();
         _ fresh! = map.WyHashMap<Int, FileSyntax>();
@@ -366,23 +386,23 @@ public struct FileInputs: Movable {
             _ file = source.SourceId(requests.declarations().file_at(id)$.some());
             _ revision = files.revision(file);
             if self.active.get(id) is .some(cached) && cached.revision == revision {
-                if (!Self.discover(ctx, pass.syntax, files, graph, requests, cached, queue$.mut_ref(),
-                    seen$.mut_ref(), imports$.mut_ref(), aliases$.mut_ref(), diagnostics)) { return null; }
+                if (!Self.discover(ctx, ops, files, graph, requests, cached, queue$.mut_ref(),
+                    seen$.mut_ref(), imports$.mut_ref(), aliases$.mut_ref(), diagnostics)) { return false; }
                 continue;
             }
             _ parsed! = FileSyntax(revision = revision);
-            if (!parsed.parse(ctx, pass.syntax, file, files.get(file).text[..], diagnostics)
-                || !Self.discover(ctx, pass.syntax, files, graph, requests, parsed$.ref(), queue$.mut_ref(),
-                    seen$.mut_ref(), imports$.mut_ref(), aliases$.mut_ref(), diagnostics)) { return null; }
+            if (!parsed.parse(ctx, ops, file, files.get(file).text[..], diagnostics)
+                || !Self.discover(ctx, ops, files, graph, requests, parsed$.ref(), queue$.mut_ref(),
+                    seen$.mut_ref(), imports$.mut_ref(), aliases$.mut_ref(), diagnostics)) { return false; }
             fresh.set(id, parsed);
         }
         _ count = requests.symbols_view().scope_count();
-        if (!self.revise(p, pass.syntax, requests, count, seen$.ref(), fresh$.ref(), imports.slice(), aliases.slice(),
+        if (!self.revise(ctx, resolution, ops, requests, graph, count, seen$.ref(), fresh$.ref(), imports.slice(), aliases.slice(),
             diagnostics)) {
-            return null;
+            return false;
         }
         self.accept(count, seen$.ref(), fresh$.mut_ref());
-        return evaluations.Requests.refresh_bodies(p, pass, self.current$.ref(), publication, requests, diagnostics);
+        return true;
     }
 
     Bool discover(
@@ -412,13 +432,16 @@ public struct FileInputs: Movable {
 
     /// 模块编号决定批次顺序。提交前只借用新旧函数，名字冲突时之前的语法和产物保持有效。
     async Bool revise(
-        self, convert.Pipeline& p, syntax.FunctionOps ops, sema.signatures.Requests&! requests, Int count,
+        self, ir.Context& ctx, sema.Resolution& resolution, syntax.FunctionOps ops, sema.signatures.Requests&! requests, packages.Graph& graph, Int count,
         map.WyHashMap<Int, Bool>& seen, map.WyHashMap<Int, FileSyntax>& fresh,
         sema.symbols.Import[]& imports, (syntax.Alias, ir.Location)[]& aliases,
         diagnostic.DiagnosticStore&! diagnostics
     ) {
         _ ordered! = list.ArrayList<ir.Body&>();
+        _ roots! = list.ArrayList<Int?>(count);
         for Int id in 0..count {
+            _ file = source.SourceId(requests.symbols_view().file_at(id)$.some());
+            roots.add(if seen.has(id) { graph.root_file(file) } else { null });
             if (!seen.has(id)) { continue; }
             if fresh.get(id) is .some(parsed) {
                 for Int i in 0..parsed.count { ordered.add(parsed.pending.ref_at(parsed.count - i - 1)); }
@@ -427,8 +450,8 @@ public struct FileInputs: Movable {
                 for Int i in 0..prior.count { ordered.add(self.current.ref_at(prior.start + i)); }
             }
         }
-        return try requests.revise_sources(p.ctx$.ref(), p.resolution$.ref(), ops, self.current$.ref(),
-            ordered$.ref(), imports, aliases) catch issue {
+        return try requests.revise_sources(ctx, resolution, ops, self.current$.ref(),
+            ordered$.ref(), imports, aliases, roots.slice()) catch issue {
                 return stages.report(diagnostics, issue.location, issue.code, issue.code);
             };
     }
