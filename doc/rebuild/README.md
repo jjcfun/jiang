@@ -20,7 +20,7 @@ FileInputs.refresh → check_group ────────┴→ collect_group 
   lowering.finish → 公开接口、必要的实例化和求值 → 交付目标结果
 
 FileInputs.refresh
-  普通声明 → prepare → revise_sources 或正文更新 → refresh_bodies
+  普通声明 → Discovery.discover → prepare → revise_sources 或正文更新 → refresh_bodies
   组内编辑 → plan/accept ─┐
   refresh_bodies ─────────┴→ convert_changes → 临时 Publication → install → lowering.finish
   已检查的定义 → lowering.finish → 转储、求值或发射
@@ -134,11 +134,17 @@ flowchart TD
 因此互相导入的文件可以先分别登记声明。转发集合尚未确定时不能发布最终未命中。
 等待其他生产者前释放共享写权限，恢复后核对本轮凭据。
 
+普通编辑预检按源码身份遍历显式导入，先解析路径，发现成功后再把文件映射到模块作用域。
+缺失导入不能让之前成功发现的文件在旧声明图中留下新作用域。遍历中的文件位置只用于本次绑定。
+完整组仍在登记声明时继续发现文件。二者的发现循环尚未统一。
+
 保留必要的预导入候选，声明登记后再判断遮蔽。显式导入、隐式模块和计算型导入都可继续发现文件。
 当前实现按轮重试计算型导入。迁移后按实际依赖唤醒，只在相关候选和转发关系稳定后报告未解决的导入。
 
 构建常量依赖构建配置，计算型导入依赖求值读取的定义。重算时必须能取得原始表达式。
-物化只更新本轮顺序索引。原声明始终留在文件内，重选时直接读取。
+解析时按文件统计需要求值的声明数。同一声明中的多个求值点只计一次。
+物化更新本轮顺序索引和该文件的有效计数。原声明和原计数保留在文件内，重选时直接读取。
+目标选择读取本轮文件计数，无需重新扫描所有函数中的操作。
 [条件导入对照](../../test/compiler/ir/framework/run/demand_outputs.jiang)覆盖配置往返、未选中模块变更、
 条件函数变更和导入失败恢复。原始表达式可以复用，语义结果仍按组重算。
 

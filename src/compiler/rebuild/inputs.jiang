@@ -99,7 +99,7 @@ struct FileBinding: Copyable {
 }
 
 Bool independent(syntax.File& unit, ir.Context& ctx, syntax.FunctionOps ops) {
-    if (!unit.names.empty() || ops.needs_evaluation(ctx, unit)) { return false; }
+    if (!unit.names.empty() || unit.evaluations != 0) { return false; }
     for ref item in unit.bodies.slice() {
         _ root = item.root();
         if (item.name(root) == ops.function) { continue; }
@@ -181,7 +181,7 @@ struct GroupInputs: Movable {
                     previous.file_at(changed[i]).id
                 });
             _ unit = parsed.get(old.id)$.some();
-            if (!unit.ready() || ops.needs_evaluation(ctx, unit.file$.ref())) { return false; }
+            if (!unit.ready() || unit.file.evaluations != 0) { return false; }
             _ names = old.names$.ref();
             if (unit.file.names.len() != names.len()) { return false; }
             for Int i in 0..unit.file.names.len() {
@@ -298,7 +298,7 @@ async Bool collect_group(
                     }
                     guard constants.materialize(p.ctx$.mut_ref(), ops, bodies.ref_at(i), release) is .some(body)
                         else { return stages.report(diagnostics, site, "unknown_builtin", "unknown build constant"); }
-                    bodies.derive(i, body);
+                    bodies.derive(p.ctx$.ref(), ops, i, body);
                 }
                 _ item = bodies.ref_at(i);
                 if !syntax_only && kind == ops.function && item.block_count() == 0
@@ -321,7 +321,7 @@ async Bool collect_group(
                 imports.collect(p.ctx$.mut_ref(), requests, bodies.file_at(cursor - 1).names.slice(), id);
             }
             if (group.track) {
-                if (!library && ops.needs_evaluation(p.ctx$.ref(), bodies$.ref(), start)) { group.local_edits = false; }
+                if (!library && bodies.needs_evaluation(cursor - 1)) { group.local_edits = false; }
                 group.bindings.add(FileBinding(root = graph.root_file(file), library = library));
             }
         }
@@ -388,7 +388,7 @@ async Bool collect_group(
             }
             _ selected = try sema.imports.selected_alias(p.ctx$.ref(), ops, bodies.ref_at(i), choice)
                 catch issue { return stages.report(diagnostics, issue.location, issue.code, issue.code); };
-            bodies.derive(i, selected);
+            bodies.derive(p.ctx$.ref(), ops, i, selected);
             _ item = bodies.ref_at(i);
             if (!register(p.ctx$.mut_ref(), ops, files, item, i, graph, requests.declarations(),
                 p.resolution$.ref(), false, diagnostics, group, task[1])) { return false; }
@@ -409,6 +409,56 @@ async Bool collect_group(
 
 enum Preparation: Copyable { ready, group, failed }
 
+/// 按源码身份发现显式导入。文件槽只在这次遍历中定位目标，声明图尚未分配模块编号。
+struct Discovery: Movable {
+    list.ArrayList<source.SourceId> files! = list.ArrayList<source.SourceId>();
+    map.WyHashMap<Int, Int> slots! = map.WyHashMap<Int, Int>();
+    list.ArrayList<(syntax.Alias, ir.Location, source.SourceId)> imports!
+        = list.ArrayList<(syntax.Alias, ir.Location, source.SourceId)>();
+    list.ArrayList<(syntax.Alias, ir.Location)> aliases! = list.ArrayList<(syntax.Alias, ir.Location)>();
+
+    Void include(Self&! self, source.SourceId file) {
+        if (self.slots.has(file.index)) { return; }
+        self.slots.set(file.index, self.files.len());
+        self.files.add(file);
+    }
+
+    async Preparation discover(
+        Self&! self, ir.Context&! ctx, syntax.FunctionOps ops, sources.SourceStore&! store, source.SourceId entry,
+        packages.Graph&! graph, syntax.Files& current, ParsedFiles&! parsed, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        self.include(entry);
+        Int cursor! = 0;
+        while cursor < self.files.len() {
+            _ file = self.files.get(cursor);
+            cursor += 1;
+            _ order = self.files.slice();
+            tasks.parse_files(ctx, ops, store, current, parsed, file, cursor,
+                { [order] i =>
+                    if (i >= order.length) { return null; }
+                    order[i].index
+                });
+            syntax.File& unit;
+            if parsed.get(file.index) is .some(result) {
+                if (!result.ready()) { return .group; }
+                unit = result.file$.ref();
+            } else { unit = current.find(file.index)$.some(); }
+            if (!independent(unit, ctx, ops)) { return .group; }
+            for ref item in unit.bodies.slice() {
+                if (item.name(item.root()) == ops.function) { continue; }
+                _ loc = item.location(item.root());
+                _ binding = syntax.Alias.decode(ctx, item.attrs(item.root()), loc)$.some();
+                if (!binding.importing()) { self.aliases.add((binding, loc)); continue; }
+                guard resolve_import(ctx, ops, store, graph, binding, loc, diagnostics, true) is .some(target)
+                    else { return .failed; }
+                self.imports.add((binding, loc, target));
+                self.include(target);
+            }
+        }
+        return .ready;
+    }
+}
+
 /// 跨编辑保留可达文件的语法。只暂存本轮新解析的文件，绑定和函数失效由语义方言决定。
 public struct FileInputs: Movable {
     GroupInputs? group! = null;
@@ -419,8 +469,8 @@ public struct FileInputs: Movable {
     public ir.Body& body_at(self, Int index) { return self.current.ref_at(index); }
 
     /// 使用本次刷新接受的语法选择后续目标。只有成功刷新后才能继续消费相应的发布表。
-    public lowering.Target target(self, ir.Context& ctx, syntax.FunctionOps ops, stages.Stage mode) {
-        return lowering.Target(ctx, ops, self.current$.ref(), mode);
+    public lowering.Target target(self, stages.Stage mode) {
+        return lowering.Target(self.current$.ref(), mode);
     }
 
     public async Int? refresh(
@@ -459,7 +509,7 @@ public struct FileInputs: Movable {
                     _ result = revisions.convert_changes(p, pass, self.current$.ref(), publication,
                         requests, diagnostics, edits.slice());
                     if result is .installed(count) {
-                        if (!Self.finish(p, pass.syntax, self.current$.ref(), requests, publication, diagnostics,
+                        if (!Self.finish(p, self.current$.ref(), requests, publication, diagnostics,
                             files)) { return null; }
                         prior.version = version;
                         return count;
@@ -480,13 +530,15 @@ public struct FileInputs: Movable {
                 return null;
             }
         }
-        Preparation state;
-        if self.group != null || requests.symbols_view().file_at(0) != null
-            && requests.symbols_view().file_at(0) != entry.index {
+        _ found! = Discovery();
+        _ state! = found.discover(p.ctx$.mut_ref(), pass.syntax, files, entry, graph, self.current$.ref(),
+            parsed$.mut_ref(), diagnostics);
+        _ root = requests.symbols_view().file_at(0);
+        if (state == .ready && (self.group != null || root != null && root != entry.index)) {
             _ fresh! = requests.fresh_entry(true);
             _ dialect = sema.dialect(p.ctx$.mut_ref());
             _ resolution = sema.Resolution.define(p.ctx$.mut_ref(), dialect);
-            state = self.prepare(p.ctx$.mut_ref(), resolution$.ref(), pass.syntax, files, entry, graph,
+            state = self.prepare(p.ctx$.ref(), resolution$.ref(), pass.syntax, found$.ref(), graph,
                 fresh$.mut_ref(), diagnostics, parsed$.mut_ref());
             if (state == .ready) {
                 if (self.group == null) { publication$.set(stages.Publication(retain = true)); }
@@ -494,8 +546,8 @@ public struct FileInputs: Movable {
                 requests$.set(fresh);
                 p.resolution = resolution;
             }
-        } else {
-            state = self.prepare(p.ctx$.mut_ref(), p.resolution$.ref(), pass.syntax, files, entry, graph,
+        } else if (state == .ready) {
+            state = self.prepare(p.ctx$.ref(), p.resolution$.ref(), pass.syntax, found$.ref(), graph,
                 requests, diagnostics, parsed$.mut_ref());
         }
         if (state == .failed) {
@@ -505,7 +557,7 @@ public struct FileInputs: Movable {
         if (state == .ready) {
             _ result = revisions.refresh_bodies(p, pass, self.current$.ref(), publication, requests, diagnostics);
             if result is .installed(count) {
-                if (!Self.finish(p, pass.syntax, self.current$.ref(), requests, publication, diagnostics,
+                if (!Self.finish(p, self.current$.ref(), requests, publication, diagnostics,
                     files)) { return null; }
                 return count;
             }
@@ -517,11 +569,11 @@ public struct FileInputs: Movable {
 
     /// 安装只替换定义。目标检查通过后，外层才能交付本轮结果或恢复版本凭据。
     async Bool finish(
-        convert.Pipeline&! p, syntax.FunctionOps ops, syntax.Files& input,
+        convert.Pipeline&! p, syntax.Files& input,
         sema.signatures.Requests& requests, stages.Publication&! publication,
         diagnostic.DiagnosticStore&! diagnostics, sources.SourceStore&! files
     ) {
-        _ target = lowering.Target(p.ctx$.ref(), ops, input, .check);
+        _ target = lowering.Target(input, .check);
         _ text! = std.StringBuilder();
         Bool unaligned! = false;
         if (lowering.finish(target, p, requests, publication, text$.mut_ref(), diagnostics, files,
@@ -564,72 +616,31 @@ public struct FileInputs: Movable {
         return publication.len();
     }
 
+    /// 只有完整发现入口可达文件后才分配模块作用域。失败的导入不会向当前声明图添加模块。
     async Preparation prepare(
-        Self&! self, ir.Context&! ctx, sema.Resolution& resolution, syntax.FunctionOps ops,
-        sources.SourceStore&! files, source.SourceId entry, packages.Graph&! graph,
-        sema.signatures.Requests&! requests, diagnostic.DiagnosticStore&! diagnostics, ParsedFiles&! parsed
+        Self&! self, ir.Context& ctx, sema.Resolution& resolution, syntax.FunctionOps ops,
+        Discovery& found, packages.Graph& graph, sema.signatures.Requests&! requests,
+        diagnostic.DiagnosticStore&! diagnostics, ParsedFiles&! parsed
     ) {
-        if (requests.declarations().discover(ctx, entry.index, graph.root_file(entry)) != 0) { return .failed; }
-        _ queue! = list.ArrayList<Int>();
-        _ seen! = map.WyHashMap<Int, Bool>();
-        _ imports! = list.ArrayList<sema.symbols.Import>();
-        _ aliases! = list.ArrayList<(syntax.Alias, ir.Location)>();
-        queue.add(0);
-        seen.set(0, true);
-        Int cursor! = 0;
-        while cursor < queue.len() {
-            _ id = queue.get(cursor);
-            cursor += 1;
-            _ index = requests.symbols_view();
-            _ file = source.SourceId(index.file_at(id)$.some());
-            _ order = queue.slice();
-            tasks.parse_files(ctx, ops, files, self.current$.ref(), parsed, file, cursor,
-                { [index, order] i =>
-                    if (i >= order.length) { return null; }
-                    index.file_at(order[i])
-                });
-            syntax.File& unit;
-            if parsed.get(file.index) is .some(result) {
-                if (!result.ready() || !independent(result.file$.ref(), ctx, ops)) { return .group; }
-                unit = result.file$.ref();
-            } else {
-                unit = self.current.find(file.index)$.some();
-                if (self.group != null && !independent(unit, ctx, ops)) { return .group; }
-            }
-            if (!Self.discover(ctx, ops, files, graph, requests, unit.bodies.slice(), queue$.mut_ref(),
-                seen$.mut_ref(), imports$.mut_ref(), aliases$.mut_ref(), diagnostics)) { return .failed; }
+        _ order! = list.ArrayList<Int>(found.files.len());
+        for file in found.files.slice() {
+            order.add(requests.declarations().discover(ctx, file.index, graph.root_file(file)));
         }
-        if (!self.revise(ctx, resolution, ops, requests, graph, queue.slice(), parsed,
-            imports.slice(), aliases.slice(), diagnostics)) {
-            // 方言拒绝局部更新时交给正式声明收集。已有诊断的错误不能被重新收集掩盖。
+        assert(order.get(0) == 0);
+        _ imports! = list.ArrayList<sema.symbols.Import>(found.imports.len());
+        _ names = requests.symbols_view();
+        for edge in found.imports.slice() {
+            _ target = order.get(found.slots.get(edge[2].index)$.some()$.get());
+            imports.add(sema.symbols.Import(owner = names.owner_at(edge[1]), target = target,
+                binding = edge[0], site = edge[1]));
+        }
+        if (!self.revise(ctx, resolution, ops, requests, graph, order.slice(), parsed,
+            imports.slice(), found.aliases.slice(), diagnostics)) {
             if (diagnostics.empty()) { return .group; }
             return .failed;
         }
-        self.accept(requests.symbols_view(), queue.slice(), parsed);
+        self.accept(requests.symbols_view(), order.slice(), parsed);
         return .ready;
-    }
-
-    Bool discover(
-        ir.Context&! ctx, syntax.FunctionOps ops, sources.SourceStore&! files, packages.Graph&! graph,
-        sema.signatures.Requests&! requests, ir.Body[]& items, list.ArrayList<Int>&! queue,
-        map.WyHashMap<Int, Bool>&! seen, list.ArrayList<sema.symbols.Import>&! imports,
-        list.ArrayList<(syntax.Alias, ir.Location)>&! aliases,
-        diagnostic.DiagnosticStore&! diagnostics
-    ) {
-        for ref item in items {
-            if (item.name(item.root()) == ops.function) { continue; }
-            _ loc = item.location(item.root());
-            _ binding = syntax.Alias.decode(ctx, item.attrs(item.root()), loc)$.some();
-            if (!binding.importing()) { aliases.add((binding, loc)); continue; }
-            guard resolve_import(ctx, ops, files, graph, binding, loc, diagnostics, true) is .some(file)
-                else { return false; }
-            _ target = requests.declarations().discover(ctx, file.index, graph.root_file(file));
-            imports.add(sema.symbols.Import.decode(ctx, requests.symbols_view(), item, target)$.some());
-            if (seen.has(target)) { continue; }
-            seen.set(target, true);
-            queue.add(target);
-        }
-        return true;
     }
 
     /// 文件顺序、包根、别名与导入目标稳定时，只交付变动的语法。结构变化仍走整组预检。
