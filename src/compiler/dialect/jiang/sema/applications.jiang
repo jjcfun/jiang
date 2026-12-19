@@ -318,8 +318,9 @@ Bool finite(
     return true;
 }
 
-/// 一轮检查产生的调用关系和重选结果。只有它们需要保留到借用复核与实例规划。
+/// 实例规划使用已闭合的调用关系、重选结果和必须在实例内验证的常量条件。
 public struct CallGraph: Movable {
+    map.WyHashMap<Int, list.ArrayList<Predicate>> predicates! = map.WyHashMap<Int, list.ArrayList<Predicate>>();
     map.WyHashMap<Int, list.ArrayList<Caller>> callers! = map.WyHashMap<Int, list.ArrayList<Caller>>();
     public dispatch.Table sites! = dispatch.Table();
     map.WyHashMap<Int, dispatch.Reviews> reviews! = map.WyHashMap<Int, dispatch.Reviews>();
@@ -423,11 +424,27 @@ struct Predicate: Copyable {
     ) {
         guard value.initializer(ctx) is .some(signature) && func.symbol(ctx, signature) is .some(symbol)
             else { return null; }
+        if ctx.scope(symbol) == self.owner && modules.header(self.owner) is .some(header)
+            && header.generic != null && !modules.constant_initializer(symbol) { return null; }
         if resolution.dimension(ctx, symbol) is .some(known) {
             value$.set(known);
             return null;
         }
         return types.Demand(symbol = symbol, local = !modules.constant_initializer(symbol), site = self.site);
+    }
+
+    /// 两个操作数使用同一份实例替换，未闭合的初值不能当作比较成功或比较失败。
+    types.Issue? validate(self, ir.Context& ctx, ir.Substitution&! mapping) {
+        _ left = mapping.apply(ctx, self.test.left.value);
+        _ right = mapping.apply(ctx, self.test.right.value);
+        _ unknown = types.Issue(location = self.site, code = "const_generic_arg_not_const");
+        guard params.ConstArg.decode(ctx, .attribute(left)) is .some(a)
+            && params.ConstArg.decode(ctx, .attribute(right)) is .some(b) else { return unknown; }
+        _ test = generics.ConstantTest(left = a, right = b, equal = self.test.equal,
+            integer_literal = self.test.integer_literal);
+        guard test.result(ctx) is .some(valid) else { return unknown; }
+        if (!valid) { return types.Issue(location = self.site, code = "generic_constraint_not_satisfied"); }
+        return null;
     }
 
     ir.Attribute key(self, ir.Context& ctx) {
@@ -615,6 +632,11 @@ public struct Obligations: Movable {
                 if (!valid) {
                     return .failed(types.Issue(location = item.site, code = "generic_constraint_not_satisfied"));
                 }
+                continue;
+            }
+            if (left.initializer(ctx) != null || right.initializer(ctx) != null) {
+                _ deferred = Predicate(owner = item.owner, test = predicate, site = item.site);
+                self.graph.predicates.get_or_insert(item.owner.index, list.ArrayList<Predicate>()).add(deferred);
                 continue;
             }
             guard self.graph.callers.get(item.owner.index) is .some(calls) else { continue; }
@@ -879,7 +901,7 @@ ir.Attribute? unary(
 @region(a, b, c, d, e)
 public struct Bindings: Movable {
     @life(e)
-    public dispatch.Table& sites;
+    public CallGraph& calls;
     @life(b)
     public symbols.Symbols& names;
     @life(a)
@@ -910,12 +932,18 @@ struct LayoutInputs: Movable {
     }
 
     public Void collect(Self&! self, ir.Context& ctx, specialization.Definition& definition) {
+        _ owner = func.symbol(ctx, definition.body.attrs(definition.body.root())[0])$.some();
         for t in definition.dependencies.referencing_types() { self.include(ctx, t); }
         for Int i in 0..definition.count() {
             guard definition.call_at(ctx, i) is .some(query) && func.symbol(ctx, query) is .some(symbol)
                 && parametric.Application.from_symbol(ctx, symbol) is .some(app) else { continue; }
             for arg in app.actuals(ctx) {
                 if arg is .type_ref(t) { self.include(ctx, t); }
+                if params.ConstArg.decode(ctx, arg) is .some(value)
+                    && value.initializer(ctx) is .some(sig) && func.symbol(ctx, sig) is .some(local)
+                    && ctx.scope(local) == owner {
+                    self.signatures.add(sig);
+                }
             }
         }
     }
@@ -1158,7 +1186,10 @@ public struct Definitions: Movable {
     public types.Issue? validate(
         self, ir.Context& ctx, Bindings& bindings, ir.Attribute target, Int index
     ) {
-        guard self.arrays.get(index) is .some(arrays) else { return null; }
+        _ body = self.get(index).body$.ref();
+        _ owner = func.symbol(ctx, body.attrs(body.root())[0])$.some();
+        _ tests = bindings.calls.predicates.get(owner.index);
+        if (tests == null && !self.arrays.has(index)) { return null; }
         _ symbol = func.symbol(ctx, target)$.some();
         _ app = parametric.Application.from_symbol(ctx, symbol)$.some();
         _ items! = list.ArrayList<ir.Replacement>();
@@ -1167,7 +1198,12 @@ public struct Definitions: Movable {
         self.replacements(ctx, symbol, binding, index, items$.mut_ref());
         _ mapping! = ir.Substitution(items.slice());
         _ definition = self.get(index);
-        _ body = definition.body$.ref();
+        if tests is .some(conditions) {
+            for item in conditions.slice() {
+                if item.validate(ctx, mapping$.mut_ref()) is .some(issue) { return issue; }
+            }
+        }
+        guard self.arrays.get(index) is .some(arrays) else { return null; }
         for t in arrays.slice() {
             _ site = definition.storage_location(t) ?? body.location(body.root());
             guard params.bind_shape(ctx, mapping$.mut_ref(), t) is .some(actual) else {
@@ -1188,7 +1224,9 @@ public struct Definitions: Movable {
     }
 
     /// 序号只在当前定义集合内有效。共享键使用实例签名、原声明头和已确定的局部初值。
-    public ir.Attribute? preparation_key(self, ir.Context& ctx, ir.Attribute target, Int index) {
+    public ir.Attribute? preparation_key(
+        self, ir.Context& ctx, ir.Attribute target, Int index, CallGraph& graph
+    ) {
         _ body = self.get(index).body$.ref();
         _ prototype = body.attrs(body.root())[0];
         guard func.symbol(ctx, target) is .some(symbol)
@@ -1199,6 +1237,9 @@ public struct Definitions: Movable {
         _ args! = list.ArrayList<ir.Parameter>();
         args.add(.attribute(target));
         args.add(.attribute(prototype));
+        if graph.predicates.get(source.index) is .some(tests) {
+            for item in tests.slice() { args.add(.attribute(item.key(ctx))); }
+        }
         if self.inputs.get(index) is .some(inputs) {
             for sig in inputs.slice() {
                 _ local = Self.local_symbol(ctx, symbol, func.symbol(ctx, sig)$.some());
@@ -1219,7 +1260,7 @@ public struct Definitions: Movable {
         _ body = self.get(index).body$.ref();
         _ site = body.location(body.root());
         _ invalid = types.Issue(location = site, code = "invalid_generic_application");
-        guard self.preparation_key(ctx, target, index) is .some(key) else { return invalid; }
+        guard self.preparation_key(ctx, target, index, bindings.calls) is .some(key) else { return invalid; }
         _ claim = resolution.shared.request(key, parent);
         if claim is .cycle { return types.Issue(location = site, code = "comptime_dependency_cycle"); }
         ir.Attribute result;
@@ -1255,7 +1296,7 @@ public struct Definitions: Movable {
             }
             if (op == -1) { checks.add(sig); continue; }
             if (op <= 0 || op >= body.operation_count()) { return invalid; }
-            if bindings.sites.lookup(owner.index, instance.index, op) is .some(choice) {
+            if bindings.calls.sites.lookup(owner.index, instance.index, op) is .some(choice) {
                 for input in choice.operands.slice() {
                     if input.fallback is .some(signature) { calls.add(signature); }
                 }
@@ -1400,7 +1441,7 @@ public struct Definitions: Movable {
             guard self.nested(ctx, resolution, bindings, query, mapping, app) is .some(answer) else { return false; }
             _ definition = self.get(state.index);
             _ index = plan.operation(definition);
-            if bindings.sites.lookup(state.owner.index, state.instance.index, index) is .some(choice) {
+            if bindings.calls.sites.lookup(state.owner.index, state.instance.index, index) is .some(choice) {
                 if (!plan.operands.reselect(ctx, definition.body$.ref(), index, choice)) { return false; }
             }
             if (!plan.resolve(query, answer)) { return false; }
