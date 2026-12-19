@@ -220,7 +220,9 @@ pipeline.lower → evaluations.Requests.convert_roots → complete → evaluatio
 重新绑定持有驻留的实例键。只有发布布局需要定位操作，发布前核对所属图、实例符号和键。
 
 完整恢复需要独占 `Resolution`。扫描解析图时收集 `nominal_instance` 的操作和属性句柄，
-解锁后校验实参和布局，构建新索引。恢复失败时丢弃新索引。操作压缩后，写入前必须完成恢复。
+`Resolution.restore_indices` 解锁后校验实参和布局，同时收集布局根。实例校验通过后才发布布局常量并替换匹配索引。
+操作压缩后，写入前必须完成恢复。直接恢复与 `signatures.Index.rebuild_bindings` 使用同一入口。
+匹配索引只负责名义实例。关联类型槽由 `Formals` 按投影操作恢复。
 [正式入口](../../src/compiler/rebuild/convert.jiang)直接查询类型依赖。
 [方言测试](../../test/compiler/ir/framework/run/high_level.jiang)单独覆盖嵌套名义实例的替换和重新发布。
 
