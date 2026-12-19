@@ -18,7 +18,8 @@
 
 ## 编译器开发文档
 
-- [0.7 编译器重构](rebuild/README.md) 汇总当前审计、冷编译与增量编译的统一流程、方言和数据归属。
+- [0.7 编译器重构](rebuild/README.md) 汇总当前审计、冷编译与增量编译的统一流程和事实归属。
+- [IR Framework 与跨语言方言复用](rebuild/ir-framework.md) 说明通用 IR、方言、Pass、请求调度与第三方扩展。
 - [旧版编译器架构](architecture.md) 说明阶段边界、Store 规则和源码目录约定。
 - [编译器开发流程](develop.md)：常规版本自举、上一版 release 编译器依赖和破坏性升级时的
   双 worktree 流程。
