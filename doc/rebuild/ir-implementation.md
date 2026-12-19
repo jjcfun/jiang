@@ -49,7 +49,8 @@ PassManager 负责已接入的转换，Pass 沿用调用方的域。
 在原位置替换函数。独立编译默认不记录跨版本依赖。
 
 [属性驻留测试](../../test/compiler/ir/framework/run/interning.jiang)区分整数和同值源码偏移。
-`Context.same_after_shift` 比较含方言身份的驻留名称及其参数。平移量非零时，即使子属性句柄相同也要检查内部坐标。
+`Context.same_after_shift` 核对统一平移量。`Symbols.compare_header` 使用 `Context.same_except_offsets` 判断语义是否改变，
+保留方言、驻留名称和所有非偏移参数的比较。局部间距改变后，绑定图记录新坐标，未移动的调用方保留原请求版本。
 [声明编辑测试](../../test/compiler/ir/framework/run/function_edits.jiang)双向核对位置移动、参数改名与局部间距变化。
 
 测试中 `f` 调用 `g`，`h` 独立。修改 `g` 的正文字面量后只重算 `g`，修改形参名后重算 `f` 和 `g`，
