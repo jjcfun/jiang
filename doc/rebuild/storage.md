@@ -14,6 +14,7 @@ flowchart TD
     P --> I["ir.Context · 身份与驻留"]
     P --> R["sema.Resolution"]
     R --> G["Mutex&lt;Declarations&gt; · 解析图及索引"]
+    G --> AM["AnalysisManager · 符号作用域和块内唯一键"]
     R --> M["TypeMatcher · 名义实例与布局"]
     M -.从实例操作恢复.-> G
     R --> Q["RequestManager 句柄"]
@@ -43,7 +44,7 @@ flowchart TD
 | 输入会话 | [packages.Graph](../../src/compiler/rebuild/package_graph.jiang) 持有包清单、根、归属和已检查路径。[FileInputs](../../src/compiler/rebuild/inputs.jiang) 保存语法 Body、文件范围和预导入依赖 | 普通路径按文件修订复用。预导入还核对候选名、内建文件、导入目标和请求版本 |
 | 会话 | [Context](../../src/compiler/ir/schema.jiang) 持有方言、操作原型与签名、符号身份、类型和属性 | 操作记录分已发布区与追加区，发布时移交。类型和属性分别加锁驻留，已发布页可直接读取。身份驻留不决定作用域可见性 |
 | 每个 IR 单元 | [Body](../../src/compiler/ir/body.jiang) 的数组保存 Region、Block、Operation、Value、Use、跳转目标和属性句柄 | 由当前任务或声明图持有。操作句柄属于具体 Body。修改控制流和作用域后更新对应版本 |
-| 每个 IR 单元 | [AnalysisManager](../../src/compiler/ir/analysis.jiang) 保存作用域索引和支配查询工作区 | 按块或控制流版本重算。清空后应由当前 Body 恢复 |
+| 每个 IR 单元 | [AnalysisManager](../../src/compiler/ir/analysis.jiang) 保存符号、结构化键索引和支配查询工作区 | 按块或控制流版本重算。清空后应由当前 Body 恢复 |
 | 声明批次或增量会话 | [signatures.Index](../../src/compiler/dialect/jiang/sema/signatures.jiang) 组织导入、类型名、条件与待处理项。[Symbols](../../src/compiler/dialect/jiang/sema/symbols.jiang) 持有源码绑定图、模块、绑定槽和函数头索引 | 声明操作记录来源、作用域与绑定。批次共享读，编辑时独占更新。部分索引仍需显式维护 |
 | 声明批次或增量会话 | [Resolution](../../src/compiler/dialect/jiang/sema/members.jiang) 中的声明图记录已解析签名、方法、投影、布局与约束。[TypeMatcher](../../src/compiler/dialect/jiang/sema/inference.jiang) 保存名义实例、实参键与已发布布局 | 图由一把锁保护。匹配索引在并行期只读。整图恢复须先汇合，再从相关操作重建 |
 | 请求代次 | [RequestManager](../../src/compiler/ir/requests.jiang) 共享同一 Registry，保存键、代次、提交权、结果句柄、订阅者、等待边与跨编辑依赖 | 等待边用于检测当前任务环，输入和反向边用于后续失效。锁外计算、提交回调和唤醒。清空请求可能丢失依赖，不能等同清空分析缓存 |
@@ -199,7 +200,8 @@ flowchart TD
 | 模块、包根、绑定、重载、函数头、形参 | 源码图的 `source_module`、`symbol_binding`、`function_header`、`nominal_header`、`parameter` | [Symbols.rebuild](../../src/compiler/dialect/jiang/sema/symbols.jiang) 校验图并重建作用域和槽位 |
 | 导入、扩展方法、泛型条件 | 源码图的 `extension_binding`、`generic_conditions`、`condition_request` | [Index.restore_extensions](../../src/compiler/dialect/jiang/sema/signatures.jiang) 恢复实现及扩展索引。成员查询借用此索引 |
 | 类型名和别名查询 | 源码图的 `type_binding`，解析图的 `alias_path`、`alias_bound` | `Resolution.restore_indices` 提取查询，`Symbols.restore_types` 补齐源码绑定 |
-| 签名、方法选择、约束、布局常量 | 解析图的 `declaration`、`declared`、`method_binding`、`obligation`、`layout_constant` | [Resolution.restore_indices](../../src/compiler/dialect/jiang/sema/members.jiang) 重建图索引。签名请求按需重新发布 |
+| 方法选择、嵌套投影去重 | 解析图的 `method_binding` 和 `projection` | [AnalysisManager](../../src/compiler/ir/analysis.jiang) 按块索引操作。键分别为需求与实现方的符号对、接收者身份。清空后首次查询从 IR 恢复 |
+| 签名、约束、布局常量 | 解析图的 `declaration`、`declared`、`obligation`、`layout_constant` | [Resolution.restore_indices](../../src/compiler/dialect/jiang/sema/members.jiang) 重建图索引。签名请求按需重新发布 |
 | 借用来源使用者 | 已检查函数中的构造和方法调用操作 | [ProofUsers](../../src/compiler/dialect/jiang/ownership/regions.jiang) 首次证明变化时建立，按来源符号查找使用者。编辑改变证明依赖序列时失效 |
 | 默认值依赖 | 解析图的 `default_use` 和 `vacant_default_use` | [DefaultDependencies](../../src/compiler/dialect/jiang/sema/calls.jiang) 按调用方索引操作和目标，借用边另按目标反查调用方。空槽、存活边和加载顺序都从图恢复 |
 | 名义实例匹配 | 解析图的 `nominal_instance` | 同一入口在锁外调用 `TypeMatcher.restore`，核对实例并收集布局根 |
@@ -214,7 +216,7 @@ flowchart TD
 | --- | --- | --- |
 | P0 增量更新 · 独立函数已统一 | 普通文件与预导入组共用正文预检、编辑计划、临时转换和结果写回。声明结构变化与按需加载顺序改变还会触发整组检查 | 扩展依赖记录到按需定义与跨函数约束。对照冷编译，检查未改调用方的 Body 身份及失败恢复 |
 | P0 位置比较 · 核心完成 | 声明头统一标记偏移，整体移动和参数局部移动均保留语义签名。默认函数按文件内顺序命名，默认值及嵌套调用边可按变化项替换，借用来源沿依赖复核 | 成员编辑沿来源依赖逐层复核。递归、默认值展开或泛型重选仍可能整组重检 |
-| P1 语义索引 · 部分完成 | 解析图已统一恢复实例匹配和布局常量。方法选择、投影和约束仍以整图恢复为主 | 将局部失效结果与整图恢复对照，覆盖删除、替换和未命中变为命中 |
+| P1 语义索引 · 部分完成 | 方法选择和投影去重已按块失效，实例匹配和布局常量由解析图恢复 | 约束仍按顺序发布和整图恢复。投影语义或候选变化时仍需核对依赖 |
 | P1 职责拆分 · 已完成 | [tasks](../../src/compiler/rebuild/tasks.jiang) 已统一正式编译与增量重检的提交逻辑。等待队列和结果共用一个隔离边界，生命周期分开 | 挂起时拒绝收尾且保留原帧。恢复并复核后丢弃工作区。增量快速路径仅接受无待解依赖的结果，不能把未完成的检查带入下一轮 |
 | P2 共享所有权与回收 · 未完成 | `RegistryHandle` 手写引用计数、裸指针和释放。连续引入新字面量时，Context 驻留页[仍会增长](#连续编辑实测) | 布局路径和求值帧借用会话请求表。`share()` 仅供需要独立存活的任务。区分语法临时属性和仍被请求、声明及函数体引用的属性，验证回收前后的句柄有效性 |
 
