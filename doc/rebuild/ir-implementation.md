@@ -1404,6 +1404,8 @@ pipeline.compile
 省略的实参在调用点按形参顺序补齐。[跨模块调用](../../test/rebuild/run/direct_ir_default_module.jiang)
 仍在声明模块解析默认表达式。`jiang.sema.default_use` 记录调用方、使用的初值、是否处于默认表达式内及是否需要借用复核。
 [默认值依赖图](../../src/compiler/dialect/jiang/sema/calls.jiang)只对初值间的依赖检查递归。
+提交 `default_use` 时同时更新出边和借用边的反向索引。复核计划只保留调用方和目标的符号列表。
+[整图恢复和局部撤回](../../test/compiler/ir/framework/run/high_level.jiang)共用同一组索引，多个调用方可以共享同一个加载目标。
 显式提供实参可以[终止依赖链](../../test/rebuild/run/direct_ir_default_no_cycle.jiang)。
 
 泛型定义另行记录默认表达式的验证依赖。每个具体实例用自己的类型、常量和实现选择绑定这些声明。

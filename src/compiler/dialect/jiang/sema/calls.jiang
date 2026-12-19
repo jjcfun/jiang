@@ -64,12 +64,13 @@ public struct PendingDefault: Copyable, Sendable {
 
 public struct DefaultDependencies: Movable, Sendable {
     // 按调用方定位图中的操作。只有嵌套调用的目标参与成环检查。
-    map.WyHashMap<Int, list.ArrayList<(ir.Operation, Int?)>> edges! =
-        map.WyHashMap<Int, list.ArrayList<(ir.Operation, Int?)>>();
+    map.WyHashMap<Int, list.ArrayList<(ir.Operation, DefaultUse)>> edges! =
+        map.WyHashMap<Int, list.ArrayList<(ir.Operation, DefaultUse)>>();
     public list.ArrayList<ir.Operation> vacant! = list.ArrayList<ir.Operation>();
 
-    public map.WyHashMap<Int, Bool> users! = map.WyHashMap<Int, Bool>();
-    public list.ArrayList<DefaultUse> borrowed! = list.ArrayList<DefaultUse>();
+    // 同一默认体只需按首次发现顺序加载一次。反向索引只收录借用边。
+    map.WyHashMap<Int, list.ArrayList<ir.Symbol>> callers! = map.WyHashMap<Int, list.ArrayList<ir.Symbol>>();
+    public list.ArrayList<ir.Symbol> borrowed! = list.ArrayList<ir.Symbol>();
     map.WyHashMap<Int, Bool> recorded! = map.WyHashMap<Int, Bool>();
 
     public Bool contains(self, ir.Attribute key) { return self.recorded.has(key.index); }
@@ -81,53 +82,86 @@ public struct DefaultDependencies: Movable, Sendable {
     }
 
     public Void insert_validated(Self&! self, ir.Attribute key, DefaultUse use, ir.Operation op) {
-        Int? target = if use.nested { use.target.index } else { null };
-        self.edges.get_or_insert(use.caller.index, list.ArrayList<(ir.Operation, Int?)>()).add((op, target));
+        self.edges.get_or_insert(use.caller.index, list.ArrayList<(ir.Operation, DefaultUse)>()).add((op, use));
         self.recorded.set(key.index, true);
-        if (use.borrowed) {
-            self.users.set(use.caller.index, true);
-            self.borrowed.add(use);
-        }
+        if (!use.borrowed) { return; }
+        list.ArrayList<ir.Symbol>&! users = self.callers.get_or_insert(use.target.index, list.ArrayList<ir.Symbol>());
+        if (users.empty()) { self.borrowed.add(use.target); }
+        users.add(use.caller);
     }
 
-    /// 编辑时只移除本轮调用方的借用边。保留其他目标的加载顺序。
-    public Void withdraw_borrowed(Self&! self, map.WyHashMap<Int, Bool>& replaced) {
-        Int kept! = 0;
-        for Int i in 0..self.borrowed.len() {
-            _ use = self.borrowed.get(i);
-            if (replaced.has(use.caller.index)) {
-                self.users.remove(use.caller.index);
-                continue;
+    public Bool uses_borrowed(self, Int caller) {
+        guard self.edges.get(caller) is .some(items) else { return false; }
+        for item in items.slice() { if (item[1].borrowed) { return true; } }
+        return false;
+    }
+
+    /// 一次只读一个节点。被替换的调用方由本轮新边直接提供。
+    public Void adjacent(
+        self, Int node, Bool reverse, map.WyHashMap<Int, Bool>& replaced, list.ArrayList<ir.Symbol>&! out
+    ) {
+        if (reverse) {
+            guard self.callers.get(node) is .some(users) else { return; }
+            for user in users.slice() { if (!replaced.has(user.index)) { out.add(user); } }
+            return;
+        }
+        if (replaced.has(node)) { return; }
+        guard self.edges.get(node) is .some(items) else { return; }
+        for item in items.slice() { if (item[1].borrowed) { out.add(item[1].target); } }
+    }
+
+    /// 任务汇合后按调用方撤回。同一目标的来边只整理一次，最后一个调用方消失时才整理加载顺序。
+    public Bool withdraw(
+        Self&! self, ir.Context& ctx, ir.Body&! body, ir.OperationName empty,
+        ir.Symbol[]& owners, map.WyHashMap<Int, Bool>& replaced
+    ) {
+        _ touched! = map.WyHashMap<Int, Bool>();
+        Bool changed! = false;
+        ir.Attribute[0] none = [];
+        for owner in owners {
+            guard self.edges.take(owner.index) is .some(items) else { continue; }
+            for item in items.slice() {
+                _ op = item[0];
+                _ use = item[1];
+                if (use.nested || use.borrowed) { changed = true; }
+                if (use.borrowed && !touched.has(use.target.index)) {
+                    touched.set(use.target.index, true);
+                    self.remove_callers(use.target, replaced);
+                }
+                assert(self.recorded.remove(body.attrs(op)[0].index));
+                assert(body.refine(ctx, op, empty, none[..]));
+                body.set_location(op, ir.Location(source = null, start = 0, length = 0));
+                self.vacant.add(op);
             }
-            if (kept != i) { self.borrowed.set(kept, use); }
+        }
+        if (self.borrowed.len() != self.callers.len()) {
+            _ callers = self.callers$.ref();
+            Self.retain(self.borrowed$.mut_ref(), { [callers] target => callers.has(target.index) });
+        }
+        return changed;
+    }
+
+    Void retain(list.ArrayList<ir.Symbol>&! items, Fn<Bool, ir.Symbol> keep) {
+        Int kept! = 0;
+        for Int i in 0..items.len() {
+            _ item = items.get(i);
+            if (!keep(item)) { continue; }
+            if (kept != i) { items.set(kept, item); }
             kept += 1;
         }
-        self.borrowed.truncate(kept);
+        items.truncate(kept);
     }
 
-    /// 仅在任务汇合后撤回依赖。保留其他声明及操作的句柄。
-    public Bool withdraw(
-        Self&! self, ir.Context& ctx, ir.Body&! body, ir.OperationName empty, ir.Symbol caller
-    ) {
-        assert(!self.users.has(caller.index));
-        guard self.edges.take(caller.index) is .some(items) else { return false; }
-        Bool nested! = false;
-        ir.Attribute[0] none = [];
-        for item in items.slice() {
-            _ op = item[0];
-            if (item[1] != null) { nested = true; }
-            assert(self.recorded.remove(body.attrs(op)[0].index));
-            assert(body.refine(ctx, op, empty, none[..]));
-            body.set_location(op, ir.Location(source = null, start = 0, length = 0));
-            self.vacant.add(op);
-        }
-        return nested;
+    Void remove_callers(Self&! self, ir.Symbol target, map.WyHashMap<Int, Bool>& replaced) {
+        list.ArrayList<ir.Symbol>&! users = self.callers.get_mut(target.index)$.some();
+        Self.retain(users, { [replaced] user => !replaced.has(user.index) });
+        if (users.empty()) { self.callers.remove(target.index); }
     }
 
     public Void enqueue(self, Int node, list.ArrayList<Int>&! pending) {
         if self.edges.get(node) is .some(children) {
             for child in children.slice() {
-                if child[1] is .some(target) { pending.add(target); }
+                if (child[1].nested) { pending.add(child[1].target.index); }
             }
         }
     }
@@ -141,26 +175,32 @@ public struct DefaultDependencies: Movable, Sendable {
     }
 }
 
-/// 编辑期间临时构建。沿借用边反查需复核的调用方，再正向收集展开这些调用所需的默认体。
+/// 先反查需要复核的调用方，再收集展开所需的默认体。本轮新增边的两端都是已知起点。
 public struct DefaultReview: Movable {
-    map.WyHashMap<Int, list.ArrayList<ir.Symbol>> callers! = map.WyHashMap<Int, list.ArrayList<ir.Symbol>>();
-    map.WyHashMap<Int, list.ArrayList<ir.Symbol>> targets! = map.WyHashMap<Int, list.ArrayList<ir.Symbol>>();
+    public list.ArrayList<ir.Symbol> users! = list.ArrayList<ir.Symbol>();
+    public list.ArrayList<ir.Symbol> bodies! = list.ArrayList<ir.Symbol>();
 
-    public Void add(Self&! self, DefaultUse use) {
-        self.callers.get_or_insert(use.target.index, list.ArrayList<ir.Symbol>()).add(use.caller);
-        self.targets.get_or_insert(use.caller.index, list.ArrayList<ir.Symbol>()).add(use.target);
-    }
-
-    Void walk(map.WyHashMap<Int, list.ArrayList<ir.Symbol>>& edges, ir.Symbol[]& roots,
-        list.ArrayList<ir.Symbol>&! result
+    Void walk(
+        ir.Symbol[]& roots, PendingDefault[]& edges, Bool reverse, list.ArrayList<ir.Symbol>&! result,
+        Fn<Void, Int, Bool, list.ArrayList<ir.Symbol>&!>& read
     ) {
         _ seen! = map.WyHashMap<Int, Bool>();
-        for user in result.slice() { seen.set(user.index, true); }
+        for edge in edges {
+            if (!edge.use.borrowed) { continue; }
+            _ seed = if reverse { edge.use.caller } else { edge.use.target };
+            if (seen.has(seed.index)) { continue; }
+            seen.set(seed.index, true);
+            result.add(seed);
+        }
+        // 新边调用方已在编辑根中，反查时无需再次读取。
+        _ skip = if reverse { result.len() } else { 0 };
+        _ children! = list.ArrayList<ir.Symbol>();
         Int cursor! = 0;
-        while cursor < roots.length + result.len() {
-            _ node = if cursor < roots.length { roots[cursor] } else { result.get(cursor - roots.length) };
+        while cursor < roots.length + result.len() - skip {
+            _ node = if cursor < roots.length { roots[cursor] } else { result.get(cursor - roots.length + skip) };
             cursor += 1;
-            guard edges.get(node.index) is .some(children) else { continue; }
+            children.clear();
+            read(node.index, reverse, children$.mut_ref());
             for child in children.slice() {
                 if (seen.has(child.index)) { continue; }
                 seen.set(child.index, true);
@@ -169,14 +209,12 @@ public struct DefaultReview: Movable {
         }
     }
 
-    public Void collect(self, ir.Symbol[]& edited, list.ArrayList<ir.Symbol>&! users,
-        list.ArrayList<ir.Symbol>&! bodies
+    public Void collect(
+        Self&! self, ir.Symbol[]& edited, PendingDefault[]& edges,
+        Fn<Void, Int, Bool, list.ArrayList<ir.Symbol>&!> read
     ) {
-        for owner in edited {
-            if (self.targets.has(owner.index)) { users.add(owner); }
-        }
-        Self.walk(self.callers$.ref(), edited, users);
-        Self.walk(self.targets$.ref(), users.slice(), bodies);
+        Self.walk(edited, edges, true, self.users$.mut_ref(), read$.ref());
+        Self.walk(self.users.slice(), edges, false, self.bodies$.mut_ref(), read$.ref());
     }
 }
 

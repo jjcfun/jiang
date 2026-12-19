@@ -107,8 +107,10 @@ flowchart TD
 - [统一写回](../../src/compiler/rebuild/stages.jiang)前检查目标、签名和按需加载顺序。普通文件的正文请求在写回时逐项复核读取凭据。只暂存变化项，未编辑的函数仍由原集合持有。
 - 文件加载器不持有第二份已绑定导入表。普通批次在别名语法稳定时按模块核对[已有的直接导入边](../../src/compiler/dialect/jiang/sema/extensions.jiang)。边从源码声明图重建，核对期间无需取得解析图的声明锁。
 
-[借用默认值复核](incremental.md#声明索引更新)只在本轮需要时构建正向和反向索引，结束后释放。
-临时索引的构建成本随借用边总量增长，默认体和调用方的克隆范围限于需要展开或复核的函数。
+[借用默认值复核](incremental.md#声明索引更新)复用调用方的出边，按默认值保存借用它的调用方。
+反向索引随解析图保留，按节点读取。每轮只暂存受影响的调用方、所需默认体和遍历时的去重信息。
+同一默认体按首次发现顺序加载一次。同批撤回时，每个受影响目标的来边只过滤一次。
+若某个目标的最后一条借用边被撤回，还要按原顺序整理去重后的加载列表。
 
 ## 操作属性的空间边界
 
@@ -197,7 +199,7 @@ flowchart TD
 | 导入、扩展方法、泛型条件 | 源码图的 `extension_binding`、`generic_conditions`、`condition_request` | [Index.restore_extensions](../../src/compiler/dialect/jiang/sema/signatures.jiang) 恢复实现及扩展索引。成员查询借用此索引 |
 | 类型名和别名查询 | 源码图的 `type_binding`，解析图的 `alias_path`、`alias_bound` | `Resolution.restore_indices` 提取查询，`Symbols.restore_types` 补齐源码绑定 |
 | 签名、方法选择、约束、布局常量 | 解析图的 `declaration`、`declared`、`method_binding`、`obligation`、`layout_constant` | [Resolution.restore_indices](../../src/compiler/dialect/jiang/sema/members.jiang) 重建图索引。签名请求按需重新发布 |
-| 默认值依赖 | 解析图的 `default_use` 和 `vacant_default_use` | [DefaultDependencies](../../src/compiler/dialect/jiang/sema/calls.jiang) 按调用方索引操作和嵌套目标，借用边记录调用方与目标。空槽和存活边都从图恢复 |
+| 默认值依赖 | 解析图的 `default_use` 和 `vacant_default_use` | [DefaultDependencies](../../src/compiler/dialect/jiang/sema/calls.jiang) 按调用方索引操作和目标，借用边另按目标反查调用方。空槽、存活边和加载顺序都从图恢复 |
 | 名义实例匹配 | 解析图的 `nominal_instance` | 同一入口在锁外调用 `TypeMatcher.restore`，核对实例并收集布局根 |
 | 关联类型槽 | 源码图的 `parameter` 和解析图的 `projection` | `Symbols.rebuild` 恢复直接槽，`restore_projections` 按父子顺序恢复嵌套槽到 `Formals` |
 
