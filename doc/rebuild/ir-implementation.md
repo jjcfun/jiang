@@ -418,6 +418,8 @@ pipeline.lower → tasks.convert_roots → stages.FunctionBatch → jiang.sema
 完整编译时 `FunctionBatch.publish` 同步提交约束、嵌套定义、默认实参和所有权工作项。
 完整组的局部编辑先在 `FunctionChecks` 暂存默认值依赖，安装结果时由 `Resolution.replace_defaults` 检查并写回。
 需要其他定义提供来源的局部编辑由 `Publication.check_edits` 在安装前交给同一所有权 Pass。
+安装前对照新旧构造器字段来源和接收者方法结论。证明变化时，[直接调用方复核](../../test/compiler/ir/framework/run/file_inputs.jiang)
+借用已检查的正文和本轮候选证明。失败时放弃本批次，完整检查负责产生诊断。
 等待队列随本轮检查结束释放，[跨函数来源证明](incremental.md)随保留的函数结果一起失效。
 等待局部初值时，协调器可先发布已经闭合的区域，恢复帧仍归任务持有。
 批量转换和单项转换共用 `Conversion.prepare`、`Conversion.emit` 与 `FunctionBatch.accept`。

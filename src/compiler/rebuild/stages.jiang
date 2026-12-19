@@ -105,8 +105,7 @@ Bool check_ownership(
     }
     _ checked = item.body$.ref();
     if (!publication.access<Bool>({ [p, requests, checked, ref! diagnostics, ref! contracts] data =>
-        load_sources(p, checked, requests, diagnostics, data.results.sources$.ref(),
-            data.results.receivers$.ref(), contracts)
+        load_sources(p, checked, requests, diagnostics, data.results$.ref(), contracts)
     })) { return false; }
     ownership.loans.Issue? pending! = null;
     if (!check_loans(p, item, checked, requests, diagnostics, contracts, destination,
@@ -117,27 +116,28 @@ Bool check_ownership(
 
 Bool check_sources(
     convert.Pipeline& p, Function& item, ir.Body& body, sema.signatures.Requests& requests,
-    diagnostic.DiagnosticStore&! diagnostics, ownership.initializers.Sources& sources,
-    ownership.regions.Receivers& receivers, ownership.regions.Contracts&! contracts, ir.Value? destination,
-    Bool bound = false
+    diagnostic.DiagnosticStore&! diagnostics, Functions& proofs, ownership.regions.Contracts&! contracts,
+    ir.Value? destination, Bool bound = false, Functions&? updates = null
 ) {
-    if (!load_sources(p, body, requests, diagnostics, sources, receivers, contracts)) { return false; }
+    if (!load_sources(p, body, requests, diagnostics, proofs, contracts, updates)) { return false; }
     return check_loans(p, item, body, requests, diagnostics, contracts, destination, bound);
 }
 
 Bool load_sources(
     convert.Pipeline& p, ir.Body& body, sema.signatures.Requests& requests,
-    diagnostic.DiagnosticStore&! diagnostics, ownership.initializers.Sources& sources,
-    ownership.regions.Receivers& receivers, ownership.regions.Contracts&! contracts
+    diagnostic.DiagnosticStore&! diagnostics, Functions& proofs, ownership.regions.Contracts&! contracts,
+    Functions&? updates = null
 ) {
     _ layouts = requests.layouts();
     if contracts.read_body(p.ctx$.ref(), body, p.source.call, p.source.call_indirect, layouts) is .some(loc) {
         return report(diagnostics, loc, "invalid_lifetime_contract", "invalid contract");
     }
-    if sources.load(p.ctx$.ref(), body, p.construct, layouts, contracts) is .some(site) {
+    if proofs.sources.load(p.ctx$.ref(), body, p.construct, layouts, contracts,
+        if updates is .some(batch) { batch.sources$.ref() } else { null }) is .some(site) {
         return report(diagnostics, site, "invalid_lifetime_contract", "invalid constructor sources");
     }
-    receivers.load(p.ctx$.ref(), body, p.source.call, contracts);
+    proofs.receivers.load(p.ctx$.ref(), body, p.source.call, contracts,
+        if updates is .some(batch) { batch.receivers$.ref() } else { null });
     return true;
 }
 
@@ -511,7 +511,7 @@ public struct Publication: Movable {
         return true;
     }
 
-    /// 局部编辑只允许替换普通函数。待检查项直接借用旧组的证明，缺失时交给整组重新加载。
+    /// 待检查项借用旧组的证明。安装前须确认本轮替换的定义没有改变这些证明。
     public async Bool check_edits(
         self, convert.Pipeline& p, sema.signatures.Requests& requests,
         diagnostic.DiagnosticStore&! diagnostics, Self& prior
@@ -634,7 +634,8 @@ public struct Functions: Movable {
 
     /// 已撤回的槽可以接收新声明。仍有旧结果的槽必须保留签名及按需定义的加载顺序。
     Bool accepts(
-        self, convert.Pipeline& p, sema.signatures.Requests& requests, Edit[]& edits, Self& updates
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, Edit[]& edits, Self& updates,
+        map.WyHashMap<Int, Bool>&! affected
     ) {
         if (updates.items.len() != edits.length || updates.loaded.len() != edits.length) { return false; }
         Bool changed! = false;
@@ -652,7 +653,23 @@ public struct Functions: Movable {
             if (requests.incremental || !old.direct || !old.isolated || !fresh.isolated
                 || !old.writes.empty() || !fresh.writes.empty() || old.generic || fresh.generic
                 || old.body.attrs(old.body.root())[0] != fresh.body.attrs(fresh.body.root())[0]) { return false; }
-            if (!changed) {
+            _ receiver = requests.receiver_definition(p.ctx$.ref(), fresh.body.attrs(fresh.body.root())[0]);
+            if (old.constructor) {
+                if (!self.sources.ready(symbol) || !updates.sources.ready(symbol)) { return false; }
+                if (!self.sources.agrees(updates.sources$.ref(), symbol)) { affected.set(symbol.index, true); }
+            }
+            if receiver is .some(method) {
+                if (!self.receivers.ready(method) || !updates.receivers.ready(method)) { return false; }
+                if (!self.receivers.agrees(updates.receivers$.ref(), method)) { affected.set(method.index, true); }
+            }
+            // 来源提供者不能借用旧证明引入新的递归边。
+            if (old.constructor || receiver != null) {
+                _ before! = list.ArrayList<ir.Symbol>();
+                _ after! = list.ArrayList<ir.Symbol>();
+                Self.collect(p, requests.symbols_view(), old, true, before$.mut_ref());
+                Self.collect(p, requests.symbols_view(), fresh, true, after$.mut_ref());
+                if (!Self.same_order(before.slice(), after.slice())) { return false; }
+            } else if (!changed) {
                 _ before = self.demanded(p, requests, old);
                 _ after = self.demanded(p, requests, fresh);
                 changed = !Self.same_order(before.slice(), after.slice());
@@ -904,12 +921,53 @@ public struct FunctionBatch: Movable {
         return self.checks.pending.empty() && self.checks.deferred_calls.empty() && self.checks.suspended.empty();
     }
 
+    Bool uses_proof(convert.Pipeline& p, ir.Body& body, map.WyHashMap<Int, Bool>& affected) {
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            _ kind = p.ctx.prototype(body.name(op));
+            if (kind != p.construct && kind != p.source.call) { continue; }
+            _ symbol = func.symbol(p.ctx$.ref(), body.attrs(op)[0])$.some();
+            if (affected.has(symbol.index)) { return true; }
+        }
+        return false;
+    }
+
+    /// 证明变化时按保留的调用操作找使用者。只借用本轮结果，不提前覆盖已发布的来源。
+    Bool review_proofs(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, Functions& updates,
+        map.WyHashMap<Int, Bool>& affected
+    ) {
+        _ diagnostics! = diagnostic.DiagnosticStore();
+        for Int i in 0..self.results.len() {
+            _ old = self.results.items.get(i)$.some();
+            _ attrs = old.body.attrs(old.body.root());
+            guard attrs.length > 0 && func.symbol(p.ctx$.ref(), attrs[0]) is .some(symbol) else { return false; }
+            _ signature = attrs[0];
+            _ item = if updates.loaded.get(symbol.index) is .some(slot) { updates.items.get(slot$.get())$.some() }
+                else { old };
+            // 特化可能重选调用，模板中的符号不足以排除对新证明的使用。
+            if (item.generic && item.review(p.resolution$.ref(), symbol)) { return false; }
+            if (!Self.uses_proof(p, item.body$.ref(), affected)) { continue; }
+            // 还要向外提供证明、展开默认值或复核特化的函数，交由完整依赖调度处理。
+            guard item.direct && item.isolated && !item.generic && !item.constructor
+                && requests.receiver_definition(p.ctx$.ref(), signature) == null
+                && requests.symbols_view().header(symbol) is .some(header) && header.method.default_kind == .absent
+                && !item.review(p.resolution$.ref(), symbol) else { return false; }
+            _ contracts! = ownership.regions.Contracts();
+            if (!check_sources(p, item, item.body$.ref(), requests, diagnostics$.mut_ref(), self.results$.ref(),
+                contracts$.mut_ref(), null, updates = updates)) { return false; }
+        }
+        return true;
+    }
+
     public Bool install(
         Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, Edit[]& edits, Self&! updates
     ) {
+        _ affected! = map.WyHashMap<Int, Bool>();
         guard self.independent() && updates.independent() && updates.checks.reads is .some(ref _ staged!)
             && (!requests.incremental || staged.len() == edits.length)
-            && self.results.accepts(p, requests, edits, updates.results$.ref()) else { return false; }
+            && self.results.accepts(p, requests, edits, updates.results$.ref(), affected$.mut_ref())
+            else { return false; }
         _ reads = staged.take();
         if (!requests.incremental) {
             _ owners! = list.ArrayList<ir.Symbol>(edits.length);
@@ -918,6 +976,8 @@ public struct FunctionBatch: Movable {
                 owners.add(func.symbol(p.ctx$.ref(), body.attrs(body.root())[0])$.some());
             }
             _ changed = !updates.checks.defaults.bodies.empty();
+            if (!affected.empty() && (changed || !updates.checks.default_edits.empty()
+                || !self.review_proofs(p, requests, updates.results$.ref(), affected$.ref()))) { return false; }
             _ edges = updates.checks.default_edits.take();
             if (!p.resolution.replace_defaults(p.ctx$.ref(), owners.slice(), edges.slice(),
                 changed, { [ref self, p, requests, ref! updates] plan =>
@@ -931,6 +991,10 @@ public struct FunctionBatch: Movable {
             _ signature = item.body.attrs(item.body.root())[0];
             _ symbol = func.symbol(p.ctx$.ref(), signature)$.some();
             if (!requests.incremental) {
+                if (affected.has(symbol.index)) {
+                    if (item.constructor) { self.results.sources.replace(updates.results.sources$.mut_ref(), symbol); }
+                    else { self.results.receivers.replace(updates.results.receivers$.mut_ref(), symbol); }
+                }
                 self.results.put(slot, symbol, item);
                 continue;
             }
@@ -1025,8 +1089,8 @@ public struct FunctionBatch: Movable {
         _ contracts! = ownership.regions.Contracts();
         ir.Value? destination! = null;
         if (item.constructor) { destination = body.argument(body.block(0), 0); }
-        return check_sources(p, item, body$.ref(), requests, diagnostics, self.results.sources$.ref(),
-            self.results.receivers$.ref(), contracts$.mut_ref(), destination);
+        return check_sources(p, item, body$.ref(), requests, diagnostics, self.results$.ref(),
+            contracts$.mut_ref(), destination);
     }
 
     Bool review_writes(
@@ -1050,8 +1114,8 @@ public struct FunctionBatch: Movable {
             _ contracts! = ownership.regions.Contracts();
             ir.Value? dest! = null;
             if (item.constructor) { dest = body.argument(body.block(0), 0); }
-            if (!check_sources(p, item, body$.ref(), requests, diagnostics, self.results.sources$.ref(),
-                self.results.receivers$.ref(), contracts$.mut_ref(), dest, true)) { return false; }
+            if (!check_sources(p, item, body$.ref(), requests, diagnostics, self.results$.ref(),
+                contracts$.mut_ref(), dest, true)) { return false; }
         }
         if !checked && item.writes.pending is .some(issue) {
             _ code = issue.code(item.explicit_lifetime);
