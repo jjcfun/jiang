@@ -14,10 +14,12 @@
 [独立入口](../../src/compiler/rebuild.jiang) 仍分别构建。独立 CLI 每次创建新的 Pipeline。
 
 ```text
-pipeline.compile → inputs.collect ───────┐
-FileInputs.refresh → check_group ────────┴→ collect_group → lowering.run
-  tasks.convert_roots → 声明准备、并行转换、顺序提交、所有权与约束闭合
-  lowering.finish → 公开接口、必要的实例化和求值 → 交付目标结果
+pipeline.compile ─────────────────┐
+FileInputs.refresh → check_group ─┴→ FileInputs.compile → collect_group
+  syntax_ir → 按目标输出语法
+  lowering.run
+    tasks.convert_roots → 声明准备、并行转换、顺序提交、所有权与约束闭合
+    lowering.finish → 公开接口、必要的实例化和求值 → 交付目标结果
 
 FileInputs.refresh
   普通声明 → Discovery.discover → prepare → revise_sources 或正文更新 → refresh_bodies
@@ -26,12 +28,15 @@ FileInputs.refresh
   已检查的定义 → lowering.finish → 转储、求值或发射
 ```
 
-正式编译和编辑会话的完整组共用[目标转换](../../src/compiler/rebuild/lowering.jiang)。
-只有收尾成功，编辑会话才接收定义和有效版本。增量更新仅处理能独立发布的正文。
-局部编辑安装成功后也要完成同一目标验收。需要求值的输入进入完整组，仍须收窄重算范围。
+正式编译、编辑会话的整组重建和保留定义的冷对照共用[文件编译入口](../../src/compiler/rebuild/inputs.jiang)。
+该入口接收空声明集和本轮已解析的文件，登记入口模块，收集声明并执行[目标转换](../../src/compiler/rebuild/lowering.jiang)。
+返回值区分失败、完成语法转储和交付定义。只在完整检查成功后为需要复用的会话登记文件组凭据。
+增量更新仅处理能独立发布的正文。局部编辑安装成功后也要完成同一目标验收。
+需要求值的输入进入完整组，仍须收窄重算范围。
 目标由当前语法和请求的阶段共同确定。完成检查后，语义 IR、Core、LLVM 和运行期发射
 可重复读取同一批定义。语法和签名在更早的阶段输出。一次性编译可移交正文所有权。
 保留定义时，检查和运行期发射先借用普通函数，首次改写才在 Program 内物化。
+普通编辑和组内正文更新仍各有预检与安装逻辑，尚未共用从输入到定义交付的全部调度。
 
 按需加载先从符号找到[声明头](../../src/compiler/dialect/jiang/sema/headers.jiang)，再按 `input`
 取得本轮语法。声明序号 `index` 只计算函数和全局绑定，语法序号还计算类型和导入。
