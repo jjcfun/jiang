@@ -1,5 +1,5 @@
 #doc(module)
-    按语法方言的导入边加载文件。规范路径对应唯一源码快照，按首次发现顺序解析，循环和共享依赖不重复入队。
+    按语法方言的导入边加载文件。规范路径对应唯一源码身份，按首次发现顺序解析，循环和共享依赖不重复入队。
 #end
 
 import std;
@@ -12,7 +12,6 @@ alias syntax = import "../dialect/jiang/syntax";
 alias sema = import "../dialect/jiang/sema";
 alias parser = import "./parse.jiang";
 alias domains = import "../support/domains.jiang";
-alias cpu = import "../system/cpu.jiang";
 alias diagnostic = import "../diagnostic.jiang";
 alias list = import "../support/list.jiang";
 alias packages = import "./package_graph.jiang";
@@ -174,15 +173,34 @@ struct FileRevision: Movable {
 struct ParsedFiles: Movable {
     map.WyHashMap<Int, FileRevision> units! = map.WyHashMap<Int, FileRevision>();
 
-    @life(return: self)
-    FileRevision& read(
-        Self&! self, ir.Context& ctx, syntax.FunctionOps ops, sources.SourceStore& files, source.SourceId file
+    /// 本轮按文件修订请求语法。已发现的后续文件可并行计算，调用方仍按发现顺序消费。
+    async Void request(
+        Self&! self, ir.Context& ctx, syntax.FunctionOps ops, sources.SourceStore& files, source.SourceId file,
+        sema.signatures.Index&? index = null, Int next = 0
     ) {
-        if (!self.current(files, file)) {
-            _ parsed = parser.ParsedFile(ctx, ops, file.index, files.get(file).text[..]);
-            self.units.set(file.index, FileRevision.collect(ctx, files.revision(file), parsed));
+        if (self.current(files, file)) { return; }
+        _ pending! = list.ArrayList<Task<parser.ParsedFile>^>();
+        if index is .some(batch) {
+            _ end = next + Int(domains.worker_limit()) - 1;
+            for Int i in next..end {
+                guard batch.file_at(i) is .some(id) else { break; }
+                if (self.current(files, source.SourceId(id))) { continue; }
+                _ bytes = files.get(source.SourceId(id)).text[..];
+                pending.add(new Task(domain = domains.worker) { [ctx, ops, id, bytes] =>
+                    parser.ParsedFile(ctx, ops, id, bytes)
+                });
+            }
         }
-        return self.units.get(file.index)$.some();
+        self.receive(ctx, files, parser.ParsedFile(ctx, ops, file.index, files.get(file).text[..]));
+        while !pending.empty() {
+            _ task = pending.pop();
+            self.receive(ctx, files, task.await());
+        }
+    }
+
+    Void receive(Self&! self, ir.Context& ctx, sources.SourceStore& files, parser.ParsedFile parsed) {
+        _ file = parsed.stream.file;
+        self.units.set(file.index, FileRevision.collect(ctx, files.revision(file), parsed));
     }
 
     Bool current(self, sources.SourceStore& files, source.SourceId file) {
@@ -209,30 +227,6 @@ struct ParsedFiles: Movable {
         }
         while !stack.empty() { unit.bodies.add(stack.pop()); }
         self.units.set(file.file.index, unit);
-    }
-
-    /// 并行任务只借用本批源码。按文件号接收，在声明发现顺序中交付。
-    async Void prefetch(
-        Self&! self, ir.Context& ctx, syntax.FunctionOps ops, sources.SourceStore& files,
-        sema.signatures.Index& index, Int first
-    ) {
-        _ limit = Int(cpu.available_count());
-        if (limit <= 1) { return; }
-        _ pending! = list.ArrayList<Task<parser.ParsedFile>^>();
-        for Int i in first..(first + limit) {
-            guard index.file_at(i) is .some(id) else { break; }
-            if (self.current(files, source.SourceId(id))) { continue; }
-            _ bytes = files.get(source.SourceId(id)).text[..];
-            pending.add(new Task(domain = domains.worker) { [ctx, ops, id, bytes] =>
-                parser.ParsedFile(ctx, ops, id, bytes)
-            });
-        }
-        while !pending.empty() {
-            _ task = pending.pop();
-            _ unit = task.await();
-            _ id = unit.stream.file.index;
-            self.units.set(id, FileRevision.collect(ctx, files.revision(source.SourceId(id)), unit));
-        }
     }
 }
 
@@ -324,7 +318,8 @@ struct GroupInputs: Movable {
         _ ctx = p.ctx$.ref();
         for index in changed {
             _ old = self.sources_read.get(index);
-            _ unit = parsed.read(ctx, ops, files, old.file);
+            parsed.request(ctx, ops, files, old.file);
+            _ unit = parsed.units.get(old.file.index)$.some();
             if (!unit.ready() || unit.bodies.len() != old.count
                 || ops.needs_evaluation(ctx, unit.bodies$.ref())) { return false; }
             if (unit.names.len() != old.end - old.first) { return false; }
@@ -424,12 +419,9 @@ async Bool collect_group(
     while true {
         while requests.declarations().file_at(cursor) is .some(id) {
             _ file = source.SourceId(id);
-            if (!ready.current(files, file) && requests.declarations().file_at(cursor + 1) != null) {
-                ready.prefetch(p.ctx$.ref(), ops, files, requests.declarations(), cursor);
-            }
+            ready.request(p.ctx$.ref(), ops, files, file, requests.declarations(), cursor + 1);
             cursor += 1;
             _ start = bodies.len();
-            ready.read(p.ctx$.ref(), ops, files, file);
             _ unit! = ready.units.take(id)$.some();
             diagnostics.append(unit.errors.take());
             if (!unit.valid) { return false; }
@@ -713,7 +705,7 @@ public struct FileInputs: Movable {
     async Preparation prepare(
         Self&! self, ir.Context&! ctx, sema.Resolution& resolution, syntax.FunctionOps ops,
         sources.SourceStore&! files, source.SourceId entry, packages.Graph&! graph,
-        sema.signatures.Requests&! requests, diagnostic.DiagnosticStore&! diagnostics, ParsedFiles&! units
+        sema.signatures.Requests&! requests, diagnostic.DiagnosticStore&! diagnostics, ParsedFiles&! parsed
     ) {
         if (requests.declarations().discover(ctx, entry.index, graph.root_file(entry)) != 0) { return .failed; }
         _ previous! = map.WyHashMap<Int, Int>();
@@ -735,20 +727,21 @@ public struct FileInputs: Movable {
                 _ cached = self.active.get(slot$.get());
                 items = self.current.slice()[cached.start..(cached.start + cached.count)];
             } else {
-                _ unit = units.read(ctx, ops, files, file);
+                parsed.request(ctx, ops, files, file);
+                _ unit = parsed.units.get(file.index)$.some();
                 if (!unit.independent(ctx, ops)) { return .group; }
                 items = unit.bodies.slice();
             }
             if (!Self.discover(ctx, ops, files, graph, requests, items, queue$.mut_ref(),
                 seen$.mut_ref(), imports$.mut_ref(), aliases$.mut_ref(), diagnostics)) { return .failed; }
         }
-        if (!self.revise(ctx, resolution, ops, requests, graph, queue.slice(), previous$.ref(), units,
+        if (!self.revise(ctx, resolution, ops, requests, graph, queue.slice(), previous$.ref(), parsed,
             imports.slice(), aliases.slice(), diagnostics)) {
             // 方言拒绝局部更新时交给正式声明收集。已有诊断的错误不能被重新收集掩盖。
             if (diagnostics.empty()) { return .group; }
             return .failed;
         }
-        self.accept(requests.symbols_view(), queue.slice(), units);
+        self.accept(requests.symbols_view(), queue.slice(), parsed);
         return .ready;
     }
 
