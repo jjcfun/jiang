@@ -87,7 +87,8 @@ PassManager 负责已接入的转换，Pass 沿用调用方的域。
 
 [FileInputs.refresh](../../src/compiler/rebuild/inputs.jiang) 复用正式入口的路径解析，按版本保留可达文件的语法。
 选择包入口时传入清单文件，令 [Graph](../../src/compiler/rebuild/package_graph.jiang) 检查本轮依赖图。
-已检查的清单字段按版本复用。目录边界的命中和未命中只缓存到本轮结束。
+清单头和已检查的字段按版本复用。目录向上查找只跨轮保留词法父目录的清单编号，
+每轮重新检查清单是否存在和导入的真实路径。目录边界的命中和未命中只缓存到本轮结束。
 每轮临时收集包根和导入目标，交给 `revise_sources` 与声明一同预检和提交。已绑定路径仍由语义方言维护。
 `refresh_bodies` 复用普通函数转换和所有权检查。命令行单次编译无需创建 FileInputs。
 [文件增量测试](../../test/compiler/ir/framework/run/file_inputs.jiang) 对照冷编译的函数 IR 和错误位置，
