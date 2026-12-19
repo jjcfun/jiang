@@ -113,11 +113,12 @@ flowchart TD
 
 [SourceStore](../../src/compiler/source/store.jiang) 管理路径、覆盖内容和修订号。
 [包图](../../src/compiler/rebuild/package_graph.jiang) 逐轮核对清单、依赖与目录边界。
-解析请求从 SourceStore 借用当前源码，按修订复用结果。目标是由 ParsePass 将只引用源码身份的
-`jiang.source.file` 转为 `jiang.syntax.file`，按源码顺序组织可独立处理的声明。
-[Parser](../../src/compiler/rebuild/parse.jiang) 在任务内构造
-[syntax.File](../../src/compiler/dialect/jiang/syntax/syntax.jiang)，按源码顺序保存独立的声明 Body
-和隐式导入候选。Token 与词法符号在交付前释放。协调端按发现顺序读取声明和诊断，再根据本轮绑定判断遮蔽。
+普通源码的[解析 Pass](../../src/compiler/rebuild/parse.jiang) 通过 PassManager.run_on 执行。
+任务从 SourceStore 借用当前源码，文件身份取自 `jiang.source.file` 根操作的位置。
+解析成功后原位转换为 `jiang.syntax.file`，通过文件根验证后才能交付。失败时只交付诊断。
+[syntax.File](../../src/compiler/dialect/jiang/syntax/syntax.jiang) 独占文件根、按源码顺序排列的声明 Body
+和隐式导入候选。Token 与词法符号在交付前释放。文件换序整体移动容器，保留文件根和声明身份。
+协调端按发现顺序读取声明和诊断，再根据本轮绑定判断遮蔽。
 
 `syntax.Files` 按源文件编号持有当前语法，文件记录解析所用的修订号。本轮新解析的结果在接受前由协调任务持有。
 重新发现时清空顺序索引和派生声明，按发现顺序选入仍有效的文件或替换已变化的文件，结束时释放未选入的文件。
@@ -125,7 +126,8 @@ flowchart TD
 普通编辑与组内预检都比较文件中的原始声明，再把变化位置映射到本轮顺序。组内另存包根与库归属。
 文件槽和声明起点只在对应的声明顺序下有效。跨轮请求用文件身份作键，读取源码修订作为依赖。
 
-当前文件容器尚未注册为 IR 操作。[解析任务](../../src/compiler/rebuild/tasks.jiang)仍自行检查修订和安排批次。
+文件根与各声明仍是独立的 Body。通用 IR 遍历尚未覆盖文件到声明的包含关系，声明仍在登记时单独验证。
+[解析任务](../../src/compiler/rebuild/tasks.jiang)仍自行检查修订和安排批次。包清单由包图同步解析。
 接入请求图时由请求认领决定是否生产，已发现的文件可以提前请求，消费顺序独立于任务完成顺序。
 请求发布的语法必须在凭据有效期间可读。文件删除或替换时先撤回依赖并等待使用者退出，再释放旧声明。
 
