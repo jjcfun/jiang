@@ -48,6 +48,10 @@ PassManager 负责已接入的转换，Pass 沿用调用方的域。
 [刷新入口](../../src/compiler/rebuild/revisions.jiang)按源码顺序对失效区间执行原有转换与所有权检查，
 在原位置替换函数。独立编译默认不记录跨版本依赖。
 
+[属性驻留测试](../../test/compiler/ir/framework/run/interning.jiang)区分整数和同值源码偏移。
+`Context.same_after_shift` 比较含方言身份的驻留名称及其参数。平移量非零时，即使子属性句柄相同也要检查内部坐标。
+[声明编辑测试](../../test/compiler/ir/framework/run/function_edits.jiang)双向核对位置移动、参数改名与局部间距变化。
+
 测试中 `f` 调用 `g`，`h` 独立。修改 `g` 的正文字面量后只重算 `g`，修改形参名后重算 `f` 和 `g`，
 相同输入再次刷新时没有重算。形参名变化保守地视为签名输入变化。每次成功刷新后，逐个验证函数 IR，
 并与新建 Pipeline 冷编译得到的格式化 IR 对照。
