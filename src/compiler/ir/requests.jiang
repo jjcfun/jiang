@@ -100,7 +100,6 @@ struct Link: Copyable {
 }
 
 struct Registry: Movable {
-    Int owners! = 1;
     Int identity = next_identity();
     Int sequence! = 0;
     // 从认领到完成或放弃。提交回调在锁外运行时仍持有认领。
@@ -283,14 +282,20 @@ struct Registry: Movable {
     }
 
     // 先求出反向依赖闭包，再统一关闭。重叠更新失败时不改变任何请求状态。
-    Bool begin_update(Self&! self, list.ArrayList<s.Attribute>&! keys, list.ArrayList<Consumer>&! wake) {
+    Bool begin_update(
+        Self&! self, list.ArrayList<s.Attribute>&! keys, list.ArrayList<Consumer>&! wake,
+        list.ArrayList<s.Attribute>&! published
+    ) {
         _ seen! = map.WyHashMap<Int, Bool>();
         Int i! = 0;
         for key in keys.slice() { seen.set(key.index, true); }
         while i < keys.len() {
             _ key = keys.get(i).index;
             i += 1;
-            if self.entries.get(key) is .some(entry) && changing(entry.status) { return false; }
+            if self.entries.get(key) is .some(entry) {
+                if (changing(entry.status)) { return false; }
+                if entry.status is .ready(_) { published.add(s.Attribute(index = key)); }
+            }
             guard self.users.get(key) is .some(targets) else { continue; }
             for target in targets.slice() {
                 if (seen.has(target.key)) { continue; }
@@ -343,73 +348,28 @@ struct Registry: Movable {
 // 表只持有自有存储、整数、属性句柄和可跨域恢复的 continuation。
 unsafe extend Registry: Sendable;
 
-/// 每个句柄持有一次所有权。只有创建独立任务时需要 share，普通调用仍传递共享借用。
-struct RegistryHandle: Movable {
-    Mutex<Registry>*! storage;
-
-    init(self) {
-        _ owner! = new Mutex<Registry>(Registry());
-        unsafe {
-            self.storage = owner$.mut_ptr();
-            owner$.forget();
-        }
-    }
-
-    init(self, Mutex<Registry>*! storage) { self.storage = storage; }
-
-    @life(return: self)
-    Mutex<Registry>& registry(self) { return unsafe { self.storage[0]$.ref() }; }
-
-    RegistryHandle share(self) {
-        self.registry().with_lock<Void>({ state => state.owners += 1; });
-        return RegistryHandle(self.storage);
-    }
-
-    deinit(self) {
-        _ last = self.registry().with_lock<Bool>({ state =>
-            state.owners -= 1;
-            state.owners == 0
-        });
-        // 所有访问都借用一个存活的句柄。最后一次释放时已解锁，也没有其他句柄能进入锁。
-        if (last) {
-            unsafe {
-                self.storage$.destroy();
-                self.storage$.dealloc();
-            }
-        }
-    }
-}
-
-// 裸指针不离开句柄，跨域转移所有权。所有表访问通过同一把锁。
-unsafe extend RegistryHandle: Sendable;
-
+/// 会话独占固定地址的请求表。任务共享借用管理器，汇合后才能替换整张表。
 public struct RequestManager: Movable, Sendable {
-    RegistryHandle handle!;
-
-    public init(self) { self.handle = RegistryHandle(); }
-    init(self, RegistryHandle handle) { self.handle = handle; }
-
-    /// 返回同一请求表的独立句柄，允许任务在外层状态被独占借用时发布结果。
-    public RequestManager share(self) { return RequestManager(self.handle.share()); }
+    Mutex<Registry>^ registry! = new Mutex<Registry>(Registry());
 
     /// 只允许独占且空闲的请求表整体失效。锁外释放旧表，更换身份使旧凭据永久失效。
     public Bool clear(Self&! self) {
-        _ idle = self.handle.registry().with_lock<Bool>({ state =>
-            state.owners == 1 && state.producers == 0 && state.slots.empty()
+        _ idle = self.registry.with_lock<Bool>({ state =>
+            state.producers == 0 && state.slots.empty()
         });
         if (!idle) { return false; }
-        self.handle = RegistryHandle();
+        self.registry = new Mutex<Registry>(Registry());
         return true;
     }
 
     Void cancel(self, Int id) {
-        _ removed = self.handle.registry().with_lock<Consumer?>({ [id] state => state.detach(id) });
+        _ removed = self.registry.with_lock<Consumer?>({ [id] state => state.detach(id) });
         if removed$.move() is .some(consumer) { consumer.resume(.failed); }
     }
 
     /// 读取值和版本在同一次加锁内进行。尚未发布时用 observe 等待。
     public Observation? read(self, s.Attribute key, s.Attribute? initial = null) {
-        return self.handle.registry().with_lock<Observation?>({ [key, initial] state =>
+        return self.registry.with_lock<Observation?>({ [key, initial] state =>
             // 外部输入由调用者提供初值。只有空键可以初始化，不能越过更新或覆盖已有结果。
             if initial is .some(input) && !state.entries.has(key.index) {
                 state.sequence += 1;
@@ -423,26 +383,35 @@ public struct RequestManager: Movable, Sendable {
     }
 
     public Bool current(self, Observation read) {
-        return self.handle.registry().with_lock<Bool>({ [read] state => state.current(read) });
+        return self.registry.with_lock<Bool>({ [read] state => state.current(read) });
     }
 
     /// 更新方提供直接变化的键，框架沿已登记的依赖传播失效。回调在请求锁外同步替换事实。
     public async Bool update(self, s.Attribute[]& keys, FnOnce<Bool> replace) {
+        return self.update(keys, replace, { published => return; });
+    }
+
+    /// 已就绪的结果在第一次可能挂起前撤回。写入中的结果由提交方撤回，即使更新方中途取消。
+    public async Bool update(
+        self, s.Attribute[]& keys, FnOnce<Bool> replace, FnOnce<Void, s.Attribute[]&> withdraw
+    ) {
         // 更新可能挂起，恢复和取消时都必须使用最初关闭的那组键。
         _ affected! = list.ArrayList<s.Attribute>(keys.length);
         for key in keys { affected.add(key); }
         _ wake! = list.ArrayList<Consumer>();
-        if !self.handle.registry().with_lock<Bool>({ [ref! affected, ref! wake] state =>
-            state.begin_update(affected, wake)
+        _ published! = list.ArrayList<s.Attribute>();
+        if !self.registry.with_lock<Bool>({ [ref! affected, ref! wake, ref! published] state =>
+            state.begin_update(affected, wake, published)
         }) { return false; }
         _ edit = Edit(manager = self, keys = affected);
+        if (!published.empty()) { withdraw(published.slice()); }
         notify(wake, .failed);
         for key in edit.keys.slice() { self.drain(key); }
         return replace();
     }
 
     async Void drain(self, s.Attribute key) {
-        _ decision = self.handle.registry().with_lock<Decision>({ [key] state =>
+        _ decision = self.registry.with_lock<Decision>({ [key] state =>
             guard state.entries.get(key.index) is .some(entry) && entry.status is .draining
                 else { return .immediate(.missing); }
             state.claim(key, null, false)
@@ -455,7 +424,7 @@ public struct RequestManager: Movable, Sendable {
 
     Void reopen(self, s.Attribute[]& keys) {
         _ wake! = list.ArrayList<Consumer>();
-        self.handle.registry().with_lock<Void>({ [keys, ref! wake] state => state.end_update(keys, wake) });
+        self.registry.with_lock<Void>({ [keys, ref! wake] state => state.end_update(keys, wake) });
         notify(wake, .failed);
     }
 
@@ -467,12 +436,12 @@ public struct RequestManager: Movable, Sendable {
     /// 延后执行的生产者先排除已经取消或被替换的尝试。发布时仍需重新取得提交权。
     public Bool active(self, Attempt owner, s.Attribute key) {
         if (owner.key != key) { return false; }
-        return self.handle.registry().with_lock<Bool>({ [owner] state => state.active(owner) });
+        return self.registry.with_lock<Bool>({ [owner] state => state.active(owner) });
     }
 
     /// 仅用于观测当前订阅数。返回后等待者随时可能离开。
     public Int waiter_count(self, s.Attribute key) {
-        return self.handle.registry().with_lock<Int>({ [key] state =>
+        return self.registry.with_lock<Int>({ [key] state =>
             if state.entries.get(key.index) is .some(entry) { return entry.subscribers.len(); }
             0
         });
@@ -480,7 +449,7 @@ public struct RequestManager: Movable, Sendable {
 
     /// 读取已完成的依赖。查询不认领空键，也不为尚在计算的键登记等待。
     public s.Attribute? completed(self, s.Attribute key) {
-        return self.handle.registry().with_lock<s.Attribute?>({ [key] state =>
+        return self.registry.with_lock<s.Attribute?>({ [key] state =>
             if state.entries.get(key.index) is .some(entry) && entry.status is .ready(value) {
                 return value;
             }
@@ -490,7 +459,7 @@ public struct RequestManager: Movable, Sendable {
 
     /// 同步规则只认领空闲请求或读取已完成结果。忙碌时不创建订阅，也不阻塞执行线程。
     public Claim try_request(self, s.Attribute key) {
-        _ decision = self.handle.registry().with_lock<Decision>({ [key] state => state.claim(key, null, true, false) });
+        _ decision = self.registry.with_lock<Decision>({ [key] state => state.claim(key, null, true, false) });
         if decision is .immediate(result) { return result; }
         return .failed;
     }
@@ -510,7 +479,7 @@ public struct RequestManager: Movable, Sendable {
 
     // 仅在更新期间登记的请求收到通知后重新查找。一次登记和取消保护共享一个协程帧。
     async Claim? acquire_once(self, s.Attribute key, Attempt? parent, Bool allow_production) {
-        _ first = self.handle.registry().with_lock<Decision>({ [key, parent, allow_production] state =>
+        _ first = self.registry.with_lock<Decision>({ [key, parent, allow_production] state =>
             state.claim(key, parent, allow_production)
         });
         if first is .immediate(answer) { return answer; }
@@ -529,7 +498,7 @@ public struct RequestManager: Movable, Sendable {
 
     Void subscribe(self, Int id, Consumer consumer) {
         consumer.on_cancel({ [ref self, id] => self.cancel(id); });
-        _ immediate = self.handle.registry().with_lock<Resume?>({ [id, consumer] state =>
+        _ immediate = self.registry.with_lock<Resume?>({ [id, consumer] state =>
             state.subscribe(id, consumer)
         });
         if immediate$.move() is .some(item) { item.consumer.resume(item.result); }
@@ -553,19 +522,34 @@ public struct RequestManager: Movable, Sendable {
     public Bool commit(self, Attempt attempt, s.Attribute result, FnOnce<Bool, s.Attribute> write,
         Observation[]&? inputs = null
     ) {
-        if (!self.handle.registry().with_lock<Bool>({ [attempt, inputs] state =>
+        return self.commit(attempt, result, write, inputs, { => return; });
+    }
+
+    /// 只有已经写入且在提交期间失效时才回滚。回滚不持有请求锁，完成前禁止更新者或新生产者接管。
+    public Bool commit(
+        self, Attempt attempt, s.Attribute result, FnOnce<Bool, s.Attribute> write,
+        Observation[]&? inputs, FnOnce<Void> rollback
+    ) {
+        if (!self.registry.with_lock<Bool>({ [attempt, inputs] state =>
             state.reserve(attempt, inputs)
         })) { return false; }
         _ ok = write(attempt.key);
-        return self.complete(attempt, if ok { result } else { null }, true) && ok;
+        return self.complete(attempt, if ok { result } else { null }, true, rollback) && ok;
     }
 
     /// 已算好的结果只尝试发布一次。返回本次提交的版本，避免再次按键读取时误认后来者。
     public Observation? try_publish(
         self, s.Attribute key, s.Attribute result, FnOnce<Bool, s.Attribute> write, Observation[]& inputs
     ) {
+        return self.try_publish(key, result, write, inputs, { => return; });
+    }
+
+    public Observation? try_publish(
+        self, s.Attribute key, s.Attribute result, FnOnce<Bool, s.Attribute> write, Observation[]& inputs,
+        FnOnce<Void> rollback
+    ) {
         guard self.try_request(key) is .produce(ticket) else { return null; }
-        if (!self.commit(ticket, result, write, inputs)) {
+        if (!self.commit(ticket, result, write, inputs, rollback)) {
             self.finish(ticket, null);
             return null;
         }
@@ -574,16 +558,26 @@ public struct RequestManager: Movable, Sendable {
 
     /// 空结果放弃本轮尝试，通知所有订阅者，允许下一次请求重新计算。
     public Bool finish(self, Attempt attempt, s.Attribute? result) {
-        return self.complete(attempt, result, false);
+        return self.complete(attempt, result, false, { => return; });
     }
 
-    Bool complete(self, Attempt attempt, s.Attribute? result, Bool committing) {
+    Bool complete(self, Attempt attempt, s.Attribute? result, Bool committing, FnOnce<Void> rollback) {
         _ wake! = list.ArrayList<Consumer>();
-        _ published = self.handle.registry().with_lock<Bool>({ [attempt, result, committing, ref! wake] state =>
+        _ published = self.registry.with_lock<Bool?>({ [attempt, result, committing, ref! wake] state =>
+            if committing && result != null && state.entries.get(attempt.key.index) is .some(entry)
+                && changing(entry.status) { return null; }
             state.finish(attempt, result, committing, wake)
         });
-        notify(wake, answer(result, published));
-        return published;
+        if published is .some(ok) {
+            notify(wake, answer(result, ok));
+            return ok;
+        }
+        rollback();
+        self.registry.with_lock<Void>({ [attempt, ref! wake] state =>
+            assert(!state.finish(attempt, null, true, wake));
+        });
+        notify(wake, .failed);
+        return false;
     }
 }
 
