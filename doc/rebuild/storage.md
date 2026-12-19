@@ -1,0 +1,96 @@
+# 0.7 存储架构审计
+
+范围为 [rebuild 入口](../../src/compiler/rebuild.jiang)及其增量调用者。以下描述当前工作树，目标分层见[框架架构](ir-framework.md#框架架构)。
+旧编译器、LSP 和自举工具链各自持有的状态不计入这条路径。例如 [rebuild/signatures.jiang](../../src/compiler/rebuild/signatures.jiang) 仍引用 AST，当前由对照测试单独导入。
+
+## 谁持有哪些数据
+
+下图的实线表示持有，虚线表示读取或提交。编译调用方代表一组局部变量或增量调用者保留的对象，不需要新增总表。
+
+```mermaid
+flowchart TD
+    C["编译调用方"] --> F["SourceStore / packages.Graph / FileInputs"]
+    C --> P["convert.Pipeline"]
+    P --> I["ir.Context · 身份与驻留"]
+    P --> R["sema.Resolution"]
+    R --> G["Mutex&lt;Declarations&gt; · 解析图及索引"]
+    R --> M["TypeMatcher · 已发布匹配索引"]
+    R --> Q["RequestManager 句柄"]
+    C --> S["signatures.Requests.index · 源码绑定图与声明索引"]
+    C --> O["Publication · Isolated&lt;Functions&gt; 与调用图"]
+    W["函数任务 · 私有 Body、分析、诊断"] -.读取.-> F
+    W -.查询.-> S
+    W -.查询与发布.-> G
+    W -.等待.-> Q
+    W -.交回结果.-> O
+    E["求值、实例化与发射的局部存储"] -.消费.-> O
+```
+
+| 生命周期 | 持有者与内容 | 更新与失效 |
+| --- | --- | --- |
+| 输入会话 | [SourceStore](../../src/compiler/source/store.jiang) 以 SourceId 对应路径、正文、覆盖、修订号和行表。路径键由 Arena 保持稳定 | 轮次开始清空本轮读标记。正文变化按文件记版本 |
+| 输入会话 | [packages.Graph](../../src/compiler/rebuild/package_graph.jiang) 持有包清单、根、归属和已检查路径。[FileInputs](../../src/compiler/rebuild/inputs.jiang) 保存语法 Body、文件范围和预导入依赖 | 普通路径按文件修订复用。预导入还核对候选名、内建文件、导入目标和请求版本 |
+| 会话 | [Context](../../src/compiler/ir/schema.jiang) 持有方言、操作原型与签名、符号身份、类型和属性 | 操作记录分已发布区与追加区，发布时移交。类型和属性分别加锁驻留，已发布页可直接读取。身份驻留不决定作用域可见性 |
+| 每个 IR 单元 | [Body](../../src/compiler/ir/body.jiang) 的数组保存 Region、Block、Operation、Value、Use、跳转目标和属性句柄 | 由当前任务或声明图持有。操作句柄属于具体 Body。修改控制流和作用域后更新对应版本 |
+| 每个 IR 单元 | [AnalysisManager](../../src/compiler/ir/analysis.jiang) 保存作用域索引和支配查询工作区 | 按块或控制流版本重算。清空后应由当前 Body 恢复 |
+| 声明批次或增量会话 | [signatures.Index](../../src/compiler/dialect/jiang/sema/signatures.jiang) 组织导入、类型名、条件与待处理项。[Symbols](../../src/compiler/dialect/jiang/sema/symbols.jiang) 持有源码绑定图、模块、绑定槽和函数头索引 | 声明操作记录来源、作用域与绑定。批次共享读，编辑时独占更新。部分索引仍需显式维护 |
+| 声明批次或增量会话 | [Resolution](../../src/compiler/dialect/jiang/sema/members.jiang) 中的声明图记录已解析签名、方法、投影、布局与约束。[TypeMatcher](../../src/compiler/dialect/jiang/sema/inference.jiang) 保存匹配用的实例和投影索引 | 图由一把锁保护。匹配索引在并行期只读。整图恢复须先汇合，再从相关操作重建 |
+| 请求代次 | [RequestManager](../../src/compiler/ir/requests.jiang) 共享同一 Registry，保存键、代次、提交权、结果句柄、订阅者、等待边与跨编辑依赖 | 等待边用于检测当前任务环，输入和反向边用于后续失效。锁外计算、提交回调和唤醒。清空请求可能丢失依赖，不能等同清空分析缓存 |
+| 单个任务 | [FunctionState](../../src/compiler/dialect/jiang/sema/functions.jiang)、[Conversion](../../src/compiler/rebuild/stages.jiang)、[DiagnosticStore](../../src/compiler/diagnostic.jiang) 保存局部解析、恢复位置、私有 Body、读取记录和诊断 | 挂起时由任务保留，提交前复核依赖。取消时丢弃未发布结果，按源序合并诊断 |
+| 函数检查与发布 | [Ownership](../../src/compiler/dialect/jiang/ownership/regions.jiang) 持有局部关系和来源证明。[Publication](../../src/compiler/rebuild/stages.jiang) 持有调用图与 Functions，后者保存函数、符号到位置的映射、构造器来源、默认体和待处理队列 | 协调域提交。检查模式可释放定义，增量模式保留已检查结果。含跨函数约束的更新仍可能整组重检 |
+| 求值与实例化 | [evaluations.Requests](../../src/compiler/rebuild/evaluations.jiang) 保存求值根、实例、调用与静态初值。[evaluate.Pass](../../src/compiler/rebuild/evaluate.jiang) 持有调用帧与 [Memory](../../src/compiler/rebuild/storage.jiang) 中的单元、地址和元素映射。[Program](../../src/compiler/rebuild/reachability.jiang) 持有参数化定义、实例计划、可达工作队列与目标 Body | 按需展开。求值栈、局部内存及可达工作区随本次执行结束释放 |
+| 转换与输出 | [Pipeline](../../src/compiler/rebuild/convert.jiang) 组装方言操作句柄、目标规则及转换目标。[PassManager](../../src/compiler/ir/pass.jiang) 持有步骤。[Output](../../src/compiler/rebuild/emit.jiang) 保存输出缓冲借用及私有符号编号 | 每次发射按确定顺序分配编号，当前增量路径不复用 LLVM 产物 |
+
+## 哪些复杂度值得保留
+
+- 符号身份、作用域查找和语义绑定回答不同问题。保留稳定身份、声明操作和可删除索引。删除同名声明后，旧身份仍可存在，但不能再查到旧定义。
+- 源码绑定图保留用户写下的声明，解析图表达推导出的事实。两者可以同时存在。每条派生记录须能定位来源与失效条件。
+- 任务等待图随协程结束而变化，编辑依赖图要保留到下一次修改。合并成一张无类型的边表会混淆两种失效时机。
+- 函数局部分析和发射顺序属于单次工作。保持局部数组、映射和工作队列，避免每次读取跨域或加锁。
+
+## 同一份数据是否存了多次
+
+| 路径 | 实际保存的内容 | 判断 |
+| --- | --- | --- |
+| Context 注册与发布 | 操作签名按编号分布在已发布区与尾部，类型和属性使用只追加的页 | 没有为每个 worker 复制整套 Context。重复驻留查询和长期增长仍需测量 |
+| 源码图、解析图、请求结果 | 声明头、已解析签名、完成状态与结果句柄 | 句柄重复占位不等于深拷贝。主要风险是声明变更时漏掉某个索引或请求的失效 |
+| [布局与模块求值](../../src/compiler/rebuild/evaluations.jiang) | `evaluate_closure` 对依赖闭包逐个调用 `Functions.snapshot`，复制 Body、作用域和语义事实，再构建临时 Program | 确有深拷贝。它为可变下降保留原定义，不是并发读写快照。多个求值根共享依赖时，先统计复制次数与操作数，再考虑复用已下降的只读定义 |
+| [函数发布与复核](../../src/compiler/rebuild/stages.jiang) | 带借用来源的默认体可能再存一份 Body，实例复核也会克隆 Body | 检查能否只保留证明所需的来源和调用点。需要改写操作的复核仍需任务私有数据 |
+| [目标转储](../../src/compiler/rebuild/pipeline.jiang) | 特定目标保留供转储的 Body 副本 | 调试输出有独立生命周期，统计时与普通发射分开 |
+
+## 访问边界实测
+
+[Isolated](../../src/compiler/support/isolated.jiang) 只在需要隔离的地方使用。正式入口在协调域持有函数集合。
+同域提交走 `local`，独占阶段走 `exclusive`。两个入口在构造可变引用前都要取得同一个 `Access`，
+离开作用域时释放。批量转换期间只有调用方保留访问权，工作任务只读已提交的索引，全部回收后才重新开放提交。
+
+跨域使用 `isolation.run`。状态在协调域创建和析构，工作域只接收借用句柄。进入协调域可以挂起，
+`Handle.with_mut` 的回调必须同步完成。当前生产路径没有让 worker 逐项跨域写入函数集合。
+
+| 约束 | 验证 |
+| --- | --- |
+| 正常访问 | [两个 worker 各更新 100 次](../../test/compiler/ir/framework/run/isolated.jiang)，并检查本地独占访问结束后能重新进入回调 |
+| 重叠访问 | 过渡编译器曾允许直接返回的独占引用与后续回调重叠。[保留 Access 期间再次进入](../../test/compiler/ir/framework/run/isolated_overlap.jiang)在创建第二份引用前终止进程 |
+| 借用范围 | 拒绝[引用逃出独占作用域](../../test/compiler/ir/framework/fail/isolated_access.jiang)、[重复借用](../../test/compiler/ir/framework/fail/isolated_double.jiang)和[同步回调带出引用](../../test/compiler/ir/framework/fail/isolated_escape.jiang) |
+| 跨域边界 | 拒绝[发送所有者借用](../../test/compiler/ir/framework/fail/isolated_owner.jiang)、[带出句柄](../../test/compiler/ir/framework/fail/isolated_handle.jiang)和[远端返回可变引用](../../test/compiler/ir/framework/fail/isolated_remote_escape.jiang) |
+| 取消 | [同域挂起时取消](../../test/compiler/ir/framework/run/isolated_cancel.jiang)，检查取消回调完成后状态只析构一次。跨域排队期间取消仍需单独验证 |
+
+过渡工具链存在缓存差异。用同一份源码、同一 `0.7.0-bootstrap next` 连续两次执行
+`--artifact-cache-dir <同一初始空目录> --check test/compiler/ir/framework/run/isolated.jiang`，首次通过，第二次报
+`binary_operand_type_mismatch`。这是过渡编译器的检查结果，不能据此判断重建版的增量复用是否正确。
+
+## 优先调整
+
+| 顺序 | 实际问题与风险 | 建议与验收 |
+| --- | --- | --- |
+| 1 | 普通编辑运行 `revise_sources`，预导入组由 `GroupInputs.recheck` 另行比较、检查和替换。新增声明种类需要同步修改两处 | 预导入只发现依赖与入口。两条路径共用声明差异、失效和提交。对照冷编译，检查未改调用方的 Body 身份及失败恢复 |
+| 2 | [shifted_header](../../src/compiler/dialect/jiang/syntax/syntax.jiang) 逐类遍历类型、维度、字段、字面量及参数。位置与语义编码耦合，新增语法容易漏比 | 由语法编码统一标识位置。复用声明时核对语义和可重定位性，单独更新位置。覆盖嵌套类型、参数改名、默认值、相同长度替换和诊断 |
+| 3 | 源码图、解析图和类型匹配各有手工维护的索引。仅清空 AnalysisManager 不能证明这些索引都可恢复 | 逐项列出来源操作和重建入口，先做清空再恢复的等价测试。方言保留类型规则，通用设施只管失效与生命周期 |
+| 4 | `Functions` 混放已发布定义和等待队列。`evaluations.Requests` 同时承担初值、声明准备、依赖推进、批次提交与增量重检 | 按生命周期分离任务工作区和跨轮结果。求值只拥有求值状态，PassManager 执行步骤，RequestManager 管理依赖。验证任务取消后不会遗留待提交定义 |
+| 5 | `RegistryHandle` 手写引用计数、裸指针和释放。Context 的页存储也有独立的底层内存操作。长期编辑下追加量未知 | 先核对求值帧持有共享句柄的必要性，再决定是否改用借用或通用共享所有者。测量连续编辑后的页数、存活记录、空槽和峰值内存，再决定回收策略 |
+
+### 更改一个函数的验收路径
+
+文件修订变化 → 只解析改动文件 → 比较声明及位置 → 失效受影响的请求 → 重检对应函数 → 按原位置提交。
+只改正文且外部契约不变时检查调用方身份保持不变。改变签名、隐式约束或借用契约时检查依赖者重新验证。
+任一步失败，旧任务不能发布到新版本。用冷编译核对诊断位置和最终产物。当前只覆盖部分独立函数，尚未满足全部条件。

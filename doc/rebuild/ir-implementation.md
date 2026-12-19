@@ -30,21 +30,7 @@ PassManager 负责已接入的转换，Pass 沿用调用方的域。
 三个名称相近的对象有不同职责。`sema.signatures.Requests` 提供语义查询，`evaluations.Requests` 管理求值根与结果，
 `ir.RequestManager` 管理跨任务协作。前两者仍有调度逻辑待迁移。
 
-### 数据表的持有关系
-
-[Driver](../../src/compiler/rebuild/driver.jiang) 创建输入和转换环境，[编译流程](../../src/compiler/rebuild/pipeline.jiang)
-按需创建其余对象。命令行每次编译结束后释放会话。增量调用者跨轮保留输入、转换环境、语义查询和函数发布结果。
-
-| 持有者 | 保存的数据 | 访问和更新 |
-| --- | --- | --- |
-| [SourceStore](../../src/compiler/source/store.jiang) 和 [packages.Graph](../../src/compiler/rebuild/package_graph.jiang) | 文件身份、正文、覆盖、版本，包清单和依赖 | 编辑时独占，包边界和导入目标每轮核对 |
-| [convert.Pipeline](../../src/compiler/rebuild/convert.jiang) 的 [ctx](../../src/compiler/ir/schema.jiang) | 方言注册、操作签名、符号身份、类型和属性驻留 | 会话共享，按表同步写入 |
-| [sema.signatures.Requests.index](../../src/compiler/dialect/jiang/sema/signatures.jiang) | [源码绑定图](../../src/compiler/dialect/jiang/sema/symbols.jiang)、作用域、函数头、类型别名、Trait 与导入计划 | 批次内共享读，汇合后更新 |
-| [Pipeline.resolution](../../src/compiler/dialect/jiang/sema/members.jiang) | 解析声明图、扩展、约束、类型匹配，另持有 [shared](../../src/compiler/ir/requests.jiang) 请求表句柄 | 声明和请求分别同步，等待时释放锁 |
-| 各声明图及 Pass 的 [AnalysisManager](../../src/compiler/ir/analysis.jiang) | 作用域查找索引和控制流分析 | 随对应 IR 失效，可重建 |
-| [ir.Body](../../src/compiler/ir/body.jiang) | 操作实例、区域、块、值、使用关系及属性句柄数组 | 改写由单个任务独占，定义图和函数体各有存储 |
-| [FileInputs](../../src/compiler/rebuild/inputs.jiang) 和 [stages.Publication](../../src/compiler/rebuild/stages.jiang) | 增量语法、输入版本，已检查函数、发布位置和调用图 | 按依赖替换。单轮检查可以释放已完成的函数 |
-| [evaluations.Requests](../../src/compiler/rebuild/evaluations.jiang) | 求值根、结果与初值索引 | 随当前求值流程创建和释放 |
+数据持有关系、访问边界及尚未收敛的设计统一记录在[存储架构审计](storage.md)。
 
 ### P2 局部失效
 
@@ -201,9 +187,10 @@ pipeline.lower → evaluations.Requests.convert_roots → complete → evaluatio
 图锁内每批只取固定数量的操作属性句柄，锁外解码并收集导出全局变量。游标只在本轮发射期间有效。
 显式转储解析图时，[转换流程](../../src/compiler/rebuild/pipeline.jiang)触发完整恢复、约束索引复核和最终验证与格式化。
 这三项操作均要求独占 `Resolution&!`，正常发射不经过该路径。
-[Resolution](../../src/compiler/dialect/jiang/sema/members.jiang) 的共享入口只允许在同步回调里借用声明。
-任务汇合后，私有的独占入口在锁内取走单元素容器的底层存储，锁外执行整图操作，再在锁内归还。
-图内对象不搬移。校验失败也经过同一归还路径。独占期间没有并发读者，不能从回调重入查询。
+[Resolution](../../src/compiler/dialect/jiang/sema/members.jiang) 用 `Mutex<Declarations>` 直接持有一张声明图。
+所有访问都经过 `with_declarations`。同步回调不能重入、等待或带出图内借用。校验失败时图仍在原处。
+并行阶段只允许短查询与提交。取得 `Resolution&!` 后才允许预检导入、恢复索引或转储整图。
+这些步骤仍持图锁，前提是其他任务已经汇合。不得将整图操作移入并发查询路径。
 [跨域默认值用例](../../test/compiler/ir/framework/run/high_level.jiang)在两个任务发布后重复检查恢复、转储与后续查询。
 
 ### P0 共享状态与锁范围
@@ -439,7 +426,7 @@ Functions.accept_load                同步提交或保存等待布局的函数�
 
 [Publication](../../src/compiler/rebuild/stages.jiang)只在协调域内管理一份函数集合。同域任务通过同步回调查重、提取或提交定义。
 `access` 原地借用集合。回调不能重入、挂起或返回集合内的引用。工作域只接收批量转换所需的只读索引。
-任务汇合后，持有 `Publication&!` 的调用方通过 `exclusive()` 直接借用集合，无需取出再放回。
+任务汇合后，持有 `Publication&!` 的调用方通过 `exclusive()` 取得有作用域的访问对象，借用随访问对象结束。
 调用图在一轮内只读，汇合后整体替换。所有权规则初始化时登记隐式移动标记，后续转换与布局求值只读 Pipeline。
 
 `Requests.complete` 可同时推进多个独立工作项，每项独占自己的恢复状态和诊断。
@@ -641,7 +628,7 @@ Functions.accept_load                同步提交或保存等待布局的函数�
   来源读取使用同步回调，借用检查在回调外执行。验证成功后才发布契约并唤醒依赖者。
 
 提交由协调域串行执行。`Publication.access` 在构造可变引用前用原子标记检测重入或重叠访问，
-冲突会立即终止进程。它没有接入 `Isolated<T>`，不会切换执行域或排队。并行检查需通过协调域交付函数和回收结果。
+冲突会立即终止进程。当前使用 [Isolated.local](../../src/compiler/support/isolated.jiang)，同域回调不会切换执行域。跨域句柄只在专项测试中验证，互斥与作用域见[存储架构审计](storage.md#访问边界实测)。
 
 ### P1 编译入口与转换流程
 
