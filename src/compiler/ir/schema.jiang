@@ -307,7 +307,7 @@ UInt64 instance_key(Int name, Parameter[]& args) {
 
 /// 名字和参数由驻留表独占，字节和参数在表销毁前不会移动或改写。
 struct Instance: Copyable {
-    Int name;
+    Int family;
     Int owner;
     UInt8* text;
     Int length;
@@ -376,88 +376,87 @@ struct Rows: Movable {
 
 unsafe extend Rows: Sendable;
 
-/// 类型和属性使用不同的身份空间，共用同一套结构化驻留逻辑。
-struct Instances: Movable, Sendable {
-    list.ArrayList<Name> names!;
-    map.WyHashMap<Int, Attribute> bodies! = map.WyHashMap<Int, Attribute>();
-    InternIndex spellings! = InternIndex();
-    InternIndex lookup! = InternIndex();
-    // 每条参数序列连续存放，页满后只追加新页。页目录搬迁不会改变已发布切片的地址。
-    list.ArrayList<list.ArrayList<Parameter>> pages!;
-
-    init(self) {
-        self.names = list.ArrayList<Name>();
-        self.pages = list.ArrayList<list.ArrayList<Parameter>>();
+/// 每段数据在单页内连续存放。只向剩余空间追加，已发布的切片不随页目录扩容移动。
+T* store_sequence<T: Copyable>(list.ArrayList<list.ArrayList<T>>&! pages, T[]& values, Int capacity) {
+    if (values.length == 0) { return null; }
+    Int remaining! = 0;
+    if (!pages.empty()) {
+        _ tail = pages.ref_at(pages.len() - 1);
+        remaining = tail.capacity() - tail.len();
     }
+    if (remaining < values.length) {
+        pages.add(list.ArrayList<T>(if values.length > capacity { values.length } else { capacity }));
+    }
+    list.ArrayList<T>&! page = pages.mut_ref_at(pages.len() - 1);
+    _ start = page.len();
+    for value in values { page.add(value); }
+    return unsafe { page.slice()[start..page.len()]$.ptr() };
+}
 
-    Int? spelling(self, UInt64 bucket, Dialect dialect, UInt8[]& name) {
-        _ i! = self.spellings.first(bucket);
+/// 每个方言名称的首个实例同时保存名称身份，其余实例按名称身份和参数查找。
+/// 两类键共用冲突链。命中时始终核对完整名称或参数，不依赖哈希值唯一。
+struct Instances: Movable, Sendable {
+    map.WyHashMap<Int, Attribute> bodies! = map.WyHashMap<Int, Attribute>();
+    InternIndex lookup! = InternIndex();
+    list.ArrayList<list.ArrayList<UInt8>> text! = list.ArrayList<list.ArrayList<UInt8>>();
+    list.ArrayList<list.ArrayList<Parameter>> pages! = list.ArrayList<list.ArrayList<Parameter>>();
+
+    Int? spelling(self, Rows& rows, UInt64 bucket, Dialect dialect, UInt8[]& name) {
+        _ i! = self.lookup.first(bucket);
         while i >= 0 {
-            _ item = self.names.ref_at(i);
-            if (item.owner == dialect.index && string.equal(name, item.text.bytes())) { return i; }
-            i = self.spellings.previous.get(i);
+            _ row = rows.get(i);
+            if (row.family == i && row.owner == dialect.index && row.length == name.length
+                && string.equal(name, unsafe { row.text[0..row.length] })) { return i; }
+            i = self.lookup.previous.get(i);
         }
         return null;
     }
 
     Int get_or_add(Self&! self, Rows& rows, Dialect dialect, UInt8[]& name, Parameter[]& args) {
         _ bucket = name_hash(dialect.index, name);
-        if self.spelling(bucket, dialect, name) is .some(key) { return self.get_or_add(rows, key, args); }
-        _ key = self.names.len();
-        self.names.add(Name(owner = dialect.index, text = std.String.from_valid_utf8(name)));
-        self.spellings.add(bucket);
-        return self.get_or_add(rows, key, args);
+        if self.spelling(rows, bucket, dialect, name) is .some(key) { return self.get_or_add(rows, key, args); }
+        _ bytes = store_sequence<UInt8>(self.text$.mut_ref(), name, 4096);
+        return self.publish(rows, bucket, rows.len(), dialect.index, bytes, name.length, args);
     }
 
     Int? instance(self, Rows& rows, UInt64 bucket, Int key, Parameter[]& args) {
         Int i! = self.lookup.first(bucket);
         while i >= 0 {
-            Instance row = rows.get(i);
-            if (row.name == key && row.count == args.length && self.same(row, args)) { return i; }
+            _ row = rows.get(i);
+            if (row.family == key && self.same(row, args)) { return i; }
             i = self.lookup.previous.get(i);
         }
         return null;
     }
 
     Attribute? find_name(self, Rows& rows, Dialect dialect, UInt8[]& name) {
+        guard self.spelling(rows, name_hash(dialect.index, name), dialect, name) is .some(key) else { return null; }
+        if (rows.get(key).count == 0) { return Attribute(index = key); }
         Parameter[0] empty = [];
-        guard self.spelling(name_hash(dialect.index, name), dialect, name) is .some(key)
-            && self.instance(rows, instance_key(key, empty[..]), key, empty[..]) is .some(id) else { return null; }
+        guard self.instance(rows, instance_key(key, empty[..]), key, empty[..]) is .some(id) else { return null; }
         return Attribute(index = id);
     }
 
     Int get_or_add(Self&! self, Rows& rows, Int key, Parameter[]& args) {
+        _ first = rows.get(key);
+        if (self.same(first, args)) { return key; }
         _ bucket = instance_key(key, args);
         if self.instance(rows, bucket, key, args) is .some(found) { return found; }
-        _ row = self.store(key, args);
-        Int index = rows.add(row);
+        return self.publish(rows, bucket, key, first.owner, first.text, first.length, args);
+    }
+
+    Int publish(
+        Self&! self, Rows& rows, UInt64 bucket, Int family, Int owner, UInt8* text, Int length, Parameter[]& args
+    ) {
+        _ data = store_sequence<Parameter>(self.pages$.mut_ref(), args, 256);
+        _ index = rows.add(Instance(family = family, owner = owner, text = text, length = length,
+            args = data, count = args.length));
         self.lookup.add(bucket);
         return index;
     }
 
-    Instance store(Self&! self, Int key, Parameter[]& args) {
-        if (self.pages.empty() || self.remaining() < args.length) {
-            // 空序列不分配数据区。超长序列独占一页，不影响此后普通页的容量。
-            _ capacity = if args.length == 0 || args.length > 256 { args.length } else { 256 };
-            self.pages.add(list.ArrayList<Parameter>(capacity));
-        }
-        _ index = self.pages.len() - 1;
-        list.ArrayList<Parameter>&! page = self.pages.mut_ref_at(index);
-        _ start = page.len();
-        for arg in args { page.add(arg); }
-        _ name = self.names.ref_at(key);
-        _ text = name.text.bytes();
-        _ values = page.slice()[start..start + args.length];
-        return unsafe { Instance(name = key, owner = name.owner, text = text$.ptr(), length = text.length,
-            args = values$.ptr(), count = args.length) };
-    }
-
-    Int remaining(self) {
-        list.ArrayList<Parameter>& page = self.pages.ref_at(self.pages.len() - 1);
-        return page.capacity() - page.len();
-    }
-
     Bool same(self, Instance row, Parameter[]& args) {
+        if (row.count != args.length) { return false; }
         for Int i in 0..args.length {
             if (unsafe { row.args[i] } != args[i]) { return false; }
         }
@@ -536,7 +535,7 @@ public struct Interner: Movable, Sendable {
     Int replace_arguments(self, Bool is_type, Int index, Parameter[]& args) {
         InstanceTable& table = if is_type { self.types$.ref() } else { self.attributes$.ref() };
         _ rows = table.rows$.ref();
-        _ key = rows.get(index).name;
+        _ key = rows.get(index).family;
         return table.index.with_lock<Int>({ [rows, key, args] data => data.get_or_add(rows, key, args) });
     }
 }
@@ -960,7 +959,7 @@ public struct Context: Movable, Sendable {
     public Bool same_after_shift(self, Attribute before, Attribute after, Int delta) {
         if (delta == 0) { return before == after; }
         _ rows = self.values.attributes.rows$.ref();
-        if (rows.get(before.index).name != rows.get(after.index).name) { return false; }
+        if (rows.get(before.index).family != rows.get(after.index).family) { return false; }
         _ a = self.arguments(before);
         _ b = self.arguments(after);
         if (a.length != b.length) { return false; }
