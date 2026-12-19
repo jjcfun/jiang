@@ -23,6 +23,7 @@ flowchart TD
     A -.从投影操作恢复嵌套槽.-> G
     C --> O["Publication · Isolated&lt;FunctionBatch&gt; 与调用图"]
     O --> ZR["Functions · 函数体、符号槽位与来源证明"]
+    ZR --> PU["ProofUsers · 按需建立的来源反向索引"]
     O --> ZW["FunctionChecks · 本轮队列、等待边和挂起帧"]
     D["revisions · 本轮变更位置与待检语法"] -.借用.-> F
     D -.声明预检.-> S
@@ -199,6 +200,7 @@ flowchart TD
 | 导入、扩展方法、泛型条件 | 源码图的 `extension_binding`、`generic_conditions`、`condition_request` | [Index.restore_extensions](../../src/compiler/dialect/jiang/sema/signatures.jiang) 恢复实现及扩展索引。成员查询借用此索引 |
 | 类型名和别名查询 | 源码图的 `type_binding`，解析图的 `alias_path`、`alias_bound` | `Resolution.restore_indices` 提取查询，`Symbols.restore_types` 补齐源码绑定 |
 | 签名、方法选择、约束、布局常量 | 解析图的 `declaration`、`declared`、`method_binding`、`obligation`、`layout_constant` | [Resolution.restore_indices](../../src/compiler/dialect/jiang/sema/members.jiang) 重建图索引。签名请求按需重新发布 |
+| 借用来源使用者 | 已检查函数中的构造和方法调用操作 | [ProofUsers](../../src/compiler/dialect/jiang/ownership/regions.jiang) 首次证明变化时建立，按来源符号查找使用者。编辑改变证明依赖序列时失效 |
 | 默认值依赖 | 解析图的 `default_use` 和 `vacant_default_use` | [DefaultDependencies](../../src/compiler/dialect/jiang/sema/calls.jiang) 按调用方索引操作和目标，借用边另按目标反查调用方。空槽、存活边和加载顺序都从图恢复 |
 | 名义实例匹配 | 解析图的 `nominal_instance` | 同一入口在锁外调用 `TypeMatcher.restore`，核对实例并收集布局根 |
 | 关联类型槽 | 源码图的 `parameter` 和解析图的 `projection` | `Symbols.rebuild` 恢复直接槽，`restore_projections` 按父子顺序恢复嵌套槽到 `Formals` |
@@ -211,7 +213,7 @@ flowchart TD
 | 审计项 | 当前状态与风险 | 验收与后续工作 |
 | --- | --- | --- |
 | P0 增量更新 · 独立函数已统一 | 普通文件与预导入组共用正文预检、编辑计划、临时转换和结果写回。声明结构变化与按需加载顺序改变还会触发整组检查 | 扩展依赖记录到按需定义与跨函数约束。对照冷编译，检查未改调用方的 Body 身份及失败恢复 |
-| P0 位置比较 · 核心完成 | 声明头统一标记偏移，整体移动和参数局部移动均保留语义签名。默认函数按文件内顺序命名，默认值及嵌套调用边可按变化项替换，借用来源沿依赖复核 | 成员编辑核对来源与依赖。证明变化时扫描保留的 IR 复核直接调用方，多层传播仍整组重检 |
+| P0 位置比较 · 核心完成 | 声明头统一标记偏移，整体移动和参数局部移动均保留语义签名。默认函数按文件内顺序命名，默认值及嵌套调用边可按变化项替换，借用来源沿依赖复核 | 成员编辑沿来源依赖逐层复核。递归、默认值展开或泛型重选仍可能整组重检 |
 | P1 语义索引 · 部分完成 | 解析图已统一恢复实例匹配和布局常量。方法选择、投影和约束仍以整图恢复为主 | 将局部失效结果与整图恢复对照，覆盖删除、替换和未命中变为命中 |
 | P1 职责拆分 · 已完成 | [tasks](../../src/compiler/rebuild/tasks.jiang) 已统一正式编译与增量重检的提交逻辑。等待队列和结果共用一个隔离边界，生命周期分开 | 挂起时拒绝收尾且保留原帧。恢复并复核后丢弃工作区。增量快速路径仅接受无待解依赖的结果，不能把未完成的检查带入下一轮 |
 | P2 共享所有权与回收 · 未完成 | `RegistryHandle` 手写引用计数、裸指针和释放。连续引入新字面量时，Context 驻留页[仍会增长](#连续编辑实测) | 布局路径和求值帧借用会话请求表。`share()` 仅供需要独立存活的任务。区分语法临时属性和仍被请求、声明及函数体引用的属性，验证回收前后的句柄有效性 |
