@@ -123,15 +123,15 @@ source.SourceId? resolve_import(
     return null;
 }
 
-struct GroupFile: Copyable {
+struct FileRange: Copyable {
     source.SourceId file;
     Int revision!;
     Int? root;
     Int start;
     Int count;
-    Int first;
-    Int end;
-    Bool library;
+    Int first = 0;
+    Int end = 0;
+    Bool library = false;
 }
 
 /// 文件版本只保留声明和可能触发预导入的名称。是否遮蔽由本轮的绑定决定。
@@ -152,6 +152,19 @@ struct FileRevision: Movable {
             result.names.add((use, syntax.spelling(ctx, name)));
         }
         return result;
+    }
+
+    Bool independent(self, ir.Context& ctx, syntax.FunctionOps ops) {
+        if (!self.ready() || ops.needs_evaluation(ctx, self.bodies$.ref())) { return false; }
+        if (!self.names.empty()) { return false; }
+        for ref item in self.bodies.slice() {
+            _ root = item.root();
+            if (item.name(root) == ops.function) { continue; }
+            guard item.name(root) == syntax.alias_op(ctx)
+                && syntax.Alias.decode(ctx, item.attrs(root), item.location(root)) is .some(binding)
+                && binding.container == null && (binding.importing() || !binding.flatten(ctx)) else { return false; }
+        }
+        return true;
     }
 
     Bool ready(self) { return self.valid && self.errors.empty(); }
@@ -175,6 +188,27 @@ struct ParsedFiles: Movable {
     Bool current(self, sources.SourceStore& files, source.SourceId file) {
         guard self.units.get(file.index) is .some(unit) else { return false; }
         return unit.revision == files.revision(file);
+    }
+
+    /// 反向回收连续区间。若预检已取得较新版本，直接释放旧区间。
+    Void restore(
+        Self&! self, FileRange file, list.ArrayList<ir.Body>&! bodies, list.ArrayList<ir.Body>&! stack,
+        (CoreUse, ir.Attribute)[]&? names = null
+    ) {
+        assert(bodies.len() == file.start + file.count);
+        if (self.units.has(file.file.index)) {
+            bodies.truncate(file.start);
+            return;
+        }
+        _ unit! = FileRevision(revision = file.revision);
+        if names is .some(candidates) {
+            for name in candidates[file.first..file.end] { unit.names.add(name); }
+        }
+        while bodies.len() > file.start {
+            stack.add(bodies.pop());
+        }
+        while !stack.empty() { unit.bodies.add(stack.pop()); }
+        self.units.set(file.file.index, unit);
     }
 
     /// 并行任务只借用本批源码。按文件号接收，在声明发现顺序中交付。
@@ -202,13 +236,19 @@ struct ParsedFiles: Movable {
     }
 }
 
+/// 物化期间独占被替换的语法，按原输入位置移回。
+struct Original: Movable {
+    Int index;
+    ir.Body body!;
+}
+
 /// 完整声明组保留文件范围、候选和导入凭据。物化覆盖的语法独立保留，供下一轮重新解释。
 struct GroupInputs: Movable {
     Bool track;
     Bool release = false;
-    map.WyHashMap<Int, ir.Body> originals! = map.WyHashMap<Int, ir.Body>();
+    list.ArrayList<Original> originals! = list.ArrayList<Original>();
     Bool local_edits! = true;
-    list.ArrayList<GroupFile> sources_read! = list.ArrayList<GroupFile>();
+    list.ArrayList<FileRange> sources_read! = list.ArrayList<FileRange>();
     list.ArrayList<(CoreUse, ir.Attribute)> names! = list.ArrayList<(CoreUse, ir.Attribute)>();
     list.ArrayList<(syntax.Alias, ir.Location, source.SourceId)> imports!
         = list.ArrayList<(syntax.Alias, ir.Location, source.SourceId)>();
@@ -219,29 +259,20 @@ struct GroupInputs: Movable {
     /// 物化只改变本轮语义输入。长期会话还要保留构建声明和条件表达式的原始所有权。
     Void materialize(Self&! self, list.ArrayList<ir.Body>&! bodies, Int index, ir.Body value) {
         _ original = bodies.replace(index, value);
-        if (self.track) { self.originals.set(index, original); }
+        if (self.track) { self.originals.add(Original(index = index, body = original)); }
     }
 
     /// 释放旧的声明顺序，按文件重新取得语法所有权。入口发现后再核对磁盘版本。
     Void recycle(Self&! self, list.ArrayList<ir.Body>&! bodies, ParsedFiles&! parsed) {
         self.version = null;
+        while !self.originals.empty() {
+            _ original! = self.originals.pop();
+            bodies.set(original.index, original.body$.move());
+        }
         _ stack! = list.ArrayList<ir.Body>();
         while !self.sources_read.empty() {
             _ file = self.sources_read.pop();
-            assert(bodies.len() == file.start + file.count);
-            if (parsed.units.has(file.file.index)) {
-                bodies.truncate(file.start);
-                continue;
-            }
-            _ unit! = FileRevision(revision = file.revision);
-            for name in self.names.slice()[file.first..file.end] { unit.names.add(name); }
-            while bodies.len() > file.start {
-                _ item = bodies.pop();
-                if self.originals.take(bodies.len()) is .some(original) { stack.add(original); }
-                else { stack.add(item); }
-            }
-            while !stack.empty() { unit.bodies.add(stack.pop()); }
-            parsed.units.set(file.file.index, unit);
+            parsed.restore(file, bodies, stack$.mut_ref(), self.names.slice());
         }
     }
 
@@ -440,7 +471,7 @@ async Bool collect_group(
             if (group.track) {
                 group.names.append_all(unit.names.take());
                 if (!library && ops.needs_evaluation(p.ctx$.ref(), bodies$.ref(), start)) { group.local_edits = false; }
-                group.sources_read.add(GroupFile(file = file, revision = files.revision(file),
+                group.sources_read.add(FileRange(file = file, revision = files.revision(file),
                     root = graph.root_file(file), start = start, count = bodies.len() - start,
                     first = first, end = group.names.len(), library = library));
             }
@@ -526,46 +557,12 @@ async Bool collect_group(
     return true;
 }
 
-/// 当前文件的语法归属。函数在提交后连续存入批次输入，只有交接时暂存在文件内。
-struct FileSyntax: Movable {
-    Int revision;
-    Int start! = 0;
-    Int count! = 0;
-    list.ArrayList<ir.Body> aliases! = list.ArrayList<ir.Body>();
-    list.ArrayList<ir.Body> pending! = list.ArrayList<ir.Body>();
-
-    Bool independent(ir.Context& ctx, syntax.FunctionOps ops, FileRevision& unit) {
-        if (!unit.ready() || ops.needs_evaluation(ctx, unit.bodies$.ref())) { return false; }
-        if (!unit.names.empty()) { return false; }
-        for ref item in unit.bodies.slice() {
-            _ root = item.root();
-            if (item.name(root) == ops.function) { continue; }
-            guard item.name(root) == syntax.alias_op(ctx)
-                && syntax.Alias.decode(ctx, item.attrs(root), item.location(root)) is .some(binding)
-                && binding.container == null && (binding.importing() || !binding.flatten(ctx)) else { return false; }
-        }
-        return true;
-    }
-
-    Void accept(Self&! self, syntax.FunctionOps ops, FileRevision unit!) {
-        _ items! = unit.bodies.take();
-        while !items.empty() {
-            _ item = items.pop();
-            if (item.name(item.root()) == ops.function) { self.pending.add(item); }
-            else { self.aliases.add(item); }
-        }
-        self.count = self.pending.len();
-        _ aliases! = self.aliases.take();
-        while !aliases.empty() { self.aliases.add(aliases.pop()); }
-    }
-}
-
 enum Preparation: Copyable { ready, group, failed }
 
 /// 跨编辑保留可达文件的语法。只暂存本轮新解析的文件，绑定和函数失效由语义方言决定。
 public struct FileInputs: Movable {
     GroupInputs? group! = null;
-    map.WyHashMap<Int, FileSyntax> active! = map.WyHashMap<Int, FileSyntax>();
+    map.WyHashMap<Int, FileRange> active! = map.WyHashMap<Int, FileRange>();
     list.ArrayList<ir.Body> current! = list.ArrayList<ir.Body>();
 
     public Int len(self) { return self.current.len(); }
@@ -662,6 +659,7 @@ public struct FileInputs: Movable {
             }
             if !(result is .rebuild) { return null; }
         }
+        self.recycle(parsed$.mut_ref(), requests.symbols_view().scope_count());
         return self.check_group(p, pass.syntax, files, entry, graph, requests, publication,
             diagnostics, parsed$.mut_ref(), release);
     }
@@ -731,10 +729,10 @@ public struct FileInputs: Movable {
             _ file = source.SourceId(requests.declarations().file_at(id)$.some());
             ir.Body[]& items;
             if self.active.get(id) is .some(cached) && cached.revision == files.revision(file) {
-                items = cached.aliases.slice();
+                items = self.current.slice()[cached.start..(cached.start + cached.count)];
             } else {
                 _ unit = units.read(ctx, ops, files, file);
-                if (!FileSyntax.independent(ctx, ops, unit)) { return .group; }
+                if (!unit.independent(ctx, ops)) { return .group; }
                 items = unit.bodies.slice();
             }
             if (!Self.discover(ctx, ops, files, graph, requests, items, queue$.mut_ref(),
@@ -747,7 +745,7 @@ public struct FileInputs: Movable {
             if (diagnostics.empty()) { return .group; }
             return .failed;
         }
-        self.accept(ops, files, requests.symbols_view(), seen$.ref(), units);
+        self.accept(requests.symbols_view(), seen$.ref(), units);
         return .ready;
     }
 
@@ -789,24 +787,15 @@ public struct FileInputs: Movable {
             _ file = source.SourceId(requests.symbols_view().file_at(id)$.some());
             if (graph.root_file(file) != requests.symbols_view().package_root(id)) { return false; }
             guard fresh.units.get(file.index) is .some(next) else { continue; }
-            if (old.count + old.aliases.len() != next.bodies.len()) { return false; }
-            Int alias_index! = 0;
-            Int pos! = old.start;
-            for ref item in next.bodies.slice() {
-                if (item.name(item.root()) != ops.function) {
-                    if (alias_index >= old.aliases.len()
-                        || !old.aliases.ref_at(alias_index).same_structure(item)) { return false; }
-                    alias_index += 1;
-                    continue;
-                }
-                if (pos >= old.start + old.count) { return false; }
-                if (!self.current.ref_at(pos).same_structure(item)) {
-                    positions.add(pos);
-                    input.add(item);
-                }
-                pos += 1;
+            if (old.count != next.bodies.len()) { return false; }
+            for Int i in 0..old.count {
+                _ item = next.bodies.ref_at(i);
+                _ position = old.start + i;
+                if (self.current.ref_at(position).same_structure(item)) { continue; }
+                if (item.name(item.root()) != ops.function) { return false; }
+                positions.add(position);
+                input.add(item);
             }
-            if (pos != old.start + old.count) { return false; }
         }
         return requests.prepare_body_edits(ctx, resolution, ops, self.current$.ref(), positions.slice(),
             input$.ref(), imports = imports);
@@ -827,9 +816,7 @@ public struct FileInputs: Movable {
             roots.add(if seen.has(id) { graph.root_file(file) } else { null });
             if (!seen.has(id)) { continue; }
             if fresh.units.get(file.index) is .some(parsed) {
-                for ref item in parsed.bodies.slice() {
-                    if (item.name(item.root()) == ops.function) { ordered.add(item); }
-                }
+                for ref item in parsed.bodies.slice() { ordered.add(item); }
             } else {
                 _ prior = self.active.get(id)$.some();
                 for Int i in 0..prior.count { ordered.add(self.current.ref_at(prior.start + i)); }
@@ -841,35 +828,32 @@ public struct FileInputs: Movable {
             };
     }
 
+    /// 每个文件占据连续的语法区间，导入和函数始终按原序归还到同一个文件版本。
+    Void recycle(Self&! self, ParsedFiles&! parsed, Int count) {
+        if (self.active.empty()) { return; }
+        Int cursor! = count;
+        _ stack! = list.ArrayList<ir.Body>();
+        while cursor > 0 {
+            cursor -= 1;
+            guard self.active.get(cursor) is .some(file) else { continue; }
+            parsed.restore(file$.get(), self.current$.mut_ref(), stack$.mut_ref());
+        }
+        self.active = map.WyHashMap<Int, FileRange>();
+    }
+
     Void accept(
-        Self&! self, syntax.FunctionOps ops, sources.SourceStore& files, sema.symbols.Symbols& names,
-        map.WyHashMap<Int, Bool>& seen, ParsedFiles&! fresh
+        Self&! self, sema.symbols.Symbols& names, map.WyHashMap<Int, Bool>& seen, ParsedFiles&! fresh
     ) {
         if (fresh.units.empty() && self.active.len() == seen.len()) { return; }
         _ count = names.scope_count();
-        Int cursor! = count;
-        while cursor > 0 {
-            cursor -= 1;
-            guard self.active.get_mut(cursor) is .some(file) else { continue; }
-            if (!seen.has(cursor) || fresh.units.has(names.file_at(cursor)$.some())) {
-                self.current.truncate(file.start);
-                continue;
-            }
-            while self.current.len() > file.start { file.pending.add(self.current.pop()); }
-        }
-        _ active! = map.WyHashMap<Int, FileSyntax>();
+        self.recycle(fresh, count);
         for Int id in 0..count {
             if (!seen.has(id)) { continue; }
-            _ source_id = names.file_at(id)$.some();
-            FileSyntax file!;
-            if fresh.units.take(source_id) is .some(unit) {
-                file = FileSyntax(revision = files.revision(source.SourceId(source_id)));
-                file.accept(ops, unit);
-            } else { file = self.active.take(id)$.some(); }
-            file.start = self.current.len();
-            while !file.pending.empty() { self.current.add(file.pending.pop()); }
-            active.set(id, file);
+            _ file = source.SourceId(names.file_at(id)$.some());
+            _ unit! = fresh.units.take(file.index)$.some();
+            self.active.set(id, FileRange(file = file, revision = unit.revision, root = names.package_root(id),
+                start = self.current.len(), count = unit.bodies.len()));
+            self.current.append_all(unit.bodies.take());
         }
-        self.active = active;
     }
 }
