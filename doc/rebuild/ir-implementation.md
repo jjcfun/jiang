@@ -45,7 +45,7 @@ PassManager 负责已接入的转换，Pass 沿用调用方的域。
 [函数任务测试](../../test/compiler/ir/framework/run/function_tasks.jiang)在保留函数集合的会话中启用依赖记录。
 [FunctionPass](../../src/compiler/dialect/jiang/sema/functions.jiang)提取直接调用、取函数地址和构造操作使用的签名。
 [转换任务](../../src/compiler/rebuild/stages.jiang)交回函数体和读取凭据。提交时请求表复核输入并登记反向依赖。
-[刷新入口](../../src/compiler/rebuild/evaluations.jiang)按源码顺序对失效区间执行原有转换与所有权检查，
+[刷新入口](../../src/compiler/rebuild/revisions.jiang)按源码顺序对失效区间执行原有转换与所有权检查，
 在原位置替换函数。独立编译默认不记录跨版本依赖。
 
 测试中 `f` 调用 `g`，`h` 独立。修改 `g` 的正文字面量后只重算 `g`，修改形参名后重算 `f` 和 `g`，
@@ -91,7 +91,7 @@ PassManager 负责已接入的转换，Pass 沿用调用方的域。
 选择包入口时传入清单文件，令 [Graph](../../src/compiler/rebuild/package_graph.jiang) 检查本轮依赖图。
 清单头和已检查的字段按版本复用。目录向上查找只跨轮保留词法父目录的清单编号，
 每轮重新检查清单是否存在和导入的真实路径。目录边界的命中和未命中只缓存到本轮结束。
-每轮临时收集包根和导入目标，交给 `revise_sources` 与声明一同预检和提交。已绑定路径仍由语义方言维护。
+每轮临时收集包根和导入目标。输入结构稳定时复用 `prepare_body_edits`，结构变化时由 `revise_sources` 预检并提交。已绑定路径由语义方言维护。
 `refresh_bodies` 复用普通函数转换和所有权检查。命令行单次编译无需创建 FileInputs。
 [文件增量测试](../../test/compiler/ir/framework/run/file_inputs.jiang) 对照冷编译的函数 IR 和错误位置，
 覆盖循环导入、撤回错误依赖、重新导入、同名函数替换导入和清除编辑器覆盖后恢复磁盘内容。
@@ -116,7 +116,7 @@ PassManager 负责已接入的转换，Pass 沿用调用方的域。
 
 [隐式预导入](../../src/compiler/rebuild/inputs.jiang)的候选来自解析器已扫描的标识符。判定遮蔽时使用
 本轮完整声明。涉及核心模块的检查复用正式入口的可达性、按需转换和所有权检查。
-输入未变时可直接复用整个声明组。只改独立函数正文时，[重新转换](../../src/compiler/rebuild/evaluations.jiang)
+输入未变时可直接复用整个声明组。只改独立函数正文时，[重新转换](../../src/compiler/rebuild/revisions.jiang)
 使用原有的语义和所有权 Pass，按符号定位结果，不假定发布顺序与源码一致。
 声明或预导入规则变化、需要重新求值或更新跨函数约束时，保留 Context 和目标配置，重新收集并检查。
 

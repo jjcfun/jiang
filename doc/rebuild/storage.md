@@ -18,6 +18,9 @@ flowchart TD
     R --> Q["RequestManager 句柄"]
     C --> S["signatures.Requests.index · 源码绑定图与声明索引"]
     C --> O["Publication · Isolated&lt;Functions&gt; 与调用图"]
+    D["revisions · 本轮变更位置与待检语法"] -.借用.-> F
+    D -.声明预检.-> S
+    D -.检查与替换.-> O
     W["函数任务 · 私有 Body、分析、诊断"] -.读取.-> F
     W -.查询.-> S
     W -.查询与发布.-> G
@@ -79,14 +82,24 @@ flowchart TD
 `--artifact-cache-dir <同一初始空目录> --check test/compiler/ir/framework/run/isolated.jiang`，首次通过，第二次报
 `binary_operand_type_mismatch`。这是过渡编译器的检查结果，不能据此判断重建版的增量复用是否正确。
 
+## 一轮编辑的数据边界
+
+[FileInputs](../../src/compiler/rebuild/inputs.jiang) 比较文件版本、包根、别名和候选名。
+[sema](../../src/compiler/dialect/jiang/sema/signatures.jiang) 核对导入目标和声明头，决定撤回哪些请求。
+[revisions](../../src/compiler/rebuild/revisions.jiang) 只在本轮收集变更，复用函数转换和提交入口。
+
+- 普通函数按依赖失效的槽位重算，含上轮检查失败的空位。
+- 预导入组可能附带按需加载的定义。变更函数先提交到临时集合，核对符号和依赖顺序后再替换。临时集合只存新结果，不复制旧集合。
+- 文件加载器不持有第二份已绑定导入表。普通批次当前在声明锁内顺序核对直接导入，代价随解析图增长。后续应优先复用可重建的导入索引，避免为每次正文编辑扫描整图。
+
 ## 优先调整
 
 | 顺序 | 实际问题与风险 | 建议与验收 |
 | --- | --- | --- |
-| 1 | 普通编辑运行 `revise_sources`，预导入组由 `GroupInputs.recheck` 另行比较、检查和替换。新增声明种类需要同步修改两处 | 预导入只发现依赖与入口。两条路径共用声明差异、失效和提交。对照冷编译，检查未改调用方的 Body 身份及失败恢复 |
+| 1 | 独立函数已共用正文预检、请求失效和批次转换。普通批次按槽位更新，预导入组仍按符号核对。声明结构变化还会触发整组检查 | 扩展依赖记录到按需定义与跨函数约束。对照冷编译，检查未改调用方的 Body 身份及失败恢复 |
 | 2 | [shifted_header](../../src/compiler/dialect/jiang/syntax/syntax.jiang) 逐类遍历类型、维度、字段、字面量及参数。位置与语义编码耦合，新增语法容易漏比 | 由语法编码统一标识位置。复用声明时核对语义和可重定位性，单独更新位置。覆盖嵌套类型、参数改名、默认值、相同长度替换和诊断 |
 | 3 | 源码图、解析图和类型匹配各有手工维护的索引。仅清空 AnalysisManager 不能证明这些索引都可恢复 | 逐项列出来源操作和重建入口，先做清空再恢复的等价测试。方言保留类型规则，通用设施只管失效与生命周期 |
-| 4 | `Functions` 混放已发布定义和等待队列。`evaluations.Requests` 同时承担初值、声明准备、依赖推进、批次提交与增量重检 | 按生命周期分离任务工作区和跨轮结果。求值只拥有求值状态，PassManager 执行步骤，RequestManager 管理依赖。验证任务取消后不会遗留待提交定义 |
+| 4 | `Functions` 混放已发布定义和等待队列。`evaluations.Requests` 同时承担初值、声明准备、依赖推进与批次提交 | 按生命周期分离任务工作区和跨轮结果。求值只拥有求值状态，PassManager 执行步骤，RequestManager 管理依赖。验证任务取消后不会遗留待提交定义 |
 | 5 | `RegistryHandle` 手写引用计数、裸指针和释放。Context 的页存储也有独立的底层内存操作。长期编辑下追加量未知 | 先核对求值帧持有共享句柄的必要性，再决定是否改用借用或通用共享所有者。测量连续编辑后的页数、存活记录、空槽和峰值内存，再决定回收策略 |
 
 ### 更改一个函数的验收路径

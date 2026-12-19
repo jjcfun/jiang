@@ -17,6 +17,7 @@ alias diagnostic = import "../diagnostic.jiang";
 alias list = import "../support/list.jiang";
 alias packages = import "./package_graph.jiang";
 alias stages = import "./stages.jiang";
+alias revisions = import "./revisions.jiang";
 alias evaluations = import "./evaluations.jiang";
 alias convert = import "./convert.jiang";
 
@@ -191,48 +192,32 @@ struct GroupInputs: Movable {
         return true;
     }
 
-    /// 先预检所有文件。声明身份、候选名或导入改变时仍由完整收集决定作用域。
-    async Int? recheck(
-        Self&! self, convert.Pipeline& p, sema.functions.FunctionPass& pass, sources.SourceStore& files,
-        sema.signatures.Requests&! requests, stages.Publication&! output, list.ArrayList<ir.Body>&! previous,
-        Int[]& changed
+    /// 预导入只核对候选和文件范围。差异、语义失效和发布由编辑流程处理。
+    Bool read_changes(
+        self, ir.Context& ctx, syntax.FunctionOps ops, sources.SourceStore& files, Int[]& changed,
+        list.ArrayList<ir.Body>& previous, revisions.Edits&! edits
     ) {
         _ errors! = diagnostic.DiagnosticStore();
-        _ input! = list.ArrayList<ir.Body>();
-        _ positions! = list.ArrayList<Int>();
-        _ symbols! = list.ArrayList<ir.Symbol>();
-        _ ctx = p.ctx$.ref();
         for index in changed {
             _ old = self.sources_read.get(index);
-            _ unit! = parser.ParsedFile(ctx, pass.syntax, old.file.index, files.get(old.file).text[..]);
+            _ unit! = parser.ParsedFile(ctx, ops, old.file.index, files.get(old.file).text[..]);
             _ items! = list.ArrayList<ir.Body>();
             if (!unit.publish(errors$.mut_ref(), items$.mut_ref()) || !errors.empty() || items.len() != old.count
-                || pass.syntax.needs_evaluation(ctx, items$.ref())) { return null; }
+                || ops.needs_evaluation(ctx, items$.ref())) { return false; }
             _ names! = list.ArrayList<ir.Attribute>();
             candidates(ctx, unit.stream$.ref(), names$.mut_ref());
-            if (names.len() != old.end - old.first) { return null; }
-            for Int i in 0..names.len() { if (names.get(i) != self.names.get(old.first + i)) { return null; } }
-            while !items.empty() {
-                _ item = items.pop();
-                _ pos = old.start + items.len();
-                if (previous.ref_at(pos).same_structure(item$.ref())) { continue; }
-                positions.add(pos);
-                input.add(item);
-            }
+            if (names.len() != old.end - old.first) { return false; }
+            for Int i in 0..names.len() { if (names.get(i) != self.names.get(old.first + i)) { return false; } }
+            edits.add_file(previous, old.start, items);
         }
-        if (!input.empty()) {
-            if (!requests.prepare_body_edits(ctx, p.resolution$.ref(), pass.syntax, previous, positions.slice(),
-                input$.ref(), symbols$.mut_ref())) { return null; }
-            if (!evaluations.Requests.recheck_isolated(p, pass, input$.ref(), output, requests, symbols.slice())) {
-                return null;
-            }
-            while !input.empty() { previous.set(positions.pop(), input.pop()); }
-        }
+        return true;
+    }
+
+    Void accept(Self&! self, sources.SourceStore& files, Int[]& changed) {
         for index in changed {
             _ file = self.sources_read.get(index).file;
             self.sources_read.mut_ref_at(index).revision = files.revision(file);
         }
-        return symbols.len();
     }
 }
 
@@ -512,8 +497,12 @@ public struct FileInputs: Movable {
             _ changed! = list.ArrayList<Int>();
             if (prior.current(p.ctx$.mut_ref(), pass.syntax, files, graph, entry, p.resolution$.ref(), changed$.mut_ref())) {
                 if (changed.empty()) { return 0; }
-                if prior.recheck(p$.ref(), pass, files, requests, publication, self.current$.mut_ref(), changed.slice())
-                    is .some(count) { return count; }
+                _ edits! = revisions.Edits();
+                if prior.read_changes(p.ctx$.ref(), pass.syntax, files, changed.slice(), self.current$.ref(), edits$.mut_ref())
+                    && edits.apply(p$.ref(), pass, requests, publication, self.current$.mut_ref()) is .some(count) {
+                    prior.accept(files, changed.slice());
+                    return count;
+                }
                 prior.version = null;
             }
             // 核对旧边可能进入已删除或错误的目录模块，下一次发现必须从入口重新出发。
@@ -546,7 +535,7 @@ public struct FileInputs: Movable {
                 return self.check_group(p, pass.syntax, files, entry, graph, requests, publication, diagnostics);
             }
         }
-        return evaluations.Requests.refresh_bodies(p, pass, self.current$.ref(), publication, requests, diagnostics);
+        return revisions.refresh_bodies(p, pass, self.current$.ref(), publication, requests, diagnostics);
     }
 
     /// 核心模块含扩展与泛型方法。完整组走正式的声明收集、按需转换与所有权检查。
@@ -654,6 +643,37 @@ public struct FileInputs: Movable {
         return true;
     }
 
+    /// 文件顺序、包根、别名与导入目标稳定时，只交付变动的语法。结构变化仍走整组预检。
+    async Bool revise_bodies(
+        self, ir.Context& ctx, sema.Resolution& resolution, syntax.FunctionOps ops,
+        sema.signatures.Requests&! requests, packages.Graph& graph, Int count,
+        map.WyHashMap<Int, Bool>& seen, map.WyHashMap<Int, FileSyntax>& fresh, sema.symbols.Import[]& imports
+    ) {
+        if (self.active.empty() || self.active.len() != seen.len()) { return false; }
+        _ positions! = list.ArrayList<Int>();
+        _ input! = list.ArrayList<ir.Body&>();
+        for Int id in 0..count {
+            if (!seen.has(id)) { continue; }
+            guard self.active.get(id) is .some(old) else { return false; }
+            _ file = source.SourceId(requests.symbols_view().file_at(id)$.some());
+            if (graph.root_file(file) != requests.symbols_view().package_root(id)) { return false; }
+            guard fresh.get(id) is .some(next) else { continue; }
+            if (old.count != next.count || old.aliases.len() != next.aliases.len()) { return false; }
+            for Int i in 0..old.aliases.len() {
+                if (!old.aliases.ref_at(i).same_structure(next.aliases.ref_at(i))) { return false; }
+            }
+            for Int i in 0..old.count {
+                _ pos = old.start + i;
+                _ item = next.pending.ref_at(old.count - i - 1);
+                if (self.current.ref_at(pos).same_structure(item)) { continue; }
+                positions.add(pos);
+                input.add(item);
+            }
+        }
+        return requests.prepare_body_edits(ctx, resolution, ops, self.current$.ref(), positions.slice(),
+            input$.ref(), imports = imports);
+    }
+
     /// 模块编号决定批次顺序。提交前只借用新旧函数，名字冲突时之前的语法和产物保持有效。
     async Bool revise(
         self, ir.Context& ctx, sema.Resolution& resolution, syntax.FunctionOps ops, sema.signatures.Requests&! requests, packages.Graph& graph, Int count,
@@ -661,6 +681,7 @@ public struct FileInputs: Movable {
         sema.symbols.Import[]& imports, (syntax.Alias, ir.Location)[]& aliases,
         diagnostic.DiagnosticStore&! diagnostics
     ) {
+        if (self.revise_bodies(ctx, resolution, ops, requests, graph, count, seen, fresh, imports)) { return true; }
         _ ordered! = list.ArrayList<ir.Body&>();
         _ roots! = list.ArrayList<Int?>(count);
         for Int id in 0..count {

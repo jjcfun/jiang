@@ -1663,6 +1663,24 @@ public struct Requests: Movable, Sendable {
         }
     }
 
+    /// 身份匹配后只比较声明头。正文变化不应撤回调用方观察的签名。
+    Bool retains_signature(
+        ir.Context& ctx, source.FunctionOps ops, ir.Body& old, ir.Body& next, Bool same_header
+    ) {
+        _ before = old.location(old.root());
+        _ after = next.location(next.root());
+        if (before.source != after.source || before.length != after.length) { return false; }
+        if (before.start == after.start) { return same_header; }
+        return ops.shifted_header(ctx, old, next);
+    }
+
+    Void invalidate_body(
+        ir.Context& ctx, declarations.Ops tasks, ir.Symbol symbol, list.ArrayList<ir.Attribute>&! keys
+    ) {
+        keys.add(tasks.syntax_key(ctx, symbol));
+        keys.add(tasks.body_key(ctx, symbol));
+    }
+
     /// 一次更新可同时更改导入和函数。输入借用未修改的语法与新解析的语法，成功后由加载方移交所有权。
     public async Bool@Issue revise_sources(
         Self&! self, ir.Context& ctx, members.Resolution& resolution, source.FunctionOps ops,
@@ -1721,18 +1739,13 @@ public struct Requests: Movable, Sendable {
             _ same_root = roots == null || roots$.some()[old.owner] == names.package_root(old.owner);
             if (same_root && i < input.len() && symbol == all.get(i).symbol
                 && (item.root() == input.get(i).root() || item.same_structure(input.get(i)))) { continue; }
-            keys.add(tasks.syntax_key(ctx, symbol));
-            keys.add(tasks.body_key(ctx, symbol));
+            Self.invalidate_body(ctx, tasks, symbol, keys$.mut_ref());
             if (same_root && i < input.len() && symbol == all.get(i).symbol) {
-                _ loc = all.get(i).location;
                 _ replacement = input.get(i);
-                if (loc.source == old.location.source && loc.length == old.location.length) {
-                    if (loc.start == old.location.start
-                        && names.same_header(symbol, replacement.attrs(replacement.root()))) { continue; }
-                    if (ops.shifted_header(ctx, item, replacement)) {
-                        shifted.add(all.get(i));
-                        continue;
-                    }
+                if (Self.retains_signature(ctx, ops, item, replacement,
+                    names.same_header(symbol, replacement.attrs(replacement.root())))) {
+                    if (all.get(i).location.start != old.location.start) { shifted.add(all.get(i)); }
+                    continue;
                 }
             }
             removed.set(symbol.index, true);
@@ -1756,8 +1769,7 @@ public struct Requests: Movable, Sendable {
             keys.add(tasks.lookup_key(ctx, header.family(ctx)));
             if (removed.has(symbol.index)) { continue; }
             if (names.primary(symbol, header.owner) && !removed.has(names.original(symbol).index)) { return false; }
-            keys.add(tasks.syntax_key(ctx, symbol));
-            keys.add(tasks.body_key(ctx, symbol));
+            Self.invalidate_body(ctx, tasks, symbol, keys$.mut_ref());
             keys.add(tasks.signature_key(ctx, symbol));
         }
         if aliases is .some(batch) && batch.length != 0 {
@@ -1852,28 +1864,35 @@ public struct Requests: Movable, Sendable {
     /// 按旧语法位置确认每个声明的身份，整批预检后同步绑定和签名操作的位置。
     public async Bool prepare_body_edits(
         Self&! self, ir.Context& ctx, members.Resolution& resolution, source.FunctionOps ops,
-        list.ArrayList<ir.Body>& previous, Int[]& positions, list.ArrayList<ir.Body>& input,
-        list.ArrayList<ir.Symbol>&! symbols
+        list.ArrayList<ir.Body>& previous, Int[]& positions, list.ArrayList<ir.Body&>& input,
+        list.ArrayList<ir.Symbol>&!? targets = null, symbols.Import[]&? imports = null
     ) {
+        if (positions.length != input.len()) { return false; }
+        if imports is .some(batch) && batch.length != 0 && !resolution.with_declarations<Bool>({ [ctx, batch] data =>
+            data.paths.same_imports(ctx, data.graph.body$.ref(), batch)
+        }) { return false; }
         _ changes! = list.ArrayList<headers.Change>();
         for Int i in 0..input.len() {
             _ old = previous.ref_at(positions[i]);
             _ loc = old.location(old.root());
-            _ item = input.ref_at(i);
+            _ item = input.get(i);
             _ names = self.index.names$.ref();
             guard old.name(old.root()) == ops.function && item.name(item.root()) == ops.function
                 && ops.header(ctx, old) is .some(method) && names.module_at(loc) is .some(owner)
                 && names.definition(ctx, names.scope_at(owner), ctx.attribute_name(method.name)) is .some(symbol)
+                && names.same_header(symbol, old.attrs(old.root()))
                 && self.plan_change(ctx, ops, symbol, item) is .some(change)
                 && change.next.symbol == symbol else { return false; }
-            if (change.signature && !ops.shifted_header(ctx, old, item)) { return false; }
-            if (change.location) {
-                changes.add(headers.Change(old = symbol, next = change.next, signature = false,
-                    location = true, syntax = change.syntax));
-            }
-            symbols.add(symbol);
+            if (!Self.retains_signature(ctx, ops, old, item, !change.signature)) { return false; }
+            // 即使声明位置未变，也要撤回该正文的观察凭据。
+            changes.add(headers.Change(old = symbol, next = change.next, signature = false,
+                location = change.location, syntax = change.syntax));
         }
-        return self.apply_changes(ctx, resolution, changes.slice());
+        if (!self.apply_changes(ctx, resolution, changes.slice())) { return false; }
+        if targets$.move() is .some(out) {
+            for change in changes.slice() { out.add(change.old); }
+        }
+        return true;
     }
 
     @life(return: item)
@@ -1906,14 +1925,15 @@ public struct Requests: Movable, Sendable {
         _ removed! = map.WyHashMap<Int, Bool>();
         _ targets! = map.WyHashMap<Int, Bool>();
         _ tasks = resolution.ops;
+        Bool declarations_changed! = false;
         for change in changes {
             _ old = change.old;
             _ target = change.next.symbol;
             if (removed.has(old.index) || targets.has(target.index)) { return false; }
             removed.set(old.index, true);
             targets.set(target.index, true);
-            keys.add(tasks.syntax_key(ctx, old));
-            keys.add(tasks.body_key(ctx, old));
+            Self.invalidate_body(ctx, tasks, old, keys$.mut_ref());
+            if (change.signature || change.location) { declarations_changed = true; }
             if (change.signature) { keys.add(tasks.signature_key(ctx, old)); }
             if (old != target) {
                 keys.add(tasks.lookup_key(ctx, old));
@@ -1925,9 +1945,10 @@ public struct Requests: Movable, Sendable {
             if (removed.has(target.index)) { continue; }
             if (self.index.names.available(ctx, ctx.scope(target), ctx.symbol_name(target)) == null) { return false; }
             keys.add(tasks.signature_key(ctx, target));
-            keys.add(tasks.body_key(ctx, target));
-            keys.add(tasks.syntax_key(ctx, target));
+            Self.invalidate_body(ctx, tasks, target, keys$.mut_ref());
         }
+        // 纯正文编辑没有绑定写入。保留已有声明索引，不进入解析图临界区。
+        if (!declarations_changed) { return resolution.shared.update(keys.slice(), { => true }); }
         return resolution.shared.update(keys.slice(), { [ref! self, ctx, resolution, changes, ref removed] =>
             if (!resolution.with_declarations<Bool>({ [ctx, changes, removed] data =>
                 data.graph.revise_signatures(ctx, changes, removed)
