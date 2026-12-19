@@ -30,6 +30,22 @@ PassManager 负责已接入的转换，Pass 沿用调用方的域。
 三个名称相近的对象有不同职责。`sema.signatures.Requests` 提供语义查询，`evaluations.Requests` 管理求值根与结果，
 `ir.RequestManager` 管理跨任务协作。前两者仍有调度逻辑待迁移。
 
+### 数据表的持有关系
+
+[Driver](../../src/compiler/rebuild/driver.jiang) 创建输入和转换环境，[编译流程](../../src/compiler/rebuild/pipeline.jiang)
+按需创建其余对象。命令行每次编译结束后释放会话。增量调用者跨轮保留输入、转换环境、语义查询和函数发布结果。
+
+| 持有者 | 保存的数据 | 访问和更新 |
+| --- | --- | --- |
+| [SourceStore](../../src/compiler/source/store.jiang) 和 [packages.Graph](../../src/compiler/rebuild/package_graph.jiang) | 文件身份、正文、覆盖、版本，包清单和依赖 | 编辑时独占，包边界和导入目标每轮核对 |
+| [convert.Pipeline](../../src/compiler/rebuild/convert.jiang) 的 [ctx](../../src/compiler/ir/schema.jiang) | 方言注册、操作签名、符号身份、类型和属性驻留 | 会话共享，按表同步写入 |
+| [sema.signatures.Requests.index](../../src/compiler/dialect/jiang/sema/signatures.jiang) | [源码绑定图](../../src/compiler/dialect/jiang/sema/symbols.jiang)、作用域、函数头、类型别名、Trait 与导入计划 | 批次内共享读，汇合后更新 |
+| [Pipeline.resolution](../../src/compiler/dialect/jiang/sema/members.jiang) | 解析声明图、扩展、约束、类型匹配，另持有 [shared](../../src/compiler/ir/requests.jiang) 请求表句柄 | 声明和请求分别同步，等待时释放锁 |
+| 各声明图及 Pass 的 [AnalysisManager](../../src/compiler/ir/analysis.jiang) | 作用域查找索引和控制流分析 | 随对应 IR 失效，可重建 |
+| [ir.Body](../../src/compiler/ir/body.jiang) | 操作实例、区域、块、值、使用关系及属性句柄数组 | 改写由单个任务独占，定义图和函数体各有存储 |
+| [FileInputs](../../src/compiler/rebuild/inputs.jiang) 和 [stages.Publication](../../src/compiler/rebuild/stages.jiang) | 增量语法、输入版本，已检查函数、发布位置和调用图 | 按依赖替换。单轮检查可以释放已完成的函数 |
+| [evaluations.Requests](../../src/compiler/rebuild/evaluations.jiang) | 求值根、结果与初值索引 | 随当前求值流程创建和释放 |
+
 ### P2 局部失效
 
 [交错测试](../../test/compiler/ir/framework/run/revisions.jiang)在两批读取之间改名，验证外层索引仍可用、内层查找更新且旧凭据不能提交。
