@@ -96,7 +96,8 @@ PassManager 负责已接入的转换，Pass 沿用调用方的域。
 清单头和已检查的字段按版本复用。目录向上查找只跨轮保留词法父目录的清单编号，
 每轮重新检查清单是否存在和导入的真实路径。目录边界的命中和未命中只缓存到本轮结束。
 每轮临时收集包根和导入目标。输入结构稳定时复用 `prepare_body_edits`，结构变化时由 `revise_sources` 预检并提交。已绑定路径由语义方言维护。
-`refresh_bodies` 复用普通函数转换和所有权检查。命令行单次编译无需创建 FileInputs。
+[编辑计划](../../src/compiler/rebuild/revisions.jiang)区分输入序号和发布位置。普通文件和预导入组均先检查变化的函数，
+再由 `FunctionBatch.install` 写回目标位置。命令行单次编译无需创建 FileInputs。
 [文件增量测试](../../test/compiler/ir/framework/run/file_inputs.jiang) 对照冷编译的函数 IR 和错误位置，
 覆盖循环导入、撤回错误依赖、重新导入、同名函数替换导入和清除编辑器覆盖后恢复磁盘内容。
 包入口用例按文件身份比较模块限定名，覆盖依赖改指、包根切换、预检失败恢复和清空索引后的包根重建。

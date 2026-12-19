@@ -304,7 +304,6 @@ Outcome failure(ir.Context& ctx, sema.signatures.Issue issue) {
 /// 签名成功后，函数体因布局挂起时仍复用签名和访问分析。
 public struct Conversion: Movable, Sendable {
     public Int index;
-    public Bool replaced! = false;
     public sema.signatures.Declaration? signature! = null;
     public sema.access.Uses uses! = sema.access.Uses();
     list.ArrayList<ir.RequestObservation> inputs! = list.ArrayList<ir.RequestObservation>();
@@ -447,8 +446,10 @@ public struct Publication: Movable {
     public sema.applications.CallGraph calls! = sema.applications.CallGraph();
     isolation.Isolated<FunctionBatch> data!;
 
-    public init(self, Bool retain) {
-        self.data = isolation.Isolated<FunctionBatch>(FunctionBatch(results = Functions(retain = retain)));
+    public init(self, Bool retain, Bool staging = false) {
+        _ batch! = FunctionBatch(results = Functions(retain = retain));
+        if (staging) { batch.checks.reads = list.ArrayList<list.ArrayList<ir.RequestObservation>>(); }
+        self.data = isolation.Isolated<FunctionBatch>(batch);
     }
 
     @life(return: action.r)
@@ -492,7 +493,7 @@ public struct Publication: Movable {
                 report(diagnostics, issue.location, "invalid_ownership", "invalid ownership IR")
             };
         if (!ok) {
-            if (requests.incremental) {
+            if (requests.incremental && !self.access<Bool>({ data => data.checks.reads != null })) {
                 _ symbol = func.symbol(p.ctx$.ref(), item.body.attrs(item.body.root())[0])$.some();
                 self.access<Void>({ [symbol] data => data.results.loaded.remove(symbol.index); });
                 ir.Attribute[1] keys = [p.resolution.ops.body_key(p.ctx$.ref(), symbol)];
@@ -533,6 +534,12 @@ public struct Publication: Movable {
         self.calls = sema.applications.CallGraph();
         return .constraints(sema.signatures.Constraints());
     }
+}
+
+/// 本轮语法数组的序号与持久结果的位置分别确定，二者只在简单的连续声明中相同。
+public struct Edit: Copyable {
+    public Int input;
+    public Int slot;
 }
 
 /// 跨轮保留的函数结果。槽位保持源码或按需加载顺序，调用方只按符号定位已提交定义。
@@ -595,22 +602,36 @@ public struct Functions: Movable {
         return true;
     }
 
-    /// 混合声明组中，源码位置和发布位置并不等价。仅替换无需更新调用图和附属定义的函数。
-    Bool replace_isolated(
-        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, ir.Symbol[]& symbols, Self&! updates
-    ) {
-        if (updates.len() != symbols.length) {
-            return false;
+    /// 预导入组的语法已压缩到变更项，按原符号找到实际发布位置。
+    public Bool select_edits(self, ir.Symbol[]& symbols, list.ArrayList<Edit>&! edits) {
+        if (!self.retain || !edits.empty()) { return false; }
+        for Int i in 0..symbols.length {
+            guard self.loaded.get(symbols[i].index) is .some(slot) else { return false; }
+            edits.add(Edit(input = i, slot = slot$.get()));
         }
+        return true;
+    }
+
+    /// 已撤回的槽可以接收新声明。仍有旧结果的槽必须保留签名及按需定义的加载顺序。
+    Bool accepts(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, Edit[]& edits, Self& updates
+    ) {
+        if (updates.items.len() != edits.length || updates.loaded.len() != edits.length) { return false; }
         Bool changed! = false;
-        for symbol in symbols {
-            guard self.loaded.get(symbol.index) is .some(slot)
-                && updates.loaded.get(symbol.index) is .some(next)
-                && self.items.get(slot$.get()) is .some(old) && updates.items.get(next$.get()) is .some(fresh)
-                && old.direct && fresh.direct && old.isolated && fresh.isolated
-                && !old.review(p.resolution$.ref(), symbol) && !fresh.review(p.resolution$.ref(), symbol)
-                && old.body.attrs(old.body.root())[0] == fresh.body.attrs(fresh.body.root())[0]
+        for Int i in 0..edits.length {
+            _ slot = edits[i].slot;
+            guard slot >= 0 && slot < self.count && updates.items.get(i) is .some(fresh) && fresh.direct
+                && func.symbol(p.ctx$.ref(), fresh.body.attrs(fresh.body.root())[0]) is .some(symbol)
                 else { return false; }
+            guard self.items.get(slot) is .some(old) else {
+                guard requests.incremental && !self.loaded.has(symbol.index)
+                    && requests.symbols_view().header(symbol) is .some(header)
+                    && header.index == slot else { return false; }
+                continue;
+            }
+            if (requests.incremental || !old.direct || !old.isolated || !fresh.isolated
+                || old.review(p.resolution$.ref(), symbol) || fresh.review(p.resolution$.ref(), symbol)
+                || old.body.attrs(old.body.root())[0] != fresh.body.attrs(fresh.body.root())[0]) { return false; }
             if (!changed) {
                 _ before = self.demanded(p, requests, old);
                 _ after = self.demanded(p, requests, fresh);
@@ -619,15 +640,15 @@ public struct Functions: Movable {
         }
         if (changed) {
             _ before = self.demand_order(p, requests, null);
-            _ after = self.demand_order(p, requests, updates$.ref());
+            _ after = self.demand_order(p, requests, updates);
             if (!Self.same_order(before.slice(), after.slice())) { return false; }
         }
-        for symbol in symbols {
-            _ slot = self.loaded.get(symbol.index)$.some()$.get();
-            _ next = updates.loaded.get(symbol.index)$.some()$.get();
-            self.items.set(slot, updates.take(next));
-        }
         return true;
+    }
+
+    Void put(Self&! self, Int slot, ir.Symbol symbol, Function item) {
+        self.items.set(slot, item);
+        self.loaded.set(symbol.index, slot);
     }
 
     public Function snapshot(self, ir.Context& ctx, Int index) {
@@ -645,13 +666,13 @@ public struct Functions: Movable {
     /// 只在上一轮检查汇合后使用。每个输入对应一个独立函数，保留原有发射顺序和未失效的函数体。
     public Bool begin_revision(
         Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
-        syntax.FunctionOps ops, list.ArrayList<ir.Body>& input, list.ArrayList<Int>&! changed
+        syntax.FunctionOps ops, list.ArrayList<ir.Body>& input, list.ArrayList<Edit>&! changed
     ) {
         if (!requests.incremental || !self.retain || !changed.empty()) { return false; }
         for Int i in 0..self.count {
             // 上一次所有权检查失败时没有可发布的函数体，必须再次检查这个位置。
             guard self.items.get(i) is .some(item) else {
-                if (i < input.len()) { changed.add(i); }
+                if (i < input.len()) { changed.add(Edit(input = i, slot = i)); }
                 continue;
             }
             guard item.version is .some(version) && item.direct && !item.generic
@@ -666,7 +687,7 @@ public struct Functions: Movable {
                 && method.container == null && method.default_kind == .absent else { return false; }
             _ signature = item.body.attrs(item.body.root())[0];
             _ old = func.symbol(p.ctx$.ref(), signature)$.some();
-            if (!p.resolution.shared.current(version)) { changed.add(i); continue; }
+            if (!p.resolution.shared.current(version)) { changed.add(Edit(input = i, slot = i)); continue; }
             guard requests.symbols_view().header(old) is .some(header)
                 && header.index == i && header.method.name == method.name else { return false; }
         }
@@ -677,11 +698,11 @@ public struct Functions: Movable {
             self.loaded.remove(func.symbol(p.ctx$.ref(), body.attrs(body.root())[0])$.some().index);
         }
         while self.count < input.len() {
-            changed.add(self.count);
+            changed.add(Edit(input = self.count, slot = self.count));
             self.count += 1;
         }
-        for index in changed.slice() {
-            guard self.items.get(index) is .some(item) else { continue; }
+        for edit in changed.slice() {
+            guard self.items.take(edit.slot) is .some(item) else { continue; }
             _ body = item.body$.ref();
             self.loaded.remove(func.symbol(p.ctx$.ref(), body.attrs(body.root())[0])$.some().index);
         }
@@ -823,6 +844,8 @@ public struct Functions: Movable {
 
 /// 一轮检查的等待边同时记录依赖目标和诊断位置。嵌套求值与所有权检查共享同一队列。
 struct FunctionChecks: Movable {
+    // 编辑中的读取凭据跟随本轮工作区。所有权检查或等待中断时，不会提前发布正文请求。
+    list.ArrayList<list.ArrayList<ir.RequestObservation>>? reads! = null;
     map.WyHashMap<Int, (Int, ir.Location)> waiting! = map.WyHashMap<Int, (Int, ir.Location)>();
     list.ArrayList<(Int, Int)> deferred_calls! = list.ArrayList<(Int, Int)>();
     list.ArrayList<Int> pending! = list.ArrayList<Int>();
@@ -862,11 +885,35 @@ public struct FunctionBatch: Movable {
         return self.checks.pending.empty() && self.checks.deferred_calls.empty() && self.checks.suspended.empty();
     }
 
-    public Bool replace_isolated(
-        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, ir.Symbol[]& symbols, Self&! updates
+    public Bool install(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, Edit[]& edits, Self&! updates
     ) {
-        if (!self.independent() || !updates.independent()) { return false; }
-        return self.results.replace_isolated(p, requests, symbols, updates.results$.mut_ref());
+        guard self.independent() && updates.independent() && updates.checks.reads is .some(ref reads)
+            && (!requests.incremental || reads.len() == edits.length)
+            && self.results.accepts(p, requests, edits, updates.results$.ref()) else { return false; }
+        _ shared = p.resolution.shared$.ref();
+        for Int i in 0..edits.length {
+            _ slot = edits[i].slot;
+            _ item = updates.results.take(i);
+            _ signature = item.body.attrs(item.body.root())[0];
+            _ symbol = func.symbol(p.ctx$.ref(), signature)$.some();
+            if (!requests.incremental) {
+                self.results.put(slot, symbol, item);
+                continue;
+            }
+            _ key = p.resolution.ops.body_key(p.ctx$.ref(), symbol);
+            guard shared.try_publish(key, signature, { [ref! self, slot, symbol, item] target =>
+                self.results.put(slot, symbol, item);
+                true
+            }, reads.ref_at(i).slice()) is .some(version) else {
+                // 输入在取得提交权后仍可能失效。只撤回本轮填入的槽，供下一轮重试。
+                self.results.items.remove(slot);
+                self.results.loaded.remove(symbol.index);
+                return false;
+            }
+            self.results.items.get_mut(slot)$.some().version = version;
+        }
+        return true;
     }
 
     Bool finish(
@@ -958,7 +1005,7 @@ public struct FunctionBatch: Movable {
     Bool publish(
         Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
         sema.signatures.Declaration decl, ir.Symbol symbol, sema.functions.FunctionFrame frame!,
-        diagnostic.DiagnosticStore&! diagnostics, Bool direct, Int? replace = null
+        diagnostic.DiagnosticStore&! diagnostics, Bool direct
     ) {
         _ isolated = frame.state.pending.empty() && frame.state.definitions.empty();
         if p.resolution.publish_definition(p.ctx$.ref(), frame.state.pending$.mut_ref()) is .some(issue) {
@@ -982,9 +1029,8 @@ public struct FunctionBatch: Movable {
             ir.Replacement[0] empty = [];
             self.checks.defaults.bodies.set(symbol.index, function.body.clone_with(p.ctx$.ref(), empty[..]));
         }
-        _ position = replace ?? self.results.count;
-        if (replace != null) { self.results.items.set(position, function); }
-        else { self.enqueue(p, requests, function); }
+        _ position = self.results.count;
+        self.enqueue(p, requests, function);
         if (self.results.retain) { self.results.loaded.set(symbol.index, position); }
         return true;
     }
@@ -1078,7 +1124,7 @@ public struct FunctionBatch: Movable {
                 self.checks.work.wake(UInt64(source.index) * 2);
             }
         }
-        if (requests.incremental) {
+        if (requests.incremental && self.checks.reads == null) {
             item.version = p.resolution.shared.read(p.resolution.ops.body_key(p.ctx$.ref(), symbol));
         }
         if self.keep(item.review(p.resolution$.ref(), symbol), symbol, index) { self.results.items.set(index, item); }
@@ -1113,21 +1159,17 @@ public struct FunctionBatch: Movable {
         if outcome$.move() is .ready(frame) {
             _ decl = state.signature$.some();
             _ symbol = func.symbol(p.ctx$.ref(), decl.signature)$.some();
+            if self.checks.reads is .some(ref _ reads!) {
+                reads.add(state.inputs.take());
+                return self.publish(p, requests, decl, symbol, frame, diagnostics, direct);
+            }
             if (!requests.incremental) { return self.publish(p, requests, decl, symbol, frame, diagnostics, direct); }
             _ shared = p.resolution.shared$.ref();
-            if state.index < self.results.count && self.results.items.get(state.index) is .some(old) {
-                guard old.version is .some(version) && !shared.current(version) else { return false; }
-            }
             _ key = p.resolution.ops.body_key(p.ctx$.ref(), symbol);
-            guard shared.try_request(key) is .produce(ticket) else { return false; }
-            Int? replace = if state.index < self.results.count { state.index } else { null };
-            state.replaced = replace != null;
-            _ ok = shared.commit(ticket, decl.signature,
-                { [ref! self, p, requests, decl, symbol, frame, diagnostics, direct, replace] target =>
-                    self.publish(p, requests, decl, symbol, frame, diagnostics, direct, replace)
-                }, state.inputs.slice());
-            if (!ok) { shared.finish(ticket, null); }
-            return ok;
+            return shared.try_publish(key, decl.signature,
+                { [ref! self, p, requests, decl, symbol, frame, diagnostics, direct] target =>
+                    self.publish(p, requests, decl, symbol, frame, diagnostics, direct)
+                }, state.inputs.slice()) != null;
         }
         if (only || direct || state.signature != null) { return true; }
         return report(diagnostics, item.location(item.root()), "missing_definition", "missing definition");
