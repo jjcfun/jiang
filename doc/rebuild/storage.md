@@ -107,6 +107,9 @@ flowchart TD
 - [统一写回](../../src/compiler/rebuild/stages.jiang)前检查目标、签名和按需加载顺序。普通文件的正文请求在写回时逐项复核读取凭据。只暂存变化项，未编辑的函数仍由原集合持有。
 - 文件加载器不持有第二份已绑定导入表。普通批次在别名语法稳定时按模块核对[已有的直接导入边](../../src/compiler/dialect/jiang/sema/extensions.jiang)。边从源码声明图重建，核对期间无需取得解析图的声明锁。
 
+[借用默认值复核](incremental.md#声明索引更新)只在本轮需要时构建正向和反向索引，结束后释放。
+临时索引的构建成本随借用边总量增长，默认体和调用方的克隆范围限于需要展开或复核的函数。
+
 ## 操作属性的空间边界
 
 [Body](../../src/compiler/ir/body.jiang) 按操作记录属性偏移和长度。等长改写覆盖原区间，变长改写记下废弃槽数。
@@ -194,7 +197,7 @@ flowchart TD
 | 导入、扩展方法、泛型条件 | 源码图的 `extension_binding`、`generic_conditions`、`condition_request` | [Index.restore_extensions](../../src/compiler/dialect/jiang/sema/signatures.jiang) 恢复实现及扩展索引。成员查询借用此索引 |
 | 类型名和别名查询 | 源码图的 `type_binding`，解析图的 `alias_path`、`alias_bound` | `Resolution.restore_indices` 提取查询，`Symbols.restore_types` 补齐源码绑定 |
 | 签名、方法选择、约束、布局常量 | 解析图的 `declaration`、`declared`、`method_binding`、`obligation`、`layout_constant` | [Resolution.restore_indices](../../src/compiler/dialect/jiang/sema/members.jiang) 重建图索引。签名请求按需重新发布 |
-| 默认值依赖 | 解析图的 `default_use` 和 `vacant_default_use` | [DefaultDependencies](../../src/compiler/dialect/jiang/sema/calls.jiang) 按调用方索引操作和嵌套目标。撤回的槽位可复用，恢复时从图重新收集 |
+| 默认值依赖 | 解析图的 `default_use` 和 `vacant_default_use` | [DefaultDependencies](../../src/compiler/dialect/jiang/sema/calls.jiang) 按调用方索引操作和嵌套目标，借用边记录调用方与目标。空槽和存活边都从图恢复 |
 | 名义实例匹配 | 解析图的 `nominal_instance` | 同一入口在锁外调用 `TypeMatcher.restore`，核对实例并收集布局根 |
 | 关联类型槽 | 源码图的 `parameter` 和解析图的 `projection` | `Symbols.rebuild` 恢复直接槽，`restore_projections` 按父子顺序恢复嵌套槽到 `Formals` |
 
@@ -206,7 +209,7 @@ flowchart TD
 | 审计项 | 当前状态与风险 | 验收与后续工作 |
 | --- | --- | --- |
 | P0 增量更新 · 独立函数已统一 | 普通文件与预导入组共用正文预检、编辑计划、临时转换和结果写回。声明结构变化与按需加载顺序改变还会触发整组检查 | 扩展依赖记录到按需定义与跨函数约束。对照冷编译，检查未改调用方的 Body 身份及失败恢复 |
-| P0 位置比较 · 核心完成 | 声明头统一标记偏移，整体移动和参数局部移动均保留语义签名。默认函数按文件内顺序命名，非借用默认值及嵌套调用边可按变化项替换 | 继续细化携带借用来源的默认值，核对调用方来源证明和冷编译诊断 |
+| P0 位置比较 · 核心完成 | 声明头统一标记偏移，整体移动和参数局部移动均保留语义签名。默认函数按文件内顺序命名，默认值及嵌套调用边可按变化项替换，借用来源沿依赖复核 | 继续处理依赖构造器和接收者的来源证明 |
 | P1 语义索引 · 部分完成 | 解析图已统一恢复实例匹配和布局常量。方法选择、投影和约束仍以整图恢复为主 | 将局部失效结果与整图恢复对照，覆盖删除、替换和未命中变为命中 |
 | P1 职责拆分 · 已完成 | [tasks](../../src/compiler/rebuild/tasks.jiang) 已统一正式编译与增量重检的提交逻辑。等待队列和结果共用一个隔离边界，生命周期分开 | 挂起时拒绝收尾且保留原帧。恢复并复核后丢弃工作区。增量快速路径仅接受无待解依赖的结果，不能把未完成的检查带入下一轮 |
 | P2 共享所有权与回收 · 未完成 | `RegistryHandle` 手写引用计数、裸指针和释放。连续引入新字面量时，Context 驻留页[仍会增长](#连续编辑实测) | 布局路径和求值帧借用会话请求表。`share()` 仅供需要独立存活的任务。区分语法临时属性和仍被请求、声明及函数体引用的属性，验证回收前后的句柄有效性 |

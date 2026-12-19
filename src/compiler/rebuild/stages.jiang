@@ -170,7 +170,7 @@ public struct Function: Movable {
     public Bool? storage = null;
     public Bool nested = false;
     public Bool direct! = false;
-    Bool isolated = false;
+    Bool isolated! = false;
     public Bool constructor;
     Bool explicit_lifetime;
     ownership.loans.DeferredWrites writes! = ownership.loans.DeferredWrites();
@@ -630,7 +630,7 @@ public struct Functions: Movable {
                 continue;
             }
             if (requests.incremental || !old.direct || !old.isolated || !fresh.isolated
-                || old.review(p.resolution$.ref(), symbol) || fresh.review(p.resolution$.ref(), symbol)
+                || !old.writes.empty() || !fresh.writes.empty() || old.generic || fresh.generic
                 || old.body.attrs(old.body.root())[0] != fresh.body.attrs(fresh.body.root())[0]) { return false; }
             if (!changed) {
                 _ before = self.demanded(p, requests, old);
@@ -889,18 +889,22 @@ public struct FunctionBatch: Movable {
     public Bool install(
         Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, Edit[]& edits, Self&! updates
     ) {
-        guard self.independent() && updates.independent() && updates.checks.reads is .some(ref reads)
-            && (!requests.incremental || reads.len() == edits.length)
+        guard self.independent() && updates.independent() && updates.checks.reads is .some(ref _ staged!)
+            && (!requests.incremental || staged.len() == edits.length)
             && self.results.accepts(p, requests, edits, updates.results$.ref()) else { return false; }
+        _ reads = staged.take();
         if (!requests.incremental) {
             _ owners! = list.ArrayList<ir.Symbol>(edits.length);
             for Int i in 0..edits.length {
                 _ body = updates.results.body_at(i);
                 owners.add(func.symbol(p.ctx$.ref(), body.attrs(body.root())[0])$.some());
             }
-            if (!p.resolution.replace_defaults(p.ctx$.ref(), owners.slice(), updates.checks.default_edits.slice())) {
-                return false;
-            }
+            _ changed = !updates.checks.defaults.bodies.empty();
+            _ edges = updates.checks.default_edits.take();
+            if (!p.resolution.replace_defaults(p.ctx$.ref(), owners.slice(), edges.slice(),
+                changed, { [ref self, p, requests, ref owners, ref! updates] plan =>
+                    self.review_edits(p, requests, owners.slice(), updates, plan)
+                })) { return false; }
         }
         _ shared = p.resolution.shared$.ref();
         for Int i in 0..edits.length {
@@ -941,6 +945,38 @@ public struct FunctionBatch: Movable {
         return true;
     }
 
+    /// 复用已检查的调用方。只有复核用的临时 IR 会展开默认值，发布的函数仍保留原调用。
+    Bool review_edits(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, ir.Symbol[]& owners,
+        Self&! updates, sema.calls.DefaultReview& plan
+    ) {
+        _ users! = list.ArrayList<ir.Symbol>();
+        _ bodies! = list.ArrayList<ir.Symbol>();
+        plan.collect(owners, users$.mut_ref(), bodies$.mut_ref());
+        for symbol in bodies.slice() {
+            if (updates.checks.defaults.bodies.has(symbol.index)) { continue; }
+            guard self.results.loaded.get(symbol.index) is .some(slot)
+                && self.results.items.get(slot$.get()) is .some(item) && item.isolated && !item.generic
+                && !updates.results.loaded.has(symbol.index) else { return false; }
+            ir.Replacement[0] empty = [];
+            updates.checks.defaults.bodies.set(symbol.index, item.body.clone_with(p.ctx$.ref(), empty[..]));
+        }
+        _ diagnostics! = diagnostic.DiagnosticStore();
+        _ operands = sema.calls.OperandPlan();
+        for symbol in users.slice() {
+            _ results = if updates.results.loaded.has(symbol.index) { updates.results$.ref() }
+                else { self.results$.ref() };
+            guard results.loaded.get(symbol.index) is .some(slot)
+                && results.items.get(slot$.get()) is .some(item) && item.direct && item.isolated
+                && !item.generic && !item.constructor && item.writes.empty() else { return false; }
+            ir.Replacement[0] empty = [];
+            _ body! = item.body.clone_with(p.ctx$.ref(), empty[..]);
+            if (!updates.review_sources(p, requests, diagnostics$.mut_ref(), item, body$.mut_ref(),
+                operands$.ref(), symbol)) { return false; }
+        }
+        return true;
+    }
+
     Bool review(
         self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
         diagnostic.DiagnosticStore&! diagnostics, Int index, Int owner, Int? key
@@ -953,9 +989,19 @@ public struct FunctionBatch: Movable {
             p.ctx$.ref(), body$.ref(), owner, instance, plan$.mut_ref()) {
             return report(diagnostics, body.location(body.root()), "invalid_specialization", "invalid operands");
         }
-        if (!p.review_calls(body$.mut_ref(), plan$.ref(), self.checks.defaults$.ref())) {
+        return self.review_sources(p, requests, diagnostics, item, body$.mut_ref(), plan$.ref());
+    }
+
+    Bool review_sources(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+        Function& item, ir.Body&! body, sema.calls.OperandPlan& plan, ir.Symbol? edited = null
+    ) {
+        if (!p.review_calls(body, plan, self.checks.defaults$.ref())) {
             return report(diagnostics, body.location(body.root()), "invalid_parameter_default", "invalid default");
         }
+        // 展开后也可能出现依赖其他定义的构造器或接收者，局部工作区缺少来源时回到完整检查。
+        if edited is .some(owner) && (self.checks.sources.dependency(p.ctx$.ref(), body, p.construct) != null
+            || self.receiver_dependency(p, requests, body, owner) != null) { return false; }
         _ contracts! = ownership.regions.Contracts();
         ir.Value? destination! = null;
         if (item.constructor) { destination = body.argument(body.block(0), 0); }
@@ -1021,7 +1067,7 @@ public struct FunctionBatch: Movable {
         // 省略实参的调用直接引用默认函数。返回借用时还要用其正文复核调用方。
         _ borrowed_default = decl.method.default_kind != .absent
             && ownership.loans.width(p.ctx$.ref(), func.component(p.ctx$.ref(), decl.signature, 0)$.some()) > 0;
-        _ isolated = !borrowed_default && frame.state.pending.replaceable() && frame.state.definitions.empty();
+        _ isolated = frame.state.pending.replaceable() && frame.state.definitions.empty();
         if (!requests.incremental && self.checks.reads != null) {
             // 在全批通过所有权检查和目标槽位校验前，不能把新依赖发布到旧图。
             if (!isolated) { return false; }
@@ -1145,7 +1191,13 @@ public struct FunctionBatch: Movable {
         if (requests.incremental && self.checks.reads == null) {
             item.version = p.resolution.shared.read(p.resolution.ops.body_key(p.ctx$.ref(), symbol));
         }
-        if self.keep(item.review(p.resolution$.ref(), symbol), symbol, index) { self.results.items.set(index, item); }
+        // 复核默认值需要清理插入前的正文。未改写时可直接复用已检查的结果。
+        if self.results.retain && self.checks.defaults.bodies.get(symbol.index) is .some(original)
+            && !body.same_structure(original) { item.isolated = false; }
+        _ staged = !requests.incremental && self.checks.reads != null;
+        if self.keep(!staged && item.review(p.resolution$.ref(), symbol), symbol, index) {
+            self.results.items.set(index, item);
+        }
     }
 
     /// 先前的布局求值可能已按需加载同一个函数，提交前按符号重新检查。
