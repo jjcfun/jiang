@@ -236,13 +236,29 @@ async Bool register(
     ir.Symbol? reserved = null, Bool library = false
 ) {
     _ root = item.root();
+    _ kind = item.name(root);
+    _ site = item.location(root);
+    if !syntax_only && kind == ops.function && item.block_count() == 0
+        && ops.header(ctx, item) is .some(header) && header.form == .builtin
+        && !packages.Graph.internal_file(files, source.SourceId(site.source$.some())) {
+        return stages.report(diagnostics, site, "extern_builtin_internal_only", "reserved declaration");
+    }
+    if (!syntax_only && kind == ops.computed_alias) {
+        group.local_edits = false;
+        _ member = try index.reserve_computed(ctx, ops, item)
+            catch issue { return stages.report(diagnostics, issue.location, issue.code, issue.code); };
+        queue.pending.add((input, member));
+        return true;
+    }
     Int? imported! = null;
-    if (!syntax_only && item.name(root) == syntax.alias_op(ctx)) {
+    if (!syntax_only && kind == syntax.alias_op(ctx)) {
         source.SourceId? resolved! = null;
-        _ loc = item.location(root);
         if queue.targets.get(root.owner) is .some(known) { resolved = known$.get(); }
-        else if syntax.Alias.decode(ctx, item.attrs(root), loc) is .some(binding) {
-            resolved = try queue.resolve(ctx, ops, files, graph, binding, loc, diagnostics)
+        else if (queue.failed == root.owner) {
+            diagnostics.append(queue.errors.take());
+            return false;
+        } else if syntax.Alias.decode(ctx, item.attrs(root), site) is .some(binding) {
+            resolved = try queue.resolve(ctx, ops, files, graph, binding, site, diagnostics)
                 catch state { return false; };
         }
         if resolved is .some(target) {
@@ -250,73 +266,85 @@ async Bool register(
             imported = index.intern_module(ctx, target.index, graph.root_file(target));
         }
     }
-    if index.collect(ctx, resolution, ops, item, imported, syntax_only, reserved, library, input) is .some(issue) {
+    ir.Body& declaration;
+    if (kind == ops.builtin_constant) {
+        if (syntax_only) { return true; }
+        if (!packages.Graph.build_module(files, source.SourceId(site.source$.some()))) {
+            return stages.report(diagnostics, site, "extern_builtin_internal_only", "reserved declaration");
+        }
+        guard constants.materialize(ctx, ops, item, group.release) is .some(body)
+            else { return stages.report(diagnostics, site, "unknown_builtin", "unknown build constant"); }
+        queue.derived.add(Derived(input = input, body = body));
+        declaration = queue.derived.ref_at(queue.derived.len() - 1).body$.ref();
+    } else { declaration = item; }
+    if index.collect(ctx, resolution, ops, declaration, imported, syntax_only, reserved, library, input)
+        is .some(issue) {
         return stages.report(diagnostics, issue.location, issue.code, issue.code);
+    }
+    return true;
+}
+
+/// 构建配置产生的定义在批次通过前由登记任务独占。
+struct Derived: Movable {
+    Int input;
+    ir.Body body;
+}
+
+/// 登记本次发现的声明时只借用语法。所有显式边按源码顺序确认后，才移交文件和派生定义。
+async Bool collect_batch(
+    ir.Context&! ctx, sema.Resolution& resolution, syntax.FunctionOps ops, sources.SourceStore&! files,
+    syntax.Files&! bodies, packages.Graph&! graph, sema.signatures.Requests&! requests,
+    Bool syntax_only, diagnostic.DiagnosticStore&! diagnostics, GroupInputs&! group, Discovery&! found
+) {
+    _ first = found.cursor;
+    Int position! = if first == 0 { 0 } else { bodies.len() };
+    while found.next(ctx, ops, files, bodies$.ref()) is .some(file) {
+        _ id = file.index;
+        if found.parsed.get(id) is .some(result) && !result.ready() {
+            _ invalid = found.parsed.take(id)$.some();
+            invalid.report(diagnostics);
+            return false;
+        }
+        _ parsed = found.parsed.get(id);
+        _ unit = if parsed is .some(fresh) { fresh.file$.ref() } else { bodies.find(id)$.some() };
+        _ library = !syntax_only && packages.Graph.library_file(files, file);
+        for Int ordinal in 0..unit.bodies.len() {
+            _ i = position;
+            position += 1;
+            _ item = if parsed is .some(fresh) { fresh.declaration(bodies, ordinal) }
+                else { unit.bodies.ref_at(ordinal) };
+            if (!register(ctx, ops, files, item, i, graph, requests.declarations(), resolution,
+                syntax_only, diagnostics, found.queue$.mut_ref(), group, library = library)) { return false; }
+        }
+        if (!syntax_only) { found.core.collect(ctx, requests, unit.names.slice(), id); }
+        if (group.track) { group.bindings.add(FileBinding(root = graph.root_file(file), library = library)); }
+    }
+    if (first == 0) { bodies.begin(); }
+    for Int slot in first..found.cursor {
+        _ id = found.queue.files.get(slot).index;
+        if found.parsed.take(id) is .some(unit) {
+            _ parsed! = unit;
+            if (!parsed.publish(diagnostics, bodies)) { return false; }
+        } else { bodies.include(id); }
+    }
+    while !found.queue.derived.empty() {
+        _ pair = found.queue.derived.pop();
+        bodies.derive(ctx, ops, pair.input, pair.body);
     }
     return true;
 }
 
 async Bool collect_group(
     convert.Pipeline&! p, syntax.FunctionOps ops, sources.SourceStore&! files, syntax.Files&! bodies,
-    packages.Graph&! graph, sema.signatures.Requests&! requests, Bool syntax_only, Bool release,
+    packages.Graph&! graph, sema.signatures.Requests&! requests, Bool syntax_only,
     diagnostic.DiagnosticStore&! diagnostics, GroupInputs&! group, Discovery&! found
 ) {
-    bodies.begin();
-    _ pending! = list.ArrayList<(Int, ir.Symbol?)>();
     Bool core! = false;
-    _ imports! = CoreImports();
     Bool executor! = false;
     while true {
-        while found.next(p.ctx$.ref(), ops, files, bodies$.ref()) is .some(file) {
-            _ id = file.index;
-            _ slot = bodies.file_count();
-            _ start = bodies.len();
-            if found.parsed.take(id) is .some(unit) {
-                _ parsed! = unit;
-                if (!parsed.publish(diagnostics, bodies)) { return false; }
-            } else { bodies.include(id); }
-            _ library = !syntax_only && packages.Graph.library_file(files, file);
-            for Int i in start..bodies.len() {
-                _ kind = bodies.ref_at(i).name(bodies.ref_at(i).root());
-                if (kind == ops.builtin_constant) {
-                    _ site = bodies.ref_at(i).location(bodies.ref_at(i).root());
-                    if (syntax_only) { continue; }
-                    if (!packages.Graph.build_module(files, file)) {
-                        return stages.report(diagnostics, site, "extern_builtin_internal_only", "reserved declaration");
-                    }
-                    guard constants.materialize(p.ctx$.mut_ref(), ops, bodies.ref_at(i), release) is .some(body)
-                        else { return stages.report(diagnostics, site, "unknown_builtin", "unknown build constant"); }
-                    bodies.derive(p.ctx$.ref(), ops, i, body);
-                }
-                _ item = bodies.ref_at(i);
-                if !syntax_only && kind == ops.function && item.block_count() == 0
-                    && ops.header(p.ctx$.ref(), item) is .some(header) && header.form == .builtin
-                    && !packages.Graph.internal_file(files, file) {
-                    _ site = item.location(item.root());
-                    return stages.report(diagnostics, site, "extern_builtin_internal_only", "reserved declaration");
-                }
-                if (!syntax_only && item.name(item.root()) == ops.computed_alias) {
-                    group.local_edits = false;
-                    _ member = try requests.declarations().reserve_computed(p.ctx$.mut_ref(), ops, item)
-                        catch issue { return stages.report(diagnostics, issue.location, issue.code, issue.code); };
-                    pending.add((i, member));
-                    continue;
-                }
-                if (!register(p.ctx$.mut_ref(), ops, files, item, i, graph, requests.declarations(),
-                    p.resolution$.ref(), syntax_only, diagnostics, found.queue$.mut_ref(), group,
-                    library = library)) {
-                    return false;
-                }
-            }
-            if (!syntax_only) {
-                imports.collect(p.ctx$.mut_ref(), requests, bodies.file_at(slot).names.slice(), id);
-            }
-            if (group.track) {
-                if (!library && bodies.needs_evaluation(slot)) { group.local_edits = false; }
-                group.bindings.add(FileBinding(root = graph.root_file(file), library = library));
-            }
-        }
-        if (imports.traits && !core) {
+        if (found.cursor < found.queue.files.len() && !collect_batch(p.ctx$.mut_ref(), p.resolution$.ref(),
+            ops, files, bodies, graph, requests, syntax_only, diagnostics, group, found)) { return false; }
+        if (found.core.traits && !core) {
             _ ctx = p.ctx$.ref();
             FileQueue&! queue = found.queue$.mut_ref();
             guard group.builtin(queue, ctx, files, "src/compiler/core/traits.jiang", true) is .some(base)
@@ -331,7 +359,7 @@ async Bool collect_group(
             core = true;
             continue;
         }
-        if (imports.executor && !executor) {
+        if (found.core.executor && !executor) {
             _ ctx = p.ctx$.ref();
             FileQueue&! queue = found.queue$.mut_ref();
             guard group.builtin(queue, ctx, files, "src/compiler/core/executor.jiang", true) is .some(module) else {
@@ -343,9 +371,9 @@ async Bool collect_group(
             executor = true;
             continue;
         }
-        if (imports.loaded < imports.selected.len()) {
-            while imports.loaded < imports.selected.len() {
-                _ name = imports.selected.get(imports.loaded);
+        if (found.core.loaded < found.core.selected.len()) {
+            while found.core.loaded < found.core.selected.len() {
+                _ name = found.core.selected.get(found.core.loaded);
                 _ mutex = string.equal(p.ctx.attribute_name(name), "Mutex");
                 _ scalar = string.equal(p.ctx.attribute_name(name), "AtomicValue");
                 UInt8[]& path = if mutex { "src/compiler/core/mutex.jiang" }
@@ -356,17 +384,18 @@ async Bool collect_group(
                 }
                 UInt8[]& label = if mutex { "<mutex>" } else if scalar { "<atomic_value>" } else { "<atomic>" };
                 requests.declarations().core_module(p.ctx$.mut_ref(), module.index, label, scalar, name);
-                imports.loaded += 1;
+                found.core.loaded += 1;
             }
             continue;
         }
-        if (pending.empty()) { break; }
+        if (found.queue.pending.empty()) { break; }
         if requests.declarations().propagate(p.ctx$.ref(), p.resolution$.ref()) is .some(issue) {
             return stages.report(diagnostics, issue.location, issue.code, issue.code);
         }
         // 同一轮内的请求可能依赖稍后才发现的模块。只有整轮都没有新增绑定时才提交未决诊断。
         _ deferred! = list.ArrayList<(Int, ir.Symbol?)>();
         _ errors! = diagnostic.DiagnosticStore();
+        _ pending = found.queue.pending.take();
         for task in pending.slice() {
             _ i = task[0];
             _ local! = diagnostic.DiagnosticStore();
@@ -394,9 +423,16 @@ async Bool collect_group(
             diagnostics.append(errors);
             return false;
         }
-        pending = deferred;
+        found.queue.pending = deferred;
     }
     bodies.finish();
+    if (group.track) {
+        for Int slot in 0..bodies.file_count() {
+            if (!group.bindings.get(slot).library && bodies.evaluates_at(slot)) {
+                group.local_edits = false;
+            }
+        }
+    }
     ir.Context&! ctx = p.ctx$.mut_ref();
     if requests.declarations().finish(ctx, p.resolution$.ref()) is .some(issue) {
         return stages.report(diagnostics, issue.location, issue.code, issue.code);
@@ -408,6 +444,11 @@ enum Preparation: Copyable { ready, group, failed }
 
 /// 本轮按文件身份调度解析。显式导入、隐式模块和求值选出的目标都追加到同一队列。
 struct FileQueue: Movable {
+    list.ArrayList<Derived> derived! = list.ArrayList<Derived>();
+    list.ArrayList<(Int, ir.Symbol?)> pending! = list.ArrayList<(Int, ir.Symbol?)>();
+    // 首条失败边终止提前发现。诊断只在登记到该声明时交付。
+    Int? failed! = null;
+    diagnostic.DiagnosticStore errors! = diagnostic.DiagnosticStore();
     // 仅保存预检已读的声明。命中且无目标表示普通别名。
     map.WyHashMap<Int, source.SourceId?> targets! = map.WyHashMap<Int, source.SourceId?>();
     list.ArrayList<source.SourceId> files! = list.ArrayList<source.SourceId>();
@@ -435,6 +476,7 @@ struct FileQueue: Movable {
 public struct Discovery: Movable {
     ParsedFiles parsed! = ParsedFiles();
     FileQueue queue! = FileQueue();
+    CoreImports core! = CoreImports();
     Int cursor! = 0;
     list.ArrayList<(syntax.Alias, ir.Location, source.SourceId)> imports!
         = list.ArrayList<(syntax.Alias, ir.Location, source.SourceId)>();
@@ -463,7 +505,7 @@ public struct Discovery: Movable {
 
     async Preparation discover(
         Self&! self, ir.Context&! ctx, syntax.FunctionOps ops, sources.SourceStore&! store, source.SourceId entry,
-        packages.Graph&! graph, syntax.Files& current, diagnostic.DiagnosticStore&! diagnostics
+        packages.Graph&! graph, syntax.Files& current
     ) {
         self.begin(entry);
         while self.next(ctx, ops, store, current) is .some(file) {
@@ -483,8 +525,13 @@ public struct Discovery: Movable {
                     && syntax.Alias.decode(ctx, item.attrs(root), loc) is .some(binding)
                     && binding.container == null && (binding.importing() || !binding.flatten(ctx))
                     else { return .group; }
-                _ resolved = try self.queue.resolve(ctx, ops, store, graph, binding, loc, diagnostics)
-                    catch state { return state; };
+                _ errors! = diagnostic.DiagnosticStore();
+                _ resolved = try self.queue.resolve(ctx, ops, store, graph, binding, loc, errors$.mut_ref())
+                    catch state {
+                        self.queue.failed = root.owner;
+                        self.queue.errors = errors;
+                        return .group;
+                    };
                 self.queue.targets.set(root.owner, resolved);
                 if resolved is .some(target) { self.imports.add((binding, loc, target)); }
                 else { self.aliases.add((binding, loc)); }
@@ -573,7 +620,7 @@ public struct FileInputs: Movable {
             }
         }
         _ found! = Discovery(parsed = parsed);
-        _ state! = found.discover(p.ctx$.mut_ref(), pass.syntax, files, entry, graph, self.current$.ref(), diagnostics);
+        _ state! = found.discover(p.ctx$.mut_ref(), pass.syntax, files, entry, graph, self.current$.ref());
         _ root = requests.symbols_view().file_at(0);
         if (state == .ready && (self.group != null || root != null && root != entry.index)) {
             _ fresh! = requests.fresh_entry(true);
@@ -630,36 +677,50 @@ public struct FileInputs: Movable {
         stages.Publication&! publication, diagnostic.DiagnosticStore&! diagnostics,
         Discovery found, Bool release
     ) {
-        _ dialect = sema.dialect(p.ctx$.mut_ref());
-        p.resolution = sema.Resolution.define(p.ctx$.mut_ref(), dialect);
-        _ next = requests.fresh_entry(false);
-        self.group = GroupInputs(track = true);
-        publication$.set(stages.Publication(retain = true));
-        requests$.set(next);
         _ text! = std.StringBuilder();
         Bool unaligned! = false;
         guard self.compile(p, ops, entry, graph, files, requests, .check, null, release,
-            text$.mut_ref(), diagnostics, unaligned$.mut_ref(), true, found) is .definitions(results) else {
-            self.current = syntax.Files();
-            return null;
-        }
+            text$.mut_ref(), diagnostics, unaligned$.mut_ref(), true, found, publication$.mut_ref())
+            is .definitions(results) else { return null; }
         publication$.set(results);
         return publication.len();
     }
 
-    /// 从空声明集开始编译。解析结果可来自本轮预检，只有目标验收成功才能移交定义和文件组凭据。
+    async Bool start(
+        Self&! self, ir.Context&! ctx, sema.Resolution& resolution, syntax.FunctionOps ops, source.SourceId entry,
+        packages.Graph&! graph, sources.SourceStore&! files, sema.signatures.Requests&! requests, stages.Stage mode,
+        diagnostic.DiagnosticStore&! diagnostics, GroupInputs&! inputs, Discovery&! found
+    ) {
+        found.begin(entry);
+        requests.declarations().intern_module(ctx, entry.index, graph.root_file(entry));
+        return collect_batch(ctx, resolution, ops, files, self.current$.mut_ref(), graph, requests,
+            mode == .syntax_ir, diagnostics, inputs, found);
+    }
+
+    /// 从空声明集开始编译。只有目标验收成功才能移交定义和文件组凭据。
     public async Product compile(
         Self&! self, convert.Pipeline&! p, syntax.FunctionOps ops, source.SourceId entry,
         packages.Graph&! graph, sources.SourceStore&! files, sema.signatures.Requests&! requests,
         stages.Stage mode, UInt8[]&? selected, Bool release, std.StringBuilder&! text,
         diagnostic.DiagnosticStore&! diagnostics, Bool&! unaligned, Bool preserve = false,
-        Discovery found! = Discovery()
+        Discovery found! = Discovery(), stages.Publication&!? prior = null
     ) {
-        found.begin(entry);
-        requests.declarations().intern_module(p.ctx$.ref(), entry.index, graph.root_file(entry));
         _ inputs! = GroupInputs(track = preserve, release = release);
+        // 首批声明登记完成前保留原图。后续隐式导入和求值都在已接受的声明图上继续。
+        if prior$.move() is .some(output) {
+            _ dialect = sema.dialect(p.ctx$.mut_ref());
+            _ resolution = sema.Resolution.define(p.ctx$.mut_ref(), dialect);
+            _ next! = requests.fresh_entry(false);
+            if (!self.start(p.ctx$.mut_ref(), resolution$.ref(), ops, entry, graph, files, next$.mut_ref(),
+                mode, diagnostics, inputs$.mut_ref(), found$.mut_ref())) { return .failed; }
+            p.resolution = resolution;
+            requests$.set(next);
+            self.group = GroupInputs(track = true);
+            output$.set(stages.Publication(retain = true));
+        } else if (!self.start(p.ctx$.mut_ref(), p.resolution$.ref(), ops, entry, graph, files, requests,
+            mode, diagnostics, inputs$.mut_ref(), found$.mut_ref())) { return .failed; }
         if (!collect_group(p, ops, files, self.current$.mut_ref(), graph, requests, mode == .syntax_ir,
-            release, diagnostics, inputs$.mut_ref(), found$.mut_ref())) { return .failed; }
+            diagnostics, inputs$.mut_ref(), found$.mut_ref())) { return .failed; }
         if (mode == .syntax_ir) {
             Bool matched! = false;
             for Int i in 0..self.current.len() {
@@ -676,7 +737,7 @@ public struct FileInputs: Movable {
         }
         guard lowering.run(p, ops, self.current$.ref(), requests, mode, selected, text, diagnostics,
             files, unaligned, graph$.ref(), preserve = inputs.track) is .some(results) else { return .failed; }
-        if (preserve && mode == .check && selected == null) {
+        if (inputs.track && mode == .check && selected == null) {
             _ key = syntax.spelling(p.ctx$.ref(), "<checked-file-group>");
             inputs.version = p.resolution.shared.read(key, key);
             self.group = inputs;
