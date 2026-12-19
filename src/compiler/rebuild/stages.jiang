@@ -105,8 +105,8 @@ Bool check_ownership(
     }
     _ checked = item.body$.ref();
     if (!publication.access<Bool>({ [p, requests, checked, ref! diagnostics, ref! contracts] data =>
-        load_sources(p, checked, requests, diagnostics, data.checks.sources$.ref(),
-            data.checks.receivers$.ref(), contracts)
+        load_sources(p, checked, requests, diagnostics, data.results.sources$.ref(),
+            data.results.receivers$.ref(), contracts)
     })) { return false; }
     ownership.loans.Issue? pending! = null;
     if (!check_loans(p, item, checked, requests, diagnostics, contracts, destination,
@@ -477,18 +477,22 @@ public struct Publication: Movable {
     /// 新定义先检查依赖。已就绪的任务独占一份函数体，验证完成后再唤醒依赖者。
     public async Bool check_one(
         self, convert.Pipeline& p, sema.signatures.Requests& requests,
-        diagnostic.DiagnosticStore&! diagnostics, Int index, Bool fresh = false
+        diagnostic.DiagnosticStore&! diagnostics, Int index, Bool fresh = false, Self&? prior = null
     ) {
         _ claimed! = self.access<Function?>({ [p, requests, index, fresh] data =>
             if (fresh && data.defer_ownership(p, requests, index)) { return null; }
             return data.results.take(index);
         });
         guard claimed$.move() is .some(ready) else { return true; }
+        _ proofs = if prior is .some(previous) { previous } else { self };
+        if prior != null && !proofs.access<Bool>({ [ref ready, p, requests] data =>
+            data.ready(p, requests, ready.body$.ref())
+        }) { return false; }
         _ item! = ready;
         _ contracts! = ownership.regions.Contracts();
         _ ok = try ir.PassManager.run_on<Function>(p.ctx$.ref(), item$.mut_ref(), Function.view,
-            p.source.func, p.source.func, { [p, requests, ref! diagnostics, self, ref! contracts] target =>
-                check_ownership(p, target, requests, diagnostics, self, contracts)
+            p.source.func, p.source.func, { [p, requests, ref! diagnostics, proofs, ref! contracts] target =>
+                check_ownership(p, target, requests, diagnostics, proofs, contracts)
             }) catch issue {
                 report(diagnostics, issue.location, "invalid_ownership", "invalid ownership IR")
             };
@@ -504,6 +508,18 @@ public struct Publication: Movable {
         self.access<Void>({ [p, requests, index, item, contracts] data =>
             data.finish_ownership(p, requests, index, item, contracts$.ref());
         });
+        return true;
+    }
+
+    /// 局部编辑只允许替换普通函数。待检查项直接借用旧组的证明，缺失时交给整组重新加载。
+    public async Bool check_edits(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests,
+        diagnostic.DiagnosticStore&! diagnostics, Self& prior
+    ) {
+        _ pending = self.access<list.ArrayList<Int>>({ data => data.checks.pending.take() });
+        for index in pending.slice() {
+            if (!self.check_one(p, requests, diagnostics, index, prior = prior)) { return false; }
+        }
         return true;
     }
 
@@ -548,6 +564,10 @@ public struct Functions: Movable {
     Int count! = 0;
     map.WyHashMap<Int, Function> items! = map.WyHashMap<Int, Function>();
     map.WyHashMap<Int, Int> loaded! = map.WyHashMap<Int, Int>();
+
+    // 来源证明与定义同时发布和失效。局部重检只读取未替换的定义。
+    ownership.initializers.Sources sources! = ownership.initializers.Sources();
+    ownership.regions.Receivers receivers! = ownership.regions.Receivers();
 
     ir.Symbol? dependency(self, ir.Context& ctx, sema.signatures.Requests& requests, ir.Symbol target) {
         if (self.loaded.has(target.index)) { return target; }
@@ -849,8 +869,6 @@ struct FunctionChecks: Movable {
     map.WyHashMap<Int, (Int, ir.Location)> waiting! = map.WyHashMap<Int, (Int, ir.Location)>();
     list.ArrayList<(Int, Int)> deferred_calls! = list.ArrayList<(Int, Int)>();
     list.ArrayList<Int> pending! = list.ArrayList<Int>();
-    ownership.initializers.Sources sources! = ownership.initializers.Sources();
-    ownership.regions.Receivers receivers! = ownership.regions.Receivers();
     map.WyHashMap<Int, Bool> methods! = map.WyHashMap<Int, Bool>();
     map.WyHashMap<Int, Bool> constructors! = map.WyHashMap<Int, Bool>();
     ir.Worklist work! = ir.Worklist();
@@ -940,7 +958,11 @@ public struct FunctionBatch: Movable {
             return false;
         }
         if (!self.check_instances(p, requests, graph, diagnostics)) { return false; }
-        if (!self.results.retain) { self.results.items.clear(); }
+        if (!self.results.retain) {
+            self.results.items.clear();
+            self.results.sources = ownership.initializers.Sources();
+            self.results.receivers = ownership.regions.Receivers();
+        }
         self.checks = FunctionChecks();
         return true;
     }
@@ -971,8 +993,8 @@ public struct FunctionBatch: Movable {
                 && !item.generic && !item.constructor && item.writes.empty() else { return false; }
             ir.Replacement[0] empty = [];
             _ body! = item.body.clone_with(p.ctx$.ref(), empty[..]);
-            if (!updates.review_sources(p, requests, diagnostics$.mut_ref(), item, body$.mut_ref(),
-                operands$.ref(), symbol)) { return false; }
+            if (!self.review_sources(p, requests, diagnostics$.mut_ref(), item, body$.mut_ref(),
+                operands$.ref(), updates.checks.defaults$.ref(), true)) { return false; }
         }
         return true;
     }
@@ -989,24 +1011,25 @@ public struct FunctionBatch: Movable {
             p.ctx$.ref(), body$.ref(), owner, instance, plan$.mut_ref()) {
             return report(diagnostics, body.location(body.root()), "invalid_specialization", "invalid operands");
         }
-        return self.review_sources(p, requests, diagnostics, item, body$.mut_ref(), plan$.ref());
+        return self.review_sources(p, requests, diagnostics, item, body$.mut_ref(), plan$.ref(),
+            self.checks.defaults$.ref());
     }
 
     Bool review_sources(
         self, convert.Pipeline& p, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
-        Function& item, ir.Body&! body, sema.calls.OperandPlan& plan, ir.Symbol? edited = null
+        Function& item, ir.Body&! body, sema.calls.OperandPlan& plan,
+        sema.calls.DefaultBodies& defaults, Bool edited = false
     ) {
-        if (!p.review_calls(body, plan, self.checks.defaults$.ref())) {
+        if (!p.review_calls(body, plan, defaults)) {
             return report(diagnostics, body.location(body.root()), "invalid_parameter_default", "invalid default");
         }
         // 展开后也可能出现依赖其他定义的构造器或接收者，局部工作区缺少来源时回到完整检查。
-        if edited is .some(owner) && (self.checks.sources.dependency(p.ctx$.ref(), body, p.construct) != null
-            || self.receiver_dependency(p, requests, body, owner) != null) { return false; }
+        if (edited && !self.ready(p, requests, body)) { return false; }
         _ contracts! = ownership.regions.Contracts();
         ir.Value? destination! = null;
         if (item.constructor) { destination = body.argument(body.block(0), 0); }
-        return check_sources(p, item, body$.ref(), requests, diagnostics, self.checks.sources$.ref(),
-            self.checks.receivers$.ref(), contracts$.mut_ref(), destination);
+        return check_sources(p, item, body$.ref(), requests, diagnostics, self.results.sources$.ref(),
+            self.results.receivers$.ref(), contracts$.mut_ref(), destination);
     }
 
     Bool review_writes(
@@ -1030,8 +1053,8 @@ public struct FunctionBatch: Movable {
             _ contracts! = ownership.regions.Contracts();
             ir.Value? dest! = null;
             if (item.constructor) { dest = body.argument(body.block(0), 0); }
-            if (!check_sources(p, item, body$.ref(), requests, diagnostics, self.checks.sources$.ref(),
-                self.checks.receivers$.ref(), contracts$.mut_ref(), dest, true)) { return false; }
+            if (!check_sources(p, item, body$.ref(), requests, diagnostics, self.results.sources$.ref(),
+                self.results.receivers$.ref(), contracts$.mut_ref(), dest, true)) { return false; }
         }
         if !checked && item.writes.pending is .some(issue) {
             _ code = issue.code(item.explicit_lifetime);
@@ -1143,7 +1166,7 @@ public struct FunctionBatch: Movable {
             _ op = body.operation(i);
             if (p.ctx.prototype(body.name(op)) != p.source.call) { continue; }
             if requests.receiver_definition(p.ctx$.ref(), body.attrs(op)[0]) is .some(symbol)
-                && !self.checks.receivers.ready(symbol) && !self.checks.recursive(owner, symbol) { return symbol; }
+                && !self.results.receivers.ready(symbol) && !self.checks.recursive(owner, symbol) { return symbol; }
         }
         return null;
     }
@@ -1161,13 +1184,16 @@ public struct FunctionBatch: Movable {
         self.results.count += 1;
     }
 
-    Bool defer_ownership(Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, Int index) {
-        _ body = self.results.items.get(index)$.some().body$.ref();
+    Bool ready(self, convert.Pipeline& p, sema.signatures.Requests& requests, ir.Body& body) {
         _ symbol = func.symbol(p.ctx$.ref(), body.attrs(body.root())[0])$.some();
-        if (self.checks.sources.dependency(p.ctx$.ref(), body, p.construct) == null
-            && self.receiver_dependency(p, requests, body, symbol) == null) { return false; }
+        return self.results.sources.dependency(p.ctx$.ref(), body, p.construct) == null
+            && self.receiver_dependency(p, requests, body, symbol) == null;
+    }
+
+    Bool defer_ownership(Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, Int index) {
+        if (self.ready(p, requests, self.results.body_at(index))) { return false; }
         self.checks.pending.add(index);
-        self.checks.work.add();
+        if (requests.incremental || self.checks.reads == null) { self.checks.work.add(); }
         return true;
     }
 
@@ -1180,11 +1206,11 @@ public struct FunctionBatch: Movable {
         _ symbol = func.symbol(p.ctx$.ref(), signature)$.some();
         if (body.block_count() != 0) {
             if requests.receiver_definition(p.ctx$.ref(), signature) is .some(method) {
-                self.checks.receivers.publish(method, contracts.fields_only(signature));
+                self.results.receivers.publish(method, contracts.fields_only(signature));
                 self.checks.work.wake(UInt64(method.index) * 2);
             }
             if (item.constructor) {
-                _ source = self.checks.sources.publish(p.ctx$.ref(), body, contracts);
+                _ source = self.results.sources.publish(p.ctx$.ref(), body, contracts);
                 self.checks.work.wake(UInt64(source.index) * 2);
             }
         }
@@ -1322,7 +1348,7 @@ public struct FunctionBatch: Movable {
             _ item = self.results.items.get(index)$.some();
             _ symbol = func.symbol(p.ctx$.ref(), item.body.attrs(item.body.root())[0])$.some();
             self.checks.waiting.remove(symbol.index);
-            if self.checks.sources.dependency(p.ctx$.ref(), item.body$.ref(), p.construct) is .some(dep) {
+            if self.results.sources.dependency(p.ctx$.ref(), item.body$.ref(), p.construct) is .some(dep) {
                 self.checks.wait_for(task, symbol, dep.symbol, dep.site);
                 if (!self.checks.constructors.has(dep.symbol.index)) { return .load(dep.symbol, task); }
                 continue;
