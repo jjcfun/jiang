@@ -113,7 +113,8 @@ flowchart TD
 
 [SourceStore](../../src/compiler/source/store.jiang) 管理路径、覆盖内容和修订号。
 [包图](../../src/compiler/rebuild/package_graph.jiang) 逐轮核对清单、依赖与目录边界。
-普通源码的[解析 Pass](../../src/compiler/rebuild/parse.jiang) 通过 PassManager.run_on 执行。
+普通源码和包清单共用[解析 Pass](../../src/compiler/rebuild/parse.jiang)，通过 PassManager.run_on 执行。
+入口文法由调用方指定，同一文件按不同文法读取时不能共用解析结果。
 任务从 SourceStore 借用当前源码，文件身份取自 `jiang.source.file` 根操作的位置。
 解析成功后原位转换为 `jiang.syntax.file`，通过文件根验证后才能交付。失败时只交付诊断。
 [syntax.File](../../src/compiler/dialect/jiang/syntax/syntax.jiang) 独占文件根、按源码顺序排列的声明 Body
@@ -134,7 +135,8 @@ flowchart TD
 文件槽和声明起点只在对应的声明顺序下有效。跨轮请求用文件身份作键，读取源码修订作为依赖。
 
 文件根与各声明仍是独立的 Body。通用 IR 遍历尚未覆盖文件到声明的包含关系，声明仍在登记时单独验证。
-[解析任务](../../src/compiler/rebuild/tasks.jiang)仍自行检查修订和安排批次。包清单由包图同步解析。
+[解析任务](../../src/compiler/rebuild/tasks.jiang)仍自行检查修订和安排批次。包图在检查清单字段后释放临时语法，
+只复用同一修订下通过检查的字段。目录边界探测只识别清单标记，不要求整份清单合法。
 接入请求图时由请求认领决定是否生产，已发现的文件可以提前请求，消费顺序独立于任务完成顺序。
 请求发布的语法必须在凭据有效期间可读。文件删除或替换时先撤回依赖并等待使用者退出，再释放旧声明。
 
