@@ -93,19 +93,14 @@ source.SourceId? resolve_import(
     return null;
 }
 
-struct FileRange: Copyable {
-    source.SourceId file;
-    Int revision!;
+struct FileBinding: Copyable {
     Int? root;
-    Int start;
-    Int count;
     Bool library = false;
 }
 
-Bool independent(parser.ParsedFile& unit, ir.Context& ctx, syntax.FunctionOps ops) {
-    if (!unit.ready() || ops.needs_evaluation(ctx, unit.file$.ref())) { return false; }
-    if (!unit.file.names.empty()) { return false; }
-    for ref item in unit.file.bodies.slice() {
+Bool independent(syntax.File& unit, ir.Context& ctx, syntax.FunctionOps ops) {
+    if (!unit.names.empty() || ops.needs_evaluation(ctx, unit)) { return false; }
+    for ref item in unit.bodies.slice() {
         _ root = item.root();
         if (item.name(root) == ops.function) { continue; }
         guard item.name(root) == syntax.alias_op(ctx)
@@ -115,29 +110,15 @@ Bool independent(parser.ParsedFile& unit, ir.Context& ctx, syntax.FunctionOps op
     return true;
 }
 
-/// 一次刷新内的解析结果只有一个所有者。预检借用整份文件，接受后移交正文和诊断。
-struct ParsedFiles: Movable {
-    map.WyHashMap<Int, parser.ParsedFile> units! = map.WyHashMap<Int, parser.ParsedFile>();
+/// 协调任务只持有本轮新解析、待接受的文件。
+alias ParsedFiles = map.WyHashMap<Int, parser.ParsedFile>;
 
-    /// 重新发现文件时只归还整份语法。若已有本轮解析结果，旧文件直接释放。
-    Void recycle(Self&! self, syntax.Files&! bodies, list.ArrayList<FileRange>&! active) {
-        assert(bodies.file_count() == active.len());
-        while !active.empty() {
-            _ prior = active.pop();
-            _ file = bodies.pop();
-            assert(file.id == prior.file.index);
-            if (!self.units.has(file.id)) { self.units.set(file.id, parser.ParsedFile(file, prior.revision)); }
-        }
-        bodies$.set(syntax.Files());
-    }
-}
-
-/// 完整声明组保留文件范围和导入凭据。
+/// 完整声明组只记录包归属和导入凭据。
 struct GroupInputs: Movable {
     Bool track;
     Bool release = false;
     Bool local_edits! = true;
-    list.ArrayList<FileRange> sources_read! = list.ArrayList<FileRange>();
+    list.ArrayList<FileBinding> bindings! = list.ArrayList<FileBinding>();
     list.ArrayList<(syntax.Alias, ir.Location, source.SourceId)> imports!
         = list.ArrayList<(syntax.Alias, ir.Location, source.SourceId)>();
     list.ArrayList<(ir.Attribute, source.SourceId, Bool)> builtins!
@@ -155,15 +136,16 @@ struct GroupInputs: Movable {
     Bool current(
         self, ir.Context&! ctx, syntax.FunctionOps ops, sources.SourceStore&! files,
         packages.Graph&! graph, source.SourceId entry, sema.Resolution& resolution,
-        list.ArrayList<Int>&! changed
+        syntax.Files& current, list.ArrayList<Int>&! changed
     ) {
         guard self.version is .some(token) && resolution.shared.current(token)
-            && !self.sources_read.empty() && self.sources_read.get(0).file == entry else { return false; }
-        for Int i in 0..self.sources_read.len() {
-            _ item = self.sources_read.get(i);
-            if (!packages.read_source(files, item.file)) { return false; }
-            if (files.revision(item.file) != item.revision) {
-                if (!self.local_edits || item.library) { return false; }
+            && current.file_count() != 0 && current.file_at(0).id == entry.index else { return false; }
+        for Int i in 0..self.bindings.len() {
+            _ item = current.file_at(i);
+            _ file = source.SourceId(item.id);
+            if (!packages.read_source(files, file)) { return false; }
+            if (files.revision(file) != item.revision) {
+                if (!self.local_edits || self.bindings.get(i).library) { return false; }
                 changed.add(i);
             }
         }
@@ -176,8 +158,9 @@ struct GroupInputs: Movable {
                 return false;
             }
         }
-        for item in self.sources_read.slice() {
-            if (graph.root_file(item.file) != item.root) { return false; }
+        for Int i in 0..self.bindings.len() {
+            _ file = source.SourceId(current.file_at(i).id);
+            if (graph.root_file(file) != self.bindings.get(i).root) { return false; }
         }
         for item in self.builtins.slice() { if (item[2]) { graph.include(item[1]); } }
         return true;
@@ -185,23 +168,21 @@ struct GroupInputs: Movable {
 
     /// 预检只借用文件。整组按原语法位置转换，挂起时仍能定位本轮其他文件里的定义。
     async Bool plan(
-        self, convert.Pipeline& p, syntax.FunctionOps ops, sources.SourceStore& files, Int[]& changed,
+        convert.Pipeline& p, syntax.FunctionOps ops, sources.SourceStore& files, Int[]& changed,
         syntax.Files& previous, ParsedFiles&! parsed, sema.signatures.Requests&! requests,
         stages.Publication& output, list.ArrayList<stages.Edit>&! edits
     ) {
         _ ctx = p.ctx$.ref();
-        _ inputs = self.sources_read.slice();
         for Int cursor in 0..changed.length {
-            _ old = inputs[changed[cursor]];
-            tasks.parse_files(ctx, ops, files, parsed.units$.mut_ref(), old.file, cursor + 1,
-                { [inputs, changed] i =>
+            _ old = previous.file_at(changed[cursor]);
+            tasks.parse_files(ctx, ops, files, previous, parsed, source.SourceId(old.id), cursor + 1,
+                { [previous, changed] i =>
                     if (i >= changed.length) { return null; }
-                    inputs[changed[i]].file.index
+                    previous.file_at(changed[i]).id
                 });
-            _ unit = parsed.units.get(old.file.index)$.some();
-            if (!unit.ready() || unit.file.bodies.len() != old.count
-                || ops.needs_evaluation(ctx, unit.file$.ref())) { return false; }
-            _ names = previous.file_at(changed[cursor]).names$.ref();
+            _ unit = parsed.get(old.id)$.some();
+            if (!unit.ready() || ops.needs_evaluation(ctx, unit.file$.ref())) { return false; }
+            _ names = old.names$.ref();
             if (unit.file.names.len() != names.len()) { return false; }
             for Int i in 0..unit.file.names.len() {
                 _ name = unit.file.names.get(i);
@@ -211,13 +192,9 @@ struct GroupInputs: Movable {
         _ positions! = list.ArrayList<Int>();
         _ input! = list.ArrayList<ir.Body&>();
         for index in changed {
-            _ old = self.sources_read.get(index);
-            _ items = parsed.units.get(old.file.index)$.some().file.bodies$.ref();
-            for Int i in 0..old.count {
-                if (previous.ref_at(old.start + i).same_structure(items.ref_at(i))) { continue; }
-                positions.add(old.start + i);
-                input.add(items.ref_at(i));
-            }
+            _ id = previous.file_at(index).id;
+            _ file = parsed.get(id)$.some().file$.ref();
+            if (!previous.changes(index, file, positions$.mut_ref(), input$.mut_ref())) { return false; }
         }
         if (positions.empty()) { return true; }
         _ symbols! = list.ArrayList<ir.Symbol>();
@@ -230,25 +207,25 @@ struct GroupInputs: Movable {
 
     /// 声明同步成功即接管新语法。失败或取消时不发布该轮的版本凭据。
     Void accept(
-        Self&! self, sources.SourceStore& files, Int[]& changed, ParsedFiles&! parsed,
-        syntax.Files&! current, stages.Edit[]& edits
+        Int[]& changed, ParsedFiles&! parsed, syntax.Files&! current, stages.Edit[]& edits
     ) {
         Int cursor! = edits.length;
         Int i! = changed.length;
         while i > 0 {
             i -= 1;
             _ index = changed[i];
-            _ file = self.sources_read.get(index);
-            self.sources_read.mut_ref_at(index).revision = files.revision(file.file);
-            _ unit! = parsed.units.take(file.file.index)$.some();
+            _ start = current.first(index);
+            _ id = current.file_at(index).id;
+            _ unit! = parsed.take(id)$.some();
             _ items! = unit.file.bodies.take();
             while !items.empty() {
                 _ item = items.pop();
-                _ position = file.start + items.len();
+                _ position = start + items.len();
                 if (cursor == 0 || edits[cursor - 1].input != position) { continue; }
                 current.replace_declaration(index, items.len(), item);
                 cursor -= 1;
             }
+            current.set_revision(index, unit.file.revision);
         }
         assert(cursor == 0);
     }
@@ -292,6 +269,7 @@ async Bool collect_group(
     packages.Graph&! graph, sema.signatures.Requests&! requests, Bool syntax_only, Bool release,
     diagnostic.DiagnosticStore&! diagnostics, GroupInputs&! group, ParsedFiles&! ready
 ) {
+    bodies.begin();
     _ pending! = list.ArrayList<(Int, ir.Symbol?)>();
     Int cursor! = 0;
     Bool core! = false;
@@ -301,12 +279,14 @@ async Bool collect_group(
         while requests.declarations().file_at(cursor) is .some(id) {
             _ file = source.SourceId(id);
             _ index = requests.symbols_view();
-            tasks.parse_files(p.ctx$.ref(), ops, files, ready.units$.mut_ref(), file, cursor + 1,
+            tasks.parse_files(p.ctx$.ref(), ops, files, bodies$.ref(), ready, file, cursor + 1,
                 { [index] i => index.file_at(i) });
             cursor += 1;
             _ start = bodies.len();
-            _ unit! = ready.units.take(id)$.some();
-            if (!unit.publish(diagnostics, bodies)) { return false; }
+            if ready.take(id) is .some(unit) {
+                _ parsed! = unit;
+                if (!parsed.publish(diagnostics, bodies)) { return false; }
+            } else { bodies.include(id); }
             _ library = !syntax_only && packages.Graph.library_file(files, file);
             for Int i in start..bodies.len() {
                 _ kind = bodies.ref_at(i).name(bodies.ref_at(i).root());
@@ -342,9 +322,7 @@ async Bool collect_group(
             }
             if (group.track) {
                 if (!library && ops.needs_evaluation(p.ctx$.ref(), bodies$.ref(), start)) { group.local_edits = false; }
-                group.sources_read.add(FileRange(file = file, revision = files.revision(file),
-                    root = graph.root_file(file), start = start, count = bodies.len() - start,
-                    library = library));
+                group.bindings.add(FileBinding(root = graph.root_file(file), library = library));
             }
         }
         if (imports.traits && !core) {
@@ -421,6 +399,7 @@ async Bool collect_group(
         }
         pending = deferred;
     }
+    bodies.finish();
     ir.Context&! ctx = p.ctx$.mut_ref();
     if requests.declarations().finish(ctx, p.resolution$.ref()) is .some(issue) {
         return stages.report(diagnostics, issue.location, issue.code, issue.code);
@@ -433,7 +412,6 @@ enum Preparation: Copyable { ready, group, failed }
 /// 跨编辑保留可达文件的语法。只暂存本轮新解析的文件，绑定和函数失效由语义方言决定。
 public struct FileInputs: Movable {
     GroupInputs? group! = null;
-    list.ArrayList<FileRange> active! = list.ArrayList<FileRange>();
     syntax.Files current! = syntax.Files();
 
     public Int len(self) { return self.current.len(); }
@@ -470,14 +448,14 @@ public struct FileInputs: Movable {
         if self.group is .some(ref _ prior!) {
             _ changed! = list.ArrayList<Int>();
             if (prior.release == release && prior.current(p.ctx$.mut_ref(), pass.syntax, files, graph, entry,
-                p.resolution$.ref(), changed$.mut_ref())) {
+                p.resolution$.ref(), self.current$.ref(), changed$.mut_ref())) {
                 if (changed.empty()) { return 0; }
                 _ edits! = list.ArrayList<stages.Edit>();
                 _ version = prior.version;
                 prior.version = null;
-                if prior.plan(p$.ref(), pass.syntax, files, changed.slice(), self.current$.ref(),
+                if GroupInputs.plan(p$.ref(), pass.syntax, files, changed.slice(), self.current$.ref(),
                     parsed$.mut_ref(), requests, publication, edits$.mut_ref()) {
-                    prior.accept(files, changed.slice(), parsed$.mut_ref(), self.current$.mut_ref(), edits.slice());
+                    GroupInputs.accept(changed.slice(), parsed$.mut_ref(), self.current$.mut_ref(), edits.slice());
                     _ result = revisions.convert_changes(p, pass, self.current$.ref(), publication,
                         requests, diagnostics, edits.slice());
                     if result is .installed(count) {
@@ -492,11 +470,10 @@ public struct FileInputs: Movable {
                     }
                 }
             }
-            // 交还文件语法之前撤回对应产物。即使新入口预检失败，也不能读到悬空的定义。
+            // 重新发现前撤回旧产物，语法仍可按文件身份和修订复用。
             publication$.set(stages.Publication(retain = true));
             if (!diagnostics.empty()) { return null; }
             prior.version = null;
-            parsed.recycle(self.current$.mut_ref(), prior.sources_read$.mut_ref());
             // 核对旧边可能进入已删除或错误的目录模块，下一次发现必须从入口重新出发。
             graph.begin_generation();
             if (package_entry && graph.load(p.ctx$.mut_ref(), pass.syntax, files, input, diagnostics) != entry) {
@@ -506,15 +483,14 @@ public struct FileInputs: Movable {
         Preparation state;
         if self.group != null || requests.symbols_view().file_at(0) != null
             && requests.symbols_view().file_at(0) != entry.index {
-            _ next! = FileInputs();
             _ fresh! = requests.fresh_entry(true);
             _ dialect = sema.dialect(p.ctx$.mut_ref());
             _ resolution = sema.Resolution.define(p.ctx$.mut_ref(), dialect);
-            state = next.prepare(p.ctx$.mut_ref(), resolution$.ref(), pass.syntax, files, entry, graph,
+            state = self.prepare(p.ctx$.mut_ref(), resolution$.ref(), pass.syntax, files, entry, graph,
                 fresh$.mut_ref(), diagnostics, parsed$.mut_ref());
             if (state == .ready) {
                 if (self.group == null) { publication$.set(stages.Publication(retain = true)); }
-                self$.set(next);
+                self.group = null;
                 requests$.set(fresh);
                 p.resolution = resolution;
             }
@@ -522,7 +498,10 @@ public struct FileInputs: Movable {
             state = self.prepare(p.ctx$.mut_ref(), p.resolution$.ref(), pass.syntax, files, entry, graph,
                 requests, diagnostics, parsed$.mut_ref());
         }
-        if (state == .failed) { return null; }
+        if (state == .failed) {
+            if (self.group != null) { self.current = syntax.Files(); }
+            return null;
+        }
         if (state == .ready) {
             _ result = revisions.refresh_bodies(p, pass, self.current$.ref(), publication, requests, diagnostics);
             if result is .installed(count) {
@@ -532,7 +511,6 @@ public struct FileInputs: Movable {
             }
             if !(result is .rebuild) { return null; }
         }
-        parsed.recycle(self.current$.mut_ref(), self.active$.mut_ref());
         return self.check_group(p, pass.syntax, files, entry, graph, requests, publication,
             diagnostics, parsed$.mut_ref(), release);
     }
@@ -564,32 +542,26 @@ public struct FileInputs: Movable {
         _ next! = requests.fresh_entry(false);
         next.declarations().intern_module(p.ctx$.ref(), entry.index, graph.root_file(entry));
         _ inputs! = GroupInputs(track = true, release = release);
-        _ bodies! = syntax.Files();
-        self$.set(FileInputs());
         self.group = GroupInputs(track = true);
         publication$.set(stages.Publication(retain = true));
         requests$.set(next);
-        if (!collect_group(p, ops, files, bodies$.mut_ref(), graph, requests, false, release, diagnostics,
-            inputs$.mut_ref(), parsed)) { return null; }
+        if (!collect_group(p, ops, files, self.current$.mut_ref(), graph, requests, false, release, diagnostics,
+            inputs$.mut_ref(), parsed)) {
+            self.current = syntax.Files();
+            return null;
+        }
         _ text! = std.StringBuilder();
         Bool unaligned! = false;
-        guard lowering.run(p, ops, bodies$.ref(), requests, .check, null, text$.mut_ref(), diagnostics,
-            files, unaligned$.mut_ref(), graph$.ref(), preserve = true) is .some(results) else { return null; }
+        guard lowering.run(p, ops, self.current$.ref(), requests, .check, null, text$.mut_ref(), diagnostics,
+            files, unaligned$.mut_ref(), graph$.ref(), preserve = true) is .some(results) else {
+            self.current = syntax.Files();
+            return null;
+        }
         _ key = syntax.spelling(p.ctx$.ref(), "<checked-file-group>");
         inputs.version = p.resolution.shared.read(key, key);
         self.group = inputs;
-        self.current = bodies;
         publication$.set(results);
         return publication.len();
-    }
-
-    Int? current_file(
-        FileRange[]& active, map.WyHashMap<Int, Int>& previous, sources.SourceStore& files, source.SourceId file
-    ) {
-        guard previous.get(file.index) is .some(slot) else { return null; }
-        _ item = active[slot$.get()];
-        if (item.revision != files.revision(file)) { return null; }
-        return slot$.get();
     }
 
     async Preparation prepare(
@@ -598,8 +570,6 @@ public struct FileInputs: Movable {
         sema.signatures.Requests&! requests, diagnostic.DiagnosticStore&! diagnostics, ParsedFiles&! parsed
     ) {
         if (requests.declarations().discover(ctx, entry.index, graph.root_file(entry)) != 0) { return .failed; }
-        _ previous! = map.WyHashMap<Int, Int>();
-        for Int i in 0..self.active.len() { previous.set(self.active.get(i).file.index, i); }
         _ queue! = list.ArrayList<Int>();
         _ seen! = map.WyHashMap<Int, Bool>();
         _ imports! = list.ArrayList<sema.symbols.Import>();
@@ -612,30 +582,24 @@ public struct FileInputs: Movable {
             cursor += 1;
             _ index = requests.symbols_view();
             _ file = source.SourceId(index.file_at(id)$.some());
-            _ active = self.active.slice();
-            ir.Body[]& items;
-            if Self.current_file(active, previous$.ref(), files, file) is .some(cached) {
-                items = self.current.file_at(cached).bodies.slice();
+            _ order = queue.slice();
+            tasks.parse_files(ctx, ops, files, self.current$.ref(), parsed, file, cursor,
+                { [index, order] i =>
+                    if (i >= order.length) { return null; }
+                    index.file_at(order[i])
+                });
+            syntax.File& unit;
+            if parsed.get(file.index) is .some(result) {
+                if (!result.ready() || !independent(result.file$.ref(), ctx, ops)) { return .group; }
+                unit = result.file$.ref();
             } else {
-                _ order = queue.slice();
-                _ inputs = files$.ref();
-                tasks.parse_files(ctx, ops, inputs, parsed.units$.mut_ref(), file, cursor,
-                    { [index, order, active, inputs, ref previous] i =>
-                        if (i >= order.length) { return null; }
-                        _ candidate = index.file_at(order[i])$.some();
-                        if (Self.current_file(active, previous, inputs, source.SourceId(candidate)) != null) {
-                            return null;
-                        }
-                        candidate
-                    });
-                _ unit = parsed.units.get(file.index)$.some();
-                if (!independent(unit, ctx, ops)) { return .group; }
-                items = unit.file.bodies.slice();
+                unit = self.current.find(file.index)$.some();
+                if (self.group != null && !independent(unit, ctx, ops)) { return .group; }
             }
-            if (!Self.discover(ctx, ops, files, graph, requests, items, queue$.mut_ref(),
+            if (!Self.discover(ctx, ops, files, graph, requests, unit.bodies.slice(), queue$.mut_ref(),
                 seen$.mut_ref(), imports$.mut_ref(), aliases$.mut_ref(), diagnostics)) { return .failed; }
         }
-        if (!self.revise(ctx, resolution, ops, requests, graph, queue.slice(), previous$.ref(), parsed,
+        if (!self.revise(ctx, resolution, ops, requests, graph, queue.slice(), parsed,
             imports.slice(), aliases.slice(), diagnostics)) {
             // 方言拒绝局部更新时交给正式声明收集。已有诊断的错误不能被重新收集掩盖。
             if (diagnostics.empty()) { return .group; }
@@ -674,23 +638,15 @@ public struct FileInputs: Movable {
         sema.signatures.Requests&! requests, packages.Graph& graph, Int[]& order,
         ParsedFiles& fresh, sema.symbols.Import[]& imports
     ) {
-        if (self.active.empty() || !self.same_order(requests.symbols_view(), order)) { return false; }
+        if (self.group != null || !self.same_order(requests.symbols_view(), order)) { return false; }
         _ positions! = list.ArrayList<Int>();
         _ input! = list.ArrayList<ir.Body&>();
         for Int slot in 0..order.length {
-            _ id = order[slot];
-            _ old = self.active.get(slot);
-            _ file = old.file;
-            if (graph.root_file(file) != requests.symbols_view().package_root(id)) { return false; }
-            guard fresh.units.get(file.index) is .some(next) else { continue; }
-            if (old.count != next.file.bodies.len()) { return false; }
-            for Int i in 0..old.count {
-                _ item = next.file.bodies.ref_at(i);
-                _ position = old.start + i;
-                if (self.current.ref_at(position).same_structure(item)) { continue; }
-                if (item.name(item.root()) != ops.function) { return false; }
-                positions.add(position);
-                input.add(item);
+            _ file = source.SourceId(self.current.file_at(slot).id);
+            if (graph.root_file(file) != requests.symbols_view().package_root(order[slot])) { return false; }
+            guard fresh.get(file.index) is .some(next) else { continue; }
+            if (!self.current.changes(slot, next.file$.ref(), positions$.mut_ref(), input$.mut_ref())) {
+                return false;
             }
         }
         return requests.prepare_body_edits(ctx, resolution, ops, self.current$.ref(), positions.slice(),
@@ -701,8 +657,7 @@ public struct FileInputs: Movable {
     async Bool revise(
         self, ir.Context& ctx, sema.Resolution& resolution, syntax.FunctionOps ops,
         sema.signatures.Requests&! requests, packages.Graph& graph, Int[]& order,
-        map.WyHashMap<Int, Int>& previous, ParsedFiles& fresh,
-        sema.symbols.Import[]& imports, (syntax.Alias, ir.Location)[]& aliases,
+        ParsedFiles& fresh, sema.symbols.Import[]& imports, (syntax.Alias, ir.Location)[]& aliases,
         diagnostic.DiagnosticStore&! diagnostics
     ) {
         if (self.revise_bodies(ctx, resolution, ops, requests, graph, order, fresh, imports)) { return true; }
@@ -713,11 +668,11 @@ public struct FileInputs: Movable {
         for id in order {
             _ file = source.SourceId(requests.symbols_view().file_at(id)$.some());
             roots.set(id, graph.root_file(file));
-            if fresh.units.get(file.index) is .some(parsed) {
+            if fresh.get(file.index) is .some(parsed) {
                 for ref item in parsed.file.bodies.slice() { ordered.add(item); }
             } else {
-                _ prior = self.active.get(previous.get(file.index)$.some()$.get());
-                for Int i in 0..prior.count { ordered.add(self.current.ref_at(prior.start + i)); }
+                _ prior = self.current.find(file.index)$.some();
+                for ref item in prior.bodies.slice() { ordered.add(item); }
             }
         }
         return try requests.revise_sources(ctx, resolution, ops, self.current$.ref(),
@@ -727,22 +682,23 @@ public struct FileInputs: Movable {
     }
 
     Bool same_order(self, sema.symbols.Symbols& names, Int[]& order) {
-        if (self.active.len() != order.length) { return false; }
+        if (self.current.file_count() != order.length) { return false; }
         for Int i in 0..order.length {
-            if (names.file_at(order[i]) != self.active.get(i).file.index) { return false; }
+            if (names.file_at(order[i]) != self.current.file_at(i).id) { return false; }
         }
         return true;
     }
 
     Void accept(Self&! self, sema.symbols.Symbols& names, Int[]& order, ParsedFiles&! fresh) {
-        if (fresh.units.empty() && self.same_order(names, order)) { return; }
-        fresh.recycle(self.current$.mut_ref(), self.active$.mut_ref());
+        if (fresh.empty() && self.same_order(names, order)) { return; }
+        self.current.begin();
         for id in order {
-            _ file = source.SourceId(names.file_at(id)$.some());
-            _ unit! = fresh.units.take(file.index)$.some();
-            self.active.add(FileRange(file = file, revision = unit.revision, root = names.package_root(id),
-                start = self.current.len(), count = unit.file.bodies.len()));
-            self.current.add(unit.take());
+            _ file = names.file_at(id)$.some();
+            if fresh.take(file) is .some(unit) {
+                _ parsed! = unit;
+                self.current.add(parsed.file.take());
+            } else { self.current.include(file); }
         }
+        self.current.finish();
     }
 }
