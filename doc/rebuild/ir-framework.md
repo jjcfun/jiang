@@ -95,7 +95,7 @@ flowchart TD
 | Dialect | 定义操作、类型、属性、验证规则及接口 |
 | Operation | 表达声明、作用域、待解问题和已确定的语义事实 |
 | AnalysisManager | 按 IR 单元缓存可重算的分析结果，跟踪依赖并在改写后使受影响的结果失效 |
-| PassManager | 组织 Pass，检查运行范围和所需方言，在调用方的执行域中依次运行异步 Pass |
+| PassManager | 按根操作组织和执行异步 Pass，检查输入、输出及 IR 结构 |
 | RequestManager | 合并相同请求，跟踪跨任务依赖，协调结果发布、唤醒与增量失效 |
 | Driver | 管理编译会话、输入、目标选择、执行资源与产物 |
 
@@ -214,7 +214,8 @@ Pass 从选定操作出发分析或改写 IR。Trait 声明操作的静态性质
 
 语言包显式依赖公开方言。方言身份由包和方言名共同决定，依赖别名只影响本地引用。
 宿主按包依赖注册方言、转换规则和可选的 Pass。注册只提供能力，Driver 按目标选择执行流程。
-Pass 声明运行范围和可能生成的方言，PassManager 在运行前确保这些方言已加载，按所选流程执行。
+方言的注册和查找属于 Context。PassManager 接收已组装的 Pass 或转换目标，按根操作执行。
+一个 Pass 可以处理多个方言的操作，同一方言也可以参与多个 Pass。方言无需自行启动下一步转换。
 
 转换 Pass 可以组合多个包提供的规则。例如[几何包](../../test/compiler/ir/framework/geometry)
 将 `geom.length_sq` 转成 `vec.dot2`，[向量包](../../test/compiler/ir/framework/vector)提供点积展开规则。

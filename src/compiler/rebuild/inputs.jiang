@@ -121,10 +121,31 @@ source.SourceId? resolve_import(
     return null;
 }
 
+struct GroupFile: Copyable {
+    source.SourceId file;
+    Int revision!;
+    Int? root;
+    Int start;
+    Int count;
+    Int first;
+    Int end;
+    Bool library;
+}
+
+Void candidates(ir.Context& ctx, parser.ScannedFile& stream, list.ArrayList<ir.Attribute>&! names) {
+    for Int i in 0..stream.token_count() {
+        if stream.identifier(i) is .some(name) && core_use(stream, i, name) != null {
+            names.add(syntax.spelling(ctx, name));
+        }
+    }
+}
+
 /// 完整声明组的输入凭据。只保存版本、路径和目标身份，不保留文件正文或解析器。
 struct GroupInputs: Movable {
     Bool track;
-    list.ArrayList<(source.SourceId, Int, Int?)> sources_read! = list.ArrayList<(source.SourceId, Int, Int?)>();
+    Bool local_edits! = true;
+    list.ArrayList<GroupFile> sources_read! = list.ArrayList<GroupFile>();
+    list.ArrayList<ir.Attribute> names! = list.ArrayList<ir.Attribute>();
     list.ArrayList<(syntax.Alias, ir.Location, source.SourceId)> imports!
         = list.ArrayList<(syntax.Alias, ir.Location, source.SourceId)>();
     list.ArrayList<(ir.Attribute, source.SourceId, Bool)> builtins!
@@ -141,12 +162,18 @@ struct GroupInputs: Movable {
 
     Bool current(
         self, ir.Context&! ctx, syntax.FunctionOps ops, sources.SourceStore&! files,
-        packages.Graph&! graph, source.SourceId entry, sema.Resolution& resolution
+        packages.Graph&! graph, source.SourceId entry, sema.Resolution& resolution,
+        list.ArrayList<Int>&! changed
     ) {
         guard self.version is .some(token) && resolution.shared.current(token)
-            && !self.sources_read.empty() && self.sources_read.get(0)[0] == entry else { return false; }
-        for item in self.sources_read.slice() {
-            if (!packages.read_source(files, item[0]) || files.revision(item[0]) != item[1]) { return false; }
+            && !self.sources_read.empty() && self.sources_read.get(0).file == entry else { return false; }
+        for Int i in 0..self.sources_read.len() {
+            _ item = self.sources_read.get(i);
+            if (!packages.read_source(files, item.file)) { return false; }
+            if (files.revision(item.file) != item.revision) {
+                if (!self.local_edits || item.library) { return false; }
+                changed.add(i);
+            }
         }
         for item in self.builtins.slice() {
             if (packages.Graph.builtin(files, ctx.attribute_name(item[0])) != item[1]) { return false; }
@@ -158,10 +185,55 @@ struct GroupInputs: Movable {
             }
         }
         for item in self.sources_read.slice() {
-            if (graph.root_file(item[0]) != item[2]) { return false; }
+            if (graph.root_file(item.file) != item.root) { return false; }
         }
         for item in self.builtins.slice() { if (item[2]) { graph.include(item[1]); } }
         return true;
+    }
+
+    /// 先预检所有文件。声明位置、候选名或导入改变时仍由完整收集决定作用域。
+    async Int? recheck(
+        Self&! self, convert.Pipeline& p, sema.functions.FunctionPass& pass, sources.SourceStore& files,
+        sema.signatures.Requests& requests, stages.Publication&! output, list.ArrayList<ir.Body>&! previous,
+        Int[]& changed
+    ) {
+        _ errors! = diagnostic.DiagnosticStore();
+        _ input! = list.ArrayList<ir.Body>();
+        _ positions! = list.ArrayList<Int>();
+        _ symbols! = list.ArrayList<ir.Symbol>();
+        _ ctx = p.ctx$.ref();
+        for index in changed {
+            _ old = self.sources_read.get(index);
+            _ unit! = parser.ParsedFile(ctx, pass.syntax, old.file.index, files.get(old.file).text[..]);
+            _ items! = list.ArrayList<ir.Body>();
+            if (!unit.publish(errors$.mut_ref(), items$.mut_ref()) || !errors.empty() || items.len() != old.count
+                || pass.syntax.needs_evaluation(ctx, items$.ref())) { return null; }
+            _ names! = list.ArrayList<ir.Attribute>();
+            candidates(ctx, unit.stream$.ref(), names$.mut_ref());
+            if (names.len() != old.end - old.first) { return null; }
+            for Int i in 0..names.len() { if (names.get(i) != self.names.get(old.first + i)) { return null; } }
+            while !items.empty() {
+                _ item = items.pop();
+                _ pos = old.start + items.len();
+                if (previous.ref_at(pos).same_structure(item$.ref())) { continue; }
+                guard requests.unchanged_declaration(ctx, pass.syntax, item$.ref()) is .some(symbol)
+                    else { return null; }
+                positions.add(pos);
+                symbols.add(symbol);
+                input.add(item);
+            }
+        }
+        if (!input.empty()) {
+            if (!evaluations.Requests.recheck_isolated(p, pass, input$.ref(), output, requests, symbols.slice())) {
+                return null;
+            }
+            while !input.empty() { previous.set(positions.pop(), input.pop()); }
+        }
+        for index in changed {
+            _ file = self.sources_read.get(index).file;
+            self.sources_read.mut_ref_at(index).revision = files.revision(file);
+        }
+        return symbols.len();
     }
 }
 
@@ -231,7 +303,6 @@ async Bool collect_group(
     while true {
         while requests.declarations().file_at(cursor) is .some(id) {
             _ file = source.SourceId(id);
-            if (group.track) { group.sources_read.add((file, files.revision(file), graph.root_file(file))); }
             if (parsed.empty() && requests.declarations().file_at(cursor + 1) != null) {
                 _ limit = Int(cpu.available_count());
                 if (limit > 1) { parsed = parse_batch(p.ctx$.ref(), ops, files, requests.declarations(), cursor, limit); }
@@ -242,6 +313,15 @@ async Bool collect_group(
                 else { parsed.pop() };
             if (!unit.publish(diagnostics, bodies)) { return false; }
             _ library = !syntax_only && packages.Graph.library_file(files, file);
+            if (group.track) {
+                _ first = group.names.len();
+                if (!library) {
+                    candidates(p.ctx$.ref(), unit.stream$.ref(), group.names$.mut_ref());
+                    if (ops.needs_evaluation(p.ctx$.ref(), bodies$.ref(), start)) { group.local_edits = false; }
+                }
+                group.sources_read.add(GroupFile(file = file, revision = files.revision(file), root = graph.root_file(file),
+                    start = start, count = bodies.len() - start, first = first, end = group.names.len(), library = library));
+            }
             for Int i in start..bodies.len() {
                 _ kind = bodies.ref_at(i).name(bodies.ref_at(i).root());
                 if (kind == ops.builtin_constant) {
@@ -262,6 +342,7 @@ async Bool collect_group(
                     return stages.report(diagnostics, site, "extern_builtin_internal_only", "reserved declaration");
                 }
                 if (!syntax_only && item.name(item.root()) == ops.computed_alias) {
+                    group.local_edits = false;
                     _ member = try requests.declarations().reserve_computed(p.ctx$.mut_ref(), ops, item)
                         catch issue { return stages.report(diagnostics, issue.location, issue.code, issue.code); };
                     pending.add((i, member));
@@ -428,8 +509,14 @@ public struct FileInputs: Movable {
             stages.report(diagnostics, loc, "import_not_found", "cannot load entry");
             return null;
         }
-        if self.group is .some(ref _ prior) {
-            if (prior.current(p.ctx$.mut_ref(), pass.syntax, files, graph, entry, p.resolution$.ref())) { return 0; }
+        if self.group is .some(ref _ prior!) {
+            _ changed! = list.ArrayList<Int>();
+            if (prior.current(p.ctx$.mut_ref(), pass.syntax, files, graph, entry, p.resolution$.ref(), changed$.mut_ref())) {
+                if (changed.empty()) { return 0; }
+                if prior.recheck(p$.ref(), pass, files, requests, publication, self.current$.mut_ref(), changed.slice())
+                    is .some(count) { return count; }
+                prior.version = null;
+            }
             // 核对旧边可能进入已删除或错误的目录模块，下一次发现必须从入口重新出发。
             graph.begin_generation();
             if (package_entry && graph.load(p.ctx$.mut_ref(), pass.syntax, files, input, diagnostics) != entry) {
