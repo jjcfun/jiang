@@ -462,6 +462,15 @@ run_run_case() {
   emit_time=$((SECONDS - emit_started))
 
   link_started=$SECONDS
+  # Clang 的源码位置只能容纳不到 2 GiB 的文本。超大模块先由同版本 LLVM 组装为位码。
+  if [ "$(wc -c < "$llvm_output")" -ge 2147483647 ]; then
+    if ! "$LLVM_BINDIR/llvm-as" "$llvm_output" -o "$work_dir/output.bc" >"$link_log" 2>&1; then
+      echo "FAIL run $source assemble failed"
+      print_log_prefix "$link_log"
+      return 1
+    fi
+    llvm_output="$work_dir/output.bc"
+  fi
   if ! "$RUN_CLANG" "$llvm_output" ${companion_args[@]+"${companion_args[@]}"} -o "$executable" \
     ${sanitizer_args[@]+"${sanitizer_args[@]}"} "${llvm_link_args[@]}" \
     >"$link_log" 2>&1
