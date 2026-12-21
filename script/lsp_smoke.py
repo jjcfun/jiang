@@ -821,13 +821,15 @@ def check_directory_modules(binary, directory):
 
 def check_compiler_source_definitions(binary):
     root = Path(__file__).resolve().parent.parent
-    path = root / "src/compiler/artifact/source_ji.jiang"
+    path = root / "src/compiler/diagnostic/reporter.jiang"
     text = path.read_text(encoding="utf-8")
+    diagnostics = root / "src/compiler/diagnostic.jiang"
+    sources = root / "src/compiler/source/store.jiang"
     cases = [
-        ("context.CompilerContext& ctx", "CompilerContext", root / "src/compiler/context.jiang", "public struct CompilerContext"),
-        ("source_artifact.SourceArtifactCache& cache", "SourceArtifactCache", root / "src/compiler/artifact/source.jiang", "public struct SourceArtifactCache"),
-        ("cache.load_import_summary(source_id)", "load_import_summary", root / "src/compiler/artifact/source.jiang", "public ImportSummary&? load_import_summary"),
-        ("cache.load_interface(source_id)", "load_interface", root / "src/compiler/artifact/source.jiang", "public ModuleInterface&? load_interface"),
+        ("diagnostic.DiagnosticStore& store", "DiagnosticStore", diagnostics, "public struct DiagnosticStore"),
+        ("source_store.SourceStore&! sources", "SourceStore", sources, "public struct SourceStore"),
+        ("sources.entry(source_id)", "entry", sources, "public source.SourceInfo& entry"),
+        ("sources.ensure_source(source_id)", "ensure_source", sources, "public Bool ensure_source"),
     ]
     messages = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}},
