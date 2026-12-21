@@ -221,7 +221,10 @@ case_sources() {
       list != "" && !($0 in selected) { next }
       {
         platform = ""
+        first = 1
         while ((rc = getline line < $0) > 0) {
+          if (first && line == "// test-fixture") { close($0); next }
+          first = 0
           if (sub(/^.*test-platform:[[:space:]]*/, "", line)) { platform = line; break }
         }
         close($0)
