@@ -760,7 +760,7 @@ cat >> "$work/async.ll" <<'EOF'
 @completed = internal global i32 0
 @result = internal global {i1, [1 x i64]} zeroinitializer
 @llvm.global_ctors = appending global [1 x {i32, ptr, ptr}] [{i32, ptr, ptr} {i32 65535, ptr @drive, ptr null}]
-define internal void @check(ptr %ctx) {
+define internal {ptr,ptr} @check(ptr %ctx) {
  %flag = load i1, ptr @result
  br i1 %flag, label %ready, label %error
 ready:
@@ -772,14 +772,25 @@ finish:
  %old = load i32, ptr %ctx
  %next = add i32 %old, 1
  store i32 %next, ptr %ctx
- ret void
+ ret {ptr,ptr} zeroinitializer
 error:
  call void @llvm.trap()
  unreachable
 }
 define internal void @drive() {
  %fn = call ptr @jiang_get_callback()
- call void %fn({ptr,ptr,ptr} {ptr @result, ptr @completed, ptr @check}, i64 41)
+ %first = call {ptr,ptr} %fn({ptr,ptr,ptr} {ptr @result, ptr @completed, ptr @check}, i64 41)
+ br label %loop
+loop:
+ %step = phi {ptr,ptr} [%first, %0], [%next, %run]
+ %resume = extractvalue {ptr,ptr} %step, 1
+ %stop = icmp eq ptr %resume, null
+ br i1 %stop, label %done, label %run
+run:
+ %ctx = extractvalue {ptr,ptr} %step, 0
+ %next = call {ptr,ptr} %resume(ptr %ctx)
+ br label %loop
+done:
  %n = load i32, ptr @completed
  %ok = icmp eq i32 %n, 1
  br i1 %ok, label %finish, label %error
