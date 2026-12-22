@@ -1,0 +1,175 @@
+#doc(module)
+    清理和挂起边确定后布局协程帧。固定位置直接投影到帧内，跨挂起点的 SSA 值在定义处保存。
+    状态零留给初次进入，其他状态直接使用恢复块编号。
+#end
+
+alias ir = import "../ir";
+alias place = import "../dialect/jiang/place";
+alias ownership = import "../dialect/jiang/ownership";
+alias aggregate = import "../dialect/core/aggregate";
+alias convert = import "./convert.jiang";
+alias list = import "../support/list.jiang";
+
+/// 直接活跃的槽由 SSA 分析覆盖。取址、投影或转交存储后，最后一个直接用户可能早于挂起点。
+Bool needs_frame(
+    ir.Context& ctx, ir.Body& body, ownership.initialization.Accesses effects, ir.LiveBatch& pending, ir.Value slot
+) {
+    _ cursor! = body.first_use(slot);
+    while cursor is .some(index) {
+        _ use = body.use_at(index);
+        cursor = use.next;
+        if (pending.before(use.user) == 0) { continue; }
+        _ kind = ctx.prototype(body.name(use.user));
+        if (effects.loads(kind) || kind == effects.store && use.position == 0) { continue; }
+        return true;
+    }
+    return false;
+}
+
+/// 所有挂起边只需要活跃集合的并集。恢复块参数在入口定义，不会倒流到自己的挂起边。
+UInt64 live_across(ir.Body& body, ir.Operation[]& edges, Int start, Int end) {
+    _ batch! = ir.LiveBatch(body);
+    for Int i in start..end {
+        _ value = body.value(i);
+        _ bit = UInt64(1) << UInt64(i - start);
+        batch.define_value(body, value, bit);
+        _ cursor! = body.first_use(value);
+        while cursor is .some(index) {
+            _ edge = body.use_at(index);
+            batch.use_at(edge.user, bit);
+            cursor = edge.next;
+        }
+    }
+    batch.solve(body);
+    UInt64 mask! = 0;
+    for edge in edges { mask |= batch.across(edge); }
+    return mask;
+}
+
+/// 首字段保存恢复状态。同一值即使跨越多个挂起点也只占一个字段。
+Void layout(
+    convert.Pipeline& p, ir.Body& body, ir.Operation[]& edges, list.ArrayList<ir.Type>&! fields,
+    list.ArrayList<ir.Value>&! values
+) {
+    _ ctx = p.ctx$.ref();
+    _ pending! = ir.LiveBatch(body);
+    for edge in edges { pending.use_at(edge, 1); }
+    pending.solve(body);
+    _ ops = p.loan_ops();
+    fields.add(p.word);
+    Int start! = 0;
+    while start < body.value_count() {
+        _ end = if start + 64 < body.value_count() { start + 64 } else { body.value_count() };
+        _ live = live_across(body, edges, start, end);
+        for Int i in start..end {
+            _ value = body.value(i);
+            _ across = (live & (UInt64(1) << UInt64(i - start))) != 0;
+            if body.definition(value) is .result(op, _) && ops.slots.declares(ctx.prototype(body.name(op))) {
+                if (!across && !needs_frame(ctx, body, ops.effects, pending$.ref(), value)) { continue; }
+                fields.add(p.element(body.type_of(value))$.some());
+            } else {
+                if (!across) { continue; }
+                fields.add(body.type_of(value));
+            }
+            values.add(value);
+        }
+        start = end;
+    }
+}
+
+Void store_before(
+    convert.Pipeline& p, ir.Body&! body, ir.Operation at, ir.Value field, ir.Value value
+) {
+    _ block = body.parent_block(at)$.some();
+    _ loc = body.location(at);
+    _ tail = body.detach_before(at);
+    ir.Value[2] args = [field, value];
+    _ store = p.store(body.type_of(field), body.type_of(value));
+    body.append(p.ctx$.ref(), block, store, args[..], loc);
+    body.append_suffix(block, tail);
+}
+
+/// 跨块用户从帧读取，包括无需挂起也能到达的汇合块。定义点支配所有路径，循环形参在每次进入时更新。
+Bool spill(
+    convert.Pipeline& p, ir.Body&! body, ir.Operation first, ir.Value field, ir.Value value
+) {
+    ir.Operation at = switch body.definition(value) {
+        .argument(block, _) => { if block == body.block(0) { first } else { body.first(block)$.some() } },
+        .result(op, _) => { body.next(op)$.some() },
+    };
+    _ source = body.parent_block(at)$.some();
+    _ t = body.type_of(value);
+    _ cursor! = body.first_use(value);
+    while cursor is .some(index) {
+        _ use = body.use_at(index);
+        cursor = use.next;
+        _ block = body.parent_block(use.user)$.some();
+        if (block == source) { continue; }
+        _ loc = body.location(use.user);
+        _ tail = body.detach_before(use.user);
+        _ loaded = p.unary(body, block, p.memory.load, field, t, loc);
+        body.append_suffix(block, tail);
+        if (!body.set_input(use.user, use.position, loaded)) { return false; }
+    }
+    store_before(p, body, at, field, value);
+    return true;
+}
+
+/// 登记下一状态必须早于发起调用，注册过程中可能立即恢复。
+Void set_state(convert.Pipeline& p, ir.Body&! body, ir.Value state, ir.Operation edge) {
+    _ invoke = body.previous(edge)$.some();
+    _ block = body.parent_block(invoke)$.some();
+    _ loc = body.location(invoke);
+    _ id = body.successor(edge, 0).index;
+    _ tail = body.detach_before(invoke);
+    _ number = p.constant(body, block, p.word, UInt64(id), loc);
+    ir.Value[2] args = [state, number];
+    _ store = p.store(body.type_of(state), p.word);
+    body.append(p.ctx$.ref(), block, store, args[..], loc);
+    body.append_suffix(block, tail);
+}
+
+public Bool bind(convert.Pipeline& p, ir.Body&! body) {
+    _ ctx = p.ctx$.ref();
+    _ edges! = list.ArrayList<ir.Operation>();
+    for Int i in 0..body.block_count() {
+        guard body.last(body.block(i)) is .some(edge) && body.name(edge) == p.suspend else { continue; }
+        edges.add(edge);
+    }
+    if (edges.empty()) { return true; }
+    _ entry = body.entry(body.region(body.root(), 0))$.some();
+    _ first = body.first(entry)$.some();
+    if (ctx.prototype(body.name(first)) == p.frame) { return p.source.verify(ctx, body); }
+    _ fields! = list.ArrayList<ir.Type>();
+    _ values! = list.ArrayList<ir.Value>();
+    layout(p, body, edges.slice(), fields$.mut_ref(), values$.mut_ref());
+    _ ops = p.loan_ops();
+    _ tuple = aggregate.tuple(ctx, fields.slice());
+    _ name = ctx.specialize_type(p.frame, 0, place.reference(ctx, ops.places, tuple));
+    ir.Value[0] none = [];
+    _ loc = body.location(body.root());
+    _ tail = body.detach_before(first);
+    _ allocation = body.append(ctx, entry, name, none[..], loc);
+    _ frame = body.result(allocation);
+    _ state = p.field_address(body, entry, frame, 0, loc);
+    _ addresses! = list.ArrayList<ir.Value>(values.len());
+    for Int i in 0..values.len() {
+        addresses.add(p.field_address(body, entry, frame, i + 1, loc));
+    }
+    body.append_suffix(entry, tail);
+    _ removed! = list.ArrayList<ir.Operation>();
+    for Int i in 0..values.len() {
+        _ value = values.get(i);
+        _ field = addresses.get(i);
+        if body.definition(value) is .result(op, _) && ops.slots.declares(ctx.prototype(body.name(op))) {
+            if (body.input_count(op) == 1) {
+                _ initial = body.input(op, 0);
+                store_before(p, body, op, field, initial);
+            }
+            if (!body.replace_uses(value, field)) { return false; }
+            removed.add(op);
+        } else if (!spill(p, body, first, field, value)) { return false; }
+    }
+    for edge in edges.slice() { set_state(p, body, state, edge); }
+    return body.erase(ctx, removed.slice()) && p.source.verify(ctx, body);
+}
