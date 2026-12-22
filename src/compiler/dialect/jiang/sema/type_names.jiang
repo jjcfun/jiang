@@ -189,7 +189,7 @@ enum Step: Copyable {
     error_result(ir.Attribute success, ir.Attribute failure, ir.Location site, ir.Symbol? scope),
     error_union(ir.Location site),
     task,
-    callable(Int count, Bool restricted, Bool asynchronous, lowering.CallableKind mode),
+    callable(Int count, Bool restricted, ir.Attribute? asynchronous, lowering.CallableKind mode),
     unsafe_pointer(ir.Location site),
     array(source.Dimension length, source.Dimension? sentinel, ir.Location site, ir.Symbol? scope),
     owner(ir.Location site),
@@ -975,15 +975,105 @@ public struct Names: Movable, Sendable {
         return null;
     }
 
+    @life(return: code)
+    public Issue? require_protocol(self, symbols.Symbols& modules, ir.Context& ctx, ir.Type t, ir.Symbol symbol,
+        ir.Location loc, UInt8[]& code
+    ) {
+        _ required! = constraints.Bounds();
+        required.declare(ctx, .symbol_ref(symbol), true);
+        _ actual! = self.lifetimes$.ref().capabilities(ctx, t);
+        _ owner = modules.owner_at(loc);
+        _ checked = try self.implementations.deferred_check(ctx, self.lifetimes$.ref(), owner, loc,
+            t, required, actual$.mut_ref()) catch issue {
+            if (!string.equal(issue.code, "generic_constraint_not_satisfied")) { return issue; }
+            return Issue(location = loc, code = code);
+        };
+        return null;
+    }
+
+    /// 执行域协议由隐式核心模块提供。局部同名 Trait 不参与目标匹配。
+    public Issue? check_domain(self, symbols.Symbols& modules, ir.Context& ctx, ir.Type t,
+        ir.Location loc, Bool runtime
+    ) {
+        UInt8[]& code = if runtime { "runtime_domain_requires_domain" } else { "async_domain_requires_domain" };
+        for entry in modules.implicit_modules() {
+            if (!entry.accepts(ctx, "Domain")) { continue; }
+            guard self.names.lookup(entry.owner, source.spelling(ctx, "Domain")) is .some(binding)
+                && self.names.definition(binding.key) is .marker(symbol) else { continue; }
+            if self.require_protocol(modules, ctx, t, symbol, loc, code) is .some(issue) { return issue; }
+            if (runtime && self.lifetimes.copyable(t) == true) {
+                return Issue(location = loc, code = "runtime_domain_must_be_move_only");
+            }
+            return null;
+        }
+        return Issue(location = loc, code = code);
+    }
+
+    /// 静态执行域按声明身份匹配。值相同的两个常量仍是不同的执行域。
+    @life()
+    public ir.Attribute@Issue async_effect(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules, ir.Attribute effect,
+        ir.Location site, Fn<Void, ir.RequestObservation>&? observe
+    ) {
+        guard ctx.arguments(effect)[0] is .attribute(attr) else { return func.asynchronous(ctx); }
+        _ path = source.NamePath.decode(ctx, attr)$.some();
+        _ loc = ir.Location(source = site.source, start = path.start, length = path.length);
+        _ parts = ctx.arguments(path.path);
+        Int owner! = modules.owner_at(loc);
+        for Int i in 0..parts.length {
+            guard parts[i] is .attribute(label) else { throw Issue(location = loc, code = "invalid_syntax"); }
+            _ name = ctx.attribute_name(label);
+            if (parts.length == 1 && string.equal(name, "current")) { return func.asynchronous(ctx); }
+            _ more = i + 1 < parts.length;
+            if observe is .some(record) && modules.record_binding(ctx, resolution.ops, owner, label,
+                more, i != 0, record) == null { throw Issue(location = loc, code = "invalid_bindings"); }
+            _ item! = modules.in_module(ctx, owner, name, i != 0, more);
+            if i == 0 && item is .missing && !self.declared(owner, label) {
+                for entry in modules.implicit_modules() {
+                    if (!entry.accepts(ctx, name) || entry.owner == owner) { continue; }
+                    if modules.in_module(ctx, entry.owner, name, true) is .found(symbol) {
+                        item = .found(symbol);
+                        break;
+                    }
+                }
+            }
+            if item is .hidden { throw Issue(location = loc, code = "private_access"); }
+            _ invalid = Issue(location = loc, code = "effect_domain_requires_const_binding");
+            guard item is .found(symbol) else {
+                if (self.declared(owner, label)) { throw invalid; }
+                throw Issue(location = loc, code = "unresolved_value");
+            }
+            if (more) {
+                guard modules.module_of(symbol) is .some(next) else { throw invalid; }
+                owner = next;
+                continue;
+            }
+            if (!modules.constant_initializer(symbol)) { throw invalid; }
+            guard resolution.dimension(ctx, symbol, observe) is .some(value) else {
+                throw Issue(location = loc, code = "effect_domain_requires_const_binding",
+                    dependency = Demand(symbol = symbol, site = loc));
+            }
+            if self.check_domain(modules, ctx, value.t, loc, false) is .some(issue) { throw issue; }
+            return func.asynchronous(ctx, symbol);
+        }
+        throw Issue(location = loc, code = "unresolved_value");
+    }
+
     /// 直接书写与经模块转发的函数类型共用参数解析、效果检查和调用约束。
     @life()
     Issue? callable_arguments(
-        ir.Context& ctx, source.TypeList items, ir.Location site, ir.Symbol? scope,
-        lowering.CallableKind mode, small.SmallVector<Step>&! pending
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
+        source.TypeList items, ir.Location site, ir.Symbol? scope, lowering.CallableKind mode,
+        small.SmallVector<Step>&! pending, Fn<Void, ir.RequestObservation>&? observe
     ) {
         if (items.count == 0) { return Issue(location = site, code = "generic_arg_arity_mismatch"); }
         _ first = items.field(ctx, 0).effects;
-        pending.add(.callable(items.count, first.has_unsafe, first.has_async, mode));
+        ir.Attribute? effect! = null;
+        if first.async_marker(ctx) is .some(marker) {
+            effect = try self.async_effect(ctx, resolution, modules, marker, site, observe)
+                catch issue { return issue; };
+        }
+        pending.add(.callable(items.count, first.has_unsafe, effect, mode));
         Int i! = items.count;
         while i > 0 {
             i -= 1;
@@ -992,7 +1082,7 @@ public struct Names: Movable, Sendable {
             }
             _ effects = items.field(ctx, i).effects;
             if (effects.has_send || effects.has_async && i != 0
-                || effects.domain != null || effects.context != null) {
+                || effects.domain != null && !effects.has_async || effects.context != null) {
                 return Issue(location = site, code = "unsupported_type");
             }
             if (effects.has_unsafe && i != 0) { pending.add(.unsafe_pointer(site)); }
@@ -1185,7 +1275,8 @@ public struct Names: Movable, Sendable {
                     && ctx.arguments(pattern)[0] is .attribute(name)
                     && lowering.callable_kind(ctx.attribute_name(name)) is .some(mode) {
                     values.remove_last();
-                    if Self.callable_arguments(ctx, items, site, scope, mode, pending$.mut_ref()) is .some(error) {
+                    if self.callable_arguments(ctx, resolution, modules, items, site, scope, mode,
+                            pending$.mut_ref(), observe) is .some(error) {
                         throw error;
                     }
                     continue;
@@ -1241,7 +1332,7 @@ public struct Names: Movable, Sendable {
             if step is .callable(count, restricted, asynchronous, mode) {
                 _ start = values.len() - count;
                 _ t = func.pointer(ctx, values.slice()[start..values.len()], restricted,
-                    asynchronous = if asynchronous { func.asynchronous(ctx) } else { null });
+                    asynchronous = asynchronous);
                 values.truncate(start);
                 if (mode != .raw) {
                     _ view = captures.stack(ctx, t, mode == .once);
@@ -1356,7 +1447,8 @@ public struct Names: Movable, Sendable {
                         throw Issue(location = duplicate, code = "duplicate_generic_lifetime_name");
                     }
                     if callable is .some(mode) {
-                        if Self.callable_arguments(ctx, items, site, scope, mode, pending$.mut_ref()) is .some(issue) {
+                        if self.callable_arguments(ctx, resolution, modules, items, site, scope, mode,
+                            pending$.mut_ref(), observe) is .some(issue) {
                             throw issue;
                         }
                     } else {
