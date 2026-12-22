@@ -741,7 +741,7 @@ public struct Obligations: Movable {
                 } else { self.predicates.add(Predicate(owner = call.owner, test = test, site = call.site)); }
             }
         }
-        if self.check_storage(ctx, names) is .some(issue) { return .failed(issue); }
+        if self.check_storage(ctx, names, resolution, modules) is .some(issue) { return .failed(issue); }
         while !self.pending.empty() {
             _ item = self.pending.remove_last();
             guard self.graph.callers.get(item.owner.index) is .some(calls) else { continue; }
@@ -765,7 +765,9 @@ public struct Obligations: Movable {
     }
 
     /// 存储权限由已绑定的实参决定。布局和导入求值也必须在执行前验证这些条件。
-    types.Issue? check_storage(Self&! self, ir.Context& ctx, types.Names& names) {
+    types.Issue? check_storage(
+        Self&! self, ir.Context& ctx, types.Names& names, members.Resolution& resolution, symbols.Symbols& modules
+    ) {
         while !self.requirements.items.empty() {
             _ item = self.requirements.items.remove_last();
             // 递归记录的裸指针策略属于声明本身，不依赖泛型调用者。
@@ -795,7 +797,14 @@ public struct Obligations: Movable {
                     continue;
                 }
                 _ t = call.binding.result_type(ctx, item.t);
-                if (item.kind == .layout) {
+                if (item.kind == .comparison) {
+                    if (parametric.parameter_symbol(ctx, t) != null) {
+                        self.requirements.comparison(call.owner, t, item.site);
+                    } else {
+                        _ selected = try comparison_method(ctx, resolution, modules, names.lifetimes$.ref(),
+                            names.implementations$.ref(), t, item.site) catch issue { return issue; };
+                    }
+                } else if (item.kind == .layout) {
                     if (params.unsized_view(ctx, t) != null) {
                         return types.Issue(location = item.site, code = "generic_constraint_not_satisfied");
                     }
@@ -989,6 +998,14 @@ public ir.Attribute? resolve_method(
         else { return null; }
     if (implementation.declaration == null) { return implementation.prototype; }
     guard implementation.bind(ctx, base, bound) is .some(binding) else { return null; }
+    // 条件扩展已在调用模块匹配并携带嵌套证据。只有记录自身的方法从接收者拆出实参，
+    // 需要为这些新实参补齐记录约束的实现。
+    if (!implementation.inherited && implementation.extension == null && aggregate.applied(ctx, base) != null) {
+        _ method = func.symbol(ctx, implementation.prototype)$.some();
+        _ loc = names.header(method)$.some().location;
+        _ actual = try groups.check(ctx, layouts, names.owner_at(loc), binding, loc, true) catch { return null; };
+        return signature(ctx, layouts, implementation.prototype, actual, groups);
+    }
     return signature(ctx, layouts, implementation.prototype, binding, groups);
 }
 
@@ -1001,6 +1018,28 @@ ir.Attribute? unary(
         && parametric.Application.bind(ctx, decl, args[..]) is .some(request) else { return null; }
     _ bound = if outer.evidence is .some(set) { request.with_evidence(set) } else { request };
     return resolve_method(ctx, resolution, names, layouts, symbol, bound, groups);
+}
+
+/// 直接比较允许结构回退，但带载荷枚举必须显式实现协议。验证和实例化使用同一选择。
+@life()
+ir.Attribute?@types.Issue comparison_method(
+    ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& names, shapes.Table& layouts,
+    providers.Table& groups, ir.Type t, ir.Location loc
+) {
+    if groups.equatable is .some(protocol) && names.definition(ctx, protocol, "equal") is .some(symbol)
+        && names.header(symbol) is .some(header) {
+        _ selected = try groups.protocol(ctx, layouts, names.owner_at(loc), header.generic, t, loc)
+            catch issue { throw issue; };
+        if selected is .some(binding) {
+            guard resolve_method(ctx, resolution, names, layouts, symbol, binding.application, groups)
+                is .some(method) else { throw types.Issue(location = loc, code = "missing_trait_method_impl"); }
+            return method;
+        }
+    }
+    if (aggregate.sum_tag(ctx, t) != null) {
+        throw types.Issue(location = loc, code = "generic_constraint_not_satisfied");
+    }
+    return null;
 }
 
 /// 实例规划按需借用布局和实现表。检查期间的常量求值与最终发射共用同一套绑定。
@@ -1399,6 +1438,30 @@ public struct Definitions: Movable {
         return ctx.attribute(ctx.dialect(0, "jiang.sema"), "instance_request", args.slice());
     }
 
+    /// 直接比较沿用协议实现的绑定。结构内部的形参只按绑定后的字段布局比较。
+    types.Issue? comparisons(
+        self, ir.Context& ctx, members.Resolution& resolution, Bindings& bindings, Int index,
+        generics.Instance binding, list.ArrayList<specialization.Comparison>&! result
+    ) {
+        _ definition = self.get(index);
+        _ body = definition.body$.ref();
+        for Int i in 0..definition.expansion_count() {
+            (_ position, _ action) = definition.expansion(i);
+            guard action is .equal(direct, unequal) else { continue; }
+            _ op = body.operation(position);
+            _ site = body.location(op);
+            _ formal = loan_types.referent(ctx, body.type_of(body.input(op, 0)))$.some();
+            _ actual = binding.result_type(ctx, formal);
+            ir.Attribute? method! = null;
+            if direct && bindings.providers is .some(groups) {
+                method = try comparison_method(ctx, resolution, bindings.names, bindings.layouts, groups,
+                    actual, site) catch issue { return issue; };
+            }
+            result.add(specialization.Comparison(operation = position, unequal = unequal, method = method));
+        }
+        return null;
+    }
+
     /// 布局检查和调用编号依赖产生它们的正文版本。调用点重选仍由消费任务决定。
     @life()
     public async types.Issue? prepare(
@@ -1442,7 +1505,17 @@ public struct Definitions: Movable {
             && string.equal(ctx.attribute_name(result), "instance_dependencies")
             && args.length % 2 == 1 && args[0] is .attribute(id) && id == key else { return invalid; }
         _ owner = func.symbol(ctx, body.attrs(body.root())[0])$.some();
-        _ instance = ctx.symbol_key(func.symbol(ctx, target)$.some())$.some();
+        _ symbol = func.symbol(ctx, target)$.some();
+        _ instance = ctx.symbol_key(symbol)$.some();
+        if (self.get(index).expansion_count() != 0) {
+            _ app = parametric.Application.decode(ctx, instance, symbol)$.some();
+            _ comparisons! = list.ArrayList<specialization.Comparison>();
+            if self.comparisons(ctx, resolution, bindings, index, generics.Instance(application = app),
+                comparisons$.mut_ref()) is .some(issue) { return issue; }
+            for item in comparisons.slice() {
+                if item.method is .some(sig) { calls.add(sig); }
+            }
+        }
         for Int i in 0..args.length / 2 {
             guard args[i * 2 + 1] is .integer(op) && args[i * 2 + 2] is .attribute(sig)
                 && func.symbol(ctx, sig) != null else { return invalid; }
@@ -1547,6 +1620,9 @@ public struct Definitions: Movable {
         _ mapping! = ir.Substitution(items.slice());
         _ result = func.component(ctx, body.attrs(body.root())[0], 0);
         if (!plan.bind_storage(ctx, definition.storage$.ref(), mapping$.mut_ref(), result)) { return null; }
+        if (self.comparisons(ctx, resolution, bindings, index, binding, plan.comparisons$.mut_ref()) != null) {
+            return null;
+        }
         for loop in definition.contiguous.loops.slice() {
             _ actual = mapping.apply(ctx, loop.receiver);
             _ element = mapping.apply(ctx, loop.element);

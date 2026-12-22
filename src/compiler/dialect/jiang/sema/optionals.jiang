@@ -4,6 +4,11 @@
 
 import ir;
 import aggregate;
+import parametric;
+import loan_types;
+import source;
+import func;
+alias specialization = import "./specialization.jiang";
 import mem;
 import arith;
 alias list = import "../../../support/list.jiang";
@@ -72,14 +77,19 @@ ir.Value member(
 /// 计算判别值可能挂起。创建临时位置和分支前先绑定，逆序入栈供结构比较按字段顺序取用。
 @life()
 public Issue? prepare(
-    ir.Context& ctx, signatures.Requests& requests, members.Resolution& resolution, ir.Type t,
-    ir.Location loc, Fn<Void, ir.RequestObservation>& observe, list.ArrayList<enums.Member>&! cases
+    ir.Context& ctx, enums.Table& table, members.Resolution& resolution, ir.Type t, ir.Location loc,
+    list.ArrayList<enums.Member>&! cases, signatures.Requests&? requests = null,
+    Fn<Void, ir.RequestObservation>&? observe = null, Bool direct = false
 ) {
+    if !direct && parametric.parameter_symbol(ctx, t) is .some(parameter)
+        && requests is .some(checks) && !checks.equatable(ctx, parameter) {
+        return Issue(location = loc, code = "aggregate_equality_requires_equatable");
+    }
     if params.optional_payload(ctx, t) is .some(inner) {
-        return prepare(ctx, requests, resolution, inner, loc, observe, cases);
+        return prepare(ctx, table, resolution, inner, loc, cases, requests, observe);
     }
     if aggregate.sum_tag(ctx, t) is .some(tag) {
-        guard requests.enumerations().get(tag.symbol.index) is .some(state) else {
+        guard table.get(tag.symbol.index) is .some(state) else {
             return Issue(location = loc, code = "unresolved_variant_for_type");
         }
         _ count = state.count();
@@ -87,25 +97,20 @@ public Issue? prepare(
             _ item = state.member(count - 1 - n);
             if (item.count() > 0) {
                 _ record = aggregate.element(ctx, t, item.index)$.some();
-                if prepare(ctx, requests, resolution, record, loc, observe, cases) is .some(issue) { return issue; }
-                if (item.expression != null) {
-                    _ target = try requests.variant(ctx, resolution, t, item.name, loc, observe)
-                        catch issue { return issue; };
-                    guard target is .variant(_, bound) else {
-                        return Issue(location = loc, code = "unresolved_variant_for_type");
-                    }
-                    cases.add(bound);
-                    continue;
-                }
+                if prepare(ctx, table, resolution, record, loc, cases, requests, observe)
+                    is .some(issue) { return issue; }
+                _ bound = try item.bind(ctx, resolution, t, loc, observe) catch issue { return issue; };
+                cases.add(bound);
+                continue;
             }
             cases.add(item);
         }
     } else if arrays.Fixed.decode(ctx, t) is .some(array) {
-        return prepare(ctx, requests, resolution, array.element, loc, observe, cases);
+        return prepare(ctx, table, resolution, array.element, loc, cases, requests, observe);
     } else if aggregate.product_size(ctx, t) is .some(count) {
         for Int n in 0..count {
             _ field = aggregate.element(ctx, t, count - 1 - n)$.some();
-            if prepare(ctx, requests, resolution, field, loc, observe, cases) is .some(issue) { return issue; }
+            if prepare(ctx, table, resolution, field, loc, cases, requests, observe) is .some(issue) { return issue; }
         }
     }
     return null;
@@ -131,6 +136,7 @@ ir.Value@Issue compare_sum(
     flow.Exit(block = edges.absent, value = different).jump(ctx, out, jump, join, loc);
     _ current! = edges.present;
     for Int i in 0..ctx.arguments(t).length - 1 {
+        if (cases.empty()) { throw Issue(location = loc, code = "generic_constraint_not_satisfied"); }
         _ item = cases.remove_last();
         if (item.count() == 0) { continue; }
         _ expected = item.read(ctx, numbers, out, current, t, loc);
@@ -199,7 +205,8 @@ ir.Value@Issue compare_array(
 @life()
 public ir.Value@Issue compare(
     ir.Context& ctx, access.Ops storage, numeric.Ops numbers, ir.Body&! out, ir.Block&! path,
-    ir.Attribute sign, ir.Value left, ir.Value right, Bool equal, ir.Location loc, list.ArrayList<enums.Member>&! cases
+    ir.Attribute sign, ir.Value left, ir.Value right, Bool equal, ir.Location loc, list.ArrayList<enums.Member>&! cases,
+    Bool direct = false
 ) {
     _ block = path$.get();
     _ a = storage.element(ctx, out, left) ?? out.type_of(left);
@@ -213,6 +220,17 @@ public ir.Value@Issue compare(
     if (access.Ops.accepts(ctx, b, a)) { t = a; }
     else if (access.Ops.accepts(ctx, a, b)) { t = b; }
     else { throw Issue(location = loc, code = "binary_operand_type_mismatch"); }
+    if (a == b && parametric.parameter_symbol(ctx, t) != null) {
+        _ expected = loan_types.loan_type(ctx, loan_types.dialect(ctx), t, false);
+        _ x = storage.arrays.storage(ctx, out, block, left, t, loc);
+        _ y = storage.arrays.storage(ctx, out, block, right, t, loc);
+        ir.Value[2] operands = [
+            storage.shared(ctx, out, block, x, expected, loc),
+            storage.shared(ctx, out, block, y, expected, loc)
+        ];
+        return specialization.defer_equal(ctx, ctx.dialect(0, "jiang.sema"), out, block, operands[..],
+            numbers.flag, direct, loc, !equal);
+    }
     if aggregate.Tag.decode(ctx, t) is .some(tag) {
         _ x = storage.discriminant(ctx, out, block, left, tag.storage, loc);
         _ y = storage.discriminant(ctx, out, block, right, tag.storage, loc);
@@ -275,4 +293,43 @@ public ir.Value@Issue compare(
     flow.Exit(block = next, value = answer).jump(ctx, out, branches.br, join, loc);
     path$.set(join);
     return out.argument(join, 0);
+}
+
+/// 借用验证消费模板编号后，在原位置展开具体比较。结构比较可生成新的控制流。
+public Bool bind(
+    ir.Context& ctx, access.Ops storage, numeric.Ops numbers, ir.OperationName call, ir.Body&! body,
+    specialization.Comparison item, list.ArrayList<ir.Operation>&! removed,
+    enums.Table& table, members.Resolution& resolution
+) {
+    _ op = body.operation(item.operation);
+    _ loc = body.location(op);
+    _ block! = body.parent_block(op)$.some();
+    _ left = body.input(op, 0);
+    _ right = body.input(op, 1);
+    _ loan = body.type_of(left);
+    guard loan_types.referent(ctx, loan) is .some(t) && parametric.parameter_symbol(ctx, t) == null
+        && loan == body.type_of(right) else { return false; }
+    _ suffix = body.detach_before(op);
+    ir.Value result;
+    if item.method is .some(sig) {
+        if (func.component(ctx, sig, 1) != loan || func.component(ctx, sig, 2) != loan) { return false; }
+        ir.Type[2] inputs = [loan, loan];
+        ir.Type[1] outputs = [numbers.flag];
+        ir.Value[2] args = [left, right];
+        ir.Attribute[1] attrs = [sig];
+        _ target = ctx.specialize(call, inputs[..], outputs[..]);
+        _ same = body.result(body.append(ctx, block, target, args[..], loc, attrs[..]));
+        result = if item.unequal { numbers.negate(ctx, body, block, same, loc) } else { same };
+    } else {
+        _ a = storage.address(ctx, body, block, left, t, loc);
+        _ b = storage.address(ctx, body, block, right, t, loc);
+        _ sign = if item.unequal { source.spelling(ctx, "!=") } else { source.spelling(ctx, "==") };
+        _ cases! = list.ArrayList<enums.Member>();
+        if (prepare(ctx, table, resolution, t, loc, cases$.mut_ref()) != null) { return false; }
+        result = try compare(ctx, storage, numbers, body, block$.mut_ref(), sign, a, b, !item.unequal, loc,
+            cases$.mut_ref()) catch { return false; };
+    }
+    body.append_suffix(block, suffix);
+    removed.add(op);
+    return body.replace_uses(body.result(op), result);
 }
