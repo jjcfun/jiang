@@ -1,8 +1,15 @@
 #doc(module)
-    可选值的空值测试只观察判别位。比较和缺省表达式沿成功边读取负载，不访问未激活的候选。
+    可选值的空值测试只观察判别位。结构比较沿成功边读取载荷，递归处理记录和元组的字段。
 #end
 
 import ir;
+import aggregate;
+import mem;
+import arith;
+alias list = import "../../../support/list.jiang";
+alias enums = import "./enums.jiang";
+alias members = import "./members.jiang";
+alias signatures = import "./signatures.jiang";
 alias numeric = import "./numeric.jiang";
 alias params = import "./parameters.jiang";
 alias access = import "./access.jiang";
@@ -20,9 +27,15 @@ public ir.Value test(
     ir.Block block, ir.Value subject, Bool present, ir.Location loc
 ) {
     _ tag = storage.discriminant(ctx, out, block, subject, numbers.flag, loc);
-    if (present) { return tag; }
-    ir.Value[2] pair = [tag, numbers.constant(ctx, out, block, numbers.flag, 0, loc)];
-    return numbers.compare_values(ctx, out, block, pair[..], .eq, loc);
+    return if present { tag } else { numbers.negate(ctx, out, block, tag, loc) };
+}
+
+public ir.Value compare_address(
+    ir.Context& ctx, access.Ops storage, numeric.Ops numbers, ir.Body&! out,
+    ir.Block block, ir.Value left, ir.Value right, Bool equal, ir.Location loc
+) {
+    _ same = storage.memory.same_address(ctx, out, block, left, right, loc);
+    return if equal { same } else { numbers.negate(ctx, out, block, same, loc) };
 }
 
 public struct Paths: Copyable, Sendable {
@@ -33,31 +46,163 @@ public struct Paths: Copyable, Sendable {
 public Paths split(
     ir.Context& ctx, access.Ops storage, ir.Body&! out, ir.Block block, ir.Value value, ir.Type flag, ir.Location loc
 ) {
+    _ condition = storage.discriminant(ctx, out, block, value, flag, loc);
+    return branch(ctx, storage, out, block, condition, loc);
+}
+
+Paths branch(
+    ir.Context& ctx, access.Ops storage, ir.Body&! out, ir.Block block, ir.Value condition, ir.Location loc
+) {
     _ region = out.parent_region(block);
     ir.Type[0] none = [];
     ir.Block[2] edges = [out.add_block(region, none[..]), out.add_block(region, none[..])];
-    ir.Value[1] args = [storage.discriminant(ctx, out, block, value, flag, loc)];
+    ir.Value[1] args = [condition];
     out.append(ctx, block, storage.arrays.branches.cond_br, args[..], loc, edges[..]);
     return Paths(present = edges[0], absent = edges[1]);
+}
+
+ir.Value member(
+    ir.Context& ctx, access.Ops storage, ir.Body&! out, ir.Block block, ir.Value base, Int i, ir.Location loc
+) {
+    if (storage.element(ctx, out, base) != null) { return storage.project(ctx, out, block, base, i, loc); }
+    return storage.extract(ctx, out, block, base, i, loc);
+}
+
+/// 计算判别值可能挂起。创建临时位置和分支前先绑定，逆序入栈供结构比较按字段顺序取用。
+@life()
+public Issue? prepare(
+    ir.Context& ctx, signatures.Requests& requests, members.Resolution& resolution, ir.Type t,
+    ir.Location loc, Fn<Void, ir.RequestObservation>& observe, list.ArrayList<enums.Member>&! cases
+) {
+    if params.optional_payload(ctx, t) is .some(inner) {
+        return prepare(ctx, requests, resolution, inner, loc, observe, cases);
+    }
+    if aggregate.sum_tag(ctx, t) is .some(tag) {
+        guard requests.enumerations().get(tag.symbol.index) is .some(state) else {
+            return Issue(location = loc, code = "unresolved_variant_for_type");
+        }
+        _ count = state.count();
+        for Int n in 0..count {
+            _ item = state.member(count - 1 - n);
+            if (item.count() > 0) {
+                _ record = aggregate.element(ctx, t, item.index)$.some();
+                if prepare(ctx, requests, resolution, record, loc, observe, cases) is .some(issue) { return issue; }
+                if (item.expression != null) {
+                    _ target = try requests.variant(ctx, resolution, t, item.name, loc, observe)
+                        catch issue { return issue; };
+                    guard target is .variant(_, bound) else {
+                        return Issue(location = loc, code = "unresolved_variant_for_type");
+                    }
+                    cases.add(bound);
+                    continue;
+                }
+            }
+            cases.add(item);
+        }
+    } else if aggregate.ArrayType.decode(ctx, t) == null && aggregate.product_size(ctx, t) is .some(count) {
+        for Int n in 0..count {
+            _ field = aggregate.element(ctx, t, count - 1 - n)$.some();
+            if prepare(ctx, requests, resolution, field, loc, observe, cases) is .some(issue) { return issue; }
+        }
+    }
+    return null;
+}
+
+@life()
+ir.Value@Issue compare_sum(
+    ir.Context& ctx, access.Ops storage, numeric.Ops numbers, ir.Body&! out, ir.Block&! path,
+    ir.Attribute sign, ir.Value left, ir.Value right, Bool equal, ir.Location loc,
+    list.ArrayList<enums.Member>&! cases, ir.Type t, ir.Type raw
+) {
+    _ block = path$.get();
+    _ x = storage.discriminant(ctx, out, block, left, raw, loc);
+    _ y = storage.discriminant(ctx, out, block, right, raw, loc);
+    ir.Value[2] pair = [x, y];
+    _ same = numbers.compare_values(ctx, out, block, pair[..], .eq, loc);
+    _ edges = branch(ctx, storage, out, block, same, loc);
+    ir.Type[1] result = [numbers.flag];
+    _ join = out.add_block(out.parent_region(block), result[..]);
+    _ jump = storage.arrays.branches.br;
+    UInt64 bits = if equal { 0 } else { 1 };
+    _ different = numbers.constant(ctx, out, edges.absent, numbers.flag, bits, loc);
+    flow.Exit(block = edges.absent, value = different).jump(ctx, out, jump, join, loc);
+    _ current! = edges.present;
+    for Int i in 0..ctx.arguments(t).length - 1 {
+        _ item = cases.pop();
+        if (item.count() == 0) { continue; }
+        _ expected = item.read(ctx, numbers, out, current, t, loc);
+        ir.Value[2] test = [x, expected];
+        _ active = numbers.compare_values(ctx, out, current, test[..], .eq, loc);
+        _ paths = branch(ctx, storage, out, current, active, loc);
+        _ next! = paths.present;
+        _ a = member(ctx, storage, out, next, left, i, loc);
+        _ b = member(ctx, storage, out, next, right, i, loc);
+        _ answer = try compare(ctx, storage, numbers, out, next$.mut_ref(), sign, a, b, equal, loc, cases)
+            catch issue { throw issue; };
+        flow.Exit(block = next, value = answer).jump(ctx, out, jump, join, loc);
+        current = paths.absent;
+    }
+    // 判别值相同且没有活动载荷，空成员直接相等。
+    _ empty = numbers.constant(ctx, out, current, numbers.flag, UInt64(1) - bits, loc);
+    flow.Exit(block = current, value = empty).jump(ctx, out, jump, join, loc);
+    path$.set(join);
+    return out.argument(join, 0);
 }
 
 @life()
 public ir.Value@Issue compare(
     ir.Context& ctx, access.Ops storage, numeric.Ops numbers, ir.Body&! out, ir.Block&! path,
-    ir.Attribute sign, ir.Value left, ir.Value right, Bool equal, ir.Location loc
+    ir.Attribute sign, ir.Value left, ir.Value right, Bool equal, ir.Location loc, list.ArrayList<enums.Member>&! cases
 ) {
     _ block = path$.get();
-    _ a = out.type_of(left);
-    _ b = out.type_of(right);
+    _ a = storage.element(ctx, out, left) ?? out.type_of(left);
+    _ b = storage.element(ctx, out, right) ?? out.type_of(right);
+    if (mem.comparable_addresses(ctx, a, b)) {
+        _ x = storage.read(ctx, out, block, left, loc);
+        _ y = storage.read(ctx, out, block, right, loc);
+        return compare_address(ctx, storage, numbers, out, block, x, y, equal, loc);
+    }
     ir.Type t;
     if (access.Ops.accepts(ctx, b, a)) { t = a; }
     else if (access.Ops.accepts(ctx, a, b)) { t = b; }
-    else { throw Issue(location = loc, code = "binary_type_mismatch"); }
-    if (params.optional_payload(ctx, t) == null) {
-        return numbers.binary(ctx, out, path, sign, left, right, loc);
+    else { throw Issue(location = loc, code = "binary_operand_type_mismatch"); }
+    if aggregate.Tag.decode(ctx, t) is .some(tag) {
+        _ x = storage.discriminant(ctx, out, block, left, tag.storage, loc);
+        _ y = storage.discriminant(ctx, out, block, right, tag.storage, loc);
+        ir.Value[2] pair = [x, y];
+        arith.Predicate test = if equal { .eq } else { .ne };
+        return numbers.compare_values(ctx, out, block, pair[..], test, loc);
     }
-    _ lhs = storage.adapt(ctx, out, block, left, t, loc);
-    _ rhs = storage.adapt(ctx, out, block, right, t, loc);
+    if aggregate.sum_tag(ctx, t) is .some(tag) {
+        return try compare_sum(ctx, storage, numbers, out, path, sign, left, right, equal, loc, cases,
+            t, tag.storage) catch issue { throw issue; };
+    }
+    // 聚合内部只比较字段，不递归选择字段自己的用户方法。地址操作数只在标量叶子上读取。
+    if a == b && aggregate.ArrayType.decode(ctx, t) == null && aggregate.product_size(ctx, t) is .some(count) {
+        ir.Value? result! = null;
+        for Int i in 0..count {
+            _ current = path$.get();
+            _ x = member(ctx, storage, out, current, left, i, loc);
+            _ y = member(ctx, storage, out, current, right, i, loc);
+            _ item = try compare(ctx, storage, numbers, out, path, sign, x, y, equal, loc, cases)
+                catch issue { throw issue; };
+            if result is .some(previous) {
+                ir.Value[2] pair = [previous, item];
+                _ combine = if equal { numbers.math.andi } else { numbers.math.ori };
+                result = numbers.calculate(ctx, out, path$.get(), combine, pair[..], loc);
+            } else { result = item; }
+        }
+        if result is .some(answer) { return answer; }
+        UInt64 bits = if equal { 1 } else { 0 };
+        return numbers.constant(ctx, out, block, numbers.flag, bits, loc);
+    }
+    if (params.optional_payload(ctx, t) == null) {
+        _ x = storage.read(ctx, out, block, left, loc);
+        _ y = storage.read(ctx, out, block, right, loc);
+        return numbers.binary(ctx, out, path, sign, x, y, loc);
+    }
+    _ lhs = if a == t { left } else { storage.adapt(ctx, out, block, left, t, loc) };
+    _ rhs = if b == t { right } else { storage.adapt(ctx, out, block, right, t, loc) };
     _ flag = numbers.flag;
     _ branches = storage.arrays.branches;
     _ region = out.parent_region(block);
@@ -74,7 +219,7 @@ public ir.Value@Issue compare(
     _ next! = second.present;
     _ x = storage.unwrap(ctx, out, next, lhs, loc);
     _ y = storage.unwrap(ctx, out, next, rhs, loc);
-    _ answer = try compare(ctx, storage, numbers, out, next$.mut_ref(), sign, x, y, equal, loc)
+    _ answer = try compare(ctx, storage, numbers, out, next$.mut_ref(), sign, x, y, equal, loc, cases)
         catch issue { throw issue; };
     flow.Exit(block = next, value = answer).jump(ctx, out, branches.br, join, loc);
     path$.set(join);

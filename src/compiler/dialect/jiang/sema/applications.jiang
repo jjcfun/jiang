@@ -71,19 +71,29 @@ public struct ClosedCalls: Movable {
 
 /// 一个形参位置在绑定后可能消失，也可能展开成多个物理位置。保留每个旧位置的起点和宽度。
 struct Positions: Movable {
-    list.ArrayList<Int> starts! = list.ArrayList<Int>();
+    // 每个签名分量在 spans 中的区间和绑定类型，后者提供实参内部的区域依赖。
+    list.ArrayList<(Int, Int, ir.Type)> components! = list.ArrayList<(Int, Int, ir.Type)>();
     list.ArrayList<shapes.Projection> spans! = list.ArrayList<shapes.Projection>();
 
     shapes.Projection? span(self, ir.Context& ctx, ir.Attribute path, Int index) {
         _ args = ctx.arguments(path);
         guard args.length > 0 && args[args.length - 1] is .integer(leaf)
-            && index >= -1 && index + 2 < self.starts.len() else { return null; }
-        _ start = self.starts.get(index + 1);
-        if (leaf < 0 || start + leaf >= self.starts.get(index + 2)) { return null; }
-        return self.spans.get(start + leaf);
+            && index >= -1 && index + 1 < self.components.len() else { return null; }
+        _ part = self.components.get(index + 1);
+        if (leaf < 0 || part[0] + leaf >= part[1]) { return null; }
+        return self.spans.get(part[0] + leaf);
     }
 
-    ir.Attribute? expand(self, ir.Context& ctx, ir.Type prototype, ir.Attribute contract) {
+    Bool add(Self&! self, ir.Context& ctx, shapes.Table& layouts, ir.Type formal, ir.Type actual) {
+        _ start = self.spans.len();
+        if (!layouts.expand(ctx, self.spans$.mut_ref(), formal, actual, 0)) { return false; }
+        self.components.add((start, self.spans.len(), actual));
+        return true;
+    }
+
+    ir.Attribute? expand(
+        self, ir.Context& ctx, shapes.Table& layouts, ir.Type prototype, ir.Attribute contract
+    ) {
         _ d = ctx.dialect_of(contract);
         _ flows! = list.ArrayList<ir.Parameter>();
         _ n = ctx.arguments(contract).length;
@@ -110,12 +120,23 @@ struct Positions: Movable {
             _ root = dst == -1 && b.parameter != null
                 && b.parameter == contracts.result_payload(ctx, func.component(ctx, prototype, 0)$.some())
                 && a.start == 0 && a.count == 1 && a.parameter == null
-                && loan_types.referent(ctx, func.component(ctx, prototype, src + 1)$.some()) != null;
+                && (loan_types.referent(ctx, func.component(ctx, prototype, src + 1)$.some()) != null
+                    || captures.callable_once(ctx, func.component(ctx, prototype, src + 1)$.some()) != null);
             if (!root && a.count != b.count) { return null; }
             for Int j in 0..b.count {
                 _ left = lifetime.path(ctx, d, src, if root { 0 } else { a.start + j });
                 _ right = lifetime.path(ctx, d, dst, b.start + j);
                 lifetime.insert_flow(ctx, flows$.mut_ref(), lifetime.flow(ctx, d, left, right));
+                // 同一个形参展开的字段可共享声明区域。只带入该形参内部已闭合的依赖。
+                if a.count > 1 && layouts.relations(self.components.get(src + 1)[2]) is .some(edges) {
+                    for edge in edges {
+                        if (edge.target != a.start + j || edge.origin < a.start || edge.origin >= a.start + a.count) {
+                            continue;
+                        }
+                        _ other = lifetime.path(ctx, d, src, edge.origin);
+                        lifetime.insert_flow(ctx, flows$.mut_ref(), lifetime.flow(ctx, d, other, right));
+                    }
+                }
             }
         }
         return lifetime.contract(ctx, d, flows.slice());
@@ -138,9 +159,60 @@ public ir.Type? bound_type(
         }
     }
     _ actual = binding.result_type(ctx, formal);
-    guard actual != formal && func.is_pointer(ctx, formal) && func.contract(ctx, formal) is .some(original)
-        else { return actual; }
-    return project_contract(ctx, layouts, formal, actual, original);
+    guard actual != formal && captures.pointer_type(ctx, formal) is .some(pointer)
+        && captures.pointer_type(ctx, actual) is .some(bound) else { return actual; }
+    // 回调的形参与直接调用共用重借用规则，结果同样保留槽地址。
+    _ projected! = bound;
+    if func.contract(ctx, pointer) is .some(original) {
+        guard project_contract(ctx, layouts, pointer, bound, original) is .some(t) else { return null; }
+        projected = t;
+    } else {
+        _ parts! = small.SmallVector<ir.Type>();
+        for Int i in 0..func.arity(ctx, pointer) + 1 {
+            _ part = func.component(ctx, pointer, i)$.some();
+            guard bound_type(ctx, layouts, binding, part, result = i == 0) is .some(t) else { return null; }
+            parts.add(t);
+        }
+        projected = func.pointer(ctx, parts.slice(), func.requires_unsafe(ctx, bound),
+            asynchronous = func.is_async(ctx, bound));
+    }
+    if (projected == bound) { return actual; }
+    guard captures.callable_once(ctx, formal) is .some(once) else { return projected; }
+    return captures.stack(ctx, projected, once);
+}
+
+/// 所有权复核保留模板中的符号和操作。签名换成实例类型时，同步展开契约中的物理位置。
+public ir.Location? review_contracts(
+    ir.Context& ctx, shapes.Table& layouts, ir.Body& body, ir.OperationName direct, ir.OperationName indirect,
+    ir.OperationName constructor, list.ArrayList<ir.Replacement>&! changes
+) {
+    _ mapping! = ir.Substitution(changes.slice());
+    for Int i in 0..body.operation_count() {
+        _ op = body.operation(i);
+        _ kind = ctx.prototype(body.name(op));
+        if (kind == indirect) {
+            _ pointer = body.type_of(body.input(op, 0));
+            guard func.contract(ctx, pointer) is .some(key) else { continue; }
+            _ actual = mapping.apply(ctx, pointer);
+            if (actual == pointer) { continue; }
+            guard project_contract(ctx, layouts, pointer, actual, key) is .some(bound)
+                else { return body.location(op); }
+            if (bound != actual) { changes.add(.type_ref(pointer, bound)); }
+            continue;
+        }
+        if (op != body.root() && kind != direct && kind != constructor) { continue; }
+        _ signature = body.attrs(op)[0];
+        guard func.contract(ctx, signature) is .some(key) else { continue; }
+        _ target = mapping.apply(ctx, signature);
+        if (target == signature) { continue; }
+        _ formal = func.pointer_from_signature(ctx, signature);
+        _ actual = func.pointer_from_signature(ctx, target);
+        guard project_contract(ctx, layouts, formal, actual, key) is .some(bound)
+            else { return body.location(op); }
+        if (bound != actual) { changes.add(.attribute(signature, func.with_contract(ctx, target,
+            func.contract(ctx, bound)))); }
+    }
+    return null;
 }
 
 /// 回调和 Trait 需求共用位置展开。关联类型替换后，抽象借用可能消失或展开为多个位置。
@@ -152,11 +224,9 @@ public ir.Type? project_contract(
         _ source = func.component(ctx, formal, i)$.some();
         _ target = func.component(ctx, actual, i)$.some();
         layouts.ensure(ctx, target);
-        positions.starts.add(positions.spans.len());
-        if (!layouts.expand(ctx, positions.spans$.mut_ref(), source, target, 0)) { return null; }
+        if (!positions.add(ctx, layouts, source, target)) { return null; }
     }
-    positions.starts.add(positions.spans.len());
-    guard positions.expand(ctx, formal, original) is .some(expanded) else { return null; }
+    guard positions.expand(ctx, layouts, formal, original) is .some(expanded) else { return null; }
     if (ctx.arguments(expanded).length == 0) { return func.with_contract(ctx, actual, null); }
     return func.with_contract(ctx, actual, expanded);
 }
@@ -238,21 +308,18 @@ public ir.Attribute? signature(
         guard bound_type(ctx, layouts, binding, projected, result = i == 0) is .some(actual) else { return null; }
         if (!layouts.fits(ctx, actual)) { return null; }
         layouts.ensure(ctx, actual);
-        if (original != null) {
-            positions.starts.add(positions.spans.len());
-            if (!layouts.expand(ctx, positions.spans$.mut_ref(), formal, actual, 0)) { return null; }
-        }
+        if (original != null && !positions.add(ctx, layouts, formal, actual)) { return null; }
         bound.add(actual);
     }
     ir.Attribute? contract! = null;
     if original is .some(value) {
-        positions.starts.add(positions.spans.len());
         _ pointer = func.pointer_from_signature(ctx, prototype);
-        guard positions.expand(ctx, pointer, value) is .some(expanded) else { return null; }
+        guard positions.expand(ctx, layouts, pointer, value) is .some(expanded) else { return null; }
         if (ctx.arguments(expanded).length != 0) { contract = expanded; }
     }
     _ restricted = func.requires_unsafe(ctx, prototype);
-    return func.signature(ctx, symbol, bound.get(0), bound.slice()[1..], restricted, contract = contract);
+    return func.signature(ctx, symbol, bound.get(0), bound.slice()[1..], restricted,
+        contract = contract, asynchronous = func.is_async(ctx, prototype));
 }
 
 struct ExtensionEdge: Copyable {
@@ -323,6 +390,8 @@ Bool finite(
 
 /// 实例规划使用已闭合的调用关系、重选结果和必须在实例内验证的常量条件。
 public struct CallGraph: Movable {
+    // 当前实例选择读取的签名与布局。只有长期持有的调用图需要发布凭据。
+    public ir.RequestObservation? version! = null;
     map.WyHashMap<Int, list.ArrayList<Predicate>> predicates! = map.WyHashMap<Int, list.ArrayList<Predicate>>();
     map.WyHashMap<Int, list.ArrayList<Caller>> callers! = map.WyHashMap<Int, list.ArrayList<Caller>>();
     public dispatch.Table sites! = dispatch.Table();
@@ -353,7 +422,8 @@ public struct CallGraph: Movable {
         self, ir.Context& ctx, dispatch.Site site, list.ArrayList<(parametric.Application, ir.Attribute)>&! result
     ) {
         _ work! = list.ArrayList<ExtensionEdge>();
-        work.add(ExtensionEdge(owner = site.owner, binding = site.binding));
+        // 子区域的操作号属于自己的正文，实参来自发布它的声明。
+        work.add(ExtensionEdge(owner = site.source(), binding = site.binding));
         self.propagate(ctx, work$.mut_ref(), result);
     }
 
@@ -423,13 +493,13 @@ struct Predicate: Copyable {
 
     types.Demand? resolve(
         self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
-        params.ConstArg&! value
+        params.ConstArg&! value, Fn<Void, ir.RequestObservation>& observe
     ) {
         guard value.initializer(ctx) is .some(signature) && func.symbol(ctx, signature) is .some(symbol)
             else { return null; }
         if ctx.scope(symbol) == self.owner && modules.header(self.owner) is .some(header)
             && header.generic != null && !modules.constant_initializer(symbol) { return null; }
-        if resolution.dimension(ctx, symbol) is .some(known) {
+        if resolution.dimension(ctx, symbol, observe) is .some(known) {
             value$.set(known);
             return null;
         }
@@ -472,31 +542,39 @@ public struct Obligations: Movable {
     map.WyHashMap<Int, Bool> visited! = map.WyHashMap<Int, Bool>();
     list.ArrayList<Edge> edges! = list.ArrayList<Edge>();
 
+    public Int revision = 0;
     Int cursor! = 0;
     Int tag_cursor! = 0;
     map.WyHashMap<Int, Bool> processed! = map.WyHashMap<Int, Bool>();
     parametric.ExpansionGraph expansion! = parametric.ExpansionGraph();
 
     public Bool current(self, members.Resolution& resolution) {
-        return self.cursor == resolution.check_count();
+        _ state = resolution.check_state();
+        return self.revision == state[0] && self.cursor == state[1];
     }
 
     /// 本轮只读取新增约束。扩展重选追加的调用与先前的调用共用增长图，重查时从空图开始。
     public types.Issue? read(
-        Self&! self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
+        map.WyHashMap<Int, Bool>&? scope = null
     ) {
-        _ end = resolution.check_count();
+        _ state = resolution.check_state();
+        if (self.revision != state[0]) { self$.set(Obligations(revision = state[0])); }
+        _ end = state[1];
         _ facts! = small.SmallVector<(ir.Attribute, ir.Location)>();
         while self.cursor < end {
             resolution.read_checks(self.cursor, end, facts$.mut_ref());
-            if self.collect(ctx, modules, facts.slice()) is .some(issue) { return issue; }
+            if self.collect(ctx, modules, facts.slice(), scope) is .some(issue) { return issue; }
             self.cursor += facts.len();
         }
         return null;
     }
 
     /// 只接受脱离图锁的属性和位置。实例增长与调用传播不会阻塞其他声明的提交。
-    types.Issue? collect(Self&! self, ir.Context& ctx, symbols.Symbols& modules, (ir.Attribute, ir.Location)[]& facts) {
+    types.Issue? collect(
+        Self&! self, ir.Context& ctx, symbols.Symbols& modules, (ir.Attribute, ir.Location)[]& facts,
+        map.WyHashMap<Int, Bool>&? scope
+    ) {
         for entry in facts {
             ir.Attribute[1] attrs = [entry[0]];
             _ loc = entry[1];
@@ -504,6 +582,8 @@ public struct Obligations: Movable {
             _ fact = checks.decode(ctx, attrs[..], loc)$.some();
             if fact is .type_bound(_, _) { continue; }
             if fact is .application(owner, app, dynamic) {
+                // 扩展选择与延迟写入共用调用图。求值只接收当前依赖闭包中的调用。
+                if scope is .some(owners) && !owners.has(owner.index) { continue; }
                 if modules.header(owner) is .some(header)
                     && !finite(self.expansion$.mut_ref(), ctx, owner, header.generic, app) {
                     return types.Issue(location = loc, code = "unbounded_generic_instantiation");
@@ -515,6 +595,7 @@ public struct Obligations: Movable {
                 else { self.register(ctx, Caller(owner = owner, binding = generics.Instance(application = app),
                     site = loc)); }
             } else if fact is .default_check(owner, target) {
+                if scope is .some(owners) && !owners.has(parametric.owner(ctx, owner)$.some().index) { continue; }
                 if (!forward_default(self.expansion$.mut_ref(), ctx, owner, target)) {
                     return types.Issue(location = loc, code = "unbounded_generic_instantiation");
                 }
@@ -522,6 +603,8 @@ public struct Obligations: Movable {
             else if fact is .exclusion(owner, formal, t) {
                 self.pending.add(Exclusion(owner = owner, formal = formal, t = t));
             } else if fact is .predicate(owner, test) {
+                // 等式可能在查找调用者前请求具名常量，不能让无关定义触发求值或等待环。
+                if scope is .some(owners) && !owners.has(owner.index) { continue; }
                 self.predicates.add(Predicate(owner = owner, test = test, site = loc));
             } else if fact is .discriminant(owner, t) { self.tags.add((owner, t)); }
         }
@@ -551,7 +634,7 @@ public struct Obligations: Movable {
     }
 
     // 将抽象接收者沿实参转发，直到取得具体记录。只绑定方法声明，检查期间不实例化函数体。
-    public types.Issue? link(
+    types.Issue? link(
         Self&! self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
         providers.Table& groups
     ) {
@@ -584,7 +667,7 @@ public struct Obligations: Movable {
 
     public CheckResult check(
         Self&! self, ir.Context& ctx, types.Names& names, symbols.Symbols& modules,
-        members.Resolution& resolution
+        members.Resolution& resolution, Fn<Void, ir.RequestObservation>& observe
     ) {
         if self.link(ctx, resolution, modules, names.implementations$.ref()) is .some(issue) {
             return .failed(issue);
@@ -605,13 +688,12 @@ public struct Obligations: Movable {
                 _ t = call.binding.result_type(ctx, item[1]);
                 _ key = aggregate.applied(ctx, t)$.some();
                 if (self.processed.has(key.index)) { self.tag_cursor += 1; continue; }
-                if state.waiting(ctx, t, resolution) is .some(symbol) {
+                _ pending = try state.validate(ctx, t, call.site, resolution, observe) catch issue {
+                    guard issue.dependency is .some(task) else { return .failed(issue); }
                     self.tags.add(item);
-                    _ local = !modules.constant_initializer(symbol);
-                    return .waiting(types.Demand(symbol = symbol, site = call.site, local = local));
-                }
-                _ pending = try state.validate(ctx, t, call.site, resolution)
-                    catch issue { return .failed(issue); };
+                    return .waiting(types.Demand(symbol = task.symbol, site = task.site,
+                        local = !modules.constant_initializer(task.symbol)));
+                };
                 self.processed.set(key.index, true);
                 self.tag_cursor += 1;
                 if pending is .some(parent) { self.tags.add((parent, t)); }
@@ -622,10 +704,10 @@ public struct Obligations: Movable {
             _ item = self.predicates.last();
             _ left! = item.test.left;
             _ right! = item.test.right;
-            if item.resolve(ctx, resolution, modules, left$.mut_ref()) is .some(task) {
+            if item.resolve(ctx, resolution, modules, left$.mut_ref(), observe) is .some(task) {
                 return .waiting(task);
             }
-            if item.resolve(ctx, resolution, modules, right$.mut_ref()) is .some(task) {
+            if item.resolve(ctx, resolution, modules, right$.mut_ref(), observe) is .some(task) {
                 return .waiting(task);
             }
             self.predicates.pop();
@@ -655,55 +737,7 @@ public struct Obligations: Movable {
                 } else { self.predicates.add(Predicate(owner = call.owner, test = test, site = call.site)); }
             }
         }
-        while !self.requirements.items.empty() {
-            _ item = self.requirements.items.pop();
-            guard self.graph.callers.get(item.owner.index) is .some(calls) else { continue; }
-            _ count = calls.len();
-            _ d = ctx.dialect(0, "jiang.sema");
-            _ key = item.encode(ctx, d);
-            if (self.processed.has(key.index)) { continue; }
-            self.processed.set(key.index, true);
-            for Int i in 0..count {
-                _ call = self.graph.callers.get(item.owner.index)$.some().get(i);
-                if (item.kind == .handle) {
-                    _ base = params.handle_base(ctx, item.t)$.some();
-                    _ actual = call.binding.result_type(ctx, base);
-                    if (!params.compatible_handle(ctx, item.t, actual)) {
-                        return .failed(types.Issue(location = item.site, code = "generic_constraint_not_satisfied"));
-                    }
-                    if (parametric.parameter_symbol(ctx, actual) != null) {
-                        self.requirements.handle(ctx, call.owner, call.binding.result_type(ctx, item.t), item.site);
-                    }
-                    continue;
-                }
-                _ t = call.binding.result_type(ctx, item.t);
-                if (item.kind == .layout) {
-                    if (params.unsized_view(ctx, t) != null) {
-                        return .failed(types.Issue(location = item.site, code = "generic_constraint_not_satisfied"));
-                    }
-                    self.requirements.layout(ctx, call.owner, t, item.site);
-                } else if (item.kind == .transfer) {
-                    if self.requirements.transfer(ctx, names.lifetimes$.ref(), call.owner, t, item.site)
-                        is .some(issue) {
-                        return .failed(issue);
-                    }
-                } else if (item.kind == .exclusive) {
-                    if self.requirements.exclusive(ctx, call.owner, t, item.site) is .some(issue) {
-                        return .failed(issue);
-                    }
-                } else if (item.kind == .array) {
-                    if (!names.lifetimes.fits(ctx, t)) {
-                        return .failed(types.Issue(location = item.site, code = "array_length_out_of_range"));
-                    }
-                    if (self.graph.callers.has(call.owner.index)) {
-                        self.requirements.local_array(call.owner, t, item.site);
-                    }
-                } else if self.requirements.buffer_element(ctx, names.lifetimes$.ref(), call.owner, t, item.site,
-                    item.kind == .allocation) is .some(issue) {
-                    return .failed(issue);
-                }
-            }
-        }
+        if self.check_storage(ctx, names) is .some(issue) { return .failed(issue); }
         while !self.pending.empty() {
             _ item = self.pending.pop();
             guard self.graph.callers.get(item.owner.index) is .some(calls) else { continue; }
@@ -724,6 +758,69 @@ public struct Obligations: Movable {
             }
         }
         return .ready;
+    }
+
+    /// 存储权限由已绑定的实参决定。布局和导入求值也必须在执行前验证这些条件。
+    types.Issue? check_storage(Self&! self, ir.Context& ctx, types.Names& names) {
+        while !self.requirements.items.empty() {
+            _ item = self.requirements.items.pop();
+            // 递归记录的裸指针策略属于声明本身，不依赖泛型调用者。
+            if (item.kind == .raw_field) {
+                if (names.lifetimes.count(item.t) > 0) {
+                    return types.Issue(location = item.site, code = "raw_pointer_storage_policy_required");
+                }
+                continue;
+            }
+            guard self.graph.callers.get(item.owner.index) is .some(calls) else { continue; }
+            _ count = calls.len();
+            _ d = ctx.dialect(0, "jiang.sema");
+            _ key = item.encode(ctx, d);
+            if (self.processed.has(key.index)) { continue; }
+            self.processed.set(key.index, true);
+            for Int i in 0..count {
+                _ call = self.graph.callers.get(item.owner.index)$.some().get(i);
+                if (item.kind == .handle) {
+                    _ base = params.handle_base(ctx, item.t)$.some();
+                    _ actual = call.binding.result_type(ctx, base);
+                    if (!params.compatible_handle(ctx, item.t, actual)) {
+                        return types.Issue(location = item.site, code = "generic_constraint_not_satisfied");
+                    }
+                    if (parametric.parameter_symbol(ctx, actual) != null) {
+                        self.requirements.handle(ctx, call.owner, call.binding.result_type(ctx, item.t), item.site);
+                    }
+                    continue;
+                }
+                _ t = call.binding.result_type(ctx, item.t);
+                if (item.kind == .layout) {
+                    if (params.unsized_view(ctx, t) != null) {
+                        return types.Issue(location = item.site, code = "generic_constraint_not_satisfied");
+                    }
+                    self.requirements.layout(ctx, call.owner, t, item.site);
+                } else if (item.kind == .transfer) {
+                    if self.requirements.transfer(ctx, names.lifetimes$.ref(), call.owner, t, item.site)
+                        is .some(issue) {
+                        return issue;
+                    }
+                } else if (item.kind == .snapshot) {
+                    if self.requirements.snapshot(ctx, call.owner, t, item.site) is .some(issue) { return issue; }
+                } else if (item.kind == .exclusive) {
+                    if self.requirements.exclusive(ctx, call.owner, t, item.site) is .some(issue) {
+                        return issue;
+                    }
+                } else if (item.kind == .array) {
+                    if (!names.lifetimes.fits(ctx, t)) {
+                        return types.Issue(location = item.site, code = "array_length_out_of_range");
+                    }
+                    if (self.graph.callers.has(call.owner.index)) {
+                        self.requirements.local_array(call.owner, t, item.site);
+                    }
+                } else if self.requirements.buffer_element(ctx, names.lifetimes$.ref(), call.owner, t, item.site)
+                    is .some(issue) {
+                    return issue;
+                }
+            }
+        }
+        return null;
     }
 }
 
@@ -752,6 +849,8 @@ public generics.Inference@types.Issue infer_arguments(
                 throw types.Issue(location = loc, code = "generic_constraint_not_satisfied");
             }
         }
+        // 显式实参已绑定整个签名。调用方按具体形参检查转换，避免按模板形状拒绝可选值注入。
+        if (inference.filled + 1 == ctx.arguments(declaration).length) { return inference; }
     }
     for Int i in 0..actuals.length {
         guard actuals[i] is .some(t) else { continue; }
@@ -861,7 +960,7 @@ Witness? find_witness(
     guard ctx.scope(requirement) is .some(parent) else { return null; }
     _ binding = generics.Instance(application = request);
     ir.Symbol? selected! = binding.provider(ctx, base, parent);
-    if (selected == null) { selected = aggregate.identity(ctx, base); }
+    if (selected == null) { selected = aggregate.nominal_symbol(ctx, base); }
     guard selected is .some(provider) && resolution.method(ctx, requirement, provider) is .some(prototype)
         && func.symbol(ctx, prototype) is .some(symbol) && names.header(symbol) is .some(target)
         else { return null; }
@@ -872,7 +971,7 @@ Witness? find_witness(
     } else if ctx.scope(symbol) != provider {
         // 扩展可以复用记录已有的方法，这时按记录的形参绑定接收者。
         guard groups.groups.get(provider.index) is .some(group) && group.target is .some(actual)
-            && aggregate.identity(ctx, actual) == ctx.scope(symbol) else { return null; }
+            && aggregate.nominal_symbol(ctx, actual) == ctx.scope(symbol) else { return null; }
     } else if groups.groups.get(provider.index) is .some(group) { extension = group$.get(); }
     return Witness(prototype = prototype, declaration = target.generic, inherited = inherited, extension = extension);
 }
@@ -964,18 +1063,18 @@ public struct Definitions: Movable {
     public Void add(
         Self&! self, ir.Context& ctx, ir.OperationName call, ir.Body body, list.ArrayList<place.Scope> scopes,
         Bool nested, Bool constructor, specialization.DefinitionFacts& facts, ir.OperationName borrow,
-        ir.OperationName deref
+        ir.OperationName deref, specialization.StorageOps storage, Bool initializer = true
     ) {
         _ symbol = func.symbol(ctx, body.attrs(body.root())[0])$.some();
         if (nested) {
             _ owner = ctx.scope(symbol)$.some();
             self.regions.get_or_insert(owner.index, list.ArrayList<Int>()).add(self.items.len());
-            self.local_symbols.set(symbol.index, body.attrs(body.root())[0]);
+            if (initializer) { self.local_symbols.set(symbol.index, body.attrs(body.root())[0]); }
         } else { self.indices.set(symbol.index, self.items.len()); }
         _ definition! = specialization.Definition(ctx, call, body, null, scopes, constructor);
-        definition.collect_borrows(ctx, facts.borrows.slice(), borrow, deref);
         for item in facts.defaults.slice() { definition.defaults.add(item); }
         for loop in facts.loops.slice() { definition.contiguous.loops.add(loop); }
+        definition.collect_borrows(ctx, facts.borrows.slice(), borrow, deref, storage);
         _ inputs! = LayoutInputs();
         inputs.collect(ctx, definition$.ref());
         // 局部哨兵和常量形参共用符号表示，只有局部求值区域需要等待实例的答复。
@@ -1093,8 +1192,12 @@ public struct Definitions: Movable {
     ) {
         _ symbol = Self.local_symbol(ctx, instance, func.symbol(ctx, original)$.some());
         _ result = binding.result_type(ctx, func.component(ctx, original, 0)$.some());
-        ir.Type[0] empty = [];
-        return func.signature(ctx, symbol, result, empty[..]);
+        _ inputs! = list.ArrayList<ir.Type>();
+        for Int i in 0..func.arity(ctx, original) {
+            inputs.add(binding.result_type(ctx, func.component(ctx, original, i + 1)$.some()));
+        }
+        return func.signature(ctx, symbol, result, inputs.slice(), func.requires_unsafe(ctx, original),
+            contract = func.contract(ctx, original), asynchronous = func.is_async(ctx, original));
     }
 
     /// 嵌套调用的实参也可能引用当前模板的局部初值。发现依赖和物化调用必须使用相同的替换。
@@ -1150,7 +1253,7 @@ public struct Definitions: Movable {
     public Int? regions_for(self, ir.Context& ctx, ir.Attribute target, list.ArrayList<Int>&! pending) {
         guard func.symbol(ctx, target) is .some(symbol)
             && parametric.Application.from_symbol(ctx, symbol) is .some(app)
-            && self.index(ctx, app) is .some(index) else { return null; }
+            && self.index(ctx, app) is .some(index) && self.get(index).body.block_count() != 0 else { return null; }
         _ owner = parametric.owner(ctx, app.declaration)$.some();
         if self.regions.get(owner.index) is .some(items) {
             for item in items.slice() { pending.add(item); }
@@ -1158,11 +1261,50 @@ public struct Definitions: Movable {
         return index;
     }
 
+    /// 局部初值进入求值队列。闭包入口与清理函数只登记实例身份，取址时沿普通路径物化。
+    public ir.Attribute? callable_region(Self&! self, ir.Context& ctx, ir.Attribute target, Int index) {
+        _ body = self.get(index).body$.ref();
+        _ original = body.attrs(body.root())[0];
+        if (self.local_symbols.has(func.symbol(ctx, original)$.some().index)) { return null; }
+        _ symbol = func.symbol(ctx, target)$.some();
+        _ binding = generics.Instance(application = parametric.Application.from_symbol(ctx, symbol)$.some());
+        _ signature = Self.local_signature(ctx, symbol, original, binding);
+        self.indices.set(func.symbol(ctx, signature)$.some().index, index);
+        return signature;
+    }
+
     /// 区域尚未物化时也可以用同一身份连接布局依赖。
     public ir.Symbol region_symbol(self, ir.Context& ctx, ir.Attribute target, Int index) {
         _ body = self.get(index).body$.ref();
         _ original = func.symbol(ctx, body.attrs(body.root())[0])$.some();
         return Self.local_symbol(ctx, func.symbol(ctx, target)$.some(), original);
+    }
+
+    /// 实例与局部求值区域沿用模板正文的检查。布局已经替换为常量，仍需读取本实例的初值版本。
+    public ir.Symbol? checked_source(
+        self, ir.Context& ctx, ir.Symbol symbol, Int? region, Fn<Bool, ir.Symbol> read
+    ) {
+        ir.Symbol instance;
+        Int index;
+        if region is .some(local) {
+            instance = ctx.scope(symbol)$.some();
+            index = local;
+        } else if self.indices.get(symbol.index) is .some(local) {
+            instance = ctx.scope(symbol)$.some();
+            index = local$.get();
+        } else {
+            guard parametric.Application.from_symbol(ctx, symbol) is .some(app) else { return symbol; }
+            guard self.index(ctx, app) is .some(parent) else { return null; }
+            instance = symbol;
+            index = parent;
+        }
+        if self.inputs.get(index) is .some(inputs) {
+            for sig in inputs.slice() {
+                if (!read(Self.local_symbol(ctx, instance, func.symbol(ctx, sig)$.some()))) { return null; }
+            }
+        }
+        _ body = self.get(index).body$.ref();
+        return func.symbol(ctx, body.attrs(body.root())[0]);
     }
 
     /// 实例作用域决定局部初值身份。尚未求出的值不写入模板或其他实例的替换表。
@@ -1253,36 +1395,44 @@ public struct Definitions: Movable {
         return ctx.attribute(ctx.dialect(0, "jiang.sema"), "instance_request", args.slice());
     }
 
-    /// 只共享布局检查与已绑定的调用签名。操作编号属于原定义，调用点重选由消费任务决定。
+    /// 布局检查和调用编号依赖产生它们的正文版本。调用点重选仍由消费任务决定。
     @life()
     public async types.Issue? prepare(
         self, ir.Context& ctx, members.Resolution& resolution, Bindings& bindings, ir.Attribute target,
         list.ArrayList<ir.Attribute>&! calls, list.ArrayList<ir.Attribute>&! checks, Int index,
-        ir.RequestAttempt? parent = null
+        ir.RequestAttempt? parent = null, ir.RequestObservation? checked = null
     ) {
         _ body = self.get(index).body$.ref();
         _ site = body.location(body.root());
         _ invalid = types.Issue(location = site, code = "invalid_generic_application");
         guard self.preparation_key(ctx, target, index, bindings.calls) is .some(key) else { return invalid; }
-        _ claim = resolution.shared.request(key, parent);
+        _ claim = ctx.shared.request(key, parent);
         if claim is .cycle { return types.Issue(location = site, code = "comptime_dependency_cycle"); }
         ir.Attribute result;
         if claim is .produce(ticket) {
             _ edges! = list.ArrayList<ir.Parameter>();
             edges.add(.attribute(key));
             if self.validate(ctx, bindings, target, index) is .some(issue) {
-                resolution.shared.finish(ticket, null);
+                ctx.shared.finish(ticket, null);
                 return issue;
             }
             if !self.local_symbols.has(func.symbol(ctx, body.attrs(body.root())[0])$.some().index)
                 && self.dependencies(ctx, resolution, bindings, target, edges$.mut_ref(), index) is .some(issue) {
-                resolution.shared.finish(ticket, null);
+                ctx.shared.finish(ticket, null);
                 return issue;
             }
             result = ctx.attribute(ctx.dialect_of(key), "instance_dependencies", edges.slice());
-            if (!resolution.shared.finish(ticket, result)) { return invalid; }
-        } else if claim is .ready(answer) { result = answer; }
-        else { return invalid; }
+            if checked is .some(version) {
+                ir.RequestObservation[1] reads = [version];
+                if (ctx.shared.publish(ticket, result, reads[..]) == null) {
+                    ctx.shared.finish(ticket, null);
+                    return invalid;
+                }
+            } else if (!ctx.shared.finish(ticket, result)) { return invalid; }
+        } else if claim is .ready(answer) {
+            if checked is .some(version) && !ctx.shared.current(version) { return invalid; }
+            result = answer;
+        } else { return invalid; }
         _ args = ctx.arguments(result);
         guard ctx.dialect_of(result).index == ctx.dialect_of(key).index
             && string.equal(ctx.attribute_name(result), "instance_dependencies")
@@ -1372,11 +1522,13 @@ public struct Definitions: Movable {
         self, ir.Context& ctx, members.Resolution& resolution, Bindings& bindings,
         ir.Attribute target, Int? region = null
     ) {
-        guard func.symbol(ctx, target) is .some(symbol)
-            && ctx.symbol_key(symbol) is .some(instance)
+        guard func.symbol(ctx, target) is .some(entry) else { return null; }
+        _ local = self.indices.get(entry.index);
+        ir.Symbol? scope = if local != null { ctx.scope(entry) } else { entry };
+        guard scope is .some(symbol) && ctx.symbol_key(symbol) is .some(instance)
             && parametric.Application.decode(ctx, instance, symbol) is .some(app)
             && self.index(ctx, app) is .some(parent) else { return null; }
-        _ index = region ?? parent;
+        _ index = if local is .some(item) { item$.get() } else { region ?? parent };
         _ definition = self.get(index);
         _ binding = generics.Instance(application = app);
         _ body = definition.body$.ref();
@@ -1416,8 +1568,9 @@ public struct Definitions: Movable {
                 continue;
             }
             if request is .address(query, pointer) {
-                guard self.nested(ctx, resolution, bindings, query, mapping, app) is .some(answer)
-                    && func.matches_pointer(ctx, pointer, answer) && plan.resolve(query, answer) else { return false; }
+                guard self.nested(ctx, resolution, bindings, query, mapping, app) is .some(address) else { return false; }
+                _ answer = if address == query { mapping.apply(ctx, query) } else { address };
+                if (!func.matches_pointer(ctx, pointer, answer) || !plan.resolve(query, answer)) { return false; }
                 continue;
             }
             if request is .reinfer(query, _, name) {

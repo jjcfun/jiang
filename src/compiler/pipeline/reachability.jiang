@@ -1,0 +1,305 @@
+#doc(module)
+    从入口和静态存储请求运行期定义。每个可达定义转成公共方言后才检查它的直接调用和函数取址。
+#end
+
+alias ir = import "../ir";
+alias func = import "../dialect/core/func";
+alias list = import "../support/list.jiang";
+alias map = import "../support/map.jiang";
+alias data_ir = import "./constant_data.jiang";
+alias cleanup = import "./cleanup.jiang";
+alias convert = import "./convert.jiang";
+alias parametric = import "../dialect/core/generic";
+alias sema = import "../dialect/jiang/sema";
+alias ownership = import "../dialect/jiang/ownership";
+
+/// 定义顺序独立于函数体存储顺序。特化计划只在可达时转为独占的运行期函数体。
+@region(a)
+enum Source: Copyable {
+    @life(a)
+    retained(ir.Body& body),
+    owned(Int index),
+    planned(Int index, Int checked, ir.Symbol symbol, Bool share),
+}
+
+@region(a)
+public struct Program: Movable {
+    public sema.applications.Definitions templates! = sema.applications.Definitions();
+    @life(a)
+    list.ArrayList<Source> sources! = list.ArrayList<Source>();
+    map.WyHashMap<Int, parametric.Sharing> groups! = map.WyHashMap<Int, parametric.Sharing>();
+    list.ArrayList<sema.specialization.Plan> plans! = list.ArrayList<sema.specialization.Plan>();
+    list.ArrayList<ir.Body> bodies! = list.ArrayList<ir.Body>();
+    public list.ArrayList<Bool> live! = list.ArrayList<Bool>();
+    public Bool uses_heap! = false;
+    map.WyHashMap<Int, Int> definitions! = map.WyHashMap<Int, Int>();
+    list.ArrayList<Int> pending! = list.ArrayList<Int>();
+    Int cursor! = 0;
+
+    Void mark(list.ArrayList<Bool>&! live, list.ArrayList<Int>&! pending, Int index) {
+        if (live.get(index)) { return; }
+        live.set(index, true);
+        pending.add(index);
+    }
+
+    @life(self.a: source.a)
+    Void register(Self&! self, ir.Context& ctx, ir.Attribute? signature, Source source) {
+        _ index = self.sources.len();
+        self.sources.add(source);
+        self.live.add(false);
+        if signature is .some(attr) {
+            self.definitions.set(func.symbol(ctx, attr)$.some().index, index);
+            guard func.linkage(ctx, attr) is .some(link) else { return; }
+            // 导出定义覆盖先登记的无体声明，源码符号和链接别名均指向同一函数体。
+            self.definitions.set(link.index, index);
+        }
+        // 静态存储和外部符号是独立的运行期根。
+        Self.mark(self.live$.mut_ref(), self.pending$.mut_ref(), index);
+    }
+
+    /// 无定义的普通原型只参与语义检查。外部函数随可达调用发射，多个模块共享同一链接声明。
+    @life(self.a: source.a)
+    Bool declare(Self&! self, ir.Context& ctx, ir.Body& body, Source source) {
+        _ signature = body.attrs(body.root())[0];
+        if (body.block_count() > 0) {
+            self.register(ctx, signature, source);
+            return true;
+        }
+        guard func.linkage(ctx, signature) is .some(link) && !self.definitions.has(link.index)
+            else { return false; }
+        self.definitions.set(link.index, self.sources.len());
+        self.sources.add(source);
+        self.live.add(false);
+        return true;
+    }
+
+    public Void add_function(Self&! self, ir.Context& ctx, ir.Body body) {
+        if (self.declare(ctx, body$.ref(), .owned(self.bodies.len()))) { self.bodies.add(body); }
+    }
+
+    /// 只读注册已检查的定义。第一次准备改写时才独占工作正文。
+    @life(self.a: body)
+    public Void retain(Self&! self, ir.Context& ctx, ir.Body& body) {
+        self.declare(ctx, body, .retained(body));
+    }
+
+    public Int len(self) { return self.sources.len(); }
+
+    /// 实例计划在物化之前没有正文。
+    public ir.Body&? definition(self, Int index) {
+        _ source = self.sources.get(index);
+        if source is .retained(body) { return body; }
+        if source is .owned(slot) { return self.bodies.ref_at(slot); }
+        return null;
+    }
+
+    public Void schedule(
+        Self&! self, ir.Context& ctx, ir.Attribute signature, Int checked,
+        sema.specialization.Definition& definition, sema.specialization.Plan plan!
+    ) {
+        _ share = plan.prepare_runtime(definition);
+        _ index = self.plans.len();
+        self.register(ctx, signature, .planned(index, checked, func.symbol(ctx, signature)$.some(), share));
+        self.plans.add(plan);
+    }
+
+    public Int? definition_index(self, ir.Symbol symbol) {
+        guard self.definitions.get(symbol.index) is .some(index) else { return null; }
+        return index$.get();
+    }
+
+    public Void start(Self&! self, ir.Symbol entry) {
+        if self.definitions.get(entry.index) is .some(index) {
+            Self.mark(self.live$.mut_ref(), self.pending$.mut_ref(), index$.get());
+        }
+    }
+
+    public (Int checked, ir.Symbol symbol)? request(self, Int index) {
+        if self.sources.get(index) is .planned(_, checked, symbol, _) { return (checked, symbol); }
+        return null;
+    }
+
+    public Bool materialize(
+        Self&! self, convert.Pipeline& p, Int index, sema.applications.Bindings& bindings
+    ) {
+        if self.sources.get(index) is .retained(body) {
+            ir.Replacement[0] empty = [];
+            _ copy = body.clone_with(p.ctx$.ref(), empty[..]);
+            self.publish(index, copy);
+            return true;
+        }
+        guard self.sources.get(index) is .planned(plan, checked, _, _) else { return true; }
+        guard cleanup.instantiate(p, bindings, self.templates.get(checked), self.plans.ref_at(plan))
+            is .some(body)
+            && ir.verify(p.ctx$.ref(), body$.ref()) == null && p.source.matches(p.ctx$.ref(), body$.ref())
+            else { return false; }
+        self.publish(index, body);
+        return true;
+    }
+
+    public Void publish(Self&! self, Int index, ir.Body body) {
+        assert(self.owned(index) == null);
+        self.sources.set(index, .owned(self.bodies.len()));
+        self.bodies.add(body);
+    }
+
+    public Int? owned(self, Int index) {
+        if self.sources.get(index) is .owned(i) { return i; }
+        return null;
+    }
+
+    public ir.Body&! body(Self&! self, Int index) {
+        _ slot = self.owned(index)$.some();
+        return self.bodies.mut_ref_at(slot);
+    }
+
+    /// 编译期和运行期共用函数体。实例物化顺序与定义顺序可能不同，发射前按定义逆序装入栈。
+    /// 消费程序后每个可达定义只有一个所有者，未使用的函数体随程序释放。
+    public list.ArrayList<ir.Body?> take_runtime(Self self!) {
+        _ positions! = list.ArrayList<Int>(self.bodies.len());
+        for Int i in 0..self.bodies.len() { positions.add(-1); }
+        _ result! = list.ArrayList<ir.Body?>(self.pending.len());
+        Int i! = self.live.len();
+        while i > 0 {
+            i -= 1;
+            if (!self.live.get(i)) { continue; }
+            _ slot = self.owned(i)$.some();
+            positions.set(slot, result.len());
+            result.add(null);
+        }
+        while !self.bodies.empty() {
+            _ slot = positions.pop();
+            _ body = self.bodies.pop();
+            if (slot >= 0) { result.mut_ref_at(slot)$.set(body); }
+        }
+        return result;
+    }
+
+    public Int? next(Self&! self) {
+        if (self.cursor == self.pending.len()) { return null; }
+        _ index = self.pending.get(self.cursor);
+        self.cursor += 1;
+        return index;
+    }
+
+    /// 只有直接调用可以改写。函数取址仍保留原实例，即使先前已将它的直接调用合并。
+    ir.Attribute direct(Self&! self, ir.Context& ctx, Int index, ir.Attribute signature) {
+        guard self.sources.get(index) is .planned(plan, checked, _, share) && share else { return signature; }
+        _ callable = func.pointer_from_signature(ctx, signature);
+        return self.groups.get_or_insert(checked, parametric.Sharing())
+            .direct(self.plans.ref_at(plan).elaboration.arguments$.ref(), callable, signature);
+    }
+
+    public (Int, sema.specialization.Plan)? plan(
+        self, convert.Pipeline& p, sema.applications.Bindings& bindings, ir.Attribute target, Int? region = null
+    ) {
+        guard self.templates.begin_plan(p.ctx$.ref(), p.resolution$.ref(), bindings, target, region) is .some(initial)
+            else { return null; }
+        _ state! = initial;
+        _ definition = self.templates.get(state.index);
+        if (!definition.borrows.sites.empty() || !definition.capture_types.empty()) {
+            _ items! = list.ArrayList<ir.Replacement>();
+            for item in state.plan.elaboration.arguments.replacements() { items.add(item); }
+            _ start = items.len();
+            if (!ownership.loans.bind_views(p.ctx$.ref(), definition, items$.mut_ref(),
+                state.plan.borrows$.mut_ref())) { return null; }
+            for item in items.slice()[start..] {
+                guard item is .type_ref(source, target) && state.mapping.bind(source, target) else { return null; }
+                state.plan.elaboration.arguments.append(item);
+            }
+            ownership.loans.prepare_projections(p.ctx$.ref(), definition, state.mapping$.mut_ref(),
+                state.plan.borrows$.mut_ref());
+        }
+        while self.templates.advance(p.ctx$.ref(), p.resolution$.ref(), bindings, state$.mut_ref()) {
+            guard state.plan.elaboration.current() is .some(request) else {
+                return (state.index, state.plan$.move());
+            }
+            guard request is .static_data(value, loc) else { return null; }
+            _ expression! = ir.Body.create(p.ctx$.ref(), p.comptime_region, loc);
+            ir.Type[0] empty = [];
+            _ root = expression.region(expression.root(), 0);
+            _ block = expression.add_block(root, empty[..]);
+            _ data = value.data(p.ctx$.ref());
+            data_ir.materialize(p, expression$.mut_ref(), block, value.t, data, loc);
+            if (!state.plan.resolve_static(self.templates.get(state.index), expression)) { return null; }
+        }
+        return null;
+    }
+
+    /// 两种目标共用实例计划。仅运行期扫描将调用目标标记为可达。
+    public Int? resolve(
+        Self&! self, convert.Pipeline& p, sema.applications.Bindings& bindings, ir.Attribute signature
+    ) {
+        _ symbol = func.symbol(p.ctx$.ref(), signature)$.some();
+        if self.definition_index(symbol) is .some(existing) { return existing; }
+        // 实例计划绑定源码形参。仅剥离额外的结果位置，构造器和析构器自身的地址形参必须保留。
+        _ ctx = p.ctx$.ref();
+        ir.Attribute logical! = signature;
+        if func.component(ctx, signature, 0) == p.source.unit_type
+            && func.component(ctx, signature, 1) is .some(slot) && p.element(slot) is .some(t)
+            && bindings.names.origin(ctx, symbol) is .some(header)
+            && header.method.kind is .function && func.arity(ctx, signature) == header.method.inputs.length + 1 {
+            _ count = func.arity(ctx, signature);
+            _ args! = list.ArrayList<ir.Type>(count - 1);
+            for Int i in 1..count { args.add(func.component(ctx, signature, i + 1)$.some()); }
+            logical = func.signature(ctx, symbol, t, args.slice(), func.requires_unsafe(ctx, signature));
+        }
+        guard self.plan(p, bindings, logical)
+            is .some(checked, plan) else { return null; }
+        _ index = self.sources.len();
+        self.schedule(p.ctx$.ref(), signature, checked, self.templates.get(checked), plan);
+        return index;
+    }
+
+    /// 求值帧只保留索引。实例化可能移动函数体，下一次执行时重新借用。
+    public ir.Body[]& compiled(self) { return self.bodies.slice(); }
+
+    /// 已闭合的程序可以独立扫描，不依赖语义阶段的状态。
+    public ir.Location? scan(Self&! self, convert.Pipeline& p, Int index) {
+        _ layouts = sema.shapes.Table();
+        _ sites = sema.applications.CallGraph();
+        _ enumerations = sema.enums.Table();
+        _ names = sema.symbols.Symbols();
+        _ bindings = sema.applications.Bindings(names = names$.ref(), layouts = layouts$.ref(),
+            calls = sites$.ref(), enumerations = enumerations$.ref());
+        return self.scan(p, index, bindings$.ref());
+    }
+
+    public ir.Location? scan(
+        Self&! self, convert.Pipeline& p, Int index, sema.applications.Bindings& bindings
+    ) {
+        _ count = self.body(index).operation_count();
+        for Int i in 1..count {
+            _ body = self.body(index);
+            _ op = body.operation(i);
+            _ kind = p.ctx.prototype(body.name(op));
+            if (kind == p.memory.heap.reserve || kind == p.memory.heap.alloc || kind == p.memory.heap.free
+                || kind == p.memory.buffer_alloc || kind == p.memory.buffer_free) { self.uses_heap = true; continue; }
+            if (kind != p.functions.call && kind != p.functions.address_of) { continue; }
+            _ signature = body.attrs(op)[0];
+            if func.linkage(p.ctx$.ref(), signature) is .some(link) {
+                if self.definitions.get(link.index) is .some(target) {
+                    Self.mark(self.live$.mut_ref(), self.pending$.mut_ref(), target$.get());
+                }
+                continue;
+            }
+            _ site = body.location(op);
+            guard self.resolve(p, bindings, signature) is .some(original) else { return site; }
+            _ direct = if kind == p.functions.call { self.direct(p.ctx$.ref(), original, signature) }
+                else { signature };
+            if (direct == signature) {
+                Self.mark(self.live$.mut_ref(), self.pending$.mut_ref(), original);
+                continue;
+            }
+            ir.Attribute[1] attrs = [direct];
+            ir.Body&! caller = self.body(index);
+            _ name = caller.name(op);
+            _ changed = caller.refine(p.ctx$.ref(), op, name, attrs[..]);
+            assert(changed);
+            _ symbol_id = func.symbol(p.ctx$.ref(), direct)$.some().index;
+            _ selected = self.definitions.get(symbol_id)$.some()$.get();
+            Self.mark(self.live$.mut_ref(), self.pending$.mut_ref(), selected);
+        }
+        return null;
+    }
+}

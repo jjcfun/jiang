@@ -4,6 +4,7 @@
 #end
 
 import ir;
+import coroutines;
 import std;
 alias nominal = import "./nominal_headers.jiang";
 alias symbols = import "./symbols.jiang";
@@ -28,14 +29,16 @@ public ir.Symbol? destructor(ir.Context& ctx, symbols.Symbols& names, ir.Type t)
 
 /// 和类型按活动成员、数组按实际长度清理，二者的存活状态都由整体位置承担。
 public Bool grouped(ir.Context& ctx, ir.Type t) {
-    return aggregate.sum_storage(ctx, t) != null || aggregate.ArrayType.decode(ctx, t) != null;
+    return aggregate.sum_storage(ctx, t) != null || aggregate.ArrayType.decode(ctx, t) != null
+        || captures.callable_once(ctx, t) == true || coroutines.task_result(ctx, t) != null;
 }
 
 public Bool needs_cleanup(ir.Context& ctx, symbols.Symbols& names, ir.Type t, Bool dependent = false) {
     if (dependent && (parametric.parameter_symbol(ctx, t) != null
         || params.DependentArray.decode(ctx, t) != null)) { return true; }
     if (mem.boxed(ctx, t) != null || mem.Slice.owned(ctx, t) != null
-        || destructor(ctx, names, t) != null) { return true; }
+        || destructor(ctx, names, t) != null || captures.callable_once(ctx, t) == true
+        || coroutines.task_result(ctx, t) != null) { return true; }
     if aggregate.ArrayType.decode(ctx, t) is .some(array) {
         return array.length > 0 && needs_cleanup(ctx, names, array.element, dependent);
     }
@@ -55,14 +58,20 @@ public struct Elements: Copyable {
     public Int prefix = 0;
 }
 
+/// 元组按字段配对。匿名和类型还要求判别类型一致，分支负载再递归匹配。
+public Int? structural_count(ir.Context& ctx, ir.Type formal, ir.Type actual) {
+    if aggregate.tuple_size(ctx, formal) is .some(n) && aggregate.tuple_size(ctx, actual) == n { return n; }
+    guard aggregate.sum_storage(ctx, formal) is .some(tag) && aggregate.sum_tag(ctx, formal) == null
+        && aggregate.sum_storage(ctx, actual) == tag && aggregate.sum_tag(ctx, actual) == null
+        && ctx.arguments(formal).length == ctx.arguments(actual).length else { return null; }
+    return ctx.arguments(formal).length - 1;
+}
+
 public Elements? elements(ir.Context& ctx, ir.Type formal, ir.Type actual) {
     if mem.Slice.owned(ctx, formal) is .some(a) && mem.Slice.owned(ctx, actual) is .some(b) {
         return Elements(formal = a.element, actual = b.element);
     }
     if mem.boxed(ctx, formal) is .some(a) && mem.boxed(ctx, actual) is .some(b) {
-        return Elements(formal = a, actual = b);
-    }
-    if params.optional_payload(ctx, formal) is .some(a) && params.optional_payload(ctx, actual) is .some(b) {
         return Elements(formal = a, actual = b);
     }
     if aggregate.ArrayType.decode(ctx, formal) is .some(a) {
@@ -99,9 +108,10 @@ struct Fields: Copyable {
 }
 
 enum Shape: Copyable {
+    task,
     scalar,
     parameter(ir.Symbol symbol),
-    embedded(ir.Type child),
+    embedded(ir.Type child, Bool indirect),
     owned(ir.Type child),
     borrow(ir.Type base, Bool writable),
     array(ir.Type element, Int length),
@@ -273,8 +283,10 @@ public struct Table: Movable, Sendable {
         // 裸函数指针不携带环境。签名内部的引用属于调用契约，不占外层实参的借用位置。
         if (func.is_pointer(ctx, formal)) { return func.is_pointer(ctx, actual); }
         if (formal == actual && self.width(formal) == 0 && aggregate.identity(ctx, formal) == null) { return true; }
-        if (formal == actual && aggregate.product_size(ctx, formal) == null
-            && aggregate.sum_tag(ctx, formal) == null && elements(ctx, formal, actual) == null) {
+        // 前向记录没有待替换的形参。直接投影已确定的物理位置，沿字段重走存储指针会回到原记录。
+        if (formal == actual && (aggregate.is_named_record(ctx, formal)
+            || aggregate.product_size(ctx, formal) == null && aggregate.sum_storage(ctx, formal) == null
+                && elements(ctx, formal, actual) == null)) {
             for Int i in 0..self.width(formal) {
                 spans.add(Projection(start = offset + i, count = 1));
             }
@@ -307,6 +319,8 @@ public struct Table: Movable, Sendable {
             guard aggregate.sum_tag(ctx, actual) is .some(other) && other.symbol == tag.symbol
                 && ctx.arguments(formal).length == ctx.arguments(actual).length else { return false; }
             n = ctx.arguments(formal).length - 1;
+        } else if structural_count(ctx, formal, actual) is .some(count) {
+            n = count;
         } else {
             guard aggregate.product_size(ctx, formal) is .some(count) && aggregate.product_size(ctx, actual) == count
                 && aggregate.identity(ctx, formal) == aggregate.identity(ctx, actual) else { return false; }
@@ -353,8 +367,9 @@ public struct Table: Movable, Sendable {
             visited.set(t.index, work.len());
             switch self.shape(ctx, t) {
                 .scalar => {},
+                .task => {},
                 .parameter(_) => {},
-                .embedded(child) => { work.add(child); },
+                .embedded(child, _) => { work.add(child); },
                 .owned(child) => { work.add(child); },
                 .borrow(child, _) => { work.add(child); },
                 .array(child, _) => { work.add(child); },
@@ -569,13 +584,11 @@ public struct Table: Movable, Sendable {
         _ result! = constraints.Bounds(copyable = traits.copyable, movable = traits.movable,
             writable = loan_types.writable(ctx, t) == true);
         if mem.Pointer.decode(ctx, t) is .some(ptr) && ptr.annotation == null { result.writable = ptr.writable; }
-        ir.Symbol? owner! = aggregate.identity(ctx, t);
-        if aggregate.tag_of(ctx, t) is .some(tag) { owner = tag.symbol; }
-        if owner is .some(symbol) && self.nominal_info(symbol) is .some(decl) {
+        if aggregate.nominal_symbol(ctx, t) is .some(symbol) && self.nominal_info(symbol) is .some(decl) {
             result.named = decl.named;
             result.projections = decl.projections;
             // 声明共享等式，调用点只替换当前实例的右侧，保留关联项自身的声明身份。
-            if result.projections.attribute() != null && decl.pattern is .some(pattern)
+            if result.dependent(ctx) && decl.pattern is .some(pattern)
                 && pattern != t && aggregate.applied(ctx, pattern) is .some(formal)
                 && aggregate.applied(ctx, t) is .some(actual) {
                 _ replacements! = list.ArrayList<ir.Replacement>();
@@ -585,7 +598,7 @@ public struct Table: Movable, Sendable {
                     if a is .type_ref(x) && b is .type_ref(y) { replacements.add(.type_ref(x, y)); }
                     if a is .attribute(x) && b is .attribute(y) { replacements.add(.attribute(x, y)); }
                 }
-                result.projections.substitute(ctx, replacements.slice());
+                result.substitute(ctx, replacements.slice());
             }
         }
         return result;
@@ -604,6 +617,12 @@ public struct Table: Movable, Sendable {
     public Bool movable(self, ir.Type t) {
         guard self.lookup(t.index) is .some(layout) else { return true; }
         return layout.movable;
+    }
+
+    /// 固定地址记录的同步内部函数可以接收调用者提供的结果位置。
+    public Bool fixed_result(self, ir.Context& ctx, ir.Attribute signature, ir.Type t) {
+        return !self.movable(t) && aggregate.identity(ctx, t) != null && func.linkage(ctx, signature) == null
+            && !func.is_async(ctx, signature) && coroutines.task_result(ctx, t) == null;
     }
 
     // 结构化记录以形参顺序公开来源。同一形参重复作为字段时共享一组公开位置。
@@ -680,14 +699,15 @@ public struct Table: Movable, Sendable {
     }
 
     Shape shape(self, ir.Context& ctx, ir.Type t) {
+        if (coroutines.task_result(ctx, t) != null) { return .task; }
         if parametric.parameter_symbol(ctx, t) is .some(symbol) { return .parameter(symbol); }
-        if loan_types.storage_element(ctx, t) is .some(child) { return .embedded(child); }
+        if loan_types.storage_element(ctx, t) is .some(child) { return .embedded(child, true); }
         if mem.Slice.owned(ctx, t) is .some(view) { return .owned(view.element); }
         if mem.boxed(ctx, t) is .some(element) { return .owned(element); }
         if loan_types.referent(ctx, t) is .some(base) { return .borrow(base, loan_types.writable(ctx, t) == true); }
         if mem.Slice.decode(ctx, t) is .some(view) { return .borrow(view.element, view.writable); }
         // 长度未知时将所有元素来源作为整体保留，签名绑定后才展开物理槽。
-        if params.DependentArray.decode(ctx, t) is .some(array) { return .embedded(array.element); }
+        if params.DependentArray.decode(ctx, t) is .some(array) { return .embedded(array.element, false); }
         if aggregate.ArrayType.decode(ctx, t) is .some(array) { return .array(array.element, array.length); }
         if aggregate.identity(ctx, t) is .some(symbol) && self.pattern(symbol) is .some(pattern) {
             return .fields(Fields(count = aggregate.product_size(ctx, t)$.some(), pattern = pattern));
@@ -701,6 +721,19 @@ public struct Table: Movable, Sendable {
             return .fields(Fields(count = n, once = captures.callable_once(ctx, t) != null));
         }
         return .scalar;
+    }
+
+    /// 当前析构计划按类型静态展开。沿拥有边回到本记录时，必须等递归析构支持后才能交付。
+    Bool owns_record(self, ir.Context& ctx, ir.Type t, ir.Type record) {
+        if (t == record) { return true; }
+        _ part = self.shape(ctx, t);
+        if part is .owned(child) { return self.owns_record(ctx, child, record); }
+        if part is .array(child, _) { return self.owns_record(ctx, child, record); }
+        guard part is .fields(fields) else { return false; }
+        for Int i in 0..fields.count {
+            if (self.owns_record(ctx, fields.child(ctx, t, i), record)) { return true; }
+        }
+        return false;
     }
 
     // 未发布的类型只在本次查询内合并能力。共享子树按类型身份复用，不展开物理借用槽。
@@ -718,6 +751,9 @@ public struct Table: Movable, Sendable {
         _ result! = Properties();
         switch self.shape(ctx, t) {
             .scalar => { return result; },
+            .task => {
+                return Properties(copyable = false, movable = false, regions = true, slots = true, known_borrow = true);
+            },
             .parameter(symbol) => {
                 _ bounds = self.formals.bounds(ctx, symbol);
                 return Properties(copyable = bounds.copyable, movable = bounds.movable != false,
@@ -731,7 +767,10 @@ public struct Table: Movable, Sendable {
                 result.copyable = false;
                 result.movable = true;
             },
-            .embedded(child) => { result = self.derive(ctx, child, cache); },
+            .embedded(child, indirect) => {
+                result = self.derive(ctx, child, cache);
+                if (indirect) { result.copyable = true; result.movable = true; }
+            },
             .array(element, length) => {
                 _ item = self.derive(ctx, element, cache);
                 if (item.regions && length > 0) { result = item; }
@@ -765,11 +804,19 @@ public struct Table: Movable, Sendable {
         if (self.lookup(t.index) != null) { return; }
         switch self.shape(ctx, t) {
             .scalar => { return; },
+            .task => {
+                // 执行期间把环境和动态域的借用合并为一个位置，直到等待或退出清理。
+                _ layout! = Layout(count = 1, copyable = false, movable = false, readable = false, known_borrow = true);
+                layout.slots.add(0);
+                self.publish(t.index, layout);
+            },
             .parameter(symbol) => { self.parameter(t, self.formals.bounds(ctx, symbol)); },
-            .embedded(child) => {
+            .embedded(child, indirect) => {
                 self.ensure(ctx, child);
                 _ layout! = Layout();
                 self.append(layout$.mut_ref(), child);
+                // 指针只携带元素的借用来源。复制或移动地址不读取、复制或移动元素。
+                if (indirect) { layout.copyable = true; layout.movable = true; layout.readable = true; }
                 self.publish(t.index, layout);
             },
             .owned(element) => {
@@ -988,9 +1035,11 @@ public struct Table: Movable, Sendable {
 
     @life()
     UInt8[]&? bind(
-        self, ir.Context& ctx, ir.Attribute names, ir.Attribute binding, ir.Type t,
+        self, ir.Context& ctx, ir.Attribute names, ir.Attribute binding, ir.Type field,
         source.TypeExpr annotation, Layout&! layout
     ) {
+        // 区域名称按目标元素解析，外层记录继承字段自身的能力和借用关系。
+        _ t = loan_types.storage_element(ctx, field) ?? field;
         _ args = ctx.arguments(binding);
         for arg in args {
             if arg is .attribute(value) && Table.contains_self(ctx, value) { return "field_life_self_not_allowed"; }
@@ -1022,7 +1071,7 @@ public struct Table: Movable, Sendable {
         } else if self.bind_fields(ctx, names, args, element, annotation, mapping$.mut_ref()) is .some(code) {
             return code;
         }
-        layout.inherit(self.lookup(t.index)$.some());
+        layout.inherit(self.lookup(field.index)$.some());
         _ width = self.width(element);
         for Int i in 0..self.count(t) / n {
             for Int j in 0..width { layout.slots.add(mapping.get(self.slot(element, j))); }
@@ -1272,8 +1321,10 @@ public struct Table: Movable, Sendable {
         Bool movable! = traits.movable != false;
         if (custom && traits.copyable == true) { return "copyable_type_has_deinit"; }
         Bool readable! = movable && !custom;
+        _ forward = aggregate.is_named_record(ctx, t);
         for Int i in 0..fields.length {
             _ field = fields[i];
+            if (forward && self.owns_record(ctx, field, t)) { return "unsupported_recursive_cleanup"; }
             if mem.Pointer.decode(ctx, field) is .some(ptr) && decl.binding(ctx, i) == null
                 && self.count(ptr.element) > 0 { return "raw_pointer_storage_policy_required"; }
             if (!self.readable(field)) { readable = false; }
@@ -1298,8 +1349,7 @@ public struct Table: Movable, Sendable {
             if decl.binding(ctx, i) is .some(binding) {
                 if (ctx.arguments(binding).length == 0 && loan_types.plain_pointer(ctx, fields[i])) { continue; }
                 _ annotation = decl.field_type(ctx, i)$.some();
-                _ child = loan_types.storage_element(ctx, fields[i]) ?? fields[i];
-                if self.bind(ctx, names, binding, child, annotation, layout$.mut_ref()) is .some(code) {
+                if self.bind(ctx, names, binding, fields[i], annotation, layout$.mut_ref()) is .some(code) {
                     return code;
                 }
             } else if (self.count(fields[i]) > 0) { return "missing_field_life_binding"; }

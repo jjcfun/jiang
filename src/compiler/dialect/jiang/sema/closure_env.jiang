@@ -3,28 +3,25 @@
 #end
 
 import ir;
+import coroutines;
+import parametric;
 import source;
 import mem;
 import aggregate;
 import loan_types;
 alias access = import "./access.jiang";
 alias captures = import "./captures.jiang";
+alias checks = import "./generic_checks.jiang";
 alias scope = import "./scope.jiang";
-alias shapes = import "./shapes.jiang";
+alias signatures = import "./signatures.jiang";
 alias issues = import "./issues.jiang";
-alias string = import "../../../support/string.jiang";
 alias small = import "../../../support/small_vector.jiang";
 alias Binding = scope.Binding<scope.Local>;
 alias Issue = issues.Issue;
 
-ir.Attribute label(ir.Context& ctx, ir.Attribute capture) {
-    guard ctx.arguments(capture)[0] is .attribute(name) else { assert(false); return capture; }
-    return name;
-}
-
 /// 嵌套闭包也只能从直接外层取得名字。每个区域退出时恢复进入前的遮蔽关系。
 Void collect(
-    ir.Context& ctx, source.FunctionOps syntax, ir.Body& input, ir.Operation parent, captures.Plan&! plan
+    ir.Context& ctx, source.FunctionOps& syntax, ir.Body& input, ir.Operation parent, captures.Plan&! plan
 ) {
     for Int i in 0..ctx.signature(input.name(parent)).regions {
         guard input.entry(input.region(parent, i)) is .some(block) else { continue; }
@@ -40,7 +37,7 @@ Void collect(
             if (kind == syntax.lambda) {
                 _ saved = plan.depth();
                 _ count = syntax.capture_count(ctx, input, op);
-                for Int j in 0..count { plan.use_name(label(ctx, attrs[j]), op.index); }
+                for Int j in 0..count { plan.use_name(captures.explicit_capture(ctx, attrs[j])[0], op.index); }
                 for name in attrs[count..] { plan.bind(name); }
                 collect(ctx, syntax, input, op, plan);
                 plan.leave(saved);
@@ -57,6 +54,7 @@ Void collect(
 struct Field: Copyable {
     ir.Attribute name;
     ir.Type? referent = null;
+    Bool stored;
 }
 
 public struct Environment: Movable {
@@ -64,8 +62,9 @@ public struct Environment: Movable {
     public ir.Value? storage! = null;
 
     public Issue? build(
-        Self&! self, ir.Context& ctx, access.Ops ops, shapes.Table& layouts, ir.Body& input, ir.Operation op,
-        ir.Body&! out, ir.Block block, Binding[]& locals
+        Self&! self, ir.Context& ctx, source.FunctionOps& syntax, access.Ops ops, signatures.Requests& requests,
+        ir.Body& input, ir.Operation op, ir.Body&! out, ir.Block block, Binding[]& locals, checks.Definition&! pending,
+        Bool crossing, Bool once
     ) {
         _ plan! = captures.Plan();
         for Int i in 0..locals.length {
@@ -74,12 +73,10 @@ public struct Environment: Movable {
         }
         _ loc = input.location(op);
         _ attrs = input.attrs(op);
-        _ count = ops.syntax.capture_count(ctx, input, op);
+        _ count = syntax.capture_count(ctx, input, op);
         for attr in attrs[..count] {
-            _ spelling = ctx.attribute_name(attr);
-            captures.Mode mode = if string.equal(spelling, "value") { .snapshot }
-                else if string.equal(spelling, "ref!") { .exclusive } else { .shared };
-            if plan.include(label(ctx, attr), op.index, mode) is .some(issue) {
+            (_ name, _ mode) = captures.explicit_capture(ctx, attr);
+            if plan.include(name, op.index, mode) is .some(issue) {
                 UInt8[]& code = if issue == .duplicate { "duplicate_def" } else { "unresolved_name" };
                 return Issue(location = loc, code = code);
             }
@@ -87,7 +84,7 @@ public struct Environment: Movable {
         for name in attrs[count..] {
             if (!plan.bind(name, true)) { return Issue(location = loc, code = "duplicate_def"); }
         }
-        collect(ctx, ops.syntax, input, op, plan$.mut_ref());
+        collect(ctx, syntax, input, op, plan$.mut_ref());
         _ types! = small.SmallVector<ir.Type>();
         _ args! = small.SmallVector<ir.Value>();
         for item in plan.fields.slice() {
@@ -98,11 +95,29 @@ public struct Environment: Movable {
             if (local.constant != null && item.mode == .implicit) { continue; }
             _ value = local.value;
             _ t = ops.element(ctx, out, value) ?? out.type_of(value);
+            if (coroutines.task_result(ctx, t) != null) {
+                return Issue(location = site, code = "task_capture_not_allowed");
+            }
             _ exclusive = item.mode == .exclusive;
+            // 独占捕获与显式取可写引用要求相同。泛型句柄的权限要等到调用方绑定后才能确定。
+            if exclusive && pending.exclusive(ctx, t, site) is .some(issue) { return issue; }
+            // 一次性栈闭包可以接管另一个一次性回调，两个句柄都不能逃逸当前栈。
+            if item.mode == .snapshot && !(once && captures.callable_once(ctx, t) == true)
+                && pending.batch.requirements.snapshot(ctx, pending.owner, t, site) is .some(issue) {
+                return issue;
+            }
             ir.Type? referent! = null;
             ir.Value field;
-            if (item.mode == .snapshot || item.mode == .implicit && mem.Pointer.decode(ctx, t) != null) {
-                if (layouts.copyable(t) != true) { return Issue(location = site, code = "unsupported_capture"); }
+            _ moved = item.mode == .snapshot && requests.layouts().copyable(t) != true;
+            if (moved && ops.element(ctx, out, value) != null) {
+                field = try ops.move_field(ctx, requests, out, block, value, t, site) catch issue { return issue; };
+            } else if (moved) {
+                // 不可重绑的独占句柄直接以值传递。按值捕获与局部初始化一样消费句柄。
+                if (loan_types.writable(ctx, t) != true) {
+                    return Issue(location = site, code = "unsupported_capture");
+                }
+                field = ops.transfer(ctx, out, block, value, site);
+            } else if (item.mode == .snapshot || !exclusive && mem.Pointer.decode(ctx, t) != null) {
                 field = ops.read(ctx, out, block, value, site);
             } else if loan_types.writable(ctx, t) is .some(write) {
                 guard loan_types.reborrow_type(ctx, t, exclusive) is .some(target)
@@ -112,12 +127,19 @@ public struct Environment: Movable {
             } else {
                 if (exclusive && !local.writable) { return Issue(location = site, code = "immutable_borrow_source"); }
                 _ slot = ops.arrays.storage(ctx, out, block, value, t, site);
-                _ loan = loan_types.loan_type(ctx, loan_types.dialect(ctx), t, exclusive);
+                _ d = loan_types.dialect(ctx);
+                _ loan = if parametric.parameter_symbol(ctx, t) != null {
+                    loan_types.capture_type(ctx, d, t, exclusive)
+                } else { loan_types.loan_type(ctx, d, t, exclusive) };
                 field = ops.unary(ctx, out, block, ops.borrow, slot, loan, site);
                 if (item.mode == .implicit) { referent = t; }
             }
-            self.fields.add(Field(name = binding.name$.some(), referent = referent));
-            types.add(out.type_of(field));
+            _ captured = out.type_of(field);
+            if crossing && requests.check_transfer(ctx, captured, site) is .some(issue) { return issue; }
+            // 独占句柄也有移动语义，只有共享引用和只读切片可以直接复制给正文。
+            _ stored = item.mode == .snapshot && loan_types.writable(ctx, t) != false;
+            self.fields.add(Field(name = binding.name$.some(), referent = referent, stored = stored));
+            types.add(captured);
             args.add(field);
         }
         if (args.len() == 0) { return null; }
@@ -130,21 +152,48 @@ public struct Environment: Movable {
         return null;
     }
 
-    public Void open(
-        self, ir.Context& ctx, access.Ops ops, ir.OperationName retype, ir.Body& owner,
-        ir.Body&! body, ir.Block entry, small.SmallVector<Binding>&! bindings, ir.Location loc
+    /// 从隐藏参数恢复捕获元组的存储地址。
+    public ir.Value unpack(
+        ir.Context& ctx, access.Ops ops, ir.OperationName retype, ir.Body&! body,
+        ir.Block entry, ir.Type t, ir.Location loc
     ) {
-        guard self.storage is .some(slot) else { return; }
-        _ t = ops.element(ctx, owner, slot)$.some();
         _ loan = loan_types.loan_type(ctx, loan_types.dialect(ctx), t, false);
         _ hidden = body.argument(entry, 0);
         _ handle = ops.unary(ctx, body, entry, retype, hidden, loan, loc);
-        _ address = ops.address(ctx, body, entry, handle, t, loc);
+        return ops.address(ctx, body, entry, handle, t, loc);
+    }
+
+    public Void open(
+        self, ir.Context& ctx, access.Ops ops, ir.OperationName retype, ir.Body& owner,
+        ir.Body&! body, ir.Block entry, small.SmallVector<Binding>&! bindings, Bool once, ir.Location loc
+    ) {
+        guard self.storage is .some(slot) else { return; }
+        _ t = ops.element(ctx, owner, slot)$.some();
+        _ address = Self.unpack(ctx, ops, retype, body, entry, t, loc);
         for Int i in 0..self.fields.len() {
             _ field = self.fields.get(i);
             _ part = ops.project(ctx, body, entry, address, i, loc);
+            // 共享调用只借用环境里的副本。一次性调用已消费句柄，各字段交给入口的局部绑定。
+            if (field.stored && !once) {
+                bindings.add(Binding(name = field.name, value = scope.Local(value = part, writable = false)));
+                continue;
+            }
             _ raw = ops.read(ctx, body, entry, part, loc);
-            _ value = if field.referent is .some(base) { ops.address(ctx, body, entry, raw, base, loc) } else { raw };
+            _ field_type = body.type_of(raw);
+            if (field.stored) {
+                _ local = ops.arrays.storage(ctx, body, entry, raw, field_type, loc);
+                bindings.add(Binding(name = field.name, value = scope.Local(value = local, writable = false)));
+                continue;
+            }
+            // 捕获权限只属于环境字段。显式引用在正文中按普通引用参与实参推导。
+            _ value = if field.referent is .some(base) {
+                ops.address(ctx, body, entry, raw, base, loc)
+            } else if loan_types.is_capture(ctx, field_type) {
+                ops.reborrow(ctx, body, entry, raw, loan_types.capture_view(ctx, field_type), loc)
+            } else if loan_types.writable(ctx, field_type) == true {
+                // 显式独占捕获交给正文的是本次调用的重借用，移交它不消费环境字段。
+                ops.reborrow(ctx, body, entry, raw, field_type, loc)
+            } else { raw };
             bindings.add(Binding(name = field.name, value = scope.Local(value = value, writable = false)));
         }
     }

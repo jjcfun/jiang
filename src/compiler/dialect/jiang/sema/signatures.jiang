@@ -3,6 +3,7 @@
 #end
 
 import ir;
+import coroutines;
 alias checks = import "./generic_checks.jiang";
 alias associated_items = import "./associated.jiang";
 alias ext = import "./extension_bindings.jiang";
@@ -64,9 +65,25 @@ public struct Declaration: Copyable, Sendable {
     public Int priority = 2;
     public ir.Type? trait_receiver = null;
 
+    public Bool sync_entry(self, ir.Context& ctx) {
+        return self.method.form == .builtin && self.method.matches_function(ctx, "coroutine_sync");
+    }
+
+    /// 调用、取址与存储绑定都读取原声明。投影后的要求只在使用点具有具体签名。
+    public Bool observe(self, ir.Context& ctx, members.Resolution& resolution, Fn<Void, ir.RequestObservation>&? sink) {
+        guard sink is .some(record) else { return true; }
+        _ symbol = func.symbol(ctx, self.signature)$.some();
+        _ key = resolution.ops.signature_key(ctx, symbol);
+        guard ctx.shared.read(key) is .some(read)
+            && (self.trait_receiver != null || read.value == self.signature) else { return false; }
+        record(read);
+        return true;
+    }
+
     public Void dump(self, ir.Context& ctx, std.StringBuilder&! text) {
         if (self.method.external()) { text.append("extern "); }
         if (func.requires_unsafe(ctx, self.signature)) { text.append("unsafe "); }
+        if (func.is_async(ctx, self.signature)) { text.append("async "); }
         if self.method.result is .some(t) { types.dump(ctx, t, text); }
         else if self.method.kind is .destructor { text.append("Void"); }
         else { text.append("init"); }
@@ -95,7 +112,8 @@ public struct Declaration: Copyable, Sendable {
     }
 
     public ir.Body body(self, ir.Context& ctx, ir.OperationName op, ir.Location loc) {
-        if (self.method.form == .prototype || self.method.external() || self.method.always_inline) {
+        if (self.method.form == .prototype || self.method.form == .builtin
+            || self.method.external() || self.method.always_inline) {
             _ marker = if self.method.always_inline { func.always_inline(ctx) } else { func.declaration(ctx) };
             ir.Attribute[2] markers = [self.signature, marker];
             return ir.Body.create(ctx, op, loc, markers[..]);
@@ -110,6 +128,7 @@ Bool compatible(ir.Context& ctx, Declaration required, Declaration actual, Bool 
     _ a = required.signature;
     _ b = actual.signature;
     if (required.method.is_static != actual.method.is_static || func.arity(ctx, a) != func.arity(ctx, b)
+        || func.is_async(ctx, a) != func.is_async(ctx, b)
         || func.requires_unsafe(ctx, a) != func.requires_unsafe(ctx, b)) { return false; }
     _ expected = func.contract(ctx, a);
     _ supplied = func.contract(ctx, b);
@@ -236,6 +255,8 @@ Issue? duplicate_parameter(ir.Context& ctx, source.Method method, ir.Location lo
 }
 
 public struct Index: Movable, Sendable {
+    public Int? coroutine_file! = null;
+    public Int? atomic_file! = null;
     RawFn<LinkCheck, ir.Context&, symbols.Symbols&, ir.Attribute, ir.Type, ir.Type>? check_link! = null;
     traits.Table parents! = traits.Table();
     list.ArrayList<ir.Operation> conditions! = list.ArrayList<ir.Operation>();
@@ -275,7 +296,8 @@ public struct Index: Movable, Sendable {
 
     /// 核心文件与用户模块共用文件身份，隐式可见性不创建用户可引用的导入名字。
     public Void core_module(
-        Self&! self, ir.Context& ctx, Int file, UInt8[]& label, Bool primitives = false, ir.Attribute? only = null
+        Self&! self, ir.Context& ctx, Int file, UInt8[]& label, ir.Attribute? only = null,
+        Bool namespace = false, Bool visible = true
     ) {
         _ id = self.intern_module(ctx, file);
         if (id == self.names.scope_count()) {
@@ -285,10 +307,13 @@ public struct Index: Movable, Sendable {
             self.aliases.names.add_scope();
             self.plan.scope();
         }
-        if (primitives) {
-            self.publish_extension(ctx, .primitives(id), ir.Location(source = file, start = 0, length = 0));
-        }
-        if (!primitives || only != null) { self.names.set_prelude(ctx, id, only); }
+        if (visible) { self.names.set_prelude(ctx, id, only, namespace); }
+    }
+
+    /// 扩展可见性跟随定义文件，独立于调用者是否写出限定名。
+    public Void core_extensions(Self&! self, ir.Context& ctx, Int file) {
+        _ loc = ir.Location(source = file, start = 0, length = 0);
+        self.publish_extension(ctx, .primitives(self.names.owner_at(loc)), loc);
     }
 
     public Bool restore_extensions(Self&! self, ir.Context& ctx) {
@@ -306,7 +331,7 @@ public struct Index: Movable, Sendable {
         return self.index_conditions(ctx);
     }
 
-    public Bool rebuild_bindings(Self&! self, ir.Context& ctx, members.Resolution&! resolution) {
+    public Bool rebuild_bindings(Self&! self, ir.Context&! ctx, members.Resolution&! resolution) {
         _ restored! = members.RestoredTypes();
         if (!resolution.restore_indices(ctx, restored$.mut_ref())) { return false; }
         _ types! = list.ArrayList<nominal.Header>();
@@ -607,34 +632,37 @@ public struct Index: Movable, Sendable {
         return symbol;
     }
 
-    /// 选择请求没有源码可见的名字。重复请求沿用同一符号和模块作用域。
-    public Declaration@Issue selection(Self&! self, ir.Context& ctx, source.FunctionOps ops, ir.Body& body) {
-        if imports.validate(ctx, ops, body, self.names$.ref()) is .some(issue) { throw issue; }
-        _ loc = body.location(body.root());
-        _ owner = self.names.owner_at(loc);
-        _ scope = self.names.scope_at(owner);
-        _ name! = std.StringBuilder();
-        name.append("<alias.");
-        name.append(loc.start);
-        name.append(">");
-        _ symbol = ctx.derived_symbol(scope, name.slice())$.some();
-        if (!self.names.primary(symbol, owner)) { self.names.bind(ctx, symbol, owner, false); }
-        _ method = source.Method(name = source.spelling(ctx, name.slice()), kind = .function,
-            evaluation = source.Evaluation.constant, exported = false, is_static = false);
-        ir.Type[0] empty = [];
-        _ sig = func.signature(ctx, symbol, self.aliases.word, empty[..]);
-        return Declaration(method = method, signature = sig);
-    }
+    public ir.Worklist&! selections(Self&! self) { return self.plan.selections$.mut_ref(); }
 
-    public ir.Symbol?@Issue reserve_computed(Self&! self, ir.Context& ctx, source.FunctionOps ops, ir.Body& item) {
+    /// 派生求值入口由任务持有，不能成为可查找的源语言声明。后续任务只读声明表。
+    public (ir.Symbol?, Declaration)@Issue reserve_computed(
+        Self&! self, ir.Context& ctx, source.FunctionOps ops, ir.Body& item
+    ) {
         _ loc = item.location(item.root());
         if (ir.verify(ctx, item) != null || !ops.valid_alias(ctx, item)) {
             throw Issue(location = loc, code = "invalid_syntax");
         }
         _ attrs = item.attrs(item.root());
         _ container = source.container_name(ctx, attrs[attrs.length - 1]);
-        return try self.reserve_alias(ctx, self.names.owner_at(loc), container, attrs[0], attrs.length == 3, loc)
+        _ owner = self.names.owner_at(loc);
+        _ member = try self.reserve_alias(ctx, owner, container, attrs[0], attrs.length == 3, loc)
             catch issue { throw issue; };
+        self.plan.selections.add();
+        return (member, self.selection(ctx, owner, loc));
+    }
+
+    Declaration selection(self, ir.Context& ctx, Int owner, ir.Location loc) {
+        _ scope = self.names.scope_at(owner);
+        _ name! = std.StringBuilder();
+        name.append("<alias.");
+        name.append(loc.start);
+        name.append(">");
+        _ symbol = ctx.derived_symbol(scope, name.slice())$.some();
+        _ method = source.Method(name = source.spelling(ctx, name.slice()), kind = .function,
+            evaluation = source.Evaluation.constant, exported = false, is_static = false);
+        ir.Type[0] empty = [];
+        _ sig = func.signature(ctx, symbol, self.aliases.word, empty[..]);
+        return Declaration(method = method, signature = sig);
     }
 
     public Issue? collect(
@@ -691,7 +719,7 @@ public struct Index: Movable, Sendable {
         }
         if (item.name(item.root()) == source.trait_op(ctx)) {
             if (syntax_only) { return null; }
-            _ decl = source.TraitDecl.decode(ctx, item.attrs(item.root()))$.some();
+            _ decl = source.TraitDecl.decode(ctx, item.attrs(item.root()), loc)$.some();
             guard self.names.declare_type(ctx, owner, decl.name) is .some(symbol) else {
                 return Issue(location = loc, code = "duplicate_def");
             }
@@ -699,7 +727,11 @@ public struct Index: Movable, Sendable {
                 "type_trait", symbol);
             if self.bind_type(ctx, owner, decl.name, symbol, key, decl.exported, loc)
                 is .some(issue) { return issue; }
-            self.parents.add(symbol, loc, decl.parents, decl.clauses);
+            if (library && self.aliases.implementations.methods.primitives.has(owner)
+                && string.equal(ctx.attribute_name(decl.name), "AtomicValue")) {
+                self.parents.atomic_value = symbol;
+            }
+            self.parents.add(symbol, loc, decl);
             return null;
         }
         if (item.name(item.root()) == source.enum_op(ctx)) {
@@ -764,13 +796,13 @@ public struct Index: Movable, Sendable {
         Self&! self, ir.Context& ctx, source.Alias binding, Int owner, Int target, ir.Symbol? member
     ) {
         if (member == null && !binding.flatten(ctx)) {
-            _ scope = self.names.scope_at(owner);
+            _ scope = self.names.ensure_import_scope(ctx, owner);
             guard self.names.available(ctx, scope, ctx.attribute_name(binding.name)) is .some(named) else {
                 return Issue(location = binding.location, code = "duplicate_def");
             }
             self.names.bind(ctx, named, owner, binding.exported, target);
             if (binding.exported) { self.plan.publish(owner, binding.name, named); }
-            self.plan.changed(ctx, owner, binding.name, binding.exported);
+            self.plan.changed(ctx, self.names$.ref(), owner, binding.name, binding.exported);
         }
         self.open_module(ctx, target);
         if (member == null) {
@@ -814,7 +846,8 @@ public struct Index: Movable, Sendable {
     }
 
     Issue? bind_equations(
-        Self&! self, ir.Context& ctx, members.Resolution& resolution, ir.Operation op, symbols.Conditions work
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, ir.Operation op, symbols.Conditions work,
+        Fn<Void, ir.RequestObservation>&? observe
     ) {
         _ set! = patterns.Tests();
         _ tests! = list.ArrayList<generics.ConstantTest>();
@@ -824,7 +857,7 @@ public struct Index: Movable, Sendable {
                 && source.TypeEquation.decode(ctx, attr) is .some(term) else { continue; }
             if self.aliases.lifetimes.formals.constant(work.scope, term.name) is .some(formal) {
                 _ test = try self.aliases.predicate(ctx, resolution, self.names$.ref(), work.scope,
-                    work.location, formal, term) catch issue { return issue; };
+                    work.location, formal, term, observe) catch issue { return issue; };
                 tests.add(test);
                 continue;
             }
@@ -836,7 +869,7 @@ public struct Index: Movable, Sendable {
             }
             _ lhs = parametric.type_parameter(ctx, symbol);
             _ rhs = try self.aliases.pattern(ctx, resolution, self.names$.ref(), term.pattern,
-                work.location, work.scope) catch issue { return issue; };
+                work.location, work.scope, observe) catch issue { return issue; };
             set.add(ctx, lhs, rhs, term.equal);
         }
         _ clauses = predicates.Clauses.create(ctx, null, set, tests.slice());
@@ -885,10 +918,12 @@ public struct Index: Movable, Sendable {
     Void index_core(Self&! self, ir.Context& ctx) {
         guard self.names.prelude_module() is .some(owner) else { return; }
         _ sendable = self.core_trait(ctx, owner, "Sendable");
+        _ equatable = self.core_trait(ctx, owner, "Equatable");
         _ sequence = self.core_trait(ctx, owner, "Sequence");
         _ iterator = self.core_trait(ctx, owner, "Iterator");
         _ contiguous = self.core_trait(ctx, owner, "Contiguous");
         self.aliases.implementations.sendable = sendable;
+        self.aliases.implementations.equatable = equatable;
         self.aliases.implementations.sequence = sequence;
         self.aliases.implementations.iterator = iterator;
         self.aliases.implementations.contiguous = contiguous;
@@ -920,7 +955,7 @@ public struct Index: Movable, Sendable {
             if (self.aliases.nominals.find(symbol) != null) { continue; }
             if self.register_record(ctx, resolution, record, symbol, loc, owner) is .some(issue) { return issue; }
         }
-        if self.parents.finish(ctx, resolution, self.names$.ref(), self.aliases$.mut_ref()) is .some(error) {
+        if self.parents.finish(ctx, resolution, self.names$.mut_ref(), self.aliases$.mut_ref()) is .some(error) {
             return error;
         }
         for Int i in 0..self.pending.len() {
@@ -1012,19 +1047,19 @@ public struct Index: Movable, Sendable {
             self.open_projection(ctx, resolution, request[0], request[1]);
         }
         self.projections = list.ArrayList<(ir.Symbol, Bool)>();
-        if self.parents.bind_defaults(ctx, resolution, self.names$.ref(), self.aliases$.mut_ref())
+        if self.parents.bind_defaults(ctx, resolution, self.names$.mut_ref(), self.aliases$.mut_ref())
             is .some(issue) { return issue; }
         for Int i in 0..self.pending.len() {
             _ work = self.pending.get(i);
             if work is .record(_, symbol, loc, _) {
                 _ def! = self.aliases.nominals.find(symbol)$.some();
-                if self.parents.complete(ctx, resolution, self.names$.ref(), self.aliases$.mut_ref(),
+                if self.parents.complete(ctx, resolution, self.names$.mut_ref(), self.aliases$.mut_ref(),
                     symbol, def.traits$.mut_ref(), loc) is .some(issue) { return issue; }
                 self.aliases.nominals.complete(def);
                 self.publish_nominal(ctx, resolution, symbol, def.generic, def.traits);
             } else if work is .enumeration(_, symbol, loc, _) {
                 _ def! = self.aliases.enumerations.get(symbol.index)$.some().definition;
-                if self.parents.complete(ctx, resolution, self.names$.ref(), self.aliases$.mut_ref(),
+                if self.parents.complete(ctx, resolution, self.names$.mut_ref(), self.aliases$.mut_ref(),
                     symbol, def.traits$.mut_ref(), loc) is .some(issue) { return issue; }
                 self.aliases.enumerations.get_mut(symbol.index)$.some().definition = def;
                 self.publish_nominal(ctx, resolution, symbol, def.generic, def.traits);
@@ -1040,7 +1075,7 @@ public struct Index: Movable, Sendable {
                         return Issue(location = loc, code = "missing_associated_type_impl");
                     }
                 }
-                if self.parents.complete(ctx, resolution, self.names$.ref(), self.aliases$.mut_ref(),
+                if self.parents.complete(ctx, resolution, self.names$.mut_ref(), self.aliases$.mut_ref(),
                     symbol, bounds$.mut_ref(), loc) is .some(issue) { return issue; }
                 self.publish_extension(ctx, .header(symbol, group.generic, bounds, group.has_members), loc);
                 _ request = ext.Fact.target(symbol, decl.target, decl.name, owner,
@@ -1070,24 +1105,26 @@ public struct Index: Movable, Sendable {
     @life()
     ir.Type@Issue extension_type(
         Self&! self, ir.Context& ctx, members.Resolution& resolution, Bool pattern,
-        ir.Attribute target, ir.Location loc, ir.Symbol symbol
+        ir.Attribute target, ir.Location loc, ir.Symbol symbol, Fn<Void, ir.RequestObservation>&? observe
     ) {
         if (pattern) {
-            return self.aliases.receiver_pattern(ctx, resolution, self.names$.ref(), target, loc, symbol);
+            return self.aliases.receiver_pattern(ctx, resolution, self.names$.ref(), target, loc, symbol, observe);
         }
         return self.aliases.resolve(ctx, resolution, self.names$.ref(), target, loc,
-            scope = symbol, type_target = true);
+            scope = symbol, type_target = true, observe = observe, result_position = true);
     }
 
     /// 常量条件可能依赖其他定义。先发布独立条件和扩展，重试时只保留仍在等待的声明。
-    applications.CheckResult prepare(Self&! self, ir.Context& ctx, members.Resolution& resolution) {
+    applications.CheckResult prepare(
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, Fn<Void, ir.RequestObservation>&? observe
+    ) {
         _ pending! = list.ArrayList<ir.Operation>();
         types.Demand? demand! = null;
         for Int i in 0..self.conditions.len() {
             _ op = self.conditions.get(i);
             // 前次检查在后续条件处失败时，已完成的操作仍然有效。
             guard self.names.conditions(ctx, op) is .some(work) else { continue; }
-            if self.bind_equations(ctx, resolution, op, work) is .some(issue) {
+            if self.bind_equations(ctx, resolution, op, work, observe) is .some(issue) {
                 guard issue.dependency is .some(dependency) else { return .failed(issue); }
                 if (demand == null) { demand = dependency; }
                 pending.add(op);
@@ -1107,7 +1144,7 @@ public struct Index: Movable, Sendable {
                 return .failed(Issue(location = loc, code = "extern_extension_core_only"));
             }
             _ pattern = trusted && !header.has_members && header.generic != null;
-            _ t = try self.extension_type(ctx, resolution, pattern, target, loc, symbol) catch issue {
+            _ t = try self.extension_type(ctx, resolution, pattern, target, loc, symbol, observe) catch issue {
                 if issue.dependency is .some(task) { return .waiting(task); }
                 return .failed(issue);
             };
@@ -1158,23 +1195,32 @@ public struct Index: Movable, Sendable {
         return null;
     }
 
-    /// 正文转换和编辑预检从同一作用域定位首个候选。未知容器不能回退到模块。
-    ir.Symbol? function_head(self, ir.Context& ctx, Int owner, source.Method method) {
+    /// 转换从首个候选开始检查。编辑已知旧输入位置，沿同一候选链定位原声明。
+    ir.Symbol? function_head(self, ir.Context& ctx, Int owner, source.Method method, Int? input = null) {
         ir.Symbol? scope! = self.names.scope_at(owner);
         if method.container is .some(label) {
             guard self.container(ctx, owner, label) is .some(parent) else { return null; }
             scope = parent;
         }
-        return self.names.definition(ctx, scope, ctx.attribute_name(method.name));
+        _ cursor! = self.names.direct(ctx, scope, ctx.attribute_name(method.name));
+        guard input is .some(position) else { return cursor; }
+        while cursor is .some(symbol) {
+            guard self.names.header(symbol) is .some(header) else { return null; }
+            if (header.input == position) { return symbol; }
+            cursor = self.names.next(symbol);
+        }
+        return null;
     }
 
-    /// 冷收集和增量预检按相同声明顺序生成重载身份。
-    public ir.Symbol overload_symbol(ir.Context& ctx, ir.Symbol? scope, Int index) {
+    /// 后续重载按作用域、源码名和族内序号驻留。其他名字的增删不改变本族身份。
+    public ir.Symbol overload_symbol(ir.Context& ctx, ir.Symbol head, Int ordinal) {
         _ name! = std.StringBuilder();
         name.append("<overload.");
-        name.append(index);
+        name.append(ctx.symbol_name(head));
+        name.append(".");
+        name.append(ordinal);
         name.append(">");
-        return ctx.intern_symbol(scope, name.slice())$.some();
+        return ctx.intern_symbol(ctx.scope(head), name.slice())$.some();
     }
 
     Issue? insert(
@@ -1206,7 +1252,8 @@ public struct Index: Movable, Sendable {
             }
         }
         ir.Symbol symbol;
-        _ first = self.names.definition(ctx, scope, ctx.attribute_name(label));
+        _ first = self.names.direct(ctx, scope, ctx.attribute_name(label));
+        ir.Symbol? previous! = null;
         if first is .some(anchor) {
             if (method.evaluation == source.Evaluation.storage) {
                 return Issue(location = loc, code = "duplicate_declaration");
@@ -1221,20 +1268,26 @@ public struct Index: Movable, Sendable {
             if (self.names.header(anchor) == null) {
                 return Issue(location = loc, code = "duplicate_function");
             }
-            symbol = Self.overload_symbol(ctx, scope, self.names.function_count());
+            ir.Symbol tail! = anchor;
+            Int ordinal! = 1;
+            while self.names.next(tail) is .some(next) {
+                tail = next;
+                ordinal += 1;
+            }
+            previous = tail;
+            symbol = Self.overload_symbol(ctx, anchor, ordinal);
         } else { symbol = self.names.available(ctx, scope, ctx.attribute_name(label))$.some(); }
         _ header = Header(method = method, symbol = symbol, location = loc, index = self.names.function_count(),
             owner = owner, requirement = requirement, input = input);
         if self.names.bind_function(ctx, header, attrs) is .some(issue) { return issue; }
+        if (method.container == null && !self.plan.selections.idle()) {
+            self.plan.changed(ctx, self.names$.ref(), owner, label, header.exported());
+        }
         if (method.container == null && header.exported()) {
             _ publish = if first is .some(anchor) { !self.names.exported(anchor) } else { true };
             if (publish) { self.plan.publish(owner, label, first ?? symbol); }
         }
-        if first is .some(anchor) {
-            ir.Symbol tail! = anchor;
-            while self.names.next(tail) is .some(next) { tail = next; }
-            self.names.append_overload(ctx, tail, symbol);
-        }
+        if previous is .some(tail) { self.names.append_overload(ctx, tail, symbol); }
         if (method.container == null && method.parameters == null && method.clauses != null) {
             return Issue(location = loc, code = "unresolved_type");
         }
@@ -1264,7 +1317,7 @@ public struct Index: Movable, Sendable {
         Int i! = 0;
         while i < path.length {
             _ name = ctx.attribute_name(path[i]);
-            symbols.Lookup item! = self.names.in_module(ctx, owner, name, i != 0);
+            symbols.Lookup item! = self.names.in_module(ctx, owner, name, i != 0, i + 1 < path.length);
             if item is .missing && i + 1 < path.length {
                 _ parts! = small.SmallVector<ir.Parameter>();
                 for part in path[i..] { parts.add(.attribute(part)); }
@@ -1282,9 +1335,12 @@ public struct Index: Movable, Sendable {
                     if (!entry.accepts(ctx, name)) { continue; }
                     _ core = entry.owner;
                     if (core == owner) { continue; }
-                    item = self.names.in_module(ctx, core, name, true);
-                    if (!(item is .missing)) { break; }
-                    if (self.aliases.declared(core, path[i])) { return .type_path(i + 1); }
+                    // 隐式导入只提供公开名称，私有实现名不改变调用者的缺失诊断。
+                    if self.names.in_module(ctx, core, name, true) is .found(symbol) {
+                        item = .found(symbol);
+                        break;
+                    }
+                    if (self.aliases.declared(core, path[i], true)) { return .type_path(i + 1); }
                 }
             }
             if item is .hidden { throw Issue(location = site, code = "private_access"); }
@@ -1295,14 +1351,22 @@ public struct Index: Movable, Sendable {
                 if (i + 2 >= path.length && self.aliases.declared(owner, path[i])) {
                     return .type_path(i + 1);
                 }
-                throw Issue(location = site, code = "unknown_function");
+                _ missing_member = i != 0 && i + 1 == path.length;
+                if (!self.plan.selections.empty()) {
+                    throw imports.unresolved(ctx, self.names$.ref(), owner, path[i], site, !missing_member);
+                }
+                UInt8[]& code = if missing_member { "unresolved_value" } else { "unknown_function" };
+                throw Issue(location = site, code = code);
             }
-            if self.names.header(symbol) is .some(item) && (item.method.evaluation == source.Evaluation.constant
-                || item.method.evaluation == source.Evaluation.storage) {
+            if self.names.header(symbol) is .some(item) && item.method.named_initializer() {
                 return .constant(item$.get(), i + 1);
             }
             if (i + 1 == path.length) {
                 guard self.names.header(symbol) is .some(header) else {
+                    // 末段用作构造器时，同名命名空间不遮蔽类型。
+                    if (self.names.module_of(symbol) != null && self.aliases.declared(owner, path[i])) {
+                        return .type_path(i + 1);
+                    }
                     throw Issue(location = site, code = "callee_not_function");
                 }
                 return .function(header$.get());
@@ -1327,10 +1391,10 @@ public enum ResolvedValue: Copyable {
     variant(ir.Type t, enums.Member item),
 }
 
-public enum IterationMethod { make, next, pointer, length }
+public enum ProtocolMethod { equal, make, next, pointer, length }
 
 public enum Callee: Copyable {
-    stored_pointer(mem.Global binding, ir.Type pointer),
+    storage(mem.Global binding, ir.Type t, Int length),
     float_bits(ir.Type t),
     contiguous(ir.Type base, Bool pointer),
     variant(ir.Type t, enums.Member item),
@@ -1353,6 +1417,10 @@ public struct Candidate: Copyable, Sendable {
     Bool hidden = false;
 
     public ir.Symbol symbol(self) { return self.header.symbol; }
+
+    public Bool requirement(self) {
+        return self.header.requirement != null && self.header.method.form == .prototype;
+    }
 
     public Declaration? bind(self, ir.Context& ctx, ir.Attribute signature) {
         if (func.symbol(ctx, signature) != self.header.symbol) { return null; }
@@ -1421,15 +1489,15 @@ public struct DeclarationQuery: Movable {
 
 /// 只登记用到的下一层。源码形参保持不变，推导出的约束归当前任务的类型索引。
 public Void expand_projection(
-    ir.Context& ctx, members.Resolution& resolution, constraints.Formals& formals, ir.Symbol formal, ir.Location loc
+    ir.Context& ctx, members.Resolution& resolution, constraints.Formals& formals, ir.Symbol formal
 ) {
     if (formals.slots(formal) != null) { return; }
     _ bounds = formals.bounds(ctx, formal);
     if (bounds.named == null) { return; }
     _ slots = associated_items.open_types(ctx, resolution, formal, bounds, formals);
     if slots.attribute() is .some(attr) {
-        assert(resolution.with_declarations<Bool>({ [ctx, formal, attr, loc] data =>
-            data.publish_projection(ctx, formal, attr, loc)
+        assert(resolution.with_declarations<Bool>({ [ctx, formal, attr] data =>
+            data.publish_projection(ctx, formal, attr)
         }));
     }
     formals.index_slots(formal, slots);
@@ -1451,9 +1519,12 @@ public Bool restore_projections(
     return true;
 }
 
-/// 一轮约束传播独占未提交的调用图和重选进度。等待期间只发布布局值时，可以原地继续。
+/// 一轮约束传播独占未提交的调用图和重选进度。恢复前核对已比较的签名与已求值的常量。
 public struct Constraints: Movable {
     applications.Obligations work! = applications.Obligations();
+    public list.ArrayList<ir.RequestObservation> inputs! = list.ArrayList<ir.RequestObservation>();
+    // 早期求值在整轮重选成功后才装入新依赖。挂起时不让未确认的选择进入求值闭包。
+    public list.ArrayList<ir.Attribute> required! = list.ArrayList<ir.Attribute>();
 
     Bool ready! = false;
     Int sites! = 0;
@@ -1461,6 +1532,12 @@ public struct Constraints: Movable {
     Int candidate! = 0;
     list.ArrayList<(parametric.Application, ir.Attribute)> instances! =
         list.ArrayList<(parametric.Application, ir.Attribute)>();
+
+    Bool current(self, ir.Context& ctx, members.Resolution& resolution) {
+        if (!self.work.current(resolution)) { return false; }
+        for read in self.inputs.slice() { if (!ctx.shared.current(read)) { return false; } }
+        return true;
+    }
 
     public applications.CallGraph finish(Self self!) {
         assert(self.ready, "cannot publish incomplete constraints");
@@ -1471,15 +1548,17 @@ public struct Constraints: Movable {
 /// 名称索引在发起查询前完成。缓存只保存操作句柄，签名以 declared 操作的结果为准。
 public struct Requests: Movable, Sendable {
     public constants.ConstArg@Issue case_argument(
-        self, ir.Context& ctx, members.Resolution& resolution, ir.Type t, enums.Member member, Issue error
+        self, ir.Context& ctx, members.Resolution& resolution, ir.Type t, enums.Member member, Issue error,
+        Fn<Void, ir.RequestObservation>& observe
     ) {
-        return self.index.aliases.case_constant(ctx, resolution, t, member, error);
+        return self.index.aliases.case_constant(ctx, resolution, t, member, error, observe);
     }
 
     /// 重载候选需要常量值时请求求值。其他实参仍可保留初值引用直到实例化。
     public constants.ConstArg@Issue argument(
         self, ir.Context& ctx, members.Resolution& resolution, ir.Attribute declaration, constants.ConstArg formal,
-        constants.ConstArg actual, ir.Location site, Bool parameterized
+        constants.ConstArg actual, ir.Location site, Bool parameterized,
+        Fn<Void, ir.RequestObservation>&? observe = null
     ) {
         guard actual.initializer(ctx) is .some(signature) && func.symbol(ctx, signature) is .some(symbol)
             else { return actual; }
@@ -1495,7 +1574,7 @@ public struct Requests: Movable, Sendable {
         }
         if (!needed) { return actual; }
         _ task = types.Demand(symbol = symbol, site = site, local = local);
-        guard resolution.dimension(ctx, symbol) is .some(value) else {
+        guard resolution.dimension(ctx, symbol, observe) is .some(value) else {
             throw Issue(location = site, code = "const_generic_arg_not_const", dependency = task);
         }
         return value;
@@ -1514,33 +1593,83 @@ public struct Requests: Movable, Sendable {
     }
 
     Index index!;
-    public Bool incremental;
-    public init(self, Index index, Bool incremental = false) {
-        self.index = index;
-        self.incremental = incremental;
-    }
+    public init(self, Index index) { self.index = index; }
 
     /// 更换编译入口时保留目标配置，声明与请求从新的根作用域开始。
-    public Requests fresh_entry(self, Bool incremental) {
+    public Requests fresh_entry(self) {
         _ next! = Index(self.index.aliases.word, self.index.aliases.flag);
         next.check_link = self.index.check_link;
         next.aliases.lifetimes.max_size = self.index.aliases.lifetimes.max_size;
         next.aliases.lifetimes.target_fits = self.index.aliases.lifetimes.target_fits;
         next.aliases.lifetimes.target_layout = self.index.aliases.lifetimes.target_layout;
-        return Requests(next, incremental);
+        return Requests(next);
     }
 
-    /// 结构变更要求声明独立。完整组只改正文时，已有的参数默认值也按独立定义核对。
-    Bool editable(ir.Context& ctx, source.Method method, Bool body_only = false) {
-        if (method.form != .definition || (!body_only && method.container != null) || method.entry != null
-            || method.parameters != null || method.clauses != null || method.link_name != null
-            || method.evaluation != null || method.async_attr != null) { return false; }
-        if (body_only) { return method.default_kind == .absent || method.default_kind == .parameter; }
-        if (method.default_kind != .absent) { return false; }
+    /// 签名按声明次序交付。仅因布局或调用关系而加载的候选不属于本次选根。
+    public Bool dump_signatures(
+        self, ir.Context& ctx, members.Resolution& resolution, map.WyHashMap<Int, Bool>& direct_files,
+        UInt8[]&? selected, std.StringBuilder&! text
+    ) {
+        _ names = self.symbols_view();
+        for header in names.function_headers() {
+            if (header.input < 0) { continue; }
+            _ file = header.location.source$.some();
+            if selected is .some(name)
+                && (file != names.file_at(0) || !header.method.matches_function(ctx, name)) { continue; }
+            if (!direct_files.empty() && !direct_files.has(file)) { continue; }
+            _ candidate = Candidate(header = header);
+            if (candidate.requirement()) { continue; }
+            _ key = resolution.ops.signature_key(ctx, header.symbol);
+            guard ctx.shared.read(key) is .some(read) && candidate.bind(ctx, read.value) is .some(decl)
+                else { return false; }
+            decl.dump(ctx, text);
+        }
+        return true;
+    }
+
+    /// 已登记的作用域允许先计算新的顶层选择。成员仍须先在所属容器中占位。
+    public Declaration? selection(self, ir.Context& ctx, source.FunctionOps ops, ir.Body& item) {
+        _ loc = item.location(item.root());
+        guard self.index.names.module_at(loc) is .some(owner)
+            && ir.verify(ctx, item) == null && ops.valid_alias(ctx, item) else { return null; }
+        _ attrs = item.attrs(item.root());
+        if (source.container_name(ctx, attrs[attrs.length - 1]) != null) { return null; }
+        return self.index.selection(ctx, owner, loc);
+    }
+
+    /// 结构变更要求声明独立。完整组只改正文时，初值和默认体沿用原声明身份。
+    Bool editable(ir.Context& ctx, source.Method method, Bool body_only = false, Bool file_group = false) {
+        if (method.form != .definition || method.entry != null || method.link_name != null
+            || method.async_attr != null) { return false; }
+        // 具名初值沿用定义的检查版本。声明头仍须相同，已写入类型的布局由发布方核对。
+        if (method.evaluation != null) { return (body_only || file_group) && method.named_initializer(); }
+        // 正文替换已核对声明属性，沿用同一个容器、泛型形参和约束。
+        if (body_only) { return true; }
+        if (method.container != null || method.parameters != null || method.clauses != null
+            || method.default_kind != .absent) { return false; }
         for Int i in 0..method.inputs.length {
             if (method.inputs.get(ctx, i)$.some().has_default()) { return false; }
         }
         return true;
+    }
+
+    /// 声明头不变时原位撤回已物化的签名。共享同名外部链接的声明仍由整组重新核对 ABI。
+    public Bool reopen_signatures(self, ir.Context& ctx, members.Resolution& resolution, ir.Symbol[]& symbols) {
+        _ names = self.index.names$.ref();
+        for symbol in symbols {
+            guard names.header(symbol) is .some(header) && header.requirement == null else { return false; }
+            guard header.link_name(ctx) is .some(link) else { continue; }
+            for other in names.function_headers() {
+                if (other.symbol != symbol && other.link_name(ctx) == link) { return false; }
+            }
+        }
+        return resolution.with_declarations<Bool>({ [ctx, names, symbols] data =>
+            for symbol in symbols {
+                _ header = names.header(symbol)$.some()$.get();
+                if (!data.graph.reopen_signature(ctx, header, names.selected_entry() == symbol)) { return false; }
+            }
+            true
+        });
     }
 
     /// 加载方将每条导入的语法与已加载目标一起交付。缺少旧项表示新增，缺少新项表示删除。
@@ -1548,7 +1677,7 @@ public struct Requests: Movable, Sendable {
         Self&! self, ir.Context& ctx, members.Resolution&! state,
         (ir.Body&, Int)? before, (ir.Body&, Int)? after
     ) {
-        if (!self.incremental || before == null && after == null) { return false; }
+        if (before == null && after == null) { return false; }
         _ names = self.index.names$.ref();
         symbols.Import? prior! = null;
         symbols.Import? next! = null;
@@ -1571,49 +1700,21 @@ public struct Requests: Movable, Sendable {
         members.Resolution& resolution = state;
         _ keys! = list.ArrayList<ir.Attribute>();
         forwards.changed_names(ctx, resolution.ops, keys$.mut_ref());
-        return resolution.shared.update(keys.slice(), {
+        return resolution.update(ctx, keys.slice(), {
             [ref! self, ctx, resolution, slot, next, ref! forwards] =>
             resolution.with_declarations<Void>({ [ctx, slot, next] data =>
                 data.paths.write_import(ctx, data.graph.body$.mut_ref(), data.graph.block, slot, next);
             });
             self.index.names.write_edge(ctx, next, forwards);
-            self.index.aliases.names.headers = null;
             assert(self.index.restore_extensions(ctx));
             true
         });
     }
 
-    /// 先收集全部变化。声明位置变化也更新诊断位置，名称冲突不得留下部分绑定。
-    public async Bool revise_file(
-        Self&! self, ir.Context& ctx, members.Resolution& resolution, source.FunctionOps ops,
-        source.Files& previous, source.Files& input
-    ) {
-        _ ordered! = list.ArrayList<ir.Body&>(input.len());
-        for Int i in 0..input.len() { ordered.add(input.ref_at(i)); }
-        return try self.revise_sources(ctx, resolution, ops, previous, ordered$.ref(), null)
-            catch issue { return false; };
-    }
-
-    /// 函数只观察直接读取的类型名。别名之间的传递依赖由文件批次统一传播。
-    public Void type_inputs(
-        self, ir.Context& ctx, declarations.Ops tasks, ir.Body& body, Bool header,
-        list.ArrayList<ir.Attribute>&! keys
-    ) {
-        _ owner = self.index.names.owner_at(body.location(body.root()));
-        _ first = if header { 0 } else { 1 };
-        _ end = if header { 1 } else { body.operation_count() };
-        _ pending! = list.ArrayList<(Int, ir.Attribute)>();
-        for Int i in first..end {
-            for attr in body.attrs(body.operation(i)) {
-                if (ctx.arguments(attr).length != 0) { pending.add((owner, attr)); }
-            }
-        }
-        self.direct_type_inputs(ctx, tasks, pending$.mut_ref(), keys);
-    }
-
-    Void direct_type_inputs(
+    /// 未使用的别名也能参与下一轮转发。仅改绑时沿别名路径传播，签名与正文由请求表撤回。
+    Void alias_inputs(
         self, ir.Context& ctx, declarations.Ops tasks, list.ArrayList<(Int, ir.Attribute)>&! pending,
-        list.ArrayList<ir.Attribute>&! keys
+        ir.Attribute query, type_bindings.Edits&! edits
     ) {
         _ seen! = map.WyHashMap<Int, Bool>();
         _ names = self.index.names$.ref();
@@ -1646,8 +1747,8 @@ public struct Requests: Movable, Sendable {
                 guard parts[i] is .attribute(part) else { break; }
                 _ text = ctx.attribute_name(part);
                 if (i + 1 < parts.length) {
-                    guard ctx.intern_symbol(names.scope_at(module_id), text) is .some(symbol) else { break; }
-                    keys.add(tasks.lookup_key(ctx, symbol));
+                    guard ctx.intern_symbol(names.import_scope(ctx, module_id), text) is .some(symbol) else { break; }
+                    edits.observe(tasks.lookup_key(ctx, symbol), query);
                     guard names.module_of(symbol) is .some(target) else { break; }
                     module_id = target;
                     continue;
@@ -1656,7 +1757,7 @@ public struct Requests: Movable, Sendable {
                 _ key = type_bindings.lookup_key(ctx, module_id, name);
                 if (seen.has(key.index)) { break; }
                 seen.set(key.index, true);
-                keys.add(key);
+                edits.observe(key, query);
             }
         }
     }
@@ -1678,8 +1779,7 @@ public struct Requests: Movable, Sendable {
         _ slots! = list.ArrayList<ir.Operation>();
         _ forwards! = symbols.ForwardEdits();
         symbols.ImportEdit edit = if imports != null { .batch } else { .fixed };
-        if (!self.incremental || !names.editable_functions(ctx, slots$.mut_ref(),
-            forwards$.mut_ref(), edit)) { return false; }
+        if (!names.editable_functions(ctx, slots$.mut_ref(), forwards$.mut_ref(), edit)) { return false; }
         if roots is .some(batch) && batch.length != names.scope_count() { return false; }
         _ tasks = resolution.ops;
         _ keys! = list.ArrayList<ir.Attribute>();
@@ -1691,30 +1791,38 @@ public struct Requests: Movable, Sendable {
         _ all! = headers.Functions();
         all.items = list.ArrayList<Header>(input.len());
         ir.Location? overlap! = null;
-        _ tails! = map.WyHashMap<Int, Int>();
+        _ tails! = map.WyHashMap<Int, (ir.Symbol, Int)>();
         _ links! = map.WyHashMap<Int, ir.Symbol>();
         _ empty! = map.WyHashMap<Int, Bool>();
         // 先按新顺序确定整组身份。即使源码没变，删除前一项也可能把后续候选提升为首项。
         for Int position in 0..input.len() {
             _ item = input.get(position);
-            if (imports != null && item.name(item.root()) == source.alias_op(ctx)) { continue; }
+            // 导入发现可以先登记直接声明，条件选定后再同步派生别名。
+            if (imports != null && (item.name(item.root()) == source.alias_op(ctx)
+                || item.name(item.root()) == ops.computed_alias)) { continue; }
             _ i = all.items.len();
             _ loc = item.location(item.root());
             guard names.module_at(loc) is .some(owner) && ops.header(ctx, item) is .some(method)
-                && Self.editable(ctx, method) && duplicate_parameter(ctx, method, loc) == null
+                && duplicate_parameter(ctx, method, loc) == null
                 && ctx.intern_symbol(names.scope_at(owner), ctx.attribute_name(method.name)) is .some(head)
                 else { return false; }
+            if (!Self.editable(ctx, method, file_group = roots != null)) { return false; }
             ir.Symbol symbol! = head;
+            Int ordinal! = 0;
             if tails.get(head.index) is .some(tail) {
-                symbol = Index.overload_symbol(ctx, names.scope_at(owner), i);
-                links.set(all.items.get(tail$.get()).symbol.index, symbol);
+                _ prior = tail$.get();
+                _ first = all.items.get(targets.get(head.index)$.some()$.get());
+                if (method.evaluation != null || first.method.evaluation != null) { return false; }
+                ordinal = prior[1] + 1;
+                symbol = Index.overload_symbol(ctx, head, ordinal);
+                links.set(prior[0].index, symbol);
             }
             // 无参普通函数必然重叠。其余候选在签名就绪后走统一的类型检查。
             if (method.inputs.length == 0) {
                 if (empty.has(head.index) && overlap == null) { overlap = loc; }
                 empty.set(head.index, true);
             }
-            tails.set(head.index, i);
+            tails.set(head.index, (symbol, ordinal));
             targets.set(symbol.index, i);
             _ header = Header(method = method, symbol = symbol, location = loc, index = i, owner = owner,
                 input = position);
@@ -1727,10 +1835,11 @@ public struct Requests: Movable, Sendable {
             if (old.input < 0 || old.input >= previous.len()) { return false; }
             _ item = previous.ref_at(old.input);
             _ symbol = old.symbol;
-            if (!Self.editable(ctx, old.method) || old.index != i
+            if (old.index != i
                 || names.module_at(item.location(item.root())) != old.owner
                 || names.compare_header(ctx, symbol, item.attrs(item.root())) != .unchanged) { return false; }
             _ same_root = roots == null || roots$.some()[old.owner] == names.package_root(old.owner);
+            if (!Self.editable(ctx, old.method, file_group = roots != null)) { return false; }
             // 其他文件增删声明时，本文件的符号与源码坐标均可保持不变。
             if same_root && targets.get(symbol.index) is .some(position) {
                 _ next = all.items.get(position$.get());
@@ -1755,12 +1864,10 @@ public struct Requests: Movable, Sendable {
             keys.add(tasks.lookup_key(ctx, old.family(ctx)));
             stale.add(symbol);
         }
-        _ replaced! = map.WyHashMap<Int, Bool>();
         for header in all.items.slice() {
             _ symbol = header.symbol;
             if (names.header(symbol) != null && !removed.has(symbol.index)) { continue; }
             updates.add(header);
-            replaced.set(symbol.index, true);
         }
         if imports is .some(batch) {
             if (!forwards.replace_imports(ctx, names, batch, removed$.mut_ref())) { return false; }
@@ -1788,69 +1895,46 @@ public struct Requests: Movable, Sendable {
         _ first_name = keys.len();
         forwards.changed_names(ctx, tasks, keys$.mut_ref());
         _ modules_changed = imports != null && forwards.modules_changed(names);
-        // HeaderUses 按语法顺序登记。即使签名仍有效，重排后也要从新序列恢复索引。
-        _ discard_headers = modules_changed || !stale.empty() || !updates.empty() || !shifted.empty();
         if (imports != null) {
             names.compare_types(ctx, forwards.types$.mut_ref(), self.index.aliases.names$.ref(), keys$.mut_ref());
             if (!forwards.types.queries.empty() && modules_changed) { forwards.types.rewrite = true; }
         }
         if (forwards.types.rewrite && first_name < keys.len()) {
-            _ reads! = list.ArrayList<ir.Attribute>();
             _ pending! = list.ArrayList<(Int, ir.Attribute)>();
             for Int i in 0..forwards.types.queries.len() {
                 _ path = forwards.types.queries.get(i)[0];
                 guard ctx.arguments(path)[0] is .integer(owner) else { return false; }
                 pending.add((owner, path));
-                reads.clear();
-                self.direct_type_inputs(ctx, tasks, pending$.mut_ref(), reads$.mut_ref());
-                for key in reads.slice() { forwards.types.observe(key, path); }
+                self.alias_inputs(ctx, tasks, pending$.mut_ref(), path, forwards.types$.mut_ref());
             }
             forwards.types.propagate(ctx, first_name, keys$.mut_ref());
-            // 签名可能先于函数体发布。按直接引用反查，不能依赖已有的函数体结果。
-            if self.index.aliases.names.headers == null {
-                _ uses! = type_bindings.HeaderUses();
-                for header in names.function_headers() {
-                    reads.clear();
-                    self.type_inputs(ctx, tasks, previous.ref_at(header.input), true, reads$.mut_ref());
-                    for key in reads.slice() { uses.add(key, header.index); }
-                }
-                self.index.aliases.names.headers = uses$.move();
-            }
-            _ touched! = list.ArrayList<Int>();
-            if self.index.aliases.names.headers is .some(ref _ uses) {
-                uses.collect(keys.slice()[first_name..], touched$.mut_ref());
-            }
-            for i in touched.slice() {
-                _ header = self.index.names.function_headers()[i];
-                guard targets.get(header.symbol.index) is .some(position) else { continue; }
-                keys.add(tasks.lookup_key(ctx, header.family(ctx)));
-                keys.add(tasks.signature_key(ctx, header.symbol));
-                keys.add(tasks.body_key(ctx, header.symbol));
-                if (!replaced.has(header.symbol.index)) {
-                    stale.add(header.symbol);
-                    updates.add(all.items.get(position$.get()));
-                    replaced.set(header.symbol.index, true);
-                }
-            }
         }
-        // 同轮类型别名变化可能已撤回平移的签名。只给仍然有效的签名移动位置。
+        // 平移只更新位置。受输入变化影响的签名由下方的请求撤回结果统一重开。
         _ reset_count = updates.len();
-        for header in shifted.slice() {
-            if (!replaced.has(header.symbol.index)) { updates.add(header); }
-        }
-        return resolution.shared.update(keys.slice(), {
-            [ref! self, ctx, resolution, input, imports, roots, discard_headers, reset_count,
-                ref slots, ref updates, ref stale, ref links, ref! forwards, all] =>
+        updates.append_all(shifted);
+        return resolution.update(ctx, keys.slice(), {
+            [ref! self, ctx, resolution, input, imports, roots, reset_count,
+                ref slots, ref updates, ref stale, ref links, ref! forwards, ref removed, all]
+                published =>
+            // 新增和替换的声明由下方直接写入。保留原槽的声明也可能经初值失去布局。
+            _ signatures! = list.ArrayList<ir.Symbol>();
+            for key in published {
+                if resolution.ops.signature_symbol(ctx, key) is .some(symbol)
+                    && !removed.has(symbol.index) && self.index.names.header(symbol) != null {
+                    signatures.add(symbol);
+                }
+            }
+            if (!signatures.empty() && !self.reopen_signatures(ctx, resolution, signatures.slice())) { return false; }
             type_bindings.Index&! types = self.index.aliases.names$.mut_ref();
             _ edits = forwards.types$.ref();
-            if (!resolution.with_declarations<Bool>({ [ctx, stale, updates, reset_count, imports, edits, ref! types] data =>
+            if (!resolution.with_declarations<Bool>({
+                [ctx, stale, updates, reset_count, imports, edits, ref! types] data =>
                 data.graph.edit_signatures(ctx, data.paths, stale.slice(), updates.slice()[..reset_count],
                     updates.slice()[reset_count..], imports, edits, types)
             })) { return false; }
             self.index.names.edit_functions(ctx, slots.slice(), updates.slice(), input, forwards, imports,
                 links, types, all);
             if roots is .some(batch) { self.index.names.update_roots(ctx, batch); }
-            if (discard_headers) { self.index.aliases.names.headers = null; }
             if (imports != null) { assert(self.index.restore_extensions(ctx)); }
             true
         });
@@ -1879,24 +1963,32 @@ public struct Requests: Movable, Sendable {
             return false;
         }
         _ changes! = list.ArrayList<headers.Change>();
+        // 文件组接管撤回和检查版本时，只允许原声明的正文变化。
+        _ body_only = targets$.ref() is .some(_);
         for Int i in 0..input.len() {
             _ old = previous.ref_at(positions[i]);
             _ loc = old.location(old.root());
             _ item = input.get(i);
             _ names = self.index.names$.ref();
-            guard old.name(old.root()) == ops.function && item.name(item.root()) == ops.function
+            guard old.name(old.root()) == item.name(item.root())
                 && ops.header(ctx, old) is .some(method) && names.module_at(loc) is .some(owner)
-                && self.index.function_head(ctx, owner, method) is .some(symbol)
+                && self.index.function_head(ctx, owner, method, positions[i]) is .some(symbol)
                 && names.compare_header(ctx, symbol, old.attrs(old.root())) == .unchanged
-                && self.plan_change(ctx, ops, symbol, item, body_only = !self.incremental) is .some(change)
+                && self.plan_change(ctx, ops, symbol, item, body_only) is .some(change)
                 && change.next.symbol == symbol && !change.signature else { return false; }
             changes.add(change);
         }
-        if (!self.apply_changes(ctx, resolution, changes.slice())) { return false; }
-        if targets$.move() is .some(out) {
-            for change in changes.slice() { out.add(change.old); }
+        guard targets$.move() is .some(out) else { return self.apply_changes(ctx, resolution, changes.slice()); }
+        // 文件组要先取出旧检查的证明读取，再一次撤回语法和正文。此处只同步声明位置。
+        _ removed! = map.WyHashMap<Int, Bool>();
+        Bool moved! = false;
+        for change in changes.slice() {
+            if (removed.has(change.old.index)) { return false; }
+            removed.set(change.old.index, true);
+            out.add(change.old);
+            if (change.location) { moved = true; }
         }
-        return true;
+        return !moved || self.revise_headers(ctx, resolution, changes.slice(), removed$.ref());
     }
 
     @life(return: item)
@@ -1906,20 +1998,26 @@ public struct Requests: Movable, Sendable {
         _ loc = item.location(item.root());
         _ names = self.index.names$.ref();
         guard names.header(old) is .some(previous) && previous.location.source == loc.source
-            && previous.generic == null && previous.requirement == null
-            && names.next(old) == null && names.is_public(old) == previous.method.exported
+            && (body_only || previous.generic == null) && previous.requirement == null
+            && names.is_public(old) == previous.method.exported
             && Self.editable(ctx, previous.method, body_only)
-            && names.definition(ctx, ctx.scope(old), ctx.attribute_name(previous.method.name)) == old
             && ops.header(ctx, item) is .some(method) && Self.editable(ctx, method, body_only)
             && previous.method.exported == method.exported && (!method.exported || method.name == previous.method.name)
             && duplicate_parameter(ctx, method, loc) == null
-            && ctx.intern_symbol(ctx.scope(old), ctx.attribute_name(method.name)) is .some(target)
+            && ctx.intern_symbol(ctx.scope(old), ctx.attribute_name(method.name)) is .some(name)
             else { return null; }
         _ syntax = item.attrs(item.root());
-        _ site = previous.location;
-        _ next = Header(method = method, symbol = target, location = loc,
-            index = previous.index, owner = previous.owner, previous = previous.previous, input = previous.input);
         _ change = names.compare_header(ctx, old, syntax);
+        _ family = previous.family(ctx);
+        if (names.definition(ctx, ctx.scope(old), ctx.attribute_name(previous.method.name)) != family) { return null; }
+        // 同名候选的声明身份由收集阶段分配。改变签名或名称时必须重新检查整个候选集。
+        if ((old != family || names.next(old) != null) && (change == .signature || name != family)) {
+            return null;
+        }
+        _ target = if name == family { old } else { name };
+        _ site = previous.location;
+        _ next = Header(method = method, symbol = target, location = loc, generic = previous.generic,
+            index = previous.index, owner = previous.owner, previous = previous.previous, input = previous.input);
         return headers.Change(old = old, next = next, signature = change == .signature,
             location = change == .positions || loc.start != site.start || loc.length != site.length, syntax = syntax);
     }
@@ -1956,15 +2054,21 @@ public struct Requests: Movable, Sendable {
             Self.invalidate_body(ctx, tasks, target, keys$.mut_ref());
         }
         // 纯正文编辑没有绑定写入。保留已有声明索引，不进入解析图临界区。
-        if (!declarations_changed) { return resolution.shared.update(keys.slice(), { => true }); }
-        return resolution.shared.update(keys.slice(), { [ref! self, ctx, resolution, changes, ref removed] =>
-            if (!resolution.with_declarations<Bool>({ [ctx, changes, removed] data =>
-                data.graph.revise_signatures(ctx, changes, removed)
-            })) { return false; }
-            self.index.names.revise_functions(ctx, changes);
-            self.index.aliases.names.headers = null;
-            true
+        if (!declarations_changed) { return resolution.update(ctx, keys.slice(), { => true }); }
+        return resolution.update(ctx, keys.slice(), { [ref! self, ctx, resolution, changes, ref removed] =>
+            self.revise_headers(ctx, resolution, changes, removed)
         });
+    }
+
+    Bool revise_headers(
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, headers.Change[]& changes,
+        map.WyHashMap<Int, Bool>& removed
+    ) {
+        if (!resolution.with_declarations<Bool>({ [ctx, changes, removed] data =>
+            data.graph.revise_signatures(ctx, changes, removed)
+        })) { return false; }
+        self.index.names.revise_functions(ctx, changes);
+        return true;
     }
 
     public Index&! declarations(Self&! self) { return self.index$.mut_ref(); }
@@ -1974,11 +2078,58 @@ public struct Requests: Movable, Sendable {
         return !(self.index.names.in_module(ctx, owner, ctx.attribute_name(label), false) is .missing);
     }
 
-    /// 只在当前模块和导入均未提供同名声明时启用核心函数。
-    public Bool fallback(self, ir.Context& ctx, ir.Attribute label, ir.Location site) {
+    /// 隐式模块只由显式模块遮蔽。其他核心名字仍须让位于本地的值和类型。
+    public Bool fallback(self, ir.Context& ctx, ir.Attribute label, ir.Location site, Bool namespace = false) {
         _ owner = self.index.names.owner_at(site);
+        if (namespace) {
+            _ scope = self.index.names.import_scope(ctx, owner);
+            return self.index.names.direct(ctx, scope, ctx.attribute_name(label)) == null;
+        }
+        if site.source is .some(file) && self.index.plan.pending_alias(file, label) { return false; }
         return self.index.names.in_module(ctx, owner, ctx.attribute_name(label), false) is .missing
             && !self.index.aliases.declared(owner, label);
+    }
+
+    @life(return: code)
+    Issue? require_protocol(self, ir.Context& ctx, ir.Type t, ir.Symbol symbol, ir.Location loc, UInt8[]& code) {
+        _ required! = constraints.Bounds();
+        required.declare(ctx, .symbol_ref(symbol), true);
+        _ actual! = self.layouts().capabilities(ctx, t);
+        _ owner = self.index.names.owner_at(loc);
+        _ checked = try self.index.aliases.implementations.deferred_check(ctx, self.layouts(), owner, loc,
+            t, required, actual$.mut_ref()) catch issue {
+            if (!string.equal(issue.code, "generic_constraint_not_satisfied")) { return issue; }
+            return Issue(location = loc, code = code);
+        };
+        return null;
+    }
+
+    /// 在实际重借用之后检查边界。共享引用和切片按目标类型验证，寿命仍由借用分析负责。
+    public Issue? check_transfer(self, ir.Context& ctx, ir.Type t, ir.Location loc) {
+        if (loan_types.writable(ctx, t) == true) {
+            return Issue(location = loc, code = "cross_domain_mutable_borrow");
+        }
+        guard self.index.aliases.implementations.sendable is .some(protocol) else {
+            return Issue(location = loc, code = "cross_domain_requires_sendable");
+        }
+        _ base = if mem.Slice.decode(ctx, t) is .some(view) { view.element }
+            else { loan_types.referent(ctx, t) ?? t };
+        return self.require_protocol(ctx, base, protocol, loc, "cross_domain_requires_sendable");
+    }
+
+    /// 执行域协议由隐式核心模块提供。局部同名 Trait 不参与目标匹配。
+    public Issue? check_domain(self, ir.Context& ctx, ir.Type t, ir.Location loc, Bool runtime) {
+        UInt8[]& code = if runtime { "runtime_domain_requires_domain" } else { "async_domain_requires_domain" };
+        for entry in self.index.names.implicit_modules() {
+            if (!entry.accepts(ctx, "Domain")) { continue; }
+            guard self.index.core_trait(ctx, entry.owner, "Domain") is .some(symbol) else { continue; }
+            if self.require_protocol(ctx, t, symbol, loc, code) is .some(issue) { return issue; }
+            if (runtime && self.layouts().copyable(t) == true) {
+                return Issue(location = loc, code = "runtime_domain_must_be_move_only");
+            }
+            return null;
+        }
+        return Issue(location = loc, code = code);
     }
 
     @life()
@@ -2035,29 +2186,31 @@ public struct Requests: Movable, Sendable {
     @life()
     async Declaration@Issue default_declaration(
         self, ir.Context& ctx, members.Resolution& resolution, ir.Symbol? scope,
-        ir.Attribute name, source.DefaultKind kind, ir.Location loc
+        ir.Attribute name, source.DefaultKind kind, ir.Location loc, ir.RequestInput&? wait = null
     ) {
         guard self.index.names.definition(ctx, scope, ctx.attribute_name(name)) is .some(symbol)
             && self.index.names.header(symbol) is .some(found) && found.method.default_kind == kind
             else { throw Issue(location = loc, code = "invalid_parameter_default"); }
-        return self.signature(ctx, resolution, Candidate(header = found$.get()));
+        return self.signature(ctx, resolution, Candidate(header = found$.get()), wait = wait);
     }
 
     @life()
     public async Declaration@Issue field_declaration(
-        self, ir.Context& ctx, members.Resolution& resolution, ir.Type t, ir.Attribute name, ir.Location loc
+        self, ir.Context& ctx, members.Resolution& resolution, ir.Type t, ir.Attribute name, ir.Location loc,
+        ir.RequestInput&? wait = null
     ) {
-        return self.default_declaration(ctx, resolution, aggregate.identity(ctx, t), name, .field, loc);
+        return self.default_declaration(ctx, resolution, aggregate.identity(ctx, t), name, .field, loc, wait = wait);
     }
 
     @life()
     public async Declaration@Issue parameter_declaration(
-        self, ir.Context& ctx, members.Resolution& resolution, Declaration callee, Int slot, ir.Location loc
+        self, ir.Context& ctx, members.Resolution& resolution, Declaration callee, Int slot, ir.Location loc,
+        ir.RequestInput&? wait = null
     ) {
         _ param = callee.method.inputs.get(ctx, slot)$.some();
         guard param.initializer is .expression(name) && func.symbol(ctx, callee.signature) is .some(target)
             else { throw Issue(location = loc, code = "invalid_parameter_default"); }
-        return self.default_declaration(ctx, resolution, ctx.scope(target), name, .parameter, loc);
+        return self.default_declaration(ctx, resolution, ctx.scope(target), name, .parameter, loc, wait = wait);
     }
 
     Void record_default(
@@ -2082,7 +2235,7 @@ public struct Requests: Movable, Sendable {
             else { throw Issue(location = loc, code = "invalid_generic_application"); }
         _ binding = try self.index.aliases.implementations.check(ctx, self.index.aliases.lifetimes$.ref(),
             self.index.names.owner_at(loc), instance, loc, true) catch issue { throw issue; };
-        return self.apply(ctx, caller, decl.signature, binding, loc, pending.batch$.mut_ref());
+        return self.apply(ctx, pending.source(), decl.signature, binding, loc, pending.batch$.mut_ref());
     }
 
     @life()
@@ -2094,7 +2247,7 @@ public struct Requests: Movable, Sendable {
         guard decl.generic is .some(generic) else { return decl.signature; }
         guard binding is .some(instance) && instance.default_binding(ctx, generic) is .some(bound)
             else { throw Issue(location = loc, code = "invalid_generic_application"); }
-        return self.apply(ctx, caller, decl.signature, bound, loc, pending.batch$.mut_ref());
+        return self.apply(ctx, pending.source(), decl.signature, bound, loc, pending.batch$.mut_ref());
     }
 
     public Issue? check_exports(self, ir.Context& ctx, members.Resolution& resolution) {
@@ -2185,7 +2338,8 @@ public struct Requests: Movable, Sendable {
     @life()
     async Issue? select_extension(
         self, ir.Context& ctx, members.Resolution& resolution, dispatch.Site site,
-        parametric.Application app, ir.Attribute caller, applications.CallGraph&! graph
+        parametric.Application app, ir.Attribute caller, applications.CallGraph&! graph, Int revision,
+        Fn<Void, ir.RequestObservation>& observe, list.ArrayList<ir.Attribute>&!? required
     ) {
         _ loc = site.location;
         _ binding = generics.Instance(application = app);
@@ -2199,6 +2353,8 @@ public struct Requests: Movable, Sendable {
         Declaration? method! = null;
         for candidate in targets.candidates.slice() {
             if (candidate.priority != 1) { continue; }
+            // 落选的签名改变也可能产生更优匹配。布局由签名请求自身记录。
+            if (!candidate.observe(ctx, resolution, observe)) { return Issue(location = loc, code = "stale_function"); }
             guard self.extension_choice(ctx, site, app, original, candidate) is .some(choice) else { continue; }
             _ symbol = func.symbol(ctx, candidate.signature)$.some();
             if (selection.consider(symbol, choice.score, candidate.method.parameters != null, candidate.priority)) {
@@ -2214,60 +2370,60 @@ public struct Requests: Movable, Sendable {
             return Issue(location = loc, code = "unsafe_call_requires_unsafe_context");
         }
         if (func.component(ctx, original, 0) != func.component(ctx, winner.signature, 0)) {
-            UInt8[]& code = if site.initializer { "initializer_type_mismatch" } else { "return_type_mismatch" };
+            UInt8[]& code = if site.initializer { "initializer_type_mismatch" }
+                else if site.owner != site.source() { "lambda_return_type_mismatch" }
+                else { "return_type_mismatch" };
             return Issue(location = loc, code = code);
         }
         Bool review! = func.contract(ctx, original) != null || func.contract(ctx, winner.signature) != null;
-        _ selected! = checks.Definition(owner = site.owner);
+        _ selected! = checks.Definition(owner = site.owner, origin = site.source());
         for Int i in 1..winner.operands.len() {
             if (winner.operands.get(i).source != null) { continue; }
             _ decl = try self.parameter_declaration(ctx, resolution, method$.some(), i, loc)
                 catch issue { return issue; };
+            if (!decl.observe(ctx, resolution, observe)) { return Issue(location = loc, code = "stale_function"); }
             _ fallback = try self.default_signature(ctx, site.owner, decl, winner.binding, loc,
                 selected$.mut_ref()) catch issue { return issue; };
             winner.operands.mut_ref_at(i).fallback = fallback;
             if (self.layouts().count(func.component(ctx, fallback, 0)$.some()) > 0) { review = true; }
         }
-        if resolution.publish_definition(ctx, selected$.mut_ref()) is .some(issue) { return issue; }
+        // 早期求值只借用选择结果。默认值和约束的来源由完整目标提交。
+        if required$.move() is .some(load) {
+            load.add(winner.signature);
+            for operand in winner.operands.slice() {
+                if operand.fallback is .some(signature) { load.add(signature); }
+            }
+        } else if resolution.publish_definition(ctx, selected$.mut_ref(), (revision, loc))
+            is .some(issue) { return issue; }
         graph.select(site.owner, caller, site.operation, winner, review || resolution.uses_default(site.owner.index));
         return null;
     }
 
-    /// 布局和导入选择可能先于完整约束检查请求实例。只验证调用增长，其他要求留到依赖就绪后处理。
-    public Issue? check_growth(self, ir.Context& ctx, members.Resolution& resolution) {
-        _ work! = applications.Obligations();
-        if work.read(ctx, resolution, self.index.names$.ref())
-            is .some(issue) { return issue; }
-        return work.link(ctx, resolution, self.index.names$.ref(), self.index.aliases.implementations$.ref());
-    }
-
-    public async applications.CheckResult check_constraints(
-        self, ir.Context& ctx, members.Resolution& resolution, applications.CallGraph&! result
-    ) {
-        _ round! = Constraints();
-        result$.set(applications.CallGraph());
-        _ outcome = self.resume_constraints(ctx, resolution, round$.mut_ref());
-        if outcome is .ready { result$.set(round.finish()); }
-        return outcome;
-    }
-
     public async applications.CheckResult resume_constraints(
-        self, ir.Context& ctx, members.Resolution& resolution, Constraints&! round
+        self, ir.Context& ctx, members.Resolution& resolution, Constraints&! round,
+        map.WyHashMap<Int, Bool>&? scope = null
     ) {
         _ count = resolution.with_declarations<Int>({ data => data.call_count() });
         // 求值可能新加载定义。新调用会影响已检查的约束，只有同一批输入才可沿用旧进度。
-        if (round.sites != count || !round.work.current(resolution)) {
+        if (round.sites != count || !round.current(ctx, resolution)) {
+            if (scope == null && !round.work.graph.sites.empty()) { resolution.withdraw_selections(ctx); }
             round$.set(Constraints(sites = count));
-            if round.work.read(ctx, resolution, self.index.names$.ref()) is .some(issue) { return .failed(issue); }
+            if round.work.read(ctx, resolution, self.index.names$.ref(), scope) is .some(issue) {
+                return .failed(issue);
+            }
         }
+        list.ArrayList<ir.RequestObservation>&! inputs = round.inputs$.mut_ref();
+        Fn<Void, ir.RequestObservation> observe = { [ref! inputs] read => read.record(inputs); };
         while round.site < count {
             _ i = round.site;
             _ site = resolution.with_declarations<dispatch.Site>({ [ctx, i] data => data.call_site(ctx, i) });
+            if scope is .some(owners) && !owners.has(site.owner.index) { round.site += 1; continue; }
             if round.instances.empty() { round.work.graph.instances(ctx, site, round.instances$.mut_ref()); }
             while round.candidate < round.instances.len() {
                 _ app = round.instances.get(round.candidate);
-                if self.select_extension(ctx, resolution, site, app[0], app[1], round.work.graph$.mut_ref())
-                    is .some(issue) {
+                if self.select_extension(ctx, resolution, site, app[0], app[1],
+                    round.work.graph$.mut_ref(), round.work.revision, observe$.ref(),
+                    if scope != null { round.required$.mut_ref() } else { null }) is .some(issue) {
                     if issue.dependency is .some(task) { return .waiting(task); }
                     return .failed(issue);
                 }
@@ -2277,18 +2433,23 @@ public struct Requests: Movable, Sendable {
             round.candidate = 0;
             round.site += 1;
             // 重选可以引入此前未使用的默认实参，后续调用也需要看到这些边。
-            if round.work.read(ctx, resolution, self.index.names$.ref()) is .some(issue) { return .failed(issue); }
+            if round.work.read(ctx, resolution, self.index.names$.ref(), scope) is .some(issue) {
+                return .failed(issue);
+            }
         }
-        _ outcome = round.work.check(ctx, self.index.aliases$.ref(), self.index.names$.ref(), resolution);
+        _ outcome = round.work.check(ctx, self.index.aliases$.ref(), self.index.names$.ref(),
+            resolution, observe$.ref());
         if outcome is .ready { round.ready = true; }
         return outcome;
     }
 
-    public applications.CheckResult prepare(Self&! self, ir.Context& ctx, members.Resolution& resolution) {
-        return self.index.prepare(ctx, resolution);
+    public applications.CheckResult prepare(
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, Fn<Void, ir.RequestObservation>&? observe = null
+    ) {
+        return self.index.prepare(ctx, resolution, observe);
     }
 
-    public Bool rebuild_bindings(Self&! self, ir.Context& ctx, members.Resolution&! resolution) {
+    public Bool rebuild_bindings(Self&! self, ir.Context&! ctx, members.Resolution&! resolution) {
         return self.index.rebuild_bindings(ctx, resolution);
     }
 
@@ -2301,9 +2462,10 @@ public struct Requests: Movable, Sendable {
     }
 
     public checks.Definition definition_checks(self, ir.Context& ctx, Declaration decl) {
-        _ owner! = func.symbol(ctx, decl.signature)$.some();
+        _ origin = func.symbol(ctx, decl.signature)$.some();
+        _ owner! = origin;
         while self.index.names.header(owner) == null && ctx.scope(owner) is .some(parent) { owner = parent; }
-        return checks.Definition(owner = owner);
+        return checks.Definition(owner = owner, origin = origin);
     }
 
     public Bool initializing(self, ir.Context& ctx, ir.Body& body) {
@@ -2328,13 +2490,10 @@ public struct Requests: Movable, Sendable {
     }
 
     public ir.Symbol? definition(self, ir.Context& ctx, ir.Symbol symbol) {
-        ir.Symbol owner! = symbol;
-        if parametric.Application.from_symbol(ctx, symbol) is .some(app)
-            && parametric.owner(ctx, app.declaration) is .some(origin) { owner = origin; }
-        guard self.index.names.header(owner) is .some(header) else { return null; }
+        guard self.index.names.origin(ctx, symbol) is .some(header) else { return null; }
         // 尚未选择实现的 Trait 要求只有签名，不是待载入的函数定义。
         if (header.requirement != null && header.method.form == .prototype) { return null; }
-        return owner;
+        return header.symbol;
     }
 
     public ir.Location location(self, ir.Symbol symbol) {
@@ -2350,24 +2509,25 @@ public struct Requests: Movable, Sendable {
     public ir.Type@Issue resolve(
         self, ir.Context& ctx, members.Resolution& resolution, ir.Attribute annotation,
         ir.Location loc, ir.Type? initializer = null, ir.Symbol? scope = null, Int? literal_count = null,
-        lexical.Values&? local_names = null, Bool type_target = false
+        lexical.Values&? local_names = null, Bool type_target = false, Fn<Void, ir.RequestObservation>&? observe = null
     ) {
         return self.index.aliases.resolve(ctx, resolution, self.index.names$.ref(), annotation, loc, initializer,
-            scope, literal_count, local_names, type_target);
+            scope, literal_count, local_names, type_target, observe = observe);
     }
 
     @life()
     ir.Type@Issue require_type(self, ir.Context& ctx, members.Resolution& resolution,
-        ir.Attribute name, ir.Location loc
+        ir.Attribute name, ir.Location loc, Fn<Void, ir.RequestObservation>&? observe
     ) {
-        return self.index.aliases.require(ctx, resolution, self.index.names$.ref(), name, loc);
+        return self.index.aliases.require(ctx, resolution, self.index.names$.ref(), name, loc, observe);
     }
 
     @life()
-    ir.Type@Issue qualified(self, ir.Context& ctx, members.Resolution& resolution,
-        ir.Attribute[]& path, ir.Location site
+    ir.Type@Issue qualified(
+        self, ir.Context& ctx, members.Resolution& resolution, ir.Attribute[]& path, ir.Location site,
+        Fn<Void, ir.RequestObservation>&? observe
     ) {
-        return self.index.aliases.qualified(ctx, resolution, self.index.names$.ref(), path, site);
+        return self.index.aliases.qualified(ctx, resolution, self.index.names$.ref(), path, site, observe);
     }
 
     @life()
@@ -2380,11 +2540,12 @@ public struct Requests: Movable, Sendable {
     /// 恢复后继续检查同一组重载，声明图写入限于同步步骤。
     @life()
     public async Declaration?@Issue resolve_item(
-        self, ir.Context& ctx, members.Resolution& resolution, source.FunctionOps ops, ir.Body& body
+        self, ir.Context& ctx, members.Resolution& resolution, source.FunctionOps ops, ir.Body& body,
+        Fn<Void, ir.RequestObservation>&? observe = null, ir.RequestInput&? wait = null
     ) {
-        _ item! = try self.begin_item(ctx, resolution, ops, body) catch issue { throw issue; };
+        _ item! = try self.begin_item(ctx, resolution, ops, body, observe) catch issue { throw issue; };
         while item.dependency() is .some(candidate) {
-            _ reply = try self.wait_signature(ctx, resolution, candidate) catch issue { throw issue; };
+            _ reply = try self.wait_signature(ctx, resolution, candidate, wait = wait) catch issue { throw issue; };
             if self.resume_item(ctx, resolution, item$.mut_ref(), reply) is .some(issue) { throw issue; }
         }
         return item.result();
@@ -2393,12 +2554,13 @@ public struct Requests: Movable, Sendable {
     /// 只在同步步骤借用声明图。若另一个任务已认领当前签名，保留前面的候选和重载位置。
     @life()
     public async DeclarationQuery@Issue begin_item(
-        self, ir.Context& ctx, members.Resolution& resolution, source.FunctionOps ops, ir.Body& body
+        self, ir.Context& ctx, members.Resolution& resolution, source.FunctionOps ops, ir.Body& body,
+        Fn<Void, ir.RequestObservation>&? observe = null
     ) {
         _ loc = body.location(body.root());
         _ item! = DeclarationQuery(site = loc);
         if (body.name(body.root()) != ops.function && body.name(body.root()) != ops.global_binding) {
-            if self.check_type(ctx, resolution, body, loc) is .some(issue) { throw issue; }
+            if self.check_type(ctx, resolution, body, loc, observe) is .some(issue) { throw issue; }
             return item;
         }
         _ method = ops.header(ctx, body)$.some();
@@ -2439,7 +2601,7 @@ public struct Requests: Movable, Sendable {
                 }
             }
             if (current) {
-                if (header.requirement != null && header.method.form == .prototype) { return null; }
+                if (candidate.requirement()) { return null; }
                 item.selected = decl;
                 if (!header.method.initializes() || item.prior.len() != 0) { return null; }
             }
@@ -2453,7 +2615,8 @@ public struct Requests: Movable, Sendable {
     /// 类型别名也参与完整模块检查。单函数检查只沿实际类型引用发起请求。
     @life()
     async Issue? check_type(
-        self, ir.Context& ctx, members.Resolution& resolution, ir.Body& body, ir.Location loc
+        self, ir.Context& ctx, members.Resolution& resolution, ir.Body& body, ir.Location loc,
+        Fn<Void, ir.RequestObservation>&? observe
     ) {
         if (body.name(body.root()) == source.trait_op(ctx) || body.name(body.root()) == source.associated_op(ctx)) {
             return null;
@@ -2480,23 +2643,16 @@ public struct Requests: Movable, Sendable {
         }
         if (body.name(body.root()) == source.record_op(ctx) || body.name(body.root()) == source.enum_op(ctx)) {
             _ name = body.attrs(body.root())[0];
-            _ t = try self.require_type(ctx, resolution, name, loc)
+            _ t = try self.require_type(ctx, resolution, name, loc, observe)
                 catch issue { return issue; };
             if aggregate.tag_of(ctx, t) is .some(tag)
                 && self.enumerations().get(tag.symbol.index) is .some(state) && state.computed() {
-                if state.waiting(ctx, t, resolution) is .some(symbol) {
-                    return Issue(location = loc, code = "const_generic_arg_not_const",
-                        dependency = types.Demand(symbol = symbol, site = loc));
-                }
-                _ pending = try state.validate(ctx, t, loc, resolution) catch issue { return issue; };
+                _ pending = try state.validate(ctx, t, loc, resolution, observe) catch issue { return issue; };
             }
             if aggregate.tag_of(ctx, t) is .some(tag)
-                && self.index.aliases.enumerations.get(tag.symbol.index) is .some(state) {
-                _ traits = state.definition.traits.named;
-                if (!self.index.aliases.implementations.valid_transfer(ctx, self.index.aliases.lifetimes$.ref(),
-                    self.index.names.owner_at(loc), t, traits)) {
-                    return Issue(location = loc, code = "sendable_field_requires_sendable");
-                }
+                && self.index.aliases.enumerations.get(tag.symbol.index) is .some(state)
+                && state.definition.traits.named is .some(set) {
+                return self.conformance(ctx, resolution, tag.symbol, t, set, loc);
             }
             if aggregate.identity(ctx, t) is .some(symbol)
                 && self.index.aliases.nominals.find(symbol) is .some(def)
@@ -2514,12 +2670,12 @@ public struct Requests: Movable, Sendable {
                 && self.index.names.member(ctx, parent, ctx.attribute_name(binding.name)) is .some(member)
                 && self.index.aliases.names.members.has(member.index) else { return null; }
             _ path = source.nested_name(ctx, label, binding.name);
-            _ t = try self.require_type(ctx, resolution, path, loc)
+            _ t = try self.require_type(ctx, resolution, path, loc, observe)
                 catch error { return error; };
             return null;
         }
         if (!self.index.aliases.declared(owner, binding.name)) { return null; }
-        _ t = try self.require_type(ctx, resolution, binding.name, loc)
+        _ t = try self.require_type(ctx, resolution, binding.name, loc, observe)
             catch error { return error; };
         return null;
     }
@@ -2561,7 +2717,8 @@ public struct Requests: Movable, Sendable {
 
     @life()
     public enums.Member@Issue match_case(
-        self, ir.Context& ctx, members.Resolution& resolution, ir.Type t, ir.Attribute path, ir.Location site
+        self, ir.Context& ctx, members.Resolution& resolution, ir.Type t, ir.Attribute path, ir.Location site,
+        Fn<Void, ir.RequestObservation>& observe
     ) {
         _ tag = aggregate.tag_of(ctx, t)$.some();
         _ parts = ctx.arguments(path);
@@ -2570,7 +2727,7 @@ public struct Requests: Movable, Sendable {
             for part in parts[..parts.length - 1] {
                 if part is .attribute(name) { prefix.add(name); }
             }
-            _ base = try self.qualified(ctx, resolution, prefix.slice(), site)
+            _ base = try self.qualified(ctx, resolution, prefix.slice(), site, observe)
                 catch issue { throw issue; };
             if (base != t) {
                 guard aggregate.tag_of(ctx, base) is .some(other) && other.symbol == tag.symbol
@@ -2584,39 +2741,55 @@ public struct Requests: Movable, Sendable {
             && state.find(source.case_name(ctx, path)) is .some(item) else {
             throw Issue(location = site, code = "unresolved_variant_for_type");
         }
-        return try self.index.aliases.bind_member(ctx, resolution, t, item, site) catch issue { throw issue; };
+        return try self.index.aliases.bind_member(ctx, resolution, t, item, site, observe) catch issue { throw issue; };
+    }
+
+    /// 限定调用只有命中枚举成员时才构造候选，其他名字沿用类型方法查找。
+    @life()
+    public Callee?@Issue variant_call(
+        self, ir.Context& ctx, members.Resolution& resolution, ir.Type t, ir.Attribute name, ir.Location loc,
+        Fn<Void, ir.RequestObservation>&? observe
+    ) {
+        guard aggregate.tag_of(ctx, t) is .some(tag) && self.enumerations().get(tag.symbol.index) is .some(state)
+            && state.find(name) is .some(item) else { return null; }
+        _ bound = try self.index.aliases.bind_member(ctx, resolution, t, item, loc, observe)
+            catch issue { throw issue; };
+        return Callee.variant(t, bound);
     }
 
     @life()
     public Callee@Issue variant(
-        self, ir.Context& ctx, members.Resolution& resolution, ir.Type t, ir.Attribute name, ir.Location loc
+        self, ir.Context& ctx, members.Resolution& resolution, ir.Type t, ir.Attribute name, ir.Location loc,
+        Fn<Void, ir.RequestObservation>&? observe
     ) {
-        guard aggregate.tag_of(ctx, t) is .some(tag) && self.enumerations().get(tag.symbol.index) is .some(state)
-            && state.find(name) is .some(item) else {
-            throw Issue(location = loc, code = "unresolved_member_for_type");
-        }
-        _ bound = try self.index.aliases.bind_member(ctx, resolution, t, item, loc) catch issue { throw issue; };
-        return .variant(t, bound);
+        _ result = try self.variant_call(ctx, resolution, t, name, loc, observe) catch issue { throw issue; };
+        guard result is .some(item) else { throw Issue(location = loc, code = "unresolved_member_for_type"); }
+        return item;
     }
 
     /// 函数取址只选择完整签名匹配的重载。单一声明保留真实类型，由使用点诊断不匹配。
     @life()
     public async ir.Attribute@Issue function_value(
         self, ir.Context& ctx, members.Resolution& resolution, ResolvedValue target,
-        ir.Type? expected, ir.Location site, Bool type_member = true
+        ir.Type? expected, ir.Location site, Fn<Void, ir.RequestObservation>& observe, Bool type_member = true,
+        ir.RequestInput&? wait = null
     ) {
         _ targets! = Targets();
         if target is .function(first) {
-            if self.family(ctx, resolution, first, site, null, true, targets$.mut_ref()) is .some(issue) {
+            if self.family(ctx, resolution, first, site, null, true, targets$.mut_ref(), wait = wait) is .some(issue) {
                 throw issue;
             }
         } else if target is .method(base, name) {
-            targets = try self.receiver(ctx, resolution, base, name, site, type_member) catch issue { throw issue; };
+            targets = try self.receiver(ctx, resolution, base, name, site, type_member,
+                wait = wait) catch issue { throw issue; };
         } else { throw Issue(location = site, code = "member_not_value"); }
         if (targets.candidates.empty()) { throw Issue(location = site, code = "private_access"); }
         ir.Attribute? selected! = null;
         for decl in targets.candidates.slice() {
             if (decl.generic != null) { continue; }
+            if (!decl.observe(ctx, resolution, observe)) {
+                throw Issue(location = site, code = "signature_unavailable");
+            }
             if targets.candidates.len() > 1 && expected is .some(t) && func.is_pointer(ctx, t)
                 && !func.matches_pointer(ctx, t, decl.signature) { continue; }
             if (selected != null) { throw Issue(location = site, code = "ambiguous_function_value"); }
@@ -2628,9 +2801,12 @@ public struct Requests: Movable, Sendable {
 
     @life()
     mem.Global@Issue storage_binding(
-        self, ir.Context& ctx, members.Resolution& resolution, Header header, ir.Attribute signature,
-        ir.Location site
+        self, ir.Context& ctx, members.Resolution& resolution, Header header, Declaration decl,
+        ir.Location site, Fn<Void, ir.RequestObservation>&? observe
     ) {
+        if (!decl.observe(ctx, resolution, observe)) {
+            throw Issue(location = site, code = "signature_unavailable");
+        }
         if (header.method.external() || header.method.link_name != null) {
             _ label = header.method.link_name ?? header.method.name;
             _ name = ir.symbol_name_attr(ctx, ctx.attribute_name(label));
@@ -2642,7 +2818,7 @@ public struct Requests: Movable, Sendable {
                 else { throw Issue(location = site, code = "conflicting_link_symbol"); }
             return binding;
         }
-        _ t = func.component(ctx, signature, 0)$.some();
+        _ t = func.component(ctx, decl.signature, 0)$.some();
         _ address = place.reference(ctx, place.dialect(ctx), t);
         return mem.Global(symbol = header.symbol, address = address,
             writable = header.method.writable_storage);
@@ -2652,39 +2828,47 @@ public struct Requests: Movable, Sendable {
     @life()
     public async ResolvedValue@Issue member_value(
         self, ir.Context& ctx, members.Resolution& resolution, ir.Attribute[]& path,
-        ir.Location site, ir.Symbol scope
+        ir.Location site, ir.Symbol scope, Fn<Void, ir.RequestObservation>&? observe = null,
+        ir.RequestInput&? wait = null
     ) {
         _ target = try self.lookup(ctx, resolution, path, site, scope) catch issue {
             if (string.equal(issue.code, "unknown_function")) {
-                if (path.length == 1) { throw Issue(location = site, code = "unknown_name"); }
+                if issue.dependency is .some(task) && task.missing != null {
+                    UInt8[]& code = "unresolved_value";
+                    throw Issue(location = site, code = code, dependency = Demand(symbol = task.symbol,
+                        site = site, missing = source.spelling(ctx, code)));
+                }
+                if (path.length == 1) { throw Issue(location = site, code = "unresolved_value"); }
                 throw Issue(location = site, code = "unresolved_namespace");
             }
             throw issue;
         };
         if target is .function(header) { return .function(header.symbol); }
         if target is .constant(header, length) {
-            _ decl = try self.signature(ctx, resolution, Candidate(header = header)) catch issue { throw issue; };
+            _ decl = try self.signature(ctx, resolution, Candidate(header = header),
+                wait = wait) catch issue { throw issue; };
             if (header.method.evaluation == source.Evaluation.storage) {
-                _ binding = try self.storage_binding(ctx, resolution, header, decl.signature, site)
+                _ binding = try self.storage_binding(ctx, resolution, header, decl, site, observe)
                     catch issue { throw issue; };
                 return .storage(binding, length);
             }
+            if (!decl.observe(ctx, resolution, observe)) { throw Issue(location = site, code = "stale_function"); }
             return .constant(decl.signature, length);
         }
-        if (path.length == 1) { throw Issue(location = site, code = "unknown_name"); }
+        if (path.length == 1) { throw Issue(location = site, code = "unresolved_value"); }
         ir.Type t;
         if target is .local_type(base) { t = base; }
         else {
             guard target is .type_path(n) && n + 1 == path.length else {
-                throw Issue(location = site, code = "unknown_name");
+                throw Issue(location = site, code = "unresolved_value");
             }
-            t = try self.qualified(ctx, resolution, path[..n], site)
+            t = try self.qualified(ctx, resolution, path[..n], site, observe)
                 catch issue { throw issue; };
         }
         _ name = path[path.length - 1];
         if (aggregate.tag_of(ctx, t) != null) {
-            _ item = try self.variant(ctx, resolution, t, name, site) catch issue { throw issue; };
-            guard item is .variant(pattern, value) else { throw Issue(location = site, code = "unknown_name"); }
+            _ item = try self.variant(ctx, resolution, t, name, site, observe) catch issue { throw issue; };
+            guard item is .variant(pattern, value) else { throw Issue(location = site, code = "unresolved_value"); }
             return .variant(pattern, value);
         }
         if aggregate.identity(ctx, t) is .some(owner)
@@ -2693,30 +2877,33 @@ public struct Requests: Movable, Sendable {
             if (header.method.initializes()) { throw Issue(location = site, code = "member_not_value"); }
             return .method(t, name);
         }
-        throw Issue(location = site, code = "unknown_name");
+        throw Issue(location = site, code = "unresolved_value");
     }
 
     @life()
     public async Targets@Issue require(
         self, ir.Context& ctx, members.Resolution& resolution, ir.Attribute[]& path,
-        ir.Location site, ir.Symbol? scope = null
+        ir.Location site, ir.Symbol? scope = null, Fn<Void, ir.RequestObservation>&? observe = null,
+        ir.RequestInput&? wait = null
     ) {
         _ target = try self.lookup(ctx, resolution, path, site, scope) catch issue { throw issue; };
         if target is .constant(header, length) {
-            if (length == path.length && header.method.evaluation == source.Evaluation.storage) {
-                _ decl = try self.signature(ctx, resolution, Candidate(header = header)) catch issue { throw issue; };
-                _ t = func.component(ctx, decl.signature, 0)$.some();
-                if (func.is_pointer(ctx, t)) {
-                    _ binding = try self.storage_binding(ctx, resolution, header, decl.signature, site)
-                        catch issue { throw issue; };
-                    return Targets(direct = Callee.stored_pointer(binding, t));
-                }
+            _ stored = header.method.evaluation == source.Evaluation.storage;
+            if (!stored && length == path.length) { throw Issue(location = site, code = "callee_not_function"); }
+            _ decl = try self.signature(ctx, resolution, Candidate(header = header),
+                wait = wait) catch issue { throw issue; };
+            _ t = func.component(ctx, decl.signature, 0)$.some();
+            if (length == path.length && !func.is_pointer(ctx, t)) {
+                throw Issue(location = site, code = "callee_not_function");
             }
-            throw Issue(location = site, code = "callee_not_function");
+            _ binding = try self.storage_binding(ctx, resolution, header, decl, site, observe)
+                catch issue { throw issue; };
+            return Targets(direct = Callee.storage(binding, t, length));
         }
         if target is .function(header) {
             _ result! = Targets();
-            if self.family(ctx, resolution, header.symbol, site, null, true, result$.mut_ref()) is .some(issue) {
+            if self.family(ctx, resolution, header.symbol, site, null, true, result$.mut_ref(),
+                wait = wait) is .some(issue) {
                 throw issue;
             }
             if (result.candidates.empty()) { throw Issue(location = site, code = "private_access"); }
@@ -2730,13 +2917,14 @@ public struct Requests: Movable, Sendable {
         } else {
             guard target is .type_path(n) else { throw Issue(location = site, code = "unknown_function"); }
             length = n;
-            t = try self.qualified(ctx, resolution, path[..n], site)
+            t = try self.qualified(ctx, resolution, path[..n], site, observe)
                 catch issue { throw issue; };
         }
         if (length < path.length) {
-            if (length + 1 == path.length && aggregate.tag_of(ctx, t) != null) {
-                _ item = try self.variant(ctx, resolution, t, path[length], site) catch issue { throw issue; };
-                return Targets(direct = item);
+            if (length + 1 == path.length) {
+                _ item = try self.variant_call(ctx, resolution, t, path[length], site, observe)
+                    catch issue { throw issue; };
+                if item is .some(value) { return Targets(direct = value); }
             }
             if aggregate.identity(ctx, t) is .some(symbol) && aggregate.applied(ctx, t) != null
                 && resolution.layout(ctx, symbol) == t {
@@ -2745,20 +2933,22 @@ public struct Requests: Movable, Sendable {
                     && self.index.names.header(first) is .some(header) && header.method.initializes()
                     else { throw Issue(location = site, code = "generic_arg_arity_mismatch"); }
                 _ result! = Targets(contextual = symbol);
-                if self.family(ctx, resolution, first, site, null, true, result$.mut_ref()) is .some(issue) {
+                if self.family(ctx, resolution, first, site, null, true, result$.mut_ref(),
+                    wait = wait) is .some(issue) {
                     throw issue;
                 }
                 return result;
             }
-            return self.receiver(ctx, resolution, t, path[length], site, true,
+            return self.receiver(ctx, resolution, t, path[length], site, true, wait = wait,
                 spelling = path[length - 1]);
         }
-        return self.constructor(ctx, resolution, t, site);
+        return self.constructor(ctx, resolution, t, site, wait = wait);
     }
 
     @life()
     public async Targets@Issue constructor(
-        self, ir.Context& ctx, members.Resolution& resolution, ir.Type t, ir.Location site
+        self, ir.Context& ctx, members.Resolution& resolution, ir.Type t, ir.Location site,
+        ir.RequestInput&? wait = null
     ) {
         guard aggregate.identity(ctx, t) is .some(symbol)
             && self.index.aliases.nominals.find(symbol) is .some(def) else {
@@ -2775,18 +2965,60 @@ public struct Requests: Movable, Sendable {
             if generic == null && aggregate.applied(ctx, t) is .some(key) {
                 captured = ctx.attribute(ctx.dialect_of(key), "arguments", ctx.arguments(key)[1..]);
             }
-            if self.family(ctx, resolution, first, site, captured, true, result$.mut_ref()) is .some(issue) {
-                throw issue;
-            }
+            if self.family(ctx, resolution, first, site, captured, true, result$.mut_ref(),
+                wait = wait) is .some(issue) { throw issue; }
         }
         // 与静态方法共用可见性、模式匹配和签名请求。具名构造器不提供隐式字段初始化。
         _ name = source.spelling(ctx, "init");
-        if self.extension_methods(ctx, resolution, t, name, site, true, result$.mut_ref())
+        if self.extension_methods(ctx, resolution, t, name, site, true, result$.mut_ref(), wait = wait)
             is .some(issue) { throw issue; }
         if (!result.candidates.empty()) { return result; }
         if (result.hidden) { throw Issue(location = site, code = "private_access"); }
         if (declared) { throw Issue(location = site, code = "type_constructor_arity_mismatch"); }
         return Targets(direct = Callee.record(t, def.record, external, generic));
+    }
+
+    /// 字面量协议由核心声明的身份决定。
+    ir.Symbol? literal_record(self, ir.Context& ctx, ir.Type t) {
+        guard aggregate.identity(ctx, t) is .some(symbol)
+            && self.index.aliases.nominals.find(symbol) is .some(def)
+            && self.index.names.prelude_module() is .some(core)
+            && self.index.core_trait(ctx, core, "FromStringLiteral") is .some(marker)
+            && constraints.contains(ctx, def.traits.named, .symbol_ref(marker)) else { return null; }
+        return symbol;
+    }
+
+    /// 重载试配与生成共用构造器查询。这里只读取候选并验证约束，选定目标后才提交实例。
+    @life()
+    public async (ir.Attribute, generics.Instance?)?@Issue literal_initializer(
+        self, ir.Context& ctx, members.Resolution& resolution, ir.Type t, ir.Type bytes,
+        ir.Location loc, Fn<Void, ir.RequestObservation>& observe, ir.RequestInput&? wait = null
+    ) {
+        guard self.literal_record(ctx, t) is .some(symbol) else { return null; }
+        _ name = ctx.intern_symbol(symbol, "init")$.some();
+        if (!type_bindings.observe_lookup(ctx, resolution.ops.lookup_key(ctx, name), observe)) {
+            throw Issue(location = loc, code = "stale_function");
+        }
+        _ targets = try self.constructor(ctx, resolution, t, loc, wait = wait) catch issue { throw issue; };
+        for candidate in targets.candidates.slice() {
+            if (!candidate.observe(ctx, resolution, observe)) {
+                throw Issue(location = loc, code = "stale_function");
+            }
+            _ sig = candidate.signature;
+            if (func.arity(ctx, sig) != 2 || func.component(ctx, sig, 2) != bytes
+                || func.requires_unsafe(ctx, sig) || func.is_async(ctx, sig)) { continue; }
+            generics.Instance? binding! = null;
+            if candidate.generic is .some(decl) {
+                guard candidate.receiver_args is .some(args) else { continue; }
+                ir.Type?[1] actuals = [bytes];
+                _ inference! = try applications.infer_arguments(ctx, decl, sig, actuals[..], ctx.arguments(args),
+                    loc, 1) catch issue { throw issue; };
+                binding = try self.probe(ctx, sig, inference$.mut_ref(), loc, 1, null)
+                    catch issue { throw issue; };
+            }
+            return (sig, binding);
+        }
+        throw Issue(location = loc, code = "string_literal_initializer_mismatch");
     }
 
     /// 记录承诺对全部合法实参实现 Trait。方法局部的附加条件不能缩小承诺的范围。
@@ -2826,7 +3058,8 @@ public struct Requests: Movable, Sendable {
         _ d = ctx.dialect(0, "jiang.sema");
         guard types.infer(ctx, d, requirement.method, self.layouts()) is .inferred(contract) else { return null; }
         return func.signature(ctx, func.symbol(ctx, sig)$.some(), types.result, types.inputs.slice(),
-            requires_unsafe = func.requires_unsafe(ctx, sig), link = func.linkage(ctx, sig), contract = contract);
+            requires_unsafe = func.requires_unsafe(ctx, sig), link = func.linkage(ctx, sig), contract = contract,
+            asynchronous = func.is_async(ctx, sig));
     }
 
     Bool implements(
@@ -2840,10 +3073,9 @@ public struct Requests: Movable, Sendable {
         guard resolution.receiver(ctx, symbol) is .some(formal) else { return false; }
         _ items! = list.ArrayList<ir.Replacement>();
         items.add(.type_ref(formal, receiver));
-        if self.index.aliases.implementations.groups.get(provider.index) is .some(group) {
-            guard group.projected(ctx, receiver) is .some(bound) else { return false; }
-            bound.replacements(ctx, items$.mut_ref());
-        } else { self.layouts().bindings(provider).replacements(ctx, items$.mut_ref()); }
+        guard self.index.aliases.implementation_bindings(ctx, provider, receiver) is .some(bindings)
+            else { return false; }
+        bindings.replacements(ctx, items$.mut_ref());
         if actual.generic is .some(decl) {
             _ captured = self.outer_parameters(ctx.scope(implementation)$.some());
             _ outer_count = if captured is .some(key) { ctx.arguments(key).length - 1 } else { 0 };
@@ -2870,13 +3102,18 @@ public struct Requests: Movable, Sendable {
         self, ir.Context& ctx, members.Resolution& resolution, ir.Symbol record,
         ir.Type base, ir.Attribute traits, ir.Location loc
     ) {
-        if (!self.index.aliases.implementations.valid_transfer(ctx, self.index.aliases.lifetimes$.ref(),
-            self.index.names.owner_at(loc), base, traits)) {
-            return Issue(location = loc, code = "sendable_field_requires_sendable");
+        _ transfer = self.index.aliases.implementations.check_transfer(ctx, self.layouts(),
+            self.index.names.owner_at(loc), base, traits);
+        if (!transfer[0]) {
+            ir.Location site! = loc;
+            if transfer[1] is .some(index) && self.index.aliases.nominals.find(record) is .some(def) {
+                site = def.record.field(ctx, index).location(ctx, def.location.source);
+            }
+            return Issue(location = site, code = "sendable_field_requires_sendable");
         }
         _ count = ctx.arguments(traits).length;
         for Int i in 0..count {
-            guard ctx.arguments(traits)[i] is .symbol_ref(parent) else { continue; }
+            _ parent = constraints.trait_symbol(ctx, ctx.arguments(traits)[i])$.some();
             // 核心库无体扩展的 ptr 和 length 由内建派发提供，普通实现仍逐项检查。
             if parent == self.index.aliases.implementations.contiguous
                 && constants.contiguous_element(ctx, base) != null
@@ -2905,7 +3142,7 @@ public struct Requests: Movable, Sendable {
         _ first = self.index.names.definition(ctx, record, ctx.attribute_name(header.method.name));
         ir.Symbol? cursor! = first;
         if first == null && self.index.aliases.implementations.groups.has(record.index)
-            && aggregate.identity(ctx, base) is .some(nominal) {
+            && aggregate.nominal_symbol(ctx, base) is .some(nominal) {
             cursor = self.index.names.definition(ctx, nominal, ctx.attribute_name(header.method.name));
         }
         while cursor is .some(implementation) {
@@ -2938,14 +3175,15 @@ public struct Requests: Movable, Sendable {
 
     async Issue? family(
         self, ir.Context& ctx, members.Resolution& resolution, ir.Symbol first,
-        ir.Location loc, ir.Attribute? captured, Bool type_member, Targets&! result, Int priority = 2
+        ir.Location loc, ir.Attribute? captured, Bool type_member, Targets&! result, Int priority = 2,
+        ir.RequestInput&? wait = null
     ) {
         _ family! = Family(self.index.names$.ref(), first, loc, type_member, captured, priority);
         while true {
             _ pending = try self.collect_ready(ctx, resolution, family$.mut_ref(), result)
                 catch issue { return issue; };
             guard pending is .some(candidate) else { break; }
-            _ decl = try self.wait_signature(ctx, resolution, candidate)
+            _ decl = try self.wait_signature(ctx, resolution, candidate, wait = wait)
                 catch issue { return issue; };
             result.candidates.add(decl);
         }
@@ -2994,7 +3232,7 @@ public struct Requests: Movable, Sendable {
     ) {
         // 只打开实际用作接收者的下一层。递归 Trait 不会在声明处无限展开。
         if parametric.parameter_symbol(ctx, base) is .some(formal) {
-            expand_projection(ctx, resolution, self.index.aliases.lifetimes.formals$.ref(), formal, loc);
+            expand_projection(ctx, resolution, self.index.aliases.lifetimes.formals$.ref(), formal);
         }
         _ projections! = self.layouts().capabilities(ctx, base).projections;
         if parametric.parameter_symbol(ctx, base) is .some(receiver)
@@ -3018,24 +3256,29 @@ public struct Requests: Movable, Sendable {
 
     /// 隐式调用直接绑定核心协议符号。普通同名方法不参与协议选择。
     @life()
-    public async ir.Attribute?@Issue iteration_method(
+    public async ir.Attribute?@Issue protocol_method(
         self, ir.Context& ctx, members.Resolution& resolution, ir.Symbol owner, ir.Type base,
-        IterationMethod method, ir.Location loc, checks.Batch&! batch
+        ProtocolMethod method, ir.Location loc, checks.Batch&! batch,
+        Fn<Void, ir.RequestObservation>&? observe = null, ir.RequestInput&? wait = null
     ) {
         _ protocol = switch method {
+            .equal => self.index.aliases.implementations.equatable,
             .make => self.index.aliases.implementations.sequence,
             .next => self.index.aliases.implementations.iterator,
             .pointer => self.index.aliases.implementations.contiguous,
             .length => self.index.aliases.implementations.contiguous,
         };
         UInt8[]& name = switch method {
+            .equal => "equal",
             .make => "make_iterator", .next => "next", .pointer => "ptr", .length => "length",
         };
         guard protocol is .some(parent)
             && self.index.names.definition(ctx, parent, name) is .some(symbol)
             && self.index.names.header(symbol) is .some(entry) else { return null; }
         _ header = entry$.get();
-        _ candidate = try self.signature(ctx, resolution, Candidate(header = header)) catch issue { throw issue; };
+        _ candidate = try self.signature(ctx, resolution, Candidate(header = header),
+            wait = wait) catch issue { throw issue; };
+        if (!candidate.observe(ctx, resolution, observe)) { throw Issue(location = loc, code = "stale_function"); }
         ir.Parameter[1] arguments = [.type_ref(base)];
         guard candidate.generic is .some(decl)
             && generics.Instance.bind_args(ctx, decl, arguments[..]) is .some(raw) else { return null; }
@@ -3047,10 +3290,17 @@ public struct Requests: Movable, Sendable {
             };
         if (parametric.parameter_symbol(ctx, base) == null) {
             ir.Symbol? provider! = binding.provider(ctx, base, parent);
-            if (provider == null) { provider = aggregate.identity(ctx, base); }
+            if (provider == null) { provider = aggregate.nominal_symbol(ctx, base); }
             guard provider is .some(record) else { return null; }
             if self.require_implementation(ctx, resolution, record, parent, header, loc) is .some(issue) {
                 throw issue;
+            }
+            if observe is .some(record_read) {
+                guard resolution.method(ctx, symbol, record) is .some(actual)
+                    && func.symbol(ctx, actual) is .some(target)
+                    && ctx.shared.read(resolution.ops.signature_key(ctx, target)) is .some(read)
+                    && read.value == actual else { throw Issue(location = loc, code = "stale_function"); }
+                record_read(read);
             }
             return applications.resolve_method(ctx, resolution, self.index.names$.ref(),
                 self.index.aliases.lifetimes$.ref(), symbol, binding.application,
@@ -3062,11 +3312,12 @@ public struct Requests: Movable, Sendable {
 
     async Issue? trait_methods(
         self, ir.Context& ctx, members.Resolution& resolution, ir.Type base, ir.Attribute name,
-        ir.Location loc, Bool type_member, Targets&! result, ir.Attribute set, ir.Symbol? concrete, Int priority
+        ir.Location loc, Bool type_member, Targets&! result, ir.Attribute set, ir.Symbol? concrete, Int priority,
+        ir.RequestInput&? wait = null
     ) {
         _ count = ctx.arguments(set).length;
         for Int i in 0..count {
-            guard ctx.arguments(set)[i] is .symbol_ref(parent) else { continue; }
+            _ parent = constraints.trait_symbol(ctx, ctx.arguments(set)[i])$.some();
             ir.Symbol? cursor! = self.index.names.definition(ctx, parent, ctx.attribute_name(name));
             while cursor is .some(symbol) {
                 cursor = self.index.names.next(symbol);
@@ -3079,7 +3330,7 @@ public struct Requests: Movable, Sendable {
                     guard resolution.method(ctx, symbol, record) is .some(selected)
                         && func.symbol(ctx, selected) == symbol else { continue; }
                 } else if (header.method.is_static != type_member) { continue; }
-                _ candidate = try self.signature(ctx, resolution, Candidate(header = header))
+                _ candidate = try self.signature(ctx, resolution, Candidate(header = header), wait = wait)
                     catch issue { return issue; };
                 if concrete == null && self.duplicate_requirement(ctx, result, candidate) { continue; }
                 _ signature = try self.requirement_signature(ctx, resolution, base, candidate, loc)
@@ -3093,7 +3344,7 @@ public struct Requests: Movable, Sendable {
 
     async Issue? extension_methods(
         self, ir.Context& ctx, members.Resolution& resolution, ir.Type base, ir.Attribute name,
-        ir.Location loc, Bool type_member, Targets&! result,
+        ir.Location loc, Bool type_member, Targets&! result, ir.RequestInput&? wait = null,
         ir.Attribute? spelling = null
     ) {
         if (self.index.aliases.implementations.groups.empty()) { return null; }
@@ -3115,11 +3366,12 @@ public struct Requests: Movable, Sendable {
             } else if (pattern != base) { continue; }
             _ priority = if group.generic == null { 1 } else { 0 };
             if method is .some(first) && self.index.names.header(first) != null {
-                if self.family(ctx, resolution, first, loc, captured, type_member, result, priority)
+                if self.family(ctx, resolution, first, loc, captured, type_member, result, priority, wait = wait)
                     is .some(issue) { return issue; }
             }
             if group.traits.named is .some(set) {
-                if self.trait_methods(ctx, resolution, base, name, loc, type_member, result, set, scope, priority)
+                if self.trait_methods(ctx, resolution, base, name, loc, type_member, result, set, scope, priority,
+                    wait = wait)
                     is .some(issue) { return issue; }
             }
         }
@@ -3138,10 +3390,10 @@ public struct Requests: Movable, Sendable {
     @life()
     public async Targets@Issue receiver(
         self, ir.Context& ctx, members.Resolution& resolution, ir.Type base,
-        ir.Attribute name, ir.Location loc, Bool type_member = false,
+        ir.Attribute name, ir.Location loc, Bool type_member = false, ir.RequestInput&? wait = null,
         ir.Attribute? spelling = null
     ) {
-        _ concrete = aggregate.identity(ctx, base);
+        _ concrete = aggregate.nominal_symbol(ctx, base);
         _ result! = Targets();
         if concrete is .some(record) {
             if self.index.names.definition(ctx, record, ctx.attribute_name(name)) is .some(first)
@@ -3150,19 +3402,20 @@ public struct Requests: Movable, Sendable {
                 if aggregate.applied(ctx, base) is .some(key) {
                     captured = ctx.attribute(ctx.dialect_of(key), "arguments", ctx.arguments(key)[1..]);
                 }
-                if self.family(ctx, resolution, first, loc, captured, type_member, result$.mut_ref())
+                if self.family(ctx, resolution, first, loc, captured, type_member, result$.mut_ref(), wait = wait)
                     is .some(issue) { throw issue; }
             }
         }
         if self.extension_methods(ctx, resolution, base, name, loc, type_member, result$.mut_ref(),
-            spelling = spelling) is .some(issue) { throw issue; }
+            wait = wait, spelling = spelling) is .some(issue) { throw issue; }
         if result.candidates.empty() && mem.Slice.decode(ctx, base) is .some(view) {
             _ shared = mem.Slice(element = view.element, writable = false, sentinel = view.sentinel).type_of(ctx);
             if shared != base && self.extension_methods(ctx, resolution, shared, name, loc, type_member,
-                result$.mut_ref()) is .some(issue) { throw issue; }
+                result$.mut_ref(), wait = wait) is .some(issue) { throw issue; }
         }
         if self.layouts().capabilities(ctx, base).named is .some(set) {
-            if self.trait_methods(ctx, resolution, base, name, loc, type_member, result$.mut_ref(), set, concrete, 2)
+            if self.trait_methods(ctx, resolution, base, name, loc, type_member, result$.mut_ref(), set, concrete, 2,
+                wait = wait)
                 is .some(issue) { throw issue; }
         }
         if (result.candidates.empty()) {
@@ -3224,11 +3477,11 @@ public struct Requests: Movable, Sendable {
 
     @life()
     async Declaration@Issue signature(
-        self, ir.Context& ctx, members.Resolution& resolution, Candidate candidate
+        self, ir.Context& ctx, members.Resolution& resolution, Candidate candidate, ir.RequestInput&? wait = null
     ) {
         _ ready = try self.try_signature(ctx, resolution, candidate) catch issue { throw issue; };
         if ready is .some(decl) { return decl; }
-        return try self.wait_signature(ctx, resolution, candidate)
+        return try self.wait_signature(ctx, resolution, candidate, wait = wait)
             catch issue { throw issue; };
     }
 
@@ -3236,10 +3489,19 @@ public struct Requests: Movable, Sendable {
     /// 让本任务取得自己的依赖或诊断。若已有新生产者，继续挂起，保留已完成的重载与函数体。
     @life()
     async Declaration@Issue wait_signature(
-        self, ir.Context& ctx, members.Resolution& resolution, Candidate candidate
+        self, ir.Context& ctx, members.Resolution& resolution, Candidate candidate, ir.RequestInput&? wait = null
     ) {
         while true {
-            if candidate.read(ctx, resolution.ops, resolution.shared$.ref()) is .some(decl) { return decl; }
+            _ key = resolution.ops.signature_key(ctx, candidate.symbol());
+            _ claim = if wait is .some(request) { request(key) } else { ctx.shared.observe(key) };
+            if claim is .ready(value) && candidate.bind(ctx, value) is .some(decl) { return decl; }
+            _ site = candidate.header.location;
+            if claim is .cycle { throw Issue(location = site, code = "comptime_dependency_cycle"); }
+            if wait != null && claim is .failed { throw Issue(location = site, code = "stale_function"); }
+            if claim is .busy {
+                _ pending = Demand(symbol = candidate.symbol(), site = site, signature = true);
+                throw Issue(location = site, code = "signature_unavailable", dependency = pending);
+            }
             coroutine.check_cancelled();
             _ retry = try self.try_signature(ctx, resolution, candidate) catch issue { throw issue; };
             if retry is .some(decl) { return decl; }
@@ -3255,7 +3517,7 @@ public struct Requests: Movable, Sendable {
     ) {
         _ header = candidate.header;
         ir.RequestClaim claim = if published is .some(value) { .ready(value) } else {
-            resolution.shared.try_request(resolution.ops.signature_key(ctx, header.symbol))
+            ctx.shared.try_request(resolution.ops.signature_key(ctx, header.symbol))
         };
         if claim is .busy { return null; }
         if claim is .ready(value) && candidate.bind(ctx, value) is .some(decl) { return decl; }
@@ -3270,9 +3532,9 @@ public struct Requests: Movable, Sendable {
     public ir.Attribute?@Issue produce_signature(
         self, ir.Context& ctx, members.Resolution& resolution, ir.Symbol symbol, ir.RequestAttempt ticket
     ) {
-        guard resolution.shared.active(ticket, resolution.ops.signature_key(ctx, symbol)) else { return null; }
+        guard ctx.shared.active(ticket, resolution.ops.signature_key(ctx, symbol)) else { return null; }
         guard self.index.names.header(symbol) is .some(header) else {
-            resolution.shared.finish(ticket, null);
+            ctx.shared.finish(ticket, null);
             return null;
         }
         return try self.produce(ctx, resolution, header$.get(), ticket) catch issue { throw issue; };
@@ -3282,7 +3544,7 @@ public struct Requests: Movable, Sendable {
         self, ir.Context& ctx, members.Resolution& resolution, Header header, ir.RequestAttempt ticket
     ) {
         return try self.resolve_signature(ctx, resolution, header, ticket) catch issue {
-            resolution.shared.finish(ticket, null);
+            ctx.shared.finish(ticket, null);
             throw issue;
         };
     }
@@ -3290,48 +3552,94 @@ public struct Requests: Movable, Sendable {
     ir.Attribute@Issue resolve_signature(
         self, ir.Context& ctx, members.Resolution& resolution, Header header, ir.RequestAttempt ticket
     ) {
+        if header.intrinsic() && !self.coroutine_intrinsic(ctx, header) {
+            guard self.index.atomic_file is .some(file) && header.location.source == file
+                && header.atomic(ctx) != null else {
+                throw Issue(location = header.location, code = "unsupported_builtin");
+            }
+        }
         source.Entry? role! = header.method.entry;
         if (self.index.names.selected_entry() == header.symbol) { role = source.Entry.main; }
-        _ prepared = try resolution.with_declarations<SignatureSlot@Issue>({ [ctx, header] data =>
-            return try Self.signature_slot(ctx, data, header) catch issue { throw issue; };
+        _ prepared = try resolution.with_declarations<SignatureSlot@Issue>({ [ctx, header, role] data =>
+            return try Self.signature_slot(ctx, data, header, role != null) catch issue { throw issue; };
         }) catch issue { throw issue; };
+        // 接收者、参数和结果共用布局读取。图中已有签名也须重新关联当前请求表中的版本。
+        _ reads! = list.ArrayList<ir.RequestObservation>();
+        Fn<Void, ir.RequestObservation> observe = { [ref! reads] read => read.record(reads); };
+        _ receiver = try self.prepare_receiver(ctx, resolution, header, observe$.ref()) catch issue { throw issue; };
+        _ types! = try self.prepare_types(ctx, resolution, header, receiver, role, observe)
+            catch issue { throw issue; };
+        _ d = ctx.signature(resolution.ops.request).dialect;
         switch prepared {
             .cached(value) => {
-                if resolution.shared.finish(ticket, value) { return value; }
+                // 图锁外重建读取，不能把与当前布局不符的旧签名当成新结果。
+                if !reads.empty() {
+                    if types.infer(ctx, d, header.method, self.layouts()) is .invalid(reason) {
+                        throw Issue(location = header.location, code = contracts.diagnostic(reason));
+                    }
+                    if func.component(ctx, value, 0) != types.result || func.arity(ctx, value) != types.inputs.len() {
+                        throw Issue(location = header.location, code = "signature_unavailable");
+                    }
+                    for Int i in 0..types.inputs.len() {
+                        if func.component(ctx, value, i + 1) != types.inputs.get(i) {
+                            throw Issue(location = header.location, code = "signature_unavailable");
+                        }
+                    }
+                }
+                if ctx.shared.publish(ticket, value, reads.slice()) != null { return value; }
             },
             .build(op) => {
-                // 图锁只覆盖声明槽和外部链接的访问。参数、结果和契约由当前生产者计算。
-                _ receiver = try self.prepare_receiver(ctx, resolution, header) catch issue { throw issue; };
-                _ types! = try self.prepare_types(ctx, resolution, header, receiver, role) catch issue { throw issue; };
                 ir.Attribute? prior! = null;
                 if header.link_name(ctx) is .some(name) {
                     prior = resolution.with_declarations<ir.Attribute?>({ [ctx, name] data =>
                         data.graph.external_signature(ctx, name)
                     });
                 }
-                _ d = ctx.signature(resolution.ops.request).dialect;
                 _ update = try self.define_signature(ctx, d, header, op, types$.mut_ref(), receiver, role, prior)
                     catch issue { throw issue; };
-                if resolution.commit_signature(ctx, ticket, update) { return update.signature; }
+                if resolution.commit_signature(ctx, ticket, update, reads.slice()) { return update.signature; }
             },
         }
         throw Issue(location = header.location, code = "signature_unavailable");
     }
 
+    /// 先核对定义文件与声明形式。别名转发和用户的同名实现均按实际绑定的声明判断。
+    Bool coroutine_intrinsic(self, ir.Context& ctx, Header header) {
+        guard self.index.coroutine_file is .some(file) && header.location.source == file else { return false; }
+        _ method = header.method;
+        _ name = ctx.attribute_name(method.name);
+        if method.container is .some(owner) {
+            return method.form == .prototype && string.equal(ctx.attribute_name(owner), "Continuation")
+                && (string.equal(name, "on_cancel") || string.equal(name, "resume"));
+        }
+        if (method.form != .builtin) { return false; }
+        if (string.equal(name, "coroutine_sync")) { return method.async_attr == null; }
+        return method.async_attr != null && (string.equal(name, "coroutine_suspend")
+            || string.equal(name, "coroutine_check_cancelled"));
+    }
+
     @life()
-    SignatureSlot@Issue signature_slot(ir.Context& ctx, members.Declarations&! resolution, Header header) {
+    SignatureSlot@Issue signature_slot(
+        ir.Context& ctx, members.Declarations&! resolution, Header header, Bool entry
+    ) {
         _ method = header.method;
         _ loc = header.location;
-        // 声明发现只登记语义事实。请求签名时禁止将尚未实现的调用约定当成普通函数。
-        if (method.async_attr != null) { throw Issue(location = loc, code = "unsupported_async_function"); }
-        if (method.form == .builtin || (method.form == .prototype && method.container != null
-            && header.requirement == null)) { throw Issue(location = loc, code = "unsupported_builtin"); }
+        // 带域和上下文的调用需要先解析真实的执行域，不能丢弃选项。
+        if method.async_attr is .some(effect) {
+            if (method.form != .definition && method.form != .builtin
+                || !(method.kind is .function) || header.link_name(ctx) != null
+                || ctx.arguments(effect)[0] is .attribute(_) || ctx.arguments(effect)[1] is .attribute(_)) {
+                throw Issue(location = loc, code = "unsupported_async_function");
+            }
+        }
         ir.Operation op;
         _ ops = resolution.graph.ops;
         if resolution.graph.lookup(ctx, header.symbol) is .some(existing) {
             if ops.signature(ctx, resolution.graph.body$.ref(), existing, header.symbol) is .some(value) {
-                // 分析缓存重建只发布已有属性，不能重复生成入口和链接记录。
-                return .cached(value);
+                // 恢复索引后请求表已清空，图中的旧签名可能错过后续别名改绑。
+                // 共享链接或接口签名仍须核对原契约，独立签名在原槽重新生产。
+                if (header.link_name(ctx) != null || header.requirement != null) { return .cached(value); }
+                assert(resolution.graph.reopen_signature(ctx, header, entry));
             }
             if (resolution.graph.body.name(existing) != ops.request) {
                 throw Issue(location = loc, code = "signature_unavailable");
@@ -3348,7 +3656,9 @@ public struct Requests: Movable, Sendable {
 
     /// 接收者与签名一起发布。准备期间的 Self 只用于当前声明，包括静态方法和默认实参。
     @life()
-    ir.Type?@Issue prepare_receiver(self, ir.Context& ctx, members.Resolution& resolution, Header header) {
+    ir.Type?@Issue prepare_receiver(
+        self, ir.Context& ctx, members.Resolution& resolution, Header header, Fn<Void, ir.RequestObservation>& observe
+    ) {
         guard header.method.container is .some(container) else { return null; }
         if (header.requirement != null) {
             _ formal = self.index.names.parameter(ctx, header.symbol, "Self")$.some();
@@ -3369,7 +3679,7 @@ public struct Requests: Movable, Sendable {
             }
         } else {
             pattern = try self.index.aliases.require(ctx, resolution, self.index.names$.ref(), container,
-                header.location) catch issue { throw issue; };
+                header.location, observe) catch issue { throw issue; };
         }
         _ actual = try self.method_base(ctx, pattern, header) catch issue { throw issue; };
         if (bare) { return constants.unsized_array(ctx, actual); }
@@ -3379,7 +3689,7 @@ public struct Requests: Movable, Sendable {
     @life()
     contracts.SignatureTypes@Issue prepare_types(
         self, ir.Context& ctx, members.Resolution& resolution, Header header, ir.Type? receiver,
-        source.Entry? role
+        source.Entry? role, Fn<Void, ir.RequestObservation> observe
     ) {
         _ method = header.method;
         _ loc = header.location;
@@ -3387,10 +3697,14 @@ public struct Requests: Movable, Sendable {
         ir.Type result;
         if method.result is .some(annotation) {
             result = try self.index.aliases.resolve(ctx, resolution, self.index.names$.ref(),
-                annotation, loc, scope = scope, self_type = receiver) catch error { throw error; };
+                annotation, loc, scope = scope, self_type = receiver, observe = observe$.ref(), result_position = true)
+                catch error { throw error; };
         } else {
             _ d = func.dialect(ctx);
             result = ctx.intern_type(d, "unit");
+        }
+        if (coroutines.task_result(ctx, result) != null) {
+            throw Issue(location = loc, code = "task_type_not_body_local");
         }
         if (role == source.Entry.main) {
             _ d = func.dialect(ctx);
@@ -3421,7 +3735,11 @@ public struct Requests: Movable, Sendable {
                 && (param.initializer is .absent || param.initializer is .expression(_))
                 else { throw Issue(location = loc, code = "unsupported_parameter"); }
             _ t = try self.index.aliases.resolve(ctx, resolution, self.index.names$.ref(),
-                annotation, loc, scope = scope, self_type = receiver) catch error { throw error; };
+                annotation, loc, scope = scope, self_type = receiver, observe = observe$.ref())
+                catch error { throw error; };
+            if (coroutines.task_result(ctx, t) != null) {
+                throw Issue(location = loc, code = "task_type_not_body_local");
+            }
             if (i == 0 && method.container != null && !method.is_static) {
                 _ base = receiver$.some();
                 if constants.unsized_view(ctx, base) is .some(view) {

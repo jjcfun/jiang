@@ -4,8 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export BOOTSTRAP_RELEASE_VERSION="${BOOTSTRAP_RELEASE_VERSION:-0.7.0-bootstrap}"
 export BOOTSTRAP_BIN="${BOOTSTRAP_BIN:-$PWD/build/rebuild-0.7/bootstrap/bin/jiangc.next}"
-BUILD_DIR="${BUILD_DIR:-$PWD/build/rebuild-0.7/dev}"
-export JIANGC="$BUILD_DIR/bin/jiangc"
+BUILD_DIR="${BUILD_DIR:-$PWD/build}"
+export JIANGC="${JIANGC:-$BUILD_DIR/bin/jiangc.next}"
 export TEST_WORK_ROOT="$BUILD_DIR/direct"
 mkdir -p "$TEST_WORK_ROOT"
 work="$(mktemp -d "$TEST_WORK_ROOT/frontend.XXXXXX")"
@@ -16,15 +16,12 @@ if [ "$(uname -s)" = Darwin ]; then jiang_ensure_build_helper; fi
 check_isolated_frontend() (
   isolated="$work/isolated"
   mkdir "$isolated"
-  tar --exclude=src/compiler/syntax \
-    --exclude=src/compiler/context.jiang \
-    -cf - package.jiang src/compiler src/std src/lang/doc/scan.jiang | tar -xf - -C "$isolated"
+  tar -cf - package.jiang src/std src/lang/{doc/scan,package/convert}.jiang \
+    src/compiler/{jiangc,core,source,diagnostic,build/sdk,driver/cli,source/store}.jiang \
+    src/compiler/diagnostic/{reporter,source_map}.jiang \
+    src/compiler/{core,dialect,ir,lexical,pipeline,runtime,support,system} | tar -xf - -C "$isolated"
   cd "$isolated"
-  test ! -e src/compiler/syntax
-  test ! -e src/compiler/rebuild/queries.jiang
-  test ! -e src/compiler/rebuild/names.jiang
-  test ! -e src/compiler/rebuild/modules.jiang
-  "$BOOTSTRAP_BIN" --check src/compiler/rebuild.jiang
+  "$BOOTSTRAP_BIN" --check src/compiler/jiangc.jiang
 )
 
 if [ "${TEST_JOBS:-}" = 1 ]; then
@@ -749,6 +746,14 @@ test "$(grep -c ' = internal global ' "$work/globals.ll")" -eq 1
 grep -F ' = internal constant ptr getelementptr' "$work/globals.ll" >/dev/null
 "$JIANGC" --dump-core --function main -o "$work/globals.core" test/rebuild/run/static_init.jiang
 grep -F 'core.mem.address_of' "$work/globals.core" >/dev/null
+# 退出时全部直接任务先收到取消，再逐个收尾，最后才可以析构共同作用域内的值。
+"$JIANGC" --dump-sema --function pair -o "$work/children.sema" test/rebuild/check/task_exit_order.jiang
+awk '
+  / = jiang[.]coroutine[.]cancel[(]/ { if (joined || dropped) exit 1; cancelled++ }
+  / = jiang[.]coroutine[.]join[(]/ { if (cancelled != 2 || dropped) exit 1; joined++ }
+  /jiang[.]ownership[.]drop[(].*@Marker::@deinit/ { if (joined != 2) exit 1; dropped++ }
+  END { if (cancelled != 2 || joined != 2 || dropped != 1) exit 1 }
+' "$work/children.sema"
 # 析构保留在所有权方言，到 Core 后才成为调用。单独选择入口仍要解析隐式依赖。
 "$JIANGC" --dump-sema -o "$work/drop.sema" test/rebuild/run/direct_ir_deinit_order.jiang
 test "$(grep -c 'jiang.ownership.drop(' "$work/drop.sema")" -eq 6

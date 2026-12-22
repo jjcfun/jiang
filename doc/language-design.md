@@ -345,6 +345,15 @@ Jiang 对共享引用和唯一可变引用执行静态 borrow check，并同时�
 也会参与字面量类型检查，例如 `T[]& value = [...]` 会先完成元素检查，但随后因为引用了
 临时 storage 而被 ownership/lifetime 检查拒绝。
 
+对拥有切片 `T[]^` 的局部变量和字段，`$.ref()` 借出 `T[]&`，`$.mut_ref()` 从可写位置借出
+`T[]&!`。两者都保留已有的哨兵保证。视图借用原缓冲区，在最后一次使用视图之前不能移动、
+替换或释放拥有者。借用一个字段仍允许访问互不重叠的其他字段。
+
+在 `unsafe` 中，`p[0..n]$.as(T[]^)` 将可写裸指针 `T*!` 的分配交给拥有切片。只接管从零开始的
+直接裸指针区间，不能借此更换元素类型。调用者须保证指针指向可释放的独占分配起点、前 `n` 项
+已初始化，且没有遗漏的待析构元素。若目标带哨兵，末尾还须有对应的已初始化哨兵。无哨兵的空切片
+可接管空指针。转移后原指针及其别名不得再被使用或释放。
+
 标准库 `Vector<T>.slice()` 返回借用 view；`Vector<T>.into_slice(Self self)` 消耗 receiver，
 并把 initialized 区间转移为 owning `T[]^`。
 
@@ -493,6 +502,9 @@ implicit copy / Movable 规则：
 - `!Movable` 值不能按值传参、返回、赋给新 place、捕获、`$.move()` 或 `$.forget()`；它必须
   直接初始化到最终 place，并一直保留到该 place 析构。直接 `Task<T>` 和 `Mutex<T>` 使用这一规则
   保持地址稳定。
+- 同步内部函数直接返回固定地址记录的初始化方法调用时，调用方提供最终存储。转发工厂调用也沿用
+  同一个结果位置。构造和析构使用同一地址，调用方负责清理。具名对象、字段打包产生的值和普通
+  按值实参仍遵守移动限制。直接 `Task<T>` 不适用此规则。
 - `Copyable` 继承 `Movable`，决定普通值使用是复制还是移动。整数、浮点、Bool、Char、enum、
   shared reference、raw pointer 和 RawFn 默认 Copyable。
 - `T&!` 是唯一 capability，不能自由复制成两个可同时使用的引用；按值传播必须转移它，
@@ -751,6 +763,11 @@ Task cancellation 不复用 panic。
 - `Type$.alloc()`：分配一个未初始化元素，返回 `Type*!`。
 - `Type$.alloc(n)`：分配 `n` 个未初始化元素，返回 `Type*!`。
 
+分配需要确定元素的大小和对齐。此时尚未写入元素，因此允许为内部含有借用的类型预留空间。
+读写这类元素需要能追踪来源的存储，例如以非空 `@life(...)` 绑定到区域的指针字段。
+将字段绑定为同一元素类型的局部指针时，显式标注与推导都保留元素来源。可以收窄指向权限，
+不能扩大权限，也不能借普通裸指针形参绕过来源检查。
+
 `Type$.alloc(n)` 要求 `n >= 0`。元素数量、sentinel slot 或 byte size 计算溢出，以及底层 allocator 对
 非零大小返回 null，都会立即 trap。allocation failure 不可恢复，不执行 unwind，也不保证析构；需要
 可恢复资源上限的 API 必须在调用 allocation 前自行验证业务限制，而不能把 OOM 当作 errorable 结果。
@@ -828,6 +845,10 @@ const generic 参数的 canonical 约束语法是 `@where(K: const Type)`，例�
 同一名字空间内重复声明仍报 `duplicate_def`。前置 `@where(T: const Int)` 按名字约束所有同名形参，
 无法区分两个裸 `T`。要分别声明类型和值，应在值形参上写出 `T: const Int`。
 同名时，Trait 约束查类型，`==` 和 `!=` 优先查常量形参。
+
+带位置类型实参的 Trait 以声明和按顺序解析的实参共同标识。同一类型可以同时实现
+`Allows<Func>` 和 `Allows<Arith>`。在继承、泛型转发和扩展选择时，先代入调用处的类型，
+再逐项检查约束。类型别名指向同一类型时得到同一个约束。负约束只排除指定的实例。
 
 函数的 `@where(N == quantity)` 和 `@where(N != quantity)` 按调用实例中的常量绑定检查。
 对于 `N: const T`，声明阶段保留具名常量自身的类型。调用确定 `T` 后，等式要求类型和值都匹配。
@@ -1512,6 +1533,10 @@ Domain 类型参数加入 `Task<T>`。
 调用返回后借用结束，结果不携带 Domain lifetime，也不需要为 Executor 建立 execution lease。
 `make_executor` 的结果必须自包含，不能保存对 Domain receiver 或其配置字段的引用。
 
+直接尾随闭包返回借用时，`coroutine.sync` 的结果继承各返回路径实际转发的借用来源。
+仅在闭包中读取其他捕获不会延长它们的借用。闭包环境自身和按值捕获的副本不能作为返回引用的存储。
+从独占引用建立的共享重借用若被返回，父引用保持冻结直到该重借用最后一次使用。
+
 普通 Domain 当前可以放在 local、参数、返回值、aggregate 字段和 generic value 中，
 不能直接放入 global storage。长期全局身份应使用 canonical `const` Domain binding。
 命名 `const` Domain 具有稳定的程序级 identity，调度开销低于普通 runtime Domain；长期共享身份
@@ -1528,7 +1553,10 @@ contract。Domain 的 `.serial`
 跨线程共享简单标量状态使用 `Atomic<T>`。`get()`、`set()`、`get_and_set()` 和
 `compare_and_set()` 默认使用 sequential order；同名重载接受 `MemoryOrder.relaxed`、`acquire`、
 `release`、`acquire_release` 或 `sequential` 中对该操作合法的顺序。Atomic 只支持后端保证 lock-free
-的整数、Bool 和 raw pointer 标量；它是显式内部可变性入口，写操作不要求外部 binding 带 `!`。
+的整数、Bool 和 raw pointer 标量。核心 `AtomicValue` 的实现由工具链的原子存储模块提供。
+用户可以在泛型约束中引用它，但不能直接、通过别名或继承其他 Trait 为类型添加这项能力。
+`Atomic<T>` 可以跨 Domain 传递，原子指针的传递不赋予所指对象跨域能力，也不延长对象寿命。
+Atomic 是显式内部可变性入口，写操作不要求外部 binding 带 `!`。
 
 同步临界区使用 `Mutex<T>.with_lock<R>(Fn<R, T&!>)`。Mutex 将 lock 与受保护值绑定，只在同步
 callback 期间提供 `T&!`，callback 返回后自动解锁。公开 API 不提供 guard，锁的作用域只能由
@@ -1672,6 +1700,9 @@ trait Indexable {
 - 同名函数和同名方法允许 overload；参数数量、参数类型或默认参数可接受范围必须
   能区分调用。
 - `extend Type: Trait { ... }` 当前做基础 conformance 检查：trait 必须存在，required method 必须有同名、同参数、同返回类型实现。
+- 公开 Trait 的方法要求和默认方法随 Trait 一同公开，可省略 `public`，不能标注 `private`。
+- 0.7 要求公开 Trait 的实现方法显式标注 `public`。类型定义体和 `extend` 中的实现均适用，
+  即使实现类型只在模块内使用。0.6.1 接受的未标注实现迁移时需要补上 `public`。
 - `Hashable` 继承 `Equatable`；可作为 hash key 的类型必须同时定义 hash 和相等比较。
 - `Movable`、`Copyable`、`Mutable`、`Sendable`、`Domain`、`Contiguous`、`Hashable`、
   `Equatable` 等属于 compiler core trait。std prelude 只导出同一个 DefId；即使后续启用 no-std，
@@ -1787,7 +1818,9 @@ switch value {
 `.some(n)` 和 `.some(_)` 都覆盖所有有值输入，随后再次匹配 `.some` 是编译错误。
 `.some(left, right)` 展开一层元组载荷，元素本身仍可使用嵌套模式。
 
-可选链在空值时跳过成员访问及调用实参。若成员结果已是可选值，沿用已有的可选层数。
+从 0.7 起，可选链 `?.`、`?[` 和 `?$.` 的接收者必须是可选类型。0.6.1 会忽略非可选接收者上的问号。
+空值会跳过访问、下标表达式和调用实参的求值。若结果已是可选值，沿用已有的可选层数。
+裸指针 `T*` 和 `T*!` 不是可选类型。`T*?` 的可选链只检查外层可选值，仍须遵守裸指针的访问条件。
 将 `T?` 赋给 `T??` 时装入一层，保留内部空值。`null` 字面量直接构造目标类型的外层空值。
 
 目标设计偏向显式 optional handling。是否支持 `x == null` / `x != null`

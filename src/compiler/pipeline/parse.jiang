@@ -1,0 +1,2999 @@
+#doc(module)
+    普通源码直接构造语法操作。解析完成后即可释放 token 与词法符号，不把解析器状态传给转换。
+#end
+
+import std;
+alias ir = import "../ir";
+alias syntax = import "../dialect/jiang/syntax";
+alias docs = import "../../lang/doc/scan.jiang";
+alias string = import "../support/string.jiang";
+alias unicode = import "../support/unicode.jiang";
+alias scanner = import "../lexical/tokenizer.jiang";
+alias source = import "../source.jiang";
+alias interner = import "../lexical/interner.jiang";
+alias diagnostic = import "../diagnostic.jiang";
+alias list = import "../support/list.jiang";
+alias package_syntax = import "../../lang/package/convert.jiang";
+alias small = import "../support/small_vector.jiang";
+alias keyword = import "../lexical/keyword.jiang";
+alias Token = std.jiang.Token<std.jiang.TokenKind>;
+
+@region(a)
+public struct Parser: Movable {
+    @life(a)
+    Token[]& tokens;
+    @life(a)
+    public interner.SymbolStore& symbols;
+    @life(a)
+    diagnostic.DiagnosticStore&! diagnostics;
+    source.SourceId file;
+    public syntax.FunctionOps ops;
+    Int cursor! = 0;
+    Int next_default! = 0;
+    Bool split_gt! = false;
+
+    public Token peek(self, Int offset = 0) {
+        if (self.split_gt && offset == 0) {
+            return Token(.gt(), std.jiang.syntax.Span(self.tokens[self.cursor].span.start + 1, 1));
+        }
+        _ n = self.cursor + offset;
+        return self.tokens[if n < self.tokens.length { n } else { self.tokens.length - 1 }];
+    }
+
+    // 仅在类型实参尾部拆分 >>，表达式仍保留原始词法单元。
+    Int? close_arguments(Self&! self) {
+        _ tok = self.peek();
+        if tok.kind is .gt_gt {
+            self.split_gt = true;
+            return tok.span.start + 1;
+        }
+        if !(tok.kind is .gt) { return null; }
+        self.split_gt = false;
+        self.cursor += 1;
+        return tok.span.end();
+    }
+
+    public ir.Location location(self, Token tok) {
+        return ir.Location(source = self.file.to_index(), start = tok.span.start, length = tok.span.length);
+    }
+
+    public Void advance(Self&! self) { self.cursor += 1; }
+
+    public Bool fail(Self&! self, UInt8[]& code, ir.Location? site = null) {
+        _ span = if site is .some(loc) { std.jiang.syntax.Span(loc.start, loc.length) } else { self.peek().span };
+        self.diagnostics.add(diagnostic.Diagnostic(.error, .parser, diagnostic.DiagnosticCode(code),
+            diagnostic.SourceRange(self.file, span), code));
+        return false;
+    }
+
+    public Bool eat(Self&! self, std.jiang.TokenKind kind) {
+        if (!self.peek().kind.same_case(kind)) { return false; }
+        self.cursor += 1;
+        return true;
+    }
+
+    Bool at_keyword(self, keyword.Keyword key, Int offset = 0) {
+        guard self.peek(offset).kind is .ident(id) else { return false; }
+        return self.symbols.keyword(id) == key;
+    }
+
+    ir.Attribute? name(Self&! self, ir.Context& ctx, Bool external = false) {
+        _ kind = self.peek().kind;
+        if external && kind is .escaped_ident(id) {
+            self.cursor += 1;
+            return syntax.spelling(ctx, self.symbols.text(id));
+        }
+        if kind is .ident(id) {
+            if self.symbols.keyword(id) is .some(key) && keyword.keyword_identifier_role(key) != .contextual {
+                self.fail("expected_identifier");
+                return null;
+            }
+            self.cursor += 1;
+            return syntax.spelling(ctx, self.symbols.text(id));
+        }
+        self.fail("expected_identifier");
+        return null;
+    }
+
+    ir.Attribute? type_path(Self&! self, ir.Context& ctx, UInt8[]& tag) {
+        _ parts! = small.SmallVector<ir.Parameter>();
+        while true {
+            guard self.name(ctx) is .some(label) else { return null; }
+            parts.add(.attribute(label));
+            if (!self.eat(.dot())) { break; }
+        }
+        return ctx.attribute(syntax.dialect(ctx), tag, parts.slice());
+    }
+
+    ir.Attribute? annotation(Self&! self, ir.Context& ctx, Int depth = 0) {
+        guard self.layered_type(ctx, depth) is .some(t) else { return null; }
+        if !(self.peek().kind is .at) { return t; }
+        if (!self.error_separator(0)) {
+            _ gap = self.tokens[self.cursor - 1].span.end() != self.peek().span.start;
+            self.fail("unexpected_trivia", self.location(self.peek(if gap { 0 } else { 1 })));
+            return null;
+        }
+        self.cursor += 1;
+        _ site = self.location(self.peek());
+        guard self.annotation(ctx, depth + 1) is .some(error_type) else { return null; }
+        if self.peek().kind is .bang {
+            self.fail("invalid_errorable_error_type_suffix", site);
+            return null;
+        }
+        ir.Parameter[2] parts = [.attribute(t), .attribute(error_type)];
+        return ctx.attribute(syntax.dialect(ctx), "error_union", parts[..]);
+    }
+
+    ir.Attribute? layered_type(Self&! self, ir.Context& ctx, Int depth) {
+        guard self.base_type(ctx, depth) is .some(base) else { return null; }
+        _ next = self.peek().kind;
+        if !(next is .amp || next is .star || next is .caret || next is .left_bracket
+            || next is .question || next is .question_question || next is .question_dot) { return base; }
+        _ layers! = small.SmallVector<ir.Parameter>();
+        layers.add(.attribute(base));
+        while true {
+            if (self.eat(.left_bracket())) {
+                syntax.Dimension? count! = null;
+                _ tok = self.peek();
+                if (self.eat(.underscore())) {
+                    count = syntax.Dimension(kind = .inferred, text = syntax.spelling(ctx, "_"),
+                        start = tok.span.start, length = tok.span.length);
+                } else if tok.kind is .int_lit(id) {
+                    count = syntax.Dimension(kind = .int_lit, text = syntax.spelling(ctx, self.symbols.text(id)),
+                        start = tok.span.start, length = tok.span.length);
+                    self.cursor += 1;
+                } else if tok.kind is .ident(id) {
+                    count = syntax.Dimension(kind = .const_name, text = syntax.spelling(ctx, self.symbols.text(id)),
+                        start = tok.span.start, length = tok.span.length);
+                    self.cursor += 1;
+                }
+                syntax.Dimension? tail! = null;
+                if (self.eat(.colon())) {
+                    _ value = self.peek();
+                    if value.kind is .int_lit(id) {
+                        tail = syntax.Dimension(kind = .int_lit, text = syntax.spelling(ctx, self.symbols.text(id)),
+                            start = value.span.start, length = value.span.length);
+                    } else if value.kind is .single_quoted(id) {
+                        tail = syntax.Dimension(kind = .char_value, text = syntax.spelling(ctx, self.symbols.text(id)),
+                            start = value.span.start, length = value.span.length);
+                    } else if value.kind is .ident(id) {
+                        _ kind = if self.at_keyword(.kw_true) { syntax.DimensionKind.bool_true }
+                            else if self.at_keyword(.kw_false) { syntax.DimensionKind.bool_false }
+                            else { syntax.DimensionKind.const_name };
+                        tail = syntax.Dimension(kind = kind, text = syntax.spelling(ctx, self.symbols.text(id)),
+                            start = value.span.start, length = value.span.length);
+                    } else { self.fail("expected_integer_literal"); return null; }
+                    self.cursor += 1;
+                }
+                if (!self.eat(.right_bracket())) { self.fail("expected_right_bracket"); return null; }
+                _ last = self.tokens[self.cursor - 1].span.end();
+                _ kind = if count == null { syntax.LayerKind.slice } else { syntax.LayerKind.array };
+                layers.add(syntax.TypeLayer(kind = kind, end = last, count = count, sentinel = tail).encode(ctx));
+                continue;
+            }
+            _ suffix = self.peek();
+            if suffix.kind is .question_dot {
+                layers.add(syntax.TypeLayer(kind = .optional, end = suffix.span.start + 1).encode(ctx));
+                break;
+            }
+            if suffix.kind is .question || suffix.kind is .question_question {
+                self.cursor += 1;
+                for Int i in 0..suffix.span.length {
+                    _ end = suffix.span.start + i + 1;
+                    layers.add(syntax.TypeLayer(kind = .optional, end = end).encode(ctx));
+                }
+                continue;
+            }
+            if (self.eat(.caret())) {
+                layers.add(syntax.TypeLayer(kind = .owner_pointer, end = suffix.span.end()).encode(ctx));
+                continue;
+            }
+            _ pointer = self.eat(.star());
+            if (!pointer && !self.eat(.amp())) { break; }
+            _ kind = if pointer { syntax.LayerKind.raw_pointer } else { syntax.LayerKind.reference };
+            layers.add(syntax.TypeLayer(kind = kind, end = suffix.span.end()).encode(ctx));
+            if (self.eat(.bang())) {
+                _ last = self.tokens[self.cursor - 1].span.end();
+                layers.add(syntax.TypeLayer(kind = .mutable_type, end = last).encode(ctx));
+            }
+        }
+        return ctx.attribute(syntax.dialect(ctx), "type", layers.slice());
+    }
+
+    /// 函数声明和可调用类型共用执行域与上下文选项。跨域约束在解析之后验证。
+    syntax.Effects? effects(Self&! self, ir.Context& ctx, Bool send, Bool restricted) {
+        _ asynchronous = self.at_keyword(.kw_async);
+        if (asynchronous) { self.cursor += 1; }
+        ir.Attribute? domain! = null;
+        ir.Attribute? context! = null;
+        if (asynchronous && self.eat(.left_bracket())) {
+            Int index! = 0;
+            while !self.eat(.right_bracket()) {
+                Bool second! = index == 1;
+                if self.peek().kind is .ident(key) && self.peek(1).kind is .assign {
+                    second = string.equal(self.symbols.text(key), "context");
+                    if (!second && !string.equal(self.symbols.text(key), "domain")) {
+                        self.fail("unknown_async_effect_option");
+                        return null;
+                    }
+                    self.cursor += 2;
+                } else if (index > 1) { self.fail("too_many_async_effect_options"); return null; }
+                _ start = self.peek().span.start;
+                guard self.type_path(ctx, "path") is .some(path) else { return null; }
+                _ length = self.tokens[self.cursor - 1].span.end() - start;
+                _ value = syntax.NamePath(path = path, start = start, length = length).encode(ctx);
+                if (second) {
+                    if (context != null) { self.fail("duplicate_async_effect_context"); return null; }
+                    context = value;
+                } else {
+                    if (domain != null) { self.fail("duplicate_async_effect_domain"); return null; }
+                    domain = value;
+                }
+                index += 1;
+                if (self.eat(.right_bracket())) { break; }
+                if (!self.eat(.comma())) { self.fail("expected_comma"); return null; }
+            }
+        }
+        if (asynchronous && self.at_keyword(.kw_unsafe)) { self.fail("effect_keyword_order"); return null; }
+        return syntax.Effects(has_send = send, has_unsafe = restricted, has_async = asynchronous,
+            domain = domain, context = context);
+    }
+
+    syntax.Literal? scalar_literal(Self&! self, ir.Context& ctx) {
+        _ tok = self.peek();
+        syntax.LiteralKind kind;
+        ir.Attribute text;
+        if tok.kind is .int_lit(id) {
+            kind = .int_lit;
+            text = syntax.spelling(ctx, self.symbols.text(id));
+        } else if tok.kind is .float_lit(id) {
+            kind = .float_lit;
+            text = syntax.spelling(ctx, self.symbols.text(id));
+        } else if tok.kind is .single_quoted(id) {
+            kind = .char_lit;
+            text = syntax.spelling(ctx, self.symbols.text(id));
+        } else if tok.kind is .double_quoted(id) {
+            kind = .string_lit;
+            text = syntax.spelling(ctx, self.symbols.text(id));
+        } else if (self.at_keyword(.kw_null)) {
+            kind = .null_lit;
+            text = syntax.spelling(ctx, "null");
+        } else if (self.at_keyword(.kw_true) || self.at_keyword(.kw_false)) {
+            kind = .bool_lit;
+            text = syntax.spelling(ctx, if self.at_keyword(.kw_true) { "true" } else { "false" });
+        } else { return null; }
+        self.cursor += 1;
+        return syntax.Literal(kind = kind, text = text, start = tok.span.start, length = tok.span.length);
+    }
+
+    ir.Attribute? base_type(Self&! self, ir.Context& ctx, Int depth) {
+        if (depth > 128) { self.fail("type_nesting_limit"); return null; }
+        _ start = self.peek().span.start;
+        if (self.eat(.underscore())) {
+            ir.Parameter[1] args = [.source_offset(start)];
+            return ctx.attribute(syntax.dialect(ctx), "wildcard", args[..]);
+        }
+        if (self.eat(.left_paren())) {
+            _ fields! = small.SmallVector<ir.Parameter>();
+            fields.add(.source_offset(start));
+            fields.add(.integer(0));
+            while true {
+                guard self.annotation(ctx, depth + 1) is .some(t) else { return null; }
+                _ tok = self.peek();
+                syntax.TypeItem item;
+                if tok.kind is .ident(_) {
+                    guard self.name(ctx) is .some(label) else { return null; }
+                    item = syntax.TypeItem(value = t, name = label, start = tok.span.start, length = tok.span.length);
+                } else { item = syntax.TypeItem(value = t); }
+                fields.add(item.encode(ctx));
+                if (self.eat(.right_paren())) { break; }
+                if (!self.eat(.comma())) { self.fail("expected_comma"); return null; }
+            }
+            fields.set(1, .source_offset(self.tokens[self.cursor - 1].span.end()));
+            return ctx.attribute(syntax.dialect(ctx), "tuple", fields.slice());
+        }
+        if (self.at_keyword(.kw_self_type)) {
+            self.cursor += 1;
+            _ label = syntax.spelling(ctx, "Self");
+            if (self.eat(.dot())) {
+                guard self.name(ctx) is .some(member) else { return null; }
+                ir.Parameter[2] qualified = [.attribute(label), .attribute(member)];
+                _ path = ctx.attribute(syntax.dialect(ctx), "path", qualified[..]);
+                _ length = self.tokens[self.cursor - 1].span.end() - start;
+                return syntax.NamePath(path = path, start = start, length = length).encode(ctx);
+            }
+            ir.Parameter[1] parts = [.attribute(label)];
+            _ path = ctx.attribute(syntax.dialect(ctx), "path", parts[..]);
+            _ name = syntax.NamePath(path = path, start = start, length = 4).encode(ctx);
+            return self.type_arguments(ctx, depth, name);
+        }
+        guard self.type_path(ctx, "path") is .some(path) else { return null; }
+        _ last = self.tokens[self.cursor - 1].span;
+        _ name = syntax.NamePath(path = path, start = start, length = last.start + last.length - start).encode(ctx);
+        return self.type_arguments(ctx, depth, name);
+    }
+
+    ir.Attribute? type_arguments(Self&! self, ir.Context& ctx, Int depth, ir.Attribute name) {
+        if (!self.eat(.lt())) { return name; }
+        _ args! = small.SmallVector<ir.Parameter>();
+        args.add(.attribute(name));
+        args.add(.integer(0));
+        while true {
+            _ send = if self.peek().kind is .ident(id) {
+                string.equal(self.symbols.text(id), "send") && self.peek(1).kind is .ident(_)
+            } else { false };
+            if (send) { self.cursor += 1; }
+            _ restricted = self.at_keyword(.kw_unsafe);
+            if (restricted) { self.cursor += 1; }
+            guard self.effects(ctx, send, restricted) is .some(effects) else { return null; }
+            ir.Attribute t;
+            if self.scalar_literal(ctx) is .some(literal) {
+                t = literal.encode(ctx);
+            } else {
+                guard self.annotation(ctx, depth + 1) is .some(type_arg) else { return null; }
+                t = type_arg;
+            }
+            _ tok = self.peek();
+            if tok.kind is .ident(_) {
+                guard self.name(ctx) is .some(label) else { return null; }
+                args.add(syntax.TypeItem(value = t, effects = effects, name = label, start = tok.span.start,
+                    length = tok.span.length).encode(ctx));
+            } else { args.add(syntax.TypeItem(value = t, effects = effects).encode(ctx)); }
+            _ more = self.eat(.comma());
+            if self.close_arguments() is .some(end) {
+                args.set(1, .source_offset(end));
+                return ctx.attribute(syntax.dialect(ctx), "apply", args.slice());
+            }
+            if (!more) { self.fail("expected_comma"); return null; }
+        }
+        return null;
+    }
+
+    syntax.Input? binding(Self&! self, ir.Context& ctx) {
+        guard self.annotation(ctx) is .some(t) else { return null; }
+        _ start = self.peek().span.start;
+        guard self.name(ctx) is .some(label) else { return null; }
+        return syntax.Input(name = label, name_start = start, annotation = t,
+            implicit_self = false, mutable_binding = self.eat(.bang()));
+    }
+
+    Void context_attrs(
+        self, ir.Context& ctx, small.SmallVector<ir.Attribute>&! attrs,
+        ir.Attribute? container, syntax.ParameterList? parameters, ir.Parameter[]& clauses
+    ) {
+        if container is .some(owner) { attrs.add(syntax.container_attr(ctx, owner)); }
+        if parameters is .some(items) { attrs.add(items.value); }
+        if (clauses.length > 0) {
+            attrs.add(ctx.attribute(syntax.dialect(ctx), "where", clauses));
+        }
+    }
+
+    /// 默认值和判别值是声明作用域中的独立表达式，不捕获调用方局部变量。
+    ir.Attribute? declaration_expression(
+        Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out, ir.Attribute annotation,
+        ir.Attribute? container, syntax.ParameterList? parameters, ir.Parameter[]& clauses, UInt8[]& marker
+    ) {
+        _ loc = self.location(self.peek());
+        _ name! = std.StringBuilder();
+        if (string.equal(marker, "discriminant")) {
+            name.append("<discriminant.");
+            name.append(self.file.to_index());
+            name.append(".");
+            name.append(loc.start);
+        } else {
+            // 默认值在文件内按声明顺序命名。移动源码位置只改变诊断坐标。
+            name.append("<default.");
+            name.append(self.next_default);
+            self.next_default += 1;
+        }
+        name.append(">");
+        _ label = syntax.spelling(ctx, name.slice());
+        _ attrs! = small.SmallVector<ir.Attribute>();
+        attrs.add(annotation);
+        attrs.add(label);
+        ir.Parameter[0] inputs = [];
+        attrs.add(syntax.InputList.create(ctx, inputs[..], 0).value$.some());
+        self.context_attrs(ctx, attrs$.mut_ref(), container, parameters, clauses);
+        attrs.add(syntax.spelling(ctx, marker));
+        _ body! = ir.Body.create(ctx, self.ops.function, loc, attrs.slice());
+        ir.Type[0] empty = [];
+        _ region = body.region(body.root(), 0);
+        _ block = body.add_block(region, empty[..]);
+        guard self.expression(ctx, body$.mut_ref(), block, 0, 0) is .some(value) else { return null; }
+        ir.Value[1] args = [value];
+        body.append(ctx, block, self.ops.tail, args[..], loc);
+        out.add(body);
+        return label;
+    }
+
+    ir.Attribute? inputs(
+        Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out,
+        ir.Attribute? container, syntax.ParameterList? parameters, ir.Parameter[]& clauses
+    ) {
+        _ member = container != null;
+        _ items! = small.SmallVector<ir.Parameter>();
+        Bool explicit_receiver! = false;
+        if member && self.at_keyword(.kw_self_type) && self.after_type(0) is .some(next) {
+            explicit_receiver = self.at_keyword(.kw_self, next);
+        }
+        if (member && (self.at_keyword(.kw_self) || explicit_receiver)) {
+            ir.Attribute? annotation! = null;
+            if (self.at_keyword(.kw_self_type)) {
+                guard self.annotation(ctx) is .some(t) else { return null; }
+                annotation = t;
+                if (!self.at_keyword(.kw_self)) { self.fail("expected_identifier"); return null; }
+            }
+            self.cursor += 1;
+            _ receiver = syntax.Input(name = syntax.spelling(ctx, "self"), annotation = annotation,
+                implicit_self = annotation == null, mutable_binding = annotation != null && self.eat(.bang()));
+            items.add(receiver.encode(ctx));
+            if (!self.eat(.comma()) && !(self.peek().kind is .right_paren)) {
+                self.fail("expected_comma");
+                return null;
+            }
+        }
+        while !self.eat(.right_paren()) {
+            guard self.binding(ctx) is .some(param) else { return null; }
+            if (self.eat(.assign())) {
+                guard self.declaration_expression(ctx, out, param.annotation$.some(), container, parameters, clauses,
+                    "parameter_default") is .some(label) else { return null; }
+                _ item = syntax.Input(name = param.name, name_start = param.name_start, annotation = param.annotation,
+                    implicit_self = false, mutable_binding = param.mutable_binding, initializer = .expression(label));
+                items.add(item.encode(ctx));
+            } else { items.add(param.encode(ctx)); }
+            if (self.eat(.right_paren())) { break; }
+            if (!self.eat(.comma())) { self.fail("expected_comma"); return null; }
+        }
+        return syntax.InputList.create(ctx, items.slice(), 0).value;
+    }
+
+    /// 只有紧接实参列表的类型实参才属于调用，普通比较继续由表达式解析器处理。
+    Int after_arguments(self, Int offset) {
+        if !(self.peek(offset).kind is .lt) { return offset; }
+        Int i! = offset + 1;
+        Int depth! = 1;
+        while depth > 0 {
+            _ tok = self.peek(i);
+            if tok.kind is .lt { depth += 1; }
+            else if tok.kind is .gt { depth -= 1; }
+            else if tok.kind is .gt_gt { depth -= 2; }
+            else if !(tok.kind is .ident(_) || tok.kind is .amp || tok.kind is .bang || tok.kind is .comma
+                || tok.kind is .dot || tok.kind is .colon || tok.kind is .left_paren || tok.kind is .right_paren
+                || tok.kind is .left_bracket || tok.kind is .right_bracket || tok.kind is .int_lit(_)
+                || tok.kind is .minus || tok.kind is .caret || tok.kind is .star || tok.kind is .question
+                || tok.kind is .question_question || tok.kind is .at || tok.kind is .assign
+                || tok.kind is .underscore || tok.kind is .single_quoted(_) || tok.kind is .double_quoted(_)
+                || tok.kind is .float_lit(_)) {
+                return offset;
+            }
+            i += 1;
+        }
+        return if depth == 0 { i } else { offset };
+    }
+
+    Bool call_start(self, Int offset, Bool trailing) {
+        _ kind = self.peek(self.after_arguments(offset)).kind;
+        return kind is .left_paren || trailing && kind is .left_brace;
+    }
+
+    ir.Value? invoke(
+        Self&! self, ir.Context& ctx, ir.Body&! body, ir.Block block, Int depth, ir.Attribute? label,
+        ir.Location loc, Bool trailing, ir.Value? receiver = null, Bool inferred = false, Bool intrinsic = false
+    ) {
+        _ path! = small.SmallVector<ir.Attribute>();
+        if label is .some(name) { path.add(name); }
+        while !inferred && (self.eat(.dot()) || path.len() == 1 && ctx.arguments(path.get(0)).length > 0
+            && self.eat(.question_dot())) {
+            guard self.name(ctx) is .some(part) else { return null; }
+            path.add(part);
+        }
+        if (!inferred && self.eat(.lt())) {
+            _ explicit! = small.SmallVector<ir.Parameter>();
+            while true {
+                _ tok = self.peek();
+                if tok.kind is .minus { self.fail("expected_type"); return null; }
+                if self.scalar_literal(ctx) is .some(literal) {
+                    explicit.add(.attribute(literal.encode(ctx)));
+                } else {
+                    guard self.annotation(ctx) is .some(arg) else { return null; }
+                    explicit.add(.attribute(arg));
+                }
+                _ more = self.eat(.comma());
+                if (self.close_arguments() != null) { break; }
+                if (!more) { self.fail("expected_comma"); return null; }
+            }
+            path.add(ctx.attribute(syntax.dialect(ctx), "type_arguments", explicit.slice()));
+        }
+        _ parens = self.eat(.left_paren());
+        if (!parens && !(trailing && self.peek().kind is .left_brace)) {
+            self.fail("expected_left_paren");
+            return null;
+        }
+        _ args! = small.SmallVector<ir.Value>();
+        _ types! = small.SmallVector<ir.Type>();
+        _ labels! = small.SmallVector<ir.Parameter>();
+        Bool named! = false;
+        if receiver is .some(value) {
+            args.add(value);
+            types.add(body.type_of(value));
+        }
+        while parens && !self.eat(.right_paren()) {
+            if self.peek().kind is .ident(_) && self.peek(1).kind is .assign {
+                guard self.name(ctx) is .some(key) else { return null; }
+                self.cursor += 1;
+                labels.add(.attribute(key));
+                named = true;
+            } else { labels.add(.integer(0)); }
+            guard self.expression(ctx, body, block, 0, depth + 1) is .some(arg) else { return null; }
+            args.add(arg);
+            types.add(body.type_of(arg));
+            if (self.eat(.right_paren())) { break; }
+            if self.peek().kind is .semicolon { self.fail("expected_token"); return null; }
+            if (!self.eat(.comma())) { self.fail("expected_comma"); return null; }
+        }
+        if trailing && self.peek().kind is .left_brace {
+            _ site = self.location(self.peek());
+            self.cursor += 1;
+            guard self.block_value(ctx, body, block, depth, site, self.ops.lambda) is .some(arg)
+                else { return null; }
+            args.add(arg);
+            types.add(body.type_of(arg));
+            labels.add(.integer(1));
+            named = true;
+            if self.peek().kind is .left_brace {
+                self.fail("multiple_trailing_closures_not_supported");
+                return null;
+            }
+        }
+        if (named) { path.add(ctx.attribute(syntax.dialect(ctx), "labels", labels.slice())); }
+        _ op = self.ops.invocation(ctx, types.slice(), receiver != null, inferred,
+            value = receiver != null && label == null, intrinsic = intrinsic);
+        _ result = body.append(ctx, block, op, args.slice(), loc, path.slice());
+        return body.result(result);
+    }
+
+    /// 插值展开为一个词法块。每个表达式只求值一次，标签、默认值与重载交给普通调用。
+    ir.Value? interpolate(Self&! self, ir.Context& ctx, ir.Body&! body, ir.Block block, Int depth, Bool owned) {
+        _ loc = self.location(self.peek());
+        ir.Value[0] none = [];
+        ir.Type[0] empty = [];
+        _ scope = body.append(ctx, block, self.ops.lexical_block, none[..], loc);
+        _ nested = body.add_block(body.region(scope, 0), empty[..]);
+        ir.Attribute[1] builder = [syntax.spelling(ctx, "StringBuilder")];
+        _ init_op = self.ops.invocation(ctx, empty[..]);
+        _ create = body.append(ctx, nested, init_op, none[..], loc, builder[..]);
+        ir.Value[1] initial = [body.result(create)];
+        ir.Parameter[1] offset = [.source_offset(loc.start)];
+        ir.Attribute[1] name = [syntax.spelling(ctx, "<interpolation>")];
+        _ local = syntax.Input(name = name[0], mutable_binding = true, implicit_self = false,
+            annotation = ctx.attribute(syntax.dialect(ctx), "wildcard", offset[..]));
+        guard local.encode(ctx) is .attribute(attr) else { return null; }
+        ir.Attribute[1] binding = [attr];
+        body.append(ctx, nested, self.ops.bind, initial[..], loc, binding[..]);
+        ir.Attribute[1] append = [syntax.spelling(ctx, "append")];
+        while true {
+            _ token = self.peek();
+            _ site = self.location(token);
+            guard (token.kind is .string_part || token.kind is .double_quoted) && token.kind.symbol() is .some(id)
+                else { self.fail("expected_string_literal"); return null; }
+            self.cursor += 1;
+            _ text = self.symbols.text(id);
+            if (text.length != 0) {
+                ir.Attribute[1] literal = [syntax.spelling(ctx, text)];
+                _ target = body.append(ctx, nested, self.ops.reference, none[..], site, name[..]);
+                _ part = body.append(ctx, nested, self.ops.text_literal, none[..], site, literal[..]);
+                ir.Value[2] args = [body.result(target), body.result(part)];
+                ir.Type[2] types = [body.type_of(args[0]), body.type_of(args[1])];
+                _ method = self.ops.invocation(ctx, types[..], receiver = true);
+                body.append(ctx, nested, method, args[..], site, append[..]);
+            }
+            if token.kind is .double_quoted { break; }
+            _ target = body.append(ctx, nested, self.ops.reference, none[..], site, name[..]);
+            _ at = self.location(self.peek());
+            if (self.invoke(ctx, body, nested, depth, append[0], at, false, body.result(target)) == null) {
+                return null;
+            }
+        }
+        _ receiver = body.append(ctx, nested, self.ops.reference, none[..], loc, name[..]);
+        ir.Value[1] args = [body.result(receiver)];
+        ir.Type[1] types = [body.type_of(args[0])];
+        ir.Attribute[1] finish = [syntax.spelling(ctx, if owned { "into_slice" } else { "into_string" })];
+        _ method = self.ops.invocation(ctx, types[..], receiver = true);
+        _ call = body.append(ctx, nested, method, args[..], loc, finish[..]);
+        ir.Value[1] tail = [body.result(call)];
+        body.append(ctx, nested, self.ops.tail, tail[..], loc);
+        return body.result(scope);
+    }
+
+    /// 只在参数列表后出现箭头时把表达式块识别为匿名函数。
+    Bool lambda_start(self) {
+        Int i! = 0;
+        if self.peek(i).kind is .left_bracket {
+            i += 1;
+            while !(self.peek(i).kind is .right_bracket) {
+                _ kind = self.peek(i).kind;
+                if kind is .eof || kind is .right_brace || kind is .left_bracket { return false; }
+                i += 1;
+            }
+            i += 1;
+        }
+        while self.peek(i).kind is .ident(_) || self.peek(i).kind is .underscore {
+            i += 1;
+            if !(self.peek(i).kind is .comma) { break; }
+            i += 1;
+            if !(self.peek(i).kind is .ident(_) || self.peek(i).kind is .underscore) { return false; }
+        }
+        return self.peek(i).kind is .fat_arrow;
+    }
+
+    Bool lambda_header(Self&! self, ir.Context& ctx, small.SmallVector<ir.Attribute>&! attrs) {
+        if (self.eat(.left_bracket())) {
+            while !self.eat(.right_bracket()) {
+                _ borrowed = self.at_keyword(.kw_ref);
+                if (borrowed) { self.cursor += 1; }
+                _ writable = borrowed && self.eat(.bang());
+                if self.peek().kind is .underscore { return self.fail("expected_name"); }
+                ir.Attribute label;
+                if (self.at_keyword(.kw_self)) {
+                    self.cursor += 1;
+                    label = syntax.spelling(ctx, "self");
+                } else {
+                    guard self.name(ctx) is .some(name) else { return false; }
+                    label = name;
+                }
+                if self.peek().kind is .assign { return self.fail("capture_initializer_removed"); }
+                if self.peek().kind is .ident(_) { return self.fail("capture_declaration_removed"); }
+                UInt8[]& mode = if writable { "ref!" } else if borrowed { "ref" } else { "value" };
+                ir.Parameter[1] args = [.attribute(label)];
+                attrs.add(ctx.attribute(syntax.dialect(ctx), mode, args[..]));
+                if (self.eat(.right_bracket())) { break; }
+                if (!self.eat(.comma())) { return self.fail("expected_comma"); }
+            }
+        }
+        while !self.eat(.fat_arrow()) {
+            if (self.eat(.underscore())) { attrs.add(syntax.spelling(ctx, "_")); }
+            else {
+                guard self.name(ctx) is .some(name) else { return false; }
+                attrs.add(name);
+            }
+            self.eat(.comma());
+        }
+        return true;
+    }
+
+    /// 受保护表达式必须留在区域内，后续转换才能确定错误边的目标。
+    ir.Value? try_catch(Self&! self, ir.Context& ctx, ir.Body&! body, ir.Block block, Int depth) {
+        _ site = self.location(self.peek());
+        self.cursor += 1;
+        ir.Value[0] empty = [];
+        ir.Type[0] none = [];
+        _ op = body.append(ctx, block, self.ops.try_expr, empty[..], site);
+        _ region = body.region(op, 0);
+        _ entry = body.add_block(region, none[..]);
+        guard self.expression(ctx, body, entry, 0, depth + 1) is .some(value) else { return null; }
+        ir.Value[1] result = [value];
+        body.append(ctx, entry, self.ops.tail, result[..], site);
+        if (!self.at_keyword(.kw_catch)) { self.fail("expected_catch"); return null; }
+        _ handler = self.location(self.peek());
+        self.cursor += 1;
+        _ grouped = self.eat(.left_paren());
+        _ attrs! = small.SmallVector<ir.Attribute>();
+        if !(self.peek().kind is .left_brace || grouped && self.peek().kind is .right_paren) {
+            guard self.match_pattern(ctx, 0, false) is .some(pattern) else { return null; }
+            attrs.add(pattern);
+        }
+        if (grouped && !self.eat(.right_paren())) { self.fail("expected_right_paren"); return null; }
+        if (!self.eat(.left_brace())) { self.fail("expected_left_brace"); return null; }
+        _ next = body.region(op, 1);
+        _ catch_block = body.add_block(next, none[..]);
+        _ clause = body.append(ctx, catch_block, self.ops.handler, empty[..], handler, attrs.slice());
+        _ scope = body.region(clause, 0);
+        _ nested = body.add_block(scope, none[..]);
+        if (!self.statements(ctx, body, nested, depth + 1)) { return null; }
+        return body.result(op);
+    }
+
+    ir.Value? block_value(
+        Self&! self, ir.Context& ctx, ir.Body&! body, ir.Block block, Int depth,
+        ir.Location site, ir.OperationName kind
+    ) {
+        ir.Value[0] empty = [];
+        ir.Type[0] none = [];
+        _ names! = small.SmallVector<ir.Attribute>();
+        if (kind == self.ops.lambda && self.lambda_start() && !self.lambda_header(ctx, names$.mut_ref())) {
+            return null;
+        }
+        _ op = body.append(ctx, block, kind, empty[..], site, names.slice());
+        _ region = body.region(op, 0);
+        _ nested = body.add_block(region, none[..]);
+        if (!self.statements(ctx, body, nested, depth + 1)) { return null; }
+        return body.result(op);
+    }
+
+    ir.Value? primary(
+        Self&! self, ir.Context& ctx, ir.Body&! body, ir.Block block, Int depth, Bool trailing
+    ) {
+        _ tok = self.peek();
+        // 布局查询和缓冲区分配的接收者是完整的类型，不能先把数组后缀解析成下标操作。
+        if (tok.kind is .ident(_) || tok.kind is .left_paren) && self.after_type(0) is .some(end)
+            && self.peek(end).kind is .dollar && self.peek(end + 1).kind is .dot
+            && self.peek(end + 2).kind is .ident(id)
+            && (syntax.layout_query(self.symbols.text(id)) || string.equal(self.symbols.text(id), "alloc")) {
+            guard self.annotation(ctx, depth) is .some(t) else { return null; }
+            self.cursor += 3;
+            if (!self.eat(.left_paren())) { self.fail("expected_left_paren"); return null; }
+            if (string.equal(self.symbols.text(id), "alloc")) {
+                ir.Value count;
+                if (self.eat(.right_paren())) {
+                    ir.Value[0] empty = [];
+                    ir.Attribute[1] one = [syntax.spelling(ctx, "1")];
+                    _ value = body.append(ctx, block, self.ops.integer, empty[..], self.location(tok), one[..]);
+                    count = body.result(value);
+                } else {
+                    guard self.expression(ctx, body, block, 0, depth + 1) is .some(value) else { return null; }
+                    if (!self.eat(.right_paren())) { self.fail("implicit_call_arity_mismatch"); return null; }
+                    count = value;
+                }
+                ir.Value[1] inputs = [count];
+                ir.Attribute[1] annotation = [t];
+                _ alloc = body.append(ctx, block, self.ops.buffer_alloc, inputs[..], self.location(tok),
+                    annotation[..]);
+                return body.result(alloc);
+            }
+            if (!self.eat(.right_paren())) { self.fail("implicit_call_arity_mismatch"); return null; }
+            ir.Attribute[2] attrs = [t, syntax.spelling(ctx, self.symbols.text(id))];
+            ir.Value[0] empty = [];
+            _ op = body.append(ctx, block, self.ops.layout, empty[..], self.location(tok), attrs[..]);
+            return body.result(op);
+        }
+        if (self.at_keyword(.kw_import)) {
+            self.cursor += 1;
+            guard self.import_target(ctx) is .some(path) else { return null; }
+            ir.Attribute[1] attrs = [path];
+            ir.Value[0] empty = [];
+            _ op = body.append(ctx, block, self.ops.import_value, empty[..], self.location(tok), attrs[..]);
+            return body.result(op);
+        }
+        if (self.at_keyword(.kw_try)) { return self.try_catch(ctx, body, block, depth); }
+        if (self.at_keyword(.kw_switch)) { return self.selection(ctx, body, block, depth); }
+        if (self.at_keyword(.kw_if)) {
+            guard self.control(ctx, body, block, depth) is .some(op) else { return null; }
+            return body.result(op);
+        }
+        _ restricted = self.at_keyword(.kw_unsafe) && self.peek(1).kind is .left_brace;
+        _ evaluating = self.at_keyword(.kw_comptime);
+        if (restricted || evaluating) { self.cursor += 1; }
+        if evaluating && !(self.peek().kind is .left_brace) { self.fail("expected_left_brace"); return null; }
+        if (self.eat(.left_brace())) {
+            _ kind = if evaluating { self.ops.evaluation } else if restricted { self.ops.unsafe_block }
+                else if self.lambda_start() { self.ops.lambda } else { self.ops.lexical_block };
+            return self.block_value(ctx, body, block, depth, self.location(tok), kind);
+        }
+        if self.peek().kind is .dot && self.peek(1).kind is .left_paren {
+            self.cursor += 1;
+            return self.invoke(ctx, body, block, depth, null, self.location(tok), trailing);
+        }
+        if (self.eat(.dot())) {
+            guard self.name(ctx) is .some(label) else { return null; }
+            if self.peek().kind is .left_paren {
+                return self.invoke(ctx, body, block, depth, label, self.location(tok), trailing, inferred = true);
+            }
+            ir.Value[0] empty = [];
+            ir.Attribute[1] attrs = [label];
+            _ op = body.append(ctx, block, self.ops.variant, empty[..], self.location(tok), attrs[..]);
+            return body.result(op);
+        }
+        if (self.eat(.left_bracket())) {
+            _ values! = small.SmallVector<ir.Value>();
+            _ types! = small.SmallVector<ir.Type>();
+            while !self.eat(.right_bracket()) {
+                guard self.expression(ctx, body, block, 0, depth + 1) is .some(element) else { return null; }
+                values.add(element);
+                types.add(body.type_of(element));
+                if (self.eat(.right_bracket())) { break; }
+                if (!self.eat(.comma())) { self.fail("expected_comma"); return null; }
+            }
+            _ sig = ctx.signature(self.ops.array);
+            ir.Type[1] result = [ctx.output(sig, 0)];
+            _ kind = ctx.specialize(self.ops.array, types.slice(), result[..]);
+            _ op = body.append(ctx, block, kind, values.slice(), self.location(tok));
+            return body.result(op);
+        }
+        _ allocating = self.at_keyword(.kw_new);
+        if (allocating) { self.cursor += 1; }
+        if self.peek().kind is .string_part {
+            return self.interpolate(ctx, body, block, depth, allocating);
+        }
+        if (allocating || self.eat(.bang()) || self.eat(.minus()) || self.eat(.tilde())) {
+            guard self.expression(ctx, body, block, 11, depth + 1, trailing) is .some(value) else { return null; }
+            ir.Value[1] args = [value];
+            _ unary = if allocating { self.ops.allocate } else if tok.kind is .minus { self.ops.minus }
+                else if tok.kind is .tilde { self.ops.complement } else { self.ops.negate };
+            _ op = body.append(ctx, block, unary, args[..], self.location(tok));
+            return body.result(op);
+        }
+        if (self.eat(.left_paren())) {
+            if (self.eat(.right_paren())) {
+                ir.Value[0] empty = [];
+                _ unit = body.append(ctx, block, self.ops.unit, empty[..], self.location(tok));
+                return body.result(unit);
+            }
+            guard self.expression(ctx, body, block, 0, depth + 1) is .some(first) else { return null; }
+            if (self.eat(.right_paren())) { return first; }
+            _ values! = small.SmallVector<ir.Value>();
+            _ types! = small.SmallVector<ir.Type>();
+            values.add(first);
+            types.add(body.type_of(first));
+            while self.eat(.comma()) {
+                guard self.expression(ctx, body, block, 0, depth + 1) is .some(field) else { return null; }
+                values.add(field);
+                types.add(body.type_of(field));
+            }
+            if (!self.eat(.right_paren())) { self.fail("expected_right_paren"); return null; }
+            ir.Type[1] result = [body.type_of(first)];
+            _ kind = ctx.specialize(self.ops.tuple, types.slice(), result[..]);
+            _ op = body.append(ctx, block, kind, values.slice(), self.location(tok));
+            return body.result(op);
+        }
+        if (self.at_keyword(.kw_null)) {
+            self.cursor += 1;
+            ir.Value[0] args = [];
+            _ value = body.append(ctx, block, self.ops.null_literal, args[..], self.location(tok));
+            return body.result(value);
+        }
+        ir.OperationName op! = self.ops.integer;
+        ir.Attribute attr!;
+        if (self.at_keyword(.kw_true) || self.at_keyword(.kw_false)) {
+            attr = syntax.spelling(ctx, if self.at_keyword(.kw_true) { "true" } else { "false" });
+            self.cursor += 1;
+            op = self.ops.boolean;
+        } else if (self.at_keyword(.kw_self)) {
+            self.cursor += 1;
+            attr = syntax.spelling(ctx, "self");
+            op = self.ops.reference;
+        } else if tok.kind is .double_quoted(id) {
+            self.cursor += 1;
+            attr = syntax.spelling(ctx, self.symbols.text(id));
+            op = self.ops.text_literal;
+        } else if tok.kind is .int_lit(id) {
+            self.cursor += 1;
+            attr = syntax.spelling(ctx, self.symbols.text(id));
+        } else if tok.kind is .float_lit(_) || tok.kind is .single_quoted(_) {
+            attr = self.scalar_literal(ctx)$.some().encode(ctx);
+            op = self.ops.scalar_literal;
+        } else {
+            Int offset! = 1;
+            while self.peek(offset).kind is .dot && self.peek(offset + 1).kind is .ident(_) { offset += 2; }
+            _ end = self.after_arguments(offset);
+            // 单个下标仍保留为 SSA 投影，等作用域确定后再区分数组类型与数组值。
+            if tok.kind is .ident(_) && self.after_type(0) is .some(last)
+                && (self.peek(last).kind is .dot || last > offset && self.peek(last).kind is .question_dot)
+                && self.peek(last + 1).kind is .ident(_) && self.call_start(last + 2, trailing)
+                && !(self.peek(last).kind is .dot && end == offset && last == end + 3
+                    && self.peek(end).kind is .left_bracket
+                    && (self.peek(end + 1).kind is .int_lit(_) || self.peek(end + 1).kind is .ident(_))) {
+                guard self.layered_type(ctx, depth) is .some(owner) else { return null; }
+                return self.invoke(ctx, body, block, depth, owner, self.location(tok), trailing);
+            }
+            // Self 和普通类型名共用调用与取值判定，声明位置仍保留关键字限制。
+            if (self.at_keyword(.kw_self_type)) {
+                self.cursor += 1;
+                attr = syntax.spelling(ctx, "Self");
+            } else {
+                guard self.name(ctx) is .some(label) else { return null; }
+                attr = label;
+            }
+            op = self.ops.reference;
+            if self.peek(end - 1).kind is .left_paren || trailing && self.peek(end - 1).kind is .left_brace {
+                return self.invoke(ctx, body, block, depth, attr, self.location(tok), trailing);
+            }
+        }
+        ir.Value[0] args = [];
+        ir.Attribute[1] attrs = [attr];
+        _ result = body.append(ctx, block, op, args[..], self.location(tok), attrs[..]);
+        return body.result(result);
+    }
+
+    /// 普通投影与可选链共用一个后缀。可选链的实参和下标在独立区域内求值。
+    ir.Value? postfix(
+        Self&! self, ir.Context& ctx, ir.Body&! body, ir.Block block, Int depth, Bool trailing, ir.Value left
+    ) {
+        _ tok = self.peek();
+        if (self.eat(.dollar())) {
+            if (!self.eat(.dot())) { self.fail("expected_dot"); return null; }
+            _ site = self.location(self.peek());
+            guard self.peek().kind is .ident(id) else { self.fail("expected_identifier"); return null; }
+            self.cursor += 1;
+            _ name = self.symbols.text(id);
+            if (string.equal(name, "as")) {
+                if (!self.eat(.left_paren())) { self.fail("expected_left_paren"); return null; }
+                guard self.annotation(ctx) is .some(target) else { return null; }
+                if (!self.eat(.right_paren())) { self.fail("expected_right_paren"); return null; }
+                ir.Value[1] args = [left];
+                ir.Attribute[1] attrs = [target];
+                _ cast = body.append(ctx, block, self.ops.cast, args[..], site, attrs[..]);
+                return body.result(cast);
+            }
+            _ borrow = string.equal(name, "ref") || string.equal(name, "mut_ref");
+            _ simple = self.peek().kind is .left_paren && self.peek(1).kind is .right_paren;
+            if (string.equal(name, "destroy") && self.peek().kind is .left_paren && !simple) {
+                self.fail("implicit_call_arity_mismatch");
+                return null;
+            }
+            if (!((borrow || string.equal(name, "get")) && simple
+                || string.equal(name, "some") || string.equal(name, "set"))) {
+                _ label = syntax.spelling(ctx, name);
+                guard self.invoke(ctx, body, block, depth, label, site, trailing, left, intrinsic = true)
+                    is .some(call) else { return null; }
+                return call;
+            }
+            ir.OperationName intrinsic;
+            if (string.equal(name, "ref")) { intrinsic = self.ops.borrow; }
+            else if (string.equal(name, "mut_ref")) { intrinsic = self.ops.borrow_mut; }
+            else if (string.equal(name, "some")) { intrinsic = self.ops.unwrap; }
+            else if (string.equal(name, "get")) { intrinsic = self.ops.get; }
+            else { intrinsic = self.ops.set; }
+            if (!self.eat(.left_paren())) { self.fail("expected_left_paren"); return null; }
+            _ args! = small.SmallVector<ir.Value>();
+            args.add(left);
+            if (intrinsic == self.ops.unwrap && !(self.peek().kind is .right_paren)) {
+                self.fail("implicit_call_arity_mismatch");
+                return null;
+            }
+            if (intrinsic == self.ops.set) {
+                guard self.expression(ctx, body, block, 0, depth + 1) is .some(rhs) else { return null; }
+                args.add(rhs);
+            }
+            if (!self.eat(.right_paren())) { self.fail("expected_right_paren"); return null; }
+            _ op = body.append(ctx, block, intrinsic, args.slice(), site);
+            return body.result(op);
+        }
+        if (self.eat(.dot()) || self.eat(.question_dot())) {
+            _ site = self.location(self.peek());
+            guard self.name(ctx) is .some(field) else { return null; }
+            if (self.call_start(0, trailing)) {
+                guard self.invoke(ctx, body, block, depth, field, site, trailing, left) is .some(value)
+                    else { return null; }
+                return value;
+            }
+            ir.Value[1] args = [left];
+            ir.Attribute[1] attrs = [field];
+            _ op = body.append(ctx, block, self.ops.member, args[..], site, attrs[..]);
+            return body.result(op);
+        }
+        if (self.eat(.left_bracket())) {
+            _ args! = small.SmallVector<ir.Value>();
+            args.add(left);
+            _ has_first = !(self.peek().kind is .dot_dot);
+            if (has_first) {
+                guard self.expression(ctx, body, block, 0, depth + 1) is .some(first) else { return null; }
+                args.add(first);
+            }
+            ir.OperationName projection! = self.ops.subscript;
+            if (self.eat(.dot_dot())) {
+                if self.peek().kind is .right_bracket {
+                    projection = if has_first { self.ops.suffix_view } else { self.ops.view };
+                } else {
+                    guard self.expression(ctx, body, block, 0, depth + 1) is .some(last) else { return null; }
+                    args.add(last);
+                    projection = if has_first { self.ops.range_view } else { self.ops.prefix_view };
+                }
+            }
+            if (!self.eat(.right_bracket())) { self.fail("expected_right_bracket"); return null; }
+            _ site = ir.Location(source = self.file.to_index(), start = tok.span.start,
+                length = self.tokens[self.cursor - 1].span.end() - tok.span.start);
+            _ op = body.append(ctx, block, projection, args.slice(), site);
+            return body.result(op);
+        }
+        self.fail("expected_member");
+        return null;
+    }
+
+    /// 条件、迭代源和 switch 主体后的花括号属于控制流。括号内的子表达式重新允许尾随闭包。
+    public ir.Value? expression(
+        Self&! self, ir.Context& ctx, ir.Body&! body, ir.Block block, Int min, Int depth, Bool trailing = true
+    ) {
+        if (depth > 128) { self.fail("expression_nesting_limit"); return null; }
+        guard self.primary(ctx, body, block, depth, trailing) is .some(first) else { return null; }
+        ir.Value left! = first;
+        while true {
+            _ tok = self.peek();
+            _ kind = tok.kind;
+            if kind is .left_paren {
+                // 块语句后的解构另起一条语句，括号不构成对前一个块结果的调用。
+                if body.definition(left) is .result(base, _) && self.ops.block_expression(body.name(base))
+                    && self.peek(self.after_group()).kind is .assign { break; }
+                guard self.invoke(ctx, body, block, depth, null, self.location(tok), trailing, left) is .some(value)
+                    else { return null; }
+                left = value;
+                continue;
+            }
+            _ chain = kind is .question_dot || kind is .question
+                && (self.peek(1).kind is .dollar || self.peek(1).kind is .left_bracket);
+            if chain {
+                if kind is .question { self.cursor += 1; }
+                _ loc = self.location(tok);
+                ir.Value[1] args = [left];
+                _ op = body.append(ctx, block, self.ops.chain, args[..], loc);
+                ir.Type[1] payload = [body.type_of(left)];
+                _ nested = body.add_block(body.region(op, 0), payload[..]);
+                guard self.postfix(ctx, body, nested, depth + 1, trailing, body.argument(nested, 0))
+                    is .some(result) else { return null; }
+                ir.Value[1] tail = [result];
+                body.append(ctx, nested, self.ops.tail, tail[..], loc);
+                left = body.result(op);
+                continue;
+            }
+            if kind is .dot || kind is .dollar || kind is .left_bracket {
+                guard self.postfix(ctx, body, block, depth, trailing, left) is .some(result) else { return null; }
+                left = result;
+                continue;
+            }
+            if (self.at_keyword(.kw_is)) {
+                if (min > syntax.binary_priority("==")) { break; }
+                self.cursor += 1;
+                guard self.match_pattern(ctx, 0, true) is .some(pattern) else { return null; }
+                ir.Attribute[1] attrs = [pattern];
+                ir.Value[1] args = [left];
+                _ op = body.append(ctx, block, self.ops.is_case, args[..], self.location(tok), attrs[..]);
+                left = body.result(op);
+                continue;
+            }
+            if (kind is .amp_amp || kind is .pipe_pipe || kind is .question_question) {
+                _ fallback = kind is .question_question;
+                Int priority = if fallback { 3 } else if kind is .amp_amp { 2 } else { 1 };
+                if (priority < min) { break; }
+                self.cursor += 1;
+                _ name = if fallback { self.ops.coalesce }
+                    else if kind is .amp_amp { self.ops.logical_and } else { self.ops.logical_or };
+                ir.Value[1] args = [left];
+                _ op = body.append(ctx, block, name, args[..], self.location(tok));
+                _ region = body.region(op, 0);
+                ir.Type[0] empty = [];
+                _ rhs = body.add_block(region, empty[..]);
+                _ loc = self.location(self.peek());
+                guard self.expression(ctx, body, rhs, priority + 1, depth + 1, trailing) is .some(right)
+                    else { return null; }
+                ir.Value[1] test = [right];
+                _ end = if fallback { self.ops.tail } else { self.ops.test };
+                body.append(ctx, rhs, end, test[..], loc);
+                left = body.result(op);
+                continue;
+            }
+            UInt8[]& sign = if kind is .star { "*" } else if kind is .plus { "+" } else if kind is .minus { "-" }
+                else if kind is .slash { "/" } else if kind is .percent { "%" }
+                else if kind is .amp { "&" } else if kind is .pipe { "|" } else if kind is .caret { "^" }
+                else if kind is .lt_lt { "<<" } else if kind is .gt_gt { ">>" }
+                else if kind is .eq_eq { "==" } else if kind is .bang_eq { "!=" } else if kind is .lt { "<" }
+                else if kind is .gt { ">" } else if kind is .lt_eq { "<=" } else if kind is .gt_eq { ">=" }
+                else { "" };
+            if (sign.length == 0) { break; }
+            _ priority = syntax.binary_priority(sign);
+            if (priority < min) { break; }
+            self.cursor += 1;
+            guard self.expression(ctx, body, block, priority + 1, depth + 1, trailing) is .some(right)
+                else { return null; }
+            ir.Attribute[1] attrs = [syntax.spelling(ctx, sign)];
+            ir.Value[2] pair = [left, right];
+            _ op = body.append(ctx, block, self.ops.binary, pair[..], self.location(tok), attrs[..]);
+            left = body.result(op);
+        }
+        return left;
+    }
+
+    Bool statements(Self&! self, ir.Context& ctx, ir.Body&! body, ir.Block block, Int depth) {
+        while !self.eat(.right_brace()) {
+            if self.peek().kind is .eof { return self.fail("expected_right_brace"); }
+            if (!self.statement(ctx, body, block, depth)) { return false; }
+        }
+        return true;
+    }
+
+    ir.Operation? control(Self&! self, ir.Context& ctx, ir.Body&! body, ir.Block block, Int depth) {
+        if (depth >= 128) { self.fail("expression_nesting_limit"); return null; }
+        _ loop = self.at_keyword(.kw_while);
+        _ guarded = self.at_keyword(.kw_guard);
+        _ loc = self.location(self.peek());
+        self.cursor += 1;
+        ir.Type[0] none = [];
+        ir.Value[0] empty = [];
+        _ kind = if loop { self.ops.loop } else if guarded { self.ops.guard_stmt } else { self.ops.conditional };
+        _ op = body.append(ctx, block, kind, empty[..], loc);
+        _ region = body.region(op, 0);
+        _ test = body.add_block(region, none[..]);
+        _ site = self.location(self.peek());
+        guard self.expression(ctx, body, test, 0, depth + 1, false) is .some(first) else { return null; }
+        ir.Value condition! = first;
+        while self.eat(.comma()) {
+            ir.Value[1] left = [condition];
+            _ and_op = body.append(ctx, test, self.ops.logical_and, left[..], site);
+            _ next = body.region(and_op, 0);
+            _ rhs = body.add_block(next, none[..]);
+            _ start = self.location(self.peek());
+            guard self.expression(ctx, body, rhs, 0, depth + 1, false) is .some(value) else { return null; }
+            ir.Value[1] right = [value];
+            body.append(ctx, rhs, self.ops.test, right[..], start);
+            condition = body.result(and_op);
+        }
+        ir.Value[1] args = [condition];
+        body.append(ctx, test, self.ops.test, args[..], site);
+        if (guarded) {
+            if (!self.at_keyword(.kw_else)) { self.fail("expected_keyword"); return null; }
+            self.cursor += 1;
+        }
+        if (!self.eat(.left_brace())) { self.fail("expected_left_brace"); return null; }
+        _ yes_region = body.region(op, 1);
+        _ yes = body.add_block(yes_region, none[..]);
+        if (!self.statements(ctx, body, yes, depth + 1)) { return null; }
+        if (loop || guarded || !self.at_keyword(.kw_else)) { return op; }
+        self.cursor += 1;
+        _ no_region = body.region(op, 2);
+        _ no = body.add_block(no_region, none[..]);
+        if (self.at_keyword(.kw_if)) {
+            _ branch = self.location(self.peek());
+            guard self.control(ctx, body, no, depth + 1) is .some(child) else { return null; }
+            ir.Value[1] value = [body.result(child)];
+            body.append(ctx, no, self.ops.tail, value[..], branch);
+            return op;
+        }
+        if (!self.eat(.left_brace())) { self.fail("expected_left_brace"); return null; }
+        if (!self.statements(ctx, body, no, depth + 1)) { return null; }
+        return op;
+    }
+
+    Int after_group(self, Int start = 0) {
+        Int i! = start + 1;
+        Int depth! = 1;
+        while depth > 0 {
+            _ kind = self.peek(i).kind;
+            if kind is .eof { return i; }
+            if kind is .left_paren { depth += 1; }
+            if kind is .right_paren { depth -= 1; }
+            i += 1;
+        }
+        return i;
+    }
+
+    Bool error_separator(self, Int offset) {
+        _ token = self.peek(offset);
+        if !(token.kind is .at) { return false; }
+        return self.tokens[self.cursor + offset - 1].span.end() == token.span.start
+            && token.span.end() == self.peek(offset + 1).span.start;
+    }
+
+    Int? after_type(self, Int start) {
+        _ end! = self.after_layered_type(start);
+        while end is .some(next) && self.error_separator(next) {
+            end = self.after_layered_type(next + 1);
+        }
+        return end;
+    }
+
+    Int? after_layered_type(self, Int start) {
+        Int i! = if self.peek(start).kind is .left_paren { self.after_group(start) } else { start + 1 };
+        while self.peek(i).kind is .dot && self.peek(i + 1).kind is .ident(_) { i += 2; }
+        i = self.after_arguments(i);
+        while true {
+            if self.peek(i).kind is .left_bracket {
+                i += 1;
+                if self.peek(i).kind is .int_lit(_) || self.peek(i).kind is .underscore
+                    || self.peek(i).kind is .ident(_) { i += 1; }
+                if self.peek(i).kind is .colon && (self.peek(i + 1).kind is .int_lit(_)
+                    || self.peek(i + 1).kind is .ident(_) || self.peek(i + 1).kind is .single_quoted(_)) { i += 2; }
+                if !(self.peek(i).kind is .right_bracket) { return null; }
+                i += 1;
+                continue;
+            }
+            if self.peek(i).kind is .question || self.peek(i).kind is .question_question
+                || self.peek(i).kind is .caret { i += 1; continue; }
+            if !(self.peek(i).kind is .amp || self.peek(i).kind is .star) { break; }
+            i += 1;
+            if self.peek(i).kind is .bang { i += 1; }
+        }
+        return i;
+    }
+
+    Bool starts_block(self) {
+        return self.peek().kind is .left_brace || self.at_keyword(.kw_unsafe) || self.at_keyword(.kw_comptime);
+    }
+
+    Bool starts_binding(self, Bool pattern = false) {
+        _ start = self.peek().kind;
+        if !(start is .ident(_) || start is .underscore || start is .left_paren
+            || self.at_keyword(.kw_self_type)) { return false; }
+        guard self.after_type(0) is .some(index) else { return false; }
+        if !(self.peek(index).kind is .ident(_)) { return false; }
+        // 解构中的绑定可直接跟逗号或右括号。独立声明须与尾表达式 x & y 区分。
+        if (pattern) { return !self.at_keyword(.kw_in, index); }
+        _ rest = self.peek(index + 1).kind;
+        return rest is .bang || rest is .assign || rest is .semicolon;
+    }
+
+    ir.Attribute? tuple_pattern(Self&! self, ir.Context& ctx, Int depth) {
+        if (depth > 128) { self.fail("pattern_nesting_limit"); return null; }
+        self.cursor += 1;
+        _ items! = small.SmallVector<ir.Parameter>();
+        while !self.eat(.right_paren()) {
+            if self.peek().kind is .underscore && self.binding_end(1, false) {
+                self.cursor += 1;
+                items.add(.integer(0));
+            } else if self.peek().kind is .left_paren && !self.starts_binding(pattern = true) {
+                guard self.tuple_pattern(ctx, depth + 1) is .some(pattern) else { return null; }
+                items.add(.attribute(pattern));
+            } else if (self.at_keyword(.kw_ref)) {
+                _ attrs! = small.SmallVector<ir.Attribute>();
+                if (!self.item_pattern(ctx, attrs$.mut_ref(), false)) { return null; }
+                items.add(.attribute(attrs.get(0)));
+            } else {
+                guard self.binding(ctx) is .some(local) else { return null; }
+                items.add(local.encode(ctx));
+            }
+            if (self.eat(.right_paren())) { break; }
+            if (!self.eat(.comma())) { self.fail("expected_comma"); return null; }
+        }
+        return ctx.attribute(syntax.dialect(ctx), "tuple_pattern", items.slice());
+    }
+
+    ir.Value? selection(Self&! self, ir.Context& ctx, ir.Body&! body, ir.Block block, Int depth) {
+        if (depth >= 128) { self.fail("expression_nesting_limit"); return null; }
+        _ loc = self.location(self.peek());
+        self.cursor += 1;
+        guard self.expression(ctx, body, block, 0, depth + 1, false) is .some(subject) else { return null; }
+        if (!self.eat(.left_brace())) { self.fail("expected_left_brace"); return null; }
+        ir.Value[1] args = [subject];
+        _ op = body.append(ctx, block, self.ops.selection, args[..], loc);
+        ir.Type[0] none = [];
+        ir.Value[0] empty = [];
+        _ region = body.region(op, 0);
+        _ arms = body.add_block(region, none[..]);
+        while !self.eat(.right_brace()) {
+            _ site = self.location(self.peek());
+            _ patterns! = small.SmallVector<ir.Attribute>();
+            if (self.at_keyword(.kw_else)) { self.cursor += 1; }
+            else {
+                while true {
+                    guard self.match_pattern(ctx, 0, true) is .some(pattern) else { return null; }
+                    patterns.add(pattern);
+                    if (!self.eat(.comma())) { break; }
+                }
+            }
+            if (!self.eat(.fat_arrow())) { self.fail("expected_fat_arrow"); return null; }
+            _ arm = body.append(ctx, arms, self.ops.arm, empty[..], site, patterns.slice());
+            _ nested = body.region(arm, 0);
+            _ entry = body.add_block(nested, none[..]);
+            if (self.eat(.left_brace())) {
+                if (!self.statements(ctx, body, entry, depth + 1)) { return null; }
+            } else {
+                guard self.expression(ctx, body, entry, 0, depth + 1) is .some(value) else { return null; }
+                ir.Value[1] result = [value];
+                body.append(ctx, entry, self.ops.tail, result[..], site);
+            }
+            if (!self.eat(.comma())) { self.eat(.semicolon()); }
+        }
+        return body.result(op);
+    }
+
+    /// 匹配保留候选、元组和字面量的层次。名称和载荷类型在取得被匹配值后解析。
+    ir.Attribute? match_pattern(Self&! self, ir.Context& ctx, Int depth, Bool root) {
+        if (depth > 128) { self.fail("pattern_nesting_limit"); return null; }
+        // 带名称的限定类型（例如 catch std.fs.FileError err）仍是绑定。
+        _ qualified = self.peek().kind is .ident(_) && self.peek(1).kind is .dot
+            && (root || !self.starts_binding(pattern = true));
+        _ variant = qualified || self.eat(.dot());
+        if variant || self.peek().kind is .left_paren {
+            _ parts! = small.SmallVector<ir.Parameter>();
+            if (qualified) {
+                guard self.type_path(ctx, "path") is .some(path) else { return null; }
+                parts.add(.attribute(path));
+            } else if (variant) {
+                guard self.name(ctx) is .some(label) else { return null; }
+                parts.add(.attribute(label));
+            }
+            if (self.eat(.left_paren())) {
+                while !self.eat(.right_paren()) {
+                    guard self.match_pattern(ctx, depth + 1, false) is .some(child) else { return null; }
+                    parts.add(.attribute(child));
+                    if (self.eat(.right_paren())) { break; }
+                    if (!self.eat(.comma())) { self.fail("expected_comma"); return null; }
+                }
+            }
+            UInt8[]& kind = if variant { "case_pattern" } else { "tuple_pattern" };
+            return ctx.attribute(syntax.dialect(ctx), kind, parts.slice());
+        }
+        _ negative = self.eat(.minus());
+        if self.peek().kind is .int_lit(id) {
+            self.cursor += 1;
+            ir.Parameter[1] parts = [.attribute(syntax.spelling(ctx, self.symbols.text(id)))];
+            UInt8[]& kind = if negative { "negative_pattern" } else { "integer_pattern" };
+            return ctx.attribute(syntax.dialect(ctx), kind, parts[..]);
+        }
+        if (negative) { self.fail("expected_integer_literal"); return null; }
+        if (self.at_keyword(.kw_true) || self.at_keyword(.kw_false)) {
+            _ flag = self.at_keyword(.kw_true);
+            self.cursor += 1;
+            return syntax.spelling(ctx, if flag { "true" } else { "false" });
+        }
+        if (root) { self.fail("expected_match_pattern"); return null; }
+        _ attrs! = small.SmallVector<ir.Attribute>();
+        if (!self.item_pattern(ctx, attrs$.mut_ref(), false)) { return null; }
+        if (attrs.len() == 0) { return syntax.spelling(ctx, "_"); }
+        return attrs.get(0);
+    }
+
+    Bool binding_end(self, Int offset, Bool loop) {
+        if (loop) { return self.at_keyword(.kw_in, offset); }
+        return self.peek(offset).kind is .right_paren || self.peek(offset).kind is .comma
+            || self.peek(offset).kind is .left_brace;
+    }
+
+    Bool item_pattern(
+        Self&! self, ir.Context& ctx, small.SmallVector<ir.Attribute>&! attrs, Bool loop
+    ) {
+        if self.peek().kind is .underscore && self.binding_end(1, loop) {
+            self.cursor += 1;
+        } else if self.peek().kind is .left_paren && !self.starts_binding(pattern = true) {
+            guard self.tuple_pattern(ctx, 0) is .some(pattern) else { return false; }
+            attrs.add(pattern);
+        } else {
+            _ borrowed = self.at_keyword(.kw_ref);
+            if (borrowed) { self.cursor += 1; }
+            _ writable = borrowed && self.eat(.bang());
+            syntax.Input local;
+            if self.peek().kind is .ident(_) && (self.binding_end(1, loop)
+                || self.peek(1).kind is .bang && self.binding_end(2, loop)) {
+                _ start = self.peek().span.start;
+                ir.Parameter[1] args = [.source_offset(start)];
+                _ t = ctx.attribute(syntax.dialect(ctx), "wildcard", args[..]);
+                guard self.name(ctx) is .some(label) else { return false; }
+                local = syntax.Input(name = label, name_start = start, annotation = t,
+                    implicit_self = false, mutable_binding = self.eat(.bang()));
+            } else {
+                guard self.binding(ctx) is .some(binding) else { return false; }
+                local = binding;
+            }
+            guard local.encode(ctx) is .attribute(attr) else { return false; }
+            if (borrowed) {
+                attrs.add(syntax.BorrowPattern(binding = attr, writable = writable).encode(ctx));
+            } else { attrs.add(attr); }
+        }
+        return true;
+    }
+
+    // 上界和下界都在循环外按源码顺序求值。循环体只保存一次语法区域。
+    Bool iteration(Self&! self, ir.Context& ctx, ir.Body&! body, ir.Block block, Int depth) {
+        if (depth >= 128) { return self.fail("expression_nesting_limit"); }
+        _ loc = self.location(self.peek());
+        self.cursor += 1;
+        _ attrs! = small.SmallVector<ir.Attribute>();
+        if (!self.item_pattern(ctx, attrs$.mut_ref(), true)) { return false; }
+        if (!self.at_keyword(.kw_in)) { return self.fail("expected_keyword"); }
+        self.cursor += 1;
+        guard self.expression(ctx, body, block, 0, depth + 1, false) is .some(first) else { return false; }
+        ir.Operation op;
+        if (self.eat(.dot_dot())) {
+            guard self.expression(ctx, body, block, 0, depth + 1, false) is .some(limit) else { return false; }
+            ir.Value[2] bounds = [first, limit];
+            op = body.append(ctx, block, self.ops.range_loop, bounds[..], loc, attrs.slice());
+        } else {
+            ir.Value[1] source = [first];
+            op = body.append(ctx, block, self.ops.iteration, source[..], loc, attrs.slice());
+        }
+        if (!self.eat(.left_brace())) { return self.fail("expected_left_brace"); }
+        ir.Type[0] none = [];
+        _ region = body.region(op, 0);
+        _ nested = body.add_block(region, none[..]);
+        return self.statements(ctx, body, nested, depth + 1);
+    }
+
+    /// 初始化器有独立的求值边界。名字在初值之后才加入当前词法作用域。
+    Bool local_constant(Self&! self, ir.Context& ctx, ir.Body&! body, ir.Block block, Int depth) {
+        _ loc = self.location(self.peek());
+        self.cursor += 1;
+        syntax.Input local;
+        if (self.starts_binding()) {
+            guard self.binding(ctx) is .some(binding) else { return false; }
+            local = binding;
+        } else {
+            _ start = self.peek().span.start;
+            if !(self.peek().kind is .ident(_)) { return self.fail("expected_name"); }
+            guard self.name(ctx) is .some(label) else { return false; }
+            ir.Parameter[1] args = [.source_offset(start)];
+            _ t = ctx.attribute(syntax.dialect(ctx), "wildcard", args[..]);
+            local = syntax.Input(name = label, name_start = start, annotation = t, implicit_self = false,
+                mutable_binding = self.eat(.bang()));
+        }
+        if (local.mutable_binding) { return self.fail("mutable_const_binding"); }
+        if (!self.eat(.assign())) { return self.fail("expected_initializer"); }
+        ir.Value[0] empty = [];
+        ir.Type[0] none = [];
+        _ op = body.append(ctx, block, self.ops.local_constant, empty[..], loc);
+        _ region = body.region(op, 0);
+        _ nested = body.add_block(region, none[..]);
+        guard self.expression(ctx, body, nested, 0, depth + 1) is .some(value) else { return false; }
+        if (!self.eat(.semicolon())) { return self.fail("expected_semicolon"); }
+        ir.Value[1] tail = [value];
+        body.append(ctx, nested, self.ops.tail, tail[..], loc);
+        guard local.encode(ctx) is .attribute(attr) else { return false; }
+        ir.Attribute[1] attrs = [attr];
+        ir.Value[1] initial = [body.result(op)];
+        body.append(ctx, block, self.ops.bind, initial[..], loc, attrs[..]);
+        return true;
+    }
+
+    Bool statement(Self&! self, ir.Context& ctx, ir.Body&! body, ir.Block block, Int depth) {
+        if (self.at_keyword(.kw_throw)) {
+            _ site = self.location(self.peek());
+            self.cursor += 1;
+            guard self.expression(ctx, body, block, 0, depth) is .some(value) else { return false; }
+            if (!self.eat(.semicolon())) { return self.fail("expected_semicolon"); }
+            ir.Value[1] args = [value];
+            body.append(ctx, block, self.ops.raise, args[..], site);
+            return true;
+        }
+        if (self.at_keyword(.kw_defer)) {
+            _ loc = self.location(self.peek());
+            self.cursor += 1;
+            ir.Value[0] empty = [];
+            ir.Type[0] none = [];
+            _ op = body.append(ctx, block, self.ops.deferred, empty[..], loc);
+            _ region = body.region(op, 0);
+            _ nested = body.add_block(region, none[..]);
+            if (self.eat(.left_brace())) { return self.statements(ctx, body, nested, depth + 1); }
+            guard self.expression(ctx, body, nested, 0, depth + 1) is .some(value) else { return false; }
+            if (!self.eat(.semicolon())) { return self.fail("expected_semicolon"); }
+            ir.Value[1] result = [value];
+            body.append(ctx, nested, self.ops.tail, result[..], loc);
+            return true;
+        }
+        if (self.at_keyword(.kw_const)) { return self.local_constant(ctx, body, block, depth); }
+        if (self.at_keyword(.kw_for)) { return self.iteration(ctx, body, block, depth); }
+        if (self.at_keyword(.kw_while) || self.at_keyword(.kw_guard)) {
+            return self.control(ctx, body, block, depth) != null;
+        }
+        _ start = self.peek();
+        _ loc = self.location(start);
+        if (self.at_keyword(.kw_alias)) { return self.fail("alias_requires_namespace"); }
+        if (self.at_keyword(.kw_break) || self.at_keyword(.kw_continue)) {
+            _ kind = if self.at_keyword(.kw_break) { self.ops.stop } else { self.ops.resume };
+            self.cursor += 1;
+            if (!self.eat(.semicolon())) { return self.fail("expected_semicolon"); }
+            ir.Value[0] empty = [];
+            body.append(ctx, block, kind, empty[..], loc);
+            return true;
+        }
+        Bool returning! = false;
+        if start.kind is .ident(id) && self.symbols.keyword(id) is .some(kw) { returning = kw == .kw_return; }
+        if (returning) {
+            self.cursor += 1;
+            if (self.eat(.semicolon())) {
+                ir.Value[0] empty = [];
+                _ unit = body.append(ctx, block, self.ops.unit, empty[..], loc);
+                ir.Value[1] args = [body.result(unit)];
+                body.append(ctx, block, self.ops.ret, args[..], loc);
+                return true;
+            }
+        }
+        else if start.kind is .left_paren && self.peek(self.after_group()).kind is .assign {
+            guard self.tuple_pattern(ctx, 0) is .some(pattern) else { return false; }
+            if (!self.eat(.assign())) { return self.fail("expected_initializer"); }
+            guard self.expression(ctx, body, block, 0, depth) is .some(value) else { return false; }
+            if (!self.eat(.semicolon())) { return self.fail("expected_semicolon"); }
+            ir.Attribute[1] attrs = [pattern];
+            ir.Value[1] args = [value];
+            body.append(ctx, block, self.ops.bind, args[..], loc, attrs[..]);
+            return true;
+        } else if (!self.at_keyword(.kw_if) && !self.at_keyword(.kw_switch) && !self.at_keyword(.kw_import)
+            && !self.starts_block() && self.starts_binding()) {
+            guard self.binding(ctx) is .some(local)
+                && local.encode(ctx) is .attribute(binding) else { return false; }
+            _ site = ir.Location(source = loc.source, start = local.name_start$.some(),
+                length = ctx.attribute_name(local.name).length);
+            ir.Attribute[1] attrs = [binding];
+            if (self.eat(.semicolon())) {
+                ir.Value[0] empty = [];
+                body.append(ctx, block, self.ops.uninit, empty[..], site, attrs[..]);
+                return true;
+            }
+            if (!self.eat(.assign())) { return self.fail("expected_initializer"); }
+            guard self.expression(ctx, body, block, 0, depth) is .some(value) else { return false; }
+            if (!self.eat(.semicolon())) { return self.fail("expected_semicolon"); }
+            ir.Value[1] args = [value];
+            body.append(ctx, block, self.ops.bind, args[..], site, attrs[..]);
+            return true;
+        }
+        guard self.expression(ctx, body, block, 0, depth) is .some(value) else { return false; }
+        _ op_kind = self.peek().kind;
+        UInt8[]& compound = if op_kind is .plus_assign { "+" } else if op_kind is .minus_assign { "-" }
+            else if op_kind is .star_assign { "*" } else if op_kind is .slash_assign { "/" }
+            else if op_kind is .percent_assign { "%" } else if op_kind is .amp_assign { "&" }
+            else if op_kind is .pipe_assign { "|" } else if op_kind is .caret_assign { "^" }
+            else if op_kind is .lt_lt_assign { "<<" } else if op_kind is .gt_gt_assign { ">>" } else { "" };
+        if !returning && (op_kind is .assign || compound.length != 0) {
+            self.cursor += 1;
+            // 保留左侧位置。右侧可调用修改同一位置的函数，旧值必须在调用前取出。
+            ir.Value? saved! = null;
+            if (compound.length != 0) {
+                ir.Value[1] target = [value];
+                _ read = body.append(ctx, block, self.ops.update_read, target[..], loc);
+                saved = body.result(read);
+            }
+            guard self.expression(ctx, body, block, 0, depth) is .some(rhs) else { return false; }
+            if (!self.eat(.semicolon())) { return self.fail("expected_semicolon"); }
+            if saved is .some(old) {
+                ir.Value[3] args = [value, old, rhs];
+                ir.Attribute[1] attrs = [syntax.spelling(ctx, compound)];
+                body.append(ctx, block, self.ops.update, args[..], loc, attrs[..]);
+            } else {
+                ir.Value[2] args = [value, rhs];
+                body.append(ctx, block, self.ops.assign, args[..], loc);
+            }
+            return true;
+        }
+        if (returning && !self.eat(.semicolon())) { return self.fail("expected_semicolon"); }
+        if (!returning && self.eat(.semicolon())) {
+            if body.definition(value) is .result(def, _) && body.name(def) == self.ops.import_value {
+                return self.fail("import_requires_module_namespace");
+            }
+            if (self.ops.call_statement(ctx, body, value)) { return true; }
+            self.diagnostics.add(diagnostic.Diagnostic(.error, .parser, diagnostic.DiagnosticCode("expected_statement"),
+                diagnostic.SourceRange(self.file, start.span), "expected statement"));
+            return false;
+        }
+        if !returning && !(self.peek().kind is .right_brace) {
+            if body.definition(value) is .result(def, _) && self.ops.block_expression(body.name(def)) { return true; }
+            return self.fail("expected_right_brace");
+        }
+        ir.Value[1] args = [value];
+        _ op = if returning { self.ops.ret } else { self.ops.tail };
+        body.append(ctx, block, op, args[..], loc);
+        return true;
+    }
+
+    /// 未指定名字的文件导入默认使用文件名，去掉目录和 .jiang 后缀。
+    ir.Attribute? file_name(ir.Context& ctx, UInt8[]& path) {
+        Int end! = path.length;
+        while end > 0 && path[end - 1] == '/' { end -= 1; }
+        Int start! = end;
+        while start > 0 && path[start - 1] != '/' { start -= 1; }
+        if (end - start > 6 && string.equal(path[end - 6..end], ".jiang")) { end -= 6; }
+        if (start == end) { return null; }
+        return syntax.spelling(ctx, path[start..end]);
+    }
+
+    Bool package_block(Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out, Int name) {
+        self.cursor = name;
+        _ target! = ir.ConversionTarget();
+        target.allow(syntax.dialect(ctx));
+        _ builder! = ir.Builder<syntax.ParseTarget>(syntax.ParseTarget(), target);
+        guard package_syntax.Package().convert(ctx, self, builder$.mut_ref()) is .some(items) else { return false; }
+        out.append_all(items);
+        return true;
+    }
+
+    Bool where_clause(Self&! self, ir.Context& ctx, small.SmallVector<ir.Parameter>&! clauses) {
+        self.cursor += 2;
+        if (!self.eat(.left_paren())) { return self.fail("expected_left_paren"); }
+        while true {
+            _ start = self.peek().span.start;
+            guard self.name(ctx) is .some(name) else { return false; }
+            if (self.eat(.dot())) {
+                if (!self.eat(.left_bracket())) { return self.fail("expected_left_bracket"); }
+                _ offset = self.peek().span.start;
+                guard self.type_path(ctx, "path") is .some(path) else { return false; }
+                _ length = self.tokens[self.cursor - 1].span.end() - offset;
+                _ qualifier = syntax.NamePath(path = path, start = offset, length = length);
+                if (!self.eat(.right_bracket())) { return self.fail("expected_right_bracket"); }
+                if (!self.eat(.dot())) { return self.fail("expected_dot"); }
+                _ site = self.peek().span;
+                guard self.name(ctx) is .some(member) else { return false; }
+                if (!self.eat(.eq_eq())) { return self.fail("expected_equality"); }
+                guard self.associated_value(ctx) is .some(value) else { return false; }
+                _ arg = syntax.BoundArgument(name = member, start = site.start, length = site.length, value = value);
+                _ eq = syntax.Equation(subject = name, start = start, equal = true,
+                    qualifier = qualifier, binding = arg);
+                clauses.add(.attribute(eq.encode(ctx)));
+            } else if (self.eat(.colon())) {
+                guard self.parameter_constraint(ctx, name) is .some(clause) else { return false; }
+                clauses.add(.attribute(clause.encode(ctx)));
+            } else {
+                _ equal = self.eat(.eq_eq());
+                if (!equal && !self.eat(.bang_eq())) { return self.fail("expected_colon"); }
+                guard self.associated_value(ctx) is .some(pattern) else { return false; }
+                _ clause = syntax.TypeEquation(name = name, pattern = pattern, equal = equal);
+                clauses.add(.attribute(clause.encode(ctx)));
+            }
+            if (self.eat(.right_paren())) { break; }
+            if (!self.eat(.comma())) { return self.fail("expected_comma"); }
+        }
+        return true;
+    }
+
+    Bool function(
+        Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out, ir.Location loc,
+        ir.Attribute t, ir.Attribute label, ir.Attribute? container, Bool exported, Bool restricted,
+        ir.Attribute? external, ir.Attribute? lifetime_attr, ir.Parameter[]& clauses,
+        ir.Attribute? entry = null, ir.Attribute? async_attr = null, ir.Attribute? link_name = null,
+        Bool always_inline = false
+    ) {
+        syntax.ParameterList? parameters! = null;
+        if (self.eat(.lt())) {
+            guard self.type_parameters(ctx, loc) is .some(items) else { return false; }
+            parameters = items;
+        }
+        if (!self.eat(.left_paren())) { return self.fail("expected_left_paren"); }
+        guard self.inputs(ctx, out, container, parameters, clauses) is .some(params) else { return false; }
+        _ prototype = self.eat(.semicolon());
+        if (always_inline && prototype) { return self.fail("inline_attribute_invalid_target"); }
+        if (external != null && !prototype) { return self.fail("extern_function_body_not_allowed"); }
+        if (!prototype && !self.eat(.left_brace())) { return self.fail("expected_left_brace"); }
+        _ attrs! = small.SmallVector<ir.Attribute>();
+        attrs.add(t);
+        attrs.add(label);
+        attrs.add(params);
+        self.context_attrs(ctx, attrs$.mut_ref(), container, parameters, clauses);
+        if (exported) { attrs.add(syntax.spelling(ctx, "public")); }
+        if (restricted) { attrs.add(syntax.spelling(ctx, "unsafe")); }
+        if entry is .some(role) { attrs.add(role); }
+        if async_attr is .some(marker) { attrs.add(marker); }
+        if link_name is .some(name) { attrs.add(name); }
+        if (always_inline) { attrs.add(syntax.spelling(ctx, "inline")); }
+        if external is .some(marker) { attrs.add(marker); }
+        else if (prototype) { attrs.add(syntax.spelling(ctx, "prototype")); }
+        if lifetime_attr is .some(contract) { attrs.add(contract); }
+        _ body! = ir.Body.create(ctx, self.ops.function, loc, attrs.slice());
+        if (prototype) { out.add(body); return true; }
+        ir.Type[0] empty = [];
+        _ region = body.region(body.root(), 0);
+        _ block = body.add_block(region, empty[..]);
+        if (!self.statements(ctx, body$.mut_ref(), block, 0)) { return false; }
+        out.add(body);
+        return true;
+    }
+
+    Bool extension(
+        Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out, Bool exported,
+        Bool restricted, ir.Parameter[]& clauses
+    ) {
+        _ loc = self.location(self.peek());
+        self.cursor += 1;
+        _ id! = std.StringBuilder();
+        id.append("<extend.");
+        id.append(loc.start);
+        id.append(">");
+        _ label = syntax.spelling(ctx, id.slice());
+        syntax.ParameterList? parameters! = null;
+        if (self.eat(.lt())) {
+            guard self.type_parameters(ctx, loc) is .some(items) else { return false; }
+            parameters = items;
+        }
+        guard self.annotation(ctx) is .some(target) else { return false; }
+        _ attrs! = small.SmallVector<ir.Attribute>();
+        attrs.add(label);
+        attrs.add(target);
+        if (exported) { attrs.add(syntax.spelling(ctx, "public")); }
+        if (restricted) { attrs.add(syntax.spelling(ctx, "unsafe")); }
+        self.context_attrs(ctx, attrs$.mut_ref(), null, parameters, clauses);
+        _ supplies = self.eat(.colon());
+        if supplies {
+            guard self.bounds(ctx, true) is .some(set) else { return false; }
+            attrs.add(set);
+        }
+        _ kind = syntax.extension_op(ctx);
+        out.add(ir.Body.create(ctx, kind, loc, attrs.slice()));
+        if (supplies && self.eat(.semicolon())) { return true; }
+        return self.methods(ctx, out, label, true);
+    }
+
+    Bool associated_item(
+        Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out, ir.Attribute owner, Bool requirement,
+        Bool exported, ir.Parameter[]& clauses
+    ) {
+        _ loc = self.location(self.peek());
+        self.cursor += 1;
+        _ start = self.peek().span.start;
+        guard self.type_path(ctx, "path") is .some(path) else { return false; }
+        _ length = self.tokens[self.cursor - 1].span.end() - start;
+        _ name = syntax.NamePath(path = path, start = start, length = length).encode(ctx);
+        _ attrs! = small.SmallVector<ir.Attribute>();
+        attrs.add(owner);
+        attrs.add(name);
+        if (self.eat(.assign())) {
+            guard self.associated_value(ctx) is .some(value) else { return false; }
+            UInt8[]& tag = if requirement { "default" } else if exported { "public_binding" } else { "binding" };
+            attrs.add(syntax.spelling(ctx, tag));
+            attrs.add(value);
+        } else if (!requirement) { return self.fail("expected_assign"); }
+        else if (self.eat(.colon())) {
+            if (self.at_keyword(.kw_const)) {
+                self.cursor += 1;
+                guard self.annotation(ctx) is .some(t) else { return false; }
+                attrs.add(syntax.spelling(ctx, "const"));
+                attrs.add(t);
+            } else {
+                guard self.bounds(ctx) is .some(set) else { return false; }
+                attrs.add(syntax.spelling(ctx, "constraint"));
+                attrs.add(set);
+            }
+        }
+        if (!self.eat(.semicolon())) { return self.fail("expected_semicolon"); }
+        if (clauses.length > 0) { attrs.add(ctx.attribute(syntax.dialect(ctx), "where", clauses)); }
+        _ op = syntax.associated_op(ctx);
+        out.add(ir.Body.create(ctx, op, loc, attrs.slice()));
+        return true;
+    }
+
+    Bool methods(
+        Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out, ir.Attribute label, Bool visibility
+    ) {
+        if (!self.eat(.left_brace())) { return self.fail("expected_left_brace"); }
+        return self.method_items(ctx, out, label, visibility);
+    }
+
+    Bool nested_declaration(
+        Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out, ir.Attribute parent, Bool exported
+    ) {
+        if (ctx.arguments(parent).length >= 128) { return self.fail("nesting_too_deep"); }
+        ir.Parameter[0] clauses = [];
+        if (self.at_keyword(.kw_enum)) {
+            return self.enumeration(ctx, out, exported, null, clauses[..], parent);
+        }
+        return self.record(ctx, out, exported, self.location(self.peek()), null, clauses[..], null, parent);
+    }
+
+    Bool constructor(
+        Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out, ir.Location site, ir.Attribute label,
+        Bool visible, ir.Attribute? contract, ir.Parameter[]& conditions, Bool always_inline
+    ) {
+        self.cursor += 1;
+        ir.Attribute name! = syntax.spelling(ctx, "init");
+        if self.peek().kind is .ident(_) {
+            guard self.name(ctx) is .some(label) else { return false; }
+            name = label;
+        }
+        if self.peek().kind is .left_paren && !self.at_keyword(.kw_self, 1) {
+            return self.fail("init_requires_self");
+        }
+        _ kind = syntax.spelling(ctx, "init");
+        return self.function(ctx, out, site, kind, name, label, visible, false, null,
+            contract, conditions, always_inline = always_inline);
+    }
+
+    Bool method_items(
+        Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out, ir.Attribute label, Bool visibility
+    ) {
+        while !self.eat(.right_brace()) {
+            ir.Attribute? contract! = null;
+            Bool always_inline! = false;
+            _ conditions! = small.SmallVector<ir.Parameter>();
+            while self.peek().kind is .at {
+                if (self.attribute_named("inline")) {
+                    if (!self.inline_attribute()) { return false; }
+                    always_inline = true;
+                    continue;
+                }
+                if (self.attribute_named("entry")) { return self.fail("entry_requires_module_declaration"); }
+                if (self.at_keyword(.kw_where, 1)) {
+                    if (!self.where_clause(ctx, conditions$.mut_ref())) { return false; }
+                    continue;
+                }
+                if (contract != null) { return self.fail("duplicate_life_attribute"); }
+                guard self.lifetime(ctx) is .some(attr) else { return false; }
+                contract = attr;
+            }
+            _ visible = self.at_keyword(.kw_public);
+            if (visible) { self.cursor += 1; }
+            if (always_inline && self.non_function()) { return self.fail("inline_attribute_invalid_target"); }
+            if (self.at_keyword(.kw_associated)) {
+                if (contract != null) { return self.fail("invalid_lifetime_target"); }
+                if (!self.associated_item(ctx, out, label, !visibility, visible, conditions.slice())) { return false; }
+                continue;
+            }
+            _ site = self.location(self.peek());
+            if (self.at_keyword(.kw_struct) || self.at_keyword(.kw_enum)) {
+                if (contract != null || conditions.len() != 0) {
+                    return self.fail("unsupported_attribute");
+                }
+                if (!self.nested_declaration(ctx, out, label, visible)) { return false; }
+                continue;
+            }
+            if (self.at_keyword(.kw_alias)) {
+                if (contract != null || conditions.len() != 0) { return self.fail("unsupported_attribute"); }
+                if (!self.alias_declaration(ctx, out, site, visible, label)) { return false; }
+                continue;
+            }
+            if (visibility && self.at_keyword(.kw_init)) {
+                if (!self.constructor(ctx, out, site, label, visible, contract, conditions.slice(), always_inline)) {
+                    return false;
+                }
+                continue;
+            }
+            _ restricted = self.at_keyword(.kw_unsafe);
+            if (restricted) { self.cursor += 1; }
+            guard self.effects(ctx, false, restricted) is .some(effects) else { return false; }
+            guard self.annotation(ctx) is .some(t) && self.name(ctx) is .some(name) else { return false; }
+            // Trait 方法随接口可见。实现方法才有独立的可见性要求。
+            if (!self.function(ctx, out, site, t, name, label, visible && visibility, restricted, null,
+                contract, conditions.slice(), async_attr = effects.async_marker(ctx),
+                always_inline = always_inline)) { return false; }
+        }
+        return true;
+    }
+
+    ir.Attribute? variant(
+        Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out, Bool generic
+    ) {
+        ir.Attribute? binding! = null;
+        if self.peek().kind is .at {
+            guard self.lifetime(ctx, true) is .some(contract) else { return null; }
+            binding = contract;
+            if self.peek().kind is .at { self.fail("duplicate_life_attribute"); return null; }
+        }
+        // 枚举项的可见性由外层类型决定。
+        if (self.at_keyword(.kw_public)) { self.cursor += 1; }
+        _ start = self.peek().span.start;
+        guard self.name(ctx) is .some(label) else { return null; }
+        ir.Attribute? payload! = null;
+        if self.peek().kind is .left_paren {
+            guard self.base_type(ctx, 0) is .some(t) else { return null; }
+            payload = t;
+        }
+        syntax.Initializer tag! = .absent;
+        if (self.eat(.assign())) {
+            _ negative = self.peek().kind is .minus;
+            _ shift = if negative { 1 } else { 0 };
+            _ atom = self.peek(shift);
+            _ next = self.peek(shift + 1).kind;
+            _ simple = next is .comma || next is .right_brace || next is .semicolon;
+            if simple && atom.kind is .int_lit(id) {
+                Int? minus = if negative { self.peek().span.start } else { null };
+                self.cursor += shift + 1;
+                _ lit = syntax.Literal(kind = .int_lit, text = syntax.spelling(ctx, self.symbols.text(id)),
+                    start = atom.span.start, length = atom.span.length);
+                tag = .literal(lit, minus);
+            } else if generic && simple && !negative && atom.kind is .ident(_) {
+                guard self.name(ctx) is .some(name) else { return null; }
+                tag = .reference(name);
+            } else {
+                ir.Parameter[1] position = [.source_offset(self.peek().span.start)];
+                _ inferred = ctx.attribute(syntax.dialect(ctx), "wildcard", position[..]);
+                ir.Parameter[0] empty = [];
+                guard self.declaration_expression(ctx, out, inferred, null, null, empty[..], "discriminant")
+                    is .some(name) else { return null; }
+                tag = .expression(name);
+            }
+        }
+        return syntax.Variant.encode(ctx, label, start, payload, tag, binding);
+    }
+
+    Bool enumeration(
+        Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out, Bool exported,
+        ir.Attribute? regions, ir.Parameter[]& clauses, ir.Attribute? parent = null
+    ) {
+        self.cursor += 1;
+        ir.Attribute? storage! = null;
+        if (self.eat(.left_bracket())) {
+            guard self.annotation(ctx) is .some(t) else { return false; }
+            storage = t;
+            if (!self.eat(.right_bracket())) { return self.fail("expected_right_bracket"); }
+        }
+        _ loc = self.location(self.peek());
+        guard self.name(ctx) is .some(simple) else { return false; }
+        _ label = if parent is .some(owner) { syntax.nested_name(ctx, owner, simple) } else { simple };
+        syntax.ParameterList? parameters! = null;
+        if (self.eat(.lt())) {
+            guard self.type_parameters(ctx, loc) is .some(items) else { return false; }
+            parameters = items;
+        }
+        ir.Attribute? traits! = null;
+        if (self.eat(.colon())) {
+            guard self.bounds(ctx, true) is .some(set) else { return false; }
+            traits = set;
+        }
+        if (!self.eat(.left_brace())) { return self.fail("expected_left_brace"); }
+        _ items! = small.SmallVector<ir.Parameter>();
+        Bool members! = false;
+        while !self.eat(.right_brace()) {
+            guard self.variant(ctx, out, parameters != null) is .some(item) else { return false; }
+            items.add(.attribute(item));
+            if (self.eat(.semicolon())) { members = true; break; }
+            if (self.eat(.right_brace())) { break; }
+            if (!self.eat(.comma())) { return self.fail("expected_comma"); }
+        }
+        _ attrs! = small.SmallVector<ir.Attribute>();
+        attrs.add(label);
+        attrs.add(ctx.attribute(syntax.dialect(ctx), "variants", items.slice()));
+        if (exported) { attrs.add(syntax.spelling(ctx, "public")); }
+        self.context_attrs(ctx, attrs$.mut_ref(), null, parameters, clauses);
+        if traits is .some(set) { attrs.add(set); }
+        if regions is .some(attr) { attrs.add(attr); }
+        if storage is .some(t) { attrs.add(t); }
+        _ kind = syntax.enum_op(ctx);
+        out.add(ir.Body.create(ctx, kind, loc, attrs.slice()));
+        if (members) { return self.method_items(ctx, out, label, true); }
+        return true;
+    }
+
+    /// 布局选项只接受十进制的字节数。显式零和未给出对齐须在这里区分。
+    Bool record_options(Self&! self, ir.Context& ctx, ir.Attribute?&! options) {
+        Bool packed! = false;
+        Int alignment! = 0;
+        while !(self.peek().kind is .right_bracket) {
+            _ token = self.peek();
+            guard token.kind is .ident(id) else { return self.fail("expected_struct_option"); }
+            _ name = self.symbols.text(id);
+            self.cursor += 1;
+            if (string.equal(name, "packed")) {
+                if (packed) { return self.fail("duplicate_struct_option", self.location(token)); }
+                packed = true;
+            } else if (string.equal(name, "align")) {
+                if (alignment != 0) { return self.fail("duplicate_struct_option", self.location(token)); }
+                if (!self.eat(.assign())) { return self.fail("expected_assign"); }
+                guard self.peek().kind is .int_lit(number) else { return self.fail("expected_integer_literal"); }
+                for c in self.symbols.text(number) {
+                    if (c == UInt8(95)) { continue; }
+                    _ digit = Int(c) - 48;
+                    if (digit < 0 || digit > 9) { return self.fail("invalid_struct_align"); }
+                    if (alignment > (9223372036854775807 - digit) / 10) { return self.fail("struct_align_invalid"); }
+                    alignment = alignment * 10 + digit;
+                }
+                if (alignment == 0) { return self.fail("struct_align_invalid"); }
+                if ((alignment & (alignment - 1)) != 0) { return self.fail("struct_align_not_power_of_two"); }
+                self.cursor += 1;
+            } else { return self.fail("expected_struct_option", self.location(token)); }
+            if (!self.eat(.comma())) { break; }
+        }
+        if (!self.eat(.right_bracket())) { return self.fail("expected_right_bracket"); }
+        if (packed || alignment > 0) {
+            ir.Parameter[2] args = [.integer(if packed { 1 } else { 0 }), .integer(alignment)];
+            options$.set(ctx.attribute(syntax.dialect(ctx), "record_options", args[..]));
+        }
+        return true;
+    }
+
+    Bool record(
+        Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out, Bool exported, ir.Location loc,
+        ir.Attribute? regions, ir.Parameter[]& clauses, ir.Attribute? entry, ir.Attribute? parent = null
+    ) {
+        self.cursor += 1;
+        ir.Attribute? options! = null;
+        if (self.eat(.left_bracket()) && !self.record_options(ctx, options$.mut_ref())) { return false; }
+        guard self.name(ctx) is .some(simple) else { return false; }
+        _ label = if parent is .some(owner) { syntax.nested_name(ctx, owner, simple) } else { simple };
+        syntax.ParameterList? parameters! = null;
+        if (self.eat(.lt())) {
+            guard self.type_parameters(ctx, loc) is .some(items) else { return false; }
+            parameters = items;
+        }
+        ir.Attribute? traits! = null;
+        if (self.eat(.colon())) {
+            guard self.bounds(ctx, true) is .some(set) else { return false; }
+            traits = set;
+        }
+        if (!self.eat(.left_brace())) { return self.fail("expected_left_brace"); }
+        // 先保留声明的位置。字段解析完成后再填充成员列表，方法维持源码顺序。
+        _ position = out.len();
+        _ kind = syntax.record_op(ctx);
+        out.add(ir.Body.create(ctx, kind, loc));
+        _ fields! = small.SmallVector<ir.Parameter>();
+        while !self.eat(.right_brace()) {
+            Int? lifetime_start! = null;
+            Bool always_inline! = false;
+            _ conditions! = small.SmallVector<ir.Parameter>();
+            while self.peek().kind is .at {
+                if (self.attribute_named("inline")) {
+                    if (!self.inline_attribute()) { return false; }
+                    always_inline = true;
+                    continue;
+                }
+                if (self.attribute_named("entry")) { return self.fail("entry_requires_module_declaration"); }
+                if (self.at_keyword(.kw_where, 1)) {
+                    if (!self.where_clause(ctx, conditions$.mut_ref())) { return false; }
+                    continue;
+                }
+                // 字段和方法共用 @life。先跳过标注，等成员种类确定后再解析内容。
+                if (!self.at_keyword(.kw_life, 1) && !self.attribute_named("region")) {
+                    self.cursor += 1;
+                    return self.fail("unsupported_attribute");
+                }
+                if (lifetime_start != null) { return self.fail("duplicate_life_attribute"); }
+                if !(self.peek(2).kind is .left_paren) { self.cursor += 2; return self.fail("expected_left_paren"); }
+                _ end = self.after_group(2);
+                if !(self.peek(end - 1).kind is .right_paren) { return self.fail("expected_right_paren"); }
+                lifetime_start = self.cursor;
+                self.cursor += end;
+            }
+            _ visible = self.at_keyword(.kw_public);
+            if (visible) { self.cursor += 1; }
+            if (always_inline && self.non_function()) { return self.fail("inline_attribute_invalid_target"); }
+            if (self.at_keyword(.kw_associated)) {
+                if (lifetime_start != null) { return self.fail("invalid_lifetime_target"); }
+                if (!self.associated_item(ctx, out, label, false, visible, conditions.slice())) { return false; }
+                continue;
+            }
+            _ site = self.location(self.peek());
+            if (self.at_keyword(.kw_struct) || self.at_keyword(.kw_enum)) {
+                if (lifetime_start != null || conditions.len() != 0) {
+                    return self.fail("unsupported_attribute");
+                }
+                if (!self.nested_declaration(ctx, out, label, visible)) { return false; }
+                continue;
+            }
+            if (self.at_keyword(.kw_alias)) {
+                if (lifetime_start != null || conditions.len() != 0) {
+                    return self.fail("unsupported_attribute");
+                }
+                if (!self.alias_declaration(ctx, out, site, visible, label)) { return false; }
+                continue;
+            }
+            ir.Attribute? contract! = null;
+            if lifetime_start is .some(start) && (self.at_keyword(.kw_deinit) || self.at_keyword(.kw_init)) {
+                guard self.member_lifetime(ctx, start, false) is .some(value) else { return false; }
+                contract = value;
+            }
+            if (self.at_keyword(.kw_deinit)) {
+                self.cursor += 1;
+                _ kind = syntax.spelling(ctx, "deinit");
+                if (!self.function(ctx, out, site, kind, kind, label, visible, false, null,
+                    contract, conditions.slice(), always_inline = always_inline)) { return false; }
+                continue;
+            }
+            if (self.at_keyword(.kw_init)) {
+                if (!self.constructor(ctx, out, site, label, visible, contract, conditions.slice(), always_inline)) {
+                    return false;
+                }
+                continue;
+            }
+            _ restricted = self.at_keyword(.kw_unsafe);
+            if (restricted) { self.cursor += 1; }
+            guard self.effects(ctx, false, restricted) is .some(effects) else { return false; }
+            guard self.annotation(ctx) is .some(t) else { return false; }
+            _ method = self.peek(1).kind is .left_paren || self.peek(1).kind is .lt;
+            ir.Parameter binding! = .integer(0);
+            if lifetime_start is .some(start) {
+                guard self.member_lifetime(ctx, start, !method) is .some(value) else { return false; }
+                if method { contract = value; } else { binding = .attribute(value); }
+            }
+            if (method) {
+                guard self.name(ctx) is .some(name) else { return false; }
+                if (!self.function(ctx, out, site, t, name, label, visible, restricted, null,
+                    contract, conditions.slice(), async_attr = effects.async_marker(ctx),
+                    always_inline = always_inline)) { return false; }
+                continue;
+            }
+            if (always_inline) { return self.fail("inline_attribute_invalid_target"); }
+            if (!effects.empty()) { return self.fail("expected_function"); }
+            if (conditions.len() > 0) { return self.fail("invalid_where_target"); }
+            while true {
+                _ start = self.peek().span.start;
+                guard self.name(ctx) is .some(name) else { return false; }
+                _ writable = self.eat(.bang());
+                syntax.Initializer value! = .absent;
+                if (self.eat(.assign())) {
+                    ir.Parameter[0] empty = [];
+                    guard self.declaration_expression(ctx, out, t, label, null, empty[..], "field_default")
+                        is .some(expr)
+                        else { return false; }
+                    value = .expression(expr);
+                }
+                _ field = syntax.Field(name = name, start = start, writable = writable, initializer = value);
+                fields.add(.attribute(t));
+                fields.add(field.encode(ctx));
+                fields.add(.integer(if visible { 1 } else { 0 }));
+                fields.add(binding);
+                if (!self.eat(.comma())) { break; }
+            }
+            if (!self.eat(.semicolon())) { return self.fail("expected_semicolon"); }
+        }
+        _ members = ctx.attribute(syntax.dialect(ctx), "members", fields.slice());
+        _ attrs! = small.SmallVector<ir.Attribute>();
+        attrs.add(label);
+        attrs.add(members);
+        if (exported) { attrs.add(syntax.spelling(ctx, "public")); }
+        if parameters is .some(items) { attrs.add(items.value); }
+        if (clauses.length > 0) { attrs.add(ctx.attribute(syntax.dialect(ctx), "where", clauses)); }
+        if traits is .some(set) { attrs.add(set); }
+        if entry is .some(role) { attrs.add(role); }
+        if regions is .some(decl) { attrs.add(decl); }
+        if options is .some(layout) { attrs.add(layout); }
+        out.set(position, ir.Body.create(ctx, kind, loc, attrs.slice()));
+        return true;
+    }
+
+    ir.Attribute? lifetime_path(Self&! self, ir.Context& ctx, ir.Attribute root) {
+        _ args! = small.SmallVector<ir.Parameter>();
+        while self.eat(.dot()) {
+            if (args.len() == 0) { args.add(.attribute(root)); }
+            guard self.name(ctx) is .some(member) else { return null; }
+            args.add(.attribute(member));
+        }
+        if self.peek().kind is .left_bracket { self.fail("invalid_lifetime_name"); return null; }
+        if (args.len() == 0) { return root; }
+        return ctx.attribute(syntax.dialect(ctx), "life_path", args.slice());
+    }
+
+    ir.Attribute? lifetime_atom(Self&! self, ir.Context& ctx, Int depth) {
+        if (!self.eat(.left_paren())) {
+            if (self.at_keyword(.kw_return)) {
+                self.cursor += 1;
+                _ label = syntax.spelling(ctx, "return");
+                return self.lifetime_path(ctx, label);
+            }
+            if (self.at_keyword(.kw_self)) {
+                self.cursor += 1;
+                _ label = syntax.spelling(ctx, "self");
+                return self.lifetime_path(ctx, label);
+            }
+            guard self.name(ctx) is .some(root) else { return null; }
+            return self.lifetime_path(ctx, root);
+        }
+        if (depth >= 128) { self.fail("expression_nesting_limit"); return null; }
+        _ parts! = small.SmallVector<ir.Parameter>();
+        while true {
+            guard self.lifetime_origin(ctx, depth + 1) is .some(part) else { return null; }
+            parts.add(.attribute(part));
+            if (self.eat(.right_paren())) {
+                if (parts.len() == 1) { return part; }
+                break;
+            }
+            if (!self.eat(.comma())) { self.fail("expected_comma"); return null; }
+        }
+        return ctx.attribute(syntax.dialect(ctx), "life_product", parts.slice());
+    }
+
+    ir.Attribute? lifetime_origin(Self&! self, ir.Context& ctx, Int depth = 0) {
+        guard self.lifetime_atom(ctx, depth) is .some(first) else { return null; }
+        if (!self.eat(.amp())) { return first; }
+        _ parts! = small.SmallVector<ir.Parameter>();
+        parts.add(.attribute(first));
+        while true {
+            guard self.lifetime_atom(ctx, depth) is .some(next) else { return null; }
+            parts.add(.attribute(next));
+            if (!self.eat(.amp())) { break; }
+        }
+        return ctx.attribute(syntax.dialect(ctx), "life_meet", parts.slice());
+    }
+
+    ir.Attribute? member_lifetime(Self&! self, ir.Context& ctx, Int start, Bool field) {
+        _ resume = self.cursor;
+        self.cursor = start;
+        _ attr = self.lifetime(ctx, field);
+        self.cursor = resume;
+        return attr;
+    }
+
+    ir.Attribute? lifetime(Self&! self, ir.Context& ctx, Bool field = false) {
+        self.cursor += 1;
+        Bool region! = false;
+        if !field && self.peek().kind is .ident(id) { region = string.equal(self.symbols.text(id), "region"); }
+        if (!region && !self.at_keyword(.kw_life)) { self.fail("unsupported_attribute"); return null; }
+        self.cursor += 1;
+        if (!self.eat(.left_paren())) { self.fail("expected_left_paren"); return null; }
+        _ pairs! = small.SmallVector<ir.Parameter>();
+        while !self.eat(.right_paren()) {
+            ir.Attribute target;
+            if (self.at_keyword(.kw_return) && !region && !field) {
+                target = syntax.spelling(ctx, "return");
+                self.cursor += 1;
+            } else if field && self.peek().kind is .left_paren && self.peek(1).kind is .right_paren {
+                self.cursor += 2;
+                ir.Parameter[1] empty = [.integer(0)];
+                target = ctx.attribute(syntax.dialect(ctx), "empty_shape", empty[..]);
+            } else if (field) {
+                guard self.lifetime_origin(ctx) is .some(item) else { return null; }
+                target = item;
+            } else if (self.at_keyword(.kw_self)) {
+                target = syntax.spelling(ctx, "self");
+                self.cursor += 1;
+            } else {
+                guard self.name(ctx) is .some(label) else { return null; }
+                target = label;
+            }
+            if (!field && !region) {
+                guard self.lifetime_path(ctx, target) is .some(path) else { return null; }
+                pairs.add(.attribute(path));
+                if (!self.eat(.colon())) { self.fail("expected_colon"); return null; }
+                guard self.lifetime_origin(ctx) is .some(origin) else { return null; }
+                pairs.add(.attribute(origin));
+            } else if (self.eat(.colon())) {
+                pairs.add(.attribute(target));
+                if (field) {
+                    guard self.lifetime_origin(ctx) is .some(origin) else { return null; }
+                    pairs.add(.attribute(origin));
+                } else {
+                    guard self.name(ctx) is .some(origin) else { return null; }
+                    if (self.eat(.assign())) {
+                        guard self.name(ctx) is .some(anchor) else { return null; }
+                        ir.Parameter[2] args = [.attribute(origin), .attribute(anchor)];
+                        _ value = ctx.attribute(syntax.dialect(ctx), "region_default", args[..]);
+                        pairs.add(.attribute(value));
+                    } else { pairs.add(.attribute(origin)); }
+                }
+            } else {
+                pairs.add(.attribute(target));
+                pairs.add(.integer(0));
+            }
+            if (self.eat(.right_paren())) { break; }
+            if (!self.eat(.comma())) { self.fail("expected_comma"); return null; }
+        }
+        if (region) { return ctx.attribute(syntax.dialect(ctx), "region", pairs.slice()); }
+        return ctx.attribute(syntax.dialect(ctx), "life", pairs.slice());
+    }
+
+    /// 关联值可能是类型、常量或待推导枚举成员。保留拼写和位置，解析时不查询 Trait。
+    ir.Attribute? associated_value(Self&! self, ir.Context& ctx) {
+        _ tok = self.peek();
+        if (self.eat(.dot())) {
+            guard self.name(ctx) is .some(label) else { return null; }
+            ir.Parameter[1] parts = [.attribute(label)];
+            _ path = ctx.attribute(syntax.dialect(ctx), "path", parts[..]);
+            _ length = self.tokens[self.cursor - 1].span.end() - tok.span.start;
+            return syntax.NamePath(path = path, start = tok.span.start, length = length, contextual = true).encode(ctx);
+        }
+        if self.scalar_literal(ctx) is .some(literal) { return literal.encode(ctx); }
+        return self.annotation(ctx);
+    }
+
+    ir.Attribute? bound_arguments(Self&! self, ir.Context& ctx) {
+        _ args! = small.SmallVector<ir.Parameter>();
+        if (self.eat(.lt())) {
+            while true {
+                _ site = self.peek().span;
+                ir.Attribute? name! = null;
+                if self.peek().kind is .ident(_) && self.peek(1).kind is .assign {
+                    guard self.name(ctx) is .some(label) else { return null; }
+                    name = label;
+                    self.cursor += 1;
+                }
+                guard self.associated_value(ctx) is .some(value) else { return null; }
+                _ length = if name != null { site.length } else { self.peek().span.start - site.start };
+                _ arg = syntax.BoundArgument(name = name, start = site.start, length = length, value = value);
+                args.add(.attribute(arg.encode(ctx)));
+                _ more = self.eat(.comma());
+                if (self.close_arguments() != null) { break; }
+                if (!more) { self.fail("expected_comma"); return null; }
+            }
+        }
+        return ctx.attribute(syntax.dialect(ctx), "arguments", args.slice());
+    }
+
+    ir.Attribute? bounds(Self&! self, ir.Context& ctx, Bool parents = false) {
+        _ items! = small.SmallVector<ir.Parameter>();
+        while true {
+            _ negative = self.eat(.bang());
+            _ start = self.peek().span.start;
+            guard self.type_path(ctx, "path") is .some(path) else { return null; }
+            _ last = self.tokens[self.cursor - 1].span;
+            guard self.bound_arguments(ctx) is .some(args) else { return null; }
+            _ bound = syntax.TraitBound(path = path, negative = negative, start = start,
+                length = last.end() - start, arguments = args);
+            items.add(.attribute(bound.encode(ctx)));
+            if (!self.eat(.amp()) && !(parents && self.eat(.comma()))) { break; }
+            if self.peek().kind is .left_brace { self.fail("expected_name"); return null; }
+        }
+        return ctx.attribute(syntax.dialect(ctx), "bounds", items.slice());
+    }
+
+    syntax.GenericParameter? parameter_constraint(Self&! self, ir.Context& ctx, ir.Attribute name) {
+        if (self.at_keyword(.kw_const)) {
+            self.cursor += 1;
+            guard self.annotation(ctx) is .some(t) else { return null; }
+            return syntax.GenericParameter(name = name, inline_const = true,
+                constant_type = syntax.TypeExpr.decode(ctx, t));
+        }
+        guard self.bounds(ctx) is .some(set) else { return null; }
+        return syntax.GenericParameter(name = name, inline_const = false, bounds = set);
+    }
+
+    syntax.ParameterList? type_parameters(Self&! self, ir.Context& ctx, ir.Location loc) {
+        _ items! = small.SmallVector<ir.Parameter>();
+        while true {
+            guard self.name(ctx) is .some(name) else { return null; }
+            syntax.GenericParameter param;
+            if (self.eat(.colon())) {
+                guard self.parameter_constraint(ctx, name) is .some(item) else { return null; }
+                param = item;
+            } else { param = syntax.GenericParameter(name = name, inline_const = false); }
+            items.add(.attribute(param.encode(ctx)));
+            _ more = self.eat(.comma());
+            if (self.close_arguments() != null) { break; }
+            if (!more) { self.fail("expected_comma"); return null; }
+        }
+        return syntax.ParameterList.create(ctx, items.slice(), loc);
+    }
+
+    Bool inline_attribute(Self&! self) {
+        self.cursor += 2;
+        if (!self.eat(.left_paren())) { return true; }
+        guard self.peek().kind is .ident(id) && string.equal(self.symbols.text(id), "always")
+            else { return self.fail("expected_inline_mode"); }
+        self.cursor += 1;
+        return self.eat(.right_paren()) || self.fail("expected_right_paren");
+    }
+
+    Bool non_function(self) {
+        return self.at_keyword(.kw_struct) || self.at_keyword(.kw_enum) || self.at_keyword(.kw_alias)
+            || self.at_keyword(.kw_associated) || self.at_keyword(.kw_import) || self.at_keyword(.kw_const)
+            || self.at_keyword(.kw_trait) || self.at_keyword(.kw_extend);
+    }
+
+    Bool attribute_named(self, UInt8[]& text) {
+        guard self.peek().kind is .at && self.peek(1).kind is .ident(id) else { return false; }
+        return string.equal(self.symbols.text(id), text);
+    }
+
+    ir.Attribute? named_attribute(Self&! self, ir.Context& ctx, Bool entry) {
+        self.cursor += 2;
+        if (!self.eat(.left_paren())) { self.fail("expected_left_paren"); return null; }
+        ir.Attribute label;
+        if (entry) {
+            guard self.peek().kind is .ident(id) && syntax.entry_role(self.symbols.text(id)) != null else {
+                self.fail("unknown_entry_kind");
+                return null;
+            }
+            label = syntax.spelling(ctx, self.symbols.text(id));
+        } else {
+            guard self.peek().kind is .double_quoted(id) else {
+                self.fail("expected_string_literal");
+                return null;
+            }
+            if (self.symbols.text(id).length == 0) { self.fail("invalid_link_symbol"); return null; }
+            label = syntax.spelling(ctx, self.symbols.text(id));
+        }
+        self.cursor += 1;
+        if (!self.eat(.right_paren())) { self.fail("expected_token"); return null; }
+        ir.Parameter[1] parts = [.attribute(label)];
+        return ctx.attribute(syntax.dialect(ctx), if entry { "entry" } else { "link_symbol" }, parts[..]);
+    }
+
+    /// 顶层语句块和常量初值共用独立词法作用域。只有常量的名字对源码可见。
+    Bool evaluation(
+        Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out, Bool exported = false, Bool builtin = false
+    ) {
+        _ loc = self.location(self.peek());
+        _ constant = self.at_keyword(.kw_const);
+        self.cursor += 1;
+        _ attrs! = small.SmallVector<ir.Attribute>();
+        if constant {
+            guard self.annotation(ctx) is .some(t) && self.name(ctx) is .some(label) else { return false; }
+            attrs.add(t);
+            attrs.add(label);
+            if (!builtin && !self.eat(.assign())) { return self.fail("expected_initializer"); }
+        } else {
+            _ name! = std.StringBuilder();
+            name.append("<comptime.");
+            name.append(loc.start);
+            name.append(">");
+            ir.Parameter[1] parts = [.attribute(syntax.spelling(ctx, "Void"))];
+            _ path = ctx.attribute(syntax.dialect(ctx), "path", parts[..]);
+            attrs.add(syntax.NamePath(path = path, start = loc.start, length = loc.length).encode(ctx));
+            attrs.add(syntax.spelling(ctx, name.slice()));
+        }
+        ir.Parameter[0] inputs = [];
+        attrs.add(syntax.InputList.create(ctx, inputs[..], 0).value$.some());
+        attrs.add(syntax.spelling(ctx, if constant { "const" } else { "comptime" }));
+        if (exported) { attrs.add(syntax.spelling(ctx, "public")); }
+        if (builtin) {
+            if (!self.eat(.semicolon())) { return self.fail("expected_semicolon"); }
+            out.add(ir.Body.create(ctx, self.ops.builtin_constant, loc, attrs.slice()));
+            return true;
+        }
+        _ body! = ir.Body.create(ctx, self.ops.function, loc, attrs.slice());
+        ir.Type[0] empty = [];
+        _ region = body.region(body.root(), 0);
+        _ block = body.add_block(region, empty[..]);
+        if (!constant) {
+            if (!self.eat(.left_brace())) { return self.fail("expected_left_brace"); }
+            if (!self.statements(ctx, body$.mut_ref(), block, 0)) { return false; }
+        } else {
+            guard self.expression(ctx, body$.mut_ref(), block, 0, 0) is .some(value) else { return false; }
+            ir.Value[1] args = [value];
+            body.append(ctx, block, self.ops.tail, args[..], loc);
+        }
+        if (constant && !self.eat(.semicolon())) { return self.fail("expected_semicolon"); }
+        out.add(body);
+        return true;
+    }
+
+    Bool alias_declaration(
+        Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out, ir.Location loc,
+        Bool exported, ir.Attribute? container
+    ) {
+        _ legacy_import = self.at_keyword(.kw_import);
+        self.cursor += 1;
+        ir.Attribute label;
+        if legacy_import && self.peek().kind is .ident(id) && self.peek(1).kind is .semicolon {
+            label = syntax.spelling(ctx, self.symbols.text(id));
+        } else if legacy_import && self.peek().kind is .double_quoted(id) {
+            guard Self.file_name(ctx, self.symbols.text(id)) is .some(name) else {
+                return self.fail("expected_import_path");
+            }
+            label = name;
+        } else {
+            if (self.eat(.star())) {
+                if (container != null) { return self.fail("import_requires_module_namespace"); }
+                label = syntax.spelling(ctx, "*");
+            } else {
+                guard self.name(ctx) is .some(name) else { return false; }
+                label = name;
+                if (!legacy_import && self.eat(.semicolon())) {
+                    ir.Parameter[1] part = [.attribute(label)];
+                    _ path = ctx.attribute(syntax.dialect(ctx), "type_path", part[..]);
+                    out.add(syntax.alias_body(ctx, label, loc, path, loc, exported, container));
+                    return true;
+                }
+            }
+            if (!self.eat(.assign())) { return self.fail("expected_alias_target"); }
+        }
+        _ importing = legacy_import || self.at_keyword(.kw_import);
+        if (importing && !legacy_import) { self.cursor += 1; }
+        _ target = self.location(self.peek());
+        ir.Attribute value;
+        if (importing) {
+            guard self.import_target(ctx) is .some(path) else { return false; }
+            value = path;
+        } else if self.peek().kind is .escaped_ident(_) {
+            guard self.name(ctx, true) is .some(symbol) else { return false; }
+            ir.Parameter[1] part = [.attribute(symbol)];
+            value = ctx.attribute(syntax.dialect(ctx), "type_path", part[..]);
+        } else if (self.at_keyword(.kw_if) || self.at_keyword(.kw_comptime)) {
+            return self.initializer(ctx, out, loc, label, exported, self.ops.computed_alias, container);
+        } else {
+            guard self.annotation(ctx) is .some(t) else { return false; }
+            if syntax.NamePath.decode(ctx, t) is .some(name) {
+                value = ctx.attribute(syntax.dialect(ctx), "type_path", ctx.arguments(name.path));
+            } else { value = t; }
+        }
+        if (!self.eat(.semicolon())) { return self.fail("expected_semicolon"); }
+        out.add(syntax.alias_body(ctx, label, loc, value, target, exported, container));
+        return true;
+    }
+
+    ir.Attribute? import_target(Self&! self, ir.Context& ctx) {
+        if self.peek().kind is .ident(_) {
+            guard self.name(ctx) is .some(name) else { return null; }
+            ir.Parameter[1] part = [.attribute(name)];
+            return ctx.attribute(syntax.dialect(ctx), "import_package", part[..]);
+        }
+        guard self.peek().kind is .double_quoted(id) else { self.fail("expected_import_path"); return null; }
+        ir.Parameter[1] part = [.attribute(syntax.spelling(ctx, self.symbols.text(id)))];
+        self.cursor += 1;
+        return ctx.attribute(syntax.dialect(ctx), "import_path", part[..]);
+    }
+
+    Bool global_binding(
+        Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out, ir.Location site,
+        syntax.Input binding, Bool exported, ir.Attribute? link_name, Bool external
+    ) {
+        if external && self.peek().kind is .assign { return self.fail("extern_global_initializer_not_allowed"); }
+        guard binding.encode(ctx) is .attribute(attr) else { return self.fail("invalid_global"); }
+        return self.initializer(ctx, out, site, attr, exported, self.ops.global_binding,
+            link_name = link_name, external = external);
+    }
+
+    Bool initializer(
+        Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out, ir.Location site,
+        ir.Attribute attr, Bool exported, ir.OperationName kind, ir.Attribute? container = null,
+        ir.Attribute? link_name = null, Bool external = false
+    ) {
+        _ attrs! = small.SmallVector<ir.Attribute>();
+        attrs.add(attr);
+        if (exported) { attrs.add(syntax.spelling(ctx, "public")); }
+        if container is .some(owner) { attrs.add(syntax.container_attr(ctx, owner)); }
+        if link_name is .some(name) { attrs.add(name); }
+        if (external) { attrs.add(syntax.spelling(ctx, "extern")); }
+        _ body! = ir.Body.create(ctx, kind, site, attrs.slice());
+        if (kind == self.ops.computed_alias || self.eat(.assign())) {
+            ir.Type[0] none = [];
+            _ region = body.region(body.root(), 0);
+            _ entry = body.add_block(region, none[..]);
+            guard self.expression(ctx, body$.mut_ref(), entry, 0, 0) is .some(value) else { return false; }
+            ir.Value[1] result = [value];
+            body.append(ctx, entry, self.ops.tail, result[..], site);
+        }
+        if (!self.eat(.semicolon())) { return self.fail("expected_semicolon"); }
+        out.add(body);
+        return true;
+    }
+
+    Bool builtin_marker(self) {
+        if self.peek(1).kind is .left_bracket && self.peek(2).kind is .ident(id)
+            && string.equal(self.symbols.text(id), "builtin") && self.peek(3).kind is .right_bracket { return true; }
+        return false;
+    }
+
+    /// 单条外部声明保留显式 C ABI，调用权限由签名转换决定。
+    Int extern_end(self) {
+        if self.peek(1).kind is .left_bracket && self.peek(2).kind is .ident(id)
+            && string.equal(self.symbols.text(id), "C") && self.peek(3).kind is .right_bracket { return 4; }
+        return 1;
+    }
+
+    Bool declarations(Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out,
+        Bool manifest, Int?&! package_index
+    ) {
+        Bool extern_block! = false;
+        while !(self.peek().kind is .eof) {
+            if (extern_block && self.eat(.right_brace())) {
+                extern_block = false;
+                continue;
+            }
+            if !extern_block && self.peek().kind is .hash {
+                guard package_syntax.package_name(self.tokens, self.symbols, self.cursor) is .some(name)
+                    else { return self.fail("lang_dependency_not_found"); }
+                if (package_index$.get() != null) { return self.fail("package_duplicate_declaration"); }
+                if (!self.package_block(ctx, out, name)) { return false; }
+                package_index$.set(out.len() - 1);
+                continue;
+            }
+            if (!extern_block && self.at_keyword(.kw_comptime)) {
+                if (!self.evaluation(ctx, out)) { return false; }
+                continue;
+            }
+            if (!extern_block && self.at_keyword(.kw_extern) && self.peek(self.extern_end()).kind is .left_brace) {
+                self.cursor += self.extern_end() + 1;
+                extern_block = true;
+                continue;
+            }
+            ir.Attribute? lifetime_attr! = null;
+            ir.Attribute? regions! = null;
+            ir.Attribute? entry! = null;
+            ir.Attribute? async_attr! = null;
+            ir.Attribute? link_name! = null;
+            Bool always_inline! = false;
+            _ clauses! = small.SmallVector<ir.Parameter>();
+            while self.peek().kind is .at {
+                if (self.attribute_named("inline")) {
+                    if (!self.inline_attribute()) { return false; }
+                    always_inline = true;
+                    continue;
+                }
+                if (self.attribute_named("entry")) {
+                    if (entry != null) { return self.fail("duplicate_entry"); }
+                    entry = self.named_attribute(ctx, true);
+                    if (entry == null) { return false; }
+                    continue;
+                }
+                if (self.attribute_named("link_symbol")) {
+                    if (link_name != null) { return self.fail("duplicate_link_symbol"); }
+                    link_name = self.named_attribute(ctx, false);
+                    if (link_name == null) { return false; }
+                    continue;
+                }
+                if (self.at_keyword(.kw_where, 1)) {
+                    if (!self.where_clause(ctx, clauses$.mut_ref())) { return false; }
+                    continue;
+                }
+                guard self.lifetime(ctx) is .some(contract) else { return false; }
+                if (string.equal(ctx.attribute_name(contract), "region")) {
+                    if (regions != null) { return self.fail("duplicate_region_attribute"); }
+                    regions = contract;
+                } else {
+                    if (lifetime_attr != null) { return self.fail("duplicate_life_attribute"); }
+                    lifetime_attr = contract;
+                }
+            }
+            Bool exported! = false;
+            Bool external! = extern_block;
+            Bool c_abi! = false;
+            Bool builtin! = false;
+            Bool restricted! = false;
+            while true {
+                if (!exported && self.at_keyword(.kw_public)) { exported = true; }
+                else if (!external && self.at_keyword(.kw_extern)) {
+                    external = true;
+                    if (self.builtin_marker()) {
+                        builtin = true;
+                        self.cursor += 4;
+                        continue;
+                    }
+                    _ size = self.extern_end();
+                    c_abi = size > 1;
+                    self.cursor += size;
+                    continue;
+                }
+                else if (!restricted && self.at_keyword(.kw_unsafe)) { restricted = true; }
+                else if (async_attr == null && self.at_keyword(.kw_async)) {
+                    guard self.effects(ctx, false, restricted) is .some(effects) else { return false; }
+                    async_attr = effects.async_marker(ctx);
+                    continue;
+                }
+                else { break; }
+                self.cursor += 1;
+            }
+            if (always_inline && self.non_function()) { return self.fail("inline_attribute_invalid_target"); }
+            if (entry != null && (self.at_keyword(.kw_alias) || self.at_keyword(.kw_import)
+                || self.at_keyword(.kw_trait) || self.at_keyword(.kw_extend))) {
+                return self.fail("entry_attribute_invalid_target");
+            }
+            if ((async_attr != null || link_name != null) && (self.at_keyword(.kw_struct)
+                || self.at_keyword(.kw_alias) || self.at_keyword(.kw_import) || self.at_keyword(.kw_trait)
+                || self.at_keyword(.kw_extend))) { return self.fail("expected_function"); }
+            if ((external || restricted) && (self.at_keyword(.kw_struct) || self.at_keyword(.kw_alias)
+                || self.at_keyword(.kw_import))) { return self.fail("expected_function"); }
+            if (regions != null && !self.at_keyword(.kw_struct) && !self.at_keyword(.kw_enum)) {
+                return self.fail("region_attribute_invalid_target");
+            }
+            _ loc = self.location(self.peek(1));
+            if (lifetime_attr != null && (self.at_keyword(.kw_struct) || self.at_keyword(.kw_alias)
+                || self.at_keyword(.kw_import))) { return self.fail("invalid_lifetime_target"); }
+            if (clauses.slice().length > 0 && (self.at_keyword(.kw_alias)
+                || self.at_keyword(.kw_import))) { return self.fail("invalid_where_target"); }
+            if (self.at_keyword(.kw_const)) {
+                if (lifetime_attr != null || entry != null || clauses.slice().length != 0 || async_attr != null
+                    || link_name != null || restricted || (external && !builtin)) {
+                    return self.fail("unsupported_attribute");
+                }
+                if (!self.evaluation(ctx, out, exported, builtin)) { return false; }
+                continue;
+            }
+            if (self.at_keyword(.kw_extend)) {
+                if (lifetime_attr != null || external) { return self.fail("unsupported_attribute"); }
+                if (!self.extension(ctx, out, exported, restricted, clauses.slice())) { return false; }
+                continue;
+            }
+            if (self.at_keyword(.kw_trait)) {
+                if (lifetime_attr != null || restricted || external) {
+                    return self.fail("unsupported_attribute");
+                }
+                self.cursor += 1;
+                guard self.name(ctx) is .some(name) else { return false; }
+                _ attrs! = small.SmallVector<ir.Attribute>();
+                attrs.add(name);
+                if (exported) { attrs.add(syntax.spelling(ctx, "public")); }
+                if (self.eat(.lt())) {
+                    guard self.type_parameters(ctx, loc) is .some(items) else { return false; }
+                    attrs.add(items.value);
+                }
+                if (self.eat(.colon())) {
+                    guard self.bounds(ctx, true) is .some(set) else { return false; }
+                    attrs.add(set);
+                }
+                if (clauses.len() > 0) { attrs.add(ctx.attribute(syntax.dialect(ctx), "where", clauses.slice())); }
+                _ kind = syntax.trait_op(ctx);
+                out.add(ir.Body.create(ctx, kind, loc, attrs.slice()));
+                if (self.eat(.semicolon())) { continue; }
+                if (!self.methods(ctx, out, name, false)) { return false; }
+                continue;
+            }
+            if (self.at_keyword(.kw_enum)) {
+                if (entry != null) { return self.fail("entry_attribute_invalid_target"); }
+                if (lifetime_attr != null) { return self.fail("invalid_lifetime_target"); }
+                if (restricted || external || async_attr != null || link_name != null) {
+                    return self.fail("expected_function");
+                }
+                if (!self.enumeration(ctx, out, exported, regions, clauses.slice())) { return false; }
+                continue;
+            }
+            if (self.at_keyword(.kw_struct)) {
+                if (!self.record(ctx, out, exported, loc, regions, clauses.slice(), entry)) { return false; }
+                continue;
+            }
+            if (self.at_keyword(.kw_import) || self.at_keyword(.kw_alias)) {
+                if (!self.alias_declaration(ctx, out, loc, exported, null)) { return false; }
+                continue;
+            }
+            guard self.annotation(ctx) is .some(t) else { return false; }
+            _ start = self.peek().span.start;
+            guard self.name(ctx, external) is .some(label) else { return false; }
+            if self.peek().kind is .assign || self.peek().kind is .bang || self.peek().kind is .semicolon {
+                if (always_inline) { return self.fail("inline_attribute_invalid_target"); }
+                if (builtin) { return self.fail("extern_builtin_requires_const"); }
+                if (restricted || entry != null || lifetime_attr != null
+                    || clauses.len() != 0 || async_attr != null) { return self.fail("unsupported_attribute"); }
+                _ binding = syntax.Input(name = label, name_start = start, annotation = t, implicit_self = false,
+                    mutable_binding = self.eat(.bang()));
+                if (!self.global_binding(ctx, out, loc, binding, exported, link_name, external)) { return false; }
+                continue;
+            }
+            ir.Attribute? marker! = null;
+            if (extern_block) { marker = syntax.spelling(ctx, "extern_block"); }
+            else if (builtin) { marker = syntax.spelling(ctx, "extern_builtin"); }
+            else if (external) { marker = syntax.spelling(ctx, if c_abi { "extern_c" } else { "extern" }); }
+            if (!self.function(ctx, out, loc, t, label, null, exported, restricted, marker,
+                lifetime_attr, clauses.slice(), entry, async_attr, link_name, always_inline)) { return false; }
+        }
+        if (manifest && package_index$.get() == null) { return self.fail("expected_package"); }
+        if (extern_block) { return self.fail("expected_right_brace"); }
+        return true;
+    }
+}
+
+public Bool scan(
+    source.SourceId file, UInt8[]& bytes, diagnostic.DiagnosticStore&! diagnostics,
+    interner.SymbolStore&! symbols, list.ArrayList<Token>&! tokens
+) {
+    _ text = std.jiang.syntax.Source(std.jiang.syntax.SourceId(file.to_index()), bytes);
+    _ lexer! = scanner.Tokenizer.from_source(file, .lexer, text);
+    {
+        _ inputs! = scanner.Inputs(symbols = symbols, diagnostics = diagnostics$.mut_ref());
+        // 每个插值只保存左括号前的深度，内部的嵌套调用、字符串和注释沿用普通扫描。
+        _ strings! = small.SmallVector<Int>();
+        Int depth! = 0;
+        Bool resume! = false;
+        while true {
+            _ tok = if resume { lexer.continue_string(inputs$.mut_ref()) }
+                else { lexer.next(inputs$.mut_ref(), interpolation = true) };
+            resume = false;
+            if tok.kind is .string_part { strings.add(depth); }
+            else if tok.kind is .left_paren { depth += 1; }
+            else if tok.kind is .right_paren {
+                depth -= 1;
+                if (!strings.empty() && strings.last() == depth) {
+                    strings.pop();
+                    resume = true;
+                }
+            }
+            if tok.kind is .hash {
+                _ line = tok.span.length == 3;
+                _ name! = if line { tok } else { lexer.next(inputs$.mut_ref()) };
+                if (!line) {
+                    // 仅文档由扫描器消费。保留 #jiang.package 等其他名称的完整路径。
+                    _ start = tokens.len();
+                    tokens.add(tok);
+                    if name.kind is .ident(prefix) && string.equal(inputs.symbols.text(prefix), "jiang") {
+                        tokens.add(name);
+                        name = lexer.next(inputs$.mut_ref());
+                        if !(name.kind is .dot) {
+                            tokens.add(name);
+                            if name.kind is .eof { break; }
+                            continue;
+                        }
+                        tokens.add(name);
+                        name = lexer.next(inputs$.mut_ref());
+                    }
+                    guard name.kind is .ident(id) && string.equal(inputs.symbols.text(id), "doc") else {
+                        tokens.add(name);
+                        if name.kind is .eof { break; }
+                        continue;
+                    }
+                    tokens.truncate(start);
+                }
+                _ input = std.jiang.syntax.Input(text, name.span, name.span.end(), if line { .line } else { .none });
+                _ doc! = docs.Scanner();
+                _ result = doc.scan(input);
+                if doc.issue is .some(issue) {
+                    _ code = diagnostic.context_diagnostic_code(issue.kind);
+                    inputs.diagnostics.add(diagnostic.Diagnostic(.error, .lexer, diagnostic.DiagnosticCode(code),
+                        diagnostic.SourceRange(file, issue.span), code));
+                    return false;
+                }
+                lexer.set_position(result.body_span.end());
+                continue;
+            }
+            // 扫描器保留单引号内的完整内容。Jiang 要求表达式、常量实参和哨兵均为一个标量。
+            if tok.kind is .single_quoted(id) {
+                _ value = inputs.symbols.text(id);
+                _ valid = value.length == 1 && value[0] < UInt8(128)
+                    || unicode.is_valid_utf8_at(value, 0) && unicode.utf8_len(value[0]) == value.length;
+                if (!valid) {
+                    inputs.diagnostics.add(diagnostic.Diagnostic(.error, .parser,
+                        diagnostic.DiagnosticCode("invalid_char_literal"), diagnostic.SourceRange(file, tok.span),
+                        "character literal must contain exactly one Unicode scalar"));
+                    return false;
+                }
+            }
+            tokens.add(tok);
+            if tok.kind is .eof { break; }
+        }
+    }
+    return diagnostics.empty();
+}
+
+/// 只决定是否加载隐式核心模块。可见性和重载决议仍由声明索引处理。
+Bool core_name(UInt8[]& name) {
+    return string.equal(name, "Equatable") || string.equal(name, "Hashable") || string.equal(name, "Hasher")
+        || string.equal(name, "hash") || string.equal(name, "to_bits") || string.equal(name, "equal")
+        || string.equal(name, "Iterator") || string.equal(name, "Sequence") || string.equal(name, "Collection")
+        || string.equal(name, "Contiguous") || string.equal(name, "Sendable")
+        || string.equal(name, "FromStringLiteral");
+}
+
+Bool executor_name(UInt8[]& name) {
+    return string.equal(name, "Executor") || string.equal(name, "ExecutorJob")
+        || string.equal(name, "Domain") || string.equal(name, "DomainKind")
+        || string.equal(name, "MainExecutor") || string.equal(name, "SerialExecutor")
+        || string.equal(name, "ConcurrentExecutor") || string.equal(name, "GlobalDomain")
+        || string.equal(name, "MainDomain") || string.equal(name, "global_domain")
+        || string.equal(name, "main_domain");
+}
+
+// 仅作为隐式模块的加载提示。名称绑定与可见性仍由 prelude.jiang 的公开声明决定。
+Bool prelude_name(UInt8[]& name) {
+    return string.equal(name, "String") || string.equal(name, "Utf8Error") || string.equal(name, "StringBuilder")
+        || string.equal(name, "Path") || string.equal(name, "PathBuilder") || string.equal(name, "Vector")
+        || string.equal(name, "Formattable") || string.equal(name, "print") || string.equal(name, "panic")
+        || string.equal(name, "Integer") || string.equal(name, "SignedInteger")
+        || string.equal(name, "UnsignedInteger") || string.equal(name, "FloatingPoint");
+}
+
+alias CoreUse = syntax.CoreUse;
+
+/// 仅记录候选名。遮蔽关系在当前文件声明登记后判断。
+CoreUse? core_use(ScannedFile& stream, Int i, UInt8[]& name) {
+    if (core_name(name)) { return CoreUse.traits; }
+    if (stream.qualified(i)) { return null; }
+    if (string.equal(name, "coroutine")) { return CoreUse.coroutine_module; }
+    if (executor_name(name)) { return CoreUse.executor; }
+    if (string.equal(name, "Atomic") || string.equal(name, "MemoryOrder")) { return CoreUse.atomic; }
+    if (string.equal(name, "AtomicValue")) { return CoreUse.scalar; }
+    if (string.equal(name, "Mutex")) { return CoreUse.mutex; }
+    if (prelude_name(name)) { return CoreUse.prelude; }
+    return null;
+}
+
+public enum Grammar: Copyable { declarations, manifest }
+
+public ir.Attribute source_key(ir.Context& ctx, Int id) {
+    ir.Parameter[1] args = [.integer(id)];
+    return ctx.attribute(syntax.dialect(ctx), "source_revision", args[..]);
+}
+
+/// 同一文件的边界探测和两种文法共用一个输入版本。确定缺失也有版本，不能与空文件混用。
+public ir.Attribute source_version(ir.Context& ctx, Int id, Int? revision) {
+    return if revision is .some(number) {
+        ir.Parameter[2] args = [.integer(id), .integer(number)];
+        ctx.attribute(syntax.dialect(ctx), "revision", args[..])
+    } else { syntax.spelling(ctx, "source_absent") };
+}
+
+public async ir.RequestObservation source_input(ir.Context& ctx, Int id, Int? revision) {
+    return ctx.shared.sync_input(source_key(ctx, id), source_version(ctx, id, revision));
+}
+
+public ir.Attribute parse_key(ir.Context& ctx, Int id, Grammar grammar = .declarations) {
+    ir.Parameter[2] args = [.integer(id), .integer(if grammar == .manifest { 1 } else { 0 })];
+    return ctx.attribute(syntax.dialect(ctx), "parsed_file", args[..]);
+}
+
+/// 文件扫描的全部结果归任务所有，词法符号复制到自身的 arena。只有解析时才访问 IR 上下文。
+struct ScannedFile: Movable {
+    source.SourceId file;
+    list.ArrayList<Token> tokens;
+    interner.SymbolStore symbols;
+    diagnostic.DiagnosticStore errors!;
+
+    init(self, Int id, UInt8[]& bytes) {
+        _ file = source.SourceId(id);
+        _ tokens! = list.ArrayList<Token>();
+        _ symbols! = interner.SymbolStore();
+        _ errors! = diagnostic.DiagnosticStore();
+        scan(file, bytes, errors$.mut_ref(), symbols$.mut_ref(), tokens$.mut_ref());
+        self.file = file;
+        self.tokens = tokens;
+        self.symbols = symbols;
+        self.errors = errors;
+    }
+
+    Int token_count(self) { return self.tokens.len(); }
+
+    Bool qualified(self, Int i) {
+        return i > 0 && (self.tokens.get(i - 1).kind is .dot || self.tokens.get(i - 1).kind is .question_dot);
+    }
+
+    /// 文档和字符串不构成名称依赖。
+    UInt8[]&? identifier(self, Int i) {
+        _ tok = self.tokens.get(i);
+        if tok.kind is .ident(id) { return self.symbols.text(id); }
+        if tok.kind is .escaped_ident(id) { return self.symbols.text(id); }
+        return null;
+    }
+
+    Bool parse(
+        Self&! self, ir.Context& ctx, syntax.FunctionOps ops, list.ArrayList<ir.Body>&! out, Grammar grammar,
+        Int?&! package_index
+    ) {
+        if (!self.errors.empty()) { return false; }
+        _ parser! = Parser(tokens = self.tokens.slice(), symbols = self.symbols$.ref(),
+            diagnostics = self.errors$.mut_ref(), file = self.file, ops = ops);
+        return parser.declarations(ctx, out, grammar == .manifest, package_index);
+    }
+}
+
+/// 解析任务只交付当前修订的语法、候选名与诊断。词法状态随任务释放。
+public struct ParsedFile: Movable {
+    public syntax.File file!;
+    // 只认内建转换生成的 info，普通同名常量不构成包边界。
+    public Int? package_index! = null;
+    // 只在本轮接收前保留匹配关系，提交后不保存旧修订或声明位置。
+    public syntax.FileMatches matches!;
+    diagnostic.DiagnosticStore errors! = diagnostic.DiagnosticStore();
+
+    @life(return: unit)
+    ir.Body& view(Self& unit) { return unit.file.root$.ref(); }
+
+    /// 调用方独占该文法的文件容器。源码修订同时约束普通声明与清单，换图不影响语法请求。
+    @life()
+    public async ParsedFile request(
+        ir.Context& ctx, syntax.FunctionOps ops, Int id, UInt8[]& bytes, Int revision,
+        syntax.File&? prior = null, Grammar grammar = .declarations
+    ) {
+        _ key = parse_key(ctx, id, grammar);
+        ParsedFile? result! = null;
+        while !(result$.ref() is .some(_)) {
+            _ input = source_input(ctx, id, revision);
+            _ claim = ctx.shared.request(key);
+            // 文件已移出容器，或原候选未被接受。仅有请求记录不能恢复已释放的 Body。
+            if claim is .ready(_) {
+                ir.Attribute[1] lost = [key];
+                ctx.shared.update(lost[..], { => true });
+                continue;
+            }
+            guard claim is .produce(ticket) else { continue; }
+            _ lease! = ir.RequestProduction(manager = ctx.shared$.ref(), ticket = ticket);
+            _ unit! = Self.parse(ctx, ops, id, bytes, revision, prior, grammar);
+            if (!unit.ready()) {
+                if (ctx.shared.current(input)) { result = unit; }
+                continue;
+            }
+            ir.RequestObservation[1] reads = [input];
+            unit.file.parsed = lease.publish(input.value, reads[..]);
+            if (unit.file.parsed != null) { result = unit; }
+        }
+        return result$.move()$.some();
+    }
+
+    /// 源操作只标识文件。解析期间借用当前修订的文本，成功后原位转为语法文件。
+    @life()
+    public async ParsedFile parse(
+        ir.Context& ctx, syntax.FunctionOps ops, Int id, UInt8[]& bytes, Int revision = 0,
+        syntax.File&? prior = null, Grammar grammar = .declarations
+    ) {
+        _ site = ir.Location(source = id, start = 0, length = 0);
+        _ root! = ir.Body.create(ctx, ops.source_file, site);
+        ir.Type[0] empty = [];
+        _ declarations = root.region(root.root(), 0);
+        root.add_block(declarations, empty[..]);
+        _ file = syntax.File(root = root, revision = revision);
+        _ result! = ParsedFile(file = file, matches = syntax.FileMatches(prior));
+        _ ok = try ir.PassManager.run_on<ParsedFile>(ctx, result$.mut_ref(), Self.view, ops.source_file, ops.file,
+            { [ctx, ops, bytes, grammar] unit => unit.run(ctx, ops, bytes, grammar) }) catch issue { false };
+        if ok && prior is .some(old) { result.matches.compare(result.file$.ref(), old); }
+        if (!ok && result.errors.empty()) {
+            _ range = diagnostic.SourceRange(source.SourceId(id), std.jiang.syntax.Span(0, 0));
+            result.errors.add(diagnostic.Diagnostic(.error, .parser, diagnostic.DiagnosticCode("invalid_syntax"),
+                range, "invalid file operation"));
+        }
+        return result;
+    }
+
+    Bool run(Self&! self, ir.Context& ctx, syntax.FunctionOps ops, UInt8[]& bytes, Grammar grammar) {
+        _ stream! = ScannedFile(self.file.id(), bytes);
+        _ ok = stream.parse(ctx, ops, self.file.root.children_mut(), grammar, self.package_index$.mut_ref());
+        self.errors = stream.errors.take();
+        if (!ok || !self.errors.empty()) { return false; }
+        ops.index_file(ctx, self.file$.mut_ref());
+        for Int i in 0..stream.token_count() {
+            if stream.tokens.get(i).kind is .string_part {
+                self.file.note_use(.prelude, syntax.spelling(ctx, "StringBuilder"));
+                continue;
+            }
+            guard stream.identifier(i) is .some(name)
+                && core_use(stream$.ref(), i, name) is .some(use) else { continue; }
+            self.file.note_use(use, syntax.spelling(ctx, name));
+        }
+        _ root = self.file.root.root();
+        return self.file.root.rename(ctx, root, ops.file);
+    }
+
+    @life(return: self & current)
+    public ir.Body& declaration(self, syntax.Files& current, Int ordinal) {
+        return self.matches.declaration(current.find(self.file.id()), self.file$.ref(), ordinal);
+    }
+
+    public Bool ready(self) { return self.errors.empty(); }
+
+    public Void report(Self self!, diagnostic.DiagnosticStore&! diagnostics) {
+        diagnostics.append(self.errors$.move());
+    }
+
+    public Bool publish(Self self!, diagnostic.DiagnosticStore&! diagnostics, syntax.Files&! out) {
+        if (!self.ready()) {
+            if (self.matches.current(out.find(self.file.id()))) { self.report(diagnostics); }
+            return false;
+        }
+        return out.add(self.file$.move(), self.matches$.ref());
+    }
+}
+
+// 私有诊断只引用静态错误码和源码范围。结果移交后仅由接收任务访问。
+public unsafe extend ParsedFile: Sendable;

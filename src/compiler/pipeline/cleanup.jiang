@@ -1,0 +1,773 @@
+#doc(module)
+    在函数内按位置登记析构义务。每个自定义析构函数独立跟踪存活状态，分支合流及循环回边共享标志。
+    清理路径只产生普通控制流和所有权方言操作，编译期与运行期执行相同的调用序列。
+#end
+
+alias Positions = ownership.loans.Positions;
+alias ownership = import "../dialect/jiang/ownership";
+alias ir = import "../ir";
+alias sema = import "../dialect/jiang/sema";
+alias coroutines = import "../dialect/jiang/coroutine";
+alias aggregate = import "../dialect/core/aggregate";
+alias func = import "../dialect/core/func";
+alias mem = import "../dialect/core/mem";
+alias convert = import "./convert.jiang";
+alias flow = import "./control.jiang";
+alias map = import "../support/map.jiang";
+alias list = import "../support/list.jiang";
+alias small = import "../support/small_vector.jiang";
+
+/// 同一个位置的所有清理动作共享一个标志。混合路径上移出前清零，写入后恢复。
+ir.Value track_slot(convert.Pipeline& p, ir.Body&! body, ir.Operation storage) {
+    _ loc = body.location(storage);
+    _ from = body.parent_block(storage)$.some();
+    _ tail = body.detach_before(body.next(storage)$.some());
+    _ live = if body.input_count(storage) == 0 { UInt64(0) } else { UInt64(1) };
+    ir.Value[1] initial = [p.constant(body, from, p.flag, live, loc)];
+    _ alloc = p.allocate(p.flag, false);
+    _ flag = body.result(body.append(p.ctx$.ref(), from, alloc, initial[..], loc));
+    body.append_suffix(from, tail);
+    return flag;
+}
+
+Void update_flag(convert.Pipeline& p, ir.Body&! body, ir.Value slot, ir.Value flag, Positions&! positions) {
+    Int? cursor! = body.first_use(slot);
+    while cursor is .some(index) {
+        _ edge = body.use_at(index);
+        cursor = edge.next;
+        guard p.slot_update(body, edge.user) is .some(write) else { continue; }
+        _ block = body.parent_block(edge.user)$.some();
+        // 覆盖时需先按旧标志判断是否析构。写入完成后，后继路径才能观察到新值。
+        _ anchor = if write { body.next(edge.user)$.some() } else { edge.user };
+        _ begin = body.operation_count();
+        _ after = body.detach_before(anchor);
+        _ at = body.location(edge.user);
+        _ bits = if write { UInt64(1) } else { UInt64(0) };
+        ir.Value[2] args = [flag, p.constant(body, block, p.flag, bits, at)];
+        _ store = p.store(body.type_of(flag), p.flag);
+        body.append(p.ctx$.ref(), block, store, args[..], at);
+        body.append_suffix(block, after);
+        positions.inserted(body, begin, edge.user.index);
+    }
+}
+
+/// 在插入清理动作之前处理原有的移动和写入使用链。
+public ir.Value? slot_flag(
+    convert.Pipeline& p, ir.Body&! body, ir.Operation storage, ownership.Exit[]& exits,
+    ownership.projections.Fields& fields, Int? field, Positions&! positions
+) {
+    for item in exits {
+        if (item.slot != storage.index || item.field != field || !item.guarded) { continue; }
+        _ begin = body.operation_count();
+        _ flag = track_slot(p, body, storage);
+        positions.inserted(body, begin, storage.index);
+        if field is .some(n) {
+            Int? cursor! = fields.first(n);
+            while cursor is .some(i) {
+                _ address = body.operation(fields.operation(i));
+                update_flag(p, body, body.result(address), flag, positions);
+                cursor = fields.next(i);
+            }
+        } else { update_flag(p, body, body.result(storage), flag, positions); }
+        return flag;
+    }
+    return null;
+}
+
+/// 投影只在清理分支物化，不复用可能由其他分支定义的地址。
+public ir.Value address(
+    convert.Pipeline& p, ir.Body&! body, ir.Block block, ir.Value root,
+    ownership.projections.Fields& fields, Int? field, ir.Location loc
+) {
+    guard field is .some(n) else { return root; }
+    _ step = fields.get(n);
+    _ parent = address(p, body, block, root, fields, step.parent, loc);
+    return p.field_address(body, block, parent, step.index, loc);
+}
+
+public ir.Block begin_exit(
+    convert.Pipeline& p, ir.Body&! body, ir.Operation end, ir.Block tail, ir.Value flag, ir.Block block
+) {
+    _ at = body.location(end);
+    ir.Value[1] test = [flag];
+    _ read = p.read_value(body.type_of(flag), p.flag);
+    _ load = body.append(p.ctx$.ref(), block, read, test[..], at);
+    ir.Type[0] empty = [];
+    _ live = body.add_block(body.parent_region(block), empty[..]);
+    ir.Value[1] inputs = [body.result(load)];
+    ir.Block[2] targets = [live, tail];
+    body.append(p.ctx$.ref(), block, p.branches.cond_br, inputs[..], at, targets[..]);
+    return live;
+}
+
+/// 载荷和堆对象都可能在登记之后被替换。把间接路径留在存活分支内求值。
+public enum Projection: Copyable {
+    field(Int index),
+    variant(Int index, sema.ConstArg label),
+    pointee,
+    item,
+}
+
+public enum Action: Copyable {
+    destroy(ir.OperationName call, ir.Attribute signature),
+    release(Bool pending),
+    discard_closure,
+    cancel_task,
+    elements(Int first, Int end, ownership.projections.Range? range),
+}
+
+struct Path: Copyable {
+    Int? outer;
+    Projection step;
+    Bool repeated;
+    Bool conditional;
+
+    ir.Value resolve(
+        self, convert.Pipeline& p, ir.Body&! body, Path[]& paths, ir.Value root,
+        ir.Block&! source, ir.Block? skip, ir.Location loc
+    ) {
+        ir.Value slot! = root;
+        if self.outer is .some(i) { slot = paths[i].resolve(p, body, paths, root, source, skip, loc); }
+        switch self.step {
+            .item => { return slot; },
+            .field(index) => { return p.field_address(body, source$.get(), slot, index, loc); },
+            .pointee => { return p.pointee(body, source$.get(), slot, loc, true); },
+            .variant(index, label) => {
+                ir.Type[0] empty = [];
+                _ region = body.parent_region(source$.get());
+                _ next = body.add_block(region, empty[..]);
+                ir.Value[1] test = [p.active(body, source$.get(), slot, label, loc)];
+                ir.Block[2] targets = [next, skip$.some()];
+                body.append(p.ctx$.ref(), source$.get(), p.branches.cond_br, test[..], loc, targets[..]);
+                source$.set(next);
+                return p.field_address(body, next, slot, index, loc);
+            },
+        }
+    }
+}
+
+/// 整体初始化的数组与拥有型切片共享外层的存活判定，不为每个元素分配标记。
+struct Step: Copyable {
+    Int? path;
+    Action action;
+
+    Void emit(
+        self, convert.Pipeline& p, ir.Body&! body, ir.Block&! block, ir.Value root,
+        Path[]& paths, Step[]& elements, ir.Block? skip, ir.Location loc
+    ) {
+        ir.Value slot! = root;
+        if self.path is .some(i) { slot = paths[i].resolve(p, body, paths, root, block, skip, loc); }
+        switch self.action {
+            .destroy(call, signature) => {
+                ir.Value[1] inputs = [slot];
+                ir.Attribute[1] attrs = [signature];
+                body.append(p.ctx$.ref(), block$.get(), call, inputs[..], loc, attrs[..]);
+            },
+            .cancel_task => {
+                _ here = block$.get();
+                _ value = p.take(body, here, slot, loc);
+                p.access_ops().unary(p.ctx$.ref(), body, here, p.tasks.cancel_and_wait, value, p.source.unit_type, loc);
+            },
+            .discard_closure => {
+                _ ctx = p.ctx$.ref();
+                _ here = block$.get();
+                _ value = p.take(body, here, slot, loc);
+                _ abi = sema.captures.Interface.decode(ctx, body.type_of(value))$.some();
+                _ drop = p.access_ops().closure_method(ctx, body, here, value, abi.table, 1, loc);
+                ir.Value[2] args = [drop, p.extract(body, here, value, 0, loc)];
+                p.indirect(body, here, args[..], loc);
+            },
+            .release(pending) => {
+                // 析构和释放共享存活分支。显式 dealloc 不经过清理计划。
+                if (pending) {
+                    _ d = p.ctx.signature(p.source.func).dialect;
+                    sema.specialization.defer_destroy(p.ctx$.ref(), d, body, block$.get(), slot, loc);
+                }
+                p.release(body, block$.get(), slot, loc);
+            },
+            .elements(first, end, range) => {
+                self.loop(p, body, block, slot, paths, elements, first, end, range, loc);
+            },
+        }
+    }
+
+    /// 仅在存活分支获取长度。倒序循环不访问哨兵，空序列不投影元素。
+    Void loop(
+        self, convert.Pipeline& p, ir.Body&! body, ir.Block&! block, ir.Value slot,
+        Path[]& paths, Step[]& elements, Int first, Int end, ownership.projections.Range? range, ir.Location loc
+    ) {
+        _ t = p.element(body.type_of(slot))$.some();
+        _ array = sema.DependentArray.decode(p.ctx$.ref(), t);
+        ir.Value base;
+        ir.Value length;
+        if array is .some(shape) {
+            base = slot;
+            length = p.read_constant(body, block$.get(), shape.count, loc);
+        } else if aggregate.ArrayType.decode(p.ctx$.ref(), t) is .some(fixed) {
+            base = slot;
+            _ limit = if range is .some(span) { span.end } else { fixed.length };
+            length = p.constant(body, block$.get(), p.word, UInt64(limit), loc);
+        } else {
+            _ owner = mem.Slice.owned(p.ctx$.ref(), t)$.some();
+            _ view = owner.type_of(p.ctx$.ref());
+            base = p.unary(body, block$.get(), p.cleanup_slice, slot, view, loc);
+            length = p.unary(body, block$.get(), p.slices.length, base, p.word, loc);
+        }
+        _ start = if range is .some(span) { UInt64(span.first) } else { UInt64(0) };
+        _ lower = p.constant(body, block$.get(), p.word, start, loc);
+        _ region = body.parent_region(block$.get());
+        ir.Type[1] args = [p.word];
+        _ head = body.add_block(region, args[..]);
+        p.jump(body, block$.get(), head, loc, length);
+        _ remaining = body.argument(head, 0);
+        _ test = p.comparison(body, head, .ne, remaining, lower, loc);
+        _ split = flow.Split.create(p, body, head, test, loc);
+        _ one = p.constant(body, split.yes, p.word, 1, loc);
+        _ index = p.compute(body, split.yes, p.binary.sub, remaining, one, loc);
+        _ item = if array is .some(shape) {
+            p.dependent_index(body, split.yes, base, index, shape.element, loc)
+        } else { p.index_address(body, split.yes, base, index, loc) };
+        ir.Block source! = split.yes;
+        Int i! = end;
+        while i > first {
+            i -= 1;
+            _ step = elements[i];
+            ir.Type[0] empty = [];
+            _ next = body.add_block(region, empty[..]);
+            step.emit(p, body, source$.mut_ref(), item, paths, elements, next, loc);
+            p.jump(body, source, next, loc);
+            source = next;
+            // 嵌套元素的动作已在内层循环生成。
+            if step.action is .elements(begin, _, _) { i = begin; }
+        }
+        p.jump(body, source, head, loc, index);
+        block$.set(split.no);
+    }
+}
+
+struct Entry: Copyable {
+    Int depth;
+    ir.Value owner;
+    ir.Value? flag;
+    // 待绑定的位置和具体动作共用声明顺序，实例化时在相同位置补入清理。
+    Step? step;
+
+    /// 不同投影操作可能指向同一存储，按字段序号和根位置比较。
+    Bool same(self, convert.Pipeline& p, ir.Body& body, ir.Value left, ir.Value right) {
+        if (left == right) { return true; }
+        guard p.projection(body, left) is .some(a) && p.projection(body, right) is .some(b)
+            && body.attrs(a)[0] == body.attrs(b)[0] else { return false; }
+        return self.same(p, body, body.input(a, 0), body.input(b, 0));
+    }
+
+    Bool covered(self, convert.Pipeline& p, ir.Body& body, ir.Value target) {
+        ir.Value slot! = self.owner;
+        while !self.same(p, body, slot, target) {
+            guard p.projection(body, slot) is .some(op) else { return false; }
+            slot = body.input(op, 0);
+        }
+        return true;
+    }
+
+    /// 根值移出后再赋值会替换存储单元。清理时沿字段路径重新取址，旧指针仍然失效。
+    ir.Value current(
+        self, convert.Pipeline& p, ir.Body&! body, ir.Block block, ir.Value slot, ir.Location loc
+    ) {
+        guard p.projection(body, slot) is .some(op) else { return slot; }
+        _ parent = self.current(p, body, block, body.input(op, 0), loc);
+        _ index = aggregate.index_of(p.ctx$.ref(), body.attrs(op)[0])$.some();
+        return p.field_address(body, block, parent, index, loc);
+    }
+
+    Void emit(
+        self, convert.Pipeline& p, ir.Body&! body, ir.Block&! block,
+        Path[]& projections, Step[]& elements, ir.Location loc
+    ) {
+        _ step = self.step$.some();
+        ir.Block source! = block$.get();
+        ir.Block next;
+        if self.flag is .some(flag) {
+            ir.Value[1] test = [flag];
+            _ read = p.read_value(body.type_of(flag), p.flag);
+            _ load = body.append(p.ctx$.ref(), source, read, test[..], loc);
+            _ paths = flow.Split.create(p, body, source, body.result(load), loc);
+            source = paths.yes;
+            next = paths.no;
+        } else if step.path is .some(i) && projections[i].conditional {
+            ir.Type[0] empty = [];
+            next = body.add_block(body.parent_region(source), empty[..]);
+        } else {
+            step.emit(p, body, block, self.owner, projections, elements, null, loc);
+            return;
+        }
+        _ slot = if self.flag == null { self.owner } else { self.current(p, body, source, self.owner, loc) };
+        step.emit(p, body, source$.mut_ref(), slot, projections, elements, next, loc);
+        p.jump(body, source, next, loc);
+        block$.set(next);
+    }
+}
+
+public struct Plan: Movable {
+    public list.ArrayList<ownership.Boundary> boundaries! = list.ArrayList<ownership.Boundary>();
+    public Bool definite;
+    list.ArrayList<Entry> entries!;
+
+    list.ArrayList<Path> paths!;
+    list.ArrayList<Step> elements! = list.ArrayList<Step>();
+
+    public Void register_slot(Self&! self, Int depth, ir.Value slot) {
+        self.entries.add(Entry(depth = depth, owner = slot, flag = null, step = null));
+    }
+
+    public Int element_count(self) { return self.elements.len(); }
+
+    public init(self, Bool definite = false) {
+        self.definite = definite;
+        self.entries = list.ArrayList<Entry>();
+        self.paths = list.ArrayList<Path>();
+    }
+
+    public Int project(Self&! self, Int? outer, Projection step) {
+        _ index = self.paths.len();
+        _ repeated = if outer is .some(i) { self.paths.get(i).repeated } else { step is .item };
+        _ guarded = if outer is .some(i) { self.paths.get(i).conditional } else { false };
+        _ conditional = guarded || step is .variant(_, _);
+        self.paths.add(Path(outer = outer, step = step, repeated = repeated, conditional = conditional));
+        return index;
+    }
+
+    public Void add(
+        Self&! self, convert.Pipeline& p, ir.Body&! body, ir.Block block, Int depth, ir.Value slot,
+        Action action, Bool initialized, ir.Location loc, Int? path
+    ) {
+        _ step = Step(path = path, action = action);
+        if path is .some(i) && self.paths.get(i).repeated {
+            self.elements.add(step);
+            return;
+        }
+        if (self.definite) {
+            self.entries.add(Entry(depth = depth, owner = slot, flag = null, step = step));
+            return;
+        }
+        _ bits = if initialized { UInt64(1) } else { UInt64(0) };
+        ir.Value[1] initial = [p.constant(body, block, p.flag, bits, loc)];
+        _ alloc = p.allocate(p.flag, false);
+        _ op = body.append(p.ctx$.ref(), block, alloc, initial[..], loc);
+        self.entries.add(Entry(depth = depth, owner = slot, flag = body.result(op), step = step));
+    }
+
+    /// 移出或写回整个父值会同时更新所有子路径。写回兄弟字段不会恢复已移出的值。
+    public Void mark(
+        self, convert.Pipeline& p, ir.Body&! body, ir.Block block, ir.Value target, Bool live, ir.Location loc
+    ) {
+        for item in self.entries.slice() {
+            if (item.step == null || !item.covered(p, body, target)) { continue; }
+            _ bits = if live { UInt64(1) } else { UInt64(0) };
+            _ flag = item.flag$.some();
+            ir.Value[2] args = [flag, p.constant(body, block, p.flag, bits, loc)];
+            _ store = p.store(body.type_of(flag), p.flag);
+            body.append(p.ctx$.ref(), block, store, args[..], loc);
+        }
+    }
+
+    /// 退出边不弹栈，其他分支仍需相同的清理计划。覆盖时仅处理被覆盖的子树。
+    public Bool emit(
+        Self&! self, convert.Pipeline& p, ir.Body&! body, ir.Block&! block, Int depth, ir.Location loc,
+        ir.Value? target = null
+    ) {
+        if (self.entries.empty() || p.terminated(body, block$.get())) { return false; }
+        Bool emitted! = false;
+        Int i! = self.entries.len();
+        while i > 0 {
+            i -= 1;
+            _ item = self.entries.get(i);
+            if (item.depth < depth) { break; }
+            if target is .some(slot) && !item.covered(p, body, slot) { continue; }
+            if (item.step == null) {
+                if (target != null && depth != -1) { continue; }
+                guard body.definition(item.owner) is .result(address, _) else { assert(false); return false; }
+                _ at = block$.get();
+                self.boundaries.add(ownership.Boundary(slot = address.index, block = at,
+                    previous = body.last(at), location = loc));
+                continue;
+            }
+            item.emit(p, body, block, self.paths.slice(), self.elements.slice(), loc);
+            emitted = true;
+        }
+        return emitted;
+    }
+
+    /// 写回时已有的具体析构可能分裂多个块，保留各字段在该次写入之前的插入位置。
+    public Void bind_write(Self&! self, Int first, ir.Block source, ir.Operation store) {
+        _ write = ownership.Write(source = source, store = store);
+        for Int i in first..self.boundaries.len() { self.boundaries.mut_ref_at(i).write = write; }
+    }
+
+    public Void leave(Self&! self, Int depth) {
+        Int i! = self.entries.len();
+        while i > 0 && self.entries.get(i - 1).depth >= depth { i -= 1; }
+        self.entries.truncate(i);
+    }
+}
+
+Bool owns_fields(ir.Context& ctx, sema.symbols.Symbols& names, ir.Type t) {
+    if (sema.shapes.grouped(ctx, t)) { return false; }
+    guard aggregate.product_size(ctx, t) is .some(count) else { return false; }
+    for Int i in 0..count {
+        _ child = aggregate.element(ctx, t, i)$.some();
+        if (sema.shapes.needs_cleanup(ctx, names, child)) { return true; }
+    }
+    return false;
+}
+
+/// 选定函数和编译期求值都需要在发射清理操作之前加载隐式调用的析构器。
+public Void dependencies(
+    ir.Context& ctx, sema.symbols.Symbols& names, ir.Type t, list.ArrayList<ir.Symbol>&! queue
+) {
+    if mem.boxed(ctx, t) is .some(element) { dependencies(ctx, names, element, queue); return; }
+    if mem.Slice.owned(ctx, t) is .some(view) { dependencies(ctx, names, view.element, queue); return; }
+    if sema.shapes.destructor(ctx, names, t) is .some(symbol) { queue.add(symbol); }
+    if aggregate.ArrayType.decode(ctx, t) is .some(array) { dependencies(ctx, names, array.element, queue); return; }
+    _ count = if aggregate.sum_storage(ctx, t) != null { ctx.arguments(t).length - 1 }
+        else { aggregate.product_size(ctx, t) ?? 0 };
+    for Int i in 0..count { dependencies(ctx, names, aggregate.element(ctx, t, i)$.some(), queue); }
+}
+
+Void collect_boundaries(
+    convert.Pipeline& p, ir.Body& body, ownership.loans.Scope& scope, ir.Operation storage,
+    list.ArrayList<ownership.Boundary>&! points
+) {
+    points.clear();
+    if scope.exit_block is .some(index) {
+        ir.Operation? previous! = null;
+        if scope.exit_after is .some(n) { previous = body.operation(n); }
+        points.add(ownership.Boundary(slot = storage.index, block = body.block(index),
+            previous = previous, location = body.location(storage), fallthrough = true));
+    }
+    for Int n in scope.begin..scope.end {
+        _ op = body.operation(n);
+        if (body.name(op) == p.branches.br) {
+            // break 和正常退出在同一个出口释放临时迭代源。
+            if (scope.exit_block == body.successor(op, 0).index) { continue; }
+            _ target = body.first(body.successor(op, 0))$.some();
+            // 匹配作用域还包含循环条件，跳回声明前会结束本轮的绑定。
+            if (target.index >= storage.index && target.index < scope.end) { continue; }
+        } else if (p.ctx.prototype(body.name(op)) != p.source.ret) { continue; }
+        _ block = body.parent_block(op)$.some();
+        if (scope.exit_block == block.index) { continue; }
+        points.add(ownership.Boundary(slot = storage.index, block = block,
+            previous = body.previous(op), location = body.location(op)));
+    }
+}
+
+/// 从原始词法范围收集正常结束、返回和离开循环的边。改写基本块前先算完所有位置。
+ir.Location? owner_exits(
+    convert.Pipeline& p, sema.symbols.Symbols& names, ir.Body& body, ownership.loans.Scope[]& scopes,
+    ownership.projections.Fields&! fields, list.ArrayList<ownership.Exit>&! exits,
+    list.ArrayList<ownership.Exit>&! tasks
+) {
+    _ ops = p.loan_ops();
+    _ paths! = ownership.initialization.Paths();
+    if paths.collect(p.ctx$.ref(), body, ops.slots, ops.effects) is .some(issue) { return issue.location; }
+    _ points! = list.ArrayList<ownership.Boundary>();
+    for ref scope in scopes {
+        Int i! = scope.slots.len();
+        while (i > 0) {
+            i -= 1;
+            _ slot = body.value(scope.slots.get(i)[0]);
+            guard p.element(body.type_of(slot)) is .some(t) else { continue; }
+            _ grouped = sema.shapes.grouped(p.ctx$.ref(), t) && sema.shapes.needs_cleanup(p.ctx$.ref(), names, t);
+            _ split = grouped && aggregate.ArrayType.decode(p.ctx$.ref(), t) != null && paths.has_children(slot);
+            _ direct = mem.boxed(p.ctx$.ref(), t) != null || sema.shapes.destructor(p.ctx$.ref(), names, t) != null
+                || mem.Slice.owned(p.ctx$.ref(), t) != null || grouped && !split;
+            _ nested = split || owns_fields(p.ctx$.ref(), names, t);
+            if (!direct && !nested) { continue; }
+            guard p.cleanup_storage(body, slot) is .some(storage) else { continue; }
+            collect_boundaries(p, body, scope, storage, points$.mut_ref());
+            _ start = body.parent_block(storage)$.some();
+            _ first = fields.count();
+            if (nested && !fields.owners(p.ctx$.ref(), names, body, ops, paths$.ref(), storage.index, t)) {
+                return body.location(storage);
+            }
+            Int next! = fields.count() + (if direct { 1 } else { 0 });
+            while next > first {
+                next -= 1;
+                Int? field = if next == fields.count() { null } else { fields.leaf(next) };
+                _ formal = if field is .some(n) { fields.get(n).t } else { t };
+                // 只有直接任务参与结构化退出，投影和拥有者仍按其容器的清理规则处理。
+                _ child = field == null && coroutines.task_result(p.ctx$.ref(), formal) != null;
+                _ status = ownership.slot_transfer(p.ctx$.ref(), body, storage, start, ops, formal,
+                    fields, field, points.slice(), if child { tasks$.mut_ref() } else { exits$.mut_ref() });
+                if (status != .complete && status != .conditional) { return body.location(storage); }
+            }
+        }
+    }
+    return null;
+}
+
+/// 倒序执行计划。先登记外层释放，再登记子对象，最后登记需要观察完整对象的析构器。
+Void schedule(
+    convert.Pipeline& p, sema.applications.Bindings& bindings, ir.Body&! body, ir.Block block, ir.Value slot,
+    ir.Location loc, Plan&! plan, ir.Type t, Int? path, Bool recursive,
+    ownership.projections.Range? range = null
+) {
+    if (coroutines.task_result(p.ctx$.ref(), t) != null) {
+        plan.add(p, body, block, 0, slot, .cancel_task, true, loc, path);
+        return;
+    }
+    if (sema.consumes_environment(p.ctx$.ref(), t)) {
+        plan.add(p, body, block, 0, slot, .discard_closure, true, loc, path);
+        return;
+    }
+    if mem.boxed(p.ctx$.ref(), t) is .some(element) {
+        plan.add(p, body, block, 0, slot, .release(false), true, loc, path);
+        if (sema.shapes.needs_cleanup(p.ctx$.ref(), bindings.names, element)) {
+            _ child = plan.project(path, .pointee);
+            schedule(p, bindings, body, block, slot, loc, plan, element, child, true);
+        }
+        return;
+    }
+    _ owned = mem.Slice.owned(p.ctx$.ref(), t);
+    _ fixed = aggregate.ArrayType.decode(p.ctx$.ref(), t);
+    if (owned != null || fixed != null) {
+        _ element = if fixed is .some(array) { array.element } else { owned$.some().element };
+        if (owned != null) {
+            plan.add(p, body, block, 0, slot, .release(false), true, loc, path);
+            if (!sema.shapes.needs_cleanup(p.ctx$.ref(), bindings.names, element)) { return; }
+        }
+        _ first = plan.element_count();
+        _ item = plan.project(null, .item);
+        schedule(p, bindings, body, block, slot, loc, plan, element, item, true);
+        _ end = plan.element_count();
+        plan.add(p, body, block, 0, slot, .elements(first, end, range), true, loc, path);
+        return;
+    }
+    if aggregate.sum_storage(p.ctx$.ref(), t) is .some(storage) {
+        _ count = p.ctx.arguments(t).length - 1;
+        for Int i in 0..count {
+            _ payload = aggregate.element(p.ctx$.ref(), t, i)$.some();
+            if (!sema.shapes.needs_cleanup(p.ctx$.ref(), bindings.names, payload)) { continue; }
+            UInt64 bits! = UInt64(i);
+            if aggregate.sum_tag(p.ctx$.ref(), t) is .some(tag) {
+                _ state = bindings.enumerations.get(tag.symbol.index)$.some();
+                bits = state.member(i).value(p.ctx$.ref(), t, p.resolution$.ref())$.some();
+            }
+            _ d = p.ctx.signature(p.source.func).dialect;
+            _ label = sema.ConstArg.literal(p.ctx$.ref(), d, storage, bits)$.some();
+            _ child = plan.project(path, .variant(i, label));
+            schedule(p, bindings, body, block, slot, loc, plan, payload, child, true);
+        }
+        return;
+    }
+    if recursive && aggregate.product_size(p.ctx$.ref(), t) is .some(count) {
+        _ tuple = aggregate.tuple_size(p.ctx$.ref(), t) != null;
+        for Int i in 0..count {
+            _ index = if tuple { count - i - 1 } else { i };
+            _ field = aggregate.element(p.ctx$.ref(), t, index)$.some();
+            if (!sema.shapes.needs_cleanup(p.ctx$.ref(), bindings.names, field)) { continue; }
+            _ child = plan.project(path, .field(index));
+            schedule(p, bindings, body, block, slot, loc, plan, field, child, true);
+        }
+    }
+    if sema.shapes.destructor(p.ctx$.ref(), bindings.names, t) is .some(symbol) {
+        ir.Type[1] types = [p.destination(t)];
+        _ target = sema.applications.destructor(p.ctx$.ref(), bindings.names, symbol, t);
+        _ signature = func.signature(p.ctx$.ref(), target, p.source.unit_type, types[..]);
+        _ drop = p.destructor(types[0]);
+        plan.add(p, body, block, 0, slot, .destroy(drop, signature), true, loc, path);
+    }
+}
+
+ir.Block release_owner(
+    convert.Pipeline& p, sema.applications.Bindings& bindings, ir.Body&! body, ir.Block block,
+    ir.Value slot, ir.Location loc, Bool recursive = false, ownership.projections.Range? range = null
+) {
+    _ t = p.element(body.type_of(slot))$.some();
+    _ plan! = Plan(true);
+    schedule(p, bindings, body, block, slot, loc, plan$.mut_ref(), t, null, recursive, range);
+    _ end! = block;
+    plan.emit(p, body, end$.mut_ref(), 0, loc);
+    return end;
+}
+
+/// 间接写入的旧值由当前写入者负责清理，位置本身仍归外层持有者。
+Bool indirect(convert.Pipeline& p, ir.Body& body, ir.Value slot, ownership.projections.Fields& fields) {
+    _ ops = p.loan_ops();
+    ir.Value current! = slot;
+    while body.definition(current) is .result(op, _) {
+        _ kind = p.ctx.prototype(body.name(op));
+        if (kind == ops.deref || kind == ops.effects.index || kind == ops.views.index
+            || kind == ops.effects.pointee) { return true; }
+        // 已登记的投影由 slot_transfer 根据移出和写回决定是否清理旧值。
+        if (kind != ops.effects.field || fields.contains(op.index)) { return false; }
+        current = body.input(op, 0);
+        guard p.element(body.type_of(current)) is .some(t) else { return false; }
+        if (aggregate.ArrayType.decode(p.ctx$.ref(), t) != null) { return true; }
+    }
+    return false;
+}
+
+/// 构造目标在入口未初始化。同一字段的所有投影共用标志，覆盖时才执行旧值的析构。
+ir.Value field_flag(
+    convert.Pipeline& p, ir.Body&! body, Int index, map.WyHashMap<Int, ir.Value>&! flags, ir.Location loc
+) {
+    if flags.get(index) is .some(existing) { return existing$.get(); }
+    _ entry = body.block(0);
+    _ suffix = body.detach_before(body.first(entry)$.some());
+    ir.Value[1] initial = [p.constant(body, entry, p.flag, 0, loc)];
+    _ alloc = p.allocate(p.flag, false);
+    _ flag = body.result(body.append(p.ctx$.ref(), entry, alloc, initial[..], loc));
+    body.append_suffix(entry, suffix);
+    flags.set(index, flag);
+    return flag;
+}
+
+Void replacements(
+    convert.Pipeline& p, sema.applications.Bindings& bindings, ir.Body&! body, Bool constructor,
+    ownership.projections.Fields& fields, Positions&! positions
+) {
+    _ flags! = map.WyHashMap<Int, ir.Value>();
+    _ count = body.operation_count();
+    for Int i in 1..count {
+        _ op = body.operation(i);
+        if (!p.stores(body, op)) { continue; }
+        _ slot = body.input(op, 0);
+        _ t = body.type_of(body.input(op, 1));
+        if (!sema.shapes.needs_cleanup(p.ctx$.ref(), bindings.names, t)) { continue; }
+        _ loc = body.location(op);
+        _ begin = body.operation_count();
+        if constructor && p.projection(body, slot) is .some(field)
+            && body.input(field, 0) == body.argument(body.block(0), 0) {
+            _ index = aggregate.index_of(p.ctx$.ref(), body.attrs(field)[0])$.some();
+            _ flag = field_flag(p, body, index, flags$.mut_ref(), loc);
+            _ block = body.parent_block(op)$.some();
+            _ suffix = body.detach_before(op);
+            ir.Type[0] empty = [];
+            _ tail = body.add_block(body.parent_region(block), empty[..]);
+            ir.Value[2] written = [flag, p.constant(body, tail, p.flag, 1, loc)];
+            _ store = p.store(body.type_of(flag), p.flag);
+            body.append(p.ctx$.ref(), tail, store, written[..], loc);
+            body.append_suffix(tail, suffix);
+            _ live = begin_exit(p, body, op, tail, flag, block);
+            _ done = release_owner(p, bindings, body, live, slot, loc, true);
+            p.jump(body, done, tail, loc);
+        } else if (indirect(p, body, slot, fields)) {
+            _ block = body.parent_block(op)$.some();
+            _ suffix = body.detach_before(op);
+            _ done = release_owner(p, bindings, body, block, slot, loc, true);
+            body.append_suffix(done, suffix);
+        }
+        positions.inserted(body, begin, op.index);
+    }
+}
+
+/// 运行期函数与编译期区域共用具体化后的清理规划。
+public ir.Body? instantiate(
+    convert.Pipeline& p, sema.applications.Bindings& bindings, sema.specialization.Definition& definition,
+    sema.specialization.Plan& plan
+) {
+    guard p.instantiate(definition, plan) is .some(instance) else { return null; }
+    ir.Body body! = instance;
+    _ positions! = Positions();
+    if (release_owners(p, bindings, body$.mut_ref(), definition.scopes.slice(), definition.initializes,
+        positions$.mut_ref()) != null) { return null; }
+    // 清理边界和实例计划都引用模板编号。所有操作处理完后统一压缩编号。
+    _ removed! = list.ArrayList<ir.Operation>();
+    _ discarded! = list.ArrayList<ir.Value>();
+    if ((!plan.sequences.empty() || !plan.contiguous_calls.empty())
+        && !sema.iteration.bind(p.ctx$.ref(), p.access_ops(), p.source.call, body$.mut_ref(),
+            definition.contiguous$.ref(), plan, removed$.mut_ref(), discarded$.mut_ref())) { return null; }
+    if (!definition.fold_allocations(p.ctx$.ref(), body$.mut_ref(), removed$.mut_ref())) { return null; }
+    if (!body.erase(p.ctx$.ref(), removed.slice(), discarded.slice())) { return null; }
+    return body;
+}
+
+/// 同一退出边先取消全部活跃子任务，再消费任务，最后才允许局部析构。
+/// 取消不改变存活状态，两次插入共用同一个标志，已显式等待的分支不执行任何一步。
+Void finish_tasks(
+    convert.Pipeline& p, sema.applications.Bindings& bindings, ir.Body&! body, ownership.projections.Fields& fields,
+    ownership.Exit[]& tasks, Positions&! positions
+) {
+    _ flags! = small.SmallVector<ir.Value?>();
+    Int i! = 0;
+    while i < tasks.length {
+        _ first = i;
+        _ storage = body.operation(tasks[first].slot);
+        while (i < tasks.length && tasks[i].slot == storage.index) { i += 1; }
+        _ flag = slot_flag(p, body, storage, tasks[first..i], fields, null, positions);
+        for item in tasks[first..i] {
+            emit_exit(p, bindings, body, fields, positions, item, flag, null, null, p.tasks.cancel);
+            flags.add(flag);
+        }
+    }
+    for Int j in 0..tasks.length {
+        emit_exit(p, bindings, body, fields, positions, tasks[j], flags.get(j), null, null, p.tasks.join);
+    }
+}
+
+/// 先拆出原来的后继，再在存活分支上物化清理动作。下一次插入仍以原操作为锚点。
+Void emit_exit(
+    convert.Pipeline& p, sema.applications.Bindings& bindings, ir.Body&! body, ownership.projections.Fields& fields,
+    Positions&! positions, ownership.Exit item, ir.Value? flag, Int? path, ownership.projections.Range? range,
+    ir.OperationName? task
+) {
+    _ begin = body.operation_count();
+    _ slot = body.result(body.operation(item.slot));
+    _ end = body.operation(item.before);
+    _ block = body.parent_block(end)$.some();
+    _ suffix = body.detach_before(end);
+    ir.Block live! = block;
+    ir.Block tail! = block;
+    if (item.guarded) {
+        ir.Type[0] empty = [];
+        tail = body.add_block(body.parent_region(block), empty[..]);
+        live = begin_exit(p, body, end, tail, flag$.some(), block);
+    }
+    ir.Block done! = live;
+    _ loc = item.location;
+    if task is .some(op) {
+        _ value = if op == p.tasks.cancel { p.unary(body, live, p.borrow, slot, p.loan(item.formal, false), loc) }
+            else { p.take(body, live, slot, loc) };
+        p.unary(body, live, op, value, p.source.unit_type, loc);
+    } else {
+        _ owner = address(p, body, live, slot, fields, path, loc);
+        done = release_owner(p, bindings, body, live, owner, loc, false, range);
+    }
+    if (item.guarded) { p.jump(body, done, tail, loc); done = tail; }
+    body.append_suffix(done, suffix);
+    positions.inserted(body, begin, if item.fallthrough { item.slot } else { item.before });
+}
+
+/// 同一位置连续登记，只有合流后无法静态判断是否移出的路径才需要运行期标志。
+public ir.Location? release_owners(
+    convert.Pipeline& p, sema.applications.Bindings& bindings, ir.Body&! body,
+    ownership.loans.Scope[]& scopes, Bool constructor, Positions&! positions
+) {
+    _ fields! = ownership.projections.Fields();
+    _ plan! = list.ArrayList<ownership.Exit>();
+    _ children! = list.ArrayList<ownership.Exit>();
+    if owner_exits(p, bindings.names, body, scopes, fields$.mut_ref(), plan$.mut_ref(), children$.mut_ref())
+        is .some(site) { return site; }
+    replacements(p, bindings, body, constructor, fields$.ref(), positions);
+    if (!children.empty()) { finish_tasks(p, bindings, body, fields$.ref(), children.slice(), positions); }
+    _ exits = plan.slice();
+    Int i! = 0;
+    while (i < exits.length) {
+        _ storage = body.operation(exits[i].slot);
+        _ start = i;
+        _ field = exits[i].field;
+        while (i < exits.length && exits[i].slot == storage.index && exits[i].field == field) { i += 1; }
+        _ flag = slot_flag(p, body, storage, exits[start..i], fields$.ref(), field, positions);
+        Int? path! = field;
+        ownership.projections.Range? range! = null;
+        if field is .some(n) && fields.get(n).limit is .some(limit) {
+            _ step = fields.get(n);
+            range = ownership.projections.Range(first = step.index, end = limit);
+            path = step.parent;
+        }
+        for item in exits[start..i] {
+            emit_exit(p, bindings, body, fields$.ref(), positions, item, flag, path, range, null);
+        }
+    }
+    return null;
+}

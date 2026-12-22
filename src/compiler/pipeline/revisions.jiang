@@ -1,0 +1,109 @@
+#doc(module)
+    按编辑计划转换变化项。目标槽位决定最终发布位置，读取处验证尚未更新的依赖。
+#end
+alias syntax = import "../dialect/jiang/syntax";
+alias sema = import "../dialect/jiang/sema";
+alias diagnostic = import "../diagnostic.jiang";
+alias list = import "../support/list.jiang";
+alias stages = import "./stages.jiang";
+alias convert = import "./convert.jiang";
+alias tasks = import "./tasks.jiang";
+
+/// 已通过预检的声明按输入顺序检查。上次所有权检查失败的空位也会重新进入批次。
+public async stages.Revision refresh_bodies(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication&! functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics
+) {
+    _ changed! = list.ArrayList<stages.Edit>();
+    if (functions.prepare_slots(p, requests, pass.syntax, input, changed$.mut_ref()) == null) { return .rebuild; }
+    return convert_batch(p, pass, input, functions, requests, diagnostics, changed$.mut_ref());
+}
+
+/// 稀疏编辑与独立正文复用相同的转换和提交。证明的间接读取者与新正文共同等待。
+public async stages.Revision convert_batch(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication&! output, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+    list.ArrayList<stages.Edit>&! edits
+) {
+    Int total! = 0;
+    while !edits.empty() {
+        _ before = diagnostics.len();
+        _ replacing = output.access<Bool>({ data => data.replacing() });
+        _ result = convert_ready(p, pass, input, output, requests, diagnostics, edits, replacing);
+        if (replacing && !output.validate_constraints(p)) { return .rebuild; }
+        guard result is .installed(count) else {
+            if (!replacing || !(result is .failed)) { return result; }
+            {
+                _ access! = output.exclusive();
+                if (!access.value().discard_candidates(edits)) {
+                    diagnostics.truncate(before);
+                    return .rebuild;
+                }
+            }
+            if (output.expired.empty()) { return .failed; }
+            // 已确定根因。只为失效定义预留重试位置，不在本轮重跑失败项。
+            output.readers.clear();
+            if tasks.validate_definitions(p, pass, input, output, requests, edits, diagnostics) {
+                return .failed;
+            }
+            diagnostics.truncate(before);
+            return .rebuild;
+        }
+        total += count;
+        if (!replacing) { break; }
+        edits.clear();
+        if (!tasks.validate_definitions(p, pass, input, output, requests, edits, diagnostics)) { return .rebuild; }
+        _ access! = output.exclusive();
+        if (diagnostics.len() != before) {
+            if (access.value().discard_candidates(edits)) { return .failed; }
+            diagnostics.truncate(before);
+            return .rebuild;
+        }
+        access.value().include_requests(edits);
+    }
+    return .installed(total);
+}
+
+async stages.Revision convert_ready(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication&! output, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+    list.ArrayList<stages.Edit>&! edits, Bool replacing
+) {
+    _ before = diagnostics.len();
+    if (replacing && !output.queue_proofs(p, edits.slice())) { return .rebuild; }
+    _ batches! = stages.Batches(edits.len() > 1);
+    Int cursor! = 0;
+    while cursor < edits.len() {
+        _ first = edits.get(cursor).input;
+        Int end! = first + 1;
+        cursor += 1;
+        // 稀疏编辑没有相邻项时不需要查批次边界或收集同名链接声明。
+        if cursor < edits.len() && edits.get(cursor).input == end
+            && batches.begin(p, requests, pass.syntax, input, first) {
+            while cursor < edits.len() && end < batches.end && edits.get(cursor).input == end {
+                cursor += 1;
+                end += 1;
+            }
+        }
+        _ result = tasks.convert_batch(p, pass, input, output, requests, diagnostics, first, end);
+        if (result == .rebuild) { return .rebuild; }
+        if (result == .failed) { return .failed; }
+    }
+    if (diagnostics.len() != before) { return .failed; }
+    if (replacing) {
+        stages.Work check! = .ownership(null);
+        _ result = tasks.complete(p, pass, input, output, requests, diagnostics, check$.mut_ref());
+        if (diagnostics.len() != before) { return .failed; }
+        if (result != .submitted) { return .rebuild; }
+        {
+            _ access! = output.exclusive();
+            access.value().include_requests(edits);
+        }
+        return output.finish_revision(p, requests, diagnostics, edits.slice());
+    }
+    // 直接安装不运行联合求解。出现未决证明或实例复核时必须回到完整检查。
+    if !output.access<Bool>({ [p, requests] data =>
+        data.independent() && data.results.order_regions(p, requests)
+    }) { return .rebuild; }
+    return .installed(edits.len());
+}

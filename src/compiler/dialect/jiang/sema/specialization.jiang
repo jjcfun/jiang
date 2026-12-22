@@ -225,6 +225,8 @@ public enum BorrowFact: Copyable, Sendable {
     direct(Int operation, ir.Type source),
     local(Int value, Bool declared),
     call(Int operation, Bool inferred),
+    // 同步执行的尾随闭包只返回入口实际转发的借用，不返回环境地址。
+    sync(Int operation, Int environment, ir.Symbol entry),
 }
 
 /// 携带实例化时无法从类型还原的操作身份及声明依赖。每个嵌套区域有独立的编号空间。
@@ -287,11 +289,6 @@ public struct BorrowUses: Movable {
         if (typed) { item.declared = true; }
         else { item.inferred_local = true; }
     }
-}
-
-Bool capture_field(ir.Context& ctx, ir.Type t) {
-    return ctx.is_dialect(ctx.dialect_of(t), 0, "jiang.ownership")
-        && (string.equal(ctx.type_name(t), "capture") || string.equal(ctx.type_name(t), "capture_mut"));
 }
 
 /// 克隆保留操作编号。取址记录待绑定的源类型，解引用只需替换原操作。
@@ -378,7 +375,7 @@ public struct BorrowGroups: Movable {
         _ slot = body.result(op);
         _ input = body.input(op, 0);
         _ source = owner ?? body.type_of(input);
-        _ field = capture_field(ctx, source);
+        _ field = loan_types.is_capture(ctx, source);
         _ reborrow = owner != null || field || projected.has(input.index);
         Int? cursor! = body.first_use(slot);
         Int count! = 0;
@@ -387,16 +384,14 @@ public struct BorrowGroups: Movable {
             if (ctx.prototype(body.name(use.user)) != borrow) { return null; }
             _ v = body.result(use.user);
             _ loan = body.type_of(v);
-            if (field || !reborrow && !capture_field(ctx, loan)) {
+            if (!reborrow && !loan_types.is_capture(ctx, loan)) {
                 guard uses.bindings.get(v.index) is .some(binding) && binding.value == v else { return null; }
             }
             if (owner != null) {
                 if (!string.equal(ctx.type_name(loan), "shared")
                     || mem.element_type(ctx, loan) != mem.boxed(ctx, source)) { return null; }
             } else if (field) {
-                _ write = string.equal(ctx.type_name(source), "capture_mut");
-                UInt8[]& expected = if write { "exclusive" } else { "shared" };
-                if (!string.equal(ctx.type_name(loan), expected)) { return null; }
+                if (loan != loan_types.capture_view(ctx, source)) { return null; }
             } else if (reborrow && loan != source) {
                 // 独占入口可派生同一目标的共享视图，不能沿反方向提升权限。
                 if (!string.equal(ctx.type_name(source), "exclusive")
@@ -487,7 +482,7 @@ public struct BorrowGroups: Movable {
             _ create = kind == borrow;
             _ v = if create { body.result(op) } else { body.input(op, 0) };
             _ loan = body.type_of(v);
-            _ capture = capture_field(ctx, loan);
+            _ capture = loan_types.is_capture(ctx, loan);
             if !create && uses.bindings.has(v.index) && loan_types.writable(ctx, loan) == true {
                 projected.set(v.index, true);
             }
@@ -727,9 +722,13 @@ public struct Plan: Movable {
                 items.add(.type_ref(formal, actual));
                 continue;
             }
-            if (!func.is_pointer(ctx, formal) || func.contract(ctx, formal) == null) { continue; }
-            if (func.contract(ctx, formal) == func.contract(ctx, actual)) { continue; }
+            guard captures.pointer_type(ctx, formal) is .some(before) && func.contract(ctx, before) != null
+                && captures.pointer_type(ctx, actual) is .some(after)
+                && func.contract(ctx, before) != func.contract(ctx, after) else { continue; }
             items.add(.type_ref(formal, actual));
+            if captures.Interface.decode(ctx, formal) is .some(view) {
+                view.rebind(ctx, captures.Interface.decode(ctx, actual)$.some(), items$.mut_ref());
+            }
         }
         return Plan.bound(definition, items, signature);
     }
@@ -894,58 +893,6 @@ public struct StorageSchedule: Movable {
 public struct Storage: Movable {
     list.ArrayList<ir.Type> types! = list.ArrayList<ir.Type>();
     list.ArrayList<(ir.Type, Int, ir.Location)> literals! = list.ArrayList<(ir.Type, Int, ir.Location)>();
-
-    /// 数组和记录各有自己的绑定。元组和可选值可结构替换，句柄层还需复核权限。
-    Bool element_layout(self, ir.Context& ctx, inference.TypeMatcher& matcher, ir.Type t) {
-        if (parametric.parameter_symbol(ctx, t) != null || aggregate.identity(ctx, t) != null
-            || params.DependentArray.decode(ctx, t) != null || aggregate.ArrayType.decode(ctx, t) != null) {
-            return true;
-        }
-        if aggregate.tuple_size(ctx, t) is .some(n) {
-            for Int i in 0..n {
-                _ child = aggregate.element(ctx, t, i)$.some();
-                if (matcher.dependent(ctx, child) && !self.element_layout(ctx, matcher, child)) { return false; }
-            }
-            return true;
-        }
-        if aggregate.sum_storage(ctx, t) is .some(flag)
-            && params.optional_element(ctx, flag, t) is .some(payload) {
-            return self.element_layout(ctx, matcher, payload);
-        }
-        return false;
-    }
-
-    Bool collect(
-        Self&! self, ir.Context& ctx, parametric.Dependencies& deps, inference.TypeMatcher& matcher
-    ) {
-        for t in deps.referencing_types() {
-            // 即使没有隐式析构，T^ 仍需在替换后检查句柄层。
-            if mem.boxed(ctx, t) is .some(inner) && parametric.parameter_symbol(ctx, inner) != null {
-                self.include(t);
-                continue;
-            }
-            // 内层数组已先登记。是否需要重算布局与所有权能否证明整值转移相互独立。
-            if params.DependentArray.decode(ctx, t) is .some(shape) {
-                if (matcher.dependent(ctx, shape.element) && !self.element_layout(ctx, matcher, shape.element)) {
-                    return false;
-                }
-                self.include(t);
-                continue;
-            }
-            if aggregate.ArrayType.decode(ctx, t) is .some(array) {
-                if (!matcher.dependent(ctx, array.element)) { continue; }
-                if (!self.element_layout(ctx, matcher, array.element)) { return false; }
-                self.include(t);
-                continue;
-            }
-            if mem.Slice.owned(ctx, t) is .some(owner)
-                && (owner.symbolic() || params.element_parameter(ctx, owner.element) != null) {
-                self.include(t);
-            }
-            if mem.Slice.decode(ctx, t) is .some(view) && view.symbolic() { self.include(t); }
-        }
-        return true;
-    }
 
     Void include(Self&! self, ir.Type t) {
         for old in self.types.slice() { if (t == old) { return; } }
@@ -1162,9 +1109,7 @@ public struct Definition: Movable {
         return null;
     }
     public BorrowGroups borrows! = BorrowGroups();
-    public list.ArrayList<captures.Requirement> capture_uses! = list.ArrayList<captures.Requirement>();
-    public list.ArrayList<ir.Type> capture_types! = list.ArrayList<ir.Type>();
-    public list.ArrayList<ir.Type> closures! = list.ArrayList<ir.Type>();
+    public list.ArrayList<ir.Type> capture_types;
     map.WyHashMap<Int, Storage> later! = map.WyHashMap<Int, Storage>();
 
     public Int access_count(self) { return self.accesses.len(); }
@@ -1270,7 +1215,9 @@ public struct Definition: Movable {
                 }
             }
         }
+        _ fields! = list.ArrayList<ir.Type>();
         for t in deps.referencing_types() {
+            if (loan_types.is_capture(ctx, t)) { fields.add(t); continue; }
             if params.handle_base(ctx, t) is .some(base) && parametric.parameter_symbol(ctx, base) != null {
                 storage.include(t);
             }
@@ -1279,6 +1226,7 @@ public struct Definition: Movable {
             if mem.Slice.owned(ctx, t) is .some(owner) && owner.symbolic() { storage.include(t); }
         }
         self.storage = storage;
+        self.capture_types = fields;
         self.dependencies = deps;
         self.expansions = expansions;
         self.projections = projections;
@@ -1467,7 +1415,7 @@ public struct Definition: Movable {
                 _ d = ctx.dialect_of(t);
                 if (ctx.is_dialect(d, 0, "jiang.place") && place.element_type(ctx, d, t) == formal
                     || func.is_pointer(ctx, t) || aggregate.tuple_size(ctx, t) != null
-                    || capture_field(ctx, t) || ctx.is_dialect(d, 0, "jiang.ownership")
+                    || loan_types.is_capture(ctx, t) || ctx.is_dialect(d, 0, "jiang.ownership")
                     && (string.equal(ctx.type_name(t), "exclusive") || self.reads_slot(t))) {
                     break;
                 }
@@ -1478,9 +1426,10 @@ public struct Definition: Movable {
     }
 
     public Void collect_borrows(
-        Self&! self, ir.Context& ctx, BorrowFact[]& facts, ir.OperationName borrow, ir.OperationName deref
+        Self&! self, ir.Context& ctx, BorrowFact[]& facts, ir.OperationName borrow, ir.OperationName deref,
+        StorageOps? storage = null
     ) {
-        if (facts.length == 0) { return; }
+        if (self.body.block_count() == 0) { return; }
         _ uses! = BorrowUses();
         for fact in facts {
             switch fact {
@@ -1488,25 +1437,11 @@ public struct Definition: Movable {
                 .direct(_, _) => {},
                 .local(i, typed) => { uses.bind(self.body.value(i), typed); },
                 .call(i, inferred) => { uses.record_call(self.body.operation(i), inferred); },
+                .sync(_, _, _) => {},
             }
         }
-        if (uses.empty()) { return; }
-        self.borrows.analyze(ctx, self.body$.ref(), self.call, self.dependencies$.ref(), uses$.ref(),
-            borrow, deref, null, map.WyHashMap<Int, Int>());
-    }
-
-    public Bool collect_storage(
-        Self&! self, ir.Context& ctx, inference.TypeMatcher& matcher, BorrowUses& uses,
-        ir.OperationName borrow, ir.OperationName deref, StorageOps? storage = null
-    ) {
-        if (!self.storage.collect(ctx, self.dependencies$.ref(), matcher)) { return false; }
         map.WyHashMap<Int, Int> indices! = map.WyHashMap<Int, Int>();
-        // 入口借用可以只存在于签名中。和回调一样，后续分析还要验证同类型的全部使用点。
-        _ entry = self.body.block(0);
-        for Int i in 0..self.body.argument_count(entry) {
-            _ t = self.body.type_of(self.body.argument(entry, i));
-            if (BorrowGroups.view_element(ctx, t) != null) { self.borrows.signature_view(t, indices$.mut_ref()); }
-        }
+        // 入口参数已经由 Plan.function 绑定。回调还需追踪间接调用所用的嵌套参数。
         for t in self.dependencies.referencing_types() {
             if mem.boxed(ctx, t) is .some(inner) && parametric.parameter_symbol(ctx, inner) != null
                 && storage is .some(ops) {
@@ -1520,23 +1455,12 @@ public struct Definition: Movable {
                 && self.contiguous.contains(formal) {
                 self.borrows.signature_view(t, indices$.mut_ref());
             }
-            if (capture_field(ctx, t)) {
-                self.capture_types.add(t);
-                continue;
-            }
-            if (func.is_pointer(ctx, t)) {
-                self.borrows.callback_views(ctx, t, indices$.mut_ref());
-                continue;
-            }
-            if captures.Interface.decode(ctx, t) is .some(abi) && matcher.dependent(ctx, abi.pointer) {
-                self.closures.add(t);
-            }
+            if (func.is_pointer(ctx, t)) { self.borrows.callback_views(ctx, t, indices$.mut_ref()); }
         }
         if (!indices.empty() || !uses.empty() || !self.capture_types.empty()) {
-            self.borrows.analyze(ctx, self.body$.ref(), self.call, self.dependencies$.ref(), uses, borrow, deref,
-                storage, indices);
+            self.borrows.analyze(ctx, self.body$.ref(), self.call, self.dependencies$.ref(), uses$.ref(),
+                borrow, deref, storage, indices);
         }
-        return true;
     }
 
     public Evaluation? evaluation_at(self, ir.Context& ctx, Int index) {
@@ -1669,7 +1593,7 @@ public struct Definition: Movable {
                     data = .bits(literal.bits);
                 } else { data = .attribute(attr); }
                 _ d = ctx.signature(self.call).dialect;
-                if (!aggregate.expand(d, ctx, rule$.mut_ref(), integer, floating, outputs[0], data)
+                if (!aggregate.expand(d, ctx, rule$.mut_ref(), integer, floating, outputs[0], data, mem.null_literal)
                     || !body.rewrite(ctx, op, rule$.ref(), consume_attributes = true)) { return null; }
                 continue;
             }

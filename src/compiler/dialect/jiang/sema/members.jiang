@@ -13,7 +13,9 @@ import aggregate;
 import parametric;
 alias issues = import "./issues.jiang";
 alias map = import "../../../support/map.jiang";
+alias table = import "../../../support/table.jiang";
 alias overload = import "./overload.jiang";
+alias contributions = import "./contributions.jiang";
 alias checks = import "./generic_checks.jiang";
 alias dispatch = import "./dispatch.jiang";
 alias calls = import "./calls.jiang";
@@ -125,7 +127,6 @@ public struct SignatureUpdate: Copyable, Sendable {
         ir.Symbol? link! = null;
         if name is .some(label) {
             _ text = ctx.attribute_name(label);
-            if (string.equal(text, "main")) { return null; }
             if prior is .some(existing) {
                 if storage {
                     guard mem.Global.decode(ctx, existing) is .some(binding) && binding.external() && method.external()
@@ -152,7 +153,8 @@ public struct SignatureUpdate: Copyable, Sendable {
         } else if (prior != null) { return null; }
         _ restricted = method.requires_unsafe || method.form == .external_c || method.form == .external_block;
         _ signature = func.signature(ctx, header.symbol, result, inputs,
-            requires_unsafe = restricted, link = if storage { null } else { link }, contract = contract);
+            requires_unsafe = restricted, link = if storage { null } else { link }, contract = contract,
+            asynchronous = method.async_attr != null);
         ir.Attribute abi! = signature;
         if storage && link is .some(symbol) {
             _ address = place.reference(ctx, place.dialect(ctx), result);
@@ -169,7 +171,8 @@ public struct SignatureUpdate: Copyable, Sendable {
 
 Void write_external(
     ir.Context& ctx, ir.Body&! graph, ir.Block root, declarations.Ops ops, ir.Operation?&! linkage,
-    ir.Operation? previous, ir.Attribute name, ir.Attribute signature, ir.Location loc
+    ir.Operation? previous, ir.Attribute name, ir.Attribute signature, ir.Location loc,
+    list.ArrayList<ir.Operation>&! vacant
 ) {
     ir.Attribute[2] attrs = [name, signature];
     if previous is .some(existing) {
@@ -188,7 +191,7 @@ Void write_external(
         block = graph.add_block(graph.region(scope, 0), empty[..]);
         linkage$.set(scope);
     }
-    graph.append(ctx, block, ops.external, none[..], loc, attrs[..]);
+    contributions.append(ctx, graph, block, ops.external, loc, attrs[..], vacant);
 }
 
 ir.Attribute? method_index(ir.Context& ctx, ir.Attribute[]& attrs) {
@@ -241,6 +244,28 @@ public struct DeclarationGraph: Movable, Sendable {
     public ir.Block block!;
     public declarations.Ops ops;
     ir.Operation? linkage! = null;
+    list.ArrayList<ir.Operation> vacant_links! = list.ArrayList<ir.Operation>();
+
+    // 类型绑定只留下具体长度。按声明请求属性保留实际读取，操作重排不改变它的身份。
+    table.InternTable<Int, list.ArrayList<ir.RequestObservation>> type_inputs!
+        = table.InternTable<Int, list.ArrayList<ir.RequestObservation>>();
+
+    Void record_type(Self&! self, ir.Operation op, ir.RequestObservation[]&? reads) {
+        guard reads is .some(inputs) && inputs.length != 0 else { return; }
+        _ key = self.body.attrs(op)[0].index;
+        _ slot = self.type_inputs.intern(key, list.ArrayList<ir.RequestObservation>());
+        list.ArrayList<ir.RequestObservation>&! row = self.type_inputs.value_ref_at(slot.index);
+        for read in inputs { read.record(row); }
+    }
+
+    Void read_type(Self&! self, ir.Attribute key, list.ArrayList<ir.RequestObservation>&! output) {
+        guard self.type_inputs.find(key.index) is .some(i) else { return; }
+        for read in self.type_inputs.value_ref_at(i).slice() { output.add(read); }
+    }
+
+    Void forget_type(Self&! self, ir.Attribute key) {
+        if self.type_inputs.find(key.index) is .some(i) { self.type_inputs.value_ref_at(i).clear(); }
+    }
 
     ir.AnalysisManager analyses! = ir.AnalysisManager();
 
@@ -337,12 +362,13 @@ public struct DeclarationGraph: Movable, Sendable {
             }
             Int cursor! = batch.length;
             if (edits.rewrite) {
-                for path in dropped.slice() { types.forget_query(path); }
+                for path in dropped.slice() { self.forget_type(path); types.forget_query(path); }
                 for query in edits.queries.slice() {
                     ir.Attribute[1] attrs = [query[0]];
                     if retained.get(query[0].index) is .some(existing) {
                         _ prior = existing$.get();
                         if (edits.affected.has(query[0].index) && self.body.name(prior) == paths.bound) {
+                            self.forget_type(query[0]);
                             assert(self.body.refine(ctx, prior, paths.request, attrs[..]));
                         }
                         self.body.set_location(prior, query[1]);
@@ -385,6 +411,32 @@ public struct DeclarationGraph: Movable, Sendable {
                 self.body.set_location(op, ir.Location(source = null, start = 0, length = 0));
             }
         }
+        return true;
+    }
+
+    /// 在同一次图写入中撤回签名和独占的附属记录。接收者类型与签名共用声明操作。
+    public Bool reopen_signature(Self&! self, ir.Context& ctx, headers.Header header, Bool entry = false) {
+        guard self.lookup(ctx, header.symbol) is .some(op)
+            && self.ops.signature(ctx, self.body$.ref(), op, header.symbol) != null else { return false; }
+        if header.link_name(ctx) is .some(name) {
+            guard self.linkage is .some(scope)
+                && self.analyses.tables.lookup(ctx, self.body$.ref(), scope, name) is .some(link)
+                else { return false; }
+            contributions.vacate(ctx, self.body$.mut_ref(), link, self.ops.vacant);
+            self.vacant_links.add(link);
+        }
+        if (entry || header.method.entry != null) {
+            _ cursor! = self.body.first(self.block);
+            while cursor is .some(role) {
+                cursor = self.body.next(role);
+                if (self.body.name(role) != self.ops.entry) { continue; }
+                guard ctx.arguments(self.body.attrs(role)[0])[1] is .symbol_ref(target)
+                    && target == header.symbol else { continue; }
+                contributions.vacate(ctx, self.body$.mut_ref(), role, self.ops.vacant);
+                break;
+            }
+        }
+        self.reset_signature(ctx, op, header);
         return true;
     }
 
@@ -436,8 +488,8 @@ public struct DeclarationGraph: Movable, Sendable {
     }
 
     /// 先验证请求和目标操作，再写入所有声明事实。完成状态由操作本身表示。
-    Bool write_signature(
-        Self&! self, ir.Context& ctx, ir.Attribute key, SignatureUpdate update
+    Void write_signature(
+        Self&! self, ir.Context& ctx, ir.Attribute key, SignatureUpdate update, FnOnce<Bool> publish
     ) {
         _ ops = self.ops;
         _ root = self.block;
@@ -446,29 +498,35 @@ public struct DeclarationGraph: Movable, Sendable {
             && self.body.name(update.op) == ops.request
             && declarations.decode(ctx, self.body.attrs(update.op)[0]) is .some(task)
             && task is .signature(index, owner) && index == update.index && owner == update.owner
-            else { return false; }
+            else { return; }
         // 两个声明可能在相同链接记录上完成计算。提交前检查记录，失败时保留原请求。
         ir.Operation? previous! = null;
         if update.external is .some(name) {
             ir.Attribute[2] attrs = [name, update.abi];
-            if (ctx.validate(ops.external, attrs[..]) != 0) { return false; }
+            if (ctx.validate(ops.external, attrs[..]) != 0) { return; }
             if self.linkage is .some(scope) {
                 previous = self.analyses.tables.lookup(ctx, self.body$.ref(), scope, name);
             }
             if previous is .some(record) {
-                if (self.body.attrs(record)[1] != update.prior) { return false; }
-            } else if (update.prior != null) { return false; }
+                if (self.body.attrs(record)[1] != update.prior) { return; }
+            } else if (update.prior != null) { return; }
         }
         _ loc = self.body.location(update.op);
+        _ request = self.body.attrs(update.op)[0];
         ops.finish(ctx, self.body$.mut_ref(), update.op, null, update.signature, update.generic, update.receiver);
+        if (!publish()) {
+            ir.Attribute[1] attrs = [request];
+            assert(self.body.refine(ctx, update.op, ops.request, attrs[..]));
+            return;
+        }
+        // 入口和链接都由同一图锁保护，只有签名成立后才可见。订阅者在图锁释放后唤醒。
         if update.publish && update.external is .some(name) {
             write_external(ctx, self.body$.mut_ref(), root, ops, self.linkage$.mut_ref(), previous,
-                name, update.abi, loc);
+                name, update.abi, loc, self.vacant_links$.mut_ref());
         }
         if update.role is .some(role) {
             entries.publish(ctx, self.body$.mut_ref(), root, ops.entry, role, owner, symbol, loc, ops.vacant);
         }
-        return true;
     }
 
     /// 发射前链接作用域已经闭合。只借出属性句柄，按块内顺序返回下一批的起点。
@@ -527,11 +585,17 @@ public enum TypeUpdate: Copyable {
     checks_only,
 }
 
+enum DefinitionCommit: Copyable {
+    accepted,
+    retry,
+    stale(ir.Location site),
+    conflict(ir.Location site),
+}
+
 /// 请求表与声明图独立同步。共享任务只在同步回调内借用声明和索引，等待依赖时释放图锁。
 public struct Resolution: Movable, Sendable {
     public declarations.Ops ops;
     public inference.TypeMatcher matcher!;
-    public ir.RequestManager shared! = ir.RequestManager();
     Mutex<Declarations>^ state;
 
     public Resolution define(ir.Context&! ctx, ir.Dialect d) {
@@ -562,7 +626,8 @@ public struct Resolution: Movable, Sendable {
 
     /// 函数批次开始前，沿当前显式导入计算完整检查的文件。私有和成员导入也保留在已绑定路径中。
     public map.WyHashMap<Int, Bool> reachable_files(
-        Self&! self, ir.Context& ctx, symbols.Symbols& names, Int root, Int[]& included
+        Self&! self, ir.Context& ctx, symbols.Symbols& names, Int root, Int[]& included,
+        map.WyHashMap<Int, Bool>&? on_demand = null
     ) {
         _ imports! = map.WyHashMap<Int, list.ArrayList<Int>>();
         self.with_declarations<Void>({ [ctx, names, ref! imports] data =>
@@ -585,7 +650,10 @@ public struct Resolution: Movable, Sendable {
             if (files.has(id)) { continue; }
             files.set(id, true);
             if imports.get(id) is .some(edges) {
-                for target in edges.slice() { pending.add(target); }
+                for target in edges.slice() {
+                    if on_demand is .some(libraries) && libraries.has(target) { continue; }
+                    pending.add(target);
+                }
             }
         }
         return files;
@@ -595,13 +663,14 @@ public struct Resolution: Movable, Sendable {
         return self.with_declarations<Bool>({ [ctx] data => data.rebuild_indices(ctx) });
     }
 
-    public Bool restore_indices(Self&! self, ir.Context& ctx, RestoredTypes&! types) {
+    public Bool restore_indices(Self&! self, ir.Context&! ctx, RestoredTypes&! types) {
         // 完整恢复允许声明变化。先清除请求结果，再从当前操作重建索引，签名按需重新发布。
-        if (!self.shared.clear()) { return false; }
+        if (!ctx.withdraw(ctx.signature(self.ops.request).dialect)) { return false; }
         _ fresh! = RestoredTypes();
-        _ valid = self.with_declarations<Bool>({ [ctx, ref! fresh] data =>
+        _ view = ctx$.ref();
+        _ valid = self.with_declarations<Bool>({ [view, ref! fresh] data =>
             data.graph.clear_analyses();
-            data.rebuild_indices(ctx, fresh$.mut_ref())
+            data.rebuild_indices(view, fresh$.mut_ref())
         });
         if (!valid) { return false; }
         // 压缩后的实例操作句柄只属于本次扫描。在锁外验证，失败时不发布布局常量或新匹配索引。
@@ -611,9 +680,9 @@ public struct Resolution: Movable, Sendable {
         // 当前仍独占恢复权。已验证的常量也要对随后创建的任务可见。
         for item in fresh.constants.slice() {
             _ key = self.ops.layout_key(ctx, item.symbol);
-            guard self.shared.try_request(key) is .produce(ticket)
-                && self.shared.finish(ticket, item.argument.value) else {
-                assert(self.shared.clear());
+            guard ctx.shared.try_request(key) is .produce(ticket)
+                && ctx.shared.finish(ticket, item.argument.value) else {
+                assert(ctx.withdraw(ctx.signature(self.ops.request).dialect));
                 return false;
             }
         }
@@ -695,16 +764,49 @@ public struct Resolution: Movable, Sendable {
         return self.with_declarations<ir.Symbol?>({ [ctx] data => data.graph.program_entry(ctx) });
     }
 
-    public ir.Type? layout(self, ir.Context& ctx, ir.Symbol symbol) {
-        return self.with_declarations<ir.Type?>({ [ctx, symbol] data => data.layout(ctx, symbol) });
+    /// 类型可能已在签名解析中绑定。验证声明图和交付目标时都须核对这些输入。
+    public Bool validate_types(self, ir.Context& ctx, list.ArrayList<ir.RequestObservation>&!? inputs = null) {
+        _ reads! = list.ArrayList<ir.RequestObservation>();
+        self.with_declarations<Void>({ [ref! reads] data =>
+            for Int i in 0..data.graph.type_inputs.len() {
+                for read in data.graph.type_inputs.value_ref_at(i).slice() { read.record(reads$.mut_ref()); }
+            }
+        });
+        for Int i in 0..reads.len() {
+            _ old = reads.get(i);
+            guard ctx.shared.read(old.key()) is .some(fresh) && fresh.value == old.value else { return false; }
+            reads.set(i, fresh);
+        }
+        if inputs$.move() is .some(output) {
+            for read in reads.slice() { read.record(output); }
+        }
+        return true;
     }
 
-    public AliasState alias_state(self, ir.Context& ctx, ir.Operation op) {
-        return self.with_declarations<AliasState>({ [ctx, op] data =>
+    public ir.Type? layout(
+        self, ir.Context& ctx, ir.Symbol symbol, list.ArrayList<ir.RequestObservation>&!? reads = null
+    ) {
+        return self.with_declarations<ir.Type?>({ [ctx, symbol, reads] data =>
+            _ t = data.layout(ctx, symbol);
+            if t != null && reads$.move() is .some(output) {
+                _ op = data.layouts.get(symbol.index)$.some()$.get();
+                _ key = data.graph.body.attrs(op)[0];
+                data.graph.read_type(key, output);
+            }
+            t
+        });
+    }
+
+    public AliasState alias_state(
+        self, ir.Context& ctx, ir.Operation op, list.ArrayList<ir.RequestObservation>&!? reads = null
+    ) {
+        return self.with_declarations<AliasState>({ [ctx, op, reads] data =>
             _ body = data.graph.body$.ref();
             ir.Parameter? target! = null;
             if (body.name(op) == data.paths.bound) { target = ctx.arguments(body.attrs(op)[1])[0]; }
-            AliasState(path = body.attrs(op)[0], site = body.location(op), target = target)
+            _ info = AliasState(path = body.attrs(op)[0], site = body.location(op), target = target);
+            if target != null && reads$.move() is .some(output) { data.graph.read_type(info.path, output); }
+            info
         });
     }
 
@@ -745,9 +847,11 @@ public struct Resolution: Movable, Sendable {
     }
 
     /// 计算已经完成，提交时校验请求身份。冲突结果不能追加约束或 Trait 实现。
-    public Bool publish_type(self, ir.Context& ctx, TypeUpdate update, checks.Batch&!? batch = null) {
-        return self.with_declarations<Bool>({ [ctx, update, batch] data =>
-            if (!data.apply_type(ctx, update)) { return false; }
+    public Bool publish_type(
+        self, ir.Context& ctx, TypeUpdate update, checks.Batch&!? batch = null, ir.RequestObservation[]&? reads = null
+    ) {
+        return self.with_declarations<Bool>({ [ctx, update, batch, reads] data =>
+            if (!data.apply_type(ctx, update, reads)) { return false; }
             if batch$.move() is .some(items) { data.publish_checks(ctx, items); }
             true
         });
@@ -792,11 +896,14 @@ public struct Resolution: Movable, Sendable {
     }
 
     /// 布局常量只从已发布的请求读取。返回值不借用请求表，属性解码在锁外进行。
-    public parameters.ConstArg? dimension(self, ir.Context& ctx, ir.Symbol symbol) {
+    public parameters.ConstArg? dimension(
+        self, ir.Context& ctx, ir.Symbol symbol, Fn<Void, ir.RequestObservation>&? observe = null
+    ) {
         _ key = self.ops.layout_key(ctx, symbol);
-        guard self.shared.completed(key) is .some(value)
-            && parameters.ConstArg.decode(ctx, .attribute(value)) is .some(arg)
+        guard ctx.shared.read(key) is .some(read)
+            && parameters.ConstArg.decode(ctx, .attribute(read.value)) is .some(arg)
             && arg.symbol(ctx) == null && arg.initializer(ctx) == null else { return null; }
+        if observe is .some(record) { record(read); }
         return arg;
     }
 
@@ -806,10 +913,10 @@ public struct Resolution: Movable, Sendable {
         ir.Location site, ir.Type t, ir.Parameter value
     ) {
         _ key = self.ops.layout_key(ctx, symbol);
-        _ claim = self.shared.try_request(key);
+        _ claim = ctx.shared.try_request(key);
         if claim is .produce(ticket) {
             guard self.commit_dimension(ctx, ticket, symbol, site, t, value) != null else {
-                self.shared.finish(ticket, null);
+                ctx.shared.finish(ticket, null);
                 return false;
             }
             return true;
@@ -823,32 +930,49 @@ public struct Resolution: Movable, Sendable {
     /// 先验证常量，再取得提交权。解析图写入完成并解锁后才能唤醒其他任务。
     public ir.Attribute? commit_dimension(
         self, ir.Context& ctx, ir.RequestAttempt ticket, ir.Symbol symbol, ir.Location site,
-        ir.Type t, ir.Parameter value
+        ir.Type t, ir.Parameter value, ir.RequestObservation? input = null, ir.RequestObservation? requirement = null
     ) {
         _ kind = self.ops.layout_constant;
         guard !(value is .symbol_ref(_))
             && parameters.ConstArg.from_data(ctx, ctx.signature(kind).dialect, t, value) is .some(arg)
             else { return null; }
         _ initializer = self.ops.layout_key(ctx, symbol);
-        _ committed = self.shared.commit(ticket, arg.value, { [self, ctx, kind, initializer, arg, site] key =>
-            if (key != initializer) { return false; }
-            self.with_declarations<Bool>({ [ctx, kind, initializer, arg, site] data =>
+        // 有读取凭据的值随请求失效，不能从不带这些凭据的声明图中恢复。
+        if input != null || requirement != null {
+            if (!ctx.shared.active(ticket, initializer)) { return null; }
+            _ reads! = small.SmallVector<ir.RequestObservation>();
+            if input is .some(read) { reads.add(read); }
+            if requirement is .some(rule) {
+                if (rule.value != arg.value) { return null; }
+                reads.add(rule);
+            }
+            return if ctx.shared.publish(ticket, arg.value, reads.slice()) != null { arg.value } else { null };
+        }
+        _ committed = ctx.shared.commit_scoped(ticket, arg.value, {
+            [self, ctx, kind, initializer, arg, site] key, publish =>
+            if (key != initializer) { return; }
+            self.with_declarations<Void>({ [ctx, kind, initializer, arg, site, publish] data =>
                 ir.Attribute[2] attrs = [initializer, arg.value];
-                ir.Value[0] empty = [];
-                data.graph.body.append(ctx, data.graph.block, kind, empty[..], site, attrs[..]);
-                true
-            })
+                _ op = contributions.append(ctx, data.graph.body$.mut_ref(), data.graph.block, kind, site,
+                    attrs[..], data.vacant$.mut_ref());
+                if (!publish()) {
+                    contributions.vacate(ctx, data.graph.body$.mut_ref(), op, data.vacant_fact);
+                    data.vacant.add(op);
+                }
+            });
         });
         return if committed { arg.value } else { null };
     }
 
     /// 提交时核对声明身份并原地改写，离开图锁后再通知订阅者。
-    public Bool commit_signature(self, ir.Context& ctx, ir.RequestAttempt ticket, SignatureUpdate update) {
-        return self.shared.commit(ticket, update.signature, { [self, ctx, update] key =>
-            self.with_declarations<Bool>({ [ctx, key, update] data =>
-                data.graph.write_signature(ctx, key, update)
-            })
-        });
+    public Bool commit_signature(
+        self, ir.Context& ctx, ir.RequestAttempt ticket, SignatureUpdate update, ir.RequestObservation[]&? inputs = null
+    ) {
+        return ctx.shared.commit_scoped(ticket, update.signature, { [self, ctx, update] key, publish =>
+            self.with_declarations<Void>({ [ctx, key, update, publish] data =>
+                data.graph.write_signature(ctx, key, update, publish);
+            });
+        }, inputs);
     }
 
     /// 仅在显式转储时验证并格式化同一版本的解析图。
@@ -861,8 +985,75 @@ public struct Resolution: Movable, Sendable {
         });
     }
 
-    public Int check_count(self) {
-        return self.with_declarations<Int>({ data => data.obligations.len() });
+    public (Int, Int) check_state(self) {
+        return self.with_declarations<(Int, Int)>({ data => (data.fact_revision, data.obligations.len()) });
+    }
+
+    public Int check_count(self) { return self.check_state()[1]; }
+
+    /// 请求表提供实际失效的已发布结果，包含只因签名、导入或名称变化而失效的调用方。
+    public async Bool update(self, ir.Context& ctx, ir.Attribute[]& keys, FnOnce<Bool> replace) {
+        return self.update(ctx, keys, { [replace] published => replace() });
+    }
+
+    public async Bool update(self, ir.Context& ctx, ir.Attribute[]& keys, FnOnce<Bool, ir.Attribute[]&> replace) {
+        return ctx.shared.update(keys, replace, { [ref self, ctx] published =>
+            _ removed! = map.WyHashMap<Int, Bool>();
+            _ dialect = ctx.signature(self.ops.request).dialect;
+            for key in published {
+                if (ctx.dialect_of(key).index != dialect.index
+                    || !string.equal(ctx.attribute_name(key), "function_body")) { continue; }
+                guard ctx.arguments(key)[0] is .symbol_ref(symbol) else { continue; }
+                removed.set(symbol.index, true);
+            }
+            if (!removed.empty()) {
+                self.with_declarations<Void>({ [ctx, ref removed] data => data.withdraw(ctx, removed); });
+            }
+        });
+    }
+
+    /// 此时请求仍由旧写者独占。完成撤回后才会唤醒更新者或下一位生产者。
+    public Void rollback_definition(self, ir.Context& ctx, ir.Symbol symbol) {
+        _ removed! = map.WyHashMap<Int, Bool>();
+        removed.set(symbol.index, true);
+        self.with_declarations<Void>({ [ctx, ref removed] data => data.withdraw(ctx, removed); });
+    }
+
+    /// 所有读写任务汇合后才允许撤回。追加期间的游标不跨撤回或索引重建复用。
+    public Void withdraw_definitions(Self&! self, ir.Context& ctx, ir.Symbol[]& sources) {
+        if (sources.length == 0) { return; }
+        _ removed! = map.WyHashMap<Int, Bool>();
+        for symbol in sources { removed.set(symbol.index, true); }
+        self.with_declarations<Void>({ [ctx, ref removed] data => data.withdraw(ctx, removed); });
+    }
+
+    /// 实例选择随整张调用图求解。下一轮只从定义提供的调用点和约束开始。
+    public Void withdraw_selections(self, ir.Context& ctx) {
+        self.with_declarations<Void>({ [ctx] data =>
+            if (data.call_count() == 0) { return; }
+            _ none = map.WyHashMap<Int, Bool>();
+            data.withdraw(ctx, none$.ref(), selections = true);
+        });
+    }
+
+    /// 只撤回已决定重算的独立调用。等值复核中的定义仍保留原有来源。
+    public Bool withdraw_calls(self, ir.Context& ctx, ir.Symbol[]& sources, Bool constraints) {
+        return self.with_declarations<Bool>({ [ctx, sources, constraints] data =>
+            _ removed! = map.WyHashMap<Int, Bool>();
+            for source in sources {
+                if (!data.defaults.replaceable(source) || data.defaults.has_callers(source)) { return false; }
+                removed.set(source.index, true);
+            }
+            if (constraints) {
+                // 调用与它引入的实例选择一起撤回，共用一次索引重建。
+                data.withdraw(ctx, removed$.ref(), selections = data.call_count() != 0);
+            } else {
+                // 直接值实参不参与判环和借用传播，无需重建约束索引。
+                assert(!data.defaults.withdraw(ctx, data.graph.body$.mut_ref(), data.vacant_fact,
+                    sources, removed$.ref(), data.vacant$.mut_ref()));
+            }
+            true
+        });
     }
 
     /// 本轮只追加约束，读取者各自保留游标。解析属性和验证语义时不再持有图锁。
@@ -878,53 +1069,68 @@ public struct Resolution: Movable, Sendable {
         });
     }
 
-    @life()
-    issues.Issue? check_defaults(
-        self, calls.PendingDefault[]& edges, map.WyHashMap<Int, Bool>&? replaced = null
+    /// 只从新增的嵌套调用检测回边。发布和替换都按当前声明定位错误，索引校验只需确认是否成环。
+    public calls.PendingDefault? check_defaults(
+        self, calls.PendingDefault[]& edges, Fn<Bool, Int> replaced, Int first = 0
     ) {
-        for Int i in 0..edges.length {
+        for Int i in first..edges.length {
             _ edge = edges[i];
             if (!edge.use.nested) { continue; }
-            _ cyclic = calls.cyclic_default(edge.use, edges[..i], { [ref self, replaced] node, pending =>
-                if replaced is .some(owners) && owners.has(node) { return; }
+            if calls.cyclic_default(edge.use, edges[..i], { [ref self, ref replaced] node, pending =>
+                if (replaced(node)) { return; }
                 self.with_declarations<Void>({ [node, pending] data => data.defaults.enqueue(node, pending); });
-            });
-            if (!cyclic) { continue; }
-            UInt8[]& code = if edge.field { "recursive_field_initializer" }
-                else { "recursive_parameter_default" };
-            return issues.Issue(location = edge.site, code = code);
+            }) { return edge; }
         }
         return null;
     }
 
+    public Int default_revision(self) { return self.with_declarations<Int>({ data => data.default_revision }); }
+
     /// 编辑轮已汇合。按整批新边检查，忽略所有待替换调用方的旧出边。
-    /// 成环或版本变化时保持原图，由完整检查按源码顺序定位错误。
+    /// 成环时不安装候选边。
     public Bool replace_defaults(
-        self, ir.Context& ctx, ir.Symbol[]& owners, calls.PendingDefault[]& edges, Bool changed_body,
+        self, ir.Context& ctx, ir.Symbol[]& owners, calls.PendingDefault[]& edges, ir.Symbol[]& rechecked,
         FnOnce<Bool, calls.DefaultReview&> review
     ) {
         _ replaced! = map.WyHashMap<Int, Bool>();
         for owner in owners { replaced.set(owner.index, true); }
-        Bool needed! = changed_body;
+        Bool borrowed! = false;
         for edge in edges {
             if (!replaced.has(edge.use.caller.index)) { return false; }
-            if (edge.use.borrowed) { needed = true; }
+            if (edge.use.borrowed) { borrowed = true; }
         }
-        _ version = self.with_declarations<Int>({ data => data.default_revision });
-        if (self.check_defaults(edges, replaced$.ref()) != null) { return false; }
+        // 只有编辑项替换出边。证明变化影响的未改正文沿用原边，须同时复核自身和它的调用方。
+        _ roots! = list.ArrayList<ir.Symbol>();
+        _ plan! = calls.DefaultReview();
+        _ version = self.with_declarations<Int>({ [owners, rechecked, ref replaced, ref! roots, ref! plan] data =>
+            for owner in owners {
+                if (!data.defaults.replaceable(owner)) { return -1; }
+                if (data.defaults.has_callers(owner)) { roots.add(owner); }
+            }
+            for symbol in rechecked {
+                if (replaced.has(symbol.index)) { continue; }
+                if (!data.defaults.replaceable(symbol)) { return -1; }
+                if (data.defaults.has_callers(symbol)) { roots.add(symbol); }
+                if (data.defaults.uses_borrowed(symbol.index)) { plan.users.add(symbol); }
+            }
+            data.default_revision
+        });
+        if (version < 0) { return false; }
+        plan.revision = version;
+        if self.check_defaults(edges, { [ref replaced] key => replaced.has(key) }) != null { return false; }
         // 编辑时任务已汇合。分次读取现有依赖，绝不在图锁内展开函数或检查借用。
-        if (needed) {
-            _ plan! = calls.DefaultReview();
-            plan.collect(owners, edges, { [ref self, ref replaced] node, reverse, out =>
-                self.with_declarations<Void>({ [node, reverse, replaced, out] data =>
-                    data.defaults.adjacent(node, reverse, replaced, out);
-                });
-            });
-            if (!review(plan$.ref())) { return false; }
+        if (borrowed || !roots.empty() || !plan.users.empty()) {
+            if !plan.collect(roots.slice(), edges, { [ref self, ref replaced] node, reverse, out =>
+                self.with_declarations<Bool>({ [node, reverse, replaced, out] data =>
+                    data.defaults.adjacent(node, reverse, replaced, out)
+                })
+            }) { return false; }
+            if (!plan.users.empty() && !review(plan$.ref())) { return false; }
         }
         return self.with_declarations<Bool>({ [ctx, owners, edges, version, ref replaced] data =>
             if (version != data.default_revision) { return false; }
-            if (data.defaults.withdraw(ctx, data.graph.body$.mut_ref(), data.vacant_default, owners, replaced)) {
+            if (data.defaults.withdraw(ctx, data.graph.body$.mut_ref(), data.vacant_fact,
+                owners, replaced, data.vacant$.mut_ref())) {
                 data.default_revision += 1;
             }
             for edge in edges { data.append_default(ctx, edge.use, edge.site); }
@@ -933,34 +1139,45 @@ public struct Resolution: Movable, Sendable {
     }
 
     /// 只在依赖图未变时接受检查结果。失败和过期的尝试都保留任务的整批待发布数据。
-    Bool commit_definition(self, ir.Context& ctx, checks.Definition&! task, Int? revision) {
-        return self.with_declarations<Bool>({ [ctx, task, revision] data =>
-            if revision is .some(expected) && expected != data.default_revision { return false; }
-            for edge in task.defaults.slice() { data.append_default(ctx, edge.use, edge.site); }
-            for site in task.sites.slice() { data.record_call(ctx, site); }
-            data.publish_checks(ctx, task.batch$.mut_ref());
+    DefinitionCommit commit_definition(
+        self, ir.Context& ctx, checks.Definition&! task, Int? revision, (Int, ir.Location)? selection
+    ) {
+        return self.with_declarations<DefinitionCommit>({ [ctx, task, revision, selection] data =>
+            if selection is .some(version, loc) && version != data.fact_revision { return .stale(loc); }
+            if revision is .some(expected) && expected != data.default_revision { return .retry; }
+            _ origin = task.source();
+            if data.record_calls(ctx, task.sites.slice(), origin) is .some(site) { return .conflict(site); }
+            for edge in task.defaults.slice() {
+                data.append_default(ctx, edge.use, edge.site, origin, selection != null);
+            }
+            data.publish_checks(ctx, task.batch$.mut_ref(), origin, selection != null);
             task.defaults.clear();
             task.sites.clear();
-            true
+            return .accepted;
         });
     }
 
     /// 同一任务的默认值依赖、调用点和约束在一次提交中可见。
-    public issues.Issue? publish_definition(self, ir.Context& ctx, checks.Definition&! task) {
-        if (task.empty()) { return null; }
-        if (!task.has_nested_defaults()) {
-            assert(self.commit_definition(ctx, task, null));
-            return null;
-        }
+    public issues.Issue? publish_definition(
+        self, ir.Context& ctx, checks.Definition&! task, (Int, ir.Location)? selection = null
+    ) {
+        if (selection == null && task.empty()) { return null; }
+        _ nested = task.has_nested_defaults();
         while true {
-            _ version = self.with_declarations<Int>({ data => data.default_revision });
-            if self.check_defaults(task.defaults.slice()) is .some(issue) {
-                if self.with_declarations<Bool>({ [version] data => data.default_revision == version }) {
-                    return issue;
+            Int? revision! = null;
+            if (nested) {
+                _ version = self.default_revision();
+                _ edges = task.defaults.slice();
+                if self.check_defaults(edges, { node => false }) is .some(edge) {
+                    if (self.default_revision() == version) { return edge.cycle(); }
+                    continue;
                 }
-                continue;
+                revision = version;
             }
-            if (self.commit_definition(ctx, task, version)) { break; }
+            _ result = self.commit_definition(ctx, task, revision, selection);
+            if (result is .accepted) { return null; }
+            if result is .stale(site) { return issues.Issue(location = site, code = "stale_function"); }
+            if result is .conflict(site) { return issues.Issue(location = site, code = "invalid_sema"); }
         }
         return null;
     }
@@ -982,6 +1199,13 @@ public struct RestoredTypes: Movable {
     }
 }
 
+Bool same_site(ir.Attribute[]& a, ir.Location left, ir.Attribute[]& b, ir.Location right) {
+    if (left.source != right.source || left.start != right.start || left.length != right.length
+        || a.length != b.length) { return false; }
+    for Int i in 0..a.length { if (a[i] != b[i]) { return false; } }
+    return true;
+}
+
 /// 查询图与函数体分开，未定类型不能流进执行路径。重复解析同一操作可以观察后来登记的声明。
 public struct Declarations: Movable, Sendable {
     public DeclarationGraph graph!;
@@ -994,15 +1218,38 @@ public struct Declarations: Movable, Sendable {
     ir.OperationName obligation;
     public checks.Index obligations! = checks.Index();
 
-    public Void publish_checks(Self&! self, ir.Context& ctx, checks.Batch&! batch) {
-        self.obligations.publish(ctx, self.graph.body$.mut_ref(), self.graph.block, self.obligation, batch);
+    Int fact_revision! = 0;
+
+    public Void publish_checks(
+        Self&! self, ir.Context& ctx, checks.Batch&! batch, ir.Symbol? origin = null, Bool selected = false
+    ) {
+        self.obligations.publish(ctx, self.graph.body$.mut_ref(), self.graph.block, self.obligation, batch,
+            origin, self.vacant$.mut_ref(), selected);
+    }
+
+    Void withdraw(Self&! self, ir.Context& ctx, map.WyHashMap<Int, Bool>& removed, Bool selections = false) {
+        if (self.sites.empty() && self.obligations.len() == 0 && self.defaults.empty()) { return; }
+        Bool changed! = false;
+        _ cursor! = self.graph.body.first(self.graph.block);
+        while cursor is .some(op) {
+            cursor = self.graph.body.next(op);
+            _ kind = self.graph.body.name(op);
+            if (kind == self.extension_call && !removed.empty()) {
+                _ site = dispatch.Site.decode(ctx, self.graph.body.attrs(op), self.graph.body.location(op))$.some();
+                if (!removed.has(site.source().index)) { continue; }
+                contributions.vacate(ctx, self.graph.body$.mut_ref(), op, self.vacant_fact);
+                changed = true;
+            } else if (kind == self.obligation || kind == self.default_use) {
+                if (contributions.withdraw(ctx, self.graph.body$.mut_ref(), op, self.vacant_fact,
+                    removed, selections)) { changed = true; }
+            }
+        }
+        if (changed) { assert(self.rebuild_indices(ctx)); }
     }
 
     public ir.OperationName projection;
 
-    public Bool publish_projection(
-        Self&! self, ir.Context& ctx, ir.Symbol receiver, ir.Attribute slots, ir.Location loc
-    ) {
+    public Bool publish_projection(Self&! self, ir.Context& ctx, ir.Symbol receiver, ir.Attribute slots) {
         ir.Attribute[1] attrs = [slots];
         guard projection_index(ctx, attrs[..]) is .some(key)
             && ctx.arguments(key)[0] is .symbol_ref(owner) && owner == receiver else { return false; }
@@ -1011,6 +1258,8 @@ public struct Declarations: Movable, Sendable {
             return false;
         }
         ir.Value[0] empty = [];
+        // 投影由形参和 Trait 声明决定，不持有首先请求它的正文位置。
+        _ loc = ir.Location(source = null, start = 0, length = 0);
         self.graph.body.append(ctx, self.graph.block, self.projection, empty[..], loc, attrs[..]);
         return true;
     }
@@ -1029,17 +1278,48 @@ public struct Declarations: Movable, Sendable {
 
     ir.OperationName extension_call;
     ir.OperationName default_use;
-    ir.OperationName vacant_default;
+    ir.OperationName vacant_fact;
+    list.ArrayList<ir.Operation> vacant! = list.ArrayList<ir.Operation>();
     list.ArrayList<ir.Operation> sites! = list.ArrayList<ir.Operation>();
     map.WyHashMap<Int, Bool> owners! = map.WyHashMap<Int, Bool>();
     // 嵌套边、借用来源和索引重建会改变正在验证的依赖。
     Int default_revision! = 0;
     public calls.DefaultDependencies defaults! = calls.DefaultDependencies();
 
-    public Void record_call(Self&! self, ir.Context& ctx, dispatch.Site site) {
-        _ op = site.append(ctx, self.graph.body$.mut_ref(), self.graph.block, self.extension_call);
-        self.sites.add(op);
-        self.owners.set(site.owner.index, true);
+    /// 先检查整批证据。重复提交不追加操作，同一调用点的冲突不能留下半批结果。
+    public ir.Location? record_calls(
+        Self&! self, ir.Context& ctx, dispatch.Site[]& sites, ir.Symbol? origin = null
+    ) {
+        if (sites.length == 0) { return null; }
+        _ d = ctx.signature(self.extension_call).dialect;
+        _ pending! = map.WyHashMap<Int, Int>();
+        _ order! = list.ArrayList<Int>();
+        for Int i in 0..sites.length {
+            _ site = sites[i];
+            _ attrs = site.encode(ctx, d, origin);
+            _ key = dispatch.site_key(ctx, attrs[..])$.some();
+            if self.graph.fact(ctx, key) is .some(op) {
+                if (!same_site(attrs[..], site.location, self.graph.body.attrs(op), self.graph.body.location(op))) {
+                    return site.location;
+                }
+            } else if pending.get(key.index) is .some(index) {
+                _ prior = sites[index$.get()];
+                _ old = prior.encode(ctx, d, origin);
+                if (!same_site(attrs[..], site.location, old[..], prior.location)) { return site.location; }
+            } else {
+                pending.set(key.index, i);
+                order.add(i);
+            }
+        }
+        for i in order.slice() {
+            _ site = sites[i];
+            _ attrs = site.encode(ctx, d, origin);
+            _ op = contributions.append(ctx, self.graph.body$.mut_ref(), self.graph.block, self.extension_call,
+                site.location, attrs[..], self.vacant$.mut_ref());
+            self.sites.add(op);
+            self.owners.set(site.owner.index, true);
+        }
+        return null;
     }
 
     public Bool has_calls(self, ir.Symbol owner) { return self.owners.has(owner.index); }
@@ -1056,20 +1336,27 @@ public struct Declarations: Movable, Sendable {
         return true;
     }
 
-    Void append_default(Self&! self, ir.Context& ctx, calls.DefaultUse use, ir.Location loc) {
-        _ key = use.encode(ctx, ctx.signature(self.default_use).dialect);
-        if (self.defaults.contains(key)) { return; }
-        if (use.nested || use.borrowed) { self.default_revision += 1; }
-        ir.Attribute[1] attrs = [key];
-        ir.Value[0] none = [];
-        ir.Operation op;
-        if (self.defaults.vacant.empty()) {
-            op = self.graph.body.append(ctx, self.graph.block, self.default_use, none[..], loc, attrs[..]);
-        } else {
-            op = self.defaults.vacant.pop();
-            assert(self.graph.body.refine(ctx, op, self.default_use, attrs[..]));
-            self.graph.body.set_location(op, loc);
+    Void append_default(
+        Self&! self, ir.Context& ctx, calls.DefaultUse use, ir.Location loc, ir.Symbol? origin = null,
+        Bool selected = false
+    ) {
+        _ d = ctx.signature(self.default_use).dialect;
+        _ key = use.encode(ctx, d);
+        _ owner = origin ?? use.caller;
+        _ marker = contributions.marker(ctx, d, owner, loc, selected);
+        self.defaults.note_source(use.caller, owner);
+        if self.defaults.find(key) is .some(existing) {
+            if (contributions.join(ctx, self.graph.body$.mut_ref(), existing, marker)) {
+                // 嵌套定义可能先提交同一条边。撤回其他来源后，图中须保留调用方自己的首次提交顺序。
+                if (!selected && use.nested && owner == use.caller) { self.graph.body.move_to_end(ctx, existing); }
+                self.default_revision += 1;
+            }
+            return;
         }
+        if (use.nested || use.borrowed || owner != use.caller) { self.default_revision += 1; }
+        ir.Attribute[2] attrs = [key, marker];
+        _ op = contributions.append(ctx, self.graph.body$.mut_ref(), self.graph.block, self.default_use,
+            loc, attrs[..], self.vacant$.mut_ref());
         self.defaults.insert_validated(key, use, op);
     }
 
@@ -1192,6 +1479,7 @@ public struct Declarations: Movable, Sendable {
         _ sites! = list.ArrayList<ir.Operation>();
         _ owners! = map.WyHashMap<Int, Bool>();
         _ defaults! = calls.DefaultDependencies();
+        _ vacant! = list.ArrayList<ir.Operation>();
         _ obligations! = checks.Index();
         _ fresh! = map.WyHashMap<Int, ir.Operation>();
         // erase 压缩存储后，旧入口块和操作句柄都不再属于当前图。
@@ -1253,11 +1541,14 @@ public struct Declarations: Movable, Sendable {
                 owners.set(site.owner.index, true);
                 continue;
             }
-            if (kind == self.vacant_default) { defaults.vacant.add(op); continue; }
+            if (kind == self.vacant_fact) { vacant.add(op); continue; }
             if (kind == self.default_use) {
                 _ attrs = self.graph.body.attrs(op);
                 guard calls.DefaultUse.decode(ctx, attrs) is .some(use) && defaults.record(attrs[0], use, op)
                     else { return false; }
+                for marker in attrs[1..] {
+                    defaults.note_source(use.caller, contributions.source(ctx, marker)$.some());
+                }
                 continue;
             }
             if (kind == self.graph.ops.linkage) {
@@ -1303,7 +1594,7 @@ public struct Declarations: Movable, Sendable {
         for rule in rules.slice() {
             guard items.get(rule.key.index) is .some(item) && item.constant == null
                 && traits.get(rule.owner.index) is .some(parent) && ctx.scope(rule.key) is .some(owner)
-                && constraints.contains(ctx, parent$.get()[1].bounds.named, .symbol_ref(owner)) else { return false; }
+                && constraints.includes_trait(ctx, parent$.get()[1].bounds.named, owner) else { return false; }
             index_rule(by_member$.mut_ref(), rule);
         }
         self.associated_keys = keys;
@@ -1312,12 +1603,22 @@ public struct Declarations: Movable, Sendable {
         self.inherited = traits;
         self.associated_items = items;
         self.graph.linkage = linkage;
+        self.graph.vacant_links.clear();
+        if linkage is .some(scope) && self.graph.body.entry(self.graph.body.region(scope, 0)) is .some(block) {
+            _ link! = self.graph.body.first(block);
+            while link is .some(item) {
+                link = self.graph.body.next(item);
+                if (self.graph.body.name(item) == self.graph.ops.vacant) { self.graph.vacant_links.add(item); }
+            }
+        }
         self.layouts = fresh;
         self.sites = sites;
         self.owners = owners;
         self.defaults = defaults;
         self.default_revision += 1;
         self.obligations = obligations;
+        self.vacant = vacant;
+        self.fact_revision += 1;
         return true;
     }
 
@@ -1327,13 +1628,14 @@ public struct Declarations: Movable, Sendable {
         return t;
     }
 
-    public Bool apply_type(Self&! self, ir.Context& ctx, TypeUpdate update) {
+    public Bool apply_type(Self&! self, ir.Context& ctx, TypeUpdate update, ir.RequestObservation[]&? reads) {
         if update is .binding(op, target) {
             _ body = self.graph.body$.ref();
             if (op.owner != body.root().owner || op.index < 0 || op.index >= body.operation_count()) { return false; }
             if (body.name(op) == self.paths.bound) { return ctx.arguments(body.attrs(op)[1])[0] == target; }
             if (body.name(op) != self.paths.request) { return false; }
             self.paths.bind(ctx, self.graph.body$.mut_ref(), op, target);
+            self.graph.record_type(op, reads);
         } else if update is .layout(op, symbol, t, implementation) {
             guard self.layouts.get(symbol.index) is .some(current) && current$.get() == op else { return false; }
             if self.layout(ctx, symbol) is .some(prior) { return prior == t; }
@@ -1345,6 +1647,7 @@ public struct Declarations: Movable, Sendable {
                 impl.append(ctx, self.graph.body$.mut_ref(), self.graph.block, self.implements, site);
             }
             self.finish_layout(ctx, symbol, t);
+            self.graph.record_type(op, reads);
         }
         return true;
     }
@@ -1423,7 +1726,7 @@ public struct Declarations: Movable, Sendable {
             member = member, candidates = candidates, implements = implements,
             obligation = checks.define(ctx, d), method_binding = selected, projection = projection,
             extension_call = dispatch.define_site(ctx, d), default_use = calls.define_default_use(ctx, d),
-            vacant_default = ctx.intern_operation(d, "vacant_default_use", .effectful, empty[..], empty[..])$.some(),
+            vacant_fact = ctx.intern_operation(d, "vacant_fact", .effectful, empty[..], empty[..])$.some(),
             refinement = constraints.define_refinement(ctx, d),
             trait_decl = constraints.define_trait(ctx, d), associated_decl = constraints.define_associated(ctx, d));
     }
@@ -1438,7 +1741,8 @@ public struct Declarations: Movable, Sendable {
             if (name == self.receiver || name == self.member || name == self.candidates
                 || name == self.paths.request || name == self.paths.bound || name == self.graph.ops.layout_constant
                 || name == self.graph.ops.namespace || name == self.graph.ops.request || name == self.graph.ops.declared
-                || name == self.extension_call || name == self.default_use || name == self.vacant_default || name == self.obligation
+                || name == self.extension_call || name == self.default_use || name == self.vacant_fact
+                || name == self.obligation
                 || name == self.method_binding || name == self.projection
                 || self.calls.contains(name) || self.overloads.contains(name)
                 || name == self.trait_decl || name == self.associated_decl || name == self.refinement

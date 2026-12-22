@@ -3,13 +3,14 @@
 本文记录 Jiang 的自举和验证流程。常规开发使用上一版正式 release 编译器；只有该编译器
 无法直接编译新源码时，才建立一个或多个最小 bootstrap 过渡阶段。
 
-## 0.7 独立入口
+## 0.7 正式入口
 
 0.6.1 在异步循环中可能从错误的局部槽读取已经移入协程帧的数组下标。
-独立入口采用 `0.6.1 stable → 0.7.0-bootstrap next → rebuild`。
-过渡源码固定在 `bootstrap/0.7.0` 的 `682ad2ff`。该版本减少嵌套协程的借用分析和布局计算开销，
+`src/compiler/jiangc.jiang` 是唯一的编译器入口。自举链为 `0.6.1 stable → 0.7.0-bootstrap next → 0.7.0 next → stable`。
+过渡源码固定在 `bootstrap/0.7.0` 的 `42a6998e0`。该版本减少嵌套协程的借用分析和布局计算开销，
 限制大子帧的内嵌，并将取消通知与子协程恢复分开调度。帧布局计算包含隐式取消路径，
 以便恢复后仍能按初始化状态清理局部值。旧种子可能丢失只在取消时读取的析构标志。
+该种子在检查泛型 Trait 约束时区分不同实参，保证构造方言权限按类型检查。
 在主仓库根目录设置 `BOOTSTRAP_SOURCE` 指向该提交的独立工作树，执行以下命令。
 
 ```bash
@@ -20,13 +21,15 @@ export BUILD_DIR="$PWD/build/rebuild-0.7/bootstrap"
     COMPILER_BUILD_MODE=release BOOTSTRAP_DEPTH=next VERIFY=none bash script/build_next.sh
   JIANGC="$BUILD_DIR/bin/jiangc.next" bash script/test_continuation_liveness.sh
 )
-unset BUILD_DIR
-BOOTSTRAP_RELEASE_VERSION=0.7.0-bootstrap bash script/build_rebuild.sh
-bash script/test_direct_ir.sh
+export BOOTSTRAP_BIN="$BUILD_DIR/bin/jiangc.next"
+export BOOTSTRAP_RELEASE_VERSION=0.7.0-bootstrap
+export BUILD_DIR="$PWD/build/0.7-dev"
+BOOTSTRAP_DEPTH=next VERIFY=none bash script/build_next.sh
+JIANGC="$BUILD_DIR/bin/jiangc.next" bash script/test_direct_ir.sh
 ```
 
 过渡编译器位于其他目录时，对构建和验证命令显式指定同一个 `BOOTSTRAP_BIN`。
-独立入口的验证不代替发布前的 next 和 stable 自举。
+上述开发构建验证种子到 next。发布前还须在独立目录执行 `BOOTSTRAP_DEPTH=stable VERIFY=full bash script/build_next.sh`。
 
 ## 0.6.1 自举
 

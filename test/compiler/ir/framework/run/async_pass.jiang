@@ -2,6 +2,9 @@
     在串行域中挂起回调，再跨域查询操作，验证返回后能继续改写独占的 IR。
 #end
 // compiler-integration
+alias env = import "../../../../../src/compiler/system/env.jiang";
+alias string = import "../../../../../src/compiler/support/string.jiang";
+alias list = import "../../../../../src/compiler/support/list.jiang";
 alias ir = import "../../../../../src/compiler/ir";
 alias domains = import "../../../../../src/compiler/support/domains.jiang";
 
@@ -106,8 +109,22 @@ async Bool nested(ir.Context& ctx, ir.OperationName group, ir.OperationName leaf
     _ last = ir.Location(source = 1, start = 24, length = 1);
     tree.children_mut().add(ir.Body.create(ctx, leaf, last, right[..]));
     assert(ir.verify(ctx, tree$.ref()) == null);
+    _ groups! = ir.PassManager();
+    assert(groups.select(ctx, tree$.ref()).empty());
+    groups.add(group, group, unchanged);
+    _ roots = groups.select(ctx, tree$.ref());
+    assert(roots.len() == 3 && roots.get(0).root() == tree.root());
+    assert(roots.get(1).root() == tree.children().ref_at(0).root());
+    assert(roots.get(2).root() == tree.children().ref_at(1).root());
     _ passes! = ir.PassManager();
     passes.add(leaf, leaf, unchanged);
+    // 批次只从当前容器的直接子根中选取，不能把子容器内或正文中的同名操作一起交出。
+    assert(ir.PassManager.select_batch(tree$.ref(), leaf, 0, 8, 16) == 0);
+    assert(ir.PassManager.select_batch(tree$.ref(), group, 0, 8, 16) == 2);
+    assert(ir.PassManager.select_batch(tree$.ref(), group, 0, 1, 16) == 1);
+    assert(ir.PassManager.select_batch(tree$.ref(), group, 0, 8, 1) == 1);
+    assert(ir.PassManager.select_batch(tree$.ref(), leaf, 2, 8, 16) == 3);
+    assert(ir.PassManager.select_batch(tree$.ref(), leaf, 3, 8, 16) == 3);
     _ units = passes.select(ctx, tree$.ref());
     assert(units.len() == 2 && units.get(0).attrs(units.get(0).root())[0] == left[0]);
     assert(units.get(1).attrs(units.get(1).root())[0] == right[0]);
@@ -144,50 +161,111 @@ async Bool nested(ir.Context& ctx, ir.OperationName group, ir.OperationName leaf
         && ctx.take_work(leaf, .transform) == 1;
 }
 
-/// 不同包中同名方言的同名请求相互独立。消费方按需计算另一方言的值并提交读取凭据。
+/// 消费方只知道依赖键。宿主决定各方言如何生产。
+async ir.RequestClaim forward(ir.Context& ctx, ir.Attribute key, ir.RequestInput& ask) {
+    _ args = ctx.arguments(key);
+    guard args.length == 1 && args[0] is .attribute(input) else { return .failed; }
+    return ask(input);
+}
+
+async ir.RequestClaim width(ir.Context& ctx, ir.Attribute key, ir.RequestInput& ask) {
+    _ args = ctx.arguments(key);
+    if string.equal(ctx.attribute_name(key), "fallback") {
+        // 请求失败没有可验证的负面凭据，规则返回常量也不能发布。
+        _ ignored = forward(ctx, key, ask);
+        return .ready(key);
+    }
+    if (args.length == 1) { return forward(ctx, key, ask); }
+    ir.Parameter[1] back = [.attribute(key)];
+    _ cycle = ctx.attribute(ctx.dialect(21, "signal"), "width", back[..]);
+    return ask(cycle);
+}
+
 async ir.Issue? consume(ir.Context& ctx, ir.Body&! unit, ir.RequestManager& shared) {
     _ attrs = unit.attrs(unit.root());
-    _ key = attrs[0];
-    _ input = attrs[1];
-    _ result = attrs[2];
-    _ claim = shared.request(key);
-    if claim is .ready(value) {
-        assert(value == result);
-        return null;
+    _ reads! = list.ArrayList<ir.RequestObservation>();
+    for Int i in 0..2 {
+        guard shared.resolve(ctx, attrs[0], reads$.mut_ref()) is .ready(value)
+            && value == attrs[1] else { return reject(ctx, unit, shared); }
     }
-    guard claim is .produce(owner) else { return reject(ctx, unit, shared); }
-    _ answer = shared.compute(input, { [result] ticket => result }, owner);
-    if answer is .ready(_) && shared.read(input) is .some(read) {
-        ir.RequestObservation[1] reads = [read];
-        if (shared.publish(owner, read.value, reads[..]) != null) { return null; }
-    }
-    shared.finish(owner, null);
-    return reject(ctx, unit, shared);
+    assert(reads.len() == 1 && reads.get(0).key() == attrs[0]);
+    return null;
+}
+
+async Bool require_value(ir.Context& ctx, ir.Attribute key) {
+    _ reads! = list.ArrayList<ir.RequestObservation>();
+    guard ctx.shared.resolve(ctx, key, reads$.mut_ref()) is .ready(_) && reads.len() == 1 else { return false; }
+    return reads.get(0).key() == key && ctx.shared.current(reads.get(0));
+}
+
+/// 生产者取消后，两名请求者只有一名接管整个依赖链。纯观察者只等原来的尝试。
+async Bool concurrent(ir.Context& ctx, ir.Attribute key, ir.Attribute input, ir.Attribute source) {
+    guard ctx.shared.request(source) is .produce(blocker) else { return false; }
+    Task<Bool> first = Task { [ctx, key] => require_value(ctx, key) };
+    Task<Bool> second = Task { [ctx, key] => require_value(ctx, key) };
+    Task<Bool> third = Task { [ctx, key] => require_value(ctx, key) };
+    Task<Bool> observer = Task { [ctx, key] => ctx.shared.observe(key) is .failed };
+    assert(ctx.shared.waiter_count(source) == 1 && ctx.shared.waiter_count(key) == 3);
+    first.cancel_and_await();
+    assert(observer.await() && ctx.shared.waiter_count(source) == 1 && ctx.shared.waiter_count(key) == 1);
+    assert(ctx.shared.try_request(input) is .busy && ctx.shared.try_request(key) is .busy);
+    assert(ctx.shared.finish(blocker, source) && second.await() && third.await());
+    ir.Attribute[1] change = [source];
+    return ctx.shared.update(change[..], { => true }) && ctx.shared.read(key) == null;
+}
+
+async Void cancel_chain(ir.Context& ctx, ir.Attribute key, ir.Attribute source) {
+    Task<Bool> active = Task { [ctx, key] => require_value(ctx, key) };
+    assert(ctx.shared.waiter_count(source) == 1);
+    active.cancel_and_await();
+    assert(ctx.shared.waiter_count(source) == 0);
 }
 
 async Bool cross_dialect(ir.Context&! ctx, ir.Location loc) {
     _ consumer = ctx.dialect(21, "signal");
     _ producer = ctx.dialect(22, "signal");
+    assert(ctx.shared.register(consumer, forward) && ctx.shared.register(producer, width));
+    assert(!ctx.shared.register(producer, forward));
     ir.Parameter[0] args = [];
-    _ key = ctx.attribute(consumer, "width", args[..]);
-    _ input = ctx.attribute(producer, "width", args[..]);
-    assert(key != input);
+    _ source = ctx.attribute(producer, "input", args[..]);
+    ir.Parameter[1] first = [.attribute(source)];
+    _ input = ctx.attribute(producer, "width", first[..]);
+    ir.Parameter[1] second = [.attribute(input)];
+    _ key = ctx.attribute(consumer, "width", second[..]);
+    // 取消整条跨方言请求链，汇合后仍须等独立的生产者归还凭据。
+    guard ctx.shared.try_request(source) is .produce(blocker) else { return false; }
+    cancel_chain(ctx, key, source);
+    assert(!ctx.withdraw(producer) && !ctx.shared.clear());
+    assert(ctx.shared.finish(blocker, source));
+    _ before = ctx.shared.read(source)$.some();
+    assert(ctx.shared.clear() && !ctx.shared.current(before));
+    assert(concurrent(ctx, key, input, source));
+    _ cycle = ctx.attribute(producer, "width", args[..]);
+    _ reads! = list.ArrayList<ir.RequestObservation>();
+    assert(ctx.shared.resolve(ctx, cycle, reads$.mut_ref()) is .cycle && reads.empty() && ctx.shared.idle());
+    ir.Parameter[1] unregistered = [.attribute(ir.symbol_name_attr(ctx, "unknown"))];
+    _ fallback = ctx.attribute(producer, "fallback", unregistered[..]);
+    assert(ctx.shared.resolve(ctx, fallback, reads$.mut_ref()) is .missing);
+    assert(reads.empty() && ctx.shared.read(fallback) == null && ctx.shared.idle());
     ir.Type[0] empty = [];
     _ op = ctx.define(consumer, "read", .effectful, empty[..], empty[..], 0)$.some();
     _ passes! = ir.PassManager();
     passes.add(op, op, consume);
-    _ shared = ir.RequestManager();
-    ir.Attribute[3] attrs = [key, input, ir.symbol_name_attr(ctx, "first")];
-    _ unit! = ir.Body.create(ctx, op, loc, attrs[..]);
-    assert(passes.run(ctx, unit$.mut_ref(), shared$.ref()) == null);
-    _ old = shared.read(key)$.some();
-    assert(passes.run(ctx, unit$.mut_ref(), shared$.ref()) == null && shared.current(old));
-    assert(shared.update(attrs[1..2], { => true }));
-    assert(!shared.current(old) && shared.read(input) == null);
-    ir.Attribute[3] changed = [key, input, ir.symbol_name_attr(ctx, "second")];
-    _ next! = ir.Body.create(ctx, op, loc, changed[..]);
-    assert(passes.run(ctx, next$.mut_ref(), shared$.ref()) == null);
-    return shared.read(key)$.some().value == changed[2] && shared.read(input)$.some().value == changed[2];
+    // 同一消费方言中只有读取了旧图的请求需要失效。
+    _ independent = ctx.attribute(consumer, "stable", args[..]);
+    _ kept = ctx.shared.read(independent, independent)$.some();
+    for Int i in 0..3 {
+        _ answer = ir.symbol_name_attr(ctx, if i < 2 { "first" } else { "second" });
+        _ root = ctx.shared.read(source, answer)$.some();
+        ir.Attribute[2] attrs = [key, answer];
+        _ unit! = ir.Body.create(ctx, op, loc, attrs[..]);
+        assert(passes.run(ctx, unit$.mut_ref(), ctx.shared$.ref()) == null);
+        _ old = ctx.shared.read(key)$.some();
+        assert(passes.run(ctx, unit$.mut_ref(), ctx.shared$.ref()) == null && ctx.shared.current(old));
+        assert(ctx.withdraw(producer) && !ctx.shared.current(root) && !ctx.shared.current(old));
+        assert(ctx.shared.read(input) == null && ctx.shared.current(kept));
+    }
+    return ctx.shared.idle();
 }
 
 async Int pipeline() {
@@ -236,6 +314,9 @@ async Int pipeline() {
 }
 
 Int main() {
+    if env.get("JIANG_TEST_WORKERS") is .some(n) {
+        domains.configure_worker_limit(if string.equal(n[..], "1") { UInt32(1) } else { UInt32(2) });
+    }
     coroutine.sync(domains.coordinator) {
         Task<Int> child = Task { pipeline() };
         assert(phase == 1);

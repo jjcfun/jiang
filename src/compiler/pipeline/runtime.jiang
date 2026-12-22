@@ -1,0 +1,103 @@
+#doc(module)
+    从已检查的程序入口发现运行时依赖。按稳定顺序下降并发射可达函数和全局数据。
+#end
+
+alias reachability = import "./reachability.jiang";
+alias evaluations = import "./evaluations.jiang";
+alias stages = import "./stages.jiang";
+alias ir = import "../ir";
+alias convert = import "./convert.jiang";
+alias func = import "../dialect/core/func";
+alias arith = import "../dialect/core/arith";
+alias sema = import "../dialect/jiang/sema";
+alias diagnostic = import "../diagnostic.jiang";
+alias sources = import "../source/store.jiang";
+alias emit = import "./emit.jiang";
+alias domains = import "../support/domains.jiang";
+alias string = import "../support/string.jiang";
+alias list = import "../support/list.jiang";
+import std;
+
+/// 先完成全部源码定义的语义检查。目标转换只沿公共 IR 中实际出现的引用继续。
+public async Bool emit_program(
+    convert.Pipeline&! p, reachability.Program program!, ir.Symbol? selected, Int root_file, std.StringBuilder&! buffer,
+    diagnostic.DiagnosticStore&! diagnostics, sources.SourceStore&! files, evaluations.Requests&! roots,
+    sema.applications.Bindings& bindings, Bool&! unaligned
+) {
+    guard selected is .some(entry) && program.definition_index(entry) is .some(root) else {
+        return stages.report(diagnostics, ir.Location(source = root_file, start = 0, length = 0),
+            "missing_main", "expected @entry(main) or main()");
+    }
+    _ main_body = program.definition(root)$.some();
+    _ signature = main_body.attrs(main_body.root())[0];
+    _ result = func.component(p.ctx$.ref(), signature, 0)$.some();
+    _ exit_type = arith.IntegerType.decode(p.ctx$.ref(), result);
+    p.ctx.publish_operations();
+    program.start(entry);
+    while program.next() is .some(index) {
+        _ site = ir.Location(source = root_file, start = 0, length = 0);
+        if (!stages.prepare(p, program$.mut_ref(), index, site, diagnostics, bindings)) {
+            return false;
+        }
+        if (!roots.bind(p, program.body(index), diagnostics)) { return false; }
+        if program.scan(p, index, bindings) is .some(loc) {
+            return stages.report(diagnostics, loc, "missing_definition", "no runtime definition for referenced symbol");
+        }
+    }
+    // 依赖发现顺序与输出顺序分开，保证同一份源码的符号和发射顺序稳定。
+    _ text! = emit.Output(buffer = buffer);
+    _ data! = stages.StaticData();
+    data.exports(p);
+    Bool hosted! = false;
+    Bool has_malloc! = false;
+    Bool has_free! = false;
+    Bool has_aligned! = false;
+    _ uses_heap = program.uses_heap;
+    _ input! = program.take_runtime();
+    p.ctx.publish_operations();
+    _ output! = list.ArrayList<stages.Lowered>();
+    _ limit = Int(domains.worker_limit());
+    _ count = input.len();
+    for Int ordinal in 0..count {
+        if (output.empty()) { output = stages.lower_batch(p, input$.mut_ref(), limit); }
+        _ lowered = output.pop();
+        _ body = lowered.body$.ref();
+        if (!stages.verify_llvm(p, body, lowered.issue, diagnostics)) { return false; }
+        if func.linkage(p.ctx$.ref(), body.attrs(body.root())[0]) is .some(link) {
+            _ name = p.ctx.symbol_name(link);
+            if (string.equal(name, "main")) { hosted = true; }
+            if (string.equal(name, "__jiang_main")) { continue; }
+            if (string.equal(name, "malloc")) { has_malloc = true; }
+            if (string.equal(name, "free")) { has_free = true; }
+            if (string.equal(name, "aligned_alloc")) { has_aligned = true; }
+        }
+        data.collect(text$.mut_ref(), p.ctx$.ref(), body, p.target, files, ordinal);
+        if (!emit.function(text$.mut_ref(), p.ctx$.ref(), body, p.target, ordinal)) {
+            return stages.report(diagnostics, body.location(body.root()),
+                "invalid_llvm_function", "cannot emit LLVM IR");
+        }
+    }
+    Int cursor! = 0;
+    while cursor < data.pending.len() {
+        _ binding = data.pending.get(cursor);
+        guard roots.global(p, binding) is .some(initializer) else {
+            return stages.report(diagnostics, ir.Location(source = root_file, start = 0, length = 0),
+                "missing_definition", "missing global initializer");
+        }
+        _ body! = initializer$.move();
+        if (!stages.lower_core(p, body$.mut_ref(), diagnostics, bindings)
+            || !stages.lower_llvm(p, body$.mut_ref(), diagnostics)) { return false; }
+        data.collect(text$.mut_ref(), p.ctx$.ref(), body$.ref(), p.target, files, count + cursor);
+        _ shared = roots.interior_writes(p.ctx$.ref(), binding);
+        if (!emit.global(text$.mut_ref(), p.ctx$.ref(), body$.ref(), p.target, unaligned, shared)) {
+            return stages.report(diagnostics, body.location(body.root()), "invalid_global", "cannot emit global");
+        }
+        cursor += 1;
+    }
+    if (uses_heap) { emit.heap_runtime(text$.mut_ref(), has_malloc, has_free, has_aligned); }
+    UInt8[]&? name = if func.linkage(p.ctx$.ref(), signature) is .some(link) {
+        p.ctx.symbol_name(link)
+    } else { null };
+    emit.entry(text$.mut_ref(), entry, exit_type, name, hosted);
+    return true;
+}

@@ -1,0 +1,112 @@
+#doc(module)
+    函数值、Jiang 借用和存储位置在目标上都使用指针表示。布局查询和 LLVM 发射共用此规则。
+#end
+
+alias string = import "../support/string.jiang";
+alias arith = import "../dialect/core/arith";
+alias aggregate = import "../dialect/core/aggregate";
+alias mem = import "../dialect/core/mem";
+alias ir = import "../ir";
+alias func = import "../dialect/core/func";
+alias llvm = import "../dialect/llvm";
+alias ownership = import "../dialect/jiang/ownership";
+alias sema = import "../dialect/jiang/sema";
+alias place = import "../dialect/jiang/place";
+
+Bool address(ir.Context& ctx, ir.Type t) {
+    if (func.is_pointer(ctx, t) || ownership.loan_kind(ctx, t) != null) { return true; }
+    _ d = ctx.dialect_of(t);
+    return ctx.is_dialect(d, 0, "jiang.place") && place.element_type(ctx, d, t) != null;
+}
+
+public llvm.layout.DataLayout layout() {
+    RawFn<Bool, ir.Context&, ir.Type> test = address;
+    return llvm.layout.DataLayout(extra_address = test);
+}
+
+/// 未绑定的元素没有布局。数组和记录的成员可能仍含类型形参，不能提前向目标查询其大小。
+Bool known(ir.Context& ctx, ir.Type t) {
+    if (layout().is_address(ctx, t) || mem.Slice.decode(ctx, t) != null || mem.Slice.owned(ctx, t) != null
+        || arith.IntegerType.decode(ctx, t) != null || arith.float_width(ctx, t) != null
+        || aggregate.Tag.decode(ctx, t) != null || func.is_unit(ctx, t)) { return true; }
+    if aggregate.ArrayType.decode(ctx, t) is .some(a) { return known(ctx, a.element); }
+    Int count;
+    if aggregate.product_size(ctx, t) is .some(n) { count = n; }
+    else if (aggregate.sum_storage(ctx, t) != null) { count = ctx.arguments(t).length - 1; }
+    else { return false; }
+    for Int i in 0..count {
+        if (!known(ctx, aggregate.element(ctx, t, i)$.some())) { return false; }
+    }
+    return true;
+}
+
+/// 具体布局由发射和检查共用。先比较可容纳的元素数，避免长度乘步长时溢出。
+public Bool fits(ir.Context& ctx, ir.Type t, Int limit) {
+    guard aggregate.ArrayType.decode(ctx, t) is .some(array) else { return true; }
+    _ extra = if array.sentinel == null { 0 } else { 1 };
+    // 只有内层布局可表示时，才能将它的大小作为外层步长。
+    if (array.length > limit - extra || !fits(ctx, array.element, limit)) { return false; }
+    if (!known(ctx, array.element)) { return true; }
+    _ stride = layout().of(ctx, array.element).size;
+    return stride == 0 || array.length <= limit / stride - extra;
+}
+
+/// 具体函数与泛型实例共用目标布局。查询结果与语言的字长一致。
+public ir.Attribute? answer(ir.Context& ctx, ir.Type t, ir.Attribute query) {
+    guard ctx.arguments(query)[1] is .type_ref(word)
+        && arith.IntegerType.decode(ctx, word) is .some(number) else { return null; }
+    if (!known(ctx, t) || !fits(ctx, t, Int(number.high_bit() - 1))) { return null; }
+    _ shape = layout().of(ctx, t);
+    _ name = ctx.attribute_name(query);
+    _ value = if string.equal(name, "size") { shape.size } else if string.equal(name, "align") {
+        shape.alignment
+    } else { layout().of(ctx, word).alignment };
+    return arith.scalar_literal(ctx, word, UInt64(value));
+}
+
+/// 堆分配和释放会由下降过程隐式调用，显式声明必须使用相同的机器签名。
+Bool runtime_signature(ir.Context& ctx, ir.Attribute sig, UInt8[]& name, ir.Type unit, Int bits) {
+    _ aligned = string.equal(name, "aligned_alloc");
+    _ release = string.equal(name, "free");
+    if (!aligned && !release && !string.equal(name, "malloc")) { return true; }
+    _ count = if aligned { 2 } else { 1 };
+    if (func.arity(ctx, sig) != count) { return false; }
+    _ result = func.component(ctx, sig, 0)$.some();
+    if (release) {
+        return result == unit && mem.Pointer.decode(ctx, func.component(ctx, sig, 1)$.some()) != null;
+    }
+    if (mem.Pointer.decode(ctx, result) == null) { return false; }
+    for Int i in 0..count {
+        guard arith.IntegerType.decode(ctx, func.component(ctx, sig, i + 1)$.some()) is .some(t)
+            && t.width == bits else { return false; }
+    }
+    return true;
+}
+
+/// 本机外部调用只支持直接传递。即使声明未被引用，也在签名发布前验证。
+public sema.signatures.LinkCheck check_link(
+    ir.Context& ctx, sema.symbols.Symbols& names, ir.Attribute sig, ir.Type word, ir.Type unit
+) {
+    _ storage = mem.Global.decode(ctx, sig);
+    _ symbol = if storage is .some(binding) { binding.link } else { func.linkage(ctx, sig) };
+    _ name = ctx.symbol_name(symbol$.some());
+    if (name.length == 0 || name.length >= 5 && string.equal(name[..5], "llvm.")
+        || name.length >= 7 && string.equal(name[..7], ".jiang.")) { return .reserved; }
+    for byte in name { if (byte == 0) { return .reserved; } }
+    if storage is .some(binding) {
+        if (string.equal(name, "malloc") || string.equal(name, "aligned_alloc")
+            || string.equal(name, "free")) { return .conflict; }
+        if (mem.element_type(ctx, binding.address) == unit) { return .unsupported; }
+        return .valid;
+    }
+    _ size = layout().of(ctx, word).size;
+    if (!runtime_signature(ctx, sig, name, unit, size * 8)) { return .conflict; }
+    for Int i in 0..func.arity(ctx, sig) + 1 {
+        _ t = func.component(ctx, sig, i)$.some();
+        if (i == 0 && t == unit) { continue; }
+        if (!known(ctx, t) || sema.shapes.needs_cleanup(ctx, names, t)) { return .unsupported; }
+        _ bytes = layout().of(ctx, t).size;
+        if (bytes == 0 || bytes > 2 * size) { return .unsupported; }
+    }
+    return .valid;
+}

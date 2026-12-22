@@ -2,8 +2,12 @@
     共享同一签名请求，取消单个订阅者不影响其他调用者。
 #end
 // compiler-integration
+import std;
+alias env = import "../../../../../src/compiler/system/env.jiang";
+alias string = import "../../../../../src/compiler/support/string.jiang";
 alias ir = import "../../../../../src/compiler/ir";
 alias domains = import "../../../../../src/compiler/support/domains.jiang";
+alias list = import "../../../../../src/compiler/support/list.jiang";
 
 async Int check() {
     _ requests = ir.RequestManager();
@@ -35,7 +39,20 @@ async Int check() {
     assert(cached == result);
     guard requests.try_request(key) is .ready(hit) else { return 3; }
     assert(hit == result);
+    early_signal(requests$.ref(), ir.Attribute(index = 12), result);
     return 0;
+}
+
+/// 归还资源时生产者就能完成。通知先于协程挂起抵达，命中时不能再调用归还逻辑。
+async Void early_signal(ir.RequestManager& requests, ir.Attribute key, ir.Attribute result) {
+    guard requests.try_request(key) is .produce(ticket) else { assert(false); return; }
+    Fn<Void> release = { [requests, key, ticket, result] =>
+        assert(requests.waiter_count(key) == 1 && requests.finish(ticket, result));
+    };
+    for Int i in 0..2 {
+        guard requests.request(key, before_wait = release$.ref()) is .ready(value) else { assert(false); return; }
+        assert(value == result && requests.waiter_count(key) == 0);
+    }
 }
 
 async Int dependencies() {
@@ -64,7 +81,12 @@ async Int dependencies() {
     assert(!requests.finish(first, b));
     assert(requests.finish(last, null));
     assert(dependency.await() == 1);
-    guard requests.request(c, child) is .produce(retry) else { return 5; }
+    // 预启动的请求可由一个父任务接管。不能接管过期、跨会话、已挂接或自身的生产凭据。
+    guard requests.request(c) is .produce(retry) else { return 5; }
+    assert(!requests.adopt(child, last) && !requests.adopt(child, foreign));
+    assert(!requests.adopt(retry, retry) && !requests.adopt(retry, child));
+    assert(requests.adopt(child, retry) && !requests.adopt(child, retry));
+    assert(requests.request(a, retry) is .cycle && !requests.finish(child, a));
     assert(!requests.finish(last, b));
     assert(requests.finish(retry, a));
     assert(requests.finish(child, c));
@@ -171,6 +193,81 @@ async Void workers(ir.RequestManager& shared) {
     for Int i in 0..256 { race(shared, ir.Attribute(index = i)); }
 }
 
+async Void input_versions() {
+    _ manager = ir.RequestManager();
+    _ a = ir.Attribute(index = 1);
+    _ b = ir.Attribute(index = 2);
+    _ key = ir.Attribute(index = 3);
+    _ first = manager.read(a, b)$.some();
+    _ second = manager.read(b, a)$.some();
+    ir.RequestObservation[2] inputs = [second, first];
+    guard manager.try_request(key) is .produce(ticket) else { assert(false); return; }
+    _ old = manager.publish(ticket, key, inputs[..], revalidate = true)$.some();
+    _ reads! = list.ArrayList<ir.RequestObservation>();
+    assert(manager.read_inputs(old, reads$.mut_ref()) && reads.len() == 2);
+    assert(reads.get(0).same_version(second) && reads.get(1).same_version(first));
+    assert(manager.read_inputs(first, reads$.mut_ref()) && reads.empty());
+    // 同一次更新的根可能重复，两个阶段都只能看到各一份已撤回的直接和间接结果。
+    ir.Attribute[2] changed = [a, a];
+    _ prior! = list.ArrayList<ir.Withdrawn>();
+    assert(manager.update(changed[..], { [a, key, ref manager] keys =>
+        keys.length == 2 && keys[0] == a && keys[1] == key && manager.try_request(key) is .busy
+    }, { [a, key] keys =>
+        assert(keys.length == 2 && keys[0] == a && keys[1] == key);
+    }, prior$.mut_ref()));
+    assert(prior.len() == 1 && prior.ref_at(0).result.same_version(old));
+    assert(prior.ref_at(0).inputs.len() == 2 && prior.ref_at(0).inputs.get(0).same_version(second)
+        && prior.ref_at(0).inputs.get(1).same_version(first));
+    _ fresh = manager.read(a, b)$.some();
+    assert(!fresh.same_version(first) && fresh.value == first.value);
+    ir.RequestObservation[1] replacement = [fresh];
+    guard manager.try_request(key) is .produce(next) else { assert(false); return; }
+    _ current = manager.publish(next, key, replacement[..])$.some();
+    assert(manager.read_inputs(current, reads$.mut_ref()) && reads.len() == 1 && reads.get(0).same_version(fresh));
+    assert(!manager.read_inputs(old, reads$.mut_ref()) && reads.empty());
+    assert(manager.update(changed[..], { published => true }, { keys => return; }, prior$.mut_ref()));
+    assert(prior.empty() && !manager.current(current));
+}
+
+/// 临时贡献不保存结果或读取边。同键后续持久提交只移交自己的实际读取。
+async Void temporary_write() {
+    _ shared! = ir.RequestManager();
+    _ key = ir.Attribute(index = 45);
+    ir.Attribute[2] keys = [ir.Attribute(index = 46), ir.Attribute(index = 47)];
+    ir.RequestObservation[1] first = [shared.read(keys[0], key)$.some()];
+    ir.RequestObservation[1] second = [shared.read(keys[1], key)$.some()];
+    guard shared.try_request(key) is .produce(owner) else { assert(false); return; }
+    _ resumed = std.Atomic<Bool>(false);
+    Task<Bool> reader = Task { [ref shared, key, ref resumed] =>
+        _ claim = shared.observe(key);
+        resumed.set(true);
+        claim is .failed
+    };
+    assert(shared.waiter_count(key) == 1);
+    _ after! = ir.RequestNotifications();
+    assert(shared.commit(owner, null, { [key] target => key == target }, first[..],
+        { => assert(false); }, after$.mut_ref()));
+    assert(!resumed.get() && shared.read(key) == null);
+    after.send();
+    assert(reader.await() && resumed.get() && shared.idle());
+    // 无共享写入的临时结果也须校验原版本。完成后不应给下一轮留下输入边。
+    guard shared.try_request(key) is .produce(local) else { assert(false); return; }
+    assert(shared.finish(local, null, after$.mut_ref(), first[..]) && shared.read(key) == null);
+    guard shared.try_request(key) is .produce(next) else { assert(false); return; }
+    _ current = shared.commit_version(next, key, { target => true }, second[..],
+        { => assert(false); }, after$.mut_ref(), true)$.some();
+    after.send();
+    _ prior! = list.ArrayList<ir.Withdrawn>();
+    assert(shared.update(keys[..1], { published => true }, { changed => return; }, prior$.mut_ref()));
+    assert(prior.empty() && shared.current(current));
+    assert(shared.update(keys[1..], { published => true }, { changed => return; }, prior$.mut_ref()));
+    assert(prior.len() == 1 && prior.ref_at(0).result.same_version(current));
+    assert(prior.ref_at(0).inputs.len() == 1 && prior.ref_at(0).inputs.get(0).same_version(second[0]));
+    guard shared.try_request(key) is .produce(stale) else { assert(false); return; }
+    assert(!shared.finish(stale, null, after$.mut_ref(), first[..]));
+    assert(shared.finish(stale, null) && shared.idle());
+}
+
 async Void invalidate() {
     _ manager! = ir.RequestManager();
     _ key = ir.Attribute(index = 8);
@@ -186,16 +283,81 @@ async Void invalidate() {
     assert(manager.clear() && manager.observe(key) is .missing);
     assert(!manager.current(previous));
     guard manager.try_request(key) is .produce(next) else { assert(false); return; }
-    assert(!manager.commit(old, value, { k => assert(false); false }));
+    assert(!manager.commit_scoped(old, value, { k, publish => assert(false); }));
     assert(!manager.finish(old, null));
-    assert(manager.finish(next, null) && manager.clear());
+    assert(manager.finish(next, value));
+    assert(!manager.current(previous) && !manager.read(key)$.some().same_version(previous));
+    assert(manager.clear());
+}
+
+/// 发布者还在安装正文时不能重入它。通知延迟期间即使同值重发也不能交付旧凭据。
+async Void delayed_delivery() {
+    _ shared = ir.RequestManager();
+    ir.Attribute[1] keys = [ir.Attribute(index = 44)];
+    _ key = keys[0];
+    guard shared.try_request(key) is .produce(owner) else { assert(false); return; }
+    _ resumed = std.Atomic<Bool>(false);
+    Task<Bool> reader = Task { [ref shared, key, ref resumed] =>
+        _ claim = shared.observe(key);
+        resumed.set(true);
+        claim is .failed
+    };
+    assert(shared.waiter_count(key) == 1);
+    _ after! = ir.RequestNotifications();
+    ir.RequestObservation[0] empty = [];
+    _ first = shared.publish(owner, key, empty[..], after = after$.mut_ref())$.some();
+    assert(!resumed.get() && shared.current(first));
+    assert(shared.update(keys[..], { => true }));
+    _ other = shared.read(key, key)$.some();
+    assert(!shared.current(first) && !resumed.get() && first.value == other.value);
+    after.send();
+    assert(reader.await() && resumed.get() && shared.current(other));
+}
+
+/// 写入中撤回输入。即使更新者已经取消，也必须等原写者回滚后才能重新认领。
+async Void invalidate_writer(Bool cancel) {
+    _ shared! = ir.RequestManager();
+    _ input = ir.Attribute(index = 101);
+    _ key = ir.Attribute(index = 102);
+    _ read = shared.read(input, input)$.some();
+    guard shared.try_request(key) is .produce(ticket) else { assert(false); return; }
+    {
+        _ written = std.Atomic<Bool>(false);
+        _ release = std.Atomic<Bool>(false);
+        Task<Bool> writer = Task(domain = domains.worker) { [ref shared, ref written, ref release, ticket, read, key] =>
+            ir.RequestObservation[1] inputs = [read];
+            shared.commit_version(ticket, key, { [written, release] target =>
+                written.set(true);
+                while !release.get() {}
+                true
+            }, inputs[..], { [written] => written.set(false); }) == null
+        };
+        while !written.get() {}
+        Task<Bool> update = Task { [ref shared, ref written, input] =>
+            ir.Attribute[1] changed = [input];
+            shared.update(changed[..], { [written] => !written.get() })
+        };
+        assert(shared.waiter_count(key) == 1 && written.get());
+        if (cancel) { update.cancel_and_await(); release.set(true); }
+        else { release.set(true); assert(update.await()); }
+        assert(writer.await() && !written.get() && !shared.current(read));
+    }
+    guard shared.try_request(key) is .produce(next) else { assert(false); return; }
+    assert(shared.finish(next, key) && shared.idle());
 }
 
 Int main() {
-    domains.configure_worker_limit(UInt32(3));
+    if env.get("JIANG_TEST_WORKERS") is .some(n) {
+        domains.configure_worker_limit(if string.equal(n[..], "1") { UInt32(1) } else { UInt32(2) });
+    } else { domains.configure_worker_limit(UInt32(3)); }
     coroutine.sync(domains.coordinator) {
         assert(check() == 0);
         invalidate();
+        input_versions();
+        temporary_write();
+        delayed_delivery();
+        invalidate_writer(false);
+        invalidate_writer(true);
         for Int i in 0..64 { assert(sessions() == 0); }
         assert(dependencies() == 0);
         assert(producer_cancellation() == 0);

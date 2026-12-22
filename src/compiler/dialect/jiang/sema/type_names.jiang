@@ -3,6 +3,7 @@
 #end
 
 import ir;
+import coroutines;
 import parametric;
 alias bindings = import "./type_bindings.jiang";
 alias captures = import "./captures.jiang";
@@ -10,6 +11,7 @@ alias lowering = import "./lowering.jiang";
 alias params = import "./parameters.jiang";
 alias patterns = import "./patterns.jiang";
 alias checks = import "./generic_checks.jiang";
+alias storage_checks = import "./storage_checks.jiang";
 alias generics = import "./generics.jiang";
 alias constraints = import "./constraints.jiang";
 import loan_types;
@@ -85,7 +87,11 @@ Void dump_base(ir.Context& ctx, source.TypeExpr t, std.StringBuilder&! text) {
         text.append("<");
         for Int i in 0..args.count {
             if (i != 0) { text.append(", "); }
-            dump(ctx, args.field(ctx, i).value, text);
+            _ arg = args.field(ctx, i);
+            if (arg.effects.has_send) { text.append("send "); }
+            if (arg.effects.has_unsafe) { text.append("unsafe "); }
+            if (arg.effects.has_async) { text.append("async "); }
+            dump(ctx, arg.value, text);
         }
         text.append(">");
     }
@@ -180,7 +186,10 @@ enum Step: Copyable {
     arguments(source.TypeList items, ir.Location site, ir.Symbol? scope, Bool matching),
     apply(source.TypeList items, ir.Location site, ir.Symbol? scope, Bool matching, ir.Attribute decl, Int start),
     product(Int count),
-    callable(Int count, Bool restricted, Bool shared),
+    error_result(ir.Attribute success, ir.Attribute failure, ir.Location site, ir.Symbol? scope),
+    error_union,
+    task,
+    callable(Int count, Bool restricted, Bool asynchronous, lowering.CallableKind mode),
     unsafe_pointer(ir.Location site),
     array(source.Dimension length, source.Dimension? sentinel, ir.Location site, ir.Symbol? scope),
     owner(ir.Location site),
@@ -188,22 +197,50 @@ enum Step: Copyable {
     optional,
     view(Bool owned, Bool writable, source.Dimension? sentinel, ir.Location site, ir.Symbol? scope),
     reference(Bool writable, ir.Location site),
-    layout(ir.Symbol symbol, Int count, ir.Operation request),
-    sum(ir.Symbol symbol, Int count, ir.Operation request),
-    publish(ir.Operation query, Bool path),
+    layout(ir.Symbol symbol, Int count, ir.Operation request, Int first_read),
+    reuse(ir.Symbol symbol, Int count),
+    sum(ir.Symbol symbol, Int count, ir.Operation request, Int first_read),
+    publish(ir.Operation query, Bool path, Int first_read),
 }
 
-/// 只考察回到本记录的路径。外层指针不能使其内部的按值循环合法。
-Bool indirect(Step[]& pending, ir.Symbol symbol) {
-    Bool cut! = false;
-    Int i! = pending.length;
+/// 可错类型用于返回位和扩展目标，不能作为普通值的存储类型。
+Step result_step(source.TypeExpr expr, ir.Location loc, ir.Symbol? scope) {
+    if expr.count == 0 && expr.base is .error_union(ok, error) { return .error_result(ok, error, loc, scope); }
+    return .expression(expr, loc, scope);
+}
+
+/// 间接字段只需要前向身份。按值字段必须先完成布局，回到外层时复用这次完成的结果。
+@life()
+ir.Type?@Issue recursive_field(
+    ir.Context& ctx, members.Resolution& resolution, records.Table& nominals, small.SmallVector<Step>&! pending,
+    ir.Symbol symbol, ir.Location at
+) {
+    Bool crossed! = false;
+    Bool indirect! = false;
+    Bool applied! = false;
+    Int i! = pending.len();
     while i > 0 {
         i -= 1;
-        _ step = pending[i];
-        if (step is .callable(_, _, _) || step is .pointer(_)) { cut = true; }
-        if step is .layout(owner, _, _) && owner == symbol { return cut; }
+        _ step = pending.get(i);
+        if step is .layout(owner, count, _, _) {
+            if (owner != symbol) {
+                crossed = nominals.find(owner)$.some().generic == null;
+                continue;
+            }
+            if (indirect) { pending.set(i, .reuse(symbol, count)); return null; }
+            // 泛型实参是否占用字段空间，由代入后的 define_record 判定。
+            if (applied) { return resolution.forward_record(ctx, symbol); }
+            break;
+        }
+        if (step is .sum(_, _, _, _)) { crossed = false; }
+        if (step is .apply(_, _, _, _, _, _)) { applied = true; }
+        if step is .pointer(_) || step is .owner(_) || step is .reference(_, _) || step is .view(_, _, _, _, _)
+            || step is .callable(_, _, _, _) {
+            if (!crossed) { return resolution.forward_record(ctx, symbol); }
+            indirect = true;
+        }
     }
-    return false;
+    throw Issue(location = at, code = "recursive_value_type");
 }
 
 /// 别名先被请求时，沿另一条记录字段路径回到此别名，仍需展开到名义声明才能判定是否按值递归。
@@ -212,8 +249,8 @@ Bool crosses_record(Step[]& pending, ir.Operation query) {
     Int i! = pending.length;
     while i > 0 {
         i -= 1;
-        if pending[i] is .publish(op, _) && op == query { return crossed; }
-        if (pending[i] is .layout(_, _, _)) { crossed = true; }
+        if pending[i] is .publish(op, _, _) && op == query { return crossed; }
+        if (pending[i] is .layout(_, _, _, _)) { crossed = true; }
     }
     return false;
 }
@@ -231,6 +268,21 @@ Bool receiver_member(ir.Context& ctx, source.NamePath path) {
 struct TypeChecks: Movable {
     Int depth;
     checks.Batch batch! = checks.Batch();
+
+    public Int slot(list.ArrayList<TypeChecks>&! tasks, Int depth) {
+        _ count = tasks.len();
+        if (count == 0 || tasks.ref_at(count - 1).depth != depth) { tasks.add(TypeChecks(depth = depth)); }
+        return tasks.len() - 1;
+    }
+
+    public Void raw_field(
+        list.ArrayList<TypeChecks>&! tasks, Int depth, ir.Symbol owner, ir.Type element, ir.Location site
+    ) {
+        _ last = Self.slot(tasks, depth);
+        TypeChecks&! task = tasks.mut_ref_at(last);
+        _ use = storage_checks.StorageUse(owner = owner, t = element, site = site, kind = .raw_field);
+        task.batch.requirements.items.add(use);
+    }
 }
 
 public struct Names: Movable, Sendable {
@@ -243,30 +295,28 @@ public struct Names: Movable, Sendable {
     public enums.Table enumerations! = enums.Table();
     public Bool collecting_receivers! = false;
 
-    // 仅实例化泛型时分配批次，普通别名链不需要为每一层分配空列表。
+    // 只有未决约束需要批次，普通别名链不需要为每一层分配空列表。
     Bool finish_checks(
         self, ir.Context& ctx, members.Resolution& resolution, list.ArrayList<TypeChecks>&! tasks,
-        Int depth, members.TypeUpdate update
+        Int depth, members.TypeUpdate update, ir.RequestObservation[]&? reads = null
     ) {
         if (tasks.len() == 0 || tasks.ref_at(tasks.len() - 1).depth != depth) {
-            return update is .checks_only || resolution.publish_type(ctx, update);
+            return update is .checks_only || resolution.publish_type(ctx, update, reads = reads);
         }
         _ task! = tasks.pop();
-        return resolution.publish_type(ctx, update, task.batch$.mut_ref());
+        return resolution.publish_type(ctx, update, task.batch$.mut_ref(), reads);
     }
 
     @life()
     ir.Type@Issue apply_type(
         self, ir.Context& ctx, members.Resolution& resolution, Int owner, ir.Type pattern,
         generics.Instance binding, ir.Location site,
-        ir.Symbol? scope, list.ArrayList<TypeChecks>&! tasks, Int depth
+        ir.Symbol? scope, list.ArrayList<TypeChecks>&! tasks, Int depth, Fn<Void, ir.RequestObservation>&? observe
     ) {
-        _ count = tasks.len();
-        if (count == 0 || tasks.ref_at(count - 1).depth != depth) { tasks.add(TypeChecks(depth = depth)); }
-        _ last = tasks.len() - 1;
+        _ last = TypeChecks.slot(tasks, depth);
         TypeChecks&! task = tasks.mut_ref_at(last);
         _ t = try self.instantiate(ctx, resolution, owner, pattern, binding, site, task.batch$.mut_ref(), scope,
-            self.collecting_receivers) catch issue { throw issue; };
+            self.collecting_receivers, observe) catch issue { throw issue; };
         if (self.collecting_receivers) { task.batch.add(.type_bound(binding, scope), site); }
         return t;
     }
@@ -310,7 +360,8 @@ public struct Names: Movable, Sendable {
     public ir.Type@Issue instantiate(
         self, ir.Context& ctx, members.Resolution& resolution, Int owner, ir.Type pattern,
         generics.Instance binding,
-        ir.Location site, checks.Batch&! batch, ir.Symbol? scope = null, Bool defer_bounds = false
+        ir.Location site, checks.Batch&! batch, ir.Symbol? scope = null, Bool defer_bounds = false,
+        Fn<Void, ir.RequestObservation>&? observe = null
     ) {
         if !defer_bounds && self.check_bounds(ctx, owner, binding, site, scope, batch) is .some(issue) {
             throw issue;
@@ -331,11 +382,7 @@ public struct Names: Movable, Sendable {
         _ result = binding.result_type(ctx, pattern);
         if aggregate.tag_of(ctx, result) is .some(tag)
             && self.enumerations.get(tag.symbol.index) is .some(state) && state.dependent() {
-            if state.waiting(ctx, result, resolution) is .some(key) {
-                throw Issue(location = site, code = "const_generic_arg_not_const",
-                    dependency = Demand(symbol = key, site = site));
-            }
-            _ pending = try state.validate(ctx, result, site, resolution) catch issue { throw issue; };
+            _ pending = try state.validate(ctx, result, site, resolution, observe) catch issue { throw issue; };
             if pending is .some(parent) { batch.add(.discriminant(parent, result), site); }
         }
         self.lifetimes.ensure(ctx, result);
@@ -353,8 +400,9 @@ public struct Names: Movable, Sendable {
         return operators.numeric_type(ctx, self.word, text);
     }
 
-    public Bool declared(self, Int owner, ir.Attribute name) {
-        return self.names.lookup(owner, name) != null;
+    public Bool declared(self, Int owner, ir.Attribute name, Bool external = false) {
+        guard self.names.lookup(owner, name) is .some(binding) else { return false; }
+        return !external || binding.exported;
     }
 
     /// 对外可见性检查只读取已完成的声明和别名结果，不触发新的解析请求。
@@ -378,50 +426,65 @@ public struct Names: Movable, Sendable {
 
     public ir.Type@Issue pattern(
         self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
-        ir.Attribute annotation, ir.Location loc, ir.Symbol scope
+        ir.Attribute annotation, ir.Location loc, ir.Symbol scope, Fn<Void, ir.RequestObservation>&? observe
     ) {
         _ expr = source.TypeExpr.decode(ctx, annotation)$.some();
-        return self.evaluate(ctx, resolution, modules, .expression(expr, loc, scope), pattern_scope = scope);
+        return self.evaluate(ctx, resolution, modules, .expression(expr, loc, scope),
+            pattern_scope = scope, observe = observe);
     }
 
     /// 无成员的泛型担保只匹配已合法构造的接收者，不在声明时创建该类型的实例。
     public ir.Type@Issue receiver_pattern(
         self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
-        ir.Attribute annotation, ir.Location loc, ir.Symbol scope
+        ir.Attribute annotation, ir.Location loc, ir.Symbol scope, Fn<Void, ir.RequestObservation>&? observe
     ) {
         _ expr = source.TypeExpr.decode(ctx, annotation)$.some();
-        return self.evaluate(ctx, resolution, modules, .expression(expr, loc, scope),
-            type_target = true, receiver_pattern = true);
+        return self.evaluate(ctx, resolution, modules, result_step(expr, loc, scope),
+            type_target = true, receiver_pattern = true, observe = observe);
     }
 
     public ir.Type@Issue resolve(
         self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
         ir.Attribute annotation, ir.Location loc, ir.Type? initializer = null, ir.Symbol? scope = null,
         Int? literal_count = null, lexical.Values&? local_names = null, Bool type_target = false,
-        ir.Type? self_type = null
+        ir.Type? self_type = null, Fn<Void, ir.RequestObservation>&? observe = null, Bool result_position = false
     ) {
         _ expr = source.TypeExpr.decode(ctx, annotation)$.some();
-        if expr.count > 0 && expr.layer(ctx, expr.count - 1).count is .some(size) && size.kind == .inferred {
+        if expr.count > 0 && expr.layer(ctx, expr.count - 1).count is .some(size)
+            && (size.kind == .inferred || expr.count == 1 && expr.base is .wildcard) {
             _ item = expr.prefix(ctx, expr.count - 1);
-            _ element = try self.evaluate(ctx, resolution, modules, .expression(item, loc, scope),
-                local_names = local_names, self_type = self_type)
-                catch issue { throw issue; };
-            // 字面量尚未产生 SSA 值时，元素来自声明，长度来自语法操作的输入数。
+            // _[N] 只省去元素类型。长度和哨兵仍是必须满足的约束。
+            ir.Type? declared! = null;
+            if !(item.count == 0 && item.base is .wildcard) {
+                declared = try self.evaluate(ctx, resolution, modules, .expression(item, loc, scope),
+                    local_names = local_names, self_type = self_type, observe = observe) catch issue { throw issue; };
+            }
+            ir.Type element;
             Int length;
-            if literal_count is .some(count) { length = count; }
-            else {
+            if literal_count is .some(count) && declared is .some(t) {
+                element = t;
+                length = count;
+            } else {
                 guard initializer is .some(t) && aggregate.ArrayType.decode(ctx, t) is .some(array) else {
                     throw Issue(location = loc, code = "array_length_inference_requires_array_initializer");
                 }
-                if (array.element != element) {
+                if (declared != null && array.element != declared) {
                     throw Issue(location = loc, code = "array_literal_element_type_mismatch");
                 }
+                element = array.element;
                 length = array.length;
+            }
+            if (size.kind != .inferred) {
+                _ n = try self.dimension(ctx, resolution, modules, .expression(expr, loc, scope), local_names,
+                    scope, loc, size, observe = observe) catch issue { throw issue; };
+                if (n.bits(ctx) != UInt64(length)) {
+                    throw Issue(location = loc, code = "initializer_type_mismatch");
+                }
             }
             ir.Parameter? tail! = null;
             if expr.layer(ctx, expr.count - 1).sentinel is .some(value) {
                 _ arg = try self.dimension(ctx, resolution, modules, .expression(expr, loc, scope), local_names, scope,
-                    loc, value, element) catch issue { throw issue; };
+                    loc, value, element, observe) catch issue { throw issue; };
                 tail = arg.data(ctx);
                 if (arg.symbol(ctx) != null) { throw Issue(location = loc, code = "sentinel_value_not_const"); }
             }
@@ -429,10 +492,41 @@ public struct Names: Movable, Sendable {
             self.lifetimes.array(t, element, length);
             return t;
         }
-        _ t = try self.evaluate(ctx, resolution, modules, .expression(expr, loc, scope),
-            local_names = local_names, type_target = type_target, self_type = self_type)
-            catch issue { throw issue; };
-        return t;
+        Step root = if result_position { result_step(expr, loc, scope) } else { .expression(expr, loc, scope) };
+        return self.evaluate(ctx, resolution, modules, root,
+            local_names = local_names, type_target = type_target, self_type = self_type, observe = observe);
+    }
+
+    /// 签名核对和成员引用共用接收者上的等式。方法捕获的形参和实现声明的形参有不同身份。
+    public constraints.Associated? implementation_bindings(
+        self, ir.Context& ctx, ir.Symbol provider, ir.Type? receiver
+    ) {
+        if self.implementations.groups.get(provider.index) is .some(group) {
+            if receiver is .some(t) { return group.projected(ctx, t); }
+            if (group.generic != null) { return null; }
+            return group.traits.projections;
+        }
+        if receiver is .some(t) { return self.lifetimes.capabilities(ctx, t).projections; }
+        if self.nominals.find(provider) is .some(def) && def.generic != null { return null; }
+        if self.enumerations.get(provider.index) is .some(state) && state.definition.generic != null { return null; }
+        return self.lifetimes.bindings(provider);
+    }
+
+    ir.Type?@Issue associated_member(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules, ir.Symbol member,
+        ir.Symbol? scope, ir.Location site, Step first, ir.Type? self_type
+    ) {
+        _ key = modules.original(member);
+        if (key == member || !resolution.associated_type(key)) { return null; }
+        _ parent = ctx.scope(member)$.some();
+        ir.Type? receiver! = null;
+        if scope is .some(owner) && ctx.scope(owner) == parent {
+            receiver = Self.receiver(ctx, resolution, first, self_type, owner);
+        }
+        guard self.implementation_bindings(ctx, parent, receiver) is .some(items) else {
+            throw Issue(location = site, code = "generic_arg_arity_mismatch");
+        }
+        return items.get(ctx, parametric.type_parameter(ctx, key));
     }
 
     /// 直接声明优先。具体记录的扩展成员按调用模块的可见性筛选，不写回记录自身的名字空间。
@@ -441,6 +535,12 @@ public struct Names: Movable, Sendable {
         self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules, Int owner,
         ir.Parameter[]& parts, Int start, Bool external, ir.Location site, ir.Symbol? lexical
     ) {
+        if lexical is .some(method) && start + 2 == parts.length && parts[start] is .attribute(prefix)
+            && string.equal(ctx.attribute_name(prefix), "Self") && ctx.scope(method) is .some(parent)
+            && parts[start + 1] is .attribute(item)
+            && modules.member(ctx, parent, ctx.attribute_name(item)) is .some(symbol) {
+            return (symbols.Lookup.found(symbol), start + 1);
+        }
         _ direct = modules.qualified_member(ctx, owner, parts, start, external, lexical);
         guard direct[0] is .missing && start + 1 < parts.length && parts[start] is .attribute(label)
             && parts[start + 1] is .attribute(name)
@@ -466,21 +566,21 @@ public struct Names: Movable, Sendable {
 
     public ir.Type@Issue qualified(
         self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
-        ir.Attribute[]& parts, ir.Location loc
+        ir.Attribute[]& parts, ir.Location loc, Fn<Void, ir.RequestObservation>&? observe
     ) {
         _ args! = small.SmallVector<ir.Parameter>();
         for part in parts { args.add(.attribute(part)); }
         _ path = ctx.attribute(source.dialect(ctx), "path", args.slice());
-        _ t = try self.evaluate(ctx, resolution, modules, .lookup(path, loc, null, .generic))
+        _ t = try self.evaluate(ctx, resolution, modules, .lookup(path, loc, null, .generic), observe = observe)
             catch issue { throw issue; };
         return t;
     }
 
     public ir.Type@Issue require(
         self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
-        ir.Attribute name, ir.Location loc
+        ir.Attribute name, ir.Location loc, Fn<Void, ir.RequestObservation>&? observe = null
     ) {
-        _ t = try self.evaluate(ctx, resolution, modules, .lookup(name, loc, null, .generic))
+        _ t = try self.evaluate(ctx, resolution, modules, .lookup(name, loc, null, .generic), observe = observe)
             catch issue { throw issue; };
         return t;
     }
@@ -502,7 +602,8 @@ public struct Names: Movable, Sendable {
     params.ConstArg@Issue dimension(
         self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules, Step first,
         lexical.Values&? local_names,
-        ir.Symbol? scope, ir.Location site, source.Dimension size, ir.Type? sentinel = null
+        ir.Symbol? scope, ir.Location site, source.Dimension size, ir.Type? sentinel = null,
+        Fn<Void, ir.RequestObservation>&? observe = null
     ) {
         _ at = ir.Location(source = site.source, start = size.start, length = size.length);
         _ t = sentinel ?? self.word;
@@ -537,13 +638,14 @@ public struct Names: Movable, Sendable {
         }
         if (size.kind != .const_name) { throw issue; }
         return try self.named_constant(ctx, resolution, modules, first, local_names, scope, size.text, issue, t,
-            sentinel != null) catch error { throw error; };
+            sentinel != null, observe) catch error { throw error; };
     }
 
     params.ConstArg@Issue named_constant(
         self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules, Step first,
         lexical.Values&? local_names,
-        ir.Symbol? scope, ir.Attribute label, Issue issue!, ir.Type? t, Bool sentinel
+        ir.Symbol? scope, ir.Attribute label, Issue issue!, ir.Type? t, Bool sentinel,
+        Fn<Void, ir.RequestObservation>&? observe
     ) {
         _ at = issue.location;
         Demand task;
@@ -574,7 +676,7 @@ public struct Names: Movable, Sendable {
                 && modules.constant_initializer(symbol) else { throw issue; }
             task = Demand(symbol = symbol, site = at);
         }
-        guard resolution.dimension(ctx, task.symbol) is .some(count) else {
+        guard resolution.dimension(ctx, task.symbol, observe) is .some(count) else {
             issue.dependency = task;
             throw issue;
         }
@@ -588,14 +690,15 @@ public struct Names: Movable, Sendable {
     /// 成员引用只等待自己的判别值。向前引用可先读取已经闭合的成员，循环由求值任务图报告。
     @life()
     public enums.Member@Issue bind_member(
-        self, ir.Context& ctx, members.Resolution& resolution, ir.Type t, enums.Member item, ir.Location loc
+        self, ir.Context& ctx, members.Resolution& resolution, ir.Type t, enums.Member item, ir.Location loc,
+        Fn<Void, ir.RequestObservation>&? observe
     ) {
         guard item.expression is .some(symbol) else { return item; }
-        if (resolution.dimension(ctx, symbol) == null) {
+        guard resolution.dimension(ctx, symbol, observe) is .some(arg) else {
             throw Issue(location = loc, code = "enum_case_value_out_of_range",
                 dependency = Demand(symbol = symbol, site = loc));
         }
-        guard item.value(ctx, t, resolution) is .some(bits) else {
+        guard item.offset(ctx, t, arg) is .some(bits) else {
             throw Issue(location = loc, code = "enum_case_value_out_of_range");
         }
         return item.resolved(bits);
@@ -604,7 +707,7 @@ public struct Names: Movable, Sendable {
     /// 限定名必须指向相同的枚举声明。无载荷成员使用声明的判别值。
     public params.ConstArg@Issue case_argument(
         self, ir.Context& ctx, members.Resolution& graph, symbols.Symbols& names,
-        ir.Type t, ir.Attribute value, Issue error
+        ir.Type t, ir.Attribute value, Issue error, Fn<Void, ir.RequestObservation>&? observe = null
     ) {
         guard aggregate.tag_of(ctx, t) is .some(tag) else { throw error; }
         ir.Attribute label;
@@ -618,7 +721,7 @@ public struct Names: Movable, Sendable {
                 guard part is .attribute(owner) else { throw error; }
                 prefix.add(owner);
             }
-            _ actual = try self.qualified(ctx, graph, names, prefix.slice(), error.location)
+            _ actual = try self.qualified(ctx, graph, names, prefix.slice(), error.location, observe)
                 catch issue { throw issue; };
             if (actual != t) { throw error; }
             label = path.last(ctx)$.some();
@@ -627,15 +730,16 @@ public struct Names: Movable, Sendable {
             && state.find(label) is .some(member) else {
             throw Issue(location = error.location, code = "unresolved_member_for_type");
         }
-        _ bound = try self.bind_member(ctx, graph, t, member, error.location) catch issue { throw issue; };
-        return self.case_constant(ctx, graph, t, bound, error);
+        _ bound = try self.bind_member(ctx, graph, t, member, error.location, observe) catch issue { throw issue; };
+        return self.case_constant(ctx, graph, t, bound, error, observe);
     }
 
     public params.ConstArg@Issue case_constant(
-        self, ir.Context& ctx, members.Resolution& resolution, ir.Type t, enums.Member bound, Issue error
+        self, ir.Context& ctx, members.Resolution& resolution, ir.Type t, enums.Member bound, Issue error,
+        Fn<Void, ir.RequestObservation>&? observe
     ) {
         _ d = ctx.dialect(0, "jiang.sema");
-        guard bound.count() == 0 && bound.value(ctx, t, resolution) is .some(bits)
+        guard bound.count() == 0 && bound.value(ctx, t, resolution, observe) is .some(bits)
             && params.ConstArg.literal(ctx, d, t, bits) is .some(arg) else { throw error; }
         return arg;
     }
@@ -643,7 +747,8 @@ public struct Names: Movable, Sendable {
     /// 等式中具名常量保留声明类型，整数字面量等到实参类型已知时再检查范围。
     public generics.ConstantTest@Issue predicate(
         self, ir.Context& ctx, members.Resolution& graph, symbols.Symbols& modules,
-        ir.Symbol scope, ir.Location site, params.ConstArg left, source.TypeEquation term
+        ir.Symbol scope, ir.Location site, params.ConstArg left, source.TypeEquation term,
+        Fn<Void, ir.RequestObservation>&? observe
     ) {
         params.ConstArg right;
         Bool integer! = false;
@@ -652,10 +757,10 @@ public struct Names: Movable, Sendable {
             && path.last(ctx) is .some(label) {
             _ issue = Issue(location = expr.location(site.source), code = "const_generic_arg_not_const");
             right = try self.named_constant(ctx, graph, modules, .expression(expr, site, scope), null, scope, label,
-                issue, null, false) catch error { throw error; };
+                issue, null, false, observe) catch error { throw error; };
         } else if (aggregate.tag_of(ctx, left.t) != null) {
             _ error = Issue(location = site, code = "const_generic_arg_not_const");
-            right = try self.case_argument(ctx, graph, modules, left.t, term.pattern, error)
+            right = try self.case_argument(ctx, graph, modules, left.t, term.pattern, error, observe)
                 catch issue { throw issue; };
         } else {
             if source.Literal.decode(ctx, term.pattern) is .some(lit) { integer = lit.kind == .int_lit; }
@@ -670,15 +775,216 @@ public struct Names: Movable, Sendable {
         ir.Context& ctx, members.Resolution& resolution, Step first, ir.Type? self_type, ir.Symbol owner
     ) {
         if self_type != null && first is .expression(_, _, scope) && scope == owner { return self_type; }
+        if self_type != null && first is .error_result(_, _, _, scope) && scope == owner { return self_type; }
         return resolution.receiver(ctx, owner);
+    }
+
+    /// 数组长度、哨兵与泛型实参都可能读取常量。只有声明内部的读取才随类型绑定保留。
+    @life()
+    Issue? apply_constants(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules, Step first,
+        lexical.Values&? local_names, ir.Symbol? pattern_scope, Bool receiver_pattern, Step step,
+        small.SmallVector<ir.Type>&! values, list.ArrayList<TypeChecks>&! tasks, Int depth,
+        list.ArrayList<ir.RequestObservation>&! reads, Fn<Void, ir.RequestObservation>&? observe
+    ) {
+        Fn<Void, ir.RequestObservation> collect = { [reads, depth, observe] read =>
+            if (depth != 0) { reads.add(read); }
+            if observe is .some(record) { record(read); }
+        };
+        if step is .array(size, sentinel, site, scope) {
+            _ element = values.pop();
+            params.ConstArg? tail! = null;
+            ir.Parameter? data! = null;
+            if sentinel is .some(value) {
+                _ arg = try self.dimension(ctx, resolution, modules, first, local_names, scope, site,
+                    value, element, collect$.ref()) catch issue { return issue; };
+                tail = arg;
+                data = arg.data(ctx);
+            }
+            if (size.kind == .inferred && pattern_scope != null && scope == pattern_scope) {
+                values.add(patterns.any_length(ctx, element, data));
+                return null;
+            }
+            _ count = try self.dimension(ctx, resolution, modules, first, local_names, scope, site, size,
+                observe = collect$.ref())
+                catch issue { return issue; };
+            if count.bits(ctx) is .some(n) && n >= arith.IntegerType.decode(ctx, self.word)$.some().high_bit() {
+                _ at = ir.Location(source = site.source, start = size.start, length = size.length);
+                return Issue(location = at, code = "const_generic_arg_not_const");
+            }
+            if count.bits(ctx) is .some(n) && (tail == null || tail$.some().bits(ctx) != null
+                || tail$.some().payload(ctx) != null) {
+                _ array = aggregate.ArrayType(element = element, length = Int(n), sentinel = data);
+                _ t = array.type_of(ctx);
+                if (aggregate.ArrayType.decode(ctx, t) == null || !self.lifetimes.fits(ctx, t)) {
+                    return Issue(location = site, code = "array_length_out_of_range");
+                }
+                self.lifetimes.array(t, element, array.length);
+                values.add(t);
+            } else {
+                _ t = params.DependentArray(element = element, count = count, sentinel = tail).type_of(ctx);
+                self.lifetimes.ensure(ctx, t);
+                values.add(t);
+            }
+            return null;
+        }
+        if step is .view(owned, writable, sentinel, site, scope) {
+            _ element = values.pop();
+            ir.Parameter? tail! = null;
+            if sentinel is .some(value) {
+                _ arg = try self.dimension(ctx, resolution, modules, first, local_names, scope, site,
+                    value, element, collect$.ref()) catch issue { return issue; };
+                // 切片类型只保留符号。实例化按局部区域的求值结果绑定该符号。
+                if arg.initializer(ctx) is .some(sig) && func.symbol(ctx, sig) is .some(key) {
+                    tail = ir.Parameter.symbol_ref(key);
+                } else { tail = arg.data(ctx); }
+            }
+            _ view = mem.Slice(element = element, writable = writable, sentinel = tail);
+            _ t = if owned { view.owner(ctx) } else { view.type_of(ctx) };
+            self.lifetimes.ensure(ctx, t);
+            values.add(t);
+            return null;
+        }
+        if step is .apply(items, site, scope, matching, decl, start) {
+            _ pattern = values.get(start);
+            _ args! = small.SmallVector<ir.Parameter>();
+            Int child! = start + 1;
+            for Int i in 0..items.count {
+                if ctx.arguments(decl)[i + 1] is .symbol_ref(_) {
+                    args.add(.type_ref(values.get(child)));
+                    child += 1;
+                } else { args.add(.attribute(items.field(ctx, i).value)); }
+            }
+            for Int i in 0..items.count {
+                guard args.get(i) is .attribute(arg) else { continue; }
+                guard params.ConstArg.decode(ctx, ctx.arguments(decl)[i + 1]) is .some(formal)
+                    && generics.argument_type(ctx, decl, args.slice(), formal.t) is .some(expected) else {
+                    return Issue(location = site, code = "unresolved_type");
+                }
+                if matching && source.TypeExpr.decode(ctx, arg) is .some(wild)
+                    && wild.count == 0 && wild.base is .wildcard {
+                    args.set(i, patterns.any_constant(ctx));
+                    continue;
+                }
+                if matching && source.Literal.decode(ctx, arg) is .some(lit) && lit.kind == .int_lit {
+                    _ number = arith.IntegerType(width = 64, signed = false);
+                    guard operators.word_literal(ctx.attribute_name(lit.text), number, false) is .some(bits) else {
+                        return Issue(location = lit.location(site.source), code = "invalid_integer_literal");
+                    }
+                    args.set(i, .bits(bits));
+                    continue;
+                }
+                if matching && source.Literal.decode(ctx, arg) is .some(lit) && lit.kind == .float_lit {
+                    _ v = decimal.parse(ctx.attribute_name(lit.text));
+                    args.set(i, patterns.floating(ctx, decimal.bits(v, 16), decimal.bits(v, 32), v.to_bits()));
+                    continue;
+                }
+                if matching && source.Literal.decode(ctx, arg) is .some(lit) && lit.kind == .string_lit {
+                    _ d = ctx.dialect(0, "jiang.sema");
+                    args.set(i, .attribute(params.byte_string(ctx, d, ctx.attribute_name(lit.text))));
+                    continue;
+                }
+                if matching && source.Literal.decode(ctx, arg) is .some(lit) && lit.kind == .null_lit {
+                    args.set(i, .attribute(patterns.absent(ctx, ctx.dialect(0, "jiang.sema"))));
+                    continue;
+                }
+                params.ConstArg actual;
+                if source.TypeExpr.decode(ctx, arg) is .some(expr) && expr.count == 0
+                    && expr.base is .name(path) && !path.contextual && ctx.arguments(path.path).length == 1
+                    && path.last(ctx) is .some(label) {
+                    _ error = Issue(location = expr.location(site.source), code = "const_generic_arg_not_const");
+                    actual = try self.named_constant(ctx, resolution, modules, first, local_names, scope,
+                        label, error, null, false, collect$.ref()) catch issue { return issue; };
+                } else if aggregate.tag_of(ctx, expected) != null && source.Literal.decode(ctx, arg) == null {
+                    _ error = Issue(location = site, code = "const_generic_arg_not_const");
+                    actual = try self.case_argument(ctx, resolution, modules, expected, arg, error, collect$.ref())
+                        catch issue { return issue; };
+                } else {
+                    _ t = if matching && patterns.shape(ctx, expected) is .any { self.flag } else { expected };
+                    actual = try literal_argument(ctx, arg, t, self.flag, site)
+                        catch issue { return issue; };
+                }
+                args.set(i, .attribute(actual.value));
+            }
+            values.truncate(start);
+            if matching && patterns.shape(ctx, pattern) is .nominal(symbol) {
+                values.add(patterns.nominal(ctx, symbol, args.slice()));
+                return null;
+            }
+            Int mismatch! = -1;
+            guard generics.Instance.bind_args(ctx, decl, args.slice(), mismatch$.mut_ref()) is .some(binding) else {
+                if (mismatch >= 0) { return Issue(location = site, code = "const_generic_arg_not_const"); }
+                return Issue(location = site, code = "generic_arg_type_mismatch");
+            }
+            if receiver_pattern && aggregate.identity(ctx, pattern) is .some(symbol) {
+                values.add(patterns.nominal(ctx, symbol, args.slice()));
+                return null;
+            }
+            _ t = try self.apply_type(ctx, resolution, modules.owner_at(site), pattern, binding, site, scope,
+                tasks, depth, collect$.ref()) catch issue { return issue; };
+            values.add(t);
+            return null;
+        }
+        return null;
+    }
+
+    /// 图锁内只复制绑定依据。锁外重新读取等值版本，不把过期凭据带给新签名。
+    @life()
+    Issue? validate_inputs(
+        ir.Context& ctx, list.ArrayList<ir.RequestObservation>&! reads, Int first, ir.Location site,
+        Fn<Void, ir.RequestObservation>&? observe
+    ) {
+        for Int i in first..reads.len() {
+            _ old = reads.get(i);
+            guard ctx.shared.read(old.key()) is .some(read) else {
+                guard ctx.arguments(old.key())[0] is .symbol_ref(symbol)
+                    else { return Issue(location = site, code = "invalid_bindings"); }
+                return Issue(location = site, code = "const_generic_arg_not_const",
+                    dependency = Demand(symbol = symbol, site = site));
+            }
+            if (read.value != old.value) { return Issue(location = site, code = "invalid_bindings"); }
+            reads.set(i, read);
+            if observe is .some(record) { record(read); }
+        }
+        return null;
+    }
+
+    /// 直接书写与经模块转发的函数类型共用参数解析、效果检查和调用约束。
+    @life()
+    Issue? callable_arguments(
+        ir.Context& ctx, source.TypeList items, ir.Location site, ir.Symbol? scope,
+        lowering.CallableKind mode, small.SmallVector<Step>&! pending
+    ) {
+        if (items.count == 0) { return Issue(location = site, code = "generic_arg_arity_mismatch"); }
+        _ first = items.field(ctx, 0).effects;
+        pending.add(.callable(items.count, first.has_unsafe, first.has_async, mode));
+        Int i! = items.count;
+        while i > 0 {
+            i -= 1;
+            guard items.child(ctx, i) is .some(child) else {
+                return Issue(location = site, code = "unsupported_generic_parameter");
+            }
+            _ effects = items.field(ctx, i).effects;
+            if (effects.has_send || effects.has_async && i != 0
+                || effects.domain != null || effects.context != null) {
+                return Issue(location = site, code = "unsupported_type");
+            }
+            if (effects.has_unsafe && i != 0) { pending.add(.unsafe_pointer(site)); }
+            if (i == 0) { pending.add(result_step(child, site, scope)); }
+            else { pending.add(.expression(child, site, scope)); }
+        }
+        return null;
     }
 
     /// 展开别名和元组共用一次遍历。字段按源顺序求值，最后一个子项完成后才发布父类型。
     ir.Type@Issue evaluate(
         self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules, Step first,
         Bool trait_only = false, ir.Symbol? pattern_scope = null, lexical.Values&? local_names = null,
-        Bool type_target = false, Bool receiver_pattern = false, ir.Type? self_type = null
+        Bool type_target = false, Bool receiver_pattern = false, ir.Type? self_type = null,
+        Fn<Void, ir.RequestObservation>&? observe = null
     ) {
+        // 每个声明只保存展开自身时读到的布局。命中内层声明时，外层沿用同一段读取。
+        _ reads! = list.ArrayList<ir.RequestObservation>();
         Int depth! = 0;
         _ tasks! = list.ArrayList<TypeChecks>();
         _ pending! = small.SmallVector<Step>();
@@ -689,12 +995,38 @@ public struct Names: Movable, Sendable {
         _ visited! = map.WyHashMap<Int, Bool>();
         while pending.len() > 0 {
             _ step = pending.pop();
-            if step is .publish(op, _) {
+            if step is .publish(op, _, first_read) {
                 _ t = values.get(values.len() - 1);
-                if (!self.finish_checks(ctx, resolution, tasks$.mut_ref(), depth, .binding(op, .type_ref(t)))) {
+                if (!self.finish_checks(ctx, resolution, tasks$.mut_ref(), depth,
+                    .binding(op, .type_ref(t)), reads.slice()[first_read..])) {
                     throw Issue(location = resolution.alias_state(ctx, op).site, code = "invalid_bindings");
                 }
                 depth -= 1;
+                continue;
+            }
+            if step is .error_result(ok, error, loc, scope) {
+                _ failure! = source.TypeExpr.decode(ctx, error)$.some();
+                while failure.count == 0 && failure.base is .tuple(fields) && fields.count == 1 {
+                    failure = fields.field(ctx, 0).type_expr(ctx)$.some();
+                }
+                if (failure.count > 0) {
+                    _ suffix = failure.layer(ctx, failure.count - 1).kind;
+                    if (suffix == .optional || suffix == .mutable_type) {
+                        _ site = failure.location(loc.source);
+                        throw Issue(location = site, code = "invalid_errorable_error_type_suffix");
+                    }
+                }
+                pending.add(.error_union);
+                pending.add(.expression(failure, loc, scope));
+                pending.add(.expression(source.TypeExpr.decode(ctx, ok)$.some(), loc, scope));
+                continue;
+            }
+            if step is .error_union {
+                _ failure = values.pop();
+                _ success = values.pop();
+                _ t = params.error_union(ctx, self.flag, success, failure);
+                self.lifetimes.ensure(ctx, t);
+                values.add(t);
                 continue;
             }
             if step is .optional {
@@ -722,57 +1054,10 @@ public struct Names: Movable, Sendable {
                 values.add(t);
                 continue;
             }
-            if step is .array(size, sentinel, site, scope) {
-                _ element = values.pop();
-                params.ConstArg? tail! = null;
-                ir.Parameter? data! = null;
-                if sentinel is .some(value) {
-                    _ arg = try self.dimension(ctx, resolution, modules, first, local_names, scope, site,
-                        value, element) catch issue { throw issue; };
-                    tail = arg;
-                    data = arg.data(ctx);
-                }
-                if (size.kind == .inferred && pattern_scope != null && scope == pattern_scope) {
-                    values.add(patterns.any_length(ctx, element, data));
-                    continue;
-                }
-                _ count = try self.dimension(ctx, resolution, modules, first, local_names, scope, site, size)
-                    catch issue { throw issue; };
-                if count.bits(ctx) is .some(n) && n >= arith.IntegerType.decode(ctx, self.word)$.some().high_bit() {
-                    _ at = ir.Location(source = site.source, start = size.start, length = size.length);
-                    throw Issue(location = at, code = "const_generic_arg_not_const");
-                }
-                if count.bits(ctx) is .some(n) && (tail == null || tail$.some().bits(ctx) != null
-                    || tail$.some().payload(ctx) != null) {
-                    _ array = aggregate.ArrayType(element = element, length = Int(n), sentinel = data);
-                    _ t = array.type_of(ctx);
-                    if (aggregate.ArrayType.decode(ctx, t) == null || !self.lifetimes.fits(ctx, t)) {
-                        throw Issue(location = site, code = "array_length_out_of_range");
-                    }
-                    self.lifetimes.array(t, element, array.length);
-                    values.add(t);
-                } else {
-                    _ t = params.DependentArray(element = element, count = count, sentinel = tail).type_of(ctx);
-                    self.lifetimes.ensure(ctx, t);
-                    values.add(t);
-                }
-                continue;
-            }
-            if step is .view(owned, writable, sentinel, site, scope) {
-                _ element = values.pop();
-                ir.Parameter? tail! = null;
-                if sentinel is .some(value) {
-                    _ arg = try self.dimension(ctx, resolution, modules, first, local_names, scope, site,
-                        value, element) catch issue { throw issue; };
-                    // 切片类型只保留符号。实例化按局部区域的求值结果绑定该符号。
-                    if arg.initializer(ctx) is .some(sig) && func.symbol(ctx, sig) is .some(key) {
-                        tail = ir.Parameter.symbol_ref(key);
-                    } else { tail = arg.data(ctx); }
-                }
-                _ view = mem.Slice(element = element, writable = writable, sentinel = tail);
-                _ t = if owned { view.owner(ctx) } else { view.type_of(ctx) };
-                self.lifetimes.ensure(ctx, t);
-                values.add(t);
+            if step is .array(_, _, _, _) || step is .view(_, _, _, _, _) || step is .apply(_, _, _, _, _, _) {
+                if self.apply_constants(ctx, resolution, modules, first, local_names, pattern_scope,
+                    receiver_pattern && pending.len() == 0, step, values$.mut_ref(), tasks$.mut_ref(), depth,
+                    reads$.mut_ref(), observe) is .some(issue) { throw issue; }
                 continue;
             }
             if step is .reference(writable, loc) {
@@ -787,7 +1072,7 @@ public struct Names: Movable, Sendable {
                 values.add(t);
                 continue;
             }
-            if step is .sum(symbol, count, request) {
+            if step is .sum(symbol, count, request, first_read) {
                 enums.State& state = self.enumerations.get(symbol.index)$.some();
                 _ start = values.len() - count - 1;
                 _ args! = small.SmallVector<ir.Parameter>();
@@ -798,7 +1083,8 @@ public struct Names: Movable, Sendable {
                 _ t = try state.resolve(ctx, modules, self.lifetimes$.ref(), symbol, values.get(start),
                     values.slice()[start + 1..], args.slice()) catch issue { throw issue; };
                 _ loc = state.definition.location;
-                if (!self.finish_checks(ctx, resolution, tasks$.mut_ref(), depth, .layout(request, symbol, t, null))) {
+                if (!self.finish_checks(ctx, resolution, tasks$.mut_ref(), depth,
+                    .layout(request, symbol, t, null), reads.slice()[first_read..])) {
                     throw Issue(location = loc, code = "invalid_bindings");
                 }
                 depth -= 1;
@@ -806,31 +1092,47 @@ public struct Names: Movable, Sendable {
                 values.add(t);
                 continue;
             }
-            if step is .layout(symbol, count, request) {
+            if step is .reuse(symbol, count) {
+                // 内层已提交同一声明的全部约束，丢弃外层展开时暂存的那一份。
+                if (tasks.len() > 0 && tasks.ref_at(tasks.len() - 1).depth == depth) { tasks.pop(); }
+                depth -= 1;
+                _ start = values.len() - count;
+                values.truncate(start);
+                values.add(resolution.layout(ctx, symbol)$.some());
+                continue;
+            }
+            if step is .layout(symbol, count, request, first_read) {
                 _ start = values.len() - count;
                 _ def = self.nominals.find(symbol)$.some();
                 // 非空字段绑定让裸指针承载元素的借用来源，普通地址的类型保持不变。
                 for Int i in 0..count {
-                    if def.record.binding(ctx, i) is .some(binding) && ctx.arguments(binding).length > 0
-                        && mem.Pointer.decode(ctx, values.get(start + i)) is .some(ptr) && ptr.annotation == null {
+                    guard mem.Pointer.decode(ctx, values.get(start + i)) is .some(ptr) && ptr.annotation == null
+                        else { continue; }
+                    _ policy = def.record.binding(ctx, i);
+                    if policy is .some(binding) && ctx.arguments(binding).length > 0 {
                         _ storage = loan_types.storage_pointer(ctx, ptr);
                         self.lifetimes.ensure(ctx, storage);
                         values.set(start + i, storage);
+                    } else if (policy == null && aggregate.is_named_record(ctx, ptr.element)) {
+                        // 前向目标的借用槽可能尚未确定。随当前记录提交要求，在布局就绪后复核。
+                        _ site = def.record.field(ctx, i).location(ctx, def.location.source);
+                        TypeChecks.raw_field(tasks$.mut_ref(), depth, symbol, ptr.element, site);
                     }
                 }
                 _ fields = values.slice()[start..values.len()];
+                _ layout = aggregate.RecordLayout(packed = def.record.packed, alignment = def.record.alignment);
                 ir.Type t;
                 if def.generic is .some(decl) {
                     _ args! = small.SmallVector<ir.Parameter>();
                     if nominal_parameters(ctx, modules, decl, fields, def.location, args$.mut_ref())
                         is .some(issue) { throw issue; }
-                    t = aggregate.record(ctx, symbol, fields, parameters = args.slice());
+                    t = aggregate.record(ctx, symbol, fields, layout, args.slice());
                 } else if resolution.forward_type(ctx, symbol) is .some(forward) {
                     t = forward;
-                    if (!aggregate.define_record(ctx, t, fields)) {
+                    if (!aggregate.define_record(ctx, t, fields, layout)) {
                         throw Issue(location = def.location, code = "recursive_value_type");
                     }
-                } else { t = aggregate.record(ctx, symbol, fields); }
+                } else { t = aggregate.record(ctx, symbol, fields, layout); }
                 if self.lifetimes.record(ctx, t, def.record, fields, def.traits,
                     shapes.destructor(ctx, modules, t) != null) is .some(code) {
                     throw Issue(location = def.location, code = code);
@@ -840,7 +1142,8 @@ public struct Names: Movable, Sendable {
                     constraints.Form form = if def.generic == null { .concrete } else { .pattern };
                     impl = constraints.Implementation(symbol = symbol, receiver = t, traits = traits, form = form);
                 }
-                if (!self.finish_checks(ctx, resolution, tasks$.mut_ref(), depth, .layout(request, symbol, t, impl))) {
+                if (!self.finish_checks(ctx, resolution, tasks$.mut_ref(), depth,
+                    .layout(request, symbol, t, impl), reads.slice()[first_read..])) {
                     throw Issue(location = def.location, code = "invalid_bindings");
                 }
                 depth -= 1;
@@ -852,6 +1155,15 @@ public struct Names: Movable, Sendable {
                 _ start = values.len() - 1;
                 _ pattern = values.get(start);
                 _ issue = Issue(location = site, code = "generic_arg_arity_mismatch");
+                if string.equal(ctx.type_name(pattern), "callable_constructor")
+                    && ctx.arguments(pattern)[0] is .attribute(name)
+                    && lowering.callable_kind(ctx.attribute_name(name)) is .some(mode) {
+                    values.pop();
+                    if Self.callable_arguments(ctx, items, site, scope, mode, pending$.mut_ref()) is .some(error) {
+                        throw error;
+                    }
+                    continue;
+                }
                 ir.Attribute decl;
                 if (matching) {
                     guard patterns.shape(ctx, pattern) is .nominal(symbol)
@@ -893,92 +1205,19 @@ public struct Names: Movable, Sendable {
                 }
                 continue;
             }
-            if step is .apply(items, site, scope, matching, decl, start) {
-                _ pattern = values.get(start);
-                _ args! = small.SmallVector<ir.Parameter>();
-                Int child! = start + 1;
-                for Int i in 0..items.count {
-                    if ctx.arguments(decl)[i + 1] is .symbol_ref(_) {
-                        args.add(.type_ref(values.get(child)));
-                        child += 1;
-                    } else { args.add(.attribute(items.field(ctx, i).value)); }
-                }
-                for Int i in 0..items.count {
-                    guard args.get(i) is .attribute(arg) else { continue; }
-                    guard params.ConstArg.decode(ctx, ctx.arguments(decl)[i + 1]) is .some(formal)
-                        && generics.argument_type(ctx, decl, args.slice(), formal.t) is .some(expected) else {
-                        throw Issue(location = site, code = "unresolved_type");
-                    }
-                    if matching && source.TypeExpr.decode(ctx, arg) is .some(wild)
-                        && wild.count == 0 && wild.base is .wildcard {
-                        args.set(i, patterns.any_constant(ctx));
-                        continue;
-                    }
-                    if matching && source.Literal.decode(ctx, arg) is .some(lit) && lit.kind == .int_lit {
-                        _ number = arith.IntegerType(width = 64, signed = false);
-                        guard operators.word_literal(ctx.attribute_name(lit.text), number, false) is .some(bits) else {
-                            throw Issue(location = lit.location(site.source), code = "invalid_integer_literal");
-                        }
-                        args.set(i, .bits(bits));
-                        continue;
-                    }
-                    if matching && source.Literal.decode(ctx, arg) is .some(lit) && lit.kind == .float_lit {
-                        _ v = decimal.parse(ctx.attribute_name(lit.text));
-                        args.set(i, patterns.floating(ctx, decimal.bits(v, 16), decimal.bits(v, 32), v.to_bits()));
-                        continue;
-                    }
-                    if matching && source.Literal.decode(ctx, arg) is .some(lit) && lit.kind == .string_lit {
-                        _ d = ctx.dialect(0, "jiang.sema");
-                        args.set(i, .attribute(params.byte_string(ctx, d, ctx.attribute_name(lit.text))));
-                        continue;
-                    }
-                    if matching && source.Literal.decode(ctx, arg) is .some(lit) && lit.kind == .null_lit {
-                        args.set(i, .attribute(patterns.absent(ctx, ctx.dialect(0, "jiang.sema"))));
-                        continue;
-                    }
-                    params.ConstArg actual;
-                    if source.TypeExpr.decode(ctx, arg) is .some(expr) && expr.count == 0
-                        && expr.base is .name(path) && !path.contextual && ctx.arguments(path.path).length == 1
-                        && path.last(ctx) is .some(label) {
-                        _ error = Issue(location = expr.location(site.source), code = "const_generic_arg_not_const");
-                        actual = try self.named_constant(ctx, resolution, modules, first, local_names, scope,
-                            label, error, null, false) catch issue { throw issue; };
-                    } else if aggregate.tag_of(ctx, expected) != null && source.Literal.decode(ctx, arg) == null {
-                        _ error = Issue(location = site, code = "const_generic_arg_not_const");
-                        actual = try self.case_argument(ctx, resolution, modules, expected, arg, error)
-                            catch issue { throw issue; };
-                    } else {
-                        _ t = if matching && patterns.shape(ctx, expected) is .any { self.flag } else { expected };
-                        actual = try literal_argument(ctx, arg, t, self.flag, site)
-                            catch issue { throw issue; };
-                    }
-                    args.set(i, .attribute(actual.value));
-                }
-                values.truncate(start);
-                if matching && patterns.shape(ctx, pattern) is .nominal(symbol) {
-                    values.add(patterns.nominal(ctx, symbol, args.slice()));
-                    continue;
-                }
-                Int mismatch! = -1;
-                guard generics.Instance.bind_args(ctx, decl, args.slice(), mismatch$.mut_ref()) is .some(binding) else {
-                    if (mismatch >= 0) { throw Issue(location = site, code = "const_generic_arg_not_const"); }
-                    throw Issue(location = site, code = "generic_arg_type_mismatch");
-                }
-                if receiver_pattern && pending.len() == 0 && aggregate.identity(ctx, pattern) is .some(symbol) {
-                    values.add(patterns.nominal(ctx, symbol, args.slice()));
-                    continue;
-                }
-                _ t = try self.apply_type(ctx, resolution, modules.owner_at(site), pattern, binding, site, scope,
-                    tasks$.mut_ref(), depth) catch issue { throw issue; };
+            if step is .task {
+                _ result = values.pop();
+                _ t = coroutines.task(ctx, result);
+                self.lifetimes.ensure(ctx, t);
                 values.add(t);
                 continue;
             }
-            if step is .callable(count, restricted, shared) {
+            if step is .callable(count, restricted, asynchronous, mode) {
                 _ start = values.len() - count;
-                _ t = func.pointer(ctx, values.slice()[start..values.len()], restricted);
+                _ t = func.pointer(ctx, values.slice()[start..values.len()], restricted, asynchronous = asynchronous);
                 values.truncate(start);
-                if (shared) {
-                    _ view = captures.shared(ctx, t);
+                if (mode != .raw) {
+                    _ view = captures.stack(ctx, t, mode == .once);
                     self.lifetimes.ensure(ctx, view);
                     values.add(view);
                 } else { values.add(t); }
@@ -1073,6 +1312,14 @@ public struct Names: Movable, Sendable {
                             && Self.receiver(ctx, resolution, first, self_type, owner) != null {
                             throw Issue(location = site, code = "self_type_arg_not_allowed");
                         }
+                        if (string.equal(ctx.attribute_name(label), "Task")) {
+                            guard items.count == 1 && items.child(ctx, 0) is .some(result) else {
+                                throw Issue(location = site, code = "generic_arg_arity_mismatch");
+                            }
+                            pending.add(.task);
+                            pending.add(.expression(result, site, scope));
+                            continue;
+                        }
                         callable = lowering.callable_kind(ctx.attribute_name(label));
                     }
                     if items.duplicate(ctx, loc.source) is .some(duplicate) {
@@ -1081,29 +1328,19 @@ public struct Names: Movable, Sendable {
                         }
                         throw Issue(location = duplicate, code = "duplicate_generic_lifetime_name");
                     }
-                    if callable is .some(mode) && mode != .once {
-                        if (items.count == 0) { throw Issue(location = site, code = "generic_arg_arity_mismatch"); }
-                        pending.add(.callable(items.count, items.field(ctx, 0).effects.has_unsafe, mode == .shared));
+                    if callable is .some(mode) {
+                        if Self.callable_arguments(ctx, items, site, scope, mode, pending$.mut_ref()) is .some(issue) {
+                            throw issue;
+                        }
                     } else {
                         pending.add(.arguments(items, site, scope, matching));
                         Lookup mode = if matching { .nominal_pattern } else { .generic };
                         pending.add(.lookup(name.path, site, scope, mode));
-                        continue;
-                    }
-                    Int i! = items.count;
-                    while i > 0 {
-                        i -= 1;
-                        guard items.child(ctx, i) is .some(child) else {
-                            throw Issue(location = site, code = "unsupported_generic_parameter");
-                        }
-                        _ effects = items.field(ctx, i).effects;
-                        if (effects.has_async || effects.has_send) {
-                            throw Issue(location = site, code = "unsupported_type");
-                        }
-                        if (effects.has_unsafe && i != 0) { pending.add(.unsafe_pointer(site)); }
-                        pending.add(.expression(child, site, scope));
                     }
                     continue;
+                }
+                if expr.base is .error_union(_, _) {
+                    throw Issue(location = site, code = "result_type_not_return");
                 }
                 guard expr.count == 0 && expr.base is .name(name) && !name.contextual else {
                     throw Issue(location = site, code = "unsupported_type");
@@ -1169,11 +1406,16 @@ public struct Names: Movable, Sendable {
             ir.Attribute name! = path;
             ir.Attribute? member_key! = null;
             Bool external! = false;
+            Bool reexport! = false;
             if (ctx.arguments(path).length != 0) {
                 // 语义别名路径的前两项是所属作用域与别名自身。类型表达式路径只有目标名字。
                 _ alias_path = ctx.is_dialect(ctx.dialect_of(path), 0, "jiang.sema");
                 _ start = if alias_path { 2 } else { 0 };
                 _ parts = ctx.arguments(path)[start..];
+                if alias_path && parts.length == 1 && parts[0] is .attribute(target)
+                    && ctx.arguments(path)[1] is .attribute(label) && target == label {
+                    reexport = true;
+                }
                 if parts.length == 2 && parts[0] is .attribute(root) && parts[1] is .attribute(item)
                     && string.equal(ctx.attribute_name(root), "reflect")
                     && string.equal(ctx.attribute_name(item), "Module")
@@ -1182,12 +1424,18 @@ public struct Names: Movable, Sendable {
                     values.add(entries.module_handle(ctx));
                     continue;
                 }
+                ir.Type? projection! = null;
                 Int i! = 0;
                 while i < parts.length {
                     guard parts[i] is .attribute(part) else { throw Issue(location = at, code = "unresolved_type"); }
                     _ text = ctx.attribute_name(part);
                     symbols.Lookup item! = .missing;
-                    if (i + 1 < parts.length) { item = modules.in_module(ctx, owner, text, external); }
+                    if i + 1 < parts.length && depth == 0 && observe is .some(record)
+                        && ctx.intern_symbol(modules.import_scope(ctx, owner), text) is .some(symbol)
+                        && !bindings.observe_lookup(ctx, resolution.ops.lookup_key(ctx, symbol), record) {
+                        throw Issue(location = at, code = "invalid_bindings");
+                    }
+                    if (i + 1 < parts.length) { item = modules.in_module(ctx, owner, text, external, true); }
                     if item is .missing && (i + 1 < parts.length || i == 0 && scope != null) {
                         _ child = try self.qualified_member(ctx, resolution, modules, owner, parts, i, external,
                             at, if i == 0 { scope } else { null }) catch issue { throw issue; };
@@ -1197,6 +1445,11 @@ public struct Names: Movable, Sendable {
                             if i + 1 == parts.length && self.names.members.get(member.index) is .some(index) {
                                 member_key = index$.get();
                                 break;
+                            }
+                            if (i + 1 == parts.length && !trait_only) {
+                                projection = try self.associated_member(ctx, resolution, modules, member,
+                                    scope, at, first, self_type) catch issue { throw issue; };
+                                if (projection != null) { break; }
                             }
                             item = .found(member);
                         }
@@ -1213,19 +1466,35 @@ public struct Names: Movable, Sendable {
                     external = true;
                     i += 1;
                 }
+                if projection is .some(t) { values.add(t); continue; }
                 if (!external && member_key == null) {
                     if self.builtin(ctx, name) is .some(t) { values.add(t); continue; }
+                    // 无实参的公开别名可以转发内建函数类型构造器，本身不能用作具体类型。
+                    if reexport && lowering.callable_kind(ctx.attribute_name(name)) != null {
+                        if (mode == .concrete) { throw Issue(location = at, code = "generic_arg_arity_mismatch"); }
+                        ir.Parameter[1] args = [.attribute(name)];
+                        values.add(ctx.intern_type(ctx.dialect(0, "jiang.sema"), "callable_constructor", args[..]));
+                        continue;
+                    }
                 }
             }
             ir.Attribute entry_key;
             if member_key is .some(index) { entry_key = index; }
             else {
                 // 核心声明只补充当前作用域内缺失的非限定名称，不进入模块导出集。
-                if (!external && !self.declared(owner, name)) {
+                if (!external && (reexport || !self.declared(owner, name))) {
+                    if depth == 0 && observe is .some(record)
+                        && !bindings.observe_lookup(ctx, bindings.lookup_key(ctx, owner, name), record) {
+                        throw Issue(location = at, code = "invalid_bindings");
+                    }
                     for entry in modules.implicit_modules() {
                         if (!entry.accepts(ctx, ctx.attribute_name(name))) { continue; }
                         _ core = entry.owner;
-                        if (!self.declared(core, name)) { continue; }
+                        if depth == 0 && observe is .some(record)
+                            && !bindings.observe_lookup(ctx, bindings.lookup_key(ctx, core, name), record) {
+                            throw Issue(location = at, code = "invalid_bindings");
+                        }
+                        if (!self.declared(core, name, true)) { continue; }
                         owner = core;
                         external = true;
                         break;
@@ -1240,9 +1509,15 @@ public struct Names: Movable, Sendable {
             // 路径别名转发声明身份。布局、泛型实参和等式模式仍由各使用点决定。
             _ entry! = self.names.definition(entry_key);
             _ canonical! = entry_key;
+            _ before = reads.len();
             members.AliasState? alias_info! = null;
             if entry is .synonym(query) {
-                _ info = resolution.alias_state(ctx, query);
+                // 名义声明随图替换，别名可以单独改绑。只登记直接引用，传递依赖沿别名图传播。
+                if depth == 0 && member_key == null && observe is .some(record)
+                    && !bindings.observe_lookup(ctx, bindings.lookup_key(ctx, owner, name), record) {
+                    throw Issue(location = at, code = "invalid_bindings");
+                }
+                _ info = resolution.alias_state(ctx, query, reads$.mut_ref());
                 alias_info = info;
                 if info.target is .some(value) && value is .attribute(key) {
                     canonical = key;
@@ -1251,7 +1526,7 @@ public struct Names: Movable, Sendable {
             }
             if (!(entry is .synonym(_))) {
                 while pending.len() > 0 {
-                    guard pending.get(pending.len() - 1) is .publish(query, path_alias) && path_alias else { break; }
+                    guard pending.get(pending.len() - 1) is .publish(query, path_alias, _) && path_alias else { break; }
                     pending.pop();
                     if (!self.finish_checks(ctx, resolution, tasks$.mut_ref(), depth,
                         .binding(query, .attribute(canonical)))) {
@@ -1275,7 +1550,8 @@ public struct Names: Movable, Sendable {
                 if (mode == .concrete && def.generic != null) {
                     throw Issue(location = at, code = "generic_arg_arity_mismatch");
                 }
-                if resolution.layout(ctx, symbol) is .some(t) {
+                if resolution.layout(ctx, symbol, reads$.mut_ref()) is .some(t) {
+                    if Self.validate_inputs(ctx, reads$.mut_ref(), before, at, observe) is .some(issue) { throw issue; }
                     values.add(t);
                     continue;
                 }
@@ -1286,7 +1562,7 @@ public struct Names: Movable, Sendable {
                 depth += 1;
                 _ request = resolution.request_layout(ctx, symbol, def.location, true);
                 _ pos = pending.len();
-                pending.add(.sum(symbol, 0, request));
+                pending.add(.sum(symbol, 0, request, reads.len()));
                 Int count! = 0;
                 Int i! = def.decl.count(ctx);
                 while i > 0 {
@@ -1300,7 +1576,7 @@ public struct Names: Movable, Sendable {
                         pending.add(.expression(fields.child(ctx, j)$.some(), def.location, symbol));
                     }
                 }
-                pending.set(pos, .sum(symbol, count, request));
+                pending.set(pos, .sum(symbol, count, request, reads.len()));
                 if def.decl.storage is .some(storage) { pending.add(.expression(storage, def.location, null)); }
                 else { values.add(arith.integer(ctx, ctx.dialect_of(self.word), 32, true)); }
                 continue;
@@ -1318,21 +1594,21 @@ public struct Names: Movable, Sendable {
                 if (mode == .concrete && def.generic != null) {
                     throw Issue(location = at, code = "generic_arg_arity_mismatch");
                 }
-                if resolution.layout(ctx, symbol) is .some(t) {
+                if resolution.layout(ctx, symbol, reads$.mut_ref()) is .some(t) {
+                    if Self.validate_inputs(ctx, reads$.mut_ref(), before, at, observe) is .some(issue) { throw issue; }
                     values.add(t);
                     continue;
                 }
                 if (visited.has(canonical.index)) {
-                    if (def.generic != null || !indirect(pending.slice(), symbol)) {
-                        throw Issue(location = at, code = "recursive_value_type");
-                    }
-                    values.add(resolution.forward_record(ctx, symbol));
-                    continue;
+                    if (def.generic != null) { throw Issue(location = at, code = "recursive_value_type"); }
+                    _ forward = try recursive_field(ctx, resolution, self.nominals$.ref(), pending$.mut_ref(),
+                        symbol, at) catch issue { throw issue; };
+                    if forward is .some(t) { values.add(t); continue; }
                 }
                 visited.set(canonical.index, true);
                 depth += 1;
                 _ request = resolution.request_layout(ctx, symbol, def.location, false);
-                pending.add(.layout(symbol, def.record.count, request));
+                pending.add(.layout(symbol, def.record.count, request, reads.len()));
                 Int i! = def.record.count;
                 while i > 0 {
                     i -= 1;
@@ -1355,6 +1631,10 @@ public struct Names: Movable, Sendable {
                 guard target is .type_ref(t) else {
                     throw Issue(location = at, code = "unresolved_type");
                 }
+                if (mode == .concrete && string.equal(ctx.type_name(t), "callable_constructor")) {
+                    throw Issue(location = at, code = "generic_arg_arity_mismatch");
+                }
+                if Self.validate_inputs(ctx, reads$.mut_ref(), before, at, observe) is .some(issue) { throw issue; }
                 values.add(t);
                 continue;
             }
@@ -1367,7 +1647,7 @@ public struct Names: Movable, Sendable {
             }
             visited.set(canonical.index, true);
             depth += 1;
-            pending.add(.publish(op, expression == null));
+            pending.add(.publish(op, expression == null, reads.len()));
             _ site = info.site;
             _ root = args[0];
             ir.Symbol? parent = if root is .symbol_ref(member) { ctx.scope(member) } else { null };

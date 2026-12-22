@@ -2,13 +2,13 @@
 # 验证编译入口与各层输出。所有 Jiang 源码用例都交给独立构建的编译器。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-BUILD_DIR="${BUILD_DIR:-$PWD/build/rebuild-0.7/dev}"
+BUILD_DIR="${BUILD_DIR:-$PWD/build}"
 export BUILD_DIR
 source script/llvm_env.sh
 # macOS 测试 runner 还要单独构建 SDK 路径查询工具。工具本身使用种子构建。
-BOOTSTRAP_BIN="${BOOTSTRAP_BIN:-$HOME/.jiang/versions/0.6.1/bin/jiangc}"
+BOOTSTRAP_BIN="${BOOTSTRAP_BIN:-$PWD/build/rebuild-0.7/bootstrap/bin/jiangc.next}"
 if [ "$(uname -s)" = Darwin ]; then jiang_ensure_build_helper; fi
-export JIANGC="$BUILD_DIR/bin/jiangc"
+export JIANGC="${JIANGC:-$BUILD_DIR/bin/jiangc.next}"
 export TEST_WORK_ROOT="$BUILD_DIR/tests"
 TEST_ROOT=test/rebuild bash script/test.sh
 cases='function/fail/callee_not_function|type/fail/main_(return_type_mismatch|parameter_not_supported)'

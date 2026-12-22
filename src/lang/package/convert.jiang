@@ -1,0 +1,338 @@
+#doc(module)
+    内建包语言识别清单边界，将字段和子块转换为普通声明。表达式由 Jiang 解析，取值由常量请求负责。
+#end
+
+import std;
+alias ir = import "../../compiler/ir";
+alias syntax = import "../../compiler/dialect/jiang/syntax";
+alias parser = import "../../compiler/pipeline/parse.jiang";
+alias Parser = parser.Parser;
+alias interner = import "../../compiler/lexical/interner.jiang";
+alias source = import "../../compiler/source.jiang";
+alias diagnostic = import "../../compiler/diagnostic.jiang";
+alias string = import "../../compiler/support/string.jiang";
+alias list = import "../../compiler/support/list.jiang";
+alias map = import "../../compiler/support/map.jiang";
+alias small = import "../../compiler/support/small_vector.jiang";
+alias Token = std.jiang.Token<std.jiang.TokenKind>;
+
+/// 探测边界时忽略普通同名源码和文档中的示例，不依赖清单表达式求值。
+public Int? package_name(Token[]& tokens, interner.SymbolStore& symbols, Int i) {
+    guard i + 1 < tokens.length && tokens[i].kind is .hash && tokens[i + 1].kind is .ident(id)
+        else { return null; }
+    if (string.equal(symbols.text(id), "package")) { return i + 1; }
+    if string.equal(symbols.text(id), "jiang") && i + 3 < tokens.length
+        && tokens[i + 2].kind is .dot && tokens[i + 3].kind is .ident(name)
+        && string.equal(symbols.text(name), "package") { return i + 3; }
+    return null;
+}
+
+public enum Manifest: Copyable { absent, package, module }
+
+/// 路径边界只需区分目录模块与普通包。跳过子块和表达式，完整语法检查仍由转换负责。
+public Manifest manifest_kind(source.SourceId file, UInt8[]& bytes) {
+    _ diagnostics! = diagnostic.DiagnosticStore();
+    _ tokens! = list.ArrayList<Token>();
+    _ symbols! = interner.SymbolStore();
+    _ ok = parser.scan(file, bytes, diagnostics$.mut_ref(), symbols$.mut_ref(), tokens$.mut_ref());
+    _ items = tokens.slice();
+    for Int i in 0..items.length {
+        guard package_name(items, symbols$.ref(), i) is .some(name) else { continue; }
+        if (!ok || name + 1 >= items.length || !(items[name + 1].kind is .left_brace)) { return .module; }
+        Int depth! = 0;
+        for Int j in (name + 2)..items.length {
+            _ token = items[j].kind;
+            if (depth == 0) {
+                if token is .right_brace { return .package; }
+                if token is .ident(key) && string.equal(symbols.text(key), "type")
+                    && j + 3 < items.length && items[j + 1].kind is .assign
+                    && items[j + 2].kind is .dot && items[j + 3].kind is .ident(kind)
+                    && string.equal(symbols.text(kind), "module") { return .module; }
+            }
+            if token is .left_brace || token is .left_paren || token is .left_bracket { depth += 1; }
+            if token is .right_brace || token is .right_paren || token is .right_bracket { depth -= 1; }
+        }
+        return .module;
+    }
+    return .absent;
+}
+
+/// 包字段直接进入普通调用的命名实参。SSA 输入次序保留原始求值顺序。
+struct PackageFields: Movable {
+    small.SmallVector<ir.Parameter> labels! = small.SmallVector<ir.Parameter>();
+    small.SmallVector<ir.Value> values! = small.SmallVector<ir.Value>();
+
+    Bool contains(self, ir.Attribute key) {
+        for item in self.labels.slice() {
+            if item is .attribute(name) && name == key { return true; }
+        }
+        return false;
+    }
+
+    Void add(Self&! self, ir.Attribute key, ir.Value value) {
+        self.labels.add(.attribute(key));
+        self.values.add(value);
+    }
+
+    ir.Value construct(self, ir.Context& ctx, syntax.FunctionOps ops, ir.Body&! body,
+        ir.Block block, ir.Attribute module_name, UInt8[]& name, ir.Location loc
+    ) {
+        _ types! = small.SmallVector<ir.Type>();
+        for value in self.values.slice() { types.add(body.type_of(value)); }
+        ir.Attribute[3] path = [module_name, syntax.spelling(ctx, name),
+            ctx.attribute(syntax.dialect(ctx), "labels", self.labels.slice())];
+        _ op = body.append(ctx, block, ops.invocation(ctx, types.slice()), self.values.slice(), loc, path[..]);
+        return body.result(op);
+    }
+}
+
+/// 包字段中的切片借用文件级常量。元素在该常量自己的区域内求值，不能借用 info 的临时值。
+struct PackageArray: Movable {
+    ir.Body body!;
+    ir.Block block;
+    small.SmallVector<ir.Value> values! = small.SmallVector<ir.Value>();
+
+    init(self, ir.Context& ctx, syntax.FunctionOps ops, ir.Location site) {
+        _ body! = ir.Body.create(ctx, ops.function, site);
+        ir.Type[0] empty = [];
+        _ region = body.region(body.root(), 0);
+        self.block = body.add_block(region, empty[..]);
+        self.body = body;
+    }
+
+    Bool mapping(Self&! self, Parser&! p, ir.Context& ctx, ir.Builder<syntax.ParseTarget>&! builder,
+        ir.Attribute module_name, Bool language, ir.Location start, ir.Location loc
+    ) {
+        _ block = self.block;
+        ir.Body&! body = self.body$.mut_ref();
+        _ fields! = PackageFields();
+        ir.Attribute label;
+        if p.peek().kind is .ident(name) {
+            label = syntax.spelling(ctx, p.symbols.text(name));
+            p.advance();
+        } else if language { label = syntax.spelling(ctx, ""); }
+        else { p.fail("package_generate_requires_name"); return false; }
+        fields.add(syntax.spelling(ctx, "name"), Package.text(ctx, p.ops, body, block, label, loc));
+        if (!p.eat(.left_brace())) { p.fail("expected_left_brace"); return false; }
+        while !p.eat(.right_brace()) {
+            guard p.peek().kind is .ident(id) else { p.fail("expected_identifier"); return false; }
+            _ key = syntax.spelling(ctx, p.symbols.text(id));
+            if (fields.contains(key)) { p.fail("package_duplicate_field"); return false; }
+            p.advance();
+            if (!p.eat(.assign())) { p.fail("expected_assign"); return false; }
+            _ site = p.location(p.peek());
+            if (string.equal(ctx.attribute_name(key), "package")) {
+                guard p.peek().kind is .ident(alias_id) else { p.fail("expected_identifier"); return false; }
+                _ value = syntax.spelling(ctx, p.symbols.text(alias_id));
+                p.advance();
+                fields.add(key, Package.text(ctx, p.ops, body, block, value, site));
+            } else if (string.equal(ctx.attribute_name(key), "extensions")) {
+                if (!p.eat(.left_bracket())) { return p.fail("expected_left_bracket"); }
+                _ extensions! = PackageArray(ctx, p.ops, start);
+                while !p.eat(.right_bracket()) {
+                    guard p.expression(ctx, extensions.body$.mut_ref(), extensions.block, 0, 0) is .some(value)
+                        else { return false; }
+                    extensions.values.add(value);
+                    if (p.eat(.right_bracket())) { break; }
+                    if (!p.eat(.comma())) { return p.fail("expected_comma"); }
+                }
+                guard extensions.finish(p, ctx, builder, body, block, module_name, "", site) is .some(value)
+                    else { return false; }
+                fields.add(key, value);
+            } else {
+                guard p.expression(ctx, body, block, 0, 0) is .some(value) else { return false; }
+                fields.add(key, value);
+            }
+            if (!p.eat(.semicolon())) { p.fail("expected_semicolon"); return false; }
+        }
+        UInt8[]& type_name = if language { "PackageLang" } else { "PackageGenerate" };
+        _ item = fields.construct(ctx, p.ops, body, block, module_name, type_name, loc);
+        self.values.add(item);
+        return true;
+    }
+
+    ir.Value? finish(Self self!, Parser&! p, ir.Context& ctx, ir.Builder<syntax.ParseTarget>&! builder,
+        ir.Body&! parent, ir.Block block, ir.Attribute module_name, UInt8[]& element, ir.Location loc
+    ) {
+        _ types! = small.SmallVector<ir.Type>();
+        for value in self.values.slice() { types.add(self.body.type_of(value)); }
+        ir.Type[1] result = [ctx.output(ctx.signature(p.ops.array), 0)];
+        _ kind = ctx.specialize(p.ops.array, types.slice(), result[..]);
+        _ array = self.body.append(ctx, self.block, kind, self.values.slice(), loc);
+        ir.Value[1] value = [self.body.result(array)];
+        self.body.append(ctx, self.block, p.ops.tail, value[..], loc);
+
+        _ site = self.body.location(self.body.root());
+        _ end = p.peek(-1).span.end();
+        _ layers! = small.SmallVector<ir.Parameter>();
+        if (element.length == 0) {
+            ir.Parameter[1] parts = [.attribute(syntax.spelling(ctx, "UInt8"))];
+            _ path = ctx.attribute(syntax.dialect(ctx), "path", parts[..]);
+            layers.add(.attribute(syntax.NamePath(path = path, start = site.start, length = 5).encode(ctx)));
+            layers.add(syntax.TypeLayer(kind = .slice, end = end - 4).encode(ctx));
+            layers.add(syntax.TypeLayer(kind = .reference, end = end - 3).encode(ctx));
+        } else {
+            layers.add(.attribute(Package.type_name(ctx, module_name, element, site.start, end - 3)));
+        }
+        _ size = string.int_text(self.values.len());
+        _ count = syntax.Dimension(kind = .int_lit, text = syntax.spelling(ctx, size[..]), start = end - 2, length = 1);
+        layers.add(syntax.TypeLayer(kind = .array, end = end, count = count).encode(ctx));
+        _ annotation = ctx.attribute(syntax.dialect(ctx), "type", layers.slice());
+        _ name! = std.StringBuilder();
+        name.append("<package.");
+        name.append(element);
+        name.append(loc.start);
+        name.append(">");
+        _ label = syntax.spelling(ctx, name.slice());
+        if (!Package.constant(p, ctx, builder, self.body, annotation, label, false)) { return null; }
+        ir.Value[0] empty = [];
+        ir.Attribute[1] data = [label];
+        _ ref_op = parent.append(ctx, block, p.ops.reference, empty[..], loc, data[..]);
+        ir.Value[1] args = [parent.result(ref_op)];
+        _ view = parent.append(ctx, block, p.ops.view, args[..], loc);
+        return parent.result(view);
+    }
+}
+
+public struct Package: ir.Conversion {
+    public associated Input = Parser;
+    public associated Target = syntax.ParseTarget;
+    public associated Output = list.ArrayList<ir.Body>?;
+
+    ir.Value text(ir.Context& ctx, syntax.FunctionOps ops, ir.Body&! body, ir.Block block,
+        ir.Attribute value, ir.Location loc
+    ) {
+        ir.Value[0] none = [];
+        ir.Attribute[1] data = [value];
+        _ op = body.append(ctx, block, ops.text_literal, none[..], loc, data[..]);
+        return body.result(op);
+    }
+
+    ir.Attribute type_name(ir.Context& ctx, ir.Attribute module_name, UInt8[]& name, Int start, Int end) {
+        ir.Parameter[2] names = [.attribute(module_name), .attribute(syntax.spelling(ctx, name))];
+        _ path = ctx.attribute(syntax.dialect(ctx), "path", names[..]);
+        return syntax.NamePath(path = path, start = start, length = end - start).encode(ctx);
+    }
+
+    Bool constant(Parser&! p, ir.Context& ctx, ir.Builder<syntax.ParseTarget>&! builder, ir.Body body!,
+        ir.Attribute t, ir.Attribute name, Bool exported
+    ) {
+        ir.Parameter[0] none = [];
+        ir.Attribute[5] attrs = [t, name, syntax.InputList.create(ctx, none[..], 0).value$.some(),
+            syntax.spelling(ctx, "const"), syntax.spelling(ctx, "public")];
+        _ root = body.root();
+        if (!body.refine(ctx, root, p.ops.function, attrs[0..(if exported { 5 } else { 4 })])
+            || !ir.emit(ctx, builder, syntax.Language(), body)) { return p.fail("invalid_syntax"); }
+        return true;
+    }
+
+    ir.Value? dependencies(Parser&! p, ir.Context& ctx, ir.Builder<syntax.ParseTarget>&! builder,
+        ir.Body&! parent, ir.Block outer, ir.Attribute module_name, ir.Location start, ir.Location loc
+    ) {
+        if (!p.eat(.left_brace())) { p.fail("expected_left_brace"); return null; }
+        _ items! = PackageArray(ctx, p.ops, start);
+        _ names! = map.WyHashMap<Int, Bool>();
+        _ block = items.block;
+        ir.Body&! body = items.body$.mut_ref();
+        while !p.eat(.right_brace()) {
+            _ site = p.location(p.peek());
+            guard p.peek().kind is .ident(id) else { p.fail("expected_identifier"); return null; }
+            _ key = syntax.spelling(ctx, p.symbols.text(id));
+            if (names.has(key.index)) { p.fail("package_duplicate_field"); return null; }
+            names.set(key.index, true);
+            p.advance();
+            if (!p.eat(.assign())) { p.fail("expected_assign"); return null; }
+            _ fields! = PackageFields();
+            fields.add(syntax.spelling(ctx, "name"), Self.text(ctx, p.ops, body, block, key, site));
+            guard p.expression(ctx, body, block, 0, 0) is .some(value) else { return null; }
+            if (!p.eat(.semicolon())) { p.fail("expected_semicolon"); return null; }
+            fields.add(syntax.spelling(ctx, "path"), value);
+            _ item = fields.construct(ctx, p.ops, body, block, module_name, "PackageDependency", site);
+            items.values.add(item);
+        }
+        return items.finish(p, ctx, builder, parent, outer, module_name, "PackageDependency", loc);
+    }
+
+    Bool initializer(Parser&! p, ir.Context& ctx, ir.Builder<syntax.ParseTarget>&! builder,
+        ir.Body&! body, ir.Attribute module_name, ir.Location loc
+    ) {
+        ir.Type[0] empty = [];
+        _ block = body.add_block(body.region(body.root(), 0), empty[..]);
+        _ fields! = PackageFields();
+        PackageArray? languages! = null;
+        PackageArray? generators! = null;
+        while !p.eat(.right_brace()) {
+            _ site = p.location(p.peek());
+            guard p.peek().kind is .ident(id) else { return p.fail("expected_identifier"); }
+            _ key = syntax.spelling(ctx, p.symbols.text(id));
+            _ field = ctx.attribute_name(key);
+            _ language = string.equal(field, "lang");
+            if (language || string.equal(field, "generate")) {
+                p.advance();
+                if (language) {
+                    if (!(languages$.ref() is .some(_))) { languages = PackageArray(ctx, p.ops, loc); }
+                    guard languages is .some(ref! group) else { return false; }
+                    if (!group.mapping(p, ctx, builder, module_name, true, loc, site)) { return false; }
+                } else {
+                    if (!(generators$.ref() is .some(_))) { generators = PackageArray(ctx, p.ops, loc); }
+                    guard generators is .some(ref! group) else { return false; }
+                    if (!group.mapping(p, ctx, builder, module_name, false, loc, site)) { return false; }
+                }
+                continue;
+            }
+            if (fields.contains(key)) { return p.fail("package_duplicate_field"); }
+            p.advance();
+            if (string.equal(field, "dependencies")) {
+                guard Self.dependencies(p, ctx, builder, body, block, module_name, loc, site) is .some(items)
+                    else { return false; }
+                fields.add(key, items);
+                continue;
+            }
+            if (!p.eat(.assign())) { return p.fail("expected_assign"); }
+            if (string.equal(field, "type")) {
+                guard p.peek().kind is .dot && p.peek(1).kind is .ident(tag)
+                    && p.peek(2).kind is .semicolon else { return p.fail("package_invalid_kind"); }
+                _ kind = p.symbols.text(tag);
+                if (!(string.equal(kind, "lib") || string.equal(kind, "bin") || string.equal(kind, "module")
+                    || string.equal(kind, "lang"))) { return p.fail("package_invalid_kind"); }
+            }
+            guard p.expression(ctx, body, block, 0, 0) is .some(value) else { return false; }
+            if (!p.eat(.semicolon())) { return p.fail("expected_semicolon"); }
+            fields.add(key, value);
+        }
+        if (!fields.contains(syntax.spelling(ctx, "root"))) {
+            return p.fail("package_root_required", loc);
+        }
+        if languages$.move() is .some(items) {
+            guard items.finish(p, ctx, builder, body, block, module_name, "PackageLang", loc) is .some(value)
+                else { return false; }
+            fields.add(syntax.spelling(ctx, "lang"), value);
+        }
+        if generators$.move() is .some(items) {
+            guard items.finish(p, ctx, builder, body, block, module_name, "PackageGenerate", loc) is .some(value)
+                else { return false; }
+            fields.add(syntax.spelling(ctx, "generate"), value);
+        }
+        ir.Value[1] result = [fields.construct(ctx, p.ops, body, block, module_name, "PackageInfo", loc)];
+        body.append(ctx, block, p.ops.tail, result[..], loc);
+        return true;
+    }
+
+    public Output convert(self, ir.Context& ctx, Parser&! p, ir.Builder<syntax.ParseTarget>&! builder) {
+        _ loc = p.location(p.peek());
+        p.advance();
+        if (!p.eat(.left_brace())) { p.fail("expected_left_brace"); return null; }
+        // 引用定义数据类型的模块，不通过用户依赖别名或 std 的聚合入口。
+        _ module_name = syntax.spelling(ctx, "<package.types>");
+        ir.Parameter[1] path = [.attribute(syntax.spelling(ctx, "std.jiang.package"))];
+        _ target = ctx.attribute(syntax.dialect(ctx), "import_package", path[..]);
+        _ imported = syntax.alias_body(ctx, module_name, loc, target, loc, false);
+        if (!ir.emit(ctx, builder, syntax.Language(), imported)) { p.fail("invalid_syntax"); return null; }
+        _ body! = ir.Body.create(ctx, p.ops.function, loc);
+        if (!Self.initializer(p, ctx, builder, body$.mut_ref(), module_name, loc)) { return null; }
+        _ end = p.peek(-1).span.end();
+        _ t = Self.type_name(ctx, module_name, "PackageInfo", loc.start, end);
+        if (!Self.constant(p, ctx, builder, body, t, syntax.spelling(ctx, "info"), true)) { return null; }
+        return builder.take();
+    }
+}

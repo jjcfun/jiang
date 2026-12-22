@@ -4,6 +4,7 @@
 #end
 
 import ir;
+import coroutines;
 import aggregate;
 import func;
 import mem;
@@ -15,14 +16,13 @@ alias list = import "../../../support/list.jiang";
 
 public enum Mode: Copyable { implicit, snapshot, shared, exclusive }
 
-/// 绑定后若存储方式改变，环境布局和闭包体对同一字段的访问必须一起更新。
-public enum Storage: Copyable { snapshot, pointer, handle, box, address }
-
-public struct Requirement: Copyable {
-    public Mode mode;
-    public ir.Type source;
-    public Storage storage;
-    public ir.Location location;
+/// 语法验证已确认捕获属性只携带一个名字。位置预留和字段构造共用同一模式。
+public (ir.Attribute, Mode) explicit_capture(ir.Context& ctx, ir.Attribute attr) {
+    guard ctx.arguments(attr)[0] is .attribute(name) else { assert(false); return (attr, Mode.implicit); }
+    _ spelling = ctx.attribute_name(attr);
+    Mode mode = if string.equal(spelling, "value") { .snapshot }
+        else if string.equal(spelling, "ref!") { .exclusive } else { .shared };
+    return (name, mode);
 }
 
 public struct Field: Copyable {
@@ -70,27 +70,52 @@ public struct Plan: Movable {
     }
 }
 
+/// 入口的首个形参是环境。公开契约中的参数整体后移，结果和字段位置保持不变。
+ir.Attribute entry_path(ir.Context& ctx, ir.Attribute path) {
+    guard lifetime.argument_index(ctx, path) is .some(index) else { return path; }
+    guard ctx.arguments(path)[1] is .integer(leaf) else { assert(false); return path; }
+    return lifetime.path(ctx, ctx.dialect_of(path), index + 1, leaf);
+}
+
+public ir.Attribute? entry_contract(ir.Context& ctx, ir.Type pointer) {
+    guard func.contract(ctx, pointer) is .some(key) else { return null; }
+    _ d = ctx.dialect_of(key);
+    _ flows! = list.ArrayList<ir.Parameter>();
+    for Int i in 0..ctx.arguments(key).length {
+        _ source = entry_path(ctx, lifetime.endpoint(ctx, key, i, false)$.some());
+        _ target = entry_path(ctx, lifetime.endpoint(ctx, key, i, true)$.some());
+        flows.add(.attribute(lifetime.flow(ctx, d, source, target)));
+    }
+    return lifetime.contract(ctx, d, flows.slice());
+}
+
 /// 栈闭包按公开签名共享类型。环境的具体布局由创建点决定。
-public ir.Type shared(ir.Context& ctx, ir.Type pointer) {
-    _ symbol = ctx.intern_symbol(null, "builtin.Fn")$.some();
+public ir.Type stack(ir.Context& ctx, ir.Type pointer, Bool once) {
+    UInt8[]& name = if once { "builtin.FnOnce" } else { "builtin.Fn" };
+    _ symbol = ctx.intern_symbol(null, name)$.some();
     _ element = mem.opaque(ctx, symbol, pointer);
     _ environment = loan_types.loan_type(ctx, loan_types.dialect(ctx), element, false);
-    _ abi = Interface.define(ctx, environment, pointer);
+    _ abi = Interface.define(ctx, environment, pointer, entry_contract(ctx, pointer));
     return abi.view(ctx, symbol);
+}
+
+/// 闭包入口的首个参数是擦除后的环境借用。不透明元素保留了公开回调类型。
+public (ir.Type, Bool)? environment_pointer(ir.Context& ctx, ir.Type environment) {
+    guard loan_types.referent(ctx, environment) is .some(element) && mem.is_opaque(ctx, element)
+        && ctx.arguments(element)[0] is .symbol_ref(symbol) && ctx.scope(symbol) == null
+        && mem.opaque_interface(ctx, element, symbol) is .some(pointer) else { return null; }
+    _ name = ctx.symbol_name(symbol);
+    _ once = string.equal(name, "builtin.FnOnce");
+    if (!once && !string.equal(name, "builtin.Fn")) { return null; }
+    return (pointer, once);
 }
 
 public Bool? callable_once(ir.Context& ctx, ir.Type t) {
     guard aggregate.identity(ctx, t) is .some(symbol) else { return null; }
-    if ctx.scope(symbol) is .some(parent) {
-        if ctx.scope(parent) == null && string.equal(ctx.symbol_name(parent), "builtin.FnOnce")
-            && Interface.decode(ctx, t) != null { return true; }
-        return null;
-    }
+    if (ctx.scope(symbol) != null) { return null; }
     _ name = ctx.symbol_name(symbol);
-    if (string.equal(name, "builtin.Fn")) {
-        if (owner(ctx, t) != null) { return null; }
-        return false;
-    }
+    if (string.equal(name, "builtin.FnOnce")) { return true; }
+    if (string.equal(name, "builtin.Fn")) { return false; }
     return null;
 }
 
@@ -106,6 +131,21 @@ public Bool contains_stack_callable(ir.Context& ctx, ir.Type t) {
     return false;
 }
 
+/// 最后一个操作数始终是一次性异步入口。省略执行域表示继承当前域。
+public Int verify_start(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    _ sig = ctx.signature(op);
+    if (sig.inputs < 1 || sig.inputs > 2 || sig.outputs != 1 || attrs.length != 0) { return 1; }
+    _ t = ctx.input(sig, sig.inputs - 1);
+    guard callable_once(ctx, t) == true && pointer_type(ctx, t) is .some(pointer)
+        && func.is_async(ctx, pointer) && func.arity(ctx, pointer) == 0 else { return 2; }
+    if (string.equal(ctx.operation_name(op), "start_detached")) {
+        return if ctx.output(sig, 0) == ctx.intern_type(func.dialect(ctx), "unit") { 0 } else { 3 };
+    }
+    guard coroutines.task_result(ctx, ctx.output(sig, 0)) is .some(result)
+        && func.component(ctx, pointer, 0) == result else { return 3; }
+    return 0;
+}
+
 public ir.Type? pointer_type(ir.Context& ctx, ir.Type t) {
     if (func.is_pointer(ctx, t)) { return t; }
     guard callable_once(ctx, t) != null && Interface.decode(ctx, t) is .some(abi) else { return null; }
@@ -119,7 +159,7 @@ ir.Type entry(ir.Context& ctx, ir.Type pointer, ir.Type environment, ir.Attribut
     types.add(func.component(ctx, pointer, 0)$.some());
     types.add(environment);
     for Int i in 0..arity { types.add(func.component(ctx, pointer, i + 1)$.some()); }
-    return func.pointer(ctx, types.slice(), func.requires_unsafe(ctx, pointer), contract);
+    return func.pointer(ctx, types.slice(), func.requires_unsafe(ctx, pointer), contract, func.is_async(ctx, pointer));
 }
 
 /// 公开签名随不透明元素保留。函数表入口在公开参数之前接收环境借用。
@@ -197,12 +237,13 @@ public struct Interface: Copyable {
             && func.is_pointer(ctx, target) && func.component(ctx, target, 1) is .some(borrow)
             && (env == borrow || mem.boxed(ctx, env) == inner && mem.element_type(ctx, borrow) == inner)
             && aggregate.element(ctx, methods.element, 1) is .some(drop) && func.is_pointer(ctx, drop)
-            && func.arity(ctx, drop) == 1 && !func.requires_unsafe(ctx, drop)
+            && func.arity(ctx, drop) == 1 && !func.requires_unsafe(ctx, drop) && !func.is_async(ctx, drop)
             && func.component(ctx, drop, 0) is .some(unit) && ctx.is_dialect(ctx.dialect_of(unit), 0, "core.func")
             && string.equal(ctx.type_name(unit), "unit") && func.component(ctx, drop, 1) == borrow
             && Interface.compatible(ctx, pointer, func.contract(ctx, target))
             && func.arity(ctx, target) == func.arity(ctx, pointer) + 1
             && func.requires_unsafe(ctx, target) == func.requires_unsafe(ctx, pointer)
+            && func.is_async(ctx, target) == func.is_async(ctx, pointer)
             && func.component(ctx, target, 0) == func.component(ctx, pointer, 0) else { return null; }
         for Int i in 0..func.arity(ctx, pointer) {
             if (func.component(ctx, target, i + 2) != func.component(ctx, pointer, i + 1)) { return null; }

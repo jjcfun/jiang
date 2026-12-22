@@ -127,12 +127,14 @@ Int verify_nominal(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) 
     return 0;
 }
 
-/// 完整模块保留整数编号。选择性导入只向当前编译提供一个具名类型。
+/// 完整模块保留整数编号。选择性导入提供一个具名类型或限定命名空间。
 public struct Prelude: Copyable, Sendable {
     public Int owner;
     public ir.Attribute? only = null;
+    public Bool namespace = false;
 
     public Bool accepts(self, ir.Context& ctx, UInt8[]& name) {
+        if (self.namespace) { return false; }
         if self.only is .some(label) { return string.equal(ctx.attribute_name(label), name); }
         return true;
     }
@@ -140,17 +142,19 @@ public struct Prelude: Copyable, Sendable {
     ir.Parameter encode(self, ir.Context& ctx, ir.Dialect d) {
         guard self.only is .some(label) else { return .integer(self.owner); }
         ir.Parameter[2] args = [.integer(self.owner), .attribute(label)];
-        return .attribute(ctx.attribute(d, "implicit_type", args[..]));
+        UInt8[]& kind = if self.namespace { "implicit_namespace" } else { "implicit_type" };
+        return .attribute(ctx.attribute(d, kind, args[..]));
     }
 
     Prelude? decode(ir.Context& ctx, ir.Dialect d, ir.Parameter arg) {
         if arg is .integer(id) && id >= 0 { return Prelude(owner = id); }
-        guard arg is .attribute(attr) && ctx.dialect_of(attr).index == d.index
-            && string.equal(ctx.attribute_name(attr), "implicit_type") else { return null; }
+        guard arg is .attribute(attr) && ctx.dialect_of(attr).index == d.index else { return null; }
+        _ namespace = string.equal(ctx.attribute_name(attr), "implicit_namespace");
+        if (!namespace && !string.equal(ctx.attribute_name(attr), "implicit_type")) { return null; }
         _ args = ctx.arguments(attr);
         guard args.length == 2 && args[0] is .integer(id) && id >= 0 && args[1] is .attribute(label)
             && ctx.arguments(label).length == 0 && ctx.attribute_name(label).length != 0 else { return null; }
-        return Prelude(owner = id, only = label);
+        return Prelude(owner = id, only = label, namespace = namespace);
     }
 }
 
@@ -286,6 +290,32 @@ struct Declarations: Movable, Sendable {
         return op;
     }
 
+    /// 复用声明图中的导入槽。内容和位置都未变时保留原操作。
+    Void write_import(
+        Self&! self, ir.Context& ctx, ir.Operation? slot, Import? next
+    ) {
+        if next is .some(item) {
+            _ kind = self.extension_binding;
+            _ fact = ext.Fact.edge(item.owner, item.target, item.binding.exported, item.binding.flatten(ctx));
+            ir.Attribute[1] attrs = [ext.encode(ctx, ctx.signature(kind).dialect, fact)$.some()];
+            if slot is .some(op) {
+                _ loc = self.graph.location(op);
+                if (self.graph.name(op) == kind && self.graph.attrs(op)[0] == attrs[0]
+                    && loc.source == item.binding.location.source && loc.start == item.binding.location.start
+                    && loc.length == item.binding.location.length) { return; }
+                assert(self.graph.refine(ctx, op, kind, attrs[..]));
+                self.graph.set_location(op, item.binding.location);
+            } else {
+                ir.Value[0] empty = [];
+                self.graph.append(ctx, self.block, kind, empty[..], item.binding.location, attrs[..]);
+            }
+        } else {
+            if (self.graph.name(slot$.some()) == self.vacant_edge) { return; }
+            ir.Attribute[0] empty = [];
+            assert(self.graph.refine(ctx, slot$.some(), self.vacant_edge, empty[..]));
+        }
+    }
+
     /// 修改绑定或泛型元数据时保留相同的操作、位置和声明属性。
     Void replace(Self&! self, ir.Context& ctx, ir.Operation op, Int index, ir.Attribute attr) {
         _ attrs! = small.SmallVector<ir.Attribute>();
@@ -380,7 +410,7 @@ public struct ForwardEdits: Movable {
     /// 具名导入和公开转发共同参与查重。只有具名导入拥有直接的模块绑定。
     Bool named(Self&! self, ir.Context& ctx, Symbols& names, Import item) {
         if (item.binding.flatten(ctx)) { return true; }
-        guard ctx.intern_symbol(names.scope_at(item.owner), ctx.attribute_name(item.binding.name))
+        guard ctx.intern_symbol(names.import_scope(ctx, item.owner), ctx.attribute_name(item.binding.name))
             is .some(symbol) else { return false; }
         _ entry = Binding(owner = item.owner, exported = item.binding.exported, module_index = item.target);
         self.additions.add((symbol, entry));
@@ -452,16 +482,16 @@ public struct ForwardEdits: Movable {
             }
             Int owner! = root;
             for Int i in 2..path.length {
-                guard path[i] is .attribute(part)
-                    && ctx.intern_symbol(names.scope_at(owner), ctx.attribute_name(part)) is .some(key)
-                    else { return false; }
+                guard path[i] is .attribute(part) else { return false; }
+                _ name = ctx.attribute_name(part);
+                guard ctx.intern_symbol(names.import_scope(ctx, owner), name) is .some(module) else { return false; }
                 if (i + 1 == path.length) {
-                    if (targets.has(key.index) || seen.has(key.index)) {
-                        throw issues.Issue(location = query[1], code = "unsupported_incremental_declaration");
-                    }
+                    // 裸名字也能转发模块，如 alias relay = gate。
+                    guard ctx.intern_symbol(names.scope_at(owner), name) is .some(value) else { return false; }
+                    if (targets.has(value.index) || seen.has(value.index) || seen.has(module.index)) { return false; }
                     break;
                 }
-                guard seen.get(key.index) is .some(slot)
+                guard seen.get(module.index) is .some(slot)
                     && self.additions.get(slot$.get())[1].module_index is .some(target) else { break; }
                 owner = target;
             }
@@ -509,7 +539,9 @@ public struct ForwardEdits: Movable {
             for edge in self.edges.slice() {
                 _ owner = edge[0];
                 if (!edge[3] || edge[1] != target || owner == source_owner) { continue; }
-                guard ctx.intern_symbol(names.scope_at(owner), ctx.symbol_name(origin)) is .some(symbol)
+                ir.Symbol? parent = if module_id != null { names.import_scope(ctx, owner) }
+                    else { names.scope_at(owner) };
+                guard ctx.intern_symbol(parent, ctx.symbol_name(origin)) is .some(symbol)
                     && !targets.has(symbol.index) else { return false; }
                 if seen.get(symbol.index) is .some(found) {
                     _ index = found$.get();
@@ -545,6 +577,17 @@ public struct Symbols: Movable, Sendable {
 
     public Int scope_count(self) { return self.scopes.len(); }
     public ir.Symbol? scope_at(self, Int id) { return self.scopes.get(id); }
+    /// 模块别名和值分属不同作用域，同一拼写的查找和编辑凭据也随父符号区分。
+    public ir.Symbol import_scope(self, ir.Context& ctx, Int owner) {
+        return ctx.intern_symbol(self.scope_at(owner), "<modules>")$.some();
+    }
+
+    public ir.Symbol ensure_import_scope(Self&! self, ir.Context& ctx, Int owner) {
+        _ parent = self.import_scope(ctx, owner);
+        if (self.binding(parent) == null) { self.bind(ctx, parent, owner, false); }
+        return parent;
+    }
+
     public Int? prelude_module(self) { return if self.prelude.empty() { null } else { self.prelude.get(0).owner }; }
     public Prelude[]& implicit_modules(self) { return self.prelude.slice(); }
 
@@ -557,19 +600,21 @@ public struct Symbols: Movable, Sendable {
         self.scopes.add(symbol);
     }
 
-    public Void set_prelude(Self&! self, ir.Context& ctx, Int id, ir.Attribute? only = null) {
+    public Void set_prelude(
+        Self&! self, ir.Context& ctx, Int id, ir.Attribute? only = null, Bool namespace = false
+    ) {
         assert(id >= 0 && id < self.scopes.len());
         self.ensure_graph(ctx);
-        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
         _ root = unit.graph.root();
         _ op = unit.graph.name(root);
         _ d = ctx.signature(op).dialect;
         _ args! = small.SmallVector<ir.Parameter>();
         for module in self.prelude.slice() {
-            if (module.owner == id && module.only == only) { return; }
+            if (module.owner == id && module.only == only && module.namespace == namespace) { return; }
             args.add(module.encode(ctx, d));
         }
-        _ entry = Prelude(owner = id, only = only);
+        _ entry = Prelude(owner = id, only = only, namespace = namespace);
         args.add(entry.encode(ctx, d));
         ir.Attribute[1] attrs = [ctx.attribute(d, "prelude", args.slice())];
         assert(unit.graph.refine(ctx, root, op, attrs[..]));
@@ -580,7 +625,7 @@ public struct Symbols: Movable, Sendable {
     public Int intern_module(Self&! self, ir.Context& ctx, Int file, Int? root = null) {
         if self.owners.get(file) is .some(id) { return id$.get(); }
         self.ensure_graph(ctx);
-        guard self.declarations is .some(ref _ unit!) else { assert(false); return -1; }
+        guard self.declarations is .some(ref! unit) else { assert(false); return -1; }
         // 空文件也有模块身份。文件编号可能穿插清单，不能用作用域或首条声明的位置推断。
         _ id = self.modules.len();
         ir.Parameter[3] args = [.integer(id), .integer(file), .integer(root ?? -1)];
@@ -595,7 +640,7 @@ public struct Symbols: Movable, Sendable {
     /// 包根属于源码模块事实。文件身份稳定，即使包清单改变了同一文件的归属。
     public Void update_roots(Self&! self, ir.Context& ctx, Int?[]& roots) {
         assert(roots.length == self.modules.len());
-        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
         _ d = ctx.signature(unit.source_module).dialect;
         for Int i in 0..roots.length {
             _ prior = self.modules.get(i);
@@ -616,10 +661,15 @@ public struct Symbols: Movable, Sendable {
         return self.modules.get(id)[1];
     }
 
-    /// 只访问模块直属的值绑定。重载按首项导出，转发保留目标符号身份。
+    /// 公开接口沿模块别名继续遍历。值重载只取首项，转发保留目标符号身份。
     public Void exported_values(self, ir.Context& ctx, Int owner, list.ArrayList<ir.Symbol>&! out) {
+        self.exported_bindings(ctx, owner, self.scope_at(owner), out);
+        self.exported_bindings(ctx, owner, self.import_scope(ctx, owner), out);
+    }
+
+    Void exported_bindings(self, ir.Context& ctx, Int owner, ir.Symbol? parent, list.ArrayList<ir.Symbol>&! out) {
         guard self.declarations is .some(ref _ unit)
-            && unit.scope(self.bindings$.ref(), self.scope_at(owner)) is .some(block) else { return; }
+            && unit.scope(self.bindings$.ref(), parent) is .some(block) else { return; }
         _ cursor! = unit.graph.first(block);
         while cursor is .some(op) {
             cursor = unit.graph.next(op);
@@ -661,7 +711,7 @@ public struct Symbols: Movable, Sendable {
         ir.Attribute key, Bool exported, ir.Location loc, ir.Symbol? member = null
     ) {
         self.ensure_graph(ctx);
-        guard self.declarations is .some(ref _ unit!) else { assert(false); return false; }
+        guard self.declarations is .some(ref! unit) else { assert(false); return false; }
         _ changed = try index.bind(ctx, unit.graph$.mut_ref(), unit.block, unit.type_binding,
             owner, name, key, exported, loc, member) catch issue { throw issue; };
         unit.publish(ctx, unit.block);
@@ -670,7 +720,7 @@ public struct Symbols: Movable, Sendable {
 
     public ir.Operation? record_extension(Self&! self, ir.Context& ctx, ext.Fact fact, ir.Location loc) {
         self.ensure_graph(ctx);
-        guard self.declarations is .some(ref _ unit!) else { return null; }
+        guard self.declarations is .some(ref! unit) else { return null; }
         _ op = if fact is .conditions(_, _) { unit.conditions } else { unit.extension_binding };
         ir.Attribute[1] attrs = [ext.encode(ctx, ctx.signature(op).dialect, fact)$.some()];
         return unit.append_fact(ctx, op, loc, attrs[..]);
@@ -688,7 +738,7 @@ public struct Symbols: Movable, Sendable {
     public Bool finish_bound(Self&! self, ir.Context& ctx, ir.Operation op, ext.Fact fact) {
         guard self.extension(ctx, op) is .some(work, _) && work is .bound(provider, protocol, _, _)
             && fact is .item_binding(p, q, _) && p == provider && q == protocol
-            && self.declarations is .some(ref _ unit!) else { return false; }
+            && self.declarations is .some(ref! unit) else { return false; }
         _ kind = unit.extension_binding;
         ir.Attribute[1] attrs = [ext.encode(ctx, ctx.signature(kind).dialect, fact)$.some()];
         return unit.graph.refine(ctx, op, kind, attrs[..]);
@@ -698,7 +748,7 @@ public struct Symbols: Movable, Sendable {
         Self&! self, ir.Context& ctx, ir.Attribute decl, ir.Attribute clauses, ir.Location loc
     ) {
         self.ensure_graph(ctx);
-        guard self.declarations is .some(ref _ unit!) else { return null; }
+        guard self.declarations is .some(ref! unit) else { return null; }
         ir.Attribute[2] attrs = [decl, clauses];
         return unit.append_fact(ctx, unit.condition_request, loc, attrs[..]);
     }
@@ -715,7 +765,7 @@ public struct Symbols: Movable, Sendable {
 
     public Bool finish_conditions(Self&! self, ir.Context& ctx, ir.Operation op, ext.Fact fact) {
         guard fact is .conditions(key, tests) && self.conditions(ctx, op) is .some(work)
-            && work.declaration == key && self.declarations is .some(ref _ unit!) else { return false; }
+            && work.declaration == key && self.declarations is .some(ref! unit) else { return false; }
         ir.Attribute[1] attrs = [tests.encode(ctx, ctx.signature(unit.conditions).dialect, key)];
         return unit.graph.refine(ctx, op, unit.conditions, attrs[..]);
     }
@@ -771,7 +821,7 @@ public struct Symbols: Movable, Sendable {
 
     Void store(Self&! self, ir.Context& ctx, ir.Symbol symbol, Binding value) {
         _ source = self.file_at(value.owner);
-        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
         _ decoded = unit.store(ctx, self.bindings$.ref(), symbol, value, source);
         self.bindings.set(symbol.index, decoded);
     }
@@ -785,7 +835,7 @@ public struct Symbols: Movable, Sendable {
     public constraints.Formals? rebuild(
         Self&! self, ir.Context& ctx, list.ArrayList<nominal.Header>&! types
     ) {
-        guard self.declarations is .some(ref _ unit!) else {
+        guard self.declarations is .some(ref! unit) else {
             assert(self.bindings.empty());
             return constraints.Formals();
         }
@@ -986,7 +1036,10 @@ public struct Symbols: Movable, Sendable {
                 forwards.existing.add(symbol);
                 continue;
             }
-            if (value.module_index == null) { return false; }
+            if (value.module_index == null) {
+                if (symbol == self.import_scope(ctx, value.owner)) { continue; }
+                return false;
+            }
             if (edit is .fixed || value.module_scope) { continue; }
             forwards.existing.add(symbol);
             if (replace_all) { continue; }
@@ -1032,38 +1085,12 @@ public struct Symbols: Movable, Sendable {
             catch issue { return false; };
     }
 
-    Void write_import(
-        Self&! self, ir.Context& ctx, ir.Operation? slot, Import? next
-    ) {
-        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
-        if next is .some(item) {
-            _ kind = unit.extension_binding;
-            _ fact = ext.Fact.edge(item.owner, item.target, item.binding.exported, item.binding.flatten(ctx));
-            ir.Attribute[1] attrs = [ext.encode(ctx, ctx.signature(kind).dialect, fact)$.some()];
-            if slot is .some(op) {
-                _ loc = unit.graph.location(op);
-                if (unit.graph.name(op) == kind && unit.graph.attrs(op)[0] == attrs[0]
-                    && loc.source == item.binding.location.source && loc.start == item.binding.location.start
-                    && loc.length == item.binding.location.length) { return; }
-                assert(unit.graph.refine(ctx, op, kind, attrs[..]));
-                unit.graph.set_location(op, item.binding.location);
-            } else {
-                ir.Value[0] empty = [];
-                unit.graph.append(ctx, unit.block, kind, empty[..], item.binding.location, attrs[..]);
-            }
-        } else {
-            if (unit.graph.name(slot$.some()) == unit.vacant_edge) { return; }
-            ir.Attribute[0] empty = [];
-            assert(unit.graph.refine(ctx, slot$.some(), unit.vacant_edge, empty[..]));
-        }
-    }
-
     public Void write_edge(Self&! self, ir.Context& ctx, Import? next, ForwardEdits&! forwards) {
         _ dirty! = map.WyHashMap<Int, Bool>();
         _ blocks! = list.ArrayList<ir.Block>();
         self.withdraw(ctx, forwards, dirty$.mut_ref(), blocks$.mut_ref());
-        self.write_import(ctx, forwards.edge_slot, next);
-        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
+        unit.write_import(ctx, forwards.edge_slot, next);
         if (!dirty.has(unit.block.index)) { blocks.add(unit.block); dirty.set(unit.block.index, true); }
         self.forward_updates(ctx, forwards, dirty$.mut_ref(), blocks$.mut_ref());
     }
@@ -1077,17 +1104,17 @@ public struct Symbols: Movable, Sendable {
         _ dirty! = map.WyHashMap<Int, Bool>();
         _ blocks! = list.ArrayList<ir.Block>();
         self.withdraw(ctx, forwards, dirty$.mut_ref(), blocks$.mut_ref());
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
         if imports is .some(batch) {
             _ count = forwards.edge_slots.len();
             for Int i in 0..count {
                 Import? next = if i < batch.length { batch[i] } else { null };
-                self.write_import(ctx, forwards.edge_slots.get(i), next);
+                unit.write_import(ctx, forwards.edge_slots.get(i), next);
             }
             if (count < batch.length) {
-                for Int i in count..batch.length { self.write_import(ctx, null, batch[i]); }
+                for Int i in count..batch.length { unit.write_import(ctx, null, batch[i]); }
             }
         }
-        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
         if (forwards.types.rewrite) {
             forwards.types.write(ctx, unit.graph$.mut_ref(), unit.block, unit.type_binding, unit.vacant_type, types);
         }
@@ -1154,7 +1181,10 @@ public struct Symbols: Movable, Sendable {
         Self&! self, ir.Context& ctx, ForwardEdits&! forwards,
         map.WyHashMap<Int, Bool>&! dirty, list.ArrayList<ir.Block>&! blocks
     ) {
-        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
+        for pair in forwards.additions.slice() {
+            if (pair[1].module_index != null) { self.ensure_import_scope(ctx, pair[1].owner); }
+        }
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
         for symbol in forwards.existing.slice() {
             _ op = unit.graph.operation(self.bindings.get(symbol.index)$.some().operation);
             self.bindings.set(symbol.index, null);
@@ -1170,7 +1200,7 @@ public struct Symbols: Movable, Sendable {
         Self&! self, ir.Context& ctx, ForwardEdits&! forwards,
         map.WyHashMap<Int, Bool>&! dirty, list.ArrayList<ir.Block>&! blocks
     ) {
-        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
         _ d = ctx.signature(unit.binding).dialect;
         for addition in forwards.additions.slice() {
             _ symbol = addition[0];
@@ -1202,6 +1232,14 @@ public struct Symbols: Movable, Sendable {
 
     public ir.Symbol? last_requirement(self, ir.Symbol parent) { return self.functions.last(parent); }
 
+    /// 具体实例沿实例键读取原始声明。局部生成的函数没有独立的源码声明头。
+    @life(return: self)
+    public Header&? origin(self, ir.Context& ctx, ir.Symbol symbol) {
+        if parametric.Application.from_symbol(ctx, symbol) is .some(app)
+            && parametric.owner(ctx, app.declaration) is .some(owner) { return self.header(owner); }
+        return self.header(symbol);
+    }
+
     public Header&? header(self, ir.Symbol symbol) {
         guard symbol.index < self.bindings.len() && self.bindings.get(symbol.index) is .some(slot)
             && slot.header >= 0 else { return null; }
@@ -1226,14 +1264,14 @@ public struct Symbols: Movable, Sendable {
 
     Void insert_parameter(Self&! self, ir.Context& ctx, ir.Symbol symbol, Int owner, ir.Attribute? fact) {
         self.ensure_graph(ctx);
-        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
+        _ loc = ir.Location(source = self.file_at(owner), start = 0, length = 0);
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
         while self.bindings.len() <= symbol.index { self.bindings.add(null); }
         assert(self.bindings.get(symbol.index) == null);
         _ value = Binding(owner = owner, exported = false, module_index = null);
         _ attr = value.encode(ctx, ctx.signature(unit.parameter).dialect, symbol, unit.builtin);
         ir.Attribute[2] attrs = [attr, fact ?? attr];
         _ count = if fact == null { 1 } else { 2 };
-        _ loc = ir.Location(source = self.file_at(owner), start = 0, length = 0);
         _ op = unit.append(ctx, self.bindings$.ref(), symbol, unit.parameter,
             loc, attrs[..count]);
         self.bindings.set(symbol.index, Slot(operation = op.index, value = value));
@@ -1252,7 +1290,7 @@ public struct Symbols: Movable, Sendable {
         Self&! self, ir.Context& ctx, constraints.Formals&! formals, ir.Symbol symbol, constraints.Bounds bounds
     ) {
         guard bounds.encode(ctx) is .some(fact) else { return; }
-        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
         _ op = unit.graph.operation(self.bindings.get(symbol.index)$.some().operation);
         assert(unit.graph.name(op) == unit.parameter && unit.graph.attrs(op).length == 1);
         ir.Attribute[2] attrs = [unit.graph.attrs(op)[0], fact];
@@ -1279,7 +1317,7 @@ public struct Symbols: Movable, Sendable {
         Self&! self, ir.Context& ctx, constraints.Formals&! formals, ir.Symbol symbol, constraints.Associated slots
     ) {
         guard symbol.index < self.bindings.len() && self.bindings.get(symbol.index) is .some(binding)
-            && self.declarations is .some(ref _ unit!) else { return false; }
+            && self.declarations is .some(ref! unit) else { return false; }
         _ op = unit.graph.operation(binding.operation);
         if (unit.graph.name(op) != unit.parameter) { return false; }
         _ old = unit.graph.attrs(op);
@@ -1305,7 +1343,7 @@ public struct Symbols: Movable, Sendable {
 
     public issues.Issue? bind_function(Self&! self, ir.Context& ctx, Header header, ir.Attribute[]& syntax) {
         self.ensure_graph(ctx);
-        guard self.declarations is .some(ref _ unit!) else { assert(false); return null; }
+        guard self.declarations is .some(ref! unit) else { assert(false); return null; }
         _ symbol = header.symbol;
         while self.bindings.len() <= symbol.index { self.bindings.add(null); }
         assert(self.bindings.get(symbol.index) == null && header.index == self.functions.items.len());
@@ -1322,7 +1360,7 @@ public struct Symbols: Movable, Sendable {
     public Void complete_nominal(
         Self&! self, ir.Context& ctx, ir.Symbol symbol, ir.Attribute? generic, constraints.Bounds traits
     ) {
-        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
         _ op = unit.graph.operation(self.bindings.get(symbol.index)$.some().operation);
         assert(unit.graph.name(op) == unit.nominal_header);
         _ old = unit.graph.attrs(op)[1];
@@ -1337,7 +1375,7 @@ public struct Symbols: Movable, Sendable {
     }
 
     Void update_header(Self&! self, ir.Context& ctx, Header header) {
-        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
         _ slot = self.bindings.get(header.symbol.index)$.some();
         _ attr = header.metadata(ctx, ctx.signature(unit.function_header).dialect);
         unit.replace(ctx, unit.graph.operation(slot.operation), 1, attr);
@@ -1371,7 +1409,7 @@ public struct Symbols: Movable, Sendable {
 
     /// 改写全部声明后才发布作用域索引。按原位置取得的槽位不依赖改名顺序。
     public Void revise_functions(Self&! self, ir.Context& ctx, headers.Change[]& changes) {
-        guard self.declarations is .some(ref _ unit!) else { assert(false); return; }
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
         _ d = ctx.signature(unit.function_header).dialect;
         _ moved! = list.ArrayList<(ir.Symbol, Slot)>();
         for change in changes {
@@ -1420,10 +1458,13 @@ public struct Symbols: Movable, Sendable {
 
     /// 声明操作决定名字是否存在。重载的后续项只能沿首项的重载链访问。
     public ir.Symbol? definition(self, ir.Context& ctx, ir.Symbol? scope, UInt8[]& name) {
-        ir.Symbol? parent! = scope;
-        if scope is .some(alias_id) && self.module_of(alias_id) is .some(module_id) {
-            parent = self.scope_at(module_id);
-        }
+        Int? owner = if scope is .some(symbol) { self.module_of(symbol) } else { 0 };
+        guard owner is .some(id) else { return self.direct(ctx, scope, name); }
+        if self.direct(ctx, self.scope_at(id), name) is .some(value) { return value; }
+        return self.direct(ctx, self.import_scope(ctx, id), name);
+    }
+
+    public ir.Symbol? direct(self, ir.Context& ctx, ir.Symbol? parent, UInt8[]& name) {
         guard self.find(ctx, parent, name) is .some(symbol)
             && !self.bindings.get(symbol.index)$.some().secondary else { return null; }
         return symbol;
@@ -1478,7 +1519,7 @@ public struct Symbols: Movable, Sendable {
             return symbol;
         }
         self.ensure_graph(ctx);
-        guard self.declarations is .some(ref _ unit!) else { assert(false); return null; }
+        guard self.declarations is .some(ref! unit) else { assert(false); return null; }
         _ value = Binding(owner = owner, exported = false, module_index = null, namespace_member = nested);
         _ d = ctx.signature(unit.nominal_header).dialect;
         _ attrs! = small.SmallVector<ir.Attribute>();
@@ -1563,11 +1604,14 @@ public struct Symbols: Movable, Sendable {
             module_index = module_index, original = original, namespace_member = true));
     }
 
-    public Void forward(Self&! self, ir.Context& ctx, ir.Symbol symbol, Int owner, Bool exported, ir.Symbol target) {
+    public Void forward(
+        Self&! self, ir.Context& ctx, ir.Symbol symbol, Int owner, Bool exported, ir.Symbol target,
+        Bool namespace_member = false
+    ) {
         _ original = self.original(target);
         _ module_index = self.module_of(original);
         self.insert(ctx, symbol, Binding(owner = owner, exported = exported,
-            module_index = module_index, original = original));
+            module_index = module_index, original = original, namespace_member = namespace_member));
     }
 
     public ir.Symbol original(self, ir.Symbol symbol) {
@@ -1580,9 +1624,28 @@ public struct Symbols: Movable, Sendable {
         return null;
     }
 
-    public Lookup in_module(self, ir.Context& ctx, Int owner, UInt8[]& name, Bool external) {
+    public Lookup in_module(self, ir.Context& ctx, Int owner, UInt8[]& name, Bool external, Bool qualifier = false) {
         Int? requester = if external { null } else { owner };
-        return self.lookup(ctx, self.scopes.get(owner), name, requester);
+        if (qualifier) {
+            _ found = self.lookup(ctx, self.import_scope(ctx, owner), name, requester);
+            if (!(found is .missing)) { return found; }
+            if !external && self.implicit_namespace(ctx, name) is .some(symbol) { return .found(symbol); }
+        }
+        _ local = self.lookup(ctx, self.scopes.get(owner), name, requester);
+        if !external && !qualifier && local is .missing && self.implicit_namespace(ctx, name) is .some(symbol) {
+            return .found(symbol);
+        }
+        return local;
+    }
+
+    /// 只有路径首段可以使用隐式模块，不能通过别的文件间接访问其隐式名字。
+    public ir.Symbol? implicit_namespace(self, ir.Context& ctx, UInt8[]& name) {
+        for entry in self.prelude.slice() {
+            if entry.namespace && entry.only is .some(label) && string.equal(ctx.attribute_name(label), name) {
+                return self.scope_at(entry.owner);
+            }
+        }
+        return null;
     }
 
     public Void append_overload(Self&! self, ir.Context& ctx, ir.Symbol tail, ir.Symbol symbol) {
@@ -1626,9 +1689,10 @@ public struct Symbols: Movable, Sendable {
             guard self.bindings.get(i) is .some(slot) else { continue; }
             _ entry = slot.value;
             _ symbol = ir.Symbol(index = i);
-            if (entry.exported && visible.get(entry.owner) && ctx.scope(symbol) == self.scopes.get(entry.owner)) {
-                result.add(symbol);
-            }
+            if (!entry.exported || !visible.get(entry.owner)) { continue; }
+            ir.Symbol? parent = if entry.module_index != null { self.import_scope(ctx, entry.owner) }
+                else { self.scope_at(entry.owner) };
+            if (ctx.scope(symbol) == parent) { result.add(symbol); }
         }
     }
 

@@ -39,8 +39,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, help="上一批 syntax.log")
     args = parser.parse_args()
-    build = Path(os.environ.get("BUILD_DIR", "build/rebuild-0.7/dev"))
-    compiler = build / "bin/jiangc"
+    build = Path(os.environ.get("BUILD_DIR", "build"))
+    compiler = Path(os.environ.get("JIANGC", build / "bin/jiangc.next"))
     log = build / "syntax.log"
     jobs = int(os.environ.get("TEST_JOBS", "6"))
     previous = set()

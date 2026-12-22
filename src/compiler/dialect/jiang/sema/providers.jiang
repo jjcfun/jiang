@@ -13,6 +13,7 @@ alias string = import "../../../support/string.jiang";
 alias extensions = import "./extensions.jiang";
 alias params = import "./parameters.jiang";
 alias captures = import "./inference.jiang";
+alias closure = import "./captures.jiang";
 alias requirements = import "./requirements.jiang";
 alias operators = import "./operators.jiang";
 alias patterns = import "./patterns.jiang";
@@ -49,13 +50,22 @@ public Bool match_type(
     }
     // 指针元素参与类型推导，但不向外层调用贡献借用槽。只有最外层实参可收窄写权限。
     if mem.Pointer.decode(ctx, pattern) is .some(ptr) && ptr.annotation == null {
-        guard mem.Pointer.decode(ctx, actual) is .some(value) && value.annotation == null
+        // 只有调用的最外层实参可投影存储地址，绑定元素后由调用方检查借用。
+        guard mem.Pointer.decode(ctx, actual) is .some(value)
+            && (value.annotation == null || defer_contract && loan_types.logical_storage(ctx, value))
             && (ptr.writable == value.writable || defer_contract && !ptr.writable) else { return false; }
         return match_type(ctx, inference, ptr.element, value.element);
+    }
+    // 闭包只按公开回调推导。环境和清理入口不属于调用方提供的类型参数。
+    if closure.callable_once(ctx, pattern) is .some(once) {
+        guard closure.callable_once(ctx, actual) == once && closure.pointer_type(ctx, pattern) is .some(a)
+            && closure.pointer_type(ctx, actual) is .some(b) else { return false; }
+        return match_type(ctx, inference, a, b, defer_contract);
     }
     if (func.is_pointer(ctx, pattern)) {
         _ n = func.arity(ctx, pattern);
         if (!func.is_pointer(ctx, actual) || n != func.arity(ctx, actual)
+            || func.is_async(ctx, pattern) != func.is_async(ctx, actual)
             || func.requires_unsafe(ctx, pattern) != func.requires_unsafe(ctx, actual)
             || !defer_contract && func.contract(ctx, pattern) != func.contract(ctx, actual)) { return false; }
         for Int i in 0..n + 1 {
@@ -100,8 +110,7 @@ public Bool match_type(
         }
         return true;
     }
-    if aggregate.tuple_size(ctx, pattern) is .some(n) {
-        if (aggregate.tuple_size(ctx, actual) != n) { return false; }
+    if shapes.structural_count(ctx, pattern, actual) is .some(n) {
         for Int i in 0..n {
             _ a = aggregate.element(ctx, pattern, i)$.some();
             _ b = aggregate.element(ctx, actual, i)$.some();
@@ -250,7 +259,7 @@ public struct Group: Copyable, Sendable {
 
 struct Goal: Copyable {
     ir.Type t;
-    ir.Symbol trait_symbol;
+    ir.Parameter term;
 }
 
 enum Status { valid, missing, ambiguous, cycle }
@@ -283,6 +292,7 @@ public struct Table: Movable, Sendable {
         return bounds.projections.bind(ctx, formal, element);
     }
 
+    public ir.Symbol? equatable! = null;
     public ir.Symbol? sequence! = null;
     public ir.Symbol? iterator! = null;
 
@@ -295,6 +305,7 @@ public struct Table: Movable, Sendable {
     public Bool restore(Self&! self, ir.Context& ctx, Fact[]& facts, Int scopes) {
         self.unresolved.clear();
         self.sendable = null;
+        self.equatable = null;
         self.sequence = null;
         self.iterator = null;
         self.contiguous = null;
@@ -407,7 +418,7 @@ public struct Table: Movable, Sendable {
         list.ArrayList<Goal>&! active, list.ArrayList<ir.Parameter>&! evidence
     ) {
         for prior in active.slice() {
-            if (prior.t == goal.t && prior.trait_symbol == goal.trait_symbol) { return .cycle; }
+            if (prior.t == goal.t && prior.term == goal.term) { return .cycle; }
         }
         _ candidates! = list.ArrayList<ir.Symbol>();
         self.visible(ctx, goal.t, owner, candidates$.mut_ref());
@@ -417,11 +428,19 @@ public struct Table: Movable, Sendable {
             _ chosen! = list.ArrayList<ir.Parameter>();
             for scope in candidates.slice() {
                 _ group = self.groups.get(scope.index)$.some()$.get();
-                if ((group.generic == null) != (tier == 0)
-                    || !constraints.contains(ctx, group.traits.named, .symbol_ref(goal.trait_symbol))) { continue; }
+                if ((group.generic == null) != (tier == 0) || group.traits.named == null) { continue; }
+                _ specialize = group.generic != null && goal.term is .attribute(_);
+                if (!specialize && !constraints.contains(ctx, group.traits.named, goal.term)) { continue; }
                 _ nested! = list.ArrayList<ir.Parameter>();
                 if (group.generic != null) {
                     guard group.match_receiver(ctx, goal.t) is .some(binding) else { continue; }
+                    if (specialize) {
+                        _ terms! = group.traits;
+                        _ replacements! = list.ArrayList<ir.Replacement>();
+                        binding.replacements(ctx, replacements$.mut_ref());
+                        terms.substitute(ctx, replacements.slice());
+                        if (!constraints.contains(ctx, terms.named, goal.term)) { continue; }
+                    }
                     active.add(goal);
                     _ status = self.validate(ctx, layouts, owner, binding, false, active, nested$.mut_ref());
                     active.pop();
@@ -435,7 +454,7 @@ public struct Table: Movable, Sendable {
             }
             if winner is .some(symbol) {
                 evidence.add(.type_ref(goal.t));
-                evidence.add(.symbol_ref(goal.trait_symbol));
+                evidence.add(.symbol_ref(constraints.trait_symbol(ctx, goal.term)$.some()));
                 evidence.add(.symbol_ref(symbol));
                 for item in chosen.slice() { evidence.add(item); }
                 return .valid;
@@ -445,40 +464,47 @@ public struct Table: Movable, Sendable {
     }
 
     /// 仅在检查实现声明时展开名义类型本身。其字段和调用点都必须使用可见的实现。
-    Status sendable_fields(
+    (Status, Int?) sendable_fields(
         self, ir.Context& ctx, shapes.Table& layouts, Int owner, Goal goal,
         list.ArrayList<Goal>&! active, list.ArrayList<ir.Parameter>&! evidence
     ) {
         _ parts! = list.ArrayList<ir.Type>();
         _ unit = ctx.intern_type(func.dialect(ctx), "unit");
-        if (!constraints.sendable_parts(ctx, goal.t, unit, parts$.mut_ref())) { return .missing; }
-        Int cursor! = 0;
-        while cursor < parts.len() {
-            _ t = parts.get(cursor);
-            cursor += 1;
-            _ actual = layouts.capabilities(ctx, t);
-            if (constraints.contains(ctx, actual.named, .symbol_ref(goal.trait_symbol))) { continue; }
-            if (parametric.parameter_symbol(ctx, t) != null) { return .missing; }
-            if (operators.is_character(ctx, t)) { continue; }
-            if (aggregate.identity(ctx, t) == null && aggregate.tag_of(ctx, t) == null
-                && constraints.sendable_parts(ctx, t, unit, parts$.mut_ref())) { continue; }
-            _ nested = Goal(t = t, trait_symbol = goal.trait_symbol);
-            _ status = self.select(ctx, layouts, owner, nested, active, evidence);
-            if (status != .valid) { return status; }
+        Int? whole = null;
+        if (!constraints.sendable_parts(ctx, goal.t, unit, parts$.mut_ref())) { return (Status.missing, whole); }
+        // 先检查每个直接组成项和它追加到队尾的子项。嵌套失败仍归属原字段，不另建来源表。
+        _ count = parts.len();
+        for Int field in 0..count {
+            Int? position = field;
+            Int cursor! = field;
+            while cursor < parts.len() {
+                _ t = parts.get(cursor);
+                cursor = if cursor == field { parts.len() } else { cursor + 1 };
+                _ actual = layouts.capabilities(ctx, t);
+                if (constraints.contains(ctx, actual.named, goal.term)) { continue; }
+                if (parametric.parameter_symbol(ctx, t) != null) { return (Status.missing, position); }
+                if (operators.is_character(ctx, t)) { continue; }
+                if (aggregate.identity(ctx, t) == null && aggregate.tag_of(ctx, t) == null
+                    && constraints.sendable_parts(ctx, t, unit, parts$.mut_ref())) { continue; }
+                _ nested = Goal(t = t, term = goal.term);
+                _ status = self.select(ctx, layouts, owner, nested, active, evidence);
+                if (status != .valid) { return (status, position); }
+            }
         }
-        return .valid;
+        return (Status.valid, whole);
     }
 
-    public Bool valid_transfer(
+    public (Bool, Int?) check_transfer(
         self, ir.Context& ctx, shapes.Table& layouts, Int owner, ir.Type t, ir.Attribute? traits
     ) {
         guard self.sendable is .some(symbol) && constraints.contains(ctx, traits, .symbol_ref(symbol))
-            else { return true; }
+            else { Int? whole = null; return (true, whole); }
         _ active! = list.ArrayList<Goal>();
         _ evidence! = list.ArrayList<ir.Parameter>();
-        _ goal = Goal(t = t, trait_symbol = symbol);
+        _ goal = Goal(t = t, term = .symbol_ref(symbol));
         active.add(goal);
-        return self.sendable_fields(ctx, layouts, owner, goal, active$.mut_ref(), evidence$.mut_ref()) == .valid;
+        _ result = self.sendable_fields(ctx, layouts, owner, goal, active$.mut_ref(), evidence$.mut_ref());
+        return (result[0] == .valid, result[1]);
     }
 
     Status complete(
@@ -492,12 +518,11 @@ public struct Table: Movable, Sendable {
             guard terms is .some(set) else { continue; }
             _ count = ctx.arguments(set).length;
             for Int j in 0..count {
-                guard ctx.arguments(set)[j] is .symbol_ref(trait_symbol) else { continue; }
-                if (constraints.contains(ctx, actual.named, .symbol_ref(trait_symbol))) {
+                _ term = ctx.arguments(set)[j];
+                _ trait_symbol = constraints.trait_symbol(ctx, term)$.some();
+                if (constraints.contains(ctx, actual.named, term)) {
                     if (direction != 0) { continue; }
-                    ir.Symbol? source! = aggregate.identity(ctx, t);
-                    if aggregate.tag_of(ctx, t) is .some(tag) { source = tag.symbol; }
-                    guard source is .some(record) else { continue; }
+                    guard aggregate.nominal_symbol(ctx, t) is .some(record) else { continue; }
                     if (direct) {
                         evidence.add(.type_ref(t));
                         evidence.add(.symbol_ref(trait_symbol));
@@ -505,22 +530,22 @@ public struct Table: Movable, Sendable {
                     } else { self.inherit_evidence(ctx, record, trait_symbol, evidence); }
                     continue;
                 }
-                _ goal = Goal(t = t, trait_symbol = trait_symbol);
+                _ goal = Goal(t = t, term = term);
                 if (trait_symbol == self.contiguous && params.contiguous_element(ctx, t) is .some(element)) {
                     if (!self.bind_element(ctx, element, actual$.mut_ref())) { return .missing; }
-                    actual.declare(ctx, trait_symbol, true);
+                    actual.declare(ctx, term, true);
                     continue;
                 }
                 if (trait_symbol == self.sendable && operators.is_character(ctx, t)) {
-                    actual.declare(ctx, trait_symbol, true);
+                    actual.declare(ctx, term, true);
                     continue;
                 }
                 if (trait_symbol == self.sendable && aggregate.identity(ctx, t) == null
                     && aggregate.tag_of(ctx, t) == null) {
                     _ begin = evidence.len();
-                    _ checked = self.sendable_fields(ctx, layouts, owner, goal, active, evidence);
+                    _ checked = self.sendable_fields(ctx, layouts, owner, goal, active, evidence)[0];
                     if (checked == .valid) {
-                        actual.declare(ctx, trait_symbol, true);
+                        actual.declare(ctx, term, true);
                         continue;
                     }
                     while evidence.len() > begin { evidence.pop(); }
@@ -530,7 +555,7 @@ public struct Table: Movable, Sendable {
                 _ status = self.select(ctx, layouts, owner, goal, active, evidence);
                 if (status == .cycle || status == .ambiguous) { return status; }
                 if (status == .valid) {
-                    actual.declare(ctx, trait_symbol, true);
+                    actual.declare(ctx, term, true);
                     guard evidence.get(start + 2) is .symbol_ref(provider) else { return .missing; }
                     if (!direct) { self.inherit_evidence(ctx, provider, trait_symbol, evidence); }
                     _ group = self.groups.get(provider.index)$.some()$.get();
@@ -575,10 +600,10 @@ public struct Table: Movable, Sendable {
             guard ctx.arguments(app.declaration)[i + 1] is .symbol_ref(formal)
                 && app.argument(ctx, i) is .type_ref(t) else { return .missing; }
             _ required! = layouts.formals.bounds(ctx, formal);
-            if (required.projections.attribute() != null) {
+            if (required.dependent(ctx)) {
                 _ replacements! = list.ArrayList<ir.Replacement>();
                 binding.replacements(ctx, replacements$.mut_ref());
-                required.projections.substitute(ctx, replacements.slice());
+                required.substitute(ctx, replacements.slice());
             }
             _ actual! = layouts.capabilities(ctx, t);
             _ status = self.complete(ctx, layouts, owner, t, required, actual$.mut_ref(), active, evidence);
@@ -627,13 +652,10 @@ Void associated_choices(
             && ctx.arguments(app.declaration)[i + 1] is .symbol_ref(formal)
             && formals.bounds(ctx, formal).named is .some(traits) else { continue; }
         for arg in ctx.arguments(traits) {
-            guard arg is .symbol_ref(parent) else { continue; }
+            _ parent = constraints.trait_symbol(ctx, arg)$.some();
             ir.Symbol? scope! = binding.provider(ctx, t, parent);
             if (scope == null) { scope = outer.provider(ctx, t, parent); }
-            if (scope == null) {
-                scope = aggregate.identity(ctx, t);
-                if aggregate.tag_of(ctx, t) is .some(tag) { scope = tag.symbol; }
-            }
+            if (scope == null) { scope = aggregate.nominal_symbol(ctx, t); }
             if scope is .some(provider) { groups.inherit_evidence(ctx, provider, parent, choices); }
         }
     }

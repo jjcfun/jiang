@@ -3,7 +3,9 @@
     同一份共享引用同时提供声明图和签名请求。等待者保留私有函数体，发布者在另一执行域更新声明。
 #end
 alias ir = import "../../../../../src/compiler/ir";
+alias list = import "../../../../../src/compiler/support/list.jiang";
 alias domains = import "../../../../../src/compiler/support/domains.jiang";
+import std;
 
 struct Declarations: Movable, Sendable {
     Mutex<ir.Body>^ graph;
@@ -13,16 +15,27 @@ struct Declarations: Movable, Sendable {
         return self.graph.with_lock<ir.Attribute>({ body => body.attrs(body.root())[0] });
     }
 
-    Bool publish(self, ir.Context& ctx, ir.RequestAttempt owner, ir.Attribute signature) {
-        return self.requests.commit(owner, signature, { [ref self, ctx, owner, signature] key =>
+    Bool publish(self, ir.Context& ctx, ir.RequestAttempt owner, ir.Attribute signature,
+        ir.RequestObservation[]&? inputs = null, std.Atomic<Bool>&? written = null
+    ) {
+        return self.requests.commit_scoped(owner, signature, { [ref self, ctx, owner, signature, written] key, publish =>
             // 可以重新访问请求表，但即使持有同一份凭据也不能中途取消提交。
             assert(self.requests.try_request(key) is .busy);
             assert(!self.requests.finish(owner, null));
-            self.graph.with_lock<Bool>({ [ctx, key, signature] body =>
+            self.graph.with_lock<Void>({ [ctx, key, signature, written, publish] body =>
+                _ root = body.root();
                 ir.Attribute[1] attrs = [signature];
-                body.attrs(body.root())[0] == key && body.refine(ctx, body.root(), body.name(body.root()), attrs[..])
-            })
-        });
+                if (body.attrs(root)[0] != key || !body.refine(ctx, root, body.name(root), attrs[..])) { return; }
+                if written is .some(gate) {
+                    gate.set(true);
+                    while gate.get() {}
+                }
+                if (!publish()) {
+                    ir.Attribute[1] prior = [key];
+                    assert(body.refine(ctx, root, body.name(root), prior[..]));
+                }
+            });
+        }, inputs);
     }
 
     async Bool resolve(self, ir.Context& ctx, ir.Body&! call, ir.RequestAttempt caller) {
@@ -45,7 +58,7 @@ async Bool check_call(Declarations& declarations, ir.Context& ctx, ir.OperationN
 
 // 无效凭据必须在进入回调前被拒绝，即使另一张表使用相同的属性编号和尝试编号。
 Bool rejected(ir.RequestManager& table, ir.RequestAttempt ticket, ir.Attribute signature) {
-    return !table.commit(ticket, signature, { key => assert(false); false });
+    return !table.commit_scoped(ticket, signature, { key, publish => assert(false); });
 }
 
 async Int rejected_commit(ir.Attribute key, ir.Attribute signature) {
@@ -56,19 +69,62 @@ async Int rejected_commit(ir.Attribute key, ir.Attribute signature) {
     assert(rejected(table$.ref(), foreign, signature));
     assert(other.finish(foreign, null));
     Task<Bool> reader = Task { [ref table, key] => table.observe(key) is .failed };
-    assert(!table.commit(ticket, signature, { [ref table, ticket, signature] current =>
+    assert(!table.commit_scoped(ticket, signature, { [ref table, ticket, signature] current, publish =>
         assert(rejected(table, ticket, signature));
-        false
     }));
     assert(reader.await());
     assert(table.observe(key) is .missing);
     guard table.try_request(key) is .produce(retry) else { return 3; }
     assert(rejected(table$.ref(), ticket, signature));
-    assert(table.commit(retry, signature, { [key] current => current == key }));
+    assert(table.commit_scoped(retry, signature, { [key] current, publish =>
+        assert(current == key && publish());
+    }));
     assert(rejected(table$.ref(), retry, signature));
     guard table.observe(key) is .ready(found) else { return 4; }
     assert(found == signature);
     return 0;
+}
+
+/// 撤回恰好发生在图写入和发布之间。更新者取消也必须恢复原声明，再允许等值重发。
+async Bool invalidate_declaration(ir.Context& ctx, ir.OperationName decl, ir.Attribute input,
+    ir.Attribute key, ir.Attribute signature, Bool cancel
+) {
+    ir.Attribute[1] attrs = [key];
+    _ graph = ir.Body.create(ctx, decl, ir.Location(source = 2, start = 0, length = 1), attrs[..]);
+    _ state = Declarations(graph = new Mutex<ir.Body>(graph));
+    _ read = state.requests.read(input, input)$.some();
+    guard state.requests.try_request(key) is .produce(old) else { return false; }
+    _ written = std.Atomic<Bool>(false);
+    Task<Bool> writer = Task(domain = domains.worker) { [ref state, ctx, old, signature, read, ref written] =>
+        ir.RequestObservation[1] inputs = [read];
+        state.publish(ctx, old, signature, inputs[..], written)
+    };
+    while !written.get() {}
+    Task<Bool> update = Task { [ref state, input, key] =>
+        ir.Attribute[1] changed = [input];
+        state.requests.update(changed[..], { [state, key] => state.lookup() == key })
+    };
+    assert(state.requests.waiter_count(key) == 1);
+    if (cancel) {
+        update.cancel_and_await();
+        written.set(false);
+    } else {
+        written.set(false);
+        assert(update.await());
+    }
+    assert(!writer.await() && state.lookup() == key && state.requests.read(key) == null);
+    _ fresh = state.requests.read(input, input)$.some();
+    assert(!state.requests.current(read) && fresh.value == read.value);
+    _ edges! = list.ArrayList<ir.Attribute>();
+    assert(state.requests.related(fresh, true, edges$.mut_ref()) && edges.empty());
+    guard state.requests.try_request(key) is .produce(next) else { return false; }
+    ir.RequestObservation[1] inputs = [fresh];
+    assert(state.publish(ctx, next, signature, inputs[..]));
+    assert(!state.publish(ctx, old, input) && state.lookup() == signature);
+    _ current = state.requests.read(key)$.some();
+    assert(state.requests.related(fresh, true, edges$.mut_ref()) && edges.len() == 1 && edges.get(0) == key);
+    assert(state.requests.related(current, false, edges$.mut_ref()) && edges.len() == 1 && edges.get(0) == input);
+    return state.requests.completed(key) == signature && state.requests.waiter_count(key) == 0;
 }
 
 async Int run() {
@@ -82,6 +138,8 @@ async Int run() {
     _ key = ctx.attribute(d, "bar", args[..]);
     _ signature = ctx.attribute(d, "signature", args[..]);
     assert(rejected_commit(key, signature) == 0);
+    assert(invalidate_declaration(ctx$.ref(), decl, parent, key, signature, false));
+    assert(invalidate_declaration(ctx$.ref(), decl, parent, key, signature, true));
     ir.Attribute[1] attrs = [key];
     _ graph = ir.Body.create(ctx$.ref(), decl, ir.Location(source = 2, start = 0, length = 1), attrs[..]);
     _ state = Declarations(graph = new Mutex<ir.Body>(graph));

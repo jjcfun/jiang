@@ -1,0 +1,676 @@
+#doc(module)
+    调度已检查的求值区域。嵌套请求按需暂停和恢复，共享可达实例，只有闭合的 IR 属性可以跨请求复用。
+#end
+
+import std;
+alias sema = import "../dialect/jiang/sema";
+alias ir = import "../ir";
+alias mem = import "../dialect/core/mem";
+alias aggregate = import "../dialect/core/aggregate";
+alias arith = import "../dialect/core/arith";
+alias func = import "../dialect/core/func";
+alias diagnostic = import "../diagnostic.jiang";
+alias list = import "../support/list.jiang";
+alias map = import "../support/map.jiang";
+alias cleanup = import "./cleanup.jiang";
+alias place = import "../dialect/jiang/place";
+alias convert = import "./convert.jiang";
+alias data_ir = import "./constant_data.jiang";
+alias evaluate = import "./evaluate.jiang";
+alias stages = import "./stages.jiang";
+alias reachability = import "./reachability.jiang";
+
+/// 只保存已检查的请求。暂停时调用栈归求值任务所有，完成后只保留可导出的值。
+struct Root: Movable {
+    ir.Body body!;
+    ir.Type result;
+    ir.Symbol symbol;
+    Int? region;
+    ir.Attribute key;
+    ir.RequestObservation? result_version! = null;
+}
+
+struct Task: Movable {
+    ir.RequestAttempt ticket;
+    Int index;
+    evaluate.Pass pass!;
+    Int start;
+    list.ArrayList<ir.RequestObservation> inputs! = list.ArrayList<ir.RequestObservation>();
+    map.WyHashMap<Int, Bool> seen! = map.WyHashMap<Int, Bool>();
+
+    /// 循环和递归只记录一次。常量读取的是求值结果，普通调用读取的是实际执行的正文。
+    public Void observe(Self&! self, ir.Symbol symbol, ir.RequestObservation read) {
+        if (self.seen.has(symbol.index)) { return; }
+        self.seen.set(symbol.index, true);
+        self.inputs.add(read);
+    }
+}
+
+/// 检查版本随正文所有权读取。只有已移交的正文需要预存版本。
+@region(a)
+public enum Checks: Copyable {
+    @life(a)
+    retained(stages.Functions& items),
+    @life(a, a)
+    shared(stages.Publication& group, stages.Dependencies& path),
+    transferred,
+    untracked,
+}
+
+/// 只有等待实例布局的求值帧需要跨任务保留。各区域的地址和中间值不能混用。
+struct Execution: Movable {
+    ir.RequestManager& shared;
+    Checks checks;
+    ir.RequestAttempt? lowering! = null;
+
+    deinit(self) {
+        if self.lowering is .some(ticket) { self.shared.abandon(ticket); }
+        Int i! = self.stack.len();
+        while i > 0 {
+            i -= 1;
+            self.shared.abandon(self.stack.ref_at(i).ticket);
+        }
+    }
+
+    public list.ArrayList<Task> stack! = list.ArrayList<Task>();
+    public list.ArrayList<UInt64> fields! = list.ArrayList<UInt64>();
+    public ir.Symbol? waiting! = null;
+}
+
+/// 一个任务只有一条活跃的求值路径。工作队列只负责登记本地实例与区域。
+struct Schedule: Movable {
+    public ir.Worklist queue! = ir.Worklist();
+    public list.ArrayList<(ir.Attribute, Int, Bool)> jobs! = list.ArrayList<(ir.Attribute, Int, Bool)>();
+    list.ArrayList<ir.Symbol> demands! = list.ArrayList<ir.Symbol>();
+    Int cursor! = 0;
+    // 尚未生成的局部区域先等待它自己的布局初值。
+    map.WyHashMap<Int, ir.Symbol> blockers! = map.WyHashMap<Int, ir.Symbol>();
+
+    public Void add(Self&! self, ir.Attribute target, Int index, Bool nested) {
+        self.jobs.add((target, index, nested));
+        self.queue.add();
+    }
+
+    public Void suspend(Self&! self, Int job, ir.Symbol? region, ir.Symbol symbol) {
+        self.queue.depend(job, UInt64(symbol.index));
+        if region is .some(key) { self.blockers.set(key.index, symbol); }
+        self.demands.add(symbol);
+    }
+
+    public Void registered(Self&! self, ir.Symbol symbol) { self.blockers.remove(symbol.index); }
+
+    public ir.Symbol? next(Self&! self) {
+        if (self.cursor >= self.demands.len()) { return null; }
+        _ key = self.demands.get(self.cursor);
+        if (!self.blockers.has(key.index)) { self.cursor += 1; }
+        return key;
+    }
+
+    /// 沿尚未物化的区域找到能求值的初值。超过未决区域数意味着登记本身成环。
+    public ir.Symbol? available(self, ir.Symbol symbol) {
+        _ key! = symbol;
+        Int remaining! = self.blockers.len();
+        while self.blockers.get(key.index) is .some(next) {
+            if (remaining == 0) { return null; }
+            remaining -= 1;
+            key = next$.get();
+        }
+        return key;
+    }
+}
+
+/// 每个模块常量只求值一次。读取尚未就绪的符号时暂停当前帧，沿实际执行路径检测循环。
+public struct Requests: Movable {
+    // 只暂存已移交正文的凭据和本次新发布的检查。保留定义的已有版本在执行时直接借读。
+    list.ArrayList<Int> issued! = list.ArrayList<Int>();
+    map.WyHashMap<Int, ir.RequestObservation> versions! = map.WyHashMap<Int, ir.RequestObservation>();
+    public list.ArrayList<ir.Attribute> instances! = list.ArrayList<ir.Attribute>();
+    list.ArrayList<Root> roots! = list.ArrayList<Root>();
+    sema.applications.ClosedCalls calls! = sema.applications.ClosedCalls();
+    evaluate.Values values! = evaluate.Values();
+    // 静态初值属于发射数据。即使存储只读，也不能作为 const 表达式访问。
+    map.WyHashMap<Int, Bool> runtime! = map.WyHashMap<Int, Bool>();
+    map.WyHashMap<Int, Int> indices! = map.WyHashMap<Int, Int>();
+
+    public Void record_body(Self&! self, ir.Symbol symbol, ir.RequestObservation version) {
+        self.versions.set(symbol.index, version);
+    }
+
+    public Void accept_checks(self, stages.Functions&! definitions) {
+        for key in self.issued.slice() { definitions.accept_check(key, self.versions.get(key)$.some()$.get()); }
+    }
+
+    public ir.RequestObservation? result_version(self, ir.Symbol symbol) {
+        guard self.indices.get(symbol.index) is .some(index) else { return null; }
+        return self.roots.ref_at(index$.get()).result_version;
+    }
+
+    ir.RequestObservation? read_body(Self&! self, convert.Pipeline& p, Checks checks, ir.Symbol source) {
+        if checks is .retained(items) {
+            return items.read_check(p, source, self.versions$.mut_ref(), self.issued$.mut_ref());
+        }
+        if checks is .shared(group, _) { return group.read_check(p, source); }
+        guard self.versions.get(source.index) is .some(read) else { return null; }
+        return read$.get();
+    }
+
+    /// 按实例区分布局输入，按原定义去重正文。普通函数与特化后的函数走同一读取入口。
+    Bool observe_body(
+        Self&! self, convert.Pipeline& p, Checks checks, sema.applications.Definitions& templates,
+        sema.applications.CallGraph& calls, Task&! task, ir.Symbol symbol, Int? region = null
+    ) {
+        if (task.seen.has(symbol.index)) { return true; }
+        guard templates.checked_source(p.ctx$.ref(), symbol, region, { [ref self, ref! task] local =>
+            guard self.result_version(local) is .some(read) else { return false; }
+            task.observe(local, read);
+            true
+        }) is .some(source) else { return false; }
+        if (!task.seen.has(source.index)) {
+            guard self.read_body(p, checks, source) is .some(read) else { return false; }
+            task.observe(source, read);
+            // 早期求值只收集本次调用闭包的约束读取。完整目标的重选结果由调用图持有。
+            if source != symbol && checks is .shared(_, path) {
+                for input in path.reads.slice() { input.record(task.inputs$.mut_ref()); }
+            } else if source != symbol && calls.version is .some(version)
+                && p.resolution.with_declarations<Bool>({ [source] data => data.has_calls(source) }) {
+                version.record(task.inputs$.mut_ref());
+            }
+        }
+        if (source != symbol) { task.seen.set(symbol.index, true); }
+        return true;
+    }
+
+    public Void register(
+        Self&! self, convert.Pipeline& p, reachability.Program&! program, ir.Body body,
+        Bool generic, Bool nested, ir.Attribute? evaluation, Bool? storage,
+        list.ArrayList<place.Scope> scopes, Bool constructor, sema.specialization.DefinitionFacts& facts
+    ) {
+        // 泛型声明也参与外层实例的签名替换。是否存在可物化的正文由实例收集判定。
+        if generic && (nested || evaluation == null) {
+            program.templates.add(p.ctx$.ref(), p.source.call, body, scopes, nested, constructor,
+                facts, p.borrow, p.deref, p.storage_ops(), evaluation != null);
+        } else if evaluation is .some(signature) {
+            if storage is .some(writable) {
+                self.runtime.set(func.symbol(p.ctx$.ref(), signature)$.some().index, writable);
+            }
+            self.add(p.ctx$.ref(), signature, body);
+        } else { program.add_function(p.ctx$.ref(), body); }
+    }
+
+    Void add(Self&! self, ir.Context& ctx, ir.Attribute signature, ir.Body body, Int? region = null) {
+        _ symbol = func.symbol(ctx, signature)$.some();
+        self.indices.set(symbol.index, self.roots.len());
+        _ t = func.component(ctx, signature, 0)$.some();
+        _ key = data_ir.evaluation_key(ctx, symbol, t, self.runtime.has(symbol.index));
+        self.roots.add(Root(symbol = symbol, body = body, region = region, result = t, key = key));
+    }
+
+    /// 先认领再下降。命中时只恢复闭合值，当前任务按需为重定位分配逻辑地址。
+    async Bool push(
+        Self&! self, convert.Pipeline& p, Int index, Execution&! frame, sema.applications.Definitions& templates,
+        diagnostic.DiagnosticStore&! diagnostics, sema.applications.Bindings& bindings,
+        ir.Location site, Bool preparing = false
+    ) {
+        Root&! root = self.roots.mut_ref_at(index);
+        ir.RequestAttempt? parent = if frame.stack.empty() { null }
+            else { frame.stack.ref_at(frame.stack.len() - 1).ticket };
+        _ claim = frame.shared.request(root.key, parent);
+        if claim is .cycle {
+            if (preparing) {
+                return stages.report(diagnostics, site, "comptime_dependency_cycle", "recursive instance layout");
+            }
+            UInt8[]& code = if root.region != null { "comptime_dependency_cycle" }
+                else { "recursive_const_initializer" };
+            return stages.report(diagnostics, site, code, "cyclic constant initializer");
+        }
+        if claim is .ready(answer) {
+            if !(frame.checks is .untracked) {
+                guard frame.shared.read(root.key) is .some(read) && read.value == answer else { return false; }
+                root.result_version = read;
+            }
+            // 恢复切片可能先于底层数组的求值。随后直接读取数组也需要同一次恢复的凭据。
+            _ key = root.key;
+            _ indices = self.indices$.ref();
+            list.ArrayList<Root>&! roots = self.roots$.mut_ref();
+            Fn<Void, ir.Symbol, ir.RequestObservation> restored = { [indices, ref! roots] symbol, read =>
+                if indices.get(symbol.index) is .some(i) { roots.mut_ref_at(i$.get()).result_version = read; }
+            };
+            if (data_ir.restore(p.ctx$.ref(), frame.shared, self.values$.mut_ref(), key, answer, restored$.ref())) {
+                return true;
+            }
+            return stages.report(diagnostics, site, "invalid_constant", "invalid shared constant");
+        }
+        guard claim is .produce(ticket) else { return false; }
+        frame.lowering = ticket;
+        if (!stages.lower_core(p, root.body$.mut_ref(), diagnostics, bindings, root.result)) { return false; }
+        _ task! = Task(index = index, start = frame.fields.len(), ticket = ticket,
+            pass = evaluate.Pass(root.body$.ref()));
+        if !(frame.checks is .untracked) {
+            _ symbol = root.symbol;
+            _ region = root.region;
+            if !self.observe_body(p, frame.checks, templates, bindings.calls, task$.mut_ref(), symbol, region) {
+                return false;
+            }
+        }
+        // 只统计实际启动的求值。请求命中与挂起恢复都不会新建任务。
+        p.ctx.record_work(p.source.func, .evaluation);
+        frame.stack.add(task);
+        frame.lowering = null;
+        return true;
+    }
+
+    Void collect(convert.Pipeline& p, ir.Body& body, list.ArrayList<ir.Attribute>&! calls) {
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            _ kind = p.ctx.prototype(body.name(op));
+            if (kind == p.source.call || kind == p.construct || kind == p.source.address_of) {
+                calls.add(body.attrs(op)[0]);
+            }
+        }
+    }
+
+    async Bool specialize(
+        Self&! self, convert.Pipeline& p, reachability.Program&! program, diagnostic.DiagnosticStore&! diagnostics,
+        sema.applications.Bindings& bindings, Bool concrete, Execution&! frame
+    ) {
+        if (!concrete && !program.templates.needs_preparation()) { return true; }
+        _ calls! = list.ArrayList<ir.Attribute>();
+        _ checks! = list.ArrayList<ir.Attribute>();
+        Bool checking! = false;
+        _ pending! = list.ArrayList<Int>();
+        _ seen! = map.WyHashMap<Int, Bool>();
+        for Int i in 0..program.len() {
+            if program.definition(i) is .some(body) { Self.collect(p, body, calls$.mut_ref()); }
+        }
+        for Int i in 0..self.roots.len() { Self.collect(p, self.roots.ref_at(i).body$.ref(), calls$.mut_ref()); }
+        _ schedule! = Schedule();
+        Int cursor! = 0;
+        ir.Location? blocked! = null;
+        while true {
+            while cursor < calls.len() {
+                _ target = calls.get(cursor);
+                cursor += 1;
+                if (seen.has(target.index)) { continue; }
+                seen.set(target.index, true);
+                pending.clear();
+                guard program.templates.regions_for(p.ctx$.ref(), target, pending$.mut_ref()) is .some(parent)
+                    else { continue; }
+                if (concrete && !checking) { self.instances.add(target); }
+                for index in pending.slice() {
+                    _ entry = program.templates.callable_region(p.ctx$.ref(), target, index);
+                    if concrete && !checking && entry is .some(sig) { self.instances.add(sig); }
+                    schedule.add(target, index, entry == null);
+                }
+                schedule.add(target, parent, false);
+            }
+            guard schedule.queue.next() is .some(id) else {
+                // 先处理当前帧的依赖，再开始其他初值。未登记区域的前置初值也继承当前生产凭据。
+                ir.Symbol? demand! = frame.waiting;
+                if (demand == null && frame.stack.empty()) { demand = schedule.next(); }
+                ir.Symbol? completed! = null;
+                if demand is .some(key) {
+                    guard schedule.available(key) is .some(symbol)
+                        && self.indices.get(symbol.index) is .some(found) else { break; }
+                    frame.waiting = null;
+                    if (!self.values.has(symbol.index) && !self.push(p, found$.get(), frame, program.templates$.ref(),
+                        diagnostics, bindings, blocked$.some(), true)) { return false; }
+                    completed = symbol;
+                } else if (!frame.stack.empty()) {
+                    _ depth = frame.stack.len();
+                    _ index = frame.stack.ref_at(depth - 1).index;
+                    while frame.stack.len() == depth && frame.waiting == null {
+                        if (!self.advance(p, program, bindings, frame, diagnostics, true)) { return false; }
+                    }
+                    completed = self.roots.ref_at(index).symbol;
+                } else {
+                    if (checks.empty() || !schedule.queue.idle()) { break; }
+                    checking = true;
+                    for check in checks.slice() { calls.add(check); }
+                    checks.clear();
+                    continue;
+                }
+                if completed is .some(symbol) && self.values.get(symbol.index) is .some(value) {
+                    program.templates.publish(symbol, value$.get());
+                    schedule.queue.wake(UInt64(symbol.index));
+                }
+                continue;
+            }
+            _ job = schedule.jobs.get(id);
+            _ target = job[0];
+            _ region = job[1];
+            _ nested = job[2];
+            if program.templates.waiting(p.ctx$.ref(), target, region) is .some(key) {
+                _ body = program.templates.get(region).body$.ref();
+                blocked = body.location(body.root());
+                ir.Symbol? producer = if nested {
+                    program.templates.region_symbol(p.ctx$.ref(), target, region)
+                } else { null };
+                schedule.suspend(id, producer, key);
+                continue;
+            }
+            ir.RequestAttempt? parent = if frame.stack.empty() { null }
+                else { frame.stack.ref_at(frame.stack.len() - 1).ticket };
+            _ source = program.templates.get(region).body$.ref();
+            ir.RequestObservation? checked! = null;
+            if !(frame.checks is .untracked) {
+                _ owner = func.symbol(p.ctx$.ref(), source.attrs(source.root())[0])$.some();
+                checked = self.read_body(p, frame.checks, owner);
+                if (checked == null) { return false; }
+            }
+            if program.templates.prepare(p.ctx$.ref(), p.resolution$.ref(), bindings, target,
+                calls$.mut_ref(), checks$.mut_ref(), region, parent, checked) is .some(issue) {
+                return stages.report(diagnostics, issue.location, issue.code, issue.code);
+            }
+            if (!nested) { continue; }
+            _ loc = source.location(source.root());
+            guard program.plan(p, bindings, target, region)
+                is .some(index, plan) && cleanup.instantiate(p, bindings, program.templates.get(index),
+                    plan$.ref()) is .some(item)
+                else { return stages.report(diagnostics, loc, "invalid_specialization", "invalid initializer"); }
+            ir.Body body! = item;
+            _ root = body.root();
+            _ sig = body.attrs(root)[0];
+            _ result = func.component(p.ctx$.ref(), sig, 0)$.some();
+            ir.Attribute[0] empty = [];
+            if (ir.verify(p.ctx$.ref(), body$.ref()) != null
+                || !body.refine(p.ctx$.ref(), root, p.comptime_region, empty[..])
+                || !p.source.matches_initializer(p.ctx$.ref(), body$.ref(), p.comptime_region, result)) {
+                return stages.report(diagnostics, loc, "invalid_comptime_region", "invalid specialized region");
+            }
+            Self.collect(p, body$.ref(), calls$.mut_ref());
+            self.add(p.ctx$.ref(), sig, body, index);
+            schedule.registered(func.symbol(p.ctx$.ref(), sig)$.some());
+        }
+        if (!schedule.queue.idle() || !frame.stack.empty()) {
+            return stages.report(diagnostics, blocked$.some(), "comptime_dependency_cycle",
+                "recursive instance layout");
+        }
+        return true;
+    }
+
+    async Bool evaluate_root(
+        Self&! self, convert.Pipeline& p, reachability.Program&! program,
+        sema.applications.Bindings& bindings, Int index, Execution&! frame,
+        diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        if (self.values.has(self.roots.ref_at(index).symbol.index)) { return true; }
+        if (frame.stack.empty()) {
+            _ body = self.roots.ref_at(index).body$.ref();
+            _ site = body.location(body.root());
+            if (!self.push(p, index, frame, program.templates$.ref(), diagnostics, bindings, site)) {
+                return false;
+            }
+        }
+        while !frame.stack.empty() {
+            if (!self.advance(p, program, bindings, frame, diagnostics, false)) { return false; }
+        }
+        return true;
+    }
+
+    public async Bool run(
+        Self&! self, convert.Pipeline& p, reachability.Program&! program, diagnostic.DiagnosticStore&! diagnostics,
+        sema.applications.Bindings& bindings, Bool concrete, Checks checks = .untracked
+    ) {
+        _ frame! = Execution(shared = p.ctx.shared$.ref(), checks = checks);
+        if (!self.specialize(p, program, diagnostics, bindings, concrete, frame$.mut_ref())) { return false; }
+        for Int i in 0..self.roots.len() {
+            if (!self.evaluate_root(p, program, bindings, i, frame$.mut_ref(), diagnostics)) { return false; }
+        }
+        if (concrete && !self.roots.empty()) {
+            Int kept! = 0;
+            for Int i in 0..self.instances.len() {
+                _ target = self.instances.get(i);
+                if (self.calls.direct(p.ctx$.ref(), target, self.values$.ref()) != target) { continue; }
+                self.instances.set(kept, target);
+                kept += 1;
+            }
+            self.instances.truncate(kept);
+        }
+        return true;
+    }
+
+    async Bool advance(
+        Self&! self, convert.Pipeline& p, reachability.Program&! program,
+        sema.applications.Bindings& bindings, Execution&! frame,
+        diagnostic.DiagnosticStore&! diagnostics, Bool preparing
+    ) {
+        _ top = frame.stack.len() - 1;
+        Task&! task = frame.stack.mut_ref_at(top);
+        list.ArrayList<UInt64>&! fields = frame.fields$.mut_ref();
+        _ root = self.roots.ref_at(task.index);
+        _ event = task.pass.run(p, root.body$.ref(), program.compiled(), fields);
+        _ loc = task.pass.location;
+        if event is .returned(bits) {
+            evaluate.Event failure! = .unsupported;
+            _ result = if root.result == p.functions.unit_type { ir.Parameter.bits(0) }
+                else { evaluate.freeze(p.ctx$.ref(), root.result, bits,
+                    fields.slice(), task.pass.memory$.ref(), failure$.mut_ref(), self.runtime.has(root.symbol.index)) };
+            guard result is .some(value) else {
+                if failure is .access_error(_) {
+                    _ code = evaluate.failure_code(failure$.ref());
+                    return stages.report(diagnostics, loc, code, code);
+                }
+                return stages.report(diagnostics, loc, "comptime_value_not_materializable",
+                    "expected a closed value");
+            }
+            _ answer = data_ir.frozen(p.ctx$.ref(), root.key, value);
+            guard frame.shared.publish(task.ticket, answer, task.inputs.slice()) is .some(read) else {
+                frame.shared.finish(task.ticket, null);
+                return false;
+            }
+            self.values.set(root.symbol.index, value);
+            self.roots.mut_ref_at(task.index).result_version = read;
+            fields.truncate(task.start);
+            frame.stack.truncate(top);
+            return true;
+        }
+        if event is .constant(_) || event is .address(_) {
+            ir.Symbol key!;
+            ir.Type? storage! = null;
+            if event is .address(binding) {
+                key = binding.symbol;
+                guard mem.element_type(p.ctx$.ref(), binding.address) is .some(t) else {
+                    return stages.report(diagnostics, loc, "comptime_access_error", "expected static storage");
+                }
+                if (binding.external() || binding.writable || self.runtime.has(key.index)) {
+                    if (!self.runtime.has(root.symbol.index)) {
+                        return stages.report(diagnostics, loc, "comptime_global_not_supported",
+                            "runtime global access");
+                    }
+                    _ raw = task.pass.memory.runtime_address(p.ctx$.ref(), binding, t);
+                    task.pass.resume(root.body$.ref(), program.compiled(), raw);
+                    return true;
+                }
+                storage = t;
+            } else {
+                guard event is .constant(symbol) else { return false; }
+                key = symbol;
+            }
+            // 不可变静态存储取址时会解包初值。自带字节的符号没有独立求值结果。
+            if !(frame.checks is .untracked) && self.values.has(key.index) {
+                guard self.result_version(key) is .some(read) else { return false; }
+                task.observe(key, read);
+            }
+            evaluate.Pass&! pass = task.pass$.mut_ref();
+            if storage is .some(t) && pass.memory.address(p.ctx$.ref(), key, t, fields,
+                self.values$.ref()) is .some(raw) {
+                pass.resume(root.body$.ref(), program.compiled(), raw);
+                return true;
+            }
+            if (preparing && !self.values.has(key.index)) {
+                pass.remaining += 1;
+                frame.waiting = key;
+                return true;
+            }
+            guard self.indices.get(key.index) is .some(found) else {
+                return stages.report(diagnostics, loc, "missing_definition", "missing constant definition");
+            }
+            _ index = found$.get();
+            _ dependency = self.roots.ref_at(index);
+            if self.values.get(key.index) is .some(value) {
+                _ raw = pass.memory.unpack(p.ctx$.ref(), dependency.result, value$.get(), fields,
+                    self.values$.ref());
+                pass.resume(root.body$.ref(), program.compiled(), raw);
+                return true;
+            }
+            // 子任务只提交闭合属性。恢复后在父任务的地址空间中重建值。
+            pass.remaining += 1;
+            return self.push(p, index, frame, program.templates$.ref(), diagnostics, bindings, loc);
+        }
+        guard event is .call(signature) else {
+            if self.runtime.has(root.symbol.index) && event is .trap(reason) && reason == .out_of_bounds {
+                return stages.report(diagnostics, loc, "comptime_invalid_projection", "invalid static projection");
+            }
+            if (self.runtime.has(root.symbol.index) && task.pass.in_call() && event is .trap(_)) {
+                return stages.report(diagnostics, loc, "global_initializer_not_constant", "initializer failed");
+            }
+            _ code = evaluate.failure_code(event$.ref());
+            return stages.report(diagnostics, loc, code, code);
+        }
+        if preparing && program.templates.waiting(p.ctx$.ref(), signature) is .some(key) {
+            task.pass.remaining += 1;
+            if self.values.get(key.index) is .some(value) {
+                program.templates.publish(key, value$.get());
+                return true;
+            }
+            frame.waiting = key;
+            return true;
+        }
+        Int? target! = null;
+        if func.linkage(p.ctx$.ref(), signature) is .some(link) {
+            target = program.definition_index(link);
+            if target is .some(i) && program.definition(i)$.some().block_count() == 0 { target = null; }
+        } else { target = program.resolve(p, bindings, signature); }
+        guard target is .some(index) else {
+            return stages.report(diagnostics, loc, "comptime_call_not_supported", "expected a definition");
+        }
+        if (!stages.prepare(p, program, index, loc, diagnostics, bindings)) { return false; }
+        if !(frame.checks is .untracked) {
+            guard program.definition(index) is .some(body)
+                && func.symbol(p.ctx$.ref(), body.attrs(body.root())[0]) is .some(symbol)
+                && self.observe_body(p, frame.checks, program.templates$.ref(), bindings.calls, task, symbol)
+                else { return false; }
+        }
+        _ slot = program.owned(index)$.some();
+        task.pass.enter(program.compiled()[slot]$.ref(), slot);
+        return true;
+    }
+
+    /// 运行期聚合的共享方法可以修改内部状态。绑定的重赋值权限不足以证明存储只读。
+    public Bool interior_writes(self, ir.Context& ctx, mem.Global binding) {
+        if (!self.runtime.has(binding.symbol.index)) { return false; }
+        _ t = mem.element_type(ctx, binding.address)$.some();
+        return aggregate.product_size(ctx, t) != null || aggregate.sum_storage(ctx, t) != null;
+    }
+
+    /// 只为被取址的定义建立全局存储，目标布局留给后端决定。
+    public ir.Body? global(self, convert.Pipeline& p, mem.Global binding) {
+        if (binding.external()) {
+            ir.Attribute[1] attrs = [binding.attribute(p.ctx$.ref())];
+            _ loc = ir.Location(source = null, start = 0, length = 0);
+            return ir.Body.create(p.ctx$.ref(), p.globals.global, loc, attrs[..]);
+        }
+        guard self.indices.get(binding.symbol.index) is .some(found)
+            && self.values.get(binding.symbol.index) is .some(data) else { return null; }
+        _ root = self.roots.ref_at(found$.get());
+        _ loc = root.body.location(root.body.root());
+        // 首次引用可能来自只读重定位。全局定义的可写性只由声明决定。
+        _ writable = self.runtime.get(binding.symbol.index);
+        _ definition = mem.Global(symbol = binding.symbol, address = binding.address, link = binding.link,
+            exported = binding.exported,
+            writable = if writable is .some(flag) { flag$.get() } else { binding.writable });
+        ir.Attribute[1] attrs = [definition.attribute(p.ctx$.ref())];
+        _ body! = ir.Body.create(p.ctx$.ref(), p.globals.global, loc, attrs[..]);
+        ir.Type[0] empty = [];
+        _ region = body.region(body.root(), 0);
+        _ block = body.add_block(region, empty[..]);
+        _ value = data_ir.materialize(p, body$.mut_ref(), block, root.result, data$.get(), loc);
+        ir.Value[1] args = [value];
+        _ ret = p.ret(root.result);
+        body.append(p.ctx$.ref(), block, ret, args[..], loc);
+        return body;
+    }
+
+    /// 保留原有 SSA 结果、使用链和源码位置。运行期不再需要求值块及其被调函数。
+    public Bool bind(
+        Self&! self, convert.Pipeline& p, ir.Body&! body, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        if (self.roots.empty()) { return true; }
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            _ name = body.name(op);
+            _ kind = p.ctx.prototype(name);
+            if (kind == p.source.call || kind == p.functions.call || kind == p.construct) {
+                _ target = body.attrs(op)[0];
+                _ selected = self.calls.direct(p.ctx$.ref(), target, self.values$.ref());
+                if (selected == target) { continue; }
+                ir.Attribute[1] attrs = [selected];
+                if (body.refine(p.ctx$.ref(), op, name, attrs[..])) { continue; }
+                return stages.report(diagnostics, body.location(op), "invalid_specialization", "invalid call");
+            }
+            if (kind != p.constant_ref) { continue; }
+            _ symbol = func.symbol(p.ctx$.ref(), body.attrs(op)[0])$.some();
+            guard self.indices.get(symbol.index) is .some(found) else {
+                return stages.report(diagnostics, body.location(op), "missing_definition",
+                    "missing constant definition");
+            }
+            _ index = found$.get();
+            _ root = self.roots.ref_at(index);
+            if (root.result == p.functions.unit_type) {
+                ir.Attribute[0] empty = [];
+                if (body.refine(p.ctx$.ref(), op, p.functions.unit, empty[..])) { continue; }
+                return stages.report(diagnostics, body.location(op), "invalid_constant", "invalid unit literal");
+            }
+            _ data = self.values.get(symbol.index)$.some()$.get();
+            if data is .bits(bits) && arith.scalar_literal(p.ctx$.ref(), root.result, bits) is .some(attr) {
+                ir.Attribute[1] attrs = [attr];
+                _ constant = p.constant_op(root.result);
+                if (body.refine(p.ctx$.ref(), op, constant, attrs[..])) { continue; }
+                return stages.report(diagnostics, body.location(op), "invalid_constant", "invalid scalar literal");
+            }
+            _ rule! = ir.RewritePattern(body.name(op));
+            _ d = p.ctx.signature(p.records.pack).dialect;
+            if (!aggregate.expand(d, p.ctx$.ref(), rule$.mut_ref(), p.math.constant, p.floats.constant,
+                root.result, data, mem.null_literal)
+                || !body.rewrite(p.ctx$.ref(), op, rule$.ref(), consume_attributes = true)) {
+                return stages.report(diagnostics, body.location(op), "invalid_constant",
+                    "cannot materialize constant");
+            }
+        }
+        return true;
+    }
+
+    /// 布局和模块选择共用已检查的依赖闭包。临时结果不会进入运行期程序。
+    public async Bool evaluate_closure(
+        Self&! self, convert.Pipeline& p, stages.Publication& functions, sema.signatures.Requests& requests,
+        diagnostic.DiagnosticStore&! diagnostics, stages.Work& work, Bool tracked
+    ) {
+        guard work is .dependencies(ref path, _, _) else { return false; }
+        _ program! = reachability.Program();
+        _ calls = if path.calls is .some(ref local) { local } else { functions.calls$.ref() };
+        for symbol in path.closure.slice() {
+            guard functions.access<stages.Function?>({ [p, requests, calls, symbol, ref! diagnostics] data =>
+                if (!data.check_instance(p, requests, calls, diagnostics, symbol, true)) { return null; }
+                data.results.snapshot(p.ctx$.ref(), symbol)
+            }) is .some(checked) else { return false; }
+            _ item! = checked;
+            if (!item.finish(p, diagnostics)) { return false; }
+            self.register(p, program$.mut_ref(), item.body$.move(), item.generic, item.nested,
+                item.evaluation, item.storage, item.scopes$.move(), item.constructor, item.facts$.ref());
+        }
+        _ bindings = requests.bindings(calls);
+        Checks checks = if tracked { .shared(functions, path) } else { .untracked };
+        return self.run(p, program$.mut_ref(), diagnostics, bindings$.ref(), false, checks);
+    }
+
+    public Int? selection(self, ir.Symbol symbol) {
+        guard self.values.get(symbol.index) is .some(value) && value$.get() is .bits(bits) else { return null; }
+        return Int(bits);
+    }
+
+    public (ir.Type, ir.Parameter)? argument(self, ir.Context& ctx, ir.Symbol symbol) {
+        guard self.indices.get(symbol.index) is .some(index) && self.values.get(symbol.index) is .some(value)
+            && data_ir.argument(ctx, value$.get(), self.values$.ref()) is .some(arg) else { return null; }
+        return (self.roots.ref_at(index$.get()).result, arg);
+    }
+}

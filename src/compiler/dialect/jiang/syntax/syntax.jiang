@@ -7,17 +7,36 @@ alias map = import "../../../support/map.jiang";
 alias list = import "../../../support/list.jiang";
 alias string = import "../../../support/string.jiang";
 
-public enum CoreUse: Copyable, Sendable { traits, executor, atomic, scalar, mutex }
+public enum CoreUse: Copyable, Sendable { traits, executor, atomic, scalar, mutex, coroutine_module, prelude }
+
+public struct Language: Copyable, ir.DialectTag {
+    public ir.Dialect id(self, ir.Context& ctx) { dialect(ctx) }
+}
+public struct ParseTarget: Copyable, ir.Allows<Language> {}
 
 /// 文件根的图区域按源码顺序持有声明。文件只附加修订和可重建的语法索引。
 public struct File: Movable, Sendable {
     public ir.Body root!;
     public Int revision!;
+    public ir.RequestObservation? parsed! = null;
     public Int evaluations! = 0;
-    public list.ArrayList<Int> non_functions! = list.ArrayList<Int>();
+    public list.ArrayList<Int> other_declarations! = list.ArrayList<Int>();
     public list.ArrayList<(CoreUse, ir.Attribute)> names! = list.ArrayList<(CoreUse, ir.Attribute)>();
 
     public Int id(self) { return self.root.location(self.root.root()).source$.some(); }
+
+    /// 名称来自固定的隐式导入候选集。按文件保留首次出现，遮蔽仍由声明收集后判断。
+    public Void note_use(Self&! self, CoreUse use, ir.Attribute name) {
+        for candidate in self.names.slice() {
+            if (candidate[0] == use && candidate[1] == name) { return; }
+        }
+        self.names.add((use, name));
+    }
+
+    public Bool current(self, ir.Context& ctx, Int revision) {
+        guard self.revision == revision && self.parsed is .some(version) else { return false; }
+        return ctx.shared.current(version);
+    }
 
     /// 批量移交按序号递减进行，换入的尾项不会再被访问。
     ir.Body take_body(Self&! self, Int ordinal) {
@@ -89,8 +108,8 @@ struct Selection: Copyable, Sendable {
 }
 
 struct Position: Copyable, Sendable {
-    Int? file;
-    Int ordinal;
+    Int file;
+    Int? derived = null;
 }
 
 /// 声明顺序只索引文件中的子项。构建常量和条件导入的派生声明不改写原语法。
@@ -150,7 +169,18 @@ public struct Files: Movable, Sendable {
         _ count = self.files.ref_at(current).root.children().len();
         self.selected.add(Selection(start = self.order.len(), evaluations = self.files.ref_at(current).evaluations));
         self.order.reserve(count);
-        for Int i in 0..count { self.order.add(Position(file = current, ordinal = i)); }
+        for Int i in 0..count { self.order.add(Position(file = current)); }
+    }
+
+    /// 只撤回本容器仍持有的版本。已按另一文法解析的同一文件可以继续使用。
+    public async Bool finish(Self&! self, ir.Context& ctx) {
+        if (self.files.len() == self.selected.len()) { return true; }
+        _ keys! = list.ArrayList<ir.Attribute>();
+        for Int i in self.selected.len()..self.files.len() {
+            if self.files.ref_at(i).parsed is .some(read) && ctx.shared.current(read) { keys.add(read.key()); }
+        }
+        if (keys.empty()) { self.finish(); return true; }
+        return ctx.shared.update(keys.slice(), { [ref! self] => self.finish(); true });
     }
 
     public Void finish(Self&! self) {
@@ -162,18 +192,39 @@ public struct Files: Movable, Sendable {
 
     public ir.Body& ref_at(self, Int index) {
         _ item = self.order.get(index);
-        if item.file is .some(slot) { return self.files.ref_at(slot).root.children().ref_at(item.ordinal); }
-        return self.derived.ref_at(item.ordinal);
+        if item.derived is .some(i) { return self.derived.ref_at(i); }
+        return self.files.ref_at(item.file).root.children().ref_at(index - self.first(item.file));
+    }
+
+    Int end(self, Int slot) {
+        return if slot + 1 < self.selected.len() { self.first(slot + 1) } else { self.len() };
+    }
+
+    /// 定向查询只遍历入口文件。派生项仍占用所属文件的原声明位置。
+    public (Int, Int) roots(self, Int? file) {
+        guard file is .some(id) else { return (0, self.len()); }
+        _ slot = self.slots.get(id)$.some()$.get();
+        return (self.first(slot), self.end(slot));
+    }
+
+    /// 选根和转换借用同一份声明。派生项的种类和操作数都可能与原声明不同。
+    public Int batch_end(self, ir.OperationName kind, Int start, Int width, Int budget) {
+        _ limit = self.end(self.order.get(start).file);
+        _ next = ir.PassManager.select_range<Self>(self, { files, i => files.ref_at(i) },
+            kind, start, limit, width, budget);
+        return if next == start { start + 1 } else { next };
     }
 
     public Void derive(Self&! self, ir.Context& ctx, FunctionOps ops, Int index, ir.Body body) {
-        _ slot = self.order.get(index).file$.some();
+        _ item = self.order.get(index);
+        assert(item.derived == null);
+        _ slot = item.file;
         _ old = ops.evaluates(ctx, self.ref_at(index));
         _ next = ops.evaluates(ctx, body$.ref());
         Selection&! selection = self.selected.mut_ref_at(slot);
         if (old) { selection.evaluations -= 1; }
         if (next) { selection.evaluations += 1; }
-        self.order.set(index, Position(file = null, ordinal = self.derived.len()));
+        self.order.set(index, Position(file = slot, derived = self.derived.len()));
         self.derived.add(body);
     }
 
@@ -225,6 +276,7 @@ public struct Files: Movable, Sendable {
         file.evaluations = next.evaluations;
         file.names = next.names$.move();
         file.revision = next.revision;
+        file.parsed = next.parsed;
     }
 }
 
@@ -1141,6 +1193,13 @@ public struct Method: Copyable, Sendable {
     public MethodKind kind;
 
     public Bool initializes(self) { return self.kind is .constructor(_); }
+    public Bool matches_function(self, ir.Context& ctx, UInt8[]& name) {
+        return self.container == null && self.evaluation != Evaluation.storage
+            && string.equal(ctx.attribute_name(self.name), name);
+    }
+    public Bool named_initializer(self) {
+        return self.evaluation == Evaluation.constant || self.evaluation == Evaluation.storage;
+    }
     public Bool exported;
     public Bool is_static;
     public InputList inputs = InputList();
@@ -1224,6 +1283,13 @@ public struct ParameterList: Copyable, Sendable {
         return ParameterList(value = ctx.attribute(d, "parameters", items), location = loc);
     }
 
+    public ParameterList? decode(ir.Context& ctx, ir.Attribute value, ir.Location loc) {
+        _ items = ParameterList(value = value, location = loc);
+        if (items.count(ctx) == 0) { return null; }
+        for Int i in 0..items.count(ctx) { if (items.get(ctx, i) == null) { return null; } }
+        return items;
+    }
+
     public Int count(self, ir.Context& ctx) { return ctx.arguments(self.value).length; }
 
     public GenericParameter? get(self, ir.Context& ctx, Int index) {
@@ -1271,25 +1337,11 @@ public Bool valid_clauses(ir.Context& ctx, ir.Dialect d, ir.Attribute clauses) {
     return true;
 }
 
-Int verify_package_field(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
-    if (attrs.length != 3) { return 1; }
-    _ d = ctx.dialect_of(attrs[0]);
-    if (!ctx.is_dialect(d, 0, "jiang.syntax") || !label(ctx, d, attrs[1])
-        || ctx.dialect_of(attrs[2]).index != d.index || ctx.arguments(attrs[2]).length != 0) { return 1; }
-    _ tag = ctx.attribute_name(attrs[0]);
-    if (string.equal(tag, "string") || string.equal(tag, "enum") || string.equal(tag, "dependency")) { return 0; }
-    return 1;
-}
-
 Void define_declaration(
     ir.Context&! ctx, ir.Dialect d, UInt8[]& name, RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> check
 ) {
     ir.Type[0] empty = [];
     _ op = ctx.define(d, name, .effectful, empty[..], empty[..], verifier = check)$.some();
-}
-
-public ir.OperationName package_field(ir.Context& ctx) {
-    return ctx.lookup_operation(dialect(ctx), "package_field")$.some();
 }
 
 public enum PathKind: Copyable, Sendable { path, type_path, import_path, import_package, type_expr }
@@ -1455,9 +1507,7 @@ public struct Extension: Copyable, Sendable {
         if (trusted) { index += 1; }
         ParameterList? parameters! = null;
         if (index < attrs.length && string.equal(ctx.attribute_name(attrs[index]), "parameters")) {
-            _ items = ParameterList(value = attrs[index], location = loc);
-            if (items.count(ctx) == 0 || ctx.dialect_of(attrs[index]) != d) { return null; }
-            for Int i in 0..items.count(ctx) { if (items.get(ctx, i) == null) { return null; } }
+            guard ParameterList.decode(ctx, attrs[index], loc) is .some(items) else { return null; }
             parameters = items;
             index += 1;
         }
@@ -1485,20 +1535,26 @@ public ir.OperationName extension_op(ir.Context& ctx) {
     return ctx.lookup_operation(dialect(ctx), "extend")$.some();
 }
 
-public struct TraitDecl: Copyable {
+public struct TraitDecl: Copyable, Sendable {
     public ir.Attribute name;
     public Bool exported;
+    public ParameterList? parameters = null;
     public ir.Attribute? parents = null;
-
     public ir.Attribute? clauses = null;
 
-    public TraitDecl? decode(ir.Context& ctx, ir.Attribute[]& attrs) {
-        if (attrs.length < 1 || attrs.length > 4) { return null; }
+    public TraitDecl? decode(ir.Context& ctx, ir.Attribute[]& attrs, ir.Location loc) {
+        if (attrs.length < 1 || attrs.length > 5) { return null; }
         _ d = ctx.dialect_of(attrs[0]);
         if (!ctx.is_dialect(d, 0, "jiang.syntax") || !label(ctx, d, attrs[0])) { return null; }
         _ exported = attrs.length > 1 && label(ctx, d, attrs[1])
             && string.equal(ctx.attribute_name(attrs[1]), "public");
         Int index! = if exported { 2 } else { 1 };
+        ParameterList? parameters! = null;
+        if (index < attrs.length && string.equal(ctx.attribute_name(attrs[index]), "parameters")) {
+            guard ParameterList.decode(ctx, attrs[index], loc) is .some(items) else { return null; }
+            parameters = items;
+            index += 1;
+        }
         ir.Attribute? parents! = null;
         ir.Attribute? clauses! = null;
         if (index < attrs.length && valid_bounds(ctx, d, attrs[index])) {
@@ -1510,7 +1566,8 @@ public struct TraitDecl: Copyable {
             index += 1;
         }
         if (index != attrs.length) { return null; }
-        return TraitDecl(name = attrs[0], exported = exported, parents = parents, clauses = clauses);
+        return TraitDecl(name = attrs[0], exported = exported, parameters = parameters,
+            parents = parents, clauses = clauses);
     }
 }
 
@@ -1532,7 +1589,7 @@ Int verify_associated(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attr
     if (!label(ctx, d, attrs[2])) { return 1; }
     _ tag = ctx.attribute_name(attrs[2]);
     _ value = attrs[3];
-    if (string.equal(tag, "binding") || string.equal(tag, "default")) {
+    if (string.equal(tag, "binding") || string.equal(tag, "public_binding") || string.equal(tag, "default")) {
         return if TypeExpr.decode(ctx, value) != null || Literal.decode(ctx, value) != null { 0 } else { 1 };
     }
     if (ctx.arguments(name.path).length != 1) { return 1; }
@@ -1546,7 +1603,8 @@ public ir.OperationName associated_op(ir.Context& ctx) {
 }
 
 Int verify_trait(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
-    return if TraitDecl.decode(ctx, attrs) == null { 1 } else { 0 };
+    _ loc = ir.Location(source = null, start = 0, length = 0);
+    return if TraitDecl.decode(ctx, attrs, loc) == null { 1 } else { 0 };
 }
 
 public ir.OperationName trait_op(ir.Context& ctx) {
@@ -1568,9 +1626,7 @@ struct NominalHeader: Copyable {
         ParameterList? parameters! = null;
         if (attrs.length > index && string.equal(ctx.attribute_name(attrs[index]), "parameters")) {
             _ loc = site ?? ir.Location(source = null, start = 0, length = 0);
-            _ items = ParameterList(value = attrs[index], location = loc);
-            if (items.count(ctx) == 0) { return null; }
-            for Int i in 0..items.count(ctx) { if (items.get(ctx, i) == null) { return null; } }
+            guard ParameterList.decode(ctx, attrs[index], loc) is .some(items) else { return null; }
             parameters = items;
             index += 1;
         }
@@ -1598,6 +1654,8 @@ public struct Record: Copyable, Sendable {
     public Bool exported;
     public ir.Attribute fields;
     public Int count;
+    public Bool packed = false;
+    public Int alignment = 0;
 
     public Field field(self, ir.Context& ctx, Int index) {
         return Field.decode(ctx, ctx.arguments(self.fields)[4 * index + 1])$.some();
@@ -1624,7 +1682,7 @@ public struct Record: Copyable, Sendable {
     }
 
     public Record? decode(ir.Context& ctx, ir.Attribute[]& attrs, ir.Location? site = null) {
-        if (attrs.length < 2 || attrs.length > 8) { return null; }
+        if (attrs.length < 2 || attrs.length > 9) { return null; }
         _ d = ctx.dialect_of(attrs[0]);
         if (!ctx.is_dialect(d, 0, "jiang.syntax") || !declaration_name(ctx, d, attrs[0])
             || ctx.dialect_of(attrs[1]).index != d.index || !string.equal(ctx.attribute_name(attrs[1]), "members")) {
@@ -1643,9 +1701,22 @@ public struct Record: Copyable, Sendable {
             index += 1;
         }
         ir.Attribute? regions! = null;
-        if (attrs.length > index) {
-            if (attrs.length != index + 1 || !valid_bindings(ctx, d, attrs[index], "region")) { return null; }
+        if (index < attrs.length && valid_bindings(ctx, d, attrs[index], "region")) {
             regions = attrs[index];
+            index += 1;
+        }
+        Bool packed! = false;
+        Int alignment! = 0;
+        if (index < attrs.length) {
+            _ attr = attrs[index];
+            _ layout = ctx.arguments(attr);
+            guard index + 1 == attrs.length && ctx.dialect_of(attr).index == d.index
+                && string.equal(ctx.attribute_name(attr), "record_options")
+                && layout.length == 2 && layout[0] is .integer(flag) && (flag == 0 || flag == 1)
+                && layout[1] is .integer(n) && n >= 0 && (n == 0 || (n & (n - 1)) == 0)
+                && (flag != 0 || n != 0) else { return null; }
+            packed = flag == 1;
+            alignment = n;
         }
         _ args = ctx.arguments(attrs[1]);
         if (args.length % 4 != 0) { return null; }
@@ -1659,7 +1730,8 @@ public struct Record: Copyable, Sendable {
             } else if !(args[i * 4 + 3] is .integer(0)) { return null; }
         }
         return Record(name = attrs[0], exported = exported, regions = regions, bounds = bounds, parameters = parameters,
-            fields = attrs[1], clauses = clauses, count = args.length / 4, entry = entry);
+            fields = attrs[1], clauses = clauses, count = args.length / 4, entry = entry,
+            packed = packed, alignment = alignment);
     }
 }
 
@@ -1831,9 +1903,8 @@ Bool valid_match(ir.Context& ctx, ir.Attribute pattern, Int depth) {
         if (string.equal(kind, "_")) { return args.length == 0; }
         return BorrowPattern.decode(ctx, pattern) != null || valid_pattern(ctx, pattern, depth);
     }
-    if (args.length == 0) { return false; }
     if (variant) {
-        guard args[0] is .attribute(name) && (label(ctx, d, name)
+        guard args.length > 0 && args[0] is .attribute(name) && (label(ctx, d, name)
             || valid_path(ctx, d, name) && ctx.arguments(name).length >= 2) else { return false; }
     }
     _ first = if variant { 1 } else { 0 };
@@ -1889,7 +1960,7 @@ Bool valid_pattern(ir.Context& ctx, ir.Attribute attr, Int depth) {
         return binding.annotation != null && !binding.has_default() && !binding.implicit_self;
     }
     _ fields = ctx.arguments(attr);
-    if (!string.equal(ctx.attribute_name(attr), "tuple_pattern") || fields.length == 0) { return false; }
+    if (!string.equal(ctx.attribute_name(attr), "tuple_pattern")) { return false; }
     for part in fields {
         if part is .integer(ignore) && ignore == 0 { continue; }
         guard part is .attribute(child) && (BorrowPattern.decode(ctx, child) != null
@@ -1984,11 +2055,9 @@ public struct FunctionOps: Copyable, Sendable {
 
     public ir.Attribute name(self, ir.Body& body) { return body.attrs(body.root())[1]; }
 
-    /// 定向查询只匹配入口文件中的顶层函数。
-    public Bool matches_function(self, ir.Context& ctx, ir.Body& item, Int file, UInt8[]& name) {
-        return item.location(item.root()).source == file && item.name(item.root()) == self.function
-            && string.equal(ctx.attribute_name(self.name(item)), name)
-            && self.header(ctx, item)$.some().container == null;
+    /// 在已选文件内只匹配顶层函数。
+    public Bool matches_function(self, ir.Context& ctx, ir.Body& item, UInt8[]& name) {
+        return item.name(item.root()) == self.function && self.header(ctx, item)$.some().matches_function(ctx, name);
     }
 
     Evaluation? evaluation_kind(ir.Context& ctx, ir.Attribute marker) {
@@ -1999,23 +2068,35 @@ public struct FunctionOps: Copyable, Sendable {
         return null;
     }
 
-    /// 只存文件内序号。普通发现跳过所有函数，组内函数正文替换不改变这些序号。
+    /// 只存文件内序号。普通函数由声明同步接收，文件发现还需区分顶层求值和函数内部求值。
     public Void index_file(self, ir.Context& ctx, File&! file) {
-        file.non_functions.clear();
+        file.other_declarations.clear();
         file.evaluations = 0;
         for Int i in 0..file.root.children().len() {
             _ item = file.root.children().ref_at(i);
-            if (item.name(item.root()) != self.function) { file.non_functions.add(i); }
-            if (self.evaluates(ctx, item)) { file.evaluations += 1; }
+            _ kind = item.name(item.root());
+            _ initializer = kind == self.function && Self.evaluation_function(ctx, item);
+            if (kind != self.function || initializer) { file.other_declarations.add(i); }
+            if (initializer || self.evaluates_body(ctx, item)) { file.evaluations += 1; }
         }
     }
 
+    Bool evaluation_function(ir.Context& ctx, ir.Body& item) {
+        _ attrs = item.attrs(item.root());
+        return attrs.length > 3 && Self.evaluation_kind(ctx, attrs[3]) != null;
+    }
+
     Bool evaluates(self, ir.Context& ctx, ir.Body& item) {
+        return item.name(item.root()) == self.function && Self.evaluation_function(ctx, item)
+            || self.evaluates_body(ctx, item);
+    }
+
+    Bool evaluates_body(self, ir.Context& ctx, ir.Body& item) {
         _ root = item.root();
-        if (item.name(root) == self.global_binding) { return true; }
-        if (item.name(root) == self.function) {
-            _ attrs = item.attrs(root);
-            if (attrs.length > 3 && Self.evaluation_kind(ctx, attrs[3]) != null) { return true; }
+        // 外部存储只有声明，没有本地初始化表达式。
+        if (item.name(root) == self.global_binding) {
+            if self.header(ctx, item) is .some(method) { return !method.external(); }
+            return true;
         }
         for Int i in 1..item.operation_count() {
             _ kind = item.name(item.operation(i));
@@ -2093,11 +2174,7 @@ public struct FunctionOps: Copyable, Sendable {
         }
         ParameterList? parameters! = null;
         if (next < attrs.length && string.equal(ctx.attribute_name(attrs[next]), "parameters")) {
-            _ items = ParameterList(value = attrs[next], location = loc);
-            if (items.count(ctx) == 0) { return null; }
-            for Int i in 0..items.count(ctx) {
-                if (items.get(ctx, i) == null) { return null; }
-            }
+            guard ParameterList.decode(ctx, attrs[next], loc) is .some(items) else { return null; }
             parameters = items;
             next += 1;
         }
@@ -2502,7 +2579,6 @@ public struct FunctionOps: Copyable, Sendable {
 
     public FunctionOps define(ir.Context&! ctx) {
         _ d = register(ctx);
-        define_declaration(ctx, d, "package_field", verify_package_field);
         define_declaration(ctx, d, "alias", verify_alias);
         define_declaration(ctx, d, "extend", verify_extension);
         define_declaration(ctx, d, "associated", verify_associated);

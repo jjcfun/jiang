@@ -3,6 +3,7 @@
 #end
 
 import ir;
+alias list = import "../../../support/list.jiang";
 alias checks = import "./generic_checks.jiang";
 import func;
 import loan_types;
@@ -53,7 +54,10 @@ ir.Value invoke(
 ) {
     ir.Type[1] inputs = [func.component(ctx, signature, 1)$.some()];
     ir.Type[1] outputs = [func.component(ctx, signature, 0)$.some()];
-    ir.Value[1] args = [storage.unary(ctx, out, block, storage.borrow, slot, inputs[0], loc)];
+    // 具体化时可以沿用原循环已建立的借用，避免改变取值和借用的位置。
+    _ receiver = if out.type_of(slot) == inputs[0] { slot }
+        else { storage.unary(ctx, out, block, storage.borrow, slot, inputs[0], loc) };
+    ir.Value[1] args = [receiver];
     ir.Attribute[1] attrs = [signature];
     _ op = out.append(ctx, block, ctx.specialize(call, inputs[..], outputs[..]), args[..], loc, attrs[..]);
     return out.result(op);
@@ -68,15 +72,15 @@ enum Methods: Copyable {
 @life()
 async Methods@Issue methods(
     ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests,
-    ir.Symbol owner, ir.Type base, ir.Location loc, checks.Definition&! pending
+    ir.Symbol owner, ir.Type base, ir.Location loc, checks.Definition&! pending, ir.RequestInput&? wait = null
 ) {
     _ batch! = checks.Batch();
-    _ make = try requests.iteration_method(ctx, resolution, owner, base, .make, loc, batch$.mut_ref())
+    _ make = try requests.protocol_method(ctx, resolution, owner, base, .make, loc, batch$.mut_ref(), wait = wait)
         catch issue { throw issue; };
     if make is .some(factory) {
         _ t = func.component(ctx, factory, 0)$.some();
         if batch.requirements.transfer(ctx, requests.layouts(), pending.owner, t, loc) is .some(issue) { throw issue; }
-        _ step = try requests.iteration_method(ctx, resolution, owner, t, .next, loc, batch$.mut_ref())
+        _ step = try requests.protocol_method(ctx, resolution, owner, t, .next, loc, batch$.mut_ref(), wait = wait)
             catch issue { throw issue; };
         guard step is .some(next) else { throw Issue(location = loc, code = "for_iterable_type_mismatch"); }
         _ result = func.component(ctx, next, 0)$.some();
@@ -86,9 +90,9 @@ async Methods@Issue methods(
         pending.batch.merge(batch);
         return .sequence(factory, next);
     }
-    _ ptr = try requests.iteration_method(ctx, resolution, owner, base, .pointer, loc, batch$.mut_ref())
+    _ ptr = try requests.protocol_method(ctx, resolution, owner, base, .pointer, loc, batch$.mut_ref(), wait = wait)
         catch issue { throw issue; };
-    _ length = try requests.iteration_method(ctx, resolution, owner, base, .length, loc, batch$.mut_ref())
+    _ length = try requests.protocol_method(ctx, resolution, owner, base, .length, loc, batch$.mut_ref(), wait = wait)
         catch issue { throw issue; };
     guard ptr is .some(address) && length is .some(size)
         && mem.Pointer.decode(ctx, func.component(ctx, address, 0)$.some()) is .some(pointer)
@@ -119,7 +123,8 @@ public async Iteration@Issue lower(
     ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests, ir.Body&! out,
     ir.Block from, ir.OperationName call,
     access.Ops storage, numeric.Ops numbers, cf.BranchOps branches,
-    ir.Value iterable, ir.Value? upper, source.BindingMode mode, ir.Location loc, checks.Definition&! pending
+    ir.Value iterable, ir.Value? upper, source.BindingMode mode, ir.Location loc, checks.Definition&! pending,
+    ir.RequestInput&? wait = null
 ) {
     _ arrays = storage.arrays;
     _ word = arrays.word;
@@ -160,7 +165,7 @@ public async Iteration@Issue lower(
         } else {
             _ owner = func.symbol(ctx, out.attrs(out.root())[0])$.some();
             _ base = loan_types.referent(ctx, t) ?? t;
-            _ selected = try methods(ctx, resolution, requests, owner, base, loc, pending)
+            _ selected = try methods(ctx, resolution, requests, owner, base, loc, pending, wait = wait)
                 catch issue { throw issue; };
             first = arrays.number(ctx, out, from, 0, loc);
             ir.Value slot;
@@ -216,4 +221,212 @@ public async Iteration@Issue lower(
     }
     _ loop = Loop(head = head, exit = exit, next_index = next);
     return Iteration(edges = loop, entry = entry, item = item, temporary = temporary, indexed = indexed);
+}
+
+/// 实例与直接遍历共用协议调用和数组投影。删除操作由调用方与其他清理一起提交。
+public Bool bind(
+    ir.Context& ctx, access.Ops storage, ir.OperationName call, ir.Body&! body,
+    specialization.ContiguousUses& uses, specialization.Plan& plan,
+    list.ArrayList<ir.Operation>&! removed, list.ArrayList<ir.Value>&! discarded
+) {
+    for loop in uses.loops.slice() {
+        for choice in plan.sequences.slice() {
+            if (choice.receiver != loop.receiver) { continue; }
+            if (!bind_sequence(ctx, storage, call, body, loop, choice, removed, discarded)) { return false; }
+            break;
+        }
+    }
+    for index in plan.contiguous_calls.slice() {
+        if (!expand_contiguous(ctx, storage, body, body.operation(index), removed)) { return false; }
+    }
+    return true;
+}
+
+/// 改写循环入口、条件和元素来源，保留原循环体及其所有出口。旧操作与索引块参数
+/// 在验证完位置和借用之后一起删除，避免重排模板中登记的操作编号。
+Bool bind_sequence(
+    ir.Context& ctx, access.Ops storage, ir.OperationName call, ir.Body&! body,
+    specialization.IndexedLoop loop,
+    specialization.SequenceBinding binding,
+    list.ArrayList<ir.Operation>&! removed, list.ArrayList<ir.Value>&! discarded
+) {
+    guard body.definition(body.value(loop.address.index)) is .result(pointer, _)
+        && body.definition(body.value(loop.length.index)) is .result(length, _)
+        && body.definition(body.value(loop.start.index)) is .result(start, _)
+        && body.definition(body.value(loop.increment.index)) is .result(add, _)
+        && body.definition(body.input(add, 1)) is .result(one, _)
+        && body.definition(body.input(add, 0)) is .argument(header, _)
+        && body.definition(body.input(body.last(header)$.some(), 0)) is .result(test, _)
+        && body.definition(body.input(length, 0)) is .result(view, _)
+        && ctx.prototype(body.name(view)) == storage.borrow
+        else { return false; }
+
+    _ loc = body.location(pointer);
+    _ entry = body.parent_block(pointer)$.some();
+    _ tail = body.detach_before(pointer);
+    _ iterator = invoke(ctx, body, entry, storage, call, binding.make_signature, body.input(pointer, 0), loc);
+    _ cursor = storage.arrays.storage(ctx, body, entry, iterator, body.type_of(iterator), loc);
+    body.append_suffix(entry, tail);
+
+    _ condition = body.detach_before(test);
+    _ result = invoke(ctx, body, header, storage, call, binding.step_signature, cursor, loc);
+    _ tag = aggregate.discriminant_type(ctx, body.type_of(result))$.some();
+    _ present = storage.discriminant(ctx, body, header, result, tag, loc);
+    body.append_suffix(header, condition);
+    if (!body.replace_uses(body.result(test), present)) { return false; }
+
+    // 丢弃绑定只推进游标。循环生成的首地址至多有一个索引使用点。
+    if body.first_use(body.result(pointer)) is .some(edge) {
+        _ index = body.use_at(edge).user;
+        guard body.use_at(edge).next == null && ctx.prototype(body.name(index)) == storage.memory.pointer_index
+            && body.input(index, 1) == body.argument(header, 0)
+            && body.first_use(body.result(index)) is .some(use) && body.use_at(use).next == null
+            else { return false; }
+        _ load = body.use_at(use).user;
+        if (ctx.prototype(body.name(load)) != storage.copy_op) { return false; }
+        _ success = body.parent_block(index)$.some();
+        _ suffix = body.detach_before(index);
+        _ value = storage.unwrap(ctx, body, success, result, loc);
+        body.append_suffix(success, suffix);
+        if (!body.replace_uses(body.result(load), value)) { return false; }
+        removed.add(index);
+        removed.add(load);
+    }
+    ir.Operation[7] old = [pointer, view, length, start, test, one, add];
+    for op in old { removed.add(op); }
+    discarded.add(body.argument(header, 0));
+    return true;
+}
+
+/// 保留循环控制流。内建接收者在初始化和借用检查前恢复数组位置或切片来源，
+/// 用户协议仍使用 ptr 的实际返回值。显式裸指针表达式不参与此改写。
+public Bool bind_loop_index(
+    ir.Context& ctx, access.Ops ops, ir.OperationName method, ir.Body&! body, ir.Value address
+) {
+    guard body.definition(address) is .result(call, _) && ctx.prototype(body.name(call)) == method
+        else { return false; }
+    _ view = body.input(call, 0);
+    _ t = body.type_of(view);
+    ir.Value base;
+    if (mem.Slice.decode(ctx, t) != null) { base = view; }
+    else if loan_types.referent(ctx, t) is .some(element) && aggregate.ArrayType.decode(ctx, element) != null {
+        guard body.definition(view) is .result(op, _) && ctx.prototype(body.name(op)) == ops.borrow
+            else { return false; }
+        base = body.input(op, 0);
+    } else { return true; }
+    guard body.first_use(address) is .some(u) else { return true; }
+    if (body.use_at(u).next != null) { return false; }
+    _ index = body.use_at(u).user;
+    if (ctx.prototype(body.name(index)) != ops.memory.pointer_index) { return false; }
+    _ offset = body.input(index, 1);
+    ir.Type[2] inputs = [body.type_of(base), body.type_of(offset)];
+    ir.Type[1] outputs = [body.type_of(body.result(index))];
+    // 实例化结束时统一登记转换，避免为同一签名追加两条规则。
+    _ proto = if base == view { ops.arrays.views.index } else { ops.arrays.index };
+    _ target = ctx.specialize(proto, inputs[..], outputs[..]);
+    ir.Value[2] args = [base, offset];
+    ir.Attribute[0] empty = [];
+    return body.refine(ctx, index, target, args[..], empty[..]);
+}
+
+/// 已经通过借用检查的核心协议调用才能在这里展开。普通实现保留原调用和副作用。
+Bool expand_contiguous(
+    ir.Context& ctx, access.Ops ops, ir.Body&! body, ir.Operation op, list.ArrayList<ir.Operation>&! removed
+) {
+    ir.Value receiver! = body.input(op, 0);
+    ir.Type input! = body.type_of(receiver);
+    _ loc = body.location(op);
+    _ block = body.parent_block(op)$.some();
+    // 按值参数的槽存放句柄本身。借用拥有者或读取切片，不把槽当成解引用投影。
+    if body.definition(receiver) is .result(source, _) && ctx.prototype(body.name(source)) == ops.borrow
+        && body.definition(body.input(source, 0)) is .result(storage, _)
+        && ctx.prototype(body.name(storage)) != ops.deref
+        && ctx.prototype(body.name(storage)) != ops.heap.pointee
+        && ops.element(ctx, body, body.input(source, 0)) is .some(stored) {
+        _ slot = body.input(source, 0);
+        if mem.Slice.owned(ctx, stored) is .some(owner) && loan_types.referent(ctx, input) == stored {
+            _ view = mem.Slice(element = owner.element, writable = false, sentinel = owner.sentinel);
+            input = view.type_of(ctx);
+            _ tail = body.detach_before(op);
+            if body.first_use(receiver) is .some(u) && body.use_at(u).next == null { removed.add(source); }
+            receiver = ops.unary(ctx, body, block, ops.arrays.views.borrow, slot, input, loc);
+            body.append_suffix(block, tail);
+        } else if mem.Slice.decode(ctx, stored) != null
+            && mem.Slice.decode(ctx, input) != null {
+            _ tail = body.detach_before(source);
+            _ read = if loan_types.writable(ctx, stored) == true { ops.reborrow_slot } else { ops.copy_op };
+            _ value = ops.unary(ctx, body, block, read, slot, stored, loc);
+            _ shared = if stored == input { value } else {
+                ops.unary(ctx, body, block, ops.arrays.views.reborrow, value, input, loc)
+            };
+            body.append_suffix(block, tail);
+            if (!body.replace_uses(receiver, shared)) { return false; }
+            removed.add(source);
+            receiver = shared;
+        }
+    }
+    _ slice = mem.Slice.decode(ctx, input);
+    aggregate.ArrayType? array = if loan_types.referent(ctx, input) is .some(t) {
+        aggregate.ArrayType.decode(ctx, t)
+    } else { null };
+    if (array == null && slice == null) { return true; }
+    _ result = body.result(op);
+    _ output = body.type_of(result);
+    // 独用的数组借用可直接还原成位置。长度和已恢复为安全投影的循环无需取址。
+    ir.Value? direct! = null;
+    if array != null && body.definition(receiver) is .result(source, _)
+        && ctx.prototype(body.name(source)) == ops.borrow
+        && body.first_use(receiver) is .some(edge) && body.use_at(edge).next == null {
+        direct = body.input(source, 0);
+        removed.add(source);
+    }
+    if output != ops.word {
+        if (body.first_use(result) == null) { removed.add(op); return true; }
+        _ element = if array is .some(a) { a.element } else { slice$.some().element };
+        guard mem.Pointer.decode(ctx, output) is .some(ptr) && ptr.element == element && !ptr.writable
+            else { return false; }
+    }
+    // 只读的长度和首地址操作不传递写权限。保留原借用来源，仅折叠本调用独用的重借用链。
+    if (slice != null) {
+        // C& 和 C^ 实例化为切片后，模板中的裸 C 位置不再有独立的存储表示。
+        if body.definition(receiver) is .result(loan, _) && ctx.prototype(body.name(loan)) == ops.borrow
+            && body.definition(body.input(loan, 0)) is .result(projection, _) {
+            _ origin = body.input(projection, 0);
+            _ kind = ctx.prototype(body.name(projection));
+            if (kind != ops.deref && kind != ops.heap.pointee) { return false; }
+            _ proto = if kind == ops.deref { ops.arrays.views.reborrow } else { ops.arrays.views.borrow };
+            ir.Type[1] types = [body.type_of(origin)];
+            ir.Type[1] outputs = [input];
+            _ target = ctx.specialize(proto, types[..], outputs[..]);
+            ir.Value[1] args = [origin];
+            ir.Attribute[0] attrs = [];
+            if (!body.refine(ctx, loan, target, args[..], attrs[..])) { return false; }
+            if (body.first_use(body.result(projection)) == null) { removed.add(projection); }
+        }
+        while body.definition(receiver) is .result(parent, _)
+            && ctx.prototype(body.name(parent)) == ops.arrays.views.reborrow
+            && body.first_use(receiver) is .some(u) && body.use_at(u).next == null {
+            removed.add(parent);
+            receiver = body.input(parent, 0);
+        }
+    }
+    _ suffix = body.detach_before(op);
+    ir.Value value;
+    if (output == ops.word) {
+        value = if array is .some(a) { ops.arrays.number(ctx, body, block, a.length, loc) }
+            else { ops.arrays.length(ctx, body, block, receiver, loc) };
+    } else {
+        _ base = if slice != null { receiver } else {
+            direct ?? ops.address(ctx, body, block, receiver, loan_types.referent(ctx, input)$.some(), loc)
+        };
+        _ element = if array is .some(a) { a.element } else { slice$.some().element };
+        _ projection = if slice != null { ops.arrays.views.index } else { ops.arrays.index };
+        _ zero = ops.arrays.number(ctx, body, block, 0, loc);
+        _ first = ops.arrays.indexed_place(ctx, body, block, base, zero, element, projection, loc);
+        value = ops.unary(ctx, body, block, ops.memory.pointer, first, output, loc);
+    }
+    body.append_suffix(block, suffix);
+    if (!body.replace_uses(result, value)) { return false; }
+    removed.add(op);
+    return true;
 }

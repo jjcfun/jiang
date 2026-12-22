@@ -4,18 +4,19 @@
 #end
 import std;
 alias ir = import "../../../../../src/compiler/ir";
-alias lowering = import "../../../../../src/compiler/rebuild/lowering.jiang";
+alias lowering = import "../../../../../src/compiler/pipeline/lowering.jiang";
 alias cold = import "../cold.jiang";
+alias data_ir = import "../../../../../src/compiler/pipeline/constant_data.jiang";
 alias string = import "../../../../../src/compiler/support/string.jiang";
 alias sources = import "../../../../../src/compiler/source/store.jiang";
 alias diagnostic = import "../../../../../src/compiler/diagnostic.jiang";
 alias domains = import "../../../../../src/compiler/support/domains.jiang";
 alias syntax = import "../../../../../src/compiler/dialect/jiang/syntax";
 alias sema = import "../../../../../src/compiler/dialect/jiang/sema";
-alias convert = import "../../../../../src/compiler/rebuild/convert.jiang";
-alias stages = import "../../../../../src/compiler/rebuild/stages.jiang";
-alias inputs = import "../../../../../src/compiler/rebuild/inputs.jiang";
-alias packages = import "../../../../../src/compiler/rebuild/package_graph.jiang";
+alias convert = import "../../../../../src/compiler/pipeline/convert.jiang";
+alias stages = import "../../../../../src/compiler/pipeline/stages.jiang";
+alias inputs = import "../../../../../src/compiler/pipeline/inputs.jiang";
+alias packages = import "../../../../../src/compiler/pipeline/package_graph.jiang";
 
 /// 独立断言冷编译预期，防止两侧同时错误通过。
 Bool outcome(Bool ok, diagnostic.DiagnosticStore& errors, UInt8[]&? code, Int offset) {
@@ -23,22 +24,25 @@ Bool outcome(Bool ok, diagnostic.DiagnosticStore& errors, UInt8[]&? code, Int of
     if (ok) { return false; }
     if (errors.len() != 1) { return false; }
     _ issue = errors.get(0);
-    return issue.severity == .error && string.equal(issue.code.text, name) && issue.range.span.start == offset;
+    return issue.severity == .error && string.equal(issue.code.text(), name) && issue.range.span.start == offset;
 }
 
 /// 每轮检查状态和完整诊断都必须与新会话一致。
-async Bool edits(UInt8[]& base, UInt8[]& changed, UInt8[]&? cold_error = null, Int offset = 0) {
+async Bool edits(
+    UInt8[]& base, UInt8[]& changed, UInt8[]&? cold_error = null, Int offset = 0, Bool retain = false
+) {
     _ p! = convert.Pipeline();
     _ ops = syntax.FunctionOps.define(p.ctx$.mut_ref());
     p.ctx.publish_operations();
     _ pass = p.function_pass(ops);
-    _ q! = sema.signatures.Requests(cold.target(p$.ref()), true);
+    _ q! = sema.signatures.Requests(cold.target(p$.ref()));
     _ files! = sources.SourceStore();
     _ graph! = packages.Graph();
     _ loaded! = inputs.FileInputs();
-    _ output! = stages.Publication(retain = true);
+    _ output! = stages.Publication();
     _ errors! = diagnostic.DiagnosticStore();
     Bool passed! = true;
+    ir.Operation? retained! = null;
     // 初始、修改、原样重试、撤销、再次修改。
     for Int i in 0..5 {
         _ modified = i != 0 && i != 3;
@@ -46,8 +50,29 @@ async Bool edits(UInt8[]& base, UInt8[]& changed, UInt8[]&? cold_error = null, I
         _ entry = files.set_overlay("test/rebuild/fixtures/modules/api.jiang", text);
         _ count = cold.refresh(loaded$.mut_ref(), p$.mut_ref(), pass$.ref(), files$.mut_ref(), entry, graph$.mut_ref(),
             q$.mut_ref(), output$.mut_ref(), errors$.mut_ref());
-        if (count == null && cold_error != null) { assert(output.len() == 0); }
+        if (count == null && cold_error != null) {
+            assert(output.len() == 0);
+            assert(output.needs_check);
+            // 独立正文仍可用于刷新重试。消费失败的结果时任何目标都不得执行或再次报告诊断。
+            if (retain) {
+                _ root = output.access<ir.Operation>({ data => data.results.body_at(0).root() });
+                if (i == 2) { assert(root == retained); }
+                retained = root;
+            }
+            stages.Stage[8] modes = [.check, .syntax_ir, .signatures, .resolution, .sema_ir, .core_ir,
+                .llvm_ir, .runtime];
+            _ dump! = std.StringBuilder();
+            dump.append("prior");
+            _ blocked! = diagnostic.DiagnosticStore();
+            Bool packed! = true;
+            for mode in modes {
+                assert(!lowering.finish(loaded.target(mode), p$.mut_ref(), q$.ref(), output$.mut_ref(),
+                    dump$.mut_ref(), blocked$.mut_ref(), files$.mut_ref(), packed$.mut_ref()));
+                assert(blocked.empty() && packed && string.equal(dump.slice(), "prior"));
+            }
+        }
         if (count != null) {
+            assert(!output.needs_check);
             if (i == 2) { assert(count == 0); }
             _ region = p.comptime_region;
             assert(output.access<Bool>({ [region] data =>
@@ -78,24 +103,46 @@ async Bool edits(UInt8[]& base, UInt8[]& changed, UInt8[]&? cold_error = null, I
     return passed;
 }
 
+/// 本例的解析图只有一个块，块内各行都是独立事实。保留边界和每项的出现次数，允许并行写入换序。
+Bool same_graph(std.String left, std.String right) {
+    _ lines = left.split("\n");
+    _ remaining! = right.split("\n");
+    _ last = lines.slice().length - 1;
+    if (last < 3 || remaining.slice().length != last + 1) { return false; }
+    Int[3] edges = [0, 1, last];
+    for i in edges {
+        if (!string.equal(lines.slice()[i].bytes(), remaining.slice()[i].bytes())) { return false; }
+    }
+    for ref line in lines.slice()[2..last] {
+        Int i! = 2;
+        while i + 1 < remaining.slice().length && !string.equal(line.bytes(), remaining.slice()[i].bytes()) {
+            i += 1;
+        }
+        if (i + 1 == remaining.slice().length) { return false; }
+        remaining.remove(i);
+    }
+    return true;
+}
+
 /// 一份已检查的发布表连续供转储和发射使用。每次同冷编译比较，并确认原始正文未被移走。
 async Bool targets() {
     _ p! = convert.Pipeline();
     _ ops = syntax.FunctionOps.define(p.ctx$.mut_ref());
     p.ctx.publish_operations();
     _ pass = p.function_pass(ops);
-    _ q! = sema.signatures.Requests(cold.target(p$.ref()), true);
+    _ q! = sema.signatures.Requests(cold.target(p$.ref()));
     _ files! = sources.SourceStore();
     _ graph! = packages.Graph();
     _ loaded! = inputs.FileInputs();
-    _ output! = stages.Publication(retain = true);
+    _ output! = stages.Publication();
     _ errors! = diagnostic.DiagnosticStore();
     _ entry = files.set_overlay("test/rebuild/fixtures/modules/api.jiang",
         "Int read() { 42 } const Int x = comptime { read() }; Int main() { x }");
     assert(cold.refresh(loaded$.mut_ref(), p$.mut_ref(), pass$.ref(), files$.mut_ref(), entry, graph$.mut_ref(),
         q$.mut_ref(), output$.mut_ref(), errors$.mut_ref()) != null);
     _ original = output.access<ir.Operation>({ data => data.results.body_at(0).root() });
-    stages.Stage[7] modes = [.sema_ir, .core_ir, .llvm_ir, .runtime, .check, .sema_ir, .runtime];
+    stages.Stage[11] modes = [.syntax_ir, .signatures, .resolution, .sema_ir, .core_ir, .llvm_ir, .runtime, .check,
+        .sema_ir, .runtime, .signatures];
     for mode in modes {
         _ text! = std.StringBuilder();
         Bool unaligned! = false;
@@ -109,11 +156,164 @@ async Bool targets() {
         assert(cold.compile(files$.ref(), entry, false, fresh$.mut_ref(), expected$.mut_ref(),
             mode, reference$.mut_ref(), packed$.mut_ref()));
         assert(errors.empty() && expected.empty() && packed == unaligned);
-        assert(string.equal(text.slice(), reference.slice()));
+        cold.expand_dump(p.ctx$.ref(), mode, text$.mut_ref());
+        if (mode == .signatures) { assert(string.equal(text.slice(), "Int read()\nInt x()\nInt main()\n")); }
+        if (mode == .resolution) { assert(same_graph(text.into_string(), reference.into_string())); }
+        else { assert(string.equal(text.slice(), reference.slice())); }
         assert(output.access<ir.Operation>({ data => data.results.body_at(0).root() }) == original);
     }
-    return cold.refresh(loaded$.mut_ref(), p$.mut_ref(), pass$.ref(), files$.mut_ref(), entry, graph$.mut_ref(),
-        q$.mut_ref(), output$.mut_ref(), errors$.mut_ref()) == 0;
+    assert(cold.refresh(loaded$.mut_ref(), p$.mut_ref(), pass$.ref(), files$.mut_ref(), entry, graph$.mut_ref(),
+        q$.mut_ref(), output$.mut_ref(), errors$.mut_ref()) == 0);
+    files.set_overlay("test/rebuild/fixtures/modules/api.jiang", "Int changed() { 7 } Int main() { changed() }");
+    _ dump! = std.StringBuilder();
+    Bool flag! = true;
+    _ before = output.len();
+    for mode in modes {
+        assert(!lowering.finish(loaded.target(mode), p$.mut_ref(), q$.ref(), output$.mut_ref(),
+            dump$.mut_ref(), errors$.mut_ref(), files$.mut_ref(), flag$.mut_ref()));
+        assert(!lowering.finish(loaded.target(mode), p$.mut_ref(), q$.ref(), output$.mut_ref(),
+            dump$.mut_ref(), errors$.mut_ref(), files$.mut_ref(), flag$.mut_ref(), .transfer));
+        assert(dump.slice().length == 0 && errors.empty() && flag && output.len() == before);
+        assert(output.access<ir.Operation>({ data => data.results.body_at(0).root() }) == original);
+    }
+    assert(cold.refresh(loaded$.mut_ref(), p$.mut_ref(), pass$.ref(), files$.mut_ref(), entry, graph$.mut_ref(),
+        q$.mut_ref(), output$.mut_ref(), errors$.mut_ref()) != null);
+    assert(lowering.finish(loaded.target(.signatures), p$.mut_ref(), q$.ref(), output$.mut_ref(),
+        dump$.mut_ref(), errors$.mut_ref(), files$.mut_ref(), flag$.mut_ref())
+        && string.equal(dump.slice(), "Int changed()\nInt main()\n"));
+    assert(files.clear_overlay("test/rebuild/fixtures/modules/api.jiang"));
+    assert(!lowering.finish(loaded.target(.runtime), p$.mut_ref(), q$.ref(), output$.mut_ref(),
+        dump$.mut_ref(), errors$.mut_ref(), files$.mut_ref(), flag$.mut_ref(), .transfer));
+    return !lowering.finish(loaded.target(.runtime), p$.mut_ref(), q$.ref(), output$.mut_ref(),
+        dump$.mut_ref(), errors$.mut_ref(), files$.mut_ref(), flag$.mut_ref())
+        && string.equal(dump.slice(), "Int changed()\nInt main()\n");
+}
+
+/// 一次性检查没有移交定义。用同一入口开始刷新时，不能继承缺少正文读取的临时常量。
+async Bool after_transfer(Bool fail) {
+    _ p! = convert.Pipeline();
+    _ ops = syntax.FunctionOps.define(p.ctx$.mut_ref());
+    p.ctx.publish_operations();
+    _ pass = p.function_pass(ops);
+    _ q! = sema.signatures.Requests(cold.target(p$.ref()));
+    _ files! = sources.SourceStore();
+    _ graph! = packages.Graph();
+    _ loaded! = inputs.FileInputs();
+    _ errors! = diagnostic.DiagnosticStore();
+    _ text! = std.StringBuilder();
+    Bool packed! = false;
+    UInt8[]& path = "test/rebuild/fixtures/modules/api.jiang";
+    UInt8[]& initial = if fail {
+        "Int read() { 42 } const Int x = read(); const Int z = comptime { assert(false); 1 }; Int main() { x }"
+    } else { "Int read() { 42 } const Int x = read(); Int main() { x }" };
+    _ entry = files.set_overlay(path, initial);
+    _ result = loaded.compile(p$.mut_ref(), ops, entry, graph$.mut_ref(), files$.mut_ref(), q$.mut_ref(),
+        .check, null, false, text$.mut_ref(), errors$.mut_ref(), packed$.mut_ref());
+    if (fail) {
+        assert(result is .failed && errors.len() == 1);
+        assert(string.equal(errors.get(0).code.text(), "comptime_assertion_failed"));
+    } else { assert(result is .delivered && errors.empty()); }
+    _ name = q.symbols_view().definition(p.ctx$.ref(), null, "x")$.some();
+    _ key = data_ir.evaluation_key(p.ctx$.ref(), name, p.word, false);
+    _ old = p.ctx.shared.read(key)$.some();
+    assert(old.value == data_ir.frozen(p.ctx$.ref(), key, .bits(42)));
+    _ output! = stages.Publication();
+    files.set_overlay(path, "Int read() { 43 } const Int x = read(); Int main() { x }");
+    assert(cold.refresh(loaded$.mut_ref(), p$.mut_ref(), pass$.ref(), files$.mut_ref(), entry, graph$.mut_ref(),
+        q$.mut_ref(), output$.mut_ref(), errors$.mut_ref()) != null);
+    assert(!p.ctx.shared.current(old));
+    _ current = p.ctx.shared.read(key)$.some();
+    assert(current.value == data_ir.frozen(p.ctx$.ref(), key, .bits(43)));
+    assert(cold.refresh(loaded$.mut_ref(), p$.mut_ref(), pass$.ref(), files$.mut_ref(), entry, graph$.mut_ref(),
+        q$.mut_ref(), output$.mut_ref(), errors$.mut_ref()) == 0);
+    return p.ctx.shared.current(current) && errors.empty();
+}
+
+/// 完整冷检查后单独撤回求值。其他目标重算的新值也必须依赖实际执行的正文。
+async Bool reissue(stages.Stage mode) {
+    _ p! = convert.Pipeline();
+    _ ops = syntax.FunctionOps.define(p.ctx$.mut_ref());
+    p.ctx.publish_operations();
+    _ pass = p.function_pass(ops);
+    _ q! = sema.signatures.Requests(cold.target(p$.ref()));
+    _ files! = sources.SourceStore();
+    _ graph! = packages.Graph();
+    _ loaded! = inputs.FileInputs();
+    _ errors! = diagnostic.DiagnosticStore();
+    _ text! = std.StringBuilder();
+    Bool packed! = false;
+    UInt8[]& path = "test/rebuild/fixtures/modules/api.jiang";
+    _ entry = files.set_overlay(path, "Int read() { 42 } const Int x = read(); Int main() { x }");
+    guard loaded.compile(p$.mut_ref(), ops, entry, graph$.mut_ref(), files$.mut_ref(), q$.mut_ref(),
+        .check, null, false, text$.mut_ref(), errors$.mut_ref(), packed$.mut_ref(), true) is .definitions(results)
+        else { return false; }
+    _ output! = results;
+    _ name = q.symbols_view().definition(p.ctx$.ref(), null, "x")$.some();
+    _ key = data_ir.evaluation_key(p.ctx$.ref(), name, p.word, false);
+    _ original = p.ctx.shared.read(key)$.some();
+    assert(original.value == data_ir.frozen(p.ctx$.ref(), key, .bits(42)));
+    ir.Attribute[1] changed = [key];
+    assert(p.ctx.shared.update(changed[..], { => true }));
+    assert(!p.ctx.shared.current(original) && output.current(p.ctx$.ref()));
+    assert(lowering.finish(loaded.target(mode), p$.mut_ref(), q$.ref(), output$.mut_ref(),
+        text$.mut_ref(), errors$.mut_ref(), files$.mut_ref(), packed$.mut_ref()));
+    _ issued = p.ctx.shared.read(key)$.some();
+    assert(issued.value == original.value && !issued.same_version(original));
+    files.set_overlay(path, "Int read() { 43 } const Int x = read(); Int main() { x }");
+    assert(cold.refresh(loaded$.mut_ref(), p$.mut_ref(), pass$.ref(), files$.mut_ref(), entry, graph$.mut_ref(),
+        q$.mut_ref(), output$.mut_ref(), errors$.mut_ref()) != null);
+    assert(!p.ctx.shared.current(issued));
+    assert(p.ctx.shared.read(key)$.some().value == data_ir.frozen(p.ctx$.ref(), key, .bits(43)));
+    _ actual! = std.StringBuilder();
+    assert(lowering.finish(loaded.target(.runtime), p$.mut_ref(), q$.ref(), output$.mut_ref(),
+        actual$.mut_ref(), errors$.mut_ref(), files$.mut_ref(), packed$.mut_ref()));
+    _ fresh! = sources.SourceStore();
+    _ expected! = diagnostic.DiagnosticStore();
+    _ reference! = std.StringBuilder();
+    assert(cold.compile(files$.ref(), entry, false, fresh$.mut_ref(), expected$.mut_ref(),
+        .runtime, reference$.mut_ref(), packed$.mut_ref()));
+    return errors.empty() && expected.empty() && string.equal(actual.slice(), reference.slice());
+}
+
+/// 每种定向查询都使用独立会话，校验请求保留时也不会返回整组定义。
+async Void selected(stages.Stage mode, std.StringBuilder&! text) {
+    _ files! = sources.SourceStore();
+    _ entry = files.set_overlay("test/rebuild/fixtures/modules/api.jiang", "Int first() { 7 } Int other() { lost }");
+    _ p! = convert.Pipeline();
+    _ ops = syntax.FunctionOps.define(p.ctx$.mut_ref());
+    p.ctx.publish_operations();
+    _ q! = sema.signatures.Requests(cold.target(p$.ref()));
+    _ graph! = packages.Graph();
+    _ loaded! = inputs.FileInputs();
+    _ local! = diagnostic.DiagnosticStore();
+    Bool packed! = false;
+    _ product = loaded.compile(p$.mut_ref(), ops, entry, graph$.mut_ref(), files$.mut_ref(), q$.mut_ref(),
+        mode, "first", false, text, local$.mut_ref(), packed$.mut_ref(), true);
+    assert(product is .delivered && local.empty());
+    _ all! = sources.SourceStore();
+    _ issue! = diagnostic.DiagnosticStore();
+    assert(!cold.check(files$.ref(), entry, false, all$.mut_ref(), issue$.mut_ref()));
+    assert(issue.len() == 1 && string.equal(issue.get(0).code.text(), "unresolved_value"));
+}
+
+/// 暂存的转储不能泄露早于求值错误的正文。单项查询不会检查无关正文或交付整组。
+async Void delivery() {
+    UInt8[]& path = "test/rebuild/fixtures/modules/api.jiang";
+    _ files! = sources.SourceStore();
+    _ entry = files.set_overlay(path,
+        "Int first() { 7 } const Int x = comptime { assert(false); 1 }; Int main() { x }");
+    _ text! = std.StringBuilder();
+    text.append("prior");
+    Bool packed! = true;
+    _ fresh! = sources.SourceStore();
+    _ errors! = diagnostic.DiagnosticStore();
+    assert(!cold.compile(files$.ref(), entry, false, fresh$.mut_ref(), errors$.mut_ref(),
+        .sema_ir, text$.mut_ref(), packed$.mut_ref()));
+    assert(errors.len() == 1 && string.equal(errors.get(0).code.text(), "comptime_assertion_failed"));
+    assert(string.equal(text.slice(), "prior") && packed);
+    selected(.check, text$.mut_ref());
+    selected(.signatures, text$.mut_ref());
+    assert(string.equal(text.slice(), "priorInt first()\n"));
 }
 
 /// 入口撤回与恢复不能留下旧角色。普通声明编辑始终保留未受影响的正文。
@@ -122,11 +322,11 @@ async Void entries() {
     _ ops = syntax.FunctionOps.define(p.ctx$.mut_ref());
     p.ctx.publish_operations();
     _ pass = p.function_pass(ops);
-    _ q! = sema.signatures.Requests(cold.target(p$.ref()), true);
+    _ q! = sema.signatures.Requests(cold.target(p$.ref()));
     _ files! = sources.SourceStore();
     _ graph! = packages.Graph();
     _ loaded! = inputs.FileInputs();
-    _ output! = stages.Publication(retain = true);
+    _ output! = stages.Publication();
     _ errors! = diagnostic.DiagnosticStore();
     UInt8[]& initial = "Int f() { 42 } Int main() { f() }";
     UInt8[]& other = "Int f() { 42 } Int run() { f() }";
@@ -144,9 +344,19 @@ async Void entries() {
         _ expected! = diagnostic.DiagnosticStore();
         _ ok = cold.check(files$.ref(), entry, false, fresh$.mut_ref(), expected$.mut_ref());
         assert(ok == (i != 5 && i != 6 && i != 8) && ok == (count != null));
+        assert(output.needs_check == !ok);
+        if (!ok) {
+            assert(output.len() == 0);
+            _ blocked! = diagnostic.DiagnosticStore();
+            _ dump! = std.StringBuilder();
+            Bool flag! = false;
+            assert(!lowering.finish(loaded.target(.sema_ir), p$.mut_ref(), q$.ref(), output$.mut_ref(),
+                dump$.mut_ref(), blocked$.mut_ref(), files$.mut_ref(), flag$.mut_ref()));
+            assert(dump.slice().length == 0 && blocked.empty());
+        }
         assert(cold.same_diagnostics(files$.ref(), errors$.ref(), fresh$.ref(), expected$.ref()));
         if (!ok) { continue; }
-        assert(q.incremental);
+        assert(output.current(p.ctx$.ref()));
         _ root = output.access<ir.Operation>({ data => data.results.body_at(0).root() });
         if (i == 0) { first = root; }
         assert(root == first);
@@ -181,7 +391,100 @@ async Void entries() {
     }
 }
 
+/// 两个省略实参在调用方相遇。只改内层构造器时，展开的默认体必须读取外层刚推导的来源。
+async Bool default_sources() {
+    _ prefix! = std.StringBuilder();
+    prefix.append("Int keep() { 7 } Int run() { read() } Int read(Int& b = Wrap(data[1]$.ref(), ");
+    prefix.append("data[0]$.ref()).n, Int&! a = data[0]$.");
+    _ site = prefix.slice().length;
+    prefix.append("mut_ref()) { a$.get() + b$.get() } extern Int[2] data!; ");
+    prefix.append("@region(v) struct Wrap { @life(v) Int& n; init(self, Int& a, Int& b) { self.n = Box(a, b).n; } } ");
+    prefix.append("@region(v) struct Box { @life(v) Int& n; init(self, Int& a, Int& b) { self.n = ");
+    _ good! = std.StringBuilder();
+    good.append(prefix.slice());
+    good.append("a; } }");
+    prefix.append("b; } }");
+    return edits(good.slice(), prefix.slice(), cold_error = "mutable_borrow_conflict", offset = site, retain = true);
+}
+
+/// 普通调用方排在构造器前面。它只等待来源，诊断必须落在构造器环内的调用位置。
+async Bool constructor_cycle(Bool mutual) {
+    _ prefix! = std.StringBuilder();
+    prefix.append("Int stable() { 7 } Int& read(Int& x) { _ box = Box(x); return box.n; } ");
+    prefix.append("@region(v) struct Box { @life(v) Int& n; init(self, Int& x) { self.n = ");
+    _ site = prefix.slice().length;
+    _ good! = std.StringBuilder();
+    good.append(prefix.slice());
+    good.append("x       ; } }");
+    UInt8[]& call = if mutual { "Alt(x).n; } }" } else { "Box(x).n; } }" };
+    prefix.append(call);
+    if (mutual) {
+        UInt8[]& tail = " @region(v) struct Alt { @life(v) Int& n; init(self, Int& x) { self.n = Box(x).n; } }";
+        good.append(tail);
+        prefix.append(tail);
+    }
+    return edits(good.slice(), prefix.slice(), cold_error = "recursive_init_lifetime", offset = site, retain = true);
+}
+
+/// 嵌套合流中只改一个等长实参。覆盖自己的字段时，首错定位在内层构造器，撤销后允许独立借用。
+async Bool constructor_edits() {
+    _ prefix! = std.StringBuilder();
+    prefix.append("struct Pin: !Movable { Int value!; public init make(self, Int& v) { self.value = v$.get(); } ");
+    prefix.append("deinit(self) { self.value = 99; } } Int run(Bool first) { Int n = 42; ");
+    prefix.append("Pin a! = Pin.make(n$.ref()); Pin b = Pin.make(n$.ref()); a = if first { if true { ");
+    _ site = prefix.slice().length;
+    prefix.append("Pin.make(");
+    UInt8[]& rest = ".value$.ref()) } else { Pin.make(n$.ref()) } } else { Pin.make(n$.ref()) }; a.value } ";
+    UInt8[]& main = "const Int folded = run(true); Int main() { assert(folded == 42); run(false) }";
+    _ good! = std.StringBuilder();
+    good.append(prefix.slice());
+    good.append("b");
+    good.append(rest);
+    good.append(main);
+    prefix.append("a");
+    prefix.append(rest);
+    prefix.append(main);
+    return edits(good.slice(), prefix.slice(), cold_error = "mutable_borrow_conflict", offset = site);
+}
+
+/// 同一泛型循环绑定双协议接收者。修改游标推进结果必须撤回原求值，两个连续存储方法都不能执行。
+async Bool iterator_edits() {
+    _ prefix! = std.StringBuilder();
+    prefix.append("struct It: Iterator { Int i!; associated Element = Int; public Int? next(Self&! self) { ");
+    prefix.append("if self.i == 3 { return null; } self.i += 1; self.i * ");
+    _ tail! = std.StringBuilder();
+    tail.append(" } } struct Items: Sequence, Contiguous { associated Sequence.Element = Int; ");
+    tail.append("associated Contiguous.Element = Int; associated Iter = It; ");
+    tail.append("public Int* ptr(self) { assert(false); null } ");
+    tail.append("public Int length(self) { assert(false); 0 } public It make_iterator(self) { It(i = 0) } } ");
+    tail.append("Int total<T: Contiguous<Element = Int>>(T items) { Int n! = 0; for x in items { n += x; } n } ");
+    tail.append("Int run() { total(Items()) } const Int folded = comptime { ");
+    _ site = prefix.slice().length + 1 + tail.slice().length;
+    tail.append("assert(run() == 6); run() }; Int main() { assert(folded == 6); run() }");
+    _ good! = std.StringBuilder();
+    good.append(prefix.slice());
+    good.append("1");
+    good.append(tail.slice());
+    prefix.append("2");
+    prefix.append(tail.slice());
+    return edits(good.slice(), prefix.slice(), cold_error = "comptime_assertion_failed", offset = site);
+}
+
 async Int check() {
+    assert(default_sources());
+    assert(constructor_cycle(false));
+    assert(constructor_cycle(true));
+    assert(after_transfer(false));
+    assert(after_transfer(true));
+    assert(iterator_edits());
+    assert(constructor_edits());
+    assert(reissue(.runtime));
+    assert(reissue(.resolution));
+    assert(reissue(.sema_ir));
+    assert(reissue(.core_ir));
+    assert(reissue(.llvm_ir));
+    assert(reissue(.check));
+    delivery();
     entries();
     assert(targets());
     Bool ok! = true;
@@ -209,7 +512,7 @@ async Int check() {
     if (!edits(base, "Int f() { 2 }")) { ok = false; }
     if (!edits(base, "Int f() { comptime { 1 } }")) { ok = false; }
     if (!edits(base, "Int f() { comptime { assert(false); 1 } }",
-        cold_error = "comptime_assertion_failed", offset = 21)) { ok = false; }
+        cold_error = "comptime_assertion_failed", offset = 21, retain = true)) { ok = false; }
     if (!edits(base, "Int f() { const Int n = 1; n }")) { ok = false; }
     if (!edits(base, "Int f() { RawFn<Int> cb = { => 1 }; cb() }")) { ok = false; }
     UInt8[]& node = "struct Node { Int value; Node* next; } Int f(Node n) { n.value }";

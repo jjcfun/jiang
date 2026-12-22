@@ -1,0 +1,916 @@
+#doc(module)
+    文件解析与函数转换按发现顺序交付。任务遇到布局依赖时保留自己的工作栈，求值完成后从原位置继续。
+#end
+alias syntax = import "../dialect/jiang/syntax";
+alias sema = import "../dialect/jiang/sema";
+alias ir = import "../ir";
+alias func = import "../dialect/core/func";
+alias diagnostic = import "../diagnostic.jiang";
+alias list = import "../support/list.jiang";
+alias map = import "../support/map.jiang";
+alias convert = import "./convert.jiang";
+alias stages = import "./stages.jiang";
+alias evaluations = import "./evaluations.jiang";
+
+alias parser = import "./parse.jiang";
+alias domains = import "../support/domains.jiang";
+alias source = import "../source.jiang";
+alias sources = import "../source/store.jiang";
+
+/// 本轮待接收结果还依赖比较时的原语法。源码变化或原语法被替换后，不再交付旧声明和旧诊断。
+Bool available(
+    ir.Context& ctx, syntax.Files& current, map.WyHashMap<Int, parser.ParsedFile>&! units, Int id, Int revision
+) {
+    _ prior = current.find(id);
+    if units.get(id) is .some(unit) {
+        if (unit.file.revision == revision && unit.matches.current(prior)
+            && (!unit.ready() || unit.file.current(ctx, revision))) { return true; }
+        units.remove(id);
+    }
+    if prior is .some(file) { return file.current(ctx, revision); }
+    return false;
+}
+
+/// 首项在调用任务中计算。后续项仅取自调用方已发现的连续工作，汇合后由调用方按原顺序消费。
+public async Void parse_files(
+    ir.Context& ctx, syntax.FunctionOps ops, sources.SourceStore& files,
+    syntax.Files& current, map.WyHashMap<Int, parser.ParsedFile>&! units, source.SourceId file,
+    Int next, Fn<Int?, Int> following
+) {
+    _ revision = files.revision(file);
+    if (available(ctx, current, units, file.index, revision)) { return; }
+    _ pending! = list.ArrayList<Task<parser.ParsedFile>^>();
+    _ end = next + Int(domains.worker_limit()) - 1;
+    for Int i in next..end {
+        guard following(i) is .some(id) else { break; }
+        _ input = source.SourceId(id);
+        _ version = files.revision(input);
+        if (available(ctx, current, units, id, version)) { continue; }
+        _ bytes = files.get(input).text[..];
+        Task<parser.ParsedFile>^ worker = new Task(domain = domains.worker) { [ctx, ops, id, bytes, version, current] =>
+            parser.ParsedFile.request(ctx, ops, id, bytes, version, current.find(id))
+        };
+        pending.add(worker);
+    }
+    units.set(file.index, parser.ParsedFile.request(ctx, ops, file.index, files.get(file).text[..],
+        revision, current.find(file.index)));
+    while !pending.empty() {
+        _ task = pending.pop();
+        _ result = task.await();
+        units.set(result.file.id(), result);
+    }
+}
+
+/// 当前提交可接管同批候选。转向外部等待时归还尚未被接管的认领。
+enum BatchAction: Copyable { take(Int index, ir.Symbol symbol), release }
+alias BatchAccess = Fn<stages.Converted?, BatchAction>;
+
+@region(a)
+public struct Pending: Copyable {
+    @life(a)
+    BatchAccess& access;
+    @life(a)
+    Fn<Void>& release;
+
+    stages.Converted? take(self, Int index, ir.Symbol symbol) {
+        _ action = self.access;
+        return action(.take(index, symbol));
+    }
+}
+
+Fn<Void>&? before_wait(Pending&? pending) {
+    if pending is .some(batch) { return batch.release; }
+    return null;
+}
+
+/// 汇合后才读取外部规则。方言可以接管本批其他定义，等待期间不持有发布表的写权限。
+async stages.Submission check_requirement(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication& functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+    stages.Conversion&! state, stages.Outcome& outcome, Pending&? queued
+) {
+    guard p.requirement is .some(select) && outcome is .ready(_) && state.ticket is .some(owner)
+        && state.signature is .some(decl) else { return .submitted; }
+    _ ctx = p.ctx$.ref();
+    _ symbol = func.symbol(ctx, decl.signature)$.some();
+    guard select(p, requests, p.resolution.ops.body_key(ctx, symbol)) is .some(key) else { return .submitted; }
+    _ reads! = list.ArrayList<ir.RequestObservation>();
+    _ item = input.ref_at(state.index);
+    _ site = item.location(item.root());
+    _ result = request_input(p, pass, input, functions, requests, diagnostics, key, reads$.mut_ref(),
+        owner, queued, site);
+    if (!diagnostics.empty()) { return .failed; }
+    if result is .busy { return .rebuild; }
+    if result is .cycle {
+        stages.report(diagnostics, site, "comptime_dependency_cycle", "recursive definition requirement");
+        return .failed;
+    }
+    if !(result is .ready(_)) || reads.len() != 1 {
+        stages.report(diagnostics, site, "definition_requirement_failed", "missing definition requirement");
+        return .failed;
+    }
+    state.observe(reads.get(0));
+    return .submitted;
+}
+
+/// 工作域汇合后的直接提交与挂起恢复共用这一入口。进入同步写入前完成方言读取。
+async stages.Submission@sema.signatures.Demand commit(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication& functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+    stages.Conversion&! state, stages.Outcome outcome, Bool only, Bool direct,
+    Pending&? ready, ir.Symbol? required = null
+) {
+    if p.requirement != null {
+        _ status = check_requirement(p, pass, input, functions, requests, diagnostics, state, outcome$.ref(), ready);
+        if (status != .submitted) { return status; }
+    }
+    _ item = input.ref_at(state.index);
+    _ accepted = functions.access<stages.Commit>({
+        [p, requests, item, ref! diagnostics, state, outcome, only, direct, required] data =>
+        _ result = data.commit(p, requests, item, diagnostics, state, outcome, only, direct);
+        if required is .some(symbol) && result.status == .submitted && result.waiting == null
+            && result.first == result.end && !data.has_definition(symbol) {
+            stages.report(diagnostics, requests.location(symbol), "missing_definition", "missing definition");
+            return stages.Commit(status = .failed);
+        }
+        result
+    });
+    return try accepted.finish(functions, p, requests, diagnostics) catch task { throw task; };
+}
+
+/// 当前路径的恢复点优先。同批任务已经汇合，按需加载可接管尚未提交的结果，原位置只确认直接引用。
+async stages.Converted load_definition(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, ir.Body& item, stages.Publication& functions,
+    sema.signatures.Requests& requests, ir.Symbol symbol, stages.Conversion state!,
+    Pending&? ready, stages.Tickets& producers,
+    (ir.RequestAttempt, ir.Location)? parent
+) {
+    if state.signature == null && ready is .some(batch)
+        && batch.take(state.index, symbol) is .some(result) {
+        if parent is .some(owner, _) && result.state.ticket is .some(child) {
+            if (!p.ctx.shared.adopt(owner, child)) { return stages.Converted(state = state, outcome = .stale); }
+            // 接管同时承担退出清理。若等外层批次才归还，父请求会因仍在等待子项而无法结束。
+            producers.hold(child);
+        }
+        return result;
+    }
+    _ outcome = state.compute(p.ctx$.ref(), p.resolution$.ref(), requests, pass, p.source, item, false,
+        { [functions] key => functions.committed(key) }, producers, parent, before_wait = before_wait(ready));
+    return stages.Converted(state = state, outcome = outcome);
+}
+
+/// 求值先沿模板收集依赖，再按实际实例补齐选中的实现。新增正文仍由原遍历认领。
+async stages.Submission@sema.signatures.Demand solve(
+    convert.Pipeline& p, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+    sema.signatures.Constraints&! round, map.WyHashMap<Int, Bool>&? scope = null
+) {
+    _ result = requests.resume_constraints(p.ctx$.ref(), p.resolution$.ref(), round, scope);
+    if result is .failed(issue) {
+        stages.report(diagnostics, issue.location, issue.code, issue.code);
+        return .failed;
+    }
+    if result is .waiting(task) { throw task; }
+    return .submitted;
+}
+
+/// 每个转换任务独占状态。只在两次异步操作之间查重、提交或保存恢复点。
+public async stages.Submission@sema.signatures.Demand advance_work(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication& functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+    stages.Work&! work, stages.Tickets& producers,
+    Pending&? ready = null, LayoutPath&? path = null,
+    (ir.RequestAttempt, ir.Location)? caller = null
+) {
+    if work is .function(only, direct, ref! state) {
+        _ item = input.ref_at(state.index);
+        _ outcome = state.compute(p.ctx$.ref(), p.resolution$.ref(), requests, pass, p.source, item, only,
+            { [functions] symbol => functions.committed(symbol) }, producers, caller, before_wait = before_wait(ready));
+        return try commit(p, pass, input, functions, requests, diagnostics, state, outcome, only, direct, ready)
+            catch task { throw task; };
+    }
+    if work is .constraints(ref! round) {
+        return try solve(p, requests, diagnostics, round) catch task { throw task; };
+    }
+    while true {
+        _ step = functions.next(p, requests, diagnostics, work);
+        if step is .check(index) {
+            if (!functions.check_one(p, requests, diagnostics, index)) { return .failed; }
+            continue;
+        }
+        if step is .finished(status) {
+            guard status == .submitted && work is .dependencies(ref! deps, _, .some(_)) && deps.generic
+                else { return status; }
+            _ round! = sema.signatures.Constraints();
+            _ result = try solve(p, requests, diagnostics, round$.mut_ref(), deps.seen$.ref())
+                catch task { throw task; };
+            if (result != .submitted) { return result; }
+            if (!deps.accept_instances(p.ctx$.ref(), requests, round)) { continue; }
+            return .submitted;
+        }
+        if step is .validate(symbol) {
+            ir.RequestAttempt? owner = if path is .some(active) {
+                active.frames.ref_at(active.frames.len() - 1).ticket
+            } else { null };
+            _ status = validate_dependency(p, pass, input, functions, requests, diagnostics, symbol, owner, ready);
+            if (status != .submitted) { return status; }
+            continue;
+        }
+        guard step is .load(symbol, waiter) else { return .failed; }
+        // 同一路径内的生产者还在等初值，重提原请求，由请求表判断等待环。
+        if path is .some(active) && active.waiting(symbol) is .some(task) { throw task; }
+        guard functions.access<stages.Conversion?>({ [requests, ref work, symbol] data =>
+            data.take_definition(requests, work, symbol)
+        }) is .some(pending) && pending.index < input.len() else {
+            stages.report(diagnostics, requests.location(symbol), "missing_definition", "missing definition");
+            return .failed;
+        }
+        _ item = input.ref_at(pending.index);
+        (ir.RequestAttempt, ir.Location)? parent = if path is .some(active) {
+            _ frame = active.frames.ref_at(active.frames.len() - 1);
+            (frame.ticket, frame.task.site)
+        } else { null };
+        _ result! = load_definition(p, pass, item, functions, requests, symbol, pending, ready, producers, parent);
+        ir.Symbol? required = if work$.ref() is .dependencies(_, _, _) && waiter == null { symbol } else { null };
+        _ status = try commit(p, pass, input, functions, requests, diagnostics, result.state$.mut_ref(),
+            result.outcome$.move(), false, false, ready, required) catch task {
+            // 已闭合区域检查成功后，只有继续等待的闭包才需要保存帧和唤醒位置。
+            if (task.missing != null) { result.state.ticket = null; }
+            _ state = result.state$.move();
+            functions.access<Void>({ [work, state, waiter, task] data =>
+                data.suspend_load(work, state, waiter, task)
+            });
+            throw task;
+        };
+        if (status != .submitted) { return status; }
+    }
+    return .failed;
+}
+
+struct LayoutFrame: Movable {
+    public ir.Attribute key;
+    public sema.signatures.Demand task;
+    public ir.RequestAttempt ticket;
+    // 初值依赖的正文又等待布局时，正文认领是两次布局请求之间的实际等待者。
+    public ir.RequestAttempt? body! = null;
+    public stages.Work work!;
+}
+
+/// 任务独占依赖路径。失败和协程取消都从叶到根放弃生产权，避免留下悬挂的父请求。
+struct LayoutPath: Movable {
+    ir.RequestManager& shared;
+    stages.Publication& functions;
+    ir.RequestAttempt? parent = null;
+    // 发起本次布局请求的外层加载也可能已交出转换帧。只有布局成功时才归还它的恢复权。
+    UInt64? origin! = null;
+    list.ArrayList<LayoutFrame> frames! = list.ArrayList<LayoutFrame>();
+
+    /// 推进期间只移出工作状态，生产凭据和等待位置始终留在栈上，取消时仍可逐层清理。
+    public LayoutFrame take_work(Self&! self) {
+        _ top = self.frames.len() - 1;
+        _ key = self.frames.ref_at(top).key;
+        _ task = self.frames.ref_at(top).task;
+        _ ticket = self.frames.ref_at(top).ticket;
+        _ body = self.frames.ref_at(top).body;
+        return self.frames.replace(top, LayoutFrame(key = key, task = task, ticket = ticket, body = body,
+            work = stages.closure_work(task.symbol)));
+    }
+
+    public sema.signatures.Demand? waiting(self, ir.Symbol symbol) {
+        for ref frame in self.frames.slice() {
+            if (frame.task.caller == symbol) { return frame.task; }
+        }
+        return null;
+    }
+
+    /// 等待时只借用本任务的依赖路径和共享请求表。
+    public async ir.RequestClaim claim(Self&! self, ir.Attribute key, sema.signatures.Demand task, Pending&? queued) {
+        _ depth = self.frames.len();
+        ir.RequestAttempt? parent = if depth == 0 { self.parent }
+            else { self.frames.ref_at(depth - 1).body ?? self.frames.ref_at(depth - 1).ticket };
+        _ claim = self.shared.request(key, parent, before_wait = before_wait(queued));
+        if claim is .produce(ticket) {
+            self.frames.add(LayoutFrame(key = key, task = task, ticket = ticket,
+                work = stages.closure_work(task.symbol)));
+        }
+        return claim;
+    }
+
+    deinit(self) {
+        if self.origin is .some(slot) {
+            self.functions.access<Void>({ [slot] data => data.abandon_load(slot); });
+        }
+        Int i! = self.frames.len();
+        while i > 0 {
+            i -= 1;
+            _ frame = self.frames.ref_at(i);
+            if stages.FunctionBatch.suspended_slot(frame.work$.ref()) is .some(slot) {
+                self.functions.access<Void>({ [slot] data => data.abandon_load(slot); });
+            }
+            if frame.body is .some(owner) { self.shared.abandon(owner); }
+            self.shared.abandon(frame.ticket);
+        }
+    }
+}
+
+/// 选择只持有自己的转换帧和遍历游标。已检查的依赖归本轮文件编译所有。
+public struct Selection: Movable {
+    public Int index;
+    public ir.Symbol? member;
+    public sema.signatures.Demand? waiting! = null;
+    stages.Work work!;
+
+    public init(self, Int index, (ir.Symbol?, sema.signatures.Declaration) reserved) {
+        self.index = index;
+        self.member = reserved[0];
+        self.work = .function(false, false, stages.Conversion(index = index, signature = reserved[1]));
+    }
+
+    /// 本轮直接声明已经就绪。条件和它按需请求的定义共用当前语法和声明槽。
+    public async ir.RequestObservation@stages.Submission produce(
+        convert.Pipeline& p, syntax.FunctionOps ops, syntax.Files& input, stages.Publication&! functions,
+        sema.signatures.Requests& requests, Int index
+    ) {
+        _ ctx = p.ctx$.ref();
+        _ item = input.ref_at(index);
+        guard requests.selection(ctx, ops, item) is .some(decl)
+            && func.symbol(ctx, decl.signature) is .some(symbol) && !functions.committed(symbol)
+            else { throw stages.Submission.rebuild; }
+        _ changed! = list.ArrayList<stages.Edit>();
+        guard functions.prepare_slots(p, requests, ops, input, changed$.mut_ref()) is .some(first)
+            else { throw stages.Submission.rebuild; }
+        ir.Symbol? member = null;
+        _ task! = Selection(index, (member, decl));
+        _ local! = diagnostic.DiagnosticStore();
+        guard task.resume(p, ops, input, functions$.ref(), requests, local$.mut_ref())
+            is .some(_, version) else {
+            if (task.waiting == null && local.empty()) { throw stages.Submission.failed; }
+            throw stages.Submission.rebuild;
+        }
+        guard version is .some(read) && functions.begin_target(ctx, true, .check, first)
+            else { throw stages.Submission.rebuild; }
+        return read;
+    }
+
+    public async (Int, ir.RequestObservation?)? resume(
+        Self&! self, convert.Pipeline& p, syntax.FunctionOps ops, syntax.Files& input,
+        stages.Publication& functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        if self.waiting is .some(demand) {
+            functions.published(demand.symbol);
+            self.waiting = null;
+        }
+        _ item = input.ref_at(self.index);
+        _ pass = p.function_pass(ops);
+        if self.work$.ref() is .function(_, _, _) {
+            if complete(p, pass$.ref(), input, functions, requests, diagnostics,
+                self.work$.mut_ref(), binding = self.waiting$.mut_ref()) != .submitted { return null; }
+            guard self.work is .function(_, _, ref state) && state.signature is .some(decl) else { return null; }
+            self.work = stages.closure_work(func.symbol(p.ctx$.ref(), decl.signature)$.some());
+        }
+        if complete(p, pass$.ref(), input, functions, requests, diagnostics,
+            self.work$.mut_ref(), binding = self.waiting$.mut_ref()) != .submitted { return null; }
+        guard Self.evaluate(p, functions, requests, diagnostics, self.work$.ref()) is .some(result, version)
+            else { return null; }
+        guard result is .some(choice) else {
+            stages.report(diagnostics, item.location(item.root()), "invalid_alias_result", "expected a namespace");
+            return null;
+        }
+        return (choice, version);
+    }
+
+    /// 条件首次执行和输入失效后的重算使用同一依赖闭包。联合检查不能在发现阶段补发版本。
+    public async (Int?, ir.RequestObservation?)? evaluate(
+        convert.Pipeline& p, stages.Publication& functions, sema.signatures.Requests& requests,
+        diagnostic.DiagnosticStore&! diagnostics, stages.Work& work
+    ) {
+        guard work is .dependencies(ref path, _, .some(symbol)) else { return null; }
+        _ closure = path.closure.slice();
+        guard functions.access<Bool?>({ [p, closure] data =>
+            data.validate_closure(p, closure)
+        }) is .some(verified) else { return null; }
+        _ tracked = verified && functions.versioned;
+        _ roots! = evaluations.Requests();
+        if (!roots.evaluate_closure(p, functions, requests, diagnostics, work, tracked)) { return null; }
+        ir.RequestObservation? version = if tracked { roots.result_version(symbol) } else { null };
+        return (roots.selection(symbol), version);
+    }
+}
+
+/// 先按源码顺序提交根定义，再闭合按需加载和默认值引入的依赖。失败时不交付函数集合。
+public async Bool? convert_roots(
+    convert.Pipeline&! p, syntax.FunctionOps ops, syntax.Files& input,
+    stages.Publication&! publication, sema.signatures.Requests&! requests, diagnostic.DiagnosticStore&! diagnostics,
+    map.WyHashMap<Int, Bool>& roots_by_file, Bool lazy, Bool evaluate,
+    stages.Stage mode, UInt8[]&? selected
+) {
+    _ root_file = requests.declarations().file_at(0)$.some();
+    _ pass = p.function_pass(ops);
+    if !prepare_declarations(p, pass$.ref(), input, publication, requests, diagnostics) { return null; }
+    if mode == .resolution && !requests.declarations().restore_extensions(p.ctx$.mut_ref()) {
+        _ loc = ir.Location(source = root_file, start = 0, length = 0);
+        stages.report(diagnostics, loc, "invalid_bindings", "invalid extension bindings");
+        return null;
+    }
+    Bool found! = false;
+    // 解析图转储可观察声明写入顺序，定向查询保留原来的按需边界。
+    _ batches! = stages.Batches(selected == null && mode != .resolution && mode != .signatures);
+    _ bounds = input.roots(if selected != null { root_file } else { null });
+    for Int i in bounds[0]..bounds[1] {
+        if (i < batches.end) { continue; }
+        _ item = input.ref_at(i);
+        if selected is .some(name) && !ops.matches_function(p.ctx$.ref(), item, name) { continue; }
+        if (lazy && !roots_by_file.has(item.location(item.root()).source$.some())) { continue; }
+        found = true;
+        batches.begin(p, requests, ops, input, i);
+        if convert_batch(p, pass$.ref(), input, publication, requests, diagnostics,
+            i, batches.end, mode == .signatures) != .submitted { return null; }
+    }
+    _ demand = lazy && mode != .signatures;
+    if (evaluate && selected != null || demand) {
+        stages.Work deps! = .dependencies(stages.Dependencies(), demand, null);
+        if (complete(p, pass$.ref(), input, publication, requests, diagnostics,
+            deps$.mut_ref()) != .submitted) { return null; }
+    }
+    if (!resolve_constraints(p, pass$.ref(), input, publication, requests, diagnostics,
+        restore = mode == .resolution)) { return null; }
+    return found;
+}
+
+/// 只有新定义加入时才启动下一轮，等待常量只恢复当前工作。
+public async Bool resolve_constraints(
+    convert.Pipeline&! p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication&! functions, sema.signatures.Requests& requests,
+    diagnostic.DiagnosticStore&! diagnostics, Bool restore = false
+) {
+    while true {
+        stages.Work check! = .ownership(null);
+        if complete(p, pass, input, functions, requests, diagnostics, check$.mut_ref()) != .submitted {
+            return false;
+        }
+        if restore && !p.resolution.restore_checks(p.ctx$.ref()) {
+            _ loc = ir.Location(source = requests.symbols_view().file_at(0)$.some(), start = 0, length = 0);
+            return stages.report(diagnostics, loc, "invalid_bindings",
+                "invalid resolution bindings or obligations");
+        }
+        if (!check_constraints(p, pass, input, functions, requests, diagnostics)) { return false; }
+        // 实例重选可能第一次引入其他文件的借用默认值。只要有新正文，就要考虑它带来的约束。
+        guard load_defaults(p, pass, input, functions, requests, diagnostics) is .some(added) else { break; }
+        if (added) {
+            if (!functions.begin_constraints(p)) { return false; }
+            continue;
+        }
+        if (functions.finish(p, requests, diagnostics)) { return true; }
+        break;
+    }
+    // 补入默认体或复核实例失败，均不可交付本轮调用图。原样重试仍须重新求解。
+    functions.begin_constraints(p);
+    return false;
+}
+
+/// 借用展开只需要原始正文。缺项沿用普通函数任务，游标只属于当前调用图。
+async Bool? load_defaults(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication& functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics
+) {
+    Bool added! = false;
+    Int cursor! = 0;
+    while p.resolution.borrowed_default(cursor) is .some(symbol) {
+        cursor += 1;
+        if functions.access<Bool>({ [symbol] data => data.has_default(symbol) }) { continue; }
+        guard requests.symbols_view().header(symbol) is .some(header) && header.input >= 0
+            && header.input < input.len() else {
+            stages.report(diagnostics, requests.location(symbol), "missing_definition", "missing definition");
+            return null;
+        }
+        _ load! = stages.function_work(header.input, false, direct = false);
+        if (complete(p, pass, input, functions, requests, diagnostics, load$.mut_ref()) != .submitted) { return null; }
+        if !functions.access<Bool>({ [symbol] data => data.has_default(symbol) }) {
+            stages.report(diagnostics, requests.location(symbol), "invalid_parameter_default", "invalid default");
+            return null;
+        }
+        added = true;
+    }
+    return added;
+}
+
+enum Validation: Copyable { current, changed, waiting, failed }
+
+/// 布局和外部规则遇到占槽的旧正文时，只复核撤回时保存的读取。变值后由原请求装入新正文。
+async stages.Submission validate_dependency(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication& functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+    ir.Symbol symbol, ir.RequestAttempt? parent, Pending&? queued
+) {
+    _ key = p.resolution.ops.body_key(p.ctx$.ref(), symbol);
+    guard functions.readers.get(key.index) is .some(row) else { return .failed; }
+    _ status = validate_reader(p, pass, input, functions, requests, diagnostics, symbol, row, true, parent, queued);
+    if (status == .current) { return .submitted; }
+    if (status == .failed && !diagnostics.empty()) { return .failed; }
+    if status != .changed || !functions.access<Bool>({ [p, requests, symbol, row] data =>
+        data.replace_dependency(p, requests, symbol, row.result)
+    }) { return .rebuild; }
+    return .submitted;
+}
+
+/// 直接遍历与求值闭包只使用已撤回的实际输入。等待期间不持有发布表写权限。
+async Validation validate_reader(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication& output, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+    ir.Symbol symbol, ir.Withdrawn& row, Bool produce, ir.RequestAttempt? parent = null,
+    Pending&? queued = null
+) {
+    _ ctx = p.ctx$.ref();
+    _ ops = p.resolution.ops;
+    _ inputs! = list.ArrayList<ir.RequestObservation>(row.inputs.len());
+    for old in row.inputs.slice() {
+        _ fresh = ctx.shared.read(old.key());
+        if fresh is .some(read) && read.same_version(old) { inputs.add(read); continue; }
+        if ops.signature_symbol(ctx, old.key()) is .some(target) {
+            guard requests.symbols_view().header(target) is .some(header) && header.input >= 0
+                && header.input < input.len() else { return .changed; }
+        } else if (ops.layout_symbol(ctx, old.key()) == null) { return .changed; }
+        if (fresh == null) {
+            if (!produce) { return .waiting; }
+            _ before = inputs.len();
+            _ result = request_input(p, pass, input, output, requests, diagnostics, old.key(), inputs$.mut_ref(),
+                parent, queued);
+            if result is .missing { return .changed; }
+            guard result is .ready(_) && inputs.len() == before + 1 else { return .failed; }
+            if (inputs.last().value != old.value) { return .changed; }
+        } else {
+            guard fresh is .some(read) && read.value == old.value else { return .changed; }
+            inputs.add(read);
+        }
+    }
+    return if output.revalidate(p, symbol, row.result, inputs.slice()) { .current } else { .failed };
+}
+
+/// 逐项验证上一版定义的实际读取。签名和布局可以比较语义值，其他过期输入要求重做正文。
+public async Bool validate_definitions(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication&! output, sema.signatures.Requests& requests, list.ArrayList<stages.Edit>&! edits,
+    diagnostic.DiagnosticStore&! diagnostics
+) {
+    if (output.expired.empty()) { return output.readers.empty() && output.validate_inputs(p, requests); }
+    _ ctx = p.ctx$.ref();
+    _ ops = p.resolution.ops;
+    _ start = edits.len();
+    _ local! = diagnostic.DiagnosticStore();
+    while output.next_expired(ctx) is .some(edit) {
+        if (edit.input < 0) { return false; }
+        _ symbol = edit.symbol;
+        _ key = ops.body_key(ctx, symbol);
+        if (ctx.shared.read(key) != null) { return false; }
+        Validation status = if output.readers.get(key.index) is .some(row) {
+            validate_reader(p, pass, input, output, requests, local$.mut_ref(), symbol, row, edits.len() == start)
+        } else { .changed };
+        if (status == .waiting) { break; }
+        output.expired.pop();
+        if (status == .current) { continue; }
+        if (status == .failed && local.empty()) { return false; }
+        // 根因已确定，本轮只为其余失效定义保留空位。修复后按普通请求重试。
+        if (!local.empty()) { output.readers.clear(); }
+        edits.add(edit);
+    }
+    if (edits.len() != start) {
+        // 待重试项已无正文，next_expired 只返回仍有旧版本的定义。reserve 复核槽位和总数。
+        stages.order_edits(edits);
+        if !output.access<Bool>({ [p, requests, edits] data =>
+            _ changed! = list.ArrayList<ir.Attribute>();
+            data.reserve(p, requests, edits.slice(), changed$.mut_ref()) && changed.empty()
+        }) { return false; }
+    }
+    if (!output.expired.empty()) { return true; }
+    output.readers.clear();
+    if (!output.validate_inputs(p, requests)) { return false; }
+    if (!local.empty()) { diagnostics.append(local); }
+    return true;
+}
+
+/// 已通过所有权检查的定义共用同一求解入口。等待初值时保留传播进度，失败后只重试未完成的求解。
+public async Bool check_constraints(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication&! functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics
+) {
+    if (!functions.begin_constraints(p)) { return false; }
+    stages.Work work! = .constraints(sema.signatures.Constraints());
+    if complete(p, pass, input, functions, requests, diagnostics, work$.mut_ref()) == .submitted
+        && work$.move() is .constraints(round) && functions.finish_constraints(p, requests, round) { return true; }
+    // 已完成的重选可能早于后续候选的失败或取消。
+    p.resolution.withdraw_selections(p.ctx$.ref());
+    return false;
+}
+
+/// 扩展目标和条件仍在登记中。需要常量时仅把共享查询交给函数转换。
+async Bool prepare_declarations(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication& functions, sema.signatures.Requests&! requests, diagnostic.DiagnosticStore&! diagnostics
+) {
+    Fn<Void, ir.RequestObservation> observe = { [functions] read => functions.observe_declaration(read); };
+    _ track = functions.versioned;
+    while true {
+        _ outcome = requests.prepare(p.ctx$.ref(), p.resolution$.ref(), if track { observe$.ref() } else { null });
+        if outcome is .failed(issue) { return stages.report(diagnostics, issue.location, issue.code, issue.code); }
+        guard outcome is .waiting(task) else { return true; }
+        if resolve_layout(p, pass, input, functions, requests, diagnostics, task)
+            != .submitted { return false; }
+    }
+    return false;
+}
+
+/// 独占批次只持续到所有转换任务汇合。提交时同域的依赖任务可以访问函数集合。
+public async stages.Submission convert_batch(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication& functions, sema.signatures.Requests& requests,
+    diagnostic.DiagnosticStore&! diagnostics, Int first, Int end, Bool signature_only = false
+) {
+    if (first + 1 == end) {
+        _ work! = stages.function_work(first, signature_only);
+        return complete(p, pass, input, functions, requests, diagnostics, work$.mut_ref());
+    }
+    _ producers = stages.Productions(shared = p.ctx.shared$.ref());
+    _ batch! = functions.batch(p.ctx$.ref(), p.resolution$.ref(), requests, pass, p.source, input, first, end,
+        producers.tickets$.ref());
+    return submit(p, pass, input, functions, requests, diagnostics, batch$.mut_ref());
+}
+
+/// 工作域只传回位置和诊断码。按源码顺序展开诊断，失败后丢弃后续未提交的结果。
+public async stages.Submission submit(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication& functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+    list.ArrayList<stages.Converted>&! batch
+) {
+    while !batch.empty() {
+        _ status = submit_next(p, pass, input, functions, requests, diagnostics, batch);
+        if (status != .submitted) { return status; }
+    }
+    return .submitted;
+}
+
+/// 本项提交期间独占未消费的结果。取走候选后留下同一声明的命中检查。
+async stages.Submission submit_next(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication& functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+    list.ArrayList<stages.Converted>&! batch
+) {
+    _ result = batch.pop();
+    BatchAccess access = { [p, batch] action =>
+        guard action is .take(index, symbol) else {
+            for Int i in 0..batch.len() { batch.mut_ref_at(i).release(p.ctx.shared$.ref()); }
+            return null;
+        }
+        for Int i in 0..batch.len() {
+            guard batch.ref_at(i).state.index == index && !(batch.ref_at(i).outcome is .skip)
+                && !(batch.ref_at(i).outcome is .busy)
+                && batch.ref_at(i).state.signature is .some(decl)
+                && func.symbol(p.ctx$.ref(), decl.signature) == symbol else { continue; }
+            _ state = stages.Conversion(index = index, signature = decl);
+            return batch.replace(i, stages.Converted(state = state, outcome = .skip));
+        }
+        null
+    };
+    Fn<Void> release = { [ref access] => access(.release); };
+    _ ready = Pending(access = access$.ref(), release = release$.ref());
+    if result.outcome$.ref() is .busy {
+        _ work! = stages.function_work(result.state.index, false);
+        return complete(p, pass, input, functions, requests, diagnostics, work$.mut_ref(), ready$.ref());
+    }
+    return submit_one(p, pass, input, functions, requests, diagnostics, result, ready$.ref(), true);
+}
+
+async stages.Submission submit_one(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication& functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+    stages.Converted result!, Pending&? ready, Bool direct,
+    (ir.RequestAttempt, ir.Location)? caller = null
+) {
+    return try commit(p, pass, input, functions, requests, diagnostics, result.state$.mut_ref(),
+        result.outcome$.move(), false, direct, ready) catch task {
+        stages.Work work! = .function(false, direct, result.state$.move());
+        complete(p, pass, input, functions, requests, diagnostics, work$.mut_ref(), ready, pending = task,
+            caller = caller)
+    };
+}
+
+/// 等待初值的可能是直接转换，也可能是闭包遍历中暂存的正文。这里只取认领，不移交恢复权。
+ir.RequestAttempt? body_owner(stages.Publication& functions, stages.Work& work) {
+    if work is .function(_, _, ref state) { return state.ticket; }
+    return functions.access<ir.RequestAttempt?>({ [work] data =>
+        if data.suspended_definition(work) is .some(saved) { return saved.ticket; }
+        null
+    });
+}
+
+/// 每次只推进栈顶工作。布局发布后恢复直接等待它的步骤，失败时整条路径放弃生产权。
+public async stages.Submission complete(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication& functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+    stages.Work&! work, Pending&? ready = null,
+    sema.signatures.Demand?&!? binding = null, sema.signatures.Demand? pending! = null,
+    (ir.RequestAttempt, ir.Location)? caller = null
+) {
+    _ producers = stages.Productions(shared = p.ctx.shared$.ref());
+    while true {
+        // 批次首次挂起和单项任务后续挂起共用恢复路径，认领仍由创建它的作用域负责。
+        guard pending is .some(task) else {
+            return try advance_work(p, pass, input, functions, requests, diagnostics,
+                work, producers.tickets$.ref(), ready, caller = caller) catch next { pending = next; continue; };
+        }
+        pending = null;
+        _ origin = stages.FunctionBatch.suspended_slot(work);
+        sema.signatures.Demand? blocked! = null;
+        ir.RequestAttempt? parent! = body_owner(functions, work);
+        if parent == null && caller is .some(owner, _) { parent = owner; }
+        _ status = resolve_layout(p, pass, input, functions, requests, diagnostics, task, ready, origin,
+            parent, blocked$.mut_ref());
+        if (status != .submitted) {
+            guard blocked is .some(demand) else { return status; }
+            guard binding$.move() is .some(slot) else {
+                _ code = p.ctx.attribute_name(demand.missing$.some());
+                stages.report(diagnostics, demand.site, code, code);
+                return .failed;
+            }
+            slot$.set(demand);
+            // 发现阶段归还声明索引前释放这次正文认领，恢复帧在下一轮重新取得凭据。
+            if work is .function(_, _, ref! state) { state.ticket = null; }
+            return .failed;
+        }
+    }
+    return .failed;
+}
+
+/// 签名遇到未决布局时已经归还认领。当前任务负责求值，恢复时同样允许订阅另一位生产者。
+async ir.RequestClaim request_signature(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication& functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+    ir.Symbol symbol, ir.RequestAttempt? parent = null, Pending&? queued = null
+) {
+    _ ctx = p.ctx$.ref();
+    _ r = p.resolution$.ref();
+    _ key = r.ops.signature_key(ctx, symbol);
+    while true {
+        _ claim = ctx.shared.request(key, parent, before_wait = before_wait(queued));
+        guard claim is .produce(ticket) else { return claim; }
+        _ result = try requests.produce_signature(ctx, r, symbol, ticket) catch issue {
+            guard issue.dependency is .some(task) else {
+                stages.report(diagnostics, issue.location, issue.code, issue.code);
+                return .failed;
+            }
+            if resolve_layout(p, pass, input, functions, requests, diagnostics, task, queued,
+                parent = parent) != .submitted { return .failed; }
+            continue;
+        };
+        guard result is .some(value) else { return .failed; }
+        return .ready(value);
+    }
+    return .failed;
+}
+
+/// 宿主按任务借出签名、布局和正文生产者。请求其他方言时继续传递当前的订阅、批次和诊断位置。
+public async ir.RequestClaim request_input(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication& functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+    ir.Attribute key, list.ArrayList<ir.RequestObservation>&! reads, ir.RequestAttempt? parent = null,
+    Pending&? queued = null, ir.Location? site = null
+) {
+    _ ctx = p.ctx$.ref();
+    _ ops = p.resolution.ops;
+    if ops.body_symbol(ctx, key) is .some(symbol) {
+        guard requests.symbols_view().header(symbol) is .some(header) && header.input >= 0
+            && header.input < input.len() && functions.versioned else { return .missing; }
+        if functions.readers.has(key.index) && functions.committed(symbol) && ctx.shared.read(key) == null {
+            _ status = validate_dependency(p, pass, input, functions, requests, diagnostics, symbol, parent, queued);
+            if (status == .rebuild) { return .busy; }
+            if (status == .failed) { return .failed; }
+        }
+        if (!functions.committed(symbol)) {
+            _ producers = stages.Productions(shared = ctx.shared$.ref());
+            (ir.RequestAttempt, ir.Location)? caller = if parent is .some(owner) {
+                (owner, site ?? header.location)
+            } else { null };
+            _ result = load_definition(p, pass, input.ref_at(header.input), functions, requests, symbol,
+                stages.Conversion(index = header.input), queued, producers.tickets$.ref(), caller);
+            _ status = submit_one(p, pass, input, functions, requests, diagnostics, result, queued, false, caller);
+            if (status == .rebuild) { return .busy; }
+            if (status == .failed) { return .failed; }
+        }
+        if (!functions.committed(symbol)) { return .failed; }
+    } else if ops.layout_symbol(ctx, key) is .some(symbol) {
+        guard functions.initializer_site(p, requests, symbol) is .some(location) else { return .missing; }
+        _ demand = sema.signatures.Demand(symbol = symbol, site = location);
+        if resolve_layout(p, pass, input, functions, requests, diagnostics, demand, queued,
+            parent = parent) != .submitted { return .failed; }
+    } else if ops.signature_symbol(ctx, key) is .some(symbol) {
+        if (requests.symbols_view().header(symbol) == null) { return .missing; }
+        _ result = request_signature(p, pass, input, functions, requests, diagnostics, symbol, parent, queued);
+        if !(result is .ready(_)) { return result; }
+    } else {
+        ir.RequestDispatch dispatch = {
+            [p, pass, input, functions, requests, ref! diagnostics, queued, site] child, owner, inputs =>
+            request_input(p, pass, input, functions, requests, diagnostics, child, inputs, owner, queued, site)
+        };
+        return ctx.shared.resolve(ctx, key, reads, parent, dispatch$.ref(), before_wait(queued));
+    }
+    guard ctx.shared.read(key) is .some(read) else { return .failed; }
+    read.record(reads);
+    return .ready(read.value);
+}
+
+/// 布局路径借用本轮请求表。每个未决初值独占自己的依赖遍历。
+async stages.Submission resolve_layout(
+    convert.Pipeline& p, sema.functions.FunctionPass& pass, syntax.Files& input,
+    stages.Publication& functions, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+    sema.signatures.Demand initial, Pending&? queued = null,
+    UInt64? origin = null, ir.RequestAttempt? parent = null, sema.signatures.Demand?&!? binding = null
+) {
+    _ path! = LayoutPath(shared = p.ctx.shared$.ref(), functions = functions, origin = origin, parent = parent);
+    // 先归还正在转换的叶子，再由路径逐层释放仍在等子布局的正文和初值。
+    _ producers = stages.Productions(shared = p.ctx.shared$.ref());
+    sema.signatures.Demand? pending! = initial;
+    while pending != null || !path.frames.empty() {
+        if pending is .some(task) {
+            if task.missing is .some(code) {
+                if (path.frames.empty()) { path.origin = null; }
+                if binding$.move() is .some(slot) { slot$.set(task); return .failed; }
+                _ text = p.ctx.attribute_name(code);
+                stages.report(diagnostics, task.site, text, text);
+                return .failed;
+            }
+            _ key = p.resolution.ops.layout_key(p.ctx$.ref(), task.symbol);
+            _ claim = path.claim(key, task, queued);
+            pending = null;
+            if claim is .cycle {
+                stages.report(diagnostics, task.site, "comptime_dependency_cycle",
+                    "recursive layout dependency");
+                return .failed;
+            }
+            if claim is .ready(_) {
+                if (p.resolution.dimension(p.ctx$.ref(), task.symbol) == null) { return .failed; }
+                functions.published(task.symbol);
+                continue;
+            }
+            guard claim is .produce(_) else { return .failed; }
+        }
+        _ depth = path.frames.len();
+        _ frame! = path.take_work();
+        _ status = try advance_work(p, pass, input, functions, requests, diagnostics,
+            frame.work$.mut_ref(), producers.tickets$.ref(), queued, path$.ref()) catch next {
+            frame.body = body_owner(functions, frame.work$.ref());
+            path.frames.set(depth - 1, frame);
+            pending = next;
+            continue;
+        };
+        if (status != .submitted) { return status; }
+        _ task = frame.task;
+        // 尚在使用的语义定义不原位下降。只克隆本次依赖闭包，复用已检查的模板和目标布局。
+        _ roots! = evaluations.Requests();
+        _ tracked = functions.versioned;
+        if (!roots.evaluate_closure(p, functions, requests, diagnostics, frame.work$.ref(), tracked)) {
+            return .failed;
+        }
+        // 布局只消费初值结果。执行中读到的正文和常量由求值请求自己跟踪。
+        _ ctx = p.ctx$.ref();
+        ir.RequestObservation? value! = null;
+        if (tracked) {
+            guard roots.result_version(task.symbol) is .some(read) else { return .failed; }
+            value = read;
+        }
+        guard roots.argument(ctx, task.symbol) is .some(t, argument) else {
+            stages.report(diagnostics, task.site, "const_generic_arg_not_const", "expected a layout constant");
+            return .failed;
+        }
+        ir.RequestObservation? requirement! = null;
+        if p.requirement is .some(select) && select(p, requests, frame.key) is .some(key) {
+            _ reads! = list.ArrayList<ir.RequestObservation>();
+            _ answer = request_input(p, pass, input, functions, requests, diagnostics, key, reads$.mut_ref(),
+                frame.ticket, queued, task.site);
+            if answer is .cycle {
+                stages.report(diagnostics, task.site, "comptime_dependency_cycle",
+                    "recursive layout dependency");
+                return .failed;
+            }
+            if (!diagnostics.empty()) { return .failed; }
+            if answer is .busy { return .rebuild; }
+            guard answer is .ready(expected) && reads.len() == 1 else {
+                stages.report(diagnostics, task.site, "layout_requirement_failed", "missing layout requirement");
+                return .failed;
+            }
+            guard sema.ConstArg.decode(ctx, .attribute(expected)) is .some(arg)
+                && arg.t == t && arg.data(ctx) == argument else {
+                stages.report(diagnostics, task.site, "layout_requirement_mismatch", "conflicting layout value");
+                return .failed;
+            }
+            requirement = reads.get(0);
+        }
+        if (p.resolution.commit_dimension(ctx, frame.ticket, task.symbol, task.site, t, argument,
+            value, requirement) == null) {
+            ctx.shared.finish(frame.ticket, null);
+            stages.report(diagnostics, task.site, "const_generic_arg_not_const", "expected a layout constant");
+            return .failed;
+        }
+        path.frames.pop();
+        functions.published(task.symbol);
+    }
+    path.origin = null;
+    return .submitted;
+}

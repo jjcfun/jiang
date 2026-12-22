@@ -10,11 +10,10 @@ Jiang 编程语言。
 
 ## 项目状态
 
-Jiang 语言的语法和编译器架构由作者设计，当前实现由 AI 参与开发，并已实现自举。
-在初步实现 LSP 后，项目已进入下一个里程碑：Next 版本。
-
-Next 版本将在新仓库中开发，重构当前编译器架构，代码将主要由人工编写。
-当前仓库不再新增功能，仅保留作为 Next 编译器的 bootstrap 仓库。
+Jiang 语言的语法和编译器架构由作者设计，当前实现由 AI 参与开发。
+本分支开发 0.7，编译器使用[统一主流程](doc/rebuild/README.md)。
+语言兼容、LSP 与严格自举仍在推进。构建此分支请按[开发流程](doc/develop.md)准备过渡种子。
+以下安装和编辑器说明适用于已发布的 0.6.1。
 
 ## 安装
 
@@ -67,9 +66,9 @@ Jiang 0.6.0 及更新版本提供诊断、补全、悬停文档和定义跳转�
 
 - [语言指南](doc/jiang.md)
 - [版本说明](doc/releases/0.6.1.md)
-- [构建、测试与发布](doc/build-and-test.md)
-- [编译器开发流程](doc/develop.md)
-- [架构](doc/architecture.md) · [语法](doc/grammar.md) · [语言设计](doc/language-design.md)
+- [编译器开发流程](doc/develop.md) · [0.7 架构](doc/rebuild/README.md) · [IR 框架](doc/rebuild/ir-framework.md)
+- [语法](doc/grammar.md) · [语言设计](doc/language-design.md)
+- [0.6.1 架构](doc/architecture.md) · [0.6.1 构建、测试与发布](doc/build-and-test.md)
 
 ## License
 

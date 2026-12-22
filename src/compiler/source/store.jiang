@@ -13,9 +13,12 @@ alias process = import "../system/process.jiang";
 alias string = import "../support/string.jiang";
 import std;
 
+@region(names)
 public struct SourceStore: Movable {
+    @life(names)
     table.ArrayTable<source.SourceId, source.SourceInfo> entries!;
     table.SideTable<source.SourceId, source.Source> sources!;
+    @life(names)
     map.WyHashMap<source.SourceKey, source.SourceId> by_key!;
     arena.Arena text_arena!;
     map.WyHashMap<source.SourceId, Bool> current_files!;
@@ -50,8 +53,13 @@ public struct SourceStore: Movable {
     /// 返回本轮已读取或由 artifact header 验证的文件身份；overlay 始终以编辑器快照为准。
     public source.SourceId? current_path(self, UInt8[]& path) {
         guard self.find(.file(path)) is .some(id) else { return null; }
-        if (self.has_overlay(id) || self.current_files.has(id)) { return id; }
+        if (self.current_file(id)) { return id; }
         return null;
+    }
+
+    /// 撤销覆盖后，缓存的文本在本轮重新读盘前不能用于交付。
+    public Bool current_file(self, source.SourceId id) {
+        return self.has_overlay(id) || self.current_files.has(id);
     }
 
     /// 记录本轮已经验证的磁盘快照；正文允许保持未物化状态。
@@ -62,7 +70,7 @@ public struct SourceStore: Movable {
     /// 每轮最多读取和哈希一次同一路径；返回稳定身份，避免 import 复制正文后重复登记。
     public source.SourceId? load_path(Self&! self, UInt8[]& path) {
         if (self.current_path(path) is .some(id) && self.has_source(id)) { return id; }
-        guard fs.read_all_owned(path) is .some(text) else { return null; }
+        guard fs.read_all(path) is .some(text) else { return null; }
         source.SourceId id = self.intern_path(path, text[..]);
         self.record_file_read(id);
         return id;
@@ -96,14 +104,8 @@ public struct SourceStore: Movable {
     /// 复制另一会话的诊断来源，保留显示名称但不替换本会话同路径的源码或缓存事实。
     public source.SourceId import_snapshot(Self&! self, Self&! other, source.SourceId source_id) {
         other.ensure_source(source_id);
-        source.SourceInfo& original = other.entry(source_id);
-        source.SourceId id = self.entries.next_id();
-        self.entries.append(source.SourceInfo (
-            id = id,
-            key = .virtual(copy_text(self.text_arena$.mut_ref(), original.name())),
-            content_hash = original.content_hash,
-            revision = original.revision,
-        ));
+        source.SourceInfo original = other.entry(source_id);
+        source.SourceId id = self.add_entry(.virtual(original.name()), original$.ref());
         if (other.has_source(source_id)) {
             self.sources.set(id, source.Source (
                 id = id,
@@ -226,16 +228,24 @@ public struct SourceStore: Movable {
         return id;
     }
 
-    source.SourceId add_entry(Self&! self, source.SourceKey key) {
-        source.SourceId id = self.entries.next_id();
-        source.SourceKey owned_key = copy_key(self.text_arena$.mut_ref(), key);
-        self.entries.append(source.SourceInfo (
-            id = id,
-            key = owned_key,
-            content_hash = null,
-            revision = 0,
+    /// 名称只写入本仓库独占的块。移动仓库或扩张表都不移动字节，仓库销毁前不重置 Arena。
+    source.SourceId add_entry(Self&! self, source.SourceKey key, source.SourceInfo&? snapshot = null) {
+        _ text = source.source_key_value(key);
+        _ bytes = self.text_arena.copy_text(text);
+        UInt8[]& name = unsafe { bytes[0..text.length] };
+        source.SourceKey owned_key = if key.is_file() { .file(name) } else { .virtual(name) };
+        _ id = self.entries.next_id();
+        UInt64? content_hash! = null;
+        Int revision! = 0;
+        if snapshot is .some(original) {
+            content_hash = original.content_hash;
+            revision = original.revision;
+        } else {
+            self.by_key.set(owned_key, id);
+        }
+        self.entries.append(source.SourceInfo(
+            id = id, key = owned_key, content_hash = content_hash, revision = revision
         ));
-        self.by_key.set(owned_key, id);
         return id;
     }
 
@@ -257,8 +267,10 @@ public struct SourceStore: Movable {
         return loaded == id && self.sources.has(id);
     }
 
-    public source.SourceInfo& entry(self, source.SourceId id) {
-        return self.entries.ref_at(id);
+    /// 条目按值读取，名称仍借用当前仓库，不能随键逃逸。
+    @life(return: self & self.names)
+    public source.SourceInfo entry(self, source.SourceId id) {
+        return self.entries.get(id);
     }
 
     public UInt64 content_hash(self, source.SourceId id) {
@@ -312,14 +324,6 @@ Bool resource_path_prefix(UInt8[]& path, UInt8[]& prefix) {
     return path.length >= prefix.length && string.equal(path[0..prefix.length], prefix);
 }
 
-@life(return: text_arena)
-source.SourceKey copy_key(arena.Arena&! text_arena, source.SourceKey key) {
-    return switch key {
-        .file(_ path) => .file(copy_text(text_arena, path)),
-        .virtual(_ name) => .virtual(copy_text(text_arena, name)),
-    };
-}
-
 UInt8[]^ copy_owned(UInt8[]& bytes) {
     std.Vector<UInt8> result! = std.Vector<UInt8>(bytes.length);
     Int index! = 0;
@@ -336,21 +340,6 @@ source.SourceId? lookup_source_id(
 ) {
     guard by_key.get(key) is .some(id) else { return null; }
     return id$.get();
-}
-
-@life(return: text_arena)
-UInt8[]& copy_text(arena.Arena&! text_arena, UInt8[]& text) {
-    unsafe {
-        UInt8*! bytes = text_arena.alloc_array<UInt8>(text.length + 1);
-        Int index! = 0;
-        while (index < text.length) {
-            bytes[index] = text[index];
-            index = index + 1;
-        }
-        bytes[text.length] = 0;
-        UInt8* frozen = bytes$.as(UInt8*);
-        return frozen[0..text.length];
-    }
 }
 
 Path canonical_file_path(UInt8[]& path) {

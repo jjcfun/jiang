@@ -5,6 +5,7 @@
 import ir;
 import source;
 import aggregate;
+import loan_types;
 import arith;
 alias string = import "../../../support/string.jiang";
 alias list = import "../../../support/list.jiang";
@@ -13,12 +14,23 @@ alias operators = import "./operators.jiang";
 alias params = import "./parameters.jiang";
 alias members = import "./members.jiang";
 alias signatures = import "./signatures.jiang";
+alias shapes = import "./shapes.jiang";
 alias flow = import "./flow.jiang";
 alias access = import "./access.jiang";
 alias optionals = import "./optionals.jiang";
 alias numeric = import "./numeric.jiang";
 alias issues = import "./issues.jiang";
 alias Issue = issues.Issue;
+
+/// 单元素括号直接绑定原值，空模式只接受单元值。解构和条件匹配报告相同的形状错误。
+public Issue? tuple_shape(ir.Context& ctx, ir.Type t, ir.Type unit, Int count, ir.Location loc) {
+    if (count == 1 || count == 0 && t == unit) { return null; }
+    guard aggregate.tuple_size(ctx, t) is .some(size) else {
+        return Issue(location = loc, code = "tuple_pattern_type_mismatch");
+    }
+    if (count != size) { return Issue(location = loc, code = "tuple_pattern_arity_mismatch"); }
+    return null;
+}
 
 /// 缺少嵌套标签布局时沿原投影继续。已发射的标签测试和失败边仍属于尝试本身。
 struct Projection: Copyable, Sendable {
@@ -31,6 +43,8 @@ struct Projection: Copyable, Sendable {
 
 public struct Attempt: Movable, Sendable {
     list.ArrayList<Projection> projections! = list.ArrayList<Projection>();
+    // 探测时只记录被忽略的临时载荷。全部子模式成功后，才可以单独清理它们。
+    public list.ArrayList<ir.Value> ignored! = list.ArrayList<ir.Value>();
     public Int cursor! = -1;
     public ir.Block block!;
     public ir.Block? failed! = null;
@@ -39,6 +53,12 @@ public struct Attempt: Movable, Sendable {
     public init(self, ir.Block entry, ir.Block? failure = null) {
         self.block = entry;
         self.failed = failure;
+    }
+
+    Void ignore(Self&! self, ir.Context& ctx, signatures.Requests& requests, ir.Body& out, ir.Value value) {
+        if (shapes.needs_cleanup(ctx, requests.symbols_view(), out.type_of(value), true)) {
+            self.ignored.add(value);
+        }
     }
 
     Void require(
@@ -57,21 +77,33 @@ public struct Attempt: Movable, Sendable {
     public Issue? probe(
         Self&! self, ir.Context& ctx, ir.Body&! out, access.Ops storage, numeric.Ops numbers,
         members.Resolution& resolution, signatures.Requests& requests, ir.Attribute pattern,
-        ir.Value subject, ir.Location loc,
+        ir.Value subject!, ir.Location loc, Fn<Void, ir.RequestObservation>& observe,
         Bool payload_item = false
     ) {
         _ kind = ctx.attribute_name(pattern);
         if (string.equal(kind, "_")) { return null; }
+        _ variant = string.equal(kind, "case_pattern");
+        // 匹配引用的目标位置，不能加载整个可选值或枚举，也不能提升共享借用的权限。
+        if (variant && self.projections.empty()) {
+            _ raw = storage.element(ctx, out, subject) ?? out.type_of(subject);
+            if loan_types.referent(ctx, raw) is .some(inner) {
+                if (loan_types.writable(ctx, raw) != true && source.match_mode(ctx, pattern) == .exclusive) {
+                    return Issue(location = loc, code = "immutable_borrow_source");
+                }
+                _ handle = storage.read(ctx, out, self.block, subject, loc);
+                subject = storage.address(ctx, out, self.block, handle, inner, loc);
+            }
+        }
         _ slot = storage.element(ctx, out, subject);
         _ t = slot ?? out.type_of(subject);
-        _ variant = string.equal(kind, "case_pattern");
         if (variant || string.equal(kind, "tuple_pattern")) {
             _ first = if variant { 1 } else { 0 };
             _ count = ctx.arguments(pattern).length - first;
+            if !variant && tuple_shape(ctx, t, storage.unit, count, loc) is .some(issue) { return issue; }
             if (!self.projections.empty()) {
                 _ saved = self.projections.pop();
                 return self.children(ctx, out, storage, numbers, resolution, requests, pattern, saved.base, loc,
-                    first, payload_item || variant, saved.project, saved.address, saved.index, saved.part);
+                    first, payload_item || variant, saved.project, saved.address, saved.index, saved.part, observe);
             }
             ir.Value base! = subject;
             ir.Type payload! = t;
@@ -80,13 +112,16 @@ public struct Attempt: Movable, Sendable {
                 guard ctx.arguments(pattern)[0] is .attribute(label) else {
                     return Issue(location = loc, code = "unresolved_variant_for_type");
                 }
-                _ item = try requests.match_case(ctx, resolution, t, label, loc) catch issue { return issue; };
+                _ item = try requests.match_case(ctx, resolution, t, label, loc, observe) catch issue { return issue; };
                 _ actual = storage.discriminant(ctx, out, self.block, subject, tag.storage, loc);
                 _ expected = item.read(ctx, numbers, out, self.block, t, loc);
                 ir.Value[2] pair = [actual, expected];
                 _ valid = numbers.compare_values(ctx, out, self.block, pair[..], .eq, loc);
                 self.require(ctx, out, numbers.cond_br, valid, loc);
-                if (count == 0) { return null; }
+                if (count == 0) {
+                    if (slot == null) { self.ignore(ctx, requests, out, subject); }
+                    return null;
+                }
                 guard aggregate.alternative(ctx, t, item.index) is .some(record) else {
                     return Issue(location = loc, code = "variant_payload_count_mismatch");
                 }
@@ -105,28 +140,31 @@ public struct Attempt: Movable, Sendable {
                 if (!present && count != 0) { return Issue(location = loc, code = "variant_payload_count_mismatch"); }
                 _ valid = optionals.test(ctx, storage, numbers, out, self.block, subject, present, loc);
                 self.require(ctx, out, numbers.cond_br, valid, loc);
-                if (count == 0) { return null; }
+                if (count == 0) {
+                    if (slot == null) { self.ignore(ctx, requests, out, subject); }
+                    return null;
+                }
                 payload = element;
             }
-            _ size = if position != null { aggregate.product_size(ctx, payload)$.some() }
-                else { aggregate.tuple_size(ctx, payload) ?? 1 };
-            if (size != count && (variant || count != 1)) {
-                UInt8[]& code = if variant { "variant_payload_count_mismatch" } else { "tuple_pattern_type_mismatch" };
-                return Issue(location = loc, code = code);
-            }
             if (variant) {
+                _ size = if position != null { aggregate.product_size(ctx, payload)$.some() }
+                    else { aggregate.tuple_size(ctx, payload) ?? 1 };
+                if (size != count) { return Issue(location = loc, code = "variant_payload_count_mismatch"); }
                 Bool needed! = false;
                 for arg in ctx.arguments(pattern)[1..] {
                     if arg is .attribute(child) && !string.equal(ctx.attribute_name(child), "_") { needed = true; }
                 }
-                if (!needed) { return null; }
+                if (!needed) {
+                    if (slot == null) { self.ignore(ctx, requests, out, subject); }
+                    return null;
+                }
                 if position is .some(index) {
                     if (slot != null) { base = storage.project(ctx, out, self.block, subject, index, loc); }
                     else { base = storage.extract(ctx, out, self.block, subject, index, loc); }
                 } else { base = storage.unwrap(ctx, out, self.block, subject, loc); }
             }
             return self.children(ctx, out, storage, numbers, resolution, requests, pattern, base, loc,
-                first, payload_item || variant, position != null || count > 1, slot != null, 0, null);
+                first, payload_item || variant, position != null || count > 1, slot != null, 0, null, observe);
         }
         if (source.BorrowPattern.decode(ctx, pattern) != null) {
             if (slot == null) { return Issue(location = loc, code = "borrow_binding_ref_source"); }
@@ -138,8 +176,11 @@ public struct Attempt: Movable, Sendable {
         _ negative = string.equal(kind, "negative_pattern");
         _ value = storage.read(ctx, out, self.block, subject, loc);
         if (source.Input.decode(ctx, .attribute(pattern)) != null) {
-            if (payload_item && requests.layouts().copyable(t) != true) {
+            if (payload_item && slot != null && requests.layouts().copyable(t) != true) {
                 return Issue(location = loc, code = "explicit_move_required");
+            }
+            if (payload_item && !requests.layouts().movable(t)) {
+                return Issue(location = loc, code = "non_movable_value_transfer");
             }
             self.captures.add(flow.Capture(pattern = pattern, value = value, site = loc));
             return null;
@@ -169,14 +210,22 @@ public struct Attempt: Movable, Sendable {
         Self&! self, ir.Context& ctx, ir.Body&! out, access.Ops storage, numeric.Ops numbers,
         members.Resolution& resolution, signatures.Requests& requests, ir.Attribute pattern,
         ir.Value base, ir.Location loc, Int first, Bool payload, Bool project, Bool address,
-        Int start, ir.Value? saved
+        Int start, ir.Value? saved, Fn<Void, ir.RequestObservation>& observe
     ) {
         _ count = ctx.arguments(pattern).length - first;
         for Int i in start..count {
             guard ctx.arguments(pattern)[first + i] is .attribute(child) else {
                 return Issue(location = loc, code = "invalid_syntax");
             }
-            if (string.equal(ctx.attribute_name(child), "_")) { continue; }
+            if (string.equal(ctx.attribute_name(child), "_")) {
+                if (address) { continue; }
+                _ t = if project { aggregate.element(ctx, out.type_of(base), i)$.some() } else { out.type_of(base) };
+                if (shapes.needs_cleanup(ctx, requests.symbols_view(), t, true)) {
+                    _ item = if project { storage.extract(ctx, out, self.block, base, i, loc) } else { base };
+                    self.ignored.add(item);
+                }
+                continue;
+            }
             ir.Value part! = base;
             if i == start && saved is .some(value) { part = value; }
             else if (project) {
@@ -184,7 +233,7 @@ public struct Attempt: Movable, Sendable {
                     part = storage.project(ctx, out, self.block, base, i, loc);
                 } else { part = storage.extract(ctx, out, self.block, base, i, loc); }
             }
-            if self.probe(ctx, out, storage, numbers, resolution, requests, child, part, loc, payload)
+            if self.probe(ctx, out, storage, numbers, resolution, requests, child, part, loc, observe, payload)
                 is .some(issue) {
                 if (issue.dependency != null) {
                     self.projections.add(Projection(index = i, base = base, part = part, project = project, address = address));

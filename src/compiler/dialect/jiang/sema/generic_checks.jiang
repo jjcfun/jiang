@@ -5,6 +5,7 @@
 import ir;
 import parametric;
 import aggregate;
+alias contributions = import "./contributions.jiang";
 alias calls = import "./calls.jiang";
 alias dispatch = import "./dispatch.jiang";
 alias providers = import "./providers.jiang";
@@ -60,7 +61,8 @@ ir.Attribute? encode(ir.Context& ctx, ir.Dialect d, Fact fact) {
 }
 
 public Fact? decode(ir.Context& ctx, ir.Attribute[]& attrs, ir.Location loc) {
-    guard attrs.length == 1 && ctx.is_dialect(ctx.dialect_of(attrs[0]), 0, "jiang.sema") else { return null; }
+    guard contributions.valid(ctx, attrs, false) && ctx.is_dialect(ctx.dialect_of(attrs[0]), 0, "jiang.sema")
+        else { return null; }
     _ attr = attrs[0];
     _ args = ctx.arguments(attr);
     _ name = ctx.attribute_name(attr);
@@ -162,20 +164,24 @@ public struct Batch: Movable, Sendable {
 /// 一次函数转换独占的调用、默认值和存储要求。嵌套函数继承外层定义的类型形参。
 public struct Definition: Movable, Sendable {
     public ir.Symbol owner;
+    // 嵌套定义可以继承外层形参，撤回时仍按自己的符号区分。
+    public ir.Symbol? origin = null;
+    public ir.Symbol source(self) { return self.origin ?? self.owner; }
+
     public Batch batch! = Batch();
     public list.ArrayList<calls.PendingDefault> defaults! = list.ArrayList<calls.PendingDefault>();
     public list.ArrayList<dispatch.Site> sites! = list.ArrayList<dispatch.Site>();
 
-    public Bool empty(self) {
-        return self.defaults.empty() && self.sites.empty() && self.batch.items.empty()
-            && self.batch.requirements.items.empty();
+    public Bool has_constraints(self) {
+        return !self.sites.empty() || !self.batch.items.empty() || !self.batch.requirements.items.empty();
     }
 
-    /// 只有默认值依赖能随编辑批次一起重建。其他约束仍须整组复核。
+    public Bool empty(self) { return self.defaults.empty() && !self.has_constraints(); }
+
+    /// 约束和扩展调用点随定义来源撤回。其他调用方的默认值仍须联合复核。
     public Bool replaceable(self) {
-        if (!self.sites.empty() || !self.batch.items.empty() || !self.batch.requirements.items.empty()) { return false; }
         for edge in self.defaults.slice() {
-            if (edge.use.caller != self.owner) { return false; }
+            if (edge.use.caller != self.source()) { return false; }
         }
         return true;
     }
@@ -185,14 +191,20 @@ public struct Definition: Movable, Sendable {
         return false;
     }
 
+    /// 嵌套默认值需要判环，借用默认值还要展开正文复核调用方。
+    public Bool needs_default_review(self) {
+        for edge in self.defaults.slice() { if (edge.use.nested || edge.use.borrowed) { return true; } }
+        return false;
+    }
+
     public issues.Issue? transfer(Self&! self, ir.Context& ctx, shapes.Table& layouts, ir.Type t, ir.Location site) {
         return self.batch.requirements.transfer(ctx, layouts, self.owner, t, site);
     }
 
     public issues.Issue? buffer_element(
-        Self&! self, ir.Context& ctx, shapes.Table& layouts, ir.Type t, ir.Location site, Bool alloc = false
+        Self&! self, ir.Context& ctx, shapes.Table& layouts, ir.Type t, ir.Location site
     ) {
-        return self.batch.requirements.buffer_element(ctx, layouts, self.owner, t, site, alloc);
+        return self.batch.requirements.buffer_element(ctx, layouts, self.owner, t, site);
     }
 
     public Void handle(Self&! self, ir.Context& ctx, ir.Type t, ir.Location site) {
@@ -230,7 +242,7 @@ struct Key: Copyable, Hashable, Equatable, Sendable {
 }
 
 public struct Index: Movable, Sendable {
-    map.WyHashMap<Key, Bool> seen! = map.WyHashMap<Key, Bool>();
+    map.WyHashMap<Key, ir.Operation> seen! = map.WyHashMap<Key, ir.Operation>();
     list.ArrayList<ir.Operation> operations! = list.ArrayList<ir.Operation>();
 
     public Int len(self) { return self.operations.len(); }
@@ -246,30 +258,40 @@ public struct Index: Movable, Sendable {
         if (decode(ctx, attrs, loc) == null) { return false; }
         _ key = Key(attr = attrs[0], loc = loc);
         if (self.seen.has(key)) { return false; }
-        self.seen.set(key, true);
+        self.seen.set(key, op);
         self.operations.add(op);
         return true;
     }
 
     Void append(
-        Self&! self, ir.Context& ctx, ir.Body&! graph, ir.Block block, ir.OperationName op, Fact fact, ir.Location loc
+        Self&! self, ir.Context& ctx, ir.Body&! graph, ir.Block block, ir.OperationName op, Fact fact,
+        ir.Location loc, ir.Attribute? marker, list.ArrayList<ir.Operation>&! vacant
     ) {
         _ attr = encode(ctx, ctx.signature(op).dialect, fact)$.some();
         _ key = Key(attr = attr, loc = loc);
-        if (self.seen.has(key)) { return; }
-        ir.Value[0] none = [];
-        ir.Attribute[1] attrs = [attr];
-        _ added = graph.append(ctx, block, op, none[..], loc, attrs[..]);
-        self.seen.set(key, true);
+        if self.seen.get(key) is .some(previous) {
+            contributions.join(ctx, graph, previous$.get(), marker);
+            return;
+        }
+        ir.Attribute[2] attrs = [attr, marker ?? attr];
+        _ count = if marker == null { 1 } else { 2 };
+        _ added = contributions.append(ctx, graph, block, op, loc, attrs[..count], vacant);
+        self.seen.set(key, added);
         self.operations.add(added);
     }
 
     public Void publish(
-        Self&! self, ir.Context& ctx, ir.Body&! graph, ir.Block block, ir.OperationName op, Batch&! batch
+        Self&! self, ir.Context& ctx, ir.Body&! graph, ir.Block block, ir.OperationName op, Batch&! batch,
+        ir.Symbol? origin, list.ArrayList<ir.Operation>&! vacant, Bool selected
     ) {
-        for item in batch.items.slice() { self.append(ctx, graph, block, op, item[0], item[1]); }
+        if (batch.items.empty() && batch.requirements.items.empty()) { return; }
+        ir.Attribute? marker! = null;
+        if origin is .some(owner) {
+            marker = contributions.marker(ctx, ctx.signature(op).dialect, owner, selected = selected);
+        }
+        for item in batch.items.slice() { self.append(ctx, graph, block, op, item[0], item[1], marker, vacant); }
         for use in batch.requirements.items.slice() {
-            self.append(ctx, graph, block, op, .storage_use(use), use.site);
+            self.append(ctx, graph, block, op, .storage_use(use), use.site, marker, vacant);
         }
         batch.items.clear();
         batch.requirements.items.clear();

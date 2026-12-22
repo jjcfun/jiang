@@ -3,11 +3,15 @@
     删除和恢复按需调用，切换配置选择的导入。每轮检查声明集合、LLVM 定义和链接后的退出码。
 #end
 alias ir = import "../../../../../src/compiler/ir";
+alias aggregate = import "../../../../../src/compiler/dialect/core/aggregate";
+alias list = import "../../../../../src/compiler/support/list.jiang";
+alias data_ir = import "../../../../../src/compiler/pipeline/constant_data.jiang";
 alias source = import "../../../../../src/compiler/source.jiang";
-alias emit = import "../../../../../src/compiler/rebuild/emit.jiang";
+alias emit = import "../../../../../src/compiler/pipeline/emit.jiang";
+alias parser = import "../../../../../src/compiler/pipeline/parse.jiang";
 alias env = import "../../../../../src/compiler/system/env.jiang";
 import std;
-alias lowering = import "../../../../../src/compiler/rebuild/lowering.jiang";
+alias lowering = import "../../../../../src/compiler/pipeline/lowering.jiang";
 alias cold = import "../cold.jiang";
 alias process = import "../../../../../src/compiler/system/process.jiang";
 alias string = import "../../../../../src/compiler/support/string.jiang";
@@ -16,16 +20,16 @@ alias diagnostic = import "../../../../../src/compiler/diagnostic.jiang";
 alias domains = import "../../../../../src/compiler/support/domains.jiang";
 alias syntax = import "../../../../../src/compiler/dialect/jiang/syntax";
 alias sema = import "../../../../../src/compiler/dialect/jiang/sema";
-alias convert = import "../../../../../src/compiler/rebuild/convert.jiang";
-alias stages = import "../../../../../src/compiler/rebuild/stages.jiang";
-alias inputs = import "../../../../../src/compiler/rebuild/inputs.jiang";
-alias packages = import "../../../../../src/compiler/rebuild/package_graph.jiang";
+alias convert = import "../../../../../src/compiler/pipeline/convert.jiang";
+alias stages = import "../../../../../src/compiler/pipeline/stages.jiang";
+alias inputs = import "../../../../../src/compiler/pipeline/inputs.jiang";
+alias packages = import "../../../../../src/compiler/pipeline/package_graph.jiang";
 
 Int execute(UInt8[]& llvm, Bool unaligned) {
     _ dir = env.get("JIANG_TEST_TEMP_DIR")$.some();
     _ clang = env.get("LLVM_CLANG")$.some();
     Path binary = std.path.join(dir[..], "demand");
-    assert(emit.link(binary.bytes(), llvm, clang[..], unaligned_relocations = unaligned));
+    assert(emit.compile_native(binary.bytes(), llvm, clang[..], unaligned_relocations = unaligned));
     _ none = process.ArgumentList();
     _ options = process.RunOptions();
     _ result = process.run(binary.bytes(), none$.ref(), options$.ref());
@@ -35,9 +39,9 @@ Int execute(UInt8[]& llvm, Bool unaligned) {
 
 @life()
 async std.String runtime(
-    convert.Pipeline&! p, sema.signatures.Requests& q, inputs.FileInputs& loaded, syntax.FunctionOps ops,
+    convert.Pipeline&! p, sema.signatures.Requests& q, inputs.FileInputs& loaded,
     stages.Publication&! output, sources.SourceStore&! files, source.SourceId entry,
-    diagnostic.DiagnosticStore&! errors, Int code, Bool release = false
+    diagnostic.DiagnosticStore&! errors, Int code, Bool release = false, Bool package_entry = false
 ) {
     _ text! = std.StringBuilder();
     Bool unaligned! = false;
@@ -47,11 +51,39 @@ async std.String runtime(
     _ expected! = diagnostic.DiagnosticStore();
     _ reference! = std.StringBuilder();
     Bool packed! = false;
-    assert(cold.compile(files, entry, false, fresh$.mut_ref(), expected$.mut_ref(),
+    assert(cold.compile(files, entry, package_entry, fresh$.mut_ref(), expected$.mut_ref(),
         .runtime, reference$.mut_ref(), packed$.mut_ref(), release));
     assert(errors.empty() && expected.empty() && packed == unaligned);
     assert(string.equal(text.slice(), reference.slice()));
     assert(execute(text.slice(), unaligned) == code);
+    return text.into_string();
+}
+
+@life()
+async std.String compare_dump(
+    convert.Pipeline&! p, sema.signatures.Requests& q, inputs.FileInputs& loaded,
+    stages.Publication&! output, sources.SourceStore&! files, source.SourceId entry,
+    diagnostic.DiagnosticStore&! errors, stages.Stage mode = .signatures
+) {
+    _ text! = std.StringBuilder();
+    Bool packed! = false;
+    assert(lowering.finish(loaded.target(mode), p, q, output, text$.mut_ref(),
+        errors, files, packed$.mut_ref()));
+    _ reference! = std.StringBuilder();
+    _ fresh! = sources.SourceStore();
+    _ expected! = diagnostic.DiagnosticStore();
+    Bool unaligned! = false;
+    assert(cold.compile(files, entry, false, fresh$.mut_ref(), expected$.mut_ref(),
+        mode, reference$.mut_ref(), unaligned$.mut_ref()));
+    assert(unaligned == packed);
+    cold.expand_dump(p.ctx$.ref(), mode, text$.mut_ref());
+    assert(errors.empty() && expected.empty());
+    if (!string.equal(text.slice(), reference.slice())) {
+        std.io.stderr().write_all(text.slice());
+        std.io.stderr().write_all("----- cold -----\n");
+        std.io.stderr().write_all(reference.slice());
+        assert(false);
+    }
     return text.into_string();
 }
 
@@ -61,11 +93,11 @@ async Void configurations() {
     _ ops = syntax.FunctionOps.define(p.ctx$.mut_ref());
     p.ctx.publish_operations();
     _ pass = p.function_pass(ops);
-    _ q! = sema.signatures.Requests(cold.target(p$.ref()), true);
+    _ q! = sema.signatures.Requests(cold.target(p$.ref()));
     _ files! = sources.SourceStore();
     _ graph! = packages.Graph();
     _ loaded! = inputs.FileInputs();
-    _ output! = stages.Publication(retain = true);
+    _ output! = stages.Publication();
     _ errors! = diagnostic.DiagnosticStore();
     UInt8[]& left = "test/rebuild/fixtures/modules/left.jiang";
     files.set_overlay(left, "public Int value() { 7 }");
@@ -79,6 +111,7 @@ async Void configurations() {
     _ entry = files.set_overlay("test/rebuild/fixtures/modules/api.jiang", program.slice());
     ir.Operation? first! = null;
     ir.RequestObservation? previous_mode! = null;
+    ir.RequestObservation? independent! = null;
     Bool[9] modes = [false, false, true, true, false, true, false, false, false];
     for Int i in 0..modes[..].length {
         if (i == 3) { files.set_overlay(left, "public Int value() { 9 }"); }
@@ -88,26 +121,31 @@ async Void configurations() {
         if (i == 2) {
             // 生产者尚未归还凭据时，切换配置不能越过旧请求表，也不能丢弃已验收的产物。
             _ key = syntax.spelling(p.ctx$.ref(), "pending_input");
-            guard p.resolution.shared.try_request(key) is .produce(ticket) else { assert(false); return; }
+            guard p.ctx.shared.try_request(key) is .produce(ticket) else { assert(false); return; }
             _ accepted = output.len();
             assert(loaded.refresh(p$.mut_ref(), pass$.ref(), files$.mut_ref(), entry, graph$.mut_ref(),
                 q$.mut_ref(), output$.mut_ref(), errors$.mut_ref(), release = release) == null);
             assert(output.len() == accepted && accepted > 0 && errors.empty());
-            assert(p.resolution.shared.finish(ticket, key));
-            previous_mode = p.resolution.shared.read(key);
-            assert(previous_mode != null);
+            assert(p.ctx.shared.finish(ticket, key));
+            // 配置相关的组必须撤回。独立的语法请求由会话保留。
+            previous_mode = output.group;
+            assert(previous_mode != null && independent != null);
         }
         _ count = loaded.refresh(p$.mut_ref(), pass$.ref(), files$.mut_ref(), entry, graph$.mut_ref(),
             q$.mut_ref(), output$.mut_ref(), errors$.mut_ref(), release = release);
         assert(count != null && (count == 0) == (i == 1 || i == 3));
-        if previous_mode is .some(read) { assert(!p.resolution.shared.current(read)); }
+        if (i == 0) { independent = p.ctx.shared.read(parser.parse_key(p.ctx$.ref(), entry.index)); }
+        if previous_mode is .some(read) {
+            assert(!p.ctx.shared.current(read) && p.ctx.shared.current(independent$.some()));
+            assert(p.ctx.shared.current(output.group$.some()));
+        }
         _ symbol = q.symbols_view().selected_entry()$.some();
         _ header = q.symbols_view().header(symbol)$.some()$.get();
         _ root = loaded.body_at(header.input).root();
         if (i == 0) { first = root; }
         assert(first == root);
         _ code = if release || i == 7 { 42 } else if i < 3 { 7 } else { 9 };
-        runtime(p$.mut_ref(), q$.ref(), loaded$.ref(), ops, output$.mut_ref(),
+        runtime(p$.mut_ref(), q$.ref(), loaded$.ref(), output$.mut_ref(),
             files$.mut_ref(), entry, errors$.mut_ref(), code, release);
     }
     // 导入预检失败不接收新语法，也不允许把上一轮的定义当成新产物。
@@ -119,7 +157,7 @@ async Void configurations() {
     for Int retry in 0..2 {
         assert(loaded.refresh(p$.mut_ref(), pass$.ref(), files$.mut_ref(), entry, graph$.mut_ref(),
             q$.mut_ref(), output$.mut_ref(), errors$.mut_ref()) == null);
-        assert(errors.len() == 1 && string.equal(errors.get(0).code.text, "import_not_found"));
+        assert(errors.len() == 1 && string.equal(errors.get(0).code.text(), "import_not_found"));
         assert(loaded.len() == accepted && loaded.file_at(0).revision == previous);
         assert(loaded.body_at(position).root() == first && output.len() == 0);
         _ fresh! = sources.SourceStore();
@@ -130,21 +168,299 @@ async Void configurations() {
     files.set_overlay("test/rebuild/fixtures/modules/api.jiang", program.slice());
     assert(loaded.refresh(p$.mut_ref(), pass$.ref(), files$.mut_ref(), entry, graph$.mut_ref(),
         q$.mut_ref(), output$.mut_ref(), errors$.mut_ref()) != null);
-    runtime(p$.mut_ref(), q$.ref(), loaded$.ref(), ops, output$.mut_ref(),
+    runtime(p$.mut_ref(), q$.ref(), loaded$.ref(), output$.mut_ref(),
         files$.mut_ref(), entry, errors$.mut_ref(), 9);
+
+    // 条件函数和目标来自不同文件。已选定义的修改和失败重试不能替换入口，条件变化才重新选取。
+    _ direct! = std.StringBuilder();
+    direct.append("alias option = import \"option.jiang\"; ");
+    direct.append("alias selected = if (option.enabled()) { import \"left.jiang\" } ");
+    direct.append("else { import \"right.jiang\" }; Int main() { selected.value() }");
+    files.set_overlay("test/rebuild/fixtures/modules/api.jiang", direct.slice());
+    ir.RequestObservation? caller! = null;
+    for Int i in 0..8 {
+        if (i == 1) { files.set_overlay(left, "public Int value() { 11 }"); }
+        if (i == 2) { files.set_overlay(left, "public Int value() { missing }"); }
+        if (i == 4) { files.set_overlay(left, "public Int value() { 12 }"); }
+        if (i == 5) { files.set_overlay(option, "public Bool enabled() { false }"); }
+        if (i == 6) { files.set_overlay(left, "public Int value() { 13 }"); }
+        if (i == 7) { files.set_overlay(option, "public Bool enabled() { true }"); }
+        _ count = loaded.refresh(p$.mut_ref(), pass$.ref(), files$.mut_ref(), entry, graph$.mut_ref(),
+            q$.mut_ref(), output$.mut_ref(), errors$.mut_ref());
+        if (i == 0) {
+            _ symbol = q.symbols_view().selected_entry()$.some();
+            caller = p.ctx.shared.read(p.resolution.ops.body_key(p.ctx$.ref(), symbol))$.some();
+        }
+        assert(p.ctx.shared.current(caller$.some()) == (i < 5));
+        if (i == 2 || i == 3) {
+            assert(count == null && output.len() == 0 && errors.len() == 1);
+            assert(string.equal(errors.get(0).code.text(), "unresolved_value"));
+            _ denied! = diagnostic.DiagnosticStore();
+            _ dump! = std.StringBuilder();
+            Bool packed! = false;
+            assert(!lowering.finish(loaded.target(.runtime), p$.mut_ref(), q$.ref(), output$.mut_ref(),
+                dump$.mut_ref(), denied$.mut_ref(), files$.mut_ref(), packed$.mut_ref()));
+            assert(dump.slice().length == 0);
+            continue;
+        }
+        assert(count != null && errors.empty());
+        _ code = if i == 0 { 9 } else if i == 1 { 11 } else if i == 4 { 12 } else if i == 7 { 13 } else { 42 };
+        runtime(p$.mut_ref(), q$.ref(), loaded$.ref(), output$.mut_ref(),
+            files$.mut_ref(), entry, errors$.mut_ref(), code);
+    }
+}
+
+/// 只改依赖清单。失败前后都不能沿用旧文件组，等值重发和修复可以保留未变的入口定义。
+async Void packages_changed() {
+    _ p! = convert.Pipeline();
+    _ ops = syntax.FunctionOps.define(p.ctx$.mut_ref());
+    p.ctx.publish_operations();
+    _ pass = p.function_pass(ops);
+    _ q! = sema.signatures.Requests(cold.target(p$.ref()));
+    _ files! = sources.SourceStore();
+    _ graph! = packages.Graph();
+    _ loaded! = inputs.FileInputs();
+    _ output! = stages.Publication();
+    _ errors! = diagnostic.DiagnosticStore();
+    _ root = files.set_overlay("test/rebuild/fixtures/modules/package.jiang",
+        "#package { root = \"api.jiang\"; dependencies { lib = \"direct\"; } }");
+    files.set_overlay("test/rebuild/fixtures/modules/api.jiang",
+        "import lib; Int stable() { 1 } Int main() { lib.read() + stable() }");
+    files.set_overlay("test/rebuild/fixtures/modules/direct/a.jiang", "public Int read() { 6 }");
+    files.set_overlay("test/rebuild/fixtures/modules/direct/b.jiang", "public Int read() { 41 }");
+    UInt8[]& path = "test/rebuild/fixtures/modules/direct/package.jiang";
+    UInt8[]& a = "#package { root = \"a.jiang\"; }";
+    UInt8[]& b = "#package { root = \"b.jiang\"; }";
+    UInt8[]& bad = "#package { root = \"not_found.jiang\"; }";
+    UInt8[]&[7] steps = [a, a, b, bad, bad, b, a];
+    ir.RequestObservation? stable! = null;
+    for Int i in 0..steps[..].length {
+        files.set_overlay(path, steps[i]);
+        if (i > 1) {
+            _ dump! = std.StringBuilder();
+            _ denied! = diagnostic.DiagnosticStore();
+            Bool packed! = true;
+            _ retained = output.len();
+            assert(!lowering.finish(loaded.target(.runtime), p$.mut_ref(), q$.ref(), output$.mut_ref(),
+                dump$.mut_ref(), denied$.mut_ref(), files$.mut_ref(), packed$.mut_ref()));
+            assert(!lowering.finish(loaded.target(.runtime), p$.mut_ref(), q$.ref(), output$.mut_ref(),
+                dump$.mut_ref(), denied$.mut_ref(), files$.mut_ref(), packed$.mut_ref(), .transfer));
+            assert(dump.slice().length == 0 && denied.empty() && packed && output.len() == retained);
+        }
+        _ count = loaded.refresh(p$.mut_ref(), pass$.ref(), files$.mut_ref(), root, graph$.mut_ref(),
+            q$.mut_ref(), output$.mut_ref(), errors$.mut_ref(), package_entry = true);
+        if (i == 0) {
+            _ symbol = q.symbols_view().definition(p.ctx$.ref(), null, "stable")$.some();
+            stable = p.ctx.shared.read(p.resolution.ops.body_key(p.ctx$.ref(), symbol))$.some();
+        }
+        assert(p.ctx.shared.current(stable$.some()));
+        if (i == 3 || i == 4) {
+            assert(count == null && output.len() == 0 && errors.len() == 1);
+            assert(string.equal(errors.get(0).code.text(), "source_file_not_found"));
+            continue;
+        }
+        assert(count != null && errors.empty());
+        runtime(p$.mut_ref(), q$.ref(), loaded$.ref(), output$.mut_ref(), files$.mut_ref(),
+            root, errors$.mut_ref(), if i == 2 || i == 5 { 42 } else { 7 }, package_entry = true);
+    }
+}
+
+/// 布局改选扩展，约束单独读取另一常量。任一失效都要传到嵌套实例、存储初值和最终程序。
+async Void instances() {
+    _ p! = convert.Pipeline();
+    _ ops = syntax.FunctionOps.define(p.ctx$.mut_ref());
+    p.ctx.publish_operations();
+    _ pass = p.function_pass(ops);
+    _ q! = sema.signatures.Requests(cold.target(p$.ref()));
+    _ files! = sources.SourceStore();
+    _ graph! = packages.Graph();
+    _ loaded! = inputs.FileInputs();
+    _ output! = stages.Publication();
+    _ errors! = diagnostic.DiagnosticStore();
+    UInt8[]&[10] sizes = ["2+0", "1+0", "0+1", "1/0", "1/0", "1+0", "1+0", "1+0", "1+0", "2+0"];
+    Int[10] limits = [1, 1, 1, 1, 1, 1, 2, 2, 3, 3];
+    for Int i in 0..sizes[..].length {
+        _ program! = std.StringBuilder();
+        program.append("const Int width = size(); Int size() { ");
+        program.append(sizes[i]);
+        program.append(" } const Int blocked = limit(); Int limit() { ");
+        program.append(limits[i]);
+        program.append(" } extend <N: const Int> Int[N] { Int score(self, Int[1] b) { 1 } } ");
+        program.append("extend Int[2] { Int score(self, Int[width] b) { 9 } } ");
+        program.append("@where(M != blocked) Int use<M: const Int>(Int[M] a) { Int[1] b = [3]; a.score(b) } ");
+        program.append("Int relay<M: const Int>(Int[M] a) { use<M>(a) } Int run() { relay<2>([1,2]) } ");
+        program.append("Int result! = run(); Int main() { result }");
+        _ entry = files.set_overlay("test/rebuild/fixtures/modules/api.jiang", program.slice());
+        _ count = loaded.refresh(p$.mut_ref(), pass$.ref(), files$.mut_ref(), entry, graph$.mut_ref(),
+            q$.mut_ref(), output$.mut_ref(), errors$.mut_ref());
+        if (i == 3 || i == 4 || limits[i] == 2) {
+            assert(count == null && output.len() == 0 && errors.len() == 1);
+            UInt8[]& code = if limits[i] == 2 { "generic_constraint_not_satisfied" }
+                else { "comptime_invalid_operation" };
+            assert(string.equal(errors.get(0).code.text(), code));
+            _ fresh! = sources.SourceStore();
+            _ expected! = diagnostic.DiagnosticStore();
+            _ text! = std.StringBuilder();
+            Bool packed! = false;
+            stages.Stage[5] denied = [.check, .signatures, .core_ir, .llvm_ir, .runtime];
+            for mode in denied {
+                assert(!lowering.finish(loaded.target(mode), p$.mut_ref(), q$.ref(), output$.mut_ref(),
+                    text$.mut_ref(), expected$.mut_ref(), files$.mut_ref(), packed$.mut_ref()));
+                assert(expected.empty() && text.slice().length == 0);
+            }
+            assert(!cold.compile(files$.ref(), entry, false, fresh$.mut_ref(), expected$.mut_ref(),
+                .runtime, text$.mut_ref(), packed$.mut_ref()));
+            assert(cold.same_diagnostics(files$.ref(), errors$.ref(), fresh$.ref(), expected$.ref()));
+            continue;
+        }
+        assert(count != null && errors.empty());
+        _ listed = compare_dump(p$.mut_ref(), q$.ref(), loaded$.ref(), output$.mut_ref(),
+            files$.mut_ref(), entry, errors$.mut_ref());
+        assert(listed.contains("Int relay<M>(Int[M] a)"));
+        stages.Stage[3] modes = [.sema_ir, .core_ir, .llvm_ir];
+        for mode in modes {
+            compare_dump(p$.mut_ref(), q$.ref(), loaded$.ref(), output$.mut_ref(),
+                files$.mut_ref(), entry, errors$.mut_ref(), mode);
+        }
+        runtime(p$.mut_ref(), q$.ref(), loaded$.ref(), output$.mut_ref(), files$.mut_ref(),
+            entry, errors$.mut_ref(), if i == 0 || i == 9 { 1 } else { 9 });
+    }
+}
+
+/// 首元素等长变化。直接下标与先恢复切片再访问都必须观察实际存储，读函数本身可以复用。
+async Void projections(Bool slice) {
+    _ p! = convert.Pipeline();
+    _ ops = syntax.FunctionOps.define(p.ctx$.mut_ref());
+    p.ctx.publish_operations();
+    _ pass = p.function_pass(ops);
+    _ q! = sema.signatures.Requests(cold.target(p$.ref()));
+    _ files! = sources.SourceStore();
+    _ graph! = packages.Graph();
+    _ loaded! = inputs.FileInputs();
+    _ output! = stages.Publication();
+    _ errors! = diagnostic.DiagnosticStore();
+    ir.RequestObservation? previous! = null;
+    ir.RequestObservation? stable! = null;
+    UInt8[]&[5] steps = ["9+8", "9+9", "1/0", "1/0", "9+7"];
+    for Int i in 0..steps[..].length {
+        _ program! = std.StringBuilder();
+        if (slice) { program.append("const Int[]& view = pair[..]; "); }
+        program.append("const Int[2] pair = [");
+        program.append(steps[i]);
+        program.append(", 25]; Int read() { ");
+        UInt8[]& element = if slice { "view[0] + pair[1] - 25" } else { "pair[0]" };
+        program.append(element);
+        program.append(" } const Int x = read(); Int main() { x }");
+        _ entry = files.set_overlay("test/rebuild/fixtures/modules/api.jiang", program.slice());
+        _ count = loaded.refresh(p$.mut_ref(), pass$.ref(), files$.mut_ref(), entry, graph$.mut_ref(),
+            q$.mut_ref(), output$.mut_ref(), errors$.mut_ref());
+        if previous is .some(old) { assert(!p.ctx.shared.current(old)); }
+        if (i == 2 || i == 3) {
+            assert(count == null && errors.len() == 1 && output.len() == 0);
+            assert(string.equal(errors.get(0).code.text(), "comptime_invalid_operation"));
+            continue;
+        }
+        assert(count != null && errors.empty());
+        _ ctx = p.ctx$.ref();
+        _ read = q.symbols_view().definition(ctx, null, "read")$.some();
+        if stable is .some(body) { assert(ctx.shared.current(body)); }
+        else { stable = ctx.shared.read(p.resolution.ops.body_key(ctx, read))$.some(); }
+        _ x = q.symbols_view().definition(ctx, null, "x")$.some();
+        _ key = data_ir.evaluation_key(ctx, x, p.word, false);
+        _ expected = if i == 0 { 17 } else if i == 1 { 18 } else { 16 };
+        assert(ctx.shared.read(key)$.some().value == data_ir.frozen(ctx, key, .bits(UInt64(expected))));
+        // 单独撤回读取者，强制下一目标先恢复切片，再用同一数组做直接投影。
+        ir.Attribute[1] changed = [key];
+        assert(ctx.shared.update(changed[..], { => true }));
+        runtime(p$.mut_ref(), q$.ref(), loaded$.ref(), output$.mut_ref(), files$.mut_ref(),
+            entry, errors$.mut_ref(), expected);
+        previous = p.ctx.shared.read(key)$.some();
+        _ pair = q.symbols_view().definition(p.ctx$.ref(), null, "pair")$.some();
+        _ array = aggregate.ArrayType(element = p.word, length = 2).type_of(p.ctx$.ref());
+        _ base = p.ctx.shared.read(data_ir.evaluation_key(p.ctx$.ref(), pair, array, false))$.some();
+        _ reads! = list.ArrayList<ir.RequestObservation>();
+        assert(p.ctx.shared.read_inputs(previous$.some(), reads$.mut_ref()));
+        Int used! = 0;
+        for input in reads.slice() { if (input.same_version(base)) { used += 1; } }
+        assert(used == 1);
+    }
+}
+
+/// 显式捕获把 Token 交给栈环境。提前返回和重复调用各销毁一份，已移动的源不可再读。
+async Void owned_capture() {
+    _ p! = convert.Pipeline();
+    _ ops = syntax.FunctionOps.define(p.ctx$.mut_ref());
+    p.ctx.publish_operations();
+    _ pass = p.function_pass(ops);
+    _ q! = sema.signatures.Requests(cold.target(p$.ref()));
+    _ files! = sources.SourceStore();
+    _ graph! = packages.Graph();
+    _ loaded! = inputs.FileInputs();
+    _ output! = stages.Publication();
+    _ errors! = diagnostic.DiagnosticStore();
+    ir.RequestObservation? previous! = null;
+    for Int i in 0..7 {
+        _ moved = i == 2 || i == 3;
+        _ broken = moved || i == 4;
+        _ weight = if i == 0 { 10 } else if i < 4 { 11 } else { 12 };
+        _ program! = std.StringBuilder();
+        program.append("struct Token: Movable { Int weight; Int*! log; ");
+        program.append("deinit(self) { unsafe { self.log$.set(self.log$.get() + self.weight); } } } ");
+        program.append("Int run<N: const Int>(Int*! p, Bool early) { Token t = Token(weight = N, log = p); ");
+        program.append("Fn<Int> f = { [t] => ");
+        if (i == 4) { program.append("Token copy = t; copy.weight"); }
+        else { program.append("t.weight"); }
+        program.append(" }; if early { return 0; } ");
+        UInt8[]& value = if moved { "t.weight" } else { "f()+f() " };
+        program.append(value);
+        program.append(" } Int compute() { Int log! = 0; _ p = unsafe { log$.mut_ptr() }; _ a = run<");
+        program.append(weight);
+        program.append(">(p, true); _ b = run<");
+        program.append(weight);
+        program.append(">(p, false); a + b + log } const Int folded = compute(); ");
+        program.append("Int main() { assert(folded == compute()); folded }");
+        _ entry = files.set_overlay("test/rebuild/fixtures/modules/api.jiang", program.slice());
+        _ count = loaded.refresh(p$.mut_ref(), pass$.ref(), files$.mut_ref(), entry, graph$.mut_ref(),
+            q$.mut_ref(), output$.mut_ref(), errors$.mut_ref());
+        assert(p.ctx.shared.idle());
+        if previous is .some(old) { assert(p.ctx.shared.current(old) == (i == 6)); }
+        if (broken) {
+            assert(count == null && output.len() == 0 && errors.len() == 1);
+            UInt8[]& code = if moved { "use_after_move" } else { "projection_move_not_allowed" };
+            assert(string.equal(errors.get(0).code.text(), code));
+            _ fresh! = sources.SourceStore();
+            _ expected! = diagnostic.DiagnosticStore();
+            assert(!cold.check(files$.ref(), entry, false, fresh$.mut_ref(), expected$.mut_ref()));
+            assert(cold.same_diagnostics(files$.ref(), errors$.ref(), fresh$.ref(), expected$.ref()));
+            continue;
+        }
+        if (!errors.empty()) { cold.report("edit", false, files$.ref(), errors$.ref()); }
+        assert(count != null && errors.empty());
+        if (i == 6) { assert(count == 0); }
+        runtime(p$.mut_ref(), q$.ref(), loaded$.ref(), output$.mut_ref(), files$.mut_ref(),
+            entry, errors$.mut_ref(), 4 * weight);
+        _ symbol = q.symbols_view().definition(p.ctx$.ref(), null, "folded")$.some();
+        _ key = data_ir.evaluation_key(p.ctx$.ref(), symbol, p.word, false);
+        previous = p.ctx.shared.read(key)$.some();
+    }
 }
 
 async Int check() {
+    owned_capture();
+    projections(false);
+    projections(true);
+    instances();
+    packages_changed();
     configurations();
     _ p! = convert.Pipeline();
     _ ops = syntax.FunctionOps.define(p.ctx$.mut_ref());
     p.ctx.publish_operations();
     _ pass = p.function_pass(ops);
-    _ q! = sema.signatures.Requests(cold.target(p$.ref()), true);
+    _ q! = sema.signatures.Requests(cold.target(p$.ref()));
     _ files! = sources.SourceStore();
     _ graph! = packages.Graph();
     _ loaded! = inputs.FileInputs();
-    _ output! = stages.Publication(retain = true);
+    _ output! = stages.Publication();
     _ errors! = diagnostic.DiagnosticStore();
     _ atomic = files.builtin_path("src/compiler/core/atomic.jiang");
     _ library! = std.StringBuilder();
@@ -167,13 +483,16 @@ async Int check() {
         if (i == 0) { with_method = output.len(); }
         _ expected_count = if i >= 3 { with_method + 2 } else if used { with_method } else { with_method - 1 };
         assert(output.len() == expected_count);
+        _ listed = compare_dump(p$.mut_ref(), q$.ref(), loaded$.ref(), output$.mut_ref(),
+            files$.mut_ref(), entry, errors$.mut_ref());
+        assert(listed.contains("Int mode(MemoryOrder x)\nInt main()\n") && !listed.contains("MemoryOrder.read("));
         _ code = if i >= 3 { 45 } else if used { 42 } else { 7 };
-        _ module = runtime(p$.mut_ref(), q$.ref(), loaded$.ref(), ops, output$.mut_ref(),
+        _ module = runtime(p$.mut_ref(), q$.ref(), loaded$.ref(), output$.mut_ref(),
             files$.mut_ref(), entry, errors$.mut_ref(), code);
         assert(module.contains("(ptr %v0) {") == used && module.contains("ret i64 42") == used);
     }
     // 从声明图重建后，类型和导入占用的语法位置也必须保留。
-    assert(q.rebuild_bindings(p.ctx$.ref(), p.resolution$.mut_ref()));
+    assert(q.rebuild_bindings(p.ctx$.mut_ref(), p.resolution$.mut_ref()));
     Bool distinct! = false;
     for header in q.symbols_view().function_headers() {
         assert(header.input >= 0 && header.input < loaded.len());
@@ -187,6 +506,6 @@ async Int check() {
 }
 
 Int main() {
-    domains.configure_worker_limit(UInt32(2));
+    domains.configure_worker_limit(cold.workers());
     return coroutine.sync(domains.coordinator) { check() };
 }

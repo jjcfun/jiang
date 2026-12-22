@@ -1,0 +1,814 @@
+#doc(module)
+    按控制流执行通过验证的公共方言。每次调用独占 SSA 值和局部位置，只在实际执行调用时请求被调函数体。
+    跳转先读取全部实参再覆盖块参数，允许循环回边交换值。
+#end
+
+alias mem = import "../dialect/core/mem";
+alias ownership = import "../dialect/jiang/ownership";
+alias ir = import "../ir";
+alias arith = import "../dialect/core/arith";
+alias aggregate = import "../dialect/core/aggregate";
+alias func = import "../dialect/core/func";
+alias sema = import "../dialect/jiang/sema";
+alias list = import "../support/list.jiang";
+alias convert = import "./convert.jiang";
+alias scalar = import "./scalar.jiang";
+alias floating = import "./floating.jiang";
+
+alias storage = import "./storage.jiang";
+alias Cell = storage.Cell;
+public alias Values = storage.Values;
+alias EvaluationKey = sema.specialization.EvaluationKey;
+alias map = import "../support/map.jiang";
+import std;
+
+/// 求值结果按实例与表达式缓存，递归深度与跟踪输出属于本次求值会话。
+public struct Cache: Movable {
+    map.WyHashMap<EvaluationKey, scalar.Constant> evaluated! = map.WyHashMap<EvaluationKey, scalar.Constant>();
+    map.WyHashMap<Int, Float64> decimals! = map.WyHashMap<Int, Float64>();
+    Int depth! = 0;
+    Bool tracing;
+    std.StringBuilder trace! = std.StringBuilder();
+
+    public init(self, Bool tracing) { self.tracing = tracing; }
+
+    public Bool active(self) { return self.depth != 0; }
+
+    public Bool enter(Self&! self) {
+        if (self.depth >= 128) { return false; }
+        self.depth += 1;
+        return true;
+    }
+
+    public Void leave(Self&! self) {
+        assert(self.active());
+        self.depth -= 1;
+    }
+
+    public scalar.Constant? lookup(self, EvaluationKey key) {
+        if self.evaluated.get(key) is .some(value) { return value$.get(); }
+        return null;
+    }
+
+    public Void remember(Self&! self, EvaluationKey key, scalar.Constant value) {
+        self.evaluated.set(key, value);
+    }
+
+    public Float64 decimal(Self&! self, Int key, UInt8[]& spelling) {
+        if self.decimals.get(key) is .some(value) { return value$.get(); }
+        _ value = floating.parse(spelling);
+        self.decimals.set(key, value);
+        return value;
+    }
+
+    public Void record_ir(Self&! self, ir.Context& ctx, ir.Body& body) {
+        if (self.tracing && self.active()) { self.trace.append(ir.format_body(ctx, body).bytes()); }
+    }
+
+    public std.StringBuilder take_trace(Self self!) { return self.trace$.move(); }
+}
+
+public enum Event: Copyable {
+    call(ir.Attribute signature),
+    constant(ir.Symbol symbol),
+    returned(UInt64 bits),
+    trap(func.Failure reason),
+    quota,
+    recursion_limit,
+    address(mem.Global binding),
+    access_error(storage.Failure reason),
+    unsupported,
+}
+
+public UInt8[]& failure_code(Event& source) {
+    _ event = source$.get();
+    if event is .access_error(reason) && reason == .expired {
+        return "comptime_invalid_pointer";
+    } else if event is .access_error(reason) && reason == .readonly {
+        return "comptime_readonly_storage";
+    } else if event is .access_error(reason) && reason == .dead {
+        return "comptime_dead_storage";
+    } else if event is .access_error(reason) && reason == .allocation {
+        return "comptime_invalid_allocation";
+    } else if event is .access_error(reason) && reason == .uninitialized {
+        return "comptime_uninitialized_value";
+    } else if event is .access_error(reason) && reason == .invalid_free {
+        return "comptime_invalid_free";
+    } else if event is .access_error(_) || event is .address(_) {
+        return "comptime_global_not_supported";
+    } else if event is .recursion_limit {
+        return "comptime_recursion_limit";
+    } else if event is .quota {
+        return "comptime_branch_quota_exceeded";
+    } else if event is .trap(reason) && reason == .invalid_cast {
+        return "comptime_invalid_cast";
+    } else if event is .trap(reason) && reason == .invalid_slice {
+        return "comptime_invalid_slice";
+    } else if event is .trap(reason) && reason == .out_of_bounds {
+        return "comptime_invalid_projection";
+    } else if event is .trap(reason) && reason == .inactive_payload {
+        return "comptime_inactive_payload";
+    } else if event is .trap(reason) && reason == .assertion {
+        return "comptime_assertion_failed";
+    } else {
+        return "comptime_invalid_operation";
+    }
+}
+
+Bool same_width(convert.Pipeline& p, ir.Type a, ir.Type b) {
+    guard arith.scalar_width(p.ctx$.ref(), p.numbers, a) is .some(width) else { return false; }
+    return arith.scalar_width(p.ctx$.ref(), p.numbers, b) == width;
+}
+
+/// 一次强制求值的执行状态。调用帧只保存函数体索引，按需下降新函数时可以安全扩容。
+public struct Pass: Movable {
+    list.ArrayList<Frame> stack!;
+    public storage.Memory memory! = storage.Memory();
+    public Int remaining!;
+    public ir.Location location!;
+
+    public init(self, ir.Body& root, Int budget = 10000) {
+        self.stack = list.ArrayList<Frame>();
+        self.remaining = budget;
+        self.location = root.location(root.root());
+        UInt64[0] args = [];
+        self.stack.add(Frame(root, args[..], null, 0));
+    }
+
+    public Bool in_call(self) { return self.stack.len() > 1; }
+
+    /// 仅当控制流到达调用点时才向宿主请求函数体。进入被调函数前复制实参。
+    public Void enter(Self&! self, ir.Body& body, Int index) {
+        _ args = self.stack.ref_at(self.stack.len() - 1).arguments.slice();
+        _ next = Frame(body, args, index, self.memory.cells.len());
+        self.stack.add(next);
+    }
+
+    public Void resume(Self&! self, ir.Body& root, ir.Body[]& functions, UInt64 bits) {
+        _ top = self.stack.len() - 1;
+        Frame&! frame = self.stack.mut_ref_at(top);
+        if frame.target is .some(i) { frame.resume(functions[i]$.ref(), bits); }
+        else { frame.resume(root, bits); }
+    }
+
+    /// 返回值在当前帧的局部存储失效后交给上层帧。所有帧共享同一份操作预算。
+    public Event run(
+        Self&! self, convert.Pipeline& p, ir.Body& root, ir.Body[]& functions, list.ArrayList<UInt64>&! fields
+    ) {
+        while true {
+            _ top = self.stack.len() - 1;
+            Frame&! frame = self.stack.mut_ref_at(top);
+            _ body = if frame.target is .some(i) { functions[i]$.ref() } else { root };
+            _ event = frame.run(p, body, self.remaining$.mut_ref(), self.memory$.mut_ref(), fields);
+            self.location = body.location(frame.cursor);
+            if top >= 128 && event is .call(_) { return .recursion_limit; }
+            guard event is .returned(bits) else { return event; }
+            storage.expire(self.memory.cells$.mut_ref(), frame.start);
+            self.stack.truncate(top);
+            if (top == 0) { return event; }
+            self.resume(root, functions, bits);
+        }
+        return .unsupported;
+    }
+}
+
+struct Frame: Movable {
+    public Int? target;
+    public Int start;
+    list.ArrayList<UInt64> values!;
+    public list.ArrayList<UInt64> arguments!;
+    list.ArrayList<Int> path!;
+    public ir.Operation cursor!;
+
+    public init(self, ir.Body& body, UInt64[]& args, Int? target, Int start) {
+        self.target = target;
+        self.start = start;
+        self.values = list.ArrayList<UInt64>(body.value_count());
+        for Int i in 0..body.value_count() { self.values.add(0); }
+        self.arguments = list.ArrayList<UInt64>();
+        self.path = list.ArrayList<Int>();
+        _ entry = body.entry(body.region(body.root(), 0))$.some();
+        assert(args.length == body.argument_count(entry));
+        for Int i in 0..args.length { self.values.set(body.argument(entry, i).index, args[i]); }
+        self.cursor = body.first(entry)$.some();
+    }
+
+    UInt64 input(self, ir.Body& body, Int index) {
+        return self.values.get(body.input(self.cursor, index).index);
+    }
+
+    Void collect(Self&! self, ir.Body& body, Int offset, Int count) {
+        self.arguments.clear();
+        for Int i in 0..count {
+            _ bits = self.input(body, offset + i);
+            self.arguments.add(bits);
+        }
+    }
+
+    Void jump(Self&! self, ir.Body& body, Bool conditional) {
+        Int edge! = 0;
+        Int offset! = 0;
+        if (conditional) {
+            offset = 1;
+            if (self.input(body, 0) == 0) {
+                edge = 1;
+                offset += body.argument_count(body.successor(self.cursor, 0));
+            }
+        }
+        _ dest = body.successor(self.cursor, edge);
+        self.collect(body, offset, body.argument_count(dest));
+        for Int i in 0..self.arguments.len() {
+            self.values.set(body.argument(dest, i).index, self.arguments.get(i));
+        }
+        self.cursor = body.first(dest)$.some();
+    }
+
+    /// 只有未初始化的构造目标需要字段空间，析构接收已存在的根位置或子位置。
+    Void prepare_destination(
+        self, ir.Context& ctx, ir.Type t, list.ArrayList<Cell>&! cells, list.ArrayList<UInt64>&! fields
+    ) {
+        _ root = Int(self.arguments.get(0) >> 1);
+        Cell&! cell = cells.mut_ref_at(root);
+        if (cell.initialized || cell.parent != null || cell.global != null) { return; }
+        cell.bits = self.reserve_fields(ctx, t, fields);
+        cell.initialized = true;
+        cell.building = true;
+    }
+
+    /// 聚合值的索引始终小于字段池长度。空地址标记尚未分配的子聚合，仅在沿投影写入时展开。
+    UInt64 reserve_fields(self, ir.Context& ctx, ir.Type t, list.ArrayList<UInt64>&! fields) {
+        _ start = fields.len();
+        _ count = aggregate.product_size(ctx, t)$.some();
+        for Int i in 0..count { fields.add(storage.null_address); }
+        return UInt64(start);
+    }
+
+    public Void resume(Self&! self, ir.Body& body, UInt64 bits) {
+        self.values.set(body.result(self.cursor).index, bits);
+        self.cursor = body.next(self.cursor)$.some();
+    }
+
+    /// 从根位置沿当前聚合值访问，投影不会缓存创建时的字段值。写入只复制路径经过的聚合值，
+    /// 已经传出或作为常量保存的旧值继续使用原来的字段序列。
+    UInt64? access_path(
+        Self&! self, ir.Context& ctx, list.ArrayList<Cell>&! cells, list.ArrayList<UInt64>&! fields,
+        Int root, UInt64? replacement
+    ) {
+        UInt64 bits! = cells.get(root).bits;
+        if (self.path.empty()) {
+            // 整值首次被读取后可能已有副本，此后的写入恢复按路径复制。
+            cells.mut_ref_at(root).building = false;
+            if replacement is .some(value) {
+                cells.mut_ref_at(root).bits = value;
+                cells.mut_ref_at(root).initialized = true;
+            }
+            return bits;
+        }
+        ir.Type t! = cells.get(root).element;
+        // 原地构造可能从嵌套字段的写入开始。普通整值赋值仍直接覆盖根位置。
+        if (!cells.get(root).initialized) {
+            if (replacement == null || aggregate.product_size(ctx, t) == null) {
+                self.path.clear();
+                return bits;
+            }
+            bits = self.reserve_fields(ctx, t, fields);
+            cells.mut_ref_at(root).bits = bits;
+            cells.mut_ref_at(root).initialized = true;
+            cells.mut_ref_at(root).building = true;
+        }
+        Int? link! = null;
+        while !self.path.empty() {
+            _ child = cells.get(self.path.pop());
+            // 数组常量只保存逻辑元素。哨兵在类型中，读取末端时不应访问相邻常量的字段。
+            if aggregate.ArrayType.decode(ctx, t) is .some(array) && child.position == array.length {
+                guard replacement == null && array.sentinel is .some(tail) else { return null; }
+                _ empty! = storage.Memory();
+                _ values = Values();
+                bits = empty.unpack(ctx, array.element, tail, fields, values$.ref());
+                t = array.element;
+                continue;
+            }
+            Int start! = Int(bits);
+            // 和构造时的序列一致，和类型依次保存判别值、变体编号和载荷。
+            _ sum = aggregate.sum_storage(ctx, t) != null;
+            if (sum && fields.get(start + 1) != UInt64(child.position)) { return null; }
+            if (bits == storage.null_address && !sum && replacement != null) {
+                start = Int(self.reserve_fields(ctx, t, fields));
+                fields.set(link$.some(), UInt64(start));
+            } else if (replacement != null && !(link == null && cells.get(root).building)) {
+                _ next = fields.len();
+                _ count = if sum { 3 } else { aggregate.product_size(ctx, t)$.some() };
+                for Int i in 0..count { fields.add(fields.get(start + i)); }
+                if link is .some(index) { fields.set(index, UInt64(next)); }
+                else { cells.mut_ref_at(root).bits = UInt64(next); }
+                start = next;
+            }
+            link = start + (if sum { 2 } else { child.position });
+            bits = fields.get(link$.some());
+            t = child.element;
+        }
+        if replacement is .some(value) { fields.set(link$.some(), value); }
+        return bits;
+    }
+
+    /// 句柄可能藏在记录、元组或活动载荷中。每次使用都沿当前位置读取，覆盖后不能复用旧地址。
+    Event? heap_access(
+        Self&! self, convert.Pipeline& p, ir.Body& body, list.ArrayList<Cell>&! cells,
+        list.ArrayList<UInt64>&! fields, Bool release
+    ) {
+        _ holder = self.input(body, 0);
+        Int root! = Int(holder >> 1);
+        while cells.get(root).parent is .some(parent) {
+            self.path.add(root);
+            root = parent;
+        }
+        if (!cells.get(root).live) { return Event.access_error(.expired); }
+        if (cells.get(root).global != null && !cells.get(root).initialized) { return Event.access_error(.runtime); }
+        guard self.access_path(p.ctx$.ref(), cells, fields, root, null) is .some(bits) else {
+            return Event.trap(.inactive_payload);
+        }
+        _ handle = p.element(body.type_of(body.input(self.cursor, 0)))$.some();
+        _ raw = if mem.Slice.owned(p.ctx$.ref(), handle) != null { fields.get(Int(bits)) } else { bits };
+        if (release && raw == storage.null_address) {
+            self.cursor = body.next(self.cursor)$.some();
+            return null;
+        }
+        _ target = Int(raw >> 1);
+        if (target >= cells.len() || !cells.get(target).heap || !cells.get(target).live) {
+            return Event.access_error(.expired);
+        }
+        if (release) {
+            cells.mut_ref_at(target).live = false;
+            self.cursor = body.next(self.cursor)$.some();
+        } else { self.resume(body, bits | (holder & 1)); }
+        return null;
+    }
+
+    /// 数量限制与目标地址宽度相同。求值器只分配逻辑根，未写入的元素保持未初始化。
+    Event? allocate_buffer(Self&! self, convert.Pipeline& p, ir.Body& body, storage.Memory&! memory) {
+        _ t = p.pointer(body.type_of(body.result(self.cursor)))$.some().element;
+        _ count = self.input(body, 0);
+        _ stride = UInt64(p.layout(t).size);
+        _ word = arith.IntegerType.decode(p.ctx$.ref(), p.word)$.some();
+        if (count >= word.high_bit() || stride != 0 && count > word.mask() / stride) {
+            return Event.access_error(.allocation);
+        }
+        _ address = memory.allocate(t, Int(count));
+        self.resume(body, address);
+        return null;
+    }
+
+    Event? pointer_index(Self&! self, convert.Pipeline& p, ir.Body& body, storage.Memory&! memory) {
+        _ raw = self.input(body, 0);
+        if memory.lifetime(raw) is .some(error) { return Event.access_error(error); }
+        if (raw == storage.null_address) { return Event.trap(.out_of_bounds); }
+        _ item = p.element(body.type_of(body.result(self.cursor)))$.some();
+        _ cell = memory.cells.get(Int(raw >> 1));
+        if (p.layout(item).size != p.layout(cell.element).size) { return Event.trap(.invalid_cast); }
+        guard memory.offset(p.ctx$.ref(), raw, Int(self.input(body, 1))) is .some(next) else {
+            return Event.trap(.out_of_bounds);
+        }
+        self.resume(body, next);
+        return null;
+    }
+
+    /// 恢复擦除指针时，空序列同样保留原始元素类型。允许同宽标量的位视图。
+    Event? pointer_view(Self&! self, convert.Pipeline& p, ir.Body& body, storage.Memory& memory) {
+        _ raw = self.input(body, 0);
+        if memory.lifetime(raw) is .some(error) { return Event.access_error(error); }
+        _ target = body.type_of(body.result(self.cursor));
+        if (func.is_pointer(p.ctx$.ref(), target)) {
+            if (raw == storage.null_address || memory.cells.get(Int(raw >> 1)).function == null) {
+                return Event.trap(.invalid_cast);
+            }
+            self.resume(body, raw);
+            return null;
+        }
+        _ t = p.pointer(target)$.some().element;
+        if (raw != storage.null_address && t != p.functions.unit_type) {
+            _ element = memory.cells.get(Int(raw >> 1)).element;
+            if (element != t && !same_width(p, t, element)) { return Event.trap(.invalid_cast); }
+        }
+        self.resume(body, raw);
+        return null;
+    }
+
+    Event? access(
+        Self&! self, convert.Pipeline& p, ir.Body& body, list.ArrayList<Cell>&! cells,
+        list.ArrayList<UInt64>&! fields, Bool write
+    ) {
+        _ op = self.cursor;
+        // 地址最低位保留原存储的只读限制，视图转换不会丢失这项限制。
+        _ raw = self.input(body, 0);
+        if (raw == storage.null_address) { return Event.trap(.out_of_bounds); }
+        _ index = Int(raw >> 1);
+        _ cell = cells.get(index);
+        Int root! = index;
+        while cells.get(root).parent is .some(parent) {
+            self.path.add(root);
+            root = parent;
+        }
+        _ owner = cells.get(root);
+        if owner.allocation is .some(base) {
+            _ allocation = cells.get(base);
+            if (!allocation.live) { return Event.access_error(.dead); }
+            if (owner.position >= allocation.count) { return Event.trap(.out_of_bounds); }
+            if (!owner.initialized && (!write || root != index)) { return Event.access_error(.uninitialized); }
+        }
+        if (owner.moved) { return Event.access_error(.dead); }
+        if (!owner.live) { return Event.access_error(.expired); }
+        if (owner.global != null && !owner.initialized) { return Event.access_error(.runtime); }
+        _ t = if write { body.type_of(body.input(op, 1)) } else { body.type_of(body.result(op)) };
+        _ kind = p.ctx.prototype(body.name(op));
+        _ tag = kind == p.memory.load_tag;
+        _ variant = kind == p.memory.init_variant;
+        _ view = kind == p.memory.slices.borrow;
+        if (!tag && !view && !variant && cell.element != t && !same_width(p, t, cell.element)) {
+            return Event.trap(.invalid_cast);
+        }
+        if (write && (raw & 1) != 0) { return Event.access_error(.readonly); }
+        if cell.parent is .some(base)
+            && aggregate.ArrayType.decode(p.ctx$.ref(), cells.get(base).element) is .some(array)
+            && (cell.position >= array.storage_count() || write && cell.position >= array.length) {
+            return Event.trap(.out_of_bounds);
+        }
+        UInt64? value! = if write { self.input(body, 1) } else { null };
+        if (variant) {
+            _ member = aggregate.index_of(p.ctx$.ref(), body.attrs(op)[0])$.some();
+            _ payload = p.element(body.type_of(body.result(op)))$.some();
+            _ data = if aggregate.product_size(p.ctx$.ref(), payload) != null {
+                self.reserve_fields(p.ctx$.ref(), payload, fields)
+            } else { storage.null_address };
+            value = UInt64(fields.len());
+            fields.add(self.input(body, 1));
+            fields.add(UInt64(member));
+            fields.add(data);
+        }
+        guard self.access_path(p.ctx$.ref(), cells, fields, root, value) is .some(bits) else {
+            return Event.trap(.inactive_payload);
+        }
+        // 整个局部值被取走后，后续赋值使用新单元。旧指针和切片仍指向已失效的单元。
+        if (p.ctx.prototype(body.name(op)) == p.memory.take && root == index && !owner.heap && owner.global == null) {
+            cells.mut_ref_at(root).moved = true;
+            self.values.set(body.input(op, 0).index, UInt64(cells.len()) << 1);
+            cells.add(Cell(element = owner.element, bits = 0, initialized = false));
+        }
+        if (variant) {
+            _ member = aggregate.index_of(p.ctx$.ref(), body.attrs(op)[0])$.some();
+            _ payload = p.element(body.type_of(body.result(op)))$.some();
+            _ next = cells.len();
+            cells.add(Cell(element = payload, bits = 0, parent = index, position = member));
+            self.resume(body, UInt64(next) << 1);
+        } else if (write) { self.cursor = body.next(op)$.some(); }
+        else if (tag && aggregate.sum_storage(p.ctx$.ref(), cell.element) != null) {
+            self.resume(body, fields.get(Int(bits)));
+        } else { self.resume(body, bits); }
+        return null;
+    }
+
+    public Event run(
+        Self&! self, convert.Pipeline& p, ir.Body& body, Int&! remaining, storage.Memory&! memory,
+        list.ArrayList<UInt64>&! fields
+    ) {
+        while (remaining$.get() > 0) {
+            remaining$.set(remaining$.get() - 1);
+            _ op = self.cursor;
+            _ kind = p.ctx.prototype(body.name(op));
+            if (kind == p.functions.ret) { return .returned(self.input(body, 0)); }
+            // 和类型只保留当前成员的载荷。成员序号不依赖显式判别值的位宽或顺序。
+            if (kind == p.records.inject) {
+                _ start = fields.len();
+                _ index = aggregate.index_of(p.ctx$.ref(), body.attrs(op)[0])$.some();
+                fields.add(self.input(body, 0));
+                fields.add(UInt64(index));
+                fields.add(self.input(body, 1));
+                self.resume(body, UInt64(start));
+                continue;
+            }
+            if (kind == p.records.payload) {
+                _ start = Int(self.input(body, 0));
+                _ index = aggregate.index_of(p.ctx$.ref(), body.attrs(op)[0])$.some();
+                if (fields.get(start + 1) != UInt64(index)) { return .trap(.inactive_payload); }
+                self.resume(body, fields.get(start + 2));
+                continue;
+            }
+            if (kind == p.records.discriminant
+                && aggregate.sum_storage(p.ctx$.ref(), body.type_of(body.input(op, 0))) != null) {
+                self.resume(body, fields.get(Int(self.input(body, 0))));
+                continue;
+            }
+            if (kind == p.records.tag || kind == p.records.discriminant) {
+                self.resume(body, self.input(body, 0));
+                continue;
+            }
+            // 记录只保存不可变字段区间的起点。值返回给调用方后不依赖被调帧的局部存储。
+            if (kind == p.records.pack) {
+                _ start = fields.len();
+                for Int i in 0..body.input_count(op) { fields.add(self.input(body, i)); }
+                self.resume(body, UInt64(start));
+                continue;
+            }
+            if (kind == p.records.extract) {
+                _ index = aggregate.index_of(p.ctx$.ref(), body.attrs(op)[0])$.some();
+                self.resume(body, fields.get(Int(self.input(body, 0)) + index));
+                continue;
+            }
+            if (kind == p.functions.trap) { return .trap(func.failure_reason(p.ctx$.ref(), body.attrs(op))$.some()); }
+            if (kind == p.branches.br || kind == p.branches.cond_br) {
+                self.jump(body, kind == p.branches.cond_br);
+                continue;
+            }
+            if (kind == p.functions.address_of) {
+                _ attr = body.attrs(op)[0];
+                _ symbol = func.symbol(p.ctx$.ref(), attr)$.some();
+                self.resume(body, memory.function_address(symbol, attr, p.functions.unit_type));
+                continue;
+            }
+            if (kind == p.constant_ref) {
+                return .constant(func.symbol(p.ctx$.ref(), body.attrs(op)[0])$.some());
+            }
+            if (kind == p.functions.call_indirect) {
+                _ raw = self.input(body, 0);
+                _ t = body.type_of(body.input(op, 0));
+                guard raw >> 1 < UInt64(memory.cells.len()) && memory.cells.get(Int(raw >> 1)).function is .some(attr)
+                    && func.matches_pointer(p.ctx$.ref(), t, attr) else { return .trap(.invalid_cast); }
+                self.collect(body, 1, body.input_count(op) - 1);
+                return .call(attr);
+            }
+            if (kind == p.functions.call) {
+                self.collect(body, 0, body.input_count(op));
+                // 构造目标由调用者提供。仅预留字段空间，哪些字段已经可读由确定赋值分析保证。
+                if body.input_count(op) > 0 && p.element(body.type_of(body.input(op, 0))) is .some(t) {
+                    self.prepare_destination(p.ctx$.ref(), t, memory.cells$.mut_ref(), fields);
+                }
+                return .call(body.attrs(op)[0]);
+            }
+            if (kind == p.memory.to_int || kind == p.memory.from_int) { return .trap(.invalid_cast); }
+            if (kind == p.memory.globals.address_of) {
+                return .address(mem.Global.decode(p.ctx$.ref(), body.attrs(op)[0])$.some());
+            }
+            if (kind == p.candidate) {
+                _ index = sema.candidate_index(p.ctx$.ref(), body.attrs(op)[0])$.some();
+                self.resume(body, UInt64(index));
+                continue;
+            }
+            if (kind == p.functions.unit) {
+                self.cursor = body.next(op)$.some();
+                continue;
+            }
+            if (kind == p.memory.buffer_alloc) {
+                if self.allocate_buffer(p, body, memory) is .some(error) { return error; }
+                continue;
+            }
+            if (kind == p.memory.buffer_free) {
+                if (!memory.release(self.input(body, 0))) { return .access_error(.invalid_free); }
+                self.cursor = body.next(op)$.some();
+                continue;
+            }
+            if (kind == p.memory.pointer_null) {
+                self.resume(body, storage.null_address);
+                continue;
+            }
+            if (kind == p.memory.pointer_equal) {
+                _ same = memory.equal(self.input(body, 0), self.input(body, 1));
+                self.resume(body, if same { UInt64(1) } else { UInt64(0) });
+                continue;
+            }
+            if (kind == p.memory.pointer_range) {
+                _ view = mem.Slice.decode(p.ctx$.ref(), body.type_of(body.result(op)))$.some();
+                _ base = self.input(body, 0) | (if view.writable { UInt64(0) } else { UInt64(1) });
+                if memory.lifetime(base) is .some(error) { return .access_error(error); }
+                _ next = fields.len();
+                _ lo = Int(self.input(body, 1));
+                _ hi = Int(self.input(body, 2));
+                if (!memory.pointer_slice(p.ctx$.ref(), fields, base, lo, hi)) {
+                    return .trap(.invalid_slice);
+                }
+                self.resume(body, UInt64(next));
+                continue;
+            }
+            if (kind == p.memory.heap.reserve) {
+                _ t = mem.boxed(p.ctx$.ref(), body.type_of(body.result(op)))$.some();
+                _ address = UInt64(memory.cells.len()) << 1;
+                memory.cells.add(Cell(element = t, bits = 0, initialized = false, heap = true));
+                self.resume(body, address);
+                continue;
+            }
+            if (kind == p.memory.heap.alloc) {
+                _ t = body.type_of(body.input(op, 0));
+                _ address = UInt64(memory.cells.len()) << 1;
+                memory.cells.add(Cell(element = t, bits = self.input(body, 0), heap = true));
+                if (mem.Slice.owned(p.ctx$.ref(), body.type_of(body.result(op))) != null) {
+                    _ next = fields.len();
+                    fields.add(address);
+                    fields.add(0);
+                    fields.add(UInt64(aggregate.ArrayType.decode(p.ctx$.ref(), t)$.some().length));
+                    self.resume(body, UInt64(next));
+                } else { self.resume(body, address); }
+                continue;
+            }
+            if (kind == p.memory.heap.pointee || kind == p.memory.heap.free) {
+                _ release = kind == p.memory.heap.free;
+                if self.heap_access(p, body, memory.cells$.mut_ref(), fields, release) is .some(error) { return error; }
+                continue;
+            }
+            if (kind == p.memory.alloc || kind == p.memory.alloc_init) {
+                _ t = p.element(body.type_of(body.result(op)))$.some();
+                _ bits = if kind == p.memory.alloc_init { self.input(body, 0) } else { UInt64(0) };
+                _ index = memory.cells.len();
+                memory.cells.add(Cell(element = t, bits = bits, initialized = kind == p.memory.alloc_init));
+                self.resume(body, UInt64(index) << 1);
+                continue;
+            }
+            _ slices = p.memory.slices;
+            if (kind == slices.adopt) {
+                _ owner = mem.Slice.owned(p.ctx$.ref(), body.type_of(body.result(op)))$.some();
+                _ view = self.input(body, 0);
+                if memory.adopt(fields, Int(view), owner) is .some(error) { return .access_error(error); }
+                self.resume(body, view);
+                continue;
+            }
+            if (kind == slices.reborrow || kind == slices.cast) {
+                self.resume(body, self.input(body, 0));
+                continue;
+            }
+            if (kind == slices.length) {
+                self.resume(body, fields.get(Int(self.input(body, 0)) + 2));
+                continue;
+            }
+            if kind == slices.borrow && p.element(body.type_of(body.input(op, 0))) is .some(t)
+                && mem.Slice.owned(p.ctx$.ref(), t) != null {
+                if self.access(p, body, memory.cells$.mut_ref(), fields, false) is .some(error) { return error; }
+                continue;
+            }
+            if (kind == slices.borrow || kind == slices.range || kind == slices.suffix) {
+                _ view = mem.Slice.decode(p.ctx$.ref(), body.type_of(body.result(op)))$.some();
+                _ base = self.input(body, 0);
+                _ next = fields.len();
+                _ mask = if view.writable { UInt64(0) } else { UInt64(1) };
+                if (kind == slices.borrow) {
+                    _ t = p.element(body.type_of(body.input(op, 0)))$.some();
+                    fields.add(base | mask);
+                    fields.add(0);
+                    fields.add(UInt64(aggregate.ArrayType.decode(p.ctx$.ref(), t)$.some().length));
+                } else {
+                    _ start = self.input(body, 1);
+                    _ raw = fields.get(Int(base));
+                    if memory.lifetime(raw) is .some(error) { return .access_error(error); }
+                    _ offset = fields.get(Int(base) + 1);
+                    fields.add(raw | mask);
+                    fields.add(offset + start);
+                    _ last = if kind == slices.suffix { fields.get(Int(base) + 2) } else { self.input(body, 2) };
+                    fields.add(last - start);
+                }
+                self.resume(body, UInt64(next));
+                continue;
+            }
+            if (kind == p.memory.pointer_index) {
+                if self.pointer_index(p, body, memory) is .some(error) { return error; }
+                continue;
+            }
+            if (kind == slices.index) {
+                _ view = Int(self.input(body, 0));
+                _ t = body.type_of(body.input(op, 0));
+                _ writable = mem.Slice.decode(p.ctx$.ref(), t)$.some().writable;
+                _ base = fields.get(view) | (if writable { UInt64(0) } else { UInt64(1) });
+                _ position = Int(fields.get(view + 1) + self.input(body, 1));
+                _ element = p.element(body.type_of(body.result(op)))$.some();
+                if memory.lifetime(base) is .some(error) { return .access_error(error); }
+                guard memory.slice_element(p.ctx$.ref(), base, position, element) is .some(next)
+                    else { return .trap(.out_of_bounds); }
+                self.resume(body, next);
+                continue;
+            }
+            if (kind == p.memory.field || kind == p.memory.index || kind == p.memory.payload_address) {
+                _ base = self.input(body, 0);
+                _ position = if kind == p.memory.index { Int(self.input(body, 1)) }
+                    else { aggregate.index_of(p.ctx$.ref(), body.attrs(op)[0])$.some() };
+                _ element = p.element(body.type_of(body.result(op)))$.some();
+                _ next = memory.cells.len();
+                memory.cells.add(Cell(element = element, bits = 0, parent = Int(base >> 1), position = position));
+                self.resume(body, (UInt64(next) << 1) | (base & 1));
+                continue;
+            }
+            _ write = kind == p.memory.store || kind == p.memory.write || kind == p.memory.init_variant;
+            if (write || kind == p.memory.load || kind == p.memory.take
+                || kind == p.memory.read || kind == p.memory.load_tag) {
+                if self.access(p, body, memory.cells$.mut_ref(), fields, write) is .some(error) { return error; }
+                continue;
+            }
+            if (kind == p.memory.retype) {
+                _ raw = self.input(body, 0);
+                _ target = mem.element_type(p.ctx$.ref(), body.type_of(body.result(op)))$.some();
+                if (raw == storage.null_address) { return .trap(.invalid_cast); }
+                if memory.lifetime(raw) is .some(error) { return .access_error(error); }
+                if (!mem.is_opaque(p.ctx$.ref(), target) && memory.cells.get(Int(raw >> 1)).element != target) {
+                    return .trap(.invalid_cast);
+                }
+                self.resume(body, raw);
+                continue;
+            }
+            if (kind == p.memory.alias_view) {
+                _ loan = ownership.loan_kind(p.ctx$.ref(), body.type_of(body.result(op)));
+                _ raw = self.input(body, 0);
+                if loan != null && !memory.borrowable(p.ctx$.ref(), raw) { return .trap(.out_of_bounds); }
+                _ readonly = if loan == ownership.Kind.shared_borrow { UInt64(1) } else { UInt64(0) };
+                self.resume(body, self.input(body, 0) | readonly);
+                continue;
+            }
+            if (kind == p.memory.view) {
+                if self.pointer_view(p, body, memory) is .some(error) { return error; }
+                continue;
+            }
+            if (kind == p.memory.pointer) {
+                UInt64 address! = self.input(body, 0);
+                if (!p.pointer(body.type_of(body.result(op)))$.some().writable) {
+                    address |= 1;
+                }
+                self.resume(body, address);
+                continue;
+            }
+            UInt64 a! = 0;
+            UInt64 b! = 0;
+            if (body.input_count(op) > 0) { a = self.input(body, 0); }
+            if (body.input_count(op) > 1) { b = self.input(body, 1); }
+            guard scalar.compute(p.ctx$.ref(), body, op, p.math, p.floats, a, b) is .some(bits) else {
+                return .unsupported;
+            }
+            self.resume(body, bits);
+        }
+        return .quota;
+    }
+}
+
+/// 跨请求只传递闭合值，字段偏移和求值帧里的地址不能成为常量的身份。
+public ir.Parameter? freeze(
+    ir.Context& ctx, ir.Type t, UInt64 bits, UInt64[]& fields, storage.Memory& memory,
+    Event&! failure, Bool storage_result = false
+) {
+    _ cells = memory.cells.slice();
+    if (mem.Pointer.decode(ctx, t) != null) {
+        // 空指针没有来源。只保存类型化的零值，不把本次求值的地址编号写进常量。
+        if (bits == storage.null_address) { return ir.Parameter.bits(0); }
+        if bits >> 1 < UInt64(cells.length) && memory.lifetime(bits) is .some(reason) {
+            failure$.set(Event.access_error(reason));
+        }
+        return null;
+    }
+    _ slice = mem.Slice.decode(ctx, t);
+    _ shared = ownership.loan_kind(ctx, t) == ownership.Kind.shared_borrow;
+    if (slice != null || storage_result && shared) {
+        UInt64 raw! = bits;
+        UInt64 offset! = 0;
+        UInt64 length! = 0;
+        if slice is .some(view) {
+            _ start = Int(bits);
+            if (view.writable || start < 0 || start + 2 >= fields.length) { return null; }
+            raw = fields[start];
+            offset = fields[start + 1];
+            length = fields[start + 2];
+        }
+        if (raw == storage.null_address || raw >> 1 >= UInt64(cells.length)) { return null; }
+        Int cursor! = Int(raw >> 1);
+        if slice is .some(view) {
+            guard aggregate.ArrayType.decode(ctx, cells[cursor].element) is .some(array)
+                && array.element == view.element && offset <= UInt64(array.length)
+                && length <= UInt64(array.length) - offset else { return null; }
+        } else if (ownership.loans.referent(ctx, t) != cells[cursor].element) { return null; }
+        _ args! = list.ArrayList<ir.Parameter>();
+        args.add(.bits(0));
+        args.add(.bits(0));
+        args.add(.bits(offset));
+        args.add(.bits(length));
+        while cells[cursor].parent is .some(parent) {
+            if (aggregate.sum_storage(ctx, cells[parent].element) != null) { return null; }
+            args.add(.integer(cells[cursor].position));
+            cursor = parent;
+        }
+        guard cells[cursor].live && cells[cursor].function == null && cells[cursor].global is .some(key)
+            && (storage_result || cells[cursor].initialized) else { return null; }
+        if cells[cursor].linkage is .some(slot) { args.set(0, .attribute(slot)); }
+        else { args.set(0, .symbol_ref(ir.Symbol(index = key))); }
+        args.set(1, .type_ref(cells[cursor].element));
+        return ir.Parameter.attribute(ctx.attribute(mem.dialect(ctx), "relocation", args.slice()));
+    }
+    if (aggregate.valid_bits(ctx, t, bits)) { return ir.Parameter.bits(bits); }
+    if (aggregate.sum_storage(ctx, t) != null) {
+        _ start = Int(bits);
+        _ index = Int(fields[start + 1]);
+        _ item = aggregate.alternative(ctx, t, index)$.some();
+        guard freeze(ctx, item, fields[start + 2], fields, memory, failure, storage_result) is .some(child)
+            && child is .attribute(payload) else { return null; }
+        _ value = aggregate.Variant(tag = fields[start], index = index, payload = payload);
+        return ir.Parameter.attribute(value.value(ctx, t));
+    }
+    guard aggregate.product_size(ctx, t) is .some(n) else { return null; }
+    _ values! = list.ArrayList<ir.Parameter>(n);
+    for Int i in 0..n {
+        _ element = aggregate.element(ctx, t, i)$.some();
+        guard freeze(ctx, element, fields[Int(bits) + i], fields, memory, failure, storage_result) is .some(child)
+            else { return null; }
+        values.add(child);
+    }
+    return ir.Parameter.attribute(aggregate.product(ctx, t, values.slice()));
+}

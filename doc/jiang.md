@@ -183,7 +183,8 @@ Int main() {
 }
 ```
 
-可选链 `?.` 在接收者为空时跳过字段读取或方法调用，包括实参求值。
+可选链 `?.`、`?[` 和 `?$.` 要求接收者是可选值。接收者为空时，跳过访问、下标表达式和调用实参的求值。
+例如，在 `unsafe` 中可以对 `T*? p` 使用 `p?$.get()`。对于 `T*`，调用者须先保证地址可读，再在 `unsafe` 中使用 `p$.get()`。
 当字段或方法返回的值已是可选值时，结果保留原有的可选层数。
 
 ```jiang
@@ -282,12 +283,16 @@ Jiang 语言把安全转换和低层强制转换分开：
 - `a$.get()` 显式读取 `T^`、`T&`、`T&!`、`T*` 或 `T*!` 指向的单个值
 - `a$.move()`：显式转交当前变量的值，源变量随后失效且不再析构
 - `a$.addr()`：获取值 `a` 的裸指针，需要 `unsafe`
-- `a$.dealloc()`：对 `a` 做释放操作，需要 `unsafe`
+- `a$.destroy()` 在裸指针指向的原地址析构单个对象，需要 `unsafe`，不释放内存
+- `a$.dealloc()` 释放分配的内存，需要 `unsafe`，不调用元素析构器
 - `Int$.size()`：获取类型 `Int` 的大小
 - `Int$.align()`：获取类型 `Int` 的 ABI 对齐
 - `Int$.max_align()`：获取当前内建分配器保证支持的最大 Jiang 类型对齐
 - `Int$.alloc()`：分配一个未初始化的 `Int*!`，元素数为 `1`
 - `Int$.alloc(10)`：分配一个包含 `10` 个未初始化元素的 `Int*!`
+
+可以为带引用字段的元素预留空间。访问这些元素时，需要由容器的 `@life(...)` 指针字段追踪借用来源。
+把该字段保存到同元素类型的局部指针时，即使显式写出类型，也会保留来源。
 
 `Type$.alloc(n)` 要求非负元素数。数量或 byte size 溢出，以及非零 allocation 返回 null，都会立即
 trap；该失败不 unwind，也不保证析构。标准 collection 因而不返回 OOM error，容量溢出采用相同终止语义。
@@ -577,6 +582,14 @@ unsafe {
 }
 ```
 
+在 0.7 中，裸指针的 `$.get()` 和 `unsafe` 下标按值读取整个元素时，遵循元素的复制和移动限制。
+对可移动且不可复制的元素，调用方接管该值，必须保证原槽在重新初始化前不再被读取或析构。
+这一规则不允许拆出不可复制的字段，也不允许移走要求地址固定的值。泛型代码在实例化时仍需满足这些条件。
+
+`ptr$.destroy()` 要求指向已初始化的对象，按普通析构顺序就地清理，之后可以重用该地址。
+若原对象还受自动析构管理，调用方必须避免重复析构。`Void*` 没有具体元素类型，`$.destroy()` 不执行析构。
+释放缓冲区前，调用方应逐一移出或析构仍然存活的元素。
+
 `T*` 支持 unsafe 下标读，`T*!` 支持 unsafe 下标读写，但当前不提供 `offset()` 这类额外指针算术语法。
 `Void*` / `Void*!` 只能传递、比较和转换，不能 `$.get()`、`$.set()` 或下标访问；访问前必须先
 转换为具有具体元素类型的 raw pointer。
@@ -689,6 +702,8 @@ callable contract 只能引用 result/参数的声明名；需要参与 contract
 - 经过 `T*!` 得到的 place 是裸指针派生 place，写入时是 raw write，不隐式 drop 旧值。
 - 如果 nominal 有自定义 `deinit`，先执行自定义 `deinit`，再执行编译器生成的递归字段析构。
 - `Movable` 是默认 auto trait；nominal 可用 `!Movable` 保持地址固定，包含它的聚合也不可移动。
+- 同步内部工厂可以直接调用初始化方法，在调用方提供的位置构造固定地址记录。工厂也可以把这个
+  位置传给另一层工厂。已经绑定到局部变量的对象不能再按值返回，普通按值实参仍受移动限制。
 - `Copyable` 继承 `Movable`。基本标量和 scalar enum 默认 Copyable；struct/payload enum 必须显式实现 Copyable，
   且所有字段或 payload 也必须 Copyable。带自定义 `deinit` 的类型不能 Copyable。
 - 非 Copyable、但 Movable 的值在普通按值位置默认 move；Copyable 值默认 copy。
@@ -819,6 +834,13 @@ allocation。`T[:S]` 同样是 unsized array type；`T[:S]&` 是带 sentinel 保
 `Vector<T>` 的下标按值读取，要求 `T: Copyable`。要访问不可复制元素的字段，可用
 `values.slice()[i].field` 借用该元素。`values.replace(i, value)` 把新值移入原位置并返回旧值，
 不改变长度。调用方丢弃返回值时，旧值在该语句结束时析构。
+
+自行管理分配时，可在 `unsafe` 中用 `p[0..n]$.as(T[]^)` 交出缓冲区。`p` 必须是指向分配起点的
+可写裸指针，前 `n` 个元素必须已初始化。转移后由切片负责析构和释放，不能再使用或释放原指针。
+
+当 `text` 是类型为 `T[]^` 的局部变量或字段时，`text$.ref()` 借出只读视图 `T[]&`。
+若 `text` 可写，`text$.mut_ref()` 可以借出独占视图 `T[]&!`，通过它写入会修改原缓冲区。
+在视图最后一次使用之前，拥有者必须保留原缓冲区。
 
 ```c
 // x为一个数组
@@ -1525,6 +1547,13 @@ value，但 `make_executor` 产生的 Executor 必须自包含，不能保存对
 `coroutine.sync(scene_domain$.ref())` 是结构化调用：共享借用只持续到 closure 及其子协程
 全部完成，调用返回后 Domain 可以立即离开作用域，返回值也不携带 Domain 的 lifetime。
 
+使用 `_ x = coroutine.sync(main_domain) { 42 };` 时，编译器从闭包推导出 `x` 的类型为 `Int`。
+即使丢弃调用结果，闭包的各个正常出口也必须给出一致的结果类型，跨域调用仍须检查返回值的 `Sendable`。
+
+如果闭包返回了从捕获变量取得的引用，调用方仍须保证原变量在引用使用期间存活。
+例如，`coroutine.sync(main_domain) { [ref n] => n }` 得到的引用不能带出 `n` 的作用域。
+从可变引用 `n` 共享重借用时，要等返回引用最后一次使用后才能继续通过 `n` 写入。
+
 普通 Domain 当前不能直接放入 global storage；程序级共享 Domain 使用命名 `const`，
 有限生存期的 Domain 放在 local 或 owner struct 字段中。
 
@@ -1552,7 +1581,9 @@ Bool changed = state.compare_and_set(
 `relaxed`、`acquire`、`sequential`；store 只接受 `relaxed`、`release`、`sequential`；exchange 接受
 全部顺序；compare-exchange 的 failure order 只接受 `relaxed`、`acquire`、`sequential`，且不能强于
 success order。Atomic 是显式的内部可变性入口，调用写操作不要求外部 binding 带 `!`。当前 `T`
-仅支持后端保证 lock-free 的整数、Bool 和裸指针标量。
+仅支持后端保证 lock-free 的整数、Bool 和裸指针标量。泛型可以用 `T: AtomicValue` 约束存储类型。
+从 0.7 起，用户代码为类型实现核心 `AtomicValue` 会报 `atomic_value_core_only`，通过别名或继承也一样。
+`Atomic<T*>` 只同步指针值的访问，所指对象的寿命与并发访问安全仍由使用者保证。
 
 需要保护共享状态时使用 `Mutex<T>`。Mutex 将锁与值绑定，`with_lock<R>()` 只在同步 callback
 执行期间提供值的唯一可变引用：
@@ -1671,6 +1702,8 @@ Int score(Int value) {
 - 作为独立语句使用时，`switch` 的右花括号后不加分号。上例的分号结束变量声明。
 - 能继续执行的分支必须具有相同的结果类型。提前退出的分支不提供结果值。
 - `else` 至多出现一次，仅在没有显式模式命中时执行。
+- 用 `is` 匹配枚举或可选值的引用时，检查的是目标位置的标签。可以用 `ref` 借用负载。
+  `ref!` 需要可写访问权限。按值绑定借用位置中的负载要求该负载可复制。
 - 枚举和可选值需要穷尽匹配。带载荷的成员可以用字面量筛选，如 `.one(1)`。
   用 `.one(_)` 接住这个成员的其余取值，或用 `else` 处理所有未命中的值。
 - 分支根 pattern 支持 variant / optional / tuple / literal
@@ -2531,6 +2564,21 @@ MutableBox<Int*!> a = MutableBox<Int*!>(value = null);
 trait Numeric;
 ```
 
+0.7 允许同一类型实现同一 Trait 的多个实例。下面的 `Target` 允许两种操作。
+
+```jiang
+trait Allows<D> {}
+struct Func {}
+struct Arith {}
+struct Target: Allows<Func>, Allows<Arith> {}
+
+Int emit<D, T: Allows<D>>(T target, D operation) { 1 }
+Int main() { emit(Target(), Func()) + emit(Target(), Arith()) }
+```
+
+传入其他操作类型时，编译器会检查对应的 `Allows<D>`，缺少实现会报
+`generic_constraint_not_satisfied`。泛型函数转发参数时也要提供相应的约束。
+
 编译器 core 会内建一组最小 trait，并把它们导出到默认 prelude。`src/std/prelude.jiang`
 会继续导出标准库层的便利 API，但 `Hashable`、`Equatable` 这类 core trait
 不依赖 std package 本身；后续 no-std 模式关闭 std prelude 时，这些 core trait
@@ -2550,7 +2598,10 @@ DefId 暴露，所以可以直接用于 `@where(...)`。标准库 trait 也可�
 若一个 `public trait` 被 `public` 类型显式实现，那么模块外可以通过该 trait requirement 调用对应方法。  
 若 trait 本身不是 `public`，则类型本身仍然可以对外可见，但外部不能通过该 private trait requirement 调用这些方法。
 
-当前还要求：
+公开 trait 中的方法要求和默认方法可以省略 `public`。省略后，模块外仍可通过该 trait 约束调用它们。
+成员修饰符没有 `private`，仅供实现内部使用的辅助方法可以放在具体类型中。
+
+0.7 对实现方法执行以下检查。0.6.1 编译器曾允许省略实现方法的 `public`，迁移时需要补上。
 
 - 只要 trait 本身是 `public`
 - 那么用于实现该 trait requirement 的方法就必须显式写 `public`
@@ -2783,6 +2834,11 @@ struct Counter: Iterator {
   }
 }
 ```
+
+在 0.7 中，直接声明的关联类型可以在实现的方法签名和方法体中使用。上例的返回类型也可以写成
+`Element?`、`Self.Element?` 或 `Counter.Element?`。方法的同名类型形参优先。
+从其他模块引用 `Counter.Element` 时，`Counter` 和实现中的 `associated Element` 都要显式标记为 `public`。
+只在约束中写出等式不会引入同名成员。
 
 如果一个实现块同时涉及多个带同名关联类型的 trait，可以用限定形式消歧：
 
@@ -3046,6 +3102,8 @@ jiang --emit-llvm path/to/pkg
 jiang --emit-obj path/to/pkg -o pkg.o
 jiang path/to/pkg -o pkg
 ```
+
+`--emit-obj` 生成单个目标文件。省略 `-o` 时写入当前目录的 `a.o`。
 
 编译器默认把可复用的接口和构建产物保存在当前目录的 `build/cache`。
 可以为一次编译选择其他位置：

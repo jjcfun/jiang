@@ -7,7 +7,7 @@ alias ir = import "../../../../../src/compiler/ir";
 alias arith = import "../../../../../src/compiler/dialect/core/arith";
 alias sema = import "../../../../../src/compiler/dialect/jiang/sema";
 alias syntax = import "../../../../../src/compiler/dialect/jiang/syntax";
-alias parser = import "../../../../../src/compiler/rebuild/parse.jiang";
+alias parser = import "../../../../../src/compiler/pipeline/parse.jiang";
 alias diagnostic = import "../../../../../src/compiler/diagnostic.jiang";
 alias domains = import "../../../../../src/compiler/support/domains.jiang";
 alias list = import "../../../../../src/compiler/support/list.jiang";
@@ -48,16 +48,17 @@ async Void check_shift(ir.Context& ctx, syntax.FunctionOps ops, UInt8[]& origina
     assert(ops.shifted_header(ctx, b.ref_at(0), a.ref_at(0)) == expected);
 }
 
-/// 用声明锁固定写者取得提交权后的窗口，再让真实的签名编辑撤回旧请求。
+/// 用声明锁固定写者取得提交权后的窗口，再撤回签名或布局请求。
 async Void drain(
-    ir.Context& ctx, sema.Resolution& r, syntax.FunctionOps ops, ir.Type word, ir.Type flag, Bool cancel
+    ir.Context& ctx, sema.Resolution& r, syntax.FunctionOps ops, ir.Type word, ir.Type flag, Bool cancel,
+    Bool layout = false
 ) {
     _ initial = parse(ctx, ops, "Int f() { 1 }");
     _ changed = parse(ctx, ops, "Bool f() { true }");
     _ q! = collect(ctx, r, ops, word, flag, initial$.ref());
     _ symbol = q.symbols_view().definition(ctx, null, "f")$.some();
     _ header = q.symbols_view().header(symbol)$.some()$.get();
-    _ key = r.ops.signature_key(ctx, symbol);
+    _ key = if layout { r.ops.layout_key(ctx, symbol) } else { r.ops.signature_key(ctx, symbol) };
     _ op = r.with_declarations<ir.Operation>({ [ctx, header] data =>
         _ block = data.graph.block;
         _ spelling = data.graph.ops.spelling(ctx, header.symbol);
@@ -66,7 +67,7 @@ async Void drain(
     });
     ir.Type[0] params = [];
     _ update = sema.SignatureUpdate.build(ctx, header, op, params[..], word, null, null, null)$.some();
-    guard r.shared.try_request(key) is .produce(ticket) else { assert(false); return; }
+    guard ctx.shared.try_request(key) is .produce(ticket) else { assert(false); return; }
     _ held = std.Atomic<Bool>(false);
     _ release = std.Atomic<Bool>(false);
     Task<Bool> lock = Task(domain = domains.worker) { [r, ref held, ref release] =>
@@ -77,27 +78,55 @@ async Void drain(
         })
     };
     while (!held.get()) {}
-    Task<Bool> writer = Task(domain = domains.worker) { [ctx, r, ticket, update] =>
-        r.commit_signature(ctx, ticket, update)
+    _ site = header.location;
+    Task<Bool> writer = Task(domain = domains.worker) { [ctx, r, ticket, update, layout, symbol, site, word] =>
+        if (layout) { return r.commit_dimension(ctx, ticket, symbol, site, word, .bits(41)) != null; }
+        return r.commit_signature(ctx, ticket, update);
     };
-    while (r.shared.active(ticket, key)) {}
+    while (ctx.shared.active(ticket, key)) {}
     {
-        Task<Bool> edit = Task { [ctx, r, ops, ref! q, symbol, ref changed] =>
-            q.revise_function(ctx, r, ops, symbol, changed.ref_at(0))
+        Task<Bool> edit = Task { [ctx, r, ops, ref! q, symbol, ref changed, layout, key] =>
+            if layout {
+                ir.Attribute[1] keys = [key];
+                return ctx.shared.update(keys[..], { => true });
+            }
+            return q.revise_function(ctx, r, ops, symbol, changed.ref_at(0));
         };
-        assert(r.shared.waiter_count(key) == 1);
+        assert(ctx.shared.waiter_count(key) == 1);
         if (cancel) { edit.cancel_and_await(); release.set(true); }
         else { release.set(true); assert(edit.await()); }
         assert(lock.await() && !writer.await());
     }
-    assert(r.shared.completed(key) == null && r.shared.waiter_count(key) == 0);
+    assert(ctx.shared.completed(key) == null && ctx.shared.waiter_count(key) == 0);
+    // 写者持有提交权时键已关闭。更新者中途取消也不能留下未发布的解析图结果。
+    assert(r.with_declarations<Bool>({ [ctx, symbol, op] data =>
+        data.graph.lookup_signature(ctx, symbol) == null && data.graph.body.name(op) == data.graph.ops.request
+    }));
+    if layout {
+        _ count = r.with_declarations<Int>({ data =>
+            _ graph = data.graph.body$.ref();
+            _ cursor! = graph.first(data.graph.block);
+            while cursor is .some(item) {
+                assert(graph.name(item) != data.graph.ops.layout_constant);
+                cursor = graph.next(item);
+            }
+            graph.operation_count()
+        });
+        assert(r.publish_dimension(ctx, symbol, site, word, .bits(42)));
+        assert(r.dimension(ctx, symbol)$.some().bits(ctx) == 42);
+        assert(r.with_declarations<Bool>({ [ctx, op, count] data =>
+            data.graph.body.operation_count() == count && data.graph.body.name(op) == data.graph.ops.request
+                && ir.verify(ctx, data.graph.body$.ref()) == null
+        }));
+        return;
+    }
     if (cancel) {
         assert(resolve(ctx, r, q$.ref(), ops, initial.ref_at(0)) == update.signature);
         assert(q.revise_function(ctx, r, ops, symbol, changed.ref_at(0)));
     }
     assert(!r.commit_signature(ctx, ticket, update));
     _ current = resolve(ctx, r, q$.ref(), ops, changed.ref_at(0))$.some();
-    assert(current != update.signature && r.shared.completed(key) == current);
+    assert(current != update.signature && ctx.shared.completed(key) == current);
     assert(r.with_declarations<Bool>({ [ctx, symbol, current, op] data =>
         data.graph.clear_analyses();
         data.graph.lookup(ctx, symbol) == op && data.graph.lookup_signature(ctx, symbol) == current
@@ -116,9 +145,16 @@ async Int check() {
     _ cold = sema.Resolution.define(ctx$.mut_ref(), d);
     _ edited_graph = sema.Resolution.define(ctx$.mut_ref(), d);
     _ cancelled_graph = sema.Resolution.define(ctx$.mut_ref(), d);
+    drain(ctx$.ref(), edited_graph$.ref(), ops, word, flag, false);
+    assert(ctx.withdraw(d));
+    drain(ctx$.ref(), cancelled_graph$.ref(), ops, word, flag, true);
+    assert(ctx.withdraw(d));
+    for Int i in 0..2 {
+        _ layouts = sema.Resolution.define(ctx$.mut_ref(), d);
+        drain(ctx$.ref(), layouts$.ref(), ops, word, flag, i == 1, true);
+        assert(ctx.withdraw(d));
+    }
     _ c = ctx$.ref();
-    drain(c, edited_graph$.ref(), ops, word, flag, false);
-    drain(c, cancelled_graph$.ref(), ops, word, flag, true);
     UInt8[]& source = "Int f(Box<(Int a, Bool b), 3>[]& x, Int[4] y) { 0 }";
     check_shift(c, ops, source, "  Int f(Box<(Int a, Bool b), 3>[]& x, Int[4] y) { 1 }", true);
     check_shift(c, ops, source, "  Int f(Box<(Int a, Bool b), 3>[]& x, Int[5] y) { 0 }", false);
@@ -136,49 +172,50 @@ async Int check() {
     _ original = resolve(c, r$.ref(), q$.ref(), ops, input.ref_at(0))$.some();
     assert(resolve(c, r$.ref(), q$.ref(), ops, input.ref_at(1)) != null);
     _ key = r.ops.signature_key(c, f);
-    _ first = r.shared.read(key)$.some();
-    _ retained = r.shared.read(r.ops.signature_key(c, g))$.some();
+    _ first = ctx.shared.read(key)$.some();
+    _ retained = ctx.shared.read(r.ops.signature_key(c, g))$.some();
     _ body = parse(c, ops, "Int f() { 3 }");
-    guard r.shared.try_request(r.ops.body_key(c, f)) is .produce(stale) else { return 1; }
+    guard ctx.shared.try_request(r.ops.body_key(c, f)) is .produce(stale) else { return 1; }
     assert(q.revise_function(c, r$.ref(), ops, f, body.ref_at(0)));
-    assert(r.shared.current(first) && !r.shared.finish(stale, original));
+    assert(ctx.shared.current(first) && !ctx.shared.finish(stale, original));
     _ changed = parse(c, ops, "Bool f() { true }");
     assert(q.revise_function(c, r$.ref(), ops, f, changed.ref_at(0)));
-    assert(!r.shared.current(first) && r.shared.current(retained));
+    assert(!ctx.shared.current(first) && ctx.shared.current(retained));
     _ second = resolve(c, r$.ref(), q$.ref(), ops, changed.ref_at(0))$.some();
     assert(second != original);
     assert(!q.revise_function(c, r$.ref(), ops, f, input.ref_at(1)));
-    assert(r.shared.completed(key) == second);
+    assert(ctx.shared.completed(key) == second);
     // 默认表达式还有附属定义，单函数编辑不能只接受其中一条语法。
     _ defaults = parse(c, ops, "  Bool f(Int x = 1) { true }");
     assert(defaults.len() == 2);
     for Int i in 0..defaults.len() {
         assert(!q.revise_function(c, r$.ref(), ops, f, defaults.ref_at(i)));
     }
-    assert(r.shared.completed(key) == second);
+    assert(ctx.shared.completed(key) == second);
     _ duplicate = parse(c, ops, "Int f(Int a, Int a) { a }");
     assert(!q.revise_function(c, r$.ref(), ops, f, duplicate.ref_at(0)));
-    assert(r.shared.completed(key) == second);
+    assert(ctx.shared.completed(key) == second);
     _ renamed = parse(c, ops, "Bool h() { true } Int g() { 2 }");
     assert(q.revise_function(c, r$.ref(), ops, f, renamed.ref_at(0)));
-    assert(q.symbols_view().definition(c, null, "f") == null && r.shared.completed(key) == null);
+    assert(q.symbols_view().definition(c, null, "f") == null && ctx.shared.completed(key) == null);
     _ h = q.symbols_view().definition(c, null, "h")$.some();
-    assert(h != f && r.shared.current(retained));
+    assert(h != f && ctx.shared.current(retained));
     _ current = resolve(c, r$.ref(), q$.ref(), ops, renamed.ref_at(0))$.some();
-    _ fresh = collect(c, cold$.ref(), ops, word, flag, renamed$.ref());
-    assert(resolve(c, cold$.ref(), fresh$.ref(), ops, renamed.ref_at(0)) == current);
-    assert(resolve(c, cold$.ref(), fresh$.ref(), ops, renamed.ref_at(1)) == retained.value);
-    assert(q.rebuild_bindings(c, r$.mut_ref()));
-    assert(q.symbols_view().definition(c, null, "f") == null);
-    assert(q.symbols_view().definition(c, null, "h") == h);
-    assert(resolve(c, r$.ref(), q$.ref(), ops, renamed.ref_at(0)) == current);
-    _ invalid = parse(c, ops, "Missing h() { true }");
-    assert(q.revise_function(c, r$.ref(), ops, h, invalid.ref_at(0)));
-    assert(resolve(c, r$.ref(), q$.ref(), ops, invalid.ref_at(0)) == null);
-    assert(r.shared.completed(r.ops.signature_key(c, h)) == null);
-    assert(q.revise_function(c, r$.ref(), ops, h, input.ref_at(0)));
-    assert(q.symbols_view().definition(c, null, "f") == f);
-    assert(resolve(c, r$.ref(), q$.ref(), ops, input.ref_at(0)) == original);
+    assert(ctx.withdraw(d));
+    _ fresh = collect(ctx$.ref(), cold$.ref(), ops, word, flag, renamed$.ref());
+    assert(resolve(ctx$.ref(), cold$.ref(), fresh$.ref(), ops, renamed.ref_at(0)) == current);
+    assert(resolve(ctx$.ref(), cold$.ref(), fresh$.ref(), ops, renamed.ref_at(1)) == retained.value);
+    assert(q.rebuild_bindings(ctx$.mut_ref(), r$.mut_ref()));
+    assert(q.symbols_view().definition(ctx$.ref(), null, "f") == null);
+    assert(q.symbols_view().definition(ctx$.ref(), null, "h") == h);
+    assert(resolve(ctx$.ref(), r$.ref(), q$.ref(), ops, renamed.ref_at(0)) == current);
+    _ invalid = parse(ctx$.ref(), ops, "Missing h() { true }");
+    assert(q.revise_function(ctx$.ref(), r$.ref(), ops, h, invalid.ref_at(0)));
+    assert(resolve(ctx$.ref(), r$.ref(), q$.ref(), ops, invalid.ref_at(0)) == null);
+    assert(ctx.shared.completed(r.ops.signature_key(ctx$.ref(), h)) == null);
+    assert(q.revise_function(ctx$.ref(), r$.ref(), ops, h, input.ref_at(0)));
+    assert(q.symbols_view().definition(ctx$.ref(), null, "f") == f);
+    assert(resolve(ctx$.ref(), r$.ref(), q$.ref(), ops, input.ref_at(0)) == original);
     return 0;
 }
 

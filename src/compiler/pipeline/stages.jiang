@@ -1,0 +1,3308 @@
+#doc(module)
+    编译目标决定转换的终点。方言转储逐个消费函数体，运行期目标保留可达定义供驱动发射。
+#end
+
+alias ir = import "../ir";
+alias domains = import "../support/domains.jiang";
+alias isolation = import "../support/isolated.jiang";
+alias parametric = import "../dialect/core/generic";
+alias representation = import "./representation.jiang";
+alias reachability = import "./reachability.jiang";
+alias emit = import "./emit.jiang";
+alias mem = import "../dialect/core/mem";
+alias llvm = import "../dialect/llvm";
+alias sources = import "../source/store.jiang";
+alias reporter = import "../diagnostic/reporter.jiang";
+alias diagnostic = import "../diagnostic.jiang";
+alias source = import "../source.jiang";
+alias sema = import "../dialect/jiang/sema";
+alias ownership = import "../dialect/jiang/ownership";
+alias cleanup = import "./cleanup.jiang";
+alias placement = import "./placement.jiang";
+alias convert = import "./convert.jiang";
+import std;
+alias func = import "../dialect/core/func";
+alias syntax = import "../dialect/jiang/syntax";
+alias map = import "../support/map.jiang";
+alias list = import "../support/list.jiang";
+
+public Bool report(
+    diagnostic.DiagnosticStore&! diagnostics, ir.Location loc, UInt8[]& code, UInt8[]& message
+) {
+    _ range = if loc.source is .some(id) {
+        diagnostic.SourceRange(source.SourceId(id), std.jiang.syntax.Span(loc.start, loc.length))
+    } else { diagnostic.SourceRange() };
+    diagnostics.add(diagnostic.Diagnostic(.error, .lowering, diagnostic.DiagnosticCode(code), range, message));
+    return false;
+}
+
+/// 多块函数的访问分析与签名解析独立。只有实际转换函数体时才消费分析结果。
+@life()
+public async sema.signatures.Declaration?@sema.signatures.Issue resolve_item(
+    ir.Context& ctx, sema.Resolution& resolution, sema.signatures.Requests& requests,
+    syntax.FunctionOps ops, ir.Body& body, sema.access.Uses&! uses,
+    list.ArrayList<ir.RequestObservation>&! inputs, Bool check_body, ir.RequestInput&? wait = null
+) {
+    if (!check_body || uses.ready() || body.name(body.root()) != ops.function || body.block_count() <= 1
+        || domains.worker_limit() <= UInt32(1)) {
+        Fn<Void, ir.RequestObservation> observe = { [ref! inputs] read => read.record(inputs); };
+        return try requests.resolve_item(ctx, resolution, ops, body, observe$.ref(),
+            wait = wait) catch issue { throw issue; };
+    }
+    Task<sema.access.Uses> access = Task(domain = domains.worker) { [ctx, ops, body] =>
+        _ result! = sema.access.Uses();
+        result.analyze(ctx, ops, body);
+        result
+    };
+    _ decl = try requests.resolve_item(ctx, resolution, ops, body, wait = wait) catch issue {
+        uses$.set(access.await());
+        throw issue;
+    };
+    uses$.set(access.await());
+    return decl;
+}
+
+Bool report_loan(diagnostic.DiagnosticStore&! diagnostics, ownership.loans.Issue issue, Bool explicit_lifetime) {
+    _ code = issue.code(explicit_lifetime);
+    UInt8[]& message = if issue.problem == .unresolved_writeback {
+        "cannot trace the destination of a write that carries borrowed values"
+    } else { code };
+    return report(diagnostics, issue.location, code, message);
+}
+
+/// 标量与聚合值共用初始化及借用检查，字段投影沿原存储路径追踪。
+Bool check_ownership(
+    convert.Pipeline& p, Function&! item, sema.signatures.Requests& requests,
+    diagnostic.DiagnosticStore&! diagnostics, Publication& publication, ownership.regions.Contracts&! contracts
+) {
+    if (item.body.block_count() == 0) { return true; }
+    if p.resolve_transfers(item.body$.mut_ref(), requests.symbols_view()) is .some(issue) {
+        return report_loan(diagnostics, issue, item.explicit_lifetime);
+    }
+    _ body = item.body$.ref();
+    _ initial! = p.check_initialization(body, null);
+    ir.Value? destination! = null;
+    _ entry = body.block(0);
+    if (initial == null && item.constructor) {
+        destination = body.argument(entry, 0);
+        _ t = p.element(body.type_of(body.argument(entry, 0)))$.some();
+        _ record = requests.record(p.ctx$.ref(), t);
+        _ fields! = list.ArrayList<Bool>(record.count);
+        for Int i in 0..record.count { fields.add(record.field(p.ctx$.ref(), i).writable); }
+        initial = p.check_fields(body, fields.slice());
+    }
+    if initial is .some(issue) {
+        UInt8[]& code = switch issue.problem {
+            .moved => "use_after_move",
+            .consumed_task => "task_result_already_consumed",
+            .uninitialized => "use_before_initialization",
+            .maybe_uninitialized => "local_maybe_uninitialized",
+            .reassignment => "immutable_assignment_target",
+            .missing_field => "missing_field_initializer",
+            .unsupported_access => "unsupported_access",
+        };
+        return report(diagnostics, issue.location, code, "invalid initialization or access to local storage");
+    }
+    if p.callable_escape(item.body$.ref()) is .some(site) {
+        return report(diagnostics, site, "stack_fn_escape", "stack closure escapes its frame");
+    }
+    // 清理依赖初始化状态。析构器可能读取字段中的借用，必须在来源与活跃性分析之前可见。
+    // 模板保留作用域，待实例有具体布局后生成清理。
+    if (!item.generic) {
+        _ bindings = requests.bindings(publication.calls$.ref());
+        if cleanup.release_owners(p, bindings$.ref(), item.body$.mut_ref(), item.scopes.slice(),
+            item.constructor, item.positions$.mut_ref()) is .some(loc) {
+            return report(diagnostics, loc, "unsupported_owner_cleanup", "cannot determine owner cleanup");
+        }
+    }
+    _ checked = item.body$.ref();
+    _ observe = publication.versioned && item.standalone;
+    _ facts = item.facts.borrows.slice();
+    list.ArrayList<ir.RequestObservation>&! reads = item.reads$.mut_ref();
+    if (!publication.access<Bool>({ [p, requests, checked, facts, observe, reads, ref! diagnostics, ref! contracts] data =>
+        contracts.record_proofs = data.results.retain;
+        if (!load_sources(p, checked, requests, diagnostics, data.results$.ref(), contracts,
+            data.checks$.ref(), facts)) { return false; }
+        // 与读取来源共用临界区。独立提供者记录实际凭据，联合求解的证明暂留符号。
+        if (observe && !contracts.proofs.empty() && data.proved(p, contracts.proofs.slice())) {
+            if (!Function.read_proofs(p, contracts.proofs.slice(), reads)) { return false; }
+            contracts.proofs.clear();
+        }
+        true
+    })) { return false; }
+    ownership.loans.Issue? pending! = null;
+    if (!check_loans(p, item, checked, requests, diagnostics, contracts, destination,
+        item.positions$.ref(), delayed = pending$.mut_ref())) { return false; }
+    if (item.generic) {
+        item.loans.collect(p.ctx$.ref(), checked, p.loan_ops());
+        item.loans.record(item.facts.borrows.slice());
+    }
+    item.captures.types = contracts.captures.types;
+    item.captures.returns = contracts.captures.returns.take();
+    item.loans.pending = pending;
+    item.proofs = contracts.proofs.take();
+    return true;
+}
+
+Bool check_sources(
+    convert.Pipeline& p, Function& item, ir.Body& body, sema.signatures.Requests& requests,
+    diagnostic.DiagnosticStore&! diagnostics, Functions& proofs, ownership.regions.Contracts&! contracts,
+    ir.Value? destination, FunctionChecks& updates, ownership.loans.Positions& positions, Bool bound = false,
+    ownership.loans.Issue?&!? delayed = null
+) {
+    p.ctx.record_work(p.source.func, .analysis);
+    if (!load_sources(p, body, requests, diagnostics, proofs, contracts, updates, item.facts.borrows.slice())) {
+        return false;
+    }
+    return check_loans(p, item, body, requests, diagnostics, contracts, destination, positions,
+        bound, delayed$.move());
+}
+
+Bool needs_capture_sources(ir.Context& ctx, ir.Body& body, ir.Value result, ir.Value env) {
+    return ownership.loans.width(ctx, body.type_of(result)) > 0 && ownership.loans.width(ctx, body.type_of(env)) > 1;
+}
+
+Bool load_sources(
+    convert.Pipeline& p, ir.Body& body, sema.signatures.Requests& requests,
+    diagnostic.DiagnosticStore&! diagnostics, Functions& proofs, ownership.regions.Contracts&! contracts,
+    FunctionChecks& updates, sema.specialization.BorrowFact[]& facts
+) {
+    _ layouts = requests.layouts();
+    for fact in facts {
+        guard fact is .sync(index, environment, entry) else { continue; }
+        _ call = body.operation(index);
+        _ env = body.value(environment);
+        _ result = body.result(call);
+        if (!needs_capture_sources(p.ctx$.ref(), body, result, env)) { continue; }
+        guard proofs.items.get(entry.index) is .some(closure)
+            && ownership.loans.forward_call(p.ctx$.ref(), body, result, env, closure.captures$.ref(),
+                layouts, contracts) else {
+            return report(diagnostics, body.location(call), "invalid_lifetime_contract", "invalid capture sources");
+        }
+    }
+    if contracts.read_body(p.ctx$.ref(), body, p.source.call, p.source.call_indirect, layouts) is .some(loc) {
+        return report(diagnostics, loc, "invalid_lifetime_contract", "invalid contract");
+    }
+    _ ready = try proofs.sources.load(p.ctx$.ref(), body, p.construct, layouts, contracts,
+        updates.sources$.ref(), { [updates] symbol => updates.pending_proof(symbol) }) catch site {
+        return report(diagnostics, site, "invalid_lifetime_contract", "invalid constructor sources");
+    };
+    if (!ready) { return false; }
+    if (proofs.receivers.empty() && updates.receivers.empty() && !contracts.record_proofs) { return true; }
+    _ ctx = p.ctx$.ref();
+    for Int i in 1..body.operation_count() {
+        _ op = body.operation(i);
+        if (ctx.prototype(body.name(op)) != p.source.call) { continue; }
+        _ sig = body.attrs(op)[0];
+        guard func.symbol(ctx, sig) is .some(symbol) else { continue; }
+        if proofs.receiver_fields(symbol, updates) is .some(proved) {
+            contracts.read_proof(symbol);
+            if (proved) { contracts.forward_fields(sig); }
+        } else if requests.receiver_definition(ctx, sig) is .some(method) {
+            // 递归回边暂用公开契约，仍须记录对未就绪证明的读取。
+            _ owner = func.symbol(ctx, body.attrs(body.root())[0])$.some();
+            if (!updates.recursive(owner, method)) { return false; }
+            contracts.read_proof(method);
+        }
+    }
+    return true;
+}
+
+Bool check_loans(
+    convert.Pipeline& p, Function& item, ir.Body& body, sema.signatures.Requests& requests,
+    diagnostic.DiagnosticStore&! diagnostics, ownership.regions.Contracts&! contracts, ir.Value? destination,
+    ownership.loans.Positions& positions, Bool bound = false, ownership.loans.Issue?&!? delayed = null
+) {
+    _ layouts = requests.layouts();
+    _ receiver = requests.receiver_definition(p.ctx$.ref(), body.attrs(body.root())[0]) != null;
+    if ownership.loans.check(p.ctx$.ref(), body, p.loan_ops(), contracts, item.scopes.slice(),
+        positions, layouts, destination, receiver, item.generic && !bound,
+        if bound { item.loans$.ref() } else { null }) is .some(issue) {
+        if issue.dependent != null && !item.nested && destination == null && delayed$.move() is .some(slot) {
+            slot$.set(issue);
+            return true;
+        }
+        return report_loan(diagnostics, issue, item.explicit_lifetime);
+    }
+    return true;
+}
+
+/// 约束和扩展调用点可能与默认值同时存在。撤回时不能从默认值边反推有无约束。
+enum Contribution: Copyable { none, defaults, constraints }
+
+public struct Function: Movable {
+    public ir.Body& view(Self& item) { return item.body$.ref(); }
+
+    public ir.Body body!;
+    public Bool generic;
+    public ir.RequestObservation? version! = null;
+    // 持久发布后改用 version。临时正文保留已结束的生产身份供订阅者核对。
+    ir.RequestAttempt? ticket! = null;
+    Bool standalone! = false;
+    // 尚未提交的证明读取。成功后只保留版本，依赖边归请求表。
+    list.ArrayList<ir.Symbol> proofs! = list.ArrayList<ir.Symbol>();
+    list.ArrayList<ir.RequestObservation> reads! = list.ArrayList<ir.RequestObservation>();
+    public ir.Attribute? evaluation;
+    public Bool? storage = null;
+    public Bool nested = false;
+    Bool borrowed_default = false;
+    public Bool direct! = false;
+    Bool isolated! = false;
+    // 与外层共用一次提交的局部定义数量，按生成顺序紧邻外层。
+    Int regions! = 0;
+    Contribution contribution = .none;
+    public Bool constructor;
+    Bool explicit_lifetime;
+    ownership.loans.DeferredLoans loans! = ownership.loans.DeferredLoans();
+    ownership.regions.Captures captures! = ownership.regions.Captures();
+    public list.ArrayList<ownership.loans.Scope> scopes!;
+    public sema.specialization.DefinitionFacts facts;
+    ownership.loans.Positions positions! = ownership.loans.Positions();
+
+    /// 独立定义在所有权检查后提交。只有携带语义贡献时才需要声明图写入与回滚。
+    Bool publish_body(
+        Self&! self, convert.Pipeline& p, ir.Symbol symbol, ir.Attribute signature,
+        diagnostic.DiagnosticStore&! diagnostics, ir.RequestNotifications&! after,
+        Bool durable, PendingBody? pending!
+    ) {
+        _ ctx = p.ctx$.ref();
+        _ resolution = p.resolution$.ref();
+        ir.RequestAttempt owner;
+        if self.ticket is .some(claimed) { owner = claimed; }
+        else if ctx.shared.try_request(resolution.ops.body_key(ctx, symbol)) is .produce(next) { owner = next; }
+        else { return false; }
+        _ inputs = self.reads.slice();
+        ir.RequestObservation? published;
+        _ declaration = if pending is .some(ref candidate) { candidate.declaration } else { signature };
+        if pending is .some(ref! candidate) && !candidate.definition.empty() {
+            sema.generic_checks.Definition&! task = candidate.definition$.mut_ref();
+            FnOnce<Bool, ir.Attribute> write = { [resolution, ctx, task, diagnostics] target =>
+                if resolution.publish_definition(ctx, task) is .some(issue) {
+                    return report(diagnostics, issue.location, issue.code, issue.code);
+                }
+                true
+            };
+            FnOnce<Void> rollback = { [resolution, ctx, symbol] => resolution.rollback_definition(ctx, symbol); };
+            if (!durable) {
+                _ ok = ctx.shared.commit(owner, null, write, inputs, rollback, after$.mut_ref());
+                if (!ok) { ctx.shared.finish(owner, null, after); }
+                return ok;
+            }
+            // 直接调用可凭原输入复核。只有保留来源的更新才取回这些输入，撤回贡献时必须重新生产。
+            published = ctx.shared.commit_version(owner, declaration, write, inputs, rollback, after,
+                self.contribution != .none && inputs.length != 0);
+        } else if (!durable) {
+            // 临时正文也必须在归还生产权之前校验输入，失败时不能唤醒订阅者复用过期正文。
+            _ ok = ctx.shared.finish(owner, null, after$.mut_ref(), inputs);
+            if (!ok) { ctx.shared.finish(owner, null, after); }
+            return ok;
+        } else {
+            published = ctx.shared.publish(owner, declaration, inputs, inputs.length != 0, after$.mut_ref());
+            if (published == null) { ctx.shared.finish(owner, null, after); }
+        }
+        guard published is .some(version) else { return false; }
+        self.accept_check(version);
+        return true;
+    }
+
+    Void accept_check(Self&! self, ir.RequestObservation version) {
+        self.version = version;
+        self.ticket = null;
+        self.proofs = list.ArrayList<ir.Symbol>();
+        self.reads = list.ArrayList<ir.RequestObservation>();
+    }
+
+    Bool read_proofs(convert.Pipeline& p, ir.Symbol[]& providers, list.ArrayList<ir.RequestObservation>&! reads) {
+        _ ctx = p.ctx$.ref();
+        for target in providers {
+            _ key = p.resolution.ops.proof_key(ctx, target);
+            guard ctx.shared.read(key, key) is .some(read) else { return false; }
+            read.record(reads);
+        }
+        return true;
+    }
+
+    /// 组内正文与证明分开失效。求值读取正文，借用复核只读取公开证明。
+    public ir.RequestObservation? check_version(self, convert.Pipeline& p, ir.Symbol symbol) {
+        if self.version is .some(version) { return version; }
+        _ ctx = p.ctx$.ref();
+        _ r = p.resolution$.ref();
+        _ reads! = list.ArrayList<ir.RequestObservation>(self.proofs.len() + self.reads.len());
+        for read in self.reads.slice() { reads.add(read); }
+        if (!Self.read_proofs(p, self.proofs.slice(), reads$.mut_ref())) { return null; }
+        _ key = r.ops.body_key(ctx, symbol);
+        guard ctx.shared.try_request(key) is .produce(ticket) else { return null; }
+        guard ctx.shared.publish(ticket, self.body.attrs(self.body.root())[0], reads.slice(),
+            revalidate = !self.reads.empty()) is .some(version)
+            else { ctx.shared.finish(ticket, null); return null; }
+        return version;
+    }
+
+    Bool current(self, ir.RequestManager& shared) {
+        if self.version is .some(read) { return shared.current(read); }
+        for read in self.reads.slice() { if (!shared.current(read)) { return false; } }
+        return true;
+    }
+
+    public Bool review(self, sema.Resolution& resolution, ir.Symbol symbol) {
+        return !self.loans.empty() || resolution.needs_call_review(symbol, self.generic);
+    }
+
+    /// 作用域和借用检查需要声明签名。检查结束后求值块成为匿名区域，没有运行期调用入口。
+    public Bool finish(Self&! self, convert.Pipeline& p, diagnostic.DiagnosticStore&! diagnostics) {
+        if (self.generic) { return true; }
+        guard self.evaluation is .some(signature) else { return true; }
+        _ result = func.component(p.ctx$.ref(), signature, 0)$.some();
+        ir.Attribute[0] empty = [];
+        _ root = self.body.root();
+        if (!self.body.refine(p.ctx$.ref(), root, p.comptime_region, empty[..])
+            || !p.source.matches_initializer(p.ctx$.ref(), self.body$.ref(), p.comptime_region, result)) {
+            return report(diagnostics, self.body.location(root), "invalid_comptime_region", "invalid evaluation block");
+        }
+        return true;
+    }
+}
+
+/// 只并行检查独立的出口与嵌套区域。所有执行域都核对本次转换实际使用的声明。
+@life()
+async sema.signatures.Issue? verify_functions(
+    ir.Context& ctx, func.Ops ops, ir.Symbol symbol, ir.Attribute? signature,
+    ir.Body& body, sema.functions.FunctionState& task
+) {
+    Bool valid;
+    ir.Location? nested;
+    if (!task.definitions.empty() && domains.worker_limit() > UInt32(1)) {
+        Task<Bool> outer = Task(domain = domains.worker) { [ctx, ops, body] => ops.matches(ctx, body) };
+        nested = task.invalid_region(ctx, ops);
+        valid = outer.await();
+    } else {
+        valid = ops.matches(ctx, body);
+        nested = task.invalid_region(ctx, ops);
+    }
+    if (!valid || signature != null && body.attrs(body.root())[0] != signature
+        || func.symbol(ctx, body.attrs(body.root())[0]) != symbol) {
+        return sema.signatures.Issue(location = body.location(body.root()), code = "invalid_sema");
+    }
+    if nested is .some(site) {
+        return sema.signatures.Issue(location = site, code = "invalid_nested_function");
+    }
+    return null;
+}
+
+/// 每次遍历独占队列和已发现的定义。挂起期间嵌套布局可以遍历另一份闭包。
+public struct Dependencies: Movable {
+    public list.ArrayList<ir.Symbol> queue! = list.ArrayList<ir.Symbol>();
+    public map.WyHashMap<Int, Bool> seen! = map.WyHashMap<Int, Bool>();
+    public Int cursor! = 0;
+    public list.ArrayList<ir.Symbol> closure! = list.ArrayList<ir.Symbol>();
+    public Bool generic! = false;
+    public sema.applications.CallGraph? calls! = null;
+    public list.ArrayList<ir.RequestObservation> reads! = list.ArrayList<ir.RequestObservation>();
+    UInt64? load! = null;
+
+    public Bool accept_instances(Self&! self, ir.Context& ctx, sema.signatures.Requests& requests,
+        sema.signatures.Constraints round!
+    ) {
+        for signature in round.required.slice() {
+            guard func.symbol(ctx, signature) is .some(target)
+                && requests.definition(ctx, target) is .some(symbol) && !self.seen.has(symbol.index) else { continue; }
+            self.queue.add(symbol);
+        }
+        if (self.cursor < self.queue.len()) { return false; }
+        self.reads = round.inputs.take();
+        self.calls = round.finish();
+        return true;
+    }
+}
+
+/// 同一文件内的连续函数共用可见性边界。前向调用也可能触发链接声明，冲突组就绪前保持请求顺序。
+public struct Batches: Movable {
+    Int width;
+    list.ArrayList<ir.Symbol> ordered! = list.ArrayList<ir.Symbol>();
+    Bool scanned! = false;
+    public Int end! = 0;
+
+    public init(self, Bool parallel) {
+        // 两组各至多四个函数，限制等待提交的函数体数量。
+        self.width = if parallel && domains.worker_limit() > UInt32(1) { 8 } else { 1 };
+    }
+
+    public Bool begin(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, syntax.FunctionOps ops,
+        syntax.Files& input, Int first
+    ) {
+        self.end = first + 1;
+        if (self.width <= 1) { return false; }
+        _ end = input.batch_end(ops.function, first, self.width, 4096);
+        if (end == self.end) { return false; }
+        _ ctx = p.ctx$.ref();
+        if (!self.scanned) {
+            self.ordered = requests.symbols_view().shared_links(ctx);
+            self.scanned = true;
+        }
+        while !self.ordered.empty() {
+            _ key = p.resolution.ops.signature_key(ctx, self.ordered.last());
+            if (ctx.shared.completed(key) == null) { return false; }
+            self.ordered.pop();
+        }
+        self.end = end;
+        return true;
+    }
+}
+
+/// Pass 中断时只需带出依赖或驻留后的诊断，回调不持有函数帧。
+public enum Interruption: Copyable, Sendable {
+    waiting(sema.signatures.Demand demand),
+    failed(ir.Location site, ir.Attribute code)
+}
+
+/// 工作域只交付拥有的数据，只有成功的转换才移交函数帧。
+public enum Outcome: Movable, Sendable {
+    skip,
+    // 预启动未取得或已归还生产权。交由普通请求接管，真正挂起前释放其余认领。
+    busy,
+    local(ir.RequestAttempt source),
+    // 失去认领或输入版本时，当前尝试已经失效。不得重新收集声明来绕过版本检查。
+    stale,
+    ready(sema.functions.FunctionFrame frame),
+    interrupted(Interruption reason)
+}
+
+public struct Converted: Movable, Sendable {
+    public Conversion state!;
+    public Outcome outcome!;
+
+    /// 只有主动归还且读取仍有效的预启动才能改走普通请求。失效结果仍要交给提交处拒绝。
+    public Void release(Self&! self, ir.RequestManager& shared) {
+        guard self.state.ticket is .some(owner) else { return; }
+        self.state.ticket = null;
+        _ current = shared.abandon(owner, self.state.inputs.slice());
+        if (self.outcome$.ref() is .stale) { return; }
+        self.outcome = if current { .busy } else { .stale };
+    }
+}
+
+Interruption failure(ir.Context& ctx, sema.signatures.Issue issue) {
+    if issue.dependency is .some(task) { return .waiting(task); }
+    return .failed(issue.location, syntax.spelling(ctx, issue.code));
+}
+
+/// 跨执行域只共享写入凭据的容器。请求表由协调任务借用到所有子任务退出。
+public struct Tickets: Movable, Sendable {
+    Mutex<list.ArrayList<ir.RequestAttempt>>^ attempts =
+        new Mutex<list.ArrayList<ir.RequestAttempt>>(list.ArrayList<ir.RequestAttempt>());
+
+    public Void hold(self, ir.RequestAttempt owner) {
+        self.attempts.with_lock<Void>({ [owner] pending => pending.add(owner) });
+    }
+}
+
+/// 任务汇合前持有本次新认领的凭据。取消、失败和未消费的预启动都在此归还生产权。
+public struct Productions: Movable {
+    public ir.RequestManager& shared;
+    public Tickets tickets = Tickets();
+
+    deinit(self) {
+        _ pending = self.tickets.attempts.with_lock<list.ArrayList<ir.RequestAttempt>>({ items => items.take() });
+        for ticket in pending.slice() { self.shared.abandon(ticket); }
+    }
+}
+
+/// 预启动不等待，协调域只在订阅成功后归还同批资源。生产者放弃时，活跃调用者可重新认领。
+async ir.RequestClaim observe_signature(
+    ir.Context& ctx, ir.Attribute key, ir.RequestAttempt? parent, Bool speculative, Fn<Void>&? before_wait
+) {
+    if (speculative) { return .busy; }
+    _ claim = ctx.shared.observe(key, parent, before_wait);
+    if claim is .failed {
+        if parent is .some(owner) && !ctx.shared.active(owner) { return .failed; }
+        return .missing;
+    }
+    return claim;
+}
+
+/// 签名成功后，函数体因布局挂起时仍复用签名和访问分析。
+public struct Conversion: Movable, Sendable {
+    public Int index;
+    public ir.RequestAttempt? ticket! = null;
+    public sema.signatures.Declaration? signature! = null;
+    public sema.access.Uses uses! = sema.access.Uses();
+    list.ArrayList<ir.RequestObservation> inputs! = list.ArrayList<ir.RequestObservation>();
+    ir.Symbol? local_layout! = null;
+    list.ArrayList<sema.functions.FunctionFrame> saved! = list.ArrayList<sema.functions.FunctionFrame>();
+
+    /// 挂起时只持有共享查询、输入和本任务的局部状态。转换不访问函数集合或诊断表。
+    @life()
+    async Outcome lower(
+        Self&! self, ir.Context& ctx, sema.Resolution& resolution, sema.signatures.Requests& requests,
+        sema.functions.FunctionPass& pass, func.Ops source, sema.signatures.Declaration decl, ir.Body& item,
+        ir.RequestInput& wait
+    ) {
+        if decl.method.form == .definition && item.block_count() != 0
+            && self.uses.prepare(ctx, pass.syntax, item) is .some(issue) { return .interrupted(failure(ctx, issue)); }
+        sema.functions.FunctionFrame frame! = if self.saved.empty() {
+            sema.functions.FunctionFrame(body = decl.body(ctx, source.func, item.location(item.root())),
+                state = sema.functions.FunctionState(pending = requests.definition_checks(ctx, decl)))
+        } else { self.saved.pop() };
+        _ alias_item = item.name(item.root()) == pass.syntax.computed_alias;
+        _ input = if alias_item { pass.syntax.computed_alias }
+            else if decl.method.evaluation == syntax.Evaluation.storage { pass.syntax.global_binding }
+            else { pass.syntax.function };
+        _ uses = self.uses$.ref();
+        list.ArrayList<ir.RequestObservation>&! reads = self.inputs$.mut_ref();
+        Interruption? interrupted! = null;
+        _ complete = try ir.PassManager.run_on<sema.functions.FunctionFrame>(
+            ctx, frame$.mut_ref(), sema.functions.FunctionFrame.view, input, source.func,
+            { [ctx, resolution, requests, pass, decl, item, uses, source, ref! reads, wait, ref! interrupted] target =>
+                if (target.state.paused()) { ctx.record_work(source.func, .resumption); }
+                guard pass.run(ctx, resolution, requests, decl, item, target, uses, reads, wait) is .some(issue)
+                    else { return true; }
+                // 在回调内驻留诊断码，借用的字节不随结果离开本次调用。
+                interrupted$.set(failure(ctx, issue));
+                false
+            }, item) catch problem {
+                return .interrupted(.failed(problem.location, syntax.spelling(ctx, "invalid_sema")));
+            };
+        if (!complete) {
+            _ reason = interrupted$.some();
+            if reason is .waiting(demand) {
+                if demand.local && frame.state.invalid_region(ctx, source) is .some(site) {
+                    return .interrupted(.failed(site, syntax.spelling(ctx, "invalid_nested_function")));
+                }
+                if (demand.local) { self.local_layout = demand.symbol; }
+                if (demand.local || frame.state.paused()) { self.saved.add(frame); }
+            }
+            return .interrupted(reason);
+        }
+        // 判别值以实际整数类型结束求值，初始签名只提供符号和预期类型。
+        ir.Attribute? expected = if decl.method.evaluation == syntax.Evaluation.discriminant {
+            null
+        } else { decl.signature };
+        _ symbol = func.symbol(ctx, decl.signature)$.some();
+        if verify_functions(ctx, source, symbol, expected, frame.body$.ref(), frame.state$.ref())
+            is .some(issue) { return .interrupted(failure(ctx, issue)); }
+        // 取消检查和结果封装由持有正文的协程完成。外层只转交最终结果。
+        coroutine.check_cancelled();
+        return .ready(frame);
+    }
+
+    /// 正文首次进入前固定语法和声明签名。类型名在解析时记录。恢复时仍须以原凭据提交。
+    Bool begin_inputs(
+        Self&! self, ir.Context& ctx, sema.Resolution& resolution, syntax.FunctionOps ops,
+        ir.Body& item, ir.Symbol symbol, sema.signatures.Declaration decl
+    ) {
+        _ key = resolution.ops.syntax_key(ctx, symbol);
+        guard ctx.shared.read(key, key) is .some(syntax_read) else { return false; }
+        self.inputs.add(syntax_read);
+        // 选择表达式的临时签名由该语法直接构造，没有独立的声明请求。
+        if (item.name(item.root()) != ops.computed_alias) {
+            guard ctx.shared.read(resolution.ops.signature_key(ctx, symbol)) is .some(read)
+                && read.value == decl.signature else { return false; }
+            self.inputs.add(read);
+        }
+        return true;
+    }
+
+    /// 签名就绪后短暂查询已提交索引。转换期间可以挂起，不持有发布表的独占访问权。
+    @life()
+    public async Outcome compute(
+        Self&! self, ir.Context& ctx, sema.Resolution& resolution, sema.signatures.Requests& requests,
+        sema.functions.FunctionPass& pass, func.Ops source, ir.Body& item, Bool only,
+        Fn<async Bool, ir.Symbol> committed, Tickets& producers,
+        (ir.RequestAttempt, ir.Location)? parent = null, Bool speculative = false, Fn<Void>&? before_wait = null
+    ) {
+        ir.RequestAttempt? caller = if parent is .some(owner, _) { owner } else { null };
+        if (self.signature == null) {
+            ir.RequestInput wait = { [ctx, caller, speculative, before_wait] key =>
+                observe_signature(ctx, key, caller, speculative, before_wait)
+            };
+            self.signature = try resolve_item(ctx, resolution, requests, pass.syntax, item, self.uses$.mut_ref(),
+                self.inputs$.mut_ref(), !only, wait$.ref()) catch issue { return .interrupted(failure(ctx, issue)); };
+        }
+        if (only) { return .skip; }
+        guard self.signature is .some(decl) else { return .skip; }
+        if (decl.method.evaluation == syntax.Evaluation.storage && decl.method.external()) { return .skip; }
+        _ symbol = func.symbol(ctx, decl.signature)$.some();
+        if (committed(symbol)) { return .skip; }
+        if (self.ticket == null && decl.method.container == null
+            && decl.method.form == .definition && decl.generic == null) {
+            _ key = resolution.ops.body_key(ctx, symbol);
+            ir.RequestAttempt? released! = null;
+            _ claim = if speculative { ctx.shared.try_request(key) }
+                else { ctx.shared.request(key, caller, released$.mut_ref(), before_wait) };
+            if claim is .busy { return .busy; }
+            if claim is .cycle && parent is .some(_, site) {
+                return .interrupted(.failed(site, syntax.spelling(ctx, "comptime_dependency_cycle")));
+            }
+            if claim is .ready(value) {
+                return if value == decl.signature && committed(symbol) { .skip } else { .stale };
+            }
+            // 空通知可能是本表接收了临时正文，也可能是生产者放弃。由提交处核对实际安装的来源。
+            if released is .some(previous) { return .local(previous); }
+            guard claim is .produce(owner) else { return .stale; }
+            producers.hold(owner);
+            self.ticket = owner;
+        }
+        if (self.inputs.empty() && !self.begin_inputs(ctx, resolution, pass.syntax, item, symbol, decl)) {
+            return .stale;
+        }
+        if self.local_layout is .some(target) {
+            guard ctx.shared.read(resolution.ops.layout_key(ctx, target)) is .some(read) else {
+                return .stale;
+            }
+            read.record(self.inputs$.mut_ref());
+            self.local_layout = null;
+        }
+        // 具名布局由实际读取点登记。等待候选签名所需的布局不属于调用方。
+        ir.RequestAttempt? active = if self.ticket != null { self.ticket } else { caller };
+        ir.RequestInput wait = { [ctx, active, speculative, before_wait] key =>
+            observe_signature(ctx, key, active, speculative, before_wait)
+        };
+        return self.lower(ctx, resolution, requests, pass, source, decl, item, wait$.ref());
+    }
+
+    public Void observe(Self&! self, ir.RequestObservation read) { read.record(self.inputs$.mut_ref()); }
+
+    public ir.Body&? paused_body(self) {
+        if (self.saved.empty()) { return null; }
+        return self.saved.ref_at(0).body$.ref();
+    }
+}
+
+/// 所有权等待者在加载目标也缺少布局时，同时订阅该常量。
+public enum Step: Copyable {
+    check(Int index),
+    validate(ir.Symbol symbol),
+    finished(Submission status),
+    load(ir.Symbol symbol, Int? waiter),
+}
+
+/// 每项工作只携带自身的恢复状态。源码序号仅在本次输入中使用。
+public enum Work: Movable {
+    function(Bool signature_only, Bool direct, Conversion state),
+    dependencies(Dependencies path, Bool calls, ir.Symbol? root),
+    ownership(UInt64? load),
+    constraints(sema.signatures.Constraints round),
+}
+
+public Work function_work(Int index, Bool signature_only, Bool direct = true) {
+    return .function(signature_only, direct, Conversion(index = index));
+}
+
+public Work closure_work(ir.Symbol root) {
+    return .dependencies(Dependencies(), false, root);
+}
+
+/// 同一协调域内，任务只在同步步骤独占定义。调用图在整轮任务汇合后替换。
+public struct Publication: Movable {
+    public sema.applications.CallGraph calls! = sema.applications.CallGraph();
+    // 定义已通过所有权检查，调用图仍待求解。无源码变化的失败重试也要进入约束任务。
+    public Bool needs_constraints! = false;
+    (Int, Int) solved! = (0, 0);
+    // 只保存请求表撤回的定义。末端是当前输入中最早需要验证的声明。
+    public list.ArrayList<Edit> expired! = list.ArrayList<Edit>();
+    public map.WyHashMap<Int, ir.Withdrawn> readers! = map.WyHashMap<Int, ir.Withdrawn>();
+    // 编辑会话的定义可以早于目标检查完成。目标报错或取消时保留定义，禁止交付。
+    public Bool needs_check! = false;
+    // 组凭据随被验证的定义移交，刷新和切换目标都从这里核对。
+    public ir.RequestObservation? group! = null;
+    // 只在部分文件按需加载时保留选根范围。已加载的依赖不会因此成为转储根。
+    public map.WyHashMap<Int, Bool> direct_files! = map.WyHashMap<Int, Bool>();
+    isolation.Isolated<FunctionBatch> data!;
+
+    /// 定义、求值和布局共用发布策略。临时正文只交给本轮遍历。
+    public Bool versioned;
+
+    public init(self, Bool versioned = true) {
+        self.versioned = versioned;
+        self.data = isolation.Isolated<FunctionBatch>(FunctionBatch(results = Functions(retain = true)));
+    }
+
+    /// 重新发现声明时撤下旧定义，新检查完成前空表也不代表可交付的结果。
+    public Void discard(Self&! self) {
+        self$.set(Publication(self.versioned));
+        self.needs_check = true;
+    }
+
+    @life(return: action.r)
+    public R access<R>(self, FnOnce<R r, FunctionBatch&! x> action) {
+        return self.data.local<R>({ [action] data => action(data) });
+    }
+
+    public isolation.Access<FunctionBatch> exclusive(Self&! self) { return self.data.exclusive(); }
+
+    /// 目标首次交付时可能还没有组凭据，仍须核对已经求解的调用图。
+    public Bool current(self, ir.Context& ctx) {
+        if self.group is .some(version) { return ctx.shared.current(version); }
+        if self.calls.version is .some(read) { return ctx.shared.current(read); }
+        return true;
+    }
+
+    public Bool pending_semantics(self) {
+        return self.needs_constraints || !self.expired.empty() || !self.readers.empty();
+    }
+
+    public Int len(self) {
+        if (self.needs_check || self.pending_semantics()) { return 0; }
+        return self.access<Int>({ data => data.results.published_count() ?? 0 });
+    }
+
+    /// 发现时的求值根不属于目标。只有已提交的正文才能在目标读取时取得新位置。
+    public Bool begin_target(Self&! self, ir.Context& ctx, Bool retain, Stage mode, Int first = 0) {
+        _ access! = self.exclusive();
+        FunctionBatch&! batch = access.value();
+        if (!batch.settled()) { return false; }
+        batch.results.retain = retain;
+        if (batch.results.order.len() == first) { return true; }
+        batch.checks = FunctionChecks();
+        if (mode == .resolution || mode == .signatures) {
+            batch.results = Functions(retain = retain);
+            return true;
+        }
+        // 发现时局部区域排在所属声明之前。逆序取出，按最外层定义保留组内的相对顺序。
+        Functions&! results = batch.results$.mut_ref();
+        if (first == 0) { results.loaded.clear(); }
+        while results.order.len() > first {
+            _ key = results.order.pop();
+            if (first > 0) { results.loaded.remove(key); }
+            ir.Symbol owner! = ir.Symbol(index = key);
+            while ctx.scope(owner) is .some(parent) && results.unselected.has(parent.index) { owner = parent; }
+            if owner.index != key {
+                results.unselected.get_mut(owner.index)$.some().add(key);
+            } else {
+                guard results.items.get(key) is .some(item)
+                    && (item.version != null || item.ticket != null && item.standalone) else {
+                    results.items.remove(key);
+                    continue;
+                }
+            }
+            results.unselected.set(key, list.ArrayList<Int>());
+        }
+        return true;
+    }
+
+    /// 退出发现范围的求值根没有可查找的声明头，随语法撤回正文、局部区域与调用贡献。
+    public async Bool withdraw_roots(Self&! self, convert.Pipeline& p, ir.Symbol[]& roots) {
+        _ ctx = p.ctx$.ref();
+        _ keys! = list.ArrayList<ir.Attribute>();
+        for symbol in roots { keys.add(p.resolution.ops.syntax_key(ctx, symbol)); }
+        return p.resolution.update(ctx, keys.slice(), { [ref! self, roots] =>
+            _ access! = self.exclusive();
+            Functions&! results = access.value().results$.mut_ref();
+            for symbol in roots {
+                guard results.unselected.take(symbol.index) is .some(children) else { return false; }
+                for key in children.slice() {
+                    results.unselected.remove(key);
+                    results.items.remove(key);
+                }
+                results.items.remove(symbol.index);
+            }
+            true
+        });
+    }
+
+    public Bool committed(self, ir.Symbol symbol) {
+        return self.access<Bool>({ [symbol] data => data.committed(symbol) });
+    }
+
+    /// 具名初值可以按声明装入。局部初值没有声明槽，只能请求已独立提交且仍有效的区域。
+    public ir.Location? initializer_site(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, ir.Symbol symbol
+    ) {
+        if requests.symbols_view().header(symbol) is .some(header) {
+            return if header.method.evaluation == syntax.Evaluation.constant { header.location } else { null };
+        }
+        _ ctx = p.ctx$.ref();
+        _ key = p.resolution.ops.body_key(ctx, symbol);
+        return self.access<ir.Location?>({ [ctx, key, symbol] data =>
+            guard data.committed(symbol) && data.results.items.get(symbol.index) is .some(item)
+                && item.nested && item.evaluation != null && item.version is .some(read)
+                && read.key() == key && ctx.shared.current(read) else { return null; }
+            item.body.location(item.body.root())
+        });
+    }
+
+    /// 先核对写入类型的布局，再按当前声明预留位置。发现阶段的求值根追加在这个区间之后。
+    public Int? prepare_slots(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, syntax.FunctionOps ops,
+        syntax.Files& input, list.ArrayList<Edit>&! changed
+    ) {
+        if (!self.validate_inputs(p, requests)) { return null; }
+        return self.access<Int?>({ [p, requests, ops, input, changed] data =>
+            if !data.independent() || data.replacing()
+                || !data.results.begin_revision(p, requests, ops, input, changed) { return null; }
+            data.results.len()
+        });
+    }
+
+    public Bool queue_proofs(self, convert.Pipeline& p, Edit[]& edits) {
+        return self.access<Bool>({ [p, edits] data =>
+            data.results.queue_proofs(p, data.checks$.mut_ref(), edits)
+        });
+    }
+
+    /// 先撤回将被替换的定义，再允许同批读取者进入转换。等待期间不持有定义的写权限。
+    public async Bool begin_revision(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, Edit[]& edits,
+        ir.Symbol[]&? syntax_changes = null
+    ) {
+        _ changed! = list.ArrayList<ir.Attribute>();
+        if syntax_changes is .some(symbols) {
+            for symbol in symbols { changed.add(p.resolution.ops.syntax_key(p.ctx$.ref(), symbol)); }
+        }
+        {
+            _ batch! = self.exclusive();
+            if (!batch.value().reserve(p, requests, edits, changed$.mut_ref())) { return false; }
+        }
+        return self.validate_constraints(p) && self.invalidate_checks(p, requests, changed.slice());
+    }
+
+    /// 失效键仍关闭时同步撤回声明图中的签名。同批候选随后可以按需请求新类型。
+    async Bool invalidate_checks(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, ir.Attribute[]& changed
+    ) {
+        if (changed.length == 0) { return true; }
+        _ ctx = p.ctx$.ref();
+        _ ops = p.resolution.ops;
+        _ signatures! = list.ArrayList<ir.Symbol>();
+        _ expired! = list.ArrayList<ir.Symbol>();
+        _ prior! = list.ArrayList<ir.Withdrawn>();
+        Bool ready! = true;
+        if !p.ctx.shared.update(changed, { published => true }, {
+            [ctx, ops, p, requests, ref! signatures, ref! expired, ref! ready] keys =>
+            for key in keys {
+                if ops.signature_symbol(ctx, key) is .some(signature) { signatures.add(signature); continue; }
+                if ops.body_symbol(ctx, key) is .some(symbol) { expired.add(symbol); }
+            }
+            if (!signatures.empty()) {
+                ready$.set(requests.reopen_signatures(ctx, p.resolution$.ref(), signatures.slice()));
+            }
+        }, prior$.mut_ref()) { return false; }
+        if (!ready) { return false; }
+        // 签名自身不要求加载正文。已经装入的定义必须随签名失效，直接修改项已在关闭前移出。
+        if !signatures.empty() && !self.access<Bool>({ [ctx, ref signatures] data =>
+            for symbol in signatures.slice() {
+                guard data.results.items.get(symbol.index) is .some(item) else { continue; }
+                guard item.version is .some(version) && !ctx.shared.current(version) else { return false; }
+            }
+            true
+        }) { return false; }
+        while !prior.empty() {
+            _ row = prior.pop();
+            self.readers.set(row.result.key().index, row);
+        }
+        Bool compact! = false;
+        for symbol in expired.slice() {
+            guard requests.symbols_view().header(symbol) is .some(header) else {
+                // 先行提交的局部初值没有独立声明槽，下一次由所属正文重新产生。
+                _ key = ops.body_key(ctx, symbol);
+                if !self.access<Bool>({ [ctx, key, symbol] data =>
+                    guard data.independent() && data.results.loaded.take(symbol.index) is .some(slot)
+                        && data.results.remove_definition(slot) is .some(item) && item.nested && item.evaluation != null
+                        && item.version is .some(old) && old.key() == key else { return false; }
+                    !ctx.shared.current(old)
+                }) { return false; }
+                self.readers.remove(key.index);
+                compact = true;
+                continue;
+            }
+            self.expired.add(Edit(input = header.input, symbol = symbol));
+        }
+        if (compact) { self.access<Void>({ data => data.compact_regions(); }); }
+        if self.calls.version is .some(read) && !p.ctx.shared.current(read) {
+            self.calls.version = null;
+            self.needs_constraints = true;
+        }
+        return !self.readers.empty() || self.validate_inputs(p, requests);
+    }
+
+    /// 跳过已撤回的直接编辑和已由其他请求补齐的定义。保留下一项供本轮验证。
+    public Edit? next_expired(Self&! self, ir.Context& ctx) {
+        while !self.expired.empty() {
+            _ edit = self.expired.last();
+            _ symbol = edit.symbol;
+            if self.access<Bool>({ [symbol, ctx] data =>
+                guard data.results.items.get(symbol.index) is .some(item) && item.version is .some(read)
+                    else { return false; }
+                !ctx.shared.current(read)
+            }) { return edit; }
+            self.expired.pop();
+        }
+        return null;
+    }
+
+    /// 重新验证只更换输入版本。正文和读取该正文的旧凭据必须仍然配对。
+    public Bool revalidate(
+        self, convert.Pipeline& p, ir.Symbol symbol, ir.RequestObservation previous, ir.RequestObservation[]& inputs
+    ) {
+        return self.access<Bool>({ [p, symbol, previous, inputs] data =>
+            _ ctx = p.ctx$.ref();
+            guard data.results.items.get(symbol.index) is .some(item)
+                && item.version is .some(old) && old.same_version(previous)
+                && data.results.loaded.get(symbol.index) is .some(position) else { return false; }
+            // 撤回正文时已拆掉旧反向边。公开证明还在表内，也可能只是留待本轮比较。
+            Int end! = inputs.length;
+            while end > 0 && p.resolution.ops.proof_symbol(ctx, inputs[end - 1].key()) is .some(provider) {
+                if (!data.proved(p, provider)) { return false; }
+                end -= 1;
+            }
+            _ slot = position$.get();
+            _ count = item.regions;
+            guard data.results.shared_regions(slot, count, old)
+                && ctx.shared.try_request(old.key()) is .produce(ticket) else { return false; }
+            guard ctx.shared.publish(ticket, old.value, inputs, revalidate = true) is .some(version)
+                else { ctx.shared.finish(ticket, null); return false; }
+            data.results.accept_check(symbol.index, version);
+            for Int i in (slot - count)..slot {
+                data.results.items.get_mut(data.results.order.get(i))$.some().version = version;
+            }
+            true
+        });
+    }
+
+    /// 读者可能重新请求布局。所有定义就绪后，才按本轮实际装入的依赖确定交付顺序。
+    public Bool validate_inputs(self, convert.Pipeline& p, sema.signatures.Requests& requests) {
+        if (!p.resolution.validate_types(p.ctx$.ref())) { return false; }
+        _ complete = self.expired.empty() && self.readers.empty();
+        return self.access<Bool>({ [p, requests, complete] data =>
+            _ shared = p.ctx.shared$.ref();
+            for Int i in 0..data.results.declaration_inputs.len() {
+                _ read = data.results.declaration_inputs.get(i);
+                if (shared.current(read)) { continue; }
+                guard shared.read(read.key()) is .some(fresh) && fresh.value == read.value else { return false; }
+                data.results.declaration_inputs.set(i, fresh);
+            }
+            !complete || data.replacing() || !data.results.reorder || data.results.finish_order(p, requests)
+        });
+    }
+
+    public Bool publish_checks(
+        Self&! self, convert.Pipeline& p, Int entry, Bool complete, Int missing,
+        list.ArrayList<ir.RequestObservation> inputs
+    ) {
+        if (!self.expired.empty() || !self.readers.empty()) { return false; }
+        _ key = p.resolution.ops.group_key(p.ctx$.ref(), entry);
+        _ constraints = self.calls.version;
+        _ version = self.access<ir.RequestObservation?>({ [p, key, missing, constraints, inputs, complete] data =>
+            if (!data.settled(missing)) { return null; }
+            if (data.results.published_count() == null && (complete || !data.independent())) { return null; }
+            data.results.publish_checks(p, key, data.checks$.ref(), constraints, inputs)
+        });
+        if (version == null) { return false; }
+        self.group = version;
+        self.needs_check = !complete;
+        return true;
+    }
+
+    public Step next(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests,
+        diagnostic.DiagnosticStore&! diagnostics, Work&! work
+    ) {
+        return self.access<Step>({ [p, requests, diagnostics, work] data =>
+            _ step = data.next(p, requests, diagnostics, work);
+            if step is .finished(_) {
+                if FunctionBatch.suspended_slot(work) is .some(slot) { data.abandon_load(slot); }
+            }
+            step
+        });
+    }
+
+    /// 新定义先检查依赖。已就绪的任务独占一份函数体，验证完成后再唤醒依赖者。
+    public async Bool check_one(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests,
+        diagnostic.DiagnosticStore&! diagnostics, Int index, Int remaining = 0
+    ) {
+        _ after! = ir.RequestNotifications();
+        _ claimed! = self.access<Function?>({ [p, requests, index, remaining, ref! after] data =>
+            if (remaining > 0 && data.defer_ownership(p, requests, index, after)) {
+                if (remaining == 1) { data.checks.checking -= 1; }
+                return null;
+            }
+            return data.results.take(index);
+        });
+        guard claimed$.move() is .some(ready) else { after.send(); return true; }
+        _ item! = ready;
+        _ contracts! = ownership.regions.Contracts();
+        _ local! = diagnostic.DiagnosticStore();
+        _ ok = try ir.PassManager.run_on<Function>(p.ctx$.ref(), item$.mut_ref(), Function.view,
+            p.source.func, p.source.func, { [p, requests, ref! local, ref self, ref! contracts] target =>
+                check_ownership(p, target, requests, local, self, contracts)
+            }) catch issue {
+                report(local$.mut_ref(), issue.location, "invalid_ownership", "invalid ownership IR")
+            };
+        _ track = self.versioned;
+        _ accepted = self.access<Bool>({
+            [p, requests, index, item, contracts, ok, local, diagnostics, track, remaining, ref! after] data =>
+            _ symbol = func.symbol(p.ctx$.ref(), item.body.attrs(item.body.root())[0])$.some();
+            if (!ok) {
+                if (remaining > 0) { data.checks.checking -= 1; }
+                data.checks.unpublished.remove(symbol.index);
+                data.results.loaded.remove(symbol.index);
+                if (item.borrowed_default) { data.results.originals.remove(symbol.index); }
+                // 失败的正文已从表中移出，不能再把空槽当作已完成的根交给依赖遍历。
+                diagnostics.append(local);
+                return false;
+            }
+            _ installed = data.finish_ownership(p, requests, index, item, contracts$.ref(), diagnostics,
+                track, remaining, after);
+            if (remaining > 0 && (!installed || remaining == 1)) { data.checks.checking -= 1; }
+            installed
+        });
+        after.send();
+        return accepted;
+    }
+
+    /// 所有候选和已有读取者完成所有权检查后，提交本轮依赖。
+    public async Revision finish_revision(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
+        diagnostic.DiagnosticStore&! diagnostics, Edit[]& edits
+    ) {
+        _ changed! = list.ArrayList<ir.Attribute>();
+        {
+            _ batch! = self.exclusive();
+            _ local! = diagnostic.DiagnosticStore();
+            if (!batch.value().review_changes(p, requests, edits, changed$.mut_ref(),
+                local$.mut_ref())) {
+                if (!local.empty()) {
+                    diagnostics.append(local);
+                    return .failed;
+                }
+                return .rebuild;
+            }
+        }
+        if (!self.invalidate_checks(p, requests, changed.slice())) { return .rebuild; }
+        return .installed(edits.length);
+    }
+
+    public ir.RequestObservation? read_check(self, convert.Pipeline& p, ir.Symbol symbol) {
+        _ issue = self.versioned;
+        return self.access<ir.RequestObservation?>({ [p, symbol, issue] data =>
+            data.results.ensure_check(p, symbol, issue)
+        });
+    }
+
+    /// 已就绪的布局不经过等待路径。声明直接读取时也必须登记，以便在编辑后复核。
+    public Void observe_declaration(self, ir.RequestObservation read) {
+        self.access<Void>({ [read] data => read.record(data.results.declaration_inputs$.mut_ref()); });
+    }
+
+    public Void published(self, ir.Symbol symbol) {
+        self.access<Void>({ [symbol] data => data.published(symbol); });
+    }
+
+    /// 同批只读已提交的索引。回收全部工作域任务后，调用方按源码顺序从尾部取出结果。
+    @life()
+    public async list.ArrayList<Converted> batch(
+        self, ir.Context& ctx, sema.Resolution& resolution, sema.signatures.Requests& requests,
+        sema.functions.FunctionPass& pass, func.Ops source, syntax.Files& input, Int first, Int end,
+        Tickets& producers
+    ) {
+        return Self.dispatch(ctx, resolution, requests, pass, source, input, self.data.handle(),
+            first, end, producers);
+    }
+
+    @life()
+    async Converted convert_one(
+        ir.Context& ctx, sema.Resolution& resolution, sema.signatures.Requests& requests,
+        sema.functions.FunctionPass& pass, func.Ops source, ir.Body& item,
+        isolation.Handle<FunctionBatch> output, Int index, Tickets& producers
+    ) {
+        _ state! = Conversion(index = index);
+        _ outcome = state.compute(ctx, resolution, requests, pass, source, item, false,
+            { [output] symbol =>
+                output.with_mut<Bool>({ [symbol] data => data.committed(symbol) })
+            }, producers, speculative = true);
+        // 预启动不能等待可能反向请求同批后项的生产者。先归还有效认领，汇合后按普通请求接管。
+        _ result! = Converted(state = state, outcome = outcome);
+        if result.outcome$.ref() is .interrupted(.waiting(task)) && task.signature {
+            if (result.state.ticket == null) { result.outcome = .busy; }
+            else { result.release(ctx.shared$.ref()); }
+        }
+        return result;
+    }
+
+    /// 每组至多四项。先启动同域任务，逆序回收。只有组的调用者持有结果数组。
+    async Void group(
+        ir.Context& ctx, sema.Resolution& resolution, sema.signatures.Requests& requests,
+        sema.functions.FunctionPass& pass, func.Ops source, syntax.Files& input,
+        isolation.Handle<FunctionBatch> output, Int first, Int end, list.ArrayList<Converted>&! results,
+        Tickets& producers
+    ) {
+        if (first + 1 == end) {
+            _ converted = Self.convert_one(ctx, resolution, requests, pass, source, input.ref_at(first),
+                output, first, producers);
+            results.add(converted);
+            return;
+        }
+        Task<Converted> head = Task { [ctx, resolution, requests, pass, source, input, output, first, producers] =>
+            Self.convert_one(ctx, resolution, requests, pass, source, input.ref_at(first), output, first, producers)
+        };
+        Self.group(ctx, resolution, requests, pass, source, input, output, first + 1, end, results, producers);
+        _ converted = head.await();
+        results.add(converted);
+    }
+
+    @life()
+    async list.ArrayList<Converted> dispatch(
+        ir.Context& ctx, sema.Resolution& resolution, sema.signatures.Requests& requests,
+        sema.functions.FunctionPass& pass, func.Ops source, syntax.Files& input,
+        isolation.Handle<FunctionBatch> output, Int first, Int end,
+        Tickets& producers
+    ) {
+        _ count = end - first;
+        _ results! = list.ArrayList<Converted>(count);
+        if (count == 0) { return results; }
+        if (count == 1) {
+            Self.group(ctx, resolution, requests, pass, source, input, output, first, end,
+                results$.mut_ref(), producers);
+            return results;
+        }
+        _ middle = first + count / 2;
+        Task<list.ArrayList<Converted>> worker = Task(domain = domains.conversion) {
+            [ctx, resolution, requests, pass, source, input, output, first, middle, producers] =>
+            _ earlier! = list.ArrayList<Converted>(middle - first);
+            Self.group(ctx, resolution, requests, pass, source, input, output, first, middle,
+                earlier$.mut_ref(), producers);
+            earlier
+        };
+        // 先放后半组，追加前半组后从尾部按源码顺序弹出。
+        Self.group(ctx, resolution, requests, pass, source, input, output, middle, end, results$.mut_ref(), producers);
+        _ earlier = worker.await();
+        results.append_all(earlier);
+        return results;
+    }
+
+    /// 约束闭合后按最终调用图复核实例。
+    public Bool finish(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        _ access! = self.data.exclusive();
+        return access.value().finish(p, requests, self.calls$.ref(), diagnostics);
+    }
+
+    /// 部分成功也会替换调用。保留本轮定义前撤回基于旧贡献求解的版本。
+    public async Bool validate_constraints(Self&! self, convert.Pipeline& p) {
+        _ state = p.resolution.check_state();
+        // 只改模板写入或新增扩展调用点时，约束条数可以不变。
+        if self.solved[0] == state[0] && self.solved[1] == state[1]
+            && !self.access<Bool>({ data => data.results.instance_review == .pending }) { return true; }
+        return self.begin_constraints(p);
+    }
+
+    /// 求解前撤回旧图，失败或等待取消也不能继续使用旧凭据。
+    public async Bool begin_constraints(Self&! self, convert.Pipeline& p) {
+        self.needs_constraints = true;
+        if (!self.calls.sites.empty()) {
+            p.resolution.withdraw_selections(p.ctx$.ref());
+        }
+        _ previous = self.calls.version;
+        self.calls = sema.applications.CallGraph();
+        if previous is .some(old) {
+            ir.Attribute[1] changed = [old.value];
+            if (!p.ctx.shared.update(changed[..], { => true })) { return false; }
+        }
+        return true;
+    }
+
+    /// 调用图只保留一个检查凭据。未完成的调用选择只属于本次工作项。
+    public Bool finish_constraints(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.signatures.Constraints round
+    ) {
+        _ shared = p.ctx.shared$.ref();
+        ir.RequestObservation? check! = null;
+        if (self.versioned && !round.inputs.empty()) {
+            _ entry = requests.symbols_view().file_at(0)$.some();
+            _ key = p.resolution.ops.constraint_key(p.ctx$.ref(), entry);
+            guard shared.try_request(key) is .produce(ticket) else { return false; }
+            guard shared.publish(ticket, key, round.inputs.slice()) is .some(version)
+                else { shared.finish(ticket, null); return false; }
+            check = version;
+        }
+        self.calls = round.finish();
+        self.calls.version = check;
+        self.solved = p.resolution.check_state();
+        self.needs_constraints = false;
+        return true;
+    }
+}
+
+/// 只有复用条件不成立时才能重新收集声明。失效的提交必须结束本轮，等待新输入。
+public enum Revision: Copyable, Sendable {
+    installed(Int count),
+    rebuild,
+    failed,
+}
+
+/// 语法位置决定直接转换的遍历顺序，声明符号在区域增删和失败重试期间保持不变。
+public struct Edit: Copyable {
+    public Int input;
+    public ir.Symbol symbol;
+}
+
+/// 按需验证不维护源码顺序。只在合批、验收或重试前按位置整理将要处理的定义。
+public Void order_edits(list.ArrayList<Edit>&! edits) {
+    Int gap! = 1;
+    while gap < edits.len() / 3 { gap = gap * 3 + 1; }
+    while gap > 0 {
+        for Int i in gap..edits.len() {
+            Int j! = i;
+            while j >= gap && edits.get(j - gap).input > edits.get(j).input {
+                edits.swap(j - gap, j);
+                j -= gap;
+            }
+        }
+        gap /= 3;
+    }
+}
+
+/// 模板修改需要重新检查当前实例。通过后仍须在实例集合变化时复核。
+enum InstanceReview: Copyable { none, pending, retained }
+
+/// 正文按声明符号存储。顺序表记录本轮访问次序，工作域只借用已发布的反向索引。
+public struct Functions: Movable {
+    public Bool retain!;
+    list.ArrayList<Int> order! = list.ArrayList<Int>();
+    map.WyHashMap<Int, Function> items! = map.WyHashMap<Int, Function>();
+    map.WyHashMap<Int, Int> loaded! = map.WyHashMap<Int, Int>();
+    // 已检查但不在当前目标内的定义。只记录符号，所属声明同时保存需要随它交付的区域。
+    map.WyHashMap<Int, list.ArrayList<Int>> unselected! = map.WyHashMap<Int, list.ArrayList<Int>>();
+
+    // 来源证明与定义同时发布。
+    ownership.initializers.Sources sources! = ownership.initializers.Sources();
+    ownership.regions.Receivers receivers! = ownership.regions.Receivers();
+    InstanceReview instance_review! = .none;
+    // 借用默认值需要清理插入前的正文。结构变化时保留原件，供后续新实例展开。
+    map.WyHashMap<Int, ir.Body> originals! = map.WyHashMap<Int, ir.Body>();
+    // 已独立发布的定义可改变按需可达性。即使后项失败，下一次交付前仍要核对目标闭包。
+    Bool reorder! = false;
+    // 没有独立正文的声明直接读取的布局和签名。
+    list.ArrayList<ir.RequestObservation> declaration_inputs! = list.ArrayList<ir.RequestObservation>();
+
+    /// 只接收随所属声明一起发布的区域。单独交付的局部初值有自己的发布键。
+    Bool shared_regions(self, Int slot, Int count, ir.RequestObservation version) {
+        if (slot < count) { return false; }
+        for Int i in (slot - count)..slot {
+            guard self.at(i) is .some(child) && child.version is .some(read) && read.same_version(version)
+                else { return false; }
+        }
+        return true;
+    }
+
+    /// 调用者已取出声明位置。只撤下与该定义共用一次提交的区域，独立版本按自己的读取失效。
+    Function? remove_definition(Self&! self, Int slot) {
+        guard self.items.take(self.order.get(slot)) is .some(item) else { return null; }
+        if (item.regions == 0) { return item; }
+        guard item.version is .some(version) && self.shared_regions(slot, item.regions, version)
+            else { return null; }
+        for Int i in (slot - item.regions)..slot {
+            _ child = self.order.get(i);
+            self.items.remove(child);
+            self.loaded.remove(child);
+        }
+        return item;
+    }
+
+    /// 等待与实际读取使用同一份结论。正在替换或复核的方法不能回退到上一次的证明。
+    Bool? receiver_fields(self, ir.Symbol symbol, FunctionChecks& updates) {
+        if updates.receivers.fields(symbol) is .some(fields) { return fields; }
+        if (updates.pending_proof(symbol)) { return null; }
+        return self.receivers.fields(symbol);
+    }
+
+    public Void accept_check(Self&! self, Int key, ir.RequestObservation version) {
+        self.items.get_mut(key)$.some().accept_check(version);
+    }
+
+    /// 只发布本轮新读取，未改定义沿用原凭据。失败后保留的旧证明只用于下一轮比较。
+    ir.RequestObservation? publish_checks(
+        Self&! self, convert.Pipeline& p, ir.Attribute group, FunctionChecks& pending,
+        ir.RequestObservation? constraints, list.ArrayList<ir.RequestObservation> checks!
+    ) {
+        if constraints is .some(read) { checks.add(read); }
+        if (!p.resolution.validate_types(p.ctx$.ref(), checks$.mut_ref())) { return null; }
+        for read in self.declaration_inputs.slice() { read.record(checks$.mut_ref()); }
+        self.instance_review = .none;
+        for key in self.order.slice() {
+            if pending.previous.get(key) is .some(old) {
+                for proof in old.proofs() { checks.add(proof); }
+                continue;
+            }
+            _ symbol = ir.Symbol(index = key);
+            // 结构编辑可在新声明首次成功前失败。部分凭据只覆盖已提交的定义。
+            guard self.items.get_mut(key) is .some(item) else { continue; }
+            if (item.generic && item.review(p.resolution$.ref(), symbol)) { self.instance_review = .retained; }
+            if (!item.proofs.empty() || !item.reads.empty()) {
+                guard item.check_version(p, symbol) is .some(check) else { return null; }
+                item.accept_check(check);
+            }
+            if item.version is .some(version) { checks.add(version); }
+        }
+        _ shared = p.ctx.shared$.ref();
+        guard shared.try_request(group) is .produce(ticket) else { return null; }
+        guard shared.publish(ticket, group, checks.slice()) is .some(version)
+            else { shared.finish(ticket, null); return null; }
+        return version;
+    }
+
+    /// 交付遍历只认当前目标的位置。独立求值可以直接读取已检查的其他定义。
+    Bool known(self, ir.Symbol symbol, Bool evaluating) {
+        return self.loaded.has(symbol.index) || evaluating && self.unselected.has(symbol.index);
+    }
+
+    /// 布局可能先装入后面的声明和方法。直接声明按输入排列，按需定义按同一组根的可达顺序排列。
+    Bool finish_order(Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests) {
+        if (self.published_count() == null) { return false; }
+        _ names = requests.symbols_view();
+        _ headers = names.function_headers();
+        Bool declarations! = self.len() <= headers.length;
+        Bool aligned! = true;
+        Int previous! = -1;
+        if (declarations) {
+            for key in self.order.slice() {
+                guard names.header(ir.Symbol(index = key)) is .some(header) else { declarations = false; break; }
+                if (!self.items.get(key)$.some().direct) { previous = headers.length; continue; }
+                if (header.index <= previous) { aligned = false; }
+                previous = header.index;
+            }
+        }
+        if (!self.reorder && (aligned || !declarations)) { return true; }
+        _ order! = list.ArrayList<Int>(self.len());
+        if (declarations && !aligned) {
+            for header in headers {
+                _ key = header.symbol.index;
+                if self.loaded.has(key) && self.items.get(key) is .some(item) && item.direct { order.add(key); }
+            }
+        } else {
+            for key in self.order.slice() {
+                if (self.items.get(key)$.some().direct) { order.add(key); }
+            }
+        }
+        _ complete = order.len() == self.len();
+        if (self.reorder || !complete) {
+            _ path! = Dependencies();
+            // 定向请求可跳过普通调用，也可由方言动态装入定义。静态闭包不完整时保留本轮实际顺序。
+            // 旧依赖已经变化时则必须重新确认可达性，不能据旧顺序继续交付。
+            if (self.dependency(p, requests, path$.mut_ref(), null, true, order.slice()) != null) {
+                return !self.reorder;
+            }
+            for symbol in path.closure.slice() {
+                if (!self.items.get(symbol.index)$.some().direct) { order.add(symbol.index); }
+            }
+            if (order.len() != self.len()) { return !self.reorder; }
+        }
+        if (!declarations) {
+            // 按需装入时签名表也包含未选中的声明。按实际目标恢复区域顺序，不能通过项数推断。
+            _ ordered! = list.ArrayList<Int>(self.len());
+            if (!self.region_order(p, requests, ordered$.mut_ref(), order.slice())) { return false; }
+            order = ordered;
+        }
+        self.order = order;
+        for Int i in 0..self.len() { self.loaded.set(self.order.get(i), i); }
+        self.reorder = false;
+        return true;
+    }
+
+    /// 语法位置来自本轮输入，发布位置由定义身份决定。
+    public Bool select_edits(
+        self, ir.Symbol[]& symbols, Int[]& positions, Edit[]& pending, list.ArrayList<Edit>&! edits
+    ) {
+        if (!self.retain || !edits.empty() || symbols.length != positions.length) { return false; }
+        Int next! = 0;
+        for Int i in 0..symbols.length {
+            while next < pending.length && pending[next].input < positions[i] {
+                edits.add(pending[next]);
+                next += 1;
+            }
+            if (next < pending.length && pending[next].input == positions[i]) {
+                if (pending[next].symbol != symbols[i]) { return false; }
+                edits.add(pending[next]);
+                next += 1;
+                continue;
+            }
+            if (!self.loaded.has(symbols[i].index)) { return false; }
+            edits.add(Edit(input = positions[i], symbol = symbols[i]));
+        }
+        for Int i in next..pending.length { edits.add(pending[i]); }
+        return true;
+    }
+
+    /// 复核不重新转换函数。中间定义重新推导的证明只进入本轮结果。
+    Submission review_user(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, FunctionChecks&! updates,
+        ir.Symbol symbol
+    ) {
+        _ item = self.items.get(symbol.index)$.some();
+        guard item.direct && item.isolated && !item.generic && item.loans.empty()
+            && requests.symbols_view().header(symbol) is .some(header) else { return .rebuild; }
+        _ body = item.body$.ref();
+        _ signature = body.attrs(body.root())[0];
+        _ constructor = item.constructor;
+        ir.Value? dest = if constructor { body.argument(body.block(0), 0) } else { null };
+        _ contracts! = ownership.regions.Contracts();
+        contracts.record_proofs = true;
+        _ local! = diagnostic.DiagnosticStore();
+        ownership.loans.Issue? pending! = null;
+        if !check_sources(p, item, body, requests, local$.mut_ref(), self,
+            contracts$.mut_ref(), dest, updates$.ref(), item.positions$.ref(), delayed = pending$.mut_ref()) {
+            // 首次借用检查先于默认值展开。省略实参的调用也可在这里报告独立错误。
+            if !p.resolution.with_declarations<Bool>({ [symbol] data => data.defaults.replaceable(symbol) })
+                || header.input < 0 || !updates.diagnose(p.ctx$.ref(), local$.ref()) { return .rebuild; }
+            return .failed;
+        }
+        // 依赖具体数组长度的诊断须留到绑定实例后裁决。
+        if (pending != null) { return .rebuild; }
+        if (constructor) {
+            updates.sources.publish(p.ctx$.ref(), signature, contracts$.ref());
+            if (!self.sources.agrees(updates.sources$.ref(), symbol)
+                && !updates.propagate(p, self, symbol)) { return .rebuild; }
+        } else if self.receivers.ready(symbol) {
+            updates.receivers.publish(symbol, contracts.fields_only(signature));
+            if (!self.receivers.agrees(updates.receivers$.ref(), symbol)
+                && !updates.propagate(p, self, symbol)) { return .rebuild; }
+        }
+        updates.rechecked.add(symbol);
+        self.items.get_mut(symbol.index)$.some().proofs = contracts.proofs.take();
+        return .submitted;
+    }
+
+    /// 反向边只归请求表。发现阶段把未改正文加入工作队列，随后只通知正在等待的直接读取者。
+    Bool readers(
+        self, convert.Pipeline& p, FunctionChecks&! updates, ir.Symbol symbol, Bool changed, Bool discover
+    ) {
+        _ ctx = p.ctx$.ref();
+        _ r = p.resolution$.ref();
+        guard ctx.shared.read(r.ops.proof_key(ctx, symbol)) is .some(read) else { return true; }
+        _ users! = list.ArrayList<ir.Attribute>();
+        if (!ctx.shared.related(read, true, users$.mut_ref())) { return false; }
+        for key in users.slice() {
+            guard r.ops.body_symbol(ctx, key) is .some(user) else { return false; }
+            if (updates.previous.has(user.index)) { continue; }
+            if (updates.reviewing.has(user.index)) {
+                if (changed) { updates.reviewing.set(user.index, true); }
+                continue;
+            }
+            guard discover && self.loaded.get(user.index) is .some(slot) else { return false; }
+            updates.reviewing.set(user.index, changed);
+            updates.pending.add(slot$.get());
+            updates.work.add();
+        }
+        return true;
+    }
+
+    /// 编辑项直接按新正文等待。旧正文只入队一次，由所有权队列处理依赖顺序和环。
+    Bool queue_proofs(self, convert.Pipeline& p, FunctionChecks&! updates, Edit[]& edits) {
+        Int cursor! = updates.pending.len();
+        for edit in edits {
+            _ symbol = edit.symbol;
+            if (!self.sources.ready(symbol) && !self.receivers.ready(symbol)) { continue; }
+            _ change = updates.previous.get(symbol.index)$.some().change;
+            if (change == .stable) { continue; }
+            if (self.instance_review != .none || !self.readers(p, updates, symbol, change == .proof, true)) {
+                return false;
+            }
+        }
+        while cursor < updates.pending.len() {
+            _ symbol = ir.Symbol(index = self.order.get(updates.pending.get(cursor)));
+            cursor += 1;
+            if (!self.sources.ready(symbol) && !self.receivers.ready(symbol)) { continue; }
+            if (!self.readers(p, updates, symbol, false, true)) { return false; }
+        }
+        return true;
+    }
+
+    /// 正文发布时先写转换读取，末尾追加所有权检查的证明。单独复核时只替换这段证明。
+    Int proof_start(convert.Pipeline& p, ir.RequestObservation[]& inputs) {
+        Int i! = inputs.length;
+        while i > 0 && p.resolution.ops.proof_symbol(p.ctx$.ref(), inputs[i - 1].key()) != null { i -= 1; }
+        return i;
+    }
+
+    Bool renew_check(Self&! self, convert.Pipeline& p, ir.Symbol symbol) {
+        Function&! item = self.items.get_mut(symbol.index)$.some();
+        guard item.version is .some(version) else { return false; }
+        if (!p.ctx.shared.read_inputs(version, item.reads$.mut_ref())) { return false; }
+        _ start = Self.proof_start(p, item.reads.slice());
+        item.reads.truncate(start);
+        item.version = null;
+        return true;
+    }
+
+    /// 按原槽校验候选。此时读取者尚未全部复核，不能据此推断最终交付顺序。
+    Bool accepts(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, Edit[]& edits, FunctionChecks& updates
+    ) {
+        if (updates.previous.len() != edits.length || self.items.len() != self.len() + self.unselected.len()) {
+            return false;
+        }
+        Int previous! = -1;
+        for edit in edits {
+            guard edit.input > previous else { return false; }
+            previous = edit.input;
+            _ symbol = edit.symbol;
+            guard requests.symbols_view().header(symbol) is .some(header) && header.input == edit.input
+                && self.items.get(symbol.index) is .some(fresh) && fresh.direct
+                && func.symbol(p.ctx$.ref(), fresh.body.attrs(fresh.body.root())[0]) == symbol
+                else { return false; }
+            guard updates.previous.get(symbol.index) is .some(prior) && self.order.get(prior.slot) == symbol.index
+                && prior.change != .unknown else { return false; }
+        }
+        return true;
+    }
+
+    /// 普通定义只需注册源码签名。求值区域和模板还携带独立的作用域或特化信息。
+    public ir.Body&? reusable_body(self, Int index) {
+        _ item = self.at(index)$.some();
+        if (item.generic || item.evaluation != null) { return null; }
+        return item.body$.ref();
+    }
+
+    public Function snapshot(self, ir.Context& ctx, Int index) {
+        return self.snapshot(ctx, ir.Symbol(index = self.order.get(index)));
+    }
+
+    public Function snapshot(self, ir.Context& ctx, ir.Symbol symbol) {
+        _ item = self.items.get(symbol.index)$.some();
+        ir.Replacement[0] empty = [];
+        _ scopes! = list.ArrayList<ownership.loans.Scope>();
+        for ref scope in item.scopes.slice() { scopes.add(scope.clone()); }
+        _ facts = item.facts.clone();
+        return Function(body = item.body.clone_with(ctx, empty[..]), generic = item.generic, facts = facts,
+            evaluation = item.evaluation, nested = item.nested, storage = item.storage, direct = item.direct,
+            constructor = item.constructor, explicit_lifetime = item.explicit_lifetime, scopes = scopes);
+    }
+    public Int len(self) { return self.order.len(); }
+
+    /// 编辑时顺序表会先预留位置。仍有空位时，独立完成的请求可以复用，整轮结果不能交付。
+    public Int? published_count(self, ir.RequestManager&? shared = null) {
+        if (self.retain && (self.items.len() != self.len() + self.unselected.len()
+            || self.loaded.len() != self.len())) {
+            return null;
+        }
+        // 目标收尾独占会话。两次刷新之间即使各槽仍有正文，旧版本也不能交付。
+        if self.retain && shared is .some(table) {
+            for key in self.order.slice() {
+                // 复核中的正文已交还原版本，按保留的实际读取验证。
+                guard self.items.get(key) is .some(item) && item.current(table) else { return null; }
+            }
+        }
+        return self.order.len();
+    }
+
+    /// 每个声明占一个输入槽。同一次转换生成的局部定义沿用声明的凭据，编辑期间暂排在输入槽之后。
+    public Bool begin_revision(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
+        syntax.FunctionOps ops, syntax.Files& input, list.ArrayList<Edit>&! changed
+    ) {
+        _ headers = requests.symbols_view().function_headers();
+        if (!self.retain || !changed.empty()) { return false; }
+        _ expired! = list.ArrayList<Int>();
+        _ regions! = list.ArrayList<Int>();
+        Int aligned! = 0;
+        Bool ordered! = true;
+        for key in self.order.slice() {
+            guard self.items.get_mut(key) is .some(item) else { continue; }
+            guard item.version is .some(version) && !item.generic && !item.constructor else { return false; }
+            if (!p.ctx.shared.current(version)) { expired.add(key); continue; }
+            // 本轮选择全部声明。此前仅按需加载的定义和局部区域也要随所属声明进入目标。
+            item.direct = true;
+            _ symbol = func.symbol(p.ctx$.ref(), version.value)$.some();
+            if (symbol.index != key) {
+                regions.add(key);
+                if (aligned >= headers.length || headers[aligned].symbol != symbol) { ordered = false; }
+                continue;
+            }
+            if (item.nested) { return false; }
+            guard requests.symbols_view().header(symbol) is .some(header) && header.input >= 0
+                && header.input < input.len() && header.index >= 0 && header.index < headers.length
+                && headers[header.index].symbol == symbol
+                && ops.header(p.ctx$.ref(), input.ref_at(header.input)) is .some(method)
+                && method.container == null && method.default_kind == .absent
+                && (item.evaluation == null || method.named_initializer())
+                && header.method.name == method.name else { return false; }
+            if (header.index == aligned) { aligned += 1; }
+        }
+        if (ordered && expired.empty() && aligned == headers.length && self.published_count() != null) { return true; }
+        for key in expired.slice() {
+            self.items.remove(key);
+            self.loaded.remove(key);
+        }
+        if (self.len() > headers.length) { self.order.truncate(headers.length); }
+        for Int slot in 0..headers.length {
+            _ header = headers[slot];
+            if (header.input < 0 || header.input >= input.len()) { return false; }
+            _ key = header.symbol.index;
+            if (slot == self.len()) { self.order.add(key); }
+            else if (self.order.get(slot) != key) { self.order.set(slot, key); }
+            if self.loaded.get(key) is .some(prior) {
+                if (prior$.get() != slot) { self.loaded.set(key, slot); }
+            } else { changed.add(Edit(input = header.input, symbol = header.symbol)); }
+        }
+        for key in regions.slice() {
+            _ slot = self.len();
+            self.loaded.set(key, slot);
+            self.order.add(key);
+        }
+        return !changed.empty() || self.order_regions(p, requests);
+    }
+
+    /// 和冷收集一样，局部定义按生成顺序排在所属声明之前。只重排符号，不移动正文。
+    public Bool order_regions(Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests) {
+        _ headers = requests.symbols_view().function_headers().length;
+        if (self.len() == headers) { return true; }
+        if (self.len() < headers || self.published_count() == null) { return false; }
+        _ ordered! = list.ArrayList<Int>(self.len());
+        if (!self.region_order(p, requests, ordered$.mut_ref())) { return false; }
+        self.order = ordered;
+        for Int i in 0..self.len() { self.loaded.set(self.order.get(i), i); }
+        return true;
+    }
+
+    /// 已发布的区域可以和声明交错，新增区域在末尾。两者都从当前声明顺序重新遍历。
+    Bool region_order(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, list.ArrayList<Int>&! ordered,
+        Int[]&? selected = null
+    ) {
+        // 局部求值可重入另一项。按所属声明合并多次交付的区域，保留每项内的生成顺序。
+        _ ctx = p.ctx$.ref();
+        _ names = requests.symbols_view();
+        _ headers = names.function_headers();
+        _ groups! = map.WyHashMap<Int, list.ArrayList<Int>>();
+        Int roots_count! = self.len();
+        for key in self.order.slice() {
+            if (names.header(ir.Symbol(index = key)) != null) { continue; }
+            guard self.items.get(key)$.some().version is .some(read)
+                && func.symbol(ctx, read.value) is .some(owner) else { return false; }
+            groups.get_or_insert(owner.index, list.ArrayList<Int>()).add(key);
+            roots_count -= 1;
+        }
+        // 装入顺序取决于当前语义 IR 的调用关系，可能包括未执行的分支。沿用冷编译的依赖遍历。
+        _ seen! = map.WyHashMap<Int, Bool>();
+        _ pending! = list.ArrayList<(Int, Bool)>();
+        if roots_count != headers.length && selected is .some(roots) {
+            for Int i in 0..roots.length {
+                _ key = roots[roots.length - 1 - i];
+                if (names.header(ir.Symbol(index = key)) != null) { pending.add((key, false)); }
+            }
+        } else {
+            for Int i in 0..headers.length {
+                _ symbol = headers[headers.length - 1 - i].symbol;
+                if (!self.known(symbol, false)) { return false; }
+                pending.add((symbol.index, false));
+            }
+        }
+        while !pending.empty() {
+            (_ key, _ emit) = pending.pop();
+            if (!emit) {
+                if (seen.has(key)) { continue; }
+                seen.set(key, true);
+                pending.add((key, true));
+                if groups.take(key) is .some(children) {
+                    for Int i in 0..children.len() { pending.add((children.get(children.len() - 1 - i), true)); }
+                }
+                continue;
+            }
+            ordered.add(key);
+            _ symbol = ir.Symbol(index = key);
+            if (self.items.get(key)$.some().evaluation == null
+                || p.ctx.shared.completed(p.resolution.ops.layout_key(ctx, symbol)) == null) { continue; }
+            _ path! = Dependencies();
+            if (self.dependency(p, requests, path$.mut_ref(), symbol, false) != null) { return false; }
+            for Int i in 0..path.closure.len() {
+                _ dependency = path.closure.get(path.closure.len() - 1 - i);
+                _ item = self.items.get(dependency.index)$.some();
+                _ owner = if item.version is .some(read) { func.symbol(ctx, read.value)$.some() } else { dependency };
+                pending.add((owner.index, false));
+            }
+        }
+        return ordered.len() == self.len();
+    }
+
+    Function&? at(self, Int index) { return self.items.get(self.order.get(index)); }
+
+    public ir.Body& body_at(self, Int index) { return self.at(index)$.some().body$.ref(); }
+
+    /// 布局求值持有独立的程序，读取检查时可以立即把新版本交还给定义。
+    ir.RequestObservation? ensure_check(Self&! self, convert.Pipeline& p, ir.Symbol symbol, Bool issue) {
+        guard self.items.get_mut(symbol.index) is .some(item) else { return null; }
+        if (!issue || item.version != null) { return item.version; }
+        guard item.check_version(p, symbol) is .some(check) else { return null; }
+        item.accept_check(check);
+        return check;
+    }
+
+    /// 组提交前只为实际执行的正文补发检查。程序仍借用正文，待求值退出再写回凭据。
+    public ir.RequestObservation? read_check(
+        self, convert.Pipeline& p, ir.Symbol symbol, map.WyHashMap<Int, ir.RequestObservation>&! fresh,
+        list.ArrayList<Int>&! issued
+    ) {
+        guard self.items.get(symbol.index) is .some(item) else { return null; }
+        if item.version is .some(version) { return version; }
+        if fresh.get(symbol.index) is .some(read) { return read$.get(); }
+        guard item.check_version(p, symbol) is .some(check) else { return null; }
+        fresh.set(symbol.index, check);
+        issued.add(symbol.index);
+        return check;
+    }
+
+    public Function take(Self&! self, Int index) { return self.take(ir.Symbol(index = self.order.get(index))); }
+    public Function take(Self&! self, ir.Symbol symbol) { return self.items.take(symbol.index)$.some(); }
+
+    /// 首次进入时收集起点，直到提交成功才推进游标。
+    ir.Symbol? dependency(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, Dependencies&! path,
+        ir.Symbol? root, Bool calls, Int[]&? roots = null
+    ) {
+        list.ArrayList<ir.Symbol>&! queue = path.queue$.mut_ref();
+        if queue.empty() && root is .some(symbol) { queue.add(symbol); }
+        if (queue.empty()) {
+            Int[]& ordered = if roots is .some(keys) { keys } else { self.order.slice() };
+            for key in ordered {
+                _ item = self.items.get(key)$.some();
+                Self.collect(p, requests.symbols_view(), item, calls || item.evaluation != null, queue);
+            }
+        }
+        while path.cursor < queue.len() {
+            _ target = queue.get(path.cursor);
+            _ found = self.known(target, root != null);
+            ir.Symbol? definition = if found { target } else { requests.definition(p.ctx$.ref(), target) };
+            guard definition is .some(symbol) && !path.seen.has(symbol.index) else {
+                path.cursor += 1;
+                continue;
+            }
+            if (!found && (symbol == target || !self.known(symbol, root != null))) { return symbol; }
+            // 求值不能跟随过期正文中的旧调用边。验证或替换成功后从当前游标继续。
+            if root != null && self.items.get(symbol.index) is .some(item) && item.version is .some(version)
+                && !p.ctx.shared.current(version) { return symbol; }
+            path.seen.set(symbol.index, true);
+            path.cursor += 1;
+            if (root != null || roots != null) { path.closure.add(symbol); }
+            _ item = self.items.get(symbol.index)$.some();
+            if (item.generic) { path.generic = true; }
+            Self.collect(p, requests.symbols_view(), item, true, queue);
+        }
+        return null;
+    }
+
+    Void collect(
+        convert.Pipeline& p, sema.symbols.Symbols& names, Function& item, Bool calls, list.ArrayList<ir.Symbol>&! queue
+    ) {
+        for decl in item.facts.defaults.slice() { queue.add(parametric.owner(p.ctx$.ref(), decl)$.some()); }
+        _ body = item.body$.ref();
+        for ref scope in item.scopes.slice() {
+            for entry in scope.slots.slice() {
+                _ slot = body.value(entry[0]);
+                if (p.cleanup_storage(body, slot) == null) { continue; }
+                cleanup.dependencies(p.ctx$.ref(), names, p.element(body.type_of(slot))$.some(), queue);
+            }
+        }
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            _ kind = p.ctx.prototype(body.name(op));
+            if (kind == p.globals.address_of) {
+                _ binding = mem.Global.decode(p.ctx$.ref(), body.attrs(op)[0])$.some();
+                if (!binding.external() && mem.byte_data(p.ctx$.ref(), binding.symbol) == null) {
+                    queue.add(binding.symbol);
+                }
+                continue;
+            }
+            if (kind != p.constant_ref && kind != p.source.call && kind != p.construct
+                && kind != p.source.address_of) { continue; }
+            _ symbol = func.symbol(p.ctx$.ref(), body.attrs(op)[0])$.some();
+            if kind != p.constant_ref && parametric.Application.from_symbol(p.ctx$.ref(), symbol) is .some(app) {
+                sema.applications.initializers(p.ctx$.ref(), app, queue);
+                queue.add(symbol);
+            } else if (calls || kind == p.constant_ref) { queue.add(symbol); }
+        }
+    }
+}
+
+/// 稳定表示原签名和公开证明仍成立。求值复用另按实际读取核对版本。
+enum DependencyChange: Copyable { unknown, stable, reads, proof }
+
+/// 只保留替换前的比较依据。旧正文在转换前释放，来源证明在整批复核后替换。
+struct Previous: Movable {
+    Int slot!;
+    ir.Attribute signature;
+    list.ArrayList<ir.Symbol> dependencies;
+    list.ArrayList<ir.RequestObservation> inputs;
+    Int proof_start;
+    Bool expired;
+    DependencyChange change! = .unknown;
+
+    ir.RequestObservation[]& proofs(self) { return self.inputs.slice()[self.proof_start..]; }
+
+    /// 只有定义自身的语法允许变化。新读取可能来自发现结束后才加入的绑定。
+    Bool same_inputs(self, convert.Pipeline& p, ir.Symbol symbol, ir.RequestObservation[]& reads) {
+        if (self.change != .stable || reads.length != self.inputs.len()) { return false; }
+        _ syntax = p.resolution.ops.syntax_key(p.ctx$.ref(), symbol);
+        for Int i in 0..reads.length {
+            _ old = self.inputs.get(i);
+            if (old.same_version(reads[i])) { continue; }
+            if (old.key() != syntax || reads[i].key() != syntax) { return false; }
+        }
+        return true;
+    }
+
+    /// 调用顺序只决定目标是否需要重新遍历。证明是否变化由本轮借用检查决定。
+    Bool same_order(self, convert.Pipeline& p, sema.signatures.Requests& requests, Function& item) {
+        _ after! = list.ArrayList<ir.Symbol>();
+        Functions.collect(p, requests.symbols_view(), item, true, after$.mut_ref());
+        if (self.dependencies.len() != after.len()) { return false; }
+        for Int i in 0..after.len() { if (self.dependencies.get(i) != after.get(i)) { return false; } }
+        return true;
+    }
+
+    /// 当前证明的依赖已由所有权队列核对。公开结论相同仍须按实际读取重新发布正文。
+    DependencyChange compare(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, Function& item,
+        ir.Symbol symbol, Functions& before, FunctionChecks& updates
+    ) {
+        if (!item.direct || !item.isolated) { return .unknown; }
+        _ signature = item.body.attrs(item.body.root())[0];
+        if (self.signature != signature) {
+            _ key = p.resolution.ops.signature_key(p.ctx$.ref(), symbol);
+            if (!self.expired || p.ctx.shared.completed(key) != signature) { return .unknown; }
+            // 改变证明提供者的类型时，旧证明的读取者仍需联合求解。
+            if (item.constructor || requests.receiver_definition(p.ctx$.ref(), self.signature) != null
+                || requests.receiver_definition(p.ctx$.ref(), signature) != null) { return .unknown; }
+            return .reads;
+        }
+        _ receiver = requests.receiver_definition(p.ctx$.ref(), self.signature);
+        if (self.expired && (item.constructor || receiver != null)) { return .unknown; }
+        if (item.constructor) {
+            if (!before.sources.ready(symbol) || !updates.sources.ready(symbol)) { return .unknown; }
+            if (!before.sources.agrees(updates.sources$.ref(), symbol)) { return .proof; }
+        }
+        if receiver is .some(method) {
+            if (!before.receivers.ready(method) || !updates.receivers.ready(method)) { return .unknown; }
+            if (!before.receivers.agrees(updates.receivers$.ref(), method)) { return .proof; }
+        }
+        return if self.expired { .reads } else { .stable };
+    }
+
+    Previous collect(
+        convert.Pipeline& p, sema.signatures.Requests& requests, Int slot, Function item!, Bool compare_order
+    ) {
+        _ inputs! = list.ArrayList<ir.RequestObservation>();
+        Bool expired! = false;
+        if item.version is .some(version) { expired = !p.ctx.shared.read_inputs(version, inputs$.mut_ref()); }
+        _ start = Functions.proof_start(p, inputs.slice());
+        _ dependencies! = list.ArrayList<ir.Symbol>();
+        if (compare_order) {
+            Functions.collect(p, requests.symbols_view(), item$.ref(), true, dependencies$.mut_ref());
+        }
+        _ signature = item.body.attrs(item.body.root())[0];
+        return Previous(slot = slot, signature = signature,
+            dependencies = dependencies, inputs = inputs, proof_start = start, expired = expired);
+    }
+}
+
+/// 同次提交的连续区域归最后一项发布。局部求值可以先交付已闭合的前缀，仍按声明签名归组。
+struct PendingBody: Movable {
+    ir.Attribute declaration;
+    sema.generic_checks.Definition definition!;
+}
+
+/// 一轮检查的等待边同时记录依赖目标和诊断位置。嵌套求值与所有权检查共享同一队列。
+struct FunctionChecks: Movable {
+    // 交给所有权检查的区间数。检查期间正文移出结果表，不能用表内项数判断是否已经结束。
+    Int checking! = 0;
+    // 只暂存待写入的语义贡献、局部区域和需要按原声明发布的候选。
+    map.WyHashMap<Int, PendingBody> unpublished! = map.WyHashMap<Int, PendingBody>();
+    // 变化项的旧正文移出可交付集合，只用于比较签名、依赖和证明。新证明在复核前不覆盖旧值。
+    map.WyHashMap<Int, Previous> previous! = map.WyHashMap<Int, Previous>();
+    // 依赖遍历先于声明清单接管的替换项，随本批一起接受或撤回。
+    list.ArrayList<Edit> requested! = list.ArrayList<Edit>();
+    ownership.initializers.Sources sources! = ownership.initializers.Sources();
+    ownership.regions.Receivers receivers! = ownership.regions.Receivers();
+
+    // 未改正文只在上游公开证明改变时复核。检查结束前，下游不能使用上一轮的间接证明。
+    map.WyHashMap<Int, Bool> reviewing! = map.WyHashMap<Int, Bool>();
+    list.ArrayList<ir.Symbol> changed! = list.ArrayList<ir.Symbol>();
+    list.ArrayList<ir.Symbol> rechecked! = list.ArrayList<ir.Symbol>();
+    // 仅暂存已确定的根因，避免把仍在等待该定义的读取者误报为环。
+    (ir.Location, ir.Attribute, ir.Attribute)? failure! = null;
+
+    Bool diagnose(Self&! self, ir.Context& ctx, diagnostic.DiagnosticStore& local) {
+        if (local.len() != 1) { return false; }
+        _ error = local.get(0);
+        _ span = error.range.span;
+        Int? file = if error.range.source_id is .some(id) { id.index } else { null };
+        _ loc = ir.Location(source = file, start = span.start, length = span.length);
+        self.failure = (loc, syntax.spelling(ctx, error.code.text()), syntax.spelling(ctx, error.message.bytes()));
+        return true;
+    }
+
+    Bool propagate(Self&! self, convert.Pipeline& p, Functions& results, ir.Symbol symbol) {
+        self.changed.add(symbol);
+        return self.reviewing.empty() || results.readers(p, self, symbol, true, false);
+    }
+
+    // 只有等待构造器来源的边携带构造位置。方法回边可以按公开契约检查。
+    map.WyHashMap<Int, (Int, ir.Location?)> waiting! = map.WyHashMap<Int, (Int, ir.Location?)>();
+    list.ArrayList<Int> deferred_calls! = list.ArrayList<Int>();
+    list.ArrayList<Int> pending! = list.ArrayList<Int>();
+    map.WyHashMap<Int, Bool> methods! = map.WyHashMap<Int, Bool>();
+    map.WyHashMap<Int, Bool> constructors! = map.WyHashMap<Int, Bool>();
+    ir.Worklist work! = ir.Worklist();
+    list.ArrayList<sema.calls.PendingDefault> default_edits! = list.ArrayList<sema.calls.PendingDefault>();
+    map.WyHashMap<UInt64, Conversion> suspended! = map.WyHashMap<UInt64, Conversion>();
+
+    /// 正在替换或复核的提供者只能使用本轮结论，旧证明只用于比较。
+    Bool pending_proof(self, ir.Symbol symbol) {
+        return self.previous.has(symbol.index) || self.reviewing.has(symbol.index);
+    }
+
+    Bool recursive(self, ir.Symbol owner, ir.Symbol callee) {
+        Int next! = callee.index;
+        // 只有回到当前方法才可使用公开契约。通向其他环的调用仍需等待。
+        for Int i in 0..self.waiting.len() + 1 {
+            if (next == owner.index) { return true; }
+            guard self.waiting.get(next) is .some(target) else { return false; }
+            next = target$.get()[0];
+        }
+        return false;
+    }
+
+    Void wait_for(Self&! self, Int task, ir.Symbol owner, ir.Symbol target, ir.Location? site = null) {
+        self.waiting.set(owner.index, (target.index, site));
+        self.work.depend(task, UInt64(target.index) * 2);
+    }
+
+    /// 每个未决定义只等待一个提供者。队列停住后沿实际等待边走到环内，跳过只依赖该环的调用方。
+    Submission blocked(
+        self, sema.symbols.Symbols& names, Functions& results, Dependencies&? path,
+        diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        _ seen! = map.WyHashMap<Int, Int>();
+        (Int, ir.Location)? first! = null;
+        _ count = if path is .some(active) { active.closure.len() } else { self.pending.len() };
+        for Int i in 0..count {
+            Int cursor! = if path is .some(active) { active.closure.get(i).index }
+                else { results.order.get(self.pending.get(i)) };
+            while self.waiting.get(cursor) is .some(edge) && !seen.has(cursor) {
+                seen.set(cursor, i);
+                cursor = edge$.get()[0];
+            }
+            guard seen.get(cursor) is .some(root) && root$.get() == i else { continue; }
+            // 同一条链第二次到达的节点必在环上。按逻辑声明选环内的构造操作。
+            _ start = cursor;
+            while true {
+                _ edge = self.waiting.get(cursor)$.some()$.get();
+                if edge[1] is .some(site) && names.header(ir.Symbol(index = cursor)) is .some(header)
+                    && (first == null || header.input < first$.some()[0]) {
+                    first = (header.input, site);
+                }
+                cursor = edge[0];
+                if (cursor == start) { break; }
+            }
+        }
+        if first is .some(_, site) {
+            report(diagnostics, site, "recursive_init_lifetime", "recursive constructor source");
+            return .failed;
+        }
+        // 只允许与等待者无关的求值闭包继续。缺少证明时不能确认完整检查，也不能据此报环。
+        return if path != null && seen.empty() { .submitted } else { .rebuild };
+    }
+}
+
+/// 只有定义形状或联合求解条件不再允许原地安装时，才请求完整重建。
+public enum Submission: Copyable { submitted, rebuild, failed }
+
+/// 一次提交可能只产生局部求值区域。先检查这批新定义，再交付等待中的布局请求。
+public struct Commit: Copyable {
+    public Int first = 0;
+    public Int end = 0;
+    public Submission status! = .submitted;
+    public sema.signatures.Demand? waiting = null;
+
+    public async Submission@sema.signatures.Demand finish(
+        self, Publication& functions, convert.Pipeline& p, sema.signatures.Requests& requests,
+        diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        if (self.status != .submitted) { return self.status; }
+        for Int i in self.first..self.end {
+            if (functions.check_one(p, requests, diagnostics, i, self.end - i)) { continue; }
+            if (self.waiting != null || self.end - self.first > 1) {
+                functions.access<Void>({ [ref self] data => data.discard_regions(self.first, self.end); });
+            }
+            return .failed;
+        }
+        if self.waiting is .some(task) { throw task; }
+        return .submitted;
+    }
+}
+
+/// 函数结果与检查工作区共用同一协调域，只有结果跨轮保留。
+public struct FunctionBatch: Movable {
+    public Functions results!;
+    FunctionChecks checks! = FunctionChecks();
+    UInt64 next_load! = 0;
+
+    /// 直接编辑和临时替换只接受不依赖后续检查的结果。
+    public Bool independent(self) {
+        return self.checks.suspended.empty() && self.can_load();
+    }
+
+    /// 挂起的转换由原遍历持有，尚未交付。它等待的初值仍可加载独立定义。
+    Bool can_load(self) {
+        return self.checks.checking == 0 && self.checks.unpublished.empty() && self.checks.pending.empty()
+            && self.checks.deferred_calls.empty() && self.checks.reviewing.empty();
+    }
+
+    Bool committed(self, ir.Symbol symbol) {
+        return self.results.known(symbol, true);
+    }
+
+    /// 独立版本可供后续复用，联合检查只能临时求值。依赖改变时须在新声明图上重新发现。
+    public Bool? validate_closure(self, convert.Pipeline& p, ir.Symbol[]& closure) {
+        _ reads! = list.ArrayList<ir.RequestObservation>();
+        for symbol in closure {
+            guard self.results.items.get(symbol.index)$.some().version is .some(version) else { return false; }
+            guard self.checks.previous.get(symbol.index) is .some(prior) else { continue; }
+            if (!p.ctx.shared.read_inputs(version, reads$.mut_ref())
+                || !prior.same_inputs(p, symbol, reads.slice())) { return null; }
+        }
+        return true;
+    }
+
+    public Bool replacing(self) { return !self.checks.previous.empty(); }
+
+    /// 声明结构改变后，空位由新声明表确定。涉及证明的旧定义仍须保留比较依据。
+    public Bool release_slots(Self&! self, Edit[]& pending) {
+        if (self.checks.previous.len() != pending.length) { return false; }
+        for edit in pending {
+            _ key = edit.symbol.index;
+            _ symbol = ir.Symbol(index = key);
+            guard self.checks.previous.get(key) is .some(old) && old.proofs().length == 0
+                && !self.results.sources.ready(symbol) && !self.results.receivers.ready(symbol)
+                else { return false; }
+        }
+        self.checks.previous.clear();
+        return true;
+    }
+
+    /// 替换沿用旧槽。文件同步按本轮声明预留空位，其余按需定义顺序追加。
+    Int? reserved_slot(self, sema.signatures.Requests& requests, ir.Symbol symbol, Int limit) {
+        if self.checks.previous.get(symbol.index) is .some(prior) { return prior.slot; }
+        if limit > 0 && requests.symbols_view().header(symbol) is .some(header) && header.index >= 0
+            && header.index < limit
+            && self.results.order.get(header.index) == symbol.index { return header.index; }
+        return null;
+    }
+
+    /// 只检查新增的嵌套调用，保留判环时看到的调用位置和默认体种类。
+    Bool add_defaults(
+        Self&! self, convert.Pipeline& p, sema.generic_checks.Definition&! task
+    ) {
+        _ nested = task.has_nested_defaults();
+        _ first = self.checks.default_edits.len();
+        self.checks.default_edits.append_all(task.defaults.take());
+        if (!nested) { return true; }
+        _ version = p.resolution.default_revision();
+        _ cycle = p.resolution.check_defaults(self.checks.default_edits.slice(),
+            { [ref self] key => self.checks.previous.has(key) }, first);
+        if (version != p.resolution.default_revision()) { return false; }
+        if cycle is .some(edge) {
+            _ issue = edge.cycle();
+            _ code = syntax.spelling(p.ctx$.ref(), issue.code);
+            self.checks.failure = (issue.location, code, code);
+        }
+        return true;
+    }
+
+    /// 只移出本轮要替换的声明。转换任务沿用普通批次的已提交索引，不能命中旧正文。
+    public Bool reserve(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, Edit[]& edits,
+        list.ArrayList<ir.Attribute>&! changed
+    ) {
+        return self.independent() && self.reserve_slots(p, requests, edits, changed)
+            && self.checks.previous.len() == edits.length + self.checks.requested.len();
+    }
+
+    Bool reserve_slots(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, Edit[]& edits,
+        list.ArrayList<ir.Attribute>&! changed
+    ) {
+        if (!self.results.retain) { return false; }
+        _ sources! = list.ArrayList<ir.Symbol>();
+        Bool constraints! = false;
+        Bool compact! = false;
+        for edit in edits {
+            _ key = edit.symbol.index;
+            if self.checks.previous.get(key) is .some(old) {
+                // 已比较过的候选仍占原槽。合并清单不改变已提交索引，也不使候选可供求值。
+                if (self.results.order.get(old.slot) != key || self.results.items.has(key) && old.change == .unknown) {
+                    return false;
+                }
+                continue;
+            }
+            guard self.results.loaded.take(key) is .some(slot) && self.results.order.get(slot) == key
+                && self.results.remove_definition(slot) is .some(item) && item.direct && item.isolated
+                else { return false; }
+            if (item.regions > 0) { compact = true; }
+            if item.version is .some(read) && p.ctx.shared.current(read) {
+                changed.add(p.resolution.ops.body_key(p.ctx$.ref(), ir.Symbol(index = key)));
+            }
+            if (item.contribution != .none) { sources.add(ir.Symbol(index = key)); }
+            if (item.contribution == .constraints) { constraints = true; }
+            // 压缩区域后必定重排。此后不再为比较调用顺序扫描旧正文。
+            _ prior = Previous.collect(p, requests, slot, item, !compact && !self.results.reorder);
+            self.checks.previous.set(key, prior);
+        }
+        if (compact) { self.compact_regions(); }
+        return sources.empty() || p.resolution.withdraw_calls(p.ctx$.ref(), sources.slice(), constraints);
+    }
+
+    /// 只移动符号索引。未填的声明仍由原来的编辑任务持有，重试清单按符号定位。
+    Void compact_regions(Self&! self) {
+        Int next! = 0;
+        for Int i in 0..self.results.len() {
+            _ key = self.results.order.get(i);
+            if self.checks.previous.get_mut(key) is .some(prior) { prior.slot = next; }
+            else if (!self.results.items.has(key)) { continue; }
+            if (next != i) {
+                self.results.order.set(next, key);
+                if (self.results.loaded.has(key)) { self.results.loaded.set(key, next); }
+            }
+            next += 1;
+        }
+        self.results.order.truncate(next);
+        self.results.reorder = true;
+    }
+
+    public Bool replace_dependency(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, ir.Symbol symbol,
+        ir.RequestObservation previous
+    ) {
+        guard self.checks.checking == 0 && self.results.loaded.has(symbol.index)
+            && self.results.items.get(symbol.index) is .some(item) && item.version is .some(old)
+            && old.same_version(previous) && !self.checks.pending_proof(symbol)
+            && requests.symbols_view().header(symbol) is .some(header) && header.input >= 0 else { return false; }
+        // 只有移除附属区域会移动队列中的槽位。原位替换可以与其他定义的复核交错。
+        if (item.regions > 0 && !self.can_load()) { return false; }
+        Edit[1] edits = [Edit(input = header.input, symbol = symbol)];
+        _ changed! = list.ArrayList<ir.Attribute>();
+        if (!self.reserve_slots(p, requests, edits[..], changed$.mut_ref()) || !changed.empty()) { return false; }
+        self.checks.requested.add(edits[0]);
+        return self.results.queue_proofs(p, self.checks$.mut_ref(), edits[..]);
+    }
+
+    public Void include_requests(Self&! self, list.ArrayList<Edit>&! edits) {
+        if (self.checks.requested.empty()) { return; }
+        edits.append_all(self.checks.requested.take());
+        order_edits(edits);
+    }
+
+    /// 未决提供者和改变结论的间接提供者仍需联合提交。正文版本只用于确认可读，不登记为依赖。
+    Bool proved(self, convert.Pipeline& p, ir.Symbol[]& providers) {
+        for provider in providers { if (!self.proved(p, provider)) { return false; } }
+        return true;
+    }
+
+    Bool proved(self, convert.Pipeline& p, ir.Symbol provider) {
+        guard self.results.loaded.has(provider.index) && !self.checks.reviewing.has(provider.index)
+            && self.results.items.get(provider.index) is .some(item) && item.version is .some(version)
+            && p.ctx.shared.current(version) else { return false; }
+        for changed in self.checks.changed.slice() { if (changed == provider) { return false; } }
+        return true;
+    }
+
+    Bool independent_edit(self, convert.Pipeline& p, ir.Symbol symbol, Previous& prior) {
+        if (prior.change != .stable && prior.change != .reads) { return false; }
+        for edge in self.checks.default_edits.slice() {
+            if (edge.use.caller == symbol) { return false; }
+        }
+        return p.resolution.with_declarations<Bool>({ [symbol] data => data.defaults.independent(symbol) });
+    }
+
+    /// 失败只撤回候选。已提交的定义不再参与筛选，重试清单由未填充的声明槽决定。
+    public Bool discard_candidates(Self&! self, list.ArrayList<Edit>&! edits) {
+        self.include_requests(edits);
+        if (self.checks.previous.len() != edits.len()) { return false; }
+        for symbol in self.checks.rechecked.slice() {
+            self.results.items.get_mut(symbol.index)$.some().proofs = list.ArrayList<ir.Symbol>();
+        }
+        _ clean! = FunctionChecks();
+        Int missing! = 0;
+        for Int i in 0..edits.len() {
+            _ edit = edits.get(i);
+            _ key = edit.symbol.index;
+            if (self.results.loaded.has(key)) { continue; }
+            self.results.items.remove(key);
+            guard self.checks.previous.take(key) is .some(previous) else { return false; }
+            _ prior! = previous;
+            prior.change = .unknown;
+            clean.previous.set(key, prior);
+            edits.set(missing, edit);
+            missing += 1;
+        }
+        if (missing == 0) { return false; }
+        edits.truncate(missing);
+        self.checks = clean;
+        // 首次装入失败可能留下未预留的空位。沿用区域删除后的压缩，只保留重试需要的旧槽。
+        if (self.results.loaded.len() + missing != self.results.len()) { self.compact_regions(); }
+        return self.results.loaded.len() + missing == self.results.len();
+    }
+
+    /// 独占收尾。遇到不兼容的依赖或证明，调用方丢弃本组并重新求解。
+    Bool review_changes(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, Edit[]& edits,
+        list.ArrayList<ir.Attribute>&! changed,
+        diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        guard self.independent() && self.results.accepts(p, requests, edits, self.checks$.ref()) else { return false; }
+        _ owners! = list.ArrayList<ir.Symbol>(edits.length);
+        for edit in edits {
+            _ key = edit.symbol.index;
+            if (!self.results.loaded.has(key)) { owners.add(ir.Symbol(index = key)); }
+        }
+        if (!p.resolution.replace_defaults(p.ctx$.ref(), owners.slice(), self.checks.default_edits.slice(),
+            self.checks.rechecked.slice(), { [ref self, p, requests, diagnostics] plan =>
+                self.review_edits(p, requests, plan, diagnostics)
+            })) { return false; }
+        for symbol in self.checks.rechecked.slice() {
+            if (!self.results.renew_check(p, symbol)) { return false; }
+        }
+        for symbol in self.checks.changed.slice() {
+            changed.add(p.resolution.ops.proof_key(p.ctx$.ref(), symbol));
+            if (self.results.sources.ready(symbol)) {
+                self.results.sources.replace(self.checks.sources$.mut_ref(), symbol);
+            } else { self.results.receivers.replace(self.checks.receivers$.mut_ref(), symbol); }
+        }
+        for edit in edits {
+            _ key = edit.symbol.index;
+            self.results.loaded.set(key, self.checks.previous.get(key)$.some().slot);
+        }
+        self.checks = FunctionChecks();
+        return true;
+    }
+
+    /// 所有权工作结束后才允许切换目标或交付。只有部分发布可以保留明确登记的缺项。
+    public Bool settled(self, Int missing = 0) {
+        return (missing > 0 || !self.results.reorder) && self.checks.previous.len() == missing
+            && self.checks.failure == null
+            && self.checks.checking == 0 && self.checks.suspended.empty() && self.checks.work.idle()
+            && self.checks.work.remaining() == 0 && self.checks.waiting.empty() && self.checks.unpublished.empty();
+    }
+
+    Bool finish(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
+        diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        if (!self.settled()) { return false; }
+        if (!self.check_instances(p, requests, graph, diagnostics)) { return false; }
+        if !self.results.originals.empty() && (!self.results.retain
+            || p.resolution.with_declarations<Bool>({ data => data.call_count() == 0 })) {
+            self.results.originals.clear();
+        }
+        if (self.results.retain) {
+            if (!self.results.finish_order(p, requests)) { return false; }
+        } else {
+            self.results.items.clear();
+            self.results.unselected.clear();
+            self.results.sources = ownership.initializers.Sources();
+            self.results.receivers = ownership.regions.Receivers();
+        }
+        self.checks = FunctionChecks();
+        return true;
+    }
+
+    /// 展开期间只借用定义。没有清理改写的默认体与发射共用同一份 IR。
+    ir.Body&? default_body(Self& definitions, Int index) {
+        if definitions.results.originals.get(index) is .some(original) { return original; }
+        guard definitions.results.items.get(index) is .some(item) && item.borrowed_default else { return null; }
+        return item.body$.ref();
+    }
+
+    /// 原件可能随候选提前暂存。保留定义的目标还须确认该正文已加入当前交付顺序。
+    public Bool has_default(self, ir.Symbol symbol) {
+        return (!self.results.retain || self.results.known(symbol, false))
+            && Self.default_body(self, symbol.index) != null;
+    }
+
+    /// 复用已检查的调用方。只有复核用的临时 IR 会展开默认值，发布的函数仍保留原调用。
+    Bool review_edits(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.calls.DefaultReview& plan,
+        diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        for symbol in plan.bodies.slice() {
+            guard self.results.items.get(symbol.index) is .some(item) && item.borrowed_default
+                && item.isolated && !item.generic else { return false; }
+        }
+        for symbol in plan.users.slice() {
+            guard requests.symbols_view().header(symbol) is .some(header) else { return false; }
+            guard self.results.items.get(symbol.index) is .some(item) && item.direct && item.isolated
+                && !item.generic && item.loans.empty() else { return false; }
+            _ local! = diagnostic.DiagnosticStore();
+            if self.review(p, requests, local$.mut_ref(), item, symbol.index) { continue; }
+            if (local.len() != 1 || header.input < 0) { return false; }
+            if (p.resolution.default_revision() == plan.revision) { diagnostics$.set(local); }
+            return false;
+        }
+        return true;
+    }
+
+    Bool review(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics,
+        Function& item, Int owner, sema.applications.CallGraph&? graph = null, Int? key = null
+    ) {
+        ir.Replacement[0] empty = [];
+        _ body! = item.body.clone_with(p.ctx$.ref(), empty[..]);
+        _ plan! = sema.calls.OperandPlan();
+        if key is .some(instance) && !graph$.some().plan_review(
+            p.ctx$.ref(), body$.ref(), owner, instance, plan$.mut_ref()) {
+            return report(diagnostics, body.location(body.root()), "invalid_specialization", "invalid operands");
+        }
+        _ positions! = item.positions.clone();
+        if (!plan.apply_selected(p.ctx$.ref(), body$.mut_ref(), true, positions$.mut_ref())
+            || !sema.calls.expand_defaults<FunctionBatch>(p.ctx$.ref(), body$.mut_ref(), p.source.call, p.source.ret,
+                self, Self.default_body, positions$.mut_ref())) {
+            return report(diagnostics, body.location(body.root()), "invalid_parameter_default", "invalid default");
+        }
+        _ contracts! = ownership.regions.Contracts();
+        ir.Value? destination! = null;
+        if (item.constructor) { destination = body.argument(body.block(0), 0); }
+        return check_sources(p, item, body$.ref(), requests, diagnostics, self.results$.ref(),
+            contracts$.mut_ref(), destination, self.checks$.ref(), positions$.ref());
+    }
+
+    Bool review_loans(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
+        diagnostic.DiagnosticStore&! diagnostics, Function& item, ir.Symbol symbol
+    ) {
+        if (item.loans.empty()) { return true; }
+        _ source = item.body$.ref();
+        _ calls! = list.ArrayList<parametric.Application>();
+        // 子区域保留独立的正文和诊断位置，实参由所属模板的调用边提供。
+        _ owner = if item.nested { p.ctx.scope(symbol)$.some() } else { symbol };
+        graph.bindings(p.ctx$.ref(), owner, calls$.mut_ref());
+        Bool checked! = false;
+        for app in calls.slice() {
+            _ binding = sema.Instance(application = app);
+            if (!item.loans.required(p.ctx$.ref(), binding)) { continue; }
+            checked = true;
+            _ changes! = list.ArrayList<ir.Replacement>();
+            binding.replacements(p.ctx$.ref(), changes$.mut_ref());
+            if sema.applications.review_contracts(p.ctx$.ref(), requests.layouts(), source, p.source.call,
+                p.source.call_indirect, p.construct, changes$.mut_ref()) is .some(site) {
+                return report(diagnostics, site, "incompatible_lifetime_shapes", "invalid bound contract");
+            }
+            _ body = source.clone_with(p.ctx$.ref(), changes.slice());
+            _ contracts! = ownership.regions.Contracts();
+            ir.Value? dest! = null;
+            if (item.constructor) { dest = body.argument(body.block(0), 0); }
+            if (!check_sources(p, item, body$.ref(), requests, diagnostics, self.results$.ref(),
+                contracts$.mut_ref(), dest, self.checks$.ref(), item.positions$.ref(), true)) { return false; }
+        }
+        if !checked && item.loans.pending is .some(issue) {
+            return report_loan(diagnostics, issue, item.explicit_lifetime);
+        }
+        return true;
+    }
+
+    /// 未实例化的模板也要检查原默认值。具体实例按实参计划同时替换所有发生变化的调用。
+    public Bool check_instance(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
+        diagnostic.DiagnosticStore&! diagnostics, ir.Symbol symbol, Bool defaults
+    ) {
+        _ owner = symbol.index;
+        _ item = self.results.items.get(owner)$.some();
+        if (!defaults && !item.generic) { return true; }
+        if (!self.review_loans(p, requests, graph, diagnostics, item, symbol)) { return false; }
+        if (defaults && p.resolution.uses_default(owner)
+            && !self.review(p, requests, diagnostics, item, owner)) { return false; }
+        guard graph.review(owner) is .some(reviews) else { return true; }
+        for key in reviews.instances.slice() {
+            if (!self.review(p, requests, diagnostics, item, owner, graph, key)) { return false; }
+        }
+        return true;
+    }
+
+    Bool check_instances(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.applications.CallGraph& graph,
+        diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        // 仅更换实例时，默认值的变化已随定义复核。已保留的模板按当前目标顺序取回。
+        _ pending = !self.checks.deferred_calls.empty();
+        _ owners = if self.results.instance_review != .none { self.results.order.slice() }
+            else { self.checks.deferred_calls.slice() };
+        for owner in owners {
+            if (!self.check_instance(p, requests, graph, diagnostics, ir.Symbol(index = owner), pending)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// 安装位置由接收候选的一方确定。命中已有定义时没有新的检查区间。
+    Commit check_range(Self&! self, Int first, Int end, sema.signatures.Demand? waiting = null) {
+        if (first < end) { self.checks.checking += 1; }
+        return Commit(first = first, end = end, waiting = waiting);
+    }
+
+    /// 函数体完整后才提交约束、嵌套定义与所有权检查任务。
+    Commit publish(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
+        sema.signatures.Declaration decl, ir.Symbol symbol, sema.functions.FunctionFrame frame!,
+        Bool direct, Int? slot, Conversion&! state
+    ) {
+        // 省略实参的调用直接引用默认函数。返回借用时还要用其正文复核调用方。
+        _ borrowed_default = decl.method.default_kind != .absent
+            && ownership.loans.width(p.ctx$.ref(), func.component(p.ctx$.ref(), decl.signature, 0)$.some()) > 0;
+        _ constraints = frame.state.pending.has_constraints();
+        _ defaults = borrowed_default || frame.state.pending.needs_default_review();
+        _ isolated = frame.state.pending.replaceable()
+            && !(defaults && (constraints || !frame.state.definitions.empty()));
+        _ standalone = isolated && !defaults;
+        // 独立贡献随正文通过所有权检查后写入。借用和嵌套默认值仍需按组复核。
+        _ contribution = if !standalone || frame.state.pending.empty() { Contribution.none }
+            else if constraints { Contribution.constraints } else { Contribution.defaults };
+        if (self.replacing()) {
+            if (!isolated) { return Commit(status = .rebuild); }
+            if (slot == null) {
+                // 首次按需装入只追加独立定义。联合默认值和公开证明需要旧槽参与比较和回滚。
+                if direct || !standalone || decl.method.initializes()
+                    || requests.receiver_definition(p.ctx$.ref(), decl.signature) != null {
+                    return Commit(status = .rebuild);
+                }
+                self.results.reorder = true;
+            }
+            if (contribution == .none && !self.add_defaults(p, frame.state.pending$.mut_ref())) {
+                return Commit(status = .rebuild);
+            }
+        }
+        // 未就绪的构造器或接收者需要联合求解，不能把局部区域当作独立通过的定义。
+        _ joint = !frame.state.definitions.empty() && (!self.ready(p, requests, frame.body$.ref())
+            || !self.ready_regions(p, requests, frame.state$.ref()));
+        if (joint && (slot != null || self.replacing())) { return Commit(status = .rebuild); }
+        if (decl.method.initializes()) {
+            self.checks.constructors.set(symbol.index, true);
+        }
+        _ first = self.results.len();
+        self.regions(p, requests, frame.state$.mut_ref(), decl.generic != null, direct, joint);
+        ir.Attribute? evaluation = if decl.method.evaluation != null {
+            frame.body.attrs(frame.body.root())[0]
+        } else { null };
+        _ facts = frame.state.take_facts(frame.body$.ref());
+        _ function! = Function(body = frame.body$.move(), generic = decl.generic != null, evaluation = evaluation,
+            facts = facts, constructor = decl.method.initializes(), direct = direct, isolated = isolated,
+            borrowed_default = borrowed_default, contribution = contribution, standalone = standalone,
+            storage = if decl.method.evaluation == syntax.Evaluation.storage { decl.method.writable_storage }
+                else { null },
+            explicit_lifetime = decl.method.lifetime_attr != null, scopes = frame.scopes$.move());
+        function.ticket = state.ticket;
+        function.reads = state.inputs.take();
+        if (borrowed_default) {
+            ir.Replacement[0] empty = [];
+            self.results.originals.set(symbol.index, function.body.clone_with(p.ctx$.ref(), empty[..]));
+        }
+        _ count = self.results.len() - first;
+        if (joint) { function.isolated = false; }
+        else { function.regions = count; }
+        // 调用、默认值和约束只在所有权检查通过后随正文写入。替换中的联合默认值已交给整批复核。
+        if count > 0 && !joint || !frame.state.pending.empty() && (!self.replacing() || contribution != .none)
+            || decl.method.evaluation == syntax.Evaluation.discriminant {
+            self.checks.unpublished.set(symbol.index, PendingBody(declaration = decl.signature,
+                definition = frame.state.pending$.move()));
+        }
+        if count == 0 && slot is .some(index) {
+            self.results.items.set(symbol.index, function);
+            return self.check_range(index, index + 1);
+        }
+        self.enqueue(p, requests, function);
+        return self.check_range(first, self.results.len());
+    }
+
+    /// 布局请求可在函数体完成前提交已闭合的局部区域。重试时按原符号复用检查结果。
+    Void regions(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
+        sema.functions.FunctionState&! task, Bool generic, Bool direct, Bool joint
+    ) {
+        if (task.definitions.empty()) { return; }
+        _ count = task.definitions.len();
+        for Int i in 0..(count / 2) { task.definitions.swap(i, count - 1 - i); }
+        while !task.definitions.empty() {
+            _ region! = task.definitions.pop();
+            _ signature = region.body.attrs(region.body.root())[0];
+            _ key = func.symbol(p.ctx$.ref(), signature)$.some().index;
+            if (self.results.loaded.has(key)) {
+                if (direct) { self.results.items.get_mut(key)$.some().direct = true; }
+                continue;
+            }
+            if (self.replacing()) { self.results.reorder = true; }
+            _ facts = task.take_facts(region.body$.ref());
+            _ nested = Function(body = region.body$.move(), generic = generic, facts = facts,
+                evaluation = if region.initializer { signature } else { null },
+                nested = generic || region.initializer, constructor = false, explicit_lifetime = !region.initializer,
+                scopes = region.scopes$.move(),
+                direct = direct);
+            _ position = self.results.len();
+            self.enqueue(p, requests, nested);
+            if (joint) { self.results.loaded.set(key, position); }
+        }
+    }
+
+    /// 局部区域和所属正文按序检查，最后一项发布前失败时撤掉整段候选。
+    Void discard_regions(Self&! self, Int first, Int end) {
+        self.checks.unpublished.remove(self.results.order.get(end - 1));
+        for key in self.results.order.slice()[first..end] {
+            self.results.items.remove(key);
+            self.results.loaded.remove(key);
+        }
+        self.results.order.truncate(first);
+    }
+
+    Void publish_regions(
+        Self&! self, sema.signatures.Requests& requests, ir.Symbol symbol, ir.RequestObservation? version,
+        Int index, Int count
+    ) {
+        for Int i in (index - count)..index {
+            _ key = self.results.order.get(i);
+            self.results.items.get_mut(key)$.some().version = version;
+            self.results.loaded.set(key, i);
+        }
+        // 首次收集直接追加，刷新时所属声明已有预留位置。
+        if self.reserved_slot(requests, symbol, index - count) is .some(slot) {
+            self.results.order.pop();
+            self.results.loaded.set(symbol.index, slot);
+        }
+    }
+
+    // 来源检查完成后才知道是否有依赖具体数组长度的写入需要复核。
+    Bool keep(Self&! self, Bool review, ir.Symbol symbol) {
+        if (review) {
+            self.checks.deferred_calls.add(symbol.index);
+            return true;
+        }
+        return self.results.retain;
+    }
+
+    /// 已撤回或正在复核的提供者只能读取本轮结论。其余证明可直接参与首次检查。
+    ownership.initializers.Dependency? constructor_dependency(
+        self, convert.Pipeline& p, ir.Body& body
+    ) {
+        return ownership.initializers.Sources.dependency(p.ctx$.ref(), body, p.construct, { [ref self] symbol =>
+            self.checks.sources.ready(symbol)
+                || !self.checks.pending_proof(symbol) && self.results.sources.ready(symbol)
+        });
+    }
+
+    ir.Symbol? receiver_dependency(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, ir.Body& body, ir.Symbol owner
+    ) {
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            if (p.ctx.prototype(body.name(op)) != p.source.call) { continue; }
+            guard requests.receiver_definition(p.ctx$.ref(), body.attrs(op)[0]) is .some(symbol) else { continue; }
+            if (self.results.receiver_fields(symbol, self.checks$.ref()) == null
+                && !self.checks.recursive(owner, symbol)) {
+                return symbol;
+            }
+        }
+        return null;
+    }
+
+    Void enqueue(Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, Function function) {
+        _ symbol = func.symbol(p.ctx$.ref(), function.body.attrs(function.body.root())[0])$.some();
+        if (requests.receiver_definition(p.ctx$.ref(), function.body.attrs(function.body.root())[0]) != null) {
+            self.checks.methods.set(symbol.index, true);
+        }
+        self.results.order.add(symbol.index);
+        self.results.items.set(symbol.index, function);
+    }
+
+    Bool ready(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, ir.Body& body
+    ) {
+        _ symbol = func.symbol(p.ctx$.ref(), body.attrs(body.root())[0])$.some();
+        return self.constructor_dependency(p, body) == null
+            && self.receiver_dependency(p, requests, body, symbol) == null;
+    }
+
+    Bool ready_regions(
+        self, convert.Pipeline& p, sema.signatures.Requests& requests, sema.functions.FunctionState& state
+    ) {
+        for ref region in state.definitions.slice() {
+            if (!self.ready(p, requests, region.body$.ref())) { return false; }
+        }
+        return true;
+    }
+
+    // 入口与调用方同批生成，入口可能仍在等构造器或接收者的证明。
+    ir.Symbol? capture_dependency(self, convert.Pipeline& p, Function& item) {
+        _ body = item.body$.ref();
+        for fact in item.facts.borrows.slice() {
+            guard fact is .sync(index, environment, entry) else { continue; }
+            _ env = body.value(environment);
+            if (!needs_capture_sources(p.ctx$.ref(), body, body.result(body.operation(index)), env)) { continue; }
+            if self.results.items.get(entry.index) is .some(closure) && closure.captures.types != null { continue; }
+            return entry;
+        }
+        return null;
+    }
+
+    Bool defer_ownership(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, Int index,
+        ir.RequestNotifications&! after
+    ) {
+        if (self.ready(p, requests, self.results.body_at(index))
+            && self.capture_dependency(p, self.results.at(index)$.some()) == null) { return false; }
+        // 尚需联合求解的定义没有独立版本。等待队列继续持有正文。
+        _ key = self.results.order.get(index);
+        if (self.results.retain && !self.replacing()) {
+            self.results.loaded.set(key, index);
+        }
+        if self.results.items.get(key)$.some().ticket is .some(owner) {
+            p.ctx.shared.finish(owner, null, after);
+            self.results.items.get_mut(key)$.some().ticket = null;
+        }
+        self.checks.pending.add(index);
+        self.checks.work.add();
+        return true;
+    }
+
+    Bool finish_ownership(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, Int index, Function item!,
+        ownership.regions.Contracts& contracts, diagnostic.DiagnosticStore&! diagnostics, Bool track,
+        Int remaining, ir.RequestNotifications&! after
+    ) {
+        _ body = item.body$.ref();
+        _ signature = body.attrs(body.root())[0];
+        _ symbol = func.symbol(p.ctx$.ref(), signature)$.some();
+        _ pending! = self.checks.unpublished.take(symbol.index);
+        if (body.block_count() != 0) {
+            if requests.receiver_definition(p.ctx$.ref(), signature) is .some(method) {
+                if (self.replacing()) {
+                    self.checks.receivers.publish(method, contracts.fields_only(signature));
+                } else {
+                    self.results.receivers.publish(method, contracts.fields_only(signature));
+                }
+                self.checks.work.wake(UInt64(method.index) * 2);
+            }
+            if (item.constructor) {
+                _ source = if self.replacing() {
+                    self.checks.sources.publish(p.ctx$.ref(), signature, contracts)
+                } else { self.results.sources.publish(p.ctx$.ref(), signature, contracts) };
+                self.checks.work.wake(UInt64(source.index) * 2);
+            }
+        }
+        // 复核默认值需要清理插入前的正文。未改写时可直接复用已检查的结果。
+        if (self.results.retain && item.borrowed_default) {
+            if (body.same_structure(self.results.originals.get(symbol.index)$.some())) {
+                self.results.originals.remove(symbol.index);
+            } else { item.isolated = false; }
+        }
+        if self.checks.previous.get(symbol.index) is .some(prior) {
+            if (!self.results.reorder && !prior.same_order(p, requests, item$.ref())) { self.results.reorder = true; }
+            _ change = prior.compare(p, requests, item$.ref(), symbol, self.results$.ref(), self.checks$.ref());
+            self.checks.previous.get_mut(symbol.index)$.some().change = change;
+            if (change == .proof && !self.checks.propagate(p, self.results$.ref(), symbol)) { return false; }
+        }
+        // 独立性由定义本身决定。临时求值也要验证读取，但不能向下一份发布表承诺可复用。
+        Bool independent;
+        if self.checks.previous.get(symbol.index) is .some(prior) {
+            independent = track && item.standalone && item.proofs.empty() && self.independent_edit(p, symbol, prior);
+            if !independent && pending is .some(ref! deferred) {
+                // 联合默认值复核不能代交约束。保留未知状态，交给完整检查。
+                if (item.regions > 0 || deferred.definition.has_constraints()) {
+                    self.checks.previous.get_mut(symbol.index)$.some().change = .unknown;
+                } else { self.checks.default_edits.append_all(deferred.definition.defaults.take()); }
+                pending = null;
+            }
+        } else {
+            // 已闭合区域由最后一项统一提交。待展开的默认值和提供者证明仍须联合确认。
+            _ ready = if pending is .some(ref candidate) {
+                !item.borrowed_default && !candidate.definition.needs_default_review()
+            } else { item.standalone };
+            independent = ready && item.proofs.empty();
+        }
+        _ reserved = self.replacing();
+        // 只有尚未排除的诊断需要延后提交。模板及其区域可先共享正文，具体实例仍须按调用图复核。
+        item.standalone = independent && item.loans.pending == null;
+        _ durable = track && item.standalone;
+        if (durable || pending$.ref() is .some(_) || !reserved && item.ticket != null) {
+            _ regions = item.regions;
+            if !item.publish_body(p, symbol, signature, diagnostics, after$.mut_ref(),
+                durable, pending$.move()) { return false; }
+            // 同次检查的区域只由最后一项发布。局部初值的提交键是自身，声明签名仍属于外层。
+            if (self.results.retain && regions > 0) {
+                self.results.loaded.set(symbol.index, index);
+                self.publish_regions(requests, symbol, item.version, index, regions);
+            }
+        } else if item.ticket is .some(owner) {
+            if (!p.ctx.shared.finish(owner, null, after)) { return false; }
+            item.ticket = null;
+        }
+        _ review = (!reserved || item.generic) && item.review(p.resolution$.ref(), symbol);
+        if (reserved && review) { self.results.instance_review = .pending; }
+        if (item.captures.types != null) { self.checks.work.wake(UInt64(symbol.index) * 2); }
+        if (self.keep(!reserved && review, symbol) || item.captures.types != null) {
+            self.results.items.set(symbol.index, item);
+            // 先归还通过检查的正文，再让其他遍历命中。局部区域由所属请求一起发布。
+            if (self.results.retain && remaining <= 1 && (!reserved || independent)
+                && !self.results.loaded.has(symbol.index)) {
+                self.results.loaded.set(symbol.index, index);
+            }
+        }
+        return true;
+    }
+
+    /// 闭包和先行求出的局部初值也属于当前定义。先核对所有版本，再一起加入交付顺序。
+    Bool activate(Self&! self, convert.Pipeline& p, ir.Symbol symbol, Bool direct) {
+        for key in self.results.unselected.get(symbol.index)$.some().slice() {
+            if (!self.results.items.get(key)$.some().current(p.ctx.shared$.ref())) { return false; }
+        }
+        _ regions! = self.results.unselected.take(symbol.index)$.some();
+        while true {
+            _ key = if regions.empty() { symbol.index } else { regions.pop() };
+            Function&! item = self.results.items.get_mut(key)$.some();
+            item.direct = direct;
+            _ review = item.review(p.resolution$.ref(), ir.Symbol(index = key));
+            _ index = self.results.len();
+            self.keep(review, ir.Symbol(index = key));
+            self.results.loaded.set(key, index);
+            self.results.order.add(key);
+            if (key == symbol.index) { break; }
+            self.results.unselected.remove(key);
+        }
+        return true;
+    }
+
+    /// 接收转换结果并交还实际安装的区间。布局求值可能已按需加载同一函数，先按符号复查。
+    public Commit commit(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests, ir.Body& item,
+        diagnostic.DiagnosticStore&! diagnostics, Conversion&! state, Outcome outcome!, Bool only, Bool root
+    ) {
+        if outcome$.ref() is .stale { return Commit(status = .failed); }
+        if outcome$.ref() is .interrupted(.failed(site, code)) {
+            _ text = p.ctx.attribute_name(code);
+            report(diagnostics, site, text, text);
+            return Commit(status = .failed);
+        }
+        Int? slot! = null;
+        if !only && state.signature is .some(decl) {
+            _ symbol = func.symbol(p.ctx$.ref(), decl.signature)$.some();
+            _ activate = self.results.unselected.has(symbol.index);
+            if self.results.items.get_mut(symbol.index) is .some(ready)
+                && (activate || self.results.loaded.has(symbol.index)) {
+                if outcome$.ref() is .local(source) {
+                    guard ready.ticket is .some(owner) && owner.same(source) else { return Commit(status = .failed); }
+                }
+                if (!ready.current(p.ctx.shared$.ref())) { return Commit(status = .failed); }
+                if (!activate) {
+                    if (root) { ready.direct = true; }
+                    return Commit();
+                }
+            }
+            if (activate) {
+                if (!self.activate(p, symbol, root)) { return Commit(status = .failed); }
+                return Commit();
+            }
+            slot = self.reserved_slot(requests, symbol, self.results.len());
+        }
+        _ direct = root || slot != null;
+        if outcome$.ref() is .interrupted(.waiting(demand)) {
+            // 局部初值依赖只发布已闭合的区域，外层函数仍属于当前任务。
+            _ first = self.results.len();
+            if (demand.local) {
+                _ pending! = state.saved.pop();
+                _ paused = pending.state.paused();
+                _ joint = !self.ready_regions(p, requests, pending.state$.ref());
+                if (joint && (slot != null || self.replacing())) { return Commit(status = .rebuild); }
+                self.regions(p, requests, pending.state$.mut_ref(), false, direct, joint);
+                if (first < self.results.len()) {
+                    _ last = self.results.order.last();
+                    // 区域可以先发布。外层恢复时仍要核对挂起前的版本。
+                    Function&! partial = self.results.items.get_mut(last)$.some();
+                    for read in state.inputs.slice() { partial.reads.add(read); }
+                    if (!joint) {
+                        partial.regions = self.results.order.len() - first - 1;
+                        self.checks.unpublished.set(last, PendingBody(declaration = state.signature$.some().signature,
+                            definition = sema.generic_checks.Definition(owner = ir.Symbol(index = last))));
+                    }
+                }
+                if (paused) { state.saved.add(pending); }
+            }
+            _ pending! = demand;
+            if state.signature is .some(decl) { pending.caller = func.symbol(p.ctx$.ref(), decl.signature); }
+            return self.check_range(first, self.results.len(), pending);
+        }
+        if outcome$.move() is .ready(frame) {
+            _ decl = state.signature$.some();
+            _ symbol = func.symbol(p.ctx$.ref(), decl.signature)$.some();
+            return self.publish(p, requests, decl, symbol, frame, direct, slot, state);
+        }
+        // 命中和同批接管都应已在上面找到有效正文。只有纯签名和外部存储允许没有正文。
+        if (only) { return Commit(); }
+        if state.signature is .some(decl) {
+            if (decl.method.evaluation != syntax.Evaluation.storage || !decl.method.external()) {
+                return Commit(status = .failed);
+            }
+            Fn<Void, ir.RequestObservation> observe = { [ref! self] read =>
+                read.record(self.results.declaration_inputs$.mut_ref());
+            };
+            if (!decl.observe(p.ctx$.ref(), p.resolution$.ref(), observe$.ref())) { return Commit(status = .failed); }
+            return Commit();
+        }
+        if direct {
+            for read in state.inputs.slice() { read.record(self.results.declaration_inputs$.mut_ref()); }
+            return Commit();
+        }
+        report(diagnostics, item.location(item.root()), "missing_definition", "missing definition");
+        return Commit(status = .failed);
+    }
+
+    /// 遍历时只选出下一项依赖。转换和等待均发生在此借用结束后。
+    public Step next(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
+        diagnostic.DiagnosticStore&! diagnostics, Work&! work
+    ) {
+        if work is .dependencies(ref! path, calls, root) {
+            _ replacing = self.replacing();
+            if (replacing && root == null) { return .finished(.rebuild); }
+            // 候选槽只供交付顺序规划。求值沿已提交正文遍历，只有补入或替换定义才需要修改工作队列。
+            if self.results.dependency(p, requests, path, root, calls) is .some(symbol) {
+                if (self.results.loaded.has(symbol.index)) { return .validate(symbol); }
+                // 填槽或追加都不移动已有位置。禁止覆盖尚未提交的候选和检查任务移出的正文。
+                if replacing && (self.checks.checking != 0 || self.results.items.has(symbol.index)) {
+                    return .finished(.rebuild);
+                }
+                return .load(symbol, null);
+            }
+            if (root == null) { return .finished(.submitted); }
+            for symbol in path.closure.slice() {
+                guard self.committed(symbol) && self.results.items.get(symbol.index) is .some(item)
+                    else { return .finished(.failed); }
+                // 复核中的旧版本仍可供比较，不能让求值提前使用待提交的证明。
+                if replacing && (self.checks.reviewing.has(symbol.index) || !item.proofs.empty()) {
+                    return .finished(.rebuild);
+                }
+                if (!item.current(p.ctx.shared$.ref())) { return .finished(.failed); }
+            }
+            if (replacing) { return .finished(.submitted); }
+            return self.check(p, requests, diagnostics, path);
+        }
+        if work$.ref() is .ownership(_) { return self.check(p, requests, diagnostics); }
+        return .finished(.failed);
+    }
+
+    /// 同一根可以有多个并行遍历。只有交出转换帧的工作能取回它，其他任务按正文键订阅。
+    public UInt64? suspended_slot(Work& work) {
+        if work is .dependencies(ref path, _, _) { return path.load; }
+        if work is .ownership(slot) { return slot; }
+        return null;
+    }
+
+    /// 只在首次挂起时分配编号。编号归遍历所有，跨轮重置检查队列时也不复用。
+    public Void suspend_load(
+        Self&! self, Work&! work, Conversion state, Int? waiter, sema.signatures.Demand demand
+    ) {
+        if waiter is .some(task) { self.checks.work.depend(task, UInt64(demand.symbol.index) * 2 + 1); }
+        if Self.suspended_slot(work) is .some(slot) {
+            self.checks.suspended.set(slot, state);
+            return;
+        }
+        self.next_load += 1;
+        _ slot = self.next_load;
+        if work is .dependencies(ref! path, _, _) { path.load = slot; }
+        else if work is .ownership(ref! id) { id$.set(slot); }
+        else { assert(false); }
+        self.checks.suspended.set(slot, state);
+    }
+
+    public Conversion&? suspended_definition(self, Work& work) {
+        guard Self.suspended_slot(work) is .some(slot) else { return null; }
+        return self.checks.suspended.get(slot);
+    }
+
+    public Void abandon_load(Self&! self, UInt64 slot) { self.checks.suspended.remove(slot); }
+
+    /// 恢复状态移交给任务，等待期间不借用表中槽位。
+    public Conversion? take_definition(
+        Self&! self, sema.signatures.Requests& requests, Work& work, ir.Symbol symbol
+    ) {
+        guard requests.symbols_view().header(symbol) is .some(header) && header.input >= 0 else { return null; }
+        if Self.suspended_slot(work) is .some(slot) && self.checks.suspended.take(slot) is .some(saved)
+            && saved.index == header.input { return saved; }
+        return Conversion(index = header.input);
+    }
+
+    /// 依赖闭包必须能从索引取回已完成的函数体，或持有正在替换的原槽。
+    public Bool has_definition(self, ir.Symbol symbol) {
+        return self.checks.previous.has(symbol.index) || self.results.loaded.has(symbol.index);
+    }
+
+    // 偶数键等待构造器或方法的借用来源，奇数键等待常量。
+    public Void published(Self&! self, ir.Symbol symbol) {
+        self.checks.work.wake(UInt64(symbol.index) * 2 + 1);
+    }
+
+    Step check(
+        Self&! self, convert.Pipeline& p, sema.signatures.Requests& requests,
+        diagnostic.DiagnosticStore&! diagnostics, Dependencies&? path = null
+    ) {
+        while self.checks.work.next() is .some(task) {
+            _ index = self.checks.pending.get(task);
+            _ item = self.results.at(index)$.some();
+            _ symbol = func.symbol(p.ctx$.ref(), item.body.attrs(item.body.root())[0])$.some();
+            self.checks.waiting.remove(symbol.index);
+            if self.constructor_dependency(p, item.body$.ref()) is .some(dep) {
+                self.checks.wait_for(task, symbol, dep.symbol, dep.site);
+                if (!self.replacing() && !self.checks.constructors.has(dep.symbol.index)) {
+                    return .load(dep.symbol, task);
+                }
+                continue;
+            }
+            if self.receiver_dependency(p, requests, item.body$.ref(), symbol) is .some(method) {
+                self.checks.wait_for(task, symbol, method);
+                if (!self.replacing() && !self.checks.methods.has(method.index)) { return .load(method, task); }
+                continue;
+            }
+            if self.capture_dependency(p, item) is .some(entry) {
+                self.checks.wait_for(task, symbol, entry);
+                continue;
+            }
+            if self.checks.reviewing.get(symbol.index) is .some(dirty) {
+                if (dirty$.get()) {
+                    _ result = self.results.review_user(p, requests, self.checks$.mut_ref(), symbol);
+                    if (result == .rebuild) { return .finished(.rebuild); }
+                    // 失败的证明仍未就绪。只检查其他独立任务，依赖者不能退回旧证明。
+                    if (result == .failed) { continue; }
+                }
+                self.checks.reviewing.remove(symbol.index);
+                self.checks.work.wake(UInt64(symbol.index) * 2);
+                continue;
+            }
+            return .check(index);
+        }
+        if (!self.checks.work.idle() && self.checks.failure == null) {
+            return .finished(self.checks.blocked(requests.symbols_view(), self.results$.ref(), path, diagnostics));
+        }
+        if self.checks.failure is .some(loc, code, message) {
+            report(diagnostics, loc, p.ctx.attribute_name(code), p.ctx.attribute_name(message));
+            self.checks.failure = null;
+            return .finished(.failed);
+        }
+        if (self.replacing()) { self.checks.pending.clear(); }
+        return .finished(.submitted);
+    }
+}
+
+public enum Stage { syntax_ir, check, resolution, signatures, sema_ir, core_ir, llvm_ir, runtime }
+
+/// 内存序在核心库的分派分支中已经是常量，不能把动态值直接交给原子指令。
+Bool lower_atomic(convert.Pipeline& p, ir.Body&! body, ir.Operation op, mem.AtomicKind kind) {
+    _ ctx = p.ctx$.ref();
+    _ count = if kind == .load { 1 } else if kind == .compare_exchange { 3 } else { 2 };
+    _ orders = if kind == .compare_exchange { 2 } else { 1 };
+    guard body.input_count(op) == count + orders
+        && p.loan_access(body.type_of(body.input(op, 0))) == false
+        && p.integer_bits(body, body.input(op, count)) is .some(bits)
+        && bits <= UInt64(4) && mem.order(Int(bits)) is .some(success) else { return false; }
+    mem.Order? failure! = null;
+    if (orders == 2) {
+        guard p.integer_bits(body, body.input(op, count + 1)) is .some(raw)
+            && raw <= UInt64(4) && mem.order(Int(raw)) is .some(f) else { return false; }
+        failure = f;
+    }
+    _ access = mem.Atomic(kind = kind, success = success, failure = failure);
+    if (!access.valid()) { return false; }
+    ir.Attribute[1] attrs = [access.encode(ctx)];
+    _ address = body.input(op, 0);
+    _ t = body.type_of(address);
+    ir.Value[3] inputs! = [address, address, address];
+    ir.Type[3] types! = [t, t, t];
+    for Int i in 1..count {
+        inputs[i] = body.input(op, i);
+        types[i] = body.type_of(inputs[i]);
+    }
+    ir.Type[1] outputs = [body.type_of(body.result(op))];
+    _ name = ctx.specialize(p.memory.atomic, types[..count], outputs[..]);
+    return body.refine(ctx, op, name, inputs[..count], attrs[..]);
+}
+
+/// 转储和运行期发射共用同一套目标转换与验证。
+public async Bool lower_core(
+    convert.Pipeline& p, ir.Body&! body, diagnostic.DiagnosticStore&! diagnostics,
+    sema.applications.Bindings& bindings, ir.Type? result = null
+) {
+    _ ctx = p.ctx$.ref();
+    _ layouts = bindings.layouts;
+    // 无体内建声明没有外部链接目标。入口和选中的单个调用都必须先完成内建降级。
+    if body.name(body.root()) == p.source.func && body.block_count() == 0
+        && func.symbol(ctx, body.attrs(body.root())[0]) is .some(symbol)
+        && bindings.names.origin(ctx, symbol) is .some(header) && header.intrinsic() {
+        return report(diagnostics, body.location(body.root()), "unsupported_builtin_lowering", "builtin entry");
+    }
+    // 异步定义和调用必须先转换挂起点与入口约定，不能直接替换为同步 core.func。
+    if (body.name(body.root()) == p.source.func && func.is_async(ctx, body.attrs(body.root())[0])) {
+        return report(diagnostics, body.location(body.root()), "unsupported_async_lowering", "async entry");
+    }
+    // 所有权检查完成后，按唯一使用链将构造目标直接绑定到最终存储。
+    placement.Placement? plan! = null;
+    if body.name(body.root()) == p.source.func && body.block_count() > 0
+        && func.component(ctx, body.attrs(body.root())[0], 0) is .some(t)
+        && layouts.fixed_result(ctx, body.attrs(body.root())[0], t) {
+        plan = placement.Placement(p.loan_ops());
+        if plan is .some(ref! selected) && !selected.bind_result(p, body, body.root(), t) {
+            return report(diagnostics, body.location(body.root()), "invalid_placement", "cannot bind result");
+        }
+    }
+    Int i! = body.operation_count();
+    while i > 1 {
+        i -= 1;
+        _ op = body.operation(i);
+        _ kind = p.ctx.prototype(body.name(op));
+        _ direct = kind == p.source.call || kind == p.source.address_of;
+        if (kind == p.checkpoint || p.tasks.contains(kind)
+            || direct && func.is_async(ctx, body.attrs(op)[0])
+            || kind == p.source.call_indirect && func.is_async(ctx, body.type_of(body.input(op, 0)))) {
+            return report(diagnostics, body.location(op), "unsupported_async_lowering", "async call or address");
+        }
+        if direct && func.symbol(ctx, body.attrs(op)[0]) is .some(symbol)
+            && bindings.names.origin(ctx, symbol) is .some(header) && header.intrinsic() {
+            if kind == p.source.call && header.atomic(ctx) is .some(action) {
+                if (lower_atomic(p, body, op, action)) { continue; }
+                return report(diagnostics, body.location(op), "invalid_atomic_operation", "invalid atomic operation");
+            }
+            return report(diagnostics, body.location(op), "unsupported_builtin_lowering", "builtin call or address");
+        }
+        if direct && func.component(ctx, body.attrs(op)[0], 0) is .some(t)
+            && layouts.fixed_result(ctx, body.attrs(op)[0], t) {
+            if (kind == p.source.address_of) {
+                return report(diagnostics, body.location(op), "non_movable_value_transfer", "indirect result");
+            }
+            if !(plan$.ref() is .some(_)) { plan = placement.Placement(p.loan_ops()); }
+            if plan is .some(ref! selected) && !selected.bind_result(p, body, op, t) {
+                return report(diagnostics, body.location(op), "invalid_placement", "cannot bind call result");
+            }
+        }
+        // 可移动值保留原求值点，旧对象的析构不能提前到构造实参的最后一次读取之前。
+        if kind == p.construct
+            && p.element(body.type_of(body.input(op, 0))) is .some(t) && !layouts.movable(t) {
+            if !(plan$.ref() is .some(_)) { plan = placement.Placement(p.loan_ops()); }
+            if plan is .some(ref! selected) { selected.collect(p, body, op); }
+        }
+        if parametric.layout_type(p.ctx$.ref(), body.name(op), body.attrs(op)) is .some(t) {
+            guard representation.answer(p.ctx$.ref(), t, body.attrs(op)[0]) is .some(value) else {
+                return report(diagnostics, body.location(op), "invalid_layout", "expected a concrete type");
+            }
+            ir.Attribute[1] attrs = [value];
+            if (!body.refine(p.ctx$.ref(), op, p.math.constant, attrs[..])) {
+                return report(diagnostics, body.location(op), "invalid_layout", "invalid layout query");
+            }
+        }
+    }
+    if plan is .some(ref! selected) && !selected.finish(p, body) {
+        return report(diagnostics, body.location(body.root()), "invalid_placement", "cannot place constructor");
+    }
+    _ passes! = ir.PassManager();
+    if (result != null) { passes.convert(p.comptime_region, p.initializer, p.to_core$.ref()); }
+    else if (body.name(body.root()) == p.globals.global) {
+        passes.convert(p.globals.global, p.memory.globals.global, p.to_core$.ref());
+    }
+    else { passes.convert(p.source.func, p.functions.func, p.to_core$.ref()); }
+    if passes.run(p.ctx$.ref(), body, p.ctx.shared$.ref()) is .some(issue) {
+        return report(diagnostics, issue.location, "core_conversion_failed", "cannot lower to core");
+    }
+    if result is .some(t) {
+        if (p.functions.matches_initializer(p.ctx$.ref(), body, p.initializer, t)) { return true; }
+        return report(diagnostics, body.location(body.root()), "invalid_comptime_region", "invalid core initializer");
+    }
+    if (body.name(body.root()) == p.memory.globals.global) {
+        if (p.memory.globals.matches(p.ctx$.ref(), body, p.functions.ret)) { return true; }
+        return report(diagnostics, body.location(body.root()), "invalid_global", "invalid core global");
+    }
+    if (!p.functions.matches(p.ctx$.ref(), body)) {
+        return report(diagnostics, body.location(body.root()), "invalid_core", "invalid core function");
+    }
+    return true;
+}
+
+/// 同一个已检查实例只转换一次，编译期执行不会消费运行期的可达队列。
+public async Bool prepare(
+    convert.Pipeline& p, reachability.Program&! program, Int index, ir.Location site,
+    diagnostic.DiagnosticStore&! diagnostics, sema.applications.Bindings& bindings
+) {
+    if (!program.materialize(p, index, bindings)) {
+        _ loc = if program.request(index) is .some(checked, _) {
+            _ definition = program.templates.get(checked);
+            definition.body.location(definition.body.root())
+        } else { site };
+        return report(diagnostics, loc,
+            "invalid_specialization", "could not materialize checked generic definition");
+    }
+    ir.Body&! body = program.body(index);
+    return body.name(body.root()) == p.functions.func || lower_core(p, body, diagnostics, bindings);
+}
+
+/// 只为可达的 LLVM 操作发射静态数据。不同实例共享字节串，断言位置沿用定义处的源码映射。
+public struct StaticData: Movable {
+    map.WyHashMap<Int, Bool> emitted! = map.WyHashMap<Int, Bool>();
+    public list.ArrayList<mem.Global> pending! = list.ArrayList<mem.Global>();
+    Bool reports! = false;
+
+    public Void exports(Self&! self, convert.Pipeline& pipeline) {
+        pipeline.resolution.exported_globals(pipeline.ctx$.ref(), self.pending$.mut_ref());
+        for binding in self.pending.slice() { self.emitted.set(binding.symbol.index, true); }
+    }
+
+    public Void collect(
+        Self&! self, emit.Output&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops,
+        sources.SourceStore&! files, Int ordinal
+    ) {
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            _ kind = ctx.prototype(body.name(op));
+            if (kind == ops.memory.globals.address_of) {
+                _ binding = mem.Global.decode(ctx, body.attrs(op)[0])$.some();
+                if (self.emitted.has(binding.symbol.index)) { continue; }
+                self.emitted.set(binding.symbol.index, true);
+                if mem.byte_data(ctx, binding.symbol) is .some(bytes) {
+                    emit.byte_global(text, ctx, binding, bytes);
+                } else { self.pending.add(binding); }
+            }
+            if (kind != ops.functions.trap || func.failure_reason(ctx, body.attrs(op)) != func.Failure.assertion) {
+                continue;
+            }
+            if (!self.reports) { emit.assertion_runtime(text); self.reports = true; }
+            _ loc = body.location(op);
+            _ site = reporter.diagnostic_location(files, source.SourceId(loc.source$.some()),
+                std.jiang.syntax.Span(loc.start, loc.length));
+            emit.assertion_site(text, ordinal, op, site[..]);
+        }
+    }
+}
+
+/// 可达性确定后转换表只读。每个任务独占函数体和 Pass 的分析缓存。
+public struct Lowered: Movable, Sendable {
+    public ir.Body body;
+    public ir.Issue? issue;
+}
+
+struct LLVMRoots: Copyable, Sendable {
+    ir.OperationName function;
+    ir.OperationName global;
+    ir.OperationName target_function;
+    ir.OperationName target_global;
+
+    LLVMRoots from_pipeline(convert.Pipeline& p) {
+        return LLVMRoots(function = p.functions.func, global = p.memory.globals.global,
+            target_function = p.target.functions.func, target_global = p.target.memory.globals.global);
+    }
+
+    async ir.Issue? apply(
+        self, ir.Context& ctx, ir.RequestManager& shared, ir.ConversionTarget& target, ir.Body&! body
+    ) {
+        _ passes! = ir.PassManager();
+        if (body.name(body.root()) == self.global) { passes.convert(self.global, self.target_global, target); }
+        else { passes.convert(self.function, self.target_function, target); }
+        return passes.run(ctx, body, shared);
+    }
+}
+
+/// 按操作数合并相邻的小函数。单个大函数仍由一个任务独占。
+list.ArrayList<ir.Body> take_group(list.ArrayList<ir.Body?>&! input, Int budget) {
+    _ group! = list.ArrayList<ir.Body>();
+    Int cost! = 0;
+    while !input.empty() && cost < budget {
+        _ body = input.pop()$.some();
+        cost += body.operation_count();
+        group.add(body);
+    }
+    return group;
+}
+
+@life()
+async list.ArrayList<Lowered> lower_group(
+    LLVMRoots roots, ir.Context& ctx, ir.RequestManager& shared, ir.ConversionTarget& target,
+    list.ArrayList<ir.Body> group!
+) {
+    _ output! = list.ArrayList<Lowered>(group.len());
+    while !group.empty() {
+        _ body! = group.pop();
+        _ issue = roots.apply(ctx, shared, target, body$.mut_ref());
+        _ item = Lowered(body = body, issue = issue);
+        output.add(item);
+    }
+    return output;
+}
+
+/// 逆序收回整批任务，调用方按定义顺序取出并报告错误。任务不借用 Program 或诊断存储。
+@life()
+public async list.ArrayList<Lowered> lower_batch(
+    convert.Pipeline& p, list.ArrayList<ir.Body?>&! input, Int limit, Int budget = 128
+) {
+    assert(limit > 0 && budget > 0 && !input.empty());
+    return convert_batch(p.ctx$.ref(), p.ctx.shared$.ref(), p.to_llvm$.ref(), LLVMRoots.from_pipeline(p),
+        input, limit, budget);
+}
+
+@life()
+async list.ArrayList<Lowered> convert_batch(
+    ir.Context& ctx, ir.RequestManager& shared, ir.ConversionTarget& target, LLVMRoots roots,
+    list.ArrayList<ir.Body?>&! input, Int limit, Int budget
+) {
+    _ pending! = list.ArrayList<Task<list.ArrayList<Lowered>>^>();
+    Int count! = 0;
+    while !input.empty() && pending.len() < limit {
+        _ group = take_group(input, budget);
+        // 同一预算内挤入许多短函数时，跨域交接与签名检查的开销超过了并行收益。
+        if (pending.empty() && (limit == 1 || input.empty() || group.len() >= 16)) {
+            return lower_group(roots, ctx, shared, target, group);
+        }
+        count += group.len();
+        Task<list.ArrayList<Lowered>>^ worker = new Task(domain = domains.worker) {
+            [ctx, shared, target, roots, group] => lower_group(roots, ctx, shared, target, group)
+        };
+        pending.add(worker);
+    }
+    _ output! = list.ArrayList<Lowered>(count);
+    while !pending.empty() {
+        _ task = pending.pop();
+        output.append_all(task.await());
+    }
+    return output;
+}
+
+public async Bool lower_llvm(
+    convert.Pipeline& p, ir.Body&! body, diagnostic.DiagnosticStore&! diagnostics
+) {
+    _ roots = LLVMRoots.from_pipeline(p);
+    _ failure = roots.apply(p.ctx$.ref(), p.ctx.shared$.ref(), p.to_llvm$.ref(), body);
+    return verify_llvm(p, body, failure, diagnostics);
+}
+
+public Bool verify_llvm(
+    convert.Pipeline& p, ir.Body& body, ir.Issue? failure, diagnostic.DiagnosticStore&! diagnostics
+) {
+    if failure is .some(issue) {
+        return report(diagnostics, issue.location, "llvm_conversion_failed", "cannot lower to LLVM operations");
+    }
+    _ loc = body.location(body.root());
+    if (body.name(body.root()) == p.target.memory.globals.global) {
+        if (!p.target.memory.globals.matches(p.ctx$.ref(), body, p.target.functions.ret)) {
+            return report(diagnostics, loc, "invalid_global", "invalid LLVM global");
+        }
+    } else if (!p.target.functions.matches(p.ctx$.ref(), body)) {
+        return report(diagnostics, loc, "invalid_llvm_function", "invalid LLVM function");
+    }
+    return true;
+}
+
+public async Bool dump_checked(
+    convert.Pipeline& p, ir.Body&! body, Stage stage, std.StringBuilder&! text,
+    diagnostic.DiagnosticStore&! diagnostics, sema.applications.Bindings& bindings
+) {
+    if (stage != .sema_ir && !lower_core(p, body, diagnostics, bindings)) { return false; }
+    return dump(p, body, stage, text, diagnostics);
+}
+
+public async Bool dump(
+    convert.Pipeline& p, ir.Body&! body, Stage stage, std.StringBuilder&! text, diagnostic.DiagnosticStore&! diagnostics
+) {
+    if (stage == .llvm_ir && !lower_llvm(p, body, diagnostics)) { return false; }
+    text.append(ir.format_body(p.ctx$.ref(), body).bytes());
+    return true;
+}

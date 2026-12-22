@@ -912,6 +912,7 @@ pattern_list
   等价于 `ref! _ name`。这适用于 match payload、独立解构和 lambda capture。
 - 普通变量定义不能使用左侧 `ref`。定义引用变量时使用 RHS 借用表达式，例如
   `Int& shared = value$.ref();` 或 `Int&! unique = value$.mut_ref();`。
+  拥有切片字段沿用该写法，例如 `Int[]& view = self.text$.ref();`。
 - 独立解构必须以括号为语法入口；即使只有一个 binding，也写 `(ref name) = value;`。
   by-value 解构不能省略类型位置，例如 `(_ left, Int right) = pair;`。
 - type pattern 可以具体、完整推导或局部推导，例如 `Int value`、`_ value`、

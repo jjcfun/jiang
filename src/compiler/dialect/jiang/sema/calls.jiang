@@ -4,10 +4,12 @@
 
 import ir;
 import source;
+alias contributions = import "./contributions.jiang";
 alias issues = import "./issues.jiang";
 alias Issue = issues.Issue;
 import parametric;
 import func;
+import place;
 import arith;
 alias generic = import "./generics.jiang";
 alias inference = import "./inference.jiang";
@@ -34,7 +36,7 @@ public struct DefaultUse: Copyable, Sendable {
     }
 
     public DefaultUse? decode(ir.Context& ctx, ir.Attribute[]& attrs) {
-        guard attrs.length == 1 && ctx.is_dialect(ctx.dialect_of(attrs[0]), 0, "jiang.sema")
+        guard contributions.valid(ctx, attrs, true) && ctx.is_dialect(ctx.dialect_of(attrs[0]), 0, "jiang.sema")
             && string.equal(ctx.attribute_name(attrs[0]), "default_use") else { return null; }
         _ args = ctx.arguments(attrs[0]);
         guard args.length == 4 && args[0] is .symbol_ref(caller) && args[1] is .symbol_ref(target)
@@ -60,30 +62,56 @@ public struct PendingDefault: Copyable, Sendable {
     public DefaultUse use;
     public ir.Location site;
     public Bool field;
+
+    /// 回边的调用位置与被调方的默认值种类决定诊断。
+    @life()
+    public Issue cycle(self) {
+        UInt8[]& code = if self.field { "recursive_field_initializer" } else { "recursive_parameter_default" };
+        return Issue(location = self.site, code = code);
+    }
 }
 
 public struct DefaultDependencies: Movable, Sendable {
     // 按调用方定位图中的操作。只有嵌套调用的目标参与成环检查。
     map.WyHashMap<Int, list.ArrayList<(ir.Operation, DefaultUse)>> edges! =
         map.WyHashMap<Int, list.ArrayList<(ir.Operation, DefaultUse)>>();
-    public list.ArrayList<ir.Operation> vacant! = list.ArrayList<ir.Operation>();
+    // 嵌套定义可能以外层符号调用。两端均不能按调用方整体撤边，按来源撤回后随图重建。
+    map.WyHashMap<Int, Bool> shared! = map.WyHashMap<Int, Bool>();
 
     // 同一默认体只需按首次发现顺序加载一次。反向索引只收录借用边。
     map.WyHashMap<Int, list.ArrayList<ir.Symbol>> callers! = map.WyHashMap<Int, list.ArrayList<ir.Symbol>>();
     public list.ArrayList<ir.Symbol> borrowed! = list.ArrayList<ir.Symbol>();
-    map.WyHashMap<Int, Bool> recorded! = map.WyHashMap<Int, Bool>();
+    map.WyHashMap<Int, ir.Operation> recorded! = map.WyHashMap<Int, ir.Operation>();
 
-    public Bool contains(self, ir.Attribute key) { return self.recorded.has(key.index); }
+    public Bool empty(self) { return self.recorded.empty(); }
+
+    public Void note_source(Self&! self, ir.Symbol caller, ir.Symbol origin) {
+        if (caller == origin) { return; }
+        self.shared.set(caller.index, true);
+        self.shared.set(origin.index, true);
+    }
+
+    public Bool replaceable(self, ir.Symbol symbol) { return !self.shared.has(symbol.index); }
+
+    /// 缺少其他候选时，只有不贡献默认值依赖且不被借用的定义可独立提交。
+    public Bool independent(self, ir.Symbol symbol) {
+        return self.replaceable(symbol) && !self.edges.has(symbol.index) && !self.has_callers(symbol);
+    }
+
+    public ir.Operation? find(self, ir.Attribute key) {
+        if self.recorded.get(key.index) is .some(op) { return op$.get(); }
+        return null;
+    }
 
     public Bool record(Self&! self, ir.Attribute key, DefaultUse use, ir.Operation op) {
-        if (self.contains(key) || self.cyclic(use)) { return false; }
+        if (self.recorded.has(key.index) || self.cyclic(use)) { return false; }
         self.insert_validated(key, use, op);
         return true;
     }
 
     public Void insert_validated(Self&! self, ir.Attribute key, DefaultUse use, ir.Operation op) {
         self.edges.get_or_insert(use.caller.index, list.ArrayList<(ir.Operation, DefaultUse)>()).add((op, use));
-        self.recorded.set(key.index, true);
+        self.recorded.set(key.index, op);
         if (!use.borrowed) { return; }
         list.ArrayList<ir.Symbol>&! users = self.callers.get_or_insert(use.target.index, list.ArrayList<ir.Symbol>());
         if (users.empty()) { self.borrowed.add(use.target); }
@@ -96,28 +124,31 @@ public struct DefaultDependencies: Movable, Sendable {
         return false;
     }
 
+    public Bool has_callers(self, ir.Symbol target) { return self.callers.has(target.index); }
+
     /// 一次只读一个节点。被替换的调用方由本轮新边直接提供。
-    public Void adjacent(
+    public Bool adjacent(
         self, Int node, Bool reverse, map.WyHashMap<Int, Bool>& replaced, list.ArrayList<ir.Symbol>&! out
     ) {
+        if (self.shared.has(node)) { return false; }
         if (reverse) {
-            guard self.callers.get(node) is .some(users) else { return; }
+            guard self.callers.get(node) is .some(users) else { return true; }
             for user in users.slice() { if (!replaced.has(user.index)) { out.add(user); } }
-            return;
+            return true;
         }
-        if (replaced.has(node)) { return; }
-        guard self.edges.get(node) is .some(items) else { return; }
+        if (replaced.has(node)) { return true; }
+        guard self.edges.get(node) is .some(items) else { return true; }
         for item in items.slice() { if (item[1].borrowed) { out.add(item[1].target); } }
+        return true;
     }
 
     /// 任务汇合后按调用方撤回。同一目标的来边只整理一次，最后一个调用方消失时才整理加载顺序。
     public Bool withdraw(
         Self&! self, ir.Context& ctx, ir.Body&! body, ir.OperationName empty,
-        ir.Symbol[]& owners, map.WyHashMap<Int, Bool>& replaced
+        ir.Symbol[]& owners, map.WyHashMap<Int, Bool>& replaced, list.ArrayList<ir.Operation>&! vacant
     ) {
         _ touched! = map.WyHashMap<Int, Bool>();
         Bool changed! = false;
-        ir.Attribute[0] none = [];
         for owner in owners {
             guard self.edges.take(owner.index) is .some(items) else { continue; }
             for item in items.slice() {
@@ -129,9 +160,8 @@ public struct DefaultDependencies: Movable, Sendable {
                     self.remove_callers(use.target, replaced);
                 }
                 assert(self.recorded.remove(body.attrs(op)[0].index));
-                assert(body.refine(ctx, op, empty, none[..]));
-                body.set_location(op, ir.Location(source = null, start = 0, length = 0));
-                self.vacant.add(op);
+                contributions.vacate(ctx, body, op, empty);
+                vacant.add(op);
             }
         }
         if (self.borrowed.len() != self.callers.len()) {
@@ -166,6 +196,21 @@ public struct DefaultDependencies: Movable, Sendable {
         }
     }
 
+    /// 直接提交与索引恢复均按图中首次发布顺序收集。内层调用可以先于源码位置更早的外层调用。
+    public Bool nested_edges(
+        self, ir.Body& graph, ir.Symbol caller, list.ArrayList<PendingDefault>&! edges,
+        Fn<Bool?, ir.Symbol> field
+    ) {
+        if (!self.replaceable(caller)) { return false; }
+        guard self.edges.get(caller.index) is .some(items) else { return true; }
+        for item in items.slice() {
+            if (!item[1].nested) { continue; }
+            guard field(item[1].target) is .some(kind) else { return false; }
+            edges.add(PendingDefault(use = item[1], site = graph.location(item[0]), field = kind));
+        }
+        return true;
+    }
+
     /// 独占构建索引时直接读取邻接表。
     public Bool cyclic(self, DefaultUse use) {
         PendingDefault[0] empty = [];
@@ -177,14 +222,17 @@ public struct DefaultDependencies: Movable, Sendable {
 
 /// 先反查需要复核的调用方，再收集展开所需的默认体。本轮新增边的两端都是已知起点。
 public struct DefaultReview: Movable {
+    public Int revision! = -1;
     public list.ArrayList<ir.Symbol> users! = list.ArrayList<ir.Symbol>();
     public list.ArrayList<ir.Symbol> bodies! = list.ArrayList<ir.Symbol>();
 
-    Void walk(
+    Bool walk(
         ir.Symbol[]& roots, PendingDefault[]& edges, Bool reverse, list.ArrayList<ir.Symbol>&! result,
-        Fn<Void, Int, Bool, list.ArrayList<ir.Symbol>&!>& read
+        Fn<Bool, Int, Bool, list.ArrayList<ir.Symbol>&!>& read
     ) {
         _ seen! = map.WyHashMap<Int, Bool>();
+        // 未编辑的调用方也可能因读取了变化的证明而需要展开。两条路径命中时只检查一次。
+        for symbol in result.slice() { seen.set(symbol.index, true); }
         for edge in edges {
             if (!edge.use.borrowed) { continue; }
             _ seed = if reverse { edge.use.caller } else { edge.use.target };
@@ -192,7 +240,7 @@ public struct DefaultReview: Movable {
             seen.set(seed.index, true);
             result.add(seed);
         }
-        // 新边调用方已在编辑根中，反查时无需再次读取。
+        // 起点中有上游调用方的定义已列入 roots。
         _ skip = if reverse { result.len() } else { 0 };
         _ children! = list.ArrayList<ir.Symbol>();
         Int cursor! = 0;
@@ -200,21 +248,22 @@ public struct DefaultReview: Movable {
             _ node = if cursor < roots.length { roots[cursor] } else { result.get(cursor - roots.length + skip) };
             cursor += 1;
             children.clear();
-            read(node.index, reverse, children$.mut_ref());
+            if (!read(node.index, reverse, children$.mut_ref())) { return false; }
             for child in children.slice() {
                 if (seen.has(child.index)) { continue; }
                 seen.set(child.index, true);
                 result.add(child);
             }
         }
+        return true;
     }
 
-    public Void collect(
-        Self&! self, ir.Symbol[]& edited, PendingDefault[]& edges,
-        Fn<Void, Int, Bool, list.ArrayList<ir.Symbol>&!> read
+    public Bool collect(
+        Self&! self, ir.Symbol[]& roots, PendingDefault[]& edges,
+        Fn<Bool, Int, Bool, list.ArrayList<ir.Symbol>&!> read
     ) {
-        Self.walk(edited, edges, true, self.users$.mut_ref(), read$.ref());
-        Self.walk(self.users.slice(), edges, false, self.bodies$.mut_ref(), read$.ref());
+        return Self.walk(roots, edges, true, self.users$.mut_ref(), read$.ref())
+            && Self.walk(self.users.slice(), edges, false, self.bodies$.mut_ref(), read$.ref());
     }
 }
 
@@ -798,7 +847,9 @@ public struct OperandPlan: Movable {
     }
 
     /// 所有权复查保留模板操作数的类型，仅更新实参顺序、默认值和契约。
-    public Bool apply_selected(self, ir.Context& ctx, ir.Body&! body, Bool review) {
+    public Bool apply_selected(
+        self, ir.Context& ctx, ir.Body&! body, Bool review, place.Positions&! positions
+    ) {
         for change in self.selected.slice() {
             _ call = body.operation(change.call);
             _ block = body.parent_block(call)$.some();
@@ -824,6 +875,7 @@ public struct OperandPlan: Movable {
                 _ suffix = body.detach_before(call);
                 _ op = body.append(ctx, block, kind, empty[..], body.location(call), target[..]);
                 body.append_suffix(block, suffix);
+                if (review) { positions.inserted(body, op.index, call.index); }
                 inputs.add(body.result(op));
             }
             ir.Type[1] result = [body.type_of(body.result(call))];
@@ -833,7 +885,8 @@ public struct OperandPlan: Movable {
             if (review) {
                 _ symbol = func.symbol(ctx, change.signature)$.some();
                 attrs[0] = func.signature(ctx, symbol, result[0], types.slice(),
-                    func.requires_unsafe(ctx, change.signature), contract = func.contract(ctx, change.signature));
+                    func.requires_unsafe(ctx, change.signature), contract = func.contract(ctx, change.signature),
+                    asynchronous = func.is_async(ctx, change.signature));
             }
             if (!body.refine(ctx, call, kind, inputs.slice(), attrs[..])) { return false; }
         }
@@ -846,7 +899,8 @@ public struct OperandPlan: Movable {
             ir.Attribute[1] attrs = [item.attr];
             if (!body.refine(ctx, op, body.name(op), attrs[..])) { return false; }
         }
-        if (!self.apply_selected(ctx, body, false)) { return false; }
+        _ positions! = place.Positions();
+        if (!self.apply_selected(ctx, body, false, positions$.mut_ref())) { return false; }
         for target in self.targets.slice() {
             _ op = body.operation(sites[target[0]]);
             ir.Attribute[1] attrs = [target[1]];
@@ -856,44 +910,49 @@ public struct OperandPlan: Movable {
     }
 }
 
-/// 声明作用域中的默认表达式已完成语义检查。分析副本按真实调用展开，原函数用于正常发射。
-public struct DefaultBodies: Movable {
-    public map.WyHashMap<Int, ir.Body> bodies! = map.WyHashMap<Int, ir.Body>();
-
-    Bool expand_one(self, ir.Context& ctx, ir.Body&! body, ir.Operation op, ir.Body& source, ir.OperationName ret) {
-        for Int i in 1..source.operation_count() {
-            _ exit = source.operation(i);
-            if (ctx.prototype(source.name(exit)) != ret) { continue; }
-            guard body.inline_before(ctx, op, source, exit) is .some(value) else { return false; }
-            return body.replace_uses(body.result(op), value);
-        }
-        return false;
+Bool expand_one(
+    ir.Context& ctx, ir.Body&! body, ir.Operation op, ir.Body& source, ir.OperationName ret,
+    place.Positions&! positions
+) {
+    for Int i in 1..source.operation_count() {
+        _ exit = source.operation(i);
+        if (ctx.prototype(source.name(exit)) != ret) { continue; }
+        _ begin = body.operation_count();
+        guard body.inline_before(ctx, op, source, exit) is .some(value) else { return false; }
+        positions.inserted(body, begin, op.index);
+        return body.replace_uses(body.result(op), value);
     }
+    return false;
+}
 
-    public Bool expand(self, ir.Context& ctx, ir.Body&! body, ir.OperationName call, ir.OperationName ret) {
-        // 新复制的区域可能再请求其他默认值。声明依赖图已拒绝默认值循环。
-        Int i! = 1;
-        while i < body.operation_count() {
-            _ op = body.operation(i);
-            i += 1;
-            if (ctx.prototype(body.name(op)) != call || body.input_count(op) != 0
-                || body.first_use(body.result(op)) == null) { continue; }
-            _ symbol = func.symbol(ctx, body.attrs(op)[0])$.some();
-            if self.bodies.get(symbol.index) is .some(source) {
-                if (!self.expand_one(ctx, body, op, source, ret)) { return false; }
-                continue;
-            }
-            guard parametric.Application.from_symbol(ctx, symbol) is .some(app)
-                && parametric.owner(ctx, app.declaration) is .some(owner)
-                && self.bodies.get(owner.index) is .some(source) else { continue; }
-            _ replacements! = list.ArrayList<ir.Replacement>();
-            _ binding = generic.Instance(application = app);
-            binding.replacements(ctx, replacements$.mut_ref());
-            _ bound = source.clone_with(ctx, replacements.slice());
-            if (!self.expand_one(ctx, body, op, bound$.ref(), ret)) { return false; }
+/// 默认体只读借用。调用方的分析副本接收展开结果，只有泛型绑定需要先替换默认体的参数。
+@life(lookup.r: lookup.x)
+public Bool expand_defaults<T>(
+    ir.Context& ctx, ir.Body&! body, ir.OperationName call, ir.OperationName ret,
+    T& definitions, RawFn<ir.Body&? r, T& x, Int> lookup, place.Positions&! positions
+) {
+    // 新复制的区域可能再请求其他默认值。声明依赖图已拒绝默认值循环。
+    Int i! = 1;
+    while i < body.operation_count() {
+        _ op = body.operation(i);
+        i += 1;
+        if (ctx.prototype(body.name(op)) != call || body.input_count(op) != 0
+            || body.first_use(body.result(op)) == null) { continue; }
+        _ symbol = func.symbol(ctx, body.attrs(op)[0])$.some();
+        if lookup(definitions, symbol.index) is .some(source) {
+            if (!expand_one(ctx, body, op, source, ret, positions)) { return false; }
+            continue;
         }
-        return true;
+        guard parametric.Application.from_symbol(ctx, symbol) is .some(app)
+            && parametric.owner(ctx, app.declaration) is .some(owner)
+            && lookup(definitions, owner.index) is .some(source) else { continue; }
+        _ replacements! = list.ArrayList<ir.Replacement>();
+        _ binding = generic.Instance(application = app);
+        binding.replacements(ctx, replacements$.mut_ref());
+        _ bound = source.clone_with(ctx, replacements.slice());
+        if (!expand_one(ctx, body, op, bound$.ref(), ret, positions)) { return false; }
     }
+    return true;
 }
 
 public enum Error { unknown, duplicate, positional_after_named }
@@ -970,6 +1029,12 @@ public struct Bindings: Movable {
     public Void supply(Self&! self, ir.Value value) {
         _ index = self.suffix.len() - 1;
         self.suffix.mut_ref_at(index).value = value;
+    }
+
+    /// 语法糖可能从不同操作取实参，此时直接登记声明位置和已有的 SSA 值。
+    public Void positional(Self&! self, ir.Value value) {
+        _ slot = self.offset + self.prefix + self.suffix.len();
+        self.suffix.add(Entry(slot = slot, value = value));
     }
 
     public Void positional(Self&! self, Int count) {

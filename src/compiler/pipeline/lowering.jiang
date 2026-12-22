@@ -1,0 +1,249 @@
+#doc(module)
+    从已收集的声明执行目标转换。只有完整目标通过后才向调用方交付可复用的函数定义。
+#end
+alias reachability = import "./reachability.jiang";
+alias evaluations = import "./evaluations.jiang";
+alias tasks = import "./tasks.jiang";
+alias stages = import "./stages.jiang";
+alias ir = import "../ir";
+alias convert = import "./convert.jiang";
+alias func = import "../dialect/core/func";
+alias syntax = import "../dialect/jiang/syntax";
+alias sema = import "../dialect/jiang/sema";
+alias diagnostic = import "../diagnostic.jiang";
+alias sources = import "../source/store.jiang";
+alias source = import "../source.jiang";
+alias packages = import "./package_graph.jiang";
+alias list = import "../support/list.jiang";
+alias map = import "../support/map.jiang";
+alias runtime = import "./runtime.jiang";
+import std;
+
+public Bool missing(diagnostic.DiagnosticStore&! diagnostics, Int root) {
+    return stages.report(diagnostics, ir.Location(source = root, start = 0, length = 0),
+        "unknown_function", "no matching function");
+}
+
+/// 转储入口文件的原始声明，保留条件导入和内建常量的语法。
+public Bool dump_syntax(
+    ir.Context& ctx, syntax.File& entry, std.StringBuilder&! text, (syntax.FunctionOps, UInt8[]&)? filter = null
+) {
+    Bool matched! = false;
+    for ref item in entry.root.children().slice() {
+        if filter is .some(ops, name) && !ops.matches_function(ctx, item, name) { continue; }
+        text.append(ir.format_body(ctx, item).bytes());
+        matched = true;
+    }
+    return filter == null || matched;
+}
+
+/// 在提交整个入口的检查结果前复核当前公开接口。
+Bool check_exports(
+    convert.Pipeline& p, sema.signatures.Requests& requests, diagnostic.DiagnosticStore&! diagnostics
+) {
+    if requests.check_exports(p.ctx$.ref(), p.resolution$.ref()) is .some(issue) {
+        return stages.report(diagnostics, issue.location, issue.code, issue.code);
+    }
+    return true;
+}
+
+/// 由请求的终点和当前语法共同决定转换边界。不同阶段不能各自推断是否需要求值。
+@region(a)
+public struct Target: Copyable {
+    @life(a)
+    syntax.Files& input;
+    @life(a)
+    ir.RequestObservation[]&? package_reads;
+    @life(a)
+    UInt8[]&? name;
+    stages.Stage mode;
+    Bool checking;
+    Bool concrete;
+    Bool evaluate;
+
+    public init(
+        self, syntax.Files& input, stages.Stage mode, UInt8[]&? selected = null,
+        ir.RequestObservation[]&? package_reads = null
+    ) {
+        self.input = input;
+        self.package_reads = package_reads;
+        self.name = selected;
+        self.mode = mode;
+        self.checking = mode == .check || mode == .resolution;
+        self.concrete = selected == null && (mode == .core_ir || mode == .llvm_ir);
+        self.evaluate = self.concrete || mode != .signatures && input.needs_evaluation();
+    }
+
+    /// 编辑器覆盖可能先于下一次刷新到达。已发布的定义不能与新修订混合交付。
+    Bool current(self, ir.Context& ctx, sources.SourceStore& files) {
+        if self.package_reads is .some(reads) && !packages.Graph.current(ctx, files, reads) { return false; }
+        for Int i in 0..self.input.file_count() {
+            _ item = self.input.file_at(i);
+            _ id = source.SourceId(item.id());
+            if (!files.has_source(id) || !item.current(ctx, files.revision(id))) { return false; }
+            if files.entry(id).key is .file(_) && !files.current_file(id) { return false; }
+        }
+        return true;
+    }
+}
+
+/// 保留定义时，求值和发射只能改写独立正文。一次性编译直接移交所有权。
+public async stages.Publication? run(
+    convert.Pipeline&! p, syntax.FunctionOps ops, syntax.Files& input, sema.signatures.Requests&! requests,
+    stages.Stage mode, UInt8[]&? selected, std.StringBuilder&! text, diagnostic.DiagnosticStore&! diagnostics,
+    sources.SourceStore&! files, Bool&! unaligned, packages.Graph& graph, stages.Publication publication!,
+    Bool preserve = false
+) {
+    _ root_file = requests.declarations().file_at(0)$.some();
+    if mode == .resolution && !requests.rebuild_bindings(p.ctx$.mut_ref(), p.resolution$.mut_ref()) {
+        _ loc = ir.Location(source = root_file, start = 0, length = 0);
+        stages.report(diagnostics, loc, "invalid_bindings", "invalid declaration bindings");
+        return null;
+    }
+    _ target = Target(input, mode, selected, graph.inputs());
+    // 用户源码完整检查。工具链库与选择性导入的定义沿调用关系按需加载。
+    _ roots_by_file = p.resolution.reachable_files(
+        p.ctx$.ref(), requests.symbols_view(), root_file, graph.included(), graph.libraries$.ref());
+    _ lazy = requests.declarations().file_at(roots_by_file.len()) != null;
+    _ retain = preserve || target.evaluate || !target.checking || lazy || publication.versioned;
+    if (!publication.begin_target(p.ctx$.ref(), retain, mode)) { return null; }
+    guard tasks.convert_roots(p, ops, input, publication$.mut_ref(), requests,
+        diagnostics, roots_by_file$.ref(), lazy, target.evaluate, mode, selected) is .some(found)
+        else { return null; }
+    if (selected != null && !found) {
+        missing(diagnostics, root_file);
+        return null;
+    }
+    if (lazy && (preserve || mode == .signatures)) { publication.direct_files = roots_by_file; }
+    Delivery delivery = if preserve { .retain } else { .transfer };
+    if (!finish(target, p, requests$.ref(), publication$.mut_ref(), text, diagnostics, files,
+        unaligned, delivery)) { return null; }
+    return publication;
+}
+
+/// 一次性移交、完成检查后保留、复用已通过检查的定义。
+public enum Delivery { transfer, retain, reuse }
+
+/// 刷新可以用已完成的定义继续本轮检查。切换目标时，即使再次请求检查也只能消费已通过的结果。
+public async Bool finish(
+    Target target, convert.Pipeline&! p, sema.signatures.Requests& requests, stages.Publication&! publication,
+    std.StringBuilder&! text, diagnostic.DiagnosticStore&! diagnostics, sources.SourceStore&! files,
+    Bool&! unaligned, Delivery delivery = .reuse
+) {
+    if (publication.pending_semantics()) { return false; }
+    if (publication.needs_check && (delivery != .retain || target.mode != .check)) { return false; }
+    if (!publication.current(p.ctx$.ref())) { return false; }
+    _ dump! = std.StringBuilder();
+    Bool packed! = false;
+    _ roots! = evaluations.Requests();
+    _ preserve = delivery != .transfer;
+    _ tracked = publication.versioned;
+    _ functions_access! = publication.exclusive();
+    if (!functions_access.value().settled()) { return false; }
+    stages.Functions&! functions = functions_access.value().results$.mut_ref();
+    _ ok = run_target(target, p, requests, publication.calls$.ref(), publication.direct_files$.ref(),
+        functions, roots$.mut_ref(), dump$.mut_ref(), diagnostics, files, packed$.mut_ref(), preserve, tracked);
+    roots.accept_checks(functions);
+    if (!ok) { return false; }
+    if (text.slice().length == 0) { text$.set(dump); }
+    else { text.append(dump.slice()); }
+    unaligned$.set(packed);
+    return true;
+}
+
+/// 程序借用保留的定义，所有借用在回写新检查凭据前结束。
+async Bool run_target(
+    Target target, convert.Pipeline&! p, sema.signatures.Requests& requests, sema.applications.CallGraph& calls,
+    map.WyHashMap<Int, Bool>& direct_files, stages.Functions&! functions, evaluations.Requests&! roots,
+    std.StringBuilder&! text,
+    diagnostic.DiagnosticStore&! diagnostics, sources.SourceStore&! files, Bool&! unaligned, Bool preserve,
+    Bool tracked
+) {
+    _ mode = target.mode;
+    _ root_file = requests.symbols_view().file_at(0)$.some();
+    _ program! = reachability.Program();
+    _ bindings = requests.bindings(calls);
+    _ dumps! = list.ArrayList<ir.Body>();
+    _ results! = list.ArrayList<ir.Type?>();
+    ir.RequestManager&? shared = if preserve || tracked { p.ctx.shared$.ref() } else { null };
+    guard functions.published_count(shared) is .some(count) else { return false; }
+    if (!target.current(p.ctx$.ref(), files)) { return false; }
+    if (mode == .syntax_ir) {
+        return dump_syntax(p.ctx$.ref(), target.input.file_at(0), text);
+    }
+    for Int i in 0..count {
+        if (mode == .signatures || target.checking && !target.evaluate) { break; }
+        if preserve && (target.checking || mode == .runtime)
+            && functions.reusable_body(i) is .some(checked) {
+            program.retain(p.ctx$.ref(), checked);
+            continue;
+        }
+        _ item! = if preserve { functions.snapshot(p.ctx$.ref(), i) } else { functions.take(i) };
+        if (!preserve && tracked && target.evaluate) {
+            _ symbol = func.symbol(p.ctx$.ref(), item.body.attrs(item.body.root())[0])$.some();
+            guard item.check_version(p$.ref(), symbol) is .some(version) else { return false; }
+            roots.record_body(symbol, version);
+        }
+        if (item.direct && target.name != null && item.generic && !item.nested
+            && (mode == .core_ir || mode == .llvm_ir)) {
+            return stages.report(diagnostics, item.body.location(item.body.root()), "unbound_generic_parameter",
+                "select a concrete caller or dump the generic semantic IR");
+        }
+        if (!item.finish(p, diagnostics)) { return false; }
+        _ body! = item.body$.move();
+        if ((target.name == null || item.direct) && !target.checking && mode != .runtime
+            && !(item.evaluation != null && mode == .llvm_ir)
+            && (!(item.nested || item.generic) || mode == .sema_ir)) {
+            if (target.evaluate && mode != .sema_ir) {
+                ir.Replacement[0] empty = [];
+                dumps.add(body.clone_with(p.ctx$.mut_ref(), empty[..]));
+                ir.Type? t = if item.evaluation is .some(sig) { func.component(p.ctx$.ref(), sig, 0) } else { null };
+                results.add(t);
+            } else if (!stages.dump_checked(p, body$.mut_ref(), mode, text, diagnostics, bindings$.ref())) {
+                return false;
+            }
+            if (!target.evaluate) { continue; }
+        }
+        roots.register(p, program$.mut_ref(), body, item.generic, item.nested, item.evaluation, item.storage,
+            item.scopes$.move(), item.constructor, item.facts$.ref());
+    }
+    if (target.name == null && !check_exports(p$.ref(), requests, diagnostics)) { return false; }
+    if (mode == .signatures) {
+        return requests.dump_signatures(p.ctx$.ref(), p.resolution$.ref(), direct_files, target.name, text);
+    }
+    if (mode == .resolution) {
+        if p.resolution.dump(p.ctx$.ref(), text) is .some(loc) {
+            return stages.report(diagnostics, loc, "invalid_resolution", "invalid resolution graph");
+        }
+    }
+    if (mode != .runtime && !target.evaluate) { return true; }
+    // 交付方式只决定从哪里读正文凭据。求值结果随实际执行的定义失效。
+    evaluations.Checks checks = if preserve {
+        .retained(functions$.ref())
+    } else if tracked { .transferred } else { .untracked };
+    if (!roots.run(p, program$.mut_ref(), diagnostics, bindings$.ref(), target.concrete, checks)) { return false; }
+    for Int i in 0..dumps.len() {
+        ir.Body&! body = dumps.mut_ref_at(i);
+        if (!roots.bind(p, body, diagnostics)
+            || !stages.lower_core(p, body, diagnostics, bindings$.ref(), results.get(i))
+            || !stages.dump(p, body, mode, text, diagnostics)) { return false; }
+    }
+    for Int i in 0..roots.instances.len() {
+        _ signature = roots.instances.get(i);
+        guard program.resolve(p, bindings$.ref(), signature) is .some(index) else {
+            return stages.report(diagnostics, ir.Location(source = root_file, start = 0, length = 0),
+                "invalid_specialization", "cannot dump generic instance");
+        }
+        _ site = ir.Location(source = root_file, start = 0, length = 0);
+        if (!stages.prepare(p, program$.mut_ref(), index, site, diagnostics, bindings$.ref())) {
+            return false;
+        }
+        ir.Body&! instance = program.body(index);
+        if (!roots.bind(p, instance, diagnostics)
+            || !stages.dump(p, instance, mode, text, diagnostics)) { return false; }
+    }
+    if (mode != .runtime) { return true; }
+    _ entry = p.resolution.program_entry(p.ctx$.ref());
+    return runtime.emit_program(p, program, entry, root_file, text, diagnostics, files, roots,
+        bindings$.ref(), unaligned);
+}
