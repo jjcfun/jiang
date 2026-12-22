@@ -137,10 +137,120 @@ Int main() {
 EOF
 printf '== backend cli smoke: test %s (%s) ==\n' "$compiler_bin" "$COMPILER_VERSION"
 
+# 链接器可能在报错前写入输出，也可能在成功返回前遇到依赖变化。
+check_output_delivery() {
+  local dir="$SMOKE_BUILD_DIR/output delivery"
+  local target="$dir/program" input="$dir/main.jiang" dependency="$dir/value.jiang"
+  mkdir -p "$dir"
+  printf 'import "value.jiang"; Int main() { value.read() }\n' >"$input"
+  printf 'public Int read() { 42 }\n' >"$dependency"
+  printf 'previous\n' >"$dir/expected"
+  printf 'previous\n' >"$target"
+  cat >"$dir/linker" <<'EOF'
+#!/bin/sh
+set -eu
+while [ "$#" -gt 1 ]; do
+  if [ "$1" = -o ]; then
+    printf partial >"$2"
+    if [ -n "${CANCEL_LINK:-}" ]; then
+      kill -TERM "$$"
+    fi
+    if [ -n "${CHANGE_INPUT:-}" ]; then
+      printf 'public Int read() { 43 }\n' >"$CHANGE_INPUT"
+      exit 0
+    fi
+    exit 1
+  fi
+  shift
+done
+exit 2
+EOF
+  chmod +x "$dir/linker"
+  if "$compiler_bin" --linker "$dir/linker" -o "$target" "$input" >"$dir/failure.log" 2>&1; then
+    return 1
+  fi
+  grep -Fq 'link failed' "$dir/failure.log"
+  cmp "$dir/expected" "$target"
+  if CANCEL_LINK=1 "$compiler_bin" --linker "$dir/linker" -o "$target" "$input" >"$dir/cancel.log" 2>&1; then
+    return 1
+  fi
+  grep -Fq 'link failed' "$dir/cancel.log"
+  cmp "$dir/expected" "$target"
+  if "$compiler_bin" --emit-llvm -o "$dependency" "$input" >"$dir/conflict.log" 2>&1; then
+    return 1
+  fi
+  grep -Fq 'input and output paths must differ' "$dir/conflict.log"
+  grep -Fxq 'public Int read() { 42 }' "$dependency"
+  printf 'Int main() { missing() }\n' >"$dir/broken.jiang"
+  if "$compiler_bin" --emit-llvm -o "$target" "$dir/broken.jiang" >"$dir/broken.log" 2>&1; then
+    return 1
+  fi
+  grep -Fq 'unknown_function' "$dir/broken.log"
+  cmp "$dir/expected" "$target"
+  # 在暂存目录内占住目标名，让真实写入失败。旧文件必须仍能读取。
+  local temp_bin
+  temp_bin="$(command -v mktemp)"
+  cat >"$dir/mktemp" <<'EOF'
+#!/bin/sh
+set -eu
+stage=$("$TEMP_BIN" "$@")
+mkdir "$stage/program"
+printf '%s\n' "$stage"
+EOF
+  chmod +x "$dir/mktemp"
+  if PATH="$dir:$PATH" TEMP_BIN="$temp_bin" "$compiler_bin" --emit-llvm -o "$target" "$input" \
+      >"$dir/write.log" 2>&1; then
+    return 1
+  fi
+  grep -Fq 'cannot write output' "$dir/write.log"
+  cmp "$dir/expected" "$target"
+  if CHANGE_INPUT="$dependency" "$compiler_bin" --linker "$dir/linker" -o "$target" "$input" \
+      >"$dir/changed.log" 2>&1; then
+    return 1
+  fi
+  grep -Fq 'input changed during compilation' "$dir/changed.log"
+  cmp "$dir/expected" "$target"
+  "$compiler_bin" --emit-llvm -o "$target" "$input"
+  grep -q 'define ' "$target"
+  "$compiler_bin" --linker "$clang_bin" -o "$target" "$input"
+  local rc=0
+  "$target" || rc=$?
+  test "$rc" -eq 43
+  test -z "$(find "$dir" -name '.jiang.*' -print -quit)"
+}
+check_output_delivery
+printf 'PASS output delivery\n'
+
+# 工具链资源缺失没有用户源码位置。隔离工作目录，保留真实核心声明和用户输入。
+check_missing_resources() {
+  local compiler dir resource
+  compiler="$(jiang_absolute_path "$compiler_bin")"
+  dir="$(mktemp -d "$SMOKE_BUILD_DIR/resources.XXXXXXXX")"
+  mkdir -p "$dir/src/compiler/core"
+  ln -s "$ROOT_DIR/src/compiler/core.jiang" "$dir/src/compiler/core.jiang"
+  printf 'struct Token: Sendable {}\nInt main() { 0 }\n' >"$dir/traits.jiang"
+  printf 'Int read(DomainKind kind) { 0 }\nInt main() { 0 }\n' >"$dir/executor.jiang"
+  printf 'Int read(String s) { 0 }\nInt main() { 0 }\n' >"$dir/prelude.jiang"
+  for resource in traits executor prelude; do
+    local rc=0
+    (cd "$dir" && "$compiler" --check "$resource.jiang") >"$dir/$resource.log" 2>&1 || rc=$?
+    test "$rc" -eq 1
+    test "$(head -n 1 "$dir/$resource.log")" = import_not_found
+    if [ "$resource" = traits ]; then
+      ln -s "$ROOT_DIR/src/compiler/core/traits.jiang" "$dir/src/compiler/core/traits.jiang"
+      ln -s "$ROOT_DIR/src/compiler/core/primitives.jiang" "$dir/src/compiler/core/primitives.jiang"
+    fi
+    "$compiler" --check "$dir/$resource.jiang"
+  done
+}
+check_missing_resources
+printf 'PASS missing resources and recovery\n'
+
 # smoke 必须从当前源码重新生成目标产物，不能复用上一次运行留下的 source artifact。
 rm -rf "$BUILD_DIR/cache"
 
-"$compiler_bin" --artifact-cache-dir "$SMOKE_BUILD_DIR/syntax-package-cache" --check "$ROOT_DIR/src/compiler/syntax"
+"$compiler_bin" --artifact-cache-dir "$SMOKE_BUILD_DIR/syntax-package-cache" \
+  --check "$ROOT_DIR/src/compiler/dialect/jiang/syntax"
 
 "$compiler_bin" --emit-llvm -o "$sample_ll" "$sample"
 test -s "$sample_ll"
