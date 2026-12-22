@@ -1050,7 +1050,7 @@ public struct FunctionPass: Copyable, Sendable {
                 if (!competing) { continue; }
                 // 回调自身也可能有重载。按当前候选的形参类型试配，不提前发射取址操作。
                 if func.is_pointer(ctx, expected) && input.definition(operand) is .result(ref_op, _)
-                    && input.name(ref_op) == self.syntax.reference {
+                    && input.name(ref_op) == self.syntax.reference && input.attrs(ref_op).length == 1 {
                     ir.Attribute[1] path = [input.attrs(ref_op)[0]];
                     if (Binding.find(ctx, locals.slice(), ctx.attribute_name(path[0]), 0) == null
                         && requests.constant_parameter(task.state.pending.source(), path[0]) == null) {
@@ -1062,7 +1062,7 @@ public struct FunctionPass: Copyable, Sendable {
                             _ selected = try requests.function_value(ctx, resolution, target, expected, site,
                                 task.observe, wait = task.wait)
                                 catch issue { throw issue; };
-                            if (!func.matches_pointer(ctx, expected, selected)) {
+                            if (!func.matches_pointer(ctx, expected, selected.prototype)) {
                                 throw Issue(location = site, code = "call_arg_type_mismatch");
                             }
                             score += overload.score(.exact);
@@ -1278,6 +1278,22 @@ public struct FunctionPass: Copyable, Sendable {
         return ctx.attribute(source.dialect(ctx), "type", args[..]);
     }
 
+    @life()
+    ir.Type@Issue receiver_type(
+        self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests, FunctionTask& task,
+        small.SmallVector<Binding>& locals, ir.Attribute annotation, ir.Location loc
+    ) {
+        if source.TypeExpr.decode(ctx, annotation) is .some(expr) && expr.base is .name(path)
+            && ctx.arguments(path.path)[0] is .attribute(name)
+            && (Binding.find(ctx, locals.slice(), ctx.attribute_name(name), 0) != null
+                || requests.constant_parameter(task.state.pending.source(), name) != null
+                || requests.has_value(ctx, name, loc)) {
+            throw Issue(location = loc, code = "unsupported_member_receiver");
+        }
+        return self.local_type(ctx, resolution, requests, task, locals, annotation, loc,
+            type_target = true);
+    }
+
     /// 路径的首项可能是模块或局部值。查询只读已产生的值，不发射投影或借用。
     async Call@Issue lookup_call(
         self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests, FunctionTask& task,
@@ -1321,15 +1337,8 @@ public struct FunctionPass: Copyable, Sendable {
             }
         }
         if receiver_type is .some(annotation) {
-            if source.TypeExpr.decode(ctx, annotation) is .some(expr) && expr.base is .name(path)
-                && ctx.arguments(path.path)[0] is .attribute(name)
-                && (Binding.find(ctx, locals.slice(), ctx.attribute_name(name), 0) != null
-                    || requests.constant_parameter(task.state.pending.source(), name) != null
-                    || requests.has_value(ctx, name, loc)) {
-                throw Issue(location = loc, code = "unsupported_member_receiver");
-            }
-            _ t = try self.local_type(ctx, resolution, requests, task, locals, annotation, loc,
-                type_target = true) catch issue { throw issue; };
+            _ t = try self.receiver_type(ctx, resolution, requests, task, locals, annotation, loc)
+                catch issue { throw issue; };
             _ label = attrs[args.path_length - 1];
             _ variant = try requests.variant_call(ctx, resolution, t, label, loc, task.observe)
                 catch issue { throw issue; };
@@ -2011,7 +2020,7 @@ public struct FunctionPass: Copyable, Sendable {
 
     /// 未绑定方法仍保留接收者形参。取址本身不捕获对象，也不执行目标函数。
     async ir.Value@Issue function_address(
-        self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests, FunctionTask& task,
+        self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests, FunctionTask&! task,
         ir.Body& input, ir.Operation op, ir.Body&! out, ir.Block block,
         small.SmallVector<Binding>& locals, list.ArrayList<ir.Value?>& values,
         signatures.ResolvedValue target, Bool type_member
@@ -2019,9 +2028,13 @@ public struct FunctionPass: Copyable, Sendable {
         _ loc = input.location(op);
         _ hint = try self.expected(ctx, resolution, requests, task, input, op, out, values, locals)
             catch issue { throw issue; };
-        _ signature = try requests.function_value(ctx, resolution, target, hint, loc, task.observe, type_member,
+        _ selected = try requests.function_value(ctx, resolution, target, hint, loc, task.observe, type_member,
             wait = task.wait)
             catch issue { throw issue; };
+        _ signature = if selected.binding is .some(instance) {
+            try requests.apply(ctx, task.state.pending.source(), selected.prototype, instance, loc,
+                task.state.pending.batch$.mut_ref()) catch issue { throw issue; }
+        } else { selected.prototype };
         return self.emit_address(ctx, out, block, signature, loc);
     }
 
@@ -2985,6 +2998,10 @@ public struct FunctionPass: Copyable, Sendable {
                 _ kind = ctx.prototype(input.name(op));
                 if (ctx.signature(input.name(op)).regions != 0) {
                     self.capture_names(ctx, input, op, body, entry, owner, locals, captures);
+                }
+                if (kind == self.syntax.reference && input.attrs(op).length == 2) {
+                    self.capture_dimensions(ctx, input, op, body, entry, owner, locals, captures);
+                    continue;
                 }
                 if (kind == self.syntax.bind || kind == self.syntax.uninit || kind == self.syntax.layout
                     || kind == self.syntax.buffer_alloc || kind == self.syntax.cast
@@ -4414,6 +4431,16 @@ public struct FunctionPass: Copyable, Sendable {
                         };
                     result = try self.integer_literal(ctx, input, op, out, block, hint) catch issue { throw issue; };
                 }
+            } else if (kind == self.syntax.reference && attrs.length == 2) {
+                _ base = try self.receiver_type(ctx, resolution, requests, task, locals, attrs[1], loc)
+                    catch issue {
+                        throw task.state.pause(issue, op, block, scope_base, initializer, lifetime$.mut_ref());
+                    };
+                _ target = signatures.ResolvedValue.method(base, attrs[0]);
+                result = try self.function_address(ctx, resolution, requests, task, input, op, out, block,
+                    locals, values, target, true) catch issue {
+                        throw task.state.pause(issue, op, block, scope_base, initializer, lifetime$.mut_ref());
+                    };
             } else if (kind == self.syntax.reference) {
                 guard Binding.find(ctx, locals.slice(), ctx.attribute_name(attrs[0]), 0) is .some(index) else {
                     if requests.constant_parameter(task.state.pending.source(), attrs[0]) is .some(param) {
