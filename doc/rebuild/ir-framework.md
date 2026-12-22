@@ -127,7 +127,7 @@ flowchart TD
 | `jiang.source`、`jiang.syntax` | 源码身份、声明结构、未解析路径和位置。正文不保存源码副本 |
 | `jiang.sema` | 名称绑定、类型推导、约束、重载选择与求值需求 |
 | `jiang.place`、`jiang.ownership` | 位置及投影、初始化、移动、借用、写回与清理 |
-| `jiang.coroutine` | 取消检查点、挂起与恢复的控制流。帧布局由后续转换确定，执行域调度由运行时负责 |
+| `jiang.coroutine` | 任务启动与消费、取消检查点、挂起与恢复的控制流。帧布局由后续转换确定，执行域调度由运行时负责 |
 | `core.generic` | 形参、实参绑定、实例身份和布局查询 |
 | `core.func`、`core.cf` | 函数、调用、返回和控制流 |
 | `core.arith`、`core.aggregate`、`core.mem` | 运算、聚合值与内存访问 |
@@ -136,6 +136,16 @@ flowchart TD
 同一方言的操作定义、分析和转换可分模块实现。操作的 Trait 声明静态性质，Interface 提供可查询的行为。
 例如 `jiang.sema` 推导调用契约，`jiang.ownership` 用它检查调用。遇到未知访问效果时，
 须先补充规则或下降到效果已知的操作。
+
+函数签名和可调用类型用 `core.func` 的效果表达 `async`，直接和间接调用沿用普通调用操作。
+闭包的捕获与调用权由语义分析确定，环境、入口和析构沿用聚合、函数与所有权操作。
+异步闭包在入口签名上保留同一效果。是否需要保存状态取决于入口内的实际挂起点。
+
+清理展开后，`jiang.coroutine.suspend` 显式标出恢复边。以 `left.await() + right.await()` 为例，
+第一次挂起时仍需右侧任务，第二次挂起时仍需左侧结果。两处都由通用 SSA 活跃性分析求出保活输入。
+后继实参接在这些输入之后，把本次等待的结果交给恢复块。保活集合只描述 SSA 使用，
+帧布局还须处理间接引用的存储和取消清理需要的资源。
+见[挂起与恢复测试](../../test/compiler/ir/framework/run/coroutine_ops.jiang)。
 
 ## 按需语义分析与下降
 

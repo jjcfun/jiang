@@ -6,6 +6,7 @@ import ir;
 import func;
 import mem;
 import loan_types;
+alias list = import "../../../support/list.jiang";
 alias string = import "../../../support/string.jiang";
 
 public ir.Dialect dialect(ir.Context& ctx) { return ctx.dialect(0, "jiang.coroutine"); }
@@ -30,7 +31,38 @@ public ir.OperationName define_checkpoint(ir.Context&! ctx) {
 /// 挂起操作的结果由恢复块的唯一参数接收。分支参数沿用通用 SSA 校验。
 public ir.OperationName define_suspend(ir.Context&! ctx) {
     ir.Type[0] none = [];
-    return ctx.define(dialect(ctx), "suspend", .terminator, none[..], none[..], successors = 1)$.some();
+    return ctx.define(dialect(ctx), "suspend", .terminator, none[..], none[..],
+        successors = 1, variadic_inputs = true)$.some();
+}
+
+/// 在改写前统一计算 SSA 保活集合。挂起调用自己的结果由恢复边交付，不占保活槽。
+Void collect_live(ir.Body& body, ir.Operation[]& sites, list.ArrayList<list.ArrayList<ir.Value>>&! live) {
+    for Int i in 0..sites.length { live.add(list.ArrayList<ir.Value>()); }
+    Int start! = 0;
+    while start < body.value_count() {
+        _ end = if start + 64 < body.value_count() { start + 64 } else { body.value_count() };
+        _ batch! = ir.LiveBatch(body);
+        for Int i in start..end {
+            _ value = body.value(i);
+            _ bit = UInt64(1) << UInt64(i - start);
+            batch.define_value(body, value, bit);
+            _ cursor! = body.first_use(value);
+            while cursor is .some(index) {
+                _ edge = body.use_at(index);
+                batch.use_at(edge.user, bit);
+                cursor = edge.next;
+            }
+        }
+        batch.solve(body);
+        for Int i in 0..sites.length {
+            _ mask = batch.across(sites[i]);
+            if (mask == 0) { continue; }
+            for Int j in start..end {
+                if ((mask & (UInt64(1) << UInt64(j - start))) != 0) { live.mut_ref_at(i).add(body.value(j)); }
+            }
+        }
+        start = end;
+    }
 }
 
 /// 只处理已通过类型检查和清理展开的函数。逆序切分使每条原操作最多迁移一次。
@@ -38,8 +70,8 @@ public Bool split_suspensions(
     ir.Context& ctx, ir.Body&! body, func.Ops functions, TaskOps tasks, ir.OperationName suspend,
     Fn<Bool, ir.Attribute> enters_domain
 ) {
-    _ blocks = body.block_count();
-    for Int i in 0..blocks {
+    _ sites! = list.ArrayList<ir.Operation>();
+    for Int i in 0..body.block_count() {
         _ block = body.block(i);
         _ cursor! = body.last(block);
         while cursor is .some(op) {
@@ -52,16 +84,38 @@ public Bool split_suspensions(
                 if (!func.is_async(ctx, body.type_of(body.input(op, 0)))) { continue; }
             } else if (kind != tasks.wait && kind != tasks.cancel_and_wait && kind != tasks.join) { continue; }
             guard body.next(op) is .some(next) else { return false; }
-            if (body.name(next) == suspend) { continue; }
-            _ result = body.result(op);
-            ir.Type[1] types = [body.type_of(result)];
-            _ resume = body.add_block(body.parent_region(block), types[..]);
-            _ rest = body.detach_before(next);
-            body.append_suffix(resume, rest);
-            if (!body.replace_uses(result, body.argument(resume, 0))) { return false; }
-            ir.Value[1] inputs = [result];
-            ir.Block[1] targets = [resume];
-            body.append(ctx, block, suspend, inputs[..], body.location(op), targets[..]);
+            if (ctx.prototype(body.name(next)) != suspend) { sites.add(op); }
+        }
+    }
+    if (sites.empty()) { return functions.verify(ctx, body); }
+    _ live! = list.ArrayList<list.ArrayList<ir.Value>>(sites.len());
+    collect_live(body, sites.slice(), live$.mut_ref());
+    _ types! = list.ArrayList<ir.Type>();
+    ir.Type[0] none = [];
+    for Int i in 0..sites.len() {
+        _ op = sites.get(i);
+        _ block = body.parent_block(op)$.some();
+        _ result = body.result(op);
+        ir.Type[1] output = [body.type_of(result)];
+        _ resume = body.add_block(body.parent_region(block), output[..]);
+        _ next = body.next(op)$.some();
+        _ rest = body.detach_before(next);
+        body.append_suffix(resume, rest);
+        // 固定输入为跨挂起点保活的值，唯一的后继实参是恢复结果。
+        types.clear();
+        for value in live.ref_at(i).slice() { types.add(body.type_of(value)); }
+        _ kind = ctx.specialize(suspend, types.slice(), none[..]);
+        live.mut_ref_at(i).add(result);
+        ir.Block[1] targets = [resume];
+        body.append(ctx, block, kind, live.ref_at(i).slice(), body.location(op), targets[..]);
+    }
+    // 全部边建好后再替换，其他块上的保活操作数也会随之更新，顺序不依赖支配关系。
+    for op in sites.slice() {
+        _ edge = body.next(op)$.some();
+        _ result = body.result(op);
+        _ arg = body.argument(body.successor(edge, 0), 0);
+        if (!body.replace_uses(result, arg) || !body.set_input(edge, body.input_count(edge) - 1, result)) {
+            return false;
         }
     }
     return functions.verify(ctx, body);
