@@ -6,6 +6,7 @@
 alias ir = import "../ir";
 alias place = import "../dialect/jiang/place";
 alias ownership = import "../dialect/jiang/ownership";
+alias func = import "../dialect/core/func";
 alias aggregate = import "../dialect/core/aggregate";
 alias flow = import "./control.jiang";
 alias convert = import "./convert.jiang";
@@ -122,6 +123,67 @@ Void set_state(convert.Pipeline& p, ir.Body&! body, ir.Value state, ir.Operation
     body.append_suffix(block, tail);
 }
 
+/// 被调用方只知道自己的结果类型。交付槽外层的可选值区分取消与正常返回的空值。
+ir.Type continuation(convert.Pipeline& p, ir.Type result) {
+    _ ctx = p.ctx$.ref();
+    _ context = p.pointer_type(p.source.unit_type, true);
+    ir.Type[2] callback = [p.source.unit_type, context];
+    ir.Type[3] fields = [p.destination(p.optional(result)), context, func.pointer(ctx, callback[..])];
+    return aggregate.tuple(ctx, fields[..]);
+}
+
+/// 通知可能立即恢复调用者并释放帧。写入之后只调用一次回调，直接返回其 unit 结果。
+Bool complete(
+    convert.Pipeline& p, ir.Body&! body, ir.Block block, ir.Operation end, ir.Value caller
+) {
+    _ ctx = p.ctx$.ref();
+    _ loc = body.location(end);
+    _ tail = body.detach_before(end);
+    _ slot = p.extract(body, block, caller, 0, loc);
+    _ context = p.extract(body, block, caller, 1, loc);
+    _ resume = p.extract(body, block, caller, 2, loc);
+    ir.Value? result! = null;
+    if (body.name(end) != p.control.cancelled) { result = body.input(end, 0); }
+    _ t = p.element(body.type_of(slot))$.some();
+    _ value = p.wrap(body, block, t, result, loc);
+    ir.Value[2] write = [slot, value];
+    body.append(ctx, block, p.store(body.type_of(slot), t), write[..], loc);
+    ir.Value[2] args = [resume, context];
+    ir.Value[1] output = [p.indirect(body, block, args[..], loc)];
+    body.append_suffix(block, tail);
+    ir.Attribute[0] none = [];
+    return body.refine(ctx, end, p.ret(p.source.unit_type), output[..], none[..]);
+}
+
+/// 在求解活跃性前引入调用者的续体。只有跨挂起点使用时才由普通 SSA 保活逻辑保存。
+public Bool bind_caller(convert.Pipeline& p, ir.Body&! body) {
+    _ ctx = p.ctx$.ref();
+    _ root = body.root();
+    _ signature = body.attrs(root)[0];
+    if (!func.is_async(ctx, signature)) { return false; }
+    _ result = func.component(ctx, signature, 0)$.some();
+    _ count = func.arity(ctx, signature);
+    _ types! = list.ArrayList<ir.Type>(count + 1);
+    types.add(continuation(p, result));
+    for Int i in 0..count { types.add(func.component(ctx, signature, i + 1)$.some()); }
+    _ physical = func.signature(ctx, func.symbol(ctx, signature)$.some(), p.source.unit_type, types.slice(),
+        func.requires_unsafe(ctx, signature), func.linkage(ctx, signature));
+    ir.Attribute[2] attrs! = [physical, physical];
+    if (body.attrs(root).length == 2) { attrs[1] = body.attrs(root)[1]; }
+    if (!body.refine(ctx, root, p.source.func, attrs[..body.attrs(root).length])) { return false; }
+    if (body.block_count() == 0) { return p.source.verify(ctx, body); }
+    _ discarded! = list.ArrayList<ir.Value>();
+    _ caller = body.prepend_entry(body.block(0), types.get(0), discarded$.mut_ref());
+    for Int i in 0..body.block_count() {
+        _ block = body.block(i);
+        _ end = body.last(block)$.some();
+        if (ctx.prototype(body.name(end)) != p.source.ret && body.name(end) != p.control.cancelled) { continue; }
+        if (!complete(p, body, block, end, caller)) { return false; }
+    }
+    ir.Operation[0] none = [];
+    return body.erase(ctx, none[..], discarded.slice()) && p.source.verify(ctx, body);
+}
+
 list.ArrayList<ir.Operation> suspensions(convert.Pipeline& p, ir.Body& body) {
     _ edges! = list.ArrayList<ir.Operation>();
     for Int i in 0..body.block_count() {
@@ -143,16 +205,14 @@ public Bool bind(convert.Pipeline& p, ir.Body&! body) {
     _ values! = list.ArrayList<ir.Value>();
     layout(p, body, edges.slice(), fields$.mut_ref(), values$.mut_ref());
     _ ops = p.loan_ops();
-    // 一次只等待一次交付。零表示取消，普通等待按挂起顺序各有一个带类型的载荷。
+    // 每个普通等待持有一种交付槽，存储重叠。被调用者无需知道调用者的挂起点编号。
     _ cases! = list.ArrayList<ir.Type>();
-    ir.Type[0] empty = [];
-    cases.add(aggregate.tuple(ctx, empty[..]));
     for edge in edges.slice() {
         if (body.name(edge) == p.control.cleanup) { continue; }
-        ir.Type[1] result = [body.type_of(body.input(edge, 0))];
+        ir.Type[1] result = [p.optional(body.type_of(body.input(edge, 0)))];
         cases.add(aggregate.tuple(ctx, result[..]));
     }
-    if (cases.len() > 1) { fields.add(aggregate.sum(ctx, p.scalar("UInt")$.some(), cases.slice())); }
+    if (!cases.empty()) { fields.add(aggregate.sum(ctx, p.scalar("UInt")$.some(), cases.slice())); }
     _ tuple = aggregate.tuple(ctx, fields.slice());
     _ name = ctx.specialize_type(p.frame, 0, place.reference(ctx, ops.places, tuple));
     ir.Value[0] none = [];
@@ -189,18 +249,19 @@ Void deliver(
 ) {
     _ loc = body.location(edge);
     _ tag = p.discriminant(body, block, slot, loc);
-    _ t = body.type_of(tag);
-    _ zero = p.constant(body, block, t, 0, loc);
-    _ cancelled = p.comparison(body, block, .eq, tag, zero, loc);
+    _ expected = p.constant(body, block, body.type_of(tag), UInt64(index), loc);
+    _ valid = p.comparison(body, block, .eq, tag, expected, loc);
+    _ checked! = block;
+    flow.require_valid(p, body, checked$.mut_ref(), valid, loc, .inactive_payload);
+    _ record = p.field_address(body, checked, slot, index, loc);
+    _ outcome = p.field_address(body, checked, record, 0, loc);
+    _ present = p.discriminant(body, checked, outcome, loc);
     ir.Type[0] empty = [];
-    _ ready! = body.add_block(body.parent_region(block), empty[..]);
-    ir.Value[1] test = [cancelled];
-    ir.Block[2] targets = [body.successor(edge, 1), ready];
-    body.append(p.ctx$.ref(), block, p.branches.cond_br, test[..], loc, targets[..]);
-    _ expected = p.constant(body, ready, t, UInt64(index), loc);
-    _ valid = p.comparison(body, ready, .eq, tag, expected, loc);
-    flow.require_valid(p, body, ready$.mut_ref(), valid, loc, .inactive_payload);
-    _ payload = p.field_address(body, ready, slot, index, loc);
+    _ ready = body.add_block(body.parent_region(block), empty[..]);
+    ir.Value[1] test = [present];
+    ir.Block[2] targets = [ready, body.successor(edge, 1)];
+    body.append(p.ctx$.ref(), checked, p.branches.cond_br, test[..], loc, targets[..]);
+    _ payload = p.field_address(body, ready, outcome, 1, loc);
     _ field = p.field_address(body, ready, payload, 0, loc);
     _ result = body.type_of(body.input(edge, 0));
     _ value = p.unary(body, ready, p.memory.load, field, result, loc);
@@ -241,9 +302,15 @@ public Bool dispatch(convert.Pipeline& p, ir.Body&! body) {
         if (body.name(edge) == p.control.cleanup) {
             p.jump(body, paths.yes, dest, loc);
         } else {
-            index += 1;
+            _ invoke = body.previous(edge)$.some();
+            _ from = body.parent_block(invoke)$.some();
+            _ tail = body.detach_before(invoke);
+            _ target = p.field_address(body, from, base, count - 1, loc);
+            p.init_variant(body, from, target, index, UInt64(index), loc);
+            body.append_suffix(from, tail);
             _ slot = p.field_address(body, paths.yes, base, count - 1, loc);
             deliver(p, body, paths.yes, edge, slot, index);
+            index += 1;
         }
     }
     flow.trap(p, body, cursor, loc, .invalid_operation);
