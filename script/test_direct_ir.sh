@@ -754,6 +754,42 @@ awk '
   /jiang[.]ownership[.]drop[(].*@Marker::@deinit/ { if (joined != 2) exit 1; dropped++ }
   END { if (cancelled != 2 || joined != 2 || dropped != 1) exit 1 }
 ' "$work/children.sema"
+# 按后继边追踪每个出口。正常返回和取消都必须只析构一次，已等待的子任务不可再消费。
+for entry in siblings scoped; do
+  "$JIANGC" --dump-sema --function "$entry" -o "$work/$entry.sema" test/rebuild/check/task_exit_order.jiang
+  awk -v entry="$entry" '
+    function trace(block,    path, steps) {
+      while (block != "") {
+        if (++steps > NR) exit 1
+        path = path actions[block]
+        block = cleanup[block]
+      }
+      return path
+    }
+    /jiang[.]sema[.]func[(]/ { active = index($0, "signature<@" entry ",") }
+    !active { next }
+    /^  \^bb/ { block = $1; sub(/[(].*/, "", block) }
+    /coroutine[.]suspend[(]|coroutine[.]cancel_br[(]/ { normal[block] = $(NF-1); cancel[block] = $NF }
+    /coroutine[.]suspend_cleanup[(]/ { cleanup[block] = $NF }
+    /coroutine[.]cancel[(]/ { actions[block] = actions[block] "C" }
+    /coroutine[.]join[(]/ { actions[block] = actions[block] "J" }
+    /ownership[.]drop[(].*@Marker::@deinit/ { actions[block] = actions[block] "D" }
+    /coroutine[.]cancelled[(]/ { actions[block] = actions[block] "X" }
+    /sema[.]return[(]/ { actions[block] = actions[block] "R" }
+    END {
+      b = "^bb0"
+      if (entry == "scoped") {
+        if (trace(normal[b]) != "CJDR" || trace(cancel[b]) != "CJDX") exit 1
+      } else {
+        if (trace(cancel[b]) != "CCJJDX") exit 1
+        b = normal[b]
+        if (trace(cancel[b]) != "CJDX") exit 1
+        b = normal[b]
+        if (trace(cancel[b]) != "DX" || trace(normal[b]) != "DR") exit 1
+      }
+    }
+  ' "$work/$entry.sema"
+done
 # 析构保留在所有权方言，到 Core 后才成为调用。单独选择入口仍要解析隐式依赖。
 "$JIANGC" --dump-sema -o "$work/drop.sema" test/rebuild/run/direct_ir_deinit_order.jiang
 test "$(grep -c 'jiang.ownership.drop(' "$work/drop.sema")" -eq 6

@@ -47,47 +47,75 @@ public ir.OperationName define_frame(ir.Context&! ctx) {
     return ctx.define(dialect(ctx), "frame", .effectful, none[..], outputs[..], verifier = check)$.some();
 }
 
-/// 挂起操作的结果由恢复块的唯一参数接收。分支参数沿用通用 SSA 校验。
-public ir.OperationName define_suspend(ir.Context&! ctx) {
-    ir.Type[0] none = [];
-    return ctx.define(dialect(ctx), "suspend", .terminator, none[..], none[..],
-        successors = 1)$.some();
-}
+/// 普通挂起与检查点都有取消出口。退出清理中的等待必须继续清理，不能再次进入取消路径。
+public struct Control: Copyable, Sendable {
+    public ir.OperationName suspend;
+    public ir.OperationName poll;
+    public ir.OperationName cleanup;
+    public ir.OperationName cancelled;
 
-/// 只处理已通过类型检查和清理展开的函数。逆序切分使每条原操作最多迁移一次。
-public Bool split_suspensions(
-    ir.Context& ctx, ir.Body&! body, func.Ops functions, TaskOps tasks, ir.OperationName suspend,
-    Fn<Bool, ir.Attribute> enters_domain
-) {
-    _ blocks = body.block_count();
-    for Int i in 0..blocks {
-        _ block = body.block(i);
-        _ cursor! = body.last(block);
-        while cursor is .some(op) {
-            cursor = body.previous(op);
-            _ kind = ctx.prototype(body.name(op));
-            if (kind == functions.call) {
-                _ signature = body.attrs(op)[0];
-                if (!func.is_async(ctx, signature) && !enters_domain(signature)) { continue; }
-            } else if (kind == functions.call_indirect) {
-                if (!func.is_async(ctx, body.type_of(body.input(op, 0)))) { continue; }
-            } else if (kind != tasks.wait && kind != tasks.cancel_and_wait && kind != tasks.join) { continue; }
-            guard body.next(op) is .some(next) else { return false; }
-            if (body.name(next) == suspend) { continue; }
-            _ result = body.result(op);
-            ir.Type[1] output = [body.type_of(result)];
-            _ region = body.parent_region(block);
-            _ resume = body.add_block(region, output[..]);
-            _ rest = body.detach_before(next);
-            body.append_suffix(resume, rest);
-            _ arg = body.argument(resume, 0);
-            if (!body.replace_uses(result, arg)) { return false; }
-            ir.Value[1] inputs = [result];
-            ir.Block[1] targets = [resume];
-            body.append(ctx, block, suspend, inputs[..], body.location(op), targets[..]);
-        }
+    public Control define(ir.Context&! ctx) {
+        ir.Type[0] none = [];
+        _ d = dialect(ctx);
+        return Control(
+            suspend = ctx.define(d, "suspend", .terminator, none[..], none[..], successors = 2)$.some(),
+            poll = ctx.define(d, "cancel_br", .terminator, none[..], none[..], successors = 2)$.some(),
+            cleanup = ctx.define(d, "suspend_cleanup", .terminator, none[..], none[..], successors = 1)$.some(),
+            cancelled = ctx.define(d, "cancelled", .terminator, none[..], none[..])$.some());
     }
-    return functions.verify(ctx, body);
+
+    public Bool cancellable(self, ir.OperationName name) { return name == self.suspend || name == self.poll; }
+
+    /// 从后向前切分，原操作编号仍可用于词法作用域和借用来源。只有正常边交付结果。
+    public Bool split(
+        self, ir.Context& ctx, ir.Body&! body, func.Ops functions, TaskOps tasks, ir.OperationName checkpoint,
+        place.Positions&! positions, Fn<Bool, ir.Attribute> enters_domain
+    ) {
+        _ blocks = body.block_count();
+        for Int i in 0..blocks {
+            _ block = body.block(i);
+            _ cursor! = body.last(block);
+            while cursor is .some(op) {
+                cursor = body.previous(op);
+                _ kind = ctx.prototype(body.name(op));
+                if (kind == functions.call) {
+                    _ signature = body.attrs(op)[0];
+                    if (!func.is_async(ctx, signature) && !enters_domain(signature)) { continue; }
+                } else if (kind == functions.call_indirect) {
+                    if (!func.is_async(ctx, body.type_of(body.input(op, 0)))) { continue; }
+                } else if (kind != tasks.wait && kind != tasks.cancel_and_wait && kind != checkpoint) { continue; }
+                guard body.next(op) is .some(next) else { return false; }
+                if (self.cancellable(body.name(next)) || body.name(next) == self.cleanup) { continue; }
+                _ begin = body.operation_count();
+                _ edge = if kind == checkpoint { self.poll } else { self.suspend };
+                if (!self.fork(ctx, body, block, op, next, edge)) { return false; }
+                positions.inserted(body, begin, op.index);
+            }
+        }
+        return true;
+    }
+
+    Bool fork(
+        self, ir.Context& ctx, ir.Body&! body, ir.Block block, ir.Operation op, ir.Operation next, ir.OperationName edge
+    ) {
+        _ result = body.result(op);
+        ir.Type[1] output = [body.type_of(result)];
+        ir.Type[0] empty = [];
+        _ region = body.parent_region(block);
+        _ resume = body.add_block(region, output[..]);
+        _ cancel = body.add_block(region, empty[..]);
+        _ rest = body.detach_before(next);
+        body.append_suffix(resume, rest);
+        _ arg = body.argument(resume, 0);
+        if (!body.replace_uses(result, arg)) { return false; }
+        ir.Value[1] inputs = [result];
+        ir.Value[0] none = [];
+        ir.Block[2] targets = [resume, cancel];
+        _ loc = body.location(op);
+        body.append(ctx, block, edge, inputs[..], loc, targets[..]);
+        body.append(ctx, cancel, self.cancelled, none[..], loc);
+        return true;
+    }
 }
 
 /// 直接任务需要固定存储。公开类型只记录结果，捕获和执行域留给创建点。
