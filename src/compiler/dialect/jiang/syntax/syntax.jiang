@@ -751,6 +751,11 @@ public struct TypeExpr: Copyable, Sendable {
         return TypeExpr(base = base, base_end = base_end, value = attr, start = start, count = count, end = end);
     }
 
+    public Bool inferred_length(self, ir.Context& ctx) {
+        guard self.count > 0 && self.layer(ctx, self.count - 1).count is .some(size) else { return false; }
+        return size.kind == .inferred;
+    }
+
     /// 共享完整声明的属性，只在当前视图中隐藏外层后缀。
     public TypeExpr prefix(self, ir.Context& ctx, Int count) {
         assert(count >= 0 && count <= self.count);
@@ -1197,6 +1202,8 @@ public struct Method: Copyable, Sendable {
         return self.container == null && self.evaluation != Evaluation.storage
             && string.equal(ctx.attribute_name(self.name), name);
     }
+    public ir.Attribute? literal_shape = null;
+
     public Bool named_initializer(self) {
         return self.evaluation == Evaluation.constant || self.evaluation == Evaluation.storage;
     }
@@ -2120,6 +2127,52 @@ public struct FunctionOps: Copyable, Sendable {
         return true;
     }
 
+    // 声明只依赖推断所需的种类和长度。字面量内容仍由普通定义读取，改值不改变声明身份。
+    public ir.Attribute? initializer_shape(self, ir.Context& ctx, ir.Body& body, ir.Attribute annotation) {
+        guard TypeExpr.decode(ctx, annotation) is .some(expr) && (expr.base is .wildcard || expr.inferred_length(ctx))
+            && self.initial_value(body, body.root()) is .some(op) else { return null; }
+        _ kind = body.name(op);
+        if (expr.inferred_length(ctx) && !(expr.base is .wildcard)) {
+            guard self.literal_count(ctx, body, op) is .some(n) else { return null; }
+            ir.Parameter[1] length = [.integer(n)];
+            return ctx.attribute(dialect(ctx), "literal_shape", length[..]);
+        }
+        _ array = ctx.prototype(kind) == self.array;
+        ir.Operation leaf! = op;
+        if (array) {
+            guard body.input_count(op) > 0 && body.definition(body.input(op, 0)) is .result(first, _)
+                else { return null; }
+            leaf = first;
+        }
+        _ name = body.name(leaf);
+        ir.Attribute tag;
+        if (name == self.integer) { tag = spelling(ctx, "integer"); }
+        else if (name == self.boolean) { tag = spelling(ctx, "boolean"); }
+        else if (name == self.text_literal) { tag = spelling(ctx, "string"); }
+        else if name == self.scalar_literal && body.attrs(leaf).length == 1
+            && Literal.decode(ctx, body.attrs(leaf)[0]) is .some(lit) {
+            tag = spelling(ctx, if lit.kind == .char_lit { "character" } else { "float" });
+        } else { return null; }
+        ir.Parameter[2] shape = [.attribute(tag), .integer(body.input_count(op))];
+        return ctx.attribute(dialect(ctx), "literal_shape", shape[..(if array { 2 } else { 1 })]);
+    }
+
+    ir.Operation? initial_value(self, ir.Body& body, ir.Operation owner) {
+        guard body.entry(body.region(owner, 0)) is .some(block) && body.last(block) is .some(end)
+            && body.name(end) == self.tail && body.input_count(end) == 1
+            && body.definition(body.input(end, 0)) is .result(value, _) else { return null; }
+        return value;
+    }
+
+    public Int? literal_count(self, ir.Context& ctx, ir.Body& body, ir.Operation op) {
+        _ value = if body.name(op) == self.local_constant { self.initial_value(body, op) ?? op } else { op };
+        if (ctx.prototype(body.name(value)) == self.array) { return body.input_count(value); }
+        if (body.name(value) == self.text_literal && body.attrs(value).length == 1) {
+            return ctx.attribute_name(body.attrs(value)[0]).length;
+        }
+        return null;
+    }
+
     public Method? header(self, ir.Context& ctx, ir.Body& body) {
         _ root = body.root();
         _ storage = body.name(root) == self.global_binding;
@@ -2130,6 +2183,8 @@ public struct FunctionOps: Copyable, Sendable {
         guard Self.decode_header(ctx, body.attrs(root), body.location(root), storage) is .some(method)
             else { return null; }
         if (storage && method.external() && body.block_count() != 0) { return null; }
+        if method.named_initializer() && method.result is .some(annotation)
+            && self.initializer_shape(ctx, body, annotation) != method.literal_shape { return null; }
         return method;
     }
 
@@ -2141,7 +2196,24 @@ public struct FunctionOps: Copyable, Sendable {
     }
 
     /// 声明属性可以脱离函数体解码。语法操作另行校验区域和初始化表达式。
-    public Method? decode_header(ir.Context& ctx, ir.Attribute[]& attrs, ir.Location loc, Bool storage) {
+    public Method? decode_header(ir.Context& ctx, ir.Attribute[]& raw, ir.Location loc, Bool storage) {
+        ir.Attribute? shape! = null;
+        if (raw.length > 1 && string.equal(ctx.attribute_name(raw[raw.length - 1]), "literal_shape")) {
+            _ attr = raw[raw.length - 1];
+            _ parts = ctx.arguments(attr);
+            if (ctx.dialect_of(attr).index != ctx.dialect_of(raw[0]).index
+                || parts.length < 1 || parts.length > 2) { return null; }
+            if parts[0] is .integer(n) {
+                if (n < 0 || parts.length > 1) { return null; }
+            } else {
+                guard parts[0] is .attribute(tag) && label(ctx, ctx.dialect_of(attr), tag) else { return null; }
+                if (parts.length == 2) {
+                    guard parts[1] is .integer(count) && count > 0 else { return null; }
+                }
+            }
+            shape = attr;
+        }
+        _ attrs = if shape == null { raw } else { raw[..raw.length - 1] };
         if (attrs.length == 0) { return null; }
         _ d = ctx.dialect_of(attrs[0]);
         if (!ctx.is_dialect(d, 0, "jiang.syntax")) { return null; }
@@ -2163,7 +2235,7 @@ public struct FunctionOps: Copyable, Sendable {
             return Method(name = binding.name, kind = .function, result = binding.annotation,
                 exported = visible, is_static = false, evaluation = Evaluation.storage, link_name = link,
                 form = if external { FunctionForm.external } else { FunctionForm.definition },
-                writable_storage = binding.mutable_binding);
+                writable_storage = binding.mutable_binding, literal_shape = shape);
         }
         if (attrs.length < 3 || attrs.length > 13) { return null; }
         Int next! = 3;
@@ -2284,11 +2356,12 @@ public struct FunctionOps: Copyable, Sendable {
             || !inputs.get(ctx, 0)$.some().implicit_self
             || default_kind != .absent || form != .definition)) { return null; }
         MethodKind kind = if init_method { .constructor(false) } else if destructor { .destructor } else { .function };
+        if (shape != null && evaluation != Evaluation.constant) { return null; }
         _ inferred = evaluation == Evaluation.discriminant;
         if inferred && (exported || !string.equal(ctx.attribute_name(attrs[0]), "wildcard")) { return null; }
         ir.Attribute? result = if init_method || destructor || inferred { null } else { attrs[0] };
         return Method(container = container, name = attrs[1], kind = kind, exported = exported,
-            default_kind = default_kind, evaluation = evaluation,
+            default_kind = default_kind, evaluation = evaluation, literal_shape = shape,
             is_static = static_member,
             inputs = inputs, result = result, lifetime_attr = lifetime_attr, form = form,
             requires_unsafe = restricted, parameters = parameters, clauses = clauses,
