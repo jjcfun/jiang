@@ -779,18 +779,90 @@ Void emit_exit(
     positions.inserted(body, begin, if item.fallthrough { item.slot } else { item.before });
 }
 
+/// 切块后原调用的结果只交给正常后继，仍以切块前的求值顺序登记清理。
+ir.Value forwarded(convert.Pipeline& p, ir.Body& body, ir.Value value) {
+    guard body.first_use(value) is .some(index) else { return value; }
+    _ edge = body.use_at(index).user;
+    if (!p.control.cancellable(body.name(edge))) { return value; }
+    return body.argument(body.successor(edge, 0), 0);
+}
+
+/// 只处理仍待交付的拥有值，例如后一实参挂起时已经求出的前一实参。具名存储沿用作用域退出分析。
+Void temporary_exits(
+    convert.Pipeline& p, sema.symbols.Symbols& names, ir.Body& body, Int original,
+    list.ArrayList<(ir.Operation, ir.Value)>&! exits
+) {
+    _ edges! = list.ArrayList<ir.Operation>();
+    for Int i in 0..body.block_count() {
+        guard body.last(body.block(i)) is .some(edge) && p.control.cancellable(body.name(edge)) else { continue; }
+        edges.add(edge);
+    }
+    if (edges.empty()) { return; }
+    _ candidates! = list.ArrayList<ir.Value>();
+    for Int i in 0..original {
+        _ value = forwarded(p, body, body.value(i));
+        if (body.first_use(value) == null) { continue; }
+        _ t = body.type_of(value);
+        if (p.element(t) == null && sema.shapes.needs_cleanup(p.ctx$.ref(), names, t)) { candidates.add(value); }
+    }
+    Int start! = 0;
+    while start < candidates.len() {
+        _ end = if start + 64 < candidates.len() { start + 64 } else { candidates.len() };
+        _ batch! = ir.LiveBatch(body);
+        for Int i in start..end {
+            batch.track(body, candidates.get(i), UInt64(1) << UInt64(i - start));
+        }
+        batch.solve(body);
+        for edge in edges.slice() {
+            _ mask = batch.across(edge);
+            if (mask == 0) { continue; }
+            _ cancel = body.last(body.successor(edge, 1))$.some();
+            for Int i in start..end {
+                if ((mask & (UInt64(1) << UInt64(i - start))) != 0) { exits.add((cancel, candidates.get(i))); }
+            }
+        }
+        start = end;
+    }
+}
+
+/// 子任务已经停止，按逆求值顺序在取消路径接管临时值。正常路径保留原来的唯一消费者。
+Void release_temporaries(
+    convert.Pipeline& p, sema.applications.Bindings& bindings, ir.Body&! body,
+    list.ArrayList<(ir.Operation, ir.Value)>&! exits, Positions&! positions
+) {
+    while !exits.empty() {
+        _ item = exits.remove_last();
+        _ begin = body.operation_count();
+        _ loc = body.location(item[0]);
+        _ block = body.parent_block(item[0])$.some();
+        _ tail = body.detach_before(item[0]);
+        _ name = p.allocate(body.type_of(item[1]), false);
+        ir.Value[1] input = [item[1]];
+        _ local = body.append(p.ctx$.ref(), block, name, input[..], loc);
+        _ slot = body.result(local);
+        _ end = release_owner(p, bindings, body, block, slot, loc, true);
+        body.append_suffix(end, tail);
+        positions.inserted(body, begin, item[0].index);
+    }
+}
+
 /// 同一位置连续登记，只有合流后无法静态判断是否移出的路径才需要运行期标志。
 public ir.Location? release_owners(
     convert.Pipeline& p, sema.applications.Bindings& bindings, ir.Body&! body,
     ownership.loans.Scope[]& scopes, Bool constructor, Positions&! positions
 ) {
     _ ctx = p.ctx$.ref();
+    _ pending! = list.ArrayList<(ir.Operation, ir.Value)>();
     if (body.name(body.root()) == p.source.func && func.is_async(ctx, body.attrs(body.root())[0])) {
+        _ original = body.value_count();
         if (!p.control.split(ctx, body, p.source, p.tasks, p.checkpoint, positions, { [ctx, bindings] signature =>
             guard func.symbol(ctx, signature) is .some(symbol)
                 && bindings.names.origin(ctx, symbol) is .some(header) else { return false; }
             return sema.signatures.sync_entry(ctx, header.method);
         })) { return body.location(body.root()); }
+        if (body.value_count() != original) {
+            temporary_exits(p, bindings.names, body, original, pending$.mut_ref());
+        }
     }
     _ fields! = ownership.projections.Fields();
     _ plan! = list.ArrayList<ownership.Exit>();
@@ -799,6 +871,7 @@ public ir.Location? release_owners(
         is .some(site) { return site; }
     replacements(p, bindings, body, constructor, fields$.ref(), positions);
     if (!children.empty()) { finish_tasks(p, bindings, body, fields$.ref(), children.slice(), positions); }
+    release_temporaries(p, bindings, body, pending$.mut_ref(), positions);
     _ exits = plan.slice();
     Int i! = 0;
     while (i < exits.length) {
