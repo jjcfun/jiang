@@ -746,6 +746,68 @@ test "$(grep -c ' = internal global ' "$work/globals.ll")" -eq 1
 grep -F ' = internal constant ptr getelementptr' "$work/globals.ll" >/dev/null
 "$JIANGC" --dump-core --function main -o "$work/globals.core" test/rebuild/run/static_init.jiang
 grep -F 'core.mem.address_of' "$work/globals.core" >/dev/null
+# 异步取址经过泛型中转，验证正式入口能发射恢复函数，并且回调只交付一次。
+async_source=test/rebuild/run/async_reachable.jiang
+"$JIANGC" --dump-core -o "$work/async.core" "$async_source"
+"$JIANGC" --dump-llvm -o "$work/async.target" "$async_source"
+for dump in "$work/async.core" "$work/async.target"; do
+  test "$(grep -c '^[^ ]*func() #core.func.signature<@run::@resume,' "$dump")" -eq 1
+  test "$(grep -c '^[^ ]*func() #core.func.signature<@apply::.*::@resume,' "$dump")" -eq 1
+done
+"$JIANGC" --emit-llvm -o "$work/async.ll" "$async_source"
+cat >> "$work/async.ll" <<'EOF'
+
+@completed = internal global i32 0
+@result = internal global {i1, [1 x i64]} zeroinitializer
+@llvm.global_ctors = appending global [1 x {i32, ptr, ptr}] [{i32, ptr, ptr} {i32 65535, ptr @drive, ptr null}]
+define internal void @check(ptr %ctx) {
+ %flag = load i1, ptr @result
+ br i1 %flag, label %ready, label %error
+ready:
+ %p = getelementptr {i1, [1 x i64]}, ptr @result, i32 0, i32 1
+ %n = load i64, ptr %p
+ %correct = icmp eq i64 %n, 42
+ br i1 %correct, label %finish, label %error
+finish:
+ %old = load i32, ptr %ctx
+ %next = add i32 %old, 1
+ store i32 %next, ptr %ctx
+ ret void
+error:
+ call void @llvm.trap()
+ unreachable
+}
+define internal void @drive() {
+ %fn = call ptr @jiang_get_callback()
+ call void %fn({ptr,ptr,ptr} {ptr @result, ptr @completed, ptr @check}, i64 41)
+ %n = load i32, ptr @completed
+ %ok = icmp eq i32 %n, 1
+ br i1 %ok, label %finish, label %error
+finish:
+ ret void
+error:
+ call void @llvm.trap()
+ unreachable
+}
+EOF
+sdk_args=()
+while IFS= read -r arg; do
+  if [ -n "$arg" ]; then sdk_args+=("$arg"); fi
+done < <(jiang_macos_sdkroot_link_args)
+for opt in 0 2; do
+  "$LLVM_CLANG" ${sdk_args[@]+"${sdk_args[@]}"} -Wno-override-module -O"$opt" "$work/async.ll" -o "$work/async"
+  rc=0
+  "$work/async" || rc=$?
+  test "$rc" = 42
+done
+# 不支持的运行时操作仍须阻止整组交付。
+for spec in release:rebuild/check/coroutine_task call_raw:lang/coroutine/check/domain_mutable_borrow_same_domain; do
+  if "$JIANGC" --dump-core --function "${spec%%:*}" "test/${spec#*:}.jiang" >"$work/rejected" 2>"$work/blocked"; then
+    exit 1
+  fi
+  test ! -s "$work/rejected"
+  grep -Fxq unsupported_async_lowering "$work/blocked"
+done
 # 退出时全部直接任务先收到取消，再逐个收尾，最后才可以析构共同作用域内的值。
 "$JIANGC" --dump-sema --function pair -o "$work/children.sema" test/rebuild/check/task_exit_order.jiang
 awk '

@@ -3031,6 +3031,36 @@ Bool lower_suspensions(convert.Pipeline& p, ir.Body&! body, diagnostic.Diagnosti
     return report(diagnostics, body.location(body.root()), "invalid_coroutine", "invalid suspension or frame");
 }
 
+Bool asynchronous(convert.Pipeline& p, ir.Body& body) {
+    return body.name(body.root()) == p.source.func && func.is_async(p.ctx$.ref(), body.attrs(body.root())[0]);
+}
+
+/// 原定义在全部产物验证通过之前保持原样。重复请求失败的转换仍从源码签名开始。
+async list.ArrayList<ir.Body>? lower_async(
+    convert.Pipeline& p, ir.Body& source, diagnostic.DiagnosticStore&! diagnostics,
+    sema.applications.Bindings& bindings
+) {
+    _ ctx = p.ctx$.ref();
+    _ signature = source.attrs(source.root())[0];
+    _ loc = source.location(source.root());
+    if (func.async_target(ctx, func.async_effect(ctx, signature)) != null) {
+        report(diagnostics, loc, "unsupported_async_lowering", "async execution domain");
+        return null;
+    }
+    ir.Replacement[0] empty = [];
+    _ output! = list.ArrayList<ir.Body>();
+    _ body! = source.clone_with(ctx, empty[..]);
+    if (!frames.bind_caller(p, body$.mut_ref()) || !frames.bind(p, body$.mut_ref(), output$.mut_ref())) {
+        report(diagnostics, loc, "invalid_coroutine", "invalid resume dispatch");
+        return null;
+    }
+    output.add(body);
+    for Int i in 0..output.len() {
+        if (!lower_core(p, output.mut_ref_at(i), diagnostics, bindings)) { return null; }
+    }
+    return output;
+}
+
 /// 转储和运行期发射共用同一套目标转换与验证。
 public async Bool lower_core(
     convert.Pipeline& p, ir.Body&! body, diagnostic.DiagnosticStore&! diagnostics,
@@ -3044,12 +3074,7 @@ public async Bool lower_core(
         && bindings.names.origin(ctx, symbol) is .some(header) && header.intrinsic() {
         return report(diagnostics, body.location(body.root()), "unsupported_builtin_lowering", "builtin entry");
     }
-    // 异步定义和调用必须先转换挂起点与入口约定，不能直接替换为同步 core.func。
-    if (body.name(body.root()) == p.source.func && func.is_async(ctx, body.attrs(body.root())[0])) {
-        _ starts! = list.ArrayList<ir.Body>();
-        if (!frames.bind_caller(p, body) || !frames.bind(p, body, starts$.mut_ref())) {
-            return report(diagnostics, body.location(body.root()), "invalid_coroutine", "invalid resume dispatch");
-        }
+    if (asynchronous(p, body)) {
         return report(diagnostics, body.location(body.root()), "unsupported_async_lowering", "async entry");
     }
     // 所有权检查完成后，按唯一使用链将构造目标直接绑定到最终存储。
@@ -3068,8 +3093,9 @@ public async Bool lower_core(
         _ op = body.operation(i);
         _ kind = p.ctx.prototype(body.name(op));
         _ direct = kind == p.source.call || kind == p.source.address_of;
-        if (kind == p.checkpoint || p.tasks.contains(kind)
-            || direct && func.is_async(ctx, body.attrs(op)[0])
+        if (kind == p.checkpoint || p.tasks.contains(kind) || kind == p.control.suspend
+            || kind == p.control.cleanup || kind == p.control.poll
+            || kind == p.source.call && func.is_async(ctx, body.attrs(op)[0])
             || kind == p.source.call_indirect && func.is_async(ctx, body.type_of(body.input(op, 0)))) {
             return report(diagnostics, body.location(op), "unsupported_async_lowering", "async call or address");
         }
@@ -3080,6 +3106,13 @@ public async Bool lower_core(
                 return report(diagnostics, body.location(op), "invalid_atomic_operation", "invalid atomic operation");
             }
             return report(diagnostics, body.location(op), "unsupported_builtin_lowering", "builtin call or address");
+        }
+        if (kind == p.source.address_of && func.is_async(ctx, body.attrs(op)[0])) {
+            if (func.async_target(ctx, func.async_effect(ctx, body.attrs(op)[0])) != null
+                || !frames.bind_address(p, body, op)) {
+                return report(diagnostics, body.location(op), "unsupported_async_lowering", "async address");
+            }
+            continue;
         }
         if direct && func.component(ctx, body.attrs(op)[0], 0) is .some(t)
             && layouts.fixed_result(ctx, body.attrs(op)[0], t) {
@@ -3138,7 +3171,7 @@ public async Bool prepare(
     convert.Pipeline& p, reachability.Program&! program, Int index, ir.Location site,
     diagnostic.DiagnosticStore&! diagnostics, sema.applications.Bindings& bindings
 ) {
-    if (!program.materialize(p, index, bindings)) {
+    if (program.definition(index) == null && !program.materialize(p, index, bindings)) {
         _ loc = if program.request(index) is .some(checked, _) {
             _ definition = program.templates.get(checked);
             definition.body.location(definition.body.root())
@@ -3146,6 +3179,16 @@ public async Bool prepare(
         return report(diagnostics, loc,
             "invalid_specialization", "could not materialize checked generic definition");
     }
+    _ source = program.definition(index)$.some();
+    if (asynchronous(p, source)) {
+        guard lower_async(p, source, diagnostics, bindings) is .some(group) else { return false; }
+        _ output! = group;
+        // 原符号继续指向启动入口。恢复函数由普通调用和取址边发现。
+        while output.len() > 1 { program.add_function(p.ctx$.ref(), output.remove_last()); }
+        program.publish(index, output.remove_last());
+        return true;
+    }
+    if (program.owned(index) == null && !program.materialize(p, index, bindings)) { return false; }
     ir.Body&! body = program.body(index);
     return body.name(body.root()) == p.functions.func || lower_core(p, body, diagnostics, bindings);
 }
@@ -3306,11 +3349,18 @@ public Bool verify_llvm(
 
 public async Bool dump_checked(
     convert.Pipeline& p, ir.Body&! body, Stage stage, std.StringBuilder&! text,
-    diagnostic.DiagnosticStore&! diagnostics, sema.applications.Bindings& bindings
+    diagnostic.DiagnosticStore&! diagnostics, sema.applications.Bindings& bindings, ir.Type? result = null
 ) {
     if (stage == .sema_ir) {
         if (!lower_suspensions(p, body, diagnostics)) { return false; }
-    } else if (!lower_core(p, body, diagnostics, bindings)) { return false; }
+    } else if (asynchronous(p, body)) {
+        guard lower_async(p, body, diagnostics, bindings) is .some(group) else { return false; }
+        _ output! = group;
+        for Int i in 0..output.len() {
+            if (!dump(p, output.mut_ref_at(i), stage, text, diagnostics)) { return false; }
+        }
+        return true;
+    } else if (!lower_core(p, body, diagnostics, bindings, result)) { return false; }
     return dump(p, body, stage, text, diagnostics);
 }
 
