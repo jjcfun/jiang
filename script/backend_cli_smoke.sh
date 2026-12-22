@@ -171,6 +171,16 @@ EOF
   fi
   grep -Fq 'link failed' "$dir/failure.log"
   cmp "$dir/expected" "$target"
+  if "$compiler_bin" --emit-obj --linker "$dir/linker" -o "$target" "$input" >"$dir/object.log" 2>&1; then
+    return 1
+  fi
+  grep -Fq 'object emission failed' "$dir/object.log"
+  cmp "$dir/expected" "$target"
+  if "$compiler_bin" --emit-obj --emit-llvm -o "$target" "$input" >"$dir/mixed.log" 2>&1; then
+    return 1
+  fi
+  grep -Fq 'conflicting output options' "$dir/mixed.log"
+  cmp "$dir/expected" "$target"
   if CANCEL_LINK=1 "$compiler_bin" --linker "$dir/linker" -o "$target" "$input" >"$dir/cancel.log" 2>&1; then
     return 1
   fi
@@ -264,6 +274,13 @@ test -s "$sample_ll"
 
 "$compiler_bin" --emit-obj -o "$sample_obj" "$sample"
 test -s "$sample_obj"
+(
+  driver="$(command -v "$compiler_bin")"
+  case "$driver" in /*) ;; *) driver="$PWD/$driver" ;; esac
+  cd "$SMOKE_BUILD_DIR"
+  "$driver" --emit-obj minimal.jiang
+  test -s a.o
+)
 "$clang_bin" "${host_clang_link_args[@]}" "$sample_obj" -o "$sample_from_obj" \
   $("$LLVM_CONFIG" --link-static --ldflags) \
   $("$LLVM_CONFIG" --link-static --libs all) \
