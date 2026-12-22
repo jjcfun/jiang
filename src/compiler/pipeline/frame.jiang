@@ -43,7 +43,7 @@ UInt64 live_across(ir.Body& body, ir.Operation[]& edges, Int start, Int end) {
 /// 首字段保存恢复状态。同一值即使跨越多个挂起点也只占一个字段。
 Void layout(
     convert.Pipeline& p, ir.Body& body, ir.Operation[]& edges, list.ArrayList<ir.Type>&! fields,
-    list.ArrayList<ir.Value>&! values
+    list.ArrayList<ir.Value>&! values, Int inputs
 ) {
     _ ctx = p.ctx$.ref();
     _ pending! = ir.LiveBatch(body);
@@ -51,12 +51,18 @@ Void layout(
     pending.solve(body);
     _ ops = p.loan_ops();
     fields.add(p.word);
+    for Int i in 0..inputs {
+        _ argument = body.argument(body.block(0), i);
+        fields.add(body.type_of(argument));
+        values.add(argument);
+    }
     Int start! = 0;
     while start < body.value_count() {
         _ end = if start + 64 < body.value_count() { start + 64 } else { body.value_count() };
         _ live = live_across(body, edges, start, end);
         for Int i in start..end {
             _ value = body.value(i);
+            if inputs != 0 && body.definition(value) is .argument(block, _) && block == body.block(0) { continue; }
             _ across = (live & (UInt64(1) << UInt64(i - start))) != 0;
             if body.definition(value) is .result(op, _) && ops.slots.declares(ctx.prototype(body.name(op))) {
                 if (!across && !needs_frame(ctx, body, ops.effects, pending$.ref(), value)) { continue; }
@@ -85,7 +91,8 @@ Void store_before(
 
 /// 跨块用户从帧读取，包括无需挂起也能到达的汇合块。定义点支配所有路径，循环形参在每次进入时更新。
 Bool spill(
-    convert.Pipeline& p, ir.Body&! body, ir.Operation first, ir.Value field, ir.Value value
+    convert.Pipeline& p, ir.Body&! body, ir.Operation first, ir.Value field, ir.Value value,
+    Bool initialized
 ) {
     ir.Operation at = switch body.definition(value) {
         .argument(block, _) => { if block == body.block(0) { first } else { body.first(block)$.some() } },
@@ -98,14 +105,14 @@ Bool spill(
         _ use = body.use_at(index);
         cursor = use.next;
         _ block = body.parent_block(use.user)$.some();
-        if (block == source) { continue; }
+        if (!initialized && block == source) { continue; }
         _ loc = body.location(use.user);
         _ tail = body.detach_before(use.user);
         _ loaded = p.unary(body, block, p.memory.load, field, t, loc);
         body.append_suffix(block, tail);
         if (!body.set_input(use.user, use.position, loaded)) { return false; }
     }
-    store_before(p, body, at, field, value);
+    if (!initialized) { store_before(p, body, at, field, value); }
     return true;
 }
 
@@ -130,6 +137,17 @@ ir.Type continuation(convert.Pipeline& p, ir.Type result) {
     ir.Type[2] callback = [p.source.unit_type, context];
     ir.Type[3] fields = [p.destination(p.optional(result)), context, func.pointer(ctx, callback[..])];
     return aggregate.tuple(ctx, fields[..]);
+}
+
+/// 直接调用和定义共用物理签名。入口接收续体并返回 unit。
+ir.Attribute entry_signature(convert.Pipeline& p, ir.Attribute signature) {
+    _ ctx = p.ctx$.ref();
+    _ count = func.arity(ctx, signature);
+    _ types! = list.ArrayList<ir.Type>(count + 1);
+    types.add(continuation(p, func.component(ctx, signature, 0)$.some()));
+    for Int i in 0..count { types.add(func.component(ctx, signature, i + 1)$.some()); }
+    return func.signature(ctx, func.symbol(ctx, signature)$.some(), p.source.unit_type, types.slice(),
+        func.requires_unsafe(ctx, signature), func.linkage(ctx, signature));
 }
 
 /// 通知可能立即恢复调用者并释放帧。写入之后只调用一次回调，直接返回其 unit 结果。
@@ -161,19 +179,14 @@ public Bool bind_caller(convert.Pipeline& p, ir.Body&! body) {
     _ root = body.root();
     _ signature = body.attrs(root)[0];
     if (!func.is_async(ctx, signature)) { return false; }
-    _ result = func.component(ctx, signature, 0)$.some();
-    _ count = func.arity(ctx, signature);
-    _ types! = list.ArrayList<ir.Type>(count + 1);
-    types.add(continuation(p, result));
-    for Int i in 0..count { types.add(func.component(ctx, signature, i + 1)$.some()); }
-    _ physical = func.signature(ctx, func.symbol(ctx, signature)$.some(), p.source.unit_type, types.slice(),
-        func.requires_unsafe(ctx, signature), func.linkage(ctx, signature));
+    _ physical = entry_signature(p, signature);
     ir.Attribute[2] attrs! = [physical, physical];
     if (body.attrs(root).length == 2) { attrs[1] = body.attrs(root)[1]; }
     if (!body.refine(ctx, root, p.source.func, attrs[..body.attrs(root).length])) { return false; }
     if (body.block_count() == 0) { return p.source.verify(ctx, body); }
     _ discarded! = list.ArrayList<ir.Value>();
-    _ caller = body.prepend_entry(body.block(0), types.get(0), discarded$.mut_ref());
+    _ caller = body.prepend_entry(body.block(0), func.component(ctx, physical, 1)$.some(),
+        discarded$.mut_ref());
     for Int i in 0..body.block_count() {
         _ block = body.block(i);
         _ end = body.last(block)$.some();
@@ -194,7 +207,7 @@ list.ArrayList<ir.Operation> suspensions(convert.Pipeline& p, ir.Body& body) {
     return edges;
 }
 
-public Bool bind(convert.Pipeline& p, ir.Body&! body) {
+public Bool bind(convert.Pipeline& p, ir.Body&! body, list.ArrayList<ir.Body>&!? starts = null) {
     _ ctx = p.ctx$.ref();
     _ edges = suspensions(p, body);
     if (edges.empty()) { return p.source.verify(ctx, body); }
@@ -203,7 +216,8 @@ public Bool bind(convert.Pipeline& p, ir.Body&! body) {
     if (ctx.prototype(body.name(first)) == p.frame) { return p.source.verify(ctx, body); }
     _ fields! = list.ArrayList<ir.Type>();
     _ values! = list.ArrayList<ir.Value>();
-    layout(p, body, edges.slice(), fields$.mut_ref(), values$.mut_ref());
+    _ inputs = if starts$.ref() is .some(_) { body.argument_count(entry) } else { 0 };
+    layout(p, body, edges.slice(), fields$.mut_ref(), values$.mut_ref(), inputs);
     _ ops = p.loan_ops();
     // 每个普通等待持有一种交付槽，存储重叠。被调用者无需知道调用者的挂起点编号。
     _ cases! = list.ArrayList<ir.Type>();
@@ -225,6 +239,7 @@ public Bool bind(convert.Pipeline& p, ir.Body&! body) {
     for Int i in 0..values.len() {
         addresses.add(p.field_address(body, entry, frame, i + 1, loc));
     }
+    _ last = body.last(entry)$.some();
     body.append_suffix(entry, tail);
     _ removed! = list.ArrayList<ir.Operation>();
     for Int i in 0..values.len() {
@@ -237,9 +252,12 @@ public Bool bind(convert.Pipeline& p, ir.Body&! body) {
             }
             if (!body.replace_uses(value, field)) { return false; }
             removed.add(op);
-        } else if (!spill(p, body, first, field, value)) { return false; }
+        } else if (!spill(p, body, first, field, value, i < inputs)) { return false; }
     }
     for edge in edges.slice() { set_state(p, body, state, edge); }
+    if starts$.move() is .some(output) {
+        return outline(p, body, output, edges.slice(), allocation, state, last, removed$.mut_ref());
+    }
     return body.erase(ctx, removed.slice()) && p.source.verify(ctx, body);
 }
 
@@ -268,22 +286,121 @@ Void deliver(
     p.jump(body, ready, body.successor(edge, 0), loc, value);
 }
 
-/// 初次进入才执行原入口。回调与立即完成共用原来的后继，清理等待没有结果或取消分支。
-public Bool dispatch(convert.Pipeline& p, ir.Body&! body) {
+/// 启动入口只分配一次帧，写入状态和形参，然后调用恢复入口。首次调用也可能在返回前释放帧。
+ir.Body startup(convert.Pipeline& p, ir.Body& source, ir.Type layout, ir.Attribute resume) {
     _ ctx = p.ctx$.ref();
-    if (body.block_count() == 0) { return true; }
+    _ loc = source.location(source.root());
+    _ body! = ir.Body.create(ctx, p.source.func, loc, source.attrs(source.root()));
+    _ region = body.region(body.root(), 0);
+    _ types! = list.ArrayList<ir.Type>();
+    for Int i in 0..source.argument_count(source.block(0)) {
+        types.add(source.type_of(source.argument(source.block(0), i)));
+    }
+    _ block = body.add_block(region, types.slice());
+    _ one = p.constant(body$.mut_ref(), block, p.word, 1, loc);
+    _ ptr = p.unary(body$.mut_ref(), block, p.memory.buffer_alloc, one, p.pointer_type(layout, true), loc);
+    _ zero = p.constant(body$.mut_ref(), block, p.word, 0, loc);
+    _ frame = p.index_address(body$.mut_ref(), block, ptr, zero, loc);
+    for Int i in 0..(types.len() + 1) {
+        _ slot = p.field_address(body$.mut_ref(), block, frame, i, loc);
+        _ value = if i == 0 { zero } else { body.argument(block, i - 1) };
+        _ store = p.store(body.type_of(slot), body.type_of(value));
+        ir.Value[2] args = [slot, value];
+        body.append(ctx, block, store, args[..], loc);
+    }
+    ir.Type[1] input = [func.component(ctx, resume, 1)$.some()];
+    ir.Value[1] args = [p.unary(body$.mut_ref(), block, p.memory.view, ptr, input[0], loc)];
+    ir.Attribute[1] attrs = [resume];
+    _ call = body.append(ctx, block, p.call(input[..], p.source.unit_type), args[..], loc, attrs[..]);
+    ir.Value[1] result = [body.result(call)];
+    body.append(ctx, block, p.ret(p.source.unit_type), result[..], loc);
+    return body;
+}
+
+/// 将异步调用改成尾部交接。原结果只能由回调交付，立即完成也不再执行旧的挂起边。
+Bool handoff(
+    convert.Pipeline& p, ir.Body&! body, ir.Operation edge, ir.Operation invoke, ir.Value record,
+    ir.Attribute resume, list.ArrayList<ir.Operation>&! removed
+) {
+    _ ctx = p.ctx$.ref();
+    _ kind = ctx.prototype(body.name(invoke));
+    _ direct = kind == p.source.call;
+    if (!direct && kind != p.source.call_indirect) { return true; }
+    if (direct && !func.is_async(ctx, body.attrs(invoke)[0])) { return true; }
+    _ block = body.parent_block(invoke)$.some();
+    _ loc = body.location(invoke);
+    _ result = body.type_of(body.result(invoke));
+    _ slot = p.field_address(body, block, record, 0, loc);
+    _ context = body.argument(body.block(0), 0);
+    _ callback = p.function_address(body, block, func.pointer_from_signature(ctx, resume), resume, loc);
+    ir.Value[3] fields = [slot, context, callback];
+    _ caller = p.pack(body, block, continuation(p, result), fields[..], loc);
+    _ args! = list.ArrayList<ir.Value>();
+    _ types! = list.ArrayList<ir.Type>();
+    _ unit = p.source.unit_type;
+    if (!direct) { types.add(unit); }
+    types.add(body.type_of(caller));
+    _ offset = if direct { 0 } else { 1 };
+    for Int i in offset..body.input_count(invoke) { types.add(body.type_of(body.input(invoke, i))); }
+    if (!direct) {
+        _ callee = body.input(invoke, 0);
+        _ target = func.pointer(ctx, types.slice(), func.requires_unsafe(ctx, body.type_of(callee)));
+        args.add(p.unary(body, block, p.memory.view, callee, target, loc));
+    }
+    args.add(caller);
+    for Int i in offset..body.input_count(invoke) { args.add(body.input(invoke, i)); }
+    ir.Value done;
+    if (direct) {
+        ir.Attribute[1] attrs = [entry_signature(p, body.attrs(invoke)[0])];
+        _ call = body.append(ctx, block, p.call(types.slice(), unit), args.slice(), loc, attrs[..]);
+        done = body.result(call);
+    } else { done = p.indirect(body, block, args.slice(), loc); }
+    ir.Value[1] returned = [done];
+    ir.Attribute[0] none = [];
+    removed.add(invoke);
+    return body.refine(ctx, edge, p.ret(unit), returned[..], none[..]);
+}
+
+/// 恢复入口只接收帧地址。终态通知前释放当前帧，挂起交接保留它供下一次恢复。
+Bool outline(
+    convert.Pipeline& p, ir.Body&! body, list.ArrayList<ir.Body>&! starts, ir.Operation[]& edges,
+    ir.Operation frame, ir.Value field, ir.Operation last, list.ArrayList<ir.Operation>&! removed
+) {
+    _ ctx = p.ctx$.ref();
     _ entry = body.block(0);
-    guard body.first(entry) is .some(frame) && ctx.prototype(body.name(frame)) == p.frame else { return true; }
-    _ edges = suspensions(p, body);
-    _ base = body.result(frame);
-    _ layout = p.element(body.type_of(base))$.some();
+    _ root = body.root();
+    _ original = body.result(frame);
+    _ layout = p.element(body.type_of(original))$.some();
     _ count = aggregate.tuple_size(ctx, layout)$.some();
-    _ projection! = body.next(frame)$.some();
-    _ field = body.result(projection);
-    while body.next(projection) is .some(next) && ctx.signature(body.name(next)).outputs == 1
-        && p.direct_field(body, body.result(next), base) { projection = next; }
-    _ first = body.split_before(body.next(projection)$.some());
+    _ symbol = func.symbol(ctx, body.attrs(root)[0])$.some();
+    _ name = ctx.derived_symbol(symbol, "resume")$.some();
+    ir.Type[1] types = [p.pointer_type(p.source.unit_type, true)];
+    _ resume = func.signature(ctx, name, p.source.unit_type, types[..]);
+    _ start = startup(p, body, layout, resume);
+    if (!p.source.verify(ctx, start$.ref())) { return false; }
+    ir.Attribute[1] attrs = [resume];
+    if (!body.refine(ctx, root, p.source.func, attrs[..])) { return false; }
+    _ discarded! = list.ArrayList<ir.Value>();
+    body.rebind_entry(entry, types[..], discarded$.mut_ref());
+    _ context = body.argument(entry, 0);
     _ loc = body.location(frame);
+    _ prefix = body.detach_before(frame);
+    _ ptr = p.unary(body, entry, p.memory.view, context, p.pointer_type(layout, true), loc);
+    _ offset = p.constant(body, entry, p.word, 0, loc);
+    _ base = p.index_address(body, entry, ptr, offset, loc);
+    body.append_suffix(entry, prefix);
+    if (!body.replace_uses(original, base)) { return false; }
+    removed.add(frame);
+    for Int i in 0..body.block_count() {
+        _ block = body.block(i);
+        _ end = body.last(block)$.some();
+        if (ctx.prototype(body.name(end)) != p.source.ret) { continue; }
+        _ notify = body.previous(end)$.some();
+        _ suffix = body.detach_before(notify);
+        p.release(body, block, ptr, body.location(end));
+        body.append_suffix(block, suffix);
+    }
+    _ first = body.split_before(body.next(last)$.some());
     _ state = p.unary(body, entry, p.memory.load, field, p.word, loc);
     _ zero = p.constant(body, entry, p.word, 0, loc);
     _ initial = p.comparison(body, entry, .eq, state, zero, loc);
@@ -293,7 +410,7 @@ public Bool dispatch(convert.Pipeline& p, ir.Body&! body) {
     ir.Block[2] targets = [first, cursor];
     body.append(ctx, entry, p.branches.cond_br, test[..], loc, targets[..]);
     Int index! = 0;
-    for edge in edges.slice() {
+    for edge in edges {
         _ dest = body.successor(edge, 0);
         _ id = p.constant(body, cursor, p.word, UInt64(dest.index), loc);
         _ matches = p.comparison(body, cursor, .eq, state, id, loc);
@@ -306,13 +423,16 @@ public Bool dispatch(convert.Pipeline& p, ir.Body&! body) {
             _ from = body.parent_block(invoke)$.some();
             _ tail = body.detach_before(invoke);
             _ target = p.field_address(body, from, base, count - 1, loc);
-            p.init_variant(body, from, target, index, UInt64(index), loc);
-            body.append_suffix(from, tail);
+            _ record = p.init_variant(body, from, target, index, UInt64(index), loc);
             _ slot = p.field_address(body, paths.yes, base, count - 1, loc);
             deliver(p, body, paths.yes, edge, slot, index);
+            if (!handoff(p, body, edge, invoke, record, resume, removed)) { return false; }
+            body.append_suffix(from, tail);
             index += 1;
         }
     }
     flow.trap(p, body, cursor, loc, .invalid_operation);
-    return p.source.verify(ctx, body);
+    if (!body.erase(ctx, removed.slice(), discarded.slice()) || !p.source.verify(ctx, body)) { return false; }
+    starts.add(start);
+    return true;
 }
