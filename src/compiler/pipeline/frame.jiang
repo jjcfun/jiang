@@ -7,6 +7,7 @@ alias ir = import "../ir";
 alias place = import "../dialect/jiang/place";
 alias ownership = import "../dialect/jiang/ownership";
 alias aggregate = import "../dialect/core/aggregate";
+alias flow = import "./control.jiang";
 alias convert = import "./convert.jiang";
 alias list = import "../support/list.jiang";
 
@@ -121,14 +122,19 @@ Void set_state(convert.Pipeline& p, ir.Body&! body, ir.Value state, ir.Operation
     body.append_suffix(block, tail);
 }
 
-public Bool bind(convert.Pipeline& p, ir.Body&! body) {
-    _ ctx = p.ctx$.ref();
+list.ArrayList<ir.Operation> suspensions(convert.Pipeline& p, ir.Body& body) {
     _ edges! = list.ArrayList<ir.Operation>();
     for Int i in 0..body.block_count() {
         guard body.last(body.block(i)) is .some(edge) else { continue; }
         if (body.name(edge) != p.control.suspend && body.name(edge) != p.control.cleanup) { continue; }
         edges.add(edge);
     }
+    return edges;
+}
+
+public Bool bind(convert.Pipeline& p, ir.Body&! body) {
+    _ ctx = p.ctx$.ref();
+    _ edges = suspensions(p, body);
     if (edges.empty()) { return p.source.verify(ctx, body); }
     _ entry = body.entry(body.region(body.root(), 0))$.some();
     _ first = body.first(entry)$.some();
@@ -137,6 +143,16 @@ public Bool bind(convert.Pipeline& p, ir.Body&! body) {
     _ values! = list.ArrayList<ir.Value>();
     layout(p, body, edges.slice(), fields$.mut_ref(), values$.mut_ref());
     _ ops = p.loan_ops();
+    // 一次只等待一次交付。零表示取消，普通等待按挂起顺序各有一个带类型的载荷。
+    _ cases! = list.ArrayList<ir.Type>();
+    ir.Type[0] empty = [];
+    cases.add(aggregate.tuple(ctx, empty[..]));
+    for edge in edges.slice() {
+        if (body.name(edge) == p.control.cleanup) { continue; }
+        ir.Type[1] result = [body.type_of(body.input(edge, 0))];
+        cases.add(aggregate.tuple(ctx, result[..]));
+    }
+    if (cases.len() > 1) { fields.add(aggregate.sum(ctx, p.scalar("UInt")$.some(), cases.slice())); }
     _ tuple = aggregate.tuple(ctx, fields.slice());
     _ name = ctx.specialize_type(p.frame, 0, place.reference(ctx, ops.places, tuple));
     ir.Value[0] none = [];
@@ -165,4 +181,71 @@ public Bool bind(convert.Pipeline& p, ir.Body&! body) {
     }
     for edge in edges.slice() { set_state(p, body, state, edge); }
     return body.erase(ctx, removed.slice()) && p.source.verify(ctx, body);
+}
+
+/// 状态只决定从哪个挂起点继续。交付标签决定是否有结果，不依赖恢复时任务的取消请求位。
+Void deliver(
+    convert.Pipeline& p, ir.Body&! body, ir.Block block, ir.Operation edge, ir.Value slot, Int index
+) {
+    _ loc = body.location(edge);
+    _ tag = p.discriminant(body, block, slot, loc);
+    _ t = body.type_of(tag);
+    _ zero = p.constant(body, block, t, 0, loc);
+    _ cancelled = p.comparison(body, block, .eq, tag, zero, loc);
+    ir.Type[0] empty = [];
+    _ ready! = body.add_block(body.parent_region(block), empty[..]);
+    ir.Value[1] test = [cancelled];
+    ir.Block[2] targets = [body.successor(edge, 1), ready];
+    body.append(p.ctx$.ref(), block, p.branches.cond_br, test[..], loc, targets[..]);
+    _ expected = p.constant(body, ready, t, UInt64(index), loc);
+    _ valid = p.comparison(body, ready, .eq, tag, expected, loc);
+    flow.require_valid(p, body, ready$.mut_ref(), valid, loc, .inactive_payload);
+    _ payload = p.field_address(body, ready, slot, index, loc);
+    _ field = p.field_address(body, ready, payload, 0, loc);
+    _ result = body.type_of(body.input(edge, 0));
+    _ value = p.unary(body, ready, p.memory.load, field, result, loc);
+    p.jump(body, ready, body.successor(edge, 0), loc, value);
+}
+
+/// 初次进入才执行原入口。回调与立即完成共用原来的后继，清理等待没有结果或取消分支。
+public Bool dispatch(convert.Pipeline& p, ir.Body&! body) {
+    _ ctx = p.ctx$.ref();
+    if (body.block_count() == 0) { return true; }
+    _ entry = body.block(0);
+    guard body.first(entry) is .some(frame) && ctx.prototype(body.name(frame)) == p.frame else { return true; }
+    _ edges = suspensions(p, body);
+    _ base = body.result(frame);
+    _ layout = p.element(body.type_of(base))$.some();
+    _ count = aggregate.tuple_size(ctx, layout)$.some();
+    _ projection! = body.next(frame)$.some();
+    _ field = body.result(projection);
+    while body.next(projection) is .some(next) && ctx.signature(body.name(next)).outputs == 1
+        && p.direct_field(body, body.result(next), base) { projection = next; }
+    _ first = body.split_before(body.next(projection)$.some());
+    _ loc = body.location(frame);
+    _ state = p.unary(body, entry, p.memory.load, field, p.word, loc);
+    _ zero = p.constant(body, entry, p.word, 0, loc);
+    _ initial = p.comparison(body, entry, .eq, state, zero, loc);
+    ir.Type[0] empty = [];
+    _ cursor! = body.add_block(body.parent_region(entry), empty[..]);
+    ir.Value[1] test = [initial];
+    ir.Block[2] targets = [first, cursor];
+    body.append(ctx, entry, p.branches.cond_br, test[..], loc, targets[..]);
+    Int index! = 0;
+    for edge in edges.slice() {
+        _ dest = body.successor(edge, 0);
+        _ id = p.constant(body, cursor, p.word, UInt64(dest.index), loc);
+        _ matches = p.comparison(body, cursor, .eq, state, id, loc);
+        _ paths = flow.Split.create(p, body, cursor, matches, loc);
+        cursor = paths.no;
+        if (body.name(edge) == p.control.cleanup) {
+            p.jump(body, paths.yes, dest, loc);
+        } else {
+            index += 1;
+            _ slot = p.field_address(body, paths.yes, base, count - 1, loc);
+            deliver(p, body, paths.yes, edge, slot, index);
+        }
+    }
+    flow.trap(p, body, cursor, loc, .invalid_operation);
+    return p.source.verify(ctx, body);
 }
