@@ -816,6 +816,10 @@ allocation。`T[:S]` 同样是 unsized array type；`T[:S]&` 是带 sentinel 保
 标准库 `Vector<T>.slice()` 返回借用 `T[]&` 视图；`Vector<T>.into_slice()` 会消耗 `Vector`，
 把已初始化区间交给返回的 `T[]^` 拥有，调用后原 `Vector` 失效。
 
+`Vector<T>` 的下标按值读取，要求 `T: Copyable`。要访问不可复制元素的字段，可用
+`values.slice()[i].field` 借用该元素。`values.replace(i, value)` 把新值移入原位置并返回旧值，
+不改变长度。调用方丢弃返回值时，旧值在该语句结束时析构。
+
 ```c
 // x为一个数组
 Int[_] x = [1, 2, 3];
