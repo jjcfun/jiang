@@ -498,6 +498,60 @@ ir.Operation? owner_box(convert.Pipeline& p, ir.Body& body, ir.Operation op) {
     return body.use_at(index).user;
 }
 
+/// C 异步入口最后接收续体地址，不直接返回值。声明和调用使用一致的物理签名。
+ir.Attribute external_signature(convert.Pipeline& p, ir.Attribute logical) {
+    _ ctx = p.ctx$.ref();
+    _ args! = list.ArrayList<ir.Type>();
+    for Int i in 0..func.arity(ctx, logical) { args.add(func.component(ctx, logical, i + 1)$.some()); }
+    args.add(p.pointer_type(p.source.unit_type, false));
+    return func.physical(ctx, logical, p.source.unit_type, args.slice());
+}
+
+/// 直接调用与取址都先经过普通异步入口。结果地址指向调用者帧内的有效载荷，直到回调才读取。
+Bool external_adapter(
+    convert.Pipeline& p, ir.Body&! source, ir.Operation op, list.ArrayList<ir.Body>&! helpers
+) {
+    _ ctx = p.ctx$.ref();
+    guard runtime_entry(p, "__jiang_structured_external_begin") is .some(begin)
+        && runtime_entry(p, "__jiang_structured_external_park") is .some(park) else { return false; }
+    _ original = source.attrs(op)[0];
+    _ result = func.component(ctx, original, 0)$.some();
+    _ owner = func.symbol(ctx, source.attrs(source.root())[0])$.some();
+    _ name = sema.signatures.Requests.nested_symbol(ctx, owner, op, "<external.");
+    _ args! = list.ArrayList<ir.Type>();
+    for Int i in 0..func.arity(ctx, original) { args.add(func.component(ctx, original, i + 1)$.some()); }
+    _ logical = func.signature(ctx, name, result, args.slice(), func.requires_unsafe(ctx, original),
+        contract = func.contract(ctx, original), asynchronous = func.async_effect(ctx, original));
+    ir.Attribute[1] redirect = [logical];
+    if (!source.refine(ctx, op, source.name(op), redirect[..])) { return false; }
+    _ loc = source.location(op);
+    ir.Attribute[1] attrs = [entry_signature(p, logical)];
+    _ body! = ir.Body.create(ctx, p.source.func, loc, attrs[..]);
+    _ inputs! = list.ArrayList<ir.Type>();
+    inputs.add(continuation(p, result));
+    for t in args.slice() { inputs.add(t); }
+    _ region = body.region(body.root(), 0);
+    _ block = body.add_block(region, inputs.slice());
+    _ caller = body.argument(block, 0);
+    _ slot = p.extract(body$.mut_ref(), block, caller, 0, loc);
+    _ payload = p.init_variant(body$.mut_ref(), block, slot, 1, 1, loc);
+    _ dest = p.field_address(body$.mut_ref(), block, payload, 0, loc);
+    _ address = p.unary(body$.mut_ref(), block, p.memory.pointer, dest, p.pointer_type(result, true), loc);
+    _ context = p.extract(body$.mut_ref(), block, caller, 1, loc);
+    _ resume = p.extract(body$.mut_ref(), block, caller, 2, loc);
+    ir.Value[3] fields = [address, context, resume];
+    _ record = runtime_call(p, body$.mut_ref(), block, begin, fields[..], loc);
+    _ values! = list.ArrayList<ir.Value>();
+    for Int i in 0..args.len() { values.add(body.argument(block, i + 1)); }
+    values.add(record);
+    runtime_call(p, body$.mut_ref(), block, external_signature(p, original), values.slice(), loc);
+    _ callback = p.function_address(body$.mut_ref(), block, func.pointer_from_signature(ctx, park), park, loc);
+    ir.Value[1] output = [step(p, body$.mut_ref(), block, context, callback, loc)];
+    body.append(ctx, block, p.ret(step_type(p)), output[..], loc);
+    helpers.add(body);
+    return true;
+}
+
 /// 直接任务使用父帧地址。堆任务保留公开拥有类型，避免影响传参、聚合和返回约定。
 public Bool bind_tasks(
     convert.Pipeline& p, ir.Body&! body, list.ArrayList<ir.Body>&! helpers, sema.applications.Bindings& bindings
@@ -512,6 +566,11 @@ public Bool bind_tasks(
     for Int i in 1..body.operation_count() {
         _ op = body.operation(i);
         _ kind = ctx.prototype(body.name(op));
+        if (kind == p.source.call || kind == p.source.address_of) && func.is_async(ctx, body.attrs(op)[0])
+            && func.linkage(ctx, body.attrs(op)[0]) != null {
+            if (!external_adapter(p, body, op, helpers)) { return false; }
+            continue;
+        }
         if kind == effects.take && mem.boxed(ctx, body.type_of(body.result(op))) is .some(task)
             && coroutines.task_result(ctx, task) != null
             && body.definition(body.input(op, 0)) is .result(address, _)
@@ -656,7 +715,9 @@ public Bool bind_caller(convert.Pipeline& p, ir.Body&! body) {
     _ root = body.root();
     _ signature = body.attrs(root)[0];
     if (!func.is_async(ctx, signature)) { return false; }
-    _ physical = entry_signature(p, signature);
+    _ physical = if body.block_count() == 0 && func.linkage(ctx, signature) != null {
+        external_signature(p, signature)
+    } else { entry_signature(p, signature) };
     ir.Attribute[2] attrs! = [physical, physical];
     if (body.attrs(root).length == 2) { attrs[1] = body.attrs(root)[1]; }
     if (!body.refine(ctx, root, p.source.func, attrs[..body.attrs(root).length])) { return false; }
@@ -1044,7 +1105,15 @@ Bool outline(
         _ target = p.field_address(body, from, base, count - 1, loc);
         _ record = p.init_variant(body, from, target, index, UInt64(index), loc);
         _ slot = p.field_address(body, paths.yes, base, count - 1, loc);
+        _ begin = body.operation_count();
         deliver(p, body, paths.yes, edge, slot, index, ctx.prototype(body.name(invoke)), bindings);
+        // 父任务取消时交付值可能含拥有句柄。此处新生成的清理已错过先前的任务转换。
+        for Int i in begin..body.operation_count() {
+            _ action = body.operation(i);
+            if (ctx.prototype(body.name(action)) != p.tasks.release_owner) { continue; }
+            if (!bind_cancel(p, body, action)) { return false; }
+            removed.add(action);
+        }
         if (!handoff(p, body, edge, invoke, record, resume, removed, helpers$.mut_ref(), bindings)) { return false; }
         body.append_suffix(from, tail);
         index += 1;

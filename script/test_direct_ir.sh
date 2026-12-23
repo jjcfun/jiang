@@ -864,8 +864,12 @@ for stage in core llvm; do
   test "$(grep -c __jiang_structured_take_index "$work/index.$stage")" -eq 3
   "$JIANGC" --dump-"$stage" --function main -o "$work/generic.$stage" test/rebuild/run/task_generic_domain.jiang
   test "$(grep -c __jiang_structured_domain "$work/generic.$stage")" -eq 3
+  # 外部异步直接调用和函数取址都经过注册与交权，避免把内部入口约定传给 C。
+  "$JIANGC" --dump-"$stage" --function exercise -o "$work/external.$stage" test/rebuild/run/task_external.jiang
+  test "$(grep -c __jiang_structured_external_begin "$work/external.$stage")" -eq 2
+  test "$(grep -c __jiang_structured_external_park "$work/external.$stage")" -eq 2
 done
-# 外部续体尚未接入，失败不能留下半份转储。
+# 内建 suspend 的注册闭包尚未接入，失败不能留下半份转储。
 if "$JIANGC" --dump-core --function read test/rebuild/check/coroutine_intrinsic_forward.jiang \
     >"$work/rejected" 2>"$work/blocked"; then exit 1; fi
 test ! -s "$work/rejected"
