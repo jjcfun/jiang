@@ -1,0 +1,154 @@
+#doc(module)
+    在独立编译会话中给入口类型附加工厂。保留包根私有可见性和原始路径，加载后立即移除临时库。
+#end
+import std;
+alias ir = import "../ir";
+alias syntax = import "../dialect/jiang/syntax";
+alias source = import "../source.jiang";
+alias sources = import "../source/store.jiang";
+alias interner = import "../lexical/interner.jiang";
+alias list = import "../support/list.jiang";
+alias string = import "../support/string.jiang";
+alias ident = import "../support/ident.jiang";
+alias diagnostic = import "../diagnostic.jiang";
+alias fs = import "../system/fs.jiang";
+alias process = import "../system/process.jiang";
+alias parser = import "parse.jiang";
+alias pipeline = import "pipeline.jiang";
+alias packages = import "package_graph.jiang";
+alias language = import "language.jiang";
+alias convert = import "convert.jiang";
+alias emit = import "emit.jiang";
+
+Void factory(std.StringBuilder&! out, UInt8[]& name) {
+    out.append("\nalias __JiangSyntax = std.jiang.syntax;\n");
+    out.append("unsafe Void* __jiang_store<T>(T v) { _ p = T$.alloc(1); p[0] = v; return p$.as(Void*); }\n");
+    out.append("unsafe Void __jiang_free<T>(Void* p) { _ a = p$.as(T*); a[0]$.addr()$.destroy(); a$.dealloc(); }\n");
+    out.append("@link_symbol(\"jiang_language\") public Void* __jiang_language(__JiangSyntax.Session& s) {\n");
+    out.append("    return unsafe { __jiang_store(");
+    out.append_valid_utf8(name);
+    out.append(".create_context(s)) };\n}\n");
+    out.append("@link_symbol(\"jiang_close\") public Void __jiang_close(Void* p) {\n");
+    out.append("    unsafe { __jiang_free<");
+    out.append_valid_utf8(name);
+    out.append(".LangContext>(p); }\n}\n");
+    out.append("@link_symbol(\"jiang_block\") public Void* __jiang_block() {\n");
+    out.append("    return unsafe { __jiang_store(");
+    out.append_valid_utf8(name);
+    out.append("()) };\n}\n");
+    out.append("@link_symbol(\"jiang_drop\") public Void __jiang_drop(Void* p) {\n");
+    out.append("    unsafe { __jiang_free<");
+    out.append_valid_utf8(name);
+    out.append(">(p); }\n}\n");
+    out.append("@link_symbol(\"jiang_scan\") public Void __jiang_scan(Void* p, Void* l, __JiangSyntax.Input& i,\n");
+    out.append("    __JiangSyntax.SyntaxCallbacks& cb, __JiangSyntax.ScanResult&! r) {\n");
+    invocation(out, name);
+    out.append("    r$.set(v.scan(i$.get(), ctx$.ref()));\n}\n");
+    out.append("@link_symbol(\"jiang_parse\") public Bool __jiang_parse(Void* p, Void* l, __JiangSyntax.Input& i,\n");
+    out.append("    __JiangSyntax.SyntaxCallbacks& cb) {\n");
+    invocation(out, name);
+    out.append("    return __JiangSyntax.finish_ast(cb, v.parse(i$.get(), ctx$.ref()));\n}\n");
+    out.append("Int main() { 0 }\n");
+}
+
+Void invocation(std.StringBuilder&! out, UInt8[]& name) {
+    out.append("    _ ctx = __JiangSyntax.SyntaxContext<");
+    out.append_valid_utf8(name);
+    out.append(".LangContext>(cb,\n");
+    out.append("        unsafe { l$.as(");
+    out.append_valid_utf8(name);
+    out.append(".LangContext&) });\n");
+    out.append("    ");
+    out.append_valid_utf8(name);
+    out.append("&! v = unsafe { p$.as(");
+    out.append_valid_utf8(name);
+    out.append("&!) };\n");
+}
+
+@life(return: ctx)
+UInt8[]&? entry(ir.Context& ctx, ir.Body& root) {
+    for Int i in 0..root.children().len() {
+        _ item = root.children().ref_at(i);
+        if (item.name(item.root()) != syntax.record_op(ctx)) { continue; }
+        if syntax.Record.decode(ctx, item.attrs(item.root())) is .some(record) && record.entry == syntax.Entry.lang {
+            return ctx.attribute_name(record.name);
+        }
+    }
+    return null;
+}
+
+struct BuildError: Movable { UInt8[]& code! = "lang_provider_build_failed"; }
+
+@life()
+async language.Plugin? compile(
+    sources.SourceStore&! files, source.SourceId manifest, sources.SourceStore&! parent,
+    interner.SymbolStore&! symbols, Bool release, diagnostic.DiagnosticStore&! errors, BuildError&! error
+) {
+    _ p! = convert.Pipeline();
+    _ ops = syntax.FunctionOps.define(p.ctx$.mut_ref());
+    p.ctx.publish_operations();
+    _ graph! = packages.Graph(release = release);
+    guard graph.load(p.ctx$.mut_ref(), ops, files, manifest, errors) is .some(root)
+        && files.ensure_source(root) else { return null; }
+    _ text! = std.StringBuilder();
+    {
+        _ original = files.get(root).text[..];
+        _ unit = parser.ParsedFile.parse(p.ctx$.ref(), ops, root.index, original);
+        if (!unit.ready()) { unit.report(errors); return null; }
+        guard entry(p.ctx$.ref(), unit.file.root$.ref()) is .some(name) && ident.is_ident_name(name) else {
+            error.code = "lang_provider_missing";
+            return null;
+        }
+        text.append_valid_utf8(original);
+        factory(text$.mut_ref(), name);
+    }
+    _ path = std.path.normalize(files.entry(root).name());
+    files.set_overlay(path.bytes(), text.slice());
+    _ llvm! = std.StringBuilder();
+    Bool unaligned! = false;
+    if (!pipeline.compile(p$.mut_ref(), ops, root, graph$.mut_ref(), files, .runtime, null, release,
+        llvm$.mut_ref(), errors, unaligned$.mut_ref())) { return null; }
+    _ reads! = list.ArrayList<(source.SourceId, Int)>();
+    for Int i in 0..files.len() {
+        _ file = source.SourceId(i);
+        if (!files.has_source(file)) { continue; }
+        guard files.entry(file).key is .file(input) && parent.load_path(input) is .some(id) else { return null; }
+        if (file != root && !string.equal(files.get(file).text[..], parent.get(id).text[..])) { return null; }
+        reads.add((id, parent.revision(id)));
+    }
+    _ args! = process.ArgumentList();
+    args.append("-t");
+    args.append("jiang-lang.XXXXXXXX");
+    _ options! = process.RunOptions();
+    options.stdout = .pipe;
+    _ temp = process.run("mktemp", args$.ref(), options$.ref());
+    if (!temp.ok() || temp.stdout.length < 2) { return null; }
+    _ dest = temp.stdout[..temp.stdout.length - 1];
+    defer fs.remove_file(dest);
+    if (!emit.compile_native(dest, llvm.slice(), "clang", null, unaligned, release, shared = true)) { return null; }
+    error.code = "lang_provider_load_failed";
+    return language.open(dest, symbols, reads, release);
+}
+
+@life()
+public async language.Plugin? build(
+    sources.SourceStore&! parent, source.SourceId manifest, interner.SymbolStore&! symbols, Bool release,
+    diagnostic.DiagnosticStore&! diagnostics, diagnostic.SourceRange site
+) {
+    _ files! = sources.SourceStore();
+    files.inherit_overlays(parent);
+    _ config = files.reserve_path(parent.entry(manifest).name());
+    _ errors! = diagnostic.DiagnosticStore();
+    _ error! = BuildError();
+    if compile(files$.mut_ref(), config, parent, symbols, release, errors$.mut_ref(), error$.mut_ref())
+        is .some(plugin) { return plugin; }
+    for Int i in 0..errors.len() {
+        _ item = errors.get(i);
+        guard item.range.source_id is .some(file) else { continue; }
+        _ id = parent.import_snapshot(files$.mut_ref(), file);
+        diagnostics.add(diagnostic.Diagnostic(item.severity, item.category, diagnostic.DiagnosticCode(item.code.text()),
+            diagnostic.SourceRange(id, item.range.span), item.message.bytes()));
+    }
+    diagnostics.add(diagnostic.Diagnostic(.error, .parser, diagnostic.DiagnosticCode(error.code), site, error.code));
+    return null;
+}

@@ -16,6 +16,9 @@ alias diagnostic = import "../diagnostic.jiang";
 alias stages = import "./stages.jiang";
 alias package_syntax = import "../../lang/package";
 alias pipeline = import "./pipeline.jiang";
+alias language = import "language.jiang";
+alias build_lang = import "language_build.jiang";
+alias interner = import "../lexical/interner.jiang";
 alias parser = import "./parse.jiang";
 
 /// 目录的同名源码可能没有清单标记。探测结果只回答此处是否构成包边界。
@@ -62,6 +65,12 @@ struct Package: Movable {
 public enum Library: Copyable { none, ordinary, primitives, coroutine, atomic }
 
 public struct Graph: Movable {
+    map.WyHashMap<Int, list.ArrayList<language.Binding>> aliases!
+        = map.WyHashMap<Int, list.ArrayList<language.Binding>>();
+    map.WyHashMap<Int, language.Plugin> plugins! = map.WyHashMap<Int, language.Plugin>();
+    interner.SymbolStore? symbols! = null;
+    map.WyHashMap<Int, Bool> verified! = map.WyHashMap<Int, Bool>();
+    list.ArrayList<ir.Attribute> expanded! = list.ArrayList<ir.Attribute>();
     list.ArrayList<Package> packages! = list.ArrayList<Package>();
     map.WyHashMap<Int, Int> by_manifest! = map.WyHashMap<Int, Int>();
     map.WyHashMap<Int, Int> owners! = map.WyHashMap<Int, Int>();
@@ -84,7 +93,13 @@ public struct Graph: Movable {
     public map.WyHashMap<Int, Bool> libraries! = map.WyHashMap<Int, Bool>();
 
     /// 路径、目录边界和依赖边只在本轮有效。通过检查的字段仅依赖同一会话中的清单版本。
-    public Void begin_generation(Self&! self) {
+    public async Void begin_generation(Self&! self, ir.Context& ctx) {
+        if (!self.expanded.empty()) {
+            ctx.shared.update(self.expanded.slice(), { => true });
+            self.expanded.clear();
+        }
+        self.aliases.clear();
+        self.verified.clear();
         self.editing = true;
         self.headers.clear();
         self.imports.clear();
@@ -156,7 +171,7 @@ public struct Graph: Movable {
         Int? revision = if exists { files.revision(file) } else { null };
         _ key = header_key(ctx, file);
         ir.RequestObservation? result! = null;
-        while result == null {
+        while !(result$.ref() is .some(_)) {
             _ input = parser.source_input(ctx, file.index, revision);
             _ claim = ctx.shared.request(key);
             if claim is .produce(ticket) {
@@ -353,7 +368,8 @@ public struct Graph: Movable {
 
     /// 依赖完成后合并默认值。使用方重命名后不再同时引入原别名。
     Bool languages(
-        self, ir.Context& ctx, Package& pkg, sema.package_info.Info& info, diagnostic.DiagnosticStore&! diagnostics
+        self, ir.Context& ctx, Package& pkg, sema.package_info.Info& info, diagnostic.DiagnosticStore&! diagnostics,
+        list.ArrayList<language.Binding>&! bindings
     ) {
         _ mapped! = map.WyHashMap<Int, Bool>();
         _ names! = map.WyHashMap<Int, Bool>();
@@ -365,7 +381,7 @@ public struct Graph: Movable {
             mapped.set(item.dependency.index, true);
             names.set(item.name.index, true);
             if (!self.provider(ctx, target, item.name, item.extensions.slice(), item.location,
-                extensions$.mut_ref(), diagnostics)) { return false; }
+                extensions$.mut_ref(), diagnostics, bindings)) { return false; }
         }
         ir.Attribute[0] none = [];
         for dep in info.dependencies.slice() {
@@ -380,14 +396,15 @@ public struct Graph: Movable {
                 return false;
             }
             if (!self.provider(ctx, target, dep.name, none[..], dep.location,
-                extensions$.mut_ref(), diagnostics)) { return false; }
+                extensions$.mut_ref(), diagnostics, bindings)) { return false; }
         }
         return true;
     }
 
     Bool provider(
         self, ir.Context& ctx, Int target, ir.Attribute name, ir.Attribute[]& selected, ir.Location site,
-        map.WyHashMap<Int, Bool>&! extensions, diagnostic.DiagnosticStore&! diagnostics
+        map.WyHashMap<Int, Bool>&! extensions, diagnostic.DiagnosticStore&! diagnostics,
+        list.ArrayList<language.Binding>&! bindings
     ) {
         _ child = self.packages.ref_at(target);
         _ info = self.checked.get(child.file.index)$.some().info$.ref();
@@ -410,6 +427,7 @@ public struct Graph: Movable {
                 return false;
             }
             extensions.set(ext.index, true);
+            bindings.add(language.Binding(name = name, manifest = child.file, extension = ext));
         }
         return true;
     }
@@ -462,7 +480,9 @@ public struct Graph: Movable {
             _ pkg = self.packages.ref_at(id);
             _ info = self.checked.get(pkg.file.index)$.some().info$.ref();
             if (pkg.cursor == info.dependencies.len()) {
-                if (!self.languages(ctx, pkg, info, diagnostics)) { return null; }
+                _ bindings! = list.ArrayList<language.Binding>();
+                if (!self.languages(ctx, pkg, info, diagnostics, bindings$.mut_ref())) { return null; }
+                if (!bindings.empty()) { self.aliases.set(id, bindings); }
                 self.packages.mut_ref_at(id).ready = true;
                 stack.remove_last();
                 continue;
@@ -476,6 +496,63 @@ public struct Graph: Movable {
             if (!self.packages.ref_at(child).ready) { stack.add(child); }
         }
         return self.packages.ref_at(first).root;
+    }
+
+    public Bool mapped(self, Int id) {
+        guard self.owners.get(id) is .some(owner) else { return false; }
+        return self.aliases.has(owner$.get());
+    }
+
+    public Bool has_languages(self) { return !self.aliases.empty(); }
+
+    /// 首次实际选中别名时才构建。准备阶段不持有文件请求的生产权，也不借用外层源码。
+    @life()
+    public async parser.ParsedFile parse_language(
+        Self&! self, ir.Context& ctx, syntax.FunctionOps ops, sources.SourceStore&! files,
+        source.SourceId file, syntax.File&? prior
+    ) {
+        _ owner = self.owners.get(file.index)$.some()$.get();
+        if (self.symbols == null) { self.symbols = interner.SymbolStore(); }
+        for binding in self.aliases.get(owner)$.some().slice() {
+            _ id = binding.manifest.index;
+            if (self.verified.has(id)) { continue; }
+            if self.plugins.get(id) is .some(plugin) && !plugin.current(files, self.release) {
+                self.plugins.remove(id);
+            }
+            self.verified.set(id, true);
+        }
+        self.expanded.add(parser.parse_key(ctx, file.index));
+        parser.ParsedFile? result! = null;
+        while !(result$.ref() is .some(_)) {
+            (Int, std.jiang.syntax.Span)? needed! = null;
+            parser.ParsedFile unit!;
+            {
+                _ path = files.entry(file).name();
+                _ base = string.trim_extension(path);
+                UInt8[]& ext = if base.length == path.length { "" } else { path[base.length + 1..] };
+                guard self.symbols is .some(ref shared) else { continue; }
+                Fn<Void, Int, std.jiang.syntax.Span> request = { [ref! needed] target, span =>
+                    needed$.set((target, span));
+                };
+                _ scope = language.Scope(ctx = ctx, bindings = self.aliases.get(owner)$.some().slice(),
+                    dependencies = self.packages.ref_at(owner).targets$.ref(), plugins = self.plugins$.ref(),
+                    symbols = shared, needed = request$.ref(),
+                    extension = if string.equal(ext, "jiang") { ext[..0] } else { ext });
+                unit = parser.ParsedFile.request(ctx, ops, file.index, files.get(file).text[..],
+                    files.revision(file), prior, scope = scope$.ref());
+            }
+            guard needed is .some(id, span) else { result = unit; continue; }
+            _ site = diagnostic.SourceRange(file, span);
+            unit.errors.clear();
+            if self.symbols is .some(ref! symbols) && build_lang.build(files, source.SourceId(id), symbols,
+                self.release, unit.errors$.mut_ref(), site) is .some(plugin) {
+                self.plugins.set(id, plugin);
+                self.verified.set(id, true);
+                continue;
+            }
+            result = unit;
+        }
+        return result$.move()$.some();
     }
 
     public Int? root_file(self, source.SourceId file) {
