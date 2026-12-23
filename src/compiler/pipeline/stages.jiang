@@ -26,6 +26,7 @@ alias func = import "../dialect/core/func";
 alias syntax = import "../dialect/jiang/syntax";
 alias map = import "../support/map.jiang";
 alias list = import "../support/list.jiang";
+alias string = import "../support/string.jiang";
 
 public Bool report(
     diagnostic.DiagnosticStore&! diagnostics, ir.Location loc, UInt8[]& code, UInt8[]& message
@@ -1789,6 +1790,15 @@ public struct Functions: Movable {
     ) {
         for decl in item.facts.defaults.slice() { queue.add(parametric.owner(p.ctx$.ref(), decl)$.some()); }
         _ body = item.body$.ref();
+        // 执行器由生成的回收入口析构，原地构造的结果没有对应的局部清理槽。
+        if body.name(body.root()) == p.source.func {
+            _ sig = body.attrs(body.root())[0];
+            if func.symbol(p.ctx$.ref(), sig) is .some(method) && p.ctx.scope(method) != null
+                && string.equal(p.ctx.symbol_name(method), "make_executor")
+                && func.component(p.ctx$.ref(), sig, 0) is .some(t) {
+                cleanup.dependencies(p.ctx$.ref(), names, t, queue);
+            }
+        }
         for ref scope in item.scopes.slice() {
             for entry in scope.slots.slice() {
                 _ slot = body.value(entry[0]);
@@ -3035,26 +3045,48 @@ Bool asynchronous(convert.Pipeline& p, ir.Body& body) {
     return body.name(body.root()) == p.source.func && func.is_async(p.ctx$.ref(), body.attrs(body.root())[0]);
 }
 
+/// 同步函数也可以创建分离任务或返回拥有句柄，需要与析构回调一起发布。
+public Bool task_group(convert.Pipeline& p, ir.Body& body, sema.applications.Bindings&? bindings = null) {
+    if (asynchronous(p, body)) { return true; }
+    if (body.name(body.root()) != p.source.func) { return false; }
+    for Int i in 1..body.operation_count() {
+        _ op = body.operation(i);
+        _ kind = p.ctx.prototype(body.name(op));
+        if (p.tasks.contains(kind)) { return true; }
+        if kind == p.source.call && bindings is .some(info)
+            && func.symbol(p.ctx$.ref(), body.attrs(op)[0]) is .some(symbol)
+            && info.names.origin(p.ctx$.ref(), symbol) is .some(header)
+            && sema.signatures.sync_entry(p.ctx$.ref(), header.method) { return true; }
+    }
+    return false;
+}
+
 /// 原定义在全部产物验证通过之前保持原样。重复请求失败的转换仍从源码签名开始。
-async list.ArrayList<ir.Body>? lower_async(
+public async list.ArrayList<ir.Body>? lower_group(
     convert.Pipeline& p, ir.Body& source, diagnostic.DiagnosticStore&! diagnostics,
     sema.applications.Bindings& bindings
 ) {
     _ ctx = p.ctx$.ref();
-    _ signature = source.attrs(source.root())[0];
     _ loc = source.location(source.root());
-    if (func.async_target(ctx, func.async_effect(ctx, signature)) != null) {
-        report(diagnostics, loc, "unsupported_async_lowering", "async execution domain");
-        return null;
-    }
     ir.Replacement[0] empty = [];
     _ output! = list.ArrayList<ir.Body>();
     _ body! = source.clone_with(ctx, empty[..]);
-    if (!frames.bind_caller(p, body$.mut_ref()) || !frames.bind(p, body$.mut_ref(), output$.mut_ref())) {
+    if (asynchronous(p, source) && !frames.bind_caller(p, body$.mut_ref())) {
+        report(diagnostics, loc, "invalid_coroutine", "invalid async caller");
+        return null;
+    }
+    _ helpers! = list.ArrayList<ir.Body>();
+    if (!frames.bind_tasks(p, body$.mut_ref(), helpers$.mut_ref(), bindings)) {
+        report(diagnostics, loc, "unsupported_async_lowering", "task execution domain or lifetime");
+        return null;
+    }
+    if (asynchronous(p, source) && !frames.bind(p, body$.mut_ref(), output$.mut_ref(), bindings)) {
         report(diagnostics, loc, "invalid_coroutine", "invalid resume dispatch");
         return null;
     }
+    // 首项必须是原符号的入口。恢复入口和析构回调只通过生成的取址边可达。
     output.add(body);
+    output.append_all(helpers);
     for Int i in 0..output.len() {
         if (!lower_core(p, output.mut_ref_at(i), diagnostics, bindings)) { return null; }
     }
@@ -3108,8 +3140,7 @@ public async Bool lower_core(
             return report(diagnostics, body.location(op), "unsupported_builtin_lowering", "builtin call or address");
         }
         if (kind == p.source.address_of && func.is_async(ctx, body.attrs(op)[0])) {
-            if (func.async_target(ctx, func.async_effect(ctx, body.attrs(op)[0])) != null
-                || !frames.bind_address(p, body, op)) {
+            if (!frames.bind_address(p, body, op)) {
                 return report(diagnostics, body.location(op), "unsupported_async_lowering", "async address");
             }
             continue;
@@ -3180,8 +3211,8 @@ public async Bool prepare(
             "invalid_specialization", "could not materialize checked generic definition");
     }
     _ source = program.definition(index)$.some();
-    if (asynchronous(p, source)) {
-        guard lower_async(p, source, diagnostics, bindings) is .some(group) else { return false; }
+    if (task_group(p, source, bindings)) {
+        guard lower_group(p, source, diagnostics, bindings) is .some(group) else { return false; }
         _ output! = group;
         // 原符号继续指向启动入口。恢复函数由普通调用和取址边发现。
         while output.len() > 1 { program.add_function(p.ctx$.ref(), output.remove_last()); }
@@ -3353,8 +3384,8 @@ public async Bool dump_checked(
 ) {
     if (stage == .sema_ir) {
         if (!lower_suspensions(p, body, diagnostics)) { return false; }
-    } else if (asynchronous(p, body)) {
-        guard lower_async(p, body, diagnostics, bindings) is .some(group) else { return false; }
+    } else if (task_group(p, body, bindings)) {
+        guard lower_group(p, body, diagnostics, bindings) is .some(group) else { return false; }
         _ output! = group;
         for Int i in 0..output.len() {
             if (!dump(p, output.mut_ref_at(i), stage, text, diagnostics)) { return false; }

@@ -1,0 +1,190 @@
+#doc(module)
+    直接任务的固定调度头与唤醒记录随调用方存储。异步等待和完成用一次原子交换交接续体，
+    同步入口通过独立工作组等待，运行期间复用宿主调度器。
+#end
+
+alias startup = import "../system/startup.jiang";
+alias thread = import "../system/thread.jiang";
+alias descriptors = import "./domain_descriptor.jiang";
+alias domains = import "./domain_executor.jiang";
+alias scheduler = import "./scheduler.jiang";
+alias steps = import "./continuation.jiang";
+alias atomic = import "../core/atomic.jiang";
+
+/// 首部与调度器共用。结果槽的布局由编译器按实际结果类型决定。
+struct State: Copyable {
+    Int[19] header!;
+    scheduler.Wake wake!;
+    Void* waiter!;
+    Int phase!;
+    Void* group!;
+    Void* discard!;
+}
+
+const Int running = 0;
+const Int waiting = 1;
+const Int finished = 2;
+const Int abandoned = 3;
+
+/// 堆任务的最后一方取得结果与存储。发布放弃后，拥有者不再访问任务。
+Void dispose(State*! state) {
+    RawFn<Void, Void*> drop = unsafe { state[0].discard$.as(RawFn<Void, Void*>) };
+    drop(unsafe { state$.as(Void*) });
+}
+
+/// 数组下标已检查。取走句柄后将空槽留给整数组清理，重复消费在解引用前终止。
+@link_symbol("__jiang_structured_take_index")
+Void* take_index(Void**! slot) {
+    unsafe {
+        _ value = slot[0];
+        assert(value != null);
+        slot[0] = null;
+        return value;
+    }
+}
+
+@link_symbol("__jiang_structured_release")
+Void release(State*! state) {
+    if (state == null) { return; }
+    if (phase(state).get_and_set(abandoned) == finished) { dispose(state); }
+}
+
+@life()
+atomic.Atomic<Int>& phase(State*! state) {
+    return unsafe { state[0].phase$.mut_ptr()$.as(atomic.Atomic<Int>&) };
+}
+
+steps.Step stop() { steps.Step(context = null, resume = null) }
+
+/// 发布完成后等待者可能立即回收整个父帧。只有取得已登记续体的一侧还可以读取记录。
+steps.Step complete(Void* context) {
+    _ state! = unsafe { context$.as(State*!) };
+    _ executor = unsafe { state[0].wake.executor };
+    scheduler.complete_task(context);
+    domains.release_callback(executor);
+    _ handle = unsafe { state[0].group };
+    if (handle != null) {
+        thread.leave_group(thread.group_from_handle(handle));
+        return stop();
+    }
+    _ previous = phase(state).get_and_set(finished);
+    if (previous == abandoned) { dispose(state); }
+    else if (previous == waiting) {
+        unsafe {
+            _ parent = state[0].waiter;
+            scheduler.request_step(parent, parent$.as(State*)[0].wake$.ptr());
+        }
+    }
+    stop()
+}
+
+@link_symbol("__jiang_structured_prepare")
+Void* prepare(State*! state) {
+    unsafe {
+        for Int i in 0..19 { state[0].header[i] = 0; }
+        state[0].group = null;
+        state[0].phase = running;
+    }
+    RawFn<steps.Step, Void*> callback = complete;
+    unsafe { callback$.as(Void*) }
+}
+
+/// 静态域按声明复用执行器，运行时域在所属作用域内首次使用时初始化。
+@link_symbol("__jiang_structured_domain")
+Void* resolve(
+    Int binding, Int kind, Void* config, Int*! cache, Int size, Int alignment,
+    Void* create, Void* enqueue, Void* destroy
+) {
+    _ descriptor = descriptors.DomainDescriptor(domain_kind = kind, executor_size = size,
+        executor_alignment = alignment, create = create, enqueue = enqueue, destroy = destroy);
+    Void* table = if create == null { null } else { unsafe { descriptor$.ptr()$.as(Void*) } };
+    if binding != 0 { return domains.resolve_static(binding, kind, table, config); }
+    unsafe {
+        if cache[0] == 0 {
+            _ executor = domains.create_owned(kind, table);
+            cache[0] = domains.borrow_owned(executor, config)$.as(Int);
+        }
+        return cache[0]$.as(Void*);
+    }
+}
+
+@link_symbol("__jiang_structured_end_domain")
+Void end_domain(Int*! cache) {
+    unsafe {
+        _ executor = cache[0]$.as(Void*);
+        cache[0] = 0;
+        if executor != null { _ released = domains.release_owned_owner(executor, null); }
+    }
+}
+
+@link_symbol("__jiang_structured_launch")
+Void launch(State*! state, Void* context, Void* resume, Bool sync, Int domain, Void* discard, Bool detached,
+    Void* selected) {
+    // 继承时读取实际运行的父任务，不从闭包符号或工作线程推断执行域。
+    Void* executor = if selected != null { selected } else if domain == 0 {
+        _ parent = thread.current_task();
+        assert(parent != null);
+        unsafe { parent$.as(State*)[0].wake.executor }
+    } else if domain == 1 { domains.materialize_uncached(0, 1) }
+    else if domain == 2 { domains.materialize_uncached(-1, 0, true) }
+    else { domains.materialize_uncached(domain / 2, domain & 1) };
+    domains.retain_callback(executor);
+    if sync {
+        _ group = thread.create_group();
+        assert(thread.enter_group(group));
+        unsafe { state[0].group = thread.group_handle(group); }
+    }
+    unsafe {
+        state[0].discard = discard;
+        if detached { state[0].phase = abandoned; }
+        state[0].header[8] = executor$.as(Int);
+        _ task = state$.as(Void*);
+        state[0].wake = scheduler.Wake(executor = executor, step = steps.Step(context = context, resume = resume),
+            task = task);
+        scheduler.request_step(task, state[0].wake$.ptr());
+    }
+    if sync {
+        _ group = thread.group_from_handle(unsafe { state[0].group });
+        thread.wait_group(group);
+        thread.destroy_group(group);
+    }
+}
+
+/// 调用方返回到驱动循环后才能发布等待，避免另一线程在恢复入口退出前释放父帧。
+steps.Step park(Void* context) {
+    _ state! = unsafe { context$.as(State*!) };
+    _ parent = thread.current_task();
+    scheduler.await_child(parent, context);
+    if (phase(state).get_and_set(waiting) == finished) {
+        scheduler.end_wait(parent);
+        return unsafe { parent$.as(State*)[0].wake.step };
+    }
+    // 从发布等待开始，子任务可以抢先唤醒。调度器在交权时合并这次通知。
+    scheduler.suspend_task(parent);
+    stop()
+}
+
+@link_symbol("__jiang_structured_wait")
+Void* wait(State*! state, Void* context, Void* resume) {
+    assert(state != null);
+    _ parent = thread.current_task();
+    assert(parent != null);
+    unsafe {
+        _ owner! = parent$.as(State*!);
+        _ executor = owner[0].wake.executor;
+        owner[0].wake = scheduler.Wake(executor = executor, step = steps.Step(context = context, resume = resume),
+            task = parent);
+        state[0].waiter = parent;
+    }
+    RawFn<steps.Step, Void*> callback = park;
+    unsafe { callback$.as(Void*) }
+}
+
+@link_symbol("__jiang_structured_cancel")
+Void cancel(State*! state) {
+    assert(state != null);
+    scheduler.request_cancel(unsafe { state$.as(Void*) });
+}
+
+@link_symbol("__jiang_structured_active")
+Bool active() { !scheduler.cancellation_requested(thread.current_task()) }

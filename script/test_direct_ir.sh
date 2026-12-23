@@ -811,14 +811,65 @@ for opt in 0 2; do
   "$work/async" || rc=$?
   test "$rc" = 42
 done
-# 不支持的运行时操作仍须阻止整组交付。
-for spec in release:rebuild/check/coroutine_task call_raw:lang/coroutine/check/domain_mutable_borrow_same_domain; do
-  if "$JIANGC" --dump-core --function "${spec%%:*}" "test/${spec#*:}.jiang" >"$work/rejected" 2>"$work/blocked"; then
-    exit 1
-  fi
-  test ! -s "$work/rejected"
-  grep -Fxq unsupported_async_lowering "$work/blocked"
+# 同步根和两个直接任务共用启动协议，只有子任务需要异步等待记录。
+for stage in core llvm; do
+  for entry in main run; do
+    dump="$work/task-$entry.$stage"
+    "$JIANGC" --dump-"$stage" --function "$entry" -o "$dump" test/rebuild/run/task_start.jiang
+    count=1
+    if [ "$entry" = run ]; then
+      count=2
+      test "$(grep -c __jiang_structured_wait "$dump")" -eq 2
+    fi
+    test "$(grep -c __jiang_structured_prepare "$dump")" -eq "$count"
+    test "$(grep -c __jiang_structured_launch "$dump")" -eq "$count"
+    if grep -Eq 'jiang[.]coroutine[.](start|await|suspend)' "$dump"; then exit 1; fi
+  done
 done
+# 继承域、取消检查点和清理等待都应在进入 Core 前完成转换。
+for spec in release:coroutine_task cancelled:coroutine_task scoped:task_exit_order siblings:task_exit_order; do
+  dump="$work/${spec%%:*}.core"
+  "$JIANGC" --dump-core --function "${spec%%:*}" -o "$dump" "test/rebuild/check/${spec#*:}.jiang"
+  grep -Fq __jiang_structured_wait "$dump"
+  if grep -Eq 'jiang[.]coroutine[.](start|await|cancel|join|suspend|check_cancelled)' "$dump"; then exit 1; fi
+done
+grep -Fq __jiang_structured_active "$work/scoped.core"
+grep -Fq __jiang_structured_cancel "$work/siblings.core"
+# 分离和堆任务都要生成独立存储和结果析构入口，拥有句柄释放不能变成等待。
+for spec in detached:coroutine_task run:task_owner_consumption; do
+  dump="$work/${spec%%:*}-heap.core"
+  "$JIANGC" --dump-core --function "${spec%%:*}" -o "$dump" "test/rebuild/check/${spec#*:}.jiang"
+  grep -Fq __jiang_structured_launch "$dump"
+  grep -Fq '<task_drop.' "$dump"
+  if grep -Eq 'jiang[.]coroutine[.](start|release_owner|cancel|await|join)' "$dump"; then exit 1; fi
+done
+grep -Fq __jiang_structured_release "$work/run-heap.core"
+if grep -Fq __jiang_structured_wait "$work/detached-heap.core"; then exit 1; fi
+# 定向转储保留域常量的声明身份，包含回调签名但不展开无关正文。
+for stage in core llvm; do
+  "$JIANGC" --dump-"$stage" --function round_trip -o "$work/round.$stage" test/rebuild/run/task_domains.jiang
+  test "$(grep -c __jiang_structured_launch "$work/round.$stage")" -eq 2
+  test "$(grep -c __jiang_structured_wait "$work/round.$stage")" -eq 2
+  # 只有异步域标注和函数指针调用时也要载入调度入口。
+  "$JIANGC" --dump-"$stage" --function call_raw -o "$work/raw-domain.$stage" \
+    test/lang/coroutine/check/domain_mutable_borrow_same_domain.jiang
+  test "$(grep -c __jiang_structured_launch "$work/raw-domain.$stage")" -eq 1
+  "$JIANGC" --dump-"$stage" --function exercise -o "$work/lane.$stage" test/rebuild/run/task_executor.jiang
+  grep -Fq __jiang_structured_domain "$work/lane.$stage"
+  grep -Fq __jiang_structured_end_domain "$work/lane.$stage"
+  grep -Fq '<executor_enqueue.' "$work/lane.$stage"
+  if grep -Eq 'jiang[.]coroutine[.](domain_ref|end_domain|suspend)' "$work/lane.$stage"; then exit 1; fi
+  # 只有三次显式消费需要取走句柄，退出时遍历剩余元素不应再次取走。
+  "$JIANGC" --dump-"$stage" --function exercise -o "$work/index.$stage" test/rebuild/run/task_index.jiang
+  test "$(grep -c __jiang_structured_take_index "$work/index.$stage")" -eq 3
+  "$JIANGC" --dump-"$stage" --function main -o "$work/generic.$stage" test/rebuild/run/task_generic_domain.jiang
+  test "$(grep -c __jiang_structured_domain "$work/generic.$stage")" -eq 3
+done
+# 外部续体尚未接入，失败不能留下半份转储。
+if "$JIANGC" --dump-core --function read test/rebuild/check/coroutine_intrinsic_forward.jiang \
+    >"$work/rejected" 2>"$work/blocked"; then exit 1; fi
+test ! -s "$work/rejected"
+grep -Fxq unsupported_builtin_lowering "$work/blocked"
 # 退出时全部直接任务先收到取消，再逐个收尾，最后才可以析构共同作用域内的值。
 "$JIANGC" --dump-sema --function pair -o "$work/children.sema" test/rebuild/check/task_exit_order.jiang
 awk '

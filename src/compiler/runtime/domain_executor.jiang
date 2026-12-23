@@ -66,7 +66,6 @@ public Bool initialize(thread.Group reclamation_group) {
     executors_mutex = thread.create_mutex();
     executor_reclamation_group = reclamation_group;
     executor_reclamation_queue = thread.Queue(null);
-    keep_resume_abi_reachable();
     return thread.mutex_valid(executors_mutex);
 }
 
@@ -107,13 +106,20 @@ public Void* materialize(
     return unsafe { address$.as(Void*) };
 }
 
-public Void* materialize_uncached(Int binding_id, Int domain_kind) {
+public Void* materialize_uncached(Int binding_id, Int domain_kind, Bool main = false) {
     thread.lock(executors_mutex);
     Void* executor = find_or_add_executor(
-        binding_id, domain_kind, normal_thread_executor, null, null
+        binding_id, domain_kind, if main { main_thread_executor } else { normal_thread_executor }, null, null
     );
     thread.unlock(executors_mutex);
     return executor;
+}
+
+public Void* resolve_static(Int binding, Int kind, Void* descriptor, Void* config) {
+    thread.lock(executors_mutex);
+    _ result = find_or_add_executor(binding, kind, normal_thread_executor, descriptor, config);
+    thread.unlock(executors_mutex);
+    return result;
 }
 
 @link_symbol("__jiang_runtime_owned_domain_create")
@@ -174,18 +180,6 @@ public Bool enqueue(
     return thread.enqueue(group, queue(executor), context, callback);
 }
 
-public Bool enqueue_static(
-    thread.Group group,
-    Void* executor,
-    Void* context,
-    Void* callback
-) {
-    if (executor_descriptor(executor) != null) {
-        return enqueue_custom_static(group, executor, context, callback);
-    }
-    return thread.enqueue(group, queue(executor), context, callback);
-}
-
 Bool enqueue_custom(
     thread.Group group,
     Void* executor,
@@ -195,21 +189,6 @@ Bool enqueue_custom(
     UInt8* job = prepare_allocated_custom_job(group, executor, context, callback);
     if (job == null) { return false; }
     if (!submit_custom_job(group, executor, job)) {
-        thread.deallocate_storage(job);
-        return false;
-    }
-    return true;
-}
-
-Bool enqueue_custom_static(
-    thread.Group group,
-    Void* executor,
-    Void* context,
-    Void* callback
-) {
-    UInt8* job = prepare_allocated_custom_job(group, executor, context, callback);
-    if (job == null) { return false; }
-    if (!submit_custom_job_static(group, executor, job)) {
         thread.deallocate_storage(job);
         return false;
     }
@@ -241,19 +220,6 @@ public Bool enqueue_task(
     }
     UInt8* job = prepare_task_custom_job(group, executor, task, callback);
     return submit_custom_job(group, executor, job);
-}
-
-public Bool enqueue_task_static(
-    thread.Group group,
-    Void* executor,
-    UInt8* task,
-    Void* callback
-) {
-    if (executor_descriptor(executor) == null) {
-        return enqueue_builtin_task(group, executor, task, callback);
-    }
-    UInt8* job = prepare_task_custom_job(group, executor, task, callback);
-    return submit_custom_job_static(group, executor, job);
 }
 
 Bool enqueue_builtin_task(
@@ -324,39 +290,18 @@ Bool submit_custom_job(
     };
     // queued Job 在 callback 真正执行前独立保持 executor 存活；第二个引用保护
     // 可能 inline 调用 callback 的用户 enqueue 栈。
-    retain_owned(executor);
-    retain_owned(executor);
+    _ owned = executor_is_owned(executor);
+    if (owned) {
+        retain_owned(executor);
+        retain_owned(executor);
+    }
     RawFn<Void, Int> run = run_custom_job;
     submit(
         instance,
         unsafe { job$.as(Int) },
         unsafe { run$.as(Int) }
     );
-    release_owned(executor, false);
-    return true;
-}
-
-Bool submit_custom_job_static(
-    thread.Group group,
-    Void* executor,
-    UInt8* job
-) {
-    if (!thread.enter_group(group)) { return false; }
-    descriptor_model.DomainDescriptor& descriptor = unsafe {
-        executor_descriptor(executor)$.as(descriptor_model.DomainDescriptor&)
-    };
-    Void* instance = unsafe {
-        load_executor_word(executor, executor_instance_word)$.as(Void*)
-    };
-    RawFn<Void, Void*, Int, Int> submit = unsafe {
-        descriptor.enqueue$.as(RawFn<Void, Void*, Int, Int>)
-    };
-    RawFn<Void, Int> run = run_custom_job_static;
-    submit(
-        instance,
-        unsafe { job$.as(Int) },
-        unsafe { run$.as(Int) }
-    );
+    if (owned) { release_owned(executor, false); }
     return true;
 }
 
@@ -376,32 +321,20 @@ Void run_custom_job(Int raw_job) {
     if (tracks_thread_identity) {
         previous_identity = thread.enter_thread_identity(executor);
     }
-    UInt8* current! = job;
-    while (current != null) {
-        run_claimed_custom_job(current);
+    // 最后一个工作项在恢复线程身份并归还执行器之后离组。关停线程可能在离组后立即销毁执行器。
+    _ current! = job;
+    while (true) {
+        _ group = run_claimed_custom_job(current);
         release_owned(executor, false);
         current = take_custom_serial_job(executor);
+        if (current == null) {
+            if (tracks_thread_identity) { thread.leave_thread_identity(previous_identity); }
+            release_owned(executor, true);
+            thread.leave_group(group);
+            return;
+        }
+        thread.leave_group(group);
     }
-    if (tracks_thread_identity) {
-        thread.leave_thread_identity(previous_identity);
-    }
-    release_owned(executor, true);
-}
-
-@life()
-Void run_custom_job_static(Int raw_job) {
-    UInt8* job = unsafe { raw_job$.as(UInt8*) };
-    Void* executor = begin_custom_drain(job);
-    if (executor == null) { return; }
-    Bool serial = !is_concurrent(executor);
-    Void* previous_identity! = null;
-    if (serial) { previous_identity = thread.enter_thread_identity(executor); }
-    UInt8* current! = job;
-    while (current != null) {
-        run_claimed_custom_job(current);
-        current = take_custom_serial_job(executor);
-    }
-    if (serial) { thread.leave_thread_identity(previous_identity); }
 }
 
 Void* begin_custom_drain(UInt8* job) {
@@ -414,7 +347,7 @@ Void* begin_custom_drain(UInt8* job) {
     return executor;
 }
 
-Void run_claimed_custom_job(UInt8* job) {
+thread.Group run_claimed_custom_job(UInt8* job) {
     Void* context = unsafe {
         load_storage_word(job, custom_job_context_word)$.as(Void*)
     };
@@ -427,10 +360,10 @@ Void run_claimed_custom_job(UInt8* job) {
     });
     Int storage_kind = load_storage_word(job, custom_job_storage_kind_word);
     run(context);
-    thread.leave_group(group);
     if (storage_kind == custom_job_allocated) {
         thread.deallocate_storage(job);
     }
+    return group;
 }
 
 Bool claim_custom_serial_job(Void* executor, UInt8* job) {
@@ -539,7 +472,8 @@ public Bool defer_inline(Void* executor, Void* context, Void* resume) {
     if (executor == null || is_concurrent(executor) || !is_current(executor)) {
         return false;
     }
-    assert(load_executor_word(executor, executor_inline_pending_word) == 0);
+    // 同一回调可以交接多个任务。首项保留内联位置，其余由调用方按提交顺序入队。
+    if (load_executor_word(executor, executor_inline_pending_word) != 0) { return false; }
     store_executor_word(executor, executor_inline_context_word, unsafe { context$.as(Int) });
     store_executor_word(executor, executor_inline_resume_word, unsafe { resume$.as(Int) });
     store_executor_word(executor, executor_inline_pending_word, 1);
@@ -622,13 +556,6 @@ public Void deallocate_coroutine_frame(Void* executor, Void* raw_frame) {
     thread.deallocate_storage(allocation);
 }
 
-// Generated resume JIL calls these fixed ABI entries without a Jiang-level
-// function reference. Keep both definitions in the runtime reachability graph.
-Void keep_resume_abi_reachable() {
-    Void* previous = enter(null, null);
-    leave(null, previous);
-}
-
 Void* find_or_add_executor(
     Int binding_id,
     Int domain_kind,
@@ -674,7 +601,9 @@ Void* create_executor(
     Void* domain_config,
     Bool owned
 ) {
-    UInt8* storage = thread.allocate_storage(executor_word_count * Int$.size());
+    // 回调表可由启动方在栈上构造。执行器持有独立副本，异步回调不再访问创建帧。
+    _ bytes = executor_word_count * Int$.size();
+    UInt8* storage = thread.allocate_storage(bytes + descriptor_model.DomainDescriptor$.size());
     assert(storage != null);
     store_storage_word(storage, executor_kind_word, domain_kind);
     store_storage_word(storage, executor_queue_word, 0);
@@ -690,7 +619,15 @@ Void* create_executor(
         word_index = word_index + 1;
     }
     store_storage_word(storage, executor_shared_frame_pool_handle_word, 0);
-    store_storage_word(storage, executor_descriptor_word, unsafe { descriptor$.as(Int) });
+    Void* table! = null;
+    if descriptor != null {
+        unsafe {
+            _ dest! = (storage$.as(Int) + bytes)$.as(descriptor_model.DomainDescriptor*!);
+            dest[0] = descriptor$.as(descriptor_model.DomainDescriptor*)[0];
+            table = dest$.as(Void*);
+        }
+    }
+    store_storage_word(storage, executor_descriptor_word, unsafe { table$.as(Int) });
     store_storage_word(storage, executor_instance_word, 0);
     store_storage_word(storage, executor_serial_mutex_word, 0);
     store_storage_word(storage, executor_serial_active_word, 0);

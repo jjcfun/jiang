@@ -1,0 +1,112 @@
+#doc(module)
+    执行器适配入口在类型检查后生成。运行库只保存布局和函数地址，调用仍按具体方法签名构造。
+#end
+
+alias ir = import "../ir";
+alias ownership = import "../dialect/jiang/ownership";
+alias func = import "../dialect/core/func";
+alias aggregate = import "../dialect/core/aggregate";
+alias sema = import "../dialect/jiang/sema";
+alias convert = import "./convert.jiang";
+alias cleanup = import "./cleanup.jiang";
+alias list = import "../support/list.jiang";
+alias string = import "../support/string.jiang";
+
+public ir.Attribute? method(
+    convert.Pipeline& p, sema.applications.Bindings& bindings, ir.Type receiver, UInt8[]& name
+) {
+    _ ctx = p.ctx$.ref();
+    _ owner = aggregate.identity(ctx, receiver)$.some();
+    _ key = ctx.intern_symbol(owner, name)$.some();
+    _ sig = p.resolution.with_declarations<ir.Attribute?>({ [ctx, key] data =>
+        data.graph.lookup_signature(ctx, key)
+    });
+    guard aggregate.applied(ctx, receiver) is .some(args) else { return sig; }
+    guard sig is .some(prototype) && bindings.names.header(key) is .some(header)
+        && header.generic is .some(decl)
+        && sema.Instance.bind_args(ctx, decl, ctx.arguments(args)[1..]) is .some(bound) else { return null; }
+    return sema.applications.signature(ctx, bindings.layouts, prototype, bound, bindings.providers);
+}
+
+public Int? kind(ir.Context& ctx, sema.applications.Bindings& bindings, ir.Symbol owner) {
+    guard bindings.layouts.bindings(owner).attribute() is .some(set) else { return null; }
+    _ items = ctx.arguments(set);
+    for Int i in 0..items.length / 2 {
+        if sema.ConstArg.decode(ctx, items[2 * i]) is .some(key) && key.symbol(ctx) is .some(symbol)
+            && string.equal(ctx.symbol_name(symbol), "kind")
+            && sema.ConstArg.decode(ctx, items[2 * i + 1]) is .some(value)
+            && value.bits(ctx) is .some(bits) && bits <= 1 { return Int(bits); }
+    }
+    return null;
+}
+
+ir.Value slot(convert.Pipeline& p, ir.Body&! body, ir.Block block, Int i, ir.Type t, ir.Location loc) {
+    _ raw = body.argument(block, i);
+    _ ptr = p.unary(body, block, p.memory.view, raw, p.pointer_type(t, true), loc);
+    _ zero = p.constant(body, block, p.word, 0, loc);
+    return p.index_address(body, block, ptr, zero, loc);
+}
+
+public enum Action: Copyable { create, enqueue, destroy }
+
+public ir.Value adapter(
+    convert.Pipeline& p, ir.Body&! source, ir.Operation site, ir.Type raw, ir.Attribute factory,
+    ir.Attribute enqueue, Action action, list.ArrayList<ir.Body>&! helpers, sema.applications.Bindings& bindings
+) {
+    _ ctx = p.ctx$.ref();
+    _ loc = source.location(site);
+    _ owner = func.symbol(ctx, source.attrs(source.root())[0])$.some();
+    UInt8[]& prefix = if action == .create { "<executor_create." }
+        else if action == .enqueue { "<executor_enqueue." } else { "<executor_destroy." };
+    _ name = sema.signatures.Requests.nested_symbol(ctx, owner, site, prefix);
+    ir.Type[3] types! = [raw, raw, p.word];
+    if (action == .enqueue) { types[1] = p.word; }
+    _ n = if action == .create { 2 } else if action == .enqueue { 3 } else { 1 };
+    _ signature = func.signature(ctx, name, p.source.unit_type, types[..n]);
+    ir.Attribute[1] attrs = [signature];
+    _ body! = ir.Body.create(ctx, p.source.func, loc, attrs[..]);
+    _ region = body.region(body.root(), 0);
+    _ entry = body.add_block(region, types[..n]);
+    _ t = func.component(ctx, factory, 0)$.some();
+    _ instance = slot(p, body$.mut_ref(), entry, if action == .create { 1 } else { 0 }, t, loc);
+    _ end! = entry;
+    if (action == .create) {
+        _ loan = func.component(ctx, factory, 1)$.some();
+        _ config = slot(p, body$.mut_ref(), entry, 0, ownership.loans.referent(ctx, loan)$.some(), loc);
+        ir.Value[1] args = [p.unary(body$.mut_ref(), entry, p.borrow, config, loan, loc)];
+        if (bindings.layouts.fixed_result(ctx, factory, t)) {
+            // 运行库已经分配对齐的最终位置，固定地址工厂直接接收该地址。
+            ir.Type[2] inputs = [p.destination(t), loan];
+            ir.Attribute[1] call = [func.physical(ctx, factory, p.source.unit_type, inputs[..])];
+            ir.Value[2] values = [instance, args[0]];
+            body.append(ctx, entry, p.call(inputs[..], p.source.unit_type), values[..], loc, call[..]);
+        } else {
+            ir.Type[1] inputs = [loan];
+            ir.Attribute[1] call = [factory];
+            _ op = body.append(ctx, entry, p.call(inputs[..], t), args[..], loc, call[..]);
+            ir.Value[2] write = [instance, body.result(op)];
+            _ store = p.store(body.type_of(instance), t);
+            body.append(ctx, entry, store, write[..], loc);
+        }
+    } else if (action == .enqueue) {
+        _ loan = func.component(ctx, enqueue, 1)$.some();
+        _ job = func.component(ctx, enqueue, 2)$.some();
+        _ callback = aggregate.element(ctx, job, 1)$.some();
+        _ address = body.argument(entry, 2);
+        _ run = p.unary(body$.mut_ref(), entry, p.memory.from_int, address, callback, loc);
+        _ pending = p.constant(body$.mut_ref(), entry, p.flag, 1, loc);
+        ir.Value[3] fields = [body.argument(entry, 1), run, pending];
+        _ value = p.pack(body$.mut_ref(), entry, job, fields[..], loc);
+        ir.Value[2] args = [p.unary(body$.mut_ref(), entry, p.borrow, instance, loan, loc), value];
+        ir.Type[2] inputs = [loan, job];
+        ir.Attribute[1] call = [enqueue];
+        body.append(ctx, entry, p.call(inputs[..], p.source.unit_type), args[..], loc, call[..]);
+    } else {
+        end = cleanup.release_owner(p, bindings, body$.mut_ref(), entry, instance, loc, true);
+    }
+    ir.Value[1] unit = [p.unit(body$.mut_ref(), end, loc)];
+    body.append(ctx, end, p.ret(p.source.unit_type), unit[..], loc);
+    helpers.add(body);
+    _ block = source.parent_block(site)$.some();
+    return p.function_address(source, block, func.pointer_from_signature(ctx, signature), signature, loc);
+}
