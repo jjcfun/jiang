@@ -60,7 +60,17 @@
 有类型的构造方法共享插入点和任务所有权，不向规则暴露可变 Body 或任意操作名的构造入口。
 现有 `ConversionTarget` 继续负责运行时合法性，不能由一次静态类型检查替代。
 
-内建 [Package 转换](../../src/lang/package/convert.jiang)借用文件解析器，接收宿主指定的
+三个内建语言分别声明为 `.module`，编译器直接链接各自的目录入口。解析首份清单时即可使用内建语言，
+不需要先加载用户依赖。模块边界限定源码可见性，操作仍注册在已有方言中。
+
+- [文档](../../src/lang/doc/doc.jiang)扫描原始字节，保存正文范围。读取时按文件修订去掉公共缩进并合并相邻文档。
+- [汇编](../../src/lang/asm/asm.jiang)借用宿主解析器读取类型和表达式。输出、输入、破坏寄存器各有独立属性列表，
+  `volatile`、`memory`、`noreturn` 分别记录。语义层按目标检查寄存器，公共函数方言核对签名与属性结构，
+  [LLVM 发射](../../src/compiler/pipeline/emit.jiang)按模板编号拼接约束文本。
+- [清单](../../src/lang/package/manifest.jiang)按字段解析，子表达式直接写入所属常量区域，
+  [转换](../../src/lang/package/convert.jiang)负责构造调用、数组、引用和常量声明。
+
+内建清单入口借用文件解析器，接收宿主指定的
 `Builder<syntax.ParseTarget>`，返回本次生成的声明。它复用普通表达式解析，在交付根操作时
 由 [emit](../../src/compiler/ir/conversion.jiang) 检查 `Allows<D>`，核对根操作方言并验证整棵 IR。
 目前编译器内部仍可用 `Body` 构造子操作。该接口只供可信内建转换使用，尚未向用户包开放。

@@ -1,0 +1,205 @@
+#doc(module)
+    探测清单边界并解析字段。普通表达式写入所属常量的区域，字段组合与声明构造交给转换层。
+#end
+import std;
+import ir;
+import syntax;
+alias parser = import "../../compiler/pipeline/parse.jiang";
+alias Parser = parser.Parser;
+alias interner = import "../../compiler/lexical/interner.jiang";
+alias source = import "../../compiler/source.jiang";
+alias diagnostic = import "../../compiler/diagnostic.jiang";
+alias string = import "../../compiler/support/string.jiang";
+alias list = import "../../compiler/support/list.jiang";
+alias map = import "../../compiler/support/map.jiang";
+alias lowering = import "convert.jiang";
+alias PackageFields = lowering.PackageFields;
+alias PackageArray = lowering.PackageArray;
+alias Token = std.jiang.Token<std.jiang.TokenKind>;
+
+/// 探测边界时忽略普通同名源码和文档中的示例，不依赖清单表达式求值。
+public Int? package_name(std.jiang.Token<std.jiang.TokenKind>[]& tokens, interner.SymbolStore& symbols, Int i) {
+    guard i + 1 < tokens.length && tokens[i].kind is .hash && tokens[i + 1].kind is .ident(id)
+        else { return null; }
+    if (string.equal(symbols.text(id), "package")) { return i + 1; }
+    if string.equal(symbols.text(id), "jiang") && i + 3 < tokens.length
+        && tokens[i + 2].kind is .dot && tokens[i + 3].kind is .ident(name)
+        && string.equal(symbols.text(name), "package") { return i + 3; }
+    return null;
+}
+
+public enum Manifest: Copyable { absent, package, module }
+
+/// 路径边界只需区分目录模块与普通包。跳过子块和表达式，完整语法检查仍由转换负责。
+public Manifest manifest_kind(source.SourceId file, UInt8[]& bytes) {
+    _ diagnostics! = diagnostic.DiagnosticStore();
+    _ tokens! = list.ArrayList<Token>();
+    _ symbols! = interner.SymbolStore();
+    _ fragments! = list.ArrayList<syntax.Documentation>();
+    _ ok = parser.scan(file, bytes, diagnostics$.mut_ref(), symbols$.mut_ref(), tokens$.mut_ref(),
+        fragments$.mut_ref());
+    _ items = tokens.slice();
+    for Int i in 0..items.length {
+        guard package_name(items, symbols$.ref(), i) is .some(name) else { continue; }
+        if (!ok || name + 1 >= items.length || !(items[name + 1].kind is .left_brace)) { return .module; }
+        Int depth! = 0;
+        for Int j in (name + 2)..items.length {
+            _ token = items[j].kind;
+            if (depth == 0) {
+                if token is .right_brace { return .package; }
+                if token is .ident(key) && string.equal(symbols.text(key), "type")
+                    && j + 3 < items.length && items[j + 1].kind is .assign
+                    && items[j + 2].kind is .dot && items[j + 3].kind is .ident(kind)
+                    && string.equal(symbols.text(kind), "module") { return .module; }
+            }
+            if token is .left_brace || token is .left_paren || token is .left_bracket { depth += 1; }
+            if token is .right_brace || token is .right_paren || token is .right_bracket { depth -= 1; }
+        }
+        return .module;
+    }
+    return .absent;
+}
+
+Bool mapping(PackageArray&! group, Parser&! p, ir.Context& ctx, ir.Builder<syntax.ParseTarget>&! builder,
+    ir.Attribute module_name, Bool language, ir.Location start, ir.Location loc
+) {
+    _ block = group.block;
+    ir.Body&! body = group.body$.mut_ref();
+    _ fields! = PackageFields();
+    ir.Attribute label;
+    if p.peek().kind is .ident(name) {
+        label = syntax.spelling(ctx, p.symbols.text(name));
+        p.advance();
+    } else if language { label = syntax.spelling(ctx, ""); }
+    else { p.fail("package_generate_requires_name"); return false; }
+    fields.add(syntax.spelling(ctx, "name"), lowering.text(ctx, p.ops, body, block, label, loc));
+    if (!p.eat(.left_brace())) { p.fail("expected_left_brace"); return false; }
+    while !p.eat(.right_brace()) {
+        guard p.peek().kind is .ident(id) else { p.fail("expected_identifier"); return false; }
+        _ key = syntax.spelling(ctx, p.symbols.text(id));
+        if (fields.contains(key)) { p.fail("package_duplicate_field"); return false; }
+        p.advance();
+        if (!p.eat(.assign())) { p.fail("expected_assign"); return false; }
+        _ site = p.location(p.peek());
+        if (string.equal(ctx.attribute_name(key), "package")) {
+            guard p.peek().kind is .ident(alias_id) else { p.fail("expected_identifier"); return false; }
+            _ value = syntax.spelling(ctx, p.symbols.text(alias_id));
+            p.advance();
+            fields.add(key, lowering.text(ctx, p.ops, body, block, value, site));
+        } else if (string.equal(ctx.attribute_name(key), "extensions")) {
+            if (!p.eat(.left_bracket())) { return p.fail("expected_left_bracket"); }
+            _ extensions! = PackageArray(ctx, p.ops, start);
+            while !p.eat(.right_bracket()) {
+                guard p.expression(ctx, extensions.body$.mut_ref(), extensions.block, 0, 0) is .some(value)
+                    else { return false; }
+                extensions.values.add(value);
+                if (p.eat(.right_bracket())) { break; }
+                if (!p.eat(.comma())) { return p.fail("expected_comma"); }
+            }
+            guard extensions.finish(p.ops, ctx, builder, body, block, module_name,
+                "", site, p.peek(-1).span.end()) is .some(value)
+                else { return p.fail("invalid_syntax"); }
+            fields.add(key, value);
+        } else {
+            guard p.expression(ctx, body, block, 0, 0) is .some(value) else { return false; }
+            fields.add(key, value);
+        }
+        if (!p.eat(.semicolon())) { p.fail("expected_semicolon"); return false; }
+    }
+    UInt8[]& type_name = if language { "PackageLang" } else { "PackageGenerate" };
+    _ item = fields.construct(ctx, p.ops, body, block, module_name, type_name, loc);
+    group.values.add(item);
+    return true;
+}
+
+ir.Value? dependencies(Parser&! p, ir.Context& ctx, ir.Builder<syntax.ParseTarget>&! builder,
+    ir.Body&! parent, ir.Block outer, ir.Attribute module_name, ir.Location start, ir.Location loc
+) {
+    if (!p.eat(.left_brace())) { p.fail("expected_left_brace"); return null; }
+    _ items! = PackageArray(ctx, p.ops, start);
+    _ names! = map.WyHashMap<Int, Bool>();
+    _ block = items.block;
+    ir.Body&! body = items.body$.mut_ref();
+    while !p.eat(.right_brace()) {
+        _ site = p.location(p.peek());
+        guard p.peek().kind is .ident(id) else { p.fail("expected_identifier"); return null; }
+        _ key = syntax.spelling(ctx, p.symbols.text(id));
+        if (names.has(key.index)) { p.fail("package_duplicate_field"); return null; }
+        names.set(key.index, true);
+        p.advance();
+        if (!p.eat(.assign())) { p.fail("expected_assign"); return null; }
+        _ fields! = PackageFields();
+        fields.add(syntax.spelling(ctx, "name"), lowering.text(ctx, p.ops, body, block, key, site));
+        guard p.expression(ctx, body, block, 0, 0) is .some(value) else { return null; }
+        if (!p.eat(.semicolon())) { p.fail("expected_semicolon"); return null; }
+        fields.add(syntax.spelling(ctx, "path"), value);
+        _ item = fields.construct(ctx, p.ops, body, block, module_name, "PackageDependency", site);
+        items.values.add(item);
+    }
+    guard items.finish(p.ops, ctx, builder, parent, outer, module_name,
+        "PackageDependency", loc, p.peek(-1).span.end()) is .some(value)
+        else { p.fail("invalid_syntax"); return null; }
+    return value;
+}
+
+public Bool initializer(Parser&! p, ir.Context& ctx, ir.Builder<syntax.ParseTarget>&! builder,
+    ir.Body&! body, ir.Block block, ir.Attribute module_name, ir.Location loc, PackageFields&! fields
+) {
+    PackageArray? languages! = null;
+    PackageArray? generators! = null;
+    while !p.eat(.right_brace()) {
+        _ site = p.location(p.peek());
+        guard p.peek().kind is .ident(id) else { return p.fail("expected_identifier"); }
+        _ key = syntax.spelling(ctx, p.symbols.text(id));
+        _ field = ctx.attribute_name(key);
+        _ language = string.equal(field, "lang");
+        if (language || string.equal(field, "generate")) {
+            p.advance();
+            if (language) {
+                if (!(languages$.ref() is .some(_))) { languages = PackageArray(ctx, p.ops, loc); }
+                guard languages is .some(ref! group) else { return false; }
+                if (!mapping(group, p, ctx, builder, module_name, true, loc, site)) { return false; }
+            } else {
+                if (!(generators$.ref() is .some(_))) { generators = PackageArray(ctx, p.ops, loc); }
+                guard generators is .some(ref! group) else { return false; }
+                if (!mapping(group, p, ctx, builder, module_name, false, loc, site)) { return false; }
+            }
+            continue;
+        }
+        if (fields.contains(key)) { return p.fail("package_duplicate_field"); }
+        p.advance();
+        if (string.equal(field, "dependencies")) {
+            guard dependencies(p, ctx, builder, body, block, module_name, loc, site) is .some(items)
+                else { return false; }
+            fields.add(key, items);
+            continue;
+        }
+        if (!p.eat(.assign())) { return p.fail("expected_assign"); }
+        if (string.equal(field, "type")) {
+            guard p.peek().kind is .dot && p.peek(1).kind is .ident(tag)
+                && p.peek(2).kind is .semicolon else { return p.fail("package_invalid_kind"); }
+            _ kind = p.symbols.text(tag);
+            if (!(string.equal(kind, "lib") || string.equal(kind, "bin") || string.equal(kind, "module")
+                || string.equal(kind, "lang"))) { return p.fail("package_invalid_kind"); }
+        }
+        guard p.expression(ctx, body, block, 0, 0) is .some(value) else { return false; }
+        if (!p.eat(.semicolon())) { return p.fail("expected_semicolon"); }
+        fields.add(key, value);
+    }
+    if (!fields.contains(syntax.spelling(ctx, "root"))) {
+        return p.fail("package_root_required", loc);
+    }
+    if languages$.move() is .some(items) {
+        guard items.finish(p.ops, ctx, builder, body, block, module_name,
+            "PackageLang", loc, p.peek(-1).span.end()) is .some(value)
+            else { return p.fail("invalid_syntax"); }
+        fields.add(syntax.spelling(ctx, "lang"), value);
+    }
+    if generators$.move() is .some(items) {
+        guard items.finish(p.ops, ctx, builder, body, block, module_name,
+            "PackageGenerate", loc, p.peek(-1).span.end()) is .some(value)
+            else { return p.fail("invalid_syntax"); }
+        fields.add(syntax.spelling(ctx, "generate"), value);
+    }
+    return true;
+}
