@@ -1486,7 +1486,11 @@ Task creation 是 eager 的。`Task { ... }` 创建地址固定的直接 `Task<T
 
 取消是协作式的：resume/suspend boundary 会观察请求，长时间不挂起的 async 代码可调用
 `coroutine.check_cancelled()` 建立显式检查点。普通 `await()` 发现 child 已取消且没有 result
-时，当前 parent 进入 cancellation cleanup，并取消、等待其余 sibling。
+时，当前 parent 进入 cancellation cleanup，并取消、等待其余 sibling。切域调用在交付实参后、
+进入用户代码前检查调用链上的取消状态。调用者持有挂起记录直到调用完成。
+
+任务执行期间需要保活全部捕获。等待结束后，借用结果只保留闭包实际返回的来源。
+任务通过公开签名传递时仍遵守该签名的生命周期契约。
 
 `coroutine.sync(Domain) { ... }` 接受必填 Domain 目标和普通尾随 closure。目标可以是命名
 `const` Domain，也可以是普通 Domain value 的共享引用。在 async context 中，它挂起
@@ -1501,7 +1505,7 @@ Domain binding 恰好懒创建一个程序级共享 Executor：
 
 ```jiang
 struct InlineExecutor: Executor {
-    Void enqueue(Self& self, ExecutorJob job) {
+    public Void enqueue(Self& self, ExecutorJob job) {
         job.run();
     }
 }
@@ -1509,7 +1513,7 @@ struct InlineExecutor: Executor {
 struct InlineDomain: Domain<kind = .serial> {
     associated ExecutorType = InlineExecutor;
 
-    InlineExecutor make_executor(Self& self) {
+    public InlineExecutor make_executor(Self& self) {
         InlineExecutor()
     }
 }

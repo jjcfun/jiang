@@ -1482,12 +1482,15 @@ execution domain。Task closure 使用最后一个表达式作为结果，不支
 domain。`task.await()` 消费一次 result，重复消费会被诊断。`task.cancel()` 只同步、幂等地发布请求，
 不等待也不消费 result；`task.cancel_and_await()` 发布请求并等待退出。若 Task 正在等待显式 child
 Task，取消会传播到 child，并在 child 进入终态后继续清理 parent；直接调用的 async child 会继承
-同一取消上下文，在恢复边界先 unwind，再恢复 parent。CPU 密集型 async 代码可调用
+同一取消上下文，在恢复边界先 unwind，再恢复 parent。跨域调用在目标域开始执行前
+检查调用方的取消状态。排队期间已取消的调用只清理已接管的参数。CPU 密集型 async 代码可调用
 `coroutine.check_cancelled()` 显式观察请求；`await()` 遇到已取消 child 时会取消当前 parent，并由
 结构化 cleanup 取消其余 sibling。`cancel_and_await()` 只取消目标 Task，不取消 caller。
 
 Task closure 的引用捕获在 Task 执行期间保持借用；Task 被 await、cancel-and-await 或随直接
-Task 的结构化清理完成后，借用随之结束。`Task<T>` 与 `Task<T>^` 使用同一 lifetime 契约，
+Task 的结构化清理完成后，仅用于执行的借用随之结束。若 `await()` 返回引用，结果仍受实际
+返回来源约束。例如任务读取局部计数器并返回参数引用时，等待结束后只有参数需要继续存活。
+`Task<T>` 与 `Task<T>^` 使用同一 lifetime 契约，
 `^` 只改变所有权和存储方式。Task owner 析构不等待 coroutine，因此携带捕获借用的 owner
 必须先 await 或 cancel-and-await。返回或转发这类 owner 时，用 `@life(return: source)` 声明
 来源；零参数 Task owner 工厂即使不捕获，也要用 `@life()` 明确返回值不携带参数 borrow。
@@ -1503,7 +1506,7 @@ Domain 表示执行身份，Executor 是它采用的调度策略。需要接入�
 
 ```jiang
 struct InlineExecutor: Executor {
-    Void enqueue(Self& self, ExecutorJob job) {
+    public Void enqueue(Self& self, ExecutorJob job) {
         job.run();
     }
 }
@@ -1511,7 +1514,7 @@ struct InlineExecutor: Executor {
 struct InlineDomain: Domain<kind = .serial> {
     associated ExecutorType = InlineExecutor;
 
-    InlineExecutor make_executor(Self& self) {
+    public InlineExecutor make_executor(Self& self) {
         InlineExecutor()
     }
 }
