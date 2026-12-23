@@ -108,6 +108,12 @@ A 只订阅 B 的签名，C 的求值则读取 D 的检查版本。D 改动后�
 `Commit.finish` 驱动 `Publication.check_one`，独立正文由 `finish_ownership` 调用 `publish_body` 发布。
 命中可跳过正文转换，当前目标仍须遍历命中项的依赖。
 
+宿主的附加正文请求与正文交付有不同的适用范围。
+[Conversion.compute](../../src/compiler/pipeline/stages.jiang) 在普通非泛型自由函数进入正文前认领请求。
+[check_requirement](../../src/compiler/pipeline/tasks.jiang) 在成功转换并持有该凭据时调用宿主选择器。
+[同批对照](../../test/compiler/ir/framework/run/conversion_requests.jiang) 中，自由函数、泛型模板和实例方法均交付正文，
+只有自由函数产生附加方言请求。宿主不能依赖该入口检查方法或泛型模板。布局请求另走布局求值路径。
+
 Jiang 的生产者在读取处登记版本。下表列出典型输入，每次生产只记录实际使用的部分。
 
 | 请求 | 生产者实际读取的输入示例 |
