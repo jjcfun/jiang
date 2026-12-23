@@ -67,6 +67,11 @@ RawFn<Bool, Int, Int>    // 裸函数指针，不带 environment
 其闭包体可以 move 按值捕获；普通 `Fn` 的闭包体不能 move 按值捕获。async `FnOnce` 启动时把
 environment 的唯一所有权转移给 coroutine frame。
 
+拥有型闭包把调用和析构入口内联存放在句柄中，连同环境地址共三个机器字。
+栈视图保留两个机器字。直接返回不含借用的一次性异步闭包字面量时，
+环境和方法表共用一份独立存储。调用入口接管快照后释放这份存储，
+未调用时由析构入口接管并释放。
+
 `RawFn<...>` 的运行时值是函数入口。它不保存捕获环境，适合 top-level function、type/static
 function、未绑定实例方法和非捕获 lambda。
 

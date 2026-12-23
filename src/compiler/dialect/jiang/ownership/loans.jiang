@@ -388,7 +388,7 @@ public ir.Attribute? closure_entry(
     // 模板中 T 的抽象位置可能在绑定后消失。仅在有捕获的函数体内允许来自同一 T 的借用位置。
     // 实际入口按具体返回类型重新检查，擦除后的调用签名不承诺抽象位置会保留。
     _ abstract = concrete != null && parametric.parameter_symbol(ctx, result) != null;
-    if (abstract && once || !abstract && width(ctx, result, false) == 0) { return null; }
+    if (!abstract && width(ctx, result, false) == 0) { return null; }
     _ first = if concrete == null { 0 } else { 1 };
     _ end = if concrete is .some(t) { width(ctx, t) } else { 1 };
     if (first == end) { return null; }
@@ -756,6 +756,32 @@ public struct Issue: Copyable {
             .unsupported => "unsupported_access",
         };
     }
+}
+
+/// 同步入口的内部符号由尾随闭包创建点产生。
+public Bool sync_callback(ir.Context& ctx, ir.Body& body) {
+    guard body.attrs(body.root()).length != 0 && func.symbol(ctx, body.attrs(body.root())[0]) is .some(symbol) else { return false; }
+    _ name = ctx.symbol_name(symbol);
+    return name.length >= 6 && string.equal(name[..6], "<sync.");
+}
+
+/// 按位置区分拥有任务和同一聚合中的普通借用。引用指向的对象不在此处交付。
+Bool task_owner_leaf(ir.Context& ctx, ir.Type t, Int leaf) {
+    if (mem.boxed(ctx, t) != null) { return coroutines.handle_result(ctx, t) != null; }
+    if (borrowed_element(ctx, t) != null) { return false; }
+    if array_shape(ctx, t) is .some(item, _) {
+        _ stride = width(ctx, item);
+        return stride > 0 && task_owner_leaf(ctx, item, leaf % stride);
+    }
+    guard arity(ctx, t) is .some(n) else { return false; }
+    Int first! = 0;
+    for Int i in 0..n {
+        _ field = aggregate.element(ctx, t, i)$.some();
+        _ end = first + width(ctx, field);
+        if (leaf < end) { return task_owner_leaf(ctx, field, leaf - first); }
+        first = end;
+    }
+    return false;
 }
 
 /// 无法定位的间接写入没有可声明的形参区域，只能接受不依赖本次调用的来源。
@@ -1332,6 +1358,7 @@ struct Graph: Movable {
             _ part = Part(value = arg, leaf = j);
             if (!liveness.contains(self.views.slice(), part)) { self.views.add(part); }
             // 模板内按实际下标检查所有元素，公开契约只含一组元素位置。
+            // 按值传递的拥有任务可以在被调用方直接放弃，跨调用的借用在交付处检查。
             if (name == ops.tasks.release_owner) {
                 self.returns.add(ReturnSource(op = op, source = part, output = j, target = .detached));
             }
@@ -1567,13 +1594,14 @@ struct Graph: Movable {
                     && closure_entry(ctx, contracts, pointer, once, environment) is .some(key) {
                     contracts.register(key, function_key(ctx, body.attrs(body.root())[0]), false);
                 }
-                if (!once && func.is_async(ctx, pointer) && width(ctx, environment) > 1
-                    && width(ctx, func.component(ctx, pointer, 0)$.some()) > 0) {
+                _ joined = sync_callback(ctx, body);
+                if (func.is_async(ctx, pointer) && width(ctx, environment) > 1
+                    && (joined || width(ctx, func.component(ctx, pointer, 0)$.some()) > 0)) {
                     contracts.captures.types = (environment, func.component(ctx, pointer, 0)$.some());
                 }
                 // 一次性环境可能在首次进入时取消。拥有任务的来源在装入环境前已检查，
                 // 不能把它的释放误判成隐藏形参逃逸。其他字段仍逐位置保留来源。
-                if once && referent(ctx, environment) is .some(tuple)
+                if once && !joined && referent(ctx, environment) is .some(tuple)
                     && aggregate.tuple_size(ctx, tuple) is .some(size) {
                     for Int i in 0..size {
                         _ field = aggregate.element(ctx, tuple, i)$.some();
@@ -1635,8 +1663,11 @@ struct Graph: Movable {
             }
         }
         _ contract! = ops.call_key(ctx, body, op, name);
+        // 析构入口也接收擦除环境，但没有调用入口的显式参数和结果契约。
         if contract == null && name == ops.call_indirect && body.input_count(op) > 1
-            && sema.captures.environment_pointer(ctx, body.type_of(body.input(op, 1))) is .some(pointer, once) {
+            && sema.captures.environment_pointer(ctx, body.type_of(body.input(op, 1))) is .some(pointer, once)
+            && body.input_count(op) == func.arity(ctx, pointer) + 2
+            && body.type_of(body.result(op)) == func.component(ctx, pointer, 0) {
             contract = closure_entry(ctx, contracts, pointer, once);
         }
         if contract is .some(key) && (name == effects.construct || ctx.signature(body.name(op)).outputs == 1) {
@@ -1657,6 +1688,24 @@ struct Graph: Movable {
         }
         for Int i in 0..body.input_count(op) {
             if self.inputs(ctx, body, ops, op, name, i) is .some(issue) { return issue; }
+            if (name != ops.call && name != ops.call_indirect) { continue; }
+            _ arg = body.input(op, i);
+            _ t = body.type_of(arg);
+            for Int j in 0..width(ctx, t) {
+                if (!task_owner_leaf(ctx, t, j)) { continue; }
+                Bool forwarded! = false;
+                for edge in contracts.sources.slice() {
+                    if (edge.signature == contract && edge.parameter + ops.argument_offset(name) == i
+                        && edge.input == j && task_owner_leaf(ctx, body.type_of(body.result(op)), edge.output)) {
+                        forwarded = true;
+                        break;
+                    }
+                }
+                if (!forwarded) {
+                    self.returns.add(ReturnSource(op = op, source = Part(value = arg, leaf = j),
+                        output = j, target = .detached));
+                }
+            }
         }
         if (body.input_count(op) == 0) { return null; }
         _ base = Part(value = body.input(op, 0));
@@ -1668,7 +1717,13 @@ struct Graph: Movable {
             Bool consumed! = false;
             if name == ops.retype && sema.captures.environment_pointer(ctx, body.type_of(result)) is .some(_, once) {
                 consumed = once;
-                if once && referent(ctx, body.type_of(body.input(op, 0))) is .some(tuple)
+                if once && contracts.joined.has(base.value.index) {
+                    for item in contracts.detached_inputs.slice() {
+                        if (item[0] != base.value) { continue; }
+                        self.returns.add(ReturnSource(op = op, source = Part(value = item[0], leaf = item[1]),
+                            output = 0, target = .detached));
+                    }
+                } else if once && referent(ctx, body.type_of(body.input(op, 0))) is .some(tuple)
                     && aggregate.tuple_size(ctx, tuple) is .some(size) {
                     for Int i in 0..size {
                         _ field = aggregate.element(ctx, tuple, i)$.some();
@@ -1874,18 +1929,20 @@ struct Graph: Movable {
 
     Problem? returned(
         self, ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts& contracts, Part[]& path,
-        Int? output, Bool inferred = false
+        Int? output, Bool inferred = false, Bool release = false
     ) {
         Problem? issue! = null;
         for part in path {
             if body.definition(part.value) is .argument(b, i) {
                 if (b != body.block(0)) { continue; }
                 if (part.value == self.destination) { return Problem.escape; }
+                if output == null && i == 0 && part.leaf > 0 && sync_callback(ctx, body) && !inferred { continue; }
                 // 闭包的隐藏环境地址属于本次调用。内部借用则继续按公开来源契约检查。
                 if (i == 0 && part.leaf == 0
                     && sema.captures.environment_pointer(ctx, body.type_of(part.value)) != null) {
                     return Problem.escape;
                 }
+                if (release && task_owner_leaf(ctx, body.type_of(part.value), part.leaf)) { continue; }
                 if (inferred) { continue; }
                 guard output is .some(index) else { issue = Problem.unresolved_writeback; continue; }
                 _ key = function_key(ctx, body.attrs(body.root())[0]);
@@ -1952,7 +2009,10 @@ struct Graph: Movable {
         self.sources.trace(result.source, path, include_consumed = false);
         if result.target is .detached {
             // 释放不等待任务结束，调用者的参数和本帧的存储都不能继续被执行方借用。
-            if (self.returned(ctx, body, ops, contracts, path.slice(), null) != null) { return Problem.escape; }
+            _ release = ctx.prototype(body.name(result.op)) == ops.tasks.release_owner;
+            if (self.returned(ctx, body, ops, contracts, path.slice(), null, false, release) != null) {
+                return Problem.escape;
+            }
             return null;
         }
         if result.target is .indirect {
@@ -2454,6 +2514,12 @@ struct Graph: Movable {
         if (limit == self.accesses.len()) { return null; }
         _ op = self.accesses.get(limit).op;
         _ moved = ctx.prototype(body.name(op)) == ops.effects.take;
+        // 覆盖拥有闭包时，清理先取出旧环境。冲突来自原赋值，并非用户移动闭包。
+        if moved && sema.captures.owner(ctx, body.type_of(body.result(op))) != null
+            && body.next(op) is .some(extract) && ctx.prototype(body.name(extract)) == ops.extract
+            && body.input(extract, 0) == body.result(op) && aggregate.index_of(ctx, body.attrs(extract)[0]) == 0 {
+            return Issue(location = body.location(op), problem = .conflict);
+        }
         _ problem = if moved { Problem.move_conflict } else { Problem.conflict };
         return Issue(location = body.location(op), problem = problem);
     }
@@ -2576,6 +2642,7 @@ public Bool forward_call(
     _ t = body.type_of(env);
     guard proof.types is .some(formal, returned) else { return false; }
     if (formal == t && returned == body.type_of(result)) {
+        for leaf in proof.released.slice() { contracts.detached_inputs.add((env, leaf)); }
         for edge in proof.returns.slice() { contracts.forwarded_loans.add((result, edge[1], env, edge[0])); }
         return true;
     }
@@ -2584,6 +2651,11 @@ public Bool forward_call(
     _ outputs! = list.ArrayList<sema.shapes.Projection>();
     if (!layouts.expand(ctx, inputs$.mut_ref(), referent(ctx, formal)$.some(), referent(ctx, t)$.some(), 1)
         || !layouts.expand(ctx, outputs$.mut_ref(), returned, body.type_of(result), 0)) { return false; }
+    for leaf in proof.released.slice() {
+        if (leaf < 1 || leaf > inputs.len()) { return false; }
+        _ src = inputs.get(leaf - 1);
+        for Int i in 0..src.count { contracts.detached_inputs.add((env, src.start + i)); }
+    }
     for edge in proof.returns.slice() {
         if (edge[0] > inputs.len() || edge[1] >= outputs.len()) { return false; }
         _ src = inputs.get(edge[0] - 1);
@@ -2635,9 +2707,20 @@ public Issue? check(
         if (pending != null && exit != result.op) { return pending; }
         if graph.check_return(ctx, body, ops, contracts, result, path$.mut_ref()) is .some(error) {
             _ issue = Issue(location = body.location(result.op), problem = error);
+            if error == .escape && result.target is .result && sync_callback(ctx, body)
+                && body.first_use(body.argument(body.block(0), 0)) == null {
+                return Issue(location = body.location(result.op), problem = .forbidden);
+            }
             if (error == .escape) { return issue; }
             if (pending == null) { pending = issue; exit = result.op; }
             continue;
+        }
+        // 同步回调若丢弃任务而未等待，调用方仍须验证被释放的具体捕获来源。
+        if result.target is .detached && sync_callback(ctx, body) {
+            _ receiver = body.argument(body.block(0), 0);
+            for part in path.slice() {
+                if (part.value == receiver && part.leaf > 0) { contracts.captures.released.add(part.leaf); }
+            }
         }
         guard result.target is .result else { continue; }
         if (contracts.captures.types != null) {

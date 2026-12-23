@@ -1358,6 +1358,10 @@ effect 均由该类型决定，lambda 表达式本身不重复书写：
 Fn<async [global_domain] Int, Int> load = { id => fetch(id) };
 ```
 
+异步 `Fn` 可以重复调用。`FnOnce` 在启动时消费闭包，按值捕获随协程一起清理，
+未启动的闭包则在丢弃时释放捕获。要从函数返回可重复调用的异步闭包，使用 `Fn<...>^` 和
+`new { ... }`。直接返回异步 `FnOnce` 字面量时，捕获必须能独立于创建者存活。
+
 async `Fn` / `RawFn` 动态调用复用普通 async 函数的 Domain 切换。跨 Domain 的参数、result 和 capture
 按值 transfer 必须满足 Sendable；共享 borrow `T&`（含 borrowed slice）在 `T: Sendable` 时可以
 跨 Domain，并继续由普通 lifetime/borrow check 约束。

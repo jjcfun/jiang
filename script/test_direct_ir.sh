@@ -909,7 +909,10 @@ for entry in siblings scoped arguments; do
     /coroutine[.]cancelled[(]/ { actions[block] = actions[block] "X" }
     /sema[.]return[(]/ { actions[block] = actions[block] "R" }
     END {
+      # 入口取消时尚未初始化任何局部任务，正常边才进入原有的作用域。
       b = "^bb0"
+      if (trace(cancel[b]) != "X") exit 1
+      b = normal[b]
       if (entry == "scoped") {
         if (trace(normal[b]) != "CJDR" || trace(cancel[b]) != "CJDX") exit 1
       } else if (entry == "arguments") {

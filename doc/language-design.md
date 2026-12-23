@@ -1451,6 +1451,11 @@ domain-bound owned closure `Fn<async [domain] (...)>^` 在构造时检查全部 
 遵守相同的 move/copy 与 `Sendable` 规则；`T&` capture 的有效期由 closure environment 的 lifetime
 shape 传播，不能活过来源 owner。
 
+异步 `Fn` 可重复调用，调用期间借用捕获环境。`FnOnce` 在启动时移交按值捕获，
+即使在挂起期间取消，也由入口负责清理。未调用的 `FnOnce` 在丢弃时清理捕获。
+函数直接返回只捕获自有值的异步 `FnOnce` 字面量时，编译器为环境和方法表分配独立存储。
+普通栈闭包变量仍不能逃逸。需要显式持有可重复调用的环境时使用 `new` 和 `Fn<...>^`。
+
 普通 async 调用是隐式挂起点，表达式类型仍是函数声明的返回类型。要提前启动并获得
 handle，使用 Task initializer：
 

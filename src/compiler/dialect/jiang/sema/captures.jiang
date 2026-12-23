@@ -90,10 +90,13 @@ public ir.Attribute? entry_contract(ir.Context& ctx, ir.Type pointer) {
 }
 
 /// 栈闭包按公开签名共享类型。环境的具体布局由创建点决定。
-public ir.Type stack(ir.Context& ctx, ir.Type pointer, Bool once) {
+public ir.Type stack(ir.Context& ctx, ir.Type pointer, Bool once, Bool send = false) {
     UInt8[]& name = if once { "builtin.FnOnce" } else { "builtin.Fn" };
-    _ symbol = ctx.intern_symbol(null, name)$.some();
-    _ element = mem.opaque(ctx, symbol, pointer);
+    _ explicit = send && func.async_target(ctx, func.async_effect(ctx, pointer)) == null;
+    UInt8[]& marked = if once { "builtin.SendFnOnce" } else { "builtin.SendFn" };
+    _ symbol = ctx.intern_symbol(null, if explicit { marked } else { name })$.some();
+    // send 只约束构造和传递，不改变环境或入口 ABI。
+    _ element = mem.opaque(ctx, ctx.intern_symbol(null, name)$.some(), pointer);
     _ environment = loan_types.loan_type(ctx, loan_types.dialect(ctx), element, false);
     _ abi = Interface.define(ctx, environment, pointer, entry_contract(ctx, pointer));
     return abi.view(ctx, symbol);
@@ -105,23 +108,54 @@ public (ir.Type, Bool)? environment_pointer(ir.Context& ctx, ir.Type environment
         && ctx.arguments(element)[0] is .symbol_ref(symbol) && ctx.scope(symbol) == null
         && mem.opaque_interface(ctx, element, symbol) is .some(pointer) else { return null; }
     _ name = ctx.symbol_name(symbol);
-    _ once = string.equal(name, "builtin.FnOnce");
-    if (!once && !string.equal(name, "builtin.Fn")) { return null; }
+    _ once = string.equal(name, "builtin.FnOnce") || string.equal(name, "builtin.SendFnOnce");
+    if (!once && !string.equal(name, "builtin.Fn") && !string.equal(name, "builtin.SendFn")) { return null; }
     return (pointer, once);
 }
 
-public Bool? callable_once(ir.Context& ctx, ir.Type t) {
+ir.Symbol? callable_symbol(ir.Context& ctx, ir.Type t) {
     guard aggregate.identity(ctx, t) is .some(symbol) else { return null; }
-    if (ctx.scope(symbol) != null) { return null; }
+    if (ctx.scope(symbol) == null) { return symbol; }
+    if (!string.equal(ctx.symbol_name(symbol), "<owned>")) { return null; }
+    return ctx.scope(symbol);
+}
+
+public Bool? callable_once(ir.Context& ctx, ir.Type t) {
+    guard callable_symbol(ctx, t) is .some(symbol) else { return null; }
     _ name = ctx.symbol_name(symbol);
-    if (string.equal(name, "builtin.FnOnce")) { return true; }
-    if (string.equal(name, "builtin.Fn")) { return false; }
+    if (string.equal(name, "builtin.FnOnce") || string.equal(name, "builtin.SendFnOnce")) { return true; }
+    if (string.equal(name, "builtin.Fn") || string.equal(name, "builtin.SendFn")) { return false; }
     return null;
+}
+
+public Bool sendable(ir.Context& ctx, ir.Type t) {
+    guard callable_symbol(ctx, t) is .some(symbol) && pointer_type(ctx, t) is .some(pointer) else { return false; }
+    _ name = ctx.symbol_name(symbol);
+    return string.equal(name, "builtin.SendFnOnce") || string.equal(name, "builtin.SendFn")
+        || func.async_target(ctx, func.async_effect(ctx, pointer)) != null;
+}
+
+public Bool forget_send(ir.Context& ctx, ir.Type actual, ir.Type target) {
+    guard callable_once(ctx, actual) is .some(once) && callable_once(ctx, target) == once
+        && sendable(ctx, actual) && !sendable(ctx, target) else { return false; }
+    return pointer_type(ctx, actual) == pointer_type(ctx, target)
+        && (owner(ctx, actual) == null) == (owner(ctx, target) == null);
+}
+
+public ir.Type owned(ir.Context& ctx, ir.Type view) {
+    _ base = aggregate.identity(ctx, view)$.some();
+    return Interface.decode(ctx, view)$.some().view(ctx, ctx.intern_symbol(base, "<owned>")$.some(), true);
+}
+
+/// 改写参数、结果或寿命后保留调用权和跨域保证。
+public ir.Type rebuild(ir.Context& ctx, ir.Type original, ir.Type pointer, Bool once) {
+    _ view = stack(ctx, pointer, once, sendable(ctx, original));
+    return if owner(ctx, original) != null { owned(ctx, view) } else { view };
 }
 
 /// 栈闭包不能随聚合值逃逸。只沿按值存储的字段递归，借用和堆所有者有独立的生命周期规则。
 public Bool contains_stack_callable(ir.Context& ctx, ir.Type t) {
-    if (callable_once(ctx, t) != null) { return true; }
+    if (callable_once(ctx, t) != null) { return owner(ctx, t) == null; }
     if aggregate.ArrayType.decode(ctx, t) is .some(array) { return contains_stack_callable(ctx, array.element); }
     _ size = if aggregate.product_size(ctx, t) is .some(n) { n }
         else if aggregate.sum_storage(ctx, t) != null { ctx.arguments(t).length - 1 } else { 0 };
@@ -174,7 +208,8 @@ public struct Interface: Copyable {
         _ erased = mem.element_type(ctx, self.environment)$.some();
         _ handle = if owned { mem.box_type(ctx, erased) }
             else { self.environment };
-        ir.Type[2] fields = [handle, methods];
+        // 拥有句柄内联两个方法地址，转移后不再依赖创建者的栈上函数表。
+        ir.Type[2] fields = [handle, if owned { self.table } else { methods }];
         return aggregate.record(ctx, symbol, fields[..]);
     }
 
@@ -230,14 +265,23 @@ public struct Interface: Copyable {
             && aggregate.element(ctx, t, 0) is .some(env) && mem.element_type(ctx, env) is .some(inner)
             else { return null; }
         _ identity = if mem.boxed(ctx, env) != null { ctx.scope(symbol) } else { symbol };
-        guard identity is .some(base) && mem.opaque_interface(ctx, inner, base) is .some(pointer)
+        _ raw = aggregate.element(ctx, t, 1)$.some();
+        ir.Type table;
+        if mem.Pointer.decode(ctx, raw) is .some(methods) && !methods.writable { table = methods.element; }
+        else if (mem.boxed(ctx, env) != null) { table = raw; }
+        else { return null; }
+        guard identity is .some(id) else { return null; }
+        _ name = ctx.symbol_name(id);
+        _ base = if string.equal(name, "builtin.SendFn") { ctx.intern_symbol(null, "builtin.Fn")$.some() }
+            else if string.equal(name, "builtin.SendFnOnce") { ctx.intern_symbol(null, "builtin.FnOnce")$.some() }
+            else { id };
+        guard mem.opaque_interface(ctx, inner, base) is .some(pointer)
             && func.is_pointer(ctx, pointer)
-            && aggregate.element(ctx, t, 1) is .some(raw) && mem.Pointer.decode(ctx, raw) is .some(methods)
-            && !methods.writable && aggregate.tuple_size(ctx, methods.element) == 2
-            && aggregate.element(ctx, methods.element, 0) is .some(target)
+            && aggregate.tuple_size(ctx, table) == 2
+            && aggregate.element(ctx, table, 0) is .some(target)
             && func.is_pointer(ctx, target) && func.component(ctx, target, 1) is .some(borrow)
             && (env == borrow || mem.boxed(ctx, env) == inner && mem.element_type(ctx, borrow) == inner)
-            && aggregate.element(ctx, methods.element, 1) is .some(drop) && func.is_pointer(ctx, drop)
+            && aggregate.element(ctx, table, 1) is .some(drop) && func.is_pointer(ctx, drop)
             && func.arity(ctx, drop) == 1 && !func.requires_unsafe(ctx, drop) && !func.is_async(ctx, drop)
             && func.component(ctx, drop, 0) is .some(unit) && ctx.is_dialect(ctx.dialect_of(unit), 0, "core.func")
             && string.equal(ctx.type_name(unit), "unit") && func.component(ctx, drop, 1) == borrow
@@ -249,7 +293,7 @@ public struct Interface: Copyable {
         for Int i in 0..func.arity(ctx, pointer) {
             if (func.component(ctx, target, i + 2) != func.component(ctx, pointer, i + 1)) { return null; }
         }
-        return Interface(environment = borrow, table = methods.element, pointer = pointer);
+        return Interface(environment = borrow, table = table, pointer = pointer);
     }
 }
 
