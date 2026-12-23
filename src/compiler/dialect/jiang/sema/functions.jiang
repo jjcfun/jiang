@@ -1177,6 +1177,10 @@ public struct FunctionPass: Copyable, Sendable {
         if (candidates.length == 1 && !candidates[0].observe(ctx, resolution, task.observe)) {
             throw Issue(location = input.location(op), code = "signature_unavailable");
         }
+        // detach 的结果由尾随闭包推导，省略域时不匹配普通泛型形参。
+        if (candidates.length == 1 && signatures.detach_entry(ctx, candidates[0].method)) {
+            return Call(target = .function(candidates[0]), root = root, input_offset = first);
+        }
         if (!constructor && candidates.length == 1 && candidates[0].generic == null && args.type_arguments == null) {
             return Call(target = .function(candidates[0]), root = root, input_offset = first);
         }
@@ -1677,7 +1681,7 @@ public struct FunctionPass: Copyable, Sendable {
     async ArgumentContext@Issue task_context(
         self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests, FunctionTask& task,
         ir.Body& input, ir.Operation op, ir.Body& out, list.ArrayList<ir.Value?>& values,
-        small.SmallVector<Binding>& locals, source.Arguments args
+        small.SmallVector<Binding>& locals, source.Arguments args, Bool detached = false
     ) {
         _ loc = input.location(op);
         _ count = input.input_count(op);
@@ -1689,18 +1693,22 @@ public struct FunctionPass: Copyable, Sendable {
                 throw Issue(location = loc, code = "task_initializer_requires_domain");
             }
         } else {
-            guard count == 2 && args.name(ctx, 0) is .some(label)
-                && string.equal(ctx.attribute_name(label), "domain") else {
+            _ valid = if args.name(ctx, 0) is .some(label) {
+                string.equal(ctx.attribute_name(label), "domain")
+            } else { detached };
+            guard count == 2 && valid else {
                 throw Issue(location = loc, code = "task_initializer_argument");
             }
             _ target = input.input(op, 0);
             if self.check_domain(ctx, requests, input, op, out, values, target) is .some(issue) { throw issue; }
             domain = values.get(target.index);
         }
-        _ hint = try self.expected(ctx, resolution, requests, task, input, op, out, values, locals)
-            catch issue { throw issue; };
         ir.Type? result! = null;
-        if hint is .some(t) { result = coroutines.task_result(ctx, t); }
+        if (!detached) {
+            _ hint = try self.expected(ctx, resolution, requests, task, input, op, out, values, locals)
+                catch issue { throw issue; };
+            if hint is .some(t) { result = coroutines.task_result(ctx, t); }
+        }
         if args.type_arguments is .some(types) {
             guard ctx.arguments(types).length == 1 && ctx.arguments(types)[0] is .attribute(attr) else {
                 throw Issue(location = loc, code = "generic_arg_arity_mismatch");
@@ -1714,10 +1722,6 @@ public struct FunctionPass: Copyable, Sendable {
         }
         ir.Type[1] outputs = [result ?? ctx.intern_type(coroutines.dialect(ctx), "inferred_result")];
         _ callback = closure.stack(ctx, func.pointer(ctx, outputs[..], asynchronous = func.asynchronous(ctx)), true);
-        _ detached = input.first_use(input.result(op)) == null;
-        if detached && domain is .some(value) && loan_types.referent(ctx, out.type_of(value)) != null {
-            throw Issue(location = loc, code = "borrowed_value_escape");
-        }
         return ArgumentContext(expected = callback, domain = domain, infer_result = result == null, detached = detached);
     }
 
@@ -1736,7 +1740,7 @@ public struct FunctionPass: Copyable, Sendable {
     ir.Value@Issue start_task(
         self, ir.Context& ctx, ir.Body& input, ir.Operation op, source.Arguments args,
         ir.Body&! out, ir.Block block, list.ArrayList<ir.Value?>& values,
-        signatures.Requests& requests, FunctionState&! state
+        signatures.Requests& requests, FunctionState&! state, Bool detached = false
     ) {
         _ loc = input.location(op);
         _ count = input.input_count(op);
@@ -1763,7 +1767,6 @@ public struct FunctionPass: Copyable, Sendable {
         if (coroutines.task_result(ctx, result) != null) {
             throw Issue(location = loc, code = "nested_task_not_allowed");
         }
-        _ detached = input.first_use(input.result(op)) == null;
         _ kind = if detached { self.tasks.detached } else { self.tasks.start };
         ir.Type[1] types = [if detached { self.unit_type } else { coroutines.task(ctx, result) }];
         _ start = ctx.specialize(kind, inputs.slice(), types[..]);
@@ -1989,6 +1992,10 @@ public struct FunctionPass: Copyable, Sendable {
             return ArgumentContext(expected = func.component(ctx, pointer, use.position + 1));
         }
         if target is .function(callee) {
+            if (signatures.detach_entry(ctx, callee.method)) {
+                if (args.trailing != use.position) { return ArgumentContext(); }
+                return self.task_context(ctx, resolution, requests, task, input, user, out, values, locals, args, true);
+            }
             _ offset = if call.root == null && !callee.method.initializes() { 0 } else { 1 };
             ir.Value? domain! = null;
             Int index! = use.position - call.input_offset;
@@ -2573,6 +2580,9 @@ public struct FunctionPass: Copyable, Sendable {
             return out.result(init_op);
         }
         guard target is .function(callee) else { throw Issue(location = loc, code = "callee_not_function"); }
+        if (signatures.detach_entry(ctx, callee.method)) {
+            return self.start_task(ctx, input, op, syntax_args, out, block, values, requests, task.state, true);
+        }
         if (!permitted && func.requires_unsafe(ctx, callee.signature)) {
             throw Issue(location = loc, code = "unsafe_call_requires_unsafe_context");
         }
@@ -3506,15 +3516,11 @@ public struct FunctionPass: Copyable, Sendable {
             }
         }
         _ returned = self.returned_once(ctx, input, op, t);
-        if (hint.detached == true || returned) && env.storage is .some(slot) {
+        if returned && env.storage is .some(slot) {
             _ payload = self.access.element(ctx, out, slot)$.some();
             requests.layouts().ensure(ctx, payload);
-            // 拥有任务的抽象位置不一定携带借用。实际来源由一次性环境的转移检查验证。
             for Int i in 0..aggregate.tuple_size(ctx, payload)$.some() {
                 _ field = aggregate.element(ctx, payload, i)$.some();
-                if (!returned && mem.boxed(ctx, field) != null && coroutines.handle_result(ctx, field) != null) {
-                    continue;
-                }
                 if (requests.layouts().width(field) != 0) {
                     throw Issue(location = loc, code = "borrowed_value_escape");
                 }
@@ -5300,7 +5306,11 @@ public struct FunctionPass: Copyable, Sendable {
             if input.first_use(input.result(op)) == null
                 && shapes.needs_cleanup(ctx, requests.symbols_view(), out.type_of(result), true)
                 && path is .some(end) {
-                self.discard(ctx, out, end, result, loc, scopes, locals.len());
+                // 无接收者的直接任务拥有匿名局部槽，寿命覆盖整个词法块。
+                if (coroutines.task_result(ctx, out.type_of(result)) != null) {
+                    _ slot = self.access.arrays.storage(ctx, out, end, result, out.type_of(result), loc);
+                    lifetime.own(slot, locals.len());
+                } else { self.discard(ctx, out, end, result, loc, scopes, locals.len()); }
             } else if kind != self.syntax.reference && mem.Slice.owned(ctx, out.type_of(result)) != null
                 && path is .some(current) && input.first_use(input.result(op)) is .some(edge)
                 && task.uses.modes.get(input.result(op).index) == .project_value

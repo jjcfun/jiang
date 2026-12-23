@@ -434,7 +434,9 @@ name        <- ident / "self"
   `coroutine.sync(domain) {}` 挂起当前 coroutine，结构化切换到目标 Domain，完成后回到原 Domain，不创建 Task。
 - `Task { ... }` / `Task(domain = domain) { ... }` 使用尾随 closure 创建直接 Task；
   `new Task { ... }` / `new Task(domain = domain) { ... }` 创建 owner Task。
-  单独成句的 `Task { ... };` 启动分离任务，不产生句柄。`new Task` 是分配表达式，不能独立成句。
+  单独成句的 `Task { ... };` 在当前词法块中创建结构化子任务。`new Task` 是分配表达式，不能独立成句。
+- `coroutine.detach { ... };` 独立启动任务，返回 `Void`，不产生句柄。异步函数可继承当前执行域。
+  同步函数必须指定域，写作 `coroutine.detach(D) { ... };` 或 `coroutine.detach(domain = D) { ... };`。
 - Task creation 是 eager 的。`Task` 返回地址固定的 `Task<T>`，`new Task` 返回可移动、非复制的
   `Task<T>^` owner。`task.await()` 和 `task.cancel_and_await()` 消费一次 result；`task.cancel()`
   只同步发布幂等取消请求，不消费 result，也不等待 Task 退出。旧的 `async call()`、

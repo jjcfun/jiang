@@ -242,8 +242,8 @@ drop、ABI、Layout 和 backend 在具体消费点使用实例读取视图。
 
 async source function 的普通 JIL body 只作为 coroutine pass 的输入，不直接生成源码形状的
 backend function。backend 生成 `_Resume(frame)` 和 `_Complete(context)`；普通隐式 await 直接把
-child frame 连接到 caller continuation。observed `Task { ... }` 显式 materialize `Task<T>`；
-直接作为语句使用的 Task initializer 生成 detached start。
+child frame 连接到 caller continuation。`Task { ... }` 产生直接 `Task<T>`。
+单独成句时编译器将其保存在当前词法块的匿名槽中。`coroutine.detach` 生成 detached start。
 
 所有非 external 的 async source 都进入同一套 resume lowering：standard `_Resume(frame)` 共享 frame
 state dispatch、suspend 边界和取消检查。confined 变体只改写已证明 executor-local 的协议操作，RTC
@@ -287,7 +287,7 @@ lambda receiver/env 是合成 local，而且未跨 suspend 的参数可能没有
 `jil.CoroutineFrameFreeRvalue`。LLVM 将二者分别降低为
 `__jiang_runtime_coroutine_frame_alloc(executor, size, alignment)` 和对应 free。它们与普通 Box
 alloc/free 分离，保证 coroutine placement policy 可以变化而不污染语言级 heap allocation。
-recursive backedge 和 detached Task initializer 复用同一 ABI。serial executor 的热路径使用无锁、
+recursive backedge 和 `coroutine.detach` 复用同一 ABI。serial executor 的热路径使用无锁、
 无原子的 executor-local size-class freelist；跨 executor 和 concurrent 路径使用 system provider
 隐藏的 ABA-safe shared pool，JIL 和 runtime 均不依赖平台原子队列的具体布局。
 

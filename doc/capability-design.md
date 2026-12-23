@@ -479,7 +479,7 @@ caller，因此适合“停止这一项工作后继续执行”的路径。
 
 直接 Task 是结构化子任务：未 `await()` 或 `cancel_and_await()` 的 Task 离开作用域时，
 编译器先向同一退出路径上的全部活跃 Task 请求取消，再逐个等待终态。需要 detached 执行时使用
-不形成 Task handle 的 standalone Task initializer；直接 Task 固定在创建它的 place 上，不支持
+不形成 Task handle 的 `coroutine.detach { ... };`。直接 Task 固定在创建它的 place 上，不支持
 `move()`、`forget()` 或重新赋值。
 
 当前实现在 coroutine entry 和自然 resume boundary 检查取消。挂起时不会从请求线程抢占

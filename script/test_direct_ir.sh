@@ -835,6 +835,12 @@ for spec in release:coroutine_task cancelled:coroutine_task scoped:task_exit_ord
 done
 grep -Fq __jiang_structured_active "$work/scoped.core"
 grep -Fq __jiang_structured_cancel "$work/siblings.core"
+# 无接收者的 Task 仍参加当前块的取消和等待。
+"$JIANGC" --dump-core --function anonymous -o "$work/anonymous.core" test/rebuild/check/coroutine_task.jiang
+for action in launch cancel wait; do
+  grep -Fq "__jiang_structured_$action" "$work/anonymous.core"
+done
+if grep -Eq '__jiang_structured_(release|prepare_detached)|<task_drop[.]' "$work/anonymous.core"; then exit 1; fi
 # 分离和堆任务都要生成独立存储和结果析构入口，拥有句柄释放不能变成等待。
 for spec in detached:coroutine_task run:task_owner_consumption; do
   dump="$work/${spec%%:*}-heap.core"

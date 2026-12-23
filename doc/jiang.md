@@ -1614,20 +1614,25 @@ callback 是普通同步 `Fn`，不能在持锁期间 `await`；它的返回值�
 `Mutex<T>` 是 `!Movable`，正常 `return`、`throw` 和 cleanup 都会通过内部 RAII lock 自动解锁。
 当前 Mutex 不提供 poison 状态；不可恢复的进程终止没有可供后续持锁者观察的恢复阶段。
 
-单独成句的 `Task { ... };` 启动匿名分离任务。调用者退出时不取消、不等待它。
-匿名任务没有可供等待的句柄，不能捕获局部借用。需要使用局部数据时，可以按值捕获。
-结果由任务在执行域内自行析构。`new Task` 仍是分配表达式，不能单独成句。
+单独成句的 `Task { ... };` 是当前词法块的结构化子任务。省略变量名不改变清理时机。
+退出时，编译器先向所有未消费的直接任务请求取消，再逐个等待，最后析构其余局部值。
+这也适用于结构体字段、元组和定长数组中的直接任务。在同步函数中，等待会阻塞调用者。
+
+需要独立启动且不保留句柄时，使用 `coroutine.detach`。它返回 `Void`，任务在执行域内自行析构结果。
+异步函数可省略执行域，同步函数必须显式指定。原先依赖匿名任务独立运行的代码应改用此入口。
 
 ```jiang
 async Void run() {
-    Task(domain = global_domain) { refresh_cache() };
-    Task<Void> other = Task { refresh_index() };
-    update_view();
+    Int key = 42;
+    Task { [ref key] => update_view(key$.get()) };
+    coroutine.detach(global_domain) { [key] => refresh_cache(key) };
 }
 ```
 
-这里 `refresh_cache` 可以在 `run` 返回后继续执行。`other` 是结构化子任务，
-退出时会收到取消请求并被等待。结构体字段、元组和定长数组里的直接任务也参与同一轮取消和等待。
+退出 `run` 时，第一项任务会在 `key` 销毁前结束。第二项任务按值捕获 `key`，可以继续运行。
+分离任务的捕获按实际借用来源检查。即使按值移动了结构体，内部也不能留有指向当前栈帧的引用。
+指向静态常量的引用，以及已经清空且没有其他借用来源的可选引用，可以传入分离任务。
+跨域捕获还须满足 `Sendable` 约束。需要保留可等待的拥有句柄时仍用 `new Task`。
 
 在 async 函数中只需要结构化切换 execution domain 时，继续使用 `coroutine.sync(Domain)`，不必创建临时
 Task：

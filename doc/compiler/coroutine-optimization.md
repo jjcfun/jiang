@@ -59,16 +59,15 @@ binding 由 compiler 生成独立 slot 和 type-erased descriptor，首次进入
 并返回可移动、非 Copyable 的 `Task<T>^` owner。TaskState 是 Task 的唯一内联字段，不存在独立
 control block。两种形态共享完成、等待与取消状态机：
 
-- 显式 Task 必须在父 coroutine 完成前完成。
+- 具名和匿名直接 Task 都必须在父 coroutine 完成前结束。
 - `await()` 正常消费 result；`cancel()` 只同步发布幂等取消请求，`cancel_and_await()` 请求取消并
   等待 Task 完成。result 只能被 `await()` 或 `cancel_and_await()` 消费一次。
-- 活跃 Task 到达 scope exit、return、throw 或父任务取消路径时，
+- 活跃直接 Task 到达 scope exit、return、throw 或父任务取消路径时，
   编译器先请求取消，再等待完成。
 - 同一退出路径有多个活跃 Task 时，先向全部 Task 发出取消，再逐个 join，不能串行执行
   `cancel + join`。
-- standalone `Task { ... };` 是显式 detached 入口。丢弃已绑定的直接 Task 不表达 detach；
-  丢弃 `Task<T>^`
-  owner 不阻塞、也不隐式取消，由 owner/coroutine 双方交接回收 heap Task。
+- `Task { ... };` 创建匿名直接任务。`coroutine.detach { ... };` 独立启动并返回 `Void`。
+- 丢弃 `Task<T>^` owner 不阻塞，也不隐式取消，由 owner/coroutine 双方交接回收 heap Task。
 - 禁止对 Task 使用 `forget`，否则结构化生命周期无法成立。
 
 因此父 frame 是所有 scoped Task storage 的合法 owner。父 cleanup 只有在所有子任务 join 后才能
@@ -230,7 +229,7 @@ storage，不需要再做事后 escape analysis；只有分配 benchmark 证明�
 
 ### Detached coroutine
 
-standalone Task initializer 没有结构化 parent owner：
+`coroutine.detach` 启动的任务没有结构化 parent owner。目标布局如下。
 
 - frame 使用 self-owned heap storage。
 - 不创建带 result/waiter 的完整 TaskState。
