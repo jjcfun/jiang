@@ -27,6 +27,7 @@ struct State: Copyable {
     Void* group!;
     Void* discard!;
     External external!;
+    Suspension pending!;
 }
 
 const Int running = 0;
@@ -91,6 +92,7 @@ Void* prepare(State*! state) {
     unsafe {
         for Int i in 0..19 { state[0].header[i] = 0; }
         state[0].group = null;
+        state[0].pending.ticket = 0;
         state[0].phase = running;
     }
     RawFn<steps.Step, Void*> callback = complete;
@@ -223,3 +225,159 @@ Void cancel(State*! state) {
 
 @link_symbol("__jiang_structured_active")
 Bool active() { !scheduler.cancellation_requested(thread.current_task()) }
+
+/// 第 7、8 号字与调度器的带标签取消目标约定一致。每个任务至多有一个活跃的叶挂起点。
+struct Suspension: Copyable {
+    Void* result;
+    steps.Step caller;
+    UInt ticket!;
+    Void* next!;
+    Int parked!;
+    Int completed!;
+    Void* environment!;
+    Void* handler!;
+    Void* drop!;
+}
+
+struct Claim: Copyable {
+    Void* task;
+    Void* result;
+}
+
+// 句柄可以被复制并在任务销毁后到达。仅在表中通过票号找活跃任务，绝不解引用旧句柄。
+// 锁内只链接和摘除记录或交接状态，不执行用户代码和调度操作。
+Int gate! = 0;
+UInt serial! = 0;
+UInt[16] buckets! = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+@life()
+atomic.Atomic<Int>& registry_lock() {
+    unsafe { gate$.mut_ptr()$.as(atomic.Atomic<Int>&) }
+}
+
+Void enter_registry() {
+    while (!registry_lock().compare_and_set(0, 1)) {}
+}
+
+Void release_handler(Void* environment, Void* drop) {
+    _ destroy = unsafe { drop$.as(RawFn<Void, Void*>) };
+    destroy(environment);
+    unsafe { environment$.as(UInt8*)$.dealloc(); }
+}
+
+steps.Step deliver(Void* task) {
+    unsafe {
+        _ state = task$.as(State*);
+        _ environment = state[0].pending.environment;
+        if (environment != null) { release_handler(environment, state[0].pending.drop); }
+        return state[0].pending.caller;
+    }
+}
+
+@link_symbol("__jiang_suspend_begin")
+UInt suspend_begin(Void* result, Void* context, Void* resume) {
+    _ task = thread.current_task();
+    assert(task != null);
+    RawFn<steps.Step, Void*> callback = deliver;
+    enter_registry();
+    serial += 1;
+    assert(serial != 0);
+    _ ticket = serial;
+    _ index = Int(ticket & 15);
+    unsafe {
+        _ owner! = task$.as(State*!);
+        _ executor = owner[0].wake.executor;
+        _ step = steps.Step(context = task, resume = callback$.as(Void*));
+        owner[0].wake = scheduler.Wake(executor = executor, step = step, task = task);
+        owner[0].pending = Suspension(result = result, caller = steps.Step(context = context, resume = resume),
+            ticket = ticket, next = buckets[index]$.as(Void*), parked = 0, completed = 0,
+            environment = null, handler = null, drop = null);
+        buckets[index] = task$.as(UInt);
+    }
+    registry_lock().set(0);
+    ticket
+}
+
+/// 摘链后只有获胜的调用者可以写结果。发布之前，挂起方不得释放帧。
+@link_symbol("__jiang_suspend_claim")
+Claim suspend_claim(UInt ticket) {
+    enter_registry();
+    _ index = Int(ticket & 15);
+    Void* previous! = null;
+    Void* task! = unsafe { buckets[index]$.as(Void*) };
+    unsafe {
+        while (task != null) {
+            _ owner = task$.as(State*);
+            if (owner[0].pending.ticket == ticket) { break; }
+            previous = task;
+            task = owner[0].pending.next;
+        }
+        if (task == null) {
+            registry_lock().set(0);
+            return Claim(task = null, result = null);
+        }
+        _ owner! = task$.as(State*!);
+        owner[0].pending.ticket = 0;
+        _ next = owner[0].pending.next;
+        if (previous == null) { buckets[index] = next$.as(UInt); }
+        else { previous$.as(State*!)[0].pending.next = next; }
+        scheduler.end_wait(task);
+        _ result = owner[0].pending.result;
+        registry_lock().set(0);
+        return Claim(task = task, result = result);
+    }
+}
+
+@link_symbol("__jiang_suspend_publish")
+Void suspend_publish(Void* task) {
+    enter_registry();
+    unsafe {
+        _ owner! = task$.as(State*!);
+        owner[0].pending.completed = 1;
+        _ parked = owner[0].pending.parked;
+        registry_lock().set(0);
+        if (parked == 1) { scheduler.request_step(task, owner[0].wake$.ptr()); }
+    }
+}
+
+/// 只接受当前注册期间的处理器。环境由恢复入口或被拒绝的注册负责释放。
+@link_symbol("__jiang_suspend_handler")
+Void suspend_handler(UInt ticket, Void* environment, Void* handler, Void* drop) {
+    _ task = thread.current_task();
+    if (task != null && ticket != 0) {
+        enter_registry();
+        unsafe {
+            _ owner! = task$.as(State*!);
+            if (owner[0].pending.ticket == ticket && owner[0].pending.handler == null
+                && owner[0].pending.parked == 0) {
+                owner[0].pending.environment = environment;
+                owner[0].pending.handler = handler;
+                owner[0].pending.drop = drop;
+                registry_lock().set(0);
+                return;
+            }
+        }
+        registry_lock().set(0);
+    }
+    release_handler(environment, drop);
+}
+
+@link_symbol("__jiang_suspend_park")
+steps.Step suspend_park(Void* context) {
+    _ task = thread.current_task();
+    enter_registry();
+    unsafe {
+        _ owner! = task$.as(State*!);
+        if (owner[0].pending.completed == 1) {
+            registry_lock().set(0);
+            return deliver(task);
+        }
+        owner[0].pending.parked = 1;
+        if (owner[0].pending.ticket != 0 && owner[0].pending.handler != null) {
+            scheduler.await_handler(task, owner[0].pending$.ptr()$.as(Void*));
+        }
+    }
+    registry_lock().set(0);
+    scheduler.suspend_task(task);
+    stop()
+}

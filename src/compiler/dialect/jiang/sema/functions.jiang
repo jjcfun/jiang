@@ -57,6 +57,7 @@ struct ArgumentContext: Copyable, Sendable {
     Bool infer_result = false;
     // 空值是普通闭包。任务闭包还须区分结构化绑定与独立启动。
     Bool? detached = null;
+    Bool handler = false;
 }
 
 struct Ranked: Copyable {
@@ -183,6 +184,7 @@ struct NestedFrame: Movable, Sendable {
     (ir.Type, ir.Value?, ir.Symbol?)? closure = null;
     Int? return_start = null;
     Bool task_body = false;
+    Bool handler = false;
     Bool crossing = false;
 }
 
@@ -654,6 +656,24 @@ public struct FunctionPass: Copyable, Sendable {
             _ use = storage_checks.StorageUse(owner = task.state.pending.owner, t = t, site = loc,
                 kind = .global_domain);
             task.state.pending.batch.requirements.items.add(use);
+        }
+        // 续体的零票号永不登记。仅匹配核心声明，不能给同名用户记录伪造初值。
+        if decl.method.evaluation == source.Evaluation.storage && input.block_count() == 0
+            && func.component(ctx, decl.signature, 0) is .some(t)
+            && aggregate.identity(ctx, t) is .some(key) && string.equal(ctx.symbol_name(key), "Continuation")
+            && ctx.intern_symbol(null, "<coroutine>") is .some(module)
+            && ctx.intern_symbol(module, "<types>") is .some(types)
+            && ctx.intern_symbol(types, "Continuation") == key {
+            _ loc = input.location(input.root());
+            ir.Type[0] none = [];
+            _ block = out.add_block(out.region(out.root(), 0), none[..]);
+            ir.Type[1] fields = [aggregate.element(ctx, t, 0)$.some()];
+            ir.Value[1] zero = [self.numbers.constant(ctx, out, block, fields[0], 0, loc)];
+            ir.Type[1] inputs = [t];
+            _ pack = ctx.specialize(self.access.constructors.pack, fields[..], inputs[..]);
+            ir.Value[1] args = [out.result(out.append(ctx, block, pack, zero[..], loc))];
+            out.append(ctx, block, ctx.specialize(self.ret, inputs[..], none[..]), args[..], loc);
+            return null;
         }
         // 省略初值时只为具有明确零值的标量生成初值，不能伪造借用或所有者。
         if (decl.method.evaluation == source.Evaluation.storage && input.block_count() == 0) {
@@ -1936,13 +1956,16 @@ public struct FunctionPass: Copyable, Sendable {
             } else { index += offset; }
             if (index >= callee.method.inputs.length) { return ArgumentContext(); }
             _ t = func.component(ctx, callee.signature, index + 1)$.some();
-            if (callee.generic == null) { return ArgumentContext(expected = t, domain = domain); }
+            _ handler = if callee.method.form == .prototype && string.equal(ctx.attribute_name(callee.method.name),
+                "on_cancel") && func.symbol(ctx, callee.signature) is .some(symbol)
+                && requests.symbols_view().header(symbol) is .some(header) { header.intrinsic() } else { false };
+            if (callee.generic == null) { return ArgumentContext(expected = t, domain = domain, handler = handler); }
             guard call.binding is .some(binding) else {
                 if (domain != null) { return ArgumentContext(expected = t, domain = domain, infer_result = true); }
                 return ArgumentContext();
             }
             _ expected = applications.bound_type(ctx, requests.layouts(), binding, t);
-            return ArgumentContext(expected = expected, domain = domain);
+            return ArgumentContext(expected = expected, domain = domain, handler = handler);
         }
         if target is .variant(t, item) {
             guard item.position(ctx, args, use.position) is .some(index)
@@ -3210,7 +3233,8 @@ public struct FunctionPass: Copyable, Sendable {
     /// 栈环境由创建者持有。无捕获时借用函数表作为空环境。
     ir.Value stack_lambda(
         self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Operation op, FunctionTask&! task,
-        ir.Type t, closure.Interface abi, ir.Value entry, ir.Value? payload, Bool scheduled, ir.Location loc
+        ir.Type t, closure.Interface abi, ir.Value entry, ir.Value? payload, Bool scheduled, Bool handler,
+        ir.Location loc
     ) {
         _ owner = task.state.pending.source();
         _ symbol = signatures.Requests.nested_symbol(ctx, owner, op, "<lambda_drop.");
@@ -3222,7 +3246,8 @@ public struct FunctionPass: Copyable, Sendable {
         _ start = body.add_block(region, env[..]);
         _ scopes! = list.ArrayList<place.Scope>();
         // 任务入口必定接管一次性环境，不能再按未调用闭包释放其中的拥有句柄。
-        if !scheduled && payload is .some(storage) && closure.callable_once(ctx, t) == true {
+        // 取消注册接管环境，处理器本身仍按普通 Fn 借用，完成后由运行库调用析构入口。
+        if !scheduled && payload is .some(storage) && (handler || closure.callable_once(ctx, t) == true) {
             _ concrete = self.access.element(ctx, out, storage)$.some();
             _ address = environment.Environment.unpack(ctx, self.access, self.retype, body$.mut_ref(),
                 start, concrete, loc);
@@ -3292,7 +3317,9 @@ public struct FunctionPass: Copyable, Sendable {
             entry_pointer = aggregate.element(ctx, abi.table, 0)$.some();
             types.add(abi.environment);
             if env.build(ctx, self.syntax$.ref(), self.access, requests, input, op, out, block,
-                locals.slice(), task.state.pending$.mut_ref(), crossing, once) is .some(issue) { throw issue; }
+                locals.slice(), task.state.pending$.mut_ref(), crossing, once, hint.handler) is .some(issue) {
+                throw issue;
+            }
         }
         if hint.detached == true && env.storage is .some(slot) {
             _ payload = self.access.element(ctx, out, slot)$.some();
@@ -3341,10 +3368,10 @@ public struct FunctionPass: Copyable, Sendable {
         }
         Int? mark = if hint.infer_result { task.state.returns.len() } else { null };
         return NestedFrame(body = body, bindings = bindings, closure = (t, env.storage, domain),
-            return_start = mark, task_body = hint.detached != null, crossing = transfer_result);
+            return_start = mark, task_body = hint.detached != null, handler = hint.handler, crossing = transfer_result);
     }
 
-    async (ir.Attribute, ir.Type, ir.Value?, Bool)@Issue lower_lambda(
+    async (ir.Attribute, ir.Type, ir.Value?, Bool, Bool)@Issue lower_lambda(
         self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests,
         ir.Body& input, ir.Operation op, list.ArrayList<ir.Value?>&! values, FunctionTask&! task,
         ir.Body&! out, ir.Block block, small.SmallVector<Binding>& locals, ArgumentContext hint
@@ -3398,7 +3425,7 @@ public struct FunctionPass: Copyable, Sendable {
         _ actual = frame.body.attrs(frame.body.root())[0];
         task.state.definitions.add(NestedFunction(initializer = false, body = frame.body$.move(),
             scopes = frame.scopes$.move()));
-        return (actual, result, info[1], frame.task_body);
+        return (actual, result, info[1], frame.task_body, frame.handler);
     }
 
     /// 任务方法自行决定是借用还是消费。投影和临时返回值都必须保留拥有句柄。
@@ -3710,10 +3737,11 @@ public struct FunctionPass: Copyable, Sendable {
                         throw task.state.ascend(issue, op, block, scope_base, initializer,
                             lifetime$.mut_ref());
                     };
-                if lambda[2] is .some(slot) { lifetime.own(slot, locals.len()); }
+                if !lambda[4] && lambda[2] is .some(slot) { lifetime.own(slot, locals.len()); }
                 _ entry = self.emit_address(ctx, out, block, lambda[0], loc);
                 _ value = if closure.Interface.decode(ctx, lambda[1]) is .some(abi) {
-                    self.stack_lambda(ctx, out, block, op, task, lambda[1], abi, entry, lambda[2], lambda[3], loc)
+                    self.stack_lambda(ctx, out, block, op, task, lambda[1], abi, entry, lambda[2], lambda[3],
+                        lambda[4], loc)
                 } else { entry };
                 values.set(input.result(op).index, value);
                 continue;

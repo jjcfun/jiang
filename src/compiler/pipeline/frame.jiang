@@ -507,17 +507,20 @@ ir.Attribute external_signature(convert.Pipeline& p, ir.Attribute logical) {
     return func.physical(ctx, logical, p.source.unit_type, args.slice());
 }
 
-/// 直接调用与取址都先经过普通异步入口。结果地址指向调用者帧内的有效载荷，直到回调才读取。
-Bool external_adapter(
-    convert.Pipeline& p, ir.Body&! source, ir.Operation op, list.ArrayList<ir.Body>&! helpers
+/// 外部异步函数和内建挂起共用结果槽和恢复入口。注册闭包在返回驱动循环前同步调用。
+Bool suspend_adapter(
+    convert.Pipeline& p, ir.Body&! source, ir.Operation op, list.ArrayList<ir.Body>&! helpers,
+    Bool registration
 ) {
     _ ctx = p.ctx$.ref();
-    guard runtime_entry(p, "__jiang_structured_external_begin") is .some(begin)
-        && runtime_entry(p, "__jiang_structured_external_park") is .some(park) else { return false; }
+    UInt8[]& start = if registration { "__jiang_suspend_begin" } else { "__jiang_structured_external_begin" };
+    UInt8[]& finish = if registration { "__jiang_suspend_park" } else { "__jiang_structured_external_park" };
+    guard runtime_entry(p, start) is .some(begin) && runtime_entry(p, finish) is .some(park) else { return false; }
     _ original = source.attrs(op)[0];
     _ result = func.component(ctx, original, 0)$.some();
     _ owner = func.symbol(ctx, source.attrs(source.root())[0])$.some();
-    _ name = sema.signatures.Requests.nested_symbol(ctx, owner, op, "<external.");
+    UInt8[]& prefix = if registration { "<suspend." } else { "<external." };
+    _ name = sema.signatures.Requests.nested_symbol(ctx, owner, op, prefix);
     _ args! = list.ArrayList<ir.Type>();
     for Int i in 0..func.arity(ctx, original) { args.add(func.component(ctx, original, i + 1)$.some()); }
     _ logical = func.signature(ctx, name, result, args.slice(), func.requires_unsafe(ctx, original),
@@ -531,25 +534,130 @@ Bool external_adapter(
     inputs.add(continuation(p, result));
     for t in args.slice() { inputs.add(t); }
     _ region = body.region(body.root(), 0);
-    _ block = body.add_block(region, inputs.slice());
-    _ caller = body.argument(block, 0);
-    _ slot = p.extract(body$.mut_ref(), block, caller, 0, loc);
+    _ entry = body.add_block(region, inputs.slice());
+    _ caller = body.argument(entry, 0);
+    _ slot = p.extract(body$.mut_ref(), entry, caller, 0, loc);
+    _ context = p.extract(body$.mut_ref(), entry, caller, 1, loc);
+    _ resume = p.extract(body$.mut_ref(), entry, caller, 2, loc);
+    _ block! = entry;
+    if registration {
+        guard runtime_entry(p, "__jiang_structured_active") is .some(active) else { return false; }
+        ir.Value[0] none = [];
+        _ test = runtime_call(p, body$.mut_ref(), entry, active, none[..], loc);
+        _ paths = flow.Split.create(p, body$.mut_ref(), entry, test, loc);
+        _ t = p.optional(result);
+        ir.Value[2] write = [slot, p.wrap(body$.mut_ref(), paths.no, t, null, loc)];
+        _ store = p.store(body.type_of(slot), t);
+        body.append(ctx, paths.no, store, write[..], loc);
+        ir.Value[1] cancelled = [step(p, body$.mut_ref(), paths.no, context, resume, loc)];
+        body.append(ctx, paths.no, p.ret(step_type(p)), cancelled[..], loc);
+        block = paths.yes;
+    }
     _ payload = p.init_variant(body$.mut_ref(), block, slot, 1, 1, loc);
     _ dest = p.field_address(body$.mut_ref(), block, payload, 0, loc);
     _ address = p.unary(body$.mut_ref(), block, p.memory.pointer, dest, p.pointer_type(result, true), loc);
-    _ context = p.extract(body$.mut_ref(), block, caller, 1, loc);
-    _ resume = p.extract(body$.mut_ref(), block, caller, 2, loc);
     ir.Value[3] fields = [address, context, resume];
     _ record = runtime_call(p, body$.mut_ref(), block, begin, fields[..], loc);
-    _ values! = list.ArrayList<ir.Value>();
-    for Int i in 0..args.len() { values.add(body.argument(block, i + 1)); }
-    values.add(record);
-    runtime_call(p, body$.mut_ref(), block, external_signature(p, original), values.slice(), loc);
+    if registration {
+        _ closure = body.argument(entry, 1);
+        guard sema.captures.Interface.decode(ctx, body.type_of(closure)) is .some(abi)
+            && func.component(ctx, abi.pointer, 1) is .some(handle) else { return false; }
+        ir.Value[1] ticket = [record];
+        _ value = p.pack(body$.mut_ref(), block, handle, ticket[..], loc);
+        _ method = p.access_ops().closure_method(ctx, body$.mut_ref(), block, closure, abi.table, 0, loc);
+        ir.Value[3] call = [method, p.extract(body$.mut_ref(), block, closure, 0, loc), value];
+        p.indirect(body$.mut_ref(), block, call[..], loc);
+    } else {
+        _ values! = list.ArrayList<ir.Value>();
+        for Int i in 0..args.len() { values.add(body.argument(block, i + 1)); }
+        values.add(record);
+        runtime_call(p, body$.mut_ref(), block, external_signature(p, original), values.slice(), loc);
+    }
     _ callback = p.function_address(body$.mut_ref(), block, func.pointer_from_signature(ctx, park), park, loc);
     ir.Value[1] output = [step(p, body$.mut_ref(), block, context, callback, loc)];
     body.append(ctx, block, p.ret(step_type(p)), output[..], loc);
     helpers.add(body);
     return true;
+}
+
+public Bool continuation_method(ir.Context& ctx, ir.Attribute signature, sema.applications.Bindings& bindings) {
+    guard func.symbol(ctx, signature) is .some(symbol)
+        && bindings.names.origin(ctx, symbol) is .some(header) && header.intrinsic()
+        && header.method.container is .some(owner) else { return false; }
+    return string.equal(ctx.attribute_name(owner), "Continuation");
+}
+
+/// 处理器返回时注册栈已失效。复制具体捕获元组，只保存方法入口，不保留栈上函数表。
+Bool bind_handler(convert.Pipeline& p, ir.Body&! body, ir.Operation op, ir.Value ticket, ir.Block block) {
+    _ ctx = p.ctx$.ref();
+    _ loc = body.location(op);
+    _ closure = body.input(op, 1);
+    guard runtime_entry(p, "__jiang_suspend_handler") is .some(register)
+        && sema.captures.Interface.decode(ctx, body.type_of(closure)) is .some(abi)
+        && body.definition(closure) is .result(pack, _)
+        && body.definition(body.input(pack, 0)) is .result(cast, _) && ctx.prototype(body.name(cast)) == p.retype
+        && body.definition(body.input(cast, 0)) is .result(loan, _) && ctx.prototype(body.name(loan)) == p.borrow
+        else { return false; }
+    _ slot = body.input(loan, 0);
+    _ t = p.element(body.type_of(slot))$.some();
+    _ one = p.constant(body, block, p.word, 1, loc);
+    _ ptr = p.unary(body, block, p.memory.buffer_alloc, one, p.pointer_type(t, true), loc);
+    _ zero = p.constant(body, block, p.word, 0, loc);
+    _ dest = p.index_address(body, block, ptr, zero, loc);
+    ir.Value[2] fields = [dest, p.unary(body, block, p.memory.load, slot, t, loc)];
+    body.append(ctx, block, p.store(body.type_of(dest), t), fields[..], loc);
+    _ method = p.access_ops().closure_method(ctx, body, block, closure, abi.table, 0, loc);
+    _ drop = p.access_ops().closure_method(ctx, body, block, closure, abi.table, 1, loc);
+    ir.Value[4] args = [ticket, ptr, method, drop];
+    runtime_call(p, body, block, register, args[..], loc);
+    return true;
+}
+
+/// 只有摘取登记记录的一方写入结果。重复恢复仍然消费实参，走普通析构路径。
+Bool bind_continuation(
+    convert.Pipeline& p, ir.Body&! body, ir.Operation op, sema.applications.Bindings& bindings
+) {
+    _ ctx = p.ctx$.ref();
+    _ loc = body.location(op);
+    _ block! = body.parent_block(op)$.some();
+    _ tail = body.detach_before(op);
+    _ slot = p.dereference(body, block, body.input(op, 0), loc);
+    _ field = p.field_address(body, block, slot, 0, loc);
+    _ ticket = p.unary(body, block, p.memory.load, field, p.element(body.type_of(field))$.some(), loc);
+    _ value = body.input(op, 1);
+    _ t = body.type_of(value);
+    _ symbol = func.symbol(ctx, body.attrs(op)[0])$.some();
+    _ method = bindings.names.origin(ctx, symbol)$.some().method;
+    if string.equal(ctx.attribute_name(method.name), "on_cancel") {
+        if (!bind_handler(p, body, op, ticket, block)) { return false; }
+    } else {
+        guard runtime_entry(p, "__jiang_suspend_claim") is .some(claim)
+            && runtime_entry(p, "__jiang_suspend_publish") is .some(publish) else { return false; }
+        ir.Value[1] args = [ticket];
+        _ record = runtime_call(p, body, block, claim, args[..], loc);
+        _ task = p.extract(body, block, record, 0, loc);
+        _ empty = p.null_pointer(body, block, body.type_of(task), loc);
+        _ won = p.pointer_equal(body, block, task, empty, true, loc);
+        _ paths = flow.Split.create(p, body, block, won, loc);
+        _ raw = p.extract(body, paths.yes, record, 1, loc);
+        _ ptr = p.unary(body, paths.yes, p.memory.view, raw, p.pointer_type(t, true), loc);
+        _ zero = p.constant(body, paths.yes, p.word, 0, loc);
+        _ dest = p.index_address(body, paths.yes, ptr, zero, loc);
+        ir.Value[2] fields = [dest, value];
+        body.append(ctx, paths.yes, p.store(body.type_of(dest), t), fields[..], loc);
+        ir.Value[1] notify = [task];
+        runtime_call(p, body, paths.yes, publish, notify[..], loc);
+        ir.Value[1] input = [value];
+        _ local = body.result(body.append(ctx, paths.no, p.allocate(t, false), input[..], loc));
+        _ done = cleanup.release_owner(p, bindings, body, paths.no, local, loc);
+        ir.Type[0] none = [];
+        block = body.add_block(body.parent_region(block), none[..]);
+        p.jump(body, paths.yes, block, loc);
+        p.jump(body, done, block, loc);
+    }
+    _ result = p.unit(body, block, loc);
+    body.append_suffix(block, tail);
+    return body.replace_uses(body.result(op), result);
 }
 
 /// 直接任务使用父帧地址。堆任务保留公开拥有类型，避免影响传参、聚合和返回约定。
@@ -566,10 +674,20 @@ public Bool bind_tasks(
     for Int i in 1..body.operation_count() {
         _ op = body.operation(i);
         _ kind = ctx.prototype(body.name(op));
-        if (kind == p.source.call || kind == p.source.address_of) && func.is_async(ctx, body.attrs(op)[0])
-            && func.linkage(ctx, body.attrs(op)[0]) != null {
-            if (!external_adapter(p, body, op, helpers)) { return false; }
+        if kind == p.source.call && continuation_method(ctx, body.attrs(op)[0], bindings) {
+            work.add(i);
             continue;
+        }
+        if (kind == p.source.call || kind == p.source.address_of) && func.is_async(ctx, body.attrs(op)[0]) {
+            _ signature = body.attrs(op)[0];
+            _ registration = if func.symbol(ctx, signature) is .some(symbol)
+                && bindings.names.origin(ctx, symbol) is .some(header) && header.intrinsic() {
+                header.method.matches_function(ctx, "coroutine_suspend")
+            } else { false };
+            if (registration || func.linkage(ctx, signature) != null) {
+                if (!suspend_adapter(p, body, op, helpers, registration)) { return false; }
+                continue;
+            }
         }
         if kind == effects.take && mem.boxed(ctx, body.type_of(body.result(op))) is .some(task)
             && coroutines.task_result(ctx, task) != null
@@ -642,6 +760,8 @@ public Bool bind_tasks(
             ir.Value[1] args = [p.unary(body, block, p.memory.pointer, slot, p.pointer_type(p.word, true), loc)];
             runtime_call(p, body, block, release, args[..], loc);
             body.append_suffix(block, tail);
+        } else if (kind == p.source.call && continuation_method(ctx, body.attrs(op)[0], bindings)) {
+            if (!bind_continuation(p, body, op, bindings)) { return false; }
         } else if (kind == p.source.call) {
             _ blocking = if body.next(op) is .some(edge) { body.name(edge) != p.control.suspend } else { true };
             if (!launch(p, body, op, prepare$.some(), submit$.some(), blocking, bindings, helpers)) { return false; }

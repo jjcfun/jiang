@@ -868,12 +868,15 @@ for stage in core llvm; do
   "$JIANGC" --dump-"$stage" --function exercise -o "$work/external.$stage" test/rebuild/run/task_external.jiang
   test "$(grep -c __jiang_structured_external_begin "$work/external.$stage")" -eq 2
   test "$(grep -c __jiang_structured_external_park "$work/external.$stage")" -eq 2
+  # 注册和交权都必须存在。立即恢复也须先认领再发布，不能留下未降级的内建调用。
+  "$JIANGC" --dump-"$stage" --function read -o "$work/suspend.$stage" test/rebuild/check/coroutine_intrinsic_forward.jiang
+  for action in begin park claim publish; do
+    test "$(grep -c "__jiang_suspend_$action" "$work/suspend.$stage")" -eq 1
+  done
+  "$JIANGC" --dump-"$stage" --function wait_for_cancel -o "$work/handler.$stage" \
+    test/rebuild/run/task_suspend_cancel.jiang
+  test "$(grep -c __jiang_suspend_handler "$work/handler.$stage")" -eq 1
 done
-# 内建 suspend 的注册闭包尚未接入，失败不能留下半份转储。
-if "$JIANGC" --dump-core --function read test/rebuild/check/coroutine_intrinsic_forward.jiang \
-    >"$work/rejected" 2>"$work/blocked"; then exit 1; fi
-test ! -s "$work/rejected"
-grep -Fxq unsupported_builtin_lowering "$work/blocked"
 # 退出时全部直接任务先收到取消，再逐个收尾，最后才可以析构共同作用域内的值。
 "$JIANGC" --dump-sema --function pair -o "$work/children.sema" test/rebuild/check/task_exit_order.jiang
 awk '

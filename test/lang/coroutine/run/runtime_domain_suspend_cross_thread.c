@@ -1,19 +1,22 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
-#include <unistd.h>
+#include <sched.h>
 
 typedef void (*resume_callback)(intptr_t);
 
 static _Atomic int64_t enqueue_count;
 static _Atomic int64_t destroy_count;
+static _Atomic int registration_returned;
 static intptr_t resume_context;
 static resume_callback resume_function;
 static pthread_t resume_thread;
 
 static void *resume_from_worker(void *opaque) {
     (void)opaque;
-    usleep(1000);
+    while (!atomic_load_explicit(&registration_returned, memory_order_acquire)) {
+        sched_yield();
+    }
     resume_function(resume_context);
     return 0;
 }
@@ -29,6 +32,10 @@ void runtime_cross_thread_submit(
 
 void runtime_cross_thread_join(void) {
     pthread_join(resume_thread, 0);
+}
+
+void runtime_cross_thread_finish_job(void) {
+    atomic_store_explicit(&registration_returned, 1, memory_order_release);
 }
 
 void runtime_cross_thread_record_enqueue(void) {
