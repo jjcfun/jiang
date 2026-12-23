@@ -1484,8 +1484,12 @@ Task creation 是 eager 的。`Task { ... }` 创建地址固定的直接 `Task<T
 - `await()` 消费一次 result；第二个可能消费同一 result 的源码位置会被诊断。
 - `cancel()` 同步、幂等地发布取消请求，不等待、不消费 result；取消后仍可 `await()`。
 - `cancel_and_await()` 发布取消请求并异步等待目标退出，消费 result ownership，但不取消 caller。
-- 直接 Task 离开作用域前若仍活跃，compiler 先向同一路径的全部 child 发布取消，再逐个等待
-  结束。`Task<T>^` owner 析构不阻塞、也不隐式取消，由 owner/coroutine 双方交接完成最终回收。
+- `Task { work() };` 等价于在当前词法块绑定一个匿名的直接 Task。分号不结束任务的寿命。
+  离开作用域时，编译器先向本次退出涉及的全部活跃直接任务发布取消，再逐个等待结束，最后析构其余局部值。
+  具名、匿名及嵌套 struct、tuple、定长数组中的直接任务遵守相同顺序。已消费的任务不重复等待。
+  异步调用者挂起等待，同步调用者阻塞等待。
+- `new Task` 仍是分配表达式，不允许作为独立语句。`Task<T>^` owner 析构不阻塞、也不隐式取消，
+  由 owner/coroutine 双方交接完成最终回收。
 
 取消是协作式的：resume/suspend boundary 会观察请求，长时间不挂起的 async 代码可调用
 `coroutine.check_cancelled()` 建立显式检查点。普通 `await()` 发现 child 已取消且没有 result

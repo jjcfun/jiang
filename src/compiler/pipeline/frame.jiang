@@ -388,12 +388,11 @@ Bool launch(
     ir.Value[0] none = [];
     guard select_domain(p, body, op, submit, null, helpers, bindings) is .some(domain, executor)
         else { return false; }
-    _ detached = ctx.prototype(body.name(op)) == p.tasks.detached;
     _ raw = func.component(ctx, submit, 6)$.some();
     _ discard! = p.null_pointer(body, block, raw, loc);
     _ env! = p.extract(body, block, closure, 0, loc);
     ir.Value storage!;
-    if (detached || box != null) {
+    if (box != null) {
         guard heap_storage(p, body, block, closure, layout, abi, loc) is .some(base, environment)
             else { return false; }
         storage = base;
@@ -410,8 +409,9 @@ Bool launch(
     _ resume = p.extract(body, block, first, 1, loc);
     _ flag = p.constant(body, block, p.flag, if sync { 1 } else { 0 }, loc);
     _ target = p.constant(body, block, p.word, UInt64(domain), loc);
-    _ independent = p.constant(body, block, p.flag, if detached { 1 } else { 0 }, loc);
-    ir.Value[8] args = [state, context, resume, flag, target, discard, independent, executor];
+    _ blocking = box == null && !sync && !func.is_async(ctx, func.logical(ctx, body.attrs(body.root())[0]));
+    _ join = p.constant(body, block, p.flag, if blocking { 1 } else { 0 }, loc);
+    ir.Value[8] args = [state, context, resume, flag, target, discard, join, executor];
     runtime_call(p, body, block, submit, args[..], loc);
     if sync {
         // 同步入口已消费 FnOnce，正常和取消路径均由入口清理快照。
@@ -424,11 +424,6 @@ Bool launch(
         ir.Value[1] read = [field];
         ir.Attribute[0] attrs = [];
         return body.refine(ctx, op, ctx.specialize(p.memory.load, inputs[..], outputs[..]), read[..], attrs[..]);
-    }
-    if detached {
-        _ unit = p.unit(body, block, loc);
-        body.append_suffix(block, tail);
-        return body.replace_uses(body.result(op), unit);
     }
     _ value = p.unary(body, block, p.memory.pointer, storage, p.pointer_type(layout, true), loc);
     if (ctx.prototype(body.name(op)) == p.source.call) {
@@ -673,6 +668,8 @@ public Bool bind_tasks(
     _ work! = list.ArrayList<Int>();
     ir.Attribute? prepare! = null;
     ir.Attribute? submit! = null;
+    // bind_caller 已替换异步入口的物理签名，等待方式仍由原函数效果决定。
+    _ sync_scope = !func.is_async(ctx, func.logical(ctx, body.attrs(body.root())[0]));
     Bool waits! = false;
     _ effects = p.loan_ops().effects;
     for Int i in 1..body.operation_count() {
@@ -716,16 +713,17 @@ public Bool bind_tasks(
             _ t = body.type_of(body.input(op, 0));
             if (coroutines.handle_result(ctx, t) == null) { return false; }
             if (mem.boxed(ctx, t) != null) { continue; }
+            if (kind == p.tasks.join && sync_scope) { work.add(i); }
             waits = true;
             continue;
         }
-        if (!sync && kind != p.tasks.start && kind != p.tasks.detached) { return false; }
+        if (!sync && kind != p.tasks.start) { return false; }
         if (prepare == null) {
             prepare = runtime_entry(p, "__jiang_structured_prepare");
             submit = runtime_entry(p, "__jiang_structured_launch");
             if (prepare == null || submit == null) { return false; }
         }
-        if (sync || kind == p.tasks.detached || owner_box(p, body, op) != null) { work.add(i); continue; }
+        if (sync || owner_box(p, body, op) != null) { work.add(i); continue; }
         _ t = body.type_of(body.result(op));
         _ box = mem.box_type(ctx, t);
         replacements.add(.type_ref(box, box));
@@ -773,6 +771,19 @@ public Bool bind_tasks(
             _ blocking = if body.next(op) is .some(edge) { body.name(edge) != p.control.suspend } else { true };
             if (!launch(p, body, op, prepare$.some(), submit$.some(), blocking, bindings, helpers)) { return false; }
             if (blocking) { continue; }
+        } else if (kind == p.tasks.join) {
+            guard runtime_entry(p, "__jiang_structured_join_blocking") is .some(join) else { return false; }
+            _ block = body.parent_block(op)$.some();
+            _ loc = body.location(op);
+            _ tail = body.detach_before(op);
+            _ handle = body.input(op, 0);
+            ir.Value[1] args = [raw_handle(p, body, block, handle, loc)];
+            runtime_call(p, body, block, join, args[..], loc);
+            _ zero = p.constant(body, block, p.word, 0, loc);
+            _ storage = p.index_address(body, block, handle, zero, loc);
+            _ outcome = p.field_address(body, block, storage, 1, loc);
+            _ end = drop_outcome(p, body, block, outcome, bindings, loc);
+            body.append_suffix(end, tail);
         } else if (kind == p.checkpoint) {
             if (!bind_poll(p, body, op)) { return false; }
         } else if (kind == p.tasks.cancel || kind == p.tasks.release_owner) {
@@ -951,25 +962,33 @@ public Bool bind(
 }
 
 /// 退出等待和显式取消等待都丢弃已交付的结果。退出等待不能打断剩余清理。
-Void discard_result(
-    convert.Pipeline& p, ir.Body&! body, ir.Block checked, ir.Operation edge, ir.Value outcome,
-    sema.applications.Bindings& bindings
+ir.Block drop_outcome(
+    convert.Pipeline& p, ir.Body&! body, ir.Block checked, ir.Value outcome,
+    sema.applications.Bindings& bindings, ir.Location loc
 ) {
-    _ loc = body.location(edge);
     _ present = p.discriminant(body, checked, outcome, loc);
     _ paths = flow.Split.create(p, body, checked, present, loc);
     _ field = p.access_ops().unwrap(p.ctx$.ref(), body, paths.yes, outcome, loc);
     _ end = cleanup.release_owner(p, bindings, body, paths.yes, field, loc);
     p.jump(body, end, paths.no, loc);
+    return paths.no;
+}
+
+Void discard_result(
+    convert.Pipeline& p, ir.Body&! body, ir.Block checked, ir.Operation edge, ir.Value outcome,
+    sema.applications.Bindings& bindings
+) {
+    _ loc = body.location(edge);
+    _ done = drop_outcome(p, body, checked, outcome, bindings, loc);
     _ dest = body.successor(edge, 0);
-    if (body.name(edge) == p.control.cleanup) { p.jump(body, paths.no, dest, loc); return; }
-    _ unit = p.unit(body, paths.no, loc);
+    if (body.name(edge) == p.control.cleanup) { p.jump(body, done, dest, loc); return; }
+    _ unit = p.unit(body, done, loc);
     ir.Value[0] none = [];
     _ active = runtime_entry(p, "__jiang_structured_active")$.some();
-    _ test = runtime_call(p, body, paths.no, active, none[..], loc);
+    _ test = runtime_call(p, body, done, active, none[..], loc);
     ir.Value[2] args = [test, unit];
     ir.Block[2] targets = [dest, body.successor(edge, 1)];
-    body.append(p.ctx$.ref(), paths.no, p.branches.cond_br, args[..], loc, targets[..]);
+    body.append(p.ctx$.ref(), done, p.branches.cond_br, args[..], loc, targets[..]);
 }
 
 /// 普通等待遇到空结果时进入父任务清理。父任务取消时也要回收已经交付的载荷。

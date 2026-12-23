@@ -27,3 +27,10 @@ void sibling_drop(int64_t bit) {
 }
 
 int64_t sibling_result(void) { return atomic_load(&dropped) == 7 ? 42 : 1; }
+
+void sibling_reset(void) {
+    if (sibling_result() != 42) abort();
+    atomic_store(&ready, 0);
+    atomic_store(&dropping, 0);
+    atomic_store(&dropped, 0);
+}
