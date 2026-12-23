@@ -835,20 +835,17 @@ for spec in release:coroutine_task cancelled:coroutine_task scoped:task_exit_ord
 done
 grep -Fq __jiang_structured_active "$work/scoped.core"
 grep -Fq __jiang_structured_cancel "$work/siblings.core"
-# 匿名直接任务跟随作用域取消和等待，堆任务由拥有者释放。
-"$JIANGC" --dump-core --function anonymous -o "$work/anonymous.core" test/rebuild/check/coroutine_task.jiang
-for action in launch cancel wait; do
-  grep -Fq "__jiang_structured_$action" "$work/anonymous.core"
-done
-if grep -Eq '__jiang_structured_release|<task_drop[.]' "$work/anonymous.core"; then exit 1; fi
-dump="$work/run-heap.core"
-"$JIANGC" --dump-core --function run -o "$dump" test/rebuild/check/task_owner_consumption.jiang
-grep -Fq __jiang_structured_launch "$dump"
-grep -Fq '<task_drop.' "$dump"
-grep -Fq __jiang_structured_release "$dump"
-for dump in "$work/anonymous.core" "$work/run-heap.core"; do
+# 分离和堆任务都要生成独立存储和结果析构入口，拥有句柄释放不能变成等待。
+for spec in detached:coroutine_task run:task_owner_consumption; do
+  dump="$work/${spec%%:*}-heap.core"
+  "$JIANGC" --dump-core --function "${spec%%:*}" -o "$dump" "test/rebuild/check/${spec#*:}.jiang"
+  grep -Fq __jiang_structured_launch "$dump"
+  grep -Fq '<task_drop.' "$dump"
   if grep -Eq 'jiang[.]coroutine[.](start|release_owner|cancel|await|join)' "$dump"; then exit 1; fi
 done
+grep -Fq __jiang_structured_release "$work/run-heap.core"
+grep -Fq __jiang_structured_prepare_detached "$work/detached-heap.core"
+if grep -Eq '__jiang_structured_(wait|cancel|join_blocking|release)' "$work/detached-heap.core"; then exit 1; fi
 # 定向转储保留域常量的声明身份，包含回调签名但不展开无关正文。
 for stage in core llvm; do
   # 两个串行域通过不同调用点并发进入同一个实例。转储也必须保留物理 ABI。
