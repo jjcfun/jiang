@@ -504,8 +504,13 @@ async Response send(Request& request) {
 }
 ```
 
-`suspend` 的 registration 同步执行；若 Task 已取消，则不启动 registration 中的外部操作。registration
-期间发生取消时，`on_cancel` 必须立即或在所属 Domain 上执行 handler；completion 与 cancel 竞争只能有
+`suspend` 接管 `FnOnce<Void, Continuation<T>>`，同步执行注册。若 Task 已取消，直接释放未调用的注册回调。
+`on_cancel` 接管 `FnOnce<Void>`。两处都可以传入具名回调，传入后不能再次使用。
+处理器可以按值接管资源。注册函数返回后处理器仍可能运行，因此它不能借用注册栈上的局部变量。
+当前借用检查对同时接收续体和 `FnOnce<Void>` 的辅助函数也按可能转交处理器处理。
+正常恢复时释放未调用的处理器。重复或过期的注册会立即释放新传入的处理器。
+
+注册期间发生取消时，注册返回后在所属 Domain 上执行 handler。completion 与 cancel 竞争只能有
 一方取得 continuation 的 terminal resume 权。取消 handler 用于尽快中断网络请求等外部操作，原
 completion/cancel acknowledgement 仍负责确认外部系统不再持有 continuation，之后 coroutine frame
 才能进入 unwind。当前不提供类型级 `Cancellable` trait；每个 suspend operation 独立注册 handler，

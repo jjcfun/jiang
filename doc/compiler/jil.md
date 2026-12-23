@@ -373,7 +373,10 @@ parent 挂起于显式 `child.await()` 时，会把 child request 注册到 pare
 `coroutine.suspend(registration)` lower 为嵌入 caller frame 的 suspend continuation record。record 保存
 进入 suspend 时的 executor；`Continuation.resume(value)` 取得 terminal ownership 并发布 result 后，
 把 `context + resume` 调度回该 executor，不在任意 callback 线程直接执行 coroutine body。
-`Continuation.on_cancel(handler)` 把本次 operation 的 handler 注册为 active cancel target；
+注册回调接收 `Continuation<T>`，类型为 `FnOnce<Void, Continuation<T>>`。若进入注册前已经取消，
+适配器释放未调用的回调。`Continuation.on_cancel(handler)` 接管 `FnOnce<Void>`，两处都允许传入具名值。
+同步零参 FnOnce 的方法表记录捕获环境大小。注册时将环境移出注册栈，保留调用与析构入口。
+取消方取得调用权后由回调入口消费捕获。正常恢复或注册被拒时，运行时析构未调用的捕获。
 `Continuation.resume(value)` 与取消方通过 pointer-sized tagged atomic word 竞争 terminal ownership。
 registration 同步执行，因此 lowering 必须处理 cancel-before-registration、注册中取消、同步 resume 和
 跨线程迟到 resume。只有取得 terminal ownership 的一方能够恢复 coroutine；取消方仍需等待外部

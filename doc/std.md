@@ -344,7 +344,8 @@ kernel readiness IO，也不适合作为完整网络 IO runtime。
 | --- | --- | --- |
 | `Atomic<T>` | `get`、`set`、`get_and_set`、`compare_and_set`，均有默认 sequential 和显式 order overload | move-only identity；`T: AtomicValue & Copyable`；操作 O(1)，非法 order 组合 assert |
 | `Mutex<T>` | `Mutex(T)`、`with_lock(FnOnce<R, T&!>) -> R` | `!Movable` owner；借用只存在于同步 callback；`T: Sendable` 时可跨 Domain |
-| `coroutine.Continuation<T>` | `resume(T)`、`on_cancel(Fn<Void>)` | `T: Sendable` 时可跨 Domain；result ownership 由恰好一次完成路径转移 |
+| `coroutine.suspend<T>` | `async T suspend(FnOnce<Void, Continuation<T>>)` | 同步调用注册回调至多一次，等待恢复结果 |
+| `coroutine.Continuation<T>` | `resume(T)`、`on_cancel(FnOnce<Void>)` | `T: Sendable` 时可跨 Domain；result ownership 由恰好一次完成路径转移 |
 | `std.debug` | `write`、`write_line -> Bool`、`trap() -> Void` | hosted stderr；trap 立即 abort，不 unwind |
 | `std.panic` | `panic(UInt8[]&) -> Void` | stderr 输出后 abort，不 unwind、不保证 drop |
 

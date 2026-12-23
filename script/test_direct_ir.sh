@@ -888,6 +888,13 @@ for stage in core llvm; do
   "$JIANGC" --dump-"$stage" --function wait_for_cancel -o "$work/handler.$stage" \
     test/rebuild/run/task_suspend_cancel.jiang
   test "$(grep -c __jiang_suspend_handler "$work/handler.$stage")" -eq 1
+  # 形参只保留擦除后的回调，生成入口不能依赖字面量的定义位置。
+  "$JIANGC" --dump-"$stage" --function install -o "$work/handler-param.$stage" test/rebuild/run/task_suspend_once.jiang
+  test "$(grep -c __jiang_suspend_handler "$work/handler-param.$stage")" -eq 1
+  "$JIANGC" --dump-"$stage" --function wait -o "$work/register-param.$stage" test/rebuild/run/task_suspend_once.jiang
+  for action in begin park; do
+    test "$(grep -c "__jiang_suspend_$action" "$work/register-param.$stage")" -eq 1
+  done
 done
 # 退出时全部直接任务先收到取消，再逐个收尾，最后才可以析构共同作用域内的值。
 "$JIANGC" --dump-sema --function pair -o "$work/children.sema" test/rebuild/check/task_exit_order.jiang
