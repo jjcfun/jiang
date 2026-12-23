@@ -828,7 +828,12 @@ paren_expr  <- "(" ")"
 array_expr  <- "[" (expr ("," expr)* ","?)? "]"
 
 lang_invocation
-            <- "#" provider_path raw_block
+            <- inline_asm / "#" provider_path raw_block
+
+inline_asm  <- ("#asm" / "#jiang.asm") "{" asm_item* "}"
+asm_item    <- ("result" type / "code" double_quoted
+             / "in" double_quoted expr / "out" double_quoted
+             / "clobber" double_quoted / "volatile" / "memory" / "noreturn") ";"
 
 block_expr  <- block
 

@@ -1,0 +1,140 @@
+#doc(module)
+    内建汇编读取局部关键字与寄存器约束。输入表达式和返回类型沿用宿主文法。
+#end
+import std;
+import build;
+alias ir = import "../../compiler/ir";
+alias syntax = import "../../compiler/dialect/jiang/syntax";
+alias parser = import "../../compiler/pipeline/parse.jiang";
+alias string = import "../../compiler/support/string.jiang";
+alias small = import "../../compiler/support/small_vector.jiang";
+
+Bool word(parser.Parser& p, UInt8[]& name) {
+    guard p.peek().kind is .ident(id) else { return false; }
+    return string.equal(p.symbols.text(id), name);
+}
+
+ir.Attribute? quoted(parser.Parser&! p, ir.Context& ctx, UInt8[]& error) {
+    guard p.peek().kind is .double_quoted(id) else { p.fail(error); return null; }
+    p.advance();
+    return syntax.spelling(ctx, p.symbols.text(id));
+}
+
+Bool register_name(UInt8[]& name, Bool arm) {
+    if (name.length < 2 || name.length > 3) { return false; }
+    if (!arm) {
+        if (string.equal(name, "rax") || string.equal(name, "rbx") || string.equal(name, "rcx")
+            || string.equal(name, "rdx") || string.equal(name, "rsi") || string.equal(name, "rdi")
+            || string.equal(name, "rbp")) { return true; }
+        if (name[0] != 'r') { return false; }
+    } else if (name[0] != 'x' && name[0] != 'w') { return false; }
+    Int index! = 0;
+    for Int i in 1..name.length {
+        if (name[i] < '0' || name[i] > '9') { return false; }
+        index = index * 10 + Int(name[i]) - 48;
+    }
+    if (name.length == 3 && name[1] == '0') { return false; }
+    return if arm { index <= 30 } else { index >= 8 && index <= 15 };
+}
+
+/// 约束不能向相邻操作数注入分隔符。固定寄存器可带一层花括号。
+Bool constraint(std.StringBuilder&! text, UInt8[]& raw, Bool clobber) {
+    if (!clobber && string.equal(raw, "r")) { text.append("r"); return true; }
+    _ wrapped = raw.length > 2 && raw[0] == '{' && raw[raw.length - 1] == '}';
+    _ name = if wrapped { raw[1..raw.length - 1] } else { raw };
+    if (!(clobber && string.equal(name, "cc")) && !register_name(name, build.target.arch == .arm64)) {
+        return false;
+    }
+    if (clobber) { text.append("~"); }
+    text.append("{");
+    text.append(name);
+    text.append("}");
+    return true;
+}
+
+public ir.Value? convert(
+    parser.Parser&! p, ir.Context& ctx, ir.Body&! body, ir.Block block, Int depth
+) {
+    _ start = p.location(p.peek());
+    p.advance();
+    if (word(p, "jiang")) {
+        p.advance();
+        if (!p.eat(.dot())) { p.fail("lang_dependency_not_found"); return null; }
+    }
+    if (!word(p, "asm")) { p.fail("lang_dependency_not_found"); return null; }
+    _ loc = ir.Location(source = start.source, start = start.start, length = p.peek().span.end() - start.start);
+    p.advance();
+    if (!p.eat(.left_brace())) { p.fail("inline_asm_requires_brace_delimiter", loc); return null; }
+    if (build.target.arch == .wasm32) { p.fail("inline_asm_unsupported_target", loc); return null; }
+    _ values! = small.SmallVector<ir.Value>();
+    _ types! = small.SmallVector<ir.Type>();
+    _ inputs! = std.StringBuilder();
+    _ outputs! = std.StringBuilder();
+    _ clobbers! = std.StringBuilder();
+    ir.Attribute? code! = null;
+    ir.Attribute? result! = null;
+    Bool side! = false;
+    Bool memory! = false;
+    Bool stop! = false;
+    while !p.eat(.right_brace()) {
+        if p.peek().kind is .eof { p.fail("inline_asm_unterminated_block", loc); return null; }
+        guard p.peek().kind is .ident(id) else { p.fail("inline_asm_expected_item"); return null; }
+        _ key = syntax.spelling(ctx, p.symbols.text(id));
+        p.advance();
+        _ name = ctx.attribute_name(key);
+        if (string.equal(name, "result")) {
+            guard p.annotation(ctx, depth) is .some(t) else { return null; }
+            result = t;
+        } else if (string.equal(name, "code")) {
+            guard quoted(p, ctx, "inline_asm_expected_code_string") is .some(value) else { return null; }
+            code = value;
+        } else if (string.equal(name, "in")) {
+            guard quoted(p, ctx, "inline_asm_expected_input_register") is .some(reg) else { return null; }
+            if (values.len() > 0) { inputs.append(","); }
+            if (!constraint(inputs$.mut_ref(), ctx.attribute_name(reg), false)) {
+                p.fail("inline_asm_invalid_constraint", loc); return null;
+            }
+            guard p.expression(ctx, body, block, 0, depth + 1) is .some(arg) else { return null; }
+            values.add(arg);
+            types.add(body.type_of(arg));
+        } else if (string.equal(name, "out")) {
+            guard quoted(p, ctx, "inline_asm_expected_output_register") is .some(reg) else { return null; }
+            if (outputs.slice().length != 0) { p.fail("inline_asm_multiple_outputs", loc); return null; }
+            outputs.append("=");
+            if (!constraint(outputs$.mut_ref(), ctx.attribute_name(reg), false)) {
+                p.fail("inline_asm_invalid_constraint", loc); return null;
+            }
+        } else if (string.equal(name, "clobber")) {
+            guard quoted(p, ctx, "inline_asm_expected_clobber_register") is .some(reg) else { return null; }
+            if (clobbers.slice().length != 0) { clobbers.append(","); }
+            if (!constraint(clobbers$.mut_ref(), ctx.attribute_name(reg), true)) {
+                p.fail("inline_asm_invalid_constraint", loc); return null;
+            }
+        } else if (string.equal(name, "volatile")) { side = true; }
+        else if (string.equal(name, "memory")) { memory = true; }
+        else if (string.equal(name, "noreturn")) { stop = true; }
+        else { p.fail("inline_asm_expected_item"); return null; }
+        if (!p.eat(.semicolon())) { p.fail("expected_semicolon"); return null; }
+    }
+    guard code is .some(template) else { p.fail("inline_asm_missing_code", loc); return null; }
+    if (result == null) {
+        ir.Parameter[1] parts = [.attribute(syntax.spelling(ctx, "Void"))];
+        _ path = ctx.attribute(syntax.dialect(ctx), "path", parts[..]);
+        result = syntax.NamePath(path = path, start = loc.start, length = loc.length).encode(ctx);
+    }
+    if (inputs.slice().length > 0 && outputs.slice().length > 0) { outputs.append(","); }
+    outputs.append(inputs.slice());
+    if (clobbers.slice().length > 0 && outputs.slice().length > 0) { outputs.append(","); }
+    outputs.append(clobbers.slice());
+    if (memory) {
+        if (outputs.slice().length > 0) { outputs.append(","); }
+        outputs.append("~{memory}");
+    }
+    UInt8[]& effect = if stop { "noreturn" } else if side || memory { "sideeffect" } else { "pure" };
+    ir.Attribute[4] attrs = [result$.some(), template, syntax.spelling(ctx, outputs.slice()),
+        syntax.spelling(ctx, effect)];
+    ir.Type[1] out = [ctx.output(ctx.signature(p.ops.inline_asm), 0)];
+    _ kind = ctx.specialize(p.ops.inline_asm, types.slice(), out[..]);
+    _ op = body.append(ctx, block, kind, values.slice(), loc, attrs[..]);
+    return body.result(op);
+}

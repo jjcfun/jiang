@@ -181,6 +181,11 @@ compiler-owned `AstUnit`，最后只返回根节点 `Ast`；不公开 compiler A
 `#jiang.doc` 生成声明 attribute，`#doc(module)` 指向 module semantic owner。短名
 允许被用户的 lang dependency alias 覆盖，`#jiang.*` 始终选择 compiler builtin。
 
+内建汇编在源文件中产生带结果类型的表达式，缺省结果为 `Void`。输入表达式按书写顺序求值一次。
+整数结果对应一个输出约束。寄存器必须符合编译目标，模板内容由目标汇编器检查。
+`volatile`、`memory` 和 `noreturn` 均保留副作用，后两者还分别声明内存破坏和调用不返回。
+编译期求值不执行内联汇编。
+
 API 文档保存规范化的 Markdown，模块和声明分别拥有自身文档，具体实例沿用原始声明的文档。
 反射支持读取自身文档及枚举同包范围内带文档的目标，不进入函数体或沿类型引用递归，跨包查询遵守公开边界。
 文档不是类型或签名身份的一部分；实际读取文档的编译期计算及生成任务需要依赖其内容。

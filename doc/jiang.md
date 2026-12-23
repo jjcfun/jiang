@@ -3241,6 +3241,27 @@ public struct Vector<T> {
 换行合并。短名 `#doc` 被 lang dependency alias 占用时，可以用 `#jiang.doc` 显式选择
 内建文档语法。
 
+#### 内联汇编
+
+`#asm` 和 `#jiang.asm` 可用于表达式或语句。下面的 AArch64 示例把输入复制到结果寄存器。
+
+```jiang
+Int copy(Int value) {
+    return #asm {
+        result Int;
+        code "mov $0, $1";
+        in "r" value;
+        out "r";
+    };
+}
+```
+
+模板中的操作数按输出在前、输入在后的顺序编号。输入表达式按源码顺序计算。
+省略 `result` 时返回 `Void`，此时不能指定 `out`。整数结果需要一个 `out`。
+`"r"` 请求通用寄存器，也可按目标指定固定寄存器，如 AArch64 的 `"x0"` 或 x86-64 的 `"rax"`。
+`clobber "cc";` 声明条件码可能改变。`memory;` 声明可能读写内存，`volatile;` 保留副作用，
+`noreturn;` 承诺控制流不会返回。模板指令必须适用于实际目标，不能用于编译期计算。
+
 #### Lang Package / 自定义语法
 
 `type = .lang` package 可以提供 syntax-stage provider。使用方通过 `#package` 的 `dependencies`
