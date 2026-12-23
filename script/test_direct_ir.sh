@@ -847,6 +847,11 @@ grep -Fq __jiang_structured_release "$work/run-heap.core"
 if grep -Fq __jiang_structured_wait "$work/detached-heap.core"; then exit 1; fi
 # 定向转储保留域常量的声明身份，包含回调签名但不展开无关正文。
 for stage in core llvm; do
+  # 两个串行域通过不同调用点并发进入同一个实例。转储也必须保留物理 ABI。
+  "$JIANGC" --dump-"$stage" -o "$work/domains.$stage" test/rebuild/run/task_domains.jiang
+  test "$(grep -c '^[^ ]*func() #core.func.signature<@rendezvous::@<instance[.][0-9]*>,' "$work/domains.$stage")" -eq 1
+  test "$(grep -c '^    .*#core.func.signature<@rendezvous::@<instance[.][0-9]*>,' "$work/domains.$stage")" -eq 2
+  test "$(grep -o '@rendezvous::@<instance[.][0-9]*>' "$work/domains.$stage" | sort -u | wc -l)" -eq 1
   "$JIANGC" --dump-"$stage" --function round_trip -o "$work/round.$stage" test/rebuild/run/task_domains.jiang
   test "$(grep -c __jiang_structured_launch "$work/round.$stage")" -eq 2
   test "$(grep -c __jiang_structured_wait "$work/round.$stage")" -eq 2

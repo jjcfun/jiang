@@ -1366,6 +1366,9 @@ async `Fn` / `RawFn` 动态调用复用普通 async 函数的 Domain 切换。�
 按值 transfer 必须满足 Sendable；共享 borrow `T&`（含 borrowed slice）在 `T: Sendable` 时可以
 跨 Domain，并继续由普通 lifetime/borrow check 约束。
 
+Trait 可以声明异步方法原型。实现必须匹配原型的 `async` 效果和静态执行域。
+泛型通过该原型调用时，仍按声明的执行域检查参数、接收者和结果。
+
 `Sendable` 与 move/copy 是三件独立的事：
 
 - 直接移动一个值要求它同时满足 `Movable` 和 `Sendable`；复制则要求 `Copyable` 和
@@ -1377,7 +1380,7 @@ async `Fn` / `RawFn` 动态调用复用普通 async 函数的 Domain 切换。�
 - `T&!` 不直接跨 Domain；需要共享引用时可以自动 reborrow 为 `T&`，并在 shared reborrow 存活期间
   冻结原 `T&!`。
 
-tuple、定长 array、optional、errorable result、Task 和用户声明的 aggregate 都会递归检查
+tuple、定长数组、拥有切片 `T[]^`、optional、errorable result、Task 和用户声明的 aggregate 都会递归检查
 payload。raw pointer 不自动满足 `Sendable`，只能留在显式 `unsafe` 边界中。共享可变状态应使用
 `Atomic<T>`、`Mutex<T>^` 等具有明确同步契约的 handle，而不是让普通 borrow 逃逸：
 

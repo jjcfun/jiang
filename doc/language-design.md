@@ -1398,6 +1398,9 @@ environment。动态调用可以在相同或不同 Domain 间切换；跨 Domain
 按值 transfer 必须满足 Sendable；共享 borrow `T&`（含 borrowed slice）在 `T: Sendable` 时可以
 跨 Domain，并继续由同一套 lifetime/borrow check 约束。
 
+Trait 可以声明异步方法原型。实现必须匹配原型的 `async` 效果和静态执行域。
+泛型通过该原型调用时，仍按声明的执行域检查参数、接收者和结果。
+
 `Sendable` 只描述“值能否安全进入另一个 Domain”，不改变值原有的 ownership、地址稳定性或
 lifetime：
 
@@ -1409,7 +1412,7 @@ lifetime：
   使用期限不能超过来源 owner；跨 Domain 不会放宽 owner move、drop 或 reborrow 约束。
 - `T&!` 不直接跨 Domain。调用需要 `T&` 时可以从 `T&!` 自动建立 shared reborrow；新借用存活期间
   原 `T&!` 保持冻结。
-- tuple、定长 array、optional、errorable result、Task 和用户声明的 aggregate 会逐层检查其
+- tuple、定长数组、拥有切片 `T[]^`、optional、errorable result、Task 和用户声明的 aggregate 会逐层检查其
   payload。任一组成部分不满足 `Sendable`，外层也不满足。
 - raw pointer 不携带 ownership 或 lifetime 证明，不会自动满足 `Sendable`。低层共享必须留在
   显式 `unsafe` 边界内，或封装进具有明确同步契约的类型。
