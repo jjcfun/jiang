@@ -1895,6 +1895,9 @@ errorable 函数调用在同错误类型的函数中透明投影为成功类型 
 不需要错误值时写作 `catch { ... }`。
 `throw expr` 只能出现在返回 errorable type 的函数中，`expr` 必须可赋给该函数的 error type。
 catch binding 只在 catch body 内可见，类型来自被处理 errorable value 的 error type。
+没有外层期望类型时，成功类型 T 为 catch 分支的空值和枚举简写提供类型。
+T 和 E 都携带借用时，返回值的生命周期按 T、E 的顺序标注。例如两者各有一个来源时，
+`@life(return: (value, error))` 分别约束成功和失败分支。嵌套的 `T@E@F` 不合法。
 
 ## 控制流
 
