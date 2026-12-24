@@ -38,6 +38,11 @@ public struct Parser: Movable {
     syntax.Documentation[]& fragments;
     @life(a)
     list.ArrayList<syntax.Documentation>&! documentation;
+    // 声明内的类型缩写按出现顺序展开，泛型名称仍在使用方的声明作用域解析。
+    small.SmallVector<(ir.Attribute, ir.Attribute)> abbreviations! = small.SmallVector<(ir.Attribute, ir.Attribute)>();
+    // erase 会重建 Body 的身份。等所有区域解析完毕，再按函数一次性删除解构展开的元组。
+    small.SmallVector<ir.Operation> unpacked! = small.SmallVector<ir.Operation>();
+    Bool declaring_parameters! = false;
     Int next_doc! = 0;
     Int cursor! = 0;
 
@@ -190,7 +195,10 @@ public struct Parser: Movable {
         if !(next is .amp || next is .star || next is .caret || next is .left_bracket
             || next is .question || next is .question_question || next is .question_dot) { return base; }
         _ layers! = small.SmallVector<ir.Parameter>();
-        layers.add(.attribute(base));
+        if string.equal(ctx.attribute_name(base), "abbreviation")
+            && syntax.TypeExpr.decode(ctx, base) is .some(expanded) && expanded.count > 0 {
+            for part in ctx.arguments(expanded.value) { layers.add(part); }
+        } else { layers.add(.attribute(base)); }
         while true {
             if (self.eat(.left_bracket())) {
                 syntax.Dimension? count! = null;
@@ -380,6 +388,15 @@ public struct Parser: Movable {
             return self.type_arguments(ctx, depth, name);
         }
         guard self.type_path(ctx, "path") is .some(path) else { return null; }
+        if !self.declaring_parameters && !self.abbreviations.empty() && ctx.arguments(path).length == 1
+            && ctx.arguments(path)[0] is .attribute(key) {
+            for item in self.abbreviations.slice() {
+                if (item[0] != key) { continue; }
+                _ end = self.tokens[self.cursor - 1].span.end();
+                ir.Parameter[3] args = [.attribute(item[1]), .source_offset(start), .source_offset(end)];
+                return ctx.attribute(syntax.dialect(ctx), "abbreviation", args[..]);
+            }
+        }
         _ last = self.tokens[self.cursor - 1].span;
         _ name = syntax.NamePath(path = path, start = start, length = last.start + last.length - start).encode(ctx);
         return self.type_arguments(ctx, depth, name);
@@ -563,6 +580,11 @@ public struct Parser: Movable {
         if label is .some(name) { path.add(name); }
         while !inferred && (self.eat(.dot()) || path.len() == 1 && ctx.arguments(path.get(0)).length > 0
             && self.eat(.question_dot())) {
+            if self.at_keyword(.kw_init) && self.peek(1).kind is .question && self.peek(2).kind is .left_paren {
+                self.cursor += 2;
+                path.add(syntax.spelling(ctx, "init?"));
+                break;
+            }
             guard self.name(ctx) is .some(part) else { return null; }
             path.add(part);
         }
@@ -608,6 +630,10 @@ public struct Parser: Movable {
             types.add(body.type_of(arg));
             if (self.eat(.right_paren())) { break; }
             if self.peek().kind is .semicolon { self.fail("expected_token"); return null; }
+            if self.peek().kind is .right_brace || self.peek().kind is .eof {
+                self.fail("expected_right_paren");
+                return null;
+            }
             if (!self.eat(.comma())) { self.fail("expected_comma"); return null; }
         }
         if trailing && self.peek().kind is .left_brace {
@@ -985,6 +1011,12 @@ public struct Parser: Movable {
         } else {
             Int offset! = 1;
             while self.peek(offset).kind is .dot && self.peek(offset + 1).kind is .ident(_) { offset += 2; }
+            // 可失败构造保留限定类型路径，和 Type(value) 共享构造候选。
+            if self.at_keyword(.kw_init, offset - 1) && offset > 1 && self.peek(offset).kind is .question
+                && self.peek(offset + 1).kind is .left_paren {
+                guard self.name(ctx) is .some(owner) else { return null; }
+                return self.invoke(ctx, body, block, depth, owner, self.location(tok), trailing);
+            }
             _ end = self.after_arguments(offset);
             // 单个下标仍保留为 SSA 投影，等作用域确定后再区分数组类型与数组值。
             if tok.kind is .ident(_) && self.after_type(0) is .some(last)
@@ -1011,7 +1043,9 @@ public struct Parser: Movable {
                 attr = syntax.spelling(ctx, "Self");
             } else {
                 guard self.name(ctx) is .some(label) else { return null; }
-                attr = label;
+                attr = if offset > 1 || self.peek(end - 1).kind is .left_paren {
+                    self.alias_name(ctx, label)
+                } else { label };
             }
             op = self.ops.reference;
             if self.peek(end - 1).kind is .left_paren || trailing && self.peek(end - 1).kind is .left_brace {
@@ -1341,6 +1375,30 @@ public struct Parser: Movable {
         return rest is .bang || rest is .assign || rest is .semicolon;
     }
 
+    /// 元组字面量各项已经从左到右求值。借用绑定直接引用原位置，避免先打包再借用临时副本。
+    Void destructure(
+        Self&! self, ir.Context& ctx, ir.Body&! body, ir.Block block, ir.Location loc, ir.Attribute pattern,
+        ir.Value value
+    ) {
+        _ parts = ctx.arguments(pattern);
+        if parts.length > 1 && syntax.match_mode(ctx, pattern) != .value
+            && body.definition(value) is .result(tuple, _) && ctx.prototype(body.name(tuple)) == self.ops.tuple
+            && body.input_count(tuple) == parts.length {
+            self.unpacked.add(tuple);
+            for Int i in 0..parts.length {
+                _ child = if parts[i] is .attribute(attr) && string.equal(ctx.attribute_name(attr), "tuple_pattern") {
+                    attr
+                } else { ctx.attribute(syntax.dialect(ctx), "tuple_pattern", parts[i..i + 1]) };
+                _ item = body.input(tuple, i);
+                self.destructure(ctx, body, block, loc, child, item);
+            }
+            return;
+        }
+        ir.Attribute[1] attrs = [pattern];
+        ir.Value[1] args = [value];
+        body.append(ctx, block, self.ops.bind, args[..], loc, attrs[..]);
+    }
+
     ir.Attribute? tuple_pattern(Self&! self, ir.Context& ctx, Int depth) {
         if (depth > 128) { self.fail("pattern_nesting_limit"); return null; }
         self.cursor += 1;
@@ -1357,6 +1415,10 @@ public struct Parser: Movable {
                 if (!self.item_pattern(ctx, attrs$.mut_ref(), false)) { return null; }
                 items.add(.attribute(attrs.get(0)));
             } else {
+                if self.peek().kind is .ident(_) && self.binding_end(1, false) {
+                    self.fail("destructure_binding_type_required");
+                    return null;
+                }
                 guard self.binding(ctx) is .some(local) else { return null; }
                 items.add(local.encode(ctx));
             }
@@ -1453,7 +1515,9 @@ public struct Parser: Movable {
             self.cursor += 1;
             return syntax.spelling(ctx, if flag { "true" } else { "false" });
         }
-        if self.peek().kind is .single_quoted(_) { return self.scalar_literal(ctx)$.some().encode(ctx); }
+        if self.peek().kind is .single_quoted(_) || self.peek().kind is .float_lit(_) {
+            return self.scalar_literal(ctx)$.some().encode(ctx);
+        }
         if (root) { self.fail("expected_match_pattern"); return null; }
         _ attrs! = small.SmallVector<ir.Attribute>();
         if (!self.item_pattern(ctx, attrs$.mut_ref(), false)) { return null; }
@@ -1476,6 +1540,9 @@ public struct Parser: Movable {
             guard self.tuple_pattern(ctx, 0) is .some(pattern) else { return false; }
             attrs.add(pattern);
         } else {
+            if self.peek().kind is .underscore && self.peek(1).kind is .amp {
+                return self.fail("expected_token");
+            }
             _ borrowed = self.at_keyword(.kw_ref);
             if (borrowed) { self.cursor += 1; }
             _ writable = borrowed && self.eat(.bang());
@@ -1635,9 +1702,7 @@ public struct Parser: Movable {
             if (!self.eat(.assign())) { return self.fail("expected_initializer"); }
             guard self.expression(ctx, body, block, 0, depth) is .some(value) else { return false; }
             if (!self.eat(.semicolon())) { return self.fail("expected_semicolon"); }
-            ir.Attribute[1] attrs = [pattern];
-            ir.Value[1] args = [value];
-            body.append(ctx, block, self.ops.bind, args[..], loc, attrs[..]);
+            self.destructure(ctx, body, block, loc, pattern, value);
             return true;
         } else if (!self.at_keyword(.kw_if) && !self.at_keyword(.kw_switch) && !self.at_keyword(.kw_import)
             && !self.starts_block() && self.starts_binding()) {
@@ -1734,7 +1799,8 @@ public struct Parser: Movable {
         if (!self.eat(.left_paren())) { return self.fail("expected_left_paren"); }
         while true {
             _ start = self.peek().span.start;
-            guard self.name(ctx) is .some(name) else { return false; }
+            guard self.name(ctx) is .some(subject) else { return false; }
+            _ name = self.alias_name(ctx, subject);
             if (self.eat(.dot())) {
                 if (!self.eat(.left_bracket())) { return self.fail("expected_left_bracket"); }
                 _ offset = self.peek().span.start;
@@ -1772,7 +1838,7 @@ public struct Parser: Movable {
         ir.Attribute t, ir.Attribute label, ir.Attribute? container, Bool exported, Bool restricted,
         ir.Attribute? external, ir.Attribute? lifetime_attr, ir.Parameter[]& clauses,
         ir.Attribute? entry = null, ir.Attribute? async_attr = null, ir.Attribute? link_name = null,
-        Bool always_inline = false
+        Bool always_inline = false, Bool naked = false
     ) {
         syntax.ParameterList? parameters! = null;
         if (self.eat(.lt())) {
@@ -1782,6 +1848,9 @@ public struct Parser: Movable {
         if (!self.eat(.left_paren())) { return self.fail("expected_left_paren"); }
         guard self.inputs(ctx, out, container, parameters, clauses) is .some(params) else { return false; }
         _ prototype = self.eat(.semicolon());
+        if (naked && (prototype || always_inline || async_attr != null)) {
+            return self.fail("naked_attribute_invalid_target");
+        }
         if (always_inline && prototype) { return self.fail("inline_attribute_invalid_target"); }
         if (external != null && !prototype) { return self.fail("extern_function_body_not_allowed"); }
         if (!prototype && !self.eat(.left_brace())) { return self.fail("expected_left_brace"); }
@@ -1796,6 +1865,7 @@ public struct Parser: Movable {
         if async_attr is .some(marker) { attrs.add(marker); }
         if link_name is .some(name) { attrs.add(name); }
         if (always_inline) { attrs.add(syntax.spelling(ctx, "inline")); }
+        if (naked) { attrs.add(syntax.spelling(ctx, "naked")); }
         if external is .some(marker) { attrs.add(marker); }
         else if (prototype) { attrs.add(syntax.spelling(ctx, "prototype")); }
         if lifetime_attr is .some(contract) { attrs.add(contract); }
@@ -1920,12 +1990,18 @@ public struct Parser: Movable {
     Bool method_items(
         Self&! self, ir.Context& ctx, list.ArrayList<ir.Body>&! out, ir.Attribute label, Bool visibility
     ) {
+        _ inherited = self.abbreviations.len();
         while !self.eat(.right_brace()) {
+            self.abbreviations.truncate(inherited);
             if (!self.attach()) { return false; }
             ir.Attribute? contract! = null;
             Bool always_inline! = false;
             _ conditions! = small.SmallVector<ir.Parameter>();
             while self.peek().kind is .at {
+                if (self.at_keyword(.kw_alias, 1)) {
+                    if (!self.local_aliases(ctx)) { return false; }
+                    continue;
+                }
                 if (self.attribute_named("inline")) {
                     if (!self.inline_attribute()) { return false; }
                     always_inline = true;
@@ -1976,6 +2052,7 @@ public struct Parser: Movable {
                 contract, conditions.slice(), async_attr = effects.async_marker(ctx),
                 always_inline = always_inline)) { return false; }
         }
+        self.abbreviations.truncate(inherited);
         return true;
     }
 
@@ -2056,7 +2133,13 @@ public struct Parser: Movable {
             if (!self.attach()) { return false; }
             guard self.variant(ctx, out, parameters != null) is .some(item) else { return false; }
             items.add(.attribute(item));
-            if (self.eat(.semicolon())) { members = true; break; }
+            if (self.eat(.semicolon())) {
+                if self.peek().kind is .ident(_) && self.peek(1).kind is .semicolon {
+                    return self.fail("expected_member");
+                }
+                members = true;
+                break;
+            }
             if (self.eat(.right_brace())) { break; }
             if (!self.eat(.comma())) { return self.fail("expected_comma"); }
         }
@@ -2172,7 +2255,9 @@ public struct Parser: Movable {
         _ kind = syntax.record_op(ctx);
         out.add(ir.Body.create(ctx, kind, loc));
         _ fields! = small.SmallVector<ir.Parameter>();
+        _ inherited = self.abbreviations.len();
         while !self.eat(.right_brace()) {
+            self.abbreviations.truncate(inherited);
             if (!self.attach()) { return false; }
             if self.peek().kind is .raw_block(index) && index >= 0 && index < self.roots.length
                 && self.roots[index].role != 3 {
@@ -2187,6 +2272,10 @@ public struct Parser: Movable {
             Bool always_inline! = false;
             _ conditions! = small.SmallVector<ir.Parameter>();
             while self.peek().kind is .at {
+                if (self.at_keyword(.kw_alias, 1)) {
+                    if (!self.local_aliases(ctx)) { return false; }
+                    continue;
+                }
                 if (self.attribute_named("inline")) {
                     if (!self.inline_attribute()) { return false; }
                     always_inline = true;
@@ -2211,6 +2300,7 @@ public struct Parser: Movable {
             }
             _ visible = self.at_keyword(.kw_public);
             if (visible) { self.cursor += 1; }
+            if self.peek().kind is .left_bracket { return self.fail("expected_type"); }
             if (always_inline && self.non_function()) { return self.fail("inline_attribute_invalid_target"); }
             if (self.at_keyword(.kw_associated)) {
                 if (lifetime_start != null) { return self.fail("invalid_lifetime_target"); }
@@ -2303,6 +2393,7 @@ public struct Parser: Movable {
         if regions is .some(decl) { attrs.add(decl); }
         if options is .some(layout) { attrs.add(layout); }
         out.set(position, ir.Body.create(ctx, kind, loc, attrs.slice()));
+        self.abbreviations.truncate(inherited);
         return true;
     }
 
@@ -2492,6 +2583,8 @@ public struct Parser: Movable {
     }
 
     syntax.ParameterList? type_parameters(Self&! self, ir.Context& ctx, ir.Location loc, Bool defaults = false) {
+        // 形参及其内联约束先进入作用域，声明属性不能反过来为这些约束提供类型。
+        self.declaring_parameters = true;
         Bool optional! = false;
         _ items! = small.SmallVector<ir.Parameter>();
         while true {
@@ -2509,12 +2602,48 @@ public struct Parser: Movable {
                 guard self.parameter_constraint(ctx, name) is .some(item) else { return null; }
                 param = item;
             } else { param = syntax.GenericParameter(name = name, inline_const = false); }
+            if (!param.inline_const) {
+                for item in self.abbreviations.slice() {
+                    if (item[0] == name) { self.fail("duplicate_def", loc); return null; }
+                }
+            }
             items.add(.attribute(param.encode(ctx)));
             _ more = self.eat(.comma());
             if (self.close_arguments() != null) { break; }
+            if !more && self.peek().kind is .left_brace { self.fail("expected_gt"); return null; }
             if (!more) { self.fail("expected_comma"); return null; }
         }
+        self.declaring_parameters = false;
         return syntax.ParameterList.create(ctx, items.slice(), loc);
+    }
+
+    /// 只有单个类型名可直接代入要求名字的语法位置。复合类型仍保留完整的类型节点。
+    ir.Attribute alias_name(self, ir.Context& ctx, ir.Attribute name) {
+        for item in self.abbreviations.slice() {
+            if item[0] == name && syntax.TypeExpr.decode(ctx, item[1]) is .some(t)
+                && t.count == 0 && t.base is .name(path) && !path.contextual
+                && ctx.arguments(path.path).length == 1
+                && ctx.arguments(path.path)[0] is .attribute(target) { return target; }
+        }
+        return name;
+    }
+
+    Bool local_aliases(Self&! self, ir.Context& ctx) {
+        self.cursor += 2;
+        if (!self.eat(.left_paren())) { return self.fail("expected_left_paren"); }
+        while true {
+            _ loc = self.location(self.peek());
+            guard self.name(ctx) is .some(key) else { return false; }
+            for item in self.abbreviations.slice() {
+                if (item[0] == key) { return self.fail("duplicate_def", loc); }
+            }
+            if (!self.eat(.assign())) { return self.fail("expected_alias_target"); }
+            guard self.annotation(ctx) is .some(value) else { return false; }
+            self.abbreviations.add((key, value));
+            if (self.eat(.right_paren())) { break; }
+            if (!self.eat(.comma())) { return self.fail("expected_comma"); }
+        }
+        return true;
     }
 
     Bool inline_attribute(Self&! self) {
@@ -2684,7 +2813,7 @@ public struct Parser: Movable {
             guard self.name(ctx, true) is .some(symbol) else { return false; }
             ir.Parameter[1] part = [.attribute(symbol)];
             value = ctx.attribute(syntax.dialect(ctx), "type_path", part[..]);
-        } else if (self.at_keyword(.kw_if) || self.at_keyword(.kw_comptime)) {
+        } else if (self.at_keyword(.kw_if) || self.at_keyword(.kw_switch) || self.at_keyword(.kw_comptime)) {
             return self.initializer(ctx, out, loc, label, exported, self.ops.computed_alias, container);
         } else {
             guard self.annotation(ctx) is .some(t) else { return false; }
@@ -2830,6 +2959,10 @@ public struct Parser: Movable {
                     site = doc.site, content = doc.content, block = doc.block));
                 continue;
             }
+            self.abbreviations.clear();
+            if self.peek().kind is .left_paren && self.peek(self.after_group()).kind is .assign {
+                return self.fail("global_destructure_not_supported");
+            }
             _ offset = if self.at_keyword(.kw_public) { 1 } else { 0 };
             if (!self.at_keyword(.kw_import, offset)
                 && !(self.at_keyword(.kw_alias, offset) && self.at_keyword(.kw_import, offset + 3))) {
@@ -2874,8 +3007,19 @@ public struct Parser: Movable {
             ir.Attribute? async_attr! = null;
             ir.Attribute? link_name! = null;
             Bool always_inline! = false;
+            Bool naked! = false;
             _ clauses! = small.SmallVector<ir.Parameter>();
             while self.peek().kind is .at {
+                if (self.attribute_named("naked")) {
+                    if (naked) { return self.fail("duplicate_naked_attribute"); }
+                    self.cursor += 2;
+                    naked = true;
+                    continue;
+                }
+                if (self.at_keyword(.kw_alias, 1)) {
+                    if (!self.local_aliases(ctx)) { return false; }
+                    continue;
+                }
                 if (self.attribute_named("inline")) {
                     if (!self.inline_attribute()) { return false; }
                     always_inline = true;
@@ -2938,6 +3082,7 @@ public struct Parser: Movable {
                 self.cursor += 1;
             }
             if (always_inline && self.non_function()) { return self.fail("inline_attribute_invalid_target"); }
+            if (naked && self.non_function()) { return self.fail("naked_attribute_invalid_target"); }
             if (entry != null && (self.at_keyword(.kw_alias) || self.at_keyword(.kw_import)
                 || self.at_keyword(.kw_trait) || self.at_keyword(.kw_extend))) {
                 return self.fail("entry_attribute_invalid_target");
@@ -2956,6 +3101,9 @@ public struct Parser: Movable {
             if (clauses.slice().length > 0 && (self.at_keyword(.kw_alias)
                 || self.at_keyword(.kw_import))) { return self.fail("invalid_where_target"); }
             if (self.at_keyword(.kw_const)) {
+                if self.peek(1).kind is .left_paren && self.peek(self.after_group(1)).kind is .assign {
+                    return self.fail("expected_top_level_item");
+                }
                 if (lifetime_attr != null || entry != null || clauses.slice().length != 0 || async_attr != null
                     || link_name != null || restricted || (external && !builtin)) {
                     return self.fail("unsupported_attribute");
@@ -2993,6 +3141,7 @@ public struct Parser: Movable {
                 continue;
             }
             if (self.at_keyword(.kw_enum)) {
+                if self.peek(1).kind is .left_paren { return self.fail("expected_top_level_item"); }
                 if (entry != null) { return self.fail("entry_attribute_invalid_target"); }
                 if (lifetime_attr != null) { return self.fail("invalid_lifetime_target"); }
                 if (restricted || external || async_attr != null || link_name != null) {
@@ -3014,6 +3163,7 @@ public struct Parser: Movable {
             guard self.name(ctx, external) is .some(label) else { return false; }
             if self.peek().kind is .assign || self.peek().kind is .bang || self.peek().kind is .semicolon {
                 if (always_inline) { return self.fail("inline_attribute_invalid_target"); }
+                if (naked) { return self.fail("naked_attribute_invalid_target"); }
                 if (builtin) { return self.fail("extern_builtin_requires_const"); }
                 if (restricted || entry != null || lifetime_attr != null
                     || clauses.len() != 0 || async_attr != null) { return self.fail("unsupported_attribute"); }
@@ -3027,11 +3177,22 @@ public struct Parser: Movable {
             else if (builtin) { marker = syntax.spelling(ctx, "extern_builtin"); }
             else if (external) { marker = syntax.spelling(ctx, if c_abi { "extern_c" } else { "extern" }); }
             if (!self.function(ctx, out, loc, t, label, null, exported, restricted, marker,
-                lifetime_attr, clauses.slice(), entry, async_attr, link_name, always_inline)) { return false; }
+                lifetime_attr, clauses.slice(), entry, async_attr, link_name, always_inline, naked)) { return false; }
         }
         if (!self.attach(!extern_block, imports)) { return false; }
         if (manifest && package_index$.get() == null) { return self.fail("expected_package"); }
         if (extern_block) { return self.fail("expected_right_brace"); }
+        if (!self.unpacked.empty()) {
+            _ removed! = small.SmallVector<ir.Operation>();
+            for Int i in 0..out.len() {
+                _ owner = out.ref_at(i).root().owner;
+                removed.clear();
+                for op in self.unpacked.slice() { if (op.owner == owner) { removed.add(op); } }
+                if (!removed.empty() && !out.mut_ref_at(i).erase(ctx, removed.slice())) {
+                    return self.fail("invalid_syntax");
+                }
+            }
+        }
         return true;
     }
 }
@@ -3103,6 +3264,10 @@ public Bool scan(
                     _ provider = if name.kind is .ident(id) {
                         language.select(scope, inputs.symbols.text(id), qualified)
                     } else { language.Selection.missing() };
+                    if provider is .missing && name.kind is .ident(_) {
+                        calls.error(inputs$.mut_ref(), text, name.span, "lang_dependency_not_found");
+                        return false;
+                    }
                     if provider is .ordinary {
                         calls.error(inputs$.mut_ref(), text, name.span, "lang_dependency_not_lang_package");
                         return false;

@@ -101,6 +101,7 @@ leading_attribute
              / "@" "where" "(" where_constraints ")"
              / "@" "life" "(" life_constraints ")"
              / "@" "alias" "(" alias_attribute_bindings ")"
+             / "@" "naked"
 
 doc_attribute
             <- "///" /* 到行末的 Markdown */
@@ -174,6 +175,8 @@ reference 字段的第一个位置固定绑定外层 borrow。只写第一项时
 当前声明的泛型参数会先进入这个 namespace；后面的 attribute 可以引用前面 attribute
 引入的名字，前面的 attribute 不能引用后面的名字。attribute 引入的名字只在当前声明的
 签名、约束、成员和函数体中可见，不泄漏到外层模块。
+
+`@naked` 只用于有函数体的同步顶层函数，不能重复或与 `@inline` 同用。
 
 `@alias(Name = Type)` 是声明局部类型别名。一个 `@alias(...)` 可以包含多个逗号分隔的绑定；
 这些绑定等价于按顺序拆成多个 `@alias`，因此后面的绑定可以引用前面引入的名字。

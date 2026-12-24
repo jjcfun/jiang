@@ -55,6 +55,7 @@ struct ArgumentContext: Copyable, Sendable {
     // 只有推断长度的数组复制字节。普通定长数组仍要求显式零哨兵。
     Bool inferred_length = false;
     ir.Type? expected = null;
+    ir.Type? partial = null;
     ir.Value? domain = null;
     Bool infer_result = false;
     // 空值是普通闭包。任务闭包还须区分结构化绑定与独立启动。
@@ -550,6 +551,16 @@ public struct FunctionPass: Copyable, Sendable {
         _ user = input.name(use.user);
         return user == self.syntax.binary && use.position == 0
             || user == self.syntax.minus && input.name(op) == self.syntax.integer;
+    }
+
+    ir.Value float_literal(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, source.Literal lit, ir.Type? expected, ir.Location loc
+    ) {
+        Int width! = 64;
+        if expected is .some(t) && arith.float_width(ctx, t) is .some(w) { width = w; }
+        _ t = arith.floating(ctx, ctx.dialect_of(self.word), width);
+        _ bits = decimal.bits(decimal.parse(ctx.attribute_name(lit.text)), width);
+        return self.numbers.constant(ctx, out, block, t, bits, loc);
     }
 
     ir.Value@Issue integer_literal(
@@ -1207,6 +1218,9 @@ public struct FunctionPass: Copyable, Sendable {
             }
             _ ranked = try self.rank(ctx, resolution, requests, task, input, op, out, values, locals, args,
                 candidate, slots$.ref(), first, !constructor && candidates.length > 1) catch issue {
+                if candidate.receiver_pattern != null && string.equal(issue.code, "call_arg_type_mismatch") {
+                    throw Issue(location = issue.location, code = "partial_generic_inference_failed");
+                }
                 // 未求值的条件可能改变胜出的重载。保留依赖，不能用后面的候选掩盖它。
                 if (issue.dependency != null || constructor || string.equal(issue.code, "stale_function")) {
                     throw issue;
@@ -1444,9 +1458,17 @@ public struct FunctionPass: Copyable, Sendable {
                 return Call(target = .variant(concrete, item));
             }
             if target.contextual is .some(symbol) && args.type_arguments == null {
-                _ expected = try self.expected(ctx, resolution, requests, task, input, op, out, values, locals)
+                _ hint = try self.expected_context(ctx, resolution, requests, task, input, op, out, values, locals)
                     catch issue { throw issue; };
-                guard expected is .some(t) && aggregate.identity(ctx, t) == symbol
+                if hint.partial is .some(pattern) && patterns.shape(ctx, pattern) is .nominal(owner_type)
+                    && owner_type == symbol {
+                    for Int i in 0..target.candidates.len() {
+                        target.candidates.mut_ref_at(i).receiver_pattern = pattern;
+                    }
+                    return self.choose(ctx, resolution, requests, task, input, op, out, values, locals,
+                        args, target$.ref());
+                }
+                guard hint.expected is .some(t) && aggregate.identity(ctx, t) == symbol
                     && aggregate.applied(ctx, t) is .some(key)
                     else { throw Issue(location = loc, code = "generic_initializer_requires_context"); }
                 _ captured = ctx.attribute(ctx.dialect_of(key), "arguments", ctx.arguments(key)[1..]);
@@ -1829,6 +1851,36 @@ public struct FunctionPass: Copyable, Sendable {
         return hint.expected;
     }
 
+    /// 简写枚举没有外层期望类型时，从其他分支的限定成员取类型，不执行分支。
+    @life()
+    async ArgumentContext@Issue arm_hint(
+        self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests, FunctionTask& task,
+        ir.Body& input, ir.Operation selection, small.SmallVector<Binding>& locals
+    ) {
+        _ cursor! = input.first(input.entry(input.region(selection, 0))$.some());
+        while cursor is .some(arm) {
+            cursor = input.next(arm);
+            guard input.entry(input.region(arm, 0)) is .some(body) && input.first(body) is .some(first)
+                && input.name(first) == self.syntax.reference && input.last(body) is .some(tail)
+                && input.name(tail) == self.syntax.tail && input.input_count(tail) == 1 else { continue; }
+            _ root = input.attrs(first)[0];
+            if (Binding.find(ctx, locals.slice(), ctx.attribute_name(root), 0) != null) { continue; }
+            _ path! = small.SmallVector<ir.Attribute>();
+            path.add(root);
+            _ end! = first;
+            while input.next(end) is .some(next) && input.name(next) == self.syntax.member
+                && input.input(next, 0) == input.result(end) {
+                path.add(input.attrs(next)[0]);
+                end = next;
+            }
+            if (end == first || input.input(tail, 0) != input.result(end)) { continue; }
+            _ target = try requests.member_value(ctx, resolution, path.slice(), input.location(end),
+                task.state.pending.source(), task.observe, wait = task.wait) catch issue { throw issue; };
+            if target is .variant(t, _) { return ArgumentContext(expected = t); }
+        }
+        return ArgumentContext();
+    }
+
     /// 沿语法 IR 的唯一使用边查询期望类型，不从构造器字段值猜测名义类型实参。
     @life()
     async ArgumentContext@Issue expected_context(
@@ -1872,7 +1924,11 @@ public struct FunctionPass: Copyable, Sendable {
             }
             if (input.name(parent) == self.syntax.arm || input.name(parent) == self.syntax.handler) {
                 _ selection = input.parent_op(input.parent_region(input.parent_block(parent)$.some()));
-                return self.expected_context(ctx, resolution, requests, task, input, selection, out, values, locals);
+                _ hint = try self.expected_context(ctx, resolution, requests, task, input, selection, out, values,
+                    locals) catch issue { throw issue; };
+                if (hint.expected != null || input.name(parent) != self.syntax.arm
+                    || ctx.prototype(input.name(op)) != self.syntax.variant) { return hint; }
+                return self.arm_hint(ctx, resolution, requests, task, input, selection, locals);
             }
             if (!self.syntax.block_expression(input.name(parent))) { return ArgumentContext(); }
             return self.expected_context(ctx, resolution, requests, task, input, parent, out, values, locals);
@@ -1933,6 +1989,11 @@ public struct FunctionPass: Copyable, Sendable {
         if kind == self.syntax.bind && source.Input.decode(ctx, .attribute(attrs[0])) is .some(local)
             && local.annotation is .some(attr) && source.TypeExpr.decode(ctx, attr) is .some(expr) {
             if expr.base is .wildcard { return ArgumentContext(); }
+            if (expr.partial_application(ctx)) {
+                _ shape = try requests.pattern(ctx, resolution, attr, loc, task.state.pending.source(), task.observe)
+                    catch issue { throw issue; };
+                return ArgumentContext(partial = shape);
+            }
             _ count = self.syntax.literal_count(ctx, input, op);
             _ t = try self.local_type(ctx, resolution, requests, task, locals, attr, loc, literal_count = count)
                 catch issue { throw issue; };
@@ -2017,12 +2078,18 @@ public struct FunctionPass: Copyable, Sendable {
                 && requests.symbols_view().header(symbol) is .some(header) { header.intrinsic() } else { false };
             if (callee.generic == null) { return ArgumentContext(expected = t, domain = domain, handler = handler); }
             guard call.binding is .some(binding) else {
+                if callee.receiver_pattern is .some(pattern) && patterns.shape(ctx, pattern) is .nominal(owner)
+                    && requests.outer_parameters(owner) is .some(decl) {
+                    _ slots! = generics.Inference(ctx, decl);
+                    if (slots.constrain(ctx, pattern)) { return ArgumentContext(expected = slots.captured(ctx, t)); }
+                }
                 if (domain != null) { return ArgumentContext(expected = t, domain = domain, infer_result = true); }
                 return ArgumentContext();
             }
             _ expected = applications.bound_type(ctx, requests.layouts(), binding, t);
             return ArgumentContext(expected = expected, domain = domain, handler = handler);
         }
+        if target is .enum_init(t) { return ArgumentContext(expected = aggregate.tag_of(ctx, t)$.some().storage); }
         if target is .variant(t, item) {
             guard item.position(ctx, args, use.position) is .some(index)
                 && aggregate.alternative(ctx, t, item.index) is .some(record) else { return ArgumentContext(); }
@@ -2118,6 +2185,38 @@ public struct FunctionPass: Copyable, Sendable {
         _ kind = ctx.specialize(self.call, types[..], result[..]);
         _ def = out.append(ctx, block, kind, empty[..], loc, target_attrs[..]);
         return out.result(def);
+    }
+
+    /// 只在判别值命中后构造枚举，空分支不产生无效枚举值。
+    flow.Exit@Issue enum_init(
+        self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests, FunctionTask& task,
+        ir.Body&! out, ir.Block block, ir.Type t, ir.Value raw, ir.Location loc
+    ) {
+        _ tag = aggregate.tag_of(ctx, t)$.some();
+        if (out.type_of(raw) != tag.storage) { throw Issue(location = loc, code = "enum_init_argument_type_mismatch"); }
+        _ state = requests.enumerations().get(tag.symbol.index)$.some();
+        _ items! = small.SmallVector<enums.Member>();
+        for Int i in 0..state.count() {
+            _ member = try state.member(i).bind(ctx, resolution, t, loc, task.observe) catch issue { throw issue; };
+            items.add(member);
+        }
+        _ result = params.optional_type(ctx, self.flag, t);
+        _ valid! = self.numbers.constant(ctx, out, block, self.flag, 0, loc);
+        for item in items.slice() {
+            ir.Value[2] pair = [raw, item.read(ctx, self.numbers, out, block, t, loc)];
+            _ same = self.numbers.compare_values(ctx, out, block, pair[..], .eq, loc);
+            ir.Value[2] either = [valid, same];
+            valid = self.numbers.calculate(ctx, out, block, self.numbers.math.ori, either[..], loc);
+        }
+        _ edges = optionals.branch(ctx, self.access, out, block, valid, loc);
+        _ value = self.access.unary(ctx, out, edges.present, self.access.constructors.tag, raw, t, loc);
+        _ yes = self.access.wrap(ctx, out, edges.present, result, value, loc);
+        _ no = self.access.wrap(ctx, out, edges.absent, result, null, loc);
+        ir.Type[1] outputs = [result];
+        _ end = out.add_block(out.parent_region(block), outputs[..]);
+        flow.Exit(block = edges.present, value = yes).jump(ctx, out, self.branches.br, end, loc);
+        flow.Exit(block = edges.absent, value = no).jump(ctx, out, self.branches.br, end, loc);
+        return flow.Exit(block = end, value = out.argument(end, 0));
     }
 
     ir.Value@Issue construct_case(
@@ -2798,6 +2897,16 @@ public struct FunctionPass: Copyable, Sendable {
             ir.Type? inferred = if initial is .some(value) {
                 self.access.element(ctx, out, value) ?? out.type_of(value)
             } else { null };
+            if (expr.partial_application(ctx)) {
+                guard initial is .some(value) else {
+                    throw Issue(location = site, code = "partial_generic_inference_requires_initializer");
+                }
+                // 部分标注只从构造结果提取实参，普通函数返回同型值不能提供构造上下文。
+                guard out.definition(value) is .result(def, _) && (ctx.prototype(out.name(def)) == self.access.take
+                    || ctx.prototype(out.name(def)) == self.access.constructors.pack) else {
+                    throw Issue(location = site, code = "partial_generic_inference_failed");
+                }
+            }
             _ declared = try self.local_type(ctx, resolution, requests, task, locals, annotation, site, inferred)
                 catch issue {
                     if (nested && (string.equal(issue.code, "array_literal_element_type_mismatch")
@@ -3772,6 +3881,10 @@ public struct FunctionPass: Copyable, Sendable {
         else if (mode == .project_value || mode != .assign && mem.Slice.decode(ctx, raw) != null) {
             return local;
         } else if mode != .assign && loan_types.referent(ctx, raw) is .some(inner) {
+            if input.first_use(input.result(op)) is .some(edge)
+                && input.name(input.use_at(edge).user) == self.syntax.bind {
+                throw Issue(location = loc, code = "borrow_binding_ref_source");
+            }
             if ((mode == .exclusive || mode == .project_write) && loan_types.writable(ctx, raw) != true) {
                 if mode == .project_write && requests.symbols_view().executor_types(ctx) is .some(types)
                     && func.symbol(ctx, out.attrs(out.root())[0]) is .some(method)
@@ -4814,11 +4927,8 @@ public struct FunctionPass: Copyable, Sendable {
                         result = self.access.unary(ctx, out, block, self.access.constructors.tag, raw, t, loc);
                     }
                 } else {
-                    Int width! = 64;
-                    if expected is .some(t) && arith.float_width(ctx, t) is .some(w) { width = w; }
-                    _ t = arith.floating(ctx, ctx.dialect_of(self.word), width);
-                    _ bits = decimal.bits(decimal.parse(ctx.attribute_name(lit.text)), width);
-                    result = self.numbers.constant(ctx, out, block, t, bits, loc);
+                    if (self.defer_literal(input, op)) { continue; }
+                    result = self.float_literal(ctx, out, block, lit, expected, loc);
                 }
             } else if (kind == self.syntax.text_literal) {
                 _ hint = try self.expected_context(ctx, resolution, requests, task, input, op, out, values, locals)
@@ -5096,6 +5206,20 @@ public struct FunctionPass: Copyable, Sendable {
                             throw task.state.pause(issue, op, block, scope_base, initializer,
                                 lifetime$.mut_ref());
                         };
+                    if call.target is .enum_init(t) {
+                        if (input.input_count(op) != 1 || args.name(ctx, 0) != null || args.type_arguments != null) {
+                            throw Issue(location = loc, code = "call_arg_count_mismatch");
+                        }
+                        _ raw = values.get(input.input(op, 0).index)$.some();
+                        _ exit = try self.enum_init(ctx, resolution, requests, task, out, block, t, raw, loc)
+                            catch issue {
+                                throw task.state.pause(issue, op, block, scope_base, initializer,
+                                    lifetime$.mut_ref());
+                            };
+                        path = exit.block;
+                        values.set(input.result(op).index, exit.value);
+                        continue;
+                    }
                     result = try self.invoke(ctx, resolution, requests, input, op, out, block, locals, values,
                         permitted, receiver$.mut_ref(), task, args, call) catch issue {
                             throw task.state.pause(issue, op, block, scope_base, initializer,
@@ -5293,6 +5417,10 @@ public struct FunctionPass: Copyable, Sendable {
                         _ args = self.syntax.arguments(ctx, input, origin)$.some();
                         left = try self.construct_case(ctx, input, origin, out, block, values, args, t, item)
                             catch issue { throw issue; };
+                    } else if (input.name(origin) == self.syntax.scalar_literal) {
+                        _ lit = source.Literal.decode(ctx, input.attrs(origin)[0])$.some();
+                        left = self.float_literal(ctx, out, block, lit, variants.literal_target(ctx, hint),
+                            input.location(origin));
                     } else {
                         left = try self.integer_literal(ctx, input, origin, out, block, hint)
                             catch issue { throw issue; };

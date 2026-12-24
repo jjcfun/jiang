@@ -38,19 +38,21 @@ def probe(compiler, source, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, help="上一批 syntax.log")
+    parser.add_argument("--src", action="store_true", help="扫描 src 下的编译器与标准库源码")
+    parser.add_argument("--strict", action="store_true", help="任意正例失败都返回非零状态")
     args = parser.parse_args()
     build = Path(os.environ.get("BUILD_DIR", "build"))
     compiler = Path(os.environ.get("JIANGC", build / "bin/jiangc.next"))
-    log = build / "syntax.log"
+    log = build / ("src.log" if args.src else "syntax.log")
     jobs = int(os.environ.get("TEST_JOBS", "6"))
     previous = set()
     if args.baseline:
         previous = {line.split()[1] for line in args.baseline.read_text().splitlines() if line.startswith("PASS ")}
         if not previous or args.baseline.resolve() == log.resolve():
             parser.error("请指定另一批包含通过记录的语法日志")
-    files = list(sources())
+    files = sorted(map(str, Path("src").rglob("*.jiang"))) if args.src else list(sources())
     if not files or not compiler.is_file() or jobs < 1:
-        parser.error("请在仓库根目录检查 BUILD_DIR、TEST_JOBS 和 test/lang")
+        parser.error("请在仓库根目录检查 BUILD_DIR、TEST_JOBS 和扫描目录")
     passed = set()
     errors = 0
     with tempfile.TemporaryDirectory(dir=build) as work, ThreadPoolExecutor(jobs) as pool:
@@ -69,7 +71,7 @@ def main():
         print(f"gained {len(passed - previous)}, lost {len(previous - passed)}")
         for path in sorted(previous - passed):
             print("LOST", path)
-    return int(bool(errors or previous - passed))
+    return int(bool(errors or previous - passed or args.strict and len(passed) != len(files)))
 
 
 if __name__ == "__main__":

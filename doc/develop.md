@@ -36,6 +36,22 @@ JIANGC="$BUILD_DIR/bin/jiangc.next" bash script/test_direct_ir.sh
 过渡编译器位于其他目录时，对构建和验证命令显式指定同一个 `BOOTSTRAP_BIN`。
 上述开发构建验证种子到 next。发布前还须在独立目录执行 `BOOTSTRAP_DEPTH=stable VERIFY=full bash script/build_next.sh`。
 
+### 前端回归
+
+沿用上述 `BUILD_DIR`，用同一个 next 检查语言正例和源码的语法 IR，随后验证定向用例的诊断与运行结果。
+两次扫描分别写入 `syntax.log` 和 `src.log`。`--strict` 会让任意失败返回非零状态。
+
+```bash
+export JIANGC="$BUILD_DIR/bin/jiangc.next"
+python3 script/scan_rebuild_syntax.py --strict
+python3 script/scan_rebuild_syntax.py --src --strict
+TEST_ROOT=test TEST_LIST=test/profile/frontend.txt TEST_RELEASE_RUNS=1 bash script/test.sh
+"$JIANGC" --emit-llvm test/rebuild/emit/naked_entry.jiang -o "$BUILD_DIR/naked.ll"
+grep -F ') naked {' "$BUILD_DIR/naked.ll"
+```
+
+裸入口样例只用于检查发射结果。目标专用的寄存器约束须在对应架构上检查。
+
 ## 0.6.1 自举
 
 0.6.1 使用已发布的 0.6.0 stable 自举。0.6.0 需要用普通文件导入语法前端。
