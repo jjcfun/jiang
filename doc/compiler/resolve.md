@@ -116,7 +116,6 @@ resolved Semantic Model。
 - 命中依赖时加载对应 PackageRecord 的 root；包信息已在配置阶段求值，不重复解释配置。
 - 每个依赖包使用自己的依赖别名，`app -> util -> base` 进入同一编译 closure。声明依赖环
   在递归包加载时诊断；跨包导入须经过依赖别名，不能用相对路径绕过包边界。
-- Provider 生成的 `provider_import` 复用调用记录中的包身份及已登记 root。
 - 未命中 dependency 时，再按已登记 virtual/module 名称查 `SourceStore`。
 - 找到 source 后调用 `ensure_module(source_id)`。
 - 如果目标 source 的 `AstUnit` 已经登记到 resolver 的 active AST map，会递归推进目标 module pass。

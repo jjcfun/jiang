@@ -12,7 +12,7 @@
 例如[流方言](../../test/compiler/ir/framework/stream.jiang)用元素类型和时钟描述流，
 用 `signal.delay` 表示有状态的延迟。以下三步可以分别验证。
 
-1. **定义和验证。** 宿主将包身份与方言名交给 [Context](../../src/compiler/ir/schema.jiang#L814)。
+1. **定义和验证。** 宿主调用 [Context](../../src/compiler/ir/schema.jiang) 的 `dialect<stream.Signal>()` 取得方言句柄。
    方言定义类型、属性、操作、效果及局部验证器。`delay` 的输入和输出具有相同的流类型，
    延迟步数必须为正。该步只需要 IR，见[已有测试](../../test/compiler/ir/framework/run/dialect.jiang)。
 2. **选择目标。** 图检查可以保留 `signal.delay`。执行目标需要有保持时钟和状态语义的实现。
@@ -48,7 +48,7 @@
 宿主负责装载与版本、分配身份、选择目标和组装规则。每条规则声明适用的输入与输出，
 由宿主检查缺失、重复和歧义。先用普通模块静态组装，验证无需给
 [Jiang 转换流程](../../src/compiler/pipeline/convert.jiang#L95)追加按语言名称判断的分支。
-方言规则的动态装载仍待设计。跨动态库的接口只交付有作用域的句柄和约定的操作，
+首版动态装载接受声明式操作和替换规则。跨动态库的接口只交付有作用域的句柄和约定的操作，
 不把编译器内部内存布局固定为公共 ABI。
 
 方言的局部验证器同步检查已有结构。需要请求外部定义、布局或求值时，
@@ -58,8 +58,8 @@
 必须在相应检查前说明类型、控制流、借用、移动和效果，或先降为已有检查能理解的操作。
 没有相应契约时拒绝混用。
 
-目前框架有方言注册、异步 Pass、目标转换和请求机制。测试中的静态组装不能证明
-任意用户包已可动态注册方言。公开入口、版本协商和混合语义边界仍须单独验证。
+动态包目前可以声明同型一元操作、整数属性下界和一对一替换。任意验证函数、异步 Pass
+和请求生产者仍由宿主静态组装。自定义操作进入 Jiang 函数的混合语义边界尚未开放。
 
 ## Conversion 与构造权限
 
@@ -96,20 +96,67 @@
 包图从[求值后的包信息](../../src/compiler/dialect/jiang/sema/package_info.jiang)读取根路径、包类型与依赖。
 语言和生成器配置的完整校验仍待实现。
 
-## 语法 Provider 的位置
+## 用户语法转换的位置
 
 | 使用场景 | 扩展交付什么 | 谁验证 |
 | --- | --- | --- |
 | Jiang 中的 `#name` 或按扩展名导入的 Lang 文件 | 带原始位置的 Jiang 声明、成员、表达式、语句、类型、模式或属性 | 宿主核对角色和结构，随后进行普通 Jiang 语义检查 |
 | 需要独立类型、操作、合法性规则或转换阶段的前端 | 宿主注册的方言操作及转换规则 | 相应方言和 Pass，最终按目标复核 |
 
-标准库仍保留 [Provider](../../src/std/jiang/syntax/provider.jiang) 等旧版公开类型供原有程序使用。
-0.7 的新加载器只向用户包提供扫描和语法构造回调。内建包语言复用通用 Conversion。
+第三方语法通过 [std.jiang](../../src/std/jiang/jiang.jiang) 交付语法句柄，内部方言 `jiang.syntax` 由宿主维护。
+[宿主入口](../../src/std/jiang/host.jiang) 仅导出回调表、默认扫描和根提交。跨库传递的大型聚合值通过地址读写。
+D3.2.1 中上下文提供扫描、游标创建和诊断。Parser 读取片段，Builder 构造节点并接收切片，宿主负责提交。内建包语言复用通用 Conversion。
 它不持有整个编译会话，不能修改别的文件或直接发布定义。
 第二种扩展沿用[方言机制](ir-framework.md#方言体系)。需要查询布局、定义或求值的操作，
 由语义阶段通过已有请求完成。解析时构造的导入只表示语法，未选分支中的导入不触发文件读取。
 
 ### 当前实现范围
+
+D3.1 在包根识别 `@entry(syntax)`、`@entry(syntax, name)` 和 `@entry(dialect)`。
+语义入口记录保留模块、符号和语法键。宿主仅按根文件显式语法键选择工厂，同一实现的多个键共享上下文，
+独立文件只选择默认键。方言按声明符号登记，不能作为语法名调用。
+用户工厂按 `Input`、`Output`、`Target` 和 `Construction` 检查 [Conversion](../../src/std/ir.jiang)。
+同一 Trait 的 Context 和 Construction 由调用环境提供。内建清单使用内部 IR 上下文和构造器，
+用户包只收到本次调用的 `std.jiang.Context<L>` 和非泛型 `std.jiang.Builder`。无状态[最小入口](../../test/rebuild/fixtures/syntax_named/root.jiang)
+可以省略扫描和上下文工厂。
+
+D3.3 在语法工厂所在的库内通过泛型约束检查根文件的各个 `@entry(dialect)` 声明。
+宿主从规范化的清单路径、根文件路径和类型声明名逐级驻留符号，按符号取得 `ir.DialectId`。
+显示名在动态库仍加载时复制到 Context。重复加载、切换语法入口和依赖别名不改变身份。
+[跨库用例](../../test/compiler/ir/framework/run/dialect_libraries.jiang)对比同包不同入口和跨包同名声明。
+
+### 宿主注册与转换
+
+D3.4 将发现、激活、执行分开。包图记录依赖，宿主在 `Graph.load` 后调用
+`Graph.activate(ctx, files, root, alias_name, diagnostics)` 显式选择纯方言包。
+这里 `root` 是使用方的根文件，`alias_name` 是使用方绑定的语言名。混合包在构建语法工厂时也会激活。
+纯方言包没有语法工厂，`#model.Signal` 仍按语法入口缺失处理。
+
+[加载器](../../src/compiler/pipeline/language.jiang)先检查 `jiang_host_version` 和 `jiang_registry_abi`，
+缺少或不匹配时分别报 `lang_host_version_mismatch` 和 `lang_registry_abi_mismatch`。
+两个版本来自 [std.ir](../../src/std/ir.jiang)。工具链宿主契约变化时更新前者，跨库接口变化时更新后者。
+仅接受非空 UTF-8 显示名。`@life()` 排除参数借用，无法延长动态库常量区的寿命。
+
+[纯方言示例](../../test/rebuild/fixtures/dialect_only/root.jiang)通过以下方法声明流操作和规则。
+
+```jiang
+public Void register(std.ir.Registry& registry) {
+    registry.unary("delay", "stream", "ticks", 1);
+    registry.replace("small", "delay", "register_bank");
+    registry.replace("large", "delay", "ring_buffer");
+}
+```
+
+`register` 默认空实现。Registry 仅在回调期间有效。宿主复制声明并检查同批操作重名和规则来源，
+无效声明报 `lang_dialect_registration_failed`。同一 Context 按声明身份跳过已注册方言，修改声明需新建 Context。
+纯方言库在激活返回前关闭，混合包的库随语法实例保留。宿主持有验证器，规则中只保留宿主句柄。
+
+目标用 `ConversionTarget.include` 选择源方言、配置和目标方言，再交给 `PassManager.convert`。
+上例要求输入输出为同一个流类型，且唯一的 `ticks` 属性含一个至少为 1 的整数。
+目标方言提供 `register_bank` 和 `ring_buffer` 原型。规则沿用具体签名需要开启 `specialize_replacements`。
+使用时缺少规则、规则歧义和属性不合法分别报告 `missing_rule`、`ambiguous_rule` 和 `dialect_constraint`。
+[跨库测试](../../test/compiler/ir/framework/run/dialect_libraries.jiang)在库关闭后执行转换并核对失败时的原始 IR。
+注册与转换发生在宿主，语言库不加入目标链接输入。
 
 [包图](../../src/compiler/pipeline/package_graph.jiang)按清单身份保存别名和扩展名。同一语言包经两个别名
 调用时共享上下文。显式映射替换默认短名，使用方提供的扩展名列表整组覆盖提供方的默认值。
@@ -119,18 +166,43 @@
 [宿主构建](../../src/compiler/pipeline/language_build.jiang)在子会话中解析根文件的私有入口，
 在内存里为具体类型追加工厂。入口所在文件需导入 `std`。宿主链接临时动态库，取得各个函数后移除临时文件。
 大型聚合参数与结果通过地址传递。此接口面向同一工具链，不承诺跨版本二进制兼容。
-编辑会话复用库前检查源文件、传递输入和构建模式。当前对启用语言映射的文件保守重解析，
+编辑会话复用库前检查源文件、传递输入和构建模式。映射、调用源码或实现依赖变化时保守重建，
 尚未实现按每个别名精确失效或跨进程缓存。
 
-[用户块](../../src/compiler/pipeline/language_call.jiang)在同一实例上执行扫描和解析。默认扫描按嵌套块保存
-实例及 token。重试解析会恢复游标、诊断、子项和输出片段。句柄通过代际区分。当前支持表达式、
-顶层声明和声明序列，覆盖名称、十进制整数、Jiang 片段和嵌套用户块。只有返回的片段进入宿主解析器，
-独立文件须完整覆盖且返回声明。语法 IR、名称解析和类型检查沿用普通 Jiang 路径。
-标准库完整构造 API、其余角色、用户块内的内建扩展及列表回退尚未全部接入。
+### 从旧语法入口迁移
 
-见[双别名及独立文件](../../test/rebuild/run/language_aliases/main.jiang)、
-[自定义扫描](../../test/rebuild/run/language_sql/main.jiang)和
-[编辑回归](../../test/compiler/ir/framework/run/language_edits.jiang)。
+1. 把语言实现放进 `type = .lang` 的包，在根文件 `import std;`，用 `@entry(syntax)` 标记默认入口。
+   `@entry(syntax, query)` 增加具名入口。旧 Provider、`std.syntax` 和清单中的工厂名都已移除。
+2. 实现 `std.jiang.Syntax`，用 `convert` 的参数 `Context&`、`Input&!`、`Construction&!` 访问当前块。
+   [calc](../../test/rebuild/fixtures/calc/calc.jiang) 展示默认扫描和尾部检查。
+   需要共享状态时实现 `Syntax<State>` 和 `@life() public State create_context(Session& session)`。
+   同一实现的别名共享状态，每个块的扫描和转换使用同一实例。见[双别名入口](../../test/rebuild/fixtures/language/model.jiang)。
+3. 将节点构造迁到 `builder`。单个类型化节点由 `builder.ast(value)` 提交，序列传入数组的 `[..]`
+   或 `Vector.slice()`。普通语言包无需构造回调表。测试宿主时，大型聚合通过地址读写，
+   见[转换回调](../../test/lang/lang_syntax/run/syntax_conversion.jiang)和[上下文](../../test/lang/lang_syntax/run/lang_context.jiang)。
+4. 用当前工具链从源码重建动态库。旧库的版本拒绝由[跨库测试](../../test/compiler/ir/framework/run/dialect_libraries.jiang)检查。
+
+### 构造和提交范围
+
+[Builder](../../src/std/jiang/parser.jiang#L512) 负责构造和封装，[宿主](../../src/compiler/pipeline/language_call.jiang)
+核对句柄来源、位置、子项和类别，[解析器](../../src/compiler/pipeline/parse.jiang)检查插入点。
+
+| 公开操作 | 宿主行为 | 行为用例 |
+| --- | --- | --- |
+| `integer`、`int_literal`、`name` | 十进制整数、变量引用，保留来源 | [别名和局部变量](../../test/rebuild/run/language_aliases/main.jiang) |
+| `ast` 的九个重载 | 表达式、语句、声明、类型、模式、属性、成员、声明序列、成员序列 | [角色组合](../../test/rebuild/run/language_roles/main.jiang) |
+| `identifier`、`named_type`、`method` | 标识符、简单名称类型、无参静态方法 | [方法构造](../../test/rebuild/fixtures/roles/roles.jiang) |
+| `declarations`、`members`，两种序列的 `len` 和 `at` | 按原顺序读取、组合、提交，独立文件只接受声明或声明序列 | [包根](../../test/rebuild/run/language_root/entry.schema)、[组合示例](../../example/parser_composition/methods/methods.jiang) |
+| `with_attributes` | 文档附着到成员，保留原句柄 | [嵌套成员](../../example/parser_composition/app/main.jiang) |
+
+`parse_expression` 等片段方法只消费本次片段。外层分隔符交给语言包，调用者应检查剩余 token。
+括号内的逗号属于表达式。`parse_raw_block` 可取出嵌套语言和内建文档的结果；
+`#jiang.asm` 交给原生语句解析。回退恢复游标、试探诊断和语法节点，语言包自行管理其普通容器。
+[编辑回归](../../test/compiler/ir/framework/run/language_edits.jiang)逐轮对照冷编译结果和诊断。
+
+从仓库根目录运行 `python3 script/language_regression.py build/bin/jiangc`。脚本先核对
+[语言包源码摘要](../../test/profile/language-packages.sha256)，用空缓存编译，再核对根文件的声明类别、
+程序退出值以及失败输入的诊断代码、文件、行和列。比较两个宿主时分别运行同一命令，保持输入不变。
 
 ## Jiang 语法入口从源码到发布的目标
 
@@ -138,15 +210,15 @@
    `#doc`、`#asm` 允许包内语言别名覆盖，`///` 直接选择内建文档。独立文件按包内扩展名映射选择，
    保留原文件和偏移。内建实现可直接链接，用户实现可动态加载，两者遵循相同的调用契约。
 2. 同一语言实现按编译周期持有只读语言上下文，每个块独占一次调用的状态。
-   `scan` 确定边界并保留必要的 token，`parse` 在同一实例上按位置构造结果。
+   `scan` 确定边界并保留必要的 token，`convert` 在同一实例上按位置构造结果。
    扫描器必须在语言正文之前交还控制权，避免把 Markdown 或用户文本按 Jiang 词法报错。
-3. 普通解析器和 provider 的构造方法写入同一种 `jiang.syntax`。对外保留不透明的
-   [Ast 句柄和角色](../../src/std/jiang/syntax/parser.jiang#L77)。调用期可以持有尚未挂接的语法片段，
+3. 普通解析器和用户转换的 Builder写入同一种 `jiang.syntax`。对外保留不透明的
+   [Ast 句柄和角色](../../src/std/jiang/parser.jiang#L70)。调用期可以持有尚未挂接的语法片段，
    只把返回根可达的内容接入目标区域。构造顺序不决定执行顺序。例如先构造的两个分支表达式
    必须分别属于 `if` 的两个区域。只保留一份文件语法，不长期保存旧 AstUnit 或扩展镜像树。
 4. 嵌套块与 Jiang 片段共享本次解析的源码、块身份及保存点。显式回溯恢复游标、语法修改、
-   列表和试探诊断，废弃旧句柄。调用失败撤销未提交结果，保留实际错误。取消后丢弃候选，
-   先释放块，再释放语言上下文及动态库。provider 自身的外部副作用不在回溯范围内。
+   子项和试探诊断，废弃旧句柄。调用失败撤销未提交结果，保留实际错误。取消后丢弃候选，
+   先释放块，再释放语言上下文及动态库。转换实例自身的外部副作用不在回溯范围内。
 5. 文件任务完成角色、位置和 IR 验证，按最终语法建立声明和隐式候选，再由现有解析请求发布。
    用户代码生成的名字可能从未出现在原始 token 中，文档正文中的名字也不应变成依赖。
    单个嵌套块没有独立的发布、缓存或调度队列。
@@ -154,7 +226,7 @@
 ## 包信息与插件发现
 
 [内建转换](../../src/lang/package/convert.jiang)把字段、依赖和具名块展开为普通导入、
-构造表达式及公开常量 `info`。类型和默认值以 [PackageInfo](../../src/std/jiang/package.jiang) 为准。
+构造表达式及公开常量 `info`。类型和默认值以 [PackageInfo](../../src/std/package_info.jiang) 为准。
 隐式导入直接指向这个标准库模块，与用户通过 `std.jiang` 访问的类型共享定义身份。
 依赖、语言、扩展名和生成器列表各自由文件私有常量持有数组，`info` 借用对应的切片。
 语法保留包声明来源，不能凭名为 `info` 的普通常量认定包边界。

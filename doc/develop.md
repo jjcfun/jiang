@@ -7,11 +7,16 @@
 
 0.6.1 在异步循环中可能从错误的局部槽读取已经移入协程帧的数组下标。
 `src/compiler/jiangc.jiang` 是唯一的编译器入口。自举链为 `0.6.1 stable → 0.7.0-bootstrap next → 0.7.0 next → stable`。
-过渡源码固定在 `bootstrap/0.7.0` 的 `42a6998e0`。该版本减少嵌套协程的借用分析和布局计算开销，
+过渡源码位于 `bootstrap/0.7.0` 工作树。该版本减少嵌套协程的借用分析和布局计算开销，
 限制大子帧的内嵌，并将取消通知与子协程恢复分开调度。帧布局计算包含隐式取消路径，
 以便恢复后仍能按初始化状态清理局部值。旧种子可能丢失只在取消时读取的析构标志。
 该种子在检查泛型 Trait 约束时区分不同实参，保证构造方言权限按类型检查。
-在主仓库根目录设置 `BOOTSTRAP_SOURCE` 指向该提交的独立工作树，执行以下命令。
+`std.jiang` 改为目录模块后，过渡编译器展开 `#package` 时必须通过 `__jiang_package_types`
+直接加载 `src/std/package_info.jiang`。`src/std/jiang/package.jiang` 只声明模块。
+旧种子在标准库清单报 `unresolved type in namespace: PackageInfo` 时需要重建过渡编译器。
+过渡编译器还需解析 Trait 形参上的默认类型并在声明处检查类型名，才能读取 `std.jiang.Syntax<S = EmptyState>`。
+省略实参的实例化由 0.7 next 验证。过渡编译器自身只需要编译声明。
+在主仓库根目录设置 `BOOTSTRAP_SOURCE` 指向已同步上述改动的独立工作树，执行以下命令。
 
 ```bash
 export BUILD_DIR="$PWD/build/rebuild-0.7/bootstrap"

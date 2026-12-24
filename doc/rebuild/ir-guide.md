@@ -449,7 +449,7 @@ body.location(op)
 使用教学伪代码：
 
 ```jiang
-_ arith = ctx.dialect("core.arith");
+_ arith = ctx.dialect<Arith>();
 
 _ add = arith.define_operation(
     name = "add",
@@ -518,7 +518,7 @@ geometry
 使用教学伪代码：
 
 ```jiang
-_ geometry = ctx.dialect("geometry");
+_ geometry = ctx.dialect<Geometry>();
 
 _ vec2 = geometry.define_type("vec2");
 

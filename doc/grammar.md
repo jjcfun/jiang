@@ -32,7 +32,7 @@ exponent    <- ("e" / "E") ("+" / "-")? decimal_int
 single_quoted    <- /* 单引号定界 token，字符语义由 Jiang parser 解释 */
 double_quoted  <- /* 双引号定界 token，字符串语义由 Jiang parser 解释 */
 provider_path
-            <- ident ("." ident)*
+            <- ident ("." ident)?
 raw_block   <- /* `#provider_path { ... }` 中由 lang provider scan 确定边界的原始 block */
 doc_body    <- /* builtin `#doc` 扫描的以独占行 `#end` 结束的 Markdown */
 
@@ -97,7 +97,7 @@ member_decl <- leading_attribute* member_modifier* member_decl_body
 leading_attribute
             <- meta_attribute
              / doc_attribute
-             / "@" "entry" "(" ("main" / "lang" / "generate") ")"
+             / "@" "entry" "(" ("main" / "generate" / "syntax" ("," ident)? / "dialect") ")"
              / "@" "where" "(" where_constraints ")"
              / "@" "life" "(" life_constraints ")"
              / "@" "alias" "(" alias_attribute_bindings ")"
@@ -542,8 +542,11 @@ variant 必须写在成员之前；存在 method 或嵌套 nominal 成员时，�
 `public trait Hashable: Equatable { ... }`。
 
 ```peg
-trait_decl  <- "trait" name generic_params? trait_list?
+trait_decl  <- "trait" name trait_params? trait_list?
                (";" / trait_body)
+
+trait_params <- "<" trait_param ("," trait_param)* ","? ">"
+trait_param  <- name "=" type / generic_param
 
 trait_body  <- "{" trait_member* "}"
 
@@ -561,6 +564,12 @@ associated_item_bound
 trait_method_decl
             <- result_type name function_tail
 ```
+
+Trait 的默认类型形参必须连续位于末尾。默认值在声明处解析，可以使用前面的类型形参。
+实例化时先补齐位置实参，再检查具名关联项。例如 `Pair<A = Int, B = A>` 的 `Pair<Bool>` 等价于 `Pair<Bool, Bool>`。
+
+`trait Wrapped<S>: Source<Item = Box<S>>` 固定了继承的 `Item`。
+写成 `trait Wrapped<S>: Source { associated Item = Box<S>; }` 时，具体实现可以覆盖这个默认值。
 
 ## extend
 
@@ -946,7 +955,7 @@ pattern_list
 
 ## 内置包信息语法
 
-包体由内置 Provider 解析，字段表达式复用 Jiang parser，展开结果是普通声明集合。
+包体由内建 `#package` 模块解析，字段表达式复用 Jiang parser，展开结果是普通声明集合。
 所有包声明都必须提供 `root`。缺省 `type` 使用 `.lib`，缺省 `version` 使用空字符串。
 
 ```peg

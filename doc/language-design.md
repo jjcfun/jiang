@@ -104,37 +104,34 @@ User user = #sql {
 }
 ```
 
-lang package root 用 `@entry(lang)` 标记一个可无参数构造、满足 `std.jiang.syntax.Provider` 的具体类型。
-入口类型名称任意，可保持私有；标记不能附着 alias／重导出，也不从导入文件继承。
-编译器在 host 上把该 package 编译成 dynamic library，lexer/parser 在 syntax 阶段调用 provider。
-Provider 通过关联类型 `LangContext` 和静态 `create_context(Session&)` 创建语言级状态。
-无状态 Provider 默认使用 `EmptyLangContext`，可以省略关联类型与初始化方法；
-自定义上下文应提供自己的 `create_context`。
+语言包根用 `@entry(syntax)` 或 `@entry(syntax, name)` 标记可无参数构造的具体转换类型。
+入口可以私有，不能标记 alias 或从导入文件继承。内建清单与第三方入口共用
+[`ir.Conversion`](../src/std/ir.jiang)。`std.jiang.Syntax<S = EmptyState>` 继承该协议。宿主为用户语法限定 Input 为 `std.jiang.Input`、
+Output 为 `std.jiang.Ast`、Target 为 `std.jiang.Target`。Context 和 Construction 分别绑定
+`std.jiang.Context<S>` 和 `std.jiang.Builder`，动态库只借用当前调用的能力。
+无状态转换使用默认扫描器和空上下文。`Syntax<S>` 通过 `create_context(Session&)` 构造共享状态。
+`extend Syntax<EmptyState>` 提供空状态的默认实现，其他状态由入口显式构造。
 Session 提供宿主符号表的 `intern`；该状态按实际语言身份在一个编译周期内共享，块实例独立创建。
-`scan`、`parse` 接收 `SyntaxContext<LangContext>&`，通过只读 `lang` 引用访问状态，
-通过 `syntax` 访问块级回调。共享对象不捕获 Session 借用，释放顺序为块、语言状态、动态库。
+`scan`、`convert` 接收 `Context<State>&`，通过只读 `lang` 引用访问状态，
+通过上下文方法扫描、创建解析器和报告诊断。共享对象不捕获 Session 借用，释放顺序为块、语言状态、动态库。
 
-语言层规则（下列 invocation 限制适用于用户 lang package；内建 `#doc` provider 自己扫描
+语言层规则（下列 invocation 限制适用于用户 lang package；内建 `#doc` 自己扫描
 文档块 header）：
 
-- Jiang 源码内使用 block invocation：`#alias { ... }`；独立 Lang 文件按扩展名选择 Provider。
+- Jiang 源码内使用 block invocation：`#alias { ... }`；独立 Lang 文件按扩展名选择默认转换。
 - 当前不支持 `#alias(...)`。
-- 当前不支持源码内声明多个 parser 入口。
-- 一个 lang package 只提供一个默认 provider。
-- provider 返回 opaque `Ast` 根句柄。compiler 根据 invocation 位置验证根节点的实际语法角色；当前支持
-  expression、statement、declaration/member、type、pattern 和 attribute 位置。
-- provider 不能直接生成 Semantic Model、JIL、后端 IR，也不能绕过普通 resolve/type check。
-- DSL 生成的节点和普通 Jiang 源码节点进入同一套 resolve/sema/JIL/backend。
-- Provider 的 `import_expression()` 接收包名或文件路径字面量，构造返回 namespace 的表达式；
-  可用于条件分支和 `alias_declaration()` 的表达式目标，构造时不加载导入模块。
-- Provider 的 `declarations()` 只组合声明，不引入作用域或执行。`comptime_block()` 接收局部语句
-  和可选尾表达式，遵循普通 comptime 的词法作用域与求值规则；条件使用普通 `if_expression()` 组合，
-  不提供向外发布分支声明的专用 comptime-if 机制。
+- `#alias.name { ... }` 只选择显式声明的具名入口。找不到名称时直接报错。
+- 每包至多一个默认入口，短名与独立文件使用它。允许只有具名入口或只声明方言。
+- D3.2 接受表达式、顶层声明及声明序列。宿主按调用位置检查根类别，独立文件必须完整扫描。
+- 生成的名称与整数直接插入语法 IR。显式借用的 Jiang 源码片段交给原生解析器。
+- 所有结果继续经过普通名称解析、语义检查和目标转换。
+
+下列其他结果类别是标准库接口的设计范围，其余宿主支持情况见[扩展实现说明](rebuild/language-extensions.md#当前实现范围)。
 
 公共解析结果通过 `Ast.role()` 区分 Expr、Stmt、Decl、Type、Pattern、Attribute、Member、
 声明序列和成员序列；`as_expr()`、`as_decl()`、`as_member()` 等类型化取出在类别不匹配时返回 null。
 `declarations()`／`members()` 即使只有一个元素，也保留序列类别；空序列同样保留声明／成员的区别。
-调用方通过 `parser.len(sequence)` 和 `parser.at(sequence, index)` 读取序列，不能把序列当单个声明。
+调用方通过 `builder.len(sequence)` 和 `builder.at(sequence, index)` 读取序列，不能把序列当单个声明。
 顶层只接收声明类结果，成员位置只接收成员类结果；实际节点和序列内容由宿主验证。
 
 默认扫描支持嵌套 RawBlock。默认 parser 的 `parse_raw_block()` 消费当前位置的块，返回 `Ast?`；
@@ -148,33 +145,20 @@ token，再将块身份映射到自己的 K 并 `emit`。扫描不得越过 toke
 该重载不移动自定义 cursor，消费由调用方负责。块身份只在原编译调用的源码／块存储内有效，
 重建 token 的 span 必须与登记块一致；无效身份、错配或越界 span 报诊断。
 
-公共 `Parser.checkpoint()`／`rewind()` 采用调用期保存点：记录 cursor、诊断位置、AST 保存点与
-列表撤销日志位置。保存点身份同时校验所属 parser／上下文，回退保留目标保存点并使后续保存点失效。
-节点和列表使用不可复用的代际，避免回退后编号复用使旧句柄重新有效；旧节点的 Attribute／Modifier
-修改通过同一 AST 撤销路径恢复。保存点及列表日志在调用结束时回收，AST 历史在外层解析结束时回收。
-默认扫描保留可重复读取的 token；RawBlock 重试重新调用 parse，不重放旧 AST，也不重建语言上下文。
-自定义 Provider 必须自行保证重复解析所需的 token／状态仍可使用；普通容器和外部副作用不在回溯范围。
+语法构造方法由 `std.jiang.Builder` 提供。构造多个节点时传入切片，构造器逐个核对节点身份。
+`Parser.checkpoint()` 记录游标、诊断位置、节点和子项的数量。`rewind()` 保留目标保存点，
+使其后创建的保存点和句柄失效。回退不恢复调用方的 Vector、转换实例字段或文件写入。
 
-
-独立 Lang 文件采用普通文件 import，也可直接作为生成输入。Provider 在 `#package` 中用
+独立 Lang 文件采用普通文件 import，也可直接作为生成输入。语言包 在 `#package` 中用
 `lang { extensions = ["schema", "sch"]; }` 声明自身扩展名；使用方通过
 `lang sql { package = sql; extensions = ["model"]; }` 整组覆盖。两边均未配置时默认使用语言别名。
 映射只作用于文件所属包，`.jiang` 保留原生语法；无映射或映射冲突均报错，不猜测解析语言。
 文件 invocation 的 `Input.delimiter` 为 `.none`，`body_start` 为 0，扫描范围必须覆盖整个文件，
 结果必须是声明或声明集合。源码身份及位置保持原文件，不生成带有虚构前缀的包装源码。
 
-provider 有两个阶段：
-
-```text
-scan(input, syntax) -> ScanResult
-parse(input, syntax) -> Ast
-```
-
-lexer 看到 `#alias {` 后创建 per-block provider 实例并调用 `scan`。`scan` 负责判断 DSL block
-边界，并可把私有 token/cache 保存在 provider 实例字段中。parser 后续读到 `raw_block` token 时
-调用同一实例的 `parse`。provider 通过 `Parser<K>` 的 typed factory 直接把普通 Jiang syntax 写入
-compiler-owned `AstUnit`，最后只返回根节点 `Ast`；不公开 compiler AST data，也不建立 mirror tree。
-编译器内建 provider 包括 inline asm 和 API 文档。
+宿主为每个块创建一个转换实例。可选的 `scan` 确定块边界并保存私有词法状态。
+解析到该块时，宿主调用同一实例的 `convert`。转换通过 `Context` 创建解析器并报告诊断，
+通过 `Builder` 构造节点，返回 `Ast` 根句柄。宿主检查根的类别、源码位置和有效期。
 文档语法：`///` 生成单行声明文档；`#doc` / `#jiang.doc` 只接受以独占行 `#end`
 结束的多行 Markdown。两种形式生成相同的文档 attribute，供反射和 LSP 读取。
 `#asm { ... }` / `#jiang.asm { ... }` 生成 inline asm；`#doc` /
@@ -918,8 +902,11 @@ namespace skeleton，并由 import 状态截断，不复制或递归展开 wildc
 
 文件导入可以访问当前包中的文件。目录模块也可以按文件路径导入所属宿主包的普通源码。
 独立源码包之间通过 `dependencies` 和 `import dep;` 连接。
-字符串目录导入只能进入同一包边界内、由目标声明为 `type = .module` 的目录模块。
-目录模块的实现文件和 `package.jiang` 禁止从目录外直接按文件导入，边界检查也适用于尚未加载的配置。
+同一宿主包中的目录模块可以用相对目录路径互相导入，无需重复声明 `dependencies`。
+目标目录必须声明 `type = .module`，由 `root` 选择公开接口。普通源码导入环沿用文件导入规则，
+包配置求值与显式包依赖仍须无环。
+模块外禁止按文件路径导入模块的入口、实现文件或 `package.jiang`。嵌套模块不能从外部越过父模块访问。
+边界检查同时核对规范化的书写路径和解析符号链接后的路径，在目标模块加载之前就生效。
 
 ### 包信息声明
 
@@ -946,12 +933,12 @@ namespace skeleton，并由 import 状态截断，不复制或递归展开 wildc
 ```
 
 普通字段值使用 Jiang 表达式；依赖名和 `package = tools` 中的 `tools` 是配置别名，后者不执行
-模块导入。扩展名使用字符串表达式列表。无别名的 `lang { extensions = [...] ; }` 描述 Provider
+模块导入。扩展名使用字符串表达式列表。无别名的 `lang { extensions = [...] ; }` 描述 语言包
 自身的扩展名。所有包必须声明 `root`。`type` 可取 `.lib`、`.bin`、`.lang` 或 `.module`，
 省略时默认为 `.lib`。
 
-`.lang` 依赖默认以依赖别名注册；Provider 未声明扩展名时使用该别名作为扩展名。宿主可用
-`lang <name> { package = <dependency>; }` 指定语言别名，非空 `extensions` 列表覆盖 Provider 的
+`.lang` 依赖默认以依赖别名注册；语言包 未声明扩展名时使用该别名作为扩展名。宿主可用
+`lang <name> { package = <dependency>; }` 指定语言别名，非空 `extensions` 列表覆盖 语言包 的
 声明。扩展名须符合标识符规则，不得重复或使用保留的 `jiang`；合并后的映射也不能相互冲突。
 
 `generate <name>` 必须指定 `package` 或 `module` 其中之一；前者引用已声明的依赖，后者为本包
@@ -967,7 +954,7 @@ namespace skeleton，并由 import 状态截断，不复制或递归展开 wildc
 
 包信息初始化可使用基础类型、标准库及本包独立 helper；不能直接或间接导入正在声明的 root，
 也不能先把依赖源码当成本包 helper 加载、再把它登记为另一个包。root 必须是本包内部文件。
-依赖和 Provider 在包信息求值后准备，生成任务不会参与配置初始化。
+依赖和 语言包 在包信息求值后准备，生成任务不会参与配置初始化。
 标准库自身的包入口也使用这套流程；内置 `std` 入口预先提供 `PackageInfo`，允许在配置阶段加载，
 不依赖标准库的包信息完成登记。这个基础入口不受上述 root 限制，实际常量循环仍按普通语义报错。
 
@@ -1110,13 +1097,21 @@ T add<T>(T left, T right);
 
 ### 显式入口
 
-`@entry(kind)` 标记 root file 中的直接声明。每个 root、每个 kind 至多一个入口；
+`@entry(kind)` 标记 root file 中的直接声明。每个 root 的 main 和 generate 各至多一个。
 标记不附着 alias／重导出，也不沿 import 递归选择。函数重载可以只标记其中一个。
 入口身份不改变普通可见性，私有声明仍然私有。
 
 `@entry(main)` 指定程序入口，函数须非泛型、同步、无参数且有函数体，返回整数类型或 `Void`。
 没有显式标记时沿用普通 `main`；存在显式标记时优先采用该声明，不回退到同名函数。
-`@entry(lang)` 指定语法 Provider 类型，其构造和方法由 Provider 契约约束。
+语法入口使用 `@entry(syntax)`。同一具体 struct 可叠加默认入口和多个
+`@entry(syntax, name)`。每个名称在包根唯一，重复标记同一类型的同一键也报错。
+`@entry(dialect)` 以直接声明的具体 struct 为身份，允许多个不同类型，不占用语法名称。
+语法调用使用 Conversion。语言包构建语法工厂时，方言入口须实现 `std.ir.Dialect`。
+`name()` 提供显示名。宿主按包清单、根文件与具体声明统一身份。同一类型的不同别名共享身份，
+不同声明可以同名。构造权限 `std.ir.Allows<D>` 按同一名义类型检查。
+纯方言包由宿主显式激活，混合包也可随语法工厂激活。宿主核对版本后调用 `register`，
+同一 Context 中按方言身份去重。名称与声明在回调期间复制。宿主选择目标和规则，执行验证与转换。
+`@life()` 表示没有来自参数的借用，不保证动态库卸载后仍可访问原切片。
 `@entry(generate)` 指定独立生成任务的函数入口，签名为 `Void (reflect.Module)`。
 
 ### 类型化 metadata
@@ -1131,7 +1126,7 @@ expr 隐式执行普通编译期求值，函数不需要专门标记；结果必
 
 Lang factory 的 `declaration_meta(span, expr)` 返回附着到后续声明的 attribute；
 `declaration_meta(decl, span, expr)` 向已有声明追加，`module_meta(span, expr)` 返回独立模块项，
-可直接放入 Provider 的声明集合。它们与原生语法产生同一类附着，不在 Provider 进程内执行 metadata 表达式。
+可直接放入 语言包 的声明集合。它们与原生语法产生同一类附着，不在 语言包 进程内执行 metadata 表达式。
 
 ### 生成器来源
 
@@ -2157,7 +2152,7 @@ block 而诊断，不把这种写法解释成静默丢弃 namespace 值。
 补充原则：
 
 - `#` 保留给 custom syntax / lang invocation；`comptime {}` 是核心语言语法，`@` 用于 attribute。
-- host lexer 只识别 provider path 和 raw block envelope；DSL body 的内部 token/cache 由 provider 自己维护。
+- host lexer 只识别 语言包路径 和 raw block envelope；DSL body 的内部 token/cache 由转换实例维护。
 - 自定义语法必须返回 Jiang syntax tree，不能通过字符串拼接回灌 host parser 来隐藏错误位置。
 - 自定义语法不能绕过基础语言的错误恢复、诊断 span 和 IDE/LSP 能力。
 - Semantic Model-level、JIL-level 或 backend-level plugin 不属于当前 Lang Package 设计。

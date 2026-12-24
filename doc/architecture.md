@@ -94,9 +94,9 @@ Jiang 编译器采用 `CompilerStore + Phase Contract + Pass Pipeline` 的开发
   - 消费：source text、keyword store、lang registry。
   - 禁止：名字解析、类型判断、布局、codegen 语义。
 - `lang`
-  - 生产：lang provider registry、provider dynamic library handle、compiler-owned AST fragment。
-  - 消费：package manifest、artifact cache、host dynamic library loader、`std.jiang.syntax.Provider`。
-  - 禁止：生成 Semantic Model/JIL/backend IR、依赖普通 import/name resolve 查找 provider。
+  - 生产：语法与方言入口索引、宿主动态库句柄、语法片段。
+  - 消费：package manifest、artifact cache、host dynamic library loader、`std.ir.Conversion`、`std.jiang.Context`、`std.jiang.Builder`。
+  - 禁止：生成 Semantic Model/JIL/backend IR、依赖普通 import/name resolve 查找语法入口。
 - `resolve`
   - 生产：core/module graph、namespace、`DefId`、名字绑定、Semantic Model。
   - 消费：AST、source、package manifest、compiler-known core root。
@@ -317,15 +317,15 @@ definition、type 和 span，并直接返回已有 `DefId`、`TypeId` 与 `Sourc
   不暴露函数 body 或编译器内部模型，句柄仅在当前求值会话有效；详见[反射与生成](compiler/reflection.md)。
 - `incremental` 负责 hashing、cache key、依赖图和复用策略；详见
   [Incremental Compilation 设计](compiler/incremental.md)。
-- `lang` 负责 `type = lang` provider discovery、入口 source path/package 两级 registry 构建、
-  wrapper dylib 构建、host dylib 加载和 syntax-stage provider invocation；
+- `lang` 负责 `type = .lang` 入口索引、入口 source path/package 两级 registry 构建、
+  wrapper dylib 构建、host dylib 加载和 语法转换调用；
   详见 [DSL / Lang Package](compiler/dsl.md)。
 - `artifact` 保存 source/interface/object/package artifact 的 key、fingerprint、path 和物理容器
   适配；`.ji` 分段保存语义 interface、文档和读取记录等事实，debug object 记录位于 `.jbuild`，路径由 stable source
   identity 与固定 unit kind 推导，不保存 session-local ID。
   release executable 使用 whole-package codegen；
   `package_fingerprint` /
-  `package_artifact` 只服务 module graph 之前发现的 lang provider dylib。
+  `package_artifact` 只服务 module graph 之前发现的 语言包动态库。
 - `store` 是跨阶段事实集合聚合点；普通阶段通过 store API 查询，
   不直接依赖其他阶段内部表。
 - `support` 只放可复用容器和工具，不 import 编译阶段模块。
@@ -380,7 +380,7 @@ src/
   compiler/     编译器、runtime 与私有 system/support
     source/     package、source file、source manager、source map
     syntax/     token、lexer、parser、flat AST
-    lang/       provider registry、wrapper dylib 与 runtime bridge
+    pipeline/   语言包入口索引、动态库构建与宿主回调
     artifact/   source .ji、object key、package artifact key/path、fingerprint
     db/         QueryEngine、per-query cache 与 typed query
     diagnostic/ diagnostic model、source map、reporter
@@ -391,7 +391,7 @@ src/
     system/     私有 host/target OS provider、startup、filesystem、process
     support/    arena、list、hash、unicode 等通用工具
   std/          用户可导入的标准库 package
-  lang/         随发行版提供的 builtin/custom language provider
+  lang/         随发行版提供的 内建语言包
   tool/         可选的叶子工具，不被 compiler、lang 或 std 依赖
 ```
 
@@ -479,7 +479,7 @@ public trait Indexable {
 
 `test/lang` 当前按语言功能组织，每个功能目录内部再按结果类型组织。功能目录会随语言能力增长，
 例如 aggregate、backend、comptime、constant、control_flow、driver、error_handling、
-function、generic、import、lang_package、lang_provider、lifetime、literal、nominal、
+function、generic、import、lang_package、lang_syntax、lifetime、literal、nominal、
 ownership、package、process、runtime、syntax、system、token 和 type 等。不要在架构文档里
 维护完整目录镜像；新增语言功能时按实际功能归档，并保证结果类型目录语义一致。
 

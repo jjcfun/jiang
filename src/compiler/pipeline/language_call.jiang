@@ -1,9 +1,13 @@
 #doc(module)
-    用户语言只交付被选中的语法片段。块拥有扫描结果和嵌套实例，回退丢弃试探片段，文件解析器负责生成语法 IR。
+    用户转换交付语法操作与显式借用的 Jiang 源码片段。块拥有扫描结果和嵌套实例，回退丢弃未选根。
 #end
 import std;
-alias api = std.jiang.syntax;
+alias docs = import "../../lang/doc";
+alias string = import "../support/string.jiang";
+alias api = std.jiang;
 alias Token = api.Token<api.TokenKind>;
+alias ir = import "../ir";
+alias syntax = import "../dialect/jiang/syntax";
 alias scanner = import "../lexical/tokenizer.jiang";
 alias source = import "../source.jiang";
 alias diagnostic = import "../diagnostic.jiang";
@@ -21,11 +25,49 @@ public Void error(scanner.Inputs&! store, api.Source text, api.Span span, UInt8[
     store.diagnostics.add(diagnostic.Diagnostic(.error, .parser, diagnostic.DiagnosticCode(code), range, code));
 }
 
-struct Fragment: Copyable {
-    Int role;
-    Int start;
-    Int end;
-    Int generation;
+/// 顶层和嵌套块共用限定名称解析，空名称选择默认实现。
+@life(return: text)
+public (ir.Attribute, api.Input)? opening(
+    ir.Context& scope_ctx, scanner.Tokenizer&! lexer, scanner.Inputs&! store, api.Source text, api.Span prefix
+) {
+    _ token! = lexer.next(store);
+    _ key! = syntax.spelling(scope_ctx, "");
+    _ span! = prefix;
+    if token.kind is .dot {
+        _ part = lexer.next(store);
+        guard part.kind is .ident(id) else { error(store, text, part.span, "expected_identifier"); return null; }
+        key = syntax.spelling(scope_ctx, store.symbols.text(id));
+        span = api.Span(prefix.start, part.span.end() - prefix.start);
+        token = lexer.next(store);
+    }
+    guard token.kind is .left_brace else { error(store, text, span, "lang_expected_block"); return null; }
+    return (key, api.Input(text, span, token.span.start, .brace));
+}
+
+/// 宿主选择操作名与属性，用户无法指定任意 IR 操作。插入点由文件解析器提供。
+public struct Leaf: Copyable {
+    public ir.OperationName op;
+    public ir.Attribute value;
+    public ir.Location site;
+}
+
+/// 只有显式 parse_expression / parse_declaration 留下原始 Jiang 输入。生成节点不再编码成 token。
+public struct Root: Movable {
+    public Int role;
+    public Leaf? leaf = null;
+    public syntax.Documentation? document = null;
+    public Bool exported = false;
+    public list.ArrayList<Token> native! = list.ArrayList<Token>();
+    public list.ArrayList<Root> nested! = list.ArrayList<Root>();
+    Int generation! = 0;
+
+    /// 声明可以同时被多个候选序列引用，回退时各自释放。
+    Root duplicate(self) {
+        _ result! = Root(role = self.role, leaf = self.leaf, document = self.document, exported = self.exported);
+        for t in self.native.slice() { result.native.add(t); }
+        for ref child in self.nested.slice() { result.nested.add(child.duplicate()); }
+        return result;
+    }
 }
 
 struct Save: Copyable {
@@ -33,13 +75,13 @@ struct Save: Copyable {
     Int owner;
     Int cursor;
     Int errors;
-    Int output;
     Int nodes;
     Int children;
 }
 
 struct Block: Movable {
     Int id;
+    Int implementation;
     Void* instance;
     RawFn<Void, Void*> drop;
     api.Span name;
@@ -47,6 +89,7 @@ struct Block: Movable {
     Int hash;
     Int end! = 0;
     list.ArrayList<Token> tokens! = list.ArrayList<Token>();
+    list.ArrayList<syntax.Documentation> documents! = list.ArrayList<syntax.Documentation>();
     list.ArrayList<Block> nested! = list.ArrayList<Block>();
 
     deinit(self) {
@@ -68,8 +111,7 @@ struct Call: Movable {
     Block&! block;
     Int limit;
     Int depth;
-    list.ArrayList<Token> output! = list.ArrayList<Token>();
-    list.ArrayList<Fragment> nodes! = list.ArrayList<Fragment>();
+    list.ArrayList<Root> nodes! = list.ArrayList<Root>();
     list.ArrayList<Int> children! = list.ArrayList<Int>();
     list.ArrayList<Save> saves! = list.ArrayList<Save>();
     Int generation! = 0;
@@ -81,18 +123,16 @@ struct Call: Movable {
         error(self.store, self.input.source, self.input.name_span, code);
     }
 
-    Int save(Self&! self, Int role, Int start) {
+    Int save(Self&! self, Root value!) {
         self.generation += 1;
-        self.nodes.add(Fragment(role = role, start = start, end = self.output.len(), generation = self.generation));
+        value.generation = self.generation;
+        self.nodes.add(value);
         return self.nodes.len() - 1;
     }
 
-    Bool copy(Self&! self, Int id, Int role) {
-        if (id < 0 || id >= self.nodes.len()) { return false; }
-        _ node = self.nodes.get(id);
-        if (node.role != role) { return false; }
-        for Int i in node.start..node.end { _ item = self.output.get(i); self.output.add(item); }
-        return true;
+    Int invalid(Self&! self, UInt8[]& code) {
+        self.fail(code);
+        return self.save(Root(role = -1));
     }
 
     Token nested(
@@ -101,16 +141,46 @@ struct Call: Movable {
         _ file = source.SourceId(text.source_id.value);
         _ lexer! = scanner.Tokenizer(file, .lexer, text, bounds);
         _ hash = lexer.next(store);
-        _ name = lexer.next(store);
         _ bad = Token(.error(), bounds);
-        guard hash.kind is .hash && hash.span.start == bounds.start && name.kind is .ident(key)
-            else { error(store, text, hash.span, "lang_provider_invalid_request"); return bad; }
-        _ selected = language.select(scope, store.symbols.text(key), false);
+        _ line = hash.span.length == 3;
+        _ name! = if line { hash } else { lexer.next(store) };
+        Bool qualified! = false;
+        if name.kind is .ident(id) && string.equal(store.symbols.text(id), "jiang") {
+            qualified = true;
+            if !(lexer.next(store).kind is .dot) { return bad; }
+            name = lexer.next(store);
+        }
+        guard hash.kind is .hash && hash.span.start == bounds.start else { return bad; }
+        language.Selection selected! = .doc;
+        if (!line) {
+            guard name.kind is .ident(key) else { return bad; }
+            selected = language.select(scope, store.symbols.text(key), qualified);
+        }
+        if selected is .assembly { return hash; }
+        if selected is .doc {
+            _ doc! = docs.Scanner();
+            _ input = api.Input(text, name.span, name.span.end(), if line { .line } else { .none });
+            _ scanned = doc.scan(input);
+            if doc.issue is .some(issue) {
+                error(store, text, issue.span, diagnostic.context_diagnostic_code(issue.kind));
+                return bad;
+            }
+            _ end = scanned.body_span.end();
+            if (end > bounds.end() || doc.module_target) {
+                error(store, text, name.span, "lang_syntax_invalid_request");
+                return bad;
+            }
+            _ body = doc.content_span;
+            _ site = ir.Location(source = file.index, start = bounds.start, length = end - bounds.start);
+            _ content = ir.Location(source = file.index, start = body.start, length = body.length);
+            block.documents.add(syntax.Documentation(owner = bounds.start, site = site, content = content,
+                block = doc.block));
+            return Token(.raw_block(-block.documents.len()), api.Span(bounds.start, site.length));
+        }
         guard selected is .user(id) else { error(store, text, hash.span, "lang_dependency_not_found"); return bad; }
-        _ open = lexer.next(store);
-        guard open.kind is .left_brace else { error(store, text, hash.span, "lang_expected_block"); return bad; }
-        _ input = api.Input(text, name.span, open.span.start, .brace);
-        guard scan(scope, store, input, id, bounds.end(), depth + 1, hash.span.start)
+        guard opening(scope.ctx, lexer$.mut_ref(), store, text, name.span) is .some(entry, input)
+            else { return bad; }
+        guard scan(scope, store, input, id, entry, bounds.end(), depth + 1, hash.span.start)
             is .some(child)
             else { return bad; }
         _ span = api.Span(bounds.start, child.end - bounds.start);
@@ -120,18 +190,22 @@ struct Call: Movable {
     }
 
     Int expand(Self&! self, Token raw) {
+        if raw.kind is .raw_block(key) && key < 0 && key >= -self.block.documents.len() {
+            _ doc = self.block.documents.get(-key - 1);
+            if (doc.site.start == raw.span.start && doc.site.length == raw.span.length) {
+                return self.save(Root(role = 5, document = doc));
+            }
+        }
         guard raw.kind is .raw_block(id) && id >= 0 && id < self.block.nested.len()
-            else { self.fail("lang_provider_invalid_request"); return -1; }
+            else { self.fail("lang_syntax_invalid_request"); return -1; }
         Block&! child = self.block.nested.mut_ref_at(id);
         if (raw.span.end() != child.end || raw.span.start != child.hash) {
-            self.fail("lang_provider_invalid_request");
+            self.fail("lang_syntax_invalid_request");
             return -1;
         }
         _ input = api.Input(self.input.source, child.name, child.start, .brace);
-        _ start = self.output.len();
-        guard parse(self.scope, self.store, input, child, self.depth + 1, self.output$.mut_ref()) is .some(role)
-            else { return -1; }
-        return self.save(role, start);
+        guard convert(self.scope, self.store, input, child, self.depth + 1) is .some(result) else { return -1; }
+        return self.save(result);
     }
 
     Token raw_block(Self&! self, api.Source text, api.Span bounds) {
@@ -177,7 +251,7 @@ api.ScanResult default_scan(Void* raw, api.Input input) {
     Call&! call = unsafe { raw$.as(Call&!) };
     if (input.source.source_id != call.input.source.source_id || input.source.length() != call.input.source.length()
         || input.body_start != call.input.body_start || input.delimiter != call.input.delimiter) {
-        call.fail("lang_provider_invalid_request");
+        call.fail("lang_syntax_invalid_request");
         return api.ScanResult.error(api.Span());
     }
     return call.tokenize(input.source);
@@ -191,7 +265,7 @@ std.Vector<Token> tokens(Void* raw) {
     return result;
 }
 
-Void report(Void* raw, api.SyntaxDiagnosticKind kind, api.Span span, UInt8[]& message) {
+Void report(Void* raw, api.DiagnosticKind kind, api.Span span, UInt8[]& message) {
     Call&! call = unsafe { raw$.as(Call&!) };
     error(call.store, call.input.source, span, diagnostic.context_diagnostic_code(kind));
 }
@@ -231,40 +305,77 @@ Int node(Void* raw, Int kind, api.Span span, Int[]& args, UInt8[]& text) {
 }
 
 Int construct(Call&! call, Int kind, api.Span span, Int[]& args, UInt8[]& text) {
-    _ start = call.output.len();
-    if (!valid(span, call.input.source.length())) {
-        call.fail("lang_provider_invalid_request");
-        return call.save(-1, start);
+    if (kind != 100 && (!valid(span, call.limit) || span.start < call.input.name_span.start)) {
+        return call.invalid("lang_syntax_invalid_request");
     }
-    if (kind == 0 && ident.is_ident_name(text)) {
-        _ symbol = call.store.symbols.intern(text);
-        call.output.add(Token(.ident(symbol), span));
-        return call.save(0, start);
-    }
-    if (kind == 1 && text.length > 0) {
-        for c in text {
-            if (c < '0' || c > '9') { call.fail("invalid_number"); return call.save(-1, start); }
+    if (kind == 0 && ident.is_ident_name(text) || kind == 1 && text.length > 0) {
+        if (kind == 1) {
+            for c in text { if (c < '0' || c > '9') { return call.invalid("invalid_number"); } }
         }
-        _ symbol = call.store.symbols.intern(text);
-        call.output.add(Token(.int_lit(symbol), span));
-        return call.save(0, start);
+        _ site = ir.Location(source = call.input.source.source_id.value, start = span.start, length = span.length);
+        _ op = if kind == 0 { call.scope.ops.reference } else { call.scope.ops.integer };
+        _ value = syntax.spelling(call.scope.ctx, text);
+        return call.save(Root(role = 0, leaf = Leaf(op = op, value = value, site = site)));
     }
-    if (kind == 123 && args.length == 2 && args[0] >= 0 && args[1] >= 0
-        && args[0] <= call.children.len() - args[1]) {
-        for Int i in args[0]..(args[0] + args[1]) {
-            _ id = call.children.get(i);
-            if (!call.copy(id, 2)) { call.fail("lang_provider_invalid_request"); break; }
+    if ((kind == 20 || kind == 39) && ident.is_ident_name(text)) {
+        _ name = syntax.spelling(call.scope.ctx, text);
+        _ at = if kind == 20 { api.Span(args[0], args[1]) } else { span };
+        if (!valid(at, call.limit) || at.start < call.input.name_span.start) {
+            return call.invalid("lang_syntax_invalid_request");
         }
-        return call.save(7, start);
+        _ site = ir.Location(source = call.input.source.source_id.value, start = at.start, length = at.length);
+        _ leaf = Leaf(op = call.scope.ops.reference, value = name, site = site);
+        return call.save(Root(role = if kind == 20 { 3 } else { 39 }, leaf = leaf));
     }
-    call.fail("lang_provider_unsupported_node");
-    return call.save(-1, start);
+    if (kind == 67 && args.length == 4) {
+        Int[3] roles = [39, 3, 0];
+        _ method! = Root(role = 6, exported = args[3] != 0);
+        for Int i in 0..3 {
+            _ id = args[i];
+            if (id < 0 || id >= call.nodes.len() || call.nodes.ref_at(id).role != roles[i]) {
+                return call.invalid("lang_syntax_invalid_request");
+            }
+            method.nested.add(call.nodes.ref_at(id).duplicate());
+        }
+        return call.save(method);
+    }
+    if ((kind == 123 || kind == 124) && args.length == 2) {
+        _ group! = Root(role = if kind == 123 { 7 } else { 8 });
+        return sequence(call, group, if kind == 123 { 2 } else { 6 }, args[0], args[1]);
+    }
+    if (kind == 100 && args.length == 3 && args[0] >= 0 && args[0] < call.nodes.len()
+        && call.nodes.ref_at(args[0]).role == 6) {
+        _ copy = call.nodes.ref_at(args[0]).duplicate();
+        return sequence(call, copy, 5, args[1], args[2]);
+    }
+    return call.invalid("lang_syntax_invalid_request");
+}
+
+Int sequence(Call&! call, Root result!, Int role, Int start, Int count) {
+    if (start < 0 || count < 0 || start > call.children.len() - count) {
+        return call.invalid("lang_syntax_invalid_request");
+    }
+    for Int i in start..(start + count) {
+        _ id = call.children.get(i);
+        if (id < 0 || id >= call.nodes.len() || call.nodes.ref_at(id).role != role) {
+            return call.invalid("lang_syntax_invalid_request");
+        }
+        result.nested.add(call.nodes.ref_at(id).duplicate());
+    }
+    return call.save(result);
 }
 
 Int inspect(Void* raw, Int op, Int id, Int index) {
     Call&! call = unsafe { raw$.as(Call&!) };
     if (id < 0 || id >= call.nodes.len()) { return -1; }
-    _ value = call.nodes.get(id);
+    if (op == 1) {
+        _ values = call.nodes.ref_at(id).nested.slice();
+        if (index < 0 || index >= values.length) { return call.invalid("lang_syntax_invalid_request"); }
+        _ copy = values[index].duplicate();
+        return call.save(copy);
+    }
+    _ value = call.nodes.ref_at(id);
+    if (op == 0) { return value.nested.len(); }
     if (op == 3) { return value.generation; }
     if (op == 2) { return value.role; }
     return -1;
@@ -272,7 +383,7 @@ Int inspect(Void* raw, Int op, Int id, Int index) {
 
 Bool finish(Void* raw, Int id, Int role) {
     Call&! call = unsafe { raw$.as(Call&!) };
-    if (id < 0 || id >= call.nodes.len() || call.nodes.get(id).role != role) { return false; }
+    if (id < 0 || id >= call.nodes.len() || call.nodes.ref_at(id).role != role) { return false; }
     call.root = id;
     return true;
 }
@@ -287,19 +398,18 @@ Int parser_state(Call&! call, Int operation, Int owner, Int value) {
     if (operation == 1) {
         call.checkpoints += 1;
         _ save = Save(identity = call.checkpoints, owner = owner, cursor = value, errors = call.store.diagnostics.len(),
-            output = call.output.len(), nodes = call.nodes.len(), children = call.children.len());
+            nodes = call.nodes.len(), children = call.children.len());
         call.saves.add(save);
         return save.identity;
     }
     Int slot! = call.saves.len() - 1;
     while slot >= 0 && call.saves.get(slot).identity > value { slot -= 1; }
     if (slot < 0 || call.saves.get(slot).identity != value || call.saves.get(slot).owner != owner) {
-        call.fail("lang_provider_invalid_request");
+        call.fail("lang_syntax_invalid_request");
         return 0;
     }
     _ saved = call.saves.get(slot);
     call.store.diagnostics.truncate(saved.errors);
-    call.output.truncate(saved.output);
     call.nodes.truncate(saved.nodes);
     call.children.truncate(saved.children);
     call.saves.truncate(slot + 1);
@@ -314,7 +424,7 @@ Token scan_raw(Void* raw, api.Source text, api.Span bounds) {
 Token nested_token(Call&! call, api.Source text, api.Span bounds) {
     if (text.source_id != call.input.source.source_id || text.length() != call.input.source.length()
         || !valid(bounds, call.limit)) {
-        call.fail("lang_provider_invalid_request");
+        call.fail("lang_syntax_invalid_request");
         return Token(.error(), api.Span());
     }
     return call.raw_block(text, bounds);
@@ -326,36 +436,38 @@ Int fragment(Void* raw, Int role, api.Source text, Token[]& items, Int&! cursor)
 }
 
 Int parse_fragment(Call&! call, Int role, api.Source text, Token[]& items, Int&! cursor) {
-    _ start = call.output.len();
     Int i! = cursor$.get();
     if (text.source_id != call.input.source.source_id || i < 0 || i >= items.length) {
-        call.fail("lang_provider_invalid_request");
-        return call.save(-1, start);
+        return call.invalid("lang_syntax_invalid_request");
     }
     if (role == 100) { return call.expand(items[i]); }
-    // 只接收默认扫描器交付的 token，宿主按片段边界重新解析返回的根。
-    if (items.length != call.block.tokens.len()) {
-        call.fail("lang_provider_invalid_request");
-        return call.save(-1, start);
+    if (items.length != call.block.tokens.len() || role < 0 || role > 4) {
+        return call.invalid("lang_syntax_invalid_request");
     }
+    _ part! = Root(role = role);
     Int depth! = 0;
     while i < items.length - 1 {
         _ t = call.block.tokens.get(i);
-        if (!valid(t.span, call.limit)) { call.fail("lang_provider_invalid_request"); break; }
+        if (!valid(t.span, call.limit) || items[i].kind != t.kind || items[i].span.start != t.span.start
+            || items[i].span.length != t.span.length) { return call.invalid("lang_syntax_invalid_request"); }
+        if depth == 0 && (t.kind is .right_brace || t.kind is .right_paren || t.kind is .right_bracket
+            || t.kind is .semicolon && role != 1 && role != 2
+            || t.kind is .comma && role != 1 && role != 2) { break; }
         i += 1;
         if t.kind is .left_brace || t.kind is .left_paren || t.kind is .left_bracket { depth += 1; }
         if t.kind is .right_brace || t.kind is .right_paren || t.kind is .right_bracket { depth -= 1; }
         if t.kind is .raw_block(_) {
-            if (call.expand(t) < 0) { break; }
-        } else { call.output.add(t); }
-        if depth == 0 && (t.kind is .right_brace || t.kind is .semicolon) { break; }
+            _ id = call.expand(t);
+            if (id < 0) { return call.invalid("lang_syntax_invalid_request"); }
+            part.native.add(Token(.raw_block(part.nested.len()), t.span));
+            part.nested.add(call.nodes.remove_last());
+        } else { part.native.add(t); }
+        if depth == 0 && (t.kind is .right_brace && (role == 1 || role == 2) || t.kind is .semicolon) { break; }
     }
-    if (i == cursor$.get()) {
-        call.fail("lang_provider_invalid_request");
-        i = items.length - 1;
-    }
+    if (i == cursor$.get()) { return call.invalid("lang_syntax_invalid_request"); }
+    part.native.add(Token(.eof(), api.Span(call.block.tokens.get(i - 1).span.end(), 0)));
     cursor$.set(i);
-    return call.save(role, start);
+    return call.save(part);
 }
 
 Void scan_into(Void* raw, api.Input& input, api.ScanResult&! result) {
@@ -375,28 +487,26 @@ Void raw_into(Void* raw, api.Source& text, api.Span bounds, Token&! result) {
 }
 
 @life()
-api.SyntaxCallbacks callbacks(Call&! call) {
-    _ indirect = api.IndirectCallbacks(scan = scan_into, tokens = tokens_into,
-        fragment = read_fragment, raw = raw_into);
-    return api.SyntaxCallbacks(unsafe { call$.ptr()$.as(Void*) }, default_scan, tokens, report, mark, rewind,
-        node, children, child, finish, fragment, intern, inspect, scan_raw, parser_state_callback = checkpoint,
-        indirect = indirect);
+api.host.SyntaxCallbacks callbacks(Call&! call) {
+    return api.host.SyntaxCallbacks(unsafe { call$.ptr()$.as(Void*) }, scan_into, tokens_into, report, mark, rewind,
+        node, children, child, finish, read_fragment, intern, inspect, raw_into, checkpoint);
 }
 
 @life()
-Block? scan(language.Scope& scope, scanner.Inputs&! store, api.Input input, Int id, Int limit, Int depth,
-    Int hash = 0
+Block? scan(language.Scope& scope, scanner.Inputs&! store, api.Input input, Int id,
+    ir.Attribute key, Int limit, Int depth, Int hash = 0
 ) {
-    guard scope.plugins.get(id) is .some(plugin) else {
+    guard scope.plugins.get(id) is .some(loaded) && loaded.names.get(key.index) is .some(index) else {
         _ request = scope.needed;
-        request(id, input.name_span);
-        error(store, input.source, input.name_span, "lang_provider_missing");
+        request(id, key, input.name_span);
+        error(store, input.source, input.name_span, "lang_syntax_missing");
         return null;
     }
     if (depth > 64) { error(store, input.source, input.name_span, "lang_nesting_limit"); return null; }
+    _ plugin = loaded.implementations.ref_at(index$.get());
     _ create = plugin.create;
-    _ block! = Block(id = id, instance = create(), drop = plugin.drop, name = input.name_span,
-        start = input.body_start, hash = hash);
+    _ block! = Block(id = id, implementation = index$.get(), instance = create(), drop = plugin.drop,
+        name = input.name_span, start = input.body_start, hash = hash);
     _ instance = block.instance;
     _ result! = api.ScanResult.error(api.Span());
     {
@@ -410,50 +520,45 @@ Block? scan(language.Scope& scope, scanner.Inputs&! store, api.Input input, Int 
     if (result.status != .ok || !valid(span, limit) || span.start != input.body_start
         || input.delimiter == .none && span.end() != limit
         || input.delimiter == .brace && (span.length < 2 || input.source.bytes[span.end() - 1] != '}')) {
-        error(store, input.source, input.name_span, "lang_provider_invalid_request");
+        error(store, input.source, input.name_span, "lang_syntax_invalid_request");
         return null;
     }
     block.end = span.end();
     return block;
 }
 
-Int? parse(language.Scope& scope, scanner.Inputs&! store, api.Input input, Block&! block, Int depth,
-    list.ArrayList<Token>&! out
-) {
-    _ plugin = scope.plugins.get(block.id)$.some();
+@life()
+Root? convert(language.Scope& scope, scanner.Inputs&! store, api.Input input, Block&! block, Int depth) {
+    _ plugin = scope.plugins.get(block.id)$.some().implementations.ref_at(block.implementation);
     _ instance = block.instance;
     _ end = block.end;
     _ start = store.diagnostics.len();
     _ call! = Call(scope = scope, store = store$.mut_ref(), input = input, block = block, limit = end, depth = depth);
-    _ run = plugin.parse;
+    _ run = plugin.convert;
     Bool ok;
     {
         _ cb = callbacks(call$.mut_ref());
         ok = run(instance, plugin.context, input$.ref(), cb$.ref());
     }
     if (call.store.diagnostics.len() != start) { return null; }
-    guard ok && call.root is .some(id) else { call.fail("lang_provider_invalid_request"); return null; }
-    _ root = call.nodes.get(id);
-    for t in call.output.slice()[root.start..root.end] { out.add(t); }
-    return root.role;
+    guard ok && call.root is .some(id) else { call.fail("lang_syntax_invalid_request"); return null; }
+    return call.nodes.swap_remove(id);
 }
 
 public Int? invoke(language.Scope& scope, scanner.Inputs&! store, api.Input input, Int id,
-    list.ArrayList<Token>&! out
+    list.ArrayList<Token>&! out, list.ArrayList<Root>&! roots, ir.Attribute key
 ) {
     _ start = store.diagnostics.len();
-    guard scan(scope, store, input, id, input.source.length(), 0) is .some(value)
+    guard scan(scope, store, input, id, key, input.source.length(), 0) is .some(value)
         && store.diagnostics.len() == start else { return null; }
     _ block! = value;
     _ site = api.Span(input.name_span.start, block.end - input.name_span.start);
-    _ index = out.len();
-    out.add(Token(.raw_block(-1), site));
-    guard parse(scope, store, input, block$.mut_ref(), 0, out) is .some(role) else { return null; }
-    if ((role != 2 && role != 7) && (role != 0 || input.delimiter == .none)) {
-        error(store, input.source, site, "lang_provider_invalid_request");
+    guard convert(scope, store, input, block$.mut_ref(), 0) is .some(root) else { return null; }
+    if (root.role != 2 && root.role != 7 && input.delimiter == .none) {
+        error(store, input.source, site, "lang_syntax_invalid_request");
         return null;
     }
-    out.set(index, Token(.raw_block(role), site));
-    if (role == 0) { out.add(Token(.raw_block(-1), api.Span(block.end, 0))); }
+    out.add(Token(.raw_block(roots.len()), site));
+    roots.add(root);
     return block.end;
 }

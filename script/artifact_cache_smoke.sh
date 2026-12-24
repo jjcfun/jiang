@@ -1411,10 +1411,10 @@ check_dialect_cache_isolation() {
   fi
 }
 
-check_lang_provider_dylib() {
-  TEST_ROOT="$ROOT_DIR/test/lang" \
+check_language_dylib() {
+  TEST_ROOT="$ROOT_DIR/test/rebuild" \
     TEST_JOBS=1 \
-    TEST_FILTER='lang_provider/run/lang_dylib_pipeline\.jiang' \
+    TEST_FILTER='run/language_aliases/main\.jiang' \
     JIANGC="$JIANGC" \
     bash "$ROOT_DIR/script/test.sh"
 }
@@ -1473,7 +1473,7 @@ run_check clean "explicit cache clean" check_explicit_cache_clean
 run_check partial "failed link does not publish manifest" check_failed_link_discards_manifest
 run_check source_race "source change before link" check_source_change_before_link
 run_check dialect_cache "dialect and legacy provider isolation" check_dialect_cache_isolation
-run_check dylib "lang provider dylib" check_lang_provider_dylib
+run_check dylib "language dylib" check_language_dylib
 
 SUCCESS=1
 printf 'artifact cache smoke passed\n'

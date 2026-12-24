@@ -2453,7 +2453,7 @@ nominal declaration keyword。
 
 Jiang 语言通常以 `<T>` 形式声明泛型参数。
 
-`@where(...)` 是一种编译期约束注解，用于约束其后一个泛型声明中的类型参数。  
+`@where(...)` 是一种编译期约束注解，用于约束其后一个泛型声明中的类型参数和常量参数。
 当前 `@where(...)` 支持以下约束项：
 
 - `Name: const Type`
@@ -2465,9 +2465,13 @@ Jiang 语言通常以 `<T>` 形式声明泛型参数。
 - `Name != Type`
 - `Name.[Trait].Assoc == Type`
 
-`Name: const Type` 是 const generic constraint 的 canonical 形式，并把对应泛型参数绑定到
-value namespace。例如 `@where(N: const Int) struct Fixed<T, N>`。泛型列表中的
-`N: const Int` 是等价简写，编译器会 lower 到同一条 Semantic Model predicate。
+`const T` 是内建泛型约束。`@where(N: const Int)` 要求 `N` 是编译期整数，
+等价于在泛型参数列表中写 `N: const Int`。`T` 可以是另一个类型参数。
+`N: T` 要求 `T` 是 Trait，不能省略 `const` 来声明常量。
+类型参数绑定类型，常量参数绑定带类型的编译期值。两者按声明顺序传参，共同决定实例身份。
+例如 `Value<N: const T, T>` 的 `Value<42, UInt8>` 将 `42` 按 `UInt8` 检查。
+只按数组长度泛化时，数组作为普通参数传入，例如 `Int sum<N: const Int>(Int[N]& values)`。
+长度相同的数组可以复用同一个实例。
 
 类型形参与常量形参可以同名。例如 `<T, T: const Int>` 中，`T[T]` 的第一个 `T` 是元素类型，
 第二个 `T` 是数组长度。传入 `<Bool, 2>` 就得到 `Bool[2]`。通常写成 `<T, N: const Int>` 更容易阅读。
@@ -2623,11 +2627,54 @@ DefId 暴露，所以可以直接用于 `@where(...)`。标准库 trait 也可�
 公开 trait 中的方法要求和默认方法可以省略 `public`。省略后，模块外仍可通过该 trait 约束调用它们。
 成员修饰符没有 `private`，仅供实现内部使用的辅助方法可以放在具体类型中。
 
+Trait 也可以声明常量参数。`Count<2>` 和 `Count<3>` 是不同的约束。父项按位置转发实参，
+扩展从目标实例推导自己的参数，扩展形参和 Trait 形参可以使用不同的名字。
+
+```jiang
+@where(N: const Int)
+trait Count<N> { Int count(self); }
+
+@where(M: const Int)
+extend <M> Count<M> { Int count(self) { M } }
+
+struct Pair: Count<2> {}
+Int size() { Pair().count() }
+```
+
+`extend Trait` 可以为已声明的方法提供默认实现。每个扩展只需实现它要补充的重载。
+方法可以是静态方法、接收者方法或泛型方法，签名和借用契约与普通实现按同一规则检查。
+目前扩展块中的每个方法都必须对应一项 Trait 要求。
+
+```jiang
+trait Score<T> { Int score(self); }
+
+extend <T> Score<T> {
+    Int score(self) { 1 }
+}
+
+extend Score<Int> {
+    Int score(self) { 42 }
+}
+
+struct Item: Score<Int> {}
+```
+
+`Item().score()` 返回 42。若 `Item` 提供了签名匹配的显式实现，则使用该实现。
+普通类型扩展与 Trait 默认实现都先过滤不满足约束的候选，再按下列顺序选择。
+
+1. 目标类型完全确定的扩展，例如 `extend Score<Int>`。
+2. 带类型约束、带 `@where` 或部分特化的扩展，例如 `extend <T: Copyable> Score<T>`。
+3. 无约束的通用扩展，例如 `extend <T> Score<T>`。
+
+同一要求有多个同级默认实现时报告歧义。方法上的 `@where` 仍限制方法的可用性。
+Trait 声明文件提供的默认实现随契约可见。其他文件可用 `public extend api.Score<Int>`
+导出默认实现，是否参与选择由实现类型所在模块的导入决定。
+
 0.7 对实现方法执行以下检查。0.6.1 编译器曾允许省略实现方法的 `public`，迁移时需要补上。
 
 - 只要 trait 本身是 `public`
 - 那么用于实现该 trait requirement 的方法就必须显式写 `public`
-- 这条规则同时适用于类型定义体内实现，以及 `extend Type: Trait { ... }` 中的实现
+- 这条规则适用于类型定义体、`extend Type: Trait` 以及 `extend Trait` 中的实现
 - 若一个类型同时声明多个带同名 requirement 的 trait：
   - 同名且签名完全一致：允许共存
   - 同名但签名不同：允许共存
@@ -2806,7 +2853,9 @@ Int main() {
 - trait 的关联类型使用 `associated Name;` 声明
 - 关联类型 bound 可写作 `associated Item: Hashable;`
 - 多个关联类型 bound 可写作 `associated Item: Hashable & Equatable;`
-- 子 trait 会继承父 trait 的关联类型，且当前不允许重新声明父 trait 的同名关联类型
+- 子 trait 继承父 trait 的关联类型。可以用 `associated Item = Box<S>;` 提供默认值，具体实现可覆盖。
+- `trait Wrapped<S = Int>: Source<Item = Box<S>>` 固定 `Item` 的等式。省略 `S` 时使用 `Int`。
+- 默认类型参数必须位于 Trait 形参列表末尾，可以引用前面的形参。类型名按声明处的作用域解析。
 - 子 trait 可以通过 `@where(Item: Hashable)` 或 `@where(Item == UInt8)` 继续约束继承来的关联类型
 - `@where(...)` 中多个 trait 约束也支持 `&`，例如 `@where(T: Hashable & Equatable)`
 - `FromStringLiteral` 是 builtin trait。显式声明该 trait，且类型提供字面量转换所需的
@@ -2820,7 +2869,6 @@ Int main() {
 - 若继承链中出现同名关联类型：
   - 名字相同且约束兼容：视为同一个关联类型
   - 名字相同但约束冲突：编译报错
-- 当前不支持关联类型默认类型
 
 ```c
 trait HasValue {
@@ -2996,12 +3044,12 @@ extend User: HasValue {
 ```
 
 普通字段值使用 Jiang 表达式；依赖名和 `package = tools` 中的 `tools` 是配置别名，后者不执行
-模块导入。扩展名使用字符串表达式列表。无别名的 `lang { extensions = [...] ; }` 描述 Provider
+模块导入。扩展名使用字符串表达式列表。无别名的 `lang { extensions = [...] ; }` 描述 语言包
 自身的扩展名。所有包必须声明 `root`。`type` 可取 `.lib`、`.bin`、`.lang` 或 `.module`，
 省略时默认为 `.lib`。
 
-`.lang` 依赖默认以依赖别名注册；Provider 未声明扩展名时使用该别名作为扩展名。宿主可用
-`lang <name> { package = <dependency>; }` 指定语言别名，非空 `extensions` 列表覆盖 Provider 的
+`.lang` 依赖默认以依赖别名注册；语言包 未声明扩展名时使用该别名作为扩展名。宿主可用
+`lang <name> { package = <dependency>; }` 指定语言别名，非空 `extensions` 列表覆盖 语言包 的
 声明。扩展名须符合标识符规则，不得重复或使用保留的 `jiang`；合并后的映射也不能相互冲突。
 
 `generate <name>` 必须指定 `package` 或 `module` 其中之一；前者引用已声明的依赖，后者为本包
@@ -3017,7 +3065,7 @@ extend User: HasValue {
 
 包信息初始化可使用基础类型、标准库及本包独立 helper；不能直接或间接导入正在声明的 root，
 也不能先把依赖源码当成本包 helper 加载、再把它登记为另一个包。root 必须是本包内部文件。
-依赖和 Provider 在包信息求值后准备，生成任务不会参与配置初始化。
+依赖和 语言包 在包信息求值后准备，生成任务不会参与配置初始化。
 标准库自身的包入口也使用这套流程；内置 `std` 入口预先提供 `PackageInfo`，允许在配置阶段加载，
 不依赖标准库的包信息完成登记。这个基础入口不受上述 root 限制，实际常量循环仍按普通语义报错。
 
@@ -3203,9 +3251,12 @@ public alias add = arithmetic.add;
 - `import math;` 使用宿主 `package.jiang` 中显式声明的 `math` 依赖。裸名字没有目录搜索。
 - `import "geometry/math";` 相对当前源码文件定位目录，目标必须声明为 `module`。路径可以用于
   当前包内的目录模块。若中间存在另一个显式包边界，须通过依赖别名进入该包的入口。
+- 同包内的模块可以互相导入。例如在 `geometry/math/math.jiang` 中用
+  `alias vector = import "../vector";` 访问 `geometry/vector` 的公开接口。两个模块无需在
+  `dependencies` 中登记对方。跨包使用时，由宿主包入口决定是否公开该模块。
 - 用不同的依赖别名或显式的导入别名区分同名目录，例如 `alias algebra = import "algebra/math";`。
 - 目录模块可按相对文件路径导入宿主包中的普通源码，例如 `import "../shared.jiang";`。
-- 目录外的源码只能通过这两种入口导入模块。直接文件导入 `arithmetic.jiang` 或 `package.jiang`
+- 目录外的源码只能通过这两种入口导入模块。直接文件导入 `math.jiang`、`arithmetic.jiang` 或 `package.jiang`
   会报错，即使该目录模块尚未加载。嵌套目录模块也各自有边界。
 
 #### API 文档
@@ -3264,7 +3315,7 @@ Int copy(Int value) {
 
 #### Lang Package / 自定义语法
 
-`type = .lang` package 可以提供 syntax-stage provider。使用方通过 `#package` 的 `dependencies`
+`type = .lang` package 可以提供语法转换。使用方通过 `#package` 的 `dependencies`
 声明依赖：
 
 ```jiang
@@ -3283,7 +3334,7 @@ User user = #sql {
 };
 ```
 
-Provider 的 `package.jiang`：
+语言包的 `package.jiang`：
 
 ```jiang
 #package {
@@ -3293,24 +3344,17 @@ Provider 的 `package.jiang`：
 }
 ```
 
-provider root 用 `@entry(lang)` 标记一个可无参数构造、实现 `std.jiang.syntax.Provider` 的具体类型。
-入口类型可以私有，名称任意。编译器在 host 上
-把 lang package 编译成 dynamic library；lexer 调用 `scan` 决定 block 边界，parser 调用 `parse`
-取得生成结果。provider 使用 `Parser<K>` 的 typed method 构造普通 Jiang syntax，返回的节点继续走普通
-resolve、type check、JIL 和 backend。
+包根用 `@entry(syntax)` 标记可无参数构造、实现 `std.jiang.Syntax` 的具体类型。
+编译器在宿主上加载语言包。每个块独享一个转换实例。默认扫描器确定边界，随后调用
+`convert`。转换返回本次调用的 `Ast` 句柄，宿主检查角色和位置后构造 `jiang.syntax`。
 
-Provider 声明关联类型 `LangContext`，并由静态 `create_context(Session& session)` 返回该语言
-在本次编译中共享的数据。`session.intern("schema")` 得到的 SymbolId 可以直接和默认 token 比较，
-无需为每个块重新驻留关键词。`scan`、`parse` 接收 `SyntaxContext<LangContext>& context`：
-`context.lang` 是共享数据的只读引用，`context.syntax` 传给 Parser／Tokenizer 的底层构造接口。
-没有共享数据时可省略 `LangContext` 和 `create_context`，默认使用 `EmptyLangContext`。
-指定自定义 `LangContext` 时应实现对应的 `create_context`。
-同一语言的不同文件和别名复用上下文；不同编译会话相互隔离。
-
-`Parser.import_expression(span, package_name)` 或 `Parser.import_expression(span, string_path)`
-构造返回 namespace 的导入表达式；文件路径使用字符串字面量的内容，不包含源码引号。
-结果可交给 `if_expression()`、`comptime_block()` 或 `alias_declaration()`，
-模块加载和编译期求值仍由普通编译流程完成，不在 Provider 构造语法时执行。
+`Syntax` 等价于 `Syntax<EmptyState>`，可以使用默认的 `create_context`。实现 `Syntax<Keywords>` 的入口
+必须提供 `public Keywords create_context(Session& session)`，无需另行声明状态类型。
+Trait 声明用 `@life()` 禁止返回值借用会话。若具体状态不含借用，方法实现可以省略该标注。
+缺少初始化方法时，编译器在检查实现声明时报告 `missing_trait_method_impl`。
+同一实现的不同别名共享上下文。用 `ctx.lang` 只读访问共享状态，用 `ctx.default_parser(input$.get())` 创建解析器。
+`ctx.scan_default`、`ctx.tokenizer<K>`、`ctx.parser<K>` 和 `ctx.report` 封装块级能力，底层回调由宿主维护。
+可选的 `scan` 方法与 `convert` 作用于同一实例，见[自定义扫描示例](../test/lang/lang_package/sql_lang_dep/lang.jiang)。
 
 独立 Lang 文件通过普通文件 import 加载，也可以设为 package root，作为 `generate` 的输入：
 
@@ -3318,39 +3362,62 @@ Provider 声明关联类型 `LangContext`，并由静态 `create_context(Session
 alias models = import "models.schema";
 ```
 
-Provider 在 `#package` 中用 `lang { extensions = ["schema", "sch"]; }` 声明自身扩展名；
+语言包在 `#package` 中用 `lang { extensions = ["schema", "sch"]; }` 声明自身扩展名；
 使用方可用 `lang sql { package = sql; extensions = ["model"]; }` 整组覆盖。
 两边均未配置扩展名时使用语言别名作为默认扩展名，
 覆盖仅作用于当前包。扩展名不带前导点，`.jiang` 保留原生语法。
-独立文件的 Provider 输入使用 `.none` 分隔符，必须返回声明或声明集合；诊断仍指向原文件。
+独立文件的转换输入使用 `.none` 分隔符，必须返回声明或声明集合；诊断仍指向原文件。
 
 当前限制：
 
 - 源码内使用 block invocation：`#alias { ... }`；独立 Lang 文件按包内扩展名映射加载
 - 不支持 `#alias(...)`
-- 一个 lang package 只提供一个默认 provider
-- provider 不能直接生成 Semantic Model/JIL/backend IR
+- 短名和独立文件使用默认入口，`#alias.name { ... }` 选择具名入口，缺失时不回退
+- `std.jiang` 提供语法句柄。内部方言 `jiang.syntax` 由宿主写入，用户语法不能直接生成后端 IR
+- 当前支持直接构造名称引用、十进制整数、声明序列和委托解析。下文其他构造方法的宿主支持仍在迁移
 - dependency package 中的 `main` 不会成为当前 package 的 hosted entry wrapper
 
-采用 Jiang 默认词法规则时，provider 只需实现 `parse`：
+下面的两个标记使 `#sql` 和 `#sql.query`
+共享一个语言上下文，每次调用仍有自己的块实例。其他类型可提供独立名称。
+`@entry(dialect)` 登记方言类型，不生成 DSL 调用名。语言包根文件可以同时声明方言和语法入口。
 
 ```jiang
-@entry(lang)
-struct SqlProvider: std.jiang.syntax.Provider {
-    public std.jiang.syntax.Ast parse(
-        Self&! self,
-        std.jiang.syntax.Input input,
-        std.jiang.syntax.SyntaxContext<std.jiang.syntax.EmptyLangContext>& syntax
-    ) {
-        _ parser! = std.jiang.syntax.default_parser(syntax.syntax, input);
-        std.jiang.syntax.Expr value = parser.int_literal(input.name_span, "0");
-        return parser.ast(value);
+import std;
+
+@entry(dialect)
+struct SqlDialect: std.ir.Dialect {
+    @life()
+    public UInt8[]& name() { "sql" }
+}
+
+struct SqlTarget: std.ir.Allows<SqlDialect> {}
+```
+
+`name()` 只用于显示。两个包即使声明了同名的 `SqlDialect`，也不能互相借用构造权限。
+`@life()` 声明返回值不携带参数借用。这里的 `"sql"` 来自语言库的常量区，库卸载后不能继续读取原切片。
+宿主加载时检查 UTF-8 并复制名称。返回局部数组的引用仍会触发借用检查。
+
+首次构建语法工厂时会激活同包的方言。纯方言包由宿主显式选择，声明依赖本身不会执行注册。
+方言可实现 `public Void register(std.ir.Registry& registry)` 提交操作和转换规则。
+同一 IR Context 只接受一次成功注册。详见[宿主注册](rebuild/language-extensions.md#宿主注册与转换)。
+
+下面的最小语法示例忽略块内容，直接构造整数 42。
+
+```jiang
+import std;
+alias api = std.jiang;
+
+@entry(syntax)
+@entry(syntax, query)
+struct Query: Movable, api.Syntax {
+    public Output convert(Self&! self, Context& ctx, Input&! input, Construction&! builder) {
+        return builder.integer(input.name_span, "42");
     }
 }
 ```
 
-需要自定义 token 时，可以在 `scan` 中使用 `Tokenizer<CustomKind>`，将 token 保存在 provider
-实例中，并在 `parse` 中移入 `Parser<CustomKind>`。`SyntaxContext` 由 compiler 传入，只能在当前
+需要自定义 token 时，可以在 `scan` 中使用 `Tokenizer<CustomKind>`，将 token 保存在转换
+实例中，并在 `convert` 中移入 `Parser<CustomKind>`。`Context` 由 compiler 传入，只能在当前
 调用期间借用，不能长期保存。
 
 默认 `TokenKind` 用 `single_quoted(SymbolId)`／`double_quoted(SymbolId)` 区分引号形式。
@@ -3366,10 +3433,10 @@ Jiang 字符字面量要求解码后恰好一个 Unicode 标量：`'中'` 合法
 展开失败返回 null 并保留诊断：当前位置不是 RawBlock 时不消费 token，RawBlock 展开失败时该 token 已消费。
 文档结果是普通 Attribute，使用 `with_attributes` 附着到目标节点。
 
-`parser.ast(member)` 返回单成员；`parser.members(span, values)` 返回成员序列。
-声明序列由 `parser.declarations(span, values)` 构造。空序列和单元素序列也保持序列类别；
-通过 `as_members()`／`as_declarations()` 取出后，使用 `parser.len(sequence)` 和
-`parser.at(sequence, index)` 读取。顶层与成员位置不能混用。
+`builder.ast(member)` 返回单成员；`builder.members(span, values)` 返回成员序列。
+声明序列由 `builder.declarations(span, values)` 构造。空序列和单元素序列也保持序列类别；
+通过 `as_members()`／`as_declarations()` 取出后，使用 `builder.len(sequence)` 和
+`builder.at(sequence, index)` 读取。顶层与成员位置不能混用。
 
 自定义 tokenizer 在 `begin_token()` 后调用 `tokenizer.scan_raw_block()`，将返回 token 的
 `kind.block_id()` 保存到自定义 token 中，然后调用 `emit`。解析时消费自定义 token，
@@ -3378,25 +3445,19 @@ Jiang 字符字面量要求解码后恰好一个 Unicode 标量：`'中'` 合法
 重建 token 必须保留扫描接口返回的原 span；无效块 ID、错配或越界 span 会报诊断。
 块身份不得跨源码或编译周期保存。
 
-完整示例见 [公共 parser 组合示例](../example/parser_composition/README.md)，包含可运行的应用和独立语言包。
+[组合示例](../example/parser_composition/README.md) 展示成员与属性的构造方式。成员位置的宿主支持仍在迁移。
 
-`parser.list<T>()` 创建当前语法调用持有的强类型列表，T 必须是标准语法句柄类型。
-列表支持 `append(value)`、`len()` 和 `at(index)`；列表存在期间仍可继续调用 parser 或创建其他列表。
-AST 构造方法直接接收列表，也保留原有切片参数，并允许混用。构造后继续追加列表，不改变已有 AST：
+构造器接收切片，可直接传入数组切片或 `std.Vector` 的 `slice()`。每个元素必须属于当前调用且仍然有效。
 
 ```jiang
-_ members = parser.list<std.jiang.syntax.Member>();
-members.append(first);
-_ result = parser.members(span, members);
-members.append(second); // result 仍然只包含 first。
+_ items! = std.Vector<std.jiang.Decl>();
+while (!parser.at_end()) {
+    items.append(parser.parse_declaration());
+}
+return builder.declarations(input.source.span(), items.slice());
 ```
 
-列表仅属于创建它的语法调用，不能传给其他上下文的 parser，也不能追加其他上下文的节点。
-不公开可随追加失效的底层切片；`at` 返回语法句柄副本。
-
-
-`parser.checkpoint()` 返回 `ParserCheckpoint`。`parser.rewind(checkpoint)` 同时恢复该 parser 的
-cursor、诊断、AST 构建内容和上下文列表；已有声明／成员的 Attribute 与 Modifier 修改也会恢复。
+`parser.checkpoint()` 返回 `ParserCheckpoint`。`parser.rewind(checkpoint)` 恢复游标、诊断、候选节点和子项。
 保存点只借用语法上下文，不长期借用 parser。成功时直接继续，无需显式 commit。
 
 ```jiang
@@ -3409,19 +3470,9 @@ guard parser.parse_raw_block() is .some(result) else {
 return result;
 ```
 
-保存点只属于创建它的 parser 和本次 Provider 解析调用。回退后，该保存点仍可重复使用，
-晚于它的保存点失效；之后创建的节点和列表也失效，复用存储编号不会让旧句柄重新有效。
-保存点之前的列表恢复原内容并继续有效。跨 parser、跨上下文或使用失效句柄会触发断言。
-保存点记录在调用结束时回收，回退会先移除后续记录；AST 撤销历史保留到外层解析阶段结束，
-以便外层保存点仍能撤销嵌套展开。保存点不复制所有列表或整棵 AST。
-
-回溯只恢复 parser 管理的状态。普通 Vector、Provider 字段和文件写入等副作用不会回滚。
-若调用方需要回退暂存的 Attribute，应使用 `parser.list<Attribute>()`。
-RawBlock 的默认扫描 token 可重复读取，默认 parser 可以重新构造；使用自定义 token 的 Provider
-若会被试探解析，应保留 token 内容供下一次 parse 使用，不能依赖一次性的 `take()` 或移动。
-宿主不会缓存并重放已撤销的 AST 结果，也不会重新执行语言上下文的 `create_context`。
-
-
+保存点只属于创建它的解析器和本次调用。回退后，该保存点仍可使用，后续保存点和节点失效。
+相同的存储编号不会使旧句柄复活。普通 Vector、转换实例字段和文件写入由调用方自行管理。
+试探解析时可以先把节点保存在分支局部变量中，分支成功后再追加到集合。
 
 `alias` 是纯符号别名，而不是新的变量绑定。它用于给已经存在的符号路径起一个新的名字。
 

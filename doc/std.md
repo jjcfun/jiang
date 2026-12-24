@@ -59,9 +59,8 @@ namespace。
 - 内建 primitive type 与 trait 的公开入口。optional、errorable、pointer、reference、array 和 slice
   只通过 `T?`、`T@E`、`T^`、`T&`、`T*`、`T[N]`、`T[]`、`T[:S]` 等表面语法表达，
   compiler-owned constructor 名称不从 `std` re-export。
-- `jiang`：Jiang 语言自身的词法和 syntax 辅助 API。当前包括 `std.jiang.syntax.*`、
-  `std.jiang.Token`、`std.jiang.TokenKind` 和 `std.jiang.ident`。通用 tokenizer/parser 通过
-  `std.jiang.syntax.Tokenizer<K>` / `Parser<K>` 使用，避免 DSL 从零实现 cursor、诊断和 Jiang syntax。
+- `jiang` 提供 Jiang 语言工具与包描述类型，包括 `TokenKind`、`Tokenizer<K>`、`Parser<K>`、
+  `Builder`、`PackageInfo`、`ident` 和 `literal`。
 
 基础 collection 可以这样使用：
 
@@ -116,24 +115,20 @@ family 或第二套 scheduler/cancellation API。使用方式见[语言指南的
 
 ## std.jiang
 
-`std.jiang.syntax` 是 lang provider 的公共 syntax API。核心类型是 `Input`、
-`Session`、`SyntaxContext<L>`、`Token<K>`、`Tokenizer<K>`、`Parser<K>`、typed syntax handle 和 opaque `Ast`。
-provider 通过 `Parser<K>` 的 typed method 生成 Jiang syntax，不公开 AST data、node index、child
-range 或 arena，也不允许用户手工组装 compiler AST。
+[std.jiang](../src/std/jiang/jiang.jiang) 是[目录模块](../src/std/jiang/package.jiang)的唯一公开入口。
+原来使用 `std.syntax` 或 `std.jiang.syntax` 的语言包可直接写 `std.jiang.Parser`，
+也可以通过 `alias api = std.jiang;` 缩短名称。`#package` 展开期间只加载
+[包描述类型](../src/std/package_info.jiang)，避免递归加载标准库模块。
 
-`std.jiang.syntax.Provider` 是 `type = lang` package root `Lang` 需要实现的 trait。采用 Jiang 默认
-词法规则且不需要共享状态时只需实现 `parse`；默认上下文是 `EmptyLangContext`。
-自定义 `LangContext` 时实现 `create_context(Session&)`；
-默认 `scan` 会把连续 token storage 交给 `default_parser`。自定义词法规则可以使用 `Tokenizer<CustomKind>`，由 provider 自己保存并解释 custom kind。
+在 `.lang` 包的根文件用 `@entry(syntax)` 标记实现 `std.jiang.Syntax` 的结构体。
+`Syntax<S = EmptyState>` 继承 `std.ir.Conversion`，上下文为 `Context<S>`。
+`Context<L>` 提供扫描、诊断和解析能力。无共享状态时使用 `EmptyState`。
+`Parser<K>` 消费输入，`Builder` 生成不透明的 `Ast` 句柄。
+采用默认词法时调用 `ctx.default_parser(input$.get())`。自定义词法可使用
+`Tokenizer<K>` 和 `Parser<K>`，通过 `Token.span` 从 `Source` 读取原文。
 
-`Token<K>` 不复制 token text；调用方通过 `Token.span` 从 `Source.bytes` 读取。`Tokenizer<K>` 管理
-source cursor、trivia、连续 storage 和 `checkpoint/rewind`，但不理解 `K`。诊断由
-`Tokenizer.error*`、`Parser.expect*` 和 `Parser.error` 发出，message 通常可以省略。
-
-compiler 为 provider 生成 host dynamic library wrapper，普通用户代码不直接调用 wrapper 符号。
-当前 inline asm 由编译器内建 provider 实现；用户源码可写 `#asm { ... }`，需要稳定指向内建实现时
-可写 `#jiang.asm { ... }`。API 文档也由 compiler builtin provider 实现，使用 `#doc` 或
-`#jiang.doc`；它不扩大 `std.jiang.syntax.Provider` 的 public invocation grammar。
+宿主通过 `std.jiang.host` 接收回调表、调用默认扫描器并提交结果。
+语言包入口与宿主共享同一份句柄定义。参见[语言包示例](compiler/dsl.md#public-api)。
 
 identifier 判定由 `std.jiang.ident` 提供。ASCII 路径直接判断字节；UTF-8 路径使用 Unicode
 `XID_Start` / `XID_Continue`。压缩 XID 表由 `script/gen_unicode_xid.js` 生成到
@@ -169,7 +164,7 @@ builtin provider 提供基础能力，但 freestanding runtime、target runtime 
 | `std.time` | monotonic/wall clock 与 `Duration` | checked hosted clock namespace |
 | `std.random` | OS entropy 与可复现实验用 generator | hosted entropy / portable generator |
 | `std.debug`、`std.panic` | debug output、trap 和不可恢复终止 | 稳定 namespace / 顶层函数 |
-| `std.jiang` | lang provider 使用的 Jiang syntax ABI | 稳定 namespace |
+| `std.jiang` | 语言包使用的语法接口 | 稳定 namespace |
 | `std.build` | build target 与 debug/release mode 查询 | stable compile-time namespace |
 | `std.path` | 无 owner 的 path byte algorithms | 稳定 namespace |
 

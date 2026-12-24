@@ -67,7 +67,7 @@ public enum Library: Copyable { none, ordinary, primitives, coroutine, atomic }
 public struct Graph: Movable {
     map.WyHashMap<Int, list.ArrayList<language.Binding>> aliases!
         = map.WyHashMap<Int, list.ArrayList<language.Binding>>();
-    map.WyHashMap<Int, language.Plugin> plugins! = map.WyHashMap<Int, language.Plugin>();
+    map.WyHashMap<Int, language.Loaded> plugins! = map.WyHashMap<Int, language.Loaded>();
     interner.SymbolStore? symbols! = null;
     map.WyHashMap<Int, Bool> verified! = map.WyHashMap<Int, Bool>();
     list.ArrayList<ir.Attribute> expanded! = list.ArrayList<ir.Attribute>();
@@ -94,10 +94,6 @@ public struct Graph: Movable {
 
     /// 路径、目录边界和依赖边只在本轮有效。通过检查的字段仅依赖同一会话中的清单版本。
     public async Void begin_generation(Self&! self, ir.Context& ctx) {
-        if (!self.expanded.empty()) {
-            ctx.shared.update(self.expanded.slice(), { => true });
-            self.expanded.clear();
-        }
         self.aliases.clear();
         self.verified.clear();
         self.editing = true;
@@ -109,6 +105,13 @@ public struct Graph: Movable {
         self.owners.clear();
         self.roots.clear();
         self.libraries.clear();
+    }
+
+    public async Void discard_expansions(Self&! self, ir.Context& ctx) {
+        if (!self.expanded.empty()) {
+            ctx.shared.update(self.expanded.slice(), { => true });
+            self.expanded.clear();
+        }
     }
 
     public Void include(Self&! self, source.SourceId file) { self.roots.add(file.index); }
@@ -503,7 +506,60 @@ public struct Graph: Movable {
         return self.aliases.has(owner$.get());
     }
 
-    public Bool has_languages(self) { return !self.aliases.empty(); }
+    /// 仅显式请求才构建纯方言库。解析依赖时只记录绑定。
+    public async Vector<ir.DialectId>? activate(
+        self, ir.Context& ctx, sources.SourceStore&! files, source.SourceId root, ir.Attribute name,
+        diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        guard self.owners.get(root.index) is .some(owner)
+            && self.aliases.get(owner$.get()) is .some(bindings) else { return null; }
+        for binding in bindings.slice() {
+            if (binding.name == name) {
+                return build_lang.activate(ctx, files, binding.manifest, self.release, diagnostics);
+            }
+        }
+        return null;
+    }
+
+    /// 记录完整映射，包括未选中的别名和提供方覆盖的扩展名。实现的传递输入另行复核。
+    public ir.Attribute? language_key(self, ir.Context& ctx, sources.SourceStore& files, Int file) {
+        guard self.owners.get(file) is .some(owner)
+            && self.aliases.get(owner$.get()) is .some(bindings) else { return null; }
+        _ manifest = self.packages.ref_at(owner$.get()).file;
+        _ args! = list.ArrayList<ir.Parameter>();
+        args.add(.integer(manifest.index));
+        args.add(.integer(files.revision(manifest)));
+        for binding in bindings.slice() {
+            args.add(.attribute(binding.name));
+            args.add(.attribute(binding.extension));
+            args.add(.integer(binding.manifest.index));
+            args.add(.integer(files.revision(binding.manifest)));
+        }
+        return ctx.attribute(syntax.dialect(ctx), "language_mapping", args.slice());
+    }
+
+    public Bool languages_current(Self&! self, sources.SourceStore&! files, Int file) {
+        guard self.owners.get(file) is .some(owner)
+            && self.aliases.get(owner$.get()) is .some(bindings) else { return true; }
+        for binding in bindings.slice() {
+            _ id = binding.manifest.index;
+            if (self.verified.has(id)) { continue; }
+            if self.plugins.get(id) is .some(plugin) && !plugin.current(files, self.release) { return false; }
+            self.verified.set(id, true);
+        }
+        return true;
+    }
+
+    /// 实现完成加载后一次发布全部别名。已有实现继续持有自己的库和上下文。
+    Void install_language(Self&! self, Int id, language.Plugin plugin) {
+        if self.plugins.get_mut(id) is .some(loaded) {
+            loaded.add(plugin);
+            return;
+        }
+        _ group! = language.Loaded();
+        group.add(plugin);
+        self.plugins.set(id, group);
+    }
 
     /// 首次实际选中别名时才构建。准备阶段不持有文件请求的生产权，也不借用外层源码。
     @life()
@@ -524,29 +580,29 @@ public struct Graph: Movable {
         self.expanded.add(parser.parse_key(ctx, file.index));
         parser.ParsedFile? result! = null;
         while !(result$.ref() is .some(_)) {
-            (Int, std.jiang.syntax.Span)? needed! = null;
+            (Int, ir.Attribute, std.jiang.Span)? needed! = null;
             parser.ParsedFile unit!;
             {
                 _ path = files.entry(file).name();
                 _ base = string.trim_extension(path);
                 UInt8[]& ext = if base.length == path.length { "" } else { path[base.length + 1..] };
                 guard self.symbols is .some(ref shared) else { continue; }
-                Fn<Void, Int, std.jiang.syntax.Span> request = { [ref! needed] target, span =>
-                    needed$.set((target, span));
+                Fn<Void, Int, ir.Attribute, std.jiang.Span> request = { [ref! needed] target, key, span =>
+                    needed$.set((target, key, span));
                 };
-                _ scope = language.Scope(ctx = ctx, bindings = self.aliases.get(owner)$.some().slice(),
+                _ scope = language.Scope(ctx = ctx, ops = ops, bindings = self.aliases.get(owner)$.some().slice(),
                     dependencies = self.packages.ref_at(owner).targets$.ref(), plugins = self.plugins$.ref(),
                     symbols = shared, needed = request$.ref(),
                     extension = if string.equal(ext, "jiang") { ext[..0] } else { ext });
                 unit = parser.ParsedFile.request(ctx, ops, file.index, files.get(file).text[..],
                     files.revision(file), prior, scope = scope$.ref());
             }
-            guard needed is .some(id, span) else { result = unit; continue; }
+            guard needed is .some(id, key, span) else { result = unit; continue; }
             _ site = diagnostic.SourceRange(file, span);
             unit.errors.clear();
-            if self.symbols is .some(ref! symbols) && build_lang.build(files, source.SourceId(id), symbols,
-                self.release, unit.errors$.mut_ref(), site) is .some(plugin) {
-                self.plugins.set(id, plugin);
+            if self.symbols is .some(ref! symbols) && build_lang.build(ctx, key, files,
+                source.SourceId(id), symbols, self.release, unit.errors$.mut_ref(), site) is .some(plugin) {
+                self.install_language(id, plugin);
                 self.verified.set(id, true);
                 continue;
             }
@@ -601,7 +657,7 @@ public struct Graph: Movable {
         _ key = ctx.attribute_name(name);
         UInt8[]& path;
         if (string.equal(key, "std")) { path = "src/std/std.jiang"; }
-        else if (string.equal(key, "std.jiang.package")) { path = "src/std/jiang/package.jiang"; }
+        else if (string.equal(key, "std.jiang.package")) { path = "src/std/package_info.jiang"; }
         else if (string.equal(key, "build")) { path = "src/std/build.jiang"; }
         else if (string.equal(key, "core")) {
             _ origin = try fs.canonical_path(files.entry(file).name()) catch {
@@ -671,7 +727,7 @@ public struct Graph: Movable {
             || string.equal(layer, "lang") || origin && string.equal(layer, "tool");
     }
 
-    std.path.Path? source_path(sources.SourceStore& files, UInt8[]& path) {
+    public std.path.Path? source_path(sources.SourceStore& files, UInt8[]& path) {
         return try Self.resolve_path(files, path) catch { return null; };
     }
 
@@ -689,6 +745,27 @@ public struct Graph: Movable {
             return std.path.join(parent[..], leaf);
         };
         return std.path.Path(real[..]);
+    }
+
+    Bool directory_module(self, Int? config) {
+        guard config is .some(id) && self.headers.get(id) is .some(kind) else { return false; }
+        return kind$.get() == .module;
+    }
+
+    // 目录导入检查的是目标目录的父边界，文件导入检查的是文件所在边界。
+    // 可以向上找到宿主普通源码或同级模块入口，但不能穿透其他模块。
+    async Bool reachable(
+        Self&! self, ir.Context& ctx, sources.SourceStore&! files, Int? owner, Int? target, Bool directory
+    ) {
+        Int? current! = owner;
+        while current is .some(id) && self.directory_module(current) {
+            // SourceStore 可能用工作目录相对路径保存清单，向上查找必须从绝对目录开始。
+            guard Self.source_path(files, files.entry(source.SourceId(id)).name()) is .some(manifest)
+                && manifest.dirname().length > 1 else { return false; }
+            current = self.boundary(ctx, files, manifest.dirname());
+            if (current == target) { return directory || !self.directory_module(target); }
+        }
+        return false;
     }
 
     async source.SourceId? relative(
@@ -710,19 +787,19 @@ public struct Graph: Movable {
         _ owner = self.boundary(ctx, files, origin.bytes());
         _ written = self.boundary(ctx, files, lexical.bytes());
         _ actual = self.boundary(ctx, files, canonical.bytes());
-        Bool allowed! = written == owner && actual == owner;
-        // 目录模块可以向外读取宿主的普通文件。词法路径和物理路径必须同时留在宿主内。
-        if !allowed && written == actual && owner is .some(config) && self.by_manifest.get(config) is .some(id)
-            && string.equal(ctx.attribute_name(self.checked.get(config)$.some().info.kind), "module") {
-            // 查询父目录会更新边界缓存，先取得独立的目录路径。
-            _ folder = std.path.Path(self.packages.ref_at(id$.get()).manifest.dirname());
-            allowed = self.boundary(ctx, files, folder.bytes()) == actual;
-        }
+        _ directory = fs.dir_exists(canonical.bytes());
+        Bool allowed! = written == actual && (owner == actual
+            || self.reachable(ctx, files, owner, actual, directory));
         // 未登记为依赖的包描述可作为普通源码读取。入口、实现文件和目录模块依旧隔离。
         if !allowed && written == actual && actual is .some(config) && !self.by_manifest.has(config)
             && files.reserve_path(lexical.bytes()).index == config && files.reserve_path(canonical.bytes()).index == config
             && self.headers.get(config) is .some(header) && header$.get() == package_syntax.Manifest.package {
             allowed = self.boundary(ctx, files, canonical.dirname()) == owner;
+        }
+        if (!allowed && (self.directory_module(written) || self.directory_module(actual))) {
+            stages.report(diagnostics, loc, "cross_package_file_import",
+                "cannot access module internals directly, import the module directory instead");
+            return null;
         }
         if (!allowed
             && !(Self.internal(files, origin.bytes(), true) && Self.internal(files, lexical.bytes(), false)
@@ -739,7 +816,7 @@ public struct Graph: Movable {
             _ resolved = files.reserve_path(canonical.bytes());
             self.paths.add(ManifestImport(path = joined, target = resolved, site = loc));
         }
-        if (fs.dir_exists(canonical.bytes())) {
+        if (directory) {
             _ config = std.path.join(canonical.bytes(), "package.jiang");
             _ manifest = files.reserve_path(config.bytes());
             if self.manifest_header(ctx, files, manifest) is .some(header) && header != .absent {

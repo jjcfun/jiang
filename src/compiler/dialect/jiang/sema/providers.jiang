@@ -226,7 +226,7 @@ public struct Group: Copyable, Sendable {
     public Bool bindable(self, ir.Context& ctx, ir.Type pattern) {
         guard self.generic is .some(decl) else { return true; }
         _ inference! = generics.Inference(ctx, decl);
-        if patterns.shape(ctx, pattern) is .nominal(_) {
+        if patterns.shape(ctx, pattern) is .nominal(_) || constraints.default_instance(ctx, pattern) != null {
             mark_parameters(ctx, inference$.mut_ref(), pattern);
         } else if (!match_type(ctx, inference$.mut_ref(), pattern, pattern)) { return false; }
         return infer_equations(ctx, inference$.mut_ref(), self.equations, true)
@@ -244,10 +244,28 @@ public struct Group: Copyable, Sendable {
         return result;
     }
 
+    /// 选定默认方法后，隐式 Self、扩展形参、方法形参按此顺序传给实例化。
+    public ir.Attribute? default_arguments(self, ir.Context& ctx, ir.Type base, ir.Attribute terms) {
+        guard self.target is .some(pattern) && constraints.default_instance(ctx, pattern) is .some(parent)
+            else { return null; }
+        for term in ctx.arguments(terms) {
+            if (constraints.trait_symbol(ctx, term) != parent) { continue; }
+            _ args! = small.SmallVector<ir.Parameter>();
+            args.add(.type_ref(base));
+            if (self.generic != null) {
+                _ actual = constraints.default_target(ctx, term);
+                guard self.match_receiver(ctx, actual) is .some(binding) else { continue; }
+                for arg in binding.application.actuals(ctx) { args.add(arg); }
+            }
+            return ctx.attribute(ctx.dialect_of(pattern), "arguments", args.slice());
+        }
+        return null;
+    }
+
     public generics.Instance? match_receiver(self, ir.Context& ctx, ir.Type receiver) {
         _ pattern = self.target$.some();
         _ inference! = generics.Inference(ctx, self.generic$.some());
-        if patterns.shape(ctx, pattern) is .nominal(_) {
+        if patterns.shape(ctx, pattern) is .nominal(_) || constraints.default_instance(ctx, pattern) != null {
             guard match_pattern(ctx, inference$.mut_ref(), pattern, receiver)
                 && infer_equations(ctx, inference$.mut_ref(), self.equations, false) else { return null; }
             return inference.bind(ctx);
@@ -268,6 +286,9 @@ struct Goal: Copyable {
 enum Status { valid, missing, ambiguous, cycle }
 
 public ir.Type key(ir.Context& ctx, ir.Type t) {
+    if constraints.default_instance(ctx, t) is .some(parent) {
+        return constraints.default_target(ctx, .symbol_ref(parent));
+    }
     if patterns.shape(ctx, t) is .nominal(symbol) {
         ir.Parameter[0] empty = [];
         return patterns.nominal(ctx, symbol, empty[..]);
@@ -277,6 +298,14 @@ public ir.Type key(ir.Context& ctx, ir.Type t) {
         return patterns.nominal(ctx, symbol, empty[..]);
     }
     return patterns.any_type(ctx);
+}
+
+Bool partial(ir.Context& ctx, ir.Attribute decl, ir.Parameter[]& args) {
+    if (args.length != ctx.arguments(decl).length) { return true; }
+    for item in args[1..] {
+        if item is .type_ref(child) && parametric.parameter_symbol(ctx, child) == null { return true; }
+    }
+    return false;
 }
 
 public struct Table: Movable, Sendable {
@@ -415,6 +444,38 @@ public struct Table: Movable, Sendable {
         if (family != any) { self.methods.providers(any, owner, empty[..], result); }
     }
 
+    /// 方法扩展和默认实现共用接收者匹配与条件检查。无形参时返回空实参表。
+    public ir.Attribute? arguments(
+        self, ir.Context& ctx, shapes.Table& layouts, Group group, ir.Type target, Int owner, ir.Location loc
+    ) {
+        if (group.generic == null) {
+            if (group.target != target) { return null; }
+            ir.Parameter[0] empty = [];
+            return ctx.attribute(ctx.dialect(0, "jiang.sema"), "arguments", empty[..]);
+        }
+        guard group.match_receiver(ctx, target) is .some(binding) else { return null; }
+        _ checked = try self.check(ctx, layouts, owner, binding, loc, true) catch { return null; };
+        return checked.application.arguments;
+    }
+
+    /// 具体目标优先于受约束或部分特化的模式，最后才使用无约束的通用模式。
+    /// 同级候选仍由调用签名或实现唯一性决定，不按声明顺序选择。
+    public Int specificity(self, ir.Context& ctx, shapes.Table& layouts, Group group) {
+        guard group.generic is .some(decl) else { return 2; }
+        if (self.equations.has(decl.index)) { return 1; }
+        if group.target is .some(t) {
+            if constraints.default_instance(ctx, t) != null || patterns.shape(ctx, t) is .nominal(_) {
+                if (partial(ctx, decl, ctx.arguments(t))) { return 1; }
+            } else if aggregate.applied(ctx, t) is .some(app) && partial(ctx, decl, ctx.arguments(app)) {
+                return 1;
+            }
+        }
+        for arg in ctx.arguments(decl)[1..] {
+            if arg is .symbol_ref(key) && !layouts.formals.bounds(ctx, key).empty() { return 1; }
+        }
+        return 0;
+    }
+
     // 先比较具体实现，再尝试条件实现。候选各自收集证据，只有胜出的分支能影响后续分派。
     Status select(
         self, ir.Context& ctx, shapes.Table& layouts, Int owner, Goal goal,
@@ -426,12 +487,12 @@ public struct Table: Movable, Sendable {
         _ candidates! = list.ArrayList<ir.Symbol>();
         self.visible(ctx, goal.t, owner, candidates$.mut_ref());
         Bool cyclic! = false;
-        for Int tier in 0..2 {
+        for Int tier in 0..3 {
             ir.Symbol? winner! = null;
             _ chosen! = list.ArrayList<ir.Parameter>();
             for scope in candidates.slice() {
                 _ group = self.groups.get(scope.index)$.some()$.get();
-                if ((group.generic == null) != (tier == 0) || group.traits.named == null) { continue; }
+                if (group.traits.named == null || self.specificity(ctx, layouts, group) != 2 - tier) { continue; }
                 _ specialize = group.generic != null && goal.term is .attribute(_);
                 if (!specialize && !constraints.contains(ctx, group.traits.named, goal.term)) { continue; }
                 _ nested! = list.ArrayList<ir.Parameter>();
@@ -609,6 +670,10 @@ public struct Table: Movable, Sendable {
                 required.substitute(ctx, replacements.slice());
             }
             _ actual! = layouts.capabilities(ctx, t);
+            // Trait 方法的隐式 Self 由调用者提供。先把声明中的 Trait 形参换成该接收者的实参。
+            if (i == 0 && constraints.receiver_instance(ctx, formal, required) != null) {
+                required = required.projected(ctx, actual.projections);
+            }
             _ status = self.complete(ctx, layouts, owner, t, required, actual$.mut_ref(), active, evidence);
             if (status != .valid) { return status; }
             if (!required.accepts(ctx, actual) || !deferred && required.pending(ctx, t, actual)) { return .missing; }

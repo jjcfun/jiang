@@ -365,9 +365,19 @@ Driver 无需重跑整个 Pass。共享可变事实由唯一所有者维护，�
 
 ## 跨语言复用
 
-方言身份由包与方言名确定，依赖别名只改变本地写法。宿主显式组装生产者、Pass 和转换目标。
+`ir.Dialect` 是方言类型契约，`ir.DialectId` 是只在所属 Context 内有效的句柄。
+`ctx.dialect<D>()` 按类型驻留，`ctx.lookup_dialect<D>()` 只查询。显示名由 `D.name()` 提供。
+`ir.emit` 先用 `Allows<D>` 检查静态权限，再比较实际根操作和 D 的句柄。
+同一程序映像中的类型通过泛型特化区分，宿主为动态库按实际包与根类型声明分配身份，
+不会把库内代码地址用作跨库标识。原有按编号与文本驻留的接口用于尚未迁移的内建操作，
+它与类型和宿主声明分别比较。宿主显式组装生产者、Pass 和转换目标。
 通用调度不按语言名、操作名或入口增加分支。一个 Pass 可处理多个方言，同一方言可参与多个 Pass。
 
+- [动态流方言](../../test/compiler/ir/framework/run/dialect_libraries.jiang)由包图显式激活。
+  [注册表](../../src/compiler/ir/extension.jiang)按 Context 保存操作约束与目标规则。宿主为
+  `ConversionTarget(specialize_replacements = true)` 调用 `include(ctx, source, profile, destination)`，
+  用 `allow` 与 `allow_operation` 声明最终合法集合，再调用 `PassManager.convert`。
+  规则按源方言、配置名和目标方言解析。操作特化保留元素类型、时钟和步数。
 - [跨包转换](../../test/compiler/ir/framework/run/conversion.jiang)组合
   [几何包](../../test/compiler/ir/framework/geometry)和[向量包](../../test/compiler/ir/framework/vector)的规则。
   `geom.length_sq` 先转成 `vec.dot2`。允许向量的目标可以停在这里，标量目标继续展开为乘加。
