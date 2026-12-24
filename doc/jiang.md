@@ -2613,6 +2613,19 @@ Int main() { emit(Target(), Func()) + emit(Target(), Arith()) }
 传入其他操作类型时，编译器会检查对应的 `Allows<D>`，缺少实现会报
 `generic_constraint_not_satisfied`。泛型函数转发参数时也要提供相应的约束。
 
+如果 Trait 有默认方法，调用处的约束会选定使用哪个实例。示例如下。
+
+```jiang
+trait Width<N: const Int> { Int width(self) { N } }
+struct Both: Width<40>, Width<2> {}
+Int wide<T: Width<40>>(T x) { x.width() }
+Int narrow<T: Width<2>>(T x) { x.width() }
+Int main() { wide(Both()) + narrow(Both()) }
+```
+
+这里两个调用分别返回 40 和 2。直接写 `Both().width()` 时，两组实例都可用，
+编译器会报告 `ambiguous_call_overload`。
+
 编译器 core 会内建一组最小 trait，并把它们导出到默认 prelude。`src/std/prelude.jiang`
 会继续导出标准库层的便利 API，但 `Hashable`、`Equatable` 这类 core trait
 不依赖 std package 本身；后续 no-std 模式关闭 std prelude 时，这些 core trait

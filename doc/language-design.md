@@ -847,6 +847,11 @@ const generic 参数的 canonical 约束语法是 `@where(K: const Type)`，例�
 `Allows<Func>` 和 `Allows<Arith>`。在继承、泛型转发和扩展选择时，先代入调用处的类型，
 再逐项检查约束。类型别名指向同一类型时得到同一个约束。负约束只排除指定的实例。
 
+Trait 的位置实参只属于对应的实例。若接收者同时实现了 `Width<40>` 和 `Width<2>`，
+在 `T: Width<40>` 的函数中调用 `x.width()` 时，默认方法使用 `40`，即使单态化后的
+类型还实现了另一组实参。若同一调用点需要从两组实例中选择同名默认方法且没有唯一解，
+则报告 `ambiguous_call_overload`。显式实现仍逐实例检查签名和生命周期。
+
 函数的 `@where(N == quantity)` 和 `@where(N != quantity)` 按调用实例中的常量绑定检查。
 对于 `N: const T`，声明阶段保留具名常量自身的类型。调用确定 `T` 后，等式要求类型和值都匹配。
 例如 `quantity` 是值为 3 的 `Int` 时，`<Int, 3>` 满足等式，`<Int32, 3>` 不满足。
