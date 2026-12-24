@@ -50,7 +50,7 @@ alias Local = scope.Local;
 alias Binding = scope.Binding<Local>;
 
 /// 声明与解构按目标类型推导。匹配路径已经检查过载荷的复制或移出。
-enum BindingSource: Copyable { declaration, destructure, matched }
+enum BindingSource: Copyable { declaration, block_result, destructure, matched }
 
 /// 实参的期望类型与同一次选定调用的执行域。仅直接尾随闭包有目标值。
 struct ArgumentContext: Copyable, Sendable {
@@ -2534,11 +2534,13 @@ public struct FunctionPass: Copyable, Sendable {
             if (closure.callable_once(ctx, view) == true) {
                 throw Issue(location = loc, code = "fnonce_borrowed_call");
             }
+            if (closure.owner(ctx, view) != null) {
+                throw Issue(location = loc, code = "owned_closure_ref_call_requires_ref");
+            }
             // 引用只借出可重复调用的视图。环境和入口仍从同一个闭包值读取。
             _ handle = self.access.read(ctx, out, block, value, loc);
             _ address = self.access.address(ctx, out, block, handle, view, loc);
-            if (closure.owner(ctx, view) != null) { owner_place = address; }
-            callee = if owner_place == null { self.access.read(ctx, out, block, address, loc) } else { address };
+            callee = self.access.read(ctx, out, block, address, loc);
         } else if slot is .some(t) && closure.owner(ctx, t) != null && closure.callable_once(ctx, t) == false {
             // 共享调用只投影入口和环境，不复制拥有句柄。
             owner_place = value;
@@ -3012,6 +3014,23 @@ public struct FunctionPass: Copyable, Sendable {
         return out.result(def);
     }
 
+    Bool block_result(self, ir.Body& input, ir.Operation user) {
+        guard input.input_count(user) == 1 && input.definition(input.input(user, 0)) is .result(op, _)
+            else { return false; }
+        return input.name(op) == self.syntax.lexical_block;
+    }
+
+    @life()
+    UInt8[]&? callable_mismatch(ir.Context& ctx, ir.Type expected, ir.Type actual, Bool from_block) {
+        if (func.is_pointer(ctx, expected) && closure.callable_once(ctx, actual) != null) {
+            return "fn_to_rawfn_not_supported";
+        }
+        if (from_block && closure.pointer_type(ctx, expected) != null && closure.pointer_type(ctx, actual) == null) {
+            return "block_requires_lambda_arrow";
+        }
+        return null;
+    }
+
     /// 右侧只求值一次。单元素模式直接传递值，每个叶子独立选择 SSA 或可变存储。
     @life()
     Issue? pattern(
@@ -3059,7 +3078,7 @@ public struct FunctionPass: Copyable, Sendable {
         small.SmallVector<Binding>& locals, ir.Body&! out, ir.Block block, ir.Attribute attr, ir.Value? initial,
         ir.Location loc, BindingSource origin, FunctionTask&! task
     ) {
-        _ nested = origin != .declaration;
+        _ nested = origin == .destructure || origin == .matched;
         _ borrow = source.BorrowPattern.decode(ctx, attr);
         _ local = source.binding_leaf(ctx, attr);
         _ label = local.name;
@@ -3121,6 +3140,8 @@ public struct FunctionPass: Copyable, Sendable {
                 bound = self.access.adapt(ctx, out, block, read, t, site);
             }
             if borrow == null && bound is .some(value) && out.type_of(value) != t {
+                if !nested && Self.callable_mismatch(ctx, t, out.type_of(value), origin == .block_result)
+                    is .some(code) { throw Issue(location = site, code = code); }
                 UInt8[]& code = if nested { "pattern_binding_type_mismatch" } else { "initializer_type_mismatch" };
                 throw Issue(location = site, code = code);
             }
@@ -3991,6 +4012,13 @@ public struct FunctionPass: Copyable, Sendable {
         if (binding.unavailable) { throw self.capture_issue(loc); }
         _ local = binding.value;
         _ raw = self.access.element(ctx, out, local) ?? out.type_of(local);
+        // 隐式借用捕获只暴露被引用的对象，闭包没有可转移的本地绑定。
+        if uses.moved(input.result(op)) && out.definition(local) is .result(address, _)
+            && ctx.prototype(out.name(address)) == self.access.deref
+            && input.first_use(input.result(op)) is .some(edge)
+            && string.equal(ctx.attribute_name(input.attrs(input.use_at(edge).user)[0]), "move") {
+            throw Issue(location = loc, code = "move_requires_place");
+        }
         if self.lambda_root != null && uses.moved(input.result(op))
             && out.definition(local) is .result(field, _)
             && ctx.prototype(out.name(field)) == self.access.field
@@ -4694,6 +4722,9 @@ public struct FunctionPass: Copyable, Sendable {
                 _ t = out.type_of(value);
                 if (expected != t) {
                     if (failure) { throw Issue(location = loc, code = "throw_error_type_mismatch"); }
+                    if Self.callable_mismatch(ctx, expected, t, self.block_result(input, op)) is .some(reason) {
+                        throw Issue(location = loc, code = reason);
+                    }
                     UInt8[]& code = if self.lambda_root != null {
                         "lambda_return_type_mismatch"
                     } else if kind == self.syntax.tail {
@@ -4730,8 +4761,9 @@ public struct FunctionPass: Copyable, Sendable {
                 }
                 if initial is .some(handle) && coroutines.task_result(ctx, out.type_of(handle)) != null
                     && self.task_use(ctx, input, op, true) is .some(issue) { throw issue; }
+                BindingSource origin = if self.block_result(input, op) { .block_result } else { .declaration };
                 if self.pattern(ctx, resolution, requests, out, block, locals, base, attrs[0], initial, loc,
-                    task) is .some(issue) {
+                    task, origin) is .some(issue) {
                     throw task.state.pause(issue, op, block, scope_base, initializer,
                         lifetime$.mut_ref(), .binding);
                 }
@@ -5010,6 +5042,15 @@ public struct FunctionPass: Copyable, Sendable {
                 }
                 _ t = loan_types.loan_type(ctx, ctx.signature(self.access.borrow).dialect, element, write);
                 result = self.access.unary(ctx, out, block, self.access.borrow, slot, t, loc);
+                // 显式借用直接生成可调用视图，推导绑定和有类型标注的绑定保持一致。
+                if kind == self.syntax.borrow && closure.owner(ctx, element) is .some(abi)
+                    && closure.callable_once(ctx, element) == false {
+                    _ view = abi.borrowed(ctx, aggregate.identity(ctx, element)$.some());
+                    _ shared = loan_types.loan_type(ctx, loan_types.dialect(ctx), view, false);
+                    requests.layouts().ensure(ctx, shared);
+                    values.set(input.result(op).index, self.access.adapt(ctx, out, block, result, shared, loc));
+                    continue;
+                }
                 if (self.parameterized && parametric.parameter_symbol(ctx, element) != null) {
                     task.state.record(out, .address(result.index));
                 }
@@ -5311,7 +5352,15 @@ public struct FunctionPass: Copyable, Sendable {
                         string.equal(name, "addr"))
                         catch issue { throw issue; };
                 } else if (string.equal(name, "move")) {
-                    // 读取接收者时已检查移动能力并登记来源位置的转移。
+                    // 只有具名绑定与位置投影能在读取时登记移出。临时右值没有待失效的源位置。
+                    guard input.definition(input.input(op, 0)) is .result(origin, _) else {
+                        throw Issue(location = loc, code = "move_requires_place");
+                    }
+                    _ source = input.name(origin);
+                    if (source != self.syntax.reference && source != self.syntax.member
+                        && source != self.syntax.subscript) {
+                        throw Issue(location = loc, code = "move_requires_place");
+                    }
                     result = value;
                 }
                 else if (string.equal(name, "drop") || string.equal(name, "forget")) {
@@ -5368,7 +5417,7 @@ public struct FunctionPass: Copyable, Sendable {
                         _ raw = self.access.read(ctx, out, block, arg, loc);
                         _ pointer = out.type_of(raw);
                         if (!func.is_pointer(ctx, pointer)) {
-                            throw Issue(location = loc, code = "callee_not_function");
+                            throw Issue(location = loc, code = "call_arg_type_mismatch");
                         }
                         _ hint = try self.expected(ctx, resolution, requests, task, input, op, out, values, locals)
                             catch issue { throw task.state.pause(issue, op, block, scope_base, initializer,
