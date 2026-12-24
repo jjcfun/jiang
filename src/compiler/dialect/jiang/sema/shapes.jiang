@@ -157,6 +157,8 @@ struct Layout: Movable, Sendable {
     // 无跨槽约束的数组按元素重复。只在实际投影时计算槽号，不为每个元素复制布局。
     ir.Type? repeated = null;
     list.ArrayList<Int> slots! = list.ArrayList<Int>();
+    // 每个物理位置有一个主绑定。交集中的其余公开区域不增加物理宽度。
+    list.ArrayList<(Int, Int)> additional! = list.ArrayList<(Int, Int)>();
     // 回调契约中的区域按字段和签名顺序排列，不占用运行期存储位置。
     list.ArrayList<Int> contract_regions! = list.ArrayList<Int>();
     ir.Attribute? names! = null;
@@ -590,9 +592,23 @@ public struct Table: Movable, Sendable {
         return layout.slots.get(index);
     }
 
+    public Int binding_count(self, ir.Type t) {
+        guard self.lookup(t.index) is .some(layout) else { return 0; }
+        return self.width(t) + layout.additional.len();
+    }
+
+    public (Int, Int) binding(self, ir.Type t, Int index) {
+        _ width = self.width(t);
+        if (index < width) { return (index, self.slot(t, index)); }
+        return self.lookup(t.index)$.some().additional.get(index - width);
+    }
+
     Void append(self, Layout&! dest, ir.Type t) {
         guard self.lookup(t.index) is .some(child) else { return; }
         dest.inherit(child);
+        for item in child.additional.slice() {
+            dest.additional.add((dest.slots.len() + item[0], dest.count + item[1]));
+        }
         if (child.repeated != null) {
             for Int i in 0..self.width(t) { dest.slots.add(dest.count + self.slot(t, i)); }
         } else {
@@ -716,6 +732,12 @@ public struct Table: Movable, Sendable {
                 _ offset = if region.parameter is .some(arg) { self.slot(arg, j % self.width(arg)) } else { 0 };
                 layout.slots.set(span.start + j, region.start + offset);
             }
+        }
+        layout.additional.clear();
+        for item in original.additional.slice() {
+            _ span = spans.get(item[0]);
+            _ region = layout.regions.get(item[1]);
+            for Int j in 0..span.count { layout.additional.add((span.start + j, region.start)); }
         }
         for edge in original.edges.slice() {
             _ src = spans.get(edge.origin);
@@ -895,6 +917,11 @@ public struct Table: Movable, Sendable {
                         _ position = layout.slots.get(i) + base;
                         layout.slots.set(i, position);
                     }
+                    for Int i in 0..layout.additional.len() {
+                        _ item = layout.additional.get(i);
+                        _ base = if item[0] < first { self.count(success) } else { -self.count(failure) };
+                        layout.additional.set(i, (item[0], item[1] + base));
+                    }
                 }
                 if (parts.sum && layout.tasks == .fixed) { layout.tasks = .invalid; }
                 if (parts.once) { layout.copyable = false; layout.readable = false; }
@@ -938,7 +965,8 @@ public struct Table: Movable, Sendable {
             }
             return;
         }
-        if length > 0 && self.lookup(element.index) is .some(child) && child.edges.empty() {
+        if length > 0 && self.lookup(element.index) is .some(child) && child.edges.empty()
+            && child.additional.empty() {
             _ repeated = Layout(count = length * child.count, repeated = element, copyable = child.copyable,
                 movable = child.movable, readable = child.readable, known_borrow = child.known_borrow,
                 tasks = child.tasks);
@@ -968,30 +996,46 @@ public struct Table: Movable, Sendable {
     /// 引用的外层位置与所指对象分开绑定。标量来源覆盖整个子形状，显式列表必须完整。
     @life()
     UInt8[]&? bind_reference(
-        self, ir.Context& ctx, ir.Attribute names, ir.Parameter[]& args, list.ArrayList<Int>&! mapping
+        self, ir.Context& ctx, ir.Attribute names, ir.Parameter[]& args, list.ArrayList<Int>&! mapping,
+        list.ArrayList<(Int, Int)>&! extra
     ) {
         if (args.length != 2 && args.length != 4) { return "field_life_shape_mismatch"; }
-        guard args[0] is .attribute(outer) && ctx.arguments(outer).length == 0
-            && args[1] is .integer(0) else { return "field_life_shape_mismatch"; }
-        guard position(ctx, names, outer) is .some(slot) else { return "undeclared_field_life_source"; }
-        mapping.set(0, slot);
+        guard args[0] is .attribute(outer) && args[1] is .integer(0) else { return "field_life_shape_mismatch"; }
+        _ root = Projection(start = 0, count = 1);
+        if Table.bind_position(ctx, names, root, outer, mapping, extra) is .some(code) { return code; }
         if (args.length == 2) {
-            for Int i in 1..mapping.len() { mapping.set(i, slot); }
+            _ n = extra.len();
+            for Int i in 1..mapping.len() {
+                mapping.set(i, mapping.get(0));
+                for Int j in 0..n { extra.add((i, extra.get(j)[1])); }
+            }
             return null;
         }
         guard mapping.len() > 1 && args[2] is .attribute(inner) && args[3] is .integer(0)
-            && source.lifetime_kind(ctx, ctx.dialect_of(names), inner) is .some(kind) else {
+            && source.lifetime_kind(ctx, ctx.dialect_of(names), inner) is .some(_) else {
             return "field_life_shape_mismatch";
         }
-        if (kind == .meet) { return "unsupported_field_life_meet"; }
-        return Table.bind_position(ctx, names, Projection(start = 1, count = mapping.len() - 1), inner, mapping);
+        _ fields = Projection(start = 1, count = mapping.len() - 1);
+        return Table.bind_position(ctx, names, fields, inner, mapping, extra);
     }
 
     /// 将一个公开位置展开至实际宽度。零宽位置显式写作 ()，不能与其后的非空位置交换。
     @life()
     UInt8[]&? bind_position(
-        ir.Context& ctx, ir.Attribute names, Projection target, ir.Attribute origin, list.ArrayList<Int>&! mapping
+        ir.Context& ctx, ir.Attribute names, Projection target, ir.Attribute origin, list.ArrayList<Int>&! mapping,
+        list.ArrayList<(Int, Int)>&! extra, Bool more = false
     ) {
+        if source.lifetime_kind(ctx, ctx.dialect_of(names), origin) is .some(kind) && kind == .meet {
+            // 交集逐项配对。不能把单个来源广播到交集另一侧的多个位置。
+            Bool next! = more;
+            for arg in ctx.arguments(origin) {
+                guard arg is .attribute(part) else { return "field_life_shape_mismatch"; }
+                if (target.count > 1 && ctx.arguments(part).length == 0) { return "field_life_shape_mismatch"; }
+                if Table.bind_position(ctx, names, target, part, mapping, extra, next) is .some(code) { return code; }
+                next = true;
+            }
+            return null;
+        }
         if (source.empty_shape(ctx, origin)) {
             if (target.count == 0) { return null; }
             return "field_life_shape_mismatch";
@@ -1008,9 +1052,11 @@ public struct Table: Movable, Sendable {
                 }
                 label = part;
             }
-            if (mapping.get(target.start + i) >= 0) { return "duplicate_field_life_target"; }
+            _ index = target.start + i;
+            if (!more && mapping.get(index) >= 0) { return "duplicate_field_life_target"; }
             guard position(ctx, names, label) is .some(slot) else { return "undeclared_field_life_source"; }
-            mapping.set(target.start + i, slot);
+            if (!more) { mapping.set(index, slot); }
+            else if (mapping.get(index) != slot) { extra.add((index, slot)); }
         }
         return null;
     }
@@ -1033,7 +1079,7 @@ public struct Table: Movable, Sendable {
     @life()
     UInt8[]&? bind_fields(
         self, ir.Context& ctx, ir.Attribute names, ir.Parameter[]& args, ir.Type t,
-        source.TypeExpr annotation, list.ArrayList<Int>&! mapping
+        source.TypeExpr annotation, list.ArrayList<Int>&! mapping, list.ArrayList<(Int, Int)>&! extra
     ) {
         _ n = mapping.len();
         // 具名元素路径不含切片地址，仍需单独绑定第零位。纯位置写法按原顺序平铺。
@@ -1066,7 +1112,7 @@ public struct Table: Movable, Sendable {
                 if (i >= n) { return "field_life_shape_mismatch"; }
                 target = Projection(start = i, count = 1);
             }
-            if Table.bind_position(ctx, names, target, origin, mapping) is .some(code) { return code; }
+            if Table.bind_position(ctx, names, target, origin, mapping, extra) is .some(code) { return code; }
         }
         if (!named) { self.defaults(ctx, t, mapping); }
         if named && annotation.base is .tuple(fields) && aggregate.tuple_size(ctx, t) == fields.count {
@@ -1127,17 +1173,29 @@ public struct Table: Movable, Sendable {
         }
         _ mapping! = list.ArrayList<Int>();
         for Int i in 0..n { mapping.add(-1); }
+        _ extra! = list.ArrayList<(Int, Int)>();
         ir.Type payload! = element;
         while params.optional_payload(ctx, payload) is .some(inner) { payload = inner; }
         if (loan_types.referent(ctx, payload) != null) {
-            if self.bind_reference(ctx, names, args, mapping$.mut_ref()) is .some(code) { return code; }
-        } else if self.bind_fields(ctx, names, args, element, annotation, mapping$.mut_ref()) is .some(code) {
+            if self.bind_reference(ctx, names, args, mapping$.mut_ref(), extra$.mut_ref()) is .some(code) {
+                return code;
+            }
+        } else if self.bind_fields(ctx, names, args, element, annotation, mapping$.mut_ref(), extra$.mut_ref())
+            is .some(code) {
             return code;
         }
         layout.inherit(self.lookup(field.index)$.some());
         _ width = self.width(element);
         for Int i in 0..self.count(t) / n {
-            for Int j in 0..width { layout.slots.add(mapping.get(self.slot(element, j))); }
+            _ start = layout.slots.len();
+            for Int j in 0..self.binding_count(element) {
+                (_ physical, _ region) = self.binding(element, j);
+                if (j < width) { layout.slots.add(mapping.get(region)); }
+                else { layout.additional.add((start + physical, mapping.get(region))); }
+                for item in extra.slice() {
+                    if (item[0] == region) { layout.additional.add((start + physical, item[1])); }
+                }
+            }
         }
         return null;
     }
@@ -1197,6 +1255,9 @@ public struct Table: Movable, Sendable {
             for k in layout.slots.slice() { if (k == i) { used = true; break; } }
             if (!used) {
                 for k in layout.contract_regions.slice() { if (k == i) { used = true; break; } }
+            }
+            if (!used) {
+                for item in layout.additional.slice() { if (item[1] == i) { used = true; break; } }
             }
             if (!used) { return "dangling_region_name"; }
         }
