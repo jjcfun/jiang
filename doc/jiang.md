@@ -772,7 +772,12 @@ const 可以在局部声明，名字只在所在词法作用域有效。初始�
 `alias * = import "foo.jiang";`，加 `public` 可将这些名字继续转导出。
 展开仍遵守可见性和重名冲突规则，不复制目标声明。
 wildcard 的右侧也可以是已有 namespace、限定 namespace 路径或返回 namespace 的条件表达式，
-例如 `alias * = provider;`；只有选中结果的公开名字参与展开。
+例如 `alias * = provider;`。只有选中结果的公开名字参与展开。
+如果模块和函数都叫 `provider`，这里展开模块，`provider()` 仍然调用函数。
+本地声明优先于展开得到的同名绑定。不同来源的展开绑定发生冲突时，即使没有使用也会报错。
+
+数值类型的别名沿用原类型的转换规则。例如 `alias Number = Int;` 之后可以用 `Number(42)`，
+也可以通过模块限定名调用公开的数值类型别名。
 
 ```jiang
 alias provider = if (build.target.os == .macos) {

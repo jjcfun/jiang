@@ -896,7 +896,12 @@ alias `DefId`。它登记一条 wildcard namespace edge；lookup 按需查询目
 保留函数 overload candidates。extension member 也通过同一个 public namespace surface 可达。
 `public alias * = import path;` re-export 同一条 edge。
 wildcard alias 的目标可以是任意求得 namespace 的编译期表达式，包括已有 namespace 的限定路径
-和条件选择；求值结果统一按 namespace 身份展开，路径访问仍遵守可见性规则。
+和条件选择。求值结果统一按 namespace 身份展开，路径访问仍遵守可见性规则。
+当同一作用域同时有模块和函数 `model` 时，`alias * = model;` 和 `model.Item` 选择模块，
+`model()` 选择函数。展开公开名字时，本地声明不会因公开通配转发而变成公开声明。
+
+数值类型别名沿用最终目标的数值构造规则，适用于本地和跨模块的多层别名。
+转换实参数量、字面量上下文和范围检查与直接使用目标数值类型相同。
 
 本地 declaration binding 优先于 wildcard edge。多条 wildcard edge 按源码登记顺序查询；最终
 namespace validation 会枚举直接目标的 public binding，使未引用的同名导出也产生稳定冲突诊断。

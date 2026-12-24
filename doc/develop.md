@@ -46,6 +46,7 @@ export JIANGC="$BUILD_DIR/bin/jiangc.next"
 python3 script/scan_rebuild_syntax.py --strict
 python3 script/scan_rebuild_syntax.py --src --strict
 TEST_ROOT=test TEST_LIST=test/profile/frontend.txt TEST_RELEASE_RUNS=1 bash script/test.sh
+TEST_ROOT=test TEST_LIST=test/profile/visibility.txt TEST_RELEASE_RUNS=1 bash script/test.sh
 "$JIANGC" --emit-llvm test/rebuild/emit/naked_entry.jiang -o "$BUILD_DIR/naked.ll"
 grep -F ') naked {' "$BUILD_DIR/naked.ll"
 ```
