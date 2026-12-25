@@ -977,6 +977,10 @@ struct Graph: Movable {
     list.ArrayList<ReturnSource> returns!;
     ir.Value? destination;
     ir.Type? environment! = null;
+    Bool callback! = false;
+    list.ArrayList<(ir.Operation, regions.Bound)> relocated! = list.ArrayList<(ir.Operation, regions.Bound)>();
+    list.ArrayList<(ir.Operation, Part, Part)> required! = list.ArrayList<(ir.Operation, Part, Part)>();
+    list.ArrayList<regions.CaptureWrite> writes! = list.ArrayList<regions.CaptureWrite>();
     ArrayLengths lengths! = ArrayLengths();
     Bool template;
 
@@ -1354,6 +1358,8 @@ struct Graph: Movable {
                     && ctx.prototype(body.name(address)) == ops.deref else {
                     return Issue(location = body.location(op), problem = .unresolved_writeback);
                 }
+                if (count == 1 && definite && self.capture_write(ctx, body, ops, body.input(address, 0),
+                    root.leaf, Part(value = arg))) { continue; }
                 indirect = true;
                 continue;
             }
@@ -1505,6 +1511,61 @@ struct Graph: Movable {
         return true;
     }
 
+    /// 只把当前入口的共享引用形参写回到直接独占捕获。外层调用必须另行证明每一次传参。
+    Bool capture_write(
+        Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value reference, Int leaf, Part source,
+        Bool constrained = false
+    ) {
+        guard self.callback && body.definition(source.value) is .argument(entry, arg)
+            && arg > 0 && entry == body.block(0) && writable(ctx, body.type_of(source.value)) == false
+            else { return false; }
+        ir.Value value! = reference;
+        while body.definition(value) is .result(op, _) && ops.borrows(ctx.prototype(body.name(op))) {
+            guard body.definition(body.input(op, 0)) is .result(address, _)
+                && ctx.prototype(body.name(address)) == ops.deref else { return false; }
+            value = body.input(address, 0);
+        }
+        guard body.definition(value) is .result(load, _) && ctx.prototype(body.name(load)) == ops.effects.reborrow_slot
+            && body.definition(body.input(load, 0)) is .result(field, _)
+            && ctx.prototype(body.name(field)) == ops.effects.field
+            && body.definition(body.input(field, 0)) is .result(base, _) && ctx.prototype(body.name(base)) == ops.deref
+            && body.definition(body.input(base, 0)) is .result(cast, _) && ctx.prototype(body.name(cast)) == ops.retype
+            && body.input(cast, 0) == body.argument(entry, 0) else { return false; }
+        _ index = aggregate.index_of(ctx, body.attrs(field)[0])$.some();
+        self.writes.add(regions.CaptureWrite(field = index, leaf = leaf, parameter = arg - 1,
+            input = source.leaf, constrained = constrained));
+        return true;
+    }
+
+    /// 回调可能一次也不执行。保留原值，并把每个可能的实参登记为一次非确定写入。
+    Bool apply_capture(
+        Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op, ir.Attribute proof,
+        ir.Value env, Int callback, regions.CaptureWrite write
+    ) {
+        guard body.definition(env) is .result(borrow, _) && ops.borrows(ctx.prototype(body.name(borrow)))
+            && body.definition(body.input(borrow, 0)) is .result(slot, _)
+            && ctx.prototype(body.name(slot)) == ops.slots.local
+            && body.input_count(slot) == 1 && body.definition(body.input(slot, 0)) is .result(pack, _)
+            && ctx.prototype(body.name(pack)) == ops.pack && write.field < body.input_count(pack) else { return false; }
+        _ target = body.input(pack, write.field);
+        if (writable(ctx, body.type_of(target)) != true || !self.resolve_storage(ctx, body, ops, target, write.leaf)
+            || self.empty_target || self.targets.len() != 1) { return false; }
+        _ dest = self.targets.get(0);
+        _ args = ctx.arguments(proof);
+        Bool found! = false;
+        for Int i in 0..(args.length / 3) {
+            guard args[i * 3] is .integer(index) && index == callback
+                && args[i * 3 + 1] is .integer(arg) && arg == write.parameter
+                && args[i * 3 + 2] is .integer(source) else { continue; }
+            _ input = Part(value = body.input(op, source), leaf = write.input);
+            if (write.constrained) { self.required.add((op, Part(value = target, leaf = write.leaf + 1), input)); }
+            self.modified_slot(body, dest);
+            self.saved.add(liveness.Write(writer = op, slot = dest, source = input, definite = false));
+            found = true;
+        }
+        return found;
+    }
+
     Issue? writebacks(
         Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op, regions.Contracts& contracts,
         ir.Attribute key, Int shift
@@ -1519,6 +1580,10 @@ struct Graph: Movable {
             // 模板的抽象位置具体化后可能消失。空来源不改写任何借用版本。
             if (width(ctx, t) == 0) { continue; }
             if (!self.resolve_storage(ctx, body, ops, arg, bound.target.leaf - 1)) {
+                if (self.capture_write(ctx, body, ops, arg, bound.target.leaf - 1, source, true)) {
+                    self.relocated.add((op, bound));
+                    continue;
+                }
                 ir.Type? dependent! = null;
                 if (self.template && parametric.parameter_symbol(ctx, t) != null) { dependent = t; }
                 return Issue(location = body.location(op), problem = .unresolved_writeback, dependent = dependent);
@@ -1692,7 +1757,7 @@ struct Graph: Movable {
                 _ environment = body.type_of(result);
                 self.environment = environment;
                 _ joined = sync_callback(ctx, body);
-                if ((once || func.is_async(ctx, pointer)) && width(ctx, environment) > 1
+                if (self.callback || (once || func.is_async(ctx, pointer)) && width(ctx, environment) > 1
                     && (joined || width(ctx, func.component(ctx, pointer, 0)$.some()) > 0)) {
                     contracts.captures.types = (environment, func.component(ctx, pointer, 0)$.some());
                 }
@@ -1764,6 +1829,15 @@ struct Graph: Movable {
             }
         }
         _ method = if name == ops.call { contracts.proof(body.attrs(op)[0]) } else { regions.ReceiverProof() };
+        if (name == ops.call) {
+            for edge in contracts.writes.slice() {
+                if (edge[0] != op) { continue; }
+                guard method.forwarded is .some(proof)
+                    && self.apply_capture(ctx, body, ops, op, proof, edge[1], edge[2], edge[3]) else {
+                    return Issue(location = body.location(op), problem = .unresolved_writeback);
+                }
+            }
+        }
         if method.cleared is .some(slots) {
             _ arg = body.input(op, 0);
             for item in ctx.arguments(slots) {
@@ -2031,11 +2105,8 @@ struct Graph: Movable {
 
     Bool satisfies(
         self, ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts& contracts,
-        Scope[]& scopes, Int?[]& owners, ir.Operation op, regions.Bound bound
+        Scope[]& scopes, Int?[]& owners, Part target, Part source
     ) {
-        _ shift = ops.argument_offset(ctx.prototype(body.name(op)));
-        _ target = Part(value = body.input(op, bound.target.parameter + shift), leaf = bound.target.leaf);
-        _ source = Part(value = body.input(op, bound.source.parameter + shift), leaf = bound.source.leaf);
         if (target == source || width(ctx, body.type_of(source.value)) == 0) { return true; }
         list.ArrayList<Part> left! = list.ArrayList<Part>();
         list.ArrayList<Part> right! = list.ArrayList<Part>();
@@ -2058,6 +2129,11 @@ struct Graph: Movable {
     Issue? constraints(
         self, ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts& contracts, Scope[]& scopes, Int?[]& owners
     ) {
+        for edge in self.required.slice() {
+            if (!self.satisfies(ctx, body, ops, contracts, scopes, owners, edge[1], edge[2])) {
+                return Issue(location = body.location(edge[0]), problem = .constraint);
+            }
+        }
         if (contracts.bounds.empty()) { return null; }
         for Int i in 1..body.operation_count() {
             _ op = body.operation(i);
@@ -2066,10 +2142,20 @@ struct Graph: Movable {
                 && ops.call_key(ctx, body, op, name) is .some(key) else { continue; }
             for bound in contracts.bounds.slice() {
                 if (bound.signature != key) { continue; }
-                if (!self.satisfies(ctx, body, ops, contracts, scopes, owners, op, bound)) {
+                Bool moved! = false;
+                for entry in self.relocated.slice() {
+                    if (entry[0] == op && entry[1].target == bound.target && entry[1].source == bound.source) {
+                        moved = true;
+                        break;
+                    }
+                }
+                if (moved) { continue; }
+                _ shift = ops.argument_offset(name);
+                _ target = Part(value = body.input(op, bound.target.parameter + shift), leaf = bound.target.leaf);
+                _ source = Part(value = body.input(op, bound.source.parameter + shift), leaf = bound.source.leaf);
+                if (!self.satisfies(ctx, body, ops, contracts, scopes, owners, target, source)) {
                     // 只有实际携带借用的位置才要求覆盖。参数替换可能使整个位置消失。
-                    _ shift = ops.argument_offset(name);
-                    _ t = body.type_of(body.input(op, bound.source.parameter + shift));
+                    _ t = body.type_of(source.value);
                     ir.Type? dependent! = null;
                     if (self.template && parametric.parameter_symbol(ctx, t) != null) { dependent = t; }
                     return Issue(location = body.location(op), problem = .constraint, dependent = dependent);
@@ -2880,6 +2966,67 @@ public Bool forward_call(
     return true;
 }
 
+/// 只跟踪按值形参、其只读副本和环境提取。转存、转交或重新赋值都使直接调用证明失效。
+Bool callback_uses(
+    ir.Context& ctx, ir.Body& body, Ops ops, ir.Value value, list.ArrayList<ir.Operation>&! calls
+) {
+    Int? cursor! = body.first_use(value);
+    while cursor is .some(index) {
+        _ edge = body.use_at(index);
+        cursor = edge.next;
+        _ op = edge.user;
+        _ kind = ctx.prototype(body.name(op));
+        if (edge.position != 0) { return false; }
+        if (kind == ops.slots.parameter || ops.effects.loads(kind)) {
+            if (!callback_uses(ctx, body, ops, body.result(op), calls)) { return false; }
+            continue;
+        }
+        if (kind != ops.extract) { return false; }
+        if (aggregate.index_of(ctx, body.attrs(op)[0]) != 0) { continue; }
+        Int? use! = body.first_use(body.result(op));
+        while use is .some(n) {
+            _ next = body.use_at(n);
+            if (next.position != 1 || ctx.prototype(body.name(next.user)) != ops.call_indirect) { return false; }
+            calls.add(next.user);
+            use = next.next;
+        }
+    }
+    return true;
+}
+
+/// 逐个回调形参证明所有调用都直接传入外部共享引用，记录回调位置、形参位置和外部来源。
+public ir.Attribute? callback_sources(ir.Context& ctx, ir.Body& body, Ops ops) {
+    _ entry = body.block(0);
+    _ sources! = small.SmallVector<ir.Parameter>();
+    for Int i in 0..body.argument_count(entry) {
+        _ arg = body.argument(entry, i);
+        _ t = body.type_of(arg);
+        guard sema.callable_once(ctx, t) == false && sema.captures.pointer_type(ctx, t) is .some(pointer)
+            && !func.is_async(ctx, pointer) else { continue; }
+        _ calls! = list.ArrayList<ir.Operation>();
+        if (!callback_uses(ctx, body, ops, arg, calls$.mut_ref()) || calls.empty()) { continue; }
+        for Int j in 0..func.arity(ctx, pointer) {
+            _ expected = func.component(ctx, pointer, j + 1)$.some();
+            if (writable(ctx, expected) != false) { continue; }
+            _ inputs! = small.SmallVector<Int>();
+            for op in calls.slice() {
+                guard body.input_count(op) == func.arity(ctx, pointer) + 2
+                    && body.definition(body.input(op, j + 2)) is .argument(b, source) && b == entry
+                    && body.type_of(body.argument(b, source)) == expected else { break; }
+                inputs.add(source);
+            }
+            if (inputs.len() != calls.len()) { continue; }
+            for source in inputs.slice() {
+                sources.add(.integer(i));
+                sources.add(.integer(j));
+                sources.add(.integer(source));
+            }
+        }
+    }
+    if (sources.len() == 0) { return null; }
+    return ctx.attribute(sema.dialect(ctx), "callback_sources", sources.slice());
+}
+
 public Issue? check(
     ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts&! contracts, Scope[]& scopes,
     Positions& positions, sema.shapes.Table& layouts, ir.Value? destination = null,
@@ -2887,6 +3034,7 @@ public Issue? check(
 ) {
     if (destination == null && !uses_loans(ctx, body, ops)) { return null; }
     Graph graph! = Graph(destination, template);
+    graph.callback = contracts.captures.callback;
     if (template) { graph.lengths.collect(ctx, body, ops); }
     for edge in contracts.forwarded_loans.slice() {
         graph.connect(Part(value = edge[0], leaf = edge[1]), Part(value = edge[2], leaf = edge[3]));
@@ -2903,6 +3051,7 @@ public Issue? check(
             cursor = body.next(op);
         }
     }
+    contracts.captures.writes = graph.writes.take();
     if (graph.views.len() == 0) { return null; }
     for drop in contracts.drops.slice() {
         _ root = Part(value = drop.slot, leaf = drop.start);
