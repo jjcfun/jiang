@@ -1,0 +1,539 @@
+#doc(module)
+    泛型声明和实例共享有序的类型、常量槽位。声明校验、候选推断和实例物化使用同一份绑定。
+#end
+
+import ir;
+alias source = import "../../syntax/language.jiang";
+import parametric;
+import arith;
+import aggregate;
+import func;
+alias constraints = import "../type_check/constraints.jiang";
+alias params = import "./parameters.jiang";
+alias patterns = import "./patterns.jiang";
+alias list = import "../../../../support/list.jiang";
+alias string = import "../../../../support/string.jiang";
+
+/// 常量形参与类型形参按声明顺序排列，符号只在各自的声明内有效。
+public ir.Attribute mixed_declaration(
+    ir.Context& ctx, ir.DialectId d, ir.Symbol function, ir.Parameter[]& parameters, ir.Attribute? receiver = null
+) {
+    ir.Parameter identity! = .symbol_ref(function);
+    if receiver is .some(owner) {
+        ir.Parameter[2] method = [.symbol_ref(function), .attribute(owner)];
+        identity = .attribute(ctx.attribute(d, "method", method[..]));
+    }
+    return parametric.declaration(ctx, identity, parameters);
+}
+
+public Bool valid_implementations(ir.Context& ctx, ir.DialectId d, ir.Attribute set) {
+    if (ctx.dialect_of(set).index != d.index || !string.equal(ctx.attribute_name(set), "implementations")) {
+        return false;
+    }
+    _ items = ctx.arguments(set);
+    if (items.length == 0 || items.length % 3 != 0) { return false; }
+    for Int i in 0..items.length / 3 {
+        guard items[i * 3] is .type_ref(_) && items[i * 3 + 1] is .symbol_ref(parent) else { return false; }
+        _ choice = items[i * 3 + 2];
+        if choice is .symbol_ref(_) { continue; }
+        if (constraints.trait_symbol(ctx, choice) != parent) { return false; }
+    }
+    return true;
+}
+
+/// 名义实例的符号直属模板，实参复用实例键。布局相同的实例也要分开匹配。
+Int verify_nominal(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    _ d = ctx.signature(op).dialect;
+    guard (attrs.length == 2 || attrs.length == 3) && ctx.dialect_of(attrs[0]).index == d.index
+        && string.equal(ctx.attribute_name(attrs[0]), "nominal") && ctx.arguments(attrs[0]).length == 1
+        && ctx.arguments(attrs[0])[0] is .symbol_ref(symbol) && ctx.scope(symbol) is .some(parent)
+        else { return 1; }
+    guard ctx.symbol_key(symbol) == attrs[1] && Instance.from_key(ctx, d, parent, attrs[1]) is .some(instance)
+        && ctx.arguments(instance.application.declaration)[0] == ir.Parameter.symbol_ref(parent) else { return 2; }
+    if (attrs.length == 2) { return 0; }
+    _ layout = attrs[2];
+    guard ctx.dialect_of(layout).index == d.index && string.equal(ctx.attribute_name(layout), "layout")
+        && ctx.arguments(layout).length == 1 && ctx.arguments(layout)[0] is .type_ref(t) else { return 3; }
+    if (aggregate.identity(ctx, t) == symbol) { return 0; }
+    if aggregate.tag_of(ctx, t) is .some(tag) && tag.symbol == symbol { return 0; }
+    return 3;
+}
+
+public ir.OperationName define_nominal(ir.Context&! ctx, ir.DialectId d) {
+    if ctx.lookup_operation(d, "nominal_instance") is .some(op) { return op; }
+    ir.Type[0] empty = [];
+    RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> check = verify_nominal;
+    return ctx.define(d, "nominal_instance", .effectful, empty[..], empty[..], verifier = check)$.some();
+}
+
+/// 方法声明引用接收者的声明或实例键。转发 Box<U> 时 U 属于调用方，按符号父级猜测会丢失绑定。
+Bool captured_type(ir.Context& ctx, ir.Parameter head, ir.Symbol symbol) {
+    guard head is .attribute(method) && ctx.arguments(method).length == 2
+        && ctx.arguments(method)[1] is .attribute(receiver) else { return false; }
+    _ args = ctx.arguments(receiver);
+    if (string.equal(ctx.attribute_name(receiver), "declaration")) {
+        return parametric.type_index(ctx, receiver, symbol) != null;
+    }
+    guard args.length >= 2 && args[1] is .attribute(actuals) else { return false; }
+    for arg in ctx.arguments(actuals) {
+        if arg is .type_ref(t) && parametric.parameter_symbol(ctx, t) == symbol { return true; }
+    }
+    return false;
+}
+
+Bool valid_method(ir.Context& ctx, ir.Attribute method) {
+    _ d = ctx.dialect_of(method);
+    if (!ctx.is_dialect<source.Language>(d) || !string.equal(ctx.attribute_name(method), "method")) { return false; }
+    _ args = ctx.arguments(method);
+    guard args.length == 2 && args[0] is .symbol_ref(f) && ctx.scope(f) is .some(parent)
+        && args[1] is .attribute(receiver) else { return false; }
+    if (!string.equal(ctx.attribute_name(receiver), "instance")) { return receiver_declaration(ctx, receiver, parent); }
+    guard ctx.scope(parent) is .some(root) && Instance.from_key(ctx, d, root, receiver) is .some(instance)
+        else { return false; }
+    return ctx.arguments(instance.application.declaration)[0] == ir.Parameter.symbol_ref(root);
+}
+
+Bool receiver_declaration(ir.Context& ctx, ir.Attribute decl, ir.Symbol owner) {
+    _ args = ctx.arguments(decl);
+    return args.length != 0 && args[0] == ir.Parameter.symbol_ref(owner) && check_declaration(ctx, decl) == 0;
+}
+
+/// 依赖类型的常量实参先读取同一实例中的类型槽。不能只比较位模式。
+public ir.Type? argument_type(ir.Context& ctx, ir.Attribute decl, ir.Parameter[]& actuals, ir.Type t) {
+    guard parametric.parameter_symbol(ctx, t) is .some(symbol) else { return t; }
+    _ formals = ctx.arguments(decl);
+    if (formals.length != 0 && captured_type(ctx, formals[0], symbol)) { return t; }
+    if parametric.type_index(ctx, decl, symbol) is .some(i) && i < actuals.length
+        && actuals[i] is .type_ref(actual) { return actual; }
+    return null;
+}
+
+/// 长度和哨兵只替换当前声明的常量槽，外层形参和字面量保留原有身份。
+params.ConstArg? bound_constant(ir.Context& ctx, ir.Attribute decl, ir.Parameter[]& actuals, params.ConstArg c) {
+    if (c.symbol(ctx) == null) { return c; }
+    _ formals = ctx.arguments(decl);
+    for Int i in 0..actuals.length {
+        if (formals[i + 1] == ir.Parameter.attribute(c.value)) {
+            return params.ConstArg.decode(ctx, actuals[i]);
+        }
+    }
+    return c;
+}
+
+/// 常量实参已经按形参结构验证。逐层登记投影使用的数组布局和名义实例类型。
+Void bind_constant_types(
+    ir.Context& ctx, ir.Type formal, ir.Type actual, list.ArrayList<ir.Replacement>&! items
+) {
+    if (formal == actual || parametric.parameter_symbol(ctx, formal) != null) { return; }
+    if params.DependentArray.decode(ctx, formal) is .some(shape) {
+        guard aggregate.ArrayType.decode(ctx, actual) is .some(array) else { return; }
+        items.append(.type_ref(formal, actual));
+        bind_constant_types(ctx, shape.element, array.element, items);
+        return;
+    }
+    if (aggregate.identity(ctx, formal) != null || aggregate.tag_of(ctx, formal) != null) {
+        items.append(.type_ref(formal, actual));
+    }
+    _ fields = ctx.arguments(formal);
+    _ values = ctx.arguments(actual);
+    for Int i in 0..fields.length {
+        if fields[i] is .type_ref(field) && values[i] is .type_ref(value) {
+            bind_constant_types(ctx, field, value, items);
+        }
+    }
+}
+
+/// 只读匹配同时用于实例绑定与 IR 校验。转发时比较符号，具体数组按逻辑长度和哨兵逐项核对。
+Bool matches_array(
+    ir.Context& ctx, ir.Attribute decl, ir.Parameter[]& actuals, params.DependentArray shape, ir.Type actual,
+    list.ArrayList<(ir.Type, ir.Type)>&! checked
+) {
+    guard bound_constant(ctx, decl, actuals, shape.count) is .some(length) else { return false; }
+    params.ConstArg? tail! = null;
+    if shape.sentinel is .some(c) {
+        tail = bound_constant(ctx, decl, actuals, c);
+        if (tail == null) { return false; }
+    }
+    if params.DependentArray.decode(ctx, actual) is .some(other) {
+        if (length.value != other.count.value || (tail == null) != (other.sentinel == null)) { return false; }
+        if tail is .some(a) && other.sentinel is .some(b) && a.value != b.value { return false; }
+        return matches_constant_type(ctx, decl, actuals, shape.element, other.element, checked);
+    }
+    guard aggregate.ArrayType.decode(ctx, actual) is .some(array)
+        && length.bits(ctx) == UInt64(array.length) && (tail == null) == (array.sentinel == null) else { return false; }
+    if tail is .some(c) && (c.t != array.element || c.data(ctx) != array.sentinel) { return false; }
+    return matches_constant_type(ctx, decl, actuals, shape.element, array.element, checked);
+}
+
+/// 同一模板的两个实例先比较有序实参，不能按字段布局或生成的符号名推断类型身份。
+Bool matches_instance(
+    ir.Context& ctx, ir.Attribute decl, ir.Parameter[]& actuals, ir.Symbol formal, ir.Symbol actual,
+    list.ArrayList<(ir.Type, ir.Type)>&! checked
+) {
+    guard ctx.symbol_key(formal) is .some(key) else { return formal == actual; }
+    guard ctx.scope(formal) is .some(owner) && ctx.scope(actual) == owner
+        && ctx.symbol_key(actual) is .some(other)
+        && parametric.Application.decode(ctx, key) is .some(a)
+        && parametric.Application.decode(ctx, other) is .some(b)
+        && a.declaration == b.declaration && parametric.owner(ctx, a.declaration) == owner else { return false; }
+    if (a.arguments == b.arguments && formal != actual) { return false; }
+    return matches_arguments(ctx, decl, actuals, a.actuals(ctx), b.actuals(ctx), checked);
+}
+
+Bool matches_arguments(
+    ir.Context& ctx, ir.Attribute decl, ir.Parameter[]& actuals, ir.Parameter[]& inputs, ir.Parameter[]& values,
+    list.ArrayList<(ir.Type, ir.Type)>&! checked
+) {
+    if (inputs.length != values.length) { return false; }
+    for Int i in 0..inputs.length {
+        if inputs[i] is .type_ref(t) && values[i] is .type_ref(value) {
+            if (!matches_constant_type(ctx, decl, actuals, t, value, checked)) { return false; }
+        } else {
+            guard params.ConstArg.decode(ctx, inputs[i]) is .some(c)
+                && bound_constant(ctx, decl, actuals, c) is .some(resolved)
+                && values[i] == ir.Parameter.attribute(resolved.value) else { return false; }
+        }
+    }
+    return true;
+}
+
+/// 按类型构造器递归核对依赖实参，不能把具名常量强制重标为形参类型。
+Bool matches_constant_type(
+    ir.Context& ctx, ir.Attribute decl, ir.Parameter[]& actuals, ir.Type formal, ir.Type actual,
+    list.ArrayList<(ir.Type, ir.Type)>&! checked, Bool variant = false
+) {
+    if (parametric.parameter_symbol(ctx, formal) != null) {
+        return argument_type(ctx, decl, actuals, formal) == actual;
+    }
+    if params.DependentArray.decode(ctx, formal) is .some(a) { return matches_array(ctx, decl, actuals, a, actual, checked); }
+    if (ctx.arguments(formal).length == 0) { return formal == actual; }
+    if (ctx.dialect_of(formal).index != ctx.dialect_of(actual).index
+        || !string.equal(ctx.type_name(formal), ctx.type_name(actual))) { return false; }
+    _ args = ctx.arguments(formal);
+    _ items = ctx.arguments(actual);
+    if (args.length != items.length) { return false; }
+    // 实例键和布局都可能引用同一个内层类型。一次绑定只检查每对名义类型一次。
+    _ sum = aggregate.sum_tag(ctx, formal) != null;
+    _ remember = !variant && (sum || aggregate.identity(ctx, formal) != null);
+    if (remember) {
+        for pair in checked.slice() {
+            if (pair[0] == formal && pair[1] == actual) { return true; }
+        }
+    }
+    if (sum && aggregate.sum_tag(ctx, actual) == null) { return false; }
+    for Int i in 0..args.length {
+        if args[i] is .type_ref(t) && items[i] is .type_ref(value) {
+            if (!matches_constant_type(ctx, decl, actuals, t, value, checked, sum && i > 0)) { return false; }
+        } else if i == 0 && aggregate.applied(ctx, formal) is .some(key)
+            && args[i] == ir.Parameter.attribute(key) {
+            guard aggregate.applied(ctx, actual) is .some(other) && items[i] == ir.Parameter.attribute(other)
+                && ctx.arguments(key)[0] == ctx.arguments(other)[0]
+                && matches_arguments(ctx, decl, actuals, ctx.arguments(key)[1..], ctx.arguments(other)[1..], checked)
+                else { return false; }
+        } else if i == 0 && args[i] is .symbol_ref(a) && items[i] is .symbol_ref(b)
+            && (aggregate.identity(ctx, formal) != null || aggregate.Tag.decode(ctx, formal) != null) {
+            // sum_tag 已验证各载荷属于当前枚举。首项标签先核对实例，后续按成员名和字段核对。
+            if (variant) {
+                if (!string.equal(ctx.symbol_name(a), ctx.symbol_name(b))) { return false; }
+            } else if (!matches_instance(ctx, decl, actuals, a, b, checked)) { return false; }
+        } else if (args[i] != items[i]) { return false; }
+    }
+    if (remember) { checked.add((formal, actual)); }
+    return true;
+}
+
+/// 尚未绑定的外层常量在调用点保留约束，直到具体调用给出两个值。
+public struct ConstantTest: Copyable, Sendable {
+    public params.ConstArg left;
+    public params.ConstArg right;
+    public Bool equal;
+    public Bool integer_literal = false;
+
+    public ConstantTest bind(self, ir.Context& ctx, Instance binding) {
+        return ConstantTest(left = binding.resolve_constant(ctx, self.left),
+            right = binding.resolve_constant(ctx, self.right), equal = self.equal,
+            integer_literal = self.integer_literal);
+    }
+
+    public Bool accepts(self, ir.Context& ctx, Instance binding) {
+        return self.bind(ctx, binding).result(ctx) ?? true;
+    }
+
+    /// 未知值随调用边继续传递，两个相同的符号可立即判定。
+    public Bool? result(self, ir.Context& ctx) {
+        _ a = self.left;
+        _ b = self.right;
+        if (a.value == b.value) { return self.equal; }
+        if (a.symbol(ctx) != null || b.symbol(ctx) != null
+            || a.initializer(ctx) != null || b.initializer(ctx) != null) { return null; }
+        guard a.bits(ctx) is .some(value) && b.bits(ctx) is .some(expected) else { return !self.equal; }
+        // 未定型整数字面量按实参位宽检查。具名量始终保留原始类型。
+        if self.integer_literal && arith.IntegerType.decode(ctx, a.t) is .some(n) && n.width > 1 {
+            _ fits = if n.signed { expected < n.high_bit() } else { expected <= n.mask() };
+            return (fits && value == expected) == self.equal;
+        }
+        return !self.equal;
+    }
+}
+
+/// 形参转发给另一声明时，类型符号变成类型实参，常量约束已绑定的值直接转发。
+public ir.Parameter forwarded(ir.Context& ctx, ir.Parameter formal) {
+    if formal is .symbol_ref(symbol) { return .type_ref(parametric.type_parameter(ctx, symbol)); }
+    return formal;
+}
+
+/// 通用层已核对声明作用域和槽位类别。声明检查和实例检查使用同一套捕获与常量类型规则。
+Int check_semantics(
+    ir.Context& ctx, ir.Attribute decl, ir.Attribute? values = null, Int&!? mismatch = null
+) {
+    _ formals = ctx.arguments(decl);
+    if formals[0] is .attribute(method) && !valid_method(ctx, method) { return 1; }
+    list.ArrayList<(ir.Type, ir.Type)> checked! = list.ArrayList<(ir.Type, ir.Type)>();
+    for Int i in 1..formals.length {
+        if formals[i] is .symbol_ref(_) { continue; }
+        guard params.ConstArg.decode(ctx, formals[i]) is .some(formal)
+            && declared_type(ctx, formals, formal.t) else { return 2; }
+        guard values is .some(args) else { continue; }
+        _ actuals = ctx.arguments(args);
+        guard params.ConstArg.decode(ctx, actuals[i - 1]) is .some(actual)
+            && matches_constant_type(ctx, decl, actuals, formal.t, actual.t, checked$.mut_ref()) else {
+                if mismatch$.move() is .some(slot) { slot$.set(i - 1); }
+                return 2;
+            }
+    }
+    return 0;
+}
+
+Bool declared_constant(ir.Context& ctx, ir.Parameter[]& args, params.ConstArg c) {
+    if (c.symbol(ctx) == null) { return true; }
+    for arg in args[1..] { if (arg == ir.Parameter.attribute(c.value)) { return true; } }
+    guard args[0] is .attribute(method) && ctx.arguments(method).length == 2
+        && ctx.arguments(method)[1] is .attribute(receiver) else { return false; }
+    _ outer = ctx.arguments(receiver);
+    if (string.equal(ctx.attribute_name(receiver), "declaration")) { return declared_constant(ctx, outer, c); }
+    guard outer.length >= 2 && outer[1] is .attribute(bound) else { return false; }
+    for arg in ctx.arguments(bound) { if (arg == ir.Parameter.attribute(c.value)) { return true; } }
+    return false;
+}
+
+Bool declared_type(ir.Context& ctx, ir.Parameter[]& args, ir.Type t) {
+    if parametric.parameter_symbol(ctx, t) is .some(owner) {
+        return parametric.type_index(args, owner) != null || captured_type(ctx, args[0], owner);
+    }
+    if params.DependentArray.decode(ctx, t) is .some(a) {
+        if (!declared_constant(ctx, args, a.count)) { return false; }
+        if a.sentinel is .some(c) && !declared_constant(ctx, args, c) { return false; }
+    }
+    for item in ctx.arguments(t) {
+        if item is .type_ref(inner) && !declared_type(ctx, args, inner) { return false; }
+    }
+    return true;
+}
+
+public Int check_declaration(ir.Context& ctx, ir.Attribute decl) {
+    _ code = parametric.check_declaration(ctx, decl);
+    if (code != 0) { return code; }
+    return check_semantics(ctx, decl);
+}
+
+/// 推导期间按声明顺序收集类型和常量。每个候选独立绑定，只有所有槽位就绪才形成实例。
+public struct Inference: Movable {
+    ir.Attribute declaration;
+    list.ArrayList<ir.Parameter?> slots!;
+    public Int filled! = 0;
+
+    ir.Type? annotation! = null;
+
+    public init(self, ir.Context& ctx, ir.Attribute declaration) {
+        self.declaration = declaration;
+        // 扩展声明的末尾还包括匿名模式参数，源码中的形参列表只保存显式部分。
+        _ count = ctx.arguments(self.declaration).length - 1;
+        self.slots = list.ArrayList<ir.Parameter?>(count);
+        for Int i in 0..count { self.slots.add(null); }
+    }
+
+    /// 标注中显式给出的实参先占用对应槽位。嵌套模式还需要内层构造器补全。
+    public Bool constrain(Self&! self, ir.Context& ctx, ir.Type pattern) {
+        guard self.annotation == null && self.filled == 0 && patterns.shape(ctx, pattern) is .nominal(symbol)
+            && ctx.arguments(pattern).length == self.slots.len() + 1
+            && ctx.arguments(self.declaration)[0] is .symbol_ref(owner)
+            && (owner == symbol || ctx.scope(owner) == symbol) else { return false; }
+        self.annotation = pattern;
+        for Int i in 0..self.slots.len() {
+            _ arg = ctx.arguments(pattern)[i + 1];
+            if (patterns.wildcard(ctx, arg)) { continue; }
+            if arg is .type_ref(t) && !(patterns.shape(ctx, t) is .plain) { continue; }
+            self.slots.set(i, arg);
+            self.filled += 1;
+        }
+        return true;
+    }
+
+    /// 不覆盖已有实参。调用推导允许后续字面量使用已有类型，接收者模式要求每次捕获都一致。
+    public Bool capture(Self&! self, ir.Context& ctx, ir.Parameter formal, ir.Parameter actual) {
+        _ formals = ctx.arguments(self.declaration);
+        for Int i in 0..self.slots.len() {
+            if (formals[i + 1] != formal) { continue; }
+            if self.slots.get(i) is .some(previous) { return previous == actual; }
+            self.slots.set(i, actual);
+            self.filled += 1;
+            return true;
+        }
+        // 外层类型形参和接收者投影在当前声明中固定，只有自身能匹配。
+        return forwarded(ctx, formal) == actual;
+    }
+
+    public ir.Type? captured(self, ir.Context& ctx, ir.Type t, Bool include_pattern = false) {
+        guard parametric.parameter_symbol(ctx, t) is .some(param) else { return null; }
+        _ formals = ctx.arguments(self.declaration);
+        for Int i in 0..self.slots.len() {
+            if (formals[i + 1] != ir.Parameter.symbol_ref(param)) { continue; }
+            if self.slots.get(i) is .some(item) && item is .type_ref(value) { return value; }
+            if include_pattern && self.annotation is .some(shape) && ctx.arguments(shape)[i + 1] is .type_ref(nested)
+                && patterns.shape(ctx, nested) is .nominal(_) { return nested; }
+            return null;
+        }
+        return null;
+    }
+
+    public Bool constant(Self&! self, ir.Context& ctx, params.ConstArg formal, params.ConstArg actual) {
+        return self.capture(ctx, .attribute(formal.value), .attribute(actual.value));
+    }
+
+    public Void missing_types(self, ir.Context& ctx, list.ArrayList<ir.Symbol>&! missing) {
+        for Int i in 0..self.slots.len() {
+            if self.slots.get(i) == null && ctx.arguments(self.declaration)[i + 1] is .symbol_ref(symbol) {
+                missing.add(symbol);
+            }
+        }
+    }
+
+    public Instance? bind(self, ir.Context& ctx, Int&!? mismatch = null) {
+        if (self.filled != self.slots.len()) { return null; }
+        list.ArrayList<ir.Parameter> args! = list.ArrayList<ir.Parameter>(self.slots.len());
+        for slot in self.slots.slice() {
+            guard slot is .some(arg) else { return null; }
+            args.add(arg);
+        }
+        return Instance.bind_args(ctx, self.declaration, args.slice(), mismatch$.move());
+    }
+}
+
+/// 从经过验证的声明构造一个实例。形参身份来自声明符号，不能按名字替换其他声明的同名类型。
+public struct Instance: Copyable, Sendable {
+    public parametric.Application application;
+
+    /// 同一实参在不同模块可以选中不同的扩展实现。只记录约束实际选中的实现。
+    public Instance with_implementations(self, ir.Context& ctx, ir.Parameter[]& items) {
+        if (items.length == 0) { return self$.get(); }
+        _ set = ctx.attribute(source.dialect(ctx), "implementations", items);
+        return Instance(application = self.application.with_evidence(set));
+    }
+
+    /// 泛型方法在模板中选定的 Trait 实例随 Self 一同替换，不能从最终接收者重新猜测。
+    public ir.Attribute? receiver_trait(self, ir.Context& ctx, ir.Type t, ir.Symbol parent) {
+        guard self.application.evidence is .some(set) else { return null; }
+        _ items = ctx.arguments(set);
+        for Int i in 0..items.length / 3 {
+            if items[i * 3] == ir.Parameter.type_ref(t) && items[i * 3 + 1] == ir.Parameter.symbol_ref(parent)
+                && items[i * 3 + 2] is .attribute(instance) { return instance; }
+        }
+        return null;
+    }
+
+    public ir.Symbol? provider(self, ir.Context& ctx, ir.Type t, ir.Symbol requirement) {
+        guard self.application.evidence is .some(set) else { return null; }
+        _ items = ctx.arguments(set);
+        for Int i in 0..items.length / 3 {
+            if items[i * 3] == ir.Parameter.type_ref(t) && items[i * 3 + 1] == ir.Parameter.symbol_ref(requirement)
+                && items[i * 3 + 2] is .symbol_ref(symbol) { return symbol; }
+        }
+        return null;
+    }
+
+    public Instance? bind(ir.Context& ctx, ir.Attribute decl, ir.Type[]& types) {
+        list.ArrayList<ir.Parameter> args! = list.ArrayList<ir.Parameter>(types.length);
+        for t in types { args.add(.type_ref(t)); }
+        return Instance.bind_args(ctx, decl, args.slice());
+    }
+
+    public Instance? bind_args(ir.Context& ctx, ir.Attribute decl, ir.Parameter[]& args, Int&!? mismatch = null) {
+        guard parametric.Application.bind(ctx, decl, args) is .some(app)
+            && check_semantics(ctx, decl, app.arguments, mismatch$.move()) == 0 else { return null; }
+        return Instance(application = app);
+    }
+
+    /// 换到另一候选时只复用实参，原候选选定的实现不能参与新的约束检查。
+    public Instance? rebind(self, ir.Context& ctx, ir.Attribute target) {
+        guard self.application.rebind(ctx, target) is .some(app)
+            && check_semantics(ctx, target, app.arguments) == 0 else { return null; }
+        return Instance(application = app);
+    }
+
+    /// 默认实参属于已经选定的函数，求值时继承同一个调用点的实现选择。
+    public Instance? default_binding(self, ir.Context& ctx, ir.Attribute target) {
+        guard self.rebind(ctx, target) is .some(bound) else { return null; }
+        guard self.application.evidence is .some(set) else { return bound; }
+        return Instance(application = bound.application.with_evidence(set));
+    }
+
+    public params.ConstArg resolve_constant(self, ir.Context& ctx, params.ConstArg source) {
+        return bound_constant(ctx, self.application.declaration, self.application.actuals(ctx), source)$.some();
+    }
+
+    /// 从查询图读回完整实例，校验候选符号和约束选定的实现。
+    public Instance? from_key(ir.Context& ctx, ir.DialectId d, ir.Symbol? owner, ir.Attribute key) {
+        guard parametric.Application.decode(ctx, key) is .some(app)
+            && (owner == null || parametric.owner(ctx, app.declaration) == owner)
+            && check_semantics(ctx, app.declaration, app.arguments) == 0 else { return null; }
+        if app.evidence is .some(set) && !valid_implementations(ctx, d, set) { return null; }
+        return Instance(application = app);
+    }
+
+    public ir.Symbol? domain_target(self, ir.Context& ctx, ir.Symbol formal) {
+        for Int i in 0..self.application.actuals(ctx).length {
+            guard params.ConstArg.decode(ctx, ctx.arguments(self.application.declaration)[i + 1]) is .some(slot)
+                && slot.symbol(ctx) == formal
+                && params.ConstArg.decode(ctx, self.application.actuals(ctx)[i]) is .some(actual) else { continue; }
+            if actual.initializer(ctx) is .some(sig) { return func.symbol(ctx, sig); }
+            return actual.symbol(ctx);
+        }
+        return formal;
+    }
+
+    /// 通用替换之外，依赖数组还要绑定逻辑类型和具体布局。
+    public Void replacements(self, ir.Context& ctx, list.ArrayList<ir.Replacement>&! items) {
+        for Int i in 0..self.application.actuals(ctx).length {
+            _ item = self.application.replacement(ctx, i)$.some();
+            items.add(item);
+            guard item is .attribute(a, b) && ctx.arguments(a)[0] is .type_ref(t)
+                && ctx.arguments(b)[0] is .type_ref(actual) else { continue; }
+            if params.ConstArg.decode(ctx, .attribute(a)) is .some(slot) && slot.symbol(ctx) is .some(formal)
+                && self.domain_target(ctx, formal) is .some(target) && target != formal {
+                items.add(ir.Replacement.attribute(func.asynchronous(ctx, formal), func.asynchronous(ctx, target)));
+            }
+            bind_constant_types(ctx, t, actual, items);
+        }
+    }
+
+    /// 替换时只继承声明和有序实参，约束实现由新调用点重新选择。
+    public Instance? substitute_key(ir.Context& ctx, ir.Attribute key, ir.Substitution&! mapping) {
+        guard parametric.Application.decode(ctx, key) is .some(app) else { return null; }
+        return Instance(application = app.substitute(ctx, mapping));
+    }
+
+    /// 外层实例只替换调用的实际参数。被调函数自己的形参与声明身份保持不变。
+    public Instance substitute(self, ir.Context& ctx, ir.Substitution&! outer) {
+        return Instance(application = self.application.substitute(ctx, outer));
+    }
+
+    /// 只查询类型时沿参数图替换，避免为嵌套调用提前构造函数体。
+    public ir.Type result_type(self, ir.Context& ctx, ir.Type t) {
+        _ direct = self.application.resolve(ctx, t);
+        if (direct != t || ctx.arguments(t).length == 0) { return direct; }
+        list.ArrayList<ir.Replacement> items! = list.ArrayList<ir.Replacement>();
+        self.replacements(ctx, items$.mut_ref());
+        ir.Substitution substitution! = ir.Substitution(items.slice());
+        return params.substitute_type(ctx, substitution$.mut_ref(), t);
+    }
+}

@@ -1,0 +1,732 @@
+#doc(module)
+    Trait 按声明符号区分。模块导入完成后再解析父项，继承闭包同时供形参约束和记录实现使用。
+#end
+
+import ir;
+import parametric;
+alias string = import "../../../../support/string.jiang";
+alias generics = import "../generics/generics.jiang";
+alias params = import "../generics/parameters.jiang";
+alias ext = import "./extension_bindings.jiang";
+alias projections = import "./associated.jiang";
+alias source = import "../../syntax/language.jiang";
+alias constraints = import "../type_check/constraints.jiang";
+alias members = import "./members.jiang";
+alias symbols = import "./symbols.jiang";
+alias types = import "./type_names.jiang";
+alias map = import "../../../../support/map.jiang";
+alias small = import "../../../../support/small_vector.jiang";
+alias list = import "../../../../support/list.jiang";
+alias Issue = types.Issue;
+
+struct Node: Copyable, Sendable {
+    ir.Symbol symbol;
+    ir.Location site;
+    source.TraitDecl decl;
+    constraints.Bounds closure! = constraints.Bounds();
+    Bool active! = false;
+    Bool complete! = false;
+}
+
+struct Frame: Copyable {
+    Int index;
+    Int next;
+}
+
+public enum Target { parent, record, parameter }
+
+struct BoundCheck: Copyable, Sendable {
+    ir.Symbol provider;
+    ir.Symbol protocol;
+    ir.Type t;
+    constraints.Bounds required;
+    ir.Location site;
+}
+
+public struct Table: Movable, Sendable {
+    public ir.Symbol? atomic_value! = null;
+    list.ArrayList<BoundCheck> pending! = list.ArrayList<BoundCheck>();
+
+    public Void publish_bounds(
+        self, ir.Context& ctx, symbols.Symbols&! names, list.ArrayList<ir.Operation>&! bounds
+    ) {
+        for item in self.pending.slice() {
+            _ fact = ext.Fact.bound(item.provider, item.protocol, item.t, item.required);
+            bounds.add(names.record_extension(ctx, fact, item.site)$.some());
+        }
+    }
+
+    /// 关联类型的实现可能由后面的扩展提供。按声明所在模块检查，避免把私有实现写入固有能力。
+    @life()
+    public Issue? check_bounds(
+        ir.Context& ctx, symbols.Symbols&! names, types.Names&! aliases, ir.Operation[]& bounds
+    ) {
+        for op in bounds {
+            guard names.extension(ctx, op) is .some(work, site) else { assert(false); continue; }
+            if work is .item_binding(_, _, _) { continue; }
+            guard work is .bound(provider, protocol, t, required) else { assert(false); continue; }
+            _ actual! = aliases.lifetimes.capabilities(ctx, t);
+            _ selected = try aliases.implementations.deferred_check(ctx, aliases.lifetimes$.ref(),
+                names.owner_at(site), site, t, required, actual$.mut_ref(), true) catch issue {
+                if (string.equal(issue.code, "ambiguous_call_overload")) { return issue; }
+                return Issue(location = site, code = "associated_type_bound_not_satisfied");
+            };
+            _ fact = ext.Fact.item_binding(provider, protocol, selected);
+            assert(names.finish_bound(ctx, op, fact));
+            assert(aliases.implementations.publish(ctx, fact, names.scope_count()));
+        }
+        return null;
+    }
+
+    public projections.Table items! = projections.Table();
+    map.WyHashMap<Int, Int> indices! = map.WyHashMap<Int, Int>();
+    list.ArrayList<Node> nodes! = list.ArrayList<Node>();
+
+    public Void add(Self&! self, ir.Symbol symbol, ir.Location site, source.TraitDecl decl) {
+        self.indices.set(symbol.index, self.nodes.len());
+        self.nodes.add(Node(symbol = symbol, site = site, decl = decl));
+    }
+
+    public Bool contains(self, ir.Symbol symbol) { return self.indices.has(symbol.index); }
+
+    // 内建能力直接合并。具名父项返回声明符号，使调用方可以先完成该项的继承闭包。
+    @life()
+    ir.Symbol?@Issue resolve(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& names, types.Names&! aliases,
+        constraints.Bounds&! bounds, source.TraitBound term, ir.Location site, Target target
+    ) {
+        _ loc = ir.Location(source = site.source, start = term.start, length = term.length);
+        // 限定名与别名先按声明身份查找，用户同名协议不获得核心能力。
+        constraints.Trait? intrinsic! = null;
+        if ctx.arguments(term.path).length == 1 && ctx.arguments(term.path)[0] is .attribute(label) {
+            intrinsic = constraints.builtin(ctx.attribute_name(label));
+        }
+        ir.Symbol? resolved! = null;
+        if (intrinsic == null) {
+            _ symbol = try aliases.trait_symbol(ctx, resolution, names, term.path, loc) catch issue { throw issue; };
+            resolved = symbol;
+            if (names.owner(symbol) == names.prelude_module()) {
+                intrinsic = constraints.builtin(ctx.symbol_name(symbol));
+            }
+        }
+        if intrinsic is .some(kind) {
+            if (ctx.arguments(term.arguments).length != 0) {
+                throw Issue(location = loc, code = "unsupported_trait_arguments");
+            }
+            if (term.negative && target != .parameter && !(target == .record && kind == .movable)) {
+                throw Issue(location = loc, code = "negative_trait_in_trait_list");
+            }
+            if (kind != .movable && kind != .copyable && !(kind == .writable && target == .parameter)) {
+                throw Issue(location = loc, code = "unsupported_generic_parameter");
+            }
+            if (!bounds.require(kind, !term.negative)) {
+                if (target == .record) { throw Issue(location = loc, code = "copyable_requires_movable"); }
+                throw Issue(location = loc, code = "generic_constraint_not_satisfied");
+            }
+            return null;
+        }
+        if (term.negative && target != .parameter) {
+            throw Issue(location = loc, code = "negative_trait_in_trait_list");
+        }
+        return resolved;
+    }
+
+    // 父项先于子项。第一遍只确定继承关系和布局能力，等记录登记后再求解投影。
+    list.ArrayList<Int> order! = list.ArrayList<Int>();
+
+    @life()
+    public Issue? index(
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols&! names, types.Names&! aliases
+    ) {
+        _ pending! = list.ArrayList<Frame>();
+        for Int i in 0..self.nodes.len() {
+            if (self.nodes.get(i).complete) { continue; }
+            pending.add(Frame(index = i, next = 0));
+            while !pending.empty() {
+                _ frame = pending.remove_last();
+                _ node! = self.nodes.get(frame.index);
+                if (!node.active) {
+                    node.active = true;
+                    node.closure.declare(ctx, .symbol_ref(node.symbol), true);
+                }
+                if node.decl.parents is .some(set) && frame.next < ctx.arguments(set).length {
+                    _ term = source.TraitBound.decode(ctx, ctx.arguments(set)[frame.next])$.some();
+                    _ dependency = try self.resolve(ctx, resolution, names, aliases, node.closure$.mut_ref(),
+                        term, node.site, .parent) catch issue { return issue; };
+                    if dependency is .some(symbol) {
+                        _ index = self.indices.get(symbol.index)$.some()$.get();
+                        _ parent = self.nodes.get(index);
+                        if (!parent.complete) {
+                            if (parent.active) { return Issue(location = node.site, code = "cyclic_trait_bound"); }
+                            self.nodes.set(frame.index, node);
+                            pending.add(frame);
+                            pending.add(Frame(index = index, next = 0));
+                            continue;
+                        }
+                        if (!node.closure.inherit(ctx, parent.closure)) {
+                            return Issue(location = node.site, code = "generic_constraint_not_satisfied");
+                        }
+                    }
+                    pending.add(Frame(index = frame.index, next = frame.next + 1));
+                } else {
+                    if self.items.declare_defaults(ctx, names, node.symbol, node.closure.named)
+                        is .some(issue) { return issue; }
+                    self.order.add(frame.index);
+                    node.complete = true;
+                    node.active = false;
+                }
+                self.nodes.set(frame.index, node);
+            }
+        }
+        return null;
+    }
+
+    /// 布局阶段只需要能力闭包。正式声明以自身为首项，父项在当前形参作用域中实例化。
+    map.WyHashMap<Int, ir.Type> default_types! = map.WyHashMap<Int, ir.Type>();
+
+    map.WyHashMap<Int, ir.Attribute> declarations! = map.WyHashMap<Int, ir.Attribute>();
+
+    Bool parameter_clause(ir.Context& ctx, source.TraitDecl decl, ir.Attribute attr) {
+        guard decl.parameters is .some(items) else { return false; }
+        ir.Attribute name;
+        if source.GenericParameter.decode(ctx, attr) is .some(term) { name = term.name; }
+        else if source.TypeEquation.decode(ctx, attr) is .some(eq) { name = eq.name; }
+        else if source.ProjectionEquation.decode(ctx, attr) is .some(eq) { name = eq.subject; }
+        else { return false; }
+        for Int i in 0..items.count(ctx) {
+            if (items.get(ctx, i)$.some().name == name) { return true; }
+        }
+        return false;
+    }
+
+    public Int count(self) { return self.order.len(); }
+
+    public (ir.Symbol, ir.Location, source.ParameterList?, ir.Attribute?) declaration(self, ir.Context& ctx, Int i) {
+        _ node = self.nodes.get(self.order.get(i));
+        _ clauses! = small.SmallVector<ir.Parameter>();
+        if node.decl.clauses is .some(set) {
+            for part in ctx.arguments(set) {
+                if part is .attribute(attr) && Table.parameter_clause(ctx, node.decl, attr) { clauses.add(part); }
+            }
+        }
+        ir.Attribute? terms! = null;
+        if (clauses.len() > 0) { terms = ctx.attribute(source.dialect(ctx), "where", clauses.slice()); }
+        return (node.symbol, node.site, node.decl.parameters, terms);
+    }
+
+    @life()
+    ir.Parameter@Issue head(
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols&! names,
+        types.Names&! aliases, Node node, ir.Attribute? generic
+    ) {
+        guard generic is .some(decl) && node.decl.parameters is .some(items) else { return .symbol_ref(node.symbol); }
+        self.declarations.set(node.symbol.index, decl);
+        _ args! = small.SmallVector<ir.Parameter>();
+        args.add(.symbol_ref(node.symbol));
+        for Int i in 0..items.count(ctx) {
+            _ identity = generics.forwarded(ctx, ctx.arguments(decl)[i + 1]);
+            args.add(identity);
+            guard items.get(ctx, i)$.some().default_type is .some(expr) else { continue; }
+            guard identity is .type_ref(formal) else {
+                throw Issue(location = node.site, code = "unsupported_generic_parameter");
+            }
+            _ t = try aliases.resolve(ctx, resolution, names, expr.value, expr.location(node.site.source),
+                scope = node.symbol) catch issue { throw issue; };
+            self.default_types.set(formal.index, t);
+        }
+        return .attribute(ctx.attribute(source.dialect(ctx), "trait_instance", args.slice()));
+    }
+
+    @life()
+    public Issue? publish(
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols&! names,
+        types.Names&! aliases, Int i, ir.Attribute? generic
+    ) {
+        _ node! = self.nodes.get(self.order.get(i));
+        _ head = try self.head(ctx, resolution, names, aliases, node, generic) catch issue { return issue; };
+        node.closure = constraints.Bounds();
+        node.closure.declare(ctx, head, true);
+        if self.merge(ctx, resolution, names, aliases, node.closure$.mut_ref(), node.decl.parents,
+            node.site, .parent, node.symbol) is .some(issue) { return issue; }
+        if node.decl.clauses is .some(clauses) {
+            _ size = ctx.arguments(clauses).length;
+            for Int j in 0..size {
+                guard ctx.arguments(clauses)[j] is .attribute(attr) else { continue; }
+                if (Table.parameter_clause(ctx, node.decl, attr)) { continue; }
+                guard source.TypeEquation.decode(ctx, attr) is .some(eq) else { continue; }
+                if (!eq.equal) {
+                    return Issue(location = node.site, code = "unsupported_associated_constraint");
+                }
+                _ item = try self.items.lookup(ctx, node.closure.named, eq.name, node.site)
+                    catch issue { return issue; };
+                if self.items.bind(ctx, resolution, names, aliases, node.closure.projections$.mut_ref(),
+                    item, eq.pattern, node.site, node.symbol) is .some(issue) { return issue; }
+            }
+        }
+        if (!resolution.publish_trait(ctx, node.symbol, node.closure, node.site)) {
+            return Issue(location = node.site, code = "generic_constraint_not_satisfied");
+        }
+        return null;
+    }
+
+    @life()
+    public Issue? finish(
+        Self&! self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols&! names, types.Names&! aliases
+    ) {
+        self.order = list.ArrayList<Int>();
+        self.indices = map.WyHashMap<Int, Int>();
+        // 继承闭包完成后再解析关联项的 Trait 要求，允许引用后置声明。
+        for Int i in 0..self.nodes.len() {
+            _ node = self.nodes.get(i);
+            self.default_order.add((node.symbol, node.site));
+            guard node.decl.clauses is .some(set) else { continue; }
+            _ closure = resolution.trait_bounds(node.symbol)$.some();
+            _ size = ctx.arguments(set).length;
+            for Int j in 0..size {
+                guard ctx.arguments(set)[j] is .attribute(attr) else { continue; }
+                if (Table.parameter_clause(ctx, node.decl, attr)) { continue; }
+                _ required! = constraints.Bounds();
+                projections.Requirement item;
+                if source.GenericParameter.decode(ctx, attr) is .some(term) {
+                    item = try self.items.lookup(ctx, closure.named, term.name, node.site)
+                        catch issue { return issue; };
+                    if (item.constant != null || term.bounds == null) {
+                        return Issue(location = node.site, code = "unsupported_associated_constraint");
+                    }
+                    if self.merge(ctx, resolution, names, aliases, required$.mut_ref(), term.bounds,
+                        node.site, .parameter, item.owner) is .some(issue) { return issue; }
+                } else if source.ProjectionEquation.decode(ctx, attr) is .some(eq) {
+                    item = try self.items.lookup(ctx, closure.named, eq.subject, node.site)
+                        catch issue { return issue; };
+                    if (item.constant != null) { return Issue(location = node.site, code = "unresolved_type"); }
+                    if self.project(ctx, resolution, names, aliases, required$.mut_ref(), eq,
+                        node.site, item.owner) is .some(issue) { return issue; }
+                } else { continue; }
+                resolution.refine_item(ctx, node.symbol, item.key, required, node.site);
+            }
+        }
+        self.nodes = list.ArrayList<Node>();
+        return null;
+    }
+
+    @life()
+    public Issue? prepare(
+        Self&! self, ir.Context& ctx, members.Resolution& graph, symbols.Symbols& names, types.Names&! aliases
+    ) {
+        for Int i in 0..self.items.requirements.len() {
+            _ item = self.items.requirements.get(i);
+            _ inherited = graph.trait_bounds(item.owner)$.some().named;
+            for Int j in 0..self.items.requirements.len() {
+                _ prior = self.items.requirements.get(j);
+                if (prior.owner != item.owner && prior.name == item.name
+                    && constraints.includes_trait(ctx, inherited, prior.owner)) {
+                    return Issue(location = item.site, code = "duplicate_def");
+                }
+            }
+            _ required! = constraints.Bounds();
+            if self.merge(ctx, graph, names, aliases, required$.mut_ref(), item.bounds,
+                item.site, .parameter, item.owner) is .some(issue) { return issue; }
+            _ d = ctx.signature(graph.ops.request).dialect;
+            ir.Parameter[2] parts! = [.symbol_ref(item.key), .integer(0)];
+            Int size! = 1;
+            if (item.constant != null) {
+                _ key = try item.formal(ctx, graph, names, aliases) catch issue { return issue; };
+                if (!params.constant_parameter_type(ctx, key.t)) {
+                    return Issue(location = item.site, code = "unsupported_generic_parameter");
+                }
+                size = 2;
+                parts[1] = .type_ref(key.t);
+            }
+            _ attr = ctx.attribute(d, "member_key", parts[..size]);
+            _ bounds = required.encode(ctx);
+            ir.Attribute[2] attrs = [attr, bounds ?? attr];
+            _ count = if bounds == null { 1 } else { 2 };
+            if (!graph.publish_associated(ctx, attrs[..count], item.site)) {
+                return Issue(location = item.site, code = "duplicate_def");
+            }
+        }
+        return null;
+    }
+
+    /// 方法自身形参优先。关联类型等式只加强本方法的 Self，不改变 Trait 或其他方法。
+    @life()
+    public ir.Attribute?@Issue receiver_conditions(
+        self, ir.Context& ctx, members.Resolution& graph, symbols.Symbols& names, types.Names&! aliases,
+        constraints.Bounds&! bounds, ir.Attribute clauses, ir.Symbol method, ir.Location site
+    ) {
+        _ remaining! = small.SmallVector<ir.Parameter>();
+        _ n = ctx.arguments(clauses).length;
+        for Int i in 0..n {
+            _ part = ctx.arguments(clauses)[i];
+            guard part is .attribute(attr) && source.TypeEquation.decode(ctx, attr) is .some(eq) else { continue; }
+            if (!eq.equal || names.parameter(ctx, method, ctx.attribute_name(eq.name)) != null
+                || aliases.lifetimes.formals.constant(method, eq.name) != null) {
+                remaining.add(part);
+                continue;
+            }
+            _ item = try self.items.lookup(ctx, bounds.named, eq.name, site) catch issue {
+                if (string.equal(issue.code, "unresolved_associated_item")) {
+                    throw Issue(location = site, code = "unresolved_type");
+                }
+                throw issue;
+            };
+            if self.items.bind(ctx, graph, names, aliases, bounds.projections$.mut_ref(),
+                item, eq.pattern, site, method) is .some(issue) { throw issue; }
+        }
+        if (remaining.len() == 0) { return null; }
+        return ctx.attribute(source.dialect(ctx), "where", remaining.slice());
+    }
+
+    @life()
+    public Issue? project(
+        self, ir.Context& ctx, members.Resolution& graph, symbols.Symbols& names, types.Names&! aliases,
+        constraints.Bounds&! bounds, source.ProjectionEquation eq, ir.Location site, ir.Symbol? scope = null
+    ) {
+        _ path = eq.qualifier;
+        _ symbol = try aliases.trait_symbol(ctx, graph, names, path.path, site) catch issue { return issue; };
+        _ inherited = graph.trait_bounds(symbol)$.some();
+        if (!bounds.inherit(ctx, inherited)) {
+            return Issue(location = site, code = "generic_constraint_not_satisfied");
+        }
+        _ item = try self.items.lookup(ctx, inherited.named, eq.binding.name$.some(), site)
+            catch issue { return issue; };
+        return self.items.bind(ctx, graph, names, aliases, bounds.projections$.mut_ref(),
+            item, eq.binding.value$.some(), site, scope);
+    }
+
+    @life()
+    public Issue? complete(
+        Self&! self, ir.Context& ctx, members.Resolution& graph, symbols.Symbols&! names, types.Names&! aliases,
+        ir.Symbol symbol, constraints.Bounds&! bounds, ir.Location site, Bool declaration = false
+    ) {
+        _ explicit! = bounds.projections;
+        _ inherited! = constraints.Associated();
+        if !declaration && bounds.named is .some(traits) {
+            _ count = ctx.arguments(traits).length;
+            for Int i in 0..count {
+                _ parent = constraints.trait_symbol(ctx, ctx.arguments(traits)[i])$.some();
+                if (!inherited.inherit(ctx, graph.trait_bounds(parent)$.some().projections)) {
+                    return Issue(location = site, code = "generic_constraint_not_satisfied");
+                }
+            }
+        }
+        _ defaults! = constraints.Associated();
+        for Int i in 0..self.items.assignments.len() {
+            _ entry = self.items.assignments.get(i);
+            if (entry.owner != symbol || entry.fallback != declaration) { continue; }
+            _ length = ctx.arguments(entry.path.path).length;
+            ir.Symbol? qualifier! = null;
+            if (length > 1) {
+                _ d = source.dialect(ctx);
+                _ prefix = ctx.attribute(d, "path", ctx.arguments(entry.path.path)[..length - 1]);
+                qualifier = try aliases.trait_symbol(ctx, graph, names, prefix, entry.site)
+                    catch issue { return issue; };
+            }
+            _ item = try self.items.lookup(ctx, bounds.named, entry.path.last(ctx)$.some(), entry.site, qualifier)
+                catch issue { return issue; };
+            if (item.constant != null) {
+                _ key = try item.formal(ctx, graph, names, aliases) catch issue { return issue; };
+                if (explicit.constant(ctx, key) != null && inherited.constant(ctx, key) == null) {
+                    return Issue(location = entry.site, code = "duplicate_def");
+                }
+            } else if (explicit.get(ctx, parametric.type_parameter(ctx, item.key)) != null
+                && inherited.get(ctx, parametric.type_parameter(ctx, item.key)) == null) {
+                return Issue(location = entry.site, code = "duplicate_def");
+            }
+            if self.items.bind(ctx, graph, names, aliases, explicit$.mut_ref(), item, entry.value, entry.site, symbol)
+                is .some(issue) { return issue; }
+            // 只有直接命名的实现声明引入成员。保留要求的身份，类型仍只从本实现的等式读取。
+            if (!declaration && length == 1 && item.constant == null) {
+                guard names.available(ctx, symbol, ctx.attribute_name(item.name)) is .some(member) else {
+                    return Issue(location = entry.site, code = "duplicate_def");
+                }
+                names.forward(ctx, member, names.owner(symbol), entry.exported, item.key, true);
+            }
+        }
+        if declaration { bounds.projections = explicit; return null; }
+        if bounds.named is .some(set) {
+            _ count = ctx.arguments(set).length;
+            for Int i in 0..count {
+                guard constraints.trait_symbol(ctx, ctx.arguments(set)[i]) is .some(parent)
+                    && graph.trait_defaults(parent) is .some(items) else { continue; }
+                _ values! = items;
+                if ctx.arguments(set)[i] is .attribute(instance) {
+                    guard self.declarations.get(parent.index) is .some(decl)
+                        && generics.Instance.bind_args(ctx, decl$.get(), ctx.arguments(instance)[1..]) is .some(binding)
+                        else { return Issue(location = site, code = "invalid_sema"); }
+                    _ substitutions! = list.ArrayList<ir.Replacement>();
+                    binding.replacements(ctx, substitutions$.mut_ref());
+                    values.substitute(ctx, substitutions.slice());
+                }
+                if (!defaults.add_defaults(ctx, values, explicit)) {
+                    return Issue(location = site, code = "generic_constraint_not_satisfied");
+                }
+            }
+        }
+        if (!explicit.inherit(ctx, defaults)) {
+            return Issue(location = site, code = "generic_constraint_not_satisfied");
+        }
+        bounds.projections = explicit;
+        for Int i in 0..self.items.requirements.len() {
+            _ item = self.items.requirements.get(i);
+            if (!constraints.includes_trait(ctx, bounds.named, item.owner)) { continue; }
+            if (item.constant != null) {
+                _ key = try item.formal(ctx, graph, names, aliases) catch issue { return issue; };
+                if (explicit.constant(ctx, key) == null) {
+                    return Issue(location = site, code = "missing_associated_const_impl");
+                }
+            } else {
+                _ key = parametric.type_parameter(ctx, item.key);
+                guard explicit.get(ctx, key) is .some(t) else {
+                    return Issue(location = site, code = "missing_associated_type_impl");
+                }
+                // 继承项和实际采用的默认声明只在本模块提供短名，显式实现沿用自己的可见性。
+                if (inherited.get(ctx, key) != null || defaults.get(ctx, key) != null)
+                    && names.available(ctx, symbol, ctx.attribute_name(item.name)) is .some(member) {
+                    projections.Requirement? unique = try self.items.lookup(ctx, bounds.named, item.name, site)
+                        catch issue { null };
+                    if (unique != null) {
+                        names.forward(ctx, member, names.owner(symbol), false, item.key, true);
+                    }
+                }
+                guard projections.requirements_for(ctx, graph, item.key, bounds$.get()) is .some(required) else {
+                    return Issue(location = site, code = "generic_constraint_not_satisfied");
+                }
+                if (required.named != null || !required.accepts(ctx, aliases.lifetimes.capabilities(ctx, t))) {
+                    self.pending.add(BoundCheck(provider = symbol, protocol = item.owner,
+                        t = t, required = required, site = site));
+                }
+            }
+        }
+        return null;
+    }
+
+    // 默认项按源码声明顺序检查，解析图中的 Trait 则按父项优先发布。
+    list.ArrayList<(ir.Symbol symbol, ir.Location site)> default_order! = list.ArrayList<(ir.Symbol, ir.Location)>();
+
+    @life()
+    public Issue? bind_defaults(
+        Self&! self, ir.Context& ctx, members.Resolution& graph, symbols.Symbols&! names, types.Names&! aliases
+    ) {
+        for Int i in 0..self.default_order.len() {
+            _ node = self.default_order.get(i);
+            _ bounds! = graph.trait_bounds(node[0])$.some();
+            for Int j in 0..self.items.requirements.len() {
+                _ item = self.items.requirements.get(j);
+                if (item.constant != null || !constraints.includes_trait(ctx, bounds.named, item.owner)) {
+                    continue;
+                }
+                guard projections.requirements_for(ctx, graph, item.key, bounds) is .some(required) else {
+                    return Issue(location = node[1], code = "generic_constraint_not_satisfied");
+                }
+                guard bounds.projections.get(ctx, parametric.type_parameter(ctx, item.key)) is .some(t)
+                    else { continue; }
+                _ known! = required;
+                // 只推迟依赖未绑定同级项的等式，其他条件仍在声明处检查。
+                if required.projections.attribute() is .some(pairs) {
+                    _ count = ctx.arguments(pairs).length / 2;
+                    for Int k in 0..count {
+                        if ctx.arguments(pairs)[2 * k] is .type_ref(lhs)
+                            && ctx.arguments(pairs)[2 * k + 1] is .type_ref(rhs)
+                            && parametric.parameter_symbol(ctx, rhs) is .some(other)
+                            && graph.associated_type(other) {
+                            known.projections.omit_type(ctx, lhs);
+                        }
+                    }
+                }
+                if (!known.accepts(ctx, aliases.lifetimes.capabilities(ctx, t))) {
+                    return Issue(location = node[1], code = "associated_type_bound_not_satisfied");
+                }
+            }
+            bounds.projections = constraints.Associated();
+            if self.complete(ctx, graph, names, aliases, node[0], bounds$.mut_ref(), node[1], true)
+                is .some(issue) { return issue; }
+            if (bounds.projections.attribute() != null && !graph.publish_defaults(ctx, node[0], bounds.projections)) {
+                return Issue(location = node[1], code = "generic_constraint_not_satisfied");
+            }
+        }
+        self.default_order = list.ArrayList<(ir.Symbol, ir.Location)>();
+        return null;
+    }
+
+    /// 目标类型和普通约束共用 Trait 名称解析与实参绑定。扩展的形参只在自身作用域可见。
+    @life()
+    public constraints.Bounds?@Issue specialization(
+        self, ir.Context& ctx, members.Resolution& graph, symbols.Symbols& names, types.Names&! aliases,
+        source.Extension decl, ir.Symbol scope, ir.Location site
+    ) {
+        _ expr = source.TypeExpr.decode(ctx, decl.target)$.some();
+        if (expr.count != 0) { return null; }
+        source.NamePath path;
+        source.TypeList? items! = null;
+        if expr.base is .application(name, args) { path = name; items = args; }
+        else if expr.base is .name(name) { path = name; }
+        else { return null; }
+        _ parent = try aliases.trait_symbol(ctx, graph, names, path.path, site) catch { return null; };
+        guard graph.trait_bounds(parent) is .some(inherited) else { return null; }
+        if (decl.traits != null || decl.trusted) {
+            throw Issue(location = site, code = "unsupported_extend_target");
+        }
+        _ parts! = small.SmallVector<ir.Parameter>();
+        if items is .some(args) {
+            for Int i in 0..args.count {
+                _ arg = args.field(ctx, i).value;
+                ir.Location at;
+                if source.TypeExpr.decode(ctx, arg) is .some(t) { at = t.location(site.source); }
+                else if source.Literal.decode(ctx, arg) is .some(lit) { at = lit.location(site.source); }
+                else { throw Issue(location = site, code = "unsupported_extend_target_arg"); }
+                _ value = source.BoundArgument(name = null, start = at.start, length = at.length, value = arg);
+                parts.add(.attribute(value.encode(ctx)));
+            }
+        }
+        _ term = source.TraitBound(path = path.path, negative = false, start = expr.start,
+            length = expr.end - expr.start, arguments = ctx.attribute(source.dialect(ctx), "arguments", parts.slice()));
+        _ bounds! = constraints.Bounds();
+        if self.arguments(ctx, graph, names, aliases, bounds$.mut_ref(), inherited, term, site, scope)
+            is .some(issue) { throw issue; }
+        return bounds;
+    }
+
+    @life()
+    Issue? arguments(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& names, types.Names&! aliases,
+        constraints.Bounds&! bounds, constraints.Bounds inherited!, source.TraitBound term,
+        ir.Location site, ir.Symbol? scope
+    ) {
+        _ loc = ir.Location(source = site.source, start = term.start, length = term.length);
+        _ size = ctx.arguments(term.arguments).length;
+        _ head = ctx.arguments(inherited.named$.some())[0];
+        Int first! = 0;
+        if head is .attribute(app) {
+            guard ctx.arguments(app)[0] is .symbol_ref(owner)
+                && self.declarations.get(owner.index) is .some(entry) else {
+                return Issue(location = loc, code = "invalid_sema");
+            }
+            _ decl = entry$.get();
+            _ arity = ctx.arguments(app).length - 1;
+            _ actuals! = small.SmallVector<ir.Parameter>();
+            _ prior! = list.ArrayList<ir.Replacement>();
+            // 先解析所有类型槽，再用已知类型解释字面量，支持值槽引用后置的类型参数。
+            for Int i in 0..arity {
+                _ key = ctx.arguments(app)[i + 1];
+                if first < size && source.BoundArgument.decode(ctx, ctx.arguments(term.arguments)[first])
+                    is .some(arg) && arg.name == null && arg.value is .some(value) {
+                    first += 1;
+                    guard key is .type_ref(formal) else { actuals.add(.attribute(value)); continue; }
+                    _ at = ir.Location(source = site.source, start = arg.start, length = arg.length);
+                    if (source.TypeExpr.decode(ctx, value) == null) {
+                        return Issue(location = at, code = "unresolved_type");
+                    }
+                    _ t = try aliases.resolve(ctx, resolution, names, value, at, scope = scope)
+                        catch issue { return issue; };
+                    prior.add(.type_ref(formal, t));
+                    actuals.add(.type_ref(t));
+                    continue;
+                }
+                guard key is .type_ref(formal) && self.default_types.get(formal.index) is .some(fallback) else {
+                    return Issue(location = loc, code = "generic_arg_arity_mismatch");
+                }
+                _ mapping! = ir.Substitution(prior.slice());
+                _ t = params.substitute_type(ctx, mapping$.mut_ref(), fallback$.get());
+                prior.add(.type_ref(formal, t));
+                actuals.add(.type_ref(t));
+            }
+            if aliases.resolve_arguments(ctx, resolution, names, decl, actuals$.mut_ref(), loc, scope)
+                is .some(issue) { return issue; }
+            // 默认类型也可能依赖前面的常量。值解析完成后绑定这些长度和哨兵。
+            if (first < arity) {
+                for Int i in 0..first {
+                    if ctx.arguments(app)[i + 1] is .attribute(key) && actuals.get(i) is .attribute(value) {
+                        prior.add(.attribute(key, value));
+                    }
+                }
+                _ mapping! = ir.Substitution(prior.slice());
+                for Int i in first..arity {
+                    if actuals.get(i) is .type_ref(t) {
+                        actuals.set(i, .type_ref(params.substitute_type(ctx, mapping$.mut_ref(), t)));
+                    }
+                }
+            }
+            _ binding = try types.Names.bind_arguments(ctx, decl, actuals.slice(), loc) catch issue { return issue; };
+            if aliases.check_application(ctx, resolution, names, binding, loc, scope) is .some(issue) { return issue; }
+            _ replacements! = list.ArrayList<ir.Replacement>();
+            binding.replacements(ctx, replacements$.mut_ref());
+            inherited.substitute(ctx, replacements.slice());
+            // 位置实参留在完整的 Trait 实例上。只有选择方法后才能投影到所属 Trait 的形参。
+        }
+        if (term.negative) {
+            if (first != size) { return Issue(location = loc, code = "unsupported_trait_arguments"); }
+            if (!bounds.declare(ctx, ctx.arguments(inherited.named$.some())[0], false)) {
+                return Issue(location = loc, code = "generic_constraint_not_satisfied");
+            }
+            return null;
+        }
+        if (!bounds.inherit(ctx, inherited)) {
+            return Issue(location = loc, code = "generic_constraint_not_satisfied");
+        }
+        for Int j in first..size {
+            guard source.BoundArgument.decode(ctx, ctx.arguments(term.arguments)[j]) is .some(arg)
+                && arg.name is .some(label) && arg.value is .some(value) else {
+                return Issue(location = loc, code = "generic_arg_arity_mismatch");
+            }
+            _ at = ir.Location(source = site.source, start = arg.start, length = arg.length);
+            _ item = try self.items.lookup(ctx, inherited.named, label, at) catch issue { return issue; };
+            if self.items.bind(ctx, resolution, names, aliases, bounds.projections$.mut_ref(),
+                item, value, at, scope) is .some(issue) { return issue; }
+        }
+        return null;
+    }
+
+    /// 内建能力不需要查找声明。依赖具名 Trait 的约束仍由继承图完成后统一合并。
+    public Bool independent(self, ir.Context& ctx, ir.Attribute? terms) {
+        guard terms is .some(set) else { return true; }
+        for item in ctx.arguments(set) {
+            _ term = source.TraitBound.decode(ctx, item)$.some();
+            guard ctx.arguments(term.path).length == 1 && ctx.arguments(term.path)[0] is .attribute(label)
+                && constraints.builtin(ctx.attribute_name(label)) != null else { return false; }
+        }
+        return true;
+    }
+
+    @life()
+    public Issue? merge(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& names, types.Names&! aliases,
+        constraints.Bounds&! bounds, ir.Attribute? terms, ir.Location site, Target target, ir.Symbol? scope = null,
+        Bool layout_only = false
+    ) {
+        guard terms is .some(set) else { return null; }
+        _ count = ctx.arguments(set).length;
+        for Int i in 0..count {
+            _ term = source.TraitBound.decode(ctx, ctx.arguments(set)[i])$.some();
+            if target == .parameter && scope is .some(owner) && ctx.arguments(term.path).length == 1
+                && ctx.arguments(term.path)[0] is .attribute(label)
+                && names.parameter(ctx, owner, ctx.attribute_name(label)) != null {
+                _ loc = ir.Location(source = site.source, start = term.start, length = term.length);
+                return Issue(location = loc, code = "expected_trait_bound");
+            }
+            _ dependency = try self.resolve(ctx, resolution, names, aliases, bounds, term, site, target)
+                catch issue { return issue; };
+            guard dependency is .some(parent) else { continue; }
+            if (layout_only) {
+                _ inherited = self.nodes.get(self.indices.get(parent.index)$.some()$.get()).closure;
+                if (!bounds.inherit(ctx, inherited)) {
+                    return Issue(location = site, code = "generic_constraint_not_satisfied");
+                }
+                continue;
+            }
+            guard resolution.trait_bounds(parent) is .some(inherited) else {
+                return Issue(location = site, code = "cyclic_trait_bound");
+            }
+            // 泛型约束可以引用 AtomicValue。实际实现只由原子存储声明模块提供，含别名和继承路径。
+            if target == .record && self.atomic_value is .some(marker)
+                && constraints.includes_trait(ctx, inherited.named, marker)
+                && names.owner_at(site) != names.owner(marker) {
+                _ loc = ir.Location(source = site.source, start = term.start, length = term.length);
+                return Issue(location = loc, code = "atomic_value_core_only");
+            }
+            if self.arguments(ctx, resolution, names, aliases, bounds, inherited, term, site, scope)
+                is .some(issue) { return issue; }
+        }
+        return null;
+    }
+}

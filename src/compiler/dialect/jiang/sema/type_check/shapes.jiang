@@ -1,0 +1,1504 @@
+#doc(module)
+    公开生命周期按声明顺序编号。每个物理借用位置映射到一个公开位置，多个字段可以共享同一位置。
+    类型完成时一并缓存移动、隐式复制和显式读取能力，函数签名无需再次遍历类型或字段语法。
+#end
+
+import ir;
+import coroutines;
+import std;
+alias nominal = import "../resolution/nominal_headers.jiang";
+alias symbols = import "../resolution/symbols.jiang";
+alias captures = import "./captures.jiang";
+alias objects = import "./objects.jiang";
+import func;
+alias source = import "../../syntax/language.jiang";
+import loan_types;
+import aggregate;
+import mem;
+import parametric;
+alias params = import "../generics/parameters.jiang";
+alias constraints = import "./constraints.jiang";
+alias map = import "../../../../support/map.jiang";
+alias list = import "../../../../support/list.jiang";
+alias string = import "../../../../support/string.jiang";
+
+/// 析构器属于类型的私有作用域，按声明身份查找，不参与普通方法重载。
+public ir.Symbol? destructor(ir.Context& ctx, symbols.Symbols& names, ir.Type t) {
+    guard aggregate.identity(ctx, t) is .some(record) else { return null; }
+    return names.definition(ctx, record, "deinit");
+}
+
+/// 和类型按活动成员、数组按实际长度清理，二者的存活状态都由整体位置承担。
+public Bool grouped(ir.Context& ctx, ir.Type t) {
+    return aggregate.sum_storage(ctx, t) != null || aggregate.ArrayType.decode(ctx, t) != null
+        || captures.callable_once(ctx, t) == true || captures.owner(ctx, t) != null || objects.owns(ctx, t)
+        || coroutines.task_result(ctx, t) != null;
+}
+
+public Bool needs_cleanup(ir.Context& ctx, symbols.Symbols& names, ir.Type t, Bool dependent = false) {
+    if (dependent && (parametric.parameter_symbol(ctx, t) != null
+        || params.DependentArray.decode(ctx, t) != null)) { return true; }
+    if (mem.boxed(ctx, t) != null || mem.Slice.owned(ctx, t) != null
+        || destructor(ctx, names, t) != null || captures.callable_once(ctx, t) == true
+        || coroutines.task_result(ctx, t) != null) { return true; }
+    if aggregate.ArrayType.decode(ctx, t) is .some(array) {
+        return array.length > 0 && needs_cleanup(ctx, names, array.element, dependent);
+    }
+    _ count = if aggregate.sum_storage(ctx, t) != null { ctx.arguments(t).length - 1 }
+        else { aggregate.product_size(ctx, t) ?? 0 };
+    for Int i in 0..count {
+        if (needs_cleanup(ctx, names, aggregate.element(ctx, t, i)$.some(), dependent)) { return true; }
+    }
+    return false;
+}
+
+/// 数组只推导一次元素类型，展开契约时按长度重复。引用和切片在元素前各占一个地址位置。
+public struct Elements: Copyable {
+    public ir.Type formal;
+    public ir.Type actual;
+    public Int length = 1;
+    public Int prefix = 0;
+}
+
+/// 元组按字段配对。匿名和类型还要求判别类型一致，分支负载再递归匹配。
+public Int? structural_count(ir.Context& ctx, ir.Type formal, ir.Type actual) {
+    if aggregate.tuple_size(ctx, formal) is .some(n) && aggregate.tuple_size(ctx, actual) == n { return n; }
+    guard aggregate.sum_storage(ctx, formal) is .some(tag) && aggregate.sum_tag(ctx, formal) == null
+        && aggregate.sum_storage(ctx, actual) == tag && aggregate.sum_tag(ctx, actual) == null
+        && ctx.arguments(formal).length == ctx.arguments(actual).length else { return null; }
+    return ctx.arguments(formal).length - 1;
+}
+
+public Elements? elements(ir.Context& ctx, ir.Type formal, ir.Type actual) {
+    if coroutines.task_result(ctx, formal) is .some(a) && coroutines.task_result(ctx, actual) is .some(b) {
+        return Elements(formal = a, actual = b, prefix = 1);
+    }
+    if mem.Slice.owned(ctx, formal) is .some(a) && mem.Slice.owned(ctx, actual) is .some(b) {
+        return Elements(formal = a.element, actual = b.element);
+    }
+    if mem.boxed(ctx, formal) is .some(a) && mem.boxed(ctx, actual) is .some(b) {
+        return Elements(formal = a, actual = b);
+    }
+    if aggregate.ArrayType.decode(ctx, formal) is .some(a) {
+        guard aggregate.ArrayType.decode(ctx, actual) is .some(b)
+            && a.length == b.length && a.sentinel == b.sentinel else { return null; }
+        return Elements(formal = a.element, actual = b.element, length = a.length);
+    }
+    if mem.Slice.decode(ctx, formal) is .some(a) {
+        guard mem.Slice.decode(ctx, actual) is .some(b) && (!a.writable || b.writable) else { return null; }
+        return Elements(formal = a.element, actual = b.element, prefix = 1);
+    }
+    if loan_types.referent(ctx, formal) is .some(a) && loan_types.referent(ctx, actual) is .some(b) {
+        return Elements(formal = a, actual = b, prefix = 1);
+    }
+    return null;
+}
+
+public struct Relation: Copyable, Sendable {
+    public Int target;
+    public Int origin;
+}
+
+// 完整布局和约束查询只拆解一次类型规则。聚合的字段按声明顺序访问。
+struct Fields: Copyable {
+    Int count;
+    Bool sum = false;
+    ir.Type? pattern = null;
+    Bool once = false;
+
+    ir.Type child(self, ir.Context& ctx, ir.Type t, Int i) {
+        if (self.sum) { return aggregate.alternative(ctx, t, i)$.some(); }
+        return aggregate.element(ctx, t, i)$.some();
+    }
+}
+
+enum Shape: Copyable {
+    task,
+    scalar,
+    parameter(ir.Symbol symbol),
+    embedded(ir.Type child, Bool indirect),
+    owned(ir.Type child),
+    borrow(ir.Type base, Bool writable),
+    array(ir.Type element, Int length),
+    fields(Fields parts),
+}
+
+Bool? combined_copy(Bool? outer, Bool? child) {
+    if (outer != false && child != true) { return child; }
+    return outer;
+}
+
+/// 公开区域、物理借用槽与确定的借用分别判断。形参占位槽在实例中可能消失。
+public struct Properties: Copyable {
+    public Bool? copyable! = true;
+    public Bool movable! = true;
+    Bool regions! = false;
+    public Bool slots! = false;
+    public Bool known_borrow! = false;
+}
+
+alias PropertyCache = map.WyHashMap<Int, Properties>;
+
+// 固定地址的任务可以被间接引用，动态变体中的非法任务布局则不能通过外层句柄隐藏。
+enum TaskStorage: Copyable, Sendable {
+    absent,
+    fixed,
+    invalid,
+}
+
+struct Layout: Movable, Sendable {
+    Int count! = 0;
+    Bool? copyable! = true;
+    Bool movable! = true;
+    TaskStorage tasks! = .absent;
+    // 显式 $.get() 允许读取未声明 Copyable 的普通记录，不能复制独占权限或固定地址对象。
+    Bool readable! = true;
+    // 形参占位槽可能在实例中消失，引用与借用切片的槽始终存在。
+    Bool known_borrow! = false;
+    // 无跨槽约束的数组按元素重复。只在实际投影时计算槽号，不为每个元素复制布局。
+    ir.Type? repeated = null;
+    list.ArrayList<Int> slots! = list.ArrayList<Int>();
+    // 每个物理位置有一个主绑定。交集中的其余公开区域不增加物理宽度。
+    list.ArrayList<(Int, Int)> additional! = list.ArrayList<(Int, Int)>();
+    // 回调契约中的区域按字段和签名顺序排列，不占用运行期存储位置。
+    list.ArrayList<Int> contract_regions! = list.ArrayList<Int>();
+    ir.Attribute? names! = null;
+    list.ArrayList<Projection> regions! = list.ArrayList<Projection>();
+    list.ArrayList<Relation> edges! = list.ArrayList<Relation>();
+
+    Void indirect(Self&! self) {
+        self.movable = true;
+        if (self.tasks == .fixed) { self.tasks = .absent; }
+    }
+
+    Void inherit(Self&! self, Layout& child) {
+        self.copyable = combined_copy(self.copyable, child.copyable);
+        if (child.known_borrow) { self.known_borrow = true; }
+        if (!child.readable) { self.readable = false; }
+        if (self.tasks != .invalid && child.tasks != .absent) { self.tasks = child.tasks; }
+        if (!child.movable) { self.movable = false; }
+        _ offset = self.slots.len();
+        for edge in child.edges.slice() {
+            self.edges.add(Relation(target = offset + edge.target, origin = offset + edge.origin));
+        }
+    }
+
+    /// 子项已完成闭包。新绑定可能把多个子项的依赖连在一起，按目标展开并消除环。
+    Void close(Self&! self) {
+        if (self.edges.empty()) { return; }
+        _ n = self.slots.len();
+        _ seen! = list.ArrayList<Int>();
+        for Int i in 0..n { seen.add(-1); }
+        _ pending! = list.ArrayList<Int>();
+        _ result! = list.ArrayList<Relation>();
+        for Int i in 0..n {
+            seen.set(i, i);
+            pending.add(i);
+            while !pending.empty() {
+                _ next = pending.remove_last();
+                for edge in self.edges.slice() {
+                    if (edge.target != next || seen.get(edge.origin) == i) { continue; }
+                    seen.set(edge.origin, i);
+                    result.add(Relation(target = i, origin = edge.origin));
+                    pending.add(edge.origin);
+                }
+            }
+        }
+        self.edges = result;
+    }
+}
+
+Int? position(ir.Context& ctx, ir.Attribute decl, ir.Attribute name) {
+    _ args = ctx.arguments(decl);
+    for Int i in 0..(args.length / 2) {
+        if args[i * 2] is .attribute(label) && label == name { return i; }
+    }
+    return null;
+}
+
+public struct Projection: Copyable, Sendable {
+    public Int start;
+    public Int count;
+    public ir.Type? parameter = null;
+
+    // 函数契约保留整个数组。记录的区域按元素形参命名，每个元素使用同一组公开位置。
+    ir.Type? region_parameter(self, ir.Context& ctx) {
+        if self.parameter is .some(t) && params.DependentArray.decode(ctx, t) is .some(array) {
+            if (parametric.parameter_symbol(ctx, array.element) != null) { return array.element; }
+            return null;
+        }
+        return self.parameter;
+    }
+}
+
+/// 已解析的声明约束和可选的泛型布局共用一个符号索引。
+struct Nominal: Copyable, Sendable {
+    ir.Attribute? named;
+    constraints.Associated projections;
+    ir.Type? pattern;
+}
+
+/// 页内只追加，目录和类型索引扩容不会移动已经发布的布局。
+struct LayoutPages: Movable, Sendable {
+    map.WyHashMap<Int, Nominal> nominals! = map.WyHashMap<Int, Nominal>();
+    map.WyHashMap<Int, Int> indices! = map.WyHashMap<Int, Int>();
+    list.ArrayList<list.ArrayList<Layout>> pages! = list.ArrayList<list.ArrayList<Layout>>();
+
+    Layout* find(self, Int key) {
+        guard self.indices.get(key) is .some(index) else { return null; }
+        _ item = self.pages.ref_at(index$.get() / 16).ref_at(index$.get() % 16);
+        return unsafe { item$.ptr() };
+    }
+
+    Void insert(Self&! self, Int key, Layout value) {
+        if (self.indices.has(key)) { return; }
+        _ next = self.indices.len();
+        if (next % 16 == 0) { self.pages.add(list.ArrayList<Layout>(16)); }
+        self.pages.mut_ref_at(next / 16).add(value);
+        self.indices.set(key, next);
+    }
+}
+
+public struct Table: Movable, Sendable {
+    public constraints.Formals formals! = constraints.Formals();
+    public RawFn<Bool, ir.Context&, ir.Type, Int>? target_fits! = null;
+    public RawFn<ir.Attribute?, ir.Context&, ir.Type, ir.Attribute>? target_layout! = null;
+    public Int max_size! = 0;
+
+    public ir.Attribute? answer(self, ir.Context& ctx, ir.Type actual, ir.Attribute query) {
+        if (params.unsized_view(ctx, actual) != null) { return null; }
+        guard self.target_layout is .some(resolve) else { return null; }
+        return resolve(ctx, actual, query);
+    }
+
+    public Bool fits(self, ir.Context& ctx, ir.Type t) {
+        guard self.target_fits is .some(check) else { return true; }
+        if aggregate.ArrayType.decode(ctx, t) is .some(array) && array.length > 0 {
+            _ limit = self.max_size / array.length;
+            if (self.count(array.element) > limit || self.width(array.element) > limit) { return false; }
+        }
+        return check(ctx, t, self.max_size);
+    }
+
+    public Bool expand(
+        self, ir.Context& ctx, list.ArrayList<Projection>&! spans, ir.Type formal, ir.Type actual, Int offset
+    ) {
+        if params.DependentArray.decode(ctx, formal) != null {
+            for Int i in 0..self.width(formal) {
+                spans.add(Projection(start = offset, count = self.width(actual), parameter = formal));
+            }
+            return true;
+        }
+        if (parametric.parameter_symbol(ctx, formal) != null) {
+            spans.add(Projection(start = offset, count = self.width(actual), parameter = formal));
+            return true;
+        }
+        if loan_types.storage_element(ctx, formal) is .some(element) {
+            guard loan_types.storage_element(ctx, actual) is .some(child) else { return false; }
+            return self.expand(ctx, spans, element, child, offset);
+        }
+        if mem.Pointer.decode(ctx, formal) is .some(ptr) && ptr.annotation == null {
+            guard mem.Pointer.decode(ctx, actual) is .some(target) else { return false; }
+            return target.annotation == null;
+        }
+        // 裸函数指针不携带环境。签名内部的引用属于调用契约，不占外层实参的借用位置。
+        if (func.is_pointer(ctx, formal)) { return func.is_pointer(ctx, actual); }
+        if (formal == actual && self.width(formal) == 0 && aggregate.identity(ctx, formal) == null) { return true; }
+        // 非泛型前向记录直接投影已有位置。泛型前向记录仍需绑定字段中的形参。
+        if (formal == actual && (aggregate.is_named_record(ctx, formal) && aggregate.applied(ctx, formal) == null
+            || aggregate.product_size(ctx, formal) == null && aggregate.sum_storage(ctx, formal) == null
+                && elements(ctx, formal, actual) == null)) {
+            for Int i in 0..self.width(formal) {
+                spans.add(Projection(start = offset + i, count = 1));
+            }
+            return true;
+        }
+        if mem.boxed(ctx, formal) is .some(base) && parametric.parameter_symbol(ctx, base) != null
+            && mem.Slice.owned(ctx, actual) is .some(owner) {
+            spans.add(Projection(start = offset, count = self.width(owner.element), parameter = base));
+            return true;
+        }
+        // U& 绑定为切片时，地址占首位，U 的抽象位置覆盖元素内部的借用。
+        if loan_types.referent(ctx, formal) is .some(base) && parametric.parameter_symbol(ctx, base) != null
+            && mem.Slice.decode(ctx, actual) is .some(view) {
+            spans.add(Projection(start = offset, count = 1));
+            spans.add(Projection(start = offset + 1, count = self.width(view.element), parameter = base));
+            return true;
+        }
+        if elements(ctx, formal, actual) is .some(pair) {
+            // 不透明拥有者合并内部来源为一个位置，不能继续按不透明元素的空布局展开。
+            if (formal == actual && pair.prefix == 0 && mem.is_opaque(ctx, pair.formal)) {
+                spans.add(Projection(start = offset, count = self.width(formal)));
+                return true;
+            }
+            if (pair.prefix > 0) { spans.add(Projection(start = offset, count = 1)); }
+            if (self.width(pair.formal) == 0 || self.width(formal) == pair.prefix) { return true; }
+            _ stride = self.width(pair.actual);
+            for Int i in 0..pair.length {
+                _ start = offset + pair.prefix + i * stride;
+                if (!self.expand(ctx, spans, pair.formal, pair.actual, start)) { return false; }
+            }
+            return true;
+        }
+        Int n;
+        if aggregate.sum_tag(ctx, formal) is .some(tag) {
+            guard aggregate.sum_tag(ctx, actual) is .some(other) && other.symbol == tag.symbol
+                && ctx.arguments(formal).length == ctx.arguments(actual).length else { return false; }
+            n = ctx.arguments(formal).length - 1;
+        } else if structural_count(ctx, formal, actual) is .some(count) {
+            n = count;
+        } else {
+            guard aggregate.product_size(ctx, formal) is .some(count) && aggregate.product_size(ctx, actual) == count
+                && aggregate.identity(ctx, formal) == aggregate.identity(ctx, actual) else { return false; }
+            n = count;
+        }
+        Int start! = offset;
+        for Int i in 0..n {
+            _ a = aggregate.element(ctx, formal, i)$.some();
+            _ b = aggregate.element(ctx, actual, i)$.some();
+            if (!self.expand(ctx, spans, a, b, start)) { return false; }
+            start += self.width(b);
+        }
+        return true;
+    }
+
+    /// 独占恢复时只保留目标配置。旧类型即使仍驻留在 Context 中也不再提供布局。
+    public Void reset(Self&! self, constraints.Formals formals) {
+        self.formals = formals;
+        self.entries = new Mutex<LayoutPages>(LayoutPages());
+    }
+
+    /// 声明顺序可以与布局依赖相反。先恢复字段和泛型原型，再沿用正常的区域绑定和能力检查。
+    public Bool restore(
+        Self&! self, ir.Context& ctx, symbols.Symbols& names, nominal.Header[]& headers,
+        map.WyHashMap<Int, Int>& definitions, list.ArrayList<ir.Type>&! work
+    ) {
+        // 正数是尚未完成的栈位置，零表示已完成。同一类型出现在更深处说明值布局成环。
+        _ visited! = map.WyHashMap<Int, Int>();
+        _ children! = list.ArrayList<ir.Type>();
+        while !work.empty() {
+            _ t = work.last_value();
+            if visited.get(t.index) is .some(done) {
+                if (done$.get() == 0) { work.remove_last(); continue; }
+                if (done$.get() != work.len()) { return false; }
+                work.remove_last();
+                if definitions.get(t.index) is .some(index) {
+                    if (!self.restore_definition(ctx, names, headers[index$.get()], t, children$.mut_ref())) {
+                        return false;
+                    }
+                } else { self.ensure(ctx, t); }
+                visited.set(t.index, 0);
+                continue;
+            }
+            visited.set(t.index, work.len());
+            switch self.shape(ctx, t) {
+                .scalar => {},
+                .task => {},
+                .parameter(_) => {},
+                .embedded(child, _) => { work.add(child); },
+                .owned(child) => { if (!aggregate.is_named_record(ctx, child)) { work.add(child); } },
+                .borrow(child, _) => { if (!aggregate.is_named_record(ctx, child)) { work.add(child); } },
+                .array(child, _) => { work.add(child); },
+                .fields(parts) => {
+                    for Int i in 0..parts.count { work.add(parts.child(ctx, t, i)); }
+                    if parts.pattern is .some(pattern) && pattern != t { work.add(pattern); }
+                },
+            }
+        }
+        return true;
+    }
+
+    Bool restore_definition(
+        Self&! self, ir.Context& ctx, symbols.Symbols& names, nominal.Header header, ir.Type t,
+        list.ArrayList<ir.Type>&! children
+    ) {
+        children.truncate(0);
+        if header.body is .record(decl) {
+            if (aggregate.identity(ctx, t) != header.symbol || aggregate.product_size(ctx, t) != decl.count) {
+                return false;
+            }
+            for Int i in 0..decl.count { children.add(aggregate.element(ctx, t, i)$.some()); }
+            _ custom = destructor(ctx, names, t) != null;
+            return self.record(ctx, t, decl, children.slice(), header.traits, custom) == null;
+        }
+        guard header.body is .enumeration(decl) else { return false; }
+        if (aggregate.sum_storage(ctx, t) != null) {
+            for Int i in 0..decl.count(ctx) {
+                guard aggregate.alternative(ctx, t, i) is .some(item) else { return false; }
+                children.add(item);
+            }
+        }
+        return self.enumeration(ctx, t, decl, children.slice(), header.traits) == null;
+    }
+
+    public Void index_nominal(
+        self, ir.Symbol symbol, constraints.Bounds traits, Bool generic, ir.Type? layout
+    ) {
+        if (traits.named == null && (!generic || layout == null)) { return; }
+        ir.Type? pattern = if generic { layout } else { null };
+        _ item = Nominal(named = traits.named, projections = traits.projections, pattern = pattern);
+        self.entries.with_lock<Void>({ [symbol, item] pages => pages.nominals.set(symbol.index, item); });
+    }
+
+    Nominal? nominal_info(self, ir.Symbol symbol) {
+        return self.entries.with_lock<Nominal?>({ [symbol] pages =>
+            if pages.nominals.get(symbol.index) is .some(item) { return item$.get(); }
+            null
+        });
+    }
+
+    public constraints.Associated bindings(self, ir.Symbol symbol) {
+        if self.nominal_info(symbol) is .some(item) { return item.projections; }
+        return constraints.Associated();
+    }
+
+    ir.Type? pattern(self, ir.Symbol symbol) {
+        guard self.nominal_info(symbol) is .some(item) else { return null; }
+        return item.pattern;
+    }
+
+    Mutex<LayoutPages>^ entries! = new Mutex<LayoutPages>(LayoutPages());
+
+    // 共享借用期间页面不会释放，已发布的条目不可替换。递归读取子布局时不持锁。
+    @life(return: self)
+    Layout[]& row(self, Int key) {
+        _ item = self.entries.with_lock<Layout*>({ [key] pages => pages.find(key) });
+        _ count = if item == null { 0 } else { 1 };
+        return unsafe { item[0..count] };
+    }
+
+    @life(return: self)
+    Layout&? lookup(self, Int key) {
+        _ view = self.row(key);
+        if (view.length == 0) { return null; }
+        return view[0]$.ref();
+    }
+
+    // 各任务在锁外独立推导完整布局，只有第一次提交会写入。
+    Void publish(self, Int key, Layout value) {
+        self.entries.with_lock<Void>({ [key, value] pages => pages.insert(key, value); });
+    }
+
+    ir.Type? shape_parameter(ir.Context& ctx, ir.Type t, ir.Attribute label) {
+        guard aggregate.applied(ctx, t) is .some(key) else { return null; }
+        for item in ctx.arguments(key)[1..] {
+            if item is .type_ref(arg) && parametric.parameter_symbol(ctx, arg) is .some(symbol)
+                && string.equal(ctx.symbol_name(symbol), ctx.attribute_name(label)) { return arg; }
+        }
+        return null;
+    }
+
+    public Relation[]&? relations(self, ir.Type t) {
+        guard self.lookup(t.index) is .some(layout) && !layout.edges.empty() else { return null; }
+        return layout.edges.slice();
+    }
+
+    public Projection? region(self, ir.Context& ctx, ir.Type t, ir.Attribute name) {
+        guard self.lookup(t.index) is .some(layout) && layout.names is .some(names)
+            && position(ctx, names, name) is .some(index) else { return null; }
+        return layout.regions.get(index);
+    }
+
+    /// 显式区域可以按类型形参展开。只沿声明的子区域继续解析，固定区域不能穿透到字段。
+    public Projection? region_path(self, ir.Context& ctx, ir.Type root, ir.Parameter[]& path) {
+        ir.Type t! = root;
+        Int start! = 0;
+        for Int i in 0..path.length {
+            guard path[i] is .attribute(label) && self.region(ctx, t, label) is .some(part) else { return null; }
+            start += part.start;
+            if (i + 1 == path.length) { return Projection(start = start, count = part.count); }
+            guard part.parameter is .some(child) else { return null; }
+            t = child;
+        }
+        return null;
+    }
+
+    /// 元组标签属于类型的使用位置，不参与类型驻留。一元组只保留名称，不增加布局层级。
+    public Projection? project(
+        self, ir.Context& ctx, ir.Type root, source.TypeExpr annotation, ir.Parameter[]& path
+    ) {
+        ir.Type t! = root;
+        _ expr! = annotation;
+        Int start! = 0;
+        for Int step in 0..path.length {
+            guard path[step] is .attribute(name) else { return null; }
+            // 拥有指针和可选值不增加外层借用槽。引用的地址占首槽，其余位置属于被借用的值。
+            while true {
+                if params.optional_payload(ctx, t) is .some(inner) { t = inner; continue; }
+                if mem.boxed(ctx, t) is .some(inner) { t = inner; continue; }
+                if mem.Slice.decode(ctx, t) is .some(view) {
+                    start += 1;
+                    t = view.element;
+                    continue;
+                }
+                if expr.count > 0 && loan_types.referent(ctx, t) is .some(base) {
+                    start += 1;
+                    t = base;
+                    continue;
+                }
+                break;
+            }
+            if expr.base is .tuple(fields) {
+                if (fields.count > 1 && aggregate.tuple_size(ctx, t) != fields.count) { return null; }
+                Bool found! = false;
+                for Int i in 0..fields.count {
+                    _ item = fields.field(ctx, i);
+                    ir.Type child! = t;
+                    if (fields.count > 1) { child = aggregate.element(ctx, t, i)$.some(); }
+                    if (item.name == name) {
+                        expr = item.type_expr(ctx)$.some();
+                        t = child;
+                        found = true;
+                        break;
+                    }
+                    start += self.count(child);
+                }
+                if (!found) { return null; }
+                continue;
+            }
+            guard self.lookup(t.index) is .some(layout) else { return null; }
+            if (layout.names != null) {
+                guard self.region_path(ctx, t, path[step..]) is .some(region) else { return null; }
+                return Projection(start = start + region.start, count = region.count);
+            }
+            guard expr.base is .application(_, args) && args.index_of(ctx, ctx.attribute_name(name)) is .some(index)
+                && index < layout.regions.len() && layout.regions.get(index).parameter is .some(child)
+                && args.child(ctx, index) is .some(next) else { return null; }
+            start += layout.regions.get(index).start;
+            t = child;
+            expr = next;
+        }
+        return Projection(start = start, count = self.count(t));
+    }
+
+    public Int count(self, ir.Type t) {
+        guard self.lookup(t.index) is .some(layout) else { return 0; }
+        return layout.count;
+    }
+
+    public Bool known_borrow(self, ir.Type t) {
+        guard self.lookup(t.index) is .some(layout) else { return false; }
+        return layout.known_borrow;
+    }
+
+    public Int width(self, ir.Type t) {
+        guard self.lookup(t.index) is .some(layout) else { return 0; }
+        if layout.repeated is .some(element) {
+            return layout.count / self.count(element) * self.width(element);
+        }
+        return layout.slots.len();
+    }
+
+    public Int slot(self, ir.Type t, Int index) {
+        _ layout = self.lookup(t.index)$.some();
+        if layout.repeated is .some(element) {
+            _ width = self.width(element);
+            return index / width * self.count(element) + self.slot(element, index % width);
+        }
+        return layout.slots.get(index);
+    }
+
+    public Int binding_count(self, ir.Type t) {
+        guard self.lookup(t.index) is .some(layout) else { return 0; }
+        return self.width(t) + layout.additional.len();
+    }
+
+    public (Int, Int) binding(self, ir.Type t, Int index) {
+        _ width = self.width(t);
+        if (index < width) { return (index, self.slot(t, index)); }
+        return self.lookup(t.index)$.some().additional.get(index - width);
+    }
+
+    Void append(self, Layout&! dest, ir.Type t) {
+        guard self.lookup(t.index) is .some(child) else { return; }
+        dest.inherit(child);
+        for item in child.additional.slice() {
+            dest.additional.add((dest.slots.len() + item[0], dest.count + item[1]));
+        }
+        if (child.repeated != null) {
+            for Int i in 0..self.width(t) { dest.slots.add(dest.count + self.slot(t, i)); }
+        } else {
+            for i in child.slots.slice() { dest.slots.add(dest.count + i); }
+        }
+        dest.count += child.count;
+    }
+
+    public constraints.Bounds capabilities(self, ir.Context& ctx, ir.Type t) {
+        if parametric.parameter_symbol(ctx, t) is .some(symbol) { return self.formals.bounds(ctx, symbol); }
+        _ traits = self.properties(ctx, t);
+        _ result! = constraints.Bounds(copyable = traits.copyable, movable = traits.movable,
+            writable = loan_types.writable(ctx, t) == true);
+        if mem.Pointer.decode(ctx, t) is .some(ptr) && ptr.annotation == null { result.writable = ptr.writable; }
+        if aggregate.nominal_symbol(ctx, t) is .some(symbol) && self.nominal_info(symbol) is .some(decl) {
+            result.named = decl.named;
+            result.projections = decl.projections;
+            // 声明共享等式，调用点只替换当前实例的右侧，保留关联项自身的声明身份。
+            if result.dependent(ctx) && decl.pattern is .some(pattern)
+                && pattern != t && aggregate.applied(ctx, pattern) is .some(formal)
+                && aggregate.applied(ctx, t) is .some(actual) {
+                _ replacements! = list.ArrayList<ir.Replacement>();
+                for Int i in 1..ctx.arguments(formal).length {
+                    _ a = ctx.arguments(formal)[i];
+                    _ b = ctx.arguments(actual)[i];
+                    if a is .type_ref(x) && b is .type_ref(y) { replacements.add(.type_ref(x, y)); }
+                    if a is .attribute(x) && b is .attribute(y) { replacements.add(.attribute(x, y)); }
+                }
+                result.substitute(ctx, replacements.slice());
+            }
+        }
+        return result;
+    }
+
+    public Bool? copyable(self, ir.Type t) {
+        guard self.lookup(t.index) is .some(layout) else { return true; }
+        return layout.copyable;
+    }
+
+    public Bool readable(self, ir.Type t) {
+        guard self.lookup(t.index) is .some(layout) else { return true; }
+        return layout.readable;
+    }
+
+    public Bool contains_task(self, ir.Type t) {
+        guard self.lookup(t.index) is .some(layout) else { return false; }
+        return layout.tasks == .fixed;
+    }
+
+    public Bool invalid_task_storage(self, ir.Type t) {
+        guard self.lookup(t.index) is .some(layout) else { return false; }
+        return layout.tasks == .invalid;
+    }
+
+    public Bool movable(self, ir.Type t) {
+        guard self.lookup(t.index) is .some(layout) else { return true; }
+        return layout.movable;
+    }
+
+    /// 固定地址记录的同步内部函数可以接收调用者提供的结果位置。
+    public Bool fixed_result(self, ir.Context& ctx, ir.Attribute signature, ir.Type t) {
+        return !self.movable(t) && aggregate.identity(ctx, t) != null && func.linkage(ctx, signature) == null
+            && !func.is_async(ctx, signature) && coroutines.task_result(ctx, t) == null;
+    }
+
+    // 结构化记录以形参顺序公开来源。同一形参重复作为字段时共享一组公开位置。
+    Void structural(self, ir.Context& ctx, ir.Type pattern, ir.Type t, Layout&! layout) {
+        _ formal = ctx.arguments(aggregate.applied(ctx, pattern)$.some());
+        _ actual = ctx.arguments(aggregate.applied(ctx, t)$.some());
+        _ spans! = list.ArrayList<Projection>();
+        if (!self.expand(ctx, spans$.mut_ref(), pattern, t, 0)) { return; }
+        Int start! = 0;
+        for Int i in 1..formal.length {
+            if formal[i] is .attribute(_) { continue; }
+            guard formal[i] is .type_ref(param) && actual[i] is .type_ref(arg) else { return; }
+            _ n = self.count(arg);
+            layout.regions.add(Projection(start = start, count = n, parameter = arg));
+            for part in spans.slice() {
+                if (part.region_parameter(ctx) != param) { continue; }
+                for Int j in 0..part.count {
+                    layout.slots.set(part.start + j, start + self.slot(arg, j % self.width(arg)));
+                }
+            }
+            start += n;
+        }
+        for part in spans.slice() {
+            if (part.region_parameter(ctx) != null) { continue; }
+            for Int i in 0..part.count {
+                layout.slots.set(part.start + i, start);
+                start += 1;
+            }
+        }
+        layout.count = start;
+    }
+
+    // 显式 region 的宽度来自声明，固定区域始终占一个位置。仅参数化区域随类型实参展开。
+    Void specialize(self, ir.Context& ctx, ir.Type pattern, ir.Type t, Layout&! layout) {
+        _ original = self.lookup(pattern.index)$.some();
+        if (original.names == null) { self.structural(ctx, pattern, t, layout); return; }
+        layout.names = original.names;
+        _ formal = ctx.arguments(aggregate.applied(ctx, pattern)$.some());
+        _ actual = ctx.arguments(aggregate.applied(ctx, t)$.some());
+        layout.count = 0;
+        for region in original.regions.slice() {
+            ir.Type? shape! = null;
+            if region.parameter is .some(param) {
+                for Int i in 1..formal.length {
+                    if formal[i] == ir.Parameter.type_ref(param) && actual[i] is .type_ref(arg) { shape = arg; break; }
+                }
+            }
+            _ n = if shape is .some(arg) { self.count(arg) } else { 1 };
+            layout.regions.add(Projection(start = layout.count, count = n, parameter = shape));
+            layout.count += n;
+        }
+        _ spans! = list.ArrayList<Projection>();
+        if (!self.expand(ctx, spans$.mut_ref(), pattern, t, 0)) { return; }
+        for Int i in 0..spans.len() {
+            _ span = spans.get(i);
+            _ region = layout.regions.get(original.slots.get(i));
+            for Int j in 0..span.count {
+                _ offset = if region.parameter is .some(arg) { self.slot(arg, j % self.width(arg)) } else { 0 };
+                layout.slots.set(span.start + j, region.start + offset);
+            }
+        }
+        layout.additional.clear();
+        for item in original.additional.slice() {
+            _ span = spans.get(item[0]);
+            _ region = layout.regions.get(item[1]);
+            for Int j in 0..span.count { layout.additional.add((span.start + j, region.start)); }
+        }
+        for edge in original.edges.slice() {
+            _ src = spans.get(edge.origin);
+            _ dst = spans.get(edge.target);
+            for Int i in 0..src.count {
+                for Int j in 0..dst.count {
+                    if (original.slots.get(edge.origin) == original.slots.get(edge.target)
+                        && layout.slots.get(src.start + i) != layout.slots.get(dst.start + j)) { continue; }
+                    layout.edges.add(Relation(origin = src.start + i, target = dst.start + j));
+                }
+            }
+        }
+        layout.close();
+    }
+
+    Shape shape(self, ir.Context& ctx, ir.Type t) {
+        if (coroutines.task_result(ctx, t) != null) { return .task; }
+        if parametric.parameter_symbol(ctx, t) is .some(symbol) { return .parameter(symbol); }
+        if loan_types.storage_element(ctx, t) is .some(child) { return .embedded(child, true); }
+        if mem.Slice.owned(ctx, t) is .some(view) { return .owned(view.element); }
+        if mem.boxed(ctx, t) is .some(element) { return .owned(element); }
+        if loan_types.referent(ctx, t) is .some(base) { return .borrow(base, loan_types.writable(ctx, t) == true); }
+        if mem.Slice.decode(ctx, t) is .some(view) { return .borrow(view.element, view.writable); }
+        // 长度未知时将所有元素来源作为整体保留，签名绑定后才展开物理槽。
+        if params.DependentArray.decode(ctx, t) is .some(array) { return .embedded(array.element, false); }
+        if aggregate.ArrayType.decode(ctx, t) is .some(array) { return .array(array.element, array.length); }
+        if aggregate.identity(ctx, t) is .some(symbol) && self.pattern(symbol) is .some(pattern) {
+            return .fields(Fields(count = aggregate.product_size(ctx, t)$.some(), pattern = pattern));
+        }
+        if (aggregate.sum_storage(ctx, t) != null) {
+            ir.Type? pattern! = null;
+            if aggregate.sum_tag(ctx, t) is .some(tag) { pattern = self.pattern(tag.symbol); }
+            return .fields(Fields(count = ctx.arguments(t).length - 1, sum = true, pattern = pattern));
+        }
+        if aggregate.product_size(ctx, t) is .some(n) {
+            return .fields(Fields(count = n, once = captures.callable_once(ctx, t) != null));
+        }
+        return .scalar;
+    }
+
+    // 未发布的类型只在本次查询内合并能力。共享子树按类型身份复用，不展开物理借用槽。
+    public Properties properties(self, ir.Context& ctx, ir.Type t) {
+        _ cache! = PropertyCache();
+        return self.derive(ctx, t, cache$.mut_ref());
+    }
+
+    Properties derive(self, ir.Context& ctx, ir.Type t, PropertyCache&! cache) {
+        if self.lookup(t.index) is .some(layout) {
+            return Properties(copyable = layout.copyable, movable = layout.movable,
+                regions = layout.count > 0, slots = self.width(t) > 0, known_borrow = layout.known_borrow);
+        }
+        if cache.get(t.index) is .some(known) { return known$.get(); }
+        _ result! = Properties();
+        if (aggregate.is_named_record(ctx, t)) { cache.set(t.index, result); }
+        switch self.shape(ctx, t) {
+            .scalar => { return result; },
+            .task => {
+                return Properties(copyable = false, movable = false, regions = true, slots = true, known_borrow = true);
+            },
+            .parameter(symbol) => {
+                _ bounds = self.formals.bounds(ctx, symbol);
+                return Properties(copyable = bounds.copyable, movable = bounds.movable != false,
+                    regions = true, slots = true);
+            },
+            .borrow(_, writable) => {
+                return Properties(copyable = !writable, regions = true, slots = true, known_borrow = true);
+            },
+            .owned(child) => {
+                if (mem.is_opaque(ctx, child)) {
+                    return Properties(copyable = false, regions = true, slots = true, known_borrow = true);
+                }
+                result = self.derive(ctx, child, cache);
+                result.copyable = false;
+                result.movable = true;
+            },
+            .embedded(child, indirect) => {
+                result = self.derive(ctx, child, cache);
+                if (indirect) { result.copyable = true; result.movable = true; }
+            },
+            .array(element, length) => {
+                _ item = self.derive(ctx, element, cache);
+                if (item.regions && length > 0) { result = item; }
+                else if (!item.regions && item.copyable != true) {
+                    result.copyable = item.copyable;
+                    result.movable = item.movable;
+                }
+            },
+            .fields(parts) => {
+                if parts.pattern is .some(pattern) {
+                    result.copyable = self.copyable(pattern);
+                    result.movable = self.movable(pattern);
+                }
+                for Int i in 0..parts.count {
+                    _ item = self.derive(ctx, parts.child(ctx, t, i), cache);
+                    result.copyable = combined_copy(result.copyable, item.copyable);
+                    if (!item.movable) { result.movable = false; }
+                    if (item.regions) { result.regions = true; }
+                    if (item.slots) { result.slots = true; }
+                    if (item.known_borrow) { result.known_borrow = true; }
+                }
+                if (parts.once) { result.copyable = false; }
+            },
+        }
+        cache.set(t.index, result);
+        return result;
+    }
+
+    /// 推导出的借用与聚合值也要建立布局，不能依赖后续局部变量恰好有相同类型标注。
+    public Void ensure(self, ir.Context& ctx, ir.Type t) {
+        if (self.lookup(t.index) != null) { return; }
+        switch self.shape(ctx, t) {
+            .scalar => { return; },
+            .task => {
+                // 公开契约仍只有一个区域。物理位置 0 保活捕获，后续位置按等待结果展开。
+                _ result = coroutines.task_result(ctx, t)$.some();
+                self.ensure(ctx, result);
+                _ layout! = Layout(count = 1, copyable = false, movable = false, readable = false,
+                    known_borrow = true, tasks = .fixed);
+                for Int i in 0..(1 + self.width(result)) { layout.slots.add(0); }
+                self.publish(t.index, layout);
+            },
+            .parameter(symbol) => { self.parameter(t, self.formals.bounds(ctx, symbol)); },
+            .embedded(child, indirect) => {
+                self.ensure(ctx, child);
+                _ layout! = Layout();
+                self.append(layout$.mut_ref(), child);
+                // 指针只携带元素的借用来源。复制或移动地址不读取、复制或移动元素。
+                if (indirect) {
+                    layout.copyable = true;
+                    layout.readable = true;
+                    layout.indirect();
+                }
+                self.publish(t.index, layout);
+            },
+            .owned(element) => {
+                // 擦除后的堆环境将内部借用合并到一个位置，与 LoanLayout.width 一致。
+                if (mem.is_opaque(ctx, element)) {
+                    _ erased! = Layout(count = 1, copyable = false, readable = false, known_borrow = true);
+                    erased.slots.add(0);
+                    self.publish(t.index, erased);
+                    return;
+                }
+                if (!aggregate.is_named_record(ctx, element)) { self.ensure(ctx, element); }
+                _ layout! = Layout(copyable = false, readable = false);
+                self.append(layout$.mut_ref(), element);
+                // 移动拥有句柄不改变堆上对象的地址。只继承元素携带的借用位置。
+                layout.indirect();
+                self.publish(t.index, layout);
+            },
+            .borrow(base, writable) => {
+                if aggregate.record_annotation(ctx, base) is .some(names) {
+                    self.reference(t, base, writable, ctx.arguments(names).length / 2);
+                    return;
+                }
+                if (aggregate.is_named_record(ctx, base) && self.lookup(base.index) == null) {
+                    self.reference(t, base, writable, 0);
+                    return;
+                }
+                self.ensure(ctx, base);
+                self.reference(t, base, writable);
+            },
+            .array(element, length) => {
+                self.ensure(ctx, element);
+                self.array(t, element, length);
+            },
+            .fields(parts) => {
+                _ layout! = Layout();
+                if parts.pattern is .some(pattern) {
+                    layout.copyable = self.copyable(pattern);
+                    layout.movable = self.movable(pattern);
+                    if (!parts.sum) { layout.readable = layout.movable; }
+                }
+                for Int i in 0..parts.count {
+                    _ child = parts.child(ctx, t, i);
+                    self.ensure(ctx, child);
+                    self.append(layout$.mut_ref(), child);
+                }
+                if parts.pattern is .some(pattern) && (!parts.sum || aggregate.applied(ctx, t) != null) {
+                    self.specialize(ctx, pattern, t, layout$.mut_ref());
+                }
+                // T@E 的公开来源按 T、E 排列。判别位为零的错误分支仍占前一段物理槽。
+                if parts.sum && aggregate.sum_tag(ctx, t) == null && aggregate.sum_storage(ctx, t) is .some(tag)
+                    && params.error_types(ctx, tag, t) is .some(success, failure) {
+                    _ first = self.width(failure);
+                    for Int i in 0..layout.slots.len() {
+                        _ base = if i < first { self.count(success) } else { -self.count(failure) };
+                        _ position = layout.slots.get(i) + base;
+                        layout.slots.set(i, position);
+                    }
+                    for Int i in 0..layout.additional.len() {
+                        _ item = layout.additional.get(i);
+                        _ base = if item[0] < first { self.count(success) } else { -self.count(failure) };
+                        layout.additional.set(i, (item[0], item[1] + base));
+                    }
+                }
+                if (parts.sum && layout.tasks == .fixed) { layout.tasks = .invalid; }
+                if (parts.once) { layout.copyable = false; layout.readable = false; }
+                self.publish(t.index, layout);
+            },
+        }
+    }
+
+    /// 类型参数与所有权分析共用一个抽象借用位置，具体宽度在绑定时确定。
+    Void parameter(self, ir.Type t, constraints.Bounds bounds) {
+        if (self.lookup(t.index) != null) { return; }
+        _ layout! = Layout(count = 1, copyable = bounds.copyable, movable = bounds.movable != false,
+            readable = bounds.copyable == true);
+        layout.slots.add(0);
+        self.publish(t.index, layout);
+    }
+
+    public Void reference(self, ir.Type t, ir.Type base, Bool writable, Int? regions = null) {
+        if (self.lookup(t.index) != null) { return; }
+        _ layout! = Layout(count = 1, known_borrow = true);
+        layout.slots.add(0);
+        // 递归借用只展开被借用者的公开区域，重复展开其物理字段会沿回边无限增长。
+        if regions is .some(count) {
+            for Int i in 0..count { layout.slots.add(i + 1); }
+            layout.count += count;
+        } else { self.append(layout$.mut_ref(), base); }
+        // 共享句柄不会向外暴露所指对象中的独占权限。
+        layout.readable = !writable;
+        layout.copyable = !writable;
+        layout.indirect();
+        self.publish(t.index, layout);
+    }
+
+    public Void array(self, ir.Type t, ir.Type element, Int length) {
+        if (self.lookup(t.index) != null) { return; }
+        if (self.count(element) == 0) {
+            if (self.copyable(element) != true) {
+                _ layout = Layout(copyable = self.copyable(element), movable = self.movable(element),
+                    readable = self.readable(element));
+                self.publish(t.index, layout);
+            }
+            return;
+        }
+        if length > 0 && self.lookup(element.index) is .some(child) && child.edges.empty()
+            && child.additional.empty() {
+            _ repeated = Layout(count = length * child.count, repeated = element, copyable = child.copyable,
+                movable = child.movable, readable = child.readable, known_borrow = child.known_borrow,
+                tasks = child.tasks);
+            self.publish(t.index, repeated);
+            return;
+        }
+        _ layout! = Layout();
+        for Int i in 0..length { self.append(layout$.mut_ref(), element); }
+        self.publish(t.index, layout);
+    }
+
+    public Void product(self, ir.Type t, ir.Type[]& fields) {
+        if (self.lookup(t.index) != null) { return; }
+        _ layout! = Layout();
+        for field in fields { self.append(layout$.mut_ref(), field); }
+        self.publish(t.index, layout);
+    }
+
+    Bool contains_self(ir.Context& ctx, ir.Attribute origin) {
+        if (string.equal(ctx.attribute_name(origin), "self")) { return true; }
+        for item in ctx.arguments(origin) {
+            if item is .attribute(child) && Table.contains_self(ctx, child) { return true; }
+        }
+        return false;
+    }
+
+    /// 引用的外层位置与所指对象分开绑定。标量来源覆盖整个子形状，显式列表必须完整。
+    @life()
+    UInt8[]&? bind_reference(
+        self, ir.Context& ctx, ir.Attribute names, ir.Parameter[]& args, list.ArrayList<Int>&! mapping,
+        list.ArrayList<(Int, Int)>&! extra
+    ) {
+        if (args.length != 2 && args.length != 4) { return "field_life_shape_mismatch"; }
+        guard args[0] is .attribute(outer) && args[1] is .integer(0) else { return "field_life_shape_mismatch"; }
+        _ root = Projection(start = 0, count = 1);
+        if Table.bind_position(ctx, names, root, outer, mapping, extra) is .some(code) { return code; }
+        if (args.length == 2) {
+            _ n = extra.len();
+            for Int i in 1..mapping.len() {
+                mapping.set(i, mapping.get(0));
+                for Int j in 0..n { extra.add((i, extra.get(j)[1])); }
+            }
+            return null;
+        }
+        guard mapping.len() > 1 && args[2] is .attribute(inner) && args[3] is .integer(0)
+            && source.lifetime_kind(ctx, ctx.dialect_of(names), inner) is .some(_) else {
+            return "field_life_shape_mismatch";
+        }
+        _ fields = Projection(start = 1, count = mapping.len() - 1);
+        return Table.bind_position(ctx, names, fields, inner, mapping, extra);
+    }
+
+    /// 将一个公开位置展开至实际宽度。零宽位置显式写作 ()，不能与其后的非空位置交换。
+    @life()
+    UInt8[]&? bind_position(
+        ir.Context& ctx, ir.Attribute names, Projection target, ir.Attribute origin, list.ArrayList<Int>&! mapping,
+        list.ArrayList<(Int, Int)>&! extra, Bool more = false
+    ) {
+        if source.lifetime_kind(ctx, ctx.dialect_of(names), origin) is .some(kind) && kind == .meet {
+            // 交集逐项配对。不能把单个来源广播到交集另一侧的多个位置。
+            Bool next! = more;
+            for arg in ctx.arguments(origin) {
+                guard arg is .attribute(part) else { return "field_life_shape_mismatch"; }
+                if (target.count > 1 && ctx.arguments(part).length == 0) { return "field_life_shape_mismatch"; }
+                if Table.bind_position(ctx, names, target, part, mapping, extra, next) is .some(code) { return code; }
+                next = true;
+            }
+            return null;
+        }
+        if (source.empty_shape(ctx, origin)) {
+            if (target.count == 0) { return null; }
+            return "field_life_shape_mismatch";
+        }
+        if (target.count == 0) { return "empty_field_life_target"; }
+        _ parts = ctx.arguments(origin);
+        if (parts.length != 0 && (!string.equal(ctx.attribute_name(origin), "life_product")
+            || parts.length != target.count)) { return "field_life_shape_mismatch"; }
+        for Int i in 0..target.count {
+            ir.Attribute label! = origin;
+            if (parts.length != 0) {
+                guard parts[i] is .attribute(part) && ctx.arguments(part).length == 0 else {
+                    return "field_life_shape_mismatch";
+                }
+                label = part;
+            }
+            _ index = target.start + i;
+            if (!more && mapping.get(index) >= 0) { return "duplicate_field_life_target"; }
+            guard position(ctx, names, label) is .some(slot) else { return "undeclared_field_life_source"; }
+            if (!more) { mapping.set(index, slot); }
+            else if (mapping.get(index) != slot) { extra.add((index, slot)); }
+        }
+        return null;
+    }
+
+    Void defaults(
+        self, ir.Context& ctx, ir.Type t, list.ArrayList<Int>&! mapping
+    ) {
+        guard self.lookup(t.index) is .some(layout) && layout.names is .some(names) else { return; }
+        for Int i in 0..layout.regions.len() {
+            _ region = layout.regions.get(i);
+            if (region.count == 0 || mapping.get(region.start) >= 0) { continue; }
+            guard ctx.arguments(names)[2 * i + 1] is .attribute(attr)
+                && source.region_default(ctx, attr) is .some(_, label)
+                && position(ctx, names, label) is .some(index) else { continue; }
+            _ slot = mapping.get(layout.regions.get(index).start);
+            for Int j in 0..region.count { mapping.set(region.start + j, slot); }
+        }
+    }
+
+    @life()
+    UInt8[]&? bind_fields(
+        self, ir.Context& ctx, ir.Attribute names, ir.Parameter[]& args, ir.Type t,
+        source.TypeExpr annotation, list.ArrayList<Int>&! mapping, list.ArrayList<(Int, Int)>&! extra
+    ) {
+        _ n = mapping.len();
+        // 具名元素路径不含切片地址，仍需单独绑定第零位。纯位置写法按原顺序平铺。
+        Bool view! = false;
+        if (mem.Slice.decode(ctx, t) != null) {
+            for Int i in 0..(args.length / 2) {
+                if args[2 * i + 1] is .attribute(_) { view = true; break; }
+            }
+        }
+        Bool named! = view;
+        for Int i in 0..(args.length / 2) {
+            guard args[2 * i] is .attribute(label) else { return "field_life_shape_mismatch"; }
+            ir.Attribute origin! = label;
+            Projection target;
+            if args[2 * i + 1] is .attribute(value) {
+                if (i > 0 && !named) { return "mixed_field_life_binding"; }
+                named = true;
+                guard self.project(ctx, t, annotation, args[2 * i..2 * i + 1]) is .some(part) else {
+                    return "unknown_field_life_target";
+                }
+                if (part.start + part.count > n) { return "field_life_shape_mismatch"; }
+                target = part;
+                origin = value;
+            } else if (view) { target = Projection(start = 0, count = 1); }
+            else if (named) { return "mixed_field_life_binding"; }
+            else if self.lookup(t.index) is .some(layout) && layout.names != null {
+                if (i >= layout.regions.len()) { return "field_life_shape_mismatch"; }
+                target = layout.regions.get(i);
+            } else {
+                if (i >= n) { return "field_life_shape_mismatch"; }
+                target = Projection(start = i, count = 1);
+            }
+            if Table.bind_position(ctx, names, target, origin, mapping, extra) is .some(code) { return code; }
+        }
+        if (!named) { self.defaults(ctx, t, mapping); }
+        if named && annotation.base is .tuple(fields) && aggregate.tuple_size(ctx, t) == fields.count {
+            for Int i in 0..fields.count {
+                if (fields.field(ctx, i).name == null && self.count(aggregate.element(ctx, t, i)$.some()) > 0) {
+                    return "unnamed_tuple_lifetime_position";
+                }
+            }
+        }
+        for Int i in 0..n {
+            if (mapping.get(i) < 0) {
+                if (named) { return "incomplete_field_life_binding"; }
+                return "field_life_shape_mismatch";
+            }
+        }
+        return null;
+    }
+
+    Bool has_contract(self, ir.Context& ctx, source.TypeList items, ir.Type pointer) {
+        for Int i in 0..items.count {
+            if (items.field(ctx, i).name != null || self.count(func.component(ctx, pointer, i)$.some()) > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @life()
+    UInt8[]&? bind(
+        self, ir.Context& ctx, ir.Attribute names, ir.Attribute binding, ir.Type field,
+        source.TypeExpr annotation, Layout&! layout
+    ) {
+        // 区域名称按目标元素解析，外层记录继承字段自身的能力和借用关系。
+        _ t = loan_types.storage_element(ctx, field) ?? field;
+        _ args = ctx.arguments(binding);
+        for arg in args {
+            if arg is .attribute(value) && Table.contains_self(ctx, value) { return "field_life_self_not_allowed"; }
+        }
+        if annotation.base is .application(_, items) && captures.pointer_type(ctx, t) is .some(pointer)
+            && items.count == func.arity(ctx, pointer) + 1 && self.has_contract(ctx, items, pointer) {
+            if self.bind_positions(ctx, names, binding, items, pointer, layout, true) is .some(code) {
+                return code;
+            }
+            // 栈环境独立借用，不能让签名上某个形参的来源延长环境寿命。
+            if (self.width(t) > 0) {
+                layout.regions.add(Projection(start = layout.count, count = 1));
+                self.append(layout, t);
+            }
+            return null;
+        }
+        // 数组对外只声明一次元素的生命周期形状，内部仍保留每个元素的独立借用位置。
+        ir.Type element! = t;
+        while aggregate.ArrayType.decode(ctx, element) is .some(array) { element = array.element; }
+        _ n = self.count(element);
+        if (n == 0 || self.count(t) == 0) { return "empty_field_life_binding"; }
+        if (parametric.parameter_symbol(ctx, element) != null && args.length != 2) {
+            return "invalid_generic_outlives_binding";
+        }
+        _ mapping! = list.ArrayList<Int>();
+        for Int i in 0..n { mapping.add(-1); }
+        _ extra! = list.ArrayList<(Int, Int)>();
+        ir.Type payload! = element;
+        while params.optional_payload(ctx, payload) is .some(inner) { payload = inner; }
+        if (loan_types.referent(ctx, payload) != null) {
+            if self.bind_reference(ctx, names, args, mapping$.mut_ref(), extra$.mut_ref()) is .some(code) {
+                return code;
+            }
+        } else if self.bind_fields(ctx, names, args, element, annotation, mapping$.mut_ref(), extra$.mut_ref())
+            is .some(code) {
+            return code;
+        }
+        layout.inherit(self.lookup(field.index)$.some());
+        _ width = self.width(element);
+        for Int i in 0..self.count(t) / n {
+            _ start = layout.slots.len();
+            for Int j in 0..self.binding_count(element) {
+                (_ physical, _ region) = self.binding(element, j);
+                if (j < width) { layout.slots.add(mapping.get(region)); }
+                else { layout.additional.add((start + physical, mapping.get(region))); }
+                for item in extra.slice() {
+                    if (item[0] == region) { layout.additional.add((start + physical, item[1])); }
+                }
+            }
+        }
+        return null;
+    }
+
+    @life()
+    UInt8[]&? declare_regions(self, ir.Context& ctx, ir.Type t, ir.Attribute names, Layout&! layout) {
+        _ args = ctx.arguments(names);
+        _ n = args.length / 2;
+        layout.count = n;
+        layout.names = names;
+        for Int i in 0..n {
+            guard args[i * 2] is .attribute(label) else { return "undeclared_region_name"; }
+            if (position(ctx, names, label) != i) { return "duplicate_region_name"; }
+            if (Table.shape_parameter(ctx, t, label) != null) { return "region_name_conflict"; }
+            ir.Type? shape! = null;
+            if args[i * 2 + 1] is .attribute(origin) && position(ctx, names, origin) == null {
+                if source.region_default(ctx, origin) is .some(param, label) {
+                    shape = Table.shape_parameter(ctx, t, param);
+                    guard shape != null && position(ctx, names, label) is .some(anchor) && anchor < i
+                        && layout.regions.get(anchor).parameter == null else { return "invalid_region_default_source"; }
+                } else {
+                    shape = Table.shape_parameter(ctx, t, origin);
+                    if (shape == null) { return "undeclared_region_name"; }
+                }
+            }
+            if (shape == null && i > 0 && layout.regions.get(i - 1).parameter != null) {
+                return "region_shape_parameter_order";
+            }
+            layout.regions.add(Projection(start = i, count = 1, parameter = shape));
+        }
+        return null;
+    }
+
+    @life()
+    UInt8[]&? finish_regions(
+        self, ir.Context& ctx, ir.Attribute names, ir.Type[]& fields, Bool generic, Layout&! layout
+    ) {
+        _ args = ctx.arguments(names);
+        _ n = args.length / 2;
+        if (generic) {
+            _ spans! = list.ArrayList<Projection>();
+            Int offset! = 0;
+            for field in fields {
+                if (!self.expand(ctx, spans$.mut_ref(), field, field, offset)) { return "field_life_shape_mismatch"; }
+                offset += self.width(field);
+            }
+            if (spans.len() != layout.slots.len()) { return "field_life_shape_mismatch"; }
+            for Int i in 0..layout.slots.len() {
+                _ region = layout.regions.get(layout.slots.get(i));
+                if (region.parameter != null && spans.get(i).region_parameter(ctx) != region.parameter) {
+                    return "field_life_shape_mismatch";
+                }
+            }
+        }
+        for Int i in 0..n {
+            Bool used! = false;
+            for k in layout.slots.slice() { if (k == i) { used = true; break; } }
+            if (!used) {
+                for k in layout.contract_regions.slice() { if (k == i) { used = true; break; } }
+            }
+            if (!used) {
+                for item in layout.additional.slice() { if (item[1] == i) { used = true; break; } }
+            }
+            if (!used) { return "dangling_region_name"; }
+        }
+        for Int i in 0..layout.slots.len() {
+            _ target = layout.slots.get(i);
+            if (target >= n) { continue; }
+            Int origin! = target;
+            if args[target * 2 + 1] is .attribute(label) && position(ctx, names, label) is .some(slot) {
+                origin = slot;
+            }
+            for Int j in 0..layout.slots.len() {
+                _ slot = layout.slots.get(j);
+                if (i != j && (slot == target || slot == origin)) {
+                    layout.edges.add(Relation(target = i, origin = j));
+                }
+            }
+        }
+        layout.close();
+        return null;
+    }
+
+    /// 一个载荷参数占一个绑定项。标量广播到参数的全部公开位置，括号按位置逐项绑定。
+    @life()
+    UInt8[]&? bind_origin(
+        self, ir.Context& ctx, ir.Attribute names, ir.Type t, ir.Attribute origin, Layout&! layout,
+        Bool contract
+    ) {
+        guard source.lifetime_kind(ctx, ctx.dialect_of(names), origin) is .some(kind) else {
+            return "field_life_shape_mismatch";
+        }
+        if (kind == .meet) { return "unsupported_field_life_meet"; }
+        _ parts = ctx.arguments(origin);
+        if (kind == .product && parts.length != self.count(t)) { return "field_life_shape_mismatch"; }
+        if (!contract) { layout.inherit(self.lookup(t.index)$.some()); }
+        _ width = if contract { self.count(t) } else { self.width(t) };
+        for Int i in 0..width {
+            ir.Attribute label! = origin;
+            if (kind == .product) {
+                _ index = if contract { i } else { self.slot(t, i) };
+                guard parts[index] is .attribute(item) else { return "field_life_shape_mismatch"; }
+                label = item;
+            }
+            if (ctx.arguments(label).length != 0) { return "field_life_shape_mismatch"; }
+            guard position(ctx, names, label) is .some(slot) else { return "undeclared_field_life_source"; }
+            if (contract) { layout.contract_regions.add(slot); }
+            else { layout.slots.add(slot); }
+        }
+        return null;
+    }
+
+    @life()
+    UInt8[]&? bind_payload(
+        self, ir.Context& ctx, ir.Attribute names, source.Variant item, ir.Type record, Layout&! layout
+    ) {
+        if (position(ctx, names, item.name) != null) { return "region_name_conflict"; }
+        if (self.count(record) == 0) {
+            if (item.binding != null) { return "empty_field_life_binding"; }
+            layout.inherit(self.lookup(record.index)$.some());
+            return null;
+        }
+        guard item.binding is .some(binding) && item.payload is .some(payload)
+            && payload.base is .tuple(fields) else { return "missing_field_life_binding"; }
+        for arg in ctx.arguments(binding) {
+            if arg is .attribute(value) && Table.contains_self(ctx, value) { return "field_life_self_not_allowed"; }
+        }
+        // 单个无名元组的外层括号不引入额外的位置。具名元组仍是独立参数。
+        if (fields.count == 1 && fields.field(ctx, 0).name == null) {
+            _ expr = fields.child(ctx, 0)$.some();
+            if expr.count == 0 && expr.base is .tuple(inner) && inner.count > 1 {
+                _ tuple = aggregate.element(ctx, record, 0)$.some();
+                return self.bind_positions(ctx, names, binding, inner, tuple, layout);
+            }
+        }
+        return self.bind_positions(ctx, names, binding, fields, record, layout);
+    }
+
+    @life()
+    UInt8[]&? bind_positions(
+        self, ir.Context& ctx, ir.Attribute names, ir.Attribute binding, source.TypeList fields, ir.Type record,
+        Layout&! layout, Bool contract = false
+    ) {
+        _ types! = list.ArrayList<ir.Type>(fields.count);
+        Bool has_names! = false;
+        for Int i in 0..fields.count {
+            if (fields.field(ctx, i).name != null) { has_names = true; }
+            _ item = if contract { func.component(ctx, record, i) } else { aggregate.element(ctx, record, i) };
+            types.add(item$.some());
+        }
+        _ args = ctx.arguments(binding);
+        _ count = args.length / 2;
+        _ named = count > 0 && args[1] is .attribute(_);
+        _ ordered! = list.ArrayList<ir.Attribute?>();
+        if (named) { for Int i in 0..fields.count { ordered.add(null); } }
+        for Int i in 0..count {
+            guard args[2 * i] is .attribute(target) else { return "field_life_shape_mismatch"; }
+            if args[2 * i + 1] is .attribute(origin) {
+                if (!named) { return "mixed_field_life_binding"; }
+                if (contract && !has_names) { return "fn_field_lifetime_names_required"; }
+                guard fields.index_of(ctx, ctx.attribute_name(target)) is .some(index) else {
+                    return "unknown_field_life_target";
+                }
+                if (ordered.get(index) != null) { return "duplicate_field_life_target"; }
+                if (self.count(types.get(index)) == 0) {
+                    return "empty_field_life_target";
+                }
+                ordered.set(index, origin);
+            } else {
+                if (named) { return "mixed_field_life_binding"; }
+                ordered.add(target);
+            }
+        }
+        // 未定型参数在实例化后可能没有借用位置。纯参数化载荷只接受一个共享来源。
+        Int concrete! = 0;
+        Int generic! = 0;
+        for Int i in 0..fields.count {
+            _ t = types.get(i);
+            if (self.count(t) == 0) { continue; }
+            if (parametric.parameter_symbol(ctx, t) != null) { generic += 1; }
+            else { concrete += 1; }
+        }
+        if (generic > 0) {
+            if (concrete > 0 || named) { return "field_life_shape_mismatch"; }
+            if (count != 1) { return "invalid_generic_outlives_binding"; }
+        } else if (!named && concrete != count) { return "field_life_shape_mismatch"; }
+        Int cursor! = 0;
+        for Int i in 0..fields.count {
+            _ t = types.get(i);
+            if (self.count(t) == 0) {
+                if !contract && self.lookup(t.index) is .some(child) { layout.inherit(child); }
+                continue;
+            }
+            _ index = if named { i } else { cursor };
+            guard ordered.get(index) is .some(origin) else {
+                if (fields.field(ctx, i).name == null) {
+                    if (contract) { return "unnamed_fn_lifetime_position"; }
+                    return "unnamed_tuple_lifetime_position";
+                }
+                return "incomplete_field_life_binding";
+            }
+            if self.bind_origin(ctx, names, t, origin, layout, contract) is .some(code) { return code; }
+            if (generic == 0) { cursor += 1; }
+        }
+        return null;
+    }
+
+    /// 公开区域属于整个枚举，物理借用位置仍按候选及字段的声明顺序排列。
+    @life()
+    public UInt8[]&? enumeration(
+        self, ir.Context& ctx, ir.Type t, source.Enumeration decl, ir.Type[]& cases, constraints.Bounds traits
+    ) {
+        for payload in cases {
+            if (self.contains_task(payload)) { return "task_field_storage_not_supported"; }
+        }
+        if (cases.length == 0 && decl.regions != null) { return "region_attribute_invalid_target"; }
+        if aggregate.tag_of(ctx, t) is .some(tag) {
+            self.index_nominal(tag.symbol, traits, decl.parameters != null, t);
+        }
+        _ layout! = Layout(copyable = traits.copyable == true, movable = traits.movable != false);
+        if decl.regions is .some(names) {
+            if self.declare_regions(ctx, t, names, layout$.mut_ref()) is .some(code) { return code; }
+            for Int i in 0..cases.length {
+                _ item = decl.member(ctx, i)$.some();
+                if self.bind_payload(ctx, names, item, cases[i], layout$.mut_ref()) is .some(code) { return code; }
+            }
+            if self.finish_regions(ctx, names, cases, decl.parameters != null, layout$.mut_ref()) is .some(code) {
+                return code;
+            }
+        } else {
+            for Int i in 0..decl.count(ctx) {
+                if (decl.member(ctx, i)$.some().binding != null) { return "field_life_requires_region"; }
+            }
+            if (cases.length == 0) { return null; }
+            for record in cases { self.append(layout$.mut_ref(), record); }
+            if (decl.parameters != null) { self.structural(ctx, t, t, layout$.mut_ref()); }
+        }
+        self.publish(t.index, layout);
+        return null;
+    }
+
+    @life()
+    public UInt8[]&? record(
+        self, ir.Context& ctx, ir.Type t, source.Record decl, ir.Type[]& fields,
+        constraints.Bounds traits, Bool custom
+    ) {
+        if (decl.parameters != null || traits.named != null) {
+            self.index_nominal(aggregate.identity(ctx, t)$.some(), traits, decl.parameters != null, t);
+        }
+        Bool movable! = traits.movable != false;
+        if (custom && traits.copyable == true) { return "copyable_type_has_deinit"; }
+        Bool readable! = movable && !custom;
+        for Int i in 0..fields.length {
+            _ field = fields[i];
+            if mem.Pointer.decode(ctx, field) is .some(ptr) && decl.binding(ctx, i) == null
+                && self.count(ptr.element) > 0 { return "raw_pointer_storage_policy_required"; }
+            if (!self.readable(field)) { readable = false; }
+            if (traits.copyable == true && self.copyable(field) != true) { return "copyable_field_requires_copyable"; }
+            if (!self.movable(field)) { movable = false; }
+        }
+        _ layout! = Layout(copyable = traits.copyable == true, movable = movable, readable = readable);
+        guard decl.regions is .some(names) else {
+            for Int i in 0..decl.count {
+                guard decl.binding(ctx, i) is .some(binding) else { continue; }
+                if (ctx.arguments(binding).length == 0 && loan_types.plain_pointer(ctx, fields[i])) { continue; }
+                return "field_life_requires_region";
+            }
+            for field in fields { self.append(layout$.mut_ref(), field); }
+            if (decl.parameters != null) { self.structural(ctx, t, t, layout$.mut_ref()); }
+            self.publish(t.index, layout);
+            return null;
+        }
+        if self.declare_regions(ctx, t, names, layout$.mut_ref()) is .some(code) { return code; }
+        for Int i in 0..decl.count {
+            if (position(ctx, names, decl.field(ctx, i).name) != null) { return "region_name_conflict"; }
+            if decl.binding(ctx, i) is .some(binding) {
+                if (ctx.arguments(binding).length == 0 && loan_types.plain_pointer(ctx, fields[i])) { continue; }
+                _ annotation = decl.field_type(ctx, i)$.some();
+                if self.bind(ctx, names, binding, fields[i], annotation, layout$.mut_ref()) is .some(code) {
+                    return code;
+                }
+            } else if (self.count(fields[i]) > 0) { return "missing_field_life_binding"; }
+        }
+        if self.finish_regions(ctx, names, fields, decl.parameters != null, layout$.mut_ref()) is .some(code) {
+            return code;
+        }
+        self.publish(t.index, layout);
+        return null;
+    }
+}

@@ -1,0 +1,156 @@
+#doc(module)
+    按接收者索引扩展作用域。查询时结合导入路径、限定名以及本次实例化的证据筛选候选。
+#end
+
+import ir;
+import std;
+alias symbols = import "./symbols.jiang";
+alias list = import "../../../../support/list.jiang";
+alias map = import "../../../../support/map.jiang";
+
+struct Edge: Copyable, Sendable {
+    Int target;
+    Bool exported;
+}
+
+struct Scope: Copyable, Sendable {
+    ir.Symbol symbol;
+    ir.Attribute name;
+    Int owner;
+    Bool exported;
+    Bool instance;
+    Int? next;
+}
+
+alias Reachability = map.WyHashMap<Int, map.WyHashMap<Int, Bool>>;
+
+public struct Index: Movable, Sendable {
+    map.WyHashMap<Int, list.ArrayList<Edge>> imports! = map.WyHashMap<Int, list.ArrayList<Edge>>();
+    Mutex<Reachability>^ reachable = new Mutex<Reachability>(Reachability());
+    list.ArrayList<Int> implicit! = list.ArrayList<Int>();
+    list.ArrayList<Scope> scopes! = list.ArrayList<Scope>();
+    map.WyHashMap<Int, Int> heads! = map.WyHashMap<Int, Int>();
+
+    public map.WyHashMap<Int, Bool> primitives! = map.WyHashMap<Int, Bool>();
+
+    /// 整个预导入模块是所有文件的隐式首跳。限定到单个名字的导入不开放其他扩展。
+    public Void include_prelude(Self&! self, symbols.Prelude entry) {
+        if (entry.only != null || entry.namespace) { return; }
+        self.implicit.add(entry.owner);
+        self.reachable.with_lock<Void>({ cache => cache.clear(); });
+    }
+
+    public Void connect(Self&! self, Int owner, Int target, Bool exported) {
+        self.imports.get_or_insert(owner, list.ArrayList<Edge>()).add(Edge(target = target, exported = exported));
+        // 私有边只影响首跳。公开边也可能改变所有上游模块的可达集。
+        self.reachable.with_lock<Void>({ [owner, exported] cache =>
+            if (cache.empty()) { return; }
+            if (exported) { cache.clear(); }
+            else { _ removed = cache.remove(owner); }
+        });
+    }
+
+    /// 文件加载器已核对别名语法。每个模块连续交付一次，按声明顺序核对实际导入目标。
+    public Bool same_imports(self, symbols.Import[]& batch) {
+        Int groups! = 0;
+        Int cursor! = 0;
+        while cursor < batch.length {
+            _ owner = batch[cursor].owner;
+            guard self.imports.get(owner) is .some(edges) else { return false; }
+            for edge in edges.slice() {
+                if (cursor == batch.length || batch[cursor].owner != owner || batch[cursor].target != edge.target
+                    || batch[cursor].binding.exported != edge.exported) { return false; }
+                cursor += 1;
+            }
+            if (cursor < batch.length && batch[cursor].owner == owner) { return false; }
+            groups += 1;
+        }
+        return groups == self.imports.len();
+    }
+
+    /// 首跳允许普通导入，后续只沿公开边传播。遍历期间不持有缓存锁。
+    map.WyHashMap<Int, Bool> closure(self, Int owner) {
+        map.WyHashMap<Int, Bool> seen! = map.WyHashMap<Int, Bool>();
+        list.ArrayList<Int> queue! = list.ArrayList<Int>();
+        queue.add(owner);
+        seen.set(owner, true);
+        for target in self.implicit.slice() {
+            if (target == owner) { continue; }
+            seen.set(target, true);
+            queue.add(target);
+        }
+        Int cursor! = 0;
+        while cursor < queue.len() {
+            _ source = queue.get(cursor);
+            cursor += 1;
+            guard self.imports.get(source) is .some(edges) else { continue; }
+            for edge in edges.slice() {
+                if (source != owner && !edge.exported || seen.has(edge.target)) { continue; }
+                seen.set(edge.target, true);
+                queue.add(edge.target);
+            }
+        }
+        return seen;
+    }
+
+    public Bool visible(self, Int owner, Int target, Bool exported) {
+        if (owner == target) { return true; }
+        if (!exported) { return false; }
+        if (self.primitives.has(target)) { return true; }
+        if (self.implicit.empty() && !self.imports.has(owner)) { return false; }
+        _ cached = self.reachable.with_lock<Bool?>({ [owner, target] cache =>
+            guard cache.get(owner) is .some(known) else { return null; }
+            return known.has(target);
+        });
+        if cached is .some(hit) { return hit; }
+        // connect 需要独占索引。并发查询看到同一份图，只保留先发布的结果。
+        _ seen = self.closure(owner);
+        _ found = seen.has(target);
+        self.reachable.with_lock<Void>({ [owner, seen] cache =>
+            if (!cache.has(owner)) { cache.set(owner, seen); }
+        });
+        return found;
+    }
+
+    public Bool has(self, ir.Type t) { return self.heads.has(t.index); }
+
+    Int? first(self, ir.Type t) {
+        if self.heads.get(t.index) is .some(head) { return head$.get(); }
+        return null;
+    }
+
+    public Void bind(
+        Self&! self, ir.Type t, ir.Symbol symbol, ir.Attribute name, Int owner, Bool exported, Bool instance
+    ) {
+        _ previous = self.first(t);
+        self.heads.set(t.index, self.scopes.len());
+        self.scopes.add(Scope(symbol = symbol, name = name, owner = owner, exported = exported,
+            instance = instance, next = previous));
+    }
+
+    public Void exported_scopes(self, map.WyHashMap<Int, Bool>& visible, map.WyHashMap<Int, Bool>&! out) {
+        for scope in self.scopes.slice() {
+            if (!scope.instance && scope.exported && visible.has(scope.owner)) { out.set(scope.symbol.index, true); }
+        }
+    }
+
+    /// 已缓存的特化必须在当前查询中重新满足约束。Trait 证明不按类型别名区分。
+    public Void providers(
+        self, ir.Type t, Int owner, list.ArrayList<ir.Symbol>&! result,
+        ir.Attribute? qualifier = null
+    ) {
+        Int? cursor! = self.first(t);
+        while cursor is .some(i) {
+            _ scope = self.scopes.get(i);
+            cursor = scope.next;
+            if (qualifier != null && qualifier != scope.name) { continue; }
+            if (scope.instance) { continue; }
+            if (self.visible(owner, scope.owner, scope.exported)) { result.add(scope.symbol); }
+        }
+    }
+}
+
+public ir.Attribute label(ir.Context& ctx, ir.DialectId d, UInt8[]& spelling) {
+    ir.Parameter[0] empty = [];
+    return ctx.attribute(d, spelling, empty[..]);
+}

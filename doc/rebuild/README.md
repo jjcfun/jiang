@@ -184,7 +184,7 @@ UTF-16 反查只返回字符边界，拒绝代理对中点。无效 UTF-8 按每
 通过 IR 结构验证后再建索引、匹配旧声明。等待生产权期间不占用源码。
 在读取当前修订期间提交结果，退出读取后才唤醒等待者。交付前再次核对修订和请求版本，
 如果等待期间发生编辑，丢弃旧结果及其诊断并重试。见[解析取消与编辑](../../test/compiler/ir/framework/run/parse_cancel.jiang)。
-[jiang.File](../../src/compiler/dialect/jiang/frontend/language.jiang) 通过文件根持有声明，
+[jiang.File](../../src/compiler/dialect/jiang/syntax/language.jiang) 通过文件根持有声明，
 另存修订、隐式导入候选和派生索引。每个文件按模块类别和候选名保留首次出现，声明收集后再检查遮蔽。声明登记仍接收独立构造的输入，暂保留单项验证。
 Token 与词法符号在交付前释放。文件换序整体移动容器，保留文件根和声明身份。
 协调端按发现顺序读取声明和诊断，再根据本轮绑定判断遮蔽。
@@ -253,10 +253,10 @@ Token 与词法符号在交付前释放。文件换序整体移动容器，保�
 计算型导入可继续发现文件。[选择任务](../../src/compiler/pipeline/tasks.jiang)持有派生求值入口和签名。
 声明表只预留用户可见的别名。
 条件求值只读声明索引。每个任务持有自己的转换帧和依赖遍历，可以在共享正文上等待其他任务。
-[正文检查](../../src/compiler/dialect/jiang/frontend/functions.jiang)验证各分支返回的命名空间，
+[正文检查](../../src/compiler/dialect/jiang/sema/type_check/functions.jiang)验证各分支返回的命名空间，
 与普通名称路径一样记录每段绑定和转发来源。条件表达式、调用的函数或结果路径缺少绑定时，按模块作用域和名字订阅。
 即使分支未选中，其中的命名空间也必须有效。只有实际选中的文件路径会触发加载。
-[导入传播](../../src/compiler/dialect/jiang/frontend/imports.jiang)登记直接绑定和转发时唤醒对应任务。
+[导入传播](../../src/compiler/dialect/jiang/sema/resolution/imports.jiang)登记直接绑定和转发时唤醒对应任务。
 普通函数继续使用正文请求。让出声明索引时释放生产权，恢复后重新认领，再由原查询检查可见性和类型。
 没有可发现的文件和就绪任务时，按声明顺序报告尚未满足的读取及其源码位置。
 订阅只在本轮发现中有效。只有求值选中的路径进入包图。改选后新组不再读取落选路径的目标版本。
@@ -330,10 +330,10 @@ IR 及其所属方言持有内容。派生索引必须能从有效事实恢复�
 | 清单字段、包边和目录边界 | [Graph](../../src/compiler/pipeline/package_graph.jiang) | 字段按清单修订复用。边界、存在性与目标变化时重新确认受影响的导入，包括上次缺失的路径 |
 | 文件语法 | jiang.File 持有文件根和隐式候选，根的声明区域独占子 Body | 任务移交当前语法。原始表达式保持可读，派生声明随本轮选择清除。替换前撤回旧结果并等待读者退出 |
 | 方言、符号身份、类型与属性 | [Context](../../src/compiler/ir/schema.jiang) | 会话内驻留。名称存在性由作用域判定，名义声明重建获得新身份。重置时一并淘汰依赖旧句柄的数据 |
-| 模块、声明头、可见性和重载族 | [Symbols](../../src/compiler/dialect/jiang/frontend/symbols.jiang) 的绑定图 | 声明同步替换或移除绑定，分别报告候选、位置和正文变化。转发未稳定时不能发布最终未命中 |
-| 签名、布局、契约与实现选择 | [Resolution](../../src/compiler/dialect/jiang/frontend/members.jiang) 的解析图 | 独立查询提交自身读取。图替换前撤回依赖该图的结果，保留仅依赖源码的有效语法 |
+| 模块、声明头、可见性和重载族 | [Symbols](../../src/compiler/dialect/jiang/sema/resolution/symbols.jiang) 的绑定图 | 声明同步替换或移除绑定，分别报告候选、位置和正文变化。转发未稳定时不能发布最终未命中 |
+| 签名、布局、契约与实现选择 | [Resolution](../../src/compiler/dialect/jiang/sema/resolution/members.jiang) 的解析图 | 独立查询提交自身读取。图替换前撤回依赖该图的结果，保留仅依赖源码的有效语法 |
 | 已检查正文、嵌套区域和证明 | [Functions / Publication](../../src/compiler/pipeline/stages.jiang) | 按所属声明或区域身份取用。替换或删除时撤回旧版本的贡献，未选中的存量定义不能参与本轮求解 |
-| 调用点、默认值使用、约束和存储要求 | 调用点由正文符号和局部操作号标识。其他贡献由 [Definition.source()](../../src/compiler/dialect/jiang/frontend/generic_checks.jiang) 标识提交来源 | 生产任务暂存。解析图保留仍有效的来源，删除最后一个来源时回收事实 |
+| 调用点、默认值使用、约束和存储要求 | 调用点由正文符号和局部操作号标识。其他贡献由 [Definition.source()](../../src/compiler/dialect/jiang/sema/generics/generic_checks.jiang) 标识提交来源 | 生产任务暂存。解析图保留仍有效的来源，删除最后一个来源时回收事实 |
 | 认领、订阅、结果版本和跨轮读取 | 会话持有的 [RequestManager](../../src/compiler/ir/requests.jiang) | 等待边随尝试结束清理。提交替换输入边，清表同步撤销旧凭据的复用资格 |
 | 分析和反向索引 | [AnalysisManager](../../src/compiler/ir/analysis.jiang) 与方言索引 | 随被分析单元失效。清索引后重建应得到相同的查询结果与诊断 |
 
@@ -374,10 +374,10 @@ JIR 由 Jiang 前端方言和适用的 Core 方言共同表达。用同一会话
 
 | 对象 | 身份与有效范围 |
 | --- | --- |
-| 模块、声明和导入 | [Symbols](../../src/compiler/dialect/jiang/frontend/symbols.jiang) 的绑定图记录所属模块、符号、原始目标和可见性。重建核对父作用域及别名目标。 |
+| 模块、声明和导入 | [Symbols](../../src/compiler/dialect/jiang/sema/resolution/symbols.jiang) 的绑定图记录所属模块、符号、原始目标和可见性。重建核对父作用域及别名目标。 |
 | 重载族 | 同名候选各自拥有符号，绑定中的 overload 链记录后继。调用保存选中的目标签名。 |
 | 类型和模板 | 名义声明以符号定位。形参属于模板作用域，依赖形参的类型可以出现在已检查的签名中。 |
-| 实例 | 声明与实参替换共同确定实例。[Resolution](../../src/compiler/dialect/jiang/frontend/members.jiang) 从声明图恢复匹配索引，布局发布前核对图、操作和实例键。 |
+| 实例 | 声明与实参替换共同确定实例。[Resolution](../../src/compiler/dialect/jiang/sema/resolution/members.jiang) 从声明图恢复匹配索引，布局发布前核对图、操作和实例键。 |
 | 函数正文 | [Function](../../src/compiler/pipeline/stages.jiang) 持有独立 Body。符号相同仍须核对请求版本及输入依赖，才能复用已发布的正文。 |
 
 ### 直接调用的验证边界
@@ -393,8 +393,6 @@ JIR 由 Jiang 前端方言和适用的 Core 方言共同表达。用同一会话
 | 泛型依赖 | 签名可以引用模板形参。实例替换由泛型调用事实关联，依赖形参的类型仍须与调用操作的签名一致。 |
 | 请求状态 | 生产权和等待者由请求管理器记录。绑定或类型检查失败时保留诊断，撤回受影响的结果。 |
 
-[旧的待定调用验证](../../src/compiler/dialect/jiang/frontend.jiang#L325) 只约束该文件里
-`define_call` 注册的原型。正式管线用上表的注册入口。
 [直接调用回归](../../test/compiler/ir/framework/run/rebuild.jiang#L34) 通过实际管线取得操作，
 分别验证已选签名、未选属性和输入输出不匹配。
 [源码回归](../../test/rebuild/run/typed_call_boundary.jiang) 中的 `forward<T>` 已选定 `foo`，
@@ -434,11 +432,11 @@ JIR 由 Jiang 前端方言和适用的 Core 方言共同表达。用同一会话
 ### 定义存储与本轮工作
 
 泛型形参所属的声明、默认值的调用方和实际提交定义可以不同。
-[解析图](../../src/compiler/dialect/jiang/frontend/contributions.jiang)按内容与位置合并约束和存储要求，
+[解析图](../../src/compiler/dialect/jiang/sema/resolution/contributions.jiang)按内容与位置合并约束和存储要求，
 按调用关系合并默认值边并保留各来源的位置。无来源的声明阶段约束随声明图存活。
 调用方和来源不同时，两者都不能按调用方直接删边。局部替换只在编辑或借用复核涉及这些定义时
 退回完整检查。限制从图内的来源标记重建，撤回最后一个外部来源后解除。
-[扩展调用点](../../src/compiler/dialect/jiang/frontend/dispatch.jiang)由所在正文和局部操作号标识，
+[扩展调用点](../../src/compiler/dialect/jiang/sema/generics/dispatch.jiang)由所在正文和局部操作号标识，
 另记实际提交来源。随外层提交的嵌套调用点和重选补交的事实随外层撤回，独立提交的子声明单独撤回。
 重选在提交锁内核对读取时的图修订，防止旧选择在等量替换后写回。
 同一来源的 `definition` 和 `selection` 标记分别代表正文直接提供的事实与实例重选补入的事实。
@@ -884,7 +882,7 @@ JIR 由 Jiang 前端方言和适用的 Core 方言共同表达。用同一会话
 具体绑定改变借用、移动、控制流或析构时，重新验证受影响的区域。
 共享代码必须保持调用效果、清理、可观察的函数身份和诊断位置。编译期与运行期使用同一套规则。
 
-[遍历规则](../../src/compiler/dialect/jiang/frontend/iteration.jiang)负责直接循环与泛型实例的协议调用。
+[遍历规则](../../src/compiler/dialect/jiang/sema/body/iteration.jiang)负责直接循环与泛型实例的协议调用。
 绑定为数组或切片时，检查借用前恢复索引投影。绑定为优先使用游标的序列时，
 沿用接收者已有的借用，在原循环头推进游标，保留循环体、跳转和提前返回。
 模板记录的位置在清理和改写期间保持不变，完成后再统一删除失去用途的操作和块参数。
@@ -942,7 +940,7 @@ JIR 由 Jiang 前端方言和适用的 Core 方言共同表达。用同一会话
 ## 存储寿命与验收
 
 共享可读的已检查定义。求值、特化或发射需要改写时才物化工作正文，最后一次消费可以移交所有权。
-[默认值展开](../../src/compiler/dialect/jiang/frontend/calls.jiang)只读借用保留的默认体，在调用方的分析副本中展开。
+[默认值展开](../../src/compiler/dialect/jiang/sema/type_check/calls.jiang)只读借用保留的默认体，在调用方的分析副本中展开。
 新默认体在清理改写前暂存一份原件。保留正文且结构相同时立即释放原件，清理改变结构且后续仍可能重选时，
 原件随定义保留。原件本身不能证明定义已进入当前目标。
 [闭包求值](../../src/compiler/pipeline/evaluations.jiang)、模板、调用方复核和部分转储仍会复制 IR，

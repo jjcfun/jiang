@@ -1,0 +1,372 @@
+#doc(module)
+    条件片段以未求值的表达式为入口参数。短路成功边可延迟执行下一个测试，失败边直接离开。
+    条件循环沿回边重新测试。迭代循环在回边传递索引，或在循环头请求序列的下一项。
+    具体表达式和绑定由宿主按输入位置提供。
+#end
+
+import ir;
+import cf;
+import func;
+alias set = import "../../../../support/set.jiang";
+alias list = import "../../../../support/list.jiang";
+
+ir.OperationName define(
+    ir.Context&! ctx, ir.DialectId d, UInt8[]& name, ir.Behavior behavior,
+    ir.Type[]& inputs, ir.Type[]& outputs, Int regions = 0
+) {
+    if ctx.lookup_operation(d, name) is .some(op) { return op; }
+    return ctx.define(d, name, behavior, inputs, outputs, regions)$.some();
+}
+
+public ir.Block require(
+    ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Value valid, ir.Location loc,
+    ir.OperationName cond_br, ir.OperationName trap, func.Failure failure
+) {
+    ir.Type[0] none = [];
+    _ region = out.parent_region(block);
+    _ ok = out.add_block(region, none[..]);
+    _ failed = out.add_block(region, none[..]);
+    ir.Block[2] edges = [ok, failed];
+    ir.Value[1] condition = [valid];
+    out.append(ctx, block, cond_br, condition[..], loc, edges[..]);
+    ir.Value[0] empty = [];
+    ir.Attribute[1] reason = [func.failure(ctx, failure)];
+    out.append(ctx, failed, trap, empty[..], loc, reason[..]);
+    return ok;
+}
+
+Void jump(ir.Context& ctx, ir.Body&! body, ir.OperationName br, ir.Block from, ir.Block to, ir.Location loc) {
+    ir.Value[0] empty = [];
+    ir.Block[1] target = [to];
+    body.append(ctx, from, br, empty[..], loc, target[..]);
+}
+
+/// 多个模式共享一个分支入口。每次失败才继续测试，所有可继续执行的分支向同一块传值。
+public struct Match: Movable {
+    public ir.Value subject;
+    /// 枚举判别值由第一个成员测试提取，后续模式只复用该 SSA 值。
+    public ir.Value? discriminant! = null;
+    public ir.Block next!;
+    public ir.Block? fallback! = null;
+    public ir.Block? join! = null;
+    cf.BranchOps branches;
+    Int? variant_count;
+    set.HashSet<Int> covered!;
+
+    public init(self, cf.BranchOps branches, ir.Block from, ir.Value subject, Int? variant_count = null) {
+        self.subject = subject;
+        self.next = from;
+        self.branches = branches;
+        self.variant_count = variant_count;
+        self.covered = set.HashSet<Int>();
+    }
+
+    public Bool covers(self, Int variant) { return self.covered.has(variant); }
+
+    /// 按类型内部的成员次序去重，重复模式和限定名别名都不能补足遗漏的成员。
+    public Void cover(Self&! self, Int variant) {
+        if (self.variant_count != null) { self.covered.add(variant); }
+    }
+
+    public Bool covers_variants(self) {
+        return self.fallback != null || self.variant_count == null || self.covered.len() == self.variant_count;
+    }
+
+    public Void branch(Self&! self, ir.Context& ctx, ir.Body&! body, ir.Value test, ir.Block arm, ir.Location loc) {
+        ir.Type[0] empty = [];
+        _ rest = body.add_block(body.parent_region(self.next), empty[..]);
+        ir.Value[1] input = [test];
+        ir.Block[2] targets = [arm, rest];
+        body.append(ctx, self.next, self.branches.cond_br, input[..], loc, targets[..]);
+        self.next = rest;
+    }
+
+    /// 分支内的嵌套控制流可能改变实际出口。提前退出时调用方不提供合流输入。
+    public Bool merge(Self&! self, ir.Context& ctx, ir.Body&! body, ir.Block from, ir.Value value, ir.Location loc) {
+        _ t = body.type_of(value);
+        if self.join is .some(block) {
+            if (body.type_of(body.argument(block, 0)) != t) { return false; }
+        } else {
+            ir.Type[1] types = [t];
+            self.join = body.add_block(body.parent_region(from), types[..]);
+        }
+        ir.Value[1] args = [value];
+        ir.Block[1] target = [self.join$.some()];
+        body.append(ctx, from, self.branches.br, args[..], loc, target[..]);
+        return true;
+    }
+}
+
+/// 入口携带条件和可选的循环体。每个分支只在对应控制流位置消费一次延迟输入。
+public struct Flow: Movable {
+    public ir.Body body!;
+    public ir.Block entry;
+    public ir.Block header;
+    public ir.Block success;
+    public ir.Block failure;
+    public Int count;
+    public Bool looping;
+    cf.BranchOps branches;
+    ir.OperationName test;
+    ir.OperationName run;
+    ir.OperationName pass;
+    ir.OperationName exit;
+
+    public Flow create(
+        ir.Context&! ctx, ir.DialectId d, ir.DialectId flow, Int count, ir.Location loc, ir.Location? loop_body
+    ) {
+        ir.Type[0] empty = [];
+        ir.Type[1] input = [ctx.intern_type(d, "condition")];
+        ir.Type[1] action = [ctx.intern_type(d, "body")];
+        ir.Type[1] flag = [ctx.intern_type(d, "bool")];
+        Bool looping = loop_body != null;
+        UInt8[]& name = if looping { "loop_flow" } else { "branch" };
+        ir.OperationName root = define(ctx, d, name, .effectful, empty[..], empty[..], 1);
+        ir.OperationName test = define(ctx, d, "test", .effectful, input[..], flag[..]);
+        ir.OperationName run = define(ctx, d, "run_body", .effectful, action[..], empty[..]);
+        ir.OperationName pass = define(ctx, d, "success", .terminator, empty[..], empty[..]);
+        ir.OperationName exit = define(ctx, d, "failure", .terminator, empty[..], empty[..]);
+        cf.BranchOps branches = cf.BranchOps.define(ctx, flow, flag[0]);
+        ir.Body body! = ir.Body.create(ctx, root, loc);
+        ir.Region region = body.region(body.root(), 0);
+        list.ArrayList<ir.Type> args! = list.ArrayList<ir.Type>(count + 1);
+        for Int i in 0..count { args.add(input[0]); }
+        if (looping) { args.add(action[0]); }
+        ir.Block entry = body.add_block(region, args.slice());
+        ir.Block header = body.add_block(region, empty[..]);
+        ir.Block success = body.add_block(region, empty[..]);
+        ir.Block failure = body.add_block(region, empty[..]);
+        jump(ctx, body$.mut_ref(), branches.br, entry, header, loc);
+        ir.Value[0] none = [];
+        if loop_body is .some(span) {
+            ir.Value[1] block = [body.argument(entry, count)];
+            body.append(ctx, success, run, block[..], span);
+            jump(ctx, body$.mut_ref(), branches.br, success, header, loc);
+        } else { body.append(ctx, success, pass, none[..], loc); }
+        body.append(ctx, failure, exit, none[..], loc);
+        if (count == 0) { jump(ctx, body$.mut_ref(), branches.br, header, success, loc); }
+        return Flow(body = body, entry = entry, header = header, success = success, failure = failure,
+            count = count, looping = looping, branches = branches, test = test, run = run, pass = pass, exit = exit);
+    }
+
+    public ir.Block add_test_block(Self&! self) {
+        ir.Type[0] empty = [];
+        ir.Region region = self.body.parent_region(self.header);
+        return self.body.add_block(region, empty[..]);
+    }
+
+    public Void branch(
+        Self&! self, ir.Context& ctx, ir.Block from, Int slot, ir.Block next, ir.Location loc
+    ) {
+        ir.Value[1] input = [self.body.argument(self.entry, slot)];
+        ir.Operation op = self.body.append(ctx, from, self.test, input[..], loc);
+        ir.Value[1] flag = [self.body.result(op)];
+        ir.Block[2] targets = [next, self.failure];
+        self.body.append(ctx, from, self.branches.cond_br, flag[..], loc, targets[..]);
+    }
+
+    public ir.Block target(self, ir.Block from, Int edge) {
+        return self.body.successor(self.body.last(from)$.some(), edge);
+    }
+
+    public Int input_slot(self, ir.Block block) {
+        ir.Operation op = self.body.first(block)$.some();
+        guard self.body.definition(self.body.input(op, 0)) is .argument(_, n) else { assert(false); return 0; }
+        return n;
+    }
+
+    Bool ends_at(self, ir.Block block, ir.Block to) {
+        guard self.body.last(block) is .some(term) else { return false; }
+        return self.body.name(term) == self.branches.br && self.body.successor(term, 0) == to;
+    }
+
+    /// 通用验证允许合法的图改写。发射约定进一步禁止交换副作用、跳过条件或改变回边。
+    public Bool valid(self, ir.Context& ctx) {
+        if (ir.verify(ctx, self.body$.ref()) != null) { return false; }
+        if (!self.ends_at(self.entry, self.header) || self.body.first(self.entry) != self.body.last(self.entry)) {
+            return false;
+        }
+        guard self.body.first(self.failure) is .some(last) else { return false; }
+        if (self.body.name(last) != self.exit) { return false; }
+        guard self.body.first(self.success) is .some(first) else { return false; }
+        if (self.looping) {
+            if (self.body.name(first) != self.run || self.body.next(first) != self.body.last(self.success)
+                || self.body.input(first, 0) != self.body.argument(self.entry, self.count)
+                || !self.ends_at(self.success, self.header)) { return false; }
+        } else if (self.body.name(first) != self.pass) { return false; }
+        if (self.count == 0) {
+            return self.looping && self.body.block_count() == 4 && self.ends_at(self.header, self.success)
+                && self.body.first(self.header) == self.body.last(self.header);
+        }
+        if (self.body.block_count() != self.count + 3) { return false; }
+        ir.Block block! = self.header;
+        for Int i in 0..self.count {
+            guard self.body.first(block) is .some(op) else { return false; }
+            guard self.body.next(op) is .some(term) else { return false; }
+            if (self.body.name(op) != self.test || self.body.name(term) != self.branches.cond_br
+                || self.body.input(op, 0) != self.body.argument(self.entry, i)
+                || self.body.input(term, 0) != self.body.result(op)
+                || self.body.successor(term, 1) != self.failure) { return false; }
+            block = self.body.successor(term, 0);
+        }
+        return block == self.success;
+    }
+}
+
+/// 区间与连续存储携带归纳变量，序列的可变迭代器由 next 自行推进。
+public enum IterationKind: Copyable { interval, contiguous, sequence, }
+
+/// 入口参数依次是循环体和迭代状态。索引循环额外携带上界，连续存储再附加基址。
+public struct Iteration: Movable {
+    public ir.Body body!;
+    public IterationKind kind;
+    public ir.Block entry;
+    public ir.Block header;
+    public ir.Block visit;
+    public ir.Block step;
+    public ir.Block exit;
+    cf.BranchOps branches;
+    ir.OperationName update;
+    ir.OperationName test;
+    ir.OperationName project;
+    ir.OperationName apply;
+    ir.OperationName done;
+
+    public Iteration create(
+        ir.Context&! ctx, ir.DialectId d, ir.DialectId cf_dialect, IterationKind kind, ir.Location loc, ir.Location action
+    ) {
+        ir.Type[0] empty = [];
+        ir.Type[1] index = [ctx.intern_type(d, "index")];
+        ir.Type[1] item = [ctx.intern_type(d, "item")];
+        ir.Type[1] flag = [ctx.intern_type(d, "bool")];
+        ir.Type block = ctx.intern_type(d, "body");
+        ir.Type[2] call = [block, item[0]];
+        ir.OperationName root = define(ctx, d, "for", .effectful, empty[..], empty[..], 1);
+        ir.OperationName apply = define(ctx, d, "visit", .effectful, call[..], empty[..]);
+        ir.OperationName done = define(ctx, d, "done", .terminator, empty[..], empty[..]);
+        cf.BranchOps branches = cf.BranchOps.define(ctx, cf_dialect, flag[0]);
+        ir.Body body! = ir.Body.create(ctx, root, loc);
+        ir.Region region = body.region(body.root(), 0);
+        Bool sequence = kind == .sequence;
+        ir.Type state = if sequence { ctx.intern_type(d, "iterator") } else { index[0] };
+        ir.Type base = ctx.intern_type(d, "buffer");
+        ir.Type[4] params = [block, state, index[0], base];
+        Int count = if sequence { 2 } else if kind == .interval { 3 } else { 4 };
+        ir.Block entry = body.add_block(region, params[0..count]);
+        ir.Block header = if sequence { body.add_block(region, empty[..]) }
+            else { body.add_block(region, index[..]) };
+        ir.Block visit = body.add_block(region, empty[..]);
+        ir.Block step = body.add_block(region, empty[..]);
+        ir.Block exit = body.add_block(region, empty[..]);
+        ir.OperationName update!;
+        ir.OperationName test!;
+        ir.OperationName project!;
+        ir.Operation check!;
+        ir.Operation element!;
+        if (sequence) {
+            ir.Type[1] optional = [ctx.intern_type(d, "optional_item")];
+            update = define(ctx, d, "next", .effectful, params[1..2], optional[..]);
+            test = define(ctx, d, "has_item", .pure, optional[..], flag[..]);
+            project = define(ctx, d, "unwrap_item", .effectful, optional[..], item[..]);
+            jump(ctx, body$.mut_ref(), branches.br, entry, header, loc);
+            ir.Value[1] iterator = [body.argument(entry, 1)];
+            ir.Operation next = body.append(ctx, header, update, iterator[..], loc);
+            ir.Value[1] payload = [body.result(next)];
+            check = body.append(ctx, header, test, payload[..], loc);
+            element = body.append(ctx, visit, project, payload[..], loc);
+            jump(ctx, body$.mut_ref(), branches.br, step, header, loc);
+        } else {
+            update = define(ctx, d, "advance", .pure, index[..], index[..]);
+            test = define(ctx, d, "in_bounds", .pure, params[1..3], flag[..]);
+            project = if kind == .interval {
+                define(ctx, d, "range_item", .pure, index[..], item[..])
+            } else {
+                define(ctx, d, "index_item", .effectful, params[2..4], item[..])
+            };
+            ir.Block[1] start = [header];
+            ir.Value[1] initial = [body.argument(entry, 1)];
+            body.append(ctx, entry, branches.br, initial[..], loc, start[..]);
+            ir.Value[2] bounds = [body.argument(header, 0), body.argument(entry, 2)];
+            check = body.append(ctx, header, test, bounds[..], loc);
+            if (kind == .interval) {
+                element = body.append(ctx, visit, project, bounds[0..1], loc);
+            } else {
+                ir.Value[2] view = [bounds[0], body.argument(entry, 3)];
+                element = body.append(ctx, visit, project, view[..], loc);
+            }
+            ir.Operation increment = body.append(ctx, step, update, bounds[0..1], loc);
+            ir.Value[1] back = [body.result(increment)];
+            body.append(ctx, step, branches.br, back[..], loc, start[..]);
+        }
+        ir.Value[1] condition = [body.result(check)];
+        ir.Block[2] targets = [visit, exit];
+        body.append(ctx, header, branches.cond_br, condition[..], loc, targets[..]);
+        ir.Value[2] work = [body.argument(entry, 0), body.result(element)];
+        body.append(ctx, visit, apply, work[..], action);
+        jump(ctx, body$.mut_ref(), branches.br, visit, step, action);
+        ir.Value[0] none = [];
+        body.append(ctx, exit, done, none[..], loc);
+        return Iteration(body = body, kind = kind, entry = entry, header = header, visit = visit, step = step,
+            exit = exit, branches = branches, update = update, test = test, project = project,
+            apply = apply, done = done);
+    }
+
+    public ir.Block target(self, ir.Block from, Int edge) {
+        return self.body.successor(self.body.last(from)$.some(), edge);
+    }
+
+    /// 计数循环从入口边接收初值，序列从 next 的实参接收迭代器。只在验证后读取。
+    public Int state_slot(self) {
+        ir.Block source = if self.body.argument_count(self.header) == 0 { self.header } else { self.entry };
+        ir.Value state = self.body.input(self.body.first(source)$.some(), 0);
+        guard self.body.definition(state) is .argument(_, n) else { assert(false); return 0; }
+        return n;
+    }
+
+    /// advance 的结果沿回边覆盖归纳变量，比较上界在整个循环中不变。
+    public Int? limit_slot(self) {
+        if (self.body.first(self.step) == self.body.last(self.step)) { return null; }
+        ir.Value bound = self.body.input(self.body.first(self.header)$.some(), 1);
+        guard self.body.definition(bound) is .argument(_, n) else { assert(false); return null; }
+        return n;
+    }
+
+    /// 通用验证能检查传参类型，但不能区分同类型的起点、上界和下一轮索引。
+    public Bool valid(self, ir.Context& ctx) {
+        if (ir.verify(ctx, self.body$.ref()) != null || self.body.block_count() != 5) { return false; }
+        guard self.body.first(self.entry) is .some(start) else { return false; }
+        guard self.body.last(self.step) is .some(back) else { return false; }
+        guard self.body.last(self.header) is .some(branch) else { return false; }
+        guard self.body.first(self.visit) is .some(item) else { return false; }
+        guard self.body.next(item) is .some(work) else { return false; }
+        guard self.body.next(work) is .some(jump_op) else { return false; }
+        guard self.body.first(self.exit) is .some(done) else { return false; }
+        if (self.body.name(start) != self.branches.br || self.target(self.entry, 0) != self.header
+            || self.body.name(back) != self.branches.br || self.target(self.step, 0) != self.header
+            || self.body.name(branch) != self.branches.cond_br || self.target(self.header, 0) != self.visit
+            || self.target(self.header, 1) != self.exit || self.body.name(done) != self.done
+            || self.body.name(jump_op) != self.branches.br || self.target(self.visit, 0) != self.step
+            || self.body.name(item) != self.project || self.body.name(work) != self.apply
+            || self.body.input(work, 0) != self.body.argument(self.entry, 0)
+            || self.body.input(work, 1) != self.body.result(item)) { return false; }
+        guard self.body.first(self.header) is .some(first) else { return false; }
+        if (self.kind == .sequence) {
+            guard self.body.next(first) is .some(test) else { return false; }
+            return self.body.name(first) == self.update && self.body.name(test) == self.test
+                && self.body.next(test) == branch && self.body.first(self.step) == back
+                && self.body.input(first, 0) == self.body.argument(self.entry, 1)
+                && self.body.input(test, 0) == self.body.result(first)
+                && self.body.input(item, 0) == self.body.result(first)
+                && self.body.input(branch, 0) == self.body.result(test);
+        }
+        guard self.body.first(self.step) is .some(advance) else { return false; }
+        ir.Value index = self.body.argument(self.header, 0);
+        return self.body.name(first) == self.test && self.body.next(first) == branch
+            && self.body.input(start, 0) == self.body.argument(self.entry, 1)
+            && self.body.input(first, 0) == index && self.body.input(first, 1) == self.body.argument(self.entry, 2)
+            && self.body.input(branch, 0) == self.body.result(first) && self.body.input(item, 0) == index
+            && (self.kind == .interval || self.body.input(item, 1) == self.body.argument(self.entry, 3))
+            && self.body.name(advance) == self.update && self.body.next(advance) == back
+            && self.body.input(advance, 0) == index && self.body.input(back, 0) == self.body.result(advance);
+    }
+}

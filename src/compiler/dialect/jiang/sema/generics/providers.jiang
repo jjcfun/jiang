@@ -1,0 +1,802 @@
+#doc(module)
+    调用模块决定可用的扩展实现。类型布局仅提供固有能力，扩展选择随泛型绑定保存。
+#end
+
+import ir;
+alias source = import "../../syntax/language.jiang";
+alias ext = import "../resolution/extension_bindings.jiang";
+import func;
+import mem;
+import loan_types;
+import parametric;
+import aggregate;
+alias string = import "../../../../support/string.jiang";
+alias extensions = import "../resolution/extensions.jiang";
+alias params = import "./parameters.jiang";
+alias captures = import "../type_check/inference.jiang";
+alias closure = import "../type_check/captures.jiang";
+alias requirements = import "./requirements.jiang";
+alias operators = import "../type_check/operators.jiang";
+alias patterns = import "./patterns.jiang";
+alias generics = import "./generics.jiang";
+alias shapes = import "../type_check/shapes.jiang";
+alias constraints = import "../type_check/constraints.jiang";
+alias small = import "../../../../support/small_vector.jiang";
+alias list = import "../../../../support/list.jiang";
+alias map = import "../../../../support/map.jiang";
+
+alias issues = import "../issues.jiang";
+public alias Issue = issues.Issue;
+public alias Fact = ext.Fact;
+
+public Bool match_type(
+    ir.Context& ctx, generics.Inference&! inference, ir.Type pattern, ir.Type actual, Bool defer_contract = false
+) {
+    if parametric.parameter_symbol(ctx, pattern) is .some(symbol) {
+        return inference.capture(ctx, .symbol_ref(symbol), .type_ref(actual));
+    }
+    // C& 和 C^ 的句柄由实参外层提供。裸切片形参保留哨兵，写权限只属于借用本身。
+    if params.handle_base(ctx, pattern) is .some(base) && parametric.parameter_symbol(ctx, base) != null {
+        _ owned = mem.boxed(ctx, pattern) != null;
+        _ slice = if owned { mem.Slice.owned(ctx, actual) } else { mem.Slice.decode(ctx, actual) };
+        if slice is .some(view) {
+            if (loan_types.writable(ctx, pattern) == true && !view.writable) { return false; }
+            if inference.captured(ctx, base) is .some(t) && mem.Slice.decode(ctx, t) != null {
+                return loan_types.reborrow_type(ctx, actual, false) == loan_types.reborrow_type(ctx, t, false);
+            }
+            _ shared = mem.Slice(element = view.element, writable = false, sentinel = view.sentinel).type_of(ctx);
+            _ array = params.unsized_array(ctx, shared);
+            return match_type(ctx, inference, base, array);
+        }
+    }
+    // 指针元素参与类型推导，但不向外层调用贡献借用槽。只有最外层实参可收窄写权限。
+    if mem.Pointer.decode(ctx, pattern) is .some(ptr) && ptr.annotation == null {
+        // 只有调用的最外层实参可投影存储地址，绑定元素后由调用方检查借用。
+        guard mem.Pointer.decode(ctx, actual) is .some(value)
+            && (value.annotation == null || defer_contract && loan_types.logical_storage(ctx, value))
+            && (ptr.writable == value.writable || defer_contract && !ptr.writable) else { return false; }
+        return match_type(ctx, inference, ptr.element, value.element);
+    }
+    // 闭包只按公开回调推导。环境和清理入口不属于调用方提供的类型参数。
+    if closure.callable_once(ctx, pattern) is .some(once) {
+        guard closure.callable_once(ctx, actual) == once
+            && (closure.owner(ctx, pattern) != null) == (closure.owner(ctx, actual) != null)
+            && (!closure.sendable(ctx, pattern) || closure.sendable(ctx, actual))
+            && closure.pointer_type(ctx, pattern) is .some(a)
+            && closure.pointer_type(ctx, actual) is .some(b) else { return false; }
+        return match_type(ctx, inference, a, b, defer_contract);
+    }
+    if (func.is_pointer(ctx, pattern)) {
+        _ n = func.arity(ctx, pattern);
+        if (!func.is_pointer(ctx, actual) || n != func.arity(ctx, actual)
+            || func.async_effect(ctx, pattern) != func.async_effect(ctx, actual)
+            || func.requires_unsafe(ctx, pattern) != func.requires_unsafe(ctx, actual)
+            || !defer_contract && func.contract(ctx, pattern) != func.contract(ctx, actual)) { return false; }
+        for Int i in 0..n + 1 {
+            _ a = func.component(ctx, pattern, i)$.some();
+            _ b = func.component(ctx, actual, i)$.some();
+            if (!match_type(ctx, inference, a, b)) { return false; }
+        }
+        return true;
+    }
+    // 切片将哨兵直接编码在类型上。恢复带类型的常量后，与定长数组共用实参捕获。
+    if mem.Slice.decode(ctx, pattern) is .some(slice) {
+        guard mem.Slice.decode(ctx, actual) is .some(view) && (!slice.writable || view.writable)
+            && match_type(ctx, inference, slice.element, view.element) else { return false; }
+        guard slice.sentinel is .some(tail) else { return true; }
+        _ d = source.dialect(ctx);
+        guard view.sentinel is .some(data) && params.ConstArg.from_data(ctx, d, slice.element, tail) is .some(a)
+            && params.ConstArg.from_data(ctx, d, view.element, data) is .some(b) else { return false; }
+        return inference.constant(ctx, a, b);
+    }
+    if mem.Slice.owned(ctx, pattern) is .some(owner) {
+        guard mem.Slice.owned(ctx, actual) is .some(view) else { return false; }
+        _ a = owner.type_of(ctx);
+        _ b = view.type_of(ctx);
+        return match_type(ctx, inference, a, b);
+    }
+    if params.DependentArray.decode(ctx, pattern) is .some(shape) {
+        guard captures.capture_array(ctx, inference, shape, actual) is .some(element) else { return false; }
+        return match_type(ctx, inference, shape.element, element);
+    }
+    if aggregate.applied(ctx, pattern) is .some(key) {
+        guard aggregate.applied(ctx, actual) is .some(other)
+            && ctx.arguments(key)[0] == ctx.arguments(other)[0]
+            && ctx.arguments(key).length == ctx.arguments(other).length else { return false; }
+        for Int i in 1..ctx.arguments(key).length {
+            if params.ConstArg.decode(ctx, ctx.arguments(key)[i]) is .some(formal) {
+                guard params.ConstArg.decode(ctx, ctx.arguments(other)[i]) is .some(value)
+                    && inference.constant(ctx, formal, value) else { return false; }
+                continue;
+            }
+            guard ctx.arguments(key)[i] is .type_ref(a) && ctx.arguments(other)[i] is .type_ref(b)
+                && match_type(ctx, inference, a, b) else { return false; }
+        }
+        return true;
+    }
+    if shapes.structural_count(ctx, pattern, actual) is .some(n) {
+        for Int i in 0..n {
+            _ a = aggregate.element(ctx, pattern, i)$.some();
+            _ b = aggregate.element(ctx, actual, i)$.some();
+            if (!match_type(ctx, inference, a, b)) { return false; }
+        }
+        return true;
+    }
+    // 显式绑定 T = U^ 时，T^ 仍为 U^。只有尚未绑定的 T 才从载荷推导。
+    if mem.boxed(ctx, pattern) is .some(base) && inference.captured(ctx, base) is .some(bound)
+        && mem.boxed(ctx, bound) != null { return bound == actual; }
+    if shapes.elements(ctx, pattern, actual) is .some(pair) {
+        return match_type(ctx, inference, pair.formal, pair.actual);
+    }
+    return pattern == actual;
+}
+
+/// 类型等式要求构造器和修饰符一致，不应用函数实参允许的隐式重借用。
+public Bool match_pattern(ir.Context& ctx, generics.Inference&! inference, ir.Type pattern, ir.Type actual) {
+    if parametric.parameter_symbol(ctx, pattern) is .some(symbol) {
+        return inference.capture(ctx, .symbol_ref(symbol), .type_ref(actual));
+    }
+    if params.DependentArray.decode(ctx, pattern) is .some(array) {
+        guard captures.capture_array(ctx, inference, array, actual) is .some(element) else { return false; }
+        return match_pattern(ctx, inference, array.element, element);
+    }
+    // 已解析的泛型类型与省略布局的名义模式都只匹配声明及其有序实参。
+    if aggregate.applied(ctx, pattern) is .some(key) && ctx.arguments(key)[0] is .symbol_ref(symbol) {
+        _ nominal = patterns.nominal(ctx, symbol, ctx.arguments(key)[1..]);
+        return match_pattern(ctx, inference, nominal, actual);
+    }
+    _ shape = patterns.shape(ctx, pattern);
+    if shape is .any { return true; }
+    if shape is .any_length(element, sentinel) {
+        guard aggregate.ArrayType.decode(ctx, actual) is .some(array)
+            && array.sentinel == sentinel else { return false; }
+        return match_pattern(ctx, inference, element, array.element);
+    }
+    _ n = ctx.arguments(pattern).length;
+    ir.Attribute? applied! = null;
+    if shape is .nominal(symbol) {
+        guard aggregate.applied(ctx, actual) is .some(key)
+            && ctx.arguments(key)[0] == ir.Parameter.symbol_ref(symbol)
+            && ctx.arguments(key).length == n else { return false; }
+        applied = key;
+    } else if (ctx.dialect_of(pattern) != ctx.dialect_of(actual)
+        || !string.equal(ctx.type_name(pattern), ctx.type_name(actual))
+        || ctx.arguments(actual).length != n) { return false; }
+    for Int i in 0..n {
+        _ expected = ctx.arguments(pattern)[i];
+        if (patterns.wildcard(ctx, expected)) { continue; }
+        _ arg = if applied is .some(key) { ctx.arguments(key)[i] } else { ctx.arguments(actual)[i] };
+        if expected is .type_ref(a) && arg is .type_ref(b) {
+            if (!match_pattern(ctx, inference, a, b)) { return false; }
+        } else if params.ConstArg.decode(ctx, arg) is .some(value)
+            && patterns.literal_matches(ctx, expected, value) is .some(matches) {
+            if (!matches) { return false; }
+        } else if params.ConstArg.decode(ctx, expected) is .some(formal) {
+            guard params.ConstArg.decode(ctx, arg) is .some(value)
+                && inference.constant(ctx, formal, value) else { return false; }
+        } else if (expected != arg) { return false; }
+    }
+    return true;
+}
+
+Void mark_parameters(ir.Context& ctx, generics.Inference&! inference, ir.Type pattern) {
+    if parametric.parameter_symbol(ctx, pattern) is .some(symbol) {
+        inference.capture(ctx, .symbol_ref(symbol), .type_ref(pattern));
+        return;
+    }
+    if aggregate.applied(ctx, pattern) is .some(key) && ctx.arguments(key)[0] is .symbol_ref(symbol) {
+        mark_parameters(ctx, inference, patterns.nominal(ctx, symbol, ctx.arguments(key)[1..]));
+        return;
+    }
+    for item in ctx.arguments(pattern) {
+        if item is .type_ref(child) { mark_parameters(ctx, inference, child); }
+        if params.ConstArg.decode(ctx, item) is .some(formal) { inference.constant(ctx, formal, formal); }
+    }
+}
+
+/// 声明检查只计算可推导的形参集合。调用时用实际接收者捕获，直到不再新增绑定。
+Bool infer_equations(ir.Context& ctx, generics.Inference&! inference, patterns.Tests equations, Bool declaring) {
+    _ count = equations.count(ctx);
+    if (count == 0) { return true; }
+    Int previous! = -1;
+    while previous != inference.filled {
+        previous = inference.filled;
+        for Int i in 0..count {
+            _ test = equations.get(ctx, i);
+            guard test.positive && inference.captured(ctx, test.formal) is .some(actual) else { continue; }
+            if (declaring) { mark_parameters(ctx, inference, test.expected); }
+            else if (!match_pattern(ctx, inference, test.expected, actual)) { return false; }
+        }
+    }
+    return true;
+}
+
+Bool satisfies(ir.Context& ctx, generics.Instance binding, patterns.Tests equations) {
+    _ app = binding.application;
+    _ inference! = generics.Inference(ctx, app.declaration);
+    for Int i in 0..app.actuals(ctx).length {
+        if (!inference.capture(ctx, ctx.arguments(app.declaration)[i + 1], app.argument(ctx, i))) { return false; }
+    }
+    for Int i in 0..equations.count(ctx) {
+        _ test = equations.get(ctx, i);
+        _ actual = binding.result_type(ctx, test.formal);
+        if (match_pattern(ctx, inference$.mut_ref(), test.expected, actual) != test.positive) { return false; }
+    }
+    return true;
+}
+
+public struct Group: Copyable, Sendable {
+    public ir.Attribute? generic;
+    public ir.Type? target! = null;
+    public Bool bare_slice! = false;
+    public constraints.Bounds traits!;
+    public Bool has_members! = false;
+    public patterns.Tests equations! = patterns.Tests();
+
+    public Bool bindable(self, ir.Context& ctx, ir.Type pattern) {
+        guard self.generic is .some(decl) else { return true; }
+        _ inference! = generics.Inference(ctx, decl);
+        if patterns.shape(ctx, pattern) is .nominal(_) || constraints.default_instance(ctx, pattern) != null {
+            mark_parameters(ctx, inference$.mut_ref(), pattern);
+        } else if (!match_type(ctx, inference$.mut_ref(), pattern, pattern)) { return false; }
+        return infer_equations(ctx, inference$.mut_ref(), self.equations, true)
+            && inference.filled + 1 == ctx.arguments(decl).length;
+    }
+
+    /// 只替换实现等式右侧的形参，左侧始终使用 Trait 声明身份。
+    public constraints.Associated? projected(self, ir.Context& ctx, ir.Type receiver) {
+        _ result! = self.traits.projections;
+        if (self.generic == null || result.attribute() == null) { return result; }
+        guard self.match_receiver(ctx, receiver) is .some(binding) else { return null; }
+        _ replacements! = list.ArrayList<ir.Replacement>();
+        binding.replacements(ctx, replacements$.mut_ref());
+        result.substitute(ctx, replacements.slice());
+        return result;
+    }
+
+    /// 选定默认方法后，隐式 Self、扩展形参、方法形参按此顺序传给实例化。
+    public ir.Attribute? default_arguments(
+        self, ir.Context& ctx, ir.Type base, ir.Attribute terms, ir.Attribute? selected = null
+    ) {
+        guard self.target is .some(pattern) && constraints.default_instance(ctx, pattern) is .some(parent)
+            else { return null; }
+        for term in ctx.arguments(terms) {
+            if (constraints.trait_symbol(ctx, term) != parent) { continue; }
+            if selected is .some(key) && term != ir.Parameter.attribute(key) { continue; }
+            _ args! = small.SmallVector<ir.Parameter>();
+            args.add(.type_ref(base));
+            if (self.generic != null) {
+                _ actual = constraints.default_target(ctx, term);
+                guard self.match_receiver(ctx, actual) is .some(binding) else { continue; }
+                for arg in binding.application.actuals(ctx) { args.add(arg); }
+            }
+            return ctx.attribute(ctx.dialect_of(pattern), "arguments", args.slice());
+        }
+        return null;
+    }
+
+    public generics.Instance? match_receiver(self, ir.Context& ctx, ir.Type receiver) {
+        _ pattern = self.target$.some();
+        _ inference! = generics.Inference(ctx, self.generic$.some());
+        if patterns.shape(ctx, pattern) is .nominal(_) || constraints.default_instance(ctx, pattern) != null {
+            guard match_pattern(ctx, inference$.mut_ref(), pattern, receiver)
+                && infer_equations(ctx, inference$.mut_ref(), self.equations, false) else { return null; }
+            return inference.bind(ctx);
+        }
+        guard match_type(ctx, inference$.mut_ref(), pattern, receiver)
+            && infer_equations(ctx, inference$.mut_ref(), self.equations, false)
+            && inference.bind(ctx) is .some(binding)
+            && binding.result_type(ctx, pattern) == receiver else { return null; }
+        return binding;
+    }
+}
+
+struct Goal: Copyable {
+    ir.Type t;
+    ir.Parameter term;
+}
+
+enum Status { valid, missing, ambiguous, cycle }
+
+public ir.Type key(ir.Context& ctx, ir.Type t) {
+    if constraints.default_instance(ctx, t) is .some(parent) {
+        return constraints.default_target(ctx, .symbol_ref(parent));
+    }
+    if patterns.shape(ctx, t) is .nominal(symbol) {
+        ir.Parameter[0] empty = [];
+        return patterns.nominal(ctx, symbol, empty[..]);
+    }
+    if aggregate.identity(ctx, t) is .some(symbol) {
+        ir.Parameter[0] empty = [];
+        return patterns.nominal(ctx, symbol, empty[..]);
+    }
+    return patterns.any_type(ctx);
+}
+
+Bool partial(ir.Context& ctx, ir.Attribute decl, ir.Parameter[]& args) {
+    if (args.length != ctx.arguments(decl).length) { return true; }
+    for item in args[1..] {
+        if item is .type_ref(child) && parametric.parameter_symbol(ctx, child) == null { return true; }
+    }
+    return false;
+}
+
+public struct Table: Movable, Sendable {
+    public ir.Symbol? sendable! = null;
+    // 关联项约束取决于实现声明处可见的扩展。只向使用该声明和协议的实例传递证据。
+    map.WyHashMap<Int, list.ArrayList<(ir.Symbol, ir.Attribute)>> item_evidence! =
+        map.WyHashMap<Int, list.ArrayList<(ir.Symbol, ir.Attribute)>>();
+
+    public ir.Symbol? contiguous! = null;
+    public ir.Symbol? element! = null;
+
+    /// 无体扩展和内建派发共享核心协议声明的 Element 投影。
+    public Bool bind_element(self, ir.Context& ctx, ir.Type element, constraints.Bounds&! bounds) {
+        guard self.element is .some(slot) else { return false; }
+        _ formal = parametric.type_parameter(ctx, slot);
+        return bounds.projections.bind(ctx, formal, element);
+    }
+
+    public ir.Symbol? equatable! = null;
+    public ir.Symbol? sequence! = null;
+    public ir.Symbol? iterator! = null;
+
+    public map.WyHashMap<Int, Bool> unresolved! = map.WyHashMap<Int, Bool>();
+    public map.WyHashMap<Int, requirements.Clauses> equations! = map.WyHashMap<Int, requirements.Clauses>();
+    public extensions.Index methods! = extensions.Index();
+    public map.WyHashMap<Int, Group> groups! = map.WyHashMap<Int, Group>();
+
+    /// 声明处选定的实现随声明恢复，调用点的临时匹配结果只保存在实例上。
+    public Bool restore(Self&! self, ir.Context& ctx, Fact[]& facts, Int scopes) {
+        self.unresolved.clear();
+        self.sendable = null;
+        self.equatable = null;
+        self.sequence = null;
+        self.iterator = null;
+        self.contiguous = null;
+        self.element = null;
+        self.item_evidence.clear();
+        self.methods = extensions.Index();
+        self.groups = map.WyHashMap<Int, Group>();
+        self.equations = map.WyHashMap<Int, requirements.Clauses>();
+        for fact in facts {
+            if (!self.publish(ctx, fact, scopes)) { return false; }
+        }
+        return true;
+    }
+
+    public Bool publish(Self&! self, ir.Context& ctx, Fact fact, Int scopes) {
+        if fact is .primitives(owner) {
+            if (owner >= scopes) { return false; }
+            self.methods.primitives.set(owner, true);
+        } else if fact is .edge(owner, target, exported, _) {
+            if (owner >= scopes || target >= scopes) { return false; }
+            self.methods.connect(owner, target, exported);
+        } else if fact is .header(symbol, generic, traits, members) {
+            // 条件请求在泛型形参登记时创建，恢复时可能先于扩展头被读到。
+            _ group! = Group(generic = generic, traits = traits, has_members = members);
+            if generic is .some(key) && self.equations.get(key.index) is .some(tests) {
+                group.equations = tests.types;
+            }
+            self.groups.set(symbol.index, group);
+        } else if fact is .item_binding(provider, protocol, choices) {
+            if choices is .some(value) {
+                _ empty = list.ArrayList<(ir.Symbol, ir.Attribute)>();
+                self.item_evidence.get_or_insert(provider.index, empty).add((protocol, value));
+            }
+        } else if fact is .conditions(decl, clauses) {
+            guard parametric.owner(ctx, decl) is .some(symbol) && !self.equations.has(decl.index) else { return false; }
+            self.unresolved.remove(decl.index);
+            self.equations.set(decl.index, clauses);
+            if self.groups.get_mut(symbol.index) is .some(group) { group.equations = clauses.types; }
+        } else if fact is .receiver(symbol, t, bare, name, owner, exported) {
+            guard owner < scopes && self.groups.get_mut(symbol.index) is .some(group)
+                && group.target == null else { return false; }
+            group.bare_slice = bare;
+            group.target = t;
+            _ family = if group.generic == null { t } else { key(ctx, t) };
+            self.methods.bind(family, symbol, name, owner, exported, false);
+        }
+        return true;
+    }
+
+    Void enqueue(
+        self, ir.Symbol provider, ir.Symbol protocol, small.SmallVector<ir.Attribute>&! work
+    ) {
+        guard self.item_evidence.get(provider.index) is .some(entries) else { return; }
+        for entry in entries.slice() {
+            if (entry[0] != protocol) { continue; }
+            Bool seen! = false;
+            for prior in work.slice() { if (prior == entry[1]) { seen = true; break; } }
+            if (!seen) { work.add(entry[1]); }
+        }
+    }
+
+    /// 关联项只保存直接选择。调用点沿绑定关系展开，共享路径和递归协议只访问同一组选择一次。
+    Void inherit_evidence(
+        self, ir.Context& ctx, ir.Symbol provider, ir.Symbol protocol, list.ArrayList<ir.Parameter>&! evidence
+    ) {
+        if (!self.item_evidence.has(provider.index)) { return; }
+        _ work! = small.SmallVector<ir.Attribute>();
+        self.enqueue(provider, protocol, work$.mut_ref());
+        Int cursor! = 0;
+        while cursor < work.len() {
+            _ args = ctx.arguments(work.get(cursor));
+            cursor += 1;
+            for Int i in 0..args.length / 3 {
+                guard args[3 * i] is .type_ref(t) && args[3 * i + 1] is .symbol_ref(parent)
+                    && args[3 * i + 2] is .symbol_ref(scope) else { continue; }
+                self.enqueue(scope, parent, work$.mut_ref());
+                // 固有实现仅用于继续查找，实例键只携带需要跨作用域传递的扩展。
+                if (aggregate.identity(ctx, t) == scope) { continue; }
+                if aggregate.tag_of(ctx, t) is .some(tag) && tag.symbol == scope { continue; }
+                for Int j in 0..3 { evidence.add(args[3 * i + j]); }
+            }
+        }
+    }
+
+    public Bool same_equations(
+        self, ir.Context& ctx, ir.Attribute left, ir.Attribute right, ir.Substitution&! mapping
+    ) {
+        _ lhs = self.equations.get(left.index);
+        _ rhs = self.equations.get(right.index);
+        guard lhs is .some(set) else { return rhs == null; }
+        guard rhs is .some(other) else { return false; }
+        return set.equivalent(ctx, other$.get(), mapping);
+    }
+
+    public Void visible(
+        self, ir.Context& ctx, ir.Type t, Int owner, list.ArrayList<ir.Symbol>&! result,
+        ir.Attribute? qualifier = null
+    ) {
+        self.methods.providers(t, owner, result, qualifier = qualifier);
+        _ family = key(ctx, t);
+        self.methods.providers(family, owner, result);
+        _ any = patterns.any_type(ctx);
+        if (family != any) { self.methods.providers(any, owner, result); }
+    }
+
+    /// 方法扩展和默认实现共用接收者匹配与条件检查。无形参时返回空实参表。
+    public ir.Attribute? arguments(
+        self, ir.Context& ctx, shapes.Table& layouts, Group group, ir.Type target, Int owner, ir.Location loc
+    ) {
+        if (group.generic == null) {
+            if (group.target != target) { return null; }
+            ir.Parameter[0] empty = [];
+            return ctx.attribute(source.dialect(ctx), "arguments", empty[..]);
+        }
+        guard group.match_receiver(ctx, target) is .some(binding) else { return null; }
+        _ checked = try self.check(ctx, layouts, owner, binding, loc, true) catch { return null; };
+        return checked.application.arguments;
+    }
+
+    /// 具体目标优先于受约束或部分特化的模式，最后才使用无约束的通用模式。
+    /// 同级候选仍由调用签名或实现唯一性决定，不按声明顺序选择。
+    public Int specificity(self, ir.Context& ctx, shapes.Table& layouts, Group group) {
+        guard group.generic is .some(decl) else { return 2; }
+        if (group.bare_slice || self.equations.has(decl.index)) { return 1; }
+        if group.target is .some(t) {
+            if constraints.default_instance(ctx, t) != null || patterns.shape(ctx, t) is .nominal(_) {
+                if (partial(ctx, decl, ctx.arguments(t))) { return 1; }
+            } else if aggregate.applied(ctx, t) is .some(app) && partial(ctx, decl, ctx.arguments(app)) {
+                return 1;
+            }
+        }
+        for arg in ctx.arguments(decl)[1..] {
+            if arg is .symbol_ref(key) && !layouts.formals.bounds(ctx, key).empty() { return 1; }
+        }
+        return 0;
+    }
+
+    // 先比较具体实现，再尝试条件实现。候选各自收集证据，只有胜出的分支能影响后续分派。
+    Status select(
+        self, ir.Context& ctx, shapes.Table& layouts, Int owner, Goal goal,
+        list.ArrayList<Goal>&! active, list.ArrayList<ir.Parameter>&! evidence
+    ) {
+        for prior in active.slice() {
+            if (prior.t == goal.t && prior.term == goal.term) { return .cycle; }
+        }
+        _ candidates! = list.ArrayList<ir.Symbol>();
+        self.visible(ctx, goal.t, owner, candidates$.mut_ref());
+        Bool cyclic! = false;
+        for Int tier in 0..3 {
+            ir.Symbol? winner! = null;
+            _ chosen! = list.ArrayList<ir.Parameter>();
+            for scope in candidates.slice() {
+                _ group = self.groups.get(scope.index)$.some()$.get();
+                if (group.traits.named == null || self.specificity(ctx, layouts, group) != 2 - tier) { continue; }
+                _ specialize = group.generic != null && goal.term is .attribute(_);
+                if (!specialize && !constraints.contains(ctx, group.traits.named, goal.term)) { continue; }
+                _ nested! = list.ArrayList<ir.Parameter>();
+                if (group.generic != null) {
+                    guard group.match_receiver(ctx, goal.t) is .some(binding) else { continue; }
+                    if (specialize) {
+                        _ terms! = group.traits;
+                        _ replacements! = list.ArrayList<ir.Replacement>();
+                        binding.replacements(ctx, replacements$.mut_ref());
+                        terms.substitute(ctx, replacements.slice());
+                        if (!constraints.contains(ctx, terms.named, goal.term)) { continue; }
+                    }
+                    active.add(goal);
+                    _ status = self.validate(ctx, layouts, owner, binding, false, active, nested$.mut_ref());
+                    active.remove_last();
+                    if (status == .cycle) { cyclic = true; continue; }
+                    if (status == .ambiguous) { return status; }
+                    if (status != .valid) { continue; }
+                } else if (group.target != goal.t) { continue; }
+                if (winner != null) { return .ambiguous; }
+                winner = scope;
+                chosen = nested;
+            }
+            if winner is .some(symbol) {
+                evidence.append(.type_ref(goal.t));
+                evidence.append(.symbol_ref(constraints.trait_symbol(ctx, goal.term)$.some()));
+                evidence.append(.symbol_ref(symbol));
+                for item in chosen.slice() { evidence.add(item); }
+                return .valid;
+            }
+        }
+        return if cyclic { .cycle } else { .missing };
+    }
+
+    /// 仅在检查实现声明时展开名义类型本身。其字段和调用点都必须使用可见的实现。
+    (Status, Int?) sendable_fields(
+        self, ir.Context& ctx, shapes.Table& layouts, Int owner, Goal goal,
+        list.ArrayList<Goal>&! active, list.ArrayList<ir.Parameter>&! evidence
+    ) {
+        _ parts! = list.ArrayList<ir.Type>();
+        _ unit = ctx.intern_type(func.dialect(ctx), "unit");
+        Int? whole = null;
+        if (!constraints.sendable_parts(ctx, goal.t, unit, parts$.mut_ref())) { return (Status.missing, whole); }
+        // 先检查每个直接组成项和它追加到队尾的子项。嵌套失败仍归属原字段，不另建来源表。
+        _ count = parts.len();
+        for Int field in 0..count {
+            Int? position = field;
+            Int cursor! = field;
+            while cursor < parts.len() {
+                _ t = parts.get(cursor);
+                cursor = if cursor == field { parts.len() } else { cursor + 1 };
+                _ actual = layouts.capabilities(ctx, t);
+                if (constraints.contains(ctx, actual.named, goal.term)) { continue; }
+                if (parametric.parameter_symbol(ctx, t) != null) { return (Status.missing, position); }
+                if (operators.is_character(ctx, t)) { continue; }
+                if (aggregate.identity(ctx, t) == null && aggregate.tag_of(ctx, t) == null
+                    && constraints.sendable_parts(ctx, t, unit, parts$.mut_ref())) { continue; }
+                _ nested = Goal(t = t, term = goal.term);
+                _ status = self.select(ctx, layouts, owner, nested, active, evidence);
+                if (status != .valid) { return (status, position); }
+            }
+        }
+        return (Status.valid, whole);
+    }
+
+    public (Bool, Int?) check_transfer(
+        self, ir.Context& ctx, shapes.Table& layouts, Int owner, ir.Type t, ir.Attribute? traits
+    ) {
+        guard self.sendable is .some(symbol) && constraints.contains(ctx, traits, .symbol_ref(symbol))
+            else { Int? whole = null; return (true, whole); }
+        _ active! = list.ArrayList<Goal>();
+        _ evidence! = list.ArrayList<ir.Parameter>();
+        _ goal = Goal(t = t, term = .symbol_ref(symbol));
+        active.add(goal);
+        _ result = self.sendable_fields(ctx, layouts, owner, goal, active$.mut_ref(), evidence$.mut_ref());
+        return (result[0] == .valid, result[1]);
+    }
+
+    Status complete(
+        self, ir.Context& ctx, shapes.Table& layouts, Int owner,
+        ir.Type t, constraints.Bounds required, constraints.Bounds&! actual,
+        list.ArrayList<Goal>&! active, list.ArrayList<ir.Parameter>&! evidence, Bool direct = false
+    ) {
+        if (parametric.parameter_symbol(ctx, t) != null) { return .valid; }
+        for Int direction in 0..2 {
+            _ terms = if direction == 0 { required.named } else { required.excluded };
+            guard terms is .some(set) else { continue; }
+            _ count = ctx.arguments(set).length;
+            for Int j in 0..count {
+                _ term = ctx.arguments(set)[j];
+                _ trait_symbol = constraints.trait_symbol(ctx, term)$.some();
+                if (constraints.contains(ctx, actual.named, term)) {
+                    if (direction != 0) { continue; }
+                    guard aggregate.nominal_symbol(ctx, t) is .some(record) else { continue; }
+                    if (direct) {
+                        evidence.append(.type_ref(t));
+                        evidence.append(.symbol_ref(trait_symbol));
+                        evidence.append(.symbol_ref(record));
+                    } else { self.inherit_evidence(ctx, record, trait_symbol, evidence); }
+                    continue;
+                }
+                _ goal = Goal(t = t, term = term);
+                if (trait_symbol == self.contiguous && params.contiguous_element(ctx, t) is .some(element)) {
+                    if (!self.bind_element(ctx, element, actual$.mut_ref())) { return .missing; }
+                    actual.declare(ctx, term, true);
+                    continue;
+                }
+                if (trait_symbol == self.sendable && (operators.is_character(ctx, t) || closure.sendable(ctx, t))) {
+                    actual.declare(ctx, term, true);
+                    continue;
+                }
+                if (trait_symbol == self.sendable && aggregate.identity(ctx, t) == null
+                    && aggregate.tag_of(ctx, t) == null) {
+                    _ begin = evidence.len();
+                    _ checked = self.sendable_fields(ctx, layouts, owner, goal, active, evidence)[0];
+                    if (checked == .valid) {
+                        actual.declare(ctx, term, true);
+                        continue;
+                    }
+                    while evidence.len() > begin { evidence.remove_last(); }
+                    if (checked != .missing) { return checked; }
+                }
+                _ start = evidence.len();
+                _ status = self.select(ctx, layouts, owner, goal, active, evidence);
+                if (status == .cycle || status == .ambiguous) { return status; }
+                if (status == .valid) {
+                    actual.declare(ctx, term, true);
+                    guard evidence.get(start + 2) is .symbol_ref(provider) else { return .missing; }
+                    if (!direct) { self.inherit_evidence(ctx, provider, trait_symbol, evidence); }
+                    _ group = self.groups.get(provider.index)$.some()$.get();
+                    guard group.projected(ctx, t) is .some(bindings) else { return .missing; }
+                    if (!actual.projections.inherit(ctx, bindings)) { return .missing; }
+                }
+            }
+        }
+        return .valid;
+    }
+
+    /// 延迟的负约束需要在具体调用模块重新检查，私有扩展不会进入类型的固有能力表。
+    @life()
+    public ir.Attribute?@Issue deferred_check(
+        self, ir.Context& ctx, shapes.Table& layouts, Int owner, ir.Location site,
+        ir.Type t, constraints.Bounds required, constraints.Bounds&! actual, Bool direct = false
+    ) {
+        _ active! = list.ArrayList<Goal>();
+        _ evidence! = list.ArrayList<ir.Parameter>();
+        _ status = self.complete(ctx, layouts, owner, t, required, actual, active$.mut_ref(),
+            evidence$.mut_ref(), direct);
+        if (status == .ambiguous) { throw Issue(location = site, code = "ambiguous_call_overload"); }
+        if (status != .valid || !required.accepts(ctx, actual$.get())) {
+            throw Issue(location = site, code = "generic_constraint_not_satisfied");
+        }
+        if (!direct || evidence.empty()) { return null; }
+        return ctx.attribute(source.dialect(ctx), "implementations", evidence.slice());
+    }
+
+    Status validate(
+        self, ir.Context& ctx, shapes.Table& layouts, Int owner, generics.Instance binding, Bool deferred,
+        list.ArrayList<Goal>&! active, list.ArrayList<ir.Parameter>&! evidence
+    ) {
+        _ app = binding.application;
+        if (self.unresolved.has(app.declaration.index)) { return .cycle; }
+        _ clauses = self.equations.get(app.declaration.index);
+        if clauses is .some(set)
+            && (!set.accepts_constants(ctx, binding) || !satisfies(ctx, binding, set.types)) { return .missing; }
+        _ n = app.actuals(ctx).length;
+        _ extra = if clauses is .some(set) { set.bound_count(ctx) } else { 0 };
+        for Int i in 0..(n + extra) {
+            ir.Type t;
+            constraints.Bounds required!;
+            if (i < n) {
+                if ctx.arguments(app.declaration)[i + 1] is .attribute(_) { continue; }
+                guard ctx.arguments(app.declaration)[i + 1] is .symbol_ref(formal)
+                    && app.argument(ctx, i) is .type_ref(actual) else { return .missing; }
+                t = actual;
+                required = layouts.formals.bounds(ctx, formal);
+            } else {
+                (_ subject, _ terms) = clauses$.some().bound(ctx, i - n)$.some();
+                t = binding.result_type(ctx, subject);
+                required = terms;
+            }
+            if (required.dependent(ctx)) {
+                _ replacements! = list.ArrayList<ir.Replacement>();
+                binding.replacements(ctx, replacements$.mut_ref());
+                required.substitute(ctx, replacements.slice());
+            }
+            _ actual! = layouts.capabilities(ctx, t);
+            // Trait 方法的隐式 Self 由调用者提供。先把声明中的 Trait 形参换成该接收者的实参。
+            if i == 0 && i < n && ctx.arguments(app.declaration)[1] is .symbol_ref(formal)
+                && constraints.receiver_instance(ctx, formal, required) is .some(head)
+                && ctx.arguments(head)[0] is .symbol_ref(parent) {
+                _ projected! = actual.projections;
+                if actual.instance(ctx, parent) is .some(instance) {
+                    if (!projected.bind_instance(ctx, head, instance)) { return .missing; }
+                    evidence.append(.type_ref(t));
+                    evidence.append(.symbol_ref(parent));
+                    evidence.append(.attribute(instance));
+                } else if (constraints.includes_trait(ctx, actual.named, parent)) { return .ambiguous; }
+                required = required.projected(ctx, projected);
+            }
+            _ status = self.complete(ctx, layouts, owner, t, required, actual$.mut_ref(), active, evidence);
+            if (status != .valid) { return status; }
+            if (!required.accepts(ctx, actual) || !deferred && required.pending(ctx, t, actual)) { return .missing; }
+        }
+        return .valid;
+    }
+
+    /// 隐式协议操作没有实现时可以采用内建规则，候选歧义仍须报告。
+    @life()
+    public generics.Instance?@Issue protocol(
+        self, ir.Context& ctx, shapes.Table& layouts, Int owner, ir.Attribute? declaration,
+        ir.Type base, ir.Location loc
+    ) {
+        ir.Parameter[1] arguments = [.type_ref(base)];
+        guard declaration is .some(decl)
+            && generics.Instance.bind_args(ctx, decl, arguments[..]) is .some(raw) else { return null; }
+        return try self.check(ctx, layouts, owner, raw, loc, true) catch issue {
+            if (string.equal(issue.code, "generic_constraint_not_satisfied")) { return null; }
+            throw issue;
+        };
+    }
+
+    @life()
+    public generics.Instance@Issue check(
+        self, ir.Context& ctx, shapes.Table& layouts, Int owner,
+        generics.Instance binding, ir.Location site, Bool deferred
+    ) {
+        _ active! = list.ArrayList<Goal>();
+        _ evidence! = list.ArrayList<ir.Parameter>();
+        _ status = self.validate(ctx, layouts, owner, binding, deferred, active$.mut_ref(), evidence$.mut_ref());
+        if (status == .ambiguous) { throw Issue(location = site, code = "ambiguous_call_overload"); }
+        if (status != .valid) { throw Issue(location = site, code = "generic_constraint_not_satisfied"); }
+        return binding.with_implementations(ctx, evidence.slice());
+    }
+}
+
+/// 关联类型未必出现在接收者的类型参数中。沿被调方的约束找出允许转发的实现。
+Void associated_choices(
+    ir.Context& ctx, Table& groups, constraints.Formals& formals, parametric.Application app,
+    generics.Instance binding, generics.Instance outer, list.ArrayList<ir.Parameter>&! choices
+) {
+    _ bound = binding.application;
+    for Int i in 0..bound.actuals(ctx).length {
+        guard bound.argument(ctx, i) is .type_ref(t) && app.argument(ctx, i) != bound.argument(ctx, i)
+            && ctx.arguments(app.declaration)[i + 1] is .symbol_ref(formal)
+            && formals.bounds(ctx, formal).named is .some(traits) else { continue; }
+        for arg in ctx.arguments(traits) {
+            _ parent = constraints.trait_symbol(ctx, arg)$.some();
+            ir.Symbol? scope! = binding.provider(ctx, t, parent);
+            if (scope == null) { scope = outer.provider(ctx, t, parent); }
+            if (scope == null) { scope = aggregate.nominal_symbol(ctx, t); }
+            if scope is .some(provider) { groups.inherit_evidence(ctx, provider, parent, choices); }
+        }
+    }
+}
+
+/// 调用点已选定的实现优先。只转发实参、嵌套参数及其关联项需要的实现。
+public parametric.Application substitute(
+    ir.Context& ctx, parametric.Application app, ir.Substitution&! mapping, parametric.Application outer,
+    Table&? groups = null, constraints.Formals&? formals = null
+) {
+    _ bound! = app.substitute(ctx, mapping);
+    if app.evidence is .some(local) { bound = bound.with_evidence(mapping.apply(ctx, local)); }
+    guard outer.evidence is .some(set) && bound.arguments != app.arguments else { return bound; }
+    _ binding = generics.Instance(application = bound);
+    _ items! = list.ArrayList<ir.Parameter>();
+    if bound.evidence is .some(selected) {
+        for item in ctx.arguments(selected) { items.add(item); }
+    }
+    _ choices! = list.ArrayList<ir.Parameter>();
+    if groups is .some(table) && formals is .some(parameters) {
+        associated_choices(ctx, table, parameters, app, binding, generics.Instance(application = outer),
+            choices$.mut_ref());
+    }
+    _ entries = ctx.arguments(set);
+    for Int i in 0..entries.length / 3 {
+        guard entries[3 * i] is .type_ref(t) && entries[3 * i + 1] is .symbol_ref(parent)
+            && entries[3 * i + 2] is .symbol_ref(_)
+            && binding.provider(ctx, t, parent) == null else { continue; }
+        Bool forwarded! = false;
+        for Int j in 0..choices.len() / 3 {
+            if choices.get(3 * j) == entries[3 * i] && choices.get(3 * j + 1) == entries[3 * i + 1]
+                && choices.get(3 * j + 2) == entries[3 * i + 2] { forwarded = true; break; }
+        }
+        for Int j in 0..bound.actuals(ctx).length {
+            if bound.argument(ctx, j) is .type_ref(actual) && app.argument(ctx, j) != bound.argument(ctx, j)
+                && params.contains_argument(ctx, actual, .type_ref(t)) {
+                forwarded = true;
+                break;
+            }
+        }
+        if (forwarded) { for Int k in 0..3 { items.add(entries[3 * i + k]); } }
+    }
+    return binding.with_implementations(ctx, items.slice()).application;
+}

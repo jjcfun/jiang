@@ -1,0 +1,1816 @@
+#doc(module)
+    Jiang 声明图保存绑定与函数头。按符号索引的可见性、重载链和函数声明可从图中重建。
+#end
+
+import ir;
+import std;
+import parametric;
+alias source = import "../../syntax/language.jiang";
+alias declarations = import "./declarations.jiang";
+alias ext = import "./extension_bindings.jiang";
+alias type_bindings = import "./type_bindings.jiang";
+alias constraints = import "../type_check/constraints.jiang";
+alias issues = import "../issues.jiang";
+alias nominal = import "./nominal_headers.jiang";
+alias headers = import "./headers.jiang";
+alias Header = headers.Header;
+alias small = import "../../../../support/small_vector.jiang";
+alias string = import "../../../../support/string.jiang";
+alias map = import "../../../../support/map.jiang";
+alias list = import "../../../../support/list.jiang";
+
+public enum HeaderChange: Copyable { unchanged, positions, signature }
+
+public enum Lookup: Copyable { missing, hidden, found(ir.Symbol symbol) }
+
+/// 待绑定的等式只在读取操作时解码，作用域由泛型声明确定。
+public struct Conditions: Copyable {
+    public ir.Attribute clauses;
+    public ir.Attribute declaration;
+    public ir.Symbol scope;
+    public ir.Location location;
+}
+
+Int verify_conditions(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    guard attrs.length == 2 && parametric.check_declaration(ctx, attrs[0]) == 0
+        && parametric.owner(ctx, attrs[0]) != null
+        && ctx.lookup_dialect<source.Language>() is .some(d) && source.valid_clauses(ctx, d, attrs[1]) else { return 1; }
+    for part in ctx.arguments(attrs[1]) {
+        if part is .attribute(term) && source.TypeEquation.decode(ctx, term) != null { return 0; }
+    }
+    return 2;
+}
+
+struct Binding: Copyable, Sendable {
+    Int owner;
+    Bool exported!;
+    Int? module_index!;
+    ir.Symbol? original = null;
+    ir.Symbol? overload! = null;
+    Bool namespace_member = false;
+    Bool has_members! = false;
+    Bool module_scope! = false;
+
+    ir.Attribute encode(self, ir.Context& ctx, ir.DialectId d, ir.Symbol symbol, ir.DialectId builtin) {
+        ir.Parameter[0] empty = [];
+        _ name = ctx.attribute(builtin, ctx.symbol_name(symbol), empty[..]);
+        ir.Parameter[9] args! = [.symbol_ref(symbol), .integer(self.owner), .integer(self.module_index ?? -1),
+            .integer(-1), .integer(-1), .integer(if self.exported { 1 } else { 0 }),
+            .integer(if self.namespace_member { 1 } else { 0 }), .integer(if self.has_members { 1 } else { 0 }),
+            .attribute(name)];
+        if self.original is .some(origin) { args[3] = .symbol_ref(origin); }
+        if self.overload is .some(next) { args[4] = .symbol_ref(next); }
+        return ctx.attribute(d, if self.module_scope { "module_scope" } else { "binding" }, args[..]);
+    }
+
+    (ir.Symbol, Binding)? decode(ir.Context& ctx, ir.DialectId d, ir.Attribute attr) {
+        _ args = ctx.arguments(attr);
+        _ anchor = string.equal(ctx.attribute_name(attr), "module_scope");
+        guard ctx.dialect_of(attr).index == d.index && (anchor || string.equal(ctx.attribute_name(attr), "binding"))
+            && args.length == 9 && args[8] is .attribute(name) && args[0] is .symbol_ref(symbol)
+            && string.equal(ctx.attribute_name(name), ctx.symbol_name(symbol))
+            && args[1] is .integer(owner) && owner >= 0
+            && args[2] is .integer(target) && target >= -1 && args[5] is .integer(exported)
+            && args[6] is .integer(member) && args[7] is .integer(container)
+            && exported >= 0 && exported <= 1 && member >= 0 && member <= 1 && container >= 0 && container <= 1
+            else { return null; }
+        ir.Symbol? original! = null;
+        ir.Symbol? overload! = null;
+        if args[3] is .symbol_ref(origin) { original = origin; }
+        else if (args[3] != ir.Parameter.integer(-1)) { return null; }
+        if args[4] is .symbol_ref(next) && next != symbol { overload = next; }
+        else if (args[4] != ir.Parameter.integer(-1)) { return null; }
+        if (anchor && (target <= 0 || original != null)) { return null; }
+        Int? module_id = if target >= 0 { target } else { null };
+        return (symbol, Binding(owner = owner, exported = exported == 1, module_index = module_id,
+            original = original, overload = overload, namespace_member = member == 1,
+            has_members = container == 1, module_scope = anchor));
+    }
+}
+
+ir.Attribute? binding_name(ir.Context& ctx, ir.Attribute[]& attrs) {
+    guard attrs.length > 0 && ctx.arguments(attrs[0]).length == 9
+        && ctx.arguments(attrs[0])[8] is .attribute(name) else { return null; }
+    return name;
+}
+
+Int verify_binding(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    if (attrs.length != 1 || Binding.decode(ctx, ctx.signature(op).dialect, attrs[0]) == null) { return 1; }
+    return 0;
+}
+
+Int verify_parameter(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    _ d = ctx.signature(op).dialect;
+    guard attrs.length >= 1 && attrs.length <= 3 && Binding.decode(ctx, d, attrs[0]) is .some(symbol, value)
+        && ctx.scope(symbol) != null && value.module_index == null && value.original == null
+        && value.overload == null && !value.exported else { return 1; }
+    if (attrs.length == 3 && !constraints.Formals.valid_slots(ctx, symbol, attrs[1], attrs[2])) { return 3; }
+    if (attrs.length == 2 && constraints.ConstantParameter.decode(ctx, symbol, attrs[1]) == null
+        && constraints.Bounds.decode(ctx, attrs[1]) == null) { return 2; }
+    return 0;
+}
+
+Int verify_header(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    _ d = ctx.signature(op).dialect;
+    guard attrs.length >= 3 && Binding.decode(ctx, d, attrs[0]) is .some(symbol, value)
+        && value.module_index == null && value.original == null else { return 1; }
+    _ loc = ir.Location(source = null, start = 0, length = 0);
+    if (Header.decode(ctx, d, symbol, value.owner, 0, loc, attrs[1..]) == null) { return 2; }
+    return 0;
+}
+
+Int verify_nominal(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    _ d = ctx.signature(op).dialect;
+    guard attrs.length >= 4 && Binding.decode(ctx, d, attrs[0]) is .some(symbol, value)
+        && value.module_index == null && value.original == null else { return 1; }
+    _ loc = ir.Location(source = null, start = 0, length = 0);
+    if (nominal.Header.decode(ctx, d, symbol, value.owner, loc, attrs[1..]) == null) { return 2; }
+    return 0;
+}
+
+/// 完整模块保留整数编号。选择性导入提供一个具名类型或限定命名空间。
+public struct Prelude: Copyable, Sendable {
+    public Int owner;
+    public ir.Attribute? only = null;
+    public Bool namespace = false;
+
+    public Bool accepts(self, ir.Context& ctx, UInt8[]& name) {
+        if (self.namespace) { return false; }
+        if self.only is .some(label) { return string.equal(ctx.attribute_name(label), name); }
+        return true;
+    }
+
+    ir.Parameter encode(self, ir.Context& ctx, ir.DialectId d) {
+        guard self.only is .some(label) else { return .integer(self.owner); }
+        ir.Parameter[2] args = [.integer(self.owner), .attribute(label)];
+        UInt8[]& kind = if self.namespace { "implicit_namespace" } else { "implicit_type" };
+        return .attribute(ctx.attribute(d, kind, args[..]));
+    }
+
+    Prelude? decode(ir.Context& ctx, ir.DialectId d, ir.Parameter arg) {
+        if arg is .integer(id) && id >= 0 { return Prelude(owner = id); }
+        guard arg is .attribute(attr) && ctx.dialect_of(attr).index == d.index else { return null; }
+        _ namespace = string.equal(ctx.attribute_name(attr), "implicit_namespace");
+        if (!namespace && !string.equal(ctx.attribute_name(attr), "implicit_type")) { return null; }
+        _ args = ctx.arguments(attr);
+        guard args.length == 2 && args[0] is .integer(id) && id >= 0 && args[1] is .attribute(label)
+            && ctx.arguments(label).length == 0 && ctx.attribute_name(label).length != 0 else { return null; }
+        return Prelude(owner = id, only = label, namespace = namespace);
+    }
+}
+
+Int verify_module(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    guard attrs.length == 1 && ctx.dialect_of(attrs[0]).index == ctx.signature(op).dialect.index
+        && string.equal(ctx.attribute_name(attrs[0]), "source_module") else { return 1; }
+    _ args = ctx.arguments(attrs[0]);
+    guard args.length == 3 && args[0] is .integer(id) && id >= 0 && args[1] is .integer(file)
+        && file >= 0 && args[2] is .integer(root) && root >= -1 else { return 1; }
+    return 0;
+}
+
+Int verify_root(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    if (attrs.length == 0) { return 0; }
+    guard attrs.length == 1 && ctx.dialect_of(attrs[0]).index == ctx.signature(op).dialect.index
+        && string.equal(ctx.attribute_name(attrs[0]), "prelude") else { return 1; }
+    _ args = ctx.arguments(attrs[0]);
+    if (args.length == 0) { return 1; }
+    for Int i in 0..args.length {
+        if (Prelude.decode(ctx, ctx.signature(op).dialect, args[i]) == null) { return 1; }
+        for Int j in 0..i { if (args[j] == args[i]) { return 1; } }
+    }
+    return 0;
+}
+
+struct Declarations: Movable, Sendable {
+    ir.Body graph!;
+    ir.DialectId builtin;
+    ir.AnalysisManager analyses! = ir.AnalysisManager();
+    ir.Block block;
+    ir.OperationName source_module;
+    ir.OperationName binding;
+    ir.OperationName function_header;
+    ir.OperationName vacant;
+    ir.OperationName vacant_import;
+    ir.OperationName vacant_edge;
+    ir.OperationName nominal_header;
+    ir.OperationName parameter;
+    ir.OperationName type_binding;
+    ir.OperationName vacant_type;
+    ir.OperationName extension_binding;
+    ir.OperationName condition_request;
+    ir.OperationName conditions;
+
+    Declarations create(ir.Context& ctx) {
+        _ d = source.dialect(ctx);
+        ir.Type[0] empty = [];
+        ir.SymbolName named = binding_name;
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> check_root = verify_root;
+        _ root = ctx.intern_operation(d, "bindings", .effectful, empty[..], empty[..], 1, 0, .graph,
+            verifier = check_root, symbol_table = true)$.some();
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> file = verify_module;
+        _ module = ctx.intern_operation(d, "source_module", .effectful, empty[..], empty[..], verifier = file)$.some();
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> check = verify_binding;
+        _ binding = ctx.intern_operation(d, "symbol_binding", .effectful, empty[..], empty[..], 1, 0, .graph,
+            verifier = check, symbol_table = true, symbol_name = named)$.some();
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> validate = verify_header;
+        _ function = ctx.intern_operation(d, "function_header", .effectful, empty[..], empty[..], 1, 0, .graph,
+            verifier = validate, symbol_table = true, symbol_name = named)$.some();
+        _ vacant = ctx.intern_operation(d, "vacant_scope", .effectful, empty[..], empty[..], 1, 0, .graph,
+            symbol_table = true)$.some();
+        _ vacant_import = ctx.intern_operation(d, "vacant_import", .effectful, empty[..], empty[..], 1, 0, .graph,
+            symbol_table = true)$.some();
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> formal = verify_parameter;
+        _ parameter = ctx.intern_operation(d, "parameter", .effectful, empty[..], empty[..], 1, 0, .graph,
+            verifier = formal, symbol_table = true, symbol_name = named)$.some();
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> check_type = verify_nominal;
+        _ header = ctx.intern_operation(d, "nominal_header", .effectful, empty[..], empty[..], 1, 0, .graph,
+            verifier = check_type, symbol_table = true, symbol_name = named)$.some();
+        _ graph! = ir.Body.create(ctx, root, ir.Location(source = null, start = 0, length = 0));
+        _ region = graph.region(graph.root(), 0);
+        _ block = graph.add_block(region, empty[..]);
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> verify = verify_conditions;
+        _ request = ctx.intern_operation(d, "condition_request", .effectful, empty[..], empty[..],
+            verifier = verify)$.some();
+        return Declarations(condition_request = request, graph = graph, block = block,
+            builtin = ctx.dialect(0, "builtin"),
+            source_module = module, binding = binding, function_header = function, vacant = vacant,
+            vacant_edge = ctx.intern_operation(d, "vacant_import_edge", .effectful, empty[..], empty[..])$.some(),
+            vacant_import = vacant_import, nominal_header = header, parameter = parameter,
+            type_binding = type_bindings.define(ctx, d),
+            vacant_type = ctx.intern_operation(d, "vacant_type_binding", .effectful, empty[..], empty[..])$.some(),
+            extension_binding = ext.define(ctx, d, "extension_binding"),
+            conditions = ext.define(ctx, d, "generic_conditions"));
+    }
+
+    ir.Block? scope(self, list.ArrayList<Slot?>& bindings, ir.Symbol? parent) {
+        guard parent is .some(symbol) else { return self.block; }
+        guard symbol.index < bindings.len() && bindings.get(symbol.index) is .some(slot) else { return null; }
+        return self.graph.entry(self.graph.region(self.graph.operation(slot.operation), 0));
+    }
+
+    Void publish(Self&! self, ir.Context& ctx, ir.Block scope) {
+        assert(self.analyses.tables.duplicate(ctx, self.graph$.ref(), scope) == null);
+    }
+
+    /// 匿名操作也会改变块尾。追加事实后同步推进作用域索引的读取位置。
+    ir.Operation append_fact(
+        Self&! self, ir.Context& ctx, ir.OperationName kind, ir.Location loc, ir.Attribute[]& attrs
+    ) {
+        ir.Value[0] empty = [];
+        _ op = self.graph.append(ctx, self.block, kind, empty[..], loc, attrs);
+        self.publish(ctx, self.block);
+        return op;
+    }
+
+    ir.Operation append(
+        Self&! self, ir.Context& ctx, list.ArrayList<Slot?>& bindings, ir.Symbol symbol,
+        ir.OperationName kind, ir.Location loc, ir.Attribute[]& attrs
+    ) {
+        _ block = self.scope(bindings, ctx.scope(symbol))$.some();
+        _ op = self.write(ctx, block, null, kind, loc, attrs);
+        self.publish(ctx, block);
+        return op;
+    }
+
+    /// 批量修改期间只写入图。全部名字就绪后，调用者统一发布受影响的作用域。
+    ir.Operation write(
+        Self&! self, ir.Context& ctx, ir.Block block, ir.Operation? slot, ir.OperationName kind,
+        ir.Location loc, ir.Attribute[]& attrs
+    ) {
+        if slot is .some(op) {
+            if (self.graph.parent_block(op) != block) { assert(self.graph.move_declaration(ctx, op, block)); }
+            assert(self.graph.refine(ctx, op, kind, attrs));
+            self.graph.set_location(op, loc);
+            return op;
+        }
+        ir.Value[0] none = [];
+        _ op = self.graph.append(ctx, block, kind, none[..], loc, attrs);
+        ir.Type[0] empty = [];
+        _ region = self.graph.region(op, 0);
+        self.graph.add_block(region, empty[..]);
+        return op;
+    }
+
+    /// 复用声明图中的导入槽。内容和位置都未变时保留原操作。
+    Void write_import(
+        Self&! self, ir.Context& ctx, ir.Operation? slot, Import? next
+    ) {
+        if next is .some(item) {
+            _ kind = self.extension_binding;
+            _ fact = ext.Fact.edge(item.owner, item.target, item.binding.exported, item.binding.flatten(ctx));
+            ir.Attribute[1] attrs = [ext.encode(ctx, ctx.signature(kind).dialect, fact)$.some()];
+            if slot is .some(op) {
+                _ loc = self.graph.location(op);
+                if (self.graph.name(op) == kind && self.graph.attrs(op)[0] == attrs[0]
+                    && loc.source == item.binding.location.source && loc.start == item.binding.location.start
+                    && loc.length == item.binding.location.length) { return; }
+                assert(self.graph.refine(ctx, op, kind, attrs[..]));
+                self.graph.set_location(op, item.binding.location);
+            } else {
+                ir.Value[0] empty = [];
+                self.graph.append(ctx, self.block, kind, empty[..], item.binding.location, attrs[..]);
+            }
+        } else {
+            if (self.graph.name(slot$.some()) == self.vacant_edge) { return; }
+            ir.Attribute[0] empty = [];
+            assert(self.graph.refine(ctx, slot$.some(), self.vacant_edge, empty[..]));
+        }
+    }
+
+    /// 修改绑定或泛型元数据时保留相同的操作、位置和声明属性。
+    Void replace(Self&! self, ir.Context& ctx, ir.Operation op, Int index, ir.Attribute attr) {
+        _ attrs! = small.SmallVector<ir.Attribute>();
+        for part in self.graph.attrs(op) { attrs.add(part); }
+        attrs.set(index, attr);
+        _ name = self.graph.name(op);
+        assert(self.graph.refine(ctx, op, name, attrs.slice()));
+    }
+
+    Bool valid_targets(self, ir.Context& ctx, list.ArrayList<Slot?>& bindings, Int owner, ir.Attribute slots) {
+        _ items = ctx.arguments(slots);
+        for Int i in 0..items.length / 2 {
+            if (items[2 * i] == items[2 * i + 1]) { continue; }
+            guard items[2 * i + 1] is .type_ref(t) && parametric.parameter_symbol(ctx, t) is .some(symbol)
+                && symbol.index < bindings.len() && bindings.get(symbol.index) is .some(target)
+                && target.value.owner == owner else { return false; }
+            _ op = self.graph.operation(target.operation);
+            if (self.graph.name(op) != self.parameter) { return false; }
+            _ attrs = self.graph.attrs(op);
+            if (attrs.length > 1 && constraints.ConstantParameter.decode(ctx, symbol, attrs[1]) != null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    Slot store(
+        Self&! self, ir.Context& ctx, list.ArrayList<Slot?>& bindings, ir.Symbol symbol, Binding value, Int? source
+    ) {
+        _ old = bindings.get(symbol.index);
+        _ d = ctx.signature(self.binding).dialect;
+        ir.Attribute[1] attrs = [value.encode(ctx, d, symbol, self.builtin)];
+        ir.Operation op;
+        if old is .some(slot) {
+            op = self.graph.operation(slot.operation);
+            self.replace(ctx, op, 0, attrs[0]);
+        } else {
+            _ loc = ir.Location(source = source, start = 0, length = 0);
+            op = self.append(ctx, bindings, symbol, self.binding, loc, attrs[..]);
+        }
+        _ decoded = Binding.decode(ctx, d, self.graph.attrs(op)[0])$.some()[1];
+        _ secondary = if old is .some(prior) { prior.secondary } else { false };
+        _ index = if old is .some(prior) { prior.header } else { -1 };
+        return Slot(operation = op.index, value = decoded, secondary = secondary, header = index);
+    }
+}
+
+/// 操作编号和重载链的入边只属于索引。每条重载边只在前一项的操作中保存一次。
+struct Slot: Copyable, Sendable {
+    Int operation;
+    Binding value;
+    Bool secondary! = false;
+    Int header = -1;
+}
+
+/// 已由加载器解析到本会话某个模块的顶层导入。语句范围用于路径，名字范围用于可见性边。
+public struct Import: Copyable {
+    public Int owner;
+    public Int target;
+    public source.Alias binding;
+    public ir.Location site;
+
+    public Import? decode(ir.Context& ctx, Symbols& names, ir.Body& item, Int target) {
+        _ root = item.root();
+        _ site = item.location(root);
+        guard item.name(root) == source.alias_op(ctx) && names.module_at(site) is .some(owner)
+            && target >= 0 && target < names.scope_count()
+            && source.Alias.decode(ctx, item.attrs(root), site) is .some(binding)
+            && binding.importing() && binding.container == null else { return null; }
+        return Import(owner = owner, target = target, binding = binding, site = site);
+    }
+}
+
+/// 固定导入时只更新函数转发。单条编辑校验旧位置，整批编辑以当前可达文件为准。
+public enum ImportEdit: Copyable {
+    fixed,
+    single(Import? before),
+    batch,
+}
+
+/// 一次编辑只保留导入和转发的差异。新绑定通过预检后才能撤回旧名字。
+public struct ForwardEdits: Movable {
+    public type_bindings.Edits types! = type_bindings.Edits();
+    list.ArrayList<(Int, Int, Bool, Bool, ir.Location)> edges!
+        = list.ArrayList<(Int, Int, Bool, Bool, ir.Location)>();
+    list.ArrayList<ir.Symbol> existing! = list.ArrayList<ir.Symbol>();
+    list.ArrayList<ir.Operation> free! = list.ArrayList<ir.Operation>();
+    list.ArrayList<(ir.Symbol, Binding)> additions! = list.ArrayList<(ir.Symbol, Binding)>();
+    ir.Operation? edge_slot! = null;
+    list.ArrayList<ir.Operation> edge_slots! = list.ArrayList<ir.Operation>();
+
+    /// 具名导入和公开转发共同参与查重。只有具名导入拥有直接的模块绑定。
+    Bool named(Self&! self, ir.Context& ctx, Symbols& names, Import item) {
+        if (item.binding.flatten(ctx)) { return true; }
+        guard ctx.intern_symbol(names.import_scope(ctx, item.owner), ctx.attribute_name(item.binding.name))
+            is .some(symbol) else { return false; }
+        _ entry = Binding(owner = item.owner, exported = item.binding.exported, module_index = item.target);
+        self.additions.add((symbol, entry));
+        return true;
+    }
+
+    /// 新一轮的直接导入和函数共用同一次名字冲突检查。旧转发可以被直接声明替换。
+    public Bool replace_imports(
+        Self&! self, ir.Context& ctx, Symbols& names, Import[]& imports, map.WyHashMap<Int, Bool>&! removed
+    ) {
+        for symbol in self.existing.slice() { removed.set(names.original(symbol).index, true); }
+        for item in imports {
+            self.edges.add((item.owner, item.target, item.binding.exported, item.binding.flatten(ctx),
+                item.binding.location));
+            if (!self.named(ctx, names, item)) { return false; }
+        }
+        return true;
+    }
+
+    public Bool modules_changed(self, Symbols& names) {
+        for symbol in self.existing.slice() { if (names.module_of(symbol) != null) { return true; } }
+        for item in self.additions.slice() { if (item[1].module_index != null) { return true; } }
+        return false;
+    }
+
+    /// 保留转发所在作用域的名字。原函数签名不变时，别名本身仍可能改指其他模块。
+    public Void changed_names(self, ir.Context& ctx, declarations.Ops ops, list.ArrayList<ir.Attribute>&! keys) {
+        for symbol in self.existing.slice() { keys.add(ops.lookup_key(ctx, symbol)); }
+        for item in self.additions.slice() { keys.add(ops.lookup_key(ctx, item[0])); }
+    }
+
+    @life()
+    public Bool@issues.Issue plan(
+        Self&! self, ir.Context& ctx, Symbols& names, map.WyHashMap<Int, Bool>&! removed,
+        map.WyHashMap<Int, Int>& targets, Header[]& updates
+    ) {
+        // 固定导入编辑也要重新核对原有函数转发，模块别名仅在导入编辑时替换。
+        for symbol in self.existing.slice() {
+            _ origin = names.original(symbol);
+            if (names.header(origin) != null) { removed.set(origin.index, true); }
+        }
+        _ seen! = map.WyHashMap<Int, Int>();
+        _ queue! = list.ArrayList<Int>();
+        _ direct = self.additions.len();
+        for Int i in 0..direct {
+            _ symbol = self.additions.get(i)[0];
+            if (targets.has(symbol.index) || seen.has(symbol.index)) { return false; }
+            seen.set(symbol.index, i);
+        }
+        for Int i in 0..direct {
+            _ pair = self.additions.get(i);
+            if (pair[1].exported && !self.propagate(ctx, names, removed, targets, seen$.mut_ref(),
+                queue$.mut_ref(), pair[0], pair[1].owner, pair[1].module_index)) { return false; }
+        }
+        _ published! = map.WyHashMap<Int, Bool>();
+        for header in updates {
+            if (!header.exported()) { continue; }
+            _ head = header.family(ctx);
+            if (published.has(head.index)) { continue; }
+            published.set(head.index, true);
+            if (!self.propagate(ctx, names, removed, targets, seen$.mut_ref(),
+                queue$.mut_ref(), head, header.owner, null)) { return false; }
+        }
+        // 路径语法也能表示值别名。完整收集会先解析值，增量编辑不能把已知值误记成类型。
+        for query in self.types.queries.slice() {
+            _ path = ctx.arguments(query[0]);
+            guard path[0] is .integer(root) else { return false; }
+            if path.length == 3 && path[2] is .attribute(rhs) && source.TypeExpr.decode(ctx, rhs) != null {
+                continue;
+            }
+            Int owner! = root;
+            for Int i in 2..path.length {
+                guard path[i] is .attribute(part) else { return false; }
+                _ name = ctx.attribute_name(part);
+                guard ctx.intern_symbol(names.import_scope(ctx, owner), name) is .some(module) else { return false; }
+                if (i + 1 == path.length) {
+                    // 裸名字也能转发模块，如 alias relay = gate。
+                    guard ctx.intern_symbol(names.scope_at(owner), name) is .some(value) else { return false; }
+                    if (targets.has(value.index) || seen.has(value.index) || seen.has(module.index)) { return false; }
+                    break;
+                }
+                guard seen.get(module.index) is .some(slot)
+                    && self.additions.get(slot$.get())[1].module_index is .some(target) else { break; }
+                owner = target;
+            }
+        }
+        if self.types.forward(ctx, self.edges.slice()) is .some(issue) { throw issue; }
+        Int retained! = 0;
+        for Int i in 0..self.existing.len() {
+            _ symbol = self.existing.get(i);
+            if (!removed.has(names.original(symbol).index)) { continue; }
+            if seen.get(symbol.index) is .some(index) {
+                _ next = self.additions.get(index$.get())[1];
+                if ((next.original ?? symbol) == names.original(symbol) && next.exported == names.is_public(symbol)
+                    && next.module_index == names.module_of(symbol)) {
+                    seen.remove(symbol.index);
+                    continue;
+                }
+            }
+            self.existing.set(retained, symbol);
+            retained += 1;
+        }
+        self.existing.truncate(retained);
+        Int count! = 0;
+        for Int i in 0..self.additions.len() {
+            _ pair = self.additions.get(i);
+            if (!seen.has(pair[0].index)) { continue; }
+            self.additions.set(count, pair);
+            count += 1;
+        }
+        self.additions.truncate(count);
+        return true;
+    }
+
+    /// 同一来源只在首次可见或从私有升级到公开时传播，含环的导入图也会终止。
+    Bool propagate(
+        Self&! self, ir.Context& ctx, Symbols& names, map.WyHashMap<Int, Bool>& removed,
+        map.WyHashMap<Int, Int>& targets, map.WyHashMap<Int, Int>&! seen, list.ArrayList<Int>&! queue,
+        ir.Symbol origin, Int source_owner, Int? module_id
+    ) {
+        queue.clear();
+        queue.add(source_owner);
+        Int cursor! = 0;
+        while cursor < queue.len() {
+            _ target = queue.get(cursor);
+            cursor += 1;
+            for edge in self.edges.slice() {
+                _ owner = edge[0];
+                if (!edge[3] || edge[1] != target || owner == source_owner) { continue; }
+                ir.Symbol? parent = if module_id != null { names.import_scope(ctx, owner) }
+                    else { names.scope_at(owner) };
+                guard ctx.intern_symbol(parent, ctx.symbol_name(origin)) is .some(symbol) else { return false; }
+                if (targets.has(symbol.index)) { continue; }
+                if seen.get(symbol.index) is .some(found) {
+                    _ index = found$.get();
+                    _ prior = self.additions.get(index);
+                    if (prior[1].original == null) { continue; }
+                    if (prior[1].original != origin) { return false; }
+                    if (!edge[2] || prior[1].exported) { continue; }
+                    _ value! = prior[1];
+                    value.exported = true;
+                    self.additions.set(index, (symbol, value));
+                } else {
+                    if (names.primary(symbol, owner) && !removed.has(names.original(symbol).index)) {
+                        if (names.original(symbol) == symbol) { continue; }
+                        return false;
+                    }
+                    seen.set(symbol.index, self.additions.len());
+                    _ value = Binding(owner = owner, exported = edge[2], module_index = module_id, original = origin);
+                    self.additions.add((symbol, value));
+                }
+                if (edge[2]) { queue.add(owner); }
+            }
+        }
+        return true;
+    }
+}
+
+public struct Symbols: Movable, Sendable {
+    Declarations? declarations! = null;
+    headers.Functions functions! = headers.Functions();
+    list.ArrayList<Slot?> bindings! = list.ArrayList<Slot?>();
+    list.ArrayList<ir.Symbol?> scopes! = list.ArrayList<ir.Symbol?>();
+    list.ArrayList<Prelude> prelude! = list.ArrayList<Prelude>();
+    map.WyHashMap<Int, Int> owners! = map.WyHashMap<Int, Int>();
+    list.ArrayList<(Int, Int?, ir.Operation)> modules! = list.ArrayList<(Int, Int?, ir.Operation)>();
+
+    public init(self) { self.scopes.add(null); }
+
+    public Int scope_count(self) { return self.scopes.len(); }
+
+    /// 输出当前绑定图，保留模块、声明头和形参之间的符号关系。
+    public ir.Location? dump(self, ir.Context& ctx, std.StringBuilder&! text) {
+        if self.declarations is .some(ref _ unit) {
+            _ graph = unit.graph$.ref();
+            if ir.verify(ctx, graph) is .some(issue) { return issue.location; }
+            text.append(ir.format_body(ctx, graph).bytes());
+        }
+        return null;
+    }
+    public ir.Symbol? scope_at(self, Int id) { return self.scopes.get(id); }
+    /// 模块别名和值分属不同作用域，同一拼写的查找和编辑凭据也随父符号区分。
+    public ir.Symbol import_scope(self, ir.Context& ctx, Int owner) {
+        return ctx.intern_symbol(self.scope_at(owner), "<modules>")$.some();
+    }
+
+    public ir.Symbol ensure_import_scope(Self&! self, ir.Context& ctx, Int owner) {
+        _ parent = self.import_scope(ctx, owner);
+        if (self.binding(parent) == null) { self.bind(ctx, parent, owner, false); }
+        return parent;
+    }
+
+    public Int? prelude_module(self) { return if self.prelude.empty() { null } else { self.prelude.get(0).owner }; }
+    public Prelude[]& implicit_modules(self) { return self.prelude.slice(); }
+
+    /// 标准库可能先通过显式导入打开执行域文件，此时模块符号没有隐式模块的显示名。
+    public ir.Symbol? executor_types(self, ir.Context& ctx) {
+        for entry in self.prelude.slice() {
+            if entry.only == null && !entry.namespace
+                && self.in_module(ctx, entry.owner, "main_domain", true) is .found(_)
+                && self.in_module(ctx, entry.owner, "global_domain", true) is .found(_) {
+                return ctx.intern_symbol(self.scope_at(entry.owner), "<types>");
+            }
+        }
+        return null;
+    }
+
+    /// 同一文件的多个别名共享一个声明作用域。
+    public Void open_scope(Self&! self, ir.Context& ctx, ir.Symbol symbol) {
+        _ value! = self.binding(symbol)$.some();
+        assert(value.module_index == self.scopes.len() && value.original == null);
+        value.module_scope = true;
+        self.store(ctx, symbol, value);
+        self.scopes.add(symbol);
+    }
+
+    public Prelude? set_prelude(
+        Self&! self, ir.Context& ctx, Int id, ir.Attribute? only = null, Bool namespace = false
+    ) {
+        assert(id >= 0 && id < self.scopes.len());
+        self.ensure_graph(ctx);
+        guard self.declarations is .some(ref! unit) else { assert(false); return null; }
+        _ root = unit.graph.root();
+        _ op = unit.graph.name(root);
+        _ d = ctx.signature(op).dialect;
+        _ args! = small.SmallVector<ir.Parameter>();
+        for module in self.prelude.slice() {
+            if (module.owner == id && module.only == only && module.namespace == namespace) { return null; }
+            args.add(module.encode(ctx, d));
+        }
+        _ entry = Prelude(owner = id, only = only, namespace = namespace);
+        args.add(entry.encode(ctx, d));
+        ir.Attribute[1] attrs = [ctx.attribute(d, "prelude", args.slice())];
+        assert(unit.graph.refine(ctx, root, op, attrs[..]));
+        self.prelude.add(entry);
+        return entry;
+    }
+
+    /// 只有源码模块进入解析队列。清单等其他输入仍有独立的诊断位置。
+    public Int intern_module(Self&! self, ir.Context& ctx, Int file, Int? root = null) {
+        if self.owners.get(file) is .some(id) { return id$.get(); }
+        self.ensure_graph(ctx);
+        guard self.declarations is .some(ref! unit) else { assert(false); return -1; }
+        // 空文件也有模块身份。文件编号可能穿插清单，不能用作用域或首条声明的位置推断。
+        _ id = self.modules.len();
+        ir.Parameter[3] args = [.integer(id), .integer(file), .integer(root ?? -1)];
+        ir.Attribute[1] attrs = [ctx.attribute(ctx.signature(unit.source_module).dialect, "source_module", args[..])];
+        _ loc = ir.Location(source = file, start = 0, length = 0);
+        _ op = unit.append_fact(ctx, unit.source_module, loc, attrs[..]);
+        self.modules.add((file, root, op));
+        self.owners.set(file, id);
+        return id;
+    }
+
+    /// 包根属于源码模块事实。文件身份稳定，即使包清单改变了同一文件的归属。
+    public Void update_roots(Self&! self, ir.Context& ctx, Int?[]& roots) {
+        assert(roots.length == self.modules.len());
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
+        _ d = ctx.signature(unit.source_module).dialect;
+        for Int i in 0..roots.length {
+            _ prior = self.modules.get(i);
+            if (prior[1] == roots[i]) { continue; }
+            ir.Parameter[3] args = [.integer(i), .integer(prior[0]), .integer(roots[i] ?? -1)];
+            unit.replace(ctx, prior[2], 0, ctx.attribute(d, "source_module", args[..]));
+            self.modules.set(i, (prior[0], roots[i], prior[2]));
+        }
+    }
+
+    public Int? file_at(self, Int id) {
+        if (id < 0 || id >= self.modules.len()) { return null; }
+        return self.modules.get(id)[0];
+    }
+
+    public Int? package_root(self, Int id) {
+        if (id < 0 || id >= self.modules.len()) { return null; }
+        return self.modules.get(id)[1];
+    }
+
+    /// 公开接口沿模块别名继续遍历。值重载只取首项，转发保留目标符号身份。
+    public Void exported_values(self, ir.Context& ctx, Int owner, list.ArrayList<ir.Symbol>&! out) {
+        self.exported_bindings(ctx, owner, self.scope_at(owner), out);
+        self.exported_bindings(ctx, owner, self.import_scope(ctx, owner), out);
+    }
+
+    Void exported_bindings(self, ir.Context& ctx, Int owner, ir.Symbol? parent, list.ArrayList<ir.Symbol>&! out) {
+        guard self.declarations is .some(ref _ unit)
+            && unit.scope(self.bindings$.ref(), parent) is .some(block) else { return; }
+        _ cursor! = unit.graph.first(block);
+        while cursor is .some(op) {
+            cursor = unit.graph.next(op);
+            _ kind = unit.graph.name(op);
+            if (kind != unit.binding && kind != unit.function_header) { continue; }
+            guard ctx.arguments(unit.graph.attrs(op)[0])[0] is .symbol_ref(symbol)
+                && self.primary(symbol, owner) && self.exported(symbol) else { continue; }
+            out.add(self.original(symbol));
+        }
+    }
+
+    /// 按声明顺序枚举公开类型，保留导出名与实际目标。可达模块由调用方选择。
+    public Void exported_types(self, ir.Context& ctx, Fn<Void, Int, ir.Attribute, ir.Attribute> visit) {
+        guard self.declarations is .some(ref _ unit) else { return; }
+        _ cursor! = unit.graph.first(unit.block);
+        while cursor is .some(op) {
+            cursor = unit.graph.next(op);
+            if (unit.graph.name(op) != unit.type_binding) { continue; }
+            _ attrs = unit.graph.attrs(op);
+            guard type_bindings.export_site(ctx, unit.type_binding, attrs[0]) is .some(owner, name) else { continue; }
+            visit(owner, name, attrs[1]);
+        }
+    }
+
+    public Int? module_at(self, ir.Location loc) {
+        guard loc.source is .some(file) && self.owners.get(file) is .some(id) else { return null; }
+        return id$.get();
+    }
+
+    public Int owner_at(self, ir.Location loc) { return self.module_at(loc)$.some(); }
+
+    @life()
+    public Bool@issues.Issue bind_type(
+        Self&! self, ir.Context& ctx, type_bindings.Index&! index, Int owner, ir.Attribute name,
+        ir.Attribute key, Bool exported, ir.Location loc, ir.Symbol? member = null
+    ) {
+        self.ensure_graph(ctx);
+        guard self.declarations is .some(ref! unit) else { assert(false); return false; }
+        _ changed = try index.bind(ctx, unit.graph$.mut_ref(), unit.block, unit.type_binding,
+            owner, name, key, exported, loc, member) catch issue { throw issue; };
+        unit.publish(ctx, unit.block);
+        return changed;
+    }
+
+    public ir.Operation? record_extension(Self&! self, ir.Context& ctx, ext.Fact fact, ir.Location loc) {
+        self.ensure_graph(ctx);
+        guard self.declarations is .some(ref! unit) else { return null; }
+        _ op = if fact is .conditions(_, _) { unit.conditions } else { unit.extension_binding };
+        ir.Attribute[1] attrs = [ext.encode(ctx, ctx.signature(op).dialect, fact)$.some()];
+        return unit.append_fact(ctx, op, loc, attrs[..]);
+    }
+
+    public (ext.Fact, ir.Location)? extension(self, ir.Context& ctx, ir.Operation op) {
+        guard self.declarations is .some(ref _ unit) && op.owner == unit.graph.root().owner
+            && op.index >= 0 && op.index < unit.graph.operation_count()
+            && unit.graph.name(op) == unit.extension_binding
+            && ext.decode(ctx, unit.extension_binding, unit.graph.attrs(op)) is .some(fact) else { return null; }
+        return (fact, unit.graph.location(op));
+    }
+
+    /// 无需额外实现的约束也要记录完成，重试时只检查尚未完成的操作。
+    public Bool finish_bound(Self&! self, ir.Context& ctx, ir.Operation op, ext.Fact fact) {
+        guard self.extension(ctx, op) is .some(work, _) && work is .bound(provider, protocol, _, _)
+            && fact is .item_binding(p, q, _) && p == provider && q == protocol
+            && self.declarations is .some(ref! unit) else { return false; }
+        _ kind = unit.extension_binding;
+        ir.Attribute[1] attrs = [ext.encode(ctx, ctx.signature(kind).dialect, fact)$.some()];
+        return unit.graph.refine(ctx, op, kind, attrs[..]);
+    }
+
+    public ir.Operation? request_conditions(
+        Self&! self, ir.Context& ctx, ir.Attribute decl, ir.Attribute clauses, ir.Location loc
+    ) {
+        self.ensure_graph(ctx);
+        guard self.declarations is .some(ref! unit) else { return null; }
+        ir.Attribute[2] attrs = [decl, clauses];
+        return unit.append_fact(ctx, unit.condition_request, loc, attrs[..]);
+    }
+
+    public Conditions? conditions(self, ir.Context& ctx, ir.Operation op) {
+        guard self.declarations is .some(ref _ unit) && op.owner == unit.graph.root().owner
+            && op.index >= 0 && op.index < unit.graph.operation_count()
+            && unit.graph.name(op) == unit.condition_request else { return null; }
+        _ attrs = unit.graph.attrs(op);
+        guard attrs.length == 2 && parametric.owner(ctx, attrs[0]) is .some(scope) else { return null; }
+        return Conditions(declaration = attrs[0], clauses = attrs[1], scope = scope,
+            location = unit.graph.location(op));
+    }
+
+    public Bool finish_conditions(Self&! self, ir.Context& ctx, ir.Operation op, ext.Fact fact) {
+        guard fact is .conditions(key, tests) && self.conditions(ctx, op) is .some(work)
+            && work.declaration == key && self.declarations is .some(ref! unit) else { return false; }
+        ir.Attribute[1] attrs = [tests.encode(ctx, ctx.signature(unit.conditions).dialect, key)];
+        return unit.graph.refine(ctx, op, unit.conditions, attrs[..]);
+    }
+
+    public Bool extension_facts(self, ir.Context& ctx, list.ArrayList<ext.Fact>&! facts) {
+        _ pending! = list.ArrayList<ir.Operation>();
+        _ targets! = list.ArrayList<ir.Operation>();
+        _ bounds! = list.ArrayList<ir.Operation>();
+        return self.extension_facts(ctx, facts, pending$.mut_ref(), targets$.mut_ref(), bounds$.mut_ref())
+            && pending.empty() && bounds.empty();
+    }
+
+    public Bool extension_facts(
+        self, ir.Context& ctx, list.ArrayList<ext.Fact>&! facts, list.ArrayList<ir.Operation>&! pending,
+        list.ArrayList<ir.Operation>&! targets, list.ArrayList<ir.Operation>&! bounds
+    ) {
+        guard self.declarations is .some(ref _ unit) else { return true; }
+        _ cursor! = unit.graph.first(unit.block);
+        while cursor is .some(op) {
+            cursor = unit.graph.next(op);
+            _ kind = unit.graph.name(op);
+            if (kind == unit.condition_request) {
+                if (ctx.validate(kind, unit.graph.attrs(op)) != 0) { return false; }
+                pending.add(op);
+                continue;
+            }
+            if (kind != unit.extension_binding && kind != unit.conditions) { continue; }
+            guard ext.decode(ctx, kind, unit.graph.attrs(op)) is .some(fact) else { return false; }
+            if fact is .target(_, _, _, _, _, _, _) { targets.add(op); }
+            else if fact is .bound(_, _, _, _) { bounds.add(op); }
+            else { facts.add(fact); }
+        }
+        return true;
+    }
+
+    public Bool restore_types(self, ir.Context& ctx, type_bindings.Index&! index) {
+        for Int i in 0..self.scope_count() { index.add_scope(); }
+        guard self.declarations is .some(ref _ unit) else { return true; }
+        return index.read_bindings(ctx, unit.graph$.ref(), unit.block, unit.type_binding);
+    }
+
+    Void ensure_graph(Self&! self, ir.Context& ctx) {
+        if (!(self.declarations is .some(_))) { self.declarations = Declarations.create(ctx); }
+    }
+
+    /// 仅源码声明占用绑定槽位。更新先写回操作，再从已发布的属性刷新索引。
+    Void insert(Self&! self, ir.Context& ctx, ir.Symbol symbol, Binding value) {
+        self.ensure_graph(ctx);
+        while self.bindings.len() <= symbol.index { self.bindings.add(null); }
+        assert(self.bindings.get(symbol.index) == null);
+        self.store(ctx, symbol, value);
+    }
+
+    Void store(Self&! self, ir.Context& ctx, ir.Symbol symbol, Binding value) {
+        _ source = self.file_at(value.owner);
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
+        _ decoded = unit.store(ctx, self.bindings$.ref(), symbol, value, source);
+        self.bindings.set(symbol.index, decoded);
+    }
+
+    /// 模块和包入口、可见性、别名及重载关系均由绑定图恢复。
+    public constraints.Formals? rebuild(Self&! self, ir.Context& ctx) {
+        _ types! = list.ArrayList<nominal.Header>();
+        return self.rebuild(ctx, types$.mut_ref());
+    }
+
+    public constraints.Formals? rebuild(
+        Self&! self, ir.Context& ctx, list.ArrayList<nominal.Header>&! types
+    ) {
+        guard self.declarations is .some(ref! unit) else {
+            assert(self.bindings.empty());
+            return constraints.Formals();
+        }
+        _ analyses! = ir.AnalysisManager();
+        if (ir.verify_with(ctx, unit.graph$.ref(), analyses$.mut_ref()) != null) { return null; }
+        _ d = ctx.signature(unit.binding).dialect;
+        _ owners! = map.WyHashMap<Int, Int>();
+        _ modules! = list.ArrayList<(Int, Int?, ir.Operation)>();
+        _ fresh! = list.ArrayList<Slot?>();
+        _ parameters! = constraints.Formals();
+        _ functions! = headers.Functions();
+        _ scopes! = list.ArrayList<ir.Symbol?>();
+        scopes.add(null);
+        _ root = unit.graph.attrs(unit.graph.root());
+        list.ArrayList<Prelude> prelude! = list.ArrayList<Prelude>();
+        if (root.length == 1) {
+            for arg in ctx.arguments(root[0]) {
+                guard Prelude.decode(ctx, d, arg) is .some(entry) else { return null; }
+                prelude.add(entry);
+            }
+        }
+        Int anchors! = 0;
+        for Int i in 1..unit.graph.operation_count() {
+            _ op = unit.graph.operation(i);
+            if (unit.graph.name(op) == unit.type_binding || unit.graph.name(op) == unit.vacant_type) { continue; }
+            _ attrs = unit.graph.attrs(op);
+            _ kind = unit.graph.name(op);
+            if (kind == unit.source_module) {
+                _ args = ctx.arguments(attrs[0]);
+                guard unit.graph.parent_block(op) == unit.block && args[0] is .integer(id)
+                    && id == modules.len() && args[1] is .integer(file) && !owners.has(file)
+                    && args[2] is .integer(package_file) else { return null; }
+                Int? package_root = if package_file < 0 { null } else { package_file };
+                modules.add((file, package_root, op));
+                owners.set(file, id);
+                continue;
+            }
+            if (kind == unit.vacant || kind == unit.vacant_import || kind == unit.vacant_edge
+                || kind == unit.extension_binding
+                || kind == unit.conditions || kind == unit.condition_request) {
+                continue;
+            }
+            _ function = kind == unit.function_header;
+            _ parameter = unit.graph.name(op) == unit.parameter;
+            _ named = unit.graph.name(op) == unit.nominal_header;
+            guard (function || named || parameter || unit.graph.name(op) == unit.binding)
+                && Binding.decode(ctx, d, attrs[0]) is .some(symbol, value) else { return null; }
+            while fresh.len() <= symbol.index { fresh.add(null); }
+            if (fresh.get(symbol.index) != null) { return null; }
+            if (parameter && attrs.length > 1) {
+                if (!parameters.record(ctx, symbol, attrs[1])) { return null; }
+                if (attrs.length == 3) {
+                    parameters.index_slots(symbol, constraints.Associated.decode(ctx, attrs[2])$.some());
+                }
+            }
+            if (named) {
+                guard nominal.Header.decode(ctx, d, symbol, value.owner, unit.graph.location(op), attrs[1..])
+                    is .some(header) else { return null; }
+                types.add(header);
+            }
+            _ index = if function { functions.items.len() } else { -1 };
+            if (function) {
+                guard Header.decode(ctx, d, symbol, value.owner, index, unit.graph.location(op), attrs[1..])
+                    is .some(header) else { return null; }
+                if (functions.add(ctx, header) != null) { return null; }
+            }
+            fresh.set(symbol.index, Slot(operation = op.index, value = value, header = index));
+            if value.module_scope && value.module_index is .some(id) {
+                if (id >= unit.graph.operation_count()) { return null; }
+                while scopes.len() <= id { scopes.add(null); }
+                if (scopes.get(id) != null) { return null; }
+                scopes.set(id, symbol);
+                anchors += 1;
+            }
+        }
+        for Int i in 0..fresh.len() {
+            guard fresh.get(i) is .some(slot) else { continue; }
+            // 移入另一个模块的函数可能早于该模块分配。收齐所有绑定后再核对父作用域和投影目标。
+            _ op = unit.graph.operation(slot.operation);
+            _ scope = ctx.scope(ir.Symbol(index = i));
+            if (unit.scope(fresh$.ref(), scope) != unit.graph.parent_block(op)) { return null; }
+            if unit.graph.name(op) == unit.parameter && unit.graph.attrs(op).length == 3
+                && !unit.valid_targets(ctx, fresh$.ref(), slot.value.owner, unit.graph.attrs(op)[2]) { return null; }
+            if slot.value.original is .some(origin) {
+                if (origin.index >= fresh.len() || fresh.get(origin.index) == null) { return null; }
+            }
+            if slot.value.overload is .some(next) {
+                guard next.index < fresh.len() && fresh.get(next.index) is .some(target)
+                    && target.operation > slot.operation && !target.secondary else { return null; }
+                _ item! = target;
+                item.secondary = true;
+                fresh.set(next.index, item);
+            }
+        }
+        if (anchors + 1 != scopes.len()) { return null; }
+        for entry in prelude.slice() { if (entry.owner >= scopes.len()) { return null; } }
+        unit.analyses = analyses;
+        self.owners = owners;
+        self.modules = modules;
+        self.scopes = scopes;
+        self.prelude = prelude;
+        self.functions = functions;
+        self.bindings = fresh;
+        return parameters;
+    }
+
+    /// 仅在字段和载荷均未引用形参时，检查声明本身的成员签名。扩展不计入类型声明。
+    public Bool member_uses_type(self, ir.Context& ctx, ir.Symbol parameter) {
+        guard ctx.scope(parameter) is .some(parent) else { return false; }
+        _ name = source.spelling(ctx, ctx.symbol_name(parameter));
+        _ cursor! = self.functions.last(parent);
+        while cursor is .some(symbol) {
+            _ item = self.header(symbol)$.some();
+            if (item.uses_type(ctx, name)) { return true; }
+            cursor = item.previous;
+        }
+        return false;
+    }
+
+    /// 共享链接名的声明要依次校验 ABI。逆序交付，调度方从尾部移除已发布的声明。
+    public list.ArrayList<ir.Symbol> shared_links(self, ir.Context& ctx) {
+        _ ordered! = list.ArrayList<ir.Symbol>();
+        _ last! = map.WyHashMap<Int, ir.Symbol?>();
+        Int i! = self.functions.items.len();
+        while i > 0 {
+            i -= 1;
+            _ header = self.functions.items.ref_at(i);
+            guard header.link_name(ctx) is .some(name) else { continue; }
+            guard last.get(name.index) is .some(slot) else {
+                last.set(name.index, header.symbol);
+                continue;
+            }
+            if slot$.get() is .some(symbol) {
+                ordered.add(symbol);
+                last.set(name.index, null);
+            }
+            ordered.add(header.symbol);
+        }
+        return ordered;
+    }
+
+    /// 预检导入关系和普通函数。函数声明按顺序分配，转发操作单独复用空位。
+    public Bool editable_functions(
+        self, ir.Context& ctx, list.ArrayList<ir.Operation>&! slots, ForwardEdits&! forwards,
+        ImportEdit edit
+    ) {
+        guard self.declarations is .some(ref _ unit) && self.modules.len() == self.scopes.len()
+            && self.prelude.empty() else { return false; }
+        _ count = self.function_count();
+        _ d = ctx.signature(unit.binding).dialect;
+        _ replace_all = edit is .batch;
+        Import? prior! = null;
+        if edit is .single(item) { prior = item; }
+        Bool found! = false;
+        Bool named! = false;
+        for Int i in 1..unit.graph.operation_count() {
+            _ op = unit.graph.operation(i);
+            _ kind = unit.graph.name(op);
+            if (kind == unit.source_module) { continue; }
+            if (kind == unit.vacant_import) { forwards.free.add(op); continue; }
+            if (kind == unit.type_binding || kind == unit.vacant_type) {
+                if (!replace_all && kind == unit.type_binding) { return false; }
+                forwards.types.slots.add(op);
+                continue;
+            }
+            if (kind == unit.vacant_edge) {
+                if (replace_all) { forwards.edge_slots.add(op); }
+                else if (prior == null) { forwards.edge_slot = op; }
+                continue;
+            }
+            if (kind == unit.function_header || kind == unit.vacant) {
+                if ((slots.len() < count) != (kind == unit.function_header)) { return false; }
+                slots.add(op);
+                continue;
+            }
+            _ attrs = unit.graph.attrs(op);
+            if (kind == unit.extension_binding) {
+                guard ext.decode(ctx, kind, attrs) is .some(fact)
+                    && fact is .edge(owner, target, exported, flatten) else { return false; }
+                if (replace_all) { forwards.edge_slots.add(op); continue; }
+                _ loc = unit.graph.location(op);
+                if prior is .some(old) && old.owner == owner && old.target == target
+                    && old.binding.exported == exported && old.binding.flatten(ctx) == flatten
+                    && loc.source == old.binding.location.source && loc.start == old.binding.location.start
+                    && loc.length == old.binding.location.length {
+                    if (found) { return false; }
+                    forwards.edge_slot = op;
+                    found = true;
+                    continue;
+                }
+                forwards.edges.add((owner, target, exported, flatten, loc));
+                continue;
+            }
+            guard kind == unit.binding && Binding.decode(ctx, d, attrs[0]) is .some(symbol, value)
+                && !value.namespace_member else { return false; }
+            if value.original is .some(origin) {
+                if (self.header(origin) == null && self.module_of(origin) == null) { return false; }
+                forwards.existing.add(symbol);
+                continue;
+            }
+            if (value.module_index == null) {
+                if (symbol == self.import_scope(ctx, value.owner)) { continue; }
+                return false;
+            }
+            if (edit is .fixed || value.module_scope) { continue; }
+            forwards.existing.add(symbol);
+            if (replace_all) { continue; }
+            if prior is .some(old) && !old.binding.flatten(ctx) && old.owner == value.owner
+                && old.target == value.module_index && old.binding.exported == value.exported
+                && string.equal(ctx.attribute_name(old.binding.name), ctx.symbol_name(symbol)) {
+                named = true;
+                continue;
+            }
+            forwards.additions.add((symbol, value));
+        }
+        if prior is .some(old) && (!found || !old.binding.flatten(ctx) && !named) { return false; }
+        return slots.len() >= count;
+    }
+
+    public Void compare_types(
+        self, ir.Context& ctx, type_bindings.Edits&! edits, type_bindings.Index& index,
+        list.ArrayList<ir.Attribute>&! keys
+    ) {
+        guard self.declarations is .some(ref _ unit) else { assert(false); return; }
+        edits.compare(ctx, unit.graph$.ref(), unit.type_binding, index, keys);
+    }
+
+    public Header[]& function_headers(self) { return self.functions.items.slice(); }
+
+    public Bool plan_import(
+        self, ir.Context& ctx, ForwardEdits&! forwards, Import? prior, Import? next
+    ) {
+        _ slots! = list.ArrayList<ir.Operation>();
+        if (!self.editable_functions(ctx, slots$.mut_ref(), forwards, .single(prior))) {
+            return false;
+        }
+        if next is .some(item) {
+            forwards.edges.add((item.owner, item.target, item.binding.exported, item.binding.flatten(ctx),
+                item.binding.location));
+            if (!forwards.named(ctx, self, item)) { return false; }
+        }
+        _ removed! = map.WyHashMap<Int, Bool>();
+        for symbol in forwards.existing.slice() { removed.set(self.original(symbol).index, true); }
+        _ targets! = map.WyHashMap<Int, Int>();
+        for header in self.function_headers() { targets.set(header.symbol.index, header.index); }
+        return try forwards.plan(ctx, self, removed$.mut_ref(), targets$.ref(), self.function_headers())
+            catch issue { return false; };
+    }
+
+    public Void write_edge(Self&! self, ir.Context& ctx, Import? next, ForwardEdits&! forwards) {
+        _ dirty! = map.WyHashMap<Int, Bool>();
+        _ blocks! = list.ArrayList<ir.Block>();
+        self.withdraw(ctx, forwards, dirty$.mut_ref(), blocks$.mut_ref());
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
+        unit.write_import(ctx, forwards.edge_slot, next);
+        if (!dirty.has(unit.block.index)) { blocks.add(unit.block); dirty.set(unit.block.index, true); }
+        self.forward_updates(ctx, forwards, dirty$.mut_ref(), blocks$.mut_ref());
+    }
+
+    /// 只在预检整组通过后调用。先撤回旧符号，最后一次性刷新受影响的块。
+    public Void edit_functions(
+        Self&! self, ir.Context& ctx, ir.Operation[]& slots, Header[]& updates,
+        list.ArrayList<ir.Body&>& input, ForwardEdits&! forwards, Import[]&? imports,
+        map.WyHashMap<Int, ir.Symbol>& links, type_bindings.Index&! types, headers.Functions ordered
+    ) {
+        _ dirty! = map.WyHashMap<Int, Bool>();
+        _ blocks! = list.ArrayList<ir.Block>();
+        self.withdraw(ctx, forwards, dirty$.mut_ref(), blocks$.mut_ref());
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
+        if imports is .some(batch) {
+            _ count = forwards.edge_slots.len();
+            for Int i in 0..count {
+                Import? next = if i < batch.length { batch[i] } else { null };
+                unit.write_import(ctx, forwards.edge_slots.get(i), next);
+            }
+            if (count < batch.length) {
+                for Int i in count..batch.length { unit.write_import(ctx, null, batch[i]); }
+            }
+        }
+        if (forwards.types.rewrite) {
+            forwards.types.write(ctx, unit.graph$.mut_ref(), unit.block, unit.type_binding, unit.vacant_type, types);
+        }
+        if (imports != null && !dirty.has(unit.block.index)) {
+            dirty.set(unit.block.index, true);
+            blocks.add(unit.block);
+        }
+        list.ArrayList<Header>&! items = self.functions.items$.mut_ref();
+        for header in updates {
+            if (header.index < items.len()) { self.bindings.set(items.get(header.index).symbol.index, null); }
+        }
+        while items.len() > ordered.items.len() {
+            _ prior = items.remove_last();
+            self.bindings.set(prior.symbol.index, null);
+            _ op = slots[prior.index];
+            _ block = unit.graph.parent_block(op)$.some();
+            if (!dirty.has(block.index)) { dirty.set(block.index, true); blocks.add(block); }
+            ir.Attribute[0] empty = [];
+            assert(unit.graph.refine(ctx, op, unit.vacant, empty[..]));
+            unit.graph.set_location(op, ir.Location(source = null, start = 0, length = 0));
+        }
+        _ d = ctx.signature(unit.function_header).dialect;
+        for header in updates {
+            _ symbol = header.symbol;
+            _ item = input.get(header.input);
+            _ value = Binding(owner = header.owner, exported = header.exported(), module_index = null);
+            _ attrs = Self.function_attributes(ctx, unit.builtin, d, value, header, item.attrs(item.root()));
+            _ block = unit.scope(self.bindings$.ref(), ctx.scope(symbol))$.some();
+            if (!dirty.has(block.index)) { dirty.set(block.index, true); blocks.add(block); }
+            ir.Operation? slot = if header.index < slots.length { slots[header.index] } else { null };
+            if slot is .some(prior) {
+                _ old = unit.graph.parent_block(prior)$.some();
+                if (!dirty.has(old.index)) { dirty.set(old.index, true); blocks.add(old); }
+            }
+            _ op = unit.write(ctx, block, slot, unit.function_header, header.location, attrs.slice());
+            while self.bindings.len() <= symbol.index { self.bindings.add(null); }
+            self.bindings.set(symbol.index, Slot(operation = op.index, value = value, header = header.index));
+        }
+        self.functions = ordered;
+        // 链边只存于前项的声明操作。首项签名未变时也可能需要添加或断开后继。
+        for header in self.functions.items.slice() {
+            _ symbol = header.symbol;
+            _ slot = self.bindings.get(symbol.index)$.some();
+            ir.Symbol? next! = null;
+            if links.get(symbol.index) is .some(target) {
+                next = target$.get();
+                _ candidate! = self.bindings.get(target.index)$.some();
+                candidate.secondary = true;
+                self.bindings.set(target.index, candidate);
+            }
+            if (slot.value.overload == next) { continue; }
+            _ value! = slot.value;
+            value.overload = next;
+            _ op = unit.graph.operation(slot.operation);
+            _ linked = unit.store(ctx, self.bindings$.ref(), symbol, value, header.location.source);
+            self.bindings.set(symbol.index, linked);
+            _ block = unit.graph.parent_block(op)$.some();
+            if (!dirty.has(block.index)) { dirty.set(block.index, true); blocks.add(block); }
+        }
+        self.forward_updates(ctx, forwards, dirty$.mut_ref(), blocks$.mut_ref());
+    }
+
+    Void withdraw(
+        Self&! self, ir.Context& ctx, ForwardEdits&! forwards,
+        map.WyHashMap<Int, Bool>&! dirty, list.ArrayList<ir.Block>&! blocks
+    ) {
+        for pair in forwards.additions.slice() {
+            if (pair[1].module_index != null) { self.ensure_import_scope(ctx, pair[1].owner); }
+        }
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
+        for symbol in forwards.existing.slice() {
+            _ op = unit.graph.operation(self.bindings.get(symbol.index)$.some().operation);
+            self.bindings.set(symbol.index, null);
+            _ block = unit.graph.parent_block(op)$.some();
+            if (!dirty.has(block.index)) { dirty.set(block.index, true); blocks.add(block); }
+            ir.Attribute[0] empty = [];
+            assert(unit.graph.refine(ctx, op, unit.vacant_import, empty[..]));
+            forwards.free.add(op);
+        }
+    }
+
+    Void forward_updates(
+        Self&! self, ir.Context& ctx, ForwardEdits&! forwards,
+        map.WyHashMap<Int, Bool>&! dirty, list.ArrayList<ir.Block>&! blocks
+    ) {
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
+        _ d = ctx.signature(unit.binding).dialect;
+        for addition in forwards.additions.slice() {
+            _ symbol = addition[0];
+            _ value = addition[1];
+            _ block = unit.scope(self.bindings$.ref(), ctx.scope(symbol))$.some();
+            _ loc = ir.Location(source = self.modules.get(value.owner)[0], start = 0, length = 0);
+            ir.Attribute[1] attrs = [value.encode(ctx, d, symbol, unit.builtin)];
+            ir.Operation? slot = if forwards.free.empty() { null } else { forwards.free.remove_last() };
+            if slot is .some(prior) {
+                _ old = unit.graph.parent_block(prior)$.some();
+                if (!dirty.has(old.index)) { dirty.set(old.index, true); blocks.add(old); }
+            }
+            _ op = unit.write(ctx, block, slot, unit.binding, loc, attrs[..]);
+            if (!dirty.has(block.index)) { dirty.set(block.index, true); blocks.add(block); }
+            while self.bindings.len() <= symbol.index { self.bindings.add(null); }
+            self.bindings.set(symbol.index, Slot(operation = op.index, value = value));
+        }
+        for block in blocks.slice() { unit.publish(ctx, block); }
+    }
+
+    /// 供持有分析结果的调用者核对所属作用域与修订号。
+    public (ir.Block, Int)? scope_revision(self, Int owner) {
+        guard self.declarations is .some(ref _ unit) else { return null; }
+        _ block = unit.scope(self.bindings$.ref(), self.scope_at(owner))$.some();
+        return (block, unit.graph.revision(block));
+    }
+
+    public Int function_count(self) { return self.functions.items.len(); }
+
+    public ir.Symbol? last_requirement(self, ir.Symbol parent) { return self.functions.last(parent); }
+
+    /// 具体实例沿实例键读取原始声明。局部生成的函数没有独立的源码声明头。
+    @life(return: self)
+    public Header&? origin(self, ir.Context& ctx, ir.Symbol symbol) {
+        if parametric.Application.from_symbol(ctx, symbol) is .some(app)
+            && parametric.owner(ctx, app.declaration) is .some(owner) { return self.header(owner); }
+        return self.header(symbol);
+    }
+
+    /// 从当前绑定操作读取声明位置，已撤回的定义不再占有文档。
+    public ir.Location? declaration_site(self, ir.Symbol symbol) {
+        guard symbol.index < self.bindings.len() && self.bindings.get(symbol.index) is .some(slot)
+            && self.declarations is .some(ref _ unit) else { return null; }
+        return unit.graph.location(unit.graph.operation(slot.operation));
+    }
+
+    public Header&? header(self, ir.Symbol symbol) {
+        guard symbol.index < self.bindings.len() && self.bindings.get(symbol.index) is .some(slot)
+            && slot.header >= 0 else { return null; }
+        return self.functions.items.ref_at(slot.header);
+    }
+
+    public Void bind_parameter(
+        Self&! self, ir.Context& ctx, constraints.Formals&! formals, ir.Symbol symbol, Int owner, ir.Attribute? fact
+    ) {
+        self.insert_parameter(ctx, symbol, owner, fact);
+        if fact is .some(item) { assert(formals.record(ctx, symbol, item)); }
+    }
+
+    /// 关联类型和泛型形参在各自的声明作用域中提供类型身份。
+    public ir.Symbol? declare_parameter(
+        Self&! self, ir.Context& ctx, ir.Symbol parent, UInt8[]& name, Int owner
+    ) {
+        guard self.available(ctx, parent, name) is .some(symbol) else { return null; }
+        self.insert_parameter(ctx, symbol, owner, null);
+        return symbol;
+    }
+
+    Void insert_parameter(Self&! self, ir.Context& ctx, ir.Symbol symbol, Int owner, ir.Attribute? fact) {
+        self.ensure_graph(ctx);
+        _ loc = ir.Location(source = self.file_at(owner), start = 0, length = 0);
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
+        while self.bindings.len() <= symbol.index { self.bindings.add(null); }
+        assert(self.bindings.get(symbol.index) == null);
+        _ value = Binding(owner = owner, exported = false, module_index = null);
+        _ attr = value.encode(ctx, ctx.signature(unit.parameter).dialect, symbol, unit.builtin);
+        ir.Attribute[2] attrs = [attr, fact ?? attr];
+        _ count = if fact == null { 1 } else { 2 };
+        _ op = unit.append(ctx, self.bindings$.ref(), symbol, unit.parameter,
+            loc, attrs[..count]);
+        self.bindings.set(symbol.index, Slot(operation = op.index, value = value));
+    }
+
+    /// 形参名字先进入声明图，约束可引用同组中尚未求解的形参。
+    public ir.Symbol? parameter(self, ir.Context& ctx, ir.Symbol parent, UInt8[]& name) {
+        guard self.definition(ctx, parent, name) is .some(symbol)
+            && self.bindings.get(symbol.index) is .some(slot) && self.declarations is .some(ref _ unit)
+            && unit.graph.name(unit.graph.operation(slot.operation)) == unit.parameter else { return null; }
+        return symbol;
+    }
+
+    /// 沿用原形参操作，保留前向引用和声明位置。
+    public Void constrain(
+        Self&! self, ir.Context& ctx, constraints.Formals&! formals, ir.Symbol symbol, constraints.Bounds bounds
+    ) {
+        guard bounds.encode(ctx) is .some(fact) else { return; }
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
+        _ op = unit.graph.operation(self.bindings.get(symbol.index)$.some().operation);
+        assert(unit.graph.name(op) == unit.parameter && unit.graph.attrs(op).length == 1);
+        ir.Attribute[2] attrs = [unit.graph.attrs(op)[0], fact];
+        assert(unit.graph.refine(ctx, op, unit.parameter, attrs[..]));
+        assert(formals.record(ctx, symbol, fact));
+    }
+
+    /// 只为声明直接引入的槽创建源码绑定。后续按需展开的槽由解析图记录。
+    public Void declare_slots(
+        Self&! self, ir.Context& ctx, constraints.Formals& formals, ir.Symbol formal, constraints.Associated slots
+    ) {
+        guard slots.attribute() is .some(attr) else { return; }
+        _ owner = self.owner(formal);
+        _ pairs = ctx.arguments(attr);
+        for Int i in 0..pairs.length / 2 {
+            if (pairs[2 * i] == pairs[2 * i + 1]) { continue; }
+            guard pairs[2 * i + 1] is .type_ref(t) else { assert(false); return; }
+            _ slot = parametric.parameter_symbol(ctx, t)$.some();
+            self.insert_parameter(ctx, slot, owner, formals.bounds(ctx, slot).encode(ctx));
+        }
+    }
+
+    public Bool bind_projections(
+        Self&! self, ir.Context& ctx, constraints.Formals&! formals, ir.Symbol symbol, constraints.Associated slots
+    ) {
+        guard symbol.index < self.bindings.len() && self.bindings.get(symbol.index) is .some(binding)
+            && self.declarations is .some(ref! unit) else { return false; }
+        _ op = unit.graph.operation(binding.operation);
+        if (unit.graph.name(op) != unit.parameter) { return false; }
+        _ old = unit.graph.attrs(op);
+        guard old.length >= 2 && constraints.Bounds.decode(ctx, old[1]) != null else { return false; }
+        if old.length == 3 { return slots.attribute() == old[2]; }
+        if slots.attribute() is .some(attr) {
+            ir.Attribute[3] attrs = [old[0], old[1], attr];
+            if (!unit.valid_targets(ctx, self.bindings$.ref(), binding.value.owner, attr)
+                || !unit.graph.refine(ctx, op, unit.parameter, attrs[..])) { return false; }
+        }
+        formals.index_slots(symbol, slots);
+        return true;
+    }
+
+    public ir.Symbol? selected_entry(self) { return self.functions.selected_entry(); }
+
+    @life()
+    public issues.Issue? entry_issue(self) { return self.functions.entry_issue(); }
+
+    public Bool has_constructor(self, ir.Symbol parent) { return self.functions.constructors.has(parent.index); }
+
+    @life()
+    public issues.Issue? bind_function(Self&! self, ir.Context& ctx, Header header, ir.Attribute[]& syntax) {
+        self.ensure_graph(ctx);
+        guard self.declarations is .some(ref! unit) else { assert(false); return null; }
+        _ symbol = header.symbol;
+        while self.bindings.len() <= symbol.index { self.bindings.add(null); }
+        assert(self.bindings.get(symbol.index) == null && header.index == self.functions.items.len());
+        if self.functions.add(ctx, header) is .some(issue) { return issue; }
+        _ d = ctx.signature(unit.function_header).dialect;
+        _ value = Binding(owner = header.owner, exported = header.exported(), module_index = null);
+        _ attrs = Self.function_attributes(ctx, unit.builtin, d, value, header, syntax);
+        _ op = unit.append(ctx, self.bindings$.ref(), symbol, unit.function_header,
+            header.location, attrs.slice());
+        self.bindings.set(symbol.index, Slot(operation = op.index, value = value, header = header.index));
+        return null;
+    }
+
+    public Void complete_nominal(
+        Self&! self, ir.Context& ctx, ir.Symbol symbol, ir.Attribute? generic, constraints.Bounds traits
+    ) {
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
+        _ op = unit.graph.operation(self.bindings.get(symbol.index)$.some().operation);
+        assert(unit.graph.name(op) == unit.nominal_header);
+        _ old = unit.graph.attrs(op)[1];
+        _ enumeration = string.equal(ctx.attribute_name(old), "enum");
+        _ attr = nominal.Header.metadata(ctx, ctx.dialect_of(old), enumeration, generic, traits);
+        if (attr != old) { unit.replace(ctx, op, 1, attr); }
+    }
+
+    /// 声明依赖扫描和常量实参解析使用同一条路径。只有首段允许访问当前文件的私有绑定。
+    public Lookup constant_path(self, ir.Context& ctx, ir.Location site, ir.Attribute path) {
+        _ parts = ctx.arguments(path);
+        Int owner! = self.owner_at(site);
+        for Int i in 0..parts.length {
+            guard parts[i] is .attribute(label) else { return .missing; }
+            _ more = i + 1 < parts.length;
+            _ item = self.in_module(ctx, owner, ctx.attribute_name(label), i > 0, more);
+            guard item is .found(key) else { return item; }
+            if (!more) {
+                _ symbol = self.original(key);
+                if (self.constant_initializer(symbol)) { return .found(symbol); }
+                return .missing;
+            }
+            guard self.module_of(key) is .some(next) else { return .missing; }
+            owner = next;
+        }
+        return .missing;
+    }
+
+    public Bool constant_initializer(self, ir.Symbol symbol) {
+        guard self.header(symbol) is .some(header) else { return false; }
+        return header.method.evaluation == source.Evaluation.constant;
+    }
+
+    Void update_header(Self&! self, ir.Context& ctx, Header header) {
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
+        _ slot = self.bindings.get(header.symbol.index)$.some();
+        _ attr = header.metadata(ctx, ctx.signature(unit.function_header).dialect);
+        unit.replace(ctx, unit.graph.operation(slot.operation), 1, attr);
+        self.functions.items.set(slot.header, header);
+    }
+
+    small.SmallVector<ir.Attribute> function_attributes(
+        ir.Context& ctx, ir.DialectId builtin, ir.DialectId d, Binding value, Header header, ir.Attribute[]& syntax
+    ) {
+        _ attrs! = small.SmallVector<ir.Attribute>(syntax.length + 2);
+        attrs.add(value.encode(ctx, d, header.symbol, builtin));
+        attrs.add(header.metadata(ctx, d));
+        for item in syntax { attrs.add(item); }
+        return attrs;
+    }
+
+    /// 直接比较绑定操作中保存的语法属性。函数体不参与声明头比较。
+    public HeaderChange compare_header(self, ir.Context& ctx, ir.Symbol symbol, ir.Attribute[]& syntax) {
+        guard self.declarations is .some(ref _ unit) else { return .signature; }
+        _ slot = self.bindings.get(symbol.index)$.some();
+        _ stored = unit.graph.attrs(unit.graph.operation(slot.operation))[2..];
+        if (syntax.length != stored.length) { return .signature; }
+        HeaderChange change! = .unchanged;
+        for Int i in 0..stored.length {
+            if (stored[i] == syntax[i]) { continue; }
+            if (!ctx.same_except_offsets(stored[i], syntax[i])) { return .signature; }
+            change = .positions;
+        }
+        return change;
+    }
+
+    /// 改写全部声明后才发布作用域索引。按原位置取得的槽位不依赖改名顺序。
+    public Void revise_functions(Self&! self, ir.Context& ctx, headers.Change[]& changes) {
+        guard self.declarations is .some(ref! unit) else { assert(false); return; }
+        _ d = ctx.signature(unit.function_header).dialect;
+        _ moved! = list.ArrayList<(ir.Symbol, Slot)>();
+        for change in changes {
+            if (!change.signature && !change.location) { continue; }
+            _ slot = self.bindings.get(change.old.index)$.some();
+            _ op = unit.graph.operation(slot.operation);
+            _ header = change.next;
+            // 声明平移时参数名和类型路径的位置也随语法属性更新。
+            _ attrs = Self.function_attributes(ctx, unit.builtin, d, slot.value, header, change.syntax);
+            assert(unit.graph.refine(ctx, op, unit.function_header, attrs.slice()));
+            unit.graph.set_location(op, header.location);
+            self.functions.items.set(header.index, header);
+            if (change.old == header.symbol) { continue; }
+            self.bindings.set(change.old.index, null);
+            moved.add((header.symbol, slot));
+        }
+        for entry in moved.slice() {
+            while self.bindings.len() <= entry[0].index { self.bindings.add(null); }
+            self.bindings.set(entry[0].index, entry[1]);
+            _ block = unit.graph.parent_block(unit.graph.operation(entry[1].operation))$.some();
+            unit.publish(ctx, block);
+        }
+    }
+
+    public Void bind_generic(Self&! self, ir.Context& ctx, ir.Symbol symbol, ir.Attribute generic) {
+        _ header! = self.header(symbol)$.some()$.get();
+        assert(header.generic == null);
+        header.generic = generic;
+        self.update_header(ctx, header);
+    }
+
+    Binding? binding(self, ir.Symbol symbol) {
+        if (symbol.index >= self.bindings.len()) { return null; }
+        guard self.bindings.get(symbol.index) is .some(slot) else { return null; }
+        return slot.value;
+    }
+
+    /// 驻留表只能提供候选身份。当前声明图中没有绑定的名字仍可用于新声明。
+    public ir.Symbol? available(
+        self, ir.Context& ctx, ir.Symbol? scope, UInt8[]& name, ir.Attribute? identity = null
+    ) {
+        if (self.find(ctx, scope, name) != null) { return null; }
+        if (identity != null) { return ctx.derived_symbol(scope, name, identity); }
+        return ctx.intern_symbol(scope, name);
+    }
+
+    /// 声明操作决定名字是否存在。重载的后续项只能沿首项的重载链访问。
+    public ir.Symbol? definition(self, ir.Context& ctx, ir.Symbol? scope, UInt8[]& name) {
+        Int? owner = if scope is .some(symbol) { self.module_of(symbol) } else { 0 };
+        guard owner is .some(id) else { return self.direct(ctx, scope, name); }
+        if self.direct(ctx, self.scope_at(id), name) is .some(value) { return value; }
+        return self.direct(ctx, self.import_scope(ctx, id), name);
+    }
+
+    public ir.Symbol? direct(self, ir.Context& ctx, ir.Symbol? parent, UInt8[]& name) {
+        guard self.find(ctx, parent, name) is .some(symbol)
+            && !self.bindings.get(symbol.index)$.some().secondary else { return null; }
+        return symbol;
+    }
+
+    ir.Symbol? find(self, ir.Context& ctx, ir.Symbol? scope, UInt8[]& name) {
+        guard self.declarations is .some(ref _ unit)
+            && unit.scope(self.bindings$.ref(), scope) is .some(block) else { return null; }
+        guard ctx.interner().find_name(unit.builtin, name) is .some(key)
+            && unit.analyses.tables.prepared(unit.graph$.ref(), block, key) is .some(op)
+            && ctx.arguments(unit.graph.attrs(op)[0])[0] is .symbol_ref(symbol) else { return null; }
+        return symbol;
+    }
+
+    public Void bind(
+        Self&! self, ir.Context& ctx, ir.Symbol symbol, Int owner, Bool exported,
+        Int? module_index = null, Bool namespace_member = false
+    ) {
+        self.insert(ctx, symbol, Binding(owner = owner, exported = exported,
+            module_index = module_index, namespace_member = namespace_member));
+    }
+
+    /// 类型和函数可以同名。类型符号只提供名义身份，语言可见性由类型表和导入边决定。
+    public ir.Symbol? declare_type(
+        Self&! self, ir.Context& ctx, Int owner, ir.Attribute label, ir.Body&? item = null,
+        Bool enumeration = false, ir.Attribute? identity = null
+    ) {
+        _ parent = self.scopes.get(owner);
+        ir.Symbol scope!;
+        if self.definition(ctx, parent, "<types>") is .some(found) { scope = found; }
+        else {
+            scope = self.available(ctx, parent, "<types>")$.some();
+            self.bind(ctx, scope, owner, false);
+        }
+        _ parts = ctx.arguments(label);
+        ir.Attribute leaf! = label;
+        if (parts.length > 0) {
+            for Int i in 0..(parts.length - 1) {
+                guard parts[i] is .attribute(part)
+                    && self.definition(ctx, scope, ctx.attribute_name(part)) is .some(parent)
+                    else { return null; }
+                scope = parent;
+            }
+            guard parts[parts.length - 1] is .attribute(name) else { return null; }
+            leaf = name;
+        }
+        _ nested = parts.length > 0;
+        guard self.available(ctx, scope, ctx.attribute_name(leaf), identity = identity) is .some(symbol)
+            else { return null; }
+        guard item is .some(body) else {
+            self.bind(ctx, symbol, owner, false, namespace_member = nested);
+            return symbol;
+        }
+        self.ensure_graph(ctx);
+        guard self.declarations is .some(ref! unit) else { assert(false); return null; }
+        _ value = Binding(owner = owner, exported = false, module_index = null, namespace_member = nested);
+        _ d = ctx.signature(unit.nominal_header).dialect;
+        _ attrs! = small.SmallVector<ir.Attribute>();
+        attrs.add(value.encode(ctx, d, symbol, unit.builtin));
+        attrs.add(nominal.Header.metadata(ctx, d, enumeration, null, constraints.Bounds()));
+        for attr in body.attrs(body.root()) { attrs.add(attr); }
+        _ op = unit.append(ctx, self.bindings$.ref(), symbol, unit.nominal_header,
+            body.location(body.root()), attrs.slice());
+        while self.bindings.len() <= symbol.index { self.bindings.add(null); }
+        self.bindings.set(symbol.index, Slot(operation = op.index, value = value));
+        return symbol;
+    }
+
+    public ir.Symbol? container(self, ir.Context& ctx, Int owner, UInt8[]& name) {
+        guard self.definition(ctx, self.scopes.get(owner), "<types>") is .some(scope)
+            else { return null; }
+        return self.definition(ctx, scope, name);
+    }
+
+    /// 成员声明先占据类型作用域中的名字，再按依赖绑定到实际目标。
+    public Void note_member(Self&! self, ir.Context& ctx, ir.Symbol parent) {
+        _ entry! = self.binding(parent)$.some();
+        entry.has_members = true;
+        self.store(ctx, parent, entry);
+    }
+
+    public Bool has_members(self, ir.Symbol parent) { return self.binding(parent)$.some().has_members; }
+
+    public ir.Symbol? member(self, ir.Context& ctx, ir.Symbol parent, UInt8[]& name) {
+        // 枚举负载和泛型实例可以在索引完成后创建内部符号，不属于源码声明表。
+        guard self.definition(ctx, parent, name) is .some(symbol)
+            && self.binding(symbol) is .some(entry) && entry.namespace_member
+            else { return null; }
+        return symbol;
+    }
+
+    /// 同时返回匹配的最后一段，后续的调用、变体或值投影由调用方继续解析。
+    public (Lookup, Int) qualified_member(
+        self, ir.Context& ctx, Int owner, ir.Parameter[]& parts, Int start, Bool external, ir.Symbol? lexical = null
+    ) {
+        Lookup missing = .missing;
+        Lookup hidden = .hidden;
+        guard parts[start] is .attribute(label) else { return (missing, start); }
+        _ name = ctx.attribute_name(label);
+        ir.Symbol? local! = null;
+        _ current! = lexical;
+        // 首次导入的符号也是文件作用域的锚点。符号父链可跨文件，词法可见性止于当前模块。
+        _ boundary = self.scopes.get(owner);
+        while current is .some(scope) && scope != boundary {
+            local = self.member(ctx, scope, name);
+            if (local != null) { break; }
+            current = ctx.scope(scope);
+        }
+        _ base = if local != null { local } else { self.container(ctx, owner, name) };
+        guard base is .some(root) else { return (missing, start); }
+        _ parent! = root;
+        Int i! = start;
+        while i + 1 < parts.length && parts[i + 1] is .attribute(part)
+            && self.member(ctx, parent, ctx.attribute_name(part)) is .some(symbol) {
+            if (external && (!self.is_public(parent) || !self.is_public(symbol))) { return (hidden, i); }
+            parent = symbol;
+            i += 1;
+            if (self.module_of(parent) != null) { break; }
+        }
+        if (i == start && local == null) { return (missing, start); }
+        return (Lookup.found(parent), i);
+    }
+
+    public Void bind_module(Self&! self, ir.Context& ctx, ir.Symbol symbol, Int target) {
+        _ item! = self.binding(symbol)$.some();
+        assert(item.namespace_member && item.original == null && item.module_index == null);
+        item.module_index = target;
+        self.store(ctx, symbol, item);
+    }
+
+    public Void link_member(Self&! self, ir.Context& ctx, ir.Symbol symbol, ir.Symbol target) {
+        _ item = self.binding(symbol)$.some();
+        assert(item.namespace_member && item.original == null && item.module_index == null);
+        _ original = self.original(target);
+        _ module_index = self.module_of(original);
+        self.store(ctx, symbol, Binding(owner = item.owner, exported = item.exported,
+            module_index = module_index, original = original, namespace_member = true));
+    }
+
+    public Void forward(
+        Self&! self, ir.Context& ctx, ir.Symbol symbol, Int owner, Bool exported, ir.Symbol target,
+        Bool namespace_member = false
+    ) {
+        _ original = self.original(target);
+        _ module_index = self.module_of(original);
+        self.insert(ctx, symbol, Binding(owner = owner, exported = exported,
+            module_index = module_index, original = original, namespace_member = namespace_member));
+    }
+
+    public ir.Symbol original(self, ir.Symbol symbol) {
+        if self.binding(symbol) is .some(entry) && entry.original is .some(origin) { return origin; }
+        return symbol;
+    }
+
+    public Int? module_of(self, ir.Symbol symbol) {
+        if self.binding(symbol) is .some(entry) { return entry.module_index; }
+        return null;
+    }
+
+    /// 转发同时依赖本地名字和原声明。条件返回的命名空间与普通表达式使用相同的读取。
+    public ir.Symbol? record_binding(
+        self, ir.Context& ctx, declarations.Ops ops,
+        Int owner, ir.Attribute label, Bool qualifier, Bool external, Fn<Void, ir.RequestObservation>& observe
+    ) {
+        _ text = ctx.attribute_name(label);
+        ir.Symbol? scope = if qualifier { self.import_scope(ctx, owner) } else { self.scope_at(owner) };
+        _ symbol! = ctx.intern_symbol(scope, text)$.some();
+        if (!type_bindings.observe_lookup(ctx, ops.lookup_key(ctx, symbol), observe)) { return null; }
+        if (qualifier && self.module_of(symbol) == null) {
+            if !external && self.implicit_namespace(ctx, text) is .some(module) { symbol = module; }
+            else { symbol = ctx.intern_symbol(self.scope_at(owner), text)$.some(); }
+            if (!type_bindings.observe_lookup(ctx, ops.lookup_key(ctx, symbol), observe)) { return null; }
+        }
+        _ original = self.original(symbol);
+        if (original != symbol
+            && !type_bindings.observe_lookup(ctx, ops.lookup_key(ctx, original), observe)) { return null; }
+        return symbol;
+    }
+
+    public Lookup in_module(self, ir.Context& ctx, Int owner, UInt8[]& name, Bool external, Bool qualifier = false) {
+        Int? requester = if external { null } else { owner };
+        if (qualifier) {
+            _ found = self.lookup(ctx, self.import_scope(ctx, owner), name, requester);
+            if (!(found is .missing)) { return found; }
+            if !external && self.implicit_namespace(ctx, name) is .some(symbol) { return .found(symbol); }
+        }
+        _ local = self.lookup(ctx, self.scopes.get(owner), name, requester);
+        if !external && !qualifier && local is .missing && self.implicit_namespace(ctx, name) is .some(symbol) {
+            return .found(symbol);
+        }
+        return local;
+    }
+
+    /// 只有路径首段可以使用隐式模块，不能通过别的文件间接访问其隐式名字。
+    public ir.Symbol? implicit_namespace(self, ir.Context& ctx, UInt8[]& name) {
+        for entry in self.prelude.slice() {
+            if entry.namespace && entry.only is .some(label) && string.equal(ctx.attribute_name(label), name) {
+                return self.scope_at(entry.owner);
+            }
+        }
+        return null;
+    }
+
+    public Void append_overload(Self&! self, ir.Context& ctx, ir.Symbol tail, ir.Symbol symbol) {
+        // 驻留编号可跨版本复用。当前声明图中的操作顺序保证重载链无环。
+        assert(self.next(tail) == null && self.bindings.get(tail.index)$.some().operation
+            < self.bindings.get(symbol.index)$.some().operation);
+        _ previous! = self.binding(tail)$.some();
+        previous.overload = symbol;
+        self.store(ctx, tail, previous);
+        _ target! = self.bindings.get(symbol.index)$.some();
+        assert(!target.secondary);
+        target.secondary = true;
+        self.bindings.set(symbol.index, target);
+    }
+
+    public Void publish(Self&! self, ir.Context& ctx, ir.Symbol symbol) {
+        if (self.is_public(symbol)) { return; }
+        _ entry! = self.binding(symbol)$.some();
+        entry.exported = true;
+        self.store(ctx, symbol, entry);
+    }
+
+    /// 只有通过包入口的公开模块边可达的顶层名字，才构成包的导出面。
+    public Void exports(self, ir.Context& ctx, Int?[]& roots, list.ArrayList<ir.Symbol>&! result) {
+        list.ArrayList<Bool> visible! = list.ArrayList<Bool>(roots.length);
+        for Int i in 0..roots.length { visible.add(roots[i] == i); }
+        Bool changed! = true;
+        while changed {
+            changed = false;
+            for item in self.bindings.slice() {
+                guard item is .some(slot) else { continue; }
+                _ entry = slot.value;
+                guard entry.exported && entry.module_index is .some(next)
+                    && visible.get(entry.owner) && roots[entry.owner] == roots[next]
+                    && !visible.get(next) else { continue; }
+                visible.set(next, true);
+                changed = true;
+            }
+        }
+        for Int i in 0..self.bindings.len() {
+            guard self.bindings.get(i) is .some(slot) else { continue; }
+            _ entry = slot.value;
+            _ symbol = ir.Symbol(index = i);
+            if (!entry.exported || !visible.get(entry.owner)) { continue; }
+            ir.Symbol? parent = if entry.module_index != null { self.import_scope(ctx, entry.owner) }
+                else { self.scope_at(entry.owner) };
+            if (ctx.scope(symbol) == parent) { result.add(symbol); }
+        }
+    }
+
+    public Int count(self) { return self.bindings.len(); }
+    public Int owner(self, ir.Symbol symbol) { return self.binding(symbol)$.some().owner; }
+
+    public Bool primary(self, ir.Symbol symbol, Int owner) {
+        guard symbol.index < self.bindings.len() && self.bindings.get(symbol.index) is .some(slot)
+            else { return false; }
+        return slot.value.owner == owner && !slot.secondary;
+    }
+
+    public ir.Symbol? next(self, ir.Symbol symbol) {
+        if self.binding(symbol) is .some(entry) { return entry.overload; }
+        return null;
+    }
+
+    public Bool is_public(self, ir.Symbol symbol) {
+        guard self.binding(symbol) is .some(entry) else { return false; }
+        return entry.exported;
+    }
+
+    public Bool visible(self, ir.Symbol symbol, Int owner) {
+        guard self.binding(symbol) is .some(binding) else { return false; }
+        return binding.owner == owner || binding.exported;
+    }
+
+    /// 重载组通过原始名称导出。每次调用仍须逐一检查候选可见性。
+    public Bool exported(self, ir.Symbol first) {
+        ir.Symbol? cursor! = first;
+        while cursor is .some(symbol) {
+            guard self.binding(symbol) is .some(entry) else { return false; }
+            if (entry.exported) { return true; }
+            cursor = entry.overload;
+        }
+        return false;
+    }
+
+    /// 外部路径只允许公开声明。返回重载链首项，逐候选的权限在决议时再次检查。
+    public Lookup lookup(self, ir.Context& ctx, ir.Symbol? scope, UInt8[]& name, Int? requester) {
+        guard self.definition(ctx, scope, name) is .some(first) else { return .missing; }
+        ir.Symbol? cursor! = first;
+        while cursor is .some(symbol) {
+            guard self.binding(symbol) is .some(item) else { return .missing; }
+            if (item.exported || item.owner == requester) { return .found(self.original(first)); }
+            cursor = item.overload;
+        }
+        return .hidden;
+    }
+}

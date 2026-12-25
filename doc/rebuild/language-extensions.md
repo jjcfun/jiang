@@ -97,7 +97,7 @@
 `Builder<jiang.ParseTarget>`，返回本次生成的声明。它复用普通表达式解析，在交付根操作时
 由 [emit](../../src/compiler/ir/conversion.jiang) 检查 `Allows<D>`，核对根操作方言并验证整棵 IR。
 目前编译器内部仍可用 `Body` 构造子操作。该接口只供可信内建转换使用，尚未向用户包开放。
-包图从[求值后的包信息](../../src/compiler/dialect/jiang/frontend/package_info.jiang)读取根路径、包类型与依赖。
+包图从[求值后的包信息](../../src/compiler/dialect/jiang/sema/type_check/package_info.jiang)读取根路径、包类型与依赖。
 0.7 不接受生成器配置。
 
 ## 用户语法转换的位置

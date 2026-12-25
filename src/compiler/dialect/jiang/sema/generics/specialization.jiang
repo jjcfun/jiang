@@ -1,0 +1,1616 @@
+#doc(module)
+    泛型体按操作记录实例化所需的调用和查询。调用目标与目标布局由请求方提供，
+    常量读取和布局查询在实例副本中原地改写，保留原来的 SSA 使用链和源码位置。
+#end
+
+import ir;
+import loan_types;
+import parametric;
+import arith;
+import aggregate;
+import func;
+import mem;
+import place;
+alias string = import "../../../../support/string.jiang";
+alias inference = import "../type_check/inference.jiang";
+alias generics = import "./generics.jiang";
+alias params = import "./parameters.jiang";
+alias calls = import "../type_check/calls.jiang";
+alias captures = import "../type_check/captures.jiang";
+alias map = import "../../../../support/map.jiang";
+alias list = import "../../../../support/list.jiang";
+
+/// 模板内的结果读取引用同一会话中的独立 comptime 区域。实例化前不能作为普通常量下降。
+Int check_evaluation(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    _ sig = ctx.signature(op);
+    if (attrs.length != 1 || ctx.dialect_of(attrs[0]).index != sig.dialect.index
+        || !string.equal(ctx.attribute_name(attrs[0]), "request")) { return 1; }
+    _ args = ctx.arguments(attrs[0]);
+    guard args.length == 2 && args[0] is .integer(i) && i >= 0
+        && args[1] == ir.Parameter.type_ref(ctx.output(sig, 0)) else { return 2; }
+    return 0;
+}
+
+/// 只展开具有确定字段布局和纯数值叶节点的值。数组只需检查一次元素类型。
+public Bool materializable(ir.Context& ctx, ir.Type t) {
+    if (aggregate.valid_bits(ctx, t, 0)) { return true; }
+    if aggregate.ArrayType.decode(ctx, t) is .some(a) { return materializable(ctx, a.element); }
+    if (aggregate.sum_storage(ctx, t) != null) {
+        for item in ctx.arguments(t)[1..] {
+            guard item is .type_ref(payload) && materializable(ctx, payload) else { return false; }
+        }
+        return true;
+    }
+    guard aggregate.product_size(ctx, t) is .some(n) else { return false; }
+    for Int i in 0..n {
+        guard aggregate.element(ctx, t, i) is .some(field) && materializable(ctx, field) else { return false; }
+    }
+    return true;
+}
+
+public ir.Value read_evaluation(
+    ir.Context& ctx, ir.DialectId d, ir.Body&! body, ir.Block block, Int index, ir.Type t, ir.Location loc
+) {
+    ir.Type[0] inputs = [];
+    ir.Type[1] outputs = [t];
+    RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> check = check_evaluation;
+    _ op = ctx.intern_operation(d, "comptime_read", .pure, inputs[..], outputs[..], verifier = check)$.some();
+    ir.Parameter[2] request = [.integer(index), .type_ref(t)];
+    ir.Attribute[1] attrs = [ctx.attribute(d, "request", request[..])];
+    ir.Value[0] empty = [];
+    _ use = body.append(ctx, block, op, empty[..], loc, attrs[..]);
+    return body.result(use);
+}
+
+/// 绑定后才知道具体调用和控制流。等到所有权检查读完模板编号后再展开。
+public enum Expansion: Copyable {
+    equal(Bool direct, Bool unequal),
+    contiguous,
+    destroy,
+    box(Bool fields_only),
+}
+
+/// 原地析构裸指针指向的值、堆记录的字段或拥有切片的元素。存储释放始终是独立操作。
+public Void defer_destroy(
+    ir.Context& ctx, ir.DialectId d, ir.Body&! body, ir.Block block, ir.Value address, ir.Location loc
+) {
+    ir.Type[1] inputs = [body.type_of(address)];
+    ir.Type[0] outputs = [];
+    RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> check = check_destroy;
+    _ op = ctx.intern_operation(d, "destroy", .effectful, inputs[..], outputs[..], verifier = check)$.some();
+    ir.Value[1] args = [address];
+    body.append(ctx, block, op, args[..], loc);
+}
+
+Int check_destroy(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    if (attrs.length != 0) { return 1; }
+    _ address = ctx.input(ctx.signature(op), 0);
+    if (mem.Pointer.decode(ctx, address) != null) { return 0; }
+    _ d = ctx.dialect_of(address);
+    guard ctx.is_dialect(d, 0, "jiang.place") && place.element_type(ctx, d, address) is .some(t)
+        && (mem.Slice.owned(ctx, t) != null || mem.boxed(ctx, t) != null) else { return 1; }
+    return 0;
+}
+
+/// 比较的两个共享借用覆盖整个操作。直接比较允许用户方法，聚合内部保持结构比较。
+public ir.Value defer_equal(
+    ir.Context& ctx, ir.DialectId d, ir.Body&! body, ir.Block block, ir.Value[]& operands,
+    ir.Type flag, Bool direct, ir.Location loc, Bool unequal = false
+) {
+    ir.Type[2] inputs = [body.type_of(operands[0]), body.type_of(operands[1])];
+    ir.Type[1] outputs = [flag];
+    RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> check = check_equal;
+    _ op = ctx.intern_operation(d, "equal", .effectful, inputs[..], outputs[..], verifier = check)$.some();
+    ir.Parameter[2] mode = [.integer(if direct { 1 } else { 0 }), .integer(if unequal { 1 } else { 0 })];
+    ir.Attribute[1] attrs = [ctx.attribute(d, "dispatch", mode[..])];
+    return body.result(body.append(ctx, block, op, operands, loc, attrs[..]));
+}
+
+Int check_equal(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    _ sig = ctx.signature(op);
+    _ t = ctx.input(sig, 0);
+    if (t != ctx.input(sig, 1) || !ctx.is_dialect(ctx.dialect_of(t), 0, "jiang.ownership")
+        || !string.equal(ctx.type_name(t), "shared") || mem.element_type(ctx, t) == null
+        || ctx.output(sig, 0) != ctx.output(ctx.signature(ctx.prototype(op)), 0)) { return 1; }
+    if (attrs.length != 1 || ctx.dialect_of(attrs[0]).index != sig.dialect.index
+        || !string.equal(ctx.attribute_name(attrs[0]), "dispatch")) { return 2; }
+    _ args = ctx.arguments(attrs[0]);
+    guard args.length == 2 && args[0] is .integer(mode) && (mode == 0 || mode == 1)
+        && args[1] is .integer(ne) && (ne == 0 || ne == 1) else { return 3; }
+    return 0;
+}
+
+/// 尚未绑定的查询阻止编译期执行。普通调用可以在模板内直接求值。
+public Bool symbolic(ir.Context& ctx, ir.DialectId d, ir.Body& body) {
+    _ constant = ctx.lookup_operation(d, "const_read");
+    _ evaluation = ctx.lookup_operation(d, "comptime_read");
+    _ argument = ctx.lookup_operation(d, "default_argument");
+    _ check = ctx.lookup_operation(d, "check_index");
+    _ equal = ctx.lookup_operation(d, "equal");
+    _ table = ctx.lookup_operation(d, "method_table");
+    _ destroy = ctx.lookup_operation(d, "destroy");
+    for Int i in 1..body.operation_count() {
+        _ name = ctx.prototype(body.name(body.operation(i)));
+        if (name == constant || name == evaluation || name == check || name == equal
+            || name == argument || name == destroy || name == table || parametric.is_layout(ctx, name)) { return true; }
+    }
+    return false;
+}
+
+/// 读取点与独立区域共享结果类型，诊断保留读取点的位置。
+public struct Evaluation: Copyable {
+    public ir.Attribute query;
+    public Int region;
+    public ir.Type result;
+    public ir.Location location;
+}
+
+public enum Request: Copyable {
+    call(ir.Attribute signature, ir.Location location, calls.Layout layout),
+    reinfer(ir.Attribute signature, ir.Location location, ir.OperationName call),
+    address(ir.Attribute signature, ir.Type pointer),
+    table(ir.Attribute query, ir.Symbol requirement, ir.Type actual, Int operation, ir.Location location),
+    layout(parametric.Layout request),
+    constant(ir.Replacement replacement),
+    static_data(params.ConstArg value, ir.Location location),
+    evaluate(Evaluation request),
+    unbound(ir.Location location),
+}
+
+/// 同一符号借用类型共享替换。显式声明只允许同类句柄折叠，其他用途仍需复核。
+public struct BorrowGroup: Copyable {
+    public ir.Type loan;
+    Bool replaceable! = true;
+    // 解引用的结果位置仍保存完整的形参值，折叠时必须保留该类型。
+    public Bool reads_slot! = false;
+    public Bool declared! = false;
+    public Bool explicit_call! = false;
+    // 入口形参、回调签名和协议接收者都可以要求对裸切片进行借用。
+    public Bool signature_view! = false;
+    // 只有协议调用隐式取得的视图可以从按值传入的拥有者借出。
+    public Bool receiver_only! = true;
+    public Bool inferred_local! = false;
+    public Bool direct! = false;
+    public Bool projected! = false;
+    Int? first! = null;
+
+    /// 每次借用都由协议接收者引入，可以直接读取绑定后的视图。
+    public Bool receiver_view(self) {
+        return self.signature_view && self.receiver_only && self.replaceable && !self.reads_slot;
+    }
+}
+
+struct BorrowUser: Copyable {
+    ir.Operation call;
+    Int? direct_input;
+    Int? next;
+}
+
+/// 局部绑定读取共享视图，直接推导实参时保留已有句柄权限。
+struct BorrowBinding: Copyable {
+    ir.Value value;
+    Bool implicit_receiver = false;
+    Bool declared! = false;
+    Bool inferred_local! = false;
+}
+
+enum CallUse { inferred, declared, receiver }
+
+/// 快照保留操作和值的编号。仅保存无法从类型还原的声明和推导信息。
+public enum BorrowFact: Copyable, Sendable {
+    address(Int value),
+    direct(Int operation, ir.Type source),
+    local(Int value, Bool declared),
+    call(Int operation, Bool inferred),
+    // 同步入口和任务的尾随闭包只返回入口实际转发的借用，不返回环境地址。
+    capture_call(Int operation, Int environment, ir.Symbol entry, Int? callback),
+}
+
+/// 携带实例化时无法从类型还原的操作身份及声明依赖。每个嵌套区域有独立的编号空间。
+public struct DefinitionFacts: Movable, Sendable {
+    // 词法边界和声明顺序不能从控制流还原。与使用同一组值编号的借用事实一起移交。
+    public list.ArrayList<place.Scope> scopes! = list.ArrayList<place.Scope>();
+    public list.ArrayList<ir.Attribute> defaults! = list.ArrayList<ir.Attribute>();
+    public list.ArrayList<BorrowFact> borrows! = list.ArrayList<BorrowFact>();
+    public list.ArrayList<IndexedLoop> loops! = list.ArrayList<IndexedLoop>();
+
+    public Void record(Self&! self, ir.Attribute decl) { self.defaults.add(decl); }
+    public Void record(Self&! self, BorrowFact fact) { self.borrows.add(fact); }
+    public Void record(Self&! self, IndexedLoop loop) { self.loops.add(loop); }
+
+    public DefinitionFacts clone(self) {
+        _ copy! = DefinitionFacts();
+        for ref scope in self.scopes.slice() { copy.scopes.add(scope.clone()); }
+        for item in self.defaults.slice() { copy.defaults.add(item); }
+        for fact in self.borrows.slice() { copy.borrows.add(fact); }
+        for loop in self.loops.slice() { copy.loops.add(loop); }
+        return copy;
+    }
+}
+
+/// 降低源码时暂存推导和显式标注的区别。完成定义检查后只保留各组的使用条件。
+public struct BorrowUses: Movable {
+    map.WyHashMap<Int, BorrowBinding> bindings! = map.WyHashMap<Int, BorrowBinding>();
+    map.WyHashMap<Int, CallUse> calls! = map.WyHashMap<Int, CallUse>();
+
+    public Bool empty(self) { return self.bindings.empty(); }
+    public Void record(Self&! self, ir.Value value) { self.bindings.set(value.index, BorrowBinding(value = value)); }
+    public Void record_call(Self&! self, ir.Operation op, Bool inferred) {
+        self.calls.set(op.index, if inferred { CallUse.inferred } else { CallUse.declared });
+    }
+    public Void record_receiver(Self&! self, ir.Body& body, ir.Operation op) {
+        self.calls.set(op.index, .receiver);
+        // 协议显式调用和 for-in 合成调用共用这条路径。保留已登记的显式取址语义。
+        _ v = body.input(op, 0);
+        if !self.bindings.has(v.index) && body.definition(v) is .result(_, _)
+            && body.first_use(v) is .some(edge) && body.use_at(edge).next == null {
+            self.bindings.set(v.index, BorrowBinding(value = v, implicit_receiver = true));
+        }
+    }
+
+    /// 同一函数体内展开的默认表达式共享 SSA 编号，只接收该表达式新增的值与调用。
+    public Void include_default(
+        Self&! self, BorrowUses& nested, ir.Body& body, Int first_value, Int first_op
+    ) {
+        if (nested.empty()) { return; }
+        for Int i in first_value..body.value_count() {
+            if nested.bindings.get(i) is .some(item) && item.value == body.value(i) {
+                self.bindings.set(i, item$.get());
+            }
+        }
+        if (nested.calls.empty()) { return; }
+        for Int i in first_op..body.operation_count() {
+            if nested.calls.get(i) is .some(kind) { self.calls.set(i, kind$.get()); }
+        }
+    }
+
+    public Void bind(Self&! self, ir.Value value, Bool typed) {
+        guard self.bindings.get_mut(value.index) is .some(item) && item.value == value else { return; }
+        if (typed) { item.declared = true; }
+        else { item.inferred_local = true; }
+    }
+}
+
+/// 克隆保留操作编号。取址记录待绑定的源类型，解引用只需替换原操作。
+public struct BorrowSite: Copyable {
+    public Int operation;
+    public ir.Type? source;
+}
+
+/// 整条使用链只用于取址。source 是入口参数、捕获字段或上一次重借用的类型。
+public struct BorrowSlot: Copyable {
+    public ir.Value slot;
+    public ir.Type source;
+    public Int uses;
+}
+
+/// 显式 dealloc 在释放后立即消费同一位置，移动结果没有接收者。
+public Bool released_move(
+    ir.Context& ctx, ir.Body& body, ir.Operation move, ir.OperationName? take, ir.OperationName? free
+) {
+    guard ctx.prototype(body.name(move)) == take && body.first_use(body.result(move)) == null
+        && body.previous(move) is .some(release) && ctx.prototype(body.name(release)) == free else { return false; }
+    return body.input(release, 0) == body.input(move, 0);
+}
+
+/// 按同一组操作原型识别存储、移动及跨调用的转交。无存储方言的模板可以省略整组。
+public struct StorageOps: Copyable {
+    public place.LocalOps slots;
+    public mem.HeapOps heap;
+    public ir.OperationName take;
+    public ir.OperationName pack;
+    public ir.OperationName field;
+    public ir.OperationName ret;
+    public ir.OperationName indirect;
+
+    /// 字段只沿本函数管理的存储追溯。解引用和索引需要单独的来源证明。
+    Bool local_slot(self, ir.Context& ctx, ir.Body& body, ir.Value value) {
+        ir.Value v! = value;
+        while body.definition(v) is .result(op, _) {
+            _ kind = ctx.prototype(body.name(op));
+            if (kind != self.field) { return self.slots.declares(kind); }
+            v = body.input(op, 0);
+        }
+        return false;
+    }
+}
+
+/// 间接调用的输入零是函数指针。签名位置零是结果，其余位置与 SSA 输入一一对应，
+/// 包括闭包的隐藏环境。具体契约仍由实例签名和所有权检查核对。
+Bool callback_slot(ir.Context& ctx, ir.Body& body, ir.Operation op, Int position, ir.Type t) {
+    _ pointer = body.type_of(body.input(op, 0));
+    return func.is_pointer(ctx, pointer) && func.component(ctx, pointer, position) == t;
+}
+
+public struct BorrowGroups: Movable {
+    public list.ArrayList<BorrowSlot> projections! = list.ArrayList<BorrowSlot>();
+    public list.ArrayList<BorrowSlot> parameters! = list.ArrayList<BorrowSlot>();
+    public list.ArrayList<BorrowSite> sites! = list.ArrayList<BorrowSite>();
+    map.WyHashMap<Int, BorrowCall> inferred! = map.WyHashMap<Int, BorrowCall>();
+    list.ArrayList<BorrowUser> users! = list.ArrayList<BorrowUser>();
+    public list.ArrayList<ir.Type> owners! = list.ArrayList<ir.Type>();
+    map.WyHashMap<Int, Bool> transfers! = map.WyHashMap<Int, Bool>();
+
+    /// 只有整值转交和清理能保持绑定前的操作。投影仍需要重新确定载荷类型。
+    public Bool transfers_owner(self, ir.Type t) { return self.transfers.has(t.index); }
+
+    Bool owns_view(self, ir.Type owner) {
+        for t in self.owners.slice() { if (t == owner) { return true; } }
+        return false;
+    }
+
+    public list.ArrayList<BorrowGroup> groups! = list.ArrayList<BorrowGroup>();
+
+    public Bool projects(self, ir.Type field) {
+        for item in self.projections.slice() { if (item.source == field) { return true; } }
+        return false;
+    }
+
+    /// 参数取址可以创建环境字段。沿解引用和取址追踪不提升权限的重借用。
+    /// 记录位置与借用结果，后续可区分重借用和对整个 T 的读取。
+    BorrowSlot? borrow_slot(
+        ir.Context& ctx, ir.Body& body, ir.Operation op, ir.OperationName borrow,
+        BorrowUses& uses, map.WyHashMap<Int, Bool>&! projected, ir.Type? owner = null
+    ) {
+        _ slot = body.result(op);
+        _ input = body.input(op, 0);
+        _ source = owner ?? body.type_of(input);
+        _ field = loan_types.is_capture(ctx, source);
+        _ reborrow = owner != null || field || projected.has(input.index);
+        Int? cursor! = body.first_use(slot);
+        Int count! = 0;
+        while cursor is .some(edge) {
+            _ use = body.use_at(edge);
+            if (ctx.prototype(body.name(use.user)) != borrow) { return null; }
+            _ v = body.result(use.user);
+            _ loan = body.type_of(v);
+            if (!reborrow && !loan_types.is_capture(ctx, loan)) {
+                guard uses.bindings.get(v.index) is .some(binding) && binding.value == v else { return null; }
+            }
+            if (owner != null) {
+                if (!string.equal(ctx.type_name(loan), "shared")
+                    || mem.element_type(ctx, loan) != mem.boxed(ctx, source)) { return null; }
+            } else if (field) {
+                if (loan != loan_types.capture_view(ctx, source)) { return null; }
+            } else if (reborrow && loan != source) {
+                // 独占入口可派生同一目标的共享视图，不能沿反方向提升权限。
+                if (!string.equal(ctx.type_name(source), "exclusive")
+                    || !string.equal(ctx.type_name(loan), "shared")
+                    || mem.element_type(ctx, loan) != mem.element_type(ctx, source)) { return null; }
+            }
+            if (reborrow) { projected.set(v.index, true); }
+            count += 1;
+            cursor = use.next;
+        }
+        if (count == 0) { return null; }
+        if (reborrow) { projected.set(slot.index, true); }
+        return BorrowSlot(slot = slot, source = source, uses = count);
+    }
+
+    Void signature_view(Self&! self, ir.Type loan, map.WyHashMap<Int, Int>&! indices) {
+        if (indices.has(loan.index)) { return; }
+        indices.set(loan.index, self.groups.len());
+        self.groups.add(BorrowGroup(loan = loan, signature_view = true));
+    }
+
+    ir.Type? view_element(ir.Context& ctx, ir.Type t) {
+        guard ctx.is_dialect(ctx.dialect_of(t), 0, "jiang.ownership")
+            && (string.equal(ctx.type_name(t), "shared") || string.equal(ctx.type_name(t), "exclusive"))
+            && mem.element_type(ctx, t) is .some(element) && parametric.parameter_symbol(ctx, element) != null
+            else { return null; }
+        return element;
+    }
+
+    /// 回调的形参和结果可能只出现在签名中。显式契约的位置编号还需按具体签名复核。
+    Void callback_views(
+        Self&! self, ir.Context& ctx, ir.Type pointer, map.WyHashMap<Int, Int>&! indices
+    ) {
+        if (func.contract(ctx, pointer) != null) { return; }
+        for arg in ctx.arguments(pointer) {
+            if arg is .type_ref(t) && Self.view_element(ctx, t) != null { self.signature_view(t, indices); }
+        }
+    }
+
+    /// 只在定义检查时遍历 SSA 使用链。绑定各个实例时只访问目标发生变化的组。
+    Void analyze(
+        Self&! self, ir.Context& ctx, ir.Body& body, ir.OperationName call,
+        parametric.Dependencies& deps, BorrowUses& uses, ir.OperationName borrow, ir.OperationName deref,
+        StorageOps? storage, map.WyHashMap<Int, Int> indices!
+    ) {
+        _ transfer = ctx.lookup_operation(ctx.signature(borrow).dialect, "move_ref");
+        ir.OperationName? parameter = if storage is .some(ops) { ops.slots.parameter } else { null };
+        ir.OperationName? pointee = if storage is .some(ops) { ops.heap.pointee } else { null };
+        ir.OperationName? indirect = if storage is .some(ops) { ops.indirect } else { null };
+        map.WyHashMap<Int, Bool> projected! = map.WyHashMap<Int, Bool>();
+        // 只有已登记的签名可沿入口借用和重借用链传递。
+        if (!indices.empty()) {
+            _ entry = body.block(0);
+            for Int i in 0..body.argument_count(entry) {
+                _ v = body.argument(entry, i);
+                if (indices.has(body.type_of(v).index)) { projected.set(v.index, true); }
+            }
+        }
+        Bool complete! = true;
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            _ kind = ctx.prototype(body.name(op));
+            if (kind == parameter) {
+                _ arg = body.input(op, 0);
+                if body.definition(arg) is .argument(entry, _) && entry == body.block(0)
+                    && parametric.parameter_symbol(ctx, body.type_of(arg)) != null
+                    && Self.borrow_slot(ctx, body, op, borrow, uses, projected$.mut_ref()) is .some(item) {
+                    self.parameters.add(item);
+                }
+                continue;
+            }
+            if kind == pointee && !self.owners.empty() {
+                _ slot = body.type_of(body.input(op, 0));
+                if place.element_type(ctx, ctx.dialect_of(slot), slot) is .some(owner) && self.owns_view(owner)
+                    && Self.borrow_slot(ctx, body, op, borrow, uses, projected$.mut_ref(), owner) is .some(item) {
+                    self.projections.add(item);
+                    self.sites.add(BorrowSite(operation = i, source = null));
+                }
+                continue;
+            }
+            // 局部独占句柄的移动及调用前的临时重借用沿用取址点绑定的实际目标。
+            if kind == transfer && uses.bindings.has(body.input(op, 0).index) {
+                projected.set(body.result(op).index, true);
+                self.sites.add(BorrowSite(operation = i, source = null));
+                continue;
+            }
+            if (kind != borrow && kind != deref) { continue; }
+            _ create = kind == borrow;
+            _ v = if create { body.result(op) } else { body.input(op, 0) };
+            _ loan = body.type_of(v);
+            _ capture = loan_types.is_capture(ctx, loan);
+            if !create && uses.bindings.has(v.index) && loan_types.writable(ctx, loan) == true {
+                projected.set(v.index, true);
+            }
+            if (!create && complete && (capture || projected.has(v.index))) {
+                if Self.borrow_slot(ctx, body, op, borrow, uses, projected$.mut_ref()) is .some(item) {
+                    self.projections.add(item);
+                } else { complete = false; }
+            }
+            if (!capture) {
+                if (!create) { continue; }
+                if (!projected.has(v.index)) {
+                    guard uses.bindings.get(v.index) is .some(binding) && binding.value == v else { continue; }
+                }
+                if (!indices.has(loan.index)) {
+                    indices.set(loan.index, self.groups.len());
+                    self.groups.add(BorrowGroup(loan = loan));
+                }
+            }
+            ir.Type? source = if create { mem.element_type(ctx, loan)$.some() } else { null };
+            self.sites.add(BorrowSite(operation = i, source = source));
+        }
+        if (!complete) {
+            self.projections.clear();
+            projected.clear();
+        }
+        if (indices.empty()) { return; }
+        for t in deps.referencing_types() {
+            for arg in ctx.arguments(t) {
+                if arg is .type_ref(child) && indices.get(child.index) is .some(n) {
+                    self.groups.mut_ref_at(n$.get()).receiver_only = false;
+                    if (func.is_pointer(ctx, t) && func.contract(ctx, t) == null) { continue; }
+                    self.groups.mut_ref_at(n$.get()).replaceable = false;
+                }
+            }
+        }
+        for Int i in 0..body.value_count() {
+            _ v = body.value(i);
+            guard indices.get(body.type_of(v).index) is .some(n) else { continue; }
+            BorrowGroup&! group = self.groups.mut_ref_at(n$.get());
+            _ view = projected.has(i);
+            BorrowBinding binding! = BorrowBinding(value = v);
+            if uses.bindings.get(i) is .some(item) && item.value == v { binding = item$.get(); }
+            else if (!view) {
+                group.replaceable = false;
+                continue;
+            }
+            if (!binding.implicit_receiver) { group.receiver_only = false; }
+            if (view) { group.projected = true; }
+            if (binding.declared) { group.declared = true; }
+            if (binding.inferred_local) { group.inferred_local = true; }
+            Int? cursor! = body.first_use(v);
+            while cursor is .some(edge) {
+                _ use = body.use_at(edge);
+                _ op = use.user;
+                _ kind = ctx.prototype(body.name(op));
+                if (kind == transfer && projected.has(body.result(op).index)) {
+                    cursor = use.next;
+                    continue;
+                }
+                if (kind == deref) {
+                    if (!projected.has(body.result(op).index)) { group.reads_slot = true; }
+                    self.sites.add(BorrowSite(operation = op.index, source = null));
+                    cursor = use.next;
+                    continue;
+                }
+                if (kind == indirect && group.signature_view && use.position > 0
+                    && callback_slot(ctx, body, op, use.position, group.loan)) {
+                    cursor = use.next;
+                    continue;
+                }
+                guard kind == call && uses.calls.get(op.index) is .some(mode) else {
+                    group.replaceable = false;
+                    break;
+                }
+                if (mode$.get() == .receiver) {
+                    if (use.position != 0) { group.replaceable = false; break; }
+                    cursor = use.next;
+                    continue;
+                }
+                if (mode$.get() == .declared) {
+                    group.explicit_call = true;
+                    cursor = use.next;
+                    continue;
+                }
+                self.inferred.set(op.index, BorrowCall(signature = body.attrs(op)[0], name = body.name(op)));
+                _ direct = !view && !binding.declared && !binding.inferred_local;
+                if (direct) { group.direct = true; }
+                _ first = group.first;
+                _ position = self.users.len();
+                Int? input = if direct { use.position } else { null };
+                self.users.add(BorrowUser(call = op, direct_input = input, next = first));
+                group.first = position;
+                cursor = use.next;
+            }
+        }
+        for group in self.groups.slice() {
+            if (group.projected && (!group.replaceable || group.reads_slot)) {
+                self.projections.clear();
+                break;
+            }
+        }
+    }
+}
+
+/// 相同的声明绑定在不同调用点可以具有不同的实参权限。
+struct BorrowCall: Copyable, Hashable, Equatable {
+    ir.Attribute signature;
+    ir.OperationName name;
+
+    public Bool equal(Self& a, Self& b) { return a.signature == b.signature && a.name == b.name; }
+    public Void hash<H: Hasher>(self, H&! hasher) {
+        hasher.write(self.signature.index);
+        hasher.write(self.name.index);
+    }
+}
+
+public struct BorrowPlan: Movable {
+    public Int projections! = 0;
+    list.ArrayList<(ir.Value, ir.Type)> results! = list.ArrayList<(ir.Value, ir.Type)>();
+    // 只有同组权限分歧时才为调用点单独保留签名。
+    map.WyHashMap<Int, ir.OperationName> overrides! = map.WyHashMap<Int, ir.OperationName>();
+    map.WyHashMap<BorrowCall, ir.Attribute?> targets! = map.WyHashMap<BorrowCall, ir.Attribute?>();
+
+    public Void bind_result(Self&! self, ir.Value result, ir.Type t) {
+        self.results.add((result, t));
+    }
+
+    BorrowCall? lookup(self, BorrowGroups& groups, Int index) {
+        guard groups.inferred.get(index) is .some(original) else { return null; }
+        if self.overrides.get(index) is .some(name) {
+            return BorrowCall(signature = original.signature, name = name$.get());
+        }
+        return original$.get();
+    }
+
+    public Bool include(
+        Self&! self, ir.Context& ctx, Definition& definition, BorrowGroup group, ir.Type? direct
+    ) {
+        if (!group.replaceable) { return false; }
+        _ body = definition.body$.ref();
+        Int? cursor! = group.first;
+        while cursor is .some(position) {
+            _ user = definition.borrows.users.get(position);
+            cursor = user.next;
+            _ op = user.call;
+            _ key = self.lookup(definition.borrows$.ref(), op.index)$.some();
+            if direct is .some(t) && user.direct_input is .some(i) {
+                _ v = body.input(op, i);
+                if (body.use_at(body.first_use(v)$.some()).next != null) { return false; }
+                self.bind_result(v, t);
+                // 推导请求保留符号形参。具体调用签名由转换管线统一绑定并登记下降规则。
+                _ formal = mem.element_type(ctx, group.loan)$.some();
+                _ name = ctx.specialize_type(key.name, i, formal);
+                self.overrides.set(op.index, name);
+                self.targets.set(BorrowCall(signature = key.signature, name = name), null);
+            } else { self.targets.set(key, null); }
+        }
+        return true;
+    }
+
+    Bool bind(self, ir.Context& ctx, ir.Body&! body, ir.Operation op, BorrowGroups& groups) {
+        guard !self.targets.empty() && self.lookup(groups, op.index) is .some(key)
+            && self.targets.get(key) is .some(answer) else { return true; }
+        guard answer$.get() is .some(target) else { return false; }
+        ir.Attribute[1] attrs = [target];
+        return body.refine(ctx, op, body.name(op), attrs[..]);
+    }
+}
+
+/// 类型参数展开后，回调内部的借用位置可能合并或消失。只从已检查的具体签名
+/// 取得新契约，不能改变回调的参数、结果或 unsafe 权限。同一类型必须得到唯一答案。
+public Bool bind_callbacks(
+    ir.Context& ctx, ir.OperationName prototype, ir.OperationName instance, list.ArrayList<ir.Replacement>&! items
+) {
+    _ formal = ctx.signature(prototype);
+    _ actual = ctx.signature(instance);
+    if (formal.inputs != actual.inputs) { return false; }
+    _ start = items.len();
+    for Int i in 0..formal.inputs {
+        _ source = ctx.input(formal, i);
+        if (!func.is_pointer(ctx, source) || func.contract(ctx, source) == null) { continue; }
+        _ target = ctx.input(actual, i);
+        if (!func.is_pointer(ctx, target)) { items.truncate(start); return false; }
+        if (func.contract(ctx, source) == func.contract(ctx, target)) { continue; }
+        ir.Substitution mapping! = ir.Substitution(items.slice()[..start]);
+        _ bound = mapping.apply(ctx, source);
+        if (bound == target) { continue; }
+        if (source == bound || !func.is_pointer(ctx, bound)
+            || func.with_contract(ctx, bound, func.contract(ctx, target)) != target) {
+            items.truncate(start);
+            return false;
+        }
+        Bool duplicate! = false;
+        for Int j in 0..formal.inputs {
+            if (ctx.input(formal, j) != source) { continue; }
+            if (j < i) { duplicate = true; }
+            if (ctx.input(actual, j) != target) {
+                items.truncate(start);
+                return false;
+            }
+        }
+        if (!duplicate) { items.append(.type_ref(source, target)); }
+    }
+    return true;
+}
+
+public struct Comparison: Copyable {
+    public Int operation;
+    public Bool unequal;
+    public ir.Attribute? method;
+}
+
+/// 一个实例独占替换表和查询进度。宿主处理依赖时可以追加其他模板，因此只保留源体身份。
+public struct Plan: Movable {
+    public parametric.Elaboration<Request> elaboration!;
+    public list.ArrayList<Comparison> comparisons! = list.ArrayList<Comparison>();
+    public list.ArrayList<Int> contiguous_calls! = list.ArrayList<Int>();
+    public list.ArrayList<SequenceBinding> sequences! = list.ArrayList<SequenceBinding>();
+    public BorrowPlan borrows! = BorrowPlan();
+    public calls.OperandPlan operands! = calls.OperandPlan();
+    map.WyHashMap<Int, ir.Body> static_values! = map.WyHashMap<Int, ir.Body>();
+
+    init(self, Definition& definition, list.ArrayList<ir.Replacement> items) {
+        self.elaboration = parametric.Elaboration<Request>(definition.dependencies$.ref(), definition.count(), items);
+    }
+
+    public Plan function(ir.Context& ctx, Definition& definition, generics.Instance binding, ir.Attribute signature) {
+        ir.Replacement[0] empty = [];
+        return Plan.function(ctx, definition, binding, signature, empty[..]);
+    }
+
+    public Plan function(
+        ir.Context& ctx, Definition& definition, generics.Instance binding, ir.Attribute signature,
+        ir.Replacement[]& projections
+    ) {
+        list.ArrayList<ir.Replacement> items! = list.ArrayList<ir.Replacement>();
+        for item in projections { items.add(item); }
+        binding.replacements(ctx, items$.mut_ref());
+        _ source = definition.body.attrs(definition.body.root())[0];
+        for Int i in 0..func.arity(ctx, source) + 1 {
+            _ formal = func.component(ctx, source, i)$.some();
+            _ actual = func.component(ctx, signature, i)$.some();
+            if captures.environment_pointer(ctx, formal) != null {
+                items.add(.type_ref(formal, actual));
+                continue;
+            }
+            if loan_types.referent(ctx, formal) is .some(base) && parametric.parameter_symbol(ctx, base) != null {
+                items.add(.type_ref(formal, actual));
+                continue;
+            }
+            guard captures.pointer_type(ctx, formal) is .some(before) && func.contract(ctx, before) != null
+                && captures.pointer_type(ctx, actual) is .some(after)
+                && func.contract(ctx, before) != func.contract(ctx, after) else { continue; }
+            items.add(.type_ref(formal, actual));
+            if captures.Interface.decode(ctx, formal) is .some(view) {
+                view.rebind(ctx, captures.Interface.decode(ctx, actual)$.some(), items$.mut_ref());
+            }
+        }
+        return Plan.bound(definition, items, signature);
+    }
+
+    /// 独立初始化区域没有函数身份，只继承实际参数。
+    public Plan bound(Definition& definition, list.ArrayList<ir.Replacement> items!, ir.Attribute? signature) {
+        if signature is .some(actual) {
+            items.add(.attribute(definition.body.attrs(definition.body.root())[0], actual));
+        }
+        return Plan(definition, items);
+    }
+
+    /// 独立求值区域只继承外层形参和函数身份，调用和布局结果属于各自的区域。
+    public Plan region(Definition& definition, ir.Replacement[]& bindings) {
+        list.ArrayList<ir.Replacement> items! = list.ArrayList<ir.Replacement>(bindings.length);
+        for item in bindings { items.add(item); }
+        return Plan(definition, items);
+    }
+
+    /// 区域共享活动替换表，实例只保存克隆本区域所需的类型和属性。
+    public Plan child(self, Definition& definition) {
+        Plan child! = Plan(definition, self.elaboration.arguments.region_inputs(definition.dependencies$.ref()));
+        for binding in self.sequences.slice() { child.sequences.add(binding); }
+        return child;
+    }
+
+    public Bool bind_storage(
+        Self&! self, ir.Context& ctx, Storage& ready, ir.Substitution&! mapping, ir.Type? result = null
+    ) {
+        for t in ready.types.slice() {
+            // 只有切片需要改变引用的存储表示。普通引用的合并与权限收窄交给借用计划。
+            if loan_types.referent(ctx, t) is .some(base) {
+                // Plan.function 已绑定返回槽，不能用参数的重借用覆盖它。
+                if (t == result) { continue; }
+                _ target = mapping.apply(ctx, base);
+                if (params.unsized_view(ctx, target) == null && mem.Slice.decode(ctx, target) == null) { continue; }
+            }
+            guard params.bind_shape(ctx, mapping, t) is .some(actual) else { return false; }
+            self.elaboration.arguments.append(.type_ref(t, actual));
+        }
+        return true;
+    }
+
+    /// 所有查询完成后才可移除仅用于解析调用或求值的绑定。签名始终保留在绑定末尾。
+    public Bool prepare_runtime(Self&! self, Definition& definition) {
+        return self.elaboration.prepare_runtime(definition.dependencies$.ref());
+    }
+
+    /// 常量读取在方言内完成。外部依赖未答复前，重复请求返回同一位置。
+    public Request? next(Self&! self, ir.Context& ctx, Definition& definition, ir.Substitution&! mapping) {
+        assert(self.elaboration.arguments.root == definition.body.root());
+        if self.elaboration.current() is .some(pending) { return pending; }
+        while (!self.elaboration.ready(definition.body$.ref())) {
+            _ index = self.elaboration.position();
+            _ site = definition.request(ctx, mapping, index);
+            if site is .call(signature, loc, _) && !self.borrows.targets.empty()
+                && self.borrows.lookup(definition.borrows$.ref(), definition.sites.get(index)) is .some(call)
+                && self.borrows.targets.get(call) is .some(answer) {
+                if (answer$.get() != null) {
+                    self.elaboration.advance();
+                    continue;
+                }
+                return self.elaboration.request(Request.reinfer(signature, loc, call.name));
+            }
+            if site is .constant(value) {
+                self.elaboration.advance(value);
+                continue;
+            }
+            if site is .static_data(_, _) || site is .unbound(_) { return self.elaboration.request(site); }
+            // 其余请求都以原操作的第一个属性为键。局部推导和静态数据不参与全局替换。
+            _ op = definition.body.operation(definition.sites.get(index));
+            return self.elaboration.request(site, definition.body.attrs(op)[0]);
+        }
+        return null;
+    }
+
+    public Int operation(self, Definition& definition) { return definition.sites.get(self.elaboration.position()); }
+
+    public Void bind_default(Self&! self, Definition& definition, Int producer, Int region) {
+        self.operands.bind_default(producer, region, definition.sites.get(self.elaboration.position()));
+    }
+
+    /// 同一方法的不同调用可能按标签选中不同扩展，目标只属于当前操作。
+    public Bool select_extension(
+        Self&! self, ir.Attribute query, ir.Attribute target, Bool same_layout, Bool borrowed_result
+    ) {
+        guard self.elaboration.current() is .some(site) && site is .call(signature, _, _) && signature == query else { return false; }
+        // 改变输入列表时，目标签名与新操作数必须在展开默认区域后一起安装。
+        if (same_layout) { self.operands.select(self.elaboration.position(), target, borrowed_result); }
+        return self.resolve(query, query);
+    }
+
+    public Bool adapt_call(
+        Self&! self, Definition& definition, ir.OperationName target, ir.Attribute signature, calls.Argument[]& inputs
+    ) {
+        guard self.elaboration.current() is .some(site) && site is .call(_, _, layout) else { return false; }
+        return self.operands.adapt(definition.sites.get(self.elaboration.position()), target, signature, inputs,
+            definition.call_layouts$.ref(), layout);
+    }
+
+    /// 只读全局取址和切片借用按读取点展开，不将存储符号代入泛型实参。
+    public Bool resolve_static(Self&! self, Definition& definition, ir.Body expression) {
+        if (self.elaboration.arguments.root != definition.body.root() || !(self.elaboration.current() is .some(.static_data(_, _)))) {
+            return false;
+        }
+        self.static_values.set(definition.sites.get(self.elaboration.position()), expression);
+        return self.elaboration.resolve_local();
+    }
+
+    public Bool resolve(Self&! self, ir.Attribute query, ir.Attribute value) {
+        if self.elaboration.current() is .some(.reinfer(signature, _, name)) {
+            if (signature != query || !self.elaboration.resolve_local()) { return false; }
+            self.borrows.targets.set(BorrowCall(signature = signature, name = name), value);
+            return true;
+        }
+        return self.elaboration.resolve(query, value);
+    }
+
+    public ir.Body? materialize(
+        self, ir.Context& ctx, Definition& definition, ir.OperationName integer, ir.OperationName floating
+    ) {
+        if (!self.elaboration.ready(definition.body$.ref())) { return null; }
+        guard definition.materialize(ctx, self.elaboration.arguments.replacements(), integer, floating,
+            self.borrows$.ref(), self.operands$.ref(), self.static_values$.ref())
+            is .some(instance) else { return null; }
+        ir.Body body! = instance;
+        if (!self.operands.apply(ctx, body$.mut_ref(), definition.sites.slice())) { return null; }
+        return body;
+    }
+}
+
+/// 同一符号首次求值后即可使用。按操作次序选出类型依赖的最后一个求值点。
+public struct StorageSchedule: Movable {
+    map.WyHashMap<Int, Int> positions! = map.WyHashMap<Int, Int>();
+    list.ArrayList<Int> regions! = list.ArrayList<Int>();
+
+    public Void record(Self&! self, ir.Symbol symbol, Int region) {
+        if (self.positions.has(symbol.index)) { return; }
+        self.positions.set(symbol.index, self.regions.len());
+        self.regions.add(region);
+    }
+
+    public Bool empty(self) { return self.regions.empty(); }
+
+    public Int? producer(self, ir.Context& ctx, ir.Type t) {
+        guard self.last(ctx, ctx.arguments(t)) is .some(pos) else { return null; }
+        return self.regions.get(pos);
+    }
+
+    Int? last(self, ir.Context& ctx, ir.Parameter[]& args) {
+        Int? result! = null;
+        for arg in args {
+            Int? next! = null;
+            if arg is .symbol_ref(s) && self.positions.get(s.index) is .some(i) { next = i$.get(); }
+            if arg is .type_ref(t) { next = self.last(ctx, ctx.arguments(t)); }
+            if arg is .attribute(a) { next = self.last(ctx, ctx.arguments(a)); }
+            if next is .some(i) && (result == null || i > result$.some()) { result = i; }
+        }
+        return result;
+    }
+}
+
+/// 模板和求值区域共享存储依赖。类型去重，每个依赖长度的构造点单独校验。
+public struct Storage: Movable {
+    list.ArrayList<ir.Type> types! = list.ArrayList<ir.Type>();
+    list.ArrayList<(ir.Type, Int, ir.Location)> literals! = list.ArrayList<(ir.Type, Int, ir.Location)>();
+
+    Void include(Self&! self, ir.Type t) {
+        for old in self.types.slice() { if (t == old) { return; } }
+        self.types.add(t);
+    }
+
+    public Void merge(Self&! self, Storage& other) {
+        for t in other.types.slice() { self.include(t); }
+        for item in other.literals.slice() { self.literals.add(item); }
+    }
+
+    public Bool empty(self) { return self.types.empty(); }
+
+    /// 在模板中分组一次。后续每个实例只处理当前求值点唤醒的类型及其构造点。
+    public Void partition(
+        Self&! self, ir.Context& ctx, StorageSchedule& schedule, map.WyHashMap<Int, Storage>&! later
+    ) {
+        if (schedule.empty()) { return; }
+        map.WyHashMap<Int, Int> owners! = map.WyHashMap<Int, Int>();
+        Int kept! = 0;
+        for Int i in 0..self.types.len() {
+            _ t = self.types.get(i);
+            if schedule.producer(ctx, t) is .some(region) {
+                owners.set(t.index, region);
+                Storage batch = Storage();
+                later.get_or_insert(region, batch).include(t);
+            } else {
+                self.types.set(kept, t);
+                kept += 1;
+            }
+        }
+        self.types.truncate(kept);
+        if (owners.empty()) { return; }
+        kept = 0;
+        for Int i in 0..self.literals.len() {
+            _ item = self.literals.get(i);
+            if owners.get(item[0].index) is .some(region) {
+                later.get_mut(region$.get())$.some().literal(item);
+            } else {
+                self.literals.set(kept, item);
+                kept += 1;
+            }
+        }
+        self.literals.truncate(kept);
+    }
+
+    Void literal(Self&! self, (ir.Type, Int, ir.Location) item) {
+        self.literals.add(item);
+    }
+
+    Void record_pack(Self&! self, ir.Context& ctx, ir.Type t, Int count, ir.Location loc) {
+        if params.DependentArray.decode(ctx, t) is .some(a) && a.count.bits(ctx) == null {
+            self.literal((t, count, loc));
+        }
+    }
+
+    /// 构造操作的输入数不包含哨兵。即使实例无需生成代码，也要检查每个字面量。
+    public ir.Location? mismatch(self, ir.Context& ctx, ir.Substitution&! mapping) {
+        for item in self.literals.slice() {
+            _ t = mapping.apply(ctx, item[0]);
+            guard aggregate.ArrayType.decode(ctx, t) is .some(a) && a.length == item[1] else { return item[2]; }
+        }
+        return null;
+    }
+
+    /// 哨兵身份由声明和元素类型共同确定。
+    public Bool bind(self, ir.Context& ctx, list.ArrayList<ir.Replacement>&! items) {
+        if (self.types.empty()) { return true; }
+        ir.Substitution mapping! = ir.Substitution(items.slice());
+        for t in self.types.slice() {
+            guard params.bind_shape(ctx, mapping$.mut_ref(), t) is .some(actual) else { return false; }
+            // 不定长拥有者已经由借用视图绑定。
+            if (mem.boxed(ctx, t) != null && mem.Slice.owned(ctx, actual) != null) { continue; }
+            items.append(.type_ref(t, actual));
+        }
+        return true;
+    }
+}
+
+/// 只沿按值存储的成员查找形参。数组长度不改变元素的来源，指针不展开所指对象。
+public Bool parameterized_element(ir.Context& ctx, ir.Type t) {
+    if (parametric.parameter_symbol(ctx, t) != null) { return true; }
+    if params.DependentArray.decode(ctx, t) is .some(a) { return parameterized_element(ctx, a.element); }
+    if aggregate.ArrayType.decode(ctx, t) is .some(a) { return parameterized_element(ctx, a.element); }
+    if (aggregate.identity(ctx, t) == null && aggregate.tuple_size(ctx, t) == null
+        && aggregate.sum_storage(ctx, t) == null) { return false; }
+    for arg in ctx.arguments(t) {
+        if arg is .type_ref(field) && parameterized_element(ctx, field) { return true; }
+    }
+    return false;
+}
+
+/// 带逻辑存储标注的指针有独立来源契约。普通裸指针的抽象元素在实例中验证。
+public Bool deferred_element(ir.Context& ctx, mem.Pointer ptr) {
+    return ptr.annotation == null && parameterized_element(ctx, ptr.element);
+}
+
+/// 分配允许零大小元素。取址允许不透明记录。访问还要求有可读写的元素布局。
+public enum ElementUse { allocate, address, array_address, access, declaration }
+
+/// 分配先检查元素再构造数量表达式，数组取址检查投影前的类型。
+/// before 是定义中下一条操作的序号，多个嵌套检查可以共享同一位置。
+public struct StorageCheck: Copyable {
+    public Int before;
+    public ir.Type element;
+    public ir.Location location;
+    public ElementUse use;
+}
+
+/// 语义检查与借用检查共享同一组元素约束。投影和切片保留原操作的取址语义。
+public ir.Type? access_element(ir.Context& ctx, ir.Body& body, ir.Operation op, ir.OperationName name) {
+    guard element_use(ctx, body, op, name) is .some(t, use) && use == .access else { return null; }
+    return t;
+}
+
+(ir.Type, ElementUse)? element_use(ir.Context& ctx, ir.Body& body, ir.Operation op, ir.OperationName name) {
+    if (!ctx.is_dialect(ctx.signature(name).dialect, 0, "core.mem")) { return null; }
+    _ key = ctx.operation_name(name);
+    ElementUse use;
+    if (string.equal(key, "buffer_alloc")) { use = .allocate; }
+    else if (string.equal(key, "pointer")) { use = .address; }
+    else if (string.equal(key, "read") || string.equal(key, "write")
+        || string.equal(key, "pointer_index") || string.equal(key, "pointer_range")) { use = .access; }
+    else { return null; }
+    _ address = if use == .access { body.input(op, 0) } else { body.result(op) };
+    guard mem.Pointer.decode(ctx, body.type_of(address)) is .some(ptr) && deferred_element(ctx, ptr)
+        else { return null; }
+    return (ptr.element, use);
+}
+
+/// 保存编译器生成的遍历操作。显式协议调用与循环体内的用户操作不参与改写。
+public struct IndexedLoop: Copyable, Sendable {
+    public ir.Type receiver;
+    public ir.Value address;
+    public ir.Value length;
+    public ir.Value start;
+    public ir.Type element;
+    public ir.Value increment;
+}
+
+/// 绑定时才可见的优先协议。相同形参在独立求值区域共享分派结果，不共享 SSA 编号。
+public struct SequenceBinding: Copyable {
+    public ir.Type receiver;
+    public ir.Attribute make_signature;
+    public ir.Attribute step_signature;
+}
+
+public struct ContiguousUse: Copyable {
+    public ir.Type receiver;
+    public ir.Type? element!;
+}
+
+public struct ContiguousUses: Movable {
+    list.ArrayList<ContiguousUse> entries! = list.ArrayList<ContiguousUse>();
+    public list.ArrayList<IndexedLoop> loops! = list.ArrayList<IndexedLoop>();
+
+    public Void record(Self&! self, ir.Type receiver, ir.Type? element = null) {
+        for Int i in 0..self.entries.len() {
+            if (self.entries.get(i).receiver != receiver) { continue; }
+            if (element != null) { self.entries.mut_ref_at(i).element = element; }
+            return;
+        }
+        self.entries.add(ContiguousUse(receiver = receiver, element = element));
+    }
+
+    public Bool contains(self, ir.Type receiver) {
+        for use in self.entries.slice() { if (use.receiver == receiver) { return true; } }
+        return false;
+    }
+
+    public Void merge(Self&! self, ContiguousUses& other) {
+        for use in other.entries.slice() { self.record(use.receiver, use.element); }
+    }
+
+    public Void include_default(Self&! self, ContiguousUses& other) {
+        self.merge(other);
+        for loop in other.loops.slice() { self.loops.add(loop); }
+    }
+
+    public Int count(self) { return self.entries.len(); }
+    public ContiguousUse get(self, Int index) { return self.entries.get(index); }
+}
+
+/// 模板保留操作身份、待解析位置和类型依赖。布局查询在绑定后只保留查询结果。
+public struct Definition: Movable {
+    public list.ArrayList<ir.Attribute> defaults! = list.ArrayList<ir.Attribute>();
+    public ir.Body body;
+    // 物化保留操作和值编号。类型替换完成后，按定义时的词法边界生成析构。
+    public list.ArrayList<place.Scope> scopes;
+    public Bool initializes;
+    list.ArrayList<Int> sites;
+    list.ArrayList<Int> projections;
+    // 显式移出不随实参权限改变。只登记带隐式标记的移动。
+    public list.ArrayList<Int> implicit_moves;
+    list.ArrayList<Int> allocations! = list.ArrayList<Int>();
+    // 普通裸指针不携带元素借用来源。同一元素按用途分别记录首次出现的位置。
+    list.ArrayList<(ir.Type, ir.Location, ElementUse)> accesses! = list.ArrayList<(ir.Type, ir.Location, ElementUse)>();
+    list.ArrayList<(Int, Expansion)> expansions!;
+    ir.OperationName call;
+    ir.OperationName? constructor;
+    ir.OperationName? evaluation;
+    ir.OperationName? table;
+    ir.OperationName? address;
+    public parametric.Dependencies dependencies!;
+    public Int default_count! = 0;
+    public calls.Layouts call_layouts! = calls.Layouts();
+    public ContiguousUses contiguous! = ContiguousUses();
+    public Storage storage!;
+    // 类型可早于声明的第一条操作完成绑定。分批求值时也按原类型查询声明位置。
+    map.WyHashMap<Int, ir.Location> declarations! = map.WyHashMap<Int, ir.Location>();
+
+    public ir.Location? storage_location(self, ir.Type t) {
+        if self.declarations.get(t.index) is .some(loc) { return loc$.get(); }
+        return null;
+    }
+    public BorrowGroups borrows! = BorrowGroups();
+    public list.ArrayList<ir.Type> capture_types;
+    map.WyHashMap<Int, Storage> later! = map.WyHashMap<Int, Storage>();
+
+    public Int access_count(self) { return self.accesses.len(); }
+    public (ir.Type, ir.Location, ElementUse) bound_access(self, ir.Context& ctx, ir.Substitution&! mapping, Int i) {
+        _ item = self.accesses.get(i);
+        return (mapping.apply(ctx, item[0]), item[1], item[2]);
+    }
+
+    Void record_access(
+        list.ArrayList<(ir.Type, ir.Location, ElementUse)>&! accesses, ir.Type t, ir.Location loc, ElementUse use
+    ) {
+        for item in accesses.slice() { if (item[0] == t && item[2] == use) { return; } }
+        accesses.add((t, loc, use));
+    }
+
+    public Void schedule(Self&! self, ir.Context& ctx, StorageSchedule& order) {
+        self.storage.partition(ctx, order, self.later$.mut_ref());
+    }
+
+    public Storage&? ready(self, Int region) { return self.later.get(region); }
+
+    public init(
+        self, ir.Context& ctx, ir.OperationName call, ir.Body body, StorageCheck[]&? checks = null,
+        list.ArrayList<place.Scope> scopes = list.ArrayList<place.Scope>(), Bool initializes = false
+    ) {
+        _ d = ctx.signature(call).dialect;
+        _ pack = ctx.lookup_operation(d, "pack");
+        Storage storage! = Storage();
+        _ constant = ctx.lookup_operation(d, "const_read");
+        _ evaluation = ctx.lookup_operation(d, "comptime_read");
+        self.call = call;
+        _ argument = ctx.lookup_operation(d, "default_argument");
+        _ constructor = ctx.lookup_operation(d, "init");
+        self.constructor = constructor;
+        self.evaluation = evaluation;
+        _ table = ctx.lookup_operation(d, "method_table");
+        self.table = table;
+        _ address = ctx.lookup_operation(d, "address");
+        self.address = address;
+        self.body = body;
+        self.scopes = scopes;
+        self.initializes = initializes;
+        list.ArrayList<Int> sites! = list.ArrayList<Int>();
+        _ equal = ctx.lookup_operation(d, "equal");
+        _ destroy = ctx.lookup_operation(d, "destroy");
+        _ allocations! = list.ArrayList<Int>();
+        list.ArrayList<(Int, Expansion)> expansions! = list.ArrayList<(Int, Expansion)>();
+        list.ArrayList<Int> projections! = list.ArrayList<Int>();
+        list.ArrayList<Int> implicit_moves! = list.ArrayList<Int>();
+        _ attrs = self.body.attrs(self.body.root());
+        ir.Attribute? identity = if attrs.length == 0 { null } else { attrs[0] };
+        parametric.Dependencies deps! = parametric.Dependencies(ctx, self.body$.ref(), identity);
+        Int next_check! = 0;
+        for Int i in 1..self.body.operation_count() {
+            _ op = self.body.operation(i);
+            _ layout = deps.record(ctx, self.body$.ref(), i);
+            _ name = ctx.prototype(self.body.name(op));
+            if ctx.is_dialect(ctx.signature(name).dialect, 0, "jiang.ownership")
+                && string.equal(ctx.operation_name(name), "heap_alloc")
+                && parametric.parameter_symbol(ctx, self.body.type_of(self.body.input(op, 0))) != null {
+                allocations.add(i);
+            }
+            if (name == equal) {
+                _ mode = ctx.arguments(self.body.attrs(op)[0]);
+                _ yes = ir.Parameter.integer(1);
+                expansions.add((i, Expansion.equal(mode[0] == yes, mode[1] == yes)));
+            } else if (name == destroy) {
+                _ address = self.body.type_of(self.body.input(op, 0));
+                Expansion action! = .destroy;
+                if place.element_type(ctx, ctx.dialect_of(address), address) is .some(owner)
+                    && mem.boxed(ctx, owner) is .some(inner) {
+                    action = .box(parametric.parameter_symbol(ctx, inner) == null);
+                }
+                expansions.add((i, action));
+            }
+            Bool explicit_address! = false;
+            if checks is .some(entries) {
+                while next_check < entries.length && entries[next_check].before == i {
+                    _ entry = entries[next_check];
+                    if (entry.use == .declaration) {
+                        self.declarations.get_or_insert(entry.element.index, entry.location);
+                    } else {
+                        Self.record_access(self.accesses$.mut_ref(), entry.element, entry.location, entry.use);
+                    }
+                    if (entry.use == .array_address) { explicit_address = true; }
+                    next_check += 1;
+                }
+            }
+            if !explicit_address && element_use(ctx, self.body$.ref(), op, name) is .some(t, use) {
+                Self.record_access(self.accesses$.mut_ref(), t, self.body.location(op), use);
+            }
+            if (name == pack) {
+                _ t = self.body.type_of(self.body.result(op));
+                storage.record_pack(ctx, t, self.body.input_count(op), self.body.location(op));
+            }
+            if (name == argument) { self.default_count += 1; }
+            if (name == call || name == constructor || name == constant || layout
+                || name == evaluation || name == table || name == address) {
+                sites.add(i);
+            } else if (self.body.attrs(op).length == 1) {
+                _ dialect = ctx.signature(name).dialect;
+                if (ctx.is_dialect(dialect, 0, "jiang.place") && string.equal(ctx.operation_name(name), "index")) {
+                    projections.add(i);
+                } else if (ctx.is_dialect(dialect, 0, "jiang.ownership")
+                    && string.equal(ctx.operation_name(name), "move")) {
+                    implicit_moves.add(i);
+                }
+            }
+        }
+        _ fields! = list.ArrayList<ir.Type>();
+        for t in deps.referencing_types() {
+            if (loan_types.is_capture(ctx, t)) { fields.add(t); continue; }
+            if params.handle_base(ctx, t) is .some(base) && parametric.parameter_symbol(ctx, base) != null {
+                storage.include(t);
+            }
+            if (params.DependentArray.decode(ctx, t) != null) { storage.include(t); }
+            if mem.Slice.decode(ctx, t) is .some(view) && view.symbolic() { storage.include(t); }
+            if mem.Slice.owned(ctx, t) is .some(owner) && owner.symbolic() { storage.include(t); }
+        }
+        self.storage = storage;
+        self.capture_types = fields;
+        self.dependencies = deps;
+        self.expansions = expansions;
+        self.projections = projections;
+        self.implicit_moves = implicit_moves;
+        self.allocations = allocations;
+        if checks is .some(entries) { assert(next_check == entries.length); }
+        self.sites = sites;
+    }
+
+    /// 只有析构操作能由绑定后的元素类型单独判定为空。比较仍需验证可用实现。
+    public ir.Type? destroy_element(self, ir.Context& ctx, ir.Substitution&! mapping, Int i) {
+        _ site = self.expansions.get(i);
+        if site[1] is .equal(_, _) { return null; }
+        _ op = self.body.operation(site[0]);
+        _ t = mapping.apply(ctx, self.body.type_of(self.body.input(op, 0)));
+        if mem.Pointer.decode(ctx, t) is .some(ptr) { return ptr.element; }
+        guard place.element_type(ctx, ctx.dialect_of(t), t) is .some(owner) else { return null; }
+        if mem.boxed(ctx, owner) is .some(inner) { return inner; }
+        guard mem.Slice.owned(ctx, owner) is .some(view) else { return null; }
+        return view.element;
+    }
+
+    /// 已绑定的普通实现保留调用，内建数组在借用检查消费完原操作编号后展开。
+    public Void record_contiguous(Self&! self, Int site, ir.Type receiver, BorrowUses&! uses) {
+        uses.record_receiver(self.body$.ref(), self.body.operation(self.sites.get(site)));
+        self.contiguous.record(receiver);
+        Expansion action = .contiguous;
+        self.expansions.add((self.sites.get(site), action));
+    }
+
+    public Int expansion_count(self) { return self.expansions.len(); }
+    public (Int, Expansion) expansion(self, Int i) { return self.expansions.get(i); }
+
+    public Int count(self) { return self.sites.len(); }
+
+    /// 调用结果可能是函数体中唯一提及某个记录的位置。参数化存储由类型依赖单独绑定。
+    public Bool collect_results(
+        self, ir.Context& ctx, Int site, inference.TypeMatcher& matcher, list.ArrayList<(ir.Type, ir.Location)>&! uses
+    ) {
+        _ op = self.body.operation(self.sites.get(site));
+        _ signature = ctx.signature(self.body.name(op));
+        for Int i in 0..signature.outputs {
+            _ t = ctx.output(signature, i);
+            if (!matcher.dependent(ctx, t, true)) { continue; }
+            if (params.DependentArray.decode(ctx, t) != null || aggregate.ArrayType.decode(ctx, t) != null) {
+                uses.add((t, self.body.location(op)));
+                continue;
+            }
+            _ owner = mem.Slice.owned(ctx, t);
+            _ slice = if owner == null { mem.Slice.decode(ctx, t) } else { owner };
+            if slice is .some(view) && view.symbolic() {
+                if (matcher.dependent(ctx, view.element, true)) { return false; }
+                continue;
+            }
+            if (aggregate.identity(ctx, t) == null && aggregate.tag_of(ctx, t) == null) { return false; }
+            uses.add((t, self.body.location(op)));
+        }
+        return true;
+    }
+
+    /// init 与 call 共享签名绑定。目标位置仍由构造操作独立验证。
+    Bool invokes(self, ir.OperationName name) {
+        return name == self.call || name == self.constructor;
+    }
+
+    public Int site_operation(self, Int index) { return self.sites.get(index); }
+
+    public ir.Attribute? call_at(self, ir.Context& ctx, Int index) {
+        _ op = self.body.operation(self.sites.get(index));
+        if (!self.invokes(ctx.prototype(self.body.name(op)))) { return null; }
+        return self.body.attrs(op)[0];
+    }
+
+    Bool reads_slot(self, ir.Type loan) {
+        for group in self.borrows.groups.slice() {
+            if (group.loan == loan) { return group.reads_slot; }
+        }
+        return false;
+    }
+
+    /// 每个拥有值只转交一次。调用和返回沿用已检查的按值签名，槽内转移沿用存活标记。
+    /// 析构由清理计划显式登记。单独的释放也可能来自用户的 dealloc。
+    Bool owner_view(
+        ir.Context& ctx, ir.Body& body, ir.Type owner, ir.OperationName call, StorageOps& ops, Bool&! projected
+    ) {
+        _ slots = ops.slots;
+        _ destroy = ctx.lookup_operation(ctx.signature(call).dialect, "destroy");
+        Bool released! = false;
+        for Int i in 0..body.value_count() {
+            _ v = body.value(i);
+            _ t = body.type_of(v);
+            if (t == owner) {
+                if body.definition(v) is .result(op, _) && released_move(ctx, body, op, ops.take, ops.heap.free) {
+                    continue;
+                }
+                guard body.first_use(v) is .some(u) && body.use_at(u).next == null else { return false; }
+                _ use = body.use_at(u);
+                _ kind = ctx.prototype(body.name(use.user));
+                if body.definition(v) is .argument(entry, _) {
+                    if (entry != body.block(0) || kind != slots.parameter) { return false; }
+                } else {
+                    guard body.definition(v) is .result(op, _) else { return false; }
+                    _ producer = ctx.prototype(body.name(op));
+                    if (producer != ops.take && producer != call
+                        && !(producer == ops.indirect && callback_slot(ctx, body, op, 0, owner))) { return false; }
+                    if (kind == ops.indirect) {
+                        if (use.position == 0 || !callback_slot(ctx, body, use.user, use.position, owner)) { return false; }
+                    } else if (kind == ops.pack) {
+                        _ record = body.type_of(body.result(use.user));
+                        if (aggregate.element(ctx, record, use.position) != owner) { return false; }
+                    } else if (kind != call && kind != ops.ret && kind != slots.local
+                        && !(kind == slots.store && use.position == 1)) { return false; }
+                }
+                continue;
+            }
+            if (place.element_type(ctx, ctx.dialect_of(t), t) != owner) { continue; }
+            if (!ops.local_slot(ctx, body, v)) { return false; }
+            Int? cursor! = body.first_use(v);
+            while cursor is .some(edge) {
+                _ use = body.use_at(edge);
+                _ kind = ctx.prototype(body.name(use.user));
+                if (kind == ops.heap.free) { released = true; }
+                else if (kind == ops.heap.pointee) { projected$.set(true); }
+                else if (kind != destroy && kind != ops.take && kind != slots.store) {
+                    return false;
+                }
+                cursor = use.next;
+            }
+        }
+        return released;
+    }
+
+    /// 按值接收的切片句柄只能通过已证明只取址的入口槽使用。裸切片仍不能存入槽。
+    public Bool view_only(self, ir.Context& ctx, ir.Type formal) {
+        Bool found! = false;
+        for t in self.dependencies.referencing_types() {
+            for arg in ctx.arguments(t) {
+                if (arg != ir.Parameter.type_ref(formal)) { continue; }
+                _ d = ctx.dialect_of(t);
+                if (ctx.is_dialect(d, 0, "jiang.place") && place.element_type(ctx, d, t) == formal) { continue; }
+                if (self.borrows.owns_view(t)) { found = true; continue; }
+                Bool bound! = false;
+                for group in self.borrows.groups.slice() {
+                    if (group.loan == t && group.signature_view && group.replaceable && !group.reads_slot) {
+                        bound = true;
+                        break;
+                    }
+                }
+                if (!bound) { return false; }
+                found = true;
+            }
+        }
+        if (!found) { return false; }
+        // 每个参数槽对应唯一入口值，每个投影对应唯一解引用。两种位置都必须完整覆盖。
+        Int slots! = 0;
+        Int inputs! = 0;
+        for Int i in 0..self.body.value_count() {
+            _ v = self.body.value(i);
+            _ t = self.body.type_of(v);
+            if (t == formal) {
+                guard self.body.definition(v) is .argument(entry, _) && entry == self.body.block(0)
+                    && self.body.first_use(v) is .some(u) && self.body.use_at(u).next == null else { return false; }
+                inputs += 1;
+                continue;
+            }
+            _ d = ctx.dialect_of(t);
+            if (!ctx.is_dialect(d, 0, "jiang.place") || place.element_type(ctx, d, t) != formal) { continue; }
+            slots += 1;
+        }
+        for item in self.borrows.projections.slice() {
+            _ t = self.body.type_of(item.slot);
+            if (place.element_type(ctx, ctx.dialect_of(t), t) == formal) { slots -= 1; }
+        }
+        for item in self.borrows.parameters.slice() {
+            if (item.source == formal) { inputs -= 1; slots -= 1; }
+        }
+        // 布局请求按实际查询类型独立验证，不影响入口和投影的使用证明。
+        return slots == 0 && inputs == 0;
+    }
+
+    /// 裸指针允许按值传递或借用其所在的槽。共享句柄传出模板前仍须复核使用处。
+    public Bool pointer_value(self, ir.Context& ctx, ir.Type formal) {
+        for t in self.dependencies.referencing_types() {
+            for arg in ctx.arguments(t) {
+                if (arg != ir.Parameter.type_ref(formal)) { continue; }
+                _ d = ctx.dialect_of(t);
+                if (ctx.is_dialect(d, 0, "jiang.place") && place.element_type(ctx, d, t) == formal
+                    || func.is_pointer(ctx, t) || aggregate.tuple_size(ctx, t) != null
+                    || loan_types.is_capture(ctx, t) || ctx.is_dialect(d, 0, "jiang.ownership")
+                    && (string.equal(ctx.type_name(t), "exclusive") || self.reads_slot(t))) {
+                    break;
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public Void collect_borrows(
+        Self&! self, ir.Context& ctx, BorrowFact[]& facts, ir.OperationName borrow, ir.OperationName deref,
+        StorageOps? storage = null
+    ) {
+        if (self.body.block_count() == 0) { return; }
+        _ uses! = BorrowUses();
+        for fact in facts {
+            switch fact {
+                .address(i) => { uses.record(self.body.value(i)); },
+                .direct(_, _) => {},
+                .local(i, typed) => { uses.bind(self.body.value(i), typed); },
+                .call(i, inferred) => { uses.record_call(self.body.operation(i), inferred); },
+                .capture_call(_, _, _, _) => {},
+            }
+        }
+        map.WyHashMap<Int, Int> indices! = map.WyHashMap<Int, Int>();
+        // 入口参数已经由 Plan.function 绑定。回调还需追踪间接调用所用的嵌套参数。
+        for t in self.dependencies.referencing_types() {
+            if mem.boxed(ctx, t) is .some(inner) && parametric.parameter_symbol(ctx, inner) != null
+                && storage is .some(ops) {
+                Bool projected! = false;
+                if (Self.owner_view(ctx, self.body$.ref(), t, self.call, ops$.ref(), projected$.mut_ref())) {
+                    self.borrows.owners.add(t);
+                    if (!projected) { self.borrows.transfers.set(t.index, true); }
+                }
+            }
+            if self.contiguous.count() != 0 && BorrowGroups.view_element(ctx, t) is .some(formal)
+                && self.contiguous.contains(formal) {
+                self.borrows.signature_view(t, indices$.mut_ref());
+            }
+            if (func.is_pointer(ctx, t)) { self.borrows.callback_views(ctx, t, indices$.mut_ref()); }
+        }
+        if (!indices.empty() || !uses.empty() || !self.capture_types.empty()) {
+            self.borrows.analyze(ctx, self.body$.ref(), self.call, self.dependencies$.ref(), uses$.ref(),
+                borrow, deref, storage, indices);
+        }
+    }
+
+    public Evaluation? evaluation_at(self, ir.Context& ctx, Int index) {
+        _ op = self.body.operation(self.sites.get(index));
+        if (ctx.prototype(self.body.name(op)) != self.evaluation) { return null; }
+        _ attrs = self.body.attrs(op);
+        if (check_evaluation(ctx, self.body.name(op), attrs) != 0) { return null; }
+        guard ctx.arguments(attrs[0])[0] is .integer(i) else { return null; }
+        return Evaluation(query = attrs[0], region = i, result = self.body.type_of(self.body.result(op)),
+            location = self.body.location(op));
+    }
+
+    public Request request(self, ir.Context& ctx, ir.Substitution&! mapping, Int index) {
+        _ op = self.body.operation(self.sites.get(index));
+        _ name = ctx.prototype(self.body.name(op));
+        _ loc = self.body.location(op);
+        _ attrs = self.body.attrs(op);
+        if (attrs.length == 0) { return .unbound(loc); }
+        _ query = attrs[0];
+        if (self.invokes(name)) {
+            return .call(query, loc, self.call_layouts.get(op.index));
+        }
+        if (name == self.address) {
+            return .address(query, mapping.apply(ctx, self.body.type_of(self.body.result(op))));
+        }
+        if (name == self.evaluation) {
+            guard self.evaluation_at(ctx, index) is .some(item) else { return .unbound(loc); }
+            return .evaluate(item);
+        }
+        _ args = ctx.arguments(query);
+        if (name == self.table) {
+            guard args.length == 2 && args[0] is .symbol_ref(requirement)
+                && args[1] is .type_ref(t) else { return .unbound(loc); }
+            return .table(query, requirement, mapping.apply(ctx, t), op.index, loc);
+        }
+        if (parametric.is_layout(ctx, name)) {
+            guard parametric.Layout.bind(ctx, self.body$.ref(), op, mapping) is .some(item) else { return .unbound(loc); }
+            return .layout(item);
+        }
+        guard args.length == 1 && args[0] is .attribute(param) else { return .unbound(loc); }
+        _ value = mapping.apply(ctx, param);
+        guard params.ConstArg.decode(ctx, ctx.dialect_of(query), .attribute(value)) is .some(c)
+            else { return .unbound(loc); }
+        // 常量引用的签名和使用点必须保持同一名义类型。底层整数只用于构造具体字面量。
+        guard params.ConstArg.decode(ctx, ctx.dialect_of(query), .attribute(param)) is .some(formal)
+            && mapping.apply(ctx, formal.t) == c.t
+            && mapping.apply(ctx, self.body.type_of(self.body.result(op))) == c.t else { return .unbound(loc); }
+        if c.initializer(ctx) is .some(sig) { return .constant(.attribute(query, sig)); }
+        if c.payload(ctx) is .some(value_attr) {
+            if (!materializable(ctx, c.t)) { return .static_data(c, loc); }
+            return .constant(.attribute(query, value_attr));
+        }
+        _ storage = params.constant_storage(ctx, c.t);
+        guard c.bits(ctx) is .some(bits) && arith.scalar_literal(ctx, storage, bits) is .some(attr)
+            else { return .unbound(loc); }
+        return .constant(.attribute(query, attr));
+    }
+
+    /// 句柄折叠后，输入已是目标拥有者。清理计划使用原操作编号，须在它完成后再消去分配。
+    public Bool fold_allocations(
+        self, ir.Context& ctx, ir.Body&! body, list.ArrayList<ir.Operation>&! removed
+    ) {
+        for index in self.allocations.slice() {
+            _ op = body.operation(index);
+            _ value = body.input(op, 0);
+            _ result = body.result(op);
+            if (body.type_of(value) != body.type_of(result)) { continue; }
+            if (mem.boxed(ctx, body.type_of(value)) == null || !body.replace_uses(result, value)) { return false; }
+            removed.add(op);
+        }
+        return true;
+    }
+
+    /// 所有读取改写成功后才发布实例。原模板可继续服务其他调用点。
+    public ir.Body? materialize(
+        self, ir.Context& ctx, ir.Replacement[]& replacements,
+        ir.OperationName integer, ir.OperationName floating, BorrowPlan&? borrows = null,
+        calls.OperandPlan&? operands = null, map.WyHashMap<Int, ir.Body>&? static_values = null
+    ) {
+        if self.default_count > 0 {
+            guard operands is .some(bound) && bound.default_count() == self.default_count else { return null; }
+        }
+        _ extra = if borrows is .some(request) { request.projections } else { 0 };
+        (ir.Value, ir.Type)[]&? results = if borrows is .some(plan) { plan.results.slice() } else { null };
+        ir.Body body!;
+        if operands is .some(bound) && bound.binds_literals() {
+            list.ArrayList<(ir.Value, ir.Type)> combined! = list.ArrayList<(ir.Value, ir.Type)>();
+            if results is .some(items) { for item in items { combined.add(item); } }
+            bound.bind_results(combined$.mut_ref());
+            body = self.body.clone_with(ctx, replacements, extra, combined.slice());
+        } else { body = self.body.clone_with(ctx, replacements, extra, results); }
+        ir.Type[0] inputs = [];
+        for index in self.sites.slice() {
+            _ op = body.operation(index);
+            _ kind = ctx.prototype(body.name(op));
+            if (self.invokes(kind)) {
+                if borrows is .some(plan) && !plan.bind(ctx, body$.mut_ref(), op, self.borrows$.ref()) { return null; }
+                continue;
+            }
+            if (kind == self.address) { continue; }
+            if static_values is .some(values) && values.get(index) is .some(expression) {
+                if (!body.replace_leaf(ctx, op, expression)) { return null; }
+                continue;
+            }
+            ir.Type[1] outputs = [body.type_of(body.result(op))];
+            _ t = outputs[0];
+            if (func.symbol(ctx, body.attrs(op)[0]) != null) {
+                _ rule = ir.RewritePattern(body.name(op), func.constant_ref(ctx, t));
+                if (!body.rewrite(ctx, op, rule$.ref())) { return null; }
+                continue;
+            }
+            if (kind == self.table) {
+                guard mem.Global.decode(ctx, body.attrs(op)[0]) is .some(binding)
+                    && binding.address == t && !binding.writable
+                    && ctx.lookup_operation(ctx.dialect_of(t), "address_of") is .some(address) else { return null; }
+                _ target = ctx.specialize(address, inputs[..], outputs[..]);
+                _ rule = ir.RewritePattern(body.name(op), target);
+                if (!body.rewrite(ctx, op, rule$.ref())) { return null; }
+                continue;
+            }
+            if (aggregate.product_size(ctx, t) != null || aggregate.discriminant_type(ctx, t) != null) {
+                ir.RewritePattern rule! = ir.RewritePattern(body.name(op));
+                _ attr = body.attrs(op)[0];
+                ir.Parameter data;
+                if aggregate.Tag.decode(ctx, t) is .some(tag) {
+                    guard arith.IntegerConstant.decode(ctx, attr) is .some(literal)
+                        && arith.scalar_literal(ctx, tag.storage, literal.bits) == attr else { return null; }
+                    data = .bits(literal.bits);
+                } else { data = .attribute(attr); }
+                _ d = ctx.signature(self.call).dialect;
+                if (!aggregate.expand(d, ctx, rule$.mut_ref(), integer, floating, outputs[0], data, mem.null_literal)
+                    || !body.rewrite(ctx, op, rule$.ref(), consume_attributes = true)) { return null; }
+                continue;
+            }
+            _ constant = if arith.float_width(ctx, outputs[0]) != null { floating } else { integer };
+            _ target = ctx.specialize(constant, inputs[..], outputs[..]);
+            _ rule = ir.RewritePattern(body.name(op), target);
+            if (!body.rewrite(ctx, op, rule$.ref())) { return null; }
+        }
+        // 只精化源码中已确定的位置。局部变量即使传播为常量，借用检查仍须合并动态下标的来源。
+        ir.Attribute[0] empty = [];
+        for index in self.projections.slice() {
+            _ op = body.operation(index);
+            _ position = place.index_offset(ctx, body.attrs(op)[0]);
+            _ name = body.name(op);
+            if (!body.refine(ctx, op, name, empty[..])) { return null; }
+            guard position is .some(i) else { continue; }
+            guard body.definition(body.input(op, 1)) is .result(source, _)
+                && ctx.prototype(body.name(source)) == integer
+                && arith.IntegerConstant.decode(ctx, body.attrs(source)[0]) is .some(c)
+                && c.bits == UInt64(i) else { return null; }
+            if (!place.fold_index(ctx, body$.mut_ref(), op, i)) { return null; }
+        }
+        return body;
+    }
+}
