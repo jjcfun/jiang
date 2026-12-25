@@ -9,6 +9,8 @@ alias jir = import "../../../../src/compiler/pipeline/jir.jiang";
 alias convert = import "../../../../src/compiler/pipeline/convert.jiang";
 alias inputs = import "../../../../src/compiler/pipeline/inputs.jiang";
 alias pipeline = import "../../../../src/compiler/pipeline/pipeline.jiang";
+alias evaluations = import "../../../../src/compiler/pipeline/evaluations.jiang";
+alias reachability = import "../../../../src/compiler/pipeline/reachability.jiang";
 alias data_ir = import "../../../../src/compiler/pipeline/constant_data.jiang";
 alias packages = import "../../../../src/compiler/pipeline/package_graph.jiang";
 alias stages = import "../../../../src/compiler/pipeline/stages.jiang";
@@ -77,7 +79,7 @@ async Void select(UInt8[]& target, Bool signature = false) {
 
 /// 在同一会话反复请求失败的模块。错误不累加，恢复后不沿用上一次的失败或枚举值。
 async Void retry(
-    UInt8[]& bad, UInt8[]& good, UInt8[]& code, Bool cycle = false, UInt8[]& chain = ""
+    UInt8[]& bad, UInt8[]& good, UInt8[]& code, Bool cycle = false, UInt8[]& chain = "", UInt64 expected = 7
 ) {
     _ p! = convert.Pipeline();
     _ ops = jiang.FunctionOps.define(p.ctx$.mut_ref());
@@ -105,9 +107,8 @@ async Void retry(
                 _ tag = view.named_type(0, "Tag", site)$.some();
                 _ cases = view.cases(tag)$.some();
                 assert(cases.value_at(ctx, 0) == UInt64(3) && cases.value_at(ctx, 1) == UInt64(9));
-            } else if (chain.length > 0) {
-                _ chosen = view.names().definition(ctx, null, "chosen")$.some();
-                assert(view.constant(chosen) == ir.Parameter.bits(7));
+            } else if view.names().definition(ctx, null, "chosen") is .some(chosen) {
+                assert(view.constant(chosen) == ir.Parameter.bits(expected));
             } else {
                 _ sibling = view.names().definition(ctx, null, "sibling")$.some();
                 assert(output.read_check(p$.ref(), sibling) != null);
@@ -182,11 +183,95 @@ async Void defaults() {
     assert(view.constant(answer) == ir.Parameter.bits(124));
 }
 
+/// 检查后撤回常量。转换只消费本轮求值结果，不能把引用原样交给后端或重新解释初值。
+async Void missing_value() {
+    _ p! = convert.Pipeline();
+    _ ops = jiang.FunctionOps.define(p.ctx$.mut_ref());
+    p.ctx.publish_operations();
+    p.ctx.measure(p.source.func, .evaluation);
+    _ pass = p.function_pass(ops);
+    _ loaded! = inputs.FileInputs();
+    _ graph! = packages.Graph();
+    _ q! = jiang.signatures.Requests(pipeline.target(p$.ref()));
+    _ output! = stages.Publication();
+    _ errors! = diagnostic.DiagnosticStore();
+    _ entry = p.ctx.sources.set_overlay("test/rebuild/fixtures/modules/api.jiang",
+        "const Int chosen = 1 + 2; Int selected() { chosen } const Int answer = 7;");
+    assert(loaded.refresh(p$.mut_ref(), pass$.ref(), entry, graph$.mut_ref(), q$.mut_ref(),
+        output$.mut_ref(), errors$.mut_ref()) != null && errors.empty());
+    _ ctx = p.ctx$.ref();
+    _ view = loaded.program(p$.ref(), q$.ref())$.some();
+    _ chosen = view.names().definition(ctx, null, "chosen")$.some();
+    _ selected = view.names().definition(ctx, null, "selected")$.some();
+    assert(view.constant(chosen) == ir.Parameter.bits(3));
+    _ key = data_ir.evaluation_key(ctx, chosen, p.word, false);
+    assert(ctx.shared.invalidate(ctx.shared.read(key)$.some()));
+    assert(ctx.take_work(p.source.func, .evaluation) > 0);
+    _ access! = output.exclusive();
+    _ functions = access.value().results$.ref();
+    _ roots! = evaluations.Requests();
+    _ program! = reachability.Program();
+    for Int i in 0..2 {
+        if (i == 1) {
+            _ item! = functions.snapshot(ctx, chosen);
+            assert(item.evaluation != null && item.finish(p$.ref(), errors$.mut_ref()));
+            roots.register(p$.ref(), program$.mut_ref(), item.body$.move(), item.generic, item.nested,
+                item.evaluation, item.storage, item.constructor, item.facts$.move());
+        }
+        _ caller! = functions.snapshot(ctx, selected);
+        _ failure! = diagnostic.DiagnosticStore();
+        assert(!roots.bind(p$.ref(), caller.body$.mut_ref(), failure$.mut_ref()));
+        assert(failure.len() == 1 && string.equal(failure.get(0).code.text(), "missing_definition"));
+        assert(view.constant(chosen) == null && ctx.shared.read(key) == null);
+        assert(ctx.take_work(p.source.func, .evaluation) == 0);
+    }
+    // 一个生产者已认领 answer。明确失败时等待者不接管，未完成时由等待者重新求值。
+    _ answer = view.names().definition(ctx, null, "answer")$.some();
+    _ pending = data_ir.evaluation_key(ctx, answer, p.word, false);
+    assert(ctx.shared.invalidate(ctx.shared.read(pending)$.some()));
+    _ bindings = q.bindings(output.calls$.ref());
+    _ evaluation! = evaluations.Requests();
+    _ item! = functions.snapshot(ctx, answer);
+    assert(item.finish(p$.ref(), errors$.mut_ref()));
+    evaluation.register(p$.ref(), program$.mut_ref(), item.body$.move(), item.generic, item.nested,
+        item.evaluation, item.storage, item.constructor, item.facts$.move());
+    for Int i in 0..2 {
+        guard ctx.shared.try_request(pending) is .produce(ticket) else { assert(false); return; }
+        _ waiting! = diagnostic.DiagnosticStore();
+        {
+            Task<Bool> other = Task { [ref! evaluation, ref p, ref! program, ref! waiting, ref bindings] =>
+                evaluation.run(p, program, waiting, bindings, false)
+            };
+            assert(ctx.shared.waiter_count(pending) == 1);
+            if (i == 0) {
+                stages.report(errors$.mut_ref(), ir.Location(source = entry.index, start = 0, length = 0),
+                    "test_eval_failed", "evaluation failed");
+                assert(ctx.shared.finish(ticket, null));
+            } else { assert(ctx.shared.abandon(ticket)); }
+            assert(other.await() == (i == 1));
+        }
+        assert(waiting.empty() && errors.len() == 1 && string.equal(errors.get(0).code.text(), "test_eval_failed"));
+        assert(ctx.shared.waiter_count(pending) == 0 && ctx.take_work(p.source.func, .evaluation) == i);
+        if (i == 0) { assert(view.constant(answer) == null); }
+        else { assert(view.constant(answer) == ir.Parameter.bits(7)); }
+    }
+    assert(p.ctx.shared.idle());
+}
+
 async Int run() {
+    missing_value();
     _ bad! = std.StringBuilder();
     bad.append("struct Resource { Int value; } struct Invalid: Copyable { Resource resource; } ");
     bad.append("Int selected() { Invalid$.size() } const Int chosen = selected();");
     retry(bad.slice(), "Int sibling() { 7 }", "copyable_field_requires_copyable");
+    retry("Int read(Int n) { comptime { n } } Int local() { Int x = 3; x } const Int chosen = local();",
+        "Int read(Int n) { n } Int local() { Int x = 3; x } const Int chosen = local();",
+        "comptime_uninitialized_value", expected = 3);
+    retry("Int selected<A: const Int, B: const Int>() { A } const Int chosen = selected<7>();",
+        "Int selected<A: const Int, B: const Int>() { A } const Int chosen = selected<7, 9>();",
+        "generic_arg_arity_mismatch");
+    retry("const Bool chosen = twice(3) + 1; Int twice(Int n) { n * 2 }",
+        "const Int chosen = twice(3) + 1; Int twice(Int n) { n * 2 }", "function_body_type_mismatch");
     UInt8[]& good = "const Int chosen = 7;";
     UInt8[]& code = "recursive_const_initializer";
     UInt8[]& one = "while evaluating const chosen";
