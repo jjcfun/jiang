@@ -1,0 +1,155 @@
+// compiler-integration
+#doc(module)
+    从正式发布的异步函数和闭包构造 Core，核对入口、恢复体、挂起状态和捕获的帧存储。
+#end
+alias list = import "../../../../../src/compiler/support/list.jiang";
+import std;
+alias lowering = import "../../../../../src/compiler/pipeline/lowering.jiang";
+alias ir = import "../../../../../src/compiler/ir";
+alias arith = import "../../../../../src/compiler/dialect/core/arith";
+alias aggregate = import "../../../../../src/compiler/dialect/core/aggregate";
+alias func = import "../../../../../src/compiler/dialect/core/func";
+alias jiang = import "../../../../../src/compiler/dialect/jiang";
+alias convert = import "../../../../../src/compiler/pipeline/convert.jiang";
+alias pipeline = import "../../../../../src/compiler/pipeline/pipeline.jiang";
+alias inputs = import "../../../../../src/compiler/pipeline/inputs.jiang";
+alias packages = import "../../../../../src/compiler/pipeline/package_graph.jiang";
+alias stages = import "../../../../../src/compiler/pipeline/stages.jiang";
+alias diagnostic = import "../../../../../src/compiler/diagnostic.jiang";
+alias domains = import "../../../../../src/compiler/support/domains.jiang";
+alias fs = import "../../../../../src/compiler/system/fs.jiang";
+
+ir.Operation producer(ir.Body& body, ir.Value value) {
+    guard body.definition(value) is .result(op, _) else { assert(false); return body.root(); }
+    return op;
+}
+
+UInt64 bits(ir.Context& ctx, ir.Body& body, ir.Value value) {
+    return arith.IntegerConstant.decode(ctx, body.attrs(producer(body, value))[0])$.some().bits;
+}
+
+/// 恢复分派按实际目标块编码。状态零用于首次进入，其他状态必须各有一次保存和一次分派。
+Void dispatch(convert.Pipeline& p, ir.Body& original, ir.Body& resume) {
+    _ ctx = p.ctx$.ref();
+    _ start = resume.block(0);
+    _ initial = resume.last(start)$.some();
+    assert(resume.name(initial) == p.branches.cond_br);
+    _ compare = producer(resume, resume.input(initial, 0));
+    _ state = resume.input(compare, 0);
+    _ read = producer(resume, state);
+    assert(ctx.prototype(resume.name(read)) == p.memory.load);
+    assert(bits(ctx, resume, resume.input(compare, 1)) == 0);
+    _ address = resume.input(read, 0);
+    _ field = producer(resume, address);
+    assert(aggregate.index_of(ctx, resume.attrs(field)[0]) == 0);
+    _ cursor! = resume.successor(initial, 1);
+    Int awaits! = 0;
+    for Int i in 0..original.block_count() {
+        _ edge = original.last(original.block(i))$.some();
+        _ kind = original.name(edge);
+        if (kind != p.control.suspend && kind != p.control.cleanup) { continue; }
+        if (kind == p.control.suspend) { awaits += 1; }
+        _ id = UInt64(original.successor(edge, 0).index);
+        _ branch = resume.last(cursor)$.some();
+        assert(resume.name(branch) == p.branches.cond_br);
+        _ check = producer(resume, resume.input(branch, 0));
+        assert(ctx.prototype(resume.name(check)) == p.math.cmpi && resume.input(check, 0) == state);
+        assert(arith.decode_predicate(ctx, resume.attrs(check)[0]) == arith.Predicate.eq);
+        assert(id != 0 && bits(ctx, resume, resume.input(check, 1)) == id);
+        _ saved! = 0;
+        _ use! = resume.first_use(address);
+        while use is .some(index) {
+            _ access = resume.use_at(index);
+            use = access.next;
+            _ op = access.user;
+            if (ctx.prototype(resume.name(op)) != p.memory.store) { continue; }
+            if (bits(ctx, resume, resume.input(op, 1)) == id) { saved += 1; }
+        }
+        assert(saved == 1);
+        cursor = resume.successor(branch, 1);
+    }
+    assert(awaits == 2);
+    assert(ctx.prototype(resume.name(resume.last(cursor)$.some())) == p.functions.trap);
+}
+
+/// 入口返回的恢复地址必须指向同一声明下的恢复体。闭包环境紧随状态和调用者存储。
+async Void check_group(
+    convert.Pipeline& p, ir.Body& original, jiang.applications.Bindings& bindings,
+    diagnostic.DiagnosticStore&! errors, Bool capture
+) {
+    _ ctx = p.ctx$.ref();
+    _ group = stages.lower_group(p, original, errors, bindings)$.some();
+    assert(group.len() >= 2 && errors.empty());
+    _ start = group.ref_at(0);
+    assert(p.functions.verify(ctx, start));
+    _ origin = func.symbol(ctx, original.attrs(original.root())[0])$.some();
+    assert(func.symbol(ctx, start.attrs(start.root())[0]) == origin);
+    _ end = start.last(start.block(0))$.some();
+    _ packed = producer(start, start.input(end, 0));
+    _ view = producer(start, start.input(packed, 1));
+    _ address = producer(start, start.input(view, 0));
+    assert(ctx.prototype(start.name(address)) == p.functions.address_of);
+    _ callback = start.attrs(address)[0];
+    assert(ctx.scope(func.symbol(ctx, callback)$.some()) == origin);
+    Bool found! = false;
+    for ref item in group.slice() {
+        if (item.attrs(item.root())[0] != callback) { continue; }
+        assert(!found && p.functions.verify(ctx, item));
+        if (!capture) { dispatch(p, original, item); }
+        found = true;
+    }
+    assert(found);
+    if (!capture) { return; }
+    _ entry = start.block(0);
+    assert(start.argument_count(entry) == 2);
+    _ environment = start.argument(entry, 1);
+    assert(start.type_of(environment) == original.type_of(original.argument(original.block(0), 0)));
+    _ use = start.use_at(start.first_use(environment)$.some());
+    assert(use.position == 1 && ctx.prototype(start.name(use.user)) == p.memory.store);
+    _ slot = producer(start, start.input(use.user, 0));
+    assert(ctx.prototype(start.name(slot)) == p.memory.field && aggregate.index_of(ctx, start.attrs(slot)[0]) == 2);
+}
+
+async Int run() {
+    _ p! = convert.Pipeline();
+    _ ops = jiang.FunctionOps.define(p.ctx$.mut_ref());
+    p.ctx.publish_operations();
+    _ pass = p.function_pass(ops);
+    _ q! = jiang.signatures.Requests(pipeline.target(p$.ref()));
+    _ graph! = packages.Graph();
+    _ loaded! = inputs.FileInputs();
+    _ output! = stages.Publication();
+    _ errors! = diagnostic.DiagnosticStore();
+    _ path = try fs.canonical_path("test/rebuild/run/frame_sources.jiang") catch { return 1; };
+    _ entry = p.ctx.sources.load_path(path[..])$.some();
+    assert(loaded.refresh(p$.mut_ref(), pass$.ref(), entry, graph$.mut_ref(),
+        q$.mut_ref(), output$.mut_ref(), errors$.mut_ref()) != null && errors.empty());
+    // 检查阶段不读取调度器正文。按正式 Core 目标扩展依赖，保留本轮转换使用的定义。
+    _ text! = std.StringBuilder();
+    Bool packed! = false;
+    _ selected! = lowering.run(p$.mut_ref(), ops, loaded.target(.core_ir), q$.mut_ref(),
+        text$.mut_ref(), errors$.mut_ref(), packed$.mut_ref(), graph$.ref(), output, true)$.some();
+    assert(errors.empty() && text.slice().length > 0);
+    _ view = loaded.program(p$.ref(), q$.ref())$.some();
+    _ ctx = p.ctx$.ref();
+    _ names = view.names();
+    _ sum = names.definition(ctx, null, "sum")$.some();
+    _ invoke = names.definition(ctx, null, "invoke")$.some();
+    _ access! = selected.exclusive();
+    _ bindings = q.bindings(selected.calls$.ref());
+    _ functions = access.value().results$.ref();
+    _ body = view.body(functions, sum)$.some();
+    check_group(p$.ref(), body.body$.ref(), bindings$.ref(), errors$.mut_ref(), false);
+    for Int i in 0..functions.len() {
+        if (ctx.scope(functions.symbol_at(i)) != invoke) { continue; }
+        _ nested = functions.body_at(i);
+        if (!func.is_async(ctx, nested.attrs(nested.root())[0])) { continue; }
+        check_group(p$.ref(), nested, bindings$.ref(), errors$.mut_ref(), true);
+        return 0;
+    }
+    return 1;
+}
+
+Int main() {
+    return coroutine.sync(domains.coordinator) { run() };
+}
