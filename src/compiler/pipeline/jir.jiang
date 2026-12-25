@@ -110,14 +110,21 @@ public struct Program: Movable {
         return field.target.encode(self.pipeline.ctx$.ref());
     }
 
-    /// 文档只依赖实际读取的文件。空文档也要观察修订，添加注释时才能使旧结果失效。
-    UInt8[]^? markdown(self, ir.Location site, Fn<Void, ir.RequestObservation>&? observe) {
+    /// 空文档和空标签集也依赖文件修订，新增内容时需要撤回旧查询。
+    ir.RequestObservation? source_read(self, jiang.File& file, Fn<Void, ir.RequestObservation>&? observe) {
         _ ctx = self.pipeline.ctx$.ref();
-        guard self.sources is .some(files) && site.source is .some(id) && files.find(id) is .some(file)
-            && ctx.sources.loaded_revision(ir.SourceId(id)) is .some(revision) && file.current(ctx, revision)
+        _ id = file.id();
+        guard ctx.sources.loaded_revision(ir.SourceId(id)) is .some(revision) && file.current(ctx, revision)
             && ctx.shared.read(parser.source_key(ctx, id)) is .some(input)
             && input.value == parser.source_version(ctx, id, revision) else { return null; }
         if observe is .some(record) { record(input); }
+        return input;
+    }
+
+    UInt8[]^? markdown(self, ir.Location site, Fn<Void, ir.RequestObservation>&? observe) {
+        _ ctx = self.pipeline.ctx$.ref();
+        guard self.sources is .some(files) && site.source is .some(id) && files.find(id) is .some(file)
+            && self.source_read(file, observe) is .some(input) else { return null; }
         _ text = file.markdown(ctx.sources$.ref(), site.start);
         if (!ctx.shared.current(input)) { return null; }
         return text;
@@ -128,13 +135,58 @@ public struct Program: Movable {
         return self.markdown(site, observe);
     }
 
-    public UInt8[]^? documentation(self, Field field, Fn<Void, ir.RequestObservation>&? observe = null) {
+    ir.Location? field_site(self, Field field) {
         guard self.reference(field) != null && self.fields(field.target.owner) is .some(fields) else { return null; }
         _ ctx = self.pipeline.ctx$.ref();
         _ member = fields.member(ctx, field.target.ordinal);
         _ file = self.names().file_at(self.names().owner(field.target.owner));
-        return self.markdown(ir.Location(source = file, start = member.start,
-            length = ctx.attribute_name(member.name).length), observe);
+        return ir.Location(source = file, start = member.start, length = ctx.attribute_name(member.name).length);
+    }
+
+    public UInt8[]^? documentation(self, Field field, Fn<Void, ir.RequestObservation>&? observe = null) {
+        guard self.field_site(field) is .some(site) else { return null; }
+        return self.markdown(site, observe);
+    }
+
+    /// 文件修订确定声明位置。按源码顺序交付常量符号，读取类型和值时才观察对应的求值请求。
+    Bool visit_metadata(
+        self, Int id, Int? target, Fn<Void, ir.Symbol, ir.Location> visit, Fn<Void, ir.RequestObservation>&? observe
+    ) {
+        guard self.sources is .some(files) && files.find(id) is .some(file)
+            && self.source_read(file, observe) is .some(input)
+            && self.names().module_at(file.root.location(file.root.root())) is .some(module) else { return false; }
+        _ ctx = self.pipeline.ctx$.ref();
+        _ scope = self.names().scope_at(module);
+        for index in file.other_declarations.slice() {
+            _ item = file.root.children().slice()[index]$.ref();
+            guard jiang.Metadata.from_body(ctx, item) is .some(tag) && tag.owner == target else { continue; }
+            _ attrs = item.attrs(item.root());
+            guard self.names().direct(ctx, scope, ctx.attribute_name(attrs[1])) is .some(symbol)
+                && self.names().constant_initializer(symbol) else { return false; }
+            visit(symbol, item.location(item.root()));
+        }
+        return ctx.shared.current(input);
+    }
+
+    public Bool metadata(
+        self, Int module, Fn<Void, ir.Symbol, ir.Location> visit, Fn<Void, ir.RequestObservation>&? observe = null
+    ) {
+        guard self.names().file_at(module) is .some(id) else { return false; }
+        return self.visit_metadata(id, null, visit, observe);
+    }
+
+    public Bool metadata(
+        self, ir.Symbol symbol, Fn<Void, ir.Symbol, ir.Location> visit, Fn<Void, ir.RequestObservation>&? observe = null
+    ) {
+        guard self.names().declaration_site(symbol) is .some(site) && site.source is .some(id) else { return false; }
+        return self.visit_metadata(id, site.start, visit, observe);
+    }
+
+    public Bool metadata(
+        self, Field field, Fn<Void, ir.Symbol, ir.Location> visit, Fn<Void, ir.RequestObservation>&? observe = null
+    ) {
+        guard self.field_site(field) is .some(site) && site.source is .some(id) else { return false; }
+        return self.visit_metadata(id, site.start, visit, observe);
     }
 
     /// 从调用点检查别名权限，再按原声明的归属逐项过滤重载。
@@ -163,16 +215,21 @@ public struct Program: Movable {
 
     /// 只读取已冻结的常量。求值与等待由外层调度，静态地址在本次读取内还原为值。
     public ir.Parameter? constant(self, ir.Symbol symbol, Fn<Void, ir.RequestObservation>&? observe = null) {
+        guard self.typed_constant(symbol, observe) is .some(_, value) else { return null; }
+        return value;
+    }
+
+    /// 省略类型的非字面量由已检查的正文给出类型。即使没有布局使用方也能读取同一份冻结值。
+    public (ir.Type, ir.Parameter)? typed_constant(
+        self, ir.Symbol symbol, Fn<Void, ir.RequestObservation>&? observe = null
+    ) {
         _ ctx = self.pipeline.ctx$.ref();
         guard self.names().header(symbol) is .some(header)
             && header.method.evaluation == jiang.Evaluation.constant else { return null; }
-        // 省略类型的非字面量在求值前只有占位签名。沿用普通表达式读取的带类型结果。
-        _ resolution = self.pipeline.resolution$.ref();
-        if header.method.inferred_evaluation() {
-            guard resolution.dimension(ctx, symbol, observe) is .some(arg) else { return null; }
-            return arg.data(ctx);
-        }
-        guard ctx.shared.read(resolution.ops.signature_key(ctx, symbol)) is .some(signature)
+        _ ops = self.pipeline.resolution.ops;
+        _ key = if header.method.inferred_evaluation() { ops.body_key(ctx, symbol) }
+            else { ops.signature_key(ctx, symbol) };
+        guard ctx.shared.read(key) is .some(signature)
             && func.component(ctx, signature.value, 0) is .some(t)
             && ctx.shared.read(data_ir.evaluation_key(ctx, symbol, t, false)) is .some(result) else { return null; }
         if observe is .some(record) { record(signature); record(result); }
@@ -181,7 +238,7 @@ public struct Program: Movable {
             && values.get(symbol.index) is .some(value)
             && data_ir.argument(ctx, value$.get(), values$.ref()) is .some(answer)
             && ctx.shared.current(signature) && ctx.shared.current(result) else { return null; }
-        return answer;
+        return (t, answer);
     }
 
     /// 类型与常量形参共享声明顺序。常量使用声明名，不向消费者暴露内部符号前缀。
