@@ -83,7 +83,7 @@ public struct Pass: Movable {
         self.remaining = budget;
         self.location = root.location(root.root());
         UInt64[0] args = [];
-        self.stack.add(Frame(root, args[..], null, 0));
+        self.stack.add(Frame(root, args[..], null, null));
     }
 
     public Bool in_call(self) { return self.stack.len() > 1; }
@@ -111,7 +111,7 @@ public struct Pass: Movable {
             guard self.memory.slice_element(ctx, base, offset + i, p.byte) is .some(address)
                 && self.memory.borrowable(ctx, address) else { return fallback; }
             list.ArrayList<Cell>&! cells = self.memory.cells$.mut_ref();
-            _ index = frame.root_cell(cells, Int(address >> 1));
+            _ index = frame.root_cell(cells, storage.slot(address));
             if (!cells.get(index).initialized) { return fallback; }
             guard frame.access_path(ctx, cells, fields, index, null) is .some(byte) else { return fallback; }
             bytes.add(UInt8(byte));
@@ -122,7 +122,7 @@ public struct Pass: Movable {
     /// 仅当控制流到达调用点时才向宿主请求函数体。进入被调函数前复制实参。
     public Void enter(Self&! self, ir.Body& body, Int index) {
         _ args = self.stack.ref_at(self.stack.len() - 1).arguments.slice();
-        _ next = Frame(body, args, index, self.memory.cells.len());
+        _ next = Frame(body, args, index, self.memory.mark());
         self.stack.add(next);
     }
 
@@ -145,7 +145,7 @@ public struct Pass: Movable {
             self.location = body.location(frame.cursor);
             if top >= 128 && event is .call(_) { return .recursion_limit; }
             guard event is .returned(bits) else { return event; }
-            storage.expire(self.memory.cells$.mut_ref(), frame.start);
+            self.memory.expire(frame.start);
             self.stack.truncate(top);
             if (top == 0) { return event; }
             self.resume(root, functions, bits);
@@ -156,13 +156,13 @@ public struct Pass: Movable {
 
 struct Frame: Movable {
     public Int? target;
-    public Int start;
+    public Int? start;
     list.ArrayList<UInt64> values!;
     public list.ArrayList<UInt64> arguments!;
     list.ArrayList<Int> path!;
     public ir.Operation cursor!;
 
-    public init(self, ir.Body& body, UInt64[]& args, Int? target, Int start) {
+    public init(self, ir.Body& body, UInt64[]& args, Int? target, Int? start) {
         self.target = target;
         self.start = start;
         self.values = list.ArrayList<UInt64>(body.value_count());
@@ -209,7 +209,7 @@ struct Frame: Movable {
     Void prepare_destination(
         self, ir.Context& ctx, ir.Type t, list.ArrayList<Cell>&! cells, list.ArrayList<UInt64>&! fields
     ) {
-        _ root = Int(self.arguments.get(0) >> 1);
+        _ root = storage.slot(self.arguments.get(0));
         Cell&! cell = cells.mut_ref_at(root);
         if (cell.initialized || cell.parent != null || cell.global != null) { return; }
         cell.bits = self.reserve_fields(ctx, t, fields);
@@ -305,14 +305,17 @@ struct Frame: Movable {
 
     /// 句柄可能藏在记录、元组或活动载荷中。每次使用都沿当前位置读取，覆盖后不能复用旧地址。
     Event? heap_access(
-        Self&! self, convert.Pipeline& p, ir.Body& body, list.ArrayList<Cell>&! cells,
+        Self&! self, convert.Pipeline& p, ir.Body& body, storage.Memory&! memory,
         list.ArrayList<UInt64>&! fields, Bool release
     ) {
         _ holder = self.input(body, 0);
-        _ root = self.root_cell(cells, Int(holder >> 1));
-        if (!cells.get(root).live) { return Event.access_error(.expired); }
-        if (cells.get(root).global != null && !cells.get(root).initialized) { return Event.access_error(.runtime); }
-        guard self.access_path(p.ctx$.ref(), cells, fields, root, null) is .some(bits) else {
+        if (!memory.current(holder)) { return Event.access_error(.expired); }
+        _ root = self.root_cell(memory.cells$.ref(), storage.slot(holder));
+        if (!memory.cells.get(root).live) { return Event.access_error(.expired); }
+        if (memory.cells.get(root).global != null && !memory.cells.get(root).initialized) {
+            return Event.access_error(.runtime);
+        }
+        guard self.access_path(p.ctx$.ref(), memory.cells$.mut_ref(), fields, root, null) is .some(bits) else {
             return Event.trap(.inactive_payload);
         }
         _ handle = p.element(body.type_of(body.input(self.cursor, 0)))$.some();
@@ -321,12 +324,12 @@ struct Frame: Movable {
             self.cursor = body.next(self.cursor)$.some();
             return null;
         }
-        _ target = Int(raw >> 1);
-        if (target >= cells.len() || !cells.get(target).heap || !cells.get(target).live) {
+        _ target = storage.slot(raw);
+        if (!memory.current(raw) || !memory.cells.get(target).heap || !memory.cells.get(target).live) {
             return Event.access_error(.expired);
         }
         if (release) {
-            cells.mut_ref_at(target).live = false;
+            memory.cells.mut_ref_at(target).live = false;
             self.cursor = body.next(self.cursor)$.some();
         } else { self.resume(body, bits | (holder & 1)); }
         return null;
@@ -351,7 +354,7 @@ struct Frame: Movable {
         if memory.lifetime(raw) is .some(error) { return Event.access_error(error); }
         if (raw == storage.null_address) { return Event.trap(.out_of_bounds); }
         _ item = p.element(body.type_of(body.result(self.cursor)))$.some();
-        _ cell = memory.cells.get(Int(raw >> 1));
+        _ cell = memory.cells.get(storage.slot(raw));
         if (p.layout(item).size != p.layout(cell.element).size) { return Event.trap(.invalid_cast); }
         guard memory.offset(p.ctx$.ref(), raw, Int(self.input(body, 1))) is .some(next) else {
             return Event.trap(.out_of_bounds);
@@ -366,7 +369,7 @@ struct Frame: Movable {
         if memory.lifetime(raw) is .some(error) { return Event.access_error(error); }
         _ target = body.type_of(body.result(self.cursor));
         if (func.is_pointer(p.ctx$.ref(), target)) {
-            if (raw == storage.null_address || memory.cells.get(Int(raw >> 1)).function == null) {
+            if (raw == storage.null_address || memory.cells.get(storage.slot(raw)).function == null) {
                 return Event.trap(.invalid_cast);
             }
             self.resume(body, raw);
@@ -374,7 +377,7 @@ struct Frame: Movable {
         }
         _ t = p.pointer(target)$.some().element;
         if (raw != storage.null_address && t != p.functions.unit_type) {
-            _ element = memory.cells.get(Int(raw >> 1)).element;
+            _ element = memory.cells.get(storage.slot(raw)).element;
             if (element != t && !same_width(p, t, element)) { return Event.trap(.invalid_cast); }
         }
         self.resume(body, raw);
@@ -382,19 +385,20 @@ struct Frame: Movable {
     }
 
     Event? access(
-        Self&! self, convert.Pipeline& p, ir.Body& body, list.ArrayList<Cell>&! cells,
+        Self&! self, convert.Pipeline& p, ir.Body& body, storage.Memory&! memory,
         list.ArrayList<UInt64>&! fields, Bool write
     ) {
         _ op = self.cursor;
         // 地址最低位保留原存储的只读限制，视图转换不会丢失这项限制。
         _ raw = self.input(body, 0);
         if (raw == storage.null_address) { return Event.trap(.out_of_bounds); }
-        _ index = Int(raw >> 1);
-        _ cell = cells.get(index);
-        _ root = self.root_cell(cells, index);
-        _ owner = cells.get(root);
+        if (!memory.current(raw)) { return Event.access_error(.expired); }
+        _ index = storage.slot(raw);
+        _ cell = memory.cells.get(index);
+        _ root = self.root_cell(memory.cells$.ref(), index);
+        _ owner = memory.cells.get(root);
         if owner.allocation is .some(base) {
-            _ allocation = cells.get(base);
+            _ allocation = memory.cells.get(base);
             if (!allocation.live) { return Event.access_error(.dead); }
             if (owner.position >= allocation.count) { return Event.trap(.out_of_bounds); }
             if (!owner.initialized && (!write || root != index)) { return Event.access_error(.uninitialized); }
@@ -412,7 +416,7 @@ struct Frame: Movable {
         }
         if (write && (raw & 1) != 0) { return Event.access_error(.readonly); }
         if cell.parent is .some(base)
-            && aggregate.ArrayType.decode(p.ctx$.ref(), cells.get(base).element) is .some(array)
+            && aggregate.ArrayType.decode(p.ctx$.ref(), memory.cells.get(base).element) is .some(array)
             && (cell.position >= array.storage_count() || write && cell.position >= array.length) {
             return Event.trap(.out_of_bounds);
         }
@@ -428,21 +432,18 @@ struct Frame: Movable {
             fields.add(UInt64(member));
             fields.add(data);
         }
-        guard self.access_path(p.ctx$.ref(), cells, fields, root, value) is .some(bits) else {
+        guard self.access_path(p.ctx$.ref(), memory.cells$.mut_ref(), fields, root, value) is .some(bits) else {
             return Event.trap(.inactive_payload);
         }
         // 整个局部值被取走后，后续赋值使用新单元。旧指针和切片仍指向已失效的单元。
         if (p.ctx.prototype(body.name(op)) == p.memory.take && root == index && !owner.heap && owner.global == null) {
-            cells.mut_ref_at(root).moved = true;
-            self.values.set(body.input(op, 0).index, UInt64(cells.len()) << 1);
-            cells.add(Cell(element = owner.element, bits = 0, initialized = false));
+            memory.cells.mut_ref_at(root).moved = true;
+            self.values.set(body.input(op, 0).index, memory.local(owner.element, 0, false));
         }
         if (variant) {
             _ member = aggregate.index_of(p.ctx$.ref(), body.attrs(op)[0])$.some();
             _ payload = p.element(body.type_of(body.result(op)))$.some();
-            _ next = cells.len();
-            cells.add(Cell(element = payload, bits = 0, parent = index, position = member));
-            self.resume(body, UInt64(next) << 1);
+            self.resume(body, memory.project(raw, member, payload)$.some());
         } else if (write) { self.cursor = body.next(op)$.some(); }
         else if (tag && aggregate.sum_storage(p.ctx$.ref(), cell.element) != null) {
             self.resume(body, fields.get(Int(bits)));
@@ -514,7 +515,7 @@ struct Frame: Movable {
             if (kind == p.functions.call_indirect) {
                 _ raw = self.input(body, 0);
                 _ t = body.type_of(body.input(op, 0));
-                guard raw >> 1 < UInt64(memory.cells.len()) && memory.cells.get(Int(raw >> 1)).function is .some(attr)
+                guard memory.current(raw) && memory.cells.get(storage.slot(raw)).function is .some(attr)
                     && func.matches_pointer(p.ctx$.ref(), t, attr) else { return .trap(.invalid_cast); }
                 self.collect(body, 1, body.input_count(op) - 1);
                 return .call(attr);
@@ -523,6 +524,7 @@ struct Frame: Movable {
                 self.collect(body, 0, body.input_count(op));
                 // 构造目标由调用者提供。仅预留字段空间，哪些字段已经可读由确定赋值分析保证。
                 if body.input_count(op) > 0 && p.element(body.type_of(body.input(op, 0))) is .some(t) {
+                    if (!memory.current(self.arguments.get(0))) { return .access_error(.expired); }
                     self.prepare_destination(p.ctx$.ref(), t, memory.cells$.mut_ref(), fields);
                 }
                 return .call(body.attrs(op)[0]);
@@ -593,15 +595,13 @@ struct Frame: Movable {
             }
             if (kind == p.memory.heap.pointee || kind == p.memory.heap.free) {
                 _ release = kind == p.memory.heap.free;
-                if self.heap_access(p, body, memory.cells$.mut_ref(), fields, release) is .some(error) { return error; }
+                if self.heap_access(p, body, memory, fields, release) is .some(error) { return error; }
                 continue;
             }
             if (kind == p.memory.alloc || kind == p.memory.alloc_init) {
                 _ t = p.element(body.type_of(body.result(op)))$.some();
                 _ bits = if kind == p.memory.alloc_init { self.input(body, 0) } else { UInt64(0) };
-                _ index = memory.cells.len();
-                memory.cells.add(Cell(element = t, bits = bits, initialized = kind == p.memory.alloc_init));
-                self.resume(body, UInt64(index) << 1);
+                self.resume(body, memory.local(t, bits, kind == p.memory.alloc_init));
                 continue;
             }
             _ slices = p.memory.slices;
@@ -622,7 +622,7 @@ struct Frame: Movable {
             }
             if kind == slices.borrow && p.element(body.type_of(body.input(op, 0))) is .some(t)
                 && mem.Slice.owned(p.ctx$.ref(), t) != null {
-                if self.access(p, body, memory.cells$.mut_ref(), fields, false) is .some(error) { return error; }
+                if self.access(p, body, memory, fields, false) is .some(error) { return error; }
                 continue;
             }
             if (kind == slices.borrow || kind == slices.range || kind == slices.suffix) {
@@ -670,15 +670,16 @@ struct Frame: Movable {
                 _ position = if kind == p.memory.index { Int(self.input(body, 1)) }
                     else { aggregate.index_of(p.ctx$.ref(), body.attrs(op)[0])$.some() };
                 _ element = p.element(body.type_of(body.result(op)))$.some();
-                _ next = memory.cells.len();
-                memory.cells.add(Cell(element = element, bits = 0, parent = Int(base >> 1), position = position));
-                self.resume(body, (UInt64(next) << 1) | (base & 1));
+                guard memory.project(base, position, element) is .some(address) else {
+                    return .access_error(.expired);
+                }
+                self.resume(body, address);
                 continue;
             }
             _ write = kind == p.memory.store || kind == p.memory.write || kind == p.memory.init_variant;
             if (write || kind == p.memory.load || kind == p.memory.take
                 || kind == p.memory.read || kind == p.memory.load_tag) {
-                if self.access(p, body, memory.cells$.mut_ref(), fields, write) is .some(error) { return error; }
+                if self.access(p, body, memory, fields, write) is .some(error) { return error; }
                 continue;
             }
             if (kind == p.memory.retype) {
@@ -686,7 +687,7 @@ struct Frame: Movable {
                 _ target = mem.element_type(p.ctx$.ref(), body.type_of(body.result(op)))$.some();
                 if (raw == storage.null_address) { return .trap(.invalid_cast); }
                 if memory.lifetime(raw) is .some(error) { return .access_error(error); }
-                if (!mem.is_opaque(p.ctx$.ref(), target) && memory.cells.get(Int(raw >> 1)).element != target) {
+                if (!mem.is_opaque(p.ctx$.ref(), target) && memory.cells.get(storage.slot(raw)).element != target) {
                     return .trap(.invalid_cast);
                 }
                 self.resume(body, raw);
@@ -733,7 +734,7 @@ public ir.Parameter? freeze(
     _ cells = memory.cells.slice();
     // 函数地址只冻结为已验证的符号签名。求值器的单元编号不跨求值或代码生成边界。
     if (func.is_pointer(ctx, t)) {
-        guard bits >> 1 < UInt64(cells.length) && cells[Int(bits >> 1)].function is .some(sig)
+        guard memory.current(bits) && cells[storage.slot(bits)].function is .some(sig)
             && initializer is .some(owner) && func.symbol(ctx, sig) is .some(symbol)
             && jiang.objects.table_symbol(ctx, symbol) == owner
             && func.matches_pointer(ctx, t, sig) else { return null; }
@@ -742,7 +743,7 @@ public ir.Parameter? freeze(
     if (mem.Pointer.decode(ctx, t) != null) {
         // 空指针没有来源。只保存类型化的零值，不把本次求值的地址编号写进常量。
         if (bits == storage.null_address) { return ir.Parameter.bits(0); }
-        if bits >> 1 < UInt64(cells.length) && memory.lifetime(bits) is .some(reason) {
+        if memory.lifetime(bits) is .some(reason) {
             failure$.set(Event.access_error(reason));
         }
         return null;
@@ -760,8 +761,8 @@ public ir.Parameter? freeze(
             offset = fields[start + 1];
             length = fields[start + 2];
         }
-        if (raw == storage.null_address || raw >> 1 >= UInt64(cells.length)) { return null; }
-        Int cursor! = Int(raw >> 1);
+        if (raw == storage.null_address || !memory.current(raw)) { return null; }
+        Int cursor! = storage.slot(raw);
         if slice is .some(view) {
             guard aggregate.ArrayType.decode(ctx, cells[cursor].element) is .some(array)
                 && array.element == view.element && offset <= UInt64(array.length)
