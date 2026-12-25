@@ -1848,9 +1848,35 @@ if grep -Eq 'jiang.param|core[.]generic[.]' "$work/generic.core"; then exit 1; f
 test "$(grep -c '^core.func.func(' "$work/demand.core")" -eq 2
 if grep -Fq '@unused' "$work/demand.core"; then exit 1; fi
 
+# 只统计真实调用的目标，排除已登记但没有被调用的签名。
+check_call_targets() {
+    local file=$1 name=$2 expected=$3 actual
+    actual=$(grep -E "core[.]func[.]call[(].*signature<@$name::" "$file" |
+        sed -E 's/.*signature<@([^>]+>).*/\1/' | sort | uniq -c | awk '{print $1}' | sort -n | paste -sd ' ' -)
+    if [ "$actual" != "$expected" ]; then
+        echo "$file $name targets $actual expected $expected" >&2
+        return 1
+    fi
+}
+
+# 按声明分别核对模板的推导义务与已绑定调用点，具体实例另查 Core。
+check_bound_calls() {
+    local file=$1 name=$2 expected=$3
+    awk -v name="$name" -v expected="$expected" '
+        /jiang[.]obligation[(][)] #jiang[.]generic_call</ && index($0, "declaration<@" name ",") { obligations++ }
+        /jiang[.]call[(]/ && index($0, "signature<@" name "::@<instance.") { count++ }
+        END {
+            if (count != expected || obligations != expected) {
+                print FILENAME, name, count + 0, "obligations", obligations + 0, "expected", expected > "/dev/stderr"
+                exit 1
+            }
+        }
+    ' "$file"
+}
+
 # 标量、单借用和双借用实例复用同一调用点。回到 AST 会为每个借用实例重做一次实参推导。
-"$JIANGC" --dump-resolution -o "$work/relay.queries" test/rebuild/run/specialization_loans.jiang
-test "$(grep -Fc 'jiang.inferred_call() #core.generic.declaration<@pass,' "$work/relay.queries")" -eq 1
+"$JIANGC" --dump-sema-all -o "$work/relay.queries" test/rebuild/run/specialization_loans.jiang
+check_bound_calls "$work/relay.queries" "pass" 1
 "$JIANGC" --dump-sema -o "$work/select.sema" test/rebuild/run/generic_function_life.jiang
 grep -Eq '!jiang[.]ownership[.]shared<.* = jiang[.]ownership[.]move[(]' "$work/select.sema"
 
@@ -1961,12 +1987,12 @@ awk '
 ' "$work/mixed.sema"
 
 # 两个具体实例复用模板中同一处推导，局部记录没有出现在函数签名中。
-"$JIANGC" --dump-resolution -o "$work/local-record.ir" test/rebuild/run/specialization_local_record.jiang
-test "$(grep -c 'jiang[.]inferred_call().*@sink' "$work/local-record.ir")" -eq 1
+"$JIANGC" --dump-sema-all -o "$work/local-record.ir" test/rebuild/run/specialization_local_record.jiang
+check_bound_calls "$work/local-record.ir" "sink" 1
 
 # 局部写回和直接转交各有一处推导，实例化不应重新选择 sink。
-"$JIANGC" --dump-resolution -o "$work/record-result.ir" test/rebuild/run/specialization_record_result.jiang
-test "$(grep -c 'jiang[.]inferred_call().*@sink' "$work/record-result.ir")" -eq 2
+"$JIANGC" --dump-sema-all -o "$work/record-result.ir" test/rebuild/run/specialization_record_result.jiang
+check_bound_calls "$work/record-result.ir" "sink" 2
 
 # 通过借用检查后消除只用来转交初值的地址，取址和投影仍需实际存储。
 "$JIANGC" --dump-core -o "$work/promote.core" test/rebuild/run/nominal_return.jiang
@@ -1976,10 +2002,10 @@ if grep -Eq 'core[.]mem[.](alloc_init|take|load)[(]' "$work/promote.core"; then 
 test "$(grep -c 'core[.]mem[.]alloc_init(' "$work/borrowed.core")" -eq 2
 
 # 数组与拥有型切片共享模板推导，初值和拥有者必须绑定到同一具体哨兵。
-"$JIANGC" --dump-resolution -o "$work/storage.ir" test/rebuild/run/specialization_storage.jiang
-"$JIANGC" --dump-resolution -o "$work/extent.ir" test/rebuild/run/specialization_extent.jiang
-test "$(grep -c 'jiang[.]inferred_call().*@read' "$work/storage.ir")" -eq 1
-test "$(grep -c 'jiang[.]inferred_call().*@read' "$work/extent.ir")" -eq 2
+"$JIANGC" --dump-sema-all -o "$work/storage.ir" test/rebuild/run/specialization_storage.jiang
+"$JIANGC" --dump-sema-all -o "$work/extent.ir" test/rebuild/run/specialization_extent.jiang
+check_bound_calls "$work/storage.ir" "read" 1
+check_bound_calls "$work/extent.ir" "read" 2
 "$JIANGC" --dump-core -o "$work/storage.core" test/rebuild/run/specialization_storage.jiang
 for value in 0 17 23 42; do
     test "$(grep -c "bits($value)> = core[.]aggregate[.]pack(" "$work/storage.core")" -eq 1
@@ -1987,8 +2013,8 @@ for value in 0 17 23 42; do
 done
 
 # 局部常量先后决定布局。两个实例共用模板推导，保留不同的拥有者哨兵。
-"$JIANGC" --dump-resolution -o "$work/local.ir" test/rebuild/run/specialization_local_layout.jiang
-test "$(grep -c 'jiang[.]inferred_call().*@read' "$work/local.ir")" -eq 1
+"$JIANGC" --dump-sema-all -o "$work/local.ir" test/rebuild/run/specialization_local_layout.jiang
+check_bound_calls "$work/local.ir" "read" 1
 "$JIANGC" --dump-core -o "$work/local.core" test/rebuild/run/specialization_local_layout.jiang
 for value in 16 24; do
     test "$(grep -c "bits($value)> = core[.]mem[.]heap_alloc(" "$work/local.core")" -eq 1
@@ -1996,23 +2022,23 @@ done
 
 # 数组布局只存在于求值区域。两个实例共享定义检查，各自读取已绑定的哨兵。
 src=test/rebuild/run/specialization_region_inputs.jiang
-"$JIANGC" --dump-resolution -o "$work/region-inputs.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@read,' "$work/region-inputs.ir")" -eq 1
+"$JIANGC" --dump-sema-all -o "$work/region-inputs.ir" "$src"
+check_bound_calls "$work/region-inputs.ir" "read" 1
 "$JIANGC" --dump-core -o "$work/region-inputs.core" "$src"
 if grep -Fq '!core.aggregate.array<' "$work/region-inputs.core"; then exit 1; fi
 
 # 带借用的数组按具体下标分别检查，动态投影继续保留 SSA 输入。
 src=test/rebuild/run/specialization_array_loans.jiang
-"$JIANGC" --dump-resolution -o "$work/array-loans.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@read' "$work/array-loans.ir")" -eq 1
+"$JIANGC" --dump-sema-all -o "$work/array-loans.ir" "$src"
+check_bound_calls "$work/array-loans.ir" "read" 1
 "$JIANGC" --dump-sema -o "$work/array-loans.sema" "$src"
 grep -Eq 'jiang[.]place[.]field[(].*#core[.]aggregate[.]index<1>' "$work/array-loans.sema"
 grep -Eq 'jiang[.]place[.]index[(].*[)]$' "$work/array-loans.sema"
 
 # 长度参数只控制循环次数，模板中保留一份元素析构，不释放数组自身。
 src=test/rebuild/run/specialization_array_drop.jiang
-"$JIANGC" --dump-resolution -o "$work/array-drop.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@read' "$work/array-drop.ir")" -eq 1
+"$JIANGC" --dump-sema-all -o "$work/array-drop.ir" "$src"
+check_bound_calls "$work/array-drop.ir" "read" 1
 "$JIANGC" --function drop --dump-sema -o "$work/array-drop.sema" "$src"
 test "$(grep -Fc 'jiang.ownership.drop(' "$work/array-drop.sema")" -eq 1
 grep -Fq 'jiang.place.index(' "$work/array-drop.sema"
@@ -2021,42 +2047,42 @@ if grep -Fq 'jiang.ownership.heap_free(' "$work/array-drop.sema"; then exit 1; f
 
 # 元素形参的清理在绑定后决定。三个模板各推导一次，字段的条件移动保留至具体实例。
 src=test/rebuild/run/specialization_array_element.jiang
-"$JIANGC" --dump-resolution -o "$work/array-element.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@read' "$work/array-element.ir")" -eq 3
+"$JIANGC" --dump-sema-all -o "$work/array-element.ir" "$src"
+check_bound_calls "$work/array-element.ir" "read" 3
 "$JIANGC" --function drop --dump-sema -o "$work/array-element.sema" "$src"
 grep -Fq '@drop::@T' "$work/array-element.sema"
 if grep -Fq 'jiang.ownership.drop(' "$work/array-element.sema"; then exit 1; fi
 
 # 复合元素的布局按依赖绑定，三个定义的内部调用各推导一次。
 src=test/rebuild/run/specialization_array_composite.jiang
-"$JIANGC" --dump-resolution -o "$work/array-composite.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/array-composite.ir")" -eq 3
+"$JIANGC" --dump-sema-all -o "$work/array-composite.ir" "$src"
+check_bound_calls "$work/array-composite.ir" "marker" 3
 
 src=test/rebuild/run/specialization_array_composite_drop.jiang
-"$JIANGC" --dump-resolution -o "$work/array-composite-drop.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/array-composite-drop.ir")" -eq 1
+"$JIANGC" --dump-sema-all -o "$work/array-composite-drop.ir" "$src"
+check_bound_calls "$work/array-composite-drop.ir" "marker" 1
 
 # 记录构造、借用、字段覆盖和自定义析构共享同一份已检查的参数化定义。
 src=test/rebuild/run/specialization_heap_fields.jiang
-"$JIANGC" --dump-resolution -o "$work/heap-fields.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/heap-fields.ir")" -eq 1
+"$JIANGC" --dump-sema-all -o "$work/heap-fields.ir" "$src"
+check_bound_calls "$work/heap-fields.ir" "marker" 1
 
 # 固定字段和实参字段交错出现时，复用同一模板并按实际字段顺序析构。
 src=test/rebuild/run/specialization_mixed_fields.jiang
-"$JIANGC" --dump-resolution -o "$work/mixed-fields.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/mixed-fields.ir")" -eq 1
+"$JIANGC" --dump-sema-all -o "$work/mixed-fields.ir" "$src"
+check_bound_calls "$work/mixed-fields.ir" "marker" 1
 
 # 切片与可变引用各有一个模板，投影到嵌套字段后仍只推导一次。
-"$JIANGC" --dump-resolution -o "$work/projected-fields.ir" test/rebuild/run/specialization_projected_fields.jiang
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/projected-fields.ir")" -eq 2
+"$JIANGC" --dump-sema-all -o "$work/projected-fields.ir" test/rebuild/run/specialization_projected_fields.jiang
+check_bound_calls "$work/projected-fields.ir" "marker" 2
 
 # 堆上记录和局部句柄分别检查。每个模板只推导一次，析构义务在下降到 Core 前完成。
 for sample in box_cleanup box_payload owner_dealloc; do
     src="test/rebuild/run/specialization_$sample.jiang"
     expected=2
     if [ "$sample" = owner_dealloc ]; then expected=1; fi
-    "$JIANGC" --dump-resolution -o "$work/$sample.ir" "$src"
-    test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/$sample.ir")" -eq "$expected"
+    "$JIANGC" --dump-sema-all -o "$work/$sample.ir" "$src"
+    check_bound_calls "$work/$sample.ir" "marker" "$expected"
     "$JIANGC" --dump-sema -o "$work/$sample.sema" "$src"
     grep -Fq 'jiang.destroy(' "$work/$sample.sema"
     "$JIANGC" --dump-core -o "$work/$sample.core" "$src"
@@ -2065,8 +2091,8 @@ done
 
 # 局部构造器的部分标注在模板内推导，两个外层函数各推导一次。
 src=test/rebuild/run/specialization_inferred_record.jiang
-"$JIANGC" --dump-resolution -o "$work/inferred-record.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/inferred-record.ir")" -eq 2
+"$JIANGC" --dump-sema-all -o "$work/inferred-record.ir" "$src"
+check_bound_calls "$work/inferred-record.ir" "marker" 2
 
 # 具体扩展覆盖泛型目标时只重选成员，方法自身的类型实参也只推导一次。
 for item in priority method labels defaults result cycle effects unsafe cleanup loop deferred aggregate mixed selection transfer owner loans shape shape_owner \
@@ -2092,8 +2118,8 @@ grep -Eq 'core.func.call\(.*@count::@<instance.*array<.*sindex<64>, 1>' "$work/e
 
 # 默认实参的查询由调用方模板持有，实际副作用仍在每个省略参数的位置发生。
 src=test/rebuild/run/specialization_defaults.jiang
-"$JIANGC" --dump-resolution -o "$work/defaults.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/defaults.ir")" -eq 2
+"$JIANGC" --dump-sema-all -o "$work/defaults.ir" "$src"
+check_bound_calls "$work/defaults.ir" "marker" 2
 "$JIANGC" --dump-sema -o "$work/defaults.sema" "$src"
 test "$(grep -c 'jiang[.]comptime_read()' "$work/defaults.sema")" -eq 4
 "$JIANGC" --dump-core -o "$work/defaults.core" "$src"
@@ -2101,69 +2127,88 @@ test "$(grep -c 'core[.]func[.]call(.*@next' "$work/defaults.core")" -eq 4
 
 # 默认实参中的局部取址不能触发整个调用方的重新推导。
 src=test/rebuild/run/specialization_default_borrow.jiang
-"$JIANGC" --dump-resolution -o "$work/default-borrow.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/default-borrow.ir")" -eq 1
+"$JIANGC" --dump-sema-all -o "$work/default-borrow.ir" "$src"
+check_bound_calls "$work/default-borrow.ir" "marker" 1
 
 # 方法表、闭包和连续存储操作的实例依赖由模板持有，不能重复推导外围函数。
 for item in table lambda contiguous; do
     src="test/rebuild/run/specialization_default_$item.jiang"
-    "$JIANGC" --dump-resolution -o "$work/default-$item.ir" "$src"
-    test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/default-$item.ir")" -eq 1
+    "$JIANGC" --dump-sema-all -o "$work/default-$item.ir" "$src"
+    check_bound_calls "$work/default-$item.ir" "marker" 1
 done
 
-# 两个声明的独立验证区域和一个省略实参的调用点各推导一次。
-test "$(grep -c 'jiang[.]inferred_call().*@width' "$work/default-borrow.ir")" -eq 3
+# 两层默认实参各保留一次转交，最内层只在定义处绑定一次，随后分别使用两个宽度。
+check_bound_calls "$work/default-borrow.ir" "width" 1
+for index in 0 1; do
+    test "$(grep -Fc "jiang.call() #core.func.signature<@<default.$index>::" "$work/default-borrow.ir")" -eq 1
+done
+"$JIANGC" --dump-core -o "$work/default-borrow.core" test/rebuild/run/specialization_default_borrow.jiang
+check_call_targets "$work/default-borrow.core" width "1 1"
+for type in 'sindex<64>' 'ui<16>'; do
+    grep -Eq "core.func.call[(].*signature<@width::.*shared<.*$type" "$work/default-borrow.core"
+done
 src=test/rebuild/run/specialization_default_regions.jiang
-"$JIANGC" --dump-resolution -o "$work/default-regions.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@width' "$work/default-regions.ir")" -eq 1
+"$JIANGC" --dump-sema-all -o "$work/default-regions.ir" "$src"
+check_bound_calls "$work/default-regions.ir" "width" 1
 
 # 借用形参绑定裸切片时，其他形参仍可查询布局。裸切片自身没有可用布局。
 src=test/rebuild/run/specialization_signature_view.jiang
-"$JIANGC" --dump-resolution -o "$work/signature-view.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/signature-view.ir")" -eq 2
+"$JIANGC" --dump-sema-all -o "$work/signature-view.ir" "$src"
+check_bound_calls "$work/signature-view.ir" "marker" 2
 src=test/rebuild/fail/specialization_callback_layout.jiang
 if "$JIANGC" --check "$src" 2>"$work/view-layout.err"; then exit 1; fi
 grep -Fxq "$src:6:12" "$work/view-layout.err"
 
 # 取址目标变化只重新推导消费该借用的调用，三个外围模板各推导一次。
 src=test/rebuild/run/specialization_reborrow.jiang
-"$JIANGC" --dump-resolution -o "$work/reborrow.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/reborrow.ir")" -eq 3
-test "$(grep -c 'jiang[.]inferred_call().*@width,' "$work/reborrow.ir")" -eq 4
+"$JIANGC" --dump-sema-all -o "$work/reborrow.ir" "$src"
+check_bound_calls "$work/reborrow.ir" "marker" 3
+check_bound_calls "$work/reborrow.ir" "width" 2
+"$JIANGC" --dump-core -o "$work/reborrow.core" "$src"
+check_call_targets "$work/reborrow.core" width "6"
+test "$(grep -c 'core.func.call(.*signature<@width::.*shared<.*ui<8>' "$work/reborrow.core")" -eq 6
 
 # 泛型读取的是原始参数值。两种绑定各推导一次，代入句柄也不重查函数体。
 src=test/rebuild/run/specialization_slot_read.jiang
-"$JIANGC" --dump-resolution -o "$work/slot-read.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/slot-read.ir")" -eq 2
+"$JIANGC" --dump-sema-all -o "$work/slot-read.ir" "$src"
+check_bound_calls "$work/slot-read.ir" "marker" 2
 
 # 引用和切片收窄权限后复用同一模板，保留每次显式重借用。
 src=test/rebuild/run/specialization_narrow.jiang
-"$JIANGC" --dump-resolution -o "$work/narrow.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/narrow.ir")" -eq 1
+"$JIANGC" --dump-sema-all -o "$work/narrow.ir" "$src"
+check_bound_calls "$work/narrow.ir" "marker" 1
 "$JIANGC" --dump-sema -o "$work/narrow.sema" "$src"
 test "$(grep -c 'jiang[.]ownership[.]reborrow_slice(' "$work/narrow.sema")" -eq 2
 
 # 同一签名的显式调用保留绑定，两次推导调用共享重借用后的答案。
 src=test/rebuild/run/specialization_reborrow_mixed.jiang
-"$JIANGC" --dump-resolution -o "$work/reborrow-mixed.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/reborrow-mixed.ir")" -eq 1
-test "$(grep -c 'jiang[.]inferred_call().*@size,' "$work/reborrow-mixed.ir")" -eq 3
+"$JIANGC" --dump-sema-all -o "$work/reborrow-mixed.ir" "$src"
+check_bound_calls "$work/reborrow-mixed.ir" "marker" 1
+check_bound_calls "$work/reborrow-mixed.ir" "size" 3
 "$JIANGC" --dump-core -o "$work/reborrow-mixed.core" "$src"
 test "$(grep -c 'core[.]func[.]call(.*@size' "$work/reborrow-mixed.core")" -eq 6
 
 # 每个实例的四次调用只需分别推导共享和独占两种签名，外围模板只检查一次。
 src=test/rebuild/run/specialization_permissions.jiang
-"$JIANGC" --dump-resolution -o "$work/permissions.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/permissions.ir")" -eq 1
-test "$(grep -c 'jiang[.]inferred_call().*@use,' "$work/permissions.ir")" -eq 8
+"$JIANGC" --dump-sema-all -o "$work/permissions.ir" "$src"
+check_bound_calls "$work/permissions.ir" "marker" 1
+check_bound_calls "$work/permissions.ir" "use" 4
 "$JIANGC" --dump-core -o "$work/permissions.core" "$src"
-test "$(grep -c 'core[.]func[.]call(.*@use' "$work/permissions.core")" -eq 8
+check_call_targets "$work/permissions.core" use "1 1 3 3"
+for type in 'exclusive<' 'slice<.* 1>'; do
+    test "$(grep -c "core.func.call(.*signature<@use::.*$type" "$work/permissions.core")" -eq 3
+done
 
 # 同一调用的两个输入都发生变化，保留前一个输入已绑定的权限。
 src=test/rebuild/run/specialization_permissions_pair.jiang
-"$JIANGC" --dump-resolution -o "$work/permissions-pair.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/permissions-pair.ir")" -eq 1
-test "$(grep -c 'jiang[.]inferred_call().*@pair,' "$work/permissions-pair.ir")" -eq 4
+"$JIANGC" --dump-sema-all -o "$work/permissions-pair.ir" "$src"
+check_bound_calls "$work/permissions-pair.ir" "marker" 1
+check_bound_calls "$work/permissions-pair.ir" "pair" 2
+"$JIANGC" --dump-core -o "$work/permissions-pair.core" "$src"
+check_call_targets "$work/permissions-pair.core" pair "1 1"
+for first in shared exclusive; do
+    grep -Eq "core.func.call[(].*signature<@pair::.*$first<.*exclusive<" "$work/permissions-pair.core"
+done
 
 # 两个只用于取址的参数各投影一次，分支可能改写的参数继续从槽读取。
 "$JIANGC" --dump-sema -o "$work/permissions-pair.sema" "$src"
@@ -2182,18 +2227,22 @@ src=test/rebuild/run/specialization_parameter_rebind.jiang
 "$JIANGC" --dump-sema -o "$work/rebind.sema" "$src"
 grep -Fq 'jiang.ownership.reborrow_slot(' "$work/rebind.sema"
 
-# 三个模板调用点，两个需要重借用的实例各有两种签名。每个实例仍保留三个调用。
+# 三个模板调用点。交换参数顺序时复用对应签名，相同实参的三个调用共享目标。
 src=test/rebuild/run/specialization_reborrow_calls.jiang
-"$JIANGC" --dump-resolution -o "$work/reborrow-calls.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/reborrow-calls.ir")" -eq 1
-test "$(grep -c 'jiang[.]inferred_call().*@widths' "$work/reborrow-calls.ir")" -eq 7
+"$JIANGC" --dump-sema-all -o "$work/reborrow-calls.ir" "$src"
+check_bound_calls "$work/reborrow-calls.ir" "marker" 1
+check_bound_calls "$work/reborrow-calls.ir" "widths" 3
 "$JIANGC" --dump-core -o "$work/reborrow-calls.core" "$src"
-test "$(grep -c 'core[.]func[.]call(.*@widths' "$work/reborrow-calls.core")" -eq 9
+check_call_targets "$work/reborrow-calls.core" widths "3 3 3"
+for widths in 8:32 32:8 8:8; do
+    sig="core.func.call(.*signature<@widths::.*ui<${widths%:*}>.*ui<${widths#*:}>"
+    test "$(grep -c "$sig" "$work/reborrow-calls.core")" -eq 3
+done
 
 # 引用写入、切片写入及数组投影只在模板中各推导一次，析构顺序由同一用例在编译期和运行期验证。
 src=test/rebuild/run/specialization_borrowed_array.jiang
-"$JIANGC" --dump-resolution -o "$work/borrowed-array.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@read' "$work/borrowed-array.ir")" -eq 3
+"$JIANGC" --dump-sema-all -o "$work/borrowed-array.ir" "$src"
+check_bound_calls "$work/borrowed-array.ir" "read" 3
 # 静态移动路径复用模板中的方法选择，实例直接调用约束提供的实现。
 if grep -Fq '#jiang.supplied<@extend.0>' "$work/borrowed-array.ir"; then exit 1; fi
 "$JIANGC" --dump-core -o "$work/borrowed-array.core" "$src"
@@ -2201,8 +2250,8 @@ grep -Fq 'core.func.signature<@extend.0::@tag,' "$work/borrowed-array.core"
 
 # 三种部分移动只推导一次。实例化比较操作保留模板选中的协议，省去对接收者的重复查询。
 src=test/rebuild/run/specialization_partial_array.jiang
-"$JIANGC" --dump-resolution -o "$work/partial-array.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@read' "$work/partial-array.ir")" -eq 3
+"$JIANGC" --dump-sema-all -o "$work/partial-array.ir" "$src"
+check_bound_calls "$work/partial-array.ir" "read" 3
 if grep -Fq '#jiang.supplied<@extend.0>' "$work/partial-array.ir"; then exit 1; fi
 "$JIANGC" --dump-core -o "$work/partial-array.core" "$src"
 grep -Fq 'core.func.signature<@extend.0::@tag,' "$work/partial-array.core"
@@ -2216,8 +2265,8 @@ test "$(grep -c 'core[.]mem[.]field(' "$work/bounds.core")" -eq 2
 test "$(grep -c 'core[.]cf[.]cond_br(' "$work/bounds.core")" -eq 3
 
 # 同一模板保留一次调用推导，具体调用的返回视图按哨兵实参隔离。
-"$JIANGC" --dump-resolution -o "$work/sentinel.ir" test/rebuild/run/specialization_sentinel.jiang
-test "$(grep -c 'jiang[.]inferred_call().*@read' "$work/sentinel.ir")" -eq 1
+"$JIANGC" --dump-sema-all -o "$work/sentinel.ir" test/rebuild/run/specialization_sentinel.jiang
+check_bound_calls "$work/sentinel.ir" "read" 1
 "$JIANGC" --dump-sema -o "$work/sentinel.sema" test/rebuild/run/specialization_sentinel.jiang
 for value in 17 23; do
     test "$(grep -c "bits($value)> = jiang[.]call.*@mark::@instance" "$work/sentinel.sema")" -eq 1
@@ -2241,8 +2290,8 @@ if grep -Fq '@same::@T' "$work/equality.core"; then exit 1; fi
 
 # 一个模板分别绑定标量、记录、数组和可选值。独立的调用只在声明处推导一次。
 src=test/rebuild/run/specialization_equality.jiang
-"$JIANGC" --dump-resolution -o "$work/equal.ir" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@read' "$work/equal.ir")" -eq 1
+"$JIANGC" --dump-sema-all -o "$work/equal.ir" "$src"
+check_bound_calls "$work/equal.ir" "read" 1
 "$JIANGC" --dump-core -o "$work/equal.core" "$src"
 test "$(grep -c '^core.func.func(.*@same::@instance' "$work/equal.core")" -eq 4
 if grep -Fq 'jiang.equal(' "$work/equal.core"; then exit 1; fi
@@ -2261,14 +2310,14 @@ test "$(grep -Ec '^define internal i1 @\.jiang\.f[0-9]+[(]i64 ' "$work/scalar-eq
 
 # 仅通过地址使用固定对象的函数和求值区域都只推导一次。每个区域仍按具体类型求值。
 src=test/rebuild/run/specialization_pinned_owner.jiang
-"$JIANGC" --dump-resolution -o "$work/pinned-owner.calls" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/pinned-owner.calls")" -eq 1
+"$JIANGC" --dump-sema-all -o "$work/pinned-owner.calls" "$src"
+check_bound_calls "$work/pinned-owner.calls" "marker" 1
 src=test/rebuild/run/specialization_address.jiang
-"$JIANGC" --dump-resolution -o "$work/address.calls" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@read' "$work/address.calls")" -eq 3
+"$JIANGC" --dump-sema-all -o "$work/address.calls" "$src"
+check_bound_calls "$work/address.calls" "read" 3
 src=test/rebuild/run/specialization_address_region.jiang
-"$JIANGC" --dump-resolution -o "$work/address-region.calls" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@read' "$work/address-region.calls")" -eq 1
+"$JIANGC" --dump-sema-all -o "$work/address-region.calls" "$src"
+check_bound_calls "$work/address-region.calls" "read" 1
 "$JIANGC" --dump-comptime -o "$work/address-region.ir" "$src"
 for item in Pin Token; do
   grep -q "core[.]mem[.]ptr<.*@${item},.*core[.]mem[.]pointer_null()" "$work/address-region.ir"
@@ -2276,13 +2325,13 @@ done
 
 # 定长数组和裸指针字段各有两个实例，两个定义各推导一次。
 src=test/rebuild/run/specialization_field_layout.jiang
-"$JIANGC" --dump-resolution -o "$work/field-layout.calls" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/field-layout.calls")" -eq 2
+"$JIANGC" --dump-sema-all -o "$work/field-layout.calls" "$src"
+check_bound_calls "$work/field-layout.calls" "marker" 2
 
 # 同内容的后缀和字面量共享实例。嵌套常量的每个静态切片仍经过借用检查。
 src=test/rebuild/run/specialization_static_bytes.jiang
-"$JIANGC" --dump-resolution -o "$work/static-bytes.calls" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/static-bytes.calls")" -eq 1
+"$JIANGC" --dump-sema-all -o "$work/static-bytes.calls" "$src"
+check_bound_calls "$work/static-bytes.calls" "marker" 1
 "$JIANGC" --dump-sema -o "$work/static-bytes.sema" "$src"
 test "$(grep -c '^jiang[.]func().*@value::@instance' "$work/static-bytes.sema")" -eq 3
 awk '/^jiang[.]func/ { active = /@value::@instance/ }
@@ -2293,8 +2342,8 @@ awk '/^jiang[.]func/ { active = /@value::@instance/ }
 # 重绑标签与载荷后，函数体内的调用只在定义时推导一次。
 for item in layout drop tag; do
     src="test/rebuild/run/specialization_enum_$item.jiang"
-    "$JIANGC" --dump-resolution -o "$work/enum-$item.calls" "$src"
-    test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/enum-$item.calls")" -eq 1
+    "$JIANGC" --dump-sema-all -o "$work/enum-$item.calls" "$src"
+    check_bound_calls "$work/enum-$item.calls" "marker" 1
 done
 
 # 模板实例的存储错误指向定义中的元素或数组，不能落到实例调用处。
@@ -2307,8 +2356,8 @@ done
 # 裸指针读写在模板中保留，绑定后验证具体元素。嵌套调用和编译期区域均只推导一次。
 for item in combined forward region buffer composite address first; do
     src="test/rebuild/run/specialization_raw_$item.jiang"
-    "$JIANGC" --dump-resolution -o "$work/raw-$item.calls" "$src"
-    test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/raw-$item.calls")" -eq 1
+    "$JIANGC" --dump-sema-all -o "$work/raw-$item.calls" "$src"
+    check_bound_calls "$work/raw-$item.calls" "marker" 1
 done
 "$JIANGC" --dump-core -o "$work/raw-combined.core" test/rebuild/run/specialization_raw_combined.jiang
 for op in read write; do
@@ -2318,8 +2367,8 @@ done
 # 下标、区间及拥有切片的约束在绑定后核对。移动和显式释放不能引入额外析构。
 for item in index range owner drop; do
     src="test/rebuild/run/specialization_projection_$item.jiang"
-    "$JIANGC" --dump-resolution -o "$work/projection-$item.calls" "$src"
-    test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/projection-$item.calls")" -eq 1
+    "$JIANGC" --dump-sema-all -o "$work/projection-$item.calls" "$src"
+    check_bound_calls "$work/projection-$item.calls" "marker" 1
 done
 "$JIANGC" --dump-core -o "$work/projection-drop.core" test/rebuild/run/specialization_projection_drop.jiang
 if grep -Fq 'jiang.destroy(' "$work/projection-drop.core"; then exit 1; fi
@@ -2335,8 +2384,8 @@ if grep -Fq 'jiang.ownership.borrow(' "$work/simple-instance.ir"; then exit 1; f
 src=test/rebuild/run/specialization_destroy.jiang
 "$JIANGC" --function dispose --dump-sema -o "$work/destroy.ir" "$src"
 test "$(grep -c 'jiang[.]destroy(' "$work/destroy.ir")" -eq 1
-"$JIANGC" --dump-resolution -o "$work/destroy.calls" "$src"
-test "$(grep -c 'jiang[.]inferred_call().*@read' "$work/destroy.calls")" -eq 2
+"$JIANGC" --dump-sema-all -o "$work/destroy.calls" "$src"
+check_bound_calls "$work/destroy.calls" "read" 2
 "$JIANGC" --dump-core -o "$work/destroy.core" "$src"
 test "$(grep -c '^core.func.func(.*@dispose::@instance' "$work/destroy.core")" -eq 2
 if grep -Eq 'jiang[.](destroy|equal)\(' "$work/destroy.core"; then exit 1; fi
@@ -2361,12 +2410,12 @@ if grep -Eq '[.]bound[.]|jiang.param|core[.]generic[.]' "$work/conformance.core"
 
 # 未显式绑定的关联类型由各接收者分别确定。具体布局必须在进入公共方言前就绪。
 for name in assoc_unbound specialization_projection; do
-    "$JIANGC" --dump-resolution -o "$work/$name.ir" "test/rebuild/run/$name.jiang"
-    test "$(grep -c 'jiang[.]inferred_call().*@width' "$work/$name.ir")" -eq 2
+    "$JIANGC" --dump-sema-all -o "$work/$name.ir" "test/rebuild/run/$name.jiang"
+    check_bound_calls "$work/$name.ir" "width" 2
 done
 for name in specialization_iterator specialization_iterator_drop; do
-    "$JIANGC" --dump-resolution -o "$work/$name.ir" "test/rebuild/run/$name.jiang"
-    test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/$name.ir")" -eq 1
+    "$JIANGC" --dump-sema-all -o "$work/$name.ir" "test/rebuild/run/$name.jiang"
+    check_bound_calls "$work/$name.ir" "marker" 1
 done
 
 src=test/rebuild/run/assoc_unbound.jiang
@@ -2379,22 +2428,22 @@ if grep -Eq 'projection[.]|jiang.param|core[.]generic[.]' "$work/projections.cor
 # 切换到序列时复用循环体。普通调用和循环各推导一次，多个循环也只检查一次定义。
 for name in array dispatch control slice element owner callback indexed; do
     src="test/rebuild/run/specialization_contiguous_$name.jiang"
-    "$JIANGC" --dump-resolution -o "$work/contiguous-$name.ir" "$src"
+    "$JIANGC" --dump-sema-all -o "$work/contiguous-$name.ir" "$src"
     "$JIANGC" --dump-core -o "$work/contiguous-$name.core" "$src"
     if grep -Eq '[.]bound[.]|core[.]generic[.]|unsized_array' "$work/contiguous-$name.core"; then exit 1; fi
 done
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/contiguous-array.ir")" -eq 1
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/contiguous-dispatch.ir")" -eq 2
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/contiguous-control.ir")" -eq 1
+check_bound_calls "$work/contiguous-array.ir" "marker" 1
+check_bound_calls "$work/contiguous-dispatch.ir" "marker" 2
+check_bound_calls "$work/contiguous-control.ir" "marker" 1
 
 # 只读和独占入口各检查一次，Element 和拥有者清理都由实参绑定。
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/contiguous-slice.ir")" -eq 2
-test "$(grep -c 'jiang[.]inferred_call().*@width' "$work/contiguous-element.ir")" -eq 1
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/contiguous-owner.ir")" -eq 4
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/contiguous-callback.ir")" -eq 2
+check_bound_calls "$work/contiguous-slice.ir" "marker" 2
+check_bound_calls "$work/contiguous-element.ir" "width" 1
+check_bound_calls "$work/contiguous-owner.ir" "marker" 4
+check_bound_calls "$work/contiguous-callback.ir" "marker" 2
 
 # 两个循环沿用同一模板。绑定后数组和切片都按原位置访问，不经过裸指针。
-test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/contiguous-indexed.ir")" -eq 1
+check_bound_calls "$work/contiguous-indexed.ir" "marker" 1
 grep -Fq 'core.mem.index(' "$work/contiguous-indexed.core"
 grep -Fq 'core.mem.slice_index(' "$work/contiguous-indexed.core"
 if grep -Fq 'core.mem.pointer_index(' "$work/contiguous-indexed.core"; then exit 1; fi
@@ -2451,7 +2500,7 @@ if grep -Eq '@unused|jiang.param|core[.]generic[.]' "$work/specialized.core"; th
 # 外围函数、闭包体、裸函数和适配表独立绑定。每个辅助调用只在检查模板时推导一次。
 for kind in capture evaluation transfer adapter cleanup implicit reborrow explicit pointer view indirect callback shared; do
     src="test/rebuild/run/specialization_closure_$kind.jiang"
-    "$JIANGC" --dump-resolution -o "$work/closure-$kind.calls" "$src"
+    "$JIANGC" --dump-sema-all -o "$work/closure-$kind.calls" "$src"
     names=marker
     expected_calls=1
     if [ "$kind" = implicit ] || [ "$kind" = reborrow ] || [ "$kind" = pointer ]; then expected_calls=2; fi
@@ -2461,7 +2510,7 @@ for kind in capture evaluation transfer adapter cleanup implicit reborrow explic
     if [ "$kind" = callback ]; then names="marker inner leaf"; fi
     if [ "$kind" = capture ]; then names="outer inner direct"; fi
     for name in $names; do
-        test "$(grep -c "jiang[.]inferred_call().*@$name" "$work/closure-$kind.calls")" -eq "$expected_calls"
+        check_bound_calls "$work/closure-$kind.calls" "$name" "$expected_calls"
     done
     if [ "$kind" = explicit ]; then
         "$JIANGC" --dump-sema -o "$work/closure-explicit.sema" "$src"
@@ -2522,8 +2571,8 @@ if grep -Fq 'jiang.method_table(' "$work/template.core"; then exit 1; fi
 # 共享视图、扩展实现和带析构的拥有者只推导一次，两个接收者各自绑定一个只读表。
 for kind in view owner; do
     src="test/rebuild/run/specialization_vtable_$kind.jiang"
-    "$JIANGC" --dump-resolution -o "$work/vtable-$kind.calls" "$src"
-    test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/vtable-$kind.calls")" -eq 1
+    "$JIANGC" --dump-sema-all -o "$work/vtable-$kind.calls" "$src"
+    check_bound_calls "$work/vtable-$kind.calls" "marker" 1
     "$JIANGC" --dump-core -o "$work/vtable-$kind.core" "$src"
     if grep -Fq 'jiang.method_table(' "$work/vtable-$kind.core"; then exit 1; fi
     "$JIANGC" --emit-llvm -o "$work/vtable-$kind.ll" "$src"
