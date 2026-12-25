@@ -359,6 +359,21 @@ JIR 由 Jiang 前端方言和适用的 Core 方言共同表达。用同一会话
 可以重算。仍由正文发布单元携带的词法作用域、延迟借用和模板展开条件应随定义
 一起传递，直到证实可以从 IR 重建。转储文本不包含这些附属状态，也不用于恢复会话。
 
+### JIR 的存储和身份
+
+[Body](../../src/compiler/ir/body.jiang) 独占以一个操作为根的区域、块、操作、值和使用边。
+操作句柄包含所属 Body 和表内索引。文件可以持有独立的声明子 Body。跨图引用使用同一
+[Context](../../src/compiler/ir/schema.jiang) 驻留的符号、类型和属性。图压缩后必须重新取得操作句柄。
+源码身份和修订决定字节位置是否仍可用，不能用行号或文件槽代替声明身份。
+
+| 对象 | 身份与有效范围 |
+| --- | --- |
+| 模块、声明和导入 | [Symbols](../../src/compiler/dialect/jiang/sema/symbols.jiang) 的绑定图记录所属模块、符号、原始目标和可见性。重建核对父作用域及别名目标。 |
+| 重载族 | 同名候选各自拥有符号，绑定中的 overload 链记录后继。调用保存选中的目标签名。 |
+| 类型和模板 | 名义声明以符号定位。形参属于模板作用域，依赖形参的类型可以出现在已检查的签名中。 |
+| 实例 | 声明与实参替换共同确定实例。[Resolution](../../src/compiler/dialect/jiang/sema/members.jiang) 从声明图恢复匹配索引，布局发布前核对图、操作和实例键。 |
+| 函数正文 | [Function](../../src/compiler/pipeline/stages.jiang) 持有独立 Body。符号相同仍须核对请求版本及输入依赖，才能复用已发布的正文。 |
+
 ### 直接调用的验证边界
 
 [Pipeline](../../src/compiler/pipeline/convert.jiang#L95) 在 Jiang 语义方言中注册

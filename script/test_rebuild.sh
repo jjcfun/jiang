@@ -1595,6 +1595,13 @@ if grep -Eq '(!jiang\.sema\.pending|#jiang\.sema\.unresolved)' "$typed"; then ex
 if "$JIANGC" --dump-sema-all test/rebuild/fail/overload_ambiguous.jiang > "$work/ambiguous.jir" 2>"$work/ambiguous.err"; then exit 1; fi
 grep -qx ambiguous_call_overload "$work/ambiguous.err"
 test ! -s "$work/ambiguous.jir"
+# 定向检查可以跳过无关正文。完整交付不能把未解析引用留在另一份 Body 中。
+unresolved=test/rebuild/fail/direct_ir_unresolved.jiang
+"$JIANGC" --function main --dump-sema-all "$unresolved" > "$work/main-only.jir"
+grep -Fq 'jiang.sema.func(' "$work/main-only.jir"
+if "$JIANGC" --dump-sema-all "$unresolved" > "$work/unresolved.jir" 2>"$work/unresolved.err"; then exit 1; fi
+grep -qx unresolved_value "$work/unresolved.err"
+test ! -s "$work/unresolved.jir"
 providers="$work/implementations.ir"
 "$JIANGC" --dump-resolution -o "$providers" test/rebuild/run/conformance_priority.jiang
 for form in concrete pattern instance; do
