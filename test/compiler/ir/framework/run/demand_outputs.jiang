@@ -25,6 +25,15 @@ alias reachability = import "../../../../../src/compiler/pipeline/reachability.j
 alias inputs = import "../../../../../src/compiler/pipeline/inputs.jiang";
 alias packages = import "../../../../../src/compiler/pipeline/package_graph.jiang";
 
+Void compare(UInt8[]& text, UInt8[]& reference) {
+    if (!string.equal(text, reference)) {
+        std.io.stderr().write_all(text);
+        std.io.stderr().write_all("----- cold -----\n");
+        std.io.stderr().write_all(reference);
+        assert(false);
+    }
+}
+
 Int execute(UInt8[]& llvm, Bool unaligned) {
     _ dir = env.get("JIANG_TEST_TEMP_DIR")$.some();
     _ clang = env.get("LLVM_CLANG")$.some();
@@ -54,7 +63,7 @@ async std.String runtime(
     assert(cold.compile(p.ctx.sources$.ref(), entry, package_entry, fresh$.mut_ref(), expected$.mut_ref(),
         .runtime, reference$.mut_ref(), packed$.mut_ref(), release));
     assert(errors.empty() && expected.empty() && packed == unaligned);
-    assert(string.equal(text.slice(), reference.slice()));
+    compare(text.slice(), reference.slice());
     assert(execute(text.slice(), unaligned) == code);
     return text.into_string();
 }
@@ -78,12 +87,7 @@ async std.String compare_dump(
     assert(unaligned == packed);
     cold.expand_dump(p.ctx$.ref(), mode, text$.mut_ref());
     assert(errors.empty() && expected.empty());
-    if (!string.equal(text.slice(), reference.slice())) {
-        std.io.stderr().write_all(text.slice());
-        std.io.stderr().write_all("----- cold -----\n");
-        std.io.stderr().write_all(reference.slice());
-        assert(false);
-    }
+    compare(text.slice(), reference.slice());
     return text.into_string();
 }
 
@@ -943,7 +947,137 @@ async Void trait_demand(Bool extension, Bool default_method, Bool generic_owner)
     }
 }
 
+/// 同一组定义先只在编译期调用，再由 main 实际调用。核对原始正文、求值版本和链接结果。
+async Void folded_calls(
+    UInt8[]& declarations, UInt8[]& subject, UInt8[]& runtime_check, UInt64[]& expected, Bool generic = false
+) {
+    _ p! = convert.Pipeline();
+    _ ops = jiang.FunctionOps.define(p.ctx$.mut_ref());
+    p.ctx.publish_operations();
+    p.ctx.measure(p.source.func, .evaluation);
+    _ pass = p.function_pass(ops);
+    _ q! = jiang.signatures.Requests(cold.target(p$.ref()));
+    _ graph! = packages.Graph();
+    _ loaded! = inputs.FileInputs();
+    _ output! = stages.Publication();
+    _ errors! = diagnostic.DiagnosticStore();
+    UInt8[]&[4] names = ["chosen", "second", "third", "fourth"];
+    _ versions! = list.ArrayList<ir.RequestObservation>();
+    for Int step in 0..3 {
+        _ text! = std.StringBuilder();
+        text.append(declarations);
+        text.append(" Int main() { ");
+        if (step == 2) { text.append(runtime_check); }
+        else { text.append("chosen % 100"); }
+        text.append(" }");
+        _ entry = p.ctx.sources.set_overlay("test/rebuild/fixtures/modules/api.jiang", text.slice());
+        _ changed = loaded.refresh(p$.mut_ref(), pass$.ref(), entry, graph$.mut_ref(), q$.mut_ref(),
+            output$.mut_ref(), errors$.mut_ref());
+        assert(changed != null && errors.empty() && p.ctx.shared.idle());
+        if (step == 1) { assert(changed == 0); }
+        assert(p.ctx.take_work(p.source.func, .evaluation) == if step == 0 { expected.length } else { 0 });
+        _ view = loaded.program(p$.ref(), q$.ref())$.some();
+        _ ctx = p.ctx$.ref();
+        _ symbol = view.names().definition(ctx, null, subject)$.some();
+        _ count = output.len();
+        for Int i in 0..expected.length {
+            _ root = view.names().definition(ctx, null, names[i])$.some();
+            assert(view.constant(root) == ir.Parameter.bits(expected[i]));
+            _ current = ctx.shared.read(data_ir.evaluation_key(ctx, root, p.word, false))$.some();
+            if (step == 0) { versions.add(current); }
+            else { assert(current.same_version(versions.get(i))); }
+        }
+        _ original! = std.StringBuilder();
+        {
+            _ access! = output.exclusive();
+            _ item = view.body(access.value().results$.ref(), symbol)$.some();
+            assert(item.generic == generic);
+            original.append(ir.format_body(ctx, item.body$.ref()).bytes());
+        }
+        if (step == 1) { continue; }
+        _ llvm = runtime(p$.mut_ref(), q$.ref(), loaded$.ref(), output$.mut_ref(), entry,
+            errors$.mut_ref(), if step == 2 { 42 } else { Int(expected[0] % 100) });
+        assert((llvm.split("define internal ", omit_empty = false).length() == 2) == (step == 0));
+        assert(output.len() == count && p.ctx.take_work(p.source.func, .evaluation) == 0);
+        _ access! = output.exclusive();
+        _ after = loaded.program(p$.ref(), q$.ref())$.some();
+        _ item = after.body(access.value().results$.ref(), symbol)$.some();
+        assert(string.equal(original.slice(), ir.format_body(p.ctx$.ref(), item.body$.ref()).bytes()));
+    }
+}
+
+async Void expression_dependencies() {
+    {
+        _ text! = std.StringBuilder();
+        text.append("Int bytes<T>() { T$.size() } Int other<T>() { T$.size() } ");
+        text.append("const Int chosen = bytes<Int32>(); const Int second = bytes<Int64>(); ");
+        text.append("const Int third = other<Int64>();");
+        UInt64[3] expected = [4, 8, 8];
+        folded_calls(text.slice(), "bytes", "bytes<Int32>() + other<Int64>() + 30", expected[..], true);
+    }
+    {
+        _ text! = std.StringBuilder();
+        text.append("struct Box<T>: Movable { Int*! total; T? marker; ");
+        text.append("deinit(self) { unsafe { self.total$.set(self.total$.get() + T$.size()); } } } ");
+        text.append("Int size<T, N: const Int>() { T$.size() + N } ");
+        text.append("Int selected<T, N: const Int>() { Int result! = size<T, N>(); ");
+        text.append("{ Box<T> box = Box<T>(total = unsafe { result$.mut_ptr() }, marker = null); } result }");
+        text.append(" const Int chosen = selected<Int32, 10>(); const Int second = selected<Int64, 20>();");
+        UInt64[2] expected = [18, 36];
+        folded_calls(text.slice(), "selected", "selected<Int32, 10>() + selected<Int64, 20>() - 12",
+            expected[..], true);
+    }
+    {
+        _ text! = std.StringBuilder();
+        text.append("struct Resource: Movable { Int value; Int*! drops; ");
+        text.append("deinit(self) { unsafe { self.drops$.set(append(self.drops$.get(), self.value)); } } } ");
+        text.append("Int append(Int previous, Int value) { previous * 10 + value } ");
+        text.append("Void consume(Int&! drops) { Int*! ptr = unsafe { drops$.mut_ptr() }; ");
+        text.append("Resource first = Resource(value = 1, drops = ptr); ");
+        text.append("Resource second = Resource(value = 2, drops = ptr); } ");
+        text.append("Int selected() { Int drops! = 0; consume(drops$.mut_ref()); drops }");
+        text.append("const Int chosen = selected();");
+        UInt64[1] expected = [21];
+        folded_calls(text.slice(), "consume", "selected() + chosen", expected[..]);
+    }
+    {
+        _ text! = std.StringBuilder();
+        text.append("struct Resource: Movable { ");
+        text.append("    Int value; ");
+        text.append("    Int*! drops; ");
+        text.append("    deinit(self) { unsafe { self.drops$.set(self.drops$.get() * 10 + self.value); } } ");
+        text.append("} ");
+        text.append("struct Inner: Movable { Resource left; Resource right!; } ");
+        text.append("struct Outer: Movable { Inner inner!; Resource tail; } ");
+        text.append(" ");
+        text.append("Void consume(Outer outer!, Bool move_right, Bool replace) { ");
+        text.append("    if (move_right) { ");
+        text.append("        Resource moved = outer.inner.right$.move(); ");
+        text.append("        assert(moved.value == 2); ");
+        text.append("        if (replace) { ");
+        text.append("            outer.inner.right = Resource(value = 4, drops = moved.drops); ");
+        text.append("        } ");
+        text.append("    } ");
+        text.append("    assert(outer.inner.left.value == 1); ");
+        text.append("    assert(outer.tail.value == 3); ");
+        text.append("} ");
+        text.append(" ");
+        text.append("Int selected(Bool move_right, Bool replace) { ");
+        text.append("    Int drops! = 0; ");
+        text.append("    Int*! pointer = unsafe { drops$.mut_ptr() }; ");
+        text.append("    consume(Outer(inner = Inner(left = Resource(value = 1, drops = pointer), ");
+        text.append("        right = Resource(value = 2, drops = pointer)), ");
+        text.append("        tail = Resource(value = 3, drops = pointer)), move_right, replace); ");
+        text.append("    drops } ");
+        text.append("const Int chosen = selected(false, false); const Int second = selected(false, true); ");
+        text.append("const Int third = selected(true, false); const Int fourth = selected(true, true);");
+        UInt64[4] expected = [321, 321, 231, 2341];
+        folded_calls(text.slice(), "consume", "if selected(true, true) == fourth { 42 } else { 1 }", expected[..]);
+    }
+}
+
 async Int check() {
+    expression_dependencies();
     for Int i in 0..3 {
         trait_demand(i != 0, false, i == 2);
         trait_demand(i != 0, true, i == 2);
