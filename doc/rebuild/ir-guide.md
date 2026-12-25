@@ -2715,7 +2715,7 @@ jiang.signature_request(@add)
 jiang.function_body(@add)
 ```
 
-Jiang 实际上复用了 IR 框架的 Attribute 来表示这些 Key，见 [declarations.jiang](../../src/compiler/dialect/jiang/sema/declarations.jiang#L190)。
+Jiang 实际上复用了 IR 框架的 Attribute 来表示这些 Key，见 [declarations.jiang](../../src/compiler/dialect/jiang/frontend/declarations.jiang#L190)。
 
 这也意味着用户方言可以定义自己的请求类型。
 
@@ -3197,7 +3197,7 @@ jiang.func @add(%x: Int, %y: Int) -> Int {
 
 注意，这里已经出现了 `core.arith.addi`。
 
-Jiang 当前的[数值语义转换](../../src/compiler/dialect/jiang/sema/numeric.jiang#L161)可以在确定操作含义之后，直接生成公共算术方言的操作。
+Jiang 当前的[数值语义转换](../../src/compiler/dialect/jiang/frontend/numeric.jiang#L161)可以在确定操作含义之后，直接生成公共算术方言的操作。
 
 这体现了多方言混合 IR 的优势。
 

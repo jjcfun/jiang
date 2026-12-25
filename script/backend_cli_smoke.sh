@@ -259,8 +259,8 @@ printf 'PASS missing resources and recovery\n'
 # smoke 必须从当前源码重新生成目标产物，不能复用上一次运行留下的 source artifact。
 rm -rf "$BUILD_DIR/cache"
 
-"$compiler_bin" --artifact-cache-dir "$SMOKE_BUILD_DIR/syntax-package-cache" \
-  --check "$ROOT_DIR/src/compiler/dialect/jiang/syntax"
+"$compiler_bin" --artifact-cache-dir "$SMOKE_BUILD_DIR/jiang-package-cache" \
+  --check "$ROOT_DIR/src/compiler/dialect/jiang"
 
 "$compiler_bin" --emit-llvm -o "$sample_ll" "$sample"
 test -s "$sample_ll"

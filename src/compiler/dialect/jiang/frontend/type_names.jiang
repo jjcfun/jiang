@@ -1,0 +1,2053 @@
+#doc(module)
+    按模块索引类型名字。首次使用时沿别名链逐个创建语义请求，沿原路绑定结果，避免递归展开。
+#end
+
+import ir;
+import coroutines;
+import parametric;
+alias bindings = import "./type_bindings.jiang";
+alias captures = import "./captures.jiang";
+alias objects = import "./objects.jiang";
+alias lowering = import "./lowering.jiang";
+alias params = import "./parameters.jiang";
+alias patterns = import "./patterns.jiang";
+alias checks = import "./generic_checks.jiang";
+alias storage_checks = import "./storage_checks.jiang";
+alias generics = import "./generics.jiang";
+alias constraints = import "./constraints.jiang";
+import loan_types;
+import arith;
+import mem;
+alias operators = import "./operators.jiang";
+import func;
+import aggregate;
+alias source = import "./language.jiang";
+import std;
+alias symbols = import "./symbols.jiang";
+alias list = import "../../../support/list.jiang";
+alias shapes = import "./shapes.jiang";
+alias enums = import "./enums.jiang";
+alias records = import "./records.jiang";
+alias members = import "./members.jiang";
+alias lexical = import "./scope.jiang";
+alias small = import "../../../support/small_vector.jiang";
+alias map = import "../../../support/map.jiang";
+alias decimal = import "../../../support/decimal.jiang";
+alias string = import "../../../support/string.jiang";
+
+alias providers = import "./providers.jiang";
+alias issues = import "./issues.jiang";
+public alias Issue = issues.Issue;
+
+public Void dump(ir.Context& ctx, ir.Attribute attr, std.StringBuilder&! text) {
+    _ t = source.TypeExpr.decode(ctx, attr)$.some();
+    dump_base(ctx, t, text);
+    for Int i in 0..t.count {
+        _ layer = t.layer(ctx, i);
+        if (layer.kind == .slice) {
+            text.append("[");
+            if layer.sentinel is .some(tail) { text.append(":"); text.append(ctx.attribute_name(tail.text)); }
+            text.append("]");
+        }
+        if layer.kind == .array && layer.count is .some(size) {
+            text.append("[");
+            text.append(ctx.attribute_name(size.text));
+            if layer.sentinel is .some(tail) { text.append(":"); text.append(ctx.attribute_name(tail.text)); }
+            text.append("]");
+        }
+        if (layer.kind == .reference) { text.append("&"); }
+        if (layer.kind == .owner_pointer) { text.append("^"); }
+        if (layer.kind == .raw_pointer) { text.append("*"); }
+        if (layer.kind == .mutable_type) { text.append("!"); }
+    }
+}
+
+Void dump_base(ir.Context& ctx, source.TypeExpr t, std.StringBuilder&! text) {
+    if t.base is .tuple(fields) {
+        text.append("(");
+        for Int i in 0..fields.count {
+            if (i != 0) { text.append(", "); }
+            _ item = fields.field(ctx, i);
+            dump(ctx, item.value, text);
+            if item.name is .some(label) { text.append(" "); text.append(ctx.attribute_name(label)); }
+        }
+        text.append(")");
+        return;
+    }
+    ir.Attribute path;
+    if t.base is .name(name) { path = name.path; }
+    else if t.base is .application(name, _) { path = name.path; }
+    else { return; }
+    _ parts = ctx.arguments(path);
+    for Int i in 0..parts.length {
+        if (i != 0) { text.append("."); }
+        if parts[i] is .attribute(label) { text.append(ctx.attribute_name(label)); }
+    }
+    if t.base is .application(_, args) {
+        text.append("<");
+        for Int i in 0..args.count {
+            if (i != 0) { text.append(", "); }
+            _ arg = args.field(ctx, i);
+            if (arg.effects.has_send) { text.append("send "); }
+            if (arg.effects.has_unsafe) { text.append("unsafe "); }
+            if (arg.effects.has_async) { text.append("async "); }
+            dump(ctx, arg.value, text);
+        }
+        text.append(">");
+    }
+}
+
+Bool occurs(ir.Context& ctx, ir.Type t, ir.Type parameter) {
+    if (t == parameter) { return true; }
+    for arg in ctx.arguments(t) {
+        if arg is .type_ref(child) && occurs(ctx, child, parameter) { return true; }
+    }
+    return false;
+}
+
+@life()
+public params.ConstArg@Issue literal_argument(
+    ir.Context& ctx, ir.Attribute arg, ir.Type expected, ir.Type flag, ir.Location loc
+) {
+    guard source.Literal.decode(ctx, arg) is .some(lit) else {
+        throw Issue(location = loc, code = "const_generic_arg_not_const");
+    }
+    if (lit.kind == .char_lit) {
+        _ bits = operators.codepoint(ctx.attribute_name(lit.text));
+        _ byte = arith.integer(ctx, ctx.dialect_of(flag), 8, false);
+        if (operators.is_character(ctx, expected) || expected == byte && bits <= 127) {
+            return params.ConstArg.literal(ctx, source.dialect(ctx), expected, bits)$.some();
+        }
+    }
+    if lit.kind == .float_lit && arith.float_width(ctx, expected) is .some(width) {
+        _ bits = decimal.bits(decimal.parse(ctx.attribute_name(lit.text)), width);
+        return params.ConstArg.literal(ctx, source.dialect(ctx), expected, bits)$.some();
+    }
+    if (lit.kind == .string_lit) {
+        _ d = source.dialect(ctx);
+        _ data = params.byte_string(ctx, d, ctx.attribute_name(lit.text));
+        guard params.ConstArg.aggregate_value(ctx, d, expected, data) is .some(value) else {
+            throw Issue(location = lit.location(loc.source), code = "const_generic_arg_not_const");
+        }
+        return value;
+    }
+    if lit.kind == .null_lit && params.optional_element(ctx, flag, expected) != null {
+        _ empty = aggregate.alternative(ctx, expected, 0)$.some();
+        ir.Parameter[0] fields = [];
+        _ payload = aggregate.product(ctx, empty, fields[..]);
+        _ v = aggregate.Variant(tag = 0, index = 0, payload = payload);
+        _ data = v.value(ctx, expected);
+        return params.ConstArg.aggregate_value(ctx, source.dialect(ctx), expected, data)$.some();
+    }
+    guard arith.IntegerType.decode(ctx, expected) is .some(number) else {
+        throw Issue(location = loc, code = "const_generic_arg_not_const");
+    }
+    _ text = ctx.attribute_name(lit.text);
+    UInt64 bits;
+    if (lit.kind == .bool_lit && expected == flag) {
+        bits = if string.equal(text, "true") { 1 } else { 0 };
+    } else if (lit.kind == .int_lit && expected != flag) {
+        guard operators.word_literal(text, number, false) is .some(value) else {
+            throw Issue(location = lit.location(loc.source), code = "invalid_integer_literal");
+        }
+        bits = value;
+    } else { throw Issue(location = lit.location(loc.source), code = "const_generic_arg_not_const"); }
+    return params.ConstArg.literal(ctx, source.dialect(ctx), expected, bits)$.some();
+}
+
+/// 有效的类型实参必须能从名义布局中恢复，防止不同实例在替换后合并。
+@life()
+Issue? nominal_parameters(
+    ir.Context& ctx, symbols.Symbols& modules, ir.Attribute decl, ir.Type[]& fields, ir.Location loc,
+    small.SmallVector<ir.Parameter>&! args
+) {
+    _ n = ctx.arguments(decl).length;
+    for Int i in 1..n {
+        guard ctx.arguments(decl)[i] is .symbol_ref(param) else {
+            args.add(ctx.arguments(decl)[i]);
+            continue;
+        }
+        _ t = parametric.type_parameter(ctx, param);
+        Bool used! = false;
+        for field in fields { if (occurs(ctx, field, t)) { used = true; break; } }
+        if (!used && !modules.member_uses_type(ctx, param)) {
+            return Issue(location = loc, code = "unused_nominal_type_parameter");
+        }
+        args.add(.type_ref(t));
+    }
+    return null;
+}
+
+/// 等式模式只解析声明身份。普通的泛型应用还需要参数化布局。
+enum Lookup: Copyable { concrete, generic, nominal_pattern }
+
+/// 扩展目标里的每个通配符对应一个独立形参，名字不可由源码拼出。
+public ir.Attribute anonymous_parameter(ir.Context& ctx, Int start) {
+    _ name! = std.StringBuilder();
+    name.append("<_");
+    name.append(start);
+    name.append(">");
+    return source.spelling(ctx, name.slice());
+}
+
+enum Step: Copyable {
+    expression(source.TypeExpr value, ir.Location site, ir.Symbol? scope),
+    companion(ir.Attribute label, ir.Location site, Lookup mode),
+    lookup(ir.Attribute path, ir.Location site, ir.Symbol? scope, Lookup mode),
+    arguments(source.TypeList items, ir.Location site, ir.Symbol? scope, Bool matching),
+    apply(source.TypeList items, ir.Location site, ir.Symbol? scope, Bool matching, ir.Attribute decl, Int start),
+    unsized,
+    product(Int count),
+    error_result(ir.Attribute success, ir.Attribute failure, ir.Location site, ir.Symbol? scope),
+    error_union(ir.Location site),
+    task,
+    callable(Int count, Bool restricted, ir.Attribute? asynchronous, lowering.CallableKind mode, Bool send),
+    unsafe_pointer(ir.Location site),
+    array(source.Dimension length, source.Dimension? sentinel, ir.Location site, ir.Symbol? scope),
+    owner(ir.Location site),
+    pointer(Bool writable, ir.Location site),
+    optional(ir.Location site),
+    view(Bool owned, Bool writable, source.Dimension? sentinel, ir.Location site, ir.Symbol? scope),
+    reference(Bool writable, ir.Location site),
+    layout(ir.Symbol symbol, Int count, ir.Operation request, Int first_read),
+    reuse(ir.Symbol symbol, Int count),
+    sum(ir.Symbol symbol, Int count, ir.Operation request, Int first_read),
+    publish(ir.Operation query, Bool path, Int first_read),
+}
+
+/// 可错类型用于返回位和扩展目标，不能作为普通值的存储类型。
+Step result_step(source.TypeExpr expr, ir.Location loc, ir.Symbol? scope) {
+    if expr.count == 0 && expr.base is .error_union(ok, error) { return .error_result(ok, error, loc, scope); }
+    return .expression(expr, loc, scope);
+}
+
+/// 间接字段只需要前向身份。按值字段必须先完成布局，回到外层时复用这次完成的结果。
+@life()
+ir.Type?@Issue recursive_field(
+    ir.Context& ctx, members.Resolution& resolution, records.Table& nominals, small.SmallVector<Step>&! pending,
+    ir.Symbol symbol, ir.Location at
+) {
+    Bool crossed! = false;
+    Bool indirect! = false;
+    Bool applied! = false;
+    Int i! = pending.len();
+    while i > 0 {
+        i -= 1;
+        _ step = pending.get(i);
+        if step is .layout(owner, count, _, _) {
+            if (owner != symbol) {
+                crossed = nominals.find(owner)$.some().generic == null;
+                continue;
+            }
+            if (indirect) {
+                pending.set(i, .reuse(symbol, count));
+                return null;
+            }
+            // 泛型实参是否占用字段空间，由代入后的 define_record 判定。
+            if applied && nominals.find(symbol) is .some(def) {
+                return resolution.forward_record(ctx, symbol, def.generic, def.record.regions);
+            }
+            break;
+        }
+        if step is .sum(owner, count, _, _) {
+            // 枚举还需判别类型。回路中的记录可以先提供间接字段的身份，再完成枚举。
+            if (owner == symbol) {
+                if (!indirect) { break; }
+                pending.set(i, .reuse(symbol, count + 1));
+                return null;
+            }
+            crossed = false;
+        }
+        if (step is .apply(_, _, _, _, _, _)) {
+            // 当前实参本身允许先取得前向身份。跨过另一记录后，改由那条实参边切断回路。
+            if (crossed && !applied) { indirect = true; }
+            else { applied = true; }
+        }
+        if step is .pointer(_, _) || step is .owner(_) || step is .reference(_, _) || step is .view(_, _, _, _, _)
+            || step is .callable(_, _, _, _, _) {
+            if (!crossed) {
+                if nominals.find(symbol) is .some(def) {
+                    return resolution.forward_record(ctx, symbol, def.generic, def.record.regions);
+                }
+                continue;
+            }
+            indirect = true;
+        }
+    }
+    throw Issue(location = at, code = "recursive_value_type");
+}
+
+/// 别名先被请求时，沿另一条记录字段路径回到此别名，仍需展开到名义声明才能判定是否按值递归。
+Bool crosses_record(Step[]& pending, ir.Operation query) {
+    Bool crossed! = false;
+    Int i! = pending.length;
+    while i > 0 {
+        i -= 1;
+        if pending[i] is .publish(op, _, _) && op == query { return crossed; }
+        if (pending[i] is .layout(_, _, _, _)) { crossed = true; }
+    }
+    return false;
+}
+
+public alias Demand = issues.Demand;
+
+Bool receiver_member(ir.Context& ctx, source.NamePath path) {
+    _ parts = ctx.arguments(path.path);
+    if (parts.length == 1) { return true; }
+    guard parts.length == 2 && parts[0] is .attribute(prefix) else { return false; }
+    return string.equal(ctx.attribute_name(prefix), "Self");
+}
+
+/// 类型查询独占未提交的要求。已完成的别名和布局单独发布，外层失败不会丢失它们的约束。
+struct TypeChecks: Movable {
+    Int depth;
+    checks.Batch batch! = checks.Batch();
+
+    public Int slot(list.ArrayList<TypeChecks>&! tasks, Int depth) {
+        _ count = tasks.len();
+        if (count == 0 || tasks.ref_at(count - 1).depth != depth) { tasks.add(TypeChecks(depth = depth)); }
+        return tasks.len() - 1;
+    }
+
+    public Void raw_field(
+        list.ArrayList<TypeChecks>&! tasks, Int depth, ir.Symbol owner, ir.Type element, ir.Location site
+    ) {
+        _ last = Self.slot(tasks, depth);
+        TypeChecks&! task = tasks.mut_ref_at(last);
+        _ use = storage_checks.StorageUse(owner = owner, t = element, site = site, kind = .raw_field);
+        task.batch.requirements.items.add(use);
+    }
+}
+
+public struct Names: Movable, Sendable {
+    public bindings.Index names! = bindings.Index();
+    public ir.Type word;
+    public ir.Type flag;
+    public providers.Table implementations! = providers.Table();
+    public shapes.Table lifetimes! = shapes.Table();
+    public records.Table nominals! = records.Table();
+    public enums.Table enumerations! = enums.Table();
+    public Bool collecting_receivers! = false;
+
+    // 只有未决约束需要批次，普通别名链不需要为每一层分配空列表。
+    Bool finish_checks(
+        self, ir.Context& ctx, members.Resolution& resolution, list.ArrayList<TypeChecks>&! tasks,
+        Int depth, members.TypeUpdate update, ir.RequestObservation[]&? reads = null
+    ) {
+        if (tasks.len() == 0 || tasks.ref_at(tasks.len() - 1).depth != depth) {
+            return update is .checks_only || resolution.publish_type(ctx, update, reads = reads);
+        }
+        _ task! = tasks.remove_last();
+        return resolution.publish_type(ctx, update, task.batch$.mut_ref(), reads);
+    }
+
+    @life()
+    ir.Type@Issue apply_type(
+        self, ir.Context& ctx, members.Resolution& resolution, Int owner, ir.Type pattern,
+        generics.Instance binding, ir.Location site,
+        ir.Symbol? scope, list.ArrayList<TypeChecks>&! tasks, Int depth, Fn<Void, ir.RequestObservation>&? observe,
+        Bool type_target
+    ) {
+        _ last = TypeChecks.slot(tasks, depth);
+        TypeChecks&! task = tasks.mut_ref_at(last);
+        _ t = try self.instantiate(ctx, resolution, owner, pattern, binding, site, task.batch$.mut_ref(), scope,
+            self.collecting_receivers, observe, type_target) catch issue { throw issue; };
+        if (self.collecting_receivers) { task.batch.add(.type_bound(binding, scope), site); }
+        return t;
+    }
+
+    @life()
+    public Issue? check_application(
+        self, ir.Context& ctx, members.Resolution& graph, symbols.Symbols& names,
+        generics.Instance binding, ir.Location site, ir.Symbol? scope
+    ) {
+        _ batch! = checks.Batch();
+        if (self.collecting_receivers) { batch.add(.type_bound(binding, scope), site); }
+        else if self.check_bounds(ctx, names.owner_at(site), binding, site, scope, batch$.mut_ref())
+            is .some(issue) { return issue; }
+        if (batch.items.len() > 0 && !graph.publish_type(ctx, .checks_only, batch$.mut_ref())) {
+            return Issue(location = site, code = "invalid_sema");
+        }
+        return null;
+    }
+
+    @life()
+    Issue? check_bounds(
+        self, ir.Context& ctx, Int owner, generics.Instance binding, ir.Location site, ir.Symbol? scope,
+        checks.Batch&! batch
+    ) {
+        _ checked = try self.implementations.check(ctx, self.lifetimes$.ref(), owner, binding, site, false)
+            catch issue { return issue; };
+        batch.defer_tests(ctx, self.implementations$.ref(), checked, scope, site);
+        return null;
+    }
+
+    /// 布局替换只依赖实参。等扩展候选和条件完整后，再从原使用点验证，包括歧义和负约束。
+    @life()
+    public Issue? check_receiver_bounds(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules, checks.Batch&! batch
+    ) {
+        _ end = resolution.check_count();
+        _ facts! = small.SmallVector<(ir.Attribute, ir.Location)>();
+        Int cursor! = 0;
+        while cursor < end {
+            resolution.read_checks(cursor, end, facts$.mut_ref());
+            for entry in facts.slice() {
+                if (!string.equal(ctx.attribute_name(entry[0]), "type_bound")) { continue; }
+                ir.Attribute[1] attrs = [entry[0]];
+                _ site = entry[1];
+                guard modules.module_at(site) is .some(owner)
+                    && checks.decode(ctx, attrs[..], site) is .some(.type_bound(binding, scope))
+                    else { return Issue(location = site, code = "invalid_bindings"); }
+                if self.check_bounds(ctx, owner, binding, site, scope, batch) is .some(issue) {
+                    return issue;
+                }
+            }
+            cursor += facts.len();
+        }
+        return null;
+    }
+
+    @life()
+    public ir.Type@Issue instantiate(
+        self, ir.Context& ctx, members.Resolution& resolution, Int owner, ir.Type pattern,
+        generics.Instance binding,
+        ir.Location site, checks.Batch&! batch, ir.Symbol? scope = null, Bool defer_bounds = false,
+        Fn<Void, ir.RequestObservation>&? observe = null, Bool type_target = false
+    ) {
+        if !defer_bounds && self.check_bounds(ctx, owner, binding, site, scope, batch) is .some(issue) {
+            throw issue;
+        }
+        // 记录的字段即使没有被投影，也必须满足定义时的句柄约束。
+        for Int i in 0..ctx.arguments(pattern).length {
+            guard ctx.arguments(pattern)[i] is .type_ref(field) else { continue; }
+            // 静态方法只使用接收者的类型身份，按值构造、参数及字段仍要求实际存储布局。
+            if !type_target && parametric.parameter_symbol(ctx, field) != null
+                && params.unsized_view(ctx, binding.result_type(ctx, field)) != null {
+                throw Issue(location = site, code = "generic_constraint_not_satisfied");
+            }
+            guard params.handle_base(ctx, field) is .some(base)
+                && parametric.parameter_symbol(ctx, base) != null else { continue; }
+            _ actual = binding.result_type(ctx, base);
+            if (!params.compatible_handle(ctx, field, actual)) {
+                throw Issue(location = site, code = "generic_constraint_not_satisfied");
+            }
+            if parametric.parameter_symbol(ctx, actual) is .some(symbol) && ctx.scope(symbol) is .some(parent) {
+                batch.requirements.handle(ctx, parent, binding.result_type(ctx, field), site);
+            }
+        }
+        _ result = binding.result_type(ctx, pattern);
+        if aggregate.tag_of(ctx, result) is .some(tag)
+            && self.enumerations.get(tag.symbol.index) is .some(state) && state.dependent() {
+            _ pending = try state.validate(ctx, result, site, resolution, observe) catch issue { throw issue; };
+            if pending is .some(parent) { batch.add(.discriminant(parent, result), site); }
+        }
+        if self.storage_issue(ctx, result, site) is .some(issue) { throw issue; }
+        return result;
+    }
+
+    @life()
+    Issue? storage_issue(self, ir.Context& ctx, ir.Type t, ir.Location site) {
+        self.lifetimes.ensure(ctx, t);
+        if self.lifetimes.invalid_task_storage(t) {
+            return Issue(location = site, code = "task_field_storage_not_supported");
+        }
+        return null;
+    }
+
+    public ir.Type? builtin(self, ir.Context& ctx, ir.Attribute name) {
+        _ text = ctx.attribute_name(name);
+        if (string.equal(text, "Void")) {
+            _ d = func.dialect(ctx);
+            return ctx.intern_type(d, "unit");
+        }
+        if (string.equal(text, "Char")) { return operators.character(ctx, self.word); }
+        if (string.equal(text, "Bool")) { return self.flag; }
+        return operators.numeric_type(ctx, self.word, text);
+    }
+
+    public Bool declared(self, Int owner, ir.Attribute name, Bool external = false) {
+        guard self.names.lookup(owner, name) is .some(binding) else { return false; }
+        return !external || binding.exported;
+    }
+
+    /// 对外可见性检查只读取已完成的声明和别名结果，不触发新的解析请求。
+    public ir.Parameter? published(self, ir.Context& ctx, members.Resolution& resolution, ir.Attribute key) {
+        switch self.names.definition(key) {
+            .record(symbol) => { return ir.Parameter.symbol_ref(symbol); },
+            .enumeration(symbol) => { return ir.Parameter.symbol_ref(symbol); },
+            .marker(symbol) => { return ir.Parameter.symbol_ref(symbol); },
+            .synonym(op) => {
+                guard resolution.alias_state(ctx, op).target is .some(value) else { return null; }
+                if value is .attribute(target) { return ctx.arguments(target)[0]; }
+                return value;
+            },
+        }
+    }
+
+    public ir.Location? alias_site(self, ir.Context& ctx, members.Resolution& resolution, ir.Attribute key) {
+        if self.names.definition(key) is .synonym(op) { return resolution.alias_state(ctx, op).site; }
+        return null;
+    }
+
+    /// 类型实参可以描述无长度数组或可错结果，不在这里为它分配值存储。
+    Void push_argument(
+        self, ir.Context& ctx, small.SmallVector<Step>&! pending, source.TypeExpr child, ir.Location site,
+        ir.Symbol? scope
+    ) {
+        if (child.count > 0 && child.layer(ctx, child.count - 1).kind == .slice) {
+            pending.add(.unsized);
+            pending.add(.view(false, false, child.layer(ctx, child.count - 1).sentinel, site, scope));
+            pending.add(.expression(child.prefix(ctx, child.count - 1), site, scope));
+        } else { pending.add(result_step(child, site, scope)); }
+    }
+
+    @life()
+    public ir.Type@Issue pattern(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
+        ir.Attribute annotation, ir.Location loc, ir.Symbol scope, Fn<Void, ir.RequestObservation>&? observe
+    ) {
+        _ expr = source.TypeExpr.decode(ctx, annotation)$.some();
+        return self.evaluate(ctx, resolution, modules, result_step(expr, loc, scope),
+            pattern_scope = scope, observe = observe);
+    }
+
+    /// 无成员的泛型担保只匹配已合法构造的接收者，不在声明时创建该类型的实例。
+    @life()
+    public ir.Type@Issue receiver_pattern(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
+        ir.Attribute annotation, ir.Location loc, ir.Symbol scope, Fn<Void, ir.RequestObservation>&? observe
+    ) {
+        _ expr = source.TypeExpr.decode(ctx, annotation)$.some();
+        return self.evaluate(ctx, resolution, modules, result_step(expr, loc, scope),
+            type_target = true, receiver_pattern = true, observe = observe);
+    }
+
+    /// 初值只提供默认类型。元素、长度、哨兵和显式约束仍由声明解析及正文转换核对。
+    @life()
+    public ir.Type@Issue result_type(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules, ir.Attribute annotation,
+        ir.Location loc, ir.Symbol? scope, ir.Type? receiver, Fn<Void, ir.RequestObservation>& observe,
+        ir.Attribute? shape
+    ) {
+        Int? length! = null;
+        ir.Type? inferred! = null;
+        if shape is .some(attr) {
+            _ args = ctx.arguments(attr);
+            if args[0] is .integer(n) { length = n; }
+            else if args[0] is .attribute(tag) {
+                _ name = ctx.attribute_name(tag);
+                ir.Type t;
+                if (string.equal(name, "integer")) { t = self.word; }
+                else if (string.equal(name, "boolean")) { t = self.flag; }
+                else if (string.equal(name, "character")) { t = operators.character(ctx, self.word); }
+                else if (string.equal(name, "float")) { t = arith.floating(ctx, ctx.dialect_of(self.word), 64); }
+                else if (string.equal(name, "string")) {
+                    _ byte = arith.integer(ctx, ctx.dialect_of(self.word), 8, false);
+                    t = mem.Slice(element = byte, writable = false, sentinel = ir.Parameter.bits(0)).type_of(ctx);
+                } else { throw Issue(location = loc, code = "invalid_syntax"); }
+                if args.length == 2 && args[1] is .integer(n) {
+                    inferred = aggregate.ArrayType(element = t, length = n).type_of(ctx);
+                } else { inferred = t; }
+                if source.TypeExpr.decode(ctx, annotation) is .some(expr) && expr.base is .wildcard && expr.count == 0 {
+                    self.lifetimes.ensure(ctx, inferred$.some());
+                    return inferred$.some();
+                }
+            }
+        }
+        return self.resolve(ctx, resolution, modules, annotation, loc, inferred, scope, length,
+            self_type = receiver, observe = observe, result_position = true);
+    }
+
+    @life()
+    public ir.Type@Issue resolve(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
+        ir.Attribute annotation, ir.Location loc, ir.Type? initializer = null, ir.Symbol? scope = null,
+        Int? literal_count = null, lexical.Values&? local_names = null, Bool type_target = false,
+        ir.Type? self_type = null, Fn<Void, ir.RequestObservation>&? observe = null, Bool result_position = false
+    ) {
+        _ expr = source.TypeExpr.decode(ctx, annotation)$.some();
+        if expr.count > 0 && expr.layer(ctx, expr.count - 1).count is .some(size)
+            && (size.kind == .inferred || expr.count == 1 && expr.base is .wildcard) {
+            _ item = expr.prefix(ctx, expr.count - 1);
+            // _[N] 只省去元素类型。长度和哨兵仍是必须满足的约束。
+            ir.Type? declared! = null;
+            if !(item.count == 0 && item.base is .wildcard) {
+                declared = try self.evaluate(ctx, resolution, modules, .expression(item, loc, scope),
+                    local_names = local_names, self_type = self_type, observe = observe) catch issue { throw issue; };
+            }
+            ir.Type element;
+            Int length;
+            if literal_count is .some(count) && declared is .some(t) {
+                element = t;
+                length = count;
+            } else {
+                guard initializer is .some(t) && aggregate.ArrayType.decode(ctx, t) is .some(array) else {
+                    throw Issue(location = loc, code = "array_length_inference_requires_array_initializer");
+                }
+                if (declared != null && array.element != declared) {
+                    throw Issue(location = loc, code = "array_literal_element_type_mismatch");
+                }
+                element = array.element;
+                length = array.length;
+            }
+            if (size.kind != .inferred) {
+                _ n = try self.dimension(ctx, resolution, modules, .expression(expr, loc, scope), local_names,
+                    scope, loc, size, observe = observe) catch issue { throw issue; };
+                if (n.bits(ctx) != UInt64(length)) {
+                    throw Issue(location = loc, code = "initializer_type_mismatch");
+                }
+            }
+            ir.Parameter? tail! = null;
+            if expr.layer(ctx, expr.count - 1).sentinel is .some(value) {
+                _ arg = try self.dimension(ctx, resolution, modules, .expression(expr, loc, scope), local_names, scope,
+                    loc, value, element, observe) catch issue { throw issue; };
+                tail = arg.data(ctx);
+                if (arg.symbol(ctx) != null) { throw Issue(location = loc, code = "sentinel_value_not_const"); }
+            }
+            _ t = aggregate.ArrayType(element = element, length = length, sentinel = tail).type_of(ctx);
+            self.lifetimes.array(t, element, length);
+            return t;
+        }
+        if initializer is .some(actual) && scope is .some(owner) && expr.partial_application(ctx) {
+            _ pattern = try self.evaluate(ctx, resolution, modules, .expression(expr, loc, scope),
+                pattern_scope = owner, local_names = local_names, self_type = self_type, observe = observe)
+                catch issue { throw issue; };
+            // 局部标注不声明形参。只接受通配槽，已有形参保持原来的身份。
+            ir.Parameter[0] none = [];
+            _ declaration = parametric.declaration(ctx, .symbol_ref(owner), none[..]);
+            _ slots! = generics.Inference(ctx, declaration);
+            if (!providers.match_pattern(ctx, slots$.mut_ref(), pattern, actual)) {
+                throw Issue(location = loc, code = "partial_generic_inference_failed");
+            }
+            // 推导出的实参和显式应用走同一条声明约束检查路径。
+            if aggregate.identity(ctx, actual) is .some(symbol) && aggregate.applied(ctx, actual) is .some(key)
+                && self.nominals.find(symbol) is .some(def) && def.generic is .some(decl)
+                && generics.Instance.bind_args(ctx, decl, ctx.arguments(key)[1..]) is .some(binding)
+                && self.check_application(ctx, resolution, modules, binding, loc, scope) is .some(issue) {
+                throw issue;
+            }
+            return actual;
+        }
+        Step root = if result_position { result_step(expr, loc, scope) } else { .expression(expr, loc, scope) };
+        return self.evaluate(ctx, resolution, modules, root,
+            local_names = local_names, type_target = type_target, self_type = self_type, observe = observe);
+    }
+
+    /// 签名核对和成员引用共用接收者上的等式。方法捕获的形参和实现声明的形参有不同身份。
+    public constraints.Associated? implementation_bindings(
+        self, ir.Context& ctx, ir.Symbol provider, ir.Type? receiver
+    ) {
+        if self.implementations.groups.get(provider.index) is .some(group) {
+            if receiver is .some(t) { return group.projected(ctx, t); }
+            if (group.generic != null) { return null; }
+            return group.traits.projections;
+        }
+        if receiver is .some(t) { return self.lifetimes.capabilities(ctx, t).projections; }
+        if self.nominals.find(provider) is .some(def) && def.generic != null { return null; }
+        if self.enumerations.get(provider.index) is .some(state) && state.definition.generic != null { return null; }
+        return self.lifetimes.bindings(provider);
+    }
+
+    @life()
+    ir.Type?@Issue associated_member(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules, ir.Symbol member,
+        ir.Symbol? scope, ir.Location site, Step first, ir.Type? self_type
+    ) {
+        _ key = modules.original(member);
+        if (key == member || !resolution.associated_type(key)) { return null; }
+        _ parent = ctx.scope(member)$.some();
+        ir.Type? receiver! = null;
+        if scope is .some(owner) && ctx.scope(owner) == parent {
+            receiver = Self.receiver(ctx, resolution, first, self_type, owner);
+        }
+        guard self.implementation_bindings(ctx, parent, receiver) is .some(items) else {
+            throw Issue(location = site, code = "generic_arg_arity_mismatch");
+        }
+        return items.get(ctx, parametric.type_parameter(ctx, key));
+    }
+
+    /// 直接声明优先。具体记录的扩展成员按调用模块的可见性筛选，不写回记录自身的名字空间。
+    @life()
+    public (symbols.Lookup, Int)@Issue qualified_member(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules, Int owner,
+        ir.Parameter[]& parts, Int start, Bool external, ir.Location site, ir.Symbol? lexical
+    ) {
+        if lexical is .some(method) && start + 2 == parts.length && parts[start] is .attribute(prefix)
+            && string.equal(ctx.attribute_name(prefix), "Self") && ctx.scope(method) is .some(parent)
+            && parts[start + 1] is .attribute(item)
+            && modules.member(ctx, parent, ctx.attribute_name(item)) is .some(symbol) {
+            return (symbols.Lookup.found(symbol), start + 1);
+        }
+        _ direct = modules.qualified_member(ctx, owner, parts, start, external, lexical);
+        guard direct[0] is .missing && start + 1 < parts.length && parts[start] is .attribute(label)
+            && parts[start + 1] is .attribute(name)
+            && modules.container(ctx, owner, ctx.attribute_name(label)) is .some(parent)
+            && self.nominals.find(parent) != null && resolution.layout(ctx, parent) is .some(t)
+            && self.implementations.methods.has(t) else { return direct; }
+        _ requester = modules.owner_at(site);
+        _ candidates! = list.ArrayList<ir.Symbol>();
+        self.implementations.methods.providers(t, requester, candidates$.mut_ref());
+        ir.Symbol? selected! = null;
+        for provider in candidates.slice() {
+            guard modules.member(ctx, provider, ctx.attribute_name(name)) is .some(member) else { continue; }
+            if (external && !modules.is_public(parent) || !modules.visible(member, requester)) {
+                throw Issue(location = site, code = "private_access");
+            }
+            if (selected != null) { throw Issue(location = site, code = "ambiguous_member"); }
+            selected = member;
+        }
+        if selected is .some(symbol) { return (symbols.Lookup.found(symbol), start + 1); }
+        return direct;
+    }
+
+    @life()
+    public ir.Type@Issue qualified(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
+        ir.Attribute[]& parts, ir.Location loc, Fn<Void, ir.RequestObservation>&? observe
+    ) {
+        _ args! = small.SmallVector<ir.Parameter>();
+        for part in parts { args.add(.attribute(part)); }
+        _ path = ctx.attribute(source.dialect(ctx), "path", args.slice());
+        _ t = try self.evaluate(ctx, resolution, modules, .lookup(path, loc, null, .generic), observe = observe)
+            catch issue { throw issue; };
+        return t;
+    }
+
+    @life()
+    public ir.Type@Issue require(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
+        ir.Attribute name, ir.Location loc, Fn<Void, ir.RequestObservation>&? observe = null
+    ) {
+        _ t = try self.evaluate(ctx, resolution, modules, .lookup(name, loc, null, .generic), observe = observe)
+            catch issue { throw issue; };
+        return t;
+    }
+
+    @life()
+    public ir.Symbol@Issue trait_symbol(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
+        ir.Attribute path, ir.Location loc
+    ) {
+        _ t = try self.evaluate(ctx, resolution, modules, .lookup(path, loc, null, .concrete), true)
+            catch issue { throw issue; };
+        guard objects.protocol(ctx, t) is .some(symbol) else {
+            throw Issue(location = loc, code = "expected_trait_bound");
+        }
+        return symbol;
+    }
+
+    /// 同名局部值优先于形参和模块常量。展开其他声明时不继承调用点的词法环境。
+    @life()
+    params.ConstArg@Issue dimension(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules, Step first,
+        lexical.Values&? local_names,
+        ir.Symbol? scope, ir.Location site, source.Dimension size, ir.Type? sentinel = null,
+        Fn<Void, ir.RequestObservation>&? observe = null, Bool type_target = false
+    ) {
+        _ at = ir.Location(source = site.source, start = size.start, length = size.length);
+        _ t = sentinel ?? self.word;
+        if (sentinel != null) {
+            // 接收者模式只匹配已经合法构造的类型，不在匹配时复制哨兵。
+            _ copy = self.lifetimes.copyable(t);
+            if (copy == false || copy == null && !type_target) {
+                throw Issue(location = at, code = "generic_constraint_not_satisfied");
+            }
+        }
+        if (size.kind == .char_value) {
+            _ bits = operators.codepoint(ctx.attribute_name(size.text));
+            if (t == arith.integer(ctx, ctx.dialect_of(self.flag), 8, false)) {
+                if (bits > 255) { throw Issue(location = at, code = "sentinel_value_out_of_range"); }
+            } else if (!operators.is_character(ctx, t)) {
+                throw Issue(location = at, code = "invalid_sentinel_type");
+            }
+            return params.ConstArg.literal(ctx, source.dialect(ctx), t, bits)$.some();
+        }
+        if (size.kind == .bool_true || size.kind == .bool_false) {
+            if (t != self.flag) { throw Issue(location = at, code = "invalid_sentinel_type"); }
+            UInt64 bits = if size.kind == .bool_true { 1 } else { 0 };
+            return params.ConstArg.literal(ctx, source.dialect(ctx), t, bits)$.some();
+        }
+        UInt8[]& error = if sentinel == null { "const_generic_arg_not_const" } else { "sentinel_value_not_const" };
+        _ issue = Issue(location = at, code = error);
+        if (size.kind == .int_lit) {
+            guard t != self.flag && arith.IntegerType.decode(ctx, t) is .some(number) else {
+                throw Issue(location = at, code = "invalid_sentinel_type");
+            }
+            guard operators.word_literal(ctx.attribute_name(size.text), number, false) is .some(bits) else {
+                if (sentinel == null) { throw Issue(location = at, code = "invalid_array_length"); }
+                throw Issue(location = at, code = "sentinel_value_out_of_range");
+            }
+            return params.ConstArg.literal(ctx, source.dialect(ctx), t, bits)$.some();
+        }
+        if (size.kind != .const_name) { throw issue; }
+        return try self.named_constant(ctx, resolution, modules, first, local_names, scope, size.text, issue, t,
+            sentinel != null, observe) catch error { throw error; };
+    }
+
+    /// 类型槽全部就绪后再解析值槽，字面量和转发参数使用相同的期望类型。
+    @life()
+    public Issue? resolve_arguments(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
+        ir.Attribute decl, small.SmallVector<ir.Parameter>&! args, ir.Location site, ir.Symbol? scope
+    ) {
+        return self.resolve_arguments_at(ctx, resolution, modules, decl, args, site, scope);
+    }
+
+    @life()
+    Issue? resolve_arguments_at(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
+        ir.Attribute decl, small.SmallVector<ir.Parameter>&! args, ir.Location site, ir.Symbol? scope,
+        Bool matching = false, Step? first = null, lexical.Values&? local_names = null,
+        Fn<Void, ir.RequestObservation>&? observe = null
+    ) {
+        for Int i in 0..args.len() {
+            guard args.get(i) is .attribute(arg) else { continue; }
+            guard params.ConstArg.decode(ctx, ctx.arguments(decl)[i + 1]) is .some(formal)
+                && generics.argument_type(ctx, decl, args.slice(), formal.t) is .some(expected) else {
+                return Issue(location = site, code = "unresolved_type");
+            }
+            if matching && source.TypeExpr.decode(ctx, arg) is .some(wild)
+                && wild.count == 0 && wild.base is .wildcard {
+                args.set(i, patterns.any_constant(ctx));
+                continue;
+            }
+            if matching && source.Literal.decode(ctx, arg) is .some(lit) && lit.kind == .int_lit {
+                _ number = arith.IntegerType(width = 64, signed = false);
+                guard operators.word_literal(ctx.attribute_name(lit.text), number, false) is .some(bits) else {
+                    return Issue(location = lit.location(site.source), code = "invalid_integer_literal");
+                }
+                args.set(i, .bits(bits));
+                continue;
+            }
+            if matching && source.Literal.decode(ctx, arg) is .some(lit) && lit.kind == .float_lit {
+                _ v = decimal.parse(ctx.attribute_name(lit.text));
+                args.set(i, patterns.floating(ctx, decimal.bits(v, 16), decimal.bits(v, 32), v.to_bits()));
+                continue;
+            }
+            if matching && source.Literal.decode(ctx, arg) is .some(lit) && lit.kind == .string_lit {
+                _ d = source.dialect(ctx);
+                args.set(i, .attribute(params.byte_string(ctx, d, ctx.attribute_name(lit.text))));
+                continue;
+            }
+            if matching && source.Literal.decode(ctx, arg) is .some(lit) && lit.kind == .null_lit {
+                args.set(i, .attribute(patterns.absent(ctx, source.dialect(ctx))));
+                continue;
+            }
+            ir.Type t! = expected;
+            if matching && patterns.shape(ctx, expected) is .any && source.Literal.decode(ctx, arg) is .some(lit) {
+                if (lit.kind == .char_lit) { t = operators.character(ctx, self.word); }
+                if (lit.kind == .bool_lit) { t = self.flag; }
+            }
+            _ actual = try self.constant_argument_at(ctx, resolution, modules, arg, t, site, scope,
+                first, local_names, observe) catch issue { return issue; };
+            args.set(i, .attribute(actual.value));
+        }
+        return null;
+    }
+
+    @life()
+    public generics.Instance@Issue bind_arguments(
+        ir.Context& ctx, ir.Attribute decl, ir.Parameter[]& args, ir.Location site
+    ) {
+        Int mismatch! = -1;
+        guard generics.Instance.bind_args(ctx, decl, args, mismatch$.mut_ref()) is .some(binding) else {
+            if (mismatch >= 0) { throw Issue(location = site, code = "const_generic_arg_not_const"); }
+            throw Issue(location = site, code = "generic_arg_type_mismatch");
+        }
+        return binding;
+    }
+
+    @life()
+    public params.ConstArg@Issue constant_argument(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
+        ir.Attribute arg, ir.Type expected, ir.Location site, ir.Symbol? scope
+    ) {
+        return self.constant_argument_at(ctx, resolution, modules, arg, expected, site, scope);
+    }
+
+    @life()
+    params.ConstArg@Issue constant_argument_at(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
+        ir.Attribute arg, ir.Type expected, ir.Location site, ir.Symbol? scope,
+        Step? first = null, lexical.Values&? local_names = null, Fn<Void, ir.RequestObservation>&? observe = null
+    ) {
+        if source.expression_name(ctx, arg) is .some(label) {
+            _ error = Issue(location = site, code = "const_generic_arg_not_const");
+            return try self.named_constant(ctx, resolution, modules, null, null, null, label, error, null, false,
+                observe) catch issue { throw issue; };
+        }
+        if source.TypeExpr.decode(ctx, arg) is .some(expr) && expr.count == 0
+            && expr.base is .name(path) && !path.contextual && ctx.arguments(path.path).length == 1
+            && path.last(ctx) is .some(label) {
+            _ error = Issue(location = expr.location(site.source), code = "const_generic_arg_not_const");
+            return try self.named_constant(ctx, resolution, modules, first, local_names, scope,
+                label, error, null, false, observe) catch issue { throw issue; };
+        }
+        if source.TypeExpr.decode(ctx, arg) is .some(expr) && expr.count == 0
+            && expr.base is .name(path) && !path.contextual && ctx.arguments(path.path).length > 1 {
+            _ at = expr.location(site.source);
+            _ found = modules.constant_path(ctx, at, path.path);
+            if found is .hidden { throw Issue(location = at, code = "private_access"); }
+            if found is .found(symbol) {
+                guard resolution.dimension(ctx, symbol, observe) is .some(value) else {
+                    throw Issue(location = at, code = "const_generic_arg_not_const",
+                        dependency = Demand(symbol = symbol, site = at));
+                }
+                return value;
+            }
+        }
+        if aggregate.tag_of(ctx, expected) != null && source.Literal.decode(ctx, arg) == null {
+            _ error = Issue(location = site, code = "const_generic_arg_not_const");
+            return try self.case_argument(ctx, resolution, modules, expected, arg, error, observe)
+                catch issue { throw issue; };
+        }
+        return try literal_argument(ctx, arg, expected, self.flag, site) catch issue { throw issue; };
+    }
+
+    @life(return: issue)
+    params.ConstArg@Issue named_constant(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules, Step? first,
+        lexical.Values&? local_names,
+        ir.Symbol? scope, ir.Attribute label, Issue issue!, ir.Type? t, Bool sentinel,
+        Fn<Void, ir.RequestObservation>&? observe
+    ) {
+        _ at = issue.location;
+        Demand task;
+        if local_names is .some(names) && first is .some(.expression(root, origin, _))
+            && origin.source == at.source && root.start <= at.start && at.start < root.end
+            && names.lookup(ctx, label) is .some(binding) {
+            guard binding.constant is .some(local)
+                && func.symbol(ctx, local.signature) is .some(symbol) else { throw issue; }
+            _ signature = local.signature;
+            if (names.parameterized) {
+                if (t != null && func.component(ctx, signature, 0) != t) { throw issue; }
+                return local.argument(ctx);
+            }
+            task = Demand(symbol = symbol, site = at, local = true);
+        } else if scope is .some(owner) && self.lifetimes.formals.visible_constant(ctx, owner, label) is .some(length) {
+            if (t != null && length.t != t) {
+                if (sentinel) { throw Issue(location = at, code = "invalid_sentinel_type"); }
+                if (self.implementations.groups.has(owner.index)) {
+                    throw Issue(location = at, code = "extend_generic_param_type_mismatch");
+                }
+                throw issue;
+            }
+            return length;
+        } else {
+            _ name = ctx.attribute_name(label);
+            _ lookup = modules.in_module(ctx, modules.owner_at(at), name, false);
+            if lookup is .missing && t != null && !sentinel {
+                if scope is .some(owner) && self.implementations.groups.has(owner.index)
+                    && modules.parameter(ctx, owner, name) != null {
+                    throw Issue(location = at, code = "extend_generic_param_kind_mismatch");
+                }
+                throw Issue(location = at, code = "unresolved_value");
+            }
+            guard lookup is .found(symbol)
+                && modules.constant_initializer(symbol) else { throw issue; }
+            task = Demand(symbol = symbol, site = at);
+        }
+        guard resolution.dimension(ctx, task.symbol, observe) is .some(count) else {
+            issue.dependency = task;
+            throw issue;
+        }
+        if (t != null && count.t != t) {
+            if (sentinel) { throw Issue(location = at, code = "invalid_sentinel_type"); }
+            // 仅将已求值且能放入目标字长的非负整数转换为数组长度。
+            guard count.bits(ctx) is .some(bits)
+                && params.array_length(ctx, self.word, count.t, bits) is .some(n) else { throw issue; }
+            return params.ConstArg.literal(ctx, source.dialect(ctx), self.word, UInt64(n))$.some();
+        }
+        return count;
+    }
+
+    /// 限定名必须指向相同的枚举声明。无载荷成员使用声明的判别值。
+    @life(return: error)
+    public params.ConstArg@Issue case_argument(
+        self, ir.Context& ctx, members.Resolution& graph, symbols.Symbols& names,
+        ir.Type t, ir.Attribute value, Issue error, Fn<Void, ir.RequestObservation>&? observe = null
+    ) {
+        guard aggregate.tag_of(ctx, t) is .some(tag) else { throw error; }
+        ir.Attribute label;
+        if source.NamePath.decode(ctx, value) is .some(path) && path.contextual {
+            label = path.last(ctx)$.some();
+        } else if source.TypeExpr.decode(ctx, value) is .some(expr) && expr.count == 0
+            && expr.base is .name(path) && ctx.arguments(path.path).length >= 2 {
+            _ parts = ctx.arguments(path.path);
+            _ prefix! = small.SmallVector<ir.Attribute>();
+            for part in parts[..parts.length - 1] {
+                guard part is .attribute(owner) else { throw error; }
+                prefix.add(owner);
+            }
+            _ actual = try self.qualified(ctx, graph, names, prefix.slice(), error.location, observe)
+                catch issue { throw issue; };
+            if (actual != t) { throw error; }
+            label = path.last(ctx)$.some();
+        } else { throw error; }
+        guard self.enumerations.get(tag.symbol.index) is .some(state)
+            && state.find(label) is .some(member) else {
+            throw Issue(location = error.location, code = "unresolved_member_for_type");
+        }
+        _ bound = try member.bind(ctx, graph, t, error.location, observe) catch issue { throw issue; };
+        return self.case_constant(ctx, graph, t, bound, error, observe);
+    }
+
+    @life(return: error)
+    public params.ConstArg@Issue case_constant(
+        self, ir.Context& ctx, members.Resolution& resolution, ir.Type t, enums.Member bound, Issue error,
+        Fn<Void, ir.RequestObservation>&? observe
+    ) {
+        _ d = source.dialect(ctx);
+        guard bound.count() == 0 && bound.value(ctx, t, resolution, observe) is .some(bits)
+            && params.ConstArg.literal(ctx, d, t, bits) is .some(arg) else { throw error; }
+        return arg;
+    }
+
+    /// 等式中具名常量保留声明类型，整数字面量等到实参类型已知时再检查范围。
+    @life()
+    public generics.ConstantTest@Issue predicate(
+        self, ir.Context& ctx, members.Resolution& graph, symbols.Symbols& modules,
+        ir.Symbol scope, ir.Location site, params.ConstArg left, source.TypeEquation term,
+        Fn<Void, ir.RequestObservation>&? observe
+    ) {
+        params.ConstArg right;
+        Bool integer! = false;
+        if source.TypeExpr.decode(ctx, term.pattern) is .some(expr) && expr.count == 0
+            && expr.base is .name(path) && !path.contextual && ctx.arguments(path.path).length == 1
+            && path.last(ctx) is .some(label) {
+            _ issue = Issue(location = expr.location(site.source), code = "const_generic_arg_not_const");
+            right = try self.named_constant(ctx, graph, modules, null, null, scope, label,
+                issue, null, false, observe) catch error { throw error; };
+        } else if (aggregate.tag_of(ctx, left.t) != null) {
+            _ error = Issue(location = site, code = "const_generic_arg_not_const");
+            right = try self.case_argument(ctx, graph, modules, left.t, term.pattern, error, observe)
+                catch issue { throw issue; };
+        } else {
+            if source.Literal.decode(ctx, term.pattern) is .some(lit) { integer = lit.kind == .int_lit; }
+            _ t = if integer { self.word } else { self.flag };
+            right = try literal_argument(ctx, term.pattern, t, self.flag, site) catch issue { throw issue; };
+        }
+        return generics.ConstantTest(left = left, right = right, equal = term.equal, integer_literal = integer);
+    }
+
+    /// 正在推导的 Self 仅在本声明的标注中可见，别名与嵌套声明按自己的作用域查找。
+    ir.Type? receiver(
+        ir.Context& ctx, members.Resolution& resolution, Step first, ir.Type? self_type, ir.Symbol owner
+    ) {
+        if self_type != null && first is .expression(_, _, scope) && scope == owner { return self_type; }
+        if self_type != null && first is .error_result(_, _, _, scope) && scope == owner { return self_type; }
+        return resolution.receiver(ctx, owner);
+    }
+
+    /// 数组长度、哨兵与泛型实参都可能读取常量。只有声明内部的读取才随类型绑定保留。
+    @life()
+    Issue? apply_constants(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules, Step first,
+        lexical.Values&? local_names, ir.Symbol? pattern_scope, Bool receiver_pattern, Bool type_target, Step step,
+        small.SmallVector<ir.Type>&! values, list.ArrayList<TypeChecks>&! tasks, Int depth,
+        list.ArrayList<ir.RequestObservation>&! reads, Fn<Void, ir.RequestObservation>&? observe
+    ) {
+        Fn<Void, ir.RequestObservation> collect = { [reads, depth, observe] read =>
+            if (depth != 0) { reads.add(read); }
+            if observe is .some(record) { record(read); }
+        };
+        if step is .array(size, sentinel, site, scope) {
+            _ element = values.remove_last();
+            params.ConstArg? tail! = null;
+            ir.Parameter? data! = null;
+            if sentinel is .some(value) {
+                _ arg = try self.dimension(ctx, resolution, modules, first, local_names, scope, site,
+                    value, element, collect$.ref(), type_target) catch issue { return issue; };
+                tail = arg;
+                data = arg.data(ctx);
+            }
+            if (size.kind == .inferred && pattern_scope != null && scope == pattern_scope) {
+                values.add(patterns.any_length(ctx, element, data));
+                return null;
+            }
+            _ count = try self.dimension(ctx, resolution, modules, first, local_names, scope, site, size,
+                observe = collect$.ref())
+                catch issue { return issue; };
+            if count.bits(ctx) is .some(n) && n >= arith.IntegerType.decode(ctx, self.word)$.some().high_bit() {
+                _ at = ir.Location(source = site.source, start = size.start, length = size.length);
+                return Issue(location = at, code = "const_generic_arg_not_const");
+            }
+            if count.bits(ctx) is .some(n) && (tail == null || tail$.some().bits(ctx) != null
+                || tail$.some().payload(ctx) != null) {
+                _ array = aggregate.ArrayType(element = element, length = Int(n), sentinel = data);
+                _ t = array.type_of(ctx);
+                if (aggregate.ArrayType.decode(ctx, t) == null || !self.lifetimes.fits(ctx, t)) {
+                    return Issue(location = site, code = "array_length_out_of_range");
+                }
+                self.lifetimes.array(t, element, array.length);
+                values.add(t);
+            } else {
+                _ t = params.DependentArray(element = element, count = count, sentinel = tail).type_of(ctx);
+                self.lifetimes.ensure(ctx, t);
+                values.add(t);
+            }
+            return null;
+        }
+        if step is .view(owned, writable, sentinel, site, scope) {
+            _ element = values.remove_last();
+            ir.Parameter? tail! = null;
+            if sentinel is .some(value) {
+                _ arg = try self.dimension(ctx, resolution, modules, first, local_names, scope, site,
+                    value, element, collect$.ref(), type_target) catch issue { return issue; };
+                // 切片类型只保留符号。实例化按局部区域的求值结果绑定该符号。
+                if arg.initializer(ctx) is .some(sig) && func.symbol(ctx, sig) is .some(key) {
+                    tail = ir.Parameter.symbol_ref(key);
+                } else { tail = arg.data(ctx); }
+            }
+            _ view = mem.Slice(element = element, writable = writable, sentinel = tail);
+            _ t = if owned { view.owner(ctx) } else { view.type_of(ctx) };
+            self.lifetimes.ensure(ctx, t);
+            values.add(t);
+            return null;
+        }
+        if step is .apply(items, site, scope, matching, decl, start) {
+            _ pattern = values.get(start);
+            _ args! = small.SmallVector<ir.Parameter>();
+            Int child! = start + 1;
+            for Int i in 0..items.count {
+                if ctx.arguments(decl)[i + 1] is .symbol_ref(_) {
+                    args.add(.type_ref(values.get(child)));
+                    child += 1;
+                } else { args.add(.attribute(items.field(ctx, i).value)); }
+            }
+            if self.resolve_arguments_at(ctx, resolution, modules, decl, args$.mut_ref(), site, scope,
+                matching, first, local_names, collect$.ref()) is .some(issue) { return issue; }
+            values.truncate(start);
+            if matching && patterns.shape(ctx, pattern) is .nominal(symbol) {
+                values.add(patterns.nominal(ctx, symbol, args.slice()));
+                return null;
+            }
+            _ binding = try Names.bind_arguments(ctx, decl, args.slice(), site) catch issue { return issue; };
+            if aggregate.is_named_record(ctx, pattern) && ctx.interner().type_body(pattern) == null {
+                _ key = aggregate.applied(ctx, pattern)$.some();
+                for Int i in 0..args.len() {
+                    if (ctx.arguments(key)[i + 1] != args.get(i)) {
+                        return Issue(location = site, code = "unbounded_generic_instantiation");
+                    }
+                }
+                values.add(pattern);
+                return null;
+            }
+            if receiver_pattern && aggregate.identity(ctx, pattern) is .some(symbol) {
+                values.add(patterns.nominal(ctx, symbol, args.slice()));
+                return null;
+            }
+            _ t = try self.apply_type(ctx, resolution, modules.owner_at(site), pattern, binding, site, scope,
+                tasks, depth, collect$.ref(), type_target) catch issue { return issue; };
+            values.add(t);
+            return null;
+        }
+        return null;
+    }
+
+    /// 图锁内只复制绑定依据。锁外重新读取等值版本，不把过期凭据带给新签名。
+    @life()
+    Issue? validate_inputs(
+        ir.Context& ctx, list.ArrayList<ir.RequestObservation>&! reads, Int first, ir.Location site,
+        Fn<Void, ir.RequestObservation>&? observe
+    ) {
+        for Int i in first..reads.len() {
+            _ old = reads.get(i);
+            guard ctx.shared.read(old.key()) is .some(read) else {
+                guard ctx.arguments(old.key())[0] is .symbol_ref(symbol)
+                    else { return Issue(location = site, code = "invalid_bindings"); }
+                return Issue(location = site, code = "const_generic_arg_not_const",
+                    dependency = Demand(symbol = symbol, site = site));
+            }
+            if (read.value != old.value) { return Issue(location = site, code = "invalid_bindings"); }
+            reads.set(i, read);
+            if observe is .some(record) { record(read); }
+        }
+        return null;
+    }
+
+    @life(return: code)
+    public Issue? require_protocol(self, symbols.Symbols& modules, ir.Context& ctx, ir.Type t, ir.Symbol symbol,
+        ir.Location loc, UInt8[]& code
+    ) {
+        _ required! = constraints.Bounds();
+        required.declare(ctx, .symbol_ref(symbol), true);
+        _ actual! = self.lifetimes$.ref().capabilities(ctx, t);
+        _ owner = modules.owner_at(loc);
+        _ checked = try self.implementations.deferred_check(ctx, self.lifetimes$.ref(), owner, loc,
+            t, required, actual$.mut_ref()) catch issue {
+            if (!string.equal(issue.code, "generic_constraint_not_satisfied")) { return issue; }
+            return Issue(location = loc, code = code);
+        };
+        return null;
+    }
+
+    /// 执行域协议由隐式核心模块提供。局部同名 Trait 不参与目标匹配。
+    @life()
+    public Issue? check_domain(self, symbols.Symbols& modules, ir.Context& ctx, ir.Type t,
+        ir.Location loc, Bool runtime
+    ) {
+        UInt8[]& code = if runtime { "runtime_domain_requires_domain" } else { "async_domain_requires_domain" };
+        for entry in modules.implicit_modules() {
+            if (!entry.accepts(ctx, "Domain")) { continue; }
+            guard self.names.lookup(entry.owner, source.spelling(ctx, "Domain")) is .some(binding)
+                && self.names.definition(binding.key) is .marker(symbol) else { continue; }
+            if self.require_protocol(modules, ctx, t, symbol, loc, code) is .some(issue) { return issue; }
+            if (runtime && self.lifetimes.copyable(t) == true) {
+                return Issue(location = loc, code = "runtime_domain_must_be_move_only");
+            }
+            return null;
+        }
+        return Issue(location = loc, code = code);
+    }
+
+    /// 静态执行域按声明身份匹配。值相同的两个常量仍是不同的执行域。
+    @life()
+    public ir.Attribute@Issue async_effect(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules, ir.Attribute effect,
+        ir.Location site, Fn<Void, ir.RequestObservation>&? observe, ir.Symbol? scope
+    ) {
+        guard ctx.arguments(effect)[0] is .attribute(attr) else { return func.asynchronous(ctx); }
+        _ path = source.NamePath.decode(ctx, attr)$.some();
+        _ loc = ir.Location(source = site.source, start = path.start, length = path.length);
+        _ parts = ctx.arguments(path.path);
+        Int owner! = modules.owner_at(loc);
+        for Int i in 0..parts.length {
+            guard parts[i] is .attribute(label) else { throw Issue(location = loc, code = "invalid_syntax"); }
+            _ name = ctx.attribute_name(label);
+            if (parts.length == 1 && string.equal(name, "current")) { return func.asynchronous(ctx); }
+            if parts.length == 1 && scope is .some(fn)
+                && self.lifetimes.formals.visible_constant(ctx, fn, label) is .some(formal)
+                && formal.symbol(ctx) is .some(target) {
+                if self.check_domain(modules, ctx, formal.t, loc, false) is .some(issue) { throw issue; }
+                return func.asynchronous(ctx, target);
+            }
+            _ more = i + 1 < parts.length;
+            if observe is .some(record) && modules.record_binding(ctx, resolution.ops, owner, label,
+                more, i != 0, record) == null { throw Issue(location = loc, code = "invalid_bindings"); }
+            _ item! = modules.in_module(ctx, owner, name, i != 0, more);
+            if i == 0 && item is .missing && !self.declared(owner, label) {
+                for entry in modules.implicit_modules() {
+                    if (!entry.accepts(ctx, name) || entry.owner == owner) { continue; }
+                    if modules.in_module(ctx, entry.owner, name, true) is .found(symbol) {
+                        item = .found(symbol);
+                        break;
+                    }
+                }
+            }
+            if item is .hidden { throw Issue(location = loc, code = "private_access"); }
+            _ invalid = Issue(location = loc, code = "effect_domain_requires_const_binding");
+            guard item is .found(symbol) else {
+                if (self.declared(owner, label)) { throw invalid; }
+                throw Issue(location = loc, code = "unresolved_value");
+            }
+            if (more) {
+                guard modules.module_of(symbol) is .some(next) else { throw invalid; }
+                owner = next;
+                continue;
+            }
+            if (!modules.constant_initializer(symbol)) { throw invalid; }
+            guard resolution.dimension(ctx, symbol, observe) is .some(value) else {
+                throw Issue(location = loc, code = "effect_domain_requires_const_binding",
+                    dependency = Demand(symbol = symbol, site = loc));
+            }
+            if self.check_domain(modules, ctx, value.t, loc, false) is .some(issue) { throw issue; }
+            return func.asynchronous(ctx, symbol);
+        }
+        throw Issue(location = loc, code = "unresolved_value");
+    }
+
+    /// 直接书写与经模块转发的函数类型共用参数解析、效果检查和调用约束。
+    @life()
+    Issue? callable_arguments(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
+        source.TypeList items, ir.Location site, ir.Symbol? scope, lowering.CallableKind mode,
+        small.SmallVector<Step>&! pending, Fn<Void, ir.RequestObservation>&? observe
+    ) {
+        if (items.count == 0) { return Issue(location = site, code = "generic_arg_arity_mismatch"); }
+        _ first = items.field(ctx, 0).effects;
+        ir.Attribute? effect! = null;
+        if first.async_marker(ctx) is .some(marker) {
+            effect = try self.async_effect(ctx, resolution, modules, marker, site, observe, scope)
+                catch issue { return issue; };
+        }
+        pending.add(.callable(items.count, first.has_unsafe, effect, mode, first.has_send));
+        Int i! = items.count;
+        while i > 0 {
+            i -= 1;
+            guard items.child(ctx, i) is .some(child) else {
+                return Issue(location = site, code = "unsupported_generic_parameter");
+            }
+            _ effects = items.field(ctx, i).effects;
+            if (effects.has_send && (i != 0 || mode == .raw) || effects.has_async && i != 0
+                || effects.domain != null && !effects.has_async || effects.context != null) {
+                return Issue(location = site, code = "unsupported_type");
+            }
+            if (effects.has_unsafe && i != 0) { pending.add(.unsafe_pointer(site)); }
+            if (i == 0) { pending.add(result_step(child, site, scope)); }
+            else { pending.add(.expression(child, site, scope)); }
+        }
+        return null;
+    }
+
+    /// 展开别名和元组共用一次遍历。字段按源顺序求值，最后一个子项完成后才发布父类型。
+    @life()
+    ir.Type@Issue evaluate(
+        self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules, Step first,
+        Bool trait_only = false, ir.Symbol? pattern_scope = null, lexical.Values&? local_names = null,
+        Bool type_target = false, Bool receiver_pattern = false, ir.Type? self_type = null,
+        Fn<Void, ir.RequestObservation>&? observe = null
+    ) {
+        // 每个声明只保存展开自身时读到的布局。命中内层声明时，外层沿用同一段读取。
+        _ reads! = list.ArrayList<ir.RequestObservation>();
+        Int depth! = 0;
+        _ tasks! = list.ArrayList<TypeChecks>();
+        _ pending! = small.SmallVector<Step>();
+        _ values! = small.SmallVector<ir.Type>();
+        pending.add(first);
+        _ syntax = source.dialect(ctx);
+        ir.Parameter[0] name_args = [];
+        _ visited! = map.WyHashMap<Int, Bool>();
+        while pending.len() > 0 {
+            _ step = pending.remove_last();
+            if step is .publish(op, _, first_read) {
+                _ t = values.get(values.len() - 1);
+                if (!self.finish_checks(ctx, resolution, tasks$.mut_ref(), depth,
+                    .binding(op, .type_ref(t)), reads.slice()[first_read..])) {
+                    throw Issue(location = resolution.alias_state(ctx, op).site, code = "invalid_bindings");
+                }
+                depth -= 1;
+                continue;
+            }
+            if step is .unsized {
+                _ view = values.remove_last();
+                values.add(params.unsized_array(ctx, view));
+                continue;
+            }
+            if step is .error_result(ok, error, loc, scope) {
+                _ failure! = source.TypeExpr.decode(ctx, error)$.some();
+                while failure.count == 0 && failure.base is .tuple(fields) && fields.count == 1 {
+                    failure = fields.field(ctx, 0).type_expr(ctx)$.some();
+                }
+                if (failure.count > 0) {
+                    _ suffix = failure.layer(ctx, failure.count - 1).kind;
+                    if (suffix == .optional || suffix == .mutable_type) {
+                        _ site = failure.location(loc.source);
+                        throw Issue(location = site, code = "invalid_errorable_error_type_suffix");
+                    }
+                }
+                pending.add(.error_union(loc));
+                pending.add(.expression(failure, loc, scope));
+                pending.add(.expression(source.TypeExpr.decode(ctx, ok)$.some(), loc, scope));
+                continue;
+            }
+            if step is .error_union(site) {
+                _ failure = values.remove_last();
+                _ success = values.remove_last();
+                _ t = params.error_union(ctx, self.flag, success, failure);
+                if self.storage_issue(ctx, t, site) is .some(issue) { throw issue; }
+                values.add(t);
+                continue;
+            }
+            if step is .optional(site) {
+                _ element = values.remove_last();
+                _ t = params.optional_type(ctx, self.flag, element);
+                if self.storage_issue(ctx, t, site) is .some(issue) { throw issue; }
+                values.add(t);
+                continue;
+            }
+            if step is .companion(member, at, mode) {
+                _ base = values.remove_last();
+                guard objects.protocol(ctx, base) is .some(symbol) else {
+                    throw Issue(location = at, code = "unresolved_namespace");
+                }
+                _ label = ctx.attribute_name(member);
+                if (string.equal(label, "VTable")) {
+                    throw Issue(location = at, code = "trait_companion_type_private");
+                }
+                if mode != .concrete {
+                    throw Issue(location = at, code = "trait_companion_type_arg_not_allowed");
+                }
+                if objects.consumes(ctx, modules, symbol) {
+                    throw Issue(location = at, code = "trait_object_restricted_receiver_not_supported");
+                }
+                ir.Type t;
+                if (string.equal(label, "Receiver")) {
+                    t = objects.view(ctx, symbol, false, identity = self.word);
+                } else {
+                    if pending.len() == 0 { throw Issue(location = at, code = "unresolved_type"); }
+                    _ layer = pending.remove_last();
+                    if layer is .reference(writable, _) { t = objects.view(ctx, symbol, writable); }
+                    else if layer is .owner(_) { t = objects.view(ctx, symbol, false, owned = true); }
+                    else { throw Issue(location = at, code = "unresolved_type"); }
+                }
+                self.lifetimes.ensure(ctx, t);
+                values.add(t);
+                continue;
+            }
+            if step is .owner(loc) {
+                _ base = values.remove_last();
+                if (mem.boxed(ctx, base) != null || loan_types.referent(ctx, base) != null) {
+                    throw Issue(location = loc, code = "generic_constraint_not_satisfied");
+                }
+                _ t = if captures.callable_once(ctx, base) != null { captures.owned(ctx, base) }
+                    else { mem.box_type(ctx, base) };
+                self.lifetimes.ensure(ctx, t);
+                values.add(t);
+                continue;
+            }
+            if step is .pointer(writable, loc) {
+                _ element = values.remove_last();
+                if (loan_types.referent(ctx, element) != null) {
+                    throw Issue(location = loc, code = "generic_constraint_not_satisfied");
+                }
+                self.lifetimes.ensure(ctx, element);
+                _ t = mem.Pointer(element = element, writable = writable).type_of(ctx);
+                self.lifetimes.ensure(ctx, t);
+                values.add(t);
+                continue;
+            }
+            if step is .array(_, _, _, _) || step is .view(_, _, _, _, _) || step is .apply(_, _, _, _, _, _) {
+                if self.apply_constants(ctx, resolution, modules, first, local_names, pattern_scope,
+                    receiver_pattern && pending.len() == 0, type_target && pending.len() == 0, step,
+                    values$.mut_ref(), tasks$.mut_ref(), depth, reads$.mut_ref(), observe)
+                    is .some(issue) { throw issue; }
+                continue;
+            }
+            if step is .reference(writable, loc) {
+                _ base = values.remove_last();
+                // 源码和别名展开都不能叠加语言句柄。只有泛型替换允许合并同类句柄。
+                if (mem.boxed(ctx, base) != null || loan_types.referent(ctx, base) != null
+                    || mem.Pointer.decode(ctx, base) != null) {
+                    throw Issue(location = loc, code = "generic_constraint_not_satisfied");
+                }
+                _ d = loan_types.dialect(ctx);
+                _ t = loan_types.loan_type(ctx, d, base, writable);
+                self.lifetimes.ensure(ctx, t);
+                values.add(t);
+                continue;
+            }
+            if step is .sum(symbol, count, request, first_read) {
+                enums.State& state = self.enumerations.get(symbol.index)$.some();
+                _ start = values.len() - count - 1;
+                _ args! = small.SmallVector<ir.Parameter>();
+                if state.definition.generic is .some(decl) {
+                    if nominal_parameters(ctx, modules, decl, values.slice()[start + 1..],
+                        state.definition.location, args$.mut_ref()) is .some(issue) { throw issue; }
+                }
+                _ t = try state.resolve(ctx, modules, self.lifetimes$.ref(), symbol, values.get(start),
+                    values.slice()[start + 1..], args.slice()) catch issue { throw issue; };
+                _ loc = state.definition.location;
+                if (!self.finish_checks(ctx, resolution, tasks$.mut_ref(), depth,
+                    .layout(request, symbol, t, null), reads.slice()[first_read..])) {
+                    throw Issue(location = loc, code = "invalid_bindings");
+                }
+                depth -= 1;
+                values.truncate(start);
+                values.add(t);
+                continue;
+            }
+            if step is .reuse(symbol, count) {
+                // 内层已提交同一声明的全部约束，丢弃外层展开时暂存的那一份。
+                if (tasks.len() > 0 && tasks.ref_at(tasks.len() - 1).depth == depth) { tasks.remove_last(); }
+                depth -= 1;
+                _ start = values.len() - count;
+                values.truncate(start);
+                values.add(resolution.layout(ctx, symbol)$.some());
+                continue;
+            }
+            if step is .layout(symbol, count, request, first_read) {
+                _ start = values.len() - count;
+                _ def = self.nominals.find(symbol)$.some();
+                // 非空字段绑定让裸指针承载元素的借用来源，普通地址的类型保持不变。
+                for Int i in 0..count {
+                    guard mem.Pointer.decode(ctx, values.get(start + i)) is .some(ptr) && ptr.annotation == null
+                        else { continue; }
+                    _ policy = def.record.binding(ctx, i);
+                    if policy is .some(binding) && ctx.arguments(binding).length > 0 {
+                        _ storage = loan_types.storage_pointer(ctx, ptr);
+                        self.lifetimes.ensure(ctx, storage);
+                        values.set(start + i, storage);
+                    } else if (policy == null && aggregate.is_named_record(ctx, ptr.element)) {
+                        // 前向目标的借用槽可能尚未确定。随当前记录提交要求，在布局就绪后复核。
+                        _ site = def.record.field(ctx, i).location(ctx, def.location.source);
+                        TypeChecks.raw_field(tasks$.mut_ref(), depth, symbol, ptr.element, site);
+                    }
+                }
+                _ fields = values.slice()[start..values.len()];
+                _ layout = aggregate.RecordLayout(packed = def.record.packed, alignment = def.record.alignment);
+                ir.Type t;
+                _ args! = small.SmallVector<ir.Parameter>();
+                if def.generic is .some(decl) && nominal_parameters(ctx, modules, decl, fields, def.location,
+                    args$.mut_ref()) is .some(issue) { throw issue; }
+                if resolution.forward_type(ctx, symbol) is .some(forward) {
+                    t = forward;
+                    if (!aggregate.define_record(ctx, t, fields, layout)) {
+                        throw Issue(location = def.location, code = "recursive_value_type");
+                    }
+                } else { t = aggregate.record(ctx, symbol, fields, layout, args.slice()); }
+                if self.lifetimes.record(ctx, t, def.record, fields, def.traits,
+                    shapes.destructor(ctx, modules, t) != null) is .some(code) {
+                    throw Issue(location = def.location, code = code);
+                }
+                constraints.Implementation? impl! = null;
+                if def.traits.named is .some(traits) {
+                    constraints.Form form = if def.generic == null { .concrete } else { .pattern };
+                    impl = constraints.Implementation(symbol = symbol, receiver = t, traits = traits, form = form);
+                }
+                if (!self.finish_checks(ctx, resolution, tasks$.mut_ref(), depth,
+                    .layout(request, symbol, t, impl), reads.slice()[first_read..])) {
+                    throw Issue(location = def.location, code = "invalid_bindings");
+                }
+                depth -= 1;
+                values.truncate(start);
+                values.add(t);
+                continue;
+            }
+            if step is .arguments(items, site, scope, matching) {
+                _ start = values.len() - 1;
+                _ pattern = values.get(start);
+                _ issue = Issue(location = site, code = "generic_arg_arity_mismatch");
+                if string.equal(ctx.type_name(pattern), "callable_constructor")
+                    && ctx.arguments(pattern)[0] is .attribute(name)
+                    && lowering.callable_kind(ctx.attribute_name(name)) is .some(mode) {
+                    values.remove_last();
+                    if self.callable_arguments(ctx, resolution, modules, items, site, scope, mode,
+                            pending$.mut_ref(), observe) is .some(error) {
+                        throw error;
+                    }
+                    continue;
+                }
+                ir.Attribute decl;
+                if (matching) {
+                    guard patterns.shape(ctx, pattern) is .nominal(symbol)
+                        && self.nominals.find(symbol) is .some(def) && def.generic is .some(key) else { throw issue; }
+                    decl = key;
+                } else if aggregate.tag_of(ctx, pattern) is .some(tag) {
+                    guard self.enumerations.get(tag.symbol.index) is .some(state)
+                        && state.definition.generic is .some(key) && resolution.layout(ctx, tag.symbol) == pattern
+                        else { throw issue; }
+                    decl = key;
+                } else {
+                    guard aggregate.identity(ctx, pattern) is .some(symbol)
+                        && self.nominals.find(symbol) is .some(def) && def.generic is .some(key)
+                        && (resolution.layout(ctx, symbol) == pattern || resolution.forward_type(ctx, symbol) == pattern)
+                        else { throw issue; }
+                    decl = key;
+                    if (def.record.regions != null) {
+                        for Int i in 0..items.count {
+                            if (items.field(ctx, i).name != null) {
+                                throw Issue(location = site, code = "generic_lifetime_name_region_conflict");
+                            }
+                        }
+                    }
+                }
+                if (ctx.arguments(decl).length != items.count + 1) { throw issue; }
+                pending.add(.apply(items, site, scope, matching, decl, start));
+                Int i! = items.count;
+                while i > 0 {
+                    i -= 1;
+                    guard ctx.arguments(decl)[i + 1] is .symbol_ref(_) else {
+                        if (items.field(ctx, i).name != null) {
+                            throw Issue(location = site, code = "generic_lifetime_name_requires_type_argument");
+                        }
+                        continue;
+                    }
+                    guard items.child(ctx, i) is .some(child) else {
+                        throw Issue(location = site, code = "generic_arg_type_mismatch");
+                    }
+                    _ effects = items.field(ctx, i).effects;
+                    if (effects.has_async || effects.has_send) {
+                        throw Issue(location = site, code = "effect_requires_function_type");
+                    }
+                    if (effects.has_unsafe) { pending.add(.unsafe_pointer(site)); }
+                    self.push_argument(ctx, pending$.mut_ref(), child, site, scope);
+                }
+                continue;
+            }
+            if step is .task {
+                _ result = values.remove_last();
+                _ t = coroutines.task(ctx, result);
+                self.lifetimes.ensure(ctx, t);
+                values.add(t);
+                continue;
+            }
+            if step is .callable(count, restricted, asynchronous, mode, send) {
+                _ start = values.len() - count;
+                _ t = func.pointer(ctx, values.slice()[start..values.len()], restricted,
+                    asynchronous = asynchronous);
+                values.truncate(start);
+                if (mode != .raw) {
+                    _ view = captures.stack(ctx, t, mode == .once, send);
+                    self.lifetimes.ensure(ctx, view);
+                    values.add(view);
+                } else { values.add(t); }
+                continue;
+            }
+            if step is .unsafe_pointer(site) {
+                _ t = values.remove_last();
+                if (!func.is_pointer(ctx, t)) { throw Issue(location = site, code = "effect_requires_function_type"); }
+                values.add(func.with_unsafe(ctx, t));
+                continue;
+            }
+            if step is .product(count) {
+                _ start = values.len() - count;
+                _ t = aggregate.tuple(ctx, values.slice()[start..values.len()]);
+                self.lifetimes.product(t, values.slice()[start..values.len()]);
+                values.truncate(start);
+                values.add(t);
+                continue;
+            }
+            if step is .expression(expr, loc, scope) {
+                _ site = expr.location(loc.source);
+                _ matching = pattern_scope != null && pattern_scope == scope;
+                if expr.count == 0 && expr.base is .wildcard {
+                    if matching {
+                        values.add(patterns.any_type(ctx));
+                        continue;
+                    }
+                    if scope is .some(owner) && modules.parameter(ctx, owner,
+                        ctx.attribute_name(anonymous_parameter(ctx, expr.start))) is .some(key) {
+                        values.add(parametric.type_parameter(ctx, key));
+                        continue;
+                    }
+                }
+                if (expr.count > 0) {
+                    _ layer = expr.layer(ctx, expr.count - 1);
+                    if (layer.kind == .optional) {
+                        pending.add(.optional(site));
+                        pending.add(.expression(expr.prefix(ctx, expr.count - 1), loc, scope));
+                        continue;
+                    }
+                    if layer.kind == .array && layer.count is .some(size) {
+                        pending.add(.array(size, layer.sentinel, site, scope));
+                        pending.add(.expression(expr.prefix(ctx, expr.count - 1), loc, scope));
+                        continue;
+                    }
+                    if (layer.kind == .owner_pointer) {
+                        if (expr.count > 1 && expr.layer(ctx, expr.count - 2).kind == .slice) {
+                            pending.add(.view(true, true, expr.layer(ctx, expr.count - 2).sentinel, site, scope));
+                            pending.add(.expression(expr.prefix(ctx, expr.count - 2), loc, scope));
+                            continue;
+                        }
+                        pending.add(.owner(site));
+                        pending.add(.expression(expr.prefix(ctx, expr.count - 1), loc, scope));
+                        continue;
+                    }
+                    if (layer.kind == .slice) {
+                        if (matching) { pending.add(.unsized); }
+                        else if (!type_target || pending.len() != 0) {
+                            throw Issue(location = site, code = "slice_value_value_type");
+                        }
+                        pending.add(.view(false, false, layer.sentinel, site, scope));
+                        pending.add(.expression(expr.prefix(ctx, expr.count - 1), loc, scope));
+                        continue;
+                    }
+                    _ writable = layer.kind == .mutable_type;
+                    _ last = expr.count - (if writable { 2 } else { 1 });
+                    if (last >= 0 && expr.layer(ctx, last).kind == .raw_pointer) {
+                        pending.add(.pointer(writable, site));
+                        pending.add(.expression(expr.prefix(ctx, last), loc, scope));
+                        continue;
+                    }
+                    if (last < 0 || expr.layer(ctx, last).kind != .reference) {
+                        throw Issue(location = site, code = "unsupported_type");
+                    }
+                    if (last > 0 && expr.layer(ctx, last - 1).kind == .slice) {
+                        pending.add(.view(false, writable, expr.layer(ctx, last - 1).sentinel, site, scope));
+                        pending.add(.expression(expr.prefix(ctx, last - 1), loc, scope));
+                        continue;
+                    }
+                    pending.add(.reference(writable, site));
+                    pending.add(.expression(expr.prefix(ctx, last), loc, scope));
+                    continue;
+                }
+                if expr.base is .tuple(fields) {
+                    if fields.duplicate(ctx, loc.source) is .some(duplicate) {
+                        throw Issue(location = duplicate, code = "duplicate_tuple_lifetime_name");
+                    }
+                    if (fields.count > 1) { pending.add(.product(fields.count)); }
+                    Int i! = fields.count;
+                    while i > 0 {
+                        i -= 1;
+                        pending.add(.expression(fields.field(ctx, i).type_expr(ctx)$.some(), site, scope));
+                    }
+                    continue;
+                }
+                if expr.base is .application(name, items) {
+                    lowering.CallableKind? callable! = null;
+                    if !name.contextual && ctx.arguments(name.path).length == 1 && name.last(ctx) is .some(label) {
+                        if string.equal(ctx.attribute_name(label), "Self") && scope is .some(owner)
+                            && Self.receiver(ctx, resolution, first, self_type, owner) != null {
+                            throw Issue(location = site, code = "self_type_arg_not_allowed");
+                        }
+                        if (string.equal(ctx.attribute_name(label), "Task")) {
+                            guard items.count == 1 && items.child(ctx, 0) is .some(result) else {
+                                throw Issue(location = site, code = "generic_arg_arity_mismatch");
+                            }
+                            pending.add(.task);
+                            pending.add(result_step(result, site, scope));
+                            continue;
+                        }
+                        callable = lowering.callable_kind(ctx.attribute_name(label));
+                    }
+                    if items.duplicate(ctx, loc.source) is .some(duplicate) {
+                        if (callable != null) {
+                            throw Issue(location = duplicate, code = "duplicate_fn_contract_name");
+                        }
+                        throw Issue(location = duplicate, code = "duplicate_generic_lifetime_name");
+                    }
+                    if callable is .some(mode) {
+                        if self.callable_arguments(ctx, resolution, modules, items, site, scope, mode,
+                            pending$.mut_ref(), observe) is .some(issue) {
+                            throw issue;
+                        }
+                    } else {
+                        pending.add(.arguments(items, site, scope, matching));
+                        Lookup mode = if matching { .nominal_pattern } else { .generic };
+                        _ path_site = ir.Location(source = site.source, start = name.start, length = name.length);
+                        pending.add(.lookup(name.path, path_site, scope, mode));
+                    }
+                    continue;
+                }
+                if expr.base is .error_union(_, _) {
+                    throw Issue(location = site, code = "result_type_not_return");
+                }
+                guard expr.count == 0 && expr.base is .name(name) && !name.contextual else {
+                    throw Issue(location = site, code = "unsupported_type");
+                }
+                // 类型形参只作用于本声明的标注，模块别名和记录字段在各自定义处绑定。
+                if scope is .some(owner) && ctx.arguments(name.path).length == 1
+                    && ctx.arguments(name.path)[0] is .attribute(label) {
+                    if string.equal(ctx.attribute_name(label), "Self")
+                        && Self.receiver(ctx, resolution, first, self_type, owner) is .some(t) {
+                        if params.unsized_view(ctx, t) is .some(view) {
+                            if (pending.len() == 0) { throw Issue(location = site, code = "slice_value_value_type"); }
+                            _ outer = pending.remove_last();
+                            _ shape = mem.Slice.decode(ctx, view)$.some();
+                            ir.Type actual;
+                            if outer is .reference(write, _) {
+                                actual = mem.Slice(element = shape.element, writable = write,
+                                    sentinel = shape.sentinel).type_of(ctx);
+                            } else if outer is .owner(_) {
+                                actual = mem.Slice(element = shape.element, writable = true,
+                                    sentinel = shape.sentinel).owner(ctx);
+                            } else { throw Issue(location = site, code = "slice_value_value_type"); }
+                            self.lifetimes.ensure(ctx, actual);
+                            values.add(actual);
+                            continue;
+                        }
+                        // 显式扩展借用切片时 Self 已是视图，不能再包一层引用或拥有指针。
+                        if (mem.Slice.decode(ctx, t) != null && pending.len() > 0) {
+                            _ outer = pending.get(pending.len() - 1);
+                            if (outer is .owner(_) || outer is .reference(_, _)) {
+                                throw Issue(location = site, code = "generic_constraint_not_satisfied");
+                            }
+                        }
+                        values.add(t);
+                        continue;
+                    }
+                    if modules.parameter(ctx, owner, ctx.attribute_name(label)) is .some(symbol) {
+                        _ t = parametric.type_parameter(ctx, symbol);
+                        self.lifetimes.ensure(ctx, t);
+                        values.add(t);
+                        continue;
+                    }
+                    // Trait 类型形参在方法签名中保持抽象。关联类型仍按 Self 的等式投影。
+                    if ctx.scope(owner) is .some(parent)
+                        && modules.parameter(ctx, parent, ctx.attribute_name(label)) is .some(key)
+                        && !resolution.associated_type(key) && resolution.trait_bounds(parent) != null {
+                        _ t = parametric.type_parameter(ctx, key);
+                        self.lifetimes.ensure(ctx, t);
+                        values.add(t);
+                        continue;
+                    }
+                }
+                if scope is .some(owner) && ctx.scope(owner) is .some(parent)
+                    && receiver_member(ctx, name)
+                    && name.last(ctx) is .some(member)
+                    && modules.definition(ctx, parent, ctx.attribute_name(member)) is .some(key)
+                    && resolution.associated_type(key) {
+                    _ formal = parametric.type_parameter(ctx, key);
+                    ir.Type t! = formal;
+                    if modules.parameter(ctx, owner, "Self") is .some(receiver) {
+                        _ bounds = self.lifetimes.formals.bounds(ctx, receiver);
+                        t = bounds.projections.get(ctx, formal) ?? formal;
+                    }
+                    self.lifetimes.ensure(ctx, t);
+                    values.add(t);
+                    continue;
+                }
+                pending.add(.lookup(name.path, site, scope, .concrete));
+                continue;
+            }
+            guard step is .lookup(path, at, scope, mode) else { assert(false); continue; }
+            Int owner! = modules.owner_at(at);
+            ir.Attribute name! = path;
+            ir.Attribute? member_key! = null;
+            Bool external! = false;
+            Bool reexport! = false;
+            if (ctx.arguments(path).length != 0) {
+                // 语义别名路径的前两项是所属作用域与别名自身。类型表达式路径只有目标名字。
+                _ alias_path = bindings.is_alias_path(ctx, path);
+                _ start = if alias_path { 2 } else { 0 };
+                _ parts = ctx.arguments(path)[start..];
+                if alias_path && parts.length == 1 && parts[0] is .attribute(target)
+                    && ctx.arguments(path)[1] is .attribute(label) && target == label {
+                    reexport = true;
+                }
+                ir.Type? projection! = null;
+                Int i! = 0;
+                while i < parts.length {
+                    guard parts[i] is .attribute(part) else { throw Issue(location = at, code = "unresolved_type"); }
+                    _ text = ctx.attribute_name(part);
+                    symbols.Lookup item! = .missing;
+                    if i + 1 < parts.length && depth == 0 && observe is .some(record)
+                        && ctx.intern_symbol(modules.import_scope(ctx, owner), text) is .some(symbol)
+                        && !bindings.observe_lookup(ctx, resolution.ops.lookup_key(ctx, symbol), record) {
+                        throw Issue(location = at, code = "invalid_bindings");
+                    }
+                    if (i + 1 < parts.length) { item = modules.in_module(ctx, owner, text, external, true); }
+                    if item is .missing && (i + 1 < parts.length || i == 0 && scope != null) {
+                        _ child = try self.qualified_member(ctx, resolution, modules, owner, parts, i, external,
+                            at, if i == 0 { scope } else { null }) catch issue { throw issue; };
+                        if child[0] is .hidden { throw Issue(location = at, code = "private_access"); }
+                        if child[0] is .found(member) {
+                            i = child[1];
+                            if i + 1 == parts.length && self.names.members.get(member.index) is .some(index) {
+                                member_key = index$.get();
+                                break;
+                            }
+                            if (i + 1 == parts.length && !trait_only) {
+                                projection = try self.associated_member(ctx, resolution, modules, member,
+                                    scope, at, first, self_type) catch issue { throw issue; };
+                                if (projection != null) { break; }
+                            }
+                            item = .found(member);
+                        }
+                    }
+                    // 先按通常规则解析声明或别名，再由原始 Trait 符号建立伴生类型。
+                    if item is .missing && i + 2 == parts.length && parts[i + 1] is .attribute(last)
+                        && objects.companion(ctx.attribute_name(last)) {
+                        name = if alias_path { ctx.attribute(syntax, text, name_args[..]) } else { part };
+                        pending.add(.companion(last, at, mode));
+                        break;
+                    }
+                    if i + 1 == parts.length && item is .missing {
+                        name = if alias_path { ctx.attribute(syntax, text, name_args[..]) } else { part };
+                        break;
+                    }
+                    if item is .hidden { throw Issue(location = at, code = "private_access"); }
+                    guard item is .found(symbol) && modules.module_of(symbol) is .some(target) else {
+                        // 连写路径可以精确标记缺失的限定段。含注释或空白时保留原始路径范围。
+                        Int width! = 0;
+                        Int offset! = 0;
+                        for Int pos in 0..parts.length {
+                            if (pos == i) { offset = width; }
+                            guard parts[pos] is .attribute(segment) else { break; }
+                            width += ctx.attribute_name(segment).length + 1;
+                        }
+                        _ where_at = if width == at.length + 1 {
+                            ir.Location(source = at.source, start = at.start + offset, length = text.length)
+                        } else { at };
+                        throw Issue(location = where_at, code = "unresolved_namespace");
+                    }
+                    owner = target;
+                    external = true;
+                    i += 1;
+                }
+                if projection is .some(t) { values.add(t); continue; }
+                if (!external && member_key == null) {
+                    if self.builtin(ctx, name) is .some(t) { values.add(t); continue; }
+                    // 无实参的公开别名可以转发内建函数类型构造器，本身不能用作具体类型。
+                    if reexport && lowering.callable_kind(ctx.attribute_name(name)) != null {
+                        if (mode == .concrete) { throw Issue(location = at, code = "generic_arg_arity_mismatch"); }
+                        ir.Parameter[1] args = [.attribute(name)];
+                        values.add(ctx.intern_type(source.dialect(ctx), "callable_constructor", args[..]));
+                        continue;
+                    }
+                }
+            }
+            ir.Attribute entry_key;
+            if member_key is .some(index) { entry_key = index; }
+            else {
+                // 核心声明只补充当前作用域内缺失的非限定名称，不进入模块导出集。
+                if (!external && (reexport || !self.declared(owner, name))) {
+                    if depth == 0 && observe is .some(record)
+                        && !bindings.observe_lookup(ctx, bindings.lookup_key(ctx, owner, name), record) {
+                        throw Issue(location = at, code = "invalid_bindings");
+                    }
+                    for entry in modules.implicit_modules() {
+                        if (!entry.accepts(ctx, ctx.attribute_name(name))) { continue; }
+                        _ core = entry.owner;
+                        if depth == 0 && observe is .some(record)
+                            && !bindings.observe_lookup(ctx, bindings.lookup_key(ctx, core, name), record) {
+                            throw Issue(location = at, code = "invalid_bindings");
+                        }
+                        if (!self.declared(core, name, true)) { continue; }
+                        owner = core;
+                        external = true;
+                        break;
+                    }
+                }
+                guard self.names.lookup(owner, name) is .some(binding) else {
+                    throw Issue(location = at, code = "unresolved_type");
+                }
+                if (external && !binding.exported) { throw Issue(location = at, code = "private_access"); }
+                entry_key = binding.key;
+            }
+            // 路径别名转发声明身份。布局、泛型实参和等式模式仍由各使用点决定。
+            _ entry! = self.names.definition(entry_key);
+            _ canonical! = entry_key;
+            _ before = reads.len();
+            members.AliasState? alias_info! = null;
+            if entry is .synonym(query) {
+                // 名义声明随图替换，别名可以单独改绑。只登记直接引用，传递依赖沿别名图传播。
+                if depth == 0 && member_key == null && observe is .some(record)
+                    && !bindings.observe_lookup(ctx, bindings.lookup_key(ctx, owner, name), record) {
+                    throw Issue(location = at, code = "invalid_bindings");
+                }
+                _ info = resolution.alias_state(ctx, query, reads$.mut_ref());
+                alias_info = info;
+                if info.target is .some(value) && value is .attribute(key) {
+                    canonical = key;
+                    entry = bindings.nominal_definition(ctx, key)$.some();
+                }
+            }
+            if (!(entry is .synonym(_))) {
+                while pending.len() > 0 {
+                    guard pending.get(pending.len() - 1) is .publish(query, path_alias, _) && path_alias else { break; }
+                    pending.remove_last();
+                    if (!self.finish_checks(ctx, resolution, tasks$.mut_ref(), depth,
+                        .binding(query, .attribute(canonical)))) {
+                        throw Issue(location = at, code = "invalid_bindings");
+                    }
+                    depth -= 1;
+                }
+            }
+            if entry is .marker(symbol) {
+                ir.Parameter[1] args = [.symbol_ref(symbol)];
+                _ d = source.dialect(ctx);
+                values.add(ctx.intern_type(d, "trait", args[..]));
+                continue;
+            }
+            if entry is .enumeration(symbol) {
+                if (trait_only) { throw Issue(location = at, code = "expected_trait_bound"); }
+                guard self.enumerations.get(symbol.index) is .some(state) else {
+                    throw Issue(location = at, code = "unresolved_type");
+                }
+                _ def = state.definition;
+                if (mode == .concrete && def.generic != null) {
+                    throw Issue(location = at, code = "generic_arg_arity_mismatch");
+                }
+                if resolution.layout(ctx, symbol, reads$.mut_ref()) is .some(t) {
+                    if Self.validate_inputs(ctx, reads$.mut_ref(), before, at, observe) is .some(issue) { throw issue; }
+                    values.add(t);
+                    continue;
+                }
+                if (visited.has(canonical.index)) {
+                    _ forward = try recursive_field(ctx, resolution, self.nominals$.ref(), pending$.mut_ref(),
+                        symbol, at) catch issue { throw issue; };
+                    assert(forward == null);
+                }
+                visited.set(canonical.index, true);
+                depth += 1;
+                _ request = resolution.request_layout(ctx, symbol, def.location, true);
+                _ pos = pending.len();
+                pending.add(.sum(symbol, 0, request, reads.len()));
+                Int count! = 0;
+                Int i! = def.decl.count(ctx);
+                while i > 0 {
+                    i -= 1;
+                    _ item = def.decl.member(ctx, i)$.some();
+                    guard item.payload is .some(payload) && payload.base is .tuple(fields) else { continue; }
+                    count += fields.count;
+                    Int j! = fields.count;
+                    while j > 0 {
+                        j -= 1;
+                        pending.add(.expression(fields.child(ctx, j)$.some(), def.location, symbol));
+                    }
+                }
+                pending.set(pos, .sum(symbol, count, request, reads.len()));
+                if def.decl.storage is .some(storage) { pending.add(.expression(storage, def.location, null)); }
+                else { values.add(arith.integer(ctx, ctx.dialect_of(self.word), 32, true)); }
+                continue;
+            }
+            if entry is .record(symbol) {
+                if (trait_only) { throw Issue(location = at, code = "expected_trait_bound"); }
+                guard self.nominals.find(symbol) is .some(def) else {
+                    throw Issue(location = at, code = "unresolved_type");
+                }
+                if (mode == .nominal_pattern) {
+                    ir.Parameter[0] empty = [];
+                    values.add(patterns.nominal(ctx, symbol, empty[..]));
+                    continue;
+                }
+                if (mode == .concrete && def.generic != null) {
+                    throw Issue(location = at, code = "generic_arg_arity_mismatch");
+                }
+                if resolution.layout(ctx, symbol, reads$.mut_ref()) is .some(t) {
+                    if Self.validate_inputs(ctx, reads$.mut_ref(), before, at, observe) is .some(issue) { throw issue; }
+                    values.add(t);
+                    continue;
+                }
+                if (visited.has(canonical.index)) {
+                    _ forward = try recursive_field(ctx, resolution, self.nominals$.ref(), pending$.mut_ref(),
+                        symbol, at) catch issue { throw issue; };
+                    if forward is .some(t) { values.add(t); continue; }
+                }
+                visited.set(canonical.index, true);
+                depth += 1;
+                _ request = resolution.request_layout(ctx, symbol, def.location, false);
+                pending.add(.layout(symbol, def.record.count, request, reads.len()));
+                Int i! = def.record.count;
+                while i > 0 {
+                    i -= 1;
+                    _ expr = def.record.field_type(ctx, i)$.some();
+                    pending.add(.expression(expr, def.location, symbol));
+                }
+                continue;
+            }
+            guard entry is .synonym(op) else {
+                throw Issue(location = at, code = "unresolved_type");
+            }
+            _ args = ctx.arguments(entry_key);
+            source.TypeExpr? expression! = null;
+            if args.length == 3 && args[2] is .attribute(rhs) {
+                expression = source.TypeExpr.decode(ctx, rhs);
+            }
+            if (trait_only && expression != null) { throw Issue(location = at, code = "expected_trait_bound"); }
+            _ info = alias_info$.some();
+            if info.target is .some(target) {
+                guard target is .type_ref(t) else {
+                    throw Issue(location = at, code = "unresolved_type");
+                }
+                if (mode == .concrete && string.equal(ctx.type_name(t), "callable_constructor")) {
+                    throw Issue(location = at, code = "generic_arg_arity_mismatch");
+                }
+                if Self.validate_inputs(ctx, reads$.mut_ref(), before, at, observe) is .some(issue) { throw issue; }
+                values.add(t);
+                continue;
+            }
+            if (visited.has(canonical.index) && !crosses_record(pending.slice(), op)) {
+                if expression is .some(rhs)
+                    && rhs.base is .tuple(fields) && fields.count > 1 {
+                    throw Issue(location = at, code = "cyclic_type_definition");
+                }
+                throw Issue(location = at, code = "cyclic_alias_definition");
+            }
+            visited.set(canonical.index, true);
+            depth += 1;
+            pending.add(.publish(op, expression == null, reads.len()));
+            _ site = info.site;
+            _ root = args[0];
+            ir.Symbol? parent = if root is .symbol_ref(member) { ctx.scope(member) } else { null };
+            if expression is .some(rhs) { pending.add(.expression(rhs, site, parent)); }
+            else { pending.add(.lookup(entry_key, site, parent, mode)); }
+        }
+        assert(values.len() == 1 && depth == 0);
+        assert(self.finish_checks(ctx, resolution, tasks$.mut_ref(), depth, .checks_only));
+        return values.get(0);
+    }
+}

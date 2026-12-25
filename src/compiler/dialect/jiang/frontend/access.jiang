@@ -1,0 +1,921 @@
+#doc(module)
+    沿语法投影收集对存储和权限的需求。成员、下标和切片统一在加载前确定位置与借用方式。
+#end
+
+import ir;
+alias checks = import "./generic_checks.jiang";
+alias captures = import "./captures.jiang";
+alias objects = import "./objects.jiang";
+import aggregate;
+import parametric;
+import arith;
+import loan_types;
+import mem;
+import place;
+alias source = import "./language.jiang";
+alias variants = import "./variants.jiang";
+alias params = import "./parameters.jiang";
+alias indexing = import "./indexing.jiang";
+alias arrays = import "./arrays.jiang";
+alias operators = import "./operators.jiang";
+alias shapes = import "./shapes.jiang";
+alias signatures = import "./signatures.jiang";
+alias list = import "../../../support/list.jiang";
+alias map = import "../../../support/map.jiang";
+alias string = import "../../../support/string.jiang";
+alias Issue = signatures.Issue;
+
+public enum Access: Copyable, Sendable { value, project_value, assign, shared, exclusive, project_write, project_read }
+
+enum UseKind: Copyable, Sendable { read, compare, consume, argument, move, pointer, match }
+enum Storage: Copyable, Sendable { required, array_only, moved }
+
+/// 位置需求只沿投影的基值传播。名字集合只决定是否预留存储，身份、遮蔽和权限仍按实际绑定检查。
+public struct Uses: Movable, Sendable {
+    public list.ArrayList<Access> modes! = list.ArrayList<Access>();
+    list.ArrayList<UseKind> kinds! = list.ArrayList<UseKind>();
+    map.WyHashMap<Int, Storage> addressed! = map.WyHashMap<Int, Storage>();
+
+    Void require_slot(Self&! self, Int key) {
+        if self.addressed.get(key) is .some(mode) && mode$.get() == .moved { return; }
+        self.addressed.set(key, .required);
+    }
+
+    /// 显式移出必须保留根绑定的存储身份，后续读取才能检查对应字段的初始化状态。
+    Void move_root(Self&! self, source.FunctionOps syntax, ir.Body& input, ir.Value arg) {
+        ir.Value base! = arg;
+        while input.definition(base) is .result(def, _) {
+            _ kind = input.name(def);
+            if kind == syntax.reference {
+                self.addressed.set(input.attrs(def)[0].index, .moved);
+                return;
+            }
+            if (kind != syntax.member && kind != syntax.subscript) { return; }
+            base = input.input(def, 0);
+        }
+    }
+
+    /// 写投影既可能来自赋值，也可能来自对末端字段或元素的独占借用。
+    @life()
+    public Issue immutable(self, source.FunctionOps& syntax, ir.Body& input, ir.Operation op, ir.Location loc) {
+        ir.Value value! = input.result(op);
+        while self.modes.get(value.index) == .project_write {
+            guard input.first_use(value) is .some(edge) && input.use_at(edge).next == null else { break; }
+            _ user = input.use_at(edge).user;
+            _ kind = input.name(user);
+            if (kind != syntax.member && kind != syntax.subscript) { break; }
+            value = input.result(user);
+        }
+        if (self.modes.get(value.index) == .exclusive) {
+            return Issue(location = loc, code = "immutable_borrow_source");
+        }
+        return Issue(location = loc, code = "immutable_assignment_target");
+    }
+
+    public Bool binding(self, source.FunctionOps syntax, ir.Body& input, ir.Value value) {
+        guard self.kinds.get(value.index) == .consume && input.first_use(value) is .some(index) else { return false; }
+        _ user = input.name(input.use_at(index).user);
+        return user == syntax.bind || syntax.is_assignment(user);
+    }
+    public Bool pointer(self, ir.Value value) { return self.kinds.get(value.index) == .pointer; }
+    public Bool compared(self, ir.Value value) { return self.kinds.get(value.index) == .compare; }
+    public Bool matched(self, ir.Value value) { return self.kinds.get(value.index) == .match; }
+    public Bool moved(self, ir.Value value) { return self.kinds.get(value.index) == .move; }
+
+    /// 只有最终取值的纯投影链能读取哨兵。方法接收者、切片和借用仍要求普通元素。
+    indexing.IndexUse index_use(self, source.FunctionOps& syntax, ir.Body& input, ir.Value result) {
+        if (self.kinds.get(result.index) == .pointer) { return .pointer; }
+        ir.Value value! = result;
+        while self.modes.get(value.index) == .project_value {
+            guard input.first_use(value) is .some(edge) && input.use_at(edge).next == null else { return .element; }
+            _ user = input.use_at(edge).user;
+            _ kind = input.name(user);
+            if ((kind != syntax.member && kind != syntax.subscript) || input.input(user, 0) != value) {
+                return .element;
+            }
+            value = input.result(user);
+        }
+        return if self.modes.get(value.index) == .value { .read } else { .element };
+    }
+
+    ir.Operation? root! = null;
+
+    ir.Operation? invalid! = null;
+
+    public Bool ready(self) { return self.root != null; }
+
+    /// 预分析只记录出错操作。调用方确认需要转换本函数后，才按源码顺序报告。
+    public Void analyze(Self&! self, ir.Context& ctx, source.FunctionOps syntax, ir.Body& input) {
+        if self.root is .some(root) {
+            assert(root == input.root(), "access analysis belongs to another body");
+            return;
+        }
+        self.invalid = self.collect(ctx, syntax, input);
+        self.root = input.root();
+    }
+
+    public Issue? prepare(Self&! self, ir.Context& ctx, source.FunctionOps syntax, ir.Body& input) {
+        self.analyze(ctx, syntax, input);
+        guard self.invalid is .some(op) else { return null; }
+        _ name = input.name(op);
+        if (name == syntax.borrow || name == syntax.borrow_mut) {
+            return Issue(location = input.location(op), code = "borrow_requires_place");
+        }
+        return Issue(location = input.location(op), code = "immutable_assignment_target");
+    }
+
+    ir.Operation? collect(Self&! self, ir.Context& ctx, source.FunctionOps syntax, ir.Body& input) {
+        for Int i in 0..input.value_count() { self.modes.add(.value); self.kinds.add(.read); }
+        for Int i in 0..input.operation_count() {
+            _ op = input.operation(i);
+            _ name = input.name(op);
+            // 捕获借用的槽归属原声明。预分析和环境构造使用相同的自由变量及遮蔽规则。
+            if (name == syntax.lambda) {
+                _ plan! = captures.Plan(names_only = true);
+                _ attrs = input.attrs(op);
+                _ count = syntax.capture_count(ctx, input, op);
+                for attr in attrs[..count] {
+                    (_ label, _ mode) = captures.explicit_capture(ctx, attr);
+                    plan.bind(label);
+                    if (mode != .snapshot) { self.require_slot(label.index); }
+                }
+                for param in attrs[count..] { plan.bind(param); }
+                captures.collect(ctx, syntax$.ref(), input, op, plan$.mut_ref());
+                for field in plan.fields.slice() { self.require_slot(field.binding); }
+            }
+            // 此处尚无类型。可能发生数组到切片的转换时，给数组保留声明处的存储身份。
+            if name == syntax.reference && input.first_use(input.result(op)) is .some(edge) {
+                _ user = input.name(input.use_at(edge).user);
+                _ key = input.attrs(op)[0].index;
+                if !self.addressed.has(key) && (user == syntax.bind || user == syntax.ret || user == syntax.tail
+                    || user == syntax.raise || syntax.is_assignment(user) || syntax.is_call(ctx.prototype(user))
+                    || ctx.prototype(user) == syntax.array) {
+                    self.addressed.set(key, .array_only);
+                }
+            }
+            if (name == syntax.bind || name == syntax.ret || name == syntax.tail
+                || name == syntax.raise || syntax.is_assignment(name)) {
+                _ arg = input.input(op, input.input_count(op) - 1);
+                self.kinds.set(arg.index, .consume);
+            }
+            _ prototype = ctx.prototype(name);
+            if (prototype == syntax.array || prototype == syntax.tuple || syntax.is_call(prototype)) {
+                UseKind usage = if syntax.is_call(prototype) { .argument } else { .consume };
+                _ offset = if syntax.has_callee_input(prototype) { 1 } else { 0 };
+                for Int j in offset..input.input_count(op) { self.kinds.set(input.input(op, j).index, usage); }
+            }
+            if (name == syntax.binary) {
+                _ sign = ctx.attribute_name(input.attrs(op)[0]);
+                if (string.equal(sign, "==") || string.equal(sign, "!=")) {
+                    self.kinds.set(input.input(op, 0).index, .compare);
+                    self.kinds.set(input.input(op, 1).index, .compare);
+                }
+            }
+            if (prototype == syntax.invoke) {
+                _ args = syntax.arguments(ctx, input, op)$.some();
+                if (args.path_length > 1 && args.owner_type == null) {
+                    self.require_slot(input.attrs(op)[0].index);
+                }
+            }
+            Bool borrowed! = false;
+            Bool exclusive! = false;
+            if (name == syntax.iteration || name == syntax.is_case || name == syntax.bind) {
+                _ binding = if name == syntax.iteration { source.binding_mode(ctx, input.attrs(op)) }
+                    else { source.match_mode(ctx, input.attrs(op)[0]) };
+                exclusive = binding == .exclusive;
+                borrowed = binding == .shared || binding == .exclusive;
+            }
+            if (name == syntax.selection) {
+                _ arms = input.entry(input.region(op, 0))$.some();
+                _ cursor! = input.first(arms);
+                while cursor is .some(arm) {
+                    for pattern in input.attrs(arm) {
+                        _ mode = source.match_mode(ctx, pattern);
+                        if (mode == .exclusive) { exclusive = true; }
+                        if (mode == .shared) { borrowed = true; }
+                    }
+                    cursor = input.next(arm);
+                }
+            }
+            if (syntax.is_view(name) || prototype == syntax.invoke_member
+                || !exclusive && (name == syntax.iteration || borrowed && name != syntax.bind)) {
+                _ base = input.input(op, 0);
+                self.modes.set(base.index, .project_value);
+                if input.definition(base) is .result(def, _) && input.name(def) == syntax.reference {
+                    self.require_slot(input.attrs(def)[0].index);
+                }
+                continue;
+            }
+            // 非借用匹配能读取数组哨兵，只在元素有所有权时保留原位置。借用模式仍须普通元素。
+            if (!exclusive && (name == syntax.is_case || name == syntax.selection)) {
+                self.kinds.set(input.input(op, 0).index, .match);
+                continue;
+            }
+            if (name == syntax.member || name == syntax.subscript) {
+                _ base = input.input(op, 0);
+                if (self.modes.get(base.index) == .value) { self.modes.set(base.index, .project_value); }
+                continue;
+            }
+            Access mode!;
+            Int operand! = 0;
+            if (prototype == syntax.intrinsic) {
+                _ label = ctx.attribute_name(input.attrs(op)[0]);
+                if (string.equal(label, "move") || string.equal(label, "drop") || string.equal(label, "forget")) {
+                    _ arg = input.input(op, 0);
+                    self.kinds.set(arg.index, .move);
+                    self.move_root(syntax, input, arg);
+                    continue;
+                }
+                if (input.input_count(op) == 2 && objects.constructor(label)) {
+                    if (string.equal(label, "new")) { continue; }
+                    operand = 1;
+                    mode = if string.equal(label, "mut_ref") { .exclusive } else { .shared };
+                } else {
+                    if (string.equal(label, "ptr") || string.equal(label, "addr")) { mode = .shared; }
+                    else if (string.equal(label, "mut_ptr")) { mode = .exclusive; }
+                    else { continue; }
+                    self.kinds.set(input.input(op, 0).index, .pointer);
+                }
+            } else if (syntax.is_assignment(name)) { mode = .assign; }
+            else if (name == syntax.borrow || borrowed && !exclusive) { mode = .shared; }
+            else if (name == syntax.borrow_mut || exclusive) { mode = .exclusive; }
+            else { continue; }
+            ir.Value target! = input.input(op, operand);
+            while input.definition(target) is .result(producer, _) {
+                _ kind = input.name(producer);
+                if ((exclusive || borrowed) && kind == syntax.get) {
+                    self.modes.set(target.index, mode);
+                    break;
+                }
+                if ((exclusive || borrowed) && kind != syntax.reference
+                    && kind != syntax.member && kind != syntax.subscript) {
+                    break;
+                }
+                self.modes.set(target.index, mode);
+                if (kind == syntax.reference) {
+                    if (!syntax.is_assignment(name)) { self.require_slot(input.attrs(producer)[0].index); }
+                    break;
+                }
+                if (kind != syntax.member && kind != syntax.subscript) {
+                    // 到达投影基值后停止传播。由定型后的字段和下标检查判断它是否提供可借用的位置。
+                    if (prototype == syntax.intrinsic || mode == .project_write || mode == .project_read) { break; }
+                    return op;
+                }
+                mode = if mode == .shared || mode == .project_read { .project_read } else { .project_write };
+                target = input.input(producer, 0);
+            }
+        }
+        return null;
+    }
+}
+
+public struct Ops: Copyable, Sendable {
+    public ir.Type word;
+    public arrays.Ops arrays;
+    public mem.HeapOps heap;
+    public mem.Ops memory;
+    public ir.Type unit;
+    public place.LocalOps slots;
+    public ir.OperationName boolean;
+    public ir.OperationName copy_op;
+    public ir.OperationName take;
+    public ir.OperationName global_address;
+    public aggregate.Ops constructors;
+    public ir.OperationName field;
+    public ir.OperationName payload;
+    public ir.OperationName load_tag;
+    public ir.OperationName borrow;
+    public ir.OperationName deref;
+    public ir.OperationName move_ref;
+    public ir.OperationName reborrow_slot;
+
+    public ir.Type? element(self, ir.Context& ctx, ir.Body& body, ir.Value value) {
+        return place.element_type(ctx, ctx.signature(self.slots.local).dialect, body.type_of(value));
+    }
+
+    /// 已初始化的只读变量直接绑定 SSA 值。存储操作按元素类型特化，保留原操作的访问语义。
+    public ir.Value bind(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, source.Input local,
+        ir.Type t, ir.Value? initial, ir.Location loc, Uses& uses, Bool copyable, Bool parameter = false
+    ) {
+        _ addressed = uses.addressed.get(local.name.index);
+        _ moved = if addressed is .some(mode) { mode$.get() == .moved } else { false };
+        _ storage = if addressed is .some(mode) {
+            mode$.get() != .array_only || aggregate.ArrayType.decode(ctx, t) != null
+                || params.DependentArray.decode(ctx, t) != null
+        } else { false };
+        // 逻辑存储需要一个稳定位置来汇合各次元素写入，即使指针绑定本身不可变。
+        if initial is .some(value) && !local.mutable_binding && loan_types.storage_element(ctx, t) == null
+            && (copyable && !storage || loan_types.writable(ctx, t) != null && !moved) {
+            return value;
+        }
+        _ d = ctx.signature(self.slots.local).dialect;
+        ir.Type[1] result = [place.reference(ctx, d, t)];
+        if initial is .some(value) {
+            ir.Type[1] inputs = [t];
+            ir.Value[1] args = [value];
+            _ kind = if parameter { self.slots.parameter } else { self.slots.local };
+            _ name = ctx.specialize(kind, inputs[..], result[..]);
+            _ op = out.append(ctx, block, name, args[..], loc);
+            return out.result(op);
+        }
+        _ kind = if local.mutable_binding { self.slots.uninit_mut } else { self.slots.uninit };
+        ir.Type[0] none = [];
+        ir.Value[0] empty = [];
+        _ name = ctx.specialize(kind, none[..], result[..]);
+        _ op = out.append(ctx, block, name, empty[..], loc);
+        return out.result(op);
+    }
+
+    public ir.Value read(self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Value value, ir.Location loc) {
+        guard self.element(ctx, out, value) is .some(t) else { return value; }
+        ir.Type[1] inputs = [out.type_of(value)];
+        ir.Type[1] result = [t];
+        _ load = if loan_types.writable(ctx, t) == true { self.reborrow_slot } else { self.copy_op };
+        _ name = ctx.specialize(load, inputs[..], result[..]);
+        ir.Value[1] args = [value];
+        _ op = out.append(ctx, block, name, args[..], loc);
+        return out.result(op);
+    }
+
+    public ir.Value unary(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.OperationName prototype,
+        ir.Value arg, ir.Type t, ir.Location loc
+    ) {
+        ir.Type[1] inputs = [out.type_of(arg)];
+        ir.Type[1] result = [t];
+        ir.Value[1] args = [arg];
+        _ kind = ctx.specialize(prototype, inputs[..], result[..]);
+        _ op = out.append(ctx, block, kind, args[..], loc);
+        return out.result(op);
+    }
+
+    /// 对序列取首地址不读取元素，也不要求逻辑长度非零。实际解引用再检查存储是否有效。
+    @life()
+    public ir.Value@Issue pointer(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Value value, Bool writable, ir.Location loc,
+        Bool address
+    ) {
+        _ t = self.element(ctx, out, value) ?? out.type_of(value);
+        if (captures.callable_once(ctx, t) != null) {
+            throw Issue(location = loc, code = "ptr_receiver_type_unsupported");
+        }
+        // ptr 和 mut_ptr 保留裸指针所指地址，addr 则取得指针槽自身的地址。
+        if !address && mem.Pointer.decode(ctx, t) is .some(ptr) {
+            if (writable && !ptr.writable) { throw Issue(location = loc, code = "immutable_pointer_pointee"); }
+            _ raw = self.read(ctx, out, block, value, loc);
+            if (writable == ptr.writable) { return raw; }
+            _ view = mem.Pointer(element = ptr.element, writable = false, annotation = ptr.annotation).type_of(ctx);
+            return self.unary(ctx, out, block, self.memory.view, raw, view, loc);
+        }
+        ir.Value slot! = value;
+        ir.Type element! = t;
+        if mem.Slice.decode(ctx, t) is .some(view) {
+            if (writable && !view.writable) { throw Issue(location = loc, code = "immutable_borrow_source"); }
+            _ base = self.read(ctx, out, block, value, loc);
+            _ zero = self.arrays.number(ctx, out, block, 0, loc);
+            element = view.element;
+            slot = self.arrays.indexed_place(ctx, out, block, base, zero, element, self.arrays.views.index, loc);
+        } else {
+            if (self.element(ctx, out, value) == null) { throw Issue(location = loc, code = "borrow_requires_place"); }
+            // 对引用取指针保留所指的完整类型，包括定长数组。数组值本身仍取首元素地址。
+            _ reference = if out.definition(value) is .result(def, _) {
+                ctx.prototype(out.name(def)) == self.deref
+            } else { false };
+            if (!reference) {
+                if aggregate.ArrayType.decode(ctx, t) is .some(array) { element = array.element; }
+                else if params.DependentArray.decode(ctx, t) is .some(array) { element = array.element; }
+            }
+            if (element != t) {
+                _ zero = self.arrays.number(ctx, out, block, 0, loc);
+                slot = self.arrays.indexed_place(ctx, out, block, value, zero, element, self.arrays.index, loc);
+            }
+        }
+        _ ptr = mem.Pointer(element = element, writable = writable).type_of(ctx);
+        return self.unary(ctx, out, block, self.memory.pointer, slot, ptr, loc);
+    }
+
+    public ir.Value pointee(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Value owner, ir.Type element, ir.Location loc
+    ) {
+        _ address = place.reference(ctx, ctx.signature(self.field).dialect, element);
+        return self.unary(ctx, out, block, self.heap.pointee, owner, address, loc);
+    }
+
+    /// 比较沿用操作数求值时建立的共享借用，避免把左侧借用推迟到右侧求值后。
+    public ir.Value shared(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Value slot, ir.Type expected, ir.Location loc
+    ) {
+        if out.definition(slot) is .result(def, _) && ctx.prototype(out.name(def)) == self.deref
+            && out.type_of(out.input(def, 0)) == expected { return out.input(def, 0); }
+        return self.unary(ctx, out, block, self.borrow, slot, expected, loc);
+    }
+
+    public ir.Value address(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Value arg, ir.Type referent, ir.Location loc
+    ) {
+        _ slot = place.reference(ctx, ctx.signature(self.field).dialect, referent);
+        return self.unary(ctx, out, block, self.deref, arg, slot, loc);
+    }
+
+    /// 可选值的空分支不带字段，可错返回值的失败分支携带错误。
+    public ir.Value wrap(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Type t, ir.Value? value, ir.Location loc,
+        Bool failure = false
+    ) {
+        _ flag = aggregate.sum_storage(ctx, t)$.some();
+        UInt64 bits = if value == null || failure { 0 } else { 1 };
+        ir.Attribute[1] literal = [arith.scalar_literal(ctx, flag, bits)$.some()];
+        ir.Value[0] empty = [];
+        _ def = out.append(ctx, block, self.boolean, empty[..], loc, literal[..]);
+        _ raw = out.result(def);
+        return variants.wrap(ctx, self.constructors, out, block, t, Int(bits), raw, value, loc);
+    }
+
+    Bool pointer_view(ir.Context& ctx, ir.Type actual, ir.Type expected) {
+        guard mem.Pointer.decode(ctx, actual) is .some(a) && mem.Pointer.decode(ctx, expected) is .some(b)
+            else { return false; }
+        if (a.element != b.element || !a.writable && b.writable) { return false; }
+        if (a.annotation == b.annotation) { return true; }
+        // 写入逻辑存储时转交取址记录的元素来源。普通指针不能因此获得写权限。
+        return a.annotation == null && loan_types.logical_storage(ctx, b);
+    }
+
+    /// 逻辑存储传给普通指针形参时，调用方还须验证元素不携带借用。
+    public ir.Type? storage_argument(ir.Context& ctx, ir.Type actual, ir.Type expected) {
+        guard mem.Pointer.decode(ctx, actual) is .some(a) && loan_types.logical_storage(ctx, a)
+            && mem.Pointer.decode(ctx, expected) is .some(b) && b.annotation == null
+            && a.element == b.element && (a.writable || !b.writable) else { return null; }
+        return a.element;
+    }
+
+    public Bool accepts(ir.Context& ctx, ir.Type actual, ir.Type expected) {
+        ir.Type target! = expected;
+        while actual != target {
+            if (Self.pointer_view(ctx, actual, target) || captures.forget_send(ctx, actual, target)
+                || loan_types.reborrow_type(ctx, actual, false) == target) { return true; }
+            guard params.optional_payload(ctx, target) is .some(inner) else { return false; }
+            target = inner;
+        }
+        return true;
+    }
+
+    public ir.Value adapt(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Value arg, ir.Type expected, ir.Location loc
+    ) {
+        _ t = out.type_of(arg);
+        if (expected == t) { return arg; }
+        if loan_types.referent(ctx, t) is .some(owner) && captures.owner(ctx, owner) is .some(abi)
+            && captures.callable_once(ctx, owner) != null && loan_types.writable(ctx, expected) == false
+            && loan_types.referent(ctx, expected) is .some(view)
+            && abi.borrowed(ctx, aggregate.identity(ctx, owner)$.some()) == view {
+            // 视图的环境和方法表都借自原位置，不能独立移动或清理拥有者。
+            _ slot = self.address(ctx, out, block, arg, owner, loc);
+            _ box = self.project(ctx, out, block, slot, 0, loc);
+            _ methods = self.project(ctx, out, block, slot, 1, loc);
+            _ storage = self.pointee(ctx, out, block, box, mem.element_type(ctx, abi.environment)$.some(), loc);
+            _ receiver = self.shared(ctx, out, block, storage, abi.environment, loc);
+            _ ptr = aggregate.element(ctx, view, 1)$.some();
+            _ table = self.unary(ctx, out, block, self.memory.pointer, methods, ptr, loc);
+            ir.Value[2] args = [receiver, table];
+            ir.Type[2] types = [abi.environment, ptr];
+            ir.Type[1] result = [view];
+            _ pack = ctx.specialize(self.constructors.pack, types[..], result[..]);
+            _ value = out.result(out.append(ctx, block, pack, args[..], loc));
+            _ local = self.arrays.storage(ctx, out, block, value, view, loc);
+            return self.unary(ctx, out, block, self.borrow, local, expected, loc);
+        }
+        if (captures.forget_send(ctx, t, expected)) {
+            ir.Value[2] parts = [self.extract(ctx, out, block, arg, 0, loc), self.extract(ctx, out, block, arg, 1, loc)];
+            ir.Type[2] inputs = [out.type_of(parts[0]), out.type_of(parts[1])];
+            ir.Type[1] results = [expected];
+            _ pack = ctx.specialize(self.constructors.pack, inputs[..], results[..]);
+            return out.result(out.append(ctx, block, pack, parts[..], loc));
+        }
+        if (Self.pointer_view(ctx, t, expected)) {
+            return self.unary(ctx, out, block, self.memory.view, arg, expected, loc);
+        }
+        if params.optional_payload(ctx, expected) is .some(inner) {
+            _ payload = self.adapt(ctx, out, block, arg, inner, loc);
+            if (out.type_of(payload) != inner) { return arg; }
+            return self.wrap(ctx, out, block, expected, payload, loc);
+        }
+        if (loan_types.reborrow_type(ctx, t, false) != expected) { return arg; }
+        return self.reborrow(ctx, out, block, arg, expected, loc);
+    }
+
+    public ir.Value reborrow(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Value arg, ir.Type expected, ir.Location loc
+    ) {
+        _ t = out.type_of(arg);
+        if loan_types.referent(ctx, t) is .some(element) {
+            _ slot = self.address(ctx, out, block, arg, element, loc);
+            return self.unary(ctx, out, block, self.borrow, slot, expected, loc);
+        }
+        return self.unary(ctx, out, block, self.arrays.views.reborrow, arg, expected, loc);
+    }
+
+    /// 按值组装记录或枚举时，切片字段在收窄权限之前已经交付给新对象。
+    public ir.Value pack_argument(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Value arg, ir.Type expected, ir.Location loc
+    ) {
+        if mem.Slice.decode(ctx, out.type_of(arg)) is .some(view) && view.writable {
+            _ moved = self.transfer(ctx, out, block, arg, loc);
+            return self.adapt(ctx, out, block, moved, expected, loc);
+        }
+        _ adapted = self.adapt(ctx, out, block, arg, expected, loc);
+        return self.transfer(ctx, out, block, adapted, loc);
+    }
+
+    public ir.Value transfer(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Value arg, ir.Location loc
+    ) {
+        _ t = out.type_of(arg);
+        if (loan_types.writable(ctx, t) != true) { return arg; }
+        _ move = if mem.Slice.decode(ctx, t) != null { self.arrays.transfer } else { self.move_ref };
+        return self.unary(ctx, out, block, move, arg, t, loc);
+    }
+
+    public ir.Value extract(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Value value, Int index, ir.Location loc
+    ) {
+        return variants.project(ctx, self.constructors, out, block, value, index, loc);
+    }
+
+    /// 栈闭包的调用和未调用清理共享方法表，先取入口再传入同一份环境。
+    public ir.Value closure_method(
+        self, ir.Context& ctx, ir.Body&! body, ir.Block block, ir.Value value, ir.Type table, Int index, ir.Location loc
+    ) {
+        _ methods = self.extract(ctx, body, block, value, 1, loc);
+        _ loaded = self.unary(ctx, body, block, self.memory.read, methods, table, loc);
+        return self.extract(ctx, body, block, loaded, index, loc);
+    }
+
+    public ir.Value discriminant(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Value subject, ir.Type tag, ir.Location loc
+    ) {
+        _ op = if self.element(ctx, out, subject) != null { self.load_tag } else { self.constructors.discriminant };
+        return self.unary(ctx, out, block, op, subject, tag, loc);
+    }
+
+    /// 调用者已检查判别位。借用模式保留原存储的投影。
+    public ir.Value unwrap(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Value value, ir.Location loc, Int index = 1
+    ) {
+        if (self.element(ctx, out, value) != null) {
+            _ payload = self.project(ctx, out, block, value, index, loc);
+            return self.project(ctx, out, block, payload, 0, loc);
+        }
+        _ payload = self.extract(ctx, out, block, value, index, loc);
+        return self.extract(ctx, out, block, payload, 0, loc);
+    }
+
+    public ir.Value project(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Value base, Int index, ir.Location loc
+    ) {
+        ir.Type[1] inputs = [out.type_of(base)];
+        _ t = self.element(ctx, out, base)$.some();
+        _ member = aggregate.element(ctx, t, index)$.some();
+        ir.Type[1] result = [place.reference(ctx, ctx.signature(self.field).dialect, member)];
+        _ operation = if aggregate.sum_storage(ctx, t) != null { self.payload } else { self.field };
+        _ kind = ctx.specialize(operation, inputs[..], result[..]);
+        ir.Attribute[1] attrs = [aggregate.position(ctx, index)];
+        ir.Value[1] args = [base];
+        _ op = out.append(ctx, block, kind, args[..], loc, attrs[..]);
+        return out.result(op);
+    }
+
+    @life()
+    public ir.Value@Issue view(
+        self, ir.Context& ctx, source.FunctionOps& syntax, signatures.Requests& requests,
+        ir.Body& input, ir.Operation op, ir.Body&! out, ir.Block&! path,
+        list.ArrayList<ir.Value?>& values, Bool writable, Bool permitted, ir.Type? hint,
+        checks.Definition&! pending
+    ) {
+        _ loc = input.location(op);
+        _ kind = input.name(op);
+        _ block = path$.get();
+        ir.Value result;
+        _ base = input.input(op, 0);
+        _ value = values.get(base.index)$.some();
+        _ t = self.element(ctx, out, value) ?? out.type_of(value);
+        mem.Slice? expected! = null;
+        if hint is .some(target) { expected = mem.Slice.decode(ctx, target); }
+        _ terminated = if expected is .some(view) { view.sentinel != null } else { false };
+        if params.array_view(ctx, t, writable, terminated) is .some(array) {
+            _ target = array.type_of(ctx);
+            _ slot = self.arrays.storage(ctx, out, block, value, t, loc);
+            result = self.unary(ctx, out, block, self.arrays.views.borrow, slot, target, loc);
+        } else if mem.Slice.owned(ctx, t) is .some(owner) {
+            // 拥有者直接借出视图，不经中间重借用。未指定目标类型时保留原哨兵。
+            _ slot = self.arrays.storage(ctx, out, block, value, t, loc);
+            ir.Parameter? tail = if expected == null || terminated { owner.sentinel } else { null };
+            _ child = mem.Slice(element = owner.element, writable = writable && owner.writable, sentinel = tail);
+            result = self.unary(ctx, out, block, self.arrays.views.borrow, slot, child.type_of(ctx), loc);
+        } else if mem.Slice.decode(ctx, t) is .some(view) {
+            _ handle = self.read(ctx, out, block, value, loc);
+            if !view.writable && expected is .some(target) && target.writable && target.element == view.element {
+                throw Issue(location = loc, code = "immutable_borrow_source");
+            }
+            // 显式全范围切片默认取普通视图。后缀保留原末尾，除非使用点要求普通切片。
+            _ plain = !terminated && (kind == syntax.view || expected != null);
+            _ child = if plain && view.sentinel != null {
+                mem.Slice(element = view.element, writable = view.writable).type_of(ctx)
+            } else { t };
+            result = self.unary(ctx, out, block, self.arrays.views.reborrow, handle, child, loc);
+        } else if mem.Pointer.decode(ctx, t) is .some(ptr) {
+            if (kind == syntax.view || kind == syntax.suffix_view) {
+                throw Issue(location = loc, code = "open_slice_requires_slice_base");
+            }
+            if (!permitted) { throw Issue(location = loc, code = "unsafe_call_requires_unsafe_context"); }
+            if (ptr.element == self.unit) {
+                throw Issue(location = loc, code = "void_pointer_operation_not_supported");
+            }
+            if !ptr.writable && hint is .some(target) && mem.Slice.decode(ctx, target) is .some(view)
+                && view.writable { throw Issue(location = loc, code = "immutable_borrow_source"); }
+            if !loan_types.logical_storage(ctx, ptr)
+                && pending.buffer_element(ctx, requests.layouts(), ptr.element, loc)
+                    is .some(issue) { throw issue; }
+            result = self.read(ctx, out, block, value, loc);
+        } else { throw Issue(location = loc, code = "not_indexable"); }
+        if (kind != syntax.view) {
+            ir.Value? first! = null;
+            ir.Value? last! = null;
+            if (kind != syntax.prefix_view) { first = values.get(input.input(op, 1).index); }
+            if (kind != syntax.suffix_view) {
+                last = values.get(input.input(op, input.input_count(op) - 1).index);
+            }
+            return self.arrays.range(ctx, out, path, result, first, last, loc, self.memory.pointer_range);
+        }
+        return result;
+    }
+
+    /// 穿过拥有指针后仍受外层共享借用限制。字段能否重新赋值与借用目标的写权限分开判断。
+    Bool shared_path(self, ir.Context& ctx, ir.Body& body, ir.Value value) {
+        ir.Value root! = value;
+        while body.definition(root) is .result(def, _) {
+            _ kind = ctx.prototype(body.name(def));
+            if (kind == self.deref || kind == self.arrays.views.index) {
+                return loan_types.writable(ctx, body.type_of(body.input(def, 0))) == false;
+            }
+            if (kind != self.field && kind != self.arrays.index && kind != self.heap.pointee) { break; }
+            root = body.input(def, 0);
+        }
+        return false;
+    }
+
+    /// 沿存储投影回到声明位置。借来的对象不能按值移出其独占字段。
+    Bool borrowed(self, ir.Context& ctx, ir.Body& body, ir.Value value) {
+        ir.Value root! = value;
+        while body.definition(root) is .result(def, _) {
+            _ kind = ctx.prototype(body.name(def));
+            if (kind == self.global_address || kind == self.deref || kind == self.arrays.views.index
+                || kind == self.heap.pointee || kind == self.memory.pointer_index) { return true; }
+            if (kind != self.field && kind != self.arrays.index) { break; }
+            root = body.input(def, 0);
+        }
+        return false;
+    }
+
+    /// 协议比较借用原位置，标量仍在各自的求值点读取。
+    public Bool compares_by_reference(ir.Context& ctx, ir.Type t) {
+        _ base = params.optional_payload(ctx, t) ?? t;
+        return aggregate.identity(ctx, base) != null || aggregate.sum_tag(ctx, base) != null
+            || parametric.parameter_symbol(ctx, base) != null || arrays.Fixed.decode(ctx, base) != null;
+    }
+
+    @life()
+    ir.Value@Issue projected_value(
+        self, ir.Context& ctx, signatures.Requests& requests, ir.Body&! out, ir.Block block,
+        ir.Value slot, Access mode, UseKind usage, ir.Location loc
+    ) {
+        if (mode != .value) { return slot; }
+        _ item = self.element(ctx, out, slot)$.some();
+        // 拥有字段的访问由使用点决定。读取句柄会制造第二个负责释放同一分配的值。
+        if (mem.boxed(ctx, item) != null) { return slot; }
+        // 调用会重借用句柄，但按值传入的聚合或抽象形参仍须移动。
+        if (usage == .compare && Self.compares_by_reference(ctx, item)) { return slot; }
+        if (usage == .read || usage == .compare || usage == .argument && loan_types.writable(ctx, item) != null
+            || usage != .move && requests.layouts().copyable(item) == true) {
+            return self.read(ctx, out, block, slot, loc);
+        }
+        if (usage == .match) { return slot; }
+        return self.move_field(ctx, requests, out, block, slot, item, loc);
+    }
+
+    @life()
+    public ir.Value@Issue move_field(
+        self, ir.Context& ctx, signatures.Requests& requests, ir.Body&! out, ir.Block block,
+        ir.Value slot, ir.Type item, ir.Location loc
+    ) {
+        if (!requests.layouts().movable(item)) { throw Issue(location = loc, code = "non_movable_value_transfer"); }
+        if out.definition(slot) is .result(origin, _) && ctx.prototype(out.name(origin)) == self.arrays.index {
+            throw Issue(location = loc, code = "projection_move_not_allowed");
+        }
+        if (self.borrowed(ctx, out, slot)) { throw Issue(location = loc, code = "projection_move_not_allowed"); }
+        ir.Value parent! = slot;
+        while out.definition(parent) is .result(def, _) && ctx.prototype(out.name(def)) == self.field {
+            parent = out.input(def, 0);
+            _ t = self.element(ctx, out, parent)$.some();
+            if (shapes.destructor(ctx, requests.symbols_view(), t) != null) {
+                throw Issue(location = loc, code = "partial_move_from_deinit_type");
+            }
+        }
+        return self.unary(ctx, out, block, self.take, slot, item, loc);
+    }
+
+    @life()
+    public ir.Value@Issue consume(
+        self, ir.Context& ctx, signatures.Requests& requests, ir.Body&! out, ir.Block block,
+        ir.Value slot, ir.Location loc
+    ) {
+        return self.projected_value(ctx, requests, out, block, slot, .value, .consume, loc);
+    }
+
+    public ir.Value borrow_buffer(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Value slot,
+        mem.Slice owner, Bool writable, ir.Location loc
+    ) {
+        _ view = mem.Slice(element = owner.element, writable = writable, sentinel = owner.sentinel).type_of(ctx);
+        return self.unary(ctx, out, block, self.arrays.views.borrow, slot, view, loc);
+    }
+
+    @life()
+    public ir.Value@Issue projection(
+        self, ir.Context& ctx, source.FunctionOps& syntax, signatures.Requests& requests,
+        ir.Body& input, ir.Operation op, ir.Body&! out, ir.Block&! path,
+        list.ArrayList<ir.Value?>& values, Uses& uses, Bool permitted, ir.Type? expected, checks.Definition&! pending
+    ) {
+        _ loc = input.location(op);
+        _ attrs = input.attrs(op);
+        _ kind = input.name(op);
+        _ block = path$.get();
+        ir.Value result;
+        _ value! = values.get(input.input(op, 0).index)$.some();
+        _ mode = uses.modes.get(input.result(op).index);
+        _ usage = uses.kinds.get(input.result(op).index);
+        _ writing = mode == .assign || mode == .project_write || mode == .exclusive;
+        // 读取字段时先投影再加载，避免把同一存储中未访问的借用也算作读取。
+        _ slot_type = self.element(ctx, out, value);
+        _ raw = slot_type ?? out.type_of(value);
+        if (slot_type == null && (writing || mode == .shared || mode == .project_read)
+            && loan_types.writable(ctx, raw) == null && mem.Pointer.decode(ctx, raw) == null) {
+            if (!writing) { throw Issue(location = loc, code = "borrow_requires_place"); }
+            throw uses.immutable(syntax, input, op, loc);
+        }
+        // 下标表达式已完成，才借出元素，允许下标本身读取拥有者的长度。
+        if mem.Slice.owned(ctx, raw) is .some(owner) {
+            value = self.borrow_buffer(ctx, out, block, value, owner, writing, loc);
+        } else if loan_types.referent(ctx, raw) is .some(inner) {
+            if (writing && loan_types.writable(ctx, raw) != true) {
+                throw uses.immutable(syntax, input, op, loc);
+            }
+            _ handle = self.read(ctx, out, block, value, loc);
+            value = self.address(ctx, out, block, handle, inner, loc);
+        }
+        _ storage = self.element(ctx, out, value);
+        _ t = storage ?? out.type_of(value);
+        if writing && out.definition(value) is .result(root, _)
+            && ctx.prototype(out.name(root)) == self.slots.uninit {
+            throw Issue(location = loc, code = "immutable_assignment_target");
+        }
+        if (kind == syntax.member && string.equal(ctx.attribute_name(attrs[0]), "length")
+            && aggregate.tuple_size(ctx, t) == null) {
+            if arrays.Fixed.decode(ctx, t) is .some(array) {
+                if (mode != .value) { throw Issue(location = loc, code = "immutable_assignment_target"); }
+                return self.arrays.extent(ctx, out, block, array, loc);
+            }
+        }
+        if (kind == syntax.member && mem.Slice.decode(ctx, t) != null
+            && string.equal(ctx.attribute_name(attrs[0]), "length")) {
+            if (mode != .value) { throw Issue(location = loc, code = "immutable_assignment_target"); }
+            _ handle = self.read(ctx, out, block, value, loc);
+            _ length = self.arrays.length(ctx, out, block, handle, loc);
+            return length;
+        }
+        if (kind == syntax.subscript && aggregate.tuple_size(ctx, t) == null) {
+            if mem.Pointer.decode(ctx, t) is .some(ptr) {
+                if !loan_types.logical_storage(ctx, ptr)
+                    && pending.buffer_element(ctx, requests.layouts(), ptr.element, loc)
+                        is .some(issue) { throw issue; }
+                if (!permitted) { throw Issue(location = loc, code = "unsafe_call_requires_unsafe_context"); }
+                if (ptr.element == self.unit) {
+                    throw Issue(location = loc, code = "void_pointer_operation_not_supported");
+                }
+                if (writing && !ptr.writable) { throw uses.immutable(syntax, input, op, loc); }
+                _ offset = values.get(input.input(op, 1).index)$.some();
+                if (out.type_of(offset) != self.word) { throw Issue(location = loc, code = "index_type_mismatch"); }
+                _ base = self.read(ctx, out, block, value, loc);
+                _ slot = self.arrays.indexed_place(ctx, out, block, base, offset, ptr.element,
+                    self.memory.pointer_index, loc);
+                // 裸缓冲区的整元素可以交付给调用者。下标本身不负责维护已初始化区间。
+                if (mode == .value && (usage == .consume || usage == .argument || usage == .read)) {
+                    if pending.transfer(ctx, requests.layouts(), ptr.element, loc) is .some(issue) { throw issue; }
+                    return self.read(ctx, out, block, slot, loc);
+                }
+                return self.projected_value(ctx, requests, out, block, slot, mode, usage, loc);
+            }
+            if writing && mem.Slice.decode(ctx, t) is .some(view) && !view.writable {
+                throw uses.immutable(syntax, input, op, loc);
+            }
+            // 即使元素可复制，显式移动也不能让动态缓冲区留下未初始化的空位。
+            if (mem.Slice.decode(ctx, t) != null && usage == .move) {
+                throw Issue(location = loc, code = "projection_move_not_allowed");
+            }
+            _ source_index = input.input(op, 1);
+            _ operand = values.get(source_index.index)$.some();
+            // 仅字面量建立静态投影。局部变量即使复用了常量 SSA 值，也仍按动态下标检查。
+            Int? literal! = null;
+            if out.type_of(operand) == self.word && input.definition(source_index) is .result(origin, _)
+                && input.name(origin) == syntax.integer && out.definition(operand) is .result(def, _)
+                && out.name(def) == self.arrays.constant
+                && arith.IntegerConstant.decode(ctx, out.attrs(def)[0]) is .some(index)
+                && Int(index.bits) >= 0 {
+                literal = Int(index.bits);
+            }
+            if aggregate.ArrayType.decode(ctx, t) is .some(array) && literal is .some(index) && index < array.length {
+                if (storage == null) { return self.extract(ctx, out, block, value, index, loc); }
+                _ slot = self.project(ctx, out, block, value, index, loc);
+                return try self.projected_value(ctx, requests, out, block, slot, mode, usage, loc)
+                    catch issue { throw issue; };
+            }
+            _ base = if mem.Slice.decode(ctx, t) != null { self.read(ctx, out, block, value, loc) }
+                else { value };
+            _ next! = block;
+            _ use = uses.index_use(syntax, input, input.result(op));
+            _ slot = try self.arrays.project(ctx, out, next$.mut_ref(), base, t, operand, use, loc, literal)
+                catch issue { throw issue; };
+            path$.set(next);
+            return try self.projected_value(ctx, requests, out, next, slot, mode, usage, loc)
+                catch issue { throw issue; };
+        }
+        Int position;
+        if (kind == syntax.member) {
+            Bool replace! = writing;
+            // 构造和析构都接收原位置。只有构造器的首次写入交给逐字段初始化检查。
+            if mode == .assign && out.definition(value) is .argument(entry, n) && n == 0 && entry == out.block(0)
+                && requests.initializing(ctx, out) {
+                replace = false;
+            }
+            // 通过句柄写元素不替换字段。基值仍须可写，裸指针还在下标处检查 unsafe 和指向权限。
+            if mode != .assign && requests.position(ctx, t, attrs[0]) is .some(index)
+                && aggregate.element(ctx, t, index) is .some(field)
+                && (mem.Slice.decode(ctx, field) != null || loan_types.referent(ctx, field) != null
+                    || mode == .project_write && mem.Pointer.decode(ctx, field) != null) {
+                replace = false;
+            }
+            position = try requests.field(ctx, t, attrs[0], loc, replace) catch issue {
+                if (string.equal(issue.code, "immutable_assignment_target")) {
+                    throw uses.immutable(syntax, input, op, loc);
+                }
+                throw issue;
+            };
+        } else {
+            guard aggregate.tuple_size(ctx, t) is .some(count) else {
+                throw Issue(location = loc, code = "not_indexable");
+            }
+            _ operand = input.input(op, 1);
+            guard input.definition(operand) is .result(index, _) else {
+                throw Issue(location = loc, code = "invalid_syntax");
+            }
+            if (out.type_of(values.get(operand.index)$.some()) != self.word) {
+                throw Issue(location = input.location(index), code = "index_type_mismatch");
+            }
+            if (input.name(index) != syntax.integer) {
+                throw Issue(location = loc, code = "tuple_index_must_be_constant");
+            }
+            _ number = arith.IntegerType.decode(ctx, self.word)$.some();
+            _ digits = ctx.attribute_name(input.attrs(index)[0]);
+            guard operators.word_literal(digits, number, false) is .some(raw)
+                else { throw Issue(location = loc, code = "tuple_index_must_be_constant"); }
+            if (raw >= UInt64(count)) { throw Issue(location = loc, code = "tuple_index_out_of_bounds"); }
+            position = Int(raw);
+        }
+        if (storage != null) {
+            _ slot = self.project(ctx, out, block, value, position, loc);
+            _ field = self.element(ctx, out, slot)$.some();
+            // 引用字段取址借出所指对象，只有直接赋值才替换字段本身。
+            if mode != .value && mode != .assign && mode != .project_value
+                && loan_types.referent(ctx, field) is .some(base) {
+                if (writing && loan_types.writable(ctx, field) != true) {
+                    throw uses.immutable(syntax, input, op, loc);
+                }
+                _ handle = self.read(ctx, out, block, slot, loc);
+                return self.address(ctx, out, block, handle, base, loc);
+            }
+            // 普通引用可以按期望类型重借用。切片字段按值绑定仍然移出，不能借此复制独占句柄。
+            if mode != .assign && loan_types.writable(ctx, field) == true
+                && loan_types.reborrow_type(ctx, field, false) is .some(shared)
+                && (expected == shared && loan_types.referent(ctx, field) != null
+                    || (usage == .read || usage == .argument) && self.shared_path(ctx, out, slot)) {
+                _ handle = self.read(ctx, out, block, slot, loc);
+                return self.reborrow(ctx, out, block, handle, shared, loc);
+            }
+            result = try self.projected_value(ctx, requests, out, block, slot, mode, usage, loc)
+                catch issue { throw issue; };
+        } else {
+            result = self.extract(ctx, out, block, value, position, loc);
+        }
+        return result;
+    }
+}

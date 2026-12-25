@@ -1,0 +1,361 @@
+#doc(module)
+    闭包按声明顺序保存显式捕获，再按首次使用顺序加入隐式捕获。词法遮蔽不改变已有环境槽位。
+    重复调用借用环境，一次性调用接收环境元组，调用方可见的参数列表不包含环境。
+#end
+
+import ir;
+alias source = import "./language.jiang";
+import arith;
+import coroutines;
+import aggregate;
+import func;
+import mem;
+import loan_types;
+alias lifetime = loan_types.lifetime;
+alias string = import "../../../support/string.jiang";
+alias map = import "../../../support/map.jiang";
+alias list = import "../../../support/list.jiang";
+
+public enum Mode: Copyable { implicit, snapshot, shared, exclusive }
+
+/// 语法验证已确认捕获属性只携带一个名字。位置预留和字段构造共用同一模式。
+public (ir.Attribute, Mode) explicit_capture(ir.Context& ctx, ir.Attribute attr) {
+    guard ctx.arguments(attr)[0] is .attribute(name) else { assert(false); return (attr, Mode.implicit); }
+    _ spelling = ctx.attribute_name(attr);
+    Mode mode = if string.equal(spelling, "value") { .snapshot }
+        else if string.equal(spelling, "ref!") { .exclusive } else { .shared };
+    return (name, mode);
+}
+
+public struct Field: Copyable {
+    /// 创建点所在词法环境中的声明编号。source 只记录首次使用或显式捕获的位置。
+    public Int binding;
+    public Int source;
+    public Mode mode;
+}
+
+public enum Issue: Copyable { missing, duplicate }
+
+public struct Plan: Movable {
+    /// 位置预分析还没有外层绑定编号，按名字记录自由变量。
+    public Bool names_only = false;
+    public list.ArrayList<Field> fields! = list.ArrayList<Field>();
+    map.WyHashMap<Int, Int> outer! = map.WyHashMap<Int, Int>();
+    list.ArrayList<ir.Attribute> locals! = list.ArrayList<ir.Attribute>();
+
+    /// 按词法顺序登记，同名时保留最内层声明。已捕获字段不受后续名称解析影响。
+    public Void expose(Self&! self, ir.Attribute name, Int binding) { self.outer.set(name.index, binding); }
+
+    public Void use_name(Self&! self, ir.Attribute name, Int source) {
+        for local in self.locals.slice() { if (local == name) { return; } }
+        if (self.names_only) { self.expose(name, name.index); }
+        self.include(name, source, .implicit);
+    }
+
+    public Int depth(self) { return self.locals.len(); }
+    public Void leave(Self&! self, Int depth) { self.locals.truncate(depth); }
+
+    Bool contains(self, Int binding) {
+        for item in self.fields.slice() { if (item.binding == binding) { return true; } }
+        return false;
+    }
+
+    public Bool bind(Self&! self, ir.Attribute name, Bool parameter = false) {
+        if parameter && self.outer.get(name.index) is .some(id) && self.contains(id$.get()) { return false; }
+        self.locals.add(name);
+        return true;
+    }
+
+    public Issue? include(Self&! self, ir.Attribute name, Int source, Mode mode) {
+        guard self.outer.get(name.index) is .some(id) else { return Issue.missing; }
+        _ binding = id$.get();
+        if (self.contains(binding)) { return Issue.duplicate; }
+        self.fields.add(Field(binding = binding, source = source, mode = mode));
+        return null;
+    }
+}
+
+/// 嵌套闭包也只能从直接外层取得名字。每个区域退出时恢复进入前的遮蔽关系。
+public Void collect(
+    ir.Context& ctx, source.FunctionOps& syntax, ir.Body& input, ir.Operation parent, Plan&! plan
+) {
+    for Int i in 0..ctx.signature(input.name(parent)).regions {
+        guard input.entry(input.region(parent, i)) is .some(block) else { continue; }
+        _ depth = plan.depth();
+        _ cursor! = input.first(block);
+        while cursor is .some(op) {
+            cursor = input.next(op);
+            _ kind = ctx.prototype(input.name(op));
+            _ attrs = input.attrs(op);
+            if ((kind == syntax.reference || kind == syntax.invoke) && attrs.length != 0) {
+                plan.use_name(attrs[0], op.index);
+            }
+            if (kind == syntax.lambda) {
+                _ saved = plan.depth();
+                _ count = syntax.capture_count(ctx, input, op);
+                for Int j in 0..count { plan.use_name(explicit_capture(ctx, attrs[j])[0], op.index); }
+                for name in attrs[count..] { plan.bind(name); }
+                collect(ctx, syntax, input, op, plan);
+                plan.leave(saved);
+            } else if (ctx.signature(input.name(op)).regions != 0) {
+                collect(ctx, syntax, input, op, plan);
+            }
+            if (kind == syntax.bind || kind == syntax.uninit)
+                && source.Input.decode(ctx, .attribute(attrs[0])) is .some(local) { plan.bind(local.name); }
+        }
+        plan.leave(depth);
+    }
+}
+
+/// 入口的首个形参是环境。公开契约中的参数整体后移，结果和字段位置保持不变。
+ir.Attribute entry_path(ir.Context& ctx, ir.Attribute path) {
+    guard lifetime.argument_index(ctx, path) is .some(index) else { return path; }
+    guard ctx.arguments(path)[1] is .integer(leaf) else { assert(false); return path; }
+    return lifetime.path(ctx, ctx.dialect_of(path), index + 1, leaf);
+}
+
+/// 同步一次性调用可以复制唯一引用所指值中的已有借用，不能转交引用本身。
+/// 显式契约优先。入口和外层泛型签名按相同的参数位置投影来源。
+public ir.Type? carried_input(ir.Context& ctx, ir.Type pointer, Bool once) {
+    guard once && !func.is_async(ctx, pointer) && func.contract(ctx, pointer) == null
+        && func.arity(ctx, pointer) == 1 && func.component(ctx, pointer, 1) is .some(arg)
+        && loan_types.writable(ctx, arg) == true else { return null; }
+    return loan_types.referent(ctx, arg);
+}
+
+public ir.Attribute? entry_contract(ir.Context& ctx, ir.Type pointer) {
+    guard func.contract(ctx, pointer) is .some(key) else { return null; }
+    _ d = ctx.dialect_of(key);
+    _ flows! = list.ArrayList<ir.Parameter>();
+    for Int i in 0..ctx.arguments(key).length {
+        _ source = entry_path(ctx, lifetime.endpoint(ctx, key, i, false)$.some());
+        _ target = entry_path(ctx, lifetime.endpoint(ctx, key, i, true)$.some());
+        flows.add(.attribute(lifetime.flow(ctx, d, source, target)));
+    }
+    return lifetime.contract(ctx, d, flows.slice());
+}
+
+/// 栈闭包按公开签名共享类型。环境的具体布局由创建点决定。
+public ir.Type stack(ir.Context& ctx, ir.Type pointer, Bool once, Bool send = false) {
+    UInt8[]& name = if once { "builtin.FnOnce" } else { "builtin.Fn" };
+    _ explicit = send && func.async_target(ctx, func.async_effect(ctx, pointer)) == null;
+    UInt8[]& marked = if once { "builtin.SendFnOnce" } else { "builtin.SendFn" };
+    _ symbol = ctx.intern_symbol(null, if explicit { marked } else { name })$.some();
+    // send 只约束构造和传递，不改变环境或入口 ABI。
+    _ element = mem.opaque(ctx, ctx.intern_symbol(null, name)$.some(), pointer);
+    _ environment = loan_types.loan_type(ctx, loan_types.dialect(ctx), element, false);
+    _ abi = Interface.define(ctx, environment, pointer, entry_contract(ctx, pointer));
+    return abi.view(ctx, symbol);
+}
+
+/// 闭包入口的首个参数是擦除后的环境借用。不透明元素保留了公开回调类型。
+public (ir.Type, Bool)? environment_pointer(ir.Context& ctx, ir.Type environment) {
+    guard loan_types.referent(ctx, environment) is .some(element) && mem.is_opaque(ctx, element)
+        && ctx.arguments(element)[0] is .symbol_ref(symbol) && ctx.scope(symbol) == null
+        && mem.opaque_interface(ctx, element, symbol) is .some(pointer) else { return null; }
+    _ name = ctx.symbol_name(symbol);
+    _ once = string.equal(name, "builtin.FnOnce") || string.equal(name, "builtin.SendFnOnce");
+    if (!once && !string.equal(name, "builtin.Fn") && !string.equal(name, "builtin.SendFn")) { return null; }
+    return (pointer, once);
+}
+
+ir.Symbol? callable_symbol(ir.Context& ctx, ir.Type t) {
+    guard aggregate.identity(ctx, t) is .some(symbol) else { return null; }
+    if (ctx.scope(symbol) == null) { return symbol; }
+    if (!string.equal(ctx.symbol_name(symbol), "<owned>")) { return null; }
+    return ctx.scope(symbol);
+}
+
+public Bool? callable_once(ir.Context& ctx, ir.Type t) {
+    guard callable_symbol(ctx, t) is .some(symbol) else { return null; }
+    _ name = ctx.symbol_name(symbol);
+    if (string.equal(name, "builtin.FnOnce") || string.equal(name, "builtin.SendFnOnce")) { return true; }
+    if (string.equal(name, "builtin.Fn") || string.equal(name, "builtin.SendFn")) { return false; }
+    return null;
+}
+
+public Bool sendable(ir.Context& ctx, ir.Type t) {
+    guard callable_symbol(ctx, t) is .some(symbol) && pointer_type(ctx, t) is .some(pointer) else { return false; }
+    _ name = ctx.symbol_name(symbol);
+    return string.equal(name, "builtin.SendFnOnce") || string.equal(name, "builtin.SendFn")
+        || func.async_target(ctx, func.async_effect(ctx, pointer)) != null;
+}
+
+public Bool forget_send(ir.Context& ctx, ir.Type actual, ir.Type target) {
+    guard callable_once(ctx, actual) is .some(once) && callable_once(ctx, target) == once
+        && sendable(ctx, actual) && !sendable(ctx, target) else { return false; }
+    return pointer_type(ctx, actual) == pointer_type(ctx, target)
+        && (owner(ctx, actual) == null) == (owner(ctx, target) == null);
+}
+
+public ir.Type owned(ir.Context& ctx, ir.Type view) {
+    _ base = aggregate.identity(ctx, view)$.some();
+    return Interface.decode(ctx, view)$.some().view(ctx, ctx.intern_symbol(base, "<owned>")$.some(), true);
+}
+
+/// 改写参数、结果或寿命后保留调用权和跨域保证。
+public ir.Type rebuild(ir.Context& ctx, ir.Type original, ir.Type pointer, Bool once) {
+    _ view = stack(ctx, pointer, once, sendable(ctx, original));
+    return if owner(ctx, original) != null { owned(ctx, view) } else { view };
+}
+
+/// 栈闭包不能随聚合值逃逸。只沿按值存储的字段递归，借用和堆所有者有独立的生命周期规则。
+public Bool contains_stack_callable(ir.Context& ctx, ir.Type t) {
+    if (callable_once(ctx, t) != null) { return owner(ctx, t) == null; }
+    if aggregate.ArrayType.decode(ctx, t) is .some(array) { return contains_stack_callable(ctx, array.element); }
+    _ size = if aggregate.product_size(ctx, t) is .some(n) { n }
+        else if aggregate.sum_storage(ctx, t) != null { ctx.arguments(t).length - 1 } else { 0 };
+    for Int i in 0..size {
+        if (contains_stack_callable(ctx, aggregate.element(ctx, t, i)$.some())) { return true; }
+    }
+    return false;
+}
+
+/// 最后一个操作数始终是一次性异步入口。省略执行域表示继承当前域。
+public Int verify_start(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    _ sig = ctx.signature(op);
+    if (sig.inputs < 1 || sig.inputs > 2 || sig.outputs != 1 || attrs.length != 0) { return 1; }
+    _ t = ctx.input(sig, sig.inputs - 1);
+    guard callable_once(ctx, t) == true && pointer_type(ctx, t) is .some(pointer)
+        && func.is_async(ctx, pointer) && func.arity(ctx, pointer) == 0 else { return 2; }
+    if (string.equal(ctx.operation_name(op), "start_detached")) {
+        return if ctx.output(sig, 0) == ctx.intern_type(func.dialect(ctx), "unit") { 0 } else { 3 };
+    }
+    guard coroutines.task_result(ctx, ctx.output(sig, 0)) is .some(result)
+        && func.component(ctx, pointer, 0) == result else { return 3; }
+    return 0;
+}
+
+public ir.Type? pointer_type(ir.Context& ctx, ir.Type t) {
+    if (func.is_pointer(ctx, t)) { return t; }
+    guard callable_once(ctx, t) != null && Interface.decode(ctx, t) is .some(abi) else { return null; }
+    return abi.pointer;
+}
+
+/// 具体入口和擦除入口共享已经映射到隐藏参数之后的寿命契约。
+ir.Type entry(ir.Context& ctx, ir.Type pointer, ir.Type environment, ir.Attribute? contract) {
+    _ arity = func.arity(ctx, pointer);
+    list.ArrayList<ir.Type> types! = list.ArrayList<ir.Type>(arity + 2);
+    types.add(func.component(ctx, pointer, 0)$.some());
+    types.add(environment);
+    for Int i in 0..arity { types.add(func.component(ctx, pointer, i + 1)$.some()); }
+    return func.pointer(ctx, types.slice(), func.requires_unsafe(ctx, pointer), contract,
+        func.async_effect(ctx, pointer));
+}
+
+/// 公开签名随不透明元素保留。函数表入口在公开参数之前接收环境借用。
+public struct Interface: Copyable {
+    public ir.Type environment;
+    public ir.Type table;
+    public ir.Type pointer;
+
+    public ir.Type view(self, ir.Context& ctx, ir.Symbol symbol, Bool owned = false) {
+        _ methods = mem.Pointer(element = self.table, writable = false).type_of(ctx);
+        _ erased = mem.element_type(ctx, self.environment)$.some();
+        _ handle = if owned { mem.box_type(ctx, erased) }
+            else { self.environment };
+        // 拥有句柄内联两个方法地址，转移后不再依赖创建者的栈上函数表。
+        ir.Type[2] fields = [handle, if owned { self.table } else { methods }];
+        return aggregate.record(ctx, symbol, fields[..]);
+    }
+
+    /// 展开后的间接调用也直接引用入口类型。同步替换擦除环境、方法表和两个入口。
+    public Void rebind(self, ir.Context& ctx, Interface actual, list.ArrayList<ir.Replacement>&! items) {
+        items.append(.type_ref(mem.element_type(ctx, self.environment)$.some(),
+            mem.element_type(ctx, actual.environment)$.some()));
+        items.append(.type_ref(self.table, actual.table));
+        for Int i in 0..2 {
+            items.append(.type_ref(aggregate.element(ctx, self.table, i)$.some(),
+                aggregate.element(ctx, actual.table, i)$.some()));
+        }
+    }
+
+    public ir.Type borrowed(self, ir.Context& ctx, ir.Symbol owner) {
+        _ symbol = ctx.scope(owner)$.some();
+        return self.view(ctx, symbol);
+    }
+
+    public ir.Type concrete(self, ir.Context& ctx, ir.Type environment, ir.Attribute? contract) {
+        return entry(ctx, self.pointer, environment, contract);
+    }
+
+    /// 空公开契约只允许隐藏环境向结果提供来源，不能引入任何公开参数。
+    Bool compatible(ir.Context& ctx, ir.Type pointer, ir.Attribute? contract) {
+        if (func.contract(ctx, pointer) != null) { return contract != null; }
+        guard contract is .some(key) else { return true; }
+        for Int i in 0..ctx.arguments(key).length {
+            guard lifetime.endpoint(ctx, key, i, false) is .some(source)
+                && lifetime.argument_index(ctx, source) == 0
+                && lifetime.endpoint(ctx, key, i, true) is .some(target)
+                && string.equal(ctx.attribute_name(target), "result") else { return false; }
+        }
+        return true;
+    }
+
+    /// 同步零参 FnOnce 可转交给取消注册。泛型返回值实例化前后必须使用相同布局。
+    Int method_count(ir.Context& ctx, ir.Type environment, ir.Type pointer) {
+        if !func.is_async(ctx, pointer) && func.arity(ctx, pointer) == 0
+            && environment_pointer(ctx, environment) is .some(_, true) { return 3; }
+        return 2;
+    }
+
+    public Interface define(
+        ir.Context& ctx, ir.Type environment, ir.Type pointer, ir.Attribute? contract = null
+    ) {
+        assert(Interface.compatible(ctx, pointer, contract));
+        _ target = entry(ctx, pointer, environment, contract);
+        _ functions = func.dialect(ctx);
+        _ unit = ctx.intern_type(functions, "unit");
+        // 入口只负责环境内容。堆分配由拥有者释放，栈上的 FnOnce 也能沿同一入口清理。
+        ir.Type[2] cleanup = [unit, environment];
+        _ word = arith.integer(ctx, arith.dialect(ctx), Int$.size() * 8, true, true);
+        ir.Type[3] methods = [target, func.pointer(ctx, cleanup[..]), word];
+        _ table = aggregate.tuple(ctx, methods[0..Interface.method_count(ctx, environment, pointer)]);
+        return Interface(environment = environment, table = table, pointer = pointer);
+    }
+
+    public Interface? decode(ir.Context& ctx, ir.Type t) {
+        guard aggregate.product_size(ctx, t) == 2 && aggregate.identity(ctx, t) is .some(symbol)
+            && aggregate.element(ctx, t, 0) is .some(env) && mem.element_type(ctx, env) is .some(inner)
+            else { return null; }
+        _ identity = if mem.boxed(ctx, env) != null { ctx.scope(symbol) } else { symbol };
+        _ raw = aggregate.element(ctx, t, 1)$.some();
+        ir.Type table;
+        if mem.Pointer.decode(ctx, raw) is .some(methods) && !methods.writable { table = methods.element; }
+        else if (mem.boxed(ctx, env) != null) { table = raw; }
+        else { return null; }
+        guard identity is .some(id) else { return null; }
+        _ name = ctx.symbol_name(id);
+        _ base = if string.equal(name, "builtin.SendFn") { ctx.intern_symbol(null, "builtin.Fn")$.some() }
+            else if string.equal(name, "builtin.SendFnOnce") { ctx.intern_symbol(null, "builtin.FnOnce")$.some() }
+            else { id };
+        guard mem.opaque_interface(ctx, inner, base) is .some(pointer)
+            && func.is_pointer(ctx, pointer)
+            && aggregate.element(ctx, table, 0) is .some(target)
+            && func.is_pointer(ctx, target) && func.component(ctx, target, 1) is .some(borrow)
+            && aggregate.tuple_size(ctx, table) == Interface.method_count(ctx, borrow, pointer)
+            && (aggregate.tuple_size(ctx, table) == 2 || aggregate.element(ctx, table, 2)
+                == arith.integer(ctx, arith.dialect(ctx), Int$.size() * 8, true, true))
+            && (env == borrow || mem.boxed(ctx, env) == inner && mem.element_type(ctx, borrow) == inner)
+            && aggregate.element(ctx, table, 1) is .some(drop) && func.is_pointer(ctx, drop)
+            && func.arity(ctx, drop) == 1 && !func.requires_unsafe(ctx, drop) && !func.is_async(ctx, drop)
+            && func.component(ctx, drop, 0) is .some(unit) && ctx.is_dialect(ctx.dialect_of(unit), 0, "core.func")
+            && string.equal(ctx.type_name(unit), "unit") && func.component(ctx, drop, 1) == borrow
+            && Interface.compatible(ctx, pointer, func.contract(ctx, target))
+            && func.arity(ctx, target) == func.arity(ctx, pointer) + 1
+            && func.requires_unsafe(ctx, target) == func.requires_unsafe(ctx, pointer)
+            && func.async_effect(ctx, target) == func.async_effect(ctx, pointer)
+            && func.component(ctx, target, 0) == func.component(ctx, pointer, 0) else { return null; }
+        for Int i in 0..func.arity(ctx, pointer) {
+            if (func.component(ctx, target, i + 2) != func.component(ctx, pointer, i + 1)) { return null; }
+        }
+        return Interface(environment = borrow, table = table, pointer = pointer);
+    }
+}
+
+/// 拥有者和借用视图使用同一函数表。仅拥有者负责释放堆分配。
+public Interface? owner(ir.Context& ctx, ir.Type t) {
+    guard aggregate.product_size(ctx, t) == 2 && aggregate.element(ctx, t, 0) is .some(handle)
+        && mem.boxed(ctx, handle) != null else { return null; }
+    return Interface.decode(ctx, t);
+}
