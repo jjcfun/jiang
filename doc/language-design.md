@@ -1149,7 +1149,9 @@ T add<T>(T left, T right);
 同一 Context 中按方言身份去重。名称与声明在回调期间复制。宿主选择目标和规则，执行验证与转换。
 `@life()` 表示没有来自参数的借用，不保证动态库卸载后仍可访问原切片。
 
-### 类型化 metadata
+### 类型化 metadata（0.7 迁移中）
+
+下面描述标签的语言规则。当前重构版编译器尚未接通 `@meta`，语言包也尚未开放构造标签的接口。
 
 `@meta(expr)` 为声明附着一个普通 Jiang 值；`@meta(module: expr)` 是独立顶层项，附着到当前源码模块。
 模块附着不需要后续声明，可以重复出现；不能位于成员或函数 body 内，也不能再带前置 attribute。
@@ -1159,9 +1161,8 @@ expr 隐式执行普通编译期求值，函数不需要专门标记；结果必
 同一目标的多次附着保留次序，不覆盖、不去重；精确类型身份决定查询匹配，别名归一。
 `@where`、`@entry` 等内建 attribute 的语义属性不混入 metadata 集合。
 
-Lang factory 的 `declaration_meta(span, expr)` 返回附着到后续声明的 attribute；
-`declaration_meta(decl, span, expr)` 向已有声明追加，`module_meta(span, expr)` 返回独立模块项，
-可直接放入 语言包 的声明集合。它们与原生语法产生同一类附着，不在 语言包 进程内执行 metadata 表达式。
+语言包构造标签时，只需说明标签属于哪个模块或声明，并给出表达式。
+编译器把这些标签和直接写在源码中的标签记录在同一份 [JIR](rebuild/jir.md) 中，按相同规则检查和求值。
 
 ### 0.7 的编译期边界
 
