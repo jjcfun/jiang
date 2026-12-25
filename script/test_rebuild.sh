@@ -1706,30 +1706,31 @@ grep -Eq 'alias_bound.*#jiang.next, #jiang.selected, #jiang.value>.*::@value>' "
 test "$(grep -c 'module_selection.*selected_module' "$work/aliases.ir")" -eq 3
 if grep -Fq 'jiang.declaration(' "$work/aliases.ir"; then exit 1; fi
 if grep -Fq 'jiang.alias_path(' "$work/aliases.ir"; then exit 1; fi
+# 通过正式调用与取址结果检查推导和重载选择，候选尝试不进入已检查正文。
 calls="$work/calls.ir"
-"$JIANGC" --dump-resolution -o "$calls" test/rebuild/run/generic_function_context.jiang
-grep -Fq 'jiang.inferred_call() #core.generic.declaration<@id, @id::@T>' "$calls"
-grep -Fq '#core.generic.instance<#core.generic.declaration<@id, @id::@T>, #core.generic.arguments<!core.arith.ui<8>>>' \
-    "$calls"
-grep -Eq 'inferred_call.*@id,.*expected<.*ui<8>>.*defaults<1, .*sindex.*arguments<.*ui<8>>' "$calls"
-grep -Eq 'inferred_call.*@count,.*typed<2, .*ui<8>>.*defaults<1, .*sindex.*arguments<.*ui<8>>' "$calls"
-"$JIANGC" --dump-resolution -o "$calls" test/rebuild/run/generic_function_named.jiang
-grep -Eq 'inferred_call.*@measure,.*typed<2, .*ui<8>, 1, .*sindex.*arguments<.*sindex.*ui<8>>' "$calls"
-"$JIANGC" --dump-resolution -o "$calls" test/rebuild/run/generic_method_context.jiang
-grep -Eq 'inferred_call.*@Ops::@empty,.*expected<.*sindex.*arguments<.*sindex' "$calls"
-grep -Eq 'inferred_call.*@Ops::@pick,.*defaults<3, .*sindex.*arguments<.*ui<8>>' "$calls"
-"$JIANGC" --dump-resolution -o "$calls" test/rebuild/run/overload_numeric.jiang
-grep -Eq 'selected_call.*candidate<@read, 2, 0, 2>.*candidate<@read.1, 2, 0, 2>.*candidate<@read.2, 2, 0, 4>$' "$calls"
-"$JIANGC" --dump-resolution -o "$calls" test/rebuild/run/overload_context.jiang
-grep -Fq 'selected_call() #jiang.overloads<#jiang.candidate<@add, 2, 0, 2, 2>>' "$calls"
-if grep -Fq 'jiang.overload(' "$calls"; then exit 1; fi
-"$JIANGC" --dump-resolution -o "$calls" test/rebuild/run/fn_effect_overload.jiang
-grep -Eq 'function_ref.*probe<.*unsafe.*signatures<.*@plain,' "$calls"
-grep -Eq 'selected_ref.*take_address<.*unsafe.*signatures<.*@value,.*unsafe' "$calls"
-"$JIANGC" --dump-resolution -o "$calls" test/rebuild/run/named_callback_apply.jiang
-grep -Eq 'selected_ref.*take_address<.*contract<.*life<.*signatures<.*@pick,.*contract<.*life<' "$calls"
-"$JIANGC" --dump-resolution -o "$calls" test/lang/function/run/function_pointer_overload.jiang
-test "$(grep -c 'selected_ref.*take_address<.*signatures<.*@Meter::@value,' "$calls")" -eq 4
+"$JIANGC" --dump-sema -o "$calls" test/rebuild/run/generic_function_context.jiang
+test "$(grep -Ec 'jiang.call\(.*signature<@id::@<instance\.[0-9]+>, !core.arith.ui<8>, !core.arith.ui<8>>' "$calls")" -eq 3
+grep -Eq 'jiang.call\(.*signature<@count::@<instance.*sindex.*ui<8>, !core.arith.ui<8>>' "$calls"
+"$JIANGC" --dump-sema -o "$calls" test/rebuild/run/generic_function_named.jiang
+grep -Eq 'jiang.call\(.*signature<@measure::@<instance.*sindex.*sindex.*ui<8>.*sindex' "$calls"
+"$JIANGC" --dump-sema -o "$calls" test/rebuild/run/generic_method_context.jiang
+grep -Eq 'jiang.call\(.*@Ops::@empty::@<instance.*sindex' "$calls"
+for width in 8 16; do
+    grep -Eq "jiang.call\(.*@Ops::@pick::@<instance.*ui<$width>" "$calls"
+done
+"$JIANGC" --dump-sema -o "$calls" test/rebuild/run/overload_numeric.jiang
+test "$(grep -Ec 'jiang.call\(.*signature<@<overload.read.2>, .*sindex.*sindex' "$calls")" -eq 2
+grep -Eq 'jiang.call\(.*signature<@<overload.read.1>, .*si<16>' "$calls"
+grep -Eq 'jiang.call\(.*signature<@<overload.read.4>, .*f<32>' "$calls"
+"$JIANGC" --dump-sema -o "$calls" test/rebuild/run/overload_context.jiang
+grep -Eq 'jiang.call\(%[0-9]+, %[0-9]+\) #core.func.signature<@add,' "$calls"
+"$JIANGC" --dump-sema -o "$calls" test/rebuild/run/fn_effect_overload.jiang
+grep -Eq 'jiang.address\(\).*signature<@plain, !core.arith.sindex<64>>$' "$calls"
+test "$(grep -Ec 'pointer<.*unsafe> = jiang.address\(\).*signature<@value,.*unsafe>' "$calls")" -eq 2
+"$JIANGC" --dump-sema -o "$calls" test/rebuild/run/named_callback_apply.jiang
+grep -Eq 'contract<.*life<.*jiang.address\(\).*signature<@pick,.*contract<.*life<' "$calls"
+"$JIANGC" --dump-sema -o "$calls" test/lang/function/run/function_pointer_overload.jiang
+test "$(grep -c 'jiang.address().*@Meter::@' "$calls")" -eq 4
 nominal="$work/nominal.ir"
 "$JIANGC" --dump-resolution -o "$nominal" test/rebuild/run/where_shape_extension.jiang
 grep -Fq '#core.generic.instance<#core.generic.declaration<@Wrap, @Wrap::@S>, #core.generic.arguments<' "$nominal"
@@ -1748,20 +1749,19 @@ grep -Eq 'nominal_instance.*layout<.*record<@Box::@instance.*record<@Wrap::@inst
 test "$(grep -c 'nominal_instance.*nominal<@Wrap::' "$nominal")" -eq 2
 grep -Eq 'nominal_instance.*nominal<@Choice::.*arguments<.*record<@Wrap::.*sindex' "$nominal"
 members=test/rebuild/run/extension_priority.jiang
-"$JIANGC" --function main --dump-resolution -o "$work/members.ir" "$members"
-grep -Eq 'receiver.*#jiang.methods<0, #jiang.selected<@extend.0::@instance' "$work/members.ir"
-"$JIANGC" --dump-resolution -o "$work/qualified.ir" test/rebuild/run/extension_namespace.jiang
-for name in Float Float32 Float64 Double; do
-    grep -Fq "#jiang.methods<#jiang.$name," "$work/qualified.ir"
-done
-"$JIANGC" --dump-resolution -o "$work/supplied.ir" test/rebuild/run/conformance_shadow.jiang
-# 可复用的实例直接绑定约束选中的实现，无需再次查询 Heavy 的同名方法。
-if grep -Eq 'jiang.receiver.*@Heavy' "$work/supplied.ir"; then exit 1; fi
+"$JIANGC" --dump-sema -o "$work/members.ir" "$members"
+grep -Eq 'jiang.call\(.*@Box::@score::@<instance' "$work/members.ir"
+grep -Eq 'jiang.call\(.*@<extend\.[0-9]+>::@score,' "$work/members.ir"
+grep -Eq 'jiang.call\(.*@<extend\.[0-9]+>::@<overload.score.1>::@<instance' "$work/members.ir"
+"$JIANGC" --dump-sema -o "$work/qualified.ir" test/rebuild/run/extension_namespace.jiang
+test "$(grep -Eo 'jiang.call\(\).*@<extend\.[0-9]+>::@n,' "$work/qualified.ir" |
+    sed 's/^.*@<extend/@<extend/' | sort -u | wc -l)" -eq 4
 "$JIANGC" --dump-core -o "$work/supplied.core" test/rebuild/run/conformance_shadow.jiang
-grep -Fq 'core.func.signature<@extend.1::@n,' "$work/supplied.core"
-grep -Eq 'jiang.member_set.*#jiang.candidates<@Box.*@extend\.0.*@extend\.1' "$work/members.ir"
-"$JIANGC" --function main --dump-resolution -o "$work/init.ir" test/rebuild/run/init_infer_explicit.jiang
-grep -Eq 'jiang.member_set.*#jiang.candidates<@Box.*::@make>' "$work/init.ir"
+for type in Light Heavy; do
+    grep -Eq "core.func.call\(.*@<extend\.[0-9]+>::@n,.*@$type" "$work/supplied.core"
+done
+"$JIANGC" --dump-sema -o "$work/init.ir" test/rebuild/run/init_infer_explicit.jiang
+grep -Eq 'jiang.init\(.*@Box::@make::@<instance.*sindex' "$work/init.ir"
 "$JIANGC" --function main --dump-core -o "$work/members.core" "$members"
 if grep -Eq 'jiang.(resolution|pending|member)' "$work/members.core"; then exit 1; fi
 "$JIANGC" --function choose --dump-core -o "$work/deferred.core" "$deferred"
