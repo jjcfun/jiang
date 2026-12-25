@@ -157,7 +157,7 @@ enum Leave: Copyable, Sendable {
 enum Resume: Copyable, Sendable {
     cleanup(Int index, Int hidden, ir.Block block, Leave action),
     current,
-    evaluation(Int mark, ArgumentContext hint),
+    evaluation(Int mark, ArgumentContext hint, Bool isolated),
     storage(ir.Value slot),
     produced(ir.Value value),
     binding,
@@ -882,8 +882,8 @@ public struct FunctionPass: Copyable, Sendable {
     async params.ConstArg@Issue constant_argument(
         self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests,
         ir.Symbol owner, ir.Type expected, ir.Attribute arg, ir.Location loc, small.SmallVector<Binding>& locals,
-        ir.Attribute declaration, params.ConstArg formal, Fn<Void, ir.RequestObservation>& observe,
-        ir.RequestInput&? wait
+        ir.Attribute declaration, params.ConstArg formal, signatures.Callee callee,
+        Fn<Void, ir.RequestObservation>& observe, ir.RequestInput&? wait
     ) {
         if source.TypeExpr.decode(ctx, arg) is .some(expr) && expr.count == 0 && expr.base is .name(path) {
             _ issue = Issue(location = expr.location(loc.source), code = "const_generic_arg_not_const");
@@ -915,7 +915,7 @@ public struct FunctionPass: Copyable, Sendable {
             // 具名实参保留原类型。收齐后置形参后，由实例校验器比较整个类型。
             _ actual = params.ConstArg.reference(ctx, ctx.dialect(0, "jiang.sema"), sig);
             _ checked = try requests.argument(ctx, resolution, declaration, formal, actual, loc,
-                self.parameterized, observe) catch issue { throw issue; };
+                self.parameterized, callee, observe) catch issue { throw issue; };
             // 域的常量值不能替代声明身份，同型空记录也可能绑定不同的执行器。
             if parametric.owner(ctx, declaration) is .some(callee)
                 && requests.symbols_view().header(callee) is .some(header) && header.method.async_attr != null
@@ -986,7 +986,7 @@ public struct FunctionPass: Copyable, Sendable {
                 }
                 _ value = try self.constant_argument(ctx, resolution, requests, task.state.pending.source(),
                     expected, arg, loc,
-                    locals, declaration, formal, task.observe, wait = task.wait) catch issue { throw issue; };
+                    locals, declaration, formal, target, task.observe, wait = task.wait) catch issue { throw issue; };
                 supplied.set(index, .attribute(value.value));
             }
         }
@@ -3621,12 +3621,10 @@ public struct FunctionPass: Copyable, Sendable {
     @life()
     async scope.Constant@Issue isolate(
         self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests,
-        ir.Body& input, ir.Operation op, ir.Body& out, small.SmallVector<Binding>& locals,
+        ir.Body& input, ir.Operation op, NestedFrame frame!,
         list.ArrayList<ir.Value?>&! values, FunctionTask&! task, Bool permitted, Int mark
     ) {
         _ loc = input.location(op);
-        NestedFrame frame! = if task.state.paused() { task.state.frames.remove_last() }
-            else { self.begin_evaluation(ctx, input, op, out, locals) };
         _ entry = frame.body.block(0);
         _ end = try self.evaluate_block(ctx, resolution, requests, input, op, frame.body$.mut_ref(), entry,
             frame.bindings$.mut_ref(), values, task, frame.scopes$.mut_ref(), permitted, mark) catch issue {
@@ -4654,9 +4652,11 @@ public struct FunctionPass: Copyable, Sendable {
                 nested.implicit_constant = kind == self.syntax.local_constant;
                 // 内层返回只合并本层的出口。等待前已经生成的返回边也必须参与合并。
                 Int mark;
-                if resume is .evaluation(start, hint) {
+                NestedFrame? isolated! = null;
+                if resume is .evaluation(start, hint, separate) {
                     mark = start;
                     nested.hint = hint;
+                    if (separate) { isolated = task.state.frames.remove_last(); }
                 } else {
                     mark = task.state.returns.len();
                     nested.hint = try self.expected_context(ctx, resolution, requests, task, input, op, out,
@@ -4665,24 +4665,33 @@ public struct FunctionPass: Copyable, Sendable {
                             throw task.state.pause(issue, op, block, scope_base, initializer,
                                 lifetime$.mut_ref());
                         };
+                    if (!self.evaluating || nested.implicit_constant) {
+                        _ frame = self.begin_evaluation(ctx, input, op, out, locals);
+                        // 已在求值时，依赖当前帧的初值就地执行。闭合常量仍可独立用作类型实参。
+                        Bool shared! = false;
+                        if (self.evaluating) {
+                            for binding in frame.bindings.slice() {
+                                if (binding.value.unavailable) { shared = true; break; }
+                            }
+                        }
+                        if (!shared) { isolated = frame; }
+                    }
                 }
-                Resume position = .evaluation(mark, nested.hint);
-                // 显式求值块共用外层位置。具名常量仍需独立定义，后续类型可以按需请求它。
-                if (self.evaluating && !nested.implicit_constant) {
-                    _ end = try nested.evaluate_block(ctx, resolution, requests, input, op, out, block,
-                        locals, values, task, scopes, permitted, mark) catch issue {
+                if isolated$.move() is .some(frame) {
+                    _ sig = try nested.isolate(ctx, resolution, requests, input, op,
+                        frame, values, task, permitted, mark) catch issue {
                             throw task.state.ascend(issue, op, block, scope_base,
-                                initializer, lifetime$.mut_ref(), position);
-                        };
-                    path = self.bind_exit(ctx, input, op, out, values, end);
-                } else {
-                    _ sig = try nested.isolate(ctx, resolution, requests, input, op, out,
-                        locals, values, task, permitted, mark) catch issue {
-                            throw task.state.ascend(issue, op, block, scope_base,
-                                initializer, lifetime$.mut_ref(), position);
+                                initializer, lifetime$.mut_ref(), .evaluation(mark, nested.hint, true));
                         };
                     if (kind == self.syntax.local_constant) { initializer = sig; }
                     values.set(input.result(op).index, self.constant_value(ctx, out, block, sig.signature, loc));
+                } else {
+                    _ end = try nested.evaluate_block(ctx, resolution, requests, input, op, out, block,
+                        locals, values, task, scopes, permitted, mark) catch issue {
+                            throw task.state.ascend(issue, op, block, scope_base,
+                                initializer, lifetime$.mut_ref(), .evaluation(mark, nested.hint, false));
+                        };
+                    path = self.bind_exit(ctx, input, op, out, values, end);
                 }
                 continue;
             }
