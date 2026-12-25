@@ -2832,6 +2832,22 @@ struct Counter: Iterator {
 从其他模块引用 `Counter.Element` 时，`Counter` 和实现中的 `associated Element` 都要显式标记为 `public`。
 只在约束中写出等式不会引入同名成员。
 
+关联类型可以引用后面声明的成员。下面的 `Numbers.Pair` 是 `(Int, Int)`。
+
+```jiang
+trait Source {
+    associated Pair;
+    associated Item;
+}
+
+struct Numbers: Source {
+    associated Pair = (Numbers.Item, Numbers.Item);
+    associated Item = Int;
+}
+```
+
+如果把最后一行绑定改成 `associated Item = Numbers.Pair;`，两个类型就会互相依赖，编译器会报告循环。
+
 如果一个实现块同时涉及多个带同名关联类型的 trait，可以用限定形式消歧：
 
 ```c

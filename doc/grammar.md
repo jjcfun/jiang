@@ -501,6 +501,9 @@ field_decl  <- type field_init ("," field_init)* ";"
 field_init  <- name ("=" expr)?
 ```
 
+关联类型的右侧可以使用同一实现中稍后声明的类型路径，例如 `associated Pair = (Numbers.Item, Numbers.Item);`。
+引用关系不能形成循环。
+
 `init` 省略名称时通过 `Type(...)` 构造；提供名称时通过 `Type.name(...)` 构造。
 
 ## enum
