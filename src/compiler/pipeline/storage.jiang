@@ -11,7 +11,7 @@ alias map = import "../support/map.jiang";
 
 public alias Values = map.WyHashMap<Int, ir.Parameter>;
 
-public enum Failure: Copyable { expired, readonly, runtime, allocation, uninitialized, invalid_free, dead }
+public enum Failure: Copyable { expired, readonly, runtime, allocation, limit, uninitialized, invalid_free, dead }
 
 /// 地址低位是只读标志，接下来 31 位索引单元，高 32 位区分同一槽位的不同寿命。
 public const UInt64 null_address = 18446744073709551615;
@@ -62,11 +62,62 @@ public struct Memory: Movable {
 
     map.WyHashMap<Int, UInt64> addresses! = map.WyHashMap<Int, UInt64>();
 
+    // 每次常量求值默认 64 MiB，包含地址、索引、字段池及各调用帧的 SSA 值。
+    public Int limit = 67108864;
+    public Bool exhausted! = false;
+    Int field_bytes! = 0;
+    Int frame_bytes! = 0;
     Int? active! = null;
     Int? free! = null;
 
     public Int retained_bytes(self) {
-        return self.cells.capacity() * Cell$.size() + self.elements.retained_bytes() + self.addresses.retained_bytes();
+        return self.field_bytes + self.frame_bytes + self.cells.capacity() * Cell$.size()
+            + self.elements.retained_bytes() + self.addresses.retained_bytes();
+    }
+
+    /// 预估追加后的容量，与 Vector 从 8 开始翻倍增长的规则一致。
+    Int capacity_after(Int capacity, Int length) {
+        if (length <= capacity) { return capacity; }
+        Int size! = if capacity < 8 { 8 } else { capacity };
+        while size < length { size *= 2; }
+        return size;
+    }
+
+    Bool fits(Self&! self, Int bytes) {
+        if (bytes <= self.limit) { return true; }
+        self.exhausted = true;
+        return false;
+    }
+
+    Bool room(Self&! self, Bool local = false, Int paths = 0, Int symbols = 0) {
+        _ extra = if local && self.free != null { 0 } else { 1 };
+        _ capacity = Self.capacity_after(self.cells.capacity(), self.cells.len() + extra);
+        return self.fits(self.field_bytes + self.frame_bytes + capacity * Cell$.size()
+            + self.elements.reserved_bytes(paths)
+            + self.addresses.reserved_bytes(symbols));
+    }
+
+    public Bool fields_fit(Self&! self, list.ArrayList<UInt64>& fields, Int count) {
+        if (count < 0 || count > self.limit / UInt64$.size()) { self.exhausted = true; return false; }
+        _ capacity = Self.capacity_after(fields.capacity(), fields.len() + count);
+        _ bytes = capacity * UInt64$.size();
+        if (!self.fits(self.retained_bytes() - self.field_bytes + bytes)) { return false; }
+        self.field_bytes = bytes;
+        return true;
+    }
+
+    /// 每帧按正文的 SSA 槽位数一次分配。返回时释放本帧的份额，操作预算不随之恢复。
+    public Bool reserve_frame(Self&! self, Int count) {
+        if ((count < 0) || count > (self.limit - self.retained_bytes()) / UInt64$.size()) {
+            self.exhausted = true;
+            return false;
+        }
+        self.frame_bytes += count * UInt64$.size();
+        return true;
+    }
+
+    public Void release_frame(Self&! self, Int count) {
+        self.frame_bytes -= count * UInt64$.size();
     }
 
     public Int? mark(self) { return self.active; }
@@ -94,7 +145,8 @@ public struct Memory: Movable {
         return index;
     }
 
-    public UInt64 local(Self&! self, ir.Type t, UInt64 bits, Bool initialized) {
+    public UInt64? local(Self&! self, ir.Type t, UInt64 bits, Bool initialized) {
+        if (!self.room(true)) { return null; }
         _ index = self.push(Cell(element = t, bits = bits, initialized = initialized), null);
         return self.raw(index);
     }
@@ -134,6 +186,7 @@ public struct Memory: Movable {
         _ parent = slot(base);
         _ key = Element(root = parent, position = position, projection = true);
         if self.elements.get(key) is .some(old) { return self.raw(old$.get()) | (base & 1); }
+        if (!self.room(self.cells.get(parent).generation != 0, 1)) { return null; }
         _ cell = Cell(element = element, bits = 0, parent = parent, position = position);
         Int index;
         if (self.cells.get(parent).generation == 0) {
@@ -145,10 +198,11 @@ public struct Memory: Movable {
     }
 
     /// 运行期全局只分配符号地址。投影可以继续取址，任何读写都会在根单元处被拒绝。
-    public UInt64 runtime_address(Self&! self, ir.Context& ctx, mem.Global binding, ir.Type t) {
+    public UInt64? runtime_address(Self&! self, ir.Context& ctx, mem.Global binding, ir.Type t) {
         _ symbol = binding.symbol;
         _ writable = binding.writable;
         if self.addresses.get(symbol.index) is .some(raw) { return raw$.get(); }
+        if (!self.room(false, 0, 1)) { return null; }
         _ tag = if writable { UInt64(0) } else { UInt64(1) };
         _ raw = (UInt64(self.cells.len()) << 1) | tag;
         ir.Attribute? linkage = if binding.link != null { binding.attribute(ctx) } else { null };
@@ -158,10 +212,12 @@ public struct Memory: Movable {
     }
 
     /// 函数与数据共享地址空间。函数单元只能恢复签名，不能作为静态数据读写或导出。
-    public UInt64 function_address(Self&! self, ir.Symbol symbol, ir.Attribute signature, ir.Type unit) {
+    public UInt64? function_address(Self&! self, ir.Symbol symbol, ir.Attribute signature, ir.Type unit) {
         if self.addresses.get(symbol.index) is .some(raw) { return raw$.get(); }
+        if (!self.room(false, 0, 1)) { return null; }
         _ raw = (UInt64(self.cells.len()) << 1) | 1;
-        self.cells.add(Cell(element = unit, bits = 0, global = symbol.index, initialized = false, function = signature));
+        self.cells.add(Cell(element = unit, bits = 0, global = symbol.index, initialized = false,
+            function = signature));
         self.addresses.set(symbol.index, raw);
         return raw;
     }
@@ -175,19 +231,22 @@ public struct Memory: Movable {
         UInt64 bits!;
         if mem.byte_data(ctx, symbol) is .some(bytes) {
             guard aggregate.ArrayType.decode(ctx, t) is .some(a) && a.length == bytes.length else { return null; }
+            if (!self.room(false, 0, 1) || !self.fields_fit(fields, bytes.length)) { return null; }
             bits = UInt64(fields.len());
             for byte in bytes { fields.add(UInt64(byte)); }
         } else {
             guard values.get(symbol.index) is .some(data) else { return null; }
-            bits = self.unpack(ctx, t, data$.get(), fields, values);
+            guard self.unpack(ctx, t, data$.get(), fields, values) is .some(value) else { return null; }
+            bits = value;
         }
+        if (!self.room(false, 0, 1)) { return null; }
         _ raw = (UInt64(self.cells.len()) << 1) | 1;
         self.cells.add(Cell(element = t, bits = bits, global = symbol.index));
         self.addresses.set(symbol.index, raw);
         return raw;
     }
 
-    public UInt64 unpack(
+    public UInt64? unpack(
         Self&! self, ir.Context& ctx, ir.Type t, ir.Parameter data, list.ArrayList<UInt64>&! fields,
         Values& values
     ) {
@@ -202,13 +261,15 @@ public struct Memory: Movable {
             return self.function_address(func.symbol(ctx, value)$.some(), value, unit);
         }
         if mem.Relocation.decode(ctx, value) is .some(r) {
-            _ raw = self.address(ctx, r.symbol, r.element, fields, values)$.some();
+            guard self.address(ctx, r.symbol, r.element, fields, values) is .some(raw) else { return null; }
             UInt64 base! = raw;
             for Int i in 0..r.depth(ctx) {
                 _ n = r.position(ctx, i);
                 _ item = aggregate.element(ctx, self.cells.get(slot(base)).element, n)$.some();
-                base = self.project(base, n, item)$.some();
+                guard self.project(base, n, item) is .some(next) else { return null; }
+                base = next;
             }
+            if (!self.fields_fit(fields, 3)) { return null; }
             _ start = fields.len();
             fields.add(base | 1);
             fields.add(r.offset);
@@ -217,7 +278,9 @@ public struct Memory: Movable {
         }
         if aggregate.Variant.decode(ctx, t, value) is .some(v) {
             _ record = aggregate.element(ctx, t, v.index)$.some();
-            _ item = self.unpack(ctx, record, ir.Parameter.attribute(v.payload), fields, values);
+            guard self.unpack(ctx, record, ir.Parameter.attribute(v.payload), fields, values) is .some(item)
+                else { return null; }
+            if (!self.fields_fit(fields, 3)) { return null; }
             _ start = fields.len();
             fields.add(v.tag);
             fields.add(UInt64(v.index));
@@ -225,17 +288,29 @@ public struct Memory: Movable {
             return UInt64(start);
         }
         _ args = ctx.arguments(value);
+        if (!self.fields_fit(fields, args.length - 1)) { return null; }
         _ start = fields.len();
         for Int i in 1..args.length { fields.add(0); }
         for Int i in 1..args.length {
             _ field = aggregate.element(ctx, t, i - 1)$.some();
-            _ child = self.unpack(ctx, field, args[i], fields, values);
+            guard self.unpack(ctx, field, args[i], fields, values) is .some(child) else { return null; }
             fields.set(start + i - 1, child);
         }
         return UInt64(start);
     }
 
-    public UInt64 allocate(Self&! self, ir.Type t, Int count) {
+    public UInt64? box(Self&! self, ir.Type t, UInt64 bits, Bool initialized) {
+        if (!self.room()) { return null; }
+        _ root = self.cells.len();
+        self.cells.add(Cell(element = t, bits = bits, initialized = initialized, heap = true));
+        return UInt64(root) << 1;
+    }
+
+    /// 稀疏分配仍受目标字节数限制。后续按访问量单独核算实际保留的单元和索引。
+    public UInt64? allocate(Self&! self, ir.Type t, Int count, Int stride = 1) {
+        if (count < 0 || stride < 0) { return null; }
+        if (stride > 0 && count > self.limit / stride) { self.exhausted = true; return null; }
+        if (!self.room()) { return null; }
         _ root = self.cells.len();
         self.cells.add(Cell(element = t, bits = 0, initialized = false, heap = true, allocation = root, count = count));
         return UInt64(root) << 1;
@@ -252,10 +327,11 @@ public struct Memory: Movable {
     }
 
     /// 动态序列元素与其内部的字段投影分别索引。释放标记只写在分配根，所有别名都观察同一状态。
-    Int buffer_element(Self&! self, Int root, Int position) {
+    Int? buffer_element(Self&! self, Int root, Int position) {
         if (position == 0) { return root; }
         _ key = Element(root = root, position = position);
         if self.elements.get(key) is .some(value) { return value$.get(); }
+        if (!self.room(false, 1)) { return null; }
         _ index = self.cells.len();
         _ t = self.cells.get(root).element;
         self.cells.add(Cell(element = t, bits = 0, heap = true, initialized = false,
@@ -304,7 +380,8 @@ public struct Memory: Movable {
         Int index;
         if cell.allocation is .some(root) {
             if (delta > self.cells.get(root).count - cell.position) { return null; }
-            index = self.buffer_element(root, cell.position + delta);
+            guard self.buffer_element(root, cell.position + delta) is .some(found) else { return null; }
+            index = found;
         } else {
             guard cell.parent is .some(base)
                 && aggregate.ArrayType.decode(ctx, self.cells.get(base).element) is .some(array)
