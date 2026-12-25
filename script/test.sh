@@ -7,7 +7,7 @@ set -euo pipefail
 # 目录。并行 worker 不直接输出，避免完成顺序改变稳定日志。
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-JIANGC="${JIANGC:-$ROOT_DIR/build/bin/jiangc}"
+export JIANGC="${JIANGC:-$ROOT_DIR/build/bin/jiangc}"
 TEST_ROOT="${TEST_ROOT:-${LANG_CHECK_ROOT:-test/lang}}"
 TEST_WORK_ROOT="${TEST_WORK_ROOT:-$ROOT_DIR/build/test}"
 TEST_KEEP_GOING="${TEST_KEEP_GOING:-0}"
