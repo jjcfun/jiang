@@ -31,7 +31,7 @@
 
 ```mermaid
 flowchart TD
-    S["jiang.source"] -->|ParsePass| F["jiang.syntax"] --> J["jiang.sema"]
+    S["源码"] -->|Parser| F["jiang.syntax · Parsed JIR"] --> J["jiang.sema"]
     J --> M["参数化定义 · core.generic 与其他方言混用"]
     J -->|非泛型检查| D["已检查的具体定义"]
     X["用户定义的语言前端"] --> M
@@ -128,7 +128,7 @@ flowchart TD
 
 | 方言 | 语义 |
 | --- | --- |
-| `jiang.source`、`jiang.syntax` | 源码身份、声明结构、未解析路径和位置。正文不保存源码副本 |
+| `jiang.syntax` | 声明结构、未解析路径和位置。文件根的位置关联源码身份，正文不保存源码副本 |
 | `jiang.sema` | 名称绑定、类型推导、约束、重载选择与求值需求 |
 | `jiang.place`、`jiang.ownership` | 位置及投影、初始化、移动、借用、写回与清理 |
 | `jiang.coroutine` | 任务启动与消费、取消检查点、挂起与恢复的控制流。帧布局由后续转换确定，执行域调度由运行时负责 |

@@ -148,11 +148,11 @@ Jiang 的生产者在读取处登记版本。下表列出典型输入，每次�
 
 [SourceStore](../../src/compiler/source/store.jiang) 管理路径、覆盖内容和修订号。
 [包图](../../src/compiler/pipeline/package_graph.jiang) 逐轮核对清单、依赖与目录边界。
-普通源码和包清单共用 [ParsedFile.request](../../src/compiler/pipeline/parse.jiang)，认领后通过 PassManager.run_on 执行。
+普通源码和包清单共用 [ParsedFile.request](../../src/compiler/pipeline/parse.jiang)，认领后调用同步 Parser。
 两种文法都读取文件的 `source_revision`，用文件身份和入口文法区分 `parsed_file` 请求。
 修订改变时一起撤回读取者。按另一文法解析失败不会撤回同一修订下已经通过的结果。
-任务从 SourceStore 借用当前源码，文件身份取自 `jiang.source.file` 根操作的位置。
-解析成功后原位转换为 `jiang.syntax.file`，通过文件根验证后才能交付。失败时只交付诊断。
+Parser 借用当前源码，直接构造 `jiang.syntax.file` 及其声明，根位置记录文件身份。
+通过 IR 结构验证后再建索引、匹配旧声明。发布时复核请求输入，失败只交付诊断。
 [syntax.File](../../src/compiler/dialect/jiang/syntax/syntax.jiang) 通过文件根持有声明，
 另存修订、隐式导入候选和派生索引。每个文件按模块类别和候选名保留首次出现，声明收集后再检查遮蔽。声明登记仍接收独立构造的输入，暂保留单项验证。
 Token 与词法符号在交付前释放。文件换序整体移动容器，保留文件根和声明身份。
@@ -799,7 +799,7 @@ JIR 由 Jiang 前端方言和适用的 Core 方言共同表达。用同一会话
 [方言关系图](ir-framework.md#方言体系)和[方言分工](ir-framework.md#方言分工)说明从源码到公共 IR 的路径。
 第三方前端的接入与目标选择见[跨语言复用](ir-framework.md#跨语言复用)。
 
-Jiang 用 `jiang.source` 引用 SourceStore 的源码身份。ParsePass 生成带位置的 `jiang.syntax`，
+Jiang Parser 直接生成带位置的 `jiang.syntax`，形成 Parsed JIR。
 后续处理直接读取 IR。所有权检查和构造目标选择须在位置被擦除前完成。
 当前求值器可解释模块候选，运行期下降必须消除这类操作。
 

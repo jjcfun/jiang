@@ -918,9 +918,10 @@ flowchart TD
 在 Jiang 的理想架构中，一条编译流水线可能包含：
 
 ```text
+Parser → Parsed JIR
+               ↓
 PassManager
 │
-├── ParsePass              解析源码
 ├── ResolvePass            名称解析
 ├── TypeCheckPass          类型检查
 ├── OwnershipPass          所有权检查
@@ -3095,12 +3096,9 @@ Jiang 0.7 的多层 IR 可以大致理解为：
 
 ```text
           Jiang 源代码
-               │
+               │ Parser
                ▼
-         jiang.source
-               │ 解析
-               ▼
-         jiang.syntax
+     jiang.syntax (Parsed JIR)
                │ 语义分析
                ▼
     ┌────────────────────┐
