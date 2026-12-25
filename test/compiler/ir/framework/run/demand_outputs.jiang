@@ -21,6 +21,7 @@ alias domains = import "../../../../../src/compiler/support/domains.jiang";
 alias jiang = import "../../../../../src/compiler/dialect/jiang";
 alias convert = import "../../../../../src/compiler/pipeline/convert.jiang";
 alias stages = import "../../../../../src/compiler/pipeline/stages.jiang";
+alias reachability = import "../../../../../src/compiler/pipeline/reachability.jiang";
 alias inputs = import "../../../../../src/compiler/pipeline/inputs.jiang";
 alias packages = import "../../../../../src/compiler/pipeline/package_graph.jiang";
 
@@ -692,7 +693,263 @@ async Void deferred_size() {
     assert(!llvm.contains(" = internal global ") && !llvm.contains(" = internal constant "));
 }
 
+struct CallbackTable: Copyable {
+    ir.Type layout;
+    ir.Attribute entry;
+    ir.Attribute drop;
+}
+
+/// 从已发布的构造操作读出调用和清理入口。两个入口都必须有本次检查的正文。
+CallbackTable? callback_table(convert.Pipeline& p, stages.Functions& functions, ir.Symbol owner) {
+    _ ctx = p.ctx$.ref();
+    _ body = functions.published_function(ctx.shared$.ref(), owner)$.some().body$.ref();
+    for Int i in 1..body.operation_count() {
+        _ op = body.operation(i);
+        if (!p.packed(body, op) || body.input_count(op) != 2) { continue; }
+        guard body.definition(body.input(op, 0)) is .result(a, _) && ctx.prototype(body.name(a)) == p.source.address_of
+            && body.definition(body.input(op, 1)) is .result(b, _) && ctx.prototype(body.name(b)) == p.source.address_of
+            else { continue; }
+        _ entry = body.attrs(a)[0];
+        _ drop = body.attrs(b)[0];
+        assert(functions.published_function(ctx.shared$.ref(), func.symbol(ctx, entry)$.some()) != null);
+        assert(functions.published_function(ctx.shared$.ref(), func.symbol(ctx, drop)$.some()) != null);
+        return CallbackTable(layout = body.type_of(body.result(op)), entry = entry, drop = drop);
+    }
+    return null;
+}
+
+/// 将真实适配器的入口和一个存储引用放在同一初值中，比较直接存放与包进错误联合后的可达集合。
+Void table_references(
+    convert.Pipeline& p, stages.Functions& functions, CallbackTable table, Bool tagged
+) {
+    _ ctx = p.ctx$.ref();
+    _ loc = ir.Location(source = null, start = 0, length = 0);
+    _ storage = ctx.intern_symbol(null, "backing")$.some();
+    _ name = ctx.intern_symbol(null, "methods")$.some();
+    _ loan = p.loan(p.word, false);
+    ir.Type[2] types = [table.layout, loan];
+    _ pair = aggregate.tuple(ctx, types[..]);
+    _ result = if tagged { jiang.error_union(ctx, p.flag, pair, p.flag) } else { pair };
+    ir.Attribute[1] attrs = [p.global_binding(name, result, false)];
+    _ body! = ir.Body.create(ctx, p.globals.global, loc, attrs[..]);
+    ir.Type[0] none = [];
+    _ block = body.add_block(body.region(body.root(), 0), none[..]);
+    _ call = p.function_address(body$.mut_ref(), block, aggregate.element(ctx, table.layout, 0)$.some(),
+        table.entry, loc);
+    _ drop = p.function_address(body$.mut_ref(), block, aggregate.element(ctx, table.layout, 1)$.some(),
+        table.drop, loc);
+    ir.Value[2] entries = [call, drop];
+    _ methods = p.pack(body$.mut_ref(), block, table.layout, entries[..], loc);
+    _ slot = p.address_of(body$.mut_ref(), block, p.global_binding(storage, p.word, false), loc);
+    _ ref_value = p.unary(body$.mut_ref(), block, p.borrow, slot, loan, loc);
+    ir.Value[2] fields = [methods, ref_value];
+    _ packed = p.pack(body$.mut_ref(), block, pair, fields[..], loc);
+    ir.Value[1] value! = [packed];
+    if tagged {
+        _ payload = p.pack(body$.mut_ref(), block, aggregate.alternative(ctx, result, 1)$.some(), value[..], loc);
+        value[0] = p.inject(body$.mut_ref(), block, result, 1, 1, payload, loc);
+    }
+    body.append(ctx, block, p.ret(result), value[..], loc);
+    assert(ir.verify(ctx, body$.ref()) == null && p.to_core.convert(ctx, body$.mut_ref()) == null);
+    assert(ir.verify(ctx, body$.ref()) == null && p.memory.globals.matches(ctx, body$.ref(), p.functions.ret));
+    _ program! = reachability.Program();
+    for Int i in 0..functions.len() {
+        _ item = functions.body_at(i);
+        if (item.name(item.root()) == p.source.func) { program.retain(ctx, item); }
+    }
+    _ index = program.len();
+    assert(program.next() == null);
+    program.add_global(ctx, body);
+    assert(program.next() == index && program.scan(p, index) == null);
+    assert(program.next() == program.definition_index(func.symbol(ctx, table.entry)$.some())$.some());
+    assert(program.next() == program.definition_index(func.symbol(ctx, table.drop)$.some())$.some());
+    assert(program.globals.len() == 1 && program.globals.get(0).symbol == storage);
+    assert(program.next() == null && program.scan(p, index) == null);
+    assert(program.next() == null && program.globals.len() == 1);
+}
+
+/// 所有候选都参与编译期求值。只编辑 main，运行时只保留实际被调用的入口及其清理函数。
+async Void callbacks(Bool raw) {
+    _ p! = convert.Pipeline();
+    _ ops = jiang.FunctionOps.define(p.ctx$.mut_ref());
+    p.ctx.publish_operations();
+    _ pass = p.function_pass(ops);
+    _ q! = jiang.signatures.Requests(cold.target(p$.ref()));
+    _ graph! = packages.Graph();
+    _ loaded! = inputs.FileInputs();
+    _ output! = stages.Publication();
+    _ errors! = diagnostic.DiagnosticStore();
+    ir.RequestObservation? previous! = null;
+    _ prefix! = std.StringBuilder();
+    if raw {
+        prefix.append("alias Callback = RawFn<Int, Int>; ");
+        prefix.append("Int first(Callback raw) { Fn<Int, Int> fn = Fn(raw); fn(1) } ");
+        prefix.append("Int second(Callback raw) { Fn<Int, Int> fn = Fn(raw); fn(2) } ");
+        prefix.append("Int unused(RawFn<Int, Int, Int> raw) { Fn<Int, Int, Int> f = Fn(raw); f(1, 2) } ");
+        prefix.append("@life() Int inc(Int value) { value + 1 } @life() Int add(Int a, Int b) { a + b } ");
+        prefix.append("const Int folded = unused(add) + first(inc) + second(inc); ");
+    } else {
+        prefix.append("Int first() { Int value = 7; Fn<Int> read = { [value] => value }; read() } ");
+        prefix.append("Int second() { Int value = 9; Fn<Int> read = { [value] => value }; read() } ");
+        prefix.append("const Int folded = first() + second(); ");
+    }
+    UInt8[]&[5] adapters = ["0", "first(inc)", "first(inc) + second(inc)", "unused(add)", "0"];
+    UInt8[]&[5] captures = ["0", "first()", "first() + second()", "second()", "0"];
+    Int[5] sums = [8, 10, 13, 11, 8];
+    Int[5] totals = [16, 23, 32, 25, 16];
+    for Int i in 0..5 {
+        _ text! = std.StringBuilder();
+        text.append(prefix.slice());
+        text.append("Int main() { folded + ");
+        text.append(if raw { adapters[i] } else { captures[i] });
+        text.append(" }");
+        _ entry = p.ctx.sources.set_overlay("test/rebuild/fixtures/modules/api.jiang", text.slice());
+        _ count = loaded.refresh(p$.mut_ref(), pass$.ref(), entry, graph$.mut_ref(),
+            q$.mut_ref(), output$.mut_ref(), errors$.mut_ref());
+        assert(count != null && errors.empty() && p.ctx.shared.idle());
+        _ names = q.symbols_view();
+        _ first = names.definition(p.ctx$.ref(), null, "first")$.some();
+        _ second = names.definition(p.ctx$.ref(), null, "second")$.some();
+        _ folded = names.definition(p.ctx$.ref(), null, "folded")$.some();
+        _ version = output.read_check(p$.ref(), first)$.some();
+        if previous is .some(old) { assert(version.same_version(old)); }
+        previous = version;
+        {
+            _ access! = output.exclusive();
+            _ functions = access.value().results$.ref();
+            _ a = callback_table(p$.ref(), functions, first)$.some();
+            _ b = callback_table(p$.ref(), functions, second)$.some();
+            assert(a.layout == b.layout && a.entry != b.entry && a.drop != b.drop);
+            if raw {
+                _ other = names.definition(p.ctx$.ref(), null, "unused")$.some();
+                assert(callback_table(p$.ref(), functions, other)$.some().layout != a.layout);
+                if (i == 0) {
+                    table_references(p$.ref(), functions, a, false);
+                    table_references(p$.ref(), functions, a, true);
+                }
+            }
+        }
+        _ expected = if raw { sums[i] } else { totals[i] };
+        _ llvm = runtime(p$.mut_ref(), q$.ref(), loaded$.ref(), output$.mut_ref(),
+            entry, errors$.mut_ref(), expected);
+        _ ctx = p.ctx$.ref();
+        _ read = ctx.shared.read(data_ir.evaluation_key(ctx, folded, p.word, false))$.some();
+        assert(read.value == data_ir.frozen(ctx, read.key(), .bits(if raw { 8 } else { 16 })));
+        _ active = if i == 2 { 2 } else if i == 0 || i == 4 { 0 } else { 1 };
+        _ additional = if raw && active > 0 { 1 } else { 0 };
+        assert(llvm.split("define internal ", omit_empty = false).length() == 2 + active * 3 + additional);
+        assert(llvm.split("define internal void ", omit_empty = false).length() == 1 + active);
+        assert(!llvm.contains(" = internal constant ") && !llvm.contains(" = internal global "));
+        if raw { assert(llvm.contains("(ptr %v0, i64 %v1, i64 %v2)") == (i == 3)); }
+    }
+}
+
+/// 由常量请求动态分派及析构。只检查 main 时保留无关的错误正文，全包编译时切换运行时调用。
+async Void trait_demand(Bool extension, Bool default_method, Bool generic_owner) {
+    _ prefix! = std.StringBuilder();
+    prefix.append("trait Value { Int value(self); ");
+    if (default_method) { prefix.append("Int twice(self) { self.value() + self.value() } "); }
+    prefix.append("} struct Resource");
+    if (generic_owner) { prefix.append("<T>"); }
+    prefix.append(": ");
+    if (!extension) { prefix.append("Value, "); }
+    prefix.append("Movable { Int*! drops; ");
+    if (generic_owner) { prefix.append("T item; "); }
+    if (!extension) { prefix.append("Int value(self) { answer() } "); }
+    prefix.append("deinit(self) { unsafe { self.drops$.set(self.drops$.get() + 1); } } } ");
+    if (extension) {
+        if (generic_owner) { prefix.append("extend <T> Resource<T>"); } else { prefix.append("extend Resource"); }
+        prefix.append(": Value { Int value(self) { ");
+        if (generic_owner) { prefix.append("T$.size() + answer() - 8"); } else { prefix.append("answer()"); }
+        prefix.append(" } } ");
+    }
+    prefix.append("Int answer() { 42 } Int selected() { Int drops! = 0; { ");
+    prefix.append("Int*! ptr = unsafe { drops$.mut_ptr() }; ");
+    if (generic_owner) {
+        prefix.append("Value.Any^ any = Value$.new(Resource<Int64>(item = 0, drops = ptr)); ");
+    } else {
+        prefix.append("Value.Any^ any = Value$.new(Resource(drops = ptr)); ");
+    }
+    if (default_method) { prefix.append("assert(any.twice() == 84); "); }
+    prefix.append("assert(any.value() == 42); } drops } const Int folded = selected(); ");
+    UInt8[]& path = "test/rebuild/fixtures/modules/api.jiang";
+    {
+        _ p! = convert.Pipeline();
+        _ ops = jiang.FunctionOps.define(p.ctx$.mut_ref());
+        p.ctx.publish_operations();
+        _ q! = jiang.signatures.Requests(cold.target(p$.ref()));
+        _ graph! = packages.Graph();
+        _ loaded! = inputs.FileInputs();
+        _ errors! = diagnostic.DiagnosticStore();
+        _ source! = std.StringBuilder();
+        source.append(prefix.slice());
+        source.append("Int sibling() { true } Int main() { folded }");
+        _ entry = p.ctx.sources.set_overlay(path, source.slice());
+        _ dump! = std.StringBuilder();
+        Bool packed! = false;
+        _ result = loaded.compile(p$.mut_ref(), ops, entry, graph$.mut_ref(), q$.mut_ref(),
+            .core_ir, "main", false, dump$.mut_ref(), errors$.mut_ref(), packed$.mut_ref());
+        assert(result is .delivered && errors.empty() && p.ctx.shared.idle());
+        assert(dump.into_string().contains("bits(1)"));
+        _ names = q.symbols_view();
+        _ ctx = p.ctx$.ref();
+        _ sibling = names.definition(ctx, null, "sibling")$.some();
+        _ answer = names.definition(ctx, null, "answer")$.some();
+        assert(ctx.shared.read(p.resolution.ops.signature_key(ctx, sibling)) == null);
+        assert(ctx.shared.read(p.resolution.ops.body_key(ctx, sibling)) == null);
+        assert(ctx.shared.read(p.resolution.ops.signature_key(ctx, answer)) != null);
+    }
+    _ p! = convert.Pipeline();
+    _ ops = jiang.FunctionOps.define(p.ctx$.mut_ref());
+    p.ctx.publish_operations();
+    p.ctx.measure(p.source.func, .evaluation);
+    _ pass = p.function_pass(ops);
+    _ q! = jiang.signatures.Requests(cold.target(p$.ref()));
+    _ graph! = packages.Graph();
+    _ loaded! = inputs.FileInputs();
+    _ output! = stages.Publication();
+    _ errors! = diagnostic.DiagnosticStore();
+    ir.RequestObservation? previous! = null;
+    for Int i in 0..4 {
+        _ live = i == 2;
+        _ text! = std.StringBuilder();
+        text.append(prefix.slice());
+        UInt8[]& main = if live { "Int main() { folded + selected() }" } else { "Int main() { folded }" };
+        text.append(main);
+        _ entry = p.ctx.sources.set_overlay(path, text.slice());
+        _ count = loaded.refresh(p$.mut_ref(), pass$.ref(), entry, graph$.mut_ref(),
+            q$.mut_ref(), output$.mut_ref(), errors$.mut_ref());
+        assert(count != null && errors.empty() && p.ctx.shared.idle());
+        _ names = q.symbols_view();
+        assert(output.read_check(p$.ref(), names.definition(p.ctx$.ref(), null, "answer")$.some()) != null);
+        _ folded = names.definition(p.ctx$.ref(), null, "folded")$.some();
+        _ key = data_ir.evaluation_key(p.ctx$.ref(), folded, p.word, false);
+        _ current = p.ctx.shared.read(key)$.some();
+        assert(current.value == data_ir.frozen(p.ctx$.ref(), key, .bits(1)));
+        if previous is .some(old) { assert(current.same_version(old)); }
+        previous = current;
+        if (i == 1) {
+            assert(count == 0 && p.ctx.take_work(p.source.func, .evaluation) == 0);
+            continue;
+        }
+        _ llvm = runtime(p$.mut_ref(), q$.ref(), loaded$.ref(), output$.mut_ref(),
+            entry, errors$.mut_ref(), if live { 2 } else { 1 });
+        assert(llvm.split(" = internal constant ", omit_empty = false).length() == if live { 2 } else { 1 });
+        if (live) {
+            UInt8[]& shape = if default_method { "{ i64, ptr, ptr, ptr }" } else { "{ i64, ptr, ptr }" };
+            assert(llvm.contains(shape));
+        } else { assert(llvm.split("define internal ", omit_empty = false).length() == 2); }
+        p.ctx.take_work(p.source.func, .evaluation);
+    }
+}
+
 async Int check() {
+    for Int i in 0..3 {
+        trait_demand(i != 0, false, i == 2);
+        trait_demand(i != 0, true, i == 2);
+    }
+    callbacks(true);
+    callbacks(false);
     deferred_size();
     for Int n in 0..4 {
         local_constants(false, n);
