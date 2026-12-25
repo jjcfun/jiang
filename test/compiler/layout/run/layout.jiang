@@ -1,463 +1,148 @@
-import context = "../../../../src/compiler/context.jiang";
-alias syntax_package = import "../../../../src/compiler/syntax";
-alias ast = syntax_package.ast;
-import sem = "../../../../src/compiler/sema/model.jiang";
-import drop_semantics = "../../../../src/compiler/sema/drop.jiang";
-import layout = "../../../../src/compiler/layout.jiang";
-import database = "../../../../src/compiler/db.jiang";
-import module_graph = "../../../../src/compiler/resolve/module_graph.jiang";
-import qid = "../../../../src/compiler/id.jiang";
-import rdef = "../../../../src/compiler/resolve/def.jiang";
-import resolve = "../../../../src/compiler/resolve/module_resolver.jiang";
-import store = "../../../../src/compiler/resolve/store.jiang";
-import list = "../../../../src/compiler/support/list.jiang";
-import source = "../../../../src/compiler/source.jiang";
-import syntax = "../../../../src/compiler/syntax";
-alias token = syntax_package.token;
-import compilation = "../../../../src/compiler/analysis.jiang";
-import std_io = "../../../../src/compiler/system/io.jiang";
+// compiler-integration
+#doc(module)
+    从正式文件输入读取布局和清理需求。两个目标都重建一次索引，字段的物理偏移由同一源码运行核对。
+#end
 import std;
+alias ir = import "../../../../src/compiler/ir";
+alias aggregate = import "../../../../src/compiler/dialect/core/aggregate";
+alias func = import "../../../../src/compiler/dialect/core/func";
+alias mem = import "../../../../src/compiler/dialect/core/mem";
+alias jiang = import "../../../../src/compiler/dialect/jiang";
+alias jir = import "../../../../src/compiler/pipeline/jir.jiang";
+alias convert = import "../../../../src/compiler/pipeline/convert.jiang";
+alias pipeline = import "../../../../src/compiler/pipeline/pipeline.jiang";
+alias inputs = import "../../../../src/compiler/pipeline/inputs.jiang";
+alias packages = import "../../../../src/compiler/pipeline/package_graph.jiang";
+alias stages = import "../../../../src/compiler/pipeline/stages.jiang";
+alias targets = import "../../../../src/compiler/driver/target.jiang";
+alias diagnostic = import "../../../../src/compiler/diagnostic.jiang";
+alias domains = import "../../../../src/compiler/support/domains.jiang";
+alias string = import "../../../../src/compiler/support/string.jiang";
+alias fs = import "../../../../src/compiler/system/fs.jiang";
 
-public Int run() {
-    check_builtin_int_layout();
-    Int tuple_result = check_tuple_layout_is_structural();
-    if (tuple_result != 0) { return tuple_result; }
-    check_optional_layout_uses_tag_and_payload();
-    check_error_union_layout_uses_tag_and_payloads();
-    check_handle_layout_preserves_kind();
-    check_raw_pointer_builtin_layout();
-    check_slice_layout_uses_pointer_and_length();
-    check_function_type_uses_pointer_layout();
-    Int generic_result = check_generic_struct_layout_uses_concrete_field_type();
-    if (generic_result != 0) { return generic_result; }
-    check_enum_layout_uses_discriminant_scalar();
-    check_payload_enum_layout_uses_tag_and_max_payload();
-    check_struct_padding_and_stride();
-    check_target_config_invalidates_layout_cache();
-    check_drop_category_for_handles_and_aggregates();
-    check_payload_enum_drop_category();
-    check_handle_fields_break_layout_cycle();
+Void measure(jir.Program& view, ir.Type t, Int size, Int alignment) {
+    assert(view.size(t) == size && view.alignment(t) == alignment);
+}
+
+Void structural(jir.Program& view, convert.Pipeline& p, Int bytes) {
+    _ ctx = p.ctx$.ref();
+    measure(view, p.word, bytes, bytes);
+    ir.Type[2] elements = [p.word, p.flag];
+    _ pair = aggregate.tuple(ctx, elements[..]);
+    assert(pair == aggregate.tuple(ctx, elements[..]) && aggregate.identity(ctx, pair) == null);
+    assert(aggregate.tuple_size(ctx, pair) == 2 && view.fields(pair) == null);
+    assert(aggregate.element(ctx, pair, 0) == p.word && aggregate.element(ctx, pair, 1) == p.flag);
+    measure(view, pair, bytes * 2, bytes);
+
+    ir.Type[2] signature = [p.flag, p.word];
+    _ fn = func.pointer(ctx, signature[..]);
+    assert(func.is_pointer(ctx, fn));
+    measure(view, fn, bytes, bytes);
+
+    _ opt = p.optional(p.word);
+    assert(aggregate.sum_storage(ctx, opt) == p.flag && p.optional_element(opt) == p.word);
+    assert(aggregate.tuple_size(ctx, aggregate.alternative(ctx, opt, 0)$.some()) == 0);
+    assert(aggregate.element(ctx, aggregate.alternative(ctx, opt, 1)$.some(), 0) == p.word);
+    measure(view, opt, bytes * 2, bytes);
+    _ result = jiang.error_union(ctx, p.flag, p.word, p.flag);
+    assert(aggregate.sum_storage(ctx, result) == p.flag);
+    (_ success, _ failure) = jiang.error_types(ctx, p.flag, result)$.some();
+    assert(success == p.word && failure == p.flag);
+    measure(view, result, bytes * 2, bytes);
+    assert(!jiang.shapes.needs_cleanup(ctx, view.names(), p.word));
+    assert(jiang.shapes.grouped(ctx, opt) && !jiang.shapes.needs_cleanup(ctx, view.names(), opt));
+}
+
+Void records(jir.Program& view, convert.Pipeline& p, Int bytes) {
+    _ ctx = p.ctx$.ref();
+    _ names = view.names();
+    _ mixed = view.fields(names.container(ctx, 0, "Mixed")$.some())$.some();
+    assert(mixed.count() == 2 && mixed.type_at(ctx, 0) == p.flag && mixed.type_at(ctx, 1) == p.word);
+    measure(view, mixed.subject, bytes * 2, bytes);
+    _ holder = view.fields(names.container(ctx, 0, "Holder")$.some())$.some();
+    _ box = names.container(ctx, 0, "Box")$.some();
+    assert(holder.type_at(ctx, 0) != holder.type_at(ctx, 1));
+    for Int i in 0..2 {
+        _ fields = view.fields(holder.type_at(ctx, i))$.some();
+        assert(aggregate.identity(ctx, fields.subject) == box && fields.count() == 1);
+        assert(string.equal(ctx.attribute_name(fields.member(ctx, 0).name), "value"));
+        assert(fields.type_at(ctx, 0) == (if i == 0 { p.word } else { p.flag }));
+        _ width = if i == 0 { bytes } else { 1 };
+        measure(view, fields.subject, width, width);
+    }
+
+    _ handles = view.fields(names.container(ctx, 0, "Handles")$.some())$.some();
+    _ borrowed = handles.type_at(ctx, 0);
+    _ owned = handles.type_at(ctx, 1);
+    _ raw = handles.type_at(ctx, 2);
+    assert(borrowed != owned && owned != raw && borrowed != raw);
+    assert(p.referent(borrowed) == p.word && mem.boxed(ctx, owned) == p.word);
+    assert(p.pointer(raw)$.some().element == p.word);
+    assert(!jiang.shapes.needs_cleanup(ctx, names, borrowed) && jiang.shapes.needs_cleanup(ctx, names, owned));
+    for Int i in 0..3 { measure(view, handles.type_at(ctx, i), bytes, bytes); }
+    _ ptr = view.fields(names.container(ctx, 0, "PtrBox")$.some())$.some();
+    assert(ptr.count() == 1 && ptr.type_at(ctx, 0) == raw);
+    assert(string.equal(ctx.attribute_name(ptr.member(ctx, 0).name), "ptr"));
+    measure(view, ptr.subject, bytes, bytes);
+    _ slice = view.fields(names.container(ctx, 0, "View")$.some())$.some().type_at(ctx, 0);
+    assert(mem.Slice.decode(ctx, slice)$.some().element == p.word);
+    measure(view, slice, bytes * 2, bytes);
+    _ node = view.fields(names.container(ctx, 0, "Node")$.some())$.some();
+    assert(node.count() == 1 && p.referent(node.type_at(ctx, 0)) == node.subject);
+    assert(!jiang.shapes.needs_cleanup(ctx, names, node.subject));
+    measure(view, node.subject, bytes, bytes);
+}
+
+Void variants(jir.Program& view, convert.Pipeline& p, Int bytes) {
+    _ ctx = p.ctx$.ref();
+    _ names = view.names();
+    _ color = view.cases(names.container(ctx, 0, "Color")$.some())$.some();
+    assert(color.count() == 2 && aggregate.discriminant_type(ctx, color.subject) == p.scalar("Int32")$.some());
+    measure(view, color.subject, 4, 4);
+    _ value = view.cases(names.container(ctx, 0, "Value")$.some())$.some();
+    assert(value.count() == 3 && aggregate.discriminant_type(ctx, value.subject) == p.word);
+    assert(string.equal(ctx.attribute_name(value.member(0).name), "number"));
+    assert(value.type_at(ctx, 0, 0) == p.word && value.type_at(ctx, 1, 0) == p.flag && value.member(2).count() == 0);
+    measure(view, value.subject, bytes * 2, bytes);
+    _ event = view.cases(names.container(ctx, 0, "Event")$.some())$.some();
+    assert(event.count() == 2 && event.member(0).count() == 0 && event.member(1).count() == 1);
+    _ resource = event.type_at(ctx, 1, 0)$.some();
+    assert(jiang.shapes.destructor(ctx, names, resource) != null && jiang.shapes.needs_cleanup(ctx, names, resource));
+    assert(jiang.shapes.grouped(ctx, event.subject) && jiang.shapes.needs_cleanup(ctx, names, event.subject));
+}
+
+async Void check(UInt8[]& triple, Int bytes) {
+    _ parsed = targets.parse(triple);
+    assert(parsed.ok);
+    _ machine = parsed.info.build_target();
+    _ p! = convert.Pipeline(machine = machine);
+    _ ops = jiang.FunctionOps.define(p.ctx$.mut_ref());
+    p.ctx.publish_operations();
+    _ pass = p.function_pass(ops);
+    _ q! = jiang.signatures.Requests(pipeline.target(p$.ref()));
+    _ graph! = packages.Graph(machine = machine);
+    _ loaded! = inputs.FileInputs();
+    _ output! = stages.Publication();
+    _ errors! = diagnostic.DiagnosticStore();
+    _ path = try fs.canonical_path("test/rebuild/run/layout_contract.jiang") catch { assert(false); return; };
+    _ entry = p.ctx.sources.load_path(path[..])$.some();
+    assert(loaded.refresh(p$.mut_ref(), pass$.ref(), entry, graph$.mut_ref(),
+        q$.mut_ref(), output$.mut_ref(), errors$.mut_ref()) != null && errors.empty());
+    for Int round in 0..2 {
+        if (round == 1) { assert(q.rebuild_bindings(p.ctx$.mut_ref(), p.resolution$.mut_ref())); }
+        _ view = loaded.program(p$.ref(), q$.ref())$.some();
+        structural(view$.ref(), p$.ref(), bytes);
+        records(view$.ref(), p$.ref(), bytes);
+        variants(view$.ref(), p$.ref(), bytes);
+    }
+}
+
+async Int run() {
+    check("x86_64-unknown-linux-gnu", 8);
+    check("wasm32-unknown-unknown", 4);
     return 0;
 }
 
-Void check_error_union_layout_uses_tag_and_payloads() {
-    context.CompilerContext ctx! = context.CompilerContext();
-    qid.TypeId error_union = ctx.store.types.error_union_type(
-        ctx.store.types.int_type(),
-        ctx.store.types.bool_type(),
-        token.Span()
-    );
-
-    layout.LayoutId layout_id = database.layout_of_type(ctx.query$.mut_ref(), ctx.store$.ref(), error_union);
-    layout.TypeLayout info = database.type_layout(ctx.query$.ref(), layout_id);
-    assert(info.kind == .aggregate);
-    assert(info.fields.length == 3);
-    assert(info.fields[0].field_type.to_index() == ctx.store.types.bool_type().to_index());
-    assert(info.fields[1].field_type.to_index() == ctx.store.types.int_type().to_index());
-    assert(info.fields[2].field_type.to_index() == ctx.store.types.bool_type().to_index());
-}
-
-Void check_builtin_int_layout() {
-    context.CompilerContext ctx! = context.CompilerContext();
-    layout.LayoutId id = database.layout_of_type(ctx.query$.mut_ref(), ctx.store$.ref(), ctx.store.types.int_type());
-    layout.TypeLayout info = database.type_layout(ctx.query$.ref(), id);
-    assert(info.kind == .scalar);
-    assert(info.size == database.target_layout(ctx.query$.ref()).pointer_size);
-    assert(info.align == database.target_layout(ctx.query$.ref()).int_align);
-}
-
-Int check_tuple_layout_is_structural() {
-    context.CompilerContext ctx! = context.CompilerContext();
-    qid.TypeId first = make_int_bool_tuple(ctx$.ref());
-    qid.TypeId second = make_int_bool_tuple(ctx$.ref());
-
-    layout.LayoutId first_layout = database.layout_of_type(ctx.query$.mut_ref(), ctx.store$.ref(), first);
-    layout.LayoutId second_layout = database.layout_of_type(ctx.query$.mut_ref(), ctx.store$.ref(), second);
-    if (!ctx.store.types.same_type(first, second)) { return 11; }
-
-    layout.TypeLayout info = database.type_layout(ctx.query$.ref(), first_layout);
-    layout.TypeLayout second_info = database.type_layout(ctx.query$.ref(), second_layout);
-    if (info.kind != .aggregate) { return 12; }
-    if (info.fields.length != 2) { return 13; }
-    if (info.fields[0].field_def != null) { return 14; }
-    if (info.fields[0].offset != 0) { return 15; }
-    if (info.fields[1].field_def != null) { return 16; }
-    if (info.fields[1].offset != database.target_layout(ctx.query$.ref()).pointer_size) { return 17; }
-    if (info.size != database.target_layout(ctx.query$.ref()).pointer_size * 2) { return 18; }
-    if (info.stride != info.size) { return 19; }
-    if (second_info.kind != info.kind) { return 20; }
-    if (second_info.size != info.size) { return 21; }
-    if (second_info.align != info.align) { return 22; }
-    if (second_info.stride != info.stride) { return 23; }
-    return 0;
-}
-
-Void check_optional_layout_uses_tag_and_payload() {
-    context.CompilerContext ctx! = context.CompilerContext();
-    qid.TypeId optional_int = ctx.store.types.optional_type(ctx.store.types.int_type(), token.Span());
-
-    layout.LayoutId layout_id = database.layout_of_type(ctx.query$.mut_ref(), ctx.store$.ref(), optional_int);
-    layout.TypeLayout info = database.type_layout(ctx.query$.ref(), layout_id);
-    assert(info.kind == .aggregate);
-    assert(info.fields.length == 2);
-    assert(info.fields[0].field_type.to_index() == ctx.store.types.bool_type().to_index());
-    assert(info.fields[0].offset == 0);
-    assert(info.fields[1].field_type.to_index() == ctx.store.types.int_type().to_index());
-    assert(info.fields[1].offset == database.target_layout(ctx.query$.ref()).pointer_size);
-    assert(info.size == database.target_layout(ctx.query$.ref()).pointer_size * 2);
-}
-
-Void check_handle_layout_preserves_kind() {
-    context.CompilerContext ctx! = context.CompilerContext();
-    qid.TypeId int_type = ctx.store.types.int_type();
-    qid.TypeId ref_type = ctx.store.types.reference_type(int_type, token.Span());
-    qid.TypeId owner_type = ctx.store.types.owner_pointer_type(int_type, token.Span());
-    qid.TypeId raw_type = ctx.store.types.raw_pointer_type(int_type, token.Span());
-
-    layout.LayoutId ref_layout_id = database.layout_of_type(ctx.query$.mut_ref(), ctx.store$.ref(), ref_type);
-    layout.LayoutId owner_layout_id = database.layout_of_type(ctx.query$.mut_ref(), ctx.store$.ref(), owner_type);
-    layout.LayoutId raw_layout_id = database.layout_of_type(ctx.query$.mut_ref(), ctx.store$.ref(), raw_type);
-    layout.TypeLayout ref_layout = database.type_layout(ctx.query$.ref(), ref_layout_id);
-    assert(ref_layout.kind == .scalar);
-    assert(ref_layout.size == database.target_layout(ctx.query$.ref()).pointer_size);
-    assert(ref_layout.align == database.target_layout(ctx.query$.ref()).pointer_align);
-    assert(ref_layout_id.to_index() != owner_layout_id.to_index());
-    assert(owner_layout_id.to_index() != raw_layout_id.to_index());
-}
-
-Void check_raw_pointer_builtin_layout() {
-    context.CompilerContext ctx! = context.CompilerContext();
-    module_graph.ModuleGraph^ graph = lower_text_to_model(
-        ctx$.mut_ref(),
-        "layout_raw_pointer",
-        "struct PtrBox { Int* ptr; } PtrBox box;"
-    );
-    assert(compilation.check_model_package(ctx$.mut_ref(), graph$.ref()));
-
-    qid.DefId box_def = find_named_def(ctx$.ref(), graph.root_module, "PtrBox", .struct_def);
-    qid.DefId ptr_def = find_member_def(ctx$.ref(), box_def, "ptr", .field_def);
-    qid.TypeId box_type = ctx.store.types.named_type(box_def, token.Span());
-    layout.LayoutId box_layout = database.layout_of_type(
-        ctx.query$.mut_ref(), ctx.store$.ref(), box_type
-    );
-    layout.TypeLayout info = database.type_layout(ctx.query$.ref(), box_layout);
-    assert(info.kind == .aggregate);
-    assert(info.fields.length == 1);
-    assert(info.fields[0].field_def$.some().to_index() == ptr_def.to_index());
-    assert(info.fields[0].offset == 0);
-    qid.TypeId ptr_type = info.fields[0].field_type;
-    layout.LayoutId ptr_layout_id = database.layout_of_type(
-        ctx.query$.mut_ref(), ctx.store$.ref(), ptr_type
-    );
-    layout.TypeLayout ptr_layout = database.type_layout(ctx.query$.ref(), ptr_layout_id);
-    assert(ptr_layout.kind == .scalar);
-    assert(ptr_layout.size == database.target_layout(ctx.query$.ref()).pointer_size);
-}
-
-Void check_slice_layout_uses_pointer_and_length() {
-    context.CompilerContext ctx! = context.CompilerContext();
-    qid.TypeId slice_type = ctx.store.types.slice_type(ctx.store.types.int_type(), token.Span());
-
-    layout.LayoutId slice_layout_id = database.layout_of_type(ctx.query$.mut_ref(), ctx.store$.ref(), slice_type);
-    layout.TypeLayout info = database.type_layout(ctx.query$.ref(), slice_layout_id);
-    assert(info.kind == .aggregate);
-    assert(info.fields.length == 2);
-    assert(info.fields[0].offset == 0);
-    assert(info.fields[1].field_type.to_index() == ctx.store.types.uint_type().to_index());
-    assert(info.fields[1].offset == database.target_layout(ctx.query$.ref()).pointer_size);
-    assert(info.size == database.target_layout(ctx.query$.ref()).pointer_size * 2);
-}
-
-Void check_function_type_uses_pointer_layout() {
-    context.CompilerContext ctx! = context.CompilerContext();
-    list.ArrayList<qid.TypeId> params! = list.ArrayList<qid.TypeId>(1);
-    params.add(ctx.store.types.int_type());
-    qid.TypeId function_type = ctx.store.types.function_type(params$.move(), ctx.store.types.bool_type(), token.Span());
-
-    layout.LayoutId id = database.layout_of_type(ctx.query$.mut_ref(), ctx.store$.ref(), function_type);
-    layout.TypeLayout info = database.type_layout(ctx.query$.ref(), id);
-    assert(info.kind == .function_pointer);
-    assert(info.size == database.target_layout(ctx.query$.ref()).pointer_size);
-    assert(info.align == database.target_layout(ctx.query$.ref()).pointer_align);
-}
-
-qid.TypeId make_int_bool_tuple(context.CompilerContext& ctx) {
-    list.ArrayList<qid.TypeId> items! = list.ArrayList<qid.TypeId>(2);
-    items.add(ctx.store.types.int_type());
-    items.add(ctx.store.types.bool_type());
-    return ctx.store.types.tuple_type(items$.move(), token.Span());
-}
-
-Int check_generic_struct_layout_uses_concrete_field_type() {
-    context.CompilerContext ctx! = context.CompilerContext();
-    module_graph.ModuleGraph^ graph = lower_text_to_model(
-        ctx$.mut_ref(),
-        "layout_generic_struct",
-        "@region(a) struct Box<T> { @life(a) T value; } Box<Int> boxed;"
-    );
-    if (!compilation.check_model_package(ctx$.mut_ref(), graph$.ref())) {
-        if (ctx.store.diagnostics.len() > 0) {
-            std_io.stderr().write_all(ctx.store.diagnostics.get(0).code.text());
-        }
-        return 31;
-    }
-
-    qid.DefId box_def = find_named_def(ctx$.ref(), graph.root_module, "Box", .struct_def);
-    qid.DefId value_def = find_member_def(ctx$.ref(), box_def, "value", .field_def);
-    qid.TypeId box_int = named_with_one_arg(ctx$.ref(), box_def, ctx.store.types.int_type());
-    qid.TypeId box_bool = named_with_one_arg(ctx$.ref(), box_def, ctx.store.types.bool_type());
-
-    layout.LayoutId int_layout_id = database.layout_of_type(ctx.query$.mut_ref(), ctx.store$.ref(), box_int);
-    layout.LayoutId bool_layout_id = database.layout_of_type(ctx.query$.mut_ref(), ctx.store$.ref(), box_bool);
-    if (int_layout_id.to_index() == bool_layout_id.to_index()) { return 32; }
-
-    layout.TypeLayout int_layout = database.type_layout(ctx.query$.ref(), int_layout_id);
-    if (int_layout.kind != .aggregate) { return 33; }
-    if (int_layout.fields.length != 1) { return 34; }
-    guard int_layout.fields[0].field_def is .some(field_def) else {
-        return 35;
-    }
-    if (field_def.to_index() != value_def.to_index()) { return 36; }
-    if (int_layout.fields[0].field_type.to_index() != ctx.store.types.int_type().to_index()) { return 37; }
-    if (int_layout.fields[0].offset != 0) { return 38; }
-    return 0;
-}
-
-Void check_enum_layout_uses_discriminant_scalar() {
-    context.CompilerContext ctx! = context.CompilerContext();
-    module_graph.ModuleGraph^ graph = lower_text_to_model(
-        ctx$.mut_ref(),
-        "layout_enum",
-        "enum Color { red, blue } Color color;"
-    );
-    assert(compilation.check_model_package(ctx$.mut_ref(), graph$.ref()));
-
-    qid.DefId enum_def = find_named_def(ctx$.ref(), graph.root_module, "Color", .enum_def);
-    qid.TypeId enum_type = ctx.store.types.named_type(enum_def, token.Span());
-    layout.LayoutId enum_layout = database.layout_of_type(
-        ctx.query$.mut_ref(), ctx.store$.ref(), enum_type
-    );
-    layout.LayoutId underlying_layout = database.layout_of_type(
-        ctx.query$.mut_ref(), ctx.store$.ref(), ctx.store.types.int32_type()
-    );
-    layout.TypeLayout info = database.type_layout(ctx.query$.ref(), enum_layout);
-    layout.TypeLayout underlying = database.type_layout(ctx.query$.ref(), underlying_layout);
-    assert(info.kind == .scalar);
-    assert(info.size == underlying.size);
-    assert(info.align == underlying.align);
-}
-
-Void check_payload_enum_layout_uses_tag_and_max_payload() {
-    context.CompilerContext ctx! = context.CompilerContext();
-    module_graph.ModuleGraph^ graph = lower_text_to_model(
-        ctx$.mut_ref(),
-        "layout_payload_enum",
-        "enum Value { number(Int), flag(Bool), none } Value value;"
-    );
-    assert(compilation.check_model_package(ctx$.mut_ref(), graph$.ref()));
-
-    qid.DefId enum_def = find_named_def(ctx$.ref(), graph.root_module, "Value", .enum_def);
-    qid.DefId number_def = find_member_def(ctx$.ref(), enum_def, "number", .enum_case_def);
-    qid.TypeId enum_type = ctx.store.types.named_type(enum_def, token.Span());
-    layout.LayoutId enum_layout = database.layout_of_type(
-        ctx.query$.mut_ref(), ctx.store$.ref(), enum_type
-    );
-    layout.TypeLayout info = database.type_layout(ctx.query$.ref(), enum_layout);
-    assert(info.kind == .aggregate);
-    assert(info.fields.length == 4);
-    assert(info.fields[0].field_def == null);
-    assert(info.fields[0].field_type.to_index() == ctx.store.types.int_type().to_index());
-    assert(info.fields[0].offset == 0);
-    assert(info.fields[1].field_def$.some().to_index() == number_def.to_index());
-    assert(info.fields[1].offset == database.target_layout(ctx.query$.ref()).pointer_size);
-    assert(info.size == database.target_layout(ctx.query$.ref()).pointer_size * 2);
-}
-
-Void check_struct_padding_and_stride() {
-    context.CompilerContext ctx! = context.CompilerContext();
-    module_graph.ModuleGraph^ graph = lower_text_to_model(
-        ctx$.mut_ref(),
-        "layout_padding",
-        "struct Mixed { Bool flag; Int value; } Mixed mixed;"
-    );
-    assert(compilation.check_model_package(ctx$.mut_ref(), graph$.ref()));
-
-    qid.DefId mixed_def = find_named_def(ctx$.ref(), graph.root_module, "Mixed", .struct_def);
-    qid.DefId value_def = find_member_def(ctx$.ref(), mixed_def, "value", .field_def);
-    qid.TypeId mixed_type = ctx.store.types.named_type(mixed_def, token.Span());
-    layout.LayoutId mixed_layout = database.layout_of_type(
-        ctx.query$.mut_ref(), ctx.store$.ref(), mixed_type
-    );
-    layout.TypeLayout info = database.type_layout(ctx.query$.ref(), mixed_layout);
-    assert(info.kind == .aggregate);
-    assert(info.fields.length == 2);
-    assert(info.fields[1].field_def$.some().to_index() == value_def.to_index());
-    assert(info.fields[1].offset == database.target_layout(ctx.query$.ref()).pointer_size);
-    assert(info.align == database.target_layout(ctx.query$.ref()).int_align);
-    assert(info.size == database.target_layout(ctx.query$.ref()).pointer_size * 2);
-    assert(info.stride == info.size);
-}
-
-Void check_target_config_invalidates_layout_cache() {
-    context.CompilerContext ctx! = context.CompilerContext();
-    layout.LayoutId default_id = database.layout_of_type(
-        ctx.query$.mut_ref(), ctx.store$.ref(), ctx.store.types.int_type()
-    );
-    layout.TypeLayout default_layout = database.type_layout(ctx.query$.ref(), default_id);
-    assert(default_layout.size == 8);
-
-    layout.TargetLayout target! = layout.TargetLayout();
-    target.pointer_size = 4;
-    target.pointer_align = 4;
-    target.int_align = 4;
-    target.float_align = 4;
-    target.aggregate_align = 4;
-    ctx.query.layout.set_target(target);
-
-    layout.LayoutId target_id = database.layout_of_type(
-        ctx.query$.mut_ref(), ctx.store$.ref(), ctx.store.types.int_type()
-    );
-    layout.TypeLayout target_layout = database.type_layout(ctx.query$.ref(), target_id);
-    assert(target_layout.size == 4);
-    assert(target_layout.align == 4);
-}
-
-Void check_drop_category_for_handles_and_aggregates() {
-    context.CompilerContext ctx! = context.CompilerContext();
-    qid.TypeId int_type = ctx.store.types.int_type();
-    qid.TypeId owner_type = ctx.store.types.owner_pointer_type(int_type, token.Span());
-    qid.TypeId ref_type = ctx.store.types.reference_type(int_type, token.Span());
-    qid.TypeId optional_int = ctx.store.types.optional_type(int_type, token.Span());
-
-    assert(database.drop_category_of_type(ctx.query$.mut_ref(), ctx.store$.ref(), int_type) == .no_drop);
-    assert(database.drop_category_of_type(ctx.query$.mut_ref(), ctx.store$.ref(), ref_type) == .no_drop);
-    assert(database.drop_category_of_type(ctx.query$.mut_ref(), ctx.store$.ref(), optional_int) == .trivial_drop);
-    assert(database.drop_category_of_type(ctx.query$.mut_ref(), ctx.store$.ref(), owner_type) == .recursive_drop);
-}
-
-Void check_payload_enum_drop_category() {
-    context.CompilerContext ctx! = context.CompilerContext();
-    module_graph.ModuleGraph^ graph = lower_text_to_model(
-        ctx$.mut_ref(),
-        "layout_payload_enum_drop",
-        "struct Resource: Movable { deinit(self) {} } enum Value: Movable { none, one(Resource), } Value value;"
-    );
-    assert(compilation.check_model_package(ctx$.mut_ref(), graph$.ref()));
-
-    qid.DefId value_def = find_named_def(ctx$.ref(), graph.root_module, "Value", .enum_def);
-    qid.TypeId value_type = ctx.store.types.named_type(value_def, token.Span());
-    layout.LayoutId value_layout = database.layout_of_type(
-        ctx.query$.mut_ref(), ctx.store$.ref(), value_type
-    );
-    layout.TypeLayout info = database.type_layout(ctx.query$.ref(), value_layout);
-    assert(info.fields.length == 3);
-    assert(database.drop_category_of_type(
-        ctx.query$.mut_ref(), ctx.store$.ref(), info.fields[2].field_type
-    ) == .custom_drop);
-    assert(database.drop_category_of_type(
-        ctx.query$.mut_ref(), ctx.store$.ref(), value_type
-    ) == .custom_drop);
-    drop_semantics.DropQuery drop_query = drop_semantics.DropQuery(ctx.store$.ref());
-    assert(drop_query.type_may_need_runtime_drop(ctx.query.layout$.mut_ref(), value_type));
-}
-
-Void check_handle_fields_break_layout_cycle() {
-    context.CompilerContext ctx! = context.CompilerContext();
-    module_graph.ModuleGraph^ graph = lower_text_to_model(
-        ctx$.mut_ref(),
-        "layout_handle_cycle",
-        "@region(a) struct Node { @life(a) Node& next; } Node node;"
-    );
-    assert(compilation.check_model_package(ctx$.mut_ref(), graph$.ref()));
-
-    qid.DefId node_def = find_named_def(ctx$.ref(), graph.root_module, "Node", .struct_def);
-    qid.TypeId node_type = ctx.store.types.named_type(node_def, token.Span());
-    layout.LayoutId node_layout = database.layout_of_type(
-        ctx.query$.mut_ref(), ctx.store$.ref(), node_type
-    );
-    layout.TypeLayout info = database.type_layout(ctx.query$.ref(), node_layout);
-    assert(!database.layout_has_errors(ctx.query$.ref()));
-    assert(info.kind == .aggregate);
-    assert(info.fields.length == 1);
-    assert(info.size == database.target_layout(ctx.query$.ref()).pointer_size);
-    assert(database.drop_category_of_type(ctx.query$.mut_ref(), ctx.store$.ref(), node_type) == .trivial_drop);
-}
-
-qid.TypeId named_with_one_arg(context.CompilerContext& ctx, qid.DefId def_id, qid.TypeId arg) {
-    list.ArrayList<qid.TypeId> args! = list.ArrayList<qid.TypeId>(1);
-    args.add(arg);
-    return ctx.store.types.named_type_with_args(def_id, args$.move(), token.Span());
-}
-
-module_graph.ModuleGraph^ lower_text_to_model(context.CompilerContext&! ctx, UInt8[]& name, UInt8[]& text) {
-    source.SourceId source_id = ctx.store.sources.intern_virtual(name, text);
-    syntax.SyntaxResult parsed! = syntax.parse_source(ctx, text, source_id);
-    if (parsed.has_errors()) {
-        std_io.stderr().write_all(name);
-        assert(false);
-    }
-    resolve.ModuleResolver resolver! = resolve.ModuleResolver(compilation.evaluate_source_expression);
-    module_graph.ModuleGraph^ graph = resolver.build_module_graph(ctx, parsed.take_unit());
-    if (!graph.ok) {
-        std_io.stderr().write_all(name);
-        assert(false);
-    }
-    if (!resolver.lower_module_graph_to_model(ctx, graph$.ref())) {
-        std_io.stderr().write_all(name);
-        assert(false);
-    }
-    return graph$.move();
-}
-
-qid.DefId find_named_def(
-    context.CompilerContext& ctx,
-    qid.ModuleId module_id,
-    UInt8[]& name,
-    rdef.DefKind kind
-) {
-    sem.Def& module_model = get_module_model(ctx, module_id);
-    guard ctx.store.symbols.find(name) is .some(symbol) else {
-        assert(false);
-        return ctx.store.resolve.modules.get(module_id).def_id;
-    }
-    Int index! = 0;
-    while (index < module_model.members.len()) {
-        qid.DefId def_id = module_model.members.get(index);
-        rdef.DefRecord def_record = ctx.store.defs.get(def_id);
-        if (def_record.kind == kind && def_record.name.symbol == symbol) {
-            return def_id;
-        }
-        index = index + 1;
-    }
-    assert(false);
-    return ctx.store.resolve.modules.get(module_id).def_id;
-}
-
-qid.DefId find_member_def(
-    context.CompilerContext& ctx,
-    qid.DefId owner_def,
-    UInt8[]& name,
-    rdef.DefKind kind
-) {
-    sem.Def& owner_model = ctx.store.model.def_ref(owner_def);
-    guard ctx.store.symbols.find(name) is .some(symbol) else {
-        assert(false);
-        return owner_def;
-    }
-    Int index! = 0;
-    while (index < owner_model.members.len()) {
-        qid.DefId def_id = owner_model.members.get(index);
-        rdef.DefRecord def_record = ctx.store.defs.get(def_id);
-        if (def_record.kind == kind && def_record.name.symbol == symbol) {
-            return def_id;
-        }
-        index = index + 1;
-    }
-    assert(false);
-    return owner_def;
-}
-
-sem.Def& get_module_model(context.CompilerContext& ctx, qid.ModuleId module_id) {
-    store.ModuleRecord& module = ctx.store.resolve.modules.ref_at(module_id);
-    return ctx.store.model.def_ref(module.def_id);
+Int main() {
+    return coroutine.sync(domains.coordinator) { run() };
 }
