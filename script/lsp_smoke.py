@@ -827,7 +827,7 @@ def check_compiler_source_definitions(binary):
     sources = root / "src/compiler/ir/sources.jiang"
     cases = [
         ("diagnostic.DiagnosticStore& store", "DiagnosticStore", diagnostics, "public struct DiagnosticStore"),
-        ("ir.SourceManager&! sources", "SourceManager", sources, "public struct SourceManager"),
+        ("ir.SourceManager& sources", "SourceManager", sources, "public struct SourceManager"),
         ("sources.entry(source_id)", "entry", sources, "public source.SourceInfo entry"),
         ("sources.ensure_source(source_id)", "ensure_source", sources, "public Bool ensure_source"),
     ]
