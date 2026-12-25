@@ -1585,6 +1585,14 @@ sed -n '/^jiang\.sema\.func(/,$p' "$jir" | cmp - "$work/read.body"
 if "$JIANGC" --function absent --dump-sema-all "$bound" > "$work/absent.jir" 2>"$work/absent.err"; then exit 1; fi
 grep -qx unknown_function "$work/absent.err"
 test ! -s "$work/absent.jir"
+# 模块路径和显式别名经同一条重载链选择公开项。只交付 main，声明图仍保留私有族首。
+overloads="$work/overload-module.jir"
+"$JIANGC" --function main --dump-sema-all -o "$overloads" test/rebuild/run/overload_module.jiang
+grep -Eq 'binding<@read, 0, -1, @[^,]+::@read,' "$overloads"
+grep -Eq 'function_header.*binding<@[^,]+::@read, .*<overload[.]read[.]1>' "$overloads"
+if grep -Eq 'declared.*signature<@[^,]+::@read,' "$overloads"; then exit 1; fi
+test "$(grep -c '^jiang.sema.func(' "$overloads")" -eq 1
+test "$(grep -Ec 'jiang[.]sema[.]call.*signature<@[^,]+::@<overload[.]read[.]1>,' "$overloads")" -eq 2
 # 泛型实参可以依赖外层形参，已检查的调用必须有目标签名。歧义时不交付部分 JIR。
 typed="$work/typed-call.jir"
 "$JIANGC" --dump-sema-all -o "$typed" test/rebuild/run/typed_call_boundary.jiang
@@ -1602,6 +1610,18 @@ grep -Fq 'jiang.sema.func(' "$work/main-only.jir"
 if "$JIANGC" --dump-sema-all "$unresolved" > "$work/unresolved.jir" 2>"$work/unresolved.err"; then exit 1; fi
 grep -qx unresolved_value "$work/unresolved.err"
 test ! -s "$work/unresolved.jir"
+# 独立解析图入口在转换前重建索引。比较带完整符号的事实并保留重数，忽略并行提交顺序。
+for case_name in bound_paths overload_module typed_call_boundary; do
+  input="test/rebuild/run/$case_name.jiang"
+  "$JIANGC" --dump-resolution -o "$work/$case_name.rebuilt" "$input"
+  "$JIANGC" --dump-sema-all -o "$work/$case_name.all" "$input"
+  sed -n '/^jiang[.]sema[.]resolution()/,/^}/p' "$work/$case_name.all" > "$work/$case_name.graph"
+  for variant in rebuilt graph; do
+    grep -E '^[ ]+jiang[.]sema[.](declared|entry|obligation|implements)\(' "$work/$case_name.$variant" |
+      LC_ALL=C sort > "$work/$case_name.$variant.facts"
+  done
+  cmp "$work/$case_name.rebuilt.facts" "$work/$case_name.graph.facts"
+done
 # 同一会话内比较源码与嵌套 DSL。只归一化根符号，调用目标、实例身份和操作数必须一致。
 roles=test/rebuild/run/language_equivalence
 "$JIANGC" --dump-sema -o "$work/roles.sema" "$roles"

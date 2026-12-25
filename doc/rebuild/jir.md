@@ -336,7 +336,8 @@ Bool 族首，下一项公开。解析图含两份 declared，main 的两个 cal
 
 目前 [FileInputs](../../src/compiler/pipeline/inputs.jiang) 接受一组文件和包输入，
 [Publication](../../src/compiler/pipeline/stages.jiang) 记录组和正文的有效版本。
-调用方还要保证声明请求与管线来自同一次收集。独立传入这些参数的接口本身无法证明这个前提。
+[程序视图](../../src/compiler/pipeline/jir.jiang)只接受已完成收集且与当前解析图配对的声明。
+这能防止混用两次编译的结果。交付前还要核对源码、包选择和正文版本，才能确认结果仍然有效。
 程序读取尚未覆盖完整的字段、枚举、Trait、文档与目标布局查询。
 检查凭据、模板复核条件和清理前正文的寿命仍由原发布与实例化流程管理。
 
