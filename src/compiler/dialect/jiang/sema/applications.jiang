@@ -1182,9 +1182,15 @@ public struct Bindings: Movable {
 
 /// 记录布局直接使用的初值。调用实参可能仅出现在实例键内，不出现在调用的输入输出类型中。
 struct LayoutInputs: Movable {
-    public list.ArrayList<ir.Attribute> signatures! = list.ArrayList<ir.Attribute>();
+    map.WyHashMap<Int, ir.Attribute>& locals;
+    public list.ArrayList<params.ConstArg> operands! = list.ArrayList<params.ConstArg>();
     public list.ArrayList<ir.Type> arrays! = list.ArrayList<ir.Type>();
     map.WyHashMap<Int, Bool> visited! = map.WyHashMap<Int, Bool>();
+
+    // 形参绑定后可能才知道初值。只记录布局用到的操作数，不强制闭合纯转发的值。
+    Void require(Self&! self, ir.Context& ctx, params.ConstArg value) {
+        if (value.symbol(ctx) != null || value.initializer(ctx) != null) { self.operands.add(value); }
+    }
 
     Void include(Self&! self, ir.Context& ctx, ir.Type t) {
         if (self.visited.has(t.index)) { return; }
@@ -1194,8 +1200,19 @@ struct LayoutInputs: Movable {
         }
         if params.DependentArray.decode(ctx, t) is .some(shape) {
             self.arrays.add(t);
-            if shape.count.initializer(ctx) is .some(sig) { self.signatures.add(sig); }
-            if shape.sentinel is .some(tail) && tail.initializer(ctx) is .some(sig) { self.signatures.add(sig); }
+            self.require(ctx, shape.count);
+            if shape.sentinel is .some(tail) { self.require(ctx, tail); }
+            return;
+        }
+        // 切片类型只保存哨兵的符号。还原局部初值或形参后与数组共用同一条布局依赖。
+        _ owned = mem.Slice.owned(ctx, t);
+        _ slice = if owned != null { owned } else { mem.Slice.decode(ctx, t) };
+        guard slice is .some(view) && view.sentinel is .some(tail) && tail is .symbol_ref(key) else { return; }
+        _ d = ctx.dialect(0, "jiang.sema");
+        if self.locals.get(key.index) is .some(sig) {
+            self.operands.add(params.ConstArg.reference(ctx, d, sig$.get()));
+        } else {
+            self.operands.add(params.ConstArg.parameter(ctx, d, key, view.element));
         }
     }
 
@@ -1210,7 +1227,7 @@ struct LayoutInputs: Movable {
                 if params.ConstArg.decode(ctx, arg) is .some(value)
                     && value.initializer(ctx) is .some(sig) && func.symbol(ctx, sig) is .some(local)
                     && ctx.scope(local) == owner {
-                    self.signatures.add(sig);
+                    self.operands.add(value);
                 }
             }
         }
@@ -1222,7 +1239,7 @@ public struct Definitions: Movable {
     map.WyHashMap<Int, list.ArrayList<Int>> regions! = map.WyHashMap<Int, list.ArrayList<Int>>();
     map.WyHashMap<Int, ir.Attribute> local_symbols! = map.WyHashMap<Int, ir.Attribute>();
 
-    map.WyHashMap<Int, list.ArrayList<ir.Attribute>> inputs! = map.WyHashMap<Int, list.ArrayList<ir.Attribute>>();
+    map.WyHashMap<Int, list.ArrayList<params.ConstArg>> inputs! = map.WyHashMap<Int, list.ArrayList<params.ConstArg>>();
     map.WyHashMap<Int, list.ArrayList<ir.Type>> arrays! = map.WyHashMap<Int, list.ArrayList<ir.Type>>();
     map.WyHashMap<Int, ir.Parameter> answers! = map.WyHashMap<Int, ir.Parameter>();
 
@@ -1241,27 +1258,18 @@ public struct Definitions: Movable {
         for item in facts.defaults.slice() { definition.defaults.add(item); }
         for loop in facts.loops.slice() { definition.contiguous.loops.add(loop); }
         definition.collect_borrows(ctx, facts.borrows.slice(), borrow, deref, storage);
-        _ inputs! = LayoutInputs();
+        _ inputs! = LayoutInputs(locals = self.local_symbols$.ref());
         inputs.collect(ctx, definition$.ref());
-        // 局部哨兵和常量形参共用符号表示，只有局部求值区域需要等待实例的答复。
-        if (self.local_symbols.len() != 0) {
-            for t in definition.dependencies.referencing_types() {
-                _ owned = mem.Slice.owned(ctx, t);
-                _ slice = if owned != null { owned } else { mem.Slice.decode(ctx, t) };
-                if slice is .some(view) && view.sentinel is .some(tail) && tail is .symbol_ref(key)
-                    && self.local_symbols.get(key.index) is .some(sig) {
-                    inputs.signatures.add(sig$.get());
-                }
-            }
-        }
-        if (!inputs.signatures.empty()) { self.inputs.set(self.items.len(), inputs.signatures$.move()); }
+        if (!inputs.operands.empty()) { self.inputs.set(self.items.len(), inputs.operands$.move()); }
         if (!inputs.arrays.empty()) { self.arrays.set(self.items.len(), inputs.arrays$.move()); }
         self.items.add(definition);
     }
 
     public Bool empty(self) { return self.items.empty(); }
 
-    public Bool needs_preparation(self) { return self.regions.len() != 0 || self.arrays.len() != 0; }
+    public Bool needs_preparation(self) {
+        return self.regions.len() != 0 || self.arrays.len() != 0 || self.inputs.len() != 0;
+    }
 
     map.WyHashMap<Int, Int> indices! = map.WyHashMap<Int, Int>();
     list.ArrayList<specialization.Definition> items! = list.ArrayList<specialization.Definition>();
@@ -1385,6 +1393,16 @@ public struct Definitions: Movable {
             contract = func.contract(ctx, original), asynchronous = func.async_effect(ctx, original));
     }
 
+    /// 模板内部声明的初值随实例派生，调用方传入的常量保持原来的求值身份。
+    ir.Symbol? input_symbol(ir.Context& ctx, ir.Symbol instance, params.ConstArg input) {
+        if input.initializer(ctx) is .some(sig) {
+            return Self.local_symbol(ctx, instance, func.symbol(ctx, sig)$.some());
+        }
+        _ binding = generics.Instance(application = parametric.Application.from_symbol(ctx, instance)$.some());
+        guard binding.resolve_constant(ctx, input).initializer(ctx) is .some(sig) else { return null; }
+        return func.symbol(ctx, sig);
+    }
+
     /// 嵌套调用的实参也可能引用当前模板的局部初值。发现依赖和物化调用必须使用相同的替换。
     Void replacements(
         self, ir.Context& ctx, shapes.Table& layouts, ir.Symbol instance, generics.Instance binding, Int index,
@@ -1393,14 +1411,16 @@ public struct Definitions: Movable {
         binding.replacements(ctx, items);
         if self.inputs.get(index) is .some(inputs) {
             _ d = ctx.dialect(0, "jiang.sema");
-            for sig in inputs.slice() {
-                _ source = func.symbol(ctx, sig)$.some();
-                _ symbol = Self.local_symbol(ctx, instance, source);
-                guard self.answers.get(symbol.index) is .some(answer) else { continue; }
-                _ result = func.component(ctx, Self.local_signature(ctx, layouts, instance, sig, binding), 0)$.some();
-                if params.ConstArg.from_data(ctx, d, result, answer$.get()) is .some(arg) {
-                    items.append(.attribute(params.ConstArg.reference(ctx, d, sig).value, arg.value));
-                    _ formal = params.ConstArg.parameter(ctx, d, source, func.component(ctx, sig, 0)$.some());
+            for input in inputs.slice() {
+                guard Self.input_symbol(ctx, instance, input) is .some(symbol)
+                    && self.answers.get(symbol.index) is .some(answer) else { continue; }
+                _ result = if input.initializer(ctx) is .some(sig) {
+                    func.component(ctx, Self.local_signature(ctx, layouts, instance, sig, binding), 0)$.some()
+                } else { binding.resolve_constant(ctx, input).t };
+                guard params.ConstArg.from_data(ctx, d, result, answer$.get()) is .some(arg) else { continue; }
+                items.append(.attribute(input.value, arg.value));
+                if input.initializer(ctx) is .some(sig) {
+                    _ formal = params.ConstArg.parameter(ctx, d, func.symbol(ctx, sig)$.some(), input.t);
                     items.append(.attribute(formal.value, arg.value));
                 }
             }
@@ -1486,8 +1506,8 @@ public struct Definitions: Movable {
             index = parent;
         }
         if self.inputs.get(index) is .some(inputs) {
-            for sig in inputs.slice() {
-                if (!read(Self.local_symbol(ctx, instance, func.symbol(ctx, sig)$.some()))) { return null; }
+            for input in inputs.slice() {
+                if Self.input_symbol(ctx, instance, input) is .some(key) && !read(key) { return null; }
             }
         }
         _ body = self.get(index).body$.ref();
@@ -1498,9 +1518,8 @@ public struct Definitions: Movable {
     public ir.Symbol? waiting(self, ir.Context& ctx, ir.Attribute target, Int index) {
         guard self.inputs.get(index) is .some(inputs) else { return null; }
         _ instance = func.symbol(ctx, target)$.some();
-        for sig in inputs.slice() {
-            _ symbol = Self.local_symbol(ctx, instance, func.symbol(ctx, sig)$.some());
-            if (!self.answers.has(symbol.index)) { return symbol; }
+        for input in inputs.slice() {
+            if Self.input_symbol(ctx, instance, input) is .some(key) && !self.answers.has(key.index) { return key; }
         }
         return null;
     }
@@ -1573,9 +1592,9 @@ public struct Definitions: Movable {
             for item in tests.slice() { args.add(.attribute(item.key(ctx))); }
         }
         if self.inputs.get(index) is .some(inputs) {
-            for sig in inputs.slice() {
-                _ local = Self.local_symbol(ctx, symbol, func.symbol(ctx, sig)$.some());
-                guard self.answers.get(local.index) is .some(value) else { return null; }
+            for input in inputs.slice() {
+                guard Self.input_symbol(ctx, symbol, input) is .some(key) else { continue; }
+                guard self.answers.get(key.index) is .some(value) else { return null; }
                 args.add(value$.get());
             }
         }
