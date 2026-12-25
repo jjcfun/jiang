@@ -3,6 +3,8 @@
 #end
 
 import ir;
+import std;
+alias objects = import "./objects.jiang";
 import coroutines;
 alias assembly = import "./assembly.jiang";
 alias checks = import "./generic_checks.jiang";
@@ -349,6 +351,8 @@ public struct FunctionState: Movable, Sendable {
     }
 
     list.ArrayList<flow.Exit> returns! = list.ArrayList<flow.Exit>();
+    list.ArrayList<(ir.Symbol, ir.Type, ir.Symbol)> tables! = list.ArrayList<(ir.Symbol, ir.Type, ir.Symbol)>();
+    map.WyHashMap<Int, ir.Symbol> protocols! = map.WyHashMap<Int, ir.Symbol>();
     public list.ArrayList<NestedFunction> definitions! = list.ArrayList<NestedFunction>();
 }
 
@@ -2116,6 +2120,8 @@ public struct FunctionPass: Copyable, Sendable {
                 catch issue { throw issue; };
             return ArgumentContext(expected = t, inferred_length = expr.inferred_length(ctx));
         }
+        // 对象构造接受任意满足约束的具体类型，不用普通重载查找反推操作数。
+        if task.state.protocols.has(user.index) { return ArgumentContext(); }
         guard self.syntax.arguments(ctx, input, user) is .some(args) else { return ArgumentContext(); }
         if self.builtin_name(ctx, requests, input, user, locals, args) is .some(name) {
             _ text = ctx.attribute_name(name);
@@ -2509,7 +2515,7 @@ public struct FunctionPass: Copyable, Sendable {
         self, ir.Context& ctx, signatures.Requests& requests, ir.Body& input, ir.Operation op,
         ir.Body&! out, ir.Block block, list.ArrayList<ir.Value?>& values, Bool permitted,
         source.Arguments syntax_args, ir.Value value, ir.Type pointer,
-        FunctionTask&! task, ir.Value?&! temporary
+        FunctionTask&! task, ir.Value?&! temporary, ir.Value? receiver = null
     ) {
         _ loc = input.location(op);
         if self.check_boundary(ctx, requests, pointer, loc) is .some(issue) { throw issue; }
@@ -2520,8 +2526,10 @@ public struct FunctionPass: Copyable, Sendable {
             throw Issue(location = loc, code = "unsafe_call_requires_unsafe_context");
         }
         _ count = func.arity(ctx, pointer);
-        _ offset = if ctx.prototype(input.name(op)) == self.syntax.invoke_value { 1 } else { 0 };
-        if (input.input_count(op) != count + offset || syntax_args.has_named
+        _ offset = if ctx.prototype(input.name(op)) == self.syntax.invoke_value
+            || receiver != null && ctx.prototype(input.name(op)) == self.syntax.invoke_member { 1 } else { 0 };
+        _ first = if receiver != null { 1 } else { 0 };
+        if (input.input_count(op) != count + offset - first || syntax_args.has_named
             || syntax_args.type_arguments != null) {
             throw Issue(location = loc, code = "call_arity_mismatch");
         }
@@ -2587,9 +2595,13 @@ public struct FunctionPass: Copyable, Sendable {
             args.add(callee);
             types.add(pointer);
         }
-        for Int i in 0..count {
+        if receiver is .some(handle) {
+            args.add(handle);
+            types.add(out.type_of(handle));
+        }
+        for Int i in first..count {
             _ t = func.component(ctx, pointer, i + 1)$.some();
-            _ arg = try self.argument(ctx, requests, input, input.input(op, i + offset),
+            _ arg = try self.argument(ctx, requests, input, input.input(op, i + offset - first),
                 out, block, values, t, loc, task)
                 catch issue { throw issue; };
             args.add(arg);
@@ -3636,6 +3648,286 @@ public struct FunctionPass: Copyable, Sendable {
         _ pack = ctx.specialize(self.access.constructors.pack, inputs[..], output[..]);
         _ op = body.append(ctx, block, pack, args[..], loc);
         return body.result(op);
+    }
+
+    ir.Value? object_borrow(
+        self, ir.Context& ctx, signatures.Requests& requests, ir.Body&! out, ir.Block block, ir.Value slot,
+        ir.Type element, Bool write, ir.Location loc
+    ) {
+        guard objects.View.decode(ctx, element) is .some(view) && view.owned else { return null; }
+        _ t = objects.view(ctx, view.protocol, write);
+        requests.layouts().ensure(ctx, t);
+        _ box = self.access.project(ctx, out, block, slot, 0, loc);
+        _ table = self.access.project(ctx, out, block, slot, 1, loc);
+        _ storage = self.access.pointee(ctx, out, block, box, mem.opaque(ctx, view.protocol), loc);
+        _ loan = self.access.shared(ctx, out, block, storage, aggregate.element(ctx, t, 0)$.some(), loc);
+        _ methods = self.access.read(ctx, out, block, table, loc);
+        return self.pair(ctx, out, block, t, loan, methods, loc);
+    }
+
+    /// 方法可以与接收者分开传递。恢复擦除的借用前，先验证方法与接收者的具体类型相同。
+    ir.Attribute object_adapter(
+        self, ir.Context& ctx, ir.OperationName function, ir.Symbol table, objects.Slot slot,
+        ir.Type base, ir.Location loc, FunctionTask&! task
+    ) {
+        _ label! = std.StringBuilder();
+        label.append(ctx.symbol_name(table));
+        label.append("<adapter.");
+        label.append(slot.requirement.index);
+        label.append(">");
+        _ symbol = objects.adapter(ctx, table, label.slice());
+        _ pointer = slot.pointer;
+        _ types! = list.ArrayList<ir.Type>();
+        for Int i in 0..func.arity(ctx, pointer) { types.add(func.component(ctx, pointer, i + 1)$.some()); }
+        _ result = func.component(ctx, pointer, 0)$.some();
+        _ sig = func.signature(ctx, symbol, result, types.slice(), func.requires_unsafe(ctx, pointer),
+            contract = func.contract(ctx, pointer), asynchronous = func.async_effect(ctx, pointer));
+        ir.Attribute[1] attrs = [sig];
+        _ body! = ir.Body.create(ctx, function, loc, attrs[..]);
+        _ region = body.region(body.root(), 0);
+        _ entry = body.add_block(region, types.slice());
+        _ receiver = body.argument(entry, 0);
+        _ handle = self.access.extract(ctx, body$.mut_ref(), entry, receiver, 0, loc);
+        _ actual = self.access.extract(ctx, body$.mut_ref(), entry, receiver, 1, loc);
+        _ expected = parametric.layout_query(ctx, body$.mut_ref(), entry, self.word, base, "type_identity", loc);
+        ir.Value[2] tags = [actual, expected];
+        _ valid = self.numbers.compare_values(ctx, body$.mut_ref(), entry, tags[..], .eq, loc);
+        _ start = control.require(ctx, body$.mut_ref(), entry, valid, loc, self.branches.cond_br,
+            self.numbers.trap, .invalid_cast);
+        _ target = slot.target$.some();
+        _ concrete = func.component(ctx, target, 1)$.some();
+        types.set(0, concrete);
+        _ args! = list.ArrayList<ir.Value>();
+        args.add(self.access.unary(ctx, body$.mut_ref(), start, self.retype, handle, concrete, loc));
+        for Int i in 1..types.len() { args.add(body.argument(entry, i)); }
+        ir.Type[1] results = [result];
+        ir.Attribute[1] method = [target];
+        _ call = ctx.specialize(self.call, types.slice(), results[..]);
+        _ op = body.append(ctx, start, call, args.slice(), loc, method[..]);
+        _ value = body.result(op);
+        self.emit_return(ctx, body$.mut_ref(), start, result, value, loc);
+        task.state.definitions.add(NestedFunction(initializer = false, body = body,
+            scopes = list.ArrayList<place.Scope>()));
+        return sig;
+    }
+
+    /// 擦除的拥有者只在析构入口还原一次。具体盒的字段和释放顺序交给普通作用域清理。
+    ir.Attribute object_drop(
+        self, ir.Context& ctx, ir.OperationName function, ir.Symbol table, ir.Symbol parent,
+        ir.Type base, ir.Location loc, FunctionTask&! task
+    ) {
+        _ label! = std.StringBuilder();
+        label.append(ctx.symbol_name(table));
+        label.append("<drop>");
+        _ symbol = objects.adapter(ctx, table, label.slice());
+        _ pointer = objects.drop_pointer(ctx, parent);
+        ir.Type[1] types = [func.component(ctx, pointer, 1)$.some()];
+        _ sig = func.signature(ctx, symbol, self.unit_type, types[..]);
+        ir.Attribute[1] attrs = [sig];
+        _ body! = ir.Body.create(ctx, function, loc, attrs[..]);
+        _ region = body.region(body.root(), 0);
+        _ entry = body.add_block(region, types[..]);
+        _ arg = body.argument(entry, 0);
+        _ handle = self.access.unary(ctx, body$.mut_ref(), entry, self.retype, arg, mem.box_type(ctx, base), loc);
+        _ scopes! = list.ArrayList<place.Scope>();
+        self.discard(ctx, body$.mut_ref(), entry, handle, loc, scopes$.mut_ref(), 0);
+        _ value = self.empty_value(ctx, body$.mut_ref(), entry, loc);
+        self.emit_return(ctx, body$.mut_ref(), entry, self.unit_type, value, loc);
+        task.state.definitions.add(NestedFunction(initializer = false, body = body, scopes = scopes));
+        return sig;
+    }
+
+    /// 视图可以离开创建者栈帧。表与其他只读常量共用静态存储和求值流程。
+    ir.Value object_methods(
+        self, ir.Context& ctx, ir.Body&! out, ir.Block block, ir.Operation op, FunctionTask&! task,
+        objects.Table& table, ir.Type base, ir.Type erased, ir.Location loc, ir.Symbol owner
+    ) {
+        _ layout = table.layout(ctx, self.word, owner);
+        _ symbol = self.object_table_symbol(ctx, out.name(out.root()), op, task, table, base, layout, loc, owner);
+        _ slot = self.builtin.static_slot(ctx, self.access, out, block, symbol, layout, loc);
+        _ t = mem.Pointer(element = layout, writable = false).type_of(ctx);
+        _ pointer = self.access.unary(ctx, out, block, self.access.memory.pointer, slot, t, loc);
+        return self.access.unary(ctx, out, block, self.access.memory.view, pointer, erased, loc);
+    }
+
+    /// 同一函数内相同 Trait 和实现只生成一份表。泛型实例仍按各自的类型绑定重定位。
+    ir.Symbol object_table_symbol(
+        self, ir.Context& ctx, ir.OperationName function, ir.Operation op, FunctionTask&! task,
+        objects.Table& table, ir.Type base, ir.Type layout, ir.Location loc, ir.Symbol owner
+    ) {
+        for entry in task.state.tables.slice() {
+            if (entry[0] == owner && entry[1] == base) { return entry[2]; }
+        }
+        _ symbol = signatures.Requests.nested_symbol(ctx, task.state.pending.source(), op, "<vtable.");
+        ir.Type[0] none = [];
+        ir.Attribute[1] attrs = [func.signature(ctx, symbol, layout, none[..])];
+        _ body! = ir.Body.create(ctx, function, loc, attrs[..]);
+        _ region = body.region(body.root(), 0);
+        _ entry = body.add_block(region, none[..]);
+        _ types! = list.ArrayList<ir.Type>();
+        _ fields! = list.ArrayList<ir.Value>();
+        types.add(self.word);
+        fields.add(parametric.layout_query(ctx, body$.mut_ref(), entry, self.word, base, "type_identity", loc));
+        for slot in table.slots.slice() {
+            _ sig = self.object_adapter(ctx, function, symbol, slot, base, loc, task);
+            fields.add(self.emit_address(ctx, body$.mut_ref(), entry, sig, loc));
+            types.add(slot.pointer);
+        }
+        _ drop = self.object_drop(ctx, function, symbol, owner, base, loc, task);
+        fields.add(self.emit_address(ctx, body$.mut_ref(), entry, drop, loc));
+        types.add(objects.drop_pointer(ctx, owner));
+        ir.Type[1] results = [layout];
+        _ pack = ctx.specialize(self.access.constructors.pack, types.slice(), results[..]);
+        _ def = body.append(ctx, entry, pack, fields.slice(), loc);
+        _ value = body.result(def);
+        self.emit_return(ctx, body$.mut_ref(), entry, layout, value, loc);
+        task.state.definitions.add(NestedFunction(initializer = true, body = body,
+            scopes = list.ArrayList<place.Scope>()));
+        task.state.tables.add((owner, base, symbol));
+        return symbol;
+    }
+
+    @life()
+    async ir.Value@Issue object_view(
+        self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests, FunctionTask&! task,
+        ir.Body&! out, ir.Block block, ir.Operation op, ir.Symbol parent, ir.Value value, UInt8[]& label,
+        ir.Location loc
+    ) {
+        _ write = string.equal(label, "mut_ref");
+        _ owned = string.equal(label, "new");
+        _ storage = self.access.element(ctx, out, value);
+        ir.Type? referent! = null;
+        if (!owned && storage == null) { referent = loan_types.referent(ctx, out.type_of(value)); }
+        ir.Type base = storage ?? (referent ?? out.type_of(value));
+        _ table = try requests.object_table(ctx, resolution, task.state.pending.source(), parent, self.word, base,
+            loc, task.state.pending.batch$.mut_ref(), task.observe, task.wait) catch issue { throw issue; };
+        _ t = objects.view(ctx, parent, write, owned);
+        requests.layouts().ensure(ctx, t);
+        _ target = aggregate.element(ctx, t, 0)$.some();
+        ir.Value handle;
+        if (owned) {
+            _ contents = self.access.read(ctx, out, block, value, loc);
+            handle = self.access.unary(ctx, out, block, self.access.heap.alloc, contents, mem.box_type(ctx, base), loc);
+        } else {
+            _ loan = loan_types.loan_type(ctx, loan_types.dialect(ctx), base, write);
+            if referent != null {
+                if (write && loan_types.writable(ctx, out.type_of(value)) != true) {
+                    throw Issue(location = loc, code = "immutable_borrow_source");
+                }
+                handle = self.access.adapt(ctx, out, block, value, loan, loc);
+            } else {
+                guard storage != null else { throw Issue(location = loc, code = "borrow_requires_place"); }
+                handle = self.access.shared(ctx, out, block, value, loan, loc);
+            }
+        }
+        _ erased = self.access.unary(ctx, out, block, self.retype, handle, target, loc);
+        _ methods = self.object_methods(ctx, out, block, op, task, table$.ref(), base,
+            aggregate.element(ctx, t, 1)$.some(), loc, parent);
+        return self.pair(ctx, out, block, t, erased, methods, loc);
+    }
+
+    /// 从只读表中提取具体类型标识和方法地址。按值取出的方法也走相同的槽位解析。
+    @life()
+    async ir.Value?@Issue object_member(
+        self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests, FunctionTask&! task,
+        ir.Body& input, ir.Operation op, ir.Body&! out, ir.Block block, small.SmallVector<Binding>& locals,
+        list.ArrayList<ir.Value?>& values, ir.Value root, ir.Attribute label, source.Arguments? call,
+        Bool permitted, ir.Value?&! owner
+    ) {
+        _ raw = self.access.element(ctx, out, root) ?? out.type_of(root);
+        _ t = loan_types.referent(ctx, raw) ?? raw;
+        guard objects.View.decode(ctx, t) is .some(view) else { return null; }
+        _ loc = input.location(op);
+        _ table = try requests.object_table(ctx, resolution, task.state.pending.source(), view.protocol,
+            self.word, null, loc, task.state.pending.batch$.mut_ref(), task.observe, task.wait)
+            catch issue { throw issue; };
+        _ receiver_only = call == null && string.equal(ctx.attribute_name(label), "receiver");
+        _ offset = if ctx.prototype(input.name(op)) == self.syntax.invoke_member { 1 } else { 0 };
+        Int selected! = -1;
+        if (!receiver_only) {
+            for Int i in 0..table.slots.len() {
+                _ candidate = table.slots.get(i);
+                if (candidate.name != label) { continue; }
+                if (call != null && func.arity(ctx, candidate.pointer) != input.input_count(op) - offset + 1) {
+                    continue;
+                }
+                if (selected >= 0) { throw Issue(location = loc, code = "ambiguous_call_overload"); }
+                selected = i;
+            }
+            if (selected < 0) { throw Issue(location = loc, code = "unresolved_member"); }
+        }
+        _ write = !receiver_only && table.slots.get(selected).writable;
+        _ source = if t == raw { root } else {
+            _ handle = self.access.read(ctx, out, block, root, loc);
+            self.access.address(ctx, out, block, handle, t, loc)
+        };
+        if (write && !view.writable && !(view.owned && self.writable(ctx, requests, out, source, locals))) {
+            throw Issue(location = loc, code = "immutable_borrow_source");
+        }
+        _ slot = self.access.arrays.storage(ctx, out, block, source, t, loc);
+        if (view.owned && out.type_of(source) == t) { owner$.set(slot); }
+        _ methods = self.access.project(ctx, out, block, slot, 1, loc);
+        _ address = self.access.read(ctx, out, block, methods, loc);
+        _ layout = table.layout(ctx, self.word, view.protocol);
+        _ pointer = mem.Pointer(element = layout, writable = false).type_of(ctx);
+        _ typed = self.access.unary(ctx, out, block, self.access.memory.view, address, pointer, loc);
+        _ entries = self.access.unary(ctx, out, block, self.access.memory.read, typed, layout, loc);
+        ir.Value? method! = null;
+        if (!receiver_only) {
+            _ value = self.access.extract(ctx, out, block, entries, selected + 1, loc);
+            if (call == null) { return value; }
+            method = value;
+        }
+        _ tag = self.access.extract(ctx, out, block, entries, 0, loc);
+        _ receiver = objects.view(ctx, view.protocol, write, identity = self.word);
+        _ loan = aggregate.element(ctx, receiver, 0)$.some();
+        _ field = self.access.project(ctx, out, block, slot, 0, loc);
+        ir.Value handle;
+        if (view.owned) {
+            _ base = self.access.pointee(ctx, out, block, field, mem.opaque(ctx, view.protocol), loc);
+            handle = self.access.shared(ctx, out, block, base, loan, loc);
+        } else {
+            _ item = self.access.read(ctx, out, block, field, loc);
+            handle = self.access.adapt(ctx, out, block, item, loan, loc);
+        }
+        _ arg = self.pair(ctx, out, block, receiver, handle, tag, loc);
+        if (receiver_only) { return arg; }
+        ir.Value? temporary! = null;
+        return try self.indirect(ctx, requests, input, op, out, block, values, permitted, call$.some(),
+            method$.some(), table.slots.get(selected).pointer, task, temporary$.mut_ref(), arg)
+            catch issue { throw issue; };
+    }
+
+    @life()
+    async ir.Value?@Issue object_call(
+        self, ir.Context& ctx, members.Resolution& resolution, signatures.Requests& requests, FunctionTask&! task,
+        ir.Body& input, ir.Operation op, ir.Body&! out, ir.Block block, small.SmallVector<Binding>& locals,
+        list.ArrayList<ir.Value?>& values, source.Arguments args, Bool permitted, ir.Value?&! owner
+    ) {
+        _ attrs = input.attrs(op);
+        ir.Value root;
+        if ctx.prototype(input.name(op)) == self.syntax.invoke_member {
+            guard values.get(input.input(op, 0).index) is .some(value) else { return null; }
+            root = value;
+        } else {
+            guard ctx.prototype(input.name(op)) == self.syntax.invoke && args.path_length >= 2
+                && Binding.find(ctx, locals.slice(), ctx.attribute_name(attrs[0]), 0) is .some(index)
+                && !locals.get(index).value.unavailable else { return null; }
+            _ value = locals.get(index).value.value;
+            _ fields = attrs[1..(args.path_length - 1)];
+            ir.Type raw! = self.access.element(ctx, out, value) ?? out.type_of(value);
+            for field in fields {
+                _ base = mem.boxed(ctx, raw) ?? (loan_types.referent(ctx, raw) ?? raw);
+                _ position = try requests.field(ctx, base, field, input.location(op), false)
+                    catch { return null; };
+                guard aggregate.element(ctx, base, position) is .some(child) else { return null; }
+                raw = child;
+            }
+            if (objects.View.decode(ctx, loan_types.referent(ctx, raw) ?? raw) == null) { return null; }
+            root = self.receiver_slot(ctx, requests, out, block, value, fields, input.location(op));
+        }
+        return try self.object_member(ctx, resolution, requests, task, input, op, out, block, locals,
+            values, root, attrs[args.path_length - 1], args, permitted, owner) catch issue { throw issue; };
     }
 
     /// 栈环境由创建者持有。无捕获时借用函数表作为空环境。
@@ -5041,6 +5333,10 @@ public struct FunctionPass: Copyable, Sendable {
                 if out.definition(slot) is .result(def, _) && ctx.prototype(out.name(def)) == self.access.deref {
                     write = loan_types.writable(ctx, out.type_of(out.input(def, 0))) == true;
                 }
+                if self.object_borrow(ctx, requests, out, block, slot, element, write, loc) is .some(child) {
+                    values.set(input.result(op).index, child);
+                    continue;
+                }
                 _ t = loan_types.loan_type(ctx, ctx.signature(self.access.borrow).dialect, element, write);
                 result = self.access.unary(ctx, out, block, self.access.borrow, slot, t, loc);
                 // 显式借用直接生成可调用视图，推导绑定和有类型标注的绑定保持一致。
@@ -5233,6 +5529,7 @@ public struct FunctionPass: Copyable, Sendable {
                     // 合法的类型级内建操作已有独立语法节点。其余操作应在操作名处报告错误。
                     if input.first_use(input.result(op)) is .some(edge) && input.use_at(edge).position == 0
                         && ctx.prototype(input.name(input.use_at(edge).user)) == self.syntax.intrinsic
+                        && !objects.constructor(ctx.attribute_name(input.attrs(input.use_at(edge).user)[0]))
                         && requests.builtin_type(ctx, attrs[0]) && !requests.has_value(ctx, attrs[0], loc) {
                         throw Issue(location = input.location(input.use_at(edge).user),
                             code = "unsupported_implicit_operation");
@@ -5255,6 +5552,25 @@ public struct FunctionPass: Copyable, Sendable {
                     _ scope = task.state.pending.source();
                     if (path.len() > 1 && !task.record_path(ctx, resolution, requests, loc, path.slice())) {
                         throw Issue(location = loc, code = "stale_function");
+                    }
+                    if input.first_use(input.result(end)) is .some(edge) && input.use_at(edge).position == 0
+                        && ctx.prototype(input.name(input.use_at(edge).user)) == self.syntax.intrinsic
+                        && !requests.has_value(ctx, attrs[0], loc) {
+                        _ call = input.use_at(edge).user;
+                        _ label = ctx.attribute_name(input.attrs(call)[0]);
+                        if (string.equal(label, "vtable")) {
+                            throw Issue(location = input.location(call), code = "unsupported_implicit_operation");
+                        }
+                        if (objects.constructor(label) && input.input_count(call) == 2) {
+                            _ protocol = try requests.object_protocol(ctx, resolution, path.slice(), loc, task.observe)
+                                catch issue {
+                                    throw task.state.pause(issue, op, block, scope_base, initializer,
+                                        lifetime$.mut_ref());
+                                };
+                            task.state.protocols.set(call.index, protocol);
+                            cursor = input.next(end);
+                            continue;
+                        }
                     }
                     _ target = try requests.member_value(ctx, resolution, path.slice(), input.location(end),
                         scope, task.observe, wait = task.wait)
@@ -5335,6 +5651,17 @@ public struct FunctionPass: Copyable, Sendable {
                     values, locals.get(index).value) catch issue {
                         throw task.state.pause(issue, op, block, scope_base, initializer,
                             lifetime$.mut_ref());
+                    };
+            } else if ctx.prototype(kind) == self.syntax.intrinsic
+                && task.state.protocols.get(op.index) is .some(parent) {
+                _ protocol = parent$.get();
+                guard self.syntax.arguments(ctx, input, op) is .some(args) && args.type_arguments == null
+                    && !args.has_named && values.get(input.input(op, 1).index) is .some(item) else {
+                    throw Issue(location = loc, code = "unsupported_intrinsic");
+                }
+                result = try self.object_view(ctx, resolution, requests, task, out, block, op,
+                    protocol, item, ctx.attribute_name(attrs[0]), loc) catch issue {
+                        throw task.state.pause(issue, op, block, scope_base, initializer, lifetime$.mut_ref());
                     };
             } else if (ctx.prototype(kind) == self.syntax.intrinsic) {
                 guard input.input_count(op) == 1 && self.syntax.arguments(ctx, input, op) is .some(args)
@@ -5452,6 +5779,12 @@ public struct FunctionPass: Copyable, Sendable {
                 }
                 ir.Value? receiver! = null;
                 _ start = out.operation_count();
+                if (operation == null) {
+                    operation = try self.object_call(ctx, resolution, requests, task, input, op, out, block,
+                        locals, values, args, permitted, receiver$.mut_ref()) catch issue {
+                            throw task.state.pause(issue, op, block, scope_base, initializer, lifetime$.mut_ref());
+                        };
+                }
                 _ pointer = try self.indirect_target(ctx, input, op, out, locals, values, args)
                     catch issue { throw issue; };
                 if operation is .some(value) { result = value; }
@@ -5580,6 +5913,17 @@ public struct FunctionPass: Copyable, Sendable {
                     _ value = values.get(input.input(op, 0).index)$.some();
                     _ raw = self.access.element(ctx, out, value) ?? out.type_of(value);
                     _ base = loan_types.referent(ctx, raw) ?? raw;
+                    if objects.View.decode(ctx, base) != null {
+                        ir.Value? owner! = null;
+                        _ extracted = try self.object_member(ctx, resolution, requests, task, input, op,
+                            out, block, locals, values, value, attrs[0], null, permitted, owner$.mut_ref())
+                            catch issue {
+                                throw task.state.pause(issue, op, block, scope_base, initializer, lifetime$.mut_ref());
+                            };
+                        if owner is .some(slot) { lifetime.own(slot, locals.len()); }
+                        values.set(input.result(op).index, extracted$.some());
+                        continue;
+                    }
                     if (aggregate.identity(ctx, base) != null && requests.position(ctx, base, attrs[0]) == null) {
                         _ target = signatures.ResolvedValue.method(base, attrs[0]);
                         _ pointer = try self.function_address(ctx, resolution, requests, task, input, op, out, block,
