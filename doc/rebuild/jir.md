@@ -162,8 +162,17 @@ JIR 通过 IR Framework 表达、验证、查询和转换程序。一组描述�
 - [generics](../../src/compiler/dialect/jiang/sema/generics) 处理泛型实参与约束，需要时生成具体实例。
 - [body](../../src/compiler/dialect/jiang/sema/body) 构造函数体中的取值、分支和循环等操作。
 
-语义分析可以直接使用已有方言的操作。仍需转换的操作由 IR Framework 按目标方言处理。
-例如，确定两个整数相加后，[方言转换](../../src/compiler/pipeline/convert.jiang)可以把 `jiang.add` 换成 `core.arith.addi`。
+同一个函数里可以混用不同方言的操作。以 `Int sum(Int x, Int y) { x + y }` 为例，
+语义检查确定两边都是整数后，可以直接用 Core 的整数加法。此时函数和返回语句仍保留 Jiang 的表示。
+
+| 阶段 | 函数 | 加法 | 返回 |
+| --- | --- | --- | --- |
+| 语义检查后 | `jiang.func` | `core.arith.addi` | `jiang.return` |
+| 转到 Core 后 | `core.func.func` | `core.arith.addi` | `core.func.return` |
+| 转到 LLVM 方言后 | `llvm.func` | `llvm.add` | `llvm.return` |
+
+[方言转换](../../src/compiler/pipeline/convert.jiang)只需改写目标还不能接受的操作。
+把程序逐步转成更接近机器执行的表示，通常称为 lowering。这里由 IR Framework 执行转换，语义分析内部无需另设一层。
 
 注释、空白和原始拼写按需从对应版本的源码取得，格式化等工具仍可单独保留所需的语法信息。
 
