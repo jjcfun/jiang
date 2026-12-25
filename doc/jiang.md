@@ -757,7 +757,6 @@ const Int validation_level = if (build.mode == .debug) { 2 } else { 1 };
 
 `comptime { ... }` 在语义分析需要结果时执行，关键字后直接写普通块，不接受方括号。
 `eval` 与 `generate` 都是普通标识符。
-生成任务使用独立入口，不以 comptime 块表示。
 
 const 可以在局部声明，名字只在所在词法作用域有效。初始化结果必须是 comptime value，
 可以由结果推导类型，也可以显式标注类型。comptime block 的求值结果也属于 comptime value；
@@ -994,113 +993,14 @@ User user = User(id = 42);
 print(user$.ref());
 ```
 
-#### 生成与模块反射
+#### 从 0.6.1 迁移生成器和反射代码
 
-生成器是带 `@entry(generate)` 的普通函数，参数为输入的 `reflect.Module`，返回 `Void`，可以保持私有：
+0.7 暂不提供公开的 `reflect`、`generate` 模块或 `jiang generate` 命令。
+`@entry(generate)` 和 `#package` 中的 `generate` 配置会报 `generate_not_supported`。
+`reflect` 与 `generate` 仍可用作普通标识符。
 
-```jiang
-import std;
-
-@entry(generate)
-Void emit(reflect.Module root) {
-    std.StringBuilder output! = std.StringBuilder();
-    for module in reflect.modules(root) {
-        output.append(module.name());
-        output.append("\n");
-    }
-    generate.write("modules.txt", output.slice());
-}
-```
-
-`jiang generate ./app` 默认执行本包 root 中的入口，并将本包 root module 传入。
-本包没有生成入口时会报错，不会自动选择依赖中的生成器。
-
-命名生成器在 `package.jiang` 的 `#package` 中配置，两种来源互斥：
-
-```jiang
-#package {
-    name = "app";
-    root = "src/main.jiang";
-    dependencies { tools = "../schema-tools"; }
-    lang schema {
-        package = tools;
-        extensions = ["schema", "model"];
-    }
-    generate models { package = tools; }
-    generate docs { module = "src/generate/docs.jiang"; }
-}
-```
-
-`jiang generate ./app --name models` 从注册依赖 `tools` 的 package root 查找 `@entry(generate)`；
-`jiang generate ./app --name docs` 从本包文件 `src/generate/docs.jiang` 查找该入口。
-`package` 只接受依赖别名，`module` 只接受本包相对文件路径；两者不能同时填写，也不能都省略。
-输入始终是本包 root，不在生成配置中另外指定输入 root。
-默认输出到 `app/build/generated`，可以用 `-o` 指定相对当前工作目录的输出目录。
-若 Lang 包同时提供生成入口，可直接使用语言别名（如 `--name schema`）；同名 generate 配置优先。
-
-入口在输入与生成器完成语义检查后调用一次，成功后发布本次输出；普通 build/check 不自动执行生成器。
-入口可以声明 `unsafe`，但不能声明 `async`，unsafe 也不扩大编译期可执行操作的范围。
-`generate.read(path)` 相对生成器入口文件读取资源快照；同一轮读取总量最多 64 MiB，重复路径只计一次，
-已加载源码也计入资源量。`generate.write(path, bytes)` 最多暂存 4096 个文件、合计 64 MiB。
-输出目录由本任务专用，成功时整体替换，未再次生成的旧文件会被删除；执行失败不发布暂存结果。
-
-`reflect.modules(root)` 是同包可达模块的只读视图，包含 root，按源码导入深度优先排列并去重。
-生成器自身额外加载的文件不会自动出现在输入范围中。视图支持 `len()`、`get(index)` 和重复遍历；
-模块句柄可用 `==` 比较身份，只在本轮编译期执行中有效。
-
-用 `module.imports()` 读取直接导入边。每条边的 `source()` 和 `target()` 返回模块句柄，
-`binding()` 区分 `.named(name)`、`.wildcard`、`.unbound`，`visibility()` 返回可见性，
-`location()` 返回原始来源位置。例如：
-
-```jiang
-for edge in root.imports() {
-    output.append(edge.target().name());
-    output.append("\n");
-}
-```
-
-导入边保留重复绑定及跨包目标，不能通过外包节点继续查询其内部导入。
-`Location.source` 是源码名称，`offset`／`length` 是字节范围，`line`／`column` 从 1 开始；列按 UTF-8 字节计数。
-
-直接声明通过 `module.declarations()` 遍历，类型等声明的直接成员通过 `decl.members()` 读取：
-
-```jiang
-for decl in root.declarations() {
-    output.append(decl.name());
-    switch decl {
-        .struct_decl(_) => {
-            for member in decl.members() { output.append(member.name()); }
-        },
-        else => {},
-    }
-}
-```
-
-声明是 `reflect.Decl` payload enum，支持模式匹配与身份比较；同名重载分别返回。
-视图保留源码顺序，不进入函数 body，也不沿引用类型递归；输入包内包含私有定义，外包只开放公开成员。
-
-函数 payload 用 `signature()` 返回结构化签名：`parameters`、`result`、`receiver`、`is_async`、
-`is_unsafe`、`has_body` 和 `domain`。参数仍是可重复遍历的视图，每个参数可读取 `name()`、`type()`
-和 `has_default()`；receiver 不包含在该列表中。
-
-```jiang
-_ signature = function.signature();
-for parameter in signature.parameters { output.append(parameter.name()); }
-if (signature.is_async) { output.append("async"); }
-```
-
-签名中的类型与参数句柄仅在本轮编译期有效；文档、metadata、位置和 lifetime 契约分别查询。
-
-已知类型可用 `reflect.type_of<T>()` 查询和比较：
-
-```jiang
-const Bool same = comptime {
-    reflect.type_of<Int>() == reflect.type_of<Int>()
-};
-```
-
-`decl.generic_parameters()` 返回符号泛型参数，类型参数的 `type()` 是该参数自身的类型身份，
-const 参数的 `type()` 是其值类型。字段及变量也提供 `type()`；类型句柄支持身份比较，不能保存为运行期值。
+普通 `comptime` 可以计算程序使用的值。语言扩展可以把输入转换成参与编译的声明。
+如需生成外部文件，请用独立工具完成并显式传入生成的源码。
 
 #### 程序入口
 
@@ -3058,9 +2958,6 @@ extend User: HasValue {
         package = tools;
         extensions = ["schema", "model"];
     }
-    generate docs {
-        module = "src/docs.jiang";
-    }
 }
 ```
 
@@ -3073,11 +2970,7 @@ extend User: HasValue {
 `lang <name> { package = <dependency>; }` 指定语言别名，非空 `extensions` 列表覆盖 语言包 的
 声明。扩展名须符合标识符规则，不得重复或使用保留的 `jiang`；合并后的映射也不能相互冲突。
 
-`generate <name>` 必须指定 `package` 或 `module` 其中之一；前者引用已声明的依赖，后者为本包
-内部相对文件路径。包加载阶段校验来源和重复名称，只有被选择的生成器源码才加入编译图。
-`--name` 选择对应入口，生成器接收的反射输入仍为本包 root；不指定名称时使用 root 自身的入口。
-
-`PackageInfo` 保存 `name`、`root`、`version`、`dependencies`、`lang`、`generate` 和 `type`。
+`PackageInfo` 保存 `name`、`root`、`version`、`dependencies`、`lang`、`type` 和 `integer_operations`。
 所有类型均可省略 `version`，默认值为空字符串。
 
 本包源码可用普通导入读取自己的 `package.jiang`，例如用 `package.info.version` 读取版本。
@@ -3086,11 +2979,11 @@ extend User: HasValue {
 
 包信息初始化可使用基础类型、标准库及本包独立 helper；不能直接或间接导入正在声明的 root，
 也不能先把依赖源码当成本包 helper 加载、再把它登记为另一个包。root 必须是本包内部文件。
-依赖和 语言包 在包信息求值后准备，生成任务不会参与配置初始化。
+依赖和语言包在包信息求值后准备。
 标准库自身的包入口也使用这套流程；内置 `std` 入口预先提供 `PackageInfo`，允许在配置阶段加载，
 不依赖标准库的包信息完成登记。这个基础入口不受上述 root 限制，实际常量循环仍按普通语义报错。
 
-`#package` 的字段之间，以及 `dependencies`、`lang`、`generate` 子块的字段之间，可以放置
+`#package` 的字段之间，以及 `dependencies`、`lang` 子块的字段之间，可以放置
 `#doc` 或其他返回 Attribute 的语言块。包字段不是独立声明节点，这些 Attribute 被接受但不附着，
 也不改变 `info` 的配置值；子块末尾的 Attribute 同样允许忽略。需要记录整个包声明的文档时，
 将 `#doc` 放在 `#package` 外部。字段位置的子语言若返回表达式、声明或成员等其他类别，会报诊断；
@@ -3377,7 +3270,7 @@ Trait 声明用 `@life()` 禁止返回值借用会话。若具体状态不含借
 `ctx.scan_default`、`ctx.tokenizer<K>`、`ctx.parser<K>` 和 `ctx.report` 封装块级能力，底层回调由宿主维护。
 可选的 `scan` 方法与 `convert` 作用于同一实例，见[自定义扫描示例](../test/lang/lang_package/sql_lang_dep/lang.jiang)。
 
-独立 Lang 文件通过普通文件 import 加载，也可以设为 package root，作为 `generate` 的输入：
+独立 Lang 文件通过普通文件 import 加载，也可以设为 package root：
 
 ```jiang
 alias models = import "models.schema";
@@ -3570,6 +3463,6 @@ Void handle() {}
 ```
 
 构造值的普通函数也可用于 expr；其调用必须满足普通编译期求值与物化规则。
-标签及其嵌套内容必须是静态数据，不能保存 namespace、未绑定泛型参数或反射句柄。
+标签及其嵌套内容必须是静态数据，不能保存 namespace 或未绑定泛型参数。
 泛型声明可以附着与参数无关的具体标签，具体实例沿用原声明的数据。
 `@where` 等内建 attribute 仍通过各自的语义属性读取，不属于 metadata。

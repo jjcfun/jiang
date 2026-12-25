@@ -1,12 +1,13 @@
-# 反射与生成
+# 反射与生成（0.6.1）
+
+本文记录旧版行为。0.7 暂缓这两项功能，迁移建议见[语言指南](../jiang.md#从-061-迁移生成器和反射代码)。
 
 反射提供定义级编译期内省，生成器用普通 Jiang 代码查询、转换并输出文件。
 它们复用编译器的语义事实、编译期执行和缓存机制，让 Jiang 源码与自定义语言使用同一套生成能力。
 使用生成器不要求创建 Lang package。
 
-本文说明设计目标和整体架构。用法见[语言指南](../jiang.md#生成与模块反射)，
-完整 API 见 [reflect](../../src/compiler/core/reflect.jiang) 和
-[generate](../../src/compiler/core/generate.jiang)。
+旧版 API 见 [reflect](../../test/deferred/0.6.1/src/compiler/core/reflect.jiang) 和
+[generate](../../test/deferred/0.6.1/src/compiler/core/generate.jiang)。
 
 ## 能力边界
 

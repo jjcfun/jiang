@@ -1167,11 +1167,14 @@ grep -Fq 'jiang.sema.entry() #jiang.sema.main<0, @<overload.' "$work/overload.en
 roles=test/rebuild/run/direct_ir_entry_roles.jiang
 "$JIANGC" --dump-resolution -o "$work/roles" "$roles"
 grep -Fq 'jiang.sema.entry() #jiang.sema.main<0, @run>' "$work/roles"
-grep -Fq 'jiang.sema.entry() #jiang.sema.generate<0, @produce>' "$work/roles"
-grep -Fq 'jiang.sema.entry() #jiang.sema.lang<0, @<types>::@Parser>' "$work/roles"
-grep -Fq '!jiang.sema.reflect_module' "$work/roles"
+grep -Fq 'jiang.sema.entry() #jiang.sema.syntax<0, @<types>::@Parser, #jiang.syntax."">' "$work/roles"
+grep -Fq 'jiang.sema.entry() #jiang.sema.syntax<0, @<types>::@Parser, #jiang.syntax.parse>' "$work/roles"
+grep -Fq 'jiang.sema.entry() #jiang.sema.dialect<0, @<types>::@D>' "$work/roles"
+grep -Fq 'jiang.sema.entry() #jiang.sema.dialect<0, @<types>::@E>' "$work/roles"
 "$JIANGC" --emit-llvm -o "$work/roles.ll" "$roles"
-test "$(grep -c '^define internal ' "$work/roles.ll")" -eq 1
+# 标准库也会发射内部函数。只检查程序入口和方言专用调用的可达性。
+grep -Fq 'define i64 @__jiang_main()' "$work/roles.ll"
+if grep -Fq 'dialect_only' "$work/roles.ll"; then exit 1; fi
 "$JIANGC" --emit-llvm -o "$work/explicit.ll" test/rebuild/run/direct_ir_entry_last.jiang
 if grep -Fq 'missing' "$work/explicit.ll"; then exit 1; fi
 no_entry=test/rebuild/fixtures/modules/direct/no_local_entry.jiang

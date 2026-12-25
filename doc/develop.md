@@ -16,6 +16,9 @@
 旧种子在标准库清单报 `unresolved type in namespace: PackageInfo` 时需要重建过渡编译器。
 过渡编译器还需解析 Trait 形参上的默认类型并在声明处检查类型名，才能读取 `std.jiang.Syntax<S = EmptyState>`。
 省略实参的实例化由 0.7 next 验证。过渡编译器自身只需要编译声明。
+0.7 的 `PackageInfo` 不含 `generate`。过渡编译器的 `validate_generate` 只在字段存在时校验旧配置。
+若旧种子编译 `import std;` 返回成功却没有输出，请检查这处改动并验证发射的 LLVM IR 非空。
+协程回归也要从主仓库运行，让过渡编译器读到 0.7 的标准库。
 在主仓库根目录设置 `BOOTSTRAP_SOURCE` 指向已同步上述改动的独立工作树，执行以下命令。
 
 ```bash
@@ -24,9 +27,9 @@ export BUILD_DIR="$PWD/build/rebuild-0.7/bootstrap"
   cd "${BOOTSTRAP_SOURCE:?set BOOTSTRAP_SOURCE to the bootstrap checkout}"
   BOOTSTRAP_RELEASE_VERSION=0.6.1 BOOTSTRAP_BIN="$HOME/.jiang/versions/0.6.1/bin/jiangc" \
     COMPILER_BUILD_MODE=release BOOTSTRAP_DEPTH=next VERIFY=none bash script/build_next.sh
-  JIANGC="$BUILD_DIR/bin/jiangc.next" bash script/test_continuation_liveness.sh
 )
 export BOOTSTRAP_BIN="$BUILD_DIR/bin/jiangc.next"
+JIANGC="$BOOTSTRAP_BIN" bash "$BOOTSTRAP_SOURCE/script/test_continuation_liveness.sh"
 export BOOTSTRAP_RELEASE_VERSION=0.7.0-bootstrap
 export BUILD_DIR="$PWD/build/0.7-dev"
 BOOTSTRAP_DEPTH=next VERIFY=none bash script/build_next.sh

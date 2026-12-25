@@ -97,7 +97,7 @@ member_decl <- leading_attribute* member_modifier* member_decl_body
 leading_attribute
             <- meta_attribute
              / doc_attribute
-             / "@" "entry" "(" ("main" / "generate" / "syntax" ("," ident)? / "dialect") ")"
+             / "@" "entry" "(" ("main" / "syntax" ("," ident)? / "dialect") ")"
              / "@" "where" "(" where_constraints ")"
              / "@" "life" "(" life_constraints ")"
              / "@" "alias" "(" alias_attribute_bindings ")"
@@ -254,7 +254,7 @@ binding_name
 是合法顶层声明。
 `comptime` block 是顶层 item，不经由 `decl_modifier`，也可用于普通语句或表达式位置。
 唯一形式为 `comptime { ... }`，在语义分析需要时求值；关键字后必须紧接块，不接受方括号。
-`eval` 与 `generate` 都是普通标识符。
+`eval`、`generate` 与 `reflect` 都是普通标识符。0.7 不接受生成器入口和包内生成配置。
 alias 必须直接处于 namespace 中，右侧隐式编译期求值。import_expr 返回 namespace；
 独立 import_decl 使用默认或显式名字绑定模块，并额外要求直接处于 module namespace。
 局部 block 中的独立 import 声明由统一声明位置检查诊断，不能穿透 block 发布名字。
@@ -968,7 +968,6 @@ package_body <- "{" package_item* "}"
 package_item <- "type" "=" "." package_kind ";"
               / "dependencies" "{" package_dependency* "}"
               / "lang" name? "{" package_alias_field* "}"
-              / "generate" name "{" package_alias_field* "}"
               / name "=" expr ";"
 package_dependency <- name "=" expr ";"
 package_alias_field <- "package" "=" name ";"
