@@ -1602,6 +1602,25 @@ grep -Fq 'jiang.sema.func(' "$work/main-only.jir"
 if "$JIANGC" --dump-sema-all "$unresolved" > "$work/unresolved.jir" 2>"$work/unresolved.err"; then exit 1; fi
 grep -qx unresolved_value "$work/unresolved.err"
 test ! -s "$work/unresolved.jir"
+# 同一会话内比较源码与嵌套 DSL。只归一化根符号，调用目标、实例身份和操作数必须一致。
+roles=test/rebuild/run/language_equivalence
+"$JIANGC" --dump-sema -o "$work/roles.sema" "$roles"
+sed -n '/^jiang\.sema\.func() #core\.func\.signature<@native,/,/^}/p' "$work/roles.sema" > "$work/native.sema"
+sed -n '/^jiang\.sema\.func() #core\.func\.signature<@expanded,/,/^}/p' "$work/roles.sema" |
+    sed '1s/<@expanded,/<@native,/' > "$work/expanded.sema"
+grep -Fq 'jiang.sema.call(%0) #core.func.signature<@identity::' "$work/native.sema"
+grep -Fq 'jiang.sema.call(%1) #core.func.signature<@select,' "$work/native.sema"
+cmp "$work/native.sema" "$work/expanded.sema"
+for failure in borrow private; do
+    dsl_path="test/rebuild/fail/language_$failure"
+    if "$JIANGC" --check "$dsl_path" > "$work/$failure.out" 2>"$work/$failure.err"; then exit 1; fi
+    case "$failure" in
+        borrow) site=4:37; code=borrowed_value_escape ;;
+        private) site=4:22; code=private_access ;;
+    esac
+    grep -Fqx "$dsl_path/main.jiang:$site" "$work/$failure.err"
+    grep -Fqx "$code" "$work/$failure.err"
+done
 providers="$work/implementations.ir"
 "$JIANGC" --dump-resolution -o "$providers" test/rebuild/run/conformance_priority.jiang
 for form in concrete pattern instance; do
