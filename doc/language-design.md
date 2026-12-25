@@ -25,7 +25,7 @@ Jiang 是面向系统编程的语言，目标是在低层控制能力、工程�
 - 可读的泛型和 trait 约束。
 - AST 保留源码结构，语义信息进入 resolve/sema/Semantic Model。
 - 字符串、数组、slice、指针等系统级类型有直接语法支持。
-- 通过 lang package 支持场景化语法扩展；扩展必须回到 Jiang syntax tree，再进入普通语义检查。
+- 通过 lang package 支持场景化语法扩展；扩展产生的 JIR 进入普通语义检查。
 
 ## 命名规范
 
@@ -134,19 +134,18 @@ Session 提供宿主符号表的 `intern`；该状态按实际语言身份在一
 调用方通过 `builder.len(sequence)` 和 `builder.at(sequence, index)` 读取序列，不能把序列当单个声明。
 顶层只接收声明类结果，成员位置只接收成员类结果；实际节点和序列内容由宿主验证。
 
-默认扫描支持嵌套 RawBlock。默认 parser 的 `parse_raw_block()` 消费当前位置的块，返回 `Ast?`；
-失败保留诊断并返回 null，非 RawBlock 不消费。表达式／类型等 fragment 解析共享当前块存储。
+默认扫描支持嵌套 RawBlock。`builder.expand(input, raw)` 展开给定的块，失败保留诊断并返回 null。表达式／类型等 fragment 解析共享当前块存储。
 Attribute 结果由语言作者按自身语法暂存并通过 `with_attributes` 附着；不根据节点创建顺序猜测目标，
 也不要求语言作者识别 #doc 的名字。`doc_attribute` 仅负责构造 Markdown Attribute。
 
 自定义 `Tokenizer<K>` 在 `begin_token()` 后于 `#` 位置调用 `scan_raw_block()`，取得默认 RawBlock
 token，再将块身份映射到自己的 K 并 `emit`。扫描不得越过 tokenizer bounds；失败保留诊断。
-自定义 `Parser<K>` 可将保存的块身份和 span 重建为默认 RawBlock token，调用 `parse_raw_block(raw)`；
-该重载不移动自定义 cursor，消费由调用方负责。块身份只在原编译调用的源码／块存储内有效，
+语言包可以用保存的块身份和 span 重建默认 RawBlock token 并交给 Builder。
+语言包自行决定如何推进输入。块身份只在原编译调用的源码／块存储内有效，
 重建 token 的 span 必须与登记块一致；无效身份、错配或越界 span 报诊断。
 
 语法构造方法由 `std.jiang.Builder` 提供。构造多个节点时传入切片，构造器逐个核对节点身份。
-`Parser.checkpoint()` 记录游标、诊断位置、节点和子项的数量。`rewind()` 保留目标保存点，
+`builder.checkpoint()` 记录诊断、节点和子项的数量。`rewind()` 保留目标保存点，
 使其后创建的保存点和句柄失效。回退不恢复调用方的 Vector、转换实例字段或文件写入。
 
 独立 Lang 文件通过普通文件导入使用。语言包在 `#package` 中用
@@ -975,7 +974,7 @@ namespace skeleton，并由 import 状态截断，不复制或递归展开 wildc
 `lang <name> { package = <dependency>; }` 指定语言别名，非空 `extensions` 列表覆盖 语言包 的
 声明。扩展名须符合标识符规则，不得重复或使用保留的 `jiang`；合并后的映射也不能相互冲突。
 
-`PackageInfo` 保存 `name`、`root`、`version`、`dependencies`、`lang`、`type` 和 `integer_operations`。
+`PackageInfo` 保存 `name`、`root`、`version`、`dependencies`、`lang` 和 `type`。
 所有类型均可省略 `version`，默认值为空字符串。
 
 本包源码可用普通导入读取自己的 `package.jiang`，例如用 `package.info.version` 读取版本。

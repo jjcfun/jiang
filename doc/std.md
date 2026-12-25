@@ -59,7 +59,7 @@ namespace。
 - 内建 primitive type 与 trait 的公开入口。optional、errorable、pointer、reference、array 和 slice
   只通过 `T?`、`T@E`、`T^`、`T&`、`T*`、`T[N]`、`T[]`、`T[:S]` 等表面语法表达，
   compiler-owned constructor 名称不从 `std` re-export。
-- `jiang` 提供 Jiang 语言工具与包描述类型，包括 `TokenKind`、`Tokenizer<K>`、`Parser<K>`、
+- `jiang` 提供 Jiang 语言工具与包描述类型，包括 `TokenKind`、`Tokenizer<K>`、
   `Builder`、`PackageInfo`、`ident` 和 `literal`。
 
 基础 collection 可以这样使用：
@@ -116,24 +116,21 @@ family 或第二套 scheduler/cancellation API。使用方式见[语言指南的
 ## std.jiang
 
 [std.jiang](../src/std/jiang/jiang.jiang) 是[目录模块](../src/std/jiang/package.jiang)的唯一公开入口。
-原来使用 `std.syntax` 或 `std.jiang.syntax` 的语言包可直接写 `std.jiang.Parser`，
-也可以通过 `alias api = std.jiang;` 缩短名称。`#package` 展开期间只加载
+可以通过 `alias api = std.jiang;` 缩短名称。`#package` 展开期间只加载
 [包描述类型](../src/std/package_info.jiang)，避免递归加载标准库模块。
 
 在 `.lang` 包的根文件用 `@entry(syntax)` 标记实现 `std.jiang.Syntax` 的结构体。
 `Syntax<S = EmptyState>` 继承 `std.ir.Conversion`，上下文为 `Context<S>`。
-`Context<L>` 提供扫描、诊断和解析能力。无共享状态时使用 `EmptyState`。
-`Parser<K>` 消费输入，`Builder` 生成不透明的 `Ast` 句柄。
-采用默认词法时调用 `ctx.default_parser(input$.get())`。自定义词法可使用
-`Tokenizer<K>` 和 `Parser<K>`，通过 `Token.span` 从 `Source` 读取原文。
+`Context<L>` 提供扫描、符号和诊断能力。无共享状态时使用 `EmptyState`。
+语言包用 `ctx.take_scanned_tokens()` 读取默认扫描结果，也可以用 `Tokenizer<K>` 自定义词法。
+语言包按自己的规则处理输入，用 `Builder` 构造表达式和声明。只有嵌入原生 Jiang 片段时才需要 `builder.fragment`。
 
 宿主通过 `std.jiang.host` 接收回调表、调用默认扫描器并提交结果。
 语言包入口与宿主共享同一份句柄定义。参见[语言包示例](compiler/dsl.md#public-api)。
 
 identifier 判定由 `std.jiang.ident` 提供。ASCII 路径直接判断字节；UTF-8 路径使用 Unicode
 `XID_Start` / `XID_Continue`。压缩 XID 表由 `script/gen_unicode_xid.js` 生成到
-`src/std/jiang/text/generated/xid.jiang`，当前以 global array 保存，依赖 JIL 对 global array
-动态下标访问的支持。
+`src/std/jiang/text/generated/xid.jiang`。
 
 ## 稳定性边界
 

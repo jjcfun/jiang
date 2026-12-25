@@ -48,7 +48,6 @@ dependency alias 覆盖，完整路径始终指向内建 语言包。`doc` 的 l
 - `Session`：语言上下文初始化时的编译会话能力，提供宿主 symbol intern。
 - `Context<L>`：单次调用借用的上下文，`lang` 引用共享语言对象，通过方法使用当前块的能力。
 - `Token<K>`、`Tokenizer<K>`：可选的通用词法 cursor、token storage、trivia 和 checkpoint。
-- `Parser<K>`：读取 token、诊断、回溯、委托原生片段和嵌套块。
 - `api.Builder` 构造类型化节点并将选定结果包装为根。
 - `Ast`：单次 invocation 的 opaque AST 根句柄。
 
@@ -56,8 +55,8 @@ dependency alias 覆盖，完整路径始终指向内建 语言包。`doc` 的 l
 
 | 需求 | 0.7 语言包 |
 | --- | --- |
-| 默认扫描与解析 | `ctx.scan_default(input)`、`ctx.default_parser(input)` |
-| 自定义 token | `ctx.tokenizer<K>(input.source, bounds)`、`ctx.parser<K>(input.source, tokens$.move(), eof)` |
+| 默认扫描 | `ctx.scan_default(input)` |
+| 自定义 token | `ctx.tokenizer<K>(input.source, bounds)` |
 | 读取已扫描 token、报告诊断 | `ctx.take_scanned_tokens()`、`ctx.report(kind, span, message)` |
 | 名称引用和整数表达式 | `builder.name(span, text)`、`builder.int_literal(span, text)` |
 | 交付表达式或声明序列 | `builder.ast(expr)`、`builder.declarations(span, items.slice())` |
@@ -78,13 +77,12 @@ struct Query: Movable, api.Syntax {
 }
 ```
 
-上例忽略内容并构造整数 42。需要原生 Jiang 片段时，用 `ctx.default_parser(input$.get())`
-创建解析器。自定义 `scan` 可在块实例里保存词法状态，随后在 `convert` 中使用。
+上例忽略内容并构造整数 42。嵌套块用 `builder.expand(input, raw)` 展开。自定义 `scan` 可在块实例里保存词法状态，随后在 `convert` 中使用。
 当前宿主接收表达式、顶层声明和声明序列。完整范围见[扩展设计](../rebuild/language-extensions.md#当前实现范围)。
 
 [最小语言包](../../test/rebuild/fixtures/calc/calc.jiang) 只接受关键字 `value` 后跟一个 Jiang 表达式。
 [调用方](../../test/rebuild/run/language_calc/main.jiang) 写 `#calc { value 40 + 2 }`，运行结果为 42。
-转换先用 `expect_keyword` 识别自定义部分，再用 `parse_expression` 读取原生表达式，最后检查输入是否耗尽。
+转换先比对关键字，再把表达式起点交给 `builder.fragment`，最后检查是否还有多余输入。
 [错误关键字](../../test/rebuild/fail/language_calc/main.jiang) 触发 `expected_keyword`。
 
 ## Source、Token 与诊断
@@ -101,7 +99,7 @@ compiler symbol store 管理的 identity，custom `K` 完全归 语言包 所有
 连续 storage。`checkpoint/rewind` 同时恢复 byte cursor、token storage 和 staged diagnostics；不会
 恢复 语言包 自己的 mode、nesting 或 side table。
 
-诊断入口是 `Tokenizer.error*`、`Parser.expect*` 和 `Parser.error`。语言包 通常不提供 diagnostic
+诊断入口是 `Tokenizer.error*` 和 `ctx.report`。语言包 通常不提供 diagnostic
 code；compiler 根据内建 diagnostic kind 生成 stable code。raw message 是可选补充，不进入 Jiang
 message catalog。
 

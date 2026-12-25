@@ -199,7 +199,7 @@ public Void register(std.ir.Registry& registry) {
 
 ### 构造和提交范围
 
-[Builder](../../src/std/jiang/parser.jiang#L512) 负责构造和封装，[宿主](../../src/compiler/pipeline/language_call.jiang)
+[Builder](../../src/std/jiang/builder.jiang) 负责构造和封装，[宿主](../../src/compiler/pipeline/language_call.jiang)
 核对句柄来源、位置、子项和类别，[解析器](../../src/compiler/pipeline/parse.jiang)检查插入点。
 
 | 公开操作 | 宿主行为 | 行为用例 |
@@ -210,9 +210,9 @@ public Void register(std.ir.Registry& registry) {
 | `declarations`、`members`，两种序列的 `len` 和 `at` | 按原顺序读取、组合、提交，独立文件只接受声明或声明序列 | [包根](../../test/rebuild/run/language_root/entry.schema)、[组合示例](../../example/parser_composition/methods/methods.jiang) |
 | `with_attributes` | 文档附着到成员，保留原句柄 | [嵌套成员](../../example/parser_composition/app/main.jiang) |
 
-`parse_expression` 等片段方法只消费本次片段。外层分隔符交给语言包，调用者应检查剩余 token。
-括号内的逗号属于表达式。`parse_raw_block` 可取出嵌套语言和内建文档的结果；
-`#jiang.asm` 交给原生语句解析。回退恢复游标、试探诊断和语法节点，语言包自行管理其普通容器。
+`builder.fragment`只消费本次片段。外层分隔符交给语言包，调用者应检查剩余 token。
+括号内的逗号属于表达式。`builder.expand` 可取出嵌套语言和内建文档的结果；
+`#jiang.asm` 交给原生语句解析。回退恢复试探诊断和构造结果，语言包自行管理输入位置和普通容器。
 [编辑回归](../../test/compiler/ir/framework/run/language_edits.jiang)逐轮对照冷编译结果和诊断。
 
 从仓库根目录运行 `python3 script/language_regression.py build/bin/jiangc`。脚本先核对
@@ -230,7 +230,7 @@ public Void register(std.ir.Registry& registry) {
 3. Parser 和 `std.jiang.Builder` 按相同规则构造 JIR。扩展可以按名字引用尚未解析的类型，
    也可以使用已取得的定义。宿主只接收返回结果用到的片段。例如两个分支即使都已构造，
    也各自属于 `if` 的一个分支。无需拼接 Jiang 源码或再维护一份 AST。
-4. 嵌套块与 Jiang 片段共享本次解析的源码、块身份及保存点。显式回溯恢复游标、语法修改、
+4. 嵌套块与 Jiang 片段共享本次解析的源码、块身份及保存点。显式回溯恢复语法修改、
    子项和试探诊断，废弃旧句柄。调用失败撤销未提交结果，保留实际错误。取消后丢弃候选，
    先释放块，再释放语言上下文及动态库。转换实例自身的外部副作用不在回溯范围内。
 5. 文件任务完成角色、位置和 IR 验证，根据提交的 JIR 建立声明和隐式候选，再由现有解析请求发布。

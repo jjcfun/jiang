@@ -1086,7 +1086,7 @@ def check_dialect_diagnostics(binary):
     main = fixtures / "run/geometry_language/main.jiang"
     uri = main.as_uri()
     valid = main.read_text(encoding="utf-8")
-    malformed = valid.replace("ref(), 1, 4)", "ref(), 1, 4), 5", 1)
+    malformed = valid.replace("ref(), 1, 4))", "ref(), 1, 4)), 5", 1)
     conflict = (fixtures / "fail/geometry_borrow/main.jiang").read_text(encoding="utf-8")
     messages = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}},
@@ -1111,9 +1111,9 @@ def check_dialect_diagnostics(binary):
     assert all(not diagnostics[i]["diagnostics"] for i in (0, 2, 3, 5)), diagnostics
     syntax = diagnostics[1]["diagnostics"]
     assert [item["code"] for item in syntax] == ["custom_syntax_error"], syntax
-    assert syntax[0]["range"]["start"] == {"line": 14, "character": 78}, syntax
+    assert syntax[0]["range"]["start"] == {"line": 14, "character": malformed.splitlines()[14].index(", 5")}, syntax
     assert any(item["code"] == "mutable_borrow_conflict" and
-               item["range"]["start"] == {"line": 18, "character": 27}
+               item["range"]["start"] == {"line": 18, "character": conflict.splitlines()[18].index("update(")}
                for item in diagnostics[4]["diagnostics"]), diagnostics
 
 

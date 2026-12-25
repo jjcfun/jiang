@@ -1033,6 +1033,7 @@ Int add(Int base = 1, Int extra) {
 - 默认值可以是声明作用域中的普通表达式，并按参数 expected type 检查
 - 省略实参时，默认表达式在调用点求值；显式传入实参时不会求值
 - 命名参数使用 `name = value`，可以重排或跳过带默认值的参数
+- 显式实参按书写顺序各求值一次，再按形参位置传入
 - 命名 keyword options 也使用等号，例如 `async [domain = ui_domain]` 和 `struct [align = 8]`
 - 命名参数出现后，后续普通参数也必须使用命名形式
 - overload 决议必须能按参数数量和参数类型区分候选，否则诊断为歧义
@@ -2970,7 +2971,7 @@ extend User: HasValue {
 `lang <name> { package = <dependency>; }` 指定语言别名，非空 `extensions` 列表覆盖 语言包 的
 声明。扩展名须符合标识符规则，不得重复或使用保留的 `jiang`；合并后的映射也不能相互冲突。
 
-`PackageInfo` 保存 `name`、`root`、`version`、`dependencies`、`lang`、`type` 和 `integer_operations`。
+`PackageInfo` 保存 `name`、`root`、`version`、`dependencies`、`lang` 和 `type`。
 所有类型均可省略 `version`，默认值为空字符串。
 
 本包源码可用普通导入读取自己的 `package.jiang`，例如用 `package.info.version` 读取版本。
@@ -3260,14 +3261,14 @@ User user = #sql {
 
 包根用 `@entry(syntax)` 标记可无参数构造、实现 `std.jiang.Syntax` 的具体类型。
 编译器在宿主上加载语言包。每个块独享一个转换实例。默认扫描器确定边界，随后调用
-`convert`。转换返回本次调用的 `Ast` 句柄，宿主检查角色和位置后构造 `jiang.syntax`。
+`convert`。转换返回本次调用的 `Ast` 句柄，宿主检查角色和位置后构造 JIR。
 
 `Syntax` 等价于 `Syntax<EmptyState>`，可以使用默认的 `create_context`。实现 `Syntax<Keywords>` 的入口
 必须提供 `public Keywords create_context(Session& session)`，无需另行声明状态类型。
 Trait 声明用 `@life()` 禁止返回值借用会话。若具体状态不含借用，方法实现可以省略该标注。
 缺少初始化方法时，编译器在检查实现声明时报告 `missing_trait_method_impl`。
-同一实现的不同别名共享上下文。用 `ctx.lang` 只读访问共享状态，用 `ctx.default_parser(input$.get())` 创建解析器。
-`ctx.scan_default`、`ctx.tokenizer<K>`、`ctx.parser<K>` 和 `ctx.report` 封装块级能力，底层回调由宿主维护。
+同一实现的不同别名共享上下文。用 `ctx.lang` 只读访问共享状态，用 `ctx.take_scanned_tokens()` 取得默认扫描结果。
+`ctx.scan_default`、`ctx.tokenizer<K>` 和 `ctx.report` 封装块级能力，底层回调由宿主维护。
 可选的 `scan` 方法与 `convert` 作用于同一实例，见[自定义扫描示例](../test/lang/lang_package/sql_lang_dep/lang.jiang)。
 
 独立 Lang 文件通过普通文件 import 加载，也可以设为 package root：
@@ -3331,7 +3332,7 @@ struct Query: Movable, api.Syntax {
 ```
 
 需要自定义 token 时，可以在 `scan` 中使用 `Tokenizer<CustomKind>`，将 token 保存在转换
-实例中，并在 `convert` 中移入 `Parser<CustomKind>`。`Context` 由 compiler 传入，只能在当前
+实例中，在 `convert` 中按自己的规则读取。`Context` 由 compiler 传入，只能在当前
 调用期间借用，不能长期保存。
 
 默认 `TokenKind` 用 `single_quoted(SymbolId)`／`double_quoted(SymbolId)` 区分引号形式。
@@ -3342,9 +3343,9 @@ SymbolId 对应解码后的内容，原始引号和转义可通过 token 的 spa
 Jiang 字符字面量要求解码后恰好一个 Unicode 标量：`'中'` 合法，`''` 和 `'abc'` 报诊断。
 该校验也适用于字符 sentinel 与 builder 创建的字符字面量；不将多个标量静默截断为首字符。
 
-默认 parser 遇到 RawBlock 时，可调用 `parser.parse_raw_block()` 展开，再用 `result.role()`
+遇到 RawBlock 时，可调用 `builder.expand(input, raw)` 展开，再用 `result.role()`
 判断类别，或通过 `result.as_attribute()`、`result.as_decl()`、`result.as_member()` 等方法取出节点。
-展开失败返回 null 并保留诊断：当前位置不是 RawBlock 时不消费 token，RawBlock 展开失败时该 token 已消费。
+展开失败返回 null 并保留诊断。语言包决定如何推进输入。
 文档结果是普通 Attribute，使用 `with_attributes` 附着到目标节点。
 
 `builder.ast(member)` 返回单成员；`builder.members(span, values)` 返回成员序列。
@@ -3355,7 +3356,7 @@ Jiang 字符字面量要求解码后恰好一个 Unicode 标量：`'中'` 合法
 自定义 tokenizer 在 `begin_token()` 后调用 `tokenizer.scan_raw_block()`，将返回 token 的
 `kind.block_id()` 保存到自定义 token 中，然后调用 `emit`。解析时消费自定义 token，
 用保存的身份和原 span 构造 `Token<TokenKind>(.raw_block(identity), span)`，传给
-`parser.parse_raw_block(raw)`。这个带参数的重载只展开给定块，不消费自定义 cursor。
+`builder.expand(input, raw)`。
 重建 token 必须保留扫描接口返回的原 span；无效块 ID、错配或越界 span 会报诊断。
 块身份不得跨源码或编译周期保存。
 
@@ -3364,27 +3365,24 @@ Jiang 字符字面量要求解码后恰好一个 Unicode 标量：`'中'` 合法
 构造器接收切片，可直接传入数组切片或 `std.Vector` 的 `slice()`。每个元素必须属于当前调用且仍然有效。
 
 ```jiang
+_ block = input$.get();
+_ tokens = ctx.take_scanned_tokens();
 _ items! = std.Vector<std.jiang.Decl>();
-while (!parser.at_end()) {
-    items.append(parser.parse_declaration());
+Int i! = 0;
+while (!(tokens[i].kind is .eof)) {
+    _ start = i;
+    _ item = builder.fragment(block, .decl, tokens.slice(), i$.mut_ref());
+    if (i == start) { break; }
+    items.append(item.as_decl()$.some());
 }
-return builder.declarations(input.source.span(), items.slice());
+return builder.declarations(block.source.span(), items.slice());
 ```
 
-`parser.checkpoint()` 返回 `ParserCheckpoint`。`parser.rewind(checkpoint)` 恢复游标、诊断、候选节点和子项。
-保存点只借用语法上下文，不长期借用 parser。成功时直接继续，无需显式 commit。
+`builder.fragment` 交给宿主处理一段原生 Jiang 输入，更新下一个 token 的位置。
+DSL 自己定义的语法可以直接用 Builder 构造表达式和声明。完整例子见[成员组合](../example/parser_composition/methods/methods.jiang)。
 
-```jiang
-_ checkpoint = parser.checkpoint();
-guard parser.parse_raw_block() is .some(result) else {
-    parser.rewind(checkpoint); // 撤销这次尝试的诊断与构建结果。
-    // 在这里尝试当前 DSL 的另一条解析分支。
-    return fallback(parser);
-}
-return result;
-```
-
-保存点只属于创建它的解析器和本次调用。回退后，该保存点仍可使用，后续保存点和节点失效。
+`builder.checkpoint()` 保存当前构造进度。`builder.rewind(mark)` 撤回此后的诊断、候选节点和子项。
+保存点只在本次转换内有效。回退后仍可使用这个保存点，后续保存点和节点失效。
 相同的存储编号不会使旧句柄复活。普通 Vector、转换实例字段和文件写入由调用方自行管理。
 试探解析时可以先把节点保存在分支局部变量中，分支成功后再追加到集合。
 
