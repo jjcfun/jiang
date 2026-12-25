@@ -31,7 +31,10 @@
 
 ```mermaid
 flowchart TD
-    S["源码"] -->|Parser| F["jiang.syntax · Parsed JIR"] --> J["jiang.sema"]
+    S["Jiang 源码"] -->|Parser| J["JIR · 主体方言 jiang"]
+    T["DSL"] -->|std.jiang.Builder| J
+    J -.->|查询声明| G["generate"]
+    G -->|构造新定义| J
     J --> M["参数化定义 · core.generic 与其他方言混用"]
     J -->|非泛型检查| D["已检查的具体定义"]
     X["用户定义的语言前端"] --> M
@@ -43,6 +46,9 @@ flowchart TD
     E -.->|值或诊断| J
     C --> L["llvm"] --> O["LLVM IR"] --> B["目标产物"]
 ```
+
+图中表示[目标设计](jir.md#谁来构造-jir)。Parser 和 DSL 构造的定义可以包含尚未解析的引用。
+生成器可以直接引用已经查到的定义。0.7 先用内部用例验证生成路径。
 
 箭头表示可组合的转换与查询。第三方前端可直接生成公共操作，按需选用泛型、位置或所有权规则。
 图中的求值回边是 Jiang 的一个例子，其他方言也能请求求值。
@@ -86,7 +92,7 @@ flowchart TD
 类型描述值，属性携带静态信息，位置记录来源。
 
 ```text
-文件 Body · jiang.syntax.file
+文件 Body
 └── 图区域中的一个块
     ├── 独立 Body A · 声明根及其局部区域、块和操作
     └── 独立 Body B · 声明根及其局部区域、块和操作
@@ -128,8 +134,7 @@ flowchart TD
 
 | 方言 | 语义 |
 | --- | --- |
-| `jiang.syntax` | 声明结构、未解析路径和位置。文件根的位置关联源码身份，正文不保存源码副本 |
-| `jiang.sema` | 名称绑定、类型推导、约束、重载选择与求值需求 |
+| `jiang` | 声明、表达式、类型、约束和引用。引用既可以等待查找，也可以指向已选的定义 |
 | `jiang.place`、`jiang.ownership` | 位置及投影、初始化、移动、借用、写回与清理 |
 | `jiang.coroutine` | 任务启动与消费、取消检查点、挂起与恢复的控制流。帧布局由后续转换确定，执行域调度由运行时负责 |
 | `core.generic` | 形参、实参绑定、实例身份和布局查询 |
@@ -138,7 +143,7 @@ flowchart TD
 | `llvm` | 可导出为 LLVM IR 的目标操作 |
 
 同一方言的操作定义、分析和转换可分模块实现。操作的 Trait 声明静态性质，Interface 提供可查询的行为。
-例如 `jiang.sema` 推导调用契约，`jiang.ownership` 用它检查调用。遇到未知访问效果时，
+例如语义分析根据 `jiang` 中的定义推导调用契约，`jiang.ownership` 用它检查调用。遇到未知访问效果时，
 须先补充规则或下降到效果已知的操作。
 
 函数签名和可调用类型用 `core.func` 的效果表达 `async`，直接和间接调用沿用普通调用操作。

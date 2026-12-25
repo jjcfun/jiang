@@ -2,6 +2,9 @@
 
 Jiang 0.7 编译器入门 · 十八课
 
+本文用目标设计中的 `jiang` 表示主体方言。教学示例省略了部分信息。
+如果你在转储里看到 `jiang.syntax` 和 `jiang.sema`，可以对照 [JIR 设计与现状](jir.md)。
+
 ## 目录
 
 - [第一课：编译器在做什么？](#lesson-01)
@@ -57,11 +60,11 @@ Jiang 0.7 的理想设计是将这个过程分成多个层次，逐步解决这�
 ```text
 Jiang 源代码
     ↓ 解析
-语法 IR
+初始 JIR
     ↓ 名称解析、类型推导
-语义 IR
+已求解的 JIR
     ↓ 所有权检查、泛型实例化
-已检查的 IR
+已检查的 JIR
     ↓ 消除高级语言特性
 公共 IR
     ↓ 面向目标平台转换
@@ -78,7 +81,7 @@ IR（Intermediate Representation），中文叫**中间表示**。
 
 例如上面的加法，在不同阶段可能表示为下面的形式，以下均为示意。
 
-**语法 IR**
+**初始 JIR**
 
 ```text
 return
@@ -87,9 +90,9 @@ return
         name("b")
 ```
 
-此时只知道源码写了什么。
+此时已知道要返回一个加法表达式。名字指向谁、该用哪种加法，还可以稍后确定。
 
-**语义 IR**
+**已求解的 JIR**
 
 ```text
 return
@@ -117,11 +120,13 @@ func.return %2
 
 | 层次 | 关心的问题 |
 |---|---|
-| 语法 IR | 用户写了什么 |
-| 语义 IR | 用户写的是什么意思 |
-| 已检查的 IR | 程序是否合法、安全 |
+| 初始 JIR | 已知哪些声明和表达式，还有哪些名字需要查找 |
+| 已求解的 JIR | 用户写的是什么意思 |
+| 已检查的 JIR | 程序是否合法、安全 |
 | 公共 IR | 具体执行什么计算 |
 | LLVM IR | 如何在目标机器上实现计算 |
+
+初始、已求解和已检查描述同一份 [JIR](jir.md) 中信息的完整程度。不同函数可以同时处在不同进度。
 
 **每一层都保留当前需要的信息，在适当的时机消除已经不需要的高级概念。**
 
@@ -265,16 +270,16 @@ Operation
 
 ```text
 Operation
-    name: jiang.syntax.file
+    name: jiang.file
     regions:
-        ├── jiang.syntax.function
-        ├── jiang.syntax.function
-        └── jiang.syntax.struct
+        ├── jiang.func
+        ├── jiang.func
+        └── jiang.record
 ```
 
 Operation 可以通过 Region 容纳其他 Operation。
 
-于是整份程序就可以组织成一棵具有统一结构的树。
+这样可以表示一个文件里的包含关系。跨文件引用通过声明身份连接。
 
 ```text
 文件 Operation
@@ -299,14 +304,10 @@ Operation 可以通过 Region 容纳其他 Operation。
 随着编译过程推进，它可以依次转换为不同的 Operation。
 
 ```text
-语法层
-jiang.syntax.binary
+初始 JIR
+jiang.binary
     operator = "+"
-    ↓
-语义层
-jiang.sema.integer_add
-    type = Int
-    ↓
+    ↓ 确定为整数加法
 公共层
 core.arith.add
     type = i64
@@ -428,8 +429,8 @@ body.location(op)
 
 | 方言 | 负责的内容 |
 |---|---|
-| `jiang.syntax` | 语法、表达式、声明 |
-| `jiang.sema` | 类型推导、名称绑定、重载 |
+| `jiang` | 声明、表达式、类型、引用与约束 |
+| `jiang.place` | 存储位置与字段访问 |
 | `jiang.ownership` | 所有权、移动、借用 |
 | `core.generic` | 泛型参数、实例化 |
 | `core.func` | 函数、调用、返回 |
@@ -2116,7 +2117,7 @@ Int main() {
 | add | 已获取 | 暂不需要 |
 | mul | 暂不需要 | 暂不需要 |
 
-独立 Body 使得编译器可以按需生成和持有各个函数的语义 IR。
+有了独立的 Body，编译器就可以按需检查和保留各个函数的 JIR。
 
 如果目标是完整检查整个项目，调度器依然可以请求所有需要检查的函数。
 
@@ -2214,7 +2215,7 @@ Int foo(Int a) {
 假设我们现在已经有了 Pass，可以完成各种 IR 转换。
 
 ```text
-Syntax IR
+初始 JIR
     │
     ├── 名称解析 Pass
     ├── 类型检查 Pass
@@ -2441,7 +2442,7 @@ CheckBody(main)                  文件 A
 现在 Jiang 类型检查需要一个 `shape` 方言提供的结果，而 `shape` 又需要查询 Jiang 函数的签名。
 
 ```text
-jiang.sema
+jiang
     │
     │ 请求 shape 的结果
     ▼
@@ -2449,7 +2450,7 @@ shape
     │
     │ 请求 Jiang 函数签名
     ▼
-jiang.sema
+jiang
     │
     │ 请求 contract 的验证结果
     ▼
@@ -2457,7 +2458,7 @@ contract
     │
     │ 请求另一个 Jiang 函数的检查结果
     ▼
-jiang.sema
+jiang
 ```
 
 注意，执行过程可以多次进入同一个方言。
@@ -2710,8 +2711,8 @@ Request Key
 例如：
 
 ```text
-jiang.sema.signature_request(@add)
-jiang.sema.function_body(@add)
+jiang.signature_request(@add)
+jiang.function_body(@add)
 ```
 
 Jiang 实际上复用了 IR 框架的 Attribute 来表示这些 Key，见 [declarations.jiang](../../src/compiler/dialect/jiang/sema/declarations.jiang#L190)。
@@ -3078,7 +3079,7 @@ T6        尝试发布结果
 
 接下来，可以开始讲 **Jiang 自己的多层 IR 设计**。
 
-例如，一段普通的 Jiang 源代码，从 `jiang.syntax` 经过 `jiang.sema`、`jiang.place`、`jiang.ownership`，最后到 LLVM IR，究竟经历了哪些变化？为什么需要这么多层方言？每一层应该保留什么信息，又应该消除什么信息？
+例如，编译器什么时候能把 `+` 确定为整数加法？什么时候需要检查借用？哪些信息要一直保留到生成 LLVM IR？
 
 ---
 
@@ -3095,14 +3096,11 @@ T6        尝试发布结果
 Jiang 0.7 的多层 IR 可以大致理解为：
 
 ```text
-          Jiang 源代码
-               │ Parser
-               ▼
-     jiang.syntax (Parsed JIR)
-               │ 语义分析
+     Parser 或 std.jiang.Builder
+               │ 构造 JIR
                ▼
     ┌────────────────────┐
-    │ jiang.sema         │
+    │ jiang              │
     │ jiang.place        │
     │ jiang.ownership    │
     │ core.generic       │
@@ -3143,22 +3141,22 @@ Int add(Int x, Int y) {
 }
 ```
 
-下面使用简化的 IR 展示转换过程，操作名称尽量对应当前实现，省略属性、位置和部分类型信息。它们是教学示意，没有实际启动编译器转储。
+下面用简化的 IR 说明目标设计，省略属性、位置和部分类型。现有编译器的输出见[当前实现映射](jir.md#当前实现映射)。
 
-### 3. 第一层：jiang.syntax
+### 3. 构造初始 JIR
 
 经过解析器之后：
 
 ```mlir
-jiang.syntax.function @add {
-    %0 = jiang.syntax.reference "x"
-    %1 = jiang.syntax.reference "y"
-    %2 = jiang.syntax.binary "+" %0, %1
-    jiang.syntax.yield %2
+jiang.func @add(x: "Int", y: "Int") -> "Int" {
+    %0 = jiang.reference "x"
+    %1 = jiang.reference "y"
+    %2 = jiang.binary "+" %0, %1
+    jiang.yield %2
 }
 ```
 
-这一层主要记录源代码写了什么。
+这里的 `"Int"`、`"x"` 和 `"y"` 表示还需要查找的名字。
 
 编译器已经知道：
 
@@ -3174,18 +3172,16 @@ jiang.syntax.function @add {
 - `+` 是整数加法、浮点数加法，还是用户定义的运算？
 - 返回值类型是否合法？
 
-这一层承担了传统编译器中 AST 的许多职责。
+如果 DSL 构造相同的函数，也可以把这些问题留给编译器。生成器若已经拿到某个参数的定义，就可以直接引用它。
 
-区别在于，Jiang 直接使用通用 IR 框架来表达这些语法结构。
-
-### 4. 第二层：jiang.sema
+### 4. 求解名字和类型
 
 经过名称解析、类型推导和语义检查后：
 
 ```mlir
-jiang.sema.func @add(%x: Int, %y: Int) -> Int {
+jiang.func @add(%x: Int, %y: Int) -> Int {
     %0 = core.arith.addi %x, %y
-    jiang.sema.return %0
+    jiang.return %0
 }
 ```
 
@@ -3205,7 +3201,7 @@ Jiang 当前的[数值语义转换](../../src/compiler/dialect/jiang/sema/numeri
 
 这体现了多方言混合 IR 的优势。
 
-### 5. 第三层：jiang.place 和 jiang.ownership
+### 5. 用 jiang.place 和 jiang.ownership 描述访问
 
 刚才的例子过于简单。两个参数都是只读、可复制的整数，可以直接使用 SSA Value。
 
@@ -3224,7 +3220,7 @@ Int add(Int x, Int y) {
 简化后的 IR 可能是：
 
 ```mlir
-jiang.sema.func @add(%x: Int, %y: Int) -> Int {
+jiang.func @add(%x: Int, %y: Int) -> Int {
     %p = jiang.place.local %x
 
     %0 = jiang.ownership.copy %p
@@ -3233,7 +3229,7 @@ jiang.sema.func @add(%x: Int, %y: Int) -> Int {
     jiang.place.store %p, %1
 
     %2 = jiang.ownership.copy %p
-    jiang.sema.return %2
+    jiang.return %2
 }
 ```
 
@@ -3274,7 +3270,7 @@ jiang.ownership.borrow  // 借用
 
 这些信息在后面的低层 IR 中会逐渐消失。
 
-### 6. 第四层：公共 Core IR
+### 6. 转换到公共 Core IR
 
 完成 Jiang 特有的语义检查后，就可以将这些操作转换成公共方言。
 
@@ -3298,15 +3294,15 @@ core.func.func @add(%x: i64, %y: i64) -> i64 {
 
 | Jiang 方言 | 公共方言 |
 |---|---|
-| `jiang.sema.func` | `core.func.func` |
-| `jiang.sema.call` | `core.func.call` |
-| `jiang.sema.return` | `core.func.return` |
+| `jiang.func` | `core.func.func` |
+| `jiang.call` | `core.func.call` |
+| `jiang.return` | `core.func.return` |
 | `jiang.place.local` | `core.mem.alloc_init` |
 | `jiang.place.store` | `core.mem.store` |
 | `jiang.ownership.copy` | `core.mem.load` |
 | `jiang.ownership.move` | `core.mem.take` |
 
-这些就是 Jiang 当前 [convert.jiang](../../src/compiler/pipeline/convert.jiang#L152) 中实际注册的部分转换规则。
+当前编译器中对应的转换规则见 [convert.jiang](../../src/compiler/pipeline/convert.jiang#L152)。
 
 #### 为什么需要公共方言？
 
@@ -3333,7 +3329,7 @@ core.func.func @add(%x: i64, %y: i64) -> i64 {
 
 这也是公共 IR 层非常重要的价值。
 
-### 7. 第五层：llvm 方言
+### 7. 转换到 llvm 方言
 
 接下来，公共方言继续下降到 LLVM 目标方言。
 
@@ -3368,7 +3364,7 @@ core.mem.take     → llvm.load
 
 因为所有权检查已经完成，普通运行期的机器加载指令无须再区分复制和移动。编译期求值器则仍然需要区分它们，以维护被移动位置的状态。
 
-### 8. 第六层：真正的 LLVM IR
+### 8. 导出 LLVM IR
 
 最后，导出器将 LLVM 方言转换成 LLVM 能够直接处理的格式。
 
@@ -3415,8 +3411,8 @@ ret
     x + y
       │
       ▼
-jiang.syntax
-    binary "+" %x, %y
+初始 JIR
+    jiang.binary "+" %x, %y
       │
       ▼
 语义分析完成
@@ -3439,8 +3435,7 @@ ARM64
 
 | 层次 | 主要解决的问题 |
 |---|---|
-| `jiang.syntax` | 用户写了什么？ |
-| `jiang.sema` | 这些代码是什么意思？ |
+| `jiang` | 定义了什么？引用指向谁？表达式具有什么类型？ |
 | `jiang.place` | 数据存放在哪里？ |
 | `jiang.ownership` | 数据能否被合法访问？ |
 | `core.generic` | 类型和常量参数如何绑定？ |
@@ -3480,9 +3475,9 @@ ARM64
 先回顾一下上一课的编译流程。
 
 ```text
-jiang.syntax
+初始 JIR
      ↓
-jiang.sema
+求解中的 JIR
      ↓
    Core IR
      ↓
@@ -3494,9 +3489,9 @@ jiang.sema
 如果加入 `comptime`，这个流程就变得有意思了。
 
 ```text
-jiang.syntax
+初始 JIR
      ↓
-jiang.sema ◄──────────┐
+求解中的 JIR ◄────────┐
      │                │
      │            返回计算结果
      ↓                │
@@ -3547,10 +3542,10 @@ Int main() {
 下面继续使用简化的教学 IR。
 
 ```mlir
-jiang.sema.comptime @x {
+jiang.comptime @x {
     %0 = constant 20
     %1 = constant 22
-    %2 = jiang.sema.call @add(%0, %1)
+    %2 = jiang.call @add(%0, %1)
     return %2
 }
 ```
@@ -3558,9 +3553,9 @@ jiang.sema.comptime @x {
 而 `main` 暂时保留一个对常量的引用。
 
 ```mlir
-jiang.sema.func @main() {
+jiang.func @main() {
     %0 = core.func.constant_ref @x
-    jiang.sema.return %0
+    jiang.return %0
 }
 ```
 
@@ -3703,10 +3698,10 @@ Jiang 当前的解释器还支持：
 然后，编译器可以通过 Rewrite 将原来的常量引用替换掉。
 
 ```diff
-jiang.sema.func @main() {
+jiang.func @main() {
 -   %0 = core.func.constant_ref @x
 +   %0 = core.arith.constant 42
-    jiang.sema.return %0
+    jiang.return %0
 }
 ```
 
@@ -4332,7 +4327,7 @@ Int main() {
 检查泛型定义时，Jiang 可以先在 IR 里保留对协议方法的引用。下面省略了签名和属性。
 
 ```text
-jiang.sema.call @read::@T::@get(%value)
+jiang.call @read::@T::@get(%value)
 ```
 
 等到实例化，就可以把这个引用换成具体的方法。
