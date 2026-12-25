@@ -861,6 +861,11 @@ run_claimed_job() {
 
   if run_case_with_timeout "$kind" "$source" "$work_dir" >"$output" 2>&1; then
     code=0
+    # 汇总只读取 results。及时释放每个成功用例的独立缓存和可执行文件。
+    if [ "$TEST_KEEP_WORK" = "0" ] && ! rm -rf -- "$work_dir"; then
+      printf 'FAIL %s %s cannot clean %s\n' "$kind" "$source" "$work_dir" >>"$output"
+      code=1
+    fi
   else
     code=$?
   fi

@@ -123,7 +123,8 @@ root 查找的临时源码必须放在 temp 目录。两者都按 case 唯一分
 先完成的 worker 不直接写最终输出，因此完成顺序不会改变结果顺序。`TEST_KEEP_GOING=1`
 用于一次收集完整失败集合，不改变单个 case 的判定。
 
-失败或 `TEST_KEEP_WORK=1` 时，runner 会打印本次运行的 artifact 路径：
+每个用例通过后立即清理它的工作目录。整套测试失败时保留失败用例的现场和全部用例的结果。
+设置 `TEST_KEEP_WORK=1` 可保留所有用例的工作目录。保留产物时，runner 会打印本次运行的路径。
 
 ```text
 build/test/run.<随机后缀>/

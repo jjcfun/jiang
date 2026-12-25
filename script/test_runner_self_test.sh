@@ -45,7 +45,7 @@ run_fixture_suite() {
     TEST_RUN_ROOT="$run_root" \
     TEST_JOBS="$jobs" \
     TEST_KEEP_GOING="$keep_going" \
-    TEST_KEEP_WORK=1 \
+    TEST_KEEP_WORK="${8:-1}" \
     TEST_TIMEOUT="$timeout" \
     TEST_RELEASE_RUNS="$release_runs" \
     TEST_TIMING=0 \
@@ -187,12 +187,15 @@ check_failure_modes() {
   [ "$(wc -l <"$FAKE_JIANGC_LOG" | tr -d ' ')" = "1" ] || fail_self_test "fail-fast dispatched extra work"
 
   : >"$FAKE_JIANGC_LOG"
-  run_fixture_suite "$fixture" "$SELF_TEST_ROOT/keep-going" 2 1 0 0 "$keep_going_output"
+  run_fixture_suite "$fixture" "$SELF_TEST_ROOT/keep-going" 2 1 0 0 "$keep_going_output" 0
   [ "$FIXTURE_STATUS" = "1" ] || fail_self_test "keep-going suite returned $FIXTURE_STATUS"
   assert_contains "$keep_going_output" "FAIL check"
   assert_contains "$keep_going_output" "PASS check"
   assert_not_contains "$keep_going_output" "SKIP check"
   [ "$(wc -l <"$FAKE_JIANGC_LOG" | tr -d ' ')" = "2" ] || fail_self_test "keep-going skipped selected work"
+  local cases="$SELF_TEST_ROOT/keep-going/cases"
+  [ -f "$cases"/*00_compile_error/compiler.out ] || fail_self_test "failed case lost its compiler log"
+  [ ! -d "$cases"/*99_after_failure ] || fail_self_test "successful case kept its work directory"
 }
 
 check_timeout() {
