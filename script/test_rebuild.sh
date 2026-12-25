@@ -1570,6 +1570,21 @@ test ! -e "$work/no-global"
 
 deferred=test/rebuild/run/deferred.jiang
 "$JIANGC" --function choose --dump-sema -o "$work/deferred.sema" "$deferred"
+# 定向转储保留跨模块绑定与解析图，只筛选正文。局部和导入的 Token 同名。
+bound=test/rebuild/run/bound_paths.jiang
+jir="$work/bound.jir"
+"$JIANGC" --function read --dump-sema-all -o "$jir" "$bound"
+grep -Eq 'nominal_header.*binding<@[^,]+::@<types>::@Token,' "$jir"
+grep -Fq 'nominal_header() #jiang.sema.binding<@<types>::@Token,' "$jir"
+grep -Fq 'parameter() #jiang.sema.binding<@read::@T,' "$jir"
+grep -Eq 'declared.*#core.func.signature<@read,' "$jir"
+grep -E '^jiang\.sema\.' "$jir" | cut -d '(' -f 1 > "$work/bound.roots"
+printf '%s\n' jiang.sema.bindings jiang.sema.resolution jiang.sema.func | cmp - "$work/bound.roots"
+"$JIANGC" --function read --dump-sema -o "$work/read.body" "$bound"
+sed -n '/^jiang\.sema\.func(/,$p' "$jir" | cmp - "$work/read.body"
+if "$JIANGC" --function absent --dump-sema-all "$bound" > "$work/absent.jir" 2>"$work/absent.err"; then exit 1; fi
+grep -qx unknown_function "$work/absent.err"
+test ! -s "$work/absent.jir"
 providers="$work/implementations.ir"
 "$JIANGC" --dump-resolution -o "$providers" test/rebuild/run/conformance_priority.jiang
 for form in concrete pattern instance; do
