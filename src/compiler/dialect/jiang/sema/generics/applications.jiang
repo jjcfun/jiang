@@ -617,6 +617,8 @@ public struct Obligations: Movable {
         map.WyHashMap<Int, list.ArrayList<parametric.Application>>();
     map.WyHashMap<Int, Bool> visited! = map.WyHashMap<Int, Bool>();
     list.ArrayList<Edge> edges! = list.ArrayList<Edge>();
+    // 每个实现签名只请求一次正文，每个实例键只传播一次实参。等待签名时保留两类进度。
+    map.WyHashMap<Int, Bool> linked! = map.WyHashMap<Int, Bool>();
 
     public Int revision = 0;
     Int cursor! = 0;
@@ -713,11 +715,11 @@ public struct Obligations: Movable {
 
     // 将抽象接收者沿实参转发，直到取得具体记录。只绑定方法声明，检查期间不实例化函数体。
     @life()
-    types.Issue? link(
+    public (ir.Symbol, ir.Symbol, ir.Attribute?, ir.Location)?@types.Issue link(
         Self&! self, ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& modules,
-        providers.Table& groups, shapes.Table& layouts
+        providers.Table& groups, shapes.Table& layouts, list.ArrayList<ir.Attribute>&! required,
+        Fn<Void, ir.RequestObservation>& observe
     ) {
-        _ seen! = map.WyHashMap<Int, Bool>();
         while !self.edges.empty() {
             _ edge = self.edges.remove_last();
             _ caller = edge.caller;
@@ -731,13 +733,31 @@ public struct Obligations: Movable {
                 self.dispatch(ctx, request);
                 continue;
             }
-            guard find_witness(ctx, resolution, modules, groups, layouts, requirement, base, request) is .some(witness)
-                && witness.bind(ctx, layouts, base, request) is .some(binding) else { continue; }
+            guard method_slot(ctx, resolution, groups, layouts, requirement, base, request)
+                is .some(provider, instance) else { continue; }
+            // 库里的类型声明可能未整体检查。保留调用边，等签名请求补齐实际用到的实现。
+            guard resolution.method(ctx, requirement, provider, instance) is .some(prototype) else {
+                self.edges.add(edge);
+                return (requirement, provider, instance, caller.site);
+            }
+            guard find_witness(ctx, modules, groups, requirement, provider, prototype) is .some(witness)
+                else { continue; }
+            if (!self.linked.has(prototype.index)) {
+                _ target = func.symbol(ctx, prototype)$.some();
+                guard ctx.shared.read(resolution.ops.signature_key(ctx, target)) is .some(read)
+                    && read.value == prototype else {
+                    throw types.Issue(location = caller.site, code = "stale_function");
+                }
+                observe(read);
+                required.add(prototype);
+                self.linked.set(prototype.index, true);
+            }
+            guard witness.bind(ctx, layouts, base, request) is .some(binding) else { continue; }
             _ key = binding.application.key(ctx);
-            if (seen.has(key.index)) { continue; }
-            seen.set(key.index, true);
+            if (self.linked.has(key.index)) { continue; }
+            self.linked.set(key.index, true);
             if (!self.expansion.record(ctx, binding.application)) {
-                return types.Issue(location = caller.site, code = "unbounded_generic_instantiation");
+                throw types.Issue(location = caller.site, code = "unbounded_generic_instantiation");
             }
             self.register(ctx, Caller(owner = caller.owner, binding = binding, site = caller.site));
         }
@@ -749,9 +769,6 @@ public struct Obligations: Movable {
         Self&! self, ir.Context& ctx, types.Names& names, symbols.Symbols& modules,
         members.Resolution& resolution, Fn<Void, ir.RequestObservation>& observe
     ) {
-        if self.link(ctx, resolution, modules, names.implementations$.ref(), names.lifetimes$.ref()) is .some(issue) {
-            return .failed(issue);
-        }
         if (self.requirements.items.empty() && self.pending.empty() && self.predicates.empty()
             && self.tags.empty()) { return .ready; }
         // 判别值只依赖枚举实参。沿调用边替换形参，重复的实例无需重建函数体。
@@ -1059,9 +1076,9 @@ struct Witness: Copyable {
     }
 }
 
-/// 只从解析图读取选中的方法签名。泛型和接收者取自本次使用的声明，锁外构造绑定。
-Witness? find_witness(
-    ir.Context& ctx, members.Resolution& resolution, symbols.Symbols& names, providers.Table& groups,
+/// 实例检查与运行时转换使用同一份声明键。只有前者可以请求尚未求解的实现。
+(ir.Symbol, ir.Attribute?)? method_slot(
+    ir.Context& ctx, members.Resolution& resolution, providers.Table& groups,
     shapes.Table& layouts, ir.Symbol requirement, ir.Type base, parametric.Application request
 ) {
     guard ctx.scope(requirement) is .some(parent) else { return null; }
@@ -1069,9 +1086,9 @@ Witness? find_witness(
     ir.Symbol? selected! = binding.provider(ctx, base, parent);
     if (selected == null) { selected = aggregate.nominal_symbol(ctx, base); }
     guard selected is .some(provider) else { return null; }
-    ir.Attribute? signature! = resolution.method(ctx, requirement, provider);
+    ir.Attribute? instance! = null;
     // 多实例绑定使用声明中的原始实参作键。替换保留顺序，按接收者的具体实参回查声明。
-    if signature == null && binding.receiver_trait(ctx, base, parent) is .some(term) {
+    if binding.receiver_trait(ctx, base, parent) is .some(term) {
         _ declared! = layouts.capabilities(ctx, base);
         _ actual! = declared;
         if groups.groups.get(provider.index) is .some(group) {
@@ -1085,16 +1102,23 @@ Witness? find_witness(
         } else if resolution.layout(ctx, provider) is .some(pattern) {
             declared = layouts.capabilities(ctx, pattern);
         }
+        if (declared.instance(ctx, parent) != null) { return (provider, instance); }
         guard actual.named is .some(set) && declared.named is .some(keys)
             && ctx.arguments(set).length == ctx.arguments(keys).length else { return null; }
         for Int i in 0..ctx.arguments(set).length {
             if (ctx.arguments(set)[i] != ir.Parameter.attribute(term)) { continue; }
-            guard ctx.arguments(keys)[i] is .attribute(key) && signature == null else { return null; }
-            signature = resolution.method(ctx, requirement, provider, key);
+            guard ctx.arguments(keys)[i] is .attribute(key) && instance == null else { return null; }
+            instance = key;
         }
     }
-    guard signature is .some(prototype)
-        && func.symbol(ctx, prototype) is .some(symbol) && names.header(symbol) is .some(target)
+    return (provider, instance);
+}
+
+Witness? find_witness(
+    ir.Context& ctx, symbols.Symbols& names, providers.Table& groups,
+    ir.Symbol requirement, ir.Symbol provider, ir.Attribute prototype
+) {
+    guard func.symbol(ctx, prototype) is .some(symbol) && names.header(symbol) is .some(target)
         else { return null; }
     _ inherited = requirement == symbol;
     providers.Group? extension! = null;
@@ -1121,7 +1145,9 @@ public ir.Attribute? resolve_method(
     ir.Symbol requirement, parametric.Application bound, providers.Table& groups
 ) {
     guard bound.argument(ctx, 0) is .type_ref(base)
-        && find_witness(ctx, resolution, names, groups, layouts, requirement, base, bound) is .some(implementation)
+        && method_slot(ctx, resolution, groups, layouts, requirement, base, bound) is .some(provider, instance)
+        && resolution.method(ctx, requirement, provider, instance) is .some(prototype)
+        && find_witness(ctx, names, groups, requirement, provider, prototype) is .some(implementation)
         else { return null; }
     if (implementation.declaration == null) { return implementation.prototype; }
     guard implementation.bind(ctx, layouts, base, bound) is .some(binding) else { return null; }
