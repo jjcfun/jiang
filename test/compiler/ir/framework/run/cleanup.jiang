@@ -1,0 +1,185 @@
+// compiler-integration
+#doc(module)
+    检查正常所有权分析发布的清理控制流。沿操作数找到被清理的位置，避免依赖块编号或临时值编号。
+#end
+import std;
+alias ir = import "../../../../../src/compiler/ir";
+alias arith = import "../../../../../src/compiler/dialect/core/arith";
+alias aggregate = import "../../../../../src/compiler/dialect/core/aggregate";
+alias func = import "../../../../../src/compiler/dialect/core/func";
+alias jiang = import "../../../../../src/compiler/dialect/jiang";
+alias convert = import "../../../../../src/compiler/pipeline/convert.jiang";
+alias pipeline = import "../../../../../src/compiler/pipeline/pipeline.jiang";
+alias inputs = import "../../../../../src/compiler/pipeline/inputs.jiang";
+alias packages = import "../../../../../src/compiler/pipeline/package_graph.jiang";
+alias stages = import "../../../../../src/compiler/pipeline/stages.jiang";
+alias diagnostic = import "../../../../../src/compiler/diagnostic.jiang";
+alias domains = import "../../../../../src/compiler/support/domains.jiang";
+alias fs = import "../../../../../src/compiler/system/fs.jiang";
+
+ir.Operation producer(ir.Body& body, ir.Value value) {
+    guard body.definition(value) is .result(op, _) else { assert(false); return body.root(); }
+    return op;
+}
+
+UInt64 bits(ir.Context& ctx, ir.Body& body, ir.Value value) {
+    return arith.IntegerConstant.decode(ctx, body.attrs(producer(body, value))[0])$.some().bits;
+}
+
+/// 只有条件成立时才允许清理，结束后回到与跳过清理相同的后继。
+ir.Operation condition(convert.Pipeline& p, ir.Body& body, ir.Operation action) {
+    _ live = body.parent_block(action)$.some();
+    _ end = body.last(live)$.some();
+    assert(body.name(end) == p.branches.br);
+    for Int i in 0..body.block_count() {
+        _ branch = body.last(body.block(i))$.some();
+        if (body.name(branch) == p.branches.cond_br && body.successor(branch, 0) == live) {
+            assert(body.successor(branch, 1) == body.successor(end, 0));
+            return producer(body, body.input(branch, 0));
+        }
+    }
+    assert(false);
+    return body.root();
+}
+
+/// 沿同一基本块检查写入顺序。常量可以在块中其他位置定义。
+Void flag_update(
+    ir.Context& ctx, ir.Body& body, ir.Operation change, ir.Value flag, Bool write, ir.OperationName store
+) {
+    _ cursor! = if write { body.next(change) } else { body.previous(change) };
+    while cursor is .some(op) {
+        if (ctx.prototype(body.name(op)) == store && body.input(op, 0) == flag) {
+            assert(bits(ctx, body, body.input(op, 1)) == (if write { UInt64(1) } else { UInt64(0) }));
+            return;
+        }
+        cursor = if write { body.next(op) } else { body.previous(op) };
+    }
+    assert(false);
+}
+
+Void transfer(convert.Pipeline& p, ir.Body& body, ir.Symbol relay, ir.Symbol destructor) {
+    _ ctx = p.ctx$.ref();
+    _ ops = p.loan_ops();
+    assert(ir.verify(ctx, body) == null);
+    Int assigned! = 0;
+    Int moved! = 0;
+    Int received! = 0;
+    Int exits! = 0;
+    for Int i in 0..body.operation_count() {
+        _ op = body.operation(i);
+        _ kind = ctx.prototype(body.name(op));
+        if (kind == p.source.ret) { exits += 1; }
+        if (kind != ops.effects.free) { continue; }
+        _ slot = body.input(op, 0);
+        _ drop = body.previous(op)$.some();
+        assert(ctx.prototype(body.name(drop)) == ops.effects.drop
+            && func.symbol(ctx, body.attrs(drop)[0]) == destructor);
+        _ address = producer(body, body.input(drop, 0));
+        assert(ctx.prototype(body.name(address)) == ops.effects.cleanup_pointee && body.input(address, 0) == slot);
+        _ storage = producer(body, slot);
+        _ empty = body.input_count(storage) == 0;
+        if (!empty) {
+            _ origin = producer(body, body.input(storage, 0));
+            if (ctx.prototype(body.name(origin)) == p.source.call) {
+                assert(func.symbol(ctx, body.attrs(origin)[0]) == relay);
+                assert(body.parent_block(origin) == body.parent_block(op));
+                received += 1;
+                continue;
+            }
+        }
+        _ load = condition(p, body, op);
+        assert(ctx.prototype(body.name(load)) == ops.effects.read);
+        _ flag = body.input(load, 0);
+        _ initial = body.input(producer(body, flag), 0);
+        assert(bits(ctx, body, initial) == (if empty { UInt64(0) } else { UInt64(1) }));
+        _ cursor! = body.first_use(slot);
+        while cursor is .some(index) {
+            _ use = body.use_at(index);
+            cursor = use.next;
+            guard p.slot_update(body, use.user) is .some(write) else { continue; }
+            assert(write == empty);
+            flag_update(ctx, body, use.user, flag, write, ops.effects.store);
+            if write { assigned += 1; }
+            else {
+                _ call = body.next(use.user)$.some();
+                assert(ctx.prototype(body.name(call)) == p.source.call && body.input(call, 0) == body.result(use.user));
+                assert(func.symbol(ctx, body.attrs(call)[0]) == relay);
+                moved += 1;
+            }
+        }
+    }
+    assert(assigned == 1 && moved == 1 && received == 1 && exits == 1);
+}
+
+/// 从析构或释放沿字段回到载荷，再核对分支比较的是同一位置的同一判别值。
+Void tagged(convert.Pipeline& p, ir.Body& body, ir.Symbol destructor, Bool optional) {
+    _ ctx = p.ctx$.ref();
+    _ effects = p.loan_ops().effects;
+    assert(ir.verify(ctx, body) == null);
+    Int[2] drops! = [0, 0];
+    Int[2] frees! = [0, 0];
+    for Int i in 0..body.operation_count() {
+        _ op = body.operation(i);
+        _ kind = ctx.prototype(body.name(op));
+        if (kind != effects.drop && kind != effects.free) { continue; }
+        _ field! = producer(body, body.input(op, 0));
+        if (kind == effects.drop) {
+            assert(func.symbol(ctx, body.attrs(op)[0]) == destructor);
+            if (ctx.prototype(body.name(field)) == effects.cleanup_pointee) {
+                field = producer(body, body.input(field, 0));
+            }
+        }
+        _ count = if optional { 1 } else { 2 };
+        for Int j in 0..count {
+            assert(ctx.prototype(body.name(field)) == effects.field
+                && aggregate.index_of(ctx, body.attrs(field)[0]) == 0);
+            field = producer(body, body.input(field, 0));
+        }
+        assert(ctx.prototype(body.name(field)) == p.payload && body.parent_block(field) == body.parent_block(op));
+        _ index = aggregate.index_of(ctx, body.attrs(field)[0])$.some();
+        _ compare = condition(p, body, op);
+        assert(ctx.prototype(body.name(compare)) == p.math.cmpi);
+        assert(arith.decode_predicate(ctx, body.attrs(compare)[0]) == arith.Predicate.eq);
+        _ tag = producer(body, body.input(compare, 0));
+        assert(ctx.prototype(body.name(tag)) == effects.cleanup_tag && body.input(tag, 0) == body.input(field, 0));
+        assert(bits(ctx, body, body.input(compare, 1)) == UInt64(index));
+        if (kind == effects.drop) { drops[index] += 1; } else { frees[index] += 1; }
+    }
+    if optional { assert(drops[0] == 0 && frees[0] == 0 && drops[1] == 2 && frees[1] == 1); }
+    else { assert(drops[0] == 2 && frees[0] == 2 && drops[1] == 2 && frees[1] == 2); }
+}
+
+async Int run() {
+    _ p! = convert.Pipeline();
+    _ ops = jiang.FunctionOps.define(p.ctx$.mut_ref());
+    p.ctx.publish_operations();
+    _ pass = p.function_pass(ops);
+    _ q! = jiang.signatures.Requests(pipeline.target(p$.ref()));
+    _ graph! = packages.Graph();
+    _ loaded! = inputs.FileInputs();
+    _ output! = stages.Publication();
+    _ errors! = diagnostic.DiagnosticStore();
+    _ path = try fs.canonical_path("test/rebuild/run/drop_paths.jiang") catch { return 1; };
+    _ entry = p.ctx.sources.load_path(path[..])$.some();
+    assert(loaded.refresh(p$.mut_ref(), pass$.ref(), entry, graph$.mut_ref(),
+        q$.mut_ref(), output$.mut_ref(), errors$.mut_ref()) != null && errors.empty());
+    _ view = loaded.program(p$.ref(), q$.ref())$.some();
+    _ ctx = p.ctx$.ref();
+    _ names = view.names();
+    _ item = names.container(ctx, 0, "Item")$.some();
+    _ destructor = names.definition(ctx, item, "deinit")$.some();
+    _ relay = names.definition(ctx, null, "relay")$.some();
+    _ access! = output.exclusive();
+    _ functions = access.value().results$.ref();
+    _ moved = view.body(functions, names.definition(ctx, null, "transfer")$.some())$.some();
+    transfer(p$.ref(), moved.body$.ref(), relay, destructor);
+    _ opt = view.body(functions, names.definition(ctx, null, "optional")$.some())$.some();
+    tagged(p$.ref(), opt.body$.ref(), destructor, true);
+    _ result = view.body(functions, names.definition(ctx, null, "exercise")$.some())$.some();
+    tagged(p$.ref(), result.body$.ref(), destructor, false);
+    return 0;
+}
+
+Int main() {
+    return coroutine.sync(domains.coordinator) { run() };
+}
