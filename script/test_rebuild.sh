@@ -2943,12 +2943,12 @@ grep -Fq 'jiang.ownership.borrow_slice(' "$work/slice_param.sema"
 grep -Fq '!core.mem.slice<!core.arith.sindex<64>, 0, bits(42)>' "$work/slice_param.core"
 if grep -Eq 'jiang.(array|const_param)|@run::@S' "$work/slice_param.core"; then exit 1; fi
 
-# 枚举形参先读取底层整数，再恢复名义标签。具名常量和限定成员共享同一绑定。
+# 枚举形参直接读取名义类型。具名常量和限定成员共享同一实例。
 src=test/rebuild/run/enum_arg_identity.jiang
 "$JIANGC" --function score --dump-sema -o "$work/enum_arg.sema" "$src"
-grep -F 'jiang.const_read()' "$work/enum_arg.sema" | grep -Fq '!core.aggregate.tag<@Kind, !core.arith.si<8>>'
+grep -Fq ': !core.aggregate.tag<@<types>::@Kind, !core.arith.si<8>> = jiang.const_read()' "$work/enum_arg.sema"
 "$JIANGC" --dump-core -o "$work/enum_arg.core" "$src"
-test "$(grep -c '^core.func.func(.*@score::@instance' "$work/enum_arg.core")" -eq 1
+test "$(grep -Fc 'core.func.func() #core.func.signature<@score::@<instance.' "$work/enum_arg.core")" -eq 1
 grep -Fq 'core.aggregate.tag(' "$work/enum_arg.core"
 if grep -Eq 'jiang.(const_read|const_param)' "$work/enum_arg.core"; then exit 1; fi
 
