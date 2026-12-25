@@ -2073,20 +2073,22 @@ for item in priority method labels defaults result cycle effects unsafe cleanup 
     ranks overloads method_overload method_explicit method_mixed method_priority method_constraint method_single integer integer_layout \
     float explicit_integer explicit_float; do
     src="test/rebuild/run/specialization_extension_$item.jiang"
-    "$JIANGC" --dump-resolution -o "$work/extension-$item.ir" "$src"
-    test "$(grep -c 'jiang[.]inferred_call().*@marker' "$work/extension-$item.ir")" -eq 1
+    "$JIANGC" --dump-sema -o "$work/extension-$item.ir" "$src"
+    test "$(grep -c 'jiang[.]call(.*signature<@marker::@<instance' "$work/extension-$item.ir")" -eq 1
 done
-test "$(grep -c 'jiang[.]inferred_call().*@score' "$work/extension-method.ir")" -eq 1
-test "$(grep -c 'jiang[.]inferred_call().*@note' "$work/extension-deferred.ir")" -eq 2
-"$JIANGC" --dump-sema -o "$work/extension-bound.ir" test/rebuild/run/specialization_extension_deferred.jiang
+test "$(grep -c 'jiang[.]call(.*@score::@<instance' "$work/extension-method.ir")" -eq 2
+test "$(grep -c 'jiang[.]call(.*signature<@note::@<instance' "$work/extension-deferred.ir")" -eq 2
 awk '
     /^jiang[.]func/ { template = /signature<@use,/ }
-    /jiang[.]default_argument/ { if (!template) exit 1; count++ }
+    /jiang[.]call[(][)].*@<default[.][01]>/ { if (!template) exit 1; count++ }
     END { if (count != 4) exit 1 }
-' "$work/extension-bound.ir"
+' "$work/extension-deferred.ir"
 "$JIANGC" --dump-core -o "$work/extension-bound.core" test/rebuild/run/specialization_extension_deferred.jiang
 if grep -q 'jiang[.]default_argument' "$work/extension-bound.core"; then exit 1; fi
-grep -q 'jiang[.]selected_call().*@count' "$work/extension-priority.ir"
+grep -Eq 'jiang[.]call\(.*@count::@<instance' "$work/extension-priority.ir"
+"$JIANGC" --dump-core -o "$work/extension-priority.core" test/rebuild/run/specialization_extension_priority.jiang
+grep -Eq 'core.func.call\(.*@count, .*array<.*sindex<64>, 2>' "$work/extension-priority.core"
+grep -Eq 'core.func.call\(.*@count::@<instance.*array<.*sindex<64>, 1>' "$work/extension-priority.core"
 
 # 默认实参的查询由调用方模板持有，实际副作用仍在每个省略参数的位置发生。
 src=test/rebuild/run/specialization_defaults.jiang
