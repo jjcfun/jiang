@@ -118,7 +118,7 @@ Jiang 的生产者在读取处登记版本。下表列出典型输入，每次�
 
 | 请求 | 生产者实际读取的输入示例 |
 | --- | --- |
-| 文件语法 | 以文件身份和入口文法区分请求，读取 SourceStore 的源码修订与解析规则 |
+| 文件语法 | 以文件身份和入口文法区分请求，读取 ir.SourceManager 的源码修订与解析规则 |
 | 目录边界 | 每个实际探测的 `package.jiang` 读取所在路径的源码版本，包含确定缺失的情形 |
 | 本地声明 | 本文件语法中的声明头和位置 |
 | 名称、签名 | 本地声明、导入目标、可见候选、转发和类型路径 |
@@ -146,7 +146,10 @@ Jiang 的生产者在读取处登记版本。下表列出典型输入，每次�
 
 ### 输入与声明
 
-[SourceStore](../../src/compiler/source/store.jiang) 管理路径、覆盖内容和修订号。
+[ir.SourceManager](../../src/compiler/ir/sources.jiang) 管理路径、覆盖内容和修订号。
+`ir.Context.sources` 持有会话输入。驱动和包图目前仍显式传递管理器。
+`read` 和 `read_at` 在同步回调内借出当前修订的字节。撤销覆盖、磁盘读取失败或发现新内容哈希时，
+旧正文与行索引一起失效。缺少正文的请求返回诊断，长度为零的文件可以正常解析。
 [包图](../../src/compiler/pipeline/package_graph.jiang) 逐轮核对清单、依赖与目录边界。
 普通源码和包清单共用 [ParsedFile.request](../../src/compiler/pipeline/parse.jiang)，认领后调用同步 Parser。
 两种文法都读取文件的 `source_revision`，用文件身份和入口文法区分 `parsed_file` 请求。
@@ -295,7 +298,7 @@ IR 及其所属方言持有内容。派生索引必须能从有效事实恢复�
 
 | 数据 | 权威写入处 | 读取与撤回 |
 | --- | --- | --- |
-| 路径、源码、覆盖和修订 | [SourceStore](../../src/compiler/source/store.jiang) | 解析借用本轮文本。修改、删除或覆盖切换使相关输入失效，稳定文件身份和正文保留期分开管理 |
+| 路径、源码、覆盖和修订 | [ir.SourceManager](../../src/compiler/ir/sources.jiang) | 解析借用本轮文本。修改、删除或覆盖切换使相关输入失效，稳定文件身份和正文保留期分开管理 |
 | 清单字段、包边和目录边界 | [Graph](../../src/compiler/pipeline/package_graph.jiang) | 字段按清单修订复用。边界、存在性与目标变化时重新确认受影响的导入，包括上次缺失的路径 |
 | 文件语法 | syntax.File 持有文件根和隐式候选，根的声明区域独占子 Body | 任务移交当前语法。原始表达式保持可读，派生声明随本轮选择清除。替换前撤回旧结果并等待读者退出 |
 | 方言、符号身份、类型与属性 | [Context](../../src/compiler/ir/schema.jiang) | 会话内驻留。名称存在性由作用域判定，名义声明重建获得新身份。重置时一并淘汰依赖旧句柄的数据 |
@@ -331,12 +334,33 @@ JIR 由 Jiang 前端方言和适用的 Core 方言共同表达。用同一会话
 可以重算。仍由正文发布单元携带的词法作用域、延迟借用和模板展开条件应随定义
 一起传递，直到证实可以从 IR 重建。转储文本不包含这些附属状态，也不用于恢复会话。
 
+### 直接调用的验证边界
+
+[Pipeline](../../src/compiler/pipeline/convert.jiang#L95) 在 Jiang 语义方言中注册
+[func.Ops](../../src/compiler/dialect/core/func/func.jiang#L465)，并按调用点的实参类型与结果类型
+特化操作。查看 `jiang.sema.call` 时，应沿这个注册入口查找验证器。
+
+| 信息 | 持有位置与验证时机 |
+| --- | --- |
+| 未选调用 | Parsed JIR 保存被调用表达式、显式实参、参数标签和位置。绑定时按作用域查找候选。 |
+| 已选调用 | [check_call](../../src/compiler/dialect/core/func/func.jiang#L374) 要求 `core.func.signature` 有目标符号，并逐项核对参数数量、参数类型和结果类型。仅有目标名、候选符号或 `unresolved` 属性都不能交付。 |
+| 泛型依赖 | 签名可以引用模板形参。实例替换由泛型调用事实关联，依赖形参的类型仍须与调用操作的签名一致。 |
+| 请求状态 | 生产权和等待者由请求管理器记录。绑定或类型检查失败时保留诊断，撤回受影响的结果。 |
+
+[旧的待定调用验证](../../src/compiler/dialect/jiang/sema/sema.jiang#L325) 只约束该文件里
+`define_call` 注册的原型。正式管线用上表的注册入口。
+[直接调用回归](../../test/compiler/ir/framework/run/rebuild.jiang#L34) 通过实际管线取得操作，
+分别验证已选签名、未选属性和输入输出不匹配。
+[源码回归](../../test/rebuild/run/typed_call_boundary.jiang) 中的 `forward<T>` 已选定 `foo`，
+实参仍引用 `forward` 的形参 `T`。整数加法生成 `core.arith.addi`。
+[歧义调用](../../test/rebuild/fail/overload_ambiguous.jiang) 产生诊断，转储保持为空。
+
 ### 源码与语义的交界
 
 | 输入或结果 | 当前写入和读取路径 | 有效范围 |
 | --- | --- | --- |
-| 源码 | [SourceStore](../../src/compiler/source/store.jiang) 按路径或虚拟名分配身份，包图和驱动加载文件、覆盖与撤销。语言包的宿主编译有独立的输入表。 | 同一来源的文本变化使修订递增。撤销覆盖后须重新验证磁盘，文件缺失与空文本要分开记录。 |
-| 解析 | [文件任务](../../src/compiler/pipeline/tasks.jiang) 借用文本启动解析，包清单也经 [ParsedFile](../../src/compiler/pipeline/parse.jiang) 发布。源码修订是请求输入，文法参与结果键。 | 现有借用随请求等待和任务汇合延续。迁移到共享访问时，须把等待移到借用之外，在同步读取期间完成扫描与 DSL 展开，发布前验证输入。 |
+| 源码 | [ir.SourceManager](../../src/compiler/ir/sources.jiang) 按路径或虚拟名分配身份，包图和驱动加载文件、覆盖与撤销。语言包的宿主编译有独立的输入表。 | 同一来源的文本变化使修订递增。撤销覆盖后须重新验证磁盘，文件缺失与空文本要分开记录。 |
+| 解析 | [文件任务](../../src/compiler/pipeline/tasks.jiang) 用文件身份启动解析，包清单也经 [ParsedFile](../../src/compiler/pipeline/parse.jiang) 发布。源码修订是请求输入，文法参与结果键。 | 取得生产权后按修订借出正文，扫描和 DSL 展开在同步回调内完成，发布时复核输入。任务汇合前仍持有管理器的共享引用。 |
 | 位置 | 语法和正文的 `ir.Location` 保存来源与字节范围。诊断通过 [source_map](../../src/compiler/diagnostic/source_map.jiang) 转换坐标。 | 文件修订由所属单元记录。直接扫描文本和按行首索引查询应得到相同坐标。旧位置单独不能标识当前文本。 |
 | 语义 | 语法声明经绑定写入 `Symbols` 的声明图，解析请求将签名、约束、布局写入 `Resolution`，正文检查按定义或实例发布 Body。 | 绑定图仍含语法属性。候选和已选调用、泛型声明和实际替换需分别追踪。单项转储不含外部输入与请求依赖。 |
 

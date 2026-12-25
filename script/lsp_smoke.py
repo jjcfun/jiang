@@ -824,11 +824,11 @@ def check_compiler_source_definitions(binary):
     path = root / "src/compiler/diagnostic/reporter.jiang"
     text = path.read_text(encoding="utf-8")
     diagnostics = root / "src/compiler/diagnostic.jiang"
-    sources = root / "src/compiler/source/store.jiang"
+    sources = root / "src/compiler/ir/sources.jiang"
     cases = [
         ("diagnostic.DiagnosticStore& store", "DiagnosticStore", diagnostics, "public struct DiagnosticStore"),
-        ("source_store.SourceStore&! sources", "SourceStore", sources, "public struct SourceStore"),
-        ("sources.entry(source_id)", "entry", sources, "public source.SourceInfo& entry"),
+        ("ir.SourceManager&! sources", "SourceManager", sources, "public struct SourceManager"),
+        ("sources.entry(source_id)", "entry", sources, "public source.SourceInfo entry"),
         ("sources.ensure_source(source_id)", "ensure_source", sources, "public Bool ensure_source"),
     ]
     messages = [

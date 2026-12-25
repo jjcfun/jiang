@@ -1585,6 +1585,16 @@ sed -n '/^jiang\.sema\.func(/,$p' "$jir" | cmp - "$work/read.body"
 if "$JIANGC" --function absent --dump-sema-all "$bound" > "$work/absent.jir" 2>"$work/absent.err"; then exit 1; fi
 grep -qx unknown_function "$work/absent.err"
 test ! -s "$work/absent.jir"
+# 泛型实参可以依赖外层形参，已检查的调用必须有目标签名。歧义时不交付部分 JIR。
+typed="$work/typed-call.jir"
+"$JIANGC" --dump-sema-all -o "$typed" test/rebuild/run/typed_call_boundary.jiang
+grep -Eq 'generic_call<@forward, .*declaration<@foo, .*arguments<!core.generic.type<@forward::@T>' "$typed"
+grep -Eq 'jiang\.sema\.call\(.*\) #core\.func\.signature<@foo::@<instance\.[0-9]+>, !core\.generic\.type<@forward::@T>' "$typed"
+grep -Fq 'core.arith.addi(' "$typed"
+if grep -Eq '(!jiang\.sema\.pending|#jiang\.sema\.unresolved)' "$typed"; then exit 1; fi
+if "$JIANGC" --dump-sema-all test/rebuild/fail/overload_ambiguous.jiang > "$work/ambiguous.jir" 2>"$work/ambiguous.err"; then exit 1; fi
+grep -qx ambiguous_call_overload "$work/ambiguous.err"
+test ! -s "$work/ambiguous.jir"
 providers="$work/implementations.ir"
 "$JIANGC" --dump-resolution -o "$providers" test/rebuild/run/conformance_priority.jiang
 for form in concrete pattern instance; do

@@ -1,56 +1,38 @@
 #doc(module)
-    持有编译会话的源文件身份、按需正文和 overlay；不同会话的诊断快照独立保存。
+    管理文件与虚拟来源的身份、修订、正文和行索引。语言前端决定要加载的路径。
 #end
 
 alias table = import "../support/table.jiang";
 alias map = import "../support/map.jiang";
-alias arena = import "../support/arena.jiang";
 alias list = import "../support/list.jiang";
 alias source = import "../source.jiang";
+alias schema = import "./schema.jiang";
 alias env = import "../system/env.jiang";
 alias fs = import "../system/fs.jiang";
-alias process = import "../system/process.jiang";
 alias string = import "../support/string.jiang";
 import std;
 
-@region(names)
-public struct SourceStore: Movable {
-    @life(names)
-    table.ArrayTable<source.SourceId, source.SourceInfo> entries!;
-    table.SideTable<source.SourceId, source.Source> sources!;
-    @life(names)
-    map.WyHashMap<source.SourceKey, source.SourceId> by_key!;
-    arena.Arena text_arena!;
-    map.WyHashMap<source.SourceId, Bool> current_files!;
-    Path builtin_root;
+/// 表项独占名称，只有查询返回的 SourceInfo 借用它。哈希相同的来源仍逐个比较种类和名称。
+struct Entry: Movable {
+    Bool file;
+    UInt8[]^ name;
+    source.SourceId? previous;
+    UInt64? content_hash!;
+    Int revision!;
+}
 
-    public init(self) {
-        self.entries = table.ArrayTable<source.SourceId, source.SourceInfo>();
-        self.sources = table.SideTable<source.SourceId, source.Source>();
-        self.by_key = map.WyHashMap<source.SourceKey, source.SourceId>();
-        self.text_arena = arena.Arena();
-        self.current_files = map.WyHashMap<source.SourceId, Bool>();
-        self.builtin_root = compiler_resource_root();
-    }
+public struct SourceManager: Movable {
+    table.ArrayTable<source.SourceId, Entry> entries! = table.ArrayTable<source.SourceId, Entry>();
+    table.SideTable<source.SourceId, source.Source> sources! = table.SideTable<source.SourceId, source.Source>();
+    map.WyHashMap<UInt64, source.SourceId> heads! = map.WyHashMap<UInt64, source.SourceId>();
+    map.WyHashMap<source.SourceId, Bool> current_files! = map.WyHashMap<source.SourceId, Bool>();
 
-    /// 内建源码从安装包定位；普通用户源码仍相对于工作目录，源码仓库保留原路径身份。
-    public Path builtin_path(self, UInt8[]& path) {
-        Path normalized = std.path.normalize(path);
-        UInt8[]& text = normalized.bytes();
-        if (string.equal(self.builtin_root.bytes(), ".") || normalized.is_absolute()
-            || !(resource_path_prefix(text, "src/compiler/")
-            || resource_path_prefix(text, "src/std/") || resource_path_prefix(text, "src/lang/"))) {
-            return normalized;
-        }
-        return std.path.join(self.builtin_root.bytes(), text);
-    }
-
-    /// 新一轮编译重新验证磁盘输入；本轮首次读取后，所有 import 使用同一源码快照。
+    /// 新一轮编译重新验证磁盘输入。同轮导入复用首次读入的文本。
     public Void begin_generation(Self&! self) {
         self.current_files.clear();
     }
 
-    /// 返回本轮已读取或由 artifact header 验证的文件身份；overlay 始终以编辑器快照为准。
+    /// 返回本轮已读取或由缓存头验证的文件身份。编辑器覆盖优先。
     public source.SourceId? current_path(self, UInt8[]& path) {
         guard self.find(.file(path)) is .some(id) else { return null; }
         if (self.current_file(id)) { return id; }
@@ -62,7 +44,7 @@ public struct SourceStore: Movable {
         return self.has_overlay(id) || self.current_files.has(id);
     }
 
-    /// 记录本轮已经验证的磁盘快照；正文允许保持未物化状态。
+    /// 记录本轮已经验证的磁盘输入。正文允许保持未物化状态。
     public Void record_file_read(Self&! self, source.SourceId id) {
         self.current_files.set(id, true);
     }
@@ -70,7 +52,10 @@ public struct SourceStore: Movable {
     /// 每轮最多读取和哈希一次同一路径；返回稳定身份，避免 import 复制正文后重复登记。
     public source.SourceId? load_path(Self&! self, UInt8[]& path) {
         if (self.current_path(path) is .some(id) && self.has_source(id)) { return id; }
-        guard fs.read_all(path) is .some(text) else { return null; }
+        guard fs.read_all(path) is .some(text) else {
+            if self.find(.file(path)) is .some(id) { self.invalidate(id); }
+            return null;
+        }
         source.SourceId id = self.intern_path(path, text[..]);
         self.record_file_read(id);
         return id;
@@ -86,9 +71,8 @@ public struct SourceStore: Movable {
 
     public source.SourceId add_anonymous(Self&! self, UInt8[]& text) {
         source.SourceId id = self.entries.next_id();
-        self.entries.append(source.SourceInfo (
-            id = id,
-            key = .virtual(""),
+        self.entries.append(Entry(
+            file = false, name = copy_owned(""), previous = null,
             content_hash = source.content_hash(text),
             revision = 0,
         ));
@@ -129,7 +113,7 @@ public struct SourceStore: Movable {
         }
     }
 
-    /// 将依赖分析实际读取的文件登记回调用方，使输入保护与后续读取复用同一 SourceStore。
+    /// 将依赖分析实际读取的文件登记回调用方，使输入保护与后续读取复用同一 SourceManager。
     public Void import_file_inputs(Self&! self, Self& other) {
         Int index! = 0;
         while (index < other.len()) {
@@ -149,16 +133,25 @@ public struct SourceStore: Movable {
     public source.SourceId reserve_path(Self&! self, UInt8[]& path) {
         Path canonical = canonical_file_path(path);
         source.SourceKey key = .file(canonical.bytes());
-        if (lookup_source_id(self.by_key$.ref(), key) is .some(id)) { return id; }
+        if (self.lookup(key) is .some(id)) { return id; }
         return self.add_entry(key);
     }
 
     public Void record_content_hash(Self&! self, source.SourceId id, UInt64 content_hash) {
-        source.SourceInfo&! entry = self.entries.mut_ref_at(id);
-        if (entry.content_hash is .some(previous) && previous != content_hash) {
-            entry.revision = entry.revision + 1;
+        if self.entries.ref_at(id).content_hash is .some(previous) && previous != content_hash {
+            self.invalidate(id);
         }
-        entry.content_hash = content_hash;
+        self.entries.mut_ref_at(id).content_hash = content_hash;
+    }
+
+    /// 来源身份跨删除与重建保持稳定。连续缺失只撤销一次，重建不能复活旧位置。
+    public Void invalidate(Self&! self, source.SourceId id) {
+        self.current_files.remove(id);
+        self.sources.remove(id);
+        Entry&! entry = self.entries.mut_ref_at(id);
+        if (entry.content_hash == null) { return; }
+        entry.content_hash = null;
+        entry.revision += 1;
     }
 
     public source.SourceId intern_virtual(Self&! self, UInt8[]& name, UInt8[]& text) {
@@ -173,11 +166,8 @@ public struct SourceStore: Movable {
 
     public Bool clear_overlay(Self&! self, UInt8[]& path) {
         guard self.find(.file(path)) is .some(id) else { return false; }
-        guard self.sources.has(id) else { return false; }
-        source.Source&! loaded = self.sources.mut_ref_at(id);
-        if (!loaded.overlay) { return false; }
-        loaded.overlay = false;
-        self.current_files.remove(id);
+        if (!self.has_overlay(id)) { return false; }
+        self.invalidate(id);
         return true;
     }
 
@@ -190,15 +180,10 @@ public struct SourceStore: Movable {
         return self.has_overlay(id);
     }
 
-    public UInt8[]^? load_path_text(Self&! self, UInt8[]& path) {
-        guard self.load_path(path) is .some(id) else { return null; }
-        return copy_owned(self.sources.ref_at(id).text$.ref());
-    }
-
     source.SourceId intern_key(Self&! self, source.SourceKey key, UInt8[]& text) {
         UInt64 content_hash = source.content_hash(text);
-        if (lookup_source_id(self.by_key$.ref(), key) is .some(id)) {
-            source.SourceInfo&! entry = self.entries.mut_ref_at(id);
+        if (self.lookup(key) is .some(id)) {
+            Entry&! entry = self.entries.mut_ref_at(id);
             Bool changed = entry.content_hash == null || entry.content_hash$.some() != content_hash;
             if (changed && entry.content_hash != null) {
                 entry.revision = entry.revision + 1;
@@ -228,24 +213,32 @@ public struct SourceStore: Movable {
         return id;
     }
 
-    /// 名称只写入本仓库独占的块。移动仓库或扩张表都不移动字节，仓库销毁前不重置 Arena。
-    source.SourceId add_entry(Self&! self, source.SourceKey key, source.SourceInfo&? snapshot = null) {
-        _ text = source.source_key_value(key);
-        _ bytes = self.text_arena.copy_text(text);
-        UInt8[]& name = unsafe { bytes[0..text.length] };
-        source.SourceKey owned_key = if key.is_file() { .file(name) } else { .virtual(name) };
-        _ id = self.entries.next_id();
-        UInt64? content_hash! = null;
-        Int revision! = 0;
-        if snapshot is .some(original) {
-            content_hash = original.content_hash;
-            revision = original.revision;
-        } else {
-            self.by_key.set(owned_key, id);
+    source.SourceId? lookup(self, source.SourceKey key) {
+        _ name = source.source_key_value(key);
+        guard self.heads.get(source.content_hash(name)) is .some(head) else { return null; }
+        source.SourceId? current! = head$.get();
+        while current is .some(id) {
+            _ item = self.entries.ref_at(id);
+            if (item.file == key.is_file() && string.equal(item.name$.ref(), name)) { return id; }
+            current = item.previous;
         }
-        self.entries.append(source.SourceInfo(
-            id = id, key = owned_key, content_hash = content_hash, revision = revision
-        ));
+        return null;
+    }
+
+    source.SourceId add_entry(Self&! self, source.SourceKey key, source.SourceInfo&? original = null) {
+        _ name = source.source_key_value(key);
+        _ id = self.entries.next_id();
+        if original is .some(info) {
+            // 外部诊断独立分配身份，不参加本会话按名查找。
+            self.entries.append(Entry(file = false, name = copy_owned(name), previous = null,
+                content_hash = info.content_hash, revision = info.revision));
+        } else {
+            _ hash = source.content_hash(name);
+            source.SourceId? previous = if self.heads.get(hash) is .some(head) { head$.get() } else { null };
+            self.entries.append(Entry(file = key.is_file(), name = copy_owned(name), previous = previous,
+                content_hash = null, revision = 0));
+            self.heads.set(hash, id);
+        }
         return id;
     }
 
@@ -260,17 +253,17 @@ public struct SourceStore: Movable {
     // 仅在诊断等确实需要正文的路径上补载 file source；cache 命中本身仍只保留 SourceInfo。
     public Bool ensure_source(Self&! self, source.SourceId id) {
         if (self.sources.has(id)) { return true; }
-        source.SourceInfo& source_info = self.entries.ref_at(id);
-        guard source_info.key is .file(_ path) else { return false; }
-        guard self.load_path_text(path) is .some(text) else { return false; }
-        source.SourceId loaded = self.intern_path(path, text[..]);
-        return loaded == id && self.sources.has(id);
+        guard self.entry(id).key is .file(path) else { return false; }
+        _ name = std.path.normalize(path);
+        return self.load_path(name.bytes()) == id;
     }
 
     /// 条目按值读取，名称仍借用当前仓库，不能随键逃逸。
-    @life(return: self & self.names)
+    @life(return: self)
     public source.SourceInfo entry(self, source.SourceId id) {
-        return self.entries.get(id);
+        _ item = self.entries.ref_at(id);
+        source.SourceKey key = if item.file { .file(item.name$.ref()) } else { .virtual(item.name$.ref()) };
+        return source.SourceInfo(id = id, key = key, content_hash = item.content_hash, revision = item.revision);
     }
 
     public UInt64 content_hash(self, source.SourceId id) {
@@ -281,6 +274,30 @@ public struct SourceStore: Movable {
         return self.entries.ref_at(id).revision;
     }
 
+    @life(return: self)
+    UInt8[]&? text_for(self, source.SourceId id, Int revision) {
+        if (!self.has_source(id) || self.revision(id) != revision) { return null; }
+        return self.get(id).text$.ref();
+    }
+
+    /// 在同一次共享借用内核对来源和修订。返回值不能带出回调参数的借用。
+    @life(return: action.r)
+    public R? read<R>(self, source.SourceId id, Int revision, FnOnce<R r, UInt8[]& bytes> action) {
+        guard self.text_for(id, revision) is .some(bytes) else { return null; }
+        return action(bytes);
+    }
+
+    /// 字节范围允许文件末尾的空区间。先验证剩余长度，避免区间终点溢出。
+    @life(return: action.r)
+    public R? read_at<R>(self, schema.Location site, Int revision, FnOnce<R r, UInt8[]& bytes> action) {
+        guard site.source is .some(index) && index >= 0 else { return null; }
+        guard self.text_for(source.SourceId(index), revision) is .some(bytes) else { return null; }
+        if (site.start < 0 || site.length < 0 || site.start > bytes.length
+            || site.length > bytes.length - site.start) { return null; }
+        return action(bytes[site.start..site.start + site.length]);
+    }
+
+    @life(return: self)
     public source.Source& get(self, source.SourceId id) {
         return self.sources.ref_at(id);
     }
@@ -297,32 +314,15 @@ public struct SourceStore: Movable {
         if (key is .file(_ path)) {
             Path canonical = canonical_file_path(path);
             source.SourceKey canonical_key = .file(canonical.bytes());
-            guard self.by_key.get(canonical_key) is .some(id) else { return null; }
-            return id$.get();
+            return self.lookup(canonical_key);
         }
-        guard self.by_key.get(key) is .some(id) else { return null; }
-        return id$.get();
+        return self.lookup(key);
     }
 
 }
 
-/// 优先使用当前源码仓库；发行包沿真实可执行文件定位，支持 PATH 和 bin 符号链接。
-Path compiler_resource_root() {
-    if (fs.file_exists("src/compiler/core.jiang")) { return Path("."); }
-    process.ProgramArguments args = process.arguments();
-    if (args.length == 0) { return Path("."); }
-    guard env.find_executable(args.argument(0)[..]) is .some(executable) else { return Path("."); }
-    UInt8[]^ resolved = try fs.canonical_path(executable[..]) catch { return Path("."); };
-    Path root = std.path.normalize(std.path.dirname(std.path.dirname(resolved[..])));
-    Path core = std.path.join(root.bytes(), "src/compiler/core.jiang");
-    if (!fs.file_exists(core.bytes())) { return Path("."); }
-    return root;
-}
-
-/// 只识别编译器内部约定的源码目录，避免重定向普通项目文件。
-Bool resource_path_prefix(UInt8[]& path, UInt8[]& prefix) {
-    return path.length >= prefix.length && string.equal(path[0..prefix.length], prefix);
-}
+// 名称和正文都由表内条目独占。共享访问只读，写入和扩容要求独占借用。
+public unsafe extend SourceManager: Sendable;
 
 UInt8[]^ copy_owned(UInt8[]& bytes) {
     std.Vector<UInt8> result! = std.Vector<UInt8>(bytes.length);
@@ -332,14 +332,6 @@ UInt8[]^ copy_owned(UInt8[]& bytes) {
         index = index + 1;
     }
     return result.into_slice();
-}
-
-source.SourceId? lookup_source_id(
-    map.WyHashMap<source.SourceKey, source.SourceId>& by_key,
-    source.SourceKey key
-) {
-    guard by_key.get(key) is .some(id) else { return null; }
-    return id$.get();
 }
 
 Path canonical_file_path(UInt8[]& path) {
