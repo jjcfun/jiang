@@ -53,7 +53,7 @@ def check_host(host, work):
     for name, expected in ROOTS.items():
         package = f"test/rebuild/run/language_{name}"
         syntax = compile_case("--dump-syntax", package)
-        actual = re.findall(r"^jiang\.syntax\.(\w+)\(", syntax, re.MULTILINE)
+        actual = re.findall(r"^jiang\.(\w+)\(", syntax, re.MULTILINE)
         if actual != expected:
             raise SystemExit(f"{package} expected {expected}, got {actual}")
         binary = work / name

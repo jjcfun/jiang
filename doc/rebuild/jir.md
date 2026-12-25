@@ -174,7 +174,7 @@ JIR 通过 IR Framework 表达、验证、查询和转换程序。一组描述�
 ## 维护者参考
 
 以下内容供维护编译器时查阅。前半部分说明多个独立单元怎样组成同一个程序，
-后半部分对照迁移中的源码和转储。当前仍能看到 `jiang.syntax`、`jiang.sema` 和语言包的 `Ast` 接口。
+后半部分对照源码和转储。解析和检查共用 `jiang`，通过操作和引用判断哪些问题已经求解。语言包当前仍保留 `Ast` 兼容接口。
 
 <details>
 <summary>程序关系与验证规则</summary>
@@ -244,16 +244,17 @@ JIR 通过 IR Framework 表达、验证、查询和转换程序。一组描述�
 
 ### 程序入口
 
-[语义转储](../../src/compiler/pipeline/lowering.jiang) 依次读取绑定图、解析图和选中的函数正文。
+[程序视图](../../src/compiler/pipeline/jir.jiang) 关联同一批声明和求解结果。可以先查名字和签名，等需要时再读正文。
+[语义转储](../../src/compiler/pipeline/lowering.jiang) 依次展示绑定图、解析图和选中的函数正文。
 用 [bound_paths](../../test/rebuild/run/bound_paths.jiang) 指定 `--function read --dump-sema-all`，
 可以看到三个独立根。去掉选择条件后，同一对声明图可以服务多份正文。
 
 | 已有根 | 内容 | 如何关联 |
 | --- | --- | --- |
-| `jiang.syntax.file` | 当前文件解析出的声明及源码位置 | 文件身份、修订、解析文法。可单独读取其声明子 Body |
-| `jiang.sema.bindings` | 源文件模块、符号、导入、别名、重载链、声明头和形参 | 声明符号带有作用域。绑定记录所属模块，导入记录目标模块 |
-| `jiang.sema.resolution` | 已解析签名、布局、实现选择和待复核的约束 | 按声明符号和实例实参关联，须区分定义与调用点 |
-| `jiang.sema.func` | 某个函数的语义正文，可含 place、ownership 和 Core 操作 | 根签名引用函数符号，发布记录另存正文版本和依赖 |
+| `jiang.file` | 当前文件解析出的声明及源码位置 | 文件身份、修订、解析文法。可单独读取其声明子 Body |
+| `jiang.bindings` | 源文件模块、符号、导入、别名、重载链、声明头和形参 | 声明符号带有作用域。绑定记录所属模块，导入记录目标模块 |
+| `jiang.resolution` | 已解析签名、布局、实现选择和待复核的约束 | 按声明符号和实例实参关联，须区分定义与调用点 |
+| `jiang.func` | 某个函数的语义正文，可含 place、ownership 和 Core 操作 | 根签名引用函数符号，发布记录另存正文版本和依赖 |
 
 [源码模块登记](../../src/compiler/dialect/jiang/sema/symbols.jiang) 中的 `source_module` 保存图内模块序号、
 文件编号和可选的包根文件编号。这里的模块按源文件登记，语言中的目录模块另由
@@ -347,8 +348,8 @@ Bool 族首，下一项公开。解析图含两份 declared，main 的两个 cal
 [Stage](../../src/compiler/pipeline/stages.jiang) 选择驱动输出，不能用来证明某个定义已经完成检查。
 
 [PassManager](../../src/compiler/ir/pass.jiang) 调用前端提供的转换和检查逻辑。
-例如函数转换以语法根为输入，生成语义函数。所有权检查的输入和输出均为
-`jiang.sema.func`。两者都能通过结构验证，检查结果还要经过发布流程。
+例如函数转换读取 `jiang.function` 中按求值顺序排列的表达式，生成带签名的 `jiang.func`。所有权检查的输入和输出均为
+`jiang.func`。两者都能通过结构验证，检查结果还要经过发布流程。
 [ConversionTarget](../../src/compiler/ir/conversion.jiang) 规定转换可以保留哪些操作、方言和重写规则。
 [请求管理器](../../src/compiler/ir/requests.jiang) 记录生产、依赖、等待和撤回。等待中的任务尚无可交付结果。
 

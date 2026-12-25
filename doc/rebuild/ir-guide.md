@@ -2,8 +2,8 @@
 
 Jiang 0.7 编译器入门 · 十八课
 
-本文用目标设计中的 `jiang` 表示主体方言。教学示例省略了部分信息。
-如果你在转储里看到 `jiang.syntax` 和 `jiang.sema`，可以对照 [JIR 设计与现状](jir.md)。
+本文用 `jiang` 表示主体方言。教学示例省略了部分信息。
+如果你在旧版转储里看到 `jiang.syntax` 和 `jiang.sema`，可以对照 [JIR 设计与现状](jir.md)。
 
 ## 目录
 
