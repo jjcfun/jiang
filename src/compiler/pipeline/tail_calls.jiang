@@ -1,0 +1,109 @@
+#doc(module)
+    在运行期 Core 转换到 LLVM 前，把直接返回的安全自调用改成块参数回边。编译期执行仍按调用计数。
+#end
+alias ir = import "../ir";
+alias arith = import "../dialect/core/arith";
+alias func = import "../dialect/core/func";
+alias ownership = import "../dialect/jiang/ownership";
+alias list = import "../support/list.jiang";
+
+public struct TailCalls: Copyable, Sendable {
+    public func.Ops functions;
+    public ir.OperationName br;
+    public ir.OperationName alloc;
+    public ir.OperationName alloc_init;
+
+    /// 直接返回，或把结果转交给只有返回指令的合流块。不能跳过清理或其他计算。
+    Bool forwards(self, ir.Context& ctx, ir.Body& body, ir.Operation end) {
+        if (body.input_count(end) != 1) { return false; }
+        if (ctx.prototype(body.name(end)) == self.functions.ret) { return true; }
+        if (body.name(end) != self.br) { return false; }
+        _ join = body.successor(end, 0);
+        guard body.argument_count(join) == 1 && body.first(join) is .some(exit)
+            && ctx.prototype(body.name(exit)) == self.functions.ret
+            && body.input(exit, 0) == body.argument(join, 0) else { return false; }
+        // 保留合流块的普通前驱，不能产生没有输入的块参数。
+        for Int i in 0..body.block_count() {
+            _ other = body.last(body.block(i))$.some();
+            if (other == end || body.name(other) != self.br || body.successor(other, 0) != join) { continue; }
+            if body.previous(other) is .some(prev) && ctx.prototype(body.name(prev)) == self.functions.call
+                && body.attrs(prev)[0] == body.attrs(body.root())[0] { continue; }
+            return true;
+        }
+        return false;
+    }
+
+    /// 完整签名包含具体函数身份。仅接收数值和原样传回的形参借用，排除局部地址和析构责任。
+    Bool safe(self, ir.Context& ctx, ir.Body& body, ir.Block entry, ir.Operation call) {
+        _ numbers = arith.dialect(ctx);
+        for Int i in 0..body.input_count(call) {
+            _ value = body.input(call, i);
+            _ t = body.type_of(value);
+            if (arith.IntegerType.decode(ctx, numbers, t) != null || arith.float_width(ctx, numbers, t) != null) {
+                continue;
+            }
+            if (value != body.argument(entry, i) || ownership.loan_kind(ctx, t) == null) { return false; }
+        }
+        return true;
+    }
+
+    public Void apply(self, ir.Context& ctx, ir.Body&! body) {
+        _ root = body.root();
+        guard body.entry(body.region(root, 0)) is .some(entry) else { return; }
+        if (body.attrs(root).length == 0) { return; }
+        _ signature = body.attrs(root)[0];
+        _ calls! = list.ArrayList<ir.Operation>();
+        Bool checked! = false;
+        for Int i in 0..body.block_count() {
+            _ block = body.block(i);
+            guard body.parent_region(block) == body.parent_region(entry) && body.last(block) is .some(end)
+                && body.previous(end) is .some(op) && ctx.prototype(body.name(op)) == self.functions.call
+                && body.attrs(op).length > 0 && body.attrs(op)[0] == signature else { continue; }
+            // 只对有自调用候选的函数做额外验证。损坏的输入留给转换流程报告。
+            if (!checked) {
+                if (!self.functions.verify(ctx, body) || func.is_async(ctx, signature)) { return; }
+                checked = true;
+            }
+            guard self.forwards(ctx, body, end) && body.input(end, 0) == body.result(op)
+                && self.safe(ctx, body, entry, op)
+                && body.first_use(body.result(op)) is .some(edge) && body.use_at(edge).next == null
+                else { continue; }
+            calls.add(op);
+        }
+        if (calls.empty()) { return; }
+        // 栈分配若随循环执行，栈空间仍会不断增加。
+        for Int i in 1..body.operation_count() {
+            _ kind = ctx.prototype(body.name(body.operation(i)));
+            if (kind == self.alloc || kind == self.alloc_init) { return; }
+        }
+        _ types! = list.ArrayList<ir.Type>();
+        _ args! = list.ArrayList<ir.Value>();
+        for Int i in 0..body.argument_count(entry) {
+            _ arg = body.argument(entry, i);
+            types.add(body.type_of(arg));
+            args.add(arg);
+        }
+        _ region = body.parent_region(entry);
+        _ loop = body.add_block(region, types.slice());
+        _ first = body.first(entry)$.some();
+        _ suffix = body.detach_before(first);
+        body.append_suffix(loop, suffix);
+        for Int i in 0..args.len() {
+            _ next = body.argument(loop, i);
+            assert(body.replace_uses(args.get(i), next));
+        }
+        ir.Block[1] targets = [loop];
+        _ loc = body.location(first);
+        body.append(ctx, entry, self.br, args.slice(), loc, targets[..]);
+        ir.Attribute[0] empty = [];
+        for op in calls.slice() {
+            _ end = body.next(op)$.some();
+            args.clear();
+            for Int i in 0..body.input_count(op) { args.add(body.input(op, i)); }
+            assert(body.refine(ctx, end, self.br, args.slice(), empty[..], loop));
+            _ site = body.location(op);
+            body.set_location(end, site);
+        }
+        assert(body.erase(ctx, calls.slice()));
+    }
+}
