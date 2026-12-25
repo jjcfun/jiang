@@ -29,7 +29,8 @@ assert_startup_entry() {
   local path="$1"
   local expected="$2"
   local entries
-  entries="$(grep -E '^define .*@(main|__main_void|_start)\(' "$path" | sed -E 's/.*@([^ (]+)\(.*/\1/' || true)"
+  # LLVM 允许用双引号包住外部链接名。按符号身份检查，同时拒绝额外入口。
+  entries="$(sed -En 's/^define [^@]*@"?(main|__main_void|_start)"?\(.*/\1/p' "$path")"
   if [ "$entries" != "$expected" ]; then
     echo "unexpected startup entry in $path: expected '$expected', got '$entries'" >&2
     return 1
@@ -231,6 +232,38 @@ EOF
 check_output_delivery
 printf 'PASS output delivery\n'
 
+# 记录实际交给 clang 的参数并继续执行。目标文件不消费链接选项，最终链接保留输入顺序。
+check_target_arguments() {
+  local dir="$SMOKE_BUILD_DIR/target arguments"
+  mkdir -p "$dir"
+  cat >"$dir/clang" <<'EOF'
+#!/bin/sh
+set -eu
+printf '%s\n' "$@" >"$ARGUMENT_LOG"
+exec "$REAL_CLANG" "$@"
+EOF
+  chmod +x "$dir/clang"
+  REAL_CLANG="$clang_bin" ARGUMENT_LOG="$dir/object.args" "$compiler_bin" \
+    --target wasm32-unknown-unknown --emit-obj --mode release --linker "$dir/clang" \
+    --link-arg "link only" -o "$dir/result.o" "$sample"
+  assert_file_matches "$dir/result.o" "WebAssembly"
+  grep -Fxq -- '-c' "$dir/object.args"
+  grep -Fxq -- '-O2' "$dir/object.args"
+  awk '$0 == "-target" { getline; if ($0 == "wasm32-unknown-unknown") found++ } END { exit found != 1 }' \
+    "$dir/object.args"
+  if grep -Fq 'link only' "$dir/object.args"; then return 1; fi
+  REAL_CLANG="$clang_bin" ARGUMENT_LOG="$dir/link.args" "$compiler_bin" \
+    --target x86_64-unknown-linux-gnu --no-link-libc --linker "$dir/clang" \
+    --link-arg "-Wl,--gc-sections" --link-arg "-Wl,--no-gc-sections" -o "$dir/program" "$sample"
+  assert_file_matches "$dir/program" "ELF 64-bit.*x86-64"
+  grep -Fxq -- '-nostdlib' "$dir/link.args"
+  grep -Fxq -- '-static' "$dir/link.args"
+  printf '%s\n' '-Wl,--gc-sections' '-Wl,--no-gc-sections' >"$dir/expected"
+  tail -n 2 "$dir/link.args" | cmp "$dir/expected" -
+}
+check_target_arguments
+printf 'PASS target arguments\n'
+
 # 工具链资源缺失没有用户源码位置。隔离工作目录，保留真实核心声明和用户输入。
 check_missing_resources() {
   local compiler dir resource
@@ -293,11 +326,11 @@ test -s "$sample_obj"
 test -s "$alloc_no_libc_ll"
 grep -q "__jiang_malloc" "$alloc_no_libc_ll"
 grep -q "__jiang_free" "$alloc_no_libc_ll"
-if grep -q "@malloc(" "$alloc_no_libc_ll"; then
+if grep -Eq '@"?malloc"?\(' "$alloc_no_libc_ll"; then
   echo "unexpected malloc reference in --no-link-libc LLVM output" >&2
   exit 1
 fi
-if grep -q "@free(" "$alloc_no_libc_ll"; then
+if grep -Eq '@"?free"?\(' "$alloc_no_libc_ll"; then
   echo "unexpected free reference in --no-link-libc LLVM output" >&2
   exit 1
 fi
@@ -329,11 +362,11 @@ esac
 test -s "$alloc_linux_no_libc_ll"
 grep -q "__jiang_malloc" "$alloc_linux_no_libc_ll"
 grep -q "__jiang_free" "$alloc_linux_no_libc_ll"
-if grep -q "@malloc(" "$alloc_linux_no_libc_ll"; then
+if grep -Eq '@"?malloc"?\(' "$alloc_linux_no_libc_ll"; then
   echo "unexpected malloc reference in linux --no-link-libc LLVM output" >&2
   exit 1
 fi
-if grep -q "@free(" "$alloc_linux_no_libc_ll"; then
+if grep -Eq '@"?free"?\(' "$alloc_linux_no_libc_ll"; then
   echo "unexpected free reference in linux --no-link-libc LLVM output" >&2
   exit 1
 fi
@@ -357,11 +390,11 @@ fi
 test -s "$alloc_wasm_ll"
 grep -q "__jiang_malloc" "$alloc_wasm_ll"
 grep -q "__jiang_free" "$alloc_wasm_ll"
-if grep -q "@malloc(" "$alloc_wasm_ll"; then
+if grep -Eq '@"?malloc"?\(' "$alloc_wasm_ll"; then
   echo "unexpected malloc reference in wasm LLVM output" >&2
   exit 1
 fi
-if grep -q "@free(" "$alloc_wasm_ll"; then
+if grep -Eq '@"?free"?\(' "$alloc_wasm_ll"; then
   echo "unexpected free reference in wasm LLVM output" >&2
   exit 1
 fi
@@ -406,7 +439,7 @@ grep -q 'target triple = "x86_64-unknown-linux-gnu"' "$system_fs_linux_ll"
 test -s "$system_fs_linux_no_libc_ll"
 assert_startup_entry "$system_fs_linux_no_libc_ll" _start
 grep -q 'target triple = "x86_64-unknown-linux-gnu"' "$system_fs_linux_no_libc_ll"
-if grep -Eq "^declare .*@(getenv|posix_spawn|opendir|memcpy|memset)\\b" "$system_fs_linux_no_libc_ll"; then
+if grep -Eq '^declare [^@]*@"?(getenv|posix_spawn|opendir|memcpy|memset)"?\(' "$system_fs_linux_no_libc_ll"; then
   echo "unexpected hosted/libc symbol in linux no-libc system provider LLVM output" >&2
   exit 1
 fi
@@ -428,6 +461,19 @@ grep -q 'target datalayout = ' "$wasm_target_ll"
 "$compiler_bin" --target wasm32-unknown-unknown --emit-obj -o "$wasm_target_obj" "$sample"
 test -s "$wasm_target_obj"
 assert_file_matches "$wasm_target_obj" "WebAssembly"
+
+# 无 libc 的切片、断言和重定位必须可以独立链接。安装 Wasmtime 时也执行这些对象。
+for case_name in literal_global sentinel_variant_aligned direct_ir_enum_life_slice variant_slice_alignment; do
+  prefix="$SMOKE_BUILD_DIR/wasm_$case_name"
+  "$compiler_bin" --target wasm32-unknown-unknown --linker "$clang_bin" --emit-obj \
+    -o "$prefix.o" "$ROOT_DIR/test/rebuild/run/$case_name.jiang"
+  "$LLVM_BINDIR/wasm-ld" --no-entry --export=__jiang_main "$prefix.o" -o "$prefix.wasm"
+  if command -v wasmtime >/dev/null 2>&1; then
+    wasmtime -C cache=n --invoke __jiang_main "$prefix.wasm" >"$prefix.result"
+    test "$(cat "$prefix.result")" = 42
+    printf 'PASS wasm32 %s\n' "$case_name"
+  fi
+done
 
 "$compiler_bin" --target wasm32-wasi --emit-llvm -o "$wasi_target_ll" "$sample"
 test -s "$wasi_target_ll"
@@ -469,6 +515,14 @@ fi
   >"$linux_no_libc_exe_log" 2>&1
 test -s "$SMOKE_BUILD_DIR/minimal_linux_no_libc_exe"
 assert_file_matches "$SMOKE_BUILD_DIR/minimal_linux_no_libc_exe" "ELF 64-bit.*x86-64"
+# lld 在找不到入口时也可能成功返回，核对 ELF 头中的实际入口。
+linux_exe="$SMOKE_BUILD_DIR/minimal_linux_no_libc_exe"
+entry="$("$LLVM_BINDIR/llvm-readelf" -h "$linux_exe" | awk '/Entry point address:/ {print $NF}')"
+start="$("$LLVM_BINDIR/llvm-nm" "$linux_exe" | awk '$3 == "_start" {print $1}')"
+test -n "$entry"
+test -n "$start"
+test "$((entry))" -ne 0
+test "$((entry))" -eq "$((16#$start))"
 
 set +e
 "$compiler_bin" --target aarch64-unknown-linux-gnu --no-link-libc \
