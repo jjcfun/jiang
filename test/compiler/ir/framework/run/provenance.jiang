@@ -1,0 +1,271 @@
+// compiler-integration
+#doc(module)
+    从 JIR 的定义、使用和块参数核对地址来源。经过方言转换后，以 LLVM 参数契约检查逃逸边界。
+#end
+import std;
+alias ir = import "../../../../../src/compiler/ir";
+alias func = import "../../../../../src/compiler/dialect/core/func";
+alias mem = import "../../../../../src/compiler/dialect/core/mem";
+alias aggregate = import "../../../../../src/compiler/dialect/core/aggregate";
+alias jiang = import "../../../../../src/compiler/dialect/jiang";
+alias convert = import "../../../../../src/compiler/pipeline/convert.jiang";
+alias emit = import "../../../../../src/compiler/pipeline/emit.jiang";
+
+ir.Operation producer(ir.Body& body, ir.Value value) {
+    guard body.definition(value) is .result(op, _) else { assert(false); return body.root(); }
+    return op;
+}
+
+enum Exit { read, write, returned, unknown }
+
+/// 两个后继都带实参，第二个位置传递引用。回边再次传递同一个引用。
+Void loop(Exit sink) {
+    _ pipeline = convert.Pipeline();
+    _ p = pipeline$.ref();
+    _ ctx = p.ctx$.ref();
+    _ loc = ir.Location(source = null, start = 0, length = 0);
+    _ loan = p.loan(p.word, sink == .write);
+    ir.Type[2] components = [loan, loan];
+    _ callback = func.pointer(ctx, components[..]);
+    ir.Type[3] args = [loan, p.flag, callback];
+    _ result = if sink == .read || sink == .write { p.word } else { loan };
+    _ name = ctx.intern_symbol(null, "loop")$.some();
+    ir.Attribute[1] attrs = [func.signature(ctx, name, result, args[..])];
+    _ body! = ir.Body.create(ctx, p.source.func, loc, attrs[..]);
+    _ region = body.region(body.root(), 0);
+    _ entry = body.add_block(region, args[..]);
+    ir.Type[2] pair = [p.flag, loan];
+    _ head = body.add_block(region, pair[..]);
+    _ done = body.add_block(region, pair[..]);
+    _ param = body.argument(entry, 0);
+    guard body.definition(param) is .argument(origin, position) else { assert(false); return; }
+    assert(origin == entry && position == 0);
+    ir.Value[2] initial = [body.argument(entry, 1), param];
+    ir.Block[1] start = [head];
+    body.append(ctx, entry, p.branches.br, initial[..], loc, start[..]);
+    check_edge(ctx, body$.ref(), param, body.argument(head, 1));
+    _ flag = body.argument(head, 0);
+    _ current = body.argument(head, 1);
+    ir.Value[5] step = [flag, flag, current, flag, current];
+    ir.Block[2] targets = [head, done];
+    _ branch = body.append(ctx, head, p.branches.cond_br, step[..], loc, targets[..]);
+    _ final_value = body.argument(done, 1);
+    ir.Value output! = final_value;
+    if (sink == .read) {
+        _ slot = p.dereference(body$.mut_ref(), done, final_value, loc);
+        _ read = p.read_value(body.type_of(slot), p.word);
+        ir.Value[1] address = [slot];
+        output = body.result(body.append(ctx, done, read, address[..], loc));
+    } else if (sink == .write) {
+        _ slot = p.dereference(body$.mut_ref(), done, final_value, loc);
+        output = p.constant(body$.mut_ref(), done, p.word, 7, loc);
+        ir.Value[2] write = [slot, output];
+        body.append(ctx, done, p.store(body.type_of(slot), p.word), write[..], loc);
+    } else if (sink == .unknown) {
+        ir.Value[2] call = [body.argument(entry, 2), final_value];
+        output = p.indirect(body$.mut_ref(), done, call[..], loc);
+    }
+    ir.Value[1] values = [output];
+    body.append(ctx, done, p.ret(result), values[..], loc);
+    assert(p.source.verify(ctx, body$.ref()));
+    _ cursor! = body.first_use(flag);
+    while cursor is .some(index) {
+        _ use = body.use_at(index);
+        assert(use.user == branch);
+        if (use.position == 0) { assert(body.forwarded_argument(ctx, use) == null); }
+        else { assert(body.forwarded_argument(ctx, use) == body.argument(targets[(use.position - 1) / 2], 0)); }
+        cursor = use.next;
+    }
+    assert(p.to_core.convert(ctx, body$.mut_ref()) == null && p.functions.verify(ctx, body$.ref()));
+    assert(p.to_llvm.convert(ctx, body$.mut_ref()) == null && p.target.functions.verify(ctx, body$.ref()));
+    _ buffer! = std.StringBuilder();
+    {
+        _ out! = emit.Output(buffer = buffer$.mut_ref(), release = true);
+        assert(emit.function(out$.mut_ref(), ctx, body$.ref(), p.target, 0));
+    }
+    _ text = buffer.into_string();
+    assert(text.contains(" = phi ptr "));
+    if (sink == .read) { assert(text.contains("ptr dereferenceable(8) captures(none) readonly %v0")); }
+    if (sink == .write) { assert(text.contains("ptr noalias dereferenceable(8) captures(none) %v0")); }
+    if (sink == .returned) { assert(text.contains("ptr dereferenceable(8) readonly %v0")); }
+    if (sink == .unknown) { assert(text.contains("ptr dereferenceable(8) %v0")); }
+}
+
+/// 入口支配的块也可能不可达。交替查询时，排除定义块的搜索不能污染普通可达性。
+Void check_flow(ir.Body& body, ir.Block left, ir.Block right, ir.Block merge, ir.Block dead) {
+    _ analysis! = ir.AnalysisManager();
+    assert(analysis.reachable(body, body.block(0)) && analysis.reachable(body, merge));
+    assert(!analysis.reachable(body, dead));
+    assert(!analysis.dominates(body, left, merge) && !analysis.dominates(body, right, merge));
+    assert(analysis.reachable(body, right) && !analysis.reachable(body, dead));
+}
+
+ir.Value frame(convert.Pipeline& p, ir.Body&! body, ir.Block block, ir.Type t, ir.Location loc) {
+    _ ctx = p.ctx$.ref();
+    ir.Type[2] fields = [p.word, t];
+    _ address = jiang.place.reference(ctx, p.loan_ops().places, aggregate.tuple(ctx, fields[..]));
+    ir.Value[0] empty = [];
+    _ name = ctx.specialize_type(p.frame, 0, address);
+    return body.result(body.append(ctx, block, name, empty[..], loc));
+}
+
+Void check_edge(ir.Context& ctx, ir.Body& body, ir.Value source, ir.Value target) {
+    _ use = body.use_at(body.first_use(source)$.some());
+    assert(use.next == null && body.forwarded_argument(ctx, use) == target);
+}
+
+/// 一支借用参数中的元素，另一支借用栈上临时值。借用检查必须拒绝返回可能悬空的引用。
+Void join(Bool escape) {
+    _ pipeline = convert.Pipeline();
+    _ p = pipeline$.ref();
+    _ ctx = p.ctx$.ref();
+    _ loc = ir.Location(source = null, start = 0, length = 0);
+    _ loan = p.loan(p.word, false);
+    _ array = aggregate.ArrayType(element = p.word, length = 2).type_of(ctx);
+    ir.Type[2] parts = [loan, loan];
+    ir.Type[4] args = [p.loan(array, false), p.flag, func.pointer(ctx, parts[..]), p.loan(loan, true)];
+    ir.Type[0] empty = [];
+    _ name = ctx.intern_symbol(null, "join")$.some();
+    _ sig = func.signature(ctx, name, loan, args[..], asynchronous = func.asynchronous(ctx));
+    _ contract! = jiang.ownership.regions.Contracts();
+    contract.sources.append(jiang.ownership.regions.Source(signature = sig, parameter = 0, input = 0, output = 0));
+    ir.Attribute[1] attrs = [contract.reference_signature(ctx, sig)];
+    _ body! = ir.Body.create(ctx, p.source.func, loc, attrs[..]);
+    _ region = body.region(body.root(), 0);
+    _ entry = body.add_block(region, args[..]);
+    _ left = body.add_block(region, empty[..]);
+    _ right = body.add_block(region, empty[..]);
+    _ merge = body.add_block(region, parts[..1]);
+    _ done = body.add_block(region, parts[..1]);
+    _ dead = body.add_block(region, empty[..]);
+    _ storage = frame(p, body$.mut_ref(), entry, loan, loc);
+    _ index = p.constant(body$.mut_ref(), entry, p.word, 0, loc);
+    ir.Value[1] seed = [index];
+    _ local = body.append(ctx, entry, p.allocate(p.word, false), seed[..], loc);
+    _ slot = body.result(local);
+    ir.Block[2] targets = [left, right];
+    ir.Value[1] condition = [body.argument(entry, 1)];
+    _ param = body.argument(entry, 0);
+    _ base = p.dereference(body$.mut_ref(), entry, param, loc);
+    _ element = p.index_address(body$.mut_ref(), entry, base, index, loc);
+    _ first = p.unary(body$.mut_ref(), entry, p.borrow, element, loan, loc);
+    body.append(ctx, entry, p.branches.cond_br, condition[..], loc, targets[..]);
+    p.jump(body$.mut_ref(), left, merge, loc, first);
+    _ second = p.unary(body$.mut_ref(), right, p.borrow, slot, loan, loc);
+    p.jump(body$.mut_ref(), right, merge, loc, second);
+    _ joined = body.argument(merge, 0);
+    _ output = body.argument(done, 0);
+    if (escape) {
+        ir.Value[2] call = [body.argument(entry, 2), joined];
+        _ unknown = p.indirect(body$.mut_ref(), merge, call[..], loc);
+        p.jump(body$.mut_ref(), merge, done, loc, unknown);
+        _ invoke = producer(body$.ref(), unknown);
+        assert(ctx.prototype(body.name(invoke)) == p.source.call_indirect);
+        assert(body.input(invoke, 1) == joined && func.contract(ctx, args[2]) == null);
+        check_edge(ctx, body$.ref(), unknown, output);
+        _ external = body.argument(entry, 3);
+        _ dest = p.dereference(body$.mut_ref(), done, external, loc);
+        _ field = p.field_address(body$.mut_ref(), done, storage, 1, loc);
+        ir.Value[2] destinations = [dest, field];
+        for target in destinations {
+            ir.Value[2] write = [target, joined];
+            _ store = body.append(ctx, done, p.store(body.type_of(target), loan), write[..], loc);
+            assert(p.stores(body$.ref(), store) && body.input(store, 1) == joined);
+        }
+        assert(body.input(producer(body$.ref(), dest), 0) == body.argument(entry, 3));
+        assert(body.input(producer(body$.ref(), field), 0) == storage);
+    } else {
+        p.jump(body$.mut_ref(), merge, done, loc, joined);
+        check_edge(ctx, body$.ref(), joined, output);
+    }
+    ir.Value[1] values = [output];
+    _ ret = body.append(ctx, done, p.ret(loan), values[..], loc);
+    ir.Value[0] none = [];
+    body.append(ctx, dead, p.control.cancelled, none[..], loc);
+    assert(p.source.verify(ctx, body$.ref()));
+    check_flow(body$.ref(), left, right, merge, dead);
+    check_edge(ctx, body$.ref(), first, joined);
+    check_edge(ctx, body$.ref(), second, joined);
+    assert(body.input(ret, 0) == output && body.input(producer(body$.ref(), first), 0) == element);
+    assert(body.input(producer(body$.ref(), element), 0) == base);
+    assert(body.input(producer(body$.ref(), base), 0) == param);
+    assert(ctx.prototype(body.name(local)) == p.loan_ops().slots.local);
+    assert(body.input(producer(body$.ref(), second), 0) == slot);
+    if (escape) { return; }
+    guard check_loans(p, body$.ref()) is .some(failure) else { assert(false); return; }
+    assert(failure.problem == .escape);
+    // 只改一条入边，汇合后的所有引用都来自允许返回的参数，保留原有局部槽和借用。
+    _ jump = body.last(right)$.some();
+    assert(body.set_input(jump, 0, first));
+    assert(p.source.verify(ctx, body$.ref()) && check_loans(p, body$.ref()) == null);
+    // 保留同一个分析器，改写再撤回后继。控制流版本变化后必须重新搜索。
+    _ analysis! = ir.AnalysisManager();
+    ir.Attribute[0] no_attrs = [];
+    assert(!analysis.reachable(body$.ref(), dead));
+    assert(body.refine(ctx, jump, p.branches.br, none[..], no_attrs[..], dead));
+    assert(analysis.reachable(body$.ref(), dead));
+    ir.Value[1] restore = [first];
+    assert(body.refine(ctx, jump, p.branches.br, restore[..], no_attrs[..], merge));
+    assert(!analysis.reachable(body$.ref(), dead) && p.source.verify(ctx, body$.ref()));
+}
+
+jiang.ownership.loans.Issue? check_loans(convert.Pipeline& p, ir.Body& body) {
+    _ ctx = p.ctx$.ref();
+    _ contracts! = jiang.ownership.regions.Contracts();
+    _ layouts = jiang.shapes.Table();
+    _ positions = jiang.place.Positions();
+    jiang.place.Scope[0] scopes = [];
+    assert(contracts.read_body(ctx, body, p.source.call, p.source.call_indirect, layouts$.ref()) == null);
+    return jiang.ownership.loans.check(ctx, body, p.loan_ops(), contracts$.mut_ref(), scopes[..],
+        positions$.ref(), layouts$.ref());
+}
+
+/// 从返回的聚合反向检查每个字段。相同类型的借用仍能区分全局和协程帧。
+Void storage_origins() {
+    _ pipeline = convert.Pipeline();
+    _ p = pipeline$.ref();
+    _ ctx = p.ctx$.ref();
+    _ site = ir.Location(source = null, start = 0, length = 0);
+    _ loan = p.loan(p.word, false);
+    ir.Type[3] fields = [loan, mem.box_type(ctx, p.word), loan];
+    _ result = aggregate.tuple(ctx, fields[..]);
+    ir.Type[1] args = [p.word];
+    _ name = ctx.intern_symbol(null, "origins")$.some();
+    ir.Attribute[1] attrs = [func.signature(ctx, name, result, args[..], asynchronous = func.asynchronous(ctx))];
+    _ body! = ir.Body.create(ctx, p.source.func, site, attrs[..]);
+    _ entry = body.add_block(body.region(body.root(), 0), args[..]);
+    _ storage = frame(p, body$.mut_ref(), entry, p.word, site);
+    _ field = p.field_address(body$.mut_ref(), entry, storage, 1, site);
+    _ binding = p.global_binding(ctx.intern_symbol(null, "global")$.some(), p.word, false);
+    _ address = p.address_of(body$.mut_ref(), entry, binding, site);
+    _ param = body.argument(entry, 0);
+    _ heap = p.box(body$.mut_ref(), entry, param, site);
+    _ global_ref = p.unary(body$.mut_ref(), entry, p.borrow, address, loan, site);
+    _ saved_ref = p.unary(body$.mut_ref(), entry, p.borrow, field, loan, site);
+    ir.Value[3] values = [global_ref, heap, saved_ref];
+    ir.Value[1] output = [p.pack(body$.mut_ref(), entry, result, values[..], site)];
+    _ ret = body.append(ctx, entry, p.ret(result), output[..], site);
+    assert(p.source.verify(ctx, body$.ref()));
+    _ pack = producer(body$.ref(), body.input(ret, 0));
+    assert(p.packed(body$.ref(), pack));
+    _ first = producer(body$.ref(), body.input(pack, 0));
+    _ global = producer(body$.ref(), body.input(first, 0));
+    assert(ctx.prototype(body.name(global)) == p.globals.address_of && body.attrs(global)[0] == binding);
+    _ allocation = producer(body$.ref(), body.input(pack, 1));
+    assert(p.boxed_init(body$.ref(), allocation) && body.input(allocation, 0) == param);
+    _ last = producer(body$.ref(), body.input(pack, 2));
+    _ projection = producer(body$.ref(), body.input(last, 0));
+    _ root = producer(body$.ref(), body.input(projection, 0));
+    assert(ctx.prototype(body.name(root)) == p.frame);
+}
+
+Int main() {
+    storage_origins();
+    join(false);
+    join(true);
+    loop(.read);
+    loop(.write);
+    loop(.returned);
+    loop(.unknown);
+    return 0;
+}
