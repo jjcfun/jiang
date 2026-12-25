@@ -150,6 +150,11 @@ Jiang 的生产者在读取处登记版本。下表列出典型输入，每次�
 `ir.Context.sources` 持有会话输入。驱动和包图目前仍显式传递管理器。
 `read` 和 `read_at` 在同步回调内借出当前修订的字节。撤销覆盖、磁盘读取失败或发现新内容哈希时，
 旧正文与行索引一起失效。缺少正文的请求返回诊断，长度为零的文件可以正常解析。
+`inspect` 在同一次修订检查后借出正文和行索引，引用不能带出回调。
+[坐标转换](../../src/compiler/diagnostic/source_map.jiang) 在缺少行索引时从文件开头扫描，
+已有索引时从目标行扫描。两种路径都把 CR 和 LF 之间的偏移归到下一行第 0 列。
+UTF-16 反查只返回字符边界，拒绝代理对中点。无效 UTF-8 按每个无效字节一列处理。
+[逐字节对照](../../test/compiler/ir/framework/run/source_positions.jiang) 验证只读查询不会建立行索引。
 [包图](../../src/compiler/pipeline/package_graph.jiang) 逐轮核对清单、依赖与目录边界。
 普通源码和包清单共用 [ParsedFile.request](../../src/compiler/pipeline/parse.jiang)，认领后调用同步 Parser。
 两种文法都读取文件的 `source_revision`，用文件身份和入口文法区分 `parsed_file` 请求。
