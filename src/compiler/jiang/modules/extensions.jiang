@@ -1,0 +1,312 @@
+#doc(module)
+    在独立编译会话中给入口类型附加工厂。保留包根私有可见性和原始路径，加载后立即移除临时库。
+#end
+import std;
+import ir;
+alias jiang = import "../definitions.jiang";
+alias source = import "../../source.jiang";
+alias interner = import "../../lexical/interner.jiang";
+alias list = import "../../support/list.jiang";
+alias string = import "../../support/string.jiang";
+alias ident = import "../../support/ident.jiang";
+alias diagnostic = import "../../diagnostic.jiang";
+alias fs = import "../../system/fs.jiang";
+alias process = import "../../system/process.jiang";
+alias parser = import "../syntax/parse.jiang";
+alias compilation = import "../compile.jiang";
+alias packages = import "./graph.jiang";
+alias language = import "../syntax/extensions.jiang";
+alias convert = import "../conversion/context.jiang";
+alias native = import "../../backend/native.jiang";
+
+/// 可选扫描和共享状态只从当前实现的直接方法取得。无状态入口只需 convert。
+Void factory(
+    std.StringBuilder&! out, ir.Context& ctx, jiang.FunctionOps ops, ir.Body& root, UInt8[]& name, UInt8[]& original
+) {
+    Bool custom_scan! = false;
+    jiang.TypeExpr? state! = null;
+    _ owner = jiang.spelling(ctx, name);
+    for ref item in root.children().slice() {
+        guard ops.header(ctx, item) is .some(method) && method.container == owner else { continue; }
+        _ label = ctx.attribute_name(method.name);
+        if (string.equal(label, "scan")) { custom_scan = true; }
+        if string.equal(label, "create_context") && method.result is .some(result) {
+            state = jiang.TypeExpr.decode(ctx, result);
+        }
+    }
+    out.append("\nalias __JiangSyntax = std.jiang;\nalias __JiangIR = std.ir;\n");
+    out.append("alias __JiangABI = std.jiang.host;\n");
+    out.append("alias __JiangEntry = ");
+    out.append_valid_utf8(name);
+    out.append(";\nalias __JiangState = ");
+    // 包装代码追加在入口所在文件，类型名在同一作用域解析。存储和销毁共用同一个类型。
+    if state is .some(t) { out.append_valid_utf8(original[t.start..t.end]); out.append(";\n"); }
+    else { out.append("__JiangSyntax.EmptyState;\n"); }
+    out.append("unsafe Void* __jiang_store<T>(T v) { _ p = T$.alloc(1); p[0] = v; return p$.as(Void*); }\n");
+    out.append("unsafe Void __jiang_free<T>(Void* p) { _ a = p$.as(T*); a[0]$.addr()$.destroy(); a$.dealloc(); }\n");
+    out.append("@link_symbol(\"jiang_language\") public Void* __jiang_language(__JiangSyntax.Session& s) {\n");
+    if (state != null) {
+        out.append("    return unsafe { __jiang_store<__JiangState>(__JiangEntry.create_context(s)) };\n}\n");
+    }
+    else { out.append("    return unsafe { __jiang_store(__JiangSyntax.EmptyState()) };\n}\n"); }
+    out.append("@link_symbol(\"jiang_close\") public Void __jiang_close(Void* p) {\n");
+    out.append("    unsafe { __jiang_free<__JiangState>(p); }\n}\n");
+    out.append("@link_symbol(\"jiang_block\") public Void* __jiang_block() {\n");
+    out.append("    return unsafe { __jiang_store(__JiangEntry()) };\n}\n");
+    out.append("@link_symbol(\"jiang_drop\") public Void __jiang_drop(Void* p) {\n");
+    out.append("    unsafe { __jiang_free<__JiangEntry>(p); }\n}\n");
+    out.append("@link_symbol(\"jiang_scan\") public Void __jiang_scan(Void* p, Void* l, __JiangSyntax.Input& i,\n");
+    out.append("    __JiangABI.SyntaxCallbacks& cb, __JiangSyntax.ScanResult&! r) {\n");
+    if (custom_scan) {
+        invocation(out);
+        out.append("    r$.set(v.scan(i$.get(), ctx$.ref()));\n}\n");
+    } else { out.append("    r$.set(__JiangABI.scan_default(cb, i$.get()));\n}\n"); }
+    out.append("@where(C: __JiangIR.Conversion<Input = __JiangSyntax.Input, Output = __JiangSyntax.Ast,\n");
+    out.append("    Target = __JiangSyntax.Target, Construction = __JiangSyntax.Builder>)\n");
+    out.append("Void __jiang_contract<C>(C&! v) {}\n");
+    out.append("@link_symbol(\"jiang_convert\") public Bool __jiang_convert(\n");
+    out.append("    Void* p, Void* l, __JiangSyntax.Input& i,\n");
+    out.append("    __JiangABI.SyntaxCallbacks& cb) {\n");
+    invocation(out);
+    out.append("    __jiang_contract<__JiangEntry>(v);\n");
+    out.append("    _ b! = __JiangSyntax.Builder(cb);\n");
+    out.append("    _ input! = i$.get();\n");
+    out.append("    _ result = v.convert(ctx$.ref(), input$.mut_ref(), b$.mut_ref());\n");
+    out.append("    return __JiangABI.finish_ast(cb, result);\n}\n");
+}
+
+Void invocation(std.StringBuilder&! out) {
+    out.append("    _ ctx = __JiangSyntax.Context<__JiangState>(cb, unsafe { l$.as(__JiangState&) });\n");
+    out.append("    __JiangEntry&! v = unsafe { p$.as(__JiangEntry&!) };\n");
+}
+
+/// 声明身份由宿主确定。库内只检查 Trait 并借出显示名，不向宿主输出指针身份。
+Bool dialects(
+    std.StringBuilder&! out, ir.Context& ctx, ir.Body& root, ir.Context& host,
+    ir.SourceManager& files, source.SourceId manifest, source.SourceId file,
+    list.ArrayList<ir.Symbol>&! definitions, BuildError&! error
+) {
+    ir.Symbol? scope! = null;
+    for ref item in root.children().slice() {
+        if (item.name(item.root()) != jiang.record_op(ctx)) { continue; }
+        guard jiang.Record.decode(ctx, item.attrs(item.root())) is .some(record)
+            && record.entry is .some(attr) && jiang.decode_entry(ctx, jiang.dialect(ctx), attr) == jiang.Entry.dialect
+            else { continue; }
+        _ name = ctx.attribute_name(record.name);
+        if (!ident.is_ident_name(name)) { return false; }
+        if (definitions.empty()) {
+            guard packages.Graph.source_path(files, files.entry(manifest).name()) is .some(pkg)
+                && packages.Graph.source_path(files, files.entry(file).name()) is .some(path)
+                && host.intern_symbol(null, pkg.bytes()) is .some(owner)
+                && host.intern_symbol(owner, path.bytes()) is .some(id) else { return false; }
+            scope = id;
+            out.append("Int __jiang_label<D: __JiangIR.Dialect>(UInt8**! data) {\n");
+            out.append("    _ text = D.name();\n");
+            out.append("    unsafe { data[0] = text$.ptr(); }\n    return text.length;\n}\n");
+            out.append("@link_symbol(\"jiang_dialect_name\") public Int __jiang_dialect_name(Int i, UInt8**! p) {\n");
+        }
+        guard host.intern_symbol(scope, name) is .some(symbol) else { return false; }
+        error.dialects.add((out.slice().length, item.location(item.root())));
+        out.append("    if (i == ");
+        out.append(definitions.len());
+        out.append(") { return __jiang_label<");
+        out.append_valid_utf8(name);
+        out.append(">(p); }\n");
+        definitions.add(symbol);
+    }
+    if (!definitions.empty()) {
+        out.append("    return -1;\n}\n");
+        out.append("Void __jiang_install<D: __JiangIR.Dialect>(__JiangIR.Registry& r) { D.register(r); }\n");
+        out.append("@link_symbol(\"jiang_dialect_register\") public Void __jiang_register(Int i, __JiangIR.Registry& r) {\n");
+        for Int i in 0..definitions.len() {
+            out.append("    if (i == ");
+            out.append(i);
+            out.append(") { __jiang_install<");
+            out.append_valid_utf8(host.symbol_name(definitions.get(i)));
+            out.append(">(r); return; }\n");
+        }
+        out.append("}\n");
+    }
+    out.append("@link_symbol(\"jiang_host_version\") public Int __jiang_version() { __JiangIR.host_version }\n");
+    out.append("@link_symbol(\"jiang_registry_abi\") public Int __jiang_abi() { __JiangIR.registry_abi }\n");
+    return true;
+}
+
+/// 仅在根文件选择显式语法入口。方言入口由语义图按类型登记，不参与块名查找。
+@life(return: ctx)
+UInt8[]&? entry(
+    ir.Context& ctx, ir.Body& root, ir.Context& host, ir.Attribute key,
+    list.ArrayList<ir.Attribute>&! names, BuildError&! error
+) {
+    _ wanted = jiang.spelling(ctx, host.attribute_name(key));
+    for Int i in 0..root.children().len() {
+        _ item = root.children().ref_at(i);
+        if (item.name(item.root()) != jiang.record_op(ctx)) { continue; }
+        guard jiang.Record.decode(ctx, item.attrs(item.root())) is .some(record)
+            && record.entry is .some(attr) && jiang.decode_entry(ctx, jiang.dialect(ctx), attr) == jiang.Entry.syntax
+            else { continue; }
+        _ keys = ctx.arguments(attr)[1..];
+        for arg in keys {
+            guard arg is .attribute(name) && name == wanted else { continue; }
+            for other in keys {
+                if other is .attribute(alias_name) { names.add(jiang.spelling(host, ctx.attribute_name(alias_name))); }
+            }
+            error.entry_site = item.location(item.root());
+            return ctx.attribute_name(record.name);
+        }
+    }
+    error.code = if host.attribute_name(key).length == 0 { "lang_syntax_missing" } else { "syntax_entry_not_found" };
+    return null;
+}
+
+struct BuildError: Movable {
+    UInt8[]& code! = "lang_syntax_build_failed";
+    ir.Location? entry_site! = null;
+    source.SourceId? generated! = null;
+    Int original_length! = 0;
+    list.ArrayList<(Int, ir.Location)> dialects! = list.ArrayList<(Int, ir.Location)>();
+}
+
+/// 编译产物和失败诊断都使用父会话的文件身份。入口末尾追加的工厂不属于原文件。
+(source.SourceId, Int)? parent_input(
+    ir.SourceManager& parent, ir.SourceManager& inputs, source.SourceId file, BuildError& build,
+    Int? revision = null
+) {
+    guard inputs.entry(file).key is .file(path) && parent.load_path(path) is .some(id)
+        && parent.loaded_revision(id) is .some(version) else { return null; }
+    Int? prefix = if build.generated == file { build.original_length } else { null };
+    if inputs.read<Bool>(file, revision ?? inputs.revision(file), { [parent, id, version, prefix] bytes =>
+        _ length = prefix ?? bytes.length;
+        length <= bytes.length && parent.matches(id, version, bytes[..length])
+    }) != true { return null; }
+    return (id, version);
+}
+
+@life()
+async language.Product? compile(
+    ir.Context& host, ir.Attribute? key,
+    convert.Context&! p, source.SourceId manifest, ir.SourceManager& parent,
+    interner.SymbolStore&! symbols, Bool release, diagnostic.DiagnosticStore&! errors, BuildError&! error
+) {
+    _ ops = jiang.FunctionOps.define(p.ctx$.mut_ref());
+    p.ctx.publish_operations();
+    _ graph! = packages.Graph(release = release);
+    _ files = p.ctx.sources$.ref();
+    guard graph.load(p.ctx$.ref(), ops, files, manifest, errors) is .some(root)
+        && files.ensure_source(root) else { return null; }
+    _ names! = list.ArrayList<ir.Attribute>();
+    _ definitions! = list.ArrayList<ir.Symbol>();
+    _ text! = std.StringBuilder();
+    {
+        _ ctx = p.ctx$.ref();
+        _ revision = files.revision(root);
+        guard files.read<parser.ParsedFile>(root, revision, { [ctx, ops, root, revision, ref! text] original =>
+            text.append_valid_utf8(original);
+            parser.ParsedFile.parse(ctx, ops, root.index, original, revision)
+        }) is .some(unit) else { return null; }
+        if (!unit.ready()) { unit.report(errors); return null; }
+        error.original_length = text.slice().length;
+        if key is .some(selected) {
+            guard entry(p.ctx$.ref(), unit.file.root$.ref(), host, selected, names$.mut_ref(), error)
+                is .some(name) && ident.is_ident_name(name) else { return null; }
+            _ body = unit.file.root$.ref();
+            if files.read<Bool>(root, revision, { [ref! text, ctx, ops, body, name] original =>
+                factory(text$.mut_ref(), ctx, ops, body, name, original);
+                true
+            }) != true { return null; }
+        } else {
+            text.append("\nalias __JiangIR = std.ir;\n");
+        }
+        if (!dialects(text$.mut_ref(), p.ctx$.ref(), unit.file.root$.ref(), host, files, manifest, root,
+            definitions$.mut_ref(), error)) { return null; }
+        if (key == null) {
+            if (definitions.empty()) { error.code = "dialect_entry_not_found"; return null; }
+            error.entry_site = error.dialects.get(0)[1];
+        }
+    }
+    _ path = std.path.normalize(files.entry(root).name());
+    error.generated = files.set_overlay(path.bytes(), text.slice());
+    _ llvm! = std.StringBuilder();
+    Bool unaligned! = false;
+    if (!compilation.compile(p, ops, root, graph$.mut_ref(), .dynamic_library, null, release,
+        llvm$.mut_ref(), errors, unaligned$.mut_ref())) { return null; }
+    _ inputs = p.ctx.sources$.ref();
+    _ reads! = list.ArrayList<ir.RequestObservation>();
+    for Int i in 0..inputs.len() {
+        _ file = source.SourceId(i);
+        if (!inputs.has_source(file)) { continue; }
+        guard parent_input(parent, inputs, file, error) is .some(id, version) else { return null; }
+        guard parser.source_input(host, parent, id, version) is .some(read) else { return null; }
+        reads.add(read);
+    }
+    guard process.temporary_directory() is .some(dir) else { return null; }
+    defer fs.remove_tree(dir.bytes());
+    _ library = std.path.join(dir.bytes(), "language");
+    _ dest = library.bytes();
+    if (!native.host(dest, llvm.slice(), "clang", unaligned, release, kind = .dynamic_library)) {
+        return null;
+    }
+    _ failure! = language.LoadError();
+    _ result = language.open(dest, symbols, reads, release, names, host, definitions.slice(), failure$.mut_ref());
+    error.code = failure.code;
+    return result;
+}
+
+@life()
+async language.Product? load(
+    ir.Context& host, ir.Attribute? key,
+    ir.SourceManager& parent, source.SourceId manifest, interner.SymbolStore&! symbols, Bool release,
+    diagnostic.DiagnosticStore&! diagnostics, diagnostic.SourceRange site
+) {
+    _ p! = convert.Context();
+    p.ctx.sources.inherit_overlays(parent);
+    _ config = p.ctx.sources.reserve_path(parent.entry(manifest).name());
+    _ errors! = diagnostic.DiagnosticStore();
+    _ error! = BuildError();
+    if compile(host, key, p$.mut_ref(), config, parent, symbols, release,
+        errors$.mut_ref(), error$.mut_ref())
+        is .some(plugin) { return plugin; }
+    for Int i in 0..errors.len() {
+        _ item = errors.get(i);
+        guard item.range.source_id is .some(file) else { continue; }
+        guard parent_input(parent, p.ctx.sources$.ref(), file, error$.ref(), item.range.revision)
+            is .some(id, version) else { continue; }
+        // 工厂在原文件末尾合成。入口契约不匹配时定位到用户声明，保留用户方法自身的诊断。
+        _ span! = item.range.span;
+        if error.entry_site is .some(loc) && loc.source == file.index && span.start >= error.original_length {
+            _ site! = loc;
+            for pair in error.dialects.slice() {
+                if (span.start < pair[0]) { break; }
+                site = pair[1];
+            }
+            span = std.jiang.Span(site.start, site.length);
+        }
+        _ range! = diagnostic.SourceRange(id, span);
+        range.revision = version;
+        diagnostics.add(diagnostic.Diagnostic(item.severity, item.category, diagnostic.DiagnosticCode(item.code.text()),
+            range, item.message.bytes()));
+    }
+    diagnostics.add(diagnostic.Diagnostic(.error, .parser, diagnostic.DiagnosticCode(error.code), site, error.code));
+    return null;
+}
+
+@life()
+public async language.Plugin? build(
+    ir.Context& host, ir.Attribute key,
+    ir.SourceManager& parent, source.SourceId manifest, interner.SymbolStore&! symbols, Bool release,
+    diagnostic.DiagnosticStore&! diagnostics, diagnostic.SourceRange site
+) {
+    guard load(host, key, parent, manifest, symbols, release, diagnostics, site)
+        is .some(.syntax(plugin)) else { return null; }
+    return plugin;
+}
+
+public async Vector<ir.DialectId>? activate(
+    ir.Context& host, ir.SourceManager& parent, source.SourceId manifest, Bool release,
+    diagnostic.DiagnosticStore&! diagnostics
+) {
+    _ symbols! = interner.SymbolStore();
+    guard load(host, null, parent, manifest, symbols$.mut_ref(), release, diagnostics, diagnostic.SourceRange())
+        is .some(.dialects(ids)) else { return null; }
+    return ids;
+}

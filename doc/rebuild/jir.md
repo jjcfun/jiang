@@ -150,17 +150,21 @@ JIR 通过 IR Framework 表达、验证、查询和转换程序。一组描述�
 | `jiang.coroutine` | 描述协程挂起时保存的状态和取消检查 |
 | `core.*` | 表达可以跨语言复用的计算、控制流等内容 |
 
-解析器和 Builder 从同一个 [jiang 包](../../src/compiler/dialect/jiang/package.jiang)构造 JIR。
-[syntax](../../src/compiler/dialect/jiang/syntax/language.jiang) 定义程序结构，
-[sema](../../src/compiler/dialect/jiang/sema) 在同一份 JIR 上补全语义。
-这两个目录共用[包入口](../../src/compiler/dialect/jiang/jiang.jiang)。旧版的 `jiang.syntax` 和 `jiang.sema` 已合并为 `jiang`。
+源码按语言职责组织。[compiler/jiang](../../src/compiler/jiang) 放 Jiang 语言实现，
+包括位置、所有权和协程的规则。[compiler/dialect](../../src/compiler/dialect) 放 Core 和 LLVM 等公共方言。
+移动源码目录不会改变 JIR 中的方言名称。
+
+解析器和 Builder 从同一个 [jiang 包](../../src/compiler/jiang/package.jiang)构造 JIR。
+[syntax](../../src/compiler/jiang/syntax/language.jiang) 定义程序结构，
+[sema](../../src/compiler/jiang/sema) 在同一份 JIR 上补全语义。
+这两个目录共用[包入口](../../src/compiler/jiang/jiang.jiang)。旧版的 `jiang.syntax` 和 `jiang.sema` 已合并为 `jiang`。
 
 以 `foo(x)` 为例，刚构造时只知道要调用名为 `foo` 的函数。语义分析可以按需交错完成几项工作。
 
-- [resolution](../../src/compiler/dialect/jiang/sema/resolution) 查找当前作用域内可见的 `foo` 声明。
-- [type_check](../../src/compiler/dialect/jiang/sema/type_check) 根据 `x` 的类型选择适用的重载并检查调用。
-- [generics](../../src/compiler/dialect/jiang/sema/generics) 处理泛型实参与约束，需要时生成具体实例。
-- [body](../../src/compiler/dialect/jiang/sema/body) 构造函数体中的取值、分支和循环等操作。
+- [resolution](../../src/compiler/jiang/sema/resolution) 查找当前作用域内可见的 `foo` 声明。
+- [type_check](../../src/compiler/jiang/sema/type_check) 根据 `x` 的类型选择适用的重载并检查调用。
+- [generics](../../src/compiler/jiang/sema/generics) 处理泛型实参与约束，需要时生成具体实例。
+- [body](../../src/compiler/jiang/sema/body) 构造函数体中的取值、分支和循环等操作。
 
 同一个函数里可以混用不同方言的操作。以 `Int sum(Int x, Int y) { x + y }` 为例，
 语义检查确定两边都是整数后，可以直接用 Core 的整数加法。此时函数和返回语句仍保留 Jiang 的表示。
@@ -171,7 +175,7 @@ JIR 通过 IR Framework 表达、验证、查询和转换程序。一组描述�
 | 转到 Core 后 | `core.func.func` | `core.arith.addi` | `core.func.return` |
 | 转到 LLVM 方言后 | `llvm.func` | `llvm.add` | `llvm.return` |
 
-[方言转换](../../src/compiler/pipeline/convert.jiang)只需改写目标还不能接受的操作。
+[方言转换](../../src/compiler/jiang/conversion/context.jiang)只需改写目标还不能接受的操作。
 把程序逐步转成更接近机器执行的表示，通常称为 lowering。这里由 IR Framework 执行转换，语义分析内部无需另设一层。
 
 注释、空白和原始拼写按需从对应版本的源码取得，格式化等工具仍可单独保留所需的语法信息。
@@ -272,8 +276,8 @@ JIR 通过 IR Framework 表达、验证、查询和转换程序。一组描述�
 
 ### 程序入口
 
-[程序视图](../../src/compiler/pipeline/jir.jiang) 关联同一批声明和求解结果。可以先查名字和签名，等需要时再读正文。
-[语义转储](../../src/compiler/pipeline/lowering.jiang) 依次展示绑定图、解析图和选中的函数正文。
+[程序视图](../../src/compiler/jiang/program.jiang) 关联同一批声明和求解结果。可以先查名字和签名，等需要时再读正文。
+[语义转储](../../src/compiler/jiang/delivery.jiang) 依次展示绑定图、解析图和选中的函数正文。
 用 [bound_paths](../../test/rebuild/run/bound_paths.jiang) 指定 `--function read --dump-sema-all`，
 可以看到三个独立根。去掉选择条件后，同一对声明图可以服务多份正文。
 
@@ -284,9 +288,9 @@ JIR 通过 IR Framework 表达、验证、查询和转换程序。一组描述�
 | `jiang.resolution` | 已解析签名、布局、实现选择和待复核的约束 | 按声明符号和实例实参关联，须区分定义与调用点 |
 | `jiang.func` | 某个函数的语义正文，可含 place、ownership 和 Core 操作 | 根签名引用函数符号，发布记录另存正文版本和依赖 |
 
-[源码模块登记](../../src/compiler/dialect/jiang/sema/resolution/symbols.jiang) 中的 `source_module` 保存图内模块序号、
+[源码模块登记](../../src/compiler/jiang/sema/resolution/symbols.jiang) 中的 `source_module` 保存图内模块序号、
 文件编号和可选的包根文件编号。这里的模块按源文件登记，语言中的目录模块另由
-[包图](../../src/compiler/pipeline/package_graph.jiang) 解释。清单也占用文件编号，不能把模块序号当文件编号。
+[包图](../../src/compiler/jiang/modules/graph.jiang) 解释。清单也占用文件编号，不能把模块序号当文件编号。
 导入点和被导入的声明可以有不同的可见性。遍历时要保留这条边，不能先展开所有别名再检查访问权限。
 
 **读取约定**　从一个入口及其有效的包图、绑定和解析结果进入程序。按模块列举声明，
@@ -321,11 +325,11 @@ JIR 通过 IR Framework 表达、验证、查询和转换程序。一组描述�
 
 | 权威位置 | 写入与验证 | 何时可读、何时重算 |
 | --- | --- | --- |
-| file 子 Body 的 alias、function、invoke、输入属性、Location 和表达式 SSA | [Parser](../../src/compiler/pipeline/parse.jiang) 或语言包构造，ir.verify | Parsed。文件、文法或展开输入变更时重取，原文另核修订 |
-| bindings 的 source_module、extension_binding 上的 import_edge | 包图选文件，[Symbols](../../src/compiler/dialect/jiang/sema/resolution/symbols.jiang) 登记，重建核对模块与边 | 当前绑定完成后可枚举。清单或导入改绑须重验归属与查找 |
+| file 子 Body 的 alias、function、invoke、输入属性、Location 和表达式 SSA | [Parser](../../src/compiler/jiang/syntax/parse.jiang) 或语言包构造，ir.verify | Parsed。文件、文法或展开输入变更时重取，原文另核修订 |
+| bindings 的 source_module、extension_binding 上的 import_edge | 包图选文件，[Symbols](../../src/compiler/jiang/sema/resolution/symbols.jiang) 登记，重建核对模块与边 | 当前绑定完成后可枚举。清单或导入改绑须重验归属与查找 |
 | symbol_binding、function_header、nominal_header、parameter 的 binding、声明属性及成员区域 | Symbols 写入，结构验证、解码和重建检查父子关系 | Resolved 查族。头、权限、别名或作用域变化撤回对应查找与签名 |
-| resolution 的 declared、signature 键与 core.func.signature，obligation 的 generic_call、definition | [声明请求](../../src/compiler/dialect/jiang/sema/resolution/signatures.jiang) 和正文提交写入，按键复核签名符号及依赖 | 当前签名可独立读取。调用义务随所属正文撤回，签名相同不保证正文相同 |
-| func 根和 call 的 core.func.signature、块参数、place 与 ownership 操作 | [函数转换与检查](../../src/compiler/pipeline/stages.jiang) 校验根、调用类型和所有权 | Typed 可检查，Checked 才交付检查结果。读取的签名、证明或正文版本失效时撤回相应结果 |
+| resolution 的 declared、signature 键与 core.func.signature，obligation 的 generic_call、definition | [声明请求](../../src/compiler/jiang/sema/resolution/signatures.jiang) 和正文提交写入，按键复核签名符号及依赖 | 当前签名可独立读取。调用义务随所属正文撤回，签名相同不保证正文相同 |
+| func 根和 call 的 core.func.signature、块参数、place 与 ownership 操作 | [函数转换与检查](../../src/compiler/jiang/sema/bodies.jiang) 校验根、调用类型和所有权 | Typed 可检查，Checked 才交付检查结果。读取的签名、证明或正文版本失效时撤回相应结果 |
 | core.generic.instance 的 declaration 和 arguments、特化后的独立正文 | 实例规划、替换与复核，Core 转换另查目标合法性 | Specialized 按模板与实参区分。模板或选择依据变化重算受影响实例，不改写模板 |
 
 [overload_module](../../test/rebuild/run/overload_module.jiang) 的两个 invoke 分别写作
@@ -338,7 +342,7 @@ Bool 族首，下一项公开。解析图含两份 declared，main 的两个 cal
 读取入口应当在一次收集和下一次编辑之间借用同一程序的声明和解析结果。
 绑定图保留文件和包根，调用者沿模块序号读取文件，按声明头的 owner 分组。
 查询候选沿用 Symbols 的作用域查找与 Family 的逐项筛选。签名请求可能触发类型或布局依赖，
-不应在借用源码、可变正文或发布表的临界区内执行。跨等待只保留当前任务的状态与请求凭据。
+不应在借用源码、可变正文或定义集合的临界区内执行。跨等待只保留当前任务的状态与请求凭据。
 
 ```text
 收集文件和声明 ─▶ 枚举绑定 ─▶ 查候选 ─▶ 请求签名
@@ -348,24 +352,46 @@ Bool 族首，下一项公开。解析图含两份 declared，main 的两个 cal
 转储 ─▶ 核对输入和发布版本 ─▶ 读绑定图、解析图 ─▶ 按选根顺序用符号取正文
 ```
 
-[任务调度](../../src/compiler/pipeline/tasks.jiang) 对每个显式请求记录所读版本。
+[任务调度](../../src/compiler/jiang/sema/tasks.jiang) 对每个显式请求记录所读版本。
 调用者可只请求函数签名，或进一步请求正文。函数互递归时两个方向只读签名，
 常量求值才按实际执行要求读取定义。联合检查的正文可在需要时签发独立凭据。
 调用者应先结束所有异步请求，再在同步访问内读取已发布的选根集合。
 单次正文读取只验证发布项本身，目标级交付还要复核源码、包输入和完整性。
 
-[语义转储](../../src/compiler/pipeline/lowering.jiang) 将两张声明图和正文暂存到同一输出，
+完整选根时，正文转换、就绪的所有权检查和最终实例复核都按文件分配工作。
+各阶段内，同一文件的任务顺序执行。空出的执行名额立即领取下一个文件，直到处理完本轮就绪项。
+函数槽按输入顺序预留，诊断按文件首次出现的顺序归并。跨文件依赖仍由请求表和证明队列唤醒，
+遇到布局等待或候选接管时先汇合前面的检查。定向查询和稀疏编辑保留原有的选根范围。
+
+协调域同步认领正文、读取已发布的证明和安装检查结果。工作域借用只读 JIR，
+独占当前检查的契约和活跃性数据。切换执行域时不携带发布表的可变借用。
+约束闭合后，唯一所有者只读借出已汇合的定义。各文件展开临时正文，交给工作域复核
+默认值与泛型实例的借用，全部成功后才独占收尾。每个 Body 仍单独记录依赖、校验输入和发布结果。
+
+[语义转储](../../src/compiler/jiang/delivery.jiang) 将两张声明图和正文暂存到同一输出，
 成功时一起交付。无需求值的同步函数可直接格式化，协程帧绑定、初值区域和后续转换继续
 使用可改写的正文。需要保留已发布定义时，改写只作用于副本。
 
-完整重建允许声明变化，因此 [恢复索引](../../src/compiler/dialect/jiang/sema/resolution/members.jiang)
+构建可执行文件和动态库时，Debug 与 Release 都在[运行期可达性分析](../../src/compiler/jiang/conversion/runtime.jiang)
+后按定义所在的源文件划分 LLVM 模块。泛型实例只发射一次，无源码位置的合成定义归入口文件。
+跨文件引用使用声明，内部定义使用隐藏链接符号。显式请求 `--emit-llvm` 或 `--emit-obj` 时，
+仍然交付一个完整模块或目标文件。
+
+指定 `--artifact-cache-dir` 后，[对象缓存](../../src/compiler/backend/object_cache.jiang)按各模块的 LLVM 内容、
+目标、工具链和编译选项查找对象。[原生后端](../../src/compiler/backend/native.jiang)并行编译未命中的模块，
+按既定顺序链接全部对象。链接参数的变化不需要重编对象。源码复核和最终产物发布成功后才写入新缓存。
+跨进程复用对象仍需重新检查程序并生成 LLVM，文件内编号或跨文件引用的变化也会影响命中范围。
+
+完整重建允许声明变化，因此 [恢复索引](../../src/compiler/jiang/sema/resolution/members.jiang)
 先撤回语义请求。即使文本相同，也不能继续交付旧函数表。重新使用当前语法和恢复的声明图，
 按需发布签名和正文。跨会话比较时，实例编号属于各自的驻留表，独立声明的并行提交顺序也可能不同。
 应比较实参及签名和引用关系，保留正文内部的操作顺序。
 
-目前 [FileInputs](../../src/compiler/pipeline/inputs.jiang) 接受一组文件和包输入，
-[Publication](../../src/compiler/pipeline/stages.jiang) 记录组和正文的有效版本。
-[程序视图](../../src/compiler/pipeline/jir.jiang)只接受已完成收集且与当前解析图配对的声明。
+编译和编辑共用 [jiang.Files](../../src/compiler/jiang/syntax/language.jiang)，按顺序保存已接受的文件 JIR。
+[声明索引](../../src/compiler/jiang/sema/resolution/signatures.jiang)按名字查找声明，按需查询签名。
+[已检查的定义](../../src/compiler/jiang/sema/bodies.jiang)保留函数正文和所有权证明。
+它们共用 IR 框架的请求表。某个常量需要重新求值时，依赖它的检查会过期，其他函数的正文仍可复用。
+[程序视图](../../src/compiler/jiang/program.jiang)只接受已完成收集且与当前解析图配对的声明。
 这能防止混用两次编译的结果。交付前还要核对源码、包选择和正文版本，才能确认结果仍然有效。
 
 | 想知道什么 | 什么时候可以读 | 哪些变化需要重新确认 |
@@ -392,7 +418,7 @@ Bool 族首，下一项公开。解析图含两份 declared，main 的两个 cal
 ### 阶段由前端定义
 
 [交付条件](#何时可以使用结果)作用于某个定义、正文或实例的一次有效结果。一个程序中不同单元可以同时处在不同进度。
-[Stage](../../src/compiler/pipeline/stages.jiang) 选择驱动输出，不能用来证明某个定义已经完成检查。
+[Output](../../src/compiler/jiang/output.jiang) 选择驱动输出，不能用来证明某个定义已经完成检查。
 
 [PassManager](../../src/compiler/ir/pass.jiang) 调用前端提供的转换和检查逻辑。
 例如函数转换读取 `jiang.function` 中按求值顺序排列的表达式，生成带签名的 `jiang.func`。所有权检查的输入和输出均为
@@ -428,8 +454,8 @@ Int main() {
 | `--dump-sema-all` | 一份 identity 模板正文、两条 generic_call 事实和两个带具体签名的调用 |
 | `--dump-core` | main 和两份具体的 identity 正文，分别操作布尔类型与整数类型 |
 
-[实例化计划](../../src/compiler/dialect/jiang/sema/generics/specialization.jiang) 从模板和绑定构造替换，
-[实例化入口](../../src/compiler/pipeline/convert.jiang) 还要处理依赖实参的借用、移动和操作数。
+[实例化计划](../../src/compiler/jiang/sema/generics/specialization.jiang) 从模板和绑定构造替换，
+[实例化入口](../../src/compiler/jiang/conversion/context.jiang) 还要处理依赖实参的借用、移动和操作数。
 同一模板可以对应多个独立实例。调用已经选中目标时，实例正文未必已生成。
 [外层泛型示例](../../test/rebuild/run/typed_call_boundary.jiang) 还展示了选中目标后实参仍依赖外层形参的情况。
 

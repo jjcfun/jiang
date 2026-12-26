@@ -194,15 +194,15 @@ async Void workers(ir.RequestManager& shared) {
 }
 
 async Void input_versions() {
-    _ manager = ir.RequestManager();
+    _ manager! = ir.RequestManager();
     _ a = ir.Attribute(index = 1);
     _ b = ir.Attribute(index = 2);
     _ key = ir.Attribute(index = 3);
     _ first = manager.read(a, b)$.some();
     _ second = manager.read(b, a)$.some();
     ir.RequestObservation[2] inputs = [second, first];
-    guard manager.try_request(key) is .produce(ticket) else { assert(false); return; }
-    _ old = manager.publish(ticket, key, inputs[..], revalidate = true)$.some();
+    _ old = manager.try_publish(key, key, inputs[..], revalidate = true)$.some();
+    assert(manager.try_publish(key, a, inputs[..]) == null && manager.current(old));
     _ reads! = list.ArrayList<ir.RequestObservation>();
     assert(manager.read_inputs(old, reads$.mut_ref()) && reads.len() == 2);
     assert(reads.get(0).same_version(second) && reads.get(1).same_version(first));
@@ -220,9 +220,10 @@ async Void input_versions() {
         && prior.ref_at(0).inputs.get(1).same_version(first));
     _ fresh = manager.read(a, b)$.some();
     assert(!fresh.same_version(first) && fresh.value == first.value);
+    // 失效输入不能占住生产权，随后使用新版本即可重试。
+    assert(manager.try_publish(key, key, inputs[..]) == null && manager.idle());
     ir.RequestObservation[1] replacement = [fresh];
-    guard manager.try_request(key) is .produce(next) else { assert(false); return; }
-    _ current = manager.publish(next, key, replacement[..])$.some();
+    _ current = manager.try_publish(key, key, replacement[..])$.some();
     assert(manager.read_inputs(current, reads$.mut_ref()) && reads.len() == 1 && reads.get(0).same_version(fresh));
     assert(!manager.read_inputs(old, reads$.mut_ref()) && reads.empty());
     assert(manager.update(changed[..], { published => true }, { keys => return; }, prior$.mut_ref()));
@@ -254,8 +255,12 @@ async Void temporary_write() {
     guard shared.try_request(key) is .produce(local) else { assert(false); return; }
     assert(shared.finish(local, null, after$.mut_ref(), first[..]) && shared.read(key) == null);
     guard shared.try_request(key) is .produce(next) else { assert(false); return; }
-    _ current = shared.commit_version(next, key, { target => true }, second[..],
-        { => assert(false); }, after$.mut_ref(), true)$.some();
+    ir.RequestObservation current;
+    {
+        _ lease! = ir.RequestProduction(manager = shared$.ref(), ticket = next);
+        assert(lease.read(keys[1])$.some().same_version(second[0]));
+        current = lease.commit(key, { target => true }, { => assert(false); }, after$.mut_ref(), true)$.some();
+    }
     after.send();
     _ prior! = list.ArrayList<ir.Withdrawn>();
     assert(shared.update(keys[..1], { published => true }, { changed => return; }, prior$.mut_ref()));
@@ -325,12 +330,16 @@ async Void invalidate_writer(Bool cancel) {
         _ written = std.Atomic<Bool>(false);
         _ release = std.Atomic<Bool>(false);
         Task<Bool> writer = Task(domain = domains.worker) { [ref shared, ref written, ref release, ticket, read, key] =>
-            ir.RequestObservation[1] inputs = [read];
-            shared.commit_version(ticket, key, { [written, release] target =>
+            _ lease! = ir.RequestProduction(manager = shared, ticket = ticket);
+            _ after! = ir.RequestNotifications();
+            assert(lease.read(read.key())$.some().same_version(read));
+            _ result = lease.commit(key, { [written, release] target =>
                 written.set(true);
                 while !release.get() {}
                 true
-            }, inputs[..], { [written] => written.set(false); }) == null
+            }, { [written] => written.set(false); }, after$.mut_ref());
+            after.send();
+            result == null
         };
         while !written.get() {}
         Task<Bool> update = Task { [ref shared, ref written, input] =>
@@ -346,6 +355,31 @@ async Void invalidate_writer(Bool cancel) {
     assert(shared.finish(next, key) && shared.idle());
 }
 
+/// 已完成的声明允许等值复核，挂起中的正文仍须按读取时的版本提交。
+async Void transferred_reads() {
+    _ shared! = ir.RequestManager();
+    _ input = ir.Attribute(index = 1);
+    _ key = ir.Attribute(index = 2);
+    _ reads! = ir.RequestReads();
+    _ previous = reads.read(shared$.ref(), input, input)$.some();
+    _ declarations! = ir.RequestReads();
+    declarations.include(reads.entries.slice());
+    assert(shared.invalidate(previous));
+    _ current = shared.sync_input(input, input);
+    assert(!current.same_version(previous));
+    guard shared.try_request(key) is .produce(ticket) else { assert(false); return; }
+    {
+        _ work! = ir.RequestProduction(manager = shared$.ref(), ticket = ticket, reads = reads.take());
+        assert(reads.entries.empty() && work.read(input)$.some().same_version(current));
+        assert(work.dependencies().length == 2 && work.publish(key) == null);
+    }
+    assert(shared.read(key) == null && shared.idle());
+    assert(declarations.refresh_equal(shared$.ref()));
+    assert(declarations.entries.get(0).same_version(current));
+    shared.sync_input(input, key);
+    assert(!declarations.refresh_equal(shared$.ref()));
+}
+
 Int main() {
     if env.get("JIANG_TEST_WORKERS") is .some(n) {
         domains.configure_worker_limit(if string.equal(n[..], "1") { UInt32(1) } else { UInt32(2) });
@@ -354,6 +388,7 @@ Int main() {
         assert(check() == 0);
         invalidate();
         input_versions();
+        transferred_reads();
         temporary_write();
         delayed_delivery();
         invalidate_writer(false);

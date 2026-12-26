@@ -457,24 +457,17 @@ public struct RequestManager: Movable, Sendable {
             return .missing;
         }
         _ run = rule$.get();
-        _ reads! = list.ArrayList<Observation>();
-        Claim? failure! = null;
-        Ask ask = { [ref self, ctx, ticket, ref! reads, dispatch, ref! failure, before_wait] child =>
-            if failure$.get() is .some(problem) { return problem; }
-            _ result = if dispatch is .some(request) { request(child, ticket, reads) }
-                else { self.resolve(ctx, child, reads, ticket, before_wait = before_wait) };
-            // 缺失、取消和等待环都没有可验证的版本，不能缓存依赖这些结果的分支。
-            if !(result is .ready(_)) { failure$.set(result); }
-            return result;
+        Ask ask = { [ctx, ref! lease, dispatch, before_wait] child =>
+            lease.query(ctx, child, dispatch, before_wait)
         };
         _ result = run(ctx, key, ask$.ref());
-        if failure == null && result is .ready(answer) {
-            guard lease.publish(answer, reads.slice()) is .some(version) else { return .failed; }
+        if lease.failure == null && result is .ready(answer) {
+            guard lease.publish(answer) is .some(version) else { return .failed; }
             version.record(inputs);
             return result;
         }
         lease.done = self.finish(ticket, null);
-        if failure is .some(problem) { return problem; }
+        if lease.failure is .some(problem) { return problem; }
         if result is .cycle { return .cycle; }
         return .failed;
     }
@@ -804,36 +797,28 @@ public struct RequestManager: Movable, Sendable {
         return published;
     }
 
+    /// 纯属性已就绪时一次完成认领和提交。输入失效时只释放本次认领。
+    public Observation? try_publish(
+        self, s.Attribute key, s.Attribute result, Observation[]& inputs, Bool revalidate = false
+    ) {
+        guard self.try_request(key) is .produce(ticket) else { return null; }
+        _ version = self.publish(ticket, result, inputs, revalidate);
+        if (version == null) { self.finish(ticket, null); }
+        return version;
+    }
+
     /// 已算好的结果只尝试发布一次。返回本次提交的版本，避免再次按键读取时误认后来者。
     public Observation? try_publish(
         self, s.Attribute key, s.Attribute result, FnOnce<Bool, s.Attribute> write, Observation[]& inputs,
         FnOnce<Void> rollback
     ) {
         guard self.try_request(key) is .produce(ticket) else { return null; }
-        return self.commit_version(ticket, result, write, inputs, rollback);
-    }
-
-    /// 已在计算前认领的生产者直接提交。失败时只释放自己的尝试，成功时返回同一版本。
-    public Observation? commit_version(
-        self, Attempt ticket, s.Attribute result, FnOnce<Bool, s.Attribute> write, Observation[]& inputs,
-        FnOnce<Void> rollback
-    ) {
+        _ lease! = Production(manager = self, ticket = ticket);
+        lease.include(inputs);
         _ after! = Notifications();
-        _ version = self.commit_version(ticket, result, write, inputs, rollback, after$.mut_ref());
+        _ version = lease.commit(result, write, rollback, after$.mut_ref());
         after.send();
         return version;
-    }
-
-    /// 协调方还持有独占状态时，待状态安装完成、借用归还后再发送通知。
-    public Observation? commit_version(
-        self, Attempt ticket, s.Attribute result, FnOnce<Bool, s.Attribute> write, Observation[]& inputs,
-        FnOnce<Void> rollback, Notifications&! after, Bool revalidate = false
-    ) {
-        if (!self.commit(ticket, result, write, inputs, rollback, after$.mut_ref(), revalidate)) {
-            self.finish(ticket, null, after);
-            return null;
-        }
-        return Observation(source = ticket, value = result);
     }
 
     /// 纯属性结果直接返回本次生产的读取凭据。允许复核时，间接失效可向更新者移交旧输入。
@@ -921,6 +906,34 @@ struct Reservation: Movable {
     }
 }
 
+/// 可随工作项移动的读取记录。子任务挂起时无需保留对请求表的借用。
+public struct Reads: Movable, Sendable {
+    public list.ArrayList<Observation> entries! = list.ArrayList<Observation>();
+
+    public Observation? read(Self&! self, RequestManager& manager, s.Attribute key, s.Attribute? initial = null) {
+        guard manager.read(key, initial) is .some(input) else { return null; }
+        input.record(self.entries$.mut_ref());
+        return input;
+    }
+
+    public Void include(Self&! self, Observation[]& reads) {
+        for read in reads { read.record(self.entries$.mut_ref()); }
+    }
+
+    /// 只供已完成结果复核。生产中的读取必须保留原版本，不能等值替换。
+    public Bool refresh_equal(Self&! self, RequestManager& manager) {
+        for Int i in 0..self.entries.len() {
+            _ read = self.entries.get(i);
+            if (manager.current(read)) { continue; }
+            guard manager.read(read.key()) is .some(fresh) && fresh.value == read.value else { return false; }
+            self.entries.set(i, fresh);
+        }
+        return true;
+    }
+
+    public Reads take(Self&! self) { return Reads(entries = self.entries.take()); }
+}
+
 /// 跨挂起点保管一次认领。任务取消或校验未通过时释放原尝试，成功只交付本次版本。
 @region(a)
 public struct Production: Movable {
@@ -929,20 +942,72 @@ public struct Production: Movable {
     public Attempt ticket;
     Bool done! = false;
 
-    public Observation? publish(Self&! self, s.Attribute value, Observation[]& inputs) {
+    public Reads reads! = Reads();
+    Claim? failure! = null;
+
+    /// 读取已有版本。缺失没有可验证的版本，不能据此发布结果。
+    public Observation? read(Self&! self, s.Attribute key) {
+        if (self.done || self.failure != null) { return null; }
+        guard self.reads.read(self.manager, key) is .some(input) else { Claim problem = .missing; self.failure = problem; return null; }
+        return input;
+    }
+
+    /// 子请求命中和新计算共用同一条依赖路径。失败或环会阻止父请求发布。
+    public async Claim query(
+        Self&! self, s.Context& ctx, s.Attribute key, Dispatch&? dispatch = null, Fn<Void>&? before_wait = null
+    ) {
+        if (self.done) { return .failed; }
+        if self.failure is .some(problem) { return problem; }
+        _ result = if dispatch is .some(request) { request(key, self.ticket, self.reads.entries$.mut_ref()) }
+            else { self.manager.resolve(ctx, key, self.reads.entries$.mut_ref(), self.ticket, before_wait = before_wait) };
+        if !(result is .ready(_)) { self.failure = result; }
+        return result;
+    }
+
+    /// 外部输入在自己的读锁内取得版本。登记时只接受原版本，不能换成同键的新值。
+    public Bool observe(Self&! self, Observation input) {
+        if (self.done || self.failure != null) { return false; }
+        if (!self.manager.current(input)) { Claim problem = .failed; self.failure = problem; return false; }
+        input.record(self.reads.entries$.mut_ref());
+        return true;
+    }
+
+    /// 并行任务移交已经读取的确切版本，在提交时统一核对。
+    public Void include(Self&! self, Observation[]& reads) {
+        self.reads.include(reads);
+    }
+
+    public Observation[]& dependencies(self) { return self.reads.entries.slice(); }
+
+    public Observation? publish(Self&! self, s.Attribute value, Bool revalidate = false) {
         _ after! = Notifications();
-        _ result = self.publish(value, inputs, after$.mut_ref());
+        _ result = self.publish(value, after$.mut_ref(), revalidate);
         after.send();
         return result;
     }
 
     public Observation? publish(
-        Self&! self, s.Attribute value, Observation[]& inputs, Notifications&! after
+        Self&! self, s.Attribute value, Notifications&! after, Bool revalidate = false
     ) {
-        _ version = self.manager.publish(self.ticket, value, inputs, after = after$.mut_ref());
-        if (version == null) { self.manager.finish(self.ticket, null, after); }
+        if (self.done) { return null; }
         self.done = true;
-        return version;
+        if self.failure == null && self.manager.publish(self.ticket, value, self.reads.entries.slice(), revalidate,
+            after$.mut_ref()) is .some(version) { return version; }
+        self.manager.finish(self.ticket, null, after);
+        return null;
+    }
+
+    /// 同步安装外部结果。调用者归还写权限后再唤醒订阅者。
+    public Observation? commit(
+        Self&! self, s.Attribute value, FnOnce<Bool, s.Attribute> write, FnOnce<Void> rollback,
+        Notifications&! after, Bool revalidate = false
+    ) {
+        if (self.done) { return null; }
+        self.done = true;
+        if self.failure == null && self.manager.commit(self.ticket, value, write, self.reads.entries.slice(),
+            rollback, after$.mut_ref(), revalidate) { return Observation(source = self.ticket, value = value); }
+        self.manager.finish(self.ticket, null, after);
+        return null;
     }
 
     deinit(self) {

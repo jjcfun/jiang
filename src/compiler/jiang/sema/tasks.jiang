@@ -1,0 +1,1008 @@
+#doc(module)
+    文件解析与函数转换按发现顺序交付。任务遇到布局依赖时保留自己的工作栈，求值完成后从原位置继续。
+#end
+alias string = import "../../support/string.jiang";
+alias jiang = import "../definitions.jiang";
+import ir;
+import func;
+alias diagnostic = import "../../diagnostic.jiang";
+alias list = import "../../support/list.jiang";
+alias map = import "../../support/map.jiang";
+alias convert = import "../conversion/context.jiang";
+alias problems = import "../diagnostics.jiang";
+alias revisions = import "./revisions.jiang";
+alias checked_ir = import "./bodies.jiang";
+alias result_kind = import "../output.jiang";
+alias evaluations = import "../comptime/evaluations.jiang";
+
+alias parser = import "../syntax/parse.jiang";
+alias isolation = import "../../support/isolated.jiang";
+alias domains = import "../../support/domains.jiang";
+alias source = import "../../source.jiang";
+
+/// 本轮待接收结果还依赖比较时的原语法。源码变化或原语法被替换后，不再交付旧声明和旧诊断。
+Bool available(
+    ir.Context& ctx, jiang.Files& current, map.WyHashMap<Int, parser.ParsedFile>&! units, Int id, Int revision
+) {
+    _ prior = current.find(id);
+    if units.get(id) is .some(unit) {
+        if (unit.file.revision == revision && unit.matches.current(prior)
+            && (!unit.ready() || unit.file.current(ctx, revision))) { return true; }
+        units.remove(id);
+    }
+    if prior is .some(file) { return file.current(ctx, revision); }
+    return false;
+}
+
+/// 首项在调用任务中计算。后续项仅取自调用方已发现的连续工作，汇合后由调用方按原顺序消费。
+public async Void parse_files(
+    ir.Context& ctx, jiang.FunctionOps ops, ir.SourceManager& files,
+    jiang.Files& current, map.WyHashMap<Int, parser.ParsedFile>&! units, source.SourceId file,
+    Int next, Fn<Int?, Int> following
+) {
+    _ revision = files.revision(file);
+    if (available(ctx, current, units, file.index, revision)) { return; }
+    parse_group(ctx, ops, files, current, units, file, next, next + Int(domains.worker_limit()) - 1, following);
+}
+
+/// 每层持有一个直接子任务。先启动后续文件，再解析首项，按启动的逆序汇合。
+async Void parse_group(
+    ir.Context& ctx, jiang.FunctionOps ops, ir.SourceManager& files,
+    jiang.Files& current, map.WyHashMap<Int, parser.ParsedFile>&! units, source.SourceId file,
+    Int next, Int end, Fn<Int?, Int> following
+) {
+    for Int i in next..end {
+        guard following(i) is .some(id) else { break; }
+        _ input = source.SourceId(id);
+        _ version = files.revision(input);
+        if (available(ctx, current, units, id, version)) { continue; }
+        Task<parser.ParsedFile> worker = Task(domain = domains.worker) { [ctx, ops, id, files, current] =>
+            parser.ParsedFile.request(ctx, ops, files, source.SourceId(id), current.find(id))
+        };
+        parse_group(ctx, ops, files, current, units, file, i + 1, end, following);
+        _ result = worker.await();
+        units.set(result.file.id(), result);
+        return;
+    }
+    units.set(file.index, parser.ParsedFile.request(ctx, ops, files, file, current.find(file.index)));
+}
+
+/// 当前提交可接管同批候选。转向外部等待时归还尚未被接管的认领。
+enum BatchAction: Copyable { take(Int index, ir.Symbol symbol), release }
+alias BatchAccess = Fn<checked_ir.Converted?, BatchAction>;
+
+@region(a)
+public struct Pending: Copyable {
+    @life(a)
+    BatchAccess& access;
+    @life(a)
+    Fn<Void>& release;
+
+    checked_ir.Converted? take(self, Int index, ir.Symbol symbol) {
+        _ action = self.access;
+        return action(.take(index, symbol));
+    }
+}
+
+Fn<Void>&? before_wait(Pending&? pending) {
+    if pending is .some(batch) { return batch.release; }
+    return null;
+}
+
+/// 汇合后才读取外部规则。方言可以接管本批其他定义，等待期间不持有发布表的写权限。
+async checked_ir.Submission check_requirement(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions& functions, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
+    checked_ir.Conversion&! state, checked_ir.Outcome& outcome, Pending&? queued
+) {
+    guard p.requirement is .some(select) && outcome is .ready(_) && state.ticket is .some(owner)
+        && state.signature is .some(decl) else { return .submitted; }
+    _ ctx = p.ctx$.ref();
+    _ symbol = func.symbol(ctx, decl.signature)$.some();
+    guard select(p, requests, p.resolution.ops.body_key(ctx, symbol)) is .some(key) else { return .submitted; }
+    _ item = input.ref_at(state.index);
+    _ site = item.location(item.root());
+    _ result = request_input(p, pass, input, functions, requests, diagnostics, key, state.reads.entries$.mut_ref(),
+        owner, queued, site);
+    if (!diagnostics.empty()) { return .failed; }
+    if result is .busy { return .rebuild; }
+    if result is .cycle {
+        problems.report(diagnostics, site, "comptime_dependency_cycle", "recursive definition requirement");
+        return .failed;
+    }
+    if !(result is .ready(_)) {
+        problems.report(diagnostics, site, "definition_requirement_failed", "missing definition requirement");
+        return .failed;
+    }
+    return .submitted;
+}
+
+/// 工作域汇合后的直接提交与挂起恢复共用这一入口。进入同步写入前完成方言读取。
+async checked_ir.Submission@jiang.signatures.Demand commit(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions& functions, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
+    checked_ir.Conversion&! state, checked_ir.Outcome outcome, Bool only, Bool direct,
+    Pending&? ready, ir.Symbol? required = null
+) {
+    if p.requirement != null {
+        _ status = check_requirement(p, pass, input, functions, requests, diagnostics, state, outcome$.ref(), ready);
+        if (status != .submitted) { return status; }
+    }
+    _ accepted = reserve(p, input, functions, requests, diagnostics, state, outcome, only, direct, required);
+    return try accepted.finish(functions, p, requests, diagnostics) catch task { throw task; };
+}
+
+checked_ir.Commit reserve(
+    convert.Context& p, jiang.Files& input, checked_ir.Definitions& functions, jiang.signatures.Index& requests,
+    diagnostic.DiagnosticStore&! diagnostics, checked_ir.Conversion&! state, checked_ir.Outcome outcome,
+    Bool only, Bool direct, ir.Symbol? required = null
+) {
+    _ item = input.ref_at(state.index);
+    return functions.access<checked_ir.Commit>({
+        [p, requests, item, ref! diagnostics, state, outcome, only, direct, required] data =>
+        _ result = data.commit(p, requests, item, diagnostics, state, outcome, only, direct);
+        if required is .some(symbol) && result.status == .submitted && result.waiting == null
+            && result.first == result.end && !data.has_definition(symbol) {
+            problems.report(diagnostics, requests.location(symbol), "missing_definition", "missing definition");
+            return checked_ir.Commit(status = .failed);
+        }
+        result
+    });
+}
+
+/// 当前路径的恢复点优先。同批任务已经汇合，按需加载可接管尚未提交的结果，原位置只确认直接引用。
+async checked_ir.Converted load_definition(
+    convert.Context& p, jiang.functions.FunctionPass& pass, ir.Body& item, checked_ir.Definitions& functions,
+    jiang.signatures.Index& requests, ir.Symbol symbol, checked_ir.Conversion state!,
+    Pending&? ready, checked_ir.Tickets& producers,
+    (ir.RequestAttempt, ir.Location)? parent
+) {
+    if state.signature == null && ready is .some(batch)
+        && batch.take(state.index, symbol) is .some(result) {
+        if parent is .some(owner, _) && result.state.ticket is .some(child) {
+            if (!p.ctx.shared.adopt(owner, child)) { return checked_ir.Converted(state = state, outcome = .stale); }
+            // 接管同时承担退出清理。若等外层批次才归还，父请求会因仍在等待子项而无法结束。
+            producers.hold(child);
+        }
+        return result;
+    }
+    _ outcome = state.compute(p.ctx$.ref(), p.resolution$.ref(), requests, pass, p.source, item, false,
+        { [functions] key => functions.committed(key) }, producers, parent, before_wait = before_wait(ready));
+    return checked_ir.Converted(state = state, outcome = outcome);
+}
+
+/// 求值先沿模板收集依赖，再按实际实例补齐选中的实现。新增正文仍由原遍历认领。
+async checked_ir.Submission@jiang.signatures.Demand solve(
+    convert.Context& p, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
+    jiang.signatures.Constraints&! round, map.WyHashMap<Int, Bool>&? scope = null
+) {
+    _ result = requests.resume_constraints(p.ctx$.ref(), p.resolution$.ref(), round, scope);
+    if result is .failed(issue) {
+        problems.report(diagnostics, p.ctx$.ref(), issue);
+        return .failed;
+    }
+    if result is .waiting(task) { throw task; }
+    return .submitted;
+}
+
+/// 每个转换任务独占状态。只在两次异步操作之间查重、提交或保存恢复点。
+public async checked_ir.Submission@jiang.signatures.Demand advance_work(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions& functions, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
+    checked_ir.Work&! work, checked_ir.Tickets& producers,
+    Pending&? ready = null, LayoutPath&? path = null,
+    (ir.RequestAttempt, ir.Location)? caller = null
+) {
+    if work is .function(only, direct, ref! state) {
+        _ item = input.ref_at(state.index);
+        _ outcome = state.compute(p.ctx$.ref(), p.resolution$.ref(), requests, pass, p.source, item, only,
+            { [functions] symbol => functions.committed(symbol) }, producers, caller, before_wait = before_wait(ready));
+        return try commit(p, pass, input, functions, requests, diagnostics, state, outcome, only, direct, ready)
+            catch task { throw task; };
+    }
+    if work is .constraints(ref! round) {
+        return try solve(p, requests, diagnostics, round) catch task { throw task; };
+    }
+    while true {
+        _ step = functions.next(p, requests, diagnostics, work);
+        if step is .check { continue; }
+        if step is .finished(status) {
+            guard status == .submitted && work is .dependencies(ref! deps, _, .some(_)) && deps.generic
+                else { return status; }
+            _ round! = jiang.signatures.Constraints();
+            _ result = try solve(p, requests, diagnostics, round$.mut_ref(), deps.seen$.ref())
+                catch task { throw task; };
+            if (result != .submitted) { return result; }
+            if (!deps.accept_instances(p.ctx$.ref(), requests, round)) { continue; }
+            return .submitted;
+        }
+        if step is .validate(symbol) {
+            ir.RequestAttempt? owner = if path is .some(active) {
+                active.frames.ref_at(active.frames.len() - 1).ticket
+            } else { null };
+            _ status = revisions.validate_dependency(p, pass, input, functions, requests, diagnostics, symbol, owner, ready);
+            if (status != .submitted) { return status; }
+            continue;
+        }
+        guard step is .load(symbol, waiter) else { return .failed; }
+        // 同一路径内的生产者还在等初值，重提原请求，由请求表判断等待环。
+        if path is .some(active) && active.waiting(symbol) is .some(task) { throw task; }
+        guard functions.access<checked_ir.Conversion?>({ [requests, ref work, symbol] data =>
+            data.take_definition(requests, work, symbol)
+        }) is .some(pending) && pending.index < input.len() else {
+            problems.report(diagnostics, requests.location(symbol), "missing_definition", "missing definition");
+            return .failed;
+        }
+        _ item = input.ref_at(pending.index);
+        (ir.RequestAttempt, ir.Location)? parent = if path is .some(active) {
+            _ frame = active.frames.ref_at(active.frames.len() - 1);
+            (frame.ticket, frame.task.site)
+        } else { null };
+        _ result! = load_definition(p, pass, item, functions, requests, symbol, pending, ready, producers, parent);
+        ir.Symbol? required = if work$.ref() is .dependencies(_, _, _) && waiter == null { symbol } else { null };
+        _ status = try commit(p, pass, input, functions, requests, diagnostics, result.state$.mut_ref(),
+            result.outcome$.move(), false, false, ready, required) catch task {
+            // 已闭合区域检查成功后，只有继续等待的闭包才需要保存帧和唤醒位置。
+            if (task.missing != null) { result.state.ticket = null; }
+            _ state = result.state$.move();
+            functions.access<Void>({ [work, state, waiter, task] data =>
+                data.suspend_load(work, state, waiter, task)
+            });
+            throw task;
+        };
+        if (status != .submitted) { return status; }
+    }
+    return .failed;
+}
+
+struct LayoutFrame: Movable {
+    public ir.Attribute key;
+    public jiang.signatures.Demand task;
+    public ir.RequestAttempt ticket;
+    // 初值依赖的正文又等待布局时，正文认领是两次布局请求之间的实际等待者。
+    public ir.RequestAttempt? body! = null;
+    public checked_ir.Work work!;
+}
+
+/// 任务独占依赖路径。失败和协程取消都从叶到根放弃生产权，避免留下悬挂的父请求。
+struct LayoutPath: Movable {
+    ir.RequestManager& shared;
+    checked_ir.Definitions& functions;
+    ir.RequestAttempt? parent = null;
+    // 发起本次布局请求的外层加载也可能已交出转换帧。只有布局成功时才归还它的恢复权。
+    UInt64? origin! = null;
+    list.ArrayList<LayoutFrame> frames! = list.ArrayList<LayoutFrame>();
+
+    /// 推进期间只移出工作状态，生产凭据和等待位置始终留在栈上，取消时仍可逐层清理。
+    public LayoutFrame take_work(Self&! self) {
+        _ top = self.frames.len() - 1;
+        _ key = self.frames.ref_at(top).key;
+        _ task = self.frames.ref_at(top).task;
+        _ ticket = self.frames.ref_at(top).ticket;
+        _ body = self.frames.ref_at(top).body;
+        return self.frames.replace(top, LayoutFrame(key = key, task = task, ticket = ticket, body = body,
+            work = checked_ir.closure_work(task.symbol)));
+    }
+
+    public jiang.signatures.Demand? waiting(self, ir.Symbol symbol) {
+        for ref frame in self.frames.slice() {
+            if (frame.task.caller == symbol) { return frame.task; }
+        }
+        return null;
+    }
+
+    /// 等待时只借用本任务的依赖路径和共享请求表。
+    public async ir.RequestClaim claim(Self&! self, ir.Attribute key, jiang.signatures.Demand task, Pending&? queued) {
+        _ depth = self.frames.len();
+        ir.RequestAttempt? parent = if depth == 0 { self.parent }
+            else { self.frames.ref_at(depth - 1).body ?? self.frames.ref_at(depth - 1).ticket };
+        _ claim = self.shared.request(key, parent, before_wait = before_wait(queued));
+        if claim is .produce(ticket) {
+            self.frames.add(LayoutFrame(key = key, task = task, ticket = ticket,
+                work = checked_ir.closure_work(task.symbol)));
+        }
+        return claim;
+    }
+
+    deinit(self) {
+        if self.origin is .some(slot) {
+            self.functions.access<Void>({ [slot] data => data.abandon_load(slot); });
+        }
+        Int i! = self.frames.len();
+        while i > 0 {
+            i -= 1;
+            _ frame = self.frames.ref_at(i);
+            if checked_ir.FunctionBatch.suspended_slot(frame.work$.ref()) is .some(slot) {
+                self.functions.access<Void>({ [slot] data => data.abandon_load(slot); });
+            }
+            if frame.body is .some(owner) { self.shared.abandon(owner); }
+            self.shared.abandon(frame.ticket);
+        }
+    }
+}
+
+/// 选择只持有自己的转换帧和遍历游标。已检查的依赖归本轮文件编译所有。
+public struct Selection: Movable {
+    public Int index;
+    public ir.Symbol? member;
+    public jiang.signatures.Demand? waiting! = null;
+    checked_ir.Work work!;
+
+    public init(self, Int index, (ir.Symbol?, jiang.signatures.Declaration) reserved) {
+        self.index = index;
+        self.member = reserved[0];
+        self.work = .function(false, false, checked_ir.Conversion(index = index, signature = reserved[1]));
+    }
+
+    /// 本轮直接声明已经就绪。条件和它按需请求的定义共用当前语法和声明槽。
+    public async ir.RequestObservation@checked_ir.Submission produce(
+        convert.Context& p, jiang.FunctionOps ops, jiang.Files& input, checked_ir.Definitions&! functions,
+        jiang.signatures.Index& requests, Int index
+    ) {
+        _ ctx = p.ctx$.ref();
+        _ item = input.ref_at(index);
+        guard requests.selection(ctx, ops, item) is .some(decl)
+            && func.symbol(ctx, decl.signature) is .some(symbol) && !functions.committed(symbol)
+            else { throw checked_ir.Submission.rebuild; }
+        _ changed! = list.ArrayList<checked_ir.Edit>();
+        guard functions.prepare_slots(p, requests, ops, input, changed$.mut_ref()) is .some(first)
+            else { throw checked_ir.Submission.rebuild; }
+        ir.Symbol? member = null;
+        _ task! = Selection(index, (member, decl));
+        _ local! = diagnostic.DiagnosticStore();
+        guard task.resume(p, ops, input, functions$.ref(), requests, local$.mut_ref())
+            is .some(_, version) else {
+            if (task.waiting == null && local.empty()) { throw checked_ir.Submission.failed; }
+            throw checked_ir.Submission.rebuild;
+        }
+        guard version is .some(read) && functions.begin_target(ctx, true, first)
+            else { throw checked_ir.Submission.rebuild; }
+        return read;
+    }
+
+    public async (Int, ir.RequestObservation?)? resume(
+        Self&! self, convert.Context& p, jiang.FunctionOps ops, jiang.Files& input,
+        checked_ir.Definitions& functions, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        if self.waiting is .some(demand) {
+            functions.published(demand.symbol);
+            self.waiting = null;
+        }
+        _ item = input.ref_at(self.index);
+        _ pass = p.function_pass(ops);
+        if self.work$.ref() is .function(_, _, _) {
+            if complete(p, pass$.ref(), input, functions, requests, diagnostics,
+                self.work$.mut_ref(), binding = self.waiting$.mut_ref()) != .submitted { return null; }
+            guard self.work is .function(_, _, ref state) && state.signature is .some(decl) else { return null; }
+            self.work = checked_ir.closure_work(func.symbol(p.ctx$.ref(), decl.signature)$.some());
+        }
+        if complete(p, pass$.ref(), input, functions, requests, diagnostics,
+            self.work$.mut_ref(), binding = self.waiting$.mut_ref()) != .submitted { return null; }
+        guard Self.evaluate(p, functions, requests, diagnostics, self.work$.ref()) is .some(result, version)
+            else { return null; }
+        guard result is .some(choice) else {
+            problems.report(diagnostics, item.location(item.root()), "invalid_alias_result", "expected a namespace");
+            return null;
+        }
+        return (choice, version);
+    }
+
+    /// 条件首次执行和输入失效后的重算使用同一依赖闭包。联合检查不能在发现阶段补发版本。
+    public async (Int?, ir.RequestObservation?)? evaluate(
+        convert.Context& p, checked_ir.Definitions& functions, jiang.signatures.Index& requests,
+        diagnostic.DiagnosticStore&! diagnostics, checked_ir.Work& work
+    ) {
+        guard work is .dependencies(ref path, _, .some(symbol)) else { return null; }
+        _ closure = path.closure.slice();
+        guard functions.access<Bool?>({ [p, closure] data =>
+            data.validate_closure(p, closure)
+        }) is .some(verified) else { return null; }
+        _ tracked = verified && functions.versioned;
+        _ roots! = evaluations.Requests();
+        if (!roots.evaluate_closure(p, functions, requests, diagnostics, work, tracked)) { return null; }
+        ir.RequestObservation? version = if tracked { roots.result_version(symbol) } else { null };
+        return (roots.selection(symbol), version);
+    }
+}
+
+/// 每个入选文件对应一段连续声明。未选入的库文件仍由依赖请求装入。
+list.ArrayList<(Int, Int)> file_ranges(
+    jiang.Files& input, map.WyHashMap<Int, Bool>& roots, Bool lazy, Int first, Int limit
+) {
+    _ ranges! = list.ArrayList<(Int, Int)>();
+    Int next! = first;
+    while next < limit {
+        _ unit = input.ref_at(next);
+        _ file = unit.location(unit.root()).source$.some();
+        _ end = input.roots(file)[1];
+        if (!lazy || roots.has(file)) { ranges.add((next, end)); }
+        next = end;
+    }
+    return ranges;
+}
+
+/// 先按源码顺序提交根定义，再闭合按需加载和默认值引入的依赖。失败时不交付函数集合。
+public async Bool? convert_roots(
+    convert.Context&! p, jiang.FunctionOps ops, jiang.Files& input,
+    checked_ir.Definitions&! definitions, jiang.signatures.Index&! requests, diagnostic.DiagnosticStore&! diagnostics,
+    map.WyHashMap<Int, Bool>& roots_by_file, Bool lazy, Bool evaluate,
+    result_kind.Output mode, UInt8[]&? selected, Int? runtime_file = null
+) {
+    _ root_file = requests.file_at(0)$.some();
+    _ pass = p.function_pass(ops);
+    if !prepare_declarations(p, pass$.ref(), input, definitions, requests, diagnostics) { return null; }
+    if mode == .resolution && !requests.restore_extensions(p.ctx$.mut_ref()) {
+        _ loc = ir.Location(source = root_file, start = 0, length = 0);
+        problems.report(diagnostics, loc, "invalid_bindings", "invalid extension bindings");
+        return null;
+    }
+    Bool found! = false;
+    // 解析图转储可观察声明写入顺序，定向查询保留原来的按需边界。
+    _ batches! = checked_ir.Batches(selected == null && mode != .resolution && mode != .signatures);
+    _ bounds = input.roots(if selected != null { root_file } else { null });
+    for Int i in bounds[0]..bounds[1] {
+        if (i < batches.end) { continue; }
+        _ item = input.ref_at(i);
+        if selected is .some(name) && !ops.matches_function(p.ctx$.ref(), item, name) { continue; }
+        if (lazy && !roots_by_file.has(item.location(item.root()).source$.some())) { continue; }
+        found = true;
+        if p.requirement == null && input.file_count() > 1 && batches.independent(p, requests) {
+            _ ranges = file_ranges(input, roots_by_file, lazy, i, bounds[1]);
+            batches.end = ranges.last_value()[1];
+            _ producers = checked_ir.Productions(shared = p.ctx.shared$.ref());
+            _ batch! = dispatch_files(p.ctx$.ref(), p.resolution$.ref(), requests, pass$.ref(), p.source,
+                input, definitions.handle(), ranges.slice(), producers.tickets$.ref());
+            if submit(p, pass$.ref(), input, definitions, requests, diagnostics,
+                batch$.mut_ref(), grouped = true) != .submitted { return null; }
+            continue;
+        }
+        batches.begin(p, requests, ops, input, i);
+        if convert_batch(p, pass$.ref(), input, definitions, requests, diagnostics,
+            i, batches.end, mode == .signatures) != .submitted { return null; }
+    }
+    // 定向转储只需绑定降级引用的 ABI，不把运行库正文混入用户选中的函数。
+    if selected != null && runtime_file is .some(file) {
+        // 定向查询不会遍历同文件的成员。执行域需要工厂与入队方法的签名。
+        for Int i in bounds[0]..bounds[1] {
+            _ item = input.ref_at(i);
+            guard item.name(item.root()) == ops.function && ops.header(p.ctx$.ref(), item) is .some(method)
+                && method.container != null else { continue; }
+            _ label = p.ctx.attribute_name(method.name);
+            if (!string.equal(label, "make_executor") && !string.equal(label, "enqueue")) { continue; }
+            if convert_batch(p, pass$.ref(), input, definitions, requests, diagnostics, i, i + 1, true)
+                != .submitted { return null; }
+        }
+        _ range = input.roots(file);
+        for Int i in range[0]..range[1] {
+            _ item = input.ref_at(i);
+            guard item.name(item.root()) == ops.function && ops.header(p.ctx$.ref(), item) is .some(header)
+                && header.link_name != null
+                else { continue; }
+            if convert_batch(p, pass$.ref(), input, definitions, requests, diagnostics, i, i + 1, true)
+                != .submitted { return null; }
+        }
+    }
+    _ demand = lazy && mode != .signatures;
+    if (evaluate && selected != null || demand) {
+        checked_ir.Work deps! = .dependencies(checked_ir.Dependencies(), demand, null);
+        if (complete(p, pass$.ref(), input, definitions, requests, diagnostics,
+            deps$.mut_ref()) != .submitted) { return null; }
+    }
+    if (!resolve_constraints(p, pass$.ref(), input, definitions, requests, diagnostics,
+        restore = mode == .resolution)) { return null; }
+    return found;
+}
+
+/// 只有新定义加入时才启动下一轮，等待常量只恢复当前工作。
+public async Bool resolve_constraints(
+    convert.Context&! p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions&! functions, jiang.signatures.Index& requests,
+    diagnostic.DiagnosticStore&! diagnostics, Bool restore = false
+) {
+    while true {
+        checked_ir.Work check! = .ownership(null);
+        if complete(p, pass, input, functions, requests, diagnostics, check$.mut_ref()) != .submitted {
+            return false;
+        }
+        if restore && !p.resolution.restore_checks(p.ctx$.ref()) {
+            _ loc = ir.Location(source = requests.symbols_view().file_at(0)$.some(), start = 0, length = 0);
+            return problems.report(diagnostics, loc, "invalid_bindings",
+                "invalid resolution bindings or obligations");
+        }
+        if (!check_constraints(p, pass, input, functions, requests, diagnostics)) { return false; }
+        // 实例重选可能第一次引入其他文件的借用默认值。只要有新正文，就要考虑它带来的约束。
+        guard load_defaults(p, pass, input, functions, requests, diagnostics) is .some(added) else { break; }
+        if (added) {
+            if (!functions.begin_constraints(p)) { return false; }
+            continue;
+        }
+        if (functions.finish(p, requests, diagnostics)) { return true; }
+        break;
+    }
+    // 补入默认体或复核实例失败，均不可交付本轮调用图。原样重试仍须重新求解。
+    functions.begin_constraints(p);
+    return false;
+}
+
+/// 借用展开只需要原始正文。缺项沿用普通函数任务，游标只属于当前调用图。
+async Bool? load_defaults(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions& functions, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics
+) {
+    Bool added! = false;
+    Int cursor! = 0;
+    while p.resolution.borrowed_default(cursor) is .some(symbol) {
+        cursor += 1;
+        if functions.access<Bool>({ [symbol] data => data.has_default(symbol) }) { continue; }
+        guard requests.symbols_view().header(symbol) is .some(header) && header.input >= 0
+            && header.input < input.len() else {
+            problems.report(diagnostics, requests.location(symbol), "missing_definition", "missing definition");
+            return null;
+        }
+        _ load! = checked_ir.function_work(header.input, false, direct = false);
+        if (complete(p, pass, input, functions, requests, diagnostics, load$.mut_ref()) != .submitted) { return null; }
+        if !functions.access<Bool>({ [symbol] data => data.has_default(symbol) }) {
+            problems.report(diagnostics, requests.location(symbol), "invalid_parameter_default", "invalid default");
+            return null;
+        }
+        added = true;
+    }
+    return added;
+}
+
+/// 已通过所有权检查的定义共用同一求解入口。等待初值时保留传播进度，失败后只重试未完成的求解。
+public async Bool check_constraints(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions&! functions, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics
+) {
+    if (!functions.begin_constraints(p)) { return false; }
+    while solve_round(p, pass, input, functions, requests, diagnostics) is .some(ready) {
+        if (ready) { return true; }
+    }
+    // 已完成的重选可能早于后续候选的失败或取消。
+    p.resolution.withdraw_selections(p.ctx$.ref());
+    return false;
+}
+
+/// 整轮求解成功后才装入间接调用的实现。新正文引入的约束由下一轮检查。
+async Bool? solve_round(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions&! functions, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics
+) {
+    checked_ir.Work work! = .constraints(jiang.signatures.Constraints());
+    guard complete(p, pass, input, functions, requests, diagnostics, work$.mut_ref()) == .submitted
+        && work$.move() is .constraints(round) else { return null; }
+    _ path! = checked_ir.Dependencies();
+    // 一次性全量检查在验证后释放正文，不登记 loaded。只有保留正文的目标需要补齐依赖。
+    for signature in round.required.slice() {
+        guard func.symbol(p.ctx$.ref(), signature) is .some(target)
+            && requests.definition(p.ctx$.ref(), target) is .some(symbol)
+            && functions.access<Bool>({ [symbol] data => data.results.retain && !data.has_definition(symbol) })
+            else { continue; }
+        path.queue.add(symbol);
+    }
+    if (path.queue.empty()) {
+        if (functions.finish_constraints(p, requests, round)) { return true; }
+        return null;
+    }
+    p.resolution.withdraw_selections(p.ctx$.ref());
+    checked_ir.Work deps! = .dependencies(path, true, null);
+    if complete(p, pass, input, functions, requests, diagnostics, deps$.mut_ref()) != .submitted { return null; }
+    return false;
+}
+
+/// 约束读取的全局常量与数组长度共用布局请求，记录已就绪的读取供增量检查使用。
+public async Bool prepare_arguments(
+    convert.Context& p, jiang.FunctionOps ops, jiang.Files& input, checked_ir.Definitions& functions,
+    jiang.signatures.Index&! requests, diagnostic.DiagnosticStore&! diagnostics
+) {
+    _ ctx = p.ctx$.ref();
+    Fn<Void, ir.RequestObservation> observe = { [functions] read => functions.observe_declaration(read); };
+    while requests.argument_dependency(ctx) is .some(task) {
+        if (p.resolution.dimension(ctx, task.symbol, if functions.versioned { observe$.ref() } else { null })
+            != null) { continue; }
+        _ pass = p.function_pass(ops);
+        if resolve_layout(p, pass$.ref(), input, functions, requests, diagnostics, task)
+            != .submitted { return false; }
+        if (functions.versioned) { p.resolution.dimension(ctx, task.symbol, observe$.ref()); }
+    }
+    return true;
+}
+
+/// 扩展目标和条件仍在登记中。需要常量时仅把共享查询交给函数转换。
+async Bool prepare_declarations(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions& functions, jiang.signatures.Index&! requests, diagnostic.DiagnosticStore&! diagnostics
+) {
+    Fn<Void, ir.RequestObservation> observe = { [functions] read => functions.observe_declaration(read); };
+    _ track = functions.versioned;
+    while true {
+        _ outcome = requests.prepare(p.ctx$.ref(), p.resolution$.ref(), if track { observe$.ref() } else { null });
+        if outcome is .failed(issue) { return problems.report(diagnostics, p.ctx$.ref(), issue); }
+        guard outcome is .waiting(task) else { return true; }
+        if resolve_layout(p, pass, input, functions, requests, diagnostics, task)
+            != .submitted { return false; }
+    }
+    return false;
+}
+
+/// 独占批次只持续到所有转换任务汇合。提交时同域的依赖任务可以访问函数集合。
+public async checked_ir.Submission convert_batch(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions& functions, jiang.signatures.Index& requests,
+    diagnostic.DiagnosticStore&! diagnostics, Int first, Int end, Bool signature_only = false
+) {
+    if (first + 1 == end) {
+        _ work! = checked_ir.function_work(first, signature_only);
+        return complete(p, pass, input, functions, requests, diagnostics, work$.mut_ref());
+    }
+    _ producers = checked_ir.Productions(shared = p.ctx.shared$.ref());
+    _ batch! = dispatch(p.ctx$.ref(), p.resolution$.ref(), requests, pass, p.source, input,
+        functions.handle(), first, end, producers.tickets$.ref());
+    return submit(p, pass, input, functions, requests, diagnostics, batch$.mut_ref());
+}
+
+/// 工作域只传回位置和诊断码。按源码顺序展开诊断，失败后丢弃后续未提交的结果。
+public async checked_ir.Submission submit(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions& functions, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
+    list.ArrayList<checked_ir.Converted>&! batch, Bool grouped = false
+) {
+    // 先按源码顺序预留位置，再分文件检查。遇到布局、重试或诊断，先完成此前的定义。
+    while !batch.empty() {
+        if (grouped) {
+            _ result = submit_ready(p, input, functions, requests, diagnostics, batch);
+            if (result != .submitted || batch.empty()) { return result; }
+        }
+        _ status = submit_next(p, pass, input, functions, requests, diagnostics, batch);
+        if (status != .submitted) { return status; }
+    }
+    return .submitted;
+}
+
+async checked_ir.Submission submit_ready(
+    convert.Context& p, jiang.Files& input, checked_ir.Definitions& functions, jiang.signatures.Index& requests,
+    diagnostic.DiagnosticStore&! diagnostics, list.ArrayList<checked_ir.Converted>&! batch
+) {
+    _ ready! = checked_ir.ReadyFiles();
+    while !batch.empty() {
+        _ next = batch.ref_at(batch.len() - 1);
+        if !(next.outcome$.ref() is .ready(_)) && !(next.outcome$.ref() is .skip) { break; }
+        _ result! = batch.remove_last();
+        _ unit = input.ref_at(result.state.index);
+        _ file = unit.location(unit.root()).source$.some();
+        _ job = reserve(p, input, functions, requests, diagnostics, result.state$.mut_ref(),
+            result.outcome$.move(), false, true);
+        if (job.status != .submitted) { return job.status; }
+        if (job.first != job.end) { ready.add(file, job); }
+    }
+    if (!functions.check_ready(ready$.ref(), p, requests, diagnostics)) { return .failed; }
+    return .submitted;
+}
+
+/// 本项提交期间独占未消费的结果。取走候选后留下同一声明的命中检查。
+async checked_ir.Submission submit_next(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions& functions, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
+    list.ArrayList<checked_ir.Converted>&! batch
+) {
+    _ result = batch.remove_last();
+    BatchAccess access = { [p, batch] action =>
+        guard action is .take(index, symbol) else {
+            for Int i in 0..batch.len() { batch.mut_ref_at(i).release(p.ctx.shared$.ref()); }
+            return null;
+        }
+        for Int i in 0..batch.len() {
+            guard batch.ref_at(i).state.index == index && !(batch.ref_at(i).outcome is .skip)
+                && !(batch.ref_at(i).outcome is .busy)
+                && batch.ref_at(i).state.signature is .some(decl)
+                && func.symbol(p.ctx$.ref(), decl.signature) == symbol else { continue; }
+            _ state = checked_ir.Conversion(index = index, signature = decl);
+            return batch.replace(i, checked_ir.Converted(state = state, outcome = .skip));
+        }
+        null
+    };
+    Fn<Void> release = { [ref access] => access(.release); };
+    _ ready = Pending(access = access$.ref(), release = release$.ref());
+    if result.outcome$.ref() is .busy {
+        _ work! = checked_ir.function_work(result.state.index, false);
+        return complete(p, pass, input, functions, requests, diagnostics, work$.mut_ref(), ready$.ref());
+    }
+    return submit_one(p, pass, input, functions, requests, diagnostics, result, ready$.ref(), true);
+}
+
+async checked_ir.Submission submit_one(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions& functions, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
+    checked_ir.Converted result!, Pending&? ready, Bool direct,
+    (ir.RequestAttempt, ir.Location)? caller = null
+) {
+    return try commit(p, pass, input, functions, requests, diagnostics, result.state$.mut_ref(),
+        result.outcome$.move(), false, direct, ready) catch task {
+        checked_ir.Work work! = .function(false, direct, result.state$.move());
+        complete(p, pass, input, functions, requests, diagnostics, work$.mut_ref(), ready, pending = task,
+            caller = caller)
+    };
+}
+
+/// 等待初值的可能是直接转换，也可能是闭包遍历中暂存的正文。这里只取认领，不移交恢复权。
+ir.RequestAttempt? body_owner(checked_ir.Definitions& functions, checked_ir.Work& work) {
+    if work is .function(_, _, ref state) { return state.ticket; }
+    return functions.access<ir.RequestAttempt?>({ [work] data =>
+        if data.suspended_definition(work) is .some(saved) { return saved.ticket; }
+        null
+    });
+}
+
+/// 每次只推进栈顶工作。布局发布后恢复直接等待它的步骤，失败时整条路径放弃生产权。
+public async checked_ir.Submission complete(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions& functions, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
+    checked_ir.Work&! work, Pending&? ready = null,
+    jiang.signatures.Demand?&!? binding = null, jiang.signatures.Demand? pending! = null,
+    (ir.RequestAttempt, ir.Location)? caller = null
+) {
+    _ producers = checked_ir.Productions(shared = p.ctx.shared$.ref());
+    while true {
+        // 批次首次挂起和单项任务后续挂起共用恢复路径，认领仍由创建它的作用域负责。
+        guard pending is .some(task) else {
+            return try advance_work(p, pass, input, functions, requests, diagnostics,
+                work, producers.tickets$.ref(), ready, caller = caller) catch next { pending = next; continue; };
+        }
+        pending = null;
+        _ origin = checked_ir.FunctionBatch.suspended_slot(work);
+        jiang.signatures.Demand? blocked! = null;
+        ir.RequestAttempt? parent! = body_owner(functions, work);
+        if parent == null && caller is .some(owner, _) { parent = owner; }
+        _ status = resolve_layout(p, pass, input, functions, requests, diagnostics, task, ready, origin,
+            parent, blocked$.mut_ref());
+        if (status != .submitted) {
+            guard blocked is .some(demand) else { return status; }
+            guard binding$.move() is .some(slot) else {
+                _ code = p.ctx.attribute_name(demand.missing$.some());
+                problems.report(diagnostics, demand.site, code, code);
+                return .failed;
+            }
+            slot$.set(demand);
+            // 发现阶段归还声明索引前释放这次正文认领，恢复帧在下一轮重新取得凭据。
+            if work is .function(_, _, ref! state) { state.ticket = null; }
+            return .failed;
+        }
+    }
+    return .failed;
+}
+
+/// 签名遇到未决布局时已经归还认领。当前任务负责求值，恢复时同样允许订阅另一位生产者。
+async ir.RequestClaim request_signature(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions& functions, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
+    ir.Symbol symbol, ir.RequestAttempt? parent = null, Pending&? queued = null
+) {
+    _ ctx = p.ctx$.ref();
+    _ r = p.resolution$.ref();
+    _ key = r.ops.signature_key(ctx, symbol);
+    while true {
+        _ claim = ctx.shared.request(key, parent, before_wait = before_wait(queued));
+        guard claim is .produce(ticket) else { return claim; }
+        _ result = try requests.produce_signature(ctx, r, symbol, ticket) catch issue {
+            guard issue.dependency is .some(task) else {
+                problems.report(diagnostics, ctx, issue);
+                return .failed;
+            }
+            if resolve_layout(p, pass, input, functions, requests, diagnostics, task, queued,
+                parent = parent) != .submitted { return .failed; }
+            continue;
+        };
+        guard result is .some(value) else { return .failed; }
+        return .ready(value);
+    }
+    return .failed;
+}
+
+/// 宿主按任务借出签名、布局和正文生产者。请求其他方言时继续传递当前的订阅、批次和诊断位置。
+public async ir.RequestClaim request_input(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions& functions, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
+    ir.Attribute key, list.ArrayList<ir.RequestObservation>&! reads, ir.RequestAttempt? parent = null,
+    Pending&? queued = null, ir.Location? site = null
+) {
+    _ ctx = p.ctx$.ref();
+    _ ops = p.resolution.ops;
+    if ops.body_symbol(ctx, key) is .some(symbol) {
+        guard requests.symbols_view().header(symbol) is .some(header) && header.input >= 0
+            && header.input < input.len() && functions.versioned else { return .missing; }
+        if functions.changes.withdrawn(key) && functions.committed(symbol) && ctx.shared.read(key) == null {
+            _ status = revisions.validate_dependency(p, pass, input, functions, requests, diagnostics, symbol, parent, queued);
+            if (status == .rebuild) { return .busy; }
+            if (status == .failed) { return .failed; }
+        }
+        if (!functions.committed(symbol)) {
+            _ producers = checked_ir.Productions(shared = ctx.shared$.ref());
+            (ir.RequestAttempt, ir.Location)? caller = if parent is .some(owner) {
+                (owner, site ?? header.location)
+            } else { null };
+            _ result = load_definition(p, pass, input.ref_at(header.input), functions, requests, symbol,
+                checked_ir.Conversion(index = header.input), queued, producers.tickets$.ref(), caller);
+            _ status = submit_one(p, pass, input, functions, requests, diagnostics, result, queued, false, caller);
+            if (status == .rebuild) { return .busy; }
+            if (status == .failed) { return .failed; }
+        }
+        if (!functions.committed(symbol)) { return .failed; }
+    } else if ops.layout_symbol(ctx, key) is .some(symbol) {
+        guard functions.initializer_site(p, requests, symbol) is .some(location) else { return .missing; }
+        _ demand = jiang.signatures.Demand(symbol = symbol, site = location);
+        if resolve_layout(p, pass, input, functions, requests, diagnostics, demand, queued,
+            parent = parent) != .submitted { return .failed; }
+    } else if ops.signature_symbol(ctx, key) is .some(symbol) {
+        if (requests.symbols_view().header(symbol) == null) { return .missing; }
+        _ result = request_signature(p, pass, input, functions, requests, diagnostics, symbol, parent, queued);
+        if !(result is .ready(_)) { return result; }
+    } else {
+        ir.RequestDispatch dispatch = {
+            [p, pass, input, functions, requests, ref! diagnostics, queued, site] child, owner, inputs =>
+            request_input(p, pass, input, functions, requests, diagnostics, child, inputs, owner, queued, site)
+        };
+        return ctx.shared.resolve(ctx, key, reads, parent, dispatch$.ref(), before_wait(queued));
+    }
+    guard ctx.shared.read(key) is .some(read) else { return .failed; }
+    read.record(reads);
+    return .ready(read.value);
+}
+
+/// 布局路径借用本轮请求表。每个未决初值独占自己的依赖遍历。
+async checked_ir.Submission resolve_layout(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions& functions, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
+    jiang.signatures.Demand initial, Pending&? queued = null,
+    UInt64? origin = null, ir.RequestAttempt? parent = null, jiang.signatures.Demand?&!? binding = null
+) {
+    _ path! = LayoutPath(shared = p.ctx.shared$.ref(), functions = functions, origin = origin, parent = parent);
+    // 先归还正在转换的叶子，再由路径逐层释放仍在等子布局的正文和初值。
+    _ producers = checked_ir.Productions(shared = p.ctx.shared$.ref());
+    jiang.signatures.Demand? pending! = initial;
+    while pending != null || !path.frames.empty() {
+        if pending is .some(task) {
+            if task.missing is .some(code) {
+                if (path.frames.empty()) { path.origin = null; }
+                if binding$.move() is .some(slot) { slot$.set(task); return .failed; }
+                _ text = p.ctx.attribute_name(code);
+                problems.report(diagnostics, task.site, text, text);
+                return .failed;
+            }
+            _ key = p.resolution.ops.layout_key(p.ctx$.ref(), task.symbol);
+            _ claim = path.claim(key, task, queued);
+            pending = null;
+            if claim is .cycle {
+                problems.report(diagnostics, task.site, "comptime_dependency_cycle",
+                    "recursive layout dependency");
+                return .failed;
+            }
+            if claim is .ready(_) {
+                if (p.resolution.dimension(p.ctx$.ref(), task.symbol) == null) { return .failed; }
+                functions.published(task.symbol);
+                continue;
+            }
+            guard claim is .produce(_) else { return .failed; }
+        }
+        _ depth = path.frames.len();
+        _ frame! = path.take_work();
+        _ status = try advance_work(p, pass, input, functions, requests, diagnostics,
+            frame.work$.mut_ref(), producers.tickets$.ref(), queued, path$.ref()) catch next {
+            frame.body = body_owner(functions, frame.work$.ref());
+            path.frames.set(depth - 1, frame);
+            pending = next;
+            continue;
+        };
+        if (status != .submitted) { return status; }
+        _ task = frame.task;
+        // 尚在使用的语义定义不原位下降。只克隆本次依赖闭包，复用已检查的模板和目标布局。
+        _ roots! = evaluations.Requests();
+        _ tracked = functions.versioned;
+        if (!roots.evaluate_closure(p, functions, requests, diagnostics, frame.work$.ref(), tracked)) {
+            return .failed;
+        }
+        // 布局只消费初值结果。执行中读到的正文和常量由求值请求自己跟踪。
+        _ ctx = p.ctx$.ref();
+        ir.RequestObservation? value! = null;
+        if (tracked) {
+            guard roots.result_version(task.symbol) is .some(read) else { return .failed; }
+            value = read;
+        }
+        guard roots.argument(ctx, task.symbol) is .some(t, argument) else {
+            problems.report(diagnostics, task.site, "const_generic_arg_not_const", "expected a layout constant");
+            return .failed;
+        }
+        ir.RequestObservation? requirement! = null;
+        if p.requirement is .some(select) && select(p, requests, frame.key) is .some(key) {
+            _ reads! = list.ArrayList<ir.RequestObservation>();
+            _ answer = request_input(p, pass, input, functions, requests, diagnostics, key, reads$.mut_ref(),
+                frame.ticket, queued, task.site);
+            if answer is .cycle {
+                problems.report(diagnostics, task.site, "comptime_dependency_cycle",
+                    "recursive layout dependency");
+                return .failed;
+            }
+            if (!diagnostics.empty()) { return .failed; }
+            if answer is .busy { return .rebuild; }
+            guard answer is .ready(expected) && reads.len() == 1 else {
+                problems.report(diagnostics, task.site, "layout_requirement_failed", "missing layout requirement");
+                return .failed;
+            }
+            guard jiang.ConstArg.decode(ctx, .attribute(expected)) is .some(arg)
+                && arg.t == t && arg.data(ctx) == argument else {
+                problems.report(diagnostics, task.site, "layout_requirement_mismatch", "conflicting layout value");
+                return .failed;
+            }
+            requirement = reads.get(0);
+        }
+        if (p.resolution.commit_dimension(ctx, frame.ticket, task.symbol, task.site, t, argument,
+            value, requirement) == null) {
+            ctx.shared.finish(frame.ticket, null);
+            problems.report(diagnostics, task.site, "const_generic_arg_not_const", "expected a layout constant");
+            return .failed;
+        }
+        path.frames.remove_last();
+        functions.published(task.symbol);
+    }
+    path.origin = null;
+    return .submitted;
+}
+
+@life()
+async checked_ir.Converted convert_one(
+    ir.Context& ctx, jiang.Resolution& resolution, jiang.signatures.Index& requests,
+    jiang.functions.FunctionPass& pass, func.Ops source, ir.Body& item,
+    isolation.Handle<checked_ir.FunctionBatch> output, Int index, checked_ir.Tickets& producers
+) {
+    _ state! = checked_ir.Conversion(index = index);
+    _ outcome = state.compute(ctx, resolution, requests, pass, source, item, false,
+        { [output] symbol =>
+            output.with_mut<Bool>({ [symbol] data => data.committed(symbol) })
+        }, producers, speculative = true);
+    // 预启动不能等待可能反向请求同批后项的生产者。先归还有效认领，汇合后按普通请求接管。
+    _ result! = checked_ir.Converted(state = state, outcome = outcome);
+    if result.outcome$.ref() is .interrupted(.waiting(task)) && task.signature {
+        if (result.state.ticket == null) { result.outcome = .busy; }
+        else { result.release(ctx.shared$.ref()); }
+    }
+    return result;
+}
+
+@life()
+public async [domains.worker] list.ArrayList<checked_ir.Converted> dispatch(
+    ir.Context& ctx, jiang.Resolution& resolution, jiang.signatures.Index& requests,
+    jiang.functions.FunctionPass& pass, func.Ops source, jiang.Files& input,
+    isolation.Handle<checked_ir.FunctionBatch> output, Int first, Int end,
+    checked_ir.Tickets& producers
+) {
+    _ count = end - first;
+    _ results! = list.ArrayList<checked_ir.Converted>(count);
+    for Int i in first..end {
+        _ converted = convert_one(ctx, resolution, requests, pass, source, input.ref_at(i), output, i, producers);
+        results.add(converted);
+    }
+    for Int i in 0..(count / 2) { results.swap(i, count - 1 - i); }
+    return results;
+}
+
+/// 只在文件之间补位。汇合时逆序拼接，提交与按需接管仍从尾部按源码顺序取出。
+@life()
+async list.ArrayList<checked_ir.Converted> dispatch_files(
+    ir.Context& ctx, jiang.Resolution& resolution, jiang.signatures.Index& requests,
+    jiang.functions.FunctionPass& pass, func.Ops source, jiang.Files& input,
+    isolation.Handle<checked_ir.FunctionBatch> output, (Int, Int)[]& ranges, checked_ir.Tickets& producers
+) {
+    _ slots! = list.ArrayList<list.ArrayList<checked_ir.Converted>>(ranges.length);
+    for Int i in 0..ranges.length { slots.add(list.ArrayList<checked_ir.Converted>()); }
+    _ files = isolation.Isolated<list.ArrayList<list.ArrayList<checked_ir.Converted>>>(slots);
+    checked_ir.for_files(ranges.length,
+        { [ctx, resolution, requests, pass, source, input, output, ranges, producers, ref files] i =>
+            _ range = ranges[i];
+            _ file = dispatch(ctx, resolution, requests, pass, source, input, output, range[0], range[1], producers);
+            files.local<Void>({ [i, file] entries => entries.set(i, file) });
+        });
+    _ pending! = files.local<list.ArrayList<list.ArrayList<checked_ir.Converted>>>({ entries => entries.take() });
+    _ results! = list.ArrayList<checked_ir.Converted>();
+    while !pending.empty() { results.append_all(pending.remove_last()); }
+    return results;
+}

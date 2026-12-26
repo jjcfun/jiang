@@ -312,14 +312,36 @@ print_log_prefix() {
   sed -n '1,120p' "$path"
 }
 
-# 显式标记的包测试从目录加载配置，断言、平台和伴随 C 文件仍取自测试源码。
-case_input() {
+# 白盒测试只在本轮构建目录中与 Jiang 实现同包。包外测试仍从仓库加载正式入口。
+prepare_jiang_tests() {
+  local source
+  if [ "${#CASE_KINDS[@]}" -eq 0 ]; then return; fi
+  for source in "${CASE_SOURCES[@]}"; do
+    case "${source#"$ROOT_DIR"/}" in
+      test/compiler/jiang/*)
+        export JIANG_TEST_ROOT="$RUN_ROOT/jiang"
+        mkdir -p "$JIANG_TEST_ROOT/test/compiler"
+        cp -R src package.jiang "$JIANG_TEST_ROOT/"
+        cp -R test/compiler/jiang/. "$JIANG_TEST_ROOT/src/compiler/jiang/"
+        cp -R test/compiler/ir "$JIANG_TEST_ROOT/test/compiler/"
+        return
+        ;;
+    esac
+  done
+}
+
+compile_case() {
   local source="$1"
-  if grep -Fqx '// test-package' "$source"; then
-    dirname "$source"
-  else
-    printf '%s\n' "$source"
+  local relative="${source#"$ROOT_DIR"/}"
+  shift
+  if [[ "$relative" = test/compiler/jiang/* ]]; then
+    (cd "$JIANG_TEST_ROOT" && "$JIANGC" "$@" "src/compiler/jiang/${relative#test/compiler/jiang/}")
+    return
   fi
+  if grep -Fqx '// test-package' "$source"; then
+    source="$(dirname "$source")"
+  fi
+  "$JIANGC" "$@" "$source"
 }
 
 run_check_case() {
@@ -330,7 +352,7 @@ run_check_case() {
   local started=$SECONDS
   local code
 
-  if "$JIANGC" --artifact-cache-dir "$cache_dir" --check "$(case_input "$source")" >"$log" 2>&1; then
+  if compile_case "$source" --artifact-cache-dir "$cache_dir" --check >"$log" 2>&1; then
     echo "PASS check $source"
     timing_line "check $source compile=$((SECONDS - started))s"
     return 0
@@ -351,7 +373,7 @@ run_fail_case() {
   local started=$SECONDS
   local expected
 
-  if "$JIANGC" --artifact-cache-dir "$cache_dir" --check "$(case_input "$source")" >"$log" 2>&1; then
+  if compile_case "$source" --artifact-cache-dir "$cache_dir" --check >"$log" 2>&1; then
     echo "FAIL fail $source unexpectedly passed"
     timing_line "fail $source compile=$((SECONDS - started))s"
     return 1
@@ -381,8 +403,7 @@ run_emit_case() {
   local started=$SECONDS
   local code
 
-  if "$JIANGC" --artifact-cache-dir "$cache_dir" --emit-llvm -o "$output" \
-    "$(case_input "$source")" >"$log" 2>&1; then
+  if compile_case "$source" --artifact-cache-dir "$cache_dir" --emit-llvm -o "$output" >"$log" 2>&1; then
     echo "PASS emit $source"
     timing_line "emit $source compile=$((SECONDS - started))s"
     return 0
@@ -451,8 +472,8 @@ run_run_case() {
   if [ -f "$companion" ]; then
     companion_args+=("$companion")
   fi
-  if ! "$JIANGC" --artifact-cache-dir "$cache_dir" \
-    --emit-llvm -o "$llvm_output" "$(case_input "$source")" >"$emit_log" 2>&1
+  if ! compile_case "$source" --artifact-cache-dir "$cache_dir" \
+    --emit-llvm -o "$llvm_output" >"$emit_log" 2>&1
   then
     echo "FAIL run $source emit failed"
     print_log_prefix "$emit_log"
@@ -575,13 +596,12 @@ run_release_case() {
     companion_link_args+=(--link-arg "$companion_object")
   fi
 
-  if ! "$JIANGC" \
+  if ! compile_case "$source" \
     --artifact-cache-dir "$cache_dir" \
     --mode release \
     "${jiang_llvm_link_args[@]}" \
     ${companion_link_args[@]+"${companion_link_args[@]}"} \
-    -o "$executable" \
-    "$(case_input "$source")" >"$build_log" 2>&1
+    -o "$executable" >"$build_log" 2>&1
   then
     echo "FAIL release-run $source build failed"
     print_log_prefix "$build_log"
@@ -1002,7 +1022,11 @@ run_suite() {
   collect_llvm_link_args
   cd "$ROOT_DIR"
   collect_cases
+  if [[ "$JIANGC" != /* ]]; then JIANGC="$ROOT_DIR/$JIANGC"; fi
+  if [[ "$TEST_WORK_ROOT" != /* ]]; then TEST_WORK_ROOT="$ROOT_DIR/$TEST_WORK_ROOT"; fi
+  if [[ -n "$TEST_RUN_ROOT" && "$TEST_RUN_ROOT" != /* ]]; then TEST_RUN_ROOT="$ROOT_DIR/$TEST_RUN_ROOT"; fi
   prepare_run_root
+  prepare_jiang_tests
   write_jobs
   SUITE_START=$SECONDS
   if ! prepare_compiler_test_runner; then

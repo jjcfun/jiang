@@ -1,0 +1,273 @@
+#doc(module)
+    已检查模板按声明顺序记录静态移动路径。相同投影共用路径，定长数组除直接任务外只分开跟踪实际移出的元素。
+#end
+
+import ir;
+import aggregate;
+alias applications = import "../sema/generics/applications.jiang";
+alias inference = import "../sema/type_check/inference.jiang";
+alias parameters = import "../sema/generics/parameters.jiang";
+alias shapes = import "../sema/type_check/shapes.jiang";
+import place;
+import mem;
+alias loans = import "./loans.jiang";
+alias initialization = import "./initialization.jiang";
+alias list = import "../../support/list.jiang";
+alias map = import "../../support/map.jiang";
+
+public struct Field: Copyable {
+    public Int root;
+    public Int? parent;
+    public Int index;
+    public ir.Type t;
+    public Int? limit = null;
+    Int? first! = null;
+}
+
+struct Alias: Copyable {
+    Int operation;
+    Int? next!;
+}
+
+public struct Range: Copyable {
+    public Int first;
+    public Int end;
+}
+
+enum Position: Copyable {
+    root(Range leaves),
+    field(Int index),
+}
+
+/// 每个根位置的形参叶子按声明顺序排列。投影使用链只保留模板的操作编号。
+public struct Fields: Movable {
+    list.ArrayList<Field> paths! = list.ArrayList<Field>();
+    list.ArrayList<Int> leaves! = list.ArrayList<Int>();
+    list.ArrayList<Alias> aliases! = list.ArrayList<Alias>();
+    map.WyHashMap<Int, Position> positions! = map.WyHashMap<Int, Position>();
+
+    public Int count(self) { return self.leaves.len(); }
+    public Int leaf(self, Int index) { return self.leaves.get(index); }
+
+    public Field get(self, Int index) { return self.paths.get(index); }
+
+    public Bool contains(self, Int op) { return self.positions.has(op); }
+
+    public Range? root(self, Int op) {
+        if self.positions.get(op) is .some(value) && value$.get() is .root(span) { return span; }
+        return null;
+    }
+
+    public Int? position(self, Int op) {
+        if self.positions.get(op) is .some(value) && value$.get() is .field(index) { return index; }
+        return null;
+    }
+
+    /// 父位置整体写入或移动会改变所有后代，兄弟字段互不影响。
+    public Bool covers(self, Int address, Int root, Int? field) {
+        if (address == root) { return true; }
+        guard self.position(address) is .some(parent) else { return false; }
+        Int? current! = field;
+        while current is .some(index) {
+            if (index == parent) { return true; }
+            current = self.paths.get(index).parent;
+        }
+        return false;
+    }
+
+    public Int? first(self, Int field) { return self.paths.get(field).first; }
+    public Int? next(self, Int alias_id) { return self.aliases.get(alias_id).next; }
+    public Int operation(self, Int alias_id) { return self.aliases.get(alias_id).operation; }
+
+    /// 先收集同一父位置的直接投影，移动和覆盖由叶子路径共享。
+    Bool project(
+        Self&! self, ir.Context& ctx, ir.Body& body, ir.OperationName field,
+        ir.Operation op, Int first, Int[]& indices
+    ) {
+        Int? cursor! = body.first_use(body.result(op));
+        while cursor is .some(i) {
+            _ edge = body.use_at(i);
+            _ user = edge.user;
+            cursor = edge.next;
+            if (ctx.prototype(body.name(user)) != field) { continue; }
+            guard edge.position == 0 && aggregate.index_of(ctx, body.attrs(user)[0]) is .some(n)
+                else { return false; }
+            Int path! = first + n;
+            if (indices.length != 0) {
+                Int j! = 0;
+                while j < indices.length && indices[j] < n { j += 1; }
+                if (j == indices.length || indices[j] != n) { continue; }
+                path = first + j;
+            }
+            _ row = self.paths.get(path);
+            self.positions.set(user.index, .field(path));
+            self.paths.mut_ref_at(path).first = self.aliases.len();
+            self.aliases.add(Alias(operation = user.index, next = row.first));
+        }
+        return true;
+    }
+
+    /// 记录字段使用声明路径，定长数组仅在移动树中有子路径时细分。
+    public Bool collect(
+        Self&! self, ir.Context& ctx, ir.Body& body, loans.Ops ops, inference.TypeMatcher& matcher,
+        initialization.Paths& moves, Bool records
+    ) {
+        _ partial = moves.partial();
+        _ entry = body.block(0);
+        if (records) {
+            for Int i in 0..body.argument_count(entry) {
+                _ arg = body.argument(entry, i);
+                _ t = body.type_of(arg);
+                // 借用和普通裸指针只提供访问路径，所指记录的清理责任仍在调用方。
+                if (!matcher.dependent(ctx, t, true) || loans.writable(ctx, t) != null
+                    || loans.plain_pointer(ctx, t) || aggregate.tag_of(ctx, t) != null) { continue; }
+                guard body.first_use(arg) is .some(use) && body.use_at(use).next == null else { return false; }
+                _ slot = body.use_at(use).user;
+                if (ctx.prototype(body.name(slot)) != ops.slots.parameter) { return false; }
+            }
+        }
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            if (!ops.slots.declares(ctx.prototype(body.name(op)))) { continue; }
+            _ value = body.result(op);
+            _ t = place.element_type(ctx, ops.places, body.type_of(value))$.some();
+            _ array = partial && moves.root(value) != null && aggregate.ArrayType.decode(ctx, t) != null
+                && parameters.element_parameter(ctx, t) != null;
+            _ tuple = aggregate.tuple_size(ctx, t) != null && matcher.dependent(ctx, t);
+            if (!array && !tuple && (!records || !matcher.dependent(ctx, t, true)
+                || loans.writable(ctx, t) != null || loans.plain_pointer(ctx, t))) { continue; }
+            // 和类型只清理活动载荷，不能把互斥成员展开为同时存活的记录字段。
+            if (aggregate.tag_of(ctx, t) != null) { continue; }
+            // 长度尚未绑定时只能保留整块存储。部分移动需要具体的下标区间。
+            if (parameters.DependentArray.decode(ctx, t) != null) {
+                if (moves.has_children(value)) { return false; }
+                continue;
+            }
+            // 句柄是独立位置。堆上记录的字段由其存活分支内的析构操作负责。
+            if mem.boxed(ctx, t) is .some(inner) && aggregate.identity(ctx, inner) != null { continue; }
+            if (!self.include(ctx, body, ops.effects.field$.some(), moves, i, t)) { return false; }
+        }
+        return true;
+    }
+
+    /// 普通记录与参数化模板共用父子路径。具体拥有者只登记需要释放的句柄。
+    public Bool owners(
+        Self&! self, ir.Context& ctx, applications.Bindings& bindings, ir.Body& body, loans.Ops ops,
+        initialization.Paths& moves, Int root, ir.Type t
+    ) {
+        return self.include(ctx, body, ops.effects.field$.some(), moves, root, t, bindings);
+    }
+
+    Bool include(
+        Self&! self, ir.Context& ctx, ir.Body& body, ir.OperationName field,
+        initialization.Paths& moves, Int root, ir.Type t, applications.Bindings&? bindings = null
+    ) {
+        _ start = self.leaves.len();
+        _ begin = self.paths.len();
+        _ path = moves.root(body.result(body.operation(root)));
+        if (!self.expand(ctx, body, field, moves, path, root, t, null, bindings)) { return false; }
+        if (self.paths.len() == begin && aggregate.ArrayType.decode(ctx, t) != null) { return true; }
+        self.positions.set(root, .root(Range(first = start, end = self.leaves.len())));
+        // 所有父节点都先于子节点创建。子路径共享父路径的使用链尾部，无需复制整棵子树。
+        _ base = self.aliases.len();
+        self.aliases.add(Alias(operation = root, next = null));
+        for Int i in begin..self.paths.len() {
+            _ row = self.paths.get(i);
+            _ tail = if row.parent is .some(p) { self.paths.get(p).first$.some() } else { base };
+            guard row.first is .some(head) else {
+                self.paths.mut_ref_at(i).first = tail;
+                continue;
+            }
+            Int last! = head;
+            while self.next(last) is .some(n) { last = n; }
+            self.aliases.mut_ref_at(last).next = tail;
+        }
+        return true;
+    }
+
+    /// 连续区间共享父位置的移动与写入，清理时使用逆序循环。
+    Void interval(Self&! self, Int root, Int? parent, ir.Type t, Int start, Int end, Bool owners) {
+        if (start >= end) { return; }
+        self.leaves.add(self.paths.len());
+        Int? limit = if !owners && end == start + 1 { null } else { end };
+        self.paths.add(Field(root = root, parent = parent, index = start, t = t, limit = limit));
+    }
+
+    Bool expand(
+        Self&! self, ir.Context& ctx, ir.Body& body, ir.OperationName field,
+        initialization.Paths& moves, Int? path, Int root, ir.Type t, Int? parent, applications.Bindings&? bindings
+    ) {
+        _ owners = bindings != null;
+        _ array = aggregate.ArrayType.decode(ctx, t);
+        _ tuple = aggregate.tuple_size(ctx, t) != null;
+        list.ArrayList<Int> indices! = list.ArrayList<Int>();
+        Int count;
+        if (array != null) {
+            // 每个直接任务都要在等待前独立发布取消，包括没有显式下标访问的元素。
+            if bindings is .some(info) && info.layouts.contains_task(t) {
+                for Int i in 0..array$.some().length { indices.add(i); }
+            } else { moves.offsets(ctx, path, indices$.mut_ref()); }
+            if (indices.empty()) { return true; }
+            count = indices.len();
+        } else {
+            guard (tuple || aggregate.identity(ctx, t) != null) && aggregate.product_size(ctx, t) is .some(n)
+                else { return false; }
+            count = n;
+        }
+        _ first = self.paths.len();
+        for Int i in 0..count {
+            _ index = if array != null { indices.get(i) } else { i };
+            _ child = aggregate.element(ctx, t, index)$.some();
+            self.paths.add(Field(root = root, parent = parent, index = index, t = child));
+        }
+        if parent is .some(p) {
+            Int? cursor! = self.first(p);
+            while cursor is .some(i) {
+                _ op = body.operation(self.operation(i));
+                if (!self.project(ctx, body, field, op, first, indices.slice())) { return false; }
+                cursor = self.next(i);
+            }
+        } else if (!self.project(ctx, body, field, body.operation(root), first, indices.slice())) { return false; }
+        Int start! = 0;
+        // 出口逆序清理叶子。元组按声明顺序析构，投影编号仍沿用原布局。
+        for Int n in 0..count {
+            _ i = if tuple { count - n - 1 } else { n };
+            _ row = self.paths.get(first + i);
+            if (array != null) {
+                self.interval(root, parent, t, start, row.index, owners);
+                start = row.index + 1;
+            }
+            _ before = self.leaves.len();
+            _ param = !owners && parameters.element_parameter(ctx, row.t) != null;
+            if (owners && (mem.boxed(ctx, row.t) != null || mem.Slice.owned(ctx, row.t) != null)) {
+                self.leaves.add(first + i);
+                continue;
+            }
+            _ child = moves.child(ctx, path, row.index);
+            _ split = aggregate.ArrayType.decode(ctx, row.t) != null
+                && (moves.has_offsets(child) || owners && bindings$.some().layouts.contains_task(row.t));
+            if (owners && shapes.grouped(ctx, row.t)) {
+                if (!shapes.needs_cleanup(ctx, bindings$.some().names, row.t)) { continue; }
+                if (split) {
+                    if (!self.expand(ctx, body, field, moves, child, root, row.t, first + i, bindings)) {
+                        return false;
+                    }
+                } else { self.leaves.add(first + i); }
+                continue;
+            }
+            if (aggregate.identity(ctx, row.t) != null || aggregate.tuple_size(ctx, row.t) != null
+                || param && aggregate.ArrayType.decode(ctx, row.t) != null) {
+                if (!self.expand(ctx, body, field, moves, child, root, row.t, first + i, bindings)) {
+                    return false;
+                }
+            }
+            // 逆序发射时，父析构先于它所观察的字段。
+            if (owners && shapes.destructor(ctx, bindings$.some().names, row.t) != null) {
+                self.leaves.add(first + i);
+            }
+            if (param && self.leaves.len() == before) { self.leaves.add(first + i); }
+        }
+        if array is .some(a) { self.interval(root, parent, t, start, a.length, owners); }
+        return true;
+    }
+}

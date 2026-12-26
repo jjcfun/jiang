@@ -1,0 +1,547 @@
+#doc(module)
+    在一个 stdio 连接中接收文档版本，以当前源码修订发布诊断。
+#end
+alias compiler_package = import "../../../package.jiang";
+alias jiang = import "../jiang";
+alias diagnostic = import "../diagnostic.jiang";
+alias source = import "../source.jiang";
+alias source_map = import "../diagnostic/source_map.jiang";
+alias env = import "../system/env.jiang";
+alias fs = import "../system/fs.jiang";
+alias list = import "../support/list.jiang";
+alias string = import "../support/string.jiang";
+alias json = import "./json.jiang";
+alias transport = import "./transport.jiang";
+import std;
+
+struct Document: Movable {
+    std.String uri;
+    std.String path;
+    source.SourceId source_id;
+    Int version!;
+    Bool open!;
+    std.String? published_diagnostics!;
+
+    init(self, std.String uri, std.String path, source.SourceId source_id, Int version) {
+        self.uri = uri;
+        self.path = path;
+        self.source_id = source_id;
+        self.version = version;
+        self.open = true;
+        self.published_diagnostics = null;
+    }
+}
+
+enum Request { definition, hover, completion }
+
+struct Server: Movable {
+    jiang.Editor compiler! = jiang.Editor();
+    list.ArrayList<Document> documents! = list.ArrayList<Document>();
+    // 文档通知总会重新检查。连续查询同一文档时直接使用最近一次检查的入口。
+    source.SourceId? active! = null;
+    Bool initialized! = false;
+    Bool shutdown! = false;
+
+    /// 处理一条完整 JSON-RPC 消息；收到 exit 后返回 false。
+    async Bool handle(Self&! self, UInt8[]& message) {
+        guard json.parse(message) is .some(root) else {
+            self.write_error("null", -32700, "Parse error");
+            return true;
+        }
+        if (root.kind != .object) {
+            self.write_error("null", -32600, "Invalid Request");
+            return true;
+        }
+        guard root.field("jsonrpc") is .some(version) else { return self.invalid_request(root); }
+        guard version.as_string() is .some(protocol) else { return self.invalid_request(root); }
+        if (!string.equal(protocol.bytes(), "2.0")) { return self.invalid_request(root); }
+        guard root.field("method") is .some(method_value) else { return self.invalid_request(root); }
+        guard method_value.as_string() is .some(method) else { return self.invalid_request(root); }
+        json.Value? id = root.field("id");
+        if (string.equal(method.bytes(), "initialize")) {
+            if (id is .some(request_id)) { self.initialize(request_id); }
+            return true;
+        }
+        if (string.equal(method.bytes(), "exit")) { return false; }
+        if (string.equal(method.bytes(), "shutdown")) {
+            self.shutdown = true;
+            if (id is .some(request_id)) { self.write_result(request_id.raw(), "null"); }
+            return true;
+        }
+        if (!self.initialized || self.shutdown) {
+            if (id is .some(request_id)) { self.write_error(request_id.raw(), -32002, "Server not initialized"); }
+            return true;
+        }
+        if (string.equal(method.bytes(), "initialized")) { return true; }
+        guard root.field("params") is .some(params) else {
+            if (id is .some(request_id)) { self.write_error(request_id.raw(), -32602, "Invalid params"); }
+            return true;
+        }
+        if (string.equal(method.bytes(), "textDocument/didOpen")) { self.did_open(params); }
+        else if (string.equal(method.bytes(), "textDocument/didChange")) { self.did_change(params); }
+        else if (string.equal(method.bytes(), "textDocument/didSave")) { self.did_save(params); }
+        else if (string.equal(method.bytes(), "textDocument/didClose")) { self.did_close(params); }
+        else if (string.equal(method.bytes(), "textDocument/definition") && id is .some(request_id)) {
+            self.semantic_request(request_id, params, .definition);
+        }
+        else if (string.equal(method.bytes(), "textDocument/hover") && id is .some(request_id)) {
+            self.semantic_request(request_id, params, .hover);
+        }
+        else if (string.equal(method.bytes(), "textDocument/completion") && id is .some(request_id)) {
+            self.semantic_request(request_id, params, .completion);
+        }
+        else if (id is .some(request_id)) { self.write_error(request_id.raw(), -32601, "Method not found"); }
+        return true;
+    }
+
+    Bool invalid_request(Self&! self, json.Value root) {
+        UInt8[]& id! = "null";
+        if (root.field("id") is .some(request_id)) { id = request_id.raw(); }
+        self.write_error(id, -32600, "Invalid Request");
+        return true;
+    }
+
+    Void initialize(Self&! self, json.Value id) {
+        if (self.initialized) {
+            self.write_error(id.raw(), -32600, "Already initialized");
+            return;
+        }
+        self.initialized = true;
+        std.StringBuilder result! = std.StringBuilder();
+        result.append("{\"capabilities\":{\"positionEncoding\":\"utf-16\",");
+        result.append("\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},");
+        result.append("\"completionProvider\":{\"triggerCharacters\":[\".\"]},");
+        result.append("\"definitionProvider\":true,\"hoverProvider\":true},");
+        result.append("\"serverInfo\":{\"name\":\"Jiang\",\"version\":");
+        json.append_string(result$.mut_ref(), compiler_package.info.version);
+        result.append("}}");
+        self.write_result(id.raw(), result.slice());
+    }
+
+    async Void did_open(Self&! self, json.Value params) {
+        guard params.field("textDocument") is .some(text_document) else { return; }
+        guard text_document.field("uri") is .some(uri_value) else { return; }
+        guard uri_value.as_string() is .some(uri) else { return; }
+        guard file_path(uri.bytes()) is .some(raw) else { return; }
+        _ resolved = self.compiler.overlay_path(raw.bytes()) ?? std.path.Path(raw.bytes());
+        _ path = std.String.from_valid_utf8(resolved.bytes());
+        guard text_document.field("text") is .some(text_value) else { return; }
+        guard text_value.as_string() is .some(text) else { return; }
+        guard text_document.field("version") is .some(version_value) else { return; }
+        guard version_value.as_int() is .some(version) else { return; }
+        if (self.document_index(uri.bytes()) is .some(index) && self.documents.ref_at(index).open
+            && version <= self.documents.ref_at(index).version) { return; }
+        source.SourceId source_id = self.compiler.sources().set_overlay(path.bytes(), text.bytes());
+        if (self.document_index(uri.bytes()) is .some(index)) {
+            Document&! document = self.documents.mut_ref_at(index);
+            document.version = version;
+            document.open = true;
+            document.published_diagnostics = null;
+        } else {
+            self.documents.add(Document(uri, path, source_id, version));
+        }
+        self.recheck(source_id);
+    }
+
+    async Void did_change(Self&! self, json.Value params) {
+        guard params.field("textDocument") is .some(text_document) else { return; }
+        guard text_document.field("uri") is .some(uri_value) else { return; }
+        guard uri_value.as_string() is .some(uri) else { return; }
+        guard self.document_index(uri.bytes()) is .some(index) else { return; }
+        if (!self.documents.ref_at(index).open) { return; }
+        guard text_document.field("version") is .some(version_value) else { return; }
+        guard version_value.as_int() is .some(version) else { return; }
+        if (version <= self.documents.ref_at(index).version) { return; }
+        guard params.field("contentChanges") is .some(changes) else { return; }
+        guard changes.item(0) is .some(change) else { return; }
+        if (change.field("range") != null || changes.item(1) != null) { return; }
+        guard change.field("text") is .some(text_value) else { return; }
+        guard text_value.as_string() is .some(text) else { return; }
+        std.String path = std.String.from_valid_utf8(self.documents.ref_at(index).path.bytes());
+        self.compiler.sources().set_overlay(path.bytes(), text.bytes());
+        Document&! document = self.documents.mut_ref_at(index);
+        document.version = version;
+        document.published_diagnostics = null;
+        self.recheck(self.documents.ref_at(index).source_id);
+    }
+
+    async Void did_save(Self&! self, json.Value params) {
+        guard params.field("textDocument") is .some(text_document) else { return; }
+        guard text_document.field("uri") is .some(uri_value) else { return; }
+        guard uri_value.as_string() is .some(uri) else { return; }
+        guard self.document_index(uri.bytes()) is .some(index) else { return; }
+        if (!self.documents.ref_at(index).open) { return; }
+        self.recheck(self.documents.ref_at(index).source_id, true);
+    }
+
+    async Void did_close(Self&! self, json.Value params) {
+        guard params.field("textDocument") is .some(text_document) else { return; }
+        guard text_document.field("uri") is .some(uri_value) else { return; }
+        guard uri_value.as_string() is .some(uri) else { return; }
+        guard self.document_index(uri.bytes()) is .some(index) else { return; }
+        if (!self.documents.ref_at(index).open) { return; }
+        std.String path = std.String.from_valid_utf8(self.documents.ref_at(index).path.bytes());
+        self.compiler.sources().clear_overlay(path.bytes());
+        self.documents.mut_ref_at(index).open = false;
+        self.publish_empty(uri.bytes(), null);
+        self.recheck(self.documents.ref_at(index).source_id);
+    }
+
+    Int? document_index(self, UInt8[]& uri) {
+        Int index! = 0;
+        while (index < self.documents.len()) {
+            if (string.equal(self.documents.ref_at(index).uri.bytes(), uri)) { return index; }
+            index = index + 1;
+        }
+        return null;
+    }
+
+
+    async Void recheck(Self&! self, source.SourceId changed, Bool saved = false) {
+        self.active = null;
+        _ origin = self.compilation_input(self.compiler.sources().entry(changed).name());
+        for Int pass in 0..2 {
+            for Int i in 0..self.documents.len() {
+                _ doc = self.documents.ref_at(i);
+                if (!doc.open || (doc.source_id == changed) != (pass == 0)) { continue; }
+                _ id = doc.source_id;
+                _ input = self.compilation_input(doc.path.bytes());
+                self.check_document(input.bytes(), id);
+                if id == changed || string.equal(input.bytes(), origin.bytes()) || self.compiler.contains(changed) {
+                    self.publish_diagnostics(i, saved);
+                }
+            }
+        }
+    }
+
+    async Void check_document(Self&! self, UInt8[]& input, source.SourceId id) {
+        if (fs.dir_exists(input)) {
+            _ config = std.path.join(input, "package.jiang");
+            _ manifest = self.compiler.sources().reserve_path(config.bytes());
+            self.compiler.check_document(manifest, id);
+        } else { self.compiler.check(id, false); }
+        self.active = id;
+    }
+
+    async Void semantic_request(Self&! self, json.Value id, json.Value params, Request kind) {
+        guard params.field("textDocument") is .some(text_document) else { self.invalid_params(id); return; }
+        guard text_document.field("uri") is .some(uri_value) else { self.invalid_params(id); return; }
+        guard uri_value.as_string() is .some(uri) else { self.invalid_params(id); return; }
+        guard params.field("position") is .some(position) else { self.invalid_params(id); return; }
+        guard position.field("line") is .some(line_value) else { self.invalid_params(id); return; }
+        guard line_value.as_int() is .some(line) else { self.invalid_params(id); return; }
+        guard position.field("character") is .some(character_value) else { self.invalid_params(id); return; }
+        guard character_value.as_int() is .some(character) else { self.invalid_params(id); return; }
+        if (line < 0 || character < 0) { self.invalid_params(id); return; }
+        UInt8[]& empty = if kind == .completion { "[]" } else { "null" };
+        guard self.document_index(uri.bytes()) is .some(index) else { self.write_result(id.raw(), empty); return; }
+        if (!self.documents.ref_at(index).open) { self.write_result(id.raw(), empty); return; }
+        std.String path = std.String.from_valid_utf8(self.documents.ref_at(index).path.bytes());
+        source.SourceId source_id = self.documents.ref_at(index).source_id;
+        if self.active != source_id {
+            _ input = self.compilation_input(path.bytes());
+            self.check_document(input.bytes(), source_id);
+        }
+        _ files = self.compiler.sources();
+        files.ensure_line_starts(source_id);
+        guard files.inspect<Int?>(source_id, files.revision(source_id), { [line, character] record =>
+            source_map.byte_offset_at_snapshot(record, line, character)
+        }) is .some(offset) && offset is .some(at) else {
+            self.write_result(id.raw(), empty);
+            return;
+        }
+        if kind == .completion {
+            _ items! = std.StringBuilder();
+            items.append("[");
+            Fn<Void, UInt8[]&, Int, UInt8[]&, UInt8[]&> visit = { [ref! items] label, category, detail, docs =>
+                if items.slice().length > 1 { items.append(","); }
+                items.append("{\"label\":");
+                json.append_string(items, label);
+                items.append(",\"kind\":");
+                items.append(category);
+                if detail.length != 0 {
+                    items.append(",\"detail\":");
+                    json.append_string(items, detail);
+                }
+                if docs.length != 0 {
+                    items.append(",\"documentation\":{\"kind\":\"markdown\",\"value\":");
+                    json.append_string(items, docs);
+                    items.append("}");
+                }
+                items.append("}");
+            };
+            self.compiler.complete(source_id, at, visit$.ref());
+            items.append("]");
+            self.write_result(id.raw(), items.slice());
+            return;
+        }
+        _ result = if kind == .hover { self.hover_result(source_id, at) }
+            else { self.definition_result(source_id, at) };
+        self.write_result(id.raw(), result.bytes());
+    }
+
+    Void invalid_params(Self&! self, json.Value id) {
+        self.write_error(id.raw(), -32602, "Invalid params");
+    }
+
+    async std.String definition_result(Self&! self, source.SourceId source_id, Int offset) {
+        guard self.compiler.definition(source_id, offset) is .some(site)
+            && site.source is .some(file) else { return "null"; }
+        _ target_id = source.SourceId(file);
+        _ files = self.compiler.sources();
+        _ revision = files.revision(target_id);
+        guard source_map.position_at_source(files, target_id, revision, site.start, .utf16) is .some(start)
+            && source_map.position_at_source(files, target_id, revision, site.start + site.length, .utf16)
+                is .some(end) else { return "null"; }
+        guard self.uri_for_source(target_id) is .some(uri) else { return "null"; }
+        std.StringBuilder result! = std.StringBuilder();
+        result.append("{\"uri\":");
+        json.append_string(result$.mut_ref(), uri.bytes());
+        result.append(",\"range\":{");
+        append_position(result$.mut_ref(), "start", start);
+        result.append(",");
+        append_position(result$.mut_ref(), "end", end);
+        result.append("}}");
+        return result.into_string();
+    }
+
+    async std.String hover_result(Self&! self, source.SourceId source_id, Int offset) {
+        _ preview! = std.StringBuilder();
+        _ documentation! = std.StringBuilder();
+        if !self.compiler.hover(source_id, offset, preview$.mut_ref(), documentation$.mut_ref()) { return "null"; }
+        std.StringBuilder result! = std.StringBuilder();
+        if documentation.slice().length != 0 {
+            std.StringBuilder contents! = std.StringBuilder();
+            contents.append("```jiang\n");
+            contents.append_valid_utf8(preview.slice());
+            contents.append("\n```\n\n");
+            contents.append_valid_utf8(documentation.slice());
+            result.append("{\"contents\":{\"kind\":\"markdown\",\"value\":");
+            json.append_string(result$.mut_ref(), contents.slice());
+            result.append("}}");
+            return result.into_string();
+        }
+        result.append("{\"contents\":{\"kind\":\"plaintext\",\"value\":");
+        json.append_string(result$.mut_ref(), preview.slice());
+        result.append("}}");
+        return result.into_string();
+    }
+
+    std.String? uri_for_source(self, source.SourceId source_id) {
+        Int index! = 0;
+        while (index < self.documents.len()) {
+            Document& document = self.documents.ref_at(index);
+            if (document.source_id == source_id) {
+                return std.String.from_valid_utf8(document.uri.bytes());
+            }
+            index = index + 1;
+        }
+        _ path = self.compiler.sources().entry(source_id).name();
+        for Int i in 0..self.documents.len() {
+            _ doc = self.documents.ref_at(i);
+            _ parent = std.path.dirname(doc.path.bytes());
+            if string.equal(parent, std.path.dirname(path)) && file_path(doc.uri.bytes()) is .some(raw) {
+                _ mapped = std.path.join(std.path.dirname(raw.bytes()), path[parent.length + 1..]);
+                return self.uri_for_path(mapped.bytes());
+            }
+        }
+        return self.uri_for_path(path);
+    }
+
+    std.String? uri_for_path(self, UInt8[]& path) {
+        Path absolute! = std.path.normalize(path);
+        if (!absolute.is_absolute()) {
+            guard env.get("PWD") is .some(cwd) else { return null; }
+            absolute = std.path.join(cwd[..], absolute.bytes());
+        }
+        std.StringBuilder uri! = std.StringBuilder();
+        uri.append("file://");
+        UInt8[]& bytes = absolute.bytes();
+        UInt8[]& digits = "0123456789ABCDEF";
+        Int index! = 0;
+        while (index < bytes.length) {
+            UInt8 byte = bytes[index];
+            if ((byte >= UInt8(65) && byte <= UInt8(90))
+                || (byte >= UInt8(97) && byte <= UInt8(122))
+                || (byte >= UInt8(48) && byte <= UInt8(57))
+                || byte == UInt8(45) || byte == UInt8(46) || byte == UInt8(95)
+                || byte == UInt8(126) || byte == UInt8(47)) {
+                uri.append_valid_utf8(bytes[index..index + 1]);
+            } else {
+                UInt8[3] escaped = [UInt8(37), digits[Int(byte) / 16], digits[Int(byte) % 16]];
+                uri.append_valid_utf8(escaped[..]);
+            }
+            index = index + 1;
+        }
+        return uri.into_string();
+    }
+
+    std.String compilation_input(self, UInt8[]& path) {
+        Path directory! = std.path.normalize(std.path.dirname(path));
+        while (true) {
+            Path configuration = std.path.join(directory.bytes(), "package.jiang");
+            if (fs.file_exists(configuration.bytes())) {
+                return std.String.from_valid_utf8(directory.bytes());
+            }
+            Path parent = std.path.normalize(std.path.dirname(directory.bytes()));
+            if (string.equal(parent.bytes(), directory.bytes())) { break; }
+            directory = parent;
+        }
+        return std.String.from_valid_utf8(path);
+    }
+    Void publish_diagnostics(Self&! self, Int document_index, Bool saved) {
+        Document& document = self.documents.ref_at(document_index);
+        std.StringBuilder diagnostics! = std.StringBuilder();
+        diagnostics.append("[");
+        Int index! = 0;
+        Bool first! = true;
+        while (index < self.compiler.diagnostics.len()) {
+            diagnostic.Diagnostic& item = self.compiler.diagnostics.get(index);
+            index = index + 1;
+            if !saved && item.category == .borrow_check { continue; }
+            if (item.range.source_id is .some(id) && id != document.source_id) { continue; }
+            if (!first) { diagnostics.append(","); }
+            first = false;
+            self.append_diagnostic(diagnostics$.mut_ref(), item);
+        }
+        diagnostics.append("]");
+        if (document.published_diagnostics is .some(ref _ previous)
+            && string.equal(previous.bytes(), diagnostics.slice())) { return; }
+        std.StringBuilder body! = std.StringBuilder();
+        body.append("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{");
+        body.append("\"uri\":");
+        json.append_string(body$.mut_ref(), document.uri.bytes());
+        body.append(",\"version\":");
+        body.append(document.version);
+        body.append(",\"diagnostics\":");
+        body.append(diagnostics.slice());
+        body.append("}}");
+        transport.write_message(body.slice());
+        self.documents.mut_ref_at(document_index).published_diagnostics = diagnostics.into_string();
+    }
+
+    Void append_diagnostic(self, std.StringBuilder&! body, diagnostic.Diagnostic& item) {
+        diagnostic.SourceRange range! = item.range;
+        if (item.range.source_id is .some(id)) {
+            _ files = self.compiler.sources();
+            _ revision = range.revision ?? files.revision(id);
+            if source_map.position_at_source(files, id, revision, range.span.start, .utf16) is .some(start)
+                && source_map.position_at_source(files, id, revision, range.span.end(), .utf16) is .some(end) {
+                range = diagnostic.SourceRange(id, range.span, start, end);
+            }
+        }
+        body.append("{\"range\":{");
+        append_position(body, "start", range.start);
+        body.append(",");
+        append_position(body, "end", range.end);
+        body.append("},\"severity\":");
+        body.append(diagnostic.lsp_severity_code(item.severity));
+        body.append(",\"code\":");
+        if (item.code.kind == .numeric) { body.append(item.code.number); }
+        else { json.append_string(body, item.code.text()); }
+        body.append(",\"source\":");
+        json.append_string(body, item.source_name.bytes());
+        body.append(",\"message\":");
+        json.append_string(body, item.message.bytes());
+        body.append("}");
+    }
+
+    Void publish_empty(Self&! self, UInt8[]& uri, Int? version) {
+        std.StringBuilder body! = std.StringBuilder();
+        body.append("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{");
+        body.append("\"uri\":");
+        json.append_string(body$.mut_ref(), uri);
+        if (version is .some(current)) {
+            body.append(",\"version\":");
+            body.append(current);
+        }
+        body.append(",\"diagnostics\":[]}}");
+        transport.write_message(body.slice());
+    }
+
+    Void write_result(Self&! self, UInt8[]& id, UInt8[]& result) {
+        std.StringBuilder body! = std.StringBuilder();
+        body.append("{\"jsonrpc\":\"2.0\",\"id\":");
+        body.append_valid_utf8(id);
+        body.append(",\"result\":");
+        body.append_valid_utf8(result);
+        body.append("}");
+        transport.write_message(body.slice());
+    }
+
+    Void write_error(Self&! self, UInt8[]& id, Int code, UInt8[]& message) {
+        std.StringBuilder body! = std.StringBuilder();
+        body.append("{\"jsonrpc\":\"2.0\",\"id\":");
+        body.append_valid_utf8(id);
+        body.append(",\"error\":{\"code\":");
+        body.append(code);
+        body.append(",\"message\":");
+        json.append_string(body$.mut_ref(), message);
+        body.append("}}");
+        transport.write_message(body.slice());
+    }
+}
+Void append_position(std.StringBuilder&! body, UInt8[]& name, diagnostic.SourcePosition position) {
+    json.append_string(body, name);
+    body.append(":{\"line\":");
+    body.append(position.line);
+    body.append(",\"character\":");
+    body.append(position.character);
+    body.append("}");
+}
+
+std.String? file_path(UInt8[]& uri) {
+    UInt8[]& prefix = "file://";
+    if (uri.length < prefix.length) { return null; }
+    Int index! = 0;
+    while (index < prefix.length) {
+        if (uri[index] != prefix[index]) { return null; }
+        index = index + 1;
+    }
+    if (uri.length > index && uri[index] != UInt8(47)) {
+        UInt8[]& localhost = "localhost";
+        if (uri.length < index + localhost.length + 1) { return null; }
+        Int offset! = 0;
+        while (offset < localhost.length) {
+            if (uri[index + offset] != localhost[offset]) { return null; }
+            offset = offset + 1;
+        }
+        index = index + localhost.length;
+    }
+    if (index >= uri.length || uri[index] != UInt8(47)) { return null; }
+    list.ArrayList<UInt8> bytes! = list.ArrayList<UInt8>();
+    while (index < uri.length) {
+        UInt8 byte! = uri[index];
+        if (byte == UInt8(63) || byte == UInt8(35)) { return null; }
+        if (byte == UInt8(37)) {
+            if (index + 2 >= uri.length) { return null; }
+            guard hex_digit(uri[index + 1]) is .some(high) else { return null; }
+            guard hex_digit(uri[index + 2]) is .some(low) else { return null; }
+            byte = UInt8(high * 16 + low);
+            index = index + 2;
+        }
+        if (byte == UInt8(0)) { return null; }
+        bytes.add(byte);
+        index = index + 1;
+    }
+    std.String path = try std.String.from_utf8(bytes.slice()) catch { return null; };
+    return path;
+}
+
+Int? hex_digit(UInt8 byte) {
+    if (byte >= UInt8(48) && byte <= UInt8(57)) { return Int(byte) - 48; }
+    if (byte >= UInt8(65) && byte <= UInt8(70)) { return Int(byte) - 55; }
+    if (byte >= UInt8(97) && byte <= UInt8(102)) { return Int(byte) - 87; }
+    return null;
+}
+
+/// 在 stdio 上服务一个 LSP 连接；按协议 exit 状态返回进程退出码。
+public async Int run() {
+    Server server! = Server();
+    while (true) {
+        guard transport.read_message() is .some(message) else { break; }
+        if (!server.handle(message[..])) { break; }
+    }
+    if (server.shutdown) { return 0; }
+    return 1;
+}

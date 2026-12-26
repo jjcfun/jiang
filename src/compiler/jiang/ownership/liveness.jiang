@@ -1,0 +1,163 @@
+#doc(module)
+    在方言转换前求解借用和临时地址的活跃程序点。每批复用一份操作表，块参数在入口重新定义。
+#end
+
+import ir;
+alias list = import "../../support/list.jiang";
+
+/// 字段按布局中的借用叶子编号，普通引用只有编号为零的一个来源。
+public struct Part: Copyable, Equatable, Hashable {
+    public ir.Value value;
+    public Int leaf = 0;
+
+    public Void hash<H: Hasher>(self, H&! hasher) {
+        hasher.write(self.value.owner);
+        hasher.write(self.value.index);
+        hasher.write(self.leaf);
+    }
+
+    public Bool equal(Part& a, Part& b) {
+        return a.value == b.value && a.leaf == b.leaf;
+    }
+}
+
+public Bool contains(Part[]& values, Part v) {
+    for value in values { if (v == value) { return true; } }
+    return false;
+}
+
+public struct Read: Copyable {
+    public ir.Operation reader;
+    public Part slot;
+    public Int leaf;
+    public Bool? drop_write = null;
+    public Int? anchor = null;
+}
+
+/// 每次初始化或赋值产生一个版本，来源为写入时的借用值。
+public struct Write: Copyable {
+    public ir.Operation writer;
+    public Part slot;
+    public Part source;
+    // 动态下标可能命中其他元素，只有唯一目标的写入才截断该槽的旧版本。
+    public Bool definite = true;
+}
+
+/// 无参数来源的调用写回只结束旧版本，例如将可选字段置空。
+public struct Clear: Copyable {
+    public ir.Operation writer;
+    public Part slot;
+}
+
+struct Transfer: Copyable {
+    UInt64 kill! = 0;
+    UInt64 issued! = 0;
+    UInt64 incoming! = 0;
+
+    Void issue(Self&! self, UInt64 bit) { self.issued |= bit; }
+    Void stop(Self&! self, UInt64 mask) { self.kill |= mask; }
+}
+
+/// 按写入编号分批求解。即使覆盖操作属于另一批，也必须截断本批的旧来源。
+public struct Versions: Movable {
+    list.ArrayList<Transfer> points!;
+    list.ArrayList<UInt64> masks!;
+    list.ArrayList<Int> leaves!;
+    UInt64 projected! = 0;
+
+    public init(self, ir.Body& body, Write[]& writes, Clear[]& clears, Int start, Int end) {
+        self.points = list.ArrayList<Transfer>(body.operation_count());
+        self.masks = list.ArrayList<UInt64>(body.value_count());
+        self.leaves = list.ArrayList<Int>(end - start);
+        for Int i in 0..body.operation_count() { self.points.add(Transfer()); }
+        for Int i in 0..body.value_count() { self.masks.add(0); }
+        for Int i in start..end {
+            _ item = writes[i];
+            _ bit = UInt64(1) << UInt64(i - start);
+            self.leaves.add(item.slot.leaf);
+            if (item.slot.leaf != 0) { self.projected |= bit; }
+            _ index = item.slot.value.index;
+            _ old = self.masks.get(index);
+            self.masks.set(index, old | bit);
+            self.points.mut_ref_at(item.writer.index).issue(bit);
+        }
+        for item in clears {
+            _ mask = self.mask(item.slot);
+            if (mask != 0) { self.points.mut_ref_at(item.writer.index).stop(mask); }
+        }
+        for item in writes {
+            _ mask = self.mask(item.slot);
+            if (mask == 0) { continue; }
+            if (item.definite) { self.points.mut_ref_at(item.writer.index).stop(mask); }
+            // 循环再次进入声明时，延迟初始化的位置同样不继承上一轮的内容。
+            if body.definition(item.slot.value) is .result(op, _) { self.points.mut_ref_at(op.index).stop(mask); }
+        }
+        self.solve(body);
+    }
+
+    /// 单槽掩码可直接取用。聚合的兄弟字段分别截断，整值写入则合并全部字段。
+    UInt64 mask(self, Part slot) {
+        _ all = self.masks.get(slot.value.index);
+        if (slot.leaf == 0) { return all & ~self.projected; }
+        if ((all & self.projected) == 0) { return 0; }
+        UInt64 result! = 0;
+        for Int i in 0..self.leaves.len() {
+            if (self.leaves.get(i) == slot.leaf) { result |= UInt64(1) << UInt64(i); }
+        }
+        return all & result;
+    }
+
+    UInt64 visit(Self&! self, ir.Body& body, ir.Block block, UInt64 entry) {
+        UInt64 current! = entry;
+        ir.Operation? cursor! = body.first(block);
+        while cursor is .some(op) {
+            cursor = body.next(op);
+            self.points.mut_ref_at(op.index).incoming = current;
+            _ point = self.points.get(op.index);
+            current = (current & ~point.kill) | point.issued;
+        }
+        return current;
+    }
+
+    public Void solve(Self&! self, ir.Body& body) {
+        list.ArrayList<UInt64> incoming! = list.ArrayList<UInt64>(body.block_count());
+        for Int i in 0..body.block_count() { incoming.add(0); }
+        // 函数入口携带的借用字段与后续赋值参与同一次可达定义求解。
+        incoming.set(0, self.points.get(body.root().index).issued);
+        Bool changed! = true;
+        while changed {
+            changed = false;
+            for Int i in 0..body.block_count() {
+                _ block = body.block(i);
+                _ output = self.visit(body, block, incoming.get(i));
+                guard body.last(block) is .some(op) else { continue; }
+                for Int j in 0..body.successor_count(op) {
+                    _ next = body.successor(op, j).index;
+                    _ old = incoming.get(next);
+                    if ((output & ~old) == 0) { continue; }
+                    incoming.set(next, old | output);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    /// 引用槽写入会结束该槽的所有旧版本。只有真正可达的读取才产生需求。
+    public Void storage(self, ir.Body& body, Read[]& loads, ir.LiveBatch&! batch) {
+        for Int i in 0..body.operation_count() {
+            batch.define_at(body.operation(i), self.points.get(i).kill);
+        }
+        for load in loads {
+            if (load.anchor != null) { batch.use_before(load.reader, self.sources(load)); }
+            else { batch.use_at(load.reader, self.sources(load)); }
+        }
+        batch.solve(body);
+        for Int i in 0..body.operation_count() {
+            batch.restrict_after(body.operation(i), self.points.get(i).incoming);
+        }
+    }
+
+    public UInt64 sources(self, Read load) {
+        return self.points.get(load.reader.index).incoming & self.mask(load.slot);
+    }
+}

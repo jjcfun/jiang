@@ -1,0 +1,464 @@
+#doc(module)
+    在已验证的函数控制流上检查延迟初始化、整值移动和静态字段移动。按 SSA 使用链定位读写，按块内顺序应用。
+    记录每个位置是否可能未写入、已写入或已移出。循环收敛后才根据最终状态报告诊断。
+#end
+
+import ir;
+import coroutines;
+import place;
+import aggregate;
+alias list = import "../../support/list.jiang";
+
+/// 构造器内不可变字段允许一次显式初始化。隐式空值只让可选字段可读。
+public enum FieldMode: Copyable { once, implicit_null, writable }
+
+public enum Problem {
+    moved,
+    consumed_task,
+    uninitialized,
+    maybe_uninitialized,
+    reassignment,
+    missing_field,
+    unsupported_access,
+}
+
+public struct Issue: Copyable {
+    public ir.Location location;
+    public Problem problem;
+}
+
+struct State: Copyable {
+    UInt64 empty! = 0;
+    UInt64 moved! = 0;
+    UInt64 written! = 0;
+
+    Void declare(Self&! self, UInt64 bit) {
+        self.moved &= ~bit;
+        self.empty |= bit;
+        self.written &= ~bit;
+    }
+
+    Void store(Self&! self, UInt64 bit) {
+        self.moved &= ~bit;
+        self.empty &= ~bit;
+        self.written |= bit;
+    }
+}
+
+enum Action: Copyable {
+    none,
+    declare(UInt64 bit),
+    read(UInt64 bit),
+    take(UInt64 required, UInt64 consumed, Bool task),
+    restore(UInt64 ancestors, UInt64 fields),
+    write(UInt64 bit),
+    finish(UInt64 mask),
+}
+
+/// 由流水线提供实际登记的操作身份，分析只依赖它们对位置的读写效果。
+public struct Accesses: Copyable, Sendable {
+    public ir.OperationName store;
+    public ir.OperationName read;
+    public ir.OperationName? reborrow_slot = null;
+    public ir.OperationName? pointer = null;
+    public ir.OperationName? field = null;
+    public ir.OperationName? payload = null;
+    public ir.OperationName? load_tag = null;
+    public ir.OperationName? index = null;
+    public ir.OperationName? borrow = null;
+    public ir.OperationName? slice = null;
+    public ir.OperationName? construct = null;
+    public ir.OperationName? take = null;
+    public ir.OperationName? wait = null;
+    public ir.OperationName? cancel_and_wait = null;
+    public ir.OperationName? drop = null;
+    public ir.OperationName? deferred_destroy! = null;
+    public ir.OperationName? cleanup_slice = null;
+    public ir.OperationName? cleanup_tag = null;
+    public ir.OperationName? pointee = null;
+    public ir.OperationName? cleanup_pointee = null;
+    public ir.OperationName? free = null;
+
+    /// 沿允许的投影回到当前函数持有的存储。借用和全局地址不属于局部槽。
+    public Bool owns_place(
+        self, ir.Context& ctx, ir.Body& body, place.LocalOps slots, ir.Value value, Bool allow_heap = false
+    ) {
+        ir.Value slot! = value;
+        while body.definition(slot) is .result(op, _) {
+            _ kind = ctx.prototype(body.name(op));
+            if (kind == self.field || kind == self.index || allow_heap && kind == self.pointee) {
+                slot = body.input(op, 0);
+                continue;
+            }
+            return slots.declares(kind);
+        }
+        return false;
+    }
+
+    public Bool loads(self, ir.OperationName op) { return op == self.read || op == self.reborrow_slot; }
+
+    Bool reads(self, ir.OperationName op) {
+        return self.loads(op) || op == self.pointee || op == self.load_tag || op == self.pointer
+            || op == self.slice || op == self.borrow || op == self.take;
+    }
+}
+
+/// 只登记存在移动的投影及其父路径。相同位置的多次投影复用同一节点。
+struct Path: Copyable {
+    ir.Operation? root = null;
+    ir.Attribute? field = null;
+    Int? first! = null;
+    Int? next = null;
+    UInt64 bit! = 0;
+    UInt64 subtree! = 0;
+
+    Int? find(self, Path[]& paths, ir.Attribute key) {
+        Int? cursor! = self.first;
+        while cursor is .some(i) {
+            if (paths[i].field == key) { return i; }
+            cursor = paths[i].next;
+        }
+        return null;
+    }
+}
+
+public struct Paths: Movable {
+    list.ArrayList<Path> nodes!;
+    list.ArrayList<Int?> roots!;
+
+    public init(self) {
+        self.nodes = list.ArrayList<Path>();
+        self.roots = list.ArrayList<Int?>();
+    }
+
+    public Bool partial(self) {
+        for path in self.nodes.slice() { if (path.field != null) { return true; } }
+        return false;
+    }
+
+    public Int? root(self, ir.Value value) {
+        if (self.roots.empty()) { return null; }
+        return self.roots.get(value.index);
+    }
+
+    public Bool has_children(self, ir.Value value) {
+        return self.has_offsets(self.root(value));
+    }
+
+    public Bool has_offsets(self, Int? path) {
+        guard path is .some(i) else { return false; }
+        return self.nodes.get(i).first != null;
+    }
+
+    public Int? child(self, ir.Context& ctx, Int? parent, Int index) {
+        guard parent is .some(p) else { return null; }
+        Int? cursor! = self.nodes.get(p).first;
+        while cursor is .some(i) {
+            _ node = self.nodes.get(i);
+            if (aggregate.index_of(ctx, node.field$.some()) == index) { return i; }
+            cursor = node.next;
+        }
+        return null;
+    }
+
+    /// 静态移动按投影身份去重。清理只需要按下标排序后的直接子节点。
+    public Void offsets(self, ir.Context& ctx, Int? parent, list.ArrayList<Int>&! indices) {
+        guard parent is .some(p) else { return; }
+        Int? cursor! = self.nodes.get(p).first;
+        while cursor is .some(i) {
+            _ node = self.nodes.get(i);
+            cursor = node.next;
+            _ n = aggregate.index_of(ctx, node.field$.some())$.some();
+            Int j! = indices.len();
+            indices.add(n);
+            while j > 0 && indices.get(j - 1) > n {
+                indices.set(j, indices.get(j - 1));
+                j -= 1;
+            }
+            indices.set(j, n);
+        }
+    }
+
+    /// 按当前函数体的实际移出操作构造路径，具体实例中的复制不会留下移出标记。
+    public Issue? collect(Self&! self, ir.Context& ctx, ir.Body& body, place.LocalOps storage, Accesses ops) {
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            _ kind = ctx.prototype(body.name(op));
+            if (kind == storage.uninit || kind == storage.uninit_mut) {
+                self.include(ctx, body, storage, ops, body.result(op));
+            } else if (kind == ops.take && self.include(ctx, body, storage, ops, body.input(op, 0)) == null) {
+                // 动态下标没有静态路径位。只允许等待消费拥有句柄，降级时清空实际命中的槽。
+                _ value = body.result(op);
+                _ t = body.type_of(value);
+                if coroutines.handle_result(ctx, t) != null && coroutines.task_result(ctx, t) == null
+                    && body.definition(body.input(op, 0)) is .result(address, _)
+                    && ctx.prototype(body.name(address)) == ops.index && body.first_use(value) is .some(first)
+                    && body.use_at(first).next == null {
+                    _ user = ctx.prototype(body.name(body.use_at(first).user));
+                    if (user == ops.wait || user == ops.cancel_and_wait)
+                        && self.include(ctx, body, storage, ops, body.input(address, 0)) != null { continue; }
+                }
+                return Issue(location = body.location(op), problem = .unsupported_access);
+            }
+        }
+        return null;
+    }
+
+    Int? include(Self&! self, ir.Context& ctx, ir.Body& body, place.LocalOps slots, Accesses ops, ir.Value value) {
+        guard body.definition(value) is .result(op, _) else { return null; }
+        _ kind = ctx.prototype(body.name(op));
+        if (kind == ops.field) {
+            guard self.include(ctx, body, slots, ops, body.input(op, 0)) is .some(parent) else { return null; }
+            _ key = body.attrs(op)[0];
+            _ node = self.nodes.get(parent);
+            if node.find(self.nodes.slice(), key) is .some(i) { return i; }
+            _ index = self.nodes.len();
+            self.nodes.add(Path(field = key, next = node.first));
+            self.nodes.mut_ref_at(parent).first = index;
+            return index;
+        }
+        if (!slots.declares(kind)) { return null; }
+        if (self.roots.empty()) {
+            for Int i in 0..body.value_count() { self.roots.add(null); }
+        }
+        if self.roots.get(value.index) is .some(i) { return i; }
+        _ index = self.nodes.len();
+        self.nodes.add(Path(root = op));
+        self.roots.set(value.index, index);
+        return index;
+    }
+
+    /// 父节点先于子节点创建。逆序归并整棵子树的掩码，跨越批次时仍会检查所有祖先和后代。
+    Void masks(Self&! self, Int start) {
+        Int i! = self.nodes.len();
+        while i > 0 {
+            i -= 1;
+            Path node! = self.nodes.get(i);
+            node.bit = if i >= start && i < start + 64 { UInt64(1) << UInt64(i - start) } else { UInt64(0) };
+            node.subtree = node.bit;
+            Int? child! = node.first;
+            while child is .some(n) {
+                _ item = self.nodes.get(n);
+                node.subtree |= item.subtree;
+                child = item.next;
+            }
+            self.nodes.set(i, node);
+        }
+    }
+}
+
+/// 每批最多 64 个路径节点。根位置按 SSA 身份区分，同名遮蔽不会共享状态。
+struct Batch: Movable {
+    list.ArrayList<Action> actions!;
+    UInt64 immutable! = 0;
+    UInt64 implicit_null! = 0;
+    list.ArrayList<State> incoming!;
+    list.ArrayList<ir.Block> pending!;
+
+    init(self, ir.Body& body) {
+        self.actions = list.ArrayList<Action>(body.operation_count());
+        for Int i in 0..body.operation_count() { self.actions.add(.none); }
+        self.incoming = list.ArrayList<State>(body.block_count());
+        self.pending = list.ArrayList<ir.Block>(body.block_count());
+        // 所有块都需处理一次，即便其前驱尚未声明任何位置。
+        for Int i in 0..body.block_count() {
+            self.incoming.add(State());
+            self.pending.add(body.block(body.block_count() - i - 1));
+        }
+    }
+
+    Issue? track(
+        Self&! self, ir.Context& ctx, ir.Body& body, Accesses ops, ir.Value slot, Path[]& paths,
+        Path path, UInt64 ancestors, Bool constructing
+    ) {
+        _ required = ancestors | path.subtree;
+        if (required == 0) { return null; }
+        Int? cursor! = body.first_use(slot);
+        while cursor is .some(index) {
+            _ use = body.use_at(index);
+            _ kind = ctx.prototype(body.name(use.user));
+            if (use.position != 0) { return Issue(location = body.location(use.user), problem = .unsupported_access); }
+            if (kind == ops.field || kind == ops.payload || kind == ops.index) {
+                Path next! = Path();
+                if kind == ops.field && path.find(paths, body.attrs(use.user)[0]) is .some(i) { next = paths[i]; }
+                // 动态下标可能命中任一已移动的静态元素，不能通过动态写入恢复具体路径。
+                _ parents = if kind == ops.field { ancestors | path.bit } else { required };
+                _ field = body.result(use.user);
+                _ error = self.track(ctx, body, ops, field, paths, next, parents, constructing);
+                if (error != null) { return error; }
+            } else if (kind == ops.store || kind == ops.construct) {
+                if (path.root != null || (constructing && ancestors == 0)) {
+                    self.actions.set(use.user.index, .write(path.subtree));
+                } else if (constructing) { self.actions.set(use.user.index, .read(required)); }
+                else { self.actions.set(use.user.index, .restore(ancestors, path.subtree)); }
+            } else if (kind == ops.take && !constructing) {
+                // 转交句柄和消费结果都移出槽。只有等待操作本身需要结果已消费诊断。
+                _ value = body.result(use.user);
+                Bool task! = false;
+                if coroutines.handle_result(ctx, body.type_of(value)) != null && body.first_use(value) is .some(first) {
+                    _ consumer = ctx.prototype(body.name(body.use_at(first).user));
+                    task = consumer == ops.wait || consumer == ops.cancel_and_wait;
+                }
+                self.actions.set(use.user.index, .take(required, path.bit, task));
+            } else if (kind == ops.drop || kind == ops.deferred_destroy || kind == ops.cleanup_tag
+                || kind == ops.cleanup_pointee || kind == ops.cleanup_slice || kind == ops.free) {
+                // 析构只在对应的存活标志为真时执行，不能把合流前已移出的路径当作无条件读取。
+                self.actions.set(use.user.index, .none);
+            } else if (ops.reads(kind)) {
+                self.actions.set(use.user.index, .read(required));
+            } else { return Issue(location = body.location(use.user), problem = .unsupported_access); }
+            cursor = use.next;
+        }
+        return null;
+    }
+
+    /// 多次投影同一个字段必须共享一个状态位。借用整个 self 和正常返回要求整批字段都已初始化。
+    Issue? destination(
+        Self&! self, ir.Context& ctx, ir.Body& body, Accesses ops, ir.OperationName ret,
+        Int start, FieldMode[]& fields
+    ) {
+        UInt64 mask! = 0;
+        for Int i in 0..fields.length {
+            _ bit = UInt64(1) << UInt64(i);
+            mask |= bit;
+            if (fields[i] != .writable) { self.immutable |= bit; }
+            if (fields[i] == .implicit_null) { self.implicit_null |= bit; }
+        }
+        _ entry = body.entry(body.region(body.root(), 0))$.some();
+        self.incoming.mut_ref_at(entry.index).declare(mask);
+        for Int i in 0..body.block_count() {
+            guard body.last(body.block(i)) is .some(end) && ctx.prototype(body.name(end)) == ret else { continue; }
+            self.actions.set(end.index, .finish(mask));
+        }
+        Int? cursor! = body.first_use(body.argument(entry, 0));
+        while cursor is .some(index) {
+            _ use = body.use_at(index);
+            cursor = use.next;
+            _ op = use.user;
+            _ kind = ctx.prototype(body.name(op));
+            if (use.position != 0) { return Issue(location = body.location(op), problem = .unsupported_access); }
+            if (ops.reads(kind)) { self.actions.set(op.index, .read(mask)); continue; }
+            guard kind == ops.field && aggregate.index_of(ctx, body.attrs(op)[0]) is .some(n)
+                else { return Issue(location = body.location(op), problem = .unsupported_access); }
+            if (n < start || n >= start + fields.length) { continue; }
+            _ bit = UInt64(1) << UInt64(n - start);
+            Path[0] empty = [];
+            _ field = Path(bit = bit, subtree = bit);
+            _ error = self.track(ctx, body, ops, body.result(op), empty[..], field, 0, true);
+            if (error != null) { return error; }
+        }
+        return null;
+    }
+
+    Void merge(Self&! self, ir.Block block, State state) {
+        _ old = self.incoming.get(block.index);
+        _ empty = old.empty | state.empty;
+        _ written = old.written | state.written;
+        _ moved = old.moved | state.moved;
+        if (old.empty == empty && old.written == written && old.moved == moved) { return; }
+        self.incoming.set(block.index, State(empty = empty, written = written, moved = moved));
+        self.pending.add(block);
+    }
+
+    Issue? visit(self, ir.Body& body, ir.Block block, State&! state, Bool diagnose) {
+        ir.Operation? cursor! = body.first(block);
+        while cursor is .some(op) {
+            cursor = body.next(op);
+            _ action = self.actions.get(op.index);
+            if action is .declare(bit) {
+                // 声明在循环体中时，每次迭代都创建新的逻辑位置。
+                state.declare(bit);
+            } else if action is .write(bit) {
+                if (diagnose && (state.written & self.immutable & bit) != 0) {
+                    return Issue(location = body.location(op), problem = .reassignment);
+                }
+                _ implicit = state.empty & self.implicit_null & bit;
+                state.store(bit);
+                state.written &= ~implicit;
+            } else if action is .restore(ancestors, fields) {
+                if (diagnose && (state.moved & ancestors) != 0) {
+                    return Issue(location = body.location(op), problem = .moved);
+                }
+                // 写回一个字段只恢复此子树，未初始化或已整体移出的父值仍然不可用。
+                state.moved &= ~fields;
+            } else if action is .finish(mask) && diagnose && (state.empty & mask) != 0 {
+                return Issue(location = body.location(op), problem = .missing_field);
+            } else {
+                UInt64 mask;
+                if action is .read(bit) { mask = bit; }
+                else if action is .take(required, _, _) { mask = required; }
+                else { continue; }
+                if (diagnose && (state.moved & mask) != 0) {
+                    if action is .take(_, _, task) && task {
+                        return Issue(location = body.location(op), problem = .consumed_task);
+                    }
+                    return Issue(location = body.location(op), problem = .moved);
+                }
+                if (diagnose && (state.empty & mask) != 0) {
+                    _ problem = if (state.written & state.empty & mask) == 0 { Problem.uninitialized }
+                        else { Problem.maybe_uninitialized };
+                    return Issue(location = body.location(op), problem = problem);
+                }
+                if action is .take(_, consumed, _) { state.moved |= consumed; }
+            }
+        }
+        return null;
+    }
+
+    Issue? solve(Self&! self, ir.Body& body) {
+        while (!self.pending.empty()) {
+            _ block = self.pending.remove_last();
+            State state! = self.incoming.get(block.index);
+            self.visit(body, block, state$.mut_ref(), false);
+            guard body.last(block) is .some(jump) else { continue; }
+            for Int i in 0..body.successor_count(jump) { self.merge(body.successor(jump, i), state); }
+        }
+        for Int i in 0..body.block_count() {
+            State state! = self.incoming.get(i);
+            if self.visit(body, body.block(i), state$.mut_ref(), true) is .some(error) { return error; }
+        }
+        return null;
+    }
+}
+
+/// 字段写入不构成整值初始化。沿投影找到实际读取或取址操作，在该处检查根位置。
+public Issue? check(
+    ir.Context& ctx, ir.Body& body, place.LocalOps slots, Accesses ops, Paths&!? result = null
+) {
+    _ storage = slots.prototypes(ctx);
+    Paths paths! = Paths();
+    if paths.collect(ctx, body, storage, ops) is .some(issue) { return issue; }
+    Int start! = 0;
+    while start < paths.nodes.len() {
+        paths.masks(start);
+        Batch batch! = Batch(body);
+        for path in paths.nodes.slice() {
+            guard path.root is .some(op) && path.subtree != 0 else { continue; }
+            _ kind = ctx.prototype(body.name(op));
+            if (kind == storage.uninit) { batch.immutable |= path.bit; }
+            if (kind == storage.uninit || kind == storage.uninit_mut) {
+                batch.actions.set(op.index, .declare(path.subtree));
+            } else { batch.actions.set(op.index, .write(path.subtree)); }
+            _ issue = batch.track(ctx, body, ops, body.result(op), paths.nodes.slice(), path, 0, false);
+            if (issue != null) { return issue; }
+        }
+        if batch.solve(body) is .some(error) { return error; }
+        start += 64;
+    }
+    if result$.move() is .some(out) { out$.set(paths$.move()); }
+    return null;
+}
+
+/// 只有构造目标允许按字段完成初始化。字段默认表达式在入口产生普通写入。
+public Issue? check_fields(ir.Context& ctx, ir.Body& body, Accesses ops, ir.OperationName ret, FieldMode[]& fields) {
+    Int start! = 0;
+    while start < fields.length {
+        _ end = if start + 64 < fields.length { start + 64 } else { fields.length };
+        Batch batch! = Batch(body);
+        _ issue = batch.destination(ctx, body, ops, ret, start, fields[start..end]);
+        if (issue != null) { return issue; }
+        if batch.solve(body) is .some(error) { return error; }
+        start = end;
+    }
+    return null;
+}

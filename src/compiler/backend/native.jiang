@@ -1,0 +1,210 @@
+#doc(module)
+    由同一目标生成对象和链接命令。编译只消费 LLVM 与代码生成选项，链接按原顺序追加用户输入。
+#end
+alias domains = import "../support/domains.jiang";
+alias link_plan = import "./link_plan.jiang";
+alias fs = import "../system/fs.jiang";
+alias process = import "../system/process.jiang";
+alias target = import "../system/target.jiang";
+alias sdk = import "../build/sdk.jiang";
+alias cache = import "./object_cache.jiang";
+alias string = import "../support/string.jiang";
+alias list = import "../support/list.jiang";
+import std;
+
+std.Path unit_path(UInt8[]& directory, Int index, UInt8[]& suffix) {
+    _ leaf! = std.StringBuilder();
+    leaf.append(index);
+    leaf.append(suffix);
+    return std.path.join(directory, leaf.slice());
+}
+
+@life()
+Void compile_flags(list.ArrayList<UInt8[]&>&! args, Bool release, target.BuildOutputKind kind) {
+    args.add("-c");
+    args.add("-x");
+    args.add("ir");
+    if (release) { args.add("-O2"); }
+    if (kind == .dynamic_library) { args.add("-fPIC"); }
+    args.add("-Wno-override-module");
+}
+
+Bool object(UInt8[]& driver, UInt8[]& input, UInt8[]& dest, UInt8[]&[]& flags) {
+    _ args! = list.ArrayList<UInt8[]&>();
+    for flag in flags { args.add(flag); }
+    args.add("-o");
+    args.add(dest);
+    args.add(input);
+    return process.run(driver, args$.ref()).ok() && fs.file_exists(dest);
+}
+
+/// 目标参数只复制一次。各工作域借用同一组不可变字节，不跨域传递借用切片数组。
+list.ArrayList<list.ArrayList<UInt8>> shared_flags(UInt8[]&[]& arguments) {
+    _ flags! = list.ArrayList<list.ArrayList<UInt8>>();
+    for arg in arguments {
+        _ bytes! = list.ArrayList<UInt8>(arg.length);
+        for byte in arg { bytes.add(byte); }
+        flags.add(bytes);
+    }
+    return flags;
+}
+
+/// 每个执行名额只持有一个 clang 进程。缓存命中的文件不进入工作队列。
+async [domains.worker] Bool drain(
+    UInt8[]& driver, UInt8[]& directory, list.ArrayList<UInt8>[]& flags, Int[]& pending, Atomic<Int>& next
+) {
+    _ args! = list.ArrayList<UInt8[]&>();
+    for ref flag in flags { args.add(flag.slice()); }
+    Int i! = next.get(.relaxed);
+    while i < pending.length {
+        if (!next.compare_and_set(i, i + 1, .relaxed, .relaxed)) {
+            i = next.get(.relaxed);
+            continue;
+        }
+        _ input = unit_path(directory, pending[i], ".ll");
+        _ dest = unit_path(directory, pending[i], ".o");
+        if (!object(driver, input.bytes(), dest.bytes(), args.slice())) { return false; }
+        i = next.get(.relaxed);
+    }
+    return true;
+}
+
+async Bool workers(
+    UInt8[]& driver, UInt8[]& directory, list.ArrayList<UInt8>[]& flags, Int[]& pending, Atomic<Int>& next, Int count
+) {
+    if (count <= 1) { return drain(driver, directory, flags, pending, next); }
+    Task<Bool> child = Task(domain = domains.worker) { [driver, directory, flags, pending, next] =>
+        drain(driver, directory, flags, pending, next)
+    };
+    _ ok = workers(driver, directory, flags, pending, next, count - 1);
+    return child.await() && ok;
+}
+
+public async Bool compile(
+    UInt8[]& output, UInt8[]& llvm, UInt8[]& driver, target.TargetInfo& machine,
+    target.BuildOutputKind kind, Bool release, Bool unaligned, cache.Cache&! objects,
+    Int[]& ends, Int header, list.ArrayList<UInt8[]&>&? extra = null, UInt8[]&? install_name = null
+) {
+    guard process.temporary_directory() is .some(dir) else { return false; }
+    defer fs.remove_tree(dir.bytes());
+    _ object_only = kind == .object_file;
+    _ sdkroot = sdk.sdkroot_for_target(machine);
+    _ wasi = machine.provider == .wasi && !object_only;
+    _ sysroot = if wasi { sdk.wasi_sysroot_path() } else { std.Path("") };
+    _ common! = list.ArrayList<UInt8[]&>();
+    if (wasi) {
+        common.add("--sysroot");
+        common.add(sysroot.bytes());
+    }
+    if (!string.equal(machine.llvm_triple.bytes(), "default-target")) {
+        common.add("-target");
+        common.add(machine.llvm_triple.bytes());
+    }
+    if (sdk.target_needs_sdkroot(machine)) {
+        guard sdkroot is .some(root) else { return false; }
+        common.add("-isysroot");
+        common.add(root);
+    }
+
+    _ args! = list.ArrayList<UInt8[]&>();
+    for arg in common.slice() { args.add(arg); }
+    compile_flags(args$.mut_ref(), release, kind);
+    _ plan! = link_plan.LinkPlan();
+    _ pending! = list.ArrayList<Int>();
+    Int start! = header;
+    for Int i in 0..ends.length {
+        _ path = unit_path(dir.bytes(), i, ".o");
+        _ dest = if object_only { output } else { path.bytes() };
+        plan.add(.user_object, dest);
+        _ end = header + ends[i];
+        _ module! = std.StringBuilder();
+        if (header > 0) {
+            module.append(llvm[..header]);
+            module.append(llvm[start..end]);
+        }
+        _ bytes = if header > 0 { module.slice() } else { llvm[start..end] };
+        start = end;
+        if (objects.restore(bytes, machine, kind, driver, args$.ref(), dest)) { continue; }
+        _ input = unit_path(dir.bytes(), i, ".ll");
+        if (!fs.write_all(input.bytes(), bytes)) { return false; }
+        pending.add(i);
+    }
+    if (!pending.empty()) {
+        if (object_only || pending.len() == 1) {
+            _ i = pending.get(0);
+            _ input = unit_path(dir.bytes(), i, ".ll");
+            if (!object(driver, input.bytes(), plan.input_at(i).path.bytes(), args.slice())) { return false; }
+        } else {
+            _ next = Atomic<Int>(0);
+            _ limit = Int(domains.worker_limit());
+            _ count = if pending.len() < limit { pending.len() } else { limit };
+            _ flags = shared_flags(args.slice());
+            if (!workers(driver, dir.bytes(), flags.slice(), pending.slice(), next$.ref(), count)) { return false; }
+        }
+        for i in pending.slice() { objects.stage(i, plan.input_at(i).path.bytes()); }
+    }
+    if (object_only) { return true; }
+    return link(output, driver, machine, kind, unaligned, common.slice(), plan$.ref(), extra, install_name);
+}
+
+Bool link(
+    UInt8[]& output, UInt8[]& driver, target.TargetInfo& machine, target.BuildOutputKind kind,
+    Bool unaligned, UInt8[]&[]& common, link_plan.LinkPlan& plan, list.ArrayList<UInt8[]&>&? extra,
+    UInt8[]&? install_name
+) {
+    _ link! = process.ArgumentList();
+    for arg in common { link.append(arg); }
+    if (target.is_linux_no_libc(machine)) {
+        link.append("-nostdlib");
+        if (kind == .executable) { link.append("-static"); }
+        link.append("-fuse-ld=lld");
+    }
+    if (kind == .dynamic_library) {
+        link.append("-shared");
+        if machine.os == .macos && install_name is .some(name) {
+            link.append("-Xlinker");
+            link.append("-install_name");
+            link.append("-Xlinker");
+            link.append(name);
+        }
+    }
+    // Mach-O 链式修复要求指针对齐。紧凑静态数据需要传统的重定位编码。
+    if (machine.os == .macos && unaligned) { link.append("-Wl,-no_fixup_chains"); }
+    link.append("-o");
+    link.append(output);
+    plan.append_to(link$.mut_ref());
+    if extra is .some(items) {
+        for value in items.slice() { link.append(value); }
+    }
+    _ inherit = process.RunOptions();
+    return process.run(driver, link$.ref(), inherit$.ref()).ok();
+}
+
+/// 语言扩展在编译器进程中加载，始终针对宿主。
+public Bool host(
+    UInt8[]& output, UInt8[]& llvm, UInt8[]& driver, Bool unaligned_relocations = false,
+    Bool release = false, target.BuildOutputKind kind = .executable
+) {
+    _ machine = target.host_target();
+    guard process.temporary_directory() is .some(dir) else { return false; }
+    defer fs.remove_tree(dir.bytes());
+    _ input = unit_path(dir.bytes(), 0, ".ll");
+    _ path = unit_path(dir.bytes(), 0, ".o");
+    _ object_only = kind == .object_file;
+    _ dest = if object_only { output } else { path.bytes() };
+    _ common! = list.ArrayList<UInt8[]&>();
+    _ sdkroot = sdk.sdkroot_for_target(machine$.ref());
+    if (sdk.target_needs_sdkroot(machine$.ref())) {
+        guard sdkroot is .some(root) else { return false; }
+        common.add("-isysroot");
+        common.add(root);
+    }
+    _ args! = list.ArrayList<UInt8[]&>();
+    for arg in common.slice() { args.add(arg); }
+    compile_flags(args$.mut_ref(), release, kind);
+    if (!fs.write_all(input.bytes(), llvm) || !object(driver, input.bytes(), dest, args.slice())) { return false; }
+    if (object_only) { return true; }
+    _ plan! = link_plan.LinkPlan();
+    plan.add(.user_object, dest);
+    return link(output, driver, machine$.ref(), kind, unaligned_relocations, common.slice(), plan$.ref(), null, null);
+}

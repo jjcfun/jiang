@@ -3,24 +3,23 @@
 #end
 
 alias compiler_package = import "../../../package.jiang";
+alias lsp = import "../lsp/server.jiang";
+alias native = import "../backend/native.jiang";
+alias cache = import "../backend/object_cache.jiang";
 alias sdk = import "../build/sdk.jiang";
 alias system_target = import "../system/target.jiang";
 alias Output = system_target.BuildOutputKind;
 alias targets = import "./target.jiang";
-alias stages = import "../pipeline/stages.jiang";
-alias convert = import "../pipeline/convert.jiang";
-alias jiang = import "../dialect/jiang";
+alias jiang = import "../jiang";
 alias diagnostic = import "../diagnostic.jiang";
 alias ir = import "../ir";
-alias packages = import "../pipeline/package_graph.jiang";
-alias emit = import "../pipeline/emit.jiang";
+alias emit = import "../backend/emit.jiang";
 alias process = import "../system/process.jiang";
 alias fs = import "../system/fs.jiang";
 alias io = import "../system/io.jiang";
 alias string = import "../support/string.jiang";
 alias list = import "../support/list.jiang";
 alias reporter = import "../diagnostic/reporter.jiang";
-alias pipeline = import "../pipeline/pipeline.jiang";
 alias source = import "../source.jiang";
 import std;
 
@@ -47,19 +46,62 @@ Bool unchanged(ir.SourceManager& files) {
     return true;
 }
 
-public async Int run(process.ProgramArguments args) {
-    if (args.length == 2 && string.equal(arg(args, 1), "--version")) {
-        _ out = io.stdout();
-        if (!out.write_all("jiang ") || !out.write_all(compiler_package.info.version)
-            || !out.write_all("\n")) { return 1; }
-        return 0;
+/// 后端把 IR 交给外部 clang。报告默认驱动实际返回的版本，并保留显式配置的宿主目标。
+Int version() {
+    _ out = io.stdout();
+    _ machine = targets.parse("");
+    _ args! = list.ArrayList<UInt8[]&>();
+    args.add("--version");
+    _ options! = process.RunOptions();
+    options.stdout = .pipe;
+    options.stderr = .discard;
+    _ driver = process.run("clang", args$.ref(), options$.ref());
+    UInt8[]& target! = if machine.ok { machine.info.llvm_triple.bytes() } else { "invalid" };
+    UInt8[]& backend! = "unavailable";
+    if (driver.ok()) {
+        _ bytes = driver.stdout;
+        Int first! = 0;
+        while first < bytes.length {
+            Int end! = first;
+            while end < bytes.length && bytes[end] != 10 && bytes[end] != 13 { end += 1; }
+            _ line = bytes[first..end];
+            if (first == 0 && line.length > 0) { backend = line; }
+            if (targets.is_default_triple(target) && line.length > 8 && string.equal(line[0..8], "Target: ")) {
+                target = line[8..];
+            }
+            first = end + 1;
+        }
     }
+    if (!out.write_all("jiang ") || !out.write_all(compiler_package.info.version)
+        || !out.write_all("\ntarget: ") || !out.write_all(target)
+        || !out.write_all("\nLLVM: ") || !out.write_all(backend) || !out.write_all("\n")) { return 1; }
+    return 0;
+}
+
+Int clean_artifact_cache(UInt8[]& path) {
+    guard cache.clean_root(path) is .some(root) else { return error("unsafe artifact cache path"); }
+    if fs.exists(root) && !fs.dir_exists(root) { return error("expected an artifact cache directory"); }
+    if !fs.remove_tree(root) { return error("failed to clean artifact cache"); }
+    return 0;
+}
+
+public async Int run(process.ProgramArguments args) {
+    if (args.length == 2 && string.equal(arg(args, 1), "--clean-artifact-cache")) {
+        return clean_artifact_cache("build/cache");
+    }
+    if (args.length == 4 && string.equal(arg(args, 1), "--artifact-cache-dir")
+        && string.equal(arg(args, 3), "--clean-artifact-cache")) {
+        return clean_artifact_cache(arg(args, 2));
+    }
+    if (args.length == 2 && string.equal(arg(args, 1), "lsp")) { return lsp.run(); }
+    if (args.length == 2 && string.equal(arg(args, 1), "--version")) { return version(); }
     if (args.length == 2 && string.equal(arg(args, 1), "--help")) {
         _ out = io.stdout();
         if (!out.write_all("usage: jiangc [options] file-or-package\n")
             || !out.write_all("  --check  --emit-llvm  --emit-obj  --emit-dylib  --mode debug|release  -o path\n")
             || !out.write_all("  --target triple  --link-libc | --no-link-libc  --linker path  --link-arg arg\n")
             || !out.write_all("  --dump-syntax  --dump-resolution  --dump-signatures  --dump-sema  --dump-sema-all\n")
+            || !out.write_all("  --artifact-cache-dir path  --artifact-stats  --clean-artifact-cache\n")
             || !out.write_all("  --dump-core\n")
             || !out.write_all("  --dump-llvm  --function name  --version  --help\n")) { return 1; }
         return 0;
@@ -68,12 +110,14 @@ public async Int run(process.ProgramArguments args) {
     Int input! = 0;
     Int output! = 0;
     Int compiler! = 0;
+    UInt8[]&? cache_dir! = null;
+    Bool stats! = false;
     list.ArrayList<UInt8[]&> link_args! = list.ArrayList<UInt8[]&>();
     UInt8[]&? selected! = null;
     Output? artifact! = Output.executable;
     Bool release! = false;
     Bool link_libc! = true;
-    stages.Stage mode! = .runtime;
+    jiang.Output mode! = .runtime;
     Int i! = 1;
     while i < args.length {
         _ option = arg(args, i);
@@ -83,6 +127,14 @@ public async Int run(process.ProgramArguments args) {
                 return error("expected one target triple");
             }
             triple = arg(args, i);
+        } else if (string.equal(option, "--artifact-stats")) {
+            stats = true;
+        } else if (string.equal(option, "--artifact-cache-dir")) {
+            i += 1;
+            if (i == args.length || cache_dir != null || arg(args, i).length == 0) {
+                return error("expected one artifact cache directory");
+            }
+            cache_dir = arg(args, i);
         } else if (string.equal(option, "--link-libc")) {
             link_libc = true;
         } else if (string.equal(option, "--no-link-libc")) {
@@ -97,7 +149,7 @@ public async Int run(process.ProgramArguments args) {
             if (i == args.length || selected != null) { return error("expected one function name"); }
             selected = arg(args, i);
         } else if (string.equal(option, "-o") || string.equal(option, "--linker")
-            || string.equal(option, "--link-arg") || string.equal(option, "--artifact-cache-dir")) {
+            || string.equal(option, "--link-arg")) {
             i += 1;
             if (i == args.length) { return error("expected argument after option"); }
             if (string.equal(option, "--link-arg")) { link_args.add(arg(args, i)); }
@@ -128,7 +180,7 @@ public async Int run(process.ProgramArguments args) {
     if (input == 0) {
         return error("usage: jiangc [options] [-o output] file-or-package");
     }
-    if (selected != null && stages.emits_program(mode)) {
+    if (selected != null && jiang.emits_program(mode)) {
         return error("--function requires --check or a signature or dialect dump");
     }
     UInt8[]& requested = if triple is .some(value) { value } else { "default-target" };
@@ -151,39 +203,26 @@ public async Int run(process.ProgramArguments args) {
     }
     _ path = arg(args, input);
     _ canonical = try fs.canonical_path(path) catch { return error("cannot read input"); };
-    _ graph! = packages.Graph(release = release, machine = machine.build_target());
+    _ files! = ir.SourceManager();
     _ diagnostics! = diagnostic.DiagnosticStore();
     _ text! = std.StringBuilder();
-    if (stages.emits_program(mode) && !string.equal(machine.llvm_triple.bytes(), "default-target")) {
+    if (jiang.emits_program(mode) && !string.equal(machine.llvm_triple.bytes(), "default-target")) {
         emit.module_header(text$.mut_ref(), machine$.ref());
     }
-    _ p! = convert.Pipeline(machine = graph.machine);
-    _ ops = jiang.FunctionOps.define(p.ctx$.mut_ref());
-    p.ctx.publish_operations();
-    source.SourceId entry;
-    if (fs.dir_exists(canonical[..])) {
-        _ config = std.path.join(canonical[..], "package.jiang");
-        _ manifest = p.ctx.sources.reserve_path(config.bytes());
-        if (!p.ctx.sources.ensure_source(manifest)) { return error("package_configuration_missing"); }
-        guard graph.load(p.ctx$.ref(), ops, p.ctx.sources$.ref(), manifest, diagnostics$.mut_ref()) is .some(root)
-            else {
-                reporter.report_to_stderr(diagnostics$.ref(), p.ctx.sources$.ref());
-                return 1;
-            }
-        if (!p.ctx.sources.ensure_source(root)) { return error("cannot read input"); }
-        entry = root;
-    } else {
-        _ file = p.ctx.sources.reserve_path(canonical[..]);
-        if (!p.ctx.sources.ensure_source(file)) { return error("cannot read input"); }
-        entry = file;
-    }
+    _ header = text.slice().length;
+    _ ends! = list.ArrayList<Int>();
+    _ split = artifact == Output.executable || artifact == Output.dynamic_library;
     Bool unaligned! = false;
-    if (!pipeline.compile(p$.mut_ref(), ops, entry, graph$.mut_ref(), mode, selected,
-        release, text$.mut_ref(), diagnostics$.mut_ref(), unaligned$.mut_ref())) {
-        reporter.report_to_stderr(diagnostics$.ref(), p.ctx.sources$.ref());
+    _ identity = if mode == .check && cache_dir != null { system_target.cache_key(machine$.ref()) }
+        else { std.String.from_valid_utf8("") };
+    if (!jiang.compile(canonical[..], machine.build_target(), mode, selected, release, files$.mut_ref(),
+        text$.mut_ref(), diagnostics$.mut_ref(), unaligned$.mut_ref(),
+        cache_dir, identity.bytes(), stats, if split { ends$.mut_ref() } else { null })) {
+        reporter.report_to_stderr(diagnostics$.ref(), files$.ref());
         return 1;
     }
     if (mode == .check) { return 0; }
+    if (!split) { ends.add(text.slice().length - header); }
     if (artifact == null && output == 0) {
         if (!io.stdout().write_all(text.slice())) { return error("cannot write output"); }
         return 0;
@@ -198,54 +237,46 @@ public async Int run(process.ProgramArguments args) {
     }
     if (fs.exists(dest)) {
         _ output_path = try fs.canonical_path(dest) catch { return error("invalid output path"); };
-        _ target = p.ctx.sources.reserve_path(output_path[..]);
-        if (p.ctx.sources.has_source(target)) { return error("input and output paths must differ"); }
+        _ target = files.reserve_path(output_path[..]);
+        if (files.has_source(target)) { return error("input and output paths must differ"); }
     }
 
     // WASI 的编译器与 sysroot 来自同一工具链，显式指定的链接驱动仍优先。
     if (artifact == Output.executable && machine.provider == .wasi && compiler == 0) {
         guard sdk.wasi_sdk_root() is .some(root) else { return error("wasi_sdk_missing"); }
         _ driver = std.path.join(root.bytes(), "bin/clang");
-        return publish(p.ctx.sources$.ref(), dest, text.slice(), artifact, driver.bytes(), link_args$.ref(),
-            unaligned, release, machine$.ref());
+        return publish(files$.ref(), dest, text.slice(), artifact, driver.bytes(), link_args$.ref(),
+            unaligned, release, machine$.ref(), cache_dir, stats, ends.slice(), header);
     }
     UInt8[]& clang = if compiler == 0 { "clang" } else { arg(args, compiler) };
-    return publish(p.ctx.sources$.ref(), dest, text.slice(), artifact, clang, link_args$.ref(),
-        unaligned, release, machine$.ref());
+    return publish(files$.ref(), dest, text.slice(), artifact, clang, link_args$.ref(),
+        unaligned, release, machine$.ref(), cache_dir, stats, ends.slice(), header);
 }
 
-Int publish(
+async Int publish(
     ir.SourceManager& files, UInt8[]& dest, UInt8[]& text, Output? artifact,
     UInt8[]& clang, list.ArrayList<UInt8[]&>& link_args, Bool unaligned, Bool release,
-    system_target.TargetInfo& machine
+    system_target.TargetInfo& machine, UInt8[]&? cache_dir, Bool stats, Int[]& ends, Int header
 ) {
     // 临时目录与目标同盘，保留文件名。链接器即使只写了部分内容也不会接触旧产物。
     _ parent = std.path.dirname(dest);
     UInt8[]& folder = if parent.length == 0 { "." } else { parent };
     _ directory = try fs.canonical_path(folder) catch { return error("invalid output directory"); };
-    _ pattern = std.path.join(directory[..], ".jiang.XXXXXXXX");
-    _ options! = process.RunOptions();
-    options.stdout = .pipe;
-    _ args_temp! = process.ArgumentList();
-    args_temp.append("-d");
-    args_temp.append(pattern.bytes());
-    _ result = process.run("mktemp", args_temp$.ref(), options$.ref());
-    if (!result.ok() || result.stdout.length < 2) { return error("cannot stage output"); }
-    _ staging = result.stdout[0..result.stdout.length - 1];
-    _ prefix = pattern.bytes().length - 8;
-    if (staging.length != pattern.bytes().length || !string.equal(staging[..prefix], pattern.bytes()[..prefix])) {
-        return error("invalid staging directory");
-    }
+    guard process.temporary_directory(directory[..]) is .some(work) else { return error("cannot stage output"); }
+    _ staging = work.bytes();
     defer fs.remove_tree(staging);
     Int start! = dest.length;
     while start > 0 && dest[start - 1] != UInt8(47) { start -= 1; }
     _ staged = std.path.join(staging, dest[start..]);
+    UInt8[]& root = if cache_dir is .some(value) { value } else { "" };
+    _ objects! = cache.Cache(root = std.Path(root));
     if artifact is .some(kind) {
         // 动态库安装名不能包含发布后即删除的暂存目录。
         _ install = if kind == .dynamic_library && machine.os == .macos {
             std.path.join("@rpath", dest[start..])
         } else { std.Path("") };
-        if !emit.compile_native(staged.bytes(), text, clang, link_args, unaligned, release, kind, machine,
+        if !native.compile(staged.bytes(), text, clang, machine, kind, release, unaligned,
+            objects$.mut_ref(), ends, header, link_args,
             if install.bytes().length == 0 { null } else { install.bytes() }) {
             if (kind == .object_file) { return error("object emission failed"); }
             return error("link failed");
@@ -254,5 +285,9 @@ Int publish(
     if (!unchanged(files)) { return error("input changed during compilation"); }
     _ final_path = std.path.join(directory[..], dest[start..]);
     if (!fs.atomic_replace(staged.bytes(), final_path.bytes())) { return error("cannot publish output"); }
+    if (artifact != null) {
+        if (stats) { objects.report(); }
+        objects.publish();
+    }
     return 0;
 }

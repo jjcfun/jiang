@@ -1,0 +1,483 @@
+#doc(module)
+    常量求值中跨调用共享的逻辑地址。静态存储按投影路径重定位，动态分配仅为访问过的元素创建单元。
+#end
+
+alias ir = import "../../../ir";
+alias func = import "../func";
+alias mem = import "../mem";
+alias aggregate = import "../aggregate";
+alias list = import "../../../support/list.jiang";
+alias map = import "../../../support/map.jiang";
+
+public alias Values = map.WyHashMap<Int, ir.Parameter>;
+
+public enum Failure: Copyable { expired, readonly, runtime, allocation, limit, uninitialized, invalid_free, dead }
+
+/// 地址低位是只读标志，接下来 31 位索引单元，高 32 位区分同一槽位的不同寿命。
+public const UInt64 null_address = 18446744073709551615;
+
+/// 一次常量求值内的地址由所有调用帧共享。根单元持有存储，投影只记录路径。
+public struct Cell: Copyable {
+    public ir.Type element;
+    public UInt64 bits!;
+    public Bool live! = true;
+    public Bool moved! = false;
+    public Bool heap = false;
+    // 动态序列的第零个单元保存长度，空序列也有这个不可解引用的地址。
+    public Int? allocation = null;
+    public Int count = 0;
+    // 静态根跨越调用帧。运行期全局只有地址，未导入初值，不能在求值时读写。
+    public Int? global = null;
+    public ir.Attribute? linkage = null;
+    public ir.Attribute? function = null;
+    public Bool initialized! = true;
+    public Bool building! = false;
+    public Int? parent = null;
+    public Int position = 0;
+    public UInt64 generation! = 0;
+    Int? next! = null;
+    // 根单元记录已取址的载荷链首，载荷单元记录下一项。普通字段无需加入。
+    public Int? payload! = null;
+}
+
+public Int slot(UInt64 address) { return Int((address >> 1) & 0x7fffffff); }
+
+struct Element: Copyable, Hashable, Equatable {
+    Int root;
+    Int position;
+    Bool projection = false;
+
+    public Bool equal(Self& a, Self& b) {
+        return a.root == b.root && a.position == b.position && a.projection == b.projection;
+    }
+    public Void hash<H: Hasher>(self, H&! hasher) {
+        hasher.write(self.root);
+        hasher.write(self.position);
+        if (self.projection) { hasher.write(UInt8(1)); }
+    }
+}
+
+/// 每次顶层求值独占一份地址空间。元素索引与编译器宿主的物理地址无关。
+public struct Memory: Movable {
+    public list.ArrayList<Cell> cells! = list.ArrayList<Cell>();
+    map.WyHashMap<Element, Int> elements! = map.WyHashMap<Element, Int>();
+
+    map.WyHashMap<Int, UInt64> addresses! = map.WyHashMap<Int, UInt64>();
+
+    // 每次常量求值默认 64 MiB，包含地址、索引、字段池及各调用帧的 SSA 值。
+    public Int limit = 67108864;
+    public Bool exhausted! = false;
+    Int field_bytes! = 0;
+    Int frame_bytes! = 0;
+    Int? active! = null;
+    Int? free! = null;
+
+    public Int retained_bytes(self) {
+        return self.field_bytes + self.frame_bytes + self.cells.capacity() * Cell$.size()
+            + self.elements.retained_bytes() + self.addresses.retained_bytes();
+    }
+
+    /// 预估追加后的容量，与 Vector 从 8 开始翻倍增长的规则一致。
+    Int capacity_after(Int capacity, Int length) {
+        if (length <= capacity) { return capacity; }
+        Int size! = if capacity < 8 { 8 } else { capacity };
+        while size < length { size *= 2; }
+        return size;
+    }
+
+    Bool fits(Self&! self, Int bytes) {
+        if (bytes <= self.limit) { return true; }
+        self.exhausted = true;
+        return false;
+    }
+
+    Bool room(Self&! self, Bool local = false, Int paths = 0, Int symbols = 0) {
+        _ extra = if local && self.free != null { 0 } else { 1 };
+        _ capacity = Self.capacity_after(self.cells.capacity(), self.cells.len() + extra);
+        return self.fits(self.field_bytes + self.frame_bytes + capacity * Cell$.size()
+            + self.elements.reserved_bytes(paths)
+            + self.addresses.reserved_bytes(symbols));
+    }
+
+    public Bool fields_fit(Self&! self, list.ArrayList<UInt64>& fields, Int count) {
+        if (count < 0 || count > self.limit / UInt64$.size()) { self.exhausted = true; return false; }
+        _ capacity = Self.capacity_after(fields.capacity(), fields.len() + count);
+        _ bytes = capacity * UInt64$.size();
+        if (!self.fits(self.retained_bytes() - self.field_bytes + bytes)) { return false; }
+        self.field_bytes = bytes;
+        return true;
+    }
+
+    /// 每帧按正文的 SSA 槽位数一次分配。返回时释放本帧的份额，操作预算不随之恢复。
+    public Bool reserve_frame(Self&! self, Int count) {
+        if ((count < 0) || count > (self.limit - self.retained_bytes()) / UInt64$.size()) {
+            self.exhausted = true;
+            return false;
+        }
+        self.frame_bytes += count * UInt64$.size();
+        return true;
+    }
+
+    public Void release_frame(Self&! self, Int count) {
+        self.frame_bytes -= count * UInt64$.size();
+    }
+
+    public Int? mark(self) { return self.active; }
+
+    /// 局部根压在当前调用帧的链首。投影紧跟父单元，寿命由父单元决定。
+    Int push(Self&! self, Cell cell!, Int? parent) {
+        _ index = if self.free is .some(i) { i } else { self.cells.len() };
+        if (parent == null) {
+            cell.next = self.active;
+            self.active = index;
+        } else {
+            _ owner = parent$.some();
+            cell.next = self.cells.get(owner).next;
+            self.cells.mut_ref_at(owner).next = index;
+        }
+        if (index == self.cells.len()) {
+            cell.generation = 1;
+            self.cells.add(cell);
+        } else {
+            _ previous = self.cells.get(index);
+            self.free = previous.next;
+            cell.generation = previous.generation + 1;
+            self.cells.set(index, cell);
+        }
+        return index;
+    }
+
+    public UInt64? local(Self&! self, ir.Type t, UInt64 bits, Bool initialized) {
+        if (!self.room(true)) { return null; }
+        _ index = self.push(Cell(element = t, bits = bits, initialized = initialized), null);
+        return self.raw(index);
+    }
+
+    public Void expire(Self&! self, Int? mark) {
+        while self.active != mark {
+            _ index = self.active$.some();
+            _ current = self.cells.get(index);
+            self.active = current.next;
+            if current.parent is .some(base) && !current.moved {
+                self.elements.remove(Element(root = base, position = current.position, projection = true));
+            }
+            self.cells.mut_ref_at(index).live = false;
+            // 已耗尽版本号的槽位不再复用，旧指针永远不会重新生效。
+            if (current.generation < 0xfffffffe) {
+                self.cells.mut_ref_at(index).next = self.free;
+                self.free = index;
+            }
+        }
+    }
+
+    UInt64 raw(self, Int index) {
+        return (self.cells.get(index).generation << 32) | (UInt64(index) << 1);
+    }
+
+    /// 检查槽位是否仍属于这个地址。移动和堆释放保留原身份，具体诊断由 lifetime 区分。
+    public Bool current(self, UInt64 address) {
+        _ index = slot(address);
+        if (index >= self.cells.len()) { return false; }
+        _ cell = self.cells.get(index);
+        return cell.generation == (address >> 32) && (cell.generation == 0 || cell.live);
+    }
+
+    /// 同一投影不重复分配。即使由被调函数首次创建，调用者的字段地址也可以安全返回。
+    public UInt64? project(Self&! self, UInt64 base, Int position, ir.Type element, Bool payload = false) {
+        if (!self.current(base)) { return null; }
+        _ parent = slot(base);
+        _ key = Element(root = parent, position = position, projection = true);
+        if self.elements.get(key) is .some(old) { return self.raw(old$.get()) | (base & 1); }
+        if (!self.room(self.cells.get(parent).generation != 0, 1)) { return null; }
+        _ cell = Cell(element = element, bits = 0, parent = parent, position = position);
+        Int index;
+        if (self.cells.get(parent).generation == 0) {
+            index = self.cells.len();
+            self.cells.add(cell);
+        } else { index = self.push(cell, parent); }
+        if (payload) {
+            Int root! = parent;
+            while self.cells.get(root).parent is .some(owner) { root = owner; }
+            _ next = self.cells.get(root).payload;
+            self.cells.mut_ref_at(index).payload = next;
+            self.cells.mut_ref_at(root).payload = index;
+        }
+        self.elements.set(key, index);
+        return self.raw(index) | (base & 1);
+    }
+
+    /// 清空后即使重新选中同一变体，也要为新载荷重新取址。
+    public Void retire_payload(Self&! self, Int previous, Int index) {
+        _ old = self.cells.get(index);
+        self.cells.mut_ref_at(previous).payload = old.payload;
+        self.cells.mut_ref_at(index).moved = true;
+        self.elements.remove(Element(root = old.parent$.some(), position = old.position, projection = true));
+    }
+
+    /// 运行期全局只分配符号地址。投影可以继续取址，任何读写都会在根单元处被拒绝。
+    public UInt64? runtime_address(Self&! self, ir.Context& ctx, mem.Global binding, ir.Type t) {
+        _ symbol = binding.symbol;
+        _ writable = binding.writable;
+        if self.addresses.get(symbol.index) is .some(raw) { return raw$.get(); }
+        if (!self.room(false, 0, 1)) { return null; }
+        _ tag = if writable { UInt64(0) } else { UInt64(1) };
+        _ raw = (UInt64(self.cells.len()) << 1) | tag;
+        ir.Attribute? linkage = if binding.link != null { binding.attribute(ctx) } else { null };
+        self.cells.add(Cell(element = t, bits = 0, global = symbol.index, initialized = false, linkage = linkage));
+        self.addresses.set(symbol.index, raw);
+        return raw;
+    }
+
+    /// 函数与数据共享地址空间。函数单元只能恢复签名，不能作为静态数据读写或导出。
+    public UInt64? function_address(Self&! self, ir.Symbol symbol, ir.Attribute signature, ir.Type unit) {
+        if self.addresses.get(symbol.index) is .some(raw) { return raw$.get(); }
+        if (!self.room(false, 0, 1)) { return null; }
+        _ raw = (UInt64(self.cells.len()) << 1) | 1;
+        self.cells.add(Cell(element = unit, bits = 0, global = symbol.index, initialized = false,
+            function = signature));
+        self.addresses.set(symbol.index, raw);
+        return raw;
+    }
+
+    /// 每个求值任务只为同一静态符号分配一次地址。
+    public UInt64? address(
+        Self&! self, ir.Context& ctx, ir.Symbol symbol, ir.Type t, list.ArrayList<UInt64>&! fields,
+        Values& values
+    ) {
+        if self.addresses.get(symbol.index) is .some(raw) { return raw$.get(); }
+        UInt64 bits!;
+        if mem.byte_data(ctx, symbol) is .some(bytes) {
+            guard aggregate.ArrayType.decode(ctx, t) is .some(a) && a.length == bytes.length else { return null; }
+            if (!self.room(false, 0, 1) || !self.fields_fit(fields, bytes.length)) { return null; }
+            bits = UInt64(fields.len());
+            for byte in bytes { fields.add(UInt64(byte)); }
+        } else {
+            guard values.get(symbol.index) is .some(data) else { return null; }
+            guard self.unpack(ctx, t, data$.get(), fields, values) is .some(value) else { return null; }
+            bits = value;
+        }
+        if (!self.room(false, 0, 1)) { return null; }
+        _ raw = (UInt64(self.cells.len()) << 1) | 1;
+        self.cells.add(Cell(element = t, bits = bits, global = symbol.index));
+        self.addresses.set(symbol.index, raw);
+        return raw;
+    }
+
+    public UInt64? unpack(
+        Self&! self, ir.Context& ctx, ir.Type t, ir.Parameter data, list.ArrayList<UInt64>&! fields,
+        Values& values
+    ) {
+        if data is .bits(bits) {
+            if (mem.Pointer.decode(ctx, t) == null) { return bits; }
+            assert(bits == 0);
+            return null_address;
+        }
+        guard data is .attribute(value) else { assert(false); return 0; }
+        if (func.is_pointer(ctx, t)) {
+            _ unit = ctx.intern_type(func.dialect(ctx), "unit");
+            return self.function_address(func.symbol(ctx, value)$.some(), value, unit);
+        }
+        if mem.Relocation.decode(ctx, value) is .some(r) {
+            guard self.address(ctx, r.symbol, r.element, fields, values) is .some(raw) else { return null; }
+            UInt64 base! = raw;
+            for Int i in 0..r.depth(ctx) {
+                _ n = r.position(ctx, i);
+                _ item = aggregate.element(ctx, self.cells.get(slot(base)).element, n)$.some();
+                guard self.project(base, n, item) is .some(next) else { return null; }
+                base = next;
+            }
+            if (!self.fields_fit(fields, 3)) { return null; }
+            _ start = fields.len();
+            fields.add(base | 1);
+            fields.add(r.offset);
+            fields.add(r.length);
+            return UInt64(start);
+        }
+        if aggregate.Variant.decode(ctx, t, value) is .some(v) {
+            _ record = aggregate.element(ctx, t, v.index)$.some();
+            guard self.unpack(ctx, record, ir.Parameter.attribute(v.payload), fields, values) is .some(item)
+                else { return null; }
+            if (!self.fields_fit(fields, 3)) { return null; }
+            _ start = fields.len();
+            fields.add(v.tag);
+            fields.add(UInt64(v.index));
+            fields.add(item);
+            return UInt64(start);
+        }
+        _ args = ctx.arguments(value);
+        if (!self.fields_fit(fields, args.length - 1)) { return null; }
+        _ start = fields.len();
+        for Int i in 1..args.length { fields.add(0); }
+        for Int i in 1..args.length {
+            _ field = aggregate.element(ctx, t, i - 1)$.some();
+            guard self.unpack(ctx, field, args[i], fields, values) is .some(child) else { return null; }
+            fields.set(start + i - 1, child);
+        }
+        return UInt64(start);
+    }
+
+    public UInt64? box(Self&! self, ir.Type t, UInt64 bits, Bool initialized) {
+        if (!self.room()) { return null; }
+        _ root = self.cells.len();
+        self.cells.add(Cell(element = t, bits = bits, initialized = initialized, heap = true));
+        return UInt64(root) << 1;
+    }
+
+    /// 稀疏分配仍受目标字节数限制。后续按访问量单独核算实际保留的单元和索引。
+    public UInt64? allocate(Self&! self, ir.Type t, Int count, Int stride = 1) {
+        if (count < 0 || stride < 0) { return null; }
+        if (stride > 0 && count > self.limit / stride) { self.exhausted = true; return null; }
+        if (!self.room()) { return null; }
+        _ root = self.cells.len();
+        self.cells.add(Cell(element = t, bits = 0, initialized = false, heap = true, allocation = root, count = count));
+        return UInt64(root) << 1;
+    }
+
+    public Bool release(Self&! self, UInt64 address) {
+        if (address == null_address) { return true; }
+        if (!self.current(address)) { return false; }
+        _ index = slot(address);
+        _ cell = self.cells.get(index);
+        if (!cell.live || !cell.heap || cell.position != 0) { return false; }
+        self.cells.mut_ref_at(index).live = false;
+        return true;
+    }
+
+    /// 动态序列元素与其内部的字段投影分别索引。释放标记只写在分配根，所有别名都观察同一状态。
+    Int? buffer_element(Self&! self, Int root, Int position) {
+        if (position == 0) { return root; }
+        _ key = Element(root = root, position = position);
+        if self.elements.get(key) is .some(value) { return value$.get(); }
+        if (!self.room(false, 1)) { return null; }
+        _ index = self.cells.len();
+        _ t = self.cells.get(root).element;
+        self.cells.add(Cell(element = t, bits = 0, heap = true, initialized = false,
+            allocation = root, position = position));
+        self.elements.set(key, index);
+        return index;
+    }
+
+    /// 每个位置只有一个地址。比较时忽略只读标记，保留槽位的版本号。
+    public Bool equal(self, UInt64 a, UInt64 b) {
+        if (a == null_address || b == null_address) { return a == b; }
+        return (a >> 1) == (b >> 1);
+    }
+
+    public Failure? lifetime(self, UInt64 address) {
+        if (address == null_address) { return null; }
+        if (!self.current(address)) { return Failure.expired; }
+        Int i! = slot(address);
+        while self.cells.get(i).parent is .some(parent) {
+            if (self.cells.get(i).moved) { return Failure.dead; }
+            i = parent;
+        }
+        _ cell = self.cells.get(i);
+        if cell.allocation is .some(root) && !self.cells.get(root).live { return Failure.dead; }
+        if (cell.moved) { return Failure.dead; }
+        if (!cell.live) { return Failure.expired; }
+        return null;
+    }
+
+    public Bool borrowable(self, ir.Context& ctx, UInt64 address) {
+        if (address == null_address || self.lifetime(address) != null) { return false; }
+        _ cell = self.cells.get(slot(address));
+        if (cell.function != null) { return false; }
+        if cell.allocation is .some(root) { return cell.position < self.cells.get(root).count; }
+        if cell.parent is .some(base)
+            && aggregate.ArrayType.decode(ctx, self.cells.get(base).element) is .some(array) {
+            return cell.position < array.length;
+        }
+        return true;
+    }
+
+    /// 取址允许到达尾后，访问和借用再检查对应元素是否存在。先比较剩余容量以免偏移加法溢出。
+    public UInt64? offset(Self&! self, ir.Context& ctx, UInt64 address, Int delta) {
+        if (self.lifetime(address) != null) { return null; }
+        if (delta == 0) { return address; }
+        if (address == null_address) { return null; }
+        _ cell = self.cells.get(slot(address));
+        if (delta < -cell.position) { return null; }
+        Int index;
+        if cell.allocation is .some(root) {
+            if (delta > self.cells.get(root).count - cell.position) { return null; }
+            guard self.buffer_element(root, cell.position + delta) is .some(found) else { return null; }
+            index = found;
+        } else {
+            guard cell.parent is .some(base)
+                && aggregate.ArrayType.decode(ctx, self.cells.get(base).element) is .some(array)
+                && delta <= array.storage_count() - cell.position else { return null; }
+            return self.project(self.raw(base) | (address & 1), cell.position + delta, cell.element);
+        }
+        return (UInt64(index) << 1) | (address & 1);
+    }
+
+    /// 切片沿用根、首元素偏移、长度三个字段。来自元素指针的视图要加上原始偏移。
+    public Bool pointer_slice(
+        self, ir.Context& ctx, list.ArrayList<UInt64>&! fields, UInt64 raw, Int lo, Int hi
+    ) {
+        if (lo < 0 || hi < lo || self.lifetime(raw) != null) { return false; }
+        Int offset! = 0;
+        UInt64 base! = raw;
+        if (raw == null_address) {
+            if (hi != 0) { return false; }
+        } else {
+            _ cell = self.cells.get(slot(raw));
+            if cell.allocation is .some(root) {
+                if (hi > self.cells.get(root).count - cell.position) { return false; }
+                base = self.raw(root) | (raw & 1);
+                offset = cell.position;
+            } else if cell.parent is .some(root)
+                && aggregate.ArrayType.decode(ctx, self.cells.get(root).element) is .some(a) {
+                if (hi > a.storage_count() - cell.position) { return false; }
+                base = self.raw(root) | (raw & 1);
+                offset = cell.position;
+            } else { return false; }
+        }
+        fields.add(base);
+        fields.add(UInt64(offset + lo));
+        fields.add(UInt64(hi - lo));
+        return true;
+    }
+
+    /// 接管时核对真实分配根、已初始化前缀与哨兵所需空间。剩余容量不参与析构。
+    public Failure? adopt(self, list.ArrayList<UInt64>& fields, Int view, mem.Slice owner) {
+        _ base = fields.get(view);
+        _ length = Int(fields.get(view + 2));
+        if (base == null_address) {
+            if (length == 0 && owner.sentinel == null) { return null; }
+            return Failure.invalid_free;
+        }
+        if (!self.current(base)) { return Failure.invalid_free; }
+        _ root = slot(base);
+        _ cell = self.cells.get(root);
+        if (fields.get(view + 1) != 0 || (base & 1) != 0 || cell.allocation != root || !cell.live
+            || cell.element != owner.element || length > cell.count) { return Failure.invalid_free; }
+        if (owner.sentinel != null && length == cell.count) { return Failure.uninitialized; }
+        _ count = if owner.sentinel == null { length } else { length + 1 };
+        if (count > self.cells.len()) { return Failure.uninitialized; }
+        for Int i in 0..count {
+            Int index! = root;
+            if (i > 0) {
+                guard self.elements.get(Element(root = root, position = i)) is .some(slot)
+                    else { return Failure.uninitialized; }
+                index = slot$.get();
+            }
+            _ item = self.cells.get(index);
+            if (!item.initialized || item.moved) { return Failure.uninitialized; }
+        }
+        return null;
+    }
+
+    public UInt64? slice_element(Self&! self, ir.Context& ctx, UInt64 base, Int position, ir.Type element) {
+        if (base == null_address) { return if position == 0 { base } else { null }; }
+        if (self.lifetime(base) != null) { return null; }
+        _ index = slot(base);
+        _ cell = self.cells.get(index);
+        // 行指针形成的视图按行步进，行本身借出的切片则投影行内元素。
+        if (cell.allocation != null && (cell.element == element
+            || aggregate.ArrayType.decode(ctx, cell.element) == null)) {
+            return self.offset(ctx, base, position);
+        }
+        return self.project(base, position, element);
+    }
+}

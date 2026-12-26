@@ -65,6 +65,28 @@ COMPILER_VERSION="$("$COMPILER_UNDER_TEST" --version | sed -n '1p')"
 
 clang_bin="$LLVM_CLANG"
 compiler_bin="$COMPILER_UNDER_TEST"
+
+check_version() {
+  local dir="$SMOKE_BUILD_DIR/version"
+  mkdir -p "$dir/bin" "$dir/empty"
+  cat > "$dir/bin/clang" <<'EOF'
+#!/bin/sh
+test "$1" = --version || exit 1
+printf 'clang version 22.1.8\r\nTarget: x86_64-unknown-linux-gnu\r\n'
+EOF
+  chmod +x "$dir/bin/clang"
+  PATH="$dir/bin" JIANG_HOST_TARGET=default-target "$compiler_bin" --version >"$dir/default"
+  grep -Fxq "jiang $EXPECTED_COMPILER_VERSION" "$dir/default"
+  grep -Fxq 'target: x86_64-unknown-linux-gnu' "$dir/default"
+  grep -Fxq 'LLVM: clang version 22.1.8' "$dir/default"
+  PATH="$dir/bin" JIANG_HOST_TARGET=wasm32-unknown-unknown "$compiler_bin" --version >"$dir/target"
+  grep -Fxq 'target: wasm32-unknown-unknown' "$dir/target"
+  PATH="$dir/empty" "$compiler_bin" --version >"$dir/missing"
+  grep -Fxq 'LLVM: unavailable' "$dir/missing"
+}
+check_version
+printf 'PASS version, target override and unavailable driver\n'
+
 host_clang_link_args=()
 sample="$SMOKE_BUILD_DIR/minimal.jiang"
 sample_ll="$SMOKE_BUILD_DIR/minimal.ll"
@@ -232,6 +254,92 @@ EOF
 check_output_delivery
 printf 'PASS output delivery\n'
 
+# mktemp 的输出必须是完整的一行。截掉没有换行的最后一个字节会误用另一个目录。
+check_temporary_paths() {
+  local dir="$SMOKE_BUILD_DIR/temporary paths"
+  local mode
+  mkdir -p "$dir/bin"
+  dir="$(cd "$dir" && pwd -P)"
+  mkdir -p "$dir/.jiang.12345678"
+  printf untouched >"$dir/.jiang.12345678/keep"
+  printf previous >"$dir/old"
+  cat >"$dir/bin/mktemp" <<'EOF'
+#!/bin/sh
+case "$REPLY_MODE" in
+  empty) exit 0 ;;
+  missing) printf '%sX' "$GUARD_DIR" ;;
+  extra) printf '%s\nwrong\n' "$GUARD_DIR" ;;
+  invalid) printf '%s!\n' "${GUARD_DIR%?}" ;;
+  failed) printf '%s\n' "$GUARD_DIR"; exit 1 ;;
+esac
+EOF
+  chmod +x "$dir/bin/mktemp"
+  for mode in empty missing extra invalid failed; do
+    if PATH="$dir/bin:$PATH" GUARD_DIR="$dir/.jiang.12345678" REPLY_MODE="$mode" \
+        "$compiler_bin" --emit-llvm -o "$dir/old" "$sample" >"$dir/$mode.log" 2>&1; then
+      echo "accepted invalid mktemp output: $mode" >&2
+      return 1
+    fi
+    grep -Fxq previous "$dir/old"
+    grep -Fxq untouched "$dir/.jiang.12345678/keep"
+  done
+  mkdir -p "$dir/work dir"
+  TMPDIR="$dir/work dir" "$compiler_bin" --emit-obj --linker "$clang_bin" -o "$dir/out.o" "$sample"
+  test -s "$dir/out.o"
+  if TMPDIR="$dir/work dir" "$compiler_bin" --linker "$dir/missing" -o "$dir/old" "$sample" >"$dir/link.log" 2>&1; then
+    return 1
+  fi
+  grep -Fxq previous "$dir/old"
+  test -z "$(find "$dir/work dir" -name '.jiang.*' -print -quit)"
+}
+check_temporary_paths
+printf 'PASS temporary paths and cleanup\n'
+
+check_language_temporary_paths() {
+  local dir="$SMOKE_BUILD_DIR/language cleanup" mode
+  mkdir -p "$dir/bin" "$dir/work dir"
+  dir="$(cd "$dir" && pwd -P)"
+  cat > "$dir/bin/clang" <<'EOF'
+#!/bin/sh
+prev=
+for arg in "$@"; do
+  if [ "$prev" = "-o" ]; then
+    case "$arg" in
+      */language)
+        printf '%s\n' "$arg" > "$DESTINATION"
+        case "$LIBRARY_MODE" in
+          compile) exit 1 ;;
+          invalid) printf 'invalid library' > "$arg"; exit 0 ;;
+        esac
+        ;;
+    esac
+  fi
+  prev="$arg"
+done
+exec "$REAL_CLANG" "$@"
+EOF
+  chmod +x "$dir/bin/clang"
+  for mode in valid compile invalid; do
+    if TMPDIR="$dir/work dir" PATH="$dir/bin:$PATH" REAL_CLANG="$clang_bin" LIBRARY_MODE="$mode" \
+        DESTINATION="$dir/$mode.path" "$compiler_bin" --check test/rebuild/run/language_calc \
+        >"$dir/$mode.log" 2>&1; then
+      test "$mode" = valid
+    else
+      test "$mode" != valid
+      if [ "$mode" = compile ]; then
+        grep -Fq lang_syntax_build_failed "$dir/$mode.log"
+      else
+        grep -Fq lang_syntax_load_failed "$dir/$mode.log"
+      fi
+    fi
+    test -s "$dir/$mode.path"
+    test ! -e "$(cat "$dir/$mode.path")"
+    test -z "$(find "$dir/work dir" -name '.jiang.*' -print -quit)"
+  done
+}
+check_language_temporary_paths
+printf 'PASS language library cleanup\n'
+
 # 记录实际交给 clang 的参数并继续执行。目标文件不消费链接选项，最终链接保留输入顺序。
 check_target_arguments() {
   local dir="$SMOKE_BUILD_DIR/target arguments"
@@ -293,7 +401,7 @@ printf 'PASS missing resources and recovery\n'
 rm -rf "$BUILD_DIR/cache"
 
 "$compiler_bin" --artifact-cache-dir "$SMOKE_BUILD_DIR/jiang-package-cache" \
-  --check "$ROOT_DIR/src/compiler/dialect/jiang"
+  --check "$ROOT_DIR/src/compiler/jiang"
 
 "$compiler_bin" --emit-llvm -o "$sample_ll" "$sample"
 test -s "$sample_ll"
@@ -463,8 +571,13 @@ test -s "$wasm_target_obj"
 assert_file_matches "$wasm_target_obj" "WebAssembly"
 
 # 无 libc 的切片、断言和重定位必须可以独立链接。安装 Wasmtime 时也执行这些对象。
-for case_name in literal_global sentinel_variant_aligned direct_ir_enum_life_slice variant_slice_alignment; do
+for case_name in literal_global sentinel_variant_aligned direct_ir_enum_life_slice variant_slice_alignment \
+    static_ref_sum static_ref_sum_packed static_ref_sum_aligned; do
   prefix="$SMOKE_BUILD_DIR/wasm_$case_name"
+  "$compiler_bin" --emit-llvm -o "$prefix.host.ll" "$ROOT_DIR/test/rebuild/run/$case_name.jiang"
+  "$LLVM_BINDIR/llvm-as" "$prefix.host.ll" -o "$prefix.host.bc"
+  "$compiler_bin" --target wasm32-unknown-unknown --emit-llvm -o "$prefix.ll" "$ROOT_DIR/test/rebuild/run/$case_name.jiang"
+  "$LLVM_BINDIR/llvm-as" "$prefix.ll" -o "$prefix.bc"
   "$compiler_bin" --target wasm32-unknown-unknown --linker "$clang_bin" --emit-obj \
     -o "$prefix.o" "$ROOT_DIR/test/rebuild/run/$case_name.jiang"
   "$LLVM_BINDIR/wasm-ld" --no-entry --export=__jiang_main "$prefix.o" -o "$prefix.wasm"

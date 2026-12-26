@@ -1,0 +1,190 @@
+#doc(module)
+    每个 LLVM 模块独立查找目标文件。编译参数在添加临时路径之前参与指纹，
+    链接参数、输出路径和安装名只影响本次链接。最终产物交付后才发布新对象。
+#end
+alias digest = import "../support/blake3.jiang";
+alias list = import "../support/list.jiang";
+alias string = import "../support/string.jiang";
+alias env = import "../system/env.jiang";
+alias fs = import "../system/fs.jiang";
+alias io = import "../system/io.jiang";
+alias process = import "../system/process.jiang";
+alias target = import "../system/target.jiang";
+import std;
+
+/// 清理前逐段检查原始参数。去掉末尾斜杠，避免 unlink 将目录链接当作目录打开。
+@life(return: path)
+public UInt8[]&? clean_root(UInt8[]& path) {
+    Int end! = path.length;
+    while end > 0 && path[end - 1] == '/' { end -= 1; }
+    if end == 0 || path[end - 1] == UInt8(92) { return null; }
+    Int start! = 0;
+    for Int i in 0..(end + 1) {
+        if i != end && path[i] != '/' && path[i] != UInt8(92) { continue; }
+        if string.equal(path[start..i], ".") || string.equal(path[start..i], "..") {
+            return null;
+        }
+        start = i + 1;
+    }
+    return path[0..end];
+}
+
+std.String fingerprint(UInt8[]& bytes) {
+    _ hash = digest.blake3_hash(bytes);
+    _ text! = std.StringBuilder();
+    text.append(hash.a, 16);
+    text.append("-");
+    text.append(hash.b, 16);
+    text.append("-");
+    text.append(hash.c, 16);
+    text.append("-");
+    text.append(hash.d, 16);
+    return text.into_string();
+}
+
+Void field(std.StringBuilder&! key, UInt8[]& value) {
+    key.append(value.length);
+    key.append(":");
+    key.append(value);
+}
+
+Bool tool(std.StringBuilder&! key, UInt8[]& executable) {
+    guard env.find_executable(executable) is .some(path) else { return false; }
+    _ resolved = try fs.canonical_path(path[..]) catch { return false; };
+    guard fs.file_metadata(resolved[..]) is .some(info) else { return false; }
+    field(key, executable);
+    field(key, resolved[..]);
+    key.append(info.size);
+    key.append("/");
+    key.append(info.modified_ns);
+    key.append(";");
+    // 驱动可能是转发脚本。保留时间戳的等长编辑也必须失效。
+    if (info.size <= 65536) {
+        guard fs.read_all(resolved[..]) is .some(contents) else { return false; }
+        field(key, fingerprint(contents[..]).bytes());
+    }
+    return true;
+}
+
+std.String receipt(UInt8[]& name, UInt8[]& data) {
+    _ text! = std.StringBuilder();
+    field(text$.mut_ref(), name);
+    text.append(fingerprint(data).bytes());
+    return text.into_string();
+}
+
+/// 单次交付持有全部待发布对象。失败时随本次构建一起丢弃。
+public struct Cache: Movable {
+    public std.Path root = std.Path("");
+    list.ArrayList<Entry> entries! = list.ArrayList<Entry>();
+
+    public Bool restore(Self&! self, UInt8[]& llvm, target.TargetInfo& machine, target.BuildOutputKind kind,
+        UInt8[]& driver, list.ArrayList<UInt8[]&>& arguments, UInt8[]& dest
+    ) {
+        _ index = self.entries.len();
+        self.entries.add(Entry());
+        return self.entries.mut_ref_at(index).restore(self.root.bytes(), llvm, machine, kind, driver, arguments, dest);
+    }
+
+    public Void stage(Self&! self, Int index, UInt8[]& path) { self.entries.mut_ref_at(index).stage(path); }
+
+    public Void publish(Self self!) {
+        if (self.root.bytes().length == 0 || !self.pending()) { return; }
+        guard fs.create_dirs(self.root.bytes()) && process.temporary_directory(self.root.bytes()) is .some(dir)
+            else { return; }
+        defer fs.remove_tree(dir.bytes());
+        while !self.entries.empty() { self.entries.remove_last().publish(self.root.bytes(), dir.bytes()); }
+    }
+
+    Bool pending(self) {
+        for ref item in self.entries.slice() {
+            if (!item.hit && item.name.bytes().length > 0) { return true; }
+        }
+        return false;
+    }
+
+    public Void report(self) {
+        Int hits! = 0;
+        Int misses! = 0;
+        Int stale! = 0;
+        for ref item in self.entries.slice() {
+            if (item.name.bytes().length == 0) { continue; }
+            if (item.hit) { hits += 1; } else { misses += 1; }
+            if (item.stale) { stale += 1; }
+        }
+        _ text! = std.StringBuilder();
+        text.append("artifact_object_hit=");
+        text.append(hits);
+        text.append(" artifact_object_miss=");
+        text.append(misses);
+        text.append(" artifact_object_stale=");
+        text.append(stale);
+        text.append("\n");
+        io.stderr().write_all(text.slice());
+    }
+}
+
+struct Entry: Movable {
+    public std.String name! = "";
+    public Bool hit! = false;
+    public Bool stale! = false;
+    UInt8[]^? pending! = null;
+
+    public Bool restore(Self&! self, UInt8[]& root, UInt8[]& llvm, target.TargetInfo& machine, target.BuildOutputKind kind,
+        UInt8[]& driver, list.ArrayList<UInt8[]&>& arguments, UInt8[]& dest
+    ) {
+        if (root.length == 0) { return false; }
+        _ key! = std.StringBuilder();
+        key.append("jiang-object-1;");
+        field(key$.mut_ref(), target.build_cache_key(machine, kind).bytes());
+        if (!tool(key$.mut_ref(), process.arguments().argument(0)[..]) || !tool(key$.mut_ref(), driver)) {
+            return false;
+        }
+        for option in ["MACOSX_DEPLOYMENT_TARGET", "SDKROOT", "DEVELOPER_DIR", "CCC_OVERRIDE_OPTIONS"] {
+            if env.get(option[..]) is .some(value) {
+                field(key$.mut_ref(), option[..]);
+                field(key$.mut_ref(), value[..]);
+            }
+        }
+        key.append(";");
+        for argument in arguments.slice() { field(key$.mut_ref(), argument); }
+        field(key$.mut_ref(), fingerprint(llvm).bytes());
+        self.name = fingerprint(key.slice());
+        _ obj = self.path(root, ".o");
+        _ record = self.path(root, ".sum");
+        self.stale = fs.exists(obj.bytes()) || fs.exists(record.bytes());
+        guard self.stale && fs.read_all(record.bytes()) is .some(saved)
+            && fs.read_all(obj.bytes()) is .some(data) && data.length > 0
+            && string.equal(saved[..], receipt(self.name.bytes(), data[..]).bytes())
+            && fs.write_all(dest, data[..]) else { return false; }
+        self.stale = false;
+        self.hit = true;
+        return true;
+    }
+
+    std.Path path(self, UInt8[]& root, UInt8[]& suffix) {
+        _ leaf! = std.StringBuilder();
+        leaf.append(self.name.bytes());
+        leaf.append(suffix);
+        return std.path.join(root, leaf.slice());
+    }
+
+    public Void stage(Self&! self, UInt8[]& object_path) {
+        if (self.name.bytes().length != 0 && !self.hit) { self.pending = fs.read_all(object_path); }
+    }
+
+    public Void publish(Self self!, UInt8[]& root, UInt8[]& dir) {
+        if (self.hit || self.name.bytes().length == 0) { return; }
+        _ destination = self.path(root, ".o");
+        _ checksum = self.path(root, ".sum");
+        guard self.pending$.move() is .some(data) && data.length > 0 else { return; }
+        _ obj = std.path.join(dir, "module.o");
+        _ record = std.path.join(dir, "module.sum");
+        _ check = receipt(self.name.bytes(), data[..]);
+        if (!fs.write_all(obj.bytes(), data[..]) || !fs.write_all(record.bytes(), check.bytes())) { return; }
+        // 读取时同时核对键和内容，交错写入或进程中断最多导致重新编译。
+        if (fs.atomic_replace(obj.bytes(), destination.bytes())) {
+            fs.atomic_replace(record.bytes(), checksum.bytes());
+        }
+    }
+}

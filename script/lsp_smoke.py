@@ -159,6 +159,37 @@ def check_package_documents(binary, directory):
     }, definition
 
 
+def check_broken_package(binary, directory):
+    root = Path(directory) / "broken_root"
+    root.mkdir()
+    (root / "package.jiang").write_text('#package { name = "broken"; root = "main.jiang"; }\n', encoding="utf-8")
+    (root / "main.jiang").write_text('Int main() {\n', encoding="utf-8")
+    uri = (root / "orphan.jiang").as_uri()
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}},
+        {"jsonrpc": "2.0", "method": "textDocument/didOpen",
+         "params": {"textDocument": {"uri": uri, "languageId": "jiang", "version": 1,
+                                     "text": "Int orphan() { missing }\n"}}},
+        {"jsonrpc": "2.0", "method": "textDocument/didChange",
+         "params": {"textDocument": {"uri": uri, "version": 2},
+                    "contentChanges": [{"text": "Int orphan() { 1 }\n"}]}},
+        {"jsonrpc": "2.0", "id": 2, "method": "textDocument/definition",
+         "params": {"textDocument": {"uri": uri}, "position": {"line": 0, "character": 5}}},
+        {"jsonrpc": "2.0", "id": 3, "method": "shutdown"},
+        {"jsonrpc": "2.0", "method": "exit"},
+    ]
+    process = subprocess.run([binary, "lsp"], input=b"".join(map(frame, messages)),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, check=False)
+    assert process.returncode == 0 and not process.stderr, process.stderr.decode()
+    items = responses(process.stdout)
+    diagnostics = [item["params"] for item in items if item.get("method") == "textDocument/publishDiagnostics"]
+    assert [(item["uri"], item["version"]) for item in diagnostics] == [(uri, 1), (uri, 2)], diagnostics
+    assert [item["code"] for item in diagnostics[0]["diagnostics"]] == ["unresolved_value"], diagnostics
+    assert diagnostics[0]["diagnostics"][0]["range"]["start"] == {"line": 0, "character": 15}, diagnostics
+    assert diagnostics[1]["diagnostics"] == [], diagnostics
+    assert next(item["result"] for item in items if item.get("id") == 2)["uri"] == uri
+
+
 def check_semantics(binary, directory):
     root = Path(directory)
     helper = root / "semantic helper.jiang"
@@ -819,6 +850,46 @@ def check_directory_modules(binary, directory):
     assert implementation_diagnostics[0]["diagnostics"] and not implementation_diagnostics[1]["diagnostics"]
 
 
+def check_method_definitions(binary, directory):
+    """同名方法由实际接收者类型选择，点号前的名字仍跳转到局部声明。"""
+    uri = (Path(directory) / "method definitions.jiang").as_uri()
+    text = """struct User { Int score(self) { 1 } }
+struct Admin { Int score(self) { 2 } }
+Int main() {
+    User user = User();
+    Admin admin = Admin();
+    return user.score() + admin.score();
+}
+"""
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}},
+        {"jsonrpc": "2.0", "method": "initialized", "params": {}},
+        {"jsonrpc": "2.0", "method": "textDocument/didOpen",
+         "params": {"textDocument": {"uri": uri, "languageId": "jiang", "version": 1, "text": text}}},
+    ]
+    lines = text.splitlines()
+    expected = {}
+    for identifier, (reference, name, target) in enumerate([
+        ("user.score", "score", 0), ("admin.score", "score", 1), ("user.score", "user", 3),
+    ], start=2):
+        column = lines[5].index(reference) + reference.index(name) + 1
+        messages.append({"jsonrpc": "2.0", "id": identifier, "method": "textDocument/definition",
+                         "params": {"textDocument": {"uri": uri}, "position": {"line": 5, "character": column}}})
+        start = lines[target].index(name)
+        expected[identifier] = {"uri": uri, "range": {
+            "start": {"line": target, "character": start},
+            "end": {"line": target, "character": start + len(name)},
+        }}
+    messages.extend([{"jsonrpc": "2.0", "id": 5, "method": "shutdown"},
+                     {"jsonrpc": "2.0", "method": "exit"}])
+    process = subprocess.run([binary, "lsp"], input=b"".join(map(frame, messages)),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120, check=True)
+    assert not process.stderr, process.stderr.decode()
+    by_id = {item["id"]: item for item in responses(process.stdout) if "id" in item}
+    for identifier, target in expected.items():
+        assert by_id[identifier]["result"] == target, by_id[identifier]
+
+
 def check_compiler_source_definitions(binary):
     root = Path(__file__).resolve().parent.parent
     path = root / "src/compiler/diagnostic/reporter.jiang"
@@ -1178,9 +1249,11 @@ def main():
         assert items[6] == {"jsonrpc": "2.0", "id": 2, "result": None}
         check_overlay_restore(binary, directory)
         check_package_documents(binary, directory)
+        check_broken_package(binary, directory)
         check_semantics(binary, directory)
         check_import_file_definitions(binary, directory)
         check_directory_modules(binary, directory)
+        check_method_definitions(binary, directory)
         check_compiler_source_definitions(binary)
         check_definition_reuse(binary, directory)
         check_completion(binary, directory)

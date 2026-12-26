@@ -1,0 +1,325 @@
+#doc(module)
+    按编辑计划转换变化项。目标槽位决定最终发布位置，读取处验证尚未更新的依赖。
+#end
+import ir;
+alias jiang = import "../definitions.jiang";
+alias diagnostic = import "../../diagnostic.jiang";
+alias list = import "../../support/list.jiang";
+alias checked_ir = import "./bodies.jiang";
+alias convert = import "../conversion/context.jiang";
+alias map = import "../../support/map.jiang";
+alias tasks = import "./tasks.jiang";
+
+/// 请求表负责失效传播。这里仅保留编辑期间的调度顺序、复核快照和待补槽位。
+public struct Changes: Movable {
+    // 只保存请求表撤回的定义。末端是当前输入中最早需要验证的声明。
+    list.ArrayList<checked_ir.Edit> expired! = list.ArrayList<checked_ir.Edit>();
+    map.WyHashMap<Int, ir.Withdrawn> readers! = map.WyHashMap<Int, ir.Withdrawn>();
+    // 已预留但尚未补齐的定义，下次编辑仍须处理。
+    public list.ArrayList<checked_ir.Edit> pending! = list.ArrayList<checked_ir.Edit>();
+
+    public Bool withdrawn(self, ir.Attribute key) { return self.readers.has(key.index); }
+
+    public Bool settled(self) { return self.expired.empty() && self.readers.empty(); }
+}
+
+/// 先撤回将被替换的定义，再允许同批读取者进入转换。等待期间不持有定义的写权限。
+public async Bool begin_revision(
+    checked_ir.Definitions&! output, convert.Context& p, jiang.signatures.Index& requests, checked_ir.Edit[]& edits,
+    ir.Symbol[]&? syntax_changes = null
+) {
+    _ changed! = list.ArrayList<ir.Attribute>();
+    if syntax_changes is .some(symbols) {
+        for symbol in symbols { changed.add(p.resolution.ops.syntax_key(p.ctx$.ref(), symbol)); }
+    }
+    {
+        _ batch! = output.exclusive();
+        if (!batch.value().reserve(p, requests, edits, changed$.mut_ref())) { return false; }
+    }
+    if (!output.validate_constraints(p) || !invalidate_checks(output, p, requests, changed.slice())) { return false; }
+    // 预留阶段先确认可读取的布局。提交阶段由 validate_definitions 在处理完失效读者后统一复核。
+    return changed.empty() || !output.changes.readers.empty() || output.validate_inputs(p, requests);
+}
+
+/// 失效键仍关闭时同步撤回声明图中的签名。同批候选随后可以按需请求新类型。
+async Bool invalidate_checks(
+    checked_ir.Definitions&! output, convert.Context& p, jiang.signatures.Index& requests, ir.Attribute[]& changed
+) {
+    if (changed.length == 0) { return true; }
+    _ ctx = p.ctx$.ref();
+    _ ops = p.resolution.ops;
+    _ signatures! = list.ArrayList<ir.Symbol>();
+    _ expired! = list.ArrayList<ir.Symbol>();
+    _ prior! = list.ArrayList<ir.Withdrawn>();
+    Bool ready! = true;
+    if !p.ctx.shared.update(changed, { published => true }, {
+        [ctx, ops, p, requests, ref! signatures, ref! expired, ref! ready] keys =>
+        for key in keys {
+            if ops.signature_symbol(ctx, key) is .some(signature) { signatures.add(signature); continue; }
+            if ops.body_symbol(ctx, key) is .some(symbol) { expired.add(symbol); }
+        }
+        if (!signatures.empty()) {
+            ready$.set(requests.reopen_signatures(ctx, p.resolution$.ref(), signatures.slice()));
+        }
+    }, prior$.mut_ref()) { return false; }
+    if (!ready) { return false; }
+    // 签名自身不要求加载正文。已经装入的定义必须随签名失效，直接修改项已在关闭前移出。
+    if !signatures.empty() && !output.access<Bool>({ [ctx, ref signatures] data =>
+        data.results.withdrawn(ctx.shared$.ref(), signatures.slice())
+    }) { return false; }
+    while !prior.empty() {
+        _ row = prior.remove_last();
+        output.changes.readers.set(row.result.key().index, row);
+    }
+    Bool compact! = false;
+    for symbol in expired.slice() {
+        guard requests.symbols_view().header(symbol) is .some(header) else {
+            // 先行提交的局部初值没有独立声明槽，下一次由所属正文重新产生。
+            _ key = ops.body_key(ctx, symbol);
+            if (!output.remove_initializer(ctx, key, symbol)) { return false; }
+            output.changes.readers.remove(key.index);
+            compact = true;
+            continue;
+        }
+        output.changes.expired.add(checked_ir.Edit(input = header.input, symbol = symbol));
+    }
+    if (compact) { output.access<Void>({ data => data.compact_regions(); }); }
+    if output.calls.version is .some(read) && !p.ctx.shared.current(read) {
+        output.calls.version = null;
+        output.needs_constraints = true;
+    }
+    return true;
+}
+
+/// 所有候选和已有读取者完成所有权检查后，提交本轮依赖。
+public async checked_ir.Revision finish_revision(
+    checked_ir.Definitions&! output, convert.Context& p, jiang.signatures.Index& requests,
+    diagnostic.DiagnosticStore&! diagnostics, list.ArrayList<checked_ir.Edit>&! edits
+) {
+    _ changed! = list.ArrayList<ir.Attribute>();
+    {
+        _ batch! = output.exclusive();
+        batch.value().include_requests(edits);
+        _ local! = diagnostic.DiagnosticStore();
+        if (!batch.value().review_changes(p, requests, edits.slice(), changed$.mut_ref(),
+            local$.mut_ref())) {
+            if (!local.empty()) {
+                diagnostics.append(local);
+                return .failed;
+            }
+            return .rebuild;
+        }
+    }
+    if (!invalidate_checks(output, p, requests, changed.slice())) { return .rebuild; }
+    return .installed(edits.len());
+}
+
+/// 已通过预检的声明按输入顺序检查。上次所有权检查失败的空位也会重新进入批次。
+public async checked_ir.Revision refresh_bodies(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions&! functions, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics
+) {
+    _ changed! = list.ArrayList<checked_ir.Edit>();
+    if (functions.prepare_slots(p, requests, pass.syntax, input, changed$.mut_ref()) == null) { return .rebuild; }
+    // 槽位只覆盖函数和初值。每轮单独检查其余声明，避免将别名依赖扩大到整个模块。
+    for Int slot in 0..input.file_count() {
+        for ordinal in input.file_at(slot).other_declarations.slice() {
+            _ index = input.first(slot) + ordinal;
+            _ item = input.ref_at(index);
+            _ kind = item.name(item.root());
+            if (kind == pass.syntax.function || kind == pass.syntax.global_binding) { continue; }
+            _ checked = tasks.convert_batch(p, pass, input, functions, requests, diagnostics,
+                index, index + 1, signature_only = true);
+            if (checked != .submitted) { return .failed; }
+        }
+    }
+    return convert_batch(p, pass, input, functions, requests, diagnostics, changed$.mut_ref());
+}
+
+/// 稀疏编辑与独立正文复用相同的转换和提交。证明的间接读取者与新正文共同等待。
+public async checked_ir.Revision convert_batch(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions&! output, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
+    list.ArrayList<checked_ir.Edit>&! edits
+) {
+    Int total! = 0;
+    while !edits.empty() {
+        _ before = diagnostics.len();
+        _ replacing = output.access<Bool>({ data => data.replacing() });
+        _ result = convert_ready(p, pass, input, output, requests, diagnostics, edits, replacing, before);
+        if (replacing && !output.validate_constraints(p)) { return .rebuild; }
+        guard result is .installed(count) else {
+            if (!replacing || !(result is .failed)) { return result; }
+            {
+                _ access! = output.exclusive();
+                if (!access.value().discard_candidates(edits)) {
+                    diagnostics.truncate(before);
+                    return .rebuild;
+                }
+            }
+            if (output.changes.expired.empty()) { return .failed; }
+            // 已确定根因。只为失效定义预留重试位置，不在本轮重跑失败项。
+            output.changes.readers.clear();
+            if validate_definitions(p, pass, input, output, requests, edits, diagnostics) {
+                return .failed;
+            }
+            diagnostics.truncate(before);
+            return .rebuild;
+        }
+        total += count;
+        if (!replacing) { break; }
+        edits.clear();
+        if (!validate_definitions(p, pass, input, output, requests, edits, diagnostics)) { return .rebuild; }
+        _ access! = output.exclusive();
+        if (diagnostics.len() != before) {
+            if (access.value().discard_candidates(edits)) { return .failed; }
+            diagnostics.truncate(before);
+            return .rebuild;
+        }
+        access.value().include_requests(edits);
+    }
+    return .installed(total);
+}
+
+async checked_ir.Revision convert_ready(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions&! output, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
+    list.ArrayList<checked_ir.Edit>&! edits, Bool replacing, Int before
+) {
+    if (replacing && !output.queue_proofs(p, edits.slice())) { return .rebuild; }
+    _ batches! = checked_ir.Batches(edits.len() > 1);
+    Int cursor! = 0;
+    while cursor < edits.len() {
+        _ first = edits.get(cursor).input;
+        Int end! = first + 1;
+        cursor += 1;
+        // 稀疏编辑没有相邻项时不需要查批次边界或收集同名链接声明。
+        if cursor < edits.len() && edits.get(cursor).input == end
+            && batches.begin(p, requests, pass.syntax, input, first) {
+            while cursor < edits.len() && end < batches.end && edits.get(cursor).input == end {
+                cursor += 1;
+                end += 1;
+            }
+        }
+        _ result = tasks.convert_batch(p, pass, input, output, requests, diagnostics, first, end);
+        if (result == .rebuild) { return .rebuild; }
+        if (result == .failed) { return .failed; }
+    }
+    if (diagnostics.len() != before) { return .failed; }
+    if (replacing) {
+        checked_ir.Work check! = .ownership(null);
+        _ result = tasks.complete(p, pass, input, output, requests, diagnostics, check$.mut_ref());
+        if (diagnostics.len() != before) { return .failed; }
+        if (result != .submitted) { return .rebuild; }
+        return finish_revision(output, p, requests, diagnostics, edits);
+    }
+    // 直接安装不运行联合求解。出现未决证明或实例复核时必须回到完整检查。
+    if !output.access<Bool>({ [p, requests] data =>
+        data.independent() && data.results.order_regions(p, requests)
+    }) { return .rebuild; }
+    return .installed(edits.len());
+}
+
+/// 跳过已撤回的直接编辑和已由其他请求补齐的定义。保留下一项供本轮验证。
+checked_ir.Edit? next_expired(checked_ir.Definitions&! output, ir.Context& ctx) {
+    while !output.changes.expired.empty() {
+        _ edit = output.changes.expired.last_value();
+        if (output.outdated(ctx, edit.symbol)) { return edit; }
+        output.changes.expired.remove_last();
+    }
+    return null;
+}
+
+enum Validation: Copyable { current, changed, waiting, failed }
+
+/// 布局和外部规则遇到占槽的旧正文时，只复核撤回时保存的读取。变值后由原请求装入新正文。
+public async checked_ir.Submission validate_dependency(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions& functions, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
+    ir.Symbol symbol, ir.RequestAttempt? parent, tasks.Pending&? queued
+) {
+    _ key = p.resolution.ops.body_key(p.ctx$.ref(), symbol);
+    guard functions.changes.readers.get(key.index) is .some(row) else { return .failed; }
+    _ status = validate_reader(p, pass, input, functions, requests, diagnostics, symbol, row, true, parent, queued);
+    if (status == .current) { return .submitted; }
+    if (status == .failed && !diagnostics.empty()) { return .failed; }
+    if status != .changed || !functions.access<Bool>({ [p, requests, symbol, row] data =>
+        data.replace_dependency(p, requests, symbol, row.result)
+    }) { return .rebuild; }
+    return .submitted;
+}
+
+/// 直接遍历与求值闭包只使用已撤回的实际输入。等待期间不持有发布表写权限。
+async Validation validate_reader(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions& output, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
+    ir.Symbol symbol, ir.Withdrawn& row, Bool produce, ir.RequestAttempt? parent = null,
+    tasks.Pending&? queued = null
+) {
+    _ ctx = p.ctx$.ref();
+    _ ops = p.resolution.ops;
+    _ inputs! = list.ArrayList<ir.RequestObservation>(row.inputs.len());
+    for old in row.inputs.slice() {
+        _ fresh = ctx.shared.read(old.key());
+        if fresh is .some(read) && read.same_version(old) { inputs.add(read); continue; }
+        if ops.signature_symbol(ctx, old.key()) is .some(target) {
+            guard requests.symbols_view().header(target) is .some(header) && header.input >= 0
+                && header.input < input.len() else { return .changed; }
+        } else if (ops.layout_symbol(ctx, old.key()) == null) { return .changed; }
+        if (fresh == null) {
+            if (!produce) { return .waiting; }
+            _ before = inputs.len();
+            _ result = tasks.request_input(p, pass, input, output, requests, diagnostics, old.key(), inputs$.mut_ref(),
+                parent, queued);
+            if result is .missing { return .changed; }
+            guard result is .ready(_) && inputs.len() == before + 1 else { return .failed; }
+            if (inputs.last_value().value != old.value) { return .changed; }
+        } else {
+            guard fresh is .some(read) && read.value == old.value else { return .changed; }
+            inputs.add(read);
+        }
+    }
+    return if output.revalidate(p, symbol, row.result, inputs.slice()) { .current } else { .failed };
+}
+
+/// 逐项验证上一版定义的实际读取。签名和布局可以比较语义值，其他过期输入要求重做正文。
+public async Bool validate_definitions(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions&! output, jiang.signatures.Index& requests, list.ArrayList<checked_ir.Edit>&! edits,
+    diagnostic.DiagnosticStore&! diagnostics
+) {
+    if (output.changes.expired.empty()) { return output.changes.readers.empty() && output.validate_inputs(p, requests); }
+    _ ctx = p.ctx$.ref();
+    _ ops = p.resolution.ops;
+    _ start = edits.len();
+    _ local! = diagnostic.DiagnosticStore();
+    while next_expired(output, ctx) is .some(edit) {
+        if (edit.input < 0) { return false; }
+        _ symbol = edit.symbol;
+        _ key = ops.body_key(ctx, symbol);
+        if (ctx.shared.read(key) != null) { return false; }
+        Validation status = if output.changes.readers.get(key.index) is .some(row) {
+            validate_reader(p, pass, input, output, requests, local$.mut_ref(), symbol, row, edits.len() == start)
+        } else { .changed };
+        if (status == .waiting) { break; }
+        output.changes.expired.remove_last();
+        if (status == .current) { continue; }
+        if (status == .failed && local.empty()) { return false; }
+        // 根因已确定，本轮只为其余失效定义保留空位。修复后按普通请求重试。
+        if (!local.empty()) { output.changes.readers.clear(); }
+        edits.add(edit);
+    }
+    if (edits.len() != start) {
+        // 待重试项已无正文，next_expired 只返回仍有旧版本的定义。reserve 复核槽位和总数。
+        checked_ir.order_edits(edits);
+        if !output.access<Bool>({ [p, requests, edits] data =>
+            _ changed! = list.ArrayList<ir.Attribute>();
+            data.reserve(p, requests, edits.slice(), changed$.mut_ref()) && changed.empty()
+        }) { return false; }
+    }
+    if (!output.changes.expired.empty()) { return true; }
+    output.changes.readers.clear();
+    if (!output.validate_inputs(p, requests)) { return false; }
+    if (!local.empty()) { diagnostics.append(local); }
+    return true;
+}

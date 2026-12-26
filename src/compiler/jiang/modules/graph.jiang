@@ -1,0 +1,937 @@
+#doc(module)
+    以规范化清单路径标识包。深度优先检查所有依赖，源码仅沿实际导入边加载。
+#end
+
+import std;
+import build;
+alias env = import "../../system/env.jiang";
+alias process = import "../../system/process.jiang";
+import ir;
+alias jiang = import "../definitions.jiang";
+alias source = import "../../source.jiang";
+alias list = import "../../support/list.jiang";
+alias map = import "../../support/map.jiang";
+alias string = import "../../support/string.jiang";
+alias fs = import "../../system/fs.jiang";
+alias diagnostic = import "../../diagnostic.jiang";
+alias problems = import "../diagnostics.jiang";
+alias package_syntax = import "../syntax/manifest/manifest.jiang";
+alias compilation = import "../compile.jiang";
+alias language = import "../syntax/extensions.jiang";
+alias build_lang = import "./extensions.jiang";
+alias interner = import "../../lexical/interner.jiang";
+alias parser = import "../syntax/parse.jiang";
+
+/// 目录的同名源码可能没有清单标记。探测结果只回答此处是否构成包边界。
+public ir.Attribute header_key(ir.Context& ctx, source.SourceId file) {
+    ir.Parameter[1] args = [.integer(file.index)];
+    return ctx.attribute(jiang.dialect(ctx), "input.manifest_header", args[..]);
+}
+
+/// 导入路径自带包名或相对路径的种类。声明偏移和别名不影响同一来源文件的查找。
+public ir.Attribute import_key(ir.Context& ctx, source.SourceId file, ir.Attribute path) {
+    ir.Parameter[2] args = [.integer(file.index), .attribute(path)];
+    return ctx.attribute(jiang.dialect(ctx), "input.import_target", args[..]);
+}
+
+ir.Attribute import_file(ir.Context& ctx, source.SourceId file) {
+    ir.Parameter[1] args = [.integer(file.index)];
+    return ctx.attribute(jiang.dialect(ctx), "input.import_file", args[..]);
+}
+
+/// 源文件版本无法证明同一导入路径仍指向该文件，保留清单实际走过的相对路径。
+struct ManifestImport: Movable {
+    std.path.Path path;
+    source.SourceId target;
+    ir.Location site;
+}
+
+struct CheckedManifest: Movable {
+    list.ArrayList<ManifestImport> paths!;
+    Bool release;
+    ir.RequestObservation parsed;
+    jiang.package_info.Info info;
+}
+
+struct Package: Movable {
+    std.path.Path manifest;
+    source.SourceId root;
+    source.SourceId file;
+    map.WyHashMap<Int, Int> targets! = map.WyHashMap<Int, Int>();
+    Int cursor! = 0;
+    Bool ready! = false;
+}
+
+/// 工具链来源决定空扩展权限和核心扩展的可见性，显式和隐式导入共享同一判定。
+public enum Library: Copyable { none, ordinary, primitives, coroutine, atomic }
+
+public struct Graph: Movable {
+    map.WyHashMap<Int, list.ArrayList<language.Binding>> aliases!
+        = map.WyHashMap<Int, list.ArrayList<language.Binding>>();
+    map.WyHashMap<Int, language.Loaded> plugins! = map.WyHashMap<Int, language.Loaded>();
+    interner.SymbolStore? symbols! = null;
+    list.ArrayList<Package> packages! = list.ArrayList<Package>();
+    map.WyHashMap<Int, Int> by_manifest! = map.WyHashMap<Int, Int>();
+    map.WyHashMap<Int, Int> owners! = map.WyHashMap<Int, Int>();
+
+    map.WyHashMap<Int, CheckedManifest> checked! = map.WyHashMap<Int, CheckedManifest>();
+    Bool editing! = false;
+    public list.ArrayList<(ir.Attribute, source.SourceId, Bool)> builtins!
+        = list.ArrayList<(ir.Attribute, source.SourceId, Bool)>();
+    public Bool release! = false;
+    public build.TargetInfo machine = build.target;
+
+    list.ArrayList<ManifestImport> paths! = list.ArrayList<ManifestImport>();
+    // 尚未完成配置的祖先不能经目录导入再次请求自己。
+    list.ArrayList<Int> configuring! = list.ArrayList<Int>();
+    // 只索引本轮已经探测的请求。磁盘和链接必须每轮重新确认，值由读取凭据提供。
+    map.WyHashMap<Int, Int> probes! = map.WyHashMap<Int, Int>();
+    // 词法父目录跨轮稳定。实际走过的边界和加载的清单随本轮文件组发布。
+    map.WyHashMap<Int, source.SourceId> parents! = map.WyHashMap<Int, source.SourceId>();
+    list.ArrayList<ir.RequestObservation> reads! = list.ArrayList<ir.RequestObservation>();
+
+    // 完整引入的协议与扩展提供泛型派发的候选实现，也属于检查入口。
+    list.ArrayList<Int> roots! = list.ArrayList<Int>();
+    // 仅记录由工具链解析的入口。清单里的同名依赖仍属于用户源码。
+    public map.WyHashMap<Int, Bool> libraries! = map.WyHashMap<Int, Bool>();
+
+    /// 路径、目录边界和依赖边只在本轮有效。通过检查的字段仅依赖同一会话中的清单版本。
+    public async Void begin_generation(Self&! self, ir.Context& ctx) {
+        self.aliases.clear();
+        self.editing = true;
+        self.refresh_plugins(ctx);
+        self.probes.clear();
+        self.reads.clear();
+        self.packages.clear();
+        self.by_manifest.clear();
+        self.owners.clear();
+        self.roots.clear();
+        self.libraries.clear();
+    }
+
+    Void record(Self&! self, ir.Attribute key, ir.RequestObservation read) {
+        self.probes.set(key.index, self.reads.len());
+        self.reads.add(read);
+    }
+
+    ir.RequestObservation? probed(self, ir.Context& ctx, ir.Attribute key) {
+        guard self.probes.get(key.index) is .some(slot) else { return null; }
+        _ read = self.reads.get(slot$.get());
+        return if ctx.shared.current(read) { read } else { null };
+    }
+
+    public Void include(Self&! self, source.SourceId file) { self.roots.add(file.index); }
+
+    public ir.RequestObservation[]& inputs(self) { return self.reads.slice(); }
+
+    /// 交付后由已接受的文件组持有读取清单。下一轮探测复用上一轮的存储。
+    public Void accept(Self&! self, list.ArrayList<ir.RequestObservation>&! prior) {
+        self.probes.clear();
+        prior.clear();
+        _ reads = self.reads.take();
+        self.reads = prior.take();
+        prior$.set(reads);
+    }
+
+    /// 清单解析和边界探测直接读取源码版本。导入目标本身是输入，没有需要复核的上游。
+    public Bool collect_versions(
+        ir.Context& ctx, ir.SourceManager& files, ir.RequestObservation[]& reads,
+        list.ArrayList<(source.SourceId, Int?)>&! versions
+    ) {
+        _ inputs! = list.ArrayList<ir.RequestObservation>();
+        for read in reads {
+            if (!ctx.shared.read_inputs(read, inputs$.mut_ref())) { return false; }
+            for input in inputs.slice() {
+                guard ctx.arguments(input.key())[0] is .integer(id) else { return false; }
+                _ file = source.SourceId(id);
+                Int? revision = if files.current_file(file) { files.revision(file) } else { null };
+                if (input.value != parser.source_version(ctx, id, revision)) { return false; }
+                versions.add((file, revision));
+            }
+        }
+        return true;
+    }
+
+    public Bool has_plugins(self) { return !self.plugins.empty(); }
+
+    public Int[]& included(self) { return self.roots.slice(); }
+
+    /// 清单和源码共享本轮读取规则。编辑器覆盖和同轮已加载的内容由 SourceManager 复用。
+    public Bool read_source(self, ir.SourceManager& files, source.SourceId file) {
+        if (!self.editing) { return files.ensure_source(file); }
+        guard files.entry(file).key is .file(path) else { return files.has_source(file); }
+        _ name = std.path.normalize(path);
+        return files.load_path(name.bytes()) == file;
+    }
+
+    /// 缺失和读取失败都要撤回旧文件的解析及其读取者。只有确定不存在时才提供缺失版本。
+    async Void unavailable(ir.Context& ctx, ir.SourceManager& files, source.SourceId file) {
+        if (!files.has_overlay(file) && !fs.file_exists(files.entry(file).name())) {
+            parser.source_input(ctx, files, file, null);
+            return;
+        }
+        ir.Attribute[1] changed = [parser.source_key(ctx, file.index)];
+        ctx.shared.update(changed[..], { => true });
+    }
+
+    /// 清单头与求值结果都在确认修订后发布，唤醒回调可安全地再次读取或编辑源码。
+    ir.RequestObservation? publish_manifest(
+        ir.Context& ctx, ir.SourceManager& files, source.SourceId file, Int? revision, ir.RequestProduction&! lease,
+        ir.Attribute value
+    ) {
+        _ after! = ir.RequestNotifications();
+        ir.RequestObservation? result! = null;
+        _ versions! = list.ArrayList<(source.SourceId, Int?)>();
+        versions.add((file, revision));
+        for read in lease.dependencies() {
+            guard ctx.arguments(read.key())[0] is .integer(id) else { return null; }
+            if (id == file.index) { continue; }
+            _ dep = source.SourceId(id);
+            _ expected = files.loaded_revision(dep);
+            if (read.value != parser.source_version(ctx, id, expected)) { return null; }
+            versions.add((dep, expected));
+        }
+        files.if_loaded_revisions(versions.slice(), { [lease, value, ref! after, ref! result] =>
+            result$.set(lease.publish(value, after$.mut_ref()));
+        });
+        after.send();
+        if (files.loaded_revision(file) != revision) { return null; }
+        return result;
+    }
+
+    package_syntax.Manifest? header(self, ir.Context& ctx, Int file) {
+        _ key = header_key(ctx, source.SourceId(file));
+        guard self.probed(ctx, key) is .some(read) else { return null; }
+        // 完整清单已经求出类型，无需再从文件头推断。
+        if (read.key() != key) {
+            _ kind = self.checked.get(file)$.some().info.kind;
+            return if string.equal(ctx.attribute_name(kind), "module") { package_syntax.Manifest.module } else { package_syntax.Manifest.package };
+        }
+        return if read.value == key { package_syntax.Manifest.package }
+            else if read.value == jiang.spelling(ctx, "directory_module") { package_syntax.Manifest.module } else { package_syntax.Manifest.absent };
+    }
+
+    /// 同一轮只探测一次目录。读不到已有清单时不可越过该边界。
+    async package_syntax.Manifest? manifest_header(
+        Self&! self, ir.Context& ctx, ir.SourceManager& files, source.SourceId file
+    ) {
+        if self.header(ctx, file.index) is .some(kind) { return kind; }
+        _ exists = files.has_overlay(file) || fs.file_exists(files.entry(file).name());
+        if (!exists) { files.invalidate_disk(file); }
+        if (exists && !self.read_source(files, file)) {
+            Self.unavailable(ctx, files, file);
+            return null;
+        }
+        _ key = header_key(ctx, file);
+        ir.RequestObservation? result! = null;
+        while !(result$.ref() is .some(_)) {
+            _ revision = files.loaded_revision(file);
+            guard parser.source_input(ctx, files, file, revision) is .some(input) else { continue; }
+            _ claim = ctx.shared.request(key);
+            if claim is .produce(ticket) {
+                _ lease! = ir.RequestProduction(manager = ctx.shared$.ref(), ticket = ticket);
+                package_syntax.Manifest header;
+                if revision is .some(version) {
+                    guard files.read<package_syntax.Manifest>(file, version,
+                        { [file] bytes => package_syntax.manifest_kind(file, bytes) }) is .some(kind)
+                        else { continue; }
+                    header = kind;
+                } else { header = .absent; }
+                _ value = switch header {
+                    .absent => jiang.spelling(ctx, "no_manifest"),
+                    .module => jiang.spelling(ctx, "directory_module"),
+                    .package => key,
+                };
+                if (!lease.observe(input)) { continue; }
+                result = Self.publish_manifest(ctx, files, file, revision, lease$.mut_ref(), value);
+            } else if claim is .ready(_) && ctx.shared.read(key) is .some(read) && ctx.shared.current(input) {
+                result = read;
+            }
+            if (files.loaded_revision(file) != revision || !ctx.shared.current(input)) { result = null; }
+        }
+        _ read = result$.some();
+        self.record(key, read);
+        return self.header(ctx, file.index);
+    }
+
+    async Int? boundary(Self&! self, ir.Context& ctx, ir.SourceManager& files, UInt8[]& path) {
+        UInt8[]& dir! = std.path.dirname(path);
+        if (dir.length == 0) { return null; }
+        _ config = std.path.join(dir, "package.jiang");
+        _ file! = files.reserve_path(config.bytes());
+        while dir.length > 0 {
+            if (self.manifest_header(ctx, files, file) != package_syntax.Manifest.absent) { return file.index; }
+            if (dir.length == 1) { break; }
+            dir = std.path.dirname(dir);
+            if (dir.length == 0) { break; }
+            if self.parents.get(file.index) is .some(parent) {
+                file = parent$.get();
+            } else {
+                _ next = std.path.join(dir, "package.jiang");
+                _ parent = files.reserve_path(next.bytes());
+                self.parents.set(file.index, parent);
+                file = parent;
+            }
+        }
+        return null;
+    }
+
+    /// 配置可读取辅助函数和其他模块。刷新时先同步上轮实际读取的源码，再复用包信息。
+    async Bool reusable(self, ir.Context& ctx, ir.SourceManager& files, CheckedManifest& prior) {
+        if (prior.release != self.release) { return false; }
+        for Int i in 0..prior.paths.len() {
+            _ edge = prior.paths.ref_at(i);
+            guard Self.source_path(files, edge.path.bytes()) is .some(actual)
+                && files.find(.file(actual.bytes())) == edge.target else { return false; }
+        }
+        _ reads! = list.ArrayList<ir.RequestObservation>();
+        if (!ctx.shared.read_inputs(prior.parsed, reads$.mut_ref())) { return false; }
+        return self.refresh_sources(ctx, files, reads.slice()) && ctx.shared.current(prior.parsed);
+    }
+
+    /// 先同步上轮读过的宿主文件。即使已发现变化，也要让其他读取者收到各自的失效通知。
+    async Bool refresh_sources(self, ir.Context& ctx, ir.SourceManager& files, ir.RequestObservation[]& reads) {
+        Bool valid! = true;
+        for read in reads {
+            guard ctx.arguments(read.key())[0] is .integer(id) else { return false; }
+            _ file = source.SourceId(id);
+            if (!self.read_source(files, file)) { Self.unavailable(ctx, files, file); }
+            else if (parser.source_input(ctx, files, file, files.revision(file)) == null) { valid = false; }
+            if (!ctx.shared.current(read)) { valid = false; }
+        }
+        return valid;
+    }
+
+    @life()
+    async Int? discover(
+        Self&! self, ir.Context& ctx, jiang.FunctionOps ops, ir.SourceManager& files,
+        source.SourceId file, ir.Location site, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        if self.by_manifest.get(file.index) is .some(known) {
+            _ id = known$.get();
+            if (self.packages.ref_at(id).ready) { return id; }
+            problems.report(diagnostics, site, "package_dependency_cycle", "package dependency cycle");
+            return null;
+        }
+        if (!self.read_source(files, file)) {
+            Self.unavailable(ctx, files, file);
+            problems.report(diagnostics, site, "package_configuration_missing", "cannot read package.jiang");
+            return null;
+        }
+        _ loc = ir.Location(source = file.index, start = 0, length = 0);
+        if self.checked.get(file.index) is .some(prior)
+            && !self.reusable(ctx, files, prior) {
+            self.checked.remove(file.index);
+        }
+        if (!self.checked.has(file.index)) {
+            for ancestor in self.configuring.slice() {
+                if (ancestor != file.index) { continue; }
+                problems.report(diagnostics, site, "package_dependency_cycle", "recursive package configuration");
+                return null;
+            }
+            _ key = parser.parse_key(ctx, file.index, .manifest);
+            if ctx.shared.read(key) is .some(old) { ctx.shared.invalidate(old); }
+            _ revision = files.revision(file);
+            guard parser.source_input(ctx, files, file, revision) is .some(input) else { return null; }
+            guard ctx.shared.request(key) is .produce(ticket) else { return null; }
+            _ lease! = ir.RequestProduction(manager = ctx.shared$.ref(), ticket = ticket);
+            _ nested! = Graph(release = self.release, machine = self.machine);
+            nested.editing = self.editing;
+            for ancestor in self.configuring.slice() { nested.configuring.add(ancestor); }
+            nested.configuring.add(file.index);
+            guard compilation.manifest(ctx, nested$.mut_ref(), files, file, diagnostics, lease$.mut_ref())
+                is .some(info) && Self.publish_manifest(ctx, files, file, revision, lease$.mut_ref(),
+                    input.value) is .some(parsed) && ctx.shared.current(parsed) else { return null; }
+            self.checked.set(file.index, CheckedManifest(release = self.release, parsed = parsed,
+                info = info, paths = nested.paths.take()));
+        }
+        _ checked = self.checked.get(file.index)$.some();
+        _ parsed = checked.parsed;
+        // 边界查询会更新包图。只携带根描述，查询间不保留清单表的借用。
+        _ entry = checked.info.root;
+        self.record(header_key(ctx, file), parsed);
+        guard Self.source_path(files, files.entry(file).name()) is .some(manifest) else {
+            problems.report(diagnostics, loc, "package_configuration_missing", "cannot resolve manifest");
+            return null;
+        }
+        _ dir = manifest.dirname();
+        if (files.reserve_path(manifest.bytes()).index != file.index) {
+            problems.report(diagnostics, loc, "package_root_invalid", "manifest must belong to the package directory");
+            return null;
+        }
+        _ joined = std.path.join(dir, ctx.attribute_name(entry.path));
+        _ lexical = std.path.normalize(joined.bytes());
+        if (self.boundary(ctx, files, lexical.bytes()) != file.index) {
+            problems.report(diagnostics, entry.location, "package_root_invalid", "root crosses package boundary");
+            return null;
+        }
+        guard Self.source_path(files, joined.bytes()) is .some(path) else {
+            problems.report(diagnostics, entry.location, "source_file_not_found", "cannot resolve root");
+            return null;
+        }
+        if (self.boundary(ctx, files, path.bytes()) != file.index || string.equal(path.bytes(), manifest.bytes())
+            || !fs.file_exists(path.bytes()) && !files.has_overlay_path(path.bytes())) {
+            problems.report(diagnostics, entry.location, "package_root_invalid", "invalid package root");
+            return null;
+        }
+        _ root = files.reserve_path(path.bytes());
+        _ imports = self.checked.get(file.index)$.some().paths.slice();
+        for ref edge in imports {
+            if (edge.target == root) {
+                problems.report(diagnostics, edge.site, "package_initialization_root", "manifest imports its root");
+                return null;
+            }
+        }
+        // 嵌套包图在清单求值结束后释放，外层接管相对导入与目录模块入口的验证。
+        if (!self.configuring.empty()) {
+            CheckedManifest&! nested = self.checked.get_mut(file.index)$.some();
+            self.paths.append_all(nested.paths.take());
+            self.paths.add(ManifestImport(path = joined, target = root, site = site));
+        }
+        _ id = self.packages.len();
+        self.packages.add(Package(manifest = manifest, root = root, file = file));
+        self.by_manifest.set(file.index, id);
+        self.owners.set(root.index, id);
+        return id;
+    }
+
+    /// 依赖完成后合并默认值。使用方重命名后不再同时引入原别名。
+    Bool languages(
+        self, ir.Context& ctx, Package& pkg, jiang.package_info.Info& info, diagnostic.DiagnosticStore&! diagnostics,
+        list.ArrayList<language.Binding>&! bindings
+    ) {
+        _ mapped! = map.WyHashMap<Int, Bool>();
+        _ names! = map.WyHashMap<Int, Bool>();
+        _ extensions! = map.WyHashMap<Int, Bool>();
+        for Int i in 0..info.languages.len() {
+            _ item = info.languages.ref_at(i);
+            if (ctx.attribute_name(item.name).length == 0) { continue; }
+            _ target = pkg.targets.get(item.dependency.index)$.some()$.get();
+            mapped.set(item.dependency.index, true);
+            names.set(item.name.index, true);
+            if (!self.provider(ctx, target, item.name, item.extensions.slice(), item.location,
+                extensions$.mut_ref(), diagnostics, bindings)) { return false; }
+        }
+        ir.Attribute[0] none = [];
+        for dep in info.dependencies.slice() {
+            if (mapped.has(dep.name.index)) { continue; }
+            _ target = pkg.targets.get(dep.name.index)$.some()$.get();
+            _ child = self.packages.ref_at(target);
+            if (!string.equal(ctx.attribute_name(self.checked.get(child.file.index)$.some().info.kind), "lang")) {
+                continue;
+            }
+            if (names.has(dep.name.index)) {
+                problems.report(diagnostics, dep.location, "lang_alias_conflict", "duplicate language alias");
+                return false;
+            }
+            if (!self.provider(ctx, target, dep.name, none[..], dep.location,
+                extensions$.mut_ref(), diagnostics, bindings)) { return false; }
+        }
+        return true;
+    }
+
+    Bool provider(
+        self, ir.Context& ctx, Int target, ir.Attribute name, ir.Attribute[]& selected, ir.Location site,
+        map.WyHashMap<Int, Bool>&! extensions, diagnostic.DiagnosticStore&! diagnostics,
+        list.ArrayList<language.Binding>&! bindings
+    ) {
+        _ child = self.packages.ref_at(target);
+        _ info = self.checked.get(child.file.index)$.some().info$.ref();
+        if (!string.equal(ctx.attribute_name(info.kind), "lang")) {
+            problems.report(diagnostics, site, "lang_extension_not_provider", "expected a language package");
+            return false;
+        }
+        ir.Attribute[1] fallback = [name];
+        ir.Attribute[]& effective! = selected;
+        if (effective.length == 0) {
+            effective = fallback[..];
+            for Int i in 0..info.languages.len() {
+                _ own = info.languages.ref_at(i);
+                if (ctx.attribute_name(own.name).length == 0) { effective = own.extensions.slice(); break; }
+            }
+        }
+        for ext in effective {
+            if (extensions.has(ext.index)) {
+                problems.report(diagnostics, site, "lang_extension_conflict", "conflicting language extensions");
+                return false;
+            }
+            extensions.set(ext.index, true);
+            bindings.add(language.Binding(name = name, manifest = child.file, extension = ext));
+        }
+        return true;
+    }
+
+    /// 相对路径只在当前依赖边存活，先记录其实际目标，再递归加载子包。
+    async source.SourceId? dependency_manifest(
+        Self&! self, ir.Context& ctx, ir.SourceManager& files, Int id,
+        jiang.package_info.Dependency dep, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        _ dir = self.packages.ref_at(id).manifest.dirname();
+        _ destination = std.path.join(dir, ctx.attribute_name(dep.path));
+        _ config = std.path.join(destination.bytes(), "package.jiang");
+        guard Self.source_path(files, config.bytes()) is .some(path) else {
+            _ missing = files.reserve_path(config.bytes());
+            Self.unavailable(ctx, files, missing);
+            problems.report(diagnostics, dep.location, "package_configuration_missing", "missing manifest");
+            return null;
+        }
+        _ folder = try fs.canonical_path(destination.bytes()) catch {
+            problems.report(diagnostics, dep.location, "package_configuration_missing", "invalid dependency path");
+            return null;
+        };
+        if (!string.equal(path.dirname(), folder[..])) {
+            problems.report(diagnostics, dep.location, "package_root_invalid", "foreign dependency manifest");
+            return null;
+        }
+        _ target = files.reserve_path(path.bytes());
+        if (!self.configuring.empty()) {
+            self.paths.add(ManifestImport(path = config, target = target, site = dep.location));
+        }
+        return target;
+    }
+
+    Void bind(Self&! self, Int id, Int name, Int child) {
+        Package&! pkg = self.packages.mut_ref_at(id);
+        pkg.targets.set(name, child);
+        pkg.cursor += 1;
+    }
+
+    public async source.SourceId? load(
+        Self&! self, ir.Context& ctx, jiang.FunctionOps ops, ir.SourceManager& files,
+        source.SourceId file, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        _ site = ir.Location(source = file.index, start = 0, length = 0);
+        guard self.discover(ctx, ops, files, file, site, diagnostics) is .some(first) else { return null; }
+        _ stack! = list.ArrayList<Int>();
+        stack.add(first);
+        while stack.len() > 0 {
+            _ id = stack.get(stack.len() - 1);
+            _ pkg = self.packages.ref_at(id);
+            _ info = self.checked.get(pkg.file.index)$.some().info$.ref();
+            if (pkg.cursor == info.dependencies.len()) {
+                _ bindings! = list.ArrayList<language.Binding>();
+                if (!self.languages(ctx, pkg, info, diagnostics, bindings$.mut_ref())) { return null; }
+                if (!bindings.empty()) { self.aliases.set(id, bindings); }
+                self.packages.mut_ref_at(id).ready = true;
+                stack.remove_last();
+                continue;
+            }
+            _ dep = info.dependencies.get(pkg.cursor);
+            guard self.dependency_manifest(ctx, files, id, dep, diagnostics) is .some(target) else { return null; }
+            guard self.discover(ctx, ops, files, target, dep.location, diagnostics) is .some(child) else {
+                return null;
+            }
+            self.bind(id, dep.name.index, child);
+            if (!self.packages.ref_at(child).ready) { stack.add(child); }
+        }
+        return self.packages.ref_at(first).root;
+    }
+
+    /// 文件从语言包切回普通源码时，同步先前使用的映射，撤回依赖它的解析。
+    public async Bool same_language(Self&! self, ir.Context& ctx, ir.SourceManager& files, jiang.File& file) {
+        _ key = parser.mapping_key(ctx, file.id());
+        if self.language_key(ctx, files, file.id()) is .some(value) {
+            _ mapping = ctx.shared.sync_input(key, value);
+            _ reads! = list.ArrayList<ir.RequestObservation>();
+            guard file.parsed is .some(version) && ctx.shared.read_inputs(version, reads$.mut_ref())
+                else { return false; }
+            for read in reads.slice() { if (mapping.same_version(read)) { return true; } }
+            return false;
+        }
+        if (ctx.shared.read(key) == null) { return true; }
+        ctx.shared.sync_input(key, key);
+        return file.parsed == null || ctx.shared.current(file.parsed$.some());
+    }
+
+    public Bool mapped(self, Int id) {
+        guard self.owners.get(id) is .some(owner) else { return false; }
+        return self.aliases.has(owner$.get());
+    }
+
+    /// 仅显式请求才构建纯方言库。解析依赖时只记录绑定。
+    public async Vector<ir.DialectId>? activate(
+        self, ir.Context& ctx, ir.SourceManager& files, source.SourceId root, ir.Attribute name,
+        diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        guard self.owners.get(root.index) is .some(owner)
+            && self.aliases.get(owner$.get()) is .some(bindings) else { return null; }
+        for binding in bindings.slice() {
+            if (binding.name == name) {
+                return build_lang.activate(ctx, files, binding.manifest, self.release, diagnostics);
+            }
+        }
+        return null;
+    }
+
+    /// 记录完整映射，包括未选中的别名和提供方覆盖的扩展名。实现的传递输入另行复核。
+    ir.Attribute? language_key(self, ir.Context& ctx, ir.SourceManager& files, Int file) {
+        guard self.owners.get(file) is .some(owner)
+            && self.aliases.get(owner$.get()) is .some(bindings) else { return null; }
+        _ manifest = self.packages.ref_at(owner$.get()).file;
+        _ args! = list.ArrayList<ir.Parameter>();
+        args.add(.integer(if self.release { 1 } else { 0 }));
+        args.add(.integer(manifest.index));
+        args.add(.integer(files.revision(manifest)));
+        for binding in bindings.slice() {
+            args.add(.attribute(binding.name));
+            args.add(.attribute(binding.extension));
+            args.add(.integer(binding.manifest.index));
+            args.add(.integer(files.revision(binding.manifest)));
+        }
+        return ctx.attribute(jiang.dialect(ctx), "input.language_mapping", args.slice());
+    }
+
+    /// 每轮只复核已加载的实现。同步宿主源码版本会沿实际读取撤回解析，库句柄由包图释放。
+    async Void refresh_plugins(Self&! self, ir.Context& ctx) {
+        _ ids! = list.ArrayList<Int>();
+        self.plugins.each_key({ [ref! ids] id => ids.add(id) });
+        _ files = ctx.sources$.ref();
+        for id in ids.slice() {
+            Bool valid! = true;
+            for ref plugin in self.plugins.get(id)$.some().implementations.slice() {
+                if (!self.refresh_sources(ctx, files, plugin.inputs.slice()) || plugin.release != self.release) {
+                    valid = false;
+                }
+            }
+            if (!valid) { self.plugins.remove(id); }
+        }
+    }
+
+    /// 实现完成加载后一次发布全部别名。已有实现继续持有自己的库和上下文。
+    Void install_language(Self&! self, Int id, language.Plugin plugin) {
+        if self.plugins.get_mut(id) is .some(loaded) {
+            loaded.add(plugin);
+            return;
+        }
+        _ group! = language.Loaded();
+        group.add(plugin);
+        self.plugins.set(id, group);
+    }
+
+    /// 首次实际选中别名时才构建。准备阶段不持有文件请求的生产权，也不借用外层源码。
+    @life()
+    public async parser.ParsedFile parse_language(
+        Self&! self, ir.Context& ctx, jiang.FunctionOps ops, ir.SourceManager& files,
+        source.SourceId file, jiang.File&? prior
+    ) {
+        _ owner = self.owners.get(file.index)$.some()$.get();
+        if (self.symbols == null) { self.symbols = interner.SymbolStore(); }
+        _ mapping = ctx.shared.sync_input(parser.mapping_key(ctx, file.index),
+            self.language_key(ctx, files, file.index)$.some());
+        parser.ParsedFile? result! = null;
+        while !(result$.ref() is .some(_)) {
+            (Int, ir.Attribute, std.jiang.Span)? needed! = null;
+            parser.ParsedFile unit!;
+            {
+                _ path = files.entry(file).name();
+                _ base = string.trim_extension(path);
+                UInt8[]& ext = if base.length == path.length { "" } else { path[base.length + 1..] };
+                guard self.symbols is .some(ref shared) else { continue; }
+                Fn<Void, Int, ir.Attribute, std.jiang.Span> request = { [ref! needed] target, key, span =>
+                    needed$.set((target, key, span));
+                };
+                _ scope = language.Scope(ctx = ctx, ops = ops, mapping = mapping, bindings = self.aliases.get(owner)$.some().slice(),
+                    dependencies = self.packages.ref_at(owner).targets$.ref(), plugins = self.plugins$.ref(),
+                    symbols = shared, needed = request$.ref(),
+                    extension = if string.equal(ext, "jiang") { ext[..0] } else { ext });
+                unit = parser.ParsedFile.request(ctx, ops, files, file, prior, scope = scope$.ref());
+            }
+            guard needed is .some(id, key, span) else { result = unit; continue; }
+            _ site = diagnostic.SourceRange(file, span);
+            unit.errors.clear();
+            if self.symbols is .some(ref! symbols) && build_lang.build(ctx, key, files,
+                source.SourceId(id), symbols, self.release, unit.errors$.mut_ref(), site) is .some(plugin) {
+                self.install_language(id, plugin);
+                continue;
+            }
+            result = unit;
+        }
+        return result$.move()$.some();
+    }
+
+    public Int? root_file(self, source.SourceId file) {
+        guard self.owners.get(file.index) is .some(id) else { return null; }
+        return self.packages.ref_at(id$.get()).root.index;
+    }
+
+    /// 预检、登记和旧组复核共用本轮查找。同一目标的内容变化由源码修订负责。
+    public async source.SourceId? resolve_import(
+        Self&! self, ir.Context& ctx, jiang.FunctionOps ops, ir.SourceManager& files,
+        jiang.Alias binding, ir.Location loc, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        return self.resolve_path(ctx, ops, files, binding.path, loc, diagnostics);
+    }
+
+    /// 每个文件的同一路径只复查一次。旧请求已经记录了路径和绑定，无需再按声明位置解码别名。
+    public async Bool refresh_imports(
+        Self&! self, ir.Context& ctx, jiang.FunctionOps ops, ir.SourceManager& files, ir.RequestObservation[]& prior
+    ) {
+        _ diagnostics! = diagnostic.DiagnosticStore();
+        for read in prior {
+            if (!string.equal(ctx.attribute_name(read.key()), "input.import_target")) { continue; }
+            _ args = ctx.arguments(read.key());
+            guard args[0] is .integer(id) && args[1] is .attribute(path) else { return false; }
+            // 失败后将从入口重新发现，并在正式的导入位置报告诊断。
+            _ loc = ir.Location(source = id, start = 0, length = 0);
+            // 撤销包边界编辑后，原文件可以重新可见。新版本随本轮包图交付，正文只看目标是否改变。
+            guard self.resolve_path(ctx, ops, files, path, loc, diagnostics$.mut_ref()) is .some(target)
+                && ctx.arguments(read.value)[0] is .integer(previous) && target.index == previous else { return false; }
+        }
+        return true;
+    }
+
+    async source.SourceId? resolve_path(
+        Self&! self, ir.Context& ctx, jiang.FunctionOps ops, ir.SourceManager& files,
+        ir.Attribute reference, ir.Location loc, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        guard ctx.arguments(reference)[0] is .attribute(path) else { return null; }
+        _ file = source.SourceId(loc.source$.some());
+        _ key = import_key(ctx, file, reference);
+        if self.probed(ctx, key) is .some(known) && ctx.arguments(known.value)[0] is .integer(target) {
+            return source.SourceId(target);
+        }
+        _ entry = if string.equal(ctx.attribute_name(reference), "import_package") {
+            self.dependency(ctx, files, file, path, loc, diagnostics)
+        } else { self.relative(ctx, ops, files, file, path, loc, diagnostics) };
+        if entry is .some(target) && self.read_source(files, target) {
+            _ read = ctx.shared.sync_input(key, import_file(ctx, target));
+            self.record(key, read);
+            return target;
+        }
+        // 缺失允许原样重试。非法边界、错误清单和无法读取的文件不能充当确定的未命中。
+        if (entry == null && diagnostics.empty()) {
+            ctx.shared.sync_input(key, jiang.spelling(ctx, "import_absent"));
+        } else {
+            if entry is .some(target) { Self.unavailable(ctx, files, target); }
+            ir.Attribute[1] changed = [key];
+            ctx.shared.update(changed[..], { => true });
+        }
+        if (diagnostics.empty()) { problems.report(diagnostics, loc, "import_not_found", "cannot load import"); }
+        return null;
+    }
+
+    /// 显式依赖优先。内建模块和相对导入共享规范路径，避免同一个声明被扫描两次。
+    source.SourceId? dependency(
+        Self&! self, ir.Context& ctx, ir.SourceManager& files, source.SourceId file, ir.Attribute name,
+        ir.Location loc, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        if self.owners.get(file.index) is .some(owner)
+            && self.packages.ref_at(owner$.get()).targets.get(name.index) is .some(target) {
+            return self.packages.ref_at(target$.get()).root;
+        }
+        _ key = ctx.attribute_name(name);
+        UInt8[]& path;
+        if (string.equal(key, "std")) { path = "src/std/std.jiang"; }
+        else if (string.equal(key, "std.jiang.package")) { path = "src/std/package_info.jiang"; }
+        else if (string.equal(key, "build")) { path = "src/std/build.jiang"; }
+        else if (string.equal(key, "core")) {
+            _ origin = try fs.canonical_path(files.entry(file).name()) catch {
+                problems.report(diagnostics, loc, "import_not_found", "cannot resolve origin");
+                return null;
+            };
+            if (!Self.internal(files, origin[..], true)) { return null; }
+            path = "src/compiler/core.jiang";
+        } else { return null; }
+        _ target = Self.builtin(files, path);
+        if target is .some(entry) { self.libraries.set(entry.index, true); }
+        else { problems.report(diagnostics, loc, "import_not_found", "cannot load import"); }
+        return target;
+    }
+
+    public source.SourceId? builtin(ir.SourceManager& files, UInt8[]& path) {
+        _ resource = builtin_path(path);
+        _ canonical = try fs.canonical_path(resource.bytes()) catch { return null; };
+        return files.load_path(canonical[..]);
+    }
+
+    /// 内建声明的身份来自工具链资源的真实路径，显式导入和独立检查也使用同一判断。
+    public Bool builtin_file(ir.SourceManager& files, source.SourceId file, UInt8[]& resource) {
+        _ path = builtin_path(resource);
+        _ module = try fs.canonical_path(path.bytes()) catch { return false; };
+        _ origin = try fs.canonical_path(files.entry(file).name()) catch { return false; };
+        return string.equal(origin[..], module[..]);
+    }
+
+    public Bool internal_file(ir.SourceManager& files, source.SourceId file) {
+        _ origin = try fs.canonical_path(files.entry(file).name()) catch { return false; };
+        return Self.internal(files, origin[..], false);
+    }
+
+    /// 标准库和核心库可以声明无体扩展。只有提供语言原语的模块将公开扩展放入隐式作用域。
+    public Library library_file(ir.SourceManager& files, source.SourceId file) {
+        _ origin = try fs.canonical_path(files.entry(file).name()) catch { return Library.none; };
+        guard Self.toolchain_path(files, origin[..]) is .some(path) else { return Library.none; }
+        if (string.equal(path, "compiler/core/coroutine.jiang")) { return Library.coroutine; }
+        if (string.equal(path, "compiler/core/atomic.jiang")) { return Library.atomic; }
+        if (string.equal(path, "compiler/core/primitives.jiang") || string.equal(path, "compiler/core/mutex.jiang")
+            || string.equal(path, "compiler/core/atomic_value.jiang")) {
+            return Library.primitives;
+        }
+        if (path.length > 14 && string.equal(path[0..14], "compiler/core/")
+            || path.length > 4 && string.equal(path[0..4], "std/")) { return Library.ordinary; }
+        return Library.none;
+    }
+
+    @life(return: path)
+    UInt8[]&? toolchain_path(ir.SourceManager& files, UInt8[]& path) {
+        _ core = builtin_path("src/compiler/core.jiang");
+        _ canonical = try fs.canonical_path(core.bytes()) catch { return null; };
+        _ root = std.path.dirname(std.path.dirname(canonical[..]));
+        if (path.length <= root.length || !string.equal(path[0..root.length], root)
+            || path[root.length] != '/') { return null; }
+        return path[root.length + 1..];
+    }
+
+    /// 仅认可当前工具链源码根下的目录。工具可以引用内部源码，内部模块不能反向导入工具。
+    Bool internal(ir.SourceManager& files, UInt8[]& path, Bool origin) {
+        guard Self.toolchain_path(files, path) is .some(rest) else { return false; }
+        Int i! = 0;
+        while i < rest.length && rest[i] != '/' { i += 1; }
+        _ layer = rest[0..i];
+        return string.equal(layer, "std") || string.equal(layer, "compiler")
+            || string.equal(layer, "lang") || origin && string.equal(layer, "tool");
+    }
+
+    public std.path.Path? source_path(ir.SourceManager& files, UInt8[]& path, Bool opening = false) {
+        return try Self.resolve_path(files, path, opening) catch { return null; };
+    }
+
+    // 编辑器可在已有目录中创建尚未落盘的源文件。仍需解析父目录的符号链接。
+    std.path.Path@fs.FileError resolve_path(ir.SourceManager& files, UInt8[]& path, Bool opening = false) {
+        _ real = try fs.canonical_path(path) catch error {
+            if !opening && !files.has_overlay_path(path) { throw error; }
+            Int start! = path.length;
+            while start > 0 && path[start - 1] != '/' { start -= 1; }
+            _ leaf = path[start..];
+            if leaf.length == 0 || string.equal(leaf, ".") || string.equal(leaf, "..") { throw error; }
+            UInt8[]& cwd = ".";
+            _ dir = if start == 0 { cwd } else { path[..start] };
+            _ parent = try fs.canonical_path(dir) catch issue { throw issue; };
+            return std.path.join(parent[..], leaf);
+        };
+        return std.path.Path(real[..]);
+    }
+
+    Bool directory_module(self, ir.Context& ctx, Int? config) {
+        guard config is .some(id) && self.header(ctx, id) is .some(kind) else { return false; }
+        return kind == .module;
+    }
+
+    // 目录导入检查的是目标目录的父边界，文件导入检查的是文件所在边界。
+    // 可以向上找到宿主普通源码或同级模块入口，但不能穿透其他模块。
+    async Bool reachable(
+        Self&! self, ir.Context& ctx, ir.SourceManager& files, Int? owner, Int? target, Bool directory
+    ) {
+        Int? current! = owner;
+        while current is .some(id) && self.directory_module(ctx, current) {
+            // SourceManager 可能用工作目录相对路径保存清单，向上查找必须从绝对目录开始。
+            guard Self.source_path(files, files.entry(source.SourceId(id)).name()) is .some(manifest)
+                && manifest.dirname().length > 1 else { return false; }
+            current = self.boundary(ctx, files, manifest.dirname());
+            if (current == target) { return directory || !self.directory_module(ctx, target); }
+        }
+        return false;
+    }
+
+    async source.SourceId? relative(
+        Self&! self, ir.Context& ctx, jiang.FunctionOps ops, ir.SourceManager& files,
+        source.SourceId file, ir.Attribute path, ir.Location loc, diagnostic.DiagnosticStore&! diagnostics
+    ) {
+        guard Self.source_path(files, files.entry(file).name()) is .some(origin) else {
+            problems.report(diagnostics, loc, "import_not_found", "cannot resolve origin");
+            return null;
+        }
+        _ joined = std.path.join(origin.dirname(), ctx.attribute_name(path));
+        _ canonical = try Self.resolve_path(files, joined.bytes()) catch error {
+            if (error != .not_found && error != .not_a_directory) {
+                problems.report(diagnostics, loc, "import_not_found", "cannot resolve import");
+            }
+            return null;
+        };
+        _ lexical = std.path.normalize(joined.bytes());
+        _ owner = self.boundary(ctx, files, origin.bytes());
+        _ written = self.boundary(ctx, files, lexical.bytes());
+        _ actual = self.boundary(ctx, files, canonical.bytes());
+        _ directory = fs.dir_exists(canonical.bytes());
+        Bool allowed! = written == actual && (owner == actual
+            || self.reachable(ctx, files, owner, actual, directory));
+        // 未登记为依赖的包描述可作为普通源码读取。入口、实现文件和目录模块依旧隔离。
+        if !allowed && written == actual && actual is .some(config) && !self.by_manifest.has(config)
+            && files.reserve_path(lexical.bytes()).index == config && files.reserve_path(canonical.bytes()).index == config
+            && self.header(ctx, config) is .some(header) && header == package_syntax.Manifest.package {
+            allowed = self.boundary(ctx, files, canonical.dirname()) == owner;
+        }
+        if (!allowed && (self.directory_module(ctx, written) || self.directory_module(ctx, actual))) {
+            problems.report(diagnostics, loc, "cross_package_file_import",
+                "cannot access module internals directly, import the module directory instead");
+            return null;
+        }
+        if (!allowed
+            && !(Self.internal(files, origin.bytes(), true) && Self.internal(files, lexical.bytes(), false)
+                && Self.internal(files, canonical.bytes(), false))) {
+            // 只有当前包下面的独立子包才可能在初始化时被提前读入。兄弟包仍按越界导入诊断。
+            if !self.configuring.empty() && owner == self.configuring.last_value()
+                && actual == written && actual != owner && actual is .some(id)
+                && Self.source_path(files, files.entry(source.SourceId(id)).name()) is .some(config)
+                && self.boundary(ctx, files, config.dirname()) == owner {
+                problems.report(diagnostics, loc, "package_initialization_dependency", "foreign manifest input");
+                return null;
+            }
+            problems.report(diagnostics, loc, "cross_package_file_import", "foreign source file");
+            return null;
+        }
+        if (!self.configuring.empty()) {
+            _ resolved = files.reserve_path(canonical.bytes());
+            self.paths.add(ManifestImport(path = joined, target = resolved, site = loc));
+        }
+        if (directory) {
+            _ config = std.path.join(canonical.bytes(), "package.jiang");
+            _ manifest = files.reserve_path(config.bytes());
+            if self.manifest_header(ctx, files, manifest) is .some(header) && header != .absent {
+                guard self.load(ctx, ops, files, manifest, diagnostics) is .some(root) else { return null; }
+                _ kind = self.checked.get(manifest.index)$.some().info.kind;
+                if (string.equal(ctx.attribute_name(kind), "module")) { return root; }
+            }
+            problems.report(diagnostics, loc, "import_directory_not_module", "expected a directory module");
+            return null;
+        }
+        _ target = files.reserve_path(canonical.bytes());
+        // 目录模块可以读取宿主源码，文件内的依赖仍由目标所在的包解析。
+        if actual is .some(config) && self.by_manifest.get(config) is .some(pkg) {
+            _ id = pkg$.get();
+            self.owners.set(target.index, id);
+        }
+        return target;
+    }
+}
+
+/// 内建源码从安装包定位；普通用户源码仍相对于工作目录，源码仓库保留原路径身份。
+public Path builtin_path(UInt8[]& path) {
+    _ root = compiler_resource_root();
+    Path normalized = std.path.normalize(path);
+    UInt8[]& text = normalized.bytes();
+    if (string.equal(root.bytes(), ".") || normalized.is_absolute()
+        || !(resource_path_prefix(text, "src/compiler/")
+        || resource_path_prefix(text, "src/std/") || resource_path_prefix(text, "src/lang/"))) {
+        return normalized;
+    }
+    return std.path.join(root.bytes(), text);
+}
+
+/// 优先使用当前源码仓库；发行包沿真实可执行文件定位，支持 PATH 和 bin 符号链接。
+Path compiler_resource_root() {
+    if (fs.file_exists("src/compiler/core.jiang")) { return Path("."); }
+    process.ProgramArguments args = process.arguments();
+    if (args.length == 0) { return Path("."); }
+    guard env.find_executable(args.argument(0)[..]) is .some(executable) else { return Path("."); }
+    UInt8[]^ resolved = try fs.canonical_path(executable[..]) catch { return Path("."); };
+    Path root = std.path.normalize(std.path.dirname(std.path.dirname(resolved[..])));
+    Path core = std.path.join(root.bytes(), "src/compiler/core.jiang");
+    if (!fs.file_exists(core.bytes())) { return Path("."); }
+    return root;
+}
+
+/// 只识别编译器内部约定的源码目录，避免重定向普通项目文件。
+Bool resource_path_prefix(UInt8[]& path, UInt8[]& prefix) {
+    return path.length >= prefix.length && string.equal(path[0..prefix.length], prefix);
+}

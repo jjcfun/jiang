@@ -185,7 +185,7 @@ flowchart TD
 固定地址返回和续体交接改变调用约定时，物理签名的契约保留原函数类型。
 实例计划据此恢复逻辑签名，函数指针的类型身份仍与声明符号无关。
 
-[原生测试](../../test/compiler/ir/framework/run/coroutine_ops.jiang)覆盖立即恢复、延后恢复和取消。
+[原生测试](../../test/compiler/jiang/ir/framework/run/coroutine_ops.jiang)覆盖立即恢复、延后恢复和取消。
 [异步函数取址](../../test/rebuild/run/async_reachable.jiang)通过泛型间接调用累积十万次恢复结果。
 
 [内建挂起](../../test/rebuild/run/task_suspend.jiang)先在任务上登记结果地址和调用者续体，再同步执行注册闭包。
@@ -257,8 +257,12 @@ Driver 无需重跑整个 Pass。共享可变事实由唯一所有者维护，�
 1. 需要结果时，命中有效版本就复用，已有生产者就订阅，否则认领并在锁外运行生产规则。
 2. 在实际读取处取得值和版本，挂起时随任务保存。多个任务共享同一请求的结果，
    各自持有自己的遍历游标和恢复位置。等待边用于检测活跃任务之间的环。
-   需要在异步任务中保管单个认领时，`RequestProduction` 持有尝试和请求表的借用。
-   发布时验证输入，取消或未发布就退出时归还该次认领。
+   取得生产权后，`RequestProduction` 跟踪这次计算。`read` 读取已有结果，`query` 还可以请求计算子项。
+   两者都会登记依赖。重复读取同一版本只登记一次。同一个键先后读到不同版本时，旧计算无法通过提交检查。
+   缺失或等待环同样阻止发布。确定文件不存在时可以登记一个明确的“缺失”输入，文件出现后再使它失效。
+   外部读取已有确切版本时用 `observe`，汇合其他任务时用 `include` 接收它们读过的版本。
+   `publish` 和 `commit` 会一起校验这些输入。取消或未发布就退出时归还该次认领。
+   直接调用请求表的 `read` 只查看结果，不会把它添加到任意正在运行的任务中。
    分步执行的生产者在首次计算前确定谁负责归还认领，等待和恢复沿用这次尝试。
    计算任务在移交结果前检查取消。接收方只接管已经交付的结果，取消时由仍持有未提交数据的任务清理。
    如果子项由同批任务预先认领，父任务可用 `adopt` 接管未挂接的子尝试。
@@ -301,7 +305,7 @@ Driver 无需重跑整个 Pass。共享可变事实由唯一所有者维护，�
 `Context.withdraw` 与 `RequestManager.clear` 都拒绝操作。前者从表内指定方言的键出发，
 沿用更新时的反向读取边，保留无关版本。后者更换请求表身份，所有旧凭据失效。两者都保留注册的规则。
 
-当生产者在 `publish` 或 `commit_version` 时允许复核，更新者可在 `update` 时取回间接失效结果及其直接输入凭据。
+当生产者在 `publish` 或 `commit` 时允许复核，更新者可在 `update` 时取回间接失效结果及其直接输入凭据。
 带共享写入的结果只有在复核期间仍持有对应事实时才能启用这一选项。已撤回事实的结果须重新生产。
 直接修改项不参与复核。旧凭据只供比较，方言确认等价后需重新认领并按当前输入发布。
 一份结果可以包含多个独立的 Body。若它们共用一个请求版本，撤回和等值重发必须覆盖同批的全部 Body。
@@ -378,7 +382,7 @@ Driver 无需重跑整个 Pass。共享可变事实由唯一所有者维护，�
 它与类型和宿主声明分别比较。宿主显式组装生产者、Pass 和转换目标。
 通用调度不按语言名、操作名或入口增加分支。一个 Pass 可处理多个方言，同一方言可参与多个 Pass。
 
-- [动态流方言](../../test/compiler/ir/framework/run/dialect_libraries.jiang)由包图显式激活。
+- [动态流方言](../../test/compiler/jiang/ir/framework/run/dialect_libraries.jiang)由包图显式激活。
   [注册表](../../src/compiler/ir/extension.jiang)按 Context 保存操作约束与目标规则。宿主为
   `ConversionTarget(specialize_replacements = true)` 调用 `include(ctx, source, profile, destination)`，
   用 `allow` 与 `allow_operation` 声明最终合法集合，再调用 `PassManager.convert`。
@@ -389,7 +393,7 @@ Driver 无需重跑整个 Pass。共享可变事实由唯一所有者维护，�
 - [跨方言请求](../../test/compiler/ir/framework/run/async_pass.jiang)在两个包中定义同名的
   `signal.width`。消费方 Pass 请求另一方的结果。重复读取命中缓存，生产方更新后消费方失效。
 - [位置与访问](../../test/compiler/ir/framework/run/lifetime.jiang)展示外部语言如何复用所有权检查。
-  [求值与发射](../../test/compiler/ir/framework/run/rebuild.jiang)展示外部方言的常量如何参与求值并通过 LLVM 运行。
+  [求值与发射](../../test/compiler/jiang/ir/framework/run/rebuild.jiang)展示外部方言的常量如何参与求值并通过 LLVM 运行。
 
 对于结构不变的一对一转换，目标可允许具体签名沿用操作原型的规则，具体签名的显式规则优先。
 降到已有求值规则支持的操作时，可直接复用求值器。

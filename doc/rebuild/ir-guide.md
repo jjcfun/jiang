@@ -1512,10 +1512,10 @@ print %2
 
 Jiang 当前已经实现了这种机制。
 
-- [initialization.jiang](../../src/compiler/dialect/jiang/ownership/initialization.jiang#L25) 记录未初始化、已移动、已写入状态。
-- [initialization.jiang 第 310 行](../../src/compiler/dialect/jiang/ownership/initialization.jiang#L310) 合并不同控制流分支的状态。
-- [liveness.jiang](../../src/compiler/dialect/jiang/ownership/liveness.jiang) 分析借用在哪些程序位置仍然活跃。
-- [loans.jiang](../../src/compiler/dialect/jiang/ownership/loans.jiang) 检查借用冲突和引用来源。
+- [initialization.jiang](../../src/compiler/jiang/ownership/initialization.jiang#L25) 记录未初始化、已移动、已写入状态。
+- [initialization.jiang 第 310 行](../../src/compiler/jiang/ownership/initialization.jiang#L310) 合并不同控制流分支的状态。
+- [liveness.jiang](../../src/compiler/jiang/ownership/liveness.jiang) 分析借用在哪些程序位置仍然活跃。
+- [loans.jiang](../../src/compiler/jiang/ownership/loans.jiang) 检查借用冲突和引用来源。
 
 ### 4. 那 SSA 对所有权检查还有帮助吗？
 
@@ -2509,7 +2509,7 @@ return ask(key_b);
 
 Jiang 当前已经有类似的真实测试。
 
-[function_tasks.jiang 第 2157 行](../../test/compiler/ir/framework/run/function_tasks.jiang#L2157) 注册了 `shape` 和 `contract` 两个测试方言，形成下面的依赖。
+[function_tasks.jiang 第 2157 行](../../test/compiler/jiang/ir/framework/run/function_tasks.jiang) 注册了 `shape` 和 `contract` 两个测试方言，形成下面的依赖。
 
 ```text
 检查函数 a
@@ -2715,7 +2715,7 @@ jiang.signature_request(@add)
 jiang.function_body(@add)
 ```
 
-Jiang 实际上复用了 IR 框架的 Attribute 来表示这些 Key，见 [declarations.jiang](../../src/compiler/dialect/jiang/sema/resolution/declarations.jiang#L190)。
+Jiang 实际上复用了 IR 框架的 Attribute 来表示这些 Key，见 [declarations.jiang](../../src/compiler/jiang/sema/resolution/declarations.jiang#L190)。
 
 这也意味着用户方言可以定义自己的请求类型。
 
@@ -2890,7 +2890,7 @@ return add(1, 2);  // 缺少一个参数
 
 当某个结果失效时，沿反向依赖传播即可。
 
-实际上，Jiang 的 [function_tasks.jiang 增量测试](../../test/compiler/ir/framework/run/function_tasks.jiang#L897) 已经覆盖了类似场景。
+实际上，Jiang 的 [function_tasks.jiang 增量测试](../../test/compiler/jiang/ir/framework/run/function_tasks.jiang) 已经覆盖了类似场景。
 
 ### 6. 结果失效了，就一定要重新计算吗？
 
@@ -2937,7 +2937,7 @@ CheckBody(first)
 
 这个过程可以称为**复核（Revalidation）**。
 
-Jiang 当前已经有相关实现和[等值签名复核测试](../../test/compiler/ir/framework/run/file_inputs.jiang#L3240)。
+Jiang 当前已经有相关实现和[等值签名复核测试](../../test/compiler/jiang/ir/framework/run/file_inputs.jiang)。
 
 #### 为什么结果相同，还需要更新版本？
 
@@ -3197,7 +3197,7 @@ jiang.func @add(%x: Int, %y: Int) -> Int {
 
 注意，这里已经出现了 `core.arith.addi`。
 
-Jiang 当前的[数值语义转换](../../src/compiler/dialect/jiang/sema/body/numeric.jiang#L161)可以在确定操作含义之后，直接生成公共算术方言的操作。
+Jiang 当前的[数值语义转换](../../src/compiler/jiang/sema/body/numeric.jiang#L161)可以在确定操作含义之后，直接生成公共算术方言的操作。
 
 这体现了多方言混合 IR 的优势。
 
@@ -3302,7 +3302,7 @@ core.func.func @add(%x: i64, %y: i64) -> i64 {
 | `jiang.ownership.copy` | `core.mem.load` |
 | `jiang.ownership.move` | `core.mem.take` |
 
-当前编译器中对应的转换规则见 [convert.jiang](../../src/compiler/pipeline/convert.jiang#L152)。
+当前编译器中对应的转换规则见 [转换上下文](../../src/compiler/jiang/conversion/context.jiang)。
 
 #### 为什么需要公共方言？
 
@@ -3591,7 +3591,7 @@ core.func.func @add(%a: Int, %b: Int) {
 
 这个过程复用了普通编译的类型检查、所有权检查、泛型实例化和 Core IR 转换规则。
 
-当前实现见 [stages.jiang](../../src/compiler/pipeline/stages.jiang#L2576)。
+当前实现见 [bodies.jiang](../../src/compiler/jiang/sema/bodies.jiang)。
 
 ### 4. Core IR 解释器是怎么工作的？
 
@@ -3660,7 +3660,7 @@ Jiang 当前的解释器还支持：
 - 编译期内存生命周期检查
 - 执行步数和递归深度限制
 
-实际实现见 [evaluate.jiang](../../src/compiler/pipeline/evaluate.jiang#L124)。
+实际实现见 [编译期解释器](../../src/compiler/jiang/comptime/interpreter.jiang)。
 
 ### 5. 计算结果怎么返回给高层？
 
@@ -3715,7 +3715,7 @@ define i64 @main() {
 }
 ```
 
-相关实现见 [evaluations.jiang 的结果发布](../../src/compiler/pipeline/evaluations.jiang#L415)和[常量替换](../../src/compiler/pipeline/evaluations.jiang#L557)。
+相关实现见 [evaluations.jiang 的结果发布](../../src/compiler/jiang/comptime/evaluations.jiang)和[常量替换](../../src/compiler/jiang/comptime/evaluations.jiang)。
 
 ### 6. 更有意思的情况：类型检查依赖编译期求值
 
@@ -3780,7 +3780,7 @@ last : (Int[3]) -> Int
 
 语义分析执行到一半，可以等待编译期求值。求值过程中，又可以继续请求其他函数的语义分析。
 
-Jiang 现有实现中，[resolve_layout](../../src/compiler/pipeline/tasks.jiang#L676) 负责协调这类布局需求。
+Jiang 现有实现中，[resolve_layout](../../src/compiler/jiang/sema/tasks.jiang) 负责协调这类布局需求。
 
 ### 7. comptime 遇到 if 和 while 怎么办？
 

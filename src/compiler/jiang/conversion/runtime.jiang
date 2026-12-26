@@ -1,0 +1,190 @@
+#doc(module)
+    从已检查的程序入口发现运行时依赖。按稳定顺序下降并发射可达函数和全局数据。
+#end
+
+alias representation = import "./representation.jiang";
+alias reachability = import "./reachability.jiang";
+alias evaluations = import "../comptime/evaluations.jiang";
+alias passes = import "./passes.jiang";
+alias problems = import "../diagnostics.jiang";
+alias result_kind = import "../output.jiang";
+import ir;
+alias convert = import "./context.jiang";
+import mem;
+import func;
+alias jiang = import "../definitions.jiang";
+alias diagnostic = import "../../diagnostic.jiang";
+alias digest = import "../../support/blake3.jiang";
+alias map = import "../../support/map.jiang";
+alias memory = import "../../system/memory.jiang";
+alias emit = import "../../backend/emit.jiang";
+alias domains = import "../../support/domains.jiang";
+alias string = import "../../support/string.jiang";
+alias list = import "../../support/list.jiang";
+import std;
+
+/// 先完成全部源码定义的语义检查。目标转换只沿公共 IR 中实际出现的引用继续。
+public async Bool emit_program(
+    convert.Context&! p, reachability.Program program!, result_kind.Output mode, Int root_file, std.StringBuilder&! buffer,
+    diagnostic.DiagnosticStore&! diagnostics, evaluations.Requests&! roots,
+    jiang.applications.Bindings& bindings, Bool&! unaligned, Bool release
+) {
+    // 有链接名的定义和静态存储注册时已成为根。动态库不额外拉入进程入口。
+    ir.Attribute? startup! = null;
+    if (mode == .runtime) {
+        guard p.resolution.program_entry(p.ctx$.ref()) is .some(entry)
+            && program.definition_index(entry) is .some(root) else {
+            return problems.report(diagnostics, ir.Location(source = root_file, start = 0, length = 0),
+                "missing_main", "expected @entry(main) or main()");
+        }
+        _ main_body = program.definition(root)$.some();
+        startup = main_body.attrs(main_body.root())[0];
+        program.start(entry);
+    }
+    p.ctx.publish_operations();
+    program.exports(p);
+    Int cursor! = 0;
+    while true {
+        while cursor < program.globals.len() {
+            guard roots.global(p, program.globals.get(cursor)) is .some(initializer) else {
+                return problems.report(diagnostics, ir.Location(source = root_file, start = 0, length = 0),
+                    "missing_definition", "missing global initializer");
+            }
+            program.add_global(p.ctx$.ref(), initializer);
+            cursor += 1;
+        }
+        guard program.next() is .some(index) else { break; }
+        _ site = ir.Location(source = root_file, start = 0, length = 0);
+        if (!passes.prepare(p, program$.mut_ref(), index, site, diagnostics, bindings)) {
+            return false;
+        }
+        if (!roots.bind(p, program.body(index), diagnostics)) { return false; }
+        if program.scan(p, index, bindings) is .some(loc) {
+            return problems.report(diagnostics, loc, "missing_definition", "no runtime definition for referenced symbol");
+        }
+    }
+    // 编译期可能已经物化部分实例。发射只采用本轮运行期扫描得到的次序。
+    _ text! = representation.output(buffer = buffer, index_bytes = p.ctx.index_bytes,
+        link_libc = p.machine.link_libc, release = release);
+    _ uses_heap = program.uses_heap;
+    _ input! = program.take_runtime(p.memory.globals.global);
+    p.ctx.publish_operations();
+    Bool hosted! = !p.machine.link_libc;
+    _ groups! = list.ArrayList<list.ArrayList<ir.Body?>>();
+    text.split = p.split_objects;
+    if (text.split) {
+        partition(p, input$.mut_ref(), root_file, groups$.mut_ref(), text$.mut_ref(), hosted$.mut_ref());
+    } else { groups.add(input); }
+    while !groups.empty() {
+        _ group = groups.remove_last();
+        ir.Attribute? entry = if groups.empty() { startup } else { null };
+        if (!emit_file(p, text$.mut_ref(), group, entry, hosted, uses_heap, roots, diagnostics, unaligned)) {
+            return false;
+        }
+        if (p.split_objects) { p.module_ends.add(text.buffer.slice().length); }
+    }
+    return true;
+}
+
+/// 按定义所在源码归组。无位置的合成定义随入口，外部声明由引用方按需生成。
+Void partition(
+    convert.Context& p, list.ArrayList<ir.Body?>&! input, Int root,
+    list.ArrayList<list.ArrayList<ir.Body?>>&! groups, emit.Output&! text, Bool&! hosted
+) {
+    _ slots! = map.WyHashMap<Int, Int>();
+    _ files! = list.ArrayList<Int>();
+    slots.set(root, 0);
+    files.add(root);
+    groups.add(list.ArrayList<ir.Body?>());
+    while !input.empty() {
+        _ body = input.remove_last()$.some();
+        _ attr = body.attrs(body.root())[0];
+        if (body.name(body.root()) == p.memory.globals.global) {
+            if (mem.Global.decode(p.ctx$.ref(), attr)$.some().external()) { continue; }
+        } else {
+            if (body.block_count() == 0) { continue; }
+            if func.linkage(p.ctx$.ref(), attr) is .some(link) {
+                _ name = p.ctx.symbol_name(link);
+                if (string.equal(name, "main") || string.equal(name, "__main_void")) { hosted$.set(true); }
+            }
+        }
+        _ file = body.location(body.root()).source ?? root;
+        _ slot = slots.get_or_insert(file, groups.len())$.get();
+        if (slot == groups.len()) {
+            groups.add(list.ArrayList<ir.Body?>());
+            files.add(file);
+        }
+        groups.mut_ref_at(slot).add(body);
+    }
+    for Int i in 0..groups.len() {
+        _ group = groups.ref_at(i);
+        _ path = p.ctx.sources.entry(ir.SourceId(files.get(i))).name();
+        _ owner = digest.blake3_hash(path).a;
+        for Int j in 0..group.len() {
+            guard group.ref_at(j) is .some(ref body) else { assert(false); return; }
+            _ attr = body.attrs(body.root())[0];
+            _ id = if body.name(body.root()) == p.memory.globals.global {
+                mem.Global.decode(p.ctx$.ref(), attr)$.some().symbol
+            } else { func.symbol(p.ctx$.ref(), attr)$.some() };
+            text.owners.set(id.index, (owner, j));
+        }
+        _ n = group.len();
+        for Int j in 0..(n / 2) { groups.mut_ref_at(i).swap(j, n - 1 - j); }
+    }
+}
+
+async Bool emit_file(
+    convert.Context& p, emit.Output&! text, list.ArrayList<ir.Body?> input!, ir.Attribute? startup,
+    Bool platform_entry, Bool uses_heap, evaluations.Requests&! roots,
+    diagnostic.DiagnosticStore&! diagnostics, Bool&! unaligned
+) {
+    _ allocator = memory.allocator(p.machine.link_libc);
+    _ data! = passes.StaticData();
+    Bool hosted! = platform_entry;
+    Bool has_malloc! = false;
+    Bool has_free! = false;
+    Bool has_aligned! = false;
+    text.begin_file();
+    _ output! = list.ArrayList<passes.Lowered>();
+    _ limit = Int(domains.worker_limit());
+    _ count = input.len();
+    for Int ordinal in 0..count {
+        if (output.empty()) { output = passes.lower_batch(p, input$.mut_ref(), limit); }
+        _ lowered = output.remove_last();
+        _ body = lowered.body$.ref();
+        if (!passes.verify_llvm(p, body, lowered.issue, diagnostics)) { return false; }
+        data.collect(text, p.ctx$.ref(), body, p.target, ordinal);
+        if (body.name(body.root()) == p.target.memory.globals.global) {
+            _ binding = mem.Global.decode(p.ctx$.ref(), body.attrs(body.root())[0])$.some();
+            _ shared = roots.interior_writes(p.ctx$.ref(), binding);
+            if (!emit.global(text, p.ctx$.ref(), body, p.target, unaligned, shared)) {
+                return problems.report(diagnostics, body.location(body.root()), "invalid_global", "cannot emit global");
+            }
+            continue;
+        }
+        if func.linkage(p.ctx$.ref(), body.attrs(body.root())[0]) is .some(link) {
+            _ name = p.ctx.symbol_name(link);
+            if (string.equal(name, "main") || string.equal(name, "__main_void")) { hosted = true; }
+            if (startup != null && string.equal(name, "__jiang_main")) { continue; }
+            if (string.equal(name, allocator.alloc_symbol)) { has_malloc = true; }
+            if (string.equal(name, allocator.free_symbol)) { has_free = true; }
+            if (string.equal(name, allocator.aligned_symbol)) { has_aligned = true; }
+        }
+        if (!emit.function(text, p.ctx$.ref(), body, p.target, ordinal)) {
+            return problems.report(diagnostics, body.location(body.root()),
+                "invalid_llvm_function", "cannot emit LLVM IR");
+        }
+    }
+    if (text.split && text.refs.heap) {
+        has_malloc = has_malloc || text.refs.references(p.ctx.intern_symbol(null, allocator.alloc_symbol)$.some());
+        has_free = has_free || text.refs.references(p.ctx.intern_symbol(null, allocator.free_symbol)$.some());
+        has_aligned = has_aligned || text.refs.references(p.ctx.intern_symbol(null, allocator.aligned_symbol)$.some());
+    }
+    _ heap = if text.split { text.refs.heap } else { uses_heap };
+    if (heap) {
+        emit.heap_runtime(text, has_malloc, has_free, has_aligned);
+    }
+    emit.finish_module(text, p.ctx$.ref(), startup, hosted);
+    if (text.split) { emit.declarations(text, p.ctx$.ref(), p.target); }
+    return true;
+}

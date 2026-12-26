@@ -1,0 +1,214 @@
+#doc(module)
+    协程方言区分任务启动、结果消费和取消。任务的执行域属于启动操作，帧布局在降级时确定。
+#end
+
+import ir;
+import func;
+import mem;
+import loan_types;
+import place;
+import aggregate;
+alias string = import "../../support/string.jiang";
+
+public ir.DialectId dialect(ir.Context& ctx) { return ctx.dialect(0, "jiang.coroutine"); }
+
+/// 按核心声明身份识别续体，排除用户定义的同名类型。
+public Bool is_continuation(ir.Context& ctx, ir.Type t) {
+    if aggregate.identity(ctx, t) is .some(key) && string.equal(ctx.symbol_name(key), "Continuation")
+        && ctx.intern_symbol(null, "<coroutine>") is .some(module)
+        && ctx.intern_symbol(module, "<types>") is .some(types)
+        && ctx.intern_symbol(types, "Continuation") == key { return true; }
+    return false;
+}
+
+/// 保留已绑定的异步签名和调用位置。取消分支需要在已知活跃资源后接入清理路径。
+Int verify_checkpoint(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    _ sig = ctx.signature(op);
+    if (sig.inputs != 0 || sig.outputs != 1 || attrs.length > 1) { return 1; }
+    if (ctx.output(sig, 0) != ctx.intern_type(func.dialect(ctx), "unit")) { return 2; }
+    // 任务入口的隐式检查没有源调用签名。
+    if (attrs.length == 0) { return 0; }
+    if (func.check_call(ctx, op, attrs) != 0 || !func.is_async(ctx, attrs[0])) { return 3; }
+    return 0;
+}
+
+public ir.OperationName define_checkpoint(ir.Context&! ctx) {
+    ir.Type[0] empty = [];
+    ir.Type[1] result = [ctx.intern_type(func.dialect(ctx), "unit")];
+    RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> check = verify_checkpoint;
+    _ d = dialect(ctx);
+    return ctx.define(d, "check_cancelled", .effectful, empty[..], result[..], verifier = check)$.some();
+}
+
+/// 帧的固定存储由当前调用独占，恢复时地址不变。具体字段仍经位置方言投影。
+Int verify_frame(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    _ sig = ctx.signature(op);
+    if (sig.inputs != 0 || sig.outputs != 1 || attrs.length != 0) { return 1; }
+    guard place.element_type(ctx, place.dialect(ctx), ctx.output(sig, 0)) is .some(layout)
+        && aggregate.tuple_size(ctx, layout) is .some(count) && count > 0 else { return 2; }
+    return 0;
+}
+
+public ir.OperationName define_frame(ir.Context&! ctx) {
+    ir.Type[0] none = [];
+    ir.Type[1] initial = [ctx.intern_type(func.dialect(ctx), "unit")];
+    _ layout = aggregate.tuple(ctx, initial[..]);
+    ir.Type[1] outputs = [place.reference(ctx, place.dialect(ctx), layout)];
+    RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> check = verify_frame;
+    return ctx.define(dialect(ctx), "frame", .effectful, none[..], outputs[..], verifier = check)$.some();
+}
+
+/// 普通挂起与检查点都有取消出口。退出清理中的等待必须继续清理，不能再次进入取消路径。
+public struct Control: Copyable, Sendable {
+    public ir.OperationName suspend;
+    public ir.OperationName poll;
+    public ir.OperationName cleanup;
+    public ir.OperationName cancelled;
+
+    public Control define(ir.Context&! ctx) {
+        ir.Type[0] none = [];
+        _ d = dialect(ctx);
+        return Control(
+            suspend = ctx.define(d, "suspend", .terminator, none[..], none[..], successors = 2)$.some(),
+            poll = ctx.define(d, "cancel_br", .terminator, none[..], none[..], successors = 2)$.some(),
+            cleanup = ctx.define(d, "suspend_cleanup", .terminator, none[..], none[..], successors = 1)$.some(),
+            cancelled = ctx.define(d, "cancelled", .terminator, none[..], none[..])$.some());
+    }
+
+    public Bool cancellable(self, ir.OperationName name) { return name == self.suspend || name == self.poll; }
+
+    /// 从后向前切分，原操作编号仍可用于词法作用域和借用来源。只有正常边交付结果。
+    public Bool split(
+        self, ir.Context& ctx, ir.Body&! body, func.Ops functions, TaskOps tasks, ir.OperationName checkpoint,
+        place.Positions&! positions, Fn<Bool, ir.Attribute> enters_domain
+    ) {
+        _ blocks = body.block_count();
+        for Int i in 0..blocks {
+            _ block = body.block(i);
+            _ cursor! = body.last(block);
+            while cursor is .some(op) {
+                cursor = body.previous(op);
+                _ kind = ctx.prototype(body.name(op));
+                if (kind == functions.call) {
+                    _ signature = body.attrs(op)[0];
+                    if (!func.is_async(ctx, signature) && !enters_domain(signature)) { continue; }
+                } else if (kind == functions.call_indirect) {
+                    if (!func.is_async(ctx, body.type_of(body.input(op, 0)))) { continue; }
+                } else if (kind != tasks.wait && kind != tasks.cancel_and_wait && kind != checkpoint) { continue; }
+                guard body.next(op) is .some(next) else { return false; }
+                if (self.cancellable(body.name(next)) || body.name(next) == self.cleanup) { continue; }
+                _ begin = body.operation_count();
+                _ edge = if kind == checkpoint { self.poll } else { self.suspend };
+                if (!self.fork(ctx, body, block, op, next, edge)) { return false; }
+                positions.inserted(body, begin, op.index);
+            }
+        }
+        return true;
+    }
+
+    Bool fork(
+        self, ir.Context& ctx, ir.Body&! body, ir.Block block, ir.Operation op, ir.Operation next, ir.OperationName edge
+    ) {
+        _ result = body.result(op);
+        ir.Type[1] output = [body.type_of(result)];
+        ir.Type[0] empty = [];
+        _ region = body.parent_region(block);
+        _ resume = body.add_block(region, output[..]);
+        _ cancel = body.add_block(region, empty[..]);
+        _ rest = body.detach_before(next);
+        body.append_suffix(resume, rest);
+        _ arg = body.argument(resume, 0);
+        if (!body.replace_uses(result, arg)) { return false; }
+        ir.Value[1] inputs = [result];
+        ir.Value[0] none = [];
+        ir.Block[2] targets = [resume, cancel];
+        _ loc = body.location(op);
+        body.append(ctx, block, edge, inputs[..], loc, targets[..]);
+        body.append(ctx, cancel, self.cancelled, none[..], loc);
+        return true;
+    }
+}
+
+/// 直接任务需要固定存储。公开类型只记录结果，捕获和执行域留给创建点。
+public ir.Type task(ir.Context& ctx, ir.Type result) {
+    ir.Parameter[1] args = [.type_ref(result)];
+    return ctx.intern_type(dialect(ctx), "task", args[..]);
+}
+
+public ir.Type? task_result(ir.Context& ctx, ir.Type t) {
+    guard string.equal(ctx.type_name(t), "task") && ctx.dialect_of(t) == dialect(ctx)
+        && ctx.arguments(t).length == 1 && ctx.arguments(t)[0] is .type_ref(result) else { return null; }
+    return result;
+}
+
+/// 拥有指针只改变句柄的移动和退出方式，任务的结果类型保持不变。
+public ir.Type? handle_result(ir.Context& ctx, ir.Type t) {
+    return task_result(ctx, mem.boxed(ctx, t) ?? t);
+}
+
+Int verify_wait(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    _ sig = ctx.signature(op);
+    if (sig.inputs != 1 || sig.outputs != 1 || attrs.length != 0) { return 1; }
+    _ handle = ctx.input(sig, 0);
+    _ owned = mem.boxed(ctx, handle) != null;
+    if (string.equal(ctx.operation_name(op), "release_owner") && !owned
+        || string.equal(ctx.operation_name(op), "join") && owned) { return 2; }
+    guard handle_result(ctx, handle) is .some(result) else { return 2; }
+    _ value = string.equal(ctx.operation_name(op), "await");
+    _ expected = if value { result } else { ctx.intern_type(func.dialect(ctx), "unit") };
+    return if ctx.output(sig, 0) == expected { 0 } else { 3 };
+}
+
+/// 同步取消只借用任务。等待和退出清理才会消费它。
+Int verify_cancel(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
+    _ sig = ctx.signature(op);
+    if (sig.inputs != 1 || sig.outputs != 1 || attrs.length != 0) { return 1; }
+    guard loan_types.referent(ctx, ctx.input(sig, 0)) is .some(t) && handle_result(ctx, t) != null else { return 2; }
+    return if ctx.output(sig, 0) == ctx.intern_type(func.dialect(ctx), "unit") { 0 } else { 3 };
+}
+
+public struct TaskOps: Copyable, Sendable {
+    public ir.OperationName start;
+    public ir.OperationName detached;
+    public ir.OperationName wait;
+    public ir.OperationName cancel;
+    public ir.OperationName cancel_and_wait;
+    // 结构化退出已向全部子任务发出取消。只等待终态并丢弃结果，不向父任务传播取消。
+    public ir.OperationName join;
+    // 拥有者只放弃句柄，运行中的任务仍可能访问捕获。
+    public ir.OperationName release_owner;
+    public ir.OperationName domain_ref;
+    public ir.OperationName end_domain;
+
+    public Bool contains(self, ir.OperationName kind) {
+        return kind == self.domain_ref || kind == self.end_domain || kind == self.start
+            || kind == self.detached || kind == self.wait
+            || kind == self.cancel || kind == self.cancel_and_wait || kind == self.join || kind == self.release_owner;
+    }
+
+    public TaskOps define(
+        ir.Context&! ctx, RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&> verify_start
+    ) {
+        _ d = dialect(ctx);
+        ir.Type[0] empty = [];
+        ir.Type[1] one = [ctx.intern_type(func.dialect(ctx), "unit")];
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&>? begin = verify_start;
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&>? finish = verify_wait;
+        RawFn<Int, ir.Context&, ir.OperationName, ir.Attribute[]&>? request = verify_cancel;
+        ir.Type[2] pair = [one[0], one[0]];
+        return TaskOps(
+            domain_ref = ctx.define(d, "domain_ref", .effectful, pair[..], one[..])$.some(),
+            end_domain = ctx.define(d, "end_domain", .effectful, one[..], one[..])$.some(),
+            start = ctx.define(d, "start", .effectful, empty[..], one[..],
+                verifier = begin, variadic_inputs = true)$.some(),
+            detached = ctx.define(d, "start_detached", .effectful, empty[..], one[..],
+                verifier = begin, variadic_inputs = true)$.some(),
+            wait = ctx.define(d, "await", .effectful, one[..], one[..], verifier = finish)$.some(),
+            cancel = ctx.define(d, "cancel", .effectful, one[..], one[..], verifier = request)$.some(),
+            release_owner = ctx.define(d, "release_owner", .effectful, one[..], one[..], verifier = finish)$.some(),
+            join = ctx.define(d, "join", .effectful, one[..], one[..], verifier = finish)$.some(),
+            cancel_and_wait = ctx.define(d, "cancel_and_await", .effectful, one[..], one[..],
+                verifier = finish)$.some()
+        );
+    }
+}

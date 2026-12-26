@@ -210,8 +210,8 @@ check_cold_hot_and_profiles() {
   cmp "$WORK_DIR/cold.symbols" "$WORK_DIR/hot.symbols"
 
   compile_executable "$JIANGC" "$cache" "$WORK_DIR/release.log" "$release" "$input" release
-  require_stat_eq "$WORK_DIR/release.log" artifact_object_miss 0
-  require_stat_eq "$WORK_DIR/release.log" artifact_emitted_units 0
+  require_stat_ge "$WORK_DIR/release.log" artifact_object_miss 1
+  require_stat_ge "$WORK_DIR/release.log" artifact_emitted_units 1
   expect_exit "$release" 52
 
   compile_executable "$JIANGC" "$cache" "$WORK_DIR/release-hot.log" "$release" "$input" release
@@ -713,34 +713,46 @@ check_shared_generic_callers() {
   expect_exit "$WORK_DIR/shared-generic-unreachable" 0
 }
 
-check_release_whole_package_state() {
-  local fixture="$WORK_DIR/release-whole-package.jiang"
-  local cache="$WORK_DIR/release-whole-package-cache"
-  local output="$WORK_DIR/release-whole-package"
-  printf '%s\n' \
-    'Int hidden() { 1 }' \
-    'Int main() { hidden() - 1 }' >"$fixture"
 
-  compile_executable "$JIANGC" "$cache" "$WORK_DIR/release-whole-cold.log" \
-    "$output" "$fixture" release
-  require_stat_eq "$WORK_DIR/release-whole-cold.log" artifact_object_hit 0
-  require_stat_eq "$WORK_DIR/release-whole-cold.log" artifact_object_miss 0
-  require_stat_eq "$WORK_DIR/release-whole-cold.log" artifact_emitted_units 0
-  [ -z "$(find "$cache" -type f -name '*.o' -print -quit)" ] \
-    || fail "release wrote fine-grained work-product objects"
-
-  perl -0pi -e 's/Int hidden\(\) \{ 1 \}/Int hidden() { 2 }/' "$fixture"
-  compile_executable "$JIANGC" "$cache" "$WORK_DIR/release-whole-stale.log" \
-    "$output" "$fixture" release
-  require_stat_eq "$WORK_DIR/release-whole-stale.log" artifact_object_hit 0
-  require_stat_eq "$WORK_DIR/release-whole-stale.log" artifact_object_stale 0
-  require_stat_eq "$WORK_DIR/release-whole-stale.log" artifact_emitted_units 0
-  expect_exit "$output" 1
-
-  compile_executable "$JIANGC" "$cache" "$WORK_DIR/release-whole-hot.log" \
-    "$output" "$fixture" release
-  require_stat_eq "$WORK_DIR/release-whole-hot.log" artifact_no_op_hits 1
-  require_stat_eq "$WORK_DIR/release-whole-hot.log" artifact_parsed_sources 0
+# 两个调用方共享泛型和全局存储。只更改一个函数体时，另一调用方及入口必须复用对象。
+check_file_objects() {
+  local fixture="$WORK_DIR/file units" cache="$WORK_DIR/file cache" mode log output
+  mkdir -p "$fixture"
+  cat >"$fixture/main.jiang" <<'JIANG'
+alias left = import "./left.jiang";
+alias right = import "./right.jiang";
+Int main() { left.read() + right.read() }
+JIANG
+  cat >"$fixture/original" <<'JIANG'
+public Int x! = 1;
+public T identity<T>(T value) { value }
+JIANG
+  printf '%s\n' 'alias shared = import "./common.jiang";' \
+    'public Int read() { shared.identity<Int>(shared.x + 20) }' >"$fixture/right.jiang"
+  for mode in debug release; do
+    log="$fixture/$mode.log"
+    output="$fixture/$mode"
+    cp "$fixture/original" "$fixture/common.jiang"
+    cp "$fixture/right.jiang" "$fixture/left.jiang"
+    compile_executable "$JIANGC" "$cache" "$log" "$output" "$fixture/main.jiang" "$mode"
+    require_stat_eq "$log" artifact_object_miss 4
+    require_stat_eq "$log" artifact_object_hit 0
+    expect_exit "$output" 42
+    sed 's/+ 20/+ 21/' "$fixture/right.jiang" >"$fixture/left.jiang"
+    compile_executable "$JIANGC" "$cache" "$log" "$output" "$fixture/main.jiang" "$mode"
+    require_stat_eq "$log" artifact_object_hit 3
+    require_stat_eq "$log" artifact_object_miss 1
+    expect_exit "$output" 43
+    compile_executable "$JIANGC" "$cache" "$log" "$output" "$fixture/main.jiang" "$mode"
+    require_stat_eq "$log" artifact_object_hit 4
+    require_stat_eq "$log" artifact_object_miss 0
+    expect_exit "$output" 43
+    sed 's/x! = 1/x! = 2/' "$fixture/original" >"$fixture/common.jiang"
+    compile_executable "$JIANGC" "$cache" "$log" "$output" "$fixture/main.jiang" "$mode"
+    require_stat_eq "$log" artifact_object_hit 3
+    require_stat_eq "$log" artifact_object_miss 1
+    expect_exit "$output" 45
+  done
 }
 
 check_global_only_dependency() {
@@ -1239,6 +1251,188 @@ check_language_dylib() {
     bash "$ROOT_DIR/script/test.sh"
 }
 
+# 直接记录真实驱动调用。只改链接对象时复用模块，链接仍须消费新的文件内容。
+check_module_objects() (
+  local dir="$WORK_DIR/module objects"
+  local cache="$dir/cache A"
+  mkdir -p "$dir"
+  export REAL_DRIVER
+  REAL_DRIVER="$(command -v "${LLVM_CLANG:-clang}")"
+  export CALLS="$dir/calls"
+  cat >"$dir/driver" <<'EOF'
+#!/bin/sh
+set -eu
+case " $* " in
+  *" -c "*) echo compile >>"$CALLS" ;;
+  *) echo link >>"$CALLS"
+     if [ -n "${FAIL_LINK:-}" ]; then exit 7; fi
+     if [ -n "${MUTATE_SOURCE:-}" ]; then printf 'Int main() { 0 }\n' >"$MUTATE_SOURCE"; fi ;;
+esac
+exec "$REAL_DRIVER" "$@"
+EOF
+  chmod +x "$dir/driver"
+  printf 'extern [C] Int value(); Int main() { unsafe { value() } }\n' >"$dir/main.jiang"
+  make_value() {
+    printf '#include <stdint.h>\nintptr_t value(void) { return %s; }\n' "$1" |
+      "$REAL_DRIVER" -x c -c -o "$dir/$2.o" -
+  }
+  build_module() {
+    local name="$1" expected="$2"
+    shift 2
+    : >"$CALLS"
+    "$JIANGC" --linker "$dir/driver" --artifact-cache-dir "$cache" --artifact-stats \
+      -o "$dir/$name" "$@" "$dir/main.jiang" >"$dir/$name.log" 2>&1
+    [ "$(paste -sd , "$CALLS")" = "$expected" ] || fail "unexpected driver calls for $name"
+  }
+  check_exit() {
+    local status=0
+    "$dir/$1" || status=$?
+    [ "$status" = "$2" ] || fail "$1 returned $status"
+  }
+  make_value 41 first
+  make_value 42 second
+  build_module cold compile,link --link-arg "$dir/first.o"
+  check_exit cold 41
+  require_stat_eq "$dir/cold.log" artifact_object_miss 1
+  build_module warm link --link-arg "$dir/second.o"
+  check_exit warm 42
+  require_stat_eq "$dir/warm.log" artifact_object_hit 1
+  make_value 43 second
+  build_module relink link --link-arg "$dir/second.o"
+  check_exit relink 43
+  printf broken >"$(find "$cache" -name '*.o' -type f)"
+  build_module repaired compile,link --link-arg "$dir/first.o"
+  require_stat_eq "$dir/repaired.log" artifact_object_stale 1
+  check_exit repaired 41
+  build_module hot link --link-arg "$dir/first.o"
+  build_module optimized compile,link --mode release --link-arg "$dir/first.o"
+  build_module raw.o compile --emit-obj
+  build_module again.o '' --emit-obj --link-arg ignored
+  cmp "$dir/raw.o" "$dir/again.o"
+  cache="$dir/cache B"
+  if FAIL_LINK=1 "$JIANGC" --linker "$dir/driver" --artifact-cache-dir "$cache" \
+      -o "$dir/failed" "$dir/main.jiang" --link-arg "$dir/first.o" >"$dir/failed.log" 2>&1; then
+    fail "failed link accepted"
+  fi
+  grep -Fq 'link failed' "$dir/failed.log"
+  build_module recovered compile,link --link-arg "$dir/first.o"
+  printf 'extern [C] Int value(); Int main() { unsafe { value() + 1 } }\n' >"$dir/main.jiang"
+  build_module changed compile,link --link-arg "$dir/first.o"
+  check_exit changed 42
+  printf '\n# driver revision\n' >>"$dir/driver"
+  build_module driver_change compile,link --link-arg "$dir/first.o"
+  check_exit driver_change 42
+  build_module final link --link-arg "$dir/first.o"
+  check_exit final 42
+  # 同一份输入交付多种产物。安装名和输出路径仅在链接阶段使用。
+  printf '@link_symbol("jiang_value") public Int value() { 42 } Int main() { value() }\n' >"$dir/main.jiang"
+  build_module libA.so compile,link --emit-dylib
+  build_module libB.so link --emit-dylib
+  if [ "$(uname -s)" = Darwin ]; then
+    otool -D "$dir/libB.so" | grep -Fxq '@rpath/libB.so'
+  fi
+  build_module host.o compile --emit-obj
+  build_module wasm.o compile --emit-obj --target wasm32-unknown-unknown
+  build_module wasm-copy.o '' --emit-obj --target wasm32-unknown-unknown
+  cmp "$dir/wasm.o" "$dir/wasm-copy.o"
+  file "$dir/wasm.o" | grep -qi webassembly
+  build_module host-again.o '' --emit-obj
+  cmp "$dir/host.o" "$dir/host-again.o"
+  printf 'PASS shared library install name and host/wasm objects\n'
+
+  cache="$dir/race"
+  printf 'previous\n' > "$dir/old"
+  cp "$dir/old" "$dir/unchanged"
+  if MUTATE_SOURCE="$dir/main.jiang" "$JIANGC" --linker "$dir/driver" --artifact-cache-dir "$cache" \
+      -o "$dir/unchanged" "$dir/main.jiang" >"$dir/race.log" 2>&1; then
+    fail "changed source accepted"
+  fi
+  grep -Fq 'input changed during compilation' "$dir/race.log"
+  cmp "$dir/old" "$dir/unchanged"
+  [ ! -d "$cache" ] || [ -z "$(find "$cache" -name '*.o' -print -quit)" ] || fail "published stale object"
+  printf 'Int main() { 42 }\n' >"$dir/main.jiang"
+  local a b
+  "$JIANGC" --linker "$dir/driver" --artifact-cache-dir "$cache" -o "$dir/race-a" "$dir/main.jiang" &
+  a=$!
+  "$JIANGC" --linker "$dir/driver" --artifact-cache-dir "$cache" -o "$dir/race-b" "$dir/main.jiang" &
+  b=$!
+  wait "$a"
+  wait "$b"
+  check_exit race-a 42
+  check_exit race-b 42
+  build_module parallel link
+  check_exit parallel 42
+  [ -z "$(find "$cache" -name '.jiang.*' -print -quit)" ] || fail "temporary object left behind"
+  printf 'PASS changed source rejected and concurrent publication\n'
+  printf 'PASS compile, cache hit, relink, corruption, mode, object, failed link, directory, source and driver change\n'
+)
+
+check_metadata_values() {
+  local fixture="$WORK_DIR/metadata values" cache="$WORK_DIR/values cache"
+  local app="$fixture/app" dep="$fixture/dep" cold file
+  mkdir -p "$app" "$dep"
+  printf '%s\n' '#package { name = "meta_app"; root = "main.jiang"; dependencies { dep = "../dep"; } }' > "$app/package.jiang"
+  printf '%s\n' '#package { name = "meta_dep"; root = "lib.jiang"; }' > "$dep/package.jiang"
+  printf '%s\n' 'public struct Empty {}' > "$app/empty.jiang"
+  cat > "$app/main.jiang" <<'JIANG'
+import dep;
+import empty = "./empty.jiang";
+@meta(module: dep.Tag(value = dep.make()))
+@meta(dep.Tag(value = dep.make()))
+@meta(dep.Tag(value = dep.make() + 1))
+struct Data {}
+Int main() { 0 }
+JIANG
+  check_values() {
+    local log="$fixture/$1.log" hit="$2"
+    shift 2
+    "$JIANGC" --check --artifact-stats --artifact-cache-dir "$cache" "$@" "$app" >"$log" 2>&1 || {
+      cat "$log" >&2
+      fail "metadata check failed"
+    }
+    require_stat_eq "$log" artifact_metadata_hit "$hit"
+    require_stat_eq "$log" artifact_metadata_miss "$((1-hit))"
+  }
+  write_helper() {
+    printf 'public struct Tag: Copyable { public Int value; } public Int make() { %s }\n' "$1" > "$dep/lib.jiang"
+  }
+  write_helper 42
+  check_values cold 0
+  cold="$(find "$cache" -type f -name '*.meta')"
+  [ -s "$cold" ] || fail "missing metadata payload"
+  cp "$cold" "$fixture/original"
+  check_values warm 1
+  printf 'bad' > "$cold"
+  check_values corrupt 0
+  cmp "$cold" "$fixture/original"
+  check_values repaired 1
+  write_helper 52
+  check_values changed 0
+  check_values changed_again 1
+  file="$(find "$cache" -type f -name '*.meta' ! -path "$cold")"
+  [ -s "$file" ] || fail "dependency edit reused stale identity"
+  cp "$cold" "$file"
+  check_values misplaced 0
+  check_values repaired_edit 1
+  write_helper 42
+  check_values reverted 1
+  check_values release 0 --mode release
+  check_values release_warm 1 --mode release
+  check_values wasm 0 --target wasm32-unknown-unknown
+  check_values wasm_warm 1 --target wasm32-unknown-unknown
+  printf '%s\n' '#package { name = "meta_dep"; root = "lib.jiang"; version = "2"; }' > "$dep/package.jiang"
+  check_values manifest 0
+  check_values manifest_warm 1
+  local count
+  count="$(find "$cache" -type f -name '*.meta' | wc -l)"
+  write_helper invalid_name
+  if "$JIANGC" --check --artifact-stats --artifact-cache-dir "$cache" "$app" >"$fixture/rejected.log" 2>&1; then
+    fail "metadata cache concealed an invalid dependency"
+  fi
+  [ "$(find "$cache" -type f -name '*.meta' | wc -l)" -eq "$count" ] || fail "published a failed check"
+  printf 'PASS cross-process metadata, corruption, dependency edit, recovery, build mode, target, manifest and failed check\n'
+}
+
 run_check() {
   local name="$1"
   local title="$2"
@@ -1254,6 +1448,8 @@ run_check() {
 command -v "$CC_BIN" >/dev/null 2>&1 || fail "missing C linker: $CC_BIN"
 command -v nm >/dev/null 2>&1 || fail "missing nm"
 
+run_check metadata_values "cross-process metadata values" check_metadata_values
+run_check module_objects "object reuse and output publication" check_module_objects
 run_check cold_hot "cold/hot and profiles" check_cold_hot_and_profiles
 run_check context_lookup "build context lookup recovery and configuration change" check_build_context_lookup
 run_check invalidation "dependency invalidation" check_dependency_invalidation
@@ -1269,7 +1465,7 @@ run_check object_contract "object contract and target" check_emit_object_contrac
 run_check const_generic "const generic closure" check_cross_package_const_generic
 run_check deferred_const "deferred const instance restore and invalidation" check_deferred_const_instances
 run_check shared_generic "shared generic callers" check_shared_generic_callers
-run_check release_units "release whole-package state" check_release_whole_package_state
+run_check release_units "per-file debug and release objects" check_file_objects
 run_check global_only "global-only dependency" check_global_only_dependency
 run_check public_alias "public alias dependency" check_public_alias_dependency
 run_check member_alias "member alias interface ownership" check_member_alias_interface

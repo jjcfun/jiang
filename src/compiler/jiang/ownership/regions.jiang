@@ -1,0 +1,461 @@
+#doc(module)
+    在位置身份消失前，把类型公开的寿命约束转为字段间的依赖，供契约检查和调用点的来源传播共用。
+#end
+
+import ir;
+alias captures = import "../sema/type_check/captures.jiang";
+alias language = import "../syntax/language.jiang";
+alias shapes = import "../sema/type_check/shapes.jiang";
+import loan_types;
+alias lifetime = loan_types.lifetime;
+import func;
+alias map = import "../../support/map.jiang";
+alias list = import "../../support/list.jiang";
+
+/// 读取 target 时还要求 source 存活。类型布局确定后计算闭包，包括嵌套记录和环。
+public struct Relation: Copyable, Sendable {
+    public ir.Type t;
+    public Int target;
+    public Int source;
+}
+
+/// 形参按签名序号和物理借用位置编号。参数间的覆盖要求独立于实际写回。
+public struct Slot: Copyable, Equatable, Sendable {
+    public Int parameter;
+    public Int leaf;
+
+    /// 动态视图把接收者及其内部借用统一保存在位置零，其他参数保留全部字段。
+    Slot projected(self, Bool erase_receiver, Int offset) {
+        if (erase_receiver && self.parameter == 0) { return Slot(parameter = 0, leaf = 0); }
+        return Slot(parameter = self.parameter + offset, leaf = self.leaf);
+    }
+
+    ir.Attribute path(self, ir.Context& ctx, ir.DialectId d) {
+        ir.Parameter[2] args = [.integer(self.parameter), .integer(self.leaf)];
+        return ctx.attribute(d, "param", args[..]);
+    }
+
+    public Bool equal(Slot& a, Slot& b) { return a.parameter == b.parameter && a.leaf == b.leaf; }
+}
+
+Void add_flow(
+    ir.Context& ctx, ir.DialectId d, list.ArrayList<ir.Parameter>&! flows, ir.Attribute from, ir.Attribute to
+) {
+    lifetime.insert_flow(ctx, flows, lifetime.flow(ctx, d, from, to));
+}
+
+public struct Bound: Copyable, Sendable {
+    public ir.Attribute signature;
+    public Slot target;
+    public Slot source;
+}
+
+/// 返回来源按参数和物理位置编号，引用的位置零表示地址。
+public struct Source: Copyable, Sendable {
+    public ir.Attribute signature;
+    public Int parameter;
+    public Int input;
+    public Int output;
+}
+
+/// 返回来源与被清空的位置都由具体方法证明。位置列表驻留在当前 IR 上下文中。
+public struct ReceiverProof: Copyable, Sendable {
+    public Bool fields = false;
+    public ir.Attribute? cleared = null;
+    public ir.Attribute? forwarded = null;
+}
+
+/// 只发布已经通过所有权检查的方法结论。递归回边仍使用公开契约。
+public struct Receivers: Movable {
+    map.WyHashMap<Int, ReceiverProof> results! = map.WyHashMap<Int, ReceiverProof>();
+
+    public Bool empty(self) { return self.results.empty(); }
+
+    public Bool ready(self, ir.Symbol symbol) { return self.results.has(symbol.index); }
+
+    public Void replace(Self&! self, Self&! updates, ir.Symbol symbol) {
+        self.results.set(symbol.index, updates.results.take(symbol.index)$.some());
+    }
+
+    public Bool agrees(self, Self& other, ir.Symbol symbol) {
+        guard self.results.get(symbol.index) is .some(before) && other.results.get(symbol.index) is .some(after)
+            else { return false; }
+        return before.fields == after.fields && before.cleared == after.cleared
+            && before.forwarded == after.forwarded;
+    }
+
+    public Void publish(Self&! self, ir.Symbol symbol, ReceiverProof proof) {
+        self.results.set(symbol.index, proof);
+    }
+
+    public ReceiverProof? proof(self, ir.Symbol symbol) {
+        guard self.results.get(symbol.index) is .some(proved) else { return null; }
+        return proved$.get();
+    }
+}
+
+/// 闭包字段相对环境编号。写回调用的区域约束随来源转交给外层检查。
+public struct CaptureWrite: Copyable, Sendable {
+    public Int field;
+    public Int leaf;
+    public Int parameter;
+    public Int input;
+    public Bool constrained;
+}
+
+/// 栈闭包保存具体环境中的返回来源。位置零是环境自身，不能作为捕获借用传出。
+public struct Captures: Movable, Sendable {
+    public Bool callback! = false;
+    public list.ArrayList<CaptureWrite> writes! = list.ArrayList<CaptureWrite>();
+    public (ir.Type, ir.Type)? types! = null;
+    public list.ArrayList<Int> released! = list.ArrayList<Int>();
+    public list.ArrayList<(Int, Int)> returns! = list.ArrayList<(Int, Int)>();
+}
+
+/// 隐式析构在下一条操作之前读取存储，顺序退出时仍属于原词法作用域。
+public struct DropRead: Copyable, Sendable {
+    public ir.Value slot;
+    public ir.Operation before;
+    public Int start;
+    public ir.Type t;
+    public Int? anchor = null;
+}
+
+/// 公开函数签名的参数约束与返回来源，构造器另按初始化结果补充来源。
+public struct Contracts: Movable, Sendable {
+    public list.ArrayList<DropRead> drops! = list.ArrayList<DropRead>();
+    public list.ArrayList<(ir.Value, Int)> detached_inputs! = list.ArrayList<(ir.Value, Int)>();
+    public map.WyHashMap<Int, Bool> joined! = map.WyHashMap<Int, Bool>();
+    // 直接回调已按入口证明转交来源，不能再叠加擦除后的整个环境。
+    public map.WyHashMap<Int, Int> forwarded_slot! = map.WyHashMap<Int, Int>();
+    public map.WyHashMap<Int, Bool> task_results! = map.WyHashMap<Int, Bool>();
+    public Captures captures! = Captures();
+    public list.ArrayList<(ir.Operation, ir.Value, Int, CaptureWrite)> writes! =
+        list.ArrayList<(ir.Operation, ir.Value, Int, CaptureWrite)>();
+    public list.ArrayList<(ir.Value, Int, ir.Value, Int)> forwarded_loans! =
+        list.ArrayList<(ir.Value, Int, ir.Value, Int)>();
+    public Bool record_proofs! = false;
+    public list.ArrayList<ir.Symbol> proofs! = list.ArrayList<ir.Symbol>();
+
+    public Void read_proof(Self&! self, ir.Symbol symbol) {
+        if (self.record_proofs && (self.proofs.empty() || self.proofs.last_value() != symbol)) {
+            self.proofs.add(symbol);
+        }
+    }
+
+    public list.ArrayList<Relation> relations!;
+    public list.ArrayList<Source> sources!;
+    public list.ArrayList<Bound> bounds!;
+    // 不同方法可以共享同一份契约。具体函数体的证明只能按签名身份查询。
+    map.WyHashMap<Int, ReceiverProof> methods! = map.WyHashMap<Int, ReceiverProof>();
+
+    public ReceiverProof proof(self, ir.Attribute signature) {
+        if self.methods.get(signature.index) is .some(value) { return value$.get(); }
+        return ReceiverProof();
+    }
+
+    public Void record_method(Self&! self, ir.Attribute signature, ReceiverProof proof) {
+        if (proof.fields || proof.cleared != null || proof.forwarded != null) {
+            self.methods.set(signature.index, proof);
+        }
+    }
+
+    public init(self) {
+        self.relations = list.ArrayList<Relation>();
+        self.sources = list.ArrayList<Source>();
+        self.bounds = list.ArrayList<Bound>();
+    }
+
+    /// 只加载当前函数使用的类型覆盖边。签名已带有跨函数传递所需的全部来源。
+    public ir.Location? read_body(
+        Self&! self, ir.Context& ctx, ir.Body& body, ir.OperationName call, ir.OperationName indirect,
+        shapes.Table& layouts
+    ) {
+        _ seen! = map.WyHashMap<Int, Bool>();
+        for Int i in 0..body.value_count() {
+            _ t = body.type_of(body.value(i));
+            if (seen.has(t.index)) { continue; }
+            seen.set(t.index, true);
+            guard layouts.relations(t) is .some(edges) else { continue; }
+            for edge in edges {
+                self.relations.add(Relation(t = t, target = edge.target, source = edge.origin));
+            }
+        }
+        if (!self.read_signature(ctx, body.attrs(body.root())[0])) { return body.location(body.root()); }
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            _ kind = ctx.prototype(body.name(op));
+            if (kind == call && !self.read_signature(ctx, body.attrs(op)[0])) { return body.location(op); }
+            if (kind == indirect) {
+                _ pointer = body.type_of(body.input(op, 0));
+                if func.contract(ctx, pointer) is .some(key)
+                    && !self.read_contract(ctx, key, func.arity(ctx, pointer)) {
+                    return body.location(op);
+                }
+            }
+        }
+        return null;
+    }
+
+    /// 从直接调用的签名恢复物理位置约束。调用者和被调函数使用同一份公开契约。
+    public Bool read_signature(Self&! self, ir.Context& ctx, ir.Attribute signature) {
+        guard func.contract(ctx, signature) is .some(key) else { return true; }
+        return self.read_contract(ctx, key, func.arity(ctx, signature));
+    }
+
+    /// 直接和间接调用均按逻辑形参编号，调用处单独跳过被调指针。
+    Bool read_contract(Self&! self, ir.Context& ctx, ir.Attribute key, Int arity) {
+        if (!lifetime.valid(ctx, ctx.dialect_of(key), key, arity)) { return false; }
+        _ first = self.bounds.len();
+        _ returns = self.sources.len();
+        for Int i in 0..ctx.arguments(key).length {
+            guard lifetime.endpoint(ctx, key, i, false) is .some(origin)
+                && lifetime.argument_index(ctx, origin) is .some(input)
+                && lifetime.endpoint(ctx, key, i, true) is .some(target)
+                && ctx.arguments(origin).length == 2
+                && ctx.arguments(origin)[1] is .integer(src) else { return false; }
+            if lifetime.argument_index(ctx, target) is .some(output) {
+                guard ctx.arguments(target).length == 2 && ctx.arguments(target)[1] is .integer(dst) else {
+                    return false;
+                }
+                self.require(key, Slot(parameter = output, leaf = dst), Slot(parameter = input, leaf = src));
+            } else if ctx.arguments(target).length == 1 && ctx.arguments(target)[0] is .integer(dst) {
+                if (!self.allows(key, input, src, dst)) {
+                    self.sources.add(Source(signature = key, parameter = input, input = src, output = dst));
+                }
+            } else { return false; }
+        }
+        self.finish(key, first, returns);
+        return true;
+    }
+
+    /// 参数和结果类型完全相同时，公开借用位置的编号也保持不变。
+    public Void copy_contract(Self&! self, ir.Attribute prototype, ir.Attribute instance) {
+        for Int i in 0..self.sources.len() {
+            _ edge = self.sources.get(i);
+            if (edge.signature == prototype) {
+                self.sources.add(Source(signature = instance, parameter = edge.parameter, input = edge.input,
+                    output = edge.output));
+            }
+        }
+        for Int i in 0..self.bounds.len() {
+            _ edge = self.bounds.get(i);
+            if (edge.signature == prototype) {
+                self.bounds.add(Bound(signature = instance, target = edge.target, source = edge.source));
+            }
+        }
+    }
+
+    /// 试探函数值只读取声明边，不为落选的候选登记借用来源或约束。
+    public ir.Attribute reference_signature(self, ir.Context& ctx, ir.Attribute signature) {
+        guard self.encode(ctx, signature, false) is .some(key) else { return signature; }
+        return func.with_contract(ctx, signature, key);
+    }
+
+    /// 重验返回来源时只比较参数之间的约束，保留全部写回要求。
+    public Bool preserves_contract(
+        self, ir.Context& ctx, ir.Attribute original, ir.Attribute target, Bool compare_returns
+    ) {
+        _ start = if compare_returns { 0 } else { self.sources.len() };
+        _ before = self.encode(ctx, original, false, returns = start);
+        return before == self.encode(ctx, target, false, returns = start);
+    }
+
+    /// 方法表折叠接收者位置，普通函数指针保留全部字段。两者共用同一契约表示。
+    public ir.Attribute? pointer_contract(
+        Self&! self, ir.Context& ctx, ir.Attribute signature, Bool erase_receiver = false
+    ) {
+        guard self.encode(ctx, signature, erase_receiver) is .some(key) else { return null; }
+        self.register(signature, key, erase_receiver);
+        return key;
+    }
+
+    ir.Attribute? encode(
+        self, ir.Context& ctx, ir.Attribute signature, Bool erase_receiver,
+        Int first = 0, Int returns = 0
+    ) {
+        _ d = language.dialect(ctx);
+        list.ArrayList<ir.Parameter> flows! = list.ArrayList<ir.Parameter>();
+        for edge in self.sources.slice()[returns..] {
+            if (edge.signature != signature) { continue; }
+            _ slot = Slot(parameter = edge.parameter, leaf = edge.input).projected(erase_receiver, 0);
+            _ source = slot.path(ctx, d);
+            ir.Parameter[1] args = [.integer(edge.output)];
+            _ result = ctx.attribute(d, "result", args[..]);
+            add_flow(ctx, d, flows$.mut_ref(), source, result);
+        }
+        for bound in self.bounds.slice()[first..] {
+            if (bound.signature != signature) { continue; }
+            _ source = bound.source.projected(erase_receiver, 0);
+            _ target = bound.target.projected(erase_receiver, 0);
+            if (source == target) { continue; }
+            _ lhs = source.path(ctx, d);
+            _ rhs = target.path(ctx, d);
+            add_flow(ctx, d, flows$.mut_ref(), lhs, rhs);
+        }
+        if (flows.empty()) { return null; }
+        return lifetime.contract(ctx, d, flows.slice());
+    }
+
+    /// 闭包完成后按边集确定匿名签名的键，已登记的契约直接复用。
+    public ir.Attribute? finish_pointer(
+        Self&! self, ir.Context& ctx, ir.Attribute pending, Int first, Int returns
+    ) {
+        self.finish(pending, first, returns);
+        guard self.encode(ctx, pending, false, first, returns) is .some(key) else { return null; }
+        if (self.includes(key, pending)) {
+            self.sources.truncate(returns);
+            self.bounds.truncate(first);
+            return key;
+        }
+        for Int i in returns..self.sources.len() {
+            _ edge = self.sources.get(i);
+            self.sources.set(i, Source(signature = key, parameter = edge.parameter,
+                input = edge.input, output = edge.output));
+        }
+        for Int i in first..self.bounds.len() {
+            _ edge = self.bounds.get(i);
+            self.bounds.set(i, Bound(signature = key, target = edge.target, source = edge.source));
+        }
+        return key;
+    }
+
+    public Void register(
+        Self&! self, ir.Attribute signature, ir.Attribute key, Bool erase_receiver, Int offset = 0
+    ) {
+        _ count = self.sources.len();
+        for Int i in 0..count {
+            _ edge = self.sources.get(i);
+            if (edge.signature != signature) { continue; }
+            _ source = Slot(parameter = edge.parameter, leaf = edge.input).projected(erase_receiver, offset);
+            if (self.allows(key, source.parameter, source.leaf, edge.output)) { continue; }
+            self.sources.add(Source(signature = key, parameter = source.parameter,
+                input = source.leaf, output = edge.output));
+        }
+        _ bounds = self.bounds.len();
+        for Int i in 0..bounds {
+            _ edge = self.bounds.get(i);
+            if (edge.signature != signature) { continue; }
+            _ target = edge.target.projected(erase_receiver, offset);
+            self.require(key, target, edge.source.projected(erase_receiver, offset));
+        }
+    }
+
+    /// 公开签名不含环境。入口的返回来源与参数约束整体后移一位，字段编号保持原值。
+    public ir.Attribute? closure_contract(Self&! self, ir.Context& ctx, ir.Type pointer) {
+        guard func.contract(ctx, pointer) is .some(original) else { return null; }
+        _ base = captures.entry_contract(ctx, pointer);
+        if base is .some(key) { self.register(original, key, false, 1); }
+        return base;
+    }
+
+    /// 可能延长独占实参借用时，调用点需要为已有句柄创建独立重借用。
+    public Bool has_bounds(self, ir.Attribute? key) {
+        if (key == null) { return false; }
+        for edge in self.bounds.slice() { if (edge.signature == key) { return true; } }
+        return false;
+    }
+
+    public Bool covers(self, ir.Attribute signature, Slot target, Slot source) {
+        if (target == source) { return true; }
+        for edge in self.bounds.slice() {
+            if (edge.signature == signature && edge.target == target && edge.source == source) { return true; }
+        }
+        return false;
+    }
+
+    /// 形参内的区域关系已由类型声明闭合。搬移共享区域的字段不引入新的调用方约束。
+    public Bool covers_argument(self, ir.Attribute signature, ir.Type t, Slot target, Slot source) {
+        if (self.covers(signature, target, source)) { return true; }
+        if (target.parameter != source.parameter) { return false; }
+        for edge in self.relations.slice() {
+            if (edge.t == t && edge.target == target.leaf && edge.source == source.leaf) { return true; }
+        }
+        return false;
+    }
+
+    public Void require(Self&! self, ir.Attribute signature, Slot target, Slot source) {
+        if (!self.covers(signature, target, source)) {
+            self.bounds.add(Bound(signature = signature, target = target, source = source));
+        }
+    }
+
+    /// 对声明的参数约束求传递闭包，返回值也可来自其声明来源所依赖的参数。
+    public Void finish(Self&! self, ir.Attribute signature, Int first, Int returns) {
+        _ end = self.bounds.len();
+        if (first == end) { return; }
+        Int cursor! = first;
+        while cursor < self.bounds.len() {
+            _ edge = self.bounds.get(cursor);
+            cursor += 1;
+            for Int i in first..end {
+                _ next = self.bounds.get(i);
+                if (edge.source == next.target) { self.require(signature, edge.target, next.source); }
+            }
+        }
+        for Int i in returns..self.sources.len() {
+            _ edge = self.sources.get(i);
+            _ slot = Slot(parameter = edge.parameter, leaf = edge.input);
+            for bound in self.bounds.slice()[first..] {
+                if (bound.target != slot) { continue; }
+                _ source = bound.source;
+                if (self.allows(signature, source.parameter, source.leaf, edge.output)) { continue; }
+                self.sources.add(Source(signature = signature, parameter = source.parameter,
+                    input = source.leaf, output = edge.output));
+            }
+        }
+    }
+
+    /// 实现可以减少返回来源或参数间的寿命要求，不能新增调用方未承诺的约束。
+    public Bool includes(self, ir.Attribute signature, ir.Attribute other) {
+        for edge in self.bounds.slice() {
+            if (edge.signature == other && !self.covers(signature, edge.target, edge.source)) { return false; }
+        }
+        for edge in self.sources.slice() {
+            if (edge.signature == other
+                && !self.allows(signature, edge.parameter, edge.input, edge.output)) { return false; }
+        }
+        return true;
+    }
+
+    public Void connect(Self&! self, ir.Type t, Source source) {
+        self.sources.add(source);
+        for edge in self.relations.slice() {
+            if (edge.t != t || edge.target != source.input) { continue; }
+            self.sources.add(Source(signature = source.signature, parameter = source.parameter,
+                input = edge.source, output = source.output));
+        }
+    }
+
+    public Bool allows(self, ir.Attribute signature, Int param, Int input, Int output) {
+        for edge in self.sources.slice() {
+            if (edge.signature == signature && edge.parameter == param
+                && edge.input == input && edge.output == output) { return true; }
+        }
+        return false;
+    }
+}
+
+/// 只处理当前类型新登记的边。每个起点只展开一次相同位置，环不产生自依赖。
+public Void close(ir.Type t, Int count, list.ArrayList<Relation>&! edges, Int start) {
+    _ end = edges.len();
+    if (start == end) { return; }
+    list.ArrayList<Int> visited! = list.ArrayList<Int>(count);
+    for Int i in 0..count { visited.add(-1); }
+    list.ArrayList<Int> pending! = list.ArrayList<Int>();
+    for Int i in 0..count {
+        visited.set(i, i);
+        pending.add(i);
+        while !pending.empty() {
+            _ current = pending.remove_last();
+            for Int j in start..end {
+                _ edge = edges.get(j);
+                if (edge.target != current || visited.get(edge.source) == i) { continue; }
+                visited.set(edge.source, i);
+                pending.add(edge.source);
+                if (current == i) { continue; }
+                edges.add(Relation(t = t, target = i, source = edge.source));
+            }
+        }
+    }
+}

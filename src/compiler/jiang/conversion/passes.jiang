@@ -1,0 +1,439 @@
+#doc(module)
+    在函数体上执行 Jiang 到 Core 和 LLVM 的转换与验证。
+#end
+
+import ir;
+alias domains = import "../../support/domains.jiang";
+import parametric;
+alias representation = import "./representation.jiang";
+alias reachability = import "./reachability.jiang";
+alias emit = import "../../backend/emit.jiang";
+import mem;
+import llvm;
+alias reporter = import "../../diagnostic/reporter.jiang";
+alias diagnostic = import "../../diagnostic.jiang";
+alias source = import "../../source.jiang";
+alias jiang = import "../definitions.jiang";
+alias cleanup = import "../ownership/cleanup.jiang";
+alias placement = import "../ownership/placement.jiang";
+alias tail = import "./tail_calls.jiang";
+alias frames = import "./frame.jiang";
+alias convert = import "./context.jiang";
+import std;
+import func;
+alias map = import "../../support/map.jiang";
+alias list = import "../../support/list.jiang";
+
+alias problems = import "../diagnostics.jiang";
+alias result_kind = import "../output.jiang";
+
+/// 内存序在核心库的分派分支中已经是常量，不能把动态值直接交给原子指令。
+Bool lower_atomic(convert.Context& p, ir.Body&! body, ir.Operation op, mem.AtomicKind kind) {
+    _ ctx = p.ctx$.ref();
+    _ count = if kind == .load { 1 } else if kind == .compare_exchange { 3 } else { 2 };
+    _ orders = if kind == .compare_exchange { 2 } else { 1 };
+    guard body.input_count(op) == count + orders
+        && p.loan_access(body.type_of(body.input(op, 0))) == false
+        && p.integer_bits(body, body.input(op, count)) is .some(bits)
+        && bits <= UInt64(4) && mem.order(Int(bits)) is .some(success) else { return false; }
+    mem.Order? failure! = null;
+    if (orders == 2) {
+        guard p.integer_bits(body, body.input(op, count + 1)) is .some(raw)
+            && raw <= UInt64(4) && mem.order(Int(raw)) is .some(f) else { return false; }
+        failure = f;
+    }
+    _ access = mem.Atomic(kind = kind, success = success, failure = failure);
+    if (!access.valid()) { return false; }
+    ir.Attribute[1] attrs = [access.encode(ctx)];
+    _ address = body.input(op, 0);
+    _ t = body.type_of(address);
+    ir.Value[3] inputs! = [address, address, address];
+    ir.Type[3] types! = [t, t, t];
+    for Int i in 1..count {
+        inputs[i] = body.input(op, i);
+        types[i] = body.type_of(inputs[i]);
+    }
+    ir.Type[1] outputs = [body.type_of(body.result(op))];
+    _ name = ctx.specialize(p.memory.atomic, types[..count], outputs[..]);
+    return body.refine(ctx, op, name, inputs[..count], attrs[..]);
+}
+
+/// 所有权检查已展开取消与正常清理，帧布局只消费最终控制流。
+Bool lower_suspensions(convert.Context& p, ir.Body&! body, diagnostic.DiagnosticStore&! diagnostics) {
+    _ ctx = p.ctx$.ref();
+    if (body.name(body.root()) != p.source.func || !func.is_async(ctx, body.attrs(body.root())[0])) { return true; }
+    if (frames.bind(p, body)) { return true; }
+    return problems.report(diagnostics, body.location(body.root()), "invalid_coroutine", "invalid suspension or frame");
+}
+
+Bool asynchronous(convert.Context& p, ir.Body& body) {
+    return body.name(body.root()) == p.source.func && func.is_async(p.ctx$.ref(), body.attrs(body.root())[0]);
+}
+
+/// 同步函数也可以创建直接任务或返回拥有句柄，需要与析构回调一起发布。
+public Bool task_group(convert.Context& p, ir.Body& body, jiang.applications.Bindings&? bindings = null) {
+    if (asynchronous(p, body)) { return true; }
+    if (body.name(body.root()) != p.source.func) { return false; }
+    for Int i in 1..body.operation_count() {
+        _ op = body.operation(i);
+        _ kind = p.ctx.prototype(body.name(op));
+        if (p.tasks.contains(kind) || cleanup.recursive_call(p, body, op) != null) { return true; }
+        if kind == p.source.address_of && func.is_async(p.ctx$.ref(), body.attrs(op)[0])
+            && func.linkage(p.ctx$.ref(), body.attrs(op)[0]) != null { return true; }
+        if kind == p.source.call && bindings is .some(info)
+            && func.symbol(p.ctx$.ref(), body.attrs(op)[0]) is .some(symbol)
+            && info.names.origin(p.ctx$.ref(), symbol) is .some(header)
+            && (jiang.signatures.sync_entry(p.ctx$.ref(), header.method)
+                || frames.continuation_method(p.ctx$.ref(), body.attrs(op)[0], info)) { return true; }
+    }
+    return false;
+}
+
+/// 原定义在全部产物验证通过之前保持原样。重复请求失败的转换仍从源码签名开始。
+public async list.ArrayList<ir.Body>? lower_group(
+    convert.Context& p, ir.Body& source, diagnostic.DiagnosticStore&! diagnostics,
+    jiang.applications.Bindings& bindings
+) {
+    _ ctx = p.ctx$.ref();
+    _ loc = source.location(source.root());
+    ir.Replacement[0] empty = [];
+    _ output! = list.ArrayList<ir.Body>();
+    _ body! = source.clone_with(ctx, empty[..]);
+    if (asynchronous(p, source) && !frames.bind_caller(p, body$.mut_ref())) {
+        problems.report(diagnostics, loc, "invalid_coroutine", "invalid async caller");
+        return null;
+    }
+    _ helpers! = list.ArrayList<ir.Body>();
+    if (!frames.bind_tasks(p, body$.mut_ref(), helpers$.mut_ref(), bindings)) {
+        problems.report(diagnostics, loc, "unsupported_async_lowering", "task execution domain or lifetime");
+        return null;
+    }
+    if (asynchronous(p, source) && !frames.bind(p, body$.mut_ref(), output$.mut_ref(), bindings)) {
+        problems.report(diagnostics, loc, "invalid_coroutine", "invalid resume dispatch");
+        return null;
+    }
+    // 首项必须是原符号的入口。恢复入口和析构回调只通过生成的取址边可达。
+    _ resume = if asynchronous(p, source) { output.len() } else { -1 };
+    output.add(body);
+    output.append_all(helpers);
+    cleanup.recursive_helpers(p, bindings, output$.mut_ref());
+    for Int i in 0..output.len() {
+        if (!lower_core(p, output.mut_ref_at(i), diagnostics, bindings, resume = i == resume)) { return null; }
+    }
+    return output;
+}
+
+/// 转储和运行期发射共用同一套目标转换与验证。
+public async Bool lower_core(
+    convert.Context& p, ir.Body&! body, diagnostic.DiagnosticStore&! diagnostics,
+    jiang.applications.Bindings& bindings, ir.Type? result = null, Bool resume = false
+) {
+    _ ctx = p.ctx$.ref();
+    _ layouts = bindings.layouts;
+    // 无体内建声明没有外部链接目标。入口和选中的单个调用都必须先完成内建降级。
+    if body.name(body.root()) == p.source.func && body.block_count() == 0
+        && func.symbol(ctx, body.attrs(body.root())[0]) is .some(symbol)
+        && bindings.names.origin(ctx, symbol) is .some(header) && header.intrinsic() {
+        return problems.report(diagnostics, body.location(body.root()), "unsupported_builtin_lowering", "builtin entry");
+    }
+    if (asynchronous(p, body)) {
+        return problems.report(diagnostics, body.location(body.root()), "unsupported_async_lowering", "async entry");
+    }
+    // 所有权检查完成后，按唯一使用链将构造目标直接绑定到最终存储。
+    placement.Placement? plan! = null;
+    if body.name(body.root()) == p.source.func && body.block_count() > 0
+        && func.component(ctx, body.attrs(body.root())[0], 0) is .some(t)
+        && layouts.fixed_result(ctx, body.attrs(body.root())[0], t) {
+        plan = placement.Placement(p.loan_ops(), resume);
+        if plan is .some(ref! selected) && !selected.bind_result(p, body, body.root(), t) {
+            return problems.report(diagnostics, body.location(body.root()), "invalid_placement", "cannot bind result");
+        }
+    }
+    Int i! = body.operation_count();
+    while i > 1 {
+        i -= 1;
+        _ op = body.operation(i);
+        _ kind = p.ctx.prototype(body.name(op));
+        _ direct = kind == p.source.call || kind == p.source.address_of;
+        if (kind == p.checkpoint || p.tasks.contains(kind) || kind == p.control.suspend
+            || kind == p.control.cleanup || kind == p.control.poll
+            || kind == p.source.call && func.is_async(ctx, body.attrs(op)[0])
+            || kind == p.source.call_indirect && func.is_async(ctx, body.type_of(body.input(op, 0)))) {
+            return problems.report(diagnostics, body.location(op), "unsupported_async_lowering", "async call or address");
+        }
+        if direct && func.symbol(ctx, body.attrs(op)[0]) is .some(symbol)
+            && bindings.names.origin(ctx, symbol) is .some(header) && header.intrinsic() {
+            if kind == p.source.call && header.atomic(ctx) is .some(action) {
+                if (lower_atomic(p, body, op, action)) { continue; }
+                return problems.report(diagnostics, body.location(op), "invalid_atomic_operation", "invalid atomic operation");
+            }
+            return problems.report(diagnostics, body.location(op), "unsupported_builtin_lowering", "builtin call or address");
+        }
+        if (kind == p.source.address_of && func.is_async(ctx, body.attrs(op)[0])) {
+            if (!frames.bind_address(p, body, op)) {
+                return problems.report(diagnostics, body.location(op), "unsupported_async_lowering", "async address");
+            }
+            continue;
+        }
+        if direct && func.component(ctx, body.attrs(op)[0], 0) is .some(t)
+            && layouts.fixed_result(ctx, body.attrs(op)[0], t) {
+            if (kind == p.source.address_of) {
+                return problems.report(diagnostics, body.location(op), "non_movable_value_transfer", "indirect result");
+            }
+            if !(plan$.ref() is .some(_)) { plan = placement.Placement(p.loan_ops(), resume); }
+            if plan is .some(ref! selected) && !selected.bind_result(p, body, op, t) {
+                return problems.report(diagnostics, body.location(op), "invalid_placement", "cannot bind call result");
+            }
+        }
+        // 可移动值保留原求值点，旧对象的析构不能提前到构造实参的最后一次读取之前。
+        if kind == p.construct
+            && p.element(body.type_of(body.input(op, 0))) is .some(t) && !layouts.movable(t) {
+            if !(plan$.ref() is .some(_)) { plan = placement.Placement(p.loan_ops(), resume); }
+            if plan is .some(ref! selected) { selected.collect(p, body, op); }
+        }
+        if parametric.layout_type(p.ctx$.ref(), body.name(op), body.attrs(op)) is .some(t) {
+            guard representation.answer(p.ctx$.ref(), t, body.attrs(op)[0]) is .some(value) else {
+                return problems.report(diagnostics, body.location(op), "invalid_layout", "expected a concrete type");
+            }
+            ir.Attribute[1] attrs = [value];
+            if (!body.refine(p.ctx$.ref(), op, p.math.constant, attrs[..])) {
+                return problems.report(diagnostics, body.location(op), "invalid_layout", "invalid layout query");
+            }
+        }
+    }
+    if plan is .some(ref! selected) && !selected.finish(p, body) {
+        return problems.report(diagnostics, body.location(body.root()), "invalid_placement", "cannot place constructor");
+    }
+    _ passes! = ir.PassManager();
+    if (result != null) { passes.convert(p.comptime_region, p.initializer, p.to_core$.ref()); }
+    else if (body.name(body.root()) == p.globals.global) {
+        passes.convert(p.globals.global, p.memory.globals.global, p.to_core$.ref());
+    }
+    else { passes.convert(p.source.func, p.functions.func, p.to_core$.ref()); }
+    if passes.run(p.ctx$.ref(), body, p.ctx.shared$.ref()) is .some(issue) {
+        return problems.report(diagnostics, issue.location, "core_conversion_failed", "cannot lower to core");
+    }
+    if result is .some(t) {
+        if (p.functions.matches_initializer(p.ctx$.ref(), body, p.initializer, t)) { return true; }
+        return problems.report(diagnostics, body.location(body.root()), "invalid_comptime_region", "invalid core initializer");
+    }
+    if (body.name(body.root()) == p.memory.globals.global) {
+        if (p.memory.globals.matches(p.ctx$.ref(), body, p.functions.ret)) { return true; }
+        return problems.report(diagnostics, body.location(body.root()), "invalid_global", "invalid core global");
+    }
+    if (!p.functions.matches(p.ctx$.ref(), body)) {
+        return problems.report(diagnostics, body.location(body.root()), "invalid_core", "invalid core function");
+    }
+    return true;
+}
+
+/// 同一个已检查实例只转换一次，编译期执行不会消费运行期的可达队列。
+public async Bool prepare(
+    convert.Context& p, reachability.Program&! program, Int index, ir.Location site,
+    diagnostic.DiagnosticStore&! diagnostics, jiang.applications.Bindings& bindings
+) {
+    if (program.definition(index) == null && !program.materialize(p, index, bindings)) {
+        _ loc = if program.request(index) is .some(checked, _) {
+            _ definition = program.templates.get(checked);
+            definition.body.location(definition.body.root())
+        } else { site };
+        return problems.report(diagnostics, loc,
+            "invalid_specialization", "could not materialize checked generic definition");
+    }
+    _ source = program.definition(index)$.some();
+    if (task_group(p, source, bindings)) {
+        guard lower_group(p, source, diagnostics, bindings) is .some(group) else { return false; }
+        _ output! = group;
+        // 原符号继续指向启动入口。恢复函数由普通调用和取址边发现。
+        while output.len() > 1 { program.add_function(p.ctx$.ref(), output.remove_last()); }
+        program.publish(index, output.remove_last());
+        return true;
+    }
+    if (program.owned(index) == null && !program.materialize(p, index, bindings)) { return false; }
+    ir.Body&! body = program.body(index);
+    return body.name(body.root()) == p.functions.func || lower_core(p, body, diagnostics, bindings);
+}
+
+/// 只为可达的 LLVM 操作发射静态数据。不同实例共享字节串，断言位置沿用定义处的源码映射。
+public struct StaticData: Movable {
+    map.WyHashMap<Int, Bool> emitted! = map.WyHashMap<Int, Bool>();
+    Bool reports! = false;
+
+    public Void collect(
+        Self&! self, emit.Output&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops, Int ordinal
+    ) {
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            _ kind = ctx.prototype(body.name(op));
+            if (kind == ops.memory.globals.address_of) {
+                _ binding = mem.Global.decode(ctx, body.attrs(op)[0])$.some();
+                if !self.emitted.has(binding.symbol.index) && mem.byte_data(ctx, binding.symbol) is .some(bytes) {
+                    self.emitted.set(binding.symbol.index, true);
+                    emit.byte_global(text, ctx, binding, bytes);
+                }
+            }
+            if (!text.link_libc || kind != ops.functions.trap
+                || func.failure_reason(ctx, body.attrs(op)) != func.Failure.assertion) {
+                continue;
+            }
+            if (!self.reports) { emit.assertion_runtime(text); self.reports = true; }
+            _ loc = body.location(op);
+            if loc.source is .some(file) {
+                _ site = reporter.diagnostic_location(ctx.sources$.ref(), source.SourceId(file),
+                    std.jiang.Span(loc.start, loc.length));
+                emit.assertion_site(text, ordinal, op, site[..]);
+            } else { emit.assertion_site(text, ordinal, op, "<unknown>"); }
+        }
+    }
+}
+
+/// 可达性确定后转换表只读。每个任务独占函数体和 Pass 的分析缓存。
+public struct Lowered: Movable, Sendable {
+    public ir.Body body;
+    public ir.Issue? issue;
+}
+
+struct LLVMRoots: Copyable, Sendable {
+    ir.OperationName function;
+    ir.OperationName global;
+    tail.TailCalls recursion;
+    ir.OperationName target_function;
+    ir.OperationName target_global;
+
+    LLVMRoots from_pipeline(convert.Context& p) {
+        return LLVMRoots(function = p.functions.func, global = p.memory.globals.global,
+            recursion = tail.TailCalls(functions = p.functions, br = p.branches.br,
+                alloc = p.memory.alloc, alloc_init = p.memory.alloc_init),
+            target_function = p.target.functions.func, target_global = p.target.memory.globals.global);
+    }
+
+    async ir.Issue? apply(
+        self, ir.Context& ctx, ir.RequestManager& shared, ir.ConversionTarget& target, ir.Body&! body
+    ) {
+        _ passes! = ir.PassManager();
+        if (body.name(body.root()) == self.global) { passes.convert(self.global, self.target_global, target); }
+        else {
+            if (body.name(body.root()) == self.function) { self.recursion.apply(ctx, body); }
+            passes.convert(self.function, self.target_function, target);
+        }
+        return passes.run(ctx, body, shared);
+    }
+}
+
+/// 按操作数合并相邻的小函数。单个大函数仍由一个任务独占。
+list.ArrayList<ir.Body> take_group(list.ArrayList<ir.Body?>&! input, Int budget) {
+    _ group! = list.ArrayList<ir.Body>();
+    Int cost! = 0;
+    while !input.empty() && cost < budget {
+        _ body = input.remove_last()$.some();
+        cost += body.operation_count();
+        group.add(body);
+    }
+    return group;
+}
+
+@life()
+async list.ArrayList<Lowered> lower_group(
+    LLVMRoots roots, ir.Context& ctx, ir.RequestManager& shared, ir.ConversionTarget& target,
+    list.ArrayList<ir.Body> group!
+) {
+    _ output! = list.ArrayList<Lowered>(group.len());
+    while !group.empty() {
+        _ body! = group.remove_last();
+        _ issue = roots.apply(ctx, shared, target, body$.mut_ref());
+        _ item = Lowered(body = body, issue = issue);
+        output.add(item);
+    }
+    return output;
+}
+
+/// 逆序收回整批任务，调用方按定义顺序取出并报告错误。任务不借用 Program 或诊断存储。
+@life()
+public async list.ArrayList<Lowered> lower_batch(
+    convert.Context& p, list.ArrayList<ir.Body?>&! input, Int limit, Int budget = 128
+) {
+    assert(limit > 0 && budget > 0 && !input.empty());
+    return convert_batch(p.ctx$.ref(), p.ctx.shared$.ref(), p.to_llvm$.ref(), LLVMRoots.from_pipeline(p),
+        input, limit, budget);
+}
+
+@life()
+async list.ArrayList<Lowered> convert_batch(
+    ir.Context& ctx, ir.RequestManager& shared, ir.ConversionTarget& target, LLVMRoots roots,
+    list.ArrayList<ir.Body?>&! input, Int limit, Int budget
+) {
+    _ group = take_group(input, budget);
+    // 同一预算内挤入许多短函数时，跨域交接与签名检查的开销超过了并行收益。
+    if (limit == 1 || input.empty() || group.len() >= 16) {
+        return lower_group(roots, ctx, shared, target, group);
+    }
+    _ output! = list.ArrayList<Lowered>();
+    submit_groups(ctx, shared, target, roots, input, group, limit, budget, output$.mut_ref());
+    return output;
+}
+
+/// 递归深度受 worker 数量限制。取消时逐层等待，不能让后台任务继续借用转换表。
+async Void submit_groups(
+    ir.Context& ctx, ir.RequestManager& shared, ir.ConversionTarget& target, LLVMRoots roots,
+    list.ArrayList<ir.Body?>&! input, list.ArrayList<ir.Body> group, Int limit, Int budget,
+    list.ArrayList<Lowered>&! output
+) {
+    Task<list.ArrayList<Lowered>> worker = Task(domain = domains.worker) {
+        [ctx, shared, target, roots, group] => lower_group(roots, ctx, shared, target, group)
+    };
+    if (limit > 1 && !input.empty()) {
+        _ next = take_group(input, budget);
+        submit_groups(ctx, shared, target, roots, input, next, limit - 1, budget, output);
+    }
+    output.append_all(worker.await());
+}
+
+public async Bool lower_llvm(
+    convert.Context& p, ir.Body&! body, diagnostic.DiagnosticStore&! diagnostics
+) {
+    _ roots = LLVMRoots.from_pipeline(p);
+    _ failure = roots.apply(p.ctx$.ref(), p.ctx.shared$.ref(), p.to_llvm$.ref(), body);
+    return verify_llvm(p, body, failure, diagnostics);
+}
+
+public Bool verify_llvm(
+    convert.Context& p, ir.Body& body, ir.Issue? failure, diagnostic.DiagnosticStore&! diagnostics
+) {
+    if failure is .some(issue) {
+        return problems.report(diagnostics, issue.location, "llvm_conversion_failed", "cannot lower to LLVM operations");
+    }
+    _ loc = body.location(body.root());
+    if (body.name(body.root()) == p.target.memory.globals.global) {
+        if (!p.target.memory.globals.matches(p.ctx$.ref(), body, p.target.functions.ret)) {
+            return problems.report(diagnostics, loc, "invalid_global", "invalid LLVM global");
+        }
+    } else if (!p.target.functions.matches(p.ctx$.ref(), body)) {
+        return problems.report(diagnostics, loc, "invalid_llvm_function", "invalid LLVM function");
+    }
+    return true;
+}
+
+public async Bool dump_checked(
+    convert.Context& p, ir.Body&! body, result_kind.Output stage, std.StringBuilder&! text,
+    diagnostic.DiagnosticStore&! diagnostics, jiang.applications.Bindings& bindings, ir.Type? result = null
+) {
+    if (stage == .sema_ir) {
+        if (!lower_suspensions(p, body, diagnostics)) { return false; }
+    } else if (task_group(p, body, bindings)) {
+        guard lower_group(p, body, diagnostics, bindings) is .some(group) else { return false; }
+        _ output! = group;
+        for Int i in 0..output.len() {
+            if (!dump(p, output.mut_ref_at(i), stage, text, diagnostics)) { return false; }
+        }
+        return true;
+    } else if (!lower_core(p, body, diagnostics, bindings, result)) { return false; }
+    return dump(p, body, stage, text, diagnostics);
+}
+
+public async Bool dump(
+    convert.Context& p, ir.Body&! body, result_kind.Output stage, std.StringBuilder&! text, diagnostic.DiagnosticStore&! diagnostics
+) {
+    if (stage == .llvm_ir && !lower_llvm(p, body, diagnostics)) { return false; }
+    text.append(ir.format_body(p.ctx$.ref(), body).bytes());
+    return true;
+}
