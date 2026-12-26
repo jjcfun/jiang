@@ -1,0 +1,163 @@
+// compiler-integration
+#doc(module)
+    从 JIR 正文核对借用归属。先按需检查依赖，再对照整包检查、增量编辑和冷编译的结果。
+#end
+import std;
+alias ir = import "../../../../src/compiler/ir";
+alias jiang = import "../../../../src/compiler/dialect/jiang";
+alias convert = import "../../../../src/compiler/pipeline/convert.jiang";
+alias stages = import "../../../../src/compiler/pipeline/stages.jiang";
+alias diagnostic = import "../../../../src/compiler/diagnostic.jiang";
+alias domains = import "../../../../src/compiler/support/domains.jiang";
+alias string = import "../../../../src/compiler/support/string.jiang";
+alias packages = import "../../../../src/compiler/pipeline/package_graph.jiang";
+alias parser = import "../../../../src/compiler/pipeline/parse.jiang";
+alias tasks = import "../../../../src/compiler/pipeline/tasks.jiang";
+alias inputs = import "../../../../src/compiler/pipeline/inputs.jiang";
+alias cold = import "../../ir/framework/cold.jiang";
+
+Void check_bodies(ir.Context& ctx, stages.Publication& output, ir.Symbol root, Int expected) {
+    assert(output.len() == expected + 1);
+    _ count = output.access<Int>({ [ctx, root] data =>
+        Int loans! = 0;
+        for Int i in 0..data.results.len() {
+            _ symbol = data.results.symbol_at(i);
+            _ body = data.results.body_at(i);
+            assert(ir.verify(ctx, body) == null);
+            Int seen! = 0;
+            for Int j in 0..body.operation_count() {
+                _ op = body.operation(j);
+                if jiang.ownership.borrow_kind(ctx, body.name(op)) is .some(kind) {
+                    assert(kind == jiang.ownership.Kind.shared_borrow);
+                    seen += 1;
+                }
+            }
+            assert(seen == (if symbol == root { 0 } else { 1 }));
+            loans += seen;
+        }
+        loans
+    });
+    assert(count == expected);
+}
+
+async Void demand(UInt8[]& text, Bool invalid = false) {
+    _ p! = convert.Pipeline();
+    _ ops = jiang.FunctionOps.define(p.ctx$.mut_ref());
+    _ pass = p.function_pass(ops);
+    p.ctx.measure(p.source.func, .conversion);
+    _ ctx = p.ctx$.ref();
+    _ index! = jiang.signatures.Index(p.word, p.flag);
+    assert(index.intern_module(ctx, 0) == 0);
+    _ input! = jiang.Files();
+    _ errors! = diagnostic.DiagnosticStore();
+    _ file! = parser.ParsedFile.parse(ctx, ops, 0, text);
+    assert(file.publish(errors$.mut_ref(), input$.mut_ref()));
+    for Int i in 0..input.len() {
+        assert(index.collect(ctx, p.resolution$.ref(), ops, input.ref_at(i), null, false, input = i) == null);
+    }
+    assert(index.finish(ctx, p.resolution$.ref()) == null);
+    _ q = jiang.signatures.Requests(index);
+    _ names = q.symbols_view();
+    _ root = names.definition(ctx, null, "read")$.some();
+    _ output = stages.Publication();
+    if invalid {
+        // 同一请求表上重试两次，再检查整包。每次只应收到一份根因，不能发布失败的正文。
+        for Int i in 0..3 {
+            _ issues! = diagnostic.DiagnosticStore();
+            _ work! = stages.closure_work(root);
+            _ result = if i == 2 {
+                tasks.convert_batch(p$.ref(), pass$.ref(), input$.ref(), output$.ref(), q$.ref(),
+                    issues$.mut_ref(), 0, input.len())
+            } else {
+                tasks.complete(p$.ref(), pass$.ref(), input$.ref(), output$.ref(), q$.ref(),
+                    issues$.mut_ref(), work$.mut_ref())
+            };
+            assert(result == .failed && issues.has_errors() && issues.len() == 1);
+            assert(string.equal(issues.get(0).code.text(), "borrowed_value_escape"));
+            assert(issues.get(0).range.span.start == 33);
+            assert(!output.committed(root) && ctx.shared.read(p.resolution.ops.body_key(ctx, root)) == null);
+        }
+        assert(p.ctx.shared.idle());
+        return;
+    }
+    _ dep = names.definition(ctx, null, "callee")$.some();
+    _ spare = names.definition(ctx, null, "spare")$.some();
+    for Int i in 0..2 {
+        _ work! = stages.closure_work(root);
+        assert(tasks.complete(p$.ref(), pass$.ref(), input$.ref(), output$.ref(), q$.ref(), errors$.mut_ref(),
+            work$.mut_ref()) == .submitted);
+        assert(output.committed(root) && output.committed(dep) && !output.committed(spare));
+        assert(ctx.shared.read(p.resolution.ops.body_key(ctx, spare)) == null);
+        assert(ctx.take_work(p.source.func, .conversion) == (if i == 0 { 2 } else { 0 }));
+        check_bodies(ctx, output$.ref(), root, 1);
+    }
+    assert(tasks.convert_batch(p$.ref(), pass$.ref(), input$.ref(), output$.ref(), q$.ref(), errors$.mut_ref(),
+        0, input.len()) == .submitted);
+    assert(ctx.take_work(p.source.func, .conversion) == 1 && output.committed(spare));
+    check_bodies(ctx, output$.ref(), root, 2);
+    assert(errors.empty() && p.ctx.shared.idle());
+}
+
+async Void edits(UInt8[]& text) {
+    _ p! = convert.Pipeline();
+    _ ops = jiang.FunctionOps.define(p.ctx$.mut_ref());
+    p.ctx.publish_operations();
+    p.ctx.measure(p.source.func, .conversion);
+    _ pass = p.function_pass(ops);
+    _ q! = jiang.signatures.Requests(cold.target(p$.ref()));
+    _ graph! = packages.Graph();
+    _ loaded! = inputs.FileInputs();
+    _ output! = stages.Publication();
+    _ errors! = diagnostic.DiagnosticStore();
+    UInt8[]& path = "test/rebuild/fixtures/modules/borrow_input.jiang";
+    ir.RequestObservation? previous! = null;
+    for Int i in 0..5 {
+        _ source! = std.StringBuilder();
+        source.append(text);
+        if i == 2 { source.append("@life() Int& extra(){ Int x = 1; return x$.ref(); }"); }
+        else if i == 3 { source.append("Int extra(){ return absent; }"); }
+        else if i != 0 { source.append("Int extra(){ Int x = 3; Int& r = x$.ref(); r$.get() }"); }
+        _ entry = p.ctx.sources.set_overlay(path, source.slice());
+        for Int repeat in 0..2 {
+            _ count = loaded.refresh(p$.mut_ref(), pass$.ref(), entry, graph$.mut_ref(), q$.mut_ref(),
+                output$.mut_ref(), errors$.mut_ref());
+            _ work = p.ctx.take_work(p.source.func, .conversion);
+            _ failed = i == 2 || i == 3;
+            assert((count == null) == failed && errors.has_errors() == failed && output.needs_check == failed);
+            _ files! = ir.SourceManager();
+            _ expected! = diagnostic.DiagnosticStore();
+            assert(cold.check(p.ctx.sources$.ref(), entry, false, files$.mut_ref(), expected$.mut_ref()) == !failed);
+            assert(cold.same_diagnostics(p.ctx.sources$.ref(), errors$.ref(), files$.ref(), expected$.ref()));
+            if failed {
+                assert(errors.len() == 1 && output.len() == 0);
+                assert(!p.ctx.shared.current(previous$.some()));
+                if i == 2 { assert(string.equal(errors.get(0).code.text(), "borrowed_value_escape")); }
+                continue;
+            }
+            _ names = q.symbols_view();
+            _ root = names.definition(p.ctx$.ref(), names.scope_at(0), "read")$.some();
+            check_bodies(p.ctx$.ref(), output$.ref(), root, if i == 0 { 2 } else { 3 });
+            UInt8[]& label = if i == 0 { "spare" } else { "extra" };
+            _ owner = names.definition(p.ctx$.ref(), names.scope_at(0), label)$.some();
+            _ key = p.resolution.ops.body_key(p.ctx$.ref(), owner);
+            assert(p.ctx.shared.read(key) != null);
+            _ body = p.ctx.shared.read(key)$.some();
+            if repeat == 1 { assert(count == 0 && work == 0 && body.same_version(previous$.some())); }
+            previous = body;
+        }
+    }
+}
+
+async Int run() {
+    _ text! = std.StringBuilder();
+    text.append("Int read(){ callee() } Int callee(){ Int x = 1; Int& r = x$.ref(); r$.get() } ");
+    text.append("Int spare(){ Int x = 2; Int& r = x$.ref(); r$.get() } ");
+    demand(text.slice());
+    demand("@life() Int& read() { Int x = 1; return x$.ref(); }", true);
+    edits(text.slice());
+    return 0;
+}
+
+Int main() {
+    return coroutine.sync(domains.coordinator) { run() };
+}
