@@ -111,7 +111,7 @@ struct GroupInputs: Movable {
     Bool track!;
     Bool release = false;
     // 记录已接受的输入是否通过了目标检查。本轮读取清单失败只关闭交付，不能抹去上轮结论。
-    Bool checked! = false;
+    ir.RequestObservation? checked! = null;
     // 选中的导入依赖条件值。无法单独验证的选择仍需随声明图重建。
     list.ArrayList<(ir.Operation, ir.RequestObservation)> choices!
         = list.ArrayList<(ir.Operation, ir.RequestObservation)>();
@@ -143,13 +143,29 @@ struct GroupInputs: Movable {
 
     Bool publish(
         Self&! self, convert.Pipeline& p, source.SourceId entry, packages.Graph& graph, stages.Publication&! output,
-        list.ArrayList<stages.Edit> pending! = list.ArrayList<stages.Edit>(), Bool checked = true
+        list.ArrayList<stages.Edit> pending! = list.ArrayList<stages.Edit>(),
+        Bool checked = false, list.ArrayList<ir.RequestObservation> reads! = list.ArrayList<ir.RequestObservation>(),
+        Bool reuse = false
     ) {
         _ complete = checked && pending.empty();
-        _ inputs = lowering.group_inputs(graph.inputs(), self.choices.slice());
-        if (!output.publish_checks(p, entry.index, complete, pending.len(), inputs)) { return false; }
-        self.checked = complete;
+        if (!reuse) {
+            _ inputs = lowering.group_inputs(graph.inputs(), self.choices.slice());
+            if (!output.publish_checks(p, entry.index, complete, pending.len(), inputs)) { return false; }
+        }
         self.pending = pending;
+        self.checked = null;
+        output.needs_check = true;
+        if complete {
+            guard output.group is .some(definitions) else { return false; }
+            reads.add(definitions);
+            _ ctx = p.ctx$.ref();
+            _ key = p.resolution.ops.check_key(ctx, entry.index);
+            guard ctx.shared.try_request(key) is .produce(ticket) else { return false; }
+            guard ctx.shared.publish(ticket, key, reads.slice()) is .some(version)
+                else { ctx.shared.finish(ticket, null); return false; }
+            self.checked = version;
+            output.needs_check = false;
+        }
         return true;
     }
 
@@ -794,17 +810,18 @@ public struct FileInputs: Movable {
                     graph, entry, self.current$.ref(), batch.slots$.mut_ref());
                 // 清单或边界变化可能已撤回组凭据。绑定和源码都相同时，按原定义、约束和新包输入一起复核。
                 _ current = p.ctx.shared.current(token);
-                if matched && batch.slots.empty() && prior.checked
-                    && (current || prior.publish(p, entry, graph, publication)) {
-                    if (!publication.evaluated(p.ctx$.ref())) {
-                        if (!p.ctx.shared.invalidate(publication.group$.some())) { return null; }
-                        publication.group = null;
-                        if (!self.finish(p, pass, requests, publication, diagnostics, entry, graph)) { return null; }
+                if matched && batch.slots.empty() && prior.checked is .some(check) {
+                    if p.ctx.shared.current(check) {
+                        graph.accept(self.package_reads$.mut_ref());
+                        publication.needs_check = false;
                         return 0;
                     }
-                    graph.accept(self.package_reads$.mut_ref());
-                    publication.needs_check = false;
-                    return 0;
+                    if current || publication.publish_checks(p, entry.index, true, 0,
+                        lowering.group_inputs(graph.inputs(), prior.choices.slice())) {
+                        publication.needs_check = true;
+                        if (!self.finish(p, pass, requests, publication, diagnostics, entry, graph, true)) { return null; }
+                        return 0;
+                    }
                 }
                 graph.discard_expansions(p.ctx$.ref());
                 if current {
@@ -812,7 +829,7 @@ public struct FileInputs: Movable {
                     if (!p.ctx.shared.update(changed[..], { => true })) { return null; }
                 }
                 // 结构同步新建的空槽没有旧正文或证明，仍由声明同步按本轮顺序补齐。
-                _ gaps = !prior.checked && prior.pending.empty()
+                _ gaps = prior.checked == null && prior.pending.empty()
                     && publication.access<Bool>({ data => data.results.published_count() == null });
                 reuse = valid && matched && !gaps && prior.plan(p$.ref(), pass.syntax, batch$.mut_ref(),
                     self.current$.ref(), parsed$.mut_ref(), requests, publication, edits$.mut_ref());
@@ -839,7 +856,7 @@ public struct FileInputs: Movable {
                 if result is .failed {
                     lowering.bind_diagnostics(self.current$.ref(), diagnostics, 0);
                     // 生产权或读取失效不产生源码诊断。保留可验证的前项，缺项必须在下次刷新时补齐。
-                    if (edits.empty() || !prior.publish(p, entry, graph, publication, edits, false)) {
+                    if (edits.empty() || !prior.publish(p, entry, graph, publication, edits)) {
                         publication.discard();
                     }
                     return null;
@@ -899,7 +916,7 @@ public struct FileInputs: Movable {
             }
             if result is .failed {
                 lowering.bind_diagnostics(self.current$.ref(), diagnostics, 0);
-                if (next.track && next.publish(p, entry, graph, publication, checked = false)) { self.group = next; }
+                if (next.track && next.publish(p, entry, graph, publication)) { self.group = next; }
                 return null;
             }
         }
@@ -919,8 +936,9 @@ public struct FileInputs: Movable {
         Self&! self, convert.Pipeline&! p, jiang.functions.FunctionPass& pass,
         jiang.signatures.Requests& requests, stages.Publication&! publication,
         diagnostic.DiagnosticStore&! diagnostics, source.SourceId entry,
-        packages.Graph&! graph
+        packages.Graph&! graph, Bool reuse = false
     ) {
+        _ evaluations! = list.ArrayList<ir.RequestObservation>();
         _ input = self.current$.ref();
         _ target = lowering.Target(input, .check, package_reads = graph.inputs());
         _ text! = std.StringBuilder();
@@ -928,10 +946,11 @@ public struct FileInputs: Movable {
         _ checked = (!publication.needs_constraints
             || tasks.resolve_constraints(p, pass, input, publication, requests, diagnostics))
             && lowering.finish(target, p, requests, publication, text$.mut_ref(), diagnostics,
-                unaligned$.mut_ref(), .retain);
+                unaligned$.mut_ref(), .retain, evaluations$.mut_ref());
         if (!checked && diagnostics.empty()) { publication.discard(); return false; }
         if self.group is .some(ref! group) {
-            if (!group.publish(p, entry, graph, publication, checked = checked)) { return false; }
+            if (!group.publish(p, entry, graph, publication, checked = checked,
+                reads = evaluations$.move(), reuse = reuse)) { return false; }
         } else { publication.needs_check = !checked; }
         if (checked) { graph.accept(self.package_reads$.mut_ref()); }
         return checked;
@@ -1030,12 +1049,15 @@ public struct FileInputs: Movable {
             if (!target.deliver(p.ctx$.ref(), versions.slice(), dump, text, unaligned, false)) { return .failed; }
             return .delivered;
         }
+        _ evaluations! = list.ArrayList<ir.RequestObservation>();
+        list.ArrayList<ir.RequestObservation>&!? reads = if keep { evaluations$.mut_ref() } else { null };
         guard lowering.run(p, ops, target, requests, text, diagnostics, unaligned, packages_read, functions,
-            preserve = keep) is .some(converted)
+            preserve = keep, evaluation_reads = reads$.move()) is .some(converted)
             else { return .failed; }
         if (!keep) { return .delivered; }
         _ results! = converted;
-        if (!inputs.publish(p, entry, graph, results$.mut_ref())) { return .failed; }
+        if (!inputs.publish(p, entry, graph, results$.mut_ref(), checked = true,
+            reads = evaluations$.move())) { return .failed; }
         graph.accept(self.package_reads$.mut_ref());
         self.group = inputs;
         return .definitions(results);
