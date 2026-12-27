@@ -5,6 +5,7 @@
 alias extension = import "extension.jiang";
 alias requests = import "./requests.jiang";
 alias inputs = import "./sources.jiang";
+alias arena = import "../support/arena.jiang";
 alias list = import "../support/list.jiang";
 alias small = import "../support/small_vector.jiang";
 alias hash = import "../support/hash.jiang";
@@ -16,6 +17,51 @@ public struct DialectId: Copyable, Equatable, Sendable {
     public Int index;
 
     public Bool equal(DialectId& a, DialectId& b) { return a.index == b.index; }
+}
+
+/// 静态包装器固定所属方言和显示名。按名字创建的动态类别与包装器独立。
+public trait TypeWrapper {
+    DialectId type_dialect(Context& ctx);
+    @life()
+    UInt8[]& type_name();
+}
+
+public trait AttributeWrapper {
+    DialectId attribute_dialect(Context& ctx);
+    @life()
+    UInt8[]& attribute_name();
+}
+
+enum KindKey: Copyable, Equatable, Sendable {
+    wrapper(TypeID),
+    dynamic(Int);
+
+    public Bool equal(KindKey& a, KindKey& b) {
+        switch a$.get() {
+            .wrapper(x) => { if b$.get() is .wrapper(y) { return x == y; } },
+            .dynamic(x) => { if b$.get() is .dynamic(y) { return x == y; } },
+        }
+        return false;
+    }
+}
+
+/// 与实例句柄一样，动态类别只在所属 Context 内比较。
+public struct TypeKind: Copyable, Equatable, Sendable {
+    KindKey key;
+
+    init(self, KindKey key) { self.key = key; }
+
+    public TypeKind of<T: TypeWrapper>() { return TypeKind(.wrapper(T$.type_id())); }
+    public Bool equal(TypeKind& a, TypeKind& b) { return a.key == b.key; }
+}
+
+public struct AttributeKind: Copyable, Equatable, Sendable {
+    KindKey key;
+
+    init(self, KindKey key) { self.key = key; }
+
+    public AttributeKind of<T: AttributeWrapper>() { return AttributeKind(.wrapper(T$.type_id())); }
+    public Bool equal(AttributeKind& a, AttributeKind& b) { return a.key == b.key; }
 }
 
 public struct Type: Copyable, Equatable, Sendable {
@@ -318,14 +364,71 @@ UInt64 instance_key(Int name, Parameter[]& args) {
     return h.finish();
 }
 
-/// 名字和参数由驻留表独占，字节和参数在表销毁前不会移动或改写。
-struct Instance: Copyable {
-    Int family;
-    Int owner;
+/// 描述和名称在同一张表的 Arena 内分配。首次发布以后只读，扩容不移动它们。
+struct KindDescriptor: Copyable {
+    KindKey key;
+    DialectId dialect;
     UInt8* text;
     Int length;
+
+    UInt8[]& name(self) { return unsafe { self.text[0..self.length] }; }
+}
+
+struct Kinds: Movable {
+    arena.Arena storage = arena.Arena();
+    InternIndex lookup! = InternIndex();
+    list.ArrayList<KindDescriptor*> entries! = list.ArrayList<KindDescriptor*>();
+
+    KindDescriptor* find(self, UInt64 bucket, DialectId dialect, UInt8[]& name, TypeID? wrapper) {
+        Int i! = self.lookup.first(bucket);
+        while i >= 0 {
+            _ entry = self.entries.get(i);
+            _ desc = unsafe { entry$.get() };
+            if wrapper is .some(id) {
+                if desc.key is .wrapper(other) && other == id {
+                    assert(desc.dialect == dialect && string.equal(desc.name(), name));
+                    return entry;
+                }
+            } else if desc.key is .dynamic(_) && desc.dialect == dialect && string.equal(desc.name(), name) {
+                return entry;
+            }
+            i = self.lookup.previous.get(i);
+        }
+        return null;
+    }
+
+    KindDescriptor* resolve(Self&! self, DialectId dialect, UInt8[]& name, TypeID? wrapper) {
+        _ bucket = if wrapper is .some(id) { UInt64(id.raw_value()) } else { name_hash(dialect.index, name) };
+        _ prior = self.find(bucket, dialect, name, wrapper);
+        if (prior != null) { return prior; }
+        KindKey key = if wrapper is .some(id) { .wrapper(id) } else { .dynamic(self.entries.len()) };
+        _ bytes = self.storage.copy_text(name);
+        _ value = KindDescriptor(key = key, dialect = dialect, text = bytes, length = name.length);
+        KindDescriptor* entry = unsafe { self.storage.create<KindDescriptor>(value)$.as(KindDescriptor*) };
+        self.entries.add(entry);
+        self.lookup.add(bucket);
+        return entry;
+    }
+}
+
+// 仅在所属驻留锁内分配和修改索引，读者通过 Rows 的发布边界取得只读描述。
+unsafe extend Kinds: Sendable;
+
+struct Instance: Copyable {
+    KindDescriptor* kind;
+    Int declaration;
     Parameter* args;
     Int count;
+
+    KindDescriptor descriptor(self) { return unsafe { self.kind$.get() }; }
+
+    Bool same(self, Parameter[]& args) {
+        if (self.count != args.length) { return false; }
+        for Int i in 0..args.length {
+            if (unsafe { self.args[i] } != args[i]) { return false; }
+        }
+        return true;
+    }
 }
 
 struct Page: Copyable {
@@ -406,75 +509,40 @@ T* store_sequence<T: Copyable>(list.ArrayList<list.ArrayList<T>>&! pages, T[]& v
     return unsafe { page.slice()[start..page.len()]$.ptr() };
 }
 
-/// 每个方言名称的首个实例同时保存名称身份，其余实例按名称身份和参数查找。
-/// 两类键共用冲突链。命中时始终核对完整名称或参数，不依赖哈希值唯一。
+/// 结构实例按类别和参数驻留。名义实例额外比较声明身份，替换参数时仍属于原声明。
 struct Instances: Movable, Sendable {
     map.WyHashMap<Int, Attribute> bodies! = map.WyHashMap<Int, Attribute>();
+    Kinds kinds! = Kinds();
     InternIndex lookup! = InternIndex();
-    list.ArrayList<list.ArrayList<UInt8>> text! = list.ArrayList<list.ArrayList<UInt8>>();
     list.ArrayList<list.ArrayList<Parameter>> pages! = list.ArrayList<list.ArrayList<Parameter>>();
 
-    Int? spelling(self, Rows& rows, UInt64 bucket, DialectId dialect, UInt8[]& name) {
-        _ i! = self.lookup.first(bucket);
-        while i >= 0 {
-            _ row = rows.get(i);
-            if (row.family == i && row.owner == dialect.index && row.length == name.length
-                && string.equal(name, unsafe { row.text[0..row.length] })) { return i; }
-            i = self.lookup.previous.get(i);
-        }
-        return null;
-    }
-
-    Int get_or_add(Self&! self, Rows& rows, DialectId dialect, UInt8[]& name, Parameter[]& args) {
-        _ bucket = name_hash(dialect.index, name);
-        if self.spelling(rows, bucket, dialect, name) is .some(key) { return self.get_or_add(rows, key, args); }
-        _ bytes = store_sequence<UInt8>(self.text$.mut_ref(), name, 4096);
-        return self.publish(rows, bucket, rows.len(), dialect.index, bytes, name.length, args);
-    }
-
-    Int? instance(self, Rows& rows, UInt64 bucket, Int key, Parameter[]& args) {
+    Int? instance(self, Rows& rows, UInt64 bucket, KindDescriptor* kind, Int declaration, Parameter[]& args) {
         Int i! = self.lookup.first(bucket);
         while i >= 0 {
             _ row = rows.get(i);
-            if (row.family == key && self.same(row, args)) { return i; }
+            if (row.kind == kind && row.declaration == declaration && row.same(args)) { return i; }
             i = self.lookup.previous.get(i);
         }
         return null;
     }
 
     Attribute? find_name(self, Rows& rows, DialectId dialect, UInt8[]& name) {
-        guard self.spelling(rows, name_hash(dialect.index, name), dialect, name) is .some(key) else { return null; }
-        if (rows.get(key).count == 0) { return Attribute(index = key); }
+        _ kind = self.kinds.find(name_hash(dialect.index, name), dialect, name, null);
+        if (kind == null) { return null; }
         Parameter[0] empty = [];
-        guard self.instance(rows, instance_key(key, empty[..]), key, empty[..]) is .some(id) else { return null; }
+        _ bucket = instance_key(unsafe { kind$.as(Int) }, empty[..]);
+        guard self.instance(rows, bucket, kind, -1, empty[..]) is .some(id) else { return null; }
         return Attribute(index = id);
     }
 
-    Int get_or_add(Self&! self, Rows& rows, Int key, Parameter[]& args) {
-        _ first = rows.get(key);
-        if (self.same(first, args)) { return key; }
+    Int get_or_add(Self&! self, Rows& rows, KindDescriptor* kind, Int declaration, Parameter[]& args) {
+        _ key = if declaration < 0 { unsafe { kind$.as(Int) } } else { declaration };
         _ bucket = instance_key(key, args);
-        if self.instance(rows, bucket, key, args) is .some(found) { return found; }
-        return self.publish(rows, bucket, key, first.owner, first.text, first.length, args);
-    }
-
-    Int publish(
-        Self&! self, Rows& rows, UInt64? bucket, Int family, Int owner, UInt8* text, Int length, Parameter[]& args
-    ) {
+        if self.instance(rows, bucket, kind, declaration, args) is .some(found) { return found; }
         _ data = store_sequence<Parameter>(self.pages$.mut_ref(), args, 256);
-        _ index = rows.add(Instance(family = family, owner = owner, text = text, length = length,
-            args = data, count = args.length));
-        if bucket is .some(key) { self.lookup.add(key); }
-        else { self.lookup.previous.add(-1); }
+        _ index = rows.add(Instance(kind = kind, declaration = declaration, args = data, count = args.length));
+        self.lookup.add(bucket);
         return index;
-    }
-
-    Bool same(self, Instance row, Parameter[]& args) {
-        if (row.count != args.length) { return false; }
-        for Int i in 0..args.length {
-            if (unsafe { row.args[i] } != args[i]) { return false; }
-        }
-        return true;
     }
 }
 
@@ -482,10 +550,11 @@ struct InstanceTable: Movable, Sendable {
     Rows rows = Rows();
     Mutex<Instances>^ index = new Mutex<Instances>(Instances());
 
-    Int intern(self, DialectId dialect, UInt8[]& name, Parameter[]& args) {
+    Int intern(self, DialectId dialect, UInt8[]& name, Parameter[]& args, TypeID? wrapper = null) {
         _ rows = self.rows$.ref();
-        return self.index.with_lock<Int>({ [rows, dialect, name, args] data =>
-            data.get_or_add(rows, dialect, name, args)
+        return self.index.with_lock<Int>({ [rows, dialect, name, args, wrapper] data =>
+            _ kind = data.kinds.resolve(dialect, name, wrapper);
+            data.get_or_add(rows, kind, -1, args)
         });
     }
 
@@ -495,8 +564,8 @@ struct InstanceTable: Movable, Sendable {
     }
 
     UInt8[]& name(self, Int id) {
-        _ row = self.rows.get(id);
-        return unsafe { row.text[0..row.length] };
+        _ desc = self.rows.get(id).descriptor();
+        return unsafe { desc.text[0..desc.length] };
     }
 }
 
@@ -525,8 +594,8 @@ public struct Interner: Movable, Sendable {
     public Type declare_type(self, DialectId dialect, UInt8[]& name, Parameter[]& args) {
         _ rows = self.types.rows$.ref();
         return self.types.index.with_lock<Type>({ [rows, dialect, name, args] data =>
-            _ bytes = store_sequence<UInt8>(data.text$.mut_ref(), name, 4096);
-            _ id = data.publish(rows, null, rows.len(), dialect.index, bytes, name.length, args);
+            _ kind = data.kinds.resolve(dialect, name, null);
+            _ id = data.get_or_add(rows, kind, rows.len(), args);
             Type(index = id)
         });
     }
@@ -553,14 +622,21 @@ public struct Interner: Movable, Sendable {
     public UInt8[]& type_name(self, Type t) { return self.types.name(t.index); }
     public UInt8[]& attribute_name(self, Attribute a) { return self.attributes.name(a.index); }
 
-    public DialectId dialect_of(self, Type t) { return DialectId(index = self.types.rows.get(t.index).owner); }
-    public DialectId dialect_of(self, Attribute a) { return DialectId(index = self.attributes.rows.get(a.index).owner); }
+    public DialectId dialect_of(self, Type t) { return self.types.rows.get(t.index).descriptor().dialect; }
+    public DialectId dialect_of(self, Attribute a) { return self.attributes.rows.get(a.index).descriptor().dialect; }
+
+    public TypeKind kind(self, Type t) { return TypeKind(self.types.rows.get(t.index).descriptor().key); }
+    public AttributeKind kind(self, Attribute a) {
+        return AttributeKind(self.attributes.rows.get(a.index).descriptor().key);
+    }
 
     Int replace_arguments(self, Bool is_type, Int index, Parameter[]& args) {
         InstanceTable& table = if is_type { self.types$.ref() } else { self.attributes$.ref() };
         _ rows = table.rows$.ref();
-        _ key = rows.get(index).family;
-        return table.index.with_lock<Int>({ [rows, key, args] data => data.get_or_add(rows, key, args) });
+        _ row = rows.get(index);
+        return table.index.with_lock<Int>({ [rows, row, args] data =>
+            data.get_or_add(rows, row.kind, row.declaration, args)
+        });
     }
 }
 
@@ -912,6 +988,19 @@ public struct Context: Movable, Sendable {
 
     public Interner& interner(self) { return self.values$.ref(); }
 
+    public TypeKind kind(self, Type t) { return self.values.kind(t); }
+    public AttributeKind kind(self, Attribute a) { return self.values.kind(a); }
+
+    public Type intern_type<T: TypeWrapper>(self, Parameter[]& args) {
+        _ dialect = T.type_dialect(self);
+        return Type(index = self.values.types.intern(dialect, T.type_name(), args, T$.type_id()));
+    }
+
+    public Attribute attribute<T: AttributeWrapper>(self, Parameter[]& args) {
+        _ dialect = T.attribute_dialect(self);
+        return Attribute(index = self.values.attributes.intern(dialect, T.attribute_name(), args, T$.type_id()));
+    }
+
     public Type intern_type(self, DialectId dialect, UInt8[]& name) {
         Parameter[0] empty = [];
         return self.values.intern_type(dialect, name, empty[..]);
@@ -1126,8 +1215,7 @@ public struct Context: Movable, Sendable {
     Bool compare_attributes(self, Attribute before, Attribute after, Int? delta) {
         if (delta == 0) { return before == after; }
         if (delta == null && before == after) { return true; }
-        _ rows = self.values.attributes.rows$.ref();
-        if (rows.get(before.index).family != rows.get(after.index).family) { return false; }
+        if (self.kind(before) != self.kind(after)) { return false; }
         _ a = self.arguments(before);
         _ b = self.arguments(after);
         if (a.length != b.length) { return false; }

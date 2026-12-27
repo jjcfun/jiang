@@ -559,6 +559,28 @@ a.x * b.x + a.y * b.y
 
 目前 Jiang 0.7 的底层框架已经具备部分这样的扩展能力，正式的用户方言接入仍在建设中。上面的 API 用于说明理想设计。
 
+#### 如何识别方言里的类型和属性？
+
+在同一个 `Context` 里，`Int[2]` 和 `Int[3]` 都是数组，长度不同就会得到两个实例。用当前的
+[数组实现](../../src/compiler/dialect/core/aggregate/aggregate.jiang)可以分别回答三个问题。
+
+| 问题 | 写法 | 判断依据 |
+|---|---|---|
+| 属于数组类别吗？ | `ctx.kind(t) == ir.TypeKind.of<aggregate.ArrayType>()` | 包装器的宿主类型身份 |
+| 能读出合法数组吗？ | `aggregate.ArrayType.decode(ctx, t)` | 类别匹配，元素、长度和可选哨兵都合法 |
+| 是同一个驻留实例吗？ | `a == b` | 同一张表中的实例编号相同 |
+
+方言可以让包装器实现 `ir.TypeWrapper`，提供所属方言和显示名，用 `ctx.intern_type<T>(args)` 构造实例。
+属性对应 `ir.AttributeWrapper`、`ctx.attribute<T>(args)` 和 `ir.AttributeKind.of<T>()`。类型和属性的类别不能混用。
+两者都可以继续使用 `Parameter[]`。只查询类别不会登记方言或创建实例。
+
+通过 `ctx.intern_type(dialect, name, args)` 动态声明的类别由方言和名称共同确定。
+即使名字也叫 `array`，它也有独立的身份。两个具名记录可以属于同一类别，且拥有完全一样的参数，
+每次 `declare_type` 仍会分配独立的声明身份，以便分别发布递归定义。
+
+实例句柄和动态类别只在所属 `Context` 存活期间使用。静态类别使用 `T$.type_id()`，
+有效期限于当前加载的映像。持久化数据不能依赖这些本地身份。
+
 ---
 
 ### 4. 不同方言可以混合存在
