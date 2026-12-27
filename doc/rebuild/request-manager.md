@@ -133,19 +133,8 @@ RequestManager 没有定义一个包含所有编译任务的巨大枚举。它�
 
 这些是示意性的属性表示。
 
-因为 Attribute 已经具备结构化参数和驻留机制，所以同一个 Context 内，相同结构的请求可以对应同一个 Attribute ID。
-
-例如：
-
-```text
-Attribute(42) = Signature(add)
-Attribute(43) = Body(add)
-Attribute(44) = Body(main)
-```
-
-RequestManager 内部就可以直接使用整数索引进行查找。
-
-这也解释了为什么它适合放在通用 IR Framework 里面。
+同一 Context 会将结构相同的请求键驻留为同一个 Attribute。RequestManager 直接用句柄查表。
+签名请求和正文请求的键不同，即使它们引用同一个声明，也能分别记录依赖和验证结果。
 
 ## 4. 每个请求是如何执行的
 
@@ -662,94 +651,42 @@ Mutex<Registry>^ registry
 
 **Attribute 驻留在 IR Context 持有的 Interner 中。** 同一个 Context 内的所有 Body、Operation、方言和 RequestManager 共享这张驻留表。
 
-具体实现位于 [schema.jiang](../../src/compiler/ir/schema.jiang#L510)。
-
 ### 1. 存储结构
 
-```text
-IR Context
-├── Interner values
-│   ├── InstanceTable types
-│   └── InstanceTable attributes  ◀── Attribute 驻留在这里
-│       ├── Rows                  实例记录
-│       ├── InternIndex           哈希索引
-│       ├── text                  名称存储
-│       └── pages                 参数存储
-│
-├── SymbolInterner symbol_ids
-├── OperationStorage
-├── SourceManager
-└── RequestManager shared
-```
+[Interner](../../src/compiler/ir/schema.jiang#L846) 分别管理类型表和属性表。
+[Attribute](../../src/compiler/ir/schema.jiang#L88) 是两个机器字的句柄。
 
-`Attribute` 本身只是一个整数句柄：
+| 字段 | 内容 |
+| --- | --- |
+| `category` | 静态包装器的 TypeID 原值，或动态类别的描述地址 |
+| `storage` | 指向本表已发布的 [Instance](../../src/compiler/ir/schema.jiang#L558) |
 
-```jiang
-public struct Attribute: Copyable, Equatable, Sendable {
-    public Int index;
-}
-```
-
-真正的数据保存在驻留表的 [Instance](../../src/compiler/ir/schema.jiang#L328) 中。
-
-```jiang
-struct Instance: Copyable {
-    Int family;
-    Int owner;
-    UInt8* text;
-    Int length;
-    Parameter* args;
-    Int count;
-}
-```
+实例关联类别描述和参数存储。类别描述记录方言、名称以及可选的专用存储操作。
+请求的键和结果都可以是 Attribute，二者都由 Context 管理。
 
 ### 2. 驻留过程
-
-假设执行两次：
 
 ```jiang
 _ a = ctx.attribute(dialect, "signature", args);
 _ b = ctx.attribute(dialect, "signature", args);
 ```
 
-只要方言、名称、参数完全相同，就会得到相同的索引。
-
-```text
-a ──▶ Attribute(42) ──┐
-                      ├──▶ attributes.rows[42]
-b ──▶ Attribute(42) ──┘       ├── owner = jiang
-                              ├── name  = signature
-                              └── args  = [Symbol(83)]
-```
-
-因此比较两个 Attribute 是否相等，只需要比较整数索引，时间复杂度为 O(1)。
+同一张表内，以上两次调用使用相同的方言、名称和参数，因此返回的句柄指向同一个实例。
+比较 `a == b` 只需比较存储指针。不同 Context 的同名请求各有独立存储，不能拿一张表中的位置构造另一张表的键。
 
 ### 3. 与 RequestManager 的关系
 
-假设请求表中有一个签名请求。
+假设检查 `main` 的正文时读取了 `add` 的签名。用 `body` 和 `signature` 表示对应的请求键，
+用 `result` 表示已经求出的签名属性。正文成功发布后，依赖关系如下。
 
 ```text
-Interner.attributes
-┌─────┬──────────────────────────────┐
-│ 42  │ signature_request(@add)      │
-│ 43  │ signature(Int, Int → Int)    │
-│ 44  │ function_body(@main)         │
-└─────┴──────────────────────────────┘
-
-RequestManager
-┌─────┬──────────────┬───────────────┐
-│ Key │ Status       │ Result        │
-├─────┼──────────────┼───────────────┤
-│ 42  │ ready        │ Attribute(43) │
-│ 44  │ producing    │               │
-└─────┴──────────────┴───────────────┘
-
-依赖关系
-    inputs[44] = [42]
-    users[42]  = [44]
+entries[signature] = ready(result)
+inputs[body]       = [signature]
+users[signature]   = [body]
 ```
 
-RequestManager 只保存这些驻留句柄、请求状态和依赖关系。
+[请求表和依赖边](../../src/compiler/ir/requests.jiang#L115)直接保存 Attribute 句柄。
+撤回和遍历依赖时无需从整数反查属性。认领和发布仍要独立核对管理器身份和版本。
 
 ### 4. 生命周期与并发
 

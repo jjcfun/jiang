@@ -600,7 +600,15 @@ struct Signal: std.ir.Dialect {
 |---|---|---|
 | 属于数组类别吗？ | `ctx.is_type<aggregate.ArrayType>(t)` | 包装器的宿主类型身份 |
 | 能读出合法数组吗？ | `aggregate.ArrayType.decode(ctx, t)` | 类别匹配，元素、长度和可选哨兵都合法 |
-| 是同一个驻留实例吗？ | `a == b` | 同一张表中的实例编号相同 |
+| 是同一个驻留实例吗？ | `a == b` | 指向同一份驻留存储 |
+
+[`Type`](../../src/compiler/ir/schema.jiang#L65) 和 [`Attribute`](../../src/compiler/ir/schema.jiang#L88)
+各占两个机器字。第一个字是类别，静态包装器使用 `T$.type_id()` 的原值，动态类别使用本表的类别描述地址。
+第二个字指向已发布的实例。调用 `t.kind()` 或 `attr.kind()` 可直接读取类别，无需访问驻留表。
+读取参数和专用字段时由所属 `Context` 核对存储范围并提供借用。
+
+散列表可以直接用句柄作键。需要组合整数键时，`local_key()` 仅在本次会话中有效。
+它不能用作连续下标、排序依据或持久化身份。跨进程恢复时，应在新上下文重新驻留。
 
 方言可以让包装器实现 `ir.TypeWrapper`，提供所属方言和显示名，用 `ctx.intern_type<T>(args)` 构造实例。
 属性对应 `ir.AttributeWrapper`、`ctx.attribute<T>(args)` 和 `ir.AttributeKind.of<T>()`。类型和属性的类别不能混用。
