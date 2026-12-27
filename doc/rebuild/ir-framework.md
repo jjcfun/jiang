@@ -126,7 +126,13 @@ flowchart TD
 名称是否存在、能否访问和参与哪些重载，由当前定义与方言的绑定规则决定。
 
 方言还可声明块内唯一的结构化键，例如协议要求与实现方的符号对。键索引不参与名称查找。
-生成符号可用不可变属性区分。具名类型可先取得声明身份，按值布局须等完整定义发布。
+具名类型可先取得声明身份，按值布局须等完整定义发布。
+
+生成符号有两种身份规则。`derived_symbol(scope, name, identity)` 在作用域内按名称唯一，
+同名但附加键不一致时返回空。`keyed_symbol(scope, key)` 按作用域和完整属性唯一，
+泛型实例、静态字节和递归析构入口都用这种方式。两类符号独立驻留，均可由 `symbol_key` 取回附加的属性。
+按键派生时，`symbol_name` 只供显示，不能用于判断身份。转储时才展开键，例如
+`@<bytes.core.mem<#core.mem.abc>>`。驻留编号只在会话内有效，不写入标签。
 见[作用域](../../test/compiler/ir/framework/run/symbol_scopes.jiang)和
 [生成符号](../../test/compiler/ir/framework/run/derived_symbols.jiang)测试。
 

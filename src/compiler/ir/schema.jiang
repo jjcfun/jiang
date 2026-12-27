@@ -218,44 +218,71 @@ struct SymbolEntry: Movable {
     Int previous;
 }
 
+/// 具名符号的附加键约束同名重用。按键派生时，名字只提供显示前缀。
+struct SymbolKey: Copyable, Sendable {
+    Attribute attr;
+    Bool structural = false;
+}
+
+// 属性拼写可以是任意字节。显示名必须是非空文本，实际身份始终保留在键中。
+std.String symbol_label(UInt8[]& text, SymbolKey? identity) {
+    if identity is .some(key) && key.structural {
+        if (text.length == 0) { return std.String.from_valid_utf8("<key>"); }
+        return try std.String.from_utf8(text) catch { std.String.from_valid_utf8("<key>") };
+    }
+    return std.String.from_valid_utf8(text);
+}
+
 /// 声明和生成符号共享会话编号，分别维护名称和冲突链。只有额外身份键需要稀疏存储。
 struct SymbolStorage: Movable {
     map.WyHashMap<Int, SymbolEntry> entries! = map.WyHashMap<Int, SymbolEntry>();
     map.WyHashMap<UInt64, Int> heads! = map.WyHashMap<UInt64, Int>();
 
-    map.WyHashMap<Int, Attribute> keys! = map.WyHashMap<Int, Attribute>();
+    map.WyHashMap<Int, SymbolKey> keys! = map.WyHashMap<Int, SymbolKey>();
 
     Int first(self, UInt64 bucket) {
         return if self.heads.get(bucket) is .some(id) { id$.get() } else { -1 };
     }
 
-    Symbol? find_symbol(self, Int first, Int owner, UInt8[]& text) {
-        Int i! = first;
-        while i >= 0 {
-            SymbolEntry& entry = self.entries.get(i)$.some();
-            if (entry.owner == owner && string.equal(entry.text.bytes(), text)) { return Symbol(index = i); }
-            i = entry.previous;
-        }
-        return null;
-    }
-
     Symbol? insert(
-        Self&! self, Atomic<Int>& counter, Symbol? scope, UInt8[]& text, Attribute? identity, Bool reuse
+        Self&! self, Atomic<Int>& counter, Symbol? scope, UInt8[]& text, SymbolKey? identity, Bool reuse
     ) {
-        if (text.length == 0) { return null; }
         _ owner = if scope is .some(parent) { parent.index + 1 } else { 0 };
-        _ bucket = name_hash(owner, text);
+        // 驻留编号只选取会话内的桶。命中仍核对作用域和完整属性，不参与标签输出。
+        UInt64 bucket;
+        if identity is .some(key) && key.structural {
+            Parameter[1] args = [.attribute(key.attr)];
+            bucket = instance_key(owner, args[..]);
+        } else {
+            if (text.length == 0) { return null; }
+            bucket = name_hash(owner, text);
+        }
         _ prior = self.first(bucket);
-        if self.find_symbol(prior, owner, text) is .some(found) {
-            if (reuse && self.identity_key(found) == identity) { return found; }
-            return null;
+        Int cursor! = prior;
+        while cursor >= 0 {
+            _ symbol = Symbol(index = cursor);
+            SymbolEntry& entry = self.entries.get(cursor)$.some();
+            cursor = entry.previous;
+            if (entry.owner != owner) { continue; }
+            if identity is .some(key) && key.structural {
+                if (self.identity_key(symbol, true) == key.attr) { return symbol; }
+                continue;
+            }
+            if (!string.equal(entry.text.bytes(), text)) { continue; }
+            // 具名符号按名称唯一。附加键不一致时不能复用，也不能新建同名符号。
+            if self.keys.get(symbol.index) is .some(old) {
+                if (old.structural) { continue; }
+                if reuse && identity is .some(key) && key.attr == old.attr { return symbol; }
+                return null;
+            }
+            return if reuse && identity == null { symbol } else { null };
         }
         // 计数器只分配编号。表锁负责发布完整条目，重复请求不消耗编号。
         Int id! = counter.get(.relaxed);
         while !counter.compare_and_set(id, id + 1, .relaxed, .relaxed) { id = counter.get(.relaxed); }
-        self.entries.set(id, SymbolEntry(owner = owner, text = std.String.from_valid_utf8(text),
+        self.entries.set(id, SymbolEntry(owner = owner, text = symbol_label(text, identity),
             previous = prior));
-        if identity is .some(attr) { self.keys.set(id, attr); }
+        if identity is .some(key) { self.keys.set(id, key); }
         self.heads.set(bucket, id);
         return Symbol(index = id);
     }
@@ -266,8 +293,8 @@ struct SymbolStorage: Movable {
         return Symbol(index = owner - 1);
     }
 
-    Attribute? identity_key(self, Symbol symbol) {
-        if self.keys.get(symbol.index) is .some(attr) { return attr$.get(); }
+    Attribute? identity_key(self, Symbol symbol, Bool structural_only = false) {
+        if self.keys.get(symbol.index) is .some(key) && (!structural_only || key.structural) { return key.attr; }
         return null;
     }
     public UInt8[]& name(self, Symbol symbol) { return self.entries.get(symbol.index)$.some().text.bytes(); }
@@ -282,7 +309,9 @@ struct SymbolPool: Movable, Sendable {
 
     public init(self) { self.storage = new Mutex<SymbolStorage>(SymbolStorage()); }
 
-    Symbol? insert(self, Atomic<Int>& counter, Symbol? scope, UInt8[]& text, Attribute? identity, Bool reuse) {
+    Symbol? insert(
+        self, Atomic<Int>& counter, Symbol? scope, UInt8[]& text, SymbolKey? identity, Bool reuse
+    ) {
         return self.storage.with_lock({ [counter, scope, text, identity, reuse] data =>
             data.insert(counter, scope, text, identity, reuse)
         });
@@ -296,8 +325,8 @@ struct SymbolPool: Movable, Sendable {
         return self.storage.with_lock({ [symbol] data => data.scope(symbol) });
     }
 
-    Attribute? identity_key(self, Symbol symbol) {
-        return self.storage.with_lock({ [symbol] data => data.identity_key(symbol) });
+    Attribute? identity_key(self, Symbol symbol, Bool structural_only = false) {
+        return self.storage.with_lock({ [symbol, structural_only] data => data.identity_key(symbol, structural_only) });
     }
 
     // 名称只追加。扩容只移动 String 的拥有者，字节分配保持不变，直到表析构。
@@ -329,7 +358,13 @@ public struct SymbolInterner: Movable, Sendable {
 
     /// 临时区域和特化实例使用独立的名字空间，生成身份不会改变声明查找结果。
     public Symbol? derived_symbol(self, Symbol? scope, UInt8[]& name, Attribute? identity = null) {
-        return self.generated.insert(self.counter$.ref(), scope, name, identity, true);
+        SymbolKey? key = if identity is .some(attr) { SymbolKey(attr = attr) } else { null };
+        return self.generated.insert(self.counter$.ref(), scope, name, key, true);
+    }
+
+    Symbol keyed_symbol(self, Symbol? scope, UInt8[]& name, Attribute key) {
+        _ identity = SymbolKey(attr = key, structural = true);
+        return self.generated.insert(self.counter$.ref(), scope, name, identity, true)$.some();
     }
 
     public Bool is_derived(self, Symbol symbol) { return self.generated.contains(symbol); }
@@ -344,6 +379,9 @@ public struct SymbolInterner: Movable, Sendable {
         return self.generated.identity_key(symbol);
     }
 
+    Attribute? structural_key(self, Symbol symbol) {
+        return self.generated.identity_key(symbol, structural_only = true);
+    }
 
     public Symbol? scope(self, Symbol symbol) { return self.table_for(symbol).scope(symbol); }
 
@@ -1213,6 +1251,15 @@ public struct Context: Movable, Sendable {
 
     public Symbol? derived_symbol(self, Symbol? scope, UInt8[]& name, Attribute? identity = null) {
         return self.symbol_ids.derived_symbol(scope, name, identity);
+    }
+
+    /// 同一作用域中，按完整属性派生的符号与具名符号独立。显示名取自属性类别。
+    public Symbol keyed_symbol(self, Symbol? scope, Attribute key) {
+        return self.symbol_ids.keyed_symbol(scope, self.attribute_name(key), key);
+    }
+
+    public Attribute? structural_key(self, Symbol symbol) {
+        return self.symbol_ids.structural_key(symbol);
     }
 
     public Attribute? symbol_key(self, Symbol symbol) { return self.symbol_ids.symbol_key(symbol); }

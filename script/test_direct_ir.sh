@@ -853,12 +853,13 @@ grep -Fq __jiang_structured_release "$work/run-heap.core"
 grep -Fq __jiang_structured_prepare_detached "$work/detached-heap.core"
 if grep -Eq '__jiang_structured_(wait|cancel|join_blocking|release)' "$work/detached-heap.core"; then exit 1; fi
 # 定向转储保留域常量的声明身份，包含回调签名但不展开无关正文。
+rendezvous='@rendezvous::@<instance[.]core[.]generic<#core[.]generic[.]declaration<@rendezvous, @rendezvous::@T>, #core[.]generic[.]arguments<!core[.]arith[.]sindex<[0-9]+>>>>'
 for stage in core llvm; do
   # 两个串行域通过不同调用点并发进入同一个实例。转储也必须保留物理 ABI。
   "$JIANGC" --dump-"$stage" -o "$work/domains.$stage" test/rebuild/run/task_domains.jiang
-  test "$(grep -c '^[^ ]*func() #core.func.signature<@rendezvous::@<instance[.][0-9]*>,' "$work/domains.$stage")" -eq 1
-  test "$(grep -c '^    .*#core.func.signature<@rendezvous::@<instance[.][0-9]*>,' "$work/domains.$stage")" -eq 2
-  test "$(grep -o '@rendezvous::@<instance[.][0-9]*>' "$work/domains.$stage" | sort -u | wc -l)" -eq 1
+  test "$(grep -Ec "^[^ ]*func[(][)] #core.func.signature<$rendezvous," "$work/domains.$stage")" -eq 1
+  test "$(grep -Ec "^    .*#core.func.signature<$rendezvous," "$work/domains.$stage")" -eq 2
+  test "$(grep -Eo "$rendezvous" "$work/domains.$stage" | sort -u | wc -l)" -eq 1
   "$JIANGC" --dump-"$stage" --function round_trip -o "$work/round.$stage" test/rebuild/run/task_domains.jiang
   test "$(grep -c __jiang_structured_launch "$work/round.$stage")" -eq 2
   test "$(grep -c __jiang_structured_wait "$work/round.$stage")" -eq 2
@@ -956,6 +957,13 @@ test "$(grep -c 'core.func.call(.*@deinit' "$work/drop.core")" -eq 6
 if "$JIANGC" --function main --dump-core -o "$work/drop-failed.core" \
   test/rebuild/fail/direct_ir_deinit_comptime.jiang >"$work/drop.err" 2>&1; then exit 1; fi
 grep -Fx comptime_assertion_failed "$work/drop.err" >/dev/null
+# 同一作用域的 Link<Bool> 和 Link<Int> 各有一个清理入口，递归调用复用对应的键。
+"$JIANGC" --dump-core -o "$work/recursive-drop.core" test/rebuild/run/recursive_owned_generic.jiang
+drop_key='@exercise::@<recursive_drop.jiang.ownership<!core.aggregate.named_record<#core.aggregate.applied<@<types>::@Link, !core.arith.'
+for arg in 'ui<1>' 'sindex<'; do
+  test "$(grep -Fc "core.func.func() #core.func.signature<$drop_key$arg" "$work/recursive-drop.core")" -eq 1
+  test "$(grep -F 'core.func.call(' "$work/recursive-drop.core" | grep -Fc "#core.func.signature<$drop_key$arg")" -eq 2
+done
 # 分支移交后按存活标志覆盖，循环的 break、continue 和返回分别清理当前轮的绑定。
 "$JIANGC" --dump-core -o "$work/box.core" test/rebuild/run/direct_ir_box_branch.jiang
 test "$(grep -c 'core.mem.heap_free(' "$work/box.core")" -eq 3

@@ -1597,7 +1597,8 @@ test "$(grep -Ec 'jiang[.]call.*signature<@[^,]+::@<overload[.]read[.]1>,' "$ove
 typed="$work/typed-call.jir"
 "$JIANGC" --dump-sema-all -o "$typed" test/rebuild/run/typed_call_boundary.jiang
 grep -Eq 'generic_call<@forward, .*declaration<@foo, .*arguments<!core.generic.type<@forward::@T>' "$typed"
-grep -Eq 'jiang\.call\(.*\) #core\.func\.signature<@foo::@<instance\.[0-9]+>, !core\.generic\.type<@forward::@T>' "$typed"
+foo='@foo::@<instance.core.generic<#core.generic.declaration<@foo, @foo::@T>, #core.generic.arguments<!core.generic.type<@forward::@T>>>>'
+grep -F 'jiang.call(' "$typed" | grep -Fq ") #core.func.signature<$foo, !core.generic.type<@forward::@T>"
 grep -Fq 'core.arith.addi(' "$typed"
 if grep -Eq '(!jiang\.pending|#jiang\.unresolved)' "$typed"; then exit 1; fi
 if "$JIANGC" --dump-sema-all test/rebuild/fail/overload_ambiguous.jiang > "$work/ambiguous.jir" 2>"$work/ambiguous.err"; then exit 1; fi
@@ -1709,7 +1710,8 @@ if grep -Fq 'jiang.alias_path(' "$work/aliases.ir"; then exit 1; fi
 # 通过正式调用与取址结果检查推导和重载选择，候选尝试不进入已检查正文。
 calls="$work/calls.ir"
 "$JIANGC" --dump-sema -o "$calls" test/rebuild/run/generic_function_context.jiang
-test "$(grep -Ec 'jiang.call\(.*signature<@id::@<instance\.[0-9]+>, !core.arith.ui<8>, !core.arith.ui<8>>' "$calls")" -eq 3
+id_u8='@id::@<instance.core.generic<#core.generic.declaration<@id, @id::@T>, #core.generic.arguments<!core.arith.ui<8>>>>'
+test "$(grep -F 'jiang.call(' "$calls" | grep -Fc "signature<$id_u8, !core.arith.ui<8>, !core.arith.ui<8>>")" -eq 3
 grep -Eq 'jiang.call\(.*signature<@count::@<instance.*sindex.*ui<8>, !core.arith.ui<8>>' "$calls"
 "$JIANGC" --dump-sema -o "$calls" test/rebuild/run/generic_function_named.jiang
 grep -Eq 'jiang.call\(.*signature<@measure::@<instance.*sindex.*sindex.*ui<8>.*sindex' "$calls"
