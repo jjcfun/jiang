@@ -1601,7 +1601,9 @@ trait Indexable {
   不移动原值；`Trait$.new(value)` 生成 owning dynamic view，返回 `Trait.Any^`。
   `Trait.VTable` 是 compiler-private 方法表类型，用户源码不能直接命名或传参。当前实现支持
   shared/mutable ref receiver method 的动态分派和 owning trait object drop，暂不支持 move receiver
-  trait object dispatch。
+  trait object dispatch。单独取出的方法可以接收同一具体类型的其他实例。调用前，方法适配器会
+  核对接收者的具体类型，类型不符时触发 trap。虚表和适配器共用 `T$.type_id()` 的静态标记，
+  编译期求值只比较符号身份。
 - 泛型 receiver 的实例方法签名必须用实际 receiver type args 实例化后再检查。例如
   `Holder<T>.get() -> T` 在 `Holder<Int*!>` 上调用时，结果类型为 `Int*!`。
 - enum variant name 和同一 enum 的类型函数/显式 method name 共享类型成员命名空间，

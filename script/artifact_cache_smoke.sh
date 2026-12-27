@@ -813,6 +813,50 @@ JIANG
   done
 }
 
+# 新增不可达类型会改变驻留次序，不能改变另一个文件中虚表和适配器的类型标记。
+check_receiver_ids() {
+  local fixture="$WORK_DIR/receiver ids" cache="$WORK_DIR/receiver cache" mode log output
+  mkdir -p "$fixture"
+  cat >"$fixture/entry" <<'JIANG'
+alias dispatch = import "./dispatch.jiang";
+// extra
+Int main() {
+    if (dispatch.Box$.type_id().raw_value() == 0) { return 1; }
+    return dispatch.invoke();
+}
+JIANG
+  cat >"$fixture/dispatch.jiang" <<'JIANG'
+trait Value { @life() Int value(self); }
+public struct Box: Value {
+    Int data;
+    @life() Int value(self) { self.data }
+}
+public Int invoke() {
+    Box box = Box(data = 42);
+    Value.Any& any = Value$.ref(box);
+    RawFn<Int, Value.Receiver> method = any.value;
+    return method(any.receiver);
+}
+JIANG
+  for mode in debug release; do
+    output="$fixture/$mode"
+    log="$output.log"
+    cp "$fixture/entry" "$fixture/main.jiang"
+    "$JIANGC" --mode "$mode" --emit-llvm "$fixture/main.jiang" >"$output.ll"
+    [ "$(grep -c '^@\.jiang\.type\..* = internal global i8 0' "$output.ll")" = 1 ] \
+      || fail "receiver and TypeID must share a marker"
+    grep -q ' = internal constant .*ptrtoint (ptr @\.jiang\.type\.' "$output.ll" \
+      || fail "missing receiver marker relocation"
+    compile_executable "$JIANGC" "$cache" "$log" "$output" "$fixture/main.jiang" "$mode"
+    expect_exit "$output" 42
+    sed 's|^// extra$|struct Unused { Int[7] n; }|' "$fixture/entry" >"$fixture/main.jiang"
+    compile_executable "$JIANGC" "$cache" "$log" "$output" "$fixture/main.jiang" "$mode"
+    require_stat_ge "$log" artifact_object_hit 2
+    require_stat_eq "$log" artifact_object_miss 0
+    expect_exit "$output" 42
+  done
+}
+
 check_global_only_dependency() {
   local fixture="$WORK_DIR/global-only"
   local app="$fixture/app"
@@ -1525,6 +1569,7 @@ run_check deferred_const "deferred const instance restore and invalidation" chec
 run_check shared_generic "shared generic callers" check_shared_generic_callers
 run_check release_units "per-file debug and release objects" check_file_objects
 run_check type_ids "cross-file type identity and object reuse" check_type_ids
+run_check receiver_ids "trait object receiver identity and object reuse" check_receiver_ids
 run_check global_only "global-only dependency" check_global_only_dependency
 run_check public_alias "public alias dependency" check_public_alias_dependency
 run_check member_alias "member alias interface ownership" check_member_alias_interface
