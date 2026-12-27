@@ -366,7 +366,8 @@ UInt64 instance_key(Int name, Parameter[]& args) {
     return h.finish();
 }
 
-/// 参数切片只在查找期间借用。所有回调在驻留锁内执行，不得重入驻留表。
+/// 参数切片只在查找期间借用。驻留和切片构造持锁，回调不得重入驻留表。
+/// parameter 也会由多个读者在锁外调用，只能读取已发布的字段。
 /// 同值键必须同哈希。投影用于遍历及替换，重新驻留投影必须取得原实例。
 public trait Storage {
     UInt64 key_hash(Parameter[]& key) { return instance_key(0, key); }
@@ -402,6 +403,11 @@ struct Stored<T>: Copyable {
         return value.matches_key(key);
     }
 
+    Parameter read(Void* data, Int index) {
+        _ value = unsafe { data$.as(Stored<T>*)[0].value };
+        return value.parameter(index);
+    }
+
     Parameter* project(arena.Arena& pool, Void* data, Int count) {
         unsafe {
             _ slot = data$.as(Stored<T>*!);
@@ -421,6 +427,7 @@ public struct StorageOps: Copyable, Sendable {
     RawFn<UInt64, Parameter[]&> hash_key;
     RawFn<Bool, Void*, Parameter[]&> matches;
     RawFn<Void*, arena.Arena&, Parameter[]&> create;
+    RawFn<Parameter, Void*, Int> read;
     RawFn<Parameter*, arena.Arena&, Void*, Int> project;
 
     @where(T: Storage & Copyable & Sendable)
@@ -428,9 +435,10 @@ public struct StorageOps: Copyable, Sendable {
         RawFn<UInt64, Parameter[]&> hash_key = Stored<T>.hash_key;
         RawFn<Bool, Void*, Parameter[]&> matches = Stored<T>.matches;
         RawFn<Void*, arena.Arena&, Parameter[]&> create = Stored<T>.create;
+        RawFn<Parameter, Void*, Int> read = Stored<T>.read;
         RawFn<Parameter*, arena.Arena&, Void*, Int> project = Stored<T>.project;
         return StorageOps(host = T$.type_id(), hash_key = hash_key, matches = matches,
-            create = create, project = project);
+            create = create, read = read, project = project);
     }
 }
 
@@ -524,6 +532,46 @@ struct Instance: Copyable {
     }
 }
 
+/// 只借用已发布的实例行。通用参数直接按下标读取，专用存储按需返回单个字段。
+public struct Parameters: Copyable, Sequence {
+    Instance& row;
+    public Int length;
+
+    init(self, Instance& row) {
+        self.row = row;
+        self.length = if row.count >= 0 { row.count } else { -1 - row.count };
+    }
+
+    @inline
+    public Parameter get(self, Int index) {
+        assert(index >= 0 && index < self.length);
+        if (self.row.count >= 0) { return unsafe { self.row.data$.as(Parameter*)[index] }; }
+        _ read = unsafe { self.row.kind[0].ops[0].read };
+        return read(self.row.data, index);
+    }
+
+    associated Element = Parameter;
+    associated Iter = ParameterIterator;
+
+    public ParameterIterator make_iterator(self) {
+        return ParameterIterator(values = self$.get());
+    }
+}
+
+public struct ParameterIterator: Copyable, Iterator {
+    Parameters values;
+    Int index! = 0;
+
+    associated Element = Parameter;
+
+    public Parameter? next(Self&! self) {
+        if (self.index == self.values.length) { return null; }
+        _ item = self.values.get(self.index);
+        self.index += 1;
+        return item;
+    }
+}
+
 struct Page: Copyable {
     Instance*! rows;
 }
@@ -564,11 +612,14 @@ struct Rows: Movable {
     }
 
     @inline
-    Instance get(self, Int index) {
+    Instance& ref_at(self, Int index) {
         assert(index >= 0 && index < self.len());
         _ at = Self.slot(index);
-        return unsafe { self.pages[at[0]].rows[at[1]] };
+        return unsafe { self.pages[at[0]].rows[at[1]]$.ref() };
     }
+
+    @inline
+    Instance get(self, Int index) { return self.ref_at(index)$.get(); }
 
     Int add(self, Instance value) {
         _ index = self.count.get(.relaxed);
@@ -668,6 +719,16 @@ struct InstanceTable: Movable, Sendable {
         });
     }
 
+    Parameters parameters(self, Int id) { return Parameters(self.rows.ref_at(id)); }
+
+    Int replace_arguments(self, Parameters source, Parameter[]& args) {
+        _ rows = self.rows$.ref();
+        _ row = source.row$.get();
+        return self.index.with_lock<Int>({ [rows, row, args] data =>
+            data.get_or_add(rows, row.kind, row.declaration, args)
+        });
+    }
+
     Parameter[]& arguments(self, Int id) {
         _ row = self.rows.get(id);
         if (row.count >= 0) { return unsafe { row.data$.as(Parameter*)[0..row.count] }; }
@@ -733,6 +794,9 @@ public struct Interner: Movable, Sendable {
     }
 
     public Int attribute_count(self) { return self.attributes.rows.len(); }
+    public Parameters parameters(self, Type t) { return self.types.parameters(t.index); }
+    public Parameters parameters(self, Attribute a) { return self.attributes.parameters(a.index); }
+
     public Parameter[]& arguments(self, Type t) { return self.types.arguments(t.index); }
     public Parameter[]& arguments(self, Attribute a) { return self.attributes.arguments(a.index); }
     public UInt8[]& type_name(self, Type t) { return self.types.name(t.index); }
@@ -744,15 +808,6 @@ public struct Interner: Movable, Sendable {
     public TypeKind kind(self, Type t) { return TypeKind(self.types.rows.get(t.index).descriptor().key); }
     public AttributeKind kind(self, Attribute a) {
         return AttributeKind(self.attributes.rows.get(a.index).descriptor().key);
-    }
-
-    Int replace_arguments(self, Bool is_type, Int index, Parameter[]& args) {
-        InstanceTable& table = if is_type { self.types$.ref() } else { self.attributes$.ref() };
-        _ rows = table.rows$.ref();
-        _ row = rows.get(index);
-        return table.index.with_lock<Int>({ [rows, row, args] data =>
-            data.get_or_add(rows, row.kind, row.declaration, args)
-        });
     }
 }
 
@@ -1145,6 +1200,9 @@ public struct Context: Movable, Sendable {
         return self.values.attribute(dialect, name, args);
     }
 
+    public Parameters parameters(self, Type t) { return self.values.parameters(t); }
+    public Parameters parameters(self, Attribute a) { return self.values.parameters(a); }
+
     public Parameter[]& arguments(self, Type t) { return self.values.arguments(t); }
     public Parameter[]& arguments(self, Attribute attr) { return self.values.arguments(attr); }
 
@@ -1346,17 +1404,18 @@ public struct Context: Movable, Sendable {
     Bool compare_attributes(self, Attribute before, Attribute after, Int? delta) {
         if (delta == 0) { return before == after; }
         if (delta == null && before == after) { return true; }
-        if (self.kind(before) != self.kind(after)) { return false; }
-        _ a = self.arguments(before);
-        _ b = self.arguments(after);
-        if (a.length != b.length) { return false; }
+        _ a = self.parameters(before);
+        _ b = self.parameters(after);
+        if (a.row.kind != b.row.kind || a.length != b.length) { return false; }
         for Int i in 0..a.length {
-            if a[i] is .source_offset(x) {
-                guard b[i] is .source_offset(y) else { return false; }
+            _ original = a.get(i);
+            _ updated = b.get(i);
+            if original is .source_offset(x) {
+                guard updated is .source_offset(y) else { return false; }
                 if delta is .some(distance) && y - x != distance { return false; }
-            } else if a[i] is .attribute(left) {
-                guard b[i] is .attribute(right) && self.compare_attributes(left, right, delta) else { return false; }
-            } else if (a[i] != b[i]) { return false; }
+            } else if original is .attribute(left) {
+                guard updated is .attribute(right) && self.compare_attributes(left, right, delta) else { return false; }
+            } else if (original != updated) { return false; }
         }
         return true;
     }
@@ -1415,7 +1474,7 @@ public struct Substitution: Movable {
 
     public Type apply(Self&! self, Interner& values, Type t) {
         if self.lookup(t) is .some(found) { return found; }
-        _ result = Type(index = self.rebuild(values, true, t.index, values.arguments(t)));
+        _ result = Type(index = self.rebuild(values, values.types$.ref(), t.index));
         self.types.set(t.index, result);
         // 先登记新身份，定义体内的回边即可直接复用同一实例。
         if result != t && values.type_body(t) is .some(body) {
@@ -1427,24 +1486,32 @@ public struct Substitution: Movable {
 
     public Attribute apply(Self&! self, Interner& values, Attribute attr) {
         if self.attributes.get(attr.index) is .some(found) { return found$.get(); }
-        _ result = Attribute(index = self.rebuild(values, false, attr.index, values.arguments(attr)));
+        _ result = Attribute(index = self.rebuild(values, values.attributes$.ref(), attr.index));
         self.attributes.set(attr.index, result);
         return result;
     }
 
-    Int rebuild(Self&! self, Interner& values, Bool is_type, Int index, Parameter[]& source) {
-        if (source.length == 0) { return index; }
-        small.SmallVector<Parameter> args! = small.SmallVector<Parameter>(source.length);
-        Bool changed! = false;
-        for old in source {
-            Parameter next! = old;
-            if old is .type_ref(t) { next = .type_ref(self.apply(values, t)); }
-            if old is .attribute(attr) { next = .attribute(self.apply(values, attr)); }
-            if (next != old) { changed = true; }
+    /// 仅替换嵌套句柄，保留普通整数、源码偏移、位模式及符号。
+    public Parameter apply(Self&! self, Interner& values, Parameter item) {
+        if item is .type_ref(t) { return .type_ref(self.apply(values, t)); }
+        if item is .attribute(a) { return .attribute(self.apply(values, a)); }
+        return item;
+    }
+
+    /// 第一个变化之前只读取字段。未变化的长参数表也无需分配临时缓冲区。
+    Int rebuild(Self&! self, Interner& values, InstanceTable& table, Int index) {
+        _ source = table.parameters(index);
+        for Int i in 0..source.length {
+            _ old = source.get(i);
+            _ next = self.apply(values, old);
+            if (next == old) { continue; }
+            _ args! = small.SmallVector<Parameter>(source.length);
+            for Int j in 0..i { args.add(source.get(j)); }
             args.add(next);
+            for Int j in i + 1..source.length { args.add(self.apply(values, source.get(j))); }
+            return table.replace_arguments(source, args.slice());
         }
-        if (!changed) { return index; }
-        return values.replace_arguments(is_type, index, args.slice());
+        return index;
     }
 
     public OperationName apply(Self&! self, Context& ctx, OperationName name) {

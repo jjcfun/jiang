@@ -557,7 +557,39 @@ a.x * b.x + a.y * b.y
 
 用户无需自己实现 LLVM 后端。
 
-目前 Jiang 0.7 的底层框架已经具备部分这样的扩展能力，正式的用户方言接入仍在建设中。上面的 API 用于说明理想设计。
+#### Jiang 0.7 里实际怎么写？
+
+上面的几何 API 是教学伪代码。现在有两个入口，取决于谁负责加载方言。
+
+| 场景 | 入口 | 可运行示例 |
+|---|---|---|
+| 给编译器提供方言包 | 在 `.lang` 包根文件中用 `@entry(dialect)` 和 `std.ir.Registry` 声明操作和替换规则 | [纯方言包](../../test/rebuild/fixtures/dialect_only/root.jiang) · [宿主加载及转换](../../test/compiler/jiang/ir/framework/run/dialect_libraries.jiang) |
+| 在宿主内直接使用 IR 框架 | 依赖 `src/compiler/ir`，用 `Context` 创建类型、属性和操作，也可定义专用存储 | [流方言](../../test/compiler/ir/framework/stream.jiang) · [建图、验证和转换](../../test/compiler/ir/framework/run/dialect.jiang) |
+
+例如在方言包的 `package.jiang` 中声明 `#package { type = .lang; root = "root.jiang"; }`，
+然后在 `root.jiang` 中注册一个延时操作。
+
+```jiang
+import std;
+
+@entry(dialect)
+struct Signal: std.ir.Dialect {
+    @life()
+    public UInt8[]& name() { "signal" }
+
+    public Void register(std.ir.Registry& registry) {
+        registry.unary("delay", "stream", "ticks", 1);
+        registry.replace("small", "delay", "register_bank");
+    }
+}
+```
+
+`delay` 接收并返回同一种流，整数属性 `ticks` 至少为 1。选择 `small` 规则时，
+目标方言需要提供 `register_bank`。纯方言包由宿主显式激活。若还需要 `#signal` 语法，
+应另行定义 `@entry(syntax)`。详见[宿主注册与转换](language-extensions.md#宿主注册与转换)。
+
+直接使用 IR 框架时，可以用 `ctx.dialect<Signal>()` 取得宿主方言身份，用 `ctx.intern_type` 和
+`ctx.attribute` 驻留数据，用 `ctx.define` 注册操作及验证器。下面的类型和存储接口属于这个入口。
 
 #### 如何识别方言里的类型和属性？
 
@@ -589,7 +621,26 @@ a.x * b.x + a.y * b.y
 以[初值请求键](../../src/compiler/jiang/sema/resolution/type_bindings.jiang)为例，键里只有一个符号。
 查询时借用调用者的参数切片，命中即可复用已有实例。未命中才调用 `from_key`，把符号存进
 `InitializerKey`。取回时用 `ctx.dyn_cast<InitializerKey>(key)`，成功后直接读 `symbol`。
-需要打印、遍历或替换参数时，框架首次调用 `parameter(i)` 生成连续切片，后续读取复用它。
+
+#### 如何遍历和替换嵌套参数？
+
+对类型或属性调用 `ctx.parameters(item)` 可以借用参数视图。它支持 `length`、`get(i)` 和顺序遍历。
+通用存储直接读取对应下标，专用存储调用方言的 `parameter(i)`，每次只返回一个字段。
+只有显式调用 `ctx.arguments(item)` 才需要连续切片，专用存储会在首次请求时生成并复用它。
+
+例如，给定嵌套了类型 `t` 的属性 `attr`，可以把所有引用 `t` 的位置换成 `word`，再读取结果。
+
+```jiang
+ir.Replacement[1] replacements = [.type_ref(t, word)];
+_ mapping! = ir.Substitution(replacements[..]);
+_ updated = mapping.apply(ctx, attr);
+_ fields = ctx.parameters(updated);
+assert(fields.length == ctx.parameters(attr).length);
+```
+
+遍历只访问直接参数。`Substitution` 递归处理嵌套类型和属性，遇到第一个变化才构造新的参数序列。
+未变的实例沿用原句柄，显式绑定的目标不会被同一轮规则再次替换。
+处理递归记录时，先登记新的声明实例，再替换定义中的回边。
 
 默认按参数序列计算哈希并逐项比较。方言可以覆盖 `key_hash` 和 `matches_key`。
 长度参与身份，相等的键必须有相同的哈希，读取出的参数重新驻留应得到原实例。
@@ -600,7 +651,8 @@ a.x * b.x + a.y * b.y
 需要上下文的语义检查由方言负责，例如数组还需要检查哨兵是否适用于元素类型。
 
 **生命周期和并发**　专用存储要求 `Copyable` 和 `Sendable`，不能借用临时查找键。
-存储回调在驻留锁内运行，不能重入驻留表。实例初始化完成后才发布，字段只读，参数切片地址稳定。
+驻留和生成兼容切片时持有驻留锁，回调不能重入驻留表。直接遍历时多个读者可在锁外调用
+`parameter(i)`，它只能读取已发布的字段。实例初始化完成后才发布，参数视图和切片都借用所属上下文。
 名义定义单独发布。实例编号只在所属 `Context` 内有意义，跨上下文使用前要重新驻留。
 销毁上下文会释放存储并使旧句柄失效。静态类别使用 `T$.type_id()`，有效期限于当前加载的映像。
 持久化数据不能依赖这些本地身份。
