@@ -259,8 +259,8 @@ Signature(add)
 当前实现中确实存在这两张表，见 [Registry](../../src/compiler/ir/requests.jiang#L121)。
 
 ```jiang
-map.WyHashMap<Int, list.ArrayList<Link>> inputs;
-map.WyHashMap<Int, list.ArrayList<Link>> users;
+map.WyHashMap<s.Attribute, list.ArrayList<Link>> inputs;
+map.WyHashMap<s.Attribute, list.ArrayList<Link>> users;
 ```
 
 这两张表共同构成跨轮次的依赖图。
@@ -276,6 +276,21 @@ map.WyHashMap<Int, list.ArrayList<Link>> users;
 | 删除旧依赖关系 | 两者 |
 
 目前 `Link` 还记录了对端数组中的下标，删除边时可以直接定位，避免扫描全部使用者。
+
+### 能直接换成 Graph Body 的 use-def 吗？
+
+对于一组已发布的请求，可以用操作表示请求，用 Attribute 保存键，让消费者引用生产者的结果。
+沿操作数查定义就能得到 `inputs`，沿结果查使用者就能得到 `users`。两者是同一组依赖的两个方向。
+
+在线编辑还需要处理**已经开始提交、结果尚不可读**的请求。以 `Body(main)` 读取 `Signature(add)` 为例。
+
+1. 计算时先把读到的版本记在本次尝试里。
+2. [准备提交](../../src/compiler/ir/requests.jiang#L213)时在锁内核对版本并登记依赖，随后可以在锁外写入共享数据。此时查询 `users[Signature(add)]` 已经能找到 `Body(main)`。
+3. 如果这时修改了 `add` 的签名，[撤回](../../src/compiler/ir/requests.jiang#L343)必须能找到这个写入者，阻止旧结果发布，并等待它退出。只收录已发布结果的图会漏掉这一步。
+
+即使把提交中的边也放进去，还要处理节点回收。[Body.erase](../../src/compiler/ir/body.jiang#L373) 会压紧整张表并更换 Body 身份，未删除节点的旧句柄也会失效。保留节点、只改输入可以避免这次重排，但需要另行处理废弃节点和键到操作的映射。
+
+因此会话内沿用 `inputs/users`。跨进程验证需要记录实际读取的稳定键和对应指纹，不能依赖某个 Body 的操作编号。
 
 ### 依赖记录是自动的吗？
 
