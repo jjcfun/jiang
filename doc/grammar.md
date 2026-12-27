@@ -821,6 +821,9 @@ closure；普通表达式位置的同形语法仍是 block。当前一次调用�
 
 ## primary expression
 
+`T$.type_id()` 使用 `type "$" implicit_call` 产生式。接收者须能解析为类型，
+圆括号内不接受实参，表达式的结果类型为 `TypeID`。
+
 ```peg
 primary_expr
             <- lang_invocation

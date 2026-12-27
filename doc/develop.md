@@ -1,12 +1,13 @@
 # Jiang 编译器开发流程
 
-本文记录 Jiang 的自举和验证流程。常规开发使用上一版正式 release 编译器；只有该编译器
-无法直接编译新源码时，才建立一个或多个最小 bootstrap 过渡阶段。
+本文记录 Jiang 的自举和验证流程。日常开发复用已有的同版本 next。严格自举使用固定种子，
+只有上一版正式 release 编译器无法直接编译新源码时，才建立必要的 bootstrap 过渡阶段。
 
 ## 0.7 正式入口
 
 0.6.1 在异步循环中可能从错误的局部槽读取已经移入协程帧的数组下标。
-`src/compiler/jiangc.jiang` 是唯一的编译器入口。自举链为 `0.6.1 stable → 0.7.0-bootstrap next → 0.7.0 next → stable`。
+`src/compiler/jiangc.jiang` 是唯一的编译器入口。
+自举链为 `0.6.1 stable → 0.7.0-bootstrap next → 0.7.0 next → stable`。
 过渡源码位于 `bootstrap/0.7.0` 工作树。该版本减少嵌套协程的借用分析和布局计算开销，
 限制大子帧的内嵌，并将取消通知与子协程恢复分开调度。帧布局计算包含隐式取消路径，
 以便恢复后仍能按初始化状态清理局部值。旧种子可能丢失只在取消时读取的析构标志。
@@ -19,7 +20,10 @@
 0.7 的 `PackageInfo` 不含 `generate`。过渡编译器的 `validate_generate` 只在字段存在时校验旧配置。
 若旧种子编译 `import std;` 返回成功却没有输出，请检查这处改动并验证发射的 LLVM IR 非空。
 协程回归也要从主仓库运行，让过渡编译器读到 0.7 的标准库。
-在主仓库根目录设置 `BOOTSTRAP_SOURCE` 指向已同步上述改动的独立工作树，执行以下命令。
+过渡编译器还支持 `T$.type_id()`，从当前标准库解析 `TypeID`，为特化后的具体类型发射静态标记。
+因此可以直接编译使用 `D$.type_id()` 注册方言的 0.7 源码。
+
+首次准备种子或过渡源码发生变化时，在主仓库根目录设置 `BOOTSTRAP_SOURCE` 指向过渡工作树。
 
 ```bash
 export BUILD_DIR="$PWD/build/rebuild-0.7/bootstrap"
@@ -28,16 +32,34 @@ export BUILD_DIR="$PWD/build/rebuild-0.7/bootstrap"
   BOOTSTRAP_RELEASE_VERSION=0.6.1 BOOTSTRAP_BIN="$HOME/.jiang/versions/0.6.1/bin/jiangc" \
     COMPILER_BUILD_MODE=release BOOTSTRAP_DEPTH=next VERIFY=none bash script/build_next.sh
 )
-export BOOTSTRAP_BIN="$BUILD_DIR/bin/jiangc.next"
-JIANGC="$BOOTSTRAP_BIN" bash "$BOOTSTRAP_SOURCE/script/test_continuation_liveness.sh"
+JIANGC="$BUILD_DIR/bin/jiangc.next" bash "$BOOTSTRAP_SOURCE/script/test_continuation_liveness.sh"
+```
+
+缺少可用的 0.7 next 时，用上述 bootstrap1 生成首个 next。
+
+```bash
+export BOOTSTRAP_BIN="$PWD/build/rebuild-0.7/bootstrap/bin/jiangc.next"
 export BOOTSTRAP_RELEASE_VERSION=0.7.0-bootstrap
 export BUILD_DIR="$PWD/build/0.7-dev"
 BOOTSTRAP_DEPTH=next VERIFY=none bash script/build_next.sh
-JIANGC="$BUILD_DIR/bin/jiangc.next" bash script/test_direct_ir.sh
 ```
 
-过渡编译器位于其他目录时，对构建和验证命令显式指定同一个 `BOOTSTRAP_BIN`。
-上述开发构建验证种子到 next。发布前还须在独立目录执行 `BOOTSTRAP_DEPTH=stable VERIFY=full bash script/build_next.sh`。
+日常修改直接使用已有的 next，将新产物写到独立目录。
+
+```bash
+export BUILD_DIR="$PWD/build/0.7-work"
+BOOTSTRAP_BIN="$PWD/build/0.7-dev/bin/jiangc.next" BOOTSTRAP_RELEASE_VERSION=0.7.0 \
+COMPILER_BUILD_MODE=release BOOTSTRAP_DEPTH=next VERIFY=none bash script/build_next.sh
+```
+
+按需使用 `JIANGC="$BUILD_DIR/bin/jiangc.next" bash script/test_direct_ir.sh` 检查前端。
+严格自举从固定的 bootstrap1 开始。发布前在独立目录完成两阶段构建和全量验证。
+
+```bash
+BUILD_DIR="$PWD/build/0.7-strict" BOOTSTRAP_BIN="$PWD/build/rebuild-0.7/bootstrap/bin/jiangc.next" \
+BOOTSTRAP_RELEASE_VERSION=0.7.0-bootstrap COMPILER_BUILD_MODE=release \
+BOOTSTRAP_DEPTH=stable VERIFY=full bash script/build_next.sh
+```
 
 ### 前端回归
 

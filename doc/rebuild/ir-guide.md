@@ -1088,7 +1088,7 @@ IR Framework
     定义展开规则        提供操作身份
 ```
 
-最后由 `ConversionTarget` 匹配规则，调用 [Body.rewrite](../../src/compiler/ir/body.jiang#L1115) 完成实际的 IR 改写。
+最后由 `ConversionTarget` 匹配规则，调用 [Body.rewrite](../../src/compiler/ir/body.jiang#L1204) 完成实际的 IR 改写。
 
 ---
 
@@ -1280,29 +1280,31 @@ Value %0
 
 注意，虽然只有一个乘法操作使用 `%0`，但它使用了两次，所以有两个 Use。
 
-Jiang 当前已经实现了这套结构。
-
-简化后大致如下：
+Jiang 在同一个 Body 里用局部下标记录定义和使用。下面是简化后的[内部存储](../../src/compiler/ir/body.jiang#L58)。
 
 ```jiang
 struct ValueData {
     Type value_type;
-    Definition definition;
-    Int? first_use;
+    Int producer;
+    Int position;
+    Int first_use;
 }
 
-struct Use {
-    Operation user;
-    Int position;
-    Value value;
-    Int? next;
-    Int? previous;
+struct UseData {
+    Int user;
+    Int value;
+    Int next;
+    Int previous;
 }
 ```
 
-每个 Value 都维护了一条使用者双向链表。
+每个 Value 都维护一条使用者双向链表，链尾和空链用 `-1` 表示。
+`producer` 非负时指向定义结果的操作，负数 `-1 - block` 表示块参数。
+`position` 记录它是第几个结果或参数。
 
-实际代码见 [body.jiang 第 43–69 行](../../src/compiler/ir/body.jiang#L43)。
+同一个操作的输入边连续存放。[use_at](../../src/compiler/ir/body.jiang#L747) 读取一条边时，
+用边下标减去操作的输入起点，得到它是第几个操作数，再给操作和值补上所属 Body 的身份。
+改变操作数数量时，Body 可能整理整张边表。继续遍历前要调用 `first_use` 重新取得链头。
 
 ### 4. 重写后，引用怎么自动更新？
 
@@ -1342,7 +1344,7 @@ return %1
 
 整个过程无需扫描全部 IR。
 
-Jiang 的实际实现就在 [body.jiang 第 867 行](../../src/compiler/ir/body.jiang#L867)。
+具体实现见 [Body.replace_uses](../../src/compiler/ir/body.jiang#L923)。
 
 ### 5. 还有一种更简单的重写方式
 
@@ -1968,11 +1970,11 @@ Body
 
 ```jiang
 struct Body {
-    ArrayList<OperationData> operations;
+    ArrayList<OpData> ops;
     ArrayList<RegionData> regions;
     ArrayList<BlockData> blocks;
     ArrayList<ValueData> values;
-    ArrayList<Use> uses;
+    ArrayList<UseData> edges;
 }
 ```
 
@@ -2014,7 +2016,7 @@ Uses              Uses              Uses
 
 但从逻辑上看，它们依然组成一棵完整的 IR 树，可以统一遍历、打印和验证。
 
-这就是 Jiang 当前采用的设计，见 [body.jiang](../../src/compiler/ir/body.jiang#L103)。
+这就是 Jiang 当前采用的设计，见 [body.jiang](../../src/compiler/ir/body.jiang#L113)。
 
 ### 3. 它如何帮助并行编译？
 

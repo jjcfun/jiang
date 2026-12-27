@@ -288,6 +288,7 @@ Jiang 语言把安全转换和低层强制转换分开：
 - `Int$.size()`：获取类型 `Int` 的大小
 - `Int$.align()`：获取类型 `Int` 的 ABI 对齐
 - `Int$.max_align()`：获取当前内建分配器保证支持的最大 Jiang 类型对齐
+- `Int$.type_id()` 返回类型为 `TypeID` 的运行时身份
 - `Int$.alloc()`：分配一个未初始化的 `Int*!`，元素数为 `1`
 - `Int$.alloc(10)`：分配一个包含 `10` 个未初始化元素的 `Int*!`
 
@@ -304,6 +305,7 @@ trap；该失败不 unwind，也不保证析构。标准 collection 因而不返
 - `T$.size()`
 - `T$.align()`
 - `T$.max_align()`
+- `T$.type_id()`
 - `T$.alloc()`
 - `T$.alloc(...)`
 - `value$.ref()`
@@ -312,6 +314,25 @@ trap；该失败不 unwind，也不保证析构。标准 collection 因而不返
 - `value$.mut_ptr()`
 - `value$.get()`
 - `value$.as(Type)`
+
+用 `T$.type_id()` 比较具体类型。泛型函数在实例化后取得对应实参的身份，类型别名和原类型共享身份。
+
+```jiang
+struct First { Int x; }
+struct Second { Int x; }
+alias Word = Int;
+
+TypeID identify<T>() { return T$.type_id(); }
+
+Int main() {
+    if (identify<Word>() != Int$.type_id()) { return 1; }
+    if (First$.type_id() == Second$.type_id()) { return 2; }
+    return 0;
+}
+```
+
+`TypeID` 占一个指针宽度。同一个可执行文件或动态库内，跨文件查询同一类型得到相同身份。
+`raw_value()` 返回的整数只适合在该映像存活期间做索引或哈希。不要写入生成代码、磁盘缓存或序列化结果。
 
 普通数值转换优先使用目标类型初始化：
 

@@ -755,6 +755,64 @@ JIANG
   done
 }
 
+# 不同对象引用同一标记，同时验证名义声明和泛型特化。
+check_type_ids() {
+  local fixture="$WORK_DIR/type ids" cache="$WORK_DIR/type cache" mode log output owner
+  mkdir -p "$fixture"
+  cat >"$fixture/entry" <<'JIANG'
+alias left = import "./left.jiang";
+alias right = import "./right.jiang";
+struct Unused { Int x; }
+TypeID unreachable() { return Unused$.type_id(); }
+Int main() {
+    if (left.marker() != right.marker() || left.marker() != Int$.type_id()) { return 1; }
+    if (left.local() == right.local()) { return 2; }
+    if (left.box() != right.box() || left.box() == left.Box<UInt>$.type_id()) { return 3; }
+    return left.code();
+}
+JIANG
+  cat >"$fixture/original" <<'JIANG'
+struct Same { Int x; }
+public TypeID local() { return Same$.type_id(); }
+public TypeID marker() { return Int$.type_id(); }
+JIANG
+  cp "$fixture/original" "$fixture/right.jiang"
+  cat >>"$fixture/right.jiang" <<'JIANG'
+alias left = import "./left.jiang";
+public TypeID box() { return left.Box<Int>$.type_id(); }
+JIANG
+  cat >>"$fixture/original" <<'JIANG'
+public struct Box<T> { T value; }
+public TypeID box() { return Box<Int>$.type_id(); }
+public Int code() { return 42; }
+JIANG
+  for mode in debug release; do
+    log="$fixture/$mode.log"
+    output="$fixture/$mode"
+    cp "$fixture/entry" "$fixture/main.jiang"
+    cp "$fixture/original" "$fixture/left.jiang"
+    "$JIANGC" --mode "$mode" --emit-llvm "$fixture/main.jiang" >"$output.ll"
+    [ "$(grep -c '^@\.jiang\.type\..* = internal global i8 0' "$output.ll")" = 5 ] \
+      || fail "unexpected type markers in $output.ll"
+    compile_executable "$JIANGC" "$cache" "$log" "$output" "$fixture/main.jiang" "$mode"
+    expect_exit "$output" 42
+    sed 's/return 42/return 43/' "$fixture/original" >"$fixture/left.jiang"
+    compile_executable "$JIANGC" "$cache" "$log" "$output" "$fixture/main.jiang" "$mode"
+    require_stat_ge "$log" artifact_object_hit 3
+    require_stat_eq "$log" artifact_object_miss 1
+    expect_exit "$output" 43
+    compile_executable "$JIANGC" "$cache" "$log" "$output" "$fixture/main.jiang" "$mode"
+    require_stat_eq "$log" artifact_object_miss 0
+    expect_exit "$output" 43
+    # 依次撤掉共享标记的引用，验证原定义不再可达时其余单元仍能链接。
+    for owner in left right; do
+      sed "s/$owner\.marker()/Int\$.type_id()/g" "$fixture/entry" >"$fixture/main.jiang"
+      compile_executable "$JIANGC" "$cache" "$log" "$output" "$fixture/main.jiang" "$mode"
+      expect_exit "$output" 43
+    done
+  done
+}
+
 check_global_only_dependency() {
   local fixture="$WORK_DIR/global-only"
   local app="$fixture/app"
@@ -1466,6 +1524,7 @@ run_check const_generic "const generic closure" check_cross_package_const_generi
 run_check deferred_const "deferred const instance restore and invalidation" check_deferred_const_instances
 run_check shared_generic "shared generic callers" check_shared_generic_callers
 run_check release_units "per-file debug and release objects" check_file_objects
+run_check type_ids "cross-file type identity and object reuse" check_type_ids
 run_check global_only "global-only dependency" check_global_only_dependency
 run_check public_alias "public alias dependency" check_public_alias_dependency
 run_check member_alias "member alias interface ownership" check_member_alias_interface
