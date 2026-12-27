@@ -615,8 +615,14 @@ struct Signal: std.ir.Dialect {
 两者都可以继续使用 `Parameter[]`。只查询类别不会登记方言或创建实例。
 
 通过 `ctx.intern_type(dialect, name, args)` 动态声明的类别由方言和名称共同确定。
-即使名字也叫 `array`，它也有独立的身份。两个具名记录可以属于同一类别，且拥有完全一样的参数，
-每次 `declare_type` 仍会分配独立的声明身份，以便分别发布递归定义。
+即使名字也叫 `array` 或 `ptr`，它也有独立的身份。构造核心方言的类型时，使用方言提供的
+`aggregate.tuple`、`mem.Pointer.type_of`、`generic.type_parameter` 等入口。
+
+前向声明使用 `ctx.declare_type<T>(args)`。两个具名记录可以属于同一类别，且拥有完全一样的参数，
+每次声明仍会分配独立的身份，以便分别发布递归定义。
+`ctx.with_parameters(t, args)` 只换外层参数，保留静态或动态类别和原声明身份。
+例如，堆分配操作从方言提供的位置类型构造存放拥有者的位置类型，无需知道该方言的具体包装器。
+要递归替换嵌套类型及其定义，使用下文的 `Substitution`。
 
 #### 自定义方言需要编写多少存储代码？
 
@@ -629,6 +635,10 @@ struct Signal: std.ir.Dialect {
 以[初值请求键](../../src/compiler/jiang/sema/resolution/type_bindings.jiang)为例，键里只有一个符号。
 查询时借用调用者的参数切片，命中即可复用已有实例。未命中才调用 `from_key`，把符号存进
 `InitializerKey`。取回时用 `ctx.dyn_cast<InitializerKey>(key)`，成功后直接读 `symbol`。
+
+[指针和切片](../../src/compiler/dialect/core/mem/mem.jiang)也使用专用存储。
+`dyn_cast` 先比较句柄的类别，匹配后再读取存储。键的形状有误时仍保留原参数供诊断，转换返回空值。
+需要读取其他实例的检查放在驻留锁之外，例如切片的哨兵校验由方言的解码入口完成。
 
 #### 如何遍历和替换嵌套参数？
 
