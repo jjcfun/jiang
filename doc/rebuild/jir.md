@@ -147,7 +147,7 @@ JIR 通过 IR Framework 表达、验证、查询和转换程序。一组描述�
 | `jiang` | 主体方言。描述声明、类型、表达式、引用和约束，允许部分信息尚未求解 |
 | `jiang.place` | 描述数据存放在哪里，例如访问结构体的某个字段 |
 | `jiang.ownership` | 描述初始化、复制、移动、借用和清理 |
-| `jiang.coroutine` | 描述协程挂起时保存的状态和取消检查 |
+| `jiang.coroutine` | 统一异步调用与任务的执行域，处理挂起、取消、直接交付和帧槽复用 |
 | `core.*` | 表达可以跨语言复用的计算、控制流等内容 |
 
 源码按语言职责组织。[compiler/jiang](../../src/compiler/jiang) 放 Jiang 语言实现，

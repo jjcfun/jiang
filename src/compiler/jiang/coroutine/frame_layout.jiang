@@ -3,14 +3,13 @@
 #end
 
 import ir;
+import place;
 alias list = import "../../support/list.jiang";
-alias convert = import "./context.jiang";
-alias jiang = import "../definitions.jiang";
-alias ownership = jiang.ownership;
+alias optimization = import "./optimization.jiang";
 
 /// 直接活跃的槽由 SSA 分析覆盖。取址、投影或转交存储后，最后一个直接用户可能早于挂起点。
 Bool needs_frame(
-    ir.Context& ctx, ir.Body& body, ownership.initialization.Accesses effects, ir.LiveBatch& pending, ir.Value slot
+    ir.Context& ctx, ir.Body& body, optimization.Optimizer& ops, ir.LiveBatch& pending, ir.Value slot
 ) {
     _ cursor! = body.first_use(slot);
     while cursor is .some(index) {
@@ -18,7 +17,7 @@ Bool needs_frame(
         cursor = use.next;
         if (pending.before(use.user) == 0) { continue; }
         _ kind = ctx.prototype(body.name(use.user));
-        if (effects.loads(kind) || kind == effects.store && use.position == 0) { continue; }
+        if (kind == ops.read || kind == ops.reborrow || kind == ops.slots.store && use.position == 0) { continue; }
         return true;
     }
     return false;
@@ -36,17 +35,15 @@ UInt64 live_across(ir.Body& body, ir.Operation[]& edges, Int start, Int end) {
     return mask;
 }
 
-/// 首字段保存恢复状态。同一值即使跨越多个挂起点也只占一个字段。
+/// 同一值即使跨越多个挂起点也只收集一次。
 Void collect(
-    convert.Context& p, ir.Body& body, ir.Operation[]& edges, list.ArrayList<ir.Type>&! fields,
-    list.ArrayList<ir.Value>&! values, Int inputs
+    ir.Context& ctx, optimization.Optimizer& ops, ir.Body& body, ir.Operation[]& edges,
+    list.ArrayList<ir.Type>&! fields, list.ArrayList<ir.Value>&! values, Int inputs
 ) {
-    _ ctx = p.ctx$.ref();
     _ pending! = ir.LiveBatch(body);
     for edge in edges { pending.use_at(edge, 1); }
     pending.solve(body);
-    _ ops = p.loan_ops();
-    fields.add(p.word);
+    _ places = place.dialect(ctx);
     for Int i in 0..inputs {
         _ argument = body.argument(body.block(0), i);
         fields.add(body.type_of(argument));
@@ -61,8 +58,8 @@ Void collect(
             if inputs != 0 && body.definition(value) is .argument(block, _) && block == body.block(0) { continue; }
             _ across = (live & (UInt64(1) << UInt64(i - start))) != 0;
             if body.definition(value) is .result(op, _) && ops.slots.declares(ctx.prototype(body.name(op))) {
-                if (!across && !needs_frame(ctx, body, ops.effects, pending$.ref(), value)) { continue; }
-                fields.add(p.element(body.type_of(value))$.some());
+                if (!across && !needs_frame(ctx, body, ops, pending$.ref(), value)) { continue; }
+                fields.add(place.element_type(ctx, places, body.type_of(value))$.some());
             } else {
                 if (!across) { continue; }
                 fields.add(body.type_of(value));
@@ -74,9 +71,7 @@ Void collect(
 }
 
 /// 被取址的局部槽可能由其他值间接使用，不能只按直接使用点判断生命周期。
-Bool reusable(convert.Context& p, ir.Body& body, ir.Value value) {
-    _ ops = p.loan_ops();
-    _ ctx = p.ctx$.ref();
+Bool reusable(ir.Context& ctx, optimization.Optimizer& ops, ir.Body& body, ir.Value value) {
     guard body.definition(value) is .result(op, _) && ops.slots.declares(ctx.prototype(body.name(op)))
         else { return true; }
     _ cursor! = body.first_use(value);
@@ -84,7 +79,7 @@ Bool reusable(convert.Context& p, ir.Body& body, ir.Value value) {
         _ use = body.use_at(index);
         cursor = use.next;
         _ kind = ctx.prototype(body.name(use.user));
-        if kind != ops.effects.read && !(kind == ops.effects.store && use.position == 0) { return false; }
+        if kind != ops.read && !(kind == ops.slots.store && use.position == 0) { return false; }
     }
     return true;
 }
@@ -98,18 +93,17 @@ struct Slot: Copyable {
     }
 }
 
-/// 同批同型值按定义点冲突贪心复用。即使挂起集合互斥，两个定义之间也可能仍有读取。
+/// 在调用方保留的状态字段之后，同批同型值按定义点冲突贪心复用。即使挂起集合互斥，两个定义之间也可能仍有读取。
 /// 每个槽记录全部成员和在各成员定义时活跃的值，两方向都无冲突才允许合并。
 public Void assign(
-    convert.Context& p, ir.Body& body, ir.Operation[]& edges, Int inputs, list.ArrayList<ir.Value>&! values,
-    list.ArrayList<ir.Type>&! fields, list.ArrayList<Int>&! slots
+    ir.Context& ctx, optimization.Optimizer& ops, ir.Body& body, ir.Operation[]& edges, Int inputs,
+    list.ArrayList<ir.Value>&! values, list.ArrayList<ir.Type>&! fields, list.ArrayList<Int>&! slots
 ) {
     _ types! = list.ArrayList<ir.Type>();
-    collect(p, body, edges, types$.mut_ref(), values, inputs);
-    fields.add(types.get(0));
+    collect(ctx, ops, body, edges, types$.mut_ref(), values, inputs);
     for Int i in 0..inputs {
         slots.add(fields.len());
-        fields.add(types.get(i + 1));
+        fields.add(types.get(i));
     }
     Int start! = inputs;
     while start < values.len() {
@@ -120,13 +114,13 @@ public Void assign(
         _ group! = list.ArrayList<Slot>(end - start);
         _ base = fields.len();
         for Int i in start..end {
-            _ t = types.get(i + 1);
+            _ t = types.get(i);
             _ bit = UInt64(1) << UInt64(i - start);
             _ live = switch body.definition(values.get(i)) {
                 .argument(block, _) => { batch.before(body.first(block)$.some()) },
                 .result(op, _) => { batch.across(op) },
             };
-            _ free = reusable(p, body, values.get(i));
+            _ free = reusable(ctx, ops, body, values.get(i));
             Int j! = if free { 0 } else { group.len() };
             while j < group.len() {
                 if fields.get(base + j) == t && group.get(j).accepts(bit, live) { break; }

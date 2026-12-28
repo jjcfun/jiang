@@ -1,0 +1,207 @@
+#doc(module)
+    依据执行域和已完成的子函数计划消除不必要的挂起，决定是否能直接交付或借用父帧。
+    计划按逻辑签名发布，未知目标和未完成的递归调用保留通用入口。
+#end
+
+import ir;
+import func;
+import mem;
+import place;
+import aggregate;
+alias operations = import "./operations.jiang";
+alias execution = import "./execution.jiang";
+alias list = import "../../support/list.jiang";
+alias map = import "../../support/map.jiang";
+
+/// 一个入口可同时支持直接调用和调度启动。共享恢复函数需要在终态区分帧的所有权。
+public struct Entry: Copyable {
+    public Bool framed;
+    public Bool direct;
+    public Bool shared;
+}
+
+/// 交付槽和实际交接共用一次决策。切域附加调度头，同域可直接使用父帧的存储。
+public enum Handoff: Copyable {
+    local,
+    cross(ir.Symbol binding),
+    embedded(ir.Type layout, ir.Type storage, ir.Attribute resume),
+}
+
+/// 以原始实例签名查找已经降级的子调用。间接调用和递归回边保留独立启动入口。
+public struct Plans: Movable {
+    public Bool enabled = true;
+    map.WyHashMap<ir.Attribute, ir.Attribute> ready! = map.WyHashMap<ir.Attribute, ir.Attribute>();
+    map.WyHashMap<ir.Attribute, Handoff> nested! = map.WyHashMap<ir.Attribute, Handoff>();
+    map.WyHashMap<ir.Attribute, Bool> scoped! = map.WyHashMap<ir.Attribute, Bool>();
+
+    public Void publish_direct(Self&! self, ir.Attribute logical, ir.Attribute physical) {
+        self.ready.set(logical, physical);
+    }
+
+    public ir.Attribute? direct(self, ir.Attribute signature) {
+        guard self.ready.get(signature) is .some(target) else { return null; }
+        return target$.get();
+    }
+
+    public Handoff storage(self, ir.Attribute signature) {
+        if self.nested.get(signature) is .some(plan) { return plan$.get(); }
+        return .local;
+    }
+
+    /// 取址入口由执行器启动。可直调的同域正文另行发布，作用域闭包还可以借用父帧。
+    public Entry entry(self, ir.Attribute logical, execution.Execution domain, Bool closure, Bool suspends) {
+        _ bound = domain is .bound(_);
+        _ scoped = self.scoped.has(logical);
+        _ scheduled = bound || closure;
+        return Entry(framed = suspends || scheduled,
+            direct = self.enabled && !suspends && (!scheduled || bound || scoped),
+            shared = self.enabled && (scoped || (suspends && (bound || !scheduled))));
+    }
+
+    /// 先处理直接调用，再处理借用父帧的 Task 闭包。游标跨过已检查的块和操作。
+    public (ir.Attribute, Int)? dependency(
+        Self&! self, ir.Context& ctx, Optimizer& ops, ir.Body& body, Int start
+    ) {
+        _ blocks = body.block_count();
+        if start < blocks && ops.child(ctx, body, start) is .some(target, cursor) { return (target, cursor); }
+        _ first = if start <= blocks { 1 } else { start - blocks };
+        for Int i in first..body.operation_count() {
+            _ op = body.operation(i);
+            if ctx.prototype(body.name(op)) == ops.tasks.start && ops.owner_box(ctx, body, op) == null
+                && ops.task_entry(ctx, body, op) is .some(signature) {
+                self.scoped.set(signature, true);
+                return (signature, blocks + i + 1);
+            }
+        }
+        return null;
+    }
+
+    /// 调用点与任务共用已发布的存储计划，但跨域调用必须另行交接。
+    public Handoff select(
+        self, ir.Context& ctx, func.Ops functions, ir.Body& body, ir.Operation invoke, execution.Execution caller
+    ) {
+        _ target = execution.call_execution(ctx, body, functions, invoke);
+        if target is .bound(binding) && !execution.local_to(target, caller) { return .cross(binding); }
+        if ctx.prototype(body.name(invoke)) == functions.call { return self.storage(body.attrs(invoke)[0]); }
+        return .local;
+    }
+
+    /// 转换层提供目标上的大小和对齐，方言限制内嵌成本。等长数组避免递归展开整个子树类型。
+    public Void publish_frame(
+        Self&! self, ir.Context& ctx, ir.Attribute logical, ir.Type layout, ir.Attribute resume,
+        Int size, Int alignment, ir.Type unit, Int unit_size, Int unit_alignment
+    ) {
+        if size > 4096 || alignment > unit_alignment { return; }
+        _ count = (size + unit_size - 1) / unit_size;
+        _ storage = aggregate.ArrayType(element = unit, length = count).type_of(ctx);
+        self.nested.set(logical, .embedded(layout, storage, resume));
+    }
+}
+
+/// 所有权检查完成后使用的操作原型。优化只依赖 SSA 使用链和执行效果，不依赖具体的帧布局。
+public struct Optimizer: Copyable {
+    public operations.Control control;
+    public operations.TaskOps tasks;
+    public func.Ops functions;
+    public ir.OperationName pack;
+    public ir.OperationName pointer;
+    public place.LocalOps slots;
+    public ir.OperationName read;
+    public ir.OperationName reborrow;
+    public ir.OperationName take;
+    public ir.OperationName alloc;
+
+    public ir.Operation? owner_box(self, ir.Context& ctx, ir.Body& body, ir.Operation op) {
+        guard execution.only_user(body, op) is .some(user) && ctx.prototype(body.name(user)) == self.alloc
+            && mem.boxed(ctx, body.type_of(body.result(user))) != null else { return null; }
+        return user;
+    }
+
+    /// 只识别构造点生成的 FnOnce 方法表，传入的闭包仍间接调用。
+    public ir.Attribute? task_entry(self, ir.Context& ctx, ir.Body& body, ir.Operation op) {
+        _ closure = body.input(op, body.input_count(op) - 1);
+        guard body.definition(closure) is .result(pack, _) && ctx.prototype(body.name(pack)) == self.pack
+            && body.definition(body.input(pack, 1)) is .result(ptr, _) && ctx.prototype(body.name(ptr)) == self.pointer
+            && body.definition(body.input(ptr, 0)) is .result(slot, _)
+            && ctx.prototype(body.name(slot)) == self.slots.local
+            && body.definition(body.input(slot, 0)) is .result(table, _) && ctx.prototype(body.name(table)) == self.pack
+            && body.definition(body.input(table, 0)) is .result(entry, _)
+            && ctx.prototype(body.name(entry)) == self.functions.address_of else { return null; }
+        return body.attrs(entry)[0];
+    }
+
+    /// 依赖扫描和改写必须用同一套同域判定，递归回边和间接调用不参与直接折叠。
+    public (ir.Attribute, Int)? child(self, ir.Context& ctx, ir.Body& body, Int start) {
+        _ caller = execution.current_execution(ctx, body);
+        for Int i in start..body.block_count() {
+            guard body.last(body.block(i)) is .some(edge) && body.name(edge) == self.control.suspend
+                && body.previous(edge) is .some(op) && ctx.prototype(body.name(op)) == self.functions.call
+                && execution.local_to(execution.call_execution(ctx, body, self.functions, op), caller)
+                else { continue; }
+            return (body.attrs(op)[0], i + 1);
+        }
+        return null;
+    }
+
+    /// 同一块内唯一一次移出并等待时，直接传递 SSA 句柄。保留创建和等待之间的用户操作。
+    Bool forward_wait(
+        self, ir.Context& ctx, ir.Body&! body, ir.Operation op, list.ArrayList<ir.Operation>&! removed
+    ) {
+        guard execution.only_user(body, op) is .some(slot) && ctx.prototype(body.name(slot)) == self.slots.local
+            && execution.only_user(body, slot) is .some(take) && ctx.prototype(body.name(take)) == self.take
+            && execution.only_user(body, take) is .some(wait) && ctx.prototype(body.name(wait)) == self.tasks.wait
+            && body.parent_block(wait) == body.parent_block(op)
+            && body.next(wait) is .some(edge) && body.name(edge) == self.control.suspend else { return true; }
+        if !body.replace_uses(body.result(take), body.result(op)) { return false; }
+        removed.add(slot);
+        removed.add(take);
+        ir.Attribute[0] none = [];
+        return body.refine(ctx, edge, self.control.ready, none[..]);
+    }
+
+    /// 在原始函数签名和任务类型上运行，保留取消边，并在交给物理转换前验证完整函数。
+    public async Bool run(
+        self, ir.Context& ctx, ir.Body&! body, Plans& plans, Fn<Bool, ir.Symbol> serial
+    ) {
+        _ caller = execution.current_execution(ctx, body);
+        _ local_serial = if caller is .bound(binding) { serial(binding) } else { false };
+        return try ir.PassManager.run_on<ir.Body>(ctx, body, view_body, self.functions.func, self.functions.func,
+            { [ref self, ctx, plans, caller, local_serial] target =>
+                self.optimize(ctx, target, plans, caller, local_serial)
+            }) catch issue { return false; };
+    }
+
+    Bool optimize(
+        self, ir.Context& ctx, ir.Body&! body, Plans& plans, execution.Execution caller, Bool local_serial
+    ) {
+        ir.Attribute[0] none = [];
+        Int next! = 0;
+        while self.child(ctx, body, next) is .some(signature, cursor) {
+            next = cursor;
+            if plans.direct(signature) == null { continue; }
+            _ edge = body.last(body.block(cursor - 1))$.some();
+            if !body.refine(ctx, edge, self.control.ready, none[..]) { return false; }
+        }
+        if !(caller is .bound(_)) { return true; }
+        _ removed! = list.ArrayList<ir.Operation>();
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            if ctx.prototype(body.name(op)) != self.tasks.start { continue; }
+            if !execution.local_to(execution.task_execution(ctx, body, op), caller) { continue; }
+            _ direct = if local_serial && self.owner_box(ctx, body, op) == null
+                && self.task_entry(ctx, body, op) is .some(entry) { plans.direct(entry) != null } else { false };
+            if !direct && body.input_count(op) == 1 { continue; }
+            // 同一静态绑定可继承已经选定的执行器，并发域仍保留普通启动。
+            ir.Value[1] args = [body.input(op, body.input_count(op) - 1)];
+            ir.Type[1] inputs = [body.type_of(args[0])];
+            ir.Type[1] outputs = [body.type_of(body.result(op))];
+            _ kind = if direct { self.tasks.start_local } else { self.tasks.start };
+            _ name = ctx.specialize(kind, inputs[..], outputs[..]);
+            if !body.refine(ctx, op, name, args[..], none[..]) { return false; }
+            if direct && !self.forward_wait(ctx, body, op, removed$.mut_ref()) { return false; }
+        }
+        return body.erase(ctx, removed.slice());
+    }
+}
+
+ir.Body& view_body(ir.Body& body) { return body; }
