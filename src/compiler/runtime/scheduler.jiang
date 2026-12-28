@@ -1,8 +1,8 @@
-// Jiang coroutine 调度 runtime。
-//
-// AsyncContext 只保存函数状态；可并发调度的状态属于 TaskState 的固定前缀。
-// 没有 TaskState 的 continuation 直接调用或直接入队，不承担原子状态机成本。
+#doc(module)
+    任务调度器只管理执行权、唤醒发布和取消通知。结果和句柄的生命周期由 structured 管理。
+#end
 
+alias jobs = import "../system/job.jiang";
 alias steps = import "./continuation.jiang";
 alias thread = import "../system/thread.jiang";
 alias atomic = import "../core/atomic.jiang";
@@ -19,39 +19,49 @@ const Int schedule_publishing_handoff = 7;
 const Int schedule_kind_mask = 7;
 const Int schedule_generation_step = 8;
 
-// TaskState 的固定 runtime header。
-const Int schedule_state_word = 0;
-const Int schedule_executor_word = 1;
-const Int schedule_context_word = 2;
-const Int schedule_resume_word = 3;
-const Int schedule_active_executor_word = 4;
-public const Int task_execution_executor_word = 8;
-public const Int task_cancellation_requested_word = 9;
-public const Int task_cancel_target_word = 10;
-const Int task_lifetime_state_word = 11;
-const Int task_cleanup_function_word = 12;
+/// 任务起始处的固定前缀。首次提交前只需初始化取消字段和唤醒记录。
+public struct TaskHeader: Copyable {
+    public Int state!;
+    Void* active!;
+    // 并发发布者可在重试时看到不同代的内容，三个字段都须支持独立原子访问。
+    Int pending_executor!;
+    Int pending_context!;
+    Int pending_resume!;
+    public Int requested!;
+    public Int target!;
+    public Wake wake!;
+    jobs.Storage job!;
+}
 
-const Int task_lifetime_stack = 0;
-const Int task_lifetime_heap_running_owner = 1;
-const Int task_lifetime_heap_completed_owner = 2;
-const Int task_lifetime_heap_running_ownerless = 3;
-const Int task_lifetime_heap_consumed_owner = 4;
-const Int task_lifetime_cleanup_claimed = 5;
-const Int task_lifetime_stack_owned = 6;
-const Int task_lifetime_heap_running_owner_owned = 7;
-const Int task_lifetime_heap_running_ownerless_owned = 8;
-// 结果先于运行方交出所有权发布。若 await 先消费，保留运行方和 executor 的所有权直到完成。
-const Int task_result_consumed = 16;
+/// 带标签的取消目标直接指向此记录。调度器无需知道它在挂起帧中的位置。
+public struct Handler: Copyable {
+    public Void* environment;
+    public Void* invoke;
+    public Void* drop!;
+}
 
-const Int continuation_executor_word = 3;
-const Int continuation_context_word = 4;
-const Int continuation_resume_word = 5;
-const Int continuation_task_word = 6;
+@inline(always)
+TaskHeader*! header(Void* task) {
+    return unsafe { task$.as(TaskHeader*!) };
+}
 
-// 与 SuspendContinuationLayout 中的三个 handler 字段对应。
-const Int suspend_handler_context_word = 7;
-const Int suspend_handler_function_word = 8;
-const Int suspend_handler_drop_word = 9;
+@life()
+@inline(always)
+atomic.Atomic<Int>& status(TaskHeader*! task) {
+    return unsafe { task[0].state$.mut_ptr()$.as(atomic.Atomic<Int>&) };
+}
+
+@life()
+@inline(always)
+atomic.Atomic<Int>& cancellation(TaskHeader*! task) {
+    return unsafe { task[0].requested$.mut_ptr()$.as(atomic.Atomic<Int>&) };
+}
+
+@life()
+@inline(always)
+atomic.Atomic<Int>& cancel_target(TaskHeader*! task) {
+    return unsafe { task[0].target$.mut_ptr()$.as(atomic.Atomic<Int>&) };
+}
 
 struct RuntimeState: Copyable {
     thread.Group group!;
@@ -111,24 +121,15 @@ public Void request_domain(
     Void* callback
 ) {
     Void* executor = domain_executor.materialize_uncached(domain_id, domain_kind);
-    request_static(executor, raw_task, context, resume);
+    request(executor, raw_task, context, resume);
 }
 
 // 取消只通知活跃的等待操作。根帧可能仍在等待直接调用的子协程完成。
-@link_symbol("__jiang_runtime_task_cancel")
-public Void cancel_task(Void* executor, Void* raw_task, Void* frame, Void* resume) {
+Void cancel_task(Void* raw_task) {
     if (raw_task == null) { return; }
-    UInt8* task = unsafe { raw_task$.as(UInt8*) };
-    if (atomic_word(task, task_cancel_target_word).get() <= 3) { return; }
-    RawFn<Void, Void*> callback = notify_cancellation;
-    // 空闲任务可直接交给通知回调。运行中仍由发布槽协调取消与自然恢复。
-    if claim_idle(task) {
-        store_word(task, schedule_active_executor_word, unsafe { executor$.as(Int) });
-        schedule_raw(executor, raw_task, unsafe { callback$.as(Void*) }, task);
-        return;
-    }
-    Int publishing = publish_request(task, executor, raw_task, unsafe { callback$.as(Void*) }, true);
-    if (publishing >= 0) { schedule_published(task, publishing, false); }
+    _ task = header(raw_task);
+    if (cancel_target(task).get() <= 3) { return; }
+    unsafe { submit_wake(task[0].wake$.ptr(), true); }
 }
 
 Bool is_cancel_notification(Void* resume) {
@@ -137,59 +138,58 @@ Bool is_cancel_notification(Void* resume) {
 }
 
 // 持有任务执行权时检查目标。0、2、3 分别表示无目标、已认领、等待自然恢复。
-// 奇数指向 SuspendContinuationLayout，只有 CAS 成功才能读取 handler 和环境。
+// 奇数指向 Handler，只有 CAS 成功才能读取 handler 和环境。
 @life()
 Void notify_cancellation(Void* raw_task) {
-    UInt8* task = unsafe { raw_task$.as(UInt8*) };
-    atomic.Atomic<Int>& target = atomic_word(task, task_cancel_target_word);
+    _ task = header(raw_task);
+    atomic.Atomic<Int>& target = cancel_target(task);
     Int observed = target.get();
-    if (observed > 3 && atomic_word(task, task_cancellation_requested_word).get() == 1
+    if (observed > 3 && cancellation(task).get() == 1
         && target.compare_and_set(observed, 2)) {
         if ((observed & 1) == 0) {
             // await 可能位于嵌套调用中。只通知子任务，由子任务完成时登记的等待者恢复实际挂起帧。
             // 当前任务仍持有子任务，直到归还执行权后才可能消费结果并释放它。
             request_cancel(unsafe { observed$.as(Void*) });
         } else {
-            UInt8* record = unsafe { (observed - 1)$.as(UInt8*) };
             // CAS 获胜后调用入口接管 FnOnce 捕获，恢复路径只释放环境存储。
-            store_word(record, suspend_handler_drop_word, 0);
-            invoke_resume(
-                load_pointer(record, suspend_handler_function_word),
-                load_pointer(record, suspend_handler_context_word)
-            );
+            unsafe {
+                _ handler! = (observed - 1)$.as(Handler*!);
+                handler[0].drop = null;
+                invoke_resume(handler[0].invoke, handler[0].environment);
+            }
         }
     }
     suspend_task(raw_task);
 }
 
 /// 只在注册闭包返回后发布处理器。取消方和登记方至少一方能观察到对方。
-public Void await_handler(Void* parent, Void* record) {
-    _ task = unsafe { parent$.as(UInt8*) };
-    atomic_word(task, task_cancel_target_word).set(unsafe { record$.as(Int) } + 1);
+public Void await_handler(Void* parent, Handler* record) {
+    _ task = header(parent);
+    cancel_target(task).set(unsafe { record$.as(Int) } + 1);
     if (cancellation_requested(parent)) {
-        cancel_task(load_pointer(task, task_execution_executor_word), parent, null, null);
+        cancel_task(parent);
     }
 }
 
 /// 先登记等待目标再读取取消位，避免两边交错时漏掉向子任务的通知。
 public Void await_child(Void* parent, Void* child) {
-    _ task = unsafe { parent$.as(UInt8*) };
-    atomic_word(task, task_cancel_target_word).set(unsafe { child$.as(Int) });
+    _ task = header(parent);
+    cancel_target(task).set(unsafe { child$.as(Int) });
     if (cancellation_requested(parent)) { request_cancel(child); }
 }
 
 public Void end_wait(Void* parent) {
-    atomic_word(unsafe { parent$.as(UInt8*) }, task_cancel_target_word).set(0);
+    cancel_target(header(parent)).set(0);
 }
 
 public Bool cancellation_requested(Void* task) {
-    return task != null && atomic_word(unsafe { task$.as(UInt8*) }, task_cancellation_requested_word).get() == 1;
+    return task != null && cancellation(header(task)).get() == 1;
 }
 
 public Void request_cancel(Void* raw_task) {
-    _ task = unsafe { raw_task$.as(UInt8*) };
-    if (atomic_word(task, task_cancellation_requested_word).get_and_set(1) == 0) {
-        cancel_task(load_pointer(task, task_execution_executor_word), raw_task, null, null);
+    _ task = header(raw_task);
+    if (cancellation(task).get_and_set(1) == 0) {
+        cancel_task(raw_task);
     }
 }
 
@@ -202,24 +202,32 @@ public struct Wake: Copyable {
 
 /// 首次提交前尚无句柄或挂起目标。直接把执行权交给唯一的启动回调，后续唤醒才需要竞争发布槽。
 public unsafe Void start_step(Wake* target) {
-    _ task = target[0].task$.as(UInt8*);
+    _ task! = header(target[0].task);
     _ executor = target[0].executor;
-    store_word(task, schedule_state_word, schedule_generation_step + schedule_running);
-    store_word(task, schedule_active_executor_word, executor$.as(Int));
+    task[0].state = schedule_generation_step + schedule_running;
+    task[0].active = executor;
     RawFn<Void, Void*> callback = resume_step;
     schedule_raw(executor, target$.as(Void*), callback$.as(Void*), task);
 }
 
-/// 每次挂起只有一次自然恢复。若上一次执行已经交权，直接把原记录提交给任务所属的域。
-/// 与挂起或取消通知交错时，仍走通用发布协议，合并运行期间到达的通知。
-public unsafe Void request_step(Wake* target) {
-    _ task = target[0].task;
-    RawFn<Void, Void*> callback = resume_step;
-    if claim_idle(task$.as(UInt8*)) {
-        schedule_raw(target[0].executor, target$.as(Void*), callback$.as(Void*), task$.as(UInt8*));
+/// 自然恢复和取消都通过同一唤醒记录选择执行器，只有回调及其上下文不同。
+@inline(always)
+unsafe Void submit_wake(Wake* target, Bool cancel) {
+    _ task! = header(target[0].task);
+    _ executor = target[0].executor;
+    _ context = if cancel { target[0].task } else { target$.as(Void*) };
+    RawFn<Void, Void*> callback = if cancel { notify_cancellation } else { resume_step };
+    if claim_idle(task) {
+        task[0].active = executor;
+        schedule_raw(executor, context, callback$.as(Void*), task);
         return;
     }
-    request(target[0].executor, task, target$.as(Void*), callback$.as(Void*));
+    Int publishing = publish_request(task, executor, context, callback$.as(Void*), cancel);
+    if publishing >= 0 { schedule_published(task, publishing, false); }
+}
+
+public unsafe Void request_step(Wake* target) {
+    submit_wake(target, false);
 }
 
 @life()
@@ -237,7 +245,7 @@ Void resume_step(Void* context) {
     domain_executor.release_callback(executor);
 }
 
-@link_symbol("__jiang_runtime_task_request")
+/// C 回调使用 Void 入口，不能当作返回 Step 的协程入口调用。
 public Void request(
     Void* executor,
     Void* raw_task,
@@ -249,74 +257,15 @@ public Void request(
         schedule_raw(executor, context, resume);
         return;
     }
-    UInt8* task = unsafe { raw_task$.as(UInt8*) };
+    _ task = header(raw_task);
     Int publishing = publish_request(task, executor, context, resume);
     if (publishing >= 0) {
         schedule_published(task, publishing, false);
     }
 }
 
-@link_symbol("__jiang_runtime_task_request_static")
-public Void request_static(
-    Void* executor,
-    Void* raw_task,
-    Void* context,
-    Void* resume
-) {
-    request(executor, raw_task, context, resume);
-}
-
-@link_symbol("__jiang_runtime_task_handoff")
-public Void handoff(
-    Void* executor,
-    Void* raw_task,
-    Void* context,
-    Void* resume
-) {
-    assert(runtime_state.initialized);
-    if (raw_task == null) {
-        schedule_raw(executor, context, resume);
-        return;
-    }
-    UInt8* task = unsafe { raw_task$.as(UInt8*) };
-    if (try_inline_handoff(task, executor, context, resume)) { return; }
-    Int publishing = publish_handoff(task, executor, context, resume);
-    if (publishing >= 0) {
-        schedule_published(task, publishing, true);
-    }
-}
-
-@link_symbol("__jiang_runtime_task_handoff_static")
-public Void handoff_static(
-    Void* executor,
-    Void* raw_task,
-    Void* context,
-    Void* resume
-) {
-    handoff(executor, raw_task, context, resume);
-}
-
-Int publish_handoff(UInt8* task, Void* executor, Void* context, Void* resume) {
-    Int publishing = claim_handoff(task);
-    if (publishing < 0) { return publishing; }
-    publish_target(task, executor, context, resume);
-    return publishing;
-}
-
-Bool try_inline_handoff(UInt8* task, Void* executor, Void* context, Void* resume) {
-    if (!target_can_inline(task, executor, context, true)) { return false; }
-    if (!domain_executor.try_enter_inline(executor, true)) { return false; }
-    if (!claim_idle(task)) {
-        domain_executor.leave_inline(executor);
-        return false;
-    }
-    store_word(task, schedule_active_executor_word, unsafe { executor$.as(Int) });
-    run_inline(executor, context, resume);
-    return true;
-}
-
-Bool claim_idle(UInt8* task) {
-    atomic.Atomic<Int>& state = atomic_word(task, schedule_state_word);
+Bool claim_idle(TaskHeader*! task) {
+    atomic.Atomic<Int>& state = status(task);
     while (true) {
         Int observed = state.get();
         if (schedule_kind(observed) != schedule_idle) { return false; }
@@ -326,12 +275,11 @@ Bool claim_idle(UInt8* task) {
     return false;
 }
 
-@link_symbol("__jiang_runtime_task_suspend")
 public Void suspend_task(Void* raw_task) {
     if (raw_task == null) { return; }
-    UInt8* task = unsafe { raw_task$.as(UInt8*) };
+    _ task = header(raw_task);
     while (true) {
-        atomic.Atomic<Int>& state = atomic_word(task, schedule_state_word);
+        atomic.Atomic<Int>& state = status(task);
         Int observed = state.get();
         Int kind = schedule_kind(observed);
         if (kind == schedule_running) {
@@ -352,12 +300,15 @@ public Void suspend_task(Void* raw_task) {
     }
 }
 
-@link_symbol("__jiang_runtime_task_complete")
+public Bool completed(Void* task) {
+    return schedule_kind(status(header(task)).get()) == schedule_completed;
+}
+
 public Void complete_task(Void* raw_task) {
     if (raw_task == null) { return; }
-    UInt8* task = unsafe { raw_task$.as(UInt8*) };
+    _ task = header(raw_task);
     while (true) {
-        atomic.Atomic<Int>& state = atomic_word(task, schedule_state_word);
+        atomic.Atomic<Int>& state = status(task);
         Int observed = state.get();
         Int kind = schedule_kind(observed);
         if (kind == schedule_running || kind == schedule_pending) {
@@ -372,255 +323,15 @@ public Void complete_task(Void* raw_task) {
     }
 }
 
-// Heap Task 只有 owner 与运行中 coroutine 两方。completion 发布结果后
-// 交出 coroutine 一侧；若 owner 已离开，则由 completion 执行类型化 cleanup。
-@link_symbol("__jiang_runtime_task_owner_complete")
-public Void complete_task_owner(Void* raw_task) {
-    if (raw_task == null) { return; }
-    UInt8* task = unsafe { raw_task$.as(UInt8*) };
-    atomic.Atomic<Int>& state = atomic_word(task, task_lifetime_state_word);
-    while (true) {
-        Int observed = state.get();
-        if (observed == task_lifetime_stack) { return; }
-        if (observed == task_lifetime_stack_owned) {
-            Void* executor = load_pointer(task, task_execution_executor_word);
-            if (!state.compare_and_set(observed, task_lifetime_stack)) { continue; }
-            domain_executor.release_callback(executor);
-            return;
-        }
-        Int running = observed & ~task_result_consumed;
-        Bool consumed = running != observed;
-        Bool owned = running == task_lifetime_heap_running_owner_owned
-            || running == task_lifetime_heap_running_ownerless_owned;
-        Bool detached = running == task_lifetime_heap_running_ownerless
-            || running == task_lifetime_heap_running_ownerless_owned;
-        assert(detached || running == task_lifetime_heap_running_owner
-            || running == task_lifetime_heap_running_owner_owned);
-        // CAS 后 owner 可立即释放 TaskState，提前取出 executor，只有赢得回收权时才能再访问 task。
-        Void* executor = if owned { load_pointer(task, task_execution_executor_word) } else { null };
-        Int next = if detached { task_lifetime_cleanup_claimed }
-            else if consumed { task_lifetime_heap_consumed_owner } else { task_lifetime_heap_completed_owner };
-        if (!state.compare_and_set(observed, next)) { continue; }
-        if (owned) { domain_executor.release_callback(executor); }
-        if (detached) {
-            if (consumed) { thread.deallocate_storage(task); }
-            else { invoke_task_cleanup(task); }
-        }
-        return;
-    }
-}
-
-// Task.await()/cancel_and_await() 已回收 result 与 frame，但 owner allocation
-// 仍由 Task<T>^ 的普通析构负责。
-@link_symbol("__jiang_runtime_task_owner_consumed")
-public Void consume_task_owner(Void* raw_task) {
-    if (raw_task == null) { return; }
-    UInt8* task = unsafe { raw_task$.as(UInt8*) };
-    atomic.Atomic<Int>& state = atomic_word(task, task_lifetime_state_word);
-    while (true) {
-        Int observed = state.get();
-        if (observed == task_lifetime_stack) { return; }
-        if (observed == task_lifetime_heap_running_owner || observed == task_lifetime_heap_running_owner_owned) {
-            if (state.compare_and_set(observed, observed | task_result_consumed)) { return; }
-            continue;
-        }
-        assert(observed == task_lifetime_heap_completed_owner);
-        if (state.compare_and_set(observed, task_lifetime_heap_consumed_owner)) { return; }
-    }
-}
-
-// owner 析构不等待、不取消。若 coroutine 仍运行，只发布 ownerless；
-// 若 completion 已发布，则当前线程成为最后一方并执行 cleanup。
-@link_symbol("__jiang_runtime_task_owner_release")
-public Void release_task_owner(Void* raw_task) {
-    if (raw_task == null) { return; }
-    UInt8* task = unsafe { raw_task$.as(UInt8*) };
-    atomic.Atomic<Int>& state = atomic_word(task, task_lifetime_state_word);
-    while (true) {
-        Int observed = state.get();
-        Int running = observed & ~task_result_consumed;
-        if (running == task_lifetime_heap_running_owner || running == task_lifetime_heap_running_owner_owned) {
-            Int detached = if running == task_lifetime_heap_running_owner { task_lifetime_heap_running_ownerless }
-                else { task_lifetime_heap_running_ownerless_owned };
-            if (state.compare_and_set(observed, detached | (observed & task_result_consumed))) { return; }
-            continue;
-        }
-        if (observed == task_lifetime_heap_completed_owner) {
-            if (!claim_task_cleanup(state, observed)) { continue; }
-            invoke_task_cleanup(task);
-            return;
-        }
-        if (observed == task_lifetime_heap_consumed_owner) {
-            if (!claim_task_cleanup(state, observed)) { continue; }
-            thread.deallocate_storage(task);
-            return;
-        }
-        assert(false);
-        return;
-    }
-}
-
-Bool claim_task_cleanup(atomic.Atomic<Int>& state, Int observed) {
-    return state.compare_and_set(observed, task_lifetime_cleanup_claimed);
-}
-
-Void invoke_task_cleanup(UInt8* task) {
-    Void* raw_cleanup = load_pointer(task, task_cleanup_function_word);
-    assert(raw_cleanup != null);
-    RawFn<Void, Void*> cleanup = unsafe { raw_cleanup$.as(RawFn<Void, Void*>) };
-    cleanup(unsafe { task$.as(Void*) });
-}
-
-// confined 变体只有单一 serial executor 能访问调度字；保留状态机语义但不付原子成本。
-@link_symbol("__jiang_runtime_task_suspend_local")
-@inline(always)
-Void suspend_task_local(Void* raw_task) {
-    if (raw_task == null) { return; }
-    UInt8* task = unsafe { raw_task$.as(UInt8*) };
-    Int state = load_word(task, schedule_state_word);
-    Int kind = schedule_kind(state);
-    if (kind == schedule_running) {
-        store_word(task, schedule_state_word, schedule_as(state, schedule_idle));
-        return;
-    }
-    if (kind == schedule_pending) {
-        store_word(task, schedule_state_word, schedule_as(state, schedule_running));
-        invoke_published_target(task);
-        return;
-    }
-    if (kind == schedule_completed) { return; }
-    assert(false);
-}
-
-@link_symbol("__jiang_runtime_task_complete_local")
-@inline(always)
-Void complete_task_local(Void* raw_task) {
-    if (raw_task == null) { return; }
-    UInt8* task = unsafe { raw_task$.as(UInt8*) };
-    Int state = load_word(task, schedule_state_word);
-    Int kind = schedule_kind(state);
-    if (kind == schedule_running || kind == schedule_pending) {
-        store_word(task, schedule_state_word, schedule_as(state, schedule_completed));
-        return;
-    }
-    if (kind == schedule_completed) { return; }
-    assert(false);
-}
-
-// confined 调用链已经持有唯一 serial executor；本地 request 只发布下一次运行，
-// 不进入跨线程 publishing 状态，也不执行原子 RMW。
-@link_symbol("__jiang_runtime_task_request_local")
-@inline(always)
-Void request_local(
-    Void* executor,
-    Void* raw_task,
-    Void* context,
-    Void* resume
-) {
-    if (raw_task == null) {
-        invoke_resume(resume, context);
-        return;
-    }
-    UInt8* task = unsafe { raw_task$.as(UInt8*) };
-    Int state = load_word(task, schedule_state_word);
-    Int kind = schedule_kind(state);
-    if (kind == schedule_idle) {
-        publish_and_invoke_local(task, executor, context, resume, state);
-        return;
-    }
-    if (kind == schedule_running) {
-        publish_target(task, executor, context, resume);
-        store_word(task, schedule_state_word, schedule_next(state, schedule_pending));
-        return;
-    }
-    if (kind == schedule_pending) {
-        if (is_cancel_notification(load_pointer(task, schedule_resume_word))) {
-            publish_target(task, executor, context, resume);
-            return;
-        }
-        assert(published_target_matches(task, executor, context, resume));
-        return;
-    }
-    if (kind == schedule_completed) { return; }
-    assert(false);
-}
-
-// local handoff 是对当前 executor 的对称转移。目标已经持有发布信息，
-// 因而这里只需直接调用 continuation，不需要重新发布协议槽或递增 generation。
-@link_symbol("__jiang_runtime_task_handoff_local")
-@inline(always)
-Void handoff_local(
-    Void* executor,
-    Void* raw_task,
-    Void* context,
-    Void* resume
-) {
-    if (raw_task == null) {
-        invoke_resume(resume, context);
-        return;
-    }
-    UInt8* task = unsafe { raw_task$.as(UInt8*) };
-    Int state = load_word(task, schedule_state_word);
-    Int kind = schedule_kind(state);
-    if (kind == schedule_completed) { return; }
-    if (!local_handoff_kind(kind)) {
-        assert(false);
-        return;
-    }
-    invoke_resume(resume, context);
-}
-
-Bool local_handoff_kind(Int kind) {
-    return kind == schedule_running || kind == schedule_pending;
-}
-
-@inline(always)
-Void publish_and_invoke_local(
-    UInt8* task,
-    Void* executor,
-    Void* context,
-    Void* resume,
-    Int state
-) {
-    publish_target(task, executor, context, resume);
-    store_word(task, schedule_active_executor_word, unsafe { executor$.as(Int) });
-    store_word(task, schedule_state_word, schedule_next(state, schedule_running));
-    invoke_resume(resume, context);
-}
-
-Void invoke_published_target(UInt8* task) {
-    store_word(
-        task,
-        schedule_active_executor_word,
-        unsafe { load_pointer(task, schedule_executor_word)$.as(Int) }
-    );
-    invoke_resume(
-        load_pointer(task, schedule_resume_word),
-        load_pointer(task, schedule_context_word)
-    );
-}
-
-@link_symbol("__jiang_runtime_scheduled_continuation_resume")
-Void run_scheduled_continuation(Void* raw_continuation) {
-    if (raw_continuation == null) { return; }
-    UInt8* continuation = unsafe { raw_continuation$.as(UInt8*) };
-    request(
-        load_pointer(continuation, continuation_executor_word),
-        load_pointer(continuation, continuation_task_word),
-        load_pointer(continuation, continuation_context_word),
-        load_pointer(continuation, continuation_resume_word)
-    );
-}
-
 Int publish_request(
-    UInt8* task,
+    TaskHeader*! task,
     Void* executor,
     Void* context,
     Void* resume,
     Bool cancellation = false
 ) {
     while (true) {
-        atomic.Atomic<Int>& state = atomic_word(task, schedule_state_word);
+        atomic.Atomic<Int>& state = status(task);
         Int observed = state.get();
         Int kind = schedule_kind(observed);
         if (kind == schedule_idle) {
@@ -633,11 +344,11 @@ Int publish_request(
             // 已有恢复目标时，实际恢复的协程会在恢复边界观察取消请求。
             if (cancellation) { return -1; }
             Bool notification = kind == schedule_pending && is_cancel_notification(
-                published_pointer(task, schedule_resume_word)
+                unsafe { published(task[0].pending_resume$.mut_ptr()).get(.relaxed)$.as(Void*) }
             );
             if (!notification) {
                 Bool matches = published_target_matches(task, executor, context, resume);
-                if (!published_target_is_stable(task, observed)) { continue; }
+                if (state.get() != observed) { continue; }
                 assert(matches);
                 return -1;
             }
@@ -658,91 +369,39 @@ Int publish_request(
     return -1;
 }
 
-Int claim_handoff(UInt8* task) {
-    while (true) {
-        atomic.Atomic<Int>& state = atomic_word(task, schedule_state_word);
-        Int observed = state.get();
-        Int kind = schedule_kind(observed);
-        if (kind == schedule_idle) {
-            Int publishing = schedule_next(observed, schedule_publishing_handoff);
-            if (!state.compare_and_set(observed, publishing)) { continue; }
-            return publishing;
-        }
-        if (kind == schedule_running || kind == schedule_pending) {
-            Int publishing = schedule_next(observed, schedule_publishing_handoff);
-            if (state.compare_and_set(observed, publishing)) {
-                return publishing;
-            }
-            continue;
-        }
-        if (kind == schedule_completed) { return -1; }
-        if (schedule_is_publishing(kind)) { continue; }
-        assert(false);
+/// 取得执行权后才能运行回调。普通入队延迟到出队时认领，取消通知允许自然恢复抢先发布。
+Void schedule_published(TaskHeader*! task, Int expected, Bool handoff) {
+    Void* executor = unsafe { task[0].pending_executor$.as(Void*) };
+    Void* context = unsafe { task[0].pending_context$.as(Void*) };
+    Void* resume = unsafe { task[0].pending_resume$.as(Void*) };
+    atomic.Atomic<Int>& state = status(task);
+    _ cancel = is_cancel_notification(resume);
+    _ local = !cancel && target_can_inline(task, executor, context, handoff);
+    _ inline_now = local && domain_executor.try_enter_inline(executor, handoff);
+    _ deferred = local && !inline_now && domain_executor.defer_inline(executor, context, resume);
+    if !cancel && !inline_now && !deferred {
+        assert(state.compare_and_set(expected, schedule_as(expected, schedule_queued)));
+        enqueue_task(task, executor);
+        return;
     }
-    return -1;
+    assert(state.compare_and_set(expected, schedule_as(expected, schedule_running)));
+    unsafe { task[0].active = executor; }
+    if cancel { schedule_raw(executor, context, resume, task); }
+    else if inline_now { run_inline(executor, context, resume); }
 }
 
-Void schedule_published(
-    UInt8* task,
-    Int expected,
-    Bool handoff
-) {
-    if (schedule_published_inline(task, expected, handoff)) { return; }
-    enqueue_task(task, load_pointer(task, schedule_executor_word));
-}
-
-Bool schedule_published_inline(UInt8* task, Int expected, Bool handoff) {
-    Void* executor = load_pointer(task, schedule_executor_word);
-    Void* context = load_pointer(task, schedule_context_word);
-    Void* resume = load_pointer(task, schedule_resume_word);
-    atomic.Atomic<Int>& state = atomic_word(task, schedule_state_word);
-    if (is_cancel_notification(resume)) {
-        // 通知只占用执行权，真实唤醒随时可以写入 pending。
-        assert(state.compare_and_set(expected, schedule_as(expected, schedule_running)));
-        store_word(task, schedule_active_executor_word, unsafe { executor$.as(Int) });
-        schedule_raw(executor, context, resume, task);
-        return true;
-    }
-    Bool can_inline = target_can_inline(task, executor, context, handoff);
-    if (can_inline && domain_executor.try_enter_inline(executor, handoff)) {
-        assert(state.compare_and_set(expected, schedule_as(expected, schedule_running)));
-        store_word(task, schedule_active_executor_word, unsafe { executor$.as(Int) });
-        run_inline(executor, context, resume);
-        return true;
-    }
-    if (can_inline && domain_executor.defer_inline(executor, context, resume)) {
-        assert(state.compare_and_set(expected, schedule_as(expected, schedule_running)));
-        store_word(task, schedule_active_executor_word, unsafe { executor$.as(Int) });
-        return true;
-    }
-    assert(state.compare_and_set(expected, schedule_as(expected, schedule_queued)));
-    return false;
-}
-
-Bool target_can_inline(UInt8* task, Void* executor, Void* context, Bool handoff) {
+Bool target_can_inline(TaskHeader*! task, Void* executor, Void* context, Bool handoff) {
     if (executor == null) { return true; }
-    if (!handoff) {
-        return !domain_executor.is_concurrent(executor)
-            && domain_executor.can_inline(executor, context);
-    }
-    Void* current = load_pointer(task, schedule_active_executor_word);
-    if (current == executor && domain_executor.is_concurrent(executor)) { return true; }
-    return !domain_executor.is_concurrent(executor)
-        && domain_executor.can_inline(executor, context);
+    if domain_executor.is_concurrent(executor) { return handoff && unsafe { task[0].active == executor }; }
+    return domain_executor.can_inline(executor, context);
 }
 
-Void schedule_raw(
-    Void* executor,
-    Void* context,
-    Void* resume,
-    UInt8* task = null
-) {
+Void schedule_raw(Void* executor, Void* context, Void* resume, TaskHeader*! task = null) {
     if (executor == null) {
         invoke_resume(resume, context);
         return;
     }
-    Bool can_inline = !domain_executor.is_concurrent(executor)
-        && domain_executor.can_inline(executor, context);
+    Bool can_inline = domain_executor.can_inline(executor, context);
     if (can_inline && domain_executor.try_enter_inline(executor)) {
         run_inline(executor, context, resume);
         return;
@@ -751,19 +410,20 @@ Void schedule_raw(
         return;
     }
     if task != null {
-        assert(domain_executor.enqueue_task(runtime_state.group, executor, task, context, resume));
+        assert(domain_executor.enqueue_task(runtime_state.group, executor, unsafe { task[0].job$.ptr() },
+            context, resume));
         return;
     }
     assert(domain_executor.enqueue(runtime_state.group, executor, context, resume));
 }
 
-Void enqueue_task(UInt8* task, Void* executor) {
+Void enqueue_task(TaskHeader*! task, Void* executor) {
     assert(executor != null);
     RawFn<Void, Void*> callback = run_scheduled_task;
     assert(domain_executor.enqueue_task(
         runtime_state.group,
         executor,
-        task,
+        unsafe { task[0].job$.ptr() },
         unsafe { task$.as(Void*) },
         unsafe { callback$.as(Void*) }
     ));
@@ -772,17 +432,17 @@ Void enqueue_task(UInt8* task, Void* executor) {
 @life()
 Void run_scheduled_task(Void* raw_task) {
     if (raw_task == null) { return; }
-    UInt8* task = unsafe { raw_task$.as(UInt8*) };
-    atomic.Atomic<Int>& state = atomic_word(task, schedule_state_word);
+    _ task! = header(raw_task);
+    atomic.Atomic<Int>& state = status(task);
     Int observed = state.get();
     if (schedule_kind(observed) != schedule_queued) { return; }
-    Void* executor = load_pointer(task, schedule_executor_word);
-    Void* context = load_pointer(task, schedule_context_word);
-    Void* resume = load_pointer(task, schedule_resume_word);
+    Void* executor = unsafe { task[0].pending_executor$.as(Void*) };
+    Void* context = unsafe { task[0].pending_context$.as(Void*) };
+    Void* resume = unsafe { task[0].pending_resume$.as(Void*) };
     if (!state.compare_and_set(observed, schedule_as(observed, schedule_running))) {
         return;
     }
-    store_word(task, schedule_active_executor_word, unsafe { executor$.as(Int) });
+    unsafe { task[0].active = executor; }
     invoke_resume(resume, context);
 }
 
@@ -807,29 +467,26 @@ Void run_inline(Void* executor, Void* context, Void* resume) {
 
 // 并发发布者可能在校验代次之前读到正在替换的目标。每个字单独原子读写，
 // 由 schedule_state 的发布和代次校验保证三个字属于同一次发布。
-Void* published_pointer(UInt8* task, Int index) {
-    return unsafe { atomic_word(task, index).get(.relaxed)$.as(Void*) };
+@life()
+@inline(always)
+atomic.Atomic<Int>& published(Int*! field) {
+    return unsafe { field$.as(atomic.Atomic<Int>&) };
 }
 
-Void publish_target(UInt8* task, Void* executor, Void* context, Void* resume) {
-    atomic_word(task, schedule_executor_word).set(unsafe { executor$.as(Int) }, .relaxed);
-    atomic_word(task, schedule_context_word).set(unsafe { context$.as(Int) }, .relaxed);
-    atomic_word(task, schedule_resume_word).set(unsafe { resume$.as(Int) }, .relaxed);
+Void publish_target(TaskHeader*! task, Void* executor, Void* context, Void* resume) {
+    unsafe {
+        published(task[0].pending_executor$.mut_ptr()).set(executor$.as(Int), .relaxed);
+        published(task[0].pending_context$.mut_ptr()).set(context$.as(Int), .relaxed);
+        published(task[0].pending_resume$.mut_ptr()).set(resume$.as(Int), .relaxed);
+    }
 }
 
-Bool published_target_matches(
-    UInt8* task,
-    Void* executor,
-    Void* context,
-    Void* resume
-) {
-    return published_pointer(task, schedule_executor_word) == executor
-        && published_pointer(task, schedule_context_word) == context
-        && published_pointer(task, schedule_resume_word) == resume;
-}
-
-Bool published_target_is_stable(UInt8* task, Int observed) {
-    return atomic_word(task, schedule_state_word).get() == observed;
+Bool published_target_matches(TaskHeader*! task, Void* executor, Void* context, Void* resume) {
+    unsafe {
+        return published(task[0].pending_executor$.mut_ptr()).get(.relaxed) == executor$.as(Int)
+            && published(task[0].pending_context$.mut_ptr()).get(.relaxed) == context$.as(Int)
+            && published(task[0].pending_resume$.mut_ptr()).get(.relaxed) == resume$.as(Int);
+    }
 }
 
 Int schedule_kind(Int state) {
@@ -848,26 +505,4 @@ Bool schedule_is_publishing(Int kind) {
     return kind == schedule_publishing_idle
         || kind == schedule_publishing_pending
         || kind == schedule_publishing_handoff;
-}
-
-Void* load_pointer(UInt8* storage, Int index) {
-    return unsafe { load_word(storage, index)$.as(Void*) };
-}
-
-Int load_word(UInt8* storage, Int index) {
-    return unsafe { task_word(storage, index)$.get() };
-}
-
-Void store_word(UInt8* storage, Int index, Int value) {
-    unsafe { task_word(storage, index)$.set(value); }
-}
-
-Int*! task_word(UInt8* storage, Int index) {
-    Int address = unsafe { storage$.as(Int) } + index * Int$.size();
-    return unsafe { address$.as(Int*!) };
-}
-
-@life()
-atomic.Atomic<Int>& atomic_word(UInt8* storage, Int index) {
-    return unsafe { task_word(storage, index)$.as(atomic.Atomic<Int>&) };
 }
