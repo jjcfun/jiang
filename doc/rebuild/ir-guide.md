@@ -630,7 +630,7 @@ struct Signal: std.ir.Dialect {
 |---|---|
 | 按名称和参数驻留 | 直接传入方言、名称和参数切片 |
 | 按宿主类型判断类别 | 包装器给出方言和名称，仍可使用通用参数存储 |
-| 直接读取结构体字段 | 包装器实现 `ir.Storage`，提供构造和逐项读取，返回对应的 `StorageOps` |
+| 直接读取结构体字段 | 包装器实现 `ir.InternedStorage`，提供构造和逐项读取，返回对应的 `InternedStorageOps` |
 
 以[初值请求键](../../src/compiler/jiang/sema/resolution/type_bindings.jiang)为例，键里只有一个符号。
 查询时借用调用者的参数切片，命中即可复用已有实例。未命中才调用 `from_key`，把符号存进
@@ -2943,7 +2943,7 @@ CheckBody(main) V4
 
 Jiang 当前用 `Observation` 表示这种读取凭据，包含请求表身份、Key、生产代次和读取到的值。
 
-见 [requests.jiang](../../src/compiler/ir/requests.jiang#L19)。
+见 [requests.jiang](../../src/compiler/ir/requests.jiang#L24)。
 
 ### 4. 修改函数正文会发生什么？
 

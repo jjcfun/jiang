@@ -7,20 +7,16 @@ alias diagnostic = import "../../diagnostic.jiang";
 alias list = import "../../support/list.jiang";
 alias checked_ir = import "./bodies.jiang";
 alias convert = import "../conversion/context.jiang";
-alias map = import "../../support/map.jiang";
 alias tasks = import "./tasks.jiang";
 
-/// 请求表负责失效传播。这里仅保留编辑期间的调度顺序、复核快照和待补槽位。
+/// 请求表负责失效传播。这里仅保留编辑期间的调度顺序和待补槽位。
 public struct Changes: Movable {
     // 只保存请求表撤回的定义。末端是当前输入中最早需要验证的声明。
     list.ArrayList<checked_ir.Edit> expired! = list.ArrayList<checked_ir.Edit>();
-    map.WyHashMap<ir.Attribute, ir.Withdrawn> readers! = map.WyHashMap<ir.Attribute, ir.Withdrawn>();
     // 已预留但尚未补齐的定义，下次编辑仍须处理。
     public list.ArrayList<checked_ir.Edit> pending! = list.ArrayList<checked_ir.Edit>();
 
-    public Bool withdrawn(self, ir.Attribute key) { return self.readers.has(key); }
-
-    public Bool settled(self) { return self.expired.empty() && self.readers.empty(); }
+    public Bool settled(self) { return self.expired.empty(); }
 }
 
 /// 先撤回将被替换的定义，再允许同批读取者进入转换。等待期间不持有定义的写权限。
@@ -38,7 +34,7 @@ public async Bool begin_revision(
     }
     if (!output.validate_constraints(p) || !invalidate_checks(output, p, requests, changed.slice())) { return false; }
     // 预留阶段先确认可读取的布局。提交阶段由 validate_definitions 在处理完失效读者后统一复核。
-    return changed.empty() || !output.changes.readers.empty() || output.validate_inputs(p, requests);
+    return changed.empty() || !output.changes.expired.empty() || output.validate_inputs(p, requests);
 }
 
 /// 失效键仍关闭时同步撤回声明图中的签名。同批候选随后可以按需请求新类型。
@@ -50,7 +46,6 @@ async Bool invalidate_checks(
     _ ops = p.resolution.ops;
     _ signatures! = list.ArrayList<ir.Symbol>();
     _ expired! = list.ArrayList<ir.Symbol>();
-    _ prior! = list.ArrayList<ir.Withdrawn>();
     Bool ready! = true;
     if !p.ctx.shared.update(changed, { published => true }, {
         [ctx, ops, p, requests, ref! signatures, ref! expired, ref! ready] keys =>
@@ -61,23 +56,18 @@ async Bool invalidate_checks(
         if (!signatures.empty()) {
             ready$.set(requests.reopen_signatures(ctx, p.resolution$.ref(), signatures.slice()));
         }
-    }, prior$.mut_ref()) { return false; }
+    }, keep_results = true) { return false; }
     if (!ready) { return false; }
     // 签名自身不要求加载正文。已经装入的定义必须随签名失效，直接修改项已在关闭前移出。
     if !signatures.empty() && !output.access<Bool>({ [ctx, ref signatures] data =>
         data.results.withdrawn(ctx.shared$.ref(), signatures.slice())
     }) { return false; }
-    while !prior.empty() {
-        _ row = prior.remove_last();
-        output.changes.readers.set(row.result.key(), row);
-    }
     Bool compact! = false;
     for symbol in expired.slice() {
         guard requests.symbols_view().header(symbol) is .some(header) else {
             // 先行提交的局部初值没有独立声明槽，下一次由所属正文重新产生。
             _ key = ops.body_key(ctx, symbol);
             if (!output.remove_initializer(ctx, key, symbol)) { return false; }
-            output.changes.readers.remove(key);
             compact = true;
             continue;
         }
@@ -159,8 +149,7 @@ public async checked_ir.Revision convert_batch(
             }
             if (output.changes.expired.empty()) { return .failed; }
             // 已确定根因。只为失效定义预留重试位置，不在本轮重跑失败项。
-            output.changes.readers.clear();
-            if validate_definitions(p, pass, input, output, requests, edits, diagnostics) {
+            if validate_definitions(p, pass, input, output, requests, edits, diagnostics, retry = true) {
                 return .failed;
             }
             diagnostics.truncate(before);
@@ -230,8 +219,6 @@ checked_ir.Edit? next_expired(checked_ir.Definitions&! output, ir.Context& ctx) 
     return null;
 }
 
-enum Validation: Copyable { current, changed, waiting, failed }
-
 /// 布局和外部规则遇到占槽的旧正文时，只复核撤回时保存的读取。变值后由原请求装入新正文。
 public async checked_ir.Submission validate_dependency(
     convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
@@ -239,56 +226,38 @@ public async checked_ir.Submission validate_dependency(
     ir.Symbol symbol, ir.RequestAttempt? parent, tasks.Pending&? queued
 ) {
     _ key = p.resolution.ops.body_key(p.ctx$.ref(), symbol);
-    guard functions.changes.readers.get(key) is .some(row) else { return .failed; }
+    guard p.ctx.shared.retained(key) is .some(row) else { return .failed; }
     _ status = validate_reader(p, pass, input, functions, requests, diagnostics, symbol, row, true, parent, queued);
     if (status == .current) { return .submitted; }
     if (status == .failed && !diagnostics.empty()) { return .failed; }
     if status != .changed || !functions.access<Bool>({ [p, requests, symbol, row] data =>
-        data.replace_dependency(p, requests, symbol, row.result)
+        data.replace_dependency(p, requests, symbol, row)
     }) { return .rebuild; }
     return .submitted;
 }
 
-/// 直接遍历与求值闭包只使用已撤回的实际输入。等待期间不持有发布表写权限。
-async Validation validate_reader(
+/// 只借出当前任务的求值入口和正文恢复权限，输入遍历与等价判断由请求表负责。
+async ir.RequestReview validate_reader(
     convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
     checked_ir.Definitions& output, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
-    ir.Symbol symbol, ir.Withdrawn& row, Bool produce, ir.RequestAttempt? parent = null,
+    ir.Symbol symbol, ir.RequestObservation old, Bool produce, ir.RequestAttempt? parent = null,
     tasks.Pending&? queued = null
 ) {
-    _ ctx = p.ctx$.ref();
-    _ ops = p.resolution.ops;
-    _ inputs! = list.ArrayList<ir.RequestObservation>(row.inputs.len());
-    for old in row.inputs.slice() {
-        _ fresh = ctx.shared.read(old.key());
-        if fresh is .some(read) && read.same_version(old) { inputs.add(read); continue; }
-        if ops.signature_symbol(ctx, old.key()) is .some(target) {
-            guard requests.symbols_view().header(target) is .some(header) && header.input >= 0
-                && header.input < input.len() else { return .changed; }
-        } else if (ops.layout_symbol(ctx, old.key()) == null) { return .changed; }
-        if (fresh == null) {
-            if (!produce) { return .waiting; }
-            _ before = inputs.len();
-            _ result = tasks.request_input(p, pass, input, output, requests, diagnostics, old.key(), inputs$.mut_ref(),
-                parent, queued);
-            if result is .missing { return .changed; }
-            guard result is .ready(_) && inputs.len() == before + 1 else { return .failed; }
-            if (inputs.last_value().value != old.value) { return .changed; }
-        } else {
-            guard fresh is .some(read) && read.value == old.value else { return .changed; }
-            inputs.add(read);
-        }
-    }
-    return if output.revalidate(p, symbol, row.result, inputs.slice()) { .current } else { .failed };
+    return p.ctx.shared.revalidate(old, {
+        [p, pass, input, output, requests, ref! diagnostics, parent, queued] key, reads =>
+        tasks.request_input(p, pass, input, output, requests, diagnostics, key, reads, parent, queued)
+    }, { [output, p, symbol, old] inputs, publish =>
+        output.restore_body(p, symbol, old, inputs, publish);
+    }, produce);
 }
 
-/// 逐项验证上一版定义的实际读取。签名和布局可以比较语义值，其他过期输入要求重做正文。
+/// 按原顺序复核上一版定义。遇到未决输入时先完成已经排队的编辑。
 public async Bool validate_definitions(
     convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
     checked_ir.Definitions&! output, jiang.signatures.Index& requests, list.ArrayList<checked_ir.Edit>&! edits,
-    diagnostic.DiagnosticStore&! diagnostics
+    diagnostic.DiagnosticStore&! diagnostics, Bool retry = false
 ) {
-    if (output.changes.expired.empty()) { return output.changes.readers.empty() && output.validate_inputs(p, requests); }
+    if (output.changes.expired.empty()) { return output.validate_inputs(p, requests); }
     _ ctx = p.ctx$.ref();
     _ ops = p.resolution.ops;
     _ start = edits.len();
@@ -298,7 +267,7 @@ public async Bool validate_definitions(
         _ symbol = edit.symbol;
         _ key = ops.body_key(ctx, symbol);
         if (ctx.shared.read(key) != null) { return false; }
-        Validation status = if output.changes.readers.get(key) is .some(row) {
+        ir.RequestReview status = if !retry && local.empty() && ctx.shared.retained(key) is .some(row) {
             validate_reader(p, pass, input, output, requests, local$.mut_ref(), symbol, row, edits.len() == start)
         } else { .changed };
         if (status == .waiting) { break; }
@@ -306,7 +275,6 @@ public async Bool validate_definitions(
         if (status == .current) { continue; }
         if (status == .failed && local.empty()) { return false; }
         // 根因已确定，本轮只为其余失效定义保留空位。修复后按普通请求重试。
-        if (!local.empty()) { output.changes.readers.clear(); }
         edits.add(edit);
     }
     if (edits.len() != start) {
@@ -318,7 +286,6 @@ public async Bool validate_definitions(
         }) { return false; }
     }
     if (!output.changes.expired.empty()) { return true; }
-    output.changes.readers.clear();
     if (!output.validate_inputs(p, requests)) { return false; }
     if (!local.empty()) { diagnostics.append(local); }
     return true;

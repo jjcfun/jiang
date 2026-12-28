@@ -1,0 +1,200 @@
+#doc(module)
+    记录实际执行的规则。等价换边只复核下游，变值才重算，挂起时再次编辑不能发布旧结果。
+#end
+// compiler-integration
+import std;
+alias ir = import "../../../../../src/compiler/ir";
+alias list = import "../../../../../src/compiler/support/list.jiang";
+alias string = import "../../../../../src/compiler/support/string.jiang";
+alias domains = import "../../../../../src/compiler/support/domains.jiang";
+
+Atomic<Int> choices = Atomic<Int>(0);
+Atomic<Int> copies = Atomic<Int>(0);
+
+ir.Attribute request(ir.Context& ctx, ir.DialectId d, UInt8[]& name, ir.Attribute input) {
+    ir.Parameter[1] args = [.attribute(input)];
+    return ctx.attribute(d, name, args[..]);
+}
+
+async ir.RequestClaim produce(ir.Context& ctx, ir.Attribute key, ir.RequestInput& ask) {
+    guard ctx.arguments(key)[0] is .attribute(source) else { return .failed; }
+    if string.equal(ctx.attribute_name(key), "choose") {
+        choices.set(choices.get() + 1);
+        guard ask(source) is .ready(selected) else { return .failed; }
+        return ask(selected);
+    }
+    copies.set(copies.get() + 1);
+    return ask(source);
+}
+
+async Bool resolve(ir.Context& ctx, ir.Attribute key, ir.Attribute expected) {
+    _ reads! = list.ArrayList<ir.RequestObservation>();
+    guard ctx.shared.resolve(ctx, key, reads$.mut_ref()) is .ready(value) else { return false; }
+    return value == expected && reads.len() == 1 && ctx.shared.current(reads.get(0)) && reads.get(0).key() == key;
+}
+
+/// 宿主只负责求值和确认产物。未就绪的版本输入不应触发额外求值。
+async ir.RequestReview probe(ir.RequestManager& manager, ir.RequestObservation old, Bool produce = true) {
+    return manager.revalidate(old, { key, reads => assert(false); return .failed; },
+        { reads, publish => assert(false); }, produce);
+}
+
+async Void host(ir.Context& ctx, ir.Attribute a, ir.Attribute b, ir.Attribute value) {
+    _ shared! = ir.RequestManager();
+    _ body = ir.symbol_name_attr(ctx, "body");
+    ir.RequestObservation[0] empty = [];
+    _ original = shared.try_publish(a, value, empty[..], equivalence = .value)$.some();
+    _ fixed = shared.read(b, b)$.some();
+    ir.RequestObservation[2] inputs = [original, fixed];
+    _ result = shared.try_publish(body, body, inputs[..], revalidate = true)$.some();
+    ir.Attribute[1] changed! = [a];
+    assert(shared.update(changed[..], { published => true }, { published => return; }, keep_results = true));
+    _ old = shared.retained(body)$.some();
+    assert(old.same_version(result) && shared.completed(body) == null);
+    assert(probe(shared$.ref(), old, produce = false) == .waiting);
+    // 拒绝外部产物时仍然不可读，输入可按需恢复，顺序必须与旧图一致。
+    assert(shared.revalidate(old, { [ref shared, a, value] key, reads =>
+        assert(key == a);
+        guard shared.try_request(key) is .produce(ticket) else { return .failed; }
+        assert(shared.finish(ticket, value, equivalence = .value));
+        reads.add(shared.read(key)$.some());
+        return .ready(value);
+    }, { [a, fixed] reads, publish =>
+        assert(reads.length == 2 && reads[0].key() == a && reads[1].same_version(fixed));
+    }) == .failed);
+    assert(shared.completed(body) == null);
+    assert(shared.revalidate(old, { key, reads => assert(false); return .failed; },
+        { reads, publish => assert(publish() != null); }) == .current);
+    _ renewed = shared.read(body)$.some();
+    assert(!shared.current(old) && !renewed.same_version(old) && shared.retained(body) == null);
+    // 仅版本输入即使等值重发也必须重做。
+    changed[0] = b;
+    assert(shared.update(changed[..], { published => true }, { published => return; }, keep_results = true));
+    assert(probe(shared$.ref(), renewed) == .changed);
+    _ same = shared.read(b, b)$.some();
+    assert(probe(shared$.ref(), renewed) == .changed);
+    ir.RequestObservation[2] current = [shared.read(a)$.some(), same];
+    _ next = shared.try_publish(body, body, current[..], revalidate = true)$.some();
+    changed[0] = a;
+    assert(shared.update(changed[..], { published => true }, { published => return; }, keep_results = true));
+    assert(shared.try_publish(a, b, empty[..], equivalence = .value) != null);
+    assert(probe(shared$.ref(), next) == .changed);
+    changed[0] = body;
+    assert(shared.update(changed[..], { published => true }, { published => return; }, keep_results = true));
+    assert(shared.retained(body) == null && shared.idle());
+}
+
+/// 复核后一个输入时，前一个输入再次失效。即使等值重发，旧批次也不能恢复外部事实。
+async Void edited_during_lookup(ir.Context& ctx, ir.Attribute a, ir.Attribute b, ir.Attribute value) {
+    _ shared! = ir.RequestManager();
+    _ body = ir.symbol_name_attr(ctx, "body");
+    ir.RequestObservation[0] empty = [];
+    _ x = shared.try_publish(a, value, empty[..], equivalence = .value)$.some();
+    _ y = shared.try_publish(b, value, empty[..], equivalence = .value)$.some();
+    ir.RequestObservation[2] inputs = [x, y];
+    _ old = shared.try_publish(body, body, inputs[..], revalidate = true)$.some();
+    ir.Attribute[1] changed = [b];
+    assert(shared.update(changed[..], { keys => true }, { keys => return; }, keep_results = true));
+    _ status = shared.revalidate(old, { [ref shared, a, b, value] key, reads =>
+        assert(key == b);
+        ir.Attribute[1] other = [a];
+        assert(shared.update(other[..], { keys => true }, { keys => return; }, keep_results = true));
+        ir.RequestObservation[0] none = [];
+        assert(shared.try_publish(a, value, none[..], equivalence = .value) != null);
+        reads.add(shared.try_publish(b, value, none[..], equivalence = .value)$.some());
+        return .ready(value);
+    }, { reads, publish => assert(publish() == null); });
+    assert(status == .failed && shared.completed(body) == null);
+    assert(shared.revalidate(old, { key, reads => assert(false); return .failed; },
+        { reads, publish => assert(publish() != null); }) == .current);
+}
+
+/// 同一注册规则读取同一键，复用要求随生产者发布的策略变化，不能跨越一次按版本发布。
+async Void policies(ir.Context& ctx, ir.DialectId d, ir.Attribute value) {
+    _ source = ir.symbol_name_attr(ctx, "policy");
+    _ result = request(ctx, d, "copy", source);
+    _ start = copies.get();
+    ir.RequestObservation[0] empty = [];
+    ir.RequestEquivalence[4] policies = [.value, .value, .version, .value];
+    Int[4] counts = [1, 1, 2, 3];
+    for Int i in 0..4 {
+        if i > 0 { assert(ctx.shared.invalidate(ctx.shared.read(source)$.some())); }
+        assert(ctx.shared.try_publish(source, value, empty[..], equivalence = policies[i]) != null);
+        assert(resolve(ctx, result, value) && copies.get() == start + counts[i]);
+    }
+    // 旧输入求值失败时直接交还错误，重新执行 copy 会让方言重复报告同一诊断。
+    assert(ctx.shared.invalidate(ctx.shared.read(source)$.some()));
+    Int calls! = 0;
+    _ observations! = list.ArrayList<ir.RequestObservation>();
+    {
+        ir.RequestDispatch failing = { [ref! calls, source] key, owner, reads =>
+            assert(key == source);
+            calls$.set(calls$.get() + 1);
+            return .failed;
+        };
+        assert(ctx.shared.resolve(ctx, result, observations$.mut_ref(), dispatch = failing$.ref()) is .failed);
+    }
+    assert(calls == 1 && copies.get() == start + 3 && observations.empty());
+}
+
+async Int check() {
+    _ ctx! = ir.Context();
+    _ d = ctx.dialect(471, "validation");
+    assert(ctx.shared.register(d, produce));
+    _ selector = ir.symbol_name_attr(ctx$.ref(), "selector");
+    _ a = ir.symbol_name_attr(ctx$.ref(), "a");
+    _ b = ir.symbol_name_attr(ctx$.ref(), "b");
+    _ first = ir.symbol_name_attr(ctx$.ref(), "first");
+    _ second = ir.symbol_name_attr(ctx$.ref(), "second");
+    _ selected = request(ctx$.ref(), d, "choose", selector);
+    _ mid = request(ctx$.ref(), d, "copy", selected);
+    _ end = request(ctx$.ref(), d, "copy", mid);
+    host(ctx$.ref(), a, b, first);
+    edited_during_lookup(ctx$.ref(), a, b, first);
+    _ left = ctx.shared.sync_input(a, first);
+    _ right = ctx.shared.sync_input(b, first);
+    ctx.shared.sync_input(selector, a);
+    assert(resolve(ctx$.ref(), end, first));
+    _ prior = ctx.shared.read(end)$.some();
+    _ keys! = list.ArrayList<ir.Attribute>();
+    // 连续更新不能丢失旧边，未请求时不执行任何规则。
+    ctx.shared.sync_input(selector, b);
+    assert(ctx.shared.completed(selected) == null && ctx.shared.read(end) == null);
+    assert(ctx.shared.observe(end) is .missing && !ctx.shared.current(prior));
+    assert(ctx.shared.related(left, true, keys$.mut_ref()) && keys.len() == 1 && keys.get(0) == selected);
+    assert(choices.get() == 1 && copies.get() == 2);
+    assert(resolve(ctx$.ref(), mid, first) && ctx.shared.read(end) == null);
+    assert(resolve(ctx$.ref(), end, first) && !ctx.shared.current(prior));
+    assert(choices.get() == 2 && copies.get() == 2);
+    assert(ctx.shared.related(left, true, keys$.mut_ref()) && keys.empty());
+    assert(ctx.shared.related(right, true, keys$.mut_ref()) && keys.len() == 1 && keys.get(0) == selected);
+    _ valid = ctx.shared.read(end)$.some();
+    ctx.shared.sync_input(a, second);
+    assert(ctx.shared.current(valid));
+    assert(ctx.shared.invalidate(right));
+    guard ctx.shared.try_request(b) is .produce(replacement) else { return 1; }
+    assert(ctx.shared.finish(replacement, second, equivalence = .value));
+    assert(resolve(ctx$.ref(), end, second) && choices.get() == 3 && copies.get() == 4);
+
+    // 复核挂起时再改选择器。上一轮写者和订阅者都不能交付，重新选择时跳过缺失的旧输入。
+    assert(ctx.shared.invalidate(ctx.shared.read(b)$.some()));
+    guard ctx.shared.try_request(b) is .produce(blocker) else { return 1; }
+    {
+        Task<Bool> writer = Task { [ref ctx, end, second] => resolve(ctx, end, second) };
+        Task<Bool> reader = Task { [ref ctx, end, second] => resolve(ctx, end, second) };
+        assert(ctx.shared.waiter_count(b) == 1 && ctx.shared.waiter_count(end) == 1);
+        ctx.shared.sync_input(selector, a);
+        assert(!writer.await() && !reader.await());
+    }
+    assert(ctx.shared.waiter_count(b) == 0 && ctx.shared.finish(blocker, null));
+    assert(resolve(ctx$.ref(), end, second) && choices.get() == 4 && copies.get() == 4);
+    assert(ctx.shared.read(b) == null && ctx.shared.idle());
+    policies(ctx$.ref(), d, first);
+    assert(ctx.shared.idle());
+    return 0;
+}
+
+Int main() {
+    domains.configure_worker_limit(UInt32(1));
+    return coroutine.sync(domains.coordinator) { check() };
+}

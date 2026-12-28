@@ -86,8 +86,8 @@ IR Context
     ├── Producer Rules       请求生产规则
     └── Registry
         ├── entries          请求状态与结果
-        ├── inputs           正向依赖
-        ├── users            反向依赖
+        ├── graph            单结果依赖图
+        │   └── UseDef       操作数与反向使用链
         ├── waits            活跃等待关系
         ├── parents          父子尝试关系
         └── slots            协程订阅记录
@@ -138,7 +138,7 @@ RequestManager 没有定义一个包含所有编译任务的巨大枚举。它�
 
 ## 4. 每个请求是如何执行的
 
-核心逻辑在 [Registry.claim](../../src/compiler/ir/requests.jiang#L245)。
+核心逻辑在 [Registry.claim](../../src/compiler/ir/requests.jiang#L315)。
 
 ```mermaid
 flowchart TD
@@ -148,6 +148,10 @@ flowchart TD
     B -->|"其他任务正在计算"| E{"是否形成等待环"}
     E -->|"是"| F["返回 cycle"]
     E -->|"否"| G["订阅并挂起协程"]
+    B -->|"待复核的注册规则"| V{"旧输入仍等价？"}
+    V -->|"是"| R["沿用旧结果，签发新凭据"]
+    R --> M
+    V -->|"否"| H
     D --> H["锁外执行计算"]
     H --> I["记录实际读取的依赖"]
     I --> J{"提交时依赖仍有效？"}
@@ -245,7 +249,7 @@ Body(main)
 └── Signature(add)
 ```
 
-同时维护反向关系：
+从同一批边也能查到使用者。
 
 ```text
 users
@@ -256,57 +260,46 @@ Signature(add)
 └── Body(bar)
 ```
 
-当前实现中确实存在这两张表，见 [Registry](../../src/compiler/ir/requests.jiang#L121)。
+### 依赖在 Graph 中如何表示？
 
-```jiang
-map.WyHashMap<s.Attribute, list.ArrayList<Link>> inputs;
-map.WyHashMap<s.Attribute, list.ArrayList<Link>> users;
-```
+上面的 `inputs` 和 `users` 是两种查询方向。[Registry](../../src/compiler/ir/requests.jiang#L136)
+持有一份 [Graph](../../src/compiler/ir/graph.jiang)。每个参与依赖的请求对应一个操作，
+用 Attribute 保存键，操作的唯一结果代表可被其他请求读取的事实。结果的实际内容和版本留在请求条目中。
 
-这两张表共同构成跨轮次的依赖图。
-
-### 为什么需要双向边？
-
-| 操作 | 使用的关系 |
+| 操作 | 图上的查询 |
 |---|---|
-| 查询一个结果依赖什么 | `inputs` |
-| 查询一个变化影响谁 | `users` |
-| 验证旧结果能否复用 | `inputs` |
-| 撤回失效结果 | `users` |
-| 删除旧依赖关系 | 两者 |
+| 按读取顺序取得直接输入 | `input(op, i)` 取得值，`producer(value)` 找到生产者 |
+| 查询某个结果影响谁 | 从 `first_use(result(op))` 开始，沿 `use_at(index).next` 遍历 |
+| 验证旧结果能否复用 | 取生产者的键，在请求表中核对版本或重新请求 |
+| 撤回失效结果 | 沿使用链求闭包，立即关闭读取，给可复核的间接使用者保留旧边 |
 
-目前 `Link` 还记录了对端数组中的下标，删除边时可以直接定位，避免扫描全部使用者。
-
-### 能直接换成 Graph Body 的 use-def 吗？
-
-对于一组已发布的请求，可以用操作表示请求，用 Attribute 保存键，让消费者引用生产者的结果。
-沿操作数查定义就能得到 `inputs`，沿结果查使用者就能得到 `users`。两者是同一组依赖的两个方向。
+Graph 和 Body 各自拥有一份 [UseDef](../../src/compiler/ir/use_def.jiang)，
+共享维护双向关系的实现。每条边记录输入值、使用者和前后使用边，删除时无需扫描该值的其他使用者。
+请求表只在锁内使用图句柄，`read_inputs` 和 `related` 返回版本凭据或键。
 
 在线编辑还需要处理**已经开始提交、结果尚不可读**的请求。以 `Body(main)` 读取 `Signature(add)` 为例。
 
 1. 计算时先把读到的版本记在本次尝试里。
-2. [准备提交](../../src/compiler/ir/requests.jiang#L213)时在锁内核对版本并登记依赖，随后可以在锁外写入共享数据。此时查询 `users[Signature(add)]` 已经能找到 `Body(main)`。
-3. 如果这时修改了 `add` 的签名，[撤回](../../src/compiler/ir/requests.jiang#L343)必须能找到这个写入者，阻止旧结果发布，并等待它退出。只收录已发布结果的图会漏掉这一步。
+2. [准备提交](../../src/compiler/ir/requests.jiang#L281)时在锁内核对版本并登记依赖，随后可以在锁外写入共享数据。此时沿 `Signature(add)` 的使用链已经能找到 `Body(main)`。
+3. 如果这时修改了 `add` 的签名，[撤回](../../src/compiler/ir/requests.jiang#L480)必须能找到这个写入者，阻止旧结果发布，并等待它退出。只收录已发布结果的图会漏掉这一步。
 
-**可行的替换方案**是让 RequestManager 在请求表锁内直接维护一个私有的 Graph Body。当前实现仍使用 `inputs/users`。如果改用 request IR，可以同时移除这两张边表。
-
-| 运行时动作 | request IR 中的操作 |
+| 运行时动作 | 请求表和 Graph 的协作 |
 |---|---|
-| 定位请求 | 用原有的 `entries[key]` 查条目。条目只需增加一个私有操作槽号，第一次连边时分配 |
+| 定位请求 | 用原有的 `entries[key]` 查条目。条目记录私有操作槽号，第一次连边时分配 |
 | 准备提交 | 核对本轮实际读取，令消费者的操作数指向各输入的结果。结果只表示依赖关系，可读性由条目状态决定 |
 | 发布或失败 | 成功时开放读取，保留原边。失败时断开本次输入，按原协议回滚并唤醒等待者 |
-| 撤回 | 先沿使用链求出受影响闭包，保存需要复核的旧读取，再统一断边。仍在写入的请求要等写入者退出 |
+| 撤回 | 直接修改项和不可复核的结果断开输入。可复核项先进入 pending，更新结束后转为 dirty。仍在写入的请求要等写入者退出 |
 | 回收 | 条目移除且已无输入与用户时，将空槽交还给图。下次分配覆盖旧键，外部仍用管理器身份、请求键和生产轮次核对版本 |
 
 [Body.erase](../../src/compiler/ir/body.jiang#L361) 会压紧整张表并更换 Body 身份。在线更新用原位改写和空槽复用，不能让操作、值或使用边的下标逃出临界区。这样可以避免增删请求时重排整张图，代价是需要为峰值节点数保留空间。
 
-这种替换只涉及实际读取边。等待关系仍按生产轮次判环，计算中的临时读取仍由生产者私有。持久化只能导出已完成且可验证的记录，跳过提交中的请求和空槽，跨进程用稳定键和指纹恢复依赖。即使复用 JIR 编解码，也要另行定义如何保存和恢复请求的实际结果。
+Graph 只保存实际读取边。等待关系仍按生产轮次判环，计算中的临时读取仍由生产者私有。持久化只能导出已完成且可验证的记录，跳过提交中的请求和空槽，跨进程用稳定键和指纹恢复依赖。即使复用 JIR 编解码，也要另行定义如何保存和恢复请求的实际结果。
 
 ### 依赖记录是自动的吗？
 
 目前采用显式记录的方式。
 
-[RequestProduction](../../src/compiler/ir/requests.jiang#L939) 封装了一次请求计算。
+[RequestProduction](../../src/compiler/ir/requests.jiang#L1167) 封装了一次请求计算。
 
 | 方法 | 用途 |
 |---|---|
@@ -417,15 +410,37 @@ Signature(add)
 
 依赖 `N` 的数组布局仍然可能完全一致。
 
-当前 RequestManager 支持撤回间接依赖时保留旧结果及其输入，交给具体方言进行等价性复核。
+**编辑时立即停止交付，下一次请求时才决定是否重算。** [更新](../../src/compiler/ir/requests.jiang#L480)沿 Graph 的使用链向下游传播。可复核的间接使用者保留上次的结果和依赖边。即使连续编辑两次，第二次仍能沿边找到挂起的复核任务并使其凭据失效。
 
-如果方言证明新结果相同，就可以重新发布有效版本，避免重新计算昂贵的下游结果。
+| 条目字段 | 用途 |
+|---|---|
+| `generation` | 标识本次生产。即使结果相同，旧凭据也不能提交 |
+| `verified_at` | 上次成功发布或复核时的修订号 |
+| `changed_at` | 按值发布的结果上次变化时的修订号，连续按值等值重发时沿用 |
 
-这里有一个重要细节：**RequestManager 负责传播失效，结果是否等价由具体计算规则判断。**
+三者使用请求表的同一个单调计数器，边上只存依赖关系。只有 `ready` 允许交付。若旧边仍指向已撤回的输入，图中用 `missing` 占位，直到它重新发布或最后一个使用者断边。
 
-它不会自动理解两个 JIR 函数是否语义等价。
+### 方言需要实现复核吗？
 
-现有实现见 [begin_update](../../src/compiler/ir/requests.jiang#L343) 和 [update](../../src/compiler/ir/requests.jiang#L596)。
+普通注册规则只要用 `ask` 读取依赖，返回完整表达结果的属性即可。框架自动记录实际读取，在 [resolve](../../src/compiler/ir/requests.jiang#L586) 中复核并复用。无需实现复核接口。
+
+手动发布请求时，生产者决定下游怎样判断等价。策略随节点一次成功发布生效，读取方不用传参数，Graph 的边也不用存策略。
+
+| 生产方式 | 下游复核条件 |
+|---|---|
+| 手动发布，默认 `.version` | 要求原生产轮次仍有效。即使重发的属性相同，也要重算读取者 |
+| 手动发布，指定 `equivalence = .value` | 属性完整表示结果。上次验证后按值重发且属性一直相同，可以复用读取者 |
+| 通过 `register` 注册的纯属性规则 | 自动按值处理 |
+
+[统一复核](../../src/compiler/ir/requests.jiang#L431)沿 Graph 的旧边依次检查输入，撤回时无需复制输入清单。按版本发布的输入一旦撤回，原凭据就无法恢复，读取者需要重算。切换策略也会使旧判断失效。按值发布的输入尚未就绪时，框架先释放锁再求值，从原位置继续复核。子请求失败时直接传播失败，避免重复报告诊断。
+
+输入全部通过后，注册规则可以在锁内直接复用结果。只有关联外部产物的请求需要带着本轮输入凭据离开锁，等待宿主确认。两种路径都沿用旧边并签发新凭据。重算时则用本次实际读取替换旧边。
+
+例如选择器从 A 切到 B，两个分支都返回 8。选择器需要重算并把边改到 B。只读取其结果的两层下游都能复用。以后改 A 不再影响它们，改 B 仍能沿新边撤回。见[等值换边和并发编辑测试](../../test/compiler/ir/framework/run/request_validation.jiang)。
+
+**外部产物的复用是可选的。** `equivalence` 说明其他节点能否按值使用本节点。`revalidate = true` 则表示本节点的旧产物可以保留，待宿主确认后恢复。两者独立。例如 Jiang 的签名和布局按值发布，正文按版本发布，但允许复核自身。
+
+[正文调度](../../src/compiler/jiang/sema/revisions.jiang)从请求表取得保留版本，向 [revalidate](../../src/compiler/ir/requests.jiang#L764) 借出当前任务的求值入口和恢复操作。请求表负责遍历和比较。语义层在持有写权限时[确认正文、区域和证明](../../src/compiler/jiang/sema/bodies.jiang#L911)，再调用框架提供的 `publish()`。只有旧节点和本轮输入凭据仍然有效才能成功。拒绝恢复时不调用 `publish()`，其他任务仍不能读取旧结果。
 
 ## 7. 为什么需要 Attempt 和 Observation
 
@@ -654,7 +669,7 @@ Mutex<Registry>^ registry
 |---|---|
 | RequestManager | 请求生命周期、依赖、并发和失效 |
 | IR Context | 类型、属性、符号及操作身份 |
-| Jiang 语义层 | 定义请求含义、执行计算、判断结果等价性 |
+| Jiang 语义层 | 定义请求含义、执行计算、声明节点策略并核对外部产物 |
 | PassManager | 执行 IR 转换和分析 |
 | Backend | 划分编译单元、生成产物 |
 | Persistent Cache | 跨进程存储与恢复 |
@@ -706,12 +721,11 @@ _ b = ctx.attribute(dialect, "signature", args);
 
 ```text
 entries[signature] = ready(result)
-inputs[body]       = [signature]
-users[signature]   = [body]
+graph.input(body_op, 0) = graph.result(signature_op)
 ```
 
-[请求表和依赖边](../../src/compiler/ir/requests.jiang#L115)直接保存 Attribute 句柄。
-撤回和遍历依赖时无需从整数反查属性。认领和发布仍要独立核对管理器身份和版本。
+[请求条目](../../src/compiler/ir/requests.jiang#L111)记录节点号，图节点保存 Attribute 键。
+边只保存图内编号，沿边找到节点后即可取得键。认领和发布仍要独立核对管理器身份和版本。
 
 ### 4. 生命周期与并发
 
