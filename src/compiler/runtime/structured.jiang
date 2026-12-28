@@ -4,6 +4,7 @@
 #end
 
 alias startup = import "../system/startup.jiang";
+alias memory = import "../system/memory.jiang";
 alias thread = import "../system/thread.jiang";
 alias descriptors = import "./domain_descriptor.jiang";
 alias domains = import "./domain_executor.jiang";
@@ -28,6 +29,7 @@ struct State: Copyable {
     Int phase!;
     Int acknowledged!;
     Void* discard!;
+    // 外部异步调用与 coroutine.suspend 互斥，等待期间这三个字也可存放小型取消闭包。
     External external!;
     Suspension pending!;
 }
@@ -146,9 +148,12 @@ Void* prepare_detached(State*! state) {
 /// 切域前发布调用关系，避免取消通知仍在原执行器排队时目标域已开始执行。
 @link_symbol("__jiang_structured_prepare_call")
 Void* prepare_call(State*! state) {
-    _ callback = prepare(state);
-    unsafe { state[0].caller = thread.current_task(); }
-    callback
+    prepare(state);
+    RawFn<steps.Step, Void*> callback = complete_call;
+    unsafe {
+        state[0].caller = thread.current_task();
+        callback$.as(Void*)
+    }
 }
 
 /// 静态域按声明复用执行器，运行时域在所属作用域内首次使用时初始化。
@@ -179,9 +184,51 @@ Void end_domain(Int*! cache) {
     }
 }
 
-@link_symbol("__jiang_structured_launch")
-Void launch(State*! state, Void* context, Void* resume, Bool sync, Int domain, Void* discard, Bool blocking_join,
-    Void* selected) {
+/// 直接切域调用只有一个固定的等待者。标准队列在退出父恢复入口后交权和启动。
+@link_symbol("__jiang_structured_handoff")
+Void* handoff(State*! state, Void* context, Void* resume, Void* parent_context, Void* parent_resume,
+    Int domain, Void* selected) {
+    bind_step(state, context, resume, domain, selected);
+    unsafe {
+        _ parent! = state[0].caller$.as(State*!);
+        parent[0].wake.step = steps.Step(context = parent_context, resume = parent_resume);
+        // 自定义 enqueue 可能同步执行。先让它返回，再由 park 消费已完成结果，避免循环逐次累积栈帧。
+        if domains.is_custom(state[0].wake.executor) {
+            state[0].waiter = state[0].caller;
+            scheduler.start_step(state[0].wake$.ptr());
+            RawFn<steps.Step, Void*> start = park;
+            return start$.as(Void*);
+        }
+        state[0].waiter = null;
+        RawFn<steps.Step, Void*> start = start_call;
+        start$.as(Void*)
+    }
+}
+
+steps.Step start_call(Void* context) {
+    unsafe {
+        _ state = context$.as(State*);
+        _ parent = state[0].caller;
+        scheduler.await_child(parent, context);
+        scheduler.suspend_task(parent);
+        scheduler.start_step(state[0].wake$.ptr());
+    }
+    stop()
+}
+
+steps.Step complete_call(Void* context) {
+    unsafe {
+        _ state = context$.as(State*);
+        if state[0].waiter != null { return complete(context); }
+        _ parent = state[0].caller$.as(State*);
+        scheduler.complete_task(context);
+        domains.release_callback(state[0].wake.executor);
+        scheduler.request_step(parent[0].wake$.ptr());
+    }
+    stop()
+}
+
+Void bind_step(State*! state, Void* context, Void* resume, Int domain, Void* selected) {
     // 继承时读取实际运行的父任务，不从闭包符号或工作线程推断执行域。
     Void* executor = if selected != null { selected } else if domain == 0 {
         _ parent = thread.current_task();
@@ -192,11 +239,20 @@ Void launch(State*! state, Void* context, Void* resume, Bool sync, Int domain, V
     else { domains.materialize_uncached(domain / 2, domain & 1) };
     domains.retain_callback(executor);
     unsafe {
-        if sync || blocking_join { state[0].acknowledged = 0; }
-        state[0].discard = discard;
+        state[0].header[scheduler.task_execution_executor_word] = executor$.as(Int);
         _ task = state$.as(Void*);
         state[0].wake = scheduler.Wake(executor = executor, step = steps.Step(context = context, resume = resume),
             task = task);
+    }
+}
+
+@link_symbol("__jiang_structured_launch")
+Void launch(State*! state, Void* context, Void* resume, Bool sync, Int domain, Void* discard, Bool blocking_join,
+    Void* selected) {
+    bind_step(state, context, resume, domain, selected);
+    unsafe {
+        if sync || blocking_join { state[0].acknowledged = 0; }
+        state[0].discard = discard;
         scheduler.start_step(state[0].wake$.ptr());
     }
     if sync { join_blocking(state); }
@@ -329,19 +385,21 @@ Void enter_registry() {
     while (!registry_lock().compare_and_set(0, 1)) {}
 }
 
-Void release_handler(Void* environment, Void* drop) {
+Void drop_handler(Void* environment, Void* drop) {
     if drop != null {
         _ destroy = unsafe { drop$.as(RawFn<Void, Void*>) };
         destroy(environment);
     }
-    unsafe { environment$.as(UInt8*)$.dealloc(); }
 }
 
 steps.Step deliver(Void* task) {
     unsafe {
         _ state = task$.as(State*);
         _ environment = state[0].pending.environment;
-        if (environment != null) { release_handler(environment, state[0].pending.drop); }
+        if environment != null {
+            drop_handler(environment, state[0].pending.drop);
+            if environment != state[0].external$.ptr()$.as(Void*) { environment$.as(UInt8*)$.dealloc(); }
+        }
         return state[0].pending.caller;
     }
 }
@@ -413,29 +471,30 @@ Void suspend_publish(Void* task) {
 /// 只接受当前注册期间的处理器。环境由恢复入口或被拒绝的注册负责释放。
 @link_symbol("__jiang_suspend_handler")
 Void suspend_handler(UInt ticket, Void* source, Void* handler, Void* drop, Int bytes) {
-    // 注册栈只活到当前调用返回。移交捕获内容，空环境也保留可释放的地址。
-    Void* environment = unsafe {
-        _ data = UInt8$.alloc(if bytes == 0 { 1 } else { bytes });
-        for Int i in 0..bytes { data[i] = source$.as(UInt8*)[i]; }
-        data$.as(Void*)
-    };
     _ task = thread.current_task();
-    if (task != null && ticket != 0) {
-        enter_registry();
-        unsafe {
-            _ owner! = task$.as(State*!);
-            if (owner[0].pending.ticket == ticket && owner[0].pending.handler == null
-                && owner[0].pending.parked == 0) {
-                owner[0].pending.environment = environment;
-                owner[0].pending.handler = handler;
-                owner[0].pending.drop = drop;
-                registry_lock().set(0);
-                return;
-            }
-        }
-        registry_lock().set(0);
+    if task == null || ticket == 0 {
+        drop_handler(source, drop);
+        return;
     }
-    release_handler(environment, drop);
+    _ owner! = unsafe { task$.as(State*!) };
+    enter_registry();
+    _ accepted = unsafe {
+        owner[0].pending.ticket == ticket && owner[0].pending.handler == null && owner[0].pending.parked == 0
+    };
+    registry_lock().set(0);
+    if !accepted {
+        drop_handler(source, drop);
+        return;
+    }
+    // 注册返回前当前任务独占处理器字段。并发 resume 只能交付结果，尚不能驱动恢复或取消。
+    unsafe {
+        _ data = if bytes <= External$.size() { owner[0].external$.mut_ptr()$.as(UInt8*!) }
+            else { UInt8$.alloc(bytes) };
+        if bytes != 0 { memory.copy(data, source$.as(UInt8*), bytes); }
+        owner[0].pending.environment = data$.as(Void*);
+        owner[0].pending.handler = handler;
+        owner[0].pending.drop = drop;
+    }
 }
 
 @link_symbol("__jiang_suspend_park")
