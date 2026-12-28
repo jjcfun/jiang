@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -18,6 +19,15 @@ _Static_assert(sizeof(pthread_key_t) == sizeof(uintptr_t), "Darwin TLS key width
 #else
 _Static_assert(sizeof(pthread_key_t) == sizeof(uint32_t), "Linux TLS key width");
 #endif
+
+// 不以耗时断言是否阻塞。比较成功时，未收到通知的单次等待应由内核超时结束。
+int64_t word_probe_timeout(void *wait_fn) {
+    do {
+        errno = 0;
+        ((void (*)(void))wait_fn)();
+    } while (errno == EINTR);
+    return errno == ETIMEDOUT;
+}
 
 static _Atomic int failed;
 static _Atomic int serial_active;

@@ -1,17 +1,10 @@
 #doc(module)
-    清理和挂起边确定后布局协程帧。固定位置直接投影到帧内，跨挂起点的 SSA 值在定义处保存。
-    状态零留给初次进入，其他状态直接使用恢复块编号。
+    挂起边确定后布局协程帧，保存跨挂起点的值，生成启动入口和恢复分派。
 #end
 
-alias executors = import "./executor.jiang";
-alias representation = import "./representation.jiang";
-alias cleanup = import "../ownership/cleanup.jiang";
-import mem;
 alias jiang = import "../definitions.jiang";
 alias coroutines = jiang.coroutine;
 alias place = jiang.place;
-alias ownership = jiang.ownership;
-alias string = import "../../support/string.jiang";
 import ir;
 import func;
 import aggregate;
@@ -20,6 +13,10 @@ alias convert = import "./context.jiang";
 alias Plans = coroutines.Plans;
 alias Handoff = coroutines.Handoff;
 alias list = import "../../support/list.jiang";
+alias calling = import "./async_abi.jiang";
+alias executors = import "./executor.jiang";
+alias outcome = import "./outcome.jiang";
+alias tasks = import "./task.jiang";
 
 Void store_before(
     convert.Context& p, ir.Body&! body, ir.Operation at, ir.Value field, ir.Value value
@@ -74,846 +71,6 @@ Void set_state(convert.Context& p, ir.Body&! body, ir.Value state, ir.Operation 
     body.append_suffix(block, tail);
 }
 
-/// 一次交接只返回上下文和下一个入口。入口本身返回同一种记录，存储时擦除递归指针类型。
-ir.Type step_type(convert.Context& p) {
-    _ ptr = p.pointer_type(p.source.unit_type, true);
-    ir.Type[2] fields = [ptr, ptr];
-    return aggregate.tuple(p.ctx$.ref(), fields[..]);
-}
-
-ir.Value step(
-    convert.Context& p, ir.Body&! body, ir.Block block, ir.Value context, ir.Value resume, ir.Location loc
-) {
-    _ address = p.unary(body, block, p.memory.view, resume, body.type_of(context), loc);
-    ir.Value[2] fields = [context, address];
-    return p.pack(body, block, step_type(p), fields[..], loc);
-}
-
-/// 被调用方只知道自己的结果类型。交付槽外层的可选值区分取消与正常返回的空值。
-ir.Type continuation(convert.Context& p, ir.Type result) {
-    _ ctx = p.ctx$.ref();
-    _ context = p.pointer_type(p.source.unit_type, true);
-    ir.Type[2] callback = [step_type(p), context];
-    ir.Type[3] fields = [p.destination(p.optional(result)), context, func.pointer(ctx, callback[..])];
-    return aggregate.tuple(ctx, fields[..]);
-}
-
-/// 运行库声明决定任务头的真实类型，不在降级中复制调度字偏移。
-ir.Attribute? runtime_entry(convert.Context& p, UInt8[]& name) {
-    _ ctx = p.ctx$.ref();
-    _ key = ir.symbol_name_attr(ctx, name);
-    return p.resolution.with_declarations<ir.Attribute?>({ [ctx, key] data =>
-        data.graph.external_signature(ctx, key)
-    });
-}
-
-ir.Value runtime_call(
-    convert.Context& p, ir.Body&! body, ir.Block block, ir.Attribute signature, ir.Value[]& args, ir.Location loc
-) {
-    _ ctx = p.ctx$.ref();
-    _ types! = list.ArrayList<ir.Type>(args.length);
-    _ values! = list.ArrayList<ir.Value>(args.length);
-    for Int i in 0..args.length {
-        _ t = func.component(ctx, signature, i + 1)$.some();
-        types.add(t);
-        values.add(if t == body.type_of(args[i]) { args[i] }
-            else { p.unary(body, block, p.memory.view, args[i], t, loc) });
-    }
-    ir.Attribute[1] attrs = [signature];
-    _ call = p.call(types.slice(), func.component(ctx, signature, 0)$.some());
-    return body.result(body.append(ctx, block, call, values.slice(), loc, attrs[..]));
-}
-
-/// 在帧切分后提取当前任务，地址只在本次恢复内有效。每次检查仍调用运行库观察最新的取消请求。
-public Bool cache_task(convert.Context& p, ir.Body&! body) {
-    _ ctx = p.ctx$.ref();
-    guard runtime_entry(p, "__jiang_structured_active") is .some(active) else { return true; }
-    _ checks! = list.ArrayList<ir.Operation>();
-    for Int i in 1..body.operation_count() {
-        _ op = body.operation(i);
-        if ctx.prototype(body.name(op)) == p.source.call && body.attrs(op)[0] == active { checks.add(op); }
-    }
-    guard checks.len() > 1 && runtime_entry(p, "__jiang_structured_current") is .some(current)
-        && runtime_entry(p, "__jiang_structured_active_in") is .some(test) else { return true; }
-    _ entry = body.block(0);
-    _ first = body.first(entry)$.some();
-    _ tail = body.detach_before(first);
-    ir.Value[0] none = [];
-    _ loc = body.location(first);
-    _ task = runtime_call(p, body, entry, current, none[..], loc);
-    body.append_suffix(entry, tail);
-    ir.Type[1] types = [body.type_of(task)];
-    ir.Value[1] args = [task];
-    ir.Attribute[1] attrs = [test];
-    _ call = p.call(types[..], p.flag);
-    for op in checks.slice() {
-        if !body.refine(ctx, op, call, args[..], attrs[..]) { return false; }
-    }
-    return true;
-}
-
-/// 常量按声明区分身份，运行时域通过词法槽复用执行器。内置域保留直接入口。
-(Int, ir.Value)? select_domain(
-    convert.Context& p, ir.Body&! body, ir.Operation op, ir.Attribute submit, ir.Symbol? effect,
-    list.ArrayList<ir.Body>&! helpers, jiang.applications.Bindings& bindings
-) {
-    _ ctx = p.ctx$.ref();
-    _ loc = body.location(op);
-    _ block = body.parent_block(op)$.some();
-    _ raw = func.component(ctx, submit, func.arity(ctx, submit))$.some();
-    _ empty = p.null_pointer(body, block, raw, loc);
-    ir.Value config;
-    ir.Type t;
-    Int id!;
-    ir.Value? cache! = null;
-    if effect is .some(binding) {
-        guard p.resolution.dimension(ctx, binding) is .some(value) else { return null; }
-        t = value.t;
-        id = binding.index + 2;
-        ir.Type[0] none = [];
-        ir.Attribute[1] attrs = [func.signature(ctx, binding, t, none[..])];
-        ir.Value[0] args = [];
-        config = body.result(body.append(ctx, block, func.constant_ref(ctx, t), args[..], loc, attrs[..]));
-    } else {
-        _ target = coroutines.task_execution(ctx, body, op);
-        if target is .inherited { return (0, empty); }
-        _ arg = body.input(op, 0);
-        if target is .bound(binding) {
-            config = arg;
-            t = body.type_of(arg);
-            id = binding.index + 2;
-        } else {
-            guard body.definition(arg) is .result(origin, _)
-                && ctx.prototype(body.name(origin)) == p.tasks.domain_ref else { return null; }
-            config = body.input(origin, 0);
-            t = ownership.loans.referent(ctx, body.type_of(config))$.some();
-            cache = body.input(origin, 1);
-            id = 0;
-        }
-    }
-    guard aggregate.identity(ctx, t) is .some(symbol) && ctx.scope(symbol) is .some(types) else { return null; }
-    guard bindings.names.executor_types(ctx) is .some(standard) else { return null; }
-    if (types == standard) {
-        if (string.equal(ctx.symbol_name(symbol), "GlobalDomain")) { return (1, empty); }
-        if (string.equal(ctx.symbol_name(symbol), "MainDomain")) { return (2, empty); }
-    }
-    guard executors.method(p, bindings, t, "make_executor") is .some(factory)
-        && func.component(ctx, factory, 0) is .some(output)
-        && aggregate.identity(ctx, output) is .some(executor)
-        && runtime_entry(p, "__jiang_structured_domain") is .some(resolve) else { return null; }
-    _ builtin = ctx.scope(executor) == standard;
-    _ kind = if builtin {
-        if string.equal(ctx.symbol_name(executor), "ConcurrentExecutor") { 1 } else { 0 }
-    } else { executors.kind(ctx, bindings, symbol) ?? 0 };
-    // 用户域即使返回标准执行器也必须调用工厂。运行库仍使用系统队列。
-    guard func.arity(ctx, factory) == 1 && func.component(ctx, factory, 1) == p.loan(t, false)
-        else { return null; }
-    _ create! = empty;
-    _ enqueue! = empty;
-    _ destroy! = empty;
-    if (builtin) {
-        create = executors.adapter(p, body, op, raw, factory, factory, .create, helpers, bindings);
-    } else {
-        guard executors.method(p, bindings, output, "enqueue") is .some(method)
-            && func.arity(ctx, method) == 2
-            && func.component(ctx, method, 1) == p.loan(output, false) else { return null; }
-        create = executors.adapter(p, body, op, raw, factory, method, .create, helpers, bindings);
-        enqueue = executors.adapter(p, body, op, raw, factory, method, .enqueue, helpers, bindings);
-        destroy = executors.adapter(p, body, op, raw, factory, method, .destroy, helpers, bindings);
-    }
-    ir.Value address;
-    _ handle! = empty;
-    if cache is .some(slot) {
-        address = p.dereference(body, block, config, loc);
-        handle = p.unary(body, block, p.memory.pointer, slot, p.pointer_type(p.word, true), loc);
-    } else {
-        ir.Value[1] fields = [config];
-        address = body.result(body.append(ctx, block, p.allocate(t, false), fields[..], loc));
-    }
-    _ ptr = p.unary(body, block, p.memory.pointer, address, p.pointer_type(t, false), loc);
-    _ shape = representation.layout().of(ctx, output);
-    ir.Value[9] args = [p.constant(body, block, p.word, UInt64(id), loc),
-        p.constant(body, block, p.word, UInt64(kind), loc), ptr, handle,
-        p.constant(body, block, p.word, UInt64(shape.size), loc),
-        p.constant(body, block, p.word, UInt64(shape.alignment), loc), create, enqueue, destroy];
-    return (0, runtime_call(p, body, block, resolve, args[..], loc));
-}
-
-ir.Type task_layout(convert.Context& p, ir.Attribute prepare, ir.Type result) {
-    _ state = func.component(p.ctx$.ref(), prepare, 1)$.some();
-    ir.Type[2] fields = [p.pointer(state)$.some().element, p.optional(result)];
-    return aggregate.tuple(p.ctx$.ref(), fields[..]);
-}
-
-/// 环境借用和实际入口必须取自同一闭包。启动只构造第一步，执行由目标域接管。
-ir.Value initial_step(
-    convert.Context& p, ir.Body&! body, ir.Block block, ir.Value closure, jiang.captures.Interface abi,
-    ir.Value slot, ir.Value state, ir.Attribute prepare, ir.Value environment, ir.Location loc,
-    coroutines.Embedded? plan, ir.Value? embedded
-) {
-    _ ctx = p.ctx$.ref();
-    _ result = func.component(ctx, abi.pointer, 0)$.some();
-    _ t = continuation(p, result);
-    ir.Value[1] args = [state];
-    _ finish = runtime_call(p, body, block, prepare, args[..], loc);
-    _ context = p.unary(body, block, p.memory.view, state, aggregate.element(ctx, t, 1)$.some(), loc);
-    _ resume = p.unary(body, block, p.memory.view, finish, aggregate.element(ctx, t, 2)$.some(), loc);
-    ir.Value[3] fields = [slot, context, resume];
-    _ caller = p.pack(body, block, t, fields[..], loc);
-    if plan is .some(frame) {
-        _ layout = frame.layout;
-        _ t = frame.storage;
-        _ entry = frame.resume;
-        // 堆任务将子帧与闭包一同分配。作用域任务在父帧中各自占用固定位置。
-        ir.Value[0] none = [];
-        _ storage = embedded ?? body.result(body.append(ctx, block, p.uninitialized(t, true), none[..], loc));
-        _ raw = p.unary(body, block, p.memory.pointer, storage, p.pointer_type(t, true), loc);
-        _ ptr = p.unary(body, block, p.memory.view, raw, p.pointer_type(layout, true), loc);
-        ir.Value[2] args = [caller, environment];
-        return initialize(p, body, block, ptr, args[..], entry, loc, true, false);
-    }
-    _ method = p.access_ops().closure_method(ctx, body, block, closure, abi.table, 0, loc);
-    ir.Type[3] types = [step_type(p), t, abi.environment];
-    _ entry = p.unary(body, block, p.memory.view, method, func.pointer(ctx, types[..]), loc);
-    ir.Value[3] inputs = [entry, caller, environment];
-    return p.indirect(body, block, inputs[..], loc);
-}
-
-/// 堆任务的结果析构入口只由最后一方调用。正常等待直接移出结果并回收存储。
-ir.Value discard_entry(
-    convert.Context& p, ir.Body&! source, ir.Operation op, ir.Type layout, ir.Type raw,
-    list.ArrayList<ir.Body>&! helpers, jiang.applications.Bindings& bindings
-) {
-    _ ctx = p.ctx$.ref();
-    _ loc = source.location(op);
-    _ owner = func.symbol(ctx, source.attrs(source.root())[0])$.some();
-    _ name = jiang.signatures.Index.nested_symbol(ctx, owner, op, "<task_drop.");
-    ir.Type[1] types = [raw];
-    _ signature = func.signature(ctx, name, p.source.unit_type, types[..]);
-    ir.Attribute[1] attrs = [signature];
-    _ body! = ir.Body.create(ctx, p.source.func, loc, attrs[..]);
-    _ region = body.region(body.root(), 0);
-    _ entry = body.add_block(region, types[..]);
-    _ address = body.argument(entry, 0);
-    _ ptr = p.unary(body$.mut_ref(), entry, p.memory.view, address, p.pointer_type(layout, true), loc);
-    _ zero = p.constant(body$.mut_ref(), entry, p.word, 0, loc);
-    _ storage = p.index_address(body$.mut_ref(), entry, ptr, zero, loc);
-    _ slot = p.field_address(body$.mut_ref(), entry, storage, 1, loc);
-    _ present = p.discriminant(body$.mut_ref(), entry, slot, loc);
-    _ paths = flow.Split.create(p, body$.mut_ref(), entry, present, loc);
-    _ field = p.access_ops().unwrap(ctx, body$.mut_ref(), paths.yes, slot, loc);
-    _ end = cleanup.release_owner(p, bindings, body$.mut_ref(), paths.yes, field, loc);
-    p.jump(body$.mut_ref(), end, paths.no, loc);
-    p.release(body$.mut_ref(), paths.no, ptr, loc);
-    ir.Value[1] unit = [p.unit(body$.mut_ref(), paths.no, loc)];
-    body.append(ctx, paths.no, p.ret(p.source.unit_type), unit[..], loc);
-    helpers.add(body);
-    _ block = source.parent_block(op)$.some();
-    return p.function_address(source, block, func.pointer_from_signature(ctx, signature), signature, loc);
-}
-
-/// 一次性闭包的捕获随任务迁移。无捕获闭包借用的函数表也可能位于创建者栈上。
-(ir.Value, ir.Value, ir.Value?)? heap_storage(
-    convert.Context& p, ir.Body&! body, ir.Block block, ir.Value closure, ir.Type layout,
-    jiang.captures.Interface abi, ir.Location loc, coroutines.Embedded? plan
-) {
-    _ ctx = p.ctx$.ref();
-    guard body.definition(closure) is .result(pack, _) && body.input_count(pack) == 2
-        && body.definition(body.input(pack, 0)) is .result(cast, _) && ctx.prototype(body.name(cast)) == p.retype
-        && body.definition(body.input(cast, 0)) is .result(loan, _) && ctx.prototype(body.name(loan)) == p.borrow
-        else { return null; }
-    _ slot = body.input(loan, 0);
-    _ t = p.element(body.type_of(slot))$.some();
-    _ full = if plan is .some(frame) {
-        ir.Type[3] fields = [layout, t, frame.storage];
-        aggregate.tuple(ctx, fields[..])
-    } else {
-        ir.Type[2] fields = [layout, t];
-        aggregate.tuple(ctx, fields[..])
-    };
-    _ one = p.constant(body, block, p.word, 1, loc);
-    _ ptr = p.unary(body, block, p.memory.buffer_alloc, one, p.pointer_type(full, true), loc);
-    _ zero = p.constant(body, block, p.word, 0, loc);
-    _ storage = p.index_address(body, block, ptr, zero, loc);
-    _ dest = p.field_address(body, block, storage, 1, loc);
-    _ payload = p.unary(body, block, p.memory.load, slot, t, loc);
-    ir.Value[2] args = [dest, payload];
-    body.append(ctx, block, p.store(body.type_of(dest), t), args[..], loc);
-    _ shared = p.unary(body, block, p.borrow, dest, p.loan(t, false), loc);
-    _ env = p.unary(body, block, p.retype, shared, abi.environment, loc);
-    ir.Value? embedded = if plan == null { null } else { p.field_address(body, block, storage, 2, loc) };
-    return (p.field_address(body, block, storage, 0, loc), env, embedded);
-}
-
-/// 父任务取消时交付值可能含拥有句柄。补降级任务扫描后才生成的清理。
-Bool bind_releases(
-    convert.Context& p, ir.Body&! body, Int begin, list.ArrayList<ir.Operation>&! removed
-) {
-    for Int i in begin..body.operation_count() {
-        _ action = body.operation(i);
-        if p.ctx.prototype(body.name(action)) != p.tasks.release_owner { continue; }
-        if !bind_cancel(p, body, action) { return false; }
-        removed.add(action);
-    }
-    return true;
-}
-
-/// 任务构造与消费之间的操作保留在原位置。取消路径同样需要回收结果。
-Bool consume_local(
-    convert.Context& p, ir.Body&! body, ir.Operation wait, ir.Value slot,
-    jiang.applications.Bindings& bindings, list.ArrayList<ir.Operation>&! removed
-) {
-    _ edge = body.next(wait)$.some();
-    removed.add(wait);
-    _ begin = body.operation_count();
-    return fold_result(p, body, wait, edge, slot, bindings) && bind_releases(p, body, begin, removed);
-}
-
-ir.Value task_header(
-    convert.Context& p, ir.Body&! body, ir.Block block, ir.Value storage, ir.Attribute prepare, ir.Location loc
-) {
-    _ header = p.field_address(body, block, storage, 0, loc);
-    _ state = func.component(p.ctx$.ref(), prepare, 1)$.some();
-    return p.unary(body, block, p.memory.pointer, header, state, loc);
-}
-
-/// 方言已选定执行与交付方式。此处只生成存储、调用以及运行库参数。
-Bool launch(
-    convert.Context& p, ir.Body&! body, ir.Operation op, ir.Attribute prepare, ir.Attribute submit,
-    jiang.applications.Bindings& bindings, list.ArrayList<ir.Body>&! helpers, list.ArrayList<ir.Operation>&! removed,
-    coroutines.TaskStart start
-) {
-    _ ctx = p.ctx$.ref();
-    _ loc = body.location(op);
-    _ block! = body.parent_block(op)$.some();
-    _ closure = body.input(op, body.input_count(op) - 1);
-    guard jiang.captures.callable_once(ctx, body.type_of(closure)) == true
-        && jiang.captures.Interface.decode(ctx, body.type_of(closure)) is .some(abi)
-        && func.component(ctx, abi.pointer, 0) is .some(result) else { return false; }
-    _ layout = task_layout(p, prepare, result);
-    _ tail = body.detach_before(op);
-    ir.Value[0] none = [];
-    _ env! = p.extract(body, block, closure, 0, loc);
-    if start is .result_only(direct, wait) {
-        _ slot = body.result(body.append(ctx, block, p.uninitialized(p.optional(result), true), none[..], loc));
-        ir.Value[2] call = [direct_caller(p, body, block, result, slot, loc), env];
-        runtime_call(p, body, block, direct, call[..], loc);
-        body.append_suffix(block, tail);
-        return consume_local(p, body, wait, slot, bindings, removed);
-    }
-    if start is .local(direct, ready) {
-        _ storage = body.result(body.append(ctx, block, p.uninitialized(layout, true), none[..], loc));
-        _ slot = p.field_address(body, block, storage, 1, loc);
-        _ state = task_header(p, body, block, storage, prepare, loc);
-        guard runtime_entry(p, "__jiang_structured_enter_local") is .some(enter)
-            && runtime_entry(p, "__jiang_structured_leave_local") is .some(leave) else { return false; }
-        ir.Value[1] init_args = [state];
-        _ parent = runtime_call(p, body, block, enter, init_args[..], loc);
-        ir.Value[2] call = [direct_caller(p, body, block, result, slot, loc), env];
-        runtime_call(p, body, block, direct, call[..], loc);
-        ir.Value[2] finish = [state, parent];
-        runtime_call(p, body, block, leave, finish[..], loc);
-        _ value = p.unary(body, block, p.memory.pointer, storage, p.pointer_type(layout, true), loc);
-        body.append_suffix(block, tail);
-        if ready is .some(wait) {
-            return consume_local(p, body, wait, slot, bindings, removed);
-        }
-        return body.replace_uses(body.result(op), value);
-    }
-    guard start is .scheduled(use, plan)
-        && select_domain(p, body, op, submit, null, helpers, bindings) is .some(domain, executor)
-        else { return false; }
-    _ raw = func.component(ctx, submit, 6)$.some();
-    _ discard! = p.null_pointer(body, block, raw, loc);
-    ir.Value? embedded! = null;
-    ir.Value storage!;
-    if use is .detached || use is .owned(_) {
-        guard heap_storage(p, body, block, closure, layout, abi, loc, plan) is .some(base, environment, frame)
-            else { return false; }
-        storage = base;
-        env = environment;
-        embedded = frame;
-        discard = discard_entry(p, body, op, layout, raw, helpers, bindings);
-    } else {
-        storage = body.result(body.append(ctx, block, p.uninitialized(layout, true), none[..], loc));
-    }
-    _ state = task_header(p, body, block, storage, prepare, loc);
-    _ slot = p.field_address(body, block, storage, 1, loc);
-    _ sync = use is .sync;
-    _ first = initial_step(p, body, block, closure, abi, slot, state, prepare, env, loc, plan, embedded);
-    _ context = p.extract(body, block, first, 0, loc);
-    _ resume = p.extract(body, block, first, 1, loc);
-    _ flag = p.constant(body, block, p.flag, if sync { 1 } else { 0 }, loc);
-    _ target = p.constant(body, block, p.word, UInt64(domain), loc);
-    _ join = p.constant(body, block, p.flag, if use is .blocking_join { 1 } else { 0 }, loc);
-    ir.Value[8] args = [state, context, resume, flag, target, discard, join, executor];
-    runtime_call(p, body, block, submit, args[..], loc);
-    if sync {
-        // 同步入口已消费 FnOnce，正常和取消路径均由入口清理快照。
-        _ present = p.discriminant(body, block, slot, loc);
-        flow.require_valid(p, body, block$.mut_ref(), present, loc, .inactive_payload);
-        _ field = p.access_ops().unwrap(ctx, body, block, slot, loc);
-        body.append_suffix(block, tail);
-        ir.Type[1] inputs = [body.type_of(field)];
-        ir.Type[1] outputs = [result];
-        ir.Value[1] read = [field];
-        ir.Attribute[0] attrs = [];
-        return body.refine(ctx, op, ctx.specialize(p.memory.load, inputs[..], outputs[..]), read[..], attrs[..]);
-    }
-    if use is .detached {
-        _ unit = p.unit(body, block, loc);
-        body.append_suffix(block, tail);
-        return body.replace_uses(body.result(op), unit);
-    }
-    _ value = p.unary(body, block, p.memory.pointer, storage, p.pointer_type(layout, true), loc);
-    if use is .awaited {
-        _ wait = p.unary(body, block, p.tasks.wait, value, result, loc);
-        body.append_suffix(block, tail);
-        return body.replace_uses(body.result(op), wait);
-    }
-    if use is .owned(alloc) {
-        removed.add(alloc);
-        _ t = body.type_of(body.result(alloc));
-        _ ptr = p.unary(body, block, p.memory.view, value, p.pointer_type(mem.boxed(ctx, t)$.some(), true), loc);
-        _ owner = p.unary(body, block, p.memory.view, ptr, t, loc);
-        body.append_suffix(block, tail);
-        return body.replace_uses(body.result(alloc), owner);
-    }
-    body.append_suffix(block, tail);
-    return body.replace_uses(body.result(op), value);
-}
-
-/// 检查点只读取当前任务的取消位，直接沿原有的正常边或词法清理边继续。
-Bool bind_poll(convert.Context& p, ir.Body&! body, ir.Operation op) {
-    _ ctx = p.ctx$.ref();
-    guard body.next(op) is .some(edge) && body.name(edge) == p.control.poll else { return false; }
-    _ block = body.parent_block(op)$.some();
-    _ loc = body.location(op);
-    _ tail = body.detach_before(op);
-    ir.Value[0] none = [];
-    // 未引入任务运行库的独立异步入口没有可取消的任务上下文。
-    _ test = if runtime_entry(p, "__jiang_structured_active") is .some(active) {
-        runtime_call(p, body, block, active, none[..], loc)
-    } else { p.constant(body, block, p.flag, 1, loc) };
-    ir.Value[2] args = [test, p.unit(body, block, loc)];
-    body.append_suffix(block, tail);
-    ir.Attribute[0] attrs = [];
-    return body.refine(ctx, edge, p.branches.cond_br, args[..], attrs[..]);
-}
-
-ir.Value raw_handle(convert.Context& p, ir.Body&! body, ir.Block block, ir.Value value, ir.Location loc) {
-    if mem.boxed(p.ctx$.ref(), body.type_of(value)) is .some(element) {
-        return p.unary(body, block, p.memory.view, value, p.pointer_type(element, true), loc);
-    }
-    return value;
-}
-
-/// 取消只借用句柄。句柄指向的固定存储首字段就是调度头。
-Bool bind_cancel(convert.Context& p, ir.Body&! body, ir.Operation op) {
-    _ ctx = p.ctx$.ref();
-    _ release = ctx.prototype(body.name(op)) == p.tasks.release_owner;
-    _ action = if release { runtime_entry(p, "__jiang_structured_release") }
-        else { runtime_entry(p, "__jiang_structured_cancel") };
-    guard action is .some(cancel) else { return false; }
-    _ block = body.parent_block(op)$.some();
-    _ loc = body.location(op);
-    _ tail = body.detach_before(op);
-    _ value! = body.input(op, 0);
-    if (!release) {
-        _ slot = p.dereference(body, block, value, loc);
-        _ t = p.element(body.type_of(slot))$.some();
-        value = p.unary(body, block, p.memory.load, slot, t, loc);
-    }
-    _ handle = raw_handle(p, body, block, value, loc);
-    if (p.pointer(body.type_of(handle)) == null) { return false; }
-    ir.Value[1] args = [handle];
-    _ result = runtime_call(p, body, block, cancel, args[..], loc);
-    body.append_suffix(block, tail);
-    return body.replace_uses(body.result(op), result);
-}
-
-/// C 异步入口最后接收续体地址，不直接返回值。声明和调用使用一致的物理签名。
-ir.Attribute external_signature(convert.Context& p, ir.Attribute logical) {
-    _ ctx = p.ctx$.ref();
-    _ args! = list.ArrayList<ir.Type>();
-    for Int i in 0..func.arity(ctx, logical) { args.add(func.component(ctx, logical, i + 1)$.some()); }
-    args.add(p.pointer_type(p.source.unit_type, false));
-    return func.physical(ctx, logical, p.source.unit_type, args.slice());
-}
-
-/// 外部异步函数和内建挂起共用结果槽和恢复入口。注册闭包在返回驱动循环前同步调用。
-Bool suspend_adapter(
-    convert.Context& p, ir.Body&! source, ir.Operation op, list.ArrayList<ir.Body>&! helpers,
-    Bool registration
-) {
-    _ ctx = p.ctx$.ref();
-    UInt8[]& start = if registration { "__jiang_suspend_begin" } else { "__jiang_structured_external_begin" };
-    UInt8[]& finish = if registration { "__jiang_suspend_park" } else { "__jiang_structured_external_park" };
-    guard runtime_entry(p, start) is .some(begin) && runtime_entry(p, finish) is .some(park) else { return false; }
-    _ original = source.attrs(op)[0];
-    _ result = func.component(ctx, original, 0)$.some();
-    _ owner = func.symbol(ctx, source.attrs(source.root())[0])$.some();
-    UInt8[]& prefix = if registration { "<suspend." } else { "<external." };
-    _ name = jiang.signatures.Index.nested_symbol(ctx, owner, op, prefix);
-    _ args! = list.ArrayList<ir.Type>();
-    for Int i in 0..func.arity(ctx, original) { args.add(func.component(ctx, original, i + 1)$.some()); }
-    _ logical = func.signature(ctx, name, result, args.slice(), func.requires_unsafe(ctx, original),
-        contract = func.contract(ctx, original), asynchronous = func.async_effect(ctx, original));
-    ir.Attribute[1] redirect = [logical];
-    if (!source.refine(ctx, op, source.name(op), redirect[..])) { return false; }
-    _ loc = source.location(op);
-    ir.Attribute[1] attrs = [entry_signature(p, logical)];
-    _ body! = ir.Body.create(ctx, p.source.func, loc, attrs[..]);
-    _ inputs! = list.ArrayList<ir.Type>();
-    inputs.add(continuation(p, result));
-    for t in args.slice() { inputs.add(t); }
-    _ region = body.region(body.root(), 0);
-    _ entry = body.add_block(region, inputs.slice());
-    _ caller = body.argument(entry, 0);
-    _ slot = p.extract(body$.mut_ref(), entry, caller, 0, loc);
-    _ context = p.extract(body$.mut_ref(), entry, caller, 1, loc);
-    _ resume = p.extract(body$.mut_ref(), entry, caller, 2, loc);
-    _ block! = entry;
-    if registration {
-        guard runtime_entry(p, "__jiang_structured_active") is .some(active) else { return false; }
-        ir.Value[0] none = [];
-        _ test = runtime_call(p, body$.mut_ref(), entry, active, none[..], loc);
-        _ paths = flow.Split.create(p, body$.mut_ref(), entry, test, loc);
-        _ t = p.optional(result);
-        ir.Value[2] write = [slot, p.wrap(body$.mut_ref(), paths.no, t, null, loc)];
-        _ store = p.store(body.type_of(slot), t);
-        body.append(ctx, paths.no, store, write[..], loc);
-        // 取消先于注册时，尚未调用的一次性注册闭包仍由适配器负责释放。
-        _ pending = body.argument(entry, 1);
-        guard jiang.captures.Interface.decode(ctx, body.type_of(pending)) is .some(callback) else { return false; }
-        _ drop = p.access_ops().closure_method(ctx, body$.mut_ref(), paths.no, pending, callback.table, 1, loc);
-        ir.Value[2] discard = [drop, p.extract(body$.mut_ref(), paths.no, pending, 0, loc)];
-        p.indirect(body$.mut_ref(), paths.no, discard[..], loc);
-        ir.Value[1] cancelled = [step(p, body$.mut_ref(), paths.no, context, resume, loc)];
-        body.append(ctx, paths.no, p.ret(step_type(p)), cancelled[..], loc);
-        block = paths.yes;
-    }
-    _ payload = p.init_variant(body$.mut_ref(), block, slot, 1, 1, loc);
-    _ dest = p.field_address(body$.mut_ref(), block, payload, 0, loc);
-    _ address = p.unary(body$.mut_ref(), block, p.memory.pointer, dest, p.pointer_type(result, true), loc);
-    ir.Value[3] fields = [address, context, resume];
-    _ record = runtime_call(p, body$.mut_ref(), block, begin, fields[..], loc);
-    if registration {
-        _ closure = body.argument(entry, 1);
-        guard jiang.captures.Interface.decode(ctx, body.type_of(closure)) is .some(abi)
-            && func.component(ctx, abi.pointer, 1) is .some(handle) else { return false; }
-        ir.Value[1] ticket = [record];
-        _ value = p.pack(body$.mut_ref(), block, handle, ticket[..], loc);
-        _ method = p.access_ops().closure_method(ctx, body$.mut_ref(), block, closure, abi.table, 0, loc);
-        ir.Value[3] call = [method, p.extract(body$.mut_ref(), block, closure, 0, loc), value];
-        p.indirect(body$.mut_ref(), block, call[..], loc);
-    } else {
-        _ values! = list.ArrayList<ir.Value>();
-        for Int i in 0..args.len() { values.add(body.argument(block, i + 1)); }
-        values.add(record);
-        runtime_call(p, body$.mut_ref(), block, external_signature(p, original), values.slice(), loc);
-    }
-    _ callback = p.function_address(body$.mut_ref(), block, func.pointer_from_signature(ctx, park), park, loc);
-    ir.Value[1] output = [step(p, body$.mut_ref(), block, context, callback, loc)];
-    body.append(ctx, block, p.ret(step_type(p)), output[..], loc);
-    helpers.add(body);
-    return true;
-}
-
-public Bool continuation_method(ir.Context& ctx, ir.Attribute signature, jiang.applications.Bindings& bindings) {
-    guard func.symbol(ctx, signature) is .some(symbol)
-        && bindings.names.origin(ctx, symbol) is .some(header) && header.intrinsic()
-        && header.method.container is .some(owner) else { return false; }
-    return string.equal(ctx.attribute_name(owner), "Continuation");
-}
-
-/// 处理器返回时注册栈已失效。复制具体捕获元组，只保存方法入口，不保留栈上函数表。
-Bool bind_handler(convert.Context& p, ir.Body&! body, ir.Operation op, ir.Value ticket, ir.Block block) {
-    _ ctx = p.ctx$.ref();
-    _ loc = body.location(op);
-    _ closure = body.input(op, 1);
-    guard runtime_entry(p, "__jiang_suspend_handler") is .some(register)
-        && jiang.captures.Interface.decode(ctx, body.type_of(closure)) is .some(abi)
-        && aggregate.tuple_size(ctx, abi.table) == 3 else { return false; }
-    _ env = p.extract(body, block, closure, 0, loc);
-    _ slot = p.dereference(body, block, env, loc);
-    _ raw = p.pointer_type(p.element(body.type_of(slot))$.some(), false);
-    _ ptr = p.unary(body, block, p.memory.pointer, slot, raw, loc);
-    _ bytes = p.access_ops().closure_method(ctx, body, block, closure, abi.table, 2, loc);
-    _ method = p.access_ops().closure_method(ctx, body, block, closure, abi.table, 0, loc);
-    _ drop = p.access_ops().closure_method(ctx, body, block, closure, abi.table, 1, loc);
-    ir.Value[5] args = [ticket, ptr, method, drop, bytes];
-    runtime_call(p, body, block, register, args[..], loc);
-    return true;
-}
-
-/// 只有摘取登记记录的一方写入结果。重复恢复仍然消费实参，走普通析构路径。
-Bool bind_continuation(
-    convert.Context& p, ir.Body&! body, ir.Operation op, jiang.applications.Bindings& bindings
-) {
-    _ ctx = p.ctx$.ref();
-    _ loc = body.location(op);
-    _ block! = body.parent_block(op)$.some();
-    _ tail = body.detach_before(op);
-    _ slot = p.dereference(body, block, body.input(op, 0), loc);
-    _ field = p.field_address(body, block, slot, 0, loc);
-    _ ticket = p.unary(body, block, p.memory.load, field, p.element(body.type_of(field))$.some(), loc);
-    _ value = body.input(op, 1);
-    _ t = body.type_of(value);
-    _ symbol = func.symbol(ctx, body.attrs(op)[0])$.some();
-    _ method = bindings.names.origin(ctx, symbol)$.some().method;
-    if string.equal(ctx.attribute_name(method.name), "on_cancel") {
-        if (!bind_handler(p, body, op, ticket, block)) { return false; }
-    } else {
-        guard runtime_entry(p, "__jiang_suspend_claim") is .some(claim)
-            && runtime_entry(p, "__jiang_suspend_publish") is .some(publish) else { return false; }
-        ir.Value[1] args = [ticket];
-        _ record = runtime_call(p, body, block, claim, args[..], loc);
-        _ task = p.extract(body, block, record, 0, loc);
-        _ empty = p.null_pointer(body, block, body.type_of(task), loc);
-        _ won = p.pointer_equal(body, block, task, empty, true, loc);
-        _ paths = flow.Split.create(p, body, block, won, loc);
-        _ raw = p.extract(body, paths.yes, record, 1, loc);
-        _ ptr = p.unary(body, paths.yes, p.memory.view, raw, p.pointer_type(t, true), loc);
-        _ zero = p.constant(body, paths.yes, p.word, 0, loc);
-        _ dest = p.index_address(body, paths.yes, ptr, zero, loc);
-        ir.Value[2] fields = [dest, value];
-        body.append(ctx, paths.yes, p.store(body.type_of(dest), t), fields[..], loc);
-        ir.Value[1] notify = [task];
-        runtime_call(p, body, paths.yes, publish, notify[..], loc);
-        ir.Value[1] input = [value];
-        _ local = body.result(body.append(ctx, paths.no, p.allocate(t, false), input[..], loc));
-        _ done = cleanup.release_owner(p, bindings, body, paths.no, local, loc);
-        ir.Type[0] none = [];
-        block = body.add_block(body.parent_region(block), none[..]);
-        p.jump(body, paths.yes, block, loc);
-        p.jump(body, done, block, loc);
-    }
-    _ result = p.unit(body, block, loc);
-    body.append_suffix(block, tail);
-    return body.replace_uses(body.result(op), result);
-}
-
-/// 直接任务使用父帧地址。堆任务保留公开拥有类型，避免影响传参、聚合和返回约定。
-public Bool bind_tasks(
-    convert.Context& p, ir.Body&! body, list.ArrayList<ir.Body>&! helpers, jiang.applications.Bindings& bindings,
-    Plans& plans
-) {
-    _ ctx = p.ctx$.ref();
-    _ replacements! = list.ArrayList<ir.Replacement>();
-    _ work! = list.ArrayList<Int>();
-    ir.Attribute? prepare! = null;
-    ir.Attribute? submit! = null;
-    // bind_caller 已替换异步入口的物理签名，等待方式仍由原函数效果决定。
-    _ sync_scope = coroutines.current_execution(ctx, body) is .synchronous;
-    Bool waits! = false;
-    _ effects = p.loan_ops().effects;
-    for Int i in 1..body.operation_count() {
-        _ op = body.operation(i);
-        _ kind = ctx.prototype(body.name(op));
-        if kind == p.source.call && continuation_method(ctx, body.attrs(op)[0], bindings) {
-            work.add(i);
-            continue;
-        }
-        if (kind == p.source.call || kind == p.source.address_of) && func.is_async(ctx, body.attrs(op)[0]) {
-            _ signature = body.attrs(op)[0];
-            _ registration = if func.symbol(ctx, signature) is .some(symbol)
-                && bindings.names.origin(ctx, symbol) is .some(header) && header.intrinsic() {
-                header.method.matches_function(ctx, "coroutine_suspend")
-            } else { false };
-            // 带链接名的内部定义仍采用普通协程 ABI，只有外部声明需要回调适配。
-            _ foreign = if func.linkage(ctx, signature) != null && func.symbol(ctx, signature) is .some(symbol)
-                && bindings.names.origin(ctx, symbol) is .some(header) { header.method.external() } else { false };
-            if (registration || foreign) {
-                if (!suspend_adapter(p, body, op, helpers, registration)) { return false; }
-                continue;
-            }
-        }
-        if kind == effects.take && mem.boxed(ctx, body.type_of(body.result(op))) is .some(task)
-            && coroutines.task_result(ctx, task) != null
-            && body.definition(body.input(op, 0)) is .result(address, _)
-            && ctx.prototype(body.name(address)) == effects.index && body.first_use(body.result(op)) is .some(use)
-            && ctx.prototype(body.name(body.use_at(use).user)) != p.tasks.release_owner {
-            work.add(i);
-            continue;
-        }
-        if (kind == p.checkpoint || kind == p.tasks.cancel || kind == p.tasks.release_owner) { work.add(i); continue; }
-        if (kind == p.tasks.domain_ref || kind == p.tasks.end_domain) { work.add(i); continue; }
-        Bool sync! = false;
-        if kind == p.source.call && func.symbol(ctx, body.attrs(op)[0]) is .some(symbol)
-            && bindings.names.origin(ctx, symbol) is .some(header) {
-            sync = jiang.signatures.sync_entry(ctx, header.method);
-        }
-        if (!sync && !p.tasks.contains(kind)) { continue; }
-        if (kind == p.tasks.wait || kind == p.tasks.join || kind == p.tasks.cancel_and_wait) {
-            _ t = body.type_of(body.input(op, 0));
-            if (coroutines.handle_result(ctx, t) == null) { return false; }
-            if (mem.boxed(ctx, t) != null) { continue; }
-            if (kind == p.tasks.join && sync_scope) { work.add(i); }
-            waits = true;
-            continue;
-        }
-        if (!sync && kind != p.tasks.start && kind != p.tasks.start_local && kind != p.tasks.detached) { return false; }
-        if (prepare == null) {
-            prepare = runtime_entry(p, "__jiang_structured_prepare");
-            submit = runtime_entry(p, "__jiang_structured_launch");
-            if (prepare == null || submit == null) { return false; }
-        }
-        if sync || kind == p.tasks.detached || p.coroutine_ops().owner_box(ctx, body, op) != null {
-            work.add(i);
-            continue;
-        }
-        _ t = body.type_of(body.result(op));
-        _ box = mem.box_type(ctx, t);
-        replacements.add(.type_ref(box, box));
-        _ result = coroutines.task_result(ctx, t)$.some();
-        replacements.add(.type_ref(t, p.pointer_type(task_layout(p, prepare$.some(), result), true)));
-        work.add(i);
-    }
-    if (waits && replacements.empty()) { return false; }
-    if (work.empty()) { return true; }
-    if (!replacements.empty()) { body$.set(body.clone_with(ctx, replacements.slice())); }
-    _ removed! = list.ArrayList<ir.Operation>();
-    for index in work.slice() {
-        _ op = body.operation(index);
-        _ kind = ctx.prototype(body.name(op));
-        if (kind == effects.take) {
-            // 保存的等待记录独占句柄。数组退出时仍会遍历全部元素，已消费位置留空。
-            guard runtime_entry(p, "__jiang_structured_take_index") is .some(take) else { return false; }
-            _ block = body.parent_block(op)$.some();
-            _ loc = body.location(op);
-            _ tail = body.detach_before(op);
-            _ slot = body.input(op, 0);
-            _ t = body.type_of(body.result(op));
-            ir.Value[1] args = [p.unary(body, block, p.memory.pointer, slot, p.pointer_type(t, true), loc)];
-            _ raw = runtime_call(p, body, block, take, args[..], loc);
-            _ ptr = p.pointer_type(mem.boxed(ctx, t)$.some(), true);
-            _ typed = p.unary(body, block, p.memory.view, raw, ptr, loc);
-            _ handle = p.unary(body, block, p.memory.view, typed, t, loc);
-            body.append_suffix(block, tail);
-            if (!body.replace_uses(body.result(op), handle)) { return false; }
-        } else if (kind == p.tasks.domain_ref) {
-            removed.add(op);
-            continue;
-        } else if (kind == p.tasks.end_domain) {
-            guard runtime_entry(p, "__jiang_structured_end_domain") is .some(release) else { return false; }
-            _ block = body.parent_block(op)$.some();
-            _ loc = body.location(op);
-            _ tail = body.detach_before(op);
-            _ slot = body.input(op, 0);
-            ir.Value[1] args = [p.unary(body, block, p.memory.pointer, slot, p.pointer_type(p.word, true), loc)];
-            runtime_call(p, body, block, release, args[..], loc);
-            body.append_suffix(block, tail);
-        } else if (kind == p.source.call && continuation_method(ctx, body.attrs(op)[0], bindings)) {
-            if (!bind_continuation(p, body, op, bindings)) { return false; }
-        } else if (kind == p.tasks.join) {
-            guard runtime_entry(p, "__jiang_structured_join_blocking") is .some(join) else { return false; }
-            _ block = body.parent_block(op)$.some();
-            _ loc = body.location(op);
-            _ tail = body.detach_before(op);
-            _ handle = body.input(op, 0);
-            ir.Value[1] args = [raw_handle(p, body, block, handle, loc)];
-            runtime_call(p, body, block, join, args[..], loc);
-            _ zero = p.constant(body, block, p.word, 0, loc);
-            _ storage = p.index_address(body, block, handle, zero, loc);
-            _ outcome = p.field_address(body, block, storage, 1, loc);
-            _ end = drop_outcome(p, body, block, outcome, bindings, loc);
-            body.append_suffix(end, tail);
-        } else if (kind == p.checkpoint) {
-            if (!bind_poll(p, body, op)) { return false; }
-        } else if (kind == p.tasks.cancel || kind == p.tasks.release_owner) {
-            if (!bind_cancel(p, body, op)) { return false; }
-        } else {
-            // 克隆替换句柄类型后才取操作引用，避免把旧 Body 的使用链带入计划。
-            guard p.coroutine_ops().plan_start(ctx, body, op, plans, sync_scope) is .some(start)
-                else { return false; }
-            _ entry = if kind == p.tasks.detached { runtime_entry(p, "__jiang_structured_prepare_detached") }
-                else { prepare };
-            guard entry is .some(initializer)
-                && launch(p, body, op, initializer, submit$.some(), bindings, helpers, removed$.mut_ref(), start)
-                else { return false; }
-            if start is .scheduled(use, _) && use is .sync { continue; }
-        }
-        removed.add(op);
-    }
-    return body.erase(ctx, removed.slice());
-}
-
-/// 直接调用和定义共用物理签名。入口接收续体并返回下一步。
-ir.Attribute entry_signature(convert.Context& p, ir.Attribute signature) {
-    _ ctx = p.ctx$.ref();
-    _ count = func.arity(ctx, signature);
-    _ types! = list.ArrayList<ir.Type>(count + 1);
-    types.add(continuation(p, func.component(ctx, signature, 0)$.some()));
-    for Int i in 0..count { types.add(func.component(ctx, signature, i + 1)$.some()); }
-    return func.physical(ctx, signature, step_type(p), types.slice());
-}
-
-/// 取址指向启动入口。公开的函数指针保留源码类型，间接交接时才恢复物理调用约定。
-public Bool bind_address(convert.Context& p, ir.Body&! body, ir.Operation op) {
-    _ ctx = p.ctx$.ref();
-    _ signature = entry_signature(p, body.attrs(op)[0]);
-    _ t = func.pointer_from_signature(ctx, signature);
-    _ block = body.parent_block(op)$.some();
-    _ tail = body.detach_before(op);
-    _ raw = p.function_address(body, block, t, signature, body.location(op));
-    body.append_suffix(block, tail);
-    ir.Type[1] inputs = [t];
-    ir.Type[1] outputs = [body.type_of(body.result(op))];
-    _ view = ctx.specialize(p.memory.view, inputs[..], outputs[..]);
-    ir.Value[1] args = [raw];
-    ir.Attribute[0] none = [];
-    return body.refine(ctx, op, view, args[..], none[..]);
-}
-
-/// 先交付结果，再把调用者返回给驱动循环，避免沿等待链递归恢复。
-Bool complete(
-    convert.Context& p, ir.Body&! body, ir.Block block, ir.Operation end, ir.Value caller
-) {
-    _ ctx = p.ctx$.ref();
-    _ loc = body.location(end);
-    _ tail = body.detach_before(end);
-    _ slot = p.extract(body, block, caller, 0, loc);
-    _ context = p.extract(body, block, caller, 1, loc);
-    _ resume = p.extract(body, block, caller, 2, loc);
-    ir.Value? result! = null;
-    if (body.name(end) != p.control.cancelled) { result = body.input(end, 0); }
-    _ t = p.element(body.type_of(slot))$.some();
-    _ value = p.wrap(body, block, t, result, loc);
-    ir.Value[2] write = [slot, value];
-    body.append(ctx, block, p.store(body.type_of(slot), t), write[..], loc);
-    ir.Value[1] output = [step(p, body, block, context, resume, loc)];
-    body.append_suffix(block, tail);
-    ir.Attribute[0] none = [];
-    return body.refine(ctx, end, p.ret(step_type(p)), output[..], none[..]);
-}
-
-/// 在求解活跃性前引入调用者的续体。只有跨挂起点使用时才由普通 SSA 保活逻辑保存。
-public Bool bind_caller(convert.Context& p, ir.Body&! body) {
-    _ ctx = p.ctx$.ref();
-    _ root = body.root();
-    _ signature = body.attrs(root)[0];
-    if (!func.is_async(ctx, signature)) { return false; }
-    _ physical = if body.block_count() == 0 && func.linkage(ctx, signature) != null {
-        external_signature(p, signature)
-    } else { entry_signature(p, signature) };
-    ir.Attribute[2] attrs! = [physical, physical];
-    if (body.attrs(root).length == 2) { attrs[1] = body.attrs(root)[1]; }
-    if (!body.refine(ctx, root, p.source.func, attrs[..body.attrs(root).length])) { return false; }
-    if (body.block_count() == 0) { return p.source.verify(ctx, body); }
-    _ discarded! = list.ArrayList<ir.Value>();
-    _ caller = body.prepend_entry(body.block(0), func.component(ctx, physical, 1)$.some(),
-        discarded$.mut_ref());
-    for Int i in 0..body.block_count() {
-        _ block = body.block(i);
-        _ end = body.last(block)$.some();
-        if (ctx.prototype(body.name(end)) != p.source.ret && body.name(end) != p.control.cancelled) { continue; }
-        if (!complete(p, body, block, end, caller)) { return false; }
-    }
-    ir.Operation[0] none = [];
-    return body.erase(ctx, none[..], discarded.slice()) && p.source.verify(ctx, body);
-}
-
 public Bool bind(
     convert.Context& p, ir.Body&! body, list.ArrayList<ir.Body>&!? starts = null,
     jiang.applications.Bindings&? bindings = null, Plans&!? shared_plans = null
@@ -938,14 +95,14 @@ public Bool bind(
         _ name = ctx.derived_symbol(func.symbol(ctx, physical)$.some(), "direct")$.some();
         _ types! = list.ArrayList<ir.Type>();
         for Int i in 0..func.arity(ctx, physical) { types.add(func.component(ctx, physical, i + 1)$.some()); }
-        _ direct = func.signature(ctx, name, step_type(p), types.slice(), func.requires_unsafe(ctx, physical));
+        _ direct = func.signature(ctx, name, calling.step_type(p), types.slice(), func.requires_unsafe(ctx, physical));
         ir.Replacement[0] none = [];
         _ copy! = body.clone_with(ctx, none[..]);
         ir.Attribute[1] attrs = [direct];
         if !copy.refine(ctx, copy.root(), p.source.func, attrs[..]) { return false; }
-        _ ops = p.coroutine_ops();
-        if plan.check_local && runtime_entry(p, "__jiang_structured_active") is .some(active)
-            && plans.local_check(ctx, ops$.ref(), logical, copy$.ref(), active) is .some(check) {
+        Bool bare! = false;
+        if plan.check_local && calling.runtime_entry(p, "__jiang_structured_active") is .some(active)
+            && p.coroutine_ops().local_check(ctx, copy$.ref(), active) is .some(check) {
             _ entry = copy.block(0);
             _ site = copy.location(check);
             _ tail = copy.detach_before(check);
@@ -954,8 +111,9 @@ public Bool bind(
             ir.Operation[1] removed = [check];
             _ tested = copy.result(check);
             if !copy.replace_uses(tested, allowed) || !copy.erase(ctx, removed[..]) { return false; }
+            bare = true;
         }
-        plans.publish_direct(logical, direct);
+        plans.publish_direct(logical, direct, bare);
         immediate = copy;
     }
     _ entry = body.entry(body.region(body.root(), 0))$.some();
@@ -983,7 +141,7 @@ public Bool bind(
         ir.Type[3] record! = [result, result, result];
         Int width! = 1;
         if call.target != null {
-            guard runtime_entry(p, "__jiang_structured_prepare") is .some(prepare) else { return false; }
+            guard calling.runtime_entry(p, "__jiang_structured_prepare") is .some(prepare) else { return false; }
             record[1] = p.pointer(func.component(ctx, prepare, 1)$.some())$.some().element;
             width += 1;
         }
@@ -1041,157 +199,6 @@ public Bool bind(
     return body.erase(ctx, removed.slice()) && p.source.verify(ctx, body);
 }
 
-/// 退出等待和显式取消等待都丢弃已交付的结果。退出等待不能打断剩余清理。
-ir.Block drop_outcome(
-    convert.Context& p, ir.Body&! body, ir.Block checked, ir.Value outcome,
-    jiang.applications.Bindings& bindings, ir.Location loc
-) {
-    _ present = p.discriminant(body, checked, outcome, loc);
-    _ paths = flow.Split.create(p, body, checked, present, loc);
-    _ field = p.access_ops().unwrap(p.ctx$.ref(), body, paths.yes, outcome, loc);
-    _ end = cleanup.release_owner(p, bindings, body, paths.yes, field, loc);
-    p.jump(body, end, paths.no, loc);
-    return paths.no;
-}
-
-Void discard_result(
-    convert.Context& p, ir.Body&! body, ir.Block checked, ir.Operation edge, ir.Value outcome,
-    jiang.applications.Bindings& bindings
-) {
-    _ loc = body.location(edge);
-    _ done = drop_outcome(p, body, checked, outcome, bindings, loc);
-    _ dest = body.successor(edge, 0);
-    if (body.name(edge) == p.control.cleanup) { p.jump(body, done, dest, loc); return; }
-    _ unit = p.unit(body, done, loc);
-    ir.Value[0] none = [];
-    _ active = runtime_entry(p, "__jiang_structured_active")$.some();
-    _ test = runtime_call(p, body, done, active, none[..], loc);
-    ir.Value[2] args = [test, unit];
-    ir.Block[2] targets = [dest, body.successor(edge, 1)];
-    body.append(p.ctx$.ref(), done, p.branches.cond_br, args[..], loc, targets[..]);
-}
-
-/// 普通等待遇到空结果时进入父任务清理。父任务取消时也要回收已经交付的载荷。
-Void deliver(
-    convert.Context& p, ir.Body&! body, ir.Block block, ir.Operation edge, ir.Value slot, Int index,
-    ir.OperationName kind, jiang.applications.Bindings&? bindings
-) {
-    _ loc = body.location(edge);
-    _ tag = p.discriminant(body, block, slot, loc);
-    _ expected = p.constant(body, block, body.type_of(tag), UInt64(index), loc);
-    _ valid = p.comparison(body, block, .eq, tag, expected, loc);
-    _ checked! = block;
-    flow.require_valid(p, body, checked$.mut_ref(), valid, loc, .inactive_payload);
-    _ record = p.field_address(body, checked, slot, index, loc);
-    _ outcome! = p.field_address(body, checked, record, 0, loc);
-    if p.element(body.type_of(outcome)) is .some(t) && coroutines.handle_result(p.ctx$.ref(), t) is .some(result) {
-        _ owner = p.unary(body, checked, p.memory.load, outcome, t, loc);
-        _ ptr = raw_handle(p, body, checked, owner, loc);
-        _ prepare = runtime_entry(p, "__jiang_structured_prepare")$.some();
-        _ layout = task_layout(p, prepare, result);
-        _ handle = p.unary(body, checked, p.memory.view, ptr, p.pointer_type(layout, true), loc);
-        _ zero = p.constant(body, checked, p.word, 0, loc);
-        _ storage = p.index_address(body, checked, handle, zero, loc);
-        _ slot = p.field_address(body, checked, storage, 1, loc);
-        _ value = p.unary(body, checked, p.memory.load, slot, p.optional(result), loc);
-        ir.Value[1] args = [value];
-        outcome = body.result(body.append(p.ctx$.ref(), checked, p.allocate(p.optional(result), false), args[..], loc));
-        p.release(body, checked, handle, loc);
-    } else if p.element(body.type_of(outcome)) is .some(t) && p.pointer(t) != null {
-        _ handle = p.unary(body, checked, p.memory.load, outcome, t, loc);
-        _ zero = p.constant(body, checked, p.word, 0, loc);
-        _ storage = p.index_address(body, checked, handle, zero, loc);
-        outcome = p.field_address(body, checked, storage, 1, loc);
-    }
-    if (kind == p.tasks.join || kind == p.tasks.cancel_and_wait) {
-        discard_result(p, body, checked, edge, outcome, bindings$.some());
-        return;
-    }
-    _ accepted = accept(p, body, checked, edge, outcome, bindings);
-    p.jump(body, accepted[0], body.successor(edge, 0), loc, accepted[1]);
-}
-
-/// 普通恢复和同步返回都需要检查取消，并在取消时销毁已交付的拥有值。
-(ir.Block, ir.Value) accept(
-    convert.Context& p, ir.Body&! body, ir.Block checked, ir.Operation edge, ir.Value outcome,
-    jiang.applications.Bindings&? bindings
-) {
-    _ loc = body.location(edge);
-    _ present = p.discriminant(body, checked, outcome, loc);
-    ir.Type[0] empty = [];
-    _ ready! = body.add_block(body.parent_region(checked), empty[..]);
-    ir.Value[1] test = [present];
-    ir.Block[2] targets = [ready, body.successor(edge, 1)];
-    body.append(p.ctx$.ref(), checked, p.branches.cond_br, test[..], loc, targets[..]);
-    if bindings is .some(info) && runtime_entry(p, "__jiang_structured_active") is .some(active) {
-        ir.Value[0] none = [];
-        _ test = runtime_call(p, body, ready, active, none[..], loc);
-        _ paths = flow.Split.create(p, body, ready, test, loc);
-        _ dropped = p.access_ops().unwrap(p.ctx$.ref(), body, paths.no, outcome, loc);
-        _ done = cleanup.release_owner(p, info, body, paths.no, dropped, loc);
-        p.jump(body, done, body.successor(edge, 1), loc);
-        ready = paths.yes;
-    }
-    _ payload = p.field_address(body, ready, outcome, 1, loc);
-    _ field = p.field_address(body, ready, payload, 0, loc);
-    _ result = body.type_of(body.input(edge, 0));
-    _ value = p.unary(body, ready, p.memory.load, field, result, loc);
-    return (ready, value);
-}
-
-/// 直接入口只写结果，不通过回调恢复调用方。
-ir.Value direct_caller(
-    convert.Context& p, ir.Body&! body, ir.Block block, ir.Type result, ir.Value slot, ir.Location loc
-) {
-    _ ctx = p.ctx$.ref();
-    _ t = continuation(p, result);
-    _ raw = p.null_pointer(body, block, aggregate.element(ctx, t, 1)$.some(), loc);
-    _ callback = p.unary(body, block, p.memory.view, raw, aggregate.element(ctx, t, 2)$.some(), loc);
-    ir.Value[3] fields = [slot, raw, callback];
-    return p.pack(body, block, t, fields[..], loc);
-}
-
-Bool fold_result(
-    convert.Context& p, ir.Body&! body, ir.Operation invoke, ir.Operation edge, ir.Value slot,
-    jiang.applications.Bindings& bindings
-) {
-    _ block = body.parent_block(invoke)$.some();
-    _ tail = body.detach_before(invoke);
-    _ accepted = accept(p, body, block, edge, slot, bindings);
-    body.append_suffix(accepted[0], tail);
-    ir.Value[1] inputs = [accepted[1]];
-    ir.Attribute[0] attrs = [];
-    return body.refine(p.ctx$.ref(), edge, p.branches.br, inputs[..], attrs[..], body.successor(edge, 0));
-}
-
-/// 同步变体总在返回前写完结果，不向驱动发布续体。沿用可选交付槽区分取消和空值。
-public Bool fold_calls(
-    convert.Context& p, ir.Body&! body, Plans& plans, jiang.applications.Bindings& bindings
-) {
-    _ ctx = p.ctx$.ref();
-    _ removed! = list.ArrayList<ir.Operation>();
-    for Int i in 0..body.block_count() {
-        _ block = body.block(i);
-        guard body.last(block) is .some(edge) && body.name(edge) == p.control.ready
-            && body.previous(edge) is .some(invoke) && ctx.prototype(body.name(invoke)) == p.source.call
-            else { continue; }
-        guard plans.direct(body.attrs(invoke)[0]) is .some(direct) else { return false; }
-        _ loc = body.location(invoke);
-        _ tail = body.detach_before(invoke);
-        _ result = body.type_of(body.result(invoke));
-        ir.Value[0] none = [];
-        _ slot = body.result(body.append(ctx, block, p.uninitialized(p.optional(result), true), none[..], loc));
-        _ args! = list.ArrayList<ir.Value>();
-        args.add(direct_caller(p, body, block, result, slot, loc));
-        for Int i in 0..body.input_count(invoke) { args.add(body.input(invoke, i)); }
-        runtime_call(p, body, block, direct, args.slice(), loc);
-        body.append_suffix(block, tail);
-        if !fold_result(p, body, invoke, edge, slot, bindings) { return false; }
-        removed.add(invoke);
-    }
-    return body.erase(ctx, removed.slice());
-}
-
 /// 启动入口只分配一次帧，写入状态和形参，把首次恢复交给驱动循环。
 ir.Body startup(
     convert.Context& p, ir.Body& source, ir.Type layout, ir.Attribute resume, Bool shared, ir.Attribute? allocator
@@ -1211,7 +218,7 @@ ir.Body startup(
         _ shape = p.layout(layout);
         ir.Value[2] sizes = [p.constant(body$.mut_ref(), block, p.word, UInt64(shape.size), loc),
             p.constant(body$.mut_ref(), block, p.word, UInt64(shape.alignment), loc)];
-        _ raw = runtime_call(p, body$.mut_ref(), block, allocate, sizes[..], loc);
+        _ raw = calling.runtime_call(p, body$.mut_ref(), block, allocate, sizes[..], loc);
         ptr = p.unary(body$.mut_ref(), block, p.memory.view, raw, t, loc);
     } else {
         _ one = p.constant(body$.mut_ref(), block, p.word, 1, loc);
@@ -1219,35 +226,10 @@ ir.Body startup(
     }
     _ args! = list.ArrayList<ir.Value>(types.len());
     for Int i in 0..types.len() { args.add(body.argument(block, i)); }
-    ir.Value[1] result = [initialize(p, body$.mut_ref(), block, ptr, args.slice(), resume, loc, shared, owned = true)];
-    body.append(ctx, block, p.ret(step_type(p)), result[..], loc);
+    ir.Value[1] result = [calling.initialize(p, body$.mut_ref(), block, ptr, args.slice(), resume, loc,
+        shared, owned = true)];
+    body.append(ctx, block, p.ret(calling.step_type(p)), result[..], loc);
     return body;
-}
-
-/// 两种入口写入相同的状态、续体和形参。内嵌帧的有效期覆盖子调用的全部取消清理。
-ir.Value initialize(
-    convert.Context& p, ir.Body&! body, ir.Block block, ir.Value ptr, ir.Value[]& args,
-    ir.Attribute resume, ir.Location loc, Bool shared, Bool owned
-) {
-    _ ctx = p.ctx$.ref();
-    _ zero = p.constant(body, block, p.word, 0, loc);
-    _ frame = p.index_address(body, block, ptr, zero, loc);
-    for Int i in 0..(args.length + 1) {
-        _ slot = p.field_address(body, block, frame, i, loc);
-        _ value = if i == 0 { zero } else { args[i - 1] };
-        ir.Value[2] write = [slot, value];
-        body.append(ctx, block, p.store(body.type_of(slot), body.type_of(value)), write[..], loc);
-    }
-    if shared {
-        _ layout = p.element(body.type_of(frame))$.some();
-        _ owner = p.field_address(body, block, frame, aggregate.tuple_size(ctx, layout)$.some() - 1, loc);
-        ir.Value[2] write = [owner, p.constant(body, block, p.flag, if owned { 1 } else { 0 }, loc)];
-        body.append(ctx, block, p.store(body.type_of(owner), p.flag), write[..], loc);
-    }
-    _ t = func.component(ctx, resume, 1)$.some();
-    _ context = p.unary(body, block, p.memory.view, ptr, t, loc);
-    _ callback = p.function_address(body, block, func.pointer_from_signature(ctx, resume), resume, loc);
-    return step(p, body, block, context, callback, loc);
 }
 
 /// 等待记录只保存稳定地址。子任务把结果写到自己的槽，恢复时再按结果类型读取。
@@ -1259,26 +241,26 @@ Bool await_task(
     _ block = body.parent_block(invoke)$.some();
     _ loc = body.location(invoke);
     _ handle = body.input(invoke, 0);
-    guard runtime_entry(p, "__jiang_structured_wait") is .some(park) else { return false; }
+    guard calling.runtime_entry(p, "__jiang_structured_wait") is .some(park) else { return false; }
     _ slot = p.field_address(body, block, record, 0, loc);
     ir.Value[2] write = [slot, handle];
     body.append(ctx, block, p.store(body.type_of(slot), body.type_of(handle)), write[..], loc);
-    _ state = raw_handle(p, body, block, handle, loc);
+    _ state = calling.raw_handle(p, body, block, handle, loc);
     if (p.pointer(body.type_of(state)) == null) { return false; }
     _ context = body.argument(body.block(0), 0);
     _ callback = p.function_address(body, block, func.pointer_from_signature(ctx, resume), resume, loc);
     if (ctx.prototype(body.name(invoke)) == p.tasks.cancel_and_wait) {
-        guard runtime_entry(p, "__jiang_structured_cancel") is .some(cancel) else { return false; }
+        guard calling.runtime_entry(p, "__jiang_structured_cancel") is .some(cancel) else { return false; }
         ir.Value[1] request = [state];
-        runtime_call(p, body, block, cancel, request[..], loc);
+        calling.runtime_call(p, body, block, cancel, request[..], loc);
     }
     ir.Value[3] args = [state, context, callback];
-    _ next = runtime_call(p, body, block, park, args[..], loc);
+    _ next = calling.runtime_call(p, body, block, park, args[..], loc);
     _ raw = p.unary(body, block, p.memory.view, state, body.type_of(context), loc);
-    ir.Value[1] returned = [step(p, body, block, raw, next, loc)];
+    ir.Value[1] returned = [calling.step(p, body, block, raw, next, loc)];
     ir.Attribute[0] none = [];
     removed.add(invoke);
-    return body.refine(ctx, edge, p.ret(step_type(p)), returned[..], none[..]);
+    return body.refine(ctx, edge, p.ret(calling.step_type(p)), returned[..], none[..]);
 }
 
 /// 将异步调用改成尾部交接。原结果只能由回调交付，立即完成也不再执行旧的挂起边。
@@ -1305,19 +287,19 @@ Bool handoff(
     ir.Value? target! = null;
     ir.Value[3] fields! = [slot, context, callback];
     if call.target != null {
-        guard runtime_entry(p, "__jiang_structured_prepare_call") is .some(prepare) else { return false; }
+        guard calling.runtime_entry(p, "__jiang_structured_prepare_call") is .some(prepare) else { return false; }
         _ header = p.field_address(body, block, record, 1, loc);
         _ state = p.unary(body, block, p.memory.pointer, header, func.component(ctx, prepare, 1)$.some(), loc);
         target = state;
         ir.Value[1] init_args = [state];
-        _ finish = runtime_call(p, body, block, prepare, init_args[..], loc);
+        _ finish = calling.runtime_call(p, body, block, prepare, init_args[..], loc);
         fields[1] = p.unary(body, block, p.memory.view, state, body.type_of(context), loc);
         fields[2] = p.unary(body, block, p.memory.view, finish, body.type_of(callback), loc);
     }
-    _ caller = p.pack(body, block, continuation(p, result), fields[..], loc);
+    _ caller = p.pack(body, block, calling.continuation(p, result), fields[..], loc);
     _ args! = list.ArrayList<ir.Value>();
     _ types! = list.ArrayList<ir.Type>();
-    _ next = step_type(p);
+    _ next = calling.step_type(p);
     if (!direct) { types.add(next); }
     types.add(body.type_of(caller));
     _ offset = if direct { 0 } else { 1 };
@@ -1337,22 +319,22 @@ Bool handoff(
         _ storage = p.field_address(body, block, record, if call.target == null { 1 } else { 2 }, loc);
         _ raw = p.unary(body, block, p.memory.pointer, storage, p.pointer_type(t, true), loc);
         _ ptr = p.unary(body, block, p.memory.view, raw, p.pointer_type(layout, true), loc);
-        done = initialize(p, body, block, ptr, args.slice(), entry, loc, shared = true, owned = false);
+        done = calling.initialize(p, body, block, ptr, args.slice(), entry, loc, shared = true, owned = false);
     } else if (direct) {
-        ir.Attribute[1] attrs = [entry_signature(p, body.attrs(invoke)[0])];
+        ir.Attribute[1] attrs = [calling.entry_signature(p, body.attrs(invoke)[0])];
         _ call = body.append(ctx, block, p.call(types.slice(), next), args.slice(), loc, attrs[..]);
         done = body.result(call);
     } else { done = p.indirect(body, block, args.slice(), loc); }
     if call.target is .some(binding) {
-        guard runtime_entry(p, "__jiang_structured_handoff") is .some(submit)
+        guard calling.runtime_entry(p, "__jiang_structured_handoff") is .some(submit)
             && bindings is .some(info)
-            && select_domain(p, body, invoke, submit, binding, helpers, info) is .some(id, selected)
+            && executors.select_domain(p, body, invoke, submit, binding, helpers, info) is .some(id, selected)
             else { return false; }
         _ domain = p.constant(body, block, p.word, UInt64(id), loc);
         ir.Value[7] start = [target$.some(), p.extract(body, block, done, 0, loc),
             p.extract(body, block, done, 1, loc), context, callback, domain, selected];
-        _ entry = runtime_call(p, body, block, submit, start[..], loc);
-        done = step(p, body, block, fields[1], entry, loc);
+        _ entry = calling.runtime_call(p, body, block, submit, start[..], loc);
+        done = calling.step(p, body, block, fields[1], entry, loc);
     }
     ir.Value[1] returned = [done];
     ir.Attribute[0] none = [];
@@ -1375,11 +357,13 @@ Bool outline(
     _ symbol = func.symbol(ctx, body.attrs(root)[0])$.some();
     _ name = ctx.derived_symbol(symbol, "resume")$.some();
     ir.Type[1] types = [p.pointer_type(p.source.unit_type, true)];
-    _ resume = func.signature(ctx, name, step_type(p), types[..]);
+    _ resume = func.signature(ctx, name, calling.step_type(p), types[..]);
     _ shared = plan.shared;
     ir.Attribute? allocator! = null;
-    if plan.pooled { allocator = runtime_entry(p, "__jiang_structured_frame_alloc"); }
-    ir.Attribute? release = if allocator != null { runtime_entry(p, "__jiang_structured_frame_free") } else { null };
+    if plan.pooled { allocator = calling.runtime_entry(p, "__jiang_structured_frame_alloc"); }
+    ir.Attribute? release = if allocator != null {
+        calling.runtime_entry(p, "__jiang_structured_frame_free")
+    } else { null };
     if allocator != null && release == null { return false; }
     _ start = startup(p, body, layout, resume, shared, allocator);
     if (!p.source.verify(ctx, start$.ref())) { return false; }
@@ -1412,7 +396,7 @@ Bool outline(
         }
         if release is .some(free) {
             ir.Value[1] args = [ptr];
-            runtime_call(p, body, destroy, free, args[..], loc);
+            calling.runtime_call(p, body, destroy, free, args[..], loc);
         } else { p.release(body, destroy, ptr, loc); }
         if shared { p.jump(body, destroy, done, loc); }
         body.append_suffix(done, suffix);
@@ -1442,8 +426,8 @@ Bool outline(
         _ record = p.init_variant(body, from, target, index, UInt64(index), loc);
         _ slot = p.field_address(body, paths.yes, base, delivery, loc);
         _ begin = body.operation_count();
-        deliver(p, body, paths.yes, edge, slot, index, ctx.prototype(body.name(invoke)), bindings);
-        if !bind_releases(p, body, begin, removed) { return false; }
+        outcome.deliver(p, body, paths.yes, edge, slot, index, ctx.prototype(body.name(invoke)), bindings);
+        if !tasks.bind_releases(p, body, begin, removed) { return false; }
         if !handoff(p, body, edge, invoke, record, resume, removed, helpers$.mut_ref(), bindings,
             calls[index]) { return false; }
         body.append_suffix(from, tail);

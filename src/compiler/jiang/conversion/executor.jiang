@@ -3,8 +3,11 @@
 #end
 
 import ir;
+alias calling = import "./async_abi.jiang";
+alias representation = import "./representation.jiang";
 alias jiang = import "../definitions.jiang";
 alias ownership = jiang.ownership;
+alias coroutines = jiang.coroutine;
 import func;
 import aggregate;
 alias convert = import "./context.jiang";
@@ -12,7 +15,7 @@ alias cleanup = import "../ownership/cleanup.jiang";
 alias list = import "../../support/list.jiang";
 alias string = import "../../support/string.jiang";
 
-public ir.Attribute? method(
+ir.Attribute? method(
     convert.Context& p, jiang.applications.Bindings& bindings, ir.Type receiver, UInt8[]& name
 ) {
     _ ctx = p.ctx$.ref();
@@ -28,20 +31,49 @@ public ir.Attribute? method(
     return jiang.applications.signature(ctx, bindings.layouts, prototype, bound, bindings.providers);
 }
 
-/// 只有静态已知的内建串行执行器能在当前调用栈执行。自定义队列仍由用户接管。
-public Bool builtin_serial(convert.Context& p, ir.Symbol binding, jiang.applications.Bindings& bindings) {
-    _ ctx = p.ctx$.ref();
-    guard p.resolution.dimension(ctx, binding) is .some(value)
-        && bindings.names.executor_types(ctx) is .some(standard)
-        && aggregate.identity(ctx, value.t) is .some(owner) else { return false; }
-    if ctx.scope(owner) == standard { return string.equal(ctx.symbol_name(owner), "MainDomain"); }
-    guard method(p, bindings, value.t, "make_executor") is .some(factory)
-        && func.component(ctx, factory, 0) is .some(output)
-        && aggregate.identity(ctx, output) is .some(executor) else { return false; }
-    return ctx.scope(executor) == standard && string.equal(ctx.symbol_name(executor), "SerialExecutor");
+/// 内建域直接选择队列。用户域始终调用工厂，只有自定义执行器接管 enqueue。
+enum Target: Copyable {
+    main,
+    global,
+    factory(ir.Attribute create, ir.Type output, Queue queue),
 }
 
-public Int? kind(ir.Context& ctx, jiang.applications.Bindings& bindings, ir.Symbol owner) {
+enum Queue: Copyable {
+    serial,
+    concurrent,
+    main,
+    custom(Int kind),
+}
+
+Target? resolve(convert.Context& p, ir.Type t, jiang.applications.Bindings& bindings) {
+    _ ctx = p.ctx$.ref();
+    guard aggregate.identity(ctx, t) is .some(owner)
+        && bindings.names.executor_types(ctx) is .some(standard) else { return null; }
+    if ctx.scope(owner) == standard {
+        if string.equal(ctx.symbol_name(owner), "GlobalDomain") { return .global; }
+        if string.equal(ctx.symbol_name(owner), "MainDomain") { return .main; }
+    }
+    guard method(p, bindings, t, "make_executor") is .some(factory)
+        && func.arity(ctx, factory) == 1 && func.component(ctx, factory, 1) == p.loan(t, false)
+        && func.component(ctx, factory, 0) is .some(output)
+        && aggregate.identity(ctx, output) is .some(executor) else { return null; }
+    if ctx.scope(executor) != standard { return .factory(factory, output, .custom(kind(ctx, bindings, owner) ?? 0)); }
+    _ name = ctx.symbol_name(executor);
+    if string.equal(name, "SerialExecutor") { return .factory(factory, output, .serial); }
+    if string.equal(name, "ConcurrentExecutor") { return .factory(factory, output, .concurrent); }
+    if string.equal(name, "MainExecutor") { return .factory(factory, output, .main); }
+    return null;
+}
+
+/// 只有主域和明确使用标准串行执行器的静态绑定可以省略调度。
+public Bool builtin_serial(convert.Context& p, ir.Symbol binding, jiang.applications.Bindings& bindings) {
+    guard p.resolution.dimension(p.ctx$.ref(), binding) is .some(value)
+        && resolve(p, value.t, bindings) is .some(target) else { return false; }
+    if target is .factory(_, _, queue) { return queue is .serial; }
+    return target is .main;
+}
+
+Int? kind(ir.Context& ctx, jiang.applications.Bindings& bindings, ir.Symbol owner) {
     guard bindings.layouts.bindings(owner).attribute() is .some(set) else { return null; }
     _ items = ctx.arguments(set);
     for Int i in 0..items.length / 2 {
@@ -60,9 +92,9 @@ ir.Value slot(convert.Context& p, ir.Body&! body, ir.Block block, Int i, ir.Type
     return p.index_address(body, block, ptr, zero, loc);
 }
 
-public enum Action: Copyable { create, enqueue, destroy }
+enum Action: Copyable { create, enqueue, destroy }
 
-public ir.Value adapter(
+ir.Value adapter(
     convert.Context& p, ir.Body&! source, ir.Operation site, ir.Type raw, ir.Attribute factory,
     ir.Attribute enqueue, Action action, list.ArrayList<ir.Body>&! helpers, jiang.applications.Bindings& bindings
 ) {
@@ -122,4 +154,82 @@ public ir.Value adapter(
     helpers.add(body);
     _ block = source.parent_block(site)$.some();
     return p.function_address(source, block, func.pointer_from_signature(ctx, signature), signature, loc);
+}
+
+/// 常量按声明区分身份，运行时域通过词法槽复用执行器。内置域保留直接入口。
+public (Int, ir.Value)? select_domain(
+    convert.Context& p, ir.Body&! body, ir.Operation op, ir.Attribute submit, ir.Symbol? effect,
+    list.ArrayList<ir.Body>&! helpers, jiang.applications.Bindings& bindings
+) {
+    _ ctx = p.ctx$.ref();
+    _ loc = body.location(op);
+    _ block = body.parent_block(op)$.some();
+    _ raw = func.component(ctx, submit, func.arity(ctx, submit))$.some();
+    _ empty = p.null_pointer(body, block, raw, loc);
+    ir.Value config;
+    ir.Type t;
+    Int id!;
+    ir.Value? cache! = null;
+    if effect is .some(binding) {
+        guard p.resolution.dimension(ctx, binding) is .some(value) else { return null; }
+        t = value.t;
+        id = binding.index + 2;
+        ir.Type[0] none = [];
+        ir.Attribute[1] attrs = [func.signature(ctx, binding, t, none[..])];
+        ir.Value[0] args = [];
+        config = body.result(body.append(ctx, block, func.constant_ref(ctx, t), args[..], loc, attrs[..]));
+    } else {
+        _ target = coroutines.task_execution(ctx, body, op);
+        if target is .inherited { return (0, empty); }
+        _ arg = body.input(op, 0);
+        if target is .bound(binding) {
+            config = arg;
+            t = body.type_of(arg);
+            id = binding.index + 2;
+        } else {
+            guard body.definition(arg) is .result(origin, _)
+                && ctx.prototype(body.name(origin)) == p.tasks.domain_ref else { return null; }
+            config = body.input(origin, 0);
+            t = ownership.loans.referent(ctx, body.type_of(config))$.some();
+            cache = body.input(origin, 1);
+            id = 0;
+        }
+    }
+    guard resolve(p, t, bindings) is .some(target) else { return null; }
+    if target is .global { return (1, empty); }
+    if target is .main { return (2, empty); }
+    guard target is .factory(factory, output, queue)
+        && calling.runtime_entry(p, "__jiang_structured_domain") is .some(resolve_domain) else { return null; }
+    Int kind;
+    ir.Value create;
+    _ enqueue! = empty;
+    _ destroy! = empty;
+    if queue is .custom(domain_kind) {
+        kind = domain_kind;
+        guard method(p, bindings, output, "enqueue") is .some(enqueue_method)
+            && func.arity(ctx, enqueue_method) == 2
+            && func.component(ctx, enqueue_method, 1) == p.loan(output, false) else { return null; }
+        create = adapter(p, body, op, raw, factory, enqueue_method, .create, helpers, bindings);
+        enqueue = adapter(p, body, op, raw, factory, enqueue_method, .enqueue, helpers, bindings);
+        destroy = adapter(p, body, op, raw, factory, enqueue_method, .destroy, helpers, bindings);
+    } else {
+        kind = if queue is .concurrent { 1 } else { 0 };
+        create = adapter(p, body, op, raw, factory, factory, .create, helpers, bindings);
+    }
+    ir.Value address;
+    _ handle! = empty;
+    if cache is .some(slot) {
+        address = p.dereference(body, block, config, loc);
+        handle = p.unary(body, block, p.memory.pointer, slot, p.pointer_type(p.word, true), loc);
+    } else {
+        ir.Value[1] fields = [config];
+        address = body.result(body.append(ctx, block, p.allocate(t, false), fields[..], loc));
+    }
+    _ ptr = p.unary(body, block, p.memory.pointer, address, p.pointer_type(t, false), loc);
+    _ shape = representation.layout().of(ctx, output);
+    ir.Value[9] args = [p.constant(body, block, p.word, UInt64(id), loc),
+        p.constant(body, block, p.word, UInt64(kind), loc), ptr, handle,
+        p.constant(body, block, p.word, UInt64(shape.size), loc),
+        p.constant(body, block, p.word, UInt64(shape.alignment), loc), create, enqueue, destroy];
+    return (0, calling.runtime_call(p, body, block, resolve_domain, args[..], loc));
 }
