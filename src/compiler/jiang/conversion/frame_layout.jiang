@@ -1,0 +1,146 @@
+#doc(module)
+    挂起点确定后，为跨挂起存活的局部量分配帧槽。形参和地址外露的存储保持独占。
+#end
+
+import ir;
+alias list = import "../../support/list.jiang";
+alias convert = import "./context.jiang";
+alias jiang = import "../definitions.jiang";
+alias ownership = jiang.ownership;
+
+/// 直接活跃的槽由 SSA 分析覆盖。取址、投影或转交存储后，最后一个直接用户可能早于挂起点。
+Bool needs_frame(
+    ir.Context& ctx, ir.Body& body, ownership.initialization.Accesses effects, ir.LiveBatch& pending, ir.Value slot
+) {
+    _ cursor! = body.first_use(slot);
+    while cursor is .some(index) {
+        _ use = body.use_at(index);
+        cursor = use.next;
+        if (pending.before(use.user) == 0) { continue; }
+        _ kind = ctx.prototype(body.name(use.user));
+        if (effects.loads(kind) || kind == effects.store && use.position == 0) { continue; }
+        return true;
+    }
+    return false;
+}
+
+/// 所有挂起边只需要活跃集合的并集。恢复块参数在入口定义，不会倒流到自己的挂起边。
+UInt64 live_across(ir.Body& body, ir.Operation[]& edges, Int start, Int end) {
+    _ batch! = ir.LiveBatch(body);
+    for Int i in start..end {
+        batch.track(body, body.value(i), UInt64(1) << UInt64(i - start));
+    }
+    batch.solve(body);
+    UInt64 mask! = 0;
+    for edge in edges { mask |= batch.across(edge); }
+    return mask;
+}
+
+/// 首字段保存恢复状态。同一值即使跨越多个挂起点也只占一个字段。
+Void collect(
+    convert.Context& p, ir.Body& body, ir.Operation[]& edges, list.ArrayList<ir.Type>&! fields,
+    list.ArrayList<ir.Value>&! values, Int inputs
+) {
+    _ ctx = p.ctx$.ref();
+    _ pending! = ir.LiveBatch(body);
+    for edge in edges { pending.use_at(edge, 1); }
+    pending.solve(body);
+    _ ops = p.loan_ops();
+    fields.add(p.word);
+    for Int i in 0..inputs {
+        _ argument = body.argument(body.block(0), i);
+        fields.add(body.type_of(argument));
+        values.add(argument);
+    }
+    Int start! = 0;
+    while start < body.value_count() {
+        _ end = if start + 64 < body.value_count() { start + 64 } else { body.value_count() };
+        _ live = live_across(body, edges, start, end);
+        for Int i in start..end {
+            _ value = body.value(i);
+            if inputs != 0 && body.definition(value) is .argument(block, _) && block == body.block(0) { continue; }
+            _ across = (live & (UInt64(1) << UInt64(i - start))) != 0;
+            if body.definition(value) is .result(op, _) && ops.slots.declares(ctx.prototype(body.name(op))) {
+                if (!across && !needs_frame(ctx, body, ops.effects, pending$.ref(), value)) { continue; }
+                fields.add(p.element(body.type_of(value))$.some());
+            } else {
+                if (!across) { continue; }
+                fields.add(body.type_of(value));
+            }
+            values.add(value);
+        }
+        start = end;
+    }
+}
+
+/// 被取址的局部槽可能由其他值间接使用，不能只按直接使用点判断生命周期。
+Bool reusable(convert.Context& p, ir.Body& body, ir.Value value) {
+    _ ops = p.loan_ops();
+    _ ctx = p.ctx$.ref();
+    guard body.definition(value) is .result(op, _) && ops.slots.declares(ctx.prototype(body.name(op)))
+        else { return true; }
+    _ cursor! = body.first_use(value);
+    while cursor is .some(index) {
+        _ use = body.use_at(index);
+        cursor = use.next;
+        _ kind = ctx.prototype(body.name(use.user));
+        if kind != ops.effects.read && !(kind == ops.effects.store && use.position == 0) { return false; }
+    }
+    return true;
+}
+
+struct Slot: Copyable {
+    UInt64 members;
+    UInt64 conflicts;
+
+    Bool accepts(self, UInt64 bit, UInt64 live) {
+        return (self.members & live) == 0 && (self.conflicts & bit) == 0;
+    }
+}
+
+/// 同批同型值按定义点冲突贪心复用。即使挂起集合互斥，两个定义之间也可能仍有读取。
+/// 每个槽记录全部成员和在各成员定义时活跃的值，两方向都无冲突才允许合并。
+public Void assign(
+    convert.Context& p, ir.Body& body, ir.Operation[]& edges, Int inputs, list.ArrayList<ir.Value>&! values,
+    list.ArrayList<ir.Type>&! fields, list.ArrayList<Int>&! slots
+) {
+    _ types! = list.ArrayList<ir.Type>();
+    collect(p, body, edges, types$.mut_ref(), values, inputs);
+    fields.add(types.get(0));
+    for Int i in 0..inputs {
+        slots.add(fields.len());
+        fields.add(types.get(i + 1));
+    }
+    Int start! = inputs;
+    while start < values.len() {
+        _ end = if start + 64 < values.len() { start + 64 } else { values.len() };
+        _ batch! = ir.LiveBatch(body);
+        for Int i in start..end { batch.track(body, values.get(i), UInt64(1) << UInt64(i - start)); }
+        batch.solve(body);
+        _ group! = list.ArrayList<Slot>(end - start);
+        _ base = fields.len();
+        for Int i in start..end {
+            _ t = types.get(i + 1);
+            _ bit = UInt64(1) << UInt64(i - start);
+            _ live = switch body.definition(values.get(i)) {
+                .argument(block, _) => { batch.before(body.first(block)$.some()) },
+                .result(op, _) => { batch.across(op) },
+            };
+            _ free = reusable(p, body, values.get(i));
+            Int j! = if free { 0 } else { group.len() };
+            while j < group.len() {
+                if fields.get(base + j) == t && group.get(j).accepts(bit, live) { break; }
+                j += 1;
+            }
+            slots.add(base + j);
+            if j == group.len() {
+                fields.add(t);
+                group.add(Slot(members = bit, conflicts = if free { live } else { ~UInt64(0) }));
+            } else {
+                _ prior = group.get(j);
+                group.set(j, Slot(members = prior.members | bit, conflicts = prior.conflicts | live));
+            }
+        }
+        start = end;
+    }
+}
