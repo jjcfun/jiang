@@ -124,6 +124,34 @@ ir.Value runtime_call(
     return body.result(body.append(ctx, block, call, values.slice(), loc, attrs[..]));
 }
 
+/// 在帧切分后提取当前任务，地址只在本次恢复内有效。每次检查仍调用运行库观察最新的取消请求。
+public Bool cache_task(convert.Context& p, ir.Body&! body) {
+    _ ctx = p.ctx$.ref();
+    guard runtime_entry(p, "__jiang_structured_active") is .some(active) else { return true; }
+    _ checks! = list.ArrayList<ir.Operation>();
+    for Int i in 1..body.operation_count() {
+        _ op = body.operation(i);
+        if ctx.prototype(body.name(op)) == p.source.call && body.attrs(op)[0] == active { checks.add(op); }
+    }
+    guard checks.len() > 1 && runtime_entry(p, "__jiang_structured_current") is .some(current)
+        && runtime_entry(p, "__jiang_structured_active_in") is .some(test) else { return true; }
+    _ entry = body.block(0);
+    _ first = body.first(entry)$.some();
+    _ tail = body.detach_before(first);
+    ir.Value[0] none = [];
+    _ loc = body.location(first);
+    _ task = runtime_call(p, body, entry, current, none[..], loc);
+    body.append_suffix(entry, tail);
+    ir.Type[1] types = [body.type_of(task)];
+    ir.Value[1] args = [task];
+    ir.Attribute[1] attrs = [test];
+    _ call = p.call(types[..], p.flag);
+    for op in checks.slice() {
+        if !body.refine(ctx, op, call, args[..], attrs[..]) { return false; }
+    }
+    return true;
+}
+
 /// 常量按声明区分身份，运行时域通过词法槽复用执行器。内置域保留直接入口。
 (Int, ir.Value)? select_domain(
     convert.Context& p, ir.Body&! body, ir.Operation op, ir.Attribute submit, ir.Symbol? effect,
@@ -220,7 +248,8 @@ ir.Type task_layout(convert.Context& p, ir.Attribute prepare, ir.Type result) {
 /// 环境借用和实际入口必须取自同一闭包。启动只构造第一步，执行由目标域接管。
 ir.Value initial_step(
     convert.Context& p, ir.Body&! body, ir.Block block, ir.Value closure, jiang.captures.Interface abi,
-    ir.Value slot, ir.Value state, ir.Attribute prepare, ir.Value environment, ir.Location loc, Handoff plan
+    ir.Value slot, ir.Value state, ir.Attribute prepare, ir.Value environment, ir.Location loc,
+    coroutines.Embedded? plan
 ) {
     _ ctx = p.ctx$.ref();
     _ result = func.component(ctx, abi.pointer, 0)$.some();
@@ -231,7 +260,10 @@ ir.Value initial_step(
     _ resume = p.unary(body, block, p.memory.view, finish, aggregate.element(ctx, t, 2)$.some(), loc);
     ir.Value[3] fields = [slot, context, resume];
     _ caller = p.pack(body, block, t, fields[..], loc);
-    if plan is .embedded(layout, t, entry) {
+    if plan is .some(frame) {
+        _ layout = frame.layout;
+        _ t = frame.storage;
+        _ entry = frame.resume;
         // 多个子任务可能同时存活，每个启动点各自持有一份固定位置。
         ir.Value[0] none = [];
         _ storage = body.result(body.append(ctx, block, p.uninitialized(t, true), none[..], loc));
@@ -320,14 +352,12 @@ Bool bind_releases(
     return true;
 }
 
-/// 方言优化已将唯一的立即等待直接接到启动结果。其他用法保留完整句柄。
+/// 任务构造与消费之间的操作保留在原位置。取消路径同样需要回收结果。
 Bool consume_local(
-    convert.Context& p, ir.Body&! body, ir.Operation op, ir.Value handle, ir.Value slot,
+    convert.Context& p, ir.Body&! body, ir.Operation wait, ir.Value slot,
     jiang.applications.Bindings& bindings, list.ArrayList<ir.Operation>&! removed
 ) {
-    guard coroutines.only_user(body, op) is .some(wait) && p.ctx.prototype(body.name(wait)) == p.tasks.wait
-        && body.next(wait) is .some(edge) && body.name(edge) == p.control.ready
-        else { return body.replace_uses(body.result(op), handle); }
+    _ edge = body.next(wait)$.some();
     removed.add(wait);
     _ begin = body.operation_count();
     return fold_result(p, body, wait, edge, slot, bindings) && bind_releases(p, body, begin, removed);
@@ -354,6 +384,17 @@ Bool launch(
     _ raw = func.component(ctx, submit, 6)$.some();
     _ discard! = p.null_pointer(body, block, raw, loc);
     _ env! = p.extract(body, block, closure, 0, loc);
+    _ ops = p.coroutine_ops();
+    // 无上下文的作用域闭包在构造点写结果，等到原 await 位置才消费并检查父任务。
+    if ctx.prototype(body.name(op)) == p.tasks.start_local && scoped is .some(plans)
+        && ops.task_entry(ctx, body, op) is .some(signature) && plans.result_only(signature)
+        && ops.ready_wait(ctx, body, op) is .some(wait) {
+        _ slot = body.result(body.append(ctx, block, p.uninitialized(p.optional(result), true), none[..], loc));
+        ir.Value[2] call = [direct_caller(p, body, block, result, slot, loc), env];
+        runtime_call(p, body, block, plans.direct(signature)$.some(), call[..], loc);
+        body.append_suffix(block, tail);
+        return consume_local(p, body, wait, slot, bindings, removed);
+    }
     ir.Value storage!;
     _ detached = ctx.prototype(body.name(op)) == p.tasks.detached;
     if (detached || box != null) {
@@ -368,8 +409,8 @@ Bool launch(
     _ header = p.field_address(body, block, storage, 0, loc);
     _ slot = p.field_address(body, block, storage, 1, loc);
     _ state = p.unary(body, block, p.memory.pointer, header, func.component(ctx, prepare, 1)$.some(), loc);
-    Handoff plan! = .local;
-    if scoped is .some(plans) && p.coroutine_ops().task_entry(ctx, body, op) is .some(signature) {
+    coroutines.Embedded? plan! = null;
+    if scoped is .some(plans) && ops.task_entry(ctx, body, op) is .some(signature) {
         if ctx.prototype(body.name(op)) == p.tasks.start_local {
             guard plans.direct(signature) is .some(direct) else { return false; }
             guard runtime_entry(p, "__jiang_structured_enter_local") is .some(enter)
@@ -382,7 +423,10 @@ Bool launch(
             runtime_call(p, body, block, leave, finish[..], loc);
             _ value = p.unary(body, block, p.memory.pointer, storage, p.pointer_type(layout, true), loc);
             body.append_suffix(block, tail);
-            return consume_local(p, body, op, value, slot, bindings, removed);
+            if ops.ready_wait(ctx, body, op) is .some(wait) {
+                return consume_local(p, body, wait, slot, bindings, removed);
+            }
+            return body.replace_uses(body.result(op), value);
         }
         plan = plans.storage(signature);
     }
@@ -755,8 +799,9 @@ public Bool bind_tasks(
             if (!bind_continuation(p, body, op, bindings)) { return false; }
         } else if (kind == p.source.call) {
             _ blocking = if body.next(op) is .some(edge) { body.name(edge) != p.control.suspend } else { true };
+            // sync 在返回前等待闭包结束，与作用域任务一样可以内嵌子帧。
             if !launch(p, body, op, prepare$.some(), submit$.some(), blocking, bindings, helpers,
-                removed$.mut_ref()) { return false; }
+                removed$.mut_ref(), scoped = plans) { return false; }
             if (blocking) { continue; }
         } else if (kind == p.tasks.join) {
             guard runtime_entry(p, "__jiang_structured_join_blocking") is .some(join) else { return false; }
@@ -886,7 +931,7 @@ public Bool bind(
     Plans&! plans = if shared_plans$.move() is .some(table) { table } else { local$.mut_ref() };
     _ ctx = p.ctx$.ref();
     _ edges = p.control.suspensions(body);
-    _ domain = coroutines.current_execution(ctx, body);
+    _ domain = plans.domain(ctx, body);
     _ physical = body.attrs(body.root())[0];
     _ logical = func.logical(ctx, physical);
     _ lowering = starts$.ref() is .some(_);
@@ -907,6 +952,18 @@ public Bool bind(
         _ copy! = body.clone_with(ctx, none[..]);
         ir.Attribute[1] attrs = [direct];
         if !copy.refine(ctx, copy.root(), p.source.func, attrs[..]) { return false; }
+        _ ops = p.coroutine_ops();
+        if runtime_entry(p, "__jiang_structured_active") is .some(active) && scheduled_closure(ctx, body)
+            && plans.local_check(ctx, ops$.ref(), logical, copy$.ref(), active) is .some(check) {
+            _ entry = copy.block(0);
+            _ site = copy.location(check);
+            _ tail = copy.detach_before(check);
+            _ allowed = p.constant(copy$.mut_ref(), entry, p.flag, 1, site);
+            copy.append_suffix(entry, tail);
+            ir.Operation[1] removed = [check];
+            _ tested = copy.result(check);
+            if !copy.replace_uses(tested, allowed) || !copy.erase(ctx, removed[..]) { return false; }
+        }
         plans.publish_direct(logical, direct);
         immediate = copy;
     }
@@ -930,14 +987,19 @@ public Bool bind(
         _ task = lowering && p.tasks.contains(ctx.prototype(body.name(invoke)));
         _ result = if task { body.type_of(body.input(invoke, 0)) }
             else { p.optional(body.type_of(body.input(edge, 0))) };
-        Handoff call = if lowering { plans.select(ctx, p.source, body, invoke, domain) } else { .local };
+        Handoff call = if lowering { plans.select(ctx, p.source, body, invoke, domain) } else { Handoff() };
         calls.add(call);
-        ir.Type[2] record! = [result, result];
-        if call is .cross(_) {
+        ir.Type[3] record! = [result, result, result];
+        Int width! = 1;
+        if call.target != null {
             guard runtime_entry(p, "__jiang_structured_prepare") is .some(prepare) else { return false; }
             record[1] = p.pointer(func.component(ctx, prepare, 1)$.some())$.some().element;
-        } else if call is .embedded(_, storage, _) { record[1] = storage; }
-        _ width = if call is .local { 1 } else { 2 };
+            width += 1;
+        }
+        if call.frame is .some(frame) {
+            record[width] = frame.storage;
+            width += 1;
+        }
         cases.add(aggregate.tuple(ctx, record[..width]));
     }
     _ shared = plan.shared;
@@ -1251,7 +1313,7 @@ Bool handoff(
     // 切域调用的任务头与交付槽共用当前挂起记录。先设置完成回调，再提交第一步。
     ir.Value? target! = null;
     ir.Value[3] fields! = [slot, context, callback];
-    if call is .cross(_) {
+    if call.target != null {
         guard runtime_entry(p, "__jiang_structured_prepare_call") is .some(prepare) else { return false; }
         _ header = p.field_address(body, block, record, 1, loc);
         _ state = p.unary(body, block, p.memory.pointer, header, func.component(ctx, prepare, 1)$.some(), loc);
@@ -1277,8 +1339,11 @@ Bool handoff(
     args.add(caller);
     for Int i in offset..body.input_count(invoke) { args.add(body.input(invoke, i)); }
     ir.Value done!;
-    if call is .embedded(layout, t, entry) {
-        _ storage = p.field_address(body, block, record, 1, loc);
+    if call.frame is .some(frame) {
+        _ layout = frame.layout;
+        _ t = frame.storage;
+        _ entry = frame.resume;
+        _ storage = p.field_address(body, block, record, if call.target == null { 1 } else { 2 }, loc);
         _ raw = p.unary(body, block, p.memory.pointer, storage, p.pointer_type(t, true), loc);
         _ ptr = p.unary(body, block, p.memory.view, raw, p.pointer_type(layout, true), loc);
         done = initialize(p, body, block, ptr, args.slice(), entry, loc, shared = true, owned = false);
@@ -1287,7 +1352,7 @@ Bool handoff(
         _ call = body.append(ctx, block, p.call(types.slice(), next), args.slice(), loc, attrs[..]);
         done = body.result(call);
     } else { done = p.indirect(body, block, args.slice(), loc); }
-    if call is .cross(binding) {
+    if call.target is .some(binding) {
         guard runtime_entry(p, "__jiang_structured_launch") is .some(submit)
             && bindings is .some(info)
             && select_domain(p, body, invoke, submit, binding, helpers, info) is .some(id, selected)

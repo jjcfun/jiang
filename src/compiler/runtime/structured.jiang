@@ -1,6 +1,6 @@
 #doc(module)
     直接任务的固定调度头与唤醒记录随调用方存储。异步等待和完成用一次原子交换交接续体，
-    同步入口通过独立工作组等待，运行期间复用宿主调度器。
+    同步入口直接等待任务状态字，完成方在唤醒后确认不再访问任务。
 #end
 
 alias startup = import "../system/startup.jiang";
@@ -26,7 +26,7 @@ struct State: Copyable {
     // 仅切域调用借用上层任务。上层挂起记录在本次调用完成前始终存活。
     Void* caller!;
     Int phase!;
-    Void* group!;
+    Int acknowledged!;
     Void* discard!;
     External external!;
     Suspension pending!;
@@ -36,6 +36,12 @@ const Int running = 0;
 const Int waiting = 1;
 const Int finished = 2;
 const Int abandoned = 3;
+const Int blocking = 4;
+
+@life()
+atomic.Atomic<Int>& acknowledged(State*! state) {
+    unsafe { state[0].acknowledged$.mut_ptr()$.as(atomic.Atomic<Int>&) }
+}
 
 /// 堆任务的最后一方取得结果与存储。发布放弃后，拥有者不再访问任务。
 Void dispose(State*! state) {
@@ -73,13 +79,11 @@ steps.Step complete(Void* context) {
     _ executor = unsafe { state[0].wake.executor };
     scheduler.complete_task(context);
     domains.release_callback(executor);
-    _ handle = unsafe { state[0].group };
-    if (handle != null) {
-        thread.leave_group(thread.group_from_handle(handle));
-        return stop();
-    }
     _ previous = phase(state).get_and_set(finished);
-    if (previous == abandoned) { dispose(state); }
+    if previous == blocking {
+        thread.wake_word(unsafe { state[0].phase$.mut_ptr() });
+        acknowledged(state).set(1, .release);
+    } else if (previous == abandoned) { dispose(state); }
     else if (previous == waiting) {
         unsafe {
             _ parent = state[0].waiter;
@@ -93,7 +97,6 @@ steps.Step complete(Void* context) {
 Void* prepare(State*! state) {
     unsafe {
         for Int i in 0..19 { state[0].header[i] = 0; }
-        state[0].group = null;
         state[0].caller = null;
         state[0].pending.ticket = 0;
         state[0].phase = running;
@@ -186,12 +189,8 @@ Void launch(State*! state, Void* context, Void* resume, Bool sync, Int domain, V
     else if domain == 2 { domains.materialize_uncached(-1, 0, true) }
     else { domains.materialize_uncached(domain / 2, domain & 1) };
     domains.retain_callback(executor);
-    if (sync || blocking_join) {
-        _ group = thread.create_group();
-        assert(thread.enter_group(group));
-        unsafe { state[0].group = thread.group_handle(group); }
-    }
     unsafe {
+        if sync || blocking_join { state[0].acknowledged = 0; }
         state[0].discard = discard;
         state[0].header[8] = executor$.as(Int);
         _ task = state$.as(Void*);
@@ -205,9 +204,14 @@ Void launch(State*! state, Void* context, Void* resume, Bool sync, Int domain, V
 /// 同步作用域退出时已向全部子任务发出取消。主线程与工作线程在等待期间继续驱动队列。
 @link_symbol("__jiang_structured_join_blocking")
 Void join_blocking(State*! state) {
-    _ group = thread.group_from_handle(unsafe { state[0].group });
-    thread.wait_group(group);
-    thread.destroy_group(group);
+    if !phase(state).compare_and_set(running, blocking) {
+        assert(phase(state).get() == finished);
+        return;
+    }
+    _ address = unsafe { state[0].phase$.mut_ptr() };
+    while phase(state).get() == blocking { thread.wait_word(address, blocking); }
+    // 完成方可能已经发布结果但仍在执行 wake_word，确认后才允许调用方回收原地存储。
+    while acknowledged(state).get(.acquire) == 0 {}
 }
 
 /// 调用方返回到驱动循环后才能发布等待，避免另一线程在恢复入口退出前释放父帧。
@@ -275,15 +279,25 @@ Void cancel(State*! state) {
     scheduler.request_cancel(unsafe { state$.as(Void*) });
 }
 
-@link_symbol("__jiang_structured_active")
-Bool active() {
-    Void* task! = thread.current_task();
+@link_symbol("__jiang_structured_current")
+Void* current() { return thread.current_task(); }
+
+/// 同一次恢复内只缓存任务地址。每个观察点都重新读取取消位，切域后还要检查调用链。
+@link_symbol("__jiang_structured_active_in")
+Bool active_in(Void* task!) {
     while task != null {
-        if (scheduler.cancellation_requested(task)) { return false; }
-        task = unsafe { task$.as(State*)[0].caller };
+        _ state = unsafe { task$.as(State*!) };
+        atomic.Atomic<Int>& flag = unsafe {
+            state[0].header[scheduler.task_cancellation_requested_word]$.mut_ptr()$.as(atomic.Atomic<Int>&)
+        };
+        if flag.get() != 0 { return false; }
+        task = unsafe { state[0].caller };
     }
     true
 }
+
+@link_symbol("__jiang_structured_active")
+Bool active() { return active_in(thread.current_task()); }
 
 /// 第 7、8 号字与调度器的带标签取消目标约定一致。每个任务至多有一个活跃的叶挂起点。
 struct Suspension: Copyable {

@@ -20,19 +20,50 @@ public struct Entry: Copyable {
     public Bool shared;
 }
 
-/// 交付槽和实际交接共用一次决策。切域附加调度头，同域可直接使用父帧的存储。
-public enum Handoff: Copyable {
-    local,
-    cross(ir.Symbol binding),
-    embedded(ir.Type layout, ir.Type storage, ir.Attribute resume),
+/// 切域只增加交接头，父帧能否提供子帧存储由布局和生命周期独立决定。
+public struct Embedded: Copyable {
+    public ir.Type layout;
+    public ir.Type storage;
+    public ir.Attribute resume;
+}
+
+public struct Handoff: Copyable {
+    public ir.Symbol? target = null;
+    public Embedded? frame = null;
 }
 
 /// 以原始实例签名查找已经降级的子调用。间接调用和递归回边保留独立启动入口。
 public struct Plans: Movable {
     public Bool enabled = true;
     map.WyHashMap<ir.Attribute, ir.Attribute> ready! = map.WyHashMap<ir.Attribute, ir.Attribute>();
-    map.WyHashMap<ir.Attribute, Handoff> nested! = map.WyHashMap<ir.Attribute, Handoff>();
+    map.WyHashMap<ir.Attribute, Embedded> nested! = map.WyHashMap<ir.Attribute, Embedded>();
+    map.WyHashMap<ir.Attribute, Bool> bare! = map.WyHashMap<ir.Attribute, Bool>();
     map.WyHashMap<ir.Attribute, Bool> scoped! = map.WyHashMap<ir.Attribute, Bool>();
+
+    // 私有版本仍使用原函数指针类型。只有产生该版本的调用点知道继承的是哪个绑定。
+    map.WyHashMap<ir.Attribute, ir.Symbol> domains! = map.WyHashMap<ir.Attribute, ir.Symbol>();
+    map.WyHashMap<ir.Attribute, Int> variants! = map.WyHashMap<ir.Attribute, Int>();
+
+    /// 无调用的作用域闭包只有启动检查。直接执行时句柄尚未发布，不能收到取消。
+    /// 只简化私有直调副本，队列入口仍要检查启动前的取消请求。
+    public ir.Operation? local_check(
+        Self&! self, ir.Context& ctx, Optimizer& ops, ir.Attribute logical, ir.Body& body, ir.Attribute active
+    ) {
+        if !self.scoped.has(logical) { return null; }
+        ir.Operation? check! = null;
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            _ kind = ctx.prototype(body.name(op));
+            if kind == ops.functions.call_indirect || kind == ops.construct || kind == ops.drop { return null; }
+            if kind != ops.functions.call { continue; }
+            if check != null || body.attrs(op)[0] != active || body.parent_block(op) != body.block(0) { return null; }
+            check = op;
+        }
+        if check != null { self.bare.set(logical, true); }
+        return check;
+    }
+
+    public Bool result_only(self, ir.Attribute logical) { return self.bare.has(logical); }
 
     public Void publish_direct(Self&! self, ir.Attribute logical, ir.Attribute physical) {
         self.ready.set(logical, physical);
@@ -43,9 +74,9 @@ public struct Plans: Movable {
         return target$.get();
     }
 
-    public Handoff storage(self, ir.Attribute signature) {
+    public Embedded? storage(self, ir.Attribute signature) {
         if self.nested.get(signature) is .some(plan) { return plan$.get(); }
-        return .local;
+        return null;
     }
 
     /// 取址入口由执行器启动。可直调的同域正文另行发布，作用域闭包还可以借用父帧。
@@ -55,25 +86,37 @@ public struct Plans: Movable {
         _ scheduled = bound || closure;
         return Entry(framed = suspends || scheduled,
             direct = self.enabled && !suspends && (!scheduled || bound || scoped),
-            shared = self.enabled && (scoped || (suspends && (bound || !scheduled))));
+            shared = self.enabled && (scoped || bound || suspends && !scheduled));
     }
 
-    /// 先处理直接调用，再处理借用父帧的 Task 闭包。游标跨过已检查的块和操作。
-    public (ir.Attribute, Int)? dependency(
-        Self&! self, ir.Context& ctx, Optimizer& ops, ir.Body& body, Int start
+    public execution.Execution domain(self, ir.Context& ctx, ir.Body& body) {
+        _ signature = func.logical(ctx, body.attrs(body.root())[0]);
+        if self.domains.get(signature) is .some(binding) { return .bound(binding$.get()); }
+        return execution.current_execution(ctx, body);
+    }
+
+    public Void scope(Self&! self, ir.Attribute signature) { self.scoped.set(signature, true); }
+
+    /// 仅在调用链还有域选择时派生。每个逻辑函数最多两个绑定版本，间接入口和其他绑定共用原定义。
+    public ir.Attribute? specialize(
+        Self&! self, ir.Context& ctx, Optimizer& ops, ir.Attribute signature, ir.Body& source, ir.Symbol binding
     ) {
-        _ blocks = body.block_count();
-        if start < blocks && ops.child(ctx, body, start) is .some(target, cursor) { return (target, cursor); }
-        _ first = if start <= blocks { 1 } else { start - blocks };
-        for Int i in first..body.operation_count() {
-            _ op = body.operation(i);
-            if ctx.prototype(body.name(op)) == ops.tasks.start && ops.owner_box(ctx, body, op) == null
-                && ops.task_entry(ctx, body, op) is .some(signature) {
-                self.scoped.set(signature, true);
-                return (signature, blocks + i + 1);
-            }
-        }
-        return null;
+        if func.linkage(ctx, signature) != null
+            || !(execution.execution(ctx, func.async_effect(ctx, signature)) is .inherited) { return null; }
+        _ key = func.asynchronous(ctx, binding);
+        _ name = ctx.keyed_symbol(func.symbol(ctx, signature), key);
+        _ inputs! = list.ArrayList<ir.Type>();
+        for Int i in 0..func.arity(ctx, signature) { inputs.add(func.component(ctx, signature, i + 1)$.some()); }
+        _ variant = func.signature(ctx, name, func.component(ctx, signature, 0)$.some(), inputs.slice(),
+            func.requires_unsafe(ctx, signature), contract = func.contract(ctx, signature),
+            asynchronous = func.async_effect(ctx, signature));
+        if self.domains.has(variant) { return variant; }
+        if source.attrs(source.root())[0] != signature || !ops.domain_sensitive(ctx, source) { return null; }
+        Int&! count = self.variants.get_or_insert(signature, 0);
+        if count$.get() >= 2 { return null; }
+        count$.set(count$.get() + 1);
+        self.domains.set(variant, binding);
+        return variant;
     }
 
     /// 调用点与任务共用已发布的存储计划，但跨域调用必须另行交接。
@@ -81,9 +124,11 @@ public struct Plans: Movable {
         self, ir.Context& ctx, func.Ops functions, ir.Body& body, ir.Operation invoke, execution.Execution caller
     ) {
         _ target = execution.call_execution(ctx, body, functions, invoke);
-        if target is .bound(binding) && !execution.local_to(target, caller) { return .cross(binding); }
-        if ctx.prototype(body.name(invoke)) == functions.call { return self.storage(body.attrs(invoke)[0]); }
-        return .local;
+        Embedded? frame = if ctx.prototype(body.name(invoke)) == functions.call {
+            self.storage(body.attrs(invoke)[0])
+        } else { null };
+        ir.Symbol? domain = if execution.local_to(target, caller) { null } else { execution.binding(target) };
+        return Handoff(target = domain, frame = frame);
     }
 
     /// 转换层提供目标上的大小和对齐，方言限制内嵌成本。等长数组避免递归展开整个子树类型。
@@ -94,7 +139,7 @@ public struct Plans: Movable {
         if size > 4096 || alignment > unit_alignment { return; }
         _ count = (size + unit_size - 1) / unit_size;
         _ storage = aggregate.ArrayType(element = unit, length = count).type_of(ctx);
-        self.nested.set(logical, .embedded(layout, storage, resume));
+        self.nested.set(logical, Embedded(layout = layout, storage = storage, resume = resume));
     }
 }
 
@@ -108,6 +153,9 @@ public struct Optimizer: Copyable {
     public place.LocalOps slots;
     public ir.OperationName read;
     public ir.OperationName reborrow;
+    public ir.OperationName construct;
+    public ir.OperationName drop;
+    public ir.OperationName borrow;
     public ir.OperationName take;
     public ir.OperationName alloc;
 
@@ -118,7 +166,7 @@ public struct Optimizer: Copyable {
     }
 
     /// 只识别构造点生成的 FnOnce 方法表，传入的闭包仍间接调用。
-    public ir.Attribute? task_entry(self, ir.Context& ctx, ir.Body& body, ir.Operation op) {
+    ir.Operation? task_address(self, ir.Context& ctx, ir.Body& body, ir.Operation op, Bool unique) {
         _ closure = body.input(op, body.input_count(op) - 1);
         guard body.definition(closure) is .result(pack, _) && ctx.prototype(body.name(pack)) == self.pack
             && body.definition(body.input(pack, 1)) is .result(ptr, _) && ctx.prototype(body.name(ptr)) == self.pointer
@@ -127,12 +175,62 @@ public struct Optimizer: Copyable {
             && body.definition(body.input(slot, 0)) is .result(table, _) && ctx.prototype(body.name(table)) == self.pack
             && body.definition(body.input(table, 0)) is .result(entry, _)
             && ctx.prototype(body.name(entry)) == self.functions.address_of else { return null; }
+        if unique {
+            if execution.only_user(body, entry) != table || execution.only_user(body, table) != slot
+                || execution.only_user(body, ptr) != pack || execution.only_user(body, pack) != op { return null; }
+            // 无捕获闭包用表的地址充当空环境，多出的借用不能被误判为第二个方法表。
+            _ cursor! = body.first_use(body.result(slot));
+            while cursor is .some(index) {
+                _ use = body.use_at(index);
+                if use.user != ptr && ctx.prototype(body.name(use.user)) != self.borrow { return null; }
+                cursor = use.next;
+            }
+        }
+        return entry;
+    }
+
+    public ir.Attribute? task_entry(self, ir.Context& ctx, ir.Body& body, ir.Operation op) {
+        guard self.task_address(ctx, body, op, false) is .some(entry) else { return null; }
         return body.attrs(entry)[0];
     }
 
-    /// 依赖扫描和改写必须用同一套同域判定，递归回边和间接调用不参与直接折叠。
-    public (ir.Attribute, Int)? child(self, ir.Context& ctx, ir.Body& body, Int start) {
-        _ caller = execution.current_execution(ctx, body);
+    public Bool domain_sensitive(self, ir.Context& ctx, ir.Body& body) {
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            _ kind = ctx.prototype(body.name(op));
+            if kind == self.tasks.start || kind == self.functions.call && func.is_async(ctx, body.attrs(op)[0]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// 调度边和直接调用都先准备子函数，跨域时也能取得它的布局。只改写构造点独占的方法表。
+    public (Int, Int, ir.Symbol?, Bool)? dependency(
+        self, ir.Context& ctx, ir.Body& body, Int start, execution.Execution caller, Fn<Bool, ir.Attribute> sync
+    ) {
+        for Int i in start..body.operation_count() {
+            _ op = body.operation(i);
+            _ kind = ctx.prototype(body.name(op));
+            if kind == self.functions.call {
+                _ signature = body.attrs(op)[0];
+                if func.is_async(ctx, signature) {
+                    return (i + 1, i, execution.binding(caller), false);
+                }
+                if body.input_count(op) != 2 || !sync(signature) { continue; }
+            } else if kind != self.tasks.start && kind != self.tasks.detached { continue; }
+            guard self.task_address(ctx, body, op, true) is .some(address) else { continue; }
+            _ domain = execution.task_execution(ctx, body, op);
+            _ binding = execution.binding(if domain is .inherited { caller } else { domain });
+            _ scoped = kind == self.functions.call
+                || kind == self.tasks.start && self.owner_box(ctx, body, op) == null;
+            return (i + 1, address.index, binding, scoped);
+        }
+        return null;
+    }
+
+    /// 递归回边和间接调用不参与直接折叠。
+    (ir.Attribute, Int)? child(self, ir.Context& ctx, ir.Body& body, Int start, execution.Execution caller) {
         for Int i in start..body.block_count() {
             guard body.last(body.block(i)) is .some(edge) && body.name(edge) == self.control.suspend
                 && body.previous(edge) is .some(op) && ctx.prototype(body.name(op)) == self.functions.call
@@ -141,6 +239,12 @@ public struct Optimizer: Copyable {
             return (body.attrs(op)[0], i + 1);
         }
         return null;
+    }
+
+    public ir.Operation? ready_wait(self, ir.Context& ctx, ir.Body& body, ir.Operation op) {
+        guard execution.only_user(body, op) is .some(wait) && ctx.prototype(body.name(wait)) == self.tasks.wait
+            && body.next(wait) is .some(edge) && body.name(edge) == self.control.ready else { return null; }
+        return wait;
     }
 
     /// 同一块内唯一一次移出并等待时，直接传递 SSA 句柄。保留创建和等待之间的用户操作。
@@ -163,7 +267,7 @@ public struct Optimizer: Copyable {
     public async Bool run(
         self, ir.Context& ctx, ir.Body&! body, Plans& plans, Fn<Bool, ir.Symbol> serial
     ) {
-        _ caller = execution.current_execution(ctx, body);
+        _ caller = plans.domain(ctx, body);
         _ local_serial = if caller is .bound(binding) { serial(binding) } else { false };
         return try ir.PassManager.run_on<ir.Body>(ctx, body, view_body, self.functions.func, self.functions.func,
             { [ref self, ctx, plans, caller, local_serial] target =>
@@ -176,7 +280,7 @@ public struct Optimizer: Copyable {
     ) {
         ir.Attribute[0] none = [];
         Int next! = 0;
-        while self.child(ctx, body, next) is .some(signature, cursor) {
+        while self.child(ctx, body, next, caller) is .some(signature, cursor) {
             next = cursor;
             if plans.direct(signature) == null { continue; }
             _ edge = body.last(body.block(cursor - 1))$.some();

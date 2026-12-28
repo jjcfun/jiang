@@ -124,6 +124,13 @@ UInt startup_thread! = UInt(0);
 UInt8* main_queue_storage! = null;
 // 受主队列 mutex 保护；手动 pump 不消耗已提交给系统事件循环的通知。
 Bool main_wake_pending! = false;
+// 只在主线程真正等待时发布地址，主队列入队和任务完成共用队列条件变量。
+Int main_wait_address! = 0;
+
+@life()
+atomic.Atomic<Int>& main_waiter() {
+    unsafe { main_wait_address$.mut_ptr()$.as(atomic.Atomic<Int>&) }
+}
 UInt8* pools! = null;
 UInt8* task_key_storage! = null;
 Bool task_key_ready! = false;
@@ -476,16 +483,49 @@ public Bool pump_main_queue_once() {
 
 public Void wait_word(Int*! pointer, Int expected) {
     atomic.Atomic<Int>& state = unsafe { pointer$.as(atomic.Atomic<Int>&) };
-    Bool main = is_main_thread();
+    if is_main_thread() && main_queue_storage != null {
+        wait_word_on_main(pointer, expected);
+        return;
+    }
     Bool worker = current_worker() != null;
     while (state.get() == expected) {
-        if (main && pump_main_queue_once()) { continue; }
         if (worker && help_pool_job()) { continue; }
-        platform.wait_word_once(pointer, expected, main || worker);
+        platform.wait_word_once(pointer, expected, worker);
+    }
+}
+
+/// 先发布再复查状态，防止完成与登记交错漏掉通知。执行回调时不持锁也不保留登记。
+Void wait_word_on_main(Int*! pointer, Int expected) {
+    atomic.Atomic<Int>& state = unsafe { pointer$.as(atomic.Atomic<Int>&) };
+    _ queue = main_queue_storage;
+    _ mutex = word_pointer(queue, queue_mutex_word);
+    while state.get() == expected {
+        unsafe { c.pthread_mutex_lock(mutex); }
+        _ job = take_queue_head(queue);
+        if job == null {
+            main_waiter().set(unsafe { pointer$.as(Int) });
+            if state.get() == expected {
+                unsafe { c.pthread_cond_wait(word_pointer(queue, queue_condition_word), mutex); }
+            }
+            main_waiter().set(0);
+        }
+        unsafe { c.pthread_mutex_unlock(mutex); }
+        if job != null { run_job(job); }
+    }
+}
+
+Void signal_main_waiter() {
+    _ queue = main_queue_storage;
+    _ lock = word_pointer(queue, queue_mutex_word);
+    unsafe {
+        c.pthread_mutex_lock(lock);
+        c.pthread_cond_signal(word_pointer(queue, queue_condition_word));
+        c.pthread_mutex_unlock(lock);
     }
 }
 
 public Void wake_word(Int*! pointer) {
+    if main_waiter().get() == unsafe { pointer$.as(Int) } { signal_main_waiter(); }
     platform.wake_word(pointer);
 }
 
@@ -917,13 +957,7 @@ Void group_finish(UInt8* group) {
         unsafe { c.pthread_cond_broadcast(condition); }
         if load_word(group, group_main_waiter_word) != 0 {
             store_word(group, group_main_waiter_word, 0);
-            _ queue = main_queue_storage;
-            _ lock = word_pointer(queue, queue_mutex_word);
-            unsafe {
-                c.pthread_mutex_lock(lock);
-                c.pthread_cond_signal(word_pointer(queue, queue_condition_word));
-                c.pthread_mutex_unlock(lock);
-            }
+            signal_main_waiter();
         }
     }
     unsafe { c.pthread_mutex_unlock(mutex); }
