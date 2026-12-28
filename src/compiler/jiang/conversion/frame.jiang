@@ -249,7 +249,7 @@ ir.Type task_layout(convert.Context& p, ir.Attribute prepare, ir.Type result) {
 ir.Value initial_step(
     convert.Context& p, ir.Body&! body, ir.Block block, ir.Value closure, jiang.captures.Interface abi,
     ir.Value slot, ir.Value state, ir.Attribute prepare, ir.Value environment, ir.Location loc,
-    coroutines.Embedded? plan
+    coroutines.Embedded? plan, ir.Value? embedded
 ) {
     _ ctx = p.ctx$.ref();
     _ result = func.component(ctx, abi.pointer, 0)$.some();
@@ -264,9 +264,9 @@ ir.Value initial_step(
         _ layout = frame.layout;
         _ t = frame.storage;
         _ entry = frame.resume;
-        // 多个子任务可能同时存活，每个启动点各自持有一份固定位置。
+        // 堆任务将子帧与闭包一同分配。作用域任务在父帧中各自占用固定位置。
         ir.Value[0] none = [];
-        _ storage = body.result(body.append(ctx, block, p.uninitialized(t, true), none[..], loc));
+        _ storage = embedded ?? body.result(body.append(ctx, block, p.uninitialized(t, true), none[..], loc));
         _ raw = p.unary(body, block, p.memory.pointer, storage, p.pointer_type(t, true), loc);
         _ ptr = p.unary(body, block, p.memory.view, raw, p.pointer_type(layout, true), loc);
         ir.Value[2] args = [caller, environment];
@@ -313,9 +313,9 @@ ir.Value discard_entry(
 }
 
 /// 一次性闭包的捕获随任务迁移。无捕获闭包借用的函数表也可能位于创建者栈上。
-(ir.Value, ir.Value)? heap_storage(
+(ir.Value, ir.Value, ir.Value?)? heap_storage(
     convert.Context& p, ir.Body&! body, ir.Block block, ir.Value closure, ir.Type layout,
-    jiang.captures.Interface abi, ir.Location loc
+    jiang.captures.Interface abi, ir.Location loc, coroutines.Embedded? plan
 ) {
     _ ctx = p.ctx$.ref();
     guard body.definition(closure) is .result(pack, _) && body.input_count(pack) == 2
@@ -324,8 +324,13 @@ ir.Value discard_entry(
         else { return null; }
     _ slot = body.input(loan, 0);
     _ t = p.element(body.type_of(slot))$.some();
-    ir.Type[2] fields = [layout, t];
-    _ full = aggregate.tuple(ctx, fields[..]);
+    _ full = if plan is .some(frame) {
+        ir.Type[3] fields = [layout, t, frame.storage];
+        aggregate.tuple(ctx, fields[..])
+    } else {
+        ir.Type[2] fields = [layout, t];
+        aggregate.tuple(ctx, fields[..])
+    };
     _ one = p.constant(body, block, p.word, 1, loc);
     _ ptr = p.unary(body, block, p.memory.buffer_alloc, one, p.pointer_type(full, true), loc);
     _ zero = p.constant(body, block, p.word, 0, loc);
@@ -336,7 +341,8 @@ ir.Value discard_entry(
     body.append(ctx, block, p.store(body.type_of(dest), t), args[..], loc);
     _ shared = p.unary(body, block, p.borrow, dest, p.loan(t, false), loc);
     _ env = p.unary(body, block, p.retype, shared, abi.environment, loc);
-    return (p.field_address(body, block, storage, 0, loc), env);
+    ir.Value? embedded = if plan == null { null } else { p.field_address(body, block, storage, 2, loc) };
+    return (p.field_address(body, block, storage, 0, loc), env, embedded);
 }
 
 /// 父任务取消时交付值可能含拥有句柄。补降级任务扫描后才生成的清理。
@@ -367,7 +373,7 @@ Bool consume_local(
 Bool launch(
     convert.Context& p, ir.Body&! body, ir.Operation op, ir.Attribute prepare, ir.Attribute submit, Bool sync,
     jiang.applications.Bindings& bindings, list.ArrayList<ir.Body>&! helpers, list.ArrayList<ir.Operation>&! removed,
-    ir.Operation? box = null, Plans&? scoped = null
+    ir.Operation? box = null, Plans&? available = null
 ) {
     _ ctx = p.ctx$.ref();
     _ loc = body.location(op);
@@ -385,23 +391,29 @@ Bool launch(
     _ discard! = p.null_pointer(body, block, raw, loc);
     _ env! = p.extract(body, block, closure, 0, loc);
     _ ops = p.coroutine_ops();
+    _ entry = ops.task_entry(ctx, body, op);
+    _ local = ctx.prototype(body.name(op)) == p.tasks.start_local;
     // 无上下文的作用域闭包在构造点写结果，等到原 await 位置才消费并检查父任务。
-    if ctx.prototype(body.name(op)) == p.tasks.start_local && scoped is .some(plans)
-        && ops.task_entry(ctx, body, op) is .some(signature) && plans.result_only(signature)
-        && ops.ready_wait(ctx, body, op) is .some(wait) {
+    if local && available is .some(plans) && entry is .some(signature)
+        && plans.result_only(signature) && ops.ready_wait(ctx, body, op) is .some(wait) {
         _ slot = body.result(body.append(ctx, block, p.uninitialized(p.optional(result), true), none[..], loc));
         ir.Value[2] call = [direct_caller(p, body, block, result, slot, loc), env];
         runtime_call(p, body, block, plans.direct(signature)$.some(), call[..], loc);
         body.append_suffix(block, tail);
         return consume_local(p, body, wait, slot, bindings, removed);
     }
+    coroutines.Embedded? plan = if !local && available is .some(plans) && entry is .some(signature) {
+        plans.storage(signature)
+    } else { null };
+    ir.Value? embedded! = null;
     ir.Value storage!;
     _ detached = ctx.prototype(body.name(op)) == p.tasks.detached;
     if (detached || box != null) {
-        guard heap_storage(p, body, block, closure, layout, abi, loc) is .some(base, environment)
+        guard heap_storage(p, body, block, closure, layout, abi, loc, plan) is .some(base, environment, frame)
             else { return false; }
         storage = base;
         env = environment;
+        embedded = frame;
         discard = discard_entry(p, body, op, layout, raw, helpers, bindings);
     } else {
         storage = body.result(body.append(ctx, block, p.uninitialized(layout, true), none[..], loc));
@@ -409,28 +421,24 @@ Bool launch(
     _ header = p.field_address(body, block, storage, 0, loc);
     _ slot = p.field_address(body, block, storage, 1, loc);
     _ state = p.unary(body, block, p.memory.pointer, header, func.component(ctx, prepare, 1)$.some(), loc);
-    coroutines.Embedded? plan! = null;
-    if scoped is .some(plans) && ops.task_entry(ctx, body, op) is .some(signature) {
-        if ctx.prototype(body.name(op)) == p.tasks.start_local {
-            guard plans.direct(signature) is .some(direct) else { return false; }
-            guard runtime_entry(p, "__jiang_structured_enter_local") is .some(enter)
-                && runtime_entry(p, "__jiang_structured_leave_local") is .some(leave) else { return false; }
-            ir.Value[1] init_args = [state];
-            _ parent = runtime_call(p, body, block, enter, init_args[..], loc);
-            ir.Value[2] call = [direct_caller(p, body, block, result, slot, loc), env];
-            runtime_call(p, body, block, direct, call[..], loc);
-            ir.Value[2] finish = [state, parent];
-            runtime_call(p, body, block, leave, finish[..], loc);
-            _ value = p.unary(body, block, p.memory.pointer, storage, p.pointer_type(layout, true), loc);
-            body.append_suffix(block, tail);
-            if ops.ready_wait(ctx, body, op) is .some(wait) {
-                return consume_local(p, body, wait, slot, bindings, removed);
-            }
-            return body.replace_uses(body.result(op), value);
+    if local && available is .some(plans) && entry is .some(signature) {
+        guard plans.direct(signature) is .some(direct) else { return false; }
+        guard runtime_entry(p, "__jiang_structured_enter_local") is .some(enter)
+            && runtime_entry(p, "__jiang_structured_leave_local") is .some(leave) else { return false; }
+        ir.Value[1] init_args = [state];
+        _ parent = runtime_call(p, body, block, enter, init_args[..], loc);
+        ir.Value[2] call = [direct_caller(p, body, block, result, slot, loc), env];
+        runtime_call(p, body, block, direct, call[..], loc);
+        ir.Value[2] finish = [state, parent];
+        runtime_call(p, body, block, leave, finish[..], loc);
+        _ value = p.unary(body, block, p.memory.pointer, storage, p.pointer_type(layout, true), loc);
+        body.append_suffix(block, tail);
+        if ops.ready_wait(ctx, body, op) is .some(wait) {
+            return consume_local(p, body, wait, slot, bindings, removed);
         }
-        plan = plans.storage(signature);
+        return body.replace_uses(body.result(op), value);
     }
-    _ first = initial_step(p, body, block, closure, abi, slot, state, prepare, env, loc, plan);
+    _ first = initial_step(p, body, block, closure, abi, slot, state, prepare, env, loc, plan, embedded);
     _ context = p.extract(body, block, first, 0, loc);
     _ resume = p.extract(body, block, first, 1, loc);
     _ flag = p.constant(body, block, p.flag, if sync { 1 } else { 0 }, loc);
@@ -801,7 +809,7 @@ public Bool bind_tasks(
             _ blocking = if body.next(op) is .some(edge) { body.name(edge) != p.control.suspend } else { true };
             // sync 在返回前等待闭包结束，与作用域任务一样可以内嵌子帧。
             if !launch(p, body, op, prepare$.some(), submit$.some(), blocking, bindings, helpers,
-                removed$.mut_ref(), scoped = plans) { return false; }
+                removed$.mut_ref(), available = plans) { return false; }
             if (blocking) { continue; }
         } else if (kind == p.tasks.join) {
             guard runtime_entry(p, "__jiang_structured_join_blocking") is .some(join) else { return false; }
@@ -822,14 +830,15 @@ public Bool bind_tasks(
             if (!bind_cancel(p, body, op)) { return false; }
         } else if (kind == p.tasks.detached) {
             guard runtime_entry(p, "__jiang_structured_prepare_detached") is .some(entry) else { return false; }
-            if !launch(p, body, op, entry, submit$.some(), false, bindings, helpers, removed$.mut_ref()) {
+            if !launch(p, body, op, entry, submit$.some(), false, bindings, helpers, removed$.mut_ref(),
+                available = plans) {
                 return false;
             }
         } else {
             _ box = p.coroutine_ops().owner_box(ctx, body, op);
-            Plans&? scoped = if !sync_scope && box == null && plans.enabled { plans } else { null };
+            Plans&? available = if (!sync_scope || box != null) && plans.enabled { plans } else { null };
             if !launch(p, body, op, prepare$.some(), submit$.some(), false, bindings, helpers,
-                removed$.mut_ref(), box, scoped) {
+                removed$.mut_ref(), box, available) {
                 return false;
             }
             if box is .some(alloc) { removed.add(alloc); }

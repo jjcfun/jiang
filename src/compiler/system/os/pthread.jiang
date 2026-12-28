@@ -5,6 +5,7 @@
 import build;
 alias atomic = import "../../core/atomic.jiang";
 alias cpu = import "../cpu.jiang";
+alias clock = import "../time.jiang";
 // 线程池注册锁、线程键和主队列的生命周期由 hosted 入口统一管理。
 alias startup = import "../startup.jiang";
 alias c = if (build.target.os == .macos) {
@@ -126,6 +127,9 @@ UInt8* main_queue_storage! = null;
 Bool main_wake_pending! = false;
 // 只在主线程真正等待时发布地址，主队列入队和任务完成共用队列条件变量。
 Int main_wait_address! = 0;
+// 只有相邻回调在 50 微秒内完成才尝试短暂轮询。首个回调和低频事件直接返回阻塞路径。
+const UInt64 main_burst_ns = 50000;
+const Int main_poll_limit = 2048;
 
 @life()
 atomic.Atomic<Int>& main_waiter() {
@@ -313,7 +317,7 @@ public Void destroy_queue(Queue queue, Bool concurrent) {
 }
 
 Bool queue_has_work(UInt8* queue) {
-    return load_word(queue, queue_head_word) != 0 || load_word(queue, queue_active_word) != 0;
+    return queue_head(queue).get(.relaxed) != 0 || load_word(queue, queue_active_word) != 0;
 }
 
 Bool queue_is_current(UInt8* queue) {
@@ -430,7 +434,7 @@ Bool submit_job(UInt8* job, Group group, Queue queue) {
     unsafe { c.pthread_mutex_lock(mutex); }
     Bool accepted = load_word(storage, queue_shutdown_word) == 0;
     if (accepted) {
-        Bool empty = load_word(storage, queue_head_word) == 0;
+        Bool empty = queue_head(storage).get(.relaxed) == 0;
         append_job(storage, job);
         if (empty && (load_word(storage, queue_kind_word) == queue_concurrent
                 || load_word(storage, queue_active_word) == 0)) {
@@ -467,7 +471,7 @@ public Void wait_group(Group group) {
     UInt8* mutex = word_pointer(storage, group_mutex_word);
     UInt8* condition = word_pointer(storage, group_condition_word);
     unsafe { c.pthread_mutex_lock(mutex); }
-    while (load_word(storage, group_pending_word) > 0) {
+    while (group_pending(storage).get() > 0) {
         unsafe { c.pthread_cond_wait(condition, mutex); }
     }
     unsafe { c.pthread_mutex_unlock(mutex); }
@@ -499,6 +503,7 @@ Void wait_word_on_main(Int*! pointer, Int expected) {
     atomic.Atomic<Int>& state = unsafe { pointer$.as(atomic.Atomic<Int>&) };
     _ queue = main_queue_storage;
     _ mutex = word_pointer(queue, queue_mutex_word);
+    UInt64 last! = 0;
     while state.get() == expected {
         unsafe { c.pthread_mutex_lock(mutex); }
         _ job = take_queue_head(queue);
@@ -510,7 +515,16 @@ Void wait_word_on_main(Int*! pointer, Int expected) {
             main_waiter().set(0);
         }
         unsafe { c.pthread_mutex_unlock(mutex); }
-        if job != null { run_job(job); }
+        if job == null { continue; }
+        run_job(job);
+        _ now = clock.monotonic_time_ns();
+        _ burst = last != 0 && now >= last && now - last < main_burst_ns;
+        last = now;
+        if !burst { continue; }
+        // 这里只看提示。任务内容、FIFO 和等待登记始终由队列锁保护。
+        for Int i in 0..main_poll_limit {
+            if queue_head(queue).get(.relaxed) != 0 || state.get(.relaxed) != expected { break; }
+        }
     }
 }
 
@@ -725,7 +739,7 @@ Bool run_next_pool_job(UInt8* pool, UInt8* worker, Bool wait) {
     if (load_word(pool, pool_head_word) == 0) { store_word(pool, pool_tail_word, 0); }
     UInt8* job = take_queue_head(queue);
     store_word(queue, queue_active_word, load_word(queue, queue_active_word) + 1);
-    if (load_word(queue, queue_kind_word) == queue_concurrent && load_word(queue, queue_head_word) != 0) {
+    if (load_word(queue, queue_kind_word) == queue_concurrent && queue_head(queue).get(.relaxed) != 0) {
         append_ready_queue(pool, queue);
     }
     wake_pool_worker(pool);
@@ -772,17 +786,17 @@ UInt8* run_pool_job(UInt8* pool, UInt8* queue, UInt8* job, UInt8* worker, Int bu
     UInt8* mutex = word_pointer(pool, pool_mutex_word);
     unsafe { c.pthread_mutex_lock(mutex); }
     if (budget > 0 && load_word(queue, queue_kind_word) == queue_serial
-        && load_word(queue, queue_head_word) != 0) {
+        && queue_head(queue).get(.relaxed) != 0) {
         UInt8* next = take_queue_head(queue);
         unsafe { c.pthread_mutex_unlock(mutex); }
         return next;
     }
     Int running = load_word(queue, queue_active_word) - 1;
     store_word(queue, queue_active_word, running);
-    if (load_word(queue, queue_kind_word) == queue_serial && load_word(queue, queue_head_word) != 0) {
+    if (load_word(queue, queue_kind_word) == queue_serial && queue_head(queue).get(.relaxed) != 0) {
         append_ready_queue(pool, queue);
     }
-    Bool finished = running == 0 && load_word(queue, queue_head_word) == 0;
+    Bool finished = running == 0 && queue_head(queue).get(.relaxed) == 0;
     Bool destroy = finished && load_word(queue, queue_self_destroy_word) != 0;
     if (finished && load_word(queue, queue_shutdown_word) != 0) {
         unsafe { c.pthread_cond_broadcast(word_pointer(pool, pool_done_condition_word)); }
@@ -875,11 +889,16 @@ UInt8* take_serial_job(UInt8* queue, Bool finish_wake) {
     return job;
 }
 
+@life()
+atomic.Atomic<Int>& queue_head(UInt8* queue) {
+    unsafe { storage_word(queue, queue_head_word)$.as(atomic.Atomic<Int>&) }
+}
+
 UInt8* take_queue_head(UInt8* queue) {
-    UInt8* job = unsafe { load_word(queue, queue_head_word)$.as(UInt8*) };
+    UInt8* job = unsafe { queue_head(queue).get(.relaxed)$.as(UInt8*) };
     if (job == null) { return null; }
     Int next = load_word(job, job_next_word);
-    store_word(queue, queue_head_word, next);
+    queue_head(queue).set(next, .relaxed);
     if (next == 0) { store_word(queue, queue_tail_word, 0); }
     return job;
 }
@@ -895,7 +914,7 @@ Void destroy_queue_storage(UInt8* queue) {
 Bool enqueue_main_job(UInt8* queue, UInt8* job) {
     UInt8* mutex = word_pointer(queue, queue_mutex_word);
     unsafe { c.pthread_mutex_lock(mutex); }
-    Bool empty = load_word(queue, queue_head_word) == 0;
+    Bool empty = queue_head(queue).get(.relaxed) == 0;
     append_job(queue, job);
     // 系统事件循环的通知可以合并，同步等待的主线程每次从空队列转为有工作时都需要唤醒。
     if empty { unsafe { c.pthread_cond_signal(word_pointer(queue, queue_condition_word)); } }
@@ -908,7 +927,7 @@ Bool enqueue_main_job(UInt8* queue, UInt8* job) {
 Void append_job(UInt8* queue, UInt8* job) {
     UInt8* tail = word_pointer(queue, queue_tail_word);
     if (tail == null) {
-        store_word(queue, queue_head_word, unsafe { job$.as(Int) });
+        queue_head(queue).set(unsafe { job$.as(Int) }, .relaxed);
     } else {
         store_word(tail, job_next_word, unsafe { job$.as(Int) });
     }
@@ -940,21 +959,32 @@ Void run_job(UInt8* job) {
     group_finish(group);
 }
 
+@life()
+atomic.Atomic<Int>& group_pending(UInt8* group) {
+    unsafe { storage_word(group, group_pending_word)$.as(atomic.Atomic<Int>&) }
+}
+
 Void group_add(UInt8* group) {
-    UInt8* mutex = word_pointer(group, group_mutex_word);
-    unsafe { c.pthread_mutex_lock(mutex); }
-    store_word(group, group_pending_word, load_word(group, group_pending_word) + 1);
-    unsafe { c.pthread_mutex_unlock(mutex); }
+    _ count = group_pending(group);
+    _ n! = count.get();
+    while !count.compare_and_set(n, n + 1) { n = count.get(); }
 }
 
 Void group_finish(UInt8* group) {
-    UInt8* mutex = word_pointer(group, group_mutex_word);
-    UInt8* condition = word_pointer(group, group_condition_word);
+    // 连续交接时下一项已入组，归还当前引用不必唤醒任何等待者。
+    _ count = group_pending(group);
+    _ n! = count.get();
+    while n > 1 {
+        if count.compare_and_set(n, n - 1) { return; }
+        n = count.get();
+    }
+    // 最后一次离组须在锁内发布零值。等待者一旦返回即可销毁条件变量和组存储。
+    _ mutex = word_pointer(group, group_mutex_word);
     unsafe { c.pthread_mutex_lock(mutex); }
-    Int pending = load_word(group, group_pending_word) - 1;
-    store_word(group, group_pending_word, pending);
-    if (pending == 0) {
-        unsafe { c.pthread_cond_broadcast(condition); }
+    n = count.get();
+    while !count.compare_and_set(n, n - 1) { n = count.get(); }
+    if n == 1 {
+        unsafe { c.pthread_cond_broadcast(word_pointer(group, group_condition_word)); }
         if load_word(group, group_main_waiter_word) != 0 {
             store_word(group, group_main_waiter_word, 0);
             signal_main_waiter();
@@ -970,7 +1000,7 @@ Void wait_group_on_main(UInt8* group) {
     _ mutex = word_pointer(group, group_mutex_word);
     _ lock = word_pointer(queue, queue_mutex_word);
     unsafe { c.pthread_mutex_lock(mutex); }
-    while load_word(group, group_pending_word) > 0 {
+    while group_pending(group).get() > 0 {
         unsafe { c.pthread_mutex_lock(lock); }
         _ job = take_queue_head(queue);
         if job == null { store_word(group, group_main_waiter_word, 1); }
@@ -988,7 +1018,7 @@ Void wait_group_cooperatively(UInt8* group) {
         if (help_pool_job()) { continue; }
         UInt8* mutex = word_pointer(group, group_mutex_word);
         unsafe { c.pthread_mutex_lock(mutex); }
-        if (load_word(group, group_pending_word) > 0) {
+        if (group_pending(group).get() > 0) {
             condition_wait_once(word_pointer(group, group_condition_word), mutex);
         }
         unsafe { c.pthread_mutex_unlock(mutex); }
@@ -1009,7 +1039,7 @@ Void condition_wait_once(UInt8* condition, UInt8* mutex) {
 Bool group_has_pending(UInt8* group) {
     UInt8* mutex = word_pointer(group, group_mutex_word);
     unsafe { c.pthread_mutex_lock(mutex); }
-    Bool pending = load_word(group, group_pending_word) > 0;
+    Bool pending = group_pending(group).get() > 0;
     unsafe { c.pthread_mutex_unlock(mutex); }
     return pending;
 }
