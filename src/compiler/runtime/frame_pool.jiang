@@ -1,0 +1,141 @@
+#doc(module)
+    独立协程帧从静态执行域借用存储，按帧头记录的来源归还。
+    串行域内使用本地链表，并发访问和跨域归还使用共享原子栈。
+#end
+
+alias atomic = import "../core/atomic.jiang";
+alias thread = import "../system/thread.jiang";
+
+const Int class_count = 8;
+const Int class_limit = 32;
+const Int min_size = 64;
+
+/// 借出时首字指向池或原始分配，空闲时复用为链表指针。
+struct Header: Copyable {
+    UInt8* source!;
+    Int marker!;
+}
+
+struct Bucket: Copyable {
+    UInt8* head!;
+    Int reserved!;
+}
+
+/// 每档至多 32 块，八档合计至多 510 KiB。执行器销毁前必须归还所有借出的帧。
+public struct Pool: Copyable {
+    Void* serial!;
+    Bucket[class_count] buckets!;
+    thread.AtomicStackArray shared!;
+}
+
+public Void initialize(Pool*! pool, Void* serial) {
+    _ shared = thread.create_atomic_stack_array(class_count);
+    assert(thread.atomic_stack_array_valid(shared));
+    unsafe {
+        pool[0].serial = serial;
+        pool[0].shared = shared;
+        for Int i in 0..class_count {
+            pool[0].buckets[i] = Bucket(head = null, reserved = 0);
+        }
+    }
+}
+
+Bool local(Pool*! pool) {
+    _ identity = unsafe { pool[0].serial };
+    return identity != null && (thread.has_queue_identity(identity) || thread.has_thread_identity(identity));
+}
+
+UInt8* pop(Pool*! pool, Int index, Bool use_local) {
+    if use_local {
+        _ block = unsafe { pool[0].buckets[index].head };
+        if block != null {
+            unsafe { pool[0].buckets[index].head = block$.as(Header*)[0].source; }
+            return block;
+        }
+    }
+    return thread.atomic_stack_pop(unsafe { pool[0].shared }, index);
+}
+
+/// 仅在未命中时预留新块。已借出和在两条空闲链上的块共用同一份配额。
+Bool reserve(Pool*! pool, Int index) {
+    atomic.Atomic<Int>& count = unsafe { pool[0].buckets[index].reserved$.mut_ptr()$.as(atomic.Atomic<Int>&) };
+    while true {
+        _ used = count.get();
+        if used >= class_limit { return false; }
+        if count.compare_and_set(used, used + 1) { return true; }
+    }
+    return false;
+}
+
+Void* payload(UInt8* block, UInt8* source, Int marker) {
+    unsafe {
+        block$.as(Header*!)[0] = Header(source = source, marker = marker);
+        return (block$.as(Int) + Header$.size())$.as(Void*);
+    }
+}
+
+Void* uncached(Int size, Int alignment) {
+    _ padding = if alignment > 16 { alignment - 1 } else { 0 };
+    _ allocation = thread.allocate_storage(size + Header$.size() + padding);
+    assert(allocation != null);
+    Int start! = unsafe { allocation$.as(Int) };
+    if padding != 0 {
+        _ remainder = (start + Header$.size()) % alignment;
+        if remainder != 0 { start += alignment - remainder; }
+    }
+    return payload(unsafe { start$.as(UInt8*) }, allocation, -1);
+}
+
+public Void* allocate(Pool*! pool, Int size, Int alignment) {
+    if pool == null || alignment > 16 { return uncached(size, alignment); }
+    _ required = size + Header$.size();
+    Int capacity! = min_size;
+    Int index! = 0;
+    while capacity < required {
+        index += 1;
+        if index == class_count { return uncached(size, alignment); }
+        capacity *= 2;
+    }
+    _ use_local = local(pool);
+    UInt8* block! = pop(pool, index, use_local);
+    if block == null {
+        if !reserve(pool, index) { return uncached(size, alignment); }
+        block = thread.allocate_storage(capacity);
+        assert(block != null);
+    }
+    _ marker = if use_local { index } else { index + class_count };
+    return payload(block, unsafe { pool$.as(UInt8*) }, marker);
+}
+
+@link_symbol("__jiang_structured_frame_free")
+public Void release(Void* frame) {
+    if frame == null { return; }
+    _ block = unsafe { (frame$.as(Int) - Header$.size())$.as(UInt8*) };
+    _ header = unsafe { block$.as(Header*!) };
+    _ source = unsafe { header[0].source };
+    _ marker = unsafe { header[0].marker };
+    if marker < 0 {
+        thread.deallocate_storage(source);
+        return;
+    }
+    _ pool = unsafe { source$.as(Pool*!) };
+    if marker < class_count && local(pool) {
+        unsafe {
+            header[0].source = pool[0].buckets[marker].head;
+            pool[0].buckets[marker].head = block;
+        }
+        return;
+    }
+    thread.atomic_stack_push(unsafe { pool[0].shared }, marker % class_count, block);
+}
+
+public Void destroy(Pool*! pool) {
+    for Int i in 0..class_count {
+        UInt8* block! = pop(pool, i, true);
+        while block != null {
+            thread.deallocate_storage(block);
+            block = pop(pool, i, true);
+        }
+    }
+    thread.destroy_atomic_stack_array(unsafe { pool[0].shared });
+}
