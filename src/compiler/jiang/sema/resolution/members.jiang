@@ -428,7 +428,7 @@ public struct DeclarationGraph: Movable, Sendable {
 
     /// 先定位全部旧操作。开始改名后不再按名字查找，避免交换名字时命中临时的重名项。
     public Bool revise_signatures(
-        Self&! self, ir.Context& ctx, headers.Change[]& changes, map.WyHashMap<Int, Bool>& removed
+        Self&! self, ir.Context& ctx, headers.Change[]& changes, map.WyHashMap<Int, Bool>& removed, Bool reset
     ) {
         _ slots! = list.ArrayList<(ir.Operation, Int)>();
         for Int i in 0..changes.length {
@@ -443,7 +443,7 @@ public struct DeclarationGraph: Movable, Sendable {
         }
         for slot in slots.slice() {
             _ change = changes[slot[1]];
-            if (change.signature) { self.reset_signature(ctx, slot[0], change.next); }
+            if (reset && change.signature) { self.reset_signature(ctx, slot[0], change.next); }
             else { self.relocate(ctx, slot[0], change.next); }
         }
         return true;
@@ -1015,21 +1015,20 @@ public struct Resolution: Movable, Sendable {
     }
 
     /// 只撤回已决定重算的独立调用。等值复核中的定义仍保留原有来源。
-    public Bool withdraw_calls(self, ir.Context& ctx, ir.Symbol[]& sources, Bool constraints) {
+    public Bool withdraw_edits(self, ir.Context& ctx, ir.Symbol[]& sources, Bool constraints) {
         return self.with_declarations<Bool>({ [ctx, sources, constraints] data =>
             _ removed! = map.WyHashMap<Int, Bool>();
+            for source in sources { removed.set(source.index, true); }
+            Bool shared! = false;
             for source in sources {
-                if (!data.defaults.replaceable(source) || data.defaults.has_callers(source)) { return false; }
-                removed.set(source.index, true);
+                if (data.defaults.replaceable(source)) { continue; }
+                if (!data.defaults.covered(source, removed$.ref())) { return false; }
+                shared = true;
             }
-            if (constraints) {
+            if (constraints || shared) {
                 // 调用与它引入的实例选择一起撤回，共用一次索引重建。
-                data.withdraw(ctx, removed$.ref(), selections = data.call_count() != 0);
-            } else {
-                // 直接值实参不参与判环和借用传播，无需重建约束索引。
-                assert(!data.defaults.withdraw(ctx, data.graph.body$.mut_ref(), data.vacant_fact,
-                    sources, removed$.ref(), data.vacant$.mut_ref()));
-            }
+                data.withdraw(ctx, removed$.ref(), selections = constraints && data.call_count() != 0);
+            } else { data.withdraw_defaults(ctx, sources, removed$.ref()); }
             true
         });
     }
@@ -1064,17 +1063,25 @@ public struct Resolution: Movable, Sendable {
 
     public Int default_revision(self) { return self.with_declarations<Int>({ data => data.default_revision }); }
 
-    /// 编辑轮已汇合。按整批新边检查，忽略所有待替换调用方的旧出边。
-    /// 成环时不安装候选边。
     public Bool replace_defaults(
         self, ir.Context& ctx, ir.Symbol[]& owners, calls.PendingDefault[]& edges, ir.Symbol[]& rechecked,
         FnOnce<Bool, calls.DefaultReview&> review
+    ) {
+        _ empty! = list.ArrayList<checks.Definition>();
+        return self.replace_definitions(ctx, owners, edges, rechecked, empty$.mut_ref(), review);
+    }
+
+    /// 先在图锁外按本轮新边复核。通过后一次写入调用点、默认值和各定义的约束。
+    public Bool replace_definitions(
+        self, ir.Context& ctx, ir.Symbol[]& owners, calls.PendingDefault[]& edges, ir.Symbol[]& rechecked,
+        list.ArrayList<checks.Definition>&! pending, FnOnce<Bool, calls.DefaultReview&> review
     ) {
         _ replaced! = map.WyHashMap<Int, Bool>();
         for owner in owners { replaced.set(owner.index, true); }
         Bool borrowed! = false;
         for edge in edges {
             if (!replaced.has(edge.use.caller.index)) { return false; }
+            if edge.origin is .some(origin) && !replaced.has(origin.index) { return false; }
             if (edge.use.borrowed) { borrowed = true; }
         }
         // 只有编辑项替换出边。证明变化影响的未改正文沿用原边，须同时复核自身和它的调用方。
@@ -1105,13 +1112,26 @@ public struct Resolution: Movable, Sendable {
             }) { return false; }
             if (!plan.users.empty() && !review(plan$.ref())) { return false; }
         }
-        return self.with_declarations<Bool>({ [ctx, owners, edges, version, ref replaced] data =>
-            if (version != data.default_revision) { return false; }
-            if (data.defaults.withdraw(ctx, data.graph.body$.mut_ref(), data.vacant_fact,
-                owners, replaced, data.vacant$.mut_ref())) {
-                data.default_revision += 1;
+        _ sites! = list.ArrayList<dispatch.Site>();
+        for ref task in pending.slice() {
+            _ source = task.source();
+            if (!replaced.has(source.index) || !task.defaults.empty()) { return false; }
+            for site in task.sites.slice() {
+                if (site.source() != source) { return false; }
+                sites.add(site);
             }
-            for edge in edges { data.append_default(ctx, edge.use, edge.site); }
+        }
+        return self.with_declarations<Bool>({ [ctx, owners, edges, version, pending, ref sites, ref replaced] data =>
+            // record_calls 先检查整批冲突。写入开始后只剩不会失败的索引更新。
+            if (version != data.default_revision || data.record_calls(ctx, sites.slice()) != null) { return false; }
+            data.withdraw_defaults(ctx, owners, replaced);
+            for edge in edges { data.append_default(ctx, edge.use, edge.site, edge.origin); }
+            for Int i in 0..pending.len() {
+                checks.Definition&! task = pending.mut_ref_at(i);
+                _ source = task.source();
+                data.publish_checks(ctx, task.batch$.mut_ref(), source);
+                task.sites.clear();
+            }
             true
         });
     }
@@ -1306,6 +1326,13 @@ public struct Declarations: Movable, Sendable {
     public dispatch.Site call_site(self, ir.Context& ctx, Int index) {
         _ op = self.sites.get(index);
         return dispatch.Site.decode(ctx, self.graph.body.attrs(op), self.graph.body.location(op))$.some();
+    }
+
+    Void withdraw_defaults(
+        Self&! self, ir.Context& ctx, ir.Symbol[]& owners, map.WyHashMap<Int, Bool>& removed
+    ) {
+        if self.defaults.withdraw(ctx, self.graph.body$.mut_ref(), self.vacant_fact,
+            owners, removed, self.vacant$.mut_ref()) { self.default_revision += 1; }
     }
 
     public Bool record_default(Self&! self, ir.Context& ctx, calls.DefaultUse use, ir.Location loc) {
