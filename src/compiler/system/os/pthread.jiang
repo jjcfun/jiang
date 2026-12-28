@@ -467,7 +467,7 @@ public Void wait_group(Group group) {
     UInt8* mutex = word_pointer(storage, group_mutex_word);
     UInt8* condition = word_pointer(storage, group_condition_word);
     unsafe { c.pthread_mutex_lock(mutex); }
-    while (group_pending(storage).get() > 0) {
+    while arm_group(storage) {
         unsafe { c.pthread_cond_wait(condition, mutex); }
     }
     unsafe { c.pthread_mutex_unlock(mutex); }
@@ -475,6 +475,8 @@ public Void wait_group(Group group) {
 
 public Bool pump_main_queue_once() {
     if (!is_main_thread() || main_queue_storage == null) { return false; }
+    // 空队列只作提示。真正阻塞前仍会在锁内检查并登记。
+    if queue_head(main_queue_storage).get(.relaxed) == 0 { return false; }
     UInt8* job = take_serial_job(main_queue_storage, false);
     if (job == null) { return false; }
     run_job(job);
@@ -961,26 +963,41 @@ atomic.Atomic<Int>& group_pending(UInt8* group) {
     unsafe { storage_word(group, group_pending_word)$.as(atomic.Atomic<Int>&) }
 }
 
+// 高位计数，最低位表示本轮已有等待者。等待登记和最后一次离组竞争同一个原子字。
+const Int group_unit = 2;
+const Int group_waiter = 1;
+
 Void group_add(UInt8* group) {
     _ count = group_pending(group);
     _ n! = count.get();
-    while !count.compare_and_set(n, n + 1) { n = count.get(); }
+    while !count.compare_and_set(n, n + group_unit) { n = count.get(); }
+}
+
+/// 持组锁时调用。登记成功后，最后一个工作项必须在组锁内通知并归零。
+Bool arm_group(UInt8* group) {
+    _ count = group_pending(group);
+    while true {
+        _ n = count.get();
+        if n == 0 { return false; }
+        if (n & group_waiter) != 0 || count.compare_and_set(n, n | group_waiter) { return true; }
+    }
+    return false;
 }
 
 Void group_finish(UInt8* group) {
-    // 连续交接时下一项已入组，归还当前引用不必唤醒任何等待者。
     _ count = group_pending(group);
+    _ last = group_unit | group_waiter;
     _ n! = count.get();
-    while n > 1 {
-        if count.compare_and_set(n, n - 1) { return; }
+    while n != last {
+        // 无等待者时直接归零。发布后调用方可能销毁组，不能再访问它。
+        if count.compare_and_set(n, n - group_unit) { return; }
         n = count.get();
     }
-    // 最后一次离组须在锁内发布零值。等待者一旦返回即可销毁条件变量和组存储。
     _ mutex = word_pointer(group, group_mutex_word);
     unsafe { c.pthread_mutex_lock(mutex); }
-    n = count.get();
-    while !count.compare_and_set(n, n - 1) { n = count.get(); }
-    if n == 1 {
+    // 取得锁之前可能有新工作入组，仍需保留等待标记。
+    while !count.compare_and_set(n, if n == last { 0 } else { n - group_unit }) { n = count.get(); }
+    if n == last {
         unsafe { c.pthread_cond_broadcast(word_pointer(group, group_condition_word)); }
         if main_waiter().get() == unsafe { group$.as(Int) } { signal_main_waiter(); }
     }
@@ -991,7 +1008,7 @@ Void group_finish(UInt8* group) {
 Void wait_group_on_main(UInt8* group) {
     _ mutex = word_pointer(group, group_mutex_word);
     unsafe { c.pthread_mutex_lock(mutex); }
-    while group_pending(group).get() > 0 {
+    while arm_group(group) {
         _ job = take_or_arm_main(unsafe { group$.as(Int) });
         unsafe { c.pthread_mutex_unlock(mutex); }
         if job == null { park_main(true); } else { run_job(job); }
@@ -1005,7 +1022,7 @@ Void wait_group_cooperatively(UInt8* group) {
         if (help_pool_job()) { continue; }
         UInt8* mutex = word_pointer(group, group_mutex_word);
         unsafe { c.pthread_mutex_lock(mutex); }
-        if (group_pending(group).get() > 0) {
+        if arm_group(group) {
             condition_wait_once(word_pointer(group, group_condition_word), mutex);
         }
         unsafe { c.pthread_mutex_unlock(mutex); }
