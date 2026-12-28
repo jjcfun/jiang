@@ -31,7 +31,7 @@ alias platform = if (build.target.os == .macos) {
 const Int pthread_storage_size = 64;
 const Int queue_word_count = 12;
 const Int pool_word_count = 14;
-const Int group_word_count = 3;
+const Int group_word_count = 4;
 const Int job_word_count = 6;
 
 const Int queue_kind_word = 0;
@@ -71,6 +71,7 @@ const Int active_parent_word = 1;
 const Int group_mutex_word = 0;
 const Int group_condition_word = 1;
 const Int group_pending_word = 2;
+const Int group_main_waiter_word = 3;
 
 const Int job_group_word = 0;
 const Int job_queue_word = 1;
@@ -447,7 +448,11 @@ public Void leave_group(Group group) {
 
 public Void wait_group(Group group) {
     if (group.handle == null) { return; }
-    if (is_main_thread() || current_worker() != null) {
+    if (is_main_thread()) {
+        wait_group_on_main(group_storage(group));
+        return;
+    }
+    if (current_worker() != null) {
         wait_group_cooperatively(group_storage(group));
         return;
     }
@@ -850,7 +855,10 @@ Void destroy_queue_storage(UInt8* queue) {
 Bool enqueue_main_job(UInt8* queue, UInt8* job) {
     UInt8* mutex = word_pointer(queue, queue_mutex_word);
     unsafe { c.pthread_mutex_lock(mutex); }
+    Bool empty = load_word(queue, queue_head_word) == 0;
     append_job(queue, job);
+    // 系统事件循环的通知可以合并，同步等待的主线程每次从空队列转为有工作时都需要唤醒。
+    if empty { unsafe { c.pthread_cond_signal(word_pointer(queue, queue_condition_word)); } }
     Bool wake = !main_wake_pending;
     main_wake_pending = true;
     unsafe { c.pthread_mutex_unlock(mutex); }
@@ -905,13 +913,44 @@ Void group_finish(UInt8* group) {
     unsafe { c.pthread_mutex_lock(mutex); }
     Int pending = load_word(group, group_pending_word) - 1;
     store_word(group, group_pending_word, pending);
-    if (pending == 0) { unsafe { c.pthread_cond_broadcast(condition); } }
+    if (pending == 0) {
+        unsafe { c.pthread_cond_broadcast(condition); }
+        if load_word(group, group_main_waiter_word) != 0 {
+            store_word(group, group_main_waiter_word, 0);
+            _ queue = main_queue_storage;
+            _ lock = word_pointer(queue, queue_mutex_word);
+            unsafe {
+                c.pthread_mutex_lock(lock);
+                c.pthread_cond_signal(word_pointer(queue, queue_condition_word));
+                c.pthread_mutex_unlock(lock);
+            }
+        }
+    }
+    unsafe { c.pthread_mutex_unlock(mutex); }
+}
+
+/// 入队和组完成都通知主队列。先锁组再锁队列，在释放组锁前登记等待，防止检查后漏唤醒。
+/// 回调在两把锁外运行，允许回调再次进入同步等待。
+Void wait_group_on_main(UInt8* group) {
+    _ queue = main_queue_storage;
+    _ mutex = word_pointer(group, group_mutex_word);
+    _ lock = word_pointer(queue, queue_mutex_word);
+    unsafe { c.pthread_mutex_lock(mutex); }
+    while load_word(group, group_pending_word) > 0 {
+        unsafe { c.pthread_mutex_lock(lock); }
+        _ job = take_queue_head(queue);
+        if job == null { store_word(group, group_main_waiter_word, 1); }
+        unsafe { c.pthread_mutex_unlock(mutex); }
+        if job == null { unsafe { c.pthread_cond_wait(word_pointer(queue, queue_condition_word), lock); } }
+        unsafe { c.pthread_mutex_unlock(lock); }
+        if job != null { run_job(job); }
+        unsafe { c.pthread_mutex_lock(mutex); }
+    }
     unsafe { c.pthread_mutex_unlock(mutex); }
 }
 
 Void wait_group_cooperatively(UInt8* group) {
     while (group_has_pending(group)) {
-        if (is_main_thread() && pump_main_queue_once()) { continue; }
         if (help_pool_job()) { continue; }
         UInt8* mutex = word_pointer(group, group_mutex_word);
         unsafe { c.pthread_mutex_lock(mutex); }

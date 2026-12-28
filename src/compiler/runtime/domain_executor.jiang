@@ -35,7 +35,8 @@ const Int executor_owned_word = executor_serial_tail_word + 1;
 const Int executor_ref_count_word = executor_owned_word + 1;
 const Int executor_materialized_word = executor_ref_count_word + 1;
 const Int executor_owner_mutex_word = executor_materialized_word + 1;
-const Int executor_word_count = executor_owner_mutex_word + 1;
+const Int executor_binding_word = executor_owner_mutex_word + 1;
+const Int executor_word_count = executor_binding_word + 1;
 const Int frame_header_size = 16;
 const Int frame_pool_min_size = 64;
 const Int custom_job_group_word = 0;
@@ -57,7 +58,8 @@ public struct InlineTarget: Copyable {
 thread.Mutex executors_mutex! = thread.Mutex(null);
 thread.Group executor_reclamation_group! = thread.Group(null);
 thread.Queue executor_reclamation_queue! = thread.Queue(null);
-UInt8* executor_binding_ids! = null;
+// 只缓存活到运行库关闭的静态执行器。槽冲突时检查完整绑定，再回到加锁查找。
+Int[16] static_cache! = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 UInt8* executor_handles! = null;
 Int executor_count! = 0;
 Int executor_capacity! = 0;
@@ -107,17 +109,17 @@ public Void* materialize(
 }
 
 public Void* materialize_uncached(Int binding_id, Int domain_kind, Bool main = false) {
-    thread.lock(executors_mutex);
-    Void* executor = find_or_add_executor(
-        binding_id, domain_kind, if main { main_thread_executor } else { normal_thread_executor }, null, null
-    );
-    thread.unlock(executors_mutex);
-    return executor;
+    return resolve_static(binding_id, domain_kind, null, null, main);
 }
 
-public Void* resolve_static(Int binding, Int kind, Void* descriptor, Void* config) {
+public Void* resolve_static(Int binding, Int kind, Void* descriptor, Void* config, Bool main = false) {
+    _ slot = unsafe { static_cache[binding & 15]$.mut_ptr()$.as(atomic.Atomic<Int>&) };
+    _ cached = unsafe { slot.get(.acquire)$.as(Void*) };
+    if cached != null && load_executor_word(cached, executor_binding_word) == binding { return cached; }
     thread.lock(executors_mutex);
-    _ result = find_or_add_executor(binding, kind, normal_thread_executor, descriptor, config);
+    _ mode = if main { main_thread_executor } else { normal_thread_executor };
+    _ result = find_or_add_executor(binding, kind, mode, descriptor, config);
+    slot.set(unsafe { result$.as(Int) }, .release);
     thread.unlock(executors_mutex);
     return result;
 }
@@ -515,6 +517,20 @@ public Void leave(Void* executor, Void* previous_context) {
 
 // serial executor 的本地热路径使用无原子 freelist；跨 executor 和 concurrent executor
 // 通过 system.thread 提供的 ABA-safe 原子栈复用。超大或高对齐 frame 才回退到系统 allocator。
+/// 独立帧可能比创建它的运行时域活得更久，只向静态域借用。
+public Void* borrow_frame(Void* executor, Int size, Int alignment) {
+    if executor != null && executor_is_owned(executor) { return allocate_uncached_frame(size, alignment); }
+    return allocate_coroutine_frame(executor, size, alignment);
+}
+
+@link_symbol("__jiang_structured_frame_free")
+Void return_frame(Void* frame) {
+    _ header = frame_header(unsafe { frame$.as(UInt8*) });
+    Void* executor = if load_storage_word(header, 1) < 0 { null }
+        else { unsafe { load_storage_word(header, 0)$.as(Void*) } };
+    deallocate_coroutine_frame(executor, frame);
+}
+
 @link_symbol("__jiang_runtime_coroutine_frame_alloc")
 public Void* allocate_coroutine_frame(Void* executor, Int size, Int alignment) {
     Int class_index = frame_pool_class(size, alignment);
@@ -532,6 +548,8 @@ public Void* allocate_coroutine_frame(Void* executor, Int size, Int alignment) {
     }
     Int marker! = class_index + frame_pool_class_count;
     if (local) { marker = class_index; }
+    // 空闲时首字是链表指针，借出时记录来源，允许在另一执行器上归还。
+    store_storage_word(block, 0, unsafe { executor$.as(Int) });
     store_storage_word(block, 1, marker);
     return frame_payload(block);
 }
@@ -565,9 +583,8 @@ Void* find_or_add_executor(
 ) {
     Int index! = 0;
     while (index < executor_count) {
-        if (load_storage_word(executor_binding_ids, index) == binding_id) {
-            return load_executor_handle(index);
-        }
+        _ executor = load_executor_handle(index);
+        if load_executor_word(executor, executor_binding_word) == binding_id { return executor; }
         index = index + 1;
     }
     return add_executor(
@@ -588,7 +605,7 @@ Void* add_executor(
     );
     UInt8* storage = unsafe { executor$.as(UInt8*) };
     Int index = executor_count;
-    store_storage_word(executor_binding_ids, index, binding_id);
+    store_storage_word(storage, executor_binding_word, binding_id);
     store_storage_word(executor_handles, index, unsafe { storage$.as(Int) });
     executor_count = index + 1;
     return executor;
@@ -847,7 +864,6 @@ Void ensure_executor_capacity() {
     if (executor_count < executor_capacity) { return; }
     Int capacity! = executor_capacity * 2;
     if (capacity == 0) { capacity = 8; }
-    executor_binding_ids = resize_storage(executor_binding_ids, capacity * Int$.size());
     executor_handles = resize_storage(executor_handles, capacity * Void*$.size());
     executor_capacity = capacity;
 }
@@ -993,15 +1009,14 @@ Int*! storage_word(UInt8* storage, Int index) {
 }
 
 Void free_executors() {
+    for Int i in 0..static_cache.length { static_cache[i] = 0; }
     Int index! = 0;
     while (index < executor_count) {
         Void* executor = load_executor_handle(index);
         destroy_executor(executor);
         index = index + 1;
     }
-    free_storage(executor_binding_ids);
     free_storage(executor_handles);
-    executor_binding_ids = null;
     executor_handles = null;
     executor_count = 0;
     executor_capacity = 0;
