@@ -108,8 +108,6 @@ public struct AtomicStackArray: Copyable {
 }
 
 UInt8* atomic_mutex! = null;
-UInt8* queue_identity_key_storage! = null;
-Bool queue_identity_ready! = false;
 UInt8* thread_identity_key_storage! = null;
 Bool thread_identity_ready! = false;
 UInt startup_thread! = UInt(0);
@@ -142,14 +140,6 @@ public Bool supported() {
     if (atomic_mutex == null) {
         atomic_mutex = create_pthread_mutex();
     }
-    if (queue_identity_key_storage == null) {
-        queue_identity_key_storage = zeroed_storage(c.PthreadKey$.size());
-    }
-    if (!queue_identity_ready && queue_identity_key_storage != null) {
-        queue_identity_ready = unsafe {
-            pthread_key_create(queue_identity_key_storage$.as(c.PthreadKey*), null) == 0
-        };
-    }
     if (thread_identity_key_storage == null) {
         thread_identity_key_storage = zeroed_storage(c.PthreadKey$.size());
     }
@@ -168,7 +158,7 @@ public Bool supported() {
             pthread_key_create(worker_key_storage$.as(c.PthreadKey*), null) == 0
         };
     }
-    return atomic_mutex != null && queue_identity_ready && thread_identity_ready && task_key_ready && worker_key_ready;
+    return atomic_mutex != null && thread_identity_ready && task_key_ready && worker_key_ready;
 }
 
 public Bool initialize_main_thread() {
@@ -306,7 +296,7 @@ public Void destroy_queue(Queue queue, Bool concurrent) {
 }
 
 Bool queue_has_work(UInt8* queue) {
-    return queue_head(queue).get(.relaxed) != 0 || load_word(queue, queue_active_word) != 0;
+    return load_word(queue, queue_head_word) != 0 || load_word(queue, queue_active_word) != 0;
 }
 
 Bool queue_is_current(UInt8* queue) {
@@ -328,15 +318,18 @@ public Void set_queue_identity(Queue queue, Void* identity) {
     store_word(queue_storage(queue), queue_identity_word, unsafe { identity$.as(Int) });
 }
 
+/// 协作等待时只有栈顶队列拥有当前执行权。外层队列仅用于判断是否需要延迟销毁。
 public Bool has_queue_identity(Void* identity) {
-    if (!queue_identity_ready || identity == null) { return false; }
-    if (main_queue_storage != null && is_main_thread()) {
-        Void* main_identity = unsafe {
-            load_word(main_queue_storage, queue_identity_word)$.as(Void*)
-        };
-        if (identity == main_identity) { return true; }
+    if identity == null { return false; }
+    _ worker = current_worker();
+    if worker != null {
+        _ active = word_pointer(worker, worker_active_word);
+        if active == null { return false; }
+        _ queue = word_pointer(active, active_queue_word);
+        return load_word(queue, queue_identity_word) == unsafe { identity$.as(Int) };
     }
-    return unsafe { pthread_getspecific(queue_identity_key()) == identity };
+    return main_queue_storage != null && is_main_thread()
+        && load_word(main_queue_storage, queue_identity_word) == unsafe { identity$.as(Int) };
 }
 
 public Void* enter_thread_identity(Void* identity) {
@@ -425,8 +418,7 @@ Bool submit_job(UInt8* job, Group group, Queue queue, Void* context, Void* callb
     unsafe { c.pthread_mutex_lock(mutex); }
     Bool accepted = load_word(storage, queue_shutdown_word) == 0;
     if (accepted) {
-        Bool empty = queue_head(storage).get(.relaxed) == 0;
-        append_job(storage, job);
+        Bool empty = append_job(storage, job);
         if (empty && (load_word(storage, queue_kind_word) == queue_concurrent
                 || load_word(storage, queue_active_word) == 0)) {
             append_ready_queue(pool, storage);
@@ -471,7 +463,7 @@ public Void wait_group(Group group) {
 public Bool pump_main_queue_once() {
     if (!is_main_thread() || main_queue_storage == null) { return false; }
     // 空队列只作提示。真正阻塞前仍会在锁内检查并登记。
-    if queue_head(main_queue_storage).get(.relaxed) == 0 { return false; }
+    if main_queue_head().get(.relaxed) == 0 { return false; }
     UInt8* job = take_serial_job(main_queue_storage, false);
     if (job == null) { return false; }
     run_job(job);
@@ -514,7 +506,6 @@ Void park_main(Bool wait) {
 
 Void wait_word_on_main(Int*! pointer, Int expected) {
     atomic.Atomic<Int>& state = unsafe { pointer$.as(atomic.Atomic<Int>&) };
-    _ queue = main_queue_storage;
     UInt64 last! = 0;
     while state.get() == expected {
         _ job = take_or_arm_main(unsafe { pointer$.as(Int) });
@@ -530,7 +521,7 @@ Void wait_word_on_main(Int*! pointer, Int expected) {
         if !burst { continue; }
         // 这里只看提示。任务内容、FIFO 和等待登记始终由队列锁保护。
         for Int i in 0..main_poll_limit {
-            if queue_head(queue).get(.relaxed) != 0 || state.get(.relaxed) != expected { break; }
+            if main_queue_head().get(.relaxed) != 0 || state.get(.relaxed) != expected { break; }
         }
     }
 }
@@ -564,12 +555,6 @@ public Void shutdown() {
     startup_thread = UInt(0);
     destroy_pthread_mutex(atomic_mutex);
     atomic_mutex = null;
-    if (queue_identity_ready) {
-        unsafe { pthread_key_delete(queue_identity_key()); }
-    }
-    deallocate_storage(queue_identity_key_storage);
-    queue_identity_key_storage = null;
-    queue_identity_ready = false;
     if (thread_identity_ready) {
         unsafe { pthread_key_delete(thread_identity_key()); }
     }
@@ -735,7 +720,7 @@ Bool run_next_pool_job(UInt8* pool, UInt8* worker, Bool wait) {
     if (load_word(pool, pool_head_word) == 0) { store_word(pool, pool_tail_word, 0); }
     UInt8* job = take_queue_head(queue);
     store_word(queue, queue_active_word, load_word(queue, queue_active_word) + 1);
-    if (load_word(queue, queue_kind_word) == queue_concurrent && queue_head(queue).get(.relaxed) != 0) {
+    if (load_word(queue, queue_kind_word) == queue_concurrent && load_word(queue, queue_head_word) != 0) {
         append_ready_queue(pool, queue);
     }
     wake_pool_worker(pool);
@@ -781,18 +766,17 @@ UInt8* run_pool_job(UInt8* pool, UInt8* queue, UInt8* job, UInt8* worker, Int bu
     store_word(worker, worker_active_word, active[1]);
     UInt8* mutex = word_pointer(pool, pool_mutex_word);
     unsafe { c.pthread_mutex_lock(mutex); }
-    if (budget > 0 && load_word(queue, queue_kind_word) == queue_serial
-        && queue_head(queue).get(.relaxed) != 0) {
+    _ pending = load_word(queue, queue_head_word) != 0;
+    _ serial_ready = pending && load_word(queue, queue_kind_word) == queue_serial;
+    if (budget > 0 && serial_ready) {
         UInt8* next = take_queue_head(queue);
         unsafe { c.pthread_mutex_unlock(mutex); }
         return next;
     }
     Int running = load_word(queue, queue_active_word) - 1;
     store_word(queue, queue_active_word, running);
-    if (load_word(queue, queue_kind_word) == queue_serial && queue_head(queue).get(.relaxed) != 0) {
-        append_ready_queue(pool, queue);
-    }
-    Bool finished = running == 0 && queue_head(queue).get(.relaxed) == 0;
+    if (serial_ready) { append_ready_queue(pool, queue); }
+    Bool finished = running == 0 && !pending;
     Bool destroy = finished && load_word(queue, queue_self_destroy_word) != 0;
     if (finished && load_word(queue, queue_shutdown_word) != 0) {
         unsafe { c.pthread_cond_broadcast(word_pointer(pool, pool_done_condition_word)); }
@@ -885,16 +869,24 @@ UInt8* take_serial_job(UInt8* queue, Bool finish_wake) {
     return job;
 }
 
+/// 只有主队列允许在锁外探测队头。池队列的链表始终由池锁保护。
 @life()
-atomic.Atomic<Int>& queue_head(UInt8* queue) {
-    unsafe { storage_word(queue, queue_head_word)$.as(atomic.Atomic<Int>&) }
+atomic.Atomic<Int>& main_queue_head() {
+    unsafe { storage_word(main_queue_storage, queue_head_word)$.as(atomic.Atomic<Int>&) }
+}
+
+Void set_queue_head(UInt8* queue, Int address) {
+    if queue == main_queue_storage { main_queue_head().set(address, .relaxed); }
+    else { store_word(queue, queue_head_word, address); }
 }
 
 UInt8* take_queue_head(UInt8* queue) {
-    UInt8* job = unsafe { queue_head(queue).get(.relaxed)$.as(UInt8*) };
+    _ head = if queue == main_queue_storage { main_queue_head().get(.relaxed) }
+        else { load_word(queue, queue_head_word) };
+    UInt8* job = unsafe { head$.as(UInt8*) };
     if (job == null) { return null; }
     Int next = unsafe { job$.as(jobs.Storage*)[0].next$.as(Int) };
-    queue_head(queue).set(next, .relaxed);
+    set_queue_head(queue, next);
     if (next == 0) { store_word(queue, queue_tail_word, 0); }
     return job;
 }
@@ -909,8 +901,7 @@ Void destroy_queue_storage(UInt8* queue) {
 Bool enqueue_main_job(UInt8* queue, UInt8* job) {
     UInt8* mutex = word_pointer(queue, queue_mutex_word);
     unsafe { c.pthread_mutex_lock(mutex); }
-    Bool empty = queue_head(queue).get(.relaxed) == 0;
-    append_job(queue, job);
+    Bool empty = append_job(queue, job);
     Bool wake = !main_wake_pending;
     main_wake_pending = true;
     unsafe { c.pthread_mutex_unlock(mutex); }
@@ -918,25 +909,22 @@ Bool enqueue_main_job(UInt8* queue, UInt8* job) {
     return wake;
 }
 
-Void append_job(UInt8* queue, UInt8* job) {
+/// 在队列锁内追加，返回本次是否从空队列变为非空。
+Bool append_job(UInt8* queue, UInt8* job) {
     UInt8* tail = word_pointer(queue, queue_tail_word);
     if (tail == null) {
-        queue_head(queue).set(unsafe { job$.as(Int) }, .relaxed);
+        set_queue_head(queue, unsafe { job$.as(Int) });
     } else {
         unsafe { tail$.as(jobs.Storage*!)[0].next = job; }
     }
     store_word(queue, queue_tail_word, unsafe { job$.as(Int) });
+    return tail == null;
 }
 
 Void run_job(UInt8* job) {
     _ item = unsafe { job$.as(jobs.Storage*)[0] };
-    _ queue = unsafe { item.target$.as(UInt8*) };
-    Void* identity = unsafe { load_word(queue, queue_identity_word)$.as(Void*) };
-    Void* previous = unsafe { pthread_getspecific(queue_identity_key()) };
-    unsafe { pthread_setspecific(queue_identity_key(), identity); }
     _ invoke = item.callback;
     invoke(item.context);
-    unsafe { pthread_setspecific(queue_identity_key(), previous); }
     if item.owned { deallocate_storage(job); }
     group_finish(unsafe { item.group$.as(UInt8*) });
 }
@@ -1043,11 +1031,6 @@ UInt8* zeroed_storage(Int size) {
     UInt8* storage = allocate_storage(size);
     if (storage != null) { unsafe { c.memset(storage, 0, size); } }
     return storage;
-}
-
-c.PthreadKey queue_identity_key() {
-    c.PthreadKey* key = unsafe { queue_identity_key_storage$.as(c.PthreadKey*) };
-    return unsafe { key$.get() };
 }
 
 c.PthreadKey task_key() {
