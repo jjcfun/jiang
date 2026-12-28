@@ -1217,7 +1217,7 @@ IR Framework
     定义展开规则        提供操作身份
 ```
 
-最后由 `ConversionTarget` 匹配规则，调用 [Body.rewrite](../../src/compiler/ir/body.jiang#L1204) 完成实际的 IR 改写。
+最后由 `ConversionTarget` 匹配规则，调用 [Body.rewrite](../../src/compiler/ir/body.jiang#L1164) 完成实际的 IR 改写。
 
 ---
 
@@ -1409,14 +1409,20 @@ Value %0
 
 注意，虽然只有一个乘法操作使用 `%0`，但它使用了两次，所以有两个 Use。
 
-Jiang 在同一个 Body 里用局部下标记录定义和使用。下面是简化后的[内部存储](../../src/compiler/ir/body.jiang#L58)。
+每个 [Body](../../src/compiler/ir/body.jiang#L104) 独占一份 [UseDef](../../src/compiler/ir/use_def.jiang)。
+Body 记录值的定义和每个操作的输入范围。UseDef 按值编号保存链头，负责维护使用边。两者共用局部下标。
 
 ```jiang
 struct ValueData {
     Type value_type;
     Int producer;
     Int position;
-    Int first_use;
+}
+
+struct UseDef {
+    ArrayList<Int> heads;
+    ArrayList<UseData> edges;
+    Int unused;
 }
 
 struct UseData {
@@ -1427,13 +1433,14 @@ struct UseData {
 }
 ```
 
-每个 Value 都维护一条使用者双向链表，链尾和空链用 `-1` 表示。
+从 `heads[value.index]` 可以找到这个值的第一条使用边。使用边组成双向链表，空链和链的两端用 `-1` 表示。
 `producer` 非负时指向定义结果的操作，负数 `-1 - block` 表示块参数。
 `position` 记录它是第几个结果或参数。
 
-同一个操作的输入边连续存放。[use_at](../../src/compiler/ir/body.jiang#L747) 读取一条边时，
+同一个操作的输入边连续存放，操作用 `OperandRange` 保存起点和数量。[use_at](../../src/compiler/ir/body.jiang#L737) 读取一条边时，
 用边下标减去操作的输入起点，得到它是第几个操作数，再给操作和值补上所属 Body 的身份。
-改变操作数数量时，Body 可能整理整张边表。继续遍历前要调用 `first_use` 重新取得链头。
+改变操作数数量时，UseDef 可能整理整张边表，Body 同步更新各操作的输入起点。
+继续遍历前要调用 `first_use` 重新取得链头。
 
 ### 4. 重写后，引用怎么自动更新？
 
@@ -1473,7 +1480,7 @@ return %1
 
 整个过程无需扫描全部 IR。
 
-具体实现见 [Body.replace_uses](../../src/compiler/ir/body.jiang#L923)。
+具体实现见 [Body.replace_uses](../../src/compiler/ir/body.jiang#L887)。
 
 ### 5. 还有一种更简单的重写方式
 
@@ -2103,7 +2110,7 @@ struct Body {
     ArrayList<RegionData> regions;
     ArrayList<BlockData> blocks;
     ArrayList<ValueData> values;
-    ArrayList<UseData> edges;
+    UseDef uses;
 }
 ```
 
@@ -2145,7 +2152,7 @@ Uses              Uses              Uses
 
 但从逻辑上看，它们依然组成一棵完整的 IR 树，可以统一遍历、打印和验证。
 
-这就是 Jiang 当前采用的设计，见 [body.jiang](../../src/compiler/ir/body.jiang#L113)。
+这就是 Jiang 当前采用的设计，见 [body.jiang](../../src/compiler/ir/body.jiang#L104)。
 
 ### 3. 它如何帮助并行编译？
 

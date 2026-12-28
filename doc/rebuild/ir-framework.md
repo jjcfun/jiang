@@ -102,6 +102,9 @@ flowchart TD
 同一块不混放局部操作和独立子根，也不承担符号表索引。子 Body 内可继续使用普通区域和块。
 独立 Body 封闭自身的 SSA 和控制流。跨声明引用通过符号或显式接口表达。
 
+Body 在操作记录中保存输入范围，独占的 [UseDef](../../src/compiler/ir/use_def.jiang) 管理边表和每个值的使用链头。
+UseDef 只处理局部编号。Body 检查句柄归属和类型，并在边表整理时更新输入范围。
+
 - `operation_count` 和局部句柄只覆盖当前 Body。`visit_block` 枚举直接子项，
   `walk` 从根前序访问，每次交付所属 Body 和操作。打印和验证遵循同一包含关系。
 - `PassManager.select` 按首步输入选择独立根，跳过正文内部同名的局部操作。
