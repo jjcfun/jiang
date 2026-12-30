@@ -2,10 +2,9 @@
 # 独立验证前端边界。完整语言回归仍由 test_rebuild.sh 负责。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export BOOTSTRAP_RELEASE_VERSION="${BOOTSTRAP_RELEASE_VERSION:-0.7.0-bootstrap}"
-export BOOTSTRAP_BIN="${BOOTSTRAP_BIN:-$PWD/build/rebuild-0.7/bootstrap/bin/jiangc.next}"
 BUILD_DIR="${BUILD_DIR:-$PWD/build}"
 export JIANGC="${JIANGC:-$BUILD_DIR/bin/jiangc.next}"
+[[ "$JIANGC" = /* ]] || JIANGC="$PWD/$JIANGC"
 export TEST_WORK_ROOT="$BUILD_DIR/direct"
 mkdir -p "$TEST_WORK_ROOT"
 work="$(mktemp -d "$TEST_WORK_ROOT/frontend.XXXXXX")"
@@ -16,12 +15,9 @@ if [ "$(uname -s)" = Darwin ]; then jiang_ensure_build_helper; fi
 check_isolated_frontend() (
   isolated="$work/isolated"
   mkdir "$isolated"
-  tar -cf - package.jiang src/std src/lang/{doc/scan,package/convert}.jiang \
-    src/compiler/{jiangc,core,source,diagnostic,build/sdk,driver/cli,source/store}.jiang \
-    src/compiler/diagnostic/{reporter,source_map}.jiang \
-    src/compiler/{core,dialect,ir,lexical,pipeline,runtime,support,system} | tar -xf - -C "$isolated"
+  tar -cf - package.jiang src/compiler src/std src/lang | tar -xf - -C "$isolated"
   cd "$isolated"
-  "$BOOTSTRAP_BIN" --check src/compiler/jiangc.jiang
+  "$JIANGC" --check src/compiler/jiangc.jiang
 )
 
 if [ "${TEST_JOBS:-}" = 1 ]; then
@@ -29,7 +25,7 @@ if [ "${TEST_JOBS:-}" = 1 ]; then
 else
   check_isolated_frontend &
   isolation_pid=$!
-  # 用例提前失败时也等待种子退出，保证返回后可以安全开始下一批构建。
+  # 用例提前失败时也等待隔离检查退出，保证返回后可以安全开始下一批构建。
   trap 'wait "$isolation_pid" || true' EXIT
 fi
 

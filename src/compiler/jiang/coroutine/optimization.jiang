@@ -36,6 +36,8 @@ public struct Embedded: Copyable {
     public ir.Type layout;
     public ir.Type storage;
     public ir.Attribute resume;
+    public Int size;
+    public Int alignment;
 }
 
 public struct Handoff: Copyable {
@@ -69,7 +71,18 @@ struct FunctionPlan: Copyable {
     Embedded? frame! = null;
 }
 
+/// 只保留当前根实际采用的判断。未发布的递归目标也会产生一次否定读取。
+public enum Decision: Copyable {
+    direct(ir.Attribute callee, ir.Attribute? target),
+    entry(execution.Execution domain, Int suspensions, Entry plan),
+    handoff(ir.Attribute? callee, execution.Execution target, Handoff call),
+    task(ir.Attribute? callee, execution.Execution domain, TaskStart start),
+    layout(ir.Type layout, ir.Attribute resume, Int size, Int alignment),
+}
+
 public struct Plans: Movable {
+    public Bool recording = false;
+    public list.ArrayList<Decision> decisions! = list.ArrayList<Decision>();
     public Bool enabled = true;
     map.WyHashMap<ir.Attribute, FunctionPlan> functions! = map.WyHashMap<ir.Attribute, FunctionPlan>();
 
@@ -86,6 +99,12 @@ public struct Plans: Movable {
     public ir.Attribute? direct(self, ir.Attribute signature) {
         guard self.functions.get(signature) is .some(plan) else { return null; }
         return plan.direct;
+    }
+
+    Bool can_call(Self&! self, ir.Attribute signature) {
+        _ target = self.direct(signature);
+        if self.recording { self.decisions.add(.direct(signature, target)); }
+        return target != null;
     }
 
     public Embedded? storage(self, ir.Attribute signature) {
@@ -122,14 +141,17 @@ public struct Plans: Movable {
 
     /// 调用点与任务共用已发布的存储计划，但跨域调用必须另行交接。
     public Handoff select(
-        self, ir.Context& ctx, func.Ops functions, ir.Body& body, ir.Operation invoke, execution.Execution caller
+        Self&! self, ir.Context& ctx, func.Ops functions, ir.Body& body, ir.Operation invoke, execution.Execution caller
     ) {
         _ target = execution.call_execution(ctx, body, functions, invoke);
-        Embedded? frame = if ctx.prototype(body.name(invoke)) == functions.call {
-            self.storage(body.attrs(invoke)[0])
+        ir.Attribute? callee = if ctx.prototype(body.name(invoke)) == functions.call {
+            body.attrs(invoke)[0]
         } else { null };
+        Embedded? frame = if callee is .some(signature) { self.storage(signature) } else { null };
         ir.Symbol? domain = if execution.local_to(target, caller) { null } else { execution.binding(target) };
-        return Handoff(target = domain, frame = frame);
+        _ call = Handoff(target = domain, frame = frame);
+        if self.recording { self.decisions.add(.handoff(callee, target, call)); }
+        return call;
     }
 
     /// 转换层提供目标上的大小和对齐，方言限制内嵌成本。等长数组避免递归展开整个子树类型。
@@ -137,11 +159,12 @@ public struct Plans: Movable {
         Self&! self, ir.Context& ctx, ir.Attribute logical, ir.Type layout, ir.Attribute resume,
         Int size, Int alignment, ir.Type unit, Int unit_size, Int unit_alignment
     ) {
+        if self.recording { self.decisions.add(.layout(layout, resume, size, alignment)); }
         if size > 4096 || alignment > unit_alignment { return; }
         _ count = (size + unit_size - 1) / unit_size;
         _ storage = aggregate.ArrayType(element = unit, length = count).type_of(ctx);
         FunctionPlan&! plan = self.update(logical);
-        plan.frame = Embedded(layout = layout, storage = storage, resume = resume);
+        plan.frame = Embedded(layout = layout, storage = storage, resume = resume, size = size, alignment = alignment);
     }
 }
 
@@ -186,7 +209,7 @@ public struct Optimizer: Copyable {
 
     /// 先在最终的任务使用链上选择交付方式，再决定调度闭包能否借用任务存储。
     public TaskStart? plan_start(
-        self, ir.Context& ctx, ir.Body& body, ir.Operation op, Plans& plans, Bool sync_scope
+        self, ir.Context& ctx, ir.Body& body, ir.Operation op, Plans&! plans, Bool sync_scope
     ) {
         _ kind = ctx.prototype(body.name(op));
         _ entry = self.task_entry(ctx, body, op);
@@ -194,8 +217,10 @@ public struct Optimizer: Copyable {
             guard entry is .some(signature) && plans.functions.get(signature) is .some(plan)
                 && plan.direct is .some(direct) else { return null; }
             _ wait = self.ready_wait(ctx, body, op);
-            if plan.bare && wait is .some(ready) { return .result_only(direct, ready); }
-            return .local(direct, wait);
+            TaskStart start = if plan.bare && wait is .some(ready) { .result_only(direct, ready) }
+                else { .local(direct, wait) };
+            if plans.recording { plans.decisions.add(.task(entry, .inherited, start)); }
+            return start;
         }
         TaskUse use;
         if kind == self.functions.call {
@@ -209,7 +234,9 @@ public struct Optimizer: Copyable {
         Embedded? frame = if plans.enabled && !(use is .blocking_join) && entry is .some(signature) {
             plans.storage(signature)
         } else { null };
-        return .scheduled(use, frame);
+        TaskStart start = .scheduled(use, frame);
+        if plans.recording { plans.decisions.add(.task(entry, execution.task_execution(ctx, body, op), start)); }
+        return start;
     }
 
     /// 只识别构造点生成的 FnOnce 方法表，传入的闭包仍间接调用。
@@ -304,7 +331,7 @@ public struct Optimizer: Copyable {
 
     /// 在原始函数签名和任务类型上运行，保留取消边，并在交给物理转换前验证完整函数。
     public async Bool run(
-        self, ir.Context& ctx, ir.Body&! body, Plans& plans, Fn<Bool, ir.Symbol> serial
+        self, ir.Context& ctx, ir.Body&! body, Plans&! plans, Fn<Bool, ir.Symbol> serial
     ) {
         _ caller = plans.domain(ctx, body);
         _ local_serial = if caller is .bound(binding) { serial(binding) } else { false };
@@ -315,13 +342,13 @@ public struct Optimizer: Copyable {
     }
 
     Bool optimize(
-        self, ir.Context& ctx, ir.Body&! body, Plans& plans, execution.Execution caller, Bool local_serial
+        self, ir.Context& ctx, ir.Body&! body, Plans&! plans, execution.Execution caller, Bool local_serial
     ) {
         ir.Attribute[0] none = [];
         Int next! = 0;
         while self.child(ctx, body, next, caller) is .some(signature, cursor) {
             next = cursor;
-            if plans.direct(signature) == null { continue; }
+            if !plans.can_call(signature) { continue; }
             _ edge = body.last(body.block(cursor - 1))$.some();
             if !body.refine(ctx, edge, self.control.ready, none[..]) { return false; }
         }
@@ -332,7 +359,7 @@ public struct Optimizer: Copyable {
             if ctx.prototype(body.name(op)) != self.tasks.start { continue; }
             if !execution.local_to(execution.task_execution(ctx, body, op), caller) { continue; }
             _ direct = if local_serial && self.owner_box(ctx, body, op) == null
-                && self.task_entry(ctx, body, op) is .some(entry) { plans.direct(entry) != null } else { false };
+                && self.task_entry(ctx, body, op) is .some(entry) { plans.can_call(entry) } else { false };
             if !direct && body.input_count(op) == 1 { continue; }
             // 同一静态绑定可继承已经选定的执行器，并发域仍保留普通启动。
             ir.Value[1] args = [body.input(op, body.input_count(op) - 1)];

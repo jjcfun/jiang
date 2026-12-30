@@ -9,9 +9,16 @@
 
 [RequestManager 的架构和原理](request-manager.md) 从一次函数调用讲起，说明并发请求如何共享计算、
 依赖怎样建立和失效，以及请求键用到的 Attribute 驻留在哪里。
+[受控读取](request-manager.md#可缓存计算怎样读取外部事实)说明方言规则与宿主如何通过 `ask` 读取和复核外部输入，怎样接入
+[转换阶段](ir-framework.md#转换阶段的请求边界)，以及[含插件的构建](incremental.md#含插件的构建如何复用)何时可以复用。
+[生成任务](language-extensions.md#生成任务的依赖)是后续版本的应用示例。
 
 [增量编译设计](incremental.md) 从两个文件的修改讲起，说明如何恢复接口、按需取得正文、
 决定哪些对象必须重建，以及泛型二进制包和自定义后端如何参与复用。
+[混合程序的回退范围](incremental.md#混合程序怎样限制回退范围)说明检查、求值和发射如何分别装入正文，以及何时可以在分组后复用对象。
+[简化方向](incremental.md#让缓存复用正常编译路径)说明怎样让缓存命中与重算共用语义查询和可达性遍历，
+以及[运行时与结果持有者分别验证什么](request-manager.md#哪些复核规则应当共用)。
+[自编译对照](../develop.md#编译器自身的缓存对照)说明怎样区分完整交付和单文件修改时实际省去的工作。
 
 架构沿用 MLIR 的多层 IR 思路。[IR Framework 与跨语言方言复用](ir-framework.md)说明通用 IR、
 方言、Pass 和请求调度的契约。本文说明 Jiang 如何用这些机制完成编译，以及现有入口还需收敛的路径。
@@ -128,6 +135,8 @@ A 只订阅 B 的签名，C 的求值则读取 D 的检查版本。D 改动后�
 [check_requirement](../../src/compiler/jiang/sema/tasks.jiang) 在成功转换并持有该凭据时调用宿主选择器。
 [同批对照](../../test/compiler/jiang/ir/framework/run/conversion_requests.jiang) 中，自由函数、泛型模板和实例方法均交付正文，
 只有自由函数产生附加方言请求。宿主不能依赖该入口检查方法或泛型模板。布局请求另走布局求值路径。
+静态宿主可在 [`semantic.Cache`](../../src/compiler/jiang/sema/cache.jiang) 中登记[可重绑的方言请求](incremental.md#方言请求如何跨进程复用)。
+跨进程命中时仍检查当前正文、选择本轮要求并复核它的实际输入。
 
 Jiang 的生产者在读取处登记版本。下表列出典型输入，每次生产只记录实际使用的部分。
 
@@ -177,7 +186,7 @@ Jiang 的生产者在读取处登记版本。下表列出典型输入，每次�
 它保存文件 JIR、声明顺序、条件导入选中的声明，以及交付这些声明时要核对的输入。
 [包图](../../src/compiler/jiang/modules/graph.jiang)负责内建模块和语言映射。
 [定义集合](../../src/compiler/jiang/sema/bodies.jiang)持有函数正文和所有权证明。
-[RequestManager](../../src/compiler/ir/requests.jiang)记录查询结果和依赖。输入变化时，它会撤回受影响的结果。
+[RequestManager](../../src/compiler/ir/request/runtime.jiang)记录查询结果和依赖。输入变化时，它会撤回受影响的结果。
 [编辑刷新](../../src/compiler/jiang/sema/revisions.jiang)据此安排需要重试的定义。
 
 例如，只修改函数正文时，编译器可以沿用原来的导入选择。
@@ -211,8 +220,8 @@ UTF-16 反查只返回字符边界，拒绝代理对中点。无效 UTF-8 按每
 每轮首次遇到一条路径时都要探测磁盘和编辑器覆盖，因为符号链接和目录边界可能已经变化。
 本轮再次遇到同一路径时，直接使用已经读到的请求结果。包图保留求值后的包信息和实际走过的路径，
 请求表记录清单依赖的源码版本。辅助文件变化时，请求表会撤回读取它的清单。
-语言映射决定展开方式，调用插件的文件还依赖构建插件时读取的源码。只修改一个文件里的 DSL 时，
-其他文件可以继续使用原有解析结果。
+语言映射决定展开方式。调用插件的文件依赖实际使用的实现，实现依赖构建它的源码。
+原生回调的外部读取尚不能完整验证，每轮重新执行。同包未调用该插件的文件可以继续复用。
 发布清单结果前，在同一次共享访问中复核清单、导入文件和目录探测的修订，包括缺失的文件。
 普通源码和包清单共用 [ParsedFile.request](../../src/compiler/jiang/syntax/parse.jiang)，认领后调用同步 Parser。
 两种文法都读取文件的 `source_revision`，用文件身份和入口文法区分 `parsed_file` 请求。
@@ -379,7 +388,7 @@ IR 及其所属方言持有内容。派生索引必须能从有效事实恢复�
 | 签名、布局、契约与实现选择 | [Resolution](../../src/compiler/jiang/sema/resolution/members.jiang) 的解析图 | 独立查询提交自身读取。图替换前撤回依赖该图的结果，保留仅依赖源码的有效语法 |
 | 已检查正文、嵌套区域和证明 | [Definitions / Functions](../../src/compiler/jiang/sema/bodies.jiang) | 按所属声明或区域身份取用。替换或删除时撤回旧版本的贡献，未选中的存量定义不能参与本轮求解 |
 | 调用点、默认值使用、约束和存储要求 | 调用点由正文符号和局部操作号标识。其他贡献由 [Definition.source()](../../src/compiler/jiang/sema/generics/generic_checks.jiang) 标识提交来源 | 生产任务暂存。解析图保留仍有效的来源，删除最后一个来源时回收事实 |
-| 认领、订阅、结果版本和跨轮读取 | 会话持有的 [RequestManager](../../src/compiler/ir/requests.jiang) | 等待边随尝试结束清理。提交替换输入边，清表同步撤销旧凭据的复用资格 |
+| 认领、订阅、结果版本和跨轮读取 | 会话持有的 [RequestManager](../../src/compiler/ir/request/runtime.jiang) | 等待边随尝试结束清理。提交替换输入边，清表同步撤销旧凭据的复用资格 |
 | 分析和反向索引 | [AnalysisManager](../../src/compiler/ir/analysis.jiang) 与方言索引 | 随被分析单元失效。清索引后重建应得到相同的查询结果与诊断 |
 
 ### 从声明定位语义事实
@@ -791,7 +800,7 @@ JIR 由 Jiang 前端方言和适用的 Core 方言共同表达。用同一会话
 图锁释放后才发送订阅通知。取消更新者也不能跳过写者的恢复步骤。
 
 会话应独占固定地址的请求表，任务共享借用直到汇合。冷编译、刷新入口和清表共用
-[空闲检查](../../src/compiler/ir/requests.jiang)。独占借用后仍有生产者或订阅槽时，拒绝切换并保留原状态。
+[空闲检查](../../src/compiler/ir/request/runtime.jiang)。独占借用后仍有生产者或订阅槽时，拒绝切换并保留原状态。
 换表后旧凭据永久失效。生产者计数不能代替任务汇合。父任务取消、订阅回调与析构必须遵守同一寿命边界。
 
 普通订阅被唤醒后也要验证消费的结果仍属有效版本。仅比较属性值无法区分同值重算。

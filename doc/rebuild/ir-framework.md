@@ -84,7 +84,7 @@ flowchart TD
 | [AnalysisManager](../../src/compiler/ir/analysis.jiang) | 按 IR 单元复用和失效派生分析 | 分析内容、适用条件和保留范围 |
 | [PassManager](../../src/compiler/ir/pass.jiang) | 按根操作选择执行单元，执行有序 Pass 并验证输入输出 | 需要的分析、转换和局部求解顺序 |
 | [ConversionTarget](../../src/compiler/ir/conversion.jiang) | 组合合法性和重写规则 | 允许保留哪些方言或操作，缺少转换时如何诊断 |
-| [RequestManager](../../src/compiler/ir/requests.jiang) | 合并相同请求，跟踪等待和版本依赖 | 稳定主体、必要参数、生产逻辑与结果等价性 |
+| [RequestManager](../../src/compiler/ir/request/runtime.jiang) | 合并相同请求，跟踪等待和版本依赖 | 稳定主体、必要参数、生产逻辑与结果等价性 |
 
 ### IR 结构
 
@@ -117,6 +117,15 @@ Graph 没有区域、块和控制流。Body 内的图区域仍使用 Body 的存
 Body 在操作记录中保存输入范围，独占的 [UseDef](../../src/compiler/ir/use_def.jiang) 管理边表和每个值的使用链头。
 UseDef 只处理局部编号。Body 检查句柄归属和类型，并在边表整理时更新输入范围。
 
+`Operation`、`Region`、`Block` 和 `Value` 都用两个机器字表示所属 Body 和局部下标。
+[身份分配](../../src/compiler/ir/schema.jiang#L1203)跨 Context 唯一，Body 使用正数，独立 Graph 使用负数。
+在 64 位宿主上，每个 Context 一次取得一段编号，段内只争用本 Context 的原子游标。
+编号只区分当前进程内的存储，不提供同步保证，不参与序列化或跨进程比较。
+
+[Body.owns](../../src/compiler/ir/body.jiang#L567)同时核对所属正文和下标范围。创建、克隆或成功压紧表后使用新身份。
+读取单项时调用方须持有有效句柄。允许失败的改写先检查归属，拒绝时保留原有输入与反向使用链。
+[并发建图测试](../../test/compiler/ir/framework/run/child_tasks.jiang)同时覆盖同一 Context 和独立 Context。
+
 - `operation_count` 和局部句柄只覆盖当前 Body。`visit_block` 枚举直接子项，
   `walk` 从根前序访问，每次交付所属 Body 和操作。打印和验证遵循同一包含关系。
 - `PassManager.select` 按首步输入选择独立根，跳过正文内部同名的局部操作。
@@ -132,6 +141,29 @@ UseDef 只处理局部编号。Body 检查句柄归属和类型，并在边表�
 
 见[包含与隔离测试](../../test/compiler/ir/framework/run/containment.jiang)和
 [嵌套 Pass 测试](../../test/compiler/ir/framework/run/async_pass.jiang)。
+
+### Body 的跨会话表示
+
+[ir.serialization](../../src/compiler/ir/serialization.jiang) 在两个已注册方言的 Context 之间传递 Body。
+同一套格式可用于用户方言、Core 操作及 [Jiang 模板](incremental.md#源码项目怎样复用模板)。
+宿主选择要保存的结果，负责外层记录的长度、校验和与依赖复核。
+
+- `Bindings.bind` 将本轮方言绑定到稳定键和版本。宿主可以用包与声明的稳定身份区分同名方言。
+  读取时只在这些绑定中查找操作原型。操作语义、验证规则或参数含义改变时，提供者应更新版本。
+- 动态类型和属性按方言、名字及递归参数驻留。静态包装器另用 `bind_type` 或 `bind_attribute`
+  注册构造器，按参数投影重建专用存储。同名的动态类别不能代替它们。
+  符号和名义类型可用 `reference` 引用宿主已复核的有序槽。独立编码的[方言请求](request-manager.md#恢复已登记的方言请求)
+  也可通过 `bind_symbol` 按稳定摘要重绑符号，无需固定注册顺序。重复绑定会被拒绝，缺少绑定时放弃该记录。
+- `Writer.body` 输出带版本的 JIR 段。按区域和块内顺序给 SSA 定义编号，随后写操作数和后继。
+  同一流内的方言、实例和特化操作签名可回引。各独立子根的局部编号互不相通。
+  位置相对宿主指定的单个来源起点编码。位置参数用 `source_offset`，普通整数原样保留。
+- `Reader.body` 在当前 Context 内检查操作形状，特化签名，建立块、操作和结果，再连接前向边与图环。
+  返回前运行 IR 和方言验证。宿主可继续读取语言事实，最后用 `done()` 检查本段恰好读完。
+  读取失败时丢弃该流。只有通过本轮请求复核的结果才可以发布。
+
+[跨会话测试](../../test/compiler/ir/framework/run/serialization.jiang)使用两个显示名相同的用户方言，
+改变注册顺序、文件号和起点，核对重编码字节、嵌套图环、分支实参和独立子根。
+包含进程内编号的普通整数仍由方言负责转成稳定引用，通用编码器无法推断其含义。
 
 ### 符号与作用域
 
@@ -201,7 +233,8 @@ UseDef 只处理局部编号。Body 检查句柄归属和类型，并在边表�
 运行期发射按依赖后序准备直接调用、任务和同步入口的闭包。
 [协程方言](../../src/compiler/jiang/coroutine/coroutine.jiang)按函数运行[优化 Pass](../../src/compiler/jiang/coroutine/optimization.jiang)，
 在原始签名和任务类型上改写并验证控制流。函数和任务共用[执行域规则](../../src/compiler/jiang/coroutine/execution.jiang)。
-静态域按绑定身份比较。普通异步函数只从签名读取显式域。省略域时在运行时继承调用方的域，
+静态域按绑定身份比较，[发射时用声明标记](incremental.md#混合新旧对象前先核对身份)统一跨文件引用。
+普通异步函数只从签名读取显式域。省略域时在运行时继承调用方的域，
 所有调用方共用原函数。调用其他未标域函数仍可直调，调用显式域函数则保留运行时交接。
 构造点独占的闭包可以使用 Task、分离任务或 `coroutine.sync` 显式指定的静态域。
 Task 省略域时继承创建处的域。若当前域未知或任务使用动态域，则保留运行时调度。
@@ -328,6 +361,53 @@ Task 省略域时继承创建处的域。若当前域未知或任务使用动态
 
 例如成员查找先得到候选集，实参类型就绪后再选择重载。只请求签名时无需检查函数体。
 完整检查目标仍须覆盖不可达定义。
+
+### 转换阶段的请求边界
+
+**每个独立 Body 的一次转换对应一次生产。** 一个阶段可以串联多步改写。
+两个根即使在同一批次执行，也各自持有输入版本和工作正文。它们可以共享一次布局计算。
+编辑一个根只撤回依赖它的阶段。编辑共享布局则会沿读取边撤回两个结果。
+
+[操作回调](../../src/compiler/ir/pass.jiang#L15)接收 Context、独占的工作正文和借用的 `RequestInput& ask`。
+宿主按正文的归属选择入口。
+
+| 场景 | 交付方式 |
+|---|---|
+| 保留源正文和上一次输出 | [`run_stage`](../../src/compiler/ir/pass.jiang#L132) 在阶段开始时复制一次源正文。所有步骤验证通过且版本提交成功后，替换独占输出槽，再唤醒订阅者 |
+| 已独占工作正文，或有前置决策 | 用 [`start`](../../src/compiler/ir/pass.jiang#L121) 认领，通过 `with_ask` 将同一个入口交给前置逻辑与 [`run`](../../src/compiler/ir/pass.jiang#L153)。宿主验证最终结果并提交，失败则丢弃工作正文 |
+| 已有语义任务持有独立的认领和恢复位置 | `run_on` 只组织带状态的步骤和结构验证，依赖由原任务持有 |
+
+阶段开始时宿主传入三个确切版本，分别代表输入正文、目标配置和有序的规则实现。
+回调通过 [`ask`](request-manager.md#可缓存计算怎样读取外部事实) 添加动态输入。
+即使回调忽略请求失败，当前生产也无法发布。局部分析沿用 AnalysisManager，
+无需逐步克隆、散列或编码 Body。宿主需要跨阶段共享可变输出时，仍须协调写权限与提交。
+
+- [Jiang 到 Core](../../src/compiler/jiang/conversion/passes.jiang#L187)在返回值存储选择之前开始，
+  登记可取得的正文与直接调用签名版本，跟踪可移动性和[布局查询](../../src/compiler/jiang/conversion/passes.jiang#L314)。
+  例如将 `size(T)` 折叠为常量后，操作本身已消失，阶段仍依赖该查询。
+  同步闭包环境大小也由正式布局查询取得，[操作验证](../../src/compiler/dialect/core/generic/operations.jiang#L43)检查问题种类和目标字长。
+  闭包入口和环境清理函数各有独立的 Core 根，共同读取创建者发布的语义正文版本。
+  [撤回创建者](../../test/compiler/jiang/ir/framework/run/rebuild.jiang#L233)会使两条转换路径同时失效，其他创建者的同名入口保持有效。
+- [Core 到 LLVM](../../src/compiler/jiang/conversion/passes.jiang#L503)在尾递归改写之前开始，
+  由上游生成的根须取得有效的 Core 版本。工作线程验证目标函数或全局定义后返回版本，
+  [发射前](../../src/compiler/jiang/conversion/passes.jiang#L617)再次核对，覆盖等待其他任务的时间。
+
+工作根身份、目标字宽和[规则表版本](../../src/compiler/ir/conversion.jiang#L88)只在当前会话使用。
+内建规则表按顺序追加，表身份和追加次数共同标识版本。自定义宿主改变步骤顺序或实现时须更新规则输入。
+原生宿主通过 [describe](../../src/compiler/ir/conversion.jiang) 按顺序散列允许的方言、操作和改写步骤，
+包括操作签名、参数槽和属性。编译器内容和阶段名约束其余内建逻辑。每种表在一轮发射中只计算一次。
+[阶段复核](incremental.md#运行时引用与请求依赖)使用稳定定义身份、正文和实际读取，当前可以恢复部分 Core 正文。
+LLVM 在执行后比较证据。自定义实现还需提供稳定绑定和规则版本。
+[协程计划](incremental.md#跨文件协程计划)按实际降级决定单独复核，生成的辅助入口仍沿调用与取址引用进入队列。
+
+阶段与方言恢复、普通名字查询已共用[直接输入的复核规则](request-manager.md#哪些复核规则应当共用)。
+[阶段证据](../../src/compiler/ir/request/restore.jiang#L45)按本轮实际读取的顺序核对键和结果，避免重复发起查询。
+证据只给出预期摘要，正文的重绑、所有权和提交仍由阶段宿主负责。
+
+**后续简化。** 恢复出的结果与本轮执行的结果交给同一消费者。引用摘要只提供当前定义的有序引用，
+[正式遍历](incremental.md#让缓存复用正常编译路径)负责入队和确定文件成员。
+新增改写若读取外部事实，应通过阶段已有的 `ask` 登记。不能完整追踪或重绑结果时执行原阶段。
+保留按独立 Body 划分的边界，有实测收益且存在独立消费者时才考虑持久化单步结果。
 
 ### 并发与增量
 

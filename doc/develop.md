@@ -1,7 +1,11 @@
 # Jiang 编译器开发流程
 
-本文记录 Jiang 的自举和验证流程。日常开发复用已有的同版本 next。严格自举使用固定种子，
-只有上一版正式 release 编译器无法直接编译新源码时，才建立必要的 bootstrap 过渡阶段。
+日常构建、测试、重试和发布都必须遵守当前分支的自举链。不得自行指定自举版本，
+不得用已有 next、临时编译器或额外中间版本生成 next。固定种子不匹配时停止并核查来源。
+
+严格自举是发布的必要条件。必须从规定的上一版正式发行产物开始，按顺序重建所有必需的过渡编译器，
+再用冻结的同一份发布源码生成 next 和 stable。记录各阶段的源码、编译器摘要和工具链，
+使用本轮 stable 完成发布验证。任何一步失败都阻止发布。仅有 next 或聚焦测试通过不能替代这项验收。
 
 ## 0.7 正式入口
 
@@ -19,9 +23,13 @@
 省略实参的实例化由 0.7 next 验证。过渡编译器自身只需要编译声明。
 0.7 的 `PackageInfo` 不含 `generate`。过渡编译器的 `validate_generate` 只在字段存在时校验旧配置。
 若旧种子编译 `import std;` 返回成功却没有输出，请检查这处改动并验证发射的 LLVM IR 非空。
-协程回归也要从主仓库运行，让过渡编译器读到 0.7 的标准库。
+默认不修改 bootstrap 源码。只有按规定的自举链实际构建 next 失败，且已定位为 bootstrap 的问题时，
+才允许针对该故障做最小修复，保留失败日志并从规定的前驱重建。next 或 stable 的测试失败不能单独作为修改 bootstrap 的理由。
+bootstrap 只负责构建 next，不运行测试用例。日常回归使用本轮主仓库的 next，发布验证使用本轮 stable。
 过渡编译器还支持 `T$.type_id()`，从当前标准库解析 `TypeID`，为特化后的具体类型发射静态标记。
 因此可以直接编译使用 `D$.type_id()` 注册方言的 0.7 源码。
+泛型异步函数按具体实参收集闭包引用。过渡编译器在创建协程帧后若又扫描未代换的模板，
+会为没有实例的闭包预留入口，报 `jil_unfinished_generated_function`。修复过渡源码后须从规定的 stable 重建。
 
 首次准备种子或过渡源码发生变化时，在主仓库根目录设置 `BOOTSTRAP_SOURCE` 指向过渡工作树。
 
@@ -32,34 +40,37 @@ export BUILD_DIR="$PWD/build/rebuild-0.7/bootstrap"
   BOOTSTRAP_RELEASE_VERSION=0.6.1 BOOTSTRAP_BIN="$HOME/.jiang/versions/0.6.1/bin/jiangc" \
     COMPILER_BUILD_MODE=release BOOTSTRAP_DEPTH=next VERIFY=none bash script/build_next.sh
 )
-JIANGC="$BUILD_DIR/bin/jiangc.next" bash "$BOOTSTRAP_SOURCE/script/test_continuation_liveness.sh"
 ```
 
-缺少可用的 0.7 next 时，用上述 bootstrap1 生成首个 next。
+每次构建都由上述 `0.7.0-bootstrap` 直接生成 next。先核对种子来源和摘要。
+主工作树的构建脚本默认读取 `build/rebuild-0.7/bootstrap/bin/jiangc.next`，
+按当前包版本推导所需的 `<version>-bootstrap`，核对实际版本，并拒绝通过 `BOOTSTRAP_RELEASE_VERSION` 改写版本。
 
 ```bash
-export BOOTSTRAP_BIN="$PWD/build/rebuild-0.7/bootstrap/bin/jiangc.next"
-export BOOTSTRAP_RELEASE_VERSION=0.7.0-bootstrap
-export BUILD_DIR="$PWD/build/0.7-dev"
-BOOTSTRAP_DEPTH=next VERIFY=none bash script/build_next.sh
-```
-
-日常修改直接使用已有的 next，将新产物写到独立目录。
-
-```bash
-export BUILD_DIR="$PWD/build/0.7-work"
-BOOTSTRAP_BIN="$PWD/build/0.7-dev/bin/jiangc.next" BOOTSTRAP_RELEASE_VERSION=0.7.0 \
+export BUILD_DIR="$PWD/build"
 COMPILER_BUILD_MODE=release BOOTSTRAP_DEPTH=next VERIFY=none bash script/build_next.sh
 ```
 
 按需使用 `JIANGC="$BUILD_DIR/bin/jiangc.next" bash script/test_direct_ir.sh` 检查前端。
-严格自举从固定的 bootstrap1 开始。发布前在独立目录完成两阶段构建和全量验证。
+发布前在独立目录由固定种子生成 next，再由本轮 next 生成 stable 并完成全量验证。
 
 ```bash
-BUILD_DIR="$PWD/build/0.7-strict" BOOTSTRAP_BIN="$PWD/build/rebuild-0.7/bootstrap/bin/jiangc.next" \
-BOOTSTRAP_RELEASE_VERSION=0.7.0-bootstrap COMPILER_BUILD_MODE=release \
+BUILD_DIR="$PWD/build/0.7-strict" COMPILER_BUILD_MODE=release \
 BOOTSTRAP_DEPTH=stable VERIFY=full bash script/build_next.sh
 ```
+
+### 编译器自身的缓存对照
+
+[构建脚本](../script/build_next.sh#L139)为种子生成 next 的步骤新建临时缓存，退出时清理。
+`NEXT_ARTIFACT_CACHE_DIR` 供 next 构建 stable 时使用。重复使用同一个 `BUILD_DIR` 不能让种子复用上次的临时缓存。
+日常构建显式复用独立目录仍是后续设计，严格自举继续分阶段隔离。
+
+测跨进程增量性能时，在独立源码副本中用本轮生成的 Release next 测试同一 Debug 目标。测量产物禁止用作自举种子或 next。
+为每种驱动准备独立的空缓存和输出路径，分别运行冷构建、无变化、单文件编辑和编辑后无变化。
+每轮使用新进程，保持种子、驱动、参数和路径不变。另用空缓存重建修改后的同一份源码，核对诊断、对象和可执行文件。
+
+对照脚本实际选择的托管 LLVM 和系统 Clang 时，显式指定 `--linker`，使用 `--artifact-cache-dir` 和 `--artifact-stats`。
+分开记录脚本端到端与直接调用的耗时。[统计口径](rebuild/incremental.md#怎样判断一次命中省了多少工作)区分完整输出命中、提前复用与生成 LLVM 后的对象命中。
 
 ### 前端回归
 

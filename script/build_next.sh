@@ -13,15 +13,18 @@ COMPILER_BUILD_MODE="${COMPILER_BUILD_MODE:-debug}"
 PACKAGE_VERSION="$(sed -nE 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([A-Za-z0-9._+-]+)"[[:space:]]*;[[:space:]]*$/\1/p' "$ROOT_DIR/package.jiang" | head -n 1)"
 JIANG_VERSION="$PACKAGE_VERSION"
 NEXT_ARTIFACT_CACHE_DIR="${NEXT_ARTIFACT_CACHE_DIR:-$BUILD_DIR/artifact-cache/next/$JIANG_VERSION}"
-BOOTSTRAP_RELEASE_VERSION="${BOOTSTRAP_RELEASE_VERSION:-0.7.0-bootstrap}"
-DEFAULT_BOOTSTRAP_BIN="$ROOT_DIR/build/rebuild-0.7/bootstrap/bin/jiangc.next"
+# 版本由当前分支固定。调用方仅可确认预期版本，不能改写自举链。
+readonly REQUIRED_BOOTSTRAP_VERSION="${PACKAGE_VERSION}-bootstrap"
+if [ "${BOOTSTRAP_RELEASE_VERSION-$REQUIRED_BOOTSTRAP_VERSION}" != "$REQUIRED_BOOTSTRAP_VERSION" ]; then
+  echo "BOOTSTRAP_RELEASE_VERSION must be $REQUIRED_BOOTSTRAP_VERSION for this checkout" >&2
+  exit 2
+fi
+DEFAULT_BOOTSTRAP_BIN="$ROOT_DIR/build/rebuild-${PACKAGE_VERSION%.*}/bootstrap/bin/jiangc.next"
 BOOTSTRAP_BIN="${BOOTSTRAP_BIN:-$DEFAULT_BOOTSTRAP_BIN}"
 case "$BOOTSTRAP_BIN" in
   /*) ;;
   *) BOOTSTRAP_BIN="$ROOT_DIR/$BOOTSTRAP_BIN" ;;
 esac
-
-source "$ROOT_DIR/script/llvm_env.sh"
 
 canonical_cache_dir() {
   mkdir -p "$1"
@@ -47,22 +50,21 @@ validate_cache_layout() {
   esac
 }
 
-if [ -z "$BOOTSTRAP_BIN" ] || [ ! -x "$BOOTSTRAP_BIN" ]; then
-  echo "missing Jiang $BOOTSTRAP_RELEASE_VERSION compiler: $BOOTSTRAP_BIN" >&2
-  echo "install Jiang $BOOTSTRAP_RELEASE_VERSION, or set BOOTSTRAP_BIN explicitly" >&2
+if [ ! -x "$BOOTSTRAP_BIN" ]; then
+  echo "missing Jiang $REQUIRED_BOOTSTRAP_VERSION compiler: $BOOTSTRAP_BIN" >&2
   exit 2
 fi
 BOOTSTRAP_VERSION="$("$BOOTSTRAP_BIN" --version | sed -n '1p')"
-case "$BOOTSTRAP_VERSION" in
-  "jiang $BOOTSTRAP_RELEASE_VERSION") ;;
-  *)
-    echo "unsupported bootstrap compiler: $BOOTSTRAP_VERSION" >&2
-    echo "build_next requires Jiang $BOOTSTRAP_RELEASE_VERSION; expected $DEFAULT_BOOTSTRAP_BIN" >&2
-    echo "or set BOOTSTRAP_BIN" >&2
-    exit 2
-    ;;
-esac
+if [ "$BOOTSTRAP_VERSION" != "jiang $REQUIRED_BOOTSTRAP_VERSION" ]; then
+  echo "expected jiang $REQUIRED_BOOTSTRAP_VERSION, got $BOOTSTRAP_VERSION ($BOOTSTRAP_BIN)" >&2
+  exit 2
+fi
+if [[ "$BOOTSTRAP_BIN" -ef "$NEXT_BIN" || "$BOOTSTRAP_BIN" -ef "$JIANGC_BIN" ]]; then
+  echo "bootstrap compiler must be separate from build outputs" >&2
+  exit 2
+fi
 
+source "$ROOT_DIR/script/llvm_env.sh"
 CLANG_BIN="$LLVM_CLANG"
 
 case "$VERIFY" in
@@ -123,6 +125,12 @@ emit_compiler() {
     -o "$output_bin" \
     src/compiler/jiangc.jiang
   test -x "$output_bin"
+  local actual_version
+  actual_version="$("$output_bin" --version | sed -n '1p')"
+  if [ "$actual_version" != "jiang $JIANG_VERSION" ]; then
+    echo "expected jiang $JIANG_VERSION, got $actual_version ($output_bin)" >&2
+    exit 1
+  fi
   write_compiler_build_id "$output_bin"
   printf 'OK %s\n' "$output_bin"
 }
@@ -174,13 +182,6 @@ if [ "$VERIFY" = "full" ]; then
 fi
 
 chmod +x "$VERIFY_BIN"
-
-actual_version="$("$VERIFY_BIN" --version | sed -n '1p')"
-expected_version="jiang $JIANG_VERSION"
-if [ "$actual_version" != "$expected_version" ]; then
-  echo "compiler version mismatch: expected '$expected_version', got '$actual_version'" >&2
-  exit 1
-fi
 
 printf '\nOK compiler: %s\n' "$VERIFY_BIN"
 if [ "$BOOTSTRAP_DEPTH" = "next" ]; then

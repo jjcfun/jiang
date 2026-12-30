@@ -5,6 +5,9 @@
 alias compiler_package = import "../../../package.jiang";
 alias lsp = import "../lsp/server.jiang";
 alias native = import "../backend/native.jiang";
+alias manifest = import "../backend/manifest.jiang";
+alias digest = import "../support/blake3.jiang";
+alias fields = import "../support/fields.jiang";
 alias cache = import "../backend/object_cache.jiang";
 alias sdk = import "../build/sdk.jiang";
 alias system_target = import "../system/target.jiang";
@@ -34,13 +37,23 @@ Int error(UInt8[]& message) {
 UInt8[]& arg(process.ProgramArguments args, Int i) { return args.argument(i)[..]; }
 
 /// 正式入口只读取磁盘文件。链接可能耗时，发布前重新核对实际装入的源码和包清单。
-Bool unchanged(ir.SourceManager& files) {
+Bool unchanged(ir.SourceManager&! files, manifest.Build&! build) {
+    _ paths! = fields.Fields();
+    _ track = build.enabled;
+    if !files.verify_paths({ [track, ref! paths] path, target =>
+        if (track) { paths.text(path); paths.text(target); }
+    }) { return false; }
+    if (track) { build.sources.text(paths.slice()); }
     for Int i in 0..files.len() {
         _ id = source.SourceId(i);
         if files.has_source(id) && files.entry(id).key is .file(path) {
             _ revision = files.revision(id);
             guard fs.read_all(path) is .some(bytes) else { return false; }
             if (!files.matches(id, revision, bytes[..])) { return false; }
+            if (track) {
+                build.sources.text(path);
+                build.sources.add(digest.blake3_hash(bytes[..]));
+            }
         }
     }
     return true;
@@ -102,7 +115,7 @@ public async Int run(process.ProgramArguments args) {
             || !out.write_all("  --target triple  --link-libc | --no-link-libc  --linker path  --link-arg arg\n")
             || !out.write_all("  --dump-syntax  --dump-resolution  --dump-signatures  --dump-sema  --dump-sema-all\n")
             || !out.write_all("  --artifact-cache-dir path  --artifact-stats  --clean-artifact-cache\n")
-            || !out.write_all("  --dump-core\n")
+            || !out.write_all("  --dump-core  --dump-requests  --dump-request-records\n")
             || !out.write_all("  --dump-llvm  --function name  --version  --help\n")) { return 1; }
         return 0;
     }
@@ -160,6 +173,8 @@ public async Int run(process.ProgramArguments args) {
             artifact = null;
             if (string.equal(option, "--dump-signatures")) { mode = .signatures; }
             else if (string.equal(option, "--check")) { mode = .check; }
+            else if (string.equal(option, "--dump-requests")) { mode = .request_ir; }
+            else if (string.equal(option, "--dump-request-records")) { mode = .request_records; }
             else if (string.equal(option, "--dump-resolution")) { mode = .resolution; }
             else if (string.equal(option, "--dump-syntax")) { mode = .syntax_ir; }
             else if (string.equal(option, "--dump-sema")) { mode = .sema_ir; }
@@ -180,6 +195,8 @@ public async Int run(process.ProgramArguments args) {
     if (input == 0) {
         return error("usage: jiangc [options] [-o output] file-or-package");
     }
+    if (selected != null && mode == .request_records) { return error("--dump-request-records requires a full check"); }
+    if (selected != null && mode == .request_ir) { return error("--dump-requests requires a full check"); }
     if (selected != null && jiang.emits_program(mode)) {
         return error("--function requires --check or a signature or dialect dump");
     }
@@ -203,37 +220,85 @@ public async Int run(process.ProgramArguments args) {
     }
     _ path = arg(args, input);
     _ canonical = try fs.canonical_path(path) catch { return error("cannot read input"); };
-    _ files! = ir.SourceManager();
-    _ diagnostics! = diagnostic.DiagnosticStore();
-    _ text! = std.StringBuilder();
-    if (jiang.emits_program(mode) && !string.equal(machine.llvm_triple.bytes(), "default-target")) {
-        emit.module_header(text$.mut_ref(), machine$.ref());
-    }
-    _ header = text.slice().length;
-    _ ends! = list.ArrayList<Int>();
-    _ split = artifact == Output.executable || artifact == Output.dynamic_library;
-    Bool unaligned! = false;
-    _ identity = if mode == .check && cache_dir != null { system_target.cache_key(machine$.ref()) }
-        else { std.String.from_valid_utf8("") };
-    if (!jiang.compile(canonical[..], machine.build_target(), mode, selected, release, files$.mut_ref(),
-        text$.mut_ref(), diagnostics$.mut_ref(), unaligned$.mut_ref(),
-        cache_dir, identity.bytes(), stats, if split { ends$.mut_ref() } else { null })) {
-        reporter.report_to_stderr(diagnostics$.ref(), files$.ref());
-        return 1;
-    }
-    if (mode == .check) { return 0; }
-    if (!split) { ends.add(text.slice().length - header); }
-    if (artifact == null && output == 0) {
-        if (!io.stdout().write_all(text.slice())) { return error("cannot write output"); }
-        return 0;
-    }
     UInt8[]& dest = if output != 0 { arg(args, output) }
         else if artifact == Output.object_file { "a.o" }
         else if artifact == Output.dynamic_library && machine.os == .macos { "a.dylib" }
         else if artifact == Output.dynamic_library { "a.so" }
         else { "a.out" };
-    if (dest.length == 0 || dest[dest.length - 1] == UInt8(47) || fs.dir_exists(dest)) {
-        return error("invalid output path");
+    _ files! = ir.SourceManager();
+    _ diagnostics! = diagnostic.DiagnosticStore();
+    _ text! = std.StringBuilder();
+    _ ends! = list.ArrayList<Int>();
+    _ split = artifact == Output.executable || artifact == Output.dynamic_library;
+    _ tracked = split && cache_dir != null;
+    UInt8[]& root = if cache_dir is .some(value) { value } else { "" };
+    _ objects! = cache.Cache(root = std.Path(root));
+    _ build! = manifest.Build();
+    _ clang! = if compiler == 0 { std.Path("clang") } else { std.Path(arg(args, compiler)) };
+    if (artifact == Output.executable && machine.provider == .wasi && compiler == 0) {
+        guard sdk.wasi_sdk_root() is .some(toolchain) else { return error("wasi_sdk_missing"); }
+        clang = std.path.join(toolchain.bytes(), "bin/clang");
+    }
+    UInt8[]&? sdkroot = if artifact != null { sdk.sdkroot_for_target(machine$.ref()) } else { null };
+    UInt8[]^? image! = null;
+    fs.FileLock? initial_build! = null;
+    if tracked && artifact is .some(kind) {
+        objects.build.enabled = true;
+        objects.build.context.text(canonical[..]);
+        objects.build.context.text(path);
+        objects.build.context.text(system_target.build_cache_key(machine$.ref(), kind).bytes());
+        objects.build.context.number(if release { UInt64(1) } else { UInt64(0) });
+        _ record = objects.build.path(root);
+        image = fs.read_all(record.bytes());
+        objects.prepare(clang.bytes(), sdkroot);
+        // 只有可信工具链首次交付同一目标时才等待。锁随本次驱动调用释放，等到锁后重新验证清单。
+        if objects.trusted && !(image$.ref() is .some(_)) && fs.create_dirs(root) {
+            initial_build = fs.acquire_file_lock(string.concat(record.bytes(), ".lock").bytes());
+            if initial_build$.ref() is .some(_) { image = fs.read_all(record.bytes()); }
+        }
+        objects.build.command.number(if fs.file_exists("src/compiler/core.jiang") { UInt64(1) } else { UInt64(0) });
+    }
+    manifest.Previous? previous = if image is .some(ref _ bytes) {
+        objects.build.decode(bytes$.get()[..])
+    } else { null };
+    if objects.trusted && previous is .some(old) && old.reusable && old.count() > 0
+        && string.equal(old.command, objects.build.command.slice()) {
+        objects.build.resumed = true;
+        objects.build.verified = true;
+        objects.build.reusable = true;
+        if publish(files$.mut_ref(), objects$.mut_ref(), dest, "", artifact, clang.bytes(), link_args$.ref(),
+            old.unaligned, release, machine$.ref(), stats, ends.slice(), 0, sdkroot, previous) is .some(status) {
+            return status;
+        }
+    }
+    if (jiang.emits_program(mode) && !string.equal(machine.llvm_triple.bytes(), "default-target")) {
+        emit.module_header(text$.mut_ref(), machine$.ref());
+    }
+    _ header = text.slice().length;
+    files.track_paths = artifact != null;
+    Bool unaligned! = false;
+    _ identity = if tracked || mode == .check && cache_dir != null {
+        system_target.cache_key(machine$.ref())
+    } else { std.String.from_valid_utf8("") };
+    // 上一次的整组输入可能已经过期。只借出同一构建上下文和工具链下的候选，逐项复核。
+    UInt8[]&? stages = if previous is .some(old) && old.reusable && objects.compiler != null
+        && string.equal(old.command, objects.build.command.slice()) { old.stages } else { null };
+    if (!jiang.compile(canonical[..], machine.build_target(), mode, selected, release, files$.mut_ref(),
+        text$.mut_ref(), diagnostics$.mut_ref(), unaligned$.mut_ref(),
+        cache_dir, identity.bytes(), stats, if split { ends$.mut_ref() } else { null },
+        if tracked { build$.mut_ref() } else { null }, objects.compiler, stages, objects.trusted)) {
+        reporter.report_to_stderr(diagnostics$.ref(), files$.ref());
+        return 1;
+    }
+    if (mode == .check) { return 0; }
+    files.resolved(path, canonical[..]);
+    build.context = objects.build.context$.move();
+    build.command = objects.build.command$.move();
+    objects.build = build;
+    if (!split) { ends.add(text.slice().length - header); }
+    if (artifact == null && output == 0) {
+        if (!io.stdout().write_all(text.slice())) { return error("cannot write output"); }
+        return 0;
     }
     if (fs.exists(dest)) {
         _ output_path = try fs.canonical_path(dest) catch { return error("invalid output path"); };
@@ -241,53 +306,90 @@ public async Int run(process.ProgramArguments args) {
         if (files.has_source(target)) { return error("input and output paths must differ"); }
     }
 
-    // WASI 的编译器与 sysroot 来自同一工具链，显式指定的链接驱动仍优先。
-    if (artifact == Output.executable && machine.provider == .wasi && compiler == 0) {
-        guard sdk.wasi_sdk_root() is .some(root) else { return error("wasi_sdk_missing"); }
-        _ driver = std.path.join(root.bytes(), "bin/clang");
-        return publish(files$.ref(), dest, text.slice(), artifact, driver.bytes(), link_args$.ref(),
-            unaligned, release, machine$.ref(), cache_dir, stats, ends.slice(), header);
-    }
-    UInt8[]& clang = if compiler == 0 { "clang" } else { arg(args, compiler) };
-    return publish(files$.ref(), dest, text.slice(), artifact, clang, link_args$.ref(),
-        unaligned, release, machine$.ref(), cache_dir, stats, ends.slice(), header);
+    return publish(files$.mut_ref(), objects$.mut_ref(), dest, text.slice(), artifact, clang.bytes(), link_args$.ref(),
+        unaligned, release, machine$.ref(), stats, ends.slice(), header, sdkroot, previous)$.some();
 }
 
-async Int publish(
-    ir.SourceManager& files, UInt8[]& dest, UInt8[]& text, Output? artifact,
+async Int? publish(
+    ir.SourceManager&! files, cache.Cache&! objects, UInt8[]& dest, UInt8[]& text, Output? artifact,
     UInt8[]& clang, list.ArrayList<UInt8[]&>& link_args, Bool unaligned, Bool release,
-    system_target.TargetInfo& machine, UInt8[]&? cache_dir, Bool stats, Int[]& ends, Int header
+    system_target.TargetInfo& machine, Bool stats, Int[]& ends, Int header,
+    UInt8[]&? sdkroot, manifest.Previous? previous
 ) {
+    if (dest.length == 0 || dest[dest.length - 1] == UInt8(47) || fs.dir_exists(dest)) {
+        return error("invalid output path");
+    }
     // 临时目录与目标同盘，保留文件名。链接器即使只写了部分内容也不会接触旧产物。
     _ parent = std.path.dirname(dest);
     UInt8[]& folder = if parent.length == 0 { "." } else { parent };
     _ directory = try fs.canonical_path(folder) catch { return error("invalid output directory"); };
-    guard process.temporary_directory(directory[..]) is .some(work) else { return error("cannot stage output"); }
-    _ staging = work.bytes();
-    defer fs.remove_tree(staging);
     Int start! = dest.length;
     while start > 0 && dest[start - 1] != UInt8(47) { start -= 1; }
-    _ staged = std.path.join(staging, dest[start..]);
-    UInt8[]& root = if cache_dir is .some(value) { value } else { "" };
-    _ objects! = cache.Cache(root = std.Path(root));
+    _ final_path = std.path.join(directory[..], dest[start..]);
+    _ tracked = objects.build.enabled;
+    if objects.build.resumed && previous is .some(old) {
+        if (!old.current(final_path.bytes())) { return null; }
+        if (fs.exists(dest)) {
+            _ real = try fs.canonical_path(dest) catch { return null; };
+            if (!string.equal(real[..], final_path.bytes())) { return null; }
+        }
+    }
+    guard process.temporary_directory(directory[..]) is .some(work) else { return error("cannot stage output"); }
+    defer fs.remove_tree(work.bytes());
+    _ staged = std.path.join(work.bytes(), dest[start..]);
+    _ libraries! = fields.Fields();
+    if (tracked) {
+        libraries = link_files(link_args);
+        objects.build.link.text(libraries.slice());
+    }
     if artifact is .some(kind) {
         // 动态库安装名不能包含发布后即删除的暂存目录。
         _ install = if kind == .dynamic_library && machine.os == .macos {
             std.path.join("@rpath", dest[start..])
         } else { std.Path("") };
-        if !native.compile(staged.bytes(), text, clang, machine, kind, release, unaligned,
-            objects$.mut_ref(), ends, header, link_args,
-            if install.bytes().length == 0 { null } else { install.bytes() }) {
+        guard native.compile(staged.bytes(), text, clang, machine, kind, release, unaligned,
+            objects, ends, header, link_args, if install.bytes().length == 0 { null } else { install.bytes() },
+            sdkroot, final_path.bytes(), previous) is .some(success) else { return null; }
+        if (!success) {
             if (kind == .object_file) { return error("object emission failed"); }
             return error("link failed");
         }
     } else if (!fs.write_all(staged.bytes(), text)) { return error("cannot write output"); }
-    if (!unchanged(files)) { return error("input changed during compilation"); }
-    _ final_path = std.path.join(directory[..], dest[start..]);
-    if (!fs.atomic_replace(staged.bytes(), final_path.bytes())) { return error("cannot publish output"); }
+    _ same = if objects.build.resumed && previous is .some(old) {
+        !objects.build.linked || old.current(final_path.bytes())
+    } else { unchanged(files, objects.build$.mut_ref()) };
+    _ resolved = try fs.canonical_path(folder) catch { return error("output directory changed"); };
+    if (!string.equal(directory[..], resolved[..])) { return error("output directory changed"); }
+    _ retained = tracked && !objects.build.linked;
+    if (!same || tracked && libraries.finish() != link_files(link_args).finish()) {
+        return error("input changed during compilation");
+    }
+    if (!objects.build.stage(previous, staged.bytes(), final_path.bytes())) {
+        return error("output changed during compilation");
+    }
+    if (!retained && !fs.atomic_replace(staged.bytes(), final_path.bytes())) { return error("cannot publish output"); }
     if (artifact != null) {
         if (stats) { objects.report(); }
         objects.publish();
+        if (tracked) {
+            _ saved = objects.build.enabled && !(retained && objects.build.resumed)
+                && objects.build.publish(objects.root.bytes(), final_path.bytes(), previous);
+            if (stats) { objects.build.report(saved); }
+        }
     }
     return 0;
+}
+
+/// 明示的链接文件保留输入顺序、规范路径及内容。隐式库搜索和驱动的外部依赖尚不能授权跳过链接。
+fields.Fields link_files(list.ArrayList<UInt8[]&>& args) {
+    _ files! = fields.Fields();
+    for arg in args.slice() {
+        if (arg.length == 0 || arg[0] == '-' || !fs.file_exists(arg)) { continue; }
+        _ path = try fs.canonical_path(arg) catch { continue; };
+        guard manifest.file_hash(path[..]) is .some(hash) else { continue; }
+        files.text(arg);
+        files.text(path[..]);
+        files.add(hash);
+    }
+    return files;
 }

@@ -1,0 +1,1709 @@
+#doc(module)
+    按源文件发布语义记录。声明与名字查找均在本轮作用域重绑，独立检查逐项复核实际读取。
+    检查证明不提供可执行正文。交付成功后只替换内容有变化的文件。
+#end
+import std;
+import ir;
+import func;
+import parametric;
+import arith;
+alias codec = ir.serialization;
+import aggregate;
+alias templates = import "./generics/template.jiang";
+alias parser = import "../syntax/parse.jiang";
+alias interfaces = import "../syntax/interface.jiang";
+alias jir = import "../program.jiang";
+alias jiang = import "../definitions.jiang";
+alias artifact = import "../comptime/artifact.jiang";
+alias convert = import "../conversion/context.jiang";
+alias stable = import "../stable.jiang";
+alias packages = import "../modules/graph.jiang";
+alias checked = import "./bodies.jiang";
+alias fields = import "../../support/fields.jiang";
+alias digest = import "../../support/blake3.jiang";
+alias list = import "../../support/list.jiang";
+alias map = import "../../support/map.jiang";
+alias string = import "../../support/string.jiang";
+alias fs = import "../../system/fs.jiang";
+alias env = import "../../system/env.jiang";
+alias process = import "../../system/process.jiang";
+alias io = import "../../system/io.jiang";
+
+Bool ordinary(ir.Context& ctx, Header header) {
+    _ m = header.method;
+    if m.kind is .destructor {
+        return header.input >= 0 && header.requirement == null
+            && m.parameters == null && m.clauses == null && m.async_attr == null && m.link_name == null
+            && m.lifetime_attr == null && !m.naked && !m.always_inline && m.entry == null;
+    }
+    if header.generic != null || header.is_method() {
+        if (m.evaluation != null || m.default_kind != .absent || !jiang.signatures.Index.editable(ctx, m, true)) {
+            return false;
+        }
+        // 实例方法只接受具体接收者。静态方法直调可以同时绑定容器和方法的形参。
+        if m.container != null {
+            if (m.is_static != (header.generic != null) || m.clauses != null && m.parameters == null
+                || m.lifetime_attr != null || m.requires_unsafe) { return false; }
+        } else if (m.parameters == null) { return false; }
+        if m.clauses is .some(clauses) {
+            for term in ctx.arguments(clauses) {
+                guard term is .attribute(attr) && jiang.GenericParameter.decode(ctx, attr) is .some(clause)
+                    && (clause.constant_type != null || clause.bounds != null) else { return false; }
+            }
+        }
+        if m.parameters is .some(params) {
+            for Int i in 0..params.count(ctx) {
+                if (params.get(ctx, i)$.some().default_type != null) { return false; }
+            }
+        }
+        if (m.inputs.has_defaults(ctx)) { return false; }
+    } else if (m.evaluation != null || !jiang.signatures.Index.independent_function(ctx, m, body_only = true)) {
+        return false;
+    }
+    return header.input >= 0 && header.requirement == null && (m.kind is .function || m.initializes())
+        && !m.naked && !m.always_inline && (header.generic == null || m.lifetime_attr == null && !m.requires_unsafe);
+}
+
+alias Hash = fields.Hash;
+alias Fields = fields.Fields;
+alias Header = jiang.headers.Header;
+
+struct Verified: Movable {
+    Fields reads;
+    Bool isolated;
+}
+public alias Checks = map.WyHashMap<Int, Verified>;
+
+/// 缓存里的引用只使用稳定声明键。当前声明位置只在本轮有效。
+struct Definition: Copyable {
+    Hash key;
+    Hash declaration;
+    Hash syntax;
+    Bool evaluates;
+    Bool generic;
+}
+
+struct Module: Movable {
+    Hash key;
+    Hash source;
+    Int revision = -1;
+    Hash? prior! = null;
+    Hash group! = Hash();
+    Hash previous_source! = Hash();
+    Hash exterior! = Hash();
+    Fields outline! = Fields();
+    list.ArrayList<UInt8> previous! = list.ArrayList<UInt8>();
+    Fields rows! = Fields();
+    Fields values! = Fields();
+    Fields dialects! = Fields();
+    list.ArrayList<ir.Attribute> keys! = list.ArrayList<ir.Attribute>();
+    Hash tags! = Hash();
+    Int first! = 0;
+    Int end! = 0;
+    Bool hit! = false;
+
+    std.Path path(Hash key, UInt8[]& root) {
+        _ leaf! = std.StringBuilder();
+        leaf.append(key.a, 16);
+        leaf.append(".");
+        leaf.append(key.b, 16);
+        leaf.append(".");
+        leaf.append(key.c, 16);
+        leaf.append(".");
+        leaf.append(key.d, 16);
+        leaf.append(".jiangmodule");
+        return std.path.join(root, leaf.slice());
+    }
+
+    /// 文件内容与整组证明分别比较，校验时一起覆盖。
+    Hash checksum(Hash contents, Hash group) {
+        _ pair! = Fields();
+        pair.add(contents);
+        pair.add(group);
+        return pair.finish();
+    }
+
+    /// 定长的声明头后跟带长度的证明。读入、局部编辑和逐定义复核共用同一边界。
+    @life(return: (bytes, bytes))
+    (UInt8[]&, UInt8[]&)? row(UInt8[]& bytes, Int&! cursor) {
+        _ start = cursor$.get();
+        if (bytes.length - start < 72) { return null; }
+        cursor$.set(start + 72);
+        guard fields.take(bytes, cursor) is .some(proof) && proof.length >= 64 else { return null; }
+        return (bytes[start..start + 72], proof);
+    }
+
+    /// 先校验整份文件、归属和行边界。源码变化后仍能按定义匹配其中未改动的部分。
+    @life(return: data)
+    UInt8[]&? open(Self&! self, UInt8[]& data) {
+        if (data.length < 184 || fields.hash_at(data, 0) != self.key) { return null; }
+        _ end = data.length - 64;
+        _ sum = digest.blake3_hash(data[..end]);
+        _ group = fields.hash_at(data, end);
+        if (Self.checksum(sum, group) != fields.hash_at(data, end + 32)) { return null; }
+        Int pos! = 96;
+        guard fields.take(data[..end], pos$.mut_ref()) is .some(outline)
+            && fields.take(data[..end], pos$.mut_ref()) is .some(rows) else { return null; }
+        guard fields.take(data[..end], pos$.mut_ref()) is .some(values) else { return null; }
+        if (pos < end) {
+            guard fields.take(data[..end], pos$.mut_ref()) is .some(section) && pos == end else { return null; }
+            self.dialects.raw(section);
+        }
+        Int cursor! = 0;
+        while cursor < rows.length {
+            if (Self.row(rows, cursor$.mut_ref()) == null) { return null; }
+        }
+        self.previous_source = fields.hash_at(data, 32);
+        self.exterior = fields.hash_at(data, 64);
+        if (self.previous_source == self.source) { self.outline.raw(outline); }
+        self.group = group;
+        self.prior = sum;
+        self.values.raw(values);
+        return rows;
+    }
+
+    /// 声明摘要用于快速排除。证明依次保存正文语法、解析后的签名和有序读取。
+    Void record(Self&! self, Definition entry, Fields& reads, Bool isolated) {
+        self.rows.add(entry.key);
+        self.rows.add(entry.declaration);
+        self.rows.number(if isolated { 1 } else { 0 });
+        self.rows.number(UInt64(32 + reads.slice().length));
+        self.rows.add(entry.syntax);
+        self.rows.raw(reads.slice());
+    }
+
+    Fields? image(self, Hash group, Bool refresh) {
+        _ image! = Fields();
+        image.add(self.key);
+        image.add(self.source);
+        image.add(self.exterior);
+        image.text(self.outline.slice());
+        image.text(self.rows.slice());
+        image.text(self.values.slice());
+        if (self.dialects.slice().length != 0) { image.text(self.dialects.slice()); }
+        _ sum = image.finish();
+        if (self.prior == sum && (!refresh || self.group == group)) { return null; }
+        image.add(group);
+        image.add(Self.checksum(sum, group));
+        return image;
+    }
+}
+
+/// 当前编译的稳定键和本轮位置相互映射。旧记录没有权限创建声明或重排重载链。
+struct Bindings: Movable {
+    map.WyHashMap<Int, Definition> entries! = map.WyHashMap<Int, Definition>();
+    map.WyHashMap<Int, Bool> demand! = map.WyHashMap<Int, Bool>();
+    map.WyHashMap<Hash, Int> headers! = map.WyHashMap<Hash, Int>();
+    map.WyHashMap<Hash, Int> owners! = map.WyHashMap<Hash, Int>();
+    map.WyHashMap<Hash, ir.Symbol?> scopes! = map.WyHashMap<Hash, ir.Symbol?>();
+
+    Void add_module(Self&! self, stable.Identities&! ids, Int owner, Hash key) {
+        self.owners.set(key, owner);
+        self.scopes.set(key, ids.names.scope_at(owner));
+        _ imports = ids.names.import_scope(ids.ctx, owner);
+        self.scopes.set(ids.scope(imports), imports);
+    }
+
+    Bool add(
+        Self&! self, stable.Identities&! ids, jiang.FunctionOps ops, Header header, Int position
+    ) {
+        _ key = ids.symbol(header.symbol);
+        if (self.headers.has(key) || self.entries.has(header.input)) { return false; }
+        _ item = ids.files.ref_at(header.input);
+        _ attrs = item.attrs(item.root());
+        _ storage = header.method.evaluation == jiang.Evaluation.storage;
+        if (!storage && header.method.kind is .function && attrs[0] != header.method.result) { return false; }
+        _ declaration! = Fields();
+        declaration.add(key);
+        if !self.demand.empty() { declaration.text(if self.demand.has(header.owner) { "lazy" } else { "root" }); }
+        declaration.number(if ids.names.selected_entry() == header.symbol { 1 } else { 0 });
+        for attr in attrs { declaration.add(ids.attr(attr)); }
+        self.headers.set(key, position);
+        _ evaluates = if ids.files.deferred(header.input) is .some(span) { span.evaluates }
+            else { ops.evaluates_body(ids.ctx, item) };
+        self.entries.set(header.input, Definition(key = key, declaration = declaration.finish(),
+            syntax = ids.syntax(header.input), evaluates = evaluates, generic = header.generic != null));
+        return true;
+    }
+
+    /// 同名链接声明的类型拼写不同或存在多个实现时，交给原批次按源码顺序诊断。
+    /// 此处不发布签名，所有链接声明仍须经过本轮签名解析和目标 ABI 检查。
+    Void shared_links(Self&! self, stable.Identities&! ids) {
+        _ ctx = ids.ctx;
+        _ names = ids.names;
+        _ shared = names.shared_links(ctx);
+        _ groups! = map.WyHashMap<ir.Attribute, Int?>();
+        for id in shared.slice() {
+            _ header = names.header(id)$.some()$.get();
+            _ name = header.link_name(ctx)$.some();
+            guard self.entries.has(header.input) else { groups.set(name, null); continue; }
+            Int?&! slot = groups.get_or_insert(name, header.index);
+            guard slot$.get() is .some(index) && index != header.index else { continue; }
+            _ prior = names.function_headers()[index];
+            if !Self.same_annotations(ids, header, prior) { slot$.set(null); }
+            else if (!header.method.external()) { slot$.set(header.index); }
+        }
+        for id in shared.slice() {
+            _ header = names.header(id)$.some();
+            if groups.get(header.link_name(ctx)$.some())$.some()$.get() == null
+                && self.entries.take(header.input) is .some(entry) { self.headers.remove(entry.key); }
+        }
+    }
+
+    Bool same_annotations(stable.Identities&! ids, Header a, Header b) {
+        if (!a.method.external() && !b.method.external() || a.method.inputs.length != b.method.inputs.length) {
+            return false;
+        }
+        guard a.method.result is .some(x) && b.method.result is .some(y) && ids.attr(x) == ids.attr(y)
+            else { return false; }
+        for Int i in 0..a.method.inputs.length {
+            guard a.method.inputs.get(ids.ctx, i)$.some().annotation is .some(left)
+                && b.method.inputs.get(ids.ctx, i)$.some().annotation is .some(right)
+                && ids.attr(left) == ids.attr(right) else { return false; }
+        }
+        return true;
+    }
+
+    /// 逐段核对正文以外的原始字节。省略的位置仍绑定原声明，不能把插入、移除或移动误判成正文编辑。
+    Hash exterior(
+        self, ir.Context& ctx, jiang.symbols.Symbols& names, jiang.Files& files, Int owner, UInt8[]& rows,
+        list.ArrayList<(Int, Int)>&! edits
+    ) {
+        _ file = names.file_at(owner)$.some();
+        _ input = files.find(file)$.some();
+        _ first = files.roots(file)[0];
+        _ spans! = list.ArrayList<(Int, Int, Hash)>();
+        Int pos! = 0;
+        while pos < rows.length {
+            guard Module.row(rows, pos$.mut_ref()) is .some(head, proof) else { return Hash(); }
+            if (fields.word(head, 64) != 1) { continue; }
+            _ key = fields.hash_at(head, 0);
+            guard proof.length == 64 && self.headers.get(key) is .some(position) else { return Hash(); }
+            _ header = names.function_headers()[position$.get()];
+            _ at = header.input - first;
+            guard header.owner == owner && at >= 0 && at < input.ranges.len()
+                && input.ranges.get(at) is .some(span) && !span.expression && span.generated == 0
+                && self.entries.get(header.input) is .some(entry) && !entry.evaluates
+                && entry.declaration == fields.hash_at(head, 32) else { return Hash(); }
+            spans.add((span.start, span.end, key));
+            if fields.hash_at(proof, 0) != entry.syntax {
+                edits.add((position$.get(), pos - proof.length));
+            }
+        }
+        if (spans.empty()) { return Hash(); }
+        _ ranges = spans.slice();
+        return ctx.sources.read<Hash>(ir.SourceId(file), input.revision, { [ranges] bytes =>
+            _ data! = Fields();
+            Int cursor! = 0;
+            for span in ranges {
+                if (span[0] < cursor || span[1] > bytes.length) { return Hash(); }
+                data.text(bytes[cursor..span[0]]);
+                data.add(span[2]);
+                cursor = span[1];
+            }
+            data.text(bytes[cursor..]);
+            data.finish()
+        }) ?? Hash();
+    }
+
+    /// 形参和聚合签名分量按当前声明的槽位重绑。常量和标量直接使用通用 IR 参数编码。
+    codec.Bindings? slots(convert.Context& p, Header caller) {
+        _ ctx = p.ctx$.ref();
+        _ env! = codec.Bindings();
+        guard env.bind(arith.dialect(ctx), "core.arith", 1) && env.bind(jiang.dialect(ctx), "jiang", 1)
+            && p.published_signature(caller.symbol) is .some(sig) else { return null; }
+        env.reference(.type_ref(p.functions.unit_type));
+        if p.character is .some(t) { env.reference(.type_ref(t)); }
+        for Int i in 0..func.arity(ctx, sig) + 1 {
+            _ t = func.component(ctx, sig, i)$.some();
+            if (ctx.dialect_of(t) == aggregate.dialect(ctx)) { env.reference(.type_ref(t)); }
+        }
+        if caller.generic is .some(decl) && !templates.formals(ctx, env$.mut_ref(), decl) { return null; }
+        return env;
+    }
+
+    Fields? arguments(
+        self, convert.Context& p, stable.Identities& ids, jiang.signatures.Index& index, Header caller,
+        ir.Parameter[]& values
+    ) {
+        _ ctx = p.ctx$.ref();
+        guard Self.slots(p, caller) is .some(initial) else { return null; }
+        _ env! = initial;
+        _ names! = Fields();
+        for value in values {
+            if env.contains(value) { continue; }
+            if value is .type_ref(t) {
+                if (ctx.dialect_of(t) == arith.dialect(ctx)) { continue; }
+                guard aggregate.nominal_symbol(ctx, t) is .some(symbol) && aggregate.applied(ctx, t) == null
+                    else { return null; }
+                _ owner = index.symbols_view().owner(symbol);
+                _ name = ctx.symbol_name(symbol);
+                if (index.named_type(ctx, p.resolution$.ref(), owner, name, false) != t) { return null; }
+                names.add(ids.module(owner));
+                names.text(name);
+                env.reference(value);
+            } else {
+                guard jiang.ConstArg.decode(ctx, value) is .some(arg) && arg.bits(ctx) != null else { return null; }
+            }
+        }
+        _ writer! = codec.Writer(ctx = ctx, bindings = env$.ref(), origin = caller.location);
+        writer.out.text(names.slice());
+        for value in values { if (!writer.parameter(value)) { return null; } }
+        return writer.out;
+    }
+
+    /// 只处理无关联项和排除条件的直接协议。方法签名和当前形参的绑定都属于模板的输入。
+    Hash? signature_fact(
+        convert.Context& p, stable.Identities&! ids, jiang.signatures.Index& index, Header header, ir.Attribute sig
+    ) {
+        _ base = stable.signature_fact(ids, header, sig);
+        guard header.generic is .some(decl) else { return base; }
+        _ ctx = ids.ctx;
+        _ key! = Fields();
+        key.add(base);
+        if header.is_method() {
+            guard ctx.scope(header.symbol) is .some(owner) && ids.names.nominal_syntax(owner) != null
+                && p.resolution.layout(ctx, owner) is .some(t) else { return null; }
+            _ outer = if index.outer_parameters(owner) is .some(params) { ctx.arguments(params).length - 1 } else { 0 };
+            _ local = if header.method.parameters is .some(items) { items.count(ctx) } else { 0 };
+            if (ctx.arguments(decl).length != 1 + outer + local) { return null; }
+            key.number(UInt64(outer));
+            key.add(ids.accessible_layout(t));
+        }
+        for arg in ctx.arguments(decl)[1..] {
+            guard arg is .symbol_ref(formal) else { continue; }
+            _ bounds = index.layouts().formals.bounds(ctx, formal);
+            if (bounds.excluded != null || bounds.projections.attribute() != null) { return null; }
+            if bounds.encode(ctx) is .some(value) { key.add(ids.attr(value)); }
+            guard bounds.named is .some(set) else { continue; }
+            for term in ctx.arguments(set) {
+                guard term is .symbol_ref(parent) else { return null; }
+                key.add(ids.symbol(parent));
+                _ next! = ids.names.last_requirement(parent);
+                while next is .some(symbol) {
+                    guard ids.names.header(symbol) is .some(method) && method.requirement == parent
+                        && method.method.form == .prototype && method.method.parameters == null
+                        && method.input >= 0 else { return null; }
+                    key.add(ids.symbol(symbol));
+                    key.add(ids.syntax(method.input));
+                    next = method.previous;
+                }
+            }
+        }
+        return key.finish();
+    }
+
+    /// 按需库逐个应用复核实现，不能把其他调用方恰好装入的方法计入当前证明。
+    Hash? instance_fact(
+        self, convert.Context& p, stable.Identities&! ids, jiang.signatures.Index& index,
+        Header header, ir.Attribute sig, parametric.Application app, ir.Attribute applied
+    ) {
+        if header.requirement != null {
+            _ key! = Fields();
+            key.add(stable.signature_fact(ids, header, sig));
+            key.add(ids.attr(applied));
+            return key.finish();
+        }
+        guard Self.signature_fact(p, ids, index, header, sig) is .some(signature) else { return null; }
+        return stable.application_fact(ids, if self.demand.empty() { p.resolution$.ref() } else { null },
+            index.layouts(), signature, app, applied);
+    }
+
+    /// 协议分派只接受当前模板形参上的直接要求。具体实现由外层应用复核。
+    Bool requirement(ir.Context& ctx, jiang.signatures.Index& index, Header caller, Header target) {
+        guard caller.generic is .some(decl) && target.requirement is .some(parent) else { return false; }
+        for arg in ctx.arguments(decl)[1..] {
+            if arg is .symbol_ref(formal) && jiang.constraints.includes_trait(ctx,
+                index.layouts().formals.bounds(ctx, formal).named, parent) { return true; }
+        }
+        return false;
+    }
+
+    /// 取址没有调用实参，接收者必须能确定全部形参。
+    Bool addressable(Header header) {
+        return header.method.is_static && header.method.parameters == null;
+    }
+
+    Bool instances(
+        self, convert.Context& p, stable.Identities&! ids, jiang.signatures.Index& index,
+        Header caller, checked.Function& item, Fields&! deps, map.WyHashMap<Int, Bool>&! records,
+        codec.Bindings&! slots
+    ) {
+        _ ctx = ids.ctx;
+        _ body = item.body$.ref();
+        _ first = if item.generic || item.applications > 0 || !records.empty() { 1 } else { item.cleanup_start };
+        if (first == 0) { return true; }
+        Int count! = 0;
+        Int pending! = records.len();
+        for Int i in first..body.operation_count() {
+            _ op = body.operation(i);
+            if !records.empty() && p.packed(body, op) {
+                _ t = body.type_of(body.result(op));
+                guard aggregate.identity(ctx, t) is .some(parent) && records.get_mut(parent.index) is .some(seen)
+                    else { continue; }
+                if (!self.record_instance(p, ids, index, caller, t, parent, deps)) { return false; }
+                if (!seen$.get()) { seen$.set(true); pending -= 1; }
+                continue;
+            }
+            _ kind = ctx.prototype(body.name(op));
+            if (kind != p.source.call && kind != p.source.address_of && kind != p.drop) { continue; }
+            if (body.attrs(op).length != 1) { return false; }
+            guard func.symbol(ctx, body.attrs(op)[0]) is .some(symbol) else { return false; }
+            guard parametric.Application.from_symbol(ctx, symbol) is .some(app) else { continue; }
+            guard parametric.owner(ctx, app.declaration) is .some(owner)
+                && ids.names.header(owner) is .some(header) && header.generic == app.declaration else { return false; }
+            if (kind == p.source.address_of && !Self.addressable(header$.get())) { return false; }
+            guard self.arguments(p, ids, index, caller, app.actuals(ctx)) is .some(args) else { return false; }
+            if (item.generic && kind != p.drop) { slots.reference(.attribute(body.attrs(op)[0])); }
+            guard p.published_signature(header.symbol) is .some(prototype) else { return false; }
+            _ requirement = Self.requirement(ctx, index, caller, header$.get());
+            if requirement {
+                guard kind == p.source.call && app.actuals(ctx).length == 1 && app.evidence == null
+                    && app.argument(ctx, 0) is .type_ref(t) && parametric.parameter_symbol(ctx, t) != null
+                    else { return false; }
+            } else {
+                guard header.requirement == null && self.entries.get(header.input) is .some(entry)
+                    && entry.generic else { return false; }
+            }
+            guard self.instance_fact(p, ids, index, header$.get(), prototype, app, body.attrs(op)[0])
+                is .some(fact) else { return false; }
+            deps.number(if requirement { 5 } else if kind == p.source.address_of { 9 } else { 4 });
+            deps.add(ids.symbol(owner));
+            deps.text(args.slice());
+            deps.add(fact);
+            // 所有权检查追加的析构不占显式应用的计数。
+            if (kind != p.drop) { count += 1; }
+        }
+        _ expected = if item.applications > 0 { item.applications } else { 0 };
+        return count == expected && pending == 0;
+    }
+
+    parametric.Application? application(
+        self, convert.Context& p, jiang.signatures.Index& index, Header caller, ir.Attribute decl, UInt8[]& bytes
+    ) {
+        _ ctx = p.ctx$.ref();
+        Int i! = 0;
+        guard fields.take(bytes, i$.mut_ref()) is .some(names)
+            && Self.slots(p, caller) is .some(initial) else { return null; }
+        _ env! = initial;
+        Int pos! = 0;
+        while pos < names.length {
+            if (names.length - pos < 32) { return null; }
+            _ key = fields.hash_at(names, pos);
+            pos += 32;
+            guard self.owners.get(key) is .some(owner) && fields.take(names, pos$.mut_ref()) is .some(name)
+                && index.named_type(ctx, p.resolution$.ref(), owner$.get(), name, false) is .some(t)
+                else { return null; }
+            env.reference(.type_ref(t));
+        }
+        _ reader! = codec.Reader(ctx = ctx, bindings = env$.ref(), origin = caller.location, bytes = bytes[i..]);
+        _ args! = list.ArrayList<ir.Parameter>();
+        for Int j in 1..ctx.arguments(decl).length {
+            guard reader.parameter() is .some(value) else { return null; }
+            args.add(value);
+        }
+        if (!reader.done()) { return null; }
+        guard jiang.Instance.bind_args(ctx, decl, args.slice()) is .some(binding) else { return null; }
+        return binding.application;
+    }
+
+    parametric.Application? instance(
+        self, convert.Context& p, jiang.signatures.Index& index, Header caller, Header header, UInt8[]& bytes
+    ) {
+        _ ctx = p.ctx$.ref();
+        guard self.application(p, index, caller, header.generic$.some(), bytes) is .some(app) else { return null; }
+        if (header.requirement != null) { return app; }
+        _ checked = try index.implementations().check(ctx, index.layouts(), caller.owner,
+            jiang.Instance(application = app), caller.location, true) catch { return null; };
+        return checked.application;
+    }
+
+    /// 同一名字只产生一次查找请求，但每种实际构造的记录都可能有自己的扩展候选。
+    Bool record_instance(
+        self, convert.Context& p, stable.Identities&! ids, jiang.signatures.Index& index, Header caller,
+        ir.Type t, ir.Symbol parent, Fields&! deps
+    ) {
+        _ ctx = ids.ctx;
+        guard aggregate.applied(ctx, t) is .some(key) else { return false; }
+        guard self.arguments(p, ids, index, caller, ctx.arguments(key)[1..]) is .some(args) else { return false; }
+        deps.number(10);
+        deps.add(ids.module(ids.names.owner(parent)));
+        deps.text(ctx.symbol_name(parent));
+        deps.text(args.slice());
+        deps.add(ids.accessible_layout(t));
+        return true;
+    }
+
+    Void named(Fields&! deps, UInt64 kind, Hash scope, UInt8[]& name, Hash result) {
+        deps.number(kind);
+        deps.add(scope);
+        deps.text(name);
+        deps.add(result);
+    }
+
+    /// 未知读取、所有权证明及联合约束仍须重新检查。
+    Bool independent(
+        self, convert.Context& p, stable.Identities&! ids, jiang.signatures.Index& index, checked.Functions& functions,
+        ir.Symbol symbol, Fields&! deps, templates.Transfers&? uses = null
+    ) {
+        _ ctx = p.ctx$.ref();
+        _ reads! = list.ArrayList<ir.RequestObservation>();
+        _ names = ids.names;
+        guard names.header(symbol) is .some(caller)
+            && functions.published_function(ctx.shared$.ref(), symbol) is .some(item)
+            && item.version is .some(version)
+            && functions.reusable_check(ctx, item, version, self.demand.has(caller.owner))
+            && ctx.shared.read_inputs(version, reads$.mut_ref())
+            else { return false; }
+        _ records! = map.WyHashMap<Int, Bool>();
+        _ applications! = Fields();
+        _ env! = codec.Bindings();
+        if caller.generic is .some(decl) {
+            guard uses is .some(transfer) else { return false; }
+            _ body = item.body$.ref();
+            _ initial! = templates.bindings(ctx, body.attrs(body.root())[0], decl);
+            _ supported = initial$.ref() is .some(_);
+            if initial$.move() is .some(slots) { env = slots; }
+            if !self.instances(p, ids, index, caller$.get(), item, applications$.mut_ref(),
+                records$.mut_ref(), env$.mut_ref()) { return false; }
+            if supported && templates.encode(ctx, body, item.facts$.ref(), env$.mut_ref(),
+                transfer, names, reads.slice()) is .some(data)
+                && Cache.template_source(ids, caller$.get()) is .some(source) {
+                deps.number(UInt64(data.slice().length + 32));
+                deps.add(source);
+                deps.raw(data.slice());
+            } else { deps.number(0); }
+        }
+        Bool syntax! = false;
+        for read in reads.slice() {
+            _ key = read.key();
+            _ args = ctx.parameters(key);
+            guard ctx.dialect_of(key) == jiang.dialect(ctx) && args.length > 0 else { return false; }
+            _ name = ctx.attribute_name(key);
+            if string.equal(name, "type_lookup") {
+                guard args.length == 2 && args.get(0) is .integer(owner) && args.get(1) is .attribute(label)
+                    && jiang.spelling(ctx, ctx.attribute_name(label)) == label
+                    && stable.type_fact(ids, p.resolution$.ref(), index, owner, label) is .some(fact)
+                    else { return false; }
+                Self.named(deps, 3, ids.module(owner), ctx.attribute_name(label), fact);
+                continue;
+            }
+            guard args.get(0) is .symbol_ref(target) else { return false; }
+            if string.equal(name, "function_syntax") && target == symbol { syntax = true; continue; }
+            if string.equal(name, "name_lookup") {
+                if ctx.scope(target) is .some(parent) && names.nominal_syntax(parent) != null {
+                    // 后续构造器自身的重载链由 restore_rows 调用 resolve_item 重新检查。
+                    if (caller.method.initializes() && target != symbol && caller.family(ctx) == target) { continue; }
+                    // 隐式字段构造依赖没有显式构造器。其他成员查询仍回到求解器。
+                    _ owner = names.owner(parent);
+                    _ label = ctx.symbol_name(parent);
+                    guard string.equal(ctx.symbol_name(target), "init") && !names.has_constructor(parent)
+                        && names.container(ctx, owner, label) == parent
+                        && p.resolution.layout(ctx, parent) is .some(t)
+                        && stable.type_fact(ids, p.resolution$.ref(), index, owner, jiang.spelling(ctx, label))
+                            is .some(fact) else { return false; }
+                    if aggregate.applied(ctx, t) != null {
+                        if (caller.generic != null) { return false; }
+                        records.set(parent.index, false);
+                    }
+                    Self.named(deps, 8, ids.module(owner), label, fact);
+                } else {
+                    // 作用域与拼写可重建稳定请求键，记录中只需额外保存结果摘要。
+                    _ scope = ids.scope(ctx.scope(target));
+                    if (!self.scopes.has(scope)) { return false; }
+                    Self.named(deps, 1, scope, ctx.symbol_name(target), ids.lookup(target).result);
+                }
+                continue;
+            }
+            guard string.equal(name, "signature_request") && names.header(target) is .some(header)
+                else { return false; }
+            if Self.requirement(ctx, index, caller$.get(), header$.get()) {
+                if (p.published_signature(header.symbol) != read.value) { return false; }
+                continue;
+            }
+            guard self.entries.get(header.input) is .some(entry)
+                && (target == symbol || !entry.generic || item.applications > 0)
+                && p.published_signature(header.symbol) == read.value else { return false; }
+            if (target == symbol) { continue; }
+            // 实现由协议应用重选。直接成员调用还需重查接收者的候选集合。
+            if (header.is_method() && !entry.generic && header.method.kind is .function) { return false; }
+            if (header.method.initializes() && !jiang.ownership.initializers.independent(ctx, read.value)) {
+                return false;
+            }
+            // 解析过的签名按结果复核，包括函数值内部的借用来源和调用权限。
+            deps.number(0);
+            deps.add(entry.key);
+            deps.add(stable.signature_fact(ids, header$.get(), read.value));
+        }
+        // 签名读取包含未选中的重载。只有检查队列实际遍历的边才能要求装入库实现。
+        if !self.demand.empty() {
+            _ targets! = list.ArrayList<ir.Symbol>();
+            functions.collect_group(p, names, item, targets$.mut_ref());
+            for id in targets.slice() {
+                if (id != symbol && jiang.captures.publisher(ctx, id) == symbol) { continue; }
+                guard names.origin(ctx, id) is .some(target) else { return false; }
+                if (!self.demand.has(target.owner)) { continue; }
+                // 协议原型没有正文。具体实现由实际应用的接收类型和本轮选择共同决定。
+                if (target.requirement != null && target.method.form == .prototype) { continue; }
+                guard self.entries.get(target.input) is .some(entry) else { return false; }
+                deps.number(6);
+                deps.add(entry.key);
+                deps.add(entry.declaration);
+            }
+        }
+        if (!syntax) { return false; }
+        if (item.generic) { deps.raw(applications.slice()); return true; }
+        return self.instances(p, ids, index, caller$.get(), item, deps, records$.mut_ref(), env$.mut_ref());
+    }
+
+    /// 用已发布的接收者重绑成员。需要标签、类型排名或重新推导实参时交回正文。
+    async Bool member(
+        convert.Context& p, jiang.signatures.Index& index, Header caller, Header header, ir.Attribute sig,
+        parametric.Application? app = null
+    ) {
+        _ ctx = p.ctx$.ref();
+        ir.Type t;
+        if app is .some(binding) {
+            guard p.resolution.receiver(ctx, header.symbol) is .some(pattern) else { return false; }
+            t = jiang.Instance(application = binding).result_type(ctx, pattern);
+            index.layouts().ensure(ctx, t);
+        } else {
+            t = jiang.ownership.initializers.destination(ctx, sig);
+            if (aggregate.applied(ctx, t) != null || !jiang.ownership.initializers.independent(ctx, sig)) {
+                return false;
+            }
+        }
+        _ name = header.method.name;
+        _ choices = if app == null && string.equal(ctx.attribute_name(name), "init") {
+            try index.constructor(ctx, p.resolution$.ref(), t, caller.location) catch { return false; }
+        } else {
+            try index.receiver(ctx, p.resolution$.ref(), t, name, caller.location, true) catch { return false; }
+        };
+        // 不重演重载排序和默认参数匹配。多个候选交回调用点检查。
+        if (choices.candidates.len() != 1) { return false; }
+        _ selected = choices.candidates.slice()[0];
+        return !selected.hidden && selected.signature == sig && selected.generic == header.generic;
+    }
+
+    /// 完整检查要求满足所有约束。按需库只在转发链闭合后读取实际调用的方法。
+    async Bool conformances(
+        convert.Context& p, jiang.signatures.Index& index, parametric.Application app, ir.Location site
+    ) {
+        _ ctx = p.ctx$.ref();
+        _ args = ctx.arguments(app.declaration);
+        _ binding = jiang.Instance(application = app);
+        for Int i in 1..args.length {
+            guard args[i] is .symbol_ref(formal) && index.layouts().formals.bounds(ctx, formal).named is .some(set)
+                else { continue; }
+            guard app.argument(ctx, i - 1) is .type_ref(t) else { return false; }
+            if (parametric.parameter_symbol(ctx, t) != null) { continue; }
+            for term in ctx.arguments(set) {
+                guard term is .symbol_ref(parent)
+                    && binding.provider_for(ctx, t, parent) is .some(provider)
+                    && index.require_implementation(ctx, p.resolution$.ref(), provider, parent, null, site) == null
+                    else { return false; }
+            }
+        }
+        return true;
+    }
+
+    /// 局部构造的记录可能从未出现在函数签名中。仅在首次重查这个名字时求出声明布局。
+    /// 在构造点重新实例化，约束或可见扩展改变时交回完整求解。
+    async Bool record_matches(
+        self, convert.Context& p, stable.Identities&! ids, jiang.signatures.Index& index,
+        Header caller, ir.Symbol symbol, UInt8[]& actuals, Hash layout
+    ) {
+        _ ctx = ids.ctx;
+        guard caller.generic == null && index.outer_parameters(symbol) is .some(params)
+            && p.resolution.layout(ctx, symbol) is .some(pattern)
+            && self.application(p, index, caller, params, actuals) is .some(app) else { return false; }
+        _ batch! = jiang.generic_checks.Batch();
+        _ t = try index.instantiate(ctx, p.resolution$.ref(), pattern, jiang.Instance(application = app),
+            caller.location, batch$.mut_ref()) catch { return false; };
+        if (!batch.items.empty() || !batch.requirements.items.empty() || ids.accessible_layout(t) != layout) {
+            return false;
+        }
+        _ choices = try index.constructor(ctx, p.resolution$.ref(), t, caller.location) catch { return false; };
+        return choices.direct is .some(.record(_, _, _, _));
+    }
+
+    async Bool recheck(
+        self, convert.Context& p, stable.Identities&! ids, jiang.signatures.Index& index, UInt8[]& bytes,
+        Checks& verified, Int&! instances, Header caller, templates.Image&! image, list.ArrayList<ir.Symbol>&! demands,
+        Bool dispatch
+    ) {
+        _ ctx = ids.ctx;
+        _ names = ids.names;
+        Int i! = 0;
+        while i < bytes.length {
+            if (bytes.length - i < 72) { return false; }
+            _ kind = fields.word(bytes, i);
+            _ key = fields.hash_at(bytes, i + 8);
+            i += 40;
+            ir.Attribute? request! = null;
+            if kind == 0 || kind == 6 {
+                guard self.headers.get(key) is .some(position) else { return false; }
+                _ header = names.function_headers()[position$.get()];
+                guard self.entries.get(header.input) is .some(entry)
+                    && (!entry.generic || caller.generic != null || verified.has(header.input)) else { return false; }
+                _ expected = fields.hash_at(bytes, i);
+                if kind == 6 {
+                    if (entry.declaration != expected) { return false; }
+                    demands.add(header.symbol);
+                } else {
+                    guard index.signature_read(ctx, p.resolution$.ref(), header) is .some(read)
+                        && stable.signature_fact(ids, header, read.value) == expected else { return false; }
+                    if (header.method.initializes() && !Self.member(p, index, caller, header, read.value)) {
+                        return false;
+                    }
+                    if (caller.generic != null && entry.generic) { image.edges.add(header.input); }
+                    if (caller.generic != null) { image.reads.add(read); }
+                }
+            } else if kind == 4 || kind == 5 || kind == 9 {
+                guard self.headers.get(key) is .some(position) else { return false; }
+                _ header = names.function_headers()[position$.get()];
+                if kind == 5 {
+                    guard Self.requirement(ctx, index, caller, header)
+                        && index.signature_read(ctx, p.resolution$.ref(), header) is .some(read) else { return false; }
+                    image.reads.add(read);
+                } else if caller.generic != null { image.edges.add(header.input); }
+                else if (!verified.has(header.input)) { return false; }
+                guard (kind == 5) == (header.requirement != null) && header.generic != null
+                    && fields.take(bytes, i$.mut_ref()) is .some(args)
+                    && bytes.length - i >= 32 && self.instance(p, index, caller, header, args) is .some(app)
+                    && p.published_signature(header.symbol) is .some(prototype)
+                    && jiang.applications.signature(ctx, index.layouts(), prototype, jiang.Instance(application = app),
+                        index.implementations()) is .some(sig) else { return false; }
+                if kind != 5 {
+                    if (kind == 9 && !Self.addressable(header)) { return false; }
+                    if header.method.kind is .destructor {
+                        guard kind == 4 && caller.generic == null && func.component(ctx, sig, 1) is .some(slot)
+                            && p.element(slot) is .some(t) && jiang.shapes.destructor(ctx, names, t) == header.symbol
+                            else { return false; }
+                    } else if header.is_method() && !Self.member(p, index, caller, header, prototype, app) {
+                        return false;
+                    }
+                    if (!dispatch && !Self.conformances(p, index, app, caller.location)) { return false; }
+                }
+                if (self.instance_fact(p, ids, index, header, prototype, app, sig) != fields.hash_at(bytes, i)) {
+                    return false;
+                }
+                jiang.applications.Use use = if kind == 5 { .requirement }
+                    else if kind == 9 { .address } else { .direct };
+                if (caller.generic != null || dispatch) { image.calls.add((sig, use)); }
+                instances$.set(instances$.get() + 1);
+            } else if kind == 1 {
+                guard self.scopes.get(key) is .some(scope) && fields.take(bytes, i$.mut_ref()) is .some(label)
+                    && bytes.length - i >= 32 && ctx.intern_symbol(scope$.get(), label) is .some(symbol)
+                    && ids.lookup(symbol).matches_input(stable.lookup_key(key, label), fields.hash_at(bytes, i))
+                    else { return false; }
+                if (caller.generic != null) { request = p.resolution.ops.lookup_key(ctx, symbol); }
+            } else if kind == 10 {
+                guard self.owners.get(key) is .some(owner) && fields.take(bytes, i$.mut_ref()) is .some(label)
+                    && names.container(ctx, owner$.get(), label) is .some(symbol)
+                    && fields.take(bytes, i$.mut_ref()) is .some(args) && bytes.length - i >= 32
+                    && self.record_matches(p, ids, index, caller, symbol, args, fields.hash_at(bytes, i))
+                    else { return false; }
+            } else {
+                guard (kind == 3 || kind == 8) && self.owners.get(key) is .some(owner)
+                    && fields.take(bytes, i$.mut_ref()) is .some(label) && bytes.length - i >= 32
+                    else { return false; }
+                _ fact = stable.type_fact(ids, p.resolution$.ref(), index, owner$.get(), jiang.spelling(ctx, label),
+                    resolve = true);
+                if (fact != fields.hash_at(bytes, i)) { return false; }
+                if kind == 8 {
+                    // 用调用点的可见范围重查扩展。单看记录的成员表会漏掉新增的扩展构造器。
+                    guard names.container(ctx, owner$.get(), label) is .some(symbol)
+                        && p.resolution.layout(ctx, symbol) is .some(t)
+                        && ctx.intern_symbol(symbol, "init") is .some(name) else { return false; }
+                    _ choices = try index.constructor(ctx, p.resolution$.ref(), t, caller.location)
+                        catch { return false; };
+                    guard choices.direct is .some(.record(_, _, _, _)) else { return false; }
+                    if (caller.generic != null) { request = p.resolution.ops.lookup_key(ctx, name); }
+                } else if caller.generic != null {
+                    request = jiang.type_bindings.lookup_key(ctx, owner$.get(), jiang.spelling(ctx, label));
+                }
+            }
+            if request is .some(query) {
+                guard ctx.shared.read(query, query) is .some(read) else { return false; }
+                image.reads.add(read);
+            }
+            i += 32;
+        }
+        return true;
+    }
+}
+
+public struct Cache: Movable {
+    /// 只有静态宿主知道哪些生产规则完全通过 ask 读取。登记后仍须重做 Jiang 自身的检查。
+    public ir.request.Archive? archive! = null;
+    public std.Path root! = std.Path("");
+    public std.String target! = "";
+    public Bool stats! = false;
+    public Bool check_only! = false;
+    Hash group! = Hash();
+    public Bool group_hit! = false;
+    Hash scope! = Hash();
+    // 只保留需要实查的声明序号和已验证的语法摘要偏移。
+    public list.ArrayList<(Int, Int)> edits! = list.ArrayList<(Int, Int)>();
+    public Int? patched! = null;
+    public Hash? compiler! = null;
+    Hash? context! = null;
+    map.WyHashMap<Int, Module> pending! = map.WyHashMap<Int, Module>();
+    Int restored! = 0;
+    list.ArrayList<Module> modules! = list.ArrayList<Module>();
+    Bindings bindings! = Bindings();
+    public Checks verified! = Checks();
+    Int materialized! = 0;
+    // 仅在输出统计时区分本轮实际检查的定义。按需库中未加载的声明不计入缺失。
+    map.WyHashMap<Int, Bool> prior_checks! = map.WyHashMap<Int, Bool>();
+    Int missing! = 0;
+    Int rejected! = 0;
+    Int evaluations! = 0;
+    Int signatures! = 0;
+    public Int templates! = 0;
+    Int instances! = 0;
+    public Int generic! = 0;
+    Bool has_prototypes! = false;
+    Int written! = 0;
+    Bool ready! = false;
+    Hash environment! = Hash();
+    Hash complete! = Hash();
+
+    public Bool enabled(self) { return self.root.bytes().length != 0; }
+
+    public Void begin(Self&! self, ir.Context&! ctx, jiang.FunctionOps ops, Bool release) {
+        if (!self.enabled()) { return; }
+        if self.compiler == null {
+            guard env.find_executable(process.arguments().argument(0)[..]) is .some(exe)
+                && fs.read_all(exe[..]) is .some(binary) else { return; }
+            self.compiler = digest.blake3_hash(binary[..]);
+        }
+        _ key! = Fields();
+        key.text("jiang.source.module.8");
+        if self.archive$.ref() is .some(_) { key.text("dialect.requirements.1"); }
+        key.text(self.target.bytes());
+        key.number(if release { 1 } else { 0 });
+        key.add(self.compiler$.some());
+        self.context = key.finish();
+        if self.stats {
+            ctx.measure(ops.file, .construction);
+            ctx.measure(ops.function, .construction);
+            ctx.measure(ops.function, .analysis);
+        }
+    }
+
+    Hash locate(self, Hash module) {
+        _ locator! = Fields();
+        locator.add(self.context$.some());
+        locator.add(module);
+        return locator.finish();
+    }
+
+    /// 只对同一份源码恢复声明。文件变动时保留旧定义记录，等所有声明就绪再复核。
+    @life()
+    public async parser.ParsedFile? probe(
+        Self&! self, ir.Context& ctx, jiang.FunctionOps ops, packages.Graph& graph, ir.SourceId file
+    ) {
+        if (self.context == null || graph.has_plugins()) { return null; }
+        _ id = self.locate(stable.module_key(ctx, graph, file.index));
+        _ path = Module.path(id, self.root.bytes());
+        _ sources = ctx.sources$.ref();
+        guard fs.read_all(path.bytes()) is .some(data) && sources.loaded_revision(file) is .some(revision)
+            && sources.read<Hash>(file, revision, { bytes => digest.blake3_hash(bytes) })
+                is .some(source) else { return null; }
+        _ unit! = Module(key = id, source = source, revision = revision);
+        guard unit.open(data[..]) is .some(rows) else { return null; }
+        for byte in rows { unit.previous.add(byte); }
+        parser.ParsedFile? result! = null;
+        if unit.outline.slice().length > 0 {
+            _ loaded = parser.ParsedFile.request(ctx, ops, sources, file, track = true,
+                outline = unit.outline.slice(), expected = revision);
+            if (loaded.file.restored) { self.restored += 1; }
+            result = loaded;
+        }
+        self.pending.set(file.index, unit);
+        return result;
+    }
+
+    /// 联合检查依赖完整来源。旧结论只能用于对应的文件版本和同一组可独立复核的声明。
+    Hash group_key(self, Bool previous) {
+        _ key! = Fields();
+        key.add(self.scope);
+        for ref unit in self.modules.slice() {
+            key.add(unit.key);
+            key.add(if previous { unit.previous_source } else { unit.source });
+            key.add(unit.exterior);
+        }
+        return key.finish();
+    }
+
+    /// 文件定位键与整组检查证明分离。后者覆盖所有输入、导入次序和本轮检查范围。
+    public Void prepare(
+        Self&! self, convert.Context& p, jiang.FunctionOps ops, jiang.signatures.Index& index, jiang.Files& files,
+        packages.Graph& graph, (ir.SourceId, Int?)[]& versions, Bool evaluate,
+        map.WyHashMap<Int, Bool>& roots
+    ) {
+        _ ctx = p.ctx$.ref();
+        guard self.context is .some(context) else { return; }
+        _ key! = Fields();
+        key.add(context);
+        _ names = index.symbols_view();
+        _ ids! = stable.Identities(ctx = ctx, names = names, files = files);
+        ids.bind(graph);
+        _ sources! = map.WyHashMap<Int, Hash>();
+        _ headers = names.function_headers();
+        Bool joint! = false;
+        if self.check_only {
+            for header in headers {
+                _ m = header.method;
+                if header.generic != null || m.async_attr != null || m.lifetime_attr != null
+                    || m.default_kind != .absent || header.is_method() && !m.initializes() {
+                    joint = true;
+                    break;
+                }
+            }
+        }
+        _ full = evaluate || joint;
+        if (full) { graph.record_packages(ctx, key$.mut_ref()); }
+        for item in versions {
+            _ id = item[0];
+            _ source = files.find(id.index) != null;
+            if (!source && !full) { continue; }
+            if (!source) { key.text(ctx.sources.entry(id).name()); }
+            guard item[1] is .some(revision) else { key.number(0); continue; }
+            if source && self.pending.get(id.index) is .some(saved) && saved.revision == revision {
+                sources.set(id.index, saved.source);
+                continue;
+            }
+            guard ctx.sources.read<Hash>(id, revision, { bytes => digest.blake3_hash(bytes) })
+                is .some(value) else { return; }
+            if (source) { sources.set(id.index, value); }
+            else { key.number(1); key.add(value); }
+        }
+        self.environment = key.finish();
+        if full {
+            key.text("imports");
+            for read in graph.inputs() {
+                if (!string.equal(ctx.attribute_name(read.key()), "input.import_target")) { continue; }
+                _ args = ctx.arguments(read.key());
+                guard args[0] is .integer(file) && args[1] is .attribute(path)
+                    && ctx.arguments(read.value)[0] is .integer(target) else { return; }
+                key.text(ctx.sources.entry(ir.SourceId(file)).name());
+                key.add(ids.attr(path));
+                key.text(ctx.sources.entry(ir.SourceId(target)).name());
+            }
+        }
+        key.text("files");
+        key.number(UInt64(names.scope_count()));
+        _ base = if joint { key.finish() } else { Hash() };
+        Int? changed! = null;
+        for Int i in 0..names.scope_count() {
+            guard names.file_at(i) is .some(file) && sources.get(file) is .some(source) else { return; }
+            // 依赖只记录稳定模块身份。编译上下文只参与文件定位，不能混入布局和名字的反查键。
+            _ module = ids.module(i);
+            if (self.bindings.owners.has(module)) { return; }
+            self.bindings.add_module(ids$.mut_ref(), i, module);
+            _ id = self.locate(module);
+            _ input = files.find(file)$.some();
+            Module unit!;
+            if self.pending.take(file) is .some(prior) && prior.key == id && prior.source == source$.get() {
+                unit = prior;
+            } else {
+                if (input.restored) { return; }
+                unit = Module(key = id, source = source$.get());
+            }
+            if !input.restored {
+                if (joint && unit.prior != null && unit.previous_source != unit.source && roots.has(file)) {
+                    changed = i;
+                }
+                _ first = files.roots(file)[0];
+                _ encoded = interfaces.encode(ctx, ops, input, { [ref! ids, first] ordinal =>
+                    ids.syntax(first + ordinal)
+                });
+                unit.outline = encoded ?? Fields();
+            }
+            // 无接口时不能交付整组结论，保留逐定义的检查与写入去重。
+            if (unit.outline.slice().length == 0) { joint = false; }
+            self.modules.add(unit);
+            if (full) { key.add(id); key.add(source$.get()); }
+        }
+        self.complete = key.finish();
+        if self.archive$.ref() is .some(_) {
+            self.ready = ids.complete();
+            return;
+        }
+        if joint {
+            key = Fields();
+            key.add(base);
+            key.text("check");
+            key.number(if evaluate { 1 } else { 0 });
+            for Int i in 0..names.scope_count() {
+                key.number(if roots.has(names.file_at(i)$.some()) { 1 } else { 0 });
+            }
+            if names.selected_entry() is .some(entry) { key.add(ids.symbol(entry)); }
+            if (!ids.complete()) { return; }
+            self.scope = key.finish();
+            self.group = self.group_key(false);
+            _ prior = if self.restored == self.modules.len() { self.group } else { self.group_key(true) };
+            Bool matched! = false;
+            for ref unit in self.modules.slice() {
+                if (unit.group == prior) { matched = true; break; }
+            }
+            if matched && self.restored == self.modules.len() {
+                self.group_hit = true;
+                self.ready = true;
+                return;
+            }
+            if (!matched || self.restored + 1 != self.modules.len()) { changed = null; }
+        }
+        for Int i in 0..names.scope_count() {
+            if (!roots.has(names.file_at(i)$.some())) { self.bindings.demand.set(i, true); }
+        }
+        Bool linked! = false;
+        for Int i in 0..headers.length {
+            _ header = headers[i];
+            // 协议原型没有可发射的正文。要求的签名和当前实现由每次应用分别复核。
+            if header.requirement != null && header.method.form == .prototype {
+                _ key = ids.symbol(header.symbol);
+                if (self.bindings.headers.has(key)) { return; }
+                self.bindings.headers.set(key, i);
+                self.has_prototypes = true;
+                continue;
+            }
+            _ storage = header.method.evaluation == jiang.Evaluation.storage;
+            if storage {
+                if header.method.external() || header.method.link_name != null || !self.bindings.demand.empty() {
+                    continue;
+                }
+            } else if (!ordinary(ctx, header)) { continue; }
+            if (header.generic != null) { self.generic += 1; }
+            if (header.method.external() || header.method.link_name != null) { linked = true; }
+            if (!self.bindings.add(ids$.mut_ref(), ops, header, i)) { return; }
+        }
+        if (linked) { self.bindings.shared_links(ids$.mut_ref()); }
+        self.ready = ids.complete();
+        if self.ready && changed is .some(owner) {
+            _ unit = self.modules.ref_at(owner);
+            if (unit.exterior == Hash()) { return; }
+            _ edits! = list.ArrayList<(Int, Int)>();
+            if self.bindings.exterior(ctx, names, files, owner, unit.previous.slice(), edits$.mut_ref())
+                == unit.exterior { self.edits = edits; }
+        }
+    }
+
+    /// 旧正文没有外部读取者，新正文必须同样闭合。新增调用、约束或求值将继续走原求解流程。
+    public Bool accept_edits(
+        Self&! self, convert.Context& p, jiang.signatures.Index& index, checked.Definitions& output,
+        jiang.Files& files, packages.Graph&? graph
+    ) {
+        if (output.pending_semantics()) { return false; }
+        _ names = index.symbols_view();
+        _ ids! = stable.Identities(ctx = p.ctx$.ref(), names = names, files = files);
+        ids.bind(graph);
+        _ bindings = self.bindings$.ref();
+        _ changes = self.edits.slice();
+        _ owner = names.function_headers()[changes[0][0]].owner;
+        if !output.access<Bool>({ [bindings, p, index, names, changes, ref! ids] batch =>
+            for edit in changes {
+                _ deps! = Fields();
+                _ symbol = names.function_headers()[edit[0]].symbol;
+                if !bindings.independent(p, ids, index, batch.results$.ref(), symbol, deps$.mut_ref())
+                    || deps.slice().length != 0 { return false; }
+            }
+            return ids.complete();
+        }) { return false; }
+        _ rows = self.modules.ref_at(owner).previous.slice();
+        _ fresh! = Fields();
+        Int cursor! = 0;
+        for edit in changes {
+            fresh.raw(rows[cursor..edit[1]]);
+            _ input = names.function_headers()[edit[0]].input;
+            fresh.add(bindings.entries.get(input)$.some().syntax);
+            cursor = edit[1] + 32;
+        }
+        fresh.raw(rows[cursor..]);
+        self.modules.mut_ref_at(owner).rows = fresh;
+        self.patched = owner;
+        return true;
+    }
+
+    /// 操作位置以声明为基准。文件内重新排版时，只有本段原始字节一致才能沿用旧偏移。
+    Hash? template_source(stable.Identities& ids, Header header) {
+        _ file = ids.names.file_at(header.owner)$.some();
+        _ input = ids.files.find(file)$.some();
+        _ i = header.input - ids.files.roots(file)[0];
+        guard i >= 0 && i < input.ranges.len() && input.ranges.get(i) is .some(span) else { return null; }
+        _ origin = ids.files.ref_at(header.input);
+        _ start = origin.location(origin.root()).start;
+        if (start < 0 || start > span.end) { return null; }
+        return ids.ctx.sources.read<Hash>(ir.SourceId(file), input.revision, { [start, span] bytes =>
+            digest.blake3_hash(bytes[start..span.end])
+        });
+    }
+
+    /// 方法要求只沿实际使用的形参向上传递。遇到具体类型时由正式查询确认实现并追加依赖。
+    async Bool method_edges(
+        self, stable.Identities& ids, jiang.Resolution& resolution, templates.Images& images,
+        jiang.signatures.Index& index, ir.Location site,
+        templates.Image&! image, list.ArrayList<ir.Symbol>&! demands
+    ) {
+        _ ctx = ids.ctx;
+        for Int i in 0..image.calls.len() {
+            _ call = image.calls.get(i);
+            guard func.symbol(ctx, call[0]) is .some(symbol)
+                && parametric.Application.from_symbol(ctx, symbol) is .some(app) else { return false; }
+            if call[1] == .requirement { image.require_method(app); continue; }
+            guard ids.names.origin(ctx, symbol) is .some(header)
+                && images.get(header.input) is .some(child) && child.closed else { return false; }
+            for request in child.methods.slice() {
+                guard jiang.applications.forward_method(ctx, resolution, index.implementations(), index.layouts(),
+                    jiang.Instance(application = app), request) is .some(selection) else { return false; }
+                if selection is .forward(next) { image.require_method(next); continue; }
+                guard selection is .concrete(_, _, key, provider, instance)
+                    && ids.names.header(key) is .some(method) && method.requirement is .some(parent)
+                    && index.require_implementation(ctx, resolution, provider, parent, method$.get(), site, instance)
+                        == null
+                    && resolution.method(ctx, key, provider, instance) is .some(sig)
+                    && func.symbol(ctx, sig) is .some(id) && ids.names.header(id) is .some(target)
+                    && target.generic == null && target.requirement == null else { return false; }
+                if (self.bindings.demand.has(target.owner)) { demands.add(id); }
+            }
+        }
+        return true;
+    }
+
+    /// 先验证每个模板的直接读取，再沿转发边闭合。临时取走正在访问的证明，递归环回退给求解器。
+    async Bool close_template(
+        Self&! self, templates.Images&! images, Int input, stable.Identities& ids, jiang.signatures.Index& index,
+        jiang.Resolution& resolution, checked.Dependencies&! path, Bool dispatch, Int depth = 0
+    ) {
+        if (depth > 128 || !self.verified.has(input)) { return false; }
+        if images.get(input) is .some(done) && done.closed { return true; }
+        guard images.take(input) is .some(image) else { return false; }
+        _ item! = image;
+        for target in item.edges.slice() {
+            if !self.close_template(images, target, ids, index, resolution, path, dispatch, depth + 1) {
+                self.verified.remove(input);
+                return false;
+            }
+        }
+        if dispatch && !item.calls.empty() {
+            _ methods! = list.ArrayList<ir.Symbol>();
+            _ key = self.bindings.entries.get(input)$.some().key;
+            _ pos = self.bindings.headers.get(key)$.some()$.get();
+            _ header = ids.names.function_headers()[pos];
+            if !self.method_edges(ids, resolution, images, index, header.location,
+                item$.mut_ref(), methods$.mut_ref()) {
+                self.verified.remove(input);
+                return false;
+            }
+            if !methods.empty() {
+                _ owner = header.symbol.index;
+                path.seen.remove(owner);
+                path.replay.get_or_insert(owner, list.ArrayList<ir.Symbol>()).append_all(methods.take());
+            }
+        }
+        item.edges = list.ArrayList<Int>();
+        item.closed = true;
+        self.templates += 1;
+        self.instances += item.calls.len();
+        images.set(input, item);
+        return true;
+    }
+
+    async Void restore_rows(
+        Self&! self, convert.Context& p, jiang.FunctionOps ops, stable.Identities&! ids,
+        jiang.signatures.Index& index, Int owner, Bool checking, UInt8[]& bytes, Bool generic,
+        templates.Images&! images, Bool replay, checked.Dependencies&! path
+    ) {
+        _ names = ids.names;
+        _ ctx = ids.ctx;
+        if (!replay && self.bindings.demand.has(owner)) { return; }
+        Int pos! = 0;
+        while pos < bytes.length {
+            guard Module.row(bytes, pos$.mut_ref()) is .some(head, proof) else { return; }
+            _ key = fields.hash_at(head, 0);
+            _ declaration = fields.hash_at(head, 32);
+            _ mode = fields.word(head, 64);
+            guard self.bindings.headers.get(key) is .some(position) else { continue; }
+            _ header = names.function_headers()[position$.get()];
+            if (self.stats && !generic && header.owner == owner) { self.prior_checks.set(header.input, true); }
+            guard !header.method.external() && header.owner == owner
+                && self.bindings.entries.get(header.input) is .some(entry)
+                && entry.generic == generic
+                && entry.declaration == declaration && mode <= 1 else { continue; }
+            // 使用声明检查的正常入口，重载、默认参数、契约和布局都由当前语义查询决定。
+            _ resolved = try index.resolve_item(ctx, p.resolution$.ref(), ops, ids.files.ref_at(header.input))
+                catch { continue; };
+            guard resolved is .some(decl) && func.symbol(ctx, decl.signature) == header.symbol
+                && decl.observation(ctx, p.resolution$.ref()) != null
+                && Bindings.signature_fact(p, ids, index, header, decl.signature) == fields.hash_at(proof, 32)
+                && ids.complete()
+                else { continue; }
+            self.signatures += 1;
+            if !checking && !generic {
+                if (header.is_method() || header.exported() || header.method.link_name != null
+                    || names.selected_entry() == header.symbol) { continue; }
+            }
+            if (entry.evaluates || fields.hash_at(proof, 0) != entry.syntax) { continue; }
+            _ image! = templates.Image();
+            Int start! = 64;
+            if generic {
+                guard fields.take(proof, start$.mut_ref()) is .some(data) else { continue; }
+                if (!checking && data.length == 0) { continue; }
+                if data.length > 0 {
+                    if (data.length < 32) { continue; }
+                    if (ids.files.deferred(header.input) == null
+                        && Self.template_source(ids, header) != fields.hash_at(data, 0)) { continue; }
+                }
+            }
+            Int count! = 0;
+            _ demands! = list.ArrayList<ir.Symbol>();
+            _ dispatch = replay && self.has_prototypes;
+            if !self.bindings.recheck(p, ids, index, proof[start..], self.verified$.ref(), count$.mut_ref(),
+                header, image$.mut_ref(), demands$.mut_ref(), dispatch && !generic)
+                || !ids.complete() { continue; }
+            if dispatch && !generic && !image.calls.empty() {
+                if (!self.method_edges(ids, p.resolution$.ref(), images, index, header.location,
+                    image$.mut_ref(), demands$.mut_ref())
+                    || !image.methods.empty()) { continue; }
+            }
+            if replay {
+                if (demands.empty()) { path.seen.set(header.symbol.index, true); }
+                else { path.replay.set(header.symbol.index, demands); }
+            } else if (!demands.empty()) { continue; }
+            _ saved! = Fields();
+            if generic {
+                // 同一份字节用于延迟解码和未变记录的重新发布。
+                image.proof.raw(proof[32..]);
+                images.set(header.input, image);
+            } else {
+                self.instances += count;
+                saved.raw(proof[32..]);
+            }
+            self.verified.set(header.input, Verified(reads = saved, isolated = mode == 1));
+        }
+    }
+
+    public async Void restore(
+        Self&! self, convert.Context& p, jiang.FunctionOps ops, jiang.signatures.Index& index,
+        jiang.Files& files, packages.Graph&? graph, Bool checking, templates.Images&! images,
+        Bool replay, checked.Dependencies&! path
+    ) {
+        images.clear();
+        if (!self.ready || p.requirement != null) { return; }
+        _ ids! = stable.Identities(ctx = p.ctx$.ref(), names = index.symbols_view(), files = files);
+        ids.bind(graph);
+        // 模板先于调用方复核，跨文件顺序不能影响实例是否命中。
+        if self.generic > 0 {
+            for Int i in 0..self.modules.len() {
+                _ rows = self.modules.mut_ref_at(i).previous.take();
+                self.restore_rows(p, ops, ids$.mut_ref(), index, i, checking, rows.slice(), true, images, replay, path);
+                self.modules.mut_ref_at(i).previous = rows;
+            }
+            for header in index.symbols_view().function_headers() {
+                if (header.generic == null) { continue; }
+                if self.close_template(images, header.input, ids$.ref(), index,
+                    p.resolution$.ref(), path, replay && self.has_prototypes) {
+                    continue;
+                }
+                // 转发链失效时，不能沿临时登记的旧检查边跳过这个模板。
+                if replay {
+                    path.seen.remove(header.symbol.index);
+                    path.replay.remove(header.symbol.index);
+                }
+            }
+        }
+        for Int i in 0..self.modules.len() {
+            _ rows = self.modules.mut_ref_at(i).previous.take();
+            self.restore_rows(p, ops, ids$.mut_ref(), index, i, checking, rows.slice(), false, images, replay, path);
+        }
+        if replay && self.has_prototypes && !images.empty() {
+            for header in ids.names.function_headers() {
+                if header.generic != null && images.get_mut(header.input) is .some(image) {
+                    image.methods = list.ArrayList<parametric.Application>();
+                }
+            }
+        }
+    }
+
+    /// 把当前已复核的实际读取和声明、语法一起交给请求导出，防止套用其他构建的同名证明。
+    Void remember(map.WyHashMap<Int, Hash>&! proofs, Header header, Definition entry, Fields& reads) {
+        _ out! = Fields();
+        out.add(entry.declaration);
+        out.add(entry.syntax);
+        // 模板段可能包含完整 JIR，直接从已有字节计算，避免逐字节再复制一遍。
+        if entry.generic { out.add(reads.finish()); }
+        else { out.raw(reads.slice()); }
+        proofs.set(header.symbol.index, out.finish());
+    }
+
+    /// 排除入口、外部可见声明以及被其他请求读取的实现。签名和正文均须没有额外读取。
+    Bool isolated(convert.Context& p, jiang.symbols.Symbols& names, Header header, Definition entry, Fields& deps) {
+        if (entry.generic || header.is_method() || header.method.default_kind != .absent || header.exported()
+            || header.method.link_name != null || names.selected_entry() == header.symbol
+            || deps.slice().length != 32) { return false; }
+        _ ctx = p.ctx$.ref();
+        _ key = p.resolution.ops.body_key(ctx, header.symbol);
+        _ users! = list.ArrayList<ir.Attribute>();
+        if ctx.shared.read(key) is .some(body)
+            && (!ctx.shared.related(body, true, users$.mut_ref()) || !users.empty()) { return false; }
+        guard ctx.shared.read(p.resolution.ops.signature_key(ctx, header.symbol)) is .some(signature)
+            && func.contract(ctx, signature.value) == null
+            && ctx.shared.related(signature, false, users$.mut_ref()) && users.empty()
+            && ctx.shared.related(signature, true, users$.mut_ref()) else { return false; }
+        for user in users.slice() { if (user != key) { return false; } }
+        return true;
+    }
+
+    /// 方言记录与普通检查证明隔离。发现阶段只取接口，进入任务队列前一次装入只读索引。
+    public Void install(Self&! self, checked.Definitions&! output, ir.request.Archive? records) {
+        if (!self.ready) { return; }
+        guard records$.move() is .some(saved) else { return; }
+        _ archive! = saved;
+        for Int i in 0..self.modules.len() {
+            Module&! unit = self.modules.mut_ref_at(i);
+            if (unit.dialects.slice().length == 0) { continue; }
+            archive.load(unit.dialects.drain());
+        }
+        output.archive = archive;
+    }
+
+    Void capture_dialects(
+        Self&! self, ir.Context& ctx, checked.Definitions& output, ir.request.Archive& archive
+    ) {
+        _ roots! = map.WyHashMap<Int, list.ArrayList<ir.RequestObservation>>();
+        _ requests = output.access<list.ArrayList<(Int, ir.RequestObservation)>>({ batch =>
+            batch.requirements.take()
+        });
+        for pair in requests.slice() {
+            if (!ctx.shared.verified(pair[1])) { self.ready = false; return; }
+            if (!roots.has(pair[0])) { roots.set(pair[0], list.ArrayList<ir.RequestObservation>()); }
+            roots.get_mut(pair[0])$.some().add(pair[1]);
+        }
+        for Int i in 0..self.modules.len() {
+            guard roots.get(i) is .some(reads) else { continue; }
+            self.modules.mut_ref_at(i).dialects = archive.save(ctx, reads.slice());
+        }
+    }
+
+    Void count_check(Self&! self, Header header) {
+        if header.method.evaluation != null { self.evaluations += 1; return; }
+        if self.bindings.entries.get(header.input) is .some(entry) && entry.evaluates {
+            self.evaluations += 1;
+            return;
+        }
+        if self.prior_checks.has(header.input) { self.rejected += 1; }
+        else { self.missing += 1; }
+    }
+
+    public Void capture(
+        Self&! self, convert.Context& p, jiang.signatures.Index& index, checked.Definitions&! output,
+        jiang.Files& files, packages.Graph& graph
+    ) {
+        if (!self.ready) { return; }
+        if output.archive is .some(ref archive) {
+            self.capture_dialects(p.ctx$.ref(), output, archive);
+            return;
+        }
+        _ names = index.symbols_view();
+        _ ids! = stable.Identities(ctx = p.ctx$.ref(), names = names, files = files);
+        ids.bind(graph);
+        _ direct = p.split_objects && p.build_record.enabled;
+        _ proofs! = map.WyHashMap<Int, Hash>();
+        _ images = output.images$.ref();
+        _ uses = if self.generic > self.templates { templates.transfers(p.ctx$.ref(), p.resolution$.ref()) }
+            else { templates.Transfers() };
+        output.access<Void>({ [self, p, names, index, files, images, direct, ref uses, ref! ids, ref! proofs] batch =>
+            _ functions = batch.results$.ref();
+            Bool exterior! = self.group != Hash();
+            for header in names.function_headers() {
+                if self.stats && !header.method.external() && !self.verified.has(header.input)
+                    && batch.has_definition(header.symbol) { self.count_check(header); }
+                // 外部声明只作为调用方的签名输入，没有可跳过的正文或独立发射记录。
+                if header.method.evaluation == jiang.Evaluation.storage {
+                    if direct && functions.published_function(p.ctx.shared$.ref(), header.symbol) is .some(item) {
+                        proofs.set(header.symbol.index, ids.body(item.body$.ref()));
+                    }
+                    continue;
+                }
+                guard !header.method.external() && self.bindings.entries.get(header.input) is .some(entry)
+                    && p.published_signature(header.symbol) is .some(signature) else { continue; }
+                _ deps! = Fields();
+                Fields& saved;
+                Bool candidate;
+                if self.verified.get(header.input) is .some(check) {
+                    if (functions.published_function(p.ctx.shared$.ref(), header.symbol) != null) {
+                        self.materialized += 1;
+                    }
+                    saved = if entry.generic { images.get(header.input)$.some().proof$.ref() }
+                        else { check.reads$.ref() };
+                    candidate = check.isolated;
+                    if (candidate) { exterior = true; }
+                } else {
+                    guard !entry.evaluates && Bindings.signature_fact(p, ids, index, header, signature) is .some(fact)
+                        else { continue; }
+                    deps.add(fact);
+                    guard self.bindings.independent(p, ids, index, functions, header.symbol, deps$.mut_ref(), uses)
+                        && ids.complete() else { continue; }
+                    saved = deps$.ref();
+                    candidate = self.group != Hash();
+                }
+                if direct { Self.remember(proofs, header, entry$.get(), saved); }
+                _ isolated = candidate && Self.isolated(p, names, header, entry$.get(), saved);
+                self.modules.mut_ref_at(header.owner).record(entry$.get(), saved, isolated);
+            }
+            if (!exterior) { return; }
+            _ edits! = list.ArrayList<(Int, Int)>();
+            for Int i in 0..self.modules.len() {
+                Module&! unit = self.modules.mut_ref_at(i);
+                unit.exterior = self.bindings.exterior(p.ctx$.ref(), names, files, i, unit.rows.slice(),
+                    edits$.mut_ref());
+            }
+            if (self.group != Hash()) { self.group = self.group_key(false); }
+        });
+        output.check_digests = proofs;
+    }
+
+    Values values! = Values();
+
+    /// 每个文件的有序标签一起恢复。没有可冻结值的文件不构造求值依赖索引。
+    public Void load_values(
+        Self&! self, convert.Context& p, jiang.Files& files, packages.Graph& graph,
+        jiang.signatures.Index& index, checked.Definitions& definitions
+    ) {
+        if (!self.ready) { return; }
+        _ ctx = p.ctx$.ref();
+        _ names = index.symbols_view();
+        self.ready = false;
+        guard jir.Program.open(p, index, files) is .some(view) else { return; }
+        _ ids! = stable.Identities(ctx = ctx, names = names, files = files);
+        ids.bind(graph);
+        _ labels! = map.WyHashMap<Int, Bool>();
+        _ reads! = list.ArrayList<ir.RequestObservation>();
+        for read in graph.inputs() { reads.add(read); }
+        for Int i in 0..self.modules.len() {
+            Module&! unit = self.modules.mut_ref_at(i);
+            unit.first = reads.len();
+            _ symbols! = list.ArrayList<ir.Symbol>();
+            if !view.file_metadata(names.file_at(i)$.some(), { [ref! symbols] symbol, loc =>
+                symbols.add(symbol);
+            }, { [ref! reads] input => reads.add(input); }) { return; }
+            if (symbols.empty()) { continue; }
+            _ ordered! = Fields();
+            ordered.add(unit.key);
+            for symbol in symbols.slice() {
+                guard view.constant_request(symbol) is .some(t, request, signature) else { return; }
+                ordered.add(ids.attr(request));
+                ordered.add(ids.layout(t));
+                unit.keys.add(request);
+                labels.set(symbol.index, true);
+                reads.add(signature);
+            }
+            unit.tags = ordered.finish();
+            unit.end = reads.len();
+        }
+        self.ready = true;
+        if (labels.empty()) { return; }
+        self.group = Hash();
+        _ entries = self.bindings.entries$.ref();
+        _ observed! = Values();
+        definitions.access<Void>({ [entries, p, names, ref labels, ref! ids, ref! observed] batch =>
+            for header in names.function_headers() {
+                if (!labels.has(header.symbol.index) && !entries.has(header.input)) { continue; }
+                observed.observe(p, ids, batch.results$.ref(), header.symbol);
+            }
+        });
+        if (ids.complete()) { self.values = observed; }
+        _ active! = list.ArrayList<ir.RequestObservation>();
+        for Int i in 0..self.modules.len() {
+            Module&! unit = self.modules.mut_ref_at(i);
+            if (unit.keys.empty() || unit.values.slice().length == 0) { continue; }
+            active.clear();
+            for input in graph.inputs() { active.add(input); }
+            for input in reads.slice()[unit.first..unit.end] { active.add(input); }
+            _ hit = self.values.restore(ctx, unit$.ref(), active$.mut_ref(), reads.slice(), self.environment,
+                self.complete);
+            unit.hit = hit;
+        }
+    }
+
+    Void write(Self&! self, ir.Context& ctx) {
+        std.Path? directory! = null;
+        defer { if directory is .some(ref _ dir) { fs.remove_tree(dir.bytes()); } }
+        // 整组成功证明只随第一份需要替换的记录发布。仅包边界变化时更新入口一份。
+        _ extra = if self.group != Hash() { 1 } else { 0 };
+        for Int i in 0..self.modules.len() + extra {
+            if (self.patched != null && self.patched != i) { continue; }
+            _ refresh = i == self.modules.len();
+            if (refresh && self.written != 0) { break; }
+            Module&! unit = self.modules.mut_ref_at(if refresh { 0 } else { i });
+            if (unit.keys.empty()) { unit.values = Fields(); }
+            else if !unit.hit
+                && !self.values.encode(ctx, unit, self.environment, self.complete) { continue; }
+            _ group = if self.written == 0 { self.group } else { Hash() };
+            guard unit.image(group, refresh) is .some(data) else { continue; }
+            if directory == null {
+                if (!fs.create_dirs(self.root.bytes())) { return; }
+                directory = process.temporary_directory(self.root.bytes());
+            }
+            guard directory is .some(ref _ dir) else { return; }
+            _ temp = std.path.join(dir.bytes(), "semantic");
+            _ dest = Module.path(unit.key, self.root.bytes());
+            if fs.write_all(temp.bytes(), data.slice()) && fs.atomic_replace(temp.bytes(), dest.bytes()) {
+                self.written += 1;
+            }
+        }
+    }
+
+    public Void publish(Self&! self, ir.Context& ctx, jiang.FunctionOps ops, Bool clean) {
+        if (!self.ready) { return; }
+        if (!clean) { self.group = Hash(); }
+        if (!self.group_hit) { self.write(ctx); }
+        if (!self.stats) { return; }
+        _ text! = std.StringBuilder();
+        text.append("artifact_parsed_sources=");
+        text.append(ctx.take_work(ops.file, .construction));
+        text.append(" artifact_restored_sources=");
+        text.append(self.restored);
+        text.append(" artifact_parsed_bodies=");
+        text.append(ctx.take_work(ops.function, .construction));
+        text.append(" artifact_template_loaded=");
+        text.append(ctx.take_work(ops.function, .analysis));
+        text.append(" artifact_group_check_hit=");
+        Int hit = if self.group_hit { 1 } else { 0 };
+        text.append(hit);
+        text.append(" artifact_isolated_checks=");
+        text.append(if self.patched != null { self.edits.len() } else { 0 });
+        text.append(" artifact_template_hit=");
+        text.append(self.templates);
+        text.append(" artifact_instance_hit=");
+        text.append(self.instances);
+        text.append(" artifact_interface_hit=");
+        text.append(self.signatures);
+        text.append(" artifact_check_hit=");
+        text.append(self.verified.len() - self.materialized);
+        text.append(" artifact_check_missing=");
+        text.append(self.missing);
+        text.append(" artifact_check_rejected=");
+        text.append(self.rejected);
+        text.append(" artifact_check_evaluated=");
+        text.append(self.evaluations);
+        text.append(" artifact_body_materialized=");
+        text.append(self.materialized);
+        text.append(" artifact_module_writes=");
+        text.append(self.written);
+        Int hits! = 0;
+        Int misses! = 0;
+        for ref unit in self.modules.slice() {
+            if (unit.keys.empty()) { continue; }
+            if (unit.hit) { hits += 1; } else { misses += 1; }
+        }
+        if (hits + misses > 0) {
+            text.append(" artifact_metadata_hit=");
+            text.append(hits);
+            text.append(" artifact_metadata_miss=");
+            text.append(misses);
+        }
+        text.append("\n");
+        io.stderr().write_all(text.slice());
+    }
+}
+
+/// 求值前仍能访问已检查正文；交付之后通过求值请求读取的版本找到相同的正文摘要。
+struct Values: Movable {
+    map.WyHashMap<ir.Attribute, (Hash, Hash)> bodies! = map.WyHashMap<ir.Attribute, (Hash, Hash)>();
+    map.WyHashMap<Hash, ir.RequestObservation> current! = map.WyHashMap<Hash, ir.RequestObservation>();
+
+    Void observe(
+        Self&! self, convert.Context& p, stable.Identities&! ids, checked.Functions& functions, ir.Symbol symbol
+    ) {
+        _ ctx = p.ctx$.ref();
+        _ key = p.resolution.ops.body_key(ctx, symbol);
+        guard ctx.shared.read(key) is .some(read) else { return; }
+        _ id = ids.symbol(symbol);
+        _ content! = Fields();
+        if !functions.visit_published(ctx.shared$.ref(), symbol, read, { [ids, ref! content] body =>
+            content.add(ids.body(body));
+        }) { return; }
+        self.bodies.set(key, (id, content.finish()));
+        self.current.set(id, read);
+    }
+
+    Bool dependencies(self, ir.Context& ctx, ir.RequestObservation result, Fields&! out) {
+        _ inputs! = list.ArrayList<ir.RequestObservation>();
+        if (!ctx.shared.read_inputs(result, inputs$.mut_ref()) || inputs.empty()) { return false; }
+        for input in inputs.slice() {
+            guard self.bodies.get(input.key()) is .some(pair) else { return false; }
+            (_ id, _ hash) = pair$.get();
+            guard self.current.get(id) is .some(read) && read.same_version(input) else { return false; }
+            out.add(id);
+            out.add(hash);
+        }
+        return true;
+    }
+
+    Bool recheck(self, UInt8[]& proof, list.ArrayList<ir.RequestObservation>&! reads) {
+        if (proof.length % 64 != 0) { return false; }
+        for Int i in 0..proof.length / 64 {
+            guard self.current.get(fields.hash_at(proof, i * 64)) is .some(read)
+                && self.bodies.get(read.key()) is .some(pair)
+                && pair$.get()[1] == fields.hash_at(proof, i * 64 + 32)
+                else { return false; }
+            reads.add(read$.get());
+        }
+        return true;
+    }
+
+    Hash identity(Hash tags, UInt8[]& proof, Hash environment, Hash complete) {
+        _ key! = Fields();
+        key.add(tags);
+        key.add(if proof.length == 0 { complete } else { environment });
+        key.text(proof);
+        return key.finish();
+    }
+
+    Bool restore(
+        self, ir.Context& ctx, Module& unit, list.ArrayList<ir.RequestObservation>&! reads,
+        ir.RequestObservation[]& all, Hash environment, Hash complete
+    ) {
+        _ data = unit.values.slice();
+        _ base = reads.len();
+        Int pos! = 0;
+        while pos < data.length {
+            guard fields.take(data, pos$.mut_ref()) is .some(record) else { return false; }
+            Int start! = 0;
+            guard fields.take(record, start$.mut_ref()) is .some(proof) else { continue; }
+            _ id = Self.identity(unit.tags, proof, environment, complete);
+            _ hit = self.recheck(proof, reads) && artifact.restore(ctx, id, unit.keys.slice(), record[start..],
+                if proof.length == 0 { all } else { reads.slice() });
+            reads.truncate(base);
+            if (hit) { return true; }
+        }
+        return false;
+    }
+
+    /// 只能验证部分输入时，整组退回完整输入指纹。额外保留上一份值，撤销编辑无需重新求值。
+    Bool encode(self, ir.Context& ctx, Module&! unit, Hash environment, Hash complete) {
+        _ answers! = list.ArrayList<ir.Attribute>();
+        _ deps! = Fields();
+        Bool precise! = true;
+        for key in unit.keys.slice() {
+            guard ctx.shared.read(key) is .some(read) else { return false; }
+            if (precise && !self.dependencies(ctx, read, deps$.mut_ref())) { precise = false; }
+            answers.add(read.value);
+        }
+        if (!precise) { deps = Fields(); }
+        _ id = Self.identity(unit.tags, deps.slice(), environment, complete);
+        guard artifact.encode(ctx, id, unit.keys.slice(), answers.slice()) is .some(data) else { return false; }
+        _ values! = Fields();
+        values.number(UInt64(8 + deps.slice().length + data.len()));
+        values.text(deps.slice());
+        values.raw(data.slice());
+        Int pos! = 0;
+        if fields.take(unit.values.slice(), pos$.mut_ref()) is .some(previous) { values.text(previous); }
+        unit.values = values;
+        return true;
+    }
+}

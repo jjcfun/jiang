@@ -10,6 +10,9 @@ alias fs = import "../system/fs.jiang";
 alias io = import "../system/io.jiang";
 alias process = import "../system/process.jiang";
 alias target = import "../system/target.jiang";
+alias apple = import "./darwin_link.jiang";
+alias manifest = import "./manifest.jiang";
+alias fields = import "../support/fields.jiang";
 import std;
 
 /// 清理前逐段检查原始参数。去掉末尾斜杠，避免 unlink 将目录链接当作目录打开。
@@ -29,8 +32,7 @@ public UInt8[]&? clean_root(UInt8[]& path) {
     return path[0..end];
 }
 
-std.String fingerprint(UInt8[]& bytes) {
-    _ hash = digest.blake3_hash(bytes);
+std.String fingerprint(fields.Hash hash) {
     _ text! = std.StringBuilder();
     text.append(hash.a, 16);
     text.append("-");
@@ -48,25 +50,15 @@ Void field(std.StringBuilder&! key, UInt8[]& value) {
     key.append(value);
 }
 
-Bool tool(std.StringBuilder&! key, UInt8[]& executable) {
-    guard env.find_executable(executable) is .some(path) else { return false; }
-    _ resolved = try fs.canonical_path(path[..]) catch { return false; };
-    guard fs.file_metadata(resolved[..]) is .some(info) else { return false; }
-    field(key, executable);
-    field(key, resolved[..]);
-    key.append(info.size);
-    key.append("/");
-    key.append(info.modified_ns);
-    key.append(";");
-    // 驱动可能是转发脚本。保留时间戳的等长编辑也必须失效。
-    if (info.size <= 65536) {
-        guard fs.read_all(resolved[..]) is .some(contents) else { return false; }
-        field(key, fingerprint(contents[..]).bytes());
-    }
-    return true;
+fields.Hash? tool(fields.Fields&! key, UInt8[]& executable) {
+    guard env.tool_identity(executable) is .some(resolved, hash) else { return null; }
+    key.text(executable);
+    key.text(resolved[..]);
+    key.add(hash);
+    return hash;
 }
 
-std.String receipt(UInt8[]& name, UInt8[]& data) {
+std.String receipt(UInt8[]& name, fields.Hash data) {
     _ text! = std.StringBuilder();
     field(text$.mut_ref(), name);
     text.append(fingerprint(data).bytes());
@@ -78,27 +70,141 @@ public struct Cache: Movable {
     public std.Path root = std.Path("");
     list.ArrayList<Entry> entries! = list.ArrayList<Entry>();
 
+    public manifest.Build build! = manifest.Build();
+    std.String driver! = "";
+    public Bool trusted! = false;
+    public fields.Fields linker! = fields.Fields();
+    public fields.Hash? compiler! = null;
+    fields.Hash? identity! = null;
+
+    /// 同一次交付中的所有单元共用工具内容身份。发射参数由实际命令在加入临时路径前提供。
+    public Bool prepare(Self&! self, UInt8[]& driver, UInt8[]&? sdkroot = null) {
+        if (self.root.bytes().length == 0) { return false; }
+        if (self.driver.bytes().length > 0) {
+            return self.identity != null && string.equal(self.driver.bytes(), driver);
+        }
+        self.driver = std.String.from_valid_utf8(driver);
+        fields.Fields&! command = self.build.command$.mut_ref();
+        self.compiler = tool(command, process.arguments().argument(0)[..]);
+        if (self.compiler == null || tool(command, driver) == null) { return false; }
+        for option in ["MACOSX_DEPLOYMENT_TARGET", "SDKROOT", "DEVELOPER_DIR", "CCC_OVERRIDE_OPTIONS",
+            "CPATH", "COMPILER_PATH", "GCC_EXEC_PREFIX", "SOURCE_DATE_EPOCH"] {
+            if env.get(option[..]) is .some(value) {
+                command.text(option[..]);
+                command.text(value[..]);
+            }
+        }
+        if sdkroot is .some(sdk) {
+            self.trusted = apple.identify(driver, sdk, command, self.linker$.mut_ref());
+        }
+        self.identity = command.finish();
+        return true;
+    }
+
+    /// 输入已由发射方复核，仍须按完整对象键和上轮交付内容检查缓存。
+    public manifest.Unit? candidate(UInt8[]& root, fields.Hash input, UInt8[]& proof, UInt8[]& symbols) {
+        if (proof.length != 96) { return null; }
+        _ item! = Entry();
+        _ key = fields.hash_at(proof, 32);
+        guard item.read(root, key) is .some(bytes) && item.content == fields.hash_at(proof, 64)
+            else { return null; }
+        _ unit! = manifest.Unit(input = input, llvm = fields.hash_at(proof, 0), object = key,
+            content = item.content$.some(), bytes = bytes);
+        unit.symbols.raw(symbols);
+        return unit;
+    }
+
     public Bool restore(Self&! self, UInt8[]& llvm, target.TargetInfo& machine, target.BuildOutputKind kind,
         UInt8[]& driver, list.ArrayList<UInt8[]&>& arguments, UInt8[]& dest
     ) {
         _ index = self.entries.len();
         self.entries.add(Entry());
-        return self.entries.mut_ref_at(index).restore(self.root.bytes(), llvm, machine, kind, driver, arguments, dest);
+        if (!self.prepare(driver)) { return false; }
+        _ key! = fields.Fields();
+        key.text("jiang-object-2");
+        key.add(self.identity$.some());
+        key.text(target.build_cache_key(machine, kind).bytes());
+        for argument in arguments.slice() { key.text(argument); }
+        _ hash = if llvm.length == 0 {
+            guard self.build.candidates.get(index) is .some(unit) else { return false; }
+            unit.llvm
+        } else { digest.blake3_hash(llvm) };
+        key.add(hash);
+        if (self.build.enabled) {
+            self.build.emission.add(hash);
+            self.build.flush_emission();
+            if (index == 0) {
+                self.build.inputs.number(UInt64(arguments.len()));
+                for argument in arguments.slice() { self.build.inputs.text(argument); }
+            }
+        }
+        Entry&! entry = self.entries.mut_ref_at(index);
+        if llvm.length == 0 {
+            guard self.build.candidates.get_mut(index) is .some(unit) && unit.object == key.finish()
+                && unit.bytes is .some(ref _ bytes) && fs.write_all(dest, bytes$.get()[..])
+                else { return false; }
+            unit.bytes = null;
+            entry.key = unit.object;
+            entry.name = fingerprint(unit.object);
+            entry.content = unit.content;
+            entry.hit = true;
+            self.build.reused += 1;
+            return true;
+        }
+        if (self.build.enabled) { self.build.units += 1; }
+        if self.build.candidates.get_mut(index) is .some(unit) { unit.llvm = hash; }
+        return entry.restore(self.root.bytes(), key.finish(), dest);
+    }
+
+    /// 未全部通过时丢弃已暂存的候选，常规路径会重新按 LLVM 查找。
+    public Bool resume(Self&! self, manifest.Previous old, Int index, UInt8[]& dest) {
+        _ offset = index * 64;
+        _ entry! = Entry();
+        if (!entry.restore(self.root.bytes(), fields.hash_at(old.objects, offset), dest)
+            || entry.content != fields.hash_at(old.objects, offset + 32)) {
+            self.entries.clear();
+            return false;
+        }
+        self.entries.add(entry);
+        return true;
     }
 
     public Void stage(Self&! self, Int index, UInt8[]& path) { self.entries.mut_ref_at(index).stage(path); }
 
-    public Void publish(Self self!) {
+    public Void publish(Self&! self) {
         if (self.root.bytes().length == 0 || !self.pending()) { return; }
         guard fs.create_dirs(self.root.bytes()) && process.temporary_directory(self.root.bytes()) is .some(dir)
-            else { return; }
+            else { self.build.enabled = false; return; }
         defer fs.remove_tree(dir.bytes());
-        while !self.entries.empty() { self.entries.remove_last().publish(self.root.bytes(), dir.bytes()); }
+        while !self.entries.empty() {
+            if (!self.entries.remove_last().publish(self.root.bytes(), dir.bytes())) { self.build.enabled = false; }
+        }
+    }
+
+    /// 按链接次序分别登记候选键及对象内容，临时路径不能进入清单。
+    public Void record_objects(Self&! self) {
+        if (!self.build.enabled) { return; }
+        // 此时最后一个 LLVM 摘要已写入。完整次序参与比较，不再复制引用明细到清单。
+        self.build.flush_emission(final = true);
+        for Int i in 0..self.entries.len() {
+            _ item = self.entries.ref_at(i);
+            guard item.content is .some(hash) else { self.build.enabled = false; return; }
+            if self.build.candidates.get(i) is .some(unit) {
+                _ proof! = fields.Fields();
+                proof.add(unit.llvm);
+                proof.add(item.key);
+                proof.add(hash);
+                self.build.stages.record(unit.input, "object", proof.slice(), unit.symbols.slice(),
+                    compact = !self.build.detailed);
+            }
+            self.build.objects.add(item.key);
+            self.build.objects.add(hash);
+        }
     }
 
     Bool pending(self) {
         for ref item in self.entries.slice() {
-            if (!item.hit && item.name.bytes().length > 0) { return true; }
+            if (item.pending is .some(ref _ data)) { return true; }
         }
         return false;
     }
@@ -125,41 +231,38 @@ public struct Cache: Movable {
 }
 
 struct Entry: Movable {
+    public fields.Hash key! = fields.Hash();
     public std.String name! = "";
     public Bool hit! = false;
     public Bool stale! = false;
     UInt8[]^? pending! = null;
 
-    public Bool restore(Self&! self, UInt8[]& root, UInt8[]& llvm, target.TargetInfo& machine, target.BuildOutputKind kind,
-        UInt8[]& driver, list.ArrayList<UInt8[]&>& arguments, UInt8[]& dest
-    ) {
-        if (root.length == 0) { return false; }
-        _ key! = std.StringBuilder();
-        key.append("jiang-object-1;");
-        field(key$.mut_ref(), target.build_cache_key(machine, kind).bytes());
-        if (!tool(key$.mut_ref(), process.arguments().argument(0)[..]) || !tool(key$.mut_ref(), driver)) {
-            return false;
-        }
-        for option in ["MACOSX_DEPLOYMENT_TARGET", "SDKROOT", "DEVELOPER_DIR", "CCC_OVERRIDE_OPTIONS"] {
-            if env.get(option[..]) is .some(value) {
-                field(key$.mut_ref(), option[..]);
-                field(key$.mut_ref(), value[..]);
-            }
-        }
-        key.append(";");
-        for argument in arguments.slice() { field(key$.mut_ref(), argument); }
-        field(key$.mut_ref(), fingerprint(llvm).bytes());
-        self.name = fingerprint(key.slice());
+    public fields.Hash? content! = null;
+
+    public Bool restore(Self&! self, UInt8[]& root, fields.Hash key, UInt8[]& dest) {
+        guard self.read(root, key) is .some(bytes) else { return false; }
+        if (fs.write_all(dest, bytes[..])) { return true; }
+        self.hit = false;
+        self.content = null;
+        self.stale = true;
+        return false;
+    }
+
+    public UInt8[]^? read(Self&! self, UInt8[]& root, fields.Hash key) {
+        self.key = key;
+        self.name = fingerprint(key);
         _ obj = self.path(root, ".o");
         _ record = self.path(root, ".sum");
         self.stale = fs.exists(obj.bytes()) || fs.exists(record.bytes());
         guard self.stale && fs.read_all(record.bytes()) is .some(saved)
             && fs.read_all(obj.bytes()) is .some(data) && data.length > 0
-            && string.equal(saved[..], receipt(self.name.bytes(), data[..]).bytes())
-            && fs.write_all(dest, data[..]) else { return false; }
+            else { return null; }
+        _ content = digest.blake3_hash(data[..]);
+        if (!string.equal(saved[..], receipt(self.name.bytes(), content).bytes())) { return null; }
         self.stale = false;
+        self.content = content;
         self.hit = true;
-        return true;
+        return data;
     }
 
     std.Path path(self, UInt8[]& root, UInt8[]& suffix) {
@@ -170,21 +273,23 @@ struct Entry: Movable {
     }
 
     public Void stage(Self&! self, UInt8[]& object_path) {
-        if (self.name.bytes().length != 0 && !self.hit) { self.pending = fs.read_all(object_path); }
+        if (self.name.bytes().length == 0 || self.hit) { return; }
+        guard fs.read_all(object_path) is .some(data) && data.length > 0 else { return; }
+        self.content = digest.blake3_hash(data[..]);
+        self.pending = data;
     }
 
-    public Void publish(Self self!, UInt8[]& root, UInt8[]& dir) {
-        if (self.hit || self.name.bytes().length == 0) { return; }
+    public Bool publish(Self self!, UInt8[]& root, UInt8[]& dir) {
+        if (self.hit) { return true; }
         _ destination = self.path(root, ".o");
         _ checksum = self.path(root, ".sum");
-        guard self.pending$.move() is .some(data) && data.length > 0 else { return; }
+        guard self.pending$.move() is .some(data) && data.length > 0 else { return false; }
         _ obj = std.path.join(dir, "module.o");
         _ record = std.path.join(dir, "module.sum");
-        _ check = receipt(self.name.bytes(), data[..]);
-        if (!fs.write_all(obj.bytes(), data[..]) || !fs.write_all(record.bytes(), check.bytes())) { return; }
+        _ check = receipt(self.name.bytes(), self.content$.some());
+        if (!fs.write_all(obj.bytes(), data[..]) || !fs.write_all(record.bytes(), check.bytes())) { return false; }
         // 读取时同时核对键和内容，交错写入或进程中断最多导致重新编译。
-        if (fs.atomic_replace(obj.bytes(), destination.bytes())) {
-            fs.atomic_replace(record.bytes(), checksum.bytes());
-        }
+        return fs.atomic_replace(obj.bytes(), destination.bytes())
+            && fs.atomic_replace(record.bytes(), checksum.bytes());
     }
 }

@@ -424,7 +424,7 @@ Bool 族首，下一项公开。解析图含两份 declared，main 的两个 cal
 例如函数转换读取 `jiang.function` 中按求值顺序排列的表达式，生成带签名的 `jiang.func`。所有权检查的输入和输出均为
 `jiang.func`。两者都能通过结构验证，检查结果还要经过发布流程。
 [ConversionTarget](../../src/compiler/ir/conversion.jiang) 规定转换可以保留哪些操作、方言和重写规则。
-[请求管理器](../../src/compiler/ir/requests.jiang) 记录生产、依赖、等待和撤回。等待中的任务尚无可交付结果。
+[请求管理器](../../src/compiler/ir/request/runtime.jiang) 记录生产、依赖、等待和撤回。等待中的任务尚无可交付结果。
 
 **失效约定**　用查询要求的事实描述阶段。允许一次 Pass 同时完成名称绑定和类型推导，
 允许只检查而不改写操作。若依赖失效，先撤回读取该版本的结果。语法仍有效时可重新使用原文件和声明，

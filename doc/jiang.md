@@ -641,6 +641,33 @@ Jiang 的 borrow checker 同时检查所有权/lifetime/drop safety 与 `T&!` �
 共享引用可以共存；活跃的 `T&!` 会排斥重叠的共享/可变借用，并阻止直接访问来源 place。
 引用最后一次使用后，来源 place 可以恢复访问。raw pointer 不参与这项别名证明。
 
+全局绑定是否可写决定能否借用。只读全局可以共享借用。可变全局可以按值读取和赋值，
+但不能对它建立共享或独占引用。这条规则也适用于字段、数组元素、切片和方法隐式借用的接收者。
+
+```jiang
+Int limit = 42;
+Int count! = 0;
+
+@life()
+Int& maximum() { limit$.ref() }
+
+Int main() {
+    Int& bound = maximum();
+    count = bound$.get();
+    // count$.ref() 和 count$.mut_ref() 都会报 mutable_global_borrow
+    return count;
+}
+```
+
+需要借用可复制的全局值时，可以先复制到局部变量。修改副本不会自动更新全局变量。
+普通调用按签名检查参数、返回借用和写回关系。`Self&! self` 允许方法修改接收者，
+没有保证它清空某个字段。调用方直接写入 `x.value = null` 则能结束这个字段的旧借用。
+
+同一切片 `p` 的 `p[0]` 和 `p[1]` 可以分别借用。若下标来自运行时输入，编译器可能无法证明它们不同。
+若堆闭包只捕获引用，清理时只需释放内存，最后一次使用闭包后即可恢复访问来源。
+通过共享视图调用，或把闭包移到另一个局部变量，都不会改变这个环境的清理要求。
+捕获对象的析构器仍可能访问来源时，借用会持续到清理点。
+
 函数省略 `@life` 且返回 Shape 非空时，readonly `self` / `Self&! self` reference receiver
 优先成为完整默认来源。没有该特例时，只有恰好一个用户可见参数 root 的 Shape 非空且与返回
 Shape 兼容，才默认使用该完整 root；一个多-region 参数仍算一个 root。`Self self` 按值

@@ -3,7 +3,7 @@
 #end
 alias jir = import "./program.jiang";
 alias reachability = import "./conversion/reachability.jiang";
-alias metadata = import "./comptime/metadata_cache.jiang";
+alias semantic = import "./sema/cache.jiang";
 alias evaluations = import "./comptime/evaluations.jiang";
 alias tasks = import "./sema/tasks.jiang";
 alias passes = import "./conversion/passes.jiang";
@@ -37,17 +37,6 @@ public Bool dump_syntax(
         matched = true;
     }
     return filter == null || matched;
-}
-
-/// 在提交整个入口的检查结果前复核当前公开接口。
-Bool check_exports(
-    convert.Context& p, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics
-) {
-    if requests.check_exports(p.ctx$.ref(), p.resolution$.ref()) is .some(issue) {
-        return problems.report(diagnostics, issue.location, issue.code,
-            "public signature references a hidden type or trait, export it from the root or hide the declaration");
-    }
-    return true;
 }
 
 /// 初次检查和切换目标都要保留清单及条件导入的实际读取。
@@ -158,7 +147,7 @@ public async checked_ir.Definitions? run(
     convert.Context&! p, jiang.FunctionOps ops, Target target, jiang.signatures.Index&! requests,
     std.StringBuilder&! text, diagnostic.DiagnosticStore&! diagnostics, Bool&! unaligned, packages.Graph& graph,
     checked_ir.Definitions definitions!, Bool preserve = false,
-    list.ArrayList<ir.RequestObservation>&!? evaluation_reads = null, metadata.Cache cache! = metadata.Cache()
+    list.ArrayList<ir.RequestObservation>&!? evaluation_reads = null, semantic.Cache cache! = semantic.Cache()
 ) {
     _ input = target.input;
     _ mode = target.mode;
@@ -195,9 +184,43 @@ public async checked_ir.Definitions? run(
     _ retain = preserve || target.evaluate || !target.checking || lazy || definitions.versioned;
     _ declarations_only = mode == .resolution || mode == .signatures;
     if (!definitions.begin_target(p.ctx$.ref(), retain, declarations_only = declarations_only)) { return null; }
+    _ bound = cache.archive$.ref() is .some(_);
+    if cache.enabled() && bound == (p.requirement != null) && !graph.has_plugins()
+        && (bound || !p.ctx.shared.watches_inputs()) {
+        _ versions! = list.ArrayList<(source.SourceId, Int?)>();
+        if target.collect_versions(p.ctx$.ref(), versions$.mut_ref()) {
+            cache.check_only = cache.check_only && mode == .check && !preserve && selected == null
+                && p.requirement == null && target.shared_sources == null && diagnostics.empty();
+            cache.prepare(p$.ref(), ops, requests$.ref(), input, graph, versions.slice(), target.evaluate,
+                roots_by_file$.ref());
+            if (bound) {
+                _ archive = cache.archive$.move();
+                cache.archive = null;
+                cache.install(definitions$.mut_ref(), archive);
+            }
+            if cache.group_hit {
+                // 只交付无诊断的检查结论，不向请求图伪造正文、实例或所有权证明。
+                if (!target.deliver(p.ctx$.ref(), versions.slice(), std.StringBuilder(), text, unaligned, false)) {
+                    return null;
+                }
+                cache.publish(p.ctx$.ref(), ops, true);
+                return definitions;
+            }
+        }
+    }
     guard tasks.convert_roots(p, ops, input, definitions$.mut_ref(), requests,
-        diagnostics, roots_by_file$.ref(), lazy, target.evaluate, mode, selected, runtime_file) is .some(found)
+        diagnostics, roots_by_file$.ref(), lazy, target.evaluate, mode, selected, runtime_file,
+        cache$.mut_ref(), graph) is .some(found)
         else { return null; }
+    if cache.patched != null {
+        _ versions! = list.ArrayList<(source.SourceId, Int?)>();
+        if !definitions.current(p.ctx$.ref()) || !target.collect_versions(p.ctx$.ref(), versions$.mut_ref())
+            || !target.deliver(p.ctx$.ref(), versions.slice(), std.StringBuilder(), text, unaligned, false) {
+            return null;
+        }
+        cache.publish(p.ctx$.ref(), ops, diagnostics.empty());
+        return definitions;
+    }
     if (selected != null && !found) {
         missing(diagnostics, root_file);
         return null;
@@ -208,17 +231,15 @@ public async checked_ir.Definitions? run(
         _ reads = group_inputs(target.package_reads, target.choices);
         if (!publish_group(definitions$.mut_ref(), p, root_file, true, 0, reads)) { return null; }
     }
-    if (!preserve && cache.enabled() && !graph.has_plugins() && target.evaluate) {
-        _ versions! = list.ArrayList<(source.SourceId, Int?)>();
-        if target.collect_versions(p.ctx$.ref(), versions$.mut_ref())
-            && jir.Program.open(p$.ref(), requests$.ref(), input) is .some(view) {
-            cache.load(p.ctx$.ref(), view$.ref(), input, versions.slice(), graph.inputs(), target.release);
-        }
+    cache.capture(p$.ref(), requests$.ref(), definitions$.mut_ref(), input, graph);
+    if cache.enabled() && p.requirement == null && !graph.has_plugins()
+        && !p.ctx.shared.watches_inputs() && target.evaluate {
+        cache.load_values(p$.ref(), input, graph, requests$.ref(), definitions$.ref());
     }
     Delivery delivery = if preserve { .retain } else { .transfer };
     if (!finish(target, p, requests$.ref(), definitions$.mut_ref(), text, diagnostics,
-        unaligned, delivery, evaluation_reads$.move())) { return null; }
-    cache.publish(p.ctx$.ref());
+        unaligned, delivery, evaluation_reads$.move(), graph)) { return null; }
+    cache.publish(p.ctx$.ref(), ops, diagnostics.empty());
     return definitions;
 }
 
@@ -230,7 +251,7 @@ public async Bool finish(
     Target target, convert.Context&! p, jiang.signatures.Index& requests, checked_ir.Definitions&! definitions,
     std.StringBuilder&! text, diagnostic.DiagnosticStore&! diagnostics,
     Bool&! unaligned, Delivery delivery = .reuse,
-    list.ArrayList<ir.RequestObservation>&!? evaluation_reads = null
+    list.ArrayList<ir.RequestObservation>&!? evaluation_reads = null, packages.Graph&? graph = null
 ) {
     if (definitions.pending_semantics()) { return false; }
     if (definitions.needs_check && (delivery != .retain || target.mode != .check)) { return false; }
@@ -249,12 +270,12 @@ public async Bool finish(
         if (!functions_access.value().settled()) { return false; }
         checked_ir.Functions&! functions = functions_access.value().results$.mut_ref();
         _ ok = run_target(target, p, requests, definitions.calls$.ref(),
-            functions, roots$.mut_ref(), dump$.mut_ref(), diagnostics, packed$.mut_ref(), preserve, tracked);
+            functions, roots$.mut_ref(), dump$.mut_ref(), diagnostics, packed$.mut_ref(), preserve, tracked, graph);
         roots.accept_checks(functions);
         if (!ok) { return false; }
     }
     if evaluation_reads$.move() is .some(reads) { roots.record_results(reads); }
-    return definitions.current(p.ctx$.ref())
+    return definitions.current(p.ctx$.ref(), deliver = true)
         && target.deliver(p.ctx$.ref(), versions.slice(), dump, text, unaligned, packed);
 }
 
@@ -271,12 +292,13 @@ async Bool run_target(
     checked_ir.Functions&! functions, evaluations.Requests&! roots,
     std.StringBuilder&! text,
     diagnostic.DiagnosticStore&! diagnostics, Bool&! unaligned, Bool preserve,
-    Bool tracked
+    Bool tracked, packages.Graph&? graph
 ) {
     _ mode = if target.mode == .sema_all { result_kind.Output.sema_ir } else { target.mode };
     _ root_file = requests.symbols_view().file_at(0)$.some();
     _ runtime_output = result_kind.emits_program(mode);
-    _ program! = reachability.Program(library = mode == .dynamic_library);
+    _ program! = reachability.Program(library = mode == .dynamic_library,
+        defer_links = !p.linked.empty());
     _ bindings = requests.bindings(calls);
     _ dumps! = list.ArrayList<ir.Body>();
     _ results! = list.ArrayList<ir.Type?>();
@@ -347,7 +369,9 @@ async Bool run_target(
         }
         checks = if preserve { .retained(functions$.ref()) } else if tracked { .transferred } else { .untracked };
     }
-    if (target.name == null && !check_exports(p$.ref(), requests, diagnostics)) { return false; }
+    for id in p.linked.slice() { program.start(id); }
+    if target.name == null && !tasks.check_exports(p$.ref(), requests, diagnostics, program$.mut_ref(), graph,
+        runtime_output) { return false; }
     if (mode == .signatures) {
         return requests.dump_signatures(p.ctx$.ref(), p.resolution$.ref(), target.name, text);
     }
@@ -400,5 +424,5 @@ async Bool run_target(
     }
     if (!runtime_output) { return true; }
     return runtime.emit_program(p, program, mode, root_file, text, diagnostics, roots,
-        bindings$.ref(), unaligned, target.release);
+        bindings$.ref(), unaligned, target.release, target.input, graph);
 }

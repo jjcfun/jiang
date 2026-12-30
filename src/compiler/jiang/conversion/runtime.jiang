@@ -5,6 +5,8 @@
 alias representation = import "./representation.jiang";
 alias reachability = import "./reachability.jiang";
 alias evaluations = import "../comptime/evaluations.jiang";
+alias manifest = import "../../backend/manifest.jiang";
+alias summary = import "./summary.jiang";
 alias passes = import "./passes.jiang";
 alias problems = import "../diagnostics.jiang";
 alias result_kind = import "../output.jiang";
@@ -14,7 +16,8 @@ import mem;
 import func;
 alias jiang = import "../definitions.jiang";
 alias diagnostic = import "../../diagnostic.jiang";
-alias digest = import "../../support/blake3.jiang";
+alias stable = import "../stable.jiang";
+alias packages = import "../modules/graph.jiang";
 alias map = import "../../support/map.jiang";
 alias memory = import "../../system/memory.jiang";
 alias emit = import "../../backend/emit.jiang";
@@ -27,8 +30,9 @@ import std;
 public async Bool emit_program(
     convert.Context&! p, reachability.Program program!, result_kind.Output mode, Int root_file, std.StringBuilder&! buffer,
     diagnostic.DiagnosticStore&! diagnostics, evaluations.Requests&! roots,
-    jiang.applications.Bindings& bindings, Bool&! unaligned, Bool release
+    jiang.applications.Bindings& bindings, Bool&! unaligned, Bool release, jiang.Files& sources, packages.Graph&? graph
 ) {
+    p.ctx.publish_operations();
     // 有链接名的定义和静态存储注册时已成为根。动态库不额外拉入进程入口。
     ir.Attribute? startup! = null;
     if (mode == .runtime) {
@@ -41,64 +45,147 @@ public async Bool emit_program(
         startup = main_body.attrs(main_body.root())[0];
         program.start(entry);
     }
-    p.ctx.publish_operations();
     program.exports(p);
-    _ plans! = jiang.coroutine.Plans();
-    Int cursor! = 0;
-    while true {
-        while cursor < program.globals.len() {
-            guard roots.global(p, program.globals.get(cursor)) is .some(initializer) else {
-                return problems.report(diagnostics, ir.Location(source = root_file, start = 0, length = 0),
-                    "missing_definition", "missing global initializer");
+    _ reads! = list.ArrayList<(ir.Attribute, reachability.Use, ir.Attribute)>();
+    _ recording = if graph is .some(g) { p.build_record.enabled && p.requirement == null && !g.has_plugins() }
+        else { false };
+    stable.Hash llvm_rules! = stable.Hash();
+    map.WyHashMap<Int, stable.Hash> bound;
+    manifest.Requests records!;
+    // 在发布新操作前释放本阶段的身份表和协程计划，结束对上下文的借用。
+    {
+        _ stages! = summary.Stages(ids = stable.Identities(ctx = p.ctx$.ref(), names = bindings.names, files = sources));
+        if (p.build_record.enabled) { stages.ids.bind(graph); }
+        _ plans! = jiang.coroutine.Plans(recording = recording);
+        if recording {
+            stages.rules = summary.pipeline(stages.ids$.mut_ref(), p.to_core$.ref());
+            llvm_rules = summary.pipeline(stages.ids$.mut_ref(), p.to_llvm$.ref());
+        }
+        Int cursor! = 0;
+        while true {
+            while cursor < program.globals.len() {
+                _ binding = program.globals.get(cursor);
+                cursor += 1;
+                guard roots.global(p, binding) is .some(initializer) else {
+                    return problems.report(diagnostics, ir.Location(source = root_file, start = 0, length = 0),
+                        "missing_definition", "missing global initializer");
+                }
+                program.add_global(p.ctx$.ref(), initializer);
             }
-            program.add_global(p.ctx$.ref(), initializer);
-            cursor += 1;
+            guard program.next() is .some(index) else { break; }
+            _ site = ir.Location(source = root_file, start = 0, length = 0);
+            if (!passes.prepare_runtime(p, program$.mut_ref(), index, site, diagnostics, bindings,
+                plans$.mut_ref(), if recording { stages$.mut_ref() } else { null })) {
+                return false;
+            }
+            Bool rebound! = false;
+            reachability.Observe record = { [ref! reads] owner, kind, target =>
+                reads.add((owner, kind, target)); };
+            reachability.Observe&? trace = if p.build_record.enabled { record$.ref() } else { null };
+            if (!roots.bind(p, program.body(index), diagnostics, trace, rebound$.mut_ref())) {
+                return false;
+            }
+            _ issue = if recording {
+                stages.scan(p, program$.mut_ref(), index, bindings, trace, rebound)
+            } else { program.scan(p, index, bindings, trace) };
+            if issue is .some(loc) {
+                return problems.report(diagnostics, loc, "missing_definition", "no runtime definition for referenced symbol");
+            }
         }
-        guard program.next() is .some(index) else { break; }
-        _ site = ir.Location(source = root_file, start = 0, length = 0);
-        if (!passes.prepare_runtime(p, program$.mut_ref(), index, site, diagnostics, bindings, plans$.mut_ref())) {
-            return false;
-        }
-        if (!roots.bind(p, program.body(index), diagnostics)) { return false; }
-        if program.scan(p, index, bindings) is .some(loc) {
-            return problems.report(diagnostics, loc, "missing_definition", "no runtime definition for referenced symbol");
-        }
+        bound = stages.bound$.move();
+        records = stages.records$.move();
+        p.build_record.core_hits = stages.hits;
+        p.build_record.plan_verified = stages.plan_verified;
+        p.build_record.plan_changed = stages.plan_changed;
+        p.build_record.reference_hits = stages.reused;
+        p.build_record.reference_scans = stages.scanned;
+        if (recording && !stages.ids.complete()) { p.build_record.enabled = false; }
     }
+    Int verified! = 0;
     // 编译期可能已经物化部分实例。发射只采用本轮运行期扫描得到的次序。
     _ text! = representation.output(buffer = buffer, index_bytes = p.ctx.index_bytes,
         link_libc = p.machine.link_libc, release = release);
     _ uses_heap = program.uses_heap;
+    text.exposed = program.exposed$.move();
+    program.exposed = map.WyHashMap<Int, Bool>();
     _ input! = program.take_runtime(p.memory.globals.global);
     p.ctx.publish_operations();
     Bool hosted! = !p.machine.link_libc;
     _ groups! = list.ArrayList<list.ArrayList<ir.Body?>>();
     text.split = p.split_objects;
+    text.recording = p.build_record.enabled;
+    _ ids! = stable.Identities(ctx = p.ctx$.ref(), names = bindings.names, files = sources);
     if (text.split) {
-        partition(p, input$.mut_ref(), root_file, groups$.mut_ref(), text$.mut_ref(), hosted$.mut_ref());
+        ids.bind(graph);
+        if (!partition(p, input$.mut_ref(), root_file, groups$.mut_ref(), text$.mut_ref(), hosted$.mut_ref(),
+            ids$.mut_ref())) {
+            return problems.report(diagnostics, ir.Location(source = root_file, start = 0, length = 0),
+                "ambiguous_definition", "cannot distinguish runtime definitions");
+        }
     } else { groups.add(input); }
+    if (text.recording) { p.build_record.emission.number(UInt64(groups.len())); }
+    _ values = roots$.ref();
+    _ ctx = p.ctx$.ref();
+    Fn<Bool, mem.Global> writes = { [values, ctx] binding => values.interior_writes(ctx, binding) };
     while !groups.empty() {
         _ group = groups.remove_last();
         ir.Attribute? entry = if groups.empty() { startup } else { null };
-        if (!emit_file(p, text$.mut_ref(), group, entry, hosted, uses_heap, roots, diagnostics, unaligned)) {
-            return false;
+        _ slot = p.module_ends.len();
+        stable.Hash? token = if p.can_reuse_units() {
+            summary.unit_input(ids$.mut_ref(), p, text$.ref(), group.slice(), entry, hosted, bound$.ref(),
+                llvm_rules, writes$.ref())
+        } else { null };
+        if token is .some(key) && summary.prior_unit(ids$.mut_ref(), p.build_record$.ref(), group.slice(),
+            key, records$.mut_ref()) is .some(unit) {
+            p.build_record.candidates.set(slot, unit);
+        } else {
+            if (!emit_file(p, text$.mut_ref(), group, entry, hosted, uses_heap, writes$.ref(), diagnostics,
+                unaligned, ids$.mut_ref(), bound$.ref(), records$.mut_ref(), verified$.mut_ref(), llvm_rules)) {
+                return false;
+            }
+            if token is .some(input) {
+                p.build_record.candidates.set(slot, manifest.Unit(input = input, symbols = text.symbols$.move()));
+            } else if (text.recording) { p.build_record.emission.text(text.symbols.slice()); }
+            text.symbols = stable.Fields();
         }
+        if token is .some(input) {
+            p.build_record.emission.number(32);
+            p.build_record.emission.add(input);
+        }
+        if (text.recording) { p.build_record.flush_emission(); }
         if (p.split_objects) { p.module_ends.add(text.buffer.slice().length); }
+    }
+    if (p.build_record.enabled) {
+        p.build_record.stages = records;
+        p.build_record.llvm_verified = verified;
+        p.build_record.emission.number(UInt64(reads.len()));
+        for read in reads.slice() {
+            UInt8[]& kind = switch read[1] {
+                .call => "call", .address => "address", .global => "global", .constant => "constant",
+                .specialization => "specialization",
+            };
+            p.build_record.emission.text(kind);
+            p.build_record.emission.add(ids.attr(read[0]));
+            p.build_record.emission.add(ids.attr(read[2]));
+            p.build_record.flush_emission();
+        }
+        if (!ids.complete()) { p.build_record.enabled = false; }
     }
     return true;
 }
 
 /// 按定义所在源码归组。无位置的合成定义随入口，外部声明由引用方按需生成。
-Void partition(
+Bool partition(
     convert.Context& p, list.ArrayList<ir.Body?>&! input, Int root,
-    list.ArrayList<list.ArrayList<ir.Body?>>&! groups, emit.Output&! text, Bool&! hosted
+    list.ArrayList<list.ArrayList<ir.Body?>>&! groups, emit.Output&! text, Bool&! hosted,
+    stable.Identities&! ids
 ) {
     _ slots! = map.WyHashMap<Int, Int>();
-    _ files! = list.ArrayList<Int>();
+    _ seen! = map.WyHashMap<stable.Hash, Bool>();
     slots.set(root, 0);
-    files.add(root);
     groups.add(list.ArrayList<ir.Body?>());
     while !input.empty() {
-        _ body = input.remove_last()$.some();
+        guard input.remove_last() is .some(body) else { return false; }
         _ attr = body.attrs(body.root())[0];
         if (body.name(body.root()) == p.memory.globals.global) {
             if (mem.Global.decode(p.ctx$.ref(), attr)$.some().external()) { continue; }
@@ -113,31 +200,32 @@ Void partition(
         _ slot = slots.get_or_insert(file, groups.len())$.get();
         if (slot == groups.len()) {
             groups.add(list.ArrayList<ir.Body?>());
-            files.add(file);
         }
         groups.mut_ref_at(slot).add(body);
     }
     for Int i in 0..groups.len() {
         _ group = groups.ref_at(i);
-        _ path = p.ctx.sources.entry(ir.SourceId(files.get(i))).name();
-        _ owner = digest.blake3_hash(path).a;
         for Int j in 0..group.len() {
-            guard group.ref_at(j) is .some(ref body) else { assert(false); return; }
+            guard group.ref_at(j) is .some(ref body) else { return false; }
             _ attr = body.attrs(body.root())[0];
-            _ id = if body.name(body.root()) == p.memory.globals.global {
-                mem.Global.decode(p.ctx$.ref(), attr)$.some().symbol
-            } else { func.symbol(p.ctx$.ref(), attr)$.some() };
-            text.owners.set(id.index, (owner, j));
+            _ id = summary.member(ids.ctx, attr);
+            _ key = ids.symbol(id);
+            if (!ids.complete() || seen.has(key)) { return false; }
+            seen.set(key, true);
+            text.owners.set(id.index, key);
         }
         _ n = group.len();
         for Int j in 0..(n / 2) { groups.mut_ref_at(i).swap(j, n - 1 - j); }
     }
+    return true;
 }
 
 async Bool emit_file(
     convert.Context& p, emit.Output&! text, list.ArrayList<ir.Body?> input!, ir.Attribute? startup,
-    Bool platform_entry, Bool uses_heap, evaluations.Requests&! roots,
-    diagnostic.DiagnosticStore&! diagnostics, Bool&! unaligned
+    Bool platform_entry, Bool uses_heap, Fn<Bool, mem.Global>& writes,
+    diagnostic.DiagnosticStore&! diagnostics, Bool&! unaligned, stable.Identities&! ids,
+    map.WyHashMap<Int, stable.Hash>& bound, manifest.Requests&! records, Int&! verified,
+    stable.Hash rules
 ) {
     _ allocator = memory.allocator(p.machine.link_libc);
     _ data! = passes.StaticData();
@@ -146,6 +234,7 @@ async Bool emit_file(
     Bool has_free! = false;
     Bool has_aligned! = false;
     text.begin_file();
+    if (text.recording) { text.symbols.text("unit"); }
     _ output! = list.ArrayList<passes.Lowered>();
     _ limit = Int(domains.worker_limit());
     _ count = input.len();
@@ -153,11 +242,26 @@ async Bool emit_file(
         if (output.empty()) { output = passes.lower_batch(p, input$.mut_ref(), limit); }
         _ lowered = output.remove_last();
         _ body = lowered.body$.ref();
-        if (!passes.verify_llvm(p, body, lowered.issue, diagnostics)) { return false; }
-        data.collect(text, p.ctx$.ref(), body, p.target, ordinal);
+        if (!passes.verify_llvm(p, body, lowered.issue, lowered.version, diagnostics)) { return false; }
+        if (text.recording) {
+            if lowered.version is .some(version) && summary.llvm_result(ids, p, body, version, bound, records, rules) {
+                verified$.set(verified$.get() + 1);
+            }
+            _ attr = body.attrs(body.root())[0];
+            _ owner = summary.member(ids.ctx, attr);
+            text.symbols.text("member");
+            text.symbols.add(text.owners.get(owner.index)$.some()$.get());
+            if body.location(body.root()).source is .some(file) {
+                text.symbols.text(p.ctx.sources.entry(ir.SourceId(file)).name());
+            } else { text.symbols.text(""); }
+        }
+        if (!data.collect(text, p.ctx$.ref(), body, p.target, ordinal, ids)) {
+            return problems.report(diagnostics, body.location(body.root()),
+                "ambiguous_type_identity", "cannot distinguish runtime types");
+        }
         if (body.name(body.root()) == p.target.memory.globals.global) {
             _ binding = mem.Global.decode(p.ctx$.ref(), body.attrs(body.root())[0])$.some();
-            _ shared = roots.interior_writes(p.ctx$.ref(), binding);
+            _ shared = writes(binding);
             if (!emit.global(text, p.ctx$.ref(), body, p.target, unaligned, shared)) {
                 return problems.report(diagnostics, body.location(body.root()), "invalid_global", "cannot emit global");
             }
@@ -182,10 +286,16 @@ async Bool emit_file(
         has_aligned = has_aligned || text.refs.references(p.ctx.intern_symbol(null, allocator.aligned_symbol)$.some());
     }
     _ heap = if text.split { text.refs.heap } else { uses_heap };
+    if (text.recording) {
+        text.symbols.text("runtime");
+        text.symbols.number(if heap { UInt64(1) } else { UInt64(0) });
+        text.symbols.number(if startup != null { UInt64(1) } else { UInt64(0) });
+    }
     if (heap) {
         emit.heap_runtime(text, has_malloc, has_free, has_aligned);
     }
     emit.finish_module(text, p.ctx$.ref(), startup, hosted);
+    if (text.recording) { text.symbols.text("imports"); }
     if (text.split) { emit.declarations(text, p.ctx$.ref(), p.target); }
     return true;
 }

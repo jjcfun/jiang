@@ -16,6 +16,8 @@ alias data_ir = import "../../../../../../src/compiler/jiang/comptime/constants.
 alias packages = import "../../../../../../src/compiler/jiang/modules/graph.jiang";
 alias jir = import "../../../../../../src/compiler/jiang/program.jiang";
 alias inputs = import "../../../../../../src/compiler/jiang/modules/inputs.jiang";
+alias interfaces = import "../../../../../../src/compiler/jiang/syntax/interface.jiang";
+alias fields = import "../../../../../../src/compiler/support/fields.jiang";
 alias parser = import "../../../../../../src/compiler/jiang/syntax/parse.jiang";
 alias diagnostic = import "../../../../../../src/compiler/diagnostic.jiang";
 alias lowering = import "../../../../../../src/compiler/jiang/delivery.jiang";
@@ -157,11 +159,20 @@ async Bool overlap(
 
 async jiang.signatures.Index parse(
     convert.Context& p, jiang.FunctionOps ops, UInt8[]& text, jiang.Files&! input,
-    UInt8[]&? library = null, Bool wildcard = false
+    UInt8[]&? library = null, Bool wildcard = false, Bool restored = false
 ) {
     _ index! = jiang.signatures.Index(p.word, p.flag);
     assert(index.intern_module(p.ctx$.ref(), 0) == 0);
-    _ file! = parser.ParsedFile.parse(p.ctx$.ref(), ops, 0, text);
+    _ file! = parser.ParsedFile.parse(p.ctx$.ref(), ops, 0, text, track = restored);
+    if restored {
+        _ ctx = p.ctx$.ref();
+        _ id = ctx.sources.set_overlay("test/rebuild/fixtures/modules/api.jiang", text);
+        assert(id.index == 0);
+        _ outline = interfaces.encode(ctx, ops, file.file$.ref(), { i => fields.Hash() })$.some();
+        file = parser.ParsedFile.request(ctx, ops, ctx.sources$.ref(), id, outline = outline.slice(),
+            expected = ctx.sources.revision(id));
+        assert(file.file.restored);
+    }
     _ diagnostics! = diagnostic.DiagnosticStore();
     assert(file.publish(diagnostics$.mut_ref(), input));
     if library is .some(bytes) {
@@ -183,7 +194,8 @@ async jiang.signatures.Index parse(
         assert(dependency.publish(diagnostics$.mut_ref(), input));
     }
     for Int i in 0..input.len() {
-        assert(index.collect(p.ctx$.ref(), p.resolution$.ref(), ops, input.ref_at(i), null, false, input = i) == null);
+        assert(index.collect(p.ctx$.ref(), p.resolution$.ref(), ops, input.ref_at(i), null, false, input = i,
+            deferred = input.deferred(i) != null) == null);
     }
     assert(index.finish(p.ctx$.ref(), p.resolution$.ref()) == null);
     return index;
@@ -361,7 +373,7 @@ async Bool refill() {
     return started.get() == 4 && ctx.shared.waiter_count(key) == 0;
 }
 
-/// 两份默认参数都在展开后触发借用冲突，复核必须稳定报告入口文件的诊断。
+/// 两个文件都在默认参数中借用可变全局，应稳定报告入口文件的诊断。
 async Bool review_order() {
     _ p! = convert.Context();
     _ ops = jiang.FunctionOps.define(p.ctx$.mut_ref());
@@ -375,9 +387,11 @@ async Bool review_order() {
     _ roots = map.WyHashMap<Int, Bool>();
     _ found = tasks.convert_roots(p$.mut_ref(), ops, input$.ref(), output$.mut_ref(), q$.mut_ref(),
         errors$.mut_ref(), roots$.ref(), false, false, .check, null);
-    return found == null && output.needs_constraints && errors.len() == 1
-        && errors.get(0).range.source_id$.some().index == 0
-        && string.equal(errors.get(0).code.text(), "mutable_borrow_conflict") && p.ctx.shared.idle();
+    assert(found == null);
+    assert(errors.len() == 1);
+    assert(errors.get(0).range.source_id$.some().index == 0);
+    assert(string.equal(errors.get(0).code.text(), "mutable_global_borrow"));
+    return p.ctx.shared.idle();
 }
 
 /// 两个文件各有两个函数。库文件即使先完成，也不能抢占入口文件的输出位置或首个借用诊断。
@@ -1014,6 +1028,41 @@ async Bool interrupted_batch(Bool invalid) {
         && output.committed(later) && p.ctx.shared.idle();
 }
 
+/// 预启动在解析后遇到未完成的签名。普通请求须重新收集语义读取，同一修订的正文只解析一次。
+async Bool retry_deferred(Bool edit) {
+    _ p! = convert.Context();
+    _ ops = jiang.FunctionOps.define(p.ctx$.mut_ref());
+    p.ctx.measure(ops.function, .construction);
+    _ pass = p.function_pass(ops);
+    _ input! = jiang.Files();
+    UInt8[]& text = "Int run() { value() } Int value() { 42 }";
+    _ q = parse(p$.ref(), ops, text, input$.mut_ref(), restored = true);
+    _ ctx = p.ctx$.ref();
+    _ r = p.resolution$.ref();
+    _ names = q.symbols_view();
+    _ target = names.definition(ctx, null, "value")$.some();
+    _ caller = names.definition(ctx, null, "run")$.some();
+    _ key = r.ops.signature_key(ctx, target);
+    guard ctx.shared.try_request(key) is .produce(held) else { return false; }
+    _ output = checked_ir.Definitions();
+    _ errors! = diagnostic.DiagnosticStore();
+    _ claims = checked_ir.Productions(shared = ctx.shared$.ref());
+    _ batch! = tasks.dispatch(ctx, r, q$.ref(), pass$.ref(), p.source, input$.ref(), output.handle(), 0, 1,
+        claims.tickets$.ref());
+    assert(batch.ref_at(0).outcome is .busy && ctx.take_work(ops.function, .construction) == 1);
+    _ resolved = try q.produce_signature(ctx, r, target, held) catch issue { return false; };
+    if edit { ctx.sources.set_overlay("test/rebuild/fixtures/modules/api.jiang", "Int run() { 0 }"); }
+    _ status = tasks.submit(p$.ref(), pass$.ref(), input$.ref(), output$.ref(), q$.ref(),
+        errors$.mut_ref(), batch$.mut_ref());
+    if (edit) { return status != .submitted && !output.committed(caller); }
+    assert(status == .submitted && errors.empty() && output.committed(caller));
+    assert(ctx.take_work(ops.function, .construction) == 0);
+    _ body = ctx.shared.read(r.ops.body_key(ctx, caller))$.some();
+    ir.Attribute[1] changed = [key];
+    assert(ctx.shared.update(changed[..], { => true }));
+    return !ctx.shared.current(body);
+}
+
 /// 汇合时第二项繁忙，提交前已归还。保留后项的预启动和失效结果，不能整段再算一次。
 async Bool mixed_batch() {
     _ p! = convert.Context();
@@ -1142,17 +1191,23 @@ async Bool withdraw_writer(Bool cancel) {
     _ release = std.Atomic<Bool>(false);
     Task<Bool> writer = Task(domain = domains.worker) {
         [ctx, r, owner, fallback, read, key, ref inside, ref release] =>
-        ir.RequestObservation[1] reads = [read];
-        ctx.shared.try_publish(key, key, { [ctx, r, owner, fallback, inside, release] target =>
-            _ task! = jiang.generic_checks.Definition(owner = owner);
-            _ edge = jiang.calls.DefaultUse(caller = owner, target = fallback, nested = true, borrowed = true);
-            _ site = ir.Location(source = 0, start = 4, length = 1);
-            task.defaults.add(jiang.calls.PendingDefault(use = edge, site = site, field = false));
-            assert(r.publish_definition(ctx, task$.mut_ref()) == null);
-            inside.set(true);
-            while !release.get() {}
-            true
-        }, reads[..], { [ctx, r, owner] => r.rollback_definition(ctx, owner); }) == null
+        if ctx.shared.try_request(key) is .produce(ticket) {
+            _ lease! = ctx.shared.production(ticket);
+            assert(lease.observe(read));
+            _ wake! = ir.RequestNotifications();
+            _ result = lease.commit(key, { [ctx, r, owner, fallback, inside, release] target =>
+                _ task! = jiang.generic_checks.Definition(owner = owner);
+                _ edge = jiang.calls.DefaultUse(caller = owner, target = fallback, nested = true, borrowed = true);
+                _ site = ir.Location(source = 0, start = 4, length = 1);
+                task.defaults.add(jiang.calls.PendingDefault(use = edge, site = site, field = false));
+                assert(r.publish_definition(ctx, task$.mut_ref()) == null);
+                inside.set(true);
+                while !release.get() {}
+                true
+            }, { [ctx, r, owner] => r.rollback_definition(ctx, owner); }, wake$.mut_ref());
+            wake.send();
+            result == null
+        } else { false }
     };
     while !inside.get() {}
     Task<Bool> edit = Task { [ctx, r, input, owner] =>
@@ -3357,15 +3412,15 @@ async Bool selected_defaults(Bool edit, Int outcome) {
     p.ctx.publish_operations();
     _ pass = p.function_pass(ops);
     _ dependency! = std.StringBuilder();
-    dependency.append("Int left! = 6; Int peer! = 7; public extend Int[2] { ");
-    dependency.append("public Int score(self, Int&! x = left$.mut_ref(), Int& y = ");
+    dependency.append("Int left! = 6; Int peer = 7; public extend Int[2] { ");
+    dependency.append("public Int score(self, Int& x = peer$.ref(), Int& y = ");
     _ site = dependency.slice().length;
     UInt8[]& name = if outcome == 0 { "peer" } else if outcome == 1 { "left" } else { "none" };
     dependency.append(name);
     dependency.append("$.ref()) { x$.get() + y$.get() } }");
     _ text! = std.StringBuilder();
-    text.append("Int first! = 4; Int second! = 5; extend <N: const Int> Int[N] { ");
-    text.append("Int score(self, Int&! x = first$.mut_ref(), Int& y = second$.ref()) { x$.get() + y$.get() } } ");
+    text.append("Int first = 4; Int second = 5; extend <N: const Int> Int[N] { ");
+    text.append("Int score(self, Int& x = first$.ref(), Int& y = second$.ref()) { x$.get() + y$.get() } } ");
     text.append("Int use<M: const Int>(Int[M] a) { a.score() } Int run() { ");
     _ prefix = text.slice().length;
     if edit { text.append("use<1>([1])   }"); } else { text.append("use<2>([1,2]) }"); }
@@ -3425,7 +3480,7 @@ async Bool selected_defaults(Bool edit, Int outcome) {
         assert(!ok && output.needs_constraints && output.len() == 0 && output.calls.sites.empty());
         assert(p.resolution.borrowed_default(2) == null && errors.len() == 1);
         _ error = errors.get(0);
-        UInt8[]& code = if outcome == 1 { "mutable_borrow_conflict" } else { "unresolved_value" };
+        UInt8[]& code = if outcome == 1 { "mutable_global_borrow" } else { "unresolved_value" };
         assert(string.equal(error.code.text(), code));
         assert(error.range.source_id$.some().index == 1);
         assert(error.range.span.start == site + (if outcome == 1 { 6 } else { 0 }));
@@ -3614,6 +3669,8 @@ async Int check() {
     assert(cancel_layout(true));
     assert(nested_requests());
     assert(interrupted_edits());
+    assert(retry_deferred(false));
+    assert(retry_deferred(true));
     assert(mixed_batch());
     assert(stale_body(false));
     assert(stale_body(true));

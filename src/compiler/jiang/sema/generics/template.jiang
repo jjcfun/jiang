@@ -1,0 +1,223 @@
+#doc(module)
+    文件内的模板实现。入口和形参来自本轮声明，SSA 操作数和清理槽只用体内编号。
+    调用按出现顺序引用已重绑的应用。无法完整表示的函数仍由源码提供实现。
+#end
+import ir;
+import func;
+import arith;
+alias codec = ir.serialization;
+import parametric;
+import loan_types;
+alias jiang = import "../../definitions.jiang";
+alias list = import "../../../support/list.jiang";
+alias map = import "../../../support/map.jiang";
+alias small = import "../../../support/small_vector.jiang";
+alias string = import "../../../support/string.jiang";
+alias fields = import "../../../support/fields.jiang";
+
+public alias Images = map.WyHashMap<Int, Image>;
+public alias Transfers = map.WyHashMap<Int, list.ArrayList<jiang.storage_checks.StorageUse>>;
+
+/// 复用约束图上的实际传递条件及位置，避免在每个函数上保留第二份约束。
+public Transfers transfers(ir.Context& ctx, jiang.Resolution& resolution) {
+    _ result! = Transfers();
+    _ batch! = small.SmallVector<(ir.Attribute, ir.Location)>();
+    _ end = resolution.check_count();
+    Int i! = 0;
+    while i < end {
+        resolution.read_checks(i, end, batch$.mut_ref());
+        for item in batch.slice() {
+            guard string.equal(ctx.attribute_name(item[0]), "storage_use")
+                && jiang.storage_checks.StorageUse.decode(ctx, ctx.arguments(item[0]), item[1]) is .some(use)
+                && use.kind == .transfer else { continue; }
+            result.get_or_insert(use.owner.index, list.ArrayList<jiang.storage_checks.StorageUse>()).add(use);
+        }
+        i += batch.len();
+    }
+    return result;
+}
+
+/// 槽位按声明、签名分量、形参和调用次序排列，所引用的事实已由调用方在本轮复核。
+public codec.Bindings? bindings(ir.Context& ctx, ir.Attribute sig, ir.Attribute generic) {
+    _ env! = codec.Bindings();
+    if (!env.bind(func.dialect(ctx), "core.func", 1) || !env.bind(arith.dialect(ctx), "core.arith", 1)
+        || !env.bind(parametric.dialect(ctx), "core.generic", 1)
+        || !env.bind(jiang.dialect(ctx), "jiang", 1) || !env.bind(jiang.place.dialect(ctx), "jiang.place", 1)
+        || !env.bind(loan_types.dialect(ctx), "jiang.ownership", 1)
+        || !env.bind_type<jiang.place.Reference>(ctx) || !env.bind_type<loan_types.Shared>(ctx)
+        || !env.bind_type<loan_types.Exclusive>(ctx)) { return null; }
+    env.reference(.attribute(sig));
+    for Int i in 0..func.arity(ctx, sig) + 1 { env.reference(.type_ref(func.component(ctx, sig, i)$.some())); }
+    if (!formals(ctx, env$.mut_ref(), generic)) { return null; }
+    return env;
+}
+
+public Bool formals(ir.Context& ctx, codec.Bindings&! env, ir.Attribute generic) {
+    for arg in ctx.arguments(generic)[1..] {
+        if arg is .symbol_ref(symbol) { env.reference(.type_ref(parametric.type_parameter(ctx, symbol))); }
+        else {
+            guard jiang.ConstArg.decode(ctx, arg) is .some(c) && c.read_op(ctx) != null else { return false; }
+            env.reference(arg);
+        }
+    }
+    return true;
+}
+
+/// 普通函数按已经复核的声明读取顺序绑定，只有泛型调用参与实例替换。
+Void signatures(
+    ir.Context& ctx, codec.Bindings&! env, jiang.symbols.Symbols& names, ir.RequestObservation[]& reads
+) {
+    for read in reads {
+        _ key = read.key();
+        guard ctx.dialect_of(key) == jiang.dialect(ctx) && string.equal(ctx.attribute_name(key), "signature_request")
+            && func.symbol(ctx, read.value) is .some(symbol) && names.header(symbol) is .some(header)
+            && header.generic == null && header.requirement == null else { continue; }
+        env.reference(.attribute(read.value));
+    }
+}
+
+public fields.Fields? encode(
+    ir.Context& ctx, ir.Body& body, jiang.specialization.DefinitionFacts& facts,
+    codec.Bindings&! env, Transfers& uses, jiang.symbols.Symbols& names, ir.RequestObservation[]& reads
+) {
+    if (body.block_count() != 1 || !body.children().empty() || !facts.loops.empty()
+        || !facts.defaults.empty()) { return null; }
+    _ sig = body.attrs(body.root())[0];
+    _ origin = body.location(body.root());
+    signatures(ctx, env, names, reads);
+    _ writer! = codec.Writer(ctx = ctx, bindings = env$.ref(), origin = origin);
+    // 清理和借用事实引用原编号。
+    if (!writer.body(body, fixed = true)) { return null; }
+    writer.out.compact(facts.scopes.len());
+    for ref scope in facts.scopes.slice() {
+        writer.out.compact(scope.begin);
+        writer.out.compact(scope.end);
+        writer.out.compact((scope.exit_block ?? -1) + 1);
+        writer.out.compact((scope.exit_after ?? -1) + 1);
+        writer.out.compact(scope.slots.len());
+        for slot in scope.slots.slice() { writer.out.compact(slot[0]); writer.out.compact(slot[1]); }
+    }
+    writer.out.compact(facts.borrows.len());
+    for fact in facts.borrows.slice() {
+        switch fact {
+            .address(value) => { writer.out.compact(0); writer.out.compact(value); },
+            .direct(op, t) => {
+                writer.out.compact(1);
+                writer.out.compact(op);
+                if (!writer.parameter(.type_ref(t))) { return null; }
+            },
+            .local(value, explicit) => { writer.out.compact(if explicit { 2 } else { 3 }); writer.out.compact(value); },
+            .call(op, inferred) => { writer.out.compact(if inferred { 4 } else { 5 }); writer.out.compact(op); },
+            .closure(_, _, _) => { return null; },
+            .capture_call(_, _, _, _) => { return null; },
+        }
+    }
+    if uses.get(func.symbol(ctx, sig)$.some().index) is .some(items) {
+        for use in items.slice() {
+            if (!writer.site(use.site) || !writer.parameter(.type_ref(use.t))) { return null; }
+        }
+    }
+    return writer.out;
+}
+
+/// 只有通过复核的模板进入本轮表。需要具体实例时才分配 Body 和所有权作用域。
+public struct Image: Movable {
+    public list.ArrayList<Int> edges! = list.ArrayList<Int>();
+    public Bool closed! = false;
+    // 只有按需库需要把实际调用的协议要求传到可确定实现的外层应用。
+    public list.ArrayList<parametric.Application> methods! = list.ArrayList<parametric.Application>();
+    public fields.Fields proof! = fields.Fields();
+    public list.ArrayList<ir.RequestObservation> reads! = list.ArrayList<ir.RequestObservation>();
+    public list.ArrayList<(ir.Attribute, jiang.applications.Use)> calls!
+        = list.ArrayList<(ir.Attribute, jiang.applications.Use)>();
+
+    public Void require_method(Self&! self, parametric.Application request) {
+        for prior in self.methods.slice() {
+            if prior.declaration == request.declaration && prior.arguments == request.arguments
+                && prior.evidence == request.evidence { return; }
+        }
+        self.methods.add(request);
+    }
+
+    public jiang.functions.FunctionFrame? load(
+        self, ir.Context& ctx, jiang.signatures.Index& index, func.Ops source,
+        jiang.signatures.Declaration decl, ir.Location origin
+    ) {
+        guard decl.generic is .some(generic) else { return null; }
+        for read in self.reads.slice() { if (!ctx.shared.current(read)) { return null; } }
+        // 签名摘要之后是带长度的模板段，首项为声明范围的源码摘要。
+        Int start! = 32;
+        guard self.closed && fields.take(self.proof.slice(), start$.mut_ref()) is .some(data)
+            && data.length > 32 else { return null; }
+        guard bindings(ctx, decl.signature, generic) is .some(initial) else { return null; }
+        _ env! = initial;
+        for target in self.calls.slice() { env.reference(.attribute(target[0])); }
+        signatures(ctx, env$.mut_ref(), index.symbols_view(), self.reads.slice());
+        _ reader! = codec.Reader(ctx = ctx, bindings = env$.ref(), origin = origin, bytes = data[32..]);
+        guard reader.body() is .some(body) && body.block_count() == 1 && body.children().empty()
+            && source.matches(ctx, body$.ref()) && body.attrs(body.root())[0] == decl.signature else { return null; }
+        _ batch! = index.definition_checks(ctx, decl);
+        Int call! = 0;
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            _ kind = ctx.prototype(body.name(op));
+            if (kind != source.call && kind != source.address_of) { continue; }
+            guard body.attrs(op).length == 1 && func.symbol(ctx, body.attrs(op)[0]) is .some(symbol)
+                else { return null; }
+            guard parametric.Application.from_symbol(ctx, symbol) is .some(app) else {
+                guard index.symbols_view().header(symbol) is .some(header)
+                    && header.generic == null && header.requirement == null else { return null; }
+                continue;
+            }
+            if (call >= self.calls.len()) { return null; }
+            _ target = self.calls.get(call);
+            call += 1;
+            guard (kind == source.address_of) == (target[1] == .address)
+                && body.attrs(op)[0] == target[0] else { return null; }
+            batch.batch.add(.application(batch.owner, app, target[1] == .requirement), body.location(op));
+        }
+        guard call == self.calls.len() && reader.number() is .some(scopes) && scopes >= 0 else { return null; }
+        _ owners! = list.ArrayList<jiang.place.Scope>();
+        for Int i in 0..scopes {
+            guard reader.number() is .some(first) && reader.number() is .some(end)
+                && reader.number() is .some(exit) && reader.number() is .some(after)
+                && reader.number() is .some(count) && count >= 0 else { return null; }
+            _ scope! = jiang.place.Scope(first);
+            if (first < 0 || end < first || end > body.operation_count() || exit < 0 || exit > 1
+                || after < 0 || after > body.operation_count()) { return null; }
+            scope.end = end;
+            if (exit > 0) { scope.exit_block = exit - 1; }
+            if (after > 0) { scope.exit_after = after - 1; }
+            for Int j in 0..count {
+                guard reader.number() is .some(k) && k >= 0 && k < body.value_count()
+                    && reader.number() is .some(order) else { return null; }
+                scope.own(body.value(k), order);
+            }
+            owners.add(scope);
+        }
+        _ state! = jiang.functions.FunctionState(pending = batch);
+        guard reader.number() is .some(borrows) && borrows >= 0 else { return null; }
+        for Int i in 0..borrows {
+            guard reader.number() is .some(tag) && tag >= 0 && tag <= 5
+                && reader.number() is .some(k) && k >= 0 else { return null; }
+            if tag == 1 || tag >= 4 {
+                if (k >= body.operation_count()) { return null; }
+                if tag == 1 {
+                    guard reader.read_type() is .some(t) else { return null; }
+                    state.record(body$.ref(), .direct(k, t));
+                } else { state.record(body$.ref(), .call(k, tag == 4)); }
+            } else {
+                if (k >= body.value_count()) { return null; }
+                if tag == 0 { state.record(body$.ref(), .address(k)); }
+                else { state.record(body$.ref(), .local(k, tag == 2)); }
+            }
+        }
+        while !reader.done() {
+            guard reader.site() is .some(loc) && reader.read_type() is .some(t)
+                && parametric.parameter_symbol(ctx, t) != null else { return null; }
+            state.pending.batch.requirements.items.add(jiang.storage_checks.StorageUse(
+                owner = state.pending.owner, t = t, site = loc, kind = .transfer));
+        }
+        return jiang.functions.FunctionFrame(body = body, scopes = owners, state = state);
+    }
+}

@@ -1,5 +1,5 @@
 #doc(module)
-    从引用和切片的 SSA 使用链检查返回来源和借用冲突。跨调用只读取签名对应的契约，不请求被调函数体。
+    从 SSA 使用链检查返回来源和借用冲突。跨调用只读取签名契约和全局效果，不请求被调函数体。
 #end
 
 import ir;
@@ -16,6 +16,7 @@ alias shapes = import "../sema/type_check/shapes.jiang";
 alias specialization = import "../sema/generics/specialization.jiang";
 alias symbols = import "../sema/resolution/symbols.jiang";
 import aggregate;
+import arith;
 alias string = import "../../support/string.jiang";
 alias list = import "../../support/list.jiang";
 alias map = import "../../support/map.jiang";
@@ -144,21 +145,6 @@ public Bool bind_owners(
     return true;
 }
 
-/// 按具体借用操作定位权限冲突。相同的类型也可能只出现在签名里，不代表发生了借用。
-public ir.Location? immutable_source(
-    ir.Context& ctx, specialization.Definition& definition, ir.Replacement[]& items
-) {
-    ir.Substitution mapping! = ir.Substitution(items);
-    _ body = definition.body$.ref();
-    for site in definition.borrows.sites.slice() {
-        guard site.source is .some(source) else { continue; }
-        _ op = body.operation(site.operation);
-        if (writable(ctx, body.type_of(body.result(op))) == true
-            && writable(ctx, mapping.apply(ctx, source)) == false) { return body.location(op); }
-    }
-    return null;
-}
-
 /// 普通取址表达式在类型绑定后可能改为重借用。独立求值区域不能把类型替换泄漏给外围函数。
 public Bool bind_views(
     ir.Context& ctx, specialization.Definition& definition, list.ArrayList<ir.Replacement>&! items,
@@ -242,16 +228,6 @@ public alias storage_element = loan_types.storage_element;
     return null;
 }
 
-/// 普通裸指针按值读出的聚合在实例化时必须证明不携带借用。
-/// 这类结果无需仅为抽象借用位置创建局部存储。逻辑存储和形状未知的类型仍保留原位置。
-public Bool needs_loan_slot(ir.Context& ctx, ir.Body& body, ir.Value value, ir.OperationName read) {
-    _ t = body.type_of(value);
-    if (width(ctx, t) == 0) { return false; }
-    guard body.definition(value) is .result(op, _) && ctx.prototype(body.name(op)) == read
-        && arity(ctx, t) != null else { return true; }
-    return specialization.access_element(ctx, body, op, read) != t;
-}
-
 /// 以字段声明次序展开物理借用位置。公开的 region 顺序由前端解析为这些位置间的关系。
 /// 检查泛型存储限制时排除未绑定的形参，已知字段和引用地址仍占用位置。
 public Int width(ir.Context& ctx, ir.Type t, Bool include_parameters = true) {
@@ -312,7 +288,12 @@ struct LoanLayout: Movable {
             return self.leaf_type(ctx, result, leaf - 1, access);
         }
         if leaf > 0 && borrowed_element(ctx, t) is .some(inner) {
-            if (access && writable(ctx, t) == false) { return t; }
+            if (access && writable(ctx, t) == false) {
+                // 共享引用限制经它写入，不能抹掉闭包环境中仍存活的独占捕获。
+                // 保留环境位置，由冲突检查沿实际捕获来源判定权限。
+                _ field = self.leaf_type(ctx, inner, leaf - 1, false);
+                return if captures.environment_pointer(ctx, field) != null { field } else { t };
+            }
             return self.leaf_type(ctx, inner, leaf - 1, access);
         }
         if aggregate.ArrayType.decode(ctx, t) is .some(a) {
@@ -405,6 +386,15 @@ public struct DeferredLoans: Movable, Sendable {
     }
 }
 
+/// 间接调用的环境只在入口签名匹配时参与，清理函数同样接收擦除后的句柄。
+(ir.Type, Bool)? closure_call(ir.Context& ctx, ir.Body& body, ir.Operation op) {
+    guard body.input_count(op) > 1
+        && captures.environment_pointer(ctx, body.type_of(body.input(op, 1))) is .some(pointer, once)
+        && body.input_count(op) == func.arity(ctx, pointer) + 2
+        && body.type_of(body.result(op)) == func.component(ctx, pointer, 0) else { return null; }
+    return (pointer, once);
+}
+
 /// 调用可以转交环境中已有的共享借用。即使消费闭包，也不能返回环境地址或局部副本的地址。
 /// 具体入口跳过环境地址，表入口把内部来源合并为位置零。
 public ir.Attribute? closure_entry(
@@ -448,51 +438,6 @@ Int? arity(ir.Context& ctx, ir.Type t) {
     return aggregate.product_size(ctx, t);
 }
 
-/// 将已闭包的子类型依赖平移到父布局。数组只扫描一次元素的边，不为无依赖数组展开下标。
-public Void inherit_relations(
-    ir.Context& ctx, ir.Type t, list.ArrayList<regions.Relation>&! edges
-) {
-    if (edges.empty()) { return; }
-    for edge in edges.slice() { if (edge.t == t) { return; } }
-    _ end = edges.len();
-    _ boxed = mem.boxed(ctx, t);
-    _ owned = if boxed != null { boxed } else { storage_element(ctx, t) };
-    _ base = if owned != null { owned } else { borrowed_element(ctx, t) };
-    if base is .some(inner) {
-        _ start = if owned != null { 0 } else { 1 };
-        for Int i in 0..end {
-            _ edge = edges.get(i);
-            if (edge.t == inner) {
-                edges.add(regions.Relation(t = t, target = start + edge.target, source = start + edge.source));
-            }
-        }
-        return;
-    }
-    if array_shape(ctx, t) is .some(element, length) {
-        _ stride = width(ctx, element);
-        for Int j in 0..end {
-            _ edge = edges.get(j);
-            if (edge.t != element) { continue; }
-            for Int i in 0..length {
-                edges.add(regions.Relation(t = t, target = i * stride + edge.target,
-                    source = i * stride + edge.source));
-            }
-        }
-        return;
-    }
-    guard arity(ctx, t) is .some(n) else { return; }
-    Int start! = 0;
-    for Int i in 0..n {
-        _ item = aggregate.element(ctx, t, i)$.some();
-        for Int j in 0..end {
-            _ edge = edges.get(j);
-            if (edge.t != item) { continue; }
-            edges.add(regions.Relation(t = t, target = start + edge.target, source = start + edge.source));
-        }
-        start += width(ctx, item);
-    }
-}
-
 public Int offset(ir.Context& ctx, ir.Type t, Int field) {
     _ layout! = LoanLayout();
     return layout.offset(ctx, t, field);
@@ -503,7 +448,7 @@ public ir.Type access_type(ir.Context& ctx, ir.Type t, Int leaf) {
     return leaf_type(ctx, t, leaf, true);
 }
 
-/// 追溯模板来源时按物理位置找到原类型，权限查询则在最外层共享借用处停止。
+/// 模板来源使用物理类型。权限查询保留共享限制和闭包环境的来源。
 ir.Type leaf_type(ir.Context& ctx, ir.Type t, Int leaf, Bool access) {
     _ layout! = LoanLayout();
     return layout.leaf_type(ctx, t, leaf, access);
@@ -518,6 +463,7 @@ ir.Attribute function_key(ir.Context& ctx, ir.Attribute signature) {
 
 public struct Ops: Copyable, Sendable {
     public mem.SliceOps views;
+    public ir.OperationName constant;
     public ir.DialectId places;
     public ir.OperationName allocate;
     public ir.OperationName buffer_alloc;
@@ -678,21 +624,8 @@ public struct Ops: Copyable, Sendable {
         return target;
     }
 
-    public Bool is_call(self, ir.OperationName name) {
+    Bool is_call(self, ir.OperationName name) {
         return name == self.call || name == self.call_indirect;
-    }
-
-    /// 间接调用的被调对象与构造目标都不是传入的值。常量区域的返回不跨函数边界。
-    public Int? transfer_start(self, ir.OperationName kind, Bool function) {
-        if (self.is_call(kind)) { return self.argument_offset(kind); }
-        if (kind == self.effects.construct) { return 1; }
-        if (function && kind == self.ret) { return 0; }
-        return null;
-    }
-
-    public Bool transfers(self, ir.OperationName kind, Int position) {
-        guard self.transfer_start(kind, true) is .some(start) else { return false; }
-        return position >= start;
     }
 
     Bool invokes(self, ir.OperationName name) {
@@ -716,6 +649,19 @@ public struct Ops: Copyable, Sendable {
     }
 
     Bool moves(self, ir.OperationName name) { return name == self.transfer || name == self.move_ref; }
+
+    /// 字段、载荷、数组元素和拥有的对象沿用存储根。解引用和裸指针访问不借用句柄所在的槽。
+    Bool mutable_global(self, ir.Context& ctx, ir.Body& body, ir.Value slot) {
+        ir.Value root! = slot;
+        while body.definition(root) is .result(op, _) {
+            _ kind = ctx.prototype(body.name(op));
+            if (kind == self.global) { return mem.Global.decode(ctx, body.attrs(op)[0])$.some().writable; }
+            if (kind != self.effects.field && kind != self.effects.payload && kind != self.effects.index
+                && !self.pointee(kind)) { break; }
+            root = body.input(op, 0);
+        }
+        return false;
+    }
 
     Bool projects_slice(self, ir.OperationName name) {
         return name == self.views.range || name == self.views.suffix || name == self.views.reborrow
@@ -763,7 +709,7 @@ public ir.OperationName define_transfer(ir.Context&! ctx, ir.DialectId d, ir.Typ
 
 public enum Problem: Copyable, Sendable {
     escape, forbidden, write_source, unresolved_writeback, constraint, conflict, move_conflict, moved,
-    projection, partial_drop, unsupported
+    projection, partial_drop, global_borrow, unsupported
 }
 
 public struct Issue: Copyable, Sendable {
@@ -787,6 +733,7 @@ public struct Issue: Copyable, Sendable {
             .moved => "use_after_move",
             .projection => "projection_move_not_allowed",
             .partial_drop => "partial_move_from_deinit_type",
+            .global_borrow => "mutable_global_borrow",
             .unsupported => "unsupported_access",
         };
     }
@@ -986,15 +933,10 @@ struct Graph: Movable {
     list.ArrayList<Part> targets!;
     // 模板中的数组投影可在长度绑定后展开。合流时不能把其余候选当作唯一目标。
     Bool empty_target! = false;
-    list.ArrayList<ir.Operation> globals!;
     list.ArrayList<Access> accesses!;
     list.ArrayList<ReturnSource> returns!;
     ir.Value? destination;
     ir.Type? environment! = null;
-    Bool callback! = false;
-    list.ArrayList<(ir.Operation, regions.Bound)> relocated! = list.ArrayList<(ir.Operation, regions.Bound)>();
-    list.ArrayList<(ir.Operation, Part, Part)> required! = list.ArrayList<(ir.Operation, Part, Part)>();
-    list.ArrayList<regions.CaptureWrite> writes! = list.ArrayList<regions.CaptureWrite>();
     ArrayLengths lengths! = ArrayLengths();
     // 每个函数只复用从根开始、包含形参的完整宽度。递归路径和模板局部长度不进入表。
     map.WyHashMap<ir.Type, Int> widths! = map.WyHashMap<ir.Type, Int>();
@@ -1012,7 +954,6 @@ struct Graph: Movable {
         self.bindings = list.ArrayList<Part>();
         self.pending = list.ArrayList<Part>();
         self.targets = list.ArrayList<Part>();
-        self.globals = list.ArrayList<ir.Operation>();
         self.accesses = list.ArrayList<Access>();
         self.returns = list.ArrayList<ReturnSource>();
     }
@@ -1048,7 +989,8 @@ struct Graph: Movable {
             for Int j in 0..body.argument_count(block) {
                 _ value = body.argument(block, j);
                 _ arg = body.input(op, offset + j);
-                _ parts = self.slots(ctx, body.type_of(value));
+                _ t = body.type_of(value);
+                _ parts = if func.is_pointer(ctx, t) { 1 } else { self.slots(ctx, t) };
                 self.forward(value, 0, arg, 0, parts);
             }
             offset += body.argument_count(block);
@@ -1062,14 +1004,12 @@ struct Graph: Movable {
     }
 
     /// 独占引用和可写切片的地址由直接初始化和重绑定决定。可能经其他路径改写的槽不能只看直接赋值。
-    Void binding(Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op, Bool initialized) {
+    Void binding(Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op) {
         _ slot = body.result(op);
-        _ t = place.element_type(ctx, ops.places, body.type_of(slot))$.some();
-        if (writable(ctx, t) != true || self.measure(ctx, t) == 1) { return; }
         _ dest = Part(value = slot);
         _ writes = self.saved.len();
         _ reads = self.loads.len();
-        if (initialized) {
+        if (body.input_count(op) != 0) {
             self.saved.add(liveness.Write(writer = op, slot = dest, source = Part(value = body.input(op, 0))));
         }
         Int? cursor! = body.first_use(slot);
@@ -1106,7 +1046,8 @@ struct Graph: Movable {
                 }
             }
             if (ops.slots.declares(kind)) {
-                self.binding(ctx, body, ops, op, body.input_count(op) != 0);
+                _ t = place.element_type(ctx, ops.places, body.type_of(body.result(op)))$.some();
+                if (writable(ctx, t) == true && self.measure(ctx, t) > 1) { self.binding(ctx, body, ops, op); }
             }
         }
         if (!self.loads.empty()) { self.connect_loads(ctx, body, ops, 0, 0); }
@@ -1141,7 +1082,7 @@ struct Graph: Movable {
                 return true;
             }
             // 可写返回引用的地址和内部位置必须都能沿调用契约追到同一可写实参。
-            if kind == ops.call || kind == ops.call_indirect {
+            if (ops.is_call(kind)) {
                 _ address = Part(value = value);
                 Int edge! = self.sources.first(Part(value = value, leaf = part.leaf + 1));
                 if (edge < 0) { return false; }
@@ -1396,8 +1337,6 @@ struct Graph: Movable {
                     && ctx.prototype(body.name(address)) == ops.deref else {
                     return Issue(location = body.location(op), problem = .unresolved_writeback);
                 }
-                if (count == 1 && definite && self.capture_write(ctx, body, ops, body.input(address, 0),
-                    root.leaf, Part(value = arg))) { continue; }
                 indirect = true;
                 continue;
             }
@@ -1549,61 +1488,6 @@ struct Graph: Movable {
         return true;
     }
 
-    /// 只把当前入口的共享引用形参写回到直接独占捕获。外层调用必须另行证明每一次传参。
-    Bool capture_write(
-        Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value reference, Int leaf, Part source,
-        Bool constrained = false
-    ) {
-        guard self.callback && body.definition(source.value) is .argument(entry, arg)
-            && arg > 0 && entry == body.block(0) && writable(ctx, body.type_of(source.value)) == false
-            else { return false; }
-        ir.Value value! = reference;
-        while body.definition(value) is .result(op, _) && ops.borrows(ctx.prototype(body.name(op))) {
-            guard body.definition(body.input(op, 0)) is .result(address, _)
-                && ctx.prototype(body.name(address)) == ops.deref else { return false; }
-            value = body.input(address, 0);
-        }
-        guard body.definition(value) is .result(load, _) && ctx.prototype(body.name(load)) == ops.effects.reborrow_slot
-            && body.definition(body.input(load, 0)) is .result(field, _)
-            && ctx.prototype(body.name(field)) == ops.effects.field
-            && body.definition(body.input(field, 0)) is .result(base, _) && ctx.prototype(body.name(base)) == ops.deref
-            && body.definition(body.input(base, 0)) is .result(cast, _) && ctx.prototype(body.name(cast)) == ops.retype
-            && body.input(cast, 0) == body.argument(entry, 0) else { return false; }
-        _ index = aggregate.index_of(ctx, body.attrs(field)[0])$.some();
-        self.writes.add(regions.CaptureWrite(field = index, leaf = leaf, parameter = arg - 1,
-            input = source.leaf, constrained = constrained));
-        return true;
-    }
-
-    /// 回调可能一次也不执行。保留原值，并把每个可能的实参登记为一次非确定写入。
-    Bool apply_capture(
-        Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op, ir.Attribute proof,
-        ir.Value env, Int callback, regions.CaptureWrite write
-    ) {
-        guard body.definition(env) is .result(borrow, _) && ops.borrows(ctx.prototype(body.name(borrow)))
-            && body.definition(body.input(borrow, 0)) is .result(slot, _)
-            && ctx.prototype(body.name(slot)) == ops.slots.local
-            && body.input_count(slot) == 1 && body.definition(body.input(slot, 0)) is .result(pack, _)
-            && ctx.prototype(body.name(pack)) == ops.pack && write.field < body.input_count(pack) else { return false; }
-        _ target = body.input(pack, write.field);
-        if (writable(ctx, body.type_of(target)) != true || !self.resolve_storage(ctx, body, ops, target, write.leaf)
-            || self.empty_target || self.targets.len() != 1) { return false; }
-        _ dest = self.targets.get(0);
-        _ args = ctx.arguments(proof);
-        Bool found! = false;
-        for Int i in 0..(args.length / 3) {
-            guard args[i * 3] is .integer(index) && index == callback
-                && args[i * 3 + 1] is .integer(arg) && arg == write.parameter
-                && args[i * 3 + 2] is .integer(source) else { continue; }
-            _ input = Part(value = body.input(op, source), leaf = write.input);
-            if (write.constrained) { self.required.add((op, Part(value = target, leaf = write.leaf + 1), input)); }
-            self.modified_slot(body, dest);
-            self.saved.add(liveness.Write(writer = op, slot = dest, source = input, definite = false));
-            found = true;
-        }
-        return found;
-    }
-
     Issue? writebacks(
         Self&! self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op, regions.Contracts& contracts,
         ir.Attribute key, Int shift
@@ -1618,10 +1502,6 @@ struct Graph: Movable {
             // 模板的抽象位置具体化后可能消失。空来源不改写任何借用版本。
             if (self.measure(ctx, t) == 0) { continue; }
             if (!self.resolve_storage(ctx, body, ops, arg, bound.target.leaf - 1)) {
-                if (self.capture_write(ctx, body, ops, arg, bound.target.leaf - 1, source, true)) {
-                    self.relocated.add((op, bound));
-                    continue;
-                }
                 ir.Type? dependent! = null;
                 if (self.template && parametric.parameter_symbol(ctx, t) != null) { dependent = t; }
                 return Issue(location = body.location(op), problem = .unresolved_writeback, dependent = dependent);
@@ -1737,15 +1617,9 @@ struct Graph: Movable {
     ) {
         _ name = ctx.prototype(body.name(op));
         _ effects = ops.effects;
-        if (name == ops.global) {
-            // 同一全局符号的多次取址共享一个来源，不依赖取址所在的基本块。
-            for previous in self.globals.slice() {
-                if (body.attrs(previous)[0] != body.attrs(op)[0]) { continue; }
-                self.connect(Part(value = body.result(op)), Part(value = body.result(previous)));
-                return null;
-            }
-            self.globals.add(op);
-            return null;
+        if (name == effects.borrow || name == ops.views.borrow || name == effects.reborrow_slot)
+            && ops.mutable_global(ctx, body, body.input(op, 0)) {
+            return Issue(location = body.location(op), problem = .global_borrow);
         }
         // 取址捕获当前槽内的来源，只有转入逻辑存储时才成为可见的借用。
         if name == ops.pointer && mem.Pointer.decode(ctx, body.type_of(body.result(op))) is .some(ptr) {
@@ -1797,7 +1671,7 @@ struct Graph: Movable {
                 _ environment = body.type_of(result);
                 self.environment = environment;
                 _ joined = sync_callback(ctx, body);
-                if (self.callback || (once || func.is_async(ctx, pointer)) && self.measure(ctx, environment) > 1
+                if ((once || func.is_async(ctx, pointer)) && self.measure(ctx, environment) > 1
                     && (joined || self.measure(ctx, func.component(ctx, pointer, 0)$.some()) > 0)) {
                     contracts.captures.types = (environment, func.component(ctx, pointer, 0)$.some());
                 }
@@ -1874,34 +1748,9 @@ struct Graph: Movable {
                 self.loads.add(liveness.Read(reader = op, slot = Part(value = slot, leaf = i), leaf = i));
             }
         }
-        _ method = if name == ops.call { contracts.proof(body.attrs(op)[0]) } else { regions.ReceiverProof() };
-        if (name == ops.call) {
-            for edge in contracts.writes.slice() {
-                if (edge[0] != op) { continue; }
-                guard method.forwarded is .some(proof)
-                    && self.apply_capture(ctx, body, ops, op, proof, edge[1], edge[2], edge[3]) else {
-                    return Issue(location = body.location(op), problem = .unresolved_writeback);
-                }
-            }
-        }
-        if method.cleared is .some(slots) {
-            _ arg = body.input(op, 0);
-            for item in ctx.arguments(slots) {
-                guard item is .integer(leaf) && self.resolve_storage(ctx, body, ops, arg, leaf - 1)
-                    && !self.empty_target && self.targets.len() == 1 else { continue; }
-                _ slot = self.targets.get(0);
-                // 切片参数的抽象位置还包含其他元素，不能由单个元素的覆盖结束。
-                if (mem.Slice.decode(ctx, body.type_of(slot.value)) != null) { continue; }
-                self.modified_slot(body, slot);
-                self.clears.add(liveness.Clear(writer = op, slot = slot));
-            }
-        }
         _ contract! = ops.call_key(ctx, body, op, name);
         // 析构入口也接收擦除环境，但没有调用入口的显式参数和结果契约。
-        if contract == null && name == ops.call_indirect && body.input_count(op) > 1
-            && captures.environment_pointer(ctx, body.type_of(body.input(op, 1))) is .some(pointer, once)
-            && body.input_count(op) == func.arity(ctx, pointer) + 2
-            && body.type_of(body.result(op)) == func.component(ctx, pointer, 0) {
+        if contract == null && name == ops.call_indirect && closure_call(ctx, body, op) is .some(pointer, once) {
             contract = closure_entry(ctx, contracts, pointer, once);
         }
         if contract is .some(key) && (name == effects.construct || ctx.signature(body.name(op)).outputs == 1) {
@@ -1909,7 +1758,6 @@ struct Graph: Movable {
             if self.writebacks(ctx, body, ops, op, contracts, key, shift) is .some(issue) { return issue; }
             for edge in contracts.sources.slice() {
                 if (edge.signature != key) { continue; }
-                if (method.fields && edge.parameter == 0 && edge.input == 0) { continue; }
                 if contracts.forwarded_slot.get(op.index) is .some(slot) && slot$.get() == edge.parameter { continue; }
                 _ source = Part(value = body.input(op, edge.parameter + shift), leaf = edge.input);
                 if (name == effects.construct) {
@@ -1922,7 +1770,7 @@ struct Graph: Movable {
         }
         for Int i in 0..body.input_count(op) {
             if self.inputs(ctx, body, ops, op, name, i) is .some(issue) { return issue; }
-            if (name != ops.call && name != ops.call_indirect) { continue; }
+            if (!ops.is_call(name)) { continue; }
             _ arg = body.input(op, i);
             _ t = body.type_of(arg);
             if transfers_handler(ctx, body, op, t) {
@@ -2015,11 +1863,12 @@ struct Graph: Movable {
                     if ((mask & (UInt64(1) << UInt64(i - start))) == 0) { continue; }
                     _ source = self.saved.get(i).source;
                     if load.drop_write is .some(write) {
-                        self.accesses.add(Access(op = load.reader, base = source, write = write, anchor = load.anchor));
+                        self.accesses.add(Access(op = load.reader, base = source,
+                            write = write, anchor = load.anchor));
                     } else if (kind == ops.ret) { self.return_source(body, load, source); }
                     else {
                         _ writer = ctx.prototype(body.name(self.saved.get(i).writer));
-                        _ call = writer == ops.call || writer == ops.call_indirect;
+                        _ call = ops.is_call(writer);
                         self.read_source(ctx, body, ops, load.reader, load.leaf, source, kind, call);
                     }
                 }
@@ -2176,27 +2025,14 @@ struct Graph: Movable {
     Issue? constraints(
         self, ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts& contracts, Scope[]& scopes, Int?[]& owners
     ) {
-        for edge in self.required.slice() {
-            if (!self.satisfies(ctx, body, ops, contracts, scopes, owners, edge[1], edge[2])) {
-                return Issue(location = body.location(edge[0]), problem = .constraint);
-            }
-        }
         if (contracts.bounds.empty()) { return null; }
         for Int i in 1..body.operation_count() {
             _ op = body.operation(i);
             _ name = ctx.prototype(body.name(op));
-            guard (name == ops.call || name == ops.call_indirect)
+            guard ops.is_call(name)
                 && ops.call_key(ctx, body, op, name) is .some(key) else { continue; }
             for bound in contracts.bounds.slice() {
                 if (bound.signature != key) { continue; }
-                Bool moved! = false;
-                for entry in self.relocated.slice() {
-                    if (entry[0] == op && entry[1].target == bound.target && entry[1].source == bound.source) {
-                        moved = true;
-                        break;
-                    }
-                }
-                if (moved) { continue; }
                 _ shift = ops.argument_offset(name);
                 _ target = Part(value = body.input(op, bound.target.parameter + shift), leaf = bound.target.leaf);
                 _ source = Part(value = body.input(op, bound.source.parameter + shift), leaf = bound.source.leaf);
@@ -2244,9 +2080,7 @@ struct Graph: Movable {
             if (self.template && specialization.access_element(ctx, body, op, kind) == body.type_of(part.value)) {
                 continue;
             }
-            // 间接调用本身没有局部存储，指针契约指定的来源已连接到返回路径。
-            if (kind == ops.call_indirect) { continue; }
-            if (ops.borrows(kind) || ops.moves(kind) || kind == ops.call || ops.effects.loads(kind)
+            if (ops.borrows(kind) || ops.moves(kind) || ops.is_call(kind) || ops.effects.loads(kind)
                 || kind == ops.effects.take || kind == ops.pack || kind == ops.extract
                 || kind == ops.tasks.start || kind == ops.tasks.wait
                 || kind == ops.inject || kind == ops.payload || kind == ops.allocate || kind == ops.views.adopt
@@ -2339,66 +2173,20 @@ struct Graph: Movable {
         return null;
     }
 
-    /// 未选中的载荷不携带借用，例如 next 返回 none 时没有元素来源。
-    Bool inactive(self, ir.Context& ctx, ir.Body& body, Ops ops, Part part) {
-        guard body.definition(part.value) is .result(op, _) && ctx.prototype(body.name(op)) == ops.inject
-            else { return false; }
-        _ index = aggregate.index_of(ctx, body.attrs(op)[0])$.some();
-        _ start = offset(ctx, body.type_of(part.value), index);
-        _ count = self.known_width(ctx, body.type_of(body.input(op, 0)));
-        return part.leaf < start || part.leaf >= start + count;
-    }
-
-    /// 每条到达返回点的来源链都必须落在接收者的内部位置。未知根和接收者地址都保留原契约。
-    Bool receiver_fields(self, ir.Context& ctx, ir.Body& body, Ops ops, Part[]& path) {
-        _ receiver = body.argument(body.block(0), 0);
-        Bool found! = false;
-        for part in path {
-            if (part.value == receiver) {
-                if (part.leaf == 0) { return false; }
-                found = true;
-                continue;
-            }
-            if (self.sources.first(part) >= 0) { continue; }
-            if (!self.inactive(ctx, body, ops, part)) { return false; }
-            found = true;
-        }
-        return found;
-    }
-
-    /// 出口读取已经合并了所有可达写入，包括未覆盖路径上的入口版本。
-    /// 仅当每条来源链都以空载荷结束时，调用方才能结束该字段的旧借用。
-    ir.Attribute? cleared_fields(self, ir.Context& ctx, ir.Body& body, Ops ops, list.ArrayList<Part>&! path) {
-        if (self.modified.empty()) { return null; }
-        _ receiver = body.argument(body.block(0), 0);
-        _ slots! = small.SmallVector<ir.Parameter>();
-        for slot in self.modified.slice() {
-            if (slot.value != receiver || slot.leaf == 0) { continue; }
-            Bool cleared! = true;
-            for result in self.returns.slice() {
-                guard result.target is .parameter(index) && index == 0 && result.output == slot.leaf else { continue; }
-                self.sources.trace(result.source, path);
-                Bool empty! = false;
-                for part in path.slice() {
-                    if (self.sources.first(part) >= 0) { continue; }
-                    if (!self.inactive(ctx, body, ops, part)) { cleared = false; break; }
-                    empty = true;
-                }
-                if (!empty || !cleared) { cleared = false; break; }
-            }
-            if (cleared) { slots.add(.integer(slot.leaf)); }
-        }
-        if (slots.len() == 0) { return null; }
-        return ctx.attribute(language.dialect(ctx), "cleared_fields", slots.slice());
-    }
-
-    /// 来源唯一时可以沿根位置逐层比较静态字段。
-    Bool linear(self, Part[]& path) {
+    /// 第一处合流之前的边唯一确定，合流位置本身仍可以作为相对投影的根。
+    Int fork(self, Part[]& path) {
         for Int i in 0..path.length {
-            if (!self.sources.linear(path, i)) { return false; }
+            if (!self.sources.linear(path, i)) { return i; }
         }
-        return true;
+        return path.length;
     }
+
+    Int prefix(self, Part[]& path) {
+        _ i = self.fork(path);
+        return if i == path.length { i } else { i + 1 };
+    }
+
+    Bool linear(self, Part[]& path) { return self.fork(path) == path.length; }
 
     /// 只沿唯一来源寻找第一个合流参数，避免将两个不同调用或不同分支的来源配对。
     Part? incoming(self, ir.Body& body, Part[]& path) {
@@ -2541,20 +2329,91 @@ struct Graph: Movable {
     }
 
     Bool overlap(
-        self, ir.Context& ctx, ir.Body& body, Ops ops, Part[]& a, Part[]& b, Bool pair = true
+        self, ir.Context& ctx, ir.Body& body, Ops ops, Part[]& a, Part[]& b, Bool pair = true,
+        ir.Operation? at = null
     ) {
         Bool shared! = false;
         for v in a { if (liveness.contains(b, v)) { shared = true; break; } }
         if (!shared) { return false; }
-        _ left_linear = self.linear(a);
-        _ right_linear = self.linear(b);
+        _ x = self.fork(a);
+        _ y = self.fork(b);
+        _ left_linear = x == a.length;
+        _ right_linear = y == b.length;
         if (!left_linear || !right_linear) {
+            // 同一个合流值之后的投影与选中哪条入边无关。
+            if !left_linear && !right_linear && (a[x] == b[y] || self.same_slice(ctx, body, ops, a[x], b[y], at)) {
+                return self.projected_overlap(ctx, body, ops, a[..x], b[..y], true);
+            }
             if (!pair) { return true; }
             if (left_linear) { return self.joined_overlap(ctx, body, ops, a, b); }
             if (right_linear) { return self.joined_overlap(ctx, body, ops, b, a); }
             if (!self.saved.empty() && self.slots_disjoint(ctx, body, ops, a, b)) { return false; }
             return self.paired_overlap(ctx, body, ops, a, b);
         }
+        return self.projected_overlap(ctx, body, ops, a, b);
+    }
+
+    /// 定长数组的常量投影已折叠成字段。切片保留边界检查，只比较同一视图内的元素位置。
+    UInt64? projection(ir.Context& ctx, ir.Body& body, Ops ops, ir.Operation op, ir.OperationName kind) {
+        if (kind == ops.effects.field) { return UInt64(aggregate.index_of(ctx, body.attrs(op)[0])$.some()); }
+        if kind == ops.effects.index && body.attrs(op).length == 1
+            && place.index_offset(ctx, body.attrs(op)[0]) is .some(i) { return UInt64(i); }
+        guard (kind == ops.views.index || kind == ops.effects.index)
+            && body.definition(body.input(op, 1)) is .result(index, _)
+            && ctx.prototype(body.name(index)) == ops.constant else { return null; }
+        return arith.IntegerConstant.decode(ctx, body.attrs(index)[0])$.some().bits;
+    }
+
+    /// 两个读取都发生在合流之后时，只需证明它们之间没有写入。两位分别表示可到达哪次读取，
+    /// 后两位表示途中经过该槽的写入。循环回边也要检查，不能只比较到达写入集合。
+    Bool same_slice(
+        self, ir.Context& ctx, ir.Body& body, Ops ops, Part a, Part b, ir.Operation? at
+    ) {
+        guard a.leaf == 0 && b.leaf == 0 && mem.Slice.decode(ctx, body.type_of(a.value)) != null
+            && body.definition(a.value) is .result(x, _) && body.definition(b.value) is .result(y, _)
+            && ctx.prototype(body.name(x)) == ops.effects.reborrow_slot
+            && ctx.prototype(body.name(y)) == ops.effects.reborrow_slot
+            && body.input(x, 0) == body.input(y, 0) else { return false; }
+        _ slot = Part(value = body.input(x, 0));
+        guard body.definition(slot.value) is .result(op, _) && ops.slots.declares(ctx.prototype(body.name(op)))
+            else { return false; }
+        _ live! = ir.LiveBatch(body);
+        // 从比较点反推两次读取的活跃区间。循环中两者都已失效的写入只影响下一轮。
+        if at is .some(use) {
+            live.use_at(use, 48);
+            live.define_at(x, 16);
+            live.define_at(y, 32);
+        }
+        live.use_at(x, 1);
+        live.use_at(y, 2);
+        live.solve(body);
+        Int? cursor! = body.first_use(slot.value);
+        while cursor is .some(i) {
+            _ use = body.use_at(i);
+            cursor = use.next;
+            _ kind = ctx.prototype(body.name(use.user));
+            if (ops.effects.loads(kind) || kind == ops.effects.take) { continue; }
+            if (kind != ops.effects.store) { return false; }
+            _ mask = live.across(use.user);
+            if (at != null && (mask & 48) == 0) { continue; }
+            live.use_at(use.user, (mask & 3) << 2);
+        }
+        live.solve(body);
+        return (live.across(x) & 8) == 0 && (live.across(y) & 4) == 0;
+    }
+
+    /// 槽读取已经按到达写入连边。只折叠唯一来源，保留子切片自身的起点和长度。
+    Part view_base(self, ir.Context& ctx, ir.Body& body, Ops ops, ir.Value value) {
+        _ base = Part(value = value);
+        guard body.definition(value) is .result(op, _) && ctx.prototype(body.name(op)) == ops.effects.reborrow_slot
+            else { return base; }
+        _ edge = self.sources.first(base);
+        return if edge >= 0 && self.sources.next(edge) < 0 { self.sources.parent(edge) } else { base };
+    }
+
+    Bool projected_overlap(
+        self, ir.Context& ctx, ir.Body& body, Ops ops, Part[]& a, Part[]& b, Bool common_base = false
+    ) {
         Int i! = a.length;
         Int j! = b.length;
         while i > 0 && j > 0 {
@@ -2574,8 +2433,13 @@ struct Graph: Movable {
                 if (body.attrs(x)[0] != body.attrs(y)[0]) { return true; }
                 continue;
             }
-            if (left != ops.effects.field || right != ops.effects.field) { return true; }
-            if (body.attrs(x)[0] != body.attrs(y)[0]) { return false; }
+            if (left != right) { return true; }
+            _ relative = common_base && i + 1 == a.length && j + 1 == b.length;
+            if left == ops.views.index && !relative && self.view_base(ctx, body, ops, body.input(x, 0))
+                != self.view_base(ctx, body, ops, body.input(y, 0)) { return true; }
+            guard Graph.projection(ctx, body, ops, x, left) is .some(u)
+                && Graph.projection(ctx, body, ops, y, right) is .some(v) else { return true; }
+            if (u != v) { return false; }
         }
         return true;
     }
@@ -2584,6 +2448,18 @@ struct Graph: Movable {
     Bool erased(self, ir.Context& ctx, ir.Type t) {
         if referent(ctx, t) is .some(element) { return mem.is_opaque(ctx, element); }
         return mem.is_opaque(ctx, t) || coroutines.task_result(ctx, t) != null;
+    }
+
+    /// 共享入口沿唯一来源回到同一个 Fn 环境时，捕获权限只存在一份。
+    /// 不能沿环境内部的任意捕获继续寻找公共祖先。
+    Bool same_environment(self, ir.Context& ctx, ir.Body& body, Part[]& a, Part[]& b) {
+        _ right = b[..self.prefix(b)];
+        for part in a[..self.prefix(a)] {
+            if (!liveness.contains(right, part)) { continue; }
+            _ t = access_type(ctx, body.type_of(part.value), part.leaf);
+            return captures.environment_pointer(ctx, t) is .some(_, false);
+        }
+        return false;
     }
 
     /// 已擦除的环境没有固定的字段权限。只在来源相交时检查具体借用，
@@ -2647,7 +2523,8 @@ struct Graph: Movable {
             _ b = body.input(op, j);
             for Int k in 0..self.known_width(ctx, body.type_of(b)) {
                 self.sources.trace(Part(value = b, leaf = k), other);
-                if (!self.overlap(ctx, body, ops, path, other.slice())) { continue; }
+                if (!self.overlap(ctx, body, ops, path, other.slice(), at = op)) { continue; }
+                if (erased && self.same_environment(ctx, body, path, other.slice())) { continue; }
                 if (!erased || self.exclusive_overlap(ctx, body, ops, path[0], other.slice())) { return true; }
             }
         }
@@ -2709,7 +2586,7 @@ struct Graph: Movable {
         _ kind = ctx.prototype(body.name(access.op));
         Bool direct! = access.anchor == null && kind == ops.effects.store;
         _ erased = !access.write && (ops.invokes(kind) || kind == ops.effects.drop)
-            && self.erased(ctx, access_type(ctx, body.type_of(access.base.value), access.base.leaf));
+            && self.erased(ctx, access_type(ctx, body.type_of(path[0].value), path[0].leaf));
         for v in path { if (writable(ctx, body.type_of(v.value)) != null) { direct = false; break; } }
         list.ArrayList<Part> other! = list.ArrayList<Part>();
         for Int i in 0..views.length {
@@ -2730,10 +2607,12 @@ struct Graph: Movable {
             _ shared = !access.write && writable(ctx, t) != true;
             if (shared && !hidden && !erased) { continue; }
             self.sources.trace(view, other$.mut_ref());
-            if (!self.overlap(ctx, body, ops, path, other.slice())) { continue; }
+            ir.Operation? at = if start == null { access.op } else { null };
+            if (!self.overlap(ctx, body, ops, other.slice(), path, at = at)) { continue; }
+            if (shared && hidden && erased && self.same_environment(ctx, body, path, other.slice())) { continue; }
             _ exclusive = hidden && self.exclusive_overlap(ctx, body, ops, view, path);
             if (shared && !exclusive
-                && !(erased && self.exclusive_overlap(ctx, body, ops, access.base, other.slice()))) {
+                && !(erased && self.exclusive_overlap(ctx, body, ops, path[0], other.slice()))) {
                 continue;
             }
             if start is .some(offset) && !self.linear(path) {
@@ -2792,7 +2671,7 @@ struct Graph: Movable {
             if (arguments && previous != access.op && ops.invokes(kind)
                 && self.arguments_overlap(ctx, body, ops, access.op, path$.mut_ref())) { return i; }
             previous = access.op;
-            // 隐式析构先于锚点操作。该操作最后一次读取的子借用此时仍然存活。
+            // 隐式析构发生在锚点操作之前。
             _ live = if access.anchor != null { batch.before(access.op) } else { batch.across(access.op) };
             if (live == 0) { continue; }
             self.sources.trace(access.base, path$.mut_ref());
@@ -2880,84 +2759,22 @@ Bool pending_array(ir.Context& ctx, ir.Type t) {
     return width(ctx, a.element) != 0;
 }
 
-/// 元素本身没有借用位置时，只读切片只携带一个外部来源。
-public Bool plain_shared_slice(ir.Context& ctx, ir.Type t) {
-    guard mem.Slice.decode(ctx, t) is .some(view) else { return false; }
-    return !view.writable && width(ctx, view.element) == 0;
-}
-
-/// 模板记录可能随绑定消失的借用位置。比较与协议调用还须在绑定后核对分派。
-public struct Requirements: Movable {
-    Bool unconditional! = true;
-    list.ArrayList<ir.Type> types! = list.ArrayList<ir.Type>();
-
-    public Void collect(Self&! self, ir.Context& ctx, specialization.Definition& definition, Ops ops) {
-        self.unconditional = scan_loans(ctx, definition.body$.ref(), ops, self, true);
-    }
-
-    public Bool recheck(self, ir.Context& ctx, ir.Substitution&! mapping) {
-        if (self.unconditional) { return true; }
-        for item in self.types.slice() {
-            _ t = mapping.apply(ctx, item);
-            if (width(ctx, t) != 0 || pending_array(ctx, t)) { return true; }
-        }
-        return false;
-    }
-}
-
-/// 普通检查可在首次命中时返回。模板检查只记录不重复的类型依赖。
-Bool requires_scan(Bool collect, Requirements&! proof, ir.Type t) {
-    if (!collect) { return true; }
-    for item in proof.types.slice() { if (item == t) { return false; } }
-    proof.types.add(t);
-    return false;
-}
-
-public Bool uses_loans(ir.Context& ctx, ir.Body& body, Ops ops) {
-    Requirements pending! = Requirements();
-    return scan_loans(ctx, body, ops, pending$.mut_ref(), false);
-}
-
-/// 左操作数在右操作数求值前就已借出。沿唯一用途追踪到比较，不改变模板中的借用顺序。
-Bool comparison_only(ir.Context& ctx, ir.Body& body, Ops ops, ir.Value value) {
-    ir.Value current! = value;
-    while body.first_use(current) is .some(edge) {
-        _ use = body.use_at(edge);
-        if (use.next != null) { return false; }
-        _ name = ctx.prototype(body.name(use.user));
-        if (name == ops.equal) { return true; }
-        if (name != ops.deref && name != ops.effects.borrow) { return false; }
-        current = body.result(use.user);
-    }
-    return false;
-}
-
-Bool scan_loans(ir.Context& ctx, ir.Body& body, Ops ops, Requirements&! pending, Bool collect) {
+Bool uses_loans(ir.Context& ctx, ir.Body& body, Ops ops) {
     for Int i in 0..body.argument_count(body.block(0)) {
         _ t = body.type_of(body.argument(body.block(0), i));
-        if ((width(ctx, t) != 0 || pending_array(ctx, t)) && requires_scan(collect, pending, t)) { return true; }
+        if (width(ctx, t) != 0 || pending_array(ctx, t)) { return true; }
     }
     for Int i in 1..body.operation_count() {
         _ op = body.operation(i);
         _ name = ctx.prototype(body.name(op));
-        if (collect && name == ops.effects.borrow) {
-            _ value = body.result(op);
-            _ loan = body.type_of(value);
-            if writable(ctx, loan) == false && referent(ctx, loan) is .some(t) {
-                // 比较是唯一用途，元素本身可能包含的借用仍需绑定后复核。
-                if (comparison_only(ctx, body, ops, value) && !requires_scan(collect, pending, t)) { continue; }
-            }
-        }
-        if (ops.borrows(name) || name == ops.effects.pointee || name == ops.pointer_range) { return true; }
+        if (ops.borrows(name) || name == ops.effects.reborrow_slot || name == ops.effects.pointee
+            || name == ops.pointer_range) { return true; }
         if name == ops.pointer && mem.Pointer.decode(ctx, body.type_of(body.result(op))) is .some(ptr)
-            && width(ctx, ptr.element) != 0 && requires_scan(collect, pending, ptr.element) { return true; }
-        if (name == ops.pack) {
+            && width(ctx, ptr.element) != 0 { return true; }
+        if (name == ops.pack && pending_array(ctx, body.type_of(body.result(op)))) { return true; }
+        if (ops.is_call(name) && ctx.signature(body.name(op)).outputs == 1) {
             _ t = body.type_of(body.result(op));
-            if (pending_array(ctx, t) && requires_scan(collect, pending, t)) { return true; }
-        }
-        if ((name == ops.call || name == ops.call_indirect) && ctx.signature(body.name(op)).outputs == 1) {
-            _ t = body.type_of(body.result(op));
-            if ((width(ctx, t) != 0 || pending_array(ctx, t)) && requires_scan(collect, pending, t)) { return true; }
+            if (width(ctx, t) != 0 || pending_array(ctx, t)) { return true; }
         }
     }
     return false;
@@ -2998,75 +2815,15 @@ public Bool forward_call(
     return true;
 }
 
-/// 只跟踪按值形参、其只读副本和环境提取。转存、转交或重新赋值都使直接调用证明失效。
-Bool callback_uses(
-    ir.Context& ctx, ir.Body& body, Ops ops, ir.Value value, list.ArrayList<ir.Operation>&! calls
-) {
-    Int? cursor! = body.first_use(value);
-    while cursor is .some(index) {
-        _ edge = body.use_at(index);
-        cursor = edge.next;
-        _ op = edge.user;
-        _ kind = ctx.prototype(body.name(op));
-        if (edge.position != 0) { return false; }
-        if (kind == ops.slots.parameter || ops.effects.loads(kind)) {
-            if (!callback_uses(ctx, body, ops, body.result(op), calls)) { return false; }
-            continue;
-        }
-        if (kind != ops.extract) { return false; }
-        if (aggregate.index_of(ctx, body.attrs(op)[0]) != 0) { continue; }
-        Int? use! = body.first_use(body.result(op));
-        while use is .some(n) {
-            _ next = body.use_at(n);
-            if (next.position != 1 || ctx.prototype(body.name(next.user)) != ops.call_indirect) { return false; }
-            calls.add(next.user);
-            use = next.next;
-        }
-    }
-    return true;
-}
-
-/// 逐个回调形参证明所有调用都直接传入外部共享引用，记录回调位置、形参位置和外部来源。
-public ir.Attribute? callback_sources(ir.Context& ctx, ir.Body& body, Ops ops) {
-    _ entry = body.block(0);
-    _ sources! = small.SmallVector<ir.Parameter>();
-    for Int i in 0..body.argument_count(entry) {
-        _ arg = body.argument(entry, i);
-        _ t = body.type_of(arg);
-        guard captures.callable_once(ctx, t) == false && captures.pointer_type(ctx, t) is .some(pointer)
-            && !func.is_async(ctx, pointer) else { continue; }
-        _ calls! = list.ArrayList<ir.Operation>();
-        if (!callback_uses(ctx, body, ops, arg, calls$.mut_ref()) || calls.empty()) { continue; }
-        for Int j in 0..func.arity(ctx, pointer) {
-            _ expected = func.component(ctx, pointer, j + 1)$.some();
-            if (writable(ctx, expected) != false) { continue; }
-            _ inputs! = small.SmallVector<Int>();
-            for op in calls.slice() {
-                guard body.input_count(op) == func.arity(ctx, pointer) + 2
-                    && body.definition(body.input(op, j + 2)) is .argument(b, source) && b == entry
-                    && body.type_of(body.argument(b, source)) == expected else { break; }
-                inputs.add(source);
-            }
-            if (inputs.len() != calls.len()) { continue; }
-            for source in inputs.slice() {
-                sources.add(.integer(i));
-                sources.add(.integer(j));
-                sources.add(.integer(source));
-            }
-        }
-    }
-    if (sources.len() == 0) { return null; }
-    return ctx.attribute(language.dialect(ctx), "callback_sources", sources.slice());
-}
-
 public Issue? check(
     ir.Context& ctx, ir.Body& body, Ops ops, regions.Contracts&! contracts, Scope[]& scopes,
-    Positions& positions, shapes.Table& layouts, ir.Value? destination = null,
-    Bool receiver = false, Bool template = false, DeferredLoans&? review = null
+    Positions& positions, shapes.Table& layouts, Bool constructor = false,
+    Bool generic = false, DeferredLoans&? review = null
 ) {
-    if (destination == null && !uses_loans(ctx, body, ops)) { return null; }
+    if (!constructor && !uses_loans(ctx, body, ops)) { return null; }
+    ir.Value? destination = if constructor { body.argument(body.block(0), 0) } else { null };
+    _ template = generic && review == null;
     Graph graph! = Graph(destination, template);
-    graph.callback = contracts.captures.callback;
     if (template) { graph.lengths.collect(ctx, body, ops); }
     for edge in contracts.forwarded_loans.slice() {
         graph.connect(Part(value = edge[0], leaf = edge[1]), Part(value = edge[2], leaf = edge[3]));
@@ -3083,7 +2840,6 @@ public Issue? check(
             cursor = body.next(op);
         }
     }
-    contracts.captures.writes = graph.writes.take();
     if (graph.views.len() == 0) { return null; }
     for drop in contracts.drops.slice() {
         _ root = Part(value = drop.slot, leaf = drop.start);
@@ -3097,8 +2853,6 @@ public Issue? check(
     for Int i in 0..scopes.length {
         for slot in scopes[i].slots.slice() { owners.set(slot[0], i); }
     }
-    Bool fields! = receiver;
-    Bool returned! = false;
     // 空环境没有解包操作。显式参数携带的借用与是否捕获无关，统一在检查返回前登记。
     _ entry = body.block(0);
     if body.argument_count(entry) > 0 && !graph.returns.empty() {
@@ -3106,7 +2860,7 @@ public Issue? check(
         if captures.environment_pointer(ctx, env) is .some(pointer, once)
             && func.contract(ctx, pointer) == null && body.argument_count(entry) == func.arity(ctx, pointer) + 1
             && closure_entry(ctx, contracts, pointer, once, graph.environment ?? env) is .some(key) {
-            contracts.register(key, function_key(ctx, body.attrs(body.root())[0]), false);
+            contracts.register(key, function_key(ctx, body.attrs(body.root())[0]));
         }
     }
     // 补充契约无法修复局部逃逸。优先报告同一出口的局部来源。
@@ -3140,10 +2894,6 @@ public Issue? check(
                 }
             }
         }
-        if (fields) {
-            returned = true;
-            fields = graph.receiver_fields(ctx, body, ops, path.slice());
-        }
     }
     if (pending != null) { return pending; }
     if graph.constraints(ctx, body, ops, contracts, scopes, owners.slice()) is .some(issue) { return issue; }
@@ -3171,17 +2921,13 @@ public Issue? check(
             return Issue(location = body.location(ctor), problem = .conflict);
         }
     }
-    if graph.conflicts(ctx, body, ops, scopes, owners.slice(), positions) is .some(issue) { return issue; }
+    if graph.conflicts(ctx, body, ops, scopes, owners.slice(), positions)
+        is .some(issue) { return issue; }
     for access in graph.accesses.slice() {
         if access.anchor == null && ops.moves(ctx.prototype(body.name(access.op)))
             && next_use(body, access.base.value, access.op) is .some(user) {
             return Issue(location = body.location(user), problem = .moved);
         }
-    }
-    if (receiver) {
-        _ cleared = graph.cleared_fields(ctx, body, ops, path$.mut_ref());
-        contracts.record_method(body.attrs(body.root())[0],
-            regions.ReceiverProof(fields = fields && returned, cleared = cleared));
     }
     return null;
 }

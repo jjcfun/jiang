@@ -1,0 +1,556 @@
+#doc(module)
+    已注册方言之间交换 Body。按结构写入定义，再按局部编号写边，重建时由当前方言验证。
+    宿主负责稳定命名、版本和外部引用的复核。流中不包含 Context 身份、指针或运行时状态。
+#end
+import std;
+alias s = import "./schema.jiang";
+alias ir = import "./body.jiang";
+alias check = import "./verify.jiang";
+alias fields = import "../support/fields.jiang";
+alias list = import "../support/list.jiang";
+alias map = import "../support/map.jiang";
+alias string = import "../support/string.jiang";
+
+struct Dialect: Movable {
+    s.DialectId id;
+    std.String key;
+    Int version;
+}
+
+alias Construct = RawFn<s.Parameter, s.Context&, s.Parameter[]&>;
+
+struct Wrapper: Movable {
+    s.DialectId dialect;
+    std.String name;
+    s.TypeKind? t;
+    s.AttributeKind? a;
+    Construct make;
+}
+
+Int reference_kind(s.Parameter value) {
+    if (value is .type_ref(_)) { return 0; }
+    if (value is .attribute(_)) { return 1; }
+    if (value is .symbol_ref(_)) { return 2; }
+    return -1;
+}
+
+/// 仅接受宿主认可的方言。相同显示名可以对应不同的包、声明或静态类型。
+public struct Bindings: Movable {
+    list.ArrayList<Dialect> dialects! = list.ArrayList<Dialect>();
+    list.ArrayList<Wrapper> wrappers! = list.ArrayList<Wrapper>();
+    list.ArrayList<s.Parameter> external! = list.ArrayList<s.Parameter>();
+
+    // 较大的工作正文按当前驻留句柄定位首个外部槽，避免在每个操作上重新线性查找。
+    map.WyHashMap<Int, Int> slots! = map.WyHashMap<Int, Int>();
+    map.WyHashMap<Int, fields.Hash> identities! = map.WyHashMap<Int, fields.Hash>();
+    map.WyHashMap<fields.Hash, s.Symbol> symbols! = map.WyHashMap<fields.Hash, s.Symbol>();
+
+    /// 独立编码的键没有共享的槽位顺序。只接受当前宿主提供的一对一对应关系。
+    public Bool bind_symbol(Self&! self, s.Symbol symbol, fields.Hash stable) {
+        if (self.identities.has(symbol.index) || self.symbols.has(stable)) { return false; }
+        self.identities.set(symbol.index, stable);
+        self.symbols.set(stable, symbol);
+        return true;
+    }
+
+    /// 外部槽位顺序是宿主的格式契约。重复项仍占据自己的槽，避免后续槽位漂移。
+    public Void reference(Self&! self, s.Parameter item) {
+        assert(reference_kind(item) >= 0);
+        self.external.add(item);
+        _ n = self.external.len();
+        if (n < 16) { return; }
+        for Int i in (if n == 16 { 0 } else { n - 1 })..n {
+            if Self.local(self.external.get(i)) is .some(key) { self.slots.get_or_insert(key, i); }
+        }
+    }
+
+    Int? local(s.Parameter value) {
+        if value is .attribute(a) { return a.local_key(); }
+        if value is .type_ref(t) { return t.local_key(); }
+        return null;
+    }
+
+    public Bool contains(self, s.Parameter value) { return self.slot(value) != null; }
+
+    Int? slot(self, s.Parameter value) {
+        if self.external.len() >= 16 && Self.local(value) is .some(key) {
+            if self.slots.get(key) is .some(i) { return i$.get(); }
+            return null;
+        }
+        for Int i in 0..self.external.len() {
+            if (self.external.get(i) == value) { return i; }
+        }
+        return null;
+    }
+
+    public Bool bind(Self&! self, s.DialectId id, UInt8[]& key, Int version) {
+        if (key.length == 0 || version < 0) { return false; }
+        for ref item in self.dialects.slice() {
+            if (item.id == id || string.equal(item.key.bytes(), key)) { return false; }
+        }
+        self.dialects.add(Dialect(id = id, key = std.String.from_valid_utf8(key), version = version));
+        return true;
+    }
+
+    Wrapper&? wrapper(self, s.DialectId d, UInt8[]& name, Bool type_value) {
+        for ref w in self.wrappers.slice() {
+            if (w.dialect == d && (w.t != null) == type_value && string.equal(w.name.bytes(), name)) { return w; }
+        }
+        return null;
+    }
+
+    @where(T: s.TypeWrapper)
+    public Bool bind_type<T>(Self&! self, s.Context& ctx) {
+        _ d = T.type_dialect(ctx);
+        if (self.wrapper(d, T.type_name(), true) != null) { return false; }
+        Construct make = { c, args => s.Parameter.type_ref(c.intern_type<T>(args)) };
+        self.wrappers.add(Wrapper(dialect = d, name = std.String.from_valid_utf8(T.type_name()),
+            t = s.TypeKind.of<T>(), a = null, make = make));
+        return true;
+    }
+
+    @where(T: s.AttributeWrapper)
+    public Bool bind_attribute<T>(Self&! self, s.Context& ctx) {
+        _ d = T.attribute_dialect(ctx);
+        if (self.wrapper(d, T.attribute_name(), false) != null) { return false; }
+        Construct make = { c, args => s.Parameter.attribute(c.attribute<T>(args)) };
+        self.wrappers.add(Wrapper(dialect = d, name = std.String.from_valid_utf8(T.attribute_name()),
+            t = null, a = s.AttributeKind.of<T>(), make = make));
+        return true;
+    }
+}
+
+Int flags(s.Signature sig) {
+    Int bits! = if sig.behavior == .pure { 0 } else if sig.behavior == .effectful { 1 } else { 2 };
+    if (sig.region_kind == .graph) { bits += 4; }
+    if (sig.variadic_inputs) { bits += 8; }
+    if (sig.symbol_table) { bits += 16; }
+    if (sig.symbol_name != null) { bits += 32; }
+    if (sig.index_key != null) { bits += 64; }
+    if (sig.verifier != null) { bits += 128; }
+    return bits;
+}
+
+/// 每个独立根各有一套局部编号。附带依赖原编号的语言事实时，拒绝发生重排的正文。
+struct Order: Movable {
+    list.ArrayList<ir.Operation> ops!;
+    list.ArrayList<Int> blocks!;
+    list.ArrayList<Int> values!;
+    Int block_count! = 0;
+    Int value_count! = 0;
+    Bool fixed;
+
+    init(self, ir.Body& body, Bool fixed) {
+        self.ops = list.ArrayList<ir.Operation>(body.operation_count());
+        self.blocks = list.ArrayList<Int>(body.block_count());
+        self.values = list.ArrayList<Int>(body.value_count());
+        self.fixed = fixed;
+        for Int i in 0..body.block_count() { self.blocks.add(-1); }
+        for Int i in 0..body.value_count() { self.values.add(-1); }
+        self.ops.add(body.root());
+    }
+
+    Bool define(Self&! self, ir.Value value) {
+        if (self.fixed && value.index != self.value_count) { return false; }
+        self.values.set(value.index, self.value_count);
+        self.value_count += 1;
+        return true;
+    }
+}
+
+/// 同一段中的类型、属性和特化签名只写一次。宿主可在正文后继续写入自己的字段。
+public struct Writer: Movable {
+    public s.Context& ctx;
+    public Bindings& bindings;
+    public s.Location origin;
+    public fields.Fields out! = fields.Fields();
+    map.WyHashMap<Int, Int> dialects! = map.WyHashMap<Int, Int>();
+    map.WyHashMap<Int, Int> names! = map.WyHashMap<Int, Int>();
+    map.WyHashMap<Int, Int> values! = map.WyHashMap<Int, Int>();
+
+    Bool dialect(Self&! self, s.DialectId id) {
+        if self.dialects.get(id.index) is .some(n) { self.out.compact(n$.get() + 1); return true; }
+        for ref item in self.bindings.dialects.slice() {
+            if (item.id != id) { continue; }
+            self.dialects.set(id.index, self.dialects.len());
+            self.out.compact(0);
+            self.out.text(item.key.bytes());
+            self.out.compact(item.version);
+            return true;
+        }
+        return false;
+    }
+
+    public Bool site(Self&! self, s.Location loc) {
+        if (loc.source != self.origin.source || loc.start < 0 || loc.length < 0
+            || loc.length > 9223372036854775807 - loc.start) { return false; }
+        self.out.compact(loc.start - self.origin.start);
+        self.out.compact(loc.length);
+        return true;
+    }
+
+    // 0–2 为标量，3 为宿主槽，4 为已定义实例。5/6 是动态类型和属性，7/8 是静态包装器，9 是稳定符号。
+    public Bool parameter(Self&! self, s.Parameter value) { return self.write_parameter(value, 0); }
+
+    Bool write_parameter(Self&! self, s.Parameter value, Int depth) {
+        if (depth > 128) { return false; }
+        switch value {
+            .integer(n) => { self.out.compact(0); self.out.compact(n); return true; },
+            .bits(b) => { self.out.compact(1); self.out.compact(Int(b)); return true; },
+            .source_offset(pos) => {
+                if (pos < 0) { return false; }
+                self.out.compact(2);
+                self.out.compact(pos - self.origin.start);
+                return true;
+            },
+            .symbol_ref(_) => {},
+            .type_ref(_) => {},
+            .attribute(_) => {},
+        }
+        if self.bindings.slot(value) is .some(i) {
+            self.out.compact(3);
+            self.out.compact(3 * i + reference_kind(value));
+            return true;
+        }
+        if value is .symbol_ref(symbol) {
+            guard self.bindings.identities.get(symbol.index) is .some(id) else { return false; }
+            self.out.compact(9);
+            self.out.add(id$.get());
+            return true;
+        }
+        // 先查本段的后序编号。复用已写入的类型时无需再次查名义定义和构造器。
+        Int key;
+        if value is .type_ref(t) { key = t.local_key(); }
+        else if value is .attribute(a) { key = a.local_key(); }
+        else { return false; }
+        if self.values.get(key) is .some(id) { self.out.compact(4); self.out.compact(id$.get()); return true; }
+        _ ctx = self.ctx;
+        if value is .type_ref(t) {
+            _ args = ctx.parameters(t);
+            if (args.nominal() || ctx.interner().type_body(t) != null) { return false; }
+            _ d = ctx.dialect_of(t);
+            _ name = ctx.type_name(t);
+            if args.wrapped() {
+                guard self.bindings.wrapper(d, name, true) is .some(w) && w.t == t.kind() else { return false; }
+            }
+            return self.instance(key, if args.wrapped() { 7 } else { 5 }, d, name, args, depth);
+        }
+        guard value is .attribute(a) else { return false; }
+        _ args = ctx.parameters(a);
+        _ d = ctx.dialect_of(a);
+        _ name = ctx.attribute_name(a);
+        if args.wrapped() {
+            guard self.bindings.wrapper(d, name, false) is .some(w) && w.a == a.kind() else { return false; }
+        }
+        return self.instance(key, if args.wrapped() { 8 } else { 6 }, d, name, args, depth);
+    }
+
+    Bool instance(
+        Self&! self, Int key, Int tag, s.DialectId d, UInt8[]& name, s.Parameters args, Int depth
+    ) {
+        self.out.compact(tag);
+        if (!self.dialect(d)) { return false; }
+        self.out.text(name);
+        self.out.compact(args.length);
+        for item in args { if (!self.write_parameter(item, depth + 1)) { return false; } }
+        self.values.set(key, self.values.len());
+        return true;
+    }
+
+    Bool operation(Self&! self, ir.Body& body, ir.Operation op) {
+        _ name = body.name(op);
+        if self.names.get(name.index) is .some(id) { self.out.compact(id$.get() + 1); }
+        else {
+            _ ctx = self.ctx;
+            _ sig = ctx.signature(name);
+            self.out.compact(0);
+            if (!self.dialect(sig.dialect)) { return false; }
+            self.out.text(ctx.operation_name(name));
+            self.out.compact(flags(sig));
+            self.out.compact(sig.regions);
+            self.out.compact(sig.successors);
+            self.out.compact(sig.inputs);
+            self.out.compact(sig.outputs);
+            for Int i in 0..sig.inputs { if (!self.parameter(.type_ref(ctx.input(sig, i)))) { return false; } }
+            for Int i in 0..sig.outputs { if (!self.parameter(.type_ref(ctx.output(sig, i)))) { return false; } }
+            self.names.set(name.index, self.names.len());
+        }
+        if (!self.site(body.location(op))) { return false; }
+        _ attrs = body.attrs(op);
+        self.out.compact(attrs.length);
+        for a in attrs { if (!self.parameter(.attribute(a))) { return false; } }
+        return true;
+    }
+
+    Bool block(Self&! self, ir.Body& body, ir.Block block, Order&! order) {
+        if (order.fixed && block.index != order.block_count) { return false; }
+        order.blocks.set(block.index, order.block_count);
+        order.block_count += 1;
+        // 0 结束区域。非零值比块参数个数大一，因而能表示无参空块。
+        self.out.compact(body.argument_count(block) + 1);
+        for Int j in 0..body.argument_count(block) {
+            _ arg = body.argument(block, j);
+            if (!self.parameter(.type_ref(body.type_of(arg))) || !order.define(arg)) { return false; }
+        }
+        _ step! = body.first(block);
+        while step is .some(op) {
+            if (order.fixed && op.index != order.ops.len()) { return false; }
+            self.out.compact(1);
+            if (!self.operation(body, op)) { return false; }
+            order.ops.add(op);
+            for Int j in 0..self.ctx.signature(body.name(op)).outputs {
+                if (!order.define(body.result(op, j))) { return false; }
+            }
+            step = body.next(op);
+        }
+        self.out.compact(0);
+        return true;
+    }
+
+    /// 按区域、块、块内顺序对定义重新编号。操作和块的原始分配顺序不影响编码。
+    public Bool body(Self&! self, ir.Body& body, Bool fixed = false) {
+        if (self.origin.start < 0) { return false; }
+        self.out.raw("JIR");
+        self.out.compact(1);
+        return self.write_body(body, 0, fixed);
+    }
+
+    Bool write_body(Self&! self, ir.Body& body, Int depth, Bool fixed) {
+        if (depth > 128 || !self.operation(body, body.root())) { return false; }
+        _ order! = Order(body, fixed);
+        Int cursor! = 0;
+        while cursor < order.ops.len() {
+            _ parent = order.ops.get(cursor);
+            cursor += 1;
+            _ sig = self.ctx.signature(body.name(parent));
+            for Int i in 0..sig.regions {
+                _ next! = body.entry(body.region(parent, i));
+                while next is .some(block) {
+                    if (!self.block(body, block, order$.mut_ref())) { return false; }
+                    next = body.next_block(block);
+                }
+                self.out.compact(0);
+            }
+        }
+        if (order.block_count != body.block_count() || order.value_count != body.value_count()
+            || order.ops.len() != body.operation_count()) { return false; }
+        for Int i in 1..order.ops.len() {
+            _ op = order.ops.get(i);
+            self.out.compact(body.input_count(op));
+            for Int j in 0..body.input_count(op) { self.out.compact(order.values.get(body.input(op, j).index)); }
+            for Int j in 0..body.successor_count(op) {
+                self.out.compact(order.blocks.get(body.successor(op, j).index));
+            }
+        }
+        self.out.compact(body.children().len());
+        for ref child in body.children().slice() { if (!self.write_body(child, depth + 1, fixed)) { return false; } }
+        return true;
+    }
+}
+
+/// 所有引用在新的 Context 中重建。先校验形状再特化，未通过验证的 Body 不交给调用方。
+public struct Reader: Movable {
+    public s.Context& ctx;
+    public Bindings& bindings;
+    public s.Location origin;
+    public UInt8[]& bytes;
+    Int pos! = 0;
+    list.ArrayList<s.DialectId> dialects! = list.ArrayList<s.DialectId>();
+    list.ArrayList<s.OperationName> names! = list.ArrayList<s.OperationName>();
+    list.ArrayList<s.Parameter> values! = list.ArrayList<s.Parameter>();
+
+    public Bool done(self) { return self.pos == self.bytes.length; }
+    public Int? number(Self&! self) { return fields.compact(self.bytes, self.pos$.mut_ref()); }
+
+    Int? count(Self&! self) {
+        guard self.number() is .some(n) && n >= 0 && n <= self.bytes.length - self.pos else { return null; }
+        return n;
+    }
+
+    s.DialectId? dialect(Self&! self) {
+        guard self.number() is .some(n) && n >= 0 && n <= self.dialects.len() else { return null; }
+        if (n > 0) { return self.dialects.get(n - 1); }
+        guard fields.take(self.bytes, self.pos$.mut_ref()) is .some(key)
+            && self.number() is .some(version) else { return null; }
+        for ref item in self.bindings.dialects.slice() {
+            if (item.version != version || !string.equal(item.key.bytes(), key)) { continue; }
+            self.dialects.add(item.id);
+            return item.id;
+        }
+        return null;
+    }
+
+    Int? offset(Self&! self) {
+        guard self.number() is .some(delta) && delta >= -self.origin.start
+            && delta <= 9223372036854775807 - self.origin.start else { return null; }
+        return self.origin.start + delta;
+    }
+
+    public s.Location? site(Self&! self) {
+        guard self.offset() is .some(start) && self.number() is .some(length)
+            && length >= 0 && length <= 9223372036854775807 - start else { return null; }
+        return s.Location(source = self.origin.source, start = start, length = length);
+    }
+
+    public s.Parameter? parameter(Self&! self) { return self.read_parameter(0); }
+
+    s.Parameter? read_parameter(Self&! self, Int depth) {
+        guard depth <= 128 && self.number() is .some(tag) && tag >= 0 && tag <= 9 else { return null; }
+        if tag == 9 {
+            guard self.bytes.length - self.pos >= 32
+                && self.bindings.symbols.get(fields.hash_at(self.bytes, self.pos)) is .some(symbol)
+                else { return null; }
+            self.pos += 32;
+            return s.Parameter.symbol_ref(symbol$.get());
+        }
+        if tag == 2 {
+            guard self.offset() is .some(pos) else { return null; }
+            return s.Parameter.source_offset(pos);
+        }
+        if tag < 5 {
+            guard self.number() is .some(n) else { return null; }
+            if (tag == 0) { return s.Parameter.integer(n); }
+            if (tag == 1) { return s.Parameter.bits(UInt64(n)); }
+            if (n < 0) { return null; }
+            if tag == 3 && n / 3 < self.bindings.external.len() {
+                _ item = self.bindings.external.get(n / 3);
+                if (n % 3 == reference_kind(item)) { return item; }
+            }
+            if (tag == 4 && n < self.values.len()) { return self.values.get(n); }
+            return null;
+        }
+        guard self.dialect() is .some(d) && fields.take(self.bytes, self.pos$.mut_ref()) is .some(name)
+            && self.count() is .some(n) else { return null; }
+        _ args! = list.ArrayList<s.Parameter>();
+        for Int i in 0..n {
+            guard self.read_parameter(depth + 1) is .some(arg) else { return null; }
+            args.add(arg);
+        }
+        s.Parameter result;
+        if tag >= 7 {
+            guard self.bindings.wrapper(d, name, tag == 7) is .some(w) else { return null; }
+            _ make = w.make;
+            result = make(self.ctx, args.slice());
+        } else if tag == 5 { result = .type_ref(self.ctx.intern_type(d, name, args.slice())); }
+        else { result = .attribute(self.ctx.attribute(d, name, args.slice())); }
+        self.values.add(result);
+        return result;
+    }
+
+    public s.Type? read_type(Self&! self) {
+        guard self.parameter() is .some(item) && item is .type_ref(t) else { return null; }
+        return t;
+    }
+
+    s.OperationName? signature(Self&! self) {
+        guard self.number() is .some(n) && n >= 0 && n <= self.names.len() else { return null; }
+        if (n > 0) { return self.names.get(n - 1); }
+        guard self.dialect() is .some(d) && fields.take(self.bytes, self.pos$.mut_ref()) is .some(name)
+            && self.ctx.lookup_operation(d, name) is .some(proto) else { return null; }
+        _ sig = self.ctx.signature(proto);
+        guard self.number() == flags(sig) && self.number() == sig.regions && self.number() == sig.successors
+            && self.count() is .some(inputs) && (sig.variadic_inputs || sig.inputs == inputs)
+            && self.number() == sig.outputs else { return null; }
+        _ types! = list.ArrayList<s.Type>();
+        for Int i in 0..inputs + sig.outputs {
+            guard self.read_type() is .some(t) else { return null; }
+            types.add(t);
+        }
+        _ op = self.ctx.specialize(proto, types.slice()[..inputs], types.slice()[inputs..]);
+        self.names.add(op);
+        return op;
+    }
+
+    (s.OperationName, s.Location)? operation(Self&! self, list.ArrayList<s.Attribute>&! attrs) {
+        guard self.signature() is .some(op) && self.site() is .some(loc)
+            && self.count() is .some(n) else { return null; }
+        attrs.clear();
+        for Int i in 0..n {
+            guard self.parameter() is .some(p) && p is .attribute(a) else { return null; }
+            attrs.add(a);
+        }
+        return (op, loc);
+    }
+
+    Bool region(Self&! self, ir.Body&! body, ir.Region region) {
+        _ types! = list.ArrayList<s.Type>();
+        _ attrs! = list.ArrayList<s.Attribute>();
+        ir.Value[0] empty = [];
+        while self.number() is .some(n) {
+            if (n < 0) { return false; }
+            if (n == 0) { return true; }
+            types.clear();
+            for Int i in 0..n - 1 {
+                guard self.read_type() is .some(t) else { return false; }
+                types.add(t);
+            }
+            _ block = body.add_block(region, types.slice());
+            while true {
+                guard self.number() is .some(tag) else { return false; }
+                if (tag == 0) { break; }
+                guard tag == 1 && self.operation(attrs$.mut_ref()) is .some(name, loc) else { return false; }
+                body.append(self.ctx, block, name, empty[..], loc, attrs.slice());
+            }
+        }
+        return false;
+    }
+
+    Bool edges(Self&! self, ir.Body&! body) {
+        _ inputs! = list.ArrayList<ir.Value>();
+        _ targets! = list.ArrayList<ir.Block>();
+        for Int i in 1..body.operation_count() {
+            _ op = body.operation(i);
+            guard self.count() is .some(n) else { return false; }
+            inputs.clear();
+            targets.clear();
+            for Int j in 0..n {
+                guard self.number() is .some(k) && k >= 0 && k < body.value_count() else { return false; }
+                inputs.add(body.value(k));
+            }
+            for Int j in 0..self.ctx.signature(body.name(op)).successors {
+                guard self.number() is .some(k) && k >= 0 && k < body.block_count() else { return false; }
+                targets.add(body.block(k));
+            }
+            if (!body.connect(op, inputs.slice(), targets.slice())) { return false; }
+        }
+        return true;
+    }
+
+    public ir.Body? body(Self&! self) {
+        if (self.origin.start < 0 || self.bytes.length - self.pos < 4
+            || !string.equal(self.bytes[self.pos..self.pos + 3], "JIR")) {
+            return null;
+        }
+        self.pos += 3;
+        if (self.number() != 1) { return null; }
+        return self.read_body(0);
+    }
+
+    ir.Body? read_body(Self&! self, Int depth) {
+        _ attrs! = list.ArrayList<s.Attribute>();
+        guard depth <= 128 && self.operation(attrs$.mut_ref()) is .some(name, loc) else { return null; }
+        _ root = self.ctx.signature(name);
+        if (root.inputs != 0 || root.outputs != 0 || root.successors != 0 || root.behavior == .terminator) {
+            return null;
+        }
+        _ body! = ir.Body.create(self.ctx, name, loc, attrs.slice());
+        Int cursor! = 0;
+        while cursor < body.operation_count() {
+            _ parent = body.operation(cursor);
+            for Int i in 0..self.ctx.signature(body.name(parent)).regions {
+                _ region = body.region(parent, i);
+                if (!self.region(body$.mut_ref(), region)) { return null; }
+            }
+            cursor += 1;
+        }
+        guard self.edges(body$.mut_ref()) && self.count() is .some(children) else { return null; }
+        if children > 0 && (body.operation_count() != 1 || root.regions != 1
+            || body.block_count() != 1 || body.value_count() != 0) { return null; }
+        for Int i in 0..children {
+            guard self.read_body(depth + 1) is .some(child) else { return null; }
+            body.children_mut().add(child);
+        }
+        if (depth == 0 && check.verify(self.ctx, body$.ref()) != null) { return null; }
+        return body;
+    }
+}

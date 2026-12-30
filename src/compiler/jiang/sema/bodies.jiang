@@ -3,6 +3,8 @@
 #end
 
 import ir;
+alias templates = import "./generics/template.jiang";
+alias parser = import "../syntax/parse.jiang";
 alias revisions = import "./revisions.jiang";
 alias domains = import "../../support/domains.jiang";
 alias isolation = import "../../support/isolated.jiang";
@@ -17,6 +19,7 @@ import aggregate;
 alias convert = import "../conversion/context.jiang";
 import std;
 import func;
+alias digests = import "../../support/fields.jiang";
 alias map = import "../../support/map.jiang";
 alias sets = import "../../support/set.jiang";
 alias list = import "../../support/list.jiang";
@@ -55,11 +58,8 @@ async Bool check_ownership(
     }
     _ body = item.body$.ref();
     _ initial! = p.check_initialization(body, null);
-    ir.Value? destination! = null;
-    _ entry = body.block(0);
     if (initial == null && item.constructor) {
-        destination = body.argument(entry, 0);
-        _ t = p.element(body.type_of(body.argument(entry, 0)))$.some();
+        _ t = p.element(body.type_of(body.argument(body.block(0), 0)))$.some();
         _ record = requests.record(p.ctx$.ref(), t);
         _ fields! = list.ArrayList<ownership.initialization.FieldMode>(record.count);
         for Int i in 0..record.count {
@@ -89,11 +89,12 @@ async Bool check_ownership(
     }
     // 清理依赖初始化状态。析构器可能读取字段中的借用，必须在来源与活跃性分析之前可见。
     _ bindings = requests.bindings(definitions.calls$.ref());
+    if (!item.generic) { item.cleanup_start = item.body.operation_count(); }
     _ failed = if item.generic {
-        cleanup.template_reads(p, bindings$.ref(), item.body$.ref(), item.facts.scopes.slice(), contracts$.mut_ref())
+        cleanup.template_reads(p, bindings$.ref(), item.body$.ref(), item.facts$.ref(), contracts$.mut_ref())
     } else {
         cleanup.release_owners(p, bindings$.ref(), item.body$.mut_ref(), item.facts.scopes.slice(),
-            item.constructor, item.positions$.mut_ref())
+            item.constructor, item.positions$.mut_ref(), item.facts.borrows.slice())
     };
     if failed is .some(loc) {
         return problems.report(diagnostics, loc, "unsupported_owner_cleanup", "cannot determine owner cleanup");
@@ -114,25 +115,20 @@ async Bool check_ownership(
         }
         true
     })) { return false; }
-    contracts.captures.callback = item.callback;
-    _ signature = checked.attrs(checked.root())[0];
-    _ receiver = requests.receiver_definition(p.ctx$.ref(), signature) != null;
     _ result! = analyze_loans(p.ctx$.ref(), checked, p.loan_ops(), requests,
-        item.facts$.ref(), item.positions$.ref(), contracts,
-        destination, receiver, item.generic, item.loans$.ref());
+        item.facts$.ref(), item.positions$.ref(), contracts, item.constructor, item.generic, item.loans$.ref());
     _ pending = result.issue;
     output$.set(result.contracts$.move());
     if pending is .some(issue) {
-        if (issue.dependent == null || item.nested || destination != null) {
+        if (issue.dependent == null || item.nested || item.constructor) {
             return report_loan(diagnostics, issue, item.explicit_lifetime);
         }
-    } else { record_callback(p, requests, checked, output, receiver); }
+    }
     if (item.generic) {
         item.loans.collect(p.ctx$.ref(), checked, p.loan_ops());
         item.loans.record(item.facts.borrows.slice());
     }
     item.captures.types = output.captures.types;
-    item.captures.writes = output.captures.writes.take();
     item.captures.released = output.captures.released.take();
     item.captures.returns = output.captures.returns.take();
     item.loans.pending = pending;
@@ -145,12 +141,14 @@ async Bool check_ownership(
 Bool check_sources(
     convert.Context& p, Function& item, ir.Body& body, jiang.signatures.Index& requests,
     diagnostic.DiagnosticStore&! diagnostics, Functions& proofs, ownership.regions.Contracts&! contracts,
-    ir.Value? destination, FunctionChecks& updates, ownership.loans.Positions& positions, Bool bound = false,
-    ownership.loans.Issue?&!? delayed = null
+    FunctionChecks& updates, ownership.loans.Positions& positions, ownership.loans.DeferredLoans&? review = null
 ) {
     if (!prepare_sources(p, item, body, requests, diagnostics, proofs, contracts, updates)) { return false; }
-    return check_loans(p, item, body, requests, diagnostics, contracts, destination, positions,
-        bound, delayed$.move());
+    if ownership.loans.check(p.ctx$.ref(), body, p.loan_ops(), contracts, item.facts.scopes.slice(),
+        positions, requests.layouts(), item.constructor, item.generic, review) is .some(issue) {
+        return report_loan(diagnostics, issue, item.explicit_lifetime);
+    }
+    return true;
 }
 
 Bool prepare_sources(
@@ -191,8 +189,7 @@ Bool load_sources(
         _ start = p.ctx.prototype(body.name(call)) == p.tasks.start;
         _ result = body.result(call);
         if callback is .some(slot) {
-            // 只有返回借用的 FnOnce 转交一个结果来源。普通 Void 回调各自登记写回。
-            if (layouts.width(body.type_of(result)) > 0) { contracts.forwarded_slot.set(call.index, slot); }
+            contracts.forwarded_slot.set(call.index, slot);
         } else if (!start) { contracts.joined.set(env.index, true); }
         if (!needs_capture_sources(p.ctx$.ref(), body, env)) { continue; }
         guard proofs.items.get(entry.index) is .some(closure)
@@ -200,65 +197,12 @@ Bool load_sources(
                 layouts, contracts, start) else {
             return problems.report(diagnostics, body.location(call), "invalid_lifetime_contract", "invalid capture sources");
         }
-        for write in closure.captures.writes.slice() {
-            contracts.writes.add((call, env, callback$.some(), write));
-        }
     }
     _ ready = try proofs.sources.load(p.ctx$.ref(), body, p.construct, layouts, contracts,
         updates.sources$.ref(), { [updates] symbol => updates.pending_proof(symbol) }) catch site {
         return problems.report(diagnostics, site, "invalid_lifetime_contract", "invalid constructor sources");
     };
-    if (!ready) { return false; }
-    if (proofs.receivers.empty() && updates.receivers.empty() && !contracts.record_proofs) { return true; }
-    _ ctx = p.ctx$.ref();
-    for Int i in 1..body.operation_count() {
-        _ op = body.operation(i);
-        if (ctx.prototype(body.name(op)) != p.source.call) { continue; }
-        _ sig = body.attrs(op)[0];
-        guard func.symbol(ctx, sig) is .some(symbol) else { continue; }
-        if proofs.receiver_proof(symbol, updates) is .some(proved) {
-            contracts.read_proof(symbol);
-            contracts.record_method(sig, proved);
-        } else if requests.proof_definition(ctx, sig) is .some(method) {
-            // 递归回边暂用公开契约，仍须记录对未就绪证明的读取。
-            _ owner = func.symbol(ctx, body.attrs(body.root())[0])$.some();
-            if (!updates.recursive(owner, method)) { return false; }
-            contracts.read_proof(method);
-        }
-    }
-    return true;
-}
-
-Bool check_loans(
-    convert.Context& p, Function& item, ir.Body& body, jiang.signatures.Index& requests,
-    diagnostic.DiagnosticStore&! diagnostics, ownership.regions.Contracts&! contracts, ir.Value? destination,
-    ownership.loans.Positions& positions, Bool bound = false, ownership.loans.Issue?&!? delayed = null
-) {
-    _ layouts = requests.layouts();
-    _ receiver = requests.receiver_definition(p.ctx$.ref(), body.attrs(body.root())[0]) != null;
-    contracts.captures.callback = item.callback;
-    if ownership.loans.check(p.ctx$.ref(), body, p.loan_ops(), contracts, item.facts.scopes.slice(),
-        positions, layouts, destination, receiver, item.generic && !bound,
-        if bound { item.loans$.ref() } else { null }) is .some(issue) {
-        if issue.dependent != null && !item.nested && destination == null && delayed$.move() is .some(slot) {
-            slot$.set(issue);
-            return true;
-        }
-        return report_loan(diagnostics, issue, item.explicit_lifetime);
-    }
-    record_callback(p, requests, body, contracts, receiver);
-    return true;
-}
-
-Void record_callback(
-    convert.Context& p, jiang.signatures.Index& requests, ir.Body& body,
-    ownership.regions.Contracts&! contracts, Bool receiver
-) {
-    _ signature = body.attrs(body.root())[0];
-    if (!receiver && requests.callback_definition(p.ctx$.ref(), signature)) {
-        _ forwarded = ownership.loans.callback_sources(p.ctx$.ref(), body, p.loan_ops());
-        contracts.record_method(signature, ownership.regions.ReceiverProof(forwarded = forwarded));
-    }
+    return ready;
 }
 
 /// 依赖模板实参的诊断可能延后裁决，此时仍需交付本次检查推导的来源。
@@ -272,11 +216,11 @@ struct LoanResult: Movable, Sendable {
 async [domains.worker] LoanResult analyze_loans(
     ir.Context& ctx, ir.Body& body, ownership.loans.Ops ops, jiang.signatures.Index& requests,
     jiang.specialization.DefinitionFacts& facts, ownership.loans.Positions& positions,
-    ownership.regions.Contracts contracts!, ir.Value? destination, Bool receiver, Bool generic,
+    ownership.regions.Contracts contracts!, Bool constructor, Bool generic,
     ownership.loans.DeferredLoans& loans, Bool bound = false
 ) {
     _ issue = ownership.loans.check(ctx, body, ops, contracts$.mut_ref(), facts.scopes.slice(),
-        positions, requests.layouts(), destination, receiver, generic && !bound, if bound { loans } else { null });
+        positions, requests.layouts(), constructor, generic, if bound { loans } else { null });
     return LoanResult(contracts = contracts, issue = issue);
 }
 
@@ -298,7 +242,6 @@ public struct Function: Movable {
     public ir.Attribute? evaluation;
     public Bool? storage = null;
     public Bool nested = false;
-    Bool callback = false;
     Bool borrowed_default = false;
     public Bool direct! = false;
     // 只记录共用本次发布的区域。排序、预留旧槽和失败重试都可以改变位置。
@@ -306,12 +249,42 @@ public struct Function: Movable {
     // 默认值和约束可以来自同一个定义，撤回时按来源一起移除。
     Bool has_defaults = false;
     Bool has_constraints = false;
+    // 只记录直接应用的数量。实际实参仍从通过检查的调用中取得。
+    public Int applications = -1;
+    // 清理操作追加在原操作表之后。没有显式泛型应用时只需检查这段新增操作。
+    public Int cleanup_start! = 0;
     public Bool constructor;
     Bool explicit_lifetime;
     ownership.loans.DeferredLoans loans! = ownership.loans.DeferredLoans();
     ownership.regions.Captures captures! = ownership.regions.Captures();
     public jiang.specialization.DefinitionFacts facts!;
     ownership.loans.Positions positions! = ownership.loans.Positions();
+
+    /// 只接受可以随调用重绑的应用和按值传递。重选点、联合条件仍交给完整求解。
+    Int direct_applications(ir.Context& ctx, jiang.generic_checks.Definition& pending, Bool generic) {
+        if (!pending.sites.empty() || !pending.defaults.empty()) { return -1; }
+        if generic {
+            for use in pending.batch.requirements.items.slice() {
+                if (use.kind != .transfer || parametric.parameter_symbol(ctx, use.t) == null) { return -1; }
+            }
+        } else if (!pending.batch.requirements.items.empty()) { return -1; }
+        for item in pending.batch.items.slice() {
+            guard item[0] is .application(owner, app, dynamic) && owner == pending.owner
+                && (!dynamic || generic) else { return -1; }
+        }
+        return pending.batch.items.len();
+    }
+
+    /// 延迟借用和未闭合的约束需要额外检查。
+    Bool closed_check(self) {
+        return !self.nested && !self.borrowed_default
+            && (!self.has_constraints || self.applications >= 0)
+            && self.loans.empty() && self.proofs.empty() && self.publisher == self.declaration;
+    }
+
+    public Bool independent_check(self) {
+        return !self.constructor && !self.has_defaults && self.regions.empty() && self.closed_check();
+    }
 
     /// 默认值由调用方读取，随发布者一起提交和撤回。
     Void default_callers(self, list.ArrayList<ir.Symbol>&! sources) {
@@ -349,7 +322,7 @@ public struct Function: Movable {
                 return ok;
             }
             // 直接调用可凭原输入复核。只有保留来源的更新才取回这些输入，撤回贡献时必须重新生产。
-            _ production! = ir.RequestProduction(manager = ctx.shared$.ref(), ticket = owner, reads = self.reads.take());
+            _ production! = ctx.shared.production(owner, self.reads.take());
             published = production.commit(declaration, write, rollback, after, tracked);
         } else if (!durable) {
             // 临时正文也必须在归还生产权之前校验输入，失败时不能唤醒订阅者复用过期正文。
@@ -357,7 +330,7 @@ public struct Function: Movable {
             if (!ok) { ctx.shared.finish(owner, null, after); }
             return ok;
         } else {
-            _ production! = ir.RequestProduction(manager = ctx.shared$.ref(), ticket = owner, reads = self.reads.take());
+            _ production! = ctx.shared.production(owner, self.reads.take());
             published = production.publish(declaration, after, revalidate = tracked);
         }
         guard published is .some(version) else { return false; }
@@ -442,6 +415,8 @@ public struct Dependencies: Movable {
     public list.ArrayList<ir.Symbol> queue! = list.ArrayList<ir.Symbol>();
     public map.WyHashMap<Int, Bool> seen! = map.WyHashMap<Int, Bool>();
     public Int cursor! = 0;
+    /// 已复核的语义正文只重放检查所需的库定义，不能替代求值或运行期发射所需的真实正文。
+    public map.WyHashMap<Int, list.ArrayList<ir.Symbol>> replay! = map.WyHashMap<Int, list.ArrayList<ir.Symbol>>();
     public list.ArrayList<ir.Symbol> closure! = list.ArrayList<ir.Symbol>();
     public Bool generic! = false;
     public jiang.applications.CallGraph? calls! = null;
@@ -575,6 +550,12 @@ async ir.RequestClaim observe_signature(
     return claim;
 }
 
+/// 解析版本与挂起的正文一起移交，重试前核对两者仍属于同一输入。
+struct DeferredBody: Movable, Sendable {
+    ir.RequestObservation? parsed;
+    ir.Body body;
+}
+
 /// 签名成功后，函数体因布局挂起时仍复用签名和访问分析。
 public struct Conversion: Movable, Sendable {
     public Int index;
@@ -583,7 +564,25 @@ public struct Conversion: Movable, Sendable {
     public jiang.access.Uses uses! = jiang.access.Uses();
     public ir.RequestReads reads! = ir.RequestReads();
     ir.Symbol? local_layout! = null;
+    // 挂起期间语法必须保持同一份操作身份。提交后与本次转换一起释放。
+    list.ArrayList<DeferredBody> deferred! = list.ArrayList<DeferredBody>();
     list.ArrayList<jiang.functions.FunctionFrame> saved! = list.ArrayList<jiang.functions.FunctionFrame>();
+
+    /// 预启动归还认领后，普通请求只接手同一文件版本中的语法，重新取得签名、读取和转换帧。
+    public Conversion retry(Self&! self, ir.Context& ctx, jiang.Files& input) {
+        _ fresh! = Conversion(index = self.index);
+        if (self.deferred.empty() || input.deferred(self.index) == null) { return fresh; }
+        _ item = input.ref_at(self.index);
+        _ site = item.location(item.root());
+        _ saved = self.deferred.ref_at(0);
+        _ prior = saved.body.location(saved.body.root());
+        guard site.source == prior.source && site.start == prior.start && site.source is .some(id)
+            && input.find(id) is .some(file) && file.parsed is .some(read)
+            && saved.parsed is .some(parsed) && read.same_version(parsed) && ctx.shared.current(read)
+            && ctx.sources.loaded_revision(ir.SourceId(id)) == file.revision else { return fresh; }
+        fresh.deferred = self.deferred.take();
+        return fresh;
+    }
 
     /// 挂起时只持有共享查询、输入和本任务的局部状态。转换不访问函数集合或诊断表。
     @life()
@@ -661,7 +660,8 @@ public struct Conversion: Movable, Sendable {
         Self&! self, ir.Context& ctx, jiang.Resolution& resolution, jiang.signatures.Index& requests,
         jiang.functions.FunctionPass& pass, func.Ops source, ir.Body& item, Bool only,
         Fn<async Bool, ir.Symbol> committed, Tickets& producers,
-        (ir.RequestAttempt, ir.Location)? parent = null, Bool speculative = false, Fn<Void>&? before_wait = null
+        (ir.RequestAttempt, ir.Location)? parent = null, Bool speculative = false, Fn<Void>&? before_wait = null,
+        jiang.Files&? files = null, templates.Image&? image = null
     ) {
         ir.RequestAttempt? caller = if parent is .some(owner, _) { owner } else { null };
         if (self.signature == null) {
@@ -712,6 +712,31 @@ public struct Conversion: Movable, Sendable {
         ir.RequestInput wait = { [ctx, active, speculative, before_wait] key =>
             observe_signature(ctx, key, active, speculative, before_wait)
         };
+        if image is .some(saved) && self.saved.empty() && self.deferred.empty()
+            && saved.load(ctx, requests, source, decl, item.location(item.root())) is .some(frame) {
+            for read in saved.reads.slice() { read.record(self.reads.entries$.mut_ref()); }
+            ctx.record_work(pass.syntax.function, .analysis);
+            return .ready(frame);
+        }
+        if files is .some(input) && input.deferred(self.index) is .some(span) {
+            _ loc = item.location(item.root());
+            _ file = input.find(loc.source$.some())$.some();
+            ir.Body body;
+            if self.deferred.empty() {
+                guard parser.materialize(ctx, pass.syntax, item, file.revision, span) is .some(parsed) else {
+                    return .interrupted(.failed(loc, jiang.spelling(ctx, "invalid_syntax"), null));
+                }
+                body = parsed;
+            } else {
+                _ saved = self.deferred.remove_last();
+                body = saved.body;
+            }
+            _ outcome = self.lower(ctx, resolution, requests, pass, source, decl, body$.ref(), wait$.ref());
+            if outcome$.ref() is .interrupted(.waiting(_)) {
+                self.deferred.add(DeferredBody(parsed = file.parsed, body = body));
+            }
+            return outcome;
+        }
         return self.lower(ctx, resolution, requests, pass, source, decl, item, wait$.ref());
     }
 
@@ -748,6 +773,10 @@ public Work closure_work(ir.Symbol root) {
 
 /// 同一协调域内，任务只在同步步骤独占定义。调用图在整轮任务汇合后替换。
 public struct Definitions: Movable {
+    public ir.request.Archive? archive! = null;
+    public templates.Images images! = templates.Images();
+    /// 请求导出时，签名携带同一批定义的检查摘要。
+    public map.WyHashMap<Int, digests.Hash> check_digests! = map.WyHashMap<Int, digests.Hash>();
     public jiang.applications.CallGraph calls! = jiang.applications.CallGraph();
     // 定义已通过所有权检查，调用图仍待求解。无源码变化的失败重试也要进入约束任务。
     public Bool needs_constraints! = false;
@@ -783,9 +812,10 @@ public struct Definitions: Movable {
     public isolation.Access<FunctionBatch> exclusive(Self&! self) { return self.data.exclusive(); }
 
     /// 目标首次交付时可能还没有组凭据，仍须核对已经求解的调用图。
-    public Bool current(self, ir.Context& ctx) {
-        if self.group is .some(version) { return ctx.shared.current(version); }
-        if self.calls.version is .some(read) { return ctx.shared.current(read); }
+    public Bool current(self, ir.Context& ctx, Bool deliver = false) {
+        ir.SourceManager&? files = if deliver && ctx.sources.track_paths { ctx.sources$.ref() } else { null };
+        if self.group is .some(version) { return ctx.shared.verified(version, files); }
+        if self.calls.version is .some(read) { return ctx.shared.verified(read, files); }
         return true;
     }
 
@@ -977,7 +1007,7 @@ public struct Definitions: Movable {
     ) {
         _ after! = ir.RequestNotifications();
         _ claimed! = self.access<Function?>({ [p, requests, index, remaining, ref! after] data =>
-            if (remaining > 0 && data.defer_ownership(p, requests, index, after)) {
+            if (remaining > 0 && data.defer_ownership(p, index, after)) {
                 if (remaining == 1) { data.checks.checking -= 1; }
                 return null;
             }
@@ -1132,7 +1162,6 @@ public struct Functions: Movable {
 
     // 来源证明与定义同时发布。
     ownership.initializers.Sources sources! = ownership.initializers.Sources();
-    ownership.regions.Receivers receivers! = ownership.regions.Receivers();
     InstanceReview instance_review! = .none;
     // 借用默认值需要清理插入前的正文。结构变化时保留原件，供后续新实例展开。
     map.WyHashMap<Int, ir.Body> originals! = map.WyHashMap<Int, ir.Body>();
@@ -1155,6 +1184,37 @@ public struct Functions: Movable {
         return true;
     }
 
+    /// 只有同步闭包可以和创建者一起复核。外部证明已在所有权检查结束时归入发布者。
+    public Bool reusable_check(
+        self, ir.Context& ctx, Function& item, ir.RequestObservation version, Bool demanded
+    ) {
+        if (!item.direct && !demanded) { return false; }
+        if (item.generic) { return item.independent_check(); }
+        // 普通缺省实参已有独立的签名读取。嵌套或借用的缺省仍由 needs_default_review 联合检查。
+        if (!item.closed_check() || item.has_defaults && !item.standalone) { return false; }
+        if item.constructor {
+            _ body = item.body$.ref();
+            return item.regions.empty() && ownership.initializers.independent(ctx, body.attrs(body.root())[0]);
+        }
+        if (item.regions.empty()) { return true; }
+        if (item.has_constraints || !self.shared_regions(item, version)) { return false; }
+        for key in item.regions.slice() {
+            _ child = self.items.get(key)$.some();
+            _ signature = child.body.attrs(child.body.root())[0];
+            if jiang.captures.publisher(ctx, ir.Symbol(index = key)) != item.publisher || child.evaluation != null
+                || func.is_async(ctx, signature) || !child.loans.empty() || !child.proofs.empty() { return false; }
+        }
+        return true;
+    }
+
+    /// 按需检查也要遍历嵌套入口和清理函数，不能只记录创建者可见的直接调用。
+    public Void collect_group(
+        self, convert.Context& p, jiang.symbols.Symbols& names, Function& item, list.ArrayList<ir.Symbol>&! queue
+    ) {
+        Self.collect(p, names, item, true, queue);
+        for key in item.regions.slice() { Self.collect(p, names, self.items.get(key)$.some(), true, queue); }
+    }
+
     /// 已交付的定义和未提交的候选按同一份成员表清理。单独发布的局部初值不在其中。
     Function? take_definition(Self&! self, Int key) {
         guard self.items.take(key) is .some(item) else { return null; }
@@ -1172,13 +1232,6 @@ public struct Functions: Movable {
             guard item.version is .some(version) && self.shared_regions(item, version) else { return null; }
         }
         return self.take_definition(key);
-    }
-
-    /// 等待与实际读取使用同一份结论。正在替换或复核的方法不能回退到上一次的证明。
-    ownership.regions.ReceiverProof? receiver_proof(self, ir.Symbol symbol, FunctionChecks& updates) {
-        if updates.receivers.proof(symbol) is .some(fields) { return fields; }
-        if (updates.pending_proof(symbol)) { return null; }
-        return self.receivers.proof(symbol);
     }
 
     public Void accept_check(Self&! self, Int key, ir.RequestObservation version) {
@@ -1295,29 +1348,20 @@ public struct Functions: Movable {
             && requests.symbols_view().header(symbol) is .some(header) else { return .rebuild; }
         _ body = item.body$.ref();
         _ signature = body.attrs(body.root())[0];
-        _ constructor = item.constructor;
-        ir.Value? dest = if constructor { body.argument(body.block(0), 0) } else { null };
         _ contracts! = ownership.regions.Contracts();
         contracts.record_proofs = true;
         _ local! = diagnostic.DiagnosticStore();
-        ownership.loans.Issue? pending! = null;
         if !check_sources(p, item, body, requests, local$.mut_ref(), self,
-            contracts$.mut_ref(), dest, updates$.ref(), item.positions$.ref(), delayed = pending$.mut_ref()) {
+            contracts$.mut_ref(), updates$.ref(), item.positions$.ref()) {
             // 首次借用检查先于默认值展开。省略实参的调用也可在这里报告独立错误。
             if !p.resolution.with_declarations<Bool>({ [symbol] data => data.defaults.replaceable(symbol) })
                 || header.input < 0 || local.len() != 1 { return .rebuild; }
             updates.failure = local.take();
             return .failed;
         }
-        // 依赖具体数组长度的诊断须留到绑定实例后裁决。
-        if (pending != null) { return .rebuild; }
-        if (constructor) {
+        if (item.constructor) {
             updates.sources.publish(p.ctx$.ref(), signature, contracts$.ref());
             if (!self.sources.agrees(updates.sources$.ref(), symbol)
-                && !updates.propagate(p, self, symbol)) { return .rebuild; }
-        } else if self.receivers.ready(symbol) {
-            updates.receivers.publish(symbol, contracts.proof(signature));
-            if (!self.receivers.agrees(updates.receivers$.ref(), symbol)
                 && !updates.propagate(p, self, symbol)) { return .rebuild; }
         }
         updates.rechecked.add(symbol);
@@ -1354,7 +1398,7 @@ public struct Functions: Movable {
         Int cursor! = updates.pending.len();
         for edit in edits {
             _ symbol = edit.symbol;
-            if (!self.sources.ready(symbol) && !self.receivers.ready(symbol)) { continue; }
+            if (!self.sources.ready(symbol)) { continue; }
             _ change = updates.previous.get(symbol.index)$.some().change;
             if (change == .stable) { continue; }
             if (!self.readers(p, updates, symbol, change == .proof, true)) { return false; }
@@ -1362,7 +1406,7 @@ public struct Functions: Movable {
         while cursor < updates.pending.len() {
             _ symbol = ir.Symbol(index = self.order.get(updates.pending.get(cursor)));
             cursor += 1;
-            if (!self.sources.ready(symbol) && !self.receivers.ready(symbol)) { continue; }
+            if (!self.sources.ready(symbol)) { continue; }
             if (!self.readers(p, updates, symbol, false, true)) { return false; }
         }
         return true;
@@ -1425,7 +1469,7 @@ public struct Functions: Movable {
         _ facts = item.facts.clone();
         return Function(body = item.body.clone_with(ctx, empty[..]), generic = item.generic, facts = facts,
             declaration = item.declaration, publisher = item.publisher,
-            evaluation = item.evaluation, callback = item.callback, nested = item.nested, storage = item.storage,
+            evaluation = item.evaluation, nested = item.nested, storage = item.storage,
             direct = item.direct,
             constructor = item.constructor, explicit_lifetime = item.explicit_lifetime);
     }
@@ -1576,6 +1620,22 @@ public struct Functions: Movable {
 
     Function&? at(self, Int index) { return self.items.get(self.order.get(index)); }
 
+    /// 同一凭据交付的局部函数也属于正文。临时或已撤回的区域不能进入导出结果。
+    public Bool visit_published(
+        self, ir.RequestManager& shared, ir.Symbol symbol, ir.RequestObservation read, Fn<Void, ir.Body&> visit
+    ) {
+        guard self.published_function(shared, symbol) is .some(item)
+            && item.version is .some(version) && read.same_version(version)
+            && self.shared_regions(item, version) else { return false; }
+        visit(item.body$.ref());
+        for key in item.regions.slice() { visit(self.items.get(key)$.some().body$.ref()); }
+        return true;
+    }
+
+    public ownership.regions.Source[]&? sources_of(self, ir.Symbol symbol) {
+        return self.sources.published(symbol);
+    }
+
     public Function&? published_function(self, ir.RequestManager& shared, ir.Symbol symbol) {
         guard self.loaded.has(symbol.index) && self.items.get(symbol.index) is .some(item)
             && item.current(shared) else { return null; }
@@ -1638,6 +1698,12 @@ public struct Functions: Movable {
                 path.cursor += 1;
                 continue;
             }
+            if !found && !path.replay.empty() && path.replay.get(symbol.index) is .some(edges) {
+                path.seen.set(symbol.index, true);
+                path.cursor += 1;
+                for edge in edges.slice() { queue.add(edge); }
+                continue;
+            }
             if (!found && (symbol == target || !self.known(symbol, root != null))) { return symbol; }
             // 求值不能跟随过期正文中的旧调用边。验证或替换成功后从当前游标继续。
             if root != null && self.items.get(symbol.index) is .some(item) && item.version is .some(version)
@@ -1652,7 +1718,7 @@ public struct Functions: Movable {
         return null;
     }
 
-    Void collect(
+    public Void collect(
         convert.Context& p, jiang.symbols.Symbols& names, Function& item, Bool calls, list.ArrayList<ir.Symbol>&! queue
     ) {
         for decl in item.facts.defaults.slice() { queue.add(parametric.owner(p.ctx$.ref(), decl)$.some()); }
@@ -1696,10 +1762,13 @@ public struct Functions: Movable {
             }
             if (kind != p.constant_ref && kind != p.source.call && kind != p.construct
                 && kind != p.source.address_of) { continue; }
-            _ symbol = func.symbol(p.ctx$.ref(), body.attrs(op)[0])$.some();
-            if kind != p.constant_ref && parametric.Application.from_symbol(p.ctx$.ref(), symbol) is .some(app) {
-                jiang.applications.initializers(p.ctx$.ref(), app, queue);
+            _ ctx = p.ctx$.ref();
+            _ signature = body.attrs(op)[0];
+            _ symbol = func.symbol(ctx, signature)$.some();
+            if kind != p.constant_ref && parametric.Application.from_symbol(ctx, symbol) is .some(app) {
+                jiang.applications.initializers(ctx, app, queue);
                 queue.add(symbol);
+                if (calls) { cleanup.parameters(ctx, names, signature, queue); }
             } else if (calls || kind == p.constant_ref) { queue.add(symbol); }
         }
     }
@@ -1741,7 +1810,7 @@ struct Previous: Movable {
 
     /// 当前证明的依赖已由所有权队列核对。公开结论相同仍须按实际读取重新发布正文。
     DependencyChange compare(
-        self, convert.Context& p, jiang.signatures.Index& requests, Function& item,
+        self, convert.Context& p, Function& item,
         ir.Symbol symbol, Functions& before, FunctionChecks& updates
     ) {
         if (!item.direct || !before.owns_definition(symbol, item)) { return .unknown; }
@@ -1750,19 +1819,13 @@ struct Previous: Movable {
             _ key = p.resolution.ops.signature_key(p.ctx$.ref(), symbol);
             if (!self.expired || p.ctx.shared.completed(key) != signature) { return .unknown; }
             // 改变证明提供者的类型时，旧证明的读取者仍需联合求解。
-            if (item.constructor || requests.proof_definition(p.ctx$.ref(), self.signature) != null
-                || requests.proof_definition(p.ctx$.ref(), signature) != null) { return .unknown; }
+            if (item.constructor) { return .unknown; }
             return .reads;
         }
-        _ receiver = requests.proof_definition(p.ctx$.ref(), self.signature);
         // 正文读取过期不代表公开证明变化。同一签名仍可逐项比较新旧来源。
         if (item.constructor) {
             if (!before.sources.ready(symbol) || !updates.sources.ready(symbol)) { return .unknown; }
             if (!before.sources.agrees(updates.sources$.ref(), symbol)) { return .proof; }
-        }
-        if receiver is .some(method) {
-            if (!before.receivers.ready(method) || !updates.receivers.ready(method)) { return .unknown; }
-            if (!before.receivers.agrees(updates.receivers$.ref(), method)) { return .proof; }
         }
         return if self.expired { .reads } else { .stable };
     }
@@ -1801,7 +1864,6 @@ struct FunctionChecks: Movable {
     // 依赖遍历先于声明清单接管的替换项，随本批一起接受或撤回。
     list.ArrayList<Edit> requested! = list.ArrayList<Edit>();
     ownership.initializers.Sources sources! = ownership.initializers.Sources();
-    ownership.regions.Receivers receivers! = ownership.regions.Receivers();
 
     // 未改正文只在上游公开证明改变时复核。检查结束前，下游不能使用上一轮的间接证明。
     map.WyHashMap<Int, Bool> reviewing! = map.WyHashMap<Int, Bool>();
@@ -1816,13 +1878,12 @@ struct FunctionChecks: Movable {
         return self.reviewing.empty() || results.readers(p, self, symbol, true, false);
     }
 
-    // 只有等待构造器来源的边携带构造位置。方法回边可以按公开契约检查。
+    // 只有等待构造器来源的边携带构造位置。
     map.WyHashMap<Int, (Int, ir.Location?)> waiting! = map.WyHashMap<Int, (Int, ir.Location?)>();
     // 只有挂起的成员阻塞发布者。检查完成时移交证明并唤醒等待者。
     sets.HashSet<Int> pending_regions! = sets.HashSet<Int>();
     sets.HashSet<Int> deferred_calls! = sets.HashSet<Int>();
     list.ArrayList<Int> pending! = list.ArrayList<Int>();
-    map.WyHashMap<Int, Bool> methods! = map.WyHashMap<Int, Bool>();
     map.WyHashMap<Int, Bool> constructors! = map.WyHashMap<Int, Bool>();
     ir.Worklist work! = ir.Worklist();
     // 需要联合复核的定义先合并默认值边，约束和调用点保留各自的来源。
@@ -1833,17 +1894,6 @@ struct FunctionChecks: Movable {
     /// 正在替换或复核的提供者只能使用本轮结论，旧证明只用于比较。
     Bool pending_proof(self, ir.Symbol symbol) {
         return self.previous.has(symbol.index) || self.reviewing.has(symbol.index);
-    }
-
-    Bool recursive(self, ir.Symbol owner, ir.Symbol callee) {
-        Int next! = callee.index;
-        // 只有回到当前方法才可使用公开契约。通向其他环的调用仍需等待。
-        for Int i in 0..self.waiting.len() + 1 {
-            if (next == owner.index) { return true; }
-            guard self.waiting.get(next) is .some(target) else { return false; }
-            next = target$.get()[0];
-        }
-        return false;
     }
 
     Void wait_for(Self&! self, Int task, ir.Symbol owner, ir.Symbol target, ir.Location? site = null) {
@@ -2025,10 +2075,9 @@ struct Review: Movable {
         jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics
     ) {
         _ contracts! = ownership.regions.Contracts();
-        ir.Value? dest = if item.constructor { self.body.argument(self.body.block(0), 0) } else { null };
         _ positions = if self.bound { item.positions$.ref() } else { self.positions$.ref() };
         return check_sources(p, item, self.body$.ref(), requests, diagnostics, batch.results$.ref(),
-            contracts$.mut_ref(), dest, batch.checks$.ref(), positions, self.bound);
+            contracts$.mut_ref(), batch.checks$.ref(), positions, if self.bound { item.loans$.ref() } else { null });
     }
 
     async Bool check(
@@ -2039,12 +2088,9 @@ struct Review: Movable {
         _ contracts! = ownership.regions.Contracts();
         if (!prepare_sources(p, item, body, requests, diagnostics, batch.results$.ref(),
             contracts$.mut_ref(), batch.checks$.ref())) { return false; }
-        contracts.captures.callback = item.callback;
-        _ receiver = requests.receiver_definition(p.ctx$.ref(), body.attrs(body.root())[0]) != null;
-        ir.Value? dest = if item.constructor { body.argument(body.block(0), 0) } else { null };
         _ positions = if self.bound { item.positions$.ref() } else { self.positions$.ref() };
         _ result = analyze_loans(p.ctx$.ref(), body, p.loan_ops(), requests, item.facts$.ref(), positions,
-            contracts, dest, receiver, item.generic, item.loans$.ref(), self.bound);
+            contracts, item.constructor, item.generic, item.loans$.ref(), self.bound);
         if result.issue is .some(issue) { return report_loan(diagnostics, issue, item.explicit_lifetime); }
         return true;
     }
@@ -2052,6 +2098,7 @@ struct Review: Movable {
 
 /// 函数结果与检查工作区共用同一协调域，只有结果跨轮保留。
 public struct FunctionBatch: Movable {
+    public list.ArrayList<(Int, ir.RequestObservation)> requirements! = list.ArrayList<(Int, ir.RequestObservation)>();
     public Functions results!;
     FunctionChecks checks! = FunctionChecks();
     UInt64 next_load! = 0;
@@ -2122,7 +2169,7 @@ public struct FunctionBatch: Movable {
             _ key = edit.symbol.index;
             _ symbol = ir.Symbol(index = key);
             guard self.checks.previous.get(key) is .some(old)
-                && !self.results.sources.ready(symbol) && !self.results.receivers.ready(symbol)
+                && !self.results.sources.ready(symbol)
                 else { return false; }
             for read in old.inputs.slice() {
                 if (p.resolution.ops.proof_symbol(p.ctx$.ref(), read.key()) != null) { return false; }
@@ -2329,9 +2376,7 @@ public struct FunctionBatch: Movable {
         }
         for symbol in self.checks.changed.slice() {
             changed.add(p.resolution.ops.proof_key(p.ctx$.ref(), symbol));
-            if (self.results.sources.ready(symbol)) {
-                self.results.sources.replace(self.checks.sources$.mut_ref(), symbol);
-            } else { self.results.receivers.replace(self.checks.receivers$.mut_ref(), symbol); }
+            self.results.sources.replace(self.checks.sources$.mut_ref(), symbol);
         }
         for edit in edits {
             _ key = edit.symbol.index;
@@ -2369,7 +2414,6 @@ public struct FunctionBatch: Movable {
             self.results.items.clear();
             self.results.unselected.clear();
             self.results.sources = ownership.initializers.Sources();
-            self.results.receivers = ownership.regions.Receivers();
         }
         self.checks = FunctionChecks();
         return true;
@@ -2561,8 +2605,7 @@ public struct FunctionBatch: Movable {
         _ standalone = !borrowed_default && !frame.state.pending.needs_default_review();
         if (self.replacing() && slot == null) {
             // 首次按需装入只追加独立定义。联合默认值和公开证明需要旧槽参与比较和回滚。
-            if direct || !standalone || decl.method.initializes()
-                || requests.proof_definition(p.ctx$.ref(), decl.signature) != null {
+            if direct || !standalone || decl.method.initializes() {
                 return Commit(status = .rebuild);
             }
             self.results.reorder = true;
@@ -2587,6 +2630,9 @@ public struct FunctionBatch: Movable {
             declaration = symbol, publisher = symbol, facts = facts,
             constructor = decl.method.initializes(), direct = direct,
             borrowed_default = borrowed_default, has_defaults = defaults, has_constraints = constraints,
+            applications = if constraints {
+                Function.direct_applications(p.ctx$.ref(), frame.state.pending$.ref(), decl.generic != null)
+            } else { -1 },
             standalone = standalone,
             storage = if decl.method.evaluation == jiang.Evaluation.storage { decl.method.writable_storage }
                 else { null },
@@ -2609,7 +2655,7 @@ public struct FunctionBatch: Movable {
             if (count == 0) { return self.check_range(index, index + 1); }
             return self.check_range(first, self.results.len(), reserved = index);
         }
-        self.enqueue(p, requests, function);
+        self.enqueue(p, function);
         return self.check_range(first, self.results.len());
     }
 
@@ -2641,10 +2687,10 @@ public struct FunctionBatch: Movable {
             _ nested = Function(body = region.body$.move(), generic = generic, facts = facts,
                 declaration = declaration, publisher = publisher,
                 evaluation = if region.initializer { signature } else { null },
-                callback = task.callbacks.has(key), nested = generic || region.initializer,
+                nested = generic || region.initializer,
                 constructor = false, explicit_lifetime = !region.initializer,
                 direct = direct);
-            self.enqueue(p, requests, nested);
+            self.enqueue(p, nested);
         }
     }
 
@@ -2689,26 +2735,8 @@ public struct FunctionBatch: Movable {
         });
     }
 
-    ir.Symbol? receiver_dependency(
-        self, convert.Context& p, jiang.signatures.Index& requests, ir.Body& body, ir.Symbol owner
-    ) {
-        for Int i in 1..body.operation_count() {
-            _ op = body.operation(i);
-            if (p.ctx.prototype(body.name(op)) != p.source.call) { continue; }
-            guard requests.proof_definition(p.ctx$.ref(), body.attrs(op)[0]) is .some(symbol) else { continue; }
-            if (self.results.receiver_proof(symbol, self.checks$.ref()) == null
-                && !self.checks.recursive(owner, symbol)) {
-                return symbol;
-            }
-        }
-        return null;
-    }
-
-    Void enqueue(Self&! self, convert.Context& p, jiang.signatures.Index& requests, Function function) {
+    Void enqueue(Self&! self, convert.Context& p, Function function) {
         _ symbol = func.symbol(p.ctx$.ref(), function.body.attrs(function.body.root())[0])$.some();
-        if (requests.proof_definition(p.ctx$.ref(), function.body.attrs(function.body.root())[0]) != null) {
-            self.checks.methods.set(symbol.index, true);
-        }
         self.results.order.add(symbol.index);
         self.results.items.set(symbol.index, function);
     }
@@ -2732,13 +2760,12 @@ public struct FunctionBatch: Movable {
     }
 
     Bool defer_ownership(
-        Self&! self, convert.Context& p, jiang.signatures.Index& requests, Int index,
+        Self&! self, convert.Context& p, Int index,
         ir.RequestNotifications&! after
     ) {
         _ item = self.results.at(index)$.some();
         _ symbol = self.results.symbol_at(index);
         if (self.constructor_dependency(p, item.body$.ref()) == null
-            && self.receiver_dependency(p, requests, item.body$.ref(), symbol) == null
             && self.region_dependency(p, item) == null) { return false; }
         // 等待队列持有正文，释放请求生产权。就绪后仍从原槽恢复。
         _ key = symbol.index;
@@ -2771,14 +2798,6 @@ public struct FunctionBatch: Movable {
             owner.proofs.append_all(item.proofs.take());
         }
         if (body.block_count() != 0) {
-            if requests.proof_definition(p.ctx$.ref(), signature) is .some(method) {
-                if (self.replacing()) {
-                    self.checks.receivers.publish(method, contracts.proof(signature));
-                } else {
-                    self.results.receivers.publish(method, contracts.proof(signature));
-                }
-                self.checks.work.wake(UInt64(method.index) * 2);
-            }
             if (item.constructor) {
                 _ source = if self.replacing() {
                     self.checks.sources.publish(p.ctx$.ref(), signature, contracts)
@@ -2794,7 +2813,7 @@ public struct FunctionBatch: Movable {
         }
         if self.checks.previous.get(symbol.index) is .some(prior) {
             if (!self.results.reorder && !prior.same_order(p, requests, item$.ref())) { self.results.reorder = true; }
-            _ change = prior.compare(p, requests, item$.ref(), symbol, self.results$.ref(), self.checks$.ref());
+            _ change = prior.compare(p, item$.ref(), symbol, self.results$.ref(), self.checks$.ref());
             self.checks.previous.get_mut(symbol.index)$.some().change = change;
             if (change == .proof && !self.checks.propagate(p, self.results$.ref(), symbol)) { return false; }
         }
@@ -3036,7 +3055,7 @@ public struct FunctionBatch: Movable {
         return self.checks.previous.has(symbol.index) || self.results.loaded.has(symbol.index);
     }
 
-    // 偶数键等待构造器或方法的借用来源，奇数键等待常量。
+    // 偶数键等待构造器来源或局部区域，奇数键等待常量。
     public Void published(Self&! self, ir.Symbol symbol) {
         self.checks.work.wake(UInt64(symbol.index) * 2 + 1);
     }
@@ -3055,11 +3074,6 @@ public struct FunctionBatch: Movable {
                 if (!self.replacing() && !self.checks.constructors.has(dep.symbol.index)) {
                     return .load(dep.symbol, task);
                 }
-                continue;
-            }
-            if self.receiver_dependency(p, requests, item.body$.ref(), symbol) is .some(method) {
-                self.checks.wait_for(task, symbol, method);
-                if (!self.replacing() && !self.checks.methods.has(method.index)) { return .load(method, task); }
                 continue;
             }
             if self.region_dependency(p, item) is .some(entry) {

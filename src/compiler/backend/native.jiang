@@ -1,12 +1,16 @@
 #doc(module)
     由同一目标生成对象和链接命令。编译只消费 LLVM 与代码生成选项，链接按原顺序追加用户输入。
 #end
+alias apple = import "./darwin_link.jiang";
+alias io = import "../system/io.jiang";
 alias domains = import "../support/domains.jiang";
 alias link_plan = import "./link_plan.jiang";
 alias fs = import "../system/fs.jiang";
 alias process = import "../system/process.jiang";
 alias target = import "../system/target.jiang";
 alias sdk = import "../build/sdk.jiang";
+alias fields = import "../support/fields.jiang";
+alias manifest = import "./manifest.jiang";
 alias cache = import "./object_cache.jiang";
 alias string = import "../support/string.jiang";
 alias list = import "../support/list.jiang";
@@ -29,13 +33,23 @@ Void compile_flags(list.ArrayList<UInt8[]&>&! args, Bool release, target.BuildOu
     args.add("-Wno-override-module");
 }
 
-Bool object(UInt8[]& driver, UInt8[]& input, UInt8[]& dest, UInt8[]&[]& flags) {
+Bool object(
+    UInt8[]& driver, UInt8[]& input, UInt8[]& dest, UInt8[]&[]& flags, Atomic<Int>&? diagnostics = null
+) {
     _ args! = list.ArrayList<UInt8[]&>();
     for flag in flags { args.add(flag); }
     args.add("-o");
     args.add(dest);
     args.add(input);
-    return process.run(driver, args$.ref()).ok() && fs.file_exists(dest);
+    guard diagnostics is .some(seen) else { return process.run(driver, args$.ref()).ok() && fs.file_exists(dest); }
+    _ options! = process.RunOptions();
+    options.stderr = .pipe;
+    _ result = process.run(driver, args$.ref(), options$.ref());
+    if (result.stderr.length > 0) {
+        seen.set(1, .relaxed);
+        io.stderr().write_all(result.stderr);
+    }
+    return result.ok() && fs.file_exists(dest);
 }
 
 /// 目标参数只复制一次。各工作域借用同一组不可变字节，不跨域传递借用切片数组。
@@ -51,7 +65,8 @@ list.ArrayList<list.ArrayList<UInt8>> shared_flags(UInt8[]&[]& arguments) {
 
 /// 每个执行名额只持有一个 clang 进程。缓存命中的文件不进入工作队列。
 async [domains.worker] Bool drain(
-    UInt8[]& driver, UInt8[]& directory, list.ArrayList<UInt8>[]& flags, Int[]& pending, Atomic<Int>& next
+    UInt8[]& driver, UInt8[]& directory, list.ArrayList<UInt8>[]& flags, Int[]& pending,
+    Atomic<Int>& diagnostics, Atomic<Int>& next
 ) {
     _ args! = list.ArrayList<UInt8[]&>();
     for ref flag in flags { args.add(flag.slice()); }
@@ -63,32 +78,34 @@ async [domains.worker] Bool drain(
         }
         _ input = unit_path(directory, pending[i], ".ll");
         _ dest = unit_path(directory, pending[i], ".o");
-        if (!object(driver, input.bytes(), dest.bytes(), args.slice())) { return false; }
+        if (!object(driver, input.bytes(), dest.bytes(), args.slice(),
+            if diagnostics.get(.relaxed) < 0 { null } else { diagnostics })) { return false; }
         i = next.get(.relaxed);
     }
     return true;
 }
 
 async Bool workers(
-    UInt8[]& driver, UInt8[]& directory, list.ArrayList<UInt8>[]& flags, Int[]& pending, Atomic<Int>& next, Int count
+    UInt8[]& driver, UInt8[]& directory, list.ArrayList<UInt8>[]& flags, Int[]& pending,
+    Atomic<Int>& diagnostics, Atomic<Int>& next, Int count
 ) {
-    if (count <= 1) { return drain(driver, directory, flags, pending, next); }
-    Task<Bool> child = Task(domain = domains.worker) { [driver, directory, flags, pending, next] =>
-        drain(driver, directory, flags, pending, next)
+    if (count <= 1) { return drain(driver, directory, flags, pending, diagnostics, next); }
+    Task<Bool> child = Task(domain = domains.worker) { [driver, directory, flags, pending, diagnostics, next] =>
+        drain(driver, directory, flags, pending, diagnostics, next)
     };
-    _ ok = workers(driver, directory, flags, pending, next, count - 1);
+    _ ok = workers(driver, directory, flags, pending, diagnostics, next, count - 1);
     return child.await() && ok;
 }
 
-public async Bool compile(
+public async Bool? compile(
     UInt8[]& output, UInt8[]& llvm, UInt8[]& driver, target.TargetInfo& machine,
     target.BuildOutputKind kind, Bool release, Bool unaligned, cache.Cache&! objects,
-    Int[]& ends, Int header, list.ArrayList<UInt8[]&>&? extra = null, UInt8[]&? install_name = null
+    Int[]& ends, Int header, list.ArrayList<UInt8[]&>&? extra, UInt8[]&? install_name,
+    UInt8[]&? sdkroot, UInt8[]& final_path, manifest.Previous? previous
 ) {
     guard process.temporary_directory() is .some(dir) else { return false; }
     defer fs.remove_tree(dir.bytes());
     _ object_only = kind == .object_file;
-    _ sdkroot = sdk.sdkroot_for_target(machine);
     _ wasi = machine.provider == .wasi && !object_only;
     _ sysroot = if wasi { sdk.wasi_sysroot_path() } else { std.Path("") };
     _ common! = list.ArrayList<UInt8[]&>();
@@ -110,6 +127,10 @@ public async Bool compile(
     for arg in common.slice() { args.add(arg); }
     compile_flags(args$.mut_ref(), release, kind);
     _ plan! = link_plan.LinkPlan();
+    if objects.build.resumed && previous is .some(old) {
+        return link(output, driver, machine, kind, old.unaligned, common.slice(), plan$.mut_ref(), extra,
+            install_name, objects, final_path, previous, dir.bytes());
+    }
     _ pending! = list.ArrayList<Int>();
     Int start! = header;
     for Int i in 0..ends.length {
@@ -118,40 +139,56 @@ public async Bool compile(
         plan.add(.user_object, dest);
         _ end = header + ends[i];
         _ module! = std.StringBuilder();
-        if (header > 0) {
+        if (header > 0 && end > start) {
             module.append(llvm[..header]);
             module.append(llvm[start..end]);
         }
         _ bytes = if header > 0 { module.slice() } else { llvm[start..end] };
         start = end;
         if (objects.restore(bytes, machine, kind, driver, args$.ref(), dest)) { continue; }
+        if (bytes.length == 0) { return false; }
         _ input = unit_path(dir.bytes(), i, ".ll");
         if (!fs.write_all(input.bytes(), bytes)) { return false; }
         pending.add(i);
     }
     if (!pending.empty()) {
+        // -1 沿用继承的 stderr，0 表示监测中，任一工作域收到诊断即置 1。
+        _ seen = Atomic<Int>(if objects.trusted { 0 } else { -1 });
+        Atomic<Int>&? diagnostics = if objects.trusted { seen$.ref() } else { null };
         if (object_only || pending.len() == 1) {
             _ i = pending.get(0);
             _ input = unit_path(dir.bytes(), i, ".ll");
-            if (!object(driver, input.bytes(), plan.input_at(i).path.bytes(), args.slice())) { return false; }
+            if (!object(driver, input.bytes(), plan.input_at(i).path.bytes(), args.slice(), diagnostics)) {
+                return false;
+            }
         } else {
             _ next = Atomic<Int>(0);
             _ limit = Int(domains.worker_limit());
             _ count = if pending.len() < limit { pending.len() } else { limit };
             _ flags = shared_flags(args.slice());
-            if (!workers(driver, dir.bytes(), flags.slice(), pending.slice(), next$.ref(), count)) { return false; }
+            if (!workers(driver, dir.bytes(), flags.slice(), pending.slice(), seen$.ref(), next$.ref(), count)) {
+                return false;
+            }
         }
-        for i in pending.slice() { objects.stage(i, plan.input_at(i).path.bytes()); }
+        // 尚无诊断重放。带诊断的对象不写入缓存，下一次仍由真实驱动报告。
+        if (seen.get(.relaxed) <= 0) {
+            for i in pending.slice() { objects.stage(i, plan.input_at(i).path.bytes()); }
+        } else { objects.build.enabled = false; }
     }
     if (object_only) { return true; }
-    return link(output, driver, machine, kind, unaligned, common.slice(), plan$.ref(), extra, install_name);
+    objects.record_objects();
+    return link(output, driver, machine, kind, unaligned, common.slice(), plan$.mut_ref(), extra, install_name,
+        objects, final_path, previous, dir.bytes());
 }
 
-Bool link(
+/// 只有对象缺失或损坏才返回空，让调用方回到正常编译。实际链接失败不得重试或发布。
+Bool? link(
     UInt8[]& output, UInt8[]& driver, target.TargetInfo& machine, target.BuildOutputKind kind,
-    Bool unaligned, UInt8[]&[]& common, link_plan.LinkPlan& plan, list.ArrayList<UInt8[]&>&? extra,
-    UInt8[]&? install_name
+    Bool unaligned, UInt8[]&[]& common, link_plan.LinkPlan&! plan, list.ArrayList<UInt8[]&>&? extra,
+    UInt8[]&? install_name, cache.Cache&! objects, UInt8[]& final_path,
+    manifest.Previous? previous, UInt8[]& directory
 ) {
+    _ deps = std.path.join(directory, "dependencies");
     _ link! = process.ArgumentList();
     for arg in common { link.append(arg); }
     if (target.is_linux_no_libc(machine)) {
@@ -170,14 +207,70 @@ Bool link(
     }
     // Mach-O 链式修复要求指针对齐。紧凑静态数据需要传统的重定位编码。
     if (machine.os == .macos && unaligned) { link.append("-Wl,-no_fixup_chains"); }
+    // 临时输出与对象路径由清单中的最终路径及有序对象替代。保留所有重复的用户参数。
+    Bool trace! = objects.trusted && objects.build.enabled;
+    if (objects.build.enabled) {
+        _ flags! = fields.Fields();
+        link.each({ [ref! flags] arg => flags.text(arg); });
+        objects.build.unaligned = unaligned;
+        objects.build.link.text(final_path);
+        objects.build.link.add(objects.build.command.finish());
+        objects.build.link.text(objects.linker.slice());
+        objects.build.link.text(flags.slice());
+        _ count = if objects.build.resumed && previous is .some(old) { old.count() } else { plan.len() };
+        objects.build.link.number(UInt64(count));
+        if extra is .some(items) {
+            for arg in items.slice() {
+                objects.build.link.text(arg);
+                if (trace && !apple.supported(arg)) { trace = false; }
+            }
+        }
+    }
+    if previous is .some(old) {
+        if trace && reusable(objects.build$.ref(), old, final_path, kind) {
+            return true;
+        }
+        if (objects.build.resumed) {
+            for Int i in 0..old.count() {
+                _ obj = unit_path(directory, i, ".o");
+                if (!objects.resume(old, i, obj.bytes())) { return null; }
+                plan.add(.user_object, obj.bytes());
+            }
+            objects.build.reused = old.count();
+        }
+    }
+    if (trace) {
+        link.append("-Xlinker");
+        link.append("-dependency_info");
+        link.append("-Xlinker");
+        link.append(deps.bytes());
+    }
     link.append("-o");
     link.append(output);
     plan.append_to(link$.mut_ref());
     if extra is .some(items) {
         for value in items.slice() { link.append(value); }
     }
-    _ inherit = process.RunOptions();
-    return process.run(driver, link$.ref(), inherit$.ref()).ok();
+    objects.build.linked = true;
+    _ options! = process.RunOptions();
+    if (trace) { options.stderr = .pipe; }
+    _ result = process.run(driver, link$.ref(), options$.ref());
+    if (result.stderr.length > 0) { io.stderr().write_all(result.stderr); }
+    if (!result.ok()) { return false; }
+    if trace && result.stderr.length == 0 && fs.read_all(deps.bytes()) is .some(bytes) {
+        if (!apple.collect(objects.build.dependencies$.mut_ref(), bytes[..], plan, output)) {
+            objects.build.dependencies = fields.Fields();
+        }
+    }
+    return true;
+}
+
+/// 相同的对象字节可以来自不同的 LLVM 键。跳过链接不依赖本轮是否重编过对象。
+Bool reusable(manifest.Build& record, manifest.Previous old, UInt8[]& path, target.BuildOutputKind kind) {
+    if (!string.equal(old.link, record.link.slice()) || !record.resumed && !old.same_objects(record.objects.slice())
+        || kind == .executable && !fs.executable(path)) { return false; }
+    _ real = try fs.canonical_path(path) catch { return false; };
+    return string.equal(real[..], path) && manifest.file_hash(path) == old.output && apple.current(old.dependencies);
 }
 
 /// 语言扩展在编译器进程中加载，始终针对宿主。
@@ -206,5 +299,7 @@ public Bool host(
     if (object_only) { return true; }
     _ plan! = link_plan.LinkPlan();
     plan.add(.user_object, dest);
-    return link(output, driver, machine$.ref(), kind, unaligned_relocations, common.slice(), plan$.ref(), null, null);
+    _ objects! = cache.Cache();
+    return link(output, driver, machine$.ref(), kind, unaligned_relocations, common.slice(), plan$.mut_ref(), null,
+        null, objects$.mut_ref(), output, null, dir.bytes()) == true;
 }

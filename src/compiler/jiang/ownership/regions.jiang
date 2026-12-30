@@ -24,15 +24,12 @@ public struct Slot: Copyable, Equatable, Sendable {
     public Int parameter;
     public Int leaf;
 
-    /// 动态视图把接收者及其内部借用统一保存在位置零，其他参数保留全部字段。
-    Slot projected(self, Bool erase_receiver, Int offset) {
-        if (erase_receiver && self.parameter == 0) { return Slot(parameter = 0, leaf = 0); }
+    Slot shifted(self, Int offset) {
         return Slot(parameter = self.parameter + offset, leaf = self.leaf);
     }
 
     ir.Attribute path(self, ir.Context& ctx, ir.DialectId d) {
-        ir.Parameter[2] args = [.integer(self.parameter), .integer(self.leaf)];
-        return ctx.attribute(d, "param", args[..]);
+        return lifetime.path(ctx, d, self.parameter, self.leaf);
     }
 
     public Bool equal(Slot& a, Slot& b) { return a.parameter == b.parameter && a.leaf == b.leaf; }
@@ -58,55 +55,8 @@ public struct Source: Copyable, Sendable {
     public Int output;
 }
 
-/// 返回来源与被清空的位置都由具体方法证明。位置列表驻留在当前 IR 上下文中。
-public struct ReceiverProof: Copyable, Sendable {
-    public Bool fields = false;
-    public ir.Attribute? cleared = null;
-    public ir.Attribute? forwarded = null;
-}
-
-/// 只发布已经通过所有权检查的方法结论。递归回边仍使用公开契约。
-public struct Receivers: Movable {
-    map.WyHashMap<Int, ReceiverProof> results! = map.WyHashMap<Int, ReceiverProof>();
-
-    public Bool empty(self) { return self.results.empty(); }
-
-    public Bool ready(self, ir.Symbol symbol) { return self.results.has(symbol.index); }
-
-    public Void replace(Self&! self, Self&! updates, ir.Symbol symbol) {
-        self.results.set(symbol.index, updates.results.take(symbol.index)$.some());
-    }
-
-    public Bool agrees(self, Self& other, ir.Symbol symbol) {
-        guard self.results.get(symbol.index) is .some(before) && other.results.get(symbol.index) is .some(after)
-            else { return false; }
-        return before.fields == after.fields && before.cleared == after.cleared
-            && before.forwarded == after.forwarded;
-    }
-
-    public Void publish(Self&! self, ir.Symbol symbol, ReceiverProof proof) {
-        self.results.set(symbol.index, proof);
-    }
-
-    public ReceiverProof? proof(self, ir.Symbol symbol) {
-        guard self.results.get(symbol.index) is .some(proved) else { return null; }
-        return proved$.get();
-    }
-}
-
-/// 闭包字段相对环境编号。写回调用的区域约束随来源转交给外层检查。
-public struct CaptureWrite: Copyable, Sendable {
-    public Int field;
-    public Int leaf;
-    public Int parameter;
-    public Int input;
-    public Bool constrained;
-}
-
 /// 栈闭包保存具体环境中的返回来源。位置零是环境自身，不能作为捕获借用传出。
 public struct Captures: Movable, Sendable {
-    public Bool callback! = false;
-    public list.ArrayList<CaptureWrite> writes! = list.ArrayList<CaptureWrite>();
     public (ir.Type, ir.Type)? types! = null;
     public list.ArrayList<Int> released! = list.ArrayList<Int>();
     public list.ArrayList<(Int, Int)> returns! = list.ArrayList<(Int, Int)>();
@@ -130,8 +80,6 @@ public struct Contracts: Movable, Sendable {
     public map.WyHashMap<Int, Int> forwarded_slot! = map.WyHashMap<Int, Int>();
     public map.WyHashMap<Int, Bool> task_results! = map.WyHashMap<Int, Bool>();
     public Captures captures! = Captures();
-    public list.ArrayList<(ir.Operation, ir.Value, Int, CaptureWrite)> writes! =
-        list.ArrayList<(ir.Operation, ir.Value, Int, CaptureWrite)>();
     public list.ArrayList<(ir.Value, Int, ir.Value, Int)> forwarded_loans! =
         list.ArrayList<(ir.Value, Int, ir.Value, Int)>();
     public Bool record_proofs! = false;
@@ -146,27 +94,13 @@ public struct Contracts: Movable, Sendable {
     public list.ArrayList<Relation> relations!;
     public list.ArrayList<Source> sources!;
     public list.ArrayList<Bound> bounds!;
-    // 不同方法可以共享同一份契约。具体函数体的证明只能按签名身份查询。
-    map.WyHashMap<ir.Attribute, ReceiverProof> methods! = map.WyHashMap<ir.Attribute, ReceiverProof>();
-
-    public ReceiverProof proof(self, ir.Attribute signature) {
-        if self.methods.get(signature) is .some(value) { return value$.get(); }
-        return ReceiverProof();
-    }
-
-    public Void record_method(Self&! self, ir.Attribute signature, ReceiverProof proof) {
-        if (proof.fields || proof.cleared != null || proof.forwarded != null) {
-            self.methods.set(signature, proof);
-        }
-    }
-
     public init(self) {
         self.relations = list.ArrayList<Relation>();
         self.sources = list.ArrayList<Source>();
         self.bounds = list.ArrayList<Bound>();
     }
 
-    /// 只加载当前函数使用的类型覆盖边。签名已带有跨函数传递所需的全部来源。
+    /// 只加载当前函数使用的类型覆盖边和参数契约。
     public ir.Location? read_body(
         Self&! self, ir.Context& ctx, ir.Body& body, ir.OperationName call, ir.OperationName indirect,
         shapes.Table& layouts
@@ -229,80 +163,24 @@ public struct Contracts: Movable, Sendable {
         return true;
     }
 
-    /// 参数和结果类型完全相同时，公开借用位置的编号也保持不变。
-    public Void copy_contract(Self&! self, ir.Attribute prototype, ir.Attribute instance) {
-        for Int i in 0..self.sources.len() {
-            _ edge = self.sources.get(i);
-            if (edge.signature == prototype) {
-                self.sources.add(Source(signature = instance, parameter = edge.parameter, input = edge.input,
-                    output = edge.output));
-            }
-        }
-        for Int i in 0..self.bounds.len() {
-            _ edge = self.bounds.get(i);
-            if (edge.signature == prototype) {
-                self.bounds.add(Bound(signature = instance, target = edge.target, source = edge.source));
-            }
-        }
-    }
-
-    /// 试探函数值只读取声明边，不为落选的候选登记借用来源或约束。
-    public ir.Attribute reference_signature(self, ir.Context& ctx, ir.Attribute signature) {
-        guard self.encode(ctx, signature, false) is .some(key) else { return signature; }
-        return func.with_contract(ctx, signature, key);
-    }
-
-    /// 重验返回来源时只比较参数之间的约束，保留全部写回要求。
-    public Bool preserves_contract(
-        self, ir.Context& ctx, ir.Attribute original, ir.Attribute target, Bool compare_returns
-    ) {
-        _ start = if compare_returns { 0 } else { self.sources.len() };
-        _ before = self.encode(ctx, original, false, returns = start);
-        return before == self.encode(ctx, target, false, returns = start);
-    }
-
-    /// 方法表折叠接收者位置，普通函数指针保留全部字段。两者共用同一契约表示。
-    public ir.Attribute? pointer_contract(
-        Self&! self, ir.Context& ctx, ir.Attribute signature, Bool erase_receiver = false
-    ) {
-        guard self.encode(ctx, signature, erase_receiver) is .some(key) else { return null; }
-        self.register(signature, key, erase_receiver);
-        return key;
-    }
-
-    ir.Attribute? encode(
-        self, ir.Context& ctx, ir.Attribute signature, Bool erase_receiver,
-        Int first = 0, Int returns = 0
-    ) {
-        _ d = language.dialect(ctx);
-        list.ArrayList<ir.Parameter> flows! = list.ArrayList<ir.Parameter>();
-        for edge in self.sources.slice()[returns..] {
-            if (edge.signature != signature) { continue; }
-            _ slot = Slot(parameter = edge.parameter, leaf = edge.input).projected(erase_receiver, 0);
-            _ source = slot.path(ctx, d);
-            ir.Parameter[1] args = [.integer(edge.output)];
-            _ result = ctx.attribute(d, "result", args[..]);
-            add_flow(ctx, d, flows$.mut_ref(), source, result);
-        }
-        for bound in self.bounds.slice()[first..] {
-            if (bound.signature != signature) { continue; }
-            _ source = bound.source.projected(erase_receiver, 0);
-            _ target = bound.target.projected(erase_receiver, 0);
-            if (source == target) { continue; }
-            _ lhs = source.path(ctx, d);
-            _ rhs = target.path(ctx, d);
-            add_flow(ctx, d, flows$.mut_ref(), lhs, rhs);
-        }
-        if (flows.empty()) { return null; }
-        return lifetime.contract(ctx, d, flows.slice());
-    }
-
-    /// 闭包完成后按边集确定匿名签名的键，已登记的契约直接复用。
+    /// 闭包入口按边集确定匿名签名的键，已登记的契约直接复用。
     public ir.Attribute? finish_pointer(
         Self&! self, ir.Context& ctx, ir.Attribute pending, Int first, Int returns
     ) {
         self.finish(pending, first, returns);
-        guard self.encode(ctx, pending, false, first, returns) is .some(key) else { return null; }
+        _ d = language.dialect(ctx);
+        list.ArrayList<ir.Parameter> flows! = list.ArrayList<ir.Parameter>();
+        for edge in self.sources.slice()[returns..] {
+            if (edge.signature != pending) { continue; }
+            _ source = lifetime.path(ctx, d, edge.parameter, edge.input);
+            add_flow(ctx, d, flows$.mut_ref(), source, lifetime.path(ctx, d, -1, edge.output));
+        }
+        for bound in self.bounds.slice()[first..] {
+            if (bound.signature != pending || bound.source == bound.target) { continue; }
+            add_flow(ctx, d, flows$.mut_ref(), bound.source.path(ctx, d), bound.target.path(ctx, d));
+        }
+        if (flows.empty()) { return null; }
+        _ key = lifetime.contract(ctx, d, flows.slice());
         if (self.includes(key, pending)) {
             self.sources.truncate(returns);
             self.bounds.truncate(first);
@@ -321,13 +199,13 @@ public struct Contracts: Movable, Sendable {
     }
 
     public Void register(
-        Self&! self, ir.Attribute signature, ir.Attribute key, Bool erase_receiver, Int offset = 0
+        Self&! self, ir.Attribute signature, ir.Attribute key, Int offset = 0
     ) {
         _ count = self.sources.len();
         for Int i in 0..count {
             _ edge = self.sources.get(i);
             if (edge.signature != signature) { continue; }
-            _ source = Slot(parameter = edge.parameter, leaf = edge.input).projected(erase_receiver, offset);
+            _ source = Slot(parameter = edge.parameter, leaf = edge.input).shifted(offset);
             if (self.allows(key, source.parameter, source.leaf, edge.output)) { continue; }
             self.sources.add(Source(signature = key, parameter = source.parameter,
                 input = source.leaf, output = edge.output));
@@ -336,8 +214,8 @@ public struct Contracts: Movable, Sendable {
         for Int i in 0..bounds {
             _ edge = self.bounds.get(i);
             if (edge.signature != signature) { continue; }
-            _ target = edge.target.projected(erase_receiver, offset);
-            self.require(key, target, edge.source.projected(erase_receiver, offset));
+            _ target = edge.target.shifted(offset);
+            self.require(key, target, edge.source.shifted(offset));
         }
     }
 
@@ -345,7 +223,7 @@ public struct Contracts: Movable, Sendable {
     public ir.Attribute? closure_contract(Self&! self, ir.Context& ctx, ir.Type pointer) {
         guard func.contract(ctx, pointer) is .some(original) else { return null; }
         _ base = captures.entry_contract(ctx, pointer);
-        if base is .some(key) { self.register(original, key, false, 1); }
+        if base is .some(key) { self.register(original, key, 1); }
         return base;
     }
 
@@ -433,29 +311,5 @@ public struct Contracts: Movable, Sendable {
                 && edge.input == input && edge.output == output) { return true; }
         }
         return false;
-    }
-}
-
-/// 只处理当前类型新登记的边。每个起点只展开一次相同位置，环不产生自依赖。
-public Void close(ir.Type t, Int count, list.ArrayList<Relation>&! edges, Int start) {
-    _ end = edges.len();
-    if (start == end) { return; }
-    list.ArrayList<Int> visited! = list.ArrayList<Int>(count);
-    for Int i in 0..count { visited.add(-1); }
-    list.ArrayList<Int> pending! = list.ArrayList<Int>();
-    for Int i in 0..count {
-        visited.set(i, i);
-        pending.add(i);
-        while !pending.empty() {
-            _ current = pending.remove_last();
-            for Int j in start..end {
-                _ edge = edges.get(j);
-                if (edge.target != current || visited.get(edge.source) == i) { continue; }
-                visited.set(edge.source, i);
-                pending.add(edge.source);
-                if (current == i) { continue; }
-                edges.add(Relation(t = t, target = i, source = edge.source));
-            }
-        }
     }
 }

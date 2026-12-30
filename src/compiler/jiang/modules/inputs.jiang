@@ -18,7 +18,8 @@ alias checked_ir = import "../sema/bodies.jiang";
 alias result_kind = import "../output.jiang";
 alias reachability = import "../conversion/reachability.jiang";
 alias revisions = import "../sema/revisions.jiang";
-alias metadata = import "../comptime/metadata_cache.jiang";
+alias domains = import "../../support/domains.jiang";
+alias semantic = import "../sema/cache.jiang";
 alias lowering = import "../delivery.jiang";
 alias tasks = import "../sema/tasks.jiang";
 alias convert = import "../conversion/context.jiang";
@@ -241,7 +242,7 @@ async Bool register(
     ir.Context& ctx, jiang.FunctionOps ops, ir.SourceManager& files, ir.Body& item, Int input,
     packages.Graph&! graph, jiang.signatures.Index&! index, jiang.Resolution& resolution, Bool syntax_only,
     diagnostic.DiagnosticStore&! diagnostics, FileQueue&! queue,
-    ir.Symbol? reserved = null, Bool library = false
+    ir.Symbol? reserved = null, Bool library = false, Bool deferred = false
 ) {
     _ root = item.root();
     _ kind = item.name(root);
@@ -287,12 +288,12 @@ async Bool register(
         if (!packages.Graph.builtin_file(files, source.SourceId(site.source$.some()), "src/std/build.jiang")) {
             return problems.report(diagnostics, site, "extern_builtin_internal_only", "reserved declaration");
         }
-        guard constants.materialize(ctx, ops, item, graph.release, graph.machine) is .some(body)
+        guard constants.materialize(ctx, ops, item, graph) is .some(body)
             else { return problems.report(diagnostics, site, "unknown_builtin", "unknown build constant"); }
         queue.derived.add(Derived(input = input, body = body));
         declaration = queue.derived.ref_at(queue.derived.len() - 1).body$.ref();
     } else { declaration = item; }
-    if index.collect(ctx, resolution, ops, declaration, imported, syntax_only, reserved, library, input)
+    if index.collect(ctx, resolution, ops, declaration, imported, syntax_only, reserved, library, input, deferred)
         is .some(issue) {
         return problems.report(diagnostics, ctx, issue);
     }
@@ -335,7 +336,8 @@ async Bool collect_batch(
             _ item = if parsed is .some(fresh) { fresh.declaration(bodies, ordinal) }
                 else { unit.root.children().ref_at(ordinal) };
             if (!register(ctx, ops, files, item, i, graph, index, resolution,
-                syntax_only, diagnostics, found.queue$.mut_ref(), library = library)) { return false; }
+                syntax_only, diagnostics, found.queue$.mut_ref(), library = library,
+                deferred = unit.restored && unit.ranges.get(ordinal) != null)) { return false; }
         }
         if (!syntax_only) { found.core.collect(ctx, index, unit.names.slice(), id); }
     }
@@ -609,6 +611,8 @@ struct FileQueue: Movable {
 
 /// 本轮待接收的语法由协调任务独占。遍历单个文件时只追加队列和绑定，不能改动解析表。
 public struct Discovery: Movable {
+    semantic.Cache cache! = semantic.Cache();
+    Int probed! = 0;
     ParsedFiles parsed! = ParsedFiles();
     FileQueue queue! = FileQueue();
     CoreImports core! = CoreImports();
@@ -653,11 +657,23 @@ public struct Discovery: Movable {
             return file;
         }
         _ order = self.queue.files.slice();
+        // 先给即将派发的这一批补齐可恢复的声明。其余源文件仍并行解析。
+        if self.cache.enabled() && self.probed < self.cursor {
+            self.probed = self.cursor - 1;
+            _ end = self.probed + Int(domains.worker_limit());
+            while self.probed < order.length && self.probed < end {
+                _ next = order[self.probed];
+                if (graph.mapped(next.index)) { break; }
+                self.probed += 1;
+                if self.cache.probe(ctx, ops, graph, next) is .some(unit) { self.parsed.set(next.index, unit); }
+            }
+        }
+        _ limit = if self.cache.enabled() { self.probed } else { order.length };
         tasks.parse_files(ctx, ops, store, current, self.parsed$.mut_ref(), file, self.cursor,
-            { [order, graph] i =>
-                if (i >= order.length || graph.mapped(order[i].index)) { return null; }
+            { [order, graph, limit] i =>
+                if (i >= limit || graph.mapped(order[i].index)) { return null; }
                 order[i].index
-            });
+            }, track = self.cache.enabled());
         return file;
     }
 
@@ -777,6 +793,7 @@ public async Int? refresh(
     _ valid = if definitions.group is .some(read) { p.ctx.shared.current(read) } else { false };
     guard begin(p.ctx$.ref(), pass.syntax, input, graph, diagnostics, package_entry)
         is .some(entry) else { return null; }
+    if !p.ctx.shared.refresh_inputs(p.resolution.ops.check_key(p.ctx$.ref(), entry.index)) { return null; }
     _ parsed! = ParsedFiles();
     _ found! = Discovery();
     Int replaced! = 0;
@@ -924,10 +941,10 @@ async Bool finish(
     _ target = lowering.Target(input, .check, package_reads = graph.inputs());
     _ text! = std.StringBuilder();
     Bool unaligned! = false;
-    _ checked = (!definitions.needs_constraints
-        || tasks.resolve_constraints(p, pass, input, definitions, index, diagnostics))
-        && lowering.finish(target, p, index, definitions, text$.mut_ref(), diagnostics,
-            unaligned$.mut_ref(), .retain, evaluations$.mut_ref());
+    _ ready = !definitions.needs_constraints || tasks.resolve_constraints(p, pass, input, definitions,
+        index, diagnostics);
+    _ checked = ready && lowering.finish(target, p, index, definitions, text$.mut_ref(), diagnostics,
+        unaligned$.mut_ref(), .retain, evaluations$.mut_ref());
     if (!checked && diagnostics.empty()) { definitions.discard(); return false; }
     if (units.tracked) {
         if (!publish(units, p, entry, graph, definitions, checked = checked,
@@ -986,7 +1003,7 @@ public async Product compile(
     result_kind.Output mode, UInt8[]&? selected, Bool release, std.StringBuilder&! text,
     diagnostic.DiagnosticStore&! diagnostics, Bool&! unaligned, Bool preserve = false,
     Discovery found! = Discovery(), checked_ir.Definitions&!? prior = null, ir.SourceManager&? shared_sources = null,
-    metadata.Cache cache! = metadata.Cache()
+    semantic.Cache cache! = semantic.Cache()
 ) {
     if (!p.ctx.shared.idle()) { return .failed; }
     assert(shared_sources == null || mode == .check);
@@ -994,7 +1011,11 @@ public async Product compile(
     defer found.bind_diagnostics(units$.ref(), diagnostics, first);
     _ keep = preserve && mode == .check && selected == null;
     graph.release = release;
-    found.queue.track = keep;
+    if (!keep && !(prior$.ref() is .some(_)) && shared_sources == null && selected == null) {
+        cache.begin(p.ctx$.mut_ref(), ops, release);
+        found.cache = cache;
+    }
+    found.queue.track = keep || p.build_record.enabled;
     // 首批声明登记完成前保留原图。后续隐式导入和求值都在已接受的声明图上继续。
     if prior$.move() is .some(output) {
         assert(shared_sources == null);
@@ -1017,7 +1038,8 @@ public async Product compile(
             found$.mut_ref())) { return .failed; }
     }
     // 一次性检查通常在交付时释放正文。恢复标签需要通过当前正文请求核对推导类型。
-    _ functions! = checked_ir.Definitions(versioned = keep || p.requirement != null || cache.enabled());
+    _ functions! = checked_ir.Definitions(
+        versioned = keep || p.build_record.enabled || p.requirement != null || found.cache.enabled());
     if (!collect_group(p, ops, shared_sources ?? p.ctx.sources$.ref(), units, graph, index,
         mode == .syntax_ir, diagnostics, found$.mut_ref(), functions$.ref())) { return .failed; }
     _ packages_read = graph$.ref();
@@ -1037,9 +1059,13 @@ public async Product compile(
     }
     _ evaluations! = list.ArrayList<ir.RequestObservation>();
     list.ArrayList<ir.RequestObservation>&!? reads = if keep { evaluations$.mut_ref() } else { null };
+    _ active = found.cache$.move();
+    found.cache = semantic.Cache();
     guard lowering.run(p, ops, target, index, text, diagnostics, unaligned, packages_read, functions,
-        preserve = keep, evaluation_reads = reads$.move(), cache = cache) is .some(converted)
+        preserve = keep || p.build_record.enabled, evaluation_reads = reads$.move(), cache = active)
+        is .some(converted)
         else { return .failed; }
+    if (p.build_record.enabled) { return .definitions(converted); }
     if (!keep) { return .delivered; }
     _ results! = converted;
     found.queue.install(units, graph);

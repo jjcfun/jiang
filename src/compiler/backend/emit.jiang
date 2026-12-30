@@ -2,6 +2,8 @@
     只消费已验证的 LLVM 方言。外部声明、直接调用和取址共用链接符号，平台入口按返回类型转换为 C 的退出码。
 #end
 
+alias fields = import "../support/fields.jiang";
+alias digest = import "../support/blake3.jiang";
 alias string = import "../support/string.jiang";
 alias memory = import "../system/memory.jiang";
 alias target = import "../system/target.jiang";
@@ -63,7 +65,7 @@ public struct References: Movable {
     }
 }
 
-/// 整模块沿用首次引用顺序。分文件发射时，跨单元引用和定义共享文件身份与文件内编号。
+/// 整模块沿用首次引用顺序。分文件发射的私有符号和类型标记由语言层提供跨单元身份。
 @region(a)
 public struct Output: Movable {
     @life(a)
@@ -74,15 +76,43 @@ public struct Output: Movable {
     public Bool link_libc = true;
     public Bool release = false;
     public Bool split! = false;
+    public Bool recording! = false;
+    public fields.Fields symbols! = fields.Fields();
     public References refs! = References();
-    public map.WyHashMap<Int, (UInt64, Int)> owners! = map.WyHashMap<Int, (UInt64, Int)>();
+    public map.WyHashMap<Int, Bool> exposed! = map.WyHashMap<Int, Bool>();
+    public map.WyHashMap<Int, digest.Blake3Hash> owners! = map.WyHashMap<Int, digest.Blake3Hash>();
     map.WyHashMap<Int, Int> names! = map.WyHashMap<Int, Int>();
 
-    // 按可达定义中的首次使用顺序编号。首次使用的单元定义标记，其他单元只声明。
+    // 编号只索引本轮的标记名字。首次引用的单元定义标记，其他单元只声明。
+    list.ArrayList<digest.Blake3Hash> markers! = list.ArrayList<digest.Blake3Hash>();
+    map.WyHashMap<digest.Blake3Hash, ir.Type> types! = map.WyHashMap<digest.Blake3Hash, ir.Type>();
     map.WyHashMap<ir.Type, (Int, Int)> type_ids! = map.WyHashMap<ir.Type, (Int, Int)>();
     // 每个 Output 绑定一个目标布局。分文件只重置符号引用，已验证类型的拼写与文件编号无关。
     map.WyHashMap<ir.Type, std.String> type_text! = map.WyHashMap<ir.Type, std.String>();
     Int file! = 0;
+
+    public Bool register_type(Self&! self, ir.Type t, digest.Blake3Hash key) {
+        if self.types.get(key) is .some(prior) { return prior$.get() == t; }
+        self.types.set(key, t);
+        self.type_ids.set(t, (self.markers.len(), -1));
+        self.markers.add(key);
+        return true;
+    }
+
+    Void marker_name(Self&! self, Int id) {
+        if (self.split) { self.stable_name(self.markers.get(id)); }
+        else { self.append(id); }
+    }
+
+    Void stable_name(Self&! self, digest.Blake3Hash key) {
+        self.buffer.append(key.a, 16);
+        self.buffer.append(".");
+        self.buffer.append(key.b, 16);
+        self.buffer.append(".");
+        self.buffer.append(key.c, 16);
+        self.buffer.append(".");
+        self.buffer.append(key.d, 16);
+    }
 
     Int type_marker(Self&! self, ir.Type t) {
         _ next = self.type_ids.len();
@@ -118,9 +148,7 @@ public struct Output: Movable {
 
     Void private_name(Self&! self, ir.Symbol symbol) {
         if self.split && self.owners.get(symbol.index) is .some(owner) {
-            self.buffer.append(owner$.get()[0], 16);
-            self.buffer.append(".");
-            self.buffer.append(owner$.get()[1]);
+            self.stable_name(owner$.get());
             return;
         }
         _ next = self.names.len();
@@ -320,7 +348,7 @@ Void operand(Output&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops, ir.Val
             guard ctx.parameters(body.attrs(op)[0]).get(0) is .type_ref(t) else { assert(false); return; }
             _ id = text.type_marker(t);
             text.append("ptrtoint (ptr @.jiang.type.");
-            text.append(id);
+            text.marker_name(id);
             text.indexed(" to ", ")");
             return;
         }
@@ -359,9 +387,10 @@ Void operand(Output&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops, ir.Val
 
 Void global_symbol(Output&! text, ir.Context& ctx, mem.Global binding) {
     if text.split && text.refs.first(global_key(binding)) { text.refs.globals.add(binding); }
-    if binding.link is .some(link) { link_symbol(text, ctx.symbol_name(link)); return; }
-    text.append("@.jiang.g");
-    text.private_name(binding.symbol);
+    _ start = text.buffer.slice().length;
+    if binding.link is .some(link) { link_symbol(text, ctx.symbol_name(link)); }
+    else { text.append("@.jiang.g"); text.private_name(binding.symbol); }
+    if (text.recording) { text.symbols.text("global"); text.symbols.text(text.buffer.slice()[start..]); }
 }
 
 /// 终止值由布局固定，公共方言的构造实参只包含用户可见的元素。
@@ -816,7 +845,9 @@ public Void declarations(Output&! text, ir.Context& ctx, llvm.Ops ops) {
         if (text.refs.defined.has(function_key(ctx, signature))) { continue; }
         _ args = ctx.arguments(signature);
         text.append("declare ");
-        if (func.linkage(ctx, signature) == null) { text.append("hidden "); }
+        if (func.linkage(ctx, signature) == null && !text.exposed.has(function_key(ctx, signature))) {
+            text.append("hidden ");
+        }
         guard args[1] is .type_ref(result) else { assert(false); return; }
         if (result == ops.functions.unit_type) { text.append("void"); }
         else { llvm_type(text, ctx, result); }
@@ -847,11 +878,10 @@ public Void declarations(Output&! text, ir.Context& ctx, llvm.Ops ops) {
 
 Void function_symbol(Output&! text, ir.Context& ctx, ir.Attribute signature) {
     if text.split && text.refs.first(function_key(ctx, signature)) { text.refs.functions.add(signature); }
-    guard func.linkage(ctx, signature) is .some(link) else {
-        symbol(text, func.symbol(ctx, signature)$.some());
-        return;
-    }
-    link_symbol(text, ctx.symbol_name(link));
+    _ start = text.buffer.slice().length;
+    if func.linkage(ctx, signature) is .some(link) { link_symbol(text, ctx.symbol_name(link)); }
+    else { symbol(text, func.symbol(ctx, signature)$.some()); }
+    if (text.recording) { text.symbols.text("function"); text.symbols.text(text.buffer.slice()[start..]); }
 }
 
 /// LLVM 引号名和字符串使用相同的逐字节转义规则。
@@ -980,7 +1010,7 @@ public Bool function(Output&! text, ir.Context& ctx, ir.Body& body, llvm.Ops ops
     if (external && !linked) { return false; }
     if (text.split) { text.refs.defined.set(function_key(ctx, signature), true); }
     if (external) { text.append("declare "); }
-    else if (linked) { text.append("define "); }
+    else if (linked || text.split && text.exposed.has(function_key(ctx, signature))) { text.append("define "); }
     else if text.split { text.append("define hidden "); }
     else { text.append("define internal "); }
     _ args = ctx.arguments(signature);
@@ -1809,8 +1839,13 @@ public Void finish_module(Output&! text, ir.Context& ctx, ir.Attribute? startup,
     // 地址参与相等比较。使用有地址身份的独立字节，禁止按常量内容合并。
     _ markers = text.refs.type_ids.take();
     for entry in markers.slice() {
+        if (text.recording) {
+            text.symbols.text("type");
+            text.symbols.add(text.markers.get(entry[0]));
+            text.symbols.number(if entry[1] { UInt64(1) } else { UInt64(0) });
+        }
         text.append("@.jiang.type.");
-        text.append(entry[0]);
+        text.marker_name(entry[0]);
         if (!entry[1]) { text.append(" = external hidden global i8\n"); }
         else if (text.split) { text.append(" = hidden global i8 0\n"); }
         else { text.append(" = internal global i8 0\n"); }

@@ -1,0 +1,471 @@
+#doc(module)
+    在一份已绑定的程序上计算稳定身份。会话句柄只用于记忆化，散列的输入是模块来源、
+    词法父级、声明与实例结构。诊断位置不进入事实，正文中的操作数使用正文内的局部编号。
+#end
+import ir;
+import func;
+import aggregate;
+import parametric;
+alias jiang = import "./definitions.jiang";
+alias packages = import "./modules/graph.jiang";
+alias list = import "../support/list.jiang";
+alias map = import "../support/map.jiang";
+alias string = import "../support/string.jiang";
+
+alias fields = import "../support/fields.jiang";
+alias digest = import "../support/blake3.jiang";
+public alias Hash = fields.Hash;
+public alias Fields = fields.Fields;
+
+Bool prefix(UInt8[]& value, UInt8[]& start) {
+    return value.length >= start.length && string.equal(value[..start.length], start);
+}
+
+Bool helper(UInt8[]& name) {
+    return prefix(name, "<default.") || prefix(name, "<discriminant.") || prefix(name, "<associated_expression.");
+}
+
+public Hash module_key(ir.Context& ctx, packages.Graph&? graph, Int file) {
+    _ data! = Fields();
+    data.text("jiang.module.1");
+    if graph is .some(packages) && packages.identity(ctx, file) is .some(manifest, name, version) {
+        data.text(ctx.sources.entry(ir.SourceId(manifest)).name());
+        data.text(ctx.attribute_name(name));
+        data.text(ctx.attribute_name(version));
+    }
+    data.text(ctx.sources.entry(ir.SourceId(file)).name());
+    return data.finish();
+}
+
+/// 名字请求定位一个确切的作用域和拼写，即使没有候选也有同一个键。
+public Hash lookup_key(Hash scope, UInt8[]& label) {
+    _ key! = Fields();
+    key.text("jiang.request.1");
+    key.text("name_lookup");
+    key.add(scope);
+    key.text(label);
+    return key.finish();
+}
+
+public struct Identities: Movable {
+    public ir.Context& ctx;
+    public jiang.symbols.Symbols& names;
+    public jiang.Files& files;
+    map.WyHashMap<Int, Hash> symbols! = map.WyHashMap<Int, Hash>();
+    map.WyHashMap<ir.Type, Hash> layouts! = map.WyHashMap<ir.Type, Hash>();
+    map.WyHashMap<Int, Hash> values! = map.WyHashMap<Int, Hash>();
+    list.ArrayList<Hash> modules! = list.ArrayList<Hash>();
+    map.WyHashMap<Int, (ir.Symbol, Int)> defaults! = map.WyHashMap<Int, (ir.Symbol, Int)>();
+    Bool valid! = true;
+
+    /// 同一文件以入口或依赖加载时身份相同。匿名模块作用域的显示名不写入键。
+    public Void bind(Self&! self, packages.Graph&? graph) {
+        _ ctx = self.ctx;
+        for Int i in 0..self.names.scope_count() {
+            _ file = self.names.file_at(i)$.some();
+            _ key = module_key(ctx, graph, file);
+            self.modules.add(key);
+            if self.names.scope_at(i) is .some(scope) { self.symbols.set(scope.index, key); }
+        }
+    }
+
+    public Bool complete(self) { return self.valid; }
+    public Hash module(self, Int owner) { return self.modules.get(owner); }
+
+    public Hash scope(Self&! self, ir.Symbol? parent) {
+        if parent is .some(owner) { return self.symbol(owner); }
+        return self.module(0);
+    }
+
+    /// 读取声明表的原始重载链。可见性属于本地绑定，身份属于转发后的目标，签名由独立请求复核。
+    public ir.request.Record lookup(Self&! self, ir.Symbol name) {
+        _ ctx = self.ctx;
+        _ parent = ctx.scope(name);
+        _ label = ctx.symbol_name(name);
+        _ id = lookup_key(self.scope(parent), label);
+        _ result! = Fields();
+        _ item! = self.names.direct(ctx, parent, label);
+        while item is .some(symbol) {
+            _ target = self.names.original(symbol);
+            result.add(self.symbol(target));
+            result.number(if self.names.is_public(symbol) { 1 } else { 0 });
+            // 取得签名前就会按参数筛选。新增默认值能让原先排除的重载参与竞争。
+            if self.names.module_of(target) is .some(owner) {
+                result.byte(1);
+                result.add(self.module(owner));
+            } else if self.names.header(target) is .some(header) && header.method.inputs.value is .some(params) {
+                result.byte(2);
+                result.add(self.attr(params));
+            } else { result.byte(0); }
+            item = self.names.next(symbol);
+        }
+        return ir.request.Record(key = id, rule = 2, result = result.finish());
+    }
+
+    Void method(Self&! self, Fields&! out, jiang.headers.Header& header) {
+        _ ctx = self.ctx;
+        _ decl = header.method;
+        if (decl.evaluation == jiang.Evaluation.storage) { out.text("storage"); }
+        else if (decl.evaluation == jiang.Evaluation.constant) { out.text("constant"); }
+        else if decl.initializes() { out.text("constructor"); }
+        else { out.text("function"); }
+        _ label = ctx.attribute_name(decl.name);
+        if helper(label) {
+            self.generated(out, header);
+            return;
+        }
+        out.text(label);
+        out.number(if decl.is_static { 1 } else { 0 });
+        out.number(UInt64(decl.inputs.length));
+        for Int i in 0..decl.inputs.length {
+            _ arg = decl.inputs.get(ctx, i)$.some();
+            out.number(if arg.implicit_self { 1 } else { 0 });
+            if arg.annotation is .some(t) { out.add(self.attr(t)); }
+        }
+        if decl.parameters is .some(params) { out.text("parameters"); out.add(self.attr(params.value)); }
+        if decl.clauses is .some(clauses) { out.text("where"); out.add(self.attr(clauses)); }
+    }
+
+    /// 只在首次遇到参数默认值时建立反查，避免逐个辅助函数扫描整个包。
+    Void index_defaults(Self&! self) {
+        _ ctx = self.ctx;
+        for item in self.names.function_headers() {
+            for Int i in 0..item.method.inputs.length {
+                guard item.method.inputs.get(ctx, i) is .some(arg) && arg.initializer is .expression(name)
+                    && self.names.direct(ctx, ctx.scope(item.symbol), ctx.attribute_name(name)) is .some(symbol)
+                    else { continue; }
+                self.defaults.set(symbol.index, (item.symbol, i));
+            }
+        }
+    }
+
+    /// 默认值与判别值的内部标签按解析顺序生成。键使用所属声明和声明内的位置。
+    Void generated(Self&! self, Fields&! out, jiang.headers.Header& header) {
+        _ label = header.method.name;
+        _ ctx = self.ctx;
+        if (header.method.default_kind == .parameter && self.defaults.empty()) { self.index_defaults(); }
+        if self.defaults.get(header.symbol.index) is .some(slot) {
+            _ owner = slot$.get();
+            out.text("default.parameter");
+            out.add(self.symbol(owner[0]));
+            out.number(UInt64(owner[1]));
+            return;
+        }
+        _ bounds = self.files.roots(self.names.file_at(header.owner));
+        for Int i in bounds[0]..bounds[1] {
+            _ body = self.files.ref_at(i);
+            _ attrs = body.attrs(body.root());
+            if (i == header.input || attrs.length == 0) { continue; }
+            _ kind = body.name(body.root());
+            if (kind != jiang.record_op(ctx) && kind != jiang.enum_op(ctx) && kind != jiang.associated_op(ctx)
+                && kind != jiang.trait_op(ctx)) { continue; }
+            for Int j in 0..attrs.length {
+                if (!self.find_label(out, attrs[j], label)) { continue; }
+                out.text(ctx.operation_name(body.name(body.root())));
+                out.add(self.attr(attrs[0]));
+                out.number(UInt64(j));
+                return;
+            }
+        }
+        self.valid = false;
+    }
+
+    Bool find_label(self, Fields&! out, ir.Attribute value, ir.Attribute label) {
+        if (value == label) { out.text("generated"); return true; }
+        _ args = self.ctx.parameters(value);
+        for Int i in 0..args.length {
+            if args.get(i) is .attribute(child) && self.find_label(out, child, label) {
+                out.number(UInt64(i));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    Void extension_key(Self&! self, Fields&! out, ir.Symbol symbol) {
+        _ ctx = self.ctx;
+        _ bounds = self.files.roots(self.names.file_at(self.names.owner(symbol)));
+        for Int i in bounds[0]..bounds[1] {
+            _ body = self.files.ref_at(i);
+            if (body.name(body.root()) != jiang.extension_op(ctx)) { continue; }
+            _ attrs = body.attrs(body.root());
+            if (!string.equal(ctx.attribute_name(attrs[0]), ctx.symbol_name(symbol))) { continue; }
+            out.text("extension");
+            for attr in attrs[1..] { out.add(self.attr(attr)); }
+            return;
+        }
+        self.valid = false;
+    }
+
+    public Hash symbol(Self&! self, ir.Symbol id) {
+        if self.symbols.get(id.index) is .some(known) { return known$.get(); }
+        _ ctx = self.ctx;
+        _ fields! = Fields();
+        fields.add(self.scope(ctx.scope(id)));
+        _ name = ctx.symbol_name(id);
+        if self.names.header(id) is .some(header) { self.method(fields$.mut_ref(), header); }
+        else if prefix(name, "<extend.") { self.extension_key(fields$.mut_ref(), id); }
+        else {
+            if ctx.symbol_interner().is_derived(id) {
+                fields.text("derived");
+                if prefix(name, "<alias.") { self.valid = false; }
+            } else { fields.text(self.names.declaration_kind(ctx, id)); }
+            fields.text(name);
+            if ctx.symbol_key(id) is .some(key) { fields.add(self.attr(key)); }
+        }
+        _ result = fields.finish();
+        self.symbols.set(id.index, result);
+        return result;
+    }
+
+    public Void parameter(Self&! self, Fields&! fields, ir.Parameter value) {
+        switch value {
+            .integer(n) => { fields.text("i"); fields.number(UInt64(n)); },
+            .bits(bits) => { fields.text("b"); fields.number(bits); },
+            .symbol_ref(id) => { fields.text("s"); fields.add(self.symbol(id)); },
+            .attribute(attr) => { fields.text("a"); fields.add(self.attr(attr)); },
+            .type_ref(t) => { fields.text("t"); fields.add(self.type_key(t)); },
+            .source_offset(_) => {},
+        }
+    }
+
+    public Hash attr(Self&! self, ir.Attribute attr) {
+        _ ctx = self.ctx;
+        if self.values.get(attr.local_key()) is .some(hit) { return hit$.get(); }
+        _ fields! = Fields();
+        fields.text("attribute");
+        fields.text(ctx.dialect_name(ctx.dialect_of(attr)));
+        _ name = ctx.attribute_name(attr);
+        // 自动标签的真实归属由声明和参数槽提供，引用处只需区分生成规则。
+        if ctx.dialect_of(attr) == jiang.dialect(ctx) && (helper(name) || prefix(name, "<extend.")) {
+            Int end! = 0;
+            while name[end] != '.' { end += 1; }
+            fields.text(name[..end]);
+        } else { fields.text(name); }
+        // 多个声明共用首次解析得到的链接符号。源码身份仍按声明区分，尾部的链接身份只由 ABI 名决定。
+        if string.equal(name, "signature") && ctx.is_dialect(ctx.dialect_of(attr), 0, "core.func")
+            && func.linkage(ctx, attr) is .some(link) {
+            _ args = ctx.arguments(attr);
+            for value in args[..args.length - 1] { self.parameter(fields$.mut_ref(), value); }
+            fields.text("link");
+            fields.text(ctx.symbol_name(link));
+        } else {
+            for value in ctx.parameters(attr) { self.parameter(fields$.mut_ref(), value); }
+        }
+        _ result = fields.finish();
+        self.values.set(attr.local_key(), result);
+        return result;
+    }
+
+    /// 名义类型的身份不含字段。读取布局时另计字段、枚举载荷和前向声明的定义。
+    public Hash layout(Self&! self, ir.Type t) {
+        if self.layouts.get(t) is .some(hit) { return hit$.get(); }
+        _ key = self.type_key(t);
+        _ ctx = self.ctx;
+        if (ctx.dialect_of(t) != aggregate.dialect(ctx)) { return key; }
+        _ result! = Fields();
+        result.add(key);
+        if aggregate.nominal_symbol(ctx, t) is .some(symbol) && self.names.nominal_syntax(symbol) is .some(attrs) {
+            for attr in attrs { result.add(self.attr(attr)); }
+        }
+        _ args = if ctx.interner().type_body(t) is .some(body) { ctx.parameters(body) } else { ctx.parameters(t) };
+        for value in args {
+            if value is .type_ref(child) { result.add(self.layout(child)); }
+            else { self.parameter(result$.mut_ref(), value); }
+        }
+        _ hash = result.finish();
+        self.layouts.set(t, hash);
+        return hash;
+    }
+
+    /// 检查正文能透过借用、指针和聚合字段访问成员。沿引用继续核对布局，递归类型只计一次。
+    public Void accessible(
+        Self&! self, Fields&! out, ir.Type t, map.WyHashMap<ir.Type, Bool>&! seen, Bool nominal_only = false
+    ) {
+        if (seen.has(t)) { return; }
+        seen.set(t, true);
+        _ ctx = self.ctx;
+        // 单元键已有完整的结构类型和内建闭包签名，只补充其中引用的名义布局。
+        if !nominal_only {
+            out.add(self.layout(t));
+            // 字段不变也能增加或撤掉析构。检查依赖当前选择，析构正文只影响它自己的实现。
+            if aggregate.identity(ctx, t) != null {
+                if jiang.shapes.destructor(ctx, self.names, t) is .some(drop) {
+                    out.byte(1);
+                    out.add(self.symbol(drop));
+                } else { out.byte(0); }
+            }
+        }
+        else if aggregate.nominal_symbol(ctx, t) != null && jiang.captures.callable_once(ctx, t) == null {
+            // 布局摘要已包含类型身份和实参，单元键不需要可反查的声明名。
+            out.add(self.layout(t));
+        }
+        _ args = if ctx.interner().type_body(t) is .some(body) { ctx.parameters(body) } else { ctx.parameters(t) };
+        for arg in args {
+            if arg is .type_ref(child) { self.accessible(out, child, seen, nominal_only); }
+        }
+    }
+
+    public Hash accessible_layout(Self&! self, ir.Type t) {
+        _ key! = Fields();
+        _ seen! = map.WyHashMap<ir.Type, Bool>();
+        self.accessible(key$.mut_ref(), t, seen$.mut_ref());
+        return key.finish();
+    }
+
+    public Hash type_key(Self&! self, ir.Type t) {
+        _ ctx = self.ctx;
+        if self.values.get(t.local_key()) is .some(hit) { return hit$.get(); }
+        _ fields! = Fields();
+        fields.text("type");
+        fields.text(ctx.dialect_name(ctx.dialect_of(t)));
+        fields.text(ctx.type_name(t));
+        if aggregate.nominal_symbol(ctx, t) is .some(symbol) {
+            fields.add(self.symbol(symbol));
+            if aggregate.applied(ctx, t) is .some(app) { fields.add(self.attr(app)); }
+            // Fn 和 FnOnce 的不同签名共用内建记录名。环境和方法表携带实际参数、权限与返回契约。
+            if jiang.captures.callable_once(ctx, t) != null {
+                for value in ctx.parameters(t) { self.parameter(fields$.mut_ref(), value); }
+            }
+        } else {
+            for value in ctx.parameters(t) { self.parameter(fields$.mut_ref(), value); }
+        }
+        _ result = fields.finish();
+        self.values.set(t.local_key(), result);
+        return result;
+    }
+
+    public Hash syntax(Self&! self, Int input) {
+        if self.files.deferred(input) is .some(range) { return range.syntax; }
+        return self.body(self.files.ref_at(input));
+    }
+
+    public Hash body(Self&! self, ir.Body& body) {
+        _ fields! = Fields();
+        _ ctx = self.ctx;
+        fields.number(UInt64(body.block_count()));
+        for Int i in 0..body.block_count() {
+            _ block = body.block(i);
+            fields.number(UInt64(body.argument_count(block)));
+            for Int j in 0..body.argument_count(block) {
+                _ arg = body.argument(block, j);
+                fields.number(UInt64(arg.index));
+                fields.add(self.layout(body.type_of(arg)));
+            }
+            _ cursor! = body.first(block);
+            while cursor is .some(op) { fields.number(UInt64(op.index)); cursor = body.next(op); }
+            fields.number(0);
+        }
+        for Int i in 0..body.operation_count() {
+            _ op = body.operation(i);
+            _ name = body.name(op);
+            _ sig = ctx.signature(name);
+            fields.text(ctx.dialect_name(sig.dialect));
+            fields.text(ctx.operation_name(name));
+            fields.number(UInt64(sig.outputs));
+            for Int j in 0..sig.outputs {
+                _ value = body.result(op, j);
+                fields.number(UInt64(value.index));
+                fields.add(self.layout(body.type_of(value)));
+            }
+            fields.number(UInt64(body.input_count(op)));
+            for Int j in 0..body.input_count(op) { fields.number(UInt64(body.input(op, j).index)); }
+            fields.number(UInt64(body.attrs(op).length));
+            for attr in body.attrs(op) { fields.add(self.attr(attr)); }
+            fields.number(UInt64(sig.successors));
+            for Int j in 0..sig.successors { fields.number(UInt64(body.successor(op, j).index)); }
+            fields.number(UInt64(sig.regions));
+            for Int j in 0..sig.regions {
+                _ block! = body.entry(body.region(op, j));
+                while block is .some(b) { fields.number(UInt64(b.index + 1)); block = body.next_block(b); }
+                fields.number(0);
+            }
+        }
+        for Int i in 0..body.children().len() { fields.add(self.body(body.children().ref_at(i))); }
+        return fields.finish();
+    }
+}
+
+/// 记录实际类型绑定，包括未命中、导出性和布局。尚未求解的别名不能当成未命中。
+public Hash? type_fact(
+    Identities&! ids, jiang.Resolution& resolution, jiang.signatures.Index& index, Int owner, ir.Attribute label,
+    Bool resolve = false
+) {
+    _ ctx = ids.ctx;
+    guard index.type_binding(ctx, resolution, owner, label, resolve) is .some(exported, target, layout)
+        else { return digest.blake3_hash("missing"); }
+    guard target is .some(value) else { return null; }
+    _ result! = Fields();
+    result.number(if exported { 1 } else { 0 });
+    ids.parameter(result$.mut_ref(), value);
+    if layout is .some(t) {
+        _ seen! = map.WyHashMap<ir.Type, Bool>();
+        ids.accessible(result$.mut_ref(), t, seen$.mut_ref());
+    } else if value is .symbol_ref(symbol) && ids.names.nominal_syntax(symbol) != null { return null; }
+    return result.finish();
+}
+
+public Hash signature_fact(Identities&! ids, jiang.headers.Header header, ir.Attribute signature) {
+    _ ctx = ids.ctx;
+    _ result! = Fields();
+    result.add(ids.attr(signature));
+    // 直接解析的声明可以没有独立类型查找请求。
+    _ seen! = map.WyHashMap<ir.Type, Bool>();
+    for value in ctx.parameters(signature) {
+        if value is .type_ref(t) { ids.accessible(result$.mut_ref(), t, seen$.mut_ref()); }
+    }
+    result.number(if header.exported() { 1 } else { 0 });
+    // 存储签名只携带元素类型。与构造全局地址时一样，还须读取声明的写权限。
+    if header.method.evaluation == jiang.Evaluation.storage {
+        result.number(if header.method.writable_storage { 1 } else { 0 });
+    }
+    if header.method.inputs.value is .some(params) { result.add(ids.attr(params)); }
+    if header.generic is .some(generic) { result.add(ids.attr(generic)); }
+    return result.finish();
+}
+
+/// 实参的布局、传递能力与实现选择共同约束应用摘要。
+public Hash? application_fact(
+    Identities&! ids, jiang.Resolution&? resolution, jiang.shapes.Table& layouts,
+    Hash signature, parametric.Application app, ir.Attribute applied
+) {
+    _ ctx = ids.ctx;
+    _ key! = Fields();
+    key.add(signature);
+    key.add(ids.attr(applied));
+    _ binding = jiang.Instance(application = app);
+    _ args = app.actuals(ctx);
+    for Int i in 0..args.length {
+        guard args[i] is .type_ref(t) && parametric.parameter_symbol(ctx, t) == null else { continue; }
+        if ctx.dialect_of(t) == aggregate.dialect(ctx) {
+            _ props = layouts.properties(ctx, t);
+            if (!props.movable || props.slots || jiang.specialization.parameterized_element(ctx, t)) {
+                return null;
+            }
+            key.add(ids.accessible_layout(t));
+            key.number(if props.copyable == true { 1 } else { 0 });
+        }
+        guard ctx.arguments(app.declaration)[i + 1] is .symbol_ref(formal)
+            && layouts.formals.bounds(ctx, formal).named is .some(set) else { continue; }
+        for term in ctx.arguments(set) {
+            guard term is .symbol_ref(parent)
+                && binding.provider_for(ctx, t, parent) is .some(provider)
+                else { return null; }
+            key.add(ids.symbol(provider));
+            // 按需语义检查在模板转发闭合时重选调用的方法。完整检查还要比较已绑定的实现签名。
+            guard resolution is .some(bindings) else { continue; }
+            _ next! = ids.names.last_requirement(parent);
+            while next is .some(symbol) {
+                key.add(ids.symbol(symbol));
+                if bindings.method(ctx, symbol, provider) is .some(actual) {
+                    guard func.symbol(ctx, actual) is .some(target) && ids.names.header(target) is .some(impl)
+                        && impl.generic == null && impl.requirement == null else { return null; }
+                    key.byte(1);
+                    key.add(signature_fact(ids, impl$.get(), actual));
+                } else { key.byte(0); }
+                next = ids.names.header(symbol)$.some().previous;
+            }
+        }
+    }
+    return key.finish();
+}

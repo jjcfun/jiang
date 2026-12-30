@@ -5,19 +5,20 @@
 alias env = import "../../../../../src/compiler/system/env.jiang";
 alias string = import "../../../../../src/compiler/support/string.jiang";
 alias list = import "../../../../../src/compiler/support/list.jiang";
+alias host_pass = import "../pass_host.jiang";
 alias ir = import "../../../../../src/compiler/ir";
 alias domains = import "../../../../../src/compiler/support/domains.jiang";
 
 coroutine.Continuation<Int>? pending! = null;
 Int phase! = 0;
 
-async ir.Issue? begin(ir.Context& ctx, ir.Body&! unit, ir.RequestManager& shared) {
+async ir.Issue? begin(ir.Context& ctx, ir.Body&! unit, ir.RequestInput& ask) {
     assert(phase == 0);
     phase = 1;
     return null;
 }
 
-async ir.Issue? end(ir.Context& ctx, ir.Body&! unit, ir.RequestManager& shared) {
+async ir.Issue? end(ir.Context& ctx, ir.Body&! unit, ir.RequestInput& ask) {
     assert(phase == 3);
     phase = 4;
     return null;
@@ -27,7 +28,7 @@ async [domains.worker] ir.OperationName target_name(ir.Context& ctx, ir.DialectI
     return ctx.lookup_operation(dialect, "resolved")$.some();
 }
 
-async ir.Issue? resolve(ir.Context& ctx, ir.Body&! unit, ir.RequestManager& shared) {
+async ir.Issue? resolve(ir.Context& ctx, ir.Body&! unit, ir.RequestInput& ask) {
     _ root = unit.root();
     _ dialect = ctx.signature(unit.name(root)).dialect;
     assert(phase == 1);
@@ -40,11 +41,11 @@ async ir.Issue? resolve(ir.Context& ctx, ir.Body&! unit, ir.RequestManager& shar
     return null;
 }
 
-async ir.Issue? unchanged(ir.Context& ctx, ir.Body&! unit, ir.RequestManager& shared) {
+async ir.Issue? unchanged(ir.Context& ctx, ir.Body&! unit, ir.RequestInput& ask) {
     return null;
 }
 
-async ir.Issue? reject(ir.Context& ctx, ir.Body&! unit, ir.RequestManager& shared) {
+async ir.Issue? reject(ir.Context& ctx, ir.Body&! unit, ir.RequestInput& ask) {
     _ root = unit.root();
     return ir.Issue(op = root, location = unit.location(root), problem = .dialect_constraint, dialect_code = 17);
 }
@@ -132,13 +133,13 @@ async Bool nested(ir.Context& ctx, ir.OperationName group, ir.OperationName leaf
     for Int i in 0..3 {
         for item in units.slice() {
             _ key = item.attrs(item.root())[0];
-            _ claim = shared.compute(key, { [ctx, item, ref passes, ref shared, key] ticket =>
-                ir.Replacement[0] empty = [];
-                _ output! = item.clone_with(ctx, empty[..]);
-                assert(passes.run(ctx, output$.mut_ref(), shared) == null);
-                return key;
-            });
-            assert(claim is .ready(_));
+            _ claim = shared.request(key);
+            if claim is .ready(value) { assert(value == key); continue; }
+            guard claim is .produce(ticket) else { return false; }
+            ir.Replacement[0] empty = [];
+            _ output! = item.clone_with(ctx, empty[..]);
+            assert(host_pass.run(ctx, passes$.ref(), output$.mut_ref()) == null);
+            assert(shared.finish(ticket, key));
         }
         assert(ctx.take_work(leaf, .transform) == 2 - i);
         if (i == 0) { assert(shared.update(right[..], { => true })); }
@@ -150,14 +151,12 @@ async Bool nested(ir.Context& ctx, ir.OperationName group, ir.OperationName leaf
     failed.add(leaf, leaf, reject);
     failed.add(leaf, leaf, begin);
     _ item = units.get(1);
-    _ result = shared.compute(right[0], { [ctx, item, ref failed, ref shared] ticket =>
-        ir.Replacement[0] empty = [];
-        _ output! = item.clone_with(ctx, empty[..]);
-        _ error = failed.run(ctx, output$.mut_ref(), shared)$.some();
-        assert(error.op == output.root() && error.location.start == 24 && error.dialect_code == 17);
-        return null;
-    });
-    return result is .failed && shared.observe(right[0]) is .missing && shared.current(kept)
+    guard shared.request(right[0]) is .produce(rejected) else { return false; }
+    ir.Replacement[0] no_changes = [];
+    _ rejected_unit! = item.clone_with(ctx, no_changes[..]);
+    _ error = host_pass.run(ctx, failed$.ref(), rejected_unit$.mut_ref())$.some();
+    assert(error.op == rejected_unit.root() && error.location.start == 24 && error.dialect_code == 17);
+    return shared.finish(rejected, null) && shared.observe(right[0]) is .missing && shared.current(kept)
         && ctx.take_work(leaf, .transform) == 1;
 }
 
@@ -181,14 +180,11 @@ async ir.RequestClaim width(ir.Context& ctx, ir.Attribute key, ir.RequestInput& 
     return ask(cycle);
 }
 
-async ir.Issue? consume(ir.Context& ctx, ir.Body&! unit, ir.RequestManager& shared) {
+async ir.Issue? consume(ir.Context& ctx, ir.Body&! unit, ir.RequestInput& ask) {
     _ attrs = unit.attrs(unit.root());
-    _ reads! = list.ArrayList<ir.RequestObservation>();
     for Int i in 0..2 {
-        guard shared.resolve(ctx, attrs[0], reads$.mut_ref()) is .ready(value)
-            && value == attrs[1] else { return reject(ctx, unit, shared); }
+        guard ask(attrs[0]) is .ready(value) && value == attrs[1] else { return reject(ctx, unit, ask); }
     }
-    assert(reads.len() == 1 && reads.get(0).key() == attrs[0]);
     return null;
 }
 
@@ -221,26 +217,72 @@ async Void cancel_chain(ir.Context& ctx, ir.Attribute key, ir.Attribute source) 
     assert(ctx.shared.waiter_count(source) == 0);
 }
 
+/// 子任务只移交已读版本，父任务仍独占原尝试。
+async [domains.worker] ir.RequestReads parallel_read(ir.Context& ctx, ir.Attribute key) {
+    _ reads! = ir.RequestReads();
+    assert(reads.read(ctx.shared$.ref(), key) != null);
+    return reads;
+}
+
+async Bool waiting_host(ir.Context& ctx, ir.Attribute key, ir.Attribute input) {
+    guard ctx.shared.try_start(key) is .some(stage) else { return false; }
+    _ work! = stage;
+    _ ready = work.with_ask<Bool>(ctx, { [input] ask => ask(input) is .ready(_) });
+    return ready && work.publish(key) != null;
+}
+
 /// 先计算子请求再重复命中，同一版本只登记一次。输入撤回后旧计算不能提交。
 async Bool tracked(ir.Context& ctx, ir.Attribute source, ir.Attribute child, ir.Attribute key) {
     _ shared = ctx.shared$.ref();
     _ first = shared.sync_input(source, source);
     guard shared.try_request(key) is .produce(owner) else { return false; }
-    _ task! = ir.RequestProduction(manager = shared, ticket = owner);
-    assert(task.query(ctx, child) is .ready(_) && task.query(ctx, child) is .ready(_));
-    assert(task.read(child) != null && task.dependencies().length == 1);
+    _ task! = shared.production(owner);
+    // 同键的另一个宿主不能抢占或订阅，规则读取仍属于第一个生产者。
+    assert(shared.try_start(key) == null && shared.waiter_count(key) == 0);
+    _ extra = ir.symbol_name_attr(ctx, "independent input");
+    _ branch = shared.sync_input(extra, key);
+    _ later = ir.symbol_name_attr(ctx, "after suspension");
+    _ resumed = shared.sync_input(later, source);
+    assert(task.with_ask<Bool>(ctx, { [ctx, child, source, later] ask =>
+        guard ask(child) is .ready(value) && value == source else { return false; }
+        // 跨域调用返回后，第二次读取仍登记到原认领，不把子项的输入摊到父项。
+        _ repeated = parallel_read(ctx, child);
+        assert(repeated.entries.len() == 1);
+        return ask(child) is .ready(_) && ask(later) is .ready(_);
+    }));
+    assert(task.dependencies().length == 2 && task.dependencies()[0].key() == child);
+    assert(task.dependencies()[1].same_version(resumed));
+    Task<ir.RequestReads> left = Task(domain = domains.worker) { [ctx, child] => parallel_read(ctx, child) };
+    Task<ir.RequestReads> right = Task(domain = domains.worker) { [ctx, extra] => parallel_read(ctx, extra) };
+    _ one = left.await();
+    _ two = right.await();
+    task.include(one.entries.slice());
+    task.include(two.entries.slice());
+    assert(task.dependencies().length == 3 && task.dependencies()[2].same_version(branch));
     _ version = task.publish(key)$.some();
+    assert(shared.try_start(key) == null && shared.current(version));
+    task.fail();
+    assert(task.publish(key) == null && shared.current(version));
     assert(shared.invalidate(first) && !shared.current(version) && shared.read(child) == null);
-    guard shared.try_request(key) is .produce(missing) else { return false; }
-    _ absent! = ir.RequestProduction(manager = shared, ticket = missing);
+    assert(shared.invalidate(branch) && shared.invalidate(resumed));
+    guard shared.try_start(key) is .some(missing) else { return false; }
+    _ absent! = missing;
     assert(absent.read(source) == null && absent.publish(key) == null);
     _ before = shared.sync_input(source, source);
     guard shared.try_request(key) is .produce(ticket) else { return false; }
-    _ stale! = ir.RequestProduction(manager = shared, ticket = ticket);
-    assert(stale.read(source) != null && shared.invalidate(before));
+    _ stale! = shared.production(ticket);
+    assert(stale.with_ask<Bool>(ctx, { [source] ask => ask(source) is .ready(_) }));
+    assert(shared.invalidate(before));
     _ fresh = shared.sync_input(source, source);
-    assert(stale.read(source) != null && stale.dependencies().length == 2);
+    assert(stale.query(ctx, source) is .ready(_) && stale.dependencies().length == 2);
     assert(stale.publish(key) == null && shared.read(key) == null);
+    // 明确失败要让同键的等待者收到失败，不能误当成取消后重新生产。
+    guard ctx.shared.try_start(key) is .some(started) else { return false; }
+    _ failed! = started;
+    Task<Bool> subscriber = Task { [shared, key] => shared.request(key) is .failed };
+    assert(shared.waiter_count(key) == 1);
+    failed.fail();
+    assert(subscriber.await() && failed.publish(key) == null);
     return shared.invalidate(fresh);
 }
 
@@ -256,8 +298,18 @@ async Bool cross_dialect(ir.Context&! ctx, ir.Location loc) {
     ir.Parameter[1] second = [.attribute(input)];
     _ key = ctx.attribute(consumer, "width", second[..]);
     assert(tracked(ctx, source, input, key) && ctx.shared.idle());
+    // 子输入由宿主提供。即使它已发布，方言也不能转交另一会话的属性作为本轮结果。
+    _ other = ir.Context();
+    _ foreign = ctx.shared.sync_input(source, ir.symbol_name_attr(other$.ref(), "foreign"));
+    assert(!require_value(ctx, input) && ctx.shared.read(input) == null);
+    assert(ctx.shared.invalidate(foreign) && ctx.shared.idle());
     // 取消整条跨方言请求链，汇合后仍须等独立的生产者归还凭据。
     guard ctx.shared.try_request(source) is .produce(blocker) else { return false; }
+    _ host = ctx$.ref();
+    Task<Bool> waiting = Task { [host, key, input] => waiting_host(host, key, input) };
+    assert(ctx.shared.waiter_count(source) == 1);
+    waiting.cancel_and_await();
+    assert(ctx.shared.waiter_count(source) == 0 && ctx.shared.read(key) == null && ctx.shared.read(input) == null);
     cancel_chain(ctx, key, source);
     assert(!ctx.withdraw(producer) && !ctx.shared.clear());
     assert(ctx.shared.finish(blocker, source));
@@ -283,17 +335,74 @@ async Bool cross_dialect(ir.Context&! ctx, ir.Location loc) {
         _ root = ctx.shared.read(source, answer)$.some();
         ir.Attribute[2] attrs = [key, answer];
         _ unit! = ir.Body.create(ctx, op, loc, attrs[..]);
-        assert(passes.run(ctx, unit$.mut_ref(), ctx.shared$.ref()) == null);
+        assert(host_pass.run(ctx, passes$.ref(), unit$.mut_ref()) == null);
         _ old = ctx.shared.read(key)$.some();
-        assert(passes.run(ctx, unit$.mut_ref(), ctx.shared$.ref()) == null && ctx.shared.current(old));
+        assert(host_pass.run(ctx, passes$.ref(), unit$.mut_ref()) == null && ctx.shared.current(old));
         assert(ctx.withdraw(producer) && !ctx.shared.current(root) && !ctx.shared.current(old));
         assert(ctx.shared.read(input) == null && ctx.shared.current(kept));
     }
     return ctx.shared.idle();
 }
 
+async ir.Issue? rewrite(ir.Context& ctx, ir.Body&! unit, ir.RequestInput& ask) {
+    _ d = ctx.signature(unit.name(unit.root())).dialect;
+    _ op = ctx.lookup_operation(d, "resolved")$.some();
+    ir.Attribute[0] empty = [];
+    assert(unit.refine(ctx, unit.root(), op, empty[..]));
+    return null;
+}
+
+async ir.Issue? wait_after(ir.Context& ctx, ir.Body&! unit, ir.RequestInput& ask) {
+    _ gate = ir.symbol_name_attr(ctx, "gate");
+    // 即使回调忽略失败，阶段也不得提交。
+    ask(gate);
+    return null;
+}
+
+/// 第一项改写已经完成，第二项等待其他生产者。此时编辑目标或替换规则不能覆盖旧结果。
+async Void verify_stage(ir.Context& ctx, ir.Body& source, ir.OperationName a, ir.OperationName b) {
+    _ key = ir.symbol_name_attr(ctx, "stage");
+    _ gate = ir.symbol_name_attr(ctx, "gate");
+    _ machine = ir.request.input(ctx, .target, "machine");
+    _ rules = ir.symbol_name_attr(ctx, "rules");
+    _ body = ir.symbol_name_attr(ctx, "source");
+    _ input = ctx.shared.sync_input(body, body);
+    _ target = ctx.shared.sync_input(machine, ir.symbol_name_attr(ctx, "old"));
+    _ order = ctx.shared.sync_input(rules, ir.symbol_name_attr(ctx, "rewrite>wait"));
+    _ passes! = ir.PassManager();
+    passes.add(a, b, rewrite);
+    passes.add(b, b, wait_after);
+    guard ctx.shared.try_request(gate) is .produce(ticket) else { assert(false); return; }
+    _ output! = ir.Body.create(ctx, a, source.location(source.root()));
+    _ initial = output.root();
+    {
+        Task<ir.Issue?> task = Task { [ctx, ref passes, key, source, input, target, order, ref! output] =>
+            passes.run_stage(ctx, key, source, input, target, order, output)
+        };
+        assert(ctx.shared.waiter_count(gate) == 1);
+        ctx.shared.sync_input(machine, ir.symbol_name_attr(ctx, "new"));
+        assert(ctx.shared.finish(ticket, gate) && task.await()$.some().problem == .pass_input);
+    }
+    assert(output.root() == initial && ctx.shared.read(key) == null);
+    _ current = ctx.shared.read(machine)$.some();
+    assert(passes.run_stage(ctx, key, source, input, current, order, output$.mut_ref()) == null);
+    _ accepted = output.root();
+    assert(accepted != initial && output.name(accepted) == b && source.name(source.root()) == a);
+    _ prior = ctx.shared.read(key)$.some();
+    _ changed = ctx.shared.sync_input(rules, ir.symbol_name_attr(ctx, "rewrite>reject"));
+    assert(!ctx.shared.current(prior));
+    _ failed! = ir.PassManager();
+    failed.add(a, b, rewrite);
+    failed.add(b, b, reject);
+    _ issue = failed.run_stage(ctx, key, source, input, current, changed, output$.mut_ref())$.some();
+    assert(issue.dialect_code == 17 && output.root() == accepted && ctx.shared.read(key) == null);
+    assert(ctx.shared.invalidate(ctx.shared.read(gate)$.some()));
+    _ retry = ctx.shared.sync_input(rules, order.value);
+    assert(passes.run_stage(ctx, key, source, input, current, retry, output$.mut_ref()) != null);
+    assert(output.root() == accepted && ctx.shared.read(key) == null);
+}
+
 async Int pipeline() {
-    _ shared = ir.RequestManager();
     _ ctx! = ir.Context();
     _ d = ctx.dialect(1, "test");
     ir.Type[0] empty = [];
@@ -307,7 +416,7 @@ async Int pipeline() {
     passes.add(a, a, begin);
     passes.add(a, b, resolve);
     passes.add(b, b, end);
-    if passes.run(ctx$.ref(), unit$.mut_ref(), shared$.ref()) is .some(issue) { return 1; }
+    if host_pass.run(ctx$.ref(), passes$.ref(), unit$.mut_ref()) is .some(issue) { return 1; }
     assert(unit.name(unit.root()) == b);
     assert(phase == 4);
     assert(ctx.take_work(b, .conversion) == 1 && ctx.take_work(b, .transform) == 1);
@@ -316,14 +425,14 @@ async Int pipeline() {
     _ wrong! = ir.PassManager();
     wrong.add(b, a, unchanged);
     wrong.add(a, a, begin);
-    _ mismatch = wrong.run(ctx$.ref(), unit$.mut_ref(), shared$.ref())$.some();
+    _ mismatch = host_pass.run(ctx$.ref(), wrong$.ref(), unit$.mut_ref())$.some();
     assert(mismatch.problem is .pass_output);
 
     _ failed! = ir.PassManager();
     failed.add(b, b, unchanged);
     failed.add(b, b, reject);
     failed.add(b, b, begin);
-    _ failure = failed.run(ctx$.ref(), unit$.mut_ref(), shared$.ref())$.some();
+    _ failure = host_pass.run(ctx$.ref(), failed$.ref(), unit$.mut_ref())$.some();
     assert(failure.problem is .dialect_constraint && failure.dialect_code == 17);
     // 失败的回调已执行，后续被跳过的回调不计入。
     assert(ctx.take_work(b, .transform) == 2 && ctx.take_work(b, .conversion) == 0);
@@ -333,6 +442,7 @@ async Int pipeline() {
     assert(ctx.take_work(b, .conversion) == 2 && ctx.take_work(b, .conversion) == 0);
     _ group = ctx.define(d, "group", .effectful, empty[..], empty[..], 1, region_kind = .graph)$.some();
     assert(nested(ctx$.ref(), group, b, site));
+    verify_stage(ctx$.ref(), source$.ref(), a, b);
     assert(cross_dialect(ctx$.mut_ref(), site));
     return 0;
 }

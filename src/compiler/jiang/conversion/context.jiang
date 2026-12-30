@@ -3,6 +3,8 @@
 #end
 
 import build;
+alias map = import "../../support/map.jiang";
+alias manifest = import "../../backend/manifest.jiang";
 import ir;
 import func;
 import arith;
@@ -29,9 +31,14 @@ Int verify_slice(ir.Context& ctx, ir.OperationName op, ir.Attribute[]& attrs) {
 
 public alias Requirement = RawFn<ir.Attribute?, Context&, jiang.signatures.Index&, ir.Attribute>;
 
+/// 只在原生清单交付前暂存本轮实际读取。源和目标是签名、求值键或全局绑定，落盘时换成稳定身份。
+public enum Use: Copyable { call, address, global, constant, specialization }
+
 public struct Context: Movable {
     public ir.Context ctx!;
     // 原生多对象交付时记录各 LLVM 模块在输出缓冲区的结束位置。
+    public manifest.Build build_record! = manifest.Build();
+    public list.ArrayList<ir.Symbol> linked! = list.ArrayList<ir.Symbol>();
     public Bool split_objects! = false;
     public list.ArrayList<Int> module_ends! = list.ArrayList<Int>();
     public build.TargetInfo machine;
@@ -77,15 +84,27 @@ public struct Context: Movable {
     public ir.OperationName comptime_region;
     public ir.OperationName initializer;
     public ir.OperationName construct;
-    ir.OperationName drop;
+    public ir.OperationName drop;
     ownership.initialization.Accesses effects;
     public ir.OperationName candidate;
-    public ir.Type namespace_type;
     public llvm.Ops target;
     // 宿主按当前请求键选择附加的方言要求。规则通过当前任务的读取入口取得依赖。
     public Requirement? requirement;
     public ir.ConversionTarget to_core!;
     public ir.ConversionTarget to_llvm!;
+
+    /// 读取已发布的签名，不在交付或重绑时启动新的求解任务。
+    public ir.Attribute? published_signature(self, ir.Symbol id) {
+        _ ctx = self.ctx$.ref();
+        guard ctx.shared.read(self.resolution.ops.signature_key(ctx, id)) is .some(read)
+            && func.symbol(ctx, read.value) == id else { return null; }
+        return read.value;
+    }
+
+    /// 驱动只为可验证的工具链提供对象目录。记录定义证明不要求具备该目录。
+    public Bool can_reuse_units(self) {
+        return self.split_objects && self.build_record.enabled && self.build_record.unit_root.bytes().length > 0;
+    }
 
     public init(self, Requirement? requirement = null, build.TargetInfo machine = build.target) {
         self.requirement = requirement;
@@ -123,7 +142,6 @@ public struct Context: Movable {
         self.initializer = initializer;
         _ candidate = jiang.define_candidate(ctx$.mut_ref());
         self.candidate = candidate;
-        self.namespace_type = ctx.output(ctx.signature(candidate), 0);
         _ places = place.dialect(ctx$.mut_ref());
         _ owners = ownership.dialect(ctx$.mut_ref());
         _ storage = mem.dialect(ctx$.mut_ref());
@@ -325,13 +343,6 @@ public struct Context: Movable {
         self.to_llvm = backend;
     }
 
-    public ir.Value module_value(self, ir.Body&! body, ir.Block block, Int index, ir.Location loc) {
-        ir.Value[0] empty = [];
-        ir.Attribute[1] attrs = [jiang.module_candidate(self.ctx$.ref(), index)];
-        _ op = body.append(self.ctx$.ref(), block, self.candidate, empty[..], loc, attrs[..]);
-        return body.result(op);
-    }
-
     /// 类型查询和最终发射使用同一目标布局，避免以宿主编译器的聚合布局代替目标表示。
     public llvm.layout.Layout layout(self, ir.Type t) {
         if (t == self.functions.unit_type) { return llvm.layout.Layout(size = 0, alignment = 1); }
@@ -431,11 +442,6 @@ public struct Context: Movable {
         return mem.Pointer(element = t, writable = writable).type_of(self.ctx$.ref());
     }
 
-    public ir.Type? bits_type(self, ir.Type t) {
-        guard self.float_width(t) is .some(width) else { return null; }
-        return arith.integer(self.ctx$.ref(), self.numbers, width, false);
-    }
-
     public Bool numeric(self, ir.Type t) { return arith.scalar_width(self.ctx$.ref(), self.numbers, t) != null; }
 
     public ir.Type? referent(self, ir.Type t) {
@@ -465,6 +471,46 @@ public struct Context: Movable {
         return self.unary(body, block, self.deref, arg, slot, loc);
     }
 
+    public Bool local_value(self, ir.OperationName kind) {
+        return self.slots.declares(kind) || kind == self.access.copy_op || kind == self.access.move_op;
+    }
+
+    /// 局部读写、字段投影和闭包环境封装逐操作映射到 Core，不会产生额外调用。
+    public Bool local_access(self, ir.OperationName kind) {
+        return self.local_value(kind) || kind == self.slots.store || kind == self.access.reborrow_slot
+            || kind == self.borrow || kind == self.deref || kind == self.move_ref
+            || kind == self.field || kind == self.retype || kind == self.constructors.pack
+            || kind == self.constructors.extract || kind == self.memory.pointer
+            || kind == self.memory.read || kind == self.memory.write || kind == self.heap.pointee
+            || kind == self.cleanup_pointee || kind == self.heap.reserve || kind == self.heap.alloc
+            || kind == self.heap.free || kind == self.memory.buffer_alloc || kind == self.memory.buffer_free;
+    }
+
+    /// 切片的借用、长度和索引只依赖已绑定的值与布局，不改变存储归属。
+    public Bool slice_access(mem.SliceOps ops, ir.OperationName kind) {
+        return kind == ops.borrow || kind == ops.reborrow || kind == ops.cast || kind == ops.length
+            || kind == ops.index || kind == ops.range || kind == ops.suffix;
+    }
+
+    /// 下标检查的失败只发射 trap。断言另有源码位置，不能据此复用。
+    public Bool bounds_trap(self, ir.Attribute[]& attrs) {
+        _ reason = func.failure_reason(self.ctx$.ref(), attrs);
+        return reason == func.Failure.out_of_bounds || reason == func.Failure.invalid_slice;
+    }
+
+    /// 静态字节随使用它的单元私有发射。其它全局绑定需要单独解析提供者。
+    public Bool private_bytes(self, ir.Attribute attr) {
+        _ ctx = self.ctx$.ref();
+        guard mem.Global.decode(ctx, attr) is .some(binding) else { return false; }
+        return !binding.writable && binding.link == null && mem.byte_data(ctx, binding.symbol) != null;
+    }
+
+    /// 这些 Core 操作需要分配器支持，不额外引入 Jiang 定义。解引用本身不使用分配器。
+    public Bool heap_use(self, ir.OperationName kind) {
+        return kind == self.memory.heap.reserve || kind == self.memory.heap.alloc || kind == self.memory.heap.free
+            || kind == self.memory.buffer_alloc || kind == self.memory.buffer_free;
+    }
+
     public ir.Type? element(self, ir.Type t) { return place.element_type(self.ctx$.ref(), self.places, t); }
 
     public ir.Value pack(
@@ -484,12 +530,6 @@ public struct Context: Movable {
 
     public ir.Type? optional_element(self, ir.Type t) {
         return jiang.optional_element(self.ctx$.ref(), self.flag, t);
-    }
-
-    public ir.Type optional_base(self, ir.Type t) {
-        ir.Type base! = t;
-        while self.optional_element(base) is .some(inner) { base = inner; }
-        return base;
     }
 
     /// 只有实际值缺少外层可选类型时才装入。把已有的空 T? 传给 T?? 会形成有值的外层。
@@ -587,15 +627,6 @@ public struct Context: Movable {
         return self.unary(body, block, self.constructors.discriminant, v, storage, loc);
     }
 
-    public ir.Value compare_tags(
-        self, ir.Body&! body, ir.Block block, arith.Predicate test,
-        ir.Value left, ir.Value right, ir.Location loc
-    ) {
-        _ a = self.discriminant(body, block, left, loc);
-        _ b = self.discriminant(body, block, right, loc);
-        return self.comparison(body, block, test, a, b, loc);
-    }
-
     public ir.Value encode_tag(self, ir.Body&! body, ir.Block block, ir.Type t, ir.Value raw, ir.Location loc) {
         return self.unary(body, block, self.constructors.tag, raw, t, loc);
     }
@@ -662,7 +693,7 @@ public struct Context: Movable {
 
     public ownership.loans.Ops loan_ops(self) {
         return ownership.loans.Ops(br = self.branches.br, views = self.slices, effects = self.effects,
-            tasks = self.tasks, places = self.places,
+            tasks = self.tasks, places = self.places, constant = self.math.constant,
             pointer_equal = self.memory.pointer_equal, pointer_index = self.memory.pointer_index,
             pointer = self.memory.pointer, pointer_view = self.memory.view, pointer_null = self.memory.pointer_null,
             allocate = self.heap.alloc, buffer_alloc = self.memory.buffer_alloc, buffer_free = self.memory.buffer_free,
@@ -673,13 +704,6 @@ public struct Context: Movable {
             call = self.source.call, call_indirect = self.source.call_indirect,
             equal = self.ctx.lookup_operation(self.ctx.signature(self.source.func).dialect, "equal"),
             trap = self.source.trap, ret = self.source.ret, global = self.globals.address_of, transfer = self.transfer);
-    }
-
-    public ownership.Transfer transfer_proof(
-        self, ir.Body& body, ir.Type formal, ownership.projections.Fields& fields, ownership.Boundary[]& points,
-        list.ArrayList<ownership.Exit>&! exits
-    ) {
-        return ownership.transfer(self.ctx$.ref(), body, formal, self.loan_ops(), fields, points, exits);
     }
 
     /// 只查询作用域已登记的位置。普通裸下标不拥有元素，显式 destroy 才登记一次清理。
@@ -726,11 +750,6 @@ public struct Context: Movable {
         guard body.definition(slot) is .result(op, _) && self.ctx.prototype(body.name(op)) == self.field
             else { return null; }
         return op;
-    }
-
-    public Bool direct_field(self, ir.Body& body, ir.Value slot, ir.Value? parent) {
-        guard self.projection(body, slot) is .some(op) else { return false; }
-        return body.input(op, 0) == parent;
     }
 
     /// 一次性异步入口可以返回直接构造的环境与方法表，两者必须来自同一份独立分配。
@@ -905,6 +924,12 @@ public struct Context: Movable {
         return body.result(body.append(self.ctx$.ref(), block, op, args[..], loc, attrs[..]));
     }
 
+    /// 运行期聚合允许共享方法修改内部状态，存储绑定只读也要保留内部写权限。
+    public Bool interior_writes(ir.Context& ctx, mem.Global binding) {
+        _ t = mem.element_type(ctx, binding.address)$.some();
+        return aggregate.product_size(ctx, t) != null || aggregate.sum_storage(ctx, t) != null;
+    }
+
     public ir.Attribute global_binding(
         self, ir.Symbol symbol, ir.Type t, Bool writable, ir.Symbol? link = null
     ) {
@@ -984,16 +1009,6 @@ public struct Context: Movable {
         return body.result(op);
     }
 
-    /// 所有权检查完成后，传播得到的常量下标也能简化为字段。
-    public Bool fold_index(
-        self, ir.Body&! body, ir.Operation check, ir.Type array, Int position
-    ) {
-        guard body.next(check) is .some(op) && self.ctx.prototype(body.name(op)) == self.index
-            && body.input(op, 1) == body.input(check, 0)
-            && self.element(body.type_of(body.input(op, 0))) == array else { return true; }
-        return place.fold_index(self.ctx$.ref(), body, op, position);
-    }
-
     public ir.Value field_address(
         self, ir.Body&! body, ir.Block block, ir.Value slot, Int index, ir.Location loc
     ) {
@@ -1027,21 +1042,6 @@ public struct Context: Movable {
         ir.Type[1] outputs = [place.reference(self.ctx$.ref(), self.places, t)];
         _ op = if parameter { self.slots.parameter } else { self.slots.local };
         return self.ctx.specialize(op, inputs[..], outputs[..]);
-    }
-
-    /// 沿投影找到访问路径的权限边界。只读接收者不能通过独占引用字段获得写权限。
-    public Bool shared_projection(self, ir.Body& body, ir.Value slot) {
-        ir.Value base! = slot;
-        while body.definition(base) is .result(op, _) {
-            _ kind = self.ctx.prototype(body.name(op));
-            if (kind == self.deref || kind == self.slices.index) {
-                return self.loan_access(body.type_of(body.input(op, 0))) == false;
-            }
-            if (kind != self.field && kind != self.payload && kind != self.effects.index
-                && kind != self.heap.pointee) { break; }
-            base = body.input(op, 0);
-        }
-        return false;
     }
 
     public ir.OperationName read_value(self, ir.Type address, ir.Type t) {

@@ -4,6 +4,7 @@
 // compiler-integration
 alias ir = import "../../../../../src/compiler/ir";
 alias list = import "../../../../../src/compiler/support/list.jiang";
+alias map = import "../../../../../src/compiler/support/map.jiang";
 alias domains = import "../../../../../src/compiler/support/domains.jiang";
 alias env = import "../../../../../src/compiler/system/env.jiang";
 alias string = import "../../../../../src/compiler/support/string.jiang";
@@ -14,6 +15,7 @@ ir.Body rewrite(ir.Context& ctx, ir.Body& input, ir.OperationName output, ir.Val
     _ branch = body.operation(1);
     _ dest = body.successor(branch, 0);
     assert(dest == body.block(1) && dest != input.block(1));
+    assert(!body.owns(input.root()) && !body.owns(input.block(0)) && !body.owns(input.region(input.root(), 0)));
     _ ret = body.operation(2);
     _ value = body.input(ret, 0);
     // 三个同类型值的局部编号都相同，但属于兄弟、输入和输出三份存储。
@@ -33,17 +35,19 @@ async Bool replace_waiting(ir.Context& ctx, ir.Body&! tree, ir.Attribute key, ir
     {
         _ source = tree.children().ref_at(0);
         Task<Bool> waiter = Task { [ref shared, source, key, ref! old] =>
-            _ result = shared.compute(key, { [shared, source, old] ticket =>
+            if shared.request(key) is .produce(ticket) {
+                _ lease! = shared.production(ticket);
                 old$.set(ticket);
                 _ link = source.attrs(source.root())[0];
-                guard shared.observe(link, ticket) is .ready(value) else { return null; }
-                return value;
-            });
-            result is .ready(_)
+                if shared.observe(link, ticket) is .ready(value) {
+                    lease.publish(value) != null
+                } else { false }
+            } else { false }
         };
         assert(shared.waiter_count(signature) == 1);
         _ other = ir.symbol_name_attr(ctx, "other");
-        assert(shared.compute(other, { [other] ticket => other }) is .ready(_));
+        ir.RequestObservation[0] empty = [];
+        assert(shared.try_publish(other, other, empty[..]) != null);
         waiter.cancel_and_await();
     }
     assert(shared.waiter_count(signature) == 0 && shared.observe(key) is .missing);
@@ -61,7 +65,83 @@ async Bool replace_waiting(ir.Context& ctx, ir.Body&! tree, ir.Attribute key, ir
     return current.root() == root && current.location(root).start == 8 && tree.children().ref_at(1).root() == sibling;
 }
 
+/// 每个 Context 的首份正文有相同局部下标。任务汇合后只有原正文可以使用自己的句柄。
+ir.Body pair(ir.Context& ctx, ir.OperationName root, ir.OperationName ret, ir.Type t) {
+    _ loc = ir.Location(source = 0, start = 0, length = 1);
+    _ body! = ir.Body.create(ctx, root, loc);
+    _ region = body.region(body.root(), 0);
+    ir.Type[2] types = [t, t];
+    _ block = body.add_block(region, types[..]);
+    ir.Value[1] args = [body.argument(block, 0)];
+    body.append(ctx, block, ret, args[..], loc);
+    return body;
+}
+
+(ir.OperationName, ir.OperationName, ir.Type) define_pair(ir.Context&! ctx) {
+    _ d = ctx.dialect(9, "pair");
+    ir.Type[0] empty = [];
+    ir.Type[1] result = [ctx.intern_type(d, "integer")];
+    _ root = ctx.define(d, "root", .effectful, empty[..], empty[..], 1)$.some();
+    _ ret = ctx.define(d, "return", .terminator, result[..], empty[..])$.some();
+    return (root, ret, result[0]);
+}
+
+list.ArrayList<Int> owners(ir.Context& ctx, ir.OperationName root) {
+    _ loc = ir.Location(source = 0, start = 0, length = 1);
+    _ ids! = list.ArrayList<Int>();
+    for Int i in 0..1025 {
+        _ body = ir.Body.create(ctx, root, loc);
+        ids.add(body.root().owner);
+    }
+    return ids;
+}
+
+async Void independent_contexts() {
+    _ a! = ir.Context();
+    _ b! = ir.Context();
+    _ x = define_pair(a$.mut_ref());
+    _ y = define_pair(b$.mut_ref());
+    Task<ir.Body> first = Task(domain = domains.worker) { [ref a, x] => pair(a, x[0], x[1], x[2]) };
+    Task<ir.Body> second = Task(domain = domains.worker) { [ref b, y] => pair(b, y[0], y[1], y[2]) };
+    _ left! = first.await();
+    _ right = second.await();
+    _ ret = left.operation(1);
+    _ original = left.value(0);
+    _ local = left.value(1);
+    _ use = left.first_use(original)$.some();
+    _ foreign = right.value(1);
+    _ region = right.region(right.root(), 0);
+    assert(foreign.index == local.index && !left.owns(foreign));
+    assert(!left.owns(right.operation(1)) && !left.owns(right.block(0)) && !left.owns(region));
+    assert(left.entry(region) == null && !left.set_input(ret, 0, foreign));
+    assert(!left.set_input(right.operation(1), 0, local) && !left.replace_uses(original, foreign));
+    assert(!left.rename(a$.ref(), right.operation(1), x[1]));
+    _ analysis! = ir.AnalysisManager();
+    assert(!analysis.dominates(left$.ref(), left.block(0), right.block(0)));
+    assert(left.input(ret, 0) == original && left.first_use(original) == use && left.first_use(local) == null);
+    assert(left.use_at(use).user == ret && left.use_at(use).value == original && left.use_at(use).next == null);
+    assert(ir.verify(a$.ref(), left$.ref()) == null && ir.verify(b$.ref(), right$.ref()) == null);
+    assert(left.set_input(ret, 0, local) && left.first_use(original) == null && left.first_use(local) == use);
+    assert(left.input(ret, 0) == local && left.use_at(use).value == local && ir.verify(a$.ref(), left$.ref()) == null);
+    // 两个任务同时在 a 中跨过多次换段边界，另一个任务在 b 中独立领取。
+    Task<list.ArrayList<Int>> a1 = Task(domain = domains.worker) { [ref a, x] => owners(a, x[0]) };
+    Task<list.ArrayList<Int>> a2 = Task(domain = domains.worker) { [ref a, x] => owners(a, x[0]) };
+    Task<list.ArrayList<Int>> b1 = Task(domain = domains.worker) { [ref b, y] => owners(b, y[0]) };
+    _ seen! = map.WyHashMap<Int, Bool>();
+    seen.set(left.root().owner, true);
+    seen.set(right.root().owner, true);
+    list.ArrayList<Int>[3] batches = [a1.await(), a2.await(), b1.await()];
+    for ref batch in batches[..] {
+        for id in batch.slice() {
+            assert(id > 0 && !seen.has(id));
+            seen.set(id, true);
+        }
+    }
+    assert(seen.len() == 3077);
+}
+
 async Int check() {
+    independent_contexts();
     _ ctx! = ir.Context();
     _ d = ctx.dialect(7, "units");
     ir.Type[0] empty = [];

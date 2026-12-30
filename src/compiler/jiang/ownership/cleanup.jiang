@@ -15,6 +15,7 @@ alias convert = import "../conversion/context.jiang";
 alias flow = import "../conversion/control.jiang";
 alias map = import "../../support/map.jiang";
 alias list = import "../../support/list.jiang";
+alias liveness = import "./liveness.jiang";
 alias small = import "../../support/small_vector.jiang";
 
 /// 同一个位置的所有清理动作共享一个标志。混合路径上移出前清零，写入后恢复。
@@ -101,16 +102,16 @@ public ir.Block begin_exit(
 }
 
 /// 载荷和堆对象都可能在登记之后被替换。把间接路径留在存活分支内求值。
-public enum Projection: Copyable {
+enum Projection: Copyable {
     field(Int index),
     variant(Int index, jiang.ConstArg label),
     pointee,
     item,
 }
 
-public enum Action: Copyable {
+enum Action: Copyable {
     destroy(ir.OperationName call, ir.Attribute signature),
-    release(Bool pending),
+    release,
     discard_closure,
     discard_object(ir.Type table),
     finish_task(ir.OperationName kind),
@@ -222,14 +223,7 @@ struct Step: Copyable {
                     p.indirect(body, here, args[..], loc);
                 }
             },
-            .release(pending) => {
-                // 析构和释放共享存活分支。显式 dealloc 不经过清理计划。
-                if (pending) {
-                    _ d = p.ctx.signature(p.source.func).dialect;
-                    jiang.specialization.defer_destroy(p.ctx$.ref(), d, body, block$.get(), slot, loc);
-                }
-                p.release(body, block$.get(), slot, loc);
-            },
+            .release => { p.release(body, block$.get(), slot, loc); },
             .elements(first, end, range) => {
                 self.loop(p, body, block, slot, paths, elements, first, end, range, loc);
             },
@@ -290,90 +284,14 @@ struct Step: Copyable {
     }
 }
 
-struct Entry: Copyable {
-    Int depth;
-    ir.Value owner;
-    ir.Value? flag;
-    // 待绑定的位置和具体动作共用声明顺序，实例化时在相同位置补入清理。
-    Step? step;
-
-    /// 不同投影操作可能指向同一存储，按字段序号和根位置比较。
-    Bool same(self, convert.Context& p, ir.Body& body, ir.Value left, ir.Value right) {
-        if (left == right) { return true; }
-        guard p.projection(body, left) is .some(a) && p.projection(body, right) is .some(b)
-            && body.attrs(a)[0] == body.attrs(b)[0] else { return false; }
-        return self.same(p, body, body.input(a, 0), body.input(b, 0));
-    }
-
-    Bool covered(self, convert.Context& p, ir.Body& body, ir.Value target) {
-        ir.Value slot! = self.owner;
-        while !self.same(p, body, slot, target) {
-            guard p.projection(body, slot) is .some(op) else { return false; }
-            slot = body.input(op, 0);
-        }
-        return true;
-    }
-
-    /// 根值移出后再赋值会替换存储单元。清理时沿字段路径重新取址，旧指针仍然失效。
-    ir.Value current(
-        self, convert.Context& p, ir.Body&! body, ir.Block block, ir.Value slot, ir.Location loc
-    ) {
-        guard p.projection(body, slot) is .some(op) else { return slot; }
-        _ parent = self.current(p, body, block, body.input(op, 0), loc);
-        _ index = aggregate.index_of(p.ctx$.ref(), body.attrs(op)[0])$.some();
-        return p.field_address(body, block, parent, index, loc);
-    }
-
-    Void emit(
-        self, convert.Context& p, ir.Body&! body, ir.Block&! block,
-        Path[]& projections, Step[]& elements, ir.Location loc
-    ) {
-        _ step = self.step$.some();
-        ir.Block source! = block$.get();
-        ir.Block next;
-        if self.flag is .some(flag) {
-            ir.Value[1] test = [flag];
-            _ read = p.read_value(body.type_of(flag), p.flag);
-            _ load = body.append(p.ctx$.ref(), source, read, test[..], loc);
-            _ paths = flow.Split.create(p, body, source, body.result(load), loc);
-            source = paths.yes;
-            next = paths.no;
-        } else if step.path is .some(i) && projections[i].conditional {
-            ir.Type[0] empty = [];
-            next = body.add_block(body.parent_region(source), empty[..]);
-        } else {
-            step.emit(p, body, block, self.owner, projections, elements, null, loc);
-            return;
-        }
-        _ slot = if self.flag == null { self.owner } else { self.current(p, body, source, self.owner, loc) };
-        step.emit(p, body, source$.mut_ref(), slot, projections, elements, next, loc);
-        p.jump(body, source, next, loc);
-        block$.set(next);
-    }
-}
-
-public struct Plan: Movable {
-    public list.ArrayList<ownership.Boundary> boundaries! = list.ArrayList<ownership.Boundary>();
-    public Bool definite;
+/// 单个存储位置的析构顺序。存活条件由出口处的标记控制，变体标签在投影时检查。
+struct Plan: Movable {
     small.SmallVector<ir.Type> active! = small.SmallVector<ir.Type>();
-    list.ArrayList<Entry> entries!;
-
-    list.ArrayList<Path> paths!;
+    list.ArrayList<Path> paths! = list.ArrayList<Path>();
+    list.ArrayList<Step> steps! = list.ArrayList<Step>();
     list.ArrayList<Step> elements! = list.ArrayList<Step>();
 
-    public Void register_slot(Self&! self, Int depth, ir.Value slot) {
-        self.entries.add(Entry(depth = depth, owner = slot, flag = null, step = null));
-    }
-
-    public Int element_count(self) { return self.elements.len(); }
-
-    public init(self, Bool definite = false) {
-        self.definite = definite;
-        self.entries = list.ArrayList<Entry>();
-        self.paths = list.ArrayList<Path>();
-    }
-
-    public Int project(Self&! self, Int? outer, Projection step) {
+    Int project(Self&! self, Int? outer, Projection step) {
         _ index = self.paths.len();
         _ repeated = if outer is .some(i) { self.paths.get(i).repeated } else { step is .item };
         _ guarded = if outer is .some(i) { self.paths.get(i).conditional } else { false };
@@ -382,77 +300,31 @@ public struct Plan: Movable {
         return index;
     }
 
-    public Void add(
-        Self&! self, convert.Context& p, ir.Body&! body, ir.Block block, Int depth, ir.Value slot,
-        Action action, Bool initialized, ir.Location loc, Int? path
-    ) {
+    Void add(Self&! self, Action action, Int? path) {
         _ step = Step(path = path, action = action);
-        if path is .some(i) && self.paths.get(i).repeated {
-            self.elements.add(step);
-            return;
-        }
-        if (self.definite) {
-            self.entries.add(Entry(depth = depth, owner = slot, flag = null, step = step));
-            return;
-        }
-        _ bits = if initialized { UInt64(1) } else { UInt64(0) };
-        ir.Value[1] initial = [p.constant(body, block, p.flag, bits, loc)];
-        _ alloc = p.allocate(p.flag, false);
-        _ op = body.append(p.ctx$.ref(), block, alloc, initial[..], loc);
-        self.entries.add(Entry(depth = depth, owner = slot, flag = body.result(op), step = step));
+        if path is .some(i) && self.paths.get(i).repeated { self.elements.add(step); }
+        else { self.steps.add(step); }
     }
 
-    /// 移出或写回整个父值会同时更新所有子路径。写回兄弟字段不会恢复已移出的值。
-    public Void mark(
-        self, convert.Context& p, ir.Body&! body, ir.Block block, ir.Value target, Bool live, ir.Location loc
-    ) {
-        for item in self.entries.slice() {
-            if (item.step == null || !item.covered(p, body, target)) { continue; }
-            _ bits = if live { UInt64(1) } else { UInt64(0) };
-            _ flag = item.flag$.some();
-            ir.Value[2] args = [flag, p.constant(body, block, p.flag, bits, loc)];
-            _ store = p.store(body.type_of(flag), p.flag);
-            body.append(p.ctx$.ref(), block, store, args[..], loc);
-        }
-    }
-
-    /// 退出边不弹栈，其他分支仍需相同的清理计划。覆盖时仅处理被覆盖的子树。
-    public Bool emit(
-        Self&! self, convert.Context& p, ir.Body&! body, ir.Block&! block, Int depth, ir.Location loc,
-        ir.Value? target = null
-    ) {
-        if (self.entries.empty() || p.terminated(body, block$.get())) { return false; }
-        Bool emitted! = false;
-        Int i! = self.entries.len();
+    ir.Block emit(self, convert.Context& p, ir.Body&! body, ir.Block block, ir.Value slot, ir.Location loc) {
+        if (self.steps.empty() || p.terminated(body, block)) { return block; }
+        ir.Block source! = block;
+        Int i! = self.steps.len();
         while i > 0 {
             i -= 1;
-            _ item = self.entries.get(i);
-            if (item.depth < depth) { break; }
-            if target is .some(slot) && !item.covered(p, body, slot) { continue; }
-            if (item.step == null) {
-                if (target != null && depth != -1) { continue; }
-                guard body.definition(item.owner) is .result(address, _) else { assert(false); return false; }
-                _ at = block$.get();
-                self.boundaries.add(ownership.Boundary(slot = address.index, block = at,
-                    previous = body.last(at), location = loc));
-                continue;
+            _ step = self.steps.get(i);
+            ir.Block? skip! = null;
+            if step.path is .some(index) && self.paths.get(index).conditional {
+                ir.Type[0] empty = [];
+                skip = body.add_block(body.parent_region(source), empty[..]);
             }
-            item.emit(p, body, block, self.paths.slice(), self.elements.slice(), loc);
-            emitted = true;
+            step.emit(p, body, source$.mut_ref(), slot, self.paths.slice(), self.elements.slice(), skip, loc);
+            if skip is .some(next) {
+                p.jump(body, source, next, loc);
+                source = next;
+            }
         }
-        return emitted;
-    }
-
-    /// 写回时已有的具体析构可能分裂多个块，保留各字段在该次写入之前的插入位置。
-    public Void bind_write(Self&! self, Int first, ir.Block source, ir.Operation store) {
-        _ write = ownership.Write(source = source, store = store);
-        for Int i in first..self.boundaries.len() { self.boundaries.mut_ref_at(i).write = write; }
-    }
-
-    public Void leave(Self&! self, Int depth) {
-        Int i! = self.entries.len();
-        while i > 0 && self.entries.get(i - 1).depth >= depth { i -= 1; }
-        self.entries.truncate(i);
+        return source;
     }
 }
 
@@ -464,6 +336,16 @@ Bool owns_fields(ir.Context& ctx, jiang.symbols.Symbols& names, ir.Type t) {
         if (jiang.shapes.needs_cleanup(ctx, names, child)) { return true; }
     }
     return false;
+}
+
+/// 模板的形参槽看不到具体析构器。按应用签名补齐按值参数的清理，未作为参数传入的类型不产生依赖。
+public Void parameters(
+    ir.Context& ctx, jiang.symbols.Symbols& names, ir.Attribute signature, list.ArrayList<ir.Symbol>&! queue
+) {
+    for Int i in 0..func.arity(ctx, signature) {
+        _ t = func.component(ctx, signature, i + 1)$.some();
+        if (ctx.parameters(t).length > 0) { dependencies(ctx, names, t, queue); }
+    }
 }
 
 /// 选定函数和编译期求值都需要在发射清理操作之前加载隐式调用的析构器。
@@ -576,9 +458,10 @@ ir.Location? owner_exits(
                 _ formal = if field is .some(n) { fields.get(n).t } else { t };
                 // 直接任务按叶子位置参与同一轮取消，堆任务只释放拥有者。
                 _ child = coroutines.task_result(p.ctx$.ref(), formal) != null;
-                _ status = ownership.slot_transfer(p.ctx$.ref(), body, storage, start, ops, formal,
-                    fields, field, points.slice(), if child { tasks$.mut_ref() } else { exits$.mut_ref() });
-                if (status != .complete && status != .conditional) { return body.location(storage); }
+                if (!ownership.slot_transfer(p.ctx$.ref(), body, storage, start, ops, formal, fields, field,
+                    points.slice(), if child { tasks$.mut_ref() } else { exits$.mut_ref() })) {
+                    return body.location(storage);
+                }
             }
         }
     }
@@ -592,7 +475,8 @@ Void record_reads(
     small.SmallVector<ir.Type>&! active
 ) {
     if (ownership.loans.width(ctx, t) == 0) { return; }
-    if jiang.shapes.destructor(ctx, names, t) != null || jiang.objects.owns(ctx, t) {
+    if jiang.shapes.destructor(ctx, names, t) != null || jiang.objects.owns(ctx, t)
+        || jiang.captures.consumes_environment(ctx, t) {
         contracts.drops.add(ownership.regions.DropRead(slot = slot, before = before, start = start, t = t,
             anchor = anchor));
         return;
@@ -622,10 +506,88 @@ Void record_reads(
     if (aggregate.is_named_record(ctx, t)) { active.remove_last(); }
 }
 
+/// 覆盖前清理旧环境，移出后重新写入的环境不影响原值。共享观察不改变槽内版本。
+Bool owners_at(
+    convert.Context& p, ir.Body& body, ir.Operation storage, ir.Operation before, small.SmallVector<ir.Value>&! values
+) {
+    _ ctx = p.ctx$.ref();
+    _ ops = p.loan_ops();
+    if (ctx.prototype(body.name(storage)) != ops.slots.local) { return false; }
+    _ initial = body.input(storage, 0);
+    if (jiang.captures.owner(ctx, body.type_of(initial)) == null) { return false; }
+    _ slot = liveness.Part(value = body.result(storage));
+    _ writes! = small.SmallVector<liveness.Write>();
+    Int? cursor! = body.first_use(slot.value);
+    while cursor is .some(i) {
+        _ use = body.use_at(i);
+        cursor = use.next;
+        _ kind = ctx.prototype(body.name(use.user));
+        if (kind == ops.effects.field || kind == ops.effects.take) { continue; }
+        if kind == ops.effects.borrow && ownership.loans.writable(ctx, body.type_of(body.result(use.user))) == false {
+            continue;
+        }
+        if (kind != ops.effects.store) { return false; }
+        _ source = liveness.Part(value = body.input(use.user, 1));
+        writes.add(liveness.Write(writer = use.user, slot = slot, source = source));
+    }
+    if (writes.empty()) { values.add(initial); return true; }
+    writes.add(liveness.Write(writer = storage, slot = slot, source = liveness.Part(value = initial)));
+    _ load = liveness.Read(reader = before, slot = slot, leaf = 0);
+    liveness.Clear[0] clears = [];
+    _ prior = values.len();
+    Int start! = 0;
+    while start < writes.len() {
+        _ end = if start + 64 < writes.len() { start + 64 } else { writes.len() };
+        _ versions = liveness.Versions(body, writes.slice(), clears[..], start, end);
+        _ mask = versions.sources(load);
+        for Int i in start..end {
+            if ((mask & (UInt64(1) << UInt64(i - start))) != 0) { values.add(writes.get(i).source.value); }
+        }
+        start = end;
+    }
+    return values.len() > prior;
+}
+
+/// 不要求所有分支选择同一个环境，只要求每个到达的环境都不读取捕获。
+Bool release_only(
+    convert.Context& p, jiang.symbols.Symbols& names, ir.Body& body, ownership.Exit item,
+    jiang.specialization.BorrowFact[]&? facts
+) {
+    guard item.field == null && facts is .some(items) else { return false; }
+    _ ctx = p.ctx$.ref();
+    _ values! = small.SmallVector<ir.Value>();
+    if (!owners_at(p, body, body.operation(item.slot), body.operation(item.before), values$.mut_ref())) {
+        return false;
+    }
+    Int cursor! = 0;
+    while cursor < values.len() {
+        _ value = values.get(cursor);
+        cursor += 1;
+        if body.definition(value) is .result(move, _) && ctx.prototype(body.name(move)) == p.loan_ops().effects.take
+            && body.definition(body.input(move, 0)) is .result(source, _) {
+            if (cursor > body.operation_count() || !owners_at(p, body, source, move, values$.mut_ref())) {
+                return false;
+            }
+            continue;
+        }
+        Bool found! = false;
+        for fact in items {
+            guard fact is .closure(source, _, env) && source == value.index
+                && mem.boxed(ctx, body.type_of(body.value(env))) is .some(t) else { continue; }
+            if (jiang.shapes.needs_cleanup(ctx, names, t, dependent = true)) { return false; }
+            found = true;
+            break;
+        }
+        if (!found) { return false; }
+    }
+    return true;
+}
+
 public ir.Location? template_reads(
     convert.Context& p, jiang.applications.Bindings& bindings, ir.Body& body,
-    ownership.loans.Scope[]& scopes, ownership.regions.Contracts&! contracts
+    jiang.specialization.DefinitionFacts& facts, ownership.regions.Contracts&! contracts
 ) {
+    _ scopes = facts.scopes.slice();
     _ ctx = p.ctx$.ref();
     _ fields! = ownership.projections.Fields();
     _ plan! = list.ArrayList<ownership.Exit>();
@@ -633,7 +595,9 @@ public ir.Location? template_reads(
     if owner_exits(p, bindings, body, scopes, fields$.mut_ref(), plan$.mut_ref(), children$.mut_ref())
         is .some(site) { return site; }
     for item in plan.slice() {
-        _ slot = body.result(body.operation(item.slot));
+        _ storage = body.operation(item.slot);
+        if release_only(p, bindings.names, body, item, facts.borrows.slice()) { continue; }
+        _ slot = body.result(storage);
         _ root = p.element(body.type_of(slot))$.some();
         Int start! = 0;
         Int repeat! = 1;
@@ -665,8 +629,8 @@ public ir.Location? template_reads(
 
 /// 倒序执行计划。先登记外层释放，再登记子对象，最后登记需要观察完整对象的析构器。
 Void schedule(
-    convert.Context& p, jiang.applications.Bindings& bindings, ir.Body&! body, ir.Block block, ir.Value slot,
-    ir.Location loc, Plan&! plan, ir.Type t, Int? path, Bool recursive,
+    convert.Context& p, jiang.applications.Bindings& bindings, ir.Body& body,
+    Plan&! plan, ir.Type t, Int? path, Bool recursive,
     ownership.projections.Range? range = null
 ) {
     if recursive && aggregate.is_named_record(p.ctx$.ref(), t) {
@@ -677,7 +641,7 @@ Void schedule(
             _ target = ownership.recursive_drop(ctx, caller, t);
             ir.Type[1] types = [p.destination(t)];
             _ signature = func.signature(ctx, target, p.source.unit_type, types[..]);
-            plan.add(p, body, block, 0, slot, .destroy(p.destructor(types[0]), signature), true, loc, path);
+            plan.add(.destroy(p.destructor(types[0]), signature), path);
             return;
         }
         plan.active.add(t);
@@ -685,23 +649,23 @@ Void schedule(
     if (coroutines.handle_result(p.ctx$.ref(), t) != null) {
         // 直接子任务在当前作用域内结束。堆任务的最终回收由执行方和拥有者共同负责。
         _ kind = if mem.boxed(p.ctx$.ref(), t) == null { p.tasks.cancel_and_wait } else { p.tasks.release_owner };
-        plan.add(p, body, block, 0, slot, .finish_task(kind), true, loc, path);
+        plan.add(.finish_task(kind), path);
         return;
     }
     if jiang.objects.View.decode(p.ctx$.ref(), t) is .some(view) && view.owned {
         _ table = jiang.objects.owner_table(p.ctx$.ref(), bindings.names, p.resolution.ops, p.word, view.protocol);
-        plan.add(p, body, block, 0, slot, .discard_object(table), true, loc, path);
+        plan.add(.discard_object(table), path);
         return;
     }
     if (jiang.captures.consumes_environment(p.ctx$.ref(), t)) {
-        plan.add(p, body, block, 0, slot, .discard_closure, true, loc, path);
+        plan.add(.discard_closure, path);
         return;
     }
     if mem.boxed(p.ctx$.ref(), t) is .some(element) {
-        plan.add(p, body, block, 0, slot, .release(false), true, loc, path);
+        plan.add(.release, path);
         if (jiang.shapes.needs_cleanup(p.ctx$.ref(), bindings.names, element)) {
             _ child = plan.project(path, .pointee);
-            schedule(p, bindings, body, block, slot, loc, plan, element, child, true);
+            schedule(p, bindings, body, plan, element, child, true);
         }
         return;
     }
@@ -710,14 +674,14 @@ Void schedule(
     if (owned != null || fixed != null) {
         _ element = if fixed is .some(array) { array.element } else { owned$.some().element };
         if (owned != null) {
-            plan.add(p, body, block, 0, slot, .release(false), true, loc, path);
+            plan.add(.release, path);
             if (!jiang.shapes.needs_cleanup(p.ctx$.ref(), bindings.names, element)) { return; }
         }
-        _ first = plan.element_count();
+        _ first = plan.elements.len();
         _ item = plan.project(null, .item);
-        schedule(p, bindings, body, block, slot, loc, plan, element, item, true);
-        _ end = plan.element_count();
-        plan.add(p, body, block, 0, slot, .elements(first, end, range), true, loc, path);
+        schedule(p, bindings, body, plan, element, item, true);
+        _ end = plan.elements.len();
+        plan.add(.elements(first, end, range), path);
         return;
     }
     if aggregate.sum_storage(p.ctx$.ref(), t) is .some(storage) {
@@ -733,7 +697,7 @@ Void schedule(
             _ d = p.ctx.signature(p.source.func).dialect;
             _ label = jiang.ConstArg.literal(p.ctx$.ref(), d, storage, bits)$.some();
             _ child = plan.project(path, .variant(i, label));
-            schedule(p, bindings, body, block, slot, loc, plan, payload, child, true);
+            schedule(p, bindings, body, plan, payload, child, true);
         }
         return;
     }
@@ -744,7 +708,7 @@ Void schedule(
             _ field = aggregate.element(p.ctx$.ref(), t, index)$.some();
             if (!jiang.shapes.needs_cleanup(p.ctx$.ref(), bindings.names, field)) { continue; }
             _ child = plan.project(path, .field(index));
-            schedule(p, bindings, body, block, slot, loc, plan, field, child, true);
+            schedule(p, bindings, body, plan, field, child, true);
         }
     }
     if jiang.shapes.destructor(p.ctx$.ref(), bindings.names, t) is .some(symbol) {
@@ -752,7 +716,7 @@ Void schedule(
         _ target = jiang.applications.destructor(p.ctx$.ref(), bindings.names, symbol, t);
         _ signature = func.signature(p.ctx$.ref(), target, p.source.unit_type, types[..]);
         _ drop = p.destructor(types[0]);
-        plan.add(p, body, block, 0, slot, .destroy(drop, signature), true, loc, path);
+        plan.add(.destroy(drop, signature), path);
     }
     if recursive && aggregate.is_named_record(p.ctx$.ref(), t) { plan.active.remove_last(); }
 }
@@ -762,11 +726,9 @@ public ir.Block release_owner(
     ir.Value slot, ir.Location loc, Bool recursive = false, ownership.projections.Range? range = null
 ) {
     _ t = p.element(body.type_of(slot))$.some();
-    _ plan! = Plan(true);
-    schedule(p, bindings, body, block, slot, loc, plan$.mut_ref(), t, null, recursive, range);
-    _ end! = block;
-    plan.emit(p, body, end$.mut_ref(), 0, loc);
-    return end;
+    _ plan! = Plan();
+    schedule(p, bindings, body, plan$.mut_ref(), t, null, recursive, range);
+    return plan.emit(p, body, block, slot, loc);
 }
 
 public ir.Symbol? recursive_call(convert.Context& p, ir.Body& body, ir.Operation op) {
@@ -1107,7 +1069,8 @@ Void domain_caches(
 /// 同一位置连续登记，只有合流后无法静态判断是否移出的路径才需要运行期标志。
 public ir.Location? release_owners(
     convert.Context& p, jiang.applications.Bindings& bindings, ir.Body&! body,
-    ownership.loans.Scope[]& scopes, Bool constructor, Positions&! positions
+    ownership.loans.Scope[]& scopes, Bool constructor, Positions&! positions,
+    jiang.specialization.BorrowFact[]&? facts = null
 ) {
     _ ctx = p.ctx$.ref();
     _ pending! = list.ArrayList<(ir.Operation, ir.Value)>();
@@ -1147,12 +1110,22 @@ public ir.Location? release_owners(
             range = ownership.projections.Range(first = step.index, end = limit);
             path = step.parent;
         }
+        Int? environment! = null;
         for item in exits[start..i] {
+            // 释放环境沿用普通堆字段清理。存活标志跟踪拥有者，清理动作取决于各出口之前的版本。
+            Int? target! = path;
+            if release_only(p, bindings.names, body, item, facts) {
+                if (environment == null) {
+                    _ t = aggregate.element(ctx, item.formal, 0)$.some();
+                    environment = fields.add(ownership.projections.Field(parent = null, index = 0, t = t));
+                }
+                target = environment;
+            }
             // 同步回调被取消时，尚未等待的拥有任务可能借用同步调用者的栈。
             // 取消出口等待它们结束，正常退出仍按释放句柄检查逃逸。
             _ drain = sync && field == null && body.name(body.operation(item.before)) == p.control.cancelled
                 && mem.boxed(ctx, item.formal) != null && coroutines.handle_result(ctx, item.formal) != null;
-            emit_exit(p, bindings, body, fields$.ref(), positions, item, flag, path, range,
+            emit_exit(p, bindings, body, fields$.ref(), positions, item, flag, target, range,
                 if drain { p.tasks.cancel_and_wait } else { null });
         }
     }

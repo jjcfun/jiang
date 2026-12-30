@@ -94,12 +94,16 @@ public struct Declaration: Copyable, Sendable {
     /// 调用、取址与存储绑定都读取原声明。投影后的要求只在使用点具有具体签名。
     public Bool observe(self, ir.Context& ctx, members.Resolution& resolution, Fn<Void, ir.RequestObservation>&? sink) {
         guard sink is .some(record) else { return true; }
-        _ symbol = func.symbol(ctx, self.signature)$.some();
-        _ key = resolution.ops.signature_key(ctx, symbol);
-        guard ctx.shared.read(key) is .some(read)
-            && (self.trait_receiver != null || read.value == self.signature) else { return false; }
+        guard self.observation(ctx, resolution) is .some(read) else { return false; }
         record(read);
         return true;
+    }
+
+    public ir.RequestObservation? observation(self, ir.Context& ctx, members.Resolution& resolution) {
+        _ symbol = func.symbol(ctx, self.signature)$.some();
+        guard ctx.shared.read(resolution.ops.signature_key(ctx, symbol)) is .some(read)
+            && (self.trait_receiver != null || read.value == self.signature) else { return null; }
+        return read;
     }
 
     public Void dump(self, ir.Context& ctx, std.StringBuilder&! text, Bool newline = true) {
@@ -755,7 +759,7 @@ public struct Index: Movable, Sendable {
     public Issue? collect(
         Self&! self, ir.Context& ctx, members.Resolution& resolution, source.FunctionOps ops,
         ir.Body& item, Int? imported, Bool syntax_only, ir.Symbol? reserved = null, Bool library = false,
-        Int input = -1
+        Int input = -1, Bool deferred = false
     ) {
         _ loc = item.location(item.root());
         _ owner = self.names.owner_at(loc);
@@ -866,7 +870,9 @@ public struct Index: Movable, Sendable {
             self.pending.add(.record(record, symbol, loc, owner));
             return null;
         }
-        guard ops.verified_header(ctx, item) is .some(method) else {
+        // 跨进程恢复只提供声明。真正加载时仍验证完整函数区域。
+        _ header = if deferred { ops.header(ctx, item) } else { ops.verified_header(ctx, item) };
+        guard header is .some(method) else {
             return Issue(location = loc, code = "invalid_syntax");
         }
         if (syntax_only) { return null; }
@@ -1822,19 +1828,25 @@ public struct Index: Movable, Sendable {
     }
 
     /// 结构变更要求声明独立。完整组只改正文时，初值和默认体沿用原声明身份。
-    Bool editable(ir.Context& ctx, source.Method method, Bool body_only = false, Bool file_group = false) {
-        if (method.form != .definition || method.entry != null || method.link_name != null
-            || method.async_attr != null) { return false; }
+    public Bool editable(ir.Context& ctx, source.Method method, Bool body_only = false, Bool file_group = false) {
+        return method.form == .definition && method.link_name == null
+            && Self.independent_function(ctx, method, body_only, file_group);
+    }
+
+    /// 只判断函数形状。链接声明不能原位编辑，跨进程使用前还须核对链接名和 ABI。
+    public Bool independent_function(
+        ir.Context& ctx, source.Method method, Bool body_only = false, Bool file_group = false
+    ) {
+        if ((method.form != .definition && !method.external()) || method.entry != null || method.async_attr != null) {
+            return false;
+        }
         // 具名初值沿用定义的检查版本。声明头仍须相同，已写入类型的布局由发布方核对。
         if (method.evaluation != null) { return (body_only || file_group) && method.named_initializer(); }
         // 正文替换已核对声明属性，沿用同一个容器、泛型形参和约束。
         if (body_only) { return true; }
         if (method.container != null || method.parameters != null || method.clauses != null
             || method.default_kind != .absent) { return false; }
-        for Int i in 0..method.inputs.length {
-            if (method.inputs.get(ctx, i)$.some().has_default()) { return false; }
-        }
-        return true;
+        return !method.inputs.has_defaults(ctx);
     }
 
     /// 声明身份不变时原位撤回已物化的签名。共享同名外部链接的声明仍由整组重新核对 ABI。
@@ -2427,8 +2439,11 @@ public struct Index: Movable, Sendable {
         return self.apply(ctx, pending.source(), decl.signature, bound, loc, pending.batch$.mut_ref());
     }
 
-    public Issue? check_exports(self, ir.Context& ctx, members.Resolution& resolution) {
-        return surface.check(ctx, resolution, self.names$.ref(), self.aliases$.ref());
+    public Issue? check_exports(
+        self, ir.Context& ctx, members.Resolution& resolution, Bool library = false,
+        Fn<Void, Int, ir.Symbol>&? emit = null
+    ) {
+        return surface.check(ctx, resolution, self.names$.ref(), self.aliases$.ref(), library, emit);
     }
 
     /// 重新匹配形参位置和实参类型。原始 SSA 值先按源码顺序求值，候选只产生位置映射。
@@ -2610,11 +2625,9 @@ public struct Index: Movable, Sendable {
             }
         }
         while true {
-            Fn<Void, ir.RequestObservation> observe = { [ref! reads] read => reads.add(read); };
             _ next = try round.work.link(ctx, resolution, self.names$.ref(),
-                self.aliases.implementations$.ref(), self.layouts(), round.required$.mut_ref(), observe$.ref())
+                self.aliases.implementations$.ref(), self.layouts(), round.required$.mut_ref(), round.inputs$.mut_ref())
                 catch issue { return .failed(issue); };
-            round.record(reads$.mut_ref());
             guard next is .some(key, provider, instance, site) else { break; }
             guard self.names.header(key) is .some(header) && header.requirement is .some(parent)
                 else { return .failed(Issue(location = site, code = "missing_definition")); }
@@ -2656,45 +2669,6 @@ public struct Index: Movable, Sendable {
 
     public shapes.Table&! layouts_mut(Self&! self) { return self.aliases.lifetimes$.mut_ref(); }
 
-    /// 单函数请求沿 IR 签名回到已登记的定义。具体实例由对应的参数化定义提供。
-    /// 只有具备完整定义的直接方法可以证明返回来源或接收者字段已清空。
-    public ir.Symbol? receiver_definition(self, ir.Context& ctx, ir.Attribute signature) {
-        guard func.symbol(ctx, signature) is .some(symbol)
-            && self.names.header(symbol) is .some(header) && header.generic == null
-            && header.method.container != null && !header.method.is_static
-            && header.method.form == .definition && header.method.lifetime_attr == null
-            && func.component(ctx, signature, 1) is .some(input) && loan_types.referent(ctx, input) != null
-            && self.layouts().width(input) > 1 else { return null; }
-        _ count = self.layouts().width(func.component(ctx, signature, 0)$.some());
-        if (count == 1 && func.contract(ctx, signature) != null) { return symbol; }
-        if (count == 0 && loan_types.writable(ctx, input) == true) { return symbol; }
-        return null;
-    }
-
-    /// 同步回调可能把实参写入捕获的外部槽。只有能检查正文的调用才能提供来源证明。
-    public Bool callback_definition(self, ir.Context& ctx, ir.Attribute signature) {
-        guard func.symbol(ctx, signature) is .some(symbol)
-            && self.names.header(symbol) is .some(header) && header.generic == null
-            && header.method.container == null && header.method.form == .definition
-            && !func.is_async(ctx, signature) && func.is_unit(ctx, func.component(ctx, signature, 0)$.some())
-            else { return false; }
-        Bool input! = false;
-        Bool callback! = false;
-        for Int i in 0..func.arity(ctx, signature) {
-            _ t = func.component(ctx, signature, i + 1)$.some();
-            if (loan_types.writable(ctx, t) == false) { input = true; }
-            if closure.callable_once(ctx, t) == false && closure.pointer_type(ctx, t) is .some(pointer)
-                && !func.is_async(ctx, pointer) && func.is_unit(ctx, func.component(ctx, pointer, 0)$.some())
-                && func.arity(ctx, pointer) > 0 { callback = true; }
-        }
-        return input && callback;
-    }
-
-    public ir.Symbol? proof_definition(self, ir.Context& ctx, ir.Attribute signature) {
-        if (self.callback_definition(ctx, signature)) { return func.symbol(ctx, signature); }
-        return self.receiver_definition(ctx, signature);
-    }
-
     public ir.Symbol? definition(self, ir.Context& ctx, ir.Symbol symbol) {
         guard self.names.origin(ctx, symbol) is .some(header) else { return null; }
         // 尚未选择实现的 Trait 要求只有签名，不是待载入的函数定义。
@@ -2719,6 +2693,8 @@ public struct Index: Movable, Sendable {
         guard self.aliases.implementations.equatable is .some(protocol) else { return false; }
         return constraints.includes_trait(ctx, self.layouts().formals.bounds(ctx, parameter).named, protocol);
     }
+
+    public providers.Table& implementations(self) { return self.aliases.implementations$.ref(); }
 
     public shapes.Table& layouts(self) { return self.aliases.lifetimes$.ref(); }
 
@@ -2977,18 +2953,32 @@ public struct Index: Movable, Sendable {
         return Candidate(header = header$.get()).bind(ctx, signature);
     }
 
+    /// 名字已绑定时布局仍可能尚未求出。导出只读已发布的结果，复核可以按原文件请求声明类型。
+    public (Bool exported, ir.Parameter? target, ir.Type? layout)? type_binding(
+        self, ir.Context& ctx, members.Resolution& resolution, Int owner, ir.Attribute name, Bool resolve = false
+    ) {
+        guard self.aliases.names.lookup(owner, name) is .some(binding) else { return null; }
+        _ target! = self.aliases.published(ctx, resolution, binding.key);
+        ir.Type? layout! = null;
+        if target is .some(.type_ref(t)) { layout = t; }
+        else if target is .some(.symbol_ref(symbol)) { layout = resolution.layout(ctx, symbol); }
+        if resolve && layout == null {
+            _ site = ir.Location(source = self.names.file_at(owner), start = 0, length = 0);
+            layout = try self.declared_type(ctx, resolution, name, site, null)
+                catch { return (binding.exported, target, layout); };
+            target = self.aliases.published(ctx, resolution, binding.key);
+        }
+        return (binding.exported, target, layout);
+    }
+
     /// 与包接口检查共用别名结果。路径转发原声明，具体类型别名保留已替换的实参。
     public ir.Type? named_type(
         self, ir.Context& ctx, members.Resolution& resolution, Int owner, UInt8[]& name, Bool external
     ) {
-        _ aliases = self.aliases$.ref();
         guard self.names.file_at(owner) != null
-            && aliases.names.lookup(owner, source.spelling(ctx, name)) is .some(binding)
-            && (!external || binding.exported)
-            && aliases.published(ctx, resolution, binding.key) is .some(item) else { return null; }
-        if item is .type_ref(t) { return t; }
-        if item is .symbol_ref(symbol) { return resolution.layout(ctx, symbol); }
-        return null;
+            && self.type_binding(ctx, resolution, owner, source.spelling(ctx, name)) is .some(exported, _, layout)
+            && (!external || exported) else { return null; }
+        return layout;
     }
 
     /// 只读已交付的声明类型，保留模板的形式参数。按实例访问字段仍使用替换后的类型。
@@ -3506,17 +3496,28 @@ public struct Index: Movable, Sendable {
                 && constants.contiguous_element(ctx, base) != null
                 && self.aliases.implementations.groups.get(record.index) is .some(group)
                 && !group.has_members { continue; }
-            _ exported = self.names.exported(parent);
             ir.Attribute? instance! = null;
             if ctx.arguments(traits)[i] is .attribute(term)
                 && constraints.Bounds(named = traits).instance(ctx, parent) == null { instance = term; }
-            ir.Symbol? next! = self.names.last_requirement(parent);
-            while next is .some(symbol) {
-                _ header = self.names.header(symbol)$.some()$.get();
-                next = header.previous;
-                if self.implementation(ctx, resolution, record, base, header, loc,
-                    exported, instance) is .some(issue) { return issue; }
-            }
+            if self.require_methods(ctx, resolution, record, base, parent, loc, instance)
+                is .some(issue) { return issue; }
+        }
+        return null;
+    }
+
+    /// 已绑定的提供方按声明顺序检查协议要求。按需调用只请求实际使用的单项。
+    @life()
+    async Issue? require_methods(
+        self, ir.Context& ctx, members.Resolution& resolution, ir.Symbol record, ir.Type base,
+        ir.Symbol parent, ir.Location loc, ir.Attribute? instance = null
+    ) {
+        _ exported = self.names.exported(parent);
+        ir.Symbol? next! = self.names.last_requirement(parent);
+        while next is .some(symbol) {
+            _ header = self.names.header(symbol)$.some()$.get();
+            next = header.previous;
+            if self.implementation(ctx, resolution, record, base, header, loc,
+                exported, instance) is .some(issue) { return issue; }
         }
         return null;
     }
@@ -3666,11 +3667,10 @@ public struct Index: Movable, Sendable {
     }
 
     @life()
-    async Issue? require_implementation(
+    public async Issue? require_implementation(
         self, ir.Context& ctx, members.Resolution& resolution, ir.Symbol record,
-        ir.Symbol parent, Header header, ir.Location loc, ir.Attribute? instance = null
+        ir.Symbol parent, Header? header, ir.Location loc, ir.Attribute? instance = null
     ) {
-        _ exported = self.names.exported(parent);
         ir.Type pattern;
         if self.aliases.implementations.groups.get(record.index) is .some(group) {
             pattern = group.target$.some();
@@ -3679,7 +3679,11 @@ public struct Index: Movable, Sendable {
                 else { return Issue(location = loc, code = "missing_definition"); }
             pattern = t;
         }
-        return self.implementation(ctx, resolution, record, pattern, header, loc, exported, instance);
+        if header is .some(item) {
+            return self.implementation(ctx, resolution, record, pattern, item, loc,
+                self.names.exported(parent), instance);
+        }
+        return self.require_methods(ctx, resolution, record, pattern, parent, loc, instance);
     }
 
     Bool duplicate_requirement(self, ir.Context& ctx, Targets& result, Declaration candidate) {
@@ -3815,9 +3819,7 @@ public struct Index: Movable, Sendable {
             self.names.owner_at(loc), candidate.generic, base, loc) catch issue { throw issue; };
         guard selected is .some(binding) else { return null; }
         if (parametric.parameter_symbol(ctx, base) == null) {
-            ir.Symbol? provider! = binding.provider(ctx, base, parent);
-            if (provider == null) { provider = aggregate.nominal_symbol(ctx, base); }
-            guard provider is .some(record) else { return null; }
+            guard binding.provider_for(ctx, base, parent) is .some(record) else { return null; }
             if self.require_implementation(ctx, resolution, record, parent, header, loc) is .some(issue) {
                 throw issue;
             }
@@ -4083,6 +4085,14 @@ public struct Index: Movable, Sendable {
         }
         _ signature = try self.produce(ctx, resolution, header, ticket) catch issue { throw issue; };
         return candidate.bind(ctx, signature)$.some();
+    }
+
+    /// 复核直接读取时仍由正常签名任务求解。只返回与本轮声明同时有效的凭据。
+    public async ir.RequestObservation? signature_read(
+        self, ir.Context& ctx, members.Resolution& resolution, Header header
+    ) {
+        _ decl = try self.signature(ctx, resolution, Candidate.direct(header)) catch { return null; };
+        return decl.observation(ctx, resolution);
     }
 
     /// 独立任务只携带符号和凭据。立即计算的路径已经持有声明头，无需再次查表。
@@ -4398,6 +4408,7 @@ public struct Targets: Movable {
     public ir.Symbol? contextual! = null;
     Bool hidden! = false;
     public small.SmallVector<Declaration> candidates! = small.SmallVector<Declaration>();
+
 }
 
 /// 候选只携带声明头和调用点的匹配信息，可以在不借用符号表和声明图的任务中等待签名。
@@ -4546,7 +4557,7 @@ public struct Constraints: Movable {
     }
 
     Bool current(self, ir.Context& ctx, members.Resolution& resolution) {
-        if (!self.work.current(resolution)) { return false; }
+        if (!self.work.current(ctx, resolution)) { return false; }
         for read in self.inputs.slice() { if (!ctx.shared.current(read)) { return false; } }
         return true;
     }

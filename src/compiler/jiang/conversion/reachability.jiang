@@ -21,18 +21,24 @@ public Bool platform_entry(UInt8[]& name) {
         || string.equal(name, "_start") || string.equal(name, "__jiang_linux_start_from_stack");
 }
 
+public alias Use = convert.Use;
+public alias Observe = Fn<Void, ir.Attribute, Use, ir.Attribute>;
+
 /// 定义顺序独立于函数体存储顺序。特化计划只在可达时转为独占的运行期函数体。
 @region(a)
 enum Source: Copyable {
     @life(a)
     retained(ir.Body& body),
     owned(Int index),
-    planned(Int index, Int checked, ir.Symbol symbol, Bool share),
+    planned(Int index, Int checked, ir.Symbol symbol, Bool primary),
 }
 
 @region(a)
 public struct Program: Movable {
     public Bool library = false;
+    /// 混合交付时，待所有定义登记完成后按声明顺序启动链接根。
+    public Bool defer_links = false;
+    public map.WyHashMap<Int, Bool> exposed! = map.WyHashMap<Int, Bool>();
     public jiang.applications.Definitions templates! = jiang.applications.Definitions();
     @life(a)
     list.ArrayList<Source> sources! = list.ArrayList<Source>();
@@ -41,6 +47,7 @@ public struct Program: Movable {
     list.ArrayList<ir.Body> bodies! = list.ArrayList<ir.Body>();
     public list.ArrayList<Bool> live! = list.ArrayList<Bool>();
     public Bool uses_heap! = false;
+    public Bool rewritten! = false;
     map.WyHashMap<Int, Int> definitions! = map.WyHashMap<Int, Int>();
     list.ArrayList<Int> pending! = list.ArrayList<Int>();
     Int cursor! = 0;
@@ -50,6 +57,15 @@ public struct Program: Movable {
     public Void exports(Self&! self, convert.Context& p) {
         p.resolution.exported_globals(p.ctx$.ref(), self.globals$.mut_ref());
         for binding in self.globals.slice() { self.requested.set(binding.symbol.index, true); }
+    }
+
+    /// 复用和扫描共用首次取址顺序。静态字节只归本单元，无需请求独立初值。
+    Void request_global(Self&! self, ir.Context& ctx, ir.Attribute attr) {
+        _ binding = mem.Global.decode(ctx, attr)$.some();
+        _ key = binding.symbol.index;
+        if (self.requested.has(key) || mem.byte_data(ctx, binding.symbol) != null) { return; }
+        self.requested.set(key, true);
+        self.globals.add(binding);
     }
 
     /// 静态初值也有独立的 Body。取址边和函数体一样参与扫描，与字段嵌套层数无关。
@@ -74,7 +90,7 @@ public struct Program: Movable {
             guard func.linkage(ctx, attr) is .some(link) else { return; }
             // 导出定义覆盖先登记的无体声明，源码符号和链接别名均指向同一函数体。
             self.definitions.set(link.index, index);
-            if (self.library && platform_entry(ctx.symbol_name(link))) { return; }
+            if (self.defer_links || self.library && platform_entry(ctx.symbol_name(link))) { return; }
         }
         // 静态存储和外部符号是独立的运行期根。
         Self.mark(self.live$.mut_ref(), self.pending$.mut_ref(), index);
@@ -128,13 +144,21 @@ public struct Program: Movable {
         Self&! self, ir.Context& ctx, ir.Attribute signature, Int checked, Bool share, jiang.specialization.Plan plan
     ) {
         _ index = self.plans.len();
-        self.register(ctx, signature, .planned(index, checked, func.symbol(ctx, signature)$.some(), share));
+        _ symbol = func.symbol(ctx, signature)$.some();
+        _ source = Source.planned(index, checked, symbol, !share);
+        self.register(ctx, signature, source);
         self.plans.add(plan);
     }
 
     public Int? definition_index(self, ir.Symbol symbol) {
         guard self.definitions.get(symbol.index) is .some(index) else { return null; }
         return index$.get();
+    }
+
+    public Void provide(Self&! self, ir.Symbol entry) {
+        if (!self.definitions.has(entry.index)) { return; }
+        self.exposed.set(entry.index, true);
+        self.start(entry);
     }
 
     public Void start(Self&! self, ir.Symbol entry) {
@@ -195,7 +219,8 @@ public struct Program: Movable {
             Int i! = self.pending.len();
             while i > 0 {
                 i -= 1;
-                _ slot = self.owned(self.pending.get(i))$.some();
+                _ index = self.pending.get(i);
+                _ slot = self.owned(index)$.some();
                 _ body = self.bodies.ref_at(slot);
                 if ((body.name(body.root()) == global) != globals) { continue; }
                 positions.set(slot, result.len());
@@ -217,12 +242,28 @@ public struct Program: Movable {
         return index;
     }
 
+    /// 按引用顺序选择直接调用的提供方，取址保留原实例。
+    ir.Attribute? follow(
+        Self&! self, convert.Context& p, jiang.applications.Bindings& bindings, Use use, ir.Attribute signature
+    ) {
+        _ ctx = p.ctx$.ref();
+        if func.linkage(ctx, signature) is .some(link) { self.start(link); return signature; }
+        guard self.resolve(p, bindings, signature) is .some(index) else { return null; }
+        _ actual = if use == .call { self.direct(ctx, index, signature) } else { signature };
+        if actual == signature { Self.mark(self.live$.mut_ref(), self.pending$.mut_ref(), index); }
+        else { self.start(func.symbol(ctx, actual)$.some()); }
+        return actual;
+    }
+
     /// 只有直接调用可以改写。函数取址仍保留原实例，即使先前已将它的直接调用合并。
     ir.Attribute direct(Self&! self, ir.Context& ctx, Int index, ir.Attribute signature) {
-        guard self.sources.get(index) is .planned(plan, checked, _, share) && share else { return signature; }
+        guard self.sources.get(index) is .planned(plan, checked, symbol, primary) && !primary
+            else { return signature; }
         _ callable = func.pointer_from_signature(ctx, signature);
-        return self.groups.get_or_insert(checked, parametric.Sharing())
+        _ target = self.groups.get_or_insert(checked, parametric.Sharing())
             .direct(self.plans.ref_at(plan).elaboration.arguments$.ref(), callable, signature);
+        if (target == signature) { self.sources.set(index, .planned(plan, checked, symbol, true)); }
+        return target;
     }
 
     public (Int, jiang.specialization.Plan)? plan(
@@ -266,7 +307,8 @@ public struct Program: Movable {
         Self&! self, convert.Context& p, jiang.applications.Bindings& bindings, ir.Attribute signature
     ) {
         _ symbol = func.symbol(p.ctx$.ref(), signature)$.some();
-        if self.definition_index(symbol) is .some(existing) { return existing; }
+        _ existing = self.definition_index(symbol);
+        if (existing != null) { return existing; }
         _ logical = func.logical(p.ctx$.ref(), signature);
         guard self.plan(p, bindings, logical)
             is .some(checked, plan) else { return null; }
@@ -292,48 +334,44 @@ public struct Program: Movable {
     }
 
     public ir.Location? scan(
-        Self&! self, convert.Context& p, Int index, jiang.applications.Bindings& bindings
+        Self&! self, convert.Context& p, Int index, jiang.applications.Bindings& bindings,
+        Observe&? reads = null, Int[]&? sites = null, Fn<Void, Int>&? collect = null
     ) {
-        _ count = self.body(index).operation_count();
-        for Int i in 1..count {
+        self.rewritten = false;
+        _ count = if sites is .some(items) { items.length } else { self.body(index).operation_count() - 1 };
+        for Int cursor in 0..count {
+            _ i = if sites is .some(items) { items[cursor] } else { cursor + 1 };
             _ body = self.body(index);
             _ op = body.operation(i);
             _ kind = p.ctx.prototype(body.name(op));
             if (kind == p.memory.globals.address_of) {
-                _ binding = mem.Global.decode(p.ctx$.ref(), body.attrs(op)[0])$.some();
-                _ key = binding.symbol.index;
-                if (!self.requested.has(key) && mem.byte_data(p.ctx$.ref(), binding.symbol) == null) {
-                    self.requested.set(key, true);
-                    self.globals.add(binding);
-                }
+                if collect is .some(save) { save(i); }
+                _ attr = body.attrs(op)[0];
+                if reads is .some(trace) { trace(body.attrs(body.root())[0], .global, attr); }
+                self.request_global(p.ctx$.ref(), attr);
                 continue;
             }
-            if (kind == p.memory.heap.reserve || kind == p.memory.heap.alloc || kind == p.memory.heap.free
-                || kind == p.memory.buffer_alloc || kind == p.memory.buffer_free) { self.uses_heap = true; continue; }
+            if p.heap_use(kind) {
+                if collect is .some(save) { save(i); }
+                self.uses_heap = true;
+                continue;
+            }
             if (kind != p.functions.call && kind != p.functions.address_of) { continue; }
+            if collect is .some(save) { save(i); }
             _ signature = body.attrs(op)[0];
-            if func.linkage(p.ctx$.ref(), signature) is .some(link) {
-                if self.definitions.get(link.index) is .some(target) {
-                    Self.mark(self.live$.mut_ref(), self.pending$.mut_ref(), target$.get());
-                }
-                continue;
-            }
+            _ owner = body.attrs(body.root())[0];
+            _ use = if kind == p.functions.call { Use.call } else { Use.address };
             _ site = body.location(op);
-            guard self.resolve(p, bindings, signature) is .some(original) else { return site; }
-            _ direct = if kind == p.functions.call { self.direct(p.ctx$.ref(), original, signature) }
-                else { signature };
-            if (direct == signature) {
-                Self.mark(self.live$.mut_ref(), self.pending$.mut_ref(), original);
-                continue;
-            }
+            guard self.follow(p, bindings, use, signature) is .some(direct)
+                else { return site; }
+            if reads is .some(trace) { trace(owner, use, direct); }
+            if (direct == signature) { continue; }
             ir.Attribute[1] attrs = [direct];
             ir.Body&! caller = self.body(index);
             _ name = caller.name(op);
             _ changed = caller.refine(p.ctx$.ref(), op, name, attrs[..]);
             assert(changed);
-            _ symbol_id = func.symbol(p.ctx$.ref(), direct)$.some().index;
-            _ selected = self.definitions.get(symbol_id)$.some()$.get();
-            Self.mark(self.live$.mut_ref(), self.pending$.mut_ref(), selected);
+            self.rewritten = true;
         }
         return null;
     }

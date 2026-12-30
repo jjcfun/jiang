@@ -4,6 +4,7 @@
 // compiler-integration
 import std;
 alias ir = import "../../../../../src/compiler/ir";
+alias dialect = ir.request;
 alias list = import "../../../../../src/compiler/support/list.jiang";
 alias string = import "../../../../../src/compiler/support/string.jiang";
 alias domains = import "../../../../../src/compiler/support/domains.jiang";
@@ -109,6 +110,52 @@ async Void edited_during_lookup(ir.Context& ctx, ir.Attribute a, ir.Attribute b,
         { reads, publish => assert(publish() != null); }) == .current);
 }
 
+/// 自定义派发每次都要为本次读取交回匹配的凭据。失败后即使回调忽略错误也不能发布。
+async Void invalid_dispatch(ir.Context& ctx) {
+    _ owner = ir.symbol_name_attr(ctx, "host result");
+    _ child = ir.symbol_name_attr(ctx, "host input");
+    _ other = ir.symbol_name_attr(ctx, "other input");
+    _ read = ctx.shared.sync_input(child, child);
+    _ unrelated = ctx.shared.sync_input(other, child);
+    for Int i in 0..4 {
+        guard ctx.shared.try_request(owner) is .produce(ticket) else { assert(false); return; }
+        _ task! = ctx.shared.production(ticket);
+        assert(task.query(ctx, child) is .ready(_));
+        ir.RequestDispatch bad = { [ticket, child, read, unrelated, other, i] key, parent, reads =>
+            assert(parent.same(ticket) && key == child && reads.empty());
+            if (i == 1 || i == 3) { reads.add(unrelated); }
+            if (i >= 2) { reads.add(read); }
+            return .ready(if i == 2 { other } else { child });
+        };
+        _ answer = task.with_ask<ir.Attribute>(ctx, { [child] ask =>
+            assert(ask(child) is .missing);
+            return child;
+        }, bad$.ref());
+        assert(task.dependencies().length == 1 && task.publish(answer) == null);
+        assert(ctx.shared.read(owner) == null && !ctx.shared.active(ticket));
+    }
+    guard ctx.shared.try_request(owner) is .produce(ticket) else { assert(false); return; }
+    // 相同键和值重发后，归档只能采用本次派发的凭据。旧版本仍须阻止提交。
+    assert(ctx.shared.invalidate(read));
+    _ fresh = ctx.shared.sync_input(child, child);
+    for Int i in 0..2 {
+        ir.RequestDispatch choose = { [i, read, fresh, child] key, parent, reads =>
+            reads.add(if i == 0 { read } else { fresh });
+            return .ready(child);
+        };
+        _ result = ctx.shared.dispatched(ctx, child, ticket, choose$.ref());
+        if i == 0 { assert(result[0] is .missing && result[1] == null); }
+        else { assert(result[0] is .ready(_) && result[1]$.some().same_version(fresh)); }
+    }
+    _ cycle! = ctx.shared.production(ticket);
+    assert(cycle.with_ask<Bool>(ctx, { [owner] ask => ask(owner) is .cycle }));
+    _ after! = ir.RequestNotifications();
+    assert(cycle.commit(owner, { key => assert(false); return false; }, { => assert(false); },
+        after$.mut_ref()) == null);
+    after.send();
+    assert(ctx.shared.read(owner) == null && !ctx.shared.active(ticket));
+}
+
 /// 同一注册规则读取同一键，复用要求随生产者发布的策略变化，不能跨越一次按版本发布。
 async Void policies(ir.Context& ctx, ir.DialectId d, ir.Attribute value) {
     _ source = ir.symbol_name_attr(ctx, "policy");
@@ -137,7 +184,80 @@ async Void policies(ir.Context& ctx, ir.DialectId d, ir.Attribute value) {
     assert(calls == 1 && copies.get() == start + 3 && observations.empty());
 }
 
+dialect.Record fingerprint(ir.Context& ctx, ir.RequestObservation read) {
+    _ n = UInt64(ctx.attribute_name(read.key())[0]);
+    return dialect.Record(key = dialect.Hash(n, 0, 0, 0), rule = 3, result = dialect.Hash(n + 1, 0, 0, 0));
+}
+
+/// 对照实际提交窗口。未发布的用户已有反向边，转储只能看到两个输入。
+async Void projection() {
+    _ ctx = ir.Context();
+    _ a = ir.symbol_name_attr(ctx$.ref(), "a");
+    _ b = ir.symbol_name_attr(ctx$.ref(), "b");
+    _ key = ir.symbol_name_attr(ctx$.ref(), "target");
+    _ left = ctx.shared.read(a, a)$.some();
+    _ right = ctx.shared.read(b, b)$.some();
+    ir.RequestObservation[2] reads = [right, left];
+    guard ctx.shared.try_request(key) is .produce(ticket) else { assert(false); return; }
+    assert(ctx.shared.commit_scoped(ticket, a, { [ref ctx, left] name, publish =>
+        _ users! = list.ArrayList<ir.Attribute>();
+        assert(ctx.shared.related(left, true, users$.mut_ref()) && users.get(0) == name);
+        assert(dialect.project(ctx)$.some().operation_count() == 3);
+        _ records = dialect.records(ctx, { [ctx] read => fingerprint(ctx, read) })$.some();
+        assert(!records.into_string().contains("target "));
+        assert(publish());
+    }, reads[..]));
+    _ body! = dialect.project(ctx$.ref())$.some();
+    assert(body.operation_count() == 4);
+    _ block = body.block(0);
+    _ index! = ir.BlockIndices(keyed = true);
+    _ target = index.find(ctx$.ref(), body$.ref(), block, key)$.some();
+    _ first = index.find(ctx$.ref(), body$.ref(), block, a)$.some();
+    _ second = index.find(ctx$.ref(), body$.ref(), block, b)$.some();
+    assert(body.attrs(target)[1] == a && body.input_count(target) == 2);
+    assert(body.input(target, 0) == body.result(second) && body.input(target, 1) == body.result(first));
+    assert(ctx.validate(body.name(target), body.attrs(target)[..1]) != 0);
+    _ other = ir.Context();
+    ir.Attribute[2] foreign = [a, ir.symbol_name_attr(other$.ref(), "a")];
+    assert(ctx.validate(body.name(target), foreign[..]) != 0);
+    // 修改调试副本不影响原请求。重复键由通用块索引检出。
+    ir.Attribute[2] duplicate = [b, a];
+    ir.Value[0] none = [];
+    body.append(ctx$.ref(), block, body.name(first), none[..], body.location(first), duplicate[..]);
+    assert(ir.verify(ctx$.ref(), body$.ref())$.some().problem == .duplicate_key);
+    assert(ctx.shared.current(left) && ctx.shared.current(right) && ctx.shared.completed(key) == a);
+    _ records = dialect.records(ctx$.ref(), { [ref ctx] read => fingerprint(ctx, read) })$.some();
+    assert(records.into_string().contains("target 74.0.0.0 3 75.0.0.0 2 62.0.0.0 63.0.0.0 61.0.0.0 62.0.0.0"));
+    _ partial = dialect.records(ctx$.ref(), { [ref ctx, a] read =>
+        if (read.key() == a) { return null; }
+        fingerprint(ctx, read)
+    })$.some();
+    assert(partial.into_string().split("\n").length() == 2);
+    assert(dialect.records(ctx$.ref(), { [ref ctx, left] read => fingerprint(ctx, left) }) == null);
+    _ keys! = list.ArrayList<ir.Attribute>();
+    _ batch = ctx.shared.published(keys$.mut_ref());
+    assert(ctx.shared.current(batch.slice()));
+    assert(ctx.shared.invalidate(left));
+    assert(!ctx.shared.current(batch.slice()));
+    _ remaining = dialect.project(ctx$.ref())$.some();
+    assert(remaining.operation_count() == 2 && remaining.attrs(remaining.operation(1))[0] == b);
+
+    // 一个参数被下一层引用两次。请求转储只展开一次，不能随嵌套层数指数增长。
+    _ d = ctx.dialect(0, "test");
+    ir.Attribute nested! = b;
+    for Int i in 0..16 {
+        ir.Parameter[2] pair = [.attribute(nested), .attribute(nested)];
+        nested = ctx.attribute(d, "pair", pair[..]);
+    }
+    ctx.shared.read(key, nested);
+    _ dag = dialect.project(ctx$.ref())$.some();
+    _ text! = std.StringBuilder();
+    ir.write_body(text$.mut_ref(), ctx$.ref(), dag$.ref(), share = true);
+    assert(text.slice().length < 2048 && text.into_string().contains(", $0>"));
+}
+
 async Int check() {
+    projection();
     _ ctx! = ir.Context();
     _ d = ctx.dialect(471, "validation");
     assert(ctx.shared.register(d, produce));
@@ -190,6 +310,7 @@ async Int check() {
     assert(resolve(ctx$.ref(), end, second) && choices.get() == 4 && copies.get() == 4);
     assert(ctx.shared.read(b) == null && ctx.shared.idle());
     policies(ctx$.ref(), d, first);
+    invalid_dispatch(ctx$.ref());
     assert(ctx.shared.idle());
     return 0;
 }

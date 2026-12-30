@@ -1217,7 +1217,7 @@ IR Framework
     定义展开规则        提供操作身份
 ```
 
-最后由 `ConversionTarget` 匹配规则，调用 [Body.rewrite](../../src/compiler/ir/body.jiang#L1164) 完成实际的 IR 改写。
+最后由 `ConversionTarget` 匹配规则，调用 [Body.rewrite](../../src/compiler/ir/body.jiang#L1203) 完成实际的 IR 改写。
 
 ---
 
@@ -1437,7 +1437,7 @@ struct UseData {
 `producer` 非负时指向定义结果的操作，负数 `-1 - block` 表示块参数。
 `position` 记录它是第几个结果或参数。
 
-同一个操作的输入边连续存放，操作用 `OperandRange` 保存起点和数量。[use_at](../../src/compiler/ir/body.jiang#L737) 读取一条边时，
+同一个操作的输入边连续存放，操作用 `OperandRange` 保存起点和数量。[use_at](../../src/compiler/ir/body.jiang#L754) 读取一条边时，
 用边下标减去操作的输入起点，得到它是第几个操作数，再给操作和值补上所属 Body 的身份。
 改变操作数数量时，UseDef 可能整理整张边表，Body 同步更新各操作的输入起点。
 继续遍历前要调用 `first_use` 重新取得链头。
@@ -1480,7 +1480,7 @@ return %1
 
 整个过程无需扫描全部 IR。
 
-具体实现见 [Body.replace_uses](../../src/compiler/ir/body.jiang#L887)。
+具体实现见 [Body.replace_uses](../../src/compiler/ir/body.jiang#L921)。
 
 ### 5. 还有一种更简单的重写方式
 
@@ -2263,7 +2263,10 @@ Int main() {
 
 这也是独立 Body 必须解决的问题。
 
-Jiang 的原则是 **SSA Value 只能在所属 Body 内部使用**。
+**SSA Value 只能在所属 Body 内部使用**。即使两个 Context 都刚创建了第一份 Body，
+它们的第一个参数也有不同的所属编号。传入其他正文的值时，
+[`set_input`](../../src/compiler/ir/body.jiang#L908) 返回 `false`，原来的使用边保持不变。
+克隆后和批量删除压紧表后，需要重新取得操作、区域、块和值的句柄。
 
 跨 Body 的函数调用通过 Symbol（符号）表达。
 
@@ -2472,7 +2475,10 @@ Request: CheckBody(main)
 
 **一个 Request 可以执行多个 Pass，一个 Pass 也可以发出多个 Request。**
 
-当然，简单的局部 Rewrite 完全可以直接执行，没有必要把每个操作都包装成 Request。
+[流方言的 Pass](../../test/compiler/ir/framework/run/stream_pass.jiang#L31) 就是一个例子。
+宿主按独立 Body 认领[转换阶段](ir-framework.md#转换阶段的请求边界)，把 `RequestInput& ask` 传给回调。
+回调通过 `ask(key)` 查询时钟配置所选的实现。两个根可以共享查询结果，同时保留各自的提交条件。
+简单的局部 Rewrite 可以直接执行，每次改写无需单独发出请求。
 
 ### 4. 统一请求调度器怎么工作？
 
@@ -2520,7 +2526,8 @@ Request: CheckBody(main)
 
 只需要一个生产者，其他任务共享它的结果。
 
-Jiang 当前的请求框架实现位于 [ir/requests.jiang](../../src/compiler/ir/requests.jiang)。
+`request` 是 IR 内建方言。[运行时](../../src/compiler/ir/request/runtime.jiang)管理认领、等待和提交。
+导入 `ir` 后，通过 [`ir.request`](../../src/compiler/ir/request.jiang) 投影请求图、导出记录或恢复结果。
 
 ### 5. 跨文件动态请求
 
@@ -2943,7 +2950,7 @@ CheckBody(main) V4
 
 Jiang 当前用 `Observation` 表示这种读取凭据，包含请求表身份、Key、生产代次和读取到的值。
 
-见 [requests.jiang](../../src/compiler/ir/requests.jiang#L24)。
+见 [runtime.jiang](../../src/compiler/ir/request/runtime.jiang#L26)。
 
 ### 4. 修改函数正文会发生什么？
 

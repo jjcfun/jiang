@@ -1,0 +1,155 @@
+#doc(module)
+    请求方言的外部叶子。按事实种类和原始拼写查询，结果包含实际路径和有序内容。
+    文件系统和环境只在请求表锁外读取。未找到是事实，其他错误不产生可复用的值。
+#end
+alias s = import "../schema.jiang";
+alias fs = import "../../system/fs.jiang";
+alias env = import "../../system/env.jiang";
+alias fields = import "../../support/fields.jiang";
+alias digest = import "../../support/blake3.jiang";
+alias list = import "../../support/list.jiang";
+import std;
+
+public enum Input: Copyable, Sendable {
+    file, exists, directory, environment, tool, target, provider
+}
+
+const Int file_input = 1;
+const Int existence_input = 2;
+const Int directory_input = 3;
+const Int environment_input = 4;
+const Int tool_input = 5;
+const Int target_input = 6;
+const Int provider_input = 7;
+
+public struct External: s.AttributeWrapper {
+    public s.DialectId attribute_dialect(s.Context& ctx) { return ctx.dialect(0, "request"); }
+    @life()
+    public UInt8[]& attribute_name() { "input" }
+}
+
+s.Attribute text(s.Context& ctx, UInt8[]& bytes) {
+    s.Parameter[0] empty = [];
+    return ctx.attribute(External.attribute_dialect(ctx), bytes, empty[..]);
+}
+
+/// 目标选项和提供者由宿主发布。普通规则对所有类别都只需 ask(input(...))。
+public s.Attribute input(s.Context& ctx, Input kind, UInt8[]& name, s.Attribute? selector = null) {
+    _ tag = switch kind {
+        .file => file_input, .exists => existence_input, .directory => directory_input,
+        .environment => environment_input, .tool => tool_input, .target => target_input, .provider => provider_input,
+    };
+    if selector is .some(entry) {
+        s.Parameter[3] parts = [.integer(tag), .attribute(text(ctx, name)), .attribute(entry)];
+        return ctx.attribute<External>(parts[..]);
+    }
+    s.Parameter[2] args = [.integer(tag), .attribute(text(ctx, name))];
+    return ctx.attribute<External>(args[..]);
+}
+
+public s.Attribute? target_name(s.Context& ctx, s.Attribute key) {
+    if (!ctx.is_attribute<External>(key)) { return null; }
+    _ args = ctx.arguments(key);
+    guard args.length == 2 && args[0] is .integer(tag) && tag == target_input && args[1] is .attribute(label)
+        else { return null; }
+    return label;
+}
+
+/// 空串有一个参数。已确认不存在时没有参数。
+public s.Attribute optional(s.Context& ctx, UInt8[]&? value) {
+    if value is .some(bytes) {
+        s.Parameter[1] args = [.attribute(text(ctx, bytes))];
+        return ctx.attribute(External.attribute_dialect(ctx), "some", args[..]);
+    }
+    return text(ctx, "absent");
+}
+
+public struct Probe: Movable {
+    Int tag;
+    UInt8[]^ name;
+    fields.Hash expected;
+
+    public Probe copy(self) {
+        return Probe(tag = self.tag, name = copy_bytes(self.name[..]), expected = self.expected);
+    }
+
+    public Bool current(self) {
+        return measure(self.tag, self.name[..], null) == self.expected;
+    }
+}
+
+UInt8[]^ copy_bytes(UInt8[]& bytes) {
+    _ owned! = std.Vector<UInt8>(bytes.length);
+    for byte in bytes { owned.append(byte); }
+    return owned.into_slice();
+}
+
+/// 结果中的路径和内容来自同一次读取。复核只计算摘要，不驻留变化后的数据。
+fields.Hash? measure(Int tag, UInt8[]& name, Fn<Void, UInt8[]&?, UInt8[]&, std.Vector<std.Path>&?>&? emit) {
+    if (name.length == 0) { return null; }
+    for byte in name { if byte == 0 || tag == environment_input && byte == '=' { return null; } }
+    _ stamp! = fields.Fields();
+    if (tag == environment_input) {
+        if env.get(name) is .some(value) {
+            stamp.text(value[..]);
+            if emit is .some(send) { send(value[..], "", null); }
+        } else if emit is .some(send) { send(null, "", null); }
+        return stamp.finish();
+    }
+    if (tag == tool_input) {
+        guard env.tool_identity(name) is .some(path, hash) else { return null; }
+        stamp.text(path[..]);
+        stamp.add(hash);
+        if emit is .some(send) { send(stamp.slice()[stamp.slice().length - 32..], path[..], null); }
+        return stamp.finish();
+    }
+    _ real = try fs.canonical_path(name) catch issue {
+        if (issue != .not_found) { return null; }
+        if emit is .some(send) { send(null, "", null); }
+        return stamp.finish();
+    };
+    stamp.text(real[..]);
+    if (tag == existence_input) {
+        if emit is .some(send) { send("", real[..], null); }
+    } else if (tag == directory_input) {
+        _ entries = try std.fs.list_dir(real[..]) catch { return null; };
+        for ref item in entries.slice() { stamp.text(item.bytes()); }
+        if emit is .some(send) { send("", real[..], entries$.ref()); }
+    } else {
+        guard fs.read_all(real[..]) is .some(bytes) else { return null; }
+        stamp.add(digest.blake3_hash(bytes[..]));
+        if emit is .some(send) { send(bytes[..], real[..], null); }
+    }
+    return stamp.finish();
+}
+
+public (s.Attribute, Probe)? sample(s.Context& ctx, s.Attribute key) {
+    _ args = ctx.arguments(key);
+    guard args.length == 2 && args[0] is .integer(tag) && tag >= file_input && tag <= tool_input
+        && args[1] is .attribute(label) else { return null; }
+    _ name = ctx.attribute_name(label);
+    s.Attribute? result! = null;
+    Fn<Void, UInt8[]&?, UInt8[]&, std.Vector<std.Path>&?> capture = {
+        [ctx, ref! result, tag] bytes, path, entries =>
+        guard bytes is .some(data) && tag != environment_input else {
+            result$.set(optional(ctx, bytes));
+            return;
+        }
+        _ parts! = list.ArrayList<s.Parameter>();
+        parts.add(.attribute(text(ctx, path)));
+        if entries is .some(items) {
+            for ref item in items.slice() { parts.add(.attribute(text(ctx, item.bytes()))); }
+        } else if (tag != existence_input) { parts.add(.attribute(text(ctx, data))); }
+        result$.set(ctx.attribute(External.attribute_dialect(ctx), "present", parts.slice()));
+    };
+    guard measure(tag, name, capture$.ref()) is .some(stamp) && result is .some(value) else { return null; }
+    return (value, Probe(tag = tag, name = copy_bytes(name), expected = stamp));
+}
+
+/// 原生提供者的值只表示会话内的版本，不能按属性内容跨进程比较。
+public Bool replayable(s.Context& ctx, s.Attribute key) {
+    if (!ctx.is_attribute<External>(key)) { return false; }
+    _ args = ctx.arguments(key);
+    guard args.length == 2 && args[0] is .integer(tag) else { return false; }
+    return tag >= file_input && tag <= target_input;
+}

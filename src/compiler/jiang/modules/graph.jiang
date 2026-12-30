@@ -9,6 +9,7 @@ alias process = import "../../system/process.jiang";
 import ir;
 alias jiang = import "../definitions.jiang";
 alias source = import "../../source.jiang";
+alias fields = import "../../support/fields.jiang";
 alias list = import "../../support/list.jiang";
 alias map = import "../../support/map.jiang";
 alias string = import "../../support/string.jiang";
@@ -21,6 +22,13 @@ alias language = import "../syntax/extensions.jiang";
 alias build_lang = import "./extensions.jiang";
 alias interner = import "../../lexical/interner.jiang";
 alias parser = import "../syntax/parse.jiang";
+
+/// 入口包只在构建动态库时提供公开实现。依赖包由清单声明是否为独立库。
+public Bool provides(ir.Context& ctx, Graph&? graph, Int? entry, Int? root, Bool library) {
+    if (root == entry) { return library; }
+    guard root is .some(file) && graph is .some(packages) else { return false; }
+    return packages.library_root(ctx, file);
+}
 
 /// 目录的同名源码可能没有清单标记。探测结果只回答此处是否构成包边界。
 public ir.Attribute header_key(ir.Context& ctx, source.SourceId file) {
@@ -122,6 +130,13 @@ public struct Graph: Movable {
 
     public Void include(Self&! self, source.SourceId file) { self.roots.add(file.index); }
 
+    /// 只在构造相应的内建常量时同步字段。未使用的配置不进入本轮文件组。
+    public async Void configuration(Self&! self, ir.Context& ctx, UInt8[]& name, UInt8[]& value) {
+        _ key = ir.request.input(ctx, .target, name);
+        _ read = ctx.shared.sync_input(key, ir.request.optional(ctx, value));
+        if (self.probed(ctx, key) == null) { self.record(key, read); }
+    }
+
     public ir.RequestObservation[]& inputs(self) { return self.reads.slice(); }
 
     /// 交付后由已接受的文件组持有读取清单。下一轮探测复用上一轮的存储。
@@ -152,6 +167,26 @@ public struct Graph: Movable {
         return true;
     }
 
+    /// 按实际加载的包记录入口、版本和激活的语言实现。插件仍可能读取宿主未观察到的输入。
+    public Void record_packages(self, ir.Context& ctx, fields.Fields&! out) {
+        out.number(UInt64(self.packages.len()));
+        for ref pkg in self.packages.slice() {
+            _ info = self.checked.get(pkg.file.index)$.some().info$.ref();
+            out.text(pkg.manifest.bytes());
+            out.text(ctx.sources.entry(pkg.root).name());
+            out.text(ctx.attribute_name(info.name));
+            out.text(ctx.attribute_name(info.version));
+            guard self.plugins.get(pkg.file.index) is .some(group) else { out.number(0); continue; }
+            out.number(UInt64(group.implementations.len()));
+            for ref plugin in group.implementations.slice() {
+                out.number(UInt64(plugin.names.len()));
+                for name in plugin.names.slice() { out.text(ctx.attribute_name(name)); }
+                out.number(UInt64(plugin.dialects.len()));
+                for dialect in plugin.dialects.slice() { out.text(ctx.dialect_name(dialect)); }
+            }
+        }
+    }
+
     public Bool has_plugins(self) { return !self.plugins.empty(); }
 
     public Int[]& included(self) { return self.roots.slice(); }
@@ -166,7 +201,7 @@ public struct Graph: Movable {
 
     /// 缺失和读取失败都要撤回旧文件的解析及其读取者。只有确定不存在时才提供缺失版本。
     async Void unavailable(ir.Context& ctx, ir.SourceManager& files, source.SourceId file) {
-        if (!files.has_overlay(file) && !fs.file_exists(files.entry(file).name())) {
+        if (!files.has_overlay(file) && fs.missing(files.entry(file).name())) {
             parser.source_input(ctx, files, file, null);
             return;
         }
@@ -216,8 +251,8 @@ public struct Graph: Movable {
         Self&! self, ir.Context& ctx, ir.SourceManager& files, source.SourceId file
     ) {
         if self.header(ctx, file.index) is .some(kind) { return kind; }
-        _ exists = files.has_overlay(file) || fs.file_exists(files.entry(file).name());
-        if (!exists) { files.invalidate_disk(file); }
+        _ exists = files.has_overlay(file) || !fs.missing(files.entry(file).name());
+        if (!exists) { files.missing(file); files.invalidate_disk(file); }
         if (exists && !self.read_source(files, file)) {
             Self.unavailable(ctx, files, file);
             return null;
@@ -229,7 +264,7 @@ public struct Graph: Movable {
             guard parser.source_input(ctx, files, file, revision) is .some(input) else { continue; }
             _ claim = ctx.shared.request(key);
             if claim is .produce(ticket) {
-                _ lease! = ir.RequestProduction(manager = ctx.shared$.ref(), ticket = ticket);
+                _ lease! = ctx.shared.production(ticket);
                 package_syntax.Manifest header;
                 if revision is .some(version) {
                     guard files.read<package_syntax.Manifest>(file, version,
@@ -334,7 +369,7 @@ public struct Graph: Movable {
             _ revision = files.revision(file);
             guard parser.source_input(ctx, files, file, revision) is .some(input) else { return null; }
             guard ctx.shared.request(key) is .produce(ticket) else { return null; }
-            _ lease! = ir.RequestProduction(manager = ctx.shared$.ref(), ticket = ticket);
+            _ lease! = ctx.shared.production(ticket);
             _ nested! = Graph(release = self.release, machine = self.machine);
             nested.editing = self.editing;
             for ancestor in self.configuring.slice() { nested.configuring.add(ancestor); }
@@ -479,6 +514,7 @@ public struct Graph: Movable {
             problems.report(diagnostics, dep.location, "package_configuration_missing", "invalid dependency path");
             return null;
         };
+        files.resolved(destination.bytes(), folder[..]);
         if (!string.equal(path.dirname(), folder[..])) {
             problems.report(diagnostics, dep.location, "package_root_invalid", "foreign dependency manifest");
             return null;
@@ -581,20 +617,16 @@ public struct Graph: Movable {
         return ctx.attribute(jiang.dialect(ctx), "input.language_mapping", args.slice());
     }
 
-    /// 每轮只复核已加载的实现。同步宿主源码版本会沿实际读取撤回解析，库句柄由包图释放。
+    /// 原生语法回调可以绕过 ask。下一轮重新加载并执行，只撤回实际用过该实现的解析。
     async Void refresh_plugins(Self&! self, ir.Context& ctx) {
-        _ ids! = list.ArrayList<Int>();
-        self.plugins.each_key({ [ref! ids] id => ids.add(id) });
-        _ files = ctx.sources$.ref();
-        for id in ids.slice() {
-            Bool valid! = true;
+        _ used! = list.ArrayList<ir.RequestObservation>();
+        self.plugins.each_key({ [ref self, ref! used] id =>
             for ref plugin in self.plugins.get(id)$.some().implementations.slice() {
-                if (!self.refresh_sources(ctx, files, plugin.inputs.slice()) || plugin.release != self.release) {
-                    valid = false;
-                }
+                used.add(plugin.implementation);
             }
-            if (!valid) { self.plugins.remove(id); }
-        }
+        });
+        for read in used.slice() { ctx.shared.invalidate(read); }
+        self.plugins.clear();
     }
 
     /// 实现完成加载后一次发布全部别名。已有实现继续持有自己的库和上下文。
@@ -649,6 +681,27 @@ public struct Graph: Movable {
         return result$.move()$.some();
     }
 
+    /// 包版本来自求值并校验过的原生清单。空名称沿用清单目录名，不查询上级配置。
+    public (Int manifest, ir.Attribute name, ir.Attribute version)? identity(self, ir.Context& ctx, Int file) {
+        guard self.owners.get(file) is .some(id) else { return null; }
+        _ package = self.packages.ref_at(id$.get());
+        _ info = self.checked.get(package.file.index)$.some().info$.ref();
+        _ name! = info.name;
+        if (ctx.attribute_name(name).length == 0) {
+            _ path = package.manifest.dirname();
+            Int start! = path.length;
+            while start > 0 && path[start - 1] != '/' && path[start - 1] != UInt8(92) { start -= 1; }
+            name = jiang.spelling(ctx, path[start..]);
+        }
+        return (package.file.index, name, info.version);
+    }
+
+    public Bool library_root(self, ir.Context& ctx, Int root) {
+        guard self.owners.get(root) is .some(id) else { return false; }
+        _ manifest = self.packages.ref_at(id$.get()).file;
+        return string.equal(ctx.attribute_name(self.checked.get(manifest.index)$.some().info.kind), "lib");
+    }
+
     public Int? root_file(self, source.SourceId file) {
         guard self.owners.get(file.index) is .some(id) else { return null; }
         return self.packages.ref_at(id$.get()).root.index;
@@ -668,6 +721,12 @@ public struct Graph: Movable {
     ) {
         _ diagnostics! = diagnostic.DiagnosticStore();
         for read in prior {
+            // machine 在包图内固定，模式变化由调用方重新发现声明。
+            if ir.request.target_name(ctx, read.key()) is .some(_) {
+                if (!ctx.shared.current(read)) { return false; }
+                if (self.probed(ctx, read.key()) == null) { self.record(read.key(), read); }
+                continue;
+            }
             if (!string.equal(ctx.attribute_name(read.key()), "input.import_target")) { continue; }
             _ args = ctx.arguments(read.key());
             guard args[0] is .integer(id) && args[1] is .attribute(path) else { return false; }
@@ -741,6 +800,7 @@ public struct Graph: Movable {
     public source.SourceId? builtin(ir.SourceManager& files, UInt8[]& path) {
         _ resource = builtin_path(path);
         _ canonical = try fs.canonical_path(resource.bytes()) catch { return null; };
+        files.resolved(resource.bytes(), canonical[..]);
         return files.load_path(canonical[..]);
     }
 
@@ -809,6 +869,7 @@ public struct Graph: Movable {
             _ parent = try fs.canonical_path(dir) catch issue { throw issue; };
             return std.path.join(parent[..], leaf);
         };
+        files.resolved(path, real[..]);
         return std.path.Path(real[..]);
     }
 

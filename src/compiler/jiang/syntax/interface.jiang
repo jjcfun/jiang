@@ -1,0 +1,251 @@
+#doc(module)
+    源文件接口只保存声明属性、位置、隐式导入候选及独立正文的范围和摘要。
+    属性编号局限于当前文件，解码时按依赖顺序在本轮上下文重新驻留。
+#end
+import ir;
+alias syntax = import "./language.jiang";
+alias fields = import "../../support/fields.jiang";
+alias list = import "../../support/list.jiang";
+alias map = import "../../support/map.jiang";
+
+alias Hash = fields.Hash;
+alias Fields = fields.Fields;
+
+ir.OperationName[10] kinds(ir.Context& ctx, syntax.FunctionOps ops) {
+    return [ops.function, syntax.alias_op(ctx), syntax.record_op(ctx), syntax.enum_op(ctx),
+        syntax.trait_op(ctx), syntax.extension_op(ctx), syntax.associated_op(ctx), ops.global_binding,
+        ops.computed_alias, ops.builtin_constant];
+}
+
+syntax.CoreUse[9] uses() {
+    return [.traits, .executor, .atomic, .scalar, .mutex, .coroutine_module, .structured, .type_id, .prelude];
+}
+
+struct Writer: Movable {
+    Fields data! = Fields();
+    map.WyHashMap<ir.Attribute, Int> seen! = map.WyHashMap<ir.Attribute, Int>();
+
+    Void number(Self&! self, Int n) { self.data.compact(n); }
+
+    Bool attr(Self&! self, ir.Context& ctx, ir.Attribute value, Int depth = 0) {
+        if self.seen.get(value) is .some(slot) { self.number(slot$.get()); return true; }
+        if (depth > 128 || ctx.dialect_of(value) != syntax.dialect(ctx)) { return false; }
+        self.number(0);
+        _ name = ctx.attribute_name(value);
+        self.number(name.length);
+        self.data.raw(name);
+        _ args = ctx.parameters(value);
+        self.number(args.length);
+        for Int i in 0..args.length {
+            switch args.get(i) {
+                .integer(n) => { self.number(0); self.number(n); },
+                .source_offset(n) => { self.number(1); self.number(n); },
+                .attribute(a) => { self.number(2); if (!self.attr(ctx, a, depth + 1)) { return false; } },
+                .bits(n) => { self.number(3); self.number(Int(n)); },
+                .symbol_ref(_) => { return false; },
+                .type_ref(_) => { return false; },
+            }
+        }
+        self.seen.set(value, self.seen.len() + 1);
+        return true;
+    }
+
+    Void site(Self&! self, ir.Location loc) {
+        self.number(loc.start);
+        self.number(loc.length);
+    }
+}
+
+/// 含有独立范围以外的表达式、派生语法或未知声明的文件继续走普通解析。
+@life()
+public Fields? encode(ir.Context& ctx, syntax.FunctionOps ops, syntax.File& file, Fn<Hash, Int> fingerprint) {
+    _ operations = kinds(ctx, ops);
+    _ tags = operations[..];
+    _ out! = Writer();
+    _ items = file.root.children();
+    out.number(items.len());
+    Int next! = 0;
+    for Int i in 0..items.len() {
+        if (i < next) { continue; }
+        if i < file.ranges.len() && file.ranges.get(i) is .some(group) && group.generated > 0 {
+            out.number(tags.length);
+            out.number(group.start);
+            out.number(group.end);
+            out.number(group.generated);
+            next = i + group.generated;
+            continue;
+        }
+        _ item = items.ref_at(i);
+        _ op = item.root();
+        Int kind! = 0;
+        while kind < tags.length && item.name(op) != tags[kind] { kind += 1; }
+        if (kind == tags.length || !item.children().empty()) { return null; }
+        out.number(kind);
+        out.site(item.location(op));
+        _ attrs = item.attrs(op);
+        out.number(attrs.length);
+        for value in attrs { if (!out.attr(ctx, value)) { return null; } }
+        if (item.block_count() == 0) { out.number(0); continue; }
+        guard i < file.ranges.len() && file.ranges.get(i) is .some(span) else { return null; }
+        out.number(span.start);
+        out.number(span.end);
+        // 默认实参和字段默认值与语句块同样按需加载。其他表达式仍在声明登记前恢复。
+        Bool delayed! = false;
+        if span.expression && kind == 0 && ops.header(ctx, item) is .some(method) {
+            delayed = method.default_kind != .absent;
+        }
+        _ evaluates = !span.expression && file.evaluations > 0 && ops.evaluates_body(ctx, item);
+        out.number(if delayed { 3 } else if span.expression { 1 } else if evaluates { 2 } else { 0 });
+        out.number(if span.aliases == null { 0 } else { 1 });
+        if span.aliases is .some(a) && !out.attr(ctx, a) { return null; }
+        if (!span.expression || delayed) { out.data.add(fingerprint(i)); }
+    }
+    out.number(file.evaluations);
+    _ names_used = uses();
+    _ core = names_used[..];
+    out.number(file.names.len());
+    for name in file.names.slice() {
+        Int k! = 0;
+        while k < core.length && core[k] != name[0] { k += 1; }
+        if (k == core.length) { return null; }
+        out.number(k);
+        if (!out.attr(ctx, name[1])) { return null; }
+    }
+    out.number(file.documentation.len());
+    for doc in file.documentation.slice() {
+        out.number((doc.owner ?? -1) + 1);
+        out.site(doc.site);
+        out.site(doc.content);
+        out.number(if doc.block { 1 } else { 0 });
+    }
+    return out.data$.move();
+}
+
+struct Reader: Movable {
+    UInt8[]& data;
+    Int file;
+    Int length;
+    Int cursor! = 0;
+    list.ArrayList<ir.Attribute> attrs! = list.ArrayList<ir.Attribute>();
+
+    Int? number(Self&! self) { return fields.compact(self.data, self.cursor$.mut_ref()); }
+
+    Int? count(Self&! self) {
+        guard self.number() is .some(n) && n >= 0 && n <= self.data.length - self.cursor else { return null; }
+        return n;
+    }
+
+    ir.Attribute? attr(Self&! self, ir.Context& ctx, Int depth = 0) {
+        guard self.number() is .some(slot) && slot >= 0 && slot <= self.attrs.len() else { return null; }
+        if (slot > 0) { return self.attrs.get(slot - 1); }
+        guard depth <= 128 && self.count() is .some(size) else { return null; }
+        _ start = self.cursor;
+        self.cursor += size;
+        guard self.count() is .some(n) else { return null; }
+        _ args! = list.ArrayList<ir.Parameter>();
+        for Int i in 0..n {
+            guard self.number() is .some(kind) else { return null; }
+            if kind == 2 {
+                guard self.attr(ctx, depth + 1) is .some(a) else { return null; }
+                args.add(.attribute(a));
+                continue;
+            }
+            guard self.number() is .some(value) else { return null; }
+            if (kind == 0) { args.add(.integer(value)); }
+            else if (kind == 1 && value >= 0 && value <= self.length) { args.add(.source_offset(value)); }
+            else if (kind == 3) { args.add(.bits(UInt64(value))); }
+            else { return null; }
+        }
+        _ a = ctx.attribute(syntax.dialect(ctx), self.data[start..start + size], args.slice());
+        self.attrs.add(a);
+        return a;
+    }
+
+    ir.Location? site(Self&! self) {
+        guard self.number() is .some(start) && start >= 0 && start <= self.length
+            && self.number() is .some(size) && size >= 0 && size <= self.length - start else { return null; }
+        return ir.Location(source = self.file, start = start, length = size);
+    }
+}
+
+/// 接口由当前编译器在语义成功后发布。调用方已核对文件身份、校验和及完整源码摘要。
+public Bool decode(
+    ir.Context& ctx, syntax.FunctionOps ops, syntax.File&! file, UInt8[]& bytes, UInt8[]& data,
+    Fn<list.ArrayList<ir.Body>?, Int, Int> expand
+) {
+    _ input! = Reader(data = data, file = file.id(), length = bytes.length);
+    _ operations = kinds(ctx, ops);
+    _ tags = operations[..];
+    guard input.number() is .some(count) && count >= 0 && count <= bytes.length + 1 else { return false; }
+    _ attrs! = list.ArrayList<ir.Attribute>();
+    for Int i in 0..count {
+        if (i < file.ranges.len()) { continue; }
+        guard input.number() is .some(kind) && kind >= 0 && kind <= tags.length else { return false; }
+        if kind == tags.length {
+            guard input.number() is .some(first) && first >= 0 && input.number() is .some(last)
+                && last > first && last <= bytes.length && input.number() is .some(size)
+                && size > 0 && size <= count - i && expand(first, last) is .some(items)
+                && items.len() == size else { return false; }
+            file.root.children_mut().append_all(items);
+            for Int j in 0..size { file.ranges.add(null); }
+            continue;
+        }
+        guard input.site() is .some(loc) && input.count() is .some(n) else { return false; }
+        attrs.clear();
+        for Int j in 0..n {
+            guard input.attr(ctx) is .some(attr) else { return false; }
+            attrs.add(attr);
+        }
+        _ body = ir.Body.create(ctx, tags[kind], loc, attrs.slice());
+        guard input.number() is .some(start) else { return false; }
+        if start != 0 {
+            guard start >= loc.start && input.number() is .some(end) && end > start && end <= bytes.length
+                && input.number() is .some(expr) && expr >= 0 && expr <= 3
+                && input.number() is .some(has_aliases) && (has_aliases == 0 || has_aliases == 1)
+                else { return false; }
+            ir.Attribute? aliases! = null;
+            if has_aliases == 1 {
+                guard input.attr(ctx) is .some(a) else { return false; }
+                aliases = a;
+            }
+            Hash digest! = Hash();
+            if expr != 1 {
+                guard kind == 0 && data.length - input.cursor >= 32
+                    && ops.header(ctx, body$.ref()) is .some(method) && method.form == .definition
+                    else { return false; }
+                if expr == 3 {
+                    if (method.default_kind == .absent) { return false; }
+                } else if (bytes[start - 1] != '{' || bytes[end - 1] != '}') { return false; }
+                digest = fields.hash_at(data, input.cursor);
+                input.cursor += 32;
+            } else if (kind != 0 && tags[kind] != ops.computed_alias && tags[kind] != ops.global_binding) {
+                return false;
+            }
+            file.ranges.add(syntax.BodyRange(start = start, end = end, syntax = digest,
+                expression = expr == 1 || expr == 3, aliases = aliases, evaluates = expr == 2));
+        } else { file.ranges.add(null); }
+        file.root.children_mut().add(body);
+    }
+    guard input.number() is .some(evaluations) && evaluations >= 0 && evaluations <= count
+        && input.count() is .some(names) else { return false; }
+    _ names_used = uses();
+    _ core = names_used[..];
+    for Int i in 0..names {
+        guard input.number() is .some(kind) && kind >= 0 && kind < core.length
+            && input.attr(ctx) is .some(name) else { return false; }
+        file.note_use(core[kind], name);
+    }
+    guard input.count() is .some(docs) else { return false; }
+    for Int i in 0..docs {
+        guard input.number() is .some(owner) && owner >= 0 && owner <= bytes.length + 1
+            && input.site() is .some(site) && input.site() is .some(content)
+            && input.number() is .some(block) && (block == 0 || block == 1) else { return false; }
+        file.documentation.add(syntax.Documentation(owner = if owner == 0 { null } else { owner - 1 },
+            site = site, content = content, block = block == 1));
+    }
+    if (input.cursor != data.length || ir.verify(ctx, file.root$.ref()) != null) { return false; }
+    ops.index_file(ctx, file);
+    file.evaluations = evaluations;
+    file.restored = true;
+    return true;
+}

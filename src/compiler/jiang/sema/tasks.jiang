@@ -9,8 +9,11 @@ alias diagnostic = import "../../diagnostic.jiang";
 alias list = import "../../support/list.jiang";
 alias map = import "../../support/map.jiang";
 alias convert = import "../conversion/context.jiang";
+alias reachability = import "../conversion/reachability.jiang";
 alias problems = import "../diagnostics.jiang";
 alias revisions = import "./revisions.jiang";
+alias packages = import "../modules/graph.jiang";
+alias semantic = import "./cache.jiang";
 alias checked_ir = import "./bodies.jiang";
 alias result_kind = import "../output.jiang";
 alias evaluations = import "../comptime/evaluations.jiang";
@@ -38,33 +41,33 @@ Bool available(
 public async Void parse_files(
     ir.Context& ctx, jiang.FunctionOps ops, ir.SourceManager& files,
     jiang.Files& current, map.WyHashMap<Int, parser.ParsedFile>&! units, source.SourceId file,
-    Int next, Fn<Int?, Int> following
+    Int next, Fn<Int?, Int> following, Bool track = false
 ) {
     _ revision = files.revision(file);
     if (available(ctx, current, units, file.index, revision)) { return; }
-    parse_group(ctx, ops, files, current, units, file, next, next + Int(domains.worker_limit()) - 1, following);
+    parse_group(ctx, ops, files, current, units, file, next, next + Int(domains.worker_limit()) - 1, following, track);
 }
 
 /// 每层持有一个直接子任务。先启动后续文件，再解析首项，按启动的逆序汇合。
 async Void parse_group(
     ir.Context& ctx, jiang.FunctionOps ops, ir.SourceManager& files,
     jiang.Files& current, map.WyHashMap<Int, parser.ParsedFile>&! units, source.SourceId file,
-    Int next, Int end, Fn<Int?, Int> following
+    Int next, Int end, Fn<Int?, Int> following, Bool track
 ) {
     for Int i in next..end {
         guard following(i) is .some(id) else { break; }
         _ input = source.SourceId(id);
         _ version = files.revision(input);
         if (available(ctx, current, units, id, version)) { continue; }
-        Task<parser.ParsedFile> worker = Task(domain = domains.worker) { [ctx, ops, id, files, current] =>
-            parser.ParsedFile.request(ctx, ops, files, source.SourceId(id), current.find(id))
+        Task<parser.ParsedFile> worker = Task(domain = domains.worker) { [ctx, ops, id, files, current, track] =>
+            parser.ParsedFile.request(ctx, ops, files, source.SourceId(id), current.find(id), track = track)
         };
-        parse_group(ctx, ops, files, current, units, file, i + 1, end, following);
+        parse_group(ctx, ops, files, current, units, file, i + 1, end, following, track);
         _ result = worker.await();
         units.set(result.file.id(), result);
         return;
     }
-    units.set(file.index, parser.ParsedFile.request(ctx, ops, files, file, current.find(file.index)));
+    units.set(file.index, parser.ParsedFile.request(ctx, ops, files, file, current.find(file.index), track = track));
 }
 
 /// 当前提交可接管同批候选。转向外部等待时归还尚未被接管的认领。
@@ -102,8 +105,10 @@ async checked_ir.Submission check_requirement(
     guard select(p, requests, p.resolution.ops.body_key(ctx, symbol)) is .some(key) else { return .submitted; }
     _ item = input.ref_at(state.index);
     _ site = item.location(item.root());
-    _ result = request_input(p, pass, input, functions, requests, diagnostics, key, state.reads.entries$.mut_ref(),
-        owner, queued, site);
+    _ queried = query_requirement(p, pass, input, functions, requests, diagnostics, key,
+        owner, queued, site, symbol);
+    _ result = queried[0];
+    if queried[1] is .some(version) { version.record(state.reads.entries$.mut_ref()); }
     if (!diagnostics.empty()) { return .failed; }
     if result is .busy { return .rebuild; }
     if result is .cycle {
@@ -152,7 +157,7 @@ checked_ir.Commit reserve(
 
 /// 当前路径的恢复点优先。同批任务已经汇合，按需加载可接管尚未提交的结果，原位置只确认直接引用。
 async checked_ir.Converted load_definition(
-    convert.Context& p, jiang.functions.FunctionPass& pass, ir.Body& item, checked_ir.Definitions& functions,
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input, checked_ir.Definitions& functions,
     jiang.signatures.Index& requests, ir.Symbol symbol, checked_ir.Conversion state!,
     Pending&? ready, checked_ir.Tickets& producers,
     (ir.RequestAttempt, ir.Location)? parent
@@ -166,8 +171,9 @@ async checked_ir.Converted load_definition(
         }
         return result;
     }
-    _ outcome = state.compute(p.ctx$.ref(), p.resolution$.ref(), requests, pass, p.source, item, false,
-        { [functions] key => functions.committed(key) }, producers, parent, before_wait = before_wait(ready));
+    _ outcome = state.compute(p.ctx$.ref(), p.resolution$.ref(), requests, pass, p.source,
+        input.ref_at(state.index), false, { [functions] key => functions.committed(key) }, producers,
+        parent, before_wait = before_wait(ready), files = input, image = functions.images.get(state.index));
     return checked_ir.Converted(state = state, outcome = outcome);
 }
 
@@ -196,7 +202,8 @@ public async checked_ir.Submission@jiang.signatures.Demand advance_work(
     if work is .function(only, direct, ref! state) {
         _ item = input.ref_at(state.index);
         _ outcome = state.compute(p.ctx$.ref(), p.resolution$.ref(), requests, pass, p.source, item, only,
-            { [functions] symbol => functions.committed(symbol) }, producers, caller, before_wait = before_wait(ready));
+            { [functions] symbol => functions.committed(symbol) }, producers, caller, before_wait = before_wait(ready),
+            files = input, image = functions.images.get(state.index));
         return try commit(p, pass, input, functions, requests, diagnostics, state, outcome, only, direct, ready)
             catch task { throw task; };
     }
@@ -233,12 +240,11 @@ public async checked_ir.Submission@jiang.signatures.Demand advance_work(
             problems.report(diagnostics, requests.location(symbol), "missing_definition", "missing definition");
             return .failed;
         }
-        _ item = input.ref_at(pending.index);
         (ir.RequestAttempt, ir.Location)? parent = if path is .some(active) {
             _ frame = active.frames.ref_at(active.frames.len() - 1);
             (frame.ticket, frame.task.site)
         } else { null };
-        _ result! = load_definition(p, pass, item, functions, requests, symbol, pending, ready, producers, parent);
+        _ result! = load_definition(p, pass, input, functions, requests, symbol, pending, ready, producers, parent);
         ir.Symbol? required = if work$.ref() is .dependencies(_, _, _) && waiter == null { symbol } else { null };
         _ status = try commit(p, pass, input, functions, requests, diagnostics, result.state$.mut_ref(),
             result.outcome$.move(), false, false, ready, required) catch task {
@@ -407,7 +413,8 @@ public struct Selection: Movable {
 
 /// 每个入选文件对应一段连续声明。未选入的库文件仍由依赖请求装入。
 list.ArrayList<(Int, Int)> file_ranges(
-    jiang.Files& input, map.WyHashMap<Int, Bool>& roots, Bool lazy, Int first, Int limit
+    jiang.Files& input, map.WyHashMap<Int, Bool>& roots, Bool lazy, Int first, Int limit,
+    semantic.Checks& verified
 ) {
     _ ranges! = list.ArrayList<(Int, Int)>();
     Int next! = first;
@@ -415,10 +422,40 @@ list.ArrayList<(Int, Int)> file_ranges(
         _ unit = input.ref_at(next);
         _ file = unit.location(unit.root()).source$.some();
         _ end = input.roots(file)[1];
-        if (!lazy || roots.has(file)) { ranges.add((next, end)); }
+        if (lazy && !roots.has(file)) { next = end; continue; }
+        if !verified.empty() {
+            for Int i in next..end {
+                if (!verified.has(i)) { continue; }
+                if (next < i) { ranges.add((next, i)); }
+                next = i + 1;
+            }
+        }
+        if (next < end) { ranges.add((next, end)); }
         next = end;
     }
     return ranges;
+}
+
+/// 在提交整个入口的检查结果前复核当前公开接口。
+public Bool check_exports(
+    convert.Context& p, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
+    reachability.Program&! program, packages.Graph&? graph, Bool runtime_output
+) {
+    _ ctx = p.ctx$.ref();
+    _ names = requests.symbols_view();
+    _ library = program.library;
+    _ entry = names.package_root(0);
+    Fn<Void, Int, ir.Symbol> provide = {
+        [ctx, names, entry, library, graph, program] owner, symbol =>
+        if !packages.provides(ctx, graph, entry, names.package_root(owner), library) { return; }
+        program.provide(symbol);
+    };
+    Fn<Void, Int, ir.Symbol>&? emit = if runtime_output { provide$.ref() } else { null };
+    if requests.check_exports(ctx, p.resolution$.ref(), library, emit) is .some(issue) {
+        return problems.report(diagnostics, issue.location, issue.code,
+            "public signature references a hidden type or trait, export it from the root or hide the declaration");
+    }
+    return true;
 }
 
 /// 先按源码顺序提交根定义，再闭合按需加载和默认值引入的依赖。失败时不交付函数集合。
@@ -426,11 +463,31 @@ public async Bool? convert_roots(
     convert.Context&! p, jiang.FunctionOps ops, jiang.Files& input,
     checked_ir.Definitions&! definitions, jiang.signatures.Index&! requests, diagnostic.DiagnosticStore&! diagnostics,
     map.WyHashMap<Int, Bool>& roots_by_file, Bool lazy, Bool evaluate,
-    result_kind.Output mode, UInt8[]&? selected, Int? runtime_file = null
+    result_kind.Output mode, UInt8[]&? selected, Int? runtime_file = null,
+    semantic.Cache&!? cache = null, packages.Graph&? graph = null
 ) {
     _ root_file = requests.file_at(0)$.some();
     _ pass = p.function_pass(ops);
     if !prepare_declarations(p, pass$.ref(), input, definitions, requests, diagnostics) { return null; }
+    _ empty = semantic.Checks();
+    Bool templates! = false;
+    _ native = result_kind.emits_program(mode) && p.split_objects;
+    _ semantic_path! = checked_ir.Dependencies();
+    semantic.Checks& verified = if cache$.move() is .some(records) {
+        if !records.edits.empty() {
+            for edit in records.edits.slice() {
+                _ i = requests.symbols_view().function_headers()[edit[0]].input;
+                if convert_batch(p, pass$.ref(), input, definitions, requests, diagnostics, i, i + 1)
+                    != .submitted { return null; }
+            }
+            if records.accept_edits(p$.ref(), requests$.ref(), definitions, input, graph) { return true; }
+        }
+        _ replay = lazy && (native || mode == .check);
+        records.restore(p$.ref(), ops, requests$.ref(), input, graph, mode == .check,
+            definitions.images$.mut_ref(), replay, semantic_path$.mut_ref());
+        templates = records.templates > 0;
+        records.verified$.ref()
+    } else { empty$.ref() };
     if mode == .resolution && !requests.restore_extensions(p.ctx$.mut_ref()) {
         _ loc = ir.Location(source = root_file, start = 0, length = 0);
         problems.report(diagnostics, loc, "invalid_bindings", "invalid extension bindings");
@@ -446,8 +503,9 @@ public async Bool? convert_roots(
         if selected is .some(name) && !ops.matches_function(p.ctx$.ref(), item, name) { continue; }
         if (lazy && !roots_by_file.has(item.location(item.root()).source$.some())) { continue; }
         found = true;
+        if (verified.has(i)) { continue; }
         if p.requirement == null && input.file_count() > 1 && batches.independent(p, requests) {
-            _ ranges = file_ranges(input, roots_by_file, lazy, i, bounds[1]);
+            _ ranges = file_ranges(input, roots_by_file, lazy, i, bounds[1], verified);
             batches.end = ranges.last_value()[1];
             _ producers = checked_ir.Productions(shared = p.ctx.shared$.ref());
             _ batch! = dispatch_files(p.ctx$.ref(), p.resolution$.ref(), requests, pass$.ref(), p.source,
@@ -457,6 +515,9 @@ public async Bool? convert_roots(
             continue;
         }
         batches.begin(p, requests, ops, input, i);
+        for Int j in i + 1..batches.end {
+            if (verified.has(j)) { batches.end = j; break; }
+        }
         if convert_batch(p, pass$.ref(), input, definitions, requests, diagnostics,
             i, batches.end, mode == .signatures) != .submitted { return null; }
     }
@@ -482,9 +543,48 @@ public async Bool? convert_roots(
                 != .submitted { return null; }
         }
     }
-    _ demand = lazy && mode != .signatures;
-    if (evaluate && selected != null || demand) {
-        checked_ir.Work deps! = .dependencies(checked_ir.Dependencies(), demand, null);
+    // 检查范围大于发射范围。未从 main 调用的用户函数，也要检查它选中的库实现。
+    _ replayed = !semantic_path.replay.empty() || !semantic_path.seen.empty();
+    _ checked_order! = list.ArrayList<ir.Symbol>();
+    if replayed {
+        // 外部变量、协议原型等只有声明，不能因同文件的函数命中就把它们当作正文加载。
+        _ names = requests.symbols_view();
+        definitions.access<Void>({ [names, roots_by_file, verified, ref! semantic_path] batch =>
+            for header in names.function_headers() {
+                if roots_by_file.has(header.location.source$.some())
+                    && (verified.has(header.input) || batch.has_definition(header.symbol)) {
+                    semantic_path.queue.add(header.symbol);
+                }
+            }
+        });
+        checked_ir.Work work! = .dependencies(semantic_path, true, null);
+        if (complete(p, pass$.ref(), input, definitions, requests, diagnostics,
+            work$.mut_ref()) != .submitted) { return null; }
+        if work is .dependencies(ref! checked, _, _) { checked_order = checked.queue.take(); }
+    }
+    _ path! = checked_ir.Dependencies();
+    if native && replayed && !verified.empty() {
+        // 按需库的链接根按本轮检查队列出现顺序登记，不能依赖正文恢复顺序。
+        _ names = requests.symbols_view();
+        _ seen! = map.WyHashMap<Int, Bool>();
+        for id in checked_order.slice() {
+            guard names.header(id) is .some(header) && !header.method.external()
+                && header.method.link_name is .some(link) && !seen.has(id.index) else { continue; }
+            if (mode == .dynamic_library && reachability.platform_entry(p.ctx.attribute_name(link))) { continue; }
+            seen.set(id.index, true);
+            p.linked.add(id);
+        }
+        definitions.access<Void>({ [names, ref! path] batch =>
+            for header in names.function_headers() {
+                if (batch.has_definition(header.symbol)) { path.queue.add(header.symbol); }
+            }
+        });
+        for id in p.linked.slice() { path.queue.add(id); }
+    }
+    // 正式语义队列补齐调用、取址和清理需要的正文。
+    _ demand = (lazy && !replayed || !verified.empty() && result_kind.emits_program(mode)) && mode != .signatures;
+    if (templates || evaluate && (selected != null || !verified.empty()) || demand) {
+        checked_ir.Work deps! = .dependencies(path, demand, null);
         if (complete(p, pass$.ref(), input, definitions, requests, diagnostics,
             deps$.mut_ref()) != .submitted) { return null; }
     }
@@ -686,7 +786,7 @@ async checked_ir.Submission submit_next(
     checked_ir.Definitions& functions, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
     list.ArrayList<checked_ir.Converted>&! batch
 ) {
-    _ result = batch.remove_last();
+    _ result! = batch.remove_last();
     BatchAccess access = { [p, batch] action =>
         guard action is .take(index, symbol) else {
             for Int i in 0..batch.len() { batch.mut_ref_at(i).release(p.ctx.shared$.ref()); }
@@ -705,7 +805,7 @@ async checked_ir.Submission submit_next(
     Fn<Void> release = { [ref access] => access(.release); };
     _ ready = Pending(access = access$.ref(), release = release$.ref());
     if result.outcome$.ref() is .busy {
-        _ work! = checked_ir.function_work(result.state.index, false);
+        checked_ir.Work work! = .function(false, true, result.state.retry(p.ctx$.ref(), input));
         return complete(p, pass, input, functions, requests, diagnostics, work$.mut_ref(), ready$.ref());
     }
     return submit_one(p, pass, input, functions, requests, diagnostics, result, ready$.ref(), true);
@@ -799,6 +899,30 @@ async ir.RequestClaim request_signature(
     return .failed;
 }
 
+/// 正文和布局由各自的工作项持有认领，读取附加要求时沿用该尝试，只登记直接输入。
+async (ir.RequestClaim, ir.RequestObservation?) query_requirement(
+    convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
+    checked_ir.Definitions& functions, jiang.signatures.Index& requests, diagnostic.DiagnosticStore&! diagnostics,
+    ir.Attribute key, ir.RequestAttempt owner, Pending&? queued, ir.Location site,
+    ir.Symbol subject
+) {
+    ir.RequestDispatch dispatch = {
+        [p, pass, input, functions, requests, ref! diagnostics, queued, site] child, parent, inputs =>
+        request_input(p, pass, input, functions, requests, diagnostics, child, inputs, parent, queued, site)
+    };
+    _ result = p.ctx.shared.dispatched(p.ctx$.ref(), key, owner, dispatch$.ref());
+    if functions.archive$.ref() is .some(_) && result[1] is .some(read) {
+        _ names = requests.symbols_view();
+        Int file;
+        if names.header(subject) is .some(header) { file = header.owner; }
+        else if functions.initializer_site(p, requests, subject) is .some(origin)
+            && names.module_at(origin) is .some(index) { file = index; }
+        else { return result; }
+        functions.access<Void>({ [file, read] batch => batch.requirements.add((file, read)); });
+    }
+    return result;
+}
+
 /// 宿主按任务借出签名、布局和正文生产者。请求其他方言时继续传递当前的订阅、批次和诊断位置。
 public async ir.RequestClaim request_input(
     convert.Context& p, jiang.functions.FunctionPass& pass, jiang.Files& input,
@@ -821,7 +945,7 @@ public async ir.RequestClaim request_input(
             (ir.RequestAttempt, ir.Location)? caller = if parent is .some(owner) {
                 (owner, site ?? header.location)
             } else { null };
-            _ result = load_definition(p, pass, input.ref_at(header.input), functions, requests, symbol,
+            _ result = load_definition(p, pass, input, functions, requests, symbol,
                 checked_ir.Conversion(index = header.input), queued, producers.tickets$.ref(), caller);
             _ status = submit_one(p, pass, input, functions, requests, diagnostics, result, queued, false, caller);
             if (status == .rebuild) { return .busy; }
@@ -842,6 +966,10 @@ public async ir.RequestClaim request_input(
             [p, pass, input, functions, requests, ref! diagnostics, queued, site] child, owner, inputs =>
             request_input(p, pass, input, functions, requests, diagnostics, child, inputs, owner, queued, site)
         };
+        if functions.archive is .some(ref archive) {
+            ir.RequestRestore restore = { [archive, ctx] subject, ask => archive.restore(ctx, subject, ask) };
+            return ctx.shared.resolve(ctx, key, reads, parent, dispatch$.ref(), before_wait(queued), restore$.ref());
+        }
         return ctx.shared.resolve(ctx, key, reads, parent, dispatch$.ref(), before_wait(queued));
     }
     guard ctx.shared.read(key) is .some(read) else { return .failed; }
@@ -914,9 +1042,9 @@ async checked_ir.Submission resolve_layout(
         }
         ir.RequestObservation? requirement! = null;
         if p.requirement is .some(select) && select(p, requests, frame.key) is .some(key) {
-            _ reads! = list.ArrayList<ir.RequestObservation>();
-            _ answer = request_input(p, pass, input, functions, requests, diagnostics, key, reads$.mut_ref(),
-                frame.ticket, queued, task.site);
+            _ queried = query_requirement(p, pass, input, functions, requests, diagnostics, key,
+                frame.ticket, queued, task.site, task.symbol);
+            _ answer = queried[0];
             if answer is .cycle {
                 problems.report(diagnostics, task.site, "comptime_dependency_cycle",
                     "recursive layout dependency");
@@ -924,7 +1052,7 @@ async checked_ir.Submission resolve_layout(
             }
             if (!diagnostics.empty()) { return .failed; }
             if answer is .busy { return .rebuild; }
-            guard answer is .ready(expected) && reads.len() == 1 else {
+            guard answer is .ready(expected) && queried[1] is .some(input_read) else {
                 problems.report(diagnostics, task.site, "layout_requirement_failed", "missing layout requirement");
                 return .failed;
             }
@@ -933,7 +1061,7 @@ async checked_ir.Submission resolve_layout(
                 problems.report(diagnostics, task.site, "layout_requirement_mismatch", "conflicting layout value");
                 return .failed;
             }
-            requirement = reads.get(0);
+            requirement = input_read;
         }
         if (p.resolution.commit_dimension(ctx, frame.ticket, task.symbol, task.site, t, argument,
             value, requirement) == null) {
@@ -951,14 +1079,14 @@ async checked_ir.Submission resolve_layout(
 @life()
 async checked_ir.Converted convert_one(
     ir.Context& ctx, jiang.Resolution& resolution, jiang.signatures.Index& requests,
-    jiang.functions.FunctionPass& pass, func.Ops source, ir.Body& item,
+    jiang.functions.FunctionPass& pass, func.Ops source, jiang.Files& input,
     isolation.Handle<checked_ir.FunctionBatch> output, Int index, checked_ir.Tickets& producers
 ) {
     _ state! = checked_ir.Conversion(index = index);
-    _ outcome = state.compute(ctx, resolution, requests, pass, source, item, false,
+    _ outcome = state.compute(ctx, resolution, requests, pass, source, input.ref_at(index), false,
         { [output] symbol =>
             output.with_mut<Bool>({ [symbol] data => data.committed(symbol) })
-        }, producers, speculative = true);
+        }, producers, speculative = true, files = input);
     // 预启动不能等待可能反向请求同批后项的生产者。先归还有效认领，汇合后按普通请求接管。
     _ result! = checked_ir.Converted(state = state, outcome = outcome);
     if result.outcome$.ref() is .interrupted(.waiting(task)) && task.signature {
@@ -978,7 +1106,7 @@ public async [domains.worker] list.ArrayList<checked_ir.Converted> dispatch(
     _ count = end - first;
     _ results! = list.ArrayList<checked_ir.Converted>(count);
     for Int i in first..end {
-        _ converted = convert_one(ctx, resolution, requests, pass, source, input.ref_at(i), output, i, producers);
+        _ converted = convert_one(ctx, resolution, requests, pass, source, input, output, i, producers);
         results.add(converted);
     }
     for Int i in 0..(count / 2) { results.swap(i, count - 1 - i); }
