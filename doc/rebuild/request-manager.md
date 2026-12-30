@@ -19,26 +19,32 @@
 |---|---|---|
 | 签名与正文 | 语义索引和正文任务按声明构造键 | 共享请求表认领，批量任务在安全的借用边界等待与提交 |
 | Core 与 LLVM | [转换阶段](../../src/compiler/jiang/conversion/passes.jiang#L148)按工作根构造键 | PassManager 向请求表申请独占生产权，Pass 通过 `ask` 读取附加事实 |
-| 第三方方言 | 宿主登记方言规则，规则自己定义键和结果 | [resolve](../../src/compiler/ir/request/runtime.jiang#L670)处理命中、等待与生产，子查询经 `ask` 记录实际依赖 |
+| 第三方方言 | 宿主登记方言规则，规则自己定义键和结果 | [resolve](../../src/compiler/ir/request/runtime.jiang#L702)处理命中、等待与生产，子查询经 `ask` 记录实际依赖 |
 | 对象与链接 | 驱动和后端核对有序成员、工具、文件及产物 | 由构建清单与实际交付负责，尚未全部表示为会话请求 |
 
 注册的方言规则由 `resolve` 调度。规则只需通过 `ask` 读取子项并交回当前上下文的属性。
-宿主需要独占工作根时，用 [try_start](../../src/compiler/ir/request/runtime.jiang#L1101) 一次取得生产权。
+宿主需要独占工作根时，用 [try_start](../../src/compiler/ir/request/runtime.jiang#L1094) 一次取得生产权。
 同键已完成或正忙时返回空，不启动第二次计算。需要区分命中、忙碌和等待的任务仍用 `try_request` 或 `request`，
-只有获得 `produce(ticket)` 的任务才调用 [production](../../src/compiler/ir/request/runtime.jiang#L1095) 接管凭据。
+只有获得 `produce(ticket)` 的任务才调用 [production](../../src/compiler/ir/request/runtime.jiang#L1088) 接管凭据。
 分步计算可同时移交已有读取，交接后凭据只由该生产者收尾。
 
-注册规则和宿主发布属性时共用[版本检查、换边与通知](../../src/compiler/ir/request/runtime.jiang#L1246)。
+注册规则和宿主发布属性时共用[版本检查、换边与通知](../../src/compiler/ir/request/runtime.jiang#L1216)。
 规则按值复核，手动发布默认按版本。签名写入需要在声明图临界区内提交，沿用
-[commit_scoped](../../src/compiler/ir/request/runtime.jiang#L1178)，失败先回滚，释放借用后才唤醒等待者。
+[commit_scoped](../../src/compiler/ir/request/runtime.jiang#L1148)，失败先回滚，释放借用后才唤醒等待者。
 各阶段独立决定哪些结果能保存到磁盘。
 
-[同步快捷发布](../../src/compiler/ir/request/runtime.jiang#L1207)只借用调用方的读取切片。
-它和注册规则都由生产者收尾。纯属性和外部写入共用[成功凭据及失败清理](../../src/compiler/ir/request/runtime.jiang#L1459)。
-需要临时交付正文的任务仍须保留原始读取，待整组检查通过再发布可复核版本。
+[同步快捷发布](../../src/compiler/ir/request/runtime.jiang#L1177)只借用调用方的读取切片。
+它和注册规则都由生产者收尾。纯属性和外部写入共用[成功凭据及失败清理](../../src/compiler/ir/request/runtime.jiang#L1518)。
+临时正文用 `Production.temporary` 校验并归还认领。任务取回原始读取，待整组检查通过再发布可复核版本。
+底层 `finish` 和 `commit_scoped` 在预留失败时允许持票者重试。把认领移交给 `Production` 后，
+失败由生产者收尾，调用方无需再次交还。取消在析构时放弃未完成的认领，允许其他请求者接管。
 
-自定义派发通过 [dispatched](../../src/compiler/ir/request/runtime.jiang#L880) 返回本次查询的结果与凭据。
-成功必须同时匹配键、值和当前版本。[方言归档](../../src/compiler/jiang/sema/tasks.jiang#L904)和正文或布局任务使用同一份凭据。
+自定义派发通过 [dispatched](../../src/compiler/ir/request/runtime.jiang#L867) 返回本次查询的结果与凭据。
+`RequestDispatch` 和宿主复核的最后一个参数为 `ir.RequestReceipt&!`。每次调用借出空槽，
+宿主成功时调用一次 `slot.add(read)`，或直接将槽交给 `resolve` 转发。已取得生产权并完成发布的宿主
+可用 `slot.add(ticket, value)`。普通命中和订阅从原生产轮次交付版本，避免按键回读。
+运行时检查键、值、会话和生产轮次，拒绝缺失或重复交付。任务累计读取仍按原顺序合并同一版本。
+[方言归档](../../src/compiler/jiang/sema/tasks.jiang#L905)和正文或布局任务使用同一份凭据。
 同键等值重发时，旧读取仍会使生产失败，不能按键从历史读取中任选一个版本。
 
 ## 1. 一次函数调用需要哪些请求
@@ -101,7 +107,7 @@ IR Context
 
 | 模块 | 拥有什么 | 何时使用 |
 |---|---|---|
-| [ir/request/runtime.jiang](../../src/compiler/ir/request/runtime.jiang#L117) | 请求键与结果的配对、认领、生产轮次、等待、订阅和回滚 | 查询、提交和编辑时 |
+| [ir/request/runtime.jiang](../../src/compiler/ir/request/runtime.jiang#L131) | 请求键与结果的配对、认领、生产轮次、等待、订阅和回滚 | 查询、提交和编辑时 |
 | [ir/request/inputs.jiang](../../src/compiler/ir/request/inputs.jiang) | 外部输入键、取值和复读所需的路径与摘要 | 读取、复核与交付时 |
 | [ir/graph.jiang](../../src/compiler/ir/graph.jiang#L17) | 单结果节点、有序操作数和反向使用链 | 首次连边时分配节点，撤回时查找使用者 |
 | [ir/request/dialect.jiang](../../src/compiler/ir/request/dialect.jiang) | `request.graph`、`request.node` 和 `!request.token` 的含义与验证规则 | 显式投影时使用，普通请求不构造这份 Body |
@@ -149,7 +155,7 @@ jiangc --dump-requests test/rebuild/run/const_param_relay.jiang
 - `%13` 的输入是 `%5` 和 `%11`。为避免将共享结构递归展开成树，[打印器](../../src/compiler/ir/print.jiang)用 `$0=…` 定义嵌套项，后续的 `$0` 引用同一项。这些编号只在本次输出中有效。
 - `request.node` 的两个属性依次是键和结果。它产生一个 `!request.token`，每个操作数引用一个输入的 token。
   零操作数表示当前没有登记直接输入，不能据此推断请求是外部输入，也不能证明结果可跨进程复用。
-- [published](../../src/compiler/ir/request/runtime.jiang#L928) 在一次加锁中枚举 `entries` 的就绪条目，
+- [published](../../src/compiler/ir/request/runtime.jiang#L927) 在一次加锁中枚举 `entries` 的就绪条目，
   连同从未分配节点的条目一起取出，按顺序复制直接输入键。提交中、已撤回和正在复核的旧值都不输出。
 - [project](../../src/compiler/ir/request/dialect.jiang) 在锁外建立临时 Body，先登记节点再连边。
   方言检查属性归属、数量与 token 类型，通用验证器检查图结构和重复键。改动副本不会改变原请求。
@@ -158,7 +164,7 @@ jiangc --dump-requests test/rebuild/run/const_param_relay.jiang
 
 ## 4. 每个请求是如何执行的
 
-核心逻辑在 [Registry.claim](../../src/compiler/ir/request/runtime.jiang#L367)。
+核心逻辑在 [Registry.claim](../../src/compiler/ir/request/runtime.jiang#L381)。
 
 ```mermaid
 flowchart TD
@@ -182,7 +188,7 @@ flowchart TD
     G --> N
 ```
 
-[Claim](../../src/compiler/ir/request/runtime.jiang#L44) 区分六种响应。
+[Claim](../../src/compiler/ir/request/runtime.jiang#L50) 区分六种响应。
 
 | 响应 | 含义 |
 |---|---|
@@ -269,7 +275,7 @@ Signature(add)
 
 ### 依赖在 Graph 中如何表示？
 
-上面的 `inputs` 和 `users` 是两种查询方向。[Registry](../../src/compiler/ir/request/runtime.jiang#L142)
+上面的 `inputs` 和 `users` 是两种查询方向。[Registry](../../src/compiler/ir/request/runtime.jiang#L156)
 持有一份 [Graph](../../src/compiler/ir/graph.jiang)。每个参与依赖的请求对应一个操作，
 用 Attribute 保存键，操作的唯一结果代表可被其他请求读取的事实。结果的实际内容和版本留在请求条目中。
 
@@ -287,8 +293,8 @@ Graph 和 Body 各自拥有一份 [UseDef](../../src/compiler/ir/use_def.jiang)�
 在线编辑还需要处理**已经开始提交、结果尚不可读**的请求。以 `Body(main)` 读取 `Signature(add)` 为例。
 
 1. 计算时先把读到的版本记在本次尝试里。
-2. [准备提交](../../src/compiler/ir/request/runtime.jiang#L332)时在锁内核对版本并登记依赖，随后可以在锁外写入共享数据。此时沿 `Signature(add)` 的使用链已经能找到 `Body(main)`。
-3. 如果这时修改了 `add` 的签名，[撤回](../../src/compiler/ir/request/runtime.jiang#L525)必须能找到这个写入者，阻止旧结果发布，并等待它退出。只收录已发布结果的图会漏掉这一步。
+2. [准备提交](../../src/compiler/ir/request/runtime.jiang#L346)时在锁内核对版本并登记依赖，随后可以在锁外写入共享数据。此时沿 `Signature(add)` 的使用链已经能找到 `Body(main)`。
+3. 如果这时修改了 `add` 的签名，[撤回](../../src/compiler/ir/request/runtime.jiang#L535)必须能找到这个写入者，阻止旧结果发布，并等待它退出。只收录已发布结果的图会漏掉这一步。
 
 | 运行时动作 | 请求表和 Graph 的协作 |
 |---|---|
@@ -305,8 +311,8 @@ Graph 和 Body 各自拥有一份 [UseDef](../../src/compiler/ir/use_def.jiang)�
 ### 依赖记录是自动的吗？
 
 通过 `ask(key)` 取得子请求时，运行时自动记录其确切版本。
-[注册规则和恢复探测](../../src/compiler/ir/request/runtime.jiang#L672)直接接收 `RequestInput`（`ask`）。
-自行认领的宿主也能在[回调期间](../../src/compiler/ir/request/runtime.jiang#L1394)使用相同的入口。
+[注册规则和恢复探测](../../src/compiler/ir/request/runtime.jiang#L1353)直接接收 `RequestInput`（`ask`）。
+自行认领的宿主也能在[回调期间](../../src/compiler/ir/request/runtime.jiang#L1420)使用相同的入口。
 `with_ask` 将栈上函数交给一次性回调。回调可以直接调用 `ask(key)`，传给接收 `RequestInput&` 的 Pass 时用 `ask$.ref()`。
 
 ```jiang
@@ -318,7 +324,7 @@ task.fail();
 return null;
 ```
 
-[`RequestProduction`](../../src/compiler/ir/request/runtime.jiang#L1364) 持有一次认领及其读取，负责提交或放弃。
+[`RequestProduction`](../../src/compiler/ir/request/runtime.jiang#L1343) 持有一次认领及其读取，负责提交或放弃。
 `ask` 只借用它来读子项。回调返回后，宿主仍能检查依赖、写入共享结果和处理提交失败。
 取消或提前退出时，尚未完成的认领随 `RequestProduction` 释放。
 
@@ -331,7 +337,12 @@ return null;
 | `include` | 合并其他任务读取的依赖 |
 | `publish` | 验证依赖并发布结果 |
 | `commit` | 协调共享数据写入与结果发布 |
+| `temporary` | 校验原读取，可选写入本轮产物，交还认领且不发布长期结果 |
 | `fail` | 明确通知等待者本次计算失败。取消时由析构交还生产权，允许等待中的请求者接手 |
+
+从旧的 `RequestManager.commit` 迁移时，用 `production(ticket, reads.take())` 移交工作项的认领和读取。
+持久结果调用生产者的 `commit`，临时结果调用 `temporary`，在释放外部写权限后调用 `after.send()`。
+只借出读取切片的并行分支可先用 `include` 汇合。
 
 直接调用 `RequestManager.read()` 只会读取结果，不会自动给当前任务添加依赖。
 
@@ -345,10 +356,16 @@ return null;
 键和结果必须与本次请求匹配。即使回调忽略失败，`publish` 和 `commit` 也会拒绝提交。
 恢复探测遇到缺失或环时，先清除试读记录，再按本轮规则计算，避免留下旧分支的依赖。
 
-[正文和布局要求](../../src/compiler/jiang/sema/tasks.jiang#L902)由工作项分步执行。
-工作项已有认领，直接把它借给 [`RequestReads.query`](../../src/compiler/ir/request/runtime.jiang#L1319)，
-自行传播失败。一次认领同时只能等待一个子项。并行分支分别保存读取，汇合后通过 `include` 移交。
+[正文和布局要求](../../src/compiler/jiang/sema/tasks.jiang#L905)由工作项分步执行。
+它们把已有认领借给 `dispatched`，由 `query_requirement` 将同一版本交给方言归档及工作项。
+普通规则的 `ask` 则经 `Production.query`、`RequestReads.query` 记录读取和失败。
+一次认领同时只能等待一个子项。并行分支分别保存读取，汇合后通过 `include` 移交。
 挂起和跨域返回时依赖仍归原尝试。
+
+注册规则的首次计算、恢复、旧边复核及外部输入在发布后先登记本轮凭据，再发送通知。
+外部输入在锁外采样，值与探针在同一临界区安装。会话的 `watching` 跳过从未采样的会话，
+条目的 `watched` 只让复测遍历当前查询能到达的探针。订阅者可以在唤醒后立即撤回结果，
+因此父项发布时仍须校验原版本。
 
 **外部输入。** 用 [`ir.request.input`](../../src/compiler/ir/request/inputs.jiang#L37) 创建键，向当前计算的
 `ask` 请求它。原始拼写和事实类别共同决定键。同一路径的存在性和内容可以有不同的读取者。
@@ -374,7 +391,7 @@ return .ready(value);
 路径解析明确报告不存在时，前三类返回 `absent`，可据此选择默认值。读取失败、非法键和找不到工具会使计算失败。
 未登记的目标或提供者也不能产生可复用的空结果。名字查找、签名和布局沿用已有请求。
 
-**复核时机。** [运行时](../../src/compiler/ir/request/runtime.jiang#L662)沿当前请求的输入边收集需要复读的叶子，
+**复核时机。** [运行时](../../src/compiler/ir/request/runtime.jiang#L685)沿当前请求的输入边收集需要复读的叶子，
 在锁外探测磁盘和环境。只有原凭据仍有效时才能撤回它。未使用这些输入的会话跳过遍历。
 规则重算或恢复、宿主发布和共享写入提交前复核读取时的摘要，提交失败时回滚。
 交付给原生链接的输入还会随 [SourceManager](../../src/compiler/ir/sources.jiang#L347) 在链接后复核。
@@ -475,7 +492,7 @@ Signature(add)
 
 依赖 `N` 的数组布局仍然可能完全一致。
 
-**编辑时立即停止交付，下一次请求时才决定是否重算。** [更新](../../src/compiler/ir/request/runtime.jiang#L525)沿 Graph 的使用链向下游传播。可复核的间接使用者保留上次的结果和依赖边。即使连续编辑两次，第二次仍能沿边找到挂起的复核任务并使其凭据失效。
+**编辑时立即停止交付，下一次请求时才决定是否重算。** [更新](../../src/compiler/ir/request/runtime.jiang#L535)沿 Graph 的使用链向下游传播。可复核的间接使用者保留上次的结果和依赖边。即使连续编辑两次，第二次仍能沿边找到挂起的复核任务并使其凭据失效。
 
 | 条目字段 | 用途 |
 |---|---|
@@ -487,7 +504,7 @@ Signature(add)
 
 ### 方言需要实现复核吗？
 
-普通注册规则只要用 `ask` 读取依赖，返回完整表达结果的属性即可。框架自动记录实际读取，在 [resolve](../../src/compiler/ir/request/runtime.jiang#L669) 中复核并复用。无需实现复核接口。
+普通注册规则只要用 `ask` 读取依赖，返回完整表达结果的属性即可。框架自动记录实际读取，在 [resolve](../../src/compiler/ir/request/runtime.jiang#L702) 中复核并复用。无需实现复核接口。
 
 手动发布请求时，生产者决定下游怎样判断等价。策略随节点一次成功发布生效，读取方不用传参数，Graph 的边也不用存策略。
 
@@ -497,7 +514,7 @@ Signature(add)
 | 手动发布，指定 `equivalence = .value` | 属性完整表示结果。上次验证后按值重发且属性一直相同，可以复用读取者 |
 | 通过 `register` 注册的纯属性规则 | 自动按值处理 |
 
-[统一复核](../../src/compiler/ir/request/runtime.jiang#L482)沿 Graph 的旧边依次检查输入，撤回时无需复制输入清单。按版本发布的输入一旦撤回，原凭据就无法恢复，读取者需要重算。切换策略也会使旧判断失效。按值发布的输入尚未就绪时，框架先释放锁再求值，从原位置继续复核。子请求失败时直接传播失败，避免重复报告诊断。
+[统一复核](../../src/compiler/ir/request/runtime.jiang#L492)沿 Graph 的旧边依次检查输入，撤回时无需复制输入清单。按版本发布的输入一旦撤回，原凭据就无法恢复，读取者需要重算。切换策略也会使旧判断失效。按值发布的输入尚未就绪时，框架先释放锁再求值，从原位置继续复核。子请求失败时直接传播失败，避免重复报告诊断。
 
 输入全部通过后，注册规则可以在锁内直接复用结果。只有关联外部产物的请求需要带着本轮输入凭据离开锁，等待宿主确认。两种路径都沿用旧边并签发新凭据。重算时则用本次实际读取替换旧边。
 
@@ -505,7 +522,7 @@ Signature(add)
 
 **外部产物的复用是可选的。** `equivalence` 说明其他节点能否按值使用本节点。`revalidate = true` 则表示本节点的旧产物可以保留，待宿主确认后恢复。两者独立。例如 Jiang 的签名和布局按值发布，正文按版本发布，但允许复核自身。
 
-[正文调度](../../src/compiler/jiang/sema/revisions.jiang)从请求表取得保留版本，向 [revalidate](../../src/compiler/ir/request/runtime.jiang#L904) 借出当前任务的求值入口和恢复操作。请求表负责遍历和比较。语义层在持有写权限时[确认正文、区域和证明](../../src/compiler/jiang/sema/bodies.jiang#L947)，再调用框架提供的 `publish()`。只有旧节点和本轮输入凭据仍然有效才能成功。拒绝恢复时不调用 `publish()`，其他任务仍不能读取旧结果。
+[正文调度](../../src/compiler/jiang/sema/revisions.jiang)从请求表取得保留版本，向 [revalidate](../../src/compiler/ir/request/runtime.jiang#L903) 借出当前任务的求值入口和恢复操作。请求表负责遍历和比较。语义层在持有写权限时[确认正文、区域和证明](../../src/compiler/jiang/sema/bodies.jiang#L940)，再调用框架提供的 `publish()`。只有旧节点和本轮输入凭据仍然有效才能成功。拒绝恢复时不调用 `publish()`，其他任务仍不能读取旧结果。
 
 ## 7. 为什么需要 Attempt 和 Observation
 
@@ -687,11 +704,11 @@ diff <(sort build/before.requests) <(sort build/after.requests)
 只有规则本身允许交换时才适合由生产者确定稳定次序。选择器、候选顺序和重复使用等依赖仍按规则要求保留。
 不能在通用导出层对行内输入统一排序。
 
-[运行时](../../src/compiler/ir/request/runtime.jiang#L928)一次加锁复制就绪凭据与有序边。
+[运行时](../../src/compiler/ir/request/runtime.jiang#L927)一次加锁复制就绪凭据与有序边。
 [request 方言](../../src/compiler/ir/request/records.jiang)按输入键回查同一批次中的生产者，
 由 [Jiang](../../src/compiler/jiang/records.jiang) 在锁外核对声明、正文、证明和源码版本。
 例如计算别名的临时正文可能已经移交，导出时沿反向使用链排除该项和依赖它的结果。
-不支持的插件、重复稳定键、缺失输入或[整批复核](../../src/compiler/ir/request/runtime.jiang#L945)失败会阻止交付。
+不支持的插件、重复稳定键、缺失输入或[整批复核](../../src/compiler/ir/request/runtime.jiang#L944)失败会阻止交付。
 整个过程不构造调试 Body。
 
 组检查的成功标记只说明本轮通过。恢复时还须复核完整输入和宿主拥有的结果，不能仅凭标记相等复用。
@@ -714,14 +731,14 @@ diff <(sort build/before.requests) <(sort build/after.requests)
 结果及有序输入指纹，末尾附 BLAKE3 校验和。整批导出成功后才可发布。宿主另外保存可重绑的值或产物引用。
 调试文本没有这些数据，不能用作恢复来源。
 
-1. 调用 [resolve](../../src/compiler/ir/request/runtime.jiang#L669) 时可借入 `RequestRestore`。
+1. 调用 [resolve](../../src/compiler/ir/request/runtime.jiang#L702) 时可借入 `RequestRestore`。
    注册规则首次认领空项后才查找候选。已就绪的请求直接交付，待复核的请求沿当前图验证。
 2. 宿主在新 Context 中解码结果，调用 [request.restore](../../src/compiler/ir/request/restore.jiang)。
    `prove` 依据[当前身份](incremental.md#让两个进程认出同一个定义)、规则和实际结果重新计算指纹。
    只有版本号、成功标志、缺失的外部产物或不完整的证明时必须拒绝。
 3. `bind` 依次定位旧输入，`ask` 取得当前结果和凭据。子项可以先重算，交付的事实相同即可继续。
    缺项、损坏、无法重绑或事实变化时丢弃试读，执行原规则。实际求值失败仍向调用者报告。
-4. 命中和重算共用[同一次提交](../../src/compiler/ir/request/runtime.jiang#L1241)。锁内复核生产资格与本轮全部读取，
+4. 命中和重算共用[同一次提交](../../src/compiler/ir/request/runtime.jiang#L1216)。锁内复核生产资格与本轮全部读取，
    建立使用链并签发新凭据。复核期间撤回再等值重发的输入也会使提交失败。
    注册规则的属性必须完整表达结果。宿主另外持有可变正文时仍需走带写权限与回滚的提交路径。
 
@@ -873,7 +890,7 @@ cache.archive = archive;
 联合求解的闭合值可以共用一组输入。[`.jiangmodule` 的元数据节](../../src/compiler/jiang/sema/cache.jiang)
 以源文件为组，按顺序核对标签、结果布局和包输入。对能重绑的求值读取，按稳定身份核对已检查正文并登记本轮凭据，
 其他情况核对完整源码和导入图。[解码](../../src/compiler/jiang/comptime/artifact.jiang)时按当前声明和类型构造值，
-再由 [restore_group](../../src/compiler/ir/request/runtime.jiang#L841) 在同一临界区检查输入和全部目标键。
+再由 [restore_group](../../src/compiler/ir/request/runtime.jiang#L829) 在同一临界区检查输入和全部目标键。
 已有结果、正在生产、重复键或过期输入都会阻止整组发布。成功时每项按版本登记这组读取。
 
 [独立进程测试](../../test/compiler/ir/framework/run/request_restore.jiang)先保存选择 A 得到 8 的记录，
@@ -944,7 +961,7 @@ entries[signature] = ready(result)
 graph.input(body_op, 0) = graph.result(signature_op)
 ```
 
-[请求条目](../../src/compiler/ir/request/runtime.jiang#L117)记录节点号，图节点保存 Attribute 键。
+[请求条目](../../src/compiler/ir/request/runtime.jiang#L131)记录节点号，图节点保存 Attribute 键。
 边只保存图内编号，沿边找到节点后即可取得键。认领和发布仍要独立核对管理器身份和版本。
 
 ### 4. 生命周期与并发

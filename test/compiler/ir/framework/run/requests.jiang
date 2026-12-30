@@ -194,11 +194,12 @@ async Int sessions() {
 
 async Void workers() {
     _ ctx = ir.Context();
-    _ shared = ir.RequestManager();
+    _ shared! = ir.RequestManager();
     _ d = ctx.dialect(1, "test");
     ir.Parameter[1] zero = [.integer(0)];
     _ key = ctx.attribute(d, "race", zero[..]);
     for Int i in 0..128 { cancel_race(shared$.ref(), key); }
+    assert(shared.idle());
     for Int i in 0..256 {
         ir.Parameter[1] args = [.integer(i)];
         race(shared$.ref(), ctx.attribute(d, "race", args[..]));
@@ -258,11 +259,32 @@ async Void temporary_write() {
     };
     assert(shared.waiter_count(key) == 1);
     _ after! = ir.RequestNotifications();
-    assert(shared.commit(owner, null, { [key] target => key == target }, first[..],
-        { => assert(false); }, after$.mut_ref()));
+    {
+        _ task! = shared.production(owner);
+        task.include(first[..]);
+        assert(task.temporary(after$.mut_ref(), { [key] target => key == target }, { => assert(false); }));
+        assert(task.dependencies()[0].same_version(first[0]));
+    }
     assert(!resumed.get() && shared.read(key) == null);
     after.send();
     assert(reader.await() && resumed.get() && shared.idle());
+    // 预留后拒写，写者没有留下需要回滚的内容。等待者在写权限归还后只收到一次失败。
+    {
+        guard shared.try_start(key) is .some(work) else { assert(false); return; }
+        _ task! = work;
+        _ count = std.Atomic<Int>(0);
+        Task<Bool> waiting = Task { [ref shared, key, ref count] =>
+            _ result = shared.observe(key);
+            count.set(count.get() + 1);
+            result is .failed
+        };
+        assert(shared.waiter_count(key) == 1);
+        assert(!task.temporary(after$.mut_ref(), { target => false }, { => assert(false); }));
+        assert(count.get() == 0 && !shared.active(task.ticket));
+        after.send();
+        after.send();
+        assert(waiting.await() && count.get() == 1);
+    }
     // 无共享写入的临时结果也须校验原版本。完成后不应给下一轮留下输入边。
     guard shared.try_request(key) is .produce(local) else { assert(false); return; }
     assert(shared.finish(local, null, after$.mut_ref(), first[..]) && shared.read(key) == null);
@@ -283,6 +305,17 @@ async Void temporary_write() {
     guard shared.try_request(key) is .produce(stale) else { assert(false); return; }
     assert(!shared.finish(stale, null, after$.mut_ref(), first[..]));
     assert(shared.finish(stale, null) && shared.idle());
+    for Int i in 0..2 {
+        guard shared.try_start(key) is .some(work) else { assert(false); return; }
+        _ task! = work;
+        task.include(first[..]);
+        if i == 0 { assert(!task.temporary(after$.mut_ref())); }
+        else {
+            assert(!task.temporary(after$.mut_ref(), { target => assert(false); return true; }, { => assert(false); }));
+        }
+        assert(task.dependencies()[0].same_version(first[0]) && !shared.active(task.ticket));
+    }
+    assert(shared.idle());
 }
 
 async Void invalidate() {
@@ -331,6 +364,34 @@ async Void delayed_delivery() {
     assert(!shared.current(first) && !resumed.get() && first.value == other.value);
     after.send();
     assert(reader.await() && resumed.get() && shared.current(other));
+}
+
+/// 订阅者收到结果立即撤回并等值重发。父项只能持有唤醒前登记的原版本。
+async Void reenter() {
+    _ ctx! = ir.Context();
+    _ shared = ctx.shared$.ref();
+    _ key = ir.symbol_name_attr(ctx$.ref(), "published");
+    _ root = ir.symbol_name_attr(ctx$.ref(), "parent");
+    guard shared.try_request(root) is .produce(parent) else { assert(false); return; }
+    guard shared.try_request(key) is .produce(child) else { assert(false); return; }
+    _ task! = shared.production(parent);
+    _ count = std.Atomic<Int>(0);
+    Task<Bool> reader = Task { [shared, key, ref count] =>
+        if shared.observe(key) is .ready(value) { assert(value == key); } else { assert(false); }
+        _ original = shared.read(key)$.some();
+        count.set(count.get() + 1);
+        assert(shared.invalidate(original));
+        !shared.sync_input(key, key).same_version(original)
+    };
+    assert(shared.waiter_count(key) == 1);
+    _ after! = ir.RequestNotifications();
+    _ work! = shared.production(child);
+    _ read = work.publish(key, after$.mut_ref())$.some();
+    assert(task.observe(read) && count.get() == 0);
+    after.send();
+    after.send();
+    assert(reader.await() && count.get() == 1 && !shared.current(read));
+    assert(task.publish(root) == null && shared.completed(root) == null && shared.waiter_count(key) == 0);
 }
 
 /// 写入中撤回输入。即使更新者已经取消，也必须等原写者回滚后才能重新认领。
@@ -450,6 +511,7 @@ Int main() {
         transferred_reads();
         temporary_write();
         delayed_delivery();
+        reenter();
         invalidate_writer(false);
         invalidate_writer(true);
         for Int i in 0..64 { assert(sessions() == 0); }

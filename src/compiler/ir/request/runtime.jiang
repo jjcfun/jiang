@@ -74,6 +74,7 @@ enum Completion: Copyable { direct, reserved, validated }
 
 enum Decision: Copyable {
     immediate(Claim result),
+    hit(Attempt source, s.Attribute value),
     // 等待更新结束时没有生产凭据，唤醒后重新查找。普通订阅绑定本次生产。
     subscribe(Int id, Attempt? source),
 }
@@ -197,7 +198,7 @@ struct Registry: Movable {
         _ token = read.source;
         guard token.manager == self.identity && self.entries.get(token.key) is .some(entry)
             else { return false; }
-        return entry.generation == token.generation && entry.status is .ready;
+        return entry.generation == token.generation && entry.status is .ready && entry.result == read.value;
     }
 
     Bool read_inputs(self, Observation result, list.ArrayList<Observation>&! reads) {
@@ -380,7 +381,9 @@ struct Registry: Movable {
     Decision claim(Self&! self, s.Attribute key, Attempt? parent, Access access) {
         if parent is .some(caller) && !self.active(caller) { return .immediate(.failed); }
         if self.entries.get_mut(key) is .some(entry) && !(entry.status is .dirty || entry.status is .missing) {
-            if entry.status is .ready && entry.result is .some(value) { return .immediate(.ready(value)); }
+            if entry.status is .ready && entry.result is .some(value) {
+                return .hit(Attempt(manager = self.identity, key = key, generation = entry.generation), value);
+            }
             _ retry = changing(entry.status);
             _ target = entry.generation;
             if parent is .some(owner) && Self.recursive(self.waits$.ref(), owner.generation, target) {
@@ -623,7 +626,30 @@ public alias Restore = Fn<async s.Attribute?, s.Attribute, Ask&>;
 public alias Producer = RawFn<async Claim, s.Context&, s.Attribute, Ask&>;
 
 /// 宿主在派发成功时只交回所问子项的一份凭据。更深层的输入由子项自己记录。
-public alias Dispatch = Fn<async Claim, s.Attribute, Attempt, list.ArrayList<Observation>&!>;
+public alias Dispatch = Fn<async Claim, s.Attribute, Attempt, Receipt&!>;
+
+/// 单次派发只允许交回一份凭据。重复写入即使版本相同也拒绝，不能覆盖先前的错误读取。
+public struct Receipt: Movable {
+    Observation? input! = null;
+    Bool repeated! = false;
+
+    public Bool empty(self) { return self.input == null; }
+
+    public Void add(Self&! self, Observation read) {
+        if (self.empty()) { self.input = read; }
+        else { self.repeated = true; }
+    }
+
+    public Void add(Self&! self, Attempt owner, s.Attribute value) {
+        self.add(Observation(source = owner, value = value));
+    }
+
+    public Observation? verified(self, RequestManager& manager, s.Attribute key, s.Attribute value) {
+        guard !self.repeated && self.input is .some(read) && read.key() == key && read.value == value
+            && manager.current(read) else { return null; }
+        return read;
+    }
+}
 
 /// 会话独占固定地址的请求表。任务共享借用管理器，汇合后才能替换整张表。
 public struct RequestManager: Movable, Sendable {
@@ -672,97 +698,51 @@ public struct RequestManager: Movable, Sendable {
         return true;
     }
 
-    /// 命中和订阅都只交付有效版本。动态子请求沿当前尝试登记等待边。
+    /// 任务累计读取只接收本次计算交付的版本。通知可能同步重入，须晚于登记。
     public async Claim resolve(
         self, s.Context& ctx, s.Attribute key, list.ArrayList<Observation>&! inputs, Attempt? parent = null,
         Dispatch&? dispatch = null, Fn<Void>&? before_wait = null, Restore&? restore = null
     ) {
-        if (!ctx.interner().owns(key)) { return .failed; }
-        if (!self.refresh_inputs(key)) { return .failed; }
-        _ claim = self.request(key, parent, before_wait = before_wait);
-        if claim is .ready(value) {
-            guard self.read(key) is .some(read) && read.value == value else { return .failed; }
-            read.record(inputs);
-            return claim;
-        }
+        _ after! = Notifications();
+        defer after.send();
+        _ receipt! = Receipt();
+        _ result = self.resolve_one(ctx, key, receipt$.mut_ref(), parent, dispatch, before_wait, restore,
+            after$.mut_ref());
+        if receipt.input is .some(read) { read.record(inputs); }
+        return result;
+    }
+
+    /// 宿主转发到其他方言时，直接写入派发者借出的单项槽。
+    public async Claim resolve(
+        self, s.Context& ctx, s.Attribute key, Receipt&! receipt, Attempt? parent = null,
+        Dispatch&? dispatch = null, Fn<Void>&? before_wait = null, Restore&? restore = null
+    ) {
+        _ after! = Notifications();
+        defer after.send();
+        return self.resolve_one(ctx, key, receipt, parent, dispatch, before_wait, restore, after$.mut_ref());
+    }
+
+    async Claim resolve_one(
+        self, s.Context& ctx, s.Attribute key, Receipt&! receipt, Attempt? parent, Dispatch&? dispatch,
+        Fn<Void>&? before_wait, Restore&? restore, Notifications&! after
+    ) {
+        if (!ctx.interner().owns(key) || !self.refresh_inputs(key)) { return .failed; }
+        _ claim = self.request(key, parent, before_wait = before_wait, receipt = receipt$.mut_ref());
         guard claim is .produce(ticket) else { return claim; }
         _ lease! = self.production(ticket);
-        if (ctx.is_attribute<external.External>(key)) {
-            guard external.sample(ctx, key) is .some(value, probe) else { return .failed; }
-            _ wake! = list.ArrayList<Consumer>();
-            self.watching.set(1, .release);
-            if !self.registry.with_lock<Bool>({ [ticket, value, ref probe, ref! wake] state =>
-                if (!state.finish(ticket, .ready(value), .direct, wake)) { return false; }
-                state.probes.set(ticket.key, probe.copy());
-                state.entries.get_mut(ticket.key)$.some().watched = true;
-                true
-            }) { return .failed; }
-            lease.done = true;
-            notify(wake, .ready(value));
-            Observation(source = ticket, value = value).record(inputs);
-            return .ready(value);
-        }
-        guard self.rules.get(ctx.dialect_of(key).index) is .some(rule) else {
-            lease.fail();
-            return .missing;
-        }
-        _ check = self.validate(ticket, { [ref self, ctx, ticket, dispatch, before_wait, restore] child, reads =>
-            if dispatch is .some(request) { return request(child, ticket, reads); }
-            return self.resolve(ctx, child, reads, ticket, before_wait = before_wait, restore = restore);
-        }, lease.reads.entries$.mut_ref(), host = false);
-        if check is .checked(old) {
-            lease.done = true;
-            _ read = Observation(source = ticket, value = old);
-            read.record(inputs);
-            return .ready(old);
-        }
-        if check is .problem(failure) {
-            lease.fail();
-            return failure;
-        }
-        if !(check is .recompute || check is .cold) { return .failed; }
-        // 仅首次求值探测磁盘。已撤回的规则使用在线图，换边后不再追踪磁盘上的旧分支。
-        s.Attribute? cached! = null;
-        if check is .cold && restore is .some(lookup) {
-            cached = lease.with_ask<s.Attribute?>(ctx, { [lookup, key] ask => lookup(key, ask$.ref()) },
-                dispatch, before_wait, restore);
-            if lease.failure is .some(problem) {
-                if !(problem is .missing || problem is .cycle) {
-                    lease.fail();
-                    return problem;
-                }
-                lease.failure = null;
-                cached = null;
-            }
-            if cached is .some(value) && !ctx.interner().owns(value) { cached = null; }
-            if (cached == null) { lease.reads.entries.clear(); }
-        }
-        _ run = rule$.get();
-        Claim result = if cached is .some(value) { .ready(value) } else {
-            lease.with_ask<Claim>(ctx, { [run, ctx, key] ask => run(ctx, key, ask$.ref()) },
-                dispatch, before_wait, restore)
-        };
-        if result is .ready(answer) && ctx.interner().owns(answer) {
-            _ after! = Notifications();
-            defer after.send();
-            if lease.deliver(answer, null, after$.mut_ref(), .rule, .value) is .some(version) {
-                version.record(inputs);
-                return result;
-            }
-        } else { lease.fail(); }
-        if lease.failure is .some(problem) { return problem; }
-        if result is .cycle { return .cycle; }
-        return .failed;
+        _ result = lease.run(ctx, dispatch, before_wait, restore, after);
+        if result is .ready(value) { receipt.add(ticket, value); }
+        else { lease.fail(); }
+        return result;
     }
 
     // 验证读取与重算读取不能混用。旧分支不再需要时，重算只记录新规则实际访问的输入。
     async Validation validate(
-        self, Attempt ticket, Fn<async Claim, s.Attribute, list.ArrayList<Observation>&!> lookup,
-        list.ArrayList<Observation>&! inputs, Bool host, Bool produce = true
+        self, Attempt ticket, Fn<async Claim, s.Attribute, Receipt&!> lookup,
+        list.ArrayList<Observation>&! inputs, Bool host, Bool produce = true, Notifications&!? after = null
     ) {
         Int start! = 0;
         _ wake! = list.ArrayList<Consumer>();
-        _ scratch! = list.ArrayList<Observation>();
         while true {
             _ step = self.registry.with_lock<Validation>({ [ticket, start, ref! wake, ref! inputs, host] state =>
                 if (host) {
@@ -777,16 +757,16 @@ public struct RequestManager: Movable, Sendable {
                 }
                 result
             });
-            if step is .checked(value) { notify(wake, .ready(value)); return step; }
+            if step is .checked(value) { notify(wake, .ready(value), after$.move()); return step; }
             guard step is .need(key, position) else { return step; }
             if (!produce) { return .waiting; }
-            scratch.clear();
+            _ scratch! = Receipt();
             _ answer = lookup(key, scratch$.mut_ref());
             if !host && (!self.active(ticket) || !self.refresh_inputs(ticket.key)) { return .failed; }
             if answer is .missing { return .recompute; }
             // 子请求失败可能已经发出诊断。原样传播，不能在重算时再次执行同一失败请求。
             guard answer is .ready(value) else { return .problem(answer); }
-            if (!self.matches(scratch.slice(), key, value)) { return .failed; }
+            if (scratch.verified(self, key, value) == null) { return .failed; }
             start = position;
         }
         return .failed;
@@ -890,17 +870,13 @@ public struct RequestManager: Movable, Sendable {
         Claim result! = .failed;
         Observation? read! = null;
         if (!ctx.interner().owns(key)) { return (result, read); }
-        _ inputs! = list.ArrayList<Observation>();
-        result = run(key, owner, inputs$.mut_ref());
+        _ receipt! = Receipt();
+        result = run(key, owner, receipt$.mut_ref());
         if result is .ready(value) {
-            if self.matches(inputs.slice(), key, value) { read = inputs.get(0); }
-            else { result = .missing; }
+            read = receipt.verified(self, key, value);
+            if (read == null) { result = .missing; }
         }
         return (result, read);
-    }
-
-    Bool matches(self, Observation[]& reads, s.Attribute key, s.Attribute value) {
-        return reads.length == 1 && reads[0].key() == key && reads[0].value == value && self.current(reads[0]);
     }
 
     public Bool current(self, Observation read) {
@@ -925,7 +901,7 @@ public struct RequestManager: Movable, Sendable {
 
     /// 复用带外部产物的结果。输入由框架按原顺序复核，宿主持有产物的写权限时调用一次 publish。
     public async Review revalidate(
-        self, Observation old, Fn<async Claim, s.Attribute, list.ArrayList<Observation>&!> lookup,
+        self, Observation old, Fn<async Claim, s.Attribute, Receipt&!> lookup,
         FnOnce<Void, Observation[]&, FnOnce<Observation?>> accept, Bool produce = true
     ) {
         _ inputs! = list.ArrayList<Observation>();
@@ -1043,8 +1019,7 @@ public struct RequestManager: Movable, Sendable {
         });
         guard decision is .subscribe(id, _) else { return; }
         _ reservation! = Reservation(manager = self, id = id);
-        Claim ignored = coroutine.suspend({ [ref self, id] consumer => self.subscribe(id, consumer); });
-        reservation.done = true;
+        reservation.wait(null);
     }
 
     Void reopen(self, s.Attribute[]& keys) {
@@ -1054,11 +1029,17 @@ public struct RequestManager: Movable, Sendable {
     }
 
     /// 生产者递归请求时传入自己的凭据。认领子请求后，先完成子请求再继续父请求。
-    /// 不保留结果的生产者可将产物交给外部容器。订阅者只能接受本次已结束的生产尝试。
+    /// 命中时 receipt 取得原版本。临时产物只通过 released 交回原始空通知的生产轮次。
     public async Claim request(
-        self, s.Attribute key, Attempt? parent = null, Attempt?&!? released = null, Fn<Void>&? before_wait = null
+        self, s.Attribute key, Attempt? parent = null, Attempt?&!? released = null, Fn<Void>&? before_wait = null,
+        Receipt&!? receipt = null
     ) {
-        return self.acquire(key, parent, .request, released$.move(), before_wait);
+        Attempt? source! = null;
+        _ result = self.acquire(key, parent, .request, source$.mut_ref(), before_wait);
+        if result is .ready(value) && receipt$.move() is .some(slot) { slot.add(source$.some(), value); }
+        if !(result is .failed) { source = null; }
+        if released$.move() is .some(slot) { slot$.set(source); }
+        return result;
     }
 
     /// 当前任务接管同批中已认领、尚未挂接父请求的工作。完成或放弃子任务会解除这条等待边。
@@ -1098,6 +1079,7 @@ public struct RequestManager: Movable, Sendable {
     public Claim try_request(self, s.Attribute key) {
         _ decision = self.registry.with_lock<Decision>({ [key] state => state.claim(key, null, .immediate) });
         if decision is .immediate(result) { return result; }
+        if decision is .hit(_, value) { return .ready(value); }
         return .failed;
     }
 
@@ -1118,49 +1100,38 @@ public struct RequestManager: Movable, Sendable {
     public async Claim observe(
         self, s.Attribute key, Attempt? parent = null, Fn<Void>&? before_wait = null
     ) {
-        return self.acquire(key, parent, .observe, before_wait = before_wait);
+        Attempt? ignored! = null;
+        return self.acquire(key, parent, .observe, ignored$.mut_ref(), before_wait);
     }
 
     async Claim acquire(
-        self, s.Attribute key, Attempt? parent, Access access, Attempt?&!? released = null,
-        Fn<Void>&? before_wait = null
+        self, s.Attribute key, Attempt? parent, Access access, Attempt?&! version, Fn<Void>&? before_wait
     ) {
-        Attempt? source! = null;
         while true {
-            if self.acquire_once(key, parent, access, source$.mut_ref(), before_wait) is .some(result) {
-                if released$.move() is .some(slot) { slot$.set(source); }
-                return result;
+            _ first = self.registry.with_lock<Decision>({ [key, parent, access] state =>
+                state.claim(key, parent, access)
+            });
+            if first is .immediate(answer) { return answer; }
+            if first is .hit(ticket, value) { version$.set(ticket); return .ready(value); }
+            guard first is .subscribe(id, source) else { return .failed; }
+            _ reservation! = Reservation(manager = self, id = id);
+            _ result = reservation.wait(before_wait);
+            // 更新结束后重新查找。生产者放弃时只有主动请求可以接管。
+            if source == null || result is .missing && access == .request {
+                coroutine.check_cancelled();
+                continue;
             }
-            coroutine.check_cancelled();
+            if parent is .some(owner) && !self.active(owner) { return .failed; }
+            if result is .missing { return .failed; }
+            _ ticket = source$.some();
+            // 已撤回的持久结果不能降为临时命中。仅原始空通知可以指向临时产物。
+            if result is .ready(value) && !self.current(Observation(source = ticket, value = value)) {
+                return .failed;
+            }
+            version$.set(ticket);
+            return result;
         }
         return .failed;
-    }
-
-    // 更新结束或上一个生产者交还未完成的工作时，允许生产的订阅者重新认领。
-    async Claim? acquire_once(
-        self, s.Attribute key, Attempt? parent, Access access, Attempt?&! released, Fn<Void>&? before_wait
-    ) {
-        _ first = self.registry.with_lock<Decision>({ [key, parent, access] state =>
-            state.claim(key, parent, access)
-        });
-        if first is .immediate(answer) { return answer; }
-        guard first is .subscribe(id, source) else { return answer(null); }
-        _ reservation! = Reservation(manager = self, id = id);
-        // 订阅已登记，锁外归还外部生产者可能需要的资源。期间抵达的通知由订阅槽保留。
-        if before_wait is .some(release) { release(); }
-        Claim result = coroutine.suspend({ [ref self, id] consumer => self.subscribe(id, consumer); });
-        reservation.done = true;
-        guard source is .some(ticket) else { return null; }
-        // 通知入队后，结果或父任务可能已经撤回。即使新值相同，也不能把旧通知交给消费者。
-        if parent is .some(owner) && !self.active(owner) { return .failed; }
-        if result is .missing { return if access == .request { null } else { .failed }; }
-        if result is .ready(value) {
-            if (!self.current(Observation(source = ticket, value = value))) { return answer(null); }
-        } else if result is .failed {
-            // 原始空通知才可能对应临时产物。已撤回的持久结果不能降为临时命中。
-            released$.set(ticket);
-        }
-        return result;
     }
 
     Void subscribe(self, Int id, Consumer consumer) {
@@ -1169,18 +1140,6 @@ public struct RequestManager: Movable, Sendable {
             state.subscribe(id, consumer)
         });
         if immediate$.move() is .some(item) { item.consumer.resume(item.result); }
-    }
-
-    /// 写入和回滚都在请求表锁外执行。写入失败须保持原状，写入后失效则在开放认领前回滚。
-    /// 纯属性使用 publish，需持有声明图锁直到发布完成时使用 commit_scoped。
-    public Bool commit(
-        self, Attempt attempt, s.Attribute? result, FnOnce<Bool, s.Attribute> write,
-        Observation[]&? inputs, FnOnce<Void> rollback, Notifications&!? after = null, Bool revalidate = false,
-        Equivalence equivalence = .version
-    ) {
-        return self.commit_scoped(attempt, result, { [write, rollback] key, publish =>
-            if (write(key) && !publish()) { rollback(); }
-        }, inputs, after, revalidate, equivalence);
     }
 
     /// 写者在自己的临界区内调用一次 publish。返回失败时先原地回滚，退出临界区后才释放认领和唤醒。
@@ -1256,18 +1215,24 @@ public struct RequestManager: Movable, Sendable {
     /// 注册规则和宿主共用输入复核、边替换及通知。仅旧值的保留策略不同。
     Bool complete(
         self, Attempt attempt, s.Attribute? result, Notifications&!? after, Observation[]&? inputs,
-        Retention retention, Equivalence equivalence
+        Retention retention, Equivalence equivalence, external.Probe&? probe = null
     ) {
         _ wake! = list.ArrayList<Consumer>();
         if (result != null && !self.verified(inputs)) { return false; }
         _ ok = self.registry.with_lock<Bool>({
-            [attempt, result, inputs, retention, equivalence, ref! wake] state =>
+            [ref self, attempt, result, inputs, retention, equivalence, probe, ref! wake] state =>
             if (inputs != null && result != null) {
                 if (!state.reserve(attempt, inputs, retention)) { return false; }
                 return state.finish(attempt, answer(result), .reserved, wake, equivalence = equivalence);
             }
-            if (!state.valid_inputs(inputs)) { return false; }
-            state.finish(attempt, answer(result), .direct, wake, equivalence = equivalence)
+            if (!state.valid_inputs(inputs)
+                || !state.finish(attempt, answer(result), .direct, wake, equivalence = equivalence)) { return false; }
+            if probe is .some(sample) {
+                state.probes.set(attempt.key, sample.copy());
+                state.entries.get_mut(attempt.key)$.some().watched = true;
+                self.watching.set(1, .release);
+            }
+            true
         });
         notify(wake, answer(result, ok), after);
         return ok;
@@ -1315,6 +1280,16 @@ struct Reservation: Movable {
     RequestManager& manager;
     Int id;
     Bool done! = false;
+
+    /// 必须先在认领处持有预留，再调用异步方法。进入方法前取消也会清理订阅。
+    async Claim wait(Self&! self, Fn<Void>&? before_wait) {
+        _ manager = self.manager;
+        _ id = self.id;
+        if before_wait is .some(release) { release(); }
+        Claim result = coroutine.suspend({ [manager, id] consumer => manager.subscribe(id, consumer); });
+        self.done = true;
+        return result;
+    }
 
     deinit(self) {
         if (!self.done) { self.manager.cancel(self.id); }
@@ -1373,6 +1348,53 @@ public struct Production: Movable {
 
     public Reads reads! = Reads();
     Claim? failure! = null;
+
+    /// 仅首次认领探测已有候选。复核旧边遇到变值时，直接执行本轮规则。
+    async Claim run(
+        Self&! self, s.Context& ctx, Dispatch&? dispatch, Fn<Void>&? before_wait, Restore&? restore,
+        Notifications&! after
+    ) {
+        _ manager = self.manager;
+        _ ticket = self.ticket;
+        _ key = ticket.key;
+        if (ctx.is_attribute<external.External>(key)) {
+            guard external.sample(ctx, key) is .some(value, probe) else { return .failed; }
+            _ ok = manager.complete(ticket, value, after$.mut_ref(), null, .discard, .version, probe$.ref());
+            if (!self.conclude(ok, after)) { return .failed; }
+            return .ready(value);
+        }
+        guard manager.rules.get(ctx.dialect_of(key).index) is .some(rule) else { return .missing; }
+        _ check = manager.validate(ticket, { [manager, ctx, ticket, dispatch, before_wait, restore] child, slot =>
+            if dispatch is .some(request) { return request(child, ticket, slot); }
+            return manager.resolve(ctx, child, slot, ticket, before_wait = before_wait, restore = restore);
+        }, self.reads.entries$.mut_ref(), host = false, after = after$.mut_ref());
+        if check is .checked(old) { self.done = true; return .ready(old); }
+        if check is .problem(failure) { return failure; }
+        if !(check is .recompute || check is .cold) { return .failed; }
+        s.Attribute? cached! = null;
+        if check is .cold && restore is .some(lookup) {
+            cached = self.with_ask<s.Attribute?>(ctx, { [lookup, key] ask => lookup(key, ask$.ref()) },
+                dispatch, before_wait, restore);
+            if self.failure is .some(problem) {
+                if !(problem is .missing || problem is .cycle) { return problem; }
+                self.failure = null;
+                cached = null;
+            }
+            if cached is .some(value) && !ctx.interner().owns(value) { cached = null; }
+            if (cached == null) { self.reads.entries.clear(); }
+        }
+        _ run = rule$.get();
+        Claim result = if cached is .some(value) { .ready(value) } else {
+            self.with_ask<Claim>(ctx, { [run, ctx, key] ask => run(ctx, key, ask$.ref()) },
+                dispatch, before_wait, restore)
+        };
+        if result is .ready(answer) && ctx.interner().owns(answer) {
+            if self.deliver(answer, null, after, .rule, .value) != null { return result; }
+        }
+        if self.failure is .some(problem) { return problem; }
+        if result is .cycle { return .cycle; }
+        return .failed;
+    }
 
     /// 读取已有版本。缺失没有可验证的版本，不能据此发布结果。
     public Observation? read(Self&! self, s.Attribute key) {
@@ -1440,11 +1462,11 @@ public struct Production: Movable {
         Retention retention, Equivalence equivalence
     ) {
         if (self.done) { return null; }
-        self.done = true;
         _ inputs = if supplied is .some(reads) { reads } else { self.dependencies() };
         _ ok = self.failure == null && self.manager.complete(self.ticket, value, after$.mut_ref(), inputs,
             retention, equivalence);
-        return self.result(value, ok, after);
+        if (!self.conclude(ok, after)) { return null; }
+        return Observation(source = self.ticket, value = value);
     }
 
     /// 明确失败时唤醒订阅者并传播失败。未完成就退出仍由析构交还生产权。
@@ -1460,17 +1482,43 @@ public struct Production: Movable {
         Notifications&! after, Bool revalidate = false,
         Equivalence equivalence = .version
     ) {
-        if (self.done) { return null; }
-        self.done = true;
-        _ ok = self.failure == null && self.manager.commit(self.ticket, value, write, self.dependencies(),
-            rollback, after$.mut_ref(), revalidate, equivalence);
-        return self.result(value, ok, after);
+        if (!self.install(value, write, rollback, after, revalidate, equivalence)) { return null; }
+        return Observation(source = self.ticket, value = value);
     }
 
-    Observation? result(self, s.Attribute value, Bool ok, Notifications&! after) {
-        if (ok) { return Observation(source = self.ticket, value = value); }
-        self.manager.finish(self.ticket, null, after);
-        return null;
+    /// 临时产物只在本轮可见。提交后仍由工作项取回读取集。
+    public Bool temporary(Self&! self, Notifications&! after) {
+        if (self.done) { return false; }
+        _ ok = self.failure == null && self.manager.finish(self.ticket, null, after$.mut_ref(), self.dependencies());
+        return self.conclude(ok, after);
+    }
+
+    public Bool temporary(
+        Self&! self, Notifications&! after, FnOnce<Bool, s.Attribute> write, FnOnce<Void> rollback
+    ) {
+        return self.install(null, write, rollback, after, false, .version);
+    }
+
+    Bool install(
+        Self&! self, s.Attribute? value, FnOnce<Bool, s.Attribute> write, FnOnce<Void> rollback,
+        Notifications&! after, Bool revalidate, Equivalence equivalence
+    ) {
+        if (self.done) { return false; }
+        // 进入写入回调后，成功、拒写和撤回均由 commit_scoped 消费认领。仅预留前失败需要补交。
+        Bool reserved! = false;
+        _ ok = self.failure == null && self.manager.commit_scoped(self.ticket, value, {
+            [write, rollback, ref! reserved] key, publish =>
+            reserved$.set(true);
+            if (write(key) && !publish()) { rollback(); }
+        }, self.dependencies(), after$.mut_ref(), revalidate, equivalence);
+        self.conclude(reserved, after);
+        return ok;
+    }
+
+    Bool conclude(Self&! self, Bool consumed, Notifications&! after) {
+        self.done = true;
+        if (!consumed) { self.manager.finish(self.ticket, null, after); }
+        return consumed;
     }
 
     deinit(self) {
