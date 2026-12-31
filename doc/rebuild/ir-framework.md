@@ -115,11 +115,17 @@ flowchart TD
 访问根的元数据，`region(i)` 取得第 i 个区域。`root()` 返回根的局部引用，`region(op, i)` 取得指定操作的区域。
 根持有所有局部表。移动根时所有权一起移交，释放后局部引用随之失效。
 
-**目标是按块统一访问子操作。** 方言只需知道操作所属的块、区域和父操作，存储仍可按独立根划分。
-当前[根操作](../../src/compiler/ir/operation.jiang#L134)在局部操作表之外还维护独立子根数组。
-`first / next` 只遍历局部操作，`children()` 只包含独立子根。只读访问块内全部直接子项时用
-[`visit_block`](../../src/compiler/ir/operation.jiang#L626)，回调接收所属根及其局部引用。
-修改独立子根目前仍需 `children_mut()`。同一操作的多个区域目前共用签名声明的一个 `RegionKind`。
+按块读写子操作时，用 [`visit_block`](../../src/compiler/ir/operation.jiang#L653) 按顺序取得所属根和 `OpRef`，
+用 `append` 在目标块内构造局部操作或移入已有的独立根。需要跨层访问时用 `walk`。
+`first / next` 仅用于同一根内的局部操作，如沿控制流块定位插入点。
+
+调度和文件编辑需要按序号借用或移交独立根。`child_roots()` 提供只读切片，
+`mut_root_at(i)` 独占借用一个子根，`swap_remove_root(i)` 移出子根并用末项补位。
+批量移交按原序号降序进行。移动保留子根的身份，替换后须从新根取得引用。
+Jiang 的文件调用方通过 [`File.declarations()`](../../src/compiler/jiang/syntax/language.jiang#L131) 借用声明。
+
+同一操作的多个区域共用签名声明的 `RegionKind`。嵌套操作使用自己的签名，
+因此图里可以包含带控制流区域的操作。当前无法在同一个操作上分别声明图区域和控制流区域。
 
 独立子根的容器要求单块图根，块无参数，
 同一块不混放局部操作和独立子根，也不承担符号表索引。子根内可继续使用普通区域和块。
@@ -133,7 +139,7 @@ UseDef 只处理局部编号。根操作检查句柄归属和类型，并在边�
 在 64 位宿主上，每个 Context 一次取得一段编号，段内只争用本 Context 的原子游标。
 编号只区分当前进程内的存储，不提供同步保证，不参与序列化或跨进程比较。
 
-[Operation.owns](../../src/compiler/ir/operation.jiang#L596)同时核对所属正文和下标范围。创建、克隆或成功压紧表后使用新身份。
+[Operation.owns](../../src/compiler/ir/operation.jiang#L715)同时核对所属根和下标范围。创建、克隆或成功压紧表后使用新身份。
 读取单项时调用方须持有有效句柄。允许失败的改写先检查归属，拒绝时保留原有输入与反向使用链。
 [并发建图测试](../../test/compiler/ir/framework/run/child_tasks.jiang)同时覆盖同一 Context 和独立 Context。
 
