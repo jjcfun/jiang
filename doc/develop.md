@@ -63,7 +63,7 @@ BOOTSTRAP_DEPTH=stable VERIFY=full bash script/build_next.sh
 
 [构建脚本](../script/build_next.sh#L139)为种子生成 next 的步骤新建临时缓存，退出时清理。
 `NEXT_ARTIFACT_CACHE_DIR` 供 next 构建 stable 时使用。重复使用同一个 `BUILD_DIR` 不能让种子复用上次的临时缓存。
-日常构建显式复用独立目录仍是后续设计，严格自举继续分阶段隔离。
+日常回归用已核实来源、源码快照、版本和摘要的当前 bootstrap 生成 next，再用本轮 next 运行相关测试。各阶段缓存保持隔离。
 
 测跨进程增量性能时，在独立源码副本中用本轮生成的 Release next 测试同一 Debug 目标。测量产物禁止用作自举种子或 next。
 为每种驱动准备独立的空缓存和输出路径，分别运行冷构建、无变化、单文件编辑和编辑后无变化。

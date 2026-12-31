@@ -735,7 +735,8 @@ JIANG
     printf '// unrelated\n' >>"$dir/lib.jiang"
     build_step comment 41 0 2 0
     require_stat_eq "$log" artifact_parsed_bodies 1
-    require_stat_eq "$log" artifact_body_materialized 1
+    # answer 和 hidden 都由入口请求。未引用的 public extra 只复核检查。
+    require_stat_eq "$log" artifact_body_materialized 2
     require_stat_eq "$log" artifact_core_hit 3
     require_stat_eq "$log" artifact_reference_scan 0
     require_stat_eq "$log" artifact_emission_same 1
@@ -749,7 +750,7 @@ JIANG
     require_stat_eq "$log" artifact_parsed_bodies 3
     printf 'alias lib = import "lib.jiang"; Int main() { lib.answer() }\n' >"$source"
     build_step last_use 41 2 0 0
-    require_stat_eq "$log" artifact_parsed_bodies 3
+    require_stat_eq "$log" artifact_parsed_bodies 2
     # 破坏上一轮确实选中的一个对象，即使输入完全相同也只能拿回另一个。
     for object in "$dir/cold-$mode-last_use"/*.o; do printf 'broken' >"$cache/${object##*/}"; break; done
     printf '// retry\n' >>"$source"
@@ -761,14 +762,14 @@ JIANG
     # 入口改变，库内成员和顺序不变。重复调用不能把相同定义装入两次。
     printf 'alias lib = import "lib.jiang"; Int main() { lib.answer() + lib.answer() }\n' >"$source"
     build_step repeated 82 1 1 1
-    require_stat_eq "$log" artifact_parsed_bodies 3
+    require_stat_eq "$log" artifact_parsed_bodies 2
     # 首次使用库内另一个定义，未改的入口仍可复用对象。
     sed 's/40/41/;s/{ hidden() }/{ hidden() + extra() }/' "$dir/library" >"$dir/lib.jiang"
     build_step indirect 86 1 1 1
     require_stat_eq "$log" artifact_parsed_bodies 1
     printf '// unchanged\n' >>"$source"
     build_step stable 86 0 2 0
-    require_stat_eq "$log" artifact_body_materialized 1
+    require_stat_eq "$log" artifact_body_materialized 3
     require_stat_eq "$log" artifact_emission_same 1
     # 接口改变使入口的查找或签名失效。失败不得替换已有输出。
     sed 's/public Int answer() { hidden() }/public Bool answer() { true }/' "$dir/library" >"$dir/lib.jiang"
@@ -789,7 +790,7 @@ JIANG
     build_step address 19 1 1 1
     printf '// address\n' >>"$dir/lib.jiang"
     build_step address_warm 19 0 2 0
-    require_stat_eq "$log" artifact_body_materialized 0
+    require_stat_eq "$log" artifact_body_materialized 1
     require_stat_eq "$log" artifact_parsed_bodies 1
     require_stat_eq "$log" artifact_emission_same 1
     require_stat_eq "$log" artifact_link_count 0
@@ -840,7 +841,7 @@ JIANG
     build_step callback_warm 42 0 2 0
     require_stat_eq "$log" artifact_reference_hit 6
     require_stat_eq "$log" artifact_check_hit 0
-    require_stat_eq "$log" artifact_body_materialized 3
+    require_stat_eq "$log" artifact_body_materialized 5
     require_stat_eq "$log" artifact_parsed_bodies 4
     require_stat_eq "$log" artifact_emission_same 1
     sed 's/x + 3/x + 5/' "$dir/callback" >"$dir/lib.jiang"
@@ -943,9 +944,9 @@ JIANG
     build_step closure 42 2 0 2
     printf '// create\n' >>"$source"
     build_step closure_warm 42 0 2 0
-    require_stat_eq "$log" artifact_check_hit 0
-    require_stat_eq "$log" artifact_body_materialized 0
-    require_stat_eq "$log" artifact_parsed_bodies 3
+    require_stat_eq "$log" artifact_check_hit 1
+    require_stat_eq "$log" artifact_body_materialized 2
+    require_stat_eq "$log" artifact_parsed_bodies 2
     require_stat_eq "$log" artifact_core_hit 4
     require_stat_eq "$log" artifact_reference_hit 5
     require_stat_eq "$log" artifact_reference_scan 0
@@ -956,7 +957,7 @@ JIANG
     done
     printf '// repair\n' >>"$dir/lib.jiang"
     build_step closure_repair 42 1 1 1
-    require_stat_eq "$log" artifact_body_materialized 0
+    require_stat_eq "$log" artifact_body_materialized 2
     require_stat_eq "$log" artifact_reference_hit 5
     require_stat_eq "$log" artifact_object_stale 1
     require_stat_eq "$log" artifact_link_count 0
@@ -995,8 +996,8 @@ JIANG
     printf '// nested\n' >>"$dir/lib.jiang"
     build_step nested_warm 42 0 2 0
     require_stat_eq "$log" artifact_reference_hit 7
-    require_stat_eq "$log" artifact_check_hit 0
-    require_stat_eq "$log" artifact_body_materialized 0
+    require_stat_eq "$log" artifact_check_hit 1
+    require_stat_eq "$log" artifact_body_materialized 2
     require_stat_eq "$log" artifact_parsed_bodies 1
     require_stat_eq "$log" artifact_emission_same 1
     sed 's/x + 2/x + 3/' "$dir/closure" >"$dir/lib.jiang"
@@ -1021,7 +1022,7 @@ JIANG
     build_step record 42 2 0 2
     printf '// record\n' >>"$source"
     build_step record_warm 42 0 2 0
-    require_stat_eq "$log" artifact_body_materialized 0
+    require_stat_eq "$log" artifact_body_materialized 1
     require_stat_eq "$log" artifact_reference_hit 2
     # 再次只改模型文件，构造者和读取者仍可复用对象。
     printf '// repeated\n' >>"$dir/model.jiang"
@@ -1126,7 +1127,7 @@ JIANG
     build_step owner_once 42 2 0 2
     printf '// once\n' >>"$dir/lib.jiang"
     build_step owner_once_warm 42 0 2 0
-    require_stat_eq "$log" artifact_body_materialized 1
+    require_stat_eq "$log" artifact_body_materialized 2
     printf 'public Int make(Int x) { x + 4 }\n' >"$dir/lib.jiang"
     printf 'alias lib = import "lib.jiang"; Int main() { lib.make(40) }\n' >"$source"
     build_step owner_removed 44 2 0 2
@@ -1208,7 +1209,7 @@ JIANG
     printf '// comment\n' >>"$source"
     step warm 0 'jiang_answer jiang_first jiang_second'
     require_stat_eq "$log" artifact_parsed_bodies 3
-    require_stat_eq "$log" artifact_body_materialized 0
+    require_stat_eq "$log" artifact_body_materialized 1
     require_stat_eq "$log" artifact_emission_same 1
     require_stat_eq "$log" artifact_link_count 0
     # 首个链接根在命中单元内。重建后面的定义不能抢先入队。
@@ -1260,7 +1261,7 @@ JIANG
     step aliases 2 'jiang_second jiang_value'
     printf '// comment\n' >>"$source"
     step aliases_warm 0 'jiang_second jiang_value'
-    require_stat_eq "$log" artifact_parsed_bodies 3
+    require_stat_eq "$log" artifact_parsed_bodies 2
     require_stat_eq "$log" artifact_emission_same 1
     require_stat_eq "$log" artifact_link_count 0
     sed -n '2h;2d;4G;p' "$dir/aliases" >"$source"
@@ -1557,8 +1558,9 @@ JIANG
     cp main main.jiang
     step first 0 1
     printf '// comment\n' >>main.jiang
+    # 检查边已闭合，尚未发射的库实现无需正文。
     step warm 0 0
-    require_stat_eq "$log" artifact_parsed_bodies 2
+    require_stat_eq "$log" artifact_parsed_bodies 0
     # extra 不从入口可达，仍要求检查 first 及其私有依赖。无调用的 second 保持未选中。
     sed 's/{ 42 }/{ missing() }/' base >src/std/std.jiang
     reject transitive 0
@@ -1592,12 +1594,12 @@ JIANG
     step overload 42 2
     printf '// overload\n' >>main.jiang
     step overload_warm 42 0
-    require_stat_eq "$log" artifact_parsed_bodies 3
+    require_stat_eq "$log" artifact_parsed_bodies 2
     sed 's/standalone()/standalone() + 1/' main.jiang >edited
     cp edited main.jiang
     step semantic_only 42 0
     require_stat_eq "$log" artifact_parsed_bodies 3
-    require_stat_eq "$log" artifact_body_materialized 0
+    require_stat_eq "$log" artifact_body_materialized 3
     sed 's/select(42)/select(false)/' src/std/std.jiang >edited
     cp edited src/std/std.jiang
     reject change_overload 42
@@ -1620,8 +1622,8 @@ JIANG
     step record_first 0 1
     printf '// record\n' >>main.jiang
     step record_unused 0 0
-    require_stat_eq "$log" artifact_check_hit 1
-    require_stat_eq "$log" artifact_parsed_bodies 2
+    require_stat_eq "$log" artifact_check_hit 3
+    require_stat_eq "$log" artifact_parsed_bodies 0
     sed 's/b.value/not_found()/' record_lib >src/std/std.jiang
     reject record_helper 0
     cp record_lib src/std/std.jiang
@@ -1630,7 +1632,7 @@ JIANG
     printf '// used\n' >>main.jiang
     step record_hot 21 0
     require_stat_eq "$log" artifact_parsed_bodies 2
-    require_stat_eq "$log" artifact_body_materialized 2
+    require_stat_eq "$log" artifact_body_materialized 3
     sed 's/b.value/b.value + 1/' record_lib >src/std/std.jiang
     step record_edit 22 1
     sed 's/UInt8/UInt64/' record_lib >src/std/std.jiang
@@ -1658,7 +1660,7 @@ JIANG
     step link_first 0 1
     printf '// edited\n' >>main.jiang
     step link_unused 0 0
-    require_stat_eq "$log" artifact_parsed_bodies 1
+    require_stat_eq "$log" artifact_parsed_bodies 0
     sed 's/extern Int/extern [C] Int/' link_lib >src/std/std.jiang
     reject link_permission 0 unsafe_call_requires_unsafe_context
     cp link_lib src/std/std.jiang
@@ -1667,7 +1669,7 @@ JIANG
     printf '// used\n' >>main.jiang
     step link_hot 42 0
     require_stat_eq "$log" artifact_parsed_bodies 1
-    require_stat_eq "$log" artifact_body_materialized 1
+    require_stat_eq "$log" artifact_body_materialized 2
     sed 's/jiang_plus/jiang_minus/' link_lib >src/std/std.jiang
     "$JIANGC" --check --mode "$mode" --artifact-cache-dir "$cache" main.jiang >"$dir/check.log" 2>&1
     step link_rebind 40 1
@@ -1696,7 +1698,7 @@ JIANG
     linked_order 'jiang_lazy_a jiang_lazy_b'
     printf '// warm\n' >>main.jiang
     step lazy_warm 42 0
-    require_stat_eq "$log" artifact_parsed_bodies 3
+    require_stat_eq "$log" artifact_parsed_bodies 2
     linked_order 'jiang_lazy_a jiang_lazy_b'
     sed 's/first() + second() + first()/second() + first() + second()/' lazy_lib >src/std/std.jiang
     step lazy_swap 42 1
@@ -1740,7 +1742,7 @@ JIANG
     step closure 0 1
     printf '// closure\n' >>src/std/std.jiang
     step closure_warm 0 0
-    require_stat_eq "$log" artifact_check_hit 2
+    require_stat_eq "$log" artifact_check_hit 4
     require_stat_eq "$log" artifact_parsed_bodies 1
     sed 's/{ 42 }/{ missing() }/' base >src/std/std.jiang
     reject closure_hidden 0
@@ -1808,17 +1810,17 @@ JIANG
     printf '// check again\n' >>main.jiang
     step mixed_hot 42 0
     require_stat_eq "$log" artifact_check_hit 1
-    require_stat_eq "$log" artifact_body_materialized 2
+    require_stat_eq "$log" artifact_body_materialized 3
     require_stat_eq "$log" artifact_parsed_bodies 2
     require_stat_eq "$log" artifact_reference_scan 0
     sed 's/{ 2 }/{ 3 }/' mixed >main.jiang
     step mixed_value 43 1
     require_stat_eq "$log" artifact_check_hit 1
     require_stat_eq "$log" artifact_check_evaluated 1
-    require_stat_eq "$log" artifact_check_rejected 2
+    require_stat_eq "$log" artifact_check_rejected 1
     require_stat_ge "$log" artifact_check_missing 1
     require_stat_eq "$log" artifact_reference_scan 1
-    require_stat_eq "$log" artifact_body_materialized 1
+    require_stat_eq "$log" artifact_body_materialized 2
     sed 's/42/41/' base >src/std/std.jiang
     step mixed_helper 44 1
     sed 's/std.first() + k/k/' main.jiang >removed
@@ -2353,7 +2355,8 @@ check_shared_mode() (
     local log="$WORK_DIR/shared-generic-$1.log"
     require_stat_eq "$log" artifact_parsed_bodies "$2"
     require_stat_eq "$log" artifact_template_loaded "$3"
-    require_stat_eq "$log" artifact_body_materialized "$3"
+    # 公开调用者也能只复核检查，按实际到达的调用者和模板分别计数。
+    require_stat_eq "$log" artifact_body_materialized "$4"
   }
   step() {
     local label="$1" units="$2" emitted="$3" definitions="$4" readers="$5" misses="$6" expected="${7:-0}"
@@ -2396,29 +2399,29 @@ check_shared_mode() (
   perl -0pi -e 's/Int hidden\(\) \{\n    1\n\}/Int hidden() {\n    2\n}/' \
     "$fixture/common.jiang"
   step private 4 0 4 2 0
-  work private 3 1
+  work private 3 1 3
   require_stat_eq "$WORK_DIR/shared-generic-private.log" artifact_reference_scan 0
   printf '\n// retry\n' >>"$fixture/main.jiang"
   step repeat 4 0 4 2 0
-  work repeat 2 1
+  work repeat 2 1 3
 
   # 调用方可以在提供方缺失时继续复用。只重建一次模板，保留两处调用。
   : >"$provider"
   printf '\n// repair\n' >>"$fixture/main.jiang"
   step repair 4 1 4 2 1
-  work repair 2 1
+  work repair 2 1 3
 
   perl -0pi -e \
     's/common\.identity<Int>\(4\)/common.identity<Int>(4) + common.second<Int>(1) - 1/' \
     "$fixture/right.jiang"
   step add 4 2 5 2 2
-  work add 2 2
+  work add 2 2 3
 
   perl -0pi -e \
     's/common\.identity<Int>\(4\) \+ common\.second<Int>\(1\) - 1/common.identity<Int>(4)/' \
     "$fixture/right.jiang"
   step remove 4 2 4 2 0
-  work remove 2 1
+  work remove 2 1 2
   cmp "$WORK_DIR/clean-cold.defs" "$WORK_DIR/clean-remove.defs"
 
   printf '%s\n' \
@@ -2438,7 +2441,7 @@ check_shared_mode() (
   "$JIANGC" --check --mode "$mode" --artifact-cache-dir "$cache" --artifact-stats "$fixture" \
     >"$WORK_DIR/shared-check.log" 2>&1
   step template 4 1 4 2 1
-  work template 3 1
+  work template 3 1 3
   require_stat_eq "$WORK_DIR/shared-generic-template.log" artifact_reference_scan 1
 
   printf '%s\n' \
@@ -2448,17 +2451,17 @@ check_shared_mode() (
     '    left.left() - 2' \
     '}' >"$fixture/main.jiang"
   step unreachable 3 1 3 1 1
-  work unreachable 1 1
+  work unreachable 1 1 2
 
   # 同一模板的不同函数指针类型不能合并。另一个模板的两种实参却可以共享同一实现。
   printf '%s\n' 'import common = "./common.jiang";' \
     'public Int left() { if common.identity<Bool>(true) { common.identity<Int>(2) } else { 0 } }' \
     >"$fixture/left.jiang"
   step types 3 2 4 1 2
-  work types 1 1
+  work types 1 1 1
   printf '\n// both types\n' >>"$fixture/main.jiang"
   step types_repeat 3 0 4 1 0
-  work types_repeat 1 1
+  work types_repeat 1 1 2
   printf '%s\n' 'public Int unused<T>(Int value) { value }' >>"$fixture/common.jiang"
   printf '%s\n' 'import common = "./common.jiang";' \
     'public Int left() { common.identity<Int>(2) + common.unused<Int>(1) - common.unused<Bool>(1) }' \
@@ -2466,7 +2469,7 @@ check_shared_mode() (
   step merge 3 2 4 1 2
   printf '\n// same signature\n' >>"$fixture/main.jiang"
   step merge_repeat 3 0 4 1 0
-  work merge_repeat 1 2
+  work merge_repeat 1 2 3
 
   # 改指的调用方损坏时，提供方仍从对象复用。重建调用方不能创建第二份实例。
   for object in "$WORK_DIR/clean-merge"/*.o; do
@@ -2480,7 +2483,7 @@ check_shared_mode() (
   step reorder 3 2 4 1 2
   printf '\n// new representative\n' >>"$fixture/main.jiang"
   step reorder_repeat 3 0 4 1 0
-  work reorder_repeat 1 2
+  work reorder_repeat 1 2 3
   if cmp -s "$WORK_DIR/clean-merge.defs" "$WORK_DIR/clean-reorder.defs"; then
     fail "first instance did not change after reordering"
   fi
@@ -2493,7 +2496,7 @@ check_shared_mode() (
   perl -0pi -e 's/\{ 40 \}/\{ 41 \}/' "$fixture/common.jiang"
   "$JIANGC" --check --mode "$mode" --artifact-cache-dir "$cache" "$fixture"
   step changed 3 1 4 1 1 41
-  work changed 2 2
+  work changed 2 2 3
   perl -0pi -e 's/\{ 41 \}/\{ false \}/' "$fixture/common.jiang"
   local kind root
   for kind in cached clean; do
@@ -2760,7 +2763,7 @@ JIANG
     sed '/deinit/d' "$dir/resource" >"$dir/new.jiang"
     "$JIANGC" --check --mode "$mode" --artifact-cache-dir "$cache" "$dir/main.jiang"
     step remove_drop 30 1
-    require_stat_eq "$dir/remove_drop.log" artifact_parsed_bodies 5
+    require_stat_eq "$dir/remove_drop.log" artifact_parsed_bodies 4
     require_stat_eq "$dir/remove_drop.log" artifact_template_loaded 1
     printf '// removed\n' >>"$dir/item.jiang"
     step removed_warm 30 0 5
@@ -2805,7 +2808,7 @@ JIANG
     sed '/dep.bump()/d' "$dir/resource" >"$dir/new.jiang"
     "$JIANGC" --check --mode "$mode" --artifact-cache-dir "$cache" "$dir/main.jiang"
     step pair_remove 31 2
-    require_stat_eq "$dir/pair_remove.log" artifact_parsed_bodies 6
+    require_stat_eq "$dir/pair_remove.log" artifact_parsed_bodies 5
     printf '// single cleanup\n' >>"$dir/item.jiang"
     step pair_remove_warm 31 0 9
 
@@ -3172,7 +3175,7 @@ check_static_inputs() (
     perl -0pi -e 's/12/v.value() + 1/' "$dir/dep.jiang"
     step added 55 1
     repeat also_evaluated 55
-    require_stat_eq "$log" artifact_body_materialized 1
+    require_stat_eq "$log" artifact_body_materialized 4
     perl -0pi -e 's/12/13/' "$dir/value.jiang"
     step replaced 57 2
     perl -0pi -e 's/v.value\(\) \+ 1/10/' "$dir/dep.jiang"
@@ -3626,7 +3629,7 @@ JIANG
     step first 42 4
     repeat again 42
     require_stat_eq "$log" artifact_template_loaded 2
-    require_stat_eq "$log" artifact_instance_hit 1
+    require_stat_eq "$log" artifact_instance_hit 2
     for object in "$dir/cold-first"/*.o; do
       printf broken >"$cache/${object##*/}"
       printf '// repair\n' >>"$dir/item.jiang"
@@ -4501,35 +4504,97 @@ EOF
   printf 'PASS dependency edit during link, retained output and manifest, retry\n'
 )
 
-# 原生回调可以直接访问宿主。复用对象时仍须执行提供者，失败不能交付旧应用。
+# 原生回调绕过宿主直接读磁盘。每轮重新展开，随后按本轮结果复核普通定义、转换和对象。
 check_dialect_cache_isolation() (
   local dir="$WORK_DIR/language" cache="$WORK_DIR/dialect-cache" output="$WORK_DIR/dialect-app"
-  local input="$dir/run/language_aliases" helper="$dir/fixtures/language/policy.jiang" log
+  local input="$dir/run/language_aliases" helper="$dir/fixtures/language/policy.jiang" log image object
   mkdir -p "$dir/run" "$dir/fixtures"
   cp -R "$ROOT_DIR/test/rebuild/run/language_aliases" "$input"
   cp -R "$ROOT_DIR/test/rebuild/fixtures/language" "$dir/fixtures/language"
+  cat >"$input/main.jiang" <<'JIANG'
+alias plain = import "plain.jiang";
+alias one = import "one.schema";
+alias two = import "two.table";
+Int main() { #doc { answer } + #asm { nested #doc.query { answer } } + one.first() + two.second() + plain.zero() }
+JIANG
+  printf 'public Int zero() { 0 }\npublic Int unused() { 7 }\n' >"$input/plain.jiang"
+  sed 's/return builder.integer(input.name_span, "20");/return builder.integer(input.name_span, policy.number());/' \
+    "$dir/fixtures/language/model.jiang" >"$dir/model"
+  cp "$dir/model" "$dir/fixtures/language/model.jiang"
+  cat >>"$helper" <<'JIANG'
+import std;
+@life()
+public UInt8[]& number() {
+    UInt8[]^ selector = try std.fs.read_all("selector") catch { return "0"; };
+    UInt8[]^ value = try std.fs.read_all(selector[..]) catch { return "0"; };
+    if (value.length == 1 && value[0] == 49) { return "21"; }
+    return "20";
+}
+JIANG
+  printf left >"$dir/selector"
+  printf 0 >"$dir/left"
+  printf 1 >"$dir/right"
   build_language() {
     log="$dir/$1.log"
-    "$JIANGC" --artifact-cache-dir "$cache" --artifact-stats -o "$output" "$input" >"$log" 2>&1
+    shift
+    (cd "$dir" && "$JIANGC" --artifact-cache-dir "$cache" --artifact-stats \
+      -o "$output" "$@" "$input") >"$log" 2>&1
   }
-  for phase in cold warm; do
-    build_language "$phase"
+  check_language() {
+    local phase="$1" expected="$2"
+    shift 2
+    build_language "$phase" "$@"
     require_stat_eq "$log" artifact_output_hit 0
     require_stat_eq "$log" artifact_frontend_count 1
-    expect_exit "$output" 42
-  done
+    expect_exit "$output" "$expected"
+  }
+  check_language cold 42
+  check_language warm 42
+  require_stat_ge "$log" artifact_check_hit 1
+  require_stat_ge "$log" artifact_core_hit 1
+  require_stat_ge "$log" artifact_reference_hit 1
+  require_stat_eq "$log" artifact_emitted_units 0
+  require_stat_eq "$log" artifact_reused_units 4
+  printf 0 >"$dir/right"
+  check_language unread 42
+  require_stat_eq "$log" artifact_module_writes 0
+  printf right >"$dir/selector"
+  check_language equal 42
+  require_stat_eq "$log" artifact_emitted_units 0
+  printf 1 >"$dir/left"
+  check_language detached 42
+  require_stat_eq "$log" artifact_emitted_units 0
+  printf 1 >"$dir/right"
+  printf 'int extra(void) { return 0; }\n' | "$CC_BIN" -x c -c -o "$dir/extra.o" -
+  check_language changed 44 --link-arg "$dir/extra.o"
+  require_stat_eq "$log" artifact_module_writes 1
+  require_stat_eq "$log" artifact_object_miss 1
+  require_stat_eq "$log" artifact_emitted_units 1
+  require_stat_eq "$log" artifact_reused_units 3
+  (cache="$dir/clean"; output="$dir/clean-app"; check_language fresh 44 --link-arg "$dir/extra.o")
+  for object in "$dir/clean"/*.o; do cmp "$object" "$cache/${object##*/}"; done
+  image="$(find "$cache" -name '*.jiangbuild')"
   cp "$output" "$dir/before"
+  cp "$image" "$dir/saved"
   cp "$helper" "$dir/original"
   printf 'public Int invalid(\n' >"$helper"
   if build_language broken; then fail "reused application with broken language helper"; fi
   grep -Fq 'policy.jiang' "$log" || fail "missing provider diagnostic"
-  cmp "$output" "$dir/before"
   cp "$dir/original" "$helper"
-  build_language restored
-  require_stat_eq "$log" artifact_output_hit 0
-  expect_exit "$output" 42
+  cp "$input/package.jiang" "$dir/package"
+  sed 's/"table"/"other"/' "$dir/package" >"$input/package.jiang"
+  if build_language mapping; then fail "ignored changed language mapping"; fi
+  if (cache="$dir/unmapped"; build_language mapping_clean); then fail "expected invalid mapping"; fi
+  cmp "$dir/mapping.log" "$dir/mapping_clean.log"
+  cmp "$output" "$dir/before"
+  cmp "$image" "$dir/saved"
+  cp "$dir/package" "$input/package.jiang"
+  sed 's/return "21"/return "22"/' "$dir/original" >"$helper"
+  check_language implementation 46
+  cp "$dir/original" "$helper"
+  check_language restored 44
   require_no_temporary_files "$cache"
-  printf 'PASS language provider re-execution, helper error, preserved output and recovery\n'
+  printf 'PASS current language expansion, opaque reads, mixed objects and failure recovery\n'
 )
 
 check_language_dylib() {
@@ -4836,13 +4901,54 @@ changed_modules() {
   done
 }
 
+# 不同文件具有相同的局部辅助声明序号。重排导入和改变位置后，判别值与关联表达式仍属于各自的文件。
+check_declaration_expressions() (
+  local dir="$WORK_DIR/expressions" cache="$WORK_DIR/expr-cache" log object
+  mkdir -p "$dir"
+  cat >"$dir/base" <<'JIANG'
+enum Width<T> { first(T) = T$.size(), next }
+enum Tag { first = amount(), next }
+trait Count { associated count: const Int; }
+struct Box: Count { associated count = amount() + 1; }
+Int amount() { 19 }
+Int read<T: Count<count = 20>>(T x) { Int(Tag.next) }
+public Int value() { Width<UInt8> w = .next; assert(Int(w) == 2); read(Box()) }
+JIANG
+  cp "$dir/base" "$dir/left.jiang"
+  sed 's/{ 19 }/{ 21 }/;s/count = 20/count = 22/' "$dir/base" >"$dir/right.jiang"
+  printf '%s\n' 'import a = "./left.jiang";' 'import b = "./right.jiang";' \
+    'Int main() { a.value() + b.value() }' >"$dir/main.jiang"
+  check_only "$cache" "$dir/first" "$dir/main.jiang"
+  check_only "$cache" "$dir/second" "$dir/main.jiang"
+  require_stat_eq "$dir/second" artifact_parsed_sources 0
+  require_stat_eq "$dir/second" artifact_restored_sources 3
+  sed '1h;1d;2G' "$dir/main.jiang" >"$dir/reordered"
+  cp "$dir/reordered" "$dir/main.jiang"
+  compile_executable "$JIANGC" "$cache" "$dir/rebound" "$dir/app" "$dir/main.jiang"
+  require_stat_eq "$dir/rebound" artifact_restored_sources 2
+  expect_exit "$dir/app" 42
+  compile_executable "$JIANGC" "$dir/empty" "$dir/fresh" "$dir/clean" "$dir/main.jiang"
+  for object in "$dir/empty"/*.o; do cmp "$object" "$cache/${object##*/}"; done
+  printf '// moved\n' >"$dir/left.jiang"
+  sed 's/{ 19 }/{ 20 }/' "$dir/base" >>"$dir/left.jiang"
+  for log in "$cache" "$dir/reject"; do
+    if "$JIANGC" --check --artifact-cache-dir "$log" "$dir/main.jiang" >"$log.err" 2>&1; then
+      fail "missed changed associated expression"
+    fi
+  done
+  cmp "$cache.err" "$dir/reject.err"
+  grep -q generic_constraint_not_satisfied "$cache.err" || fail "expected changed associated constant"
+  expect_exit "$dir/app" 42
+  printf 'PASS rebound discriminants, associated constants, parameter layouts and import order\n'
+)
+
 check_semantic_records() {
   local dir="$WORK_DIR/semantic" cache="$WORK_DIR/semantic cache"
   local main="$dir/main.jiang" lib="$dir/lib.jiang" image
   mkdir -p "$dir"
   cat >"$main" <<'JIANG'
 import lib = "./lib.jiang";
-Int unused() { 5 }
+public Int unused() { 5 }
 Int run() { lib.value() }
 Int main() { run() }
 JIANG
@@ -4910,8 +5016,8 @@ JIANG
     || fail "legacy cache extension was published"
   require_stat_eq "$dir/build.log" artifact_interface_hit 4
   require_stat_eq "$dir/build.log" artifact_check_hit 1
-  require_stat_eq "$dir/build.log" artifact_body_materialized 1
-  # 只取入口、公开函数和可达的私有函数。unused 的正文不应进入扫描器。
+  require_stat_eq "$dir/build.log" artifact_body_materialized 2
+  # 只取入口和调用到的 run、value。即使 unused 公开，也不需要它的正文。
   verify_parse build 0 2 3
   local status=0
   "$dir/app" || status=$?
@@ -5361,6 +5467,31 @@ JIANG
   reject_edit 'default borrows a mutable global after an edit'
   grep -q mutable_global_borrow "$dir/cached" || fail "expected mutable global borrow"
 
+  # 未调用的用户函数也要检查。跨文件切换借用来源时，聚合、递归转发和调用者必须按当前契约求解。
+  cache="$dir/forwarded-borrow"
+  cat >"$main" <<'JIANG'
+import dep = "./lib.jiang";
+@region(a)
+struct Box {
+    @life(a)
+    Int& item;
+}
+@life(return: left)
+Box relay(Int& left, Int& right, Int depth) {
+    if depth > 0 { return relay(left, right, depth - 1); }
+    return Box(item = dep.pick(left, right));
+}
+Int main() { 0 }
+JIANG
+  printf '@life(return: left)\npublic Int& pick(Int& left, Int& right) { left }\n' >"$lib"
+  check_only "$cache" "$dir/relay_first.log" "$main"
+  check_only "$cache" "$dir/relay_repeat.log" "$main"
+  printf '@life(return: right)\npublic Int& pick(Int& left, Int& right) { right }\n' >"$lib"
+  reject_edit 'changed aggregate borrow through recursive forwarding'
+  grep -q return_lifetime_source_not_allowed "$dir/cached" || fail "expected changed borrow source"
+  printf '@life(return: left)\npublic Int& pick(Int& left, Int& right) { left }\n' >"$lib"
+  check_only "$cache" "$dir/relay_retry.log" "$main"
+
   # 字段默认函数也通过签名读取。类型名已绑定但布局未就绪时，必须按所属文件请求布局。
   cache="$dir/fields"
   cat >"$main" <<'JIANG'
@@ -5497,6 +5628,7 @@ command -v "$CC_BIN" >/dev/null 2>&1 || fail "missing C linker: $CC_BIN"
 command -v nm >/dev/null 2>&1 || fail "missing nm"
 
 run_check manifest "native build manifest and publication" check_build_manifest
+run_check expressions "declaration expressions and file identity" check_declaration_expressions
 run_check semantic "cross-process signatures and checks" check_semantic_records
 run_check metadata_values "cross-process metadata values" check_metadata_values
 run_check module_objects "object reuse and output publication" check_module_objects
