@@ -1,5 +1,6 @@
 #doc(module)
-    每份 Body 独占一棵以操作为根的 IR。句柄包含所属 Body 身份，表扩容和局部插入都不改变已有身份。
+    独立操作拥有其所有区域的局部存储。区域组织块，操作引用和值只在所属根的生命周期内有效。
+    句柄按根身份和下标定位，局部插入不改变已有身份，克隆和压紧分别获得新身份。
     操作的输入边按值串起反向使用链，重写只更新受影响的边。
 #end
 
@@ -8,11 +9,12 @@ alias use_def = import "./use_def.jiang";
 alias pattern = import "./pattern.jiang";
 alias list = import "../support/list.jiang";
 
-public struct Operation: Copyable, Equatable, Sendable {
+/// 操作引用不持有存储。根和嵌套操作使用相同的引用。
+public struct OpRef: Copyable, Equatable, Sendable {
     public Int owner;
     public Int index;
 
-    public Bool equal(Operation& a, Operation& b) {
+    public Bool equal(OpRef& a, OpRef& b) {
         return a.owner == b.owner && a.index == b.index;
     }
 }
@@ -37,8 +39,8 @@ public struct Block: Copyable, Equatable, Sendable {
 
 /// 暂时摘下的连续操作只能接回一次。期间允许追加操作和块，不能重排已有编号。
 public struct Suffix: Movable {
-    Operation first;
-    Operation last;
+    OpRef first;
+    OpRef last;
 }
 
 public struct Value: Copyable, Equatable, Sendable {
@@ -52,10 +54,10 @@ public struct Value: Copyable, Equatable, Sendable {
 
 public enum Definition: Copyable, Sendable {
     argument(Block block, Int position),
-    result(Operation op, Int position),
+    result(OpRef op, Int position),
 }
 
-// 对外句柄带 Body 身份。表内只存局部下标，链表用 -1 表示空，跨 Body 复制时无需重绑定。
+// 对外句柄带根身份。表内只存局部下标，链表用 -1 表示空，跨根复制时无需重绑定。
 struct ValueData: Copyable, Sendable {
     s.Type value_type;
     // 非负数表示结果所属的操作，-1 - block 表示形参所属的块。
@@ -64,13 +66,14 @@ struct ValueData: Copyable, Sendable {
 }
 
 public struct Use: Copyable, Sendable {
-    public Operation user;
+    public OpRef user;
     public Int position;
     public Value value;
     public Int? next!;
 }
 
 struct RegionData: Copyable, Sendable {
+    Int revision! = 0;
     Int parent;
     Int entry! = -1;
     Int last! = -1;
@@ -101,11 +104,9 @@ struct OpData: Copyable, Sendable {
     Int attr_count!;
 }
 
-public struct Body: Movable, Sendable {
+public struct Operation: Movable, Sendable {
     Int identity!;
-    Int control_version! = 0;
-
-    public Int control_revision(self) { return self.control_version; }
+    Int context;
     list.ArrayList<RegionData> regions!;
     list.ArrayList<BlockData> blocks!;
     list.ArrayList<OpData> ops!;
@@ -113,8 +114,8 @@ public struct Body: Movable, Sendable {
     use_def.UseDef uses!;
     list.ArrayList<Int> targets!;
     list.ArrayList<s.Attribute> attributes!;
-    // 单块图区域可以直接拥有隔离的子根。普通 Body 不为子项分配空间。
-    list.ArrayList<Body> nested! = list.ArrayList<Body>();
+    // 单块图区域可以直接拥有隔离的子根。普通操作不为子项分配空间。
+    list.ArrayList<Operation> nested! = list.ArrayList<Operation>();
     Int unused_attrs! = 0;
 
     /// 属性表的逻辑槽数，含尚未回收的区间，不含数组预留容量。
@@ -124,17 +125,20 @@ public struct Body: Movable, Sendable {
     public Int edge_slots(self) { return self.uses.slots(); }
 
     /// 根操作代表一个独立的计算单元。外部输入由入口块参数提供。
-    public Body create(s.Context& ctx, s.OperationName root_name, s.Location loc) {
+    public Operation create(s.Context& ctx, s.OperationName root_name, s.Location loc) {
         s.Attribute[0] empty = [];
-        return Body.create(ctx, root_name, loc, empty[..]);
+        return Operation.create(ctx, root_name, loc, empty[..]);
     }
 
-    public Body create(s.Context& ctx, s.OperationName root_name, s.Location loc, s.Attribute[]& attrs) {
-        Int owner = ctx.allocate_body();
-        return Body(owner, ctx.signature(root_name), root_name, loc, attrs);
+    public Operation create(s.Context& ctx, s.OperationName root_name, s.Location loc, s.Attribute[]& attrs) {
+        Int owner = ctx.allocate_root();
+        return Operation(ctx.identity, owner, ctx.signature(root_name), root_name, loc, attrs);
     }
 
-    init(self, Int owner, s.Signature sig, s.OperationName root_name, s.Location loc, s.Attribute[]& attrs) {
+    init(
+        self, Int context, Int owner, s.Signature sig, s.OperationName root_name, s.Location loc, s.Attribute[]& attrs
+    ) {
+        self.context = context;
         self.identity = owner;
         self.regions = list.ArrayList<RegionData>();
         self.blocks = list.ArrayList<BlockData>();
@@ -149,14 +153,14 @@ public struct Body: Movable, Sendable {
             successor_start = 0, successors = 0,
             attr_start = 0, attr_count = attrs.length));
         for attr in attrs { self.attributes.add(attr); }
-        Operation root = self.root();
+        OpRef root = self.root();
         self.add_regions(root, sig.regions);
     }
 
     /// 比较同一 Context 内按相同编号顺序构造的 IR。忽略存储身份、空闲空间和使用链顺序。
     /// 源码位置参与比较，避免复用带有旧诊断位置的结果。
-    public Bool same_structure(self, Body& other) {
-        if (self.nested.len() != other.nested.len()) { return false; }
+    public Bool same_structure(self, Operation& other) {
+        if (self.context != other.context || self.nested.len() != other.nested.len()) { return false; }
         for Int i in 0..self.nested.len() {
             if (!self.nested.ref_at(i).same_structure(other.nested.ref_at(i))) { return false; }
         }
@@ -201,16 +205,18 @@ public struct Body: Movable, Sendable {
     /// 为独立改写复制局部存储。保留表内编号，因而支持前向边、图环和插在原操作之前的新操作。
     /// extra_unary 只预留后续单输入单结果操作的空间，不分配编号。
     /// results 按原值身份指定克隆后的结果类型。沿使用边同步签名，属性由调用方绑定。
-    public Body clone_with(
+    public Operation clone_with(
         self, s.Context& ctx, s.Replacement[]& replacements, Int extra_unary = 0,
         (Value, s.Type)[]&? results = null
     ) {
-        assert(extra_unary >= 0);
+        assert(self.belongs_to(ctx) && extra_unary >= 0);
         s.Substitution mapping! = s.Substitution(replacements);
-        Body result! = Body(ctx.allocate_body(), self, extra_unary);
+        Operation result! = Operation(ctx.allocate_root(), self, extra_unary);
         result.nested.reserve(self.nested.len());
         for ref child in self.nested.slice() { result.nested.add(child.clone_with(ctx, replacements)); }
-        for r in self.regions.slice() { result.regions.add(r); }
+        for r in self.regions.slice() {
+            result.regions.add(RegionData(parent = r.parent, entry = r.entry, last = r.last));
+        }
         for b in self.blocks.slice() {
             result.blocks.add(BlockData(parent = b.parent, next = b.next, arg_start = b.arg_start,
                 arg_count = b.arg_count, first = b.first, last = b.last));
@@ -247,7 +253,7 @@ public struct Body: Movable, Sendable {
 
     /// 入口形参定型后同步其使用边。调用者负责在验证前更新所属操作的签名属性。
     public Void bind_entry(Self&! self, s.Context& ctx, Value argument, s.Type t) {
-        guard self.definition(argument) is .argument(block, _)
+        guard self.belongs_to(ctx) && self.definition(argument) is .argument(block, _)
             && self.entry(self.parent_region(block)) == block else { assert(false); return; }
         self.bind_value(ctx, argument.index, t);
     }
@@ -264,8 +270,9 @@ public struct Body: Movable, Sendable {
         }
     }
 
-    init(self, Int owner, Body& source, Int extra_unary) {
+    init(self, Int owner, Operation& source, Int extra_unary) {
         self.identity = owner;
+        self.context = source.context;
         self.regions = list.ArrayList<RegionData>(source.regions.len());
         self.blocks = list.ArrayList<BlockData>(source.blocks.len());
         self.ops = list.ArrayList<OpData>(source.ops.len() + extra_unary);
@@ -280,18 +287,18 @@ public struct Body: Movable, Sendable {
         return self.block(index);
     }
 
-    Operation? local_op(self, Int index) {
+    OpRef? local_op(self, Int index) {
         if (index < 0) { return null; }
         return self.operation(index);
     }
 
-    Int op_index(Operation? op) {
+    Int op_index(OpRef? op) {
         if op is .some(item) { return item.index; }
         return -1;
     }
 
     /// 原地删除一组叶操作。调用者证明副作用可删除。成功删除后旧句柄失效。
-    public Bool erase(Self&! self, s.Context& ctx, Operation[]& removed) {
+    public Bool erase(Self&! self, s.Context& ctx, OpRef[]& removed) {
         Value[0] empty = [];
         return self.erase(ctx, removed, empty[..]);
     }
@@ -327,9 +334,9 @@ public struct Body: Movable, Sendable {
     public Bool rebind_join(
         Self&! self, s.Context& ctx, Block join, s.Type[]& types, Value[]& inputs, list.ArrayList<Value>&! discarded
     ) {
-        if (!self.owns(join) || self.argument_count(join) != 1
+        if (!self.belongs_to(ctx) || !self.owns(join) || self.argument_count(join) != 1
             || self.entry(self.parent_region(join)) == join) { return false; }
-        list.ArrayList<Operation> jumps! = list.ArrayList<Operation>();
+        list.ArrayList<OpRef> jumps! = list.ArrayList<OpRef>();
         for Int i in 0..self.block_count() {
             guard self.last(self.block(i)) is .some(edge) else { continue; }
             for Int j in 0..self.successor_count(edge) {
@@ -359,7 +366,8 @@ public struct Body: Movable, Sendable {
     }
 
     /// 同时回收已替换的形参，或删除非入口块形参及其入边实参。保留操作仍使用待删值时不改动原图。
-    public Bool erase(Self&! self, s.Context& ctx, Operation[]& removed, Value[]& arguments) {
+    public Bool erase(Self&! self, s.Context& ctx, OpRef[]& removed, Value[]& arguments) {
+        if (!self.belongs_to(ctx)) { return false; }
         if (removed.length == 0 && arguments.length == 0) { return true; }
         list.ArrayList<Bool> discarded! = list.ArrayList<Bool>();
         list.ArrayList<Bool> skipped! = list.ArrayList<Bool>();
@@ -419,7 +427,7 @@ public struct Body: Movable, Sendable {
             kept += 1;
         }
         offsets.add(kept);
-        self.identity = ctx.allocate_body();
+        self.identity = ctx.allocate_root();
         self.remap_blocks(ops.slice(), offsets.slice());
         for Int i in 0..self.value_count() {
             if (offsets.get(i) == offsets.get(i + 1)) { continue; }
@@ -501,25 +509,31 @@ public struct Body: Movable, Sendable {
         }
     }
 
-    /// 局部编号只在本 Body 中有效。跨隔离边界的遍历使用 visit_block 或 walk。
+    /// 局部编号只在当前根内有效。跨隔离边界的遍历使用 visit_block 或 walk。
     public Int operation_count(self) { return self.ops.len(); }
     public Int value_count(self) { return self.values.len(); }
     public Value value(self, Int index) { return Value(owner = self.identity, index = index); }
     public Int block_count(self) { return self.blocks.len(); }
-    public Operation root(self) { return self.operation(0); }
-    public Operation operation(self, Int index) { return Operation(owner = self.identity, index = index); }
+    public Bool belongs_to(self, s.Context& ctx) { return self.context == ctx.identity; }
+    public OpRef root(self) { return self.operation(0); }
+    public s.OperationName name(self) { return self.name(self.root()); }
+    public s.Location location(self) { return self.location(self.root()); }
+    public s.Attribute[]& attrs(self) { return self.attrs(self.root()); }
+    public Region region(self, Int n) { return self.region(self.root(), n); }
+
+    public OpRef operation(self, Int index) { return OpRef(owner = self.identity, index = index); }
     public Block block(self, Int index) { return Block(owner = self.identity, index = index); }
 
-    public list.ArrayList<Body>& children(self) { return self.nested$.ref(); }
+    public list.ArrayList<Operation>& children(self) { return self.nested$.ref(); }
 
     /// 只有容器的唯一空块能采用独立存储。结构调整期间独占整个容器。
-    public list.ArrayList<Body>&! children_mut(Self&! self) {
+    public list.ArrayList<Operation>&! children_mut(Self&! self) {
         assert(self.ops.len() == 1 && self.regions.len() == 1 && self.blocks.len() == 1 && self.values.empty());
         return self.nested$.mut_ref();
     }
 
     /// 按块内顺序枚举直接子操作。回调返回 false 时停止。
-    public Bool visit_block(self, Block block, Fn<Bool, Body&, Operation> visit) {
+    public Bool visit_block(self, Block block, Fn<Bool, Operation&, OpRef> visit) {
         if (!self.owns(block)) { return false; }
         _ cursor! = self.first(block);
         while cursor is .some(op) {
@@ -535,26 +549,41 @@ public struct Body: Movable, Sendable {
     }
 
     /// 从根开始前序遍历。只选独立根时，遇到局部存储即可跳过整个正文。
-    public Bool walk(self, s.Context& ctx, Fn<Bool, Body&, Operation> visit, Bool roots_only = false) {
+    public Bool walk(
+        self, s.Context& ctx, Fn<Bool, Operation&, OpRef> visit, Bool roots_only = false, Region? region = null
+    ) {
+        if region is .some(scope) {
+            if (!self.owns(scope) || !self.belongs_to(ctx)) { return false; }
+            if (roots_only && self.nested.empty()) { return true; }
+            return self.walk_region(ctx, scope, visit$.ref(), roots_only);
+        }
         return self.walk_from(ctx, self.root(), visit$.ref(), roots_only);
     }
 
-    Bool walk_from(self, s.Context& ctx, Operation op, Fn<Bool, Body&, Operation>& visit, Bool roots_only) {
-        if (!visit(self, op)) { return false; }
+    Bool walk_from(self, s.Context& ctx, OpRef op, Fn<Bool, Operation&, OpRef>& visit, Bool roots_only) {
+        if (!self.belongs_to(ctx) || !visit(self, op)) { return false; }
         if (roots_only && self.nested.empty()) { return true; }
         for Int i in 0..ctx.signature(self.name(op)).regions {
-            _ cursor! = self.entry(self.region(op, i));
-            while cursor is .some(block) {
-                if !self.visit_block(block, { [ctx, visit, roots_only] owner, item =>
-                    owner.walk_from(ctx, item, visit, roots_only)
-                }) { return false; }
-                cursor = self.next_block(block);
-            }
+            if (!self.walk_region(ctx, self.region(op, i), visit, roots_only)) { return false; }
         }
         return true;
     }
 
-    OpData data(self, Operation op) {
+    /// 只遍历选定区域及其子操作，不访问兄弟区域或所属操作本身。
+    Bool walk_region(
+        self, s.Context& ctx, Region region, Fn<Bool, Operation&, OpRef>& visit, Bool roots_only
+    ) {
+        _ cursor! = self.entry(region);
+        while cursor is .some(block) {
+            if !self.visit_block(block, { [ctx, visit, roots_only] owner, item =>
+                owner.walk_from(ctx, item, visit, roots_only)
+            }) { return false; }
+            cursor = self.next_block(block);
+        }
+        return true;
+    }
+
+    OpData data(self, OpRef op) {
         assert(op.owner == self.identity);
         return self.ops.get(op.index);
     }
@@ -564,7 +593,7 @@ public struct Body: Movable, Sendable {
         return self.blocks.get(block.index);
     }
 
-    public Bool owns(self, Operation op) {
+    public Bool owns(self, OpRef op) {
         return op.owner == self.identity && op.index >= 0 && op.index < self.ops.len();
     }
 
@@ -580,19 +609,48 @@ public struct Body: Movable, Sendable {
         return v.owner == self.identity && v.index >= 0 && v.index < self.values.len();
     }
 
-    public s.OperationName name(self, Operation op) { return self.data(op).name; }
-    public s.Location location(self, Operation op) { return self.data(op).loc; }
-    public Void set_location(Self&! self, Operation op, s.Location loc) {
+    public s.OperationName name(self, OpRef op) { return self.data(op).name; }
+    public s.Location location(self, OpRef op) { return self.data(op).loc; }
+    public Void set_location(Self&! self, OpRef op, s.Location loc) {
         assert(op.owner == self.identity);
         self.ops.mut_ref_at(op.index).loc = loc;
     }
-    public Block? parent_block(self, Operation op) { return self.local_block(self.data(op).parent); }
+    public Block? parent_block(self, OpRef op) { return self.local_block(self.data(op).parent); }
     public Region parent_region(self, Block block) {
         return Region(owner = self.identity, index = self.block_data(block).parent);
     }
-    public Operation parent_op(self, Region region) {
+    public OpRef parent_op(self, Region region) {
         assert(region.owner == self.identity);
         return self.operation(self.regions.get(region.index).parent);
+    }
+
+    /// 区域的种类由所属操作声明。
+    public s.RegionKind region_kind(self, s.Context& ctx, Region region) {
+        assert(self.belongs_to(ctx));
+        return ctx.signature(self.name(self.parent_op(region))).region_kind;
+    }
+
+    /// 局部操作选择只沿包含关系向上查找。
+    public Bool contains(self, Region region, OpRef op) {
+        if (!self.owns(region) || !self.owns(op)) { return false; }
+        OpRef cursor! = op;
+        while self.parent_block(cursor) is .some(block) {
+            _ parent = self.parent_region(block);
+            if (parent == region) { return true; }
+            cursor = self.parent_op(parent);
+        }
+        return false;
+    }
+
+    public Int control_revision(self, Region region) {
+        assert(self.owns(region));
+        return self.regions.get(region.index).revision;
+    }
+
+    Void change_control(Self&! self, Block block) {
+        _ index = self.block_data(block).parent;
+        RegionData&! row = self.regions.mut_ref_at(index);
+        row.revision += 1;
     }
 
     public Block? entry(self, Region region) {
@@ -602,7 +660,7 @@ public struct Body: Movable, Sendable {
 
     /// 在同一区域内找出覆盖指定操作和出口块的最近单入口。只接受所有路径都到达出口的无环子图。
     /// 逆向收拢入边，只有全部后继已纳入时才处理前驱。多出口或回边使边界无法收拢时返回空。
-    public Block? single_exit_entry(self, Block finish, Operation[]& sites) {
+    public Block? single_exit_entry(self, Block finish, OpRef[]& sites) {
         if (!self.owns(finish)) { return null; }
         _ count = self.block_count();
         list.ArrayList<Bool> required! = list.ArrayList<Bool>(count);
@@ -664,28 +722,28 @@ public struct Body: Movable, Sendable {
     /// 末尾追加可从旧尾部继续索引。改名、移走后缀或中间插入才需要重新扫描。
     public Int revision(self, Block block) { return self.block_data(block).revision; }
 
-    Void invalidate(Self&! self, Operation op) {
+    Void invalidate(Self&! self, OpRef op) {
         if self.parent_block(op) is .some(block) {
             BlockData&! row = self.blocks.mut_ref_at(block.index);
             row.revision += 1;
         }
     }
 
-    public Operation? first(self, Block block) { return self.local_op(self.block_data(block).first); }
+    public OpRef? first(self, Block block) { return self.local_op(self.block_data(block).first); }
     public Block? next_block(self, Block block) { return self.local_block(self.block_data(block).next); }
-    public Operation? last(self, Block block) { return self.local_op(self.block_data(block).last); }
-    public Operation? previous(self, Operation op) { return self.local_op(self.data(op).before); }
-    public Operation? next(self, Operation op) { return self.local_op(self.data(op).after); }
-    public Int input_count(self, Operation op) { return self.data(op).inputs.count; }
+    public OpRef? last(self, Block block) { return self.local_op(self.block_data(block).last); }
+    public OpRef? previous(self, OpRef op) { return self.local_op(self.data(op).before); }
+    public OpRef? next(self, OpRef op) { return self.local_op(self.data(op).after); }
+    public Int input_count(self, OpRef op) { return self.data(op).inputs.count; }
     public Int argument_count(self, Block block) { return self.block_data(block).arg_count; }
-    public Int successor_count(self, Operation op) { return self.data(op).successors; }
+    public Int successor_count(self, OpRef op) { return self.data(op).successors; }
 
-    public s.Attribute[]& attrs(self, Operation op) {
+    public s.Attribute[]& attrs(self, OpRef op) {
         OpData row = self.data(op);
         return self.attributes.slice()[row.attr_start..row.attr_start + row.attr_count];
     }
 
-    public Block successor(self, Operation op, Int n) {
+    public Block successor(self, OpRef op, Int n) {
         OpData row = self.data(op);
         assert(n >= 0 && n < row.successors);
         return self.block(self.targets.get(row.successor_start + n));
@@ -694,7 +752,7 @@ public struct Body: Movable, Sendable {
     /// 分支先消费自身的操作数，再按后继顺序传递块实参。普通操作数没有对应的块参数。
     public Value? forwarded_argument(self, s.Context& ctx, Use use) {
         _ op = use.user;
-        if (!self.owns(op) || !self.owns(use.value)) { return null; }
+        if (!self.belongs_to(ctx) || !self.owns(op) || !self.owns(use.value)) { return null; }
         Int offset! = ctx.signature(self.name(op)).inputs;
         if (use.position < offset) { return null; }
         for Int i in 0..self.successor_count(op) {
@@ -706,7 +764,7 @@ public struct Body: Movable, Sendable {
         return null;
     }
 
-    public Region region(self, Operation op, Int n) {
+    public Region region(self, OpRef op, Int n) {
         Int index = self.data(op).region_start + n;
         assert(n >= 0 && self.regions.get(index).parent == op.index);
         return Region(owner = self.identity, index = index);
@@ -718,14 +776,14 @@ public struct Body: Movable, Sendable {
         return Value(owner = self.identity, index = row.arg_start + n);
     }
 
-    public Value result(self, Operation op, Int n = 0) {
+    public Value result(self, OpRef op, Int n = 0) {
         Int index = self.data(op).result_start + n;
         _ data = self.values.get(index);
         assert(data.producer == op.index && data.position == n);
         return Value(owner = self.identity, index = index);
     }
 
-    public Value input(self, Operation op, Int n) {
+    public Value input(self, OpRef op, Int n) {
         OpData row = self.data(op);
         assert(n >= 0 && n < row.inputs.count);
         return self.value(self.uses.input(row.inputs.start + n));
@@ -758,7 +816,7 @@ public struct Body: Movable, Sendable {
             value = self.value(edge.value), next = next);
     }
 
-    Void add_regions(Self&! self, Operation op, Int count) {
+    Void add_regions(Self&! self, OpRef op, Int count) {
         for Int i in 0..count {
             self.regions.add(RegionData(parent = op.index));
         }
@@ -774,20 +832,21 @@ public struct Body: Movable, Sendable {
 
     public Block add_block(Self&! self, Region region, s.Type[]& arguments) {
         assert(self.owns(region));
-        self.control_version += 1;
         Block block = self.block(self.blocks.len());
-        _ last = self.regions.get(region.index).last;
-        if (last >= 0) { self.blocks.mut_ref_at(last).next = block.index; }
-        else { self.regions.mut_ref_at(region.index).entry = block.index; }
-        self.regions.mut_ref_at(region.index).last = block.index;
+        RegionData&! row = self.regions.mut_ref_at(region.index);
+        _ last = row.last;
+        row.revision += 1;
+        row.last = block.index;
+        if (last < 0) { row.entry = block.index; }
+        else { self.blocks.mut_ref_at(last).next = block.index; }
         self.blocks.add(BlockData(parent = region.index, arg_start = self.values.len(), arg_count = arguments.length));
         for Int i in 0..arguments.length { self.add_value(arguments[i], .argument(block, i)); }
         return block;
     }
 
     /// 在符号表之间移动无 SSA 依赖的叶声明或空作用域。调用方保证声明在目标位置合法，块内按操作编号插入。
-    public Bool move_declaration(Self&! self, s.Context& ctx, Operation op, Block target) {
-        if (op.index == 0 || !self.owns(op) || !self.owns(target)) { return false; }
+    public Bool move_declaration(Self&! self, s.Context& ctx, OpRef op, Block target) {
+        if (!self.belongs_to(ctx) || op.index == 0 || !self.owns(op) || !self.owns(target)) { return false; }
         _ row = self.data(op);
         _ schema = ctx.signature(row.name);
         guard self.local_block(row.parent) is .some(source) && row.inputs.count == 0 && schema.outputs == 0
@@ -808,19 +867,20 @@ public struct Body: Movable, Sendable {
     }
 
     /// 图区域内复用旧槽时，保持遍历顺序与新操作的发布顺序一致。
-    public Void move_to_end(Self&! self, s.Context& ctx, Operation op) {
+    public Void move_to_end(Self&! self, s.Context& ctx, OpRef op) {
+        assert(self.belongs_to(ctx));
         _ row = self.data(op);
         _ block = self.block(row.parent);
         _ schema = ctx.signature(row.name);
         assert(row.inputs.count == 0 && schema.outputs == 0 && row.successors == 0 && schema.regions == 0
             && schema.behavior != .terminator);
-        assert(ctx.signature(self.name(self.parent_op(self.parent_region(block)))).region_kind == .graph);
+        assert(self.region_kind(ctx, self.parent_region(block)) == .graph);
         _ last = self.last(block);
         if (row.after >= 0) { self.relink(op, row, block, block, last, null); }
     }
 
     Void relink(
-        Self&! self, Operation op, OpData row, Block source, Block target, Operation? left, Operation? right
+        Self&! self, OpRef op, OpData row, Block source, Block target, OpRef? left, OpRef? right
     ) {
         self.invalidate(op);
         if (row.before >= 0) { self.ops.mut_ref_at(row.before).after = row.after; }
@@ -835,15 +895,14 @@ public struct Body: Movable, Sendable {
         if right is .some(next) { self.ops.mut_ref_at(next.index).before = op.index; }
         else { self.blocks.mut_ref_at(target.index).last = op.index; }
         self.invalidate(op);
-        self.control_version += 1;
     }
 
     /// 在原操作前打开插入点。后缀仍由当前函数体持有，接回前不遍历整块或验证函数体。
-    public Suffix detach_before(Self&! self, Operation at) {
+    public Suffix detach_before(Self&! self, OpRef at) {
         _ row = self.data(at);
         _ source = self.block(row.parent);
         _ last = self.last(source)$.some();
-        self.control_version += 1;
+        self.change_control(source);
         self.invalidate(at);
         self.blocks.mut_ref_at(source.index).last = row.before;
         if (row.before >= 0) { self.ops.mut_ref_at(row.before).after = -1; }
@@ -854,7 +913,7 @@ public struct Body: Movable, Sendable {
 
     /// 直线插入只更新链表端点。跨块接回时更新父块，保留 SSA 值、使用链和源码位置。
     public Void append_suffix(Self&! self, Block block, Suffix suffix) {
-        self.control_version += 1;
+        self.change_control(block);
         _ source = self.parent_block(suffix.first)$.some();
         assert(self.parent_region(source) == self.parent_region(block));
         _ previous = self.last(block);
@@ -863,7 +922,7 @@ public struct Body: Movable, Sendable {
         self.ops.mut_ref_at(suffix.first.index).before = Self.op_index(previous);
         self.blocks.mut_ref_at(block.index).last = suffix.last.index;
         if (source == block) { return; }
-        Operation? cursor! = suffix.first;
+        OpRef? cursor! = suffix.first;
         while cursor is .some(op) {
             self.ops.mut_ref_at(op.index).parent = block.index;
             cursor = self.next(op);
@@ -871,7 +930,7 @@ public struct Body: Movable, Sendable {
     }
 
     /// 调用方负责补齐原块的终结操作。
-    public Block split_before(Self&! self, Operation at) {
+    public Block split_before(Self&! self, OpRef at) {
         _ source = self.parent_block(at)$.some();
         s.Type[0] empty = [];
         _ tail = self.add_block(self.parent_region(source), empty[..]);
@@ -880,7 +939,7 @@ public struct Body: Movable, Sendable {
         return tail;
     }
 
-    Void bind_inputs(Self&! self, Operation op, Value[]& inputs) {
+    Void bind_inputs(Self&! self, OpRef op, Value[]& inputs) {
         for v in inputs {
             assert(self.owns(v));
             self.uses.bind(op.index, v.index);
@@ -888,7 +947,7 @@ public struct Body: Movable, Sendable {
     }
 
     /// 批量构造时先建立全部定义，再补齐前向引用和图环。只能连接尚无边的操作。
-    public Bool connect(Self&! self, Operation op, Value[]& inputs, Block[]& successors) {
+    public Bool connect(Self&! self, OpRef op, Value[]& inputs, Block[]& successors) {
         if (op.index == 0 || !self.owns(op)) { return false; }
         _ row = self.data(op);
         if (row.inputs.count != 0 || row.successors != 0) { return false; }
@@ -896,7 +955,8 @@ public struct Body: Movable, Sendable {
         for block in successors { if (!self.owns(block)) { return false; } }
         if (inputs.length != 0) { self.replace_inputs(op, row.name, inputs); }
         if successors.length > 0 {
-            self.control_version += 1;
+            _ source = self.block(row.parent);
+            self.change_control(source);
             self.ops.mut_ref_at(op.index).successor_start = self.targets.len();
             self.ops.mut_ref_at(op.index).successors = successors.length;
             for block in successors { self.targets.add(block.index); }
@@ -905,7 +965,7 @@ public struct Body: Movable, Sendable {
     }
 
     /// 支持图区域中先建节点再闭合依赖环。完成构造后由验证器检查可见性与支配关系。
-    public Bool set_input(Self&! self, Operation op, Int position, Value replacement) {
+    public Bool set_input(Self&! self, OpRef op, Int position, Value replacement) {
         if (!self.owns(op)) { return false; }
         OpData row = self.data(op);
         if (position < 0 || position >= row.inputs.count || !self.owns(replacement)) { return false; }
@@ -926,9 +986,9 @@ public struct Body: Movable, Sendable {
 
     /// 语义事实就绪后替换单个操作及其属性。先验证目标，失败时原操作和 SSA 用户保持不变。
     public Bool refine(
-        Self&! self, s.Context& ctx, Operation op, s.OperationName target, s.Attribute[]& attrs
+        Self&! self, s.Context& ctx, OpRef op, s.OperationName target, s.Attribute[]& attrs
     ) {
-        if (!self.owns(op)) { return false; }
+        if (!self.belongs_to(ctx) || !self.owns(op)) { return false; }
         _ row = self.data(op);
         if (!pattern.compatible(ctx, row.name, target) || ctx.validate(target, attrs) != 0) { return false; }
         if (!ctx.same_keys(row.name, self.attrs(op), target, attrs)) {
@@ -939,7 +999,7 @@ public struct Body: Movable, Sendable {
         return true;
     }
 
-    Void replace_attributes(Self&! self, Operation op, s.Attribute[]& attrs) {
+    Void replace_attributes(Self&! self, OpRef op, s.Attribute[]& attrs) {
         _ row = self.data(op);
         if (row.attr_count == attrs.length) {
             for Int i in 0..attrs.length { self.attributes.set(row.attr_start + i, attrs[i]); }
@@ -965,10 +1025,10 @@ public struct Body: Movable, Sendable {
 
     /// 连同操作数改写，保留原后继、跳转到指定块或将分支改为出口。先验证全部边参数。
     public Bool refine(
-        Self&! self, s.Context& ctx, Operation op, s.OperationName target, Value[]& inputs, s.Attribute[]& attrs,
+        Self&! self, s.Context& ctx, OpRef op, s.OperationName target, Value[]& inputs, s.Attribute[]& attrs,
         Block? destination = null
     ) {
-        if (!self.owns(op)) { return false; }
+        if (!self.belongs_to(ctx) || !self.owns(op)) { return false; }
         _ original = ctx.signature(self.name(op));
         _ next = ctx.signature(target);
         if destination is .some(dest) {
@@ -1009,10 +1069,12 @@ public struct Body: Movable, Sendable {
                 self.targets.set(start, dest.index);
                 self.ops.mut_ref_at(op.index).successors = 1;
             }
-            self.control_version += 1;
         } else if (original.successors != next.successors) {
             self.ops.mut_ref_at(op.index).successors = 0;
-            self.control_version += 1;
+        }
+        if (destination != null || original.successors != next.successors) {
+            _ block = self.parent_block(op)$.some();
+            self.change_control(block);
         }
         self.replace_inputs(op, target, inputs);
         self.replace_attributes(op, attrs);
@@ -1021,8 +1083,9 @@ public struct Body: Movable, Sendable {
 
     /// 将已验证的独立单区域表达式接到 at 前。无参入口与当前块合并，指定的单值出口接回后缀。
     /// 先复制块和结果，再连接操作数，允许分支、循环和与支配关系不同的块排列。
-    public Value? inline_before(Self&! self, s.Context& ctx, Operation at, Body& source, Operation exit) {
-        guard self.identity != source.identity && self.owns(at) && source.owns(exit)
+    public Value? inline_before(Self&! self, s.Context& ctx, OpRef at, Operation& source, OpRef exit) {
+        guard self.belongs_to(ctx) && source.belongs_to(ctx) && self.identity != source.identity
+            && self.owns(at) && source.owns(exit)
             && self.parent_block(at) is .some(start)
             && source.regions.len() == 1 && source.block_count() > 0
             && source.argument_count(source.block(0)) == 0 && source.parent_block(exit) is .some(end)
@@ -1046,11 +1109,11 @@ public struct Body: Movable, Sendable {
         }
         _ tail = self.detach_before(at);
         _ first = self.operation_count();
-        list.ArrayList<Operation> originals! = list.ArrayList<Operation>(source.operation_count());
+        list.ArrayList<OpRef> originals! = list.ArrayList<OpRef>(source.operation_count());
         list.ArrayList<Block> targets! = list.ArrayList<Block>();
         Value[0] none = [];
         for Int i in 0..source.block_count() {
-            Operation? cursor! = source.first(source.block(i));
+            OpRef? cursor! = source.first(source.block(i));
             while cursor is .some(step) {
                 if (step == exit) { break; }
                 _ row = source.data(step);
@@ -1080,8 +1143,9 @@ public struct Body: Movable, Sendable {
     /// 调用者决定副作用是否可替换。先核对封闭性、类型和属性，再按原顺序插入。
     /// 已验证区域可指定单值出口，替换时不复制终结操作。
     public Bool replace_leaf(
-        Self&! self, s.Context& ctx, Operation op, Body& expression, Operation? exit = null
+        Self&! self, s.Context& ctx, OpRef op, Operation& expression, OpRef? exit = null
     ) {
+        if (!self.belongs_to(ctx) || !expression.belongs_to(ctx)) { return false; }
         if (!self.owns(op) || self.identity == expression.identity) { return false; }
         _ row = self.data(op);
         _ old = ctx.signature(row.name);
@@ -1090,7 +1154,7 @@ public struct Body: Movable, Sendable {
             && expression.block_count() == 1
             && expression.argument_count(expression.block(0)) == 0
             && expression.last(expression.block(0)) is .some(tail) else { return false; }
-        Operation last;
+        OpRef last;
         if exit is .some(ret) {
             guard ret == tail && ctx.signature(expression.name(ret)).behavior == .terminator
                 && expression.successor_count(ret) == 0 && expression.input_count(ret) == 1
@@ -1142,10 +1206,10 @@ public struct Body: Movable, Sendable {
     /// 同时替换指令和紧邻的单输入生产者。内部结果只能在此使用，外部边和编号不变。
     /// 调用者证明副作用等价。先检查全部签名和属性，再一次提交，失败不修改原图。
     public Bool rewrite_inputs(
-        Self&! self, s.Context& ctx, Operation op, s.OperationName target,
+        Self&! self, s.Context& ctx, OpRef op, s.OperationName target,
         s.OperationName[]& producers, s.Attribute[]& attrs
     ) {
-        if (!self.owns(op)) { return false; }
+        if (!self.belongs_to(ctx) || !self.owns(op)) { return false; }
         _ original = ctx.signature(self.name(op));
         _ next = ctx.signature(target);
         if (original.behavior == .terminator || next.behavior == .terminator
@@ -1157,7 +1221,7 @@ public struct Body: Movable, Sendable {
             if (ctx.output(original, i) != ctx.output(next, i)) { return false; }
         }
         s.Attribute[0] empty = [];
-        Operation cursor! = op;
+        OpRef cursor! = op;
         Int pos! = producers.length;
         while pos > 0 {
             pos -= 1;
@@ -1189,8 +1253,8 @@ public struct Body: Movable, Sendable {
     }
 
     /// 只替换操作名，原有属性必须满足目标签名的验证规则。
-    public Bool rename(Self&! self, s.Context& ctx, Operation op, s.OperationName target) {
-        if (!self.owns(op)) { return false; }
+    public Bool rename(Self&! self, s.Context& ctx, OpRef op, s.OperationName target) {
+        if (!self.belongs_to(ctx) || !self.owns(op)) { return false; }
         if (!pattern.compatible(ctx, self.name(op), target) || ctx.validate(target, self.attrs(op)) != 0) {
             return false;
         }
@@ -1201,9 +1265,9 @@ public struct Body: Movable, Sendable {
 
     /// 原操作保留最后一步的结果身份，已有消费者无需重连。前序步骤插在原位置之前。
     public Bool rewrite(
-        Self&! self, s.Context& ctx, Operation op, pattern.RewritePattern& rule, Bool consume_attributes = false
+        Self&! self, s.Context& ctx, OpRef op, pattern.RewritePattern& rule, Bool consume_attributes = false
     ) {
-        if (!self.owns(op)) { return false; }
+        if (!self.belongs_to(ctx) || !self.owns(op)) { return false; }
         OpData original = self.data(op);
         if (original.name != rule.source) { return false; }
         if (rule.preserves_structure) { return rule.len() == 1 && self.rename(ctx, op, rule.step_name(0)); }
@@ -1236,7 +1300,7 @@ public struct Body: Movable, Sendable {
         return false;
     }
 
-    Void replace_inputs(Self&! self, Operation op, s.OperationName name, Value[]& inputs) {
+    Void replace_inputs(Self&! self, OpRef op, s.OperationName name, Value[]& inputs) {
         OpData old = self.data(op);
         self.invalidate(op);
         self.ops.mut_ref_at(op.index).name = name;
@@ -1259,14 +1323,14 @@ public struct Body: Movable, Sendable {
         });
     }
 
-    public Operation append(
+    public OpRef append(
         Self&! self, s.Context& ctx, Block block, s.OperationName name, Value[]& inputs, s.Location loc
     ) {
         Block[0] none = [];
         return self.append(ctx, block, name, inputs, loc, none[..]);
     }
 
-    public Operation append(
+    public OpRef append(
         Self&! self, s.Context& ctx, Block block, s.OperationName name, Value[]& inputs,
         s.Location loc, Block[]& successors
     ) {
@@ -1274,7 +1338,7 @@ public struct Body: Movable, Sendable {
         return self.insert(ctx, block, null, name, inputs, loc, successors, empty[..]);
     }
 
-    public Operation append(
+    public OpRef append(
         Self&! self, s.Context& ctx, Block block, s.OperationName name, Value[]& inputs,
         s.Location loc, s.Attribute[]& attrs
     ) {
@@ -1282,16 +1346,17 @@ public struct Body: Movable, Sendable {
         return self.insert(ctx, block, null, name, inputs, loc, none[..], attrs);
     }
 
-    Operation insert(
-        Self&! self, s.Context& ctx, Block block, Operation? at, s.OperationName name,
+    OpRef insert(
+        Self&! self, s.Context& ctx, Block block, OpRef? at, s.OperationName name,
         Value[]& inputs, s.Location loc, Block[]& successors, s.Attribute[]& attrs
     ) {
+        assert(self.belongs_to(ctx));
         s.Signature sig = ctx.signature(name);
-        Operation op = self.operation(self.ops.len());
-        Operation? previous! = self.last(block);
-        if (successors.length != 0) { self.control_version += 1; }
+        OpRef op = self.operation(self.ops.len());
+        OpRef? previous! = self.last(block);
+        if (successors.length != 0) { self.change_control(block); }
         else if at == null && previous is .some(last) && self.successor_count(last) != 0 {
-            self.control_version += 1;
+            self.change_control(block);
         }
         if at is .some(anchor) {
             self.invalidate(anchor);

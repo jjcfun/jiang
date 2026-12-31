@@ -16,7 +16,7 @@ Jiang 0.7 编译器入门 · 十八课
 - [第五课：Value、SSA 和 Use-Def Chain](#lesson-05)
   - [补充答疑三：用 SSA 做所有权检查方便吗？](#qa-3)
 - [第六课：Block、Region 和 Block Argument](#lesson-06)
-- [第七课：为什么 Jiang 需要独立的 Body？](#lesson-07)
+- [第七课：怎样单独处理一个函数的区域？](#lesson-07)
 - [第八课：Request 和统一请求调度器](#lesson-08)
 - [第九课：Request Key、依赖追踪、版本和失效](#lesson-09)
 - [第十课：Jiang 的多层 IR 设计](#lesson-10)
@@ -341,27 +341,11 @@ llvm.add
 
 Jiang 还会进一步考虑存储效率。
 
-实际实现中，Operation 更接近一个轻量句柄：
+`Operation` 持有根操作及其区域的局部存储。`OpRef` 用根身份和下标指向其中一个操作。
+例如 `body.root()` 指向根，`body.first(block)` 可以取得块内第一个操作的引用。
+两者都能作为下方的 `op` 使用。
 
-```jiang
-struct Operation {
-    Int owner;
-    Int index;
-}
-```
-
-具体数据集中保存在 `Body` 中。
-
-```text
-Body
-├── Operations
-├── Values
-├── Regions
-├── Blocks
-└── 其他内部存储
-```
-
-通过 Body 查询操作的信息：
+可以通过根查询局部操作的信息。
 
 ```jiang
 body.name(op)
@@ -857,7 +841,7 @@ Pass 可以理解为**对一段 IR 执行一次特定任务**。
 
 ```jiang
 struct LowerGeometryPass {
-    Void run(Body&! body) {
+    Void run(Operation&! body) {
         // 将几何操作转换为基础操作
     }
 }
@@ -1141,7 +1125,7 @@ public Void emit(
 
 下面就是 Jiang 仓库里真实的向量方言测试代码。
 
-[vector.jiang:18–24](../../test/compiler/ir/framework/vector/vector.jiang#L18)
+[vector.jiang:21–27](../../test/compiler/ir/framework/vector/vector.jiang#L21)
 
 ```jiang
 public ir.RewritePattern scalarize(
@@ -1151,20 +1135,20 @@ public ir.RewritePattern scalarize(
 ) {
     ir.RewritePattern pattern! = ir.RewritePattern(dot);
 
-    pattern.emit(mul, spec.first[..]);
-    pattern.emit(mul, spec.second[..]);
-    pattern.emit(add, spec.products[..]);
+    pattern.emit(mul, first[..]);
+    pattern.emit(mul, second[..]);
+    pattern.emit(add, products[..]);
 
     return pattern;
 }
 ```
 
-其中 [spec.jiang](../../test/compiler/ir/framework/vector/spec.jiang#L7) 定义了：
+输入编号来自同一文件的[三个常量](../../test/compiler/ir/framework/vector/vector.jiang#L8)。
 
 ```jiang
-public const Int[2] first = [0, 2];
-public const Int[2] second = [1, 3];
-public const Int[2] products = [4, 5];
+const Int[2] first = [0, 2];
+const Int[2] second = [1, 3];
+const Int[2] products = [4, 5];
 ```
 
 假设原始操作是：
@@ -1217,7 +1201,7 @@ IR Framework
     定义展开规则        提供操作身份
 ```
 
-最后由 `ConversionTarget` 匹配规则，调用 [Body.rewrite](../../src/compiler/ir/body.jiang#L1203) 完成实际的 IR 改写。
+最后由 `ConversionTarget` 匹配规则，调用 [Operation.rewrite](../../src/compiler/ir/operation.jiang#L1267) 完成实际的 IR 改写。
 
 ---
 
@@ -1409,8 +1393,8 @@ Value %0
 
 注意，虽然只有一个乘法操作使用 `%0`，但它使用了两次，所以有两个 Use。
 
-每个 [Body](../../src/compiler/ir/body.jiang#L104) 独占一份 [UseDef](../../src/compiler/ir/use_def.jiang)。
-Body 记录值的定义和每个操作的输入范围。UseDef 按值编号保存链头，负责维护使用边。两者共用局部下标。
+每个独立的 [Operation](../../src/compiler/ir/operation.jiang#L107) 独占一份 [UseDef](../../src/compiler/ir/use_def.jiang)。
+根操作记录值的定义和每个操作的输入范围。UseDef 按值编号保存链头，负责维护使用边。两者共用局部下标。
 
 ```jiang
 struct ValueData {
@@ -1437,9 +1421,9 @@ struct UseData {
 `producer` 非负时指向定义结果的操作，负数 `-1 - block` 表示块参数。
 `position` 记录它是第几个结果或参数。
 
-同一个操作的输入边连续存放，操作用 `OperandRange` 保存起点和数量。[use_at](../../src/compiler/ir/body.jiang#L754) 读取一条边时，
-用边下标减去操作的输入起点，得到它是第几个操作数，再给操作和值补上所属 Body 的身份。
-改变操作数数量时，UseDef 可能整理整张边表，Body 同步更新各操作的输入起点。
+同一个操作的输入边连续存放，操作用 `OperandRange` 保存起点和数量。[use_at](../../src/compiler/ir/operation.jiang#L812) 读取一条边时，
+用边下标减去操作的输入起点，得到它是第几个操作数，再给操作和值补上所属根的身份。
+改变操作数数量时，UseDef 可能整理整张边表，根操作同步更新各操作的输入起点。
 继续遍历前要调用 `first_use` 重新取得链头。
 
 ### 4. 重写后，引用怎么自动更新？
@@ -1480,7 +1464,7 @@ return %1
 
 整个过程无需扫描全部 IR。
 
-具体实现见 [Body.replace_uses](../../src/compiler/ir/body.jiang#L921)。
+具体实现见 [Operation.replace_uses](../../src/compiler/ir/operation.jiang#L981)。
 
 ### 5. 还有一种更简单的重写方式
 
@@ -1500,7 +1484,7 @@ return %r
 return %r
 ```
 
-Jiang 当前的 `Body.rewrite()` 会插入两个乘法操作，并将原来的 `dot2` 操作原地修改为 `addi`。
+Jiang 当前的 `Operation.rewrite()` 会插入两个乘法操作，并将原来的 `dot2` 操作原地修改为 `addi`。
 
 **原来的 `%r` 保留了身份。**
 
@@ -2046,306 +2030,61 @@ Operation
 
 仅靠这些通用结构，就可以表达函数、变量、表达式、条件、循环，甚至用户自己定义的语言结构。
 
-接下来就可以回到 Jiang 特有的一个架构问题了。
-
-**既然 Operation 已经可以通过 Region 无限嵌套，为什么 Jiang 还要设计独立的 Body？为什么不把整个程序放在一棵巨大的 IR 树里？**
-
-这和增量编译、并行编译、按需编译有直接关系。
+如果只修改了一个函数，哪些 IR 可以保留？这取决于操作的所有权和实际的读取关系。
 
 ---
 
 <a id="lesson-07"></a>
 
-## 第七课：为什么 Jiang 需要独立的 Body？
+## 第七课：怎样单独处理一个函数的区域？
 
-上一课我们已经知道，Operation、Region 和 Block 可以递归嵌套，理论上足以表达整个程序。
+假设一个文件里有 `add`、`mul` 和 `main` 三个声明。文件的图区域按源码顺序保存这三个操作。
+每个函数操作都可以独立持有自己的区域和局部值。
 
-那么为什么还要引入 Body？
+```text
+jiang.file
+└── Region → Block
+    ├── @add  → Region → Block → …
+    ├── @mul  → Region → Block → …
+    └── @main → Region → Block → …
+```
 
-这里涉及两个不同的问题。
+### 1. 先看操作，再取需要的区域
 
-- **Region** 解决 IR 如何组织和嵌套。
-- **Body** 解决 IR 由谁持有、存储、修改和释放。
-
-### 1. 假设整个程序只有一个 Body
-
-例如有三个函数：
+方言注册操作时声明区域数和区域语义。以下片段假设 `name` 有两个区域。
 
 ```jiang
-Int add(Int a, Int b) {
-    return a + b;
-}
-
-Int mul(Int a, Int b) {
-    return a * b;
-}
-
-Int main() {
-    return add(1, 2);
-}
+_ root! = ir.Operation.create(ctx$.ref(), name, loc);
+_ left = root.region(0);
+_ right = root.region(1);
 ```
 
-我们完全可以把它表示成一棵 IR 树。
+`root.name()` 取操作名。`left` 和 `right` 刚创建时都没有块。没有区域的操作也能独立创建，
+只需使用它自己的元数据。已有局部操作引用 `op` 时，`root.region(op, 0)` 取它的第一个区域。
+[图区域测试](../../test/compiler/ir/framework/run/graph.jiang)给出了可运行的例子。
 
-```text
-Body
-└── module
-    └── Region
-        └── Block
-            ├── func @add
-            │   └── Region
-            ├── func @mul
-            │   └── Region
-            └── func @main
-                └── Region
-```
+操作的局部区域共享根的存储。比如 `if` 的两个分支可以共用函数的存储。
+`walk` 可以从根开始，也可以用 `region = left` 只访问左侧区域及其下层操作。
+`ConversionTarget.convert` 接收同样的区域选择，规划和改写共用原有规则。验证仍覆盖整个根。
 
-所有 Operation、Block、Value、Use 都存储在同一个 Body 里面。
+### 2. 谁可以修改这些操作？
 
-简化后的数据结构大致如下：
+任务可以借用输入根，独占自己的输出根。需要保留输入时克隆一次，后续 Pass 在输出上连续改写。
+把独立根移交给另一个任务时，原任务交出所有权。容器要移出、替换或重排子根，须先等借用者退出。
+遍历独立子根时，回调得到该根及对应的 `OpRef`。
 
-```jiang
-struct Body {
-    ArrayList<OpData> ops;
-    ArrayList<RegionData> regions;
-    ArrayList<BlockData> blocks;
-    ArrayList<ValueData> values;
-    UseDef uses;
-}
-```
+`OpRef`、`Region`、`Block` 和 `Value` 都只在所属根的有效期内有意义。
+克隆会分配新身份。删除操作并压紧表后，调用方也需要重新取得引用。
+用旧值调用 [set_input](../../src/compiler/ir/operation.jiang#L968) 会失败，已有的使用边保持不变。
 
-这种设计很简单，但随着程序规模增长，会遇到一些问题。
+### 3. 怎样引用另一个函数？
 
-### 2. Jiang 的独立 Body 设计
+`main` 调用 `add` 时，调用操作通过符号指向声明，参数和结果用 `main` 内的 SSA 值表达。
+当 `add` 的实现变化时，可以替换它的根，保留 `mul` 和 `main` 的根。
+复用哪些检查结果还取决于它们实际读过什么。只读过 `add` 签名的检查，
+在签名保持不变时可以复用。读过实现的计算需要重新核对。
 
-Jiang 允许某些 Operation 成为独立 Body 的根。
-
-```text
-文件 Body
-└── file
-    └── Region
-        └── Block
-            ├── Body A
-            │   └── func @add
-            │       └── Region ...
-            │
-            ├── Body B
-            │   └── func @mul
-            │       └── Region ...
-            │
-            └── Body C
-                └── func @main
-                    └── Region ...
-```
-
-每个 Body 都有自己的存储空间。
-
-```text
-Body A            Body B            Body C
-──────────        ──────────        ──────────
-Operations        Operations        Operations
-Regions           Regions           Regions
-Blocks            Blocks            Blocks
-Values            Values            Values
-Uses              Uses              Uses
-```
-
-但从逻辑上看，它们依然组成一棵完整的 IR 树，可以统一遍历、打印和验证。
-
-这就是 Jiang 当前采用的设计，见 [body.jiang](../../src/compiler/ir/body.jiang#L104)。
-
-### 3. 它如何帮助并行编译？
-
-假设现在有三个线程，同时对三个函数执行 Pass。
-
-如果所有数据都存储在同一个 Body 中，三个线程可能同时向同一个 Operations 数组追加数据，需要额外的同步机制。
-
-独立 Body 就简单多了。
-
-```text
-                调度器
-            ╱      │      ╲
-           ╱       │       ╲
-       线程 1    线程 2    线程 3
-          │        │        │
-       Body A   Body B   Body C
-          │        │        │
-       类型检查  类型检查  类型检查
-          │        │        │
-       所有权    所有权    所有权
-          │        │        │
-        完成      完成      完成
-```
-
-每个任务独占自己的输出 Body，可以自由地增加、删除和重写 Operation。
-
-共享的类型、符号、签名和请求表仍然需要相应的并发管理。
-
-### 4. 它如何帮助增量编译？
-
-假设我只修改了 `add` 函数。
-
-```diff
-Int add(Int a, Int b) {
--   return a + b;
-+   return a + b + 1;
-}
-```
-
-那么就可以单独替换它的 Body。
-
-```text
-修改前                 修改后
-
-Body A  @add           Body A' @add  重新生成
-Body B  @mul           Body B  @mul  复用
-Body C  @main          Body C  @main  复用检查结果
-```
-
-这里还有一个关键问题。
-
-`main` 明明调用了 `add`，为什么它的检查结果还能复用？
-
-因为普通调用的类型检查通常只依赖 `add` 的签名。
-
-```text
-add 的签名
-(Int, Int) -> Int
-```
-
-只要签名和相关契约没有变化，`main` 的原有类型检查结果就仍然可能有效。
-
-当然，如果某个编译期求值实际执行了 `add`，或者优化阶段内联了 `add`，就需要重新处理相应的结果。
-
-这就引出了一个非常重要的设计原则。
-
-**增量编译的失效范围由实际读取的依赖决定。**
-
-### 5. 它如何帮助按需编译？
-
-假设一个项目有一万个函数，而 IDE 现在只想知道 `main` 中某个表达式的类型。
-
-```jiang
-Int main() {
-    return add(1, 2);
-}
-```
-
-理想情况下，编译器可以这样工作：
-
-```text
-请求检查 main
-    │
-    ├── 获取 main 的 Body
-    │
-    ├── 遇到 add(1, 2)
-    │       │
-    │       └── 请求 add 的签名
-    │               │
-    │               └── (Int, Int) -> Int
-    │
-    └── 完成检查
-```
-
-此时：
-
-| 函数 | 签名 | 正文检查 |
-|---|---|---|
-| main | 已获取 | 已完成 |
-| add | 已获取 | 暂不需要 |
-| mul | 暂不需要 | 暂不需要 |
-
-有了独立的 Body，编译器就可以按需检查和保留各个函数的 JIR。
-
-如果目标是完整检查整个项目，调度器依然可以请求所有需要检查的函数。
-
-### 6. 不同 Body 之间怎么互相引用？
-
-这也是独立 Body 必须解决的问题。
-
-**SSA Value 只能在所属 Body 内部使用**。即使两个 Context 都刚创建了第一份 Body，
-它们的第一个参数也有不同的所属编号。传入其他正文的值时，
-[`set_input`](../../src/compiler/ir/body.jiang#L908) 返回 `false`，原来的使用边保持不变。
-克隆后和批量删除压紧表后，需要重新取得操作、区域、块和值的句柄。
-
-跨 Body 的函数调用通过 Symbol（符号）表达。
-
-```mlir
-// Body A
-func @add(%a, %b) {
-    %0 = arith.addi %a, %b
-    return %0
-}
-```
-
-```mlir
-// Body C
-func @main() {
-    %0 = constant 1
-    %1 = constant 2
-    %2 = call @add(%0, %1)
-    return %2
-}
-```
-
-这里的 `@add` 是符号引用。
-
-即使我们释放旧的 Body A，重新生成一个 Body A'，只要符号身份保持稳定，Body C 里的引用就依然成立。
-
-这也是独立替换能够实现的基础。
-
-### 7. 是不是所有 Region 都应该独立成 Body？
-
-不需要。
-
-例如：
-
-```jiang
-Int foo(Int a) {
-    if a > 0 {
-        return a;
-    }
-    return -a;
-}
-```
-
-这里的 `if` 可以直接使用普通 Region，和 `foo` 共享同一个 Body。
-
-| 结构 | 通常是否独立 Body |
-|---|---|
-| 文件 | 是 |
-| 普通函数 | 是 |
-| 闭包 | 可以 |
-| 泛型实例 | 可以 |
-| 编译期求值区域 | 可以 |
-| if 分支 | 否 |
-| while 循环 | 否 |
-| 普通表达式 | 否 |
-
-另外，独立 Body 也不意味着一定要独立调度。比如一个函数和它内部的闭包，可以各自拥有 Body，同时作为一个整体检查和发布。
-
----
-
-### 8. 总结
-
-现在可以把 Jiang 的架构分成几个概念来看。
-
-| 概念 | 解决的问题 |
-|---|---|
-| Operation | 表达计算 |
-| Region | 组织嵌套结构 |
-| Block | 表达控制流 |
-| Value | 表达数据流 |
-| Body | 隔离 IR 的存储和生命周期 |
-| Symbol | 跨 Body 引用 |
-| Pass | 分析和转换 IR |
-| Request | 决定何时计算、等待、复用和失效 |
-
-其中，**Body 提供独立处理的能力，Request 负责决定如何利用这种能力。**
-
-这也正是 Jiang 0.7 架构中非常核心的两个部分。
-
-下一课我们可以讲 **Request（请求）和统一请求调度器**，尤其是为什么有了 Pass 还需要 Request，以及编译器如何做到在检查一个函数的过程中，动态请求另一个文件、甚至另一个方言的计算结果。
+这就引出了下一课的 Request。
 
 ---
 
@@ -2476,7 +2215,7 @@ Request: CheckBody(main)
 **一个 Request 可以执行多个 Pass，一个 Pass 也可以发出多个 Request。**
 
 [流方言的 Pass](../../test/compiler/ir/framework/run/stream_pass.jiang#L31) 就是一个例子。
-宿主按独立 Body 认领[转换阶段](ir-framework.md#转换阶段的请求边界)，把 `RequestInput& ask` 传给回调。
+宿主按独立根认领[转换阶段](ir-framework.md#转换阶段的请求边界)，把 `RequestInput& ask` 传给回调。
 回调通过 `ask(key)` 查询时钟配置所选的实现。两个根可以共享查询结果，同时保留各自的提交条件。
 简单的局部 Rewrite 可以直接执行，每次改写无需单独发出请求。
 
@@ -2789,7 +2528,7 @@ CheckBody(main)         必要时重新检查
                       ▼
                  IR Framework
                ╱      │       ╲
-            Body    Context    Symbol
+          根操作   Context    Symbol
               │
          Operation
               │
@@ -3078,7 +2817,7 @@ CheckBody(first)
 2. 重新确定 `first` 的签名。
 3. 发现新旧签名在语义上等价。
 4. 复核其他依赖仍然有效。
-5. 保留原来已经检查好的 Body，更新它的依赖记录。
+5. 保留原来已经检查好的根操作，更新它的依赖记录。
 
 这个过程可以称为**复核（Revalidation）**。
 
@@ -4734,9 +4473,9 @@ saved ──► 环境里保存的副本   10
 
 ### 3. Jiang 怎么把捕获变成 IR？
 
-还记得第七课的独立 Body 吗？闭包的函数体有自己的 Body，不能直接拿外层 Body 的 SSA Value 来用。
+还记得第七课的独立根吗？闭包的函数体有独立的根，不能直接拿外层函数的 SSA Value 来用。
 
-那两个 Body 怎么传递数据？
+那两个根操作怎么传递数据？
 
 我们把刚才的 `read` 拆开。下面是教学伪代码。
 

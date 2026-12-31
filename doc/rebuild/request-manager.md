@@ -110,7 +110,7 @@ IR Context
 | [ir/request/runtime.jiang](../../src/compiler/ir/request/runtime.jiang#L131) | 请求键与结果的配对、认领、生产轮次、等待、订阅和回滚 | 查询、提交和编辑时 |
 | [ir/request/inputs.jiang](../../src/compiler/ir/request/inputs.jiang) | 外部输入键、取值和复读所需的路径与摘要 | 读取、复核与交付时 |
 | [ir/graph.jiang](../../src/compiler/ir/graph.jiang#L17) | 单结果节点、有序操作数和反向使用链 | 首次连边时分配节点，撤回时查找使用者 |
-| [ir/request/dialect.jiang](../../src/compiler/ir/request/dialect.jiang) | `request.graph`、`request.node` 和 `!request.token` 的含义与验证规则 | 显式投影时使用，普通请求不构造这份 Body |
+| [ir/request/dialect.jiang](../../src/compiler/ir/request/dialect.jiang) | `request.graph`、`request.node` 和 `!request.token` 的含义与验证规则 | 显式投影时使用，普通请求不构造这棵操作树 |
 | [records.jiang](../../src/compiler/ir/request/records.jiang) 和 [restore.jiang](../../src/compiler/ir/request/restore.jiang) | 导出已发布结果及其直接输入，复核宿主重绑的请求 | 保存和恢复请求证据时 |
 | [archive.jiang](../../src/compiler/ir/request/archive.jiang) | 方言绑定、稳定输入定位、可选结果和文件记录索引 | 静态宿主启用跨进程恢复时 |
 
@@ -157,7 +157,7 @@ jiangc --dump-requests test/rebuild/run/const_param_relay.jiang
   零操作数表示当前没有登记直接输入，不能据此推断请求是外部输入，也不能证明结果可跨进程复用。
 - [published](../../src/compiler/ir/request/runtime.jiang#L927) 在一次加锁中枚举 `entries` 的就绪条目，
   连同从未分配节点的条目一起取出，按顺序复制直接输入键。提交中、已撤回和正在复核的旧值都不输出。
-- [project](../../src/compiler/ir/request/dialect.jiang) 在锁外建立临时 Body，先登记节点再连边。
+- [project](../../src/compiler/ir/request/dialect.jiang) 在锁外建立临时根操作，先登记节点再连边。
   方言检查属性归属、数量与 token 类型，通用验证器检查图结构和重复键。改动副本不会改变原请求。
 
 图反映取样时已发布的依赖。后续编辑可能使这些记录失效。调试副本不参与后续调度，也不提供发布凭据。
@@ -286,7 +286,7 @@ Signature(add)
 | 验证旧结果能否复用 | 取生产者的键，在请求表中核对版本或重新请求 |
 | 撤回失效结果 | 沿使用链求闭包，立即关闭读取，给可复核的间接使用者保留旧边 |
 
-Graph 和 Body 各自拥有一份 [UseDef](../../src/compiler/ir/use_def.jiang)，
+Graph 和操作树各自拥有一份 [UseDef](../../src/compiler/ir/use_def.jiang)，
 共享维护双向关系的实现。每条边记录输入值、使用者和前后使用边，删除时无需扫描该值的其他使用者。
 请求表只在锁内使用图句柄，`read_inputs` 和 `related` 返回版本凭据或键。
 
@@ -304,7 +304,7 @@ Graph 和 Body 各自拥有一份 [UseDef](../../src/compiler/ir/use_def.jiang)�
 | 撤回 | 直接修改项和不可复核的结果断开输入。可复核项先进入 pending，更新结束后转为 dirty。仍在写入的请求要等写入者退出 |
 | 回收 | 条目移除且已无输入与用户时，将空槽交还给图。下次分配覆盖旧键，外部仍用管理器身份、请求键和生产轮次核对版本 |
 
-[Body.erase](../../src/compiler/ir/body.jiang#L362) 会压紧整张表并更换 Body 身份。在线更新用原位改写和空槽复用，不能让操作、值或使用边的下标逃出临界区。这样可以避免增删请求时重排整张图，代价是需要为峰值节点数保留空间。
+[Operation.erase](../../src/compiler/ir/operation.jiang#L369) 会压紧整张表并更换根操作身份。在线更新用原位改写和空槽复用，不能让操作、值或使用边的下标逃出临界区。这样可以避免增删请求时重排整张图，代价是需要为峰值节点数保留空间。
 
 因此，运行中的 Graph 可以包含转储中看不到的使用者。等待关系按生产轮次判环，计算中的临时读取由生产者私有。
 
@@ -398,7 +398,7 @@ return .ready(value);
 这是按需复读，不能冻结整个文件系统。直接读请求表只检查会话版本，跨轮沿用已有根时先调用 `refresh_inputs`。
 
 例如选择器从 A 切换到等值的 B，选择规则更新直接读取，下游可以继续复用。
-下次检查沿 B 的依赖复读，不再访问 A。读取本次独占的 Body、局部变量或 SSA 边无需逐项发请求。
+下次检查沿 B 的依赖复读，不再访问 A。读取本次独占的根操作、局部变量或 SSA 边无需逐项发请求。
 [转换阶段](ir-framework.md#转换阶段的请求边界)与注册规则共用这套读取和提交检查。原生回调可以绕开 `ask`，
 无法证明输入完整时须[限制复用](incremental.md#含插件的构建如何复用)。
 
@@ -659,7 +659,7 @@ Jiang 已支持部分定义的语义复核、按组恢复元数据和[已登记�
 | 消费者 | 怎样取得本轮输入 | 通过后能复用什么 |
 |---|---|---|
 | [已登记方言](../../src/compiler/ir/request/restore.jiang#L59) | 按旧顺序重绑输入键，逐项调用本次尝试的 `ask` | 核对重绑值的结果摘要，凭本轮读取提交 |
-| [Body 转换阶段](../../src/compiler/jiang/conversion/summary.jiang#L279) | 已通过 `ask` 取得有序读取，用 [expected_result](../../src/compiler/ir/request/restore.jiang#L45) 直接核对 | 取得预期摘要，宿主仍需验证实际正文或执行阶段 |
+| [正文转换阶段](../../src/compiler/jiang/conversion/summary.jiang#L279) | 已通过 `ask` 取得有序读取，用 [expected_result](../../src/compiler/ir/request/restore.jiang#L45) 直接核对 | 取得预期摘要，宿主仍需验证实际正文或执行阶段 |
 | [普通名字查找](../../src/compiler/jiang/sema/cache.jiang#L873) | 用当前作用域和拼写取回声明表中的绑定，重新计算名字事实 | 支持复用调用者的检查结论。模板需要重新发布时另外取得当前读取凭据 |
 
 **名字查询只反映被读到的那一层作用域。** [正常查找](../../src/compiler/jiang/sema/resolution/symbols.jiang#L1699)
@@ -709,7 +709,7 @@ diff <(sort build/before.requests) <(sort build/after.requests)
 由 [Jiang](../../src/compiler/jiang/records.jiang) 在锁外核对声明、正文、证明和源码版本。
 例如计算别名的临时正文可能已经移交，导出时沿反向使用链排除该项和依赖它的结果。
 不支持的插件、重复稳定键、缺失输入或[整批复核](../../src/compiler/ir/request/runtime.jiang#L944)失败会阻止交付。
-整个过程不构造调试 Body。
+整个过程不构造调试根操作。
 
 组检查的成功标记只说明本轮通过。恢复时还须复核完整输入和宿主拥有的结果，不能仅凭标记相等复用。
 当前清单额外记录签名引用和闭合标量值，其他结果仍需要宿主补齐可验证的数据。
@@ -845,7 +845,7 @@ cache.archive = archive;
 模板自身的语法、签名和读取，再以有序的具体类型或带类型常量重绑每次应用。只有两端均通过才跳过调用方。
 跨模板转发按依赖顺序复核。聚合实参需核对布局，协议实现由调用模块的选择逻辑重新确定。
 新实例沿原有任务队列请求正文。若定义记录含有可用的[模板 JIR](../../src/compiler/jiang/sema/generics/template.jiang)，
-加载时检查本轮读取凭据并重新绑定调用，由[通用 IR 层](ir-framework.md#body-的跨会话表示)恢复正文，
+加载时检查本轮读取凭据并重新绑定调用，由[通用 IR 层](ir-framework.md#操作树的跨会话表示)恢复正文，
 再交由现有所有权和实例约束检查路径提交。缺失或失效时从源码重建。
 请求记录保存依赖证据，宿主选择是否保存正文。只有证明时可以跳过重复检查，无法据此生成新实例。
 
@@ -910,7 +910,7 @@ cache.archive = archive;
 - [驱动](../../src/compiler/driver/cli.jiang#L284)把旧清单的 `stages` 交给转换路径，按当前定义、规则和输入复核 Core、引用及文件对象。
 - [请求节](../../src/compiler/jiang/records.jiang#L151)保留稳定键、名称、有序证据摘要和签名附带的检查摘要。
   导出成功参与整组复用资格判定。旧请求节用于[交付对照](../../src/compiler/backend/manifest.jiang#L339)及[重新链接时转录](../../src/compiler/backend/manifest.jiang#L280)。
-  显式转储才会[投影成请求方言 Body](../../src/compiler/jiang/compile.jiang#L59)。
+  显式转储才会[投影成请求方言根操作](../../src/compiler/jiang/compile.jiang#L59)。
 
 **导出资格与对照明细分开。** `records.collect` 检查生产者、重复稳定键、读取闭合和证明覆盖，
 并在交付前核对整批版本。导出与常量恢复共用[已发布正文摘要](../../src/compiler/jiang/stable.jiang#L475)，
@@ -928,7 +928,7 @@ cache.archive = archive;
 
 ## 附录　Attribute 驻留在哪里？
 
-**Attribute 驻留在 IR Context 持有的 Interner 中。** 同一个 Context 内的所有 Body、Operation、方言和 RequestManager 共享这张驻留表。
+**Attribute 驻留在 IR Context 持有的 Interner 中。** 同一个 Context 内的所有操作、方言和 RequestManager 共享这张驻留表。
 
 ### 1. 存储结构
 
