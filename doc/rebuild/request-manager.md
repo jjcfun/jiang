@@ -116,7 +116,7 @@ IR Context
 | [ir/request/runtime.jiang](../../src/compiler/ir/request/runtime.jiang#L134) | 请求键与结果的配对、认领、生产轮次、等待、订阅和回滚 | 查询、提交和编辑时 |
 | [ir/request/inputs.jiang](../../src/compiler/ir/request/inputs.jiang) | 外部输入键、取值和复读所需的路径与摘要 | 读取、复核与交付时 |
 | [ir/request/dialect.jiang](../../src/compiler/ir/request/dialect.jiang) | `request.graph`、`request.node` 和 `!request.token` 的含义与验证规则 | 提交、撤回、改写与打印都使用这棵操作树 |
-| [records.jiang](../../src/compiler/ir/request/records.jiang) 和 [restore.jiang](../../src/compiler/ir/request/restore.jiang) | 导出已发布结果及其直接输入，复核宿主重绑的请求 | 保存和恢复请求证据时 |
+| [records.jiang](../../src/compiler/ir/request/records.jiang) 和 [archive.jiang](../../src/compiler/ir/request/archive.jiang) | 导出已发布结果及其直接输入，复核宿主重绑的请求 | 保存和恢复请求证据时 |
 | [archive.jiang](../../src/compiler/ir/request/archive.jiang) | 方言绑定、稳定输入定位、可选结果和文件记录索引 | 静态宿主启用跨进程恢复时 |
 
 `request` 是 IR 内建方言。运行时与方言同在 `ir/request/`，由 `Context` 持有请求表。
@@ -124,7 +124,7 @@ IR Context
 
 导入 `ir` 后，运行时类型沿用 `ir.RequestManager`、`ir.RequestProduction` 和 `ir.RequestInput`。
 [方言入口](../../src/compiler/ir/request.jiang)提供 `ir.request.export_records`
-和 `ir.request.restore` 等操作。[公共方言入口](../../src/compiler/dialect.jiang)的 `dialect.request`
+和 `ir.request.Archive` 等接口。[公共方言入口](../../src/compiler/dialect.jiang)的 `dialect.request`
 指向同一命名空间。原先单独导入 `dialect/request` 目录的调用方改用 `ir.request`。
 
 ## 3. Request 是如何表示的
@@ -640,7 +640,7 @@ RequestManager 在建立等待关系之前检测环，发现问题后返回 `.cy
 Jiang 已支持部分定义的语义复核、按组恢复元数据和[已登记的方言请求](#恢复已登记的方言请求)。
 原生构建可按[清单](incremental.md#构建清单如何对照)复用完整输出和有序对象。
 [内建转换](incremental.md#运行时引用与请求依赖)已通过本轮 `ask` 取得直接读取时，可调用
-[`expected_result`](../../src/compiler/ir/request/restore.jiang) 核对证据校验和、键、规则及有序输入。
+[`expected_result`](../../src/compiler/ir/request/records.jiang) 核对证据校验和、键、规则及有序输入。
 返回的摘要供宿主验证重绑后的结果，不能代替本轮生产的提交。
 属性句柄、图槽号、`Attempt` 和 `Observation` 只在原 Context 中有效。
 
@@ -652,8 +652,8 @@ Jiang 已支持部分定义的语义复核、按组恢复元数据和[已登记�
 
 | 消费者 | 怎样取得本轮输入 | 通过后能复用什么 |
 |---|---|---|
-| [已登记方言](../../src/compiler/ir/request/restore.jiang#L59) | 按旧顺序重绑输入键，逐项调用本次尝试的 `ask` | 核对重绑值的结果摘要，凭本轮读取提交 |
-| [正文转换阶段](../../src/compiler/jiang/conversion/summary.jiang#L279) | 已通过 `ask` 取得有序读取，用 [expected_result](../../src/compiler/ir/request/restore.jiang#L45) 直接核对 | 取得预期摘要，宿主仍需验证实际正文或执行阶段 |
+| [已登记方言](../../src/compiler/ir/request/archive.jiang) | 按旧顺序重绑输入键，逐项调用本次尝试的 `ask` | 核对重绑值的结果摘要，凭本轮读取提交 |
+| [正文转换阶段](../../src/compiler/jiang/conversion/summary.jiang#L279) | 已通过 `ask` 取得有序读取，用 [expected_result](../../src/compiler/ir/request/records.jiang) 直接核对 | 取得预期摘要，宿主仍需验证实际正文或执行阶段 |
 | [普通名字查找](../../src/compiler/jiang/sema/cache.jiang#L873) | 用当前作用域和拼写取回声明表中的绑定，重新计算名字事实 | 支持复用调用者的检查结论。模板需要重新发布时另外取得当前读取凭据 |
 
 **名字查询只反映被读到的那一层作用域。** [正常查找](../../src/compiler/jiang/sema/resolution/symbols.jiang#L1699)
@@ -702,7 +702,7 @@ diff <(sort build/before.requests) <(sort build/after.requests)
 [request 方言](../../src/compiler/ir/request/records.jiang)按输入键回查同一批次中的生产者，
 由 [Jiang](../../src/compiler/jiang/records.jiang) 在锁外核对声明、正文、证明和源码版本。
 例如计算别名的临时正文可能已经移交，导出时沿反向使用链排除该项和依赖它的结果。
-不支持的插件、重复稳定键、缺失输入或[整批复核](../../src/compiler/ir/request/runtime.jiang#L1167)失败会阻止交付。
+使用了不透明语法回调、重复稳定键、缺失输入或[整批复核](../../src/compiler/ir/request/runtime.jiang#L1167)失败会阻止交付。
 整个过程不构造调试根操作。
 
 组检查的成功标记只说明本轮通过。恢复时还须复核完整输入和宿主拥有的结果，不能仅凭标记相等复用。
@@ -721,16 +721,15 @@ diff <(sort build/before.requests) <(sort build/after.requests)
 ### 在新会话发布
 
 [export_records](../../src/compiler/ir/request/records.jiang) 把同一批就绪结果交给文本转储或宿主。
-宿主可以用 [evidence](../../src/compiler/ir/request/restore.jiang) 编码一项请求的版本、键、规则、
-结果及有序输入指纹，末尾附 BLAKE3 校验和。整批导出成功后才可发布。宿主另外保存可重绑的值或产物引用。
-调试文本没有这些数据，不能用作恢复来源。
+已经取得直接读取的阶段可用 [evidence](../../src/compiler/ir/request/records.jiang) 保存 65 字节的比较证据。
+其中包含版本、预期结果摘要和覆盖键、规则、结果、有序输入键值的 BLAKE3 摘要。实际值或产物引用由宿主提供。
+比较证据和调试文本都无法重建依赖。需要重新请求输入的方言使用 [Archive](../../src/compiler/ir/request/archive.jiang)。
 
-1. 调用 [resolve](../../src/compiler/ir/request/runtime.jiang#L862) 时可借入 `RequestRestore`。
+1. 调用 [resolve](../../src/compiler/ir/request/runtime.jiang) 时可借入 `RequestRestore`。
    注册规则首次认领空项后才查找候选。已就绪的请求直接交付，待复核的请求沿当前图验证。
-2. 宿主在新 Context 中解码结果，调用 [request.restore](../../src/compiler/ir/request/restore.jiang)。
-   `prove` 依据[当前身份](incremental.md#让两个进程认出同一个定义)、规则和实际结果重新计算指纹。
-   只有版本号、成功标志、缺失的外部产物或不完整的证明时必须拒绝。
-3. `bind` 依次定位旧输入，`ask` 取得当前结果和凭据。子项可以先重算，交付的事实相同即可继续。
+2. `Archive.restore` 核对本轮保存策略、提供者、规则与分片校验和。
+   [Reader.root](../../src/compiler/ir/serialization.jiang) 在当前 Context 重绑并验证区域，归档再核对目标键和边界。
+3. 沿目标节点的有序操作数调用 `ask`，核对本轮结果摘要。子项重算等值时允许继续。
    缺项、损坏、无法重绑或事实变化时丢弃试读，执行原规则。实际求值失败仍向调用者报告。
 4. 命中和重算共用[同一次提交](../../src/compiler/ir/request/runtime.jiang#L1439)。锁内复核生产资格与本轮全部读取，
    建立使用链并签发新凭据。复核期间撤回再等值重发的输入也会使提交失败。
@@ -756,11 +755,12 @@ cache.archive = archive;
 | 提供者实现摘要和规则版本 | 任一变化时重新运行本项。消费者只核对它本轮返回的结果 |
 | `bind_symbol` 的稳定摘要 | 将参数中的符号一对一绑定到当前 Context。宿主必须包含足以区分包和主体的信息 |
 | `bind_type` 和 `bind_attribute` | 按当前静态包装器重建参数。动态类别沿用通用 IR 编码 |
-| `payload` | 默认保存结果属性。设为 `false` 时只有证据，实际请求该值时重新执行 |
+| `payload` | 默认保存结果属性。设为 `false` 时仅在消费者的输入中保留摘要，实际请求该值时重新执行 |
 
 [语义任务](../../src/compiler/jiang/sema/tasks.jiang)按附加要求所属的正文或布局收集根凭据。
-每个源文件沿已提交的直接读取导出可绑定的请求，文件内按键去重。每行包含提供者摘要、单项证据、
-可选结果和有序的输入定位信息。外部叶子保存键和结果指纹，本轮由运行时取值。
+每个源文件沿已提交的直接读取导出可绑定的请求，文件内按键去重。每个分片用 [IR 序列化](../../src/compiler/ir/serialization.jiang)
+保存一个 `request.graph`。首节点携带键和结果，操作数引用直接读取的边界节点。多次读取同一键时保留操作数顺序。
+边界节点只保存结构化键与结果摘要，外部输入由运行时重新取值。外层保留版本、长度、定位和策略摘要及校验和。
 宿主应避免把敏感数据放进持久化的键或结果。带会话版本的 `.provider`、未绑定的符号和不支持的类型均不能作为稳定事实。
 
 载入时只建索引。首次请求才逐项解码，沿原读取顺序调用 `ask`。选择器变化时停止验证旧分支，

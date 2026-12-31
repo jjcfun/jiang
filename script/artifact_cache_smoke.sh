@@ -4597,6 +4597,24 @@ JIANG
     cmp "$output" "$dir/before"
     cmp "$image" "$dir/saved"
   }
+  # 只声明语言映射时，未调用的实现不应阻止热交付。即使实现损坏也无需加载。
+  (
+    input="$dir/run/plain"
+    cache="$dir/plain-cache"
+    output="$dir/plain-app"
+    mkdir -p "$input"
+    cp "$dir/run/language_aliases/package.jiang" "$input/package.jiang"
+    printf 'Int main() { 17 }\n' >"$input/main.jiang"
+    build_language plain-cold
+    expect_exit "$output" 17
+    cp "$helper" "$dir/plain-policy"
+    printf 'public Int invalid(\n' >"$helper"
+    build_language plain-warm
+    require_stat_eq "$log" artifact_output_hit 1
+    require_stat_eq "$log" artifact_frontend_count 0
+    expect_exit "$output" 17
+    cp "$dir/plain-policy" "$helper"
+  )
   check_language cold 42
   check_language warm 42
   require_stat_ge "$log" artifact_check_hit 1

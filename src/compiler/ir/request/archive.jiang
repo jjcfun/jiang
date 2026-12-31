@@ -5,8 +5,8 @@
 alias s = import "../schema.jiang";
 alias codec = import "../serialization.jiang";
 alias inputs = import "./inputs.jiang";
-alias records = import "./records.jiang";
-alias proof = import "./restore.jiang";
+alias graph = import "./dialect.jiang";
+alias ir = import "../operation.jiang";
 alias runtime = import "./runtime.jiang";
 alias fields = import "../../support/fields.jiang";
 alias digest = import "../../support/blake3.jiang";
@@ -16,19 +16,20 @@ alias Hash = fields.Hash;
 alias Fields = fields.Fields;
 
 struct Policy: Copyable {
-    Hash provider;
-    Int rule;
+    Hash version;
     Bool payload;
 }
 
 public struct Archive: Movable {
+    Int context;
     codec.Bindings bindings! = codec.Bindings();
     map.WyHashMap<Int, Policy> policies! = map.WyHashMap<Int, Policy>();
     list.ArrayList<list.ArrayList<UInt8>> blocks! = list.ArrayList<list.ArrayList<UInt8>>();
     map.WyHashMap<Hash, (Int block, Int offset)> index! = map.WyHashMap<Hash, (Int, Int)>();
 
     public init(self, s.Context& ctx) {
-        _ bound = self.bindings.bind(ctx.dialect(0, "request"), "ir.request", 1);
+        self.context = ctx.identity;
+        _ bound = self.bindings.bind(graph.dialect(ctx), "ir.request", 2);
         _ external = self.bindings.bind_attribute<inputs.External>(ctx);
         assert(bound && external);
     }
@@ -39,7 +40,10 @@ public struct Archive: Movable {
         Bool payload = true
     ) {
         if (rule < 0 || !self.bindings.bind(dialect, stable, format)) { return false; }
-        self.policies.set(dialect.index, Policy(provider = provider, rule = rule, payload = payload));
+        _ version! = Fields();
+        version.add(provider);
+        version.number(UInt64(rule));
+        self.policies.set(dialect.index, Policy(version = version.finish(), payload = payload));
         return true;
     }
 
@@ -53,71 +57,84 @@ public struct Archive: Movable {
     @where(T: s.TypeWrapper)
     public Bool bind_type<T>(Self&! self, s.Context& ctx) { return self.bindings.bind_type<T>(ctx); }
 
-    /// 索引只定位行，等宿主真正请求时再重绑。模块外层已校验文件身份和完整内容。
+    /// 按长度跳过未请求的分片。只建稳定键索引，校验和重绑推迟到首次 ask。
     public Void load(Self&! self, list.ArrayList<UInt8> data) {
         _ bytes = data.slice();
-        if (bytes.length < 1 || bytes[0] != 1) { return; }
+        if (bytes.length < 1 || bytes[0] != 2) { return; }
         Int cursor! = 1;
         _ block = self.blocks.len();
         while cursor < bytes.length {
             _ start = cursor;
-            guard fields.take(bytes, cursor$.mut_ref()) is .some(row) && row.length >= 40 else { break; }
-            Int pos! = 32;
-            guard fields.take(row, pos$.mut_ref()) is .some(evidence) && evidence.length >= 105 else { continue; }
-            _ id = fields.hash_at(evidence, 1);
-            if (!self.index.has(id)) { self.index.set(id, (block, start)); }
+            guard fields.take(bytes, cursor$.mut_ref()) is .some(part) else { break; }
+            if (part.length <= 96) { continue; }
+            self.index.get_or_insert(fields.hash_at(part, 0), (block, start));
         }
         self.blocks.add(data);
     }
 
     s.Location origin() { return s.Location(source = null, start = 0, length = 0); }
 
-    Fields? encode(self, s.Context& ctx, s.Attribute attr) {
+    Hash? fingerprint(self, s.Context& ctx, s.Attribute attr) {
         _ writer! = codec.Writer(ctx = ctx, bindings = self.bindings$.ref(), origin = Self.origin());
         if (!writer.parameter(.attribute(attr))) { return null; }
-        return writer.out$.move();
+        return writer.out.finish();
     }
 
-    s.Attribute? decode(self, s.Context& ctx, UInt8[]& bytes) {
-        _ reader! = codec.Reader(ctx = ctx, bindings = self.bindings$.ref(), origin = Self.origin(), bytes = bytes);
-        guard reader.parameter() is .some(.attribute(attr)) && reader.done() else { return null; }
-        return attr;
+    // 分片外的输入保留结构化键和事实摘要。文件内容、环境值等只在本轮重新读取。
+    s.Attribute? stamp(self, s.Context& ctx, s.Attribute value) {
+        guard self.fingerprint(ctx, value) is .some(hash) else { return null; }
+        s.Parameter[4] args = [.bits(hash.a), .bits(hash.b), .bits(hash.c), .bits(hash.d)];
+        return ctx.attribute(graph.dialect(ctx), "digest", args[..]);
     }
 
-    records.Record? fact(self, s.Context& ctx, s.Attribute key, s.Attribute value, Fields&!? keys = null) {
-        guard self.encode(ctx, key) is .some(locator) && self.encode(ctx, value) is .some(result)
-            else { return null; }
-        Int rule! = 0;
-        if self.policies.get(ctx.dialect_of(key).index) is .some(policy) { rule = policy.rule; }
-        else if (!inputs.replayable(ctx, key)) { return null; }
-        if keys$.move() is .some(out) { out.text(locator.slice()); }
-        return records.Record(key = locator.finish(), rule = rule, result = result.finish());
+    Bool readable(self, s.Context& ctx, s.Attribute key) {
+        return self.policies.has(ctx.dialect_of(key).index) || inputs.replayable(ctx, key);
     }
 
-    /// 提供者和规则版本只约束当前生产者。子项重算等值时，上层仍可沿新读取边发布。
-    public async s.Attribute? restore(self, s.Context& ctx, s.Attribute key, runtime.Ask& ask) {
-        guard self.policies.get(ctx.dialect_of(key).index) is .some(policy) && policy.payload
-            && self.encode(ctx, key) is .some(locator) && self.index.get(locator.finish()) is .some(item)
-            else { return null; }
+    /// 首个节点是本次请求。其他节点是分片边界，不能把它们的摘要发布成实际值。
+    ir.Operation? candidate(self, s.Context& ctx, s.Attribute key) {
+        guard ctx.identity == self.context && ctx.interner().owns(key)
+            && self.policies.get(ctx.dialect_of(key).index) is .some(policy) && policy.payload
+            && self.fingerprint(ctx, key) is .some(id) && self.index.get(id) is .some(item) else { return null; }
         (_ block, _ start) = item$.get();
         Int offset! = start;
-        _ bytes = self.blocks.ref_at(block).slice();
-        Int pos! = 32;
-        guard fields.take(bytes, offset$.mut_ref()) is .some(row) && row.length >= 40
-            && fields.hash_at(row, 0) == policy.provider && fields.take(row, pos$.mut_ref()) is .some(evidence)
-            && fields.take(row, pos$.mut_ref()) is .some(payload) && payload.length != 0
-            && self.decode(ctx, payload) is .some(value) else { return null; }
-        _ answer = proof.restore(ctx, key, value, evidence, ask, { [ref self, ctx, row, ref! pos] id =>
-            guard fields.take(row, pos) is .some(encoded) && digest.blake3_hash(encoded) == id
-                else { return null; }
-            return self.decode(ctx, encoded);
-        }, { [ref self, ctx] subject, result => self.fact(ctx, subject, result) });
-        if (pos != row.length) { return null; }
-        return answer;
+        guard fields.take(self.blocks.ref_at(block).slice(), offset$.mut_ref()) is .some(part)
+            && fields.hash_at(part, 32) == policy.version else { return null; }
+        _ end = part.length - 32;
+        if (digest.blake3_hash(part[..end]) != fields.hash_at(part, end)) { return null; }
+        _ reader! = codec.Reader(ctx = ctx, bindings = self.bindings$.ref(), origin = Self.origin(),
+            bytes = part[64..end]);
+        guard reader.root() is .some(body) && reader.done()
+            && body.name() == ctx.lookup_operation(graph.dialect(ctx), "graph")
+            && body.children().empty() && body.block_count() == 1 && body.argument_count(body.block(0)) == 0
+            && body.operation_count() >= 2 else { return null; }
+        _ node = graph.node(ctx);
+        _ target = body.operation(1);
+        if (body.name(target) != node || body.attrs(target)[0] != key) { return null; }
+        for Int i in 2..body.operation_count() {
+            _ op = body.operation(i);
+            if (body.name(op) != node || body.input_count(op) != 0 || body.first_use(body.result(op)) == null
+                || !self.readable(ctx, body.attrs(op)[0])) { return null; }
+        }
+        if (body.first_use(body.result(target)) != null) { return null; }
+        return body;
     }
 
-    /// 只导出当前文件实际到达的生产者。局部缺失的绑定不影响其余可恢复的请求。
-    public Fields save(self, s.Context& ctx, runtime.Observation[]& roots) {
+    /// 只比较当前执行交付的输入事实。子规则升级后重算等值，仍可沿用父结果。
+    public async s.Attribute? restore(self, s.Context& ctx, s.Attribute key, runtime.Ask& ask) {
+        guard self.candidate(ctx, key) is .some(body) else { return null; }
+        _ target = body.operation(1);
+        for Int i in 0..body.input_count(target) {
+            guard body.definition(body.input(target, i)) is .result(source, _) else { return null; }
+            _ attrs = body.attrs(source);
+            guard ask(attrs[0]) is .ready(value) && self.stamp(ctx, value) == attrs[1] else { return null; }
+        }
+        return body.attrs(target)[1];
+    }
+
+    /// 按文件根的实际读取取出分片。单项不能编码时仍可独立保存其余生产者。
+    public Fields? save(self, s.Context& ctx, runtime.Observation[]& roots) {
+        if (ctx.identity != self.context) { return null; }
         _ out! = Fields();
         _ seen! = map.WyHashMap<s.Attribute, Bool>();
         _ work! = list.ArrayList<runtime.Observation>();
@@ -126,36 +143,50 @@ public struct Archive: Movable {
         while !work.empty() {
             _ read = work.remove_last();
             _ key = read.key();
+            if (!ctx.interner().owns(key)) { return null; }
             if (seen.has(key)) { continue; }
             seen.set(key, true);
-            guard self.policies.get(ctx.dialect_of(key).index) is .some(policy)
-                && ctx.shared.read_inputs(read, reads$.mut_ref()) else { continue; }
+            guard self.policies.get(ctx.dialect_of(key).index) is .some(policy) else { continue; }
+            if (!ctx.shared.read_inputs(read, reads$.mut_ref())) { return null; }
             for child in reads.slice() { work.add(child); }
-            guard self.row(ctx, read, policy$.get(), reads.slice()) is .some(data) else { continue; }
-            if (out.slice().length == 0) { out.byte(1); }
+            // 只供对照的事实已经保存在消费者的输入节点中，无需再写一份不能恢复的分片。
+            guard policy.payload && self.fragment(ctx, read, policy.version, reads.slice()) is .some(data)
+                else { continue; }
+            if (out.slice().length == 0) { out.byte(2); }
             out.text(data.slice());
         }
+        for root in roots { if (!ctx.shared.verified(root)) { return null; } }
         return out;
     }
 
-    Fields? row(self, s.Context& ctx, runtime.Observation read, Policy policy, runtime.Observation[]& reads) {
-        guard self.encode(ctx, read.key()) is .some(key) && self.encode(ctx, read.value) is .some(value)
-            else { return null; }
-        _ entry = records.Record(key = key.finish(), rule = policy.rule, result = value.finish());
-        _ direct! = list.ArrayList<records.Record>();
-        _ locators! = Fields();
+    Fields? fragment(self, s.Context& ctx, runtime.Observation read, Hash version, runtime.Observation[]& reads) {
+        guard self.fingerprint(ctx, read.key()) is .some(id) else { return null; }
+        _ body! = graph.create(ctx);
+        _ block = body.block(0);
+        _ node = graph.node(ctx);
+        _ loc = Self.origin();
+        ir.Value[0] empty = [];
+        s.Attribute[2] attrs = [read.key(), read.value];
+        _ target = body.append(ctx, block, node, empty[..], loc, attrs[..]);
+        _ values! = list.ArrayList<ir.Value>(reads.length);
+        _ sources! = map.WyHashMap<s.Attribute, ir.Value>();
         for child in reads {
-            guard self.fact(ctx, child.key(), child.value, locators$.mut_ref()) is .some(input)
-                else { return null; }
-            direct.add(input);
+            _ key = child.key();
+            if sources.get(key) is .some(prior) { values.add(prior$.get()); continue; }
+            guard self.readable(ctx, key) && self.stamp(ctx, child.value) is .some(hash) else { return null; }
+            s.Attribute[2] pair = [key, hash];
+            _ source = body.append(ctx, block, node, empty[..], loc, pair[..]);
+            _ token = body.result(source);
+            sources.set(key, token);
+            values.add(token);
         }
-        _ evidence = proof.evidence(entry, direct.slice());
-        _ data! = Fields();
-        data.add(policy.provider);
-        data.text(evidence.slice());
-        if (policy.payload) { data.text(value.slice()); }
-        else { data.number(0); }
-        data.raw(locators.slice());
-        return data;
+        if (!body.set_inputs(target, values.slice())) { return null; }
+        _ writer! = codec.Writer(ctx = ctx, bindings = self.bindings$.ref(), origin = loc);
+        writer.out.add(id);
+        writer.out.add(version);
+        if (!writer.root(body$.ref())) { return null; }
+        _ sum = writer.out.finish();
+        writer.out.add(sum);
+        return writer.out$.move();
     }
 }
