@@ -381,7 +381,7 @@ Task 省略域时继承创建处的域。若当前域未知或任务使用动态
 |---|---|
 | 一次性独占工作区 | 直接使用 `passes.run(ctx, unit)`，回调通过 `ctx.ask` 查询，调用方负责处理失败。工作区不产生独立请求 |
 | 保留源正文和上一次输出 | [`run_stage`](../../src/compiler/ir/pass.jiang#L132) 在阶段开始时复制一次源正文。所有步骤验证通过且版本提交成功后，替换独占输出槽，再唤醒订阅者 |
-| 独占工作正文且要发布结果，或有前置决策 | 用 [`start`](../../src/compiler/ir/pass.jiang#L121) 认领，通过 `with_ask` 将同一个入口交给前置逻辑与 [`run`](../../src/compiler/ir/pass.jiang#L153)。宿主验证最终结果并提交，失败则丢弃工作正文 |
+| 独占工作正文且要发布结果，或有前置决策 | 用 [`start`](../../src/compiler/ir/pass.jiang#L121) 认领，前置逻辑通过 `stage.with_ask` 查询，再调用 [`passes.run(ctx, unit, stage)`](../../src/compiler/ir/pass.jiang#L155)。PassManager 将规则读取记到同一阶段。宿主验证最终结果并提交，失败则丢弃工作正文 |
 | 已有语义任务持有独立的认领和恢复位置 | `run_on` 只组织带状态的步骤和结构验证，依赖由原任务持有 |
 
 阶段开始时宿主传入三个确切版本，分别代表输入正文、目标配置和有序的规则实现。

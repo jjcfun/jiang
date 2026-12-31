@@ -21,7 +21,7 @@
 | 职责 | 共用的实现 | 复用边界 |
 |---|---|---|
 | 语义 | [成员重绑](../../src/compiler/jiang/sema/cache.jiang#L659)沿用正式声明查询、默认参数查询和协议实现检查 | 标签、推导或联合约束无法独立验证时，回到原求解器 |
-| 可达性 | 由同一个 [Program](../../src/compiler/jiang/conversion/reachability.jiang) 处理运行期根和引用 | 位置摘要命中时仍从当前 Core 读取目标并选择实例 |
+| 可达性 | 由同一个 [Program](../../src/compiler/jiang/conversion/program.jiang) 处理运行期根和引用 | 位置摘要命中时仍从当前 Core 读取目标并选择实例 |
 | 文件对象 | 正式分组后核对当前成员与发射输入，生成 LLVM 后还可按内容查找 | 后端校验对象和链接输入 |
 | 持久化 | [请求导出](request-manager.md#导出成功结果)独立验证整批结果 | 保留恢复所需的阶段载荷。仅供对照的请求证据、符号与发射明细默认保存摘要 |
 
@@ -185,7 +185,7 @@ CLI 通过 `--artifact-cache-dir` 显式选择磁盘缓存目录。`--artifact-s
 | 输入和命令 | 实际读入的文件内容、缺失包边界、导入路径与目标、包入口和版本、已加载的语言实现、编译器与驱动、目标参数和已知环境变量 |
 | 请求 | [请求证据](../../src/compiler/ir/request/records.jiang)的摘要及签名附带的检查摘要。按键比较各项，保留项内读取顺序 |
 | 阶段 | [Core、协程计划、引用位置与 LLVM](#运行时引用与请求依赖)分别按定义与阶段定位。可恢复的 Core 附带 JIR，LLVM 对照证据默认折叠为摘要，动态读取标记单列 |
-| 发射 | [常量绑定](../../src/compiler/jiang/comptime/evaluations.jiang)、特化选择、[扫描](../../src/compiler/jiang/conversion/reachability.jiang)采用的调用与取址、单元成员、符号拼写、类型标记归属和 LLVM 摘要 |
+| 发射 | [常量绑定](../../src/compiler/jiang/comptime/evaluations.jiang)、特化选择、[扫描](../../src/compiler/jiang/conversion/program.jiang)采用的调用与取址、单元成员、符号拼写、类型标记归属和 LLVM 摘要 |
 | 对象和链接 | 按链接次序保存每个对象的查找键及内容摘要，另存实际链接参数、显式文件内容和最终产物摘要。临时路径不参与比较 |
 
 [版本 3](../../src/compiler/backend/manifest.jiang)单列源码和路径探测、实际链接依赖及按定义索引的转换阶段。
@@ -565,7 +565,7 @@ Debug 和 Release 都[按定义来源文件分组](../../src/compiler/jiang/conv
 
 [文件可达性](../../src/compiler/jiang/sema/resolution/members.jiang#L591)沿导入图计算。
 [发射可达性](../../src/compiler/jiang/conversion/runtime.jiang#L65)由
-[Program](../../src/compiler/jiang/conversion/reachability.jiang#L37)管理工作队列、活跃定义和共享实例。
+[Program](../../src/compiler/jiang/conversion/program.jiang#L37)按首次引用登记共享实例和普通定义。运行期按同一顺序准备和扫描，每个定义只入队一次。
 [引用摘要](../../src/compiler/jiang/conversion/summary.jiang#L323)命中可省去逐操作搜索，
 仍须从当前 Core 读取目标。对象提前命中发生在队列闭合之后。
 
@@ -663,7 +663,7 @@ Debug 和 Release 都[按定义来源文件分组](../../src/compiler/jiang/conv
 反过来，编译期求值可能读取某个函数的正文，最终程序却只使用求值结果。
 因此不能直接遍历所有请求读取边来决定发射集合。
 
-还有一种区别是递归。`foo` 和 `bar` 可以相互调用，[可达队列](../../src/compiler/jiang/conversion/reachability.jiang#L77)
+还有一种区别是递归。`foo` 和 `bar` 可以相互调用，[发射队列](../../src/compiler/jiang/conversion/program.jiang#L77)
 只需将每个定义标记一次。如果计算两个结果时都必须等对方先交付，就形成了[等待环](../../src/compiler/ir/request/runtime.jiang#L360)。
 查询一个定义的直接引用时，只需要得到目标身份，无需等待目标的全部引用。
 
@@ -678,7 +678,7 @@ Debug 和 Release 都[按定义来源文件分组](../../src/compiler/jiang/conv
    有序规则和动态输入。命中后按当前槽位重绑 JIR，验证正文、根签名和结果摘要，仍须提交当前读取版本。
    缺少证明、无可用正文或检查失败时执行转换。涉及任务或协程计划的根仍走原有降级路径。
 2. **引用。** 对常量绑定后的正文，保留有引用的操作序号。空表也有效。摘要匹配时，
-   [扫描器](../../src/compiler/jiang/conversion/reachability.jiang)只访问这些位置，从当前操作读取目标。
+   [扫描器](../../src/compiler/jiang/conversion/program.jiang)只访问这些位置，从当前操作读取目标。
    命中时直接借用上轮的位置编码，未命中则扫描全部操作并收集位置。
    每轮从当前发射根重新入队，重选调用、取址、共享实例、静态初值和堆支持，
    包括隐式析构和合成入口。发生实例合并时，[保存两份摘要](../../src/compiler/jiang/conversion/summary.jiang#L352)。
@@ -761,7 +761,7 @@ Debug 和 Release 都[按定义来源文件分组](../../src/compiler/jiang/conv
 可执行程序和动态库各自按当前根决定成员，兼作公开接口的链接定义只入队一次。
 编辑一个链接实现只发射一个单元。仅更改被引用的链接名时，定义方和调用方都要重新发射。
 [同名外部声明](../../script/artifact_cache_smoke.sh#L1252)没有独立文件成员。
-[处理引用](../../src/compiler/jiang/conversion/reachability.jiang#L246)时按本轮链接符号找到提供方，记录仍指向实际调用或取址的声明。
+[处理引用](../../src/compiler/jiang/conversion/program.jiang#L246)时按本轮链接符号找到提供方，记录仍指向实际调用或取址的声明。
 移走本地实现要重算原文件与新文件的成员。只有外部声明时，引用单元按 ABI 发射所需声明。
 
 ### 交付前复核

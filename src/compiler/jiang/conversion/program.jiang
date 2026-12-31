@@ -1,5 +1,5 @@
 #doc(module)
-    从入口和静态存储请求运行期定义。每个可达定义转成公共方言后才检查它的直接调用和函数取址。
+    编译期求值与运行期发射共用的定义和实例。发射按首次引用去重，调用和取址从当前 Core 操作读取。
 #end
 
 import ir;
@@ -45,12 +45,12 @@ public struct Program: Movable {
     map.WyHashMap<Int, parametric.Sharing> groups! = map.WyHashMap<Int, parametric.Sharing>();
     list.ArrayList<jiang.specialization.Plan> plans! = list.ArrayList<jiang.specialization.Plan>();
     list.ArrayList<ir.Operation> bodies! = list.ArrayList<ir.Operation>();
-    public list.ArrayList<Bool> live! = list.ArrayList<Bool>();
     public Bool uses_heap! = false;
     public Bool rewritten! = false;
     map.WyHashMap<Int, Int> definitions! = map.WyHashMap<Int, Int>();
-    list.ArrayList<Int> pending! = list.ArrayList<Int>();
-    Int cursor! = 0;
+    // 只在首次排入发射顺序时扩展。求值独占的实例不登记成员或依赖边。
+    list.ArrayList<Bool> queued! = list.ArrayList<Bool>();
+    list.ArrayList<Int> order! = list.ArrayList<Int>();
     public list.ArrayList<mem.Global> globals! = list.ArrayList<mem.Global>();
     map.WyHashMap<Int, Bool> requested! = map.WyHashMap<Int, Bool>();
 
@@ -74,17 +74,19 @@ public struct Program: Movable {
         self.bodies.add(body);
     }
 
-    Void mark(list.ArrayList<Bool>&! live, list.ArrayList<Int>&! pending, Int index) {
-        if (live.get(index)) { return; }
-        live.set(index, true);
-        pending.add(index);
+    Void enqueue(Self&! self, Int index) {
+        while self.queued.len() <= index { self.queued.add(false); }
+        if (self.queued.get(index)) { return; }
+        self.queued.set(index, true);
+        self.order.add(index);
     }
+
+    public Int[]& emission_order(self) { return self.order.slice(); }
 
     @life(self.a: source.a)
     Void register(Self&! self, ir.Context& ctx, ir.Attribute? signature, Source source) {
         _ index = self.sources.len();
         self.sources.add(source);
-        self.live.add(false);
         if signature is .some(attr) {
             self.definitions.set(func.symbol(ctx, attr)$.some().index, index);
             guard func.linkage(ctx, attr) is .some(link) else { return; }
@@ -93,7 +95,7 @@ public struct Program: Movable {
             if (self.defer_links || self.library && platform_entry(ctx.symbol_name(link))) { return; }
         }
         // 静态存储和外部符号是独立的运行期根。
-        Self.mark(self.live$.mut_ref(), self.pending$.mut_ref(), index);
+        self.enqueue(index);
     }
 
     /// 无定义的普通原型只参与语义检查。外部函数随可达调用发射，多个模块共享同一链接声明。
@@ -108,7 +110,6 @@ public struct Program: Movable {
             else { return false; }
         self.definitions.set(link.index, self.sources.len());
         self.sources.add(source);
-        self.live.add(false);
         return true;
     }
 
@@ -137,10 +138,10 @@ public struct Program: Movable {
         jiang.specialization.Definition& definition, jiang.specialization.Plan plan!
     ) {
         _ share = plan.prepare_runtime(definition);
-        self.enqueue(ctx, signature, checked, share, plan);
+        self.add_plan(ctx, signature, checked, share, plan);
     }
 
-    Void enqueue(
+    Void add_plan(
         Self&! self, ir.Context& ctx, ir.Attribute signature, Int checked, Bool share, jiang.specialization.Plan plan
     ) {
         _ index = self.plans.len();
@@ -156,15 +157,13 @@ public struct Program: Movable {
     }
 
     public Void provide(Self&! self, ir.Symbol entry) {
-        if (!self.definitions.has(entry.index)) { return; }
+        guard self.definition_index(entry) is .some(index) else { return; }
         self.exposed.set(entry.index, true);
-        self.start(entry);
+        self.enqueue(index);
     }
 
     public Void start(Self&! self, ir.Symbol entry) {
-        if self.definitions.get(entry.index) is .some(index) {
-            Self.mark(self.live$.mut_ref(), self.pending$.mut_ref(), index$.get());
-        }
+        if self.definition_index(entry) is .some(index) { self.enqueue(index); }
     }
 
     public (Int checked, ir.Symbol symbol)? request(self, Int index) {
@@ -213,13 +212,13 @@ public struct Program: Movable {
     public list.ArrayList<ir.Operation?> take_runtime(Self self!, ir.OperationName global) {
         _ positions! = list.ArrayList<Int>(self.bodies.len());
         for Int i in 0..self.bodies.len() { positions.add(-1); }
-        _ result! = list.ArrayList<ir.Operation?>(self.pending.len());
+        _ result! = list.ArrayList<ir.Operation?>(self.order.len());
         Bool[2] order = [true, false];
         for globals in order[..] {
-            Int i! = self.pending.len();
+            Int i! = self.order.len();
             while i > 0 {
                 i -= 1;
-                _ index = self.pending.get(i);
+                _ index = self.order.get(i);
                 _ slot = self.owned(index)$.some();
                 _ body = self.bodies.ref_at(slot);
                 if ((body.name() == global) != globals) { continue; }
@@ -235,13 +234,6 @@ public struct Program: Movable {
         return result;
     }
 
-    public Int? next(Self&! self) {
-        if (self.cursor == self.pending.len()) { return null; }
-        _ index = self.pending.get(self.cursor);
-        self.cursor += 1;
-        return index;
-    }
-
     /// 按引用顺序选择直接调用的提供方，取址保留原实例。
     ir.Attribute? follow(
         Self&! self, convert.Context& p, jiang.applications.Bindings& bindings, Use use, ir.Attribute signature
@@ -250,7 +242,7 @@ public struct Program: Movable {
         if func.linkage(ctx, signature) is .some(link) { self.start(link); return signature; }
         guard self.resolve(p, bindings, signature) is .some(index) else { return null; }
         _ actual = if use == .call { self.direct(ctx, index, signature) } else { signature };
-        if actual == signature { Self.mark(self.live$.mut_ref(), self.pending$.mut_ref(), index); }
+        if actual == signature { self.enqueue(index); }
         else { self.start(func.symbol(ctx, actual)$.some()); }
         return actual;
     }
@@ -315,23 +307,12 @@ public struct Program: Movable {
         _ index = self.sources.len();
         _ runtime! = plan;
         _ share = runtime.prepare_runtime(self.templates.get(checked));
-        self.enqueue(p.ctx$.ref(), signature, checked, share, runtime);
+        self.add_plan(p.ctx$.ref(), signature, checked, share, runtime);
         return index;
     }
 
     /// 求值帧只保留索引。实例化可能移动函数体，下一次执行时重新借用。
     public ir.Operation[]& compiled(self) { return self.bodies.slice(); }
-
-    /// 已闭合的程序可以独立扫描，不依赖语义阶段的状态。
-    public ir.Location? scan(Self&! self, convert.Context& p, Int index) {
-        _ layouts = jiang.shapes.Table();
-        _ sites = jiang.applications.CallGraph();
-        _ enumerations = jiang.enums.Table();
-        _ names = jiang.symbols.Symbols();
-        _ bindings = jiang.applications.Bindings(names = names$.ref(), layouts = layouts$.ref(),
-            calls = sites$.ref(), enumerations = enumerations$.ref());
-        return self.scan(p, index, bindings$.ref());
-    }
 
     public ir.Location? scan(
         Self&! self, convert.Context& p, Int index, jiang.applications.Bindings& bindings,

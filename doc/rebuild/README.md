@@ -673,9 +673,9 @@ JIR 由 Jiang 前端方言和适用的 Core 方言共同表达。用同一会话
 重新建立本轮调用图和增长分析，再根据测量决定是否局部求解。
 
 保留的中层定义供只读查询。需要原地改写时，仅物化实际求值或发射的工作 IR。
-单次编译在最后一次使用时可直接移交所有权。现有 [Program](../../src/compiler/jiang/conversion/reachability.jiang)
+单次编译在最后一次使用时可直接移交所有权。现有 [Program](../../src/compiler/jiang/conversion/program.jiang)
 已分开实例计划和物化顺序。[求值](../../src/compiler/jiang/comptime/evaluations.jiang)与运行期共享实例规则，
-求值栈、逻辑地址、可达队列和输出缓冲随本轮释放。
+求值栈、逻辑地址、发射顺序和输出缓冲随本轮释放。
 
 ## 依赖与失效
 

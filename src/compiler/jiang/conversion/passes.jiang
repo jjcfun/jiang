@@ -9,7 +9,7 @@ import aggregate;
 alias stable = import "../stable.jiang";
 alias representation = import "./representation.jiang";
 alias summary = import "./summary.jiang";
-alias reachability = import "./reachability.jiang";
+alias runtime_ir = import "./program.jiang";
 alias emit = import "../../backend/emit.jiang";
 import mem;
 import llvm;
@@ -145,15 +145,15 @@ public async list.ArrayList<ir.Operation>? lower_group(
 }
 
 /// 只定位本次会话独占的工作根。复制、实例化或重建的正文由 Context 分配新身份。
-public ir.Attribute stage_key(ir.Context& ctx, Int owner, UInt8[]& phase) {
-    ir.Parameter[1] args = [.integer(owner)];
+public ir.Attribute stage_key(ir.Context& ctx, ir.OpRef root, UInt8[]& phase) {
+    ir.Parameter[1] args = [.integer(root.owner)];
     return ctx.attribute(ir.request.dialect(ctx), phase, args[..]);
 }
 
 /// 新建的工作根属于本次物化。已有 Core 生产者时必须读取它，失效后不能假定为独立输入。
 @life(return: ctx)
 async ir.RequestProduction? begin_stage(
-    ir.Context& ctx, Int owner, ir.Attribute key, ir.ConversionTarget& table, Bool llvm_stage
+    ir.Context& ctx, ir.OpRef root, ir.Attribute key, ir.ConversionTarget& table, Bool llvm_stage
 ) {
     _ d = ir.request.dialect(ctx);
     ir.Parameter[0] empty = [];
@@ -163,7 +163,7 @@ async ir.RequestProduction? begin_stage(
     _ pipeline = ctx.attribute(d, if llvm_stage { "llvm.rules" } else { "core.rules" }, empty[..]);
     UInt8[]& sequence = if llvm_stage { "tail_calls>llvm" } else { "placement>intrinsic>layout>core" };
     _ rules = ctx.shared.sync_input(pipeline, table.implementation(ctx, sequence));
-    _ input = stage_key(ctx, owner, "pass.body");
+    _ input = stage_key(ctx, root, "pass.body");
     guard ctx.shared.read(input, if llvm_stage { input } else { key }) is .some(source)
         && ctx.shared.read(machine, size) is .some(target) && target.value == size else { return null; }
     if (llvm_stage && source.value != input) {
@@ -190,9 +190,9 @@ public async Bool lower_core(
     summary.Stages&!? stages = null
 ) {
     _ ctx = p.ctx$.ref();
-    _ owner = body.root().owner;
-    _ key = stage_key(ctx, owner, "pass.core");
-    guard begin_stage(ctx, owner, key, p.to_core$.ref(), false) is .some(production) else { return false; }
+    _ root = body.root();
+    _ key = stage_key(ctx, root, "pass.core");
+    guard begin_stage(ctx, root, key, p.to_core$.ref(), false) is .some(production) else { return false; }
     _ stage! = production;
     if body.name() == p.source.func && func.symbol(ctx, body.attrs()[0]) is .some(symbol)
         && ctx.shared.read(p.resolution.ops.body_key(ctx, summary.publisher(ctx, symbol))) is .some(checked)
@@ -209,15 +209,15 @@ public async Bool lower_core(
         && (body.name() == p.source.func || body.name() == p.globals.global) {
         failure = cache.core(p, body, stage$.mut_ref(), passes$.ref());
     } else {
-        failure = summary.Stages.run(ctx, body, stage$.mut_ref(), passes$.ref());
+        failure = passes.run(ctx, body, stage$.mut_ref());
     }
     if failure is .some(issue) {
         return problems.report(diagnostics, body.location(issue.op), "core_conversion_failed", "cannot lower to core");
     }
     if (!valid_core(p, body, diagnostics, result)) { return false; }
-    _ output = body.root().owner;
+    _ output = body.root();
     // 压缩操作表可能换发 SSA 身份，下一阶段仍沿本次生产的输入复核。
-    if (output != owner) {
+    if (output.owner != root.owner) {
         _ next = stage_key(ctx, output, "pass.body");
         guard ctx.shared.read(next, key) is .some(link) && link.value == key else { return false; }
     }
@@ -345,14 +345,25 @@ Bool valid_core(convert.Context& p, ir.Operation& body, diagnostic.DiagnosticSto
 }
 
 /// 预降级直接调用和作用域任务的闭包。按后序发布布局，递归回边看不到尚未完成的计划，仍走独立入口。
-/// 依赖扫描和常量绑定继续由原可达队列执行。工作栈只保存编号，物化实例可移动正文。
-public async Bool prepare_runtime(
-    convert.Context& p, reachability.Program&! program, Int index, ir.Location site,
-    diagnostic.DiagnosticStore&! diagnostics, jiang.applications.Bindings& bindings, jiang.coroutine.Plans&! plans,
-    summary.Stages&!? stages! = null
+/// 求值和运行期共用实例准备。只有需要协程计划的任务组才按依赖后序处理。
+public async Bool prepare(
+    convert.Context& p, runtime_ir.Program&! program, Int index, ir.Location site,
+    diagnostic.DiagnosticStore&! diagnostics, jiang.applications.Bindings& bindings,
+    jiang.coroutine.Plans&!? shared = null, summary.Stages&!? stages! = null
 ) {
-    if program.definition(index) is .some(source) && !task_group(p, source, bindings) {
+    if (program.definition(index) == null && !program.materialize(p, index, bindings)) {
+        _ loc = if program.request(index) is .some(checked, _) {
+            _ definition = program.templates.get(checked);
+            definition.body.location()
+        } else { site };
+        return problems.report(diagnostics, loc,
+            "invalid_specialization", "could not materialize checked generic definition");
+    }
+    if !task_group(p, program.definition(index)$.some(), bindings) {
         return prepare_plain(p, program, index, diagnostics, bindings, stages$.move());
+    }
+    guard shared$.move() is .some(plans) else {
+        return prepare_group(p, program, index, diagnostics, bindings, null);
     }
     _ ctx = p.ctx$.ref();
     _ ops = p.coroutine_ops();
@@ -371,10 +382,6 @@ public async Bool prepare_runtime(
             }
         }
         _ source = program.definition(item)$.some();
-        // 初次物化的同步实例也直接降级，普通正文不在 prepare 中重复扫描。
-        if item == index && next == 0 && !task_group(p, source, bindings) {
-            return prepare_plain(p, program, item, diagnostics, bindings, stages$.move());
-        }
         _ start = if next == 0 { 1 } else { next };
         if source.name() == p.source.func
             && ops.dependency(ctx, source, start, plans, { [ctx, bindings] signature =>
@@ -390,7 +397,9 @@ public async Bool prepare_runtime(
             continue;
         }
         _ owner = source.attrs()[0];
-        if !prepare(p, program, item, site, diagnostics, bindings, plans) { return false; }
+        if item == index || task_group(p, source, bindings) {
+            if !prepare_group(p, program, item, diagnostics, bindings, plans) { return false; }
+        } else if !prepare_plain(p, program, item, diagnostics, bindings, null) { return false; }
         if !plans.decisions.empty() {
             if stages$.move() is .some(cache) {
                 cache.plan(p, owner, plans.decisions.slice());
@@ -402,34 +411,21 @@ public async Bool prepare_runtime(
     return true;
 }
 
-/// 同一个已检查实例只转换一次，编译期执行不会消费运行期的可达队列。
-public async Bool prepare(
-    convert.Context& p, reachability.Program&! program, Int index, ir.Location site,
-    diagnostic.DiagnosticStore&! diagnostics, jiang.applications.Bindings& bindings,
-    jiang.coroutine.Plans&!? plans = null
+async Bool prepare_group(
+    convert.Context& p, runtime_ir.Program&! program, Int index, diagnostic.DiagnosticStore&! diagnostics,
+    jiang.applications.Bindings& bindings, jiang.coroutine.Plans&!? plans
 ) {
-    if (program.definition(index) == null && !program.materialize(p, index, bindings)) {
-        _ loc = if program.request(index) is .some(checked, _) {
-            _ definition = program.templates.get(checked);
-            definition.body.location()
-        } else { site };
-        return problems.report(diagnostics, loc,
-            "invalid_specialization", "could not materialize checked generic definition");
-    }
     _ source = program.definition(index)$.some();
-    if (task_group(p, source, bindings)) {
-        guard lower_group(p, source, diagnostics, bindings, plans$.move()) is .some(group) else { return false; }
-        _ output! = group;
-        // 原符号继续指向启动入口。恢复函数由普通调用和取址边发现。
-        while output.len() > 1 { program.add_function(p.ctx$.ref(), output.remove_last()); }
-        program.publish(index, output.remove_last());
-        return true;
-    }
-    return prepare_plain(p, program, index, diagnostics, bindings, null);
+    guard lower_group(p, source, diagnostics, bindings, plans$.move()) is .some(group) else { return false; }
+    _ output! = group;
+    // 原符号继续指向启动入口。恢复函数由普通调用和取址发现。
+    while output.len() > 1 { program.add_function(p.ctx$.ref(), output.remove_last()); }
+    program.publish(index, output.remove_last());
+    return true;
 }
 
 async Bool prepare_plain(
-    convert.Context& p, reachability.Program&! program, Int index,
+    convert.Context& p, runtime_ir.Program&! program, Int index,
     diagnostic.DiagnosticStore&! diagnostics, jiang.applications.Bindings& bindings, summary.Stages&!? stages
 ) {
     if (program.owned(index) == null) {
@@ -511,21 +507,10 @@ struct LLVMRoots: Copyable, Sendable {
         self, ir.Context& ctx, ir.ConversionTarget& target, ir.Operation&! body
     ) {
         _ root = body.root();
-        _ key = stage_key(ctx, root.owner, "pass.llvm");
+        _ key = stage_key(ctx, root, "pass.llvm");
         _ stale = ir.Issue(op = root, location = body.location(root), problem = .pass_input, dialect_code = 0);
-        guard begin_stage(ctx, root.owner, key, target, true) is .some(production) else { throw stale; }
+        guard begin_stage(ctx, root, key, target, true) is .some(production) else { throw stale; }
         _ stage! = production;
-        _ failure = stage.with_ask<ir.Issue?>(ctx, { [ref self, ctx, body, target] ask =>
-            self.convert(ctx, target, body, ask$.ref())
-        });
-        if failure is .some(issue) { throw issue; }
-        guard stage.publish(key) is .some(version) else { throw stale; }
-        return version;
-    }
-
-    async ir.Issue? convert(
-        self, ir.Context& ctx, ir.ConversionTarget& target, ir.Operation&! body, ir.RequestInput& ask
-    ) {
         _ passes! = ir.PassManager();
         _ global = body.name() == self.global;
         if (global) { passes.convert(self.global, self.globals.global, target); }
@@ -533,12 +518,14 @@ struct LLVMRoots: Copyable, Sendable {
             if (body.name() == self.function) { self.recursion.apply(ctx, body); }
             passes.convert(self.function, self.functions.func, target);
         }
-        if passes.run(ctx, body, ask) is .some(issue) { return issue; }
+        if passes.run(ctx, body, stage$.mut_ref()) is .some(issue) { throw issue; }
         _ valid = if global { self.globals.matches(ctx, body, self.functions.ret) }
             else { self.functions.matches(ctx, body) };
-        if (valid) { return null; }
-        return ir.Issue(op = body.root(), location = body.location(), problem = .pass_output,
-            dialect_code = 0);
+        if !valid {
+            throw ir.Issue(op = body.root(), location = body.location(), problem = .pass_output, dialect_code = 0);
+        }
+        guard stage.publish(key) is .some(version) else { throw stale; }
+        return version;
     }
 }
 
