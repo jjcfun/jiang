@@ -72,6 +72,19 @@ BOOTSTRAP_DEPTH=stable VERIFY=full bash script/build_next.sh
 对照脚本实际选择的托管 LLVM 和系统 Clang 时，显式指定 `--linker`，使用 `--artifact-cache-dir` 和 `--artifact-stats`。
 分开记录脚本端到端与直接调用的耗时。[统计口径](rebuild/incremental.md#怎样判断一次命中省了多少工作)区分完整输出命中、提前复用与生成 LLVM 后的对象命中。
 
+用[基准脚本](../script/artifact_cache_baseline.py)同时测 Debug 和 Release，可用 `--mode debug` 只测一个目标。
+
+```bash
+bash script/artifact_cache_baseline.sh --compiler "$BUILD_DIR/bin/jiangc.next" --linker /usr/bin/clang
+```
+
+脚本在独立目录依次改私有正文、公开默认实参、发射集合和链接输入。默认测 5 次无修改、3 次从相同缓存出发的私有编辑，
+其余各测一次。每种改动都与同源码空缓存对照对象、符号、可执行文件和运行结果。只用本轮 next，旧版脚本的
+`STABLE_JIANGC` 和 `BASELINE_*` 开关已移除。首行给出保留的目录，含工具与输入摘要、逐轮日志及 `runs.jsonl`。
+`seconds` 只计编译器调用，`marks` 是收到统计行的时刻。RSS 与缓存大小以字节计。
+`read_unique` 按访问时间估算读过的不同缓存文件总大小，可能受其他进程影响，无法测量时留空。
+`written` 统计新发布或原子替换的文件大小。两者都不能代表物理磁盘流量。
+
 ### 前端回归
 
 沿用上述 `BUILD_DIR`，用同一个 next 检查语言正例和源码的语法 IR，随后验证定向用例的诊断与运行结果。
