@@ -104,6 +104,33 @@ struct OpData: Copyable, Sendable {
     Int attr_count!;
 }
 
+/// 在批量追加前一次解析叶操作的签名。锁内建图无需再借用 Context，也不能另传结果类型。
+public struct Leaf: Movable, Sendable {
+    Int context;
+    public s.OperationName name;
+    list.ArrayList<s.Type> types! = list.ArrayList<s.Type>();
+
+    public init(self, s.Context& ctx, s.OperationName name) {
+        _ sig = ctx.signature(name);
+        assert(sig.regions == 0 && sig.successors == 0);
+        self.context = ctx.identity;
+        self.name = name;
+        for Int i in 0..sig.outputs { self.types.add(ctx.output(sig, i)); }
+    }
+
+    public s.Type output(self, Int i) { return self.types.get(i); }
+
+    /// 先追加节点，输入通过 set_inputs 连接，允许前向引用和环。
+    public OpRef append(self, Operation&! body, Block block, s.Location loc, s.Attribute[]& attrs) {
+        assert(body.context == self.context);
+        Block[0] none = [];
+        Value[0] inputs = [];
+        _ op = body.insert_row(block, null, self.name, inputs[..], loc, none[..], attrs);
+        for Int i in 0..self.types.len() { body.add_value(self.output(i), .result(op, i)); }
+        return op;
+    }
+}
+
 public struct Operation: Movable, Sendable {
     Int identity!;
     Int context;
@@ -295,6 +322,69 @@ public struct Operation: Movable, Sendable {
     Int op_index(OpRef? op) {
         if op is .some(item) { return item.index; }
         return -1;
+    }
+
+    /// 清空单块根的局部内容，丢弃全部旧引用，保留根的属性与签名。
+    public Void clear_block(Self&! self) {
+        assert(self.regions.len() == 1 && self.blocks.len() == 1 && self.nested.empty());
+        self.ops.truncate(1);
+        self.blocks.set(0, BlockData(parent = 0, arg_start = 0, arg_count = 0));
+        self.values.clear();
+        self.targets.clear();
+        self.uses.reset(0);
+        _ first = self.ops.get(0);
+        self.attributes.truncate(first.attr_start + first.attr_count);
+        self.unused_attrs = 0;
+        self.identity = s.Context.fresh_root();
+    }
+
+    /// 单块、等宽叶操作的密集表按末项补位。保持块内顺序，旧句柄全部失效。
+    /// 非等宽、带控制流或嵌套的区域使用批量 erase。
+    public Bool erase_leaf(Self&! self, OpRef op) {
+        if (!self.owns(op) || op.index == 0 || self.regions.len() != 1 || self.blocks.len() != 1
+            || !self.targets.empty() || self.argument_count(self.block(0)) != 0) { return false; }
+        _ last = self.ops.len() - 1;
+        _ tail = self.ops.get(last);
+        _ old = self.data(op);
+        _ count = self.values.len() - tail.result_start;
+        _ end = if op.index == last { self.values.len() } else { self.ops.get(op.index + 1).result_start };
+        if (old.result_start + count != end || tail.attr_count != old.attr_count
+            || tail.attr_start + tail.attr_count != self.attributes.len() || self.unused_attrs != 0) { return false; }
+        for Int i in old.result_start..end { if (self.uses.head(i) >= 0) { return false; } }
+        self.uses.detach(old.inputs);
+        self.invalidate(op);
+        self.link_neighbors(old.before, old.after);
+        _ moved = self.ops.get(last);
+        if (op.index != last) {
+            self.link_neighbors(moved.before, op.index);
+            self.link_neighbors(op.index, moved.after);
+            for Int i in 0..count {
+                _ t = self.values.get(moved.result_start + i).value_type;
+                self.values.set(old.result_start + i, ValueData(value_type = t, producer = op.index, position = i));
+            }
+            for Int i in 0..old.attr_count {
+                _ value = self.attributes.get(moved.attr_start + i);
+                self.attributes.set(old.attr_start + i, value);
+            }
+            self.ops.set(op.index, OpData(name = moved.name, loc = moved.loc, parent = moved.parent,
+                before = moved.before, after = moved.after, region_start = moved.region_start,
+                result_start = old.result_start, inputs = moved.inputs, successor_start = 0, successors = 0,
+                attr_start = old.attr_start, attr_count = old.attr_count));
+        }
+        _ range = if op.index == last { use_def.OperandRange(start = 0, count = 0) } else { moved.inputs };
+        self.uses.move_last(old.result_start, count, range, op.index);
+        self.ops.truncate(last);
+        self.values.truncate(tail.result_start);
+        self.attributes.truncate(tail.attr_start);
+        self.identity = s.Context.fresh_root();
+        return true;
+    }
+
+    Void link_neighbors(Self&! self, Int left, Int right) {
+        if (left < 0) { self.blocks.mut_ref_at(0).first = right; }
+        else { self.ops.mut_ref_at(left).after = right; }
+        if (right < 0) { self.blocks.mut_ref_at(0).last = left; }
+        else { self.ops.mut_ref_at(right).before = left; }
     }
 
     /// 原地删除一组叶操作。调用者证明副作用可删除。成功删除后旧句柄失效。
@@ -583,11 +673,13 @@ public struct Operation: Movable, Sendable {
         return true;
     }
 
+    @inline
     OpData data(self, OpRef op) {
         assert(op.owner == self.identity);
         return self.ops.get(op.index);
     }
 
+    @inline
     BlockData block_data(self, Block block) {
         assert(block.owner == self.identity);
         return self.blocks.get(block.index);
@@ -1037,15 +1129,19 @@ public struct Operation: Movable, Sendable {
                 && self.parent_region(parent) == self.parent_region(dest)
                 && self.entry(self.parent_region(dest)) != dest else { return false; }
         } else if (next.successors != 0 && next.successors != original.successors) { return false; }
+        _ repeated = ctx.repeated(target, next);
+        _ arity = if repeated { inputs.length } else { next.inputs };
         if (original.regions != 0 || next.regions != 0
             || original.behavior != next.behavior || original.outputs != next.outputs
-            || inputs.length < next.inputs || ctx.validate(target, attrs) != 0) {
+            || inputs.length < arity || ctx.validate(target, attrs) != 0) {
             return false;
         }
-        for Int i in 0..next.inputs {
-            if (!self.owns(inputs[i]) || self.type_of(inputs[i]) != ctx.input(next, i)) { return false; }
+        for Int i in 0..arity {
+            if (!self.owns(inputs[i]) || self.type_of(inputs[i]) != ctx.input(next, if repeated { 0 } else { i })) {
+                return false;
+            }
         }
-        Int cursor! = next.inputs;
+        Int cursor! = arity;
         for Int i in 0..next.successors {
             _ block = destination ?? self.successor(op, i);
             for Int j in 0..self.argument_count(block) {
@@ -1300,6 +1396,22 @@ public struct Operation: Movable, Sendable {
         return false;
     }
 
+    /// 批量连边时允许暂时不满足签名，所有值必须属于当前根。
+    public Bool set_inputs(Self&! self, OpRef op, Value[]& inputs) {
+        if (!self.owns(op) || op.index == 0) { return false; }
+        for value in inputs { if (!self.owns(value)) { return false; } }
+        self.replace_inputs(op, self.name(op), inputs);
+        return true;
+    }
+
+    public Void set_attribute(Self&! self, OpRef op, Int index, s.Attribute value) {
+        _ row = self.data(op);
+        assert(index >= 0 && index < row.attr_count);
+        if (self.attributes.get(row.attr_start + index) == value) { return; }
+        self.attributes.set(row.attr_start + index, value);
+        self.invalidate(op);
+    }
+
     Void replace_inputs(Self&! self, OpRef op, s.OperationName name, Value[]& inputs) {
         OpData old = self.data(op);
         self.invalidate(op);
@@ -1352,6 +1464,16 @@ public struct Operation: Movable, Sendable {
     ) {
         assert(self.belongs_to(ctx));
         s.Signature sig = ctx.signature(name);
+        _ op = self.insert_row(block, at, name, inputs, loc, successors, attrs);
+        self.add_regions(op, sig.regions);
+        for Int i in 0..sig.outputs { self.add_value(ctx.output(sig, i), .result(op, i)); }
+        return op;
+    }
+
+    OpRef insert_row(
+        Self&! self, Block block, OpRef? at, s.OperationName name, Value[]& inputs,
+        s.Location loc, Block[]& successors, s.Attribute[]& attrs
+    ) {
         OpRef op = self.operation(self.ops.len());
         OpRef? previous! = self.last(block);
         if (successors.length != 0) { self.change_control(block); }
@@ -1374,8 +1496,6 @@ public struct Operation: Movable, Sendable {
         if at is .some(next) { self.ops.mut_ref_at(next.index).before = op.index; }
         else { self.blocks.mut_ref_at(block.index).last = op.index; }
         self.bind_inputs(op, inputs);
-        self.add_regions(op, sig.regions);
-        for Int i in 0..sig.outputs { self.add_value(ctx.output(sig, i), .result(op, i)); }
         for dest in successors {
             assert(dest.owner == self.identity);
             self.targets.add(dest.index);

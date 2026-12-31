@@ -80,7 +80,6 @@ flowchart TD
 | --- | --- | --- |
 | [Context](../../src/compiler/ir/schema.jiang) | 会话内身份、注册和驻留 | 方言名、操作签名、类型、属性、效果与验证规则 |
 | [Operation](../../src/compiler/ir/operation.jiang) | 有序包含、SSA 使用链、遍历和改写 | 哪些操作形成作用域或独立验证边界 |
-| [Graph](../../src/compiler/ir/graph.jiang) | 单结果节点、按序输入和反向使用链 | 节点键、计算语义、生命周期及同步 |
 | [AnalysisManager](../../src/compiler/ir/analysis.jiang) | 按 IR 单元复用和失效派生分析 | 分析内容、适用条件和保留范围 |
 | [PassManager](../../src/compiler/ir/pass.jiang) | 按根操作选择执行单元，执行有序 Pass 并验证输入输出 | 需要的分析、转换和局部求解顺序 |
 | [ConversionTarget](../../src/compiler/ir/conversion.jiang) | 组合合法性和重写规则 | 允许保留哪些方言或操作，缺少转换时如何诊断 |
@@ -92,8 +91,10 @@ flowchart TD
 操作数可重复，可连接前向引用和环，操作可以没有结果或有多个结果。图中不允许控制流后继。
 `ssa_cfg` 区域才需要检查定义顺序、支配和终结操作。两者共用操作、块、值和使用链。
 
-[请求运行时](request-manager.md#依赖在-graph-中如何表示)暂时仍用单独的 `ir.Graph` 保存已提交依赖。
-它与操作树复用 `UseDef` 的实现，各自持有边表。普通方言无需构造它。
+[请求运行时](request-manager.md#依赖在图区域中如何表示)用普通的图区域保存实际依赖。
+方言注册规则后用 `ctx.ask(key)` 发起查询，在规则和 Pass 内用传入的 `ask(key)` 读取依赖。
+其他图区域无需请求键或 token。对一组同类型的操作数，方言可以给变参原型声明一个重复的输入类型。
+零个输入类型的变参原型继续按具体签名特化。
 
 ### 操作与区域
 
@@ -120,7 +121,7 @@ flowchart TD
 UseDef 只处理局部编号。根操作检查句柄归属和类型，并在边表整理时更新输入范围。
 
 `OpRef`、`Region`、`Block` 和 `Value` 都用两个机器字表示所属根和局部下标。
-[身份分配](../../src/compiler/ir/schema.jiang#L1203)跨 Context 唯一，根操作使用正数，独立 Graph 使用负数。
+[身份分配](../../src/compiler/ir/schema.jiang)跨 Context 唯一。
 在 64 位宿主上，每个 Context 一次取得一段编号，段内只争用本 Context 的原子游标。
 编号只区分当前进程内的存储，不提供同步保证，不参与序列化或跨进程比较。
 
@@ -378,13 +379,14 @@ Task 省略域时继承创建处的域。若当前域未知或任务使用动态
 
 | 场景 | 交付方式 |
 |---|---|
+| 一次性独占工作区 | 直接使用 `passes.run(ctx, unit)`，回调通过 `ctx.ask` 查询，调用方负责处理失败。工作区不产生独立请求 |
 | 保留源正文和上一次输出 | [`run_stage`](../../src/compiler/ir/pass.jiang#L132) 在阶段开始时复制一次源正文。所有步骤验证通过且版本提交成功后，替换独占输出槽，再唤醒订阅者 |
-| 已独占工作正文，或有前置决策 | 用 [`start`](../../src/compiler/ir/pass.jiang#L121) 认领，通过 `with_ask` 将同一个入口交给前置逻辑与 [`run`](../../src/compiler/ir/pass.jiang#L153)。宿主验证最终结果并提交，失败则丢弃工作正文 |
+| 独占工作正文且要发布结果，或有前置决策 | 用 [`start`](../../src/compiler/ir/pass.jiang#L121) 认领，通过 `with_ask` 将同一个入口交给前置逻辑与 [`run`](../../src/compiler/ir/pass.jiang#L153)。宿主验证最终结果并提交，失败则丢弃工作正文 |
 | 已有语义任务持有独立的认领和恢复位置 | `run_on` 只组织带状态的步骤和结构验证，依赖由原任务持有 |
 
 阶段开始时宿主传入三个确切版本，分别代表输入正文、目标配置和有序的规则实现。
 回调通过 [`ask`](request-manager.md#可缓存计算怎样读取外部事实) 添加动态输入。
-即使回调忽略请求失败，当前生产也无法发布。局部分析沿用 AnalysisManager，
+持有生产凭据的阶段即使忽略请求失败，也无法发布。局部分析沿用 AnalysisManager，
 无需逐步克隆、散列或编码根操作。宿主需要跨阶段共享可变输出时，仍须协调写权限与提交。
 
 - [Jiang 到 Core](../../src/compiler/jiang/conversion/passes.jiang#L187)在返回值存储选择之前开始，
@@ -463,7 +465,7 @@ Driver 无需重跑整个 Pass。共享可变事实由唯一所有者维护，�
 
 请求表身份、键和尝试代次共同标识一次生产。重算得到相同的属性，旧凭据仍然过期。
 复核已发布结果时，`read_inputs` 在一次加锁内按发布顺序取回直接输入的版本。旧凭据返回失败并清空输出。
-可复核的间接使用者保留旧结果和 Graph 读取边。更新期间为 `pending`，结束后转为 `dirty`，均不可交付。
+可复核的间接使用者保留旧结果和读取边。更新期间为 `pending`，结束后转为 `dirty`，均不可交付。
 注册规则经 `resolve` 自动复核，普通规则只需通过 `ask` 读取依赖并返回属性。
 手动发布的节点默认按版本判断。属性完整表达结果时，生产者可以指定 `equivalence = .value`。
 框架沿旧边按输入节点的策略检查生产轮次或最后变值时间，按需求值缺少的按值输入。

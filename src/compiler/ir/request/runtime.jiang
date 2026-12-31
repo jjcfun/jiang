@@ -4,7 +4,10 @@
 #end
 alias sources = import "../sources.jiang";
 alias external = import "./inputs.jiang";
-alias graphs = import "../graph.jiang";
+alias dialect = import "./dialect.jiang";
+alias check = import "../verify.jiang";
+alias printer = import "../print.jiang";
+import std;
 alias b = import "../operation.jiang";
 alias small = import "../../support/small_vector.jiang";
 alias s = import "../schema.jiang";
@@ -129,19 +132,32 @@ Retention host_retention(Bool revalidate) {
 }
 
 struct Entry: Movable {
-    // 只有参与依赖边的条目才需要图节点。局部编号不随 Observation 离开锁。
+    // 键索引只持有当前图内的局部下标。凭据只携带版本，不依赖编号。
     Int node! = -1;
     Int generation!;
     // 同一请求表共用修订号。生产轮次用于拒绝旧提交，等价重算只推进验证水位。
     Int changed_at! = 0;
     Int verified_at! = 0;
-    // 只有 ready 可以交付。其余状态保留的属性只能用于等价比较。
-    s.Attribute? result! = null;
     Equivalence equivalence! = .version;
     Retention retention! = .discard;
     Bool watched! = false;
     Status status! = .producing;
     list.ArrayList<Int> subscribers! = list.ArrayList<Int>();
+
+    // 预留提交时先接好使用链，已有节点的旧值保留至等价性判定完成。
+    b.OpRef bind(Self&! self, b.Operation&! graph, b.Leaf& leaf, s.Attribute key, s.Attribute? value = null) {
+        if (self.node >= 0) {
+            _ op = graph.operation(self.node);
+            if value is .some(result) { graph.set_attribute(op, 1, result); }
+            return op;
+        }
+        s.Attribute[2] attrs = [key, value ?? key];
+        _ block = graph.block(0);
+        _ loc = graph.location();
+        _ op = leaf.append(graph, block, loc, attrs[..]);
+        self.node = op.index;
+        return op;
+    }
 }
 
 struct Edge: Copyable {
@@ -154,7 +170,7 @@ Bool changing(Status status) {
 }
 
 struct Registry: Movable {
-    Int identity = s.next_identity();
+    Int identity! = s.next_identity();
     Int sequence! = 0;
 
     // 从认领到完成或放弃。提交回调在锁外运行时仍持有认领。
@@ -166,7 +182,25 @@ struct Registry: Movable {
     map.WyHashMap<s.Attribute, external.Probe> probes! = map.WyHashMap<s.Attribute, external.Probe>();
 
     // 只为实际观察到的输入建边。提交中和已发布的结果都参与失效传播。
-    graphs.Graph graph! = graphs.Graph();
+    b.Operation graph!;
+    b.Leaf node;
+
+    s.Attribute? result(self, Int node) {
+        if (node < 0) { return null; }
+        return self.graph.attrs(self.graph.operation(node))[1];
+    }
+
+    s.Attribute key_of(self, b.OpRef op) { return self.graph.attrs(op)[0]; }
+
+    // 所有反向使用者都已断开。末项补位后只有一个索引需要修正。
+    Bool erase(Self&! self, b.OpRef op) {
+        if (!self.graph.erase_leaf(op)) { return false; }
+        if (op.index < self.graph.operation_count()) {
+            _ key = self.key_of(self.graph.operation(op.index));
+            self.entries.get_mut(key)$.some().node = op.index;
+        }
+        return true;
+    }
 
     // 同一生产协程顺序等待。不同调用方可以同时订阅同一结果。
     map.WyHashMap<Int, Edge> waits! = map.WyHashMap<Int, Edge>();
@@ -175,6 +209,122 @@ struct Registry: Movable {
     deinit(self) {
         // 订阅者借用管理器。最后一个借用归还时，取消和发布都应已清理其登记。
         assert(self.slots.empty());
+    }
+
+    // 只带出选区内的操作。跨边界读取按首次出现顺序成为块参数，锁外不持有图内编号。
+    Bool select(
+        self, s.Attribute[]& keys, b.Operation&! work, list.ArrayList<Observation>&! reads
+    ) {
+        _ nodes! = map.WyHashMap<s.Attribute, Int>();
+        _ loc = work.location();
+        _ block = work.block(0);
+        for key in keys {
+            guard self.read(key) is .some(read) && !nodes.has(key) else { return false; }
+            reads.add(read);
+            s.Attribute[2] attrs = [key, read.value];
+            _ op = self.node.append(work, block, loc, attrs[..]);
+            nodes.set(key, op.index);
+        }
+        _ types! = list.ArrayList<s.Type>();
+        for key in keys {
+            _ op = self.graph.operation(self.entries.get(key)$.some().node);
+            for Int i in 0..self.graph.input_count(op) {
+                _ input = self.input_key(op, i);
+                if (nodes.has(input)) { continue; }
+                guard self.read(input) is .some(source) else { return false; }
+                nodes.set(input, -1 - types.len());
+                types.add(self.node.output(0));
+                reads.add(source);
+            }
+        }
+        _ discarded! = list.ArrayList<b.Value>();
+        work.rebind_entry(block, types.slice(), discarded$.mut_ref());
+        _ inputs! = list.ArrayList<b.Value>();
+        for key in keys {
+            _ op = self.graph.operation(self.entries.get(key)$.some().node);
+            inputs.clear();
+            for Int i in 0..self.graph.input_count(op) {
+                _ index = nodes.get(self.input_key(op, i))$.some()$.get();
+                inputs.add(if index < 0 { work.argument(block, -1 - index) } else { work.result(work.operation(index)) });
+            }
+            _ user = work.operation(nodes.get(key)$.some()$.get());
+            assert(work.set_inputs(user, inputs.slice()));
+        }
+        return true;
+    }
+
+    s.Attribute input_of(b.Operation& work, b.OpRef op, Int i, Observation[]& external_reads) {
+        return switch work.definition(work.input(op, i)) {
+            .argument(_, n) => external_reads[n].key(),
+            .result(source, _) => work.attrs(source)[0],
+        };
+    }
+
+    Bool unchanged(self, b.Operation& work, b.OpRef op, Observation[]& external_reads) {
+        _ attrs = work.attrs(op);
+        guard self.entries.get(attrs[0]) is .some(e) && e.status is .ready
+            && self.result(e.node) == attrs[1] else { return false; }
+        _ old = self.graph.operation(e.node);
+        if (self.graph.input_count(old) != work.input_count(op)) { return false; }
+        for Int i in 0..work.input_count(op) {
+            if (Self.input_of(work, op, i, external_reads) != self.input_key(old, i)) { return false; }
+        }
+        return true;
+    }
+
+    // 先复核全部输入和键冲突，随后在一次更新中安装工作区。改写不能证明计算已经执行。
+    Bool install(
+        Self&! self, b.Operation& work, Int selected, Observation[]& reads, list.ArrayList<Consumer>&! wake
+    ) {
+        if (!self.valid_inputs(reads) || work.name() != self.graph.name() || work.block_count() != 1
+            || !work.children().empty() || work.argument_count(work.block(0)) != reads.length - selected) {
+            return false;
+        }
+        for Int i in 0..reads.length - selected {
+            if (work.type_of(work.argument(work.block(0), i)) != self.node.output(0)) { return false; }
+        }
+        _ external_reads = reads[selected..];
+        _ old! = map.WyHashMap<s.Attribute, Bool>();
+        for read in reads[..selected] { old.set(read.key(), true); }
+        _ affected! = list.ArrayList<s.Attribute>();
+        for Int i in 1..work.operation_count() {
+            _ op = work.operation(i);
+            if (work.name(op) != self.node.name) { return false; }
+            _ key = work.attrs(op)[0];
+            if (!old.remove(key) && self.entries.has(key)) { return false; }
+            if (!self.unchanged(work, op, external_reads)) { affected.add(key); }
+        }
+        for read in reads[..selected] { if (old.has(read.key())) { affected.add(read.key()); } }
+        if (affected.empty()) { return true; }
+        // 外部参数不能指向将随本次改写一同撤回的生产者。
+        _ published! = list.ArrayList<s.Attribute>();
+        if (!self.begin_update(affected$.mut_ref(), wake, published$.mut_ref(), boundary = external_reads)) {
+            return false;
+        }
+        self.end_update(affected.slice(), wake);
+        for Int i in 1..work.operation_count() {
+            _ attrs = work.attrs(work.operation(i));
+            if (self.read(attrs[0]) != null) { continue; }
+            self.initialize(attrs[0], attrs[1]);
+            Entry&! entry = self.entries.get_mut(attrs[0])$.some();
+            entry.status = .dirty;
+            entry.retention = .discard;
+        }
+        _ values! = list.ArrayList<b.Value>();
+        for Int i in 1..work.operation_count() {
+            _ op = work.operation(i);
+            _ key = work.attrs(op)[0];
+            _ entry = self.entries.get(key)$.some();
+            if (entry.status is .ready) { continue; }
+            _ target = self.graph.operation(entry.node);
+            values.clear();
+            for Int j in 0..work.input_count(op) {
+                _ input = Self.input_of(work, op, j, external_reads);
+                values.add(self.graph.result(self.graph.operation(self.entries.get(input)$.some().node)));
+            }
+            assert(self.graph.set_inputs(target, values.slice()));
+        }
+        return true;
     }
 
     Bool idle(self) { return self.producers == 0 && self.slots.empty(); }
@@ -188,7 +338,7 @@ struct Registry: Movable {
     }
 
     Observation? read(self, s.Attribute key) {
-        guard self.entries.get(key) is .some(entry) && entry.status is .ready && entry.result is .some(value)
+        guard self.entries.get(key) is .some(entry) && entry.status is .ready && self.result(entry.node) is .some(value)
             else { return null; }
         _ token = Attempt(manager = self.identity, key = key, generation = entry.generation);
         return Observation(source = token, value = value);
@@ -198,7 +348,7 @@ struct Registry: Movable {
         _ token = read.source;
         guard token.manager == self.identity && self.entries.get(token.key) is .some(entry)
             else { return false; }
-        return entry.generation == token.generation && entry.status is .ready && entry.result == read.value;
+        return entry.generation == token.generation && entry.status is .ready && self.result(entry.node) == read.value;
     }
 
     Bool read_inputs(self, Observation result, list.ArrayList<Observation>&! reads) {
@@ -217,13 +367,9 @@ struct Registry: Movable {
     }
 
     s.Attribute input_key(self, b.OpRef op, Int position) {
-        return self.graph.key(self.graph.producer(self.graph.input(op, position)));
-    }
-
-    b.OpRef ensure_node(Self&! self, s.Attribute key) {
-        Entry&! entry = self.entries.get_mut(key)$.some();
-        if (entry.node < 0) { entry.node = self.graph.append(key).index; }
-        return self.graph.operation(entry.node);
+        _ value = self.graph.input(op, position);
+        guard self.graph.definition(value) is .result(source, _) else { assert(false); return self.key_of(op); }
+        return self.key_of(source);
     }
 
     // 只标记通往外部叶子的路径。等值换边后的上游在复核时重算标记。
@@ -248,11 +394,12 @@ struct Registry: Movable {
         _ values! = small.SmallVector<b.Value>(reads.length);
         for read in reads {
             if !self.probes.empty() && self.watched(read.key()) { watched = true; }
-            _ producer = self.ensure_node(read.key());
+            _ producer = self.graph.operation(self.entries.get(read.key())$.some().node);
             values.add(self.graph.result(producer));
         }
-        _ op = self.ensure_node(key);
-        self.entries.get_mut(key)$.some().watched = watched;
+        Entry&! entry = self.entries.get_mut(key)$.some();
+        entry.watched = watched;
+        _ op = entry.bind(self.graph$.mut_ref(), self.node$.ref(), key);
         assert(self.graph.set_inputs(op, values.slice()));
     }
 
@@ -260,16 +407,18 @@ struct Registry: Movable {
     Void detach_inputs(Self&! self, Int node) {
         if (node < 0) { return; }
         _ op = self.graph.operation(node);
+        if (self.graph.input_count(op) == 0) { return; }
         _ missing! = list.ArrayList<s.Attribute>();
         for Int i in 0..self.graph.input_count(op) {
             _ key = self.input_key(op, i);
             if self.entries.get(key) is .some(entry) && entry.status is .missing { missing.add(key); }
         }
-        self.graph.clear_inputs(op);
+        b.Value[0] none = [];
+        assert(self.graph.set_inputs(op, none[..]));
         for key in missing.slice() {
             guard self.entries.get(key) is .some(entry) else { continue; }
             _ source = self.graph.operation(entry.node);
-            if (self.graph.erase(source)) { self.entries.remove(key); }
+            if (self.erase(source)) { self.entries.remove(key); }
         }
     }
 
@@ -278,8 +427,8 @@ struct Registry: Movable {
         _ node = self.entries.get(key)$.some().node;
         if (node >= 0) {
             self.detach_inputs(node);
-            _ op = self.graph.operation(node);
-            if (!self.graph.erase(op)) {
+            _ op = self.graph.operation(self.entries.get(key)$.some().node);
+            if (!self.erase(op)) {
                 self.entries.get_mut(key)$.some().status = .missing;
                 return;
             }
@@ -294,8 +443,9 @@ struct Registry: Movable {
             node = entry.node;
         }
         self.sequence += 1;
-        self.entries.set(key, Entry(node = node, generation = self.sequence, status = .ready, result = value,
+        self.entries.set(key, Entry(node = node, generation = self.sequence, status = .ready,
             changed_at = self.sequence, verified_at = self.sequence));
+        self.entries.get_mut(key)$.some().bind(self.graph$.mut_ref(), self.node$.ref(), key, value);
     }
 
     Void related(self, s.Attribute key, Bool users, list.ArrayList<s.Attribute>&! keys) {
@@ -309,7 +459,7 @@ struct Registry: Movable {
         _ next! = self.graph.first_use(self.graph.result(op));
         while next is .some(index) {
             _ edge = self.graph.use_at(index);
-            keys.add(self.graph.key(edge.user));
+            keys.add(self.key_of(edge.user));
             next = edge.next;
         }
     }
@@ -381,8 +531,9 @@ struct Registry: Movable {
     Decision claim(Self&! self, s.Attribute key, Attempt? parent, Access access) {
         if parent is .some(caller) && !self.active(caller) { return .immediate(.failed); }
         if self.entries.get_mut(key) is .some(entry) && !(entry.status is .dirty || entry.status is .missing) {
-            if entry.status is .ready && entry.result is .some(value) {
-                return .hit(Attempt(manager = self.identity, key = key, generation = entry.generation), value);
+            if entry.status is .ready {
+                _ ticket = Attempt(manager = self.identity, key = key, generation = entry.generation);
+                return .hit(ticket, self.graph.attrs(self.graph.operation(entry.node))[1]);
             }
             _ retry = changing(entry.status);
             _ target = entry.generation;
@@ -475,11 +626,11 @@ struct Registry: Movable {
         _ discard = changing(entry.status);
         if entry.status is .draining { entry.status = .updating; }
         else if !discard && response is .ready(value) {
-            if equivalence == .version || entry.equivalence != equivalence || entry.result == null
-                || entry.result$.some() != value { entry.changed_at = self.sequence; }
+            if equivalence == .version || entry.equivalence != equivalence || entry.changed_at == 0
+                || self.graph.attrs(self.graph.operation(entry.node))[1] != value { entry.changed_at = self.sequence; }
+            entry.bind(self.graph$.mut_ref(), self.node$.ref(), key, value);
             entry.equivalence = equivalence;
             entry.verified_at = self.sequence;
-            entry.result = value;
             entry.status = .ready;
             if (mode == .direct) { entry.retention = .discard; }
         }
@@ -492,14 +643,14 @@ struct Registry: Movable {
     Validation validate_inputs(self, s.Attribute owner, Int start, list.ArrayList<Observation>&! inputs) {
         _ entry = self.entries.get(owner)$.some();
         if entry.status is .producing { return .cold; }
-        guard (entry.status is .validating || entry.status is .dirty) && entry.result is .some(old)
+        guard (entry.status is .validating || entry.status is .dirty) && self.result(entry.node) is .some(old)
             else { return .recompute; }
         _ op = self.graph.operation(entry.node);
         for Int i in start..self.graph.input_count(op) {
             _ key = self.input_key(op, i);
             _ source = self.entries.get(key)$.some();
             // 版本输入一旦撤回就不可能再交付原凭据。只有按值发布的输入值得按需恢复。
-            guard source.status is .ready && source.result is .some(value) else {
+            guard source.status is .ready && self.result(source.node) is .some(value) else {
                 if (source.equivalence == .version) { return .recompute; }
                 return .need(key, i);
             }
@@ -534,7 +685,7 @@ struct Registry: Movable {
     // 先求出反向依赖闭包，再统一关闭。重叠更新失败时不改变任何请求状态。
     Bool begin_update(
         Self&! self, list.ArrayList<s.Attribute>&! keys, list.ArrayList<Consumer>&! wake,
-        list.ArrayList<s.Attribute>&! published, Bool keep_results = false
+        list.ArrayList<s.Attribute>&! published, Bool keep_results = false, Observation[]&? boundary = null
     ) {
         _ seen! = map.WyHashMap<s.Attribute, Bool>();
         Int roots! = 0;
@@ -559,11 +710,14 @@ struct Registry: Movable {
             while next is .some(index) {
                 _ edge = self.graph.use_at(index);
                 next = edge.next;
-                _ target = self.graph.key(edge.user);
+                _ target = self.key_of(edge.user);
                 if (seen.has(target)) { continue; }
                 seen.set(target, true);
                 keys.add(target);
             }
+        }
+        if boundary is .some(inputs) {
+            for input in inputs { if (seen.has(input.key())) { return false; } }
         }
         // 编辑与生产共用单调时钟。提交时记录水位，读边不用另存修订号。
         self.sequence += 1;
@@ -651,6 +805,12 @@ public struct Receipt: Movable {
     }
 }
 
+// 图的操作名和属性只在注册它们的 Context 内有效。绑定后只能整体移交。
+struct Storage: Movable, Sendable {
+    Int context;
+    Mutex<Registry>^ table;
+}
+
 /// 会话独占固定地址的请求表。任务共享借用管理器，汇合后才能替换整张表。
 public struct RequestManager: Movable, Sendable {
     map.WyHashMap<Int, Producer> rules! = map.WyHashMap<Int, Producer>();
@@ -662,7 +822,7 @@ public struct RequestManager: Movable, Sendable {
 
     list.ArrayList<WatchedInput> probes(self, s.Attribute? key, Observation[]&? inputs) {
         _ out! = list.ArrayList<WatchedInput>();
-        self.registry.with_lock<Void>({ [key, inputs, ref! out] state => state.probes_for(key, inputs, out) });
+        self.bound().table.with_lock<Void>({ [key, inputs, ref! out] state => state.probes_for(key, inputs, out) });
         return out;
     }
 
@@ -726,7 +886,7 @@ public struct RequestManager: Movable, Sendable {
         self, s.Context& ctx, s.Attribute key, Receipt&! receipt, Attempt? parent, Dispatch&? dispatch,
         Fn<Void>&? before_wait, Restore&? restore, Notifications&! after
     ) {
-        if (!ctx.interner().owns(key) || !self.refresh_inputs(key)) { return .failed; }
+        if (self.bound().context != ctx.identity || !ctx.interner().owns(key) || !self.refresh_inputs(key)) { return .failed; }
         _ claim = self.request(key, parent, before_wait = before_wait, receipt = receipt$.mut_ref());
         guard claim is .produce(ticket) else { return claim; }
         _ lease! = self.production(ticket);
@@ -744,7 +904,7 @@ public struct RequestManager: Movable, Sendable {
         Int start! = 0;
         _ wake! = list.ArrayList<Consumer>();
         while true {
-            _ step = self.registry.with_lock<Validation>({ [ticket, start, ref! wake, ref! inputs, host] state =>
+            _ step = self.bound().table.with_lock<Validation>({ [ticket, start, ref! wake, ref! inputs, host] state =>
                 if (host) {
                     if (!state.retained(ticket)) { return .recompute; }
                     return state.validate_inputs(ticket.key, start, inputs);
@@ -772,17 +932,40 @@ public struct RequestManager: Movable, Sendable {
         return .failed;
     }
 
-    Mutex<Registry>^ registry! = new Mutex<Registry>(Registry());
+    Storage? storage!;
+
+    /// Context 在自身字段就绪后立即注册请求方言。独立请求表使用同一个 Context 的定义。
+    public init pending(self) { self.storage = null; }
+
+    public init(self, s.Context& ctx) {
+        _ graph = dialect.create(ctx);
+        _ node = b.Leaf(ctx, dialect.node(ctx));
+        self.storage = Storage(context = ctx.identity,
+            table = new Mutex<Registry>(Registry(graph = graph, node = node)));
+    }
+
+    @inline
+    Storage& bound(self) {
+        Storage&? current! = null;
+        if self.storage is .some(ref _ state) { current = state; }
+        return current$.some();
+    }
 
     /// 独占借用保证任务已归还访问权，另查仍由外部持有的生产凭据和订阅。
     public Bool idle(Self&! self) {
-        return self.registry.with_lock<Bool>({ state => state.idle() });
+        return self.bound().table.with_lock<Bool>({ state => state.idle() });
     }
 
-    /// 锁外释放旧表，更换身份使旧凭据永久失效。
+    /// 独占清理图和索引，更换身份使旧凭据永久失效。
     public Bool clear(Self&! self) {
         if (!self.idle()) { return false; }
-        self.registry = new Mutex<Registry>(Registry());
+        self.bound().table.with_lock<Void>({ state =>
+            state.entries.clear();
+            state.probes.clear();
+            state.graph.clear_block();
+            state.identity = s.next_identity();
+            state.sequence = 0;
+        });
         self.watching.set(0, .release);
         return true;
     }
@@ -791,7 +974,7 @@ public struct RequestManager: Movable, Sendable {
     public Bool withdraw(
         Self&! self, s.Interner& values, s.DialectId owner, RawFn<Bool, UInt8[]&>? select = null
     ) {
-        return self.registry.with_lock<Bool>({ [values, owner, select] state =>
+        return self.bound().table.with_lock<Bool>({ [values, owner, select] state =>
             if (!state.idle()) { return false; }
             // 会话驻留的历史属性可能远多于当前请求。只从表内的键出发。
             _ affected! = list.ArrayList<s.Attribute>();
@@ -811,13 +994,13 @@ public struct RequestManager: Movable, Sendable {
     }
 
     Void cancel(self, Int id) {
-        _ removed = self.registry.with_lock<Consumer?>({ [id] state => state.detach(id) });
+        _ removed = self.bound().table.with_lock<Consumer?>({ [id] state => state.detach(id) });
         if removed$.move() is .some(consumer) { consumer.resume(.failed); }
     }
 
     /// 读取值和版本在同一次加锁内进行。尚未发布时用 observe 等待。
     public Observation? read(self, s.Attribute key, s.Attribute? initial = null) {
-        return self.registry.with_lock<Observation?>({ [key, initial] state =>
+        return self.bound().table.with_lock<Observation?>({ [key, initial] state =>
             // 外部输入由调用者提供初值。只有空键可以初始化，不能越过更新或覆盖已有结果。
             if initial is .some(input) { state.initialize(key, input); }
             state.read(key)
@@ -829,7 +1012,7 @@ public struct RequestManager: Movable, Sendable {
     public Bool restore_group(
         self, s.Context& ctx, s.Attribute[]& keys, s.Attribute[]& values, Observation[]& inputs
     ) {
-        if (keys.length == 0 || keys.length != values.length || !self.verified(inputs)) { return false; }
+        if (self.bound().context != ctx.identity || keys.length == 0 || keys.length != values.length || !self.verified(inputs)) { return false; }
         _ seen! = map.WyHashMap<s.Attribute, Bool>();
         seen.reserve(keys.length);
         for Int i in 0..keys.length {
@@ -838,7 +1021,7 @@ public struct RequestManager: Movable, Sendable {
             }
             seen.set(keys[i], true);
         }
-        return self.registry.with_lock<Bool>({ [keys, values, inputs] state =>
+        return self.bound().table.with_lock<Bool>({ [keys, values, inputs] state =>
             if (!state.valid_inputs(inputs)) { return false; }
             for key in keys { if (state.entries.has(key)) { return false; } }
             for Int i in 0..keys.length {
@@ -880,20 +1063,20 @@ public struct RequestManager: Movable, Sendable {
     }
 
     public Bool current(self, Observation read) {
-        return self.registry.with_lock<Bool>({ [read] state => state.current(read) });
+        return self.bound().table.with_lock<Bool>({ [read] state => state.current(read) });
     }
 
     /// 输入更新会同时撤回使用者。只要结果仍有效，同一临界区内取得的就是发布时读取的版本。
     public Bool read_inputs(self, Observation result, list.ArrayList<Observation>&! reads) {
         reads.clear();
-        return self.registry.with_lock<Bool>({ [result, reads] state => state.read_inputs(result, reads) });
+        return self.bound().table.with_lock<Bool>({ [result, reads] state => state.read_inputs(result, reads) });
     }
 
     /// 只读已保留的宿主结果。凭据不能作为有效读取，复核时仍需检查产物的所有权。
     public Observation? retained(self, s.Attribute key) {
-        return self.registry.with_lock<Observation?>({ [key] state =>
+        return self.bound().table.with_lock<Observation?>({ [key] state =>
             guard state.entries.get(key) is .some(entry) && entry.status is .dirty && entry.retention == .host
-                && entry.result is .some(value) else { return null; }
+                && state.result(entry.node) is .some(value) else { return null; }
             _ token = Attempt(manager = state.identity, key = key, generation = entry.generation);
             Observation(source = token, value = value)
         });
@@ -913,7 +1096,7 @@ public struct RequestManager: Movable, Sendable {
         _ reads = inputs.slice();
         accept(reads, { [ref self, old, reads, ref! published] =>
             if (!self.verified(reads)) { return null; }
-            _ result = self.registry.with_lock<Observation?>({ [old, reads] state =>
+            _ result = self.bound().table.with_lock<Observation?>({ [old, reads] state =>
                 state.restore(old.source, reads)
             });
             published$.set(result != null);
@@ -922,12 +1105,52 @@ public struct RequestManager: Movable, Sendable {
         return if published { .current } else { .failed };
     }
 
+    /// 隔离选中的已发布操作。Pass 可挂起，失败或输入版本变化时直接丢弃选区。
+    public async Bool edit(
+        self, s.Context& ctx, s.Attribute[]& keys, FnOnce<async Bool, b.Operation&!> run
+    ) {
+        _ work! = dialect.create(ctx);
+        _ reads! = list.ArrayList<Observation>();
+        if !self.bound().table.with_lock<Bool>({ [ctx, keys, ref! work, ref! reads] state =>
+            state.graph.belongs_to(ctx) && state.select(keys, work, reads)
+        }) { return false; }
+        if (!run(work$.mut_ref()) || check.verify(ctx, work$.ref()) != null || !self.verified(reads.slice())) {
+            return false;
+        }
+        _ wake! = list.ArrayList<Consumer>();
+        _ ok = self.bound().table.with_lock<Bool>({ [keys, ref work, ref reads, ref! wake] state =>
+            state.install(work, keys.length, reads.slice(), wake)
+        });
+        notify(wake, .failed);
+        return ok;
+    }
+
+    /// 锁内直接打印已发布操作。不向调试读者交付提交中的写入或待复核的旧节点。
+    public Bool dump(self, s.Context& ctx, std.StringBuilder&! text) {
+        return self.bound().table.with_lock<Bool>({ [ctx, text] state =>
+            Registry& table = state;
+            if (check.verify(ctx, table.graph$.ref()) != null) { return false; }
+            Fn<Bool, b.OpRef> include = { [table] op =>
+                table.read(table.key_of(op)) != null
+            };
+            printer.write_operation(text, ctx, table.graph$.ref(), share = true, include = include$.ref());
+            true
+        });
+    }
+
+    /// 只借用存储，回调不得重入请求表。改写通过隔离的 Pass 入口完成。
+    public Bool inspect(self, Fn<Bool, b.Operation&> visit) {
+        return self.bound().table.with_lock<Bool>({ [ref visit] state =>
+            state.idle() && visit(state.graph$.ref())
+        });
+    }
+
     /// 一次读取已发布条目及其直接输入。每行的 end 是输入键在连续数组中的结束位置。
     /// 包含无边条目，跳过提交中的写入和已撤回的旧结果。调用方在锁外构造所需表示。
     public list.ArrayList<(Observation read, Int end)> published(self, list.ArrayList<s.Attribute>&! inputs) {
         inputs.clear();
         _ rows! = list.ArrayList<(Observation read, Int end)>();
-        self.registry.with_lock<Void>({ [inputs, ref! rows] state =>
+        self.bound().table.with_lock<Void>({ [inputs, ref! rows] state =>
             Registry& table = state;
             rows.reserve(table.entries.len());
             table.entries.each_key({ [table, inputs, ref! rows] key =>
@@ -949,7 +1172,7 @@ public struct RequestManager: Movable, Sendable {
             }
             if (!self.verified(leaves.slice())) { return false; }
         }
-        return self.registry.with_lock<Bool>({ [rows] state =>
+        return self.bound().table.with_lock<Bool>({ [rows] state =>
             for row in rows { if (!state.current(row[0])) { return false; } }
             true
         });
@@ -958,7 +1181,7 @@ public struct RequestManager: Movable, Sendable {
     /// 只遍历指定版本的一跳依赖。锁内复制键，方言在锁外决定是否继续传播。
     public Bool related(self, Observation read, Bool users, list.ArrayList<s.Attribute>&! keys) {
         keys.clear();
-        return self.registry.with_lock<Bool>({ [read, users, keys] state =>
+        return self.bound().table.with_lock<Bool>({ [read, users, keys] state =>
             if (!state.current(read)) { return false; }
             state.related(read.source.key, users, keys);
             true
@@ -1000,7 +1223,7 @@ public struct RequestManager: Movable, Sendable {
         for key in keys { affected.add(key); }
         _ wake! = list.ArrayList<Consumer>();
         _ published! = list.ArrayList<s.Attribute>();
-        if !self.registry.with_lock<Bool>({ [ref! affected, ref! wake, ref! published, keep_results, expected] state =>
+        if !self.bound().table.with_lock<Bool>({ [ref! affected, ref! wake, ref! published, keep_results, expected] state =>
             if expected is .some(read) && !state.current(read) { return false; }
             state.begin_update(affected, wake, published, keep_results)
         }) { return false; }
@@ -1012,7 +1235,7 @@ public struct RequestManager: Movable, Sendable {
     }
 
     async Void drain(self, s.Attribute key) {
-        _ decision = self.registry.with_lock<Decision>({ [key] state =>
+        _ decision = self.bound().table.with_lock<Decision>({ [key] state =>
             guard state.entries.get(key) is .some(entry) && entry.status is .draining
                 else { return .immediate(.missing); }
             state.claim(key, null, .observe)
@@ -1024,7 +1247,7 @@ public struct RequestManager: Movable, Sendable {
 
     Void reopen(self, s.Attribute[]& keys) {
         _ wake! = list.ArrayList<Consumer>();
-        self.registry.with_lock<Void>({ [keys, ref! wake] state => state.end_update(keys, wake) });
+        self.bound().table.with_lock<Void>({ [keys, ref! wake] state => state.end_update(keys, wake) });
         notify(wake, .failed);
     }
 
@@ -1044,7 +1267,7 @@ public struct RequestManager: Movable, Sendable {
 
     /// 当前任务接管同批中已认领、尚未挂接父请求的工作。完成或放弃子任务会解除这条等待边。
     public Bool adopt(self, Attempt parent, Attempt child) {
-        return self.registry.with_lock<Bool>({ [parent, child] state =>
+        return self.bound().table.with_lock<Bool>({ [parent, child] state =>
             if (!state.active(parent) || !state.active(child) || parent.generation == child.generation
                 || state.parents.has(child.generation)) { return false; }
             state.link(parent, child.generation, child.generation);
@@ -1058,12 +1281,12 @@ public struct RequestManager: Movable, Sendable {
     }
 
     public Bool active(self, Attempt owner) {
-        return self.registry.with_lock<Bool>({ [owner] state => state.active(owner) });
+        return self.bound().table.with_lock<Bool>({ [owner] state => state.active(owner) });
     }
 
     /// 仅用于观测当前订阅数。返回后等待者随时可能离开。
     public Int waiter_count(self, s.Attribute key) {
-        return self.registry.with_lock<Int>({ [key] state =>
+        return self.bound().table.with_lock<Int>({ [key] state =>
             if state.entries.get(key) is .some(entry) { return entry.subscribers.len(); }
             0
         });
@@ -1077,7 +1300,7 @@ public struct RequestManager: Movable, Sendable {
 
     /// 同步规则只认领空闲请求或读取已完成结果。忙碌时不创建订阅，也不阻塞执行线程。
     public Claim try_request(self, s.Attribute key) {
-        _ decision = self.registry.with_lock<Decision>({ [key] state => state.claim(key, null, .immediate) });
+        _ decision = self.bound().table.with_lock<Decision>({ [key] state => state.claim(key, null, .immediate) });
         if decision is .immediate(result) { return result; }
         if decision is .hit(_, value) { return .ready(value); }
         return .failed;
@@ -1108,7 +1331,7 @@ public struct RequestManager: Movable, Sendable {
         self, s.Attribute key, Attempt? parent, Access access, Attempt?&! version, Fn<Void>&? before_wait
     ) {
         while true {
-            _ first = self.registry.with_lock<Decision>({ [key, parent, access] state =>
+            _ first = self.bound().table.with_lock<Decision>({ [key, parent, access] state =>
                 state.claim(key, parent, access)
             });
             if first is .immediate(answer) { return answer; }
@@ -1136,7 +1359,7 @@ public struct RequestManager: Movable, Sendable {
 
     Void subscribe(self, Int id, Consumer consumer) {
         consumer.on_cancel({ [ref self, id] => self.cancel(id); });
-        _ immediate = self.registry.with_lock<Resume?>({ [id, consumer] state =>
+        _ immediate = self.bound().table.with_lock<Resume?>({ [id, consumer] state =>
             state.subscribe(id, consumer)
         });
         if immediate$.move() is .some(item) { item.consumer.resume(item.result); }
@@ -1150,14 +1373,14 @@ public struct RequestManager: Movable, Sendable {
         Observation[]&? inputs = null, Notifications&!? after = null, Bool revalidate = false,
         Equivalence equivalence = .version
     ) {
-        if (!self.registry.with_lock<Bool>({ [attempt, inputs, revalidate] state =>
+        if (!self.bound().table.with_lock<Bool>({ [attempt, inputs, revalidate] state =>
             state.reserve(attempt, inputs, host_retention(revalidate))
         })) { return false; }
         _ wake! = list.ArrayList<Consumer>();
         Bool published! = false;
         write(attempt.key, { [ref self, attempt, result, inputs, equivalence, ref! published, ref! wake] =>
             if (!self.verified(inputs)) { return false; }
-            _ ok = self.registry.with_lock<Bool>({ [attempt, result, wake, equivalence] state =>
+            _ ok = self.bound().table.with_lock<Bool>({ [attempt, result, wake, equivalence] state =>
                 if state.entries.get(attempt.key) is .some(entry) && changing(entry.status) { return false; }
                 state.finish(attempt, answer(result), .reserved, wake, equivalence = equivalence)
             });
@@ -1165,7 +1388,7 @@ public struct RequestManager: Movable, Sendable {
             return ok;
         });
         if (!published) {
-            self.registry.with_lock<Void>({ [attempt, ref! wake] state =>
+            self.bound().table.with_lock<Void>({ [attempt, ref! wake] state =>
                 state.finish(attempt, .failed, .reserved, wake);
             });
         }
@@ -1197,7 +1420,7 @@ public struct RequestManager: Movable, Sendable {
     /// 交还未完成的工作，同时返回原认领与输入是否有效。请求者可接管，纯观察者只接收原尝试的失败。
     public Bool abandon(self, Attempt attempt, Observation[]&? inputs = null) {
         _ wake! = list.ArrayList<Consumer>();
-        _ valid = self.registry.with_lock<Bool>({ [attempt, inputs, ref! wake] state =>
+        _ valid = self.bound().table.with_lock<Bool>({ [attempt, inputs, ref! wake] state =>
             state.finish(attempt, .missing, .direct, wake) && state.valid_inputs(inputs)
         });
         notify(wake, .missing);
@@ -1219,7 +1442,7 @@ public struct RequestManager: Movable, Sendable {
     ) {
         _ wake! = list.ArrayList<Consumer>();
         if (result != null && !self.verified(inputs)) { return false; }
-        _ ok = self.registry.with_lock<Bool>({
+        _ ok = self.bound().table.with_lock<Bool>({
             [ref self, attempt, result, inputs, retention, equivalence, probe, ref! wake] state =>
             if (inputs != null && result != null) {
                 if (!state.reserve(attempt, inputs, retention)) { return false; }
