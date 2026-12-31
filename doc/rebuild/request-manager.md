@@ -30,31 +30,35 @@
 `passes.run(ctx, unit, ask)`。宿主持有生产凭据时，使用 `stage.with_ask` 借出同一次生产的查询入口。
 宿主按需保留工作副本并安装输出，Request 核对版本、提交和通知。详见[转换阶段](ir-framework.md#转换阶段的请求边界)。
 
-**宿主生产。** 当前 Jiang 的[解析](../../src/compiler/jiang/syntax/parse.jiang#L3698)、[泛型准备](../../src/compiler/jiang/sema/generics/applications.jiang#L1736)
-和[语义任务](../../src/compiler/jiang/sema/tasks.jiang#L929)仍直接使用底层请求协议。目标是让普通计算共用注册规则和 `ask`，
-只在需要独占写入、挂起后接管或整组提交时由宿主管理生产权。下文的底层接口供这些宿主使用。
+**借用本次调用的数据。** [泛型准备](../../src/compiler/jiang/sema/generics/applications.jiang#L1738)用 `ctx.ask(key, compute, parent)`。
+命中直接返回属性。认领成功才运行 `compute`，它通过收到的 `ask` 读取本次依赖。闭包可以借用诊断和当前定义，
+调用结束后不会保存在 Context 中。相同键的计算应当等价，影响结果的输入仍须登记。结果失效后需要宿主再次提供计算。
+独立注册的规则可由运行时重放，继续按值复核。
 
-宿主需要独占工作根时，用 [try_start](../../src/compiler/ir/request/runtime.jiang#L1317) 一次取得生产权。
+**宿主生产。** [解析](../../src/compiler/jiang/syntax/parse.jiang#L3698)和[语义任务](../../src/compiler/jiang/sema/tasks.jiang)
+需要独占写入、挂起后接管或整组提交。下文的底层接口供这些宿主使用。
+
+宿主需要独占工作根时，用 [try_start](../../src/compiler/ir/request/runtime.jiang#L1321) 一次取得生产权。
 同键已完成或正忙时返回空，不启动第二次计算。需要区分命中、忙碌和等待的任务仍用 `try_request` 或 `request`，
-只有获得 `produce(ticket)` 的任务才调用 [production](../../src/compiler/ir/request/runtime.jiang#L1311) 接管凭据。
+只有获得 `produce(ticket)` 的任务才调用 [production](../../src/compiler/ir/request/runtime.jiang#L1315) 接管凭据。
 分步计算可同时移交已有读取，交接后凭据只由该生产者收尾。
 
 注册规则和宿主发布属性时共用[版本检查、换边与通知](../../src/compiler/ir/request/runtime.jiang#L1439)。
 规则按值复核，手动发布默认按版本。签名写入需要在声明图临界区内提交，沿用
-[commit_scoped](../../src/compiler/ir/request/runtime.jiang#L1371)，失败先回滚，释放借用后才唤醒等待者。
+[commit_scoped](../../src/compiler/ir/request/runtime.jiang#L1375)，失败先回滚，释放借用后才唤醒等待者。
 方言说明结果和输入如何稳定表达，构建宿主决定是否保存、保存位置和发布时机。
 
-[同步快捷发布](../../src/compiler/ir/request/runtime.jiang#L1400)只借用调用方的读取切片。
+[同步快捷发布](../../src/compiler/ir/request/runtime.jiang#L1404)只借用调用方的读取切片。
 它和注册规则都由生产者收尾。纯属性和外部写入共用[成功凭据及失败清理](../../src/compiler/ir/request/runtime.jiang#L1741)。
 临时正文用 `Production.temporary` 校验并归还认领。任务取回原始读取，待整组检查通过再发布可复核版本。
 底层 `finish` 和 `commit_scoped` 在预留失败时允许持票者重试。把认领移交给 `Production` 后，
 失败由生产者收尾，调用方无需再次交还。取消在析构时放弃未完成的认领，允许其他请求者接管。
 
-自定义派发通过 [dispatched](../../src/compiler/ir/request/runtime.jiang#L1050) 返回本次查询的结果与凭据。
-`RequestDispatch` 和宿主复核的最后一个参数为 `ir.RequestReceipt&!`。每次调用借出空槽，
+自定义派发通过 [dispatched](../../src/compiler/ir/request/runtime.jiang#L1051) 返回本次查询的结果与凭据。
+`ir.request.Dispatch` 和宿主复核的最后一个参数为 `ir.request.Receipt&!`。每次调用借出空槽，
 宿主成功时调用一次 `slot.add(read)`，或直接将槽交给 `resolve` 转发。已取得生产权并完成发布的宿主
 可用 `slot.add(ticket, value)`。普通命中和订阅从原生产轮次交付版本，避免按键回读。
-运行时检查键、值、会话和生产轮次，拒绝缺失或重复交付。任务累计读取仍按原顺序合并同一版本。
+运行时检查键、值、会话和生产轮次，拒绝缺失或重复交付。传入累计读取时，运行时在校验后直接登记，按原顺序合并同一版本。
 [方言归档](../../src/compiler/jiang/sema/tasks.jiang#L905)和正文或布局任务使用同一份凭据。
 同键等值重发时，旧读取仍会使生产失败，不能按键从历史读取中任选一个版本。
 
@@ -95,7 +99,7 @@ flowchart BT
 ## 2. RequestManager 在编译器中的位置
 
 [Context.shared](../../src/compiler/ir/schema.jiang#L1150) 让同一 Context 内的方言和编译任务共享
-[ir.RequestManager](../../src/compiler/ir/ir.jiang#L74)。
+[ir.RequestManager](../../src/compiler/ir/ir.jiang#L72)。
 
 ```text
 IR Context
@@ -127,7 +131,9 @@ IR Context
 `request` 是 IR 内建方言。运行时与方言同在 `ir/request/`，由 `Context` 持有请求表。
 运行时直接使用 IR 的属性和图存储，执行查询时无需构造投影，也无需了解 Jiang 签名或目标文件。
 
-导入 `ir` 后，运行时类型沿用 `ir.RequestManager`、`ir.RequestProduction` 和 `ir.RequestInput`。
+普通规则接收 `ir.RequestInput& ask`，返回 `ir.RequestClaim`。其中 `.ready(value)` 携带一个 `ir.Attribute`。
+顶层还保留 `ir.RequestManager` 和 `ir.RequestObservation`，供宿主持有请求表、核对输入版本。
+宿主用到的生产凭据、派发、复核和通知等类型从 `ir.request` 取得。
 [方言入口](../../src/compiler/ir/request.jiang)提供 `ir.request.export_records`
 和 `ir.request.Archive` 等接口。[公共方言入口](../../src/compiler/dialect.jiang)的 `dialect.request`
 指向同一命名空间。原先单独导入 `dialect/request` 目录的调用方改用 `ir.request`。
@@ -323,9 +329,9 @@ task.fail();
 return null;
 ```
 
-[`RequestProduction`](../../src/compiler/ir/request/runtime.jiang#L1566) 持有一次认领及其读取，负责提交或放弃。
+[`ir.request.Production`](../../src/compiler/ir/request/runtime.jiang#L1578) 持有一次认领及其读取，负责提交或放弃。
 `ask` 只借用它来读子项。回调返回后，宿主仍能检查依赖、写入共享结果和处理提交失败。
-取消或提前退出时，尚未完成的认领随 `RequestProduction` 释放。
+取消或提前退出时，尚未完成的认领随 `ir.request.Production` 释放。
 
 | 方法 | 用途 |
 |---|---|
@@ -357,7 +363,7 @@ return null;
 
 [正文和布局要求](../../src/compiler/jiang/sema/tasks.jiang#L905)由工作项分步执行。
 它们把已有认领借给 `dispatched`，由 `query_requirement` 将同一版本交给方言归档及工作项。
-普通规则的 `ask` 则经 `Production.query`、`RequestReads.query` 记录读取和失败。
+普通规则的 `ask` 则经 `Production.query`、`ir.request.Reads.query` 记录读取和失败。
 一次认领同时只能等待一个子项。并行分支分别保存读取，汇合后通过 `include` 移交。
 挂起和跨域返回时依赖仍归原尝试。
 
@@ -675,7 +681,7 @@ Jiang 已支持部分定义的语义复核、按组恢复元数据和[已登记�
 给 `n` 增加默认值后，两个声明键都没变，候选参数却变了。原调用必须重新求解，才能在调用位置报告歧义。
 单独修改函数体不改变这个名字结果。实际读取的签名、布局和实现选择仍由各自的证据验证。
 
-- **运行时**继续负责认领、等待、撤回和提交。`RequestProduction` 在挂起和重试之间持有本次尝试与读取集。
+- **运行时**继续负责认领、等待、撤回和提交。`ir.request.Production` 在挂起和重试之间持有本次尝试与读取集。
   试读未通过时丢弃候选读取，交给原生产者。实际查询失败、依赖环或版本冲突仍按原规则处理。
 - **生产者**定义稳定身份、真正影响结果的读取、结果等价条件及重绑方法。比如新重载加入时，
   由当前名字查找报告候选变化，由正常求解器重新选择。旧目标与新目标等值时，下游可以继续复用，直接读取者仍须发布新边。
@@ -734,7 +740,7 @@ diff <(sort build/before.requests) <(sort build/after.requests)
 其中包含版本、预期结果摘要和覆盖键、规则、结果、有序输入键值的 BLAKE3 摘要。实际值或产物引用由宿主提供。
 比较证据和调试文本都无法重建依赖。需要重新请求输入的方言使用 [Archive](../../src/compiler/ir/request/archive.jiang)。
 
-1. 调用 [resolve](../../src/compiler/ir/request/runtime.jiang) 时可借入 `RequestRestore`。
+1. 调用 [resolve](../../src/compiler/ir/request/runtime.jiang) 时可借入 `ir.request.Restore`。
    注册规则首次认领空项后才查找候选。已就绪的请求直接交付，待复核的请求沿当前图验证。
 2. `Archive.restore` 核对本轮保存策略、提供者、规则与分片校验和。
    [Reader.root](../../src/compiler/ir/serialization.jiang) 在当前 Context 重绑并验证区域，归档再核对目标键和边界。

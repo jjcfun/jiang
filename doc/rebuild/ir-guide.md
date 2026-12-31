@@ -2171,17 +2171,18 @@ Evaluate(N)          获取常量 N 的值
 Layout(Point)        获取 Point 的内存布局
 ```
 
-每个 Request 都有一个可以识别它的 Key，以及负责生产结果的规则。
+每个查询都有一个键。它的值可以由宿主提供，也可以由规则按需计算。
 
 以读取 `add` 的签名为例。假设宿主已经登记了相应的计算规则，`key` 是代表这个问题的 IR 属性。
 
 | 调用位置 | 如何读取 | 运行时记录什么 |
 |---|---|---|
 | 在外部发起查询 | `ctx.ask(key)` | 取得或计算该键的结果 |
+| 计算需要临时借用宿主数据 | `ctx.ask(key, compute)` | 未命中且取得生产权才调用计算，运行时不会保存闭包 |
 | 在另一条规则中读取 | 使用规则收到的 `ask(key)` | 将读取的版本记为当前计算的直接依赖 |
 
-如果检查 `main` 时需要 `add` 的签名，应采用第二种方式。这样修改签名后，运行时知道要复核 `main` 的检查结果。
-两种调用都返回查询状态，成功时从 `.ready(value)` 取得结果属性。下文的伪代码省略状态检查。
+如果检查 `main` 时需要 `add` 的签名，检查规则就调用收到的 `ask(signature_key)`。这样修改签名后，运行时知道要复核 `main` 的检查结果。
+这些调用都返回查询状态，成功时从 `.ready(value)` 取得结果属性。下文的伪代码省略状态检查。
 
 Jiang 的部分编译任务还要保管独占的操作树或协调一批声明的提交，它们会直接使用[宿主生产接口](request-manager.md#谁创建查询)。
 普通方言规则可将认领和等待交给运行时。
@@ -2364,32 +2365,20 @@ ctx.shared.register(shape, compute_shape);
 然后实现规则：
 
 ```jiang
-async Result compute_shape(
-    Context ctx,
-    Key key,
-    RequestInput ask
+async ir.RequestClaim compute_shape(
+    ir.Context& ctx, ir.Attribute key, ir.RequestInput& ask
 ) {
-    _ signature = ask(signature_key);
-
-    _ shape = calculate_shape(signature);
-
-    return ready(shape);
+    guard ask(signature_key) is .ready(signature) else { return .failed; }
+    return .ready(calculate_shape(signature));
 }
 ```
 
-这里最关键的是 `ask`。
-
-它允许用户方言在计算过程中，继续向统一请求调度器提出新的需求。
-
-甚至可以根据上一次请求的结果，动态决定下一次请求什么。
+`ask` 是借来的异步查询函数。它接收一个属性形式的键，成功时把值放在 `.ready(value)` 里。
+规则可以根据第一次的结果决定下一步读什么。下面只有选中的分支会记为本次计算的依赖。
 
 ```jiang
-_ source = ask(source_key);
-
-if source == A {
-    return ask(key_a);
-}
-
+guard ask(source_key) is .ready(source) else { return .failed; }
+if source == A { return ask(key_a); }
 return ask(key_b);
 ```
 

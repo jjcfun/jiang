@@ -875,22 +875,23 @@ public struct RequestManager: Movable, Sendable {
     /// 宿主转发到其他方言时，直接写入派发者借出的单项槽。
     public async Claim resolve(
         self, s.Context& ctx, s.Attribute key, Receipt&! receipt, Attempt? parent = null,
-        Dispatch&? dispatch = null, Fn<Void>&? before_wait = null, Restore&? restore = null
+        Dispatch&? dispatch = null, Fn<Void>&? before_wait = null, Restore&? restore = null,
+        Fn<async Claim, Ask&>&? compute = null
     ) {
         _ after! = Notifications();
         defer after.send();
-        return self.resolve_one(ctx, key, receipt, parent, dispatch, before_wait, restore, after$.mut_ref());
+        return self.resolve_one(ctx, key, receipt, parent, dispatch, before_wait, restore, after$.mut_ref(), compute);
     }
 
     async Claim resolve_one(
         self, s.Context& ctx, s.Attribute key, Receipt&! receipt, Attempt? parent, Dispatch&? dispatch,
-        Fn<Void>&? before_wait, Restore&? restore, Notifications&! after
+        Fn<Void>&? before_wait, Restore&? restore, Notifications&! after, Fn<async Claim, Ask&>&? compute = null
     ) {
         if (self.bound().context != ctx.identity || !ctx.interner().owns(key) || !self.refresh_inputs(key)) { return .failed; }
         _ claim = self.request(key, parent, before_wait = before_wait, receipt = receipt$.mut_ref());
         guard claim is .produce(ticket) else { return claim; }
         _ lease! = self.production(ticket);
-        _ result = lease.run(ctx, dispatch, before_wait, restore, after);
+        _ result = lease.run(ctx, dispatch, before_wait, restore, after, compute);
         if result is .ready(value) { receipt.add(ticket, value); }
         else { lease.fail(); }
         return result;
@@ -1046,20 +1047,23 @@ public struct RequestManager: Movable, Sendable {
         return result$.some();
     }
 
-    /// 派发只接受本次返回的单个凭据，归档和生产者使用同一版本。
+    /// 派发只接受直接子项的确切版本。布局等分步任务可暂存返回的凭据，稍后随产物提交。
     public async (Claim, Observation?) dispatched(
-        self, s.Context& ctx, s.Attribute key, Attempt owner, Dispatch& run
+        self, s.Context& ctx, s.Attribute key, Attempt owner, Dispatch& run, Reads&!? reads = null
     ) {
         Claim result! = .failed;
-        Observation? read! = null;
-        if (!ctx.interner().owns(key)) { return (result, read); }
+        Observation? version! = null;
+        if (self.bound().context != ctx.identity || !ctx.interner().owns(key) || !self.active(owner)) {
+            return (result, version);
+        }
         _ receipt! = Receipt();
         result = run(key, owner, receipt$.mut_ref());
         if result is .ready(value) {
-            read = receipt.verified(self, key, value);
-            if (read == null) { result = .missing; }
+            version = receipt.verified(self, key, value);
+            if (version == null) { result = .missing; }
+            else if reads$.move() is .some(batch) { version$.some().record(batch.entries$.mut_ref()); }
         }
-        return (result, read);
+        return (result, version);
     }
 
     public Bool current(self, Observation read) {
@@ -1538,9 +1542,7 @@ public struct Reads: Movable, Sendable {
             return manager.resolve(ctx, key, self.entries$.mut_ref(), owner,
                 before_wait = before_wait, restore = restore);
         }
-        _ result = manager.dispatched(ctx, key, owner, request);
-        if result[1] is .some(read) { read.record(self.entries$.mut_ref()); }
-        return result[0];
+        return manager.dispatched(ctx, key, owner, request, self$.mut_ref())[0];
     }
 
     public Void include(Self&! self, Observation[]& reads) {
@@ -1549,13 +1551,23 @@ public struct Reads: Movable, Sendable {
 
     /// 只供已完成结果复核。生产中的读取必须保留原版本，不能等值替换。
     public Bool refresh_equal(Self&! self, RequestManager& manager) {
-        for Int i in 0..self.entries.len() {
-            _ read = self.entries.get(i);
-            if (manager.current(read)) { continue; }
-            guard manager.read(read.key()) is .some(fresh) && fresh.value == read.value else { return false; }
-            self.entries.set(i, fresh);
-        }
-        return true;
+        if (self.entries.empty()) { return true; }
+        // 同一个临界区核对同一张表的全部值。失败时保留整组旧凭据。
+        return manager.bound().table.with_lock<Bool>({ [ref! self] state =>
+            Bool changed! = false;
+            for read in self.entries.slice() {
+                guard read.source.manager == state.identity && state.read(read.key()) is .some(fresh)
+                    && fresh.value == read.value else { return false; }
+                if (!read.same_version(fresh)) { changed = true; }
+            }
+            if changed {
+                for Int i in 0..self.entries.len() {
+                    _ key = self.entries.get(i).key();
+                    self.entries.set(i, state.read(key)$.some());
+                }
+            }
+            true
+        });
     }
 
     public Reads take(Self&! self) { return Reads(entries = self.entries.take()); }
@@ -1575,7 +1587,7 @@ public struct Production: Movable {
     /// 仅首次认领探测已有候选。复核旧边遇到变值时，直接执行本轮规则。
     async Claim run(
         Self&! self, s.Context& ctx, Dispatch&? dispatch, Fn<Void>&? before_wait, Restore&? restore,
-        Notifications&! after
+        Notifications&! after, Fn<async Claim, Ask&>&? compute
     ) {
         _ manager = self.manager;
         _ ticket = self.ticket;
@@ -1586,7 +1598,8 @@ public struct Production: Movable {
             if (!self.conclude(ok, after)) { return .failed; }
             return .ready(value);
         }
-        guard manager.rules.get(ctx.dialect_of(key).index) is .some(rule) else { return .missing; }
+        _ rule = manager.rules.get(ctx.dialect_of(key).index);
+        if (compute == null && rule == null) { return .missing; }
         _ check = manager.validate(ticket, { [manager, ctx, ticket, dispatch, before_wait, restore] child, slot =>
             if dispatch is .some(request) { return request(child, ticket, slot); }
             return manager.resolve(ctx, child, slot, ticket, before_wait = before_wait, restore = restore);
@@ -1606,13 +1619,18 @@ public struct Production: Movable {
             if cached is .some(value) && !ctx.interner().owns(value) { cached = null; }
             if (cached == null) { self.reads.entries.clear(); }
         }
-        _ run = rule$.get();
-        Claim result = if cached is .some(value) { .ready(value) } else {
+        Claim result = if cached is .some(value) { .ready(value) } else if compute is .some(local) {
+            self.with_ask<Claim>(ctx, { [local] ask => local(ask$.ref()) }, dispatch, before_wait, restore)
+        } else {
+            _ run = rule$.some()$.get();
             self.with_ask<Claim>(ctx, { [run, ctx, key] ask => run(ctx, key, ask$.ref()) },
                 dispatch, before_wait, restore)
         };
         if result is .ready(answer) && ctx.interner().owns(answer) {
-            if self.deliver(answer, null, after, .rule, .value) != null { return result; }
+            // 借用宿主的计算只对本次调用有效，失效后不能脱离宿主重放。
+            _ scoped = compute != null;
+            if self.deliver(answer, null, after, if scoped { Retention.discard } else { Retention.rule },
+                if scoped { Equivalence.version } else { Equivalence.value }) != null { return result; }
         }
         if self.failure is .some(problem) { return problem; }
         if result is .cycle { return .cycle; }
