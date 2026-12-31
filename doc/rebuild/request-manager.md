@@ -786,17 +786,17 @@ cache.archive = archive;
 定义自身经 [resolve_item](../../src/compiler/jiang/sema/resolution/signatures.jiang#L2780) 检查重载，实际读取的其他声明经
 [signature_read](../../src/compiler/jiang/sema/resolution/signatures.jiang#L4123) 取得本轮签名及凭据。
 两条路径都用 [Declaration.observation](../../src/compiler/jiang/sema/resolution/signatures.jiang#L102) 验证请求结果与声明一致。
-请求导出和检查复核共用[签名摘要](../../src/compiler/jiang/stable.jiang#L408)。导出只看已发布的类型绑定，
+请求导出和检查复核共用[签名摘要](../../src/compiler/jiang/stable.jiang#L409)。导出只看已发布的类型绑定，
 重查时可沿[声明解析](../../src/compiler/jiang/sema/resolution/signatures.jiang#L3001)补齐别名和布局。
 检查证明记录本定义的语法摘要、实际读取的稳定声明键与签名摘要，以及[名字查询的输入和结果](#哪些复核规则应当共用)。
-普通检查命中不发布正文。恢复模板时，[新取得的名字凭据](../../src/compiler/jiang/sema/cache.jiang#L879)暂存在当前模板内，
+普通检查命中不发布正文。恢复模板时，[新取得的名字凭据](../../src/compiler/jiang/sema/cache.jiang#L832)暂存在当前模板内，
 [整份证明通过](../../src/compiler/jiang/sema/cache.jiang#L1288)后才保留，随后仍经本轮提交检查。
 链接声明重新经过当前 ABI 检查，共用一个链接符号的声明仍按各自的签名核对调用权限。
 [按需装入](incremental.md#按需装入时检查哪些实现)时还要区分两类读取。查询重载的签名只影响候选选择，
 要求实现的边决定哪些库函数也必须通过检查。检查从所有用户定义出发，运行时发射另从当前发射根出发。
 [模板应用](../../src/compiler/jiang/sema/cache.jiang#L690)的检查边指向原始声明。具体实参和实例签名沿用现有应用证明。
 模板转发的直接读取全部通过后，才可沿检查边跳过旧正文。若内层模板失效，
-[同时撤回](../../src/compiler/jiang/sema/cache.jiang#L1379)对失效模板的已检查标记和待重放边，
+[同时撤回](../../src/compiler/jiang/sema/cache.jiang#L1319)对失效模板的已检查标记和待重放边，
 让原队列从源码重新收集。泛型调用还按[具体参数](../../src/compiler/jiang/sema/bodies.jiang#L1845)补齐析构依赖，
 使首次检查和跨进程重放看到同一组必需实现。
 对于按需库内的 [`extern` 声明](incremental.md#按需装入时检查哪些实现)，实际使用仍触发当前的签名与链接检查。
@@ -909,11 +909,13 @@ cache.archive = archive;
 - [文件语义记录](incremental.md#语义记录和原生交付)提供声明、定义证明、可重绑的模板与方言结果。按实际读取复核，未覆盖项回到正常检查。
 - [驱动](../../src/compiler/driver/cli.jiang#L284)把旧清单的 `stages` 交给转换路径，按当前定义、规则和输入复核 Core、引用及文件对象。
 - [请求节](../../src/compiler/jiang/records.jiang#L151)保留稳定键、名称、有序证据摘要和签名附带的检查摘要。
-  导出成功参与整组复用资格判定。旧请求节用于[交付对照](../../src/compiler/backend/manifest.jiang#L312)及[重新链接时转录](../../src/compiler/backend/manifest.jiang#L252)。
+  导出成功参与整组复用资格判定。旧请求节用于[交付对照](../../src/compiler/backend/manifest.jiang#L339)及[重新链接时转录](../../src/compiler/backend/manifest.jiang#L280)。
   显式转储才会[投影成请求方言 Body](../../src/compiler/jiang/compile.jiang#L59)。
 
 **导出资格与对照明细分开。** `records.collect` 检查生产者、重复稳定键、读取闭合和证明覆盖，
-并在交付前核对整批版本。无消费者、无需求值且已有独立检查证明的正文可以省去单独一行。
+并在交付前核对整批版本。导出与常量恢复共用[已发布正文摘要](../../src/compiler/jiang/stable.jiang#L475)，
+按同一凭据覆盖正文和局部函数。求值键由[求值器](../../src/compiler/jiang/comptime/constants.jiang#L23)核对方言、符号和类型。
+无消费者、无需求值且已有独立检查证明的正文可以省去单独一行。
 [独立选定的实现](../../src/compiler/jiang/sema/generics/applications.jiang#L777)按声明顺序汇入组约束与求值依赖。
 调用点的候选读取和常量读取仍按实际顺序记录。
 

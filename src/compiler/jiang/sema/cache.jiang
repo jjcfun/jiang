@@ -127,7 +127,7 @@ struct Module: Movable {
     @life(return: (bytes, bytes))
     (UInt8[]&, UInt8[]&)? row(UInt8[]& bytes, Int&! cursor) {
         _ start = cursor$.get();
-        if (bytes.length - start < 72) { return null; }
+        if (bytes.length - start < 72 || fields.word(bytes, start + 64) > 1) { return null; }
         cursor$.set(start + 72);
         guard fields.take(bytes, cursor) is .some(proof) && proof.length >= 64 else { return null; }
         return (bytes[start..start + 72], proof);
@@ -707,6 +707,14 @@ struct Bindings: Movable {
         return true;
     }
 
+    /// 只有正式构造查询还能直接按字段构造时，旧的隐式构造才有效。扩展按调用点判断。
+    async Bool implicit_record(
+        convert.Context& p, jiang.signatures.Index& index, ir.Type t, ir.Location site
+    ) {
+        _ choices = try index.constructor(p.ctx$.ref(), p.resolution$.ref(), t, site) catch { return false; };
+        return choices.direct is .some(.record(_, _, _, _));
+    }
+
     /// 局部构造的记录可能从未出现在函数签名中。仅在首次重查这个名字时求出声明布局。
     /// 在构造点重新实例化，约束或可见扩展改变时交回完整求解。
     async Bool record_matches(
@@ -720,11 +728,8 @@ struct Bindings: Movable {
         _ batch! = jiang.generic_checks.Batch();
         _ t = try index.instantiate(ctx, p.resolution$.ref(), pattern, jiang.Instance(application = app),
             caller.location, batch$.mut_ref()) catch { return false; };
-        if (!batch.items.empty() || !batch.requirements.items.empty() || ids.accessible_layout(t) != layout) {
-            return false;
-        }
-        _ choices = try index.constructor(ctx, p.resolution$.ref(), t, caller.location) catch { return false; };
-        return choices.direct is .some(.record(_, _, _, _));
+        return batch.items.empty() && batch.requirements.items.empty() && ids.accessible_layout(t) == layout
+            && Self.implicit_record(p, index, t, caller.location);
     }
 
     async Bool recheck(
@@ -812,14 +817,13 @@ struct Bindings: Movable {
                     resolve = true);
                 if (fact != fields.hash_at(bytes, i)) { return false; }
                 if kind == 8 {
-                    // 用调用点的可见范围重查扩展。单看记录的成员表会漏掉新增的扩展构造器。
                     guard names.container(ctx, owner$.get(), label) is .some(symbol)
                         && p.resolution.layout(ctx, symbol) is .some(t)
-                        && ctx.intern_symbol(symbol, "init") is .some(name) else { return false; }
-                    _ choices = try index.constructor(ctx, p.resolution$.ref(), t, caller.location)
-                        catch { return false; };
-                    guard choices.direct is .some(.record(_, _, _, _)) else { return false; }
-                    if (caller.generic != null) { request = p.resolution.ops.lookup_key(ctx, name); }
+                        && Self.implicit_record(p, index, t, caller.location) else { return false; }
+                    if caller.generic != null {
+                        guard ctx.intern_symbol(symbol, "init") is .some(name) else { return false; }
+                        request = p.resolution.ops.lookup_key(ctx, name);
+                    }
                 } else if caller.generic != null {
                     request = jiang.type_bindings.lookup_key(ctx, owner$.get(), jiang.spelling(ctx, label));
                 }
@@ -1214,12 +1218,16 @@ public struct Cache: Movable {
 
     async Void restore_rows(
         Self&! self, convert.Context& p, jiang.FunctionOps ops, stable.Identities&! ids,
-        jiang.signatures.Index& index, Int owner, Bool checking, UInt8[]& bytes, Bool generic,
+        jiang.signatures.Index& index, Int owner, Bool checking, Bool generic,
         templates.Images&! images, Bool replay, checked.Dependencies&! path
     ) {
         _ names = ids.names;
         _ ctx = ids.ctx;
+        // 模板先行时保留同一份记录供普通定义复核，末次读取后直接释放。
+        _ rows = self.modules.mut_ref_at(owner).previous.take();
+        defer { if (generic) { self.modules.mut_ref_at(owner).previous = rows; } }
         if (!replay && self.bindings.demand.has(owner)) { return; }
+        _ bytes = rows.slice();
         Int pos! = 0;
         while pos < bytes.length {
             guard Module.row(bytes, pos$.mut_ref()) is .some(head, proof) else { return; }
@@ -1232,7 +1240,7 @@ public struct Cache: Movable {
             guard !header.method.external() && header.owner == owner
                 && self.bindings.entries.get(header.input) is .some(entry)
                 && entry.generic == generic
-                && entry.declaration == declaration && mode <= 1 else { continue; }
+                && entry.declaration == declaration else { continue; }
             // 使用声明检查的正常入口，重载、默认参数、契约和布局都由当前语义查询决定。
             _ resolved = try index.resolve_item(ctx, p.resolution$.ref(), ops, ids.files.ref_at(header.input))
                 catch { continue; };
@@ -1298,9 +1306,7 @@ public struct Cache: Movable {
         // 模板先于调用方复核，跨文件顺序不能影响实例是否命中。
         if self.generic > 0 {
             for Int i in 0..self.modules.len() {
-                _ rows = self.modules.mut_ref_at(i).previous.take();
-                self.restore_rows(p, ops, ids$.mut_ref(), index, i, checking, rows.slice(), true, images, replay, path);
-                self.modules.mut_ref_at(i).previous = rows;
+                self.restore_rows(p, ops, ids$.mut_ref(), index, i, checking, true, images, replay, path);
             }
             for header in index.symbols_view().function_headers() {
                 if (header.generic == null) { continue; }
@@ -1316,8 +1322,7 @@ public struct Cache: Movable {
             }
         }
         for Int i in 0..self.modules.len() {
-            _ rows = self.modules.mut_ref_at(i).previous.take();
-            self.restore_rows(p, ops, ids$.mut_ref(), index, i, checking, rows.slice(), false, images, replay, path);
+            self.restore_rows(p, ops, ids$.mut_ref(), index, i, checking, false, images, replay, path);
         }
         if replay && self.has_prototypes && !images.empty() {
             for header in ids.names.function_headers() {
@@ -1623,11 +1628,8 @@ struct Values: Movable {
         _ key = p.resolution.ops.body_key(ctx, symbol);
         guard ctx.shared.read(key) is .some(read) else { return; }
         _ id = ids.symbol(symbol);
-        _ content! = Fields();
-        if !functions.visit_published(ctx.shared$.ref(), symbol, read, { [ids, ref! content] body =>
-            content.add(ids.body(body));
-        }) { return; }
-        self.bodies.set(key, (id, content.finish()));
+        guard stable.published_body(ids, functions, symbol, read) is .some(content) else { return; }
+        self.bodies.set(key, (id, content));
         self.current.set(id, read);
     }
 

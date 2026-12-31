@@ -5329,12 +5329,15 @@ JIANG
   reject_edit 'recursive default expression'
   grep -q recursive_parameter_default "$dir/cached" || fail "expected recursive default"
 
-  # 借用默认值涉及调用点的互斥检查，签名相同也必须重看默认表达式。
+  # 默认表达式在调用点展开。用局部变量隔离互斥检查，避免可变全局借用先被拒绝。
   cache="$dir/borrowed-defaults"
   cat >"$main" <<'JIANG'
-Int left! = 1;
-Int right! = 2;
-Int read(Int&! x = left$.mut_ref(), Int& y = right$.ref()) { x$.get() + y$.get() }
+Int sum(Int&! x, Int& y) { x$.get() + y$.get() }
+Int read(Int value = {
+    Int left! = 1;
+    Int right = 2;
+    sum(left$.mut_ref(), right$.ref())
+}) { value }
 Int main() { read() }
 JIANG
   verify_sema borrowed_first 0 0 1
@@ -5342,6 +5345,21 @@ JIANG
   cp "$dir/borrow_conflict" "$main"
   reject_edit 'borrowed defaults alias after an edit'
   grep -q mutable_borrow_conflict "$dir/cached" || fail "expected conflicting default borrows"
+
+  # 只读全局允许共享借用。只改默认值的来源时，同一签名不能掩盖非法借用。
+  cache="$dir/global-defaults"
+  cat >"$main" <<'JIANG'
+Int left = 1;
+Int right = 2;
+Int writable! = 3;
+Int read(Int& x = left$.ref(), Int& y = right$.ref()) { x$.get() + y$.get() }
+Int main() { read() }
+JIANG
+  verify_sema global_first 0 0 1
+  sed 's/right[$].ref()/writable$.ref()/' "$main" >"$dir/global_conflict"
+  cp "$dir/global_conflict" "$main"
+  reject_edit 'default borrows a mutable global after an edit'
+  grep -q mutable_global_borrow "$dir/cached" || fail "expected mutable global borrow"
 
   # 字段默认函数也通过签名读取。类型名已绑定但布局未就绪时，必须按所属文件请求布局。
   cache="$dir/fields"

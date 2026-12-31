@@ -227,7 +227,9 @@ CLI 通过 `--artifact-cache-dir` 显式选择磁盘缓存目录。`--artifact-s
 对象命中率本身无法说明跳过了多少正文检查和转换。[自编译对照](../develop.md#编译器自身的缓存对照)说明测量口径。
 
 **按需查看对照明细。** 默认保留请求键、名称、逐项有序证据的 BLAKE3 摘要和签名附带的检查摘要。
-LLVM 对照证据也可折叠，额外动态读取标记单独保留。对象行保留 LLVM、对象键和内容摘要，只折叠符号串。发射节按实际顺序取摘要。
+LLVM 对照证据也可折叠，额外动态读取标记单独保留。对象行保留 LLVM、对象键和内容摘要。
+普通模式下，新生成和提前命中的对象都在[交给后端](../../src/compiler/backend/manifest.jiang#L231)时折叠符号串，
+已折叠的旧符号摘要原样保留。发射节按实际顺序取摘要。
 普通模式按单元、引用和对象顺序写入，到 64 KiB 时处理完整块。保留链值和末段，最终摘要与完整字节一次计算一致。
 引用队列仍保留到写出引用数量，单个符号字段也可能超过分批阈值。
 声明与正文的[请求导出](request-manager.md#导出成功结果)始终检查生产者、版本和证明覆盖。
@@ -651,7 +653,8 @@ flowchart TD
    缺少证明、无可用正文或检查失败时执行转换。涉及任务或协程计划的根仍走原有降级路径。
 2. **引用。** 对常量绑定后的正文，保留有引用的操作序号。空表也有效。摘要匹配时，
    [扫描器](../../src/compiler/jiang/conversion/reachability.jiang)只访问这些位置，从当前操作读取目标。
-   未命中则扫描全部操作并收集位置。每轮从当前发射根重新入队，重选调用、取址、共享实例、静态初值和堆支持，
+   命中时直接借用上轮的位置编码，未命中则扫描全部操作并收集位置。
+   每轮从当前发射根重新入队，重选调用、取址、共享实例、静态初值和堆支持，
    包括隐式析构和合成入口。发生实例合并时，[保存两份摘要](../../src/compiler/jiang/conversion/summary.jiang#L352)。
    改指前的摘要用于定位引用，改指后的摘要用于 LLVM 与文件对象键。未改指时两者共用一份。
 3. **LLVM 转换。** 按实例改指后的输入、目标和有序规则复核工作线程的结果。提前命中对象的单元沿用对应的 LLVM 证据，
@@ -680,18 +683,19 @@ flowchart TD
 
 [发射器](../../src/compiler/jiang/conversion/runtime.jiang)完成 Core 绑定、可达性和分组后判断对象是否可复用。
 可验证的工具链上，能够核对全部签名、操作和可见布局时，可以在执行 LLVM Pass 前复用。
-[单元键](../../src/compiler/jiang/conversion/summary.jiang#L419)包含按发射顺序排列的成员、来源、已绑定正文、
+[分组](../../src/compiler/jiang/conversion/runtime.jiang#L178)接纳定义时登记提供方并排除重复身份。
+[单元键](../../src/compiler/jiang/conversion/summary.jiang#L409)只记录一次共同的源文件，再按发射顺序记录成员、已绑定正文、
 直接调用和取址的目标与可见性、启动入口、宿主模式和有序规则。目标、模式、产物种类、编译器和工具由清单上下文及命令核对。
-间接调用核对[同步函数指针的调用约定](../../src/compiler/jiang/conversion/summary.jiang#L462)。实际目标由各自的取址操作引入。
+间接调用核对[同步函数指针的调用约定](../../src/compiler/jiang/conversion/summary.jiang#L456)。实际目标由各自的取址操作引入。
 指针可以来自参数、返回值或控制流汇合。各分支的取址都要保留，间接调用本身不增加直接调用边。
 [带契约的回调](../../script/artifact_cache_smoke.sh#L853)还须复核借用来源、可写权限和 `unsafe`。
 
-[裸指针写入](../../src/compiler/jiang/conversion/summary.jiang#L480)与普通存储使用同一条[发射路径](../../src/compiler/backend/emit.jiang#L1676)。
+[裸指针写入](../../src/compiler/jiang/conversion/summary.jiang#L474)与普通存储使用同一条[发射路径](../../src/compiler/backend/emit.jiang#L1676)。
 操作本身没有额外调用，仍须检查写权限和逃逸。[析构中的写入](../../script/artifact_cache_smoke.sh#L3797)
 也能随已复核的析构器提前命中对象。
 
 局部存储、读写、构造和取字段可以透过借用或指针依赖另一份文件的布局。
-从[全部 SSA 值](../../src/compiler/jiang/conversion/summary.jiang#L438)和[函数签名](../../src/compiler/jiang/conversion/summary.jiang#L382)
+从[全部 SSA 值](../../src/compiler/jiang/conversion/summary.jiang#L428)和[函数签名](../../src/compiler/jiang/conversion/summary.jiang#L384)
 递归访问字段、参数和结果。结构类型与内建闭包的签名已进入正文摘要，只需追加[名义布局](../../src/compiler/jiang/stable.jiang#L299)，
 同一单元中每个类型只遍历一次。名义布局直接计入单元键，泛型记录同时约束声明、有序实参和字段布局。
 本轮由实际 Core 成员提供类型，无需从旧布局列表重新实例化。
@@ -700,13 +704,13 @@ flowchart TD
 字段偏移仍可能改变，构造方和读取方都要重新发射。
 
 [堆操作](../../src/compiler/jiang/conversion/context.jiang#L518)影响分配器需求，不增加 Jiang 函数目标。
-[分文件发射](../../src/compiler/jiang/conversion/runtime.jiang#L288)按当前单元的实际使用和已有声明引入运行库符号。
+[分文件发射](../../src/compiler/jiang/conversion/runtime.jiang#L284)按当前单元的实际使用和已有声明引入运行库符号。
 正文、布局、宿主模式与链接名共同约束这项结果。整模块发射仍用当轮可达队列汇总的堆需求。
 链接参数不改变单元键。含类型标记、协程、断言位置、内联汇编或额外 LLVM 动态读取时继续正常发射。
 
 初值经本轮求值物化后可按[全局定义规则](../../src/compiler/jiang/conversion/summary.jiang#L283)验证恢复的 Core。
-[存储单元](../../src/compiler/jiang/conversion/summary.jiang#L444)还核对元素布局和内部写权限。
-[取址](../../src/compiler/jiang/conversion/summary.jiang#L467)必须确认本轮提供方、外部链接或私有字节。
+[存储单元](../../src/compiler/jiang/conversion/summary.jiang#L435)还核对元素布局和内部写权限。
+[取址](../../src/compiler/jiang/conversion/summary.jiang#L461)必须确认本轮提供方、外部链接或私有字节。
 紧凑记录初值的重定位可能影响链接参数，继续交给发射器处理。
 
 - 命中时从阶段记录取得符号摘要、LLVM 摘要、对象键与内容摘要。
