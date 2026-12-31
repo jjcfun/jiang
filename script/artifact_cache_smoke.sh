@@ -510,12 +510,15 @@ check_coroutine_plans() (
       expect_exit "$dir/$variant" "$code"
       nm "$dir/$variant" | awk '/\.jiang\.[fg]/ {print $NF}' | LC_ALL=C sort >"$dir/$variant.symbols"
     done
+    [ -s "$dir/empty.symbols" ] || fail "missing coroutine symbols"
     cmp "$dir/active.symbols" "$dir/empty.symbols"
     # 逐对象比较冷、热路径的实际结果，覆盖帧布局、恢复入口和清理函数。
     for object in "$cache"/*.o; do cmp "$object" "$dir/$mode/${object##*/}"; done
     require_stat_eq "$log" artifact_plan_verified 0
     log="$dir/$mode-$label-active.log"
     require_stat_eq "$log" artifact_manifest_published 1
+    require_stat_eq "$log" artifact_frontend_count 1
+    require_stat_eq "$log" artifact_prediction_mismatch 0
   }
   for mode in debug release; do
     cat >"$main" <<'JIANG'
@@ -574,6 +577,9 @@ JIANG
 # 同一静态域经两个文件调用。同类型、同配置的独立声明必须创建第二个执行器。
 check_static_domains() (
   local dir="$WORK_DIR/domain identity" mode cache log
+  domain_symbols() {
+    nm "$1" | awk '/\.jiang\.type\./ {print $NF}' | LC_ALL=C sort
+  }
   mkdir -p "$dir"
   cat >"$dir/domains" <<'JIANG'
 Int created! = 0;
@@ -613,23 +619,26 @@ Int main() {
 JIANG
   for mode in debug release; do
     cache="$dir/cache-$mode"
-    log="$dir/$mode.log"
+    log="$dir/$mode-first.log"
     cp "$dir/domains" "$dir/domains.jiang"
     cp "$dir/entry" "$dir/main.jiang"
     compile_executable "$JIANGC" "$cache" "$log" "$dir/app" "$dir/main.jiang" "$mode"
     expect_exit "$dir/app" 42
-    nm "$dir/app" | awk '/\.jiang\.type\./ {print $NF}' | LC_ALL=C sort >"$dir/original"
+    domain_symbols "$dir/app" >"$dir/original"
     { printf 'Int unrelated() { 99 }\n'; cat "$dir/domains"; } >"$dir/domains.jiang"
     sed 's/{ 12 }/{ 13 }/' "$dir/entry" >"$dir/main.jiang"
+    log="$dir/$mode-edited.log"
     compile_executable "$JIANGC" "$cache" "$log" "$dir/app" "$dir/main.jiang" "$mode"
     expect_exit "$dir/app" 43
     require_stat_eq "$log" artifact_object_miss 1
     require_stat_ge "$log" artifact_object_hit 2
-    nm "$dir/app" | awk '/\.jiang\.type\./ {print $NF}' | LC_ALL=C sort >"$dir/edited"
+    domain_symbols "$dir/app" >"$dir/edited"
     cmp "$dir/original" "$dir/edited"
     [ "$(wc -l <"$dir/edited")" -ge 2 ] || fail "missing static domain markers"
-    compile_executable "$JIANGC" "$dir/cold-$mode" "$log" "$dir/cold" "$dir/main.jiang" "$mode"
+    compile_executable "$JIANGC" "$dir/cold-$mode" "$dir/$mode-clean.log" "$dir/cold" "$dir/main.jiang" "$mode"
     expect_exit "$dir/cold" 43
+    domain_symbols "$dir/cold" >"$dir/clean"
+    cmp "$dir/clean" "$dir/edited"
     for object in "$dir/cold-$mode"/*.o; do cmp "$object" "$cache/${object##*/}"; done
   done
   # 跨文件混合新旧对象后再次验证互斥，另一个同类型域必须可以同时运行。
@@ -667,10 +676,10 @@ Int main() {
 JIANG
   for mode in debug release; do
     cache="$dir/serial-$mode"
-    log="$dir/serial-$mode.log"
     cp "$dir/serial" "$dir/domains.jiang"
     cp "$dir/parallel" "$dir/main.jiang"
     for code in 14 15; do
+      log="$dir/serial-$mode-$code.log"
       if [ "$code" = 15 ]; then
         { printf 'Int unrelated() { 7 }\n'; cat "$dir/serial"; } >"$dir/domains.jiang"
         sed 's/+ 10$/+ 11/' "$dir/parallel" >"$dir/main.jiang"
@@ -4548,6 +4557,14 @@ JIANG
     require_stat_eq "$log" artifact_frontend_count 1
     expect_exit "$output" "$expected"
   }
+  reject_language() {
+    local phase="$1"
+    if build_language "$phase"; then fail "accepted invalid language $phase"; fi
+    if (cache="$dir/$phase-cache"; build_language "${phase}_clean"); then fail "accepted clean $phase"; fi
+    cmp "$dir/$phase.log" "$dir/${phase}_clean.log"
+    cmp "$output" "$dir/before"
+    cmp "$image" "$dir/saved"
+  }
   check_language cold 42
   check_language warm 42
   require_stat_ge "$log" artifact_check_hit 1
@@ -4578,16 +4595,12 @@ JIANG
   cp "$image" "$dir/saved"
   cp "$helper" "$dir/original"
   printf 'public Int invalid(\n' >"$helper"
-  if build_language broken; then fail "reused application with broken language helper"; fi
+  reject_language broken
   grep -Fq 'policy.jiang' "$log" || fail "missing provider diagnostic"
   cp "$dir/original" "$helper"
   cp "$input/package.jiang" "$dir/package"
   sed 's/"table"/"other"/' "$dir/package" >"$input/package.jiang"
-  if build_language mapping; then fail "ignored changed language mapping"; fi
-  if (cache="$dir/unmapped"; build_language mapping_clean); then fail "expected invalid mapping"; fi
-  cmp "$dir/mapping.log" "$dir/mapping_clean.log"
-  cmp "$output" "$dir/before"
-  cmp "$image" "$dir/saved"
+  reject_language mapping
   cp "$dir/package" "$input/package.jiang"
   sed 's/return "21"/return "22"/' "$dir/original" >"$helper"
   check_language implementation 46
@@ -4791,6 +4804,8 @@ EOF
     if [ "$action" = add ]; then
       if run_manifest rejected; then fail "foreign package accepted"; fi
       grep -Fq 'cross_package_file_import' "$log"
+      if (cache="$dir/foreign"; run_manifest rejected_clean); then fail "foreign package accepted"; fi
+      cmp "$dir/rejected.log" "$dir/rejected_clean.log"
       mv "$dir/sub/package.jiang" "$dir/added"
     fi
   done
@@ -4844,17 +4859,22 @@ T same<T>(T v) { v }
 Int number! = same<Int>(0);
 Int main() { number + read<B>(B(n = 41)) + read<A>(A(n = 1)) }
 EOF
-  JIANG_ARTIFACT_DETAILS=0 run_manifest proof-cold
-  local proof_image detailed_size
+  JIANG_ARTIFACT_DETAILS=1 run_manifest proof-cold
+  local proof_image detailed_size count
   proof_image="$(find "$cache" -name '*.jiangbuild' -type f)"
-  for action in proof-hot proof-repeat; do
-    if [ "$action" = proof-hot ]; then
-      JIANG_ARTIFACT_DETAILS=1 run_manifest "$action"
-      detailed_size="$(wc -c <"$proof_image")"
-    else
+  detailed_size="$(wc -c <"$proof_image")"
+  count="$(stat_value "$log" artifact_recorded_requests)"
+  [ "$count" -gt 0 ] || fail "empty request set"
+  expect_exit "$dir/app" 42
+  # 冷、热、再热保留明细，再双向切换摘要，保证比较不依赖上一轮的存储形式。
+  for action in proof-hot proof-repeat proof-compact proof-expanded; do
+    if [ "$action" = proof-compact ]; then
       JIANG_ARTIFACT_DETAILS=0 run_manifest "$action"
       [ "$(wc -c <"$proof_image")" -lt "$detailed_size" ] || fail "expected compact comparison records"
+    else
+      JIANG_ARTIFACT_DETAILS=1 run_manifest "$action"
     fi
+    require_stat_eq "$log" artifact_recorded_requests "$count"
     require_stat_eq "$log" artifact_manifest_published 1
     require_stat_eq "$log" artifact_emission_same 1
     require_stat_eq "$log" artifact_objects_same 1
