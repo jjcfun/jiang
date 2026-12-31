@@ -9,7 +9,6 @@ alias analysis = import "./analysis.jiang";
 alias check = import "./verify.jiang";
 alias conversion = import "./conversion.jiang";
 alias small = import "../support/small_vector.jiang";
-alias list = import "../support/list.jiang";
 
 /// 沿用调用者的执行域，在整个回调期间独占当前 IR 单元。
 public alias OperationPass = RawFn<async check.Issue?, s.Context&, ops.Operation&!, requests.Ask&>;
@@ -45,33 +44,6 @@ public struct PassManager: Movable {
         self.steps.add(Step(input = input, output = output, action = .run(callback)));
     }
 
-    /// 按首步的输入操作收集独立根。调度队列借用输入树，归还前不能改动容器。
-    @life(return: tree)
-    public list.ArrayList<ops.Operation&> select(self, s.Context& ctx, ops.Operation& tree) {
-        _ out! = list.ArrayList<ops.Operation&>();
-        if (!self.steps.empty()) { Self.collect(ctx, tree, self.steps.get(0).input, out$.mut_ref()); }
-        return out;
-    }
-
-    /// 只保存从输入树借到的独立根。通用遍历回调的参数只在调用期间有效。
-    @life(out.a: tree)
-    Void collect(
-        s.Context& ctx, ops.Operation& tree, s.OperationName input, list.ArrayList<ops.Operation&>&! out
-    ) {
-        if (!tree.belongs_to(ctx)) { return; }
-        if (tree.name() == input) { out.add(tree); }
-        for ref child in tree.child_roots() { Self.collect(ctx, child, input, out); }
-    }
-
-    /// 有状态 Pass 直接借用容器的连续子根。返回半开区间终点，遇到其他操作或容器末尾即停止。
-    /// 预算只限制是否继续选根，最后一个根可以单独超出预算。
-    public Int select_batch(
-        ops.Operation& tree, s.OperationName input, Int first, Int width, Int budget
-    ) {
-        return Self.select_range<ops.Operation>(tree, { owner, i => owner.child_roots()[i]$.ref() },
-            input, first, tree.child_roots().length, width, budget);
-    }
-
     /// 按执行时借用的独立根选取连续区间。所有者给出容器边界，选根不复制正文或索引。
     @life(view.r: view.x)
     public Int select_range<T>(
@@ -87,6 +59,12 @@ public struct PassManager: Movable {
             end += 1;
         }
         return end;
+    }
+
+    check.Issue? check_input(s.Context& ctx, ops.Operation& unit, s.OperationName input) {
+        if (!unit.belongs_to(ctx)) { return check.issue(unit, unit.root(), .foreign_context); }
+        if (unit.name() != input) { return check.issue(unit, unit.root(), .pass_input); }
+        return null;
     }
 
     /// 转换目标已校验输出结构。其他 Pass 只有完整返回后才校验。
@@ -110,9 +88,7 @@ public struct PassManager: Movable {
         FnOnce<async Bool, T&!> action, ops.Operation&? source = null
     ) {
         _ before = source ?? view(unit$.ref());
-        _ root = before.root();
-        if (!before.belongs_to(ctx)) { throw check.issue(before, root, .foreign_context); }
-        if (before.name() != input) { throw check.issue(before, root, .pass_input); }
+        if Self.check_input(ctx, before, input) is .some(issue) { throw issue; }
         Self.begin(ctx, input, output);
         if (!action(unit$.mut_ref())) { return false; }
         _ analyses! = analysis.AnalysisManager();
@@ -120,58 +96,21 @@ public struct PassManager: Movable {
         return true;
     }
 
-    /// 每个独立根只认领一次。宿主发布输入正文、目标及有序规则表的版本，不能按键重取新版本。
-    @life(return: ctx)
-    public requests.Production? start(
-        s.Context& ctx, s.Attribute key, requests.Observation input, requests.Observation target,
-        requests.Observation rules
-    ) {
-        guard ctx.interner().owns(key) && ctx.shared.try_start(key) is .some(work) else { return null; }
-        _ stage! = work;
-        if (!stage.observe(input) || !stage.observe(target) || !stage.observe(rules)) { return null; }
-        return stage;
-    }
-
-    /// 保留已交付的正文，整条流程只创建一个工作副本。独占输出槽归还前先安装结果，再通知订阅者。
-    public async check.Issue? run_stage(
-        self, s.Context& ctx, s.Attribute key, ops.Operation& source, requests.Observation input,
-        requests.Observation target, requests.Observation rules, ops.Operation&! output
-    ) {
-        if (!source.belongs_to(ctx)) { return check.issue(source, source.root(), .foreign_context); }
-        guard Self.start(ctx, key, input, target, rules) is .some(production)
-            else { return check.issue(source, source.root(), .pass_input); }
-        _ stage! = production;
-        s.Replacement[0] empty = [];
-        _ work! = source.clone_with(ctx, empty[..]);
-        if self.run(ctx, work$.mut_ref(), stage$.mut_ref()) is .some(issue) { return issue; }
-        _ after! = requests.Notifications();
-        defer after.send();
-        if (stage.publish(key, after$.mut_ref()) == null) { return check.issue(source, source.root(), .pass_input); }
-        output$.set(work);
-        return null;
-    }
-
-    /// 一次性改写直接查询 Context。已有阶段时，规则的查询归入同一次生产，由宿主验证并提交。
-    public async check.Issue? run(
-        self, s.Context& ctx, ops.Operation&! unit, requests.Production&!? stage = null
-    ) {
-        if stage$.move() is .some(active) {
-            return active.with_ask<check.Issue?>(ctx, { [ref self, ctx, unit] ask =>
-                self.run(ctx, unit, ask$.ref())
-            });
-        }
+    /// 一次性改写按需查询 Context，不创建阶段请求。
+    public async check.Issue? run(self, s.Context& ctx, ops.Operation&! unit) {
         requests.Ask ask = { [ctx] key => ctx.ask(key) };
         return self.run(ctx, unit, ask$.ref());
     }
 
-    /// 只改写宿主独占的工作正文。前置决策、全部步骤和最终验证由同一次生产覆盖。
+    /// 改写宿主独占的工作根。全部步骤沿用调用方借出的查询入口。
     public async check.Issue? run(self, s.Context& ctx, ops.Operation&! unit, requests.Ask& ask) {
         _ analyses! = analysis.AnalysisManager();
         if (self.steps.empty()) { return check.verify_with(ctx, unit, analyses$.mut_ref()); }
-        _ root = unit.root();
-        _ expected! = unit.name(root);
-        for step in self.steps.slice() {
-            if (step.input != expected) { return check.issue(unit, root, .pass_input); }
+        _ first = self.steps.get(0);
+        if Self.check_input(ctx, unit, first.input) is .some(issue) { return issue; }
+        _ expected! = first.output;
+        for step in self.steps.slice()[1..] {
+            if (step.input != expected) { return check.issue(unit, unit.root(), .pass_input); }
             expected = step.output;
         }
         // 转换目标自带前后验证。自定义操作对外发布之前也要满足通用 IR 约束。

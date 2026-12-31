@@ -2,6 +2,8 @@
     在串行域中挂起回调，再跨域查询操作，验证返回后能继续改写独占的 IR。
 #end
 // compiler-integration
+import std;
+alias stream = import "../stream.jiang";
 alias env = import "../../../../../src/compiler/system/env.jiang";
 alias string = import "../../../../../src/compiler/support/string.jiang";
 alias list = import "../../../../../src/compiler/support/list.jiang";
@@ -109,28 +111,34 @@ async Bool nested(ir.Context& ctx, ir.OperationName group, ir.OperationName leaf
     _ last = ir.Location(source = 1, start = 24, length = 1);
     tree.append(tree.block(0), ir.Operation.create(ctx, leaf, last, right[..]));
     assert(ir.verify(ctx, tree$.ref()) == null);
-    _ groups! = ir.PassManager();
-    assert(groups.select(ctx, tree$.ref()).empty());
-    groups.add(group, group, unchanged);
-    _ roots = groups.select(ctx, tree$.ref());
-    assert(roots.len() == 3 && roots.get(0).root() == tree.root());
-    assert(roots.get(1).root() == tree.child_roots()[0]$.ref().root());
-    assert(roots.get(2).root() == tree.child_roots()[1]$.ref().root());
+    // 遍历回调只检查顺序，不将短借用存进任务或临时根列表。
+    _ first = stream.child(tree$.ref(), 0);
+    ir.OpRef[5] order = [tree.root(), first.root(), stream.child(first, 0).root(),
+        stream.child(tree$.ref(), 1).root(), stream.child(tree$.ref(), 2).root()];
+    Int count! = 0;
+    assert(tree.walk(ctx, { [ref! count, order] owner, op =>
+        assert(owner.root() == op && op == order[count$.get()]);
+        count$.set(count$.get() + 1);
+        true
+    }, roots_only = true) && count == 5);
     _ passes! = ir.PassManager();
     passes.add(leaf, leaf, unchanged);
-    // 批次只从当前容器的直接子根中选取，不能把子容器内或正文中的同名操作一起交出。
-    assert(ir.PassManager.select_batch(tree$.ref(), leaf, 0, 8, 16) == 0);
-    assert(ir.PassManager.select_batch(tree$.ref(), group, 0, 8, 16) == 2);
-    assert(ir.PassManager.select_batch(tree$.ref(), group, 0, 1, 16) == 1);
-    assert(ir.PassManager.select_batch(tree$.ref(), group, 0, 8, 1) == 1);
-    assert(ir.PassManager.select_batch(tree$.ref(), leaf, 2, 8, 16) == 3);
-    assert(ir.PassManager.select_batch(tree$.ref(), leaf, 3, 8, 16) == 3);
-    _ units = passes.select(ctx, tree$.ref());
-    assert(units.len() == 2 && units.get(0).attrs(units.get(0).root())[0] == left[0]);
-    assert(units.get(1).attrs(units.get(1).root())[0] == right[0]);
+    _ limit = tree.child_roots().length;
+    assert(ir.PassManager.select_range<ir.Operation>(tree$.ref(), stream.child, leaf, 0, limit, 8, 16) == 0);
+    assert(ir.PassManager.select_range<ir.Operation>(tree$.ref(), stream.child, group, 0, limit, 8, 16) == 2);
+    assert(ir.PassManager.select_range<ir.Operation>(tree$.ref(), stream.child, group, 0, limit, 1, 16) == 1);
+    assert(ir.PassManager.select_range<ir.Operation>(tree$.ref(), stream.child, group, 0, limit, 8, 1) == 1);
+    assert(ir.PassManager.select_range<ir.Operation>(tree$.ref(), stream.child, group, 1, limit, 8, 1) == 2);
+    assert(ir.PassManager.select_range<ir.Operation>(tree$.ref(), stream.child, leaf, 2, limit, 8, 16) == 3);
+    assert(ir.PassManager.select_range<ir.Operation>(tree$.ref(), stream.child, leaf, 3, limit, 8, 16) == 3);
+    assert(ir.PassManager.select_range<ir.Operation>(first, stream.child, leaf, 0, 1, 8, 16) == 1);
+    _ inner_leaf = stream.child(first, 0);
+    _ outer_leaf = stream.child(tree$.ref(), 2);
+    assert(inner_leaf.attrs()[0] == left[0] && outer_leaf.attrs()[0] == right[0]);
     _ shared = ir.RequestManager(ctx);
     for Int i in 0..3 {
-        for item in units.slice() {
+        for Int j in 0..2 {
+            _ item = if j == 0 { inner_leaf } else { outer_leaf };
             _ key = item.attrs()[0];
             _ claim = shared.request(key);
             if claim is .ready(value) { assert(value == key); continue; }
@@ -149,7 +157,7 @@ async Bool nested(ir.Context& ctx, ir.OperationName group, ir.OperationName leaf
     _ failed! = ir.PassManager();
     failed.add(leaf, leaf, reject);
     failed.add(leaf, leaf, begin);
-    _ item = units.get(1);
+    _ item = outer_leaf;
     guard shared.request(right[0]) is .produce(rejected) else { return false; }
     ir.Replacement[0] no_changes = [];
     _ rejected_unit! = item.clone_with(ctx, no_changes[..]);
@@ -386,6 +394,58 @@ async ir.Issue? wait_after(ir.Context& ctx, ir.Operation&! unit, ir.RequestInput
     return null;
 }
 
+/// 已认领的请求向多个步骤借出同一入口。重复读取只留一条边，安装结果后才唤醒订阅者。
+async Void single_input(ir.Context& ctx, ir.OperationName name, ir.Location site) {
+    _ key = ir.symbol_name_attr(ctx, "single.pass");
+    _ input = ir.symbol_name_attr(ctx, "single.input");
+    _ version = ctx.shared.sync_input(input, input);
+    ir.Attribute[2] attrs = [input, input];
+    _ work! = ir.Operation.create(ctx, name, site, attrs[..]);
+    _ output! = ir.Operation.create(ctx, name, site);
+    _ original = output.root();
+    _ passes! = ir.PassManager();
+    passes.add(name, name, consume);
+    passes.add(name, name, consume);
+    guard ctx.shared.try_start(key) is .some(claim) else { assert(false); return; }
+    _ stage! = claim;
+    _ resumed = std.Atomic<Bool>(false);
+    Task<Bool> reader = Task { [ctx, key, ref resumed] =>
+        _ result = ctx.shared.observe(key);
+        resumed.set(true);
+        result is .ready(_)
+    };
+    assert(ctx.shared.waiter_count(key) == 1);
+    assert(stage.with_ask<ir.Issue?>(ctx, { [ctx, ref passes, ref! work] ask =>
+        passes.run(ctx, work, ask$.ref())
+    }) == null);
+    assert(stage.dependencies().length == 1 && stage.dependencies()[0].same_version(version));
+    _ after! = ir.RequestNotifications();
+    assert(stage.publish(key, after$.mut_ref()) != null && !resumed.get());
+    output = work;
+    assert(output.root() != original && !resumed.get());
+    after.send();
+    assert(reader.await() && resumed.get());
+}
+
+/// 未完成时保留帧，恢复并声称完成后才诊断缺少终结符的块。
+async Void incomplete(ir.Context& ctx, ir.Operation& source, ir.OperationName target) {
+    _ input = source.name();
+    _ body! = ir.Operation.create(ctx, target, source.location());
+    ir.Type[0] none = [];
+    body.add_block(body.region(0), none[..]);
+    _ root = body.root();
+    _ frame! = Frame(body = body);
+    _ paused = try ir.PassManager.run_on<Frame>(ctx, frame$.mut_ref(), Frame.view, input, target,
+        { item => item.attempts += 1; return false; }, source) catch issue { assert(false); return; };
+    assert(!paused && frame.attempts == 1);
+    _ done = try ir.PassManager.run_on<Frame>(ctx, frame$.mut_ref(), Frame.view, input, target,
+        { item => item.attempts += 1; return true; }, source) catch issue {
+            assert(issue.problem == .missing_terminator && issue.op == root && issue.location.start == 10);
+            false
+        };
+    assert(!done && frame.attempts == 2);
+}
+
 /// 第一项改写已经完成，第二项等待其他生产者。此时编辑目标或替换规则不能覆盖旧结果。
 async Void verify_stage(ir.Context& ctx, ir.Operation& source, ir.OperationName a, ir.OperationName b) {
     _ key = ir.symbol_name_attr(ctx, "stage");
@@ -404,7 +464,8 @@ async Void verify_stage(ir.Context& ctx, ir.Operation& source, ir.OperationName 
     _ initial = output.root();
     {
         Task<ir.Issue?> task = Task { [ctx, ref passes, key, source, input, target, order, ref! output] =>
-            passes.run_stage(ctx, key, source, input, target, order, output)
+            ir.RequestObservation[3] inputs = [input, target, order];
+            stream.deliver(ctx, passes, key, source, inputs[..], output)
         };
         assert(ctx.shared.waiter_count(gate) == 1);
         ctx.shared.sync_input(machine, ir.symbol_name_attr(ctx, "new"));
@@ -412,7 +473,8 @@ async Void verify_stage(ir.Context& ctx, ir.Operation& source, ir.OperationName 
     }
     assert(output.root() == initial && ctx.shared.read(key) == null);
     _ current = ctx.shared.read(machine)$.some();
-    assert(passes.run_stage(ctx, key, source, input, current, order, output$.mut_ref()) == null);
+    ir.RequestObservation[3] inputs = [input, current, order];
+    assert(stream.deliver(ctx, passes$.ref(), key, source, inputs[..], output$.mut_ref()) == null);
     _ accepted = output.root();
     assert(accepted != initial && output.name(accepted) == b && source.name() == a);
     _ prior = ctx.shared.read(key)$.some();
@@ -421,11 +483,13 @@ async Void verify_stage(ir.Context& ctx, ir.Operation& source, ir.OperationName 
     _ failed! = ir.PassManager();
     failed.add(a, b, rewrite);
     failed.add(b, b, reject);
-    _ issue = failed.run_stage(ctx, key, source, input, current, changed, output$.mut_ref())$.some();
+    ir.RequestObservation[3] rejected = [input, current, changed];
+    _ issue = stream.deliver(ctx, failed$.ref(), key, source, rejected[..], output$.mut_ref())$.some();
     assert(issue.dialect_code == 17 && output.root() == accepted && ctx.shared.read(key) == null);
     assert(ctx.shared.invalidate(ctx.shared.read(gate)$.some()));
     _ retry = ctx.shared.sync_input(rules, order.value);
-    assert(passes.run_stage(ctx, key, source, input, current, retry, output$.mut_ref()) != null);
+    ir.RequestObservation[3] again = [input, current, retry];
+    assert(stream.deliver(ctx, passes$.ref(), key, source, again[..], output$.mut_ref()) != null);
     assert(output.root() == accepted && ctx.shared.read(key) == null);
 }
 
@@ -469,6 +533,9 @@ async Int pipeline() {
     assert(ctx.take_work(b, .conversion) == 2 && ctx.take_work(b, .conversion) == 0);
     _ group = ctx.define(d, "group", .effectful, empty[..], empty[..], 1, region_kind = .graph)$.some();
     assert(nested(ctx$.ref(), group, b, site));
+    _ cfg = ctx.define(d, "cfg", .effectful, empty[..], empty[..], 1)$.some();
+    incomplete(ctx$.ref(), source$.ref(), cfg);
+    single_input(ctx$.ref(), a, site);
     verify_stage(ctx$.ref(), source$.ref(), a, b);
     assert(cross_dialect(ctx$.mut_ref(), site));
     return 0;

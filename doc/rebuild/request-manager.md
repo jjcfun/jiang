@@ -18,7 +18,7 @@
 | 场景 | 谁定义问题 | 谁调度和提交 |
 |---|---|---|
 | 签名与正文 | 语义索引和正文任务按声明构造键 | 共享请求表认领，批量任务在安全的借用边界等待与提交 |
-| Core 与 LLVM | [转换阶段](../../src/compiler/jiang/conversion/passes.jiang#L148)按工作根构造键 | 宿主通过 PassManager 申请独占生产权，完成目标验证后提交。Pass 通过 `ask` 读取附加事实 |
+| Core 与 LLVM | [转换阶段](../../src/compiler/jiang/conversion/passes.jiang#L148)按工作根构造键 | 宿主向 Request 申请独占生产权，完成目标验证后提交。Pass 通过 `ask` 读取附加事实 |
 | 静态组装的第三方查询 | 宿主登记方言规则，规则自己定义键和结果 | [resolve](../../src/compiler/ir/request/runtime.jiang#L862)处理命中、等待与生产，子查询经 `ask` 记录实际依赖 |
 | 对象与链接 | 驱动和后端核对有序成员、工具、文件及产物 | 后端按构建清单和实际产物判断能否交付 |
 
@@ -26,8 +26,9 @@
 规则通过收到的 `ask(child)` 查询子项，运行时将实际读取记在当前生产上。重新调用顶层入口会丢失这层父子关系。
 检查成功可以交回键本身，计算也可以交回当前 Context 中的其他属性。动态包能声明的规则见[方言接入边界](language-extensions.md#语法入口与方言的职责)。
 
-**Pass 执行。** 一次性改写可直接调用 `passes.run(ctx, unit)`。已有阶段使用 `passes.run(ctx, unit, stage)`，
-把读取记到同一次生产中。需要保留旧输出时，`run_stage` 将改写放在工作副本上。详见[转换阶段](ir-framework.md#转换阶段的请求边界)。
+**Pass 执行。** 一次性改写可直接调用 `passes.run(ctx, unit)`。已有查询将自己的 `ask` 传给
+`passes.run(ctx, unit, ask)`。宿主持有生产凭据时，使用 `stage.with_ask` 借出同一次生产的查询入口。
+宿主按需保留工作副本并安装输出，Request 核对版本、提交和通知。详见[转换阶段](ir-framework.md#转换阶段的请求边界)。
 
 **宿主生产。** 当前 Jiang 的[解析](../../src/compiler/jiang/syntax/parse.jiang#L3698)、[泛型准备](../../src/compiler/jiang/sema/generics/applications.jiang#L1736)
 和[语义任务](../../src/compiler/jiang/sema/tasks.jiang#L929)仍直接使用底层请求协议。目标是让普通计算共用注册规则和 `ask`，

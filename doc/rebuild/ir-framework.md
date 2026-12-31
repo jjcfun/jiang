@@ -145,11 +145,12 @@ UseDef 只处理局部编号。根操作检查句柄归属和类型，并在边�
 
 - `operation_count` 和局部句柄只覆盖当前根操作。`visit_block` 枚举直接子项，
   `walk` 从根前序访问，每次交付所属根和 `OpRef`。可传 `region` 限定遍历范围。打印和验证遵循同一包含关系。
-- `PassManager.select` 按首步输入选择独立根，跳过正文内部同名的局部操作。
-  有状态 Pass 可用 `PassManager.select_batch` 从容器内指定序号选取连续的直接子根。
-  当独立根由宿主提供时，可直接使用同一算法 `PassManager.select_range`，给出容器边界和按序号借用根的函数。
-  两种入口都返回半开区间终点，首项不匹配时返回原序号。工作量按每个子根的局部操作数累计，
-  不拆分超出预算的单个根。选根只借用输入树。读者退出后，容器才能独占地替换、重排或移出子项。
+- 只读检查独立根时，`walk(roots_only = true)` 按前序访问根与独立子根，跳过局部操作。
+  回调的借用到返回为止。并行任务从持有输入的容器借用，读者退出后才能替换、重排或移出子项。
+- 批量调度使用 [`PassManager.select_range`](../../src/compiler/ir/pass.jiang#L49)。
+  宿主给出范围、按序号借用根的函数、输入操作名、批宽和操作数预算。连续匹配时返回半开区间终点，
+  空范围或首项不匹配时返回原序号。工作量按每个根的局部操作数累计，最后一个根可超出预算。
+  直接子根由 `child_roots()` 借出。带派生声明的文件按同一份有效声明选取和执行，无需先收集根列表。
 - `ConversionTarget.convert` 在当前根内改写。传入 `region` 时，只改写该区域及其嵌套的局部操作。
   完整转换和 `Builder` 交付要求每个独立子树的操作
   已获目标方言或单项许可。需要改写的子根应先单独转换。`convert_partial` 允许后续阶段继续处理。
@@ -388,32 +389,34 @@ Task 省略域时继承创建处的域。若当前域未知或任务使用动态
 两个根即使在同一批次执行，也各自持有输入版本和工作正文。它们可以共享一次布局计算。
 编辑一个根只撤回依赖它的阶段。编辑共享布局则会沿读取边撤回两个结果。
 
-[操作回调](../../src/compiler/ir/pass.jiang#L15)接收 Context、独占的工作正文和借用的 `Ask& ask`。
+[操作回调](../../src/compiler/ir/pass.jiang#L14)接收 Context、独占的工作正文和借用的 `Ask& ask`。
 宿主按正文的归属选择入口。
 
 | 场景 | 交付方式 |
 |---|---|
 | 一次性独占工作区 | 直接使用 `passes.run(ctx, unit)`，回调通过 `ctx.ask` 查询，调用方负责处理失败。工作区不产生独立请求 |
-| 保留源正文和上一次输出 | [`run_stage`](../../src/compiler/ir/pass.jiang#L132) 在阶段开始时复制一次源正文。所有步骤验证通过且版本提交成功后，替换独占输出槽，再唤醒订阅者 |
-| 独占工作正文且要发布结果，或有前置决策 | 用 [`start`](../../src/compiler/ir/pass.jiang#L121) 认领，前置逻辑通过 `stage.with_ask` 查询，再调用 [`passes.run(ctx, unit, stage)`](../../src/compiler/ir/pass.jiang#L155)。PassManager 将规则读取记到同一阶段。宿主验证最终结果并提交，失败则丢弃工作正文 |
-| 已有语义任务持有独立的认领和恢复位置 | `run_on` 只组织带状态的步骤和结构验证，依赖由原任务持有 |
+| 已在请求中计算 | 调用 [`passes.run(ctx, unit, ask)`](../../src/compiler/ir/pass.jiang#L106)，沿用当前请求的查询入口。持有生产凭据的宿主可通过 `stage.with_ask` 借出入口 |
+| 保留源操作和上一次输出 | 宿主为整条流程准备一个工作根，成功验证并提交后替换独占输出槽，再通过 `RequestNotifications` 唤醒订阅者。失败时丢弃工作根 |
+| 回调借用宿主状态或保留待恢复的帧 | [`run_on`](../../src/compiler/ir/pass.jiang#L86) 接受只读源和独占的宿主状态。回调返回未完成时，宿主保留诊断或恢复位置，不得发布中间结果 |
 
-当前 `start` 和 `run_stage` 固定接收输入操作、目标配置和有序规则三个版本。
-这是现有转换阶段的约定。通用 Pass 的职责是执行和验证，实际计算决定读哪些输入。
-目标是让不同方言沿用同一执行入口，无需为缺少的输入构造占位请求。
-回调通过 [`ask`](request-manager.md#可缓存计算怎样读取外部事实) 添加动态输入。
-持有生产凭据的阶段即使忽略请求失败，也无法发布。局部分析沿用 AnalysisManager，
-无需逐步克隆、散列或编码根操作。宿主需要跨阶段共享可变输出时，仍须协调写权限与提交。
+PassManager 检查输入的 Context 和根操作名，在修改前核对步骤衔接，完成后验证输出。
+转换目标已验证结构时只核对输出操作名。带状态的回调沿用同样的输入检查、工作计数和输出验证。
+它能借用原任务的独占状态，暂停时允许留下不完整的块。声明式动态规则由宿主选取和执行，无需安装异步回调。
 
-- [Jiang 到 Core](../../src/compiler/jiang/conversion/passes.jiang#L187)在返回值存储选择之前开始，
-  登记可取得的正文与直接调用签名版本，跟踪可移动性和[布局查询](../../src/compiler/jiang/conversion/passes.jiang#L314)。
+实际计算方决定读哪些输入。[Jiang 转换](../../src/compiler/jiang/conversion/passes.jiang#L155)
+按工作根向 Request 认领一次，登记源操作或上游结果、目标字宽和有序规则的确切版本。
+各步骤经 [`ask`](request-manager.md#可缓存计算怎样读取外部事实) 读取的额外依赖归入同一请求。
+过期或失败时无法发布。局部分析沿用 AnalysisManager，无需逐步克隆、散列或编码根操作。
+
+- [Jiang 到 Core](../../src/compiler/jiang/conversion/passes.jiang#L191)在返回值存储选择之前开始，
+  登记可取得的正文与直接调用签名版本，跟踪可移动性和[布局查询](../../src/compiler/jiang/conversion/passes.jiang#L318)。
   例如将 `size(T)` 折叠为常量后，操作本身已消失，阶段仍依赖该查询。
   同步闭包环境大小也由正式布局查询取得，[操作验证](../../src/compiler/dialect/core/generic/operations.jiang#L43)检查问题种类和目标字长。
   闭包入口和环境清理函数各有独立的 Core 根，共同读取创建者发布的语义正文版本。
   [撤回创建者](../../test/compiler/jiang/ir/framework/run/rebuild.jiang#L233)会使两条转换路径同时失效，其他创建者的同名入口保持有效。
-- [Core 到 LLVM](../../src/compiler/jiang/conversion/passes.jiang#L503)在尾递归改写之前开始，
+- [Core 到 LLVM](../../src/compiler/jiang/conversion/passes.jiang#L507)在尾递归改写之前开始，
   由上游生成的根须取得有效的 Core 版本。工作线程验证目标函数或全局定义后返回版本，
-  [发射前](../../src/compiler/jiang/conversion/passes.jiang#L617)再次核对，覆盖等待其他任务的时间。
+  [发射前](../../src/compiler/jiang/conversion/passes.jiang#L621)再次核对，覆盖等待其他任务的时间。
 
 工作根身份、目标字宽和[规则表版本](../../src/compiler/ir/conversion.jiang#L88)只在当前会话使用。
 内建规则表按顺序追加，表身份和追加次数共同标识版本。自定义宿主改变步骤顺序或实现时须更新规则输入。
