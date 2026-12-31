@@ -570,6 +570,19 @@ Driver 无需重跑整个 Pass。共享可变事实由唯一所有者维护，�
 临时结果只能在有效持有期内使用。缺少独立凭据时不能声明跨轮可复用。
 运行期发射必须消除目标不接受的操作。
 
+## 引用和发射顺序
+
+一个查询读过某个函数的签名，只能说明本次计算依赖这个签名。是否需要生成该函数的机器码，还取决于交付目标和转换后的操作。
+在 Jiang 的[运行期准备](../../src/compiler/jiang/conversion/runtime.jiang)中，入口、库导出和显式链接符号决定起点。
+[程序定义表](../../src/compiler/jiang/conversion/program.jiang)根据最终调用、取址和全局量引用选择定义。
+同一函数被多次调用或递归调用只入队一次。直接调用可以共享泛型实现，取址保留原实例的身份。
+方言降到通用的调用、取址或全局量操作即可，无需再提供一套引用枚举接口。
+
+[常量绑定](../../src/compiler/jiang/comptime/evaluations.jiang)可能改写被调函数或展开聚合。
+绑定结束后再扫描，才能看到新目标和追加的操作。运行期函数在前，静态初值在后，各自按首次引用排序。
+分文件时按原顺序归组，保留跨文件定义冲突检查。每个输出单元由 [LLVM 发射器](../../src/compiler/backend/emit.jiang)
+在写出分配、释放或缓冲区操作时记录分配器需求。新单元重新开始记录，已有声明和外部导入继续由宿主核对。
+
 ## 跨语言复用
 
 `ir.Dialect` 是方言类型契约，`ir.DialectId` 是只在所属 Context 内有效的句柄。
@@ -585,6 +598,9 @@ Driver 无需重跑整个 Pass。共享可变事实由唯一所有者维护，�
   `ConversionTarget(specialize_replacements = true)` 调用 `include(ctx, source, profile, destination)`，
   用 `allow` 与 `allow_operation` 声明最终合法集合，再调用 `PassManager.convert`。
   规则按源方言、配置名和目标方言解析。操作特化保留元素类型、时钟和步数。
+  [同一示例](../../test/compiler/ir/framework/stream.jiang)先不注册查询，直接把 delay 转换成 register_bank，验证并打印。
+  加入配置后，宿主通过查询选用 register_bank 或 ring_buffer。动态插件只声明一元操作和替换，
+  区域、配置查询、目标验证和输出由宿主提供。
 - [跨包转换](../../test/compiler/ir/framework/run/conversion.jiang)组合
   [几何包](../../test/compiler/ir/framework/geometry)和[向量包](../../test/compiler/ir/framework/vector)的规则。
   `geom.length_sq` 先转成 `vec.dot2`。允许向量的目标可以停在这里，标量目标继续展开为乘加。
