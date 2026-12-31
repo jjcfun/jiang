@@ -1147,6 +1147,31 @@ JIANG
     build_step owner_again 42 2 0 0
     printf '// owner\n' >>"$dir/lib.jiang"
     build_step owner_again_warm 42 0 2 0
+
+    # 枚举构造与匹配通过正式规则提前复用。扩大未选分支也会改变跨文件传值的布局。
+    cache="$dir/variant-$mode"
+    printf 'public enum Choice { public data(Int), public spare(UInt8), public empty }\n' >"$dir/model"
+    cp "$dir/model" "$dir/model.jiang"
+    cat >"$dir/lib.jiang" <<'JIANG'
+alias model = import "model.jiang";
+public Int read(model.Choice item) {
+    if item is .data(n) { return n; }
+    0
+}
+JIANG
+    cat >"$source" <<'JIANG'
+alias model = import "model.jiang";
+alias lib = import "lib.jiang";
+Int main() { model.Choice item = .data(42); lib.read(item) }
+JIANG
+    build_step variant 42 2 0 2
+    printf '// unchanged variant\n' >>"$source"
+    build_step variant_warm 42 0 2 0
+    require_stat_eq "$log" artifact_llvm_verified 0
+    sed 's/spare(UInt8)/spare(Int[4])/' "$dir/model" >"$dir/model.jiang"
+    build_step variant_layout 42 2 0 2
+    printf '// unchanged layout\n' >>"$dir/model.jiang"
+    build_step variant_layout_warm 42 0 2 0
   done
   printf 'PASS early objects, calls, addresses, callback contracts, closures, layouts, changed reachability and damaged unit\n'
 )
@@ -1237,6 +1262,10 @@ JIANG
     # 断言位置仍需本轮源码。先取回后面的链接定义也要保持发射顺序。
     sed 's/10/12/;s/{ 21 }/{ assert(one() == 11); 21 }/' "$dir/lib" >"$dir/lib.jiang"
     step fallback 1 'jiang_answer jiang_first jiang_second'
+    # 正文语义不变，只移动断言。发射器仍要取得这次的诊断位置。
+    { printf '\n'; cat "$dir/lib.jiang"; } >"$dir/moved"
+    cp "$dir/moved" "$dir/lib.jiang"
+    step moved_assertion 1 'jiang_answer jiang_first jiang_second'
     cp "$dir/lib" "$dir/lib.jiang"
     step plain 1 'jiang_answer jiang_first jiang_second'
     # 仅改变链接名。即使单独检查已更新文件接口，旧发射记录也不能继续指向旧名。
@@ -4524,7 +4553,10 @@ check_dialect_cache_isolation() (
 alias plain = import "plain.jiang";
 alias one = import "one.schema";
 alias two = import "two.table";
-Int main() { #doc { answer } + #asm { nested #doc.query { answer } } + one.first() + two.second() + plain.zero() }
+Int main() {
+    Int? value = #doc { answer };
+    (value ?? 0) + #asm { nested #doc.query { answer } } + one.first() + two.second() + plain.zero()
+}
 JIANG
   printf 'public Int zero() { 0 }\npublic Int unused() { 7 }\n' >"$input/plain.jiang"
   sed 's/return builder.integer(input.name_span, "20");/return builder.integer(input.name_span, policy.number());/' \

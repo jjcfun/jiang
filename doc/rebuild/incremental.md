@@ -552,18 +552,26 @@ Debug 和 Release 都[按定义来源文件分组](../../src/compiler/jiang/conv
 就直接返回。仅链接输入改变时，核实已有对象，按原顺序交给链接器。仅有 `--check` 成功记录时不能直接交付程序。
 仅在需要重新编译时进入语义和转换阶段，按正式可达集合判断文件对象。
 
-```mermaid
-flowchart TD
-    A["核对候选清单"] --> B{"完整输出有效？"}
-    B -->|是| C["复核交付条件并返回"]
-    B -->|否| D{"编译输入和所需对象均有效？"}
-    D -->|是| H["验证链接输入和最终输出"]
-    D -->|否| E["恢复接口，补齐语义检查"]
-    E --> F["正式特化与 Core 转换，按绑定后的引用闭合成员"]
-    F --> G["按文件验证对象，未命中时生成 LLVM"]
-    G --> H
-    H --> I["按需链接，复核输入后发布"]
-```
+### 原生编译流程与 Request 的边界
+
+以多文件原生程序为例。中间一栏是负责该步骤的模块，右栏标出哪些工作交给了共享请求表。
+仅做检查时无需生成对象，图中省略诊断和重试。
+
+![原生编译各步骤的负责模块与 Request 的职责](compile-flow.svg)
+
+例如 `main` 调用 `foo`，`foo` 调用 `bar`。图中第 4 步从队列取出 `main`，
+第 5 步准备它的 Core，第 6 步读到对 `foo` 的引用，将其入队。对 `foo` 重复这三步，发现 `bar`。
+直到队列为空才按文件查对象缓存。
+
+[文件可达性](../../src/compiler/jiang/sema/resolution/members.jiang#L591)沿导入图计算。
+[发射可达性](../../src/compiler/jiang/conversion/runtime.jiang#L65)由
+[Program](../../src/compiler/jiang/conversion/reachability.jiang#L37)管理工作队列、活跃定义和共享实例。
+[引用摘要](../../src/compiler/jiang/conversion/summary.jiang#L323)命中可省去逐操作搜索，
+仍须从当前 Core 读取目标。对象提前命中发生在队列闭合之后。
+
+[Request Runtime](request-manager.md)保存本次会话的查询结果、生产轮次和读取关系。
+新进程通过宿主重绑稳定键，验证证明后才可恢复相应结果。文件接口、转换载荷与对象分别由各自的使用方保管。
+[请求记录导出](../../src/compiler/jiang/compile.jiang#L41)用于验证本轮交付，单凭记录条数无法推算省去了多少计算。
 
 ### 先恢复语义，再重算可达集合
 
@@ -648,7 +656,20 @@ flowchart TD
 
 ### 运行时引用与请求依赖
 
-**引用摘要回答程序还需要哪些实现，读取边回答这份摘要何时仍然成立。**
+**发射可达性决定程序需要哪些实现。请求依赖决定一项计算结果何时仍然有效。**
+
+例如 `main` 直接调用 `foo`。发射时从 `main` 沿调用边找到 `foo`。检查 `main` 时，
+如果只读取了 `foo` 的签名，修改 `foo` 的实现且签名不变，这条读取仍可通过复核。
+反过来，编译期求值可能读取某个函数的正文，最终程序却只使用求值结果。
+因此不能直接遍历所有请求读取边来决定发射集合。
+
+还有一种区别是递归。`foo` 和 `bar` 可以相互调用，[可达队列](../../src/compiler/jiang/conversion/reachability.jiang#L77)
+只需将每个定义标记一次。如果计算两个结果时都必须等对方先交付，就形成了[等待环](../../src/compiler/ir/request/runtime.jiang#L360)。
+查询一个定义的直接引用时，只需要得到目标身份，无需等待目标的全部引用。
+
+当前[引用摘要](../../src/compiler/jiang/conversion/summary.jiang#L323)只缓存引用位置。
+命中后仍要读取当前目标并更新队列。直接引用集合和最终可达集合尚未作为独立查询交给 Request 管理。
+
 普通原生构建进入前端后，按[定义和阶段](../../src/compiler/jiang/conversion/summary.jiang)查找上一次成功交付的记录。
 只有工具、编译器和上下文匹配且允许复用时才索引阶段。完整输出命中无需索引，仅链接时原样转录。
 阶段跟随目标存入 `.jiangbuild`，不会因改动目标而重写源文件接口。
@@ -691,11 +712,18 @@ flowchart TD
 [分组](../../src/compiler/jiang/conversion/runtime.jiang#L178)接纳定义时登记提供方并排除重复身份。
 [单元键](../../src/compiler/jiang/conversion/summary.jiang#L409)只记录一次共同的源文件，再按发射顺序记录成员、已绑定正文、
 直接调用和取址的目标与可见性、启动入口、宿主模式和有序规则。目标、模式、产物种类、编译器和工具由清单上下文及命令核对。
-间接调用核对[同步函数指针的调用约定](../../src/compiler/jiang/conversion/summary.jiang#L456)。实际目标由各自的取址操作引入。
+
+[单元预查](../../src/compiler/jiang/conversion/summary.jiang#L447)直接查询[正式转换表](../../src/compiler/ir/conversion.jiang#L158)。
+精确规则优先，允许特化时才继承原型规则。只取唯一、有效、保结构且一步到达目标方言的操作族，
+无需驻留目标特化。规则缺失、歧义、多步展开或只允许保留个别目标操作时，执行完整转换。
+静态和动态方言沿用同一规则选择。预查不能代替属性验证，也不授权跳过方言回调。
+提前复用仍需逐定义的旧 LLVM 证明、可核对的单元输入和有效对象。
+
+按目标操作核对发射器的额外输入。间接调用核对[同步函数指针的调用约定](../../src/compiler/jiang/conversion/summary.jiang#L462)。实际目标由各自的取址操作引入。
 指针可以来自参数、返回值或控制流汇合。各分支的取址都要保留，间接调用本身不增加直接调用边。
 [带契约的回调](../../script/artifact_cache_smoke.sh#L853)还须复核借用来源、可写权限和 `unsafe`。
 
-[裸指针写入](../../src/compiler/jiang/conversion/summary.jiang#L474)与普通存储使用同一条[发射路径](../../src/compiler/backend/emit.jiang#L1676)。
+[裸指针写入](../../src/compiler/jiang/conversion/context.jiang#L267)与普通存储使用同一条[发射路径](../../src/compiler/backend/emit.jiang#L1676)。
 操作本身没有额外调用，仍须检查写权限和逃逸。[析构中的写入](../../script/artifact_cache_smoke.sh#L3797)
 也能随已复核的析构器提前命中对象。
 
@@ -708,14 +736,16 @@ flowchart TD
 例如[只加宽前置字段](../../script/artifact_cache_smoke.sh#L1009)时，读取方的源码和指针类型都没变，
 字段偏移仍可能改变，构造方和读取方都要重新发射。
 
-[堆操作](../../src/compiler/jiang/conversion/context.jiang#L518)影响分配器需求，不增加 Jiang 函数目标。
+[堆操作](../../src/compiler/jiang/conversion/context.jiang#L497)影响分配器需求，不增加 Jiang 函数目标。
 [分文件发射](../../src/compiler/jiang/conversion/runtime.jiang#L284)按当前单元的实际使用和已有声明引入运行库符号。
 正文、布局、宿主模式与链接名共同约束这项结果。整模块发射仍用当轮可达队列汇总的堆需求。
-链接参数不改变单元键。含类型标记、协程、断言位置、内联汇编或额外 LLVM 动态读取时继续正常发射。
+链接参数不改变单元键。类型标记的首次定义、异步调用约定、带诊断位置的断言、内联汇编及额外 LLVM 动态读取仍走正常发射。
+[枚举用例](../../script/artifact_cache_smoke.sh#L1151)覆盖构造和匹配。扩大未选分支的载荷也会改变跨文件传值布局，
+构造方和消费方都要重新发射。
 
 初值经本轮求值物化后可按[全局定义规则](../../src/compiler/jiang/conversion/summary.jiang#L283)验证恢复的 Core。
 [存储单元](../../src/compiler/jiang/conversion/summary.jiang#L435)还核对元素布局和内部写权限。
-[取址](../../src/compiler/jiang/conversion/summary.jiang#L461)必须确认本轮提供方、外部链接或私有字节。
+[取址](../../src/compiler/jiang/conversion/summary.jiang#L467)必须确认本轮提供方、外部链接或私有字节。
 紧凑记录初值的重定位可能影响链接参数，继续交给发射器处理。
 
 - 命中时从阶段记录取得符号摘要、LLVM 摘要、对象键与内容摘要。
