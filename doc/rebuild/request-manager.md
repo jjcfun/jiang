@@ -3,12 +3,12 @@
 **`ir.RequestManager` 是 request 方言的运行时。** 它记录同一会话内谁读取了哪个结果。 编辑时沿使用链撤回受影响的结果，
 下一次请求时再判断能否复用。实际计算仍由注册规则或持有正文、证明等数据的宿主执行。
 
-| 范围 | 0.7 当前实现 | 后续设计 |
+| 需求 | 使用的能力 | 边界 |
 |---|---|---|
-| 请求执行 | [请求表与图区域](#依赖在图区域中如何表示)支持并发去重、版本验证、撤回和按需复核 | 由更多语义请求提供可恢复的结果与证明 |
-| 请求方言 | [`--dump-requests`](#查看已发布的请求) 直接打印已发布节点 | 持久化收敛到 IR 序列化 |
-| 请求记录 | [`--dump-request-records`](#导出成功结果) 用于对照。宿主可[逐项复核](#在新会话发布)并恢复 | 用已发布清单恢复可验证的语义结果 |
-| 原生后端 | [构建清单](incremental.md#构建清单如何对照)可直接交付、仅链接或在正式分组后复用文件对象 | 扩大复用前须验证额外读取和工具输入 |
+| 当前会话内重用计算 | [请求表与图区域](#依赖在图区域中如何表示)负责去重、版本验证、撤回和按需复核 | 无需磁盘缓存 |
+| 检查和改写已提交依赖 | [`--dump-requests`](#查看已发布的请求) 打印图区域，宿主可用[普通 Pass 改写](#用普通-pass-改写请求) | 执行票据和等待者只属于当前会话 |
+| 跨进程取回可验证的值 | 宿主为[方言请求](#恢复已登记的方言请求)提供绑定和可选恢复回调 | [`--dump-request-records`](#导出成功结果) 的对照摘要不能替代实际值 |
+| 复用对象与链接结果 | 驱动和后端复核[构建清单](incremental.md#构建清单如何对照) | 直接交付或仅链接可以跳过语义查询 |
 
 ## 谁创建查询
 
@@ -18,16 +18,20 @@
 | 场景 | 谁定义问题 | 谁调度和提交 |
 |---|---|---|
 | 签名与正文 | 语义索引和正文任务按声明构造键 | 共享请求表认领，批量任务在安全的借用边界等待与提交 |
-| Core 与 LLVM | [转换阶段](../../src/compiler/jiang/conversion/passes.jiang#L148)按工作根构造键 | PassManager 向请求表申请独占生产权，Pass 通过 `ask` 读取附加事实 |
-| 第三方方言 | 宿主登记方言规则，规则自己定义键和结果 | [resolve](../../src/compiler/ir/request/runtime.jiang#L862)处理命中、等待与生产，子查询经 `ask` 记录实际依赖 |
-| 对象与链接 | 驱动和后端核对有序成员、工具、文件及产物 | 由构建清单与实际交付负责，尚未全部表示为会话请求 |
+| Core 与 LLVM | [转换阶段](../../src/compiler/jiang/conversion/passes.jiang#L148)按工作根构造键 | 宿主通过 PassManager 申请独占生产权，完成目标验证后提交。Pass 通过 `ask` 读取附加事实 |
+| 静态组装的第三方查询 | 宿主登记方言规则，规则自己定义键和结果 | [resolve](../../src/compiler/ir/request/runtime.jiang#L862)处理命中、等待与生产，子查询经 `ask` 记录实际依赖 |
+| 对象与链接 | 驱动和后端核对有序成员、工具、文件及产物 | 后端按构建清单和实际产物判断能否交付 |
 
-方言用 `ctx.shared.register(dialect, rule)` 登记规则。顶层调用 `ctx.ask(key)`，规则用收到的
-`ask(child)` 请求子项并记录依赖。检查成功可以交回键本身，计算也可以交回当前 Context 中的其他属性。
-恢复候选和正常计算走同一条发布路径。一次性工作区可直接调用 `passes.run(ctx, unit)`。
-要发布阶段结果时用 `run_stage` 提供的读取入口，把整个阶段的读取记到同一次生产中。
+**普通查询。** 静态宿主用 `ctx.shared.register(dialect, rule)` 登记规则。顶层调用 [`ctx.ask(key)`](../../src/compiler/ir/schema.jiang#L1154)。
+规则通过收到的 `ask(child)` 查询子项，运行时将实际读取记在当前生产上。重新调用顶层入口会丢失这层父子关系。
+检查成功可以交回键本身，计算也可以交回当前 Context 中的其他属性。动态包能声明的规则见[方言接入边界](language-extensions.md#语法入口与方言的职责)。
 
-以下接口用于宿主控制独占写入和批量提交。普通方言无需手动处理生产凭据、等待或回滚。
+**Pass 执行。** 一次性改写可直接调用 `passes.run(ctx, unit)`。已有阶段使用 `passes.run(ctx, unit, stage)`，
+把读取记到同一次生产中。需要保留旧输出时，`run_stage` 将改写放在工作副本上。详见[转换阶段](ir-framework.md#转换阶段的请求边界)。
+
+**宿主生产。** 当前 Jiang 的[解析](../../src/compiler/jiang/syntax/parse.jiang#L3698)、[泛型准备](../../src/compiler/jiang/sema/generics/applications.jiang#L1736)
+和[语义任务](../../src/compiler/jiang/sema/tasks.jiang#L929)仍直接使用底层请求协议。目标是让普通计算共用注册规则和 `ask`，
+只在需要独占写入、挂起后接管或整组提交时由宿主管理生产权。下文的底层接口供这些宿主使用。
 
 宿主需要独占工作根时，用 [try_start](../../src/compiler/ir/request/runtime.jiang#L1317) 一次取得生产权。
 同键已完成或正忙时返回空，不启动第二次计算。需要区分命中、忙碌和等待的任务仍用 `try_request` 或 `request`，
@@ -37,7 +41,7 @@
 注册规则和宿主发布属性时共用[版本检查、换边与通知](../../src/compiler/ir/request/runtime.jiang#L1439)。
 规则按值复核，手动发布默认按版本。签名写入需要在声明图临界区内提交，沿用
 [commit_scoped](../../src/compiler/ir/request/runtime.jiang#L1371)，失败先回滚，释放借用后才唤醒等待者。
-各阶段独立决定哪些结果能保存到磁盘。
+方言说明结果和输入如何稳定表达，构建宿主决定是否保存、保存位置和发布时机。
 
 [同步快捷发布](../../src/compiler/ir/request/runtime.jiang#L1400)只借用调用方的读取切片。
 它和注册规则都由生产者收尾。纯属性和外部写入共用[成功凭据及失败清理](../../src/compiler/ir/request/runtime.jiang#L1741)。
@@ -90,7 +94,7 @@ flowchart BT
 ## 2. RequestManager 在编译器中的位置
 
 [Context.shared](../../src/compiler/ir/schema.jiang#L1150) 让同一 Context 内的方言和编译任务共享
-[ir.RequestManager](../../src/compiler/ir/ir.jiang#L76)。
+[ir.RequestManager](../../src/compiler/ir/ir.jiang#L74)。
 
 ```text
 IR Context
@@ -116,7 +120,7 @@ IR Context
 | [ir/request/runtime.jiang](../../src/compiler/ir/request/runtime.jiang#L134) | 请求键与结果的配对、认领、生产轮次、等待、订阅和回滚 | 查询、提交和编辑时 |
 | [ir/request/inputs.jiang](../../src/compiler/ir/request/inputs.jiang) | 外部输入键、取值和复读所需的路径与摘要 | 读取、复核与交付时 |
 | [ir/request/dialect.jiang](../../src/compiler/ir/request/dialect.jiang) | `request.graph`、`request.node` 和 `!request.token` 的含义与验证规则 | 提交、撤回、改写与打印都使用这棵操作树 |
-| [records.jiang](../../src/compiler/ir/request/records.jiang) 和 [archive.jiang](../../src/compiler/ir/request/archive.jiang) | 导出已发布结果及其直接输入，复核宿主重绑的请求 | 保存和恢复请求证据时 |
+| [records.jiang](../../src/compiler/ir/request/records.jiang) | 从已发布结果及有序输入导出比较证据 | 对照查询和阶段结果时 |
 | [archive.jiang](../../src/compiler/ir/request/archive.jiang) | 方言绑定、稳定输入定位、可选结果和文件记录索引 | 静态宿主启用跨进程恢复时 |
 
 `request` 是 IR 内建方言。运行时与方言同在 `ir/request/`，由 `Context` 持有请求表。
@@ -304,7 +308,7 @@ Signature(add)
 
 ### 依赖记录是自动的吗？
 
-通过 `ask(key)` 取得子请求时，运行时自动记录其确切版本。
+通过当前生产传入的 `ask(key)` 取得子请求时，运行时自动记录其确切版本。顶层 `ctx.ask(key)` 没有父请求。
 [注册规则和恢复探测](../../src/compiler/ir/request/runtime.jiang#L1576)直接接收 `RequestInput`（`ask`）。
 自行认领的宿主也能在[回调期间](../../src/compiler/ir/request/runtime.jiang#L1643)使用相同的入口。
 `with_ask` 将栈上函数交给一次性回调。回调可以直接调用 `ask(key)`，传给接收 `RequestInput&` 的 Pass 时用 `ask$.ref()`。
@@ -417,7 +421,9 @@ Int main() {
 }
 ```
 
-**下图延伸到计划中的发射和链接请求。** 当前可复核[转换读取与引用摘要](incremental.md#运行时引用与请求依赖)。按文件跳过 LLVM 仍须独立验证发射输入和对象。
+下图从输入变化追踪到最终产物。实线表示会话内的读取关系，虚线表示后端交付时需要的输入。
+`Body(add)` 代表检查 `add` 的计算。对象与链接步骤由后端管理，图中没有把它们当成已发布的请求节点。
+按文件跳过 LLVM 仍须单独验证[发射输入与对象](incremental.md#运行时引用与请求依赖)。
 
 ```mermaid
 flowchart BT
@@ -425,10 +431,10 @@ flowchart BT
     C["Signature(add)"] --> B
     C --> D["Body(main)"]
     E["Syntax(main)"] --> D
-    B --> F["math.o"]
-    D --> G["main.o"]
-    F --> I["Link"]
-    G --> I
+    B -.-> F["math.o"]
+    D -.-> G["main.o"]
+    F -.-> I["链接"]
+    G -.-> I
 ```
 
 ### 只修改函数正文
@@ -636,7 +642,9 @@ RequestManager 在建立等待关系之前检测环，发现问题后返回 `.cy
 
 ## 10. 如何扩展到跨进程增量编译
 
-请求方言提供单项记录的编码与复核。宿主决定保存哪些结果、如何在新会话绑定，以及哪些事实足以证明等价。
+新会话不载入旧生产权和等待状态。宿主可以把可恢复的结果作为候选交给本次查询。
+[缓存模块的设计边界](incremental.md#可选缓存模块的依赖方向)区分源码依赖和运行时回调。
+当前请求方言入口仍导出记录与归档能力。宿主决定保存哪些结果、如何在新会话绑定，以及哪些事实足以证明等价。
 Jiang 已支持部分定义的语义复核、按组恢复元数据和[已登记的方言请求](#恢复已登记的方言请求)。
 原生构建可按[清单](incremental.md#构建清单如何对照)复用完整输出和有序对象。
 [内建转换](incremental.md#运行时引用与请求依赖)已通过本轮 `ask` 取得直接读取时，可调用
@@ -826,7 +834,7 @@ cache.archive = archive;
 包括嵌套字段和具体实参。析构器本身另行复核接收者、正文和读取。
 同一条 `init` 名字查找可能对应多个泛型记录实例。对非模板函数，沿[每次字段构造](../../src/compiler/jiang/sema/cache.jiang#L569)
 补充有序实参和布局，再按当前调用方复核具体构造器。清理阶段追加的[析构应用](../../src/compiler/jiang/sema/cache.jiang#L773)
-复用实例证明，核对接收者选中的析构器。引用摘要保留真实的调用顺序和次数。
+复用实例证明，核对接收者选中的析构器。引用摘要按顺序保留引用位置，实际目标从当前操作读取。
 按需装入沿[清理依赖](../../src/compiler/jiang/ownership/cleanup.jiang#L480)检查实现，
 运行期队列只重放实际产生的调用。这样既能诊断未发射的用户函数中的非法移动，也能撤掉不再需要的对象。
 

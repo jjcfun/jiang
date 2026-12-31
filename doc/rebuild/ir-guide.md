@@ -2173,17 +2173,18 @@ Layout(Point)        获取 Point 的内存布局
 
 每个 Request 都有一个可以识别它的 Key，以及负责生产结果的规则。
 
-用简化伪代码表示：
+以读取 `add` 的签名为例。假设宿主已经登记了相应的计算规则，`key` 是代表这个问题的 IR 属性。
 
-```jiang
-Signature signature = request(
-    SignatureKey(add)
-);
-```
+| 调用位置 | 如何读取 | 运行时记录什么 |
+|---|---|---|
+| 在外部发起查询 | `ctx.ask(key)` | 取得或计算该键的结果 |
+| 在另一条规则中读取 | 使用规则收到的 `ask(key)` | 将读取的版本记为当前计算的直接依赖 |
 
-类型检查 Pass 只需要表达自己需要什么结果。
+如果检查 `main` 时需要 `add` 的签名，应采用第二种方式。这样修改签名后，运行时知道要复核 `main` 的检查结果。
+两种调用都返回查询状态，成功时从 `.ready(value)` 取得结果属性。下文的伪代码省略状态检查。
 
-至于这个结果是否已经存在、由谁计算、是否需要等待，都交给请求调度器处理。
+Jiang 的部分编译任务还要保管独占的操作树或协调一批声明的提交，它们会直接使用[宿主生产接口](request-manager.md#谁创建查询)。
+普通方言规则可将认领和等待交给运行时。
 
 ### 3. Pass 和 Request 有什么区别？
 
@@ -2351,7 +2352,8 @@ jiang
 
 #### 用户方言怎么接入？
 
-用户方言可以注册自己的请求生产规则。
+静态组装时，宿主可以为用户方言注册请求生产规则。可运行的例子见[流方言](../../test/compiler/ir/framework/run/stream_pass.jiang#L89)。
+[动态包](language-extensions.md#语法入口与方言的职责)目前只通过方言注册接口声明操作约束和替换规则，不能直接登记下面的查询回调。
 
 下面是简化伪代码：
 
@@ -2455,7 +2457,7 @@ CheckBody(bar) ──► Signature(foo)
 
 ### 8. Request 如何实现增量编译？
 
-假设第一次编译时，调度器记录了以下实际读取关系。
+先保留当前编译会话，关闭磁盘复用。假设第一次编译时，调度器记录了以下实际读取关系。
 
 ```text
 CheckBody(main)
@@ -2512,34 +2514,23 @@ CheckBody(main)         必要时重新检查
 
 ### 9. 到这里，整个架构就串起来了
 
-```text
-               Compiler Driver
-                      │
-                      ▼
-              Request Scheduler
-               ╱      │       ╲
-              ╱       │        ╲
-       Jiang 方言   公共方言   用户方言
-             │        │         │
-             └────────┼─────────┘
-                      │
-                 Pass / Rewrite
-                      │
-                      ▼
-                 IR Framework
-               ╱      │       ╲
-          根操作   Context    Symbol
-              │
-         Operation
-              │
-           Region
-              │
-            Block
-              │
-         Value / SSA
+方言 Pass 可以直接改写当前操作。需要读取其他计算的结果时，可以在改写过程中发起查询。
+
+```mermaid
+flowchart TD
+    D["宿主选择目标和输入"] --> P["执行方言 Pass"]
+    P -->|局部改写| I["Operation → Region → Block → Operation"]
+    P -->|需要其他计算结果| A["ask(key)"]
+    A --> R["Request 运行时"]
+    R -->|有效结果| P
+    R -->|需要计算| C["方言规则或宿主任务"]
+    C -->|读取子项| A
+    C -->|提交结果与实际读取| R
+    I --> V["验证和交付"]
 ```
 
-我认为理解 Jiang 理想架构，最重要的是记住这四句话。
+新进程有新的请求表。只有宿主启用了[跨进程复用](incremental.md#会话内增量与跨进程缓存)，
+查询才可能取回上次保存的结果。请求成功不会自动写盘。
 
 - **IR 负责表达程序。**
 - **Dialect 负责定义语义。**
@@ -2621,19 +2612,19 @@ Int other() {
 }
 ```
 
-检查 `main` 时，编译器执行了类似这样的逻辑：
+检查 `main` 的计算可以用下面的伪代码表示，其中 `ask` 由当前生产者传入。
 
 ```jiang
-check_body(main) {
-    _ syntax = request(Syntax(main));
-    _ signature = request(Signature(main));
-    _ add_signature = request(Signature(add));
+check_body(main, ask) {
+    _ syntax = ask(Syntax(main));
+    _ signature = ask(Signature(main));
+    _ add_signature = ask(Signature(add));
 
     // 完成类型检查和所有权检查
 }
 ```
 
-每当一个请求读取另一个请求的结果，框架就记录一条依赖。
+通过传入的 `ask` 取得子项结果时，框架就记录一条直接依赖。
 
 最终得到一张依赖图。这里省略名称查找等其他依赖。
 
@@ -2841,14 +2832,14 @@ Jiang 当前已经有相关实现和[等值签名复核测试](../../test/compil
 假设有一个用户方言的计算规则。
 
 ```jiang
-compute() {
-    _ enabled = request(Enabled);
+compute(ask) {
+    _ enabled = ask(Enabled);
 
     if enabled {
-        return request(A);
+        return ask(A);
     }
 
-    return request(B);
+    return ask(B);
 }
 ```
 
